@@ -4883,10 +4883,20 @@ index 72b27ed..5a3f92f 100644
          dataStore->webLockRegistry().clientIsGoingAway(m_process->sessionID(), WTF::move(clientOrigin), clientID);
  }
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index a3ca585..3d32491 100644
+index a3ca585..af3d8a6 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
-@@ -1610,6 +1610,13 @@ void WebPageProxy::swapToProvisionalPage(Ref<ProvisionalPageProxy>&& provisional
+@@ -26,6 +26,9 @@
+ 
+ #include "config.h"
+ #include "WebPageProxy.h"
++#if PLATFORM(THYLACINE)
++#include "NavigationIdentifierPolicy.h"
++#endif
+ 
+ #include "APIArray.h"
+ #include "APIAttachment.h"
+@@ -1610,6 +1613,13 @@ void WebPageProxy::swapToProvisionalPage(Ref<ProvisionalPageProxy>&& provisional
      ASSERT(!m_isClosed);
      WEBPAGEPROXY_RELEASE_LOG(Loading, "swapToProvisionalPage: newWebPageID=%" PRIu64, provisionalPage->webPageID().toUInt64());
  
@@ -4900,7 +4910,7 @@ index a3ca585..3d32491 100644
      m_legacyMainFrameProcess = provisionalPage->process();
      m_webPageID = provisionalPage->webPageID();
      if (RefPtr pageClient = this->pageClient())
-@@ -1755,6 +1762,16 @@ void WebPageProxy::didAttachToRunningProcess()
+@@ -1755,6 +1765,16 @@ void WebPageProxy::didAttachToRunningProcess()
  #endif
  }
  
@@ -4917,7 +4927,7 @@ index a3ca585..3d32491 100644
  RefPtr<API::Navigation> WebPageProxy::launchProcessForReload()
  {
      WEBPAGEPROXY_RELEASE_LOG(Loading, "launchProcessForReload:");
-@@ -1774,6 +1791,11 @@ RefPtr<API::Navigation> WebPageProxy::launchProcessForReload()
+@@ -1774,6 +1794,11 @@ RefPtr<API::Navigation> WebPageProxy::launchProcessForReload()
          return nullptr;
      }
  
@@ -4929,7 +4939,7 @@ index a3ca585..3d32491 100644
      Ref navigation = m_navigationState->createReloadNavigation(legacyMainFrameProcess().coreProcessIdentifier(), protect(backForwardList().currentItem()));
  
      String url = currentURL();
-@@ -2070,6 +2092,17 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
+@@ -2070,6 +2095,17 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
      if (!url.protocolIsFile())
          return completionHandler(std::nullopt);
  
@@ -4947,7 +4957,7 @@ index a3ca585..3d32491 100644
  #if !RELEASE_LOG_DISABLED
      auto urlHash = url.isValid() ? WTF::URLHash::hash(url) : 0;
      auto resourceDirectoryURLHash = resourceDirectoryURL.isValid() ? WTF::URLHash::hash(resourceDirectoryURL) : 0;
-@@ -2182,8 +2215,75 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
+@@ -2182,7 +2218,74 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
  
      WEBPAGEPROXY_RELEASE_LOG_ERROR(Sandbox, "maybeInitializeSandboxExtensionHandle: unable to create sandbox extension");
      completionHandler(std::nullopt);
@@ -4982,8 +4992,8 @@ index a3ca585..3d32491 100644
 +    }
 +    if (parameters.originatingFrame && !isOwn && isKeptBack(parameters.originatingFrame->request.url()))
 +        parameters.originatingFrame->request = ResourceRequest { URL { aboutBlankURL() } };
- }
- 
++}
++
 +void WebPageProxy::giveLeave(const API::Navigation& navigation, const URL& url)
 +{
 +    if (url.protocolIsFile())
@@ -5017,13 +5027,12 @@ index a3ca585..3d32491 100644
 +    }
 +    RefPtr item = navigation.reloadItem() ? navigation.reloadItem() : navigation.targetItem();
 +    return item && URL { item->url() } == url;
-+}
+ }
 +#endif
-+
+ 
  void WebPageProxy::prepareToLoadWebPage(WebProcessProxy& process, LoadParameters& parameters)
  {
-     addPlatformLoadParameters(process, parameters);
-@@ -2231,7 +2331,11 @@ RefPtr<API::Navigation> WebPageProxy::loadRequest(WebCore::ResourceRequest&& req
+@@ -2231,7 +2334,11 @@ RefPtr<API::Navigation> WebPageProxy::loadRequest(WebCore::ResourceRequest&& req
      if (!hasRunningProcess())
          launchProcess(Site { request.url() }, ProcessLaunchReason::InitialProcess);
  
@@ -5036,7 +5045,7 @@ index a3ca585..3d32491 100644
  
      if (lastNavigationAction)
          navigation->setLastNavigationAction(*lastNavigationAction);
-@@ -2347,6 +2451,9 @@ void WebPageProxy::loadRequestWithNavigationShared(Ref<WebProcessProxy>&& proces
+@@ -2347,6 +2454,9 @@ void WebPageProxy::loadRequestWithNavigationShared(Ref<WebProcessProxy>&& proces
  
          navigation->setIsLoadedWithNavigationShared(true);
          protectedProcess->markProcessAsRecentlyUsed();
@@ -5046,7 +5055,7 @@ index a3ca585..3d32491 100644
          if (!protectedProcess->isLaunching() || !url.protocolIsFile())
              protectedProcess->send(Messages::WebPage::LoadRequest(WTF::move(loadParameters)), webPageID);
          else
-@@ -2396,7 +2503,11 @@ RefPtr<API::Navigation> WebPageProxy::loadFile(const String& fileURLString, cons
+@@ -2396,7 +2506,11 @@ RefPtr<API::Navigation> WebPageProxy::loadFile(const String& fileURLString, cons
          }
      }
  
@@ -5059,7 +5068,7 @@ index a3ca585..3d32491 100644
  
      navigation->markRequestAsFromClientInput();
  
-@@ -2433,6 +2544,9 @@ RefPtr<API::Navigation> WebPageProxy::loadFile(const String& fileURLString, cons
+@@ -2433,6 +2547,9 @@ RefPtr<API::Navigation> WebPageProxy::loadFile(const String& fileURLString, cons
          protectedThis->prepareToLoadWebPage(*protectedProcess, loadParameters);
  
          protectedProcess->markProcessAsRecentlyUsed();
@@ -5069,7 +5078,7 @@ index a3ca585..3d32491 100644
          if (protectedProcess->isLaunching())
              protectedThis->send(Messages::WebPage::LoadRequestWaitingForProcessLaunch(WTF::move(loadParameters), resourceDirectoryURL, protectedThis->identifier(), checkAssumedReadAccessToResourceURL));
          else
-@@ -2541,7 +2655,7 @@ RefPtr<API::Navigation> WebPageProxy::loadSimulatedRequest(WebCore::ResourceRequ
+@@ -2541,7 +2658,7 @@ RefPtr<API::Navigation> WebPageProxy::loadSimulatedRequest(WebCore::ResourceRequ
      if (!hasRunningProcess())
          launchProcess(Site { simulatedRequest.url() }, ProcessLaunchReason::InitialProcess);
  
@@ -5078,7 +5087,7 @@ index a3ca585..3d32491 100644
  
      if (shouldForceForegroundPriorityForClientNavigation())
          setClientNavigationActivity(navigation);
-@@ -2668,6 +2782,10 @@ void WebPageProxy::loadAlternateHTML(Ref<WebCore::DataSegment>&& htmlData, const
+@@ -2668,6 +2785,10 @@ void WebPageProxy::loadAlternateHTML(Ref<WebCore::DataSegment>&& htmlData, const
  
  void WebPageProxy::stopLoading()
  {
@@ -5089,7 +5098,7 @@ index a3ca585..3d32491 100644
      WEBPAGEPROXY_RELEASE_LOG(Loading, "stopLoading:");
  
      if (!hasRunningProcess()) {
-@@ -2705,6 +2823,11 @@ RefPtr<API::Navigation> WebPageProxy::reload(OptionSet<WebCore::ReloadOption> op
+@@ -2705,6 +2826,11 @@ RefPtr<API::Navigation> WebPageProxy::reload(OptionSet<WebCore::ReloadOption> op
  
      SandboxExtension::Handle sandboxExtensionHandle;
  
@@ -5101,7 +5110,7 @@ index a3ca585..3d32491 100644
      if (!hasRunningProcess())
          return launchProcessForReload();
  
-@@ -2875,7 +2998,15 @@ RefPtr<API::Navigation> WebPageProxy::goToBackForwardItem(WebBackForwardListFram
+@@ -2875,7 +3001,15 @@ RefPtr<API::Navigation> WebPageProxy::goToBackForwardItem(WebBackForwardListFram
          }
      }
  
@@ -5118,7 +5127,7 @@ index a3ca585..3d32491 100644
      Ref pageLoadState = internals().pageLoadState;
      auto transaction = pageLoadState->transaction();
      pageLoadState->setPendingAPIRequest(transaction, { navigation->navigationID(), URL { item->url() } });
-@@ -3015,7 +3146,12 @@ Ref<FrameState> WebPageProxy::copyFrameStateForBackForwardNavigation(WebBackForw
+@@ -3015,7 +3149,12 @@ Ref<FrameState> WebPageProxy::copyFrameStateForBackForwardNavigation(WebBackForw
      };
  
      Ref targetFrameItem = frameItemForNavigation();
@@ -5132,7 +5141,7 @@ index a3ca585..3d32491 100644
  }
  
  WebProcessProxy* WebPageProxy::frameProcessForNonCachedBackForwardNavigation(WebBackForwardListFrameItem& frameItem) const
-@@ -5951,12 +6087,18 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
+@@ -5951,12 +6090,18 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
          replacedDataStoreForWebArchiveLoad,
          site,
          mainFrameSite,
@@ -5151,7 +5160,7 @@ index a3ca585..3d32491 100644
              || !m_navigationState->hasNavigation(navigation->navigationID())
              || (navigationAction->mainFrameIDBeforeNavigationActionDecision() && navigationAction->mainFrameIDBeforeNavigationActionDecision() != currentMainFrameID)) {
              receivedPolicyDecision(processInitiatingNavigation, policyAction, navigation.ptr(), std::nullopt, WTF::move(navigationAction), WillContinueLoadInNewProcess::No, std::nullopt, WTF::move(message), WTF::move(completionHandler));
-@@ -5981,6 +6123,12 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
+@@ -5981,6 +6126,12 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
              frame->takeProvisionalFrame();
          }
  
@@ -5164,7 +5173,7 @@ index a3ca585..3d32491 100644
          if (navigationChangesFrameProcess) {
              // Make sure the process to be used for the navigation does not get shutDown now due to destroying SuspendedPageProxy or ProvisionalPageProxy objects.
              auto preventNavigationProcessShutdown = processNavigatingTo->shutdownPreventingScope();
-@@ -6018,6 +6166,9 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
+@@ -6018,6 +6169,9 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
          }
  
          if (loadContinuingInNonInitiatingProcess) {
@@ -5174,7 +5183,7 @@ index a3ca585..3d32491 100644
              // FIXME: Add more parameters as appropriate. <rdar://116200985>
              LoadParameters loadParameters;
              loadParameters.effectiveSandboxFlags = frame->effectiveSandboxFlags();
-@@ -6362,6 +6513,12 @@ void WebPageProxy::continueNavigationInNewProcess(API::Navigation& navigation, W
+@@ -6362,6 +6516,12 @@ void WebPageProxy::continueNavigationInNewProcess(API::Navigation& navigation, W
      ASSERT(shouldTreatAsContinuingLoad != ShouldTreatAsContinuingLoad::No);
      navigation.setProcessID(newProcess->coreProcessIdentifier());
  
@@ -5187,7 +5196,7 @@ index a3ca585..3d32491 100644
      if (navigation.currentRequest().url().protocolIsFile())
          newProcess->addPreviouslyApprovedFileURL(navigation.currentRequest().url());
  
-@@ -6505,10 +6662,19 @@ void WebPageProxy::continueNavigationInNewProcess(API::Navigation& navigation, W
+@@ -6505,10 +6665,19 @@ void WebPageProxy::continueNavigationInNewProcess(API::Navigation& navigation, W
          }
  
          RefPtr currentItem = backForwardList().currentItem();
@@ -5207,7 +5216,7 @@ index a3ca585..3d32491 100644
          }
  
          // FIXME: Work out timing of responding with the last policy delegate, etc
-@@ -8257,6 +8423,37 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
+@@ -8257,6 +8426,37 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
      m_navigationState->didDestroyNavigation(process->coreProcessIdentifier(), navigationID);
  }
  
@@ -5245,7 +5254,7 @@ index a3ca585..3d32491 100644
  void WebPageProxy::didStartProvisionalLoadForFrame(IPC::Connection& connection, FrameIdentifier frameID, FrameInfoData&& frameInfo, ResourceRequest&& request, std::optional<WebCore::NavigationIdentifier> navigationID, URL&& url, URL&& unreachableURL, const UserData& userData, WallTime timestamp)
  {
      Ref process = WebProcessProxy::fromConnection(connection);
-@@ -8284,6 +8481,11 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
+@@ -8284,6 +8484,11 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
          return;
      MESSAGE_CHECK_URL(process, url);
      MESSAGE_CHECK_URL(process, unreachableURL);
@@ -5257,7 +5266,7 @@ index a3ca585..3d32491 100644
  
      if (frame->isMainFrame()) {
          m_pageLoadTiming = nullptr;
-@@ -8320,6 +8522,9 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
+@@ -8320,6 +8525,9 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
          m_provisionalPage = nullptr;
      }
  
@@ -5267,7 +5276,7 @@ index a3ca585..3d32491 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr<API::Navigation> navigation;
      if (frame->isMainFrame() && navigationID)
-@@ -8327,6 +8532,11 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
+@@ -8327,6 +8535,11 @@ void WebPageProxy::didStartProvisionalLoadForFrameShared(Ref<WebProcessProxy>&&
  
      if (navigation && frame->isMainFrame() && navigation->currentRequest().url().isValid())
          MESSAGE_CHECK(process, navigation->currentRequest().url() == url);
@@ -5279,7 +5288,7 @@ index a3ca585..3d32491 100644
  
      LOG(Loading, "WebPageProxy %" PRIu64 " in process pid %i didStartProvisionalLoadForFrame to frameID %" PRIu64 ", navigationID %" PRIu64 ", url %s", identifier().toUInt64(), process->processID(), frameID.toUInt64(), navigationID ? navigationID->toUInt64() : 0, url.string().utf8().data());
      WEBPAGEPROXY_RELEASE_LOG(Loading, "didStartProvisionalLoadForFrame: frameID=%" PRIu64 ", isMainFrame=%d", frameID.toUInt64(), frame->isMainFrame());
-@@ -8379,6 +8589,10 @@ void WebPageProxy::didExplicitOpenForFrame(IPC::Connection& connection, FrameIde
+@@ -8379,6 +8592,10 @@ void WebPageProxy::didExplicitOpenForFrame(IPC::Connection& connection, FrameIde
          WEBPAGEPROXY_RELEASE_LOG_ERROR(Process, "Ignoring WebPageProxy::DidExplicitOpenForFrame() IPC from the WebContent process because the file URL is outside the sandbox");
          return;
      }
@@ -5290,7 +5299,7 @@ index a3ca585..3d32491 100644
  
      Ref pageLoadState = internals().pageLoadState;
      auto transaction = pageLoadState->transaction();
-@@ -8411,9 +8625,15 @@ void WebPageProxy::didReceiveServerRedirectForProvisionalLoadForFrameShared(Ref<
+@@ -8411,9 +8628,15 @@ void WebPageProxy::didReceiveServerRedirectForProvisionalLoadForFrameShared(Ref<
      if (!frame)
          return;
      MESSAGE_CHECK_URL(process, request.url());
@@ -5306,7 +5315,7 @@ index a3ca585..3d32491 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr navigation = navigationID ? m_navigationState->navigation(*navigationID) : nullptr;
      if (navigation) {
-@@ -8425,6 +8645,9 @@ void WebPageProxy::didReceiveServerRedirectForProvisionalLoadForFrameShared(Ref<
+@@ -8425,6 +8648,9 @@ void WebPageProxy::didReceiveServerRedirectForProvisionalLoadForFrameShared(Ref<
      auto transaction = pageLoadState->transaction();
  
      URL requestURL = request.url();
@@ -5316,7 +5325,7 @@ index a3ca585..3d32491 100644
      if (frame->isMainFrame()) {
          pageLoadState->didReceiveServerRedirectForProvisionalLoad(transaction, requestURL);
          // If the main frame in a provisional page is getting a server-side redirect, make sure the
-@@ -8489,6 +8712,12 @@ void WebPageProxy::didChangeProvisionalURLForFrameShared(Ref<WebProcessProxy>&&
+@@ -8489,6 +8715,12 @@ void WebPageProxy::didChangeProvisionalURLForFrameShared(Ref<WebProcessProxy>&&
          return;
      MESSAGE_CHECK(process, frame->frameLoadState().state() == FrameLoadState::State::Provisional);
      MESSAGE_CHECK_URL(process, url);
@@ -5329,7 +5338,7 @@ index a3ca585..3d32491 100644
  
      Ref pageLoadState = internals().pageLoadState;
      auto transaction = pageLoadState->transaction();
-@@ -8542,11 +8771,19 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
+@@ -8542,11 +8774,19 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
              automationSession->navigationOccurredForFrame(frame);
      }
  
@@ -5349,7 +5358,7 @@ index a3ca585..3d32491 100644
      if (protect(preferences())->siteIsolationEnabled()) {
          // A provisional frame does not necessarily know the current frame URL as previous URL is not sent to provisional process.
          auto currentFrameURL = frame.url();
-@@ -8730,6 +8967,9 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -8730,6 +8970,9 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "didCommitLoadForFrame: frameID=%" PRIu64 ", isMainFrame=%d", frameID.toUInt64(), frame->isMainFrame());
  
@@ -5359,7 +5368,7 @@ index a3ca585..3d32491 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr<API::Navigation> navigation;
      if (frame->isMainFrame() && navigationID && (navigation = m_navigationState->navigation(*navigationID))) {
-@@ -8748,6 +8988,10 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -8748,6 +8991,10 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
              m_mainFrameWebsitePolicies = websitePolicies->copy();
      }
  
@@ -5370,7 +5379,7 @@ index a3ca585..3d32491 100644
      if (redirectReplaceFrameState) {
          MESSAGE_CHECK_BASE(!frame->isMainFrame(), connection);
          MESSAGE_CHECK_BASE(redirectReplaceFrameState->children.isEmpty(), connection);
-@@ -8772,6 +9016,21 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -8772,6 +9019,21 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
          }
      }
  
@@ -5392,7 +5401,7 @@ index a3ca585..3d32491 100644
      m_hasCommittedAnyProvisionalLoads = true;
  
      process->didCommitProvisionalLoad();
-@@ -8953,6 +9212,9 @@ void WebPageProxy::didFinishDocumentLoadForFrame(IPC::Connection& connection, Fr
+@@ -8953,6 +9215,9 @@ void WebPageProxy::didFinishDocumentLoadForFrame(IPC::Connection& connection, Fr
      if (!frame)
          return;
  
@@ -5402,7 +5411,7 @@ index a3ca585..3d32491 100644
      if (m_pageLoadTiming && frame->isMainFrame() && !frame->url().isAboutBlank()) {
          m_pageLoadTiming->setDocumentFinishedLoading(timestamp);
          generatePageLoadTimingSoon();
-@@ -9178,6 +9440,9 @@ void WebPageProxy::didFinishLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -9178,6 +9443,9 @@ void WebPageProxy::didFinishLoadForFrame(IPC::Connection& connection, FrameIdent
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "didFinishLoadForFrame: frameID=%" PRIu64 ", isMainFrame=%d", frameID.toUInt64(), frame->isMainFrame());
  
@@ -5412,7 +5421,7 @@ index a3ca585..3d32491 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr<API::Navigation> navigation;
      if (frame->isMainFrame() && navigationID && m_navigationState->hasNavigation(*navigationID))
-@@ -9259,6 +9524,9 @@ void WebPageProxy::didFailLoadForFrame(IPC::Connection& connection, FrameIdentif
+@@ -9259,6 +9527,9 @@ void WebPageProxy::didFailLoadForFrame(IPC::Connection& connection, FrameIdentif
      MESSAGE_CHECK(process, (!frameInfo.webPageProxyID || process->isAssociatedWithPage(*frameInfo.webPageProxyID)));
      MESSAGE_CHECK_URL(process, error.failingURL());
  
@@ -5422,7 +5431,7 @@ index a3ca585..3d32491 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr<API::Navigation> navigation;
      if (frame->isMainFrame() && navigationID)
-@@ -9321,6 +9589,10 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
+@@ -9321,6 +9592,10 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
          return;
  
      MESSAGE_CHECK_URL(m_legacyMainFrameProcess, url);
@@ -5433,7 +5442,7 @@ index a3ca585..3d32491 100644
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "didSameDocumentNavigationForFrame: frameID=%" PRIu64 ", isMainFrame=%d, type=%u", frameID.toUInt64(), frame->isMainFrame(), std::to_underlying(navigationType));
  
-@@ -9328,6 +9600,9 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
+@@ -9328,6 +9603,9 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
      if (frame->isMainFrame())
          m_sessionHistoryTraversalQueue->traversalDidSettle();
  
@@ -5443,7 +5452,7 @@ index a3ca585..3d32491 100644
      // FIXME: We should message check that navigationID is not zero here, but it's currently zero for some navigations through the back/forward cache.
      RefPtr<API::Navigation> navigation;
      if (frame->isMainFrame() && navigationID)
-@@ -9378,8 +9653,18 @@ void WebPageProxy::didSameDocumentNavigationForFrameViaJS(IPC::Connection& conne
+@@ -9378,8 +9656,18 @@ void WebPageProxy::didSameDocumentNavigationForFrameViaJS(IPC::Connection& conne
          return;
      }
  
@@ -5463,7 +5472,7 @@ index a3ca585..3d32491 100644
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "didSameDocumentNavigationForFrameViaJS: frameID=%" PRIu64 ", isMainFrame=%d, type=%u", frameID.toUInt64(), frame->isMainFrame(), std::to_underlying(navigationType));
  
-@@ -9425,6 +9710,11 @@ void WebPageProxy::didChangeMainDocument(IPC::Connection& connection, FrameIdent
+@@ -9425,6 +9713,11 @@ void WebPageProxy::didChangeMainDocument(IPC::Connection& connection, FrameIdent
  {
      RefPtr frame = WebFrameProxy::webFrame(frameID);
  
@@ -5475,7 +5484,7 @@ index a3ca585..3d32491 100644
  #if ENABLE(MEDIA_STREAM)
      if (m_userMediaPermissionRequestManager) {
          auto shouldClearAllGrantedRequests = [&] {
-@@ -9700,6 +9990,44 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9700,6 +9993,42 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
          }
      }
  
@@ -5488,9 +5497,7 @@ index a3ca585..3d32491 100644
 +    }
 +    if (frame.isMainFrame()) {
 +        RefPtr asked = navigationActionData.navigationID ? m_navigationState->navigation(*navigationActionData.navigationID) : nullptr;
-+        // A question about another website than the browser's own request, or about a redirect before the first question, is the page's own doing.
-+        if (asked && asked->isFromAPIClientRequest() && !asked->targetItem() && !asked->reloadItem() && asked->currentRequest().url().protocolIsInHTTPFamily()
-+            && (navigationActionData.redirectResponse.isNull() ? !areRegistrableDomainsEqual(navigationActionData.request.url(), asked->currentRequest().url()) : !asked->lastNavigationAction())) {
++        if (shouldDropNavigationID(asked.get(), navigationActionData)) {
 +            navigationActionData.navigationID = std::nullopt;
 +            asked = nullptr;
 +        }
@@ -5520,7 +5527,7 @@ index a3ca585..3d32491 100644
      auto completionHandler = [
          originalCompletionHandler = WTF::move(originalCompletionHandler),
          frameStateForBackForwardNavigation
-@@ -9753,6 +10081,10 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9753,6 +10082,10 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
          if (auto targetBackForwardItemIdentifier = navigationActionData.targetBackForwardItemIdentifier) {
              if (RefPtr item = backForwardList().itemForID(*targetBackForwardItemIdentifier)) {
                  RefPtr fromItem = navigationActionData.sourceBackForwardItemIdentifier ? backForwardList().itemForID(*navigationActionData.sourceBackForwardItemIdentifier) : nullptr;
@@ -5531,7 +5538,7 @@ index a3ca585..3d32491 100644
                  if (!fromItem)
                      fromItem = backForwardList().currentItem();
                  navigation = m_navigationState->createBackForwardNavigation(process->coreProcessIdentifier(), item->mainFrameItem(), WTF::move(fromItem), FrameLoadType::IndexedBackForward);
-@@ -9766,6 +10098,13 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9766,6 +10099,13 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
      if (frameStateForBackForwardNavigation && navigation)
          navigation->setBackForwardFrameState(WTF::move(frameStateForBackForwardNavigation));
  
@@ -5545,7 +5552,7 @@ index a3ca585..3d32491 100644
      if (!checkURLReceivedFromCurrentOrPreviousWebProcess(process, request.url())) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(Process, "Ignoring request to load this main resource because it is outside the sandbox");
  #if PLATFORM(COCOA)
-@@ -10241,6 +10580,11 @@ void WebPageProxy::decidePolicyForNewWindowAction(IPC::Connection& connection, N
+@@ -10241,6 +10581,11 @@ void WebPageProxy::decidePolicyForNewWindowAction(IPC::Connection& connection, N
          return completionHandler({ });
  
      Ref process = WebProcessProxy::fromConnection(connection);
@@ -5557,7 +5564,7 @@ index a3ca585..3d32491 100644
      MESSAGE_CHECK_COMPLETION(process, frame->page() == this, completionHandler({ }));
      MESSAGE_CHECK_COMPLETION(process, !frameInfo.webPageProxyID || *frameInfo.webPageProxyID == m_identifier, completionHandler({ }));
      MESSAGE_CHECK_URL_COMPLETION(process, request.url(), completionHandler({ }));
-@@ -10291,6 +10635,9 @@ void WebPageProxy::decidePolicyForResponseShared(Ref<WebProcessProxy>&& process,
+@@ -10291,6 +10636,9 @@ void WebPageProxy::decidePolicyForResponseShared(Ref<WebProcessProxy>&& process,
          return completionHandler({ });
      MESSAGE_CHECK_URL_COMPLETION(process, request.url(), completionHandler({ }));
      MESSAGE_CHECK_URL_COMPLETION(process, response.url(), completionHandler({ }));
@@ -5567,7 +5574,7 @@ index a3ca585..3d32491 100644
      RefPtr navigation = navigationID ? m_navigationState->navigation(*navigationID) : nullptr;
  
      // COOP only applies to top-level browsing contexts.
-@@ -10544,6 +10891,11 @@ void WebPageProxy::triggerBrowsingContextGroupSwitchForNavigation(WebCore::Navig
+@@ -10544,6 +10892,11 @@ void WebPageProxy::triggerBrowsingContextGroupSwitchForNavigation(WebCore::Navig
      WEBPAGEPROXY_RELEASE_LOG(ProcessSwapping, "triggerBrowsingContextGroupSwitchForNavigation: bcgDecision=%u, navigation=%p, existingNetworkResourceLoadIdentifierToResume=%" PRIu64, static_cast<unsigned>(browsingContextGroupSwitchDecision), navigation.get(), existingNetworkResourceLoadIdentifierToResume.toUInt64());
      if (!navigation)
          return completionHandler(std::nullopt);
@@ -5579,7 +5586,7 @@ index a3ca585..3d32491 100644
  
      m_openedMainFrameName = { };
      setBrowsingContextGroup(BrowsingContextGroup::create());
-@@ -10766,6 +11118,12 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+@@ -10766,6 +11119,12 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
      bool openedBlobURL = request.url().protocolIsBlob();
      Ref process = WebProcessProxy::fromConnection(connection);
  
@@ -5592,7 +5599,7 @@ index a3ca585..3d32491 100644
      MESSAGE_CHECK_URL_COMPLETION(process, navigationActionData.invalidURLString, reply(std::nullopt, std::nullopt));
      MESSAGE_CHECK_COMPLETION(process, navigationActionData.invalidURLString.isNull() || !URL(navigationActionData.invalidURLString).isValid(), reply(std::nullopt, std::nullopt));
  
-@@ -10853,6 +11211,11 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+@@ -10853,6 +11212,11 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
          // When site isolation is enabled, blobs get a dedicated process if its opener process is cross-site from the main process.
          if (navigationDataForNewProcess && (protect(preferences())->siteIsolationEnabled() || !openedBlobURL))  {
              bool isRequestFromClientOrUserInput = navigationDataForNewProcess->isRequestFromClientOrUserInput;
@@ -5604,7 +5611,7 @@ index a3ca585..3d32491 100644
  
              if (openedBlobURL) {
                  newPage->m_pendingBlobURLReleaseForOldPage = PendingBlobURLReleaseForOldPage { process, webPageIDInProcess(process) };
-@@ -13033,6 +13396,9 @@ void WebPageProxy::didChooseFilesForOpenPanelWithDisplayStringAndIcon(const Vect
+@@ -13033,6 +13397,9 @@ void WebPageProxy::didChooseFilesForOpenPanelWithDisplayStringAndIcon(const Vect
  
          openPanelResultListener->invalidate();
      };
@@ -5614,7 +5621,7 @@ index a3ca585..3d32491 100644
      protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(process->coreProcessIdentifier(), fileURLs), WTF::move(completionHandler));
  }
  #endif
-@@ -13172,6 +13538,9 @@ void WebPageProxy::didChooseFilesForOpenPanel(const Vector<String>& fileURLs, co
+@@ -13172,6 +13539,9 @@ void WebPageProxy::didChooseFilesForOpenPanel(const Vector<String>& fileURLs, co
  
          openPanelResultListener->invalidate();
      };
@@ -5624,7 +5631,7 @@ index a3ca585..3d32491 100644
      protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(process->coreProcessIdentifier(), fileURLs), WTF::move(completionHandler));
  }
  
-@@ -14155,6 +14524,12 @@ void WebPageProxy::resetStateAfterProcessExited(ProcessTerminationReason termina
+@@ -14155,6 +14525,12 @@ void WebPageProxy::resetStateAfterProcessExited(ProcessTerminationReason termina
      if (terminationReason != ProcessTerminationReason::NavigationSwap)
          m_provisionalPage = nullptr;
  
@@ -5637,7 +5644,7 @@ index a3ca585..3d32491 100644
      if (protectedPageClient) {
          if (terminationReason == ProcessTerminationReason::NavigationSwap)
              protectedPageClient->processWillSwap();
-@@ -14306,7 +14681,11 @@ WebPageCreationParameters WebPageProxy::creationParameters(WebProcessProxy& proc
+@@ -14306,7 +14682,11 @@ WebPageCreationParameters WebPageProxy::creationParameters(WebProcessProxy& proc
          .mainFrameIdentifier = mainFrameIdentifier,
          .openedMainFrameName = m_openedMainFrameName,
          .mainFrameOpenerIdentifier = m_mainFrame && m_mainFrame->opener() ? std::optional(m_mainFrame->opener()->frameID()) : std::nullopt,
@@ -5649,7 +5656,7 @@ index a3ca585..3d32491 100644
          .initialSandboxFlags = m_mainFrame ? m_mainFrame->effectiveSandboxFlags() : SandboxFlags { },
          .initialReferrerPolicy = m_mainFrame ? m_mainFrame->effectiveReferrerPolicy() : ReferrerPolicy::EmptyString,
          .shouldSendConsoleLogsToUIProcessForTesting = m_configuration->shouldSendConsoleLogsToUIProcessForTesting(),
-@@ -19433,14 +19812,18 @@ Vector<Ref<WebProcessProxy>> WebPageProxy::activeRemoteFrameProcesses() const
+@@ -19433,14 +19813,18 @@ Vector<Ref<WebProcessProxy>> WebPageProxy::activeRemoteFrameProcesses() const
  
  // When enabled, resolves a WebContent-supplied identifier through the page's own list.
  // When disabled, falls back to the process-global map.
@@ -5670,7 +5677,7 @@ index a3ca585..3d32491 100644
      if (!item) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(ProcessSwapping, "didCacheBackForwardItem: unknown itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data());
          return completionHandler(false);
-@@ -19454,6 +19837,10 @@ void WebPageProxy::didCacheBackForwardItem(BackForwardItemIdentifier itemID, Com
+@@ -19454,6 +19838,10 @@ void WebPageProxy::didCacheBackForwardItem(BackForwardItemIdentifier itemID, Com
          WEBPAGEPROXY_RELEASE_LOG(ProcessSwapping, "didCacheBackForwardItem: redirecting cache from stale itemID %" PUBLIC_LOG_STRING " to current itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data(), currentItem->identifier().toString().utf8().data());
          item = WTF::move(currentItem);
          itemID = item->identifier();
@@ -5681,7 +5688,7 @@ index a3ca585..3d32491 100644
      }
  
      // Race guard: skip when the item is the target of a pending API navigation
-@@ -19509,7 +19896,7 @@ void WebPageProxy::didEvictBackForwardItem(BackForwardItemIdentifier itemID)
+@@ -19509,7 +19897,7 @@ void WebPageProxy::didEvictBackForwardItem(BackForwardItemIdentifier itemID)
      // WP-initiated eviction (capacity / expiration). Idempotent: drop our entry
      // if any. UI→WP discard IPCs are NOT sent because the WP that informed us
      // has already evicted on its side.
@@ -5690,7 +5697,7 @@ index a3ca585..3d32491 100644
      if (!item || !item->backForwardCacheEntry())
          return;
      protect(backForwardCache())->removeEntry(*item);
-@@ -19521,7 +19908,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
+@@ -19521,7 +19909,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
      // immediately after BackForwardCache::take() succeeds, ahead of any
      // DidCacheBackForwardItem for the outgoing page in the same load. Drops
      // the UI-side entry.
@@ -5699,7 +5706,7 @@ index a3ca585..3d32491 100644
      if (!item) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(ProcessSwapping, "didTakeBackForwardItemForRestoration: unknown itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data());
          return;
-@@ -19540,7 +19927,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
+@@ -19540,7 +19928,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
  
  void WebPageProxy::discardBackForwardCacheEntry(BackForwardItemIdentifier itemID)
  {
@@ -6916,6 +6923,59 @@ index 0000000..76d048d
 +    String m_place;
 +    bool m_hasWebsite { false };
 +};
++
++} // namespace WebKit
+diff --git b/Source/WebKit/UIProcess/thylacine/NavigationIdentifierPolicy.h b/Source/WebKit/UIProcess/thylacine/NavigationIdentifierPolicy.h
+new file mode 100644
+index 0000000..91aa307
+--- /dev/null
++++ b/Source/WebKit/UIProcess/thylacine/NavigationIdentifierPolicy.h
+@@ -0,0 +1,47 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#include <WebCore/RegistrableDomain.h>
++
++namespace WebKit {
++
++// The first policy question for the browser's own load must be about the site it chose.
++// A later server redirect can take that load to another site with the same identifier.
++inline bool shouldDropNavigationID(const auto* asked, const auto& action)
++{
++    if (!asked || !asked->isFromAPIClientRequest() || asked->targetItem() || asked->reloadItem())
++        return false;
++    auto& url = asked->currentRequest().url();
++    if (!url.protocolIsInHTTPFamily())
++        return false;
++    if (!action.redirectResponse.isNull())
++        return !asked->lastNavigationAction();
++    // A suffix can be a host in its own right. Compare both sites in full, in either direction.
++    return WebCore::RegistrableDomain { action.request.url() } != WebCore::RegistrableDomain { url };
++}
 +
 +} // namespace WebKit
 diff --git a/Source/WebKit/UIProcess/thylacine/WebProcessPoolThylacine.cpp b/Source/WebKit/UIProcess/thylacine/WebProcessPoolThylacine.cpp

@@ -62,8 +62,88 @@ static_assert(!mayRunWorkersOfSite(process(false, false, elsewhere, empty), here
 
 #ifdef EACH
 // Put behind the rule and its faulty copies by placetest.sh.
+#include "NavigationIdentifierPolicy.h"
 #include <cstdio>
 #include <wtf/MainThread.h>
+
+namespace NavigationIdentifierTests {
+
+// Keep WebCore's URL parsing and comparison. Only the objects that would need a live page are stand-ins.
+struct Request {
+    URL address;
+    const URL& url() const { return address; }
+};
+
+struct Navigation {
+    Request request;
+    bool fromBrowser { true };
+    bool history { false };
+    bool reload { false };
+    bool alreadyAsked { false };
+    const Request& currentRequest() const { return request; }
+    bool isFromAPIClientRequest() const { return fromBrowser; }
+    bool targetItem() const { return history; }
+    bool reloadItem() const { return reload; }
+    bool lastNavigationAction() const { return alreadyAsked; }
+};
+
+struct Action {
+    Request request;
+    struct Response {
+        bool present;
+        bool isNull() const { return !present; }
+    } redirectResponse;
+};
+
+static unsigned wrongAnswers()
+{
+    auto request = [](const char* text) { return Request { URL { String::fromUTF8(text) } }; };
+    Navigation browser { request("http://localhost/one") };
+    Navigation secure { request("https://localhost/one") };
+    Navigation local { request("file:///one") };
+    auto page = browser, history = browser, reload = browser, later = browser;
+    page.fromBrowser = false;
+    history.history = true;
+    reload.reload = true;
+    later.alreadyAsked = true;
+
+    Action same { request("http://localhost/two"), { false } };
+    Action upgrade { request("https://localhost/two"), { false } };
+    Action other { request("https://127.0.0.1/two"), { false } };
+    Action redirect { other.request, { true } };
+    Action sameRedirect { same.request, { true } };
+
+    unsigned wrong = 0;
+    auto check = [&](const char* name, bool drop, const Navigation* navigation, const Action& action) {
+        if (WebKit::shouldDropNavigationID(navigation, action) != drop) {
+            printf("PLACE wrong: %s should %s the navigation ID\n", name, drop ? "drop" : "keep");
+            ++wrong;
+        }
+    };
+    check("no navigation", false, nullptr, other);
+    check("same domain", false, &browser, same);
+    check("HTTP to HTTPS", false, &browser, upgrade);
+    check("different domain", true, &browser, other);
+    check("different domain from HTTPS", true, &secure, other);
+    check("another question without a redirect", true, &later, other);
+    check("early redirect", true, &browser, redirect);
+    check("redirect after the first question", false, &later, redirect);
+    check("early same-site redirect", true, &browser, sameRedirect);
+    check("later same-site redirect", false, &later, sameRedirect);
+    check("page request", false, &page, other);
+    check("history item", false, &history, other);
+    check("reload", false, &reload, other);
+    check("local file", false, &local, other);
+    Navigation sibling { request("https://a.example.com/") };
+    Navigation suffix { request("https://github.io/") };
+    Navigation tenant { request("https://a.github.io/") };
+    check("sibling hosts", false, &sibling, { request("https://b.example.com/"), { false } });
+    check("public suffix to tenant", true, &suffix, { tenant.request, { false } });
+    check("tenant to public suffix", true, &tenant, { suffix.request, { false } });
+    return wrong;
+}
+
+} // namespace NavigationIdentifierTests
 
 template<class Place> static unsigned wrongAnswers(bool isLoud)
 {
@@ -186,7 +266,9 @@ template<class Place> static unsigned wrongAnswers(bool isLoud)
 int main()
 {
     WTF::initializeMainThread();
-    unsigned wrong = wrongAnswers<Place0::LocalPlace>(true);
+    unsigned wrong = NavigationIdentifierTests::wrongAnswers();
+    printf("PLACE %s navigation: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
+    wrong = wrongAnswers<Place0::LocalPlace>(true);
     printf("PLACE %s 0 the rule: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
 #define FAULT(n, what) wrong = wrongAnswers<Place##n::LocalPlace>(false); printf("PLACE %s %d %s: %u wrong answers\n", wrong ? "ok" : "RED", n, what, wrong);
     EACH(FAULT)
