@@ -100,10 +100,23 @@ pub enum NormalAct {
     Act,
 }
 
+/// The tapestry event's Shift bit (keymap.rs MOD_SHIFT). Local so the client keeps no
+/// compositor-crate dep.
+pub const MOD_SHIFT: u16 = 1 << 0;
+
+/// The letter of a command, for what the key typed. A command goes by the key: Caps Lock turns
+/// only text, and it takes Shift to make `G` of `g`.
+pub fn command_rune(rune: u32, shift: bool) -> u32 {
+    match rune {
+        0x41..=0x5a if !shift => rune + 0x20,
+        _ => rune,
+    }
+}
+
 /// Map a Normal-mode key (rune-first, then code) to its action.
 /// Positive scroll = toward older content (up).
-pub fn normal_key(code: u16, rune: u32) -> NormalAct {
-    match rune {
+pub fn normal_key(code: u16, rune: u32, shift: bool) -> NormalAct {
+    match command_rune(rune, shift) {
         0x6a => NormalAct::ScrollLines(-1),           // j: down (newer)
         0x6b => NormalAct::ScrollLines(1),            // k: up (older)
         0x64 | 0x04 => NormalAct::ScrollHalfPage(-1), // d / ctrl-d
@@ -224,18 +237,41 @@ mod tests {
 
     #[test]
     fn normal_mode_map() {
-        assert_eq!(normal_key(0, 0x6b), NormalAct::ScrollLines(1));
-        assert_eq!(normal_key(0, 0x6a), NormalAct::ScrollLines(-1));
-        assert_eq!(normal_key(0, 0x69), NormalAct::ToInsert);
-        assert_eq!(normal_key(0, 0x77), NormalAct::NextRun);
-        assert_eq!(normal_key(0, 0x62), NormalAct::PrevRun);
-        assert_eq!(normal_key(28, 0x0d), NormalAct::Act);
-        assert_eq!(normal_key(0, 0x47), NormalAct::Bottom);
-        assert_eq!(normal_key(104, 0), NormalAct::ScrollHalfPage(1));
-        assert_eq!(normal_key(0, 0x76), NormalAct::ToggleSelect);
-        assert_eq!(normal_key(0, 0x79), NormalAct::Yank);
-        assert_eq!(normal_key(0, 0x70), NormalAct::Paste);
-        assert_eq!(normal_key(0, 0x1b), NormalAct::Collapse);
-        assert_eq!(normal_key(0, 0x7a), NormalAct::None);
+        assert_eq!(normal_key(0, 0x6b, false), NormalAct::ScrollLines(1));
+        assert_eq!(normal_key(0, 0x6a, false), NormalAct::ScrollLines(-1));
+        assert_eq!(normal_key(0, 0x69, false), NormalAct::ToInsert);
+        assert_eq!(normal_key(0, 0x77, false), NormalAct::NextRun);
+        assert_eq!(normal_key(0, 0x62, false), NormalAct::PrevRun);
+        assert_eq!(normal_key(28, 0x0d, false), NormalAct::Act);
+        assert_eq!(normal_key(0, 0x47, true), NormalAct::Bottom);
+        assert_eq!(normal_key(104, 0, false), NormalAct::ScrollHalfPage(1));
+        assert_eq!(normal_key(0, 0x76, false), NormalAct::ToggleSelect);
+        assert_eq!(normal_key(0, 0x79, false), NormalAct::Yank);
+        assert_eq!(normal_key(0, 0x70, false), NormalAct::Paste);
+        assert_eq!(normal_key(0, 0x1b, false), NormalAct::Collapse);
+        assert_eq!(normal_key(0, 0x7a, false), NormalAct::None);
+    }
+
+    // With Caps Lock on a letter comes as a capital, with Shift and without.
+    #[test]
+    fn a_command_goes_by_the_key_whatever_caps_lock_is() {
+        use crate::{help::help_key, menu::menu_key, picker::picker_key};
+        for small in 0x61..=0x7a {
+            let locked = small - 0x20;
+            assert_eq!(normal_key(0, locked, false), normal_key(0, small, false), "{small:#x}");
+            assert_eq!(menu_key(0, locked, false), menu_key(0, small, false), "{small:#x}");
+            assert_eq!(picker_key(0, locked, false), picker_key(0, small, false), "{small:#x}");
+            assert_eq!(help_key(0, locked, false), help_key(0, small, false), "{small:#x}");
+            // Only `G` is a command of its own.
+            let shifted = if locked == 0x47 { NormalAct::Bottom } else { NormalAct::None };
+            assert_eq!(normal_key(0, locked, true), shifted, "{small:#x}");
+            assert_eq!(menu_key(0, locked, true), crate::menu::MenuKey::None);
+            assert_eq!(picker_key(0, locked, true), crate::picker::PickerKey::None);
+            assert_eq!(help_key(0, locked, true), crate::help::HelpKey::None);
+        }
+        // Nothing but a letter is turned.
+        for rune in (0..0x41).chain(0x5b..0x100) {
+            assert_eq!([command_rune(rune, false), command_rune(rune, true)], [rune; 2]);
+        }
     }
 }
