@@ -1438,6 +1438,45 @@ remained silent on its readiness pipe. Tick 21 would have fallen
 at 180.3 seconds, after the machine stopped. The missing tick
 cannot prove the child was killed.
 
+### Combined Warden and card checks, 29 December
+
+The final local pair `b331ab159` includes the startup change and
+the isolated negative example. On ARM64 Linux with Rust 1.98.1 it
+passed all 271 focused host and packaging tests. The four standard
+packer outputs matched fresh builds. All 23 timer reads in those
+archives had an ISB immediately before them. The firmware query was
+identical to the `3a17dd27f` query. In each other archive only Warden
+changed. The silent server is absent from all five.
+
+| Input | Bytes | SHA-256 |
+|---|---:|---|
+| CM4 firmware query | 537100 | `c8a8be510970008606cc5442a0371f69e5e566ebf69670da283d2b3f1c2c1f7d` |
+| CM4 comparison, offline only | 986192 | `4deb2cdfed284c03a49ebd7461d97a318271de032b8a66289fdddd2f8763d9a6` |
+| QEMU comparison | 811856 | `ba6f5c696e6bddd8788c4392fd06d238baa789ddb8036b330d2e5eab65b0a125` |
+| QEMU owner and reader | 982696 | `e1c7a3fa5ebac0d2f38a34732a3eafd7869e0f9f8c2f92b1156c2da17ec8a48a` |
+| QEMU write control | 859552 | `c1b67167d01d77f9e594b455d7ce1bd756be918bb2e2531048ac87c26849e0ae` |
+
+The ordinary Warden in the separate write control has SHA-256
+`9e7c4d73b63a9c7a2ec3adf9a5ff65581c32442fbc459e7edf6786da6b3a9afe`.
+Its single unordered counter read is at `0x9044`. Unlike the four
+standard builds, this example uses an unremapped build directory.
+It differed from the one in the startup guest even in the code
+section. Changing the embedded path in a copy did not reproduce
+the earlier file. Rebuilding with just `--remap-path-prefix` from
+the new source root to the previous one reproduced the entire
+`54c4c1cba1f513a2` executable and the `8499790066ce14aa` write
+control byte for byte.
+
+Leda checked the four supplied archive hashes and ordinary Warden
+hash before starting the guests. All 15 checks passed in QEMU
+10.0.11 (`raspi4b`) with kernel `d3fbaec4fa680119` between 11:56
+and 12:00:38 UTC. Thirteen starts used an emulated card. Its bytes
+matched before and after the set. Before the reader closed its
+session, `warden-dies` found neither child and `unkept` found the
+old server. Silence was detected at 6.2 seconds in `silent-after=3`.
+The late answer in `late-after=2` was reported once at 2501 ms and
+the read succeeded. The CM4 comparison image stayed offline.
+
 ## Verification and remaining work
 
 * Review 57A on 29 December used Leda's `7b882e335` with the Warden
