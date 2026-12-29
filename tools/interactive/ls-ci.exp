@@ -175,6 +175,14 @@ lc_run_expect_hardfail "halcyon theme lint" "profile: legacy (system)" "REFUSED"
 lc_pass "I-1(g): the gate image's pinned legacy profile is named at the SYSTEM\
          tier, from the same resolution the renderers run"
 
+# A program that the console's shell starts gets an input that has ended, and a second shell is
+# one: it draws its prompt and is gone. It has to say so, because the next line goes to the first.
+lc_send "ut"
+lc_expect "ut: the input ended before anything was typed, so this shell ends" \
+    "a second shell without an input says that it ends"
+lc_run_expect "echo the-first-shell | tr a-z A-Z" "THE-FIRST-SHELL"
+lc_pass "a second shell at the console says that it ends, and the first one answers"
+
 lc_quit
 lc_pass "LS-CI ls-ci: login (LS-1) + stdout/pipeline/stderr (LS-2) + post-login\
          CAP_JIT (#139) + theme lint (TH-4c, I-1) all verified"
