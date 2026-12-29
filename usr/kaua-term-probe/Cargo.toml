@@ -20,4 +20,5 @@ inlinewire = { path = "../lib/inlinewire" }
 libhalcyon = { path = "../lib/libhalcyon" }
 interaction-native = { path = "../lib/interaction-native", features = ["qualification"] }
 libtapestry = { path = "../lib/libtapestry" }
+cornucopia = { path = "../lib/cornucopia" }
 vt = { path = "../lib/vt" }

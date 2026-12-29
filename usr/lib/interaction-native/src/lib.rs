@@ -68,6 +68,33 @@ pub fn parse_locator(value: &[u8]) -> Option<Locator<'_>> {
     Some(Locator { service, token })
 }
 
+/// Why a field of one line (an address, a name) does not take a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotOneLine {
+    /// It has a line's end in it, or at its end.
+    Break,
+    /// It has another control character: a tab, an escape.
+    Control,
+}
+
+/// Whether a field of one line takes `text`, all of it or nothing. A field asks before it
+/// changes anything, and says why when it refuses (HALCYON-INTERACTION section 6): to
+/// leave out a line's end, or to take it for Enter, would be this program's guess at what
+/// the user meant.
+pub fn one_line(text: &str) -> core::result::Result<(), NotOneLine> {
+    // Unicode's mandatory breaks (UAX 14: BK, CR, LF, NL).
+    const BREAKS: [char; 7] = [
+        '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+    ];
+    if text.contains(BREAKS) {
+        return Err(NotOneLine::Break);
+    }
+    match text.contains(char::is_control) {
+        true => Err(NotOneLine::Control),
+        false => Ok(()),
+    }
+}
+
 struct Connection<K: Kernel> {
     _scope: Scope<K>,
     fids: [Fid<K>; 2],

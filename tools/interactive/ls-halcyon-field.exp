@@ -1,0 +1,240 @@
+#!/usr/bin/expect -f
+# A field of one line in a program's own window, as a browser's address field is one, and
+# the session's clipboard (HALCYON-INTERACTION 5, 6 and 12). The program is the probe's
+# --field, which stands in for a browser until there is one.
+#
+# Image and boot, as for ls-halcyon-transcript:
+#   THYLACINE_INTERACTION_QUALIFICATION=1 THYLACINE_HALCYON_SESSION=1 \
+#     THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci --set PRIVATE_ASYNC_QUAL=y
+#   THYLACINE_INTERACTION_QUALIFICATION=1 THYLACINE_BUILD_DIR=build/kernel-private-async-qual \
+#     tools/test-interactive.sh ls-halcyon-field
+#
+# What the run must show:
+#   - The bar has the field's own mode while the field has the focus, and APP at the shell.
+#   - More than one line is refused, and so are a line with its end, a tab, and more than
+#     the field holds. Each time the field says why under its text, on the screen as well.
+#   - What it held is as it was: the next paste, which fits to the last character, is
+#     copied out again with it.
+#   - A line that a reader found in the shell takes the place of what is selected, and
+#     goes back from the field into ut's line, where it runs at Enter and not before.
+#   - No paste is Enter: the field counts those, and the count is the keyboard's alone.
+#
+# The field does not print what it holds, so that is asked by copying it out. It prints a
+# line for each frame, once the frame is on the screen and before it reports its mode.
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+set ::env(THYLACINE_GPU_RES) 1280x800
+set ::env(THYLACINE_SCALE) 100
+source [file join [file dirname [info script]] lib.exp]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+
+proc settle {seconds} {
+    lc_within $seconds {
+        -ex "FIELD-NEVER-PRINTED" {}
+        -re {EXTINCTION:} { lc_extinction_fail "the field" }
+        timeout {}
+        eof { lc_fail "EOF in the field's scenario" }
+    }
+}
+proc inject {args} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp {*}$args} e]} { lc_fail "qmp-sendtext $args: $e" }
+}
+proc key {chord} { inject -k $chord; settle 1 }
+proc type {text} { inject $text }
+proc want {re what {seconds 30}} {
+    global expect_out
+    set got ""
+    lc_within $seconds {
+        -re $re { set got $expect_out(0,string) }
+        -re {field-probe: FAIL ([^\r\n]+)[\r\n]} { lc_fail "$what: the field ended, $expect_out(1,string)" }
+        -re {EXTINCTION:} { lc_extinction_fail $what }
+        timeout { lc_fail "$what: not said" }
+        eof { lc_fail "EOF: $what" }
+    }
+    return $got
+}
+proc bar {mode} {
+    want [format {halcyond: status bar [^\r\n]* mode %s modebox} $mode] "the bar shows $mode"
+}
+# What the field shows, once it is on the screen.
+proc field {mode caret length went note what} {
+    want "field-probe: $mode caret $caret of $length went $went note \"$note\"\[\r\n\]" $what
+}
+# A picture, and in it the ink of the line under the field's text.
+proc said {name} {
+    global repo qmp
+    set out $repo/build/field-$name.png
+    if {[catch {exec $repo/tools/screendump.sh -s $qmp $out} e]} { lc_fail $e }
+    if {[catch {exec python3 $repo/tools/interactive/gfx_region.py --ink $out 0 0 1280 800 32 36 40 255 180 84} n]} { lc_fail $n }
+    lc_step "picture $out: $n pixels say why"
+    return $n
+}
+proc at_shell {} {
+    key "meta_l+left"
+    bar APP
+}
+# A click in the field: the focus, and the press without which it may not ask.
+proc at_field {} {
+    global FIELD
+    inject -p "abs $FIELD"
+    settle 1
+    foreach edge {down up} { inject -p "btn left $edge" }
+    bar NOR
+}
+proc verdict {leg} {
+    global lc_cmd_timeout expect_out
+    lc_within $lc_cmd_timeout {
+        -ex "paste-flow: $leg PASS" { lc_step "$leg passed" }
+        -ex "paste-flow: UNAVAILABLE" {
+            puts "\nLS-CI SKIP: no private ring in this kernel -- see this scenario's header for the bake"
+            lc_quit
+            exit 77
+        }
+        -re "paste-flow: FAIL $leg -- (\[^\r\n\]+)\[\r\n\]" { lc_fail "$leg: $expect_out(1,string)" }
+        -re {EXTINCTION:} { lc_extinction_fail $leg }
+        timeout { lc_fail "$leg: no verdict" }
+        eof { lc_fail "EOF at $leg" }
+    }
+}
+proc probe {verb leg text} {
+    type "kaua-term-probe --paste-flow $verb $leg '$text'\n"
+    verdict $leg
+    settle 1
+}
+# The clipboard gets `text` from the shell, and the field is asked to paste it.
+proc pasted {leg text} {
+    at_shell
+    probe put $leg $text
+    at_field
+    type " p"
+}
+
+lc_boot
+if {![info exists ::env(THYLACINE_INTERACTION_QUALIFICATION)] || $::env(THYLACINE_INTERACTION_QUALIFICATION) ne "1"} {
+    puts "\nLS-CI SKIP: requires explicit THYLACINE_INTERACTION_QUALIFICATION=1 build"
+    lc_quit
+    exit 77
+}
+lc_within $lc_boot_timeout {
+    -ex "Thylacine login: " {}
+    -re {EXTINCTION:} { lc_extinction_fail "login prompt" }
+    timeout { lc_fail "no login prompt" }
+    eof { lc_fail "EOF before login" }
+}
+lc_raw_send "michael\r" "login user"
+want {password: } "the password prompt" 60
+lc_raw_send "correct-horse-battery-staple-v1\r" "login password"
+lc_within 60 {
+    -ex "login: session compositor (halcyond) spawned" {}
+    -ex "Thylacine textual shell" {
+        puts "\nLS-CI SKIP: default (ut) image -- this scenario drives the session\
+ compositor. See this scenario's header for the bake"
+        lc_quit
+        exit 77
+    }
+    -re {EXTINCTION:} { lc_extinction_fail "session start" }
+    timeout { lc_fail "no graphical session" }
+    eof { lc_fail "EOF at session start" }
+}
+want {halcyond: status bar [^\r\n]*running false panes 2} "the welcome and the shell" 60
+settle 2
+type "kaua-term-probe --paste-flow ring ring\n"
+verdict ring
+
+# The field opens beside the shell and takes the keyboard.
+type "kaua-term-probe --field &\n"
+regexp {READY ([0-9]+ [0-9]+)} [want {field-probe: READY [0-9]+ [0-9]+[\r\n]} "the field is registered with the session"] -> FIELD
+type "thylx"
+key "backspace"
+type "a"
+field INS 5 5 0 "" "the field takes what is typed"
+key "ret"
+field INS 5 5 1 "" "and counts Enter"
+key "esc"
+field NOR 5 5 1 "" "Escape leaves its typing"
+bar NOR
+set quiet [said quiet]
+lc_pass "the field has the keyboard, and the bar its mode"
+
+# What is no line for it.
+foreach {leg text why} {
+    rows    {one%ntwo}    "MORE THAN ONE LINE"
+    ended   {one%n}       "MORE THAN ONE LINE"
+    tab     {one%ttwo}    "A CONTROL CHARACTER"
+    long    {thirty-two-characters-so-no-room}  "TOO LONG FOR THIS FIELD"
+} {
+    pasted $leg $text
+    field NOR 5 5 1 $why "$leg is refused"
+    settle 1
+    set ink [said $leg]
+    if {$ink < $quiet + 100} { lc_fail "$leg: the screen does not say why ($ink pixels, $quiet without)" }
+}
+lc_pass "rows, a line with its end, a tab and a line too long are refused, each with its reason on the screen"
+
+# One character less fits, and what was there before the refusals still is.
+pasted full {thirty-one-characters-fit-here-}
+field NOR 36 36 1 "PASTED" "a line that fits to the last character"
+type " y"
+field NOR 36 36 1 "COPIED" "Space y copies the whole field"
+at_shell
+probe same held {thylathirty-one-characters-fit-here-}
+lc_pass "a refusal changed nothing, and a line that fits is taken whole"
+
+# From the shell's text into the field, over a selection. The command says %x61 for an a, so
+# the search finds what was printed and not what was typed.
+probe say said {thylacine://%x61/field}
+key "esc"
+want {halcyond: session tile leaf=[0-9]+ history [0-9]+ rows over a [0-9]+x[0-9]+ grid} "Normal mode in the shell's tile"
+foreach c [split "/://a/field" ""] {
+    type $c
+    if {$c ne "/" || [info exists searching]} { want {halcyond: session tile leaf=[0-9]+ search ended at row [0-9]+ column [0-9]+[\r\n]} "the search, at its $c" }
+    set searching 1
+}
+type "\n"
+type "0v\$"
+type " y"
+want {halcyond: session tile leaf=[0-9]+ copy of 19 bytes} "Space y takes the line"
+want {halcyond: session clipboard Ok\([0-9]+\)} "the clipboard has it"
+type "i"
+bar APP
+at_field
+type "0v"
+bar VIS
+type "\$"
+field VIS 35 36 1 "" "the whole field is selected"
+type " p"
+field NOR 19 19 1 "PASTED" "the line takes the selection's place"
+
+# And back, into ut's line.
+type " y"
+field NOR 19 19 1 "COPIED" "the field's line is copied"
+at_shell
+type "kaua-term-probe --paste-flow mark got-"
+settle 1
+key "esc"
+type " p"
+want {halcyond: session tile leaf=[0-9]+ paste key sent} "Space p asks ut to paste"
+lc_within 3 {
+    -ex "paste-flow: got-" { lc_fail "the pasted line ran before Enter" }
+    -re {EXTINCTION:} { lc_extinction_fail "the paste into ut" }
+    timeout {}
+    eof { lc_fail "EOF at the paste into ut" }
+}
+key "ret"
+verdict got-thylacine://a/field
+lc_pass "a line went from the shell into the field, and from the field into ut's line"
+
+at_field
+type "i"
+field INS 19 19 1 "" "typing again"
+bar INS
+key "ret"
+field INS 19 19 2 "" "Enter counts, and nothing else did"
+key "esc"
+field NOR 19 19 2 "" "Escape again"
+type "q"
+want {field-probe: DONE[\r\n]} "the field closes"
+lc_pass "field: one line, refused or taken whole, and never sent by a paste"
+lc_quit
+exit 0

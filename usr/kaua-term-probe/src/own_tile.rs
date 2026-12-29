@@ -65,7 +65,7 @@ fn focused(ring: &EventRing) -> Result<u32> {
         .ok_or("no focused leaf")
 }
 /// The middle of leaf `at` as the tablet's axes count it, 0 to 32767 over the display.
-fn middle(ring: &EventRing, at: u32) -> Result<(u32, u32)> {
+pub(crate) fn middle(ring: &EventRing, at: u32) -> Result<(u32, u32)> {
     let mut text = String::new();
     relative(ring.root(), "layout", T_OREAD as u32)?
         .read_to_string(&mut text)

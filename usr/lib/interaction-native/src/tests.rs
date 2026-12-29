@@ -16,6 +16,37 @@ fn pasted(generation: u64, text: Vec<u8>) -> Event {
     Event::Pasted { generation, text }
 }
 
+#[test]
+fn a_field_of_one_line_takes_a_line_and_no_part_of_more() {
+    let lines = [
+        "",
+        " ",
+        "https://example.org/a?b=c#d",
+        "caf\u{e9} cafe\u{301} \u{d55c}",
+        "a\u{a0}b",
+    ];
+    for line in lines {
+        assert_eq!(one_line(line), Ok(()), "{line:?}");
+    }
+    let ends = [
+        "\n", "\r", "\r\n", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}",
+    ];
+    for end in ends {
+        for (before, after) in [("", ""), ("a", "b"), ("a", ""), ("", "a"), ("\t", "")] {
+            let text = format!("{before}{end}{after}");
+            assert_eq!(one_line(&text), Err(NotOneLine::Break), "{text:?}");
+        }
+    }
+    // Every other control character there is: C0, DEL and C1.
+    let others = |c: &char| c.is_control() && !"\n\r\u{b}\u{c}\u{85}".contains(*c);
+    let others: Vec<char> = ('\0'..='\u{ffff}').filter(others).collect();
+    assert_eq!(others.len(), 60);
+    for c in others {
+        let refused = one_line(&format!("a{c}b"));
+        assert_eq!(refused, Err(NotOneLine::Control), "{c:?}");
+    }
+}
+
 #[derive(Default)]
 struct Wire {
     record: Vec<u8>,

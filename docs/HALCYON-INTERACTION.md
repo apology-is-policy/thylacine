@@ -244,7 +244,10 @@ Delivery acknowledgement means insertion, not merely queueing a byte prefix.
 Into Nora it forms one undo
 transaction; into a native field it follows that field's insertion rule. A
 single-line address field rejects multiline content with a visible explanation;
-it does not navigate automatically or silently rewrite line breaks. Into ut it
+it does not navigate automatically or silently rewrite line breaks. A line's end
+at the end of the text is a line break too, so such a line is refused as well:
+neither leaving it out nor taking it for Enter is the field's to decide. The rule
+is `one_line` of the native adapter, so every field asks the same one. Into ut it
 inserts into the editable command buffer and does not submit, even with LF.
 Pasting from transcript NOR returns to live input without modifying history.
 Read-only inspection of a foreground application has no implicit writable target.

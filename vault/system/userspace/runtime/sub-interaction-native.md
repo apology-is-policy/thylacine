@@ -17,7 +17,7 @@ abis: [abi-loom-service]
 design:
   - "docs/ASYNC-SERVICE-LIFECYCLE.md \"AS-4 adoption design (November 3)\""
 created: 2026-11-03
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -55,6 +55,13 @@ private connection whatever the server is doing.
   `Pasted`, `PasteFailed`, `ModeRefused`. `Pasted` carries the text and the generation
   that text is, taken from the answer that opened the transfer: a copy that lands while
   the bytes are read makes a later generation and leaves the transfer's text alone.
+- `one_line(text)` is what a field of one line asks before it takes a pasted text: Ok, or
+  `NotOneLine::Break` for a line's end anywhere in it, the last place included, or
+  `NotOneLine::Control` for any other control character. The breaks are Unicode's mandatory
+  ones (LF, CR, VT, FF, NEL, U+2028, U+2029). It changes nothing and never offers a part:
+  the field refuses the paste and says why (HALCYON-INTERACTION section 6). The session
+  itself lets a tab and LF through and no other control character, so the rest of the list
+  is for a text that comes from somewhere else.
 - Only the thread that made the `Host` may use it, as with the ring.
 
 ## Mechanism
@@ -137,7 +144,7 @@ paste allocates its text once, and a parked write copies its record.
 
 ## Prosecution
 
-Host tests (`tests.rs`, 28) drive the adapter against [[sub-loom-native-adapter]]'s
+Host tests (`tests.rs`, 29) drive the adapter against [[sub-loom-native-adapter]]'s
 simulated kernel and a scripted server speaking real HIN1 records. Every wait goes
 through one poll loop, as a host's does, and the loop asserts that only its own poll
 reached the kernel. The sweep `a_server_that_stops_at_any_operation_...` stops the
@@ -168,16 +175,19 @@ spun on POLLHUP. See [[sub-loom-native-adapter]].
 
 ## Seams
 
-- **Up:** AS-4c's qualification mode in `kaua-term-probe`, not yet booted, and AS-4d's
-  Nora, not written. A program supplies `ThylaKernel` and opens `/srv` itself.
+- **Up:** Nora ([[sub-nora-host]]), and in `kaua-term-probe` the qualification of
+  `ls-halcyon-clipboard-async` and the field of one line that stands in for a browser's
+  (`--field`, `ls-halcyon-field`). A program supplies `ThylaKernel` and opens `/srv` itself.
+  A browser in C++ wants a C header over this crate, which is not written.
 - **Down:** the ring's futures and `Ring::poll_fd`.
 - **Sideways:** `ut` uses the C adapter instead (AS-4e), which has no `poll_fd` yet.
 
 ## Caveats
 
-1. **No guest has run this.** The route `<token>/interaction` and the private CONNECT
-   against halcyond are first exercised by `ls-halcyon-clipboard-async`, which has not
-   run. A host test cannot prove them, since the sim is a model of the kernel and the
+1. **What only a guest shows.** The route `<token>/interaction` and the private CONNECT
+   against halcyond are exercised by `ls-halcyon-clipboard-async`, green on 2026-12-29 with
+   a trusted episode at every operation, and by Nora in `ls-halcyon-paste-flow`.
+   A host test cannot prove them, since the sim is a model of the kernel and the
    server is a script.
 2. **The death of an idle connection is learnt at its next use.** Nothing is in flight
    then, so nothing tells the client. A copy or paste whose first request is lost on a bound

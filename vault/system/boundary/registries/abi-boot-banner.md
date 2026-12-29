@@ -24,6 +24,8 @@ mirrors:
   - "tools/interactive/ls-halcyon-paste-flow.exp"
   - "tools/interactive/ls-halcyon-transcript.exp"
   - "tools/interactive/ls-halcyon-seen.exp"
+  - "tools/interactive/ls-halcyon-field.exp"
+  - "tools/interactive/ls-gfx-direct-pointer.exp"
   - "tools/interactive/ls-halcyon-clipboard-restart.exp"
   - "tools/interactive/ls-halcyon-clipboard-uploads.exp"
   - "tools/interactive/ls-halcyon-paste-latency.exp"
@@ -649,9 +651,14 @@ session. It is a new mirror of the unchanged prefix.
 
 ### Clipboard restart, uploads and pictures consumers (December 29)
 
-The opt-in `ls-halcyon-clipboard-restart`, `ls-halcyon-clipboard-uploads` and `ls-halcyon-seen` scenarios fail
-on `EXTINCTION:` at every wait of their sessions. They are new mirrors of the unchanged
+The opt-in `ls-halcyon-clipboard-restart`, `ls-halcyon-clipboard-uploads`, `ls-halcyon-seen`
+and `ls-halcyon-field` scenarios fail on `EXTINCTION:` at every wait of their sessions. They are new mirrors of the unchanged
 prefix.
+
+### Pointer over a direct scanout (December 29)
+
+The `ls-gfx-direct-pointer` scenario fails on `EXTINCTION:` at every wait of its session. It is
+a new mirror of the unchanged prefix.
 
 ### Paste-latency consumer (November 17)
 

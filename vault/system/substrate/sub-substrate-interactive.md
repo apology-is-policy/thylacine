@@ -26,6 +26,8 @@ code:
   - tools/interactive/ls-halcyon-paste-flow.exp
   - tools/interactive/ls-halcyon-transcript.exp
   - tools/interactive/ls-halcyon-seen.exp
+  - tools/interactive/ls-halcyon-field.exp
+  - tools/interactive/ls-gfx-direct-pointer.exp
   - tools/interactive/gfx_differ.py
   - tools/interactive/ls-halcyon-clipboard-restart.exp
   - tools/interactive/ls-halcyon-clipboard-uploads.exp
@@ -140,6 +142,21 @@ place itself before the pointer moves on. No colour is written down in it: the c
 off the bar for each of the five modes, and the tile must have NOR's on one character, VIS's
 on what was gone over, and neither while the shell has the keys. `gfx_differ.py` counts the
 pixels of a box in which two pictures differ, and one undo in Nora must leave none.
+
+`ls-halcyon-field` boots that bake too. The probe's `--field` is a field of one line in a
+window of its own, over the adapter a program uses: the stand-in for a browser's address
+field. The probe's `put` verb gives the clipboard rows, a line with its end, a tab and a line
+that is a character too long; each is refused, and the reason is looked for on the screen as
+ink that was not there before. The field prints its mode, its caret and how often Enter was
+pressed on it, never what it holds: a copy out of it says that, and shows with the next paste
+that the refusals changed nothing. A line then goes from the shell's text into the field, over
+a selection, and back into `ut`'s line.
+
+`ls-gfx-direct-pointer` boots the gate image, where no status bar keeps the display from one
+surface. It wants the pointer over the console alone, then zooms the battery's `--cursor-demo`
+until the display is that program's own, and takes each of the five shapes from the cursor's
+plane while the scanned picture stays one colour in every pixel. A `scanout composed` line
+before the program ends is a failure, so no leg can pass over a composed screen.
 
 `ls-halcyon-clipboard-restart` boots that bake too, with the compositor's lever of
 `ls-halcyon-session-restart` armed. It copies a line, lets the compositor die, and wants the
