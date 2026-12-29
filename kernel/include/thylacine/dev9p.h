@@ -48,6 +48,7 @@
 #define THYLACINE_DEV9P_H
 
 #include <thylacine/types.h>
+#include <thylacine/poll.h>      // struct poll_waiter_list (who waits for a flush)
 #include <thylacine/spinlock.h>  // spin_lock_t (the write-behind wb_lock)
 #include <thylacine/syscall.h>   // struct t_stat (the cached-open co_stat field)
 
