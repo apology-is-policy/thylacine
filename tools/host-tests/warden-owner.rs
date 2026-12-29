@@ -463,7 +463,9 @@ pub(super) fn check(pid: i32) -> Result<Option<ExitStatus>, ()> {
             (OWNER, "board-pool-idle") if r.reaped.contains(&SERVER) => {
                 r.now >= 601_000_000
             }
-            (OWNER, "board-pool-report-lost") if r.reaped.contains(&SERVER) => {
+            (OWNER, "board-pool-report-lost" | "board-pool-hup-report-lost")
+                if r.reaped.contains(&SERVER) =>
+            {
                 r.reaped.push(pid);
                 return Err(());
             }
@@ -533,7 +535,7 @@ pub(crate) fn publish() -> Result<(), ()> {
             return Err(());
         }
         r.published = true;
-        if matches!(mode(), "board-watch-hup" | "board-pool-hup") {
+        if mode() == "board-watch-hup" || mode().starts_with("board-pool-hup") {
             r.pipes.get_mut(&6).unwrap().push_back(vec![]);
         }
         Ok(())
@@ -1403,7 +1405,15 @@ pub(super) fn wait_pool(flags: i32, word: &mut i32) -> i64 {
     }
     if round > 2 {
         assert!(!card_writer_live());
-        assert!(round <= 4);
+        let owner_first = mode() == "board-pool-hup-owner";
+        if round == 3 && owner_first {
+            // The owner was reaped first. Draining the server must not
+            // report the same watch failure a second time.
+            step(|r| r.reaped.push(SERVER));
+            *word = 73 << 8;
+            return i64::from(SERVER);
+        }
+        assert!(round <= 4 + usize::from(owner_first));
         return -1;
     }
     assert!(card_writer_live());
@@ -1415,8 +1425,19 @@ pub(super) fn wait_pool(flags: i32, word: &mut i32) -> i64 {
             libthyla_rs::service_worker::run(false);
             assert!(!card_writer_live());
             step(|r| r.withdrawn = Some(r.now));
-            *word = 73 << 8;
-            SERVER
+            // The worker has already observed the fault. The supervisor
+            // may learn of the owner or lose the wait before seeing cardfs.
+            match mode() {
+                "board-pool-hup-owner" => {
+                    *word = 1 << 8;
+                    OWNER
+                }
+                "board-pool-hup-wait-lost" => return -1,
+                _ => {
+                    *word = 73 << 8;
+                    SERVER
+                }
+            }
         }
     };
     step(|r| r.reaped.push(pid));
@@ -1588,6 +1609,31 @@ fn pool_describes_loss_only_after_join() {
             assert!(l.joined && !l.in_worker);
             assert_eq!(l.messages.matches("slot watch ended").count(), 1);
             let (before, _) = l.messages.split_once("warden: lost cardfs pid=92 code=Some(73)").unwrap();
+            assert!(before.contains(&report), "{case}: {}", l.messages);
+        });
+    }
+}
+
+#[test]
+fn pool_reports_owner_fate_after_worker_fault() {
+    // All three runs see the same EOF before the wait returns. A failed
+    // wait cannot justify claiming a reap, even after a known server exit.
+    for (case, fate, next) in [
+        ("board-pool-hup-owner", "reaped", "warden: child pid=91 exited"),
+        ("board-pool-hup-wait-lost", "untracked", "warden: cannot track cardfs pid=92"),
+        ("board-pool-hup-report-lost", "untracked", "warden: lost cardfs pid=92"),
+    ] {
+        let r = run_pool(case);
+        assert!(r.closed && r.published && r.stops.is_empty(), "{case}");
+        assert_eq!(r.withdrawn, Some(1_000_000), "{case}");
+        if case == "board-pool-hup-owner" {
+            assert_eq!(r.reaped, [OWNER, SERVER]);
+        }
+        let report = format!("warden: slot watch ended (owner pid={OWNER} {fate}): owner closed stdout");
+        event(|l| {
+            assert!(l.joined && !l.in_worker);
+            assert_eq!(l.messages.matches("slot watch ended").count(), 1, "{case}");
+            let (before, _) = l.messages.split_once(next).expect("missing wait diagnostic");
             assert!(before.contains(&report), "{case}: {}", l.messages);
         });
     }

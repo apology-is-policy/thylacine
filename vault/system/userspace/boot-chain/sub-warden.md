@@ -113,11 +113,19 @@ death closes every Warden writer.
 After audit 61, the ARM64 Linux host passed 67 clean Warden tests.
 All 129 compiled faults failed their designated test on the same
 sources. These tests simulate time, pipes, scheduling and child
-exits. The bare
-ARM64 Warden and all seven examples linked offline. The ordered
-clock helper in the CM4 query, read and writable guest programs
-contains the instruction barrier. See BOARD-CARD-WARDEN for
-guest evidence on the earlier revision and the repeat still needed.
+exits. The bare ARM64 Warden and all seven examples linked offline.
+The ordered clock helper in the CM4 query, read and writable guest programs
+contains the instruction barrier.
+
+After audit 61B the host also schedules owner EOF before the wait
+result. An owner reaped first gets one `reaped` report. A lost
+general wait or a lost targeted wait after server exit gets one
+`untracked` report. Check the reason before the ordinary reaper
+diagnostic in all three orders. All 68 clean tests passed on ARM64
+Linux. The new test caught three wrong labels that the earlier
+suite accepted. During a trusted episode a Warden log can still fit
+in the shared 8 KiB buffer. Demonstrating a blocked log requires
+exhausting that space. See BOARD-CARD-WARDEN for the guest checks.
 
 This grants no hardware to the owner. Physical writable admission
 still needs a real owner, exclusive page grants and the evidence

@@ -44,8 +44,11 @@ uses these files. The worker takes its state once, holds no lock while
 waiting and never logs or signals a PID. Carry the last verified
 reply time across handoff. Use ordered counter reads throughout the
 CM4 checks, even for adjacent timestamps. If the next check is due after
-worker startup, fail the start before publication. A console write, even one
-about some other driver, can park for the duration of a trusted episode.
+worker startup, fail the start before publication. During a trusted
+episode Warden's log calls can return immediately if the entire
+write fits in the shared 8 KiB buffer. Once a write no longer fits,
+the caller can park until the episode ends (`cons_held_put` and
+`cons_write_turn` in `kernel/cons.c`).
 Check the owner's output while idle, ask again after two seconds, and
 allow eight seconds for a whole fresh reply. A stall, bad reply, EOF,
 clock failure or cancellation closes the stop pipe before any report.
@@ -1681,8 +1684,10 @@ Separate guest results from Leda (Yap 1728) used **the earlier `62a2d6490`**.
 Five starts passed, including a 30-second panel, high, silent and
 stuck cases. The sixth saw loss on Warden death but the checker
 missed the writer's first line after the prompt. Replay with a
-corrected parser passed. There was no post-kill pool check or
-seventh start. The last observed image modification preceded the
+corrected parser passed. Leda later checked the pool from that
+sixth start (Yap 1743). All 42,342 blocks scrubbed without error and
+1,123 files were readable. The seventh start did not run.
+The last observed image modification preceded the
 notice in the loss cases. Host observation time cannot establish
 the exact guest print boundary.
 
@@ -1694,8 +1699,38 @@ line with a NUL in a recovered file. Reported both to Leda in Yap
 checks pair bounds and compares file sizes against the parsed lines.
 On the Pi all 77 cases passed. The extra replays rejected both file
 aliases, the console alias, the five extra bytes, an overwritten
-leading digit and duplicate or reordered reports. Review and the
-guest rerun with the revised broker remain outstanding.
+leading digit and duplicate or reordered reports.
+
+### Audit 61B, 29 December 2026
+
+Leda's review (Yap 1747) found no remaining defect in Warden's
+`pool.rs` or `cm4.rs` at `ae966b6ac`. F9 concerned the host tests.
+Their owner-first and lost-wait cases cancelled the worker before
+it could observe a fault, so there was no reason line to check.
+
+The new test makes the worker observe EOF and close the stop writer
+before returning a wait result. Reaping the owner first must produce
+`reaped` once, even when the server is drained immediately afterwards.
+Either losing the general wait or losing the targeted owner wait
+after server exit must produce `untracked`. Each case checks the
+owner PID, the reason and the order relative to the supervisor's
+diagnostic. No case permits a signal to an uncertain or retired PID.
+These changes affect the tests only.
+
+On the Linux Pi, each of three deliberately wrong labels passed
+all 67 tests from `ae966b6ac`. The updated suite passed 68 clean
+tests. The new test rejected all three individually compiled faults,
+one for each wait outcome. All 85 staged inputs matched the checkout.
+This follow-up ran the three new injections. The earlier 129 results
+above belong to the previous test revision.
+
+Leda reported six successful QEMU starts with `ae966b6ac` in Yap
+1750. Late, high, silent, stuck, killed and last all passed their
+pool checks. The driver still needs to demonstrate a forced report
+during the panel, a loss with the panel open and measured bounds on
+the last write. Simply holding a panel open cannot establish that a
+log would block. The test needs evidence that the buffer was full.
+The guest rerun with these stronger checks is pending.
 
 ## Verification and remaining work
 
