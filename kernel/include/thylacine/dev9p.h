@@ -262,7 +262,10 @@ struct dev9p_priv {
     // completed flushes + completed write-throughs). wb_flushers counts
     // in-flight flushes: while nonzero the run is FROZEN (no stage, no growth
     // realloc -- a flusher reads wb_buf outside the lock) and concurrent
-    // writes go write-through; readers overlay the still-visible run.
+    // writes wait on wb_waiters; readers overlay the still-visible run.
+    // wb_run numbers the runs from 1, for a wait that owes one of them. Whoever
+    // ends a flight sets wb_ended and lets the lock go by wb_unlock, which walks
+    // the list behind it.
     // wb_err latches the first flush failure (positive errno); once set,
     // every subsequent write/fsync on this fd, and its last close, returns
     // it (the voted NFS error model) and the run is dropped.
@@ -276,6 +279,11 @@ struct dev9p_priv {
     u32                       wb_len;       // staged byte count
     u64                       wb_off;       // run start offset
     u64                       wb_base;      // append anchor (valid iff wb_known)
+    u64                       wb_since;     // when the run's first byte came (valid iff wb_len)
+    u64                       wb_run;       // the newest run's number
+    struct poll_waiter_list   wb_waiters;   // who waits for a flight to end
+    bool                      wb_ended;     // one has, and the list is still to be walked
+    bool                      wb_aging;     // the ager has queued a flush of it (12.7)
     // LARDER-DESIGN 12.6 (vote M23): the open's entry while it is the file's
     // one holder on this client, and its own Spoor for a leg's reference.
     struct dev9p_wb_reg       wb_reg;
@@ -314,13 +322,19 @@ u64 dev9p_co_budget_used(void);
 #define DEV9P_WB_CAP        (256u * 1024u)
 #define DEV9P_WB_STAGE_MAX  (32u * 1024u)
 #define DEV9P_WB_BUDGET     (8u * 1024u * 1024u)
+// How old a run may get (LARDER-DESIGN 12.7).
+#define DEV9P_WB_AGE_NS     1000000000ull
+
+// The ager's thread: sleeps while nothing is held, then has each run flushed a
+// second after its first byte.
+void dev9p_wb_ager_main(void);
 
 #ifdef KERNEL_TESTS
 // Diagnostics: bytes currently held by live staged-run buffers (the global
 // wb budget's occupancy). Tests assert the charge/uncharge balance.
 u64 dev9p_wb_budget_used(void);
 
-// Diagnostics: sleeps a thread no death reaches took waiting out a peer's flush.
+// Diagnostics: waits for a peer's flush, one for each flight that was waited out.
 u64 dev9p_wb_flush_sleeps(void);
 
 // Diagnostics: runs another open's operation landed for a file's holder
@@ -343,24 +357,45 @@ void dev9p_wb_test_job(struct p9_client *cl, u64 path, bool on);
 // registers beside it, so it can stand between two holders.
 void dev9p_wb_test_job_gen(struct p9_client *cl, u64 path, u64 gen, bool on);
 u32  dev9p_wb_test_purge(struct p9_client *cl);
-// A hook run once, on the next leg that found a run held, between its look and
-// its flush, with no lock held; one run once on the next fsync of a plain file,
-// between its leg and its loss report; and a lost run recorded by hand (vote M27).
-void dev9p_wb_test_leg_window(void (*fn)(void *), void *arg);
-void dev9p_wb_test_report_window(void (*fn)(void *), void *arg);
+// One look of the ager's as if it were `now`: when the next is due, or 0. And the
+// moment the open's run began, 0 with none.
+u64  dev9p_wb_sweep_for_test(u64 now);
+// The ager's body, once: asleep until something is held, then until all of it is on
+// its way.
+void dev9p_wb_ager_turn_for_test(void);
+u64  dev9p_wb_since_for_test(struct Spoor *c);
+bool dev9p_wb_ager_armed_for_test(void);
+// A hook run once, with no lock held, the next time a thread comes to one of these.
+enum dev9p_window {
+    DEV9P_WINDOW_LOOK,      // a leg, before it looks for a holder
+    DEV9P_WINDOW_LEG,       // a leg that found a run held, between its look and its flush
+    DEV9P_WINDOW_SWEEP,     // the ager, behind its look at every holder
+    DEV9P_WINDOW_REPORT,    // an fsync of a plain file, between its leg and its loss report
+    DEV9P_WINDOW_SERVE,     // an fstat, behind the Larder's answer
+    DEV9P_WINDOWS
+};
+void dev9p_wb_test_window(enum dev9p_window w, void (*fn)(void *), void *arg);
+// Another thread's flush of c's run, by hand: it begins; it lands and nothing is held
+// behind it; it lands, and before anybody looks the file's writer has the next run in
+// the air; or a caught note has ended it, with the run kept.
+enum dev9p_flight { DEV9P_FLIGHT_BEGINS, DEV9P_FLIGHT_LANDS, DEV9P_FLIGHT_NEXT, DEV9P_FLIGHT_GIVEN_UP };
+void dev9p_wb_test_flight(struct Spoor *c, enum dev9p_flight what);
+// A lost run recorded by hand (vote M27).
 void dev9p_wb_test_loss(struct p9_client *cl, u64 path, int err);
 void dev9p_wb_test_loss_gen(struct p9_client *cl, u64 path, u64 gen, int err);
 // Close-job allocations to fail from now on (the hand-off's no-job arm); returns
 // the count it replaces.
 u32  dev9p_wb_fail_close_jobs_for_test(u32 n);
-// The runner's release, after every test: the close-job failures, the leg and
-// report windows and the budget bias a failed test left set, cleared; which
-// were, as bits.
+// Run buffers to fail likewise (a write's no-memory arm).
+u32  dev9p_wb_fail_buffers_for_test(u32 n);
+// The runner's release, after every test: the failures asked for, the windows and
+// the budget bias a failed test left set, cleared; which were, as bits, a window's
+// at its own place above DEV9P_TEST_KNOB_WINDOW.
 enum {
-    DEV9P_TEST_KNOB_CLOSE_JOB     = 1u << 0,
-    DEV9P_TEST_KNOB_LEG_WINDOW    = 1u << 1,
-    DEV9P_TEST_KNOB_REPORT_WINDOW = 1u << 2,
-    DEV9P_TEST_KNOB_BUDGET        = 1u << 3,
+    DEV9P_TEST_KNOB_CLOSE_JOB = 1u << 0,
+    DEV9P_TEST_KNOB_BUDGET    = 1u << 1,
+    DEV9P_TEST_KNOB_BUFFER    = 1u << 2,
+    DEV9P_TEST_KNOB_WINDOW    = 1u << 3,
 };
 u32  dev9p_wb_test_release_knobs(void);
 

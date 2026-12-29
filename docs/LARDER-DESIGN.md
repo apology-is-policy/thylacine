@@ -781,7 +781,9 @@ Fuchsia minfs writeback) all buffer client-side under close-to-open.
      stays visible).
 - **fstat on the staging fd** patches `size = max(server_size,
   stage_off + stage_len)` (the Go truncate-gate/buildid pattern needs the
-  post-write size mid-open). Any other stat of the file -- an fstat through
+  post-write size mid-open). The run's end is taken BEFORE the size is asked for: the
+  ager can land the run at any moment (12.7), and an answer from before that beside a run
+  that is gone would show an end that lies inside the program's own bytes. Any other stat of the file -- an fstat through
   another open, a stat by name -- first flushes the run (12.6, vote M23), so
   it reports the size, version and times after the flush.
 - **Shared-cache coherence**: the attr + page invalidates move from per-WRITE
@@ -857,19 +859,23 @@ Fuchsia minfs writeback) all buffer client-side under close-to-open.
   OUTSIDE it — blocking 9P never under a spinlock — and re-locks to retire
   the run). Flushes are **SINGLE-FLIGHT**: a second flush-needing party
   (a concurrent fsync / non-append write / wstat on a dup-shared fd)
-  yield-waits at the flush entry until the in-flight flush retires — the
-  `on_cpu`-spin class of wait (bounded by the flusher's independent
-  progress, incl. its #811 death-unwind; a yield-loop, not a Rendez, so
-  there is no park/wake surface, no single-waiter hazard, no new I-9
-  leg). Duplicate concurrent flushes are FORBIDDEN, not merely
+  waits at the flush entry until the in-flight flush retires: a timed
+  sleep that doubles to 64 ms, which nobody wakes (so there is no
+  park/wake surface, no single-waiter hazard, no new I-9 leg). The flusher
+  may be a closer with the ager's job (12.7), so a program with one thread
+  meets the wait too, for as long as the server takes; a kill ends it, and a
+  caught note ends it with EINTR, the run staged as it was. Duplicate concurrent flushes are FORBIDDEN, not merely
   idempotent: a duplicate that completes lets an ordering-dependent
   through-write land while the FIRST flusher's remaining stale chunks
   are still in flight — an interior write overlapping the frozen run
   would then be silently overwritten by the stale re-send (the
-  self-audit SA-F1 race). While a flush is in flight, a concurrent
-  APPEND goes write-through (order-free: disjoint, past the frozen
-  run's end) and a concurrent read overlays the still-visible run —
-  neither waits; only flush-needing ops do. The frozen-run rule also
+  self-audit SA-F1 race). While a flush is in flight, a concurrent read overlays
+  the still-visible run and does not wait. A concurrent APPEND waits, and is
+  held then (2026-12-28; it used to go through beside the run, as disjoint).
+  Disjoint is not order-free: the server takes requests in any order, and what
+  its clock saves between the two would keep zeros where the run belongs. For
+  the same reason an append that finds no budget or no memory goes through
+  behind the run it continues. The frozen-run rule also
   pins the buffer (no growth reallocation while a flusher reads it).
   Death mid-stage: #926 closes handles at exit → the last descriptor's close
   flushes (`dev9p_fd_close`). It can meet a holder's flush, and waits it out in
@@ -1211,6 +1217,33 @@ steps, and the model's `FlushClose` is one, so the install's guard (13) is
 pinned by a runtime test.
 
 ---
+
+### 12.7 A held run has an age (2026-12-28, POWER-DESIGN 10)
+
+12.2 bounds how much a run holds and not how long. A program that appends a line now and then to a file that it keeps open
+has its last lines, up to 256 KiB, in the kernel's memory alone for as long as it runs, and no timer of the file server's can
+see them. Linux's client, whose `cache=loose` 12.1 follows, hands such pages to its writeback after a time. Here:
+
+- **The rule.** A run is flushed no later than 1 s after its first byte was held. `wb_since` is that moment, set under `wb_lock` where
+  `wb_len` leaves 0. The bound is on the oldest byte, so appending does not put it off.
+- **It is an observing leg** (12.6) with nobody behind it: the holder's run is landed and the holder keeps staging. So it adds no new
+  way for bytes to reach the server, and a server's refusal latches on the holder and in the client's record as it does for every other leg.
+- **Who does it.** One kernel thread, the *ager*. It sleeps without a deadline while nothing is held. The first run held arms it; it then wakes at the oldest run's
+  second, walks the holders' registry, and hands each run that is due to the closer of its own session as a flush job, with a reference on the
+  holder's Spoor (`spoor_tryref`, as a leg takes it). It never waits for a server itself, so a server that does not answer keeps
+  its own session's closer and nobody else's runs.
+- **Armed once.** A stager arms the ager when it finds it unarmed, after its run is visible; the ager disarms before it looks. One of the two sees the other
+  (I-9; `specs/wb_ager.tla`: while the ager sleeps without an end, each held run has a job on its way). A job leaves no run
+  standing that it would have to be told of: on a closer a flush ends its run, landed or refused, and a refused one is lost and said so, as ever.
+- **What it costs.** A file written and closed within a second, which is nearly all of 12's mix, never meets it. A slow writer sends one
+  Twrite a second instead of none. An append made while the flush is in the air waits for it (12.2): one round trip to the server, at
+  most once a second for a file.
+- **What a power cut leaves.** Every byte of a file up to some moment, and none behind a gap: what is written through goes behind what is held.
+  Two files can be of moments up to a second apart, since one may lie in the kernel while a later write to the other has gone through.
+- **Off** with `thylacine.commit-interval=0` (POWER-DESIGN 10): the shutdown's test has to find such bytes still in the kernel. The kernel reads that word
+  by joey's rule (`dtb_bootargs_number`), so the two never disagree about whether anything is saved by the clock.
+
+Strict mounts hold nothing, so there is nothing to age.
 
 ## 13. Write-populate (G1 -- term-4; the flush installs OWN pages)
 

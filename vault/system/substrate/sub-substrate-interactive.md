@@ -537,8 +537,12 @@ build's own host file server and runs `stratum-fs` commands on it, as the system
 scenario takes the image from `THYLACINE_POOL_IMG`, its slot's own copy, never the baked one. It cuts
 the power with QEMU's own quit key and waits for the end of the file: `lc_vm_kill` ends only a machine
 behind the serial bridge, and a second machine must not start on a disk the first still has. What a
-guest's shell writes is not on the disk until something syncs (the file server saves on request
-only), so it saves a file with `mv` between two file servers before the cut. The tool refuses an
+guest's shell writes is on the disk about 6 seconds later, and before that only when something syncs,
+so it saves a file with `mv` between two file servers before the cut. A scenario that cuts the power to
+see that a program has synced switches the clock off (`lc_saves_when_asked`, which sets
+`THYLACINE_COMMIT_INTERVAL` to 0 for `run-vm.sh`; a value from outside stands): `ls-corvus-kept`,
+`ls-first-start`, `ls-nora-kept`, and `ls-power` for the shutdown's own save. `ls-power-cut` shows the clock, the kernel's and the file
+server's apart. `lc_elevate` gives a scenario a shell that holds what it asks for. The tool refuses an
 image that a machine has open: it asks for an fcntl lock itself, since QEMU's lock and the file
 server's do not see each other on Linux, and `qemu-img info` does not refuse on macOS. The lock lasts
 as long as the script or its server does, and is gone when the script returns. The library

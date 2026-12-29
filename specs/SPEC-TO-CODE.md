@@ -5037,3 +5037,18 @@ cancellation point, another cancels it, and other notes come at any time.
 
 Gate: `specs/check-note-break.sh`. Clean counts (distinct / generated): `note_break` 261 / 488,
 `note_break_data` 499 / 983. The library's half is patch 0088; `tools/test-pouch-cancel.py` runs it against a kernel of the test's own.
+
+## wb_ager.tla -- a held run has an age (operator vote 45, 2026-12-28)
+
+LARDER-DESIGN 12.7, I-9. The kernel holds what a program appends to a file, and one thread has it
+flushed a second after its first byte. That thread sleeps without an end while nothing is held.
+
+| action | binds to |
+|---|---|
+| `Begin`, `Second` | `wb_write_prepare`: the first bytes and `wb_since` under `wb_lock`; `wb_ager_arm` behind the unlock |
+| `HolderFlush` | any other flush of the run (`wb_flush_locked`) |
+| `Clear`, `Look`, `Looked`, `Wake` | `dev9p_wb_ager_main`: the flag down, `wb_sweep` over the holders' registry, `tsleep` to the time it found or `sleep` until armed |
+| `LookQueue`, `LookRefused` | `wb_sweep`: `wb_aging` up and `dev9p_lock_flush_queue`; its refusal takes the mark down and looks again a second later |
+| `Job` | `dev9p_lock_flush_job_run`: the flush and `wb_aging` down, in one hold of `wb_lock` at its end. A closer's flush ends its run, landed or lost |
+
+Gate: `specs/check-wb-ager.sh`. Clean count: 8,376 distinct. The four buggy cfgs each fire `NoneForgotten`.
