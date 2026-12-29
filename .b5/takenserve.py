@@ -11,11 +11,11 @@
 #   /breaks.js                a classic worker script that does not parse (a same-origin worker whose parse error the maker's own process reports)
 #   everything else is one letter
 import http.server, os, socketserver, sys, time
-visits = 0; counted = 0; asked = set()
+visits = 0; counted = 0; pages = 0; asked = set()
 class Answer(http.server.BaseHTTPRequestHandler):
     def do_POST(self): self.send_response(204); self.end_headers()
     def do_GET(self):
-        global visits, counted
+        global visits, counted, pages
         path = self.path.partition('?')[0]
         if path.startswith('/moved-'): self.send_response(302); self.send_header('Location', ('/slow' if path.endswith('-slow') else '/late' if path.endswith('-late') else '/none') + 'p' * int(path.split('-')[1])); self.send_header('Cache-Control', 'no-store'); self.end_headers(); return
         if path.startswith('/over/'):
@@ -26,13 +26,44 @@ class Answer(http.server.BaseHTTPRequestHandler):
         if isEmpty and 'slow' in path: time.sleep(30)
         if path.startswith('/late'): time.sleep(.6)
         body = open(os.path.join(sys.argv[1], path[1:] if path in ('/taken.html', '/stores.html', '/writes.html', '/fills.html', '/room.html') else 'plain.html'), 'rb').read() if path.endswith('.html') else b'x'
+        if path == '/counted-page.html':
+            pages += 1
+            body = b'<!doctype html><title>page %d</title>' % pages
         if path == '/breaks.js': body = b'@ will not parse @'
         elif path == '/waits.js': body = b"let go; const told = new Promise(done => { go = done; }); oninstall = event => event.waitUntil(told); onmessage = () => go(); onactivate = event => event.waitUntil(clients.claim());"
+        elif path in ('/counter.js', '/counter-corp.js'):
+            body = b"let count = 0; onconnect = event => event.ports[0].postMessage(++count)"
+        elif path == '/greeting.js':
+            # Send to the reserved client before answering its navigation.
+            body = b"""onfetch = event => {
+    if (new URL(event.request.url).pathname !== '/greeted.html') return;
+    let finish;
+    event.waitUntil(new Promise(done => { finish = done; }));
+    event.respondWith((async () => {
+        const client = await clients.get(event.resultingClientId);
+        if (!client) { finish(); return new Response('no client'); }
+        const { port1, port2 } = new MessageChannel();
+        port1.onmessage = event => {
+            port1.postMessage('worker heard ' + event.data);
+            finish();
+        };
+        client.postMessage('hello', [port2]);
+        return new Response(`<!doctype html><title>...</title><script>
+            navigator.serviceWorker.onmessage = event => {
+                const port = event.ports[0];
+                port.onmessage = reply => { document.title = reply.data; port.close(); };
+                port.postMessage(event.data + ' from page');
+            };
+        </script>`, { headers: { 'Content-Type': 'text/html' } });
+    })());
+};"""
         elif path.endswith('.js'): body = b"onmessage = event => event.waitUntil(caches.open('heard').then(cache => cache.put('/heard', new Response(event.data))));"
         if path == '/visit': visits += 1; body = b'%d' % visits
         if path == '/counted': counted += 1; body = b'%d' % counted
         self.send_response(204 if isEmpty else 200)
-        self.send_header('Content-Type', 'text/html' if path.endswith('.html') else 'text/javascript' if path.endswith('.js') else 'text/plain'); self.send_header('Cache-Control', 'max-age=600' if path == '/counted' else 'no-store'); self.send_header('Access-Control-Allow-Origin', '*'); self.end_headers()
+        if path == '/counter-corp.js': self.send_header('Cross-Origin-Embedder-Policy', 'require-corp')
+        if path == '/forget-cache': self.send_header('Clear-Site-Data', '"cache"')
+        self.send_header('Content-Type', 'text/html' if path.endswith('.html') else 'text/javascript' if path.endswith('.js') else 'text/plain'); self.send_header('Cache-Control', 'max-age=600' if path in ('/counted', '/counted-page.html') else 'no-store'); self.send_header('Access-Control-Allow-Origin', '*'); self.end_headers()
         if not isEmpty: self.wfile.write(body)
     def log_message(self, form, *words): print(self.path[:80], file=sys.stderr, flush=True)
 class Server(socketserver.ThreadingTCPServer): allow_reuse_address = daemon_threads = True

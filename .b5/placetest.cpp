@@ -58,13 +58,103 @@ static_assert(mayRunWorkersOfSite(process(false, false, empty, empty), here));
 static_assert(!mayRunWorkersOfSite(process(false, true, empty, empty), here));
 static_assert(!mayRunWorkersOfSite(process(false, false, elsewhere, empty), here));
 
+struct Key { Domain first; unsigned second; };
+struct Shared {
+    bool fetched;
+    Domain domain;
+    struct Result { struct Policy { unsigned value; } crossOriginEmbedderPolicy; } result;
+    bool connected;
+    constexpr bool didFinishFetching() const { return fetched; }
+    constexpr Domain topRegistrableDomain() const { return domain; }
+    constexpr const Result& fetchResult() const { return result; }
+    constexpr bool contextConnection() const { return connected; }
+};
+constexpr Key pending { here, 1 };
+static_assert(waitsForSharedHost(Shared { true, here, { { 1 } }, false }, pending));
+static_assert(!waitsForSharedHost(Shared { false, here, { { 1 } }, false }, pending));
+static_assert(!waitsForSharedHost(Shared { true, elsewhere, { { 1 } }, false }, pending));
+static_assert(!waitsForSharedHost(Shared { true, here, { { 2 } }, false }, pending));
+static_assert(!waitsForSharedHost(Shared { true, here, { { 1 } }, true }, pending));
+
 } // namespace WorkerOwnershipTests
 
 #ifdef EACH
 // Put behind the rule and its faulty copies by placetest.sh.
 #include "NavigationIdentifierPolicy.h"
+#include "OwnOrigin.h"
+#include <WebCore/MessagePortChannelRegistry.h>
+#include <array>
 #include <cstdio>
 #include <wtf/MainThread.h>
+
+static unsigned wrongPortAnswers()
+{
+    using namespace WebCore;
+    unsigned wrong = 0;
+    auto check = [&](bool ok, const char* name) {
+        if (!ok) {
+            printf("PLACE wrong port: %s\n", name);
+            ++wrong;
+        }
+    };
+    MessagePortChannelRegistry registry;
+    ProcessIdentifier sender { 1 }, destination { 2 };
+    MessagePortIdentifier a { sender, PortIdentifier { 1 } };
+    MessagePortIdentifier b { sender, PortIdentifier { 2 } };
+    MessagePortIdentifier unseen { sender, PortIdentifier { 3 } };
+    std::array pair { TransferredMessagePort { a, b } };
+    std::array unknown { TransferredMessagePort { unseen, b } };
+
+    registry.didCreateMessagePortChannel(a, b);
+    check(!registry.mayHandOver(pair, sender), "still held");
+    registry.didDisentangleMessagePort(a);
+    registry.recordPendingTransferOrigin(a, sender);
+    check(registry.mayHandOver(pair, sender), "released");
+    registry.recordPendingTransferDestination(a, destination);
+    check(!registry.claimPendingTransferDestination(a, sender), "other recipient");
+    check(registry.claimPendingTransferDestination(a, destination), "intended recipient");
+    check(!registry.claimPendingTransferDestination(a, destination), "already claimed");
+    registry.didEntangleLocalToRemote(a, b, destination);
+
+    check(registry.mayHandOver(unknown, sender), "unknown port has no sender claim");
+    registry.recordPendingTransferDestination(unseen, destination);
+    check(!registry.claimPendingTransferDestination(unseen, destination), "unknown port has no destination");
+    registry.didDisentangleMessagePort(b);
+    registry.recordPendingTransferOrigin(b, sender);
+    std::array twice { TransferredMessagePort { b, a }, TransferredMessagePort { b, a } };
+    check(!registry.mayHandOver(twice, sender), "twice in one message");
+    registry.recordPendingTransferDestination(b, destination);
+    registry.didCloseMessagePort(a);
+    registry.didCloseMessagePort(b);
+    check(!registry.existingChannelContainingPort(b), "last endpoint closed");
+    check(!registry.claimPendingTransferDestination(b, destination), "retired destination");
+    registry.recordPendingTransferDestination(b, destination);
+    check(!registry.claimPendingTransferDestination(b, destination), "closed channel");
+    return wrong;
+}
+
+static unsigned wrongWebsiteAnswers()
+{
+    unsigned wrong = 0;
+    auto check = [&](const char* protocol, const char* host, std::optional<uint16_t> port, bool expected) {
+        WebCore::SecurityOriginData origin { String::fromUTF8(protocol), String::fromUTF8(host), port };
+        if (WebKit::isWebsite(origin) != expected) {
+            printf("PLACE wrong website: %s %s port %u\n", protocol, host, static_cast<unsigned>(port.value_or(0)));
+            ++wrong;
+        }
+    };
+    for (auto host : { "example.com", "sub.example.com", "localhost", "127.0.0.1", "[::1]", "xn--bcher-kva.example", "example.com." }) {
+        check("http", host, std::nullopt, true);
+        check("https", host, 8443, true);
+    }
+    check("http", "example.com", 80, false);
+    check("https", "example.com", 443, false);
+    check("file", "process 1", std::nullopt, false);
+    check("ftp", "example.com", std::nullopt, false);
+    for (auto host : { "", "Example.com", "a b", "a/b", "a?b", "a#b", "a@b", "a:42", "a%62" })
+        check("https", host, std::nullopt, false);
+    return wrong;
+}
 
 namespace NavigationIdentifierTests {
 
@@ -266,7 +356,11 @@ template<class Place> static unsigned wrongAnswers(bool isLoud)
 int main()
 {
     WTF::initializeMainThread();
-    unsigned wrong = NavigationIdentifierTests::wrongAnswers();
+    unsigned wrong = wrongPortAnswers();
+    printf("PLACE %s ports: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
+    wrong = wrongWebsiteAnswers();
+    printf("PLACE %s websites: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
+    wrong = NavigationIdentifierTests::wrongAnswers();
     printf("PLACE %s navigation: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
     wrong = wrongAnswers<Place0::LocalPlace>(true);
     printf("PLACE %s 0 the rule: %u wrong answers\n", wrong ? "RED" : "ok", wrong);

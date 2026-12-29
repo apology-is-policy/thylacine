@@ -355,6 +355,17 @@ js=$counted => ~asked 2 \| $o/w\.html \| - \| 2/2
 js=$counted => ~asked 2 \| $o/w\.html \| - \| 2/2
 open=$web/v.html => v - - | web/v.html | - | 3/3
 js=$counted => asked 1 | web/v.html | - | 3/3
+js=document.title='...'; fetch('/forget-cache').then(() => { document.title = 'cleared'; }) => cleared | web/v.html | - | 3/3
+open=$other/v.html => ~v - - \| $o/v\.html \| - \| 4/4
+js=$counted => ~asked 2 \| $o/v\.html \| - \| 4/4
+open=$web/w.html => w - - | web/w.html | - | 5/5
+js=$counted => asked 3 | web/w.html | - | 5/5
+js=$counted => asked 3 | web/w.html | - | 5/5
+open=$other/w.html => ~w - - \| $o/w\.html \| - \| 6/6
+js=document.title='...'; fetch('$web/counted-page.html').then(r => r.text()).then(t => { document.title = new DOMParser().parseFromString(t, 'text/html').title; }) => ~page 1 \| $o/w\.html \| - \| 6/6
+open=$web/counted-page.html => page 2 | web/counted-page.html | - | 7/7
+open=$other/v.html => ~v - - \| $o/v\.html \| - \| 8/8
+open=$web/counted-page.html => page 2 | web/counted-page.html | - | 9/9
 STEPS
 # A worker that pages share is found by its origin, its address and its name. Local pages have none, a website has.
 joins="document.title = '...'; const worker = new SharedWorker('data:text/javascript,' + encodeURIComponent('let n = 0; onconnect = event => event.ports[0].postMessage(++n)'), 'count'); worker.onerror = () => { document.title = 'no worker'; }; worker.port.onmessage = event => { document.title = 'joined as ' + event.data; }"
@@ -363,6 +374,25 @@ open=file://$one/a.html => a - - | /one/a.html | /one/ | 1/1
 js=$joins => no worker | /one/a.html | /one/ | 1/1
 open=$web/w.html => w - - | web/w.html | - | 2/2
 js=$joins => joined as 1 | web/w.html | - | 2/2
+STEPS
+# Two windows join one counter. A second script asks for a different embedder policy.
+counter="document.title = '...'; window.counter = new SharedWorker('/counter.js'); (window.counters ??= []).push(counter); counter.onerror = () => { document.title = 'failed'; }; counter.port.onmessage = e => { document.title = 'visitor ' + e.data; }"
+run shared-counter <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=$counter => visitor 1 | web/w.html | - | 1/1
+windows= => visitor 1 | web/w.html | - | 1/1
+js=window.other = window.open('$web/v.html') => visitor 1 | web/w.html | - | 1/1
+window=1 => v - - | web/v.html | - | 1/1
+js=$counter => visitor 2 | web/v.html | - | 1/1
+js=${counter/counter.js/counter-corp.js} => visitor 1 | web/v.html | - | 1/1
+window=0 => visitor 1 | web/w.html | - | 1/1
+js=$counter => visitor 3 | web/w.html | - | 1/1
+STEPS
+# The response is delivered after the worker has sent its message. The new page must be able to answer over the port.
+run greeted <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; navigator.serviceWorker.register('/greeting.js').then(() => navigator.serviceWorker.ready).then(() => { document.title = 'ready'; }) => ready | web/w.html | - | 1/1
+open=$web/greeted.html => worker heard hello from page | web/greeted.html | - | 2/2
 STEPS
 # And when it is left for a new address: it is kept under its own entry, and comes back as it was.
 run leaves-on <<STEPS
@@ -621,10 +651,17 @@ const open = (name, version, upgrade) => new Promise((done, fail) => {
         all.oncomplete = done; all.onabort = () => fail(all.error);
     });
     base.close();
+    const indexed = await open('fill', 2, (db, all) => all.objectStore('s').createIndex('small', 'id'));
+    await new Promise((done, fail) => {
+        const lookup = indexed.transaction('s').objectStore('s').index('small').get(17);
+        lookup.onsuccess = () => lookup.result?.id === 17 ? done() : fail(new Error('small lookup'));
+        lookup.onerror = () => fail(lookup.error);
+    });
+    indexed.close();
     let kept = 'kept';
-    try { (await open('fill', 2, (db, all) => { const store = all.objectStore('s'); for (let i = 0; i < indexes; i++) store.createIndex('i' + i, 'idx'); })).close(); }
+    try { (await open('fill', 3, (db, all) => { const store = all.objectStore('s'); for (let i = 0; i < indexes; i++) store.createIndex('i' + i, 'idx'); })).close(); }
     catch (error) { kept = 'refused'; }
-    document.title = `fills-index: indexes ${kept}`;
+    document.title = `fills-index: small found, large ${kept}`;
 })().catch(error => { document.title = `fills-index: ${error}`; });
 </script>
 PAGE
@@ -633,18 +670,30 @@ cat > one/fills-cache.html <<'PAGE'
 const big = 'p'.repeat(1 << 20), most = 150;
 (async () => {
     const cache = await caches.open('fill');
+    const integrity = location.search === '?integrity';
     let kept = 0, title;
-    try { for (let n = 0; n < most; n++) { await cache.put(new Request('http://localhost/' + n + big), new Response('x')); kept = n + 1; } title = `all ${most} kept`; }
+    try {
+        for (let n = 0; n < most; n++) {
+            const url = 'http://localhost/' + n;
+            const key = integrity ? new Request(url, { integrity: big }) : new Request(url + big);
+            await cache.put(key, new Response('x'));
+            kept = n + 1;
+        }
+        title = `all ${most} kept`;
+    }
     catch (error) { title = `${error.name} at ${kept}`; }
     document.title = `fills-cache: ${title}`;
 })().catch(error => { document.title = `fills-cache: ${error}`; });
 </script>
 PAGE
 run fills-index <<STEPS
-open=file://$one/fills-index.html => fills-index: indexes refused | /one/fills-index.html | /one/ | 1/1
+open=file://$one/fills-index.html => fills-index: small found, large refused | /one/fills-index.html | /one/ | 1/1
 STEPS
 run fills-cache <<STEPS
-open=file://$one/fills-cache.html => ~fills-cache: \w+ at \d+ \| /one/fills-cache\.html \| /one/ \| 1/1
+open=file://$one/fills-cache.html => ~fills-cache: QuotaExceededError at (?:[45]\d|6[0-3]) \| /one/fills-cache\.html \| /one/ \| 1/1
+STEPS
+run fills-integrity <<STEPS
+open=file://$one/fills-cache.html?integrity => ~fills-cache: QuotaExceededError at (?:[45]\d|6[0-3]) \| /one/fills-cache\.html\?integrity \| /one/ \| 1/1
 STEPS
 # Two bodies leave just under 8 MiB for names. Each long name needs 2 MiB even with no records.
 # Keep the list short as the engine sends it back to the page whenever it changes.

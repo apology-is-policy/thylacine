@@ -474,10 +474,10 @@ index 4dff929..17b2cd6 100644
      bool isDeleteRequest() const { return m_requestType == IndexedDB::RequestType::Delete; }
  
 diff --git a/Source/WebCore/dom/messageports/MessagePortChannelRegistry.cpp b/Source/WebCore/dom/messageports/MessagePortChannelRegistry.cpp
-index 7505096..faee252 100644
+index 7505096..f8dd0d7 100644
 --- a/Source/WebCore/dom/messageports/MessagePortChannelRegistry.cpp
 +++ b/Source/WebCore/dom/messageports/MessagePortChannelRegistry.cpp
-@@ -178,6 +178,17 @@ bool MessagePortChannelRegistry::claimPendingTransferOrigin(const MessagePortIde
+@@ -178,9 +178,25 @@ bool MessagePortChannelRegistry::claimPendingTransferOrigin(const MessagePortIde
      return true;
  }
  
@@ -495,6 +495,14 @@ index 7505096..faee252 100644
  void MessagePortChannelRegistry::recordPendingTransferDestination(const MessagePortIdentifier& port, ProcessIdentifier destination)
  {
      ASSERT(isMainThread());
++#if PLATFORM(THYLACINE)
++    // Channel destruction retires the entry for each port.
++    if (!m_openChannels.contains(port))
++        return;
++#endif
+     m_pendingTransferDestinations.set(port, destination);
+ }
+ 
 diff --git a/Source/WebCore/dom/messageports/MessagePortChannelRegistry.h b/Source/WebCore/dom/messageports/MessagePortChannelRegistry.h
 index e6b3e0a..8250c2b 100644
 --- a/Source/WebCore/dom/messageports/MessagePortChannelRegistry.h
@@ -662,6 +670,123 @@ index 5e18fdb..3835cd1 100644
  
      bool isShared() const { return !m_impl->hasOneRef(); }
  
+diff --git a/Source/WebCore/workers/service/server/SWServer.cpp b/Source/WebCore/workers/service/server/SWServer.cpp
+index 8a6ba59..92235d0 100644
+--- a/Source/WebCore/workers/service/server/SWServer.cpp
++++ b/Source/WebCore/workers/service/server/SWServer.cpp
+@@ -1824,6 +1824,13 @@ void SWServer::forEachContextConnectionForRegistrableDomain(const RegistrableDom
+ 
+ void SWServer::createContextConnection(const Site& site, std::optional<ScriptExecutionContextIdentifier> serviceWorkerPageIdentifier, CrossOriginEmbedderPolicyValue workerCrossOriginEmbedderPolicy)
+ {
++#if PLATFORM(THYLACINE)
++    tryCreateContextConnection(site, serviceWorkerPageIdentifier, workerCrossOriginEmbedderPolicy, false);
++}
++
++void SWServer::tryCreateContextConnection(const Site& site, std::optional<ScriptExecutionContextIdentifier> serviceWorkerPageIdentifier, CrossOriginEmbedderPolicyValue workerCrossOriginEmbedderPolicy, bool isRetry)
++{
++#endif
+     ContextConnectionKey key { site.domain(), workerCrossOriginEmbedderPolicy };
+     ASSERT(!m_contextConnections.contains(key));
+     if (m_pendingConnectionDomains.contains(key))
+@@ -1838,7 +1845,11 @@ void SWServer::createContextConnection(const Site& site, std::optional<ScriptExe
+     }
+ 
+     m_pendingConnectionDomains.add(key);
+-    protect(*m_delegate)->createContextConnection(site, requestingProcessIdentifier, serviceWorkerPageIdentifier, workerCrossOriginEmbedderPolicy, [weakThis = WeakPtr { *this }, site, serviceWorkerPageIdentifier, workerCrossOriginEmbedderPolicy] {
++    protect(*m_delegate)->createContextConnection(site, requestingProcessIdentifier, serviceWorkerPageIdentifier, workerCrossOriginEmbedderPolicy, [weakThis = WeakPtr { *this }, site, serviceWorkerPageIdentifier, workerCrossOriginEmbedderPolicy
++#if PLATFORM(THYLACINE)
++        , isRetry
++#endif
++    ] {
+         RefPtr protectedThis = weakThis.get();
+         if (!protectedThis)
+             return;
+@@ -1852,8 +1863,31 @@ void SWServer::createContextConnection(const Site& site, std::optional<ScriptExe
+         if (protectedThis->m_contextConnections.contains(key))
+             return;
+ 
++#if PLATFORM(THYLACINE)
++        if (!isRetry) {
++            if (protectedThis->m_pendingContextDatas.contains(key) || protectedThis->m_serviceWorkerRunRequests.contains(key))
++                protectedThis->tryCreateContextConnection(site, serviceWorkerPageIdentifier, workerCrossOriginEmbedderPolicy, true);
++            return;
++        }
++
++        // Callbacks can submit fresh work. Detach both queues first, even if
++        // the domain no longer has a window. An install has no worker yet.
++        auto installs = protectedThis->m_pendingContextDatas.take(key);
++        auto runs = protectedThis->m_serviceWorkerRunRequests.take(key);
++        for (auto& data : installs) {
++            if (!data.jobDataIdentifier)
++                continue;
++            if (CheckedPtr queue = protectedThis->m_jobQueues.get(data.registration.key))
++                queue->contextConnectionFailed(*data.jobDataIdentifier);
++        }
++        for (auto& callbacks : runs.values()) {
++            for (auto& callback : callbacks)
++                callback(nullptr);
++        }
++#else
+         if (protectedThis->needsContextConnectionForRegistrableDomain(site.domain()))
+             protectedThis->createContextConnection(site, serviceWorkerPageIdentifier, workerCrossOriginEmbedderPolicy);
++#endif
+     });
+ }
+ 
+diff --git a/Source/WebCore/workers/service/server/SWServer.h b/Source/WebCore/workers/service/server/SWServer.h
+index dd407d4..974721b 100644
+--- a/Source/WebCore/workers/service/server/SWServer.h
++++ b/Source/WebCore/workers/service/server/SWServer.h
+@@ -251,6 +251,9 @@ public:
+     WEBCORE_EXPORT SWServerToContextConnection* contextConnectionForRegistrableDomain(const RegistrableDomain&, CrossOriginEmbedderPolicyValue);
+     WEBCORE_EXPORT void forEachContextConnectionForRegistrableDomain(const RegistrableDomain&, NOESCAPE const Function<void(SWServerToContextConnection&)>&);
+     WEBCORE_EXPORT void createContextConnection(const Site&, std::optional<ScriptExecutionContextIdentifier> serviceWorkerPageIdentifier, CrossOriginEmbedderPolicyValue);
++#if PLATFORM(THYLACINE)
++    void tryCreateContextConnection(const Site&, std::optional<ScriptExecutionContextIdentifier> serviceWorkerPageIdentifier, CrossOriginEmbedderPolicyValue, bool isRetry);
++#endif
+ 
+     WEBCORE_EXPORT bool isImportCompletedForOrigin(const SecurityOriginData& topOrigin) const;
+     WEBCORE_EXPORT void importRegistrationsForOrigin(const SecurityOriginData& topOrigin, CompletionHandler<void()>&&);
+diff --git a/Source/WebCore/workers/service/server/SWServerJobQueue.cpp b/Source/WebCore/workers/service/server/SWServerJobQueue.cpp
+index a550174..ddfa3dc 100644
+--- a/Source/WebCore/workers/service/server/SWServerJobQueue.cpp
++++ b/Source/WebCore/workers/service/server/SWServerJobQueue.cpp
+@@ -160,6 +160,21 @@ void SWServerJobQueue::scriptAndImportedScriptsFetchFinished(const ServiceWorker
+ }
+ 
+ // https://w3c.github.io/ServiceWorker/#update-algorithm
++#if PLATFORM(THYLACINE)
++void SWServerJobQueue::contextConnectionFailed(const ServiceWorkerJobDataIdentifier& identifier)
++{
++    if (!isCurrentlyProcessingJob(identifier))
++        return;
++
++    Ref server = m_server.get();
++    RefPtr registration = server->getRegistration(m_registrationKey);
++    server->rejectJob(firstJob(), { ExceptionCode::TypeError, "No process available for the service worker"_s });
++    if (registration && !registration->getNewestWorker())
++        registration->clear();
++    finishCurrentJob();
++}
++
++#endif
+ void SWServerJobQueue::scriptContextFailedToStart(const ServiceWorkerJobDataIdentifier& jobDataIdentifier, ServiceWorkerIdentifier, const String& message)
+ {
+     if (!isCurrentlyProcessingJob(jobDataIdentifier))
+diff --git a/Source/WebCore/workers/service/server/SWServerJobQueue.h b/Source/WebCore/workers/service/server/SWServerJobQueue.h
+index b2a0e19..0883046 100644
+--- a/Source/WebCore/workers/service/server/SWServerJobQueue.h
++++ b/Source/WebCore/workers/service/server/SWServerJobQueue.h
+@@ -56,6 +56,9 @@ public:
+ 
+     void scriptFetchFinished(const ServiceWorkerJobDataIdentifier&, const std::optional<ProcessIdentifier>&, WorkerFetchResult&&);
+     void importedScriptsFetchFinished(const ServiceWorkerJobDataIdentifier&, const Vector<std::pair<URL, ScriptBuffer>>&, const std::optional<ProcessIdentifier>&);
++#if PLATFORM(THYLACINE)
++    void contextConnectionFailed(const ServiceWorkerJobDataIdentifier&);
++#endif
+     void scriptContextFailedToStart(const ServiceWorkerJobDataIdentifier&, ServiceWorkerIdentifier, const String& message);
+     void scriptContextStarted(const ServiceWorkerJobDataIdentifier&, ServiceWorkerIdentifier);
+     void didFinishInstall(const ServiceWorkerJobDataIdentifier&, SWServerWorker&, bool wasSuccessful);
 diff --git a/Source/WebCore/workers/service/server/SWServerToContextConnection.cpp b/Source/WebCore/workers/service/server/SWServerToContextConnection.cpp
 index bdbdeca..f63f2a8 100644
 --- a/Source/WebCore/workers/service/server/SWServerToContextConnection.cpp
@@ -843,7 +968,7 @@ index d73a71c..aaa6bb1 100644
      ASSERT(channelsForOriginIterator != m_broadcastChannels.end());
      if (channelsForOriginIterator == m_broadcastChannels.end())
 diff --git a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
-index 4ce5076..86f94e9 100644
+index 4ce5076..93ce6d8 100644
 --- a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
 @@ -75,6 +75,9 @@
@@ -1165,6 +1290,22 @@ index 4ce5076..86f94e9 100644
      Vector<Ref<BlobDataFileReference>> fileReferences;
      for (auto& url : blobURLs)
          fileReferences.appendVector(session->blobRegistry().filesInBlob({ { }, url }));
+@@ -1724,8 +1892,14 @@ void NetworkConnectionToWebProcess::establishSharedWorkerContextConnection(WebPa
+     if (CheckedPtr session = networkSession()) {
+         auto allowCookieAccess = session->networkProcess().allowsFirstPartyForCookies(webProcessIdentifier(), site.domain());
+         MESSAGE_CHECK_COMPLETION(allowCookieAccess != NetworkProcess::AllowCookieAccess::Terminate, completionHandler());
+-        if (CheckedPtr swServer = session->sharedWorkerServer())
++        if (CheckedPtr swServer = session->sharedWorkerServer()) {
++#if PLATFORM(THYLACINE)
++            // The browser answers our request only after the host receives this reply.
++            MESSAGE_CHECK_COMPLETION(swServer->hasPendingConnectionDomain({ site.domain(), crossOriginEmbedderPolicy }), completionHandler());
++            MESSAGE_CHECK_COMPLETION(!swServer->contextConnectionForRegistrableDomain(site.domain(), crossOriginEmbedderPolicy), completionHandler());
++#endif
+             m_sharedWorkerContextConnection = WebSharedWorkerServerToContextConnection::create(*this, WTF::move(site), *swServer, crossOriginEmbedderPolicy);
++        }
+     }
+     completionHandler();
+ }
 diff --git a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.h b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.h
 index 08c63d6..dcb2595 100644
 --- a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.h
@@ -1197,10 +1338,20 @@ index 08c63d6..dcb2595 100644
      HashSet<String> m_allowedFilePaths;
  #if ENABLE(IPC_TESTING_API)
 diff --git a/Source/WebKit/NetworkProcess/NetworkProcess.cpp b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
-index 9a1a08d..dea94de 100644
+index 9a1a08d..1661e61 100644
 --- a/Source/WebKit/NetworkProcess/NetworkProcess.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
-@@ -446,6 +446,11 @@ void NetworkProcess::createNetworkConnectionToWebProcess(ProcessIdentifier ident
+@@ -26,6 +26,9 @@
+ 
+ #include "config.h"
+ #include "NetworkProcess.h"
++#if PLATFORM(THYLACINE)
++#include "OwnOrigin.h"
++#endif
+ 
+ #include "ArgumentCoders.h"
+ #include "Attachment.h"
+@@ -446,6 +449,11 @@ void NetworkProcess::createNetworkConnectionToWebProcess(ProcessIdentifier ident
  
      m_pagesWithRelaxedThirdPartyCookieBlocking.addAll(parameters.pagesWithRelaxedThirdPartyCookieBlocking);
  
@@ -1212,11 +1363,75 @@ index 9a1a08d..dea94de 100644
      for (auto pageID : parameters.allowedWebPageProxyIdentifiers)
          addAllowedWebPageProxyIdentifier(identifier, pageID, [] { });
  
+@@ -2110,11 +2118,26 @@ void NetworkProcess::deleteWebsiteDataForOrigin(PAL::SessionID sessionID, Option
+         if (CheckedPtr networkStorageSession = storageSession(sessionID))
+             networkStorageSession->deleteCookies(origin, [clearTasksHandler] { });
+     }
++#if PLATFORM(THYLACINE)
++    // Use the same key as ResourceRequestBase::cachePartition, including
++    // for the site's own responses. A website never clears the empty part.
++    RegistrableDomain topDomain;
++    if (websiteDataTypes.contains(WebsiteDataType::DiskCache)) {
++        if (isWebsite(origin.topOrigin))
++            topDomain = RegistrableDomain { origin.topOrigin };
++        if (topDomain.isEmpty())
++            websiteDataTypes.remove(WebsiteDataType::DiskCache);
++    }
++#endif
+     if (websiteDataTypes.contains(WebsiteDataType::DiskCache) && !sessionID.isEphemeral() && session) {
+         if (RefPtr cache = session->cache()) {
+             Vector<NetworkCache::Key> cacheKeysToDelete;
++#if PLATFORM(THYLACINE)
++            String cachePartition = topDomain.string();
++#else
+             RegistrableDomain topDomain = RegistrableDomain::uncheckedCreateFromHost(origin.topOrigin.host());
+             String cachePartition = origin.clientOrigin == origin.topOrigin ? emptyString() : (topDomain.isEmpty() ? emptyString() : topDomain.string());
++#endif
+             bool shouldClearAllEntriesInPartition = origin.clientOrigin == origin.topOrigin;
+             cache->traverse(cachePartition, [cache, clearTasksHandler, shouldClearAllEntriesInPartition, origin = origin.clientOrigin, cachePartition, cacheKeysToDelete = WTF::move(cacheKeysToDelete)](auto* traversalEntry) mutable {
+                 if (traversalEntry) {
 diff --git a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
-index 027b1ff..1b5053e 100644
+index 027b1ff..1aa9bc6 100644
 --- a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
-@@ -418,6 +418,15 @@ void NetworkResourceLoader::startNetworkLoad(ResourceRequest&& request, FirstLoa
+@@ -25,6 +25,9 @@
+ 
+ #include "config.h"
+ #include "NetworkResourceLoader.h"
++#if PLATFORM(THYLACINE)
++#include "OwnOrigin.h"
++#endif
+ 
+ #include "ArgumentCoders.h"
+ #include "EarlyHintsResourceLoader.h"
+@@ -200,6 +203,10 @@ bool NetworkResourceLoader::canUseCache(const ResourceRequest& request) const
+ 
+     if (!request.url().protocolIsInHTTPFamily())
+         return false;
++#if PLATFORM(THYLACINE)
++    if (!hasWebsitePartition(request.firstPartyForCookies()))
++        return false;
++#endif
+     if (originalRequest().cachePolicy() == WebCore::ResourceRequestCachePolicy::DoNotUseAnyCache)
+         return false;
+ 
+@@ -315,6 +322,7 @@ void NetworkResourceLoader::retrieveCacheEntry(const ResourceRequest& request)
+ 
+     Ref protectedThis { *this };
+     RefPtr cache = m_cache;
++#if !PLATFORM(THYLACINE)
+     if (isMainFrameLoad()) {
+         ASSERT(m_parameters.options.mode == FetchOptions::Mode::Navigate);
+         if (CheckedPtr session = connectionToWebProcess().networkProcess().networkSession(sessionID())) {
+@@ -335,6 +343,7 @@ void NetworkResourceLoader::retrieveCacheEntry(const ResourceRequest& request)
+             }
+         }
+     }
++#endif
+ 
+     LOADER_RELEASE_LOG("retrieveCacheEntry: Checking the HTTP disk cache");
+     cache->retrieve(request, globalFrameID(), m_parameters.isNavigatingToAppBoundDomain, m_parameters.allowPrivacyProxy, m_parameters.advancedPrivacyProtections, [weakThis = WeakPtr { *this }, request = ResourceRequest { request }](auto entry, auto info) mutable {
+@@ -418,6 +427,15 @@ void NetworkResourceLoader::startNetworkLoad(ResourceRequest&& request, FirstLoa
          }
  #endif // ENABLE(BLOCKING_OF_LOCAL_FILE_LOADS_WITHOUT_SANDBOX_EXTENSION)
  
@@ -1232,7 +1447,36 @@ index 027b1ff..1b5053e 100644
      if (load == FirstLoad::Yes) {
          consumeSandboxExtensions();
  
-@@ -2204,6 +2213,15 @@ void NetworkResourceLoader::startWithServiceWorker()
+@@ -891,6 +909,15 @@ void NetworkResourceLoader::processClearSiteDataHeader(const WebCore::ResourceRe
+         origin
+     };
+ 
++#if PLATFORM(THYLACINE)
++    if (typesToRemove.contains(WebsiteDataType::DiskCache)) {
++        // The current request carries the partition also after a redirect.
++        auto& request = m_networkLoad ? m_networkLoad->currentRequest() : originalRequest();
++        if ((!m_parameters.topOrigin && !isMainFrameLoad()) || !hasWebsitePartition(request.firstPartyForCookies())
++            || !isWebsite(clientOrigin.topOrigin) || RegistrableDomain { clientOrigin.topOrigin } != RegistrableDomain { request.firstPartyForCookies() })
++            typesToRemove.remove(WebsiteDataType::DiskCache);
++    }
++#endif
+     auto callbackAggregator = CallbackAggregator::create([weakThis = WeakPtr { *this }, completionHandler = WTF::move(completionHandler)]() mutable {
+         RefPtr protectedThis = weakThis.get();
+         if (!protectedThis)
+@@ -2161,7 +2188,12 @@ void NetworkResourceLoader::logSlowCacheRetrieveIfNeeded(const NetworkCache::Cac
+ 
+ bool NetworkResourceLoader::isCrossOriginPrefetch() const
+ {
++#if PLATFORM(THYLACINE)
++    // This port only uses the partitioned HTTP cache.
++    return false;
++#else
+     return parameters().isInitiatorPrefetch && !protect(m_parameters.sourceOrigin)->canRequest(originalRequest().url(), connectionToWebProcess().originAccessPatterns());
++#endif
+ }
+ 
+ void NetworkResourceLoader::setWorkerStart(MonotonicTime value)
+@@ -2204,6 +2236,15 @@ void NetworkResourceLoader::startWithServiceWorker()
  {
      LOADER_RELEASE_LOG("startWithServiceWorker:");
  
@@ -1307,8 +1551,48 @@ index 949f388..dd9cabc 100644
      static Ref<ServiceWorkerFetchTask> create(WebSWServerConnection&, NetworkResourceLoader&, WebCore::ResourceRequest&&, WebCore::SWServerConnectionIdentifier, WebCore::ServiceWorkerIdentifier, WebCore::SWServerRegistration&, NetworkSession*, bool isWorkerReady, bool shouldRaceNetworkAndFetchHandler);
  
      ~ServiceWorkerFetchTask();
+diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWRegistrationStore.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWRegistrationStore.cpp
+index e72f3b3..49b6167 100644
+--- a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWRegistrationStore.cpp
++++ b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWRegistrationStore.cpp
+@@ -27,6 +27,10 @@
+ #include "WebSWRegistrationStore.h"
+ 
+ #include "NetworkStorageManager.h"
++#if PLATFORM(THYLACINE)
++#include "OwnOrigin.h"
++#include <WebCore/ServiceWorkerContextData.h>
++#endif
+ #include <WebCore/SWServer.h>
+ #include <wtf/TZoneMallocInlines.h>
+ 
+@@ -76,10 +80,24 @@ void WebSWRegistrationStore::closeFiles(CompletionHandler<void()>&& callback)
+ 
+ void WebSWRegistrationStore::importRegistrationsForOrigin(const WebCore::SecurityOriginData& topOrigin, CompletionHandler<void(std::optional<Vector<WebCore::ServiceWorkerContextData>>&&)>&& callback)
+ {
++#if PLATFORM(THYLACINE)
++    RefPtr manager = m_manager.get();
++    if (!manager || !isWebsite(topOrigin))
++        return callback(std::nullopt);
++
++    // Check both storage layouts at the same boundary. A restored worker
++    // can later request a script update using its registration's top origin.
++    manager->importServiceWorkerRegistrationsForOrigin(topOrigin, [topOrigin, callback = WTF::move(callback)](auto&& registrations) mutable {
++        if (registrations)
++            registrations->removeAllMatching([&](auto& data) { return data.registration.key.topOrigin() != topOrigin; });
++        callback(WTF::move(registrations));
++    });
++#else
+     if (RefPtr manager = m_manager)
+         manager->importServiceWorkerRegistrationsForOrigin(topOrigin, WTF::move(callback));
+     else
+         callback(std::nullopt);
++#endif
+ }
+ 
+ void WebSWRegistrationStore::importOriginList(CompletionHandler<void(std::optional<HashSet<WebCore::ClientOrigin>>&&)>&& callback)
 diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.cpp
-index 09ea8b9..14e6561 100644
+index 09ea8b9..19d4b28 100644
 --- a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.cpp
 +++ b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.cpp
 @@ -47,6 +47,9 @@
@@ -1401,7 +1685,45 @@ index 09ea8b9..14e6561 100644
      if (!registration)
          return completionHandler(false);
  
-@@ -538,7 +555,11 @@ void WebSWServerConnection::registerServiceWorkerClient(WebCore::ClientOrigin&&
+@@ -485,6 +502,19 @@ void WebSWServerConnection::scheduleUnregisterJobInServer(ServiceWorkerJobIdenti
+     server->scheduleUnregisterJob(ServiceWorkerJobDataIdentifier { identifier(), jobIdentifier }, *registration, contextIdentifier, WTF::move(clientURL));
+ }
+ 
++#if PLATFORM(THYLACINE)
++void WebSWServerConnection::deliverToServiceWorkerClient(ScriptExecutionContextIdentifier destination, const MessageWithMessagePorts& message, const ServiceWorkerData& source, const SecurityOriginData& origin)
++{
++    // A client created by navigation can receive its first ports as soon
++    // as it registers. Record delivery immediately before either send.
++    Ref process = networkProcess();
++    CheckedRef registry = process->messagePortChannelRegistry();
++    for (auto& port : message.transferredPorts)
++        registry->recordPendingTransferDestination(port.first, destination.processIdentifier());
++    send(Messages::WebSWClientConnection::PostMessageToServiceWorkerClient { destination, message, source, origin }, 0);
++}
++
++#endif
+ void WebSWServerConnection::postMessageToServiceWorkerClient(ScriptExecutionContextIdentifier destinationContextIdentifier, const MessageWithMessagePorts& message, ServiceWorkerIdentifier sourceIdentifier, const SecurityOriginData& sourceOrigin)
+ {
+     RefPtr server = this->server();
+@@ -492,6 +522,9 @@ void WebSWServerConnection::postMessageToServiceWorkerClient(ScriptExecutionCont
+         return;
+ 
+     server->postMessageToServiceWorkerClient(destinationContextIdentifier, message, sourceIdentifier, sourceOrigin, [protectedThis = Ref { *this }] (auto destinationContextIdentifier, auto& message, auto sourceServiceWorkerData, auto& sourceOrigin) {
++#if PLATFORM(THYLACINE)
++        protectedThis->deliverToServiceWorkerClient(destinationContextIdentifier, message, sourceServiceWorkerData, sourceOrigin);
++#else
+         // PostMessageToServiceWorkerClient follows a different flow than normal MessagePort post message.
+         // We pre-record the destination so impending message checks pass.
+         Ref networkProcess = protectedThis->networkProcess();
+@@ -499,6 +532,7 @@ void WebSWServerConnection::postMessageToServiceWorkerClient(ScriptExecutionCont
+         for (auto& transferredPort : message.transferredPorts)
+             registry->recordPendingTransferDestination(transferredPort.first, destinationContextIdentifier.processIdentifier());
+         protectedThis->send(Messages::WebSWClientConnection::PostMessageToServiceWorkerClient { destinationContextIdentifier, message, sourceServiceWorkerData, sourceOrigin }, 0);
++#endif
+     });
+ }
+ 
+@@ -538,7 +572,11 @@ void WebSWServerConnection::registerServiceWorkerClient(WebCore::ClientOrigin&&
      if (!checkTopOrigin(clientOrigin.topOrigin))
          return;
  
@@ -1414,7 +1736,19 @@ index 09ea8b9..14e6561 100644
  }
  
  void WebSWServerConnection::registerServiceWorkerClientInternal(WebCore::ClientOrigin&& clientOrigin, ServiceWorkerClientData&& data, const std::optional<ServiceWorkerRegistrationIdentifier>& controllingServiceWorkerRegistrationIdentifier, String&& userAgent, WebCore::SWServer::IsBeingCreatedClient isBeingCreatedClient)
-@@ -675,7 +696,7 @@ void WebSWServerConnection::subscribeToPushService(WebCore::ServiceWorkerRegistr
+@@ -563,7 +601,11 @@ void WebSWServerConnection::registerServiceWorkerClientInternal(WebCore::ClientO
+ 
+     if (isBeingCreatedClient == SWServer::IsBeingCreatedClient::No) {
+         for (auto&& pendingMessage : server->releaseServiceWorkerClientPendingMessage(data.identifier))
++#if PLATFORM(THYLACINE)
++            deliverToServiceWorkerClient(data.identifier, pendingMessage.message, pendingMessage.sourceData, pendingMessage.sourceOrigin);
++#else
+             send(Messages::WebSWClientConnection::PostMessageToServiceWorkerClient { data.identifier, pendingMessage.message, pendingMessage.sourceData, pendingMessage.sourceOrigin }, 0);
++#endif
+     }
+ 
+     server->registerServiceWorkerClient(WTF::move(clientOrigin), WTF::move(data), controllingServiceWorkerRegistrationIdentifier, WTF::move(userAgent), isBeingCreatedClient);
+@@ -675,7 +717,7 @@ void WebSWServerConnection::subscribeToPushService(WebCore::ServiceWorkerRegistr
          return;
      }
  
@@ -1423,7 +1757,7 @@ index 09ea8b9..14e6561 100644
      if (!registration) {
          completionHandler(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, "Subscribing for push requires an active service worker"_s }));
          return;
-@@ -712,7 +733,7 @@ void WebSWServerConnection::unsubscribeFromPushService(WebCore::ServiceWorkerReg
+@@ -712,7 +754,7 @@ void WebSWServerConnection::unsubscribeFromPushService(WebCore::ServiceWorkerReg
          return;
      }
  
@@ -1432,7 +1766,7 @@ index 09ea8b9..14e6561 100644
      if (!registration) {
          completionHandler(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, "Unsubscribing from push requires a service worker"_s }));
          return;
-@@ -741,7 +762,7 @@ void WebSWServerConnection::getPushSubscription(WebCore::ServiceWorkerRegistrati
+@@ -741,7 +783,7 @@ void WebSWServerConnection::getPushSubscription(WebCore::ServiceWorkerRegistrati
          return;
      }
  
@@ -1441,7 +1775,7 @@ index 09ea8b9..14e6561 100644
      if (!registration) {
          completionHandler(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, "Getting push subscription requires a service worker"_s }));
          return;
-@@ -770,7 +791,7 @@ void WebSWServerConnection::getPushPermissionState(WebCore::ServiceWorkerRegistr
+@@ -770,7 +812,7 @@ void WebSWServerConnection::getPushPermissionState(WebCore::ServiceWorkerRegistr
          return;
      }
  
@@ -1450,7 +1784,7 @@ index 09ea8b9..14e6561 100644
      if (!registration) {
          completionHandler(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, "Getting push permission state requires a service worker"_s }));
          return;
-@@ -802,7 +823,7 @@ void WebSWServerConnection::terminateWorkerFromClient(ServiceWorkerIdentifier se
+@@ -802,7 +844,7 @@ void WebSWServerConnection::terminateWorkerFromClient(ServiceWorkerIdentifier se
      RefPtr server = this->server();
      if (!server)
          return callback();
@@ -1459,7 +1793,7 @@ index 09ea8b9..14e6561 100644
      if (!worker)
          return callback();
      worker->terminate(WTF::move(callback));
-@@ -810,7 +831,12 @@ void WebSWServerConnection::terminateWorkerFromClient(ServiceWorkerIdentifier se
+@@ -810,7 +852,12 @@ void WebSWServerConnection::terminateWorkerFromClient(ServiceWorkerIdentifier se
  
  void WebSWServerConnection::whenServiceWorkerIsTerminatedForTesting(WebCore::ServiceWorkerIdentifier identifier, CompletionHandler<void()>&& completionHandler)
  {
@@ -1472,7 +1806,7 @@ index 09ea8b9..14e6561 100644
      if (!worker || worker->isNotRunning())
          return completionHandler();
      worker->whenTerminated(WTF::move(completionHandler));
-@@ -877,7 +903,7 @@ void WebSWServerConnection::enableNavigationPreload(WebCore::ServiceWorkerRegist
+@@ -877,7 +924,7 @@ void WebSWServerConnection::enableNavigationPreload(WebCore::ServiceWorkerRegist
          callback(ExceptionData { ExceptionCode::InvalidStateError, "No server"_s });
          return;
      }
@@ -1481,7 +1815,7 @@ index 09ea8b9..14e6561 100644
      if (!registration) {
          callback(ExceptionData { ExceptionCode::InvalidStateError, "No registration"_s });
          return;
-@@ -892,7 +918,7 @@ void WebSWServerConnection::disableNavigationPreload(WebCore::ServiceWorkerRegis
+@@ -892,7 +939,7 @@ void WebSWServerConnection::disableNavigationPreload(WebCore::ServiceWorkerRegis
          callback(ExceptionData { ExceptionCode::InvalidStateError, "No server"_s });
          return;
      }
@@ -1490,7 +1824,7 @@ index 09ea8b9..14e6561 100644
      if (!registration) {
          callback(ExceptionData { ExceptionCode::InvalidStateError, "No registration"_s });
          return;
-@@ -907,7 +933,7 @@ void WebSWServerConnection::setNavigationPreloadHeaderValue(WebCore::ServiceWork
+@@ -907,7 +954,7 @@ void WebSWServerConnection::setNavigationPreloadHeaderValue(WebCore::ServiceWork
          callback(ExceptionData { ExceptionCode::InvalidStateError, "No server"_s });
          return;
      }
@@ -1499,7 +1833,7 @@ index 09ea8b9..14e6561 100644
      if (!registration) {
          callback(ExceptionData { ExceptionCode::InvalidStateError, "No registration"_s });
          return;
-@@ -922,7 +948,7 @@ void WebSWServerConnection::getNavigationPreloadState(WebCore::ServiceWorkerRegi
+@@ -922,7 +969,7 @@ void WebSWServerConnection::getNavigationPreloadState(WebCore::ServiceWorkerRegi
          callback(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, { } }));
          return;
      }
@@ -1508,7 +1842,7 @@ index 09ea8b9..14e6561 100644
      if (!registration) {
          callback(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, { } }));
          return;
-@@ -980,7 +1006,7 @@ void WebSWServerConnection::addCookieChangeSubscriptions(WebCore::ServiceWorkerR
+@@ -980,7 +1027,7 @@ void WebSWServerConnection::addCookieChangeSubscriptions(WebCore::ServiceWorkerR
          callback({ });
          return;
      }
@@ -1517,7 +1851,7 @@ index 09ea8b9..14e6561 100644
      if (!registration) {
          SWSERVERCONNECTION_RELEASE_LOG_ERROR("AddCookieChangeSubscriptions: Did not handle because no valid registration for registration identifier %" PRIu64, registrationIdentifier.toUInt64());
          // FIXME: Spec is not clear about this case at this point and wpt test expects no error (https://github.com/WICG/cookie-store/issues/237).
-@@ -999,7 +1025,7 @@ void WebSWServerConnection::removeCookieChangeSubscriptions(WebCore::ServiceWork
+@@ -999,7 +1046,7 @@ void WebSWServerConnection::removeCookieChangeSubscriptions(WebCore::ServiceWork
          callback({ });
          return;
      }
@@ -1526,7 +1860,7 @@ index 09ea8b9..14e6561 100644
      if (!registration) {
          SWSERVERCONNECTION_RELEASE_LOG_ERROR("RemoveCookieChangeSubscriptions: Did not handle because no valid registration for registration identifier %" PRIu64, registrationIdentifier.toUInt64());
          // FIXME: Spec is not clear about this case at this point and wpt test expects no error (https://github.com/WICG/cookie-store/issues/237).
-@@ -1018,7 +1044,7 @@ void WebSWServerConnection::cookieChangeSubscriptions(WebCore::ServiceWorkerRegi
+@@ -1018,7 +1065,7 @@ void WebSWServerConnection::cookieChangeSubscriptions(WebCore::ServiceWorkerRegi
          callback({ });
          return;
      }
@@ -1535,7 +1869,7 @@ index 09ea8b9..14e6561 100644
      if (!registration) {
          SWSERVERCONNECTION_RELEASE_LOG_ERROR("CookieChangeSubscriptions: Did not handle because no valid registration for registration identifier %" PRIu64, registrationIdentifier.toUInt64());
          // FIXME: Spec is not clear about this case at this point and wpt test expects no error (https://github.com/WICG/cookie-store/issues/237).
-@@ -1036,6 +1062,10 @@ void WebSWServerConnection::addRoutes(WebCore::ServiceWorkerRegistrationIdentifi
+@@ -1036,6 +1083,10 @@ void WebSWServerConnection::addRoutes(WebCore::ServiceWorkerRegistrationIdentifi
          callback(makeUnexpected(WebCore::ExceptionData { ExceptionCode::TypeError, "Internal error"_s }));
          return;
      }
@@ -1546,7 +1880,7 @@ index 09ea8b9..14e6561 100644
      server->addRoutes(registrationIdentifier, WTF::move(routes), WTF::move(callback));
  }
  
-@@ -1059,6 +1089,49 @@ void WebSWServerConnection::reportNetworkUsageToWorkerClient(WebCore::ScriptExec
+@@ -1059,6 +1110,49 @@ void WebSWServerConnection::reportNetworkUsageToWorkerClient(WebCore::ScriptExec
  }
  #endif
  
@@ -1597,10 +1931,20 @@ index 09ea8b9..14e6561 100644
  {
      MESSAGE_CHECK_WITH_RETURN_VALUE(!origin.isNull(), false);
 diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.h b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.h
-index 095bada..7ec94eb 100644
+index 095bada..ffba4b5 100644
 --- a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.h
 +++ b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.h
-@@ -178,6 +178,15 @@ private:
+@@ -140,6 +140,9 @@ private:
+     void whenServiceWorkerIsTerminatedForTesting(WebCore::ServiceWorkerIdentifier, CompletionHandler<void()>&&);
+ 
+     void postMessageToServiceWorkerClient(WebCore::ScriptExecutionContextIdentifier destinationContextIdentifier, const WebCore::MessageWithMessagePorts&, WebCore::ServiceWorkerIdentifier sourceServiceWorkerIdentifier, const WebCore::SecurityOriginData&) final;
++#if PLATFORM(THYLACINE)
++    void deliverToServiceWorkerClient(WebCore::ScriptExecutionContextIdentifier, const WebCore::MessageWithMessagePorts&, const WebCore::ServiceWorkerData&, const WebCore::SecurityOriginData&);
++#endif
+ 
+     void contextConnectionCreated(WebCore::SWServerToContextConnection&) final;
+     void updateBackgroundFetchRegistration(const WebCore::BackgroundFetchInformation&) final;
+@@ -178,6 +181,15 @@ private:
  #endif
  
      bool checkTopOrigin(const WebCore::SecurityOriginData&);
@@ -1710,31 +2054,159 @@ index 9c30d97..5c0ac1d 100644
      if (!worker) {
          callback(makeUnexpected(ExceptionData { ExceptionCode::TypeError, "no service worker"_s }));
          return;
-diff --git a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp
-index 307f66f..8b24107 100644
---- a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp
-+++ b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp
-@@ -35,6 +35,9 @@
+diff --git a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServer.cpp b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServer.cpp
+index cf085c2..202c0d5 100644
+--- a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServer.cpp
++++ b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServer.cpp
+@@ -33,9 +33,15 @@
+ #include "NetworkSession.h"
+ #include "RemoteWorkerType.h"
  #include "WebSharedWorker.h"
- #include "WebSharedWorkerObjectConnectionMessages.h"
- #include "WebSharedWorkerServer.h"
++#if PLATFORM(THYLACINE)
++#include "WorkerOwnership.h"
++#endif
+ #include "WebSharedWorkerServerConnection.h"
+ #include "WebSharedWorkerServerToContextConnection.h"
+ #include <WebCore/RegistrableDomain.h>
 +#if PLATFORM(THYLACINE)
 +#include <WebCore/ResourceError.h>
 +#endif
  #include <WebCore/Site.h>
  #include <WebCore/WorkerFetchResult.h>
+ #include <WebCore/WorkerOptions.h>
+@@ -79,6 +85,11 @@ void WebSharedWorkerServer::requestSharedWorker(WebCore::SharedWorkerKey&& share
+             if (RefPtr serverConnection = m_connections.get(sharedWorkerObjectIdentifier.processIdentifier()))
+                 serverConnection->notifyWorkerObjectOfLoadCompletion(sharedWorkerObjectIdentifier, { });
+         }
++#if PLATFORM(THYLACINE)
++        // An existing worker can be waiting for its replacement host.
++        if (!sharedWorker->contextConnection())
++            return;
++#endif
+         if (sharedWorker->isRunning()) {
+             RefPtr contextConnection = sharedWorker->contextConnection();
+             ASSERT(contextConnection);
+@@ -152,6 +163,13 @@ bool WebSharedWorkerServer::needsContextConnectionForRegistrableDomain(const Web
+ 
+ void WebSharedWorkerServer::createContextConnection(const WebCore::Site& site, std::optional<WebCore::ProcessIdentifier> requestingProcessIdentifier, WebCore::CrossOriginEmbedderPolicyValue workerCrossOriginEmbedderPolicy)
+ {
++#if PLATFORM(THYLACINE)
++    tryCreateContextConnection(site, requestingProcessIdentifier, workerCrossOriginEmbedderPolicy, false);
++}
++
++void WebSharedWorkerServer::tryCreateContextConnection(const WebCore::Site& site, std::optional<WebCore::ProcessIdentifier> requestingProcessIdentifier, WebCore::CrossOriginEmbedderPolicyValue workerCrossOriginEmbedderPolicy, bool isRetry)
++{
++#endif
+     ContextConnectionKey key { site.domain(), workerCrossOriginEmbedderPolicy };
+     ASSERT(!m_contextConnections.contains(key));
+     if (m_pendingContextConnectionDomains.contains(key))
+@@ -160,7 +178,11 @@ void WebSharedWorkerServer::createContextConnection(const WebCore::Site& site, s
+     RELEASE_LOG(SharedWorker, "WebSharedWorkerServer::createContextConnection will create a connection");
+ 
+     m_pendingContextConnectionDomains.add(key);
+-    protect(m_session->networkProcess().parentProcessConnection())->sendWithAsyncReply(Messages::NetworkProcessProxy::EstablishRemoteWorkerContextConnectionToNetworkProcess { RemoteWorkerType::SharedWorker, site, requestingProcessIdentifier, std::nullopt, m_session->sessionID(), workerCrossOriginEmbedderPolicy }, [weakThis = WeakPtr { *this }, site, workerCrossOriginEmbedderPolicy] (auto remoteProcessIdentifier) {
++    protect(m_session->networkProcess().parentProcessConnection())->sendWithAsyncReply(Messages::NetworkProcessProxy::EstablishRemoteWorkerContextConnectionToNetworkProcess { RemoteWorkerType::SharedWorker, site, requestingProcessIdentifier, std::nullopt, m_session->sessionID(), workerCrossOriginEmbedderPolicy }, [weakThis = WeakPtr { *this }, site, workerCrossOriginEmbedderPolicy
++#if PLATFORM(THYLACINE)
++        , isRetry
++#endif
++    ] (auto remoteProcessIdentifier) {
+         CheckedPtr checkedThis = weakThis.get();
+         if (!checkedThis)
+             return;
+@@ -173,8 +195,36 @@ void WebSharedWorkerServer::createContextConnection(const WebCore::Site& site, s
+         if (checkedThis->m_contextConnections.contains(key))
+             return;
+ 
++#if PLATFORM(THYLACINE)
++        if (!isRetry) {
++            for (auto& worker : checkedThis->m_sharedWorkers.values()) {
++                if (WorkerOwnership::waitsForSharedHost(worker.get(), key)) {
++                    checkedThis->tryCreateContextConnection(site, { }, workerCrossOriginEmbedderPolicy, true);
++                    break;
++                }
++            }
++            return;
++        }
++
++        // Detach the entire batch before notifying clients. This error ends the
++        // object's activity even if the script itself was already fetched.
++        Vector<Ref<WebSharedWorker>> failed;
++        checkedThis->m_sharedWorkers.removeIf([&](auto& entry) {
++            if (!WorkerOwnership::waitsForSharedHost(entry.value.get(), key))
++                return false;
++            failed.append(entry.value.copyRef());
++            return true;
++        });
++        for (auto& worker : failed) {
++            worker->forEachSharedWorkerObject([&](auto identifier, auto&) {
++                if (RefPtr connection = checkedThis->m_connections.get(identifier.processIdentifier()))
++                    connection->notifyWorkerObjectOfLoadCompletion(identifier, WebCore::ResourceError { WebCore::ResourceError::Type::General });
++            });
++        }
++#else
+         if (checkedThis->needsContextConnectionForRegistrableDomain(site.domain()))
+             checkedThis->createContextConnection(site, { }, workerCrossOriginEmbedderPolicy);
++#endif
+     }, 0);
+ }
+ 
+diff --git a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServer.h b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServer.h
+index da7c1d3..e67b6b9 100644
+--- a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServer.h
++++ b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServer.h
+@@ -69,6 +69,9 @@ public:
+ 
+     PAL::SessionID NODELETE sessionID();
+     using ContextConnectionKey = std::pair<WebCore::RegistrableDomain, WebCore::CrossOriginEmbedderPolicyValue>;
++#if PLATFORM(THYLACINE)
++    bool hasPendingConnectionDomain(const ContextConnectionKey& key) const { return m_pendingContextConnectionDomains.contains(key); }
++#endif
+     WebSharedWorkerServerToContextConnection* contextConnectionForRegistrableDomain(const WebCore::RegistrableDomain&, WebCore::CrossOriginEmbedderPolicyValue) const;
+ 
+     void requestSharedWorker(WebCore::SharedWorkerKey&&, WebCore::SharedWorkerObjectIdentifier, WebCore::TransferredMessagePort&&, WebCore::WorkerOptions&&);
+@@ -90,6 +93,9 @@ public:
+ 
+ private:
+     void createContextConnection(const WebCore::Site&, std::optional<WebCore::ProcessIdentifier> requestingProcessIdentifier, WebCore::CrossOriginEmbedderPolicyValue);
++#if PLATFORM(THYLACINE)
++    void tryCreateContextConnection(const WebCore::Site&, std::optional<WebCore::ProcessIdentifier> requestingProcessIdentifier, WebCore::CrossOriginEmbedderPolicyValue, bool isRetry);
++#endif
+     void forEachContextConnectionForRegistrableDomain(const WebCore::RegistrableDomain&, NOESCAPE const Function<void(WebSharedWorkerServerToContextConnection&)>&);
+     bool needsContextConnectionForRegistrableDomain(const WebCore::RegistrableDomain&) const;
+     void contextConnectionCreated(WebSharedWorkerServerToContextConnection&);
+diff --git a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp
+index 307f66f..7308789 100644
+--- a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp
++++ b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp
+@@ -35,6 +35,10 @@
+ #include "WebSharedWorker.h"
+ #include "WebSharedWorkerObjectConnectionMessages.h"
+ #include "WebSharedWorkerServer.h"
++#if PLATFORM(THYLACINE)
++#include "OwnOrigin.h"
++#include <WebCore/ResourceError.h>
++#endif
+ #include <WebCore/Site.h>
+ #include <WebCore/WorkerFetchResult.h>
  #include <wtf/TZoneMallocInlines.h>
-@@ -106,6 +109,18 @@ void WebSharedWorkerServerConnection::requestSharedWorker(WebCore::SharedWorkerK
+@@ -92,6 +96,13 @@ NetworkSession* WebSharedWorkerServerConnection::session()
+ 
+ void WebSharedWorkerServerConnection::requestSharedWorker(WebCore::SharedWorkerKey&& sharedWorkerKey, WebCore::SharedWorkerObjectIdentifier sharedWorkerObjectIdentifier, WebCore::TransferredMessagePort&& port, WebCore::WorkerOptions&& workerOptions)
+ {
++#if PLATFORM(THYLACINE)
++    MESSAGE_CHECK(sharedWorkerObjectIdentifier.processIdentifier() == m_webProcessIdentifier);
++    if (!isWebsite(sharedWorkerKey.origin.topOrigin) || sharedWorkerKey.origin.clientOrigin.protocol() == "file"_s)
++        return notifyWorkerObjectOfLoadCompletion(sharedWorkerObjectIdentifier, WebCore::ResourceError { WebCore::ResourceError::Type::AccessControl });
++    MESSAGE_CHECK(m_networkProcess->allowsFirstPartySite(m_webProcessIdentifier, WebCore::Site { sharedWorkerKey.origin.topOrigin }));
++    MESSAGE_CHECK(sharedWorkerKey.name == workerOptions.name);
++#else
+     // The claimed top origin decides which process runs this worker, via WebSharedWorker::topSite() and
+     // WebProcessPool::establishRemoteWorkerContextConnectionToNetworkProcess. Validate the whole site rather
+     // than just its registrable domain: a compromised process that forges only the scheme names a site no
+@@ -106,6 +117,11 @@ void WebSharedWorkerServerConnection::requestSharedWorker(WebCore::SharedWorkerK
  
      MESSAGE_CHECK(sharedWorkerObjectIdentifier.processIdentifier() == m_webProcessIdentifier);
      MESSAGE_CHECK(sharedWorkerKey.name == workerOptions.name);
-+#if PLATFORM(THYLACINE)
-+    // All local pages have one origin and would share a worker wherever they lie. It would also run in a process that has no place, so there is none for them.
-+    auto isLocal = [](const WebCore::SecurityOriginData& origin) {
-+        return origin.protocol() == "file"_s;
-+    };
-+    if (isLocal(sharedWorkerKey.origin.topOrigin) || isLocal(sharedWorkerKey.origin.clientOrigin))
-+        return notifyWorkerObjectOfLoadCompletion(sharedWorkerObjectIdentifier, WebCore::ResourceError { WebCore::ResourceError::Type::AccessControl });
 +#endif
 +#if PLATFORM(THYLACINE)
 +    if (CheckedRef registry = m_networkProcess->messagePortChannelRegistry(); !registry->mayHandOver(singleElementSpan(port), m_webProcessIdentifier))
@@ -1781,6 +2253,32 @@ index 2a33868..536b481 100644
      if (CheckedPtr server = m_server.get())
          server->sharedWorkerTerminated(sharedWorkerIdentifier);
  }
+diff --git a/Source/WebKit/NetworkProcess/cache/NetworkCache.cpp b/Source/WebKit/NetworkProcess/cache/NetworkCache.cpp
+index 83f4ef3..27d59f9 100644
+--- a/Source/WebKit/NetworkProcess/cache/NetworkCache.cpp
++++ b/Source/WebKit/NetworkProcess/cache/NetworkCache.cpp
+@@ -32,6 +32,9 @@
+ #include "NetworkCacheSpeculativeLoadManager.h"
+ #include "NetworkCacheStorage.h"
+ #include "NetworkProcess.h"
++#if PLATFORM(THYLACINE)
++#include "OwnOrigin.h"
++#endif
+ #include "NetworkSession.h"
+ #include "WebsiteDataType.h"
+ #include <WebCore/CacheValidation.h>
+@@ -432,6 +435,11 @@ void Cache::retrieve(const WebCore::ResourceRequest& request, std::optional<Glob
+     info.url = request.url();
+     info.startTime = MonotonicTime::now();
+     info.priority = priority;
++#if PLATFORM(THYLACINE)
++    // Navigation preload and service worker update can also call retrieve directly.
++    if (!hasWebsitePartition(request.firstPartyForCookies()) || storageKey.partition().isEmpty())
++        return completeRetrieve(WTF::move(completionHandler), nullptr, info);
++#endif
+ 
+     CheckedPtr speculativeLoadManager = m_speculativeLoadManager.get();
+     bool canUseSpeculativeRevalidation = frameID && speculativeLoadManager && canRequestUseSpeculativeRevalidation(request);
 diff --git a/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp
 index d01bd56..bea6bda 100644
 --- a/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp
@@ -1808,7 +2306,7 @@ index d01bd56..bea6bda 100644
  }
  
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
-index 59c894b..0c4d685 100644
+index 59c894b..c0ee6cc 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
 @@ -26,6 +26,8 @@
@@ -1832,18 +2330,25 @@ index 59c894b..0c4d685 100644
  void CacheStorageCache::getSize(CompletionHandler<void(uint64_t)>&& callback)
  {
      assertIsOnCorrectQueue();
-@@ -311,10 +318,17 @@ void CacheStorageCache::putRecords(Vector<WebCore::DOMCacheEngine::CrossThreadRe
+@@ -311,10 +318,24 @@ void CacheStorageCache::putRecords(Vector<WebCore::DOMCacheEngine::CrossThreadRe
      CheckedUint64 spaceAvailable = 0;
      bool isSpaceRequestedValid = true;
      auto cacheStorageRecords = WTF::map(WTF::move(records), [&](WebCore::DOMCacheEngine::CrossThreadRecord&& record) {
 +#if PLATFORM(THYLACINE)
-+        // How large it is has been said by the page's process.
++        // A saved response needs no timing history.
++        record.response.networkLoadMetrics.reset();
 +        record.responseBodySize = std::max(record.responseBodySize, sizeInMemory(record.request, record.options, record.referrer, record.response, record.responseBody));
 +#endif
          if (isSpaceRequestedValid) {
              spaceRequested += record.responseBodySize;
-+#if !PLATFORM(THYLACINE)
-+            // Here what is replaced counts until it is gone: for a while both are there, and it keeps the older request.
++#if PLATFORM(THYLACINE)
++            // A memory store holds both records during replacement. On disk
++            // the old record contributes its size to the available space.
++            if (!manager->isMemoryStore()) {
++                if (auto* existingRecord = findExistingRecord(record.request))
++                    spaceAvailable += existingRecord->size();
++            }
++#else
              if (auto* existingRecord = findExistingRecord(record.request))
                  spaceAvailable += existingRecord->size();
 +#endif
@@ -1912,13 +2417,16 @@ index 7469ede..831acb9 100644
  {
      // Cache data is stored on disk.
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageManager.h b/Source/WebKit/NetworkProcess/storage/CacheStorageManager.h
-index 054921a..fe9f120 100644
+index 054921a..89bb80c 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageManager.h
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageManager.h
-@@ -72,6 +72,7 @@ public:
+@@ -72,6 +72,10 @@ public:
  
      void connectionClosed(IPC::Connection::UniqueID);
      bool NODELETE hasDataInMemory();
++#if PLATFORM(THYLACINE)
++    bool isMemoryStore() const { return m_path.isEmpty(); }
++#endif
 +    uint64_t memorySize() const;
      bool NODELETE isActive();
      String representationString();
@@ -2103,7 +2611,7 @@ index cca4e75..f3ebc8a 100644
      Ref<MemoryStorageArea> clone() const;
  
 diff --git a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp
-index 1d6637c..60c37a3 100644
+index 1d6637c..3547380 100644
 --- a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp
 @@ -44,6 +44,9 @@
@@ -2116,7 +2624,17 @@ index 1d6637c..60c37a3 100644
  #include "OriginStorageManager.h"
  #include "ServiceWorkerStorageManager.h"
  #include "SessionStorageManager.h"
-@@ -348,12 +351,18 @@ void NetworkStorageManager::stopReceivingMessageFromConnection(IPC::Connection&
+@@ -300,6 +303,9 @@ void NetworkStorageManager::close(CompletionHandler<void()>&& completionHandler)
+         assertIsCurrent(workQueue());
+ 
+         m_originStorageManagers.clear();
++#if PLATFORM(THYLACINE)
++        m_quotasInMemory.clear();
++#endif
+         m_fileSystemStorageHandleRegistry = nullptr;
+         for (auto&& completionHandler : std::exchange(m_persistCompletionHandlers, { }))
+             completionHandler.second(false);
+@@ -348,9 +354,15 @@ void NetworkStorageManager::stopReceivingMessageFromConnection(IPC::Connection&
              auto& manager = entry.value;
              manager->connectionClosed(connection);
              bool shouldRemove = !manager->isActive() && !manager->hasDataInMemory();
@@ -2126,16 +2644,13 @@ index 1d6637c..60c37a3 100644
              if (shouldRemove) {
                  manager->deleteEmptyDirectory();
                  deleteEmptyOriginDirectory(manager->path());
++#if PLATFORM(THYLACINE)
++                releaseMemoryQuota(entry.key.topOrigin);
++#endif
              }
              return shouldRemove;
          });
-+#if PLATFORM(THYLACINE)
-+        m_quotasInMemory.remove(keptAs(connection.toUInt64(), { }).topOrigin);
-+#endif
-         m_temporaryBlobPathsByConnection.remove(connection);
-         if (m_allowedSitesForConnections)
-             m_allowedSitesForConnections->remove(connection);
-@@ -786,11 +795,43 @@ OriginQuotaManager::Parameters NetworkStorageManager::originQuotaManagerParamete
+@@ -786,11 +798,57 @@ OriginQuotaManager::Parameters NetworkStorageManager::originQuotaManagerParamete
      return { roundedQuota, roundedStandardReportedQuota, WTF::move(increaseQuotaFunction), WTF::move(notifySpaceGrantedFunction) };
  }
  
@@ -2147,15 +2662,17 @@ index 1d6637c..60c37a3 100644
 +    return { "https"_s, WebCore::RegistrableDomain { topOrigin }.string(), std::nullopt };
 +}
 +
-+Ref<OriginQuotaManager> NetworkStorageManager::quotaInMemory(const WebCore::SecurityOriginData& topOrigin)
++Ref<OriginQuotaManager> NetworkStorageManager::acquireMemoryQuota(const WebCore::SecurityOriginData& topOrigin)
 +{
 +    assertIsCurrent(workQueue());
 +
 +    auto name = countedAs(topOrigin);
-+    return m_quotasInMemory.ensure(name, [&] {
++    // One user per origin storage manager, including frames and other
++    // ports of the site. Transient requests only borrow the manager.
++    auto& quota = m_quotasInMemory.ensure(name, [&] {
 +        static constexpr uint64_t most = 64 * MB;
 +        // It goes with this object, and everybody who asks it does so on this queue.
-+        return OriginQuotaManager::create({ most, most, { }, { }, true }, [this, name]() -> uint64_t {
++        auto shared = OriginQuotaManager::create({ most, most, { }, { }, true }, [this, name]() -> uint64_t {
 +            assertIsCurrent(workQueue());
 +            uint64_t result = 0;
 +            for (auto& [origin, manager] : m_originStorageManagers) {
@@ -2164,7 +2681,19 @@ index 1d6637c..60c37a3 100644
 +            }
 +            return result;
 +        });
++        return MemoryQuota { WTF::move(shared), 0 };
 +    }).iterator->value;
++    ++quota.users;
++    return Ref { *quota.manager };
++}
++
++void NetworkStorageManager::releaseMemoryQuota(const WebCore::SecurityOriginData& topOrigin)
++{
++    assertIsCurrent(workQueue());
++    auto it = m_quotasInMemory.find(countedAs(topOrigin));
++    RELEASE_ASSERT(it != m_quotasInMemory.end() && it->value.users);
++    if (!--it->value.users)
++        m_quotasInMemory.remove(it);
 +}
 +
  CheckedRef<OriginStorageManager> NetworkStorageManager::originStorageManager(const WebCore::ClientOrigin& origin, ShouldWriteOriginFile shouldWriteOriginFile, ShouldUpdateOriginAccessTime shouldUpdateOriginAccessTime)
@@ -2174,12 +2703,12 @@ index 1d6637c..60c37a3 100644
      CheckedRef originStorageManager = *m_originStorageManagers.ensure(origin, [&] {
 +#if PLATFORM(THYLACINE)
 +        if (!isOfWebsites(origin))
-+            return makeUnique<OriginStorageManager>(originQuotaManagerParameters(origin), String { emptyString() }, String { emptyString() }, String { emptyString() }, String { emptyString() }, m_unifiedOriginStorageLevel, quotaInMemory(origin.topOrigin));
++            return makeUnique<OriginStorageManager>(originQuotaManagerParameters(origin), String { emptyString() }, String { emptyString() }, String { emptyString() }, String { emptyString() }, m_unifiedOriginStorageLevel, acquireMemoryQuota(origin.topOrigin));
 +#endif
          auto originDirectory = originDirectoryPath(m_path, origin, m_salt);
          auto localStoragePath = LocalStorageManager::localStorageFilePath(m_customLocalStoragePath, origin);
          auto idbStoragePath = IDBStorageManager::idbStorageOriginDirectory(m_customIDBStoragePath, origin);
-@@ -800,7 +841,15 @@ CheckedRef<OriginStorageManager> NetworkStorageManager::originStorageManager(con
+@@ -800,7 +858,15 @@ CheckedRef<OriginStorageManager> NetworkStorageManager::originStorageManager(con
              if (connection)
                  IPC::Connection::send(*connection, Messages::NetworkProcessProxy::IncreaseQuota(sessionID, origin, identifier, currentQuota, currentUsage, requestedIncrease), 0);
          };
@@ -2188,7 +2717,7 @@ index 1d6637c..60c37a3 100644
 +        RefPtr<OriginQuotaManager> quotaManagerInMemory;
 +#if PLATFORM(THYLACINE)
 +        // The databases of another website's frame are in memory, and in a browser that keeps nothing everything is.
-+        quotaManagerInMemory = quotaInMemory(origin.topOrigin);
++        quotaManagerInMemory = acquireMemoryQuota(origin.topOrigin);
 +        if (originDirectory.isEmpty() && idbStoragePath.isEmpty() && cacheStoragePath.isEmpty())
 +            sharedQuotaManager = quotaManagerInMemory;
 +#endif
@@ -2196,7 +2725,17 @@ index 1d6637c..60c37a3 100644
      }).iterator->value;
  
      if (shouldWriteOriginFile == ShouldWriteOriginFile::Yes)
-@@ -1887,6 +1936,14 @@ bool NetworkStorageManager::isSiteAllowedForConnection(IPC::Connection::UniqueID
+@@ -824,6 +890,9 @@ bool NetworkStorageManager::removeOriginStorageManagerIfPossible(const WebCore::
+     manager->deleteEmptyDirectory();
+     deleteEmptyOriginDirectory(manager->path());
+ 
++#if PLATFORM(THYLACINE)
++    releaseMemoryQuota(iterator->key.topOrigin);
++#endif
+     m_originStorageManagers.remove(iterator);
+     return true;
+ }
+@@ -1887,6 +1956,14 @@ bool NetworkStorageManager::isSiteAllowedForConnection(IPC::Connection::UniqueID
  {
      assertIsCurrent(workQueue());
  
@@ -2211,7 +2750,7 @@ index 1d6637c..60c37a3 100644
      if (!m_allowedSitesForConnections)
          return true;
  
-@@ -1911,6 +1968,7 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
+@@ -1911,6 +1988,7 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
  {
      assertIsCurrent(workQueue());
  
@@ -2219,7 +2758,7 @@ index 1d6637c..60c37a3 100644
      // When storage blocking policy is AllowAll, third-party context will use non-partitioned storage,
      // but currently m_allowedSitesForConnections only tracks first-party sites, so we skip the check.
      auto isStorageBlockingPolicyAllowAll = [&]() {
-@@ -1921,6 +1979,7 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
+@@ -1921,6 +1999,7 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
  
      if (isStorageBlockingPolicyAllowAll())
          return true;
@@ -2227,7 +2766,7 @@ index 1d6637c..60c37a3 100644
  
      return isSiteAllowedForConnection(connection.uniqueID(), site);
  }
-@@ -1928,6 +1987,10 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
+@@ -1928,6 +2007,10 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
  void NetworkStorageManager::connectToStorageArea(IPC::Connection& connection, WebCore::StorageType type, StorageAreaMapIdentifier sourceIdentifier, std::optional<StorageNamespaceIdentifier> namespaceIdentifier, const WebCore::ClientOrigin& origin, CompletionHandler<void(std::optional<StorageAreaIdentifier>, HashMap<String, String>, uint64_t)>&& completionHandler)
  {
      ASSERT(!RunLoop::isMain());
@@ -2238,7 +2777,7 @@ index 1d6637c..60c37a3 100644
      STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessSiteForWebStorage(connection, WebCore::RegistrableDomain { origin.topOrigin }), connection, completionHandler(std::nullopt, { }, StorageAreaBase::nextMessageIdentifier()));
  
      MESSAGE_CHECK_COMPLETION(isStorageTypeEnabled(connection, type), connection, completionHandler(std::nullopt, { }, StorageAreaBase::nextMessageIdentifier()));
-@@ -1969,6 +2032,10 @@ void NetworkStorageManager::connectToStorageAreaSync(IPC::Connection& connection
+@@ -1969,6 +2052,10 @@ void NetworkStorageManager::connectToStorageAreaSync(IPC::Connection& connection
  void NetworkStorageManager::cancelConnectToStorageArea(IPC::Connection& connection, WebCore::StorageType type, std::optional<StorageNamespaceIdentifier> namespaceIdentifier, const WebCore::ClientOrigin& origin)
  {
      assertIsCurrent(workQueue());
@@ -2249,19 +2788,22 @@ index 1d6637c..60c37a3 100644
      STORAGE_MESSAGE_CHECK(canConnectionAccessSiteForWebStorage(connection, WebCore::RegistrableDomain { origin.topOrigin }), connection);
  
      auto iterator = m_originStorageManagers.find(origin);
-@@ -2027,6 +2094,11 @@ void NetworkStorageManager::setItem(IPC::Connection& connection, StorageAreaIden
+@@ -2027,6 +2114,14 @@ void NetworkStorageManager::setItem(IPC::Connection& connection, StorageAreaIden
  
      MESSAGE_CHECK_COMPLETION(isStorageAreaTypeEnabled(connection, storageArea->storageType()), connection, completionHandler(true, HashMap<String, String> { }));
  
 +#if PLATFORM(THYLACINE)
 +    // The page's process counts for itself, and what a tab keeps for a while lies here whatever the browser does with the rest.
-+    if (storageArea->type() == StorageAreaBase::Type::Memory && !quotaInMemory(storageArea->origin().topOrigin)->mayKeepInMemory(key.sizeInBytes() + value.sizeInBytes() + 1))
-+        return completionHandler(true, storageArea->allItems());
++    if (storageArea->type() == StorageAreaBase::Type::Memory) {
++        auto it = m_quotasInMemory.find(countedAs(storageArea->origin().topOrigin));
++        if (it == m_quotasInMemory.end() || !it->value.manager->mayKeepInMemory(key.sizeInBytes() + value.sizeInBytes() + 1))
++            return completionHandler(true, storageArea->allItems());
++    }
 +#endif
      auto result = storageArea->setItem(connection.uniqueID(), implIdentifier, WTF::move(key), WTF::move(value), WTF::move(urlString));
      hasError = !result;
      if (hasError)
-@@ -2095,6 +2167,10 @@ void NetworkStorageManager::registerFileSystemHandleRecordsForOrigin(const WebCo
+@@ -2095,6 +2190,10 @@ void NetworkStorageManager::registerFileSystemHandleRecordsForOrigin(const WebCo
  void NetworkStorageManager::openDatabase(IPC::Connection& connection, const WebCore::IDBOpenRequestData& requestData)
  {
      auto origin = requestData.databaseIdentifier().origin();
@@ -2272,7 +2814,7 @@ index 1d6637c..60c37a3 100644
      MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
      MESSAGE_CHECK(requestData.requestIdentifier().connectionIdentifier(), connection);
  
-@@ -2108,6 +2184,10 @@ void NetworkStorageManager::openDatabase(IPC::Connection& connection, const WebC
+@@ -2108,6 +2207,10 @@ void NetworkStorageManager::openDatabase(IPC::Connection& connection, const WebC
  void NetworkStorageManager::openDBRequestCancelled(IPC::Connection& connection, const WebCore::IDBOpenRequestData& requestData)
  {
      auto origin = requestData.databaseIdentifier().origin();
@@ -2283,7 +2825,7 @@ index 1d6637c..60c37a3 100644
      MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
  
      protect(idbStorageManagerForOrigin(origin))->openDBRequestCancelled(requestData);
-@@ -2116,6 +2196,10 @@ void NetworkStorageManager::openDBRequestCancelled(IPC::Connection& connection,
+@@ -2116,6 +2219,10 @@ void NetworkStorageManager::openDBRequestCancelled(IPC::Connection& connection,
  void NetworkStorageManager::deleteDatabase(IPC::Connection& connection, const WebCore::IDBOpenRequestData& requestData)
  {
      auto origin = requestData.databaseIdentifier().origin();
@@ -2294,7 +2836,7 @@ index 1d6637c..60c37a3 100644
      STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
      MESSAGE_CHECK(requestData.requestIdentifier().connectionIdentifier(), connection);
  
-@@ -2387,6 +2471,10 @@ void NetworkStorageManager::iterateCursor(IPC::Connection& connection, const Web
+@@ -2387,6 +2494,10 @@ void NetworkStorageManager::iterateCursor(IPC::Connection& connection, const Web
  
  void NetworkStorageManager::getAllDatabaseNamesAndVersions(IPC::Connection& connection, const WebCore::IDBResourceIdentifier& requestIdentifier, const WebCore::ClientOrigin& origin)
  {
@@ -2305,7 +2847,7 @@ index 1d6637c..60c37a3 100644
      STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
      MESSAGE_CHECK(requestIdentifier.connectionIdentifier(), connection);
  
-@@ -2400,6 +2488,10 @@ void NetworkStorageManager::getAllDatabaseNamesAndVersions(IPC::Connection& conn
+@@ -2400,6 +2511,10 @@ void NetworkStorageManager::getAllDatabaseNamesAndVersions(IPC::Connection& conn
  
  void NetworkStorageManager::cacheStorageOpenCache(IPC::Connection& connection, const WebCore::ClientOrigin& origin, const String& cacheName, WebCore::DOMCacheEngine::CacheIdentifierCallback&& callback)
  {
@@ -2316,7 +2858,7 @@ index 1d6637c..60c37a3 100644
      MESSAGE_CHECK_COMPLETION(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
  
      protect(originStorageManager(origin, ShouldWriteOriginFile::Yes, ShouldUpdateOriginAccessTime::Yes)->cacheStorageManager(*m_cacheStorageRegistry, origin, m_queue.copyRef()))->openCache(cacheName, WTF::move(callback));
-@@ -2423,6 +2515,10 @@ void NetworkStorageManager::cacheStorageRemoveCache(IPC::Connection& connection,
+@@ -2423,6 +2538,10 @@ void NetworkStorageManager::cacheStorageRemoveCache(IPC::Connection& connection,
  
  void NetworkStorageManager::cacheStorageAllCaches(IPC::Connection& connection, const WebCore::ClientOrigin& origin, uint64_t updateCounter, WebCore::DOMCacheEngine::CacheInfosCallback&& callback)
  {
@@ -2327,7 +2869,7 @@ index 1d6637c..60c37a3 100644
      MESSAGE_CHECK_COMPLETION(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
  
      protect(originStorageManager(origin)->cacheStorageManager(*m_cacheStorageRegistry, origin, m_queue.copyRef()))->allCaches(updateCounter, WTF::move(callback));
-@@ -2462,6 +2558,10 @@ void NetworkStorageManager::cacheStorageDereference(IPC::Connection& connection,
+@@ -2462,6 +2581,10 @@ void NetworkStorageManager::cacheStorageDereference(IPC::Connection& connection,
  
  void NetworkStorageManager::lockCacheStorage(IPC::Connection& connection, const WebCore::ClientOrigin& origin)
  {
@@ -2338,7 +2880,7 @@ index 1d6637c..60c37a3 100644
      STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
  
      protect(originStorageManager(origin)->cacheStorageManager(*m_cacheStorageRegistry, origin, m_queue.copyRef()))->lockStorage(connection.uniqueID());
-@@ -2469,6 +2569,10 @@ void NetworkStorageManager::lockCacheStorage(IPC::Connection& connection, const
+@@ -2469,6 +2592,10 @@ void NetworkStorageManager::lockCacheStorage(IPC::Connection& connection, const
  
  void NetworkStorageManager::unlockCacheStorage(IPC::Connection& connection, const WebCore::ClientOrigin& origin)
  {
@@ -2349,7 +2891,7 @@ index 1d6637c..60c37a3 100644
      STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
  
      if (RefPtr cacheStorageManager = originStorageManager(origin)->existingCacheStorageManager())
-@@ -2517,6 +2621,10 @@ void NetworkStorageManager::cacheStoragePutRecords(IPC::Connection& connection,
+@@ -2517,6 +2644,10 @@ void NetworkStorageManager::cacheStoragePutRecords(IPC::Connection& connection,
  void NetworkStorageManager::cacheStorageClearMemoryRepresentation(IPC::Connection& connection, const WebCore::ClientOrigin& origin, CompletionHandler<void()>&& callback)
  {
      assertIsCurrent(workQueue());
@@ -2361,22 +2903,27 @@ index 1d6637c..60c37a3 100644
  
      auto iterator = m_originStorageManagers.find(origin);
 diff --git a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.h b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.h
-index 8267c81..d3388d4 100644
+index 8267c81..2a47185 100644
 --- a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.h
 +++ b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.h
-@@ -312,6 +312,7 @@ private:
+@@ -312,6 +312,8 @@ private:
      const SuspendableWorkQueue& workQueue() const WTF_RETURNS_CAPABILITY(m_queue.get()) { return m_queue; }
      SuspendableWorkQueue& workQueue() WTF_RETURNS_CAPABILITY(m_queue.get()) { return m_queue; }
      OriginQuotaManager::Parameters originQuotaManagerParameters(const WebCore::ClientOrigin&);
-+    Ref<OriginQuotaManager> quotaInMemory(const WebCore::SecurityOriginData& topOrigin);
++    Ref<OriginQuotaManager> acquireMemoryQuota(const WebCore::SecurityOriginData&);
++    void releaseMemoryQuota(const WebCore::SecurityOriginData&);
      RefPtr<WebCore::IDBServer::UniqueIDBDatabaseTransaction> NODELETE idbTransaction(const WebCore::IDBRequestData&, IPC::Connection&);
      void setStorageSiteValidationEnabledInternal(bool);
      void updateAllowedSitesForConnectionInternal(IPC::Connection::UniqueID, std::optional<HashSet<WebCore::RegistrableDomain>>&&);
-@@ -327,6 +328,7 @@ private:
+@@ -327,6 +329,11 @@ private:
      FileSystem::Salt m_salt;
      bool m_closed { false };
      HashMap<WebCore::ClientOrigin, std::unique_ptr<OriginStorageManager>> m_originStorageManagers WTF_GUARDED_BY_CAPABILITY(workQueue());
-+    HashMap<WebCore::SecurityOriginData, Ref<OriginQuotaManager>> m_quotasInMemory WTF_GUARDED_BY_CAPABILITY(workQueue());
++    struct MemoryQuota {
++        RefPtr<OriginQuotaManager> manager;
++        size_t users { 0 };
++    };
++    HashMap<WebCore::SecurityOriginData, MemoryQuota> m_quotasInMemory WTF_GUARDED_BY_CAPABILITY(workQueue());
      ThreadSafeWeakHashSet<IPC::Connection> m_connections;
      RefPtr<FileSystemStorageHandleRegistry> m_fileSystemStorageHandleRegistry;
      const std::unique_ptr<StorageAreaRegistry> m_storageAreaRegistry;
@@ -3403,10 +3950,10 @@ index 0000000..1ed3dfd
 +} // namespace WebKit::LinuxStandIns
 diff --git b/Source/WebKit/Shared/thylacine/OwnOrigin.h b/Source/WebKit/Shared/thylacine/OwnOrigin.h
 new file mode 100644
-index 0000000..18f96ff
+index 0000000..a85ebba
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/OwnOrigin.h
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,63 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -3441,8 +3988,17 @@ index 0000000..18f96ff
 +
 +inline bool isWebsite(const WebCore::SecurityOriginData& origin)
 +{
-+    // A host has no space in it, but a process can say so: that is a name made below, and it goes to no disk.
-+    return (origin.protocol() == "http"_s || origin.protocol() == "https"_s) && !origin.host().contains(' ');
++    // Keep the entire tuple, including the port, stable under URL parsing.
++    // The internal file names below still travel through the normal decoder.
++    if ((origin.protocol() != "http"_s && origin.protocol() != "https"_s) || origin.host().isEmpty())
++        return false;
++    auto url = origin.toURL();
++    return url.isValid() && WebCore::SecurityOriginData::fromURLWithoutStrictOpaqueness(url) == origin;
++}
++
++inline bool hasWebsitePartition(const URL& firstParty)
++{
++    return firstParty.isValid() && firstParty.protocolIsInHTTPFamily() && !firstParty.host().isEmpty();
 +}
 +
 +inline bool isOfWebsites(const WebCore::ClientOrigin& origin)
@@ -3672,10 +4228,10 @@ index 0000000..da19b64
 +#endif
 diff --git b/Source/WebKit/Shared/thylacine/SizeInMemory.h b/Source/WebKit/Shared/thylacine/SizeInMemory.h
 new file mode 100644
-index 0000000..cc9fec6
+index 0000000..40002af
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/SizeInMemory.h
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,96 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -3749,12 +4305,22 @@ index 0000000..cc9fec6
 +    });
 +}
 +
-+inline uint64_t sizeInMemory(const WebCore::ResourceRequest& request, const WebCore::FetchOptions&, const String& referrer, const WebCore::ResourceResponse::CrossThreadData& response, const WebCore::DOMCacheEngine::ResponseBody& body)
++inline uint64_t sizeInMemory(const WebCore::ResourceRequest& request, const WebCore::FetchOptions& options, const String& referrer, const WebCore::ResourceResponse::CrossThreadData& response, const WebCore::DOMCacheEngine::ResponseBody& body)
 +{
-+    // All that a record keeps in words, however it is called, beside its body: the address and headers it was asked by, the page that asked, and the answer's words.
-+    return costOfEntry
++    uint64_t extra = 0;
++    for (auto& encoding : request.responseContentDispositionEncodingFallbackArray())
++        extra += sizeof(String) + encoding.sizeInBytes();
++    if (RefPtr form = request.httpBody())
++        extra += sizeInMemory(WebCore::DOMCacheEngine::ResponseBody { form.releaseNonNull() });
++    if (response.certificateInfo) {
++        for (auto& certificate : response.certificateInfo->certificateChain())
++            extra += sizeof(certificate) + certificate.size();
++    }
++
++    return costOfEntry + extra
 +        + request.url().string().sizeInBytes() + sizeInMemory(request.httpHeaderFields())
-+        + referrer.sizeInBytes()
++        + request.httpMethod().sizeInBytes() + request.firstPartyForCookies().string().sizeInBytes()
++        + request.initiatorIdentifier().sizeInBytes() + options.integrity.sizeInBytes() + referrer.sizeInBytes()
 +        + response.url.string().sizeInBytes() + response.mimeType.sizeInBytes() + response.textEncodingName.sizeInBytes()
 +        + response.httpStatusText.sizeInBytes() + response.httpVersion.sizeInBytes() + response.proxyName.sizeInBytes()
 +        + sizeInMemory(response.httpHeaderFields)
@@ -3764,10 +4330,10 @@ index 0000000..cc9fec6
 +} // namespace WebKit
 diff --git b/Source/WebKit/Shared/thylacine/WorkerOwnership.h b/Source/WebKit/Shared/thylacine/WorkerOwnership.h
 new file mode 100644
-index 0000000..05c2b3d
+index 0000000..2216b58
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/WorkerOwnership.h
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,63 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -3820,6 +4386,14 @@ index 0000000..05c2b3d
 +constexpr bool mayRunWorkersOfSite(const auto& process, const auto& domain)
 +{
 +    return !process.localPlace().isGiven() && isOnlyFor(process, domain);
++}
++
++// The response supplies the embedder policy. A different fetch, even at
++// the same site, may still be in flight or have a host of its own.
++constexpr bool waitsForSharedHost(const auto& worker, const auto& key)
++{
++    return worker.didFinishFetching() && worker.topRegistrableDomain() == key.first
++        && worker.fetchResult().crossOriginEmbedderPolicy.value == key.second && !worker.contextConnection();
 +}
 +
 +} // namespace WebKit::WorkerOwnership
@@ -3916,20 +4490,21 @@ index a774a75..e38ed23 100644
 +
  } // namespace WebKit
 diff --git a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
-index 9542d43..c806a38 100644
+index 9542d43..e54c6e1 100644
 --- a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 +++ b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
-@@ -28,6 +28,9 @@
+@@ -28,6 +28,10 @@
  
  #include "EngineProgram.h"
  #include "IPCUtilities.h"
 +#include "NetworkProcessProxy.h"
 +#include "ProcessStart.h"
++#include "WebProcessPool.h"
 +#include <array>
  #include <errno.h>
  #include <fcntl.h>
  #include <signal.h>
-@@ -35,23 +38,35 @@
+@@ -35,23 +39,35 @@
  #include <stdlib.h>
  #include <sys/socket.h>
  #include <sys/wait.h>
@@ -3968,7 +4543,7 @@ index 9542d43..c806a38 100644
  // The engine is linked statically, so one program holds all roles and is told its own by its name.
  static ASCIILiteral roleName(ProcessLauncher::ProcessType processType)
  {
-@@ -79,17 +94,29 @@ void setEngineProgram(const String& path)
+@@ -79,17 +95,29 @@ void setEngineProgram(const String& path)
  // A child stays ours to name until it is waited for, also when it has ended by itself: its number is not given out again before.
  // So only the thread that waits kills again. One kill need not be enough: a process that ends waits for the file servers of what it
  // holds open, and one that does not answer holds it until a kill finds it ending.
@@ -3999,7 +4574,7 @@ index 9542d43..c806a38 100644
              if (MonotonicTime::now() >= nextKill) {
                  kill(child, SIGKILL);
                  nextKill += betweenKills;
-@@ -99,32 +126,250 @@ static void endChild(pid_t child, Seconds grace)
+@@ -99,32 +127,250 @@ static void endChild(pid_t child, Seconds grace)
      })->detach();
  }
  
@@ -5759,7 +6334,7 @@ index c5dc3c6..f8ff89d 100644
  }
  
 diff --git a/Source/WebKit/UIProcess/WebProcessPool.cpp b/Source/WebKit/UIProcess/WebProcessPool.cpp
-index 3b284fd..37b9f7f 100644
+index 3b284fd..4afa78a 100644
 --- a/Source/WebKit/UIProcess/WebProcessPool.cpp
 +++ b/Source/WebKit/UIProcess/WebProcessPool.cpp
 @@ -25,6 +25,9 @@
@@ -5772,7 +6347,17 @@ index 3b284fd..37b9f7f 100644
  
  #include "APIArray.h"
  #include "APIAutomationClient.h"
-@@ -704,6 +707,15 @@ void WebProcessPool::establishRemoteWorkerContextConnectionToNetworkProcess(Remo
+@@ -363,6 +366,9 @@ WebProcessPool::~WebProcessPool()
+ 
+     bool removed = processPools().removeFirst(*this);
+     ASSERT_UNUSED(removed, removed);
++#if PLATFORM(THYLACINE)
++    answerWaitingWorkers();
++#endif
+ 
+     m_messageReceiverMap.invalidate();
+ 
+@@ -704,6 +710,15 @@ void WebProcessPool::establishRemoteWorkerContextConnectionToNetworkProcess(Remo
          RELEASE_ASSERT(!process.isInProcessCache());
      };
  
@@ -5788,7 +6373,7 @@ index 3b284fd..37b9f7f 100644
      if (serviceWorkerPageIdentifier) {
          ASSERT(workerType == RemoteWorkerType::ServiceWorker);
          // This is a service worker for a service worker page so we need to make sure we use use the page's WebProcess for the service worker.
-@@ -713,7 +725,7 @@ void WebProcessPool::establishRemoteWorkerContextConnectionToNetworkProcess(Remo
+@@ -713,7 +728,7 @@ void WebProcessPool::establishRemoteWorkerContextConnectionToNetworkProcess(Remo
  
      // Prioritize the requesting WebProcess for running the service worker.
      if (!remoteWorkerProcessProxy && !s_useSeparateServiceWorkerProcess && requestingProcess && requestingProcess->state() != WebProcessProxy::State::Terminated) {
@@ -5797,7 +6382,7 @@ index 3b284fd..37b9f7f 100644
              useProcessForRemoteWorkers(*requestingProcess);
      }
  
-@@ -723,7 +735,7 @@ void WebProcessPool::establishRemoteWorkerContextConnectionToNetworkProcess(Remo
+@@ -723,7 +738,7 @@ void WebProcessPool::establishRemoteWorkerContextConnectionToNetworkProcess(Remo
                  continue;
              if (process->websiteDataStore() != websiteDataStore)
                  continue;
@@ -5806,7 +6391,54 @@ index 3b284fd..37b9f7f 100644
                  continue;
              if (process->lockdownMode() != lockdownMode)
                  continue;
-@@ -961,6 +973,14 @@ WebProcessDataStoreParameters WebProcessPool::webProcessDataStoreParameters(WebP
+@@ -755,6 +770,19 @@ void WebProcessPool::establishRemoteWorkerContextConnectionToNetworkProcess(Remo
+         return WebPreferencesStoreRef { nullptr, nullptr, pageGroup.copyRef(), pageGroup->preferences().store() };
+     }();
+ 
++#if PLATFORM(THYLACINE)
++    if (!remoteWorkerProcessProxy && !processPool->hasPlaceForWorkers()) {
++        // Reuse of a page was tried above. Delay at most one answer per slot.
++        // Both servers check for the connection itself and retry only once.
++        if (processPool->m_waitingWorkers.size() >= mostProcessesForWorkers)
++            return completionHandler(WebCore::Process::identifier());
++        processPool->m_waitingWorkers.append(WTF::move(completionHandler));
++        if (!processPool->m_waitingWorkersTimer.isActive())
++            processPool->m_waitingWorkersTimer.startOneShot(1_s);
++        return;
++    }
++#endif
++
+     if (!remoteWorkerProcessProxy) {
+         Ref newProcessProxy = WebProcessProxy::createForRemoteWorkers(workerType, processPool, Site { site }, *websiteDataStore, crossOriginMode, lockdownMode, enhancedSecurity);
+         remoteWorkerProcessProxy = newProcessProxy.copyRef();
+@@ -792,6 +820,26 @@ void WebProcessPool::establishRemoteWorkerContextConnectionToNetworkProcess(Remo
+         protect(websiteDataStore->networkProcess())->addAllowedWebPageProxyIdentifier(*remoteWorkerProcessProxy, *workerPageProxyID, [initializationAggregator] { });
+ }
+ 
++#if PLATFORM(THYLACINE)
++bool WebProcessPool::hasPlaceForWorkers()
++{
++    // Keep a slot for ten seconds after exit to limit how often a new process starts.
++    static constexpr Seconds pause = 10_s;
++    m_endsOfWorkerProcesses.removeAllMatching([now = MonotonicTime::now()](auto end) {
++        return now - end > pause;
++    });
++    size_t there = std::ranges::count_if(m_processes, [](auto& process) { return process->isForWorkers(); });
++    return there + m_endsOfWorkerProcesses.size() < mostProcessesForWorkers;
++}
++
++// The servers decide by the presence of a connection. A retry can reuse a newly opened page.
++void WebProcessPool::answerWaitingWorkers()
++{
++    for (auto& answer : std::exchange(m_waitingWorkers, { }))
++        answer(WebCore::Process::identifier());
++}
++#endif
++
+ void WebProcessPool::addRemoteWorkerProcess(WebProcessProxy& process)
+ {
+     ASSERT(&process.processPool() == this);
+@@ -961,6 +1009,14 @@ WebProcessDataStoreParameters WebProcessPool::webProcessDataStoreParameters(WebP
      }
  #endif // PLATFORM(IOS_FAMILY) && !USE(EXTENSIONKIT)
  
@@ -5821,7 +6453,18 @@ index 3b284fd..37b9f7f 100644
      return WebProcessDataStoreParameters {
          websiteDataStore.sessionID(),
          WTF::move(mediaCacheDirectory),
-@@ -2206,6 +2226,39 @@ unsigned WebProcessPool::prewarmedProcessCountLimit() const
+@@ -1272,6 +1328,10 @@ void WebProcessPool::disconnectProcess(WebProcessProxy& process)
+     protect(supplement<WebGeolocationManagerProxy>())->webProcessIsGoingAway(process);
+ 
+     m_processes.removeFirstMatching([&](auto& item) { return item.ptr() == &process; });
++#if PLATFORM(THYLACINE)
++    if (process.isForWorkers())
++        m_endsOfWorkerProcesses.append(MonotonicTime::now());
++#endif
+ 
+ #if ENABLE(GAMEPAD)
+     if (m_processesUsingGamepads.contains(process))
+@@ -2206,6 +2266,39 @@ unsigned WebProcessPool::prewarmedProcessCountLimit() const
      return m_hasUsedSiteIsolation ? 2 : 1;
  }
  
@@ -5861,7 +6504,7 @@ index 3b284fd..37b9f7f 100644
  void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& frame, const API::Navigation& navigation, const URL& sourceURL, BrowsingContextGroup& browsingContextGroup, WebProcessProxy::IsolatedProcessType isolatedProcessType, const Site& mainFrameSite, ProcessSwapRequestedByClient processSwapRequestedByClient, WebProcessProxy::LockdownMode lockdownMode, EnhancedSecurity enhancedSecurity, LoadedWebArchive loadedWebArchive, const FrameInfoData& frameInfo, Ref<WebsiteDataStore>&& dataStore, CompletionHandler<void(Ref<WebProcessProxy>&&, SuspendedPageProxy*, ASCIILiteral)>&& completionHandler)
  {
      Site site { navigation.currentRequest().url() };
-@@ -2273,6 +2326,22 @@ void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& fra
+@@ -2273,6 +2366,22 @@ void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& fra
      ASSERT(isolatedProcessType != WebProcessProxy::IsolatedProcessType::Shared);
      auto [process, suspendedPage, reason] = processForNavigationInternal(page, frame, navigation, sourceURL, isolatedProcessType, mainFrameSite, processSwapRequestedByClient, lockdownMode, enhancedSecurity, frameInfo, dataStore.copyRef());
  
@@ -5884,8 +6527,34 @@ index 3b284fd..37b9f7f 100644
      // We are process-swapping so automatic process prewarming would be beneficial if the client has not explicitly enabled / disabled it.
      bool doingAnAutomaticProcessSwap = processSwapRequestedByClient == ProcessSwapRequestedByClient::No && process.ptr() != sourceProcess.ptr();
      Ref configuration = this->configuration();
+diff --git a/Source/WebKit/UIProcess/WebProcessPool.h b/Source/WebKit/UIProcess/WebProcessPool.h
+index cad2f07..dc52697 100644
+--- a/Source/WebKit/UIProcess/WebProcessPool.h
++++ b/Source/WebKit/UIProcess/WebProcessPool.h
+@@ -631,7 +631,21 @@ public:
+ 
+     unsigned prewarmedProcessCountLimit() const;
+ 
++#if PLATFORM(THYLACINE)
++    // A page pays for the workers that run in its process. Those that need one of their own have nobody who sees them: all of them together get what one page gets.
++    static constexpr size_t mostProcessesForWorkers = 4;
++#endif
++
+ private:
++#if PLATFORM(THYLACINE)
++    bool hasPlaceForWorkers();
++    void answerWaitingWorkers();
++
++    Vector<CompletionHandler<void(WebCore::ProcessIdentifier)>> m_waitingWorkers;
++    Vector<MonotonicTime> m_endsOfWorkerProcesses;
++    RunLoop::Timer m_waitingWorkersTimer { RunLoop::mainSingleton(), "WebProcessPool::WaitingWorkersTimer"_s, this, &WebProcessPool::answerWaitingWorkers };
++#endif
++
+     enum class NeedsGlobalStaticInitialization : bool { No, Yes };
+     void platformInitialize(NeedsGlobalStaticInitialization);
+ 
 diff --git a/Source/WebKit/UIProcess/WebProcessProxy.cpp b/Source/WebKit/UIProcess/WebProcessProxy.cpp
-index 15b71da..b20eaed 100644
+index 15b71da..76ebdc0 100644
 --- a/Source/WebKit/UIProcess/WebProcessProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebProcessProxy.cpp
 @@ -25,6 +25,9 @@
@@ -5922,7 +6591,29 @@ index 15b71da..b20eaed 100644
  void WebProcessProxy::addAllowedFirstPartyForCookies(const WebCore::Site& site, LoadedWebArchive loadedWebArchive)
  {
      m_allowedFirstPartiesForCookies.second.add(site);
-@@ -1142,6 +1162,16 @@ void WebProcessProxy::assumeReadAccessToBaseURLs(WebPageProxy& page, const Vecto
+@@ -321,6 +341,9 @@ Ref<WebProcessProxy> WebProcessProxy::createForRemoteWorkers(RemoteWorkerType wo
+     Ref proxy = adoptRef(*new WebProcessProxy(processPool, &websiteDataStore, IsPrewarmed::No, crossOriginMode, lockdownMode, enhancedSecurity));
+     proxy->m_committedSites.add(site);
+     proxy->m_site = WTF::move(site);
++#if PLATFORM(THYLACINE)
++    proxy->m_isForWorkers = true;
++#endif
+     proxy->enableRemoteWorkers(workerType, processPool.userContentControllerForRemoteWorkers());
+     proxy->connect();
+     return proxy;
+@@ -619,6 +642,11 @@ void WebProcessProxy::getLaunchOptions(ProcessLauncher::LaunchOptions& launchOpt
+         launchOptions.shouldMakeProcessLaunchFailForTesting = true;
+     }
+ 
++#if PLATFORM(THYLACINE)
++    if (m_isForWorkers)
++        launchOptions.extraInitializationData.add<HashTranslatorASCIILiteral>("for-workers"_s, "1"_s);
++#endif
++
+     if (m_serviceWorkerInformation) {
+         launchOptions.extraInitializationData.add<HashTranslatorASCIILiteral>("service-worker-process"_s, "1"_s);
+         launchOptions.extraInitializationData.add<HashTranslatorASCIILiteral>("registrable-domain"_s, m_site->domain().string());
+@@ -1142,6 +1170,16 @@ void WebProcessProxy::assumeReadAccessToBaseURLs(WebPageProxy& page, const Vecto
      });
  }
  
@@ -5939,7 +6630,7 @@ index 15b71da..b20eaed 100644
  bool WebProcessProxy::hasAssumedReadAccessToURL(const URL& url) const
  {
      if (!url.protocolIsFile()) {
-@@ -2994,6 +3024,11 @@ void WebProcessProxy::disableRemoteWorkers(OptionSet<RemoteWorkerType> workerTyp
+@@ -2994,6 +3032,11 @@ void WebProcessProxy::disableRemoteWorkers(OptionSet<RemoteWorkerType> workerTyp
  void WebProcessProxy::enableRemoteWorkers(RemoteWorkerType workerType, const WebUserContentControllerProxy& userContentController)
  {
      WEBPROCESSPROXY_RELEASE_LOG(ServiceWorker, "enableWorkers: workerType=%u", static_cast<unsigned>(workerType));
@@ -5952,7 +6643,7 @@ index 15b71da..b20eaed 100644
      ASSERT(!workerInformation);
  
 diff --git a/Source/WebKit/UIProcess/WebProcessProxy.h b/Source/WebKit/UIProcess/WebProcessProxy.h
-index 1fe271c..d7def26 100644
+index 1fe271c..e5a7adc 100644
 --- a/Source/WebKit/UIProcess/WebProcessProxy.h
 +++ b/Source/WebKit/UIProcess/WebProcessProxy.h
 @@ -56,6 +56,9 @@
@@ -5995,7 +6686,18 @@ index 1fe271c..d7def26 100644
      bool hasCommittedAnyProvisionalLoads() const { return m_hasCommittedAnyProvisionalLoads; }
  
      void didCommitMeaningfulProvisionalLoad() { m_hasCommittedAnyMeaningfulProvisionalLoads = true; }
-@@ -835,6 +854,10 @@ private:
+@@ -413,6 +432,10 @@ public:
+ #endif
+ 
+     bool isPrewarmed() const { return m_isPrewarmed; }
++#if PLATFORM(THYLACINE)
++    // It was made for workers, and no page comes into it.
++    bool isForWorkers() const { return m_isForWorkers; }
++#endif
+     void markIsNoLongerInPrewarmedPool();
+ 
+     bool isForeground() const { return !!m_foregroundToken; }
+@@ -835,6 +858,10 @@ private:
  
      bool m_mayHaveUniversalFileReadSandboxExtension { false }; // True if a read extension for "/" was ever granted - we don't track whether WebProcess still has it.
      HashSet<String> m_localPathsWithAssumedReadAccess;
@@ -6006,6 +6708,16 @@ index 1fe271c..d7def26 100644
      HashSet<String> m_previouslyApprovedFilePaths;
  
      WebPageProxyMap m_pageMap;
+@@ -887,6 +914,9 @@ private:
+     bool m_hasCommittedAnyProvisionalLoads { false };
+     bool m_hasCommittedAnyMeaningfulProvisionalLoads { false }; // True if the process has committed a provisional load to a URL that was not about:*.
+     bool m_isPrewarmed;
++#if PLATFORM(THYLACINE)
++    bool m_isForWorkers { false };
++#endif
+     LockdownMode m_lockdownMode { LockdownMode::Disabled };
+     EnhancedSecurity m_enhancedSecurity { EnhancedSecurity::Disabled };
+     WebCore::CrossOriginMode m_crossOriginMode { WebCore::CrossOriginMode::Shared };
 diff --git a/Source/WebKit/UIProcess/WebURLSchemeHandler.cpp b/Source/WebKit/UIProcess/WebURLSchemeHandler.cpp
 index 447e3dc..ea4c448 100644
 --- a/Source/WebKit/UIProcess/WebURLSchemeHandler.cpp
