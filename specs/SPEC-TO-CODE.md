@@ -5054,4 +5054,4 @@ flushed a second after its first byte. That thread sleeps without an end while n
 | `JobWaits`, `JobOver` | the same job behind another's flight (`wb_flight_wait_locked`); `met` is `wb_run` as it was when the job came |
 | `JobArms` | its `wb_ager_arm`, behind the unlock, for a run begun meanwhile |
 
-Gate: `specs/check-wb-ager.sh`. Clean count: 8,376 distinct. The four buggy cfgs each fire `NoneForgotten`.
+Gate: `specs/check-wb-ager.sh`. Clean count: 164,759 distinct. The six buggy cfgs each fire `NoneForgotten`.

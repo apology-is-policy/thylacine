@@ -11,7 +11,7 @@ export PATH="/opt/homebrew/opt/openjdk/bin:$PATH"
 JAR=${TLA_JAR:-/tmp/tla2tools.jar}
 TMP=$(mktemp -d) || exit 1
 trap 'rm -rf "$TMP"' EXIT
-ALL="wb_ager:clean:0
+ALL="wb_ager:clean:164759
 wb_ager_buggy_clear_late:NoneForgotten
 wb_ager_buggy_arm_early:NoneForgotten
 wb_ager_buggy_refused_marked:NoneForgotten
