@@ -79,6 +79,7 @@ MUTANTS = [
     ("joey-keeps-a-writer", "    if (card_wr >= 0) (void)t_close(card_wr);\n", "", "news of a card:"),
     ("the-helper-can-read-the-keyboard", "t_dup(console, T_RIGHT_WRITE)", "t_dup(console, 1)", "news of a card:"),
     ("the-helper-has-the-console-itself", "(unsigned int)g_card_notice, (unsigned int)out,", "(unsigned int)g_card_notice, (unsigned int)console,", "news of a card:"),
+    ("the-helper-by-its-bare-name", ".name_va = (unsigned long)path,", ".name_va = (unsigned long)name,", "news of a card:"),
     ("a-helper-for-every-boot", "    if (g_card_notice < 0) return;\n", "", "no news of a card without the image:"),
     ("the-reader-is-kept", "    (void)t_close(g_card_notice);\n", "", "news of a card:"),
     ("the-reader-is-named-on", "    g_card_notice = -1;\n    if (pid", "    if (pid", "news of a card:"),

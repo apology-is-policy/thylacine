@@ -7879,14 +7879,16 @@ static long g_card_notice = -1;
 
 // `console` can be read as well, and what is typed is not for this program.
 static void card_notice_start(long console) {
-    static const char name[] = "card-notice";
+    // Behind the pivot a program is found by its path alone. The initial RAM image is the first there, so no page of this one has to
+    // come from a disk that is gone.
+    static const char path[] = "/bin/card-notice", *const name = path + 5;
     if (g_card_notice < 0) return;
     long out = t_dup(console, T_RIGHT_WRITE), pid = -1;
     long null = t_open(T_WALK_OPEN_FROM_ROOT, "/dev/null", 9, T_OWRITE);
     if (out >= 0 && null >= 0) {
         unsigned int fds[3] = { (unsigned int)g_card_notice, (unsigned int)out, (unsigned int)null };
-        struct t_sys_spawn_args a = { .name_va = (unsigned long)name, .argv_data_va = (unsigned long)name,
-                                  .name_len = sizeof(name) - 1, .argv_data_len = sizeof(name), .argc = 1,
+        struct t_sys_spawn_args a = { .name_va = (unsigned long)path, .argv_data_va = (unsigned long)name,
+                                  .name_len = sizeof(path) - 1, .argv_data_len = sizeof(path) - 5, .argc = 1,
                                   .fd_list_va = (unsigned long)fds, .fd_count = 3 };
         pid = t_spawn_full_argv(&a);
     }
