@@ -3061,8 +3061,8 @@ void test_demand_page_idle_image_reclaimed_under_pressure(void) {
 // request. An exempt overshoot (the pool charged past its size by the TCB) is
 // folded in: one scan of the cache frees what the allocation is short by,
 // rather than one scan per page of the overshoot -- each of those under the
-// faulter's address-space lock. No more than 512 pages go in one scan, for the
-// cache's lock is held through it.
+// faulter's address-space lock. No more than 256 pages go in one scan, for each is
+// wiped, and that behind the cache's lock.
 void test_demand_page_reclaim_asks_for_the_shortfall(void) {
     (void)image_cache_evict_idle_for_test();      // start from no idle image
     struct Proc *p = make_proc();
@@ -3099,10 +3099,14 @@ void test_demand_page_reclaim_asks_for_the_shortfall(void) {
     TEST_EXPECT_EQ(capacity_pool_charged(), pool + n - 1, "over-full");
     const u64 r0  = image_cache_reclaims_for_test();
     const u64 rp0 = image_cache_reclaimed_pages_for_test();
+    phys_wipes_watch_for_test(true);
     struct page *pg = alloc_user_pages(0, 0, /*exempt=*/false);
+    phys_wipes_watch_for_test(false);
     TEST_ASSERT(pg != NULL, "served at the overshoot");
-    TEST_EXPECT_EQ(image_cache_reclaims_for_test(), r0 + 2,
-                   "TWO reclaim calls, of 512 pages and of the rest: not one, and not one per page");
+    TEST_EXPECT_EQ(phys_wipes_pages_for_test(), n, "each page is wiped, and the node");
+    TEST_EXPECT_EQ(phys_wipes_locks_for_test(), 1u, "under the lock of those who reclaim, and no other");
+    TEST_EXPECT_EQ(image_cache_reclaims_for_test(), r0 + 3,
+                   "THREE reclaim calls, of 256 pages twice and of the rest: not one, and not one per page");
     TEST_EXPECT_EQ(image_cache_reclaimed_pages_for_test(), rp0 + n - 1,
                    "and they freed what the charge was short by: these and the node over the first 512");
     TEST_EXPECT_EQ(burrow_image_resident_count(v), 1u, "so the image keeps a page");

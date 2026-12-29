@@ -116,7 +116,7 @@ static unsigned order_for_pages(size_t page_count) {
 static void dma_free_blocks(struct KObj_DMA *k, u32 n) {
     for (u32 i = 0; i < n; i++) {
         if (k->blk[i].pages) {
-            free_pages(k->blk[i].pages, k->blk[i].order);
+            free_pages_in_turns(k->blk[i].pages, k->blk[i].order);
             k->blk[i].pages = NULL;
             k->blk[i].pa    = 0;
         }
