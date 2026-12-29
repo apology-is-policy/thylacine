@@ -421,10 +421,11 @@ Each witness runs both ways (with its fix removed it must fail).
    already failed the minimum width at 1280x800 and came back as panes.
 
    Every surface is created one pixel in size, and each tile takes its size
-   when the compositor shows it. The pixels a program maps are bounded
-   (128 MiB), and a full-screen tile at 1920x1080 takes 24 MiB, so a rebuild
-   that created every tile at its full size would run out at the sixth; at rest
-   the tiles off screen hold no pixels (TAPESTRY-STORAGE.md). For the same
+   when the compositor shows it. A full-screen tile at 1920x1080 takes 24 MiB,
+   out of the memory that all programs share, so a rebuild that created every
+   tile at its full size would take that for each tile nobody sees (and, with
+   the bound of 128 MiB a program had when this was written, run out at the
+   sixth); at rest the tiles off screen hold no pixels (TAPESTRY-STORAGE.md). For the same
    reason a tile whose new size cannot be mapped keeps its program and shows
    nothing until its next size or its next showing.
 

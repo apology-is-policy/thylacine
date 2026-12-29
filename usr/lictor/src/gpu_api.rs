@@ -354,7 +354,8 @@ pub enum Request {
     HostmemReapCount,
     DropHost3dRing { resource_id: u32 },
     CtxCreate { ctx_id: u32, debug_name: Vec<u8> },
-    CtxCreateVenus { ctx_id: u32 },
+    /// `payer` as in `ResourceCreate3d`: whose share of the window its rings and memory take.
+    CtxCreateVenus { ctx_id: u32, payer: u64 },
     CtxCreateCapset { ctx_id: u32, capset_id: u32, debug_name: Vec<u8> },
     CtxDestroy { ctx_id: u32 },
     CtxAttachResource { ctx_id: u32, resource_id: u32 },
@@ -1240,7 +1241,7 @@ impl Wire for Request {
             Self::HostmemReapCount => { 21u16.put(out); },
             Self::DropHost3dRing { resource_id } => { 22u16.put(out); resource_id.put(out); },
             Self::CtxCreate { ctx_id, debug_name } => { 23u16.put(out); ctx_id.put(out); debug_name.put(out); },
-            Self::CtxCreateVenus { ctx_id } => { 24u16.put(out); ctx_id.put(out); },
+            Self::CtxCreateVenus { ctx_id, payer } => { 24u16.put(out); ctx_id.put(out); payer.put(out); },
             Self::CtxCreateCapset { ctx_id, capset_id, debug_name } => { 25u16.put(out); ctx_id.put(out); capset_id.put(out); debug_name.put(out); },
             Self::CtxDestroy { ctx_id } => { 26u16.put(out); ctx_id.put(out); },
             Self::CtxAttachResource { ctx_id, resource_id } => { 27u16.put(out); ctx_id.put(out); resource_id.put(out); },
@@ -1320,7 +1321,7 @@ impl Wire for Request {
             21 => Self::HostmemReapCount,
             22 => Self::DropHost3dRing { resource_id: <u32>::get(r)? },
             23 => Self::CtxCreate { ctx_id: <u32>::get(r)?, debug_name: <Vec<u8>>::get(r)? },
-            24 => Self::CtxCreateVenus { ctx_id: <u32>::get(r)? },
+            24 => Self::CtxCreateVenus { ctx_id: <u32>::get(r)?, payer: <u64>::get(r)? },
             25 => Self::CtxCreateCapset { ctx_id: <u32>::get(r)?, capset_id: <u32>::get(r)?, debug_name: <Vec<u8>>::get(r)? },
             26 => Self::CtxDestroy { ctx_id: <u32>::get(r)? },
             27 => Self::CtxAttachResource { ctx_id: <u32>::get(r)?, resource_id: <u32>::get(r)? },
@@ -2188,6 +2189,15 @@ mod cursor_wire_tests {
         for other in [TEST_LEVERS_WORD, TEST_CHAINED_WORD, TEST_RESTORE_WORD, TEST_SET_ASIDE_WORD, TEST_GAP_LATE_WORD] {
             assert!(!bootarg_declared(alone, other));
         }
+    }
+    #[test]
+    fn a_venus_context_names_its_payer() {
+        let mut bytes = Vec::new();
+        Request::CtxCreateVenus { ctx_id: 9, payer: 0x0102_0304_0506_0708 }.put(&mut bytes);
+        assert_eq!(bytes, [1, 0, 24, 0, 9, 0, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1]);
+        let mut r = Reader::new(&bytes).unwrap();
+        assert!(matches!(Request::get(&mut r).unwrap(), Request::CtxCreateVenus { ctx_id: 9, payer: 0x0102_0304_0506_0708 }));
+        r.finish().unwrap();
     }
     #[test]
     fn a_texture_names_its_payer_and_the_census_has_its_own_opcode() {

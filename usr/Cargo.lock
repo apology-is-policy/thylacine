@@ -138,6 +138,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "board-first"
+version = "0.1.0"
+dependencies = [
+ "libthyla-rs",
+]
+
+[[package]]
+name = "board-owner"
+version = "0.1.0"
+dependencies = [
+ "emc1",
+ "libdriver",
+ "libthyla-rs",
+ "vcmail",
+]
+
+[[package]]
+name = "board-read"
+version = "0.1.0"
+dependencies = [
+ "libthyla-rs",
+]
+
+[[package]]
 name = "burrow-torture"
 version = "0.1.0"
 dependencies = [
@@ -588,6 +612,10 @@ dependencies = [
  "subtle",
  "zeroize",
 ]
+
+[[package]]
+name = "emc1"
+version = "0.1.0"
 
 [[package]]
 name = "exec-probe"
@@ -2256,6 +2284,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "vcmail"
+version = "0.1.0"
+
+[[package]]
 name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2368,6 +2400,7 @@ version = "0.1.0"
 name = "warden"
 version = "0.1.0"
 dependencies = [
+ "emc1",
  "libdriver",
  "libthyla-rs",
 ]

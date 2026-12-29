@@ -3640,7 +3640,8 @@ pub unsafe fn t_execve(path: &[u8], argv_data: &[u8], argc: u64) -> i64 {
 }
 
 // t_weft_map -- lazily map a /net data fd's per-flow ring into this Proc; returns
-// the guest ring VA, or -1. Idempotent (a second call returns the cached VA).
+// the guest ring VA, -ENOMEM (no room) or -1. Idempotent (a second call returns the same VA, while
+// the mapping is there). The mapping goes with the last close of the file.
 // `hint_va` is reserved (v1.0 ignores it). The guest side of the Weft dataplane
 // (Weft-6a-2): on the first call the kernel issues Tweft on the fd's 9P client
 // and shares netd's ring in.
@@ -4619,17 +4620,22 @@ pub fn have_lse_atomics() -> bool {
 }
 
 #[inline(always)]
-fn read_cntvct() -> u64 {
+fn read_cntvct<const ORDERED: bool>() -> u64 {
     let cnt: u64;
     // SAFETY: CNTVCT_EL0 is EL0-readable (the kernel sets CNTKCTL_EL1.EL0VCTEN);
-    // a pure register read, no memory/stack effects. No ISB before the MRS:
-    // CNTVCT is architecturally monotonic, so a few-cycle speculative skew stays
-    // monotonic across calls separated by real work (the FreeBSD getCntxct +
-    // Go-fork precedent). The kernel's own read_cntvct_el0 ISBs; this relaxation
-    // is the deliberate userspace fast-path choice (vDSO audit F3).
+    // ISB is permitted at EL0. Both instructions preserve stack and flags.
+    // Counter monotonicity alone does not order speculative reads. Keep
+    // the pair in one asm block for device clocks. The board packers
+    // extend that rule to shared sleep paths and check the linked pair.
+    // Neither instruction substitutes for MMIO or DMA synchronization.
     unsafe {
-        core::arch::asm!("mrs {c}, cntvct_el0", c = out(reg) cnt,
-                         options(nomem, nostack, preserves_flags));
+        if ORDERED || cfg!(feature = "ordered-counter") {
+            core::arch::asm!("isb", "mrs {c}, cntvct_el0", c = out(reg) cnt,
+                             options(nostack, preserves_flags));
+        } else {
+            core::arch::asm!("mrs {c}, cntvct_el0", c = out(reg) cnt,
+                             options(nomem, nostack, preserves_flags));
+        }
     }
     cnt
 }
@@ -4639,7 +4645,7 @@ fn read_cntvct() -> u64 {
 /// Replicates the kernel's timer_now_ns() split form (no u64 overflow), so the
 /// value is bit-identical to SYS_CLOCK_GETTIME at the same instant.
 #[inline]
-pub(crate) fn vdso_now_ns(clk_id: u64) -> Option<u64> {
+pub(crate) fn vdso_now_ns<const ORDERED: bool>(clk_id: u64) -> Option<u64> {
     let pg = RT_VDSO_CLOCK.load(Ordering::Acquire);
     if pg.is_null() {
         return None;
@@ -4649,7 +4655,7 @@ pub(crate) fn vdso_now_ns(clk_id: u64) -> Option<u64> {
     // kernel's atomic settime update is observed, never cached).
     unsafe {
         let freq = (*pg).freq;
-        let cnt = read_cntvct();
+        let cnt = read_cntvct::<ORDERED>();
         let mono = (cnt / freq) * 1_000_000_000 + (cnt % freq) * 1_000_000_000 / freq;
         if clk_id == T_CLOCK_REALTIME {
             Some(mono.wrapping_add(core::ptr::read_volatile(&(*pg).wall_offset_ns)))
@@ -4679,7 +4685,7 @@ pub(crate) fn vdso_now_pair_ns() -> Option<(u64, u64)> {
     // settime update is observed rather than cached.
     unsafe {
         let freq = (*pg).freq;
-        let cnt = read_cntvct();
+        let cnt = read_cntvct::<false>();
         let mono = (cnt / freq) * 1_000_000_000 + (cnt % freq) * 1_000_000_000 / freq;
         let real = mono.wrapping_add(core::ptr::read_volatile(&(*pg).wall_offset_ns));
         Some((mono, real))

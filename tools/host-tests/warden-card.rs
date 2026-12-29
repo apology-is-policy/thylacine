@@ -1,6 +1,5 @@
 // Host doubles for tools/test-warden-card.py. Each test has its own transcript.
 extern crate alloc;
-mod card;
 
 use libdriver::manifest::{SERVES_NONE, SHUTDOWN_KEEPER};
 use libdriver::resource;
@@ -138,6 +137,24 @@ fn no_ambiguous_pairs() {
 
 fn cells(v: &[u32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_be_bytes()).collect()
+}
+
+// Give the server's real parser the entire tail, as CardServer::probe
+// does. An exact fixture clock still has two endpoints. The ordinary
+// guest needs its pool writable, unlike a physical read-only test.
+fn check_fixture_words(words: &[String], hz: u32) {
+    let tail: Vec<_> = words.iter().map(|s| Some(s.as_str())).collect();
+    let (input, read_only) = cardfs::boot::told(&tail).unwrap();
+    assert_eq!((input.least, input.most, read_only), (hz, hz, false));
+}
+
+#[test]
+fn fixture_clock_reaches_both_endpoints() {
+    let t = fixture();
+    for hz in [99_997_560, 100_000_000, 100_000_003] {
+        let p = card::plan(&t, Some(hz)).unwrap().unwrap();
+        check_fixture_words(&p.words, hz);
+    }
 }
 
 #[test]
@@ -322,8 +339,15 @@ fn mode() -> &'static str {
     event(|l| l.mode)
 }
 macro_rules! say {
-    ($($a:tt)*) => {{ let s = format!($($a)*); event(|l| l.messages.push_str(&s)); }}
+    ($($a:tt)*) => {{ let s = format!($($a)*); crate::event(|l| l.messages.push_str(&s)); }}
 }
+mod board;
+mod card;
+mod cm4;
+#[path = "warden-owner.rs"]
+mod owner;
+use owner::{monotonic_ns, sleep, PollEvents, PollSet, PollTimeout, Read, Write};
+use std::time::Duration;
 const READY_POLL_MS: u32 = 100;
 
 struct OpenOptions;
@@ -352,6 +376,9 @@ enum Stdio {
 }
 #[derive(Default)]
 struct Command {
+    owner: bool,
+    input: bool,
+    inherited: Vec<i32>,
     power: bool,
     args: Vec<String>,
     allow: Option<TAllowanceDesc>,
@@ -361,7 +388,10 @@ struct Command {
 }
 impl Command {
     fn new(name: &str) -> Self {
-        assert!(matches!(name, "/bin/power-key" | "/bin/cardfs"));
+        assert!(matches!(
+            name,
+            "/bin/power-key" | "/bin/cardfs" | "/bin/board-owner"
+        ));
         assert!(
             !matches!(
                 mode(),
@@ -371,6 +401,7 @@ impl Command {
         );
         Self {
             power: name == "/bin/power-key",
+            owner: name == "/bin/board-owner",
             ..Default::default()
         }
     }
@@ -390,8 +421,12 @@ impl Command {
         self.perm = v;
         self
     }
+    fn inherit_fd(&mut self, fd: i32) -> &mut Self {
+        self.inherited.push(fd);
+        self
+    }
     fn stdin(&mut self, s: Stdio) -> &mut Self {
-        assert!(matches!(s, Stdio::File(())));
+        self.input = matches!(s, Stdio::Piped);
         self.stdio |= 1;
         self
     }
@@ -407,6 +442,10 @@ impl Command {
     }
     fn spawn(&mut self) -> Result<Child, ()> {
         assert_eq!(self.stdio, 7);
+        if mode().starts_with("board-") {
+            return owner::spawn(self);
+        }
+        assert!(!self.owner && !self.input && self.inherited.is_empty());
         let allow = self.allow.expect("must narrow even for the keyless keeper");
         assert_eq!((allow.irq_count, allow.pci_count, allow.dma_max), (0, 0, 0));
         let grant = BoundResources::parse_descriptor(&self.args[0]).unwrap();
@@ -435,6 +474,7 @@ impl Command {
             }
             return Ok(Child {
                 pid: 90,
+                stdin: None,
                 stdout: None,
             });
         }
@@ -456,10 +496,7 @@ impl Command {
         );
         assert_eq!(allow.mmio_count, 1);
         assert_eq!((allow.mmio[0].base, allow.mmio[0].size), (0xfe340000, 4096));
-        assert_eq!(
-            cardfs::boot::input_hz(&[Some(&self.args[1]), Some(&self.args[2])]),
-            Ok(100_000_000)
-        );
+        check_fixture_words(&self.args[1..], 100_000_000);
         event(|l| {
             l.starts += 1;
             assert_eq!(l.starts, 1);
@@ -469,6 +506,7 @@ impl Command {
         } else {
             Ok(Child {
                 pid: 42,
+                stdin: None,
                 stdout: None,
             })
         }
@@ -476,12 +514,16 @@ impl Command {
 }
 struct ExitStatus(i32);
 impl ExitStatus {
+    fn success(&self) -> bool {
+        self.0 == 0
+    }
     fn raw(&self) -> i32 {
         self.0
     }
 }
 struct Child {
     pid: i32,
+    stdin: Option<File>,
     stdout: Option<File>,
 }
 impl Child {
@@ -489,6 +531,9 @@ impl Child {
         self.pid
     }
     fn try_wait(&mut self) -> Result<Option<ExitStatus>, ()> {
+        if mode().starts_with("board-") {
+            return owner::check(self.pid);
+        }
         if self.pid == 90 {
             if mode() == "keeper-race" {
                 return Ok(Some(ExitStatus(0)));
@@ -503,6 +548,9 @@ impl Child {
         }
     }
     fn kill(&mut self) -> Result<(), ()> {
+        if mode().starts_with("board-") {
+            return owner::kill(self.pid);
+        }
         if self.pid == 90 {
             event(|l| l.shutdown_kills += 1);
             return Ok(());
@@ -515,6 +563,9 @@ impl Child {
         }
     }
     fn wait(&mut self) -> Result<(), ()> {
+        if mode().starts_with("board-") {
+            return owner::reap(self.pid);
+        }
         if self.pid == 90 {
             event(|l| l.shutdown_waits += 1);
             return Ok(());
@@ -549,6 +600,9 @@ fn await_readiness(child: &mut Child) -> Readiness {
     }
 }
 mod libthyla_rs {
+    pub mod process {
+        pub(crate) use crate::owner::pipe;
+    }
     pub fn t_putstr(_: &str) {}
     pub mod env {
         pub fn args() -> impl Iterator<Item = &'static [u8]> {
@@ -590,6 +644,9 @@ mod libthyla_rs {
         }
         impl Stdout {
             pub fn write_all(&mut self, data: &[u8]) -> Result<(), ()> {
+                if crate::mode().starts_with("board-") {
+                    crate::owner::publish()?;
+                }
                 if crate::mode() == "pipe" {
                     return Err(());
                 }
@@ -600,6 +657,9 @@ mod libthyla_rs {
     }
     pub unsafe fn t_close(fd: i32) -> i64 {
         assert_eq!(fd, 1);
+        if crate::mode().starts_with("board-") {
+            return crate::owner::close_report();
+        }
         0
     }
     pub unsafe fn t_wait_pid_for(pid: i32, flags: i32, word: &mut i32) -> i64 {
@@ -689,6 +749,7 @@ fn spawn_compositor(_: &BoundResources) -> Option<Child> {
     event(|l| l.compositor_starts += 1);
     Some(Child {
         pid: 42,
+        stdin: None,
         stdout: None,
     })
 }

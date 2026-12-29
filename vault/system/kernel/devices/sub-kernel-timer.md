@@ -108,7 +108,9 @@ than they want a total across CPUs.
 In a kernel with the test suite the handler also keeps, on CPU 0, the longest time
 between two of its ticks. `timer_longest_gap_ms_for_test` answers it, with the time since
 the last tick counted in, and begins again; the runner prints it
-([[sub-substrate-kernel-suite]]).
+([[sub-substrate-kernel-suite]]). It reads the last tick's time first and the counter
+second. The other way round a tick between the two reads lies ahead of the counter, and
+the difference is one of 2^64 counts (`harness.a_tick_beside_the_look_is_no_stop`).
 
 **The one-shot.** An idle CPU does not need a periodic interrupt; it arms a
 single shot at the nearest thing it is waiting for and parks, so a genuinely

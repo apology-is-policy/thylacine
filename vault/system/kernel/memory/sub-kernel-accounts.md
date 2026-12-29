@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/SHARED-MEMORY-ACCOUNTING.md"]
 created: 2026-11-03
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -30,11 +30,15 @@ section 14 is the as-built statement; sections 3 and 4 are the design it serves.
   none until its handle stands, inside the one call that makes it. The memory that a board keeps for its
   devices is in no block and on no account ([[sub-kernel-devmem]]): nobody who paid for a piece could ever be
   paid back. On such a board the tests here ask a surface (`test_paid_buffer`). Pages that are set aside,
-  since a device may still write there, leave their account and stay taken.
+  since a device may still write there, leave their account and stay taken; those of the pool are
+  counted by `capacity_pool_aside`.
 - A charge is the whole block, including the buddy's rounding.
 - `account_pool_share()` equals `capacity_pool_charged()` except while a block is landing
-  or leaving. `account.ledger_reconciles_with_the_pool` checks that at three instants, and
-  `capacity-probe` checks it on the live machine, where every class of page is held.
+  or leaving. `account.ledger_reconciles_with_the_pool` checks that at three instants,
+  `account.the_ledger_is_the_pool_at_the_end` after all other tests, and
+  `capacity-probe` on the live machine, where every class of page is held. Pages of the pool that are
+  set aside are on no account and in the pool for good, so the share has them added. Without that the two
+  stayed apart from the first such buffer on (S29-778), and only the probe saw it.
 - ALLOC is the sponsored blocks that exist, and the pool is the PG_USER blocks plus thread
   pages: `account.blocks_that_exist_are_the_ledger` walks the frames to say so.
 - A block freed at the wrong order refunds its own order to the ledger and the caller's to
@@ -82,7 +86,8 @@ section 14 is the as-built statement; sections 3 and 4 are the design it serves.
   beside the control, and asks each of them.
 - `account_query3_fill` adds the room of each class, `struct tightest`'s `each`: the figure `look` reads for the levels, and
   for a class that reaches the pool never more than the pool has left. `account.query_v3_has_the_room_of_each_class`.
-  A driver's DMA is on the ledger and not in the pool (`account_unpooled`), so where no limit is set it takes nothing
+  A driver's DMA is on the ledger and not in the pool (`account_unpooled`; what a program claims of it goes into the pool,
+  `account_block_pooled_locked`), so where no limit is set it takes nothing
   off anybody's room: `account.room_is_not_less_by_what_no_pool_pays` (S29-628; until 2026-12-26 `room` and `headroom`
   were too small by all of it, 8.6 MiB in a graphical session, and Halcyon refused images there was memory for).
 - A child costs its parent one `CLASS_META` page and the pool one page, until its last
@@ -187,7 +192,8 @@ preemption off and this CPU's count in `g_admitting` odd, it looks for a limit (
 charges. `account_set_limits` announces a class's first limit in `bounded`, drops the lock, waits until no CPU
 is still in a charge that it was in at the announcement (`await_admitting`), and only then sets it. A full
 fence on each side orders count against announcement. Whoever takes an announcement away counts it in
-`withdrawn`, and the waiter announces again (`account.a_late_limit_counts_what_was_on_its_way`). Until
+`withdrawn`, and the waiter announces again (`account.a_late_limit_counts_what_was_on_its_way`). So a charge
+without a limit changes no level, and the word that it passes on is another's. Until
 2026-12-25 a late charge was taken back instead, and could refuse another that fitted. A refund takes no
 lock: it can only make room. Two programs with an account each under one limited parent, drawing on its room in all
 three ways from two CPUs, is `account.siblings_share_one_limit`.

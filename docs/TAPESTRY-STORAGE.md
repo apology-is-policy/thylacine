@@ -15,7 +15,7 @@ private-heap allocation failure. No panic or compositor crash occurred in that
 run. The new surface was unwound; existing tabs survived. A visible explanation
 for admission failure is also owed.
 
-Keep the current shared-map ceiling, surface/pane/fid/event bounds, sixteen PTYs
+Keep the current shared-map ceiling (MM-4 replaced it later, SHARED-MEMORY-ACCOUNTING 20), surface/pane/fid/event bounds, sixteen PTYs
 and all service quotas. This extension creates no kernel role, syscall, mapping
 exemption or clipboard authority. It adds bounded metadata per existing surface
 and generation stamping within the existing 160-byte per-fid reservation. If

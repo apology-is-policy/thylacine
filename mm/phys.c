@@ -112,6 +112,7 @@ paddr_t phys_ram_end(void) {
 static u32 g_user_pool_pages;
 static u32 g_user_reserve_pages;
 static u64 g_user_pool_charged;      // never more than 32 bits can say (pool_charge)
+static u64 g_user_pool_aside;        // of those, what was set aside: on no account
 // The pool's own level (thylacine/pressure.h), judged by account.c for whoever reads the pool.
 static struct pressure g_user_pool_pressure;
 
@@ -135,12 +136,13 @@ u32 capacity_reserve_pages(void) { return g_user_reserve_pages; }
 u32 capacity_pool_charged(void)  {
     return (u32)__atomic_load_n(&g_user_pool_charged, __ATOMIC_SEQ_CST);
 }
+u64 capacity_pool_aside(void) { return __atomic_load_n(&g_user_pool_aside, __ATOMIC_RELAXED); }
 const u64 *capacity_pool_count(void) { return &g_user_pool_charged; }
 struct pressure *capacity_pressure(void) { return &g_user_pool_pressure; }
 
 // Refuses a non-exempt charge that would take the pool past its size, counts
 // every charge that proceeds. Returns false having changed nothing.
-static bool pool_charge(u32 npages, bool exempt) {
+static bool pool_take(u32 npages, bool exempt) {
     u32 pool = g_user_pool_pages;
     u64 cur  = __atomic_load_n(&g_user_pool_charged, __ATOMIC_RELAXED);
     for (;;) {
@@ -149,10 +151,14 @@ static bool pool_charge(u32 npages, bool exempt) {
         if (__atomic_compare_exchange_n(&g_user_pool_charged, &cur, cur + npages,
                                         true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
             pressure_rose(&g_user_pool_pressure, cur + npages);
-            pressure_deliver();
             return true;
         }
     }
+}
+static bool pool_charge(u32 npages, bool exempt) {
+    const bool room = pool_take(npages, exempt);
+    if (room) pressure_deliver();
+    return room;
 }
 
 // Whether that would succeed now.
@@ -308,6 +314,28 @@ void capacity_uncharge(u32 npages) {
     pool_uncharge(npages);
 }
 
+bool capacity_charge_now(u32 npages) {
+    return pool_take(npages, false);
+}
+
+bool capacity_reclaim_in_turn(u32 npages) {
+    return capacity_reclaim(pool_shortfall(npages)) != 0 && !sched_loop_pause(SCHED_LOOP_STRIDE - 1u);
+}
+
+bool capacity_charge_in_turns(u32 npages) {
+    while (!pool_charge(npages, false)) {
+        if (!capacity_reclaim_in_turn(npages)) return false;
+    }
+    return true;
+}
+
+bool capacity_within_size(void) {
+    while (capacity_pool_charged() > g_user_pool_pages) {
+        if (!capacity_reclaim_in_turn(0)) return false;
+    }
+    return true;
+}
+
 // Idle pages lie anywhere, so as many as a block has seldom make one: a call asks for the
 // largest block's at a time, and so often and no more, for its caller may hold as->lock. Pages
 // from anywhere do not make a still larger block, and asking would take what others can use
@@ -441,6 +469,7 @@ void free_pages(struct page *p, unsigned order) {
 }
 
 void pages_set_aside(struct page *p, unsigned order) {
+    if (p->flags & PG_USER) __atomic_fetch_add(&g_user_pool_aside, 1ull << order, __ATOMIC_RELAXED);
     if (p->flags & PG_SPONSORED) account_release_block(p, order);
 }
 

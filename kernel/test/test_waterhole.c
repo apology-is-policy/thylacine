@@ -838,7 +838,7 @@ void test_waterhole_map_limit(void) {
     TEST_ASSERT(p != NULL, "proc_alloc");
     s64  h  = sys_waterhole_for_proc(p, 4ull * PAGE_SIZE, 0);
     s64  h1 = sys_waterhole_for_proc(p, PAGE_SIZE, 0);
-    const u32 other = PROC_SHARED_MAP_MAX_PAGES - 4u;
+    const u32 other = p->as->page_budget - 4u;
     bool ch = addrspace_charge_shared_map(p->as, other, false);
     s64  at = wh_map(p, (hidx_t)h, 0, PAGE_SIZE, WH_R);
     struct wh_books was = wh_read(p);
@@ -857,7 +857,7 @@ void test_waterhole_map_limit(void) {
 }
 
 // Made, mapped and closed again and again: the mappings are what is left, and they
-// must fit the page budget, which nothing else would ask about them.
+// must fit the page budget, which nothing else would ask about them. A surface is asked the same.
 void test_waterhole_map_within_the_budget(void) {
     struct Proc *p = wh_proc(16);
     TEST_ASSERT(p != NULL, "proc_alloc");
@@ -874,8 +874,8 @@ void test_waterhole_map_within_the_budget(void) {
         made = h >= 0 && handle_close(p, (hidx_t)h) == 0 && made;
     }
     bool two  = wh_maps(p, 16);
-    bool surf = addrspace_charge_shared_map(p->as, 100u, false);
-    if (surf) addrspace_uncharge_shared_map(p->as, 100u);
+    bool surf = addrspace_charge_shared_map(p->as, 1u, false);
+    if (surf) addrspace_uncharge_shared_map(p->as, 1u);
     s64  h    = sys_waterhole_for_proc(p, 8ull * PAGE_SIZE, 0);
     p->principal_id = PRINCIPAL_SYSTEM;
     s64  tcb  = wh_map(p, (hidx_t)h, 0, 8ull * PAGE_SIZE, WH_RW);
@@ -886,8 +886,8 @@ void test_waterhole_map_within_the_budget(void) {
 
     TEST_ASSERT(made && va[0] > 0 && va[1] > 0 && two, "two of eight pages, and no handle left");
     TEST_EXPECT_EQ(va[2], (s64)-T_E_NOMEM, "a third is past the budget of sixteen");
-    TEST_ASSERT(surf, "control: a surface somebody else paid for is not");
-    TEST_ASSERT(tcb > 0, "nor is anything of the system's own");
+    TEST_ASSERT(!surf, "and so is one page that somebody else paid for");
+    TEST_ASSERT(tcb > 0, "but nothing of the system's own");
     TEST_ASSERT(room > 0, "control: with a larger budget it is mapped");
 }
 

@@ -54,7 +54,7 @@ design:
   - "docs/UTOPIA-SHELL-DESIGN.md section 15"
   - "docs/ARCHITECTURE.md section 3.5"
 created: 2026-08-03
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## A hardware create's refusal says why (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -800,6 +800,13 @@ through the vDSO page when the auxv delivered one, computing the same split
 form the kernel uses so the value is identical to the syscall's at the same
 instant, and falling back to the syscall when the page is absent.
 
+For device deadlines `time::ordered_monotonic_ns` keeps ISB immediately
+before the counter read in one assembly block. Ordinary clock reads
+omit that barrier by default. Private board builds enable
+`ordered-counter` to cover every read in the crate, including those
+used by sleep and paired timestamps. The feature changes neither the
+shared page nor the fallback. It orders no DMA or device accesses.
+
 ## Prosecution
 
 - **A new resource-bearing type composes `Handle`.** It does not hold a bare
@@ -1222,6 +1229,8 @@ error: wait preserves inflight on those errors, and neither getter can create a
 reference until the matching terminal CQE is consumed. Ordinary successful
 push/wait/pop use is unchanged apart from explicit Result handling. The separate
 Weft readiness header retains its atomic protocol.
+`WeftFlow::open` answers `NoMemory` where the kernel has no room for the ring's
+mapping, and `Io` where there is no ring to be had (S29-792, 2026-12-29).
 
 Actual Loom module compile-fail tests require unsafe registration and reject
 range alias/drop misuse. Actual Weft getters/wait are exercised with controlled

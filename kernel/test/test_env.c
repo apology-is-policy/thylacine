@@ -246,8 +246,9 @@ void test_env_bounds(void) {
 
     // Value over ENV_VALUE_MAX -> write refused (the value stays empty).
     u64 id = env_create(p, "BIG", 3);
-    static char huge[ENV_VALUE_MAX + 16];
-    for (u32 i = 0; i < sizeof(huge); i++) huge[i] = 'y';
+    char *huge = test_scratch(ENV_VALUE_MAX + 16);
+    if (!huge) { edrop(p); return; }
+    for (u32 i = 0; i < ENV_VALUE_MAX + 16; i++) huge[i] = 'y';
     TEST_EXPECT_EQ(env_write(p, id, 0, huge, ENV_VALUE_MAX + 1), (long)-1, "value > MAX refused");
     char buf[4];
     TEST_EXPECT_EQ(env_read(p, id, 0, buf, sizeof(buf)), (long)0, "rejected write left it empty");

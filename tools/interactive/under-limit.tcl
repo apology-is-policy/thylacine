@@ -24,11 +24,20 @@ proc window {state} {
     }
 }
 # The limit, from now on: `n` MiB above what is taken, or `all` for none. The KiB that are taken.
+# A wait drops all that stands before the line it matches. So the probe says the limit before it sets it, for what
+# the session answers to it is behind that line then, and the word that it stands is looked for and left where it is.
 proc room {n} {
     set taken 0
     lc_raw_send "room $n\r" "the limit: room $n"
     lc_within 20 {
         -re "capacity-probe: under room $n: (\\d+) KiB taken" { set taken $expect_out(1,string) }
+        -re {capacity-probe: FAIL[^\r\n]*[\r\n]} { lc_fail "room $n: [string trim $expect_out(0,string)]" }
+        -re {EXTINCTION:} { lc_extinction_fail "room $n" }
+        timeout { lc_fail "room $n was not set" }
+        eof { lc_fail "EOF at room $n" }
+    }
+    lc_within 20 {
+        -notransfer -re "capacity-probe: under room $n stands" {}
         -re {capacity-probe: FAIL[^\r\n]*[\r\n]} { lc_fail "room $n: [string trim $expect_out(0,string)]" }
         -re {EXTINCTION:} { lc_extinction_fail "room $n" }
         timeout { lc_fail "room $n was not set" }

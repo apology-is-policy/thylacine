@@ -136,10 +136,10 @@ surface, puts tile and route under the first free waiting key and has
 an empty pane that was left. Until 2026-12-28 this ended the session and hung up
 every tile's program.
 
-Every surface a rebuild makes is minted at `UNSIZED`, one pixel. The kernel
-bounds the pixels one process maps (`PROC_SHARED_MAP_MAX_PAGES`, 128 MiB), and a
-1920x1080 tile maps three slots of 8 MiB, so six at their full size do not fit,
-while a session at rest holds only the pixels it shows. `SessionTile.sized` is
+Every surface a rebuild makes is minted at `UNSIZED`, one pixel. The session's
+account pays for the pixels of every tile and may have a limit, and a 1920x1080
+tile takes three slots of 8 MiB, so six at their full size can be more than it
+has, while a session at rest holds only the pixels it shows. `SessionTile.sized` is
 false until the first CONFIGURE or Resume gives the tile its size, and until
 then nothing is fitted, painted or typed into it. The tiles off screen at the
 end give their pixels back first (`give_back_pixels`, at most 500 ms), so that a
@@ -304,7 +304,7 @@ restarts the compositor under such a limit: every surface of the dead one is dro
 (`session_gone`), so with room for no tile the session comes back whole and none waits. It also presses F10 while a tile waits, and
 with 24 MiB left in the machine. `ls-halcyon-footprint.exp` sets no limit: it uses the session for 30 rounds and leaves it alone for
 two minutes, and holds what the session has at rest, what it took at most and what the machine has free in the first five rounds
-against the last five. The three share `under-limit.tcl`. On the Pi, on whole boots (2026-12-26), the first two passed; the last leg of the second,
+against the last five. The three share `under-limit.tcl`, whose `room` leaves in the buffer all that the session says once the limit is there. On the Pi, on whole boots (2026-12-26), the first two passed; the last leg of the second,
 F10 with 24 MiB left, needs a kernel whose pool is what is free (S29-543, corona/pool-free). All three passed there with that kernel,
 with the first's leg `placard` and the second's leg `dark`, which are red with the programs from before their cures. The third's 30 rounds left the session
 0 and 16 KiB more at rest in two runs, and what the kernel holds for it was the same to the KiB.

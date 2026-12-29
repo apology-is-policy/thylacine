@@ -17,7 +17,7 @@ design:
   - "docs/NET-THROUGHPUT.md"
   - "docs/reference/125-weft.md"
 created: 2026-08-02
-updated: 2026-12-27
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -179,11 +179,14 @@ device treats the region as *data* — pixels in, pixels out — rather than as
 instructions to execute.
 
 The claim path re-derives the kind from the type and cross-checks it against the
-server's declared geometry — a ring must declare descriptor slots, and **every**
+server's declared geometry — a ring must declare a count of slots whose ring fits
+the region (`weft_ring_view_of`, the same layout the binding keeps), and **every**
 map-only kind must declare none (framebuffer, graphics buffer, and the hostmem
 ring alike), since none has a descriptor ring and a declared geometry over one is
 a contradiction. A server whose declaration contradicts its own registered region
-fails closed and is never mapped.
+fails closed and is never mapped. Until 2026-12-29 a ring of a count that fits none
+was mapped, found out at the binding and taken out again; since it is refused here, a
+binding that cannot be made says one thing only, that there is no memory for it.
 
 **The two *DMA* device kinds are read by test order, in two places here**, and the
 ordering is unambiguous only because the allocator cannot mint a region that is
@@ -204,8 +207,9 @@ the fid drops it. So a region that a server registered but the kernel never
 claimed cannot leak: either a claim takes ownership, or the server's death
 sweeps it.
 
-The client's *mapping* is a separate reference, owned by its address space and
-reclaimed when it exits. The region frees when both reach zero, in either order.
+The client's *mapping* is a separate reference. The file's last close takes it out
+when the Proc that mapped it makes that close, and else it goes with the address space
+that it is in. The region frees when both reach zero, in either order.
 The refcount lock is per-region rather than per-Proc, so it serializes the two
 Procs' teardown races exactly as it already serialized two threads' — which is
 the whole cross-Proc proof, and the reason the substrate needed almost no new
@@ -333,7 +337,8 @@ touch; `weft.reap_refill_retries_when_short` the shortfall (the VMA slab refused
 on test).
 
 The reaper parks indefinitely on an empty registry rather than ticking, so an
-idle machine has no periodic wakeup.
+idle machine has no periodic wakeup. Only the registration of a first binding
+ends that rest (`weft.reap_a_first_binding_wakes_the_reaper`).
 
 The kernel test suite runs beside the live reaper thread, which sweeps on the
 real clock once a second from a real registration's wake until the registry
@@ -345,7 +350,8 @@ thread's `weft_reap_sweep`, and its registration wakes nothing; only
 `weft_reap_sweep_for_test` sweeps it. `weft.reap_live_sweep_leaves_test_bindings`
 drives the thread's own sweep against a dead test binding. The other half --
 the test sweep never touches a real binding -- holds by the same comparison
-and has no witness: no real binding exists while the suite runs.
+and has no witness: the one real binding of the suite, the one that wakes the
+reaper, is gone when its test ends, a moment later.
 
 Its liveness test reads the session's dead latch, which only an *active* receive
 path sets. So the guarantee is narrower than it looks: it reclaims a client whose
@@ -460,7 +466,11 @@ recorded as a claim this area upholds rather than one it owns.
 **[[inv-i32]]** — the client's cross-Proc pin is charged to a dedicated per-Proc
 budget. The pages are the *sharer's* commitment, so the client's ordinary page
 count is untouched; this separate axis is what bounds a client's pin, including
-across a sharer crash.
+across a sharer crash. A client past it hears `-T_E_NOMEM`, as one does that has
+no VMA or no addresses left, or whose binding the kernel has no memory for
+(S29-699, S29-788, 2026-12-29; it was -1, the answer for a share that is none):
+`weft.map_pays_retention` refuses a map in each of these ways, and each allocation
+of the call in turn, and looks that neither side pays.
 
 **And the sharer's own charge had nothing settling it at all.** The daemon
 detaches its ring when a flow closes — every closed zero-copy flow — while the
@@ -603,6 +613,18 @@ the call asks nobody for the write right. Of a confined Proc it asks for both ri
 because to such a Proc a file is no more than its rights ([[dec-2026-12-22-b4-same-file-again]]). Witness, both ways:
 `9p_srvconn_transport.weft_map_of_a_confined`.
 
+## What a program maps comes out of the pool (2026-12-28, S29-701)
+
+`weft_map_claimed` asks `weft_pool_has_room` before the retention claims. The sharers are exempt from the pool's size, so a
+ring may have come out of the system's reserve, and the program that maps it keeps it when the sharer has let go. For a caller
+that is not exempt the pool has to be within its size with the ring counted (`capacity_within_size`); a DMA buffer that is
+outside the pool enters it (`kobj_dma_enter_pool`, [[sub-kernel-hwcap]]), and one that a voucher paid for is there. The refusal is `-T_E_NOMEM` and uses the
+share up. `weft.nothing_from_the_reserve` has both kinds one page short, one page short with something to reclaim, with
+room, and for an exempt caller, and a buffer that is in the pool already mapped once more with not a page left there.
+`weft.enters_the_pool_once` has a weave of two blocks, and a second claim of it that comes while the first looks for room.
+`weft.unmapped_before_its_entry` (S29-700) has the sibling that unmaps a ring between the
+look of `SYS_WEFT_SHARE` and the entry in the table.
+
 ## A mapped region needs no memory at the touch (2026-12-27, S29-650)
 
 `weft_map_claimed` puts the whole region's last-level entries in before it binds anything
@@ -621,8 +643,19 @@ would be held, and counted against the client, until that space ends.
 A refused fill leaves `shared_out` set on the sharer's Burrow, as a share that has ended does: the mark is never cleared. What it
 decides is only when the sharer's charge is given back, at its detach and not at its last claim's drop (S29-653).
 
-A ring's mapping outlives its file on purpose (`weft_binding_clunk_unmap` refuses `WEFT_BIND_RING`), and its
-tables stay with it until the client detaches it or ends.
+A flow's ring goes with its file, as a window does (S29-703, 2026-12-28): the last close of the file unmaps it
+(`weft_binding_clunk_unmap`) when the Proc that mapped it makes that close. Until then a program that opened many
+flows one after another kept 256 KiB of each, mapped and counted against it, until it ended, and could not be
+forked by copy, which lent memory refuses ([[sub-kernel-addrspace]]). A Loom ring that has the
+file registered keeps the file open, so the later of the two closes unmaps. Where another Proc's thread closes last,
+or an SQPOLL ring's kthread, the mapping stays until the client detaches it or ends.
+
+A further `SYS_WEFT_MAP` on the file answers where the mapping is (`weft_binding_again`), and -1 to a caller that does not
+have it: one that unmapped it, one that has the file by descent, one that runs another program since. The recorded address
+alone would name nothing there, or other memory of the caller's. Witness: `weft.goes_with_its_file`,
+`9p_srvconn_transport.weft_maps_the_servers_share` and, through `dev9p_close` itself, by the Proc that
+mapped it and by another, `9p_srvconn_transport.weft_goes_with_the_close`. With netd's own flows, in a guest:
+`ls-weft-flows`, where `net-echo` maps a ring twice through one file.
 
 Witness: `weft.map_comes_with_its_leaves`, over a compositor's window, a GPU buffer and a flow's ring: with every
 shortfall of page tables the map is refused, neither side pays, and nothing is bound; with exactly enough, every

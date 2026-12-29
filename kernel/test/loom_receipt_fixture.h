@@ -17,8 +17,14 @@
 // Only the host counts poll wakes; the guest's are real.
 #ifdef LOOM_RECEIPT_HOST_OBSERVE
 #define RC_WOKEN(n,msg) RC_CHECK(wakes==(n),msg)
+#define RC_DELIVER(rc) const int rc=loom_provided_deliver(&rc_op)
+#define RC_TOLD(rc,msg) do { } while (0)
 #else
 #define RC_WOKEN(n,msg) do { } while (0)
+// Here one ear hears the one delivery.
+#define RC_DELIVER(rc) struct test_ear rc##_ear; test_ear_on(&rc##_ear,&l->cq_waiters); \
+    const int rc=loom_provided_deliver(&rc_op); const bool rc##_told=test_ear_off(&rc##_ear)
+#define RC_TOLD(rc,msg) RC_CHECK(rc##_told,msg)
 #endif
 static struct loom_slot_table rc_slots;
 static struct loom_service_pool_table rc_pools;
@@ -97,8 +103,10 @@ static const char *loom_receipt_fixture(void) {
 #ifdef LOOM_RECEIPT_HOST_OBSERVE
     rc_watch(l,bank,receipt);
 #endif
-    RC_CHECK(!loom_provided_deliver(&rc_op),"paired payload published");
+    RC_DELIVER(paired);
+    RC_CHECK(!paired,"paired payload published");
     RC_WOKEN(2,"publication wakes the consumer");
+    RC_TOLD(paired,"publication wakes the consumer");
     RC_CHECK(cq[0].user_data==0x8877665544332211ULL&&cq[0].result==4&&
              cq[0].flags==(LOOM_CQE_MORE|LOOM_CQE_SERVICE_BUFFER),"paired CQE exact");
     RC_CHECK(rc_receipt_equal(r[0],receipt)&&h->cq_tail==2,"paired receipt exact");
