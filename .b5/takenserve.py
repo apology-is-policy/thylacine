@@ -23,7 +23,7 @@ class Answer(http.server.BaseHTTPRequestHandler):
         if path.startswith('/once'): asked.add(path)
         if isEmpty and 'slow' in path: time.sleep(30)
         if path.startswith('/late'): time.sleep(.6)
-        body = open(os.path.join(sys.argv[1], path[1:] if path in ('/taken.html', '/stores.html', '/writes.html', '/fills.html') else 'plain.html'), 'rb').read() if path.endswith('.html') else b'x'
+        body = open(os.path.join(sys.argv[1], path[1:] if path in ('/taken.html', '/stores.html', '/writes.html', '/fills.html', '/room.html') else 'plain.html'), 'rb').read() if path.endswith('.html') else b'x'
         if path == '/breaks.js': body = b'@ will not parse @'
         elif path.endswith('.js'): body = b"onmessage = event => event.waitUntil(caches.open('heard').then(cache => cache.put('/heard', new Response(event.data))));"
         if path == '/visit': visits += 1; body = b'%d' % visits

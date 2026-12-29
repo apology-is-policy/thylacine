@@ -5,7 +5,7 @@
 # A run that goes back comes in two kinds: kept, where WebKit may show a page again as it stood when the user left it, and fresh, where it has to load it.
 set -uo pipefail
 b=$1; here=$(cd "$(dirname "$0")" && pwd); mkdir "$2" || exit 1; d=$(cd "$2" && pwd); shift 2; only=" $* "; red=0; server=
-trap '[ -z "$server" ] || kill "$server" 2> /dev/null; echo "WALK END $red red"' EXIT
+trap '[ -z "$server" ] || kill $server 2> /dev/null; echo "WALK END $red red"' EXIT
 export HOME=$d/home; one=$d/one two=$d/two; mkdir -p "$one/sub" "$two" "$HOME/lib/webkit"; cd "$d" || exit 1
 cat > one/a.html <<'PAGE'
 <!DOCTYPE html><title>...</title><body><form><input name="words"></form><script>
@@ -17,7 +17,9 @@ PAGE
 for p in one/b.html one/sub/c.html two/b.html plain.html home/a.html; do cp one/a.html "$p"; done; ! grep -n 'of the web' "$here/taken.html" || { red=1; echo "WALK RED taken.html: it says what a local page's process may not be told"; exit 1; }; cp "$here/taken.html" .; cp taken.html one/; cp taken.html home/; for p in . one two; do cp "$here/stores.html" $p/; done
 for p in one/files-beside.js home/beside.js home/lib/other.js home/lib/webkit/own.js; do echo 'window.wasRead = true;' > "$p"; done; printf chosen > one/chosen.txt
 python3 "$here/takenserve.py" "$d" > port.txt 2> server.log & server=$!
-for _ in $(seq 100); do [ -s port.txt ] && break; sleep .1; done; port=$(cat port.txt); [ -n "$port" ] || { red=1; echo "WALK RED server: it did not start"; exit 1; }
+# The same websites once more, on another port.
+python3 "$here/takenserve.py" "$d" > port2.txt 2> server2.log & server+=" $!"
+for _ in $(seq 100); do [ -s port.txt ] && [ -s port2.txt ] && break; sleep .1; done; port=$(cat port.txt) port2=$(cat port2.txt); [ -n "$port" ] && [ -n "$port2" ] || { red=1; echo "WALK RED server: it did not start"; exit 1; }
 web=http://localhost:$port L=file://$one/taken.html its="port=$port&to=$one/taken.html&from=$one/files-beside.js"
 
 runs=()
@@ -27,7 +29,7 @@ run() {
     local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
     cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
     # Their server gives a page once.
-    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores) kinds="kept stored";; esac
+    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores) kinds="kept stored";; fills-frame) kinds=stored;; esac
     for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
 }
 one() {
@@ -591,7 +593,7 @@ STEPS
 # size believed for what the cache keeps: it is charged the real size that it holds in memory, the address and the words along with it.
 cat > one/fills-index.html <<'PAGE'
 <!DOCTYPE html><title>...</title><script>
-const big = 'x'.repeat(1 << 20), records = 30, indexes = 40;
+const big = 'x'.repeat(1 << 20), records = 20, indexes = 4;
 const open = (name, version, upgrade) => new Promise((done, fail) => {
     const request = indexedDB.open(name, version);
     if (upgrade) request.onupgradeneeded = () => upgrade(request.result, request.transaction);
@@ -631,6 +633,47 @@ open=file://$one/fills-index.html => fills-index: indexes refused | /one/fills-i
 STEPS
 run fills-cache <<STEPS
 open=file://$one/fills-cache.html => ~fills-cache: \w+ at \d+ \| /one/fills-cache\.html \| /one/ \| 1/1
+STEPS
+# What is put in the place of something else is paid for in full: for a while both are there.
+cat > one/fills-again.html <<'PAGE'
+<!DOCTYPE html><title>...</title><script>
+(async () => {
+    const cache = await caches.open('fill'), address = 'http://localhost/again';
+    const put = size => cache.put(address, new Response(new Uint8Array(size << 20))).then(() => 'kept', error => error.name);
+    const small = [await put(20), await put(20)]; await cache.delete(address);
+    const large = [await put(40), await put(40)];
+    document.title = `fills-again: 20 MB ${small.join(', then ')}; 40 MB ${large.join(', then ')}`;
+})().catch(error => { document.title = `fills-again: ${error}`; });
+</script>
+PAGE
+run fills-again <<STEPS
+open=file://$one/fills-again.html => fills-again: 20 MB kept, then kept; 40 MB kept, then QuotaExceededError | /one/fills-again.html | /one/ | 1/1
+STEPS
+# room.html?N: whether there is room for N MB in a database, or for how many. In a frame it tells the page around it.
+cat > room.html <<'PAGE'
+<!DOCTYPE html><title>...</title><script>
+(async () => {
+    const most = Number(location.search.slice(1)), open = indexedDB.open('room', 1);
+    const base = await new Promise((done, fail) => { open.onupgradeneeded = () => open.result.createObjectStore('room'); open.onsuccess = () => done(open.result); open.onerror = () => fail(open.error); });
+    const put = key => new Promise((done, fail) => { const all = base.transaction('room', 'readwrite'); all.objectStore('room').put(new Uint8Array(1 << 20), key); all.oncomplete = done; all.onabort = () => fail(all.error); });
+    let n = 0;
+    try { for (; n < most; n++) await put(n); return `for all ${most}`; } catch (error) { return `for ${n}, then ${error.name}`; }
+})().catch(error => error).then(is => { document.title = `room: ${is}`; if (parent !== window) parent.postMessage(document.title, '*'); });
+</script>
+PAGE
+# All ports of a website have one end together, and another website has its own.
+run fills-ports <<STEPS
+open=$web/room.html?40 => room: for all 40 | web/room.html?40 | - | 1/1
+open=http://localhost:$port2/room.html?40 => ~room: for [12]\d, then QuotaExceededError \| http://localhost:$port2/room\.html\?40 \| - \| 2/2
+open=$other/room.html?40 => ~room: for all 40 \| $o/room\.html\?40 \| - \| 3/3
+STEPS
+# Where the browser keeps things on the disk, the database of another website's frame lies in memory all the same, and has the end of what lies there. The same
+# website as a page of its own has the room of the disk.
+room=${frame/"$web/stores.html"/"$other/room.html?75"}
+run fills-frame <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=$room => ~room: for [56]\d, then QuotaExceededError \| web/w\.html \| - \| 1/1
+open=$other/room.html?75 => ~room: for all 75 \| $o/room\.html\?75 \| - \| 2/2
 STEPS
 # Workers of a website. One that is asked for in the name of another process is refused, and none runs in a local page's process.
 run works --taken <<STEPS
