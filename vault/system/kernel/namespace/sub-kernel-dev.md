@@ -155,7 +155,7 @@ are structural gates rather than hygiene checks, and the first of them
 is the most interesting line in the file (Mechanism).
 
 **Sixteen of the 49 slots are mandatory; thirty-three are NULL-permitted.**
-The optional set is `stat_native`, `wstat_native`, `walk_attrs`,
+The optional set is `stat_native`, `stat_landed` (`stat_native` for fstat, by a Dev that holds writes back), `wstat_native`, `walk_attrs`,
 `open_cached`, `fsync`, `fsync_report`, `readdir`, `rename`, `unlink`,
 `readlink`, `remote`, `poll`, the remote-readiness triple `poll_snapshot` /
 `poll_snapshot_release` / `poll_arm`, and the slots their own sections give:

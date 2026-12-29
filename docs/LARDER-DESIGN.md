@@ -779,13 +779,19 @@ Fuchsia minfs writeback) all buffer client-side under close-to-open.
      the normal path (which answers EOF honestly from the server/attr —
      never a synthesized 0, so a racing write-through extension past the run
      stays visible).
-- **fstat on the staging fd** patches `size = max(server_size,
-  stage_off + stage_len)` (the Go truncate-gate/buildid pattern needs the
-  post-write size mid-open). The run's end is taken BEFORE the size is asked for: the
+- **A stat lands the run, the holder's own fstat too** (12.6). So the size, the
+  version and the times it reports are those behind every byte that `write()`
+  took, and they stay until the next write. The holder goes on staging. A run
+  that the server refuses there is told to the holder's next write, fsync or
+  close, not to the fstat. Linux's NFS client does both (`nfs_getattr` writes a
+  file's dirty pages back before it answers a time). Until S29-806 the holder's
+  fstat patched the size and answered the server's times from before the run:
+  they moved when it landed, with no write in between.
+- **Who asks for the size alone lands nothing**: `SEEK_END` through the holder
+  answers `max(server_size, stage_off + stage_len)`, or a program that seeks to
+  the end before each write would have no write-behind. The run's end is taken BEFORE the size is asked for: the
   ager can land the run at any moment (12.7), and an answer from before that beside a run
-  that is gone would show an end that lies inside the program's own bytes. Any other stat of the file -- an fstat through
-  another open, a stat by name -- first flushes the run (12.6, vote M23), so
-  it reports the size, version and times after the flush.
+  that is gone would show an end that lies inside the program's own bytes.
 - **Shared-cache coherence**: the attr + page invalidates move from per-WRITE
   to per-FLUSH (the bytes reach the server exactly at flush; 19.6k invalidate
   pairs become ~1.4k). Same-priv readers never see stale (the overlay wins);
@@ -968,9 +974,10 @@ flushed before another open's operation on the file:
   until it has reached the server and dropped what it staled, so no open
   becomes the holder in between (the pin, below).
 
-The holder's own operations are unchanged: its reads overlay, its fstat
-patches the size, its writes keep 12.2's rules, and its changes pin as every
-other change does (the pin, below). So writes from two opens land
+The holder's own operations are as in 12.2: its reads overlay, its writes keep
+12.2's rules, its changes pin as every other change does (the pin, below), and
+its fstat observes, as another open's does: it lands the run first, since it
+is asked for the times as well. So writes from two opens land
 in the order their callers made them, as in one page cache. The vote named the
 open, stat and read legs. The changing legs and fsync follow from the same
 rule: a second writer's change is ordered after the first writer's held bytes,

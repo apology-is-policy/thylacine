@@ -220,8 +220,9 @@ Since that bind, a loose cached open of a file that moved since its open answers
 `sys_fstat_for_proc(p, hraw, out_k)` is the core that `sys_fstat_handler` (50)
 and the phenotype's fstat share. It answers -T_E_BADF when
 `sys_lookup_rw_handle` finds no Spoor at the index, which covers an empty,
-closed or out-of-range slot and a handle of another kind. A failure from
-`spoor_stat_native` is mapped as stalk's `err_code` maps it, so `fstat` and
+closed or out-of-range slot and a handle of another kind. It asks by
+`spoor_stat_landed`: the Dev's `stat_landed`, or `stat_native` where it has none, so a file's held writes land before
+its times are told ([[sub-kernel-ninep-dev9p]]); SEEK_END asks `spoor_stat_native` for the size alone. A failure of either is mapped as stalk's `err_code` maps it, so `fstat` and
 `stat` answer one object's failure alike: a -errno in [-4095,-2] crosses as
 itself, and anything else (a NULL `stat_native`, a Dev's flat -1, a server
 EPERM arriving as -1) reads -T_E_IO. The one exception is a Dev's -T_E_BADF,
