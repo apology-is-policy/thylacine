@@ -15,7 +15,7 @@ SOURCE = (ROOT / "tools/board-owner-boots.py").read_text()
 
 
 def program(text):
-    m = types.ModuleType("boots"); m.__doc__ = "usage"; exec(compile(text, "board-owner-boots.py", "exec"), m.__dict__); m.LIMIT = 100; return m
+    m = types.ModuleType("boots"); m.__doc__ = "usage"; m.__file__ = str(ROOT / "tools/board-owner-boots.py"); exec(compile(text, "board-owner-boots.py", "exec"), m.__dict__); m.LIMIT = 100; return m
 
 
 t = program(SOURCE)
@@ -151,6 +151,7 @@ class Machine:
         yield self.f.get("reports", 0.01)
         if kind != "killed": yield from self.log(b"" if early else WHY.get(kind, STDOUT)); yield from self.log(GONE)
         if self.f.get("dies"): yield 1; self.shut = True
+        if self.f.get("cut off"): raise SystemExit("cut off")
     def more(self, seconds):
         yield seconds
         self.touch()
@@ -260,19 +261,19 @@ def begun(program, kind, faults, disk, chain, given, folder, now):
         with contextlib.redirect_stdout(told): code = program.main()
     except SystemExit as e: code = f"exit: {e}"
     finally: sys.path[:], sys.argv = path, argv
-    text = told.getvalue(); last = (text.splitlines() or [""])[-1]; sums = [hashlib.sha256(x).hexdigest() for x in (KERNEL, ARCHIVE)]; after = chain.read_text() if chain.exists() else None; n = re.search(r", N (\d+) at", text)
-    if isinstance(code, str): got = code
-    elif last.startswith(f"BOARD-OWNER FAIL {kind} ") and code == 1: got = last[18 + len(kind):] if before == after else "a FAIL that is written down"
-    elif code != ("deaf" in faults) or last != (f"BOARD-OWNER PASS {kind} kernel {sums[0]} archive {sums[1]} behind {' '.join(x['case'] for x in json.loads(before or '[]')) or 'nothing'}" if kind != "trial" else last) or not n: got = f"a verdict that is none: {code} {last}"
+    text = told.getvalue(); last = (text.splitlines() or [""])[-1]; after = chain.read_text() if chain.exists() else None; old, new = json.loads(before or "[]"), json.loads(after or "[]"); n = re.search(r", N (\d+) at", text)
+    if isinstance(code, str): got = code if new == old + [{"case": kind, "failed": "it was cut off", **SUMS}] * ("cut off" in faults) else f"a start without a verdict left this in the chain: {new[len(old):]}"
+    elif last.startswith(f"BOARD-OWNER FAIL {kind} ") and code == 1: got = last[18 + len(kind):] if new == old + [{"case": kind, "failed": last[18 + len(kind):], **SUMS}] else "a FAIL that is not written down"
+    elif code != ("deaf" in faults) or last != (f"BOARD-OWNER PASS {kind} kernel {SUMS['kernel']} archive {SUMS['archive']} judge {SUMS['judge']} behind {' '.join('FAILED:' + x['case'] if 'failed' in x else x['case'] for x in old) or 'nothing'}" if kind != "trial" else last) or not n: got = f"a verdict that is none: {code} {last}"
     elif why := odd(q, kind, int(n[1]), ramfs): got = why
-    elif (json.loads(after or "[]")[:-1] != json.loads(before or "[]")) if kind not in ("first", "last", "trial") else after != before: got = "the file of the chain is not the one before and this start"
+    elif new[:-1] != old or "failed" in new[-1] if kind not in ("first", "last", "trial") else new != old: got = "the file of the chain is not the one before and this start"
     else: got = "ok" if kind != "trial" else last
     timed = out / "timed"
     return got, text + (timed.read_text() if timed.exists() else ""), m
 
 
-OLD = {"case": "high", "dir": "/home/michael/own-high-1", "second": t.CUT + "/early", "before": 3, "bytes": 40, "need": 20, "last": 30, "needbig": 2, "lastbig": 3, "ready": 1.0, "shell": 40.0, "writes": 60.0,
-       "kernel": hashlib.sha256(KERNEL).hexdigest(), "archive": hashlib.sha256(ARCHIVE).hexdigest()}
+SUMS = {"kernel": hashlib.sha256(KERNEL).hexdigest(), "archive": hashlib.sha256(ARCHIVE).hexdigest(), "judge": hashlib.sha256(SOURCE.encode()).hexdigest()}
+OLD = {"case": "high", "dir": "/home/michael/own-high-1", "second": t.CUT + "/early", "before": 3, "bytes": 40, "need": 20, "last": 30, "needbig": 2, "lastbig": 3, "ready": 1.0, "shell": 40.0, "writes": 60.0, **SUMS}
 QUIET = {**OLD, "case": "panel", "second": OLD["dir"] + "/second", "need": 0, "last": 0, "needbig": 0, "lastbig": 0, "until": 119.5}       # what a start under the panel leaves: nobody said a number
 
 
@@ -311,8 +312,11 @@ CASES = [
     ("no such case", "refused", {}, "exit: One start of QEMU's Raspberry Pi 4"),
     ("no N", "high", {"N": None}, "exit: no start before, so N has to be given"),
     ("a card that is no file", "high", {"card": "/dev/null"}, "exit: /dev/null is no file"),
-    ("another kernel", "last", {"files": kept(), "kernel": b"another"}, "exit: another kernel or another archive in ['high']"),
-    ("another archive", "last", {"files": kept(), "archive": b"another"}, "exit: another kernel or another archive in ['high']"),
+    ("another kernel", "last", {"files": kept(), "kernel": b"another"}, "exit: another kernel, archive or judge in ['high']"),
+    ("another archive", "last", {"files": kept(), "archive": b"another"}, "exit: another kernel, archive or judge in ['high']"),
+    ("another judge", "last", {"files": kept(), "after": {**OLD, "judge": "0" * 64}}, "exit: another kernel, archive or judge in ['high']"),
+    ("a start that failed is not looked at", "last", {"files": kept(), "after": [OLD, {"case": "panel", "failed": "why", **SUMS}]}, "ok"),
+    ("nothing but a start that failed", "high", {"N": None, "after": [{"case": "high", "failed": "why", **SUMS}]}, "exit: no start before, so N has to be given"),
     ("QEMU stays", "last", {"files": kept(), "qemu stays": 1}, "the console is closed, and QEMU has not ended"),
     ("QEMU ends in another way", "last", {"files": kept(), "qemu's end": 1}, "QEMU ended with 1"),
     # late
@@ -421,7 +425,9 @@ CASES = [
     ("lost before the panel", "panel", {"rate": 2.0}, "Both disks are unavailable"),
     ("no loss under the panel", "panel", {"rate": 1.0}, "the card is written while the panel is open"),
     ("too early, panel", "panel", {"N": 120}, "too early: the slot is lost"),
-    ("a stop that takes a while under the panel", "panel", {"goes on": 11}, "the card is written while the panel is open"),
+    ("a stop that takes a while under the panel", "panel", {"goes on": 16}, "the card is written while the panel is open"),
+    ("a writer that stopped under the panel, long before the loss", "panel", {"stops": 118}, "s before the slot was to be lost"),
+    ("a writer that stopped under the panel, a little before the loss", "panel", {"stops": 124}, "ok"),
     ("no sentence behind the panel", "panel", swap(WORDS, b""), "no the sentence"),
     ("a late sentence behind the panel", "panel", {"notice": 20}, "s behind the cause, and 5 s are at once"),
     ("the machine ends under the panel", "panel", {"ends": 1}, "the machine ended"),
@@ -476,7 +482,9 @@ CHAINS = [
     ("what was written 9 s before is not there, panel", [("panel", {"forgets": 11}), ("last", {})], "ok"),
     ("what was written 11 s before is not there, panel", [("panel", {"forgets": 14}), ("last", {})], "has to be there"),
     ("lines are not there, late", [("late", {"forgets": 8}), ("last", {})], "lines, and number"),
-    ("another kernel in a chain", [("high", {}), ("last", {"kernel": b"another"})], "exit: another kernel or another archive in ['high']"),
+    ("one more try behind a FAIL", [("high", {}), ("stuck", {"notice": 5, "wants": "11 s are at once"}), ("stuck", {}), ("last", {})], "ok"),
+    ("a start that was cut off", [("high", {}), ("stuck", {"cut off": 1, "wants": "exit: cut off"}), ("last", {})], "ok"),
+    ("another kernel in a chain", [("high", {}), ("last", {"kernel": b"another"})], "exit: another kernel, archive or judge in ['high']"),
 ]
 GIVEN = {"high": 135, "silent": 135, "stuck": 135, "panel": 210}
 
@@ -495,10 +503,10 @@ def one(program, starts, want):
         folder = pathlib.Path(d); chain = folder / "chain"
         for at, (kind, faults) in enumerate(starts):
             alone = len(starts) == 1; faults = {k: v.fresh() if hasattr(v, "fresh") else v for k, v in faults.items()}; disk.update(faults.get("files", {}))
-            if kind == "last" and alone: chain.write_text(json.dumps(after if isinstance(after := faults.get("after", OLD), list) else [after]))
+            if alone and (kind == "last" or "after" in faults): chain.write_text(json.dumps(after if isinstance(after := faults.get("after", OLD), list) else [after]))
             got, told, m = begun(program, kind, faults, disk, chain, faults["N"] if "N" in faults else GIVEN.get(kind) if at == 0 else None, folder, now)
             text += told; now = m.now + 100
-            if at + 1 < len(starts) and got != "ok": return False, f"start {at + 1}, {kind}: {got}", text
+            if at + 1 < len(starts) and faults.get("wants", "ok") not in got: return False, f"start {at + 1}, {kind}: {got}", text
             if m.dir != "?": cut(disk, m.dir, m.second, faults.get("forgets", 0 if kind == "late" else 2))
     return got == want or (want != "ok" and want in got), got, text
 
@@ -510,23 +518,24 @@ FAULTS = [
     # the bounds
     ('"no answer comes", 5)', '"no answer comes", 7)'), ('"the slot is switched", 1)', '"the slot is switched", 4)'), ('"it stands still", 11)', '"it stands still", 14)'), ('"killed": (None, 2)', '"killed": (None, 4)'), ('"panel": (None, 5)', '"panel": (None, 12)'),
     ("LIMIT, HOLD, QUIET, OLD = int(os.environ.get(\"LIMIT\", 900)), 30, 20, 10.0", "LIMIT, HOLD, QUIET, OLD = 100, 30, 3, 10.0"), ("30, 20, 10.0", "10, 20, 10.0"), ("30, 20, 10.0", "30, 20, 12.0"), ("30, 20, 10.0", "30, 20, 8.0"),
-    ("WRITE, LOOK, RATE = 60,", "WRITE, LOOK, RATE = 5,"), ("n < KEPT - FILL", "n < KEPT - 2 * FILL"), ("KEPT, FILL, SOON, FULL = 8192, 24, 8, 15", "KEPT, FILL, SOON, FULL = 8192, 24, 8, 5"), ("KEPT, FILL, SOON, FULL = 8192,", "KEPT, FILL, SOON, FULL = 4096,"),
-    ("rec[\"typed\"] > 5", "rec[\"typed\"] > 25"), ("c.now() - last < OLD + 1", "c.now() - last < 2"), ("c.now() - opened > 50", "c.now() - opened > 500"), ("due - 30 - c.now() < 25", "due - 30 - c.now() < 0"),
+    ("WRITE, LOOK, RATE, OPEN = 60,", "WRITE, LOOK, RATE, OPEN = 5,"), ("1.45, 25 ", "1.45, 35 "), ("n < KEPT - FILL", "n < KEPT - 2 * FILL"), ("KEPT, FILL, SOON, FULL = 8192, 24, 8, 15", "KEPT, FILL, SOON, FULL = 8192, 24, 8, 5"), ("KEPT, FILL, SOON, FULL = 8192,", "KEPT, FILL, SOON, FULL = 4096,"),
+    ("rec[\"typed\"] > 5", "rec[\"typed\"] > 25"), ("c.now() - last < OLD + 1", "c.now() - last < 2"), ("c.now() - opened > 50", "c.now() - opened > 500"), ("due - OPEN - c.now() < 25", "due - OPEN - c.now() < 0"),
     ("len(gaps) < 8", "len(gaps) < 2"), ("max(early) < 2500", "max(early) < 100"), ("max(behind) <= max(early)", "max(behind) < max(early)"), ("len(old) < 8 or", "len(old) < 2 and"),
-    ("last > panel[\"keyed\"] - OLD", "last > panel[\"keyed\"] + 9"), ("w[-1][0] < first - 8", "w[-1][0] < first - 80"), ("first - last > OLD", "first - last > 60"),
+    ("last > panel[\"keyed\"] - OLD", "last > panel[\"keyed\"] + 9"), ("last < panel[\"due\"] - OLD", "last < panel[\"due\"] - 3 * OLD"), ("last < panel[\"due\"] - OLD", "last < panel[\"due\"]"), ("w[-1][0] < first - 8", "w[-1][0] < first - 80"), ("first - last > OLD", "first - last > 60"),
     # what is counted and compared
     ("len(got) > last + 1", "len(got) > last + 2"), ("len(got) < need", "len(got) < need - 1"), ("if last and len(got)", "if 0 and len(got)"), ("rows[need - 1][0] - 1 if need", "rows[need - 1][0] - 2 if need"), ("times[-1] < until", "times[-1] < until - 1"),
     ("need = sum(x < until for x in times)", "need = 0"), ("sum(x < until for x", "sum(x <= until + 1 for x"), ("last + panel[\"ahead\"][0] - OLD", "last + panel[\"ahead\"][0] - 2 * OLD"), ("last + panel[\"ahead\"][0] - OLD", "last + panel[\"ahead\"][0]"),
     ("rec[\"need\"], rec[\"last\"], rec[\"needbig\"], rec[\"lastbig\"] = old[-1], len(w)", "rec[\"need\"], rec[\"last\"], rec[\"needbig\"], rec[\"lastbig\"] = 1, len(w)"), ("nth(*rows[-1][:2]), 0, rows[-1][0] - 1, 0", "1, 0, 0, 0"),
     ("whole != list(range(1, needbig + 1))", "len(whole) > needbig"), ("rows[old[\"before\"]:]", "rows"), ("- old[\"bytes\"]", "- 0"), ("(k - 1) * 8 + i", "(k - 1) * 9 + i"), ("not 1 <= i <= 8", "not 1 <= i <= 9"), ("if k < 1 or", "if"),
-    ("for old in chain: look(c, old)", "for old in chain[-1:]: look(c, old)"), ("for old in chain: look(c, old)", "for old in chain[:1]: look(c, old)"), ("pids[:2] != rec", "pids[1:2] != rec"), ("len(rows) != 1: raise Fault(f\"{name}", "len(rows) > 1: raise Fault(f\"{name}"),
+    ("for old in passed(chain): look(c, old)", "for old in passed(chain)[-1:]: look(c, old)"), ("for old in passed(chain): look(c, old)", "for old in passed(chain)[:1]: look(c, old)"), ("pids[:2] != rec", "pids[1:2] != rec"), ("len(rows) != 1: raise Fault(f\"{name}", "len(rows) > 1: raise Fault(f\"{name}"),
     ("if [w for _, w in wrong] != [what] * (what is not None)", "if len(wrong) != (what is not None)"), ("if [w for _, w in wrong] != [what] * (what is not None)", "if what and not wrong"), ("(panel and not words and why)", "panel"), ("(panel and not words and why)", "(panel and not words)"),
     ("len(words) != (case in (\"high\", \"silent\", \"panel\")) and", "len(words) > 1 and"), ("len(words) != (case in (\"high\", \"silent\", \"panel\")) and", "case in (\"high\", \"silent\", \"panel\") and len(words) != 1 and"),
     ("[pid for _, pid in dead] != [rec.get(\"warden\")] * (case == \"killed\")", "len(dead) != (case == \"killed\")"), ("else wrong[0][0]; first", "else words[0] if words else wrong[0][0]; first"),
     ("len(why) > (case != \"killed\")", "len(why) > 2"), ("(case == \"stuck\" and not why)", "0"), ("p == str(rec[\"pids\"][1])", "p"), ("ends not in ([], [b\"%d\" % rec[\"pids\"][1]])", "len(ends) > 1"),
     ("!= [b\"warden: lost cardfs pid=%d code=Some(73) signal=None. Both disks unavailable until restart\" % rec[\"pids\"][0]]", "== []"),
-    ("for x in (\"kernel\", \"archive\")", "for x in (\"archive\",)"), ("for x in (\"kernel\", \"archive\")", "for x in (\"kernel\",)"), ("rec[\"rate\"] = rec[\"n\"] / (first - rec[\"ready\"])", "rec[\"rate\"] = 3.0"),
-    ("old.get(\"writes\", 0)", "0"), ("if kind not in (\"first\", \"last\"): a", "a"), ("if kind not in (\"first\", \"last\"): a[\"chain\"]", "if 0: a[\"chain\"]"), ("chain + [rec]", "[rec]"), ("(\",snapshot=on\" if kind == \"trial\" else \"\")", "\"\""), ("(\",snapshot=on\" if kind == \"trial\" else \"\")", "\",snapshot=on\""),
+    *(("!= sums[x] for x in sums)", f"!= sums[x] for x in sums if x != '{x}')") for x in SUMS), ("if \"failed\" not in old", ""), ("'FAILED:' * ('failed' in old)", "''"),
+    ("write({\"case\": kind, \"failed\": \"it was cut off\", **sums})", "pass"), ("write({\"case\": kind, \"failed\": str(e), **sums}); ", ""), ("if kind != \"trial\" else None", ""), ("rec[\"rate\"] = rec[\"n\"] / (first - rec[\"ready\"])", "rec[\"rate\"] = 3.0"),
+    ("old.get(\"writes\", 0)", "0"), ("write(*[rec] * (kind not in (\"first\", \"last\")))", "write(rec)"), ("write(*[rec] * (kind not in (\"first\", \"last\")))", "write()"), ("[*chain, *more]", "[*more]"), ("(\",snapshot=on\" if kind == \"trial\" else \"\")", "\"\""), ("(\",snapshot=on\" if kind == \"trial\" else \"\")", "\",snapshot=on\""),
     # where it looks
     ("if (now := there(c, rec)) != pids: raise", "if there(c, rec) is pids: raise"), ("early, under, behind = took(c, 0, opened), took(c, opened, closed)", "early, under, behind = took(c, 0, opened), []"), ("filled[1] < int(after) or", ""), ("finditer(c.all, at, word.start() if word else at)", "finditer(c.all, 0, word.start() if word else at)"), ("finditer(c.all, at, word.start() if word else at)", "finditer(c.all, at)"),
     ("HEAD + rb\"warden: slot watch", "rb\"\\nwarden: slot watch"), ("HEAD + rb\"warden: \\S+ pid", "rb\"\\nwarden: child pid"), ("last > sentence", "last > sentence + 1"), ("c.all.index(b\"slot watch ended\") > ", "0 > "), ("(?: before SAME)?", ""), ("exited|reaped", "exited"),

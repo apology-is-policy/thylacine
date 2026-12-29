@@ -6,7 +6,8 @@ usage: tools/board-pool-check.py CARD ARCHIVE OUT [control]
 CARD has the pool as partition 3; one that is called part.img is that partition alone. It is only read. OUT, a new directory, gets a
 copy with its holes. Stratum's scrub goes over the copy first (tools/board-pool-scrub.c, built here): it reads every block that is in use
 against its checksum. Then Stratum's own server opens it with the key that ARCHIVE, the board's first RAM disk, has for it, and every file that
-this reader may read is read to its end.
+this reader may read is read to its end. The people's homes are not among these: each has a key of its own and looks empty from here. Their
+blocks are in the scrub, and what is in their files the guest of the next start has to look at.
 
 control: eight blocks of the copy are spoilt first, spread over those that have bytes in them, and the last line has to be "POOL BAD the
 scrub". Not each of them has to be found: some may hold what is no longer in use.
