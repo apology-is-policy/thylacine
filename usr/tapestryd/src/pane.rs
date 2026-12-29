@@ -2929,9 +2929,9 @@ impl Layout {
     }
 
     /// Recompute geometry + visibility for the whole tree inside `area`
-    /// (the display under legacy, less a registered status bar -- always at
-    /// the origin; the workspace between the rails under Instrument), for
-    /// `profile`. The two carves are separate functions on purpose: the
+    /// (`workspace`: the display under legacy, less a registered status bar;
+    /// the workspace between the rails under Instrument; under both less the
+    /// strip of the lost disks), for `profile`. The two carves are separate functions on purpose: the
     /// legacy one is the pre-profile code, byte for byte (the compose gate
     /// at 1.0 and 2.0 and ls-halcyon witness it).
     pub fn recompute(&mut self, area: Rect, gaps: u32, metrics: theme::Metrics, profile: Profile) {

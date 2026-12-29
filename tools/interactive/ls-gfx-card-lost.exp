@@ -73,6 +73,8 @@ for {set i 0} {!$out && $i < 10} {incr i} {
     }
 }
 if {!$out} { lc_fail "closing the tiles did not log out" }
+# The console's own renderer is back, under the image's profile or what the session left.
+strip_at logged-out {34 0} 0
 login 60 legacy
 strip_at legacy 0 0
 key "meta_l+h"
