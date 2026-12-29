@@ -638,6 +638,9 @@ struct TableCap {
     rows: Vec<Vec<Vec<TCell>>>,
     row: Vec<Vec<TCell>>,
     cell: Vec<TCell>,
+    /// How many cells of the row are done: the column of the next. A tile's rows
+    /// are on its grid, and it keeps no more of them here than this.
+    col: u8,
     in_row: bool,
     in_cell: bool,
     /// Running memory estimate (content + Vec overhead) of the capture; the
@@ -1066,6 +1069,10 @@ const ITEM_OVERHEAD: usize = core::mem::size_of::<Item>() + core::mem::size_of::
 const HUSK_OVERHEAD: usize = core::mem::size_of::<Block>();
 /// The least that a list or a text with bytes of its own takes of the heap.
 const HEAP_BLOCK: usize = 32;
+/// What a block of the history costs beyond what is in it: itself, the heap
+/// blocks of its items and its styles, and the places that a list of styles is
+/// born with. A command that says one line has a block or two of its own.
+const BLOCK_OVERHEAD: usize = core::mem::size_of::<Block>() + 2 * HEAP_BLOCK + 3 * core::mem::size_of::<Style>();
 /// What an obj costs beyond its text: its slot in the block's table, and a
 /// heap block with two counts for each of its texts. Never zero, so a stream
 /// of bare `obj` frames cannot grow a table the budget does not see.
@@ -1237,6 +1244,11 @@ impl Transcript {
             st.fg = map(st.fg);
             st.bg = map(st.bg);
         }
+        // The half of a line that has left the screen has colours of its own.
+        for c in self.scroll_pending.iter_mut() {
+            c.fg = map(c.fg);
+            c.bg = map(c.bg);
+        }
         self.pen.fg = map(self.pen.fg);
         self.pen.bg = map(self.pen.bg);
         self.pal = new;
@@ -1318,7 +1330,7 @@ impl Transcript {
         }
         let id = self.next_id;
         self.next_id += 1;
-        let cost = argb.len() * core::mem::size_of::<u32>() + ITEM_OVERHEAD;
+        let cost = argb.len() * core::mem::size_of::<u32>() + ITEM_OVERHEAD + BLOCK_OVERHEAD;
         let mut b = Block::new(id, BlockKind::Foreign);
         b.items.push(Item::Image { w, h, argb });
         b.cost = cost;
@@ -1424,6 +1436,7 @@ impl Transcript {
                     rows: Vec::new(),
                     row: Vec::new(),
                     cell: Vec::new(),
+                    col: 0,
                     in_row: false,
                     in_cell: false,
                     bytes: 0,
@@ -1434,6 +1447,7 @@ impl Transcript {
                     if !t.in_row {
                         t.in_row = true;
                         t.row = Vec::new();
+                        t.col = 0;
                     }
                 }
             }
@@ -1591,6 +1605,7 @@ impl Transcript {
         // The table byte cap for this tile (half its scrollback share); read
         // before any self.table borrow below so the arms can pass/compare it.
         let byte_cap = self.transient_cap();
+        let tile = self.cells_mode;
         match op {
             Op::Zone => {
                 self.freeze_open(BlockKind::Foreign, false);
@@ -1600,7 +1615,7 @@ impl Transcript {
                     // Tolerate unclosed row/cell at table close (the final
                     // row/cell -- bounded, one each -- still honors the caps).
                     if t.in_cell {
-                        Self::table_push_cell(&mut t, byte_cap);
+                        Self::table_push_cell(&mut t, byte_cap, tile);
                     }
                     if t.in_row && t.rows.len() < MAX_TABLE_ROWS {
                         t.rows.push(core::mem::take(&mut t.row));
@@ -1634,14 +1649,17 @@ impl Transcript {
             Op::Row => {
                 if let Some(t) = self.table.as_mut() {
                     if t.in_cell {
-                        Self::table_push_cell(t, byte_cap);
+                        Self::table_push_cell(t, byte_cap, tile);
                         t.in_cell = false;
                     }
                     if t.in_row {
                         // At the row cap or byte budget, drop the row (never
                         // grow the Vec-of-Vecs unboundedly on an unclosed
                         // table); else charge its overhead + keep it.
-                        if t.rows.len() < MAX_TABLE_ROWS && t.bytes < byte_cap {
+                        if tile {
+                            // The header row was the first of them.
+                            t.hdr = false;
+                        } else if t.rows.len() < MAX_TABLE_ROWS && t.bytes < byte_cap {
                             t.bytes = t.bytes.saturating_add(ITEM_OVERHEAD);
                             t.row.shrink_to_fit();
                             t.rows.push(core::mem::take(&mut t.row));
@@ -1655,7 +1673,7 @@ impl Transcript {
             Op::Cell => {
                 if let Some(t) = self.table.as_mut() {
                     if t.in_cell {
-                        Self::table_push_cell(t, byte_cap);
+                        Self::table_push_cell(t, byte_cap, tile);
                         t.in_cell = false;
                     }
                 }
@@ -1750,7 +1768,11 @@ impl Transcript {
 
     /// Finalize the current cell into the row under the col cap + byte budget;
     /// past either, the cell is dropped (never grow an unclosed table).
-    fn table_push_cell(t: &mut TableCap, byte_cap: usize) {
+    fn table_push_cell(t: &mut TableCap, byte_cap: usize, tile: bool) {
+        t.col = t.col.saturating_add(1);
+        if tile {
+            return;
+        }
         if t.row.len() < MAX_TABLE_COLS && t.bytes < byte_cap {
             t.bytes = t.bytes.saturating_add(CELL_OVERHEAD);
             t.cell.shrink_to_fit();
@@ -1936,8 +1958,10 @@ impl Transcript {
             }
         }
         if keep {
-            b.cost += b.styles.len() * core::mem::size_of::<Style>();
-            self.stored_cost += b.styles.len() * core::mem::size_of::<Style>();
+            b.items.shrink_to_fit();
+            let cost = BLOCK_OVERHEAD + b.styles.len() * core::mem::size_of::<Style>();
+            b.cost += cost;
+            self.stored_cost += cost;
             self.parts += usize::from(b.continuation && self.cells_mode);
             self.frozen.push_back(b);
             self.enforce_budget();
@@ -2038,7 +2062,7 @@ impl Transcript {
             t.bytes = t.cell.len() * core::mem::size_of::<TCell>()
                 + t.row
                     .iter()
-                    .map(|c| core::mem::size_of::<Vec<TCell>>() + c.len() * core::mem::size_of::<TCell>())
+                    .map(|c| CELL_OVERHEAD + c.len() * core::mem::size_of::<TCell>())
                     .sum::<usize>();
         }
         // The open block's objects only forgotten rows used go with them (a
@@ -2831,6 +2855,11 @@ impl Transcript {
         let late = u32::from(at < self.frozen.len());
         let b = self.block_at_mut(at);
         b.late = b.late.saturating_add(late);
+        // A screen of rows at most lands in a block that is frozen: most blocks of
+        // a tile get all they have like that, a line or two, and pay for no more.
+        if late > 0 {
+            b.items.reserve_exact(1);
+        }
         // The line lands at the end: a new item, or the last one grown (a pre
         // line, a table row). What it added is the tail's growth.
         let before = b.items.len();
@@ -3186,7 +3215,7 @@ impl Transcript {
         if let Some(t) = self.table.as_ref() {
             if t.in_cell {
                 em |= TAG_CELL;
-                hdr |= (t.row.len().min(15) as u8) << 3;
+                hdr |= t.col.min(15) << 3;
                 if t.hdr && t.rows.is_empty() {
                     em |= TAG_ROW_HDR;
                 }
@@ -6352,8 +6381,8 @@ mod tests {
         );
         let one = OBJ_OVERHEAD + "path".len() + long.len();
         assert!(
-            t.frozen_blocks()[0].cost <= cap + one,
-            "the frozen block holds at most one obj past the cap: {} against {}",
+            t.frozen_blocks()[0].cost <= cap + one + BLOCK_OVERHEAD,
+            "the frozen block holds at most one obj past the cap, beside itself: {} against {}",
             t.frozen_blocks()[0].cost,
             cap
         );
