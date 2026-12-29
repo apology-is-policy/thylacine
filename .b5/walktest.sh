@@ -29,7 +29,7 @@ run() {
     local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
     cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
     # Their server gives a page once.
-    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores) kinds="kept stored";; fills-frame | remembers | counted-local | stores-vary | clears-together) kinds=stored;; saves-together) kinds="kept stored";; idle-shared | idle-install) kinds=fresh;; esac
+    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores | reopens-cache) kinds="kept stored";; fills-frame | remembers | counted-local | stores-vary | clears-together) kinds=stored;; saves-together) kinds="kept stored";; idle-shared | idle-install) kinds=fresh;; esac
     for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
 }
 one() {
@@ -326,6 +326,15 @@ open=file://$two/stores.html => stores two: nothing | /two/stores.html | /two/ |
 open=$web/stores.html => stores localhost: nothing | web/stores.html | - | 3/3
 open=$other/stores.html => ~stores 127\.0\.0\.1: nothing \| $o/stores\.html \| - \| 4/4
 open=$web/stores.html => ~stores localhost: session local base( cache)? \| web/stores\.html \| - \| 5/5
+STEPS
+# Each reload starts with an empty memory cache. The page's new save must actually be readable and replaceable.
+readback="document.title = '...'; caches.open('kept').then(async c => { const key = 'http://localhost/kept', read = async () => (await c.match(key)).text(); const first = await read(); await c.put(key, new Response('again')); document.title = first + ' then ' + await read(); }).catch(e => { document.title = e.name; })"
+run reopens-cache <<STEPS
+open=file://$one/stores.html => stores one: nothing | /one/stores.html | /one/ | 1/1
+reload => stores one: session local base | /one/stores.html | /one/ | 1/1
+js=$readback => one then again | /one/stores.html | /one/ | 1/1
+reload => stores one: session local base | /one/stores.html | /one/ | 1/1
+js=$readback => one then again | /one/stores.html | /one/ | 1/1
 STEPS
 # Nor does a website's frame in one local page find what it has kept in another.
 frame="document.title = '...'; onmessage = event => { document.title = event.data; }; document.body.append(Object.assign(document.createElement('iframe'), { src: '$web/stores.html' }))"

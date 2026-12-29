@@ -3172,7 +3172,7 @@ index d01bd56..bea6bda 100644
  }
  
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
-index 59c894b..483aee8 100644
+index 59c894b..1db12f2 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
 @@ -26,6 +26,8 @@
@@ -3184,17 +3184,19 @@ index 59c894b..483aee8 100644
  #include "CacheStorageDiskStore.h"
  #include "CacheStorageManager.h"
  #include "CacheStorageMemoryStore.h"
-@@ -88,6 +90,9 @@ CacheStorageCache::CacheStorageCache(CacheStorageManager& manager, const String&
+@@ -88,6 +90,11 @@ CacheStorageCache::CacheStorageCache(CacheStorageManager& manager, const String&
  CacheStorageCache::~CacheStorageCache()
  {
      assertIsOnCorrectQueue();
 +#if PLATFORM(THYLACINE)
++    // An open may hold the active change's completion. It must not reenter this cache.
++    weakPtrFactory().revokeAll();
 +    cancelWaitingChanges();
 +#endif
      for (auto& callback : m_pendingInitializationCallbacks)
          callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal));
  }
-@@ -104,6 +109,34 @@ std::optional<WebCore::ClientOrigin> CacheStorageCache::origin() const
+@@ -104,6 +111,34 @@ std::optional<WebCore::ClientOrigin> CacheStorageCache::origin() const
      return std::nullopt;
  }
  
@@ -3229,7 +3231,7 @@ index 59c894b..483aee8 100644
  void CacheStorageCache::getSize(CompletionHandler<void(uint64_t)>&& callback)
  {
      assertIsOnCorrectQueue();
-@@ -144,6 +177,25 @@ void CacheStorageCache::open(WebCore::DOMCacheEngine::CacheIdentifierCallback&&
+@@ -144,6 +179,25 @@ void CacheStorageCache::open(WebCore::DOMCacheEngine::CacheIdentifierCallback&&
  
          protectedThis->assertIsOnCorrectQueue();
  
@@ -3255,7 +3257,23 @@ index 59c894b..483aee8 100644
          std::ranges::sort(recordInfos, { }, &CacheStorageRecordInformation::insertionTime);
  
          for (auto&& recordInfo : recordInfos) {
-@@ -171,6 +223,20 @@ static CacheStorageRecord toCacheStorageRecord(WebCore::DOMCacheEngine::CrossThr
+@@ -154,9 +208,15 @@ void CacheStorageCache::open(WebCore::DOMCacheEngine::CacheIdentifierCallback&&
+         }
+ 
+         protectedThis->m_isInitialized = true;
++#if PLATFORM(THYLACINE)
++        auto callbacks = std::exchange(protectedThis->m_pendingInitializationCallbacks, { });
++        for (auto& callback : callbacks)
++            callback(WebCore::DOMCacheEngine::CacheIdentifierOperationResult { protectedThis->identifier(), false });
++#else
+         for (auto& callback : protectedThis->m_pendingInitializationCallbacks)
+             callback(WebCore::DOMCacheEngine::CacheIdentifierOperationResult { protectedThis->identifier(), false });
+         protectedThis->m_pendingInitializationCallbacks.clear();
++#endif
+     });
+ }
+ 
+@@ -171,6 +231,20 @@ static CacheStorageRecord toCacheStorageRecord(WebCore::DOMCacheEngine::CrossThr
  
  void CacheStorageCache::retrieveRecords(WebCore::RetrieveRecordsOptions&& options, WebCore::DOMCacheEngine::CrossThreadRecordsCallback&& callback)
  {
@@ -3276,7 +3294,7 @@ index 59c894b..483aee8 100644
      auto targetRecordInfos = findRecords(options);
      retrieveRecords(targetRecordInfos, WTF::move(options), WTF::move(callback));
  }
-@@ -241,8 +307,68 @@ void CacheStorageCache::retrieveRecords(const Vector<CacheStorageRecordInformati
+@@ -241,8 +315,79 @@ void CacheStorageCache::retrieveRecords(const Vector<CacheStorageRecordInformati
      });
  }
  
@@ -3285,8 +3303,6 @@ index 59c894b..483aee8 100644
 +void CacheStorageCache::enqueueChange(Change&& change)
 +{
 +    assertIsOnCorrectQueue();
-+    if (!m_isInitialized)
-+        return change.completion(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal));
 +    if (!m_activeChange)
 +        return runChange(WTF::move(change));
 +
@@ -3303,7 +3319,7 @@ index 59c894b..483aee8 100644
 +void CacheStorageCache::runChange(Change&& change)
 +{
 +    m_activeChange = m_generation;
-+    change.perform(*this, [weakThis = WeakPtr { *this }, completion = WTF::move(change.completion)](WebCore::DOMCacheEngine::RecordIdentifiersOrError&& result) mutable {
++    ChangeCallback done = [weakThis = WeakPtr { *this }, completion = WTF::move(change.completion)](WebCore::DOMCacheEngine::RecordIdentifiersOrError&& result) mutable {
 +        RefPtr cache = weakThis.get();
 +        completion(WTF::move(result));
 +        if (!cache)
@@ -3314,6 +3330,19 @@ index 59c894b..483aee8 100644
 +        auto next = cache->m_waitingChanges.takeFirst();
 +        cache->m_waitingBytes -= next.bytes;
 +        cache->runChange(WTF::move(next));
++    };
++    if (m_isInitialized)
++        return change.perform(*this, WTF::move(done));
++
++    // The previous page can release the last reference between open and use.
++    // Reopen inside the active slot so later changes still join the bounded queue.
++    open([weakThis = WeakPtr { *this }, perform = WTF::move(change.perform), done = WTF::move(done)](const auto& result) mutable {
++        if (!result)
++            return done(makeUnexpected(result.error()));
++        RefPtr cache = weakThis.get();
++        if (!cache || !cache->m_isInitialized || cache->m_activeChange != cache->m_generation)
++            return done(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal));
++        perform(*cache, WTF::move(done));
 +    });
 +}
 +
@@ -3345,7 +3374,7 @@ index 59c894b..483aee8 100644
      ASSERT(m_isInitialized);
      assertIsOnCorrectQueue();
      
-@@ -298,8 +424,24 @@ CacheStorageRecordInformation* CacheStorageCache::findExistingRecord(const WebCo
+@@ -298,23 +443,75 @@ CacheStorageRecordInformation* CacheStorageCache::findExistingRecord(const WebCo
      return &iterator->value[index];
  }
  
@@ -3363,14 +3392,12 @@ index 59c894b..483aee8 100644
  void CacheStorageCache::putRecords(Vector<WebCore::DOMCacheEngine::CrossThreadRecord>&& records, WebCore::DOMCacheEngine::RecordIdentifiersCallback&& callback)
 +#endif
  {
-+#if PLATFORM(THYLACINE)
-+    if (!m_isInitialized)
-+        return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal));
-+#endif
++#if !PLATFORM(THYLACINE)
      ASSERT(m_isInitialized);
++#endif
      assertIsOnCorrectQueue();
  
-@@ -307,14 +449,52 @@ void CacheStorageCache::putRecords(Vector<WebCore::DOMCacheEngine::CrossThreadRe
+     RefPtr manager = m_manager.get();
      if (!manager)
          return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal));
  
@@ -3423,7 +3450,7 @@ index 59c894b..483aee8 100644
              if (spaceRequested.hasOverflowed() || spaceAvailable.hasOverflowed())
                  isSpaceRequestedValid = false;
              else {
-@@ -352,6 +532,7 @@ void CacheStorageCache::putRecordsAfterQuotaCheck(Vector<CacheStorageRecord>&& r
+@@ -352,6 +549,7 @@ void CacheStorageCache::putRecordsAfterQuotaCheck(Vector<CacheStorageRecord>&& r
      ASSERT(m_isInitialized);
      assertIsOnCorrectQueue();
  
@@ -3431,7 +3458,7 @@ index 59c894b..483aee8 100644
      Vector<CacheStorageRecordInformation> targetRecordInfos;
      for (auto& record : records) {
          if (auto* existingRecord = findExistingRecord(record.request)) {
-@@ -365,16 +546,95 @@ void CacheStorageCache::putRecordsAfterQuotaCheck(Vector<CacheStorageRecord>&& r
+@@ -365,16 +563,95 @@ void CacheStorageCache::putRecordsAfterQuotaCheck(Vector<CacheStorageRecord>&& r
          if (!protectedThis)
              return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal));
  
@@ -3527,7 +3554,7 @@ index 59c894b..483aee8 100644
      Vector<uint64_t> targetIdentifiers;
      uint64_t sizeIncreased = 0, sizeDecreased = 0;
      for (auto& record : records) {
-@@ -402,6 +662,7 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
+@@ -402,6 +679,7 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
                  continue;
              }
  
@@ -3535,7 +3562,7 @@ index 59c894b..483aee8 100644
              record.info.setKey(existingRecordInfo->key());
              record.info.setInsertionTime(existingRecordInfo->insertionTime());
              record.info.setURL(existingRecordInfo->url());
-@@ -410,9 +671,14 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
+@@ -410,9 +688,14 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
              record.options = WTF::move(existingRecord->options);
              record.referrer = WTF::move(existingRecord->referrer);
              record.info.updateVaryHeaders(record.request, record.responseData);
@@ -3550,7 +3577,7 @@ index 59c894b..483aee8 100644
          }
  
          targetIdentifiers.append(record.info.identifier());
-@@ -440,6 +706,21 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
+@@ -440,6 +723,21 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
  void CacheStorageCache::removeAllRecords()
  {
      assertIsOnCorrectQueue();
@@ -3572,11 +3599,15 @@ index 59c894b..483aee8 100644
  
      uint64_t sizeDecreased = 0;
      Vector<CacheStorageRecordInformation> targetRecordInfos;
-@@ -460,6 +741,9 @@ void CacheStorageCache::removeAllRecords()
+@@ -460,6 +758,13 @@ void CacheStorageCache::removeAllRecords()
  void CacheStorageCache::close()
  {
      assertIsOnCorrectQueue();
 +#if PLATFORM(THYLACINE)
++    // The last page releases the in-memory records along with their index.
++    // The memory store uses the index's live identifiers and deletes synchronously.
++    if (RefPtr manager = m_manager.get(); manager && manager->isMemoryStore())
++        return removeAllRecords();
 +    cancelWaitingChanges();
 +#endif
  
