@@ -120,6 +120,7 @@ the driver, and COM_CRC_ERROR behind good blocks. A request that comes to nothin
 `no request had to be repeated` or `NOT CLEAN` with why the card is held back and what was counted, both kinds. The first of the two is said of nothing else, for whoever looks for a clean run looks for that line alone. One
 that is missing says nothing. A wire that loses every tenth block brings right bytes too, and so does a card that runs on one line because the others are broken (round 57B, F1). And a client that
 hears of an error may go in order as well: without the second count a card that had failed three times running was told of as a clean one (57C, F1).
+On a machine that runs from the card the client does not go before the power does, so there is no last line there (seen on the emulated Pi, 2026-12-29); what `tell` said while it ran is all.
 
 So each answer is read before the lines are reset, also by a driver that comes late
 and finds an error of the data beside it (`failed`). Two things are excused (`excused`). A write that ends
