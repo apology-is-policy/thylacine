@@ -415,6 +415,31 @@ const deeds = {
         IPC.sendMessage('Networking', message.destinationID, message.name, forged);
         await later(2000); tell(controlled);
     },
+    // Its worker says, as a worker may, that its caches answer for every address. Then the page asks for one of another website's, and the load says that this website
+    // asks. Its own address by the same way shows that the caches answer, and what comes from the server for the other one that the load was let through.
+    routes: async () => {
+        await (await caches.open('kept')).put('/mine', new Response('kept here'));
+        let asked;
+        const message = await caught('Networking', 'WebSWServerConnection_AddServiceWorkerRegistrationInServer', '', () => { asked = navigator.serviceWorker.register('/waits.js', { scope: '/' }); });
+        const registration = await asked, controlled = new Promise(done => { navigator.serviceWorker.oncontrollerchange = done; });
+        // One route: no pattern, the method, no mode, destination or state, nothing that is or is not; and the source is the caches, all of them.
+        IPC.connectionForProcessTarget('Networking').sendWithAsyncReply(message.destinationID, id('WebSWServerConnection_AddRoutes'), [word('uint64_t', Number(numberAt(body(message), 0))), word('uint64_t', 1),
+            word('bool', 0), word('String', 'GET'), word('bool', 0), word('bool', 0), word('bool', 0), word('uint64_t', 0), word('bool', 0), word('uint8_t', 1), word('uint8_t', 0)], () => { });
+        await later(300); registration.installing.postMessage('go'); await Promise.race([controlled, later(3000)]);
+        const own = await (await fetch('/mine')).text() === 'kept here' ? 'the cache' : 'the server';
+        const load = await caught('Networking', 'NetworkConnectionToWebProcess_ScheduleResourceLoad', '/theirs', () => { asked = fetch('/theirs').then(answer => answer.text()); });
+        await asked; await later(100);
+        // The address, and the origins: there the host stands alone. The page's own address, by which its process is let through, stays.
+        const forged = written(body(load), `127.0.0.1:${its.get('port')}/theirs`, `localhost:${its.get('port')}/theirs`);
+        for (const at of places(forged, '127.0.0.1')) if (forged[at + 9] !== 58) forged.set(bytes('localhost'), at);
+        let came = 'nowhere';
+        IPC.addIncomingMessageListener('Networking', message => {
+            if (places(new Uint8Array(message.buffer), 'kept there').length) came = 'the cache';
+            else if (came === 'nowhere' && message.name === id('WebResourceLoader_DidReceiveResponse')) came = 'the server';
+        });
+        IPC.sendMessage('Networking', load.destinationID, load.name, forged); await later(1500);
+        tell(`its own from ${own}, another's from ${came}`);
+    },
     // Its user goes back, and it answers the honest question by the engine with one more for a frame of its own: with the number of that way, and another address.
     intrudes: async () => {
         const { body: state } = await own(), main = numberAt(state, fieldsOf(state).frame), child = numberAt(body(await framed(`${web}x`)), 0), asks = 'WebPageProxy_DecidePolicyForNavigationActionAsync';

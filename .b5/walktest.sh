@@ -29,7 +29,7 @@ run() {
     local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
     cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
     # Their server gives a page once.
-    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores) kinds="kept stored";; fills-frame) kinds=stored;; esac
+    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores) kinds="kept stored";; fills-frame | remembers) kinds=stored;; esac
     for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
 }
 one() {
@@ -343,6 +343,18 @@ open=$other/w.html => ~w - - \| $o/w\.html \| - \| 2/2
 js=$frame => ~stores localhost: nothing \| $o/w\.html \| - \| 2/2
 js=$frame => ~stores localhost: session local base cache \| $o/w\.html \| - \| 2/2
 open=$web/stores.html => ~stores localhost: session local base( cache)? \| web/stores\.html \| - \| 3/3
+STEPS
+# What a browser has on the disk of a website's answers is for the website that asked: another one has the same address asked for anew, and keeps that for itself. The
+# first one finds its own again, in a process that has never seen it.
+counted="document.title = '...'; fetch('$web/counted').then(answer => answer.text()).then(n => { document.title = 'asked ' + n; }, error => { document.title = error; })"
+run remembers <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=$counted => asked 1 | web/w.html | - | 1/1
+open=$other/w.html => ~w - - \| $o/w\.html \| - \| 2/2
+js=$counted => ~asked 2 \| $o/w\.html \| - \| 2/2
+js=$counted => ~asked 2 \| $o/w\.html \| - \| 2/2
+open=$web/v.html => v - - | web/v.html | - | 3/3
+js=$counted => asked 1 | web/v.html | - | 3/3
 STEPS
 # A worker that pages share is found by its origin, its address and its name. Local pages have none, a website has.
 joins="document.title = '...'; const worker = new SharedWorker('data:text/javascript,' + encodeURIComponent('let n = 0; onconnect = event => event.ports[0].postMessage(++n)'), 'count'); worker.onerror = () => { document.title = 'no worker'; }; worker.port.onmessage = event => { document.title = 'joined as ' + event.data; }"
@@ -711,6 +723,15 @@ run controls --taken <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
 js=navigator.serviceWorker.register('/own.js', { scope: '/' }) => w - - | web/w.html | - | 1/1
 open=$other/taken.html?controls#$its => ~controls: nobody.*
+STEPS
+# A worker's route to the caches leads to those of its own website, whoever the load says that asks. The other website's page is there all the time, so its cache is too.
+run routes --taken <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+windows!= => 
+js=window.other = window.open('$web/v.html') => w - - | web/w.html | - | 1/1
+js=caches.open('kept').then(cache => cache.put('/theirs', new Response('kept there', { headers: { 'X-Kept': 'kept there' } }))).then(() => { document.title = 'keeps'; }) => keeps | web/w.html | - | 1/1
+window=1 => v - - | web/v.html | - | 1/1
+open=$other/taken.html?routes#$its => ~routes: its own from the cache, another's from the server \| $o/taken\.html\?routes# \| - \| 2/2
 STEPS
 run fails --taken <<STEPS
 open=$L?leads#then=fails&$its => ~fails: sent \| web/taken\.html\?fails# \| - \| 2/2.*
