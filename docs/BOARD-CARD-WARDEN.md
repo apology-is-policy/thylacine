@@ -1,12 +1,61 @@
 # Warden and the CM4 card server
 
 29 December 2026. This is the broker part of
-[the board storage design](BOARD-STORAGE-DESIGN.md), sections 4, 6–8 and 11.
+[the board storage design](BOARD-STORAGE-DESIGN.md), sections 4, 6–8 and 11–12.
 The first broker changes build on Leda's card server at `37143511f`.
 The first QEMU boot through both disk services used `9047268ea`
 and reached a disk-backed root. It needs the byte service fix, bounded
 card probe, buttonless `power-key`, shutdown checks and the shared
 keeper identity. An older driver cannot satisfy the new handshake.
+
+## A writable pool with a simulated owner (section 12)
+
+For a disposable QEMU guest only, install Warden's `examples/qemu-owner-card`
+as `/bin/warden` and board-owner's `examples/qemu-owner` as
+`/bin/board-owner`. Keep joey, the actual cardfs, the console helper and
+the keeper. Require both card disk words below, both empty
+`thylacine,qemu-card` and `thylacine,qemu-owner` under `/chosen`, and
+one `thylacine,owner-scenario` string as for the RAM rehearsal. The
+owner checks the scenario grammar before delivering any record.
+Refuse `thylacine,qemu-read`, `thylacine,warden-dies`, an absent notice
+pair and `card-notice=none`. Kill Warden externally during a write
+for the death case. No installed entry, boot flag or physical profile
+selects this example. The guest has no evidence about the real slot's
+supply or clock. Never install either example on hardware.
+
+Run the ordinary discovery and shutdown keeper first. Validate the
+same CM4 slot and empty owner grant as for the RAM rehearsal. Only
+the example can turn the verified EMC1 profile into the two writable
+arguments. Check the exact record through EOF, READY and child liveness,
+watch the owner's stdout through the server probe, then demand a fresh
+SAME. The service is already posted during this probe. Joey may use it
+only after publication. A failed start must retire the server before
+the owner and roll back only a newly started, still tracked keeper.
+
+Before publishing, transfer the server's only stdin writer and the two
+owner pipes to a dedicated Warden worker. There is no other thread that
+uses these files. The worker takes its state once, holds no lock while
+waiting and never logs or signals a PID. Carry the last verified
+reply time across handoff. If the next check is already due after
+worker startup, fail the start before publication. A console write, even one
+about some other driver, can park for the duration of a trusted episode.
+Check the owner's output while idle, ask again after two seconds, and
+allow eight seconds for a whole fresh reply. A stall, bad reply, EOF,
+clock failure or cancellation closes the stop pipe before any report.
+Server exit then closes the independent notice. A process-wide Warden
+death closes its pipes without depending on user cleanup.
+
+The original thread alone reaps. Before any report, cancel the worker
+on either child's exit or loss of tracking. Never kill a reaped or
+uncertain PID. An owner that cannot answer can still be stopped by
+the reaper after the server ends. Only after confirmed server exit,
+allow up to one second for a tracked owner to finish its explanation.
+A stalled clock ends this grace. Loss of tracking forbids a signal.
+Keep the notice reader and supervise
+the other services without ever replacing the card. This is a progress
+bound on scheduled code with a working clock, not a watchdog for an
+unscheduled Warden. The owner has no hardware. The installed physical
+system would also need exclusion of competing peripheral grants.
 
 ## Running the checks
 
@@ -19,7 +68,8 @@ python3 -B tools/patch-crates.py
 (
     cd usr
     cargo build --locked --offline --release -p warden -p cardfs -p power-key
-    cargo build --locked --offline --release -p warden --example qemu-card
+    cargo build --locked --offline --release -p warden --examples
+    cargo build --locked --offline --release -p board-owner --example qemu-owner
     cargo test --locked --offline --no-default-features --lib -p fshalt -p power-key \
         --target "$(rustc -vV | sed -n 's/^host: //p')"
 )
@@ -158,7 +208,7 @@ Failed publication has a stronger ordering, described below.
 
 These rules cover a known startup failure. A console write during normal
 service can still delay supervision. The installed entry has no physical
-owner yet. A future writable path must keep console waits off the
+owner yet. The writable rehearsal above keeps console waits off the
 owner-checking thread, including after publication.
 
 A liveness check only establishes a point in time. After publication the
@@ -173,8 +223,9 @@ AXP221 button or prove that the PMIC will cut power.
 Start cardfs with a pipe for stdin in every profile, including the
 emulated login and all three RAM comparison entries. Warden alone holds
 the writer. It never writes a byte. Only cardfs gets the reader. The
-writer travels with the actual Child through readiness and
-publication. The comparison keeps it in the server watch. The resident
+writer travels with the actual Child through readiness. Only the
+writable owner example moves it into its worker before publication.
+The comparison keeps it in the server watch. The resident
 Warden keeps that Child outside the restart set, even while restarting
 a keeper or the compositor. Reaping the server releases the writer
 before another wait. A failed wait also releases it, before logging.
@@ -1476,6 +1527,70 @@ session, `warden-dies` found neither child and `unkept` found the
 old server. Silence was detected at 6.2 seconds in `silent-after=3`.
 The late answer in `late-after=2` was reported once at 2501 ms and
 the read succeeded. The CM4 comparison image stayed offline.
+
+### Writable owner rehearsal, 29 December 2026
+
+Built on ARM64 Linux from `64ff793a9` plus this change with Rust
+1.98.1. The ordinary Warden and all seven examples linked offline for
+`aarch64-unknown-none`. The writable owner banner appeared in the
+new executable and was absent from the ordinary Warden, `qemu-card`
+and `qemu-owner-read`.
+
+The host suite passed 62 tests. The new cases run the example entry,
+the real grant, publication and supervisor code and the worker body.
+The host supplies the children, pipes, scheduling and clock. A wait
+yields to the worker without advancing the supervisor. Across 30
+simulated seconds with replies split over 2.5 seconds, questions
+started at 0, 2, 6.5, 11, 15.5, 20, 24.5 and 29 seconds. Shutdown
+interrupts the last exchange. Missing and partial replies and a reply
+completed exactly at the deadline all withdrew at 10 seconds from
+the last proof. Idle EOF at handoff or 400 ms into the idle period
+withdrew without another question. A lost targeted wait for each
+startup PID stopped only the two remaining tracked processes.
+
+Review of the guest harness found a race in the initial draft.
+The owner closes stdout before it explains a failed observation.
+An immediate kill after server exit could lose that explanation.
+Use the bounded reader grace after server exit. Check withdrawal at
+400 ms, an owner finishing at 600 ms, the full second for a stuck
+owner, a frozen clock and loss of the owner PID during the grace.
+
+Self-review covered inherited descriptors, the narrow grant,
+rollback after publication failure and cancellation before logging.
+The initial draft sampled the clock again at handoff. This could
+extend the first renewal by the time spent starting the worker.
+Use the last checked reply time throughout and test a handoff delayed
+by two seconds. An unrelated child exit preserves the stop pipe.
+A failed wait discards the uncertain PID without a signal.
+
+The first mutation run exposed an ineffective test injection.
+Moving the launch into a helper made a local binding drop the record
+writer before the handshake, just as the real code does. The corrected
+injection leaves the writer open across the return. The existing
+two-pipe test rejects it before any read. The separate early-success
+injection still named the server from inside the extracted publication
+helper, where it no longer compiled. Move that fault to the caller
+immediately before publication and require the designated test to fail.
+The original stale-PID injection also tried to wait on the retired
+owner. Its second assertion during cleanup aborted the test process.
+Inject just the stale signal to check the named assertion in isolation.
+Only a compiled fault failing its designated test counts as detection.
+
+Across the runs all 114 distinct faults failed their designated test.
+The final two groups ran 34 each, including every new fault, the
+repaired injections and both earlier report checks. The remaining
+46 results came from the runs before the post-exit grace change.
+The final clean suite passed in both groups. The final source and
+test files matched the host checkout byte for byte. The release
+build gave SHA-256
+`aa9c537b4e5e1ab5068525cb0053c4c8ecf2543d3d9bbfc82917ec2301ff6d9b`
+for this build of `qemu-owner-card`. This identifies the executable
+tested for the banner, without claiming a reproducible build path.
+
+These checks do not exercise native thread scheduling, a trusted
+panel, a loss notice on screen or a recovering filesystem. Section 12
+requires separate guest evidence during writes and on the next boot.
+Physical writable startup remains disabled.
 
 ## Verification and remaining work
 
