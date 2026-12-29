@@ -397,9 +397,6 @@ window gets it. What counts:
 - it is the program's and not the registration's: a program may first connect
   because of the key it was just given.
 
-What it does not tell: whom a key was meant for. One that is typed just as a window
-takes the focus goes to that window, and counts there.
-
 Tapestry keeps this, in the loop that hands out the keys, and refuses the focus
 check without it. The client sees the refusal of a program that has not the focus.
 Registering asks for no press. A program in a terminal does not need one either:
