@@ -51,6 +51,8 @@ struct Fake {
     wedged: bool,
     /// The firmware's refusals, one for each time that it is asked.
     refusals: VecDeque<&'static str>,
+    /// When it was said that the file server has stopped.
+    stopped: Option<u64>,
     off: Option<End>,
 }
 
@@ -163,6 +165,9 @@ impl Machine for Fake {
         }
         if self.blind_after.is_some_and(|text| line.contains(text)) {
             (self.blind, self.blind_after) = (1, None);
+        }
+        if line == STOPPED {
+            self.stopped = Some(self.now);
         }
         self.said.push(line);
         assert!(
@@ -294,6 +299,8 @@ impl Machine for Fake {
     }
 
     fn end(&mut self, end: End) -> Option<&'static str> {
+        let since = self.stopped.map(|at| self.now - at);
+        assert!(since.is_none_or(|ms| ms >= PAUSE), "the card's server has no time for its last line");
         let refused = self.refusals.pop_front();
         if refused.is_none() {
             self.off = Some(end);

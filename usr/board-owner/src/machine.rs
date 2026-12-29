@@ -2,9 +2,12 @@
 // QEMU (examples/qemu-owner) have it in common, so that a rehearsal runs this one and not a likeness.
 
 use core::fmt::{self, Write as _};
+use core::mem::ManuallyDrop;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use emc1::SIZE;
 use libdriver::driver::Clock;
+use libthyla_rs::service_worker::{Control, ServiceWorker};
 use libthyla_rs::{t_close, t_open, t_poll, t_putstr, t_read, t_write, time, TPollFd, T_OREAD, T_POLLIN, T_WALK_OPEN_FROM_ROOT};
 
 use crate::{Event, Task, World};
@@ -56,19 +59,56 @@ fn write_all(fd: i64, bytes: &[u8]) -> bool {
     true
 }
 
-pub struct Warden<'a>(pub Task, pub &'a Clock);
+/// The longest answer so far, in milliseconds.
+static SLOWEST: AtomicU64 = AtomicU64::new(0);
+
+/// The thread that vouches for nothing. It says how long an answer took, and may wait for the console as long as that takes: the Warden
+/// gets its answers meanwhile.
+fn tell(_: &(), control: &Control) -> Result<(), libthyla_rs::err::Error> {
+    control.ready()?;
+    let mut more = TPollFd { fd: control.stop_fd(), events: T_POLLIN, revents: 0 };
+    let mut told = 0;
+    loop {
+        // SAFETY: one record of its own.
+        unsafe { t_poll(&mut more, 1, -1) };
+        control.drain_wake()?;
+        let ms = SLOWEST.load(Ordering::Relaxed);
+        if ms > told {
+            told = ms;
+            say(format_args!("the firmware took {ms} ms for an answer, longer than for any before"));
+        }
+    }
+}
+
+pub struct Warden<'a> {
+    task: Task,
+    clock: &'a Clock,
+    /// Who vouches has one. Nobody waits for its end: this program's is the end of both.
+    teller: Option<ManuallyDrop<ServiceWorker<()>>>,
+}
+
+impl<'a> Warden<'a> {
+    /// To be made before the record is given away, whose descriptor `take_back` closes: nothing else may ever have that number.
+    pub fn new(task: Task, clock: &'a Clock) -> Option<Self> {
+        let teller = match task {
+            Task::AskOnly => None,
+            Task::Record => Some(ManuallyDrop::new(ServiceWorker::new((), tell).ok()?)),
+        };
+        Some(Warden { task, clock, teller })
+    }
+}
 
 impl World for Warden<'_> {
     fn now(&mut self) -> u64 {
-        self.1.now()
+        self.clock.now()
     }
     fn wait(&mut self, until: u64) -> Event {
         loop {
-            let left = until.saturating_sub(self.1.now());
-            if self.0 == Task::AskOnly {
+            let left = until.saturating_sub(self.clock.now());
+            if self.task == Task::AskOnly {
                 if left > 0 {
                     let _ = time::sleep(time::Duration::from_nanos(left));
-                    self.1.after_timeout();
+                    self.clock.after_timeout();
                 }
                 return Event::Time;
             }
@@ -84,7 +124,7 @@ impl World for Warden<'_> {
                 let got = unsafe { t_read(0, one.as_mut_ptr(), 1) };
                 return if got == 1 && one[0] == b'?' { Event::Asked } else { Event::Gone };
             }
-            if left == 0 || self.1.after_timeout() >= until {
+            if left == 0 || self.clock.after_timeout() >= until {
                 return Event::Time;
             }
         }
@@ -104,6 +144,12 @@ impl World for Warden<'_> {
         unsafe {
             t_close(1);
             t_close(RECORD);
+        }
+    }
+    fn slowest(&mut self, ms: u64) {
+        SLOWEST.store(ms, Ordering::Relaxed);
+        if let Some(teller) = &self.teller {
+            let _ = teller.wake();
         }
     }
     fn say(&mut self, what: fmt::Arguments) {

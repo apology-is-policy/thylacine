@@ -25,6 +25,7 @@ CARRY, KEY = USR / "fshalt/src/carry.rs", USR / "power-key/src/lib.rs"
 RUSTC = [os.environ.get("RUSTC", "rustc"), "--edition=2021", "-Awarnings"]
 # Written as a call, for that refuses a name that stands twice.
 FAULTS = dict(
+    no_time_for_the_cards_last_line=(CARRY, "    m.pause();\n    Ok(Kept::Everything)\n", "    Ok(Kept::Everything)\n"),
     no_look_when_up=(CARRY, "            up = true;\n            before.look(m);\n", "            up = true;\n"),
     no_look_after_the_start=(CARRY, "                m.until_up()?;\n                before.look(m);\n", "                m.until_up()?;\n"),
     no_look_at_a_try=(CARRY, "    before.look(m);\n    let mut closing", "    let mut closing"),

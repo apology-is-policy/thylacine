@@ -18,6 +18,8 @@ pub const STARTING: u64 = 60 * SECOND;
 pub const READING: u64 = 600 * SECOND;
 /// The server's last answer, and the owner's.
 pub const ENDING: u64 = 60 * SECOND;
+/// Whoever had a part in the card ends with the Warden, whatever ended that. They get this many pauses, five seconds.
+pub const OUTLIVING: u32 = 50;
 
 pub const SECTOR: usize = 512;
 /// The partitions of the card, as its table numbers them.
@@ -89,7 +91,7 @@ fn mix(n: u64) -> u64 {
 pub enum Seen {
     Runs,
     Ended(i32),
-    /// The kernel does not say what became of it.
+    /// The kernel does not say what became of it, or it was never started.
     Lost,
 }
 
@@ -100,14 +102,24 @@ pub enum Heard {
     Broken,
 }
 
+/// Who of those that have a part in the card lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Others {
+    pub server: bool,
+    pub owner: bool,
+}
+
 pub trait World {
     /// 0 from a clock that cannot be read.
     fn now(&mut self) -> u64;
+    /// A tenth of a second.
     fn pause(&mut self);
     fn say(&mut self, what: Arguments);
     /// Whether the Warden was started.
     fn start(&mut self) -> bool;
     fn look(&mut self) -> Seen;
+    /// None: the kernel does not say.
+    fn others(&mut self) -> Option<Others>;
     /// What the Warden has written, without waiting for it.
     fn hear(&mut self, into: &mut [u8]) -> Heard;
     /// One session with the card's server. It takes no other in its life.
@@ -215,8 +227,9 @@ pub fn plan(card: &Card, which: usize, mut each: impl FnMut(u64, usize) -> Optio
 /// `room` is what one read asks for at the most.
 pub fn once(card: Option<Card>, room: &mut [u8], w: &mut impl World) -> bool {
     w.say(format_args!("this machine runs from memory. The Warden is started once, the card is read and never written."));
+    let mut seen = Watched { served: None, left: None };
     let good = match card {
-        Some(card) => all(&card, room, w),
+        Some(card) => all(&card, room, w, &mut seen),
         None => {
             w.say(format_args!("the image does not say what is on the card."));
             None
@@ -230,12 +243,63 @@ pub fn once(card: Option<Card>, room: &mut [u8], w: &mut impl World) -> bool {
         }
         None => w.say(format_args!("the comparison is VOID. It says nothing of the card.")),
     }
+    alone(seen, w);
     // The Warden may still run, and print: so nothing is said about what comes.
     w.say(format_args!("RAM diagnostic only. Nothing was started from the card. No login or retry."));
     good.is_some()
 }
 
-fn all(card: &Card, room: &mut [u8], w: &mut impl World) -> Option<u64> {
+/// What was seen of the others.
+struct Watched {
+    /// While the card was served. A look that did not find the server then proves nothing later.
+    served: Option<Others>,
+    /// Behind the end of a Warden that ended first.
+    left: Option<Left>,
+}
+
+enum Left {
+    Nobody,
+    Somebody,
+    Unknown,
+    /// The Warden runs, so they may too.
+    Watched,
+}
+
+/// Who is left without a Warden, once everybody had the time to end. The clock may be what was wrong, so the pauses are counted.
+fn left(w: &mut impl World) -> Left {
+    for _ in 0..OUTLIVING {
+        if !matches!(w.look(), Seen::Runs) {
+            match w.others() {
+                None => return Left::Unknown,
+                Some(Others { server: false, owner: false }) => return Left::Nobody,
+                Some(_) => {}
+            }
+        }
+        w.pause();
+    }
+    match w.look() {
+        Seen::Runs => Left::Watched,
+        _ => Left::Somebody,
+    }
+}
+
+/// Nobody may have the slot whom no Warden watches (section 12). It says nothing of the card, so it comes behind the verdict.
+fn alone(seen: Watched, w: &mut impl World) {
+    let left = match seen.left {
+        Some(left) => left,
+        None => left(w),
+    };
+    w.say(format_args!("{}", match (left, seen.served) {
+        (Left::Watched, _) => "the Warden still runs.",
+        (Left::Somebody, _) => "THE CARD'S SERVER OR THE SLOT'S OWNER RAN ON WITHOUT A WARDEN.",
+        (Left::Nobody, None) => "neither the card's server nor the slot's owner is seen. No card was served, so nothing shows that they would be.",
+        (Left::Nobody, Some(Others { server: true, owner: true })) => "neither the card's server nor the slot's owner runs. Both did while the card was served.",
+        (Left::Nobody, Some(Others { server: true, owner: false })) => "the card's server does not run any more. No owner of the slot was seen, then or now.",
+        (Left::Nobody, Some(_)) | (Left::Unknown, _) => "nobody can say whether the card's server still runs.",
+    }))
+}
+
+fn all(card: &Card, room: &mut [u8], w: &mut impl World, seen: &mut Watched) -> Option<u64> {
     let mut until = timely!(w, Until::new(w, STARTING));
     if !w.start() {
         void!(w, "the Warden cannot be started.");
@@ -246,10 +310,15 @@ fn all(card: &Card, room: &mut [u8], w: &mut impl World) -> Option<u64> {
         if !w.attach() {
             void!(w, "the card's server cannot be reached.");
         }
+        seen.served = Some(w.others().unwrap_or(Others { server: false, owner: false }));
         timely!(w, until.look(w));
         sizes(card, &mut until, w)?;
         compare(card, room, &mut until, w)
     })();
+    // The close ends the server. Without a Warden it has to have ended before.
+    if !matches!(w.look(), Seen::Runs) {
+        seen.left = Some(left(w));
+    }
     w.close();
     let bytes = read?;
     timely!(w, until.next(w, ENDING));
