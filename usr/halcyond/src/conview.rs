@@ -308,6 +308,32 @@ mod tests {
         }
     }
 
+    /// Until the next frame nothing is known to be on the screen: a press there is on no
+    /// object, freezes no view and selects nothing.
+    #[test]
+    fn a_press_before_the_next_frame_meets_nothing() {
+        let (sheet, mut gs) = (daylight_sheet(100), GlyphSource::new_vendored(64));
+        let live = told(&["aurora", "ndb"], 64);
+        let mut f = frame(&live, 20, &sheet, &mut gs);
+        let at = (sheet.pad_x + 5, f[0].1 + f[0].2 / 4);
+        let mut there = |f: &mut Frame| {
+            let (mut m, mut insp, mut media) = (Mouse::default(), None, InlineCache::new(0));
+            let some = !f.is_empty();
+            m.moved(at);
+            let object = object_at(&live, None, f, at, W, &sheet, &mut gs);
+            let mut s = Shown { frame: f, h: 400, sheet: &sheet, media: &mut media };
+            let freeze = || {
+                assert!(some, "a view of nothing");
+                Reader::new(&live, "", W)
+            };
+            m.press(0, object, &mut insp, freeze, &mut s, &mut gs);
+            m.moved((at.0 + 60, at.1));
+            (m.release(1, &mut insp, &mut s, &mut gs), insp.is_some())
+        };
+        assert_eq!(there(&mut f), (Release::Selected, true), "premise: with a frame it is a drag");
+        assert_eq!(there(&mut Frame::new()), (Release::Click(None), false));
+    }
+
     #[test]
     fn a_theme_reaches_what_both_show_and_copies_nothing() {
         let (old, new) = (libhalcyon::theme::daylight_palette(), vt::Palette { fg: 0xff12_3456, ..libhalcyon::theme::daylight_palette() });

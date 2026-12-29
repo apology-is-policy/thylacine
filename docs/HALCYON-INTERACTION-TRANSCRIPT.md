@@ -41,22 +41,36 @@ which a block can change is needed, and a new way cannot break the view. Without
 nothing is ever copied. Rejected: copying at entry every block that can still change. It
 is such a list, and each new cure in the transcript would have to know of it.
 
+**A change copies what it changes.** One short frame of a program can make a zone of any
+length a document, so a copy of whole blocks would let it copy the whole history at once,
+under every reader and every button that is down, from a heap that ends the session when it
+is empty. A block's three lists (its rows, their styles, its objects) therefore have counts
+of their own. A mark, an exit or a badge copies the few fields beside them, some two hundred
+bytes a block, which the reader's memory was asked for at entry. Only a row that lands
+late copies the lists of its block. That is asked for first, and without the memory the row
+goes into the next block, with its own zone's looks.
+
 - **One flow.** The still copy of a tile is laid, painted, scrolled and asked for an object
   by the functions that do it for the live one (HALCYON.md, "One flow"). Margins, boxes
   and a table's columns go over a block's edge as they do on the screen, so nothing moves
   when an inspection begins.
-- **The view stays put**, also when the wheel had been turned before.
+- **The view stays put**, also when the wheel had been turned before. The caret then begins
+  on the nearest line that shows whole. Over a full-screen program it begins at the end:
+  that has no history to be turned back in.
 - **The wheel** moves the view in the still copy and takes the caret along: the caret stays
   on its line while that shows whole or fills the view, and goes else to the nearest line
   that does. A selection goes with its moving end. A key and a notch that reach one frame
   both count, and what would count from the frame between them waits for it.
 - **After a clear** the screen's page stands alone at the view's top, as it did.
-- **A resize** lays the same blocks at the new width. Text and positions are unchanged.
+- **A resize** lays the same blocks at the new width. Text and positions are unchanged, those
+  of the caret and of a selection's ends too: when text is laid at another width or height,
+  or a lower tile no longer shows the caret, the view goes to the caret and not the other way.
 - **Another theme** changes the colours that are kept in cells, in both transcripts, and
   the blocks stay shared: it must not copy a whole history.
 - **Retention.** The view pins nothing. What the budget drops from the transcript goes from
-  the view in the same turn. What only the view holds (its open block, its screen, ended
-  blocks that have changed since) is charged to the tile. A caret, selection or search
+  the view in the same turn. What only the view holds is charged to the tile: its open block
+  and its screen from the beginning, what of an ended block has changed since when that
+  happens, until the block goes. A caret, selection or search
   match on a dropped row is cleared, the caret moves to the oldest row left, and the bar
   says HISTORY EXPIRED. The producer is never made to wait.
 - **A picture** whose pixels the budget has dropped shows what the screen shows for it.
@@ -195,8 +209,10 @@ As built (`usr/halcyond/src/mouse.rs`, `Tile::{pointer, press, drag, release}`):
 
 - **The press freezes the view, unseen.** Output goes on while the button is down, and
   what the reader pressed on may have scrolled away before the press turns out to be a
-  drag. A drag begins in the view of the press, and shows it again; a click in INS drops
-  it. It is charged to the tile's budget only when it is shown.
+  drag. A drag begins in the view of the press, and shows it again, as far from the end as
+  it was; a click in INS drops it. It is charged to the tile's budget only when it is shown,
+  for a click must cost no history. What the budget drops meanwhile goes from it at once, or
+  a button held down would keep all that the budget lets go of.
 - A press becomes a drag 4 logical pixels away from where it was made. Two presses within
   that distance and 500 ms follow each other, as on a divider. The second selects its word
   at once, the third its line, the fourth is a first one again. A drag from the second or
@@ -206,7 +222,8 @@ As built (`usr/halcyond/src/mouse.rs`, `Tile::{pointer, press, drag, release}`):
 - At the view's first or last row of pixels a drag goes on by a line every 40 ms, and by a
   line more each second it is held there. The pointer cannot tell how far past the edge it
   is: the compositor hands a surface no place outside itself (TAPESTRY.md).
-- A click in NOR puts the caret on an object as well as opening its menu.
+- A click in NOR puts the caret on an object as well as opening its menu. The press after a
+  menu is a first one. Where no menu opened, a second press on the object selects its word.
 - A press while a search text is typed gives the text up, and the view stays where it is:
   what is pressed on must not move.
 - Entering or leaving NOR by a key, a resize or another theme ends the press. So does a
@@ -280,7 +297,7 @@ against a planted fault.
 Steps a to e are built (2026-12-24), the findings of both audit rounds are fixed, and all
 of it has run in a guest (2026-12-25). A tile whose program has ended is inspected since b.
 On 2026-12-29 it was moved over one flow of history and screen and over the wheel, which
-main had got meanwhile; section 2 is of that day.
+main had got meanwhile; section 2 is of that day, as its review left it.
 
 | Step | What |
 |---|---|

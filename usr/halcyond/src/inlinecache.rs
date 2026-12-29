@@ -115,12 +115,12 @@ mod tests {
         let mut caption = Item::Line(Line::plain(alloc::vec![TCell { ch: 'x', style: 0, rest: false }]));
         let (id, r) = cache.resolve(&b, &caption).unwrap();
         assert_eq!((id, r.argb[0]), (1, 0xffff0000));
-        b.objs[0].ty = "path".into();
+        alloc::rc::Rc::make_mut(&mut b.objs)[0].ty = "path".into();
         assert!(cache.resolve(&b, &caption).is_none());
-        b.objs[0].ty = "inline-image".into();
-        b.objs[0].refv = "1".into();
+        alloc::rc::Rc::make_mut(&mut b.objs)[0].ty = "inline-image".into();
+        alloc::rc::Rc::make_mut(&mut b.objs)[0].refv = "1".into();
         assert!(cache.resolve(&b, &caption).is_none());
-        b.objs[0].refv = "00000000000000000000000000000001".into();
+        alloc::rc::Rc::make_mut(&mut b.objs)[0].refv = "00000000000000000000000000000001".into();
         if let Item::Line(ref mut line) = caption {
             line.cells.push(TCell { ch: 'y', style: 1, rest: false });
         }

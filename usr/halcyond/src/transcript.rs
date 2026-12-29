@@ -1279,9 +1279,8 @@ fn rows_cost(rows: &[Vec<Vec<TCell>>]) -> usize {
     let cell = |c: &Vec<TCell>| c.len() * core::mem::size_of::<TCell>() + CELL_OVERHEAD;
     rows.iter().map(|r| ITEM_OVERHEAD + r.iter().map(cell).sum::<usize>()).sum()
 }
-/// How many lines a scroll-off finalized the transcript remembers. A
-/// selection that looks less often than this falls back to counting every
-/// scrolled row as one history row.
+/// How many lines a scroll-off finalized the transcript remembers. A view held by a
+/// row that left before those goes to the oldest of them (`landed`).
 const SCROLL_LINES_MAX: usize = 1024;
 
 /// More rows than any screen has.
@@ -1594,8 +1593,7 @@ impl Transcript {
     /// like every other malformed reference on the render path). An image is a
     /// non-Line item, so the block's `class()` is Doc (the PROSE margins the
     /// Role::Image arm wants) with no styles table needed.
-    /// Returns whether it placed one: the image freezes in FRONT of the open
-    /// block's rows, and a selection there must move with them.
+    /// Returns whether it placed one, in FRONT of the open block's rows.
     pub fn inject_image(&mut self, w: u32, h: u32, argb: Vec<u32>) -> bool {
         if w == 0 || h == 0 || argb.len() != (w as usize).saturating_mul(h as usize) {
             return false;
@@ -2393,7 +2391,7 @@ impl Transcript {
         self.seq = self.seq.wrapping_add(1);
     }
 
-    /// The flat selection rows dropped from the front so far (monotonic).
+    /// The rows (`Item::flat_rows`) dropped from the front so far (monotonic).
     pub fn rows_dropped(&self) -> u64 {
         self.rows_dropped
     }
@@ -3287,7 +3285,7 @@ impl Transcript {
     /// into the transient block's own tables, and returns it plus, per grid row,
     /// the `(logical-line item index, starting column in that line)` so the
     /// caller maps a grid row / cursor / obj-run back to its proportional
-    /// position (the caret + the live selection, PL-4b). READ-ONLY -- a
+    /// position (the program's caret, a click's cell). READ-ONLY -- a
     /// per-frame render, never history, so nothing here mutates the transcript
     /// (the obj-copy and style-intern build fresh transient tables, unlike
     /// `finalize_scroll_pending` which writes into the row's own block).
@@ -5922,7 +5920,7 @@ mod tests {
     fn live_block_joins_soft_wrapped_grid_rows() {
         // PL-4b: "abc"(wrapped) + "def"(not) on a 3x2 grid -> ONE logical line
         // "abcdef"; the provenance maps grid row 1 to column 3 of line 0, the
-        // key the caret + live selection need.
+        // key the program's caret and a click need.
         let t = Transcript::with_caps(daylight(), 1000, 1 << 20, 10_000);
         let grid = wrow("abcdef");
         let (b, prov) = t.live_block(&grid, 3, 2, &[true, false], &SpanMap::new(), false);
@@ -6685,6 +6683,26 @@ mod tests {
         assert!(still.frozen_blocks().is_empty(), "and no more than there is");
     }
 
+    /// A theme takes no memory for the blocks that a still copy has too, nor for the lists
+    /// of those that have changed beside them since: a history has a thousand.
+    #[test]
+    fn a_theme_takes_no_memory_for_what_two_have() {
+        let mut c = Tc1b::new();
+        for i in 0..200 {
+            let z = c.zone();
+            c.row(&alloc::format!("row {i}"), z);
+            c.close();
+        }
+        let mut still = c.t.still();
+        for at in 0..100 {
+            c.t.block_at_mut(at).rev += 1;
+        }
+        let (old, new) = (c.t.pal, Palette { fg: 0xff01_0203, ..c.t.pal });
+        let ((), most, held) = crate::short::peak(|| c.t.remap_palette_with(&mut still, old, new));
+        assert!(most < 4096 && held == 0, "{most} at most, {held} for good");
+        assert_eq!(c.t.theirs(), still.left_alone_with());
+    }
+
     #[test]
     fn what_a_reader_holds_counts_against_the_budget() {
         let mut c = Tc1b::new();
@@ -6720,7 +6738,7 @@ mod tests {
     }
 
     #[test]
-    fn rows_dropped_counts_the_budget_and_the_forget_by_the_selection_rule() {
+    fn rows_dropped_counts_the_rows_of_the_budget_and_of_the_forget() {
         let mut t = Transcript::with_caps(daylight(), 2, 1 << 20, 10_000);
         let zone = |t: &mut Transcript, lines: &str| {
             t.feed(&frames(&[

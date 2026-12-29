@@ -881,7 +881,7 @@ impl Tile {
 
     /// The grid's rows that the history has already. The screen begins behind
     /// them, and its rows are counted from there wherever one is named: by a
-    /// mark, by a selection's list, by `prov`.
+    /// mark, by `prov`.
     fn over(&self) -> usize {
         if self.whole {
             return 0;
@@ -4272,7 +4272,7 @@ mod tests {
                             r.t.resize(cols, rows);
                         }
                         let (sb, live) = (&r.t.scrollback, r.t.live_block().0);
-                        let items = sb.frozen_blocks().iter().chain([sb.open_block(), &live]).flat_map(|b| &b.items);
+                        let items = sb.frozen_blocks().iter().chain([sb.open_block(), &live]).flat_map(|b| b.items.iter());
                         let text = items.map(|i| if let Item::Line(l) = i { l.cells.iter().map(|c| c.ch).collect() } else { String::new() });
                         let lines: Vec<(usize, String)> = text.filter_map(|l: String| Some((l.split(':').next()?.trim().parse().ok()?, l))).collect();
                         let heads: Vec<usize> = lines.iter().map(|l| l.0).collect();
@@ -4521,6 +4521,34 @@ mod tests {
                 }
                 assert!(torn > 0 && last != page && !r.t.pinned, "premise: {torn}");
             }
+        }
+    }
+
+    /// One who begins to read between the two has a text that goes on over the page: the
+    /// rows that have left it stand above the others, and no page is kept with a hole.
+    #[test]
+    fn a_page_that_rows_have_left_is_read_as_one_text() {
+        for (n, sheet) in both_profiles().iter().enumerate() {
+            let mut gs = GlyphSource::new_vendored(1024);
+            let mut r = Seat::new(40, 8, sheet);
+            let lines = |of: core::ops::Range<usize>| of.map(|i| alloc::format!("new {i}\r\n")).collect::<String>();
+            r.hears(&(String::from("old\r\n\x1b[2J\x1b[H") + &lines(0..3)));
+            r.sees(0, (480, 300), &mut gs, sheet);
+            assert!(r.t.pinned, "premise");
+            let mut out = Vec::new();
+            r.p.feed(&mut r.v, lines(3..12).as_bytes(), &mut out);
+            for rec in out {
+                let rows = matches!(rec, Record::ScrollOff { .. });
+                r.t.apply(rec);
+                if rows {
+                    break;
+                }
+            }
+            assert!(r.t.pinned && r.t.rows_came, "premise: the repaint is on its way");
+            assert!(r.t.inspect());
+            r.sees(0, (480, 300), &mut gs, sheet);
+            let frame = &r.t.view_mut().unwrap().still.frame;
+            assert!(frame.len() > 1, "profile {n}: only the page is in view, {frame:?}");
         }
     }
 
@@ -7042,7 +7070,7 @@ mod tests {
             .frozen_blocks()
             .iter()
             .chain([t.scrollback.open_block()])
-            .flat_map(|b| &b.items)
+            .flat_map(|b| b.items.iter())
             .filter_map(|it| match it {
                 Item::Line(l) if !l.cells.is_empty() => Some(l.cells.iter().map(|c| c.ch).collect()),
                 _ => None,
@@ -7162,7 +7190,7 @@ mod tests {
             seam_step(&mut t, &mut p, &mut v, (z("rule") + &z("pre") + "code\r\n\r\n\r\n" + &z("/pre") + "text\r\n").as_bytes());
             let live = t.live_block().0;
             let rules = t.scrollback.frozen_blocks().iter().chain([t.scrollback.open_block(), &live])
-                .flat_map(|b| &b.items).filter(|i| matches!(i, Item::Rule)).count();
+                .flat_map(|b| b.items.iter()).filter(|i| matches!(i, Item::Rule)).count();
             assert_eq!(rules, 1, "{rows} rows");
         }
     }

@@ -725,9 +725,8 @@ pub struct LaidLine {
     pub glyphs: Vec<LaidGlyph>,
     pub cut: Cut,
     /// Source addressing for selection: the block item this visual line
-    /// came from (usize::MAX = layout furniture), and the table row when
-    /// the item is a table (usize::MAX for a plain line). Wrapped lines
-    /// share their item's address -- selection is row-wise over items.
+    /// came from (usize::MAX = layout furniture), and its row in a table or a
+    /// `pre` (usize::MAX for a plain line). Wrapped lines share the address.
     pub src_item: usize,
     pub src_row: usize,
     /// Where a position stands on a line that laid no glyph: the text inset.
@@ -2288,7 +2287,7 @@ pub(crate) fn layout_flow(blocks: &[&Block], width: i32, sheet: &Sheet, gs: &mut
 /// `view` says which rows of it stay; the height and what it leaves to the next
 /// block are the same for each. `row` is a source row (`LaidLine`'s item and
 /// row) whose place is wanted, and which stays whole wherever it is; of a whole
-/// `pre` (row MAX, one unit in a selection) the place alone.
+/// `pre` (row MAX) the place alone.
 #[allow(clippy::too_many_arguments)]
 pub fn lay<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut GlyphSource,
     media: Option<&'a crate::inlinecache::InlineCache>, from: &Edge, lead: &'a Lead, badge: Option<i64>,

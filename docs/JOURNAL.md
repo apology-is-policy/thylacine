@@ -45,11 +45,21 @@ Branch corona/hi3-port. Opus 5.6. The branch of December 24 and 25 (corona/trans
 
 **An inspection asked for less than it took.** With the asking and the copying measured apart, a line of 4,000 letters that had half left the screen took twice what was asked for. What the tail takes is counted from its cells now: twice each cell, and for each change of colour or frame a style, an object and a table's cell.
 
-**Checked so far.** halcyond's 839 host tests; a type check of the 23 programs that depend on it, with no unused code that main does not have; in a session on the Pi, on the kernel of corona/spare-pages, the scenarios ls-halcyon-wheel and ls-halcyon-menu-click whole. Of 27 planted faults the tests caught 19. Eight got past them and are owed a test or a reason: the wheel's share of a drag, the caret that leads for ever, a search that goes home without the wheel's part, the uncounted half line and styles, a still copy that forgets its place, dropped history that is still shown, and a late badge in the console's cache. Not run: the scenarios on the Mac, a review of the port.
+**Checked so far.** halcyond's 839 host tests; a type check of the 23 programs that depend on it, with no unused code that main does not have; in a session on the Pi, on the kernel of corona/spare-pages, the scenarios ls-halcyon-wheel and ls-halcyon-menu-click whole. Of 27 planted faults the tests caught 19. Eight got past them and are owed a test or a reason: the wheel's share of a drag, the caret that leads for ever, a search that goes home without the wheel's part, the uncounted half line and styles, a still copy that forgets its place, dropped history that is still shown, and a late badge in the console's cache. Not run: the scenarios on the Mac.
 
 **The eight, read again (written, not yet run).** The late badge had its test; the fault script had asked for another. The wheel's share of a drag was compared between two frames that both lost it, so the test now also says where the view has to be. The others got a test of their own, or a smaller screen where the uncounted part is most of the whole. `reader_cost` is held to its own sentence there: a reader takes at most half of what is asked for.
 
 **The clipboard was empty after the compositor came back (S29-799, on main).** The verification plan of the clipboard names a restart of the renderer, and no test had one. The design says that committed contents survive it; the code made a new broker, with a new empty store, for each lane. The value and its count now go from the old lane to the next. Two scenarios are written for open rows of that plan, `ls-halcyon-clipboard-restart` and `ls-halcyon-clipboard-uploads`; neither has run. A wait of the second would never have ended while images kept coming; a fake serial line showed that before a guest did.
+
+**What the review found (round 3, two readers, Opus reading Opus: none of the first severity, two of the second, four of the third, seventeen of the fourth; S29-800 to 804).** All of it is the port's own and none of it is on main.
+
+- *The cure of the first evening was too coarse.* A block that changes under a reader was copied whole. One short frame of a program makes a zone of any length a document, so it copied the tile's whole history at once, up to 16 MiB, from a heap whose end is the session's end. Both readers found it. A block's lists have counts of their own now, and a frame copies marks of some two hundred bytes. Reading my cure again I found a relative that neither had named: a row that lands late does have to copy its block's lists, and nobody asked for the memory.
+- *A drag selected the wrong text* when the view had been turned back and output had come since: it began in the right view, at the wrong height.
+- *The account of what a reader holds* went over the whole history at every record, and a budget that was full dropped up to twice what it had to. It is a running sum now, and the old count is the test's oracle.
+- *A button held down pinned the history*: what the budget dropped stayed in the view of the press.
+- *A lower tile, a resize or a picture that went* moved the caret, and with it the end of a selection. The view goes to the caret now.
+
+The two of the second severity have one origin. I had tested that a view keeps what it had, and not what that costs, nor from where the reader had been looking.
 
 ## 2026-12-29 -- corona: somebody has to press a key before a window gets the clipboard
 

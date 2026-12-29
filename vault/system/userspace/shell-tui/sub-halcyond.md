@@ -1512,9 +1512,13 @@ and its blink are off, and an open synchronized frame does not hold the paint
 `Transcript::still` shares the ended blocks and copies the open one and the pending line.
 An ended block still changes: a row that leaves the screen lands in its own zone's block, a
 late exit and a badge go to the block they are of, a structure frame makes a whole zone a
-document. `Blocks` keeps the blocks behind reference counts, and `block_at_mut` gives
+document. `Blocks` keeps the blocks behind reference counts, and `Blocks::own` gives
 whoever changes one a copy of its own when a view holds it. So no list of the ways in
-which a block can change is needed. Without a view nothing is copied.
+which a block can change is needed. Without a view nothing is copied. A block's lists
+(`items`, `styles`, `objs`) have counts of their own, for one frame can change the class of
+every part of a zone: `block_at_mut` copies the marks beside them, and only
+`block_for_a_row` the lists. `landing` asks `spare` for those first (`Blocks::to_copy`), and
+gives the row to the next block when there is no memory.
 
 The row list is made once (`Inspection::new`), so a position is a (row, column) that never
 has to be moved. The budget still drops whole blocks from the front, in the live
@@ -1523,20 +1527,31 @@ transcript and in the same turn from the still one (`Tile::keep_up`, `drop_to`);
 text. `settle` moves a caret off a dropped row to the oldest one left, clears a selection
 that lost an end, and leaves the bar a `Note::Expired`. What an inspection has to say
 is a `Note`, taken once by the host after a paint (`take_note`).
-What only the still copy holds is charged to the live transcript's budget
-(`Inspection::cost`, `set_held_beside`, 0 when the inspection ends): a budget that is full
-drops its oldest blocks for it. A change of colours lets go of the shared blocks, changes
-both, and takes them again (`remap_palette_with`), or it would copy the whole history.
+What only the still copy holds is charged to the live transcript's budget (`counted`): a
+budget that is full drops its oldest blocks for it. What an inspection begins with is
+`Reader::holds`, given to `set_held_beside` when it is shown. What it comes to hold of ended
+blocks is a running sum: `own` adds the bytes it copies to the block's `Ended::theirs`, and
+they go with the block, so a record costs no pass over the history. `left_alone_with` counts
+the same from the still copy, for the tests. `nobody_reads` ends both. `Tile::reckon` says
+which it is after every record, press and release. `keep_up` also drops from the view of a
+press that nobody has seen (`view_mut`), or a held button would pin what the budget lets go
+of. A change of colours goes over the two block by block (`remap_palette_with`): the still
+one lets go, the block is changed in place, and it is shared again, so nothing is copied.
 Pictures are the live tile's cache, lent for a paint or a click (`Reader::lent`). Super+K
 ends the inspection, for it deletes what is being read.
 
 **An inspection there is no memory for does not begin.** `freeze` asks for all that the
-copies take first (`reader_cost`, `spare::vec`); refused, the tile stays as it is and the
-bar says `Note::NoMemory`. An allocation that fails further in would end the session.
+copies take first (`reader_cost`, `spare::vec`), and for the marks of every ended block,
+which one frame may copy; the console's `Reader::new` does the same. Refused, the tile stays
+as it is and the bar says `Note::NoMemory`. An allocation that fails further in would end the session.
 
 What an inspection needs laid it asks its host for by a `Want`: the part (a block of the
 history, the open one, the tail), the rows that show, and one row whose place it must
-know. `caret_line` is the caret's displayed line, by which the view is moved.
+know. `caret_line` is the caret's displayed line, by which the view is moved. In each frame
+either the caret goes with the view (`follows`: after the wheel, and in the first one of an
+inspection, whose view may have been turned back) or the view goes to the caret (`leads`:
+after a key, and when the text is laid in another `Shape` than the last frame's, so that a
+resize moves no caret and no end of a selection). `shown` settles both.
 `Inspection::paint` draws over the laid text, one line at a time and only those in
 view: the selection's fill, then NOR's block or, while selecting, an outline of the
 moving end, then the ember mark under an object the caret is on. The colours are
@@ -1616,7 +1631,8 @@ pointer's place, the last press and the one that is held; `Tile::{pointer, press
 release}` hand it the tile's `Reader`, the console's loop its own; what the machine asks of
 either is `mouse::Reads`. A press in INS keeps
 a reader made on the spot and the frame that was on the screen, unseen. A drag
-then begins in that view and in its frame, so output that scrolled in between moves
+then begins in that view, in its frame and as far from the end as it was (`Painted.up`,
+`Inspection::up`), so output that scrolled in between moves
 nothing under the pointer; anything else drops it. The object under the press is
 settled at the press as well, and opens its menu at the release. A press that finds no
 memory for the copy still opens a menu, and says `Release::NoMemory` when it was a drag or a second click. Motion is only noted
@@ -1633,13 +1649,14 @@ displayed lines (`go_on`); the hosts fold `due` into their wait, and there is no
 once the text ends, so a held button at rest wakes nobody. A drag's view is charged to
 the budget when it is shown, not at the press: a click must not cost history. A key
 that enters or leaves NOR, a resize, a theme change, another size of the surface
-(`Tile::surface`, asked at every frame) and TEV_PTR_LEAVE let go of the press
+(`Tile::surface`, told by `fit_to_surface`) and TEV_PTR_LEAVE let go of the press
 (`Tile::let_go`); the compositor sends the last before a release nobody made on the
 tile ([[sub-tapestryd]], "A press holds the pointer"). A drag at the edge takes its next
 step only when the last one is on the screen. While a program holds a synchronized
 frame, a left press or a key that begins an inspection is kept back with all that
 follows it (`SessionTile::too_early`, in the one slot of `Turns`), or the view would freeze a grid half
-drawn. The `inspect` action comes by the rail and not by the tile's own events; it is
+drawn. A press right behind the key that ended an inspection waits a frame too: until that
+the tile's hit map is of the last live frame, and the console's is empty. The `inspect` action comes by the rail and not by the tile's own events; it is
 kept as `SessionTile.asked` in the same way, and the tile's events wait behind it. A block that froze behind an image has a lower id than the image's, so the block
 under a press is looked for by its id and not by order.
 
