@@ -860,7 +860,9 @@ edge, whatever size it is given; a row of the live grid is cut anew then, and th
 from the end. A row of the live grid is followed into the history, into
 whichever block it lands. Nothing below it
 moves because rows leave the screen or a command ends ("One flow", below). A
-line that leaves the history takes the view to the oldest row. The tail is followed again once the
+line that leaves the history takes the view to the oldest row, and the wheel goes
+on from there. In Normal mode the view is held the same way, and a step counts from
+where it stands, whatever has landed since the last frame. The tail is followed again once the
 view is back at it, and a key for the program takes it there. A program that
 has the whole screen gets nothing: a tile sends it no wheel.
 

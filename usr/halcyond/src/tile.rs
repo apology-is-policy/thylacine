@@ -1027,26 +1027,63 @@ impl Tile {
         Flow { width: lay_w, live: live_lb, live_b, prov, total, tail_gap, height: content_h }
     }
 
-    /// Where a row is in the flow: its top and its height. None for one that
-    /// shows nothing.
-    fn span_of(&self, m: &Mark, flow: &Flow, sheet: &Sheet, gs: &mut GlyphSource) -> Option<(i32, i32)> {
+    /// Where a row is in the flow, and in its block of the history: its top and
+    /// its height. None for one that shows nothing.
+    #[allow(clippy::type_complexity)]
+    fn span_of(&self, m: &Mark, flow: &Flow, sheet: &Sheet, gs: &mut GlyphSource) -> Option<((i32, i32), Option<(i32, i32)>)> {
         if m.block == GRID_KEY {
             let sp = live_row_spans(&flow.live, &flow.prov, m.item, self.grid.dims().0);
             let (&(y0, _), &(y1, h1)) = (sp.first()?, sp.last()?);
-            return Some((flow.total + flow.tail_gap + y0, (y1 + h1) - y0));
+            return Some(((flow.total + flow.tail_gap + y0, (y1 + h1) - y0), None));
         }
         let mut rel = sheet.pad_top;
         for (key, b, at) in self.stands() {
             if key == m.block {
                 let lb = self.lay_at(b, at, flow.width, sheet, gs, View::NONE, Some((m.item, m.row)));
-                return Some(match lb.row {
-                    Some((ly, lh)) => (rel + ly, lh),
-                    None => (rel, at.height.max(1)),
-                });
+                let (ly, lh) = lb.row.unwrap_or((0, at.height.max(1)));
+                return Some(((rel + ly, lh), lb.row));
             }
             rel += at.height;
         }
         None
+    }
+
+    /// How far above the end of `flow` the view that `was` describes stands now, and
+    /// what was laid to know it, with its block's key. A line that has left the
+    /// history takes the view to the oldest one. Rows of a grid that is cut anew
+    /// have no number to be found by: the view keeps its distance from the end.
+    fn held_at(&self, was: &Held, flow: &Flow, viewh: i32, view: View, sheet: &Sheet, gs: &mut GlyphSource)
+        -> (i32, Option<(u64, LaidBlock)>) {
+        let mut laid = None;
+        let place = match was.at {
+            Place::Line(l) => {
+                let mut rel = sheet.pad_top;
+                let mut place = None;
+                for (key, b, at) in self.stands() {
+                    if b.id == l.block {
+                        let lb = self.lay_at(b, at, flow.width, sheet, gs, view, Some((l.item, l.row)));
+                        place = piece_at(&lb, l.item, l.row, was.col).map(|(y, h)| (rel + y, h));
+                        laid = Some((key, lb));
+                        break;
+                    }
+                    rel += at.height;
+                }
+                place
+            }
+            Place::Row { nth, cut } if cut == self.scrollback.rewraps() && cut % 2 == 0 => {
+                // One that left the grid and is held as half of a line goes on
+                // in the first row.
+                let g = nth.saturating_sub(self.scrollback.rows_left());
+                let g = usize::try_from(g).unwrap_or(usize::MAX).min(flow.prov.len().saturating_sub(1));
+                let piece = flow.prov.get(g).and_then(|&(item, row, _)| piece_at(&flow.live, item, row, was.col));
+                let Some((y, h)) = piece else {
+                    return (was.scroll_up, None);
+                };
+                Some((flow.total + flow.tail_gap + y, h))
+            }
+            Place::Row { .. } => return (was.scroll_up, None),
+        };
+        (flow.height - viewh - place.map_or(0, |(y, h)| y + was.edge(h)), laid)
     }
 
     /// What stands over the view, and the last line of a program that ended.
@@ -1071,6 +1108,10 @@ impl Tile {
     /// view first goes to the end of the last row before it: one that is about as
     /// high as the view is not wholly in it on either side of a step.
     ///
+    /// The step counts from where a frame would have the view without it: rows may
+    /// have landed since the last one, and the end is further away then. A view that
+    /// the wheel took to the end is at the end.
+    ///
     /// A block is laid once here for all its rows, and none that is out of view
     /// but those of the row that the cursor leaves and of the one it goes to.
     #[allow(clippy::too_many_arguments)]
@@ -1086,7 +1127,8 @@ impl Tile {
         cursor: usize,
     ) -> usize {
         use core::cmp::Ordering;
-        if rows.is_empty() || !self.holds_normal_frame() {
+        let step = scroll_up.saturating_sub(was);
+        if step == 0 || rows.is_empty() || !self.holds_normal_frame() {
             return cursor;
         }
         // The last frame's tail: this one takes its room, as the paint's will.
@@ -1094,14 +1136,36 @@ impl Tile {
         let (top, ended) = self.ends(sheet, gs);
         let viewh = h as i32 - top;
         let flow = self.flow(w, viewh, ended.map_or(0, |(_, lh)| lh), sheet, gs);
-        *scroll_up = (*scroll_up).clamp(0, (flow.height - viewh).max(0));
-        let su = *scroll_up;
+        let most = (flow.height - viewh).max(0);
+        let mut was = was;
+        if let Some(mut held) = self.held {
+            let (now, laid) = self.held_at(&held, &flow, viewh, View::NONE, sheet, gs);
+            self.laid_last += laid.is_some() as usize;
+            was = now.saturating_add(was.saturating_sub(held.scroll_up));
+            // The paint counts on from here.
+            held.scroll_up = now;
+            self.held = Some(held);
+        }
         let mut seen = Seen { flow: &flow, laid: BTreeMap::new() };
         let last = rows.len() - 1;
         let cursor = cursor.min(last);
-        // The view nearest to that which has a row in it.
-        let near = |(y, h): (i32, i32)| bring_into_view(su, flow.height - y - h, h, viewh);
-        let edge = near(self.place_in(&mut seen, rows, cursor, None, sheet, gs));
+        let place = self.place_in(&mut seen, rows, cursor, None, sheet, gs);
+        // The view nearest to one that has a row in it.
+        let nearest = |su: i32, (y, h): (i32, i32)| bring_into_view(su, flow.height - y - h, h, viewh);
+        was = was.clamp(0, most);
+        // As the paint has it (`span_of`): a row of the screen behind its text draws
+        // no view to it.
+        let draws = rows.get(&self.scrollback, cursor).is_some_and(|fr| match block_key(&self.scrollback, fr) {
+            Some(GRID_KEY) => !live_row_spans(&flow.live, &flow.prov, fr.item, self.grid.dims().0).is_empty(),
+            key => key.is_some(),
+        });
+        if draws {
+            was = nearest(was, place).clamp(0, most);
+        }
+        let su = if *scroll_up > 0 { was.saturating_add(step).clamp(0, most) } else { 0 };
+        *scroll_up = su;
+        let near = |place: (i32, i32)| nearest(su, place);
+        let edge = near(place);
         // Whether the view would have to go up to a row, down to it, or neither.
         let from = edge.cmp(&su);
         // The rows are in the order of their places: the first one, or the last,
@@ -1287,64 +1351,34 @@ impl Tile {
         let view_end = h as i32;
         let viewh = h as i32 - top;
         let flow = self.flow(w, viewh, ended_line.map_or(0, |(_, lh)| lh), sheet, gs);
-        let (lay_w, total, tail_gap, content_h) = (flow.width, flow.total, flow.tail_gap, flow.height);
+        let (lay_w, tail_gap, content_h) = (flow.width, flow.tail_gap, flow.height);
         let live_cols = self.grid.dims().0;
 
         // A reader in the history stays where they are (HALCYON-INSTRUMENT
         // 7.7): the line they saw first is there again, whatever was said
         // since, however the rows above it are laid now; and what was moved
-        // since then is moved from there. A line that has left the history
-        // takes the view to the oldest one. Rows of a grid that is cut anew
-        // have no number to be found by: the view keeps its distance from the
-        // end.
+        // since then is moved from there.
         let mut found: Option<(u64, LaidBlock)> = None;
-        if let Some(was) = self.held.take().filter(|_| mark.is_none() && *scroll_up > 0) {
-            let place = match was.at {
-                Place::Line(l) => {
-                    let mut rel = sheet.pad_top;
-                    let mut place = None;
-                    for (_, b, at) in self.stands() {
-                        if b.id == l.block {
-                            // With the rows that show if it is where it was.
-                            let view = View::Rows(-was.y, view_end - was.y);
-                            let mut lb = self.lay_at(b, at, lay_w, sheet, gs, view, Some((l.item, l.row)));
-                            place = piece_at(&lb, l.item, l.row, was.col).map(|(y, h)| (rel + y, h));
-                            // It is not the cursor's row, which has a band.
-                            lb.row = None;
-                            found = Some((b.id, lb));
-                            break;
-                        }
-                        rel += at.height;
-                    }
-                    Some(place)
-                }
-                Place::Row { nth, cut } if cut == self.scrollback.rewraps() && cut % 2 == 0 => {
-                    // One that left the grid and is held as half of a line
-                    // goes on in the first row.
-                    let g = nth.saturating_sub(self.scrollback.rows_left());
-                    let g = usize::try_from(g).unwrap_or(usize::MAX).min(flow.prov.len().saturating_sub(1));
-                    flow.prov
-                        .get(g)
-                        .and_then(|&(item, row, _)| piece_at(&flow.live, item, row, was.col))
-                        .map(|(y, h)| Some((total + tail_gap + y, h)))
-                }
-                Place::Row { .. } => None,
-            };
-            match place {
-                Some(Some((y, h))) => {
-                    let edge = y + was.edge(h);
-                    *scroll_up = (content_h - viewh - edge).saturating_add(scroll_up.saturating_sub(was.scroll_up));
-                }
-                Some(None) => *scroll_up = i32::MAX,
-                None => {}
+        if let Some(was) = self.held.take().filter(|_| *scroll_up > 0) {
+            // With the rows that show if it is where it was.
+            let view = View::Rows(-was.y, view_end - was.y);
+            let (now, laid) = self.held_at(&was, &flow, viewh, view, sheet, gs);
+            *scroll_up = now.saturating_add(scroll_up.saturating_sub(was.scroll_up));
+            found = laid;
+            // The row it was laid for is not the cursor's, which has a band.
+            if let Some((_, lb)) = found.as_mut() {
+                lb.row = None;
             }
         }
 
         // The mark's row drags the view: locate its content-relative span
         // (from the cached heights) and adjust scroll_up so it is visible.
         if let Some(m) = mark {
-            if let Some((r, lh)) = self.span_of(&m, &flow, sheet, gs) {
+            if let Some(((r, lh), row)) = self.span_of(&m, &flow, sheet, gs) {
                 *scroll_up = bring_into_view(*scroll_up, content_h - r - lh, lh, viewh);
+                if let Some((_, lb)) = found.as_mut().filter(|f| f.0 == m.block) {
+                    lb.row = row;
+                }
             }
         }
         *scroll_up = (*scroll_up).clamp(0, (content_h - viewh).max(0));
@@ -1361,7 +1395,7 @@ impl Tile {
         // heights, laying out + rendering only those that intersect the view.
         let mut y = y0 + sheet.pad_top;
         // The first line of text or picture in the view, to hold it by.
-        let holds = su > 0 && mark.is_none();
+        let holds = su > 0;
         let held_by = |p: Piece, y: i32, at: Place| Held {
             at,
             col: p.col,
@@ -1377,7 +1411,7 @@ impl Tile {
             frame.push((key, y, at.height));
             if at.height > 0 && y + at.height >= 0 && y <= view_end {
                 let m = mark.filter(|m| m.block == key);
-                let found = found.take_if(|(id, _)| *id == b.id).map(|f| f.1);
+                let found = found.take_if(|f| f.0 == key).map(|f| f.1);
                 let lb = found.filter(|lb| lb.keeps(-y, view_end - y)).unwrap_or_else(|| {
                     let view = View::Rows(-y, view_end - y);
                     self.lay_at(b, at, lay_w, sheet, gs, view, m.map(|m| (m.item, m.row)))
@@ -3987,6 +4021,206 @@ mod tests {
         }
     }
 
+    /// A tile in Normal mode as the session drives it: what is said, the wheel, a
+    /// frame.
+    struct Reader {
+        t: Tile,
+        v: vt::Vt,
+        p: kaua_term::Producer,
+        flat: Rows,
+        seq: u64,
+        sel: crate::select::Sel,
+        su: i32,
+    }
+
+    impl Reader {
+        fn new(cols: usize, rows: usize, sheet: &Sheet) -> Reader {
+            let mut v = vt::Vt::with_palette(cols, rows, sheet.theme.terminal);
+            v.set_capture_events(true);
+            let p = kaua_term::Producer::new(&v);
+            let t = Tile::new(cols, rows, sheet.theme.terminal);
+            let sel = crate::select::Sel::at(0, crate::select::Stamp::default());
+            Reader { t, v, p, flat: Rows::default(), seq: u64::MAX, sel, su: 0 }
+        }
+
+        fn hears(&mut self, said: &str) {
+            seam_step(&mut self.t, &mut self.p, &mut self.v, said.as_bytes());
+        }
+
+        fn is_cut(&mut self, cols: usize, rows: usize) {
+            self.t.resize_selected(cols, rows, &mut self.flat, &mut self.seq, Some(&mut self.sel));
+            for rec in seam_resized(&mut self.p, &mut self.v, cols, rows) {
+                self.t.apply(rec);
+            }
+        }
+
+        fn puts_cursor(&mut self, row: usize) {
+            self.flat = Rows::of(&self.t.scrollback, self.t.grid.dims().1);
+            self.sel = crate::select::Sel::at(row.min(self.flat.len() - 1), crate::select::Stamp::of(&self.t.scrollback, &self.flat));
+            self.seq = u64::MAX;
+        }
+
+        /// A frame, the wheel having taken the view to `to`. Where the view begins in
+        /// the flow, and what is painted.
+        fn sees(&mut self, to: i32, (w, h): (usize, usize), gs: &mut GlyphSource, sheet: &Sheet) -> (i32, Vec<u32>) {
+            let was = core::mem::replace(&mut self.su, to);
+            self.t.refresh_selected(&mut self.flat, &mut self.seq, Some(&mut self.sel));
+            if to != was {
+                let row = self.t.follow(w, h, gs, sheet, was, &mut self.su, &self.flat, self.sel.cursor());
+                if row != self.sel.cursor() {
+                    self.sel.go(row);
+                }
+            }
+            let mark = selection_mark(&self.t.scrollback, &self.flat, &self.sel);
+            let mut cart = Cartoon::new();
+            let there = self.su;
+            let content = self.t.render_selected(&mut Canvas::list(&mut cart), w, h, gs, sheet, &mut self.su, mark, None);
+            assert!(to == was || self.su == there, "the paint leaves the view where the wheel took it: {} and {there}", self.su);
+            let mut px = vec![0u32; w * h];
+            cartoon::execute(&cart, &gs.packer.store, &cart.blobs, &mut px, w, None);
+            (content - self.su - h as i32, px)
+        }
+    }
+
+    /// While a program goes on, the view of a reader in Normal mode stands, and a
+    /// step of the wheel moves it by a step, whatever is said between two frames.
+    /// The cursor goes where it goes when nothing is.
+    #[test]
+    fn a_step_of_the_wheel_is_one_while_a_program_prints() {
+        let (w, h) = (600usize, 400usize);
+        for (n, sheet) in both_profiles().iter().enumerate() {
+            let mut gs = GlyphSource::new_vendored(1024);
+            let step = 3 * gs.mono_cell().1;
+            let lines = |a: usize, b: usize| (a..b).map(|i| alloc::format!("{i}\r\n")).collect::<String>();
+            for by in [0, step, -step] {
+                let mut silent = Vec::new();
+                for landing in [0usize, 1, 3, 4, 10, 40] {
+                    let mut r = Reader::new(40, 8, sheet);
+                    r.hears(&(String::from("\x1b]1936;v1;zone;k=output\x1b\\") + &lines(0, 1500)));
+                    r.puts_cursor(700);
+                    r.sees(0, (w, h), &mut gs, sheet);
+                    // The cursor's row is in the middle of the view, not at its edge.
+                    let (top, _) = r.sees(r.su + 4 * step, (w, h), &mut gs, sheet);
+                    assert_eq!(r.sel.cursor(), 700, "premise");
+                    for k in 0..12 {
+                        r.hears(&lines(1500 + k * landing, 1500 + (k + 1) * landing));
+                        let (now, _) = r.sees(r.su + by, (w, h), &mut gs, sheet);
+                        let at = alloc::format!("profile {n}, {landing} rows a frame, {by} px, frame {k}");
+                        assert_eq!(now, top - by * (k as i32 + 1), "{at}");
+                        if landing == 0 {
+                            silent.push(r.sel.cursor());
+                        }
+                        assert_eq!(r.sel.cursor(), silent[k], "{at}");
+                    }
+                }
+                assert_eq!(silent[11] == 700, by == 0, "premise: the cursor goes with the wheel: {silent:?}");
+            }
+        }
+    }
+
+    /// What lands and the wheel in one frame are the same as a frame for each: the
+    /// view, the cursor, every pixel. Whatever is said, also when the oldest rows
+    /// go or all of them, when the grid is cut anew or a picture comes, and
+    /// wherever the reader is.
+    #[test]
+    fn the_wheel_and_what_lands_may_share_a_frame() {
+        let (mut up, mut down, mut dropped, mut to_the_end, mut stood) = (0, 0, 0, 0, 0);
+        for seed in 1..=12u32 {
+            let sheet = &both_profiles()[seed as usize % 2];
+            let mut gs = GlyphSource::new_vendored(1024);
+            let mut rng = seed.wrapping_mul(0x9E37_79B9) | 1;
+            let mut next = |k: u32| {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                (rng >> 7) % k
+            };
+            let (w, h) = (264usize, [60, 200, 330][next(3) as usize]);
+            let step = 3 * gs.mono_cell().1;
+            let rows = 3 + next(10) as usize;
+            let mut both = [Reader::new(40, rows, sheet), Reader::new(40, rows, sheet)];
+            let small = seed % 3 == 0;
+            let first = random_output(&mut next, 1, 60);
+            for r in both.iter_mut() {
+                r.t.set_content_budget(if small { 40_000 } else { 32 << 20 });
+                // A small budget has no room for a picture.
+                for i in 1..if small { 1 } else { 3u32 } {
+                    let tall = 90 * i * i;
+                    assert!(r.t.place_image(i as u128, 64, tall, vec![0xFF33_6699; 64 * tall as usize]));
+                }
+                r.hears(&(String::from("\x1b]1936;v1;zone;k=output\x1b\\") + &first));
+                r.puts_cursor(usize::MAX);
+                r.sees(0, (w, h), &mut gs, sheet);
+            }
+            for k in 0..40 {
+                let kind = [0, 1, 3][next(3) as usize];
+                let many = [0, 1, 3, 12][next(4) as usize];
+                let said = random_output(&mut next, kind, many);
+                let (event, cols, tall) = (next(16), [30, 40, 52][next(3) as usize], 1 + next(500));
+                for r in both.iter_mut() {
+                    r.hears(&said);
+                    match event {
+                        0 => r.is_cut(cols, rows),
+                        1 if !small => {
+                            r.t.place_image(3, 64, tall, vec![0xFF99_6633; 64 * tall as usize]);
+                        }
+                        2 if k == 30 => r.t.forget_history(),
+                        _ => {}
+                    }
+                }
+                let was = both[0].su;
+                assert_eq!(was, both[1].su);
+                let to = (was + step * [0, 1, 1, 2, 5, -1, -1, -2, -9, -400][next(10) as usize]).max(0);
+                // The one frame.
+                let one = both[0].sees(to, (w, h), &mut gs, sheet);
+                // The two.
+                let (stands, _) = both[1].sees(was, (w, h), &mut gs, sheet);
+                let to2 = if to == was { both[1].su } else if to == 0 { 0 } else { (both[1].su + to - was).max(0) };
+                let two = both[1].sees(to2, (w, h), &mut gs, sheet);
+                let at = alloc::format!("seed {seed}, step {k}, from {was} to {to}, view {h}, {} rows dropped", both[0].t.scrollback.rows_dropped());
+                assert_eq!((one.0, both[0].su, both[0].sel.cursor()), (two.0, both[1].su, both[1].sel.cursor()), "{at}");
+                let differ = (0..h).find(|&y| one.1[y * w..][..w] != two.1[y * w..][..w]);
+                assert_eq!(differ, None, "{at}: row {differ:?} of the view");
+                // The same frame of a view that nothing holds.
+                both[1].t.held = None;
+                let plain = both[1].sees(both[1].su, (w, h), &mut gs, sheet);
+                let differ = (0..h).find(|&y| one.1[y * w..][..w] != plain.1[y * w..][..w]);
+                assert_eq!(differ, None, "{at}: row {differ:?} of the view, without the hold");
+                assert!(to <= was || one.0 <= stands, "{at}: up is up: {stands}, {}", one.0);
+                assert!(to >= was || one.0 >= stands, "{at}: down is down: {stands}, {}", one.0);
+                up += (to > was && many > 0) as i32;
+                down += (to < was && to > 0 && many > 0) as i32;
+                to_the_end += (to < was && to == 0) as i32;
+                stood += (to == was && was > 0) as i32;
+            }
+            dropped += (both[0].t.scrollback.rows_dropped() > 0) as i32;
+        }
+        assert!(up > 60 && down > 20 && to_the_end > 10 && stood > 5 && dropped > 2, "premise: {up} {down} {to_the_end} {stood} {dropped}");
+    }
+
+    /// The wheel moves the view by what it was turned and by nothing else: not to
+    /// where the text ends for a cursor behind it, which draws no frame's view
+    /// either, and not at all when it was turned back.
+    #[test]
+    fn a_wheel_that_was_turned_back_moves_nothing() {
+        let sheet = &both_profiles()[1];
+        let mut gs = GlyphSource::new_vendored(1024);
+        let step = 3 * gs.mono_cell().1;
+        // So low that the room under the last line fills it.
+        let (w, h) = (264usize, sheet.pad_bottom as usize - 8);
+        let mut r = Reader::new(40, 8, sheet);
+        r.hears(&((0..200).map(|i| alloc::format!("line {i}\r\n")).collect::<String>() + "\x1b[3A\x1b[J"));
+        r.puts_cursor(usize::MAX);
+        r.sees(0, (w, h), &mut gs, sheet);
+        assert_eq!(r.su, 0, "premise: the cursor is on an empty row, and nothing draws the view");
+        let last = r.sel.cursor();
+        for (cursor, to) in [(last, step), (100, 0)] {
+            let mut su = to;
+            let row = r.t.follow(w, h, &mut gs, sheet, 0, &mut su, &r.flat, cursor);
+            assert_eq!((row, su), (cursor, to), "from row {cursor} by {to} px, view {h}");
+        }
+    }
+
     /// Takes the view of `t`, `h` high, by the wheel to its top and back, and says
     /// of each way: the notches; those that left the cursor on its row; those that
     /// went less than a step; and of these the ones that moved the cursor.
@@ -3996,10 +4230,18 @@ mod tests {
         let mut cart = Cartoon::new();
         let step = 3 * gs.mono_cell().1;
         let flat = Rows::of(&t.scrollback, t.grid.dims().1);
-        let mut sel = crate::select::Sel::at(flat.len() - 3, crate::select::Stamp::of(&t.scrollback, &flat));
         let mut su = 0;
         let top = t.render(&mut cart, w, h, &mut gs, sheet, &mut su, None) - h as i32;
         assert!(top > 10 * h as i32, "premise: {of}: {top}");
+        // The cursor is on the last row that shows anything.
+        let mut sel = crate::select::Sel::at(flat.len(), crate::select::Stamp::of(&t.scrollback, &flat));
+        while {
+            sel.go(sel.cursor() - 1);
+            let mark = selection_mark(&t.scrollback, &flat, &sel);
+            su = 0;
+            t.render(&mut cart, w, h, &mut gs, sheet, &mut su, mark);
+            !cart.ops.iter().any(|o| matches!(o, Op::Rect { x: 0, color, .. } if *color == sheet.sel_bg))
+        } {}
         [true, false].map(|up| {
             let [mut notches, mut stayed, mut short, mut stopped] = [0; 4];
             // Of the whole flow, from its top: what was in view.
@@ -4104,21 +4346,25 @@ mod tests {
             assert_eq!(t.scrollback.frozen_blocks().len() > 7, n % 2 == 1, "premise: each in a block of its own");
             let flat = Rows::of(&t.scrollback, t.grid.dims().1);
             let top = t.render(&mut cart, w, h, &mut gs, sheet, &mut 0, None) - h as i32;
-            let (mut stayed, mut went, mut unseen) = (0, 0, 0);
+            let (mut stayed, mut went, mut unseen, mut stops) = (0, 0, 0, 0);
             for at in (0..top + 90).step_by(593).chain([sheet.pad_bottom + 1, 30, 60]) {
-                // Which way a row pulls the view; None of one that shows nothing.
-                let pull: Vec<Option<core::cmp::Ordering>> = (0..flat.len())
+                // Which way a row pulls the view, and to where; None of one that shows
+                // nothing.
+                let (pull, views): (Vec<Option<core::cmp::Ordering>>, Vec<i32>) = (0..flat.len())
                     .map(|i| {
                         let mark = selection_mark(&t.scrollback, &flat, &crate::select::Sel::at(i, crate::select::Stamp::default()));
                         let (mut su, want) = (at, at.min(top));
+                        t.held = None;
                         t.render(&mut cart, w, h, &mut gs, sheet, &mut su, mark);
                         let shows = cart.ops.iter().any(|o| matches!(o, Op::Rect { x: 0, color, .. } if *color == sheet.sel_bg));
-                        shows.then_some(su.cmp(&want))
+                        (shows.then_some(su.cmp(&want)), if shows { su } else { 0 })
                     })
-                    .collect();
+                    .unzip();
                 for c in (0..flat.len()).step_by(3).chain([flat.len() - 1]) {
-                    let mut su = at;
-                    let to = t.follow(w, h, &mut gs, sheet, i32::MIN / 2, &mut su, &flat, c);
+                    // From a view that has the cursor's row in it.
+                    let (was, mut su) = (views[c], at);
+                    t.held = None;
+                    let to = t.follow(w, h, &mut gs, sheet, was, &mut su, &flat, c);
                     let what = alloc::format!("profile {n}, {at} up, from row {c} to {to}: {pull:?}");
                     // A row that shows nothing is where the text ends.
                     let behind = if at.min(top) > sheet.pad_bottom { core::cmp::Ordering::Less } else { core::cmp::Ordering::Equal };
@@ -4135,11 +4381,16 @@ mod tests {
                     assert_eq!(to < c, from == core::cmp::Ordering::Less, "{what}");
                     let between = if to < c { to + 1..c } else { c + 1..to };
                     assert!(between.into_iter().all(|i| pull[i].is_none_or(|p| p == from)), "{what}");
-                    assert!(pull[to].is_none_or(|p| p != from), "{what}");
+                    if pull[to] == Some(from) {
+                        // It stops at the row before the next, which is more than a view away.
+                        let next = if to < c { (0..to).rev().find(|&i| pull[i].is_some()) } else { (to + 1..pull.len()).find(|&i| pull[i].is_some()) };
+                        assert!(next.is_some_and(|i| pull[i] != Some(from) && views[i].abs_diff(was) > h as u32), "{what}");
+                        stops += 1;
+                    }
                     went += 1;
                 }
             }
-            assert!(stayed > 5 && went > 100 && unseen > 5, "premise: {stayed} {went} {unseen}");
+            assert!(stayed > 5 && went > 100 && unseen > 5 && stops < went / 4, "premise: {stayed} {went} {unseen} {stops}");
         }
     }
 
@@ -5164,6 +5415,12 @@ mod tests {
         say(&mut t, 90);
         let content = t.render(&mut cart, w, h, &mut gs, &sheet, &mut su, None);
         assert_eq!(su, content - h as i32, "the oldest row");
+        // The wheel goes on from there, also when that row is gone by the next frame.
+        t.forget_history();
+        say(&mut t, 80);
+        su -= 42;
+        let content = t.render(&mut cart, w, h, &mut gs, &sheet, &mut su, None);
+        assert_eq!(su, content - h as i32 - 42, "a step down from the oldest row");
     }
 
     /// The exact content height by the OLD method (every block laid out).
