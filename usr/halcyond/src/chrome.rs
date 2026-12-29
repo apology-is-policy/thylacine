@@ -1399,9 +1399,7 @@ mod tests {
 
     /// A session's root row stacked by Super+S keeps the console renderer's
     /// backgrounded leaf as its first member. The carve shows the other two,
-    /// so they are 1 and 2 of a stack of 2 -- the count is the final-tile
-    /// rule's input, and a count of 3 let the last shown tile's x close the
-    /// session.
+    /// so they are 1 and 2 of a stack of 2, and no 3.
     #[test]
     fn a_backgrounded_member_is_no_part_of_the_stacks_face() {
         let tree = "epoch 9 focused 4\n1 stacked n=3 active=2 [3,37,1274,735]\n  2 leaf surface=0 [0,0,0,0] backgrounded hidden\n  3 leaf surface=1 [4,38,1272,32] hidden\n  4* leaf surface=2 [4,70,1272,700]\n";

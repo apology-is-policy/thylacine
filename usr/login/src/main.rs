@@ -852,7 +852,7 @@ unsafe fn read_ctl_file(ctl_root: i64, path: &[u8], cap: usize) -> Option<Vec<u8
     Some(out)
 }
 
-// Debug aid: dump the coordinator's /ctl/events tail to the boot log so a DEK
+// Dump the coordinator's /ctl/events tail to the boot log so a DEK
 // failure surfaces the server-side error code (the coordinator logs
 // "provision-dek uid=.. result=err:.." there). World-readable (0444).
 unsafe fn dump_ctl_events(ctl_root: i64) {
@@ -1838,9 +1838,16 @@ pub extern "C" fn rs_main() -> i64 {
     // auto-evict, but explicit eviction zeroes promptly), drop the /ctl attach,
     // close the corvus session (zeroes the keypair) + drop the conn.
     unsafe { unbind_home(home) };
-    let _ = unsafe { evict_dek(ctl, dsid) };
+    let evicted = unsafe { evict_dek(ctl, dsid) };
+    if !evicted {
+        unsafe { dump_ctl_events(ctl) };
+    }
     let _ = unsafe { t_close(ctl) };
-    t_putstr("login: logout: dek evicted\n");
+    t_putstr(if evicted {
+        "login: logout: dek evicted\n"
+    } else {
+        "login: logout: dek NOT evicted: the file server tries again on its own\n"
+    });
     unsafe { session_close(conn, &token) };
     let _ = unsafe { t_close(conn) };
     t_putstr("login: logout: session closed\n");
