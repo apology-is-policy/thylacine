@@ -55,7 +55,7 @@ impl Driver for Rehearsal {
         }
         let mut room = [0; 64];
         let scenario = property("/hw/chosen/thylacine,owner-scenario", &mut room).and_then(|p| Scenario::read(p)).ok_or_else(|| {
-            say(format_args!("QEMU ONLY: /chosen/thylacine,owner-scenario wants good, or high-, refused-, silent-, stuck- or slow-after=N"));
+            say(format_args!("QEMU ONLY: /chosen/thylacine,owner-scenario wants good, or high-, refused-, silent-, stuck-, slow- or late-after=N"));
             Error::BadField
         })?;
         Ok(Rehearsal { clock: Clock::start()?, scenario })

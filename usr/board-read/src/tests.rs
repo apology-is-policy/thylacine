@@ -23,6 +23,10 @@ struct Made {
     dies: Option<u64>,
     lingers: u64,
     with: Option<i32>,
+    /// Whether its two others live, by how often that was asked.
+    others: fn(usize) -> Option<bool>,
+    over: bool,
+    asked: usize,
     serves: bool,
     to_write: i64,
     sizes: [u64; 2],
@@ -59,6 +63,9 @@ fn made() -> Made {
         dies: None,
         lingers: 2 * SECOND,
         with: Some(0),
+        others: |_| Some(false),
+        over: false,
+        asked: 0,
         serves: true,
         to_write: 30,
         sizes: CARD.sectors.map(|n| n * 512),
@@ -113,7 +120,10 @@ impl World for Made {
         self.starts
     }
     fn look(&mut self) -> Seen {
-        assert_eq!(self.log[0], "start");
+        if self.log.is_empty() {
+            self.over = true;
+            return Seen::Lost;
+        }
         self.waits += 1;
         self.lag("look", self.waits);
         let over = match (self.dies, self.closed) {
@@ -121,7 +131,13 @@ impl World for Made {
             (_, Some(at)) => self.now >= at + self.lingers,
             _ => false,
         };
+        self.over = over;
         if over { self.with.map_or(Seen::Lost, Seen::Ended) } else { Seen::Runs }
+    }
+    fn others(&mut self) -> Option<bool> {
+        assert!(self.over, "with the Warden there they may well live");
+        self.asked += 1;
+        (self.others)(self.asked)
     }
     fn hear(&mut self, into: &mut [u8]) -> Heard {
         self.hears += 1;
@@ -179,21 +195,26 @@ impl World for Made {
 
 const RIGHT: &str = "THE CARD READS RIGHT.";
 const VOID: &str = "the comparison is VOID. It says nothing of the card.";
+const ALONE: &str = "neither the card's server nor the slot's owner runs.";
+const STILL: &str = "the Warden still runs.";
 const LAST: &str = "RAM diagnostic only. Nothing was started from the card. No login or retry.";
 
 fn run(mut w: Made) -> (bool, Made) {
     let good = once(Some(CARD), &mut vec![0; 65536], &mut w);
-    let end = w.said[w.said.len() - 2..].to_vec();
-    assert_eq!(end, [if good { RIGHT } else { VOID }, LAST]);
+    let end = w.said[w.said.len() - 3..].to_vec();
+    assert_eq!((&end[0][..], &end[2][..]), (if good { RIGHT } else { VOID }, LAST));
+    if (w.others)(1) == Some(false) {
+        assert_eq!(end[1], if w.over { ALONE } else { STILL });
+    }
     assert_eq!(w.said.iter().filter(|s| s.contains("RIGHT")).count(), good as usize);
     (good, w)
 }
 
-/// The line that says why, in front of the last two.
+/// The line that says why, in front of the last three.
 fn void(w: Made) -> (String, Made) {
     let (good, mut w) = run(w);
     assert!(!good);
-    (w.said.remove(w.said.len() - 3), w)
+    (w.said.remove(w.said.len() - 4), w)
 }
 
 #[test]
@@ -202,7 +223,7 @@ fn a_right_card_is_read_and_said_to_be_right_at_the_very_end() {
     assert!(good);
     assert_eq!(w.log, ["start", "attach", "write 2", "open 2", "write 3", "open 3", "close"]);
     assert!(w.now >= w.closed.unwrap() + w.lingers);
-    assert_eq!(w.said.len(), 7);
+    assert_eq!(w.said.len(), 8);
     let bytes: u64 = w.reads.iter().map(|&(p, at, n)| (n as u64).min((CARD.sectors[p] * 512).saturating_sub(at))).sum();
     assert_eq!(w.said[3], std::format!("{bytes} bytes were compared, at both ends, the middle and places in between, and not the rest of the two partitions."));
     assert!(w.said[2].contains(&std::format!(" {bytes} bytes so far, 0 wrong")) && w.said[4].contains("in the last line that begins with cardfs:"));
@@ -262,6 +283,36 @@ fn only_an_end_with_nought_behind_the_close_makes_it_count() {
         assert_eq!((said.as_str(), w.log.last()), (why, Some(&"close")));
     }
     assert!(run(Made { lingers: 59 * SECOND, ..made() }).0);
+}
+
+/// Whoever has a part in the card and lives on without a Warden is told of, whatever the verdict. That is waited for five seconds
+/// long, and not again.
+#[test]
+fn nobody_outlives_the_warden() {
+    const LIVES: &str = "THE CARD'S SERVER OR THE SLOT'S OWNER STILL RUNS, and no Warden does.";
+    let ends: [(fn(usize) -> Option<bool>, &str, usize); 4] = [
+        (|n| Some(n < 40), ALONE, 40),
+        (|_| Some(true), LIVES, 50),
+        (|_| None, "nobody can say whether the card's server still runs.", 1),
+        (|n| if n < 3 { Some(true) } else { None }, "nobody can say whether the card's server still runs.", 3),
+    ];
+    let mut last = 0;
+    for (others, line, asked) in ends {
+        for dies in [None, Some(100 * SECOND)] {
+            let (good, w) = run(Made { others, dies, slow: dies.map(|_| ("read", 9, 200 * SECOND)), ..made() });
+            assert_eq!((good, &w.said[w.said.len() - 2][..]), (dies.is_none(), line));
+            assert_eq!(w.asked, asked);
+            if good {
+                last += (w.now - w.closed.unwrap() - w.lingers) / (SECOND / 10);
+            }
+        }
+    }
+    assert!((39 + 50 + 2..39 + 50 + 2 + 4).contains(&last), "{last} pauses");
+    // One that ends a while after the verdict is waited for too.
+    let (_, w) = void(Made { sizes: [0; 2], lingers: 3 * SECOND, ..made() });
+    assert_eq!((w.asked, &w.said[w.said.len() - 2][..]), (1, ALONE));
+    let (_, w) = void(Made { sizes: [0; 2], lingers: 6 * SECOND, ..made() });
+    assert_eq!((w.asked, &w.said[w.said.len() - 2][..]), (0, STILL));
 }
 
 /// All its reads are right, and it even ends with 0.
@@ -395,7 +446,8 @@ fn a_clock_that_was_wrong_once_is_never_believed_again() {
 #[test]
 fn what_comes_late_is_no_answer() {
     let (_, w) = run(made());
-    let (last, waits) = (w.reads.len(), w.waits);
+    // The last look is the one behind the verdict.
+    let (last, waits) = (w.reads.len(), w.waits - 1);
     for (name, n, long, calls) in [
         ("start", 0, 60, 1),
         ("hear", 2, 60, 1),
@@ -436,7 +488,7 @@ fn the_makers_line_is_whole_or_nothing() {
     }
     let mut w = made();
     assert!(!once(None, &mut [0; 4096], &mut w));
-    assert_eq!((w.log.len(), &w.said[1..]), (0, &["the image does not say what is on the card.".into(), VOID.into(), LAST.into()][..]));
+    assert_eq!((w.log.len(), &w.said[1..]), (0, &["the image does not say what is on the card.".into(), VOID.into(), ALONE.into(), LAST.into()][..]));
 }
 
 #[test]

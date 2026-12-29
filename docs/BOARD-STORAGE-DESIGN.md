@@ -139,6 +139,7 @@ puts the same version text on both: joey is to compare an identity for each plac
   even in the same slot: it has not been started, and does not answer. Where the controller sees its slot, the card counts as taken out from the moment it says so, even when the same
   moment brings the end of a transfer, and nothing is asked of whatever is there after that. The device tree says whether it sees it (`broken-cd`); a line that means nothing is not listened to. The driver knows both kinds; the
   server takes every slot for one that does not see, until the Warden has a word for the other. On the uConsole the slot hangs on a supply that cannot be switched, so there is no last resort by cutting its power either.
+  Neither disk comes back, so the server does not go on as if they could: whoever asked gets the answer, the console gets why and the last line, and the server ends with an error. From there it is the next point.
 - **The server dies.** Both files are dead and so are both pools. It is not started again behind their backs: the Warden names it in the log, the machine says what
   happened, and a restart is what helps. Stratum never overwrites what it has committed, so what was synced is there afterwards. Starting it again under a
   living system is a later step, and wants the clients' side first.
@@ -232,11 +233,11 @@ observation: the firmware may have moved the switch afterwards. The sentence is 
 It says nothing of buttons, for none of them is known to take the slot's power away.
 
 **The owner.** It holds the page of the mailbox (0xfe00b000, which the second window of the USB controller shares, and no other driver gets) and one page of the memory for devices.
-It asks Astra's four questions in one text, by `usr/lib/vcmail`: one at a time, one second for an answer, and after a question without a good answer the page is the firmware's
+It asks Astra's four questions in one text, by `usr/lib/vcmail`: one at a time, three seconds for an answer (section 12), and after a question without a good answer the page is the firmware's
 and nothing is asked any more. A good answer goes to the Warden as one record of 16 bytes over a pipe that it was born with (`EMC1`, the controller's address, U,
 3300), then the end of the file, then READY. It lives on as long as the server does. It is not started again; when it is gone, the server is stopped.
 It is `/bin/board-owner` (`usr/board-owner`), with one word behind its grant: `ask-only` for the first start of the unit, which says the answers of a minute and
-has nothing to vouch with, or `record=3`. It asks again each second, and at once for a `?` on its stdin, which it answers with `SAME`: so the Warden's last look
+has nothing to vouch with, or `record=3`. It asks again a second behind each answer, and at once for a `?` on its stdin, which it answers with `SAME`: so the Warden's last look
 is an answer that is newer than the look, and not only a process that is still there (with Astra, 1264 to 1270). The end of its stdout takes its word back, before
 any sentence: a console can make who writes to it wait.
 
@@ -256,9 +257,8 @@ is told that there is a card (the server posts `/srv/card` before its own READY,
    When the owner ends, or a later sample leaves the pair, the owner exits and the Warden ends the card's server and itself. The reader looks at the Warden behind each read, so the whole comparison is void, what was on its way too: the end of a
    process takes its rights and not the command that the card has already got. A result counts when the reader has ended and the owner was asked once more after it.
    The reader is `usr/board-read`, and `tools/board-read-card.py` makes its card. The image has a salt and the two sizes, from which any sector's bytes follow, in place of the bytes themselves.
-3. Only then a pool on a card that may be lost, and later the cuts of the power (section 9, step 6). Before that Stratum needs the timer that its design has and nobody built: it
-   commits when a program syncs, under pressure and at an orderly end, so what nobody synced is lost in a cut however old it is. Seen on the emulated Pi: of a
-   file whose writing had ended about 115 s before the machine was killed, 14.4 of 20 MB were there.
+3. Only then a pool on a card that may be lost, and later the cuts of the power (section 9, step 6). What the owner's end means there is section 12. The save by the clock that this step
+   waited for is there (vote 45, main 7321b7d21): what was written more than about six seconds before a cut is on the card.
 
 **A card that cannot be at 1.8 V** would take one unknown out of step 2: an SDHC card of the older kind (SD 2.0, 4 to 32 GB, without the UHS mark), for 1.8 V came
 with SD 3.0. Its own register says it (SD_SPEC 2, SD_SPEC3 clear). The slot's voltage, its settling and the clock have to be shown for it all the same. The unit's own
@@ -268,5 +268,51 @@ card is no such card: it ran at 1.8 V there.
 questions about the selector without an answer (QEMU 10.0), so there the owner has to refuse: that is its test in a guest. A good answer comes from a
 made-up firmware, on the host and in a guest (`usr/board-owner/examples/qemu-owner`). None has been seen on the unit yet.
 
-**Open.** The reason for the clock's bounds (above). What a pool that is written does when the owner ends: step 3 needs its own answer, for a write that is cut
-there is not void as a comparison is.
+**Open.** The reason for the clock's bounds (above).
+
+## 12. The owner ends while the pool is written (voted 2026-12-29, dec-2026-12-29-stop-at-once-when-nobody-vouches; with Astra, #bare-metal 1333, 1334, 1338)
+
+A comparison that loses its owner is void and is done again. With a pool there are people's files behind the card's server: what the last commit does not cover is gone when it is stopped, and so is
+everything that is open.
+
+| What is seen | What is known about the slot |
+|---|---|
+| The firmware answers with another answer: the selector stands elsewhere, or the clock is outside of the bounds | It is wrong, now |
+| No answer in time, or none that can be read. The owner dies, or does not answer the Warden. The Warden dies | Nothing. The last good answer was seconds ago |
+
+The two cannot be told apart for certain: the owner can die before it writes that something is wrong, and the Warden before it hands it on. What is left is silence in both cases.
+
+**The rule: at once, in every case.** When the owner's word is gone, for whatever reason, the card's server is stopped. Both disks are gone, the machine says so and wants a restart (vote 42).
+Nothing is written to a slot that nobody vouches for, and nobody has to work out who may write for how long.
+
+**What it costs.** Less than a power cut: the card keeps its power and finishes what it has taken, and Stratum overwrites nothing that it has committed. What was written more than about six seconds before is
+there. What programs still hold is lost, an unsaved text among it.
+
+**The Warden's own death.** Its children live on without it, and the server would write to a slot that nobody watches. So the server is born with a pipe as its stdin whose other end the Warden alone holds, and that nobody
+ever writes to. Whatever ends the Warden closes it, and a thread of the server's that does nothing else then ends the server, without a sentence: the console can make who writes to it wait. The pipe is asked for before the first
+register is touched, and without one there is no start; `/dev/null` is none. The owner has had the same rule from the beginning. A Warden that lives and hangs is not covered: nobody asks the owner then.
+
+**Before the first pool on the unit** (1, 2 and the pipe: the owner's and the server's halves are built, the Warden's come with them or none lands; 4 is built; 3 is not):
+
+1. *Silence is made rare.* The owner gives the firmware three seconds for an answer in place of one. Linux had one second as well, and a patch of May 2025 raises it to three, because the firmware took longer over a
+   question about the display. The Warden waits eight for its `SAME`, since a question may be under way when it asks. The owner leaves a second between an answer and its next question, so a firmware that is busy is not pressed, and the look that
+   only asks ends by the clock, a minute after its first answer, for the Warden ends it after 75 s.
+2. *Silence is measured.* The owner of a written pool names on the console each answer that took longer than any before, from a tenth of a second on. The image that only asks says the longest of its sixty already.
+3. *The sentence is seen.* What the Warden says of a lost card goes to the log, and with a session on the screen the log goes to the serial line alone (DISPLAY-MODES 3.5). So this one sentence gets a way
+   of its own to the person: fixed words, sent once, after the server is stopped, and never waited for. No exception for the Warden's log as a whole, and none of the shutdown keeper's rights. The death of the
+   Warden itself is a case of its own, since it cannot report that.
+4. *The slot's health is told at a shutdown.* The last line of the card's server never came there, because its client does not go before the power does (seen 2026-12-29): the system's disk stays open to the end. The pool does not. Its
+   stratumd is the only one that writes, and ends at a shutdown, so the server says the same line when the pool's file is closed: `the pool's file is closed: no request had to be repeated, …`, or `NOT CLEAN` with what was counted. The line has
+   a place of its own, however much was told before, and whoever carries the shutdown through leaves it a twentieth of a second before the power goes. Nobody waits for it: one that is missing says nothing, as ever.
+
+**How it is seen.** In a guest, with the made-up owner over a card that may be written: `high-after`, `silent-after`, `stuck-after` and a Warden that is killed, each while a program writes. The server is gone within its
+bound (the image that only reads says so of the server and of the owner, by looking at the processes), the machine says so, and the next start has every line that was written more than ten seconds before, on a pool that mounts and checks clean. The sentence is looked for with a session on the screen, and with the
+secure attention screen open. On the unit the same, with the card that may be lost.
+
+**What was refused**
+
+| Way | Why not |
+|---|---|
+| Save first, then stop, when the owner is only silent | It would keep the open work, and writes on the strength of an answer that gets older. To be sound it needs a bound that the card's server keeps by itself before each command, counted from the last good answer; a shutdown with an end; an answer for a keeper that is dead too. A mechanism with a model of its own. It takes nothing back, so it can come when point 2 shows that silence happens |
+| Say so and go on until somebody switches off | Nothing is lost at that moment, but the card is written for hours with nobody who knows its clock, against vote 44 |
+| Start the owner again | It would ask over a page that the firmware may still write to |

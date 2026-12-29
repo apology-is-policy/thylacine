@@ -124,7 +124,7 @@ session. `power-key` sees the state change and does the rest, as it does after a
    close (section 4).
 4. It reads the daemon's pid from the file server's `halt` file and writes `halt` to it (section 6). The
    answer comes when everything written so far is on the disk. It then waits for that process to end,
-   for 20 seconds at most. A machine that never had a file server has nothing left
+   for 20 seconds at most, and a twentieth of a second longer: on a card its server says then how the slot did (BOARD-STORAGE-DESIGN.md 12), and nobody else waits for that line. A machine that never had a file server has nothing left
    that could be saved: it says so and goes on. That is one where neither `/srv/stratum-ctl` nor
    `/srv/stratum-fs` is there. The kernel takes both names away when the process ends, and nothing takes
    them before. The driver looks for them when it starts and at each press, before it ends the sessions. If

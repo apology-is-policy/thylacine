@@ -2,7 +2,7 @@
 // one list: its order is what the tests are about.
 
 use crate::*;
-use std::{collections::VecDeque, format, string::String, vec, vec::Vec};
+use std::{cell::Cell, collections::VecDeque, format, rc::Rc, string::String, vec, vec::Vec};
 
 const PAGE: u32 = 0xc3f0_0000;
 const EMPTY: u32 = 1 << 30;
@@ -305,6 +305,97 @@ fn the_longest_answer_is_told() {
         let said = *w.said().last().unwrap();
         let told: u64 = said.split("the firmware took ").nth(1).unwrap().strip_suffix(" us at the longest").unwrap().parse().unwrap();
         assert!((us..us + 20).contains(&told), "answer {at}: {said}");
+    }
+}
+
+/// Who vouches names an answer that took longer than a tenth of a second and than any before it, behind the word to the Warden.
+#[test]
+fn a_slower_answer_than_any_before_is_told() {
+    let firmware = Firmware { slow: [150_000, 90_000, 110_000, 149_000, 2_000_000, 1_900_000].map(|us| us * 1_000).to_vec(), ..made(vec![Some(good(100_000_000))]) };
+    let mut w = Warden { asks: [1, 2, 3, 4, 5, 6, 7].map(|s| s * SECOND / 2).into(), gone: Some(9 * SECOND), ..Warden::default() };
+    assert!(own(Task::Record, &mut Channel::new(firmware, PAGE, 1024).unwrap(), &mut w));
+    let told = |ms| format!(":the firmware took {ms} ms for an answer, longer than for any before");
+    assert_eq!(w.done[4..], ["record", "READY", &told(150), "SAME", "SAME", "SAME", "SAME", &told(2000), "SAME", "SAME", "SAME"]);
+    // A tenth is not slow.
+    let firmware = Firmware { slow: vec![99_000_000; 9], ..made(vec![Some(good(100_000_000))]) };
+    let mut w = Warden { gone: Some(5 * SECOND), ..Warden::default() };
+    assert!(own(Task::Record, &mut Channel::new(firmware, PAGE, 1024).unwrap(), &mut w));
+    assert_eq!(w.said().len(), 4);
+}
+
+/// One clock for both sides.
+struct Tied<T>(Rc<Cell<u64>>, T);
+
+impl Mail for Tied<Firmware> {
+    fn get(&mut self, at: u32) -> u32 {
+        self.1.now = self.0.get();
+        self.1.get(at)
+    }
+    fn set(&mut self, at: u32, value: u32) {
+        self.1.now = self.0.get();
+        self.1.set(at, value)
+    }
+    fn load(&mut self, word: usize) -> u32 {
+        self.1.load(word)
+    }
+    fn store(&mut self, word: usize, value: u32) {
+        self.1.store(word, value)
+    }
+    fn handed_over(&mut self) {}
+    fn taken_back(&mut self) {}
+    fn now(&mut self) -> u64 {
+        self.0.get()
+    }
+    fn pause(&mut self, ns: u64) {
+        self.0.set(self.0.get() + ns)
+    }
+}
+
+/// The Warden's side: when each wait began and how long it was to be, and what was said last. It is gone behind the fourth, if anybody looks.
+impl World for Tied<(Vec<(u64, u64)>, String)> {
+    fn now(&mut self) -> u64 {
+        self.0.get()
+    }
+    fn wait(&mut self, until: u64) -> Event {
+        self.1.0.push((self.0.get(), until - self.0.get()));
+        self.0.set(until);
+        if self.1.0.len() == 4 { Event::Gone } else { Event::Time }
+    }
+    fn record(&mut self, _: &[u8; 16]) -> bool {
+        true
+    }
+    fn ready(&mut self) -> bool {
+        true
+    }
+    fn same(&mut self) -> bool {
+        true
+    }
+    fn take_back(&mut self) {}
+    fn say(&mut self, what: fmt::Arguments) {
+        self.1.1 = format!("{what}");
+    }
+}
+
+/// The next question comes a second behind the answer, however long that one took.
+#[test]
+fn a_slow_firmware_is_not_pressed() {
+    let clock = Rc::new(Cell::new(0));
+    let firmware = Firmware { slow: vec![2 * SECOND; 9], ..made(vec![Some(good(100_000_000))]) };
+    let mut w = Tied(clock.clone(), (vec![], String::new()));
+    assert!(own(Task::Record, &mut Channel::new(Tied(clock, firmware), PAGE, 1024).unwrap(), &mut w));
+    assert!(w.1.0.iter().enumerate().all(|(n, (at, long))| at / SECOND == 2 + 3 * n as u64 && *long == SECOND), "{:?}", w.1);
+}
+
+/// Who only looks comes to its last line within 70 s of its start, however slow the firmware is, and says how long that was.
+#[test]
+fn a_look_ends_by_the_clock() {
+    for (ms, answers, seconds, whole) in [(0, 60, 59, 60), (400, 44, 60, 61), (2_990, 17, 63, 67)] {
+        let clock = Rc::new(Cell::new(0));
+        let firmware = Firmware { slow: vec![ms * SECOND / 1000; 99], ..made(vec![Some(good(100_000_000))]) };
+        let mut w = Tied(clock.clone(), (vec![], String::new()));
+        assert!(own(Task::AskOnly, &mut Channel::new(Tied(clock.clone(), firmware), PAGE, 1024).unwrap(), &mut w));
+        assert!(w.1.1.starts_with(&format!("{answers} answers in {seconds} s; ")), "{ms} ms: {}", w.1.1);
+        assert!(clock.get() < whole * SECOND, "{ms} ms: it took {} ns", clock.get());
     }
 }
 
