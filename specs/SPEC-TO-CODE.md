@@ -1515,14 +1515,15 @@ scope (its SCOPE block), audited at PTY-1g against real code.
 | `StopDebug` (the debugger stop entry, I-39) | `kernel/proc.c::proc_debug_stop_deliver` (set `debug_stop_req` RELEASE + the shared `proc_stop_wake_cascade_locked`) | the debug owner is INDEPENDENT (`∪ {"debug"}`). The `~gflag` guard: `proc_debug_stop_deliver` refuses a dying Proc the same way and returns false (`proc.dying_takes_no_stop`). |
 | `ResumeJob` (SIGCONT — clears ONLY "job") | `kernel/proc.c::proc_job_resume_one_locked` (clear `job_stop_req` RELEASE-before-walk + `cont_report_pending` + the `debug_rendez` wake walk), driven by `proc_job_cont_pgrp` (`SYS_TTY_CONT` / the F8 teardown fan / the orphan-rule cont) | `StopCompatI39`: a job resume NEVER clears the debug owner. `BUGGY_DOUBLE_STOP` = a job resume clears ALL owners (a tty:cont running a debugger-stopped thread). |
 | `ResumeDebug` (the debug stop's OWN resume — clears ONLY "debug") | `kernel/proc.c::proc_debug_resume` (clear `debug_stop_req` only; `job_stop_req` untouched) | `StopCompatI39` twin: a debug resume never clears the job owner. |
-| the park PREDICATE (`stopOwners = {} ⇒ proceed`) | `kernel/proc.c::proc_stop_requested` (the `debug\|job` disjunction) read at `el0_return_stop_check` / `stop_park_wake_cond` / the `sleep`/`tsleep` detours / `client_stop_pending` — a woken thread re-parks while EITHER owner holds | both owners must clear to run (the per-owner clear realized). |
+| the park PREDICATE (`stopOwners = {} ⇒ proceed`) | `kernel/proc.c::proc_stop_requested` (the `debug\|job` disjunction) read at `el0_return_stop_check` / `stop_park_wake_cond`, and by way of `thread_stop_requested` (which a thread with `stop_held` is not asked by: `debug_stop.tla`'s `flush`) at the `sleep`/`tsleep` detours / `client_stop_pending` / between two steps of `spoor_rw_user` — a woken thread re-parks while EITHER owner holds | both owners must clear to run (the per-owner clear realized). |
 | `SetGflag` / `GroupDie` (death wins over the stop) | `kernel/proc.c::proc_group_terminate` (`group_exit_msg`) + every stop path's death check (the `el0_stop_park` loop top, and its re-check after the wake condition, which `debug_stop.tla` models as `NoEretIntoDeath`; the `sleep`/`tsleep` `thread_die_pending` bail; the recv-loop dying check) | `DeathWinsOverJobStop` (`gflag ~> grpDead`): a group-terminate reaps even a job-stopped group. `BUGGY_DEATH_BLOCKED` = `GroupDie` gated on `~stopped`. |
 
 Pre-commit gate (`specs/check-pty.sh =pty_stop` and its siblings, or the whole
 script): `pty_stop.cfg` + `pty_stop_liveness.cfg` clean GREEN + both
 buggy cfgs confirmed, on any change to the stop-ownership protocol (the
 `job_stop_req`/`debug_stop_req` flags, `proc_job_stop_one_locked` /
-`proc_job_resume_one_locked` / `proc_debug_resume`, `proc_stop_requested`, or
+`proc_job_resume_one_locked` / `proc_debug_resume`, `proc_stop_requested`,
+`thread_stop_requested` and whoever sets `Thread.stop_held`, or
 the park-predicate fan-out sites). The elected-9P-reader release under a job
 stop rides `debug_stop.tla` + the 8c-3 machinery (re-verified GREEN — the
 reader-role + the job owner are below its abstraction).
@@ -3387,7 +3388,7 @@ docs/DEBUG-FS-DESIGN.md section 6) -- the 6th instance of re-enabling point (a).
 Written + TLC-green BEFORE the 8a-1 impl. Models the stop/continue/step state
 machine and its composition with the death path (#811/#68) -- an SMP wait/wake
 race on the most bug-prone lineage in the tree, the class the runtime tests are
-blind to (the death_wake / loom / asid / allowance precedent). Three clean cfgs
+blind to (the death_wake / loom / asid / allowance precedent). Five clean cfgs
 TLC-green -- `debug_stop.cfg` (Safety = NoLostStop + NoEL0AfterStopped +
 ExactlyOnceResume + StopImpliesOwned + NoEL0WhileHeld + SpawnReturnsAfterBirth
 + NoEL0BornStopped [the birth two vacuous without HELD, the last without a
@@ -3397,8 +3398,11 @@ EventuallyStopSettles + NoEretIntoDeath + ParkEndsOnlyInDeath) and
 `debug_stop_held.cfg` (the birth hold, DEBUG-FS-DESIGN 5f: the same plus
 EventuallyHoldResolved + BirthWaitReleases + HoldMonotone) and
 `debug_stop_spawn.cfg` (a Thread spawned mid-run, inside a stop or out of one:
-thread-model C7, F-7) -- and 18 buggy cfgs, each a counterexample on its named
-property. `specs/check-debug-stop.sh` runs all 21 and checks each verdict.
+thread-model C7, F-7) and `debug_stop_flush.cfg` + `debug_stop_flush_silent.cfg`
+(a Thread that sends held bytes, whose wait for the server puts a stop off:
+DEBUG-FS-DESIGN 5c.8; with a server that answers, and with one that never does)
+-- and 20 buggy cfgs, each a counterexample on its named
+property. `specs/check-debug-stop.sh` runs all 25 and checks each verdict.
 
 **The stop machinery LANDED at 8a-1b-beta** -- the code sites below are as-built
 (the mapping was a reservation at 8a-1a). The impl faithfully realizes the model:
@@ -3413,6 +3417,8 @@ they read a stopped frame, off the race surface).
 | `debug_stop.cfg` | all knobs FALSE (2 Threads) | `Safety` + `EventuallyAllDead` + `EventuallyResumed` + `EventuallyLaunchedDies` + `EventuallyStopSettles` + `NoEretIntoDeath` + `ParkEndsOnlyInDeath` | clean | 12830 |
 | `debug_stop_held.cfg` | `HELD` (1 Thread) | the above + `EventuallyHoldResolved` + `BirthWaitReleases` + `HoldMonotone` | clean | 17330 |
 | `debug_stop_spawn.cfg` | `Spawned = {t2}` (2 Threads, t2 nascent) | as `debug_stop.cfg` | clean | 24485 |
+| `debug_stop_flush.cfg` | `Flushers = {t1}` (2 Threads) | as `debug_stop.cfg` | clean | 15790 |
+| `debug_stop_flush_silent.cfg` | `Flushers = {t1}` + `BUGGY_SERVER_SILENT` | the same without `EventuallyStopSettles` | clean | 14310 |
 | `debug_stop_buggy_park_before_die.cfg` | `BUGGY_STOP_BEFORE_DIE` | `EventuallyAllDead` | violation | 1480 |
 | `debug_stop_buggy_lost_stop.cfg` | `BUGGY_OBSERVE_BEFORE_REGISTER` | `NoLostStop` | violation | 128 |
 | `debug_stop_buggy_double_wake.cfg` | `BUGGY_DOUBLE_WAKE` | `ExactlyOnceResume` | violation | 720 |
@@ -3431,6 +3437,8 @@ they read a stopped frame, off the race surface).
 | `debug_stop_buggy_latch_ends_stop.cfg` | `HELD` + `BUGGY_LATCH_ENDS_STOP` | `ParkEndsOnlyInDeath` | violation | 1817 |
 | `debug_stop_buggy_spawner_latch_returns.cfg` | `HELD` + `BUGGY_SPAWNER_LATCH_RETURNS` | `SpawnReturnsAfterBirth` | violation | 133 |
 | `debug_stop_buggy_spawn_at_el0.cfg` | `Spawned = {t2}` + `BUGGY_SPAWN_AT_EL0` | `NoEL0BornStopped` | violation | 244 |
+| `debug_stop_buggy_call_steps_past_stop.cfg` | `Flushers = {t1}` + `BUGGY_CALL_STEPS_PAST_STOP` | `EventuallyStopSettles` | violation | 15790 |
+| `debug_stop_buggy_server_silent.cfg` | `Flushers = {t1}` + `BUGGY_SERVER_SILENT` | `EventuallyStopSettles` | violation | 14310 |
 
 Distinct counts are TLC with `-workers 1` (re-measured 2026-09-30 by
 `specs/check-debug-stop.sh`). A multi-worker run stops a safety violation at a
@@ -3461,9 +3469,11 @@ spawner a latch of its own (`slatch`).
 | `ReleaseSlot` (detach / ctl-fd close / debugger death -> resume, OR terminate a launched target) | `kernel/devproc.c`: the `detach` verb branch (`devproc_debug_walk_cb`, which CLEARS `debug_exitkill` -> resume) + the ctl-fd close hook (`devproc_close` -> `devproc_debug_release_cb`, incl. #68/#926 close-at-exit) clear `debug_owner`; the close hook branches on `debug_exitkill`: an `exitkill`-marked ALIVE target is `proc_group_terminate`d (5d, the EXITKILL refinement -- the #811 cascade wakes the debug-parked threads to die at the die-check), else `proc_debug_resume` (clear the stop + wake all parked) | `EventuallyResumed` (NoStrand) for an attached target + `EventuallyLaunchedDies` for a launched one: the handle-lifetime-tied slot resumes-OR-terminates the target on release. `BUGGY_STRAND_ON_CLOSE` = the release neither clears the stop nor wakes; `BUGGY_EXITKILL_IGNORED` = a launched target is resumed (orphaned) instead of terminated. |
 | `SetGflag` / the death legs | `kernel/proc.c::proc_group_terminate` (the set-once `group_exit_msg`) + `el0_return_die_check` | death completes even against a live debugger holding a stop (the death cascade wakes debugger-parked Threads via `rendez_blocked_on`). |
 | `Spawn(t)` (a running Thread spawns `t`, refused once the group is dying; `t` is born at the tail, its first entry, and the ghost `born` records it when a stop stands) | the spawn arms (`kernel/syscall.c::sys_thread_spawn_handler`, the clone arm, `rfork`) refuse a dying Proc (`group_exit_msg`) before `proc_thread_admit` decides exactly; the new Thread's frame is built at its kstack top (`kernel/thread.c::thread_alloc_user` / `thread_alloc_forked` via `thread_first_frame` + `kernel/proc.c::el0_birth_frame_init`), and its first switch-in lands in `arch/arm64/vectors.S::thread_user_trampoline`, which takes `.Lel0_return`. An exec thunk's `userland_enter` builds the same frame and takes the same tail | `NoEL0BornStopped`: a Thread born while a stop stands runs no EL0 instruction before the stop clears. `BUGGY_SPAWN_AT_EL0` = the pre-C7 first entry, which erets straight from registers and meets the stop only at its first trap (`spawn_at_el0`). Runtime: `first_entry.spawn_into_stop_parks` (a thread spawned into a job-stopped Proc parks on a fresh frame at its entry; the control, with no stop, faults at the unmapped entry) and `first_entry.exec_into_stop_parks` (`/hello` exec'd with a stop pending parks at its entry; with none it exits 0). |
+| `EnterFlush` / `FlushAnswered` / `FlushDies` (a wait for the server that puts a stop off, and its two ends) | `kernel/dev9p.c::wb_flush_try_locked` sets `Thread.stop_held` around `wb_write_run`; `kernel/proc.c::thread_stop_requested` answers no for such a thread at the `sleep` / `tsleep` detours and in `client_stop_pending`. The stop's wake finds it and it sleeps on: no step here. A death ends the sleep (`thread_die_pending`). Fairness of `FlushAnswered` is the assumption that the server answers | `EventuallyStopSettles` with that answer; `EventuallyAllDead` without it (`debug_stop_flush_silent`). Runtime: `rendez.a_held_stop_parks_no_sleep`, `p9_closer.a_stop_waits_for_the_flush` |
+| `NextStep` (between two flushes of one call) | `kernel/syscall.c::spoor_rw_user`: behind each step `thread_stop_requested` -> `proc_stop_sleeper_park`, then the death check. The park is the tail's here, as for a sleeper | `BUGGY_CALL_STEPS_PAST_STOP` = the loop as it was before audit round 56C. Runtime: `sys_prw.a_long_call_parks_for_a_stop` |
 
-Pre-commit gate: `debug_stop.cfg` + `debug_stop_held.cfg` + `debug_stop_spawn.cfg`
-clean GREEN + all 18 buggy cfgs confirmed (`specs/check-debug-stop.sh`), on any change to the
+Pre-commit gate: `debug_stop.cfg` + `debug_stop_held.cfg` + `debug_stop_spawn.cfg` + `debug_stop_flush.cfg` + `debug_stop_flush_silent.cfg`
+clean GREEN + all 20 buggy cfgs confirmed (`specs/check-debug-stop.sh`), on any change to the
 EL0-return tail stop leg (`el0_return_stop_check`), the shared park loop
 (`el0_stop_park`, its register-then-observe `sleep_death_only` on
 `debug_rendez` and its death re-check), the death-only sleep itself
@@ -3476,7 +3486,7 @@ first entries (`thread_user_trampoline`, `userland_enter`, `thread_first_frame`,
 hold's writers (`proc_birth_hold_*_locked`), the STOP / START / detach handling
 of the hold, the birth wait (`spawn_await_birth`, `await_child_release`), or
 the orphan rule, or to the park predicate (`proc_stop_requested` and its death
-gate, the tail's `proc_stop_owned`) and the walks that pass a stop park by
+gate, `thread_stop_requested` and whoever sets `Thread.stop_held`, the park between two steps of `spoor_rw_user`, the tail's `proc_stop_owned`) and the walks that pass a stop park by
 (`proc_interrupt_terminate_wake`, `proc_caught_note_wake`,
 `proc_stop_wake_sleepers_locked`). Both parks' answer to a latched interrupt is
 modelled (2026-09-30, DEBUG-FS-DESIGN 5g): the wake is absorbed, and the note
@@ -5037,3 +5047,21 @@ cancellation point, another cancels it, and other notes come at any time.
 
 Gate: `specs/check-note-break.sh`. Clean counts (distinct / generated): `note_break` 261 / 488,
 `note_break_data` 499 / 983. The library's half is patch 0088; `tools/test-pouch-cancel.py` runs it against a kernel of the test's own.
+
+## wb_ager.tla -- a held run has an age (operator vote 45, 2026-12-28)
+
+LARDER-DESIGN 12.7, I-9. The kernel holds what a program appends to a file, and one thread has it
+flushed a second after its first byte. That thread sleeps without an end while nothing is held.
+
+| action | binds to |
+|---|---|
+| `Begin`, `Second` | `wb_write_prepare`: the first bytes and `wb_since` under `wb_lock`; `wb_ager_arm` behind the unlock |
+| `FlushStart`, `FlushLands`, `FlushGivenUp` | any other flush of the run (`wb_flush_try_locked`: `wb_flushers` up; down with the run retired or lost; down with it kept, for a caught note or a death) |
+| `Clear`, `Look`, `Looked`, `Wake` | `dev9p_wb_ager_main`: the flag down, `wb_sweep` over the holders' registry, `tsleep` to the time it found or `sleep` until armed |
+| `LookAir` | `wb_sweep`: `wb_flushers` is not 0, so no job, and a look again a second later |
+| `LookQueue`, `LookRefused` | `wb_sweep`: `wb_aging` up and `lock_flush_give`; its refusal takes the mark down and looks again a second later |
+| `JobStart`, `JobTakesOver` | `dev9p_lock_flush_job_run`: the flush and `wb_aging` down, in one hold of `wb_lock` at its end. A closer's flush ends its run, landed or lost |
+| `JobWaits`, `JobOver` | the same job behind another's flight (`wb_flight_wait_locked`); `met` is `wb_run` as it was when the job came |
+| `JobArms` | its `wb_ager_arm`, behind the unlock, for a run begun meanwhile |
+
+Gate: `specs/check-wb-ager.sh`. Clean count: 164,759 distinct. The six buggy cfgs each fire `NoneForgotten`.

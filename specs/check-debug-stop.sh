@@ -28,7 +28,9 @@ STAMP="$TMP/stamp"; : > "$STAMP"
 # clean: cfg, expected distinct states ("-" = do not pin)
 CLEAN="debug_stop:12830
 debug_stop_held:17330
-debug_stop_spawn:24485"
+debug_stop_spawn:24485
+debug_stop_flush:15790
+debug_stop_flush_silent:14310"
 
 # buggy: cfg, invariant that must be the one reported
 BUGGY="debug_stop_buggy_lost_stop:NoLostStop
@@ -53,7 +55,9 @@ debug_stop_buggy_strand_on_debugger_death:EventuallyResumed:1338
 debug_stop_buggy_exitkill_ignored:EventuallyLaunchedDies:1516
 debug_stop_buggy_stop_skips_sleeper:EventuallyStopSettles:12830
 debug_stop_buggy_orphan_hold_strands:EventuallyHoldResolved:17872
-debug_stop_buggy_birth_wait_unwoken:BirthWaitReleases:19678"
+debug_stop_buggy_birth_wait_unwoken:BirthWaitReleases:19678
+debug_stop_buggy_call_steps_past_stop:EventuallyStopSettles:15790
+debug_stop_buggy_server_silent:EventuallyStopSettles:14310"
 
 # Every temporal run is `-lncheck final`: liveness is judged once the whole
 # space is explored. Without it TLC checks liveness at TIME-triggered points

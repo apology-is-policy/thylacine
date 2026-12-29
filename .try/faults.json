@@ -1,0 +1,196 @@
+{
+"ad_call_deaf_to_a_stop": [
+"kernel/syscall.c",
+[
+[
+"        if (done < total && thread_stop_requested(t)) (void)proc_stop_sleeper_park(t);\n",
+""
+]
+],
+"sys_prw.a_long_call_parks_for_a_stop"
+],
+"ad_timed_sleep_forgets_the_hold": [
+"kernel/sched.c",
+[
+[
+"        // no-recursion reasoning as sleep()'s detour.\n        if (r != &t->debug_rendez && thread_stop_requested(t)) {\n",
+"        // no-recursion reasoning as sleep()'s detour.\n        if (r != &t->debug_rendez && t->proc && proc_stop_requested(t->proc)) {\n"
+]
+],
+"rendez.a_held_stop_parks_no_sleep"
+],
+"ad_look_owes_all": [
+"kernel/dev9p.c",
+[
+[
+"rc = changing ? wb_flush_all_locked(h, path) : wb_flush_locked(h, path);",
+"rc = wb_flush_all_locked(h, path);"
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met"
+],
+"ad_leg_change_owes_one": [
+"kernel/dev9p.c",
+[
+[
+"rc = changing ? wb_flush_all_locked(h, path) : wb_flush_locked(h, path);",
+"rc = wb_flush_locked(h, path);"
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met"
+],
+"ad_ring_owes_one": [
+"kernel/dev9p.c",
+[
+[
+"        if (!rc && (p->wb_len || p->wb_flushers)) rc = wb_flush_all_locked(",
+"        if (!rc && (p->wb_len || p->wb_flushers)) rc = wb_flush_locked("
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met"
+],
+"ad_close_owes_one": [
+"kernel/dev9p.c",
+[
+[
+"            rc = wb_flush_all_locked(p, c->qid.path);   // or the latched failure",
+"            rc = wb_flush_locked(p, c->qid.path);   // or the latched failure"
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met"
+],
+"ad_truncate_owes_one": [
+"kernel/dev9p.c",
+[
+[
+"        if (p->wb_len || p->wb_flushers) fe = wb_flush_all_locked(",
+"        if (p->wb_len || p->wb_flushers) fe = wb_flush_locked("
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met"
+],
+"ad_unlock_owes_all": [
+"kernel/dev9p.c",
+[
+[
+"        if (p->wb_len || p->wb_flushers)\n            rc = wb_flush_locked(p, c->qid.path);\n        wb_unlock(p);\n        if (close_may_wait()) return rc;",
+"        if (p->wb_len || p->wb_flushers)\n            rc = wb_flush_all_locked(p, c->qid.path);\n        wb_unlock(p);\n        if (close_may_wait()) return rc;"
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met"
+],
+"ad_sweep_clunks_late": [
+"kernel/dev9p.c",
+[
+[
+"                if (lock_flush_give(h, due[k], /*release_locks=*/false,\n",
+"                spoor_ref(due[k]);\n                if (lock_flush_give(h, due[k], /*release_locks=*/false,\n"
+],
+[
+"                    wb_test_window(DEV9P_WINDOW_GIVEN);\n                    continue;\n",
+"                    wb_test_window(DEV9P_WINDOW_GIVEN);\n                    spoor_clunk(due[k]);\n                    continue;\n"
+]
+],
+"p9_closer.the_sweep_keeps_no_open"
+],
+"ab_stop_parks_the_flusher": [
+"kernel/dev9p.c",
+[
+[
+"    t->stop_held = true;\n",
+""
+]
+],
+"p9_closer.a_stop_waits_for_the_flush"
+],
+"ab_stop_held_for_ever": [
+"kernel/dev9p.c",
+[
+[
+"    t->stop_held = held;\n",
+"    t->stop_held = held || err == 0;\n"
+]
+],
+"p9_closer.a_stop_waits_for_the_flush"
+],
+"ab_hold_is_not_asked": [
+"kernel/proc.c",
+[
+[
+"    return t->proc && !t->stop_held && proc_stop",
+"    return t->proc && proc_stop"
+]
+],
+"rendez.a_held_stop_parks_no_sleep, p9_closer.a_stop_waits_for_the_flush"
+],
+"ab_client_forgets_the_hold": [
+"kernel/9p_client.c",
+[
+[
+"    return t && thread_stop_requested(t);\n",
+"    return t && t->proc && proc_stop_requested(t->proc);\n"
+]
+],
+"p9_closer.a_stop_waits_for_the_flush"
+],
+"ab_end_wakes_nobody": [
+"kernel/dev9p.c",
+[
+[
+"    if (ended) poll_waiter_list_wake",
+"    if (ended && p->wb_run == 0) poll_waiter_list_wake"
+]
+],
+"dev9p.wb_flush_wait_sleeps"
+],
+"ab_wait_owes_all": [
+"kernel/dev9p.c",
+[
+[
+"    return wb_flush_run_locked(p, qid_path, p->wb_run);\n",
+"    return wb_flush_run_locked(p, qid_path, WB_ANY_RUN);\n"
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met, p9_closer.a_flush_job_owes_one_run"
+],
+"ab_change_owes_one": [
+"kernel/dev9p.c",
+[
+[
+"    int fe = p->wb_len ? wb_flush_all_locked(p",
+"    int fe = p->wb_len ? wb_flush_locked(p"
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met"
+],
+"ab_runs_not_numbered": [
+"kernel/dev9p.c",
+[
+[
+"            p->wb_since = timer_now_ns();\n            p->wb_run++;\n        }\n        co_copy",
+"            p->wb_since = timer_now_ns();\n        }\n        co_copy"
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met"
+],
+"ab_sweep_keeps_a_hold": [
+"kernel/dev9p.c",
+[
+[
+"                if (lock_flush_give(h, due[k]",
+"                spoor_ref(due[k]);\n                if (lock_flush_give(h, due[k]"
+]
+],
+"p9_closer.an_old_run_lands"
+],
+"ab_job_beside_a_flight": [
+"kernel/dev9p.c",
+[
+[
+"                if (h->wb_flushers != 0) at = now",
+"                if (h->wb_flushers > 1) at = now"
+]
+],
+"p9_closer.an_old_run_in_the_air_is_not_queued"
+]
+}

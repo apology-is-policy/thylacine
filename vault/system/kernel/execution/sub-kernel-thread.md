@@ -9,7 +9,7 @@ guarded-by: [inv-i21, inv-i31, inv-i32, inv-i44, inv-i48]
 validated-by: [gate-smp, spec-thread-reap]
 locks: [lock-proc-threads, lock-proc-table]
 created: 2026-08-01
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -298,7 +298,10 @@ terminal ([[sub-kernel-jobctl]]): the resume sets it under `threads_lock` before
 asks; since 2026-12-25
 `stop_gives_up` (a `u8` of three values, the last byte of that hole): a stop ends the
 handshake its thread is in instead of parking it there, for the one who opens a service's
-name for everybody that waits ([[sub-kernel-ninep-attach]]); and since
+name for everybody that waits ([[sub-kernel-ninep-attach]]); since 2026-12-28
+`stop_held` (a `bool`, the last byte beside `note_holds_copies`): a stop waits for what the thread does while
+it stands, so none of its sleeps parks or unwinds for one ([[sub-kernel-rendez]]); only a flush of held
+writes sets it, with save and restore ([[sub-kernel-ninep-dev9p]]); and since
 2026-09-30 `note_claim` (a u16 since 2026-11-02, beside `last_cpu`, when `usr2` took a
 bit no byte holds, as `note_target` and `note_direct` did in place), the caught-note
 families this thread has claimed, which

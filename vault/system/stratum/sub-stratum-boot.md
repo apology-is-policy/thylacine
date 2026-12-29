@@ -364,6 +364,11 @@ All of that up to the pool's stratumd is `disks_start`, which `tools/test-joey-d
 A word that names no place (`3x`, `sd/3`, nothing behind the sign) ends the start on every image: taken for a missing one, it would let the
 driver search from the highest slot down and serve what it finds for writing.
 
+**The pool is saved by the clock** (POWER-DESIGN 10, vote 45, 2026-12-28): its stratumd gets `--commit-interval S`. `save_after` takes S from
+`thylacine.commit-interval=` on the command line, 5 without that word; a word that is no number up to 86400, or stands there twice, is said and leaves 5; 0 is never,
+and joey says that too. The system's disk is read only and gets no such argument. The kernel reads the same word by the same rule
+([[sub-kernel-dtb]]), and with 0 holds what it holds until somebody asks; the host test compares the two readers.
+
 **On a card both disks lie behind one program** (`docs/BOARD-STORAGE-DESIGN.md`), and the words are
 `thylacine.system-disk=card/2 thylacine.pool-disk=card/3`: these two places and no others, both words, in an image that has the system's
 disk. Anything else ends the start with a sentence, a word like `card/x` too, which is never taken for a missing one.
