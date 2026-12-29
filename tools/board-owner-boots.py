@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
 """One start of QEMU's Raspberry Pi 4 whose Warden trusts a made-up owner of the board, over a card that is WRITTEN to.
 
-usage: tools/board-owner-boots.py TREE RAMFS OUT CARD CHAIN CASE [N]
+usage: tools/board-owner-boots.py TREE RAMFS OUT CARD CHAIN CASE [AT]
 
 docs/BOARD-STORAGE-DESIGN.md 12, "How it is seen". CHAIN is a JSON list that each start reads and adds to: what the starts
 before had on the disk is looked at first, by this one's guest. So the starts of a chain follow each other over one CARD.
 
 first    good answers from a fresh pool and with joey's boot tests, which give the user the right to imperium; then as `last`
-late     each answer takes 2.5 s and longer; a program writes in the background while the trusted panel of `imperium power` stands
-         open for HOLD seconds; nothing may be stopped; `fshalt`
-high, silent, stuck   the fault comes behind N good answers, while a program writes in front: the sentence, once, and no byte
-         reaches the card behind it; then the power is cut. N is reckoned from the starts before where none is given
-panel    as high, and the fault comes under the open panel: the card has been quiet for OLD seconds before the person types a key
+late     each answer takes 2.2 s and longer; a program writes in the background while the trusted panel of `imperium power` stands
+         open for HOLD seconds; nothing may be stopped, and the card is written on; `fshalt`
+high, silent, stuck   at second AT of the guest's clock it goes wrong, while a program writes in front: the sentence, once, and no byte
+         reaches the card behind it; the server and its owner are gone, and nobody starts them again; then the power is cut. AT is reckoned from
+         the starts before where none is given
+panel, panel-stuck   as high and as stuck, and it goes wrong under the open panel: the card gets quiet while nobody has typed a key yet
 killed   good answers; the Warden is killed while a program writes; the same, and the Warden says nothing of it
 last     good answers, a long read, `fshalt`
 trial    a login, and the lines of the file that TYPED names, one after the other; the card is not written. It judges nothing
 
 At once is measured: CAUSE has what the made-up firmware says when it goes wrong, and within how many seconds the sentence has to come,
-behind which the card is written no more. Under an open panel nobody can say anything, and the kernel keeps the first 8 KiB of the log, so a program
+behind which the card is written no more. Under an open panel nobody can say anything: there the guest's clock tells when it was, which is the counter that the
+firmware goes by, and STOPS within how many seconds the card has to be quiet. And the kernel keeps the first 8 KiB of the log, so a program
 that speaks before it acts would not be held. `board-owner fill-log` fills these, and it is shown that they were full.
 
 RAMFS is a ci image in which /bin/warden is usr/warden/examples/qemu-owner-card and /bin/board-owner is usr/board-owner/examples/
@@ -28,11 +30,12 @@ kernel, one archive and one judge, this file, and the verdict names them by thei
 one that did not pass stays there as FAILED: what it wrote is not looked at, but the verdicts behind it name it.
 
 "No byte behind it" is the time of the image's last write against the time at which this program read the sentence: a write
-in the moment between the guest's print and that reading would not be seen.
+in the moment between the guest's print and that reading would not be seen. The disk saves some five seconds apart, so a server that lived on for
+less than that may have had nothing to write: that it is gone says `ps`, three seconds behind the sentence or when the writer in front has ended.
 
 OUT/said, OUT/timed (seconds since the first instruction), OUT/qemu. The last line is
 "BOARD-OWNER PASS case kernel SUM archive SUM judge SUM behind CASES", "BOARD-OWNER FAIL case why" or "BOARD-OWNER DONE trial ...". The rule has been
-seen when `last` passes behind late, high, panel, silent, stuck and killed, and none of them FAILED. That the pool is whole behind a start is tools/board-pool-check.py's to say.
+seen when `last` passes behind late, high, panel, silent, stuck, panel-stuck and killed, and none of them FAILED. That the pool is whole behind a start is tools/board-pool-check.py's to say.
 Not a tools/test-*.py: the host checkers' gate would start its guests. Its own test is tools/test-board-owner-boots.py."""
 import hashlib, importlib.util, json, os, pathlib, re, socket, statistics, struct, subprocess, sys, tempfile, time
 
@@ -42,15 +45,16 @@ STEPS = [b"shutdown: a program asked for it", b"shutdown: switching off: ending 
          b"shutdown: the file server is saving", b"shutdown: everything is saved", b"shutdown: the file server has stopped", b"power: switching off"]
 HOME, CUT = "/home/michael", "/var/lib/power-cut"
 SYSTEM = {"high": "early", "silent": "late", "stuck": "synced"}       # the system's own file of each cut: the kernel holds its bytes back for a second, and a home's not
-PLAYS = {"late": "late", "high": "high", "panel": "unsaid", "silent": "silent", "stuck": "stuck"}      # what the made-up firmware does behind N good answers
+PLAYS = {"late": "late-after=2", "high": "high-at=", "panel": "unsaid-at=", "panel-stuck": "still-at=", "silent": "silent-at=", "stuck": "stuck-at="}      # what the made-up firmware does, and when
 SLOT = rb"board-owner: the slot is not what it was, so the card's server has to end"
 # What tells that the word is gone, or has to go, and within how many seconds the sentence has to come, behind which the card is written no more. The made-up firmware says when it goes wrong: a slot that is switched is seen
 # in the same answer, silence after three seconds, and an owner that stands still after two until it is asked and eight that are waited. Under a panel nobody says it, and it counts from where the person lets the console go.
 WRONG = rb"board-owner: QEMU ONLY: ([^\r\n]*) from now on"
-CAUSE = {"high": ("the slot is switched", 1), "silent": ("no answer comes", 5), "stuck": ("it stands still", 11), "panel": (None, 5), "killed": (None, 2)}
-FATE = {"stuck": "stop requested: board deadline expired", "killed": "", **dict.fromkeys(("high", "silent", "panel"), "(?:stop requested|exited|reaped): owner closed stdout(?: before SAME)?")}    # what the Warden may say of its owner behind a loss; behind a silent end of the pipe it says nothing when it has reaped it first
+CAUSE = {"high": ("the slot is switched", 1), "silent": ("no answer comes", 5), "stuck": ("it stands still", 11), "panel": (None, 5), "panel-stuck": (None, 5), "killed": (None, 2)}
+STOPS, OPEN = {"panel": 2, "panel-stuck": 11}, {"panel": 25, "panel-stuck": 15}       # so many seconds behind the loss at the latest the card is quiet; and so many before it the panel is opened: it waits a minute for the key
+FATE = {**dict.fromkeys(("stuck", "panel-stuck"), "stop requested: board deadline expired"), "killed": "", **dict.fromkeys(("high", "silent", "panel"), "(?:stop requested|exited|reaped): owner closed stdout(?: before SAME)?")}    # what the Warden may say of its owner behind a loss; behind a silent end of the pipe it says nothing when it has reaped it first
 LIMIT, HOLD, QUIET, OLD = int(os.environ.get("LIMIT", 900)), 30, 20, 10.0    # OLD: what was written longer than this before the loss has to be there
-WRITE, LOOK, RATE, OPEN = 60, 25, 1.45, 25        # for N: seconds of writing, seconds that a look at one start more takes, and answers in a second until a start has measured them; so long before the loss the panel is opened
+WRITE, LOOK, LATE = 60, 25, 2200        # for AT: seconds of writing, and seconds that a look at one start more takes; and how many milliseconds each answer of `late` takes at the least
 KEPT, FILL, SOON, FULL = 8192, 24, 8, 15        # what the kernel keeps of the log under a panel, a line of `fill-log`, when it begins, and for how many seconds of `late` it has to be full
 CODE = rb"\x1b\[[0-9;?]*[A-Za-z]"
 BEGIN, HEAD = rb"[\r\n](?:" + CODE + rb")*", rb"(?:\n|" + CODE + rb")"        # where a line begins; and behind a prompt, whose last code moves the cursor, too
@@ -59,16 +63,21 @@ NEVER = EXTINCT + rb"|power: the firmware refused|joey: card-notice did not star
 BAD = re.compile(NEVER + rb"|Both disks are unavailable[^\r\n]*[\r\n]|board-owner: (?!QEMU ONLY: the firmware is made up|the firmware took|(?:the clock's state|its measured rate|the selector's pin|its level): [0-9a-f]{8} answered)[^\r\n]*[\r\n]"
                  rb"|joey: DAEMON EXITED: warden[^\r\n]*[\r\n]|warden: (?:slot watch ended|cardfs pid=\d+ ended|lost cardfs|cannot track cardfs|card boot re|required cardfs|shutdown keeper disappeared|owner rehearsal needs|power-key gave up|\S+ pid=\d+ exited)[^\r\n]*[\r\n]")
 
+# Behind the writer's start only those may speak that have to: nobody takes the card up again, and no other program of the Warden's ends.
+MAY = (rb"lost cardfs |slot watch ended |\S+ pid=\d+ exited |the slot is not what it was|QEMU ONLY: [^\r\n]* from now on|the firmware took |the firmware gives no answer |the clock's state: |its measured rate: |the selector's pin: |its level: "
+       rb"|card-notice pid=\d+ status=0|warden pid=\d+ signal=9")
+LOST = re.compile(NEVER + rb"|(?:warden|cardfs|board-owner|joey: DAEMON EXITED): (?!" + MAY + rb")[^\r\n]*[\r\n]")
+
 
 class Fault(Exception):
     pass
 
 
 class Console:
-    """What the machine says, each line with its time, and what is typed to it."""
+    """What the machine says, each line with its time, what is typed to it, and when its card was written."""
 
-    def __init__(self, s, timed, began):
-        self.s, self.timed, self.began = s, timed, began
+    def __init__(self, s, timed, began, card):
+        self.s, self.timed, self.began, self.card, self.writes = s, timed, began, card, [card.stat().st_mtime - began]
         self.all, self.at, self.line, self.over, self.bad, self.lines = b"", 0, 0, False, BAD, []
 
     def more(self, seconds):
@@ -76,9 +85,11 @@ class Console:
         try:
             b = self.s.recv(65536)
         except socket.timeout:
-            return
+            b = None
         except ConnectionError:
             b = b""
+        if (t := self.card.stat().st_mtime - self.began) != self.writes[-1]: self.writes.append(t)
+        if b is None: return
         if not b:
             self.over = True
             return
@@ -128,6 +139,11 @@ class Console:
         return self.all[start:m.start() + 1]
 
 
+def play(rec):
+    """The scenario of the made-up firmware."""
+    what = PLAYS.get(rec["case"], "good"); return what + str(rec["at"]) * what.endswith("=")
+
+
 def plain(b):
     return re.sub(CODE, b"", b).replace(b"\r", b"\n")
 
@@ -140,7 +156,7 @@ def login(c, rec):
         if line is card: rec["ready"] = c.when(m.start()); rec["pids"] = [int(x) for x in m.groups()]
     if rec["case"] != "trial":
         c.at = start; got = c.until(rb"board-owner: QEMU ONLY: the firmware is made up, Scenario\(([^\r\n]*)\)\r?\n", "the owner's scenario")[1].decode()
-        want = "None" if rec["case"] not in PLAYS else f"Some(({rec['n']}, {PLAYS[rec['case']].capitalize()}))"
+        want = "None" if (what := play(rec)) == "good" else "Some(({}({}), {}))".format(*(x.capitalize() for x in re.fullmatch(r"(\w+)-(\w+)=(\d+)", what).group(2, 3, 1)))
         if got != want: raise Fault(f"the owner plays {got}, wanted was {want}")
     c.at = max(ends)
     c.until("Thylacine login: ", "a login"); c.type("michael\r")
@@ -148,13 +164,13 @@ def login(c, rec):
     c.until("Thylacine textual shell", "the shell"); time.sleep(2); rec["shell"] = c.now()
 
 
-def alive(c, *names):
-    """The PID of each of these programs, from ps. Each has to be there once."""
+def alive(c, *names, gone=()):
+    """The PID of each of these programs, from ps. Each has to be there once, and of those that are gone none."""
     text = plain(c.ask("ps --color=never --beacon=never", 120)); pids = []
-    for name in names:
+    for name in (*names, *gone):
         rows = re.findall(rb"\n *(\d+) +\d+ +" + name.encode() + rb" +ALIVE ", text)
-        if len(rows) != 1: raise Fault(f"{name} is alive {len(rows)} times in ps")
-        pids.append(int(rows[0]))
+        if len(rows) != (name not in gone): raise Fault(f"{name} is alive {len(rows)} times in ps")
+        pids += map(int, rows)
     return pids
 
 
@@ -263,7 +279,9 @@ def look(c, old):
         if fields == 3:
             if (times := [r[2] for r in rows]) != sorted(times): raise Fault(f"{name} {path}: the writer's clock went back")
             if until := old.get("until"):        # nobody said a number there, and the clock says what has to be there
-                if not rows or times[-1] < until: raise Fault(f"{name} {path}: the last of {len(rows)} lines is of {times[-1:]}, and one of {until:.1f} has to be there")
+                # Behind the last of a block comes the big file: how long such a line's next one takes at the most, by the others like it. So late a line may have been written that is not there.
+                gap = max((b[2] - a[2] for a, b in zip(rows, rows[1:]) if (a[1] == 8) == (rows[-1][1] == 8)), default=0)
+                if not rows or times[-1] + gap < until: raise Fault(f"{name} {path}: the last of {len(rows)} lines is of {times[-1:]}, the next one came {gap} s later at the most, and all before {until:.0f} have to be there")
                 need = sum(x < until for x in times); needbig = rows[need - 1][0] - 1 if need else 0
         if len(got) < need: raise Fault(f"{name} {path}: {len(got)} lines, and number {need} was said more than {OLD:.0f} s before the end")
         if last and len(got) > last + 1: raise Fault(f"{name} {path}: {len(got)} lines, and the last that was said is {last}")
@@ -305,10 +323,11 @@ def late(c, rec):
     pids = there(c, rec); c.type(begin(c, rec, False, None) + " &\r"); c.rest(40)
     filler(c, rec); one = ahead(c); opened = open_panel(c, "power", "CAP_POWER"); c.rest(HOLD); keyed, closed = close_panel(c); elevated(c); two = ahead(c)
     before, after = opened + max(one[1], two[1]), keyed + min(one[0], two[0])        # from the key's question to the key alone, and only what surely lies between them
+    wrote = [opened, *(w for w in c.writes if opened < w < keyed), keyed]; quiet = max(b - a for a, b in zip(wrote, wrote[1:]))
     if after - before < HOLD - 8: raise Fault(f"of the panel's {keyed - opened:.0f} s only {after - before:.0f} s are sure: the clocks {one}, {two}")
     if (now := there(c, rec)) != pids: raise Fault(f"before the panel {pids}, behind it {now}")
     early, under, behind = took(c, 0, opened), took(c, opened, closed), took(c, closed, c.now() + 1)
-    if not early or max(early) < 2500: raise Fault(f"no answer was late: {early}")
+    if not early or max(early) < LATE: raise Fault(f"no answer was late: {early}")
     if under: raise Fault(f"the owner's word came through the open panel: {under}")
     if not behind or max(behind) <= max(early): raise Fault(f"the owner had nothing to say while the panel was open: {max(early)} ms before, {behind} behind")
     filled = [r[0] for r in numbers(c.ask(f"cat {rec['dir']}/filled"), 1)]
@@ -317,81 +336,86 @@ def late(c, rec):
     over = [t for t in times if before <= t <= after]; inside = [b - a for a, b in zip(times, times[1:]) if b >= before and a <= after]
     if len(gaps) < 8: raise Fault(f"the writer has written {len(rows)} lines")
     usual = statistics.median(gaps); print(f"the panel: {keyed - opened:.1f} s from the question to the key, {after - before:.1f} s of them sure, {len(over)} lines in these, the longest gap {max(inside, default=None)} s; usual {usual} s, {len(rows)} lines", flush=True)
-    print(f"the longest answer: {max(early)} ms before the panel, {max(behind)} ms behind it; the log was full for {after - filled[0]:.0f} s", flush=True)
+    print(f"the longest answer: {max(early)} ms before the panel, {max(behind)} ms behind it; from {after - filled[0]:.0f} s before the key on the log was filled; the card was quiet for {quiet:.1f} s at the longest", flush=True)
     if not inside or max(inside) > max(8, 4 * usual) or len(over) < (after - before) / (4 * max(usual, 1)): raise Fault(f"the writer stood still under the panel: {inside}")
+    if quiet > OLD: raise Fault(f"nothing was lost, and the card was not written for {quiet:.1f} s under the panel")
     rec["need"], rec["last"], rec["needbig"], rec["lastbig"] = nth(*rows[-1][:2]), 0, rows[-1][0] - 1, 0
     ending(c); return True
 
 
-def gone(c, rec, start, card, panel=None):
-    """Behind the writer's start: the loss, the sentence once, no byte for the card behind it. Then what has to be there is written down. `panel`: when it was opened, keyed and let go, where that stands in the text, and how far the guest's clock is ahead."""
-    case = rec["case"]; c.bad = re.compile(NEVER); m = c.until(rb"\n" + re.escape(WORDS) + rb"\r*\n", "the sentence", int(rec["n"] / rec["rate"]) + 60 if rec["n"] and not panel else 30)
-    sentence = c.when(m.start() + 1); c.rest(QUIET)
+def due(rec, one):
+    """Between which two of our times it goes wrong, where the guest's clock is so far ahead: with the first question from that second on, and there is one in each second."""
+    return rec["at"] - one[1], rec["at"] - one[0] + 1
+
+
+def gone(c, rec, start, lost=None, panel=None):
+    """Behind the writer's start: the loss, the sentence once, no byte for the card behind it, and nobody who could write one. Then what has to be there is written down.
+    `lost`: when it goes wrong. `panel`: when it was opened, keyed and let go, and where that stands in the text."""
+    case = rec["case"]; c.bad = LOST; m = c.until(rb"\n" + re.escape(WORDS) + rb"\r*\n", "the sentence", int(lost[1] - c.now()) + 60 if lost and not panel else 30)
+    sentence = c.when(m.start() + 1); c.rest(3); alive(c, "joey", *["warden"] * (case != "killed"), gone=("cardfs", "board-owner", *["warden"] * (case == "killed"))); asked = c.now(); c.rest(sentence + QUIET - asked)
     if bad := c.bad.search(c.all, c.at): raise Fault(f"{bad[0].decode(errors='replace').strip()} (behind the sentence)")
     if c.over: raise Fault("the machine ended behind the sentence")
     if (n := c.all.count(WORDS)) != 1: raise Fault(f"the sentence stands there {n} times")
-    last = card.stat().st_mtime - c.began; what, bound = CAUSE[case]
+    last = c.writes[-1]; what, bound = CAUSE[case]
     news = [(c.when(m.start()), m) for m in re.finditer(rb"warden: lost cardfs pid=(\d+) [^\r\n]*", c.all)]
     why = [(c.when(m.start(1)), *(x.decode() for x in m.groups())) for m in re.finditer(HEAD + rb"warden: slot watch ended \(owner pid=(\d+) ([^)\r\n]*)\): ([^\r\n]*)", c.all)]
     wrong = [(c.when(m.start()), m[1].decode()) for m in re.finditer(WRONG, c.all)]; words = [c.when(m.start()) for m in re.finditer(SLOT, c.all)]
     if [w for _, w in wrong] != [what] * (what is not None): raise Fault(f"the made-up firmware says that {[w for _, w in wrong]}, and it was to be {what}")
+    if what and not lost[0] - 0.5 <= wrong[0][0] <= lost[1] + 0.5: raise Fault(f"it went wrong at {wrong[0][0]:.1f} s, and by the guest's clock from {lost[0]:.1f} to {lost[1]:.1f} s")
     # The owner's own word: under a panel over a full log it may be ended before it could say it, and then the Warden's reason stands for it.
-    if len(words) != (case in ("high", "silent", "panel")) and not (panel and not words and why): raise Fault(f"the owner said {len(words)} times that the slot is not what it was")
-    dead = [(c.when(m.start(1)), int(m[1])) for m in re.finditer(rb"\njoey: DAEMON EXITED: warden pid=(\d+) signal=9\r?\n", c.all)]
+    if len(words) != (case in ("high", "silent", "panel")) and not (case == "panel" and not words and why): raise Fault(f"the owner said {len(words)} times that the slot is not what it was")
+    dead = [(c.when(m.start(1)), int(m[1])) for m in re.finditer(HEAD + rb"joey: DAEMON EXITED: warden pid=(\d+) signal=9\r?\n", c.all)]
     if [pid for _, pid in dead] != [rec.get("warden")] * (case == "killed"): raise Fault(f"joey's line of the Warden's end is {dead}, and it was {rec.get('warden')}")
     cause = panel["closed"] if panel else dead[0][0] if dead else wrong[0][0]; first = min([sentence, *(t for t, *_ in news), *(w[0] for w in why), *words, *(t for t, _ in dead)])
     ends = re.findall(HEAD + rb"warden: \S+ pid=(\d+) exited", c.all)
     if ends not in ([], [b"%d" % rec["pids"][1]]): raise Fault(f"the Warden names children that ended: {ends}, and its owner was {rec['pids'][1]}")
     if case == "killed":
         if news: raise Fault(f"a Warden that is dead said {news[0][1][0]}")
-        if cause - rec["typed"] > 5: raise Fault(f"the Warden was dead {cause - rec['typed']:.1f} s behind the order")
+        if cause - rec["typed"] > 2: raise Fault(f"the Warden was dead {cause - rec['typed']:.1f} s behind the order")
     elif [m[0].rstrip() for _, m in news] != [b"warden: lost cardfs pid=%d code=Some(73) signal=None. Both disks unavailable until restart" % rec["pids"][0]]: raise Fault(f"the Warden's line of the loss is {[m[0] for _, m in news]}, and the server was {rec['pids'][0]}")
-    if len(why) != c.all.count(b"slot watch ended") or len(why) > (case != "killed") or (case == "stuck" and not why) or not all(p == str(rec["pids"][1]) and re.fullmatch(FATE[case], f"{f}: {r}") for _, p, f, r in why):
+    if len(why) != c.all.count(b"slot watch ended") or len(why) > (case != "killed") or ("stuck" in case and not why) or not all(p == str(rec["pids"][1]) and re.fullmatch(FATE[case], f"{f}: {r}") for _, p, f, r in why):
         raise Fault(f"why the Warden's look at the slot ended: {[w[1:] for w in why]}, and its owner was {rec['pids'][1]}")
     if why and c.all.index(b"slot watch ended") > c.all.index(b"warden: lost cardfs"): raise Fault("the Warden gave its reason behind the loss")
-    w, b = said(c, start, sentence)
-    print(f"{case}: the cause at {cause:.1f} s, the last write to the card {last - cause:+.1f} s, the sentence {sentence - cause:+.1f} s; {len(w)} lines and {len(b)} big files said", flush=True)
+    w, b = said(c, start, sentence); gaps = [b - a for a, b in zip(c.writes, c.writes[1:]) if a > rec["writes"]]
+    print(f"{case}: the cause at {cause:.1f} s, the last write to the card {last - cause:+.1f} s, the sentence {sentence - cause:+.1f} s, nobody alive at {asked - cause:+.1f} s; {len(w)} lines and {len(b)} big files said; the writes were {max(gaps, default=0):.1f} s apart at the most", flush=True)
     if sentence - cause > bound: raise Fault(f"the sentence came {sentence - cause:.1f} s behind the cause, and {bound} s are at once")
     if last > sentence: raise Fault(f"the card was written {last - sentence:.1f} s behind the sentence")
+    if not re.search(rb"[\r\n][^\r\n]*" + re.escape(rec["dir"].encode()) + rb"[^\r\n]*: I/O error", c.all[start:]): raise Fault("the writer did not end by an I/O error: it was dead before, or its disk is still there")
     rec["loss"], rec["sentence"], rec["lastwrite"] = first, sentence, last
     if panel:
-        print(f"the panel: open for {panel['keyed'] - panel['opened']:.1f} s, the last write to the card {last - panel['opened']:.1f} s behind its opening; {full(c, panel['at'])} bytes of the log were kept", flush=True)
-        if last > panel["keyed"] - OLD: raise Fault(f"the card was written {panel['keyed'] - last:.1f} s before the key alone")
-        if last < panel["due"] - OLD: raise Fault(f"the card was quiet {panel['due'] - last:.1f} s before the slot was to be lost")
-        rec["need"], rec["last"], rec["needbig"], rec["lastbig"], rec["until"] = 0, 0, 0, 0, last + panel["ahead"][0] - OLD; return False
+        print(f"the panel: open for {panel['keyed'] - panel['opened']:.1f} s; lost from {lost[0] - panel['opened']:.1f} to {lost[1] - panel['opened']:.1f} s behind its opening, the last write to the card at {last - panel['opened']:.1f} s; {full(c, panel['at'])} bytes of the log were kept", flush=True)
+        if last > lost[1] + STOPS[case]: raise Fault(f"the card was written {last - lost[1]:.1f} s behind the loss, while the panel was open")
+        if last < lost[0] - OLD: raise Fault(f"the card was quiet {lost[0] - last:.1f} s before the slot was lost")
+        rec["need"], rec["last"], rec["needbig"], rec["lastbig"], rec["until"] = 0, 0, 0, 0, rec["at"] + max(0, last + 1 - lost[1]) - OLD; return False        # by the guest's clock; while the card was written its server was there
     if first - last > OLD: raise Fault(f"nobody has written to the card in the last {first - last:.1f} s before the loss")
     old, oldbig = [nth(k, i) for t, k, i in w if t < first - OLD], [k for t, k in b if t < first - OLD]
     if [nth(k, i) for _, k, i in w] != list(range(1, len(w) + 1)): raise Fault("the writer's numbers on the console are not one behind the other")
     if len(old) < 8 or not oldbig: raise Fault(f"too early: {len(old)} lines and {len(oldbig)} big files are older than {OLD:.0f} s")
     if w[-1][0] < first - 8: raise Fault(f"the writer's last word was {first - w[-1][0]:.1f} s before the loss: it had stopped by itself")
-    if case == "high": rec["rate"] = rec["n"] / (first - rec["ready"])
     rec["need"], rec["last"], rec["needbig"], rec["lastbig"] = old[-1], len(w), oldbig[-1], b[-1][1]
     return False                    # QEMU goes on, and is ended from outside: the power is cut
 
 
-def fault(c, rec, card):
-    there(c, rec); elevated(c, "dac", "CAP_DAC_OVERRIDE"); line = begin(c, rec, True, f"{CUT}/{SYSTEM[rec['case']]}")
-    start = len(c.all); rec["writes"] = c.now(); c.type(line + "\r"); return gone(c, rec, start, card)
+def fault(c, rec):
+    there(c, rec); elevated(c, "dac", "CAP_DAC_OVERRIDE"); line = begin(c, rec, True, f"{CUT}/{SYSTEM[rec['case']]}"); lost = due(rec, ahead(c))
+    start = len(c.all); rec["writes"] = c.now(); c.type(line + "\r"); return gone(c, rec, start, lost)
 
 
-def panel(c, rec, card):
-    """The panel is opened OPEN seconds before the slot is lost. Nobody can say anything then: that the card is quiet has to be enough for the key.
-    The panel waits a minute for it, so the last write comes at most some fourteen seconds behind the loss, or the key is not typed at all. And a card that got quiet long before the loss was not stopped by it."""
-    there(c, rec); line = begin(c, rec, False, None); start = len(c.all); rec["writes"] = c.now(); c.type(line + " &\r"); due = rec["ready"] + rec["n"] / rec["rate"]
-    if due - OPEN - c.now() < 25: raise Fault(f"too early: the slot is lost {due - c.now():.0f} s behind the writer's start")
-    c.rest(due - OPEN - c.now()); filler(c, rec); one = ahead(c); opened = open_panel(c, "power", "CAP_POWER")
-    while (last := card.stat().st_mtime - c.began) < opened or c.now() - last < OLD + 1:
-        if c.over: raise Fault("the machine ended under the panel")
-        if c.now() - opened > 50: raise Fault(f"the card is written while the panel is open, or was not at all: the last time {last - opened:+.1f} s from its opening, and the slot was to be lost at {due - opened:+.1f} s")
-        c.rest(0.5)
-    keyed, closed = close_panel(c); return gone(c, rec, start, card, {"opened": opened, "keyed": keyed, "closed": closed, "at": c.at, "ahead": one, "due": due})
+def panel(c, rec):
+    """The panel is opened so long before the loss that the log is full by then. Nobody can say anything: the key is typed when the card has had to be quiet for OLD seconds."""
+    there(c, rec); line = begin(c, rec, False, None); lost = due(rec, ahead(c)); opens, keys = lost[0] - OPEN[rec["case"]], lost[1] + STOPS[rec["case"]] + OLD + 1
+    start = len(c.all); rec["writes"] = c.now(); c.type(line + " &\r")
+    if opens - c.now() < 25: raise Fault(f"too early: the slot is lost {lost[0] - c.now():.0f} s behind the writer's start")
+    c.rest(opens - c.now()); filler(c, rec); opened = open_panel(c, "power", "CAP_POWER"); c.rest(keys - c.now())
+    if c.over: raise Fault("the machine ended under the panel")
+    keyed, closed = close_panel(c); return gone(c, rec, start, lost, {"opened": opened, "keyed": keyed, "closed": closed, "at": c.at})
 
 
-def killed(c, rec, card):
+def killed(c, rec):
     rec["warden"] = there(c, rec, "warden")[3]
     elevated(c, "kill", "CAP_KILL"); line = begin(c, rec, True, None); start = len(c.all); rec["writes"] = c.now(); c.type(line + " &\r"); c.rest(60)
     if bad := c.bad.search(c.all, c.at): raise Fault(f"{bad[0].decode(errors='replace').strip()} (before the kill)")
-    rec["typed"] = c.now(); c.type(f"echo kill > /proc/{rec['warden']}/ctl\r"); return gone(c, rec, start, card)
+    rec["typed"] = c.now(); c.type(f"echo kill > /proc/{rec['warden']}/ctl\r"); return gone(c, rec, start)
 
 
 def trial(c, rec):
@@ -408,7 +432,7 @@ def run(b, case, a, rec, chain):
     size = a["ramfs"].stat().st_size; toks, reserve = b.fdt.decode(case.blob(b.scanned(), False)); t = list(toks); kind = rec["case"]
     props = [("linux,initrd-start", struct.pack(">I", AT)), ("linux,initrd-end", struct.pack(">I", AT + size)), ("thylacine,qemu-card", b""),
              ("bootargs", b"thylacine.smp thylacine.serial-sak=1 thylacine.system-disk=card/2 thylacine.pool-disk=card/3\0")]
-    if kind != "trial": props += [("thylacine,qemu-owner", b""), ("thylacine,owner-scenario", (f"{PLAYS[kind]}-after={rec['n']}" if kind in PLAYS else "good").encode() + b"\0")]
+    if kind != "trial": props += [("thylacine,qemu-owner", b""), ("thylacine,owner-scenario", play(rec).encode() + b"\0")]
     for name, value in props: b.prop(t, "chosen", name, value)
     out = a["out"]; (out / "tree").write_bytes(b.fdt.encode(t, reserve))
     with tempfile.TemporaryDirectory() as d, (out / "qemu").open("wb") as log, (out / "timed").open("w") as timed:
@@ -419,27 +443,28 @@ def run(b, case, a, rec, chain):
             "-device", f"loader,file={out / 'tree'},addr={case.tree:#x},force-raw=on", "-device", f"loader,file={a['ramfs']},addr={AT:#x},force-raw=on"], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         try:
             began = time.time(); wire = b.Lines(s / "w", began + 30); b.Debugger(s / "g", began + 30).start(case.x0, case.entry)
-            c = Console(wire.s, timed, time.time())
-            if whole(c, rec, chain, a["card"]):       # it switched itself off
+            c = Console(wire.s, timed, time.time(), a["card"]); set_by = time.time() - time.monotonic()
+            if whole(c, rec, chain):       # it switched itself off
                 try: code = vm.wait(30)
                 except subprocess.TimeoutExpired: raise Fault("the console is closed, and QEMU has not ended")
                 if code: raise Fault(f"QEMU ended with {code}, not by the guest's own end")
+            if abs(time.time() - time.monotonic() - set_by) > 0.2: raise Fault("this host's clock was set meanwhile, and no time here says anything")
             print(f"{kind}: {c.now():.0f} s in all, the shell at {rec.get('shell', 0):.0f} s, the server ready at {rec.get('ready', 0):.0f} s", flush=True)
         finally:
             vm.kill(); vm.wait()
 
 
-def whole(c, rec, chain, card):
+def whole(c, rec, chain):
     login(c, rec)
     if rec["case"] == "trial": return trial(c, rec)
     for old in passed(chain): look(c, old)
     if rec["case"] == "late": return late(c, rec)
-    if rec["case"] in ("killed", "panel"): return {"killed": killed, "panel": panel}[rec["case"]](c, rec, card)
+    if rec["case"] in ("killed", *STOPS): return (panel if rec["case"] in STOPS else killed)(c, rec)
     if rec["case"] in ("last", "first"):
         n = 40_000_000; got = plain(c.ask(f"cat /bin/* | head -c {n} | wc -c"))
         if not re.search(rb"\n *%d *\n" % n, got): raise Fault(f"a long read: {got[-80:]!r}")
         elevated(c, "power", "CAP_POWER"); alive(c, "cardfs", "board-owner", "card-notice"); ending(c); return True
-    return fault(c, rec, card)
+    return fault(c, rec)
 
 
 def passed(chain):
@@ -447,10 +472,8 @@ def passed(chain):
 
 
 def reckon(chain):
-    """N, and the answers in a second that it is reckoned with: so many that WRITE seconds of writing come before the fault. A start begins to write later than the one before, since it looks at that one too."""
-    rate = next((old["rate"] for old in reversed(chain) if "rate" in old), RATE)
-    if not (chain := passed(chain)): return 0, rate
-    old = chain[-1]; return int((max(old.get("writes", 0), old["shell"]) + LOOK + WRITE - old["ready"]) * rate), rate
+    """AT: so late that WRITE seconds of writing come before it. A start begins to write later than the one before, since it looks at that one too. The guest's clock begins with the machine, so its seconds are ours."""
+    return int(max(chain[-1].get("writes", 0), chain[-1]["shell"]) + LOOK + WRITE) if chain else 0
 
 
 def digest(path):
@@ -462,14 +485,14 @@ def main():
     a = dict(zip(("tree", "ramfs", "out", "card", "chain"), (pathlib.Path(x).resolve() for x in sys.argv[1:6]))); kind = sys.argv[6]
     if kind not in (*PLAYS, "first", "killed", "last", "trial"): sys.exit(__doc__)
     if not a["card"].is_file(): sys.exit(f"{a['card']} is no file: the time of its last write is what is looked at")
-    chain = json.loads(a["chain"].read_text()) if a["chain"].exists() else []; n, rate = reckon(chain)
-    n = int(sys.argv[7]) if len(sys.argv) > 7 else 2 if kind == "late" else n if kind in PLAYS else 0
-    if kind in PLAYS and not n: sys.exit("no start before, so N has to be given")
-    sums = {"kernel": digest(a["tree"] / "build/kernel/thylacine.bin"), "archive": digest(a["ramfs"]), "judge": digest(pathlib.Path(__file__))}; rec = {"case": kind, "n": n, "rate": rate, "id": int(time.time()) % 100000, **sums}
+    chain = json.loads(a["chain"].read_text()) if a["chain"].exists() else []; at = int(sys.argv[7]) if len(sys.argv) > 7 else reckon(passed(chain))
+    if kind in PLAYS and kind != "late" and not at: sys.exit("no start before, so AT has to be given")
+    if kind == "last" and not passed(chain): sys.exit(f"no start before in {a['chain']}, so there is nothing that `last` could look at")
+    sums = {"kernel": digest(a["tree"] / "build/kernel/thylacine.bin"), "archive": digest(a["ramfs"]), "judge": digest(pathlib.Path(__file__))}; rec = {"case": kind, "at": at, "id": int(time.time()) % 100000, **sums}
     if other := [old["case"] for old in chain if any(old.get(x) != sums[x] for x in sums)]: sys.exit(f"another kernel, archive or judge in {other}: that is no chain")
     write = lambda *more: a["chain"].write_text(json.dumps([*chain, *more], indent=1)) if kind != "trial" else None
     sys.path.insert(0, str(a["tree"] / "tools")); spec = importlib.util.spec_from_file_location("bb", a["tree"] / "tools/board-boots.py"); b = importlib.util.module_from_spec(spec); sys.modules["bb"] = b; spec.loader.exec_module(b)
-    a["out"].mkdir(); print(f"{kind}, N {n} at {rate:.2f} a second, {len(chain)} starts before", flush=True)
+    a["out"].mkdir(); print(f"{kind}, {play(rec)}, {len(chain)} starts before", flush=True)
     write({"case": kind, "failed": "it was cut off", **sums})
     try: run(b, b.CASES["pi4"], a, rec, chain)
     except (Fault, OSError) as e:

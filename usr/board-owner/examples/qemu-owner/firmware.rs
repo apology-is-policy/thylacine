@@ -398,14 +398,14 @@ mod tests {
     fn it_goes_wrong_by_the_clock() {
         for (then, level) in [(Then::Unsaid, 1), (Then::High, 1), (Then::Late, 0)] {
             let mut firmware = MadeUp::new(Scenario(Some((When::At(3), then))), Made(0, vec![], 0));
-            for (now, wrong) in [(0, false), (1, false), (3 * SECOND - 1, false), (3 * SECOND, true), (4 * SECOND, true)] {
+            for (now, wrong) in [(0, false), (1, false), (SECOND, false), (2 * SECOND, false), (3 * SECOND - 1, false), (3 * SECOND, true), (4 * SECOND, true)] {
                 firmware.time.0 = now;
                 firmware.page = QUERY;
                 firmware.set(TO, PAGE | 8);
                 assert_eq!((firmware.page[LEVEL], firmware.asked), (if wrong { level } else { 0 }, (wrong && then == Then::Late).then_some(now)), "{then:?} at {now}");
                 firmware.get(FROM);
             }
-            assert_eq!((firmware.good, firmware.time.1.len()), (3, (then == Then::High) as usize));
+            assert_eq!((firmware.good, firmware.time.1.len()), (5, (then == Then::High) as usize));
         }
     }
 

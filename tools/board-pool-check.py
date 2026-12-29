@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""The pool on an emulated board's card, looked at from the host: is each block and each file of it whole?
+"""The pool on an emulated board's card, looked at from the host: does all of it read that can be read from here?
 
 usage: tools/board-pool-check.py CARD ARCHIVE OUT [control]
 
 CARD has the pool as partition 3; one that is called part.img is that partition alone. It is only read. OUT, a new directory, gets a
-copy with its holes. Stratum's scrub goes over the copy first (tools/board-pool-scrub.c, built here): it reads every block that is in use
-against its checksum. Then Stratum's own server opens it with the key that ARCHIVE, the board's first RAM disk, has for it, and every file that
-this reader may read is read to its end. The people's homes are not among these: each has a key of its own and looks empty from here. Their
-blocks are in the scrub, and what is in their files the guest of the next start has to look at.
+copy with its holes. Stratum's scrub goes over the copy first (tools/board-pool-scrub.c, built here): it reads the data of every file
+against its checksum. The blocks of the pool's own tables it only counts: these are read, each against its checksum, by who walks through them.
+So Stratum's own server opens the copy then, with the key that ARCHIVE, the board's first RAM disk, has for it, and every folder is listed to its end and
+every file read to its end. The people's homes are not among these: each has a key of its own and looks empty from here. Their
+data is in the scrub, and their tables and what is in their files the guest of the next start has to look at.
 
 control: eight blocks of the copy are spoilt first, spread over those that have bytes in them, and the last line has to be "POOL BAD the
 scrub". Not each of them has to be found: some may hold what is no longer in use.
@@ -57,7 +58,7 @@ def copied(card, pool, control):
 
 
 def scrubbed(pool, key, out):
-    """How many blocks the scrub has read, all of them whole."""
+    """How many blocks the scrub went over, and none that it looked at was broken."""
     cache = (HOST / "CMakeCache.txt").read_text(); told = lambda name: re.search(rf"^{name}:\w+=(.*)$", cache, re.M)[1]
     built = subprocess.run([told("CMAKE_C_COMPILER"), "-O1", "-I", told("CMAKE_HOME_DIRECTORY") + "/include", str(HERE / "board-pool-scrub.c"), *map(str, sorted(HOST.rglob("*.a"))), told("pkgcfg_lib_LIBSODIUM_sodium"), "-o", str(out / "scrub")], capture_output=True, text=True)
     if built.returncode: bad("the scrub does not build: " + built.stderr[-400:])
@@ -79,21 +80,20 @@ def read(pool, key, out):
             while not sock.exists():
                 if server.poll() is not None or time.time() > end: bad("the pool does not mount: " + (out / "server.log").read_text()[-300:].strip())
                 time.sleep(0.1)
-            files, left, broken, shut = 0, ["/"], [], []
+            files, left, broken = 0, [b"/"], []
             while left:
-                folder = left.pop(); listed = ask("ls", folder)
-                if listed.returncode: shut.append(folder); continue
-                for line in listed.stdout.splitlines():
-                    words = line.decode(errors="replace").split()
-                    if not words or words[-1] in (".", ".."): continue
-                    path = folder.rstrip("/") + "/" + words[-1]
-                    if words[0].startswith("d"): left.append(path)
-                    elif words[0].startswith(("-", "f")):
+                folder = left.pop(); listed = ask("ls", "-0", folder)        # -0: a listing that stops before its end is an error, and a name may have any byte
+                if listed.returncode: broken.append((folder, listed)); continue
+                for kind, name in ((x[:1], x[2:]) for x in listed.stdout.split(b"\0")[:-1]):
+                    path = folder.rstrip(b"/") + b"/" + name
+                    if name in (b".", b".."): continue
+                    if kind == b"d": left.append(path)
+                    elif kind == b"-":
                         got = ask("read", path); files += 1
-                        if got.returncode: broken.append(f"{path}: {got.stderr.decode(errors='replace').strip()[:80]}")
-            print(f"{files} files read; closed to this reader: {shut[:6]}", flush=True)
-            if broken: bad(f"{len(broken)} files do not read: {broken[:4]}")
-            if not files or "/" in shut: bad("no file was read")
+                        if got.returncode: broken.append((path, got))
+            print(f"{files} files read", flush=True)
+            if broken: bad(f"{len(broken)} files or folders do not read: " + "; ".join(f"{p.decode(errors='replace')}: {r.stderr.decode(errors='replace').strip()[:80]}" for p, r in broken[:4]))
+            if not files: bad("no file was read")
             return files
         finally:
             server.terminate()
