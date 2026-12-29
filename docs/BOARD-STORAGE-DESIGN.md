@@ -308,7 +308,7 @@ installed, no boot flag and no board's profile selects it, and that stays so unt
    a place of its own, however much was told before, and whoever carries the shutdown through leaves it a twentieth of a second before the power goes. Nobody waits for it: one that is missing says nothing, as ever.
 
 **How it is seen.** In a guest: QEMU's Raspberry Pi 4 with the whole system on its card, over a card that is written to, `usr/warden/examples/qemu-owner-card` as the Warden and `usr/board-owner/examples/qemu-owner` as the owner.
-`tools/board-owner-boots.py` makes one start of it, and the starts follow each other over one card, with one kernel, one archive and one judge, which each verdict names.
+`tools/board-owner-boots.py` makes one start of it, and the starts follow each other over one card, with one kernel, one archive, one judge and one program that starts the machine (`tools/board-boots.py`). Each PASS names the four.
 A start that did not pass stays in the chain, and the verdicts behind it say FAILED of it: the rule is shown by a chain without that word.
 
 | Start | What is done | What has to be |
@@ -317,23 +317,25 @@ A start that did not pass stays in the chain, and the verdicts behind it say FAI
 | `high` | the slot is switched while a program writes | the sentence, once, within a second of the switch |
 | `silent` | the firmware falls silent while a program writes | the sentence within five seconds of that: three are waited for an answer |
 | `stuck` | the owner stands still while a program writes | the sentence within eleven seconds of that: two until the Warden asks again, eight that it waits, and one more |
-| `panel` | the slot is switched while a trusted panel is open | the card is written until the loss and is quiet two seconds behind it, ten seconds before the person has typed a key; the sentence comes within five seconds of the panel's end |
+| `panel` | the slot is switched while a trusted panel is open | the card is written twice a second until the loss, and is quiet a second behind it, ten seconds before the person has typed a key; the sentence comes within five seconds of the panel's end |
 | `panel-stuck` | the owner stands still while a trusted panel is open | the same, and the card is quiet eleven seconds behind that |
 | `killed` | the Warden is killed while a program writes | the sentence within two seconds of its end, and not a word of the Warden's |
 | `last` | a long read, and a shutdown | the slot's health in the last line, and the machine is off |
 
-The made-up firmware goes wrong at a second of the guest's clock that the judge has chosen, and says so. From there the time counts, not from when the owner has seen it. Under the panel nobody can say anything, and the clock alone tells when it was.
+The made-up firmware goes wrong at a second of the guest's clock that the judge has chosen, and says so. From there the time counts, not from when the owner has seen it. Under the panel nobody can say anything, and the clock alone tells when it was: with the first question from that second on, and there is one in each. So the loss is known to little more than a second there.
 
-Behind the sentence no byte reaches the card. The disk saves some five seconds apart, so a server that lived on for less than that might have had nothing to write. That it is gone, that its owner is gone and that nobody starts them again says the list of the processes (`/ctl/procs`), three seconds behind the sentence or as soon as the program in front has ended.
+Behind the sentence no byte reaches the card. The disk saves some five seconds apart, so a server that lived on for less than that might have had nothing to write. That it is gone and that its owner is gone says the list of the processes (`/ctl/procs`), three seconds behind the sentence or as soon as the program in front has ended. It is read once more 20 seconds behind the sentence, for somebody may have started them again.
 
-The next start's guest reads what the ones before it have written: every line and every large file from more than ten seconds before the loss is there, whole and in order. Behind a loss under the panel it is all that is older than ten seconds and the time that the program takes for one line more, one or two seconds, or four behind a large file: nobody could say there how far it was.
+*How soon is soon.* In the two starts under a panel `board-owner save-often` of the example has the card written twice a second. So its last write tells when the server ended, and each such start says how long a server would have had to write on to be seen. A Warden that waits for the console before it stops the server is seen when it waits for longer than that, and not when it waits for less. What the disk saves by its own clock under a panel says `late` alone, where nobody makes it save.
+
+The next start's guest reads what the ones before it have written: every line and every large file from more than ten seconds before the loss is there, whole and in order. Behind a loss under the panel it is all that is older than ten seconds and the time that the program takes for one line more, one or two seconds, or four behind a large file: nobody could say there how far it was. A program that took more than eight seconds for a line has shown nothing, and the start fails.
 
 And the pool of each start is looked at from the host, with `tools/board-pool-check.py`. The scrub checks the data of each file that it has the key for; the pool's own tables and the encrypted homes it only counts. So every folder and every file outside the homes is read to its end as well. Of the homes that check says nothing: what the starts before have written there the next start's guest reads.
 
 *An open panel alone shows nothing.* The kernel keeps the first 8 KiB of the log while a panel is open and lets the writer go on (`cons_held_put`). So a Warden that speaks before it stops the server would come through as if it had stopped it first. `board-owner fill-log` of the
 example fills these 8 KiB, and `late`, `panel` and `panel-stuck` count only when it is seen that they were full.
 
-What this does not show is shown elsewhere. That the server is gone at once, and not some seconds later, says the image that only reads, by looking at the processes before it lets go of the server itself, for that would end it as well. That the sentence is there with a session on the screen, on
+What this does not show is shown elsewhere. That the server ends because the Warden has ended, and not because its user has let go of it, says the image that only reads: it looks at the processes first. It gives them five seconds for that, so of "at once" it says no more than this. That the sentence is there with a session on the screen, on
 the text console and beside an open secure attention screen say three scenarios on the desktop's machine (`ls-gfx-card-lost`, `ls-gfx-console-card-lost`, `ls-graphical-sak-card-lost`; BOARD-CARD-LOSS). On the unit the same, with the card that may be lost.
 
 **What was refused**

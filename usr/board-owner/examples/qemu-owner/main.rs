@@ -5,6 +5,8 @@
 //
 // `board-owner fill-log`, which anybody may type, only fills what the kernel keeps of the log while a trusted panel stands open. Until
 // that is full a line of the log waits for nobody, and a Warden or an owner that says something before it acts would not be seen.
+// `board-owner save-often FILE` writes to FILE and has it saved, twice a second until that fails. So the card is written all the time,
+// and its last write tells when the card's server ended. The disk by itself saves some five seconds apart.
 
 #![no_std]
 #![no_main]
@@ -17,6 +19,8 @@ use firmware::{Held, MadeUp, Scenario, Then, Time, PAGE};
 use libdriver::driver::{run, Clock, Driver};
 use libdriver::resource::BoundResources;
 use libdriver::Error;
+use libthyla_rs::fs::File;
+use libthyla_rs::io::Write;
 use libthyla_rs::{env, memory, t_putstr, time};
 use vcmail::Channel;
 
@@ -99,9 +103,20 @@ fn fill_the_log() -> i64 {
     0
 }
 
+fn save_often(path: &str) -> i64 {
+    let Ok(mut file) = File::create(path) else { return 1 };
+    while file.write_all(b"saved\n").and_then(|()| file.sync_all()).is_ok() {
+        let _ = time::sleep(time::Duration::from_nanos(500_000_000));
+    }
+    1
+}
+
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
     let args = env::args();
+    if let (3, Some("save-often"), Some(path)) = (args.len(), args.get_str(1), args.get_str(2)) {
+        return save_often(path);
+    }
     if args.len() == 2 && args.get_str(1) == Some("fill-log") {
         return fill_the_log();
     }

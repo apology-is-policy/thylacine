@@ -40,6 +40,8 @@ PS = (b"PID PPID NAME STATE\r\n1    0    joey    ALIVE    5    36\r\n12    7    
 ENDED = b"warden: %s pid=%d exited code=Some(1) signal=None (not restarted)\r\n"
 KEY = object()
 KERNEL, ARCHIVE = b"a kernel", b"an archive"
+STARTER = "import sys\nq = sys.modules['made_up']\nfor n in ('fdt', 'CASES', 'scanned', 'prop', 'Lines', 'Debugger'): globals()[n] = getattr(q, n)\n"
+CRASHES = b"".join(b"warden: crash-probe pid=%d exited code=Some(72)\r\nwarden: crash-probe crashed -> restart 1/3 after 50ms\r\n" % n for n in range(1553, 1557)) + b"warden: crash-probe gave up after 3 restart(s) -- device unavailable (soft)\r\n"        # in joey's boot tests, on purpose
 
 
 class Machine:
@@ -48,7 +50,7 @@ class Machine:
     def __init__(self, kind, card, faults, disk, now):
         self.now, self.kind, self.card, self.f, self.disk = now, kind, card, faults, disk
         self.due, self.order, self.out, self.typed, self.keys, self.wait, self.shut, self.calls = [], 0, b"", b"", [], 1.0, False, 0
-        self.front, self.saved, self.at_ctl = False, True, False; self.stop, self.right, self.reader, self.panel, self.kept, self.count, self.dir, self.second = False, b"", None, False, b"", 0, "?", "?"
+        self.front, self.saved, self.at_ctl = False, True, False; self.stop, self.right, self.reader, self.panel, self.kept, self.count, self.dir, self.second, self.stopped = False, b"", None, False, b"", 0, "?", "?", 0
 
     def power(self, scenario):
         self.began = self.now; m = re.fullmatch(r"(\w+)-(after|at)=(\d+)", scenario); self.plays = f"Some(({m[2].capitalize()}({m[3]}), {m[1].capitalize()}))" if m else "None"
@@ -100,6 +102,17 @@ class Machine:
             yield self.f.get("saves", 5)
             if not self.saved and not self.stop and not self.f.get("dry") and not (self.panel and self.f.get("no saves")): self.touch(); self.saved = True
 
+    def often(self):
+        """`board-owner save-often`."""
+        while not self.stop and self.clock() < self.f.get("ticks", 1e9):
+            if not self.f.get("dry") and not (self.panel and self.f.get("no saves")): self.touch()
+            yield self.f.get("often", 0.6)
+
+    def procs(self):
+        """Who is there: behind the loss neither the server nor its owner, but where one takes a while to end or is started again."""
+        since = self.now - self.stopped; there = not self.stop or since < self.f.get("lingers", 0) or since > self.f.get("again", 9e9); new = self.stop and since > self.f.get("again", 9e9)
+        return b"".join(l.replace(b"12 ", b"99 ") if new else l for l in PS.splitlines(True) if there or not any(b" %s " % w in l for w in (b"cardfs", b"board-owner", *[b"warden"] * (self.kind == "killed"))))
+
     def free(self):
         """Until who is no part of the panel may write to the console: it is shut, and what was kept is out."""
         while self.panel: yield 0.1
@@ -111,12 +124,15 @@ class Machine:
         self.say(b)
 
     def write(self, says):
-        """The program that writes, a number and more a second."""
+        """The program that writes, a number and more a second. Behind the loss the server still takes its lines, and it goes on to the next big file."""
         lines, second, k = self.dir + "/lines", self.second, 0; self.disk.setdefault(second, b"nobody has written to it\r\n" if second.startswith(t.CUT) else b"")
         while True:
             for i in range(1, 9):
                 if self.stop:
-                    yield 4
+                    for j in range(i, 9):
+                        if says and self.count < self.f.get("mute", 9999): self.say(b"w %d %d\r\n" % (k + 1, j))
+                        if self.f.get("keeps"): self.disk[lines] += b"%d %d %d\r\n" % (k + 1, j, self.clock()); self.disk[second] += b"%d %d\r\n" % (k + 1, j)
+                        yield 0.8
                     if self.f.get("no error"): self.front = False; return
                     yield from self.free()
                     self.say(self.f.get("error", b"ut: > %s/a: open failed: I/O error\r\n" % self.dir.encode()) + (PROMPT if self.front else b"")); self.front = False; return
@@ -154,7 +170,7 @@ class Machine:
             if self.f.get("gives up"): yield self.f["gives up"]
             else: yield from self.log(WHY[kind])
         yield self.f.get("goes on", 0.1)
-        self.stop = True
+        self.stop, self.stopped = True, self.now
         if self.f.get("last write"): self.start(self.more(self.f["last write"]))
         if early := self.f.get("speaks first") and not self.f.get("gives up"): pass
         if kind in ("high", "silent") or kind == "panel" and self.f.get("owner speaks"):
@@ -179,7 +195,7 @@ class Machine:
         """What one command says, and its status."""
         if line == b"cd /ctl": self.at_ctl = True; return b"", 0
         if line == b"cat procs" and not self.at_ctl: return b"cat: procs: no such file\r\n", 1
-        if line == b"cat procs": return self.f.get("ps", lambda b: b)(b"".join(l for l in PS.splitlines(True) if not (self.stop and any(b" %s " % w in l for w in (b"cardfs", b"board-owner", *[b"warden"] * (self.kind == "killed")))))), 0
+        if line == b"cat procs": return self.f.get("ps", lambda b: b)(self.procs()), 0
         if line == b"date +%s": return b"%d\r\n" % self.f.get("date", lambda x: x)(self.clock()), 0
         if m := re.fullmatch(rb"cat (\S+)", line):
             p = m[1].decode()
@@ -193,7 +209,7 @@ class Machine:
     def console(self):
         yield 1
         play = self.plays.encode(); trial = self.kind == "trial"
-        self.say(b"warden: power-key pid=5 up (READY) without a button\r\n" + (b"" if trial else b"board-owner: QEMU ONLY: the firmware is made up, Scenario(" + play + b")\r\n" + ASKED)
+        self.say((CRASHES if self.kind == "first" else b"") + b"warden: power-key pid=5 up (READY) without a button\r\n" + (b"" if trial else b"board-owner: QEMU ONLY: the firmware is made up, Scenario(" + play + b")\r\n" + ASKED)
                  + b"warden: cardfs pid=12 up (READY) -> serving /srv/card" + (b"" if trial else b" with board-owner pid=13") + b"\r\njoey: warden resident (keeps no compositor)\r\n")
         yield 36
         self.say(b"Thylacine login: ")
@@ -219,6 +235,7 @@ class Machine:
                 self.say(c + b"\n" + (b"[1] 238\r\n" + PROMPT if m[3] else b""))
                 if m[1] == b"filler": self.start(self.fill(c.split()[2].decode()))
                 else: self.second, self.front = m[2].decode()[1:], not m[3]; self.start(self.write(self.kind not in ("late", *t.STOPS)))
+            elif c.startswith(b"board-owner save-often " + self.dir.encode() + b"/often &"): self.say(c + b"\n[2] 239\r\n" + PROMPT); self.start(self.often())
             elif c.startswith(b"echo kill > /proc/7/ctl"): self.say(c + b"\n"); self.start(self.lose(self.f.get("dead", 0.1)))
             elif c == b"fshalt\r":
                 self.stop = True
@@ -269,9 +286,8 @@ def begun(program, kind, faults, disk, chain, given, folder, now):
     tree = folder / "tree"; card, ramfs, out = folder / "card", folder / "ramfs", folder / f"out-{now:.0f}"
     if not tree.exists():
         (tree / "tools").mkdir(parents=True); (tree / "build/kernel").mkdir(parents=True); ramfs.write_bytes(ARCHIVE); card.touch(); os.utime(card, (now - 9e6,) * 2)
-        (tree / "tools/board-boots.py").write_text("import sys\nq = sys.modules['made_up']\nfor n in ('fdt', 'CASES', 'scanned', 'prop', 'Lines', 'Debugger'): globals()[n] = getattr(q, n)\n")
         (folder / "lines").write_text("true\nfalse\ncat /nowhere\n")
-    (tree / "build/kernel/thylacine.bin").write_bytes(faults.get("kernel", KERNEL)); ramfs.write_bytes(faults.get("archive", ARCHIVE))
+    (tree / "tools/board-boots.py").write_text(faults.get("starter", STARTER)); (tree / "build/kernel/thylacine.bin").write_bytes(faults.get("kernel", KERNEL)); ramfs.write_bytes(faults.get("archive", ARCHIVE))
     m = Machine(kind, card, faults, disk, now); q = Qemu(m); told = io.StringIO(); path, argv = sys.path[:], sys.argv
     program.time, program.subprocess, sys.modules["made_up"] = m, q, q; os.environ["TYPED"] = str(folder / "lines"); before = chain.read_text() if chain.exists() else None
     sys.argv = ["boots", *map(str, (tree, ramfs, out, faults.get("card", card), chain)), kind, *([str(given)] if given else [])]
@@ -282,7 +298,7 @@ def begun(program, kind, faults, disk, chain, given, folder, now):
     text = told.getvalue(); last = (text.splitlines() or [""])[-1]; after = chain.read_text() if chain.exists() else None; old, new = json.loads(before or "[]"), json.loads(after or "[]"); n = re.search(rf"^{kind}, (?:[a-z]+(?:-at=(\d+)|-after=2)?), \d+ starts before", text)
     if isinstance(code, str): got = code if new == old + [{"case": kind, "failed": "it was cut off", **SUMS}] * ("cut off" in faults) else f"a start without a verdict left this in the chain: {new[len(old):]}"
     elif last.startswith(f"BOARD-OWNER FAIL {kind} ") and code == 1: got = last[18 + len(kind):] if new == old + [{"case": kind, "failed": last[18 + len(kind):], **SUMS}] else "a FAIL that is not written down"
-    elif code != ("deaf" in faults) or last != (f"BOARD-OWNER PASS {kind} kernel {SUMS['kernel']} archive {SUMS['archive']} judge {SUMS['judge']} behind {' '.join('FAILED:' + x['case'] if 'failed' in x else x['case'] for x in old) or 'nothing'}" if kind != "trial" else last) or not n: got = f"a verdict that is none: {code} {last}"
+    elif code != ("deaf" in faults) or last != (f"BOARD-OWNER PASS {kind} kernel {SUMS['kernel']} archive {SUMS['archive']} judge {SUMS['judge']} starter {SUMS['starter']} behind {' '.join('FAILED:' + x['case'] if 'failed' in x else x['case'] for x in old) or 'nothing'}" if kind != "trial" else last) or not n: got = f"a verdict that is none: {code} {last}"
     elif why := odd(q, kind, int(n[1] or 0), ramfs): got = why
     elif new[:-1] != old or "failed" in new[-1] if kind not in ("first", "last", "trial") else new != old: got = "the file of the chain is not the one before and this start"
     else: got = "ok" if kind != "trial" else last
@@ -290,7 +306,7 @@ def begun(program, kind, faults, disk, chain, given, folder, now):
     return got, text + (timed.read_text() if timed.exists() else ""), m
 
 
-SUMS = {"kernel": hashlib.sha256(KERNEL).hexdigest(), "archive": hashlib.sha256(ARCHIVE).hexdigest(), "judge": hashlib.sha256(SOURCE.encode()).hexdigest()}
+SUMS = {"kernel": hashlib.sha256(KERNEL).hexdigest(), "archive": hashlib.sha256(ARCHIVE).hexdigest(), "judge": hashlib.sha256(SOURCE.encode()).hexdigest(), "starter": hashlib.sha256(STARTER.encode()).hexdigest()}
 OLD = {"case": "high", "dir": "/home/michael/own-high-1", "second": t.CUT + "/early", "before": 3, "bytes": 40, "need": 20, "last": 30, "needbig": 2, "lastbig": 3, "shell": 40.0, "writes": 60.0, **SUMS}
 QUIET = {**OLD, "case": "panel", "second": OLD["dir"] + "/second", "need": 0, "last": 0, "needbig": 0, "lastbig": 0, "until": 121}       # what a start under the panel leaves: nobody said a number
 
@@ -318,10 +334,10 @@ def other(b): return b.replace(b"12 ", b"99 ")
 
 
 class later:
-    """The first answer as it is, and each one behind it changed. Each start of a machine counts from the beginning."""
-    def __init__(self, change): self.change, self.asked = change, 0
-    def fresh(self): return later(self.change)
-    def __call__(self, x): self.asked += 1; return x if self.asked == 1 else self.change(x)
+    """The first answers as they are, and each one behind them changed. Each start of a machine counts from the beginning."""
+    def __init__(self, change, first=1): self.change, self.first, self.asked = change, first, 0
+    def fresh(self): return later(self.change, self.first)
+    def __call__(self, x): self.asked += 1; return x if self.asked <= self.first else self.change(x)
 
 
 L = "/lines"
@@ -337,9 +353,10 @@ CASES = [
     ("nothing before", "last", {"files": kept(), "after": []}, "exit: no start before in "), ("nothing before but a start that failed", "last", {"files": kept(), "after": {"case": "high", "failed": "why", **SUMS}}, "exit: no start before in "),
     ("a clock that is set", "stuck", {"set by": 1}, "this host's clock was set meanwhile"), ("a clock that is a little off", "stuck", {"set by": 0.1}, "ok"),
     ("a card that is no file", "high", {"card": "/dev/null"}, "exit: /dev/null is no file"),
-    ("another kernel", "last", {"files": kept(), "kernel": b"another"}, "exit: another kernel, archive or judge in ['high']"),
-    ("another archive", "last", {"files": kept(), "archive": b"another"}, "exit: another kernel, archive or judge in ['high']"),
-    ("another judge", "last", {"files": kept(), "after": {**OLD, "judge": "0" * 64}}, "exit: another kernel, archive or judge in ['high']"),
+    ("another kernel", "last", {"files": kept(), "kernel": b"another"}, "exit: another kernel, archive, judge or starter in ['high']"),
+    ("another archive", "last", {"files": kept(), "archive": b"another"}, "exit: another kernel, archive, judge or starter in ['high']"),
+    ("another starter", "last", {"files": kept(), "starter": STARTER + "\n"}, "exit: another kernel, archive, judge or starter in ['high']"),
+    ("another judge", "last", {"files": kept(), "after": {**OLD, "judge": "0" * 64}}, "exit: another kernel, archive, judge or starter in ['high']"),
     ("a start that failed is not looked at", "last", {"files": kept(), "after": [OLD, {"case": "panel", "failed": "why", **SUMS}]}, "ok"),
     ("nothing but a start that failed", "high", {"AT": None, "after": [{"case": "high", "failed": "why", **SUMS}]}, "exit: no start before, so AT has to be given"),
     ("QEMU stays", "last", {"files": kept(), "qemu stays": 1}, "the console is closed, and QEMU has not ended"),
@@ -364,7 +381,9 @@ CASES = [
     ("another notice behind the panel", "late", {"ps": later(lambda b: b.replace(b"17 ", b"18 "))}, "behind it [12, 13, 18]"),
     ("its owner ended under the panel", "late", swap(b"CONFERRING", ENDED % (b"child", 13) + b"CONFERRING"), "warden: child pid=13 exited"),
     ("a driver ended under the panel", "late", swap(b"CONFERRING", ENDED % (b"power-key", 5) + b"CONFERRING"), "warden: power-key pid=5 exited"),
-    ("a clock that jumps under the panel", "late", {"date": later(lambda x: x + 20)}, "s are sure: the clocks"),
+    ("a clock that jumps under the panel", "late", {"date": later(lambda x: x + 20, 6)}, "s are sure: the clocks"),
+    ("a clock that jumps", "high", {"date": later(lambda x: x + 2, 3)}, "the guest's clock does not go as ours does"),
+    ("a card that is written every 14 s under the panel", "late", {"saves": 14}, "nothing was lost, and the card was not written for"),
     ("a writer that hardly began", "late", {"stops": 5}, "the writer has written 5 lines"),
     ("a reason under the panel", "late", swap(b"CONFERRING", WHY["stuck"] + b"CONFERRING"), "warden: slot watch ended"),
     ("another server than the Warden named, late", "late", {"ps": other}, "the Warden named [12, 13], and /ctl/procs has [99, 13"),
@@ -373,12 +392,15 @@ CASES = [
     ("a user without the right", "high", swap(b"CONFERRING IMPERIUM", b"nothing pending -- press Enter"), "no imperium for this user"),
     ("another scenario", "high", swap(b"High", b"Refused"), "the owner plays"), ("behind so many answers", "high", swap(b"At(", b"After("), "the owner plays"),
     ("a guest's clock that is behind", "high", {"slow clock": 7}, "ok"), ("a guest's clock that is behind, panel", "panel", {"slow clock": 7}, "ok"),
-    ("a guest that goes wrong too late", "high", {"late by": 4}, "and by the guest's clock from"), ("a guest that goes wrong too early", "high", {"late by": -3}, "and by the guest's clock from"),
+    ("a guest that goes wrong too late", "high", {"late by": 1.9}, "and by the guest's clock from"), ("a guest that goes wrong too early", "high", {"late by": -0.9}, "and by the guest's clock from"),
     ("a server that is still there", "high", {"ps": later(lambda b: b + b"12    7    cardfs    ALIVE    3    172\r\n")}, "cardfs is alive 1 times in /ctl/procs"),
     ("another server", "killed", {"ps": later(lambda b: b + b"99    1    cardfs    ALIVE    3    172\r\n")}, "cardfs is alive 1 times in /ctl/procs"),
     ("an owner that is still there", "panel", {"ps": later(lambda b: b + b"13    7    board-owner    ALIVE    3    172\r\n")}, "board-owner is alive 1 times in /ctl/procs"),
     ("a Warden that is still there", "killed", {"ps": later(lambda b: b + b"7    1    warden    ALIVE    3    172\r\n")}, "warden is alive 1 times in /ctl/procs"),
     ("a Warden that is gone, too", "stuck", {"ps": later(lambda b: b.replace(b"warden    ALIVE", b"warden    ZOMBIE"))}, "warden is alive 0 times in /ctl/procs"),
+    *((f"a server that is started again {n} s later, and says nothing, {k}", k, {"again": n}, "cardfs is alive 1 times in /ctl/procs") for k, n in (("stuck", 1), ("high", 5), ("panel", 9), ("killed", 15))),
+    ("a server that takes two seconds to end", "killed", {"lingers": 2}, "ok"), ("a server that takes six seconds to end", "killed", {"lingers": 6}, "cardfs is alive 1 times in /ctl/procs"),
+    ("a notice that has said it and ends", "high", swap(WORDS, WORDS + b"joey: DAEMON EXITED: card-notice pid=17 status=0\r\n"), "ok"), ("a notice that ends badly", "high", swap(WORDS, WORDS + b"joey: DAEMON EXITED: card-notice pid=17 status=1\r\n"), "card-notice pid=17 status=1"),
     ("a list that has nobody", "killed", {"ps": later(lambda b: b"")}, "joey is alive 0 times in /ctl/procs"),
     ("a server that is started again", "high", swap(GONE, GONE + b"warden: cardfs pid=99 up (READY) -> serving /srv/card with board-owner pid=98\r\n"), "warden: cardfs pid=99 up"),
     ("a server that is started again, panel", "panel", swap(GONE, GONE + b"warden: cardfs pid=99 up (READY) -> serving /srv/card with board-owner pid=98\r\n"), "warden: cardfs pid=99 up"),
@@ -386,6 +408,7 @@ CASES = [
     ("a Warden that crashes behind the loss", "stuck", swap(GONE, GONE + b"joey: DAEMON EXITED: warden pid=7 signal=11\r\n"), "warden pid=7 signal=11"),
     ("a server that says that it was not clean", "silent", swap(GONE, GONE + b"cardfs: NOT CLEAN: 3 requests\r\n"), "cardfs: NOT CLEAN"),
     ("a writer that ends at the system's file", "high", {"error": b"ut: >> /var/lib/power-cut/early: open failed: I/O error\r\n"}, "ok"),
+    ("a writer that ends in the middle of a big file", "high", {"error": b"cat: write error: I/O error\r\n"}, "ok"),
     ("an I/O error of something else", "high", {"error": b"ut: >> /home/michael/.history: open failed: I/O error\r\n"}, "the writer did not end by an I/O error"),
     ("a writer that was dead", "panel", {"no error": 1}, "the writer did not end by an I/O error"), ("a writer that was dead, high", "high", {"no error": 1, "say": lambda b: b}, "the writer did not end by an I/O error"),
     ("joey behind a prompt", "killed", swap(KILLED, PROMPT + KILLED), "ok"),
@@ -455,6 +478,10 @@ CASES = [
     # under the panel
     ("a Warden that speaks before it stops", "panel", {"speaks first": 1}, "s behind the loss, while the panel was open"),
     ("a Warden that speaks before it stops, and gives up", "panel", {"speaks first": 1, "gives up": 8}, "s behind the loss, while the panel was open"),
+    *((f"a Warden that speaks, and stops the server {n} s later, {by}", "panel", {"speaks first": 1, "gives up": n, "late by": by}, "s behind the loss, while the panel was open") for n in (3, 5) for by in (0.05, 0.5, 0.95)),
+    ("a card that is written too seldom under the panel", "panel", {"often": 7}, "under the panel the card was not written for"),
+    ("a card that is quiet a little before the loss", "panel", {"saves": 999, "ticks": 140}, "s before the slot was lost"),
+    *((f"lost {by} s into the second, {k}", k, {"late by": by}, "ok") for k in ("panel", "panel-stuck") for by in (0.05, 0.5, 0.95)),
     ("a Warden that speaks before it stops at its deadline", "panel-stuck", {"speaks first": 1}, "s behind the loss, while the panel was open"),
     ("a Warden that speaks before it stops, and a dead writer", "panel", {"speaks first": 1, "stops": 118}, "the writer did not end by an I/O error"),
     ("a Warden that speaks into a log with room", "panel", {"speaks first": 1, "fill": 50}, "the kernel's log was not full under the panel"),
@@ -545,10 +572,12 @@ CHAINS = [
     ("what was written 16 s before is not there, panel-stuck", [("panel-stuck", {"forgets": 20}), ("last", {})], "have to be there"),
     ("what was said 10 s before the end, and the sentence comes later", [("stuck", {"notice": 2.4, "forgets": 13}), ("last", {})], "ok"),
     ("a start behind one that failed", [("high", {"notice": 5, "wants": "1 s are at once"}), ("high", {"AT": 94}), ("last", {})], "ok"),
+    ("what was written behind the sentence is there", [("high", {"keeps": 1, "forgets": 0}), ("last", {})], "lines, and the last that was said is"),
+    ("a writer that stood still once, panel", [("panel", {"stalls": 41, "forgets": 10}), ("last", {})], "s behind the one before, and so nothing says what has to be there"),
     ("lines are not there, late", [("late", {"forgets": 8}), ("last", {})], "lines, and number"),
     ("one more try behind a FAIL", [("high", {}), ("stuck", {"notice": 5, "wants": "11 s are at once"}), ("stuck", {}), ("last", {})], "ok"),
     ("a start that was cut off", [("high", {}), ("stuck", {"cut off": 1, "wants": "exit: cut off"}), ("last", {})], "ok"),
-    ("another kernel in a chain", [("high", {}), ("last", {"kernel": b"another"})], "exit: another kernel, archive or judge in ['high']"),
+    ("another kernel in a chain", [("high", {}), ("last", {"kernel": b"another"})], "exit: another kernel, archive, judge or starter in ['high']"),
 ]
 GIVEN = {"high": 94, "silent": 94, "stuck": 94, "panel": 146, "panel-stuck": 146}
 
@@ -581,13 +610,13 @@ ALL = [(name, [(kind, faults)], want) for name, kind, faults, want in CASES] + C
 FAULTS = [
     # the bounds
     ('"no answer comes", 5)', '"no answer comes", 7)'), ('"the slot is switched", 1)', '"the slot is switched", 4)'), ('"it stands still", 11)', '"it stands still", 14)'), ('"killed": (None, 2)', '"killed": (None, 4)'), ('"panel": (None, 5)', '"panel": (None, 22)'), ('"panel-stuck": (None, 5)', '"panel-stuck": (None, 22)'),
-    ('STOPS, OPEN = {"panel": 2,', 'STOPS, OPEN = {"panel": 6,'), ('"panel-stuck": 11}, {', '"panel-stuck": 16}, {'), ('{"panel": 25,', '{"panel": 5,'), ('"panel-stuck": 15}', '"panel-stuck": -9}'),
+    ('OFTEN = {"panel": 1,', 'OFTEN = {"panel": 3,'), ('"panel-stuck": 11}, {', '"panel-stuck": 16}, {'), ('{"panel": 25,', '{"panel": 5,'), ('"panel-stuck": 15}', '"panel-stuck": -9}'), ('"panel-stuck": 15}, 3 ', '"panel-stuck": 15}, 9 '), ("LATE, SLACK = 60, 25, 2200, 8", "LATE, SLACK = 60, 25, 2200, 20"),
     ('LIMIT, HOLD, QUIET, OLD = int(os.environ.get("LIMIT", 900)), 30, 20, 10.0', "LIMIT, HOLD, QUIET, OLD = 100, 30, 3, 10.0"), ("30, 20, 10.0", "10, 20, 10.0"), ("30, 20, 10.0", "30, 20, 12.0"), ("30, 20, 10.0", "30, 20, 8.0"),
-    ("WRITE, LOOK, LATE = 60, 25,", "WRITE, LOOK, LATE = 5, 0,"), ("60, 25, 2200", "60, 25, 100"), ("n < KEPT - FILL", "n < KEPT - 2 * FILL"), ("KEPT, FILL, SOON, FULL = 8192, 24, 8, 15", "KEPT, FILL, SOON, FULL = 8192, 24, 8, 5"), ("KEPT, FILL, SOON, FULL = 8192,", "KEPT, FILL, SOON, FULL = 4096,"),
+    ("LATE, SLACK = 60, 25,", "LATE, SLACK = 5, 0,"), ("60, 25, 2200", "60, 25, 100"), ("n < KEPT - FILL", "n < KEPT - 2 * FILL"), ("KEPT, FILL, SOON, FULL = 8192, 24, 8, 15", "KEPT, FILL, SOON, FULL = 8192, 24, 8, 5"), ("KEPT, FILL, SOON, FULL = 8192,", "KEPT, FILL, SOON, FULL = 4096,"),
     ('rec["typed"] > 2', 'rec["typed"] > 25'), ('lost[1] + STOPS[rec["case"]] + OLD + 1', 'lost[1]'), ("opens - c.now() < 25", "opens - c.now() < 0"), ("max(8, 4 * usual)", "max(25, 4 * usual)"), (" or len(over) < (after - before) / (4 * max(usual, 1))", ""), ("HOLD - 8", "HOLD - 28"),
     ("len(gaps) < 8", "len(gaps) < 2"), ("max(behind) <= max(early)", "max(behind) < max(early)"), ("len(old) < 8 or", "len(old) < 2 and"), ("quiet > OLD", "quiet > 4 * OLD"), ("set_by) > 0.2", "set_by) > 2"),
-    ("last > lost[1] + STOPS[case]", "last > lost[1] + STOPS[case] + 9"), ("last < lost[0] - OLD", "last < lost[0] - 3 * OLD"), ("last < lost[0] - OLD", "last < lost[0]"), ("w[-1][0] < first - 8", "w[-1][0] < first - 80"), ("first - last > OLD", "first - last > 60"),
-    ("lost[0] - 0.5 <= wrong", "lost[0] - 9 <= wrong"), ("wrong[0][0] <= lost[1] + 0.5", "wrong[0][0] <= lost[1] + 9"), ('rec["at"] - one[1], ', 'rec["at"], '), ('rec["at"] - one[0] + 1', 'rec["at"] + 1'),
+    ("last > lost[1] + STOPS[case]", "last > lost[1] + STOPS[case] + 9"), ("last < lost[0] - OFTEN", "last < lost[0] - 9 * OFTEN"), ("last < lost[0] - OFTEN", "last < lost[0]"), ("w[-1][0] < first - 8", "w[-1][0] < first - 80"), ("first - last > OLD", "first - last > 60"),
+    ("lost[0] - 0.5 <= wrong", "lost[0] - 1.5 <= wrong"), ("wrong[0][0] <= lost[1] + 0.5", "wrong[0][0] <= lost[1] + 1.5"), ("for _ in range(6)", "for _ in range(1)"), ("max(least), min(most)\n", "min(least), max(most)\n"), ("quiet = max(", "quiet = min("), ('rec["at"] - one[1], ', 'rec["at"], '), ('rec["at"] - one[0] + 1', 'rec["at"] + 1'),
     # what is counted and compared
     ("len(got) > last + 1", "len(got) > last + 2"), ("len(got) < need", "len(got) < need - 1"), ("if last and len(got)", "if 0 and len(got)"), ("rows[need - 1][0] - 1 if need", "rows[need - 1][0] - 2 if need"), ("times[-1] + gap < until", "times[-1] < until"), ("times[-1] + gap < until", "times[-1] + gap < until - 1"), (" if (a[1] == 8) == (rows[-1][1] == 8)", ""),
     ("need = sum(x < until for x in times)", "need = 0"), ("sum(x < until for x", "sum(x <= until + 1 for x"), (" + max(0, last + 1 - lost[1]) - OLD", " - OLD"), (" + max(0, last + 1 - lost[1]) - OLD", " - 2 * OLD"), (" + max(0, last + 1 - lost[1]) - OLD", ""),
@@ -606,6 +635,7 @@ FAULTS = [
     # where it looks, and what for
     ('(rb"warden: power-key pid=\\d+ up \\(READY\\) without a button\\r?\\n", "the keeper of a shutdown"), ', ""), (', ("joey: warden resident (keeps no compositor)", "a Warden that stays")', ""),
     ("if (now := there(c, rec)) != pids: raise", "if there(c, rec) is pids: raise"), ("early, under, behind = took(c, 0, opened), took(c, opened, closed)", "early, under, behind = took(c, 0, opened), []"), ("filled[1] < int(after) or", ""), ("finditer(c.all, at, word.start() if word else at)", "finditer(c.all, 0, word.start() if word else at)"), ("finditer(c.all, at, word.start() if word else at)", "finditer(c.all, at)"),
+    ("c.rest(3); left =", "left ="), ("c.rest(3); left =", "c.rest(9); left ="), ("    left()            #", "    #"), ("t > until", "0"), ("(?!crash-probe )", ""), ("card-notice pid=\\d+ status=0", "card-notice pid=\\d+ status="), ("(?:\" + CODE + rb\")*cat: write error", "cat: x"),
     ("HEAD + rb\"warden: slot watch", "rb\"\\nwarden: slot watch"), ("HEAD + rb\"warden: \\S+ pid", "rb\"\\nwarden: child pid"), ("HEAD + rb\"joey: DAEMON", "rb\"\\njoey: DAEMON"), ("last > sentence", "last > sentence + 1"), ("c.all.index(b\"slot watch ended\") > ", "0 > "), ("(?: before SAME)?", ""), ("exited|reaped", "exited"),
     ("c.bad = LOST", "c.bad = re.compile(NEVER)"), ("(?:warden|cardfs|board-owner|joey: DAEMON EXITED): (?!\" + MAY", "(?:warden|cardfs|board-owner): (?!\" + MAY"), ("(?:warden|cardfs|board-owner|joey: DAEMON EXITED): (?!\" + MAY", "(?:warden|board-owner|joey: DAEMON EXITED): (?!\" + MAY"),
     ('gone=("cardfs", "board-owner", *', 'gone=("cardfs", *'), ('gone=("cardfs", "board-owner", *', 'gone=("board-owner", *'), ('"board-owner", *["warden"] * (case == "killed"))', '"board-owner")'), ('alive(c, "joey", *["warden"] * (case != "killed"), ', 'alive(c, "joey", '), ('alive(c, "joey", *["warden"] * (case != "killed"), ', 'alive(c, *["warden"] * (case != "killed"), '),
