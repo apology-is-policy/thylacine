@@ -23,6 +23,36 @@ needed the operator.
 
 ---
 
+## 2026-12-29 -- Leda and Astra: what people are told when both disks go away
+
+On the uConsole the system and the files of its people lie on one SD card, behind one program. When that program ends, both disks are gone until the next start. Until now a line in the log said so, and nobody reads the log.
+
+**What the operator decided.** The sentence (vote 48, Astra's): "Both disks are unavailable until restart. Unsaved changes may be lost." The place (vote 49): on the text console, and as one dark red strip at the top of both screens, the session's and the trusted one. The way to the compositor (vote 50): a fourth kind of Lictor's news, which a program has to ask for.
+
+**How it works.** The news is the end of a pipe that nobody ever writes to. Its writers are held by the Warden and the card's server alone, so with the last of them no command can go to the card any more. Nobody has to notice a death, look up a number or send a message, and no program of a session can say it.
+
+**Who made what.** Leda: the pipe in joey, the program for the text console, the server's end, the strip of the normal session, the three scenarios. Astra: the Warden, Lictor's latch and strip, the news, the lever that makes a loss up for a guest.
+
+**The wrong turns.**
+
+- *One pixel.* At 200 per cent my strip put the sentence one pixel to the right of Lictor's, which centres it in whole pixels of the layout. Found while planning how a scenario would compare the two; no test had asked. A host test holds the two beside each other at six widths now.
+- *A line that is not always said.* `ls-gfx-card-lost` failed in its first guest before it had looked at anything: it waited for "lictor: trusted screen WxH", which Lictor says at an unusual size or scale only. The made-up machine that I had tried it on said the line because I had written it so. It says its lines as the source does now.
+- *A control that a zero switched off.* `lc_never` refuses the sentence in every other scenario. The lever set to 0 means off, and took the control away as well. Astra found it.
+- *A line before its picture.* The compositor wrote that the strip went up, and painted it behind that. Astra again.
+
+**The review.** Round 60 over both halves (Opus xhigh: another family than Astra's half, the same as mine): nothing of the first three severities, six P3, all cured.
+
+- *"Retried", said a comment, and nothing did.* With no memory for a screen at the moment of the loss the strip did not come, and the log said that it went up. The same hole stood under every menu that opens over a surface with the display to itself. It is asked for again every second now, and the line comes when the strip is there.
+- *A sentence said to nobody.* joey started the console's helper before the console's renderer listened. The helper speaks once.
+- *A full table.* joey's list of daemons had eight places, and this was the eighth. I had told the operator that at most five were in use: I had counted the calls that I had looked at.
+- *A writer too many.* The Warden kept its end of the pipe for the server's whole life, where it could only delay the news. The reviewer and I found it apart from each other, and Astra closes it behind the readiness line now.
+
+**What was run.** The Mac, everything joined with main a6fccb383 (b26863f80): suite 3499 of 3502 with three skipped, `ls-ci`, `ls-gfx-panes`, three scenarios with a made-up loss, every pixel of the strips compared with the baked picture, and three graphical ones without a loss. The console's scenario twice more with a faulty compositor (8091b71da): one that finds no memory for a screen three times shows the strip behind the third refusal, one that never asks again turns the scenario red. The emulated Raspberry Pi 4, with the two real writers and a real end of the server: a Warden with a spoilt word started no driver; two ordinary starts with a long read and a shutdown never had the sentence; with the server killed it came 0.2 s later, with the card pulled out 1.7 s later, each time once. That was the Warden that kept its writer. With the one that lets go behind its readiness line (b26863f80): two ordinary starts, a long read and a shutdown without the sentence, and the killed server's sentence 0.2 s later, once. GitHub (b26863f80 with main a6fccb383; the operator allowed one public throwaway branch): of 106 host programs 72 green, 20 skipped for want of the musl tree, 14 red, the same 14 and with the same words as in the run before, each for a tool that the machine there has not. Among the green: 338 planted faults in the card's driver and server, 85 in the owner of the slot, 28 in the notice, the Warden's and the prompt's. The 13 reds that can run on the Mac and the 20 skipped were green there. `test-netd-faults` not run (nothing in `usr/netd` changed).
+
+**Open.** In one start on the emulated Pi three requests to the card took 5, 10 and 27 seconds, the day before one took 3. Nothing was lost, and nobody knows why yet. The card's server names a slow request now, and the next run writes down what the Pi's own card did in the same seconds. There is a suspect with a time: once a day that Pi writes its idle compressed memory into a swap file on the same microSD, it did so at 14:51:16Z, and the first of the three began about 14:51:22Z. Three starts in the evening had none. A start with such a load in one window alone is to show it; until then the entry stays open.
+
+**What is not covered.** The Warden giving its reader to a Lictor that runs: the Mac's guest has no card, and the emulated Pi has no display that Lictor drives. Each half is shown alone, the joint by host tests only. A Warden that lives and hangs. The real board.
+
 ## 2026-12-29 (aux): the wheel while a program prints, and rows that were shown twice
 
 The Mac runner arc, station 11 (audit and gates), on main 7eec6ca07. Opus 5.6.

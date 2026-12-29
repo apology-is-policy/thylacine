@@ -8,17 +8,17 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use libdriver::Error;
 use libthyla_rs::{t_burrow_attach, t_close, t_pipe, t_poll, t_pread, t_read, t_set_nonblock, t_thread_exit, t_write,
     thread, TPollFd, T_OREAD, T_POLLIN};
-pub use crate::news::{ALL, GPU, INPUT, SEAT};
+pub use crate::news::{ALL, CARD, GPU, INPUT, SEAT};
+use crate::news::{refresh, renew_after_interrupt};
 const STACK: u64 = 16 * 1024;
 /// POSIX EINTR (ERRORS.md).
 const E_INTR: i64 = 4;
-struct Shared { file: i64, wake: i64, interest: u32, bits: AtomicU32, failed: AtomicBool }
+struct Shared { file: i64, wake: i64, interest: u32, bits: AtomicU32, card_lost: AtomicBool, failed: AtomicBool }
 /// Nothing joins the thread: it reads for the life of the process.
 pub struct Watch { wake: i64, shared: &'static Shared }
 impl Watch {
-    /// Watch `interest`. All of it is pending at first, so the first take reads
-    /// every answer once; news from before the broker accepted the connection is
-    /// covered by that.
+    /// Seed only the queryable classes. CARD needs a positive reply,
+    /// which a fresh connection also receives for a past loss.
     pub fn start(interest: u32) -> Result<Self, Error> {
         if crate::news::interest(interest as u64).is_none() { return Err(Error::BadField); }
         let file = crate::rpc_client::open(b"news", T_OREAD)?;
@@ -34,7 +34,8 @@ impl Watch {
             return Err(Error::Hardware);
         }
         let shared = Box::into_raw(Box::new(Shared {
-            file, wake: wake_w, interest, bits: AtomicU32::new(interest), failed: AtomicBool::new(false),
+            file, wake: wake_w, interest, bits: AtomicU32::new(refresh(interest)),
+            card_lost: AtomicBool::new(false), failed: AtomicBool::new(false),
         }));
         // SAFETY: `watch` is a C-ABI function of one u64 that never returns; its
         // argument is the Shared, leaked for the life of the process once the thread
@@ -60,7 +61,9 @@ impl Watch {
         while unsafe { t_read(self.wake, bytes.as_mut_ptr(), bytes.len()) } > 0 {}
         self.shared.bits.swap(0, Ordering::AcqRel)
     }
-    /// The read failed: no more news will come. Every class was made pending once.
+    /// Only a complete reply sets this bit. Taking a wake never clears it.
+    pub fn card_lost(&self) -> bool { self.shared.card_lost.load(Ordering::Acquire) }
+    /// The read failed. Only the queryable classes were made pending.
     pub fn failed(&self) -> bool { self.shared.failed.load(Ordering::Acquire) }
     /// Park until there is news to take.
     pub fn wait(&self) {
@@ -72,15 +75,33 @@ impl Watch {
 extern "C" fn watch(arg: u64) {
     // SAFETY: `arg` is the Shared leaked by `start`, alive for the process.
     let s = unsafe { &*(arg as *const Shared) };
+    // Only this thread operates on the remote descriptor. The shared
+    // slot is the initial handoff, never consulted again after renewal.
+    let mut file = s.file;
+    let mut heard_card = false;
     loop {
         let mut reply = [0u8; 4];
         // SAFETY: a read into a local buffer; the offset names the interest.
-        let n = unsafe { t_pread(s.file, reply.as_mut_ptr(), reply.len(), s.interest as i64) };
-        // A note can interrupt the read after the broker answered it, and the
-        // answer is gone with it: everything is pending again, and reading goes on.
+        let n = unsafe { t_pread(file, reply.as_mut_ptr(), reply.len(), s.interest as i64) };
         let interrupted = n == -E_INTR;
-        let failed = n != 4 && !interrupted;
-        let bits = if n == 4 { u32::from_le_bytes(reply) & s.interest } else { s.interest };
+        let mut failed = n != 4 && !interrupted;
+        let bits = if n == 4 { u32::from_le_bytes(reply) & s.interest } else { refresh(s.interest) };
+        if bits & CARD != 0 {
+            heard_card = true;
+            s.card_lost.store(true, Ordering::Release);
+        }
+        if interrupted && renew_after_interrupt(s.interest, heard_card) {
+            // The broker may already have marked the fact told. Keep
+            // exactly one connection, with a new per-reader history.
+            // SAFETY: sole owner, no read remains in flight.
+            if unsafe { t_close(file) } < 0 {
+                failed = true;
+            } else if let Ok(next) = crate::rpc_client::open(b"news", T_OREAD) {
+                file = next;
+            } else {
+                failed = true;
+            }
+        }
         if failed { s.failed.store(true, Ordering::Release); }
         s.bits.fetch_or(bits, Ordering::Release);
         // After the bits, so the woken take finds them. Refused only while the pipe

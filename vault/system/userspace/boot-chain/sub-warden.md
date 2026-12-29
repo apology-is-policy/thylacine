@@ -9,6 +9,7 @@ code:
   - usr/warden/src/card.rs
   - usr/warden/src/board.rs
   - usr/warden/src/cm4.rs
+  - usr/warden/src/notice.rs
   - usr/warden/examples/cm4-query.rs
   - usr/warden/examples/cm4-read.rs
   - usr/warden/examples/qemu-read.rs
@@ -29,6 +30,7 @@ design:
   - docs/BOARD-STORAGE-DESIGN.md sections 4, 6-8 and 11
   - docs/BOARD-MEMORY-DESIGN.md section 20
   - docs/BOARD-CARD-WARDEN.md
+  - docs/BOARD-CARD-LOSS.md
   - docs/POWER-DESIGN.md section 7
   - docs/MENAGERIE.md sections 3-6
   - docs/COMPOSITOR-SUPERVISION.md section 3
@@ -36,6 +38,32 @@ design:
 created: 2026-08-04
 updated: 2026-12-29
 ---
+## The two writers for the card (private branch, 2026-12-29)
+
+Before driver discovery, validate joey's profile and the empty FIFO
+pair by identity and direction. The Warden alone holds the stdin
+writer for [[sub-cardfs]]. On a boot with both disks on the card,
+the two processes share a second writer only at startup. Neither
+ever writes. Retire the notice writer on 4 immediately after the
+readiness write, on success or error, or on earlier rollback. Never
+close it again, even if a later open reuses that slot. Only cardfs
+holds the notice writer in service. An unrelated diagnostic can
+block Warden without holding up EOF when cardfs exits. A confirmed
+exit or loss of tracking retires the stdin writer before reporting.
+Never signal an uncertain PID.
+
+Keep the reader on 3 even after withdrawal. The initial Lictor and
+every restart receive only that end. Only cardfs gets the writer.
+The compositor and keeper get neither. The host checks substitute
+hardware and child processes. Receiving a descriptor alone does
+not draw a warning. The harness exercises a fixture-enabled launch
+and a plain one, including keyless keeper retries. On ARM64 Linux
+all 57 tests passed and the six new notice faults were caught.
+After audit 60 the same suite on the Mac checks descriptor 4 at
+publication, stdout close, logging and the first wait. All 57 tests
+passed and all 98 faults were caught. See BOARD-CARD-LOSS for the
+remaining gates.
+
 ## Private CM4 runs from RAM (2026-12-29)
 
 The only entry for the diagnostic is the `cm4-query` example. It starts

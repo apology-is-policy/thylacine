@@ -9,14 +9,23 @@ use sdhci::{Input, Regs};
 use crate::card::OnCard;
 use crate::{Disks, Hangup, Server, MOST};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Told {
+    pub input: Input,
+    pub read_only: bool,
+    pub notice: bool,
+}
+
 /// What stands behind the grant: `emmc2-hz=LEAST-MOST`, what the controller's input clock lies between, and
 /// `emmc2-io-mv=3300`, the voltage of its lines. Whoever starts the program answers for both. A slot at 1.8 V cannot
-/// be served: the card in it stays there until its power goes. With `read-only` as a third word nothing is written.
-pub fn told(words: &[Option<&str>]) -> Result<(Input, bool), &'static str> {
-    let (rate, volts, read_only) = match words {
-        [Some(rate), Some(volts)] => (rate, volts, false),
-        [Some(rate), Some(volts), Some("read-only")] => (rate, volts, true),
-        _ => return Err("it wants the rate of the controller's clock and the voltage of its lines, then read-only or nothing"),
+/// be served: the card in it stays there until its power goes. With `read-only` as a third word nothing is written. With
+/// `notice=3` descriptor 3 is the end of a pipe that this program holds until it ends, so that people hear of that.
+pub fn told(words: &[Option<&str>]) -> Result<Told, &'static str> {
+    let (rate, volts, read_only, notice) = match words {
+        [Some(rate), Some(volts)] => (rate, volts, false, false),
+        [Some(rate), Some(volts), Some("read-only")] => (rate, volts, true, false),
+        [Some(rate), Some(volts), Some("notice=3")] => (rate, volts, false, true),
+        _ => return Err("it wants the rate of the controller's clock and the voltage of its lines, then read-only or notice=3 or nothing"),
     };
     if *volts != "emmc2-io-mv=3300" {
         return Err("the card's lines are not known to be at 3.3 V: the machine has to be switched off and on");
@@ -27,7 +36,7 @@ pub fn told(words: &[Option<&str>]) -> Result<(Input, bool), &'static str> {
         false => digits.parse::<u32>().map_err(|_| bad),
     };
     let (least, most) = rate.strip_prefix("emmc2-hz=").and_then(|both| both.split_once('-')).ok_or(bad)?;
-    Ok((Input { least: hz(least)?, most: hz(most)? }, read_only))
+    Ok(Told { input: Input { least: hz(least)?, most: hz(most)? }, read_only, notice })
 }
 
 /// The client's end: bytes both ways, as many at a time as it likes.

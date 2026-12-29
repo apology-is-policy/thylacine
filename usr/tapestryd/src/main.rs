@@ -664,6 +664,12 @@ impl Driver for Tapestryd {
                 watch.wait();
                 continue;
             }
+            // Vote 50: told once and for good, and never while an episode is
+            // on. The watch keeps the fact, so it is asked and not the bit.
+            if watch.card_lost() {
+                pending &= !news::CARD;
+                self.comp.disks_are_gone();
+            }
             let drain_input = pending & news::INPUT != 0;
             pending &= !news::INPUT;
             // The keyboard's events come with the seat they are of. With no

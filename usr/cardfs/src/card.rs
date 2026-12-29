@@ -13,11 +13,31 @@ pub struct OnCard<R: Regs> {
     wrong: Option<Error>,
     /// How long the slowest request took. It is told when one takes twice as long, and so not often.
     slowest: u64,
-    slow: bool,
+    /// Which one it was, until it is told.
+    slow: Option<Asked>,
     /// How many repeated transfers were told of. They are told again when there are twice as many.
     repeated: u32,
     /// The pool was open for writing, and is not any more.
     let_go: bool,
+}
+
+/// What a client asked for. Where a slow card is to be told from a slow machine, the line has to say what waited.
+#[derive(Clone, Copy)]
+enum Asked {
+    Read(Which, u64, usize),
+    Write(Which, u64, usize),
+    Settle,
+}
+
+impl fmt::Display for Asked {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let (verb, which, off, len) = match *self {
+            Asked::Read(which, off, len) => ("read", which, off, len),
+            Asked::Write(which, off, len) => ("write", which, off, len),
+            Asked::Settle => return write!(f, "to finish what was written"),
+        };
+        write!(f, "to {verb} {len} bytes at {off} of the {}", match which { Which::System => "system's disk", Which::Pool => "pool" })
+    }
 }
 
 /// What was good only with help.
@@ -80,7 +100,7 @@ impl<R: Regs> OnCard<R> {
     /// The partitions of a card that has been started.
     pub fn new(card: Card<R>) -> Result<OnCard<R>, NoDisks> {
         let [system, pool] = partitions(card.first(), card.sectors()).map_err(NoDisks::Table)?;
-        Ok(OnCard { card, system: Disk::new(system, false), pool: Disk::new(pool, true), wrong: None, slowest: SECOND, slow: false, repeated: 0, let_go: false })
+        Ok(OnCard { card, system: Disk::new(system, false), pool: Disk::new(pool, true), wrong: None, slowest: SECOND, slow: None, repeated: 0, let_go: false })
     }
 
     /// The two disks of the card behind `r`, for reading alone if that is asked for: then no command that writes ever goes to it.
@@ -113,8 +133,8 @@ impl<R: Regs> OnCard<R> {
         if let Some(why) = self.wrong.take() {
             say(format_args!("{why}"));
         }
-        if core::mem::take(&mut self.slow) {
-            say(format_args!("a request took {} s", self.slowest / SECOND));
+        if let Some(asked) = self.slow.take() {
+            say(format_args!("a request took {} s: {asked}", self.slowest / SECOND));
         }
         let now = self.card.repeated();
         if let Some(now) = now.filter(|r| r.0 / 2 >= self.repeated) {
@@ -148,10 +168,10 @@ impl<R: Regs> OnCard<R> {
         }
     }
 
-    fn note<T>(&mut self, r: Result<T, Error>) -> Result<T, ()> {
+    fn note<T>(&mut self, asked: Asked, r: Result<T, Error>) -> Result<T, ()> {
         let took = self.card.took();
         if took >= 2 * self.slowest {
-            (self.slowest, self.slow) = (took, true);
+            (self.slowest, self.slow) = (took, Some(asked));
         }
         r.map_err(|e| self.wrong = Some(e))
     }
@@ -168,17 +188,17 @@ impl<R: Regs> Disks for OnCard<R> {
 
     fn read(&mut self, which: Which, off: u64, buf: &mut [u8]) -> Result<usize, ()> {
         let r = self.disk(which).read(&mut self.card, off, buf);
-        self.note(r)
+        self.note(Asked::Read(which, off, buf.len()), r)
     }
 
     fn write(&mut self, which: Which, off: u64, data: &[u8]) -> Result<(), ()> {
         let r = self.disk(which).write(&mut self.card, off, data);
-        self.note(r)
+        self.note(Asked::Write(which, off, data.len()), r)
     }
 
     fn settle(&mut self) -> Result<(), ()> {
         let r = self.card.settle();
-        self.note(r)
+        self.note(Asked::Settle, r)
     }
 
     fn let_go(&mut self) {
