@@ -19,6 +19,7 @@
 // spec's `reg`) + teardown (the spec's Teardown action) substrate.
 
 #include "test.h"
+#include "test_ear.h"
 
 #include <thylacine/9p_client.h>
 #include <thylacine/9p_transport_loopback.h>
@@ -144,8 +145,12 @@ static const char *loom_request_owner_fixture(void) {
     __atomic_store_n(&h->cq_head,1,__ATOMIC_RELEASE);
     struct loom_service_buffer_receipt *receipts=(void *)(l->ring_kva+l->receipt_off);
     receipts[0].lease=999;
-    RO(!loom_private_post_terminal(l,ref) && l->cq_tail==3 && h->cq_tail==3,
-       "committed success survives close with private CQ geometry");
+    struct test_ear ear;
+    test_ear_on(&ear,&l->cq_waiters);
+    rc=loom_private_post_terminal(l,ref);
+    const bool told=test_ear_off(&ear);
+    RO(!rc && l->cq_tail==3 && h->cq_tail==3,"committed success survives close with private CQ geometry");
+    RO(told,"the terminal wakes the consumer");
     struct loom_cqe *cq=(void *)(l->ring_kva+l->cqe_off);
     RO(cq[0].user_data==77 && cq[0].result==9 && !cq[0].flags && !receipts[0].lease,
        "terminal CQE exact and old receipt cleared");
@@ -3342,6 +3347,13 @@ static int lc_reply(struct SrvConn *cn, u8 type, u16 tag) {
     int n=canonical_responder(NULL,req,sizeof(req),resp,sizeof(resp));
     return n>0 && srvconn_server_send(cn,resp,n)==n ? 0 : -1;
 }
+
+// How often the ring's worker and its closer were told to look again since the last
+// call: every step that changes what they wait for owes them that.
+static u64 loom_told(struct Loom *l,u64 *seen) {
+    u64 now=__atomic_load_n(&l->service_engine->change,__ATOMIC_ACQUIRE),many=now-*seen;
+    *seen=now;return many;
+}
 static const char *loom_connect_cases(struct Loom *l, struct Proc *creator,
                                       struct Proc *poster, struct SrvRegistry *reg,
                                       struct loom_service_ref targets[2]) {
@@ -3353,6 +3365,7 @@ static const char *loom_connect_cases(struct Loom *l, struct Proc *creator,
     struct loom_ring_hdr *h=(void *)(l->ring_kva+l->hdr_off);
     struct loom_cqe *cq=(void *)(l->ring_kva+l->cqe_off);
     u32 pages=creator->as->page_count;
+    u64 seen=0;
 #define LC(c,m) do { if (!(c)) { error=m; goto done; } } while(0)
     // Success in both classes; cancellation; timeout; the ways a server ends the handshake: 4
     // and 7 refuse, 5 and 8 hang up, 6 goes inside its reply. Last the owner's close, which is
@@ -3363,9 +3376,11 @@ static const char *loom_connect_cases(struct Loom *l, struct Proc *creator,
            !loom_private_node_publish(l,scope),"CONNECT destination reservation");
         if (!mode) {
             loom_private_protocol_fault_arm_for_test(1);
+            (void)loom_told(l,&seen);
             LC(loom_private_connect_prepare(l,scope,targets[0],77,1000,1,&p)==-T_E_NOMEM && !p &&
                !l->service_requests.occupied && !l->service_slots->slots[scope.slot].pins &&
                creator->as->page_count==pages,"CONNECT failed allocation releases request and both pins");
+            LC(loom_told(l,&seen)==1,"CONNECT failed allocation tells the closer of its pins");
             LC(!loom_private_connect_prepare(l,scope,targets[0],77,1000,1,&p),"CONNECT expired publisher prepare");
             LC(loom_private_connect_publish(p,1000)==-T_E_TIMEDOUT && !p->admission.published &&
                !p->admission.conn->c2s.count,"CONNECT expired publisher has no peer effects");
@@ -3377,7 +3392,12 @@ static const char *loom_connect_cases(struct Loom *l, struct Proc *creator,
         LC(loom_private_protocol_release_unused(p)==-T_E_BUSY,"CONNECT bound owner cannot bypass cleanup");
         LC(loom_private_connect_prepare(l,scope,targets[0],88,1000,1,&duplicate)==-T_E_BUSY && !duplicate,
            "CONNECT duplicate destination refused");
-        LC(!loom_private_connect_publish(p,2),"CONNECT locked admission publishes");
+        struct test_ear ear;
+        test_ear_on(&ear,&p->admission.service->poll_list);
+        const int published=loom_private_connect_publish(p,2);
+        const bool told=test_ear_off(&ear);
+        LC(!published,"CONNECT locked admission publishes");
+        LC(told,"CONNECT tells the service's pollers");
         struct SrvService *svc=srv_lookup_in(reg,mode==1?"large":"small",5);
         LC(srv_backlog_depth(svc)==1 && !p->admission.conn->c2s.count &&
            l->service_nodes->nodes[scope.slot].state==LOOM_SERVICE_ADMITTED,
@@ -3401,7 +3421,9 @@ static const char *loom_connect_cases(struct Loom *l, struct Proc *creator,
             // ENODEV is a refusal all the same, and only a hang-up is ENODEV.
             u8 denied[11]={11,0,0,0,P9_RLERROR,255,255,mode==7?T_E_NODEV:T_E_ACCES,0,0,0};
             long said=hungup?0:mode==6?5:(long)sizeof(denied);
+            (void)loom_told(l,&seen);
             LC(mode==8 || !loom_private_connect_step(p,3),"CONNECT sends its version");
+            LC(mode==8 || loom_told(l,&seen)==1,"CONNECT tells of a step that goes on");
             LC(!said || srvconn_server_send(server,denied,said)==said,"CONNECT stages protocol error");
             if (hungup || mode==6) srvconn_teardown(server);
             int rc=0;
@@ -3410,14 +3432,18 @@ static const char *loom_connect_cases(struct Loom *l, struct Proc *creator,
                p->failure_phase==(mode==8?P9_HS_VERSION_SEND:P9_HS_VERSION_RECV),
                "CONNECT protocol failure records version phase and retires");
         } else if (mode==3) {
+            (void)loom_told(l,&seen);
             LC(loom_private_connect_step(p,1000)==-T_E_TIMEDOUT && p->locally_retired,
                "CONNECT deadline retires incomplete handshake");
+            LC(loom_told(l,&seen)==1,"CONNECT tells of its retirement");
         } else {
             if (closes) loom_exec_latch(l);
             else {
+                (void)loom_told(l,&seen);
                 LC(!loom_private_connect_abort(p,-T_E_CANCELED) && !p->locally_retired &&
                    l->service_nodes->nodes[scope.slot].state==LOOM_SERVICE_ABORTING,
                    "CONNECT abort acknowledgement is not local retirement");
+                LC(loom_told(l,&seen)==1,"CONNECT abort tells who has to retire it");
                 LC(loom_private_connect_release(p)==-T_E_BUSY,"CONNECT refuses early protocol free");
                 LC(loom_private_connect_abort(p,-T_E_IO)==1 && p->abort_reason==-T_E_CANCELED,
                    "CONNECT preserves first abort reason");
@@ -3483,6 +3509,7 @@ static const char *loom_engine_cases(struct Loom *l, struct Proc *creator,
     struct loom_service_reserve reserve={.size=sizeof(reserve),.version=1,.kind=LOOM_SERVICE_SCOPE};
     struct loom_ring_hdr *h=(void *)(l->ring_kva+l->hdr_off);
     u32 pages=creator->as->page_count;
+    u64 seen=0;
 #define EI(c,m) do { if (!(c)) { error=m; goto done; } } while(0)
     // An expired indexed publication retains its negative terminal obligation.
     EI(!loom_private_node_prepare(l,creator,&reserve,&scope[0]) &&
@@ -3505,7 +3532,9 @@ static const char *loom_engine_cases(struct Loom *l, struct Proc *creator,
         EI(!loom_private_node_prepare(l,creator,&reserve,&scope[i]) &&
            !loom_private_node_publish(l,scope[i]),"index peer destination");
         EI(!loom_private_connect_prepare(l,scope[i],target[i],77+i,1000,1,&p[i]),"index peer prepare");
+        (void)loom_told(l,&seen);
         EI(!loom_engine_adopt(p[i],2),"index publication adopts owner");p[i]=NULL;
+        EI(loom_told(l,&seen)==1,"index adoption tells the worker of the entry");
         EI(!loom_engine_get(l,scope[i],&held[i]),"index exact peer lookup");
         struct SrvService *svc=srv_lookup_in(reg,i?"large":"small",5);
         EI(srv_backlog_depth(svc)==1,"index native backlog publication");
@@ -3521,6 +3550,19 @@ static const char *loom_engine_cases(struct Loom *l, struct Proc *creator,
        "index stalled peer does not starve independent handshake");
     EI(l->service_requests.records[held[1]->request.index].phase==LREQ_DELIVERED,
        "index successful terminal delivered once");
+    // A visit pins each entry for as long as it looks. Whoever swept meanwhile, a close
+    // or the worker's wait, may have parked on that pin and is told when it is back.
+    u64 until=0;
+    (void)loom_told(l,&seen);
+    EI(!loom_engine_visit(l,100) && !loom_told(l,&seen),"index idle visit has nothing to tell");
+    EI(loom_engine_wait_arm(l,100,&until)>=0,"index worker's wait is armed");
+    (void)loom_told(l,&seen);
+    const int idle=loom_engine_visit(l,100);
+    const u64 pinned=loom_told(l,&seen);
+    loom_engine_wait_disarm(l);
+    const u64 disarmed=loom_told(l,&seen);
+    EI(!idle && pinned==2,"index idle visit tells a waiting sweep of both pins");
+    EI(disarmed==1,"index wait tells the closer of its pins");
     EI(!loom_post_cqe(l,123,0,0),"index fills remaining CQ slot");
     EI(!loom_engine_abort(l,scope[0],-T_E_CANCELED) && !loom_engine_abort(l,scope[1],-T_E_CANCELED),
        "index abort independent of CQ space");
@@ -3958,11 +4000,26 @@ static struct {
     struct Loom *l;
     struct SrvConn *server[2];
     u64 parks;
-    bool injected, done;
+    bool injected, done, ends, waited;
     const char *error;
 } executor_probe;
 static void loom_executor_boundary(struct Loom *l,u32 stage) {
-    if (stage!=5 || l!=executor_probe.l) return;
+    if (l!=executor_probe.l) return;
+    if (stage==7) {
+        // The worker is about to end. Hold it until the closer waits for nothing else:
+        // the worker's own word is the only one that comes after.
+        struct test_limit end = test_limit(TEST_YIELD_BUDGET_NS);
+        while (test_limit_left(&end)) {
+            if (__atomic_load_n(&executor_probe.ends,__ATOMIC_ACQUIRE) &&
+                loom_private_close_observe_for_test(l,NULL)==LCLOSE_PARKED) {
+                __atomic_store_n(&executor_probe.waited,true,__ATOMIC_RELEASE);
+                return;
+            }
+            sched();
+        }
+        return;
+    }
+    if (stage!=5) return;
     __atomic_fetch_add(&executor_probe.parks,1,__ATOMIC_RELEASE);
     if (__atomic_exchange_n(&executor_probe.injected,true,__ATOMIC_ACQ_REL)) return;
     u8 partial=19;
@@ -3994,6 +4051,7 @@ static const char *loom_executor_case(struct Loom **owner,struct Proc *creator,
     struct loom_service_reserve reserve={.size=sizeof(reserve),.version=1,.kind=LOOM_SERVICE_SCOPE};
     struct Handle observer={0};int fd=-1;
     int workers=creator->loom_sqpoll_count;
+    u64 seen=0;
     struct loom_ring_hdr *h=(void *)(l->ring_kva+l->hdr_off);
 #define EX(c,m) do {if(!(c)){error=m;goto done;}}while(0)
     for (u32 i=0;i<2;++i) {
@@ -4013,11 +4071,14 @@ static const char *loom_executor_case(struct Loom **owner,struct Proc *creator,
     EX(!handle_get(creator,fd,&observer),"executor observer lifetime");
     u32 budget=creator->thread_budget;
     __atomic_store_n(&creator->thread_budget,(u32)creator->live_threads+(u32)workers,__ATOMIC_RELEASE);
+    (void)loom_told(l,&seen);
     int full=loom_private_start_executor(l,creator);
     __atomic_store_n(&creator->thread_budget,budget,__ATOMIC_RELEASE);
     EX(full==-T_E_AGAIN && creator->loom_sqpoll_count==workers && !l->sqpoll,
        "a full thread budget refuses the private executor");
+    EX(loom_told(l,&seen)==1,"a start that is over is told to the closer");
     executor_probe.l=l;executor_probe.server[0]=server[0];executor_probe.server[1]=server[1];
+    executor_probe.ends=false;executor_probe.waited=false;
     executor_probe.parks=0;executor_probe.injected=false;executor_probe.done=false;executor_probe.error=NULL;
     loom_private_close_hook_for_test(loom_executor_boundary);
     EX(loom_start_sqpoll(l,creator)==-T_E_OPNOTSUPP,"ordinary private worker activation remains refused");
@@ -4056,8 +4117,10 @@ static const char *loom_executor_case(struct Loom **owner,struct Proc *creator,
     EX(timed,"timeout terminal survives refilled CQ");
     EX(!handle_close(creator,fd),"actual handle close starts local retirement");fd=-1;
     for(u32 i=0;i<2;++i) {EX(!loom_engine_put(l,scope[i],held[i]),"fixture returns exact entry pins");held[i]=NULL;}
+    __atomic_store_n(&executor_probe.ends,true,__ATOMIC_RELEASE);
     EX(loom_close_wait_state(l,LCLOSE_DONE) && __atomic_load_n(&l->sqpoll_exited,__ATOMIC_ACQUIRE),
        "close completion includes actual private executor exit");
+    EX(__atomic_load_n(&executor_probe.waited,__ATOMIC_ACQUIRE),"the closer waited for the worker's end alone");
     EX(!l->service_engine->wait_active && !l->service_engine->wait_mask &&
        loom_engine_empty(l->service_engine),"close removes all wait hooks and protocol owners");
     loom_private_close_hook_for_test(NULL);executor_probe.l=NULL;
@@ -4068,6 +4131,7 @@ static const char *loom_executor_case(struct Loom **owner,struct Proc *creator,
     EX(srvconn_total_freed()==freed,"peer endpoints survive worker and local ring reclamation");
 done:
     loom_private_close_hook_for_test(NULL);
+    __atomic_store_n(&executor_probe.ends,true,__ATOMIC_RELEASE);
     if(l) {
         if(prepared)(void)loom_private_connect_rollback(prepared);
         for(u32 i=0;i<2;++i)if(held[i])(void)loom_engine_put(l,scope[i],held[i]);
@@ -4153,8 +4217,17 @@ static const char *loom_operation_storage_case(struct Loom *l,struct Proc *creat
            "frontend native handshake exact copied completion");
         sq[1]=(struct loom_sqe){.opcode=LOOM_OP_SERVICE_CONNECT,.flags=LOOM_SQE_LINK,.user_data=902};
         indices[1]=1;__atomic_store_n(&h->sq_tail,2,__ATOMIC_RELEASE);
-        OS(loom_private_submit(l,creator,1)==1 && l->cq_tail==2 && cq[1].user_data==902 && cq[1].result==-T_E_INVAL,
+        struct test_ear ear;
+        u64 seen=0;
+        test_ear_on(&ear,&l->cq_waiters);
+        (void)loom_told(l,&seen);
+        const int refused=loom_private_submit(l,creator,1);
+        const u64 words=loom_told(l,&seen);
+        const bool told=test_ear_off(&ear);
+        OS(refused==1 && l->cq_tail==2 && cq[1].user_data==902 && cq[1].result==-T_E_INVAL,
            "frontend malformed shape returns one native CQ refusal");
+        OS(told,"the refusal wakes the consumer");
+        OS(words==3,"a submit tells the worker that it came, that its claim is over, and of the refusal");
         u64 epoch=l->service_engine->change;
         __atomic_store_n(&h->cq_head,l->cq_tail,__ATOMIC_RELEASE);
         OS(loom_private_submit(l,creator,0)==0 && l->service_engine->change!=epoch,
@@ -4308,7 +4381,11 @@ static const char *loom_operation_storage_case(struct Loom *l,struct Proc *creat
     spin_unlock(&l->lock);
     OS(root_borrow && wire==op->protocol->client.session.root_fid,
        "root source borrow retains actual attached mapping");
+    struct test_ear ear;
+    test_ear_on(&ear,&l->cq_waiters);
     loom_handle_closed(l);
+    const bool told=test_ear_off(&ear);
+    OS(told,"the close tells who polls the ring");
     OS(loom_close_wait_state(l,LCLOSE_PARKED),"operation storage close parks on physical owner");
     OS(creator->as->page_count==baseline+2 && l->service_requests.records[op->request.index].owners==1 &&
        l->service_engine->entries[scope.slot].pins==1,
@@ -5392,4 +5469,31 @@ void test_loom_private_native_isolation(void) {
         const char *error=loom_protocol_fixture(kind);
         TEST_ASSERT(!error,error);
     }
+}
+
+// An SQE that has to wait for its turn posts nothing, and a sleeper hears of it all the same: it
+// may be the one that sends it on. An op in flight, which is not there, holds the DRAIN back.
+void test_loom_a_held_sqe_tells_the_sleepers(void) {
+    struct Loom *l = loom_create(4, 4, false);
+    TEST_ASSERT(l != NULL, "loom_create");
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
+    struct test_ear ear;
+    spin_lock(&l->lock);
+    l->async_inflight = 1;
+    spin_unlock(&l->lock);
+    loom_stage_sqe(l, 0, LOOM_OP_NOP, LOOM_SQE_DRAIN, 0, 0, 0x0DF5u);
+    __atomic_store_n(&h->sq_tail, 1u, __ATOMIC_RELEASE);
+    test_ear_on(&ear, &l->cq_waiters);
+    const int  took = loom_enter(l, 1, 0, LOOM_ENTER_NONBLOCK);
+    const bool told = test_ear_off(&ear);
+    const u32  held = l->cq_tail;
+    spin_lock(&l->lock);
+    l->async_inflight = 0;
+    spin_unlock(&l->lock);
+    (void)loom_enter(l, 0, 0, LOOM_ENTER_NONBLOCK);
+    const u32 ended = l->cq_tail;
+    loom_unref(l);
+    TEST_ASSERT(took == 1 && held == 0, "the SQE is taken and held");
+    TEST_ASSERT(told, "a sleeper hears of it");
+    TEST_EXPECT_EQ(ended, 1u, "control: with nothing in flight it goes");
 }

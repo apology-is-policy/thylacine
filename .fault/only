@@ -1,0 +1,12 @@
+kernel/loom_service_connect.c:connect_step:loom_private_close_changed:1
+kernel/loom_service_connect.c:connect_step:loom_private_close_changed:2
+kernel/loom_service_connect.c:loom_private_connect_abort:loom_private_close_changed:1
+kernel/loom_service_connect.c:loom_private_connect_prepare:loom_private_close_changed:1
+kernel/loom_service_engine.c:engine_ready_visit:engine_changed:1
+kernel/loom_service_engine.c:engine_ready_visit:engine_changed:2
+kernel/loom_service_engine.c:loom_engine_adopt:engine_changed:1
+kernel/loom_service_engine.c:loom_engine_wait_disarm:engine_changed:1
+kernel/loom_service_frontend.c:loom_frontend_step:loom_private_close_changed:1
+kernel/loom_service_frontend.c:loom_private_submit:loom_private_close_changed:2
+kernel/loom.c:loom_private_start_executor:loom_private_close_changed:1
+kernel/loom.c:loom_sqpoll_main:loom_private_close_changed:1
