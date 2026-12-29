@@ -282,6 +282,9 @@ made `ready`, with an `extinction` on allocation failure because a boot that
 cannot create its service threads has no sound state to continue into.
 The teller of memory pressure (`pressure_teller_main`, MM-3a, [[sub-kernel-accounts]]) is made beside the console
 manager, before the suite, whose polls on an account it ends.
+The ager of the 9P client's held runs (`dev9p_wb_ager_main`, [[sub-kernel-ninep-dev9p]]) is made
+behind the suite, whose tests count what is on the wire and look in its place themselves. With
+`thylacine.commit-interval=0` on the command line it is not made at all.
 
 WHY THE TEARDOWN NEEDS A THREAD AT ALL, since that is the part a reader will
 question. A private Loom's last reference can be dropped by a thread that must

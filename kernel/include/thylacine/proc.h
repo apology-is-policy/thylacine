@@ -2579,6 +2579,10 @@ static inline bool proc_stop_requested(const struct Proc *p) {
            __atomic_load_n(&p->exec_task, __ATOMIC_ACQUIRE) == NULL;
 }
 
+// May a stop end or park this thread's wait? What the sleeps' stop detours and the 9P client
+// ask: a kernel thread is never stopped, and stop_held puts a stop off (thread.h).
+bool thread_stop_requested(const struct Thread *t);
+
 // proc_job_stop_pgrp: the SYS_TTY_SIGNAL TSTP fan-out -- deliver the
 // job-control suspend to every ALIVE member of `pgid` under ONE
 // g_proc_table_lock hold (the notes_post_pgrp shape: membership read under

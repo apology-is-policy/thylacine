@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-27
+updated: 2026-12-29
 ---
 ## The closer's queue and the reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -40,6 +40,9 @@ An op that may need room asks before it is sent. When the server answers ENOSPC,
 (FID-LIFECYCLE-DESIGN section 9; the callers are dev9p's). The waiters sleep on
 `closes_waiters`, each on a Rendez of its own. A waiter files its hook and then reads the count;
 `closer_serve` moves the count and then walks the list, holding the entry's reference (I-9).
+A job lets go (`release`) before its entry is counted: its reference can be the open's last, and then
+the file's Tclunk goes out there, ahead of the op that waits for the room it gives back
+(`p9_closer.an_old_runs_job_clunks_before_it_is_done`).
 A death ends the wait with `-T_E_IO`, a caught note with `-T_E_INTR`.
 
 The entry may stand behind closers that all wait on servers which never answer, their last
@@ -514,7 +517,9 @@ the kick arrived before the retiree's switch.
   nothing: `struct p9_late_shares` is made with the session, a list of as many identifiers as the
   registry has entries, each once (a server may have one share for many askers, as netd has for a
   flow: S29-697), and one closer entry (`own`) that is queued while the list has any and is
-  never freed by a closer. The closer gives them back (`late_shares_run`,
+  never freed by a closer. That entry may be queued again as soon as its run is over, so `closer_serve`
+  reads its `own` and `job`, which nobody writes after it is made, before the job lets go, and nothing
+  of it behind that. The closer gives them back (`late_shares_run`,
   `weft_share_give_back`, [[sub-kernel-weft]]), for the claim takes the process table's lock and the
   last hold on a block frees it. With the list full the share stays the server's. The end of the
   machine does not wait for these: they are not in `jobs_left`. (An entry and a job for each
@@ -721,6 +726,12 @@ then withdrew the attacher's cape flag, leaving the conn's mark the only
 input.)
 
 ## Tests
+
+The write-behind tests' session (`wbc_open`) has a receive that can be left asleep (`wbc_mute`): the loopback's
+own answers an empty ring with an end of file, so without that no test had an elected reader that sleeps, as every
+flusher on a quiet session is one (`p9_closer.a_stop_waits_for_the_flush`, its third round). `DEV9P_WINDOW_GIVEN`
+stands behind each run that the ager's sweep has queued: `p9_closer.the_sweep_keeps_no_open` ends the job and the
+program's open there, and finds the Tclunk sent before the sweep goes on.
 
 `kernel/test/test_9p_closer.c` (`p9_closer.*`, 2026-09-29, each seen red by a
 sabotage). The unlock legs (2026-11-06; for the wait for room, 2026-12-25):

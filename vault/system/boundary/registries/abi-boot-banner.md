@@ -92,6 +92,7 @@ mirrors:
   - "tools/interactive/ls-system-disk.exp (EXTINCTION: only -- the system's files on a disk of their own, behind the host owner's)"
   - "tools/interactive/ls-system-disk-no.exp (joey exited non-zero -- a start with the wrong system disk)"
   - "tools/interactive/ls-power.exp (EXTINCTION: only -- the machine switching itself off, and a press during the start)"
+  - "tools/interactive/ls-power-cut.exp (EXTINCTION: only -- what was written is there after a cut of the power)"
   - "tools/interactive/ls-power-session.exp (EXTINCTION: only -- the machine switching itself off under a graphical session)"
   - "tools/warp/warp-pair-restart.exp (EXTINCTION: only -- a display broker started after one that was ended)"
   - "tools/interactive/ls-mac-line.exp (EXTINCTION: only -- the line to the Mac, /srv/mac, against a fake app)"

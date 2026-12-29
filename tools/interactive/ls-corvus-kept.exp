@@ -40,6 +40,7 @@ set ::env(THYLACINE_ACCEL) hvf
 source [file join [file dirname [info script]] lib.exp]
 
 lc_require_image {shell}
+lc_saves_when_asked
 
 set C /var/lib/corvus
 set KEPT "boot-from-disk"
