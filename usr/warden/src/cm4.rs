@@ -1,6 +1,10 @@
-//! Private RAM programs, never selected by Warden's installed entry.
-//! BOARD-STORAGE-DESIGN §11. The comparison entries share a read-only
+//! Private RAM and guest programs, never selected by Warden's installed entry.
+//! BOARD-STORAGE-DESIGN §§11–12. The comparison entries share a read-only
 //! server lifetime. The diagnostic cannot start cardfs.
+
+#[path = "pool.rs"]
+mod pool;
+pub use pool::qemu_owner_card;
 
 use super::libthyla_rs;
 use super::{
@@ -116,6 +120,19 @@ fn exchange(
     reply: Reply,
     record: Option<(&mut File, u64)>,
     withdrawn: Option<&File>,
+    live: impl FnMut() -> Result<()>,
+) -> Result<Option<[&'static str; 3]>> {
+    receive(&mut PollSet::with_capacity(2), until, output, reply, record, withdrawn, live)
+}
+
+// The installed watcher keeps one poll set for its lifetime.
+fn receive(
+    ps: &mut PollSet,
+    until: &mut Deadline,
+    output: &mut File,
+    reply: Reply,
+    record: Option<(&mut File, u64)>,
+    withdrawn: Option<&File>,
     mut live: impl FnMut() -> Result<()>,
 ) -> Result<Option<[&'static str; 3]>> {
     let (mut expected, closed): (&[u8], _) = match reply {
@@ -126,7 +143,6 @@ fn exchange(
     let mut record = record;
     let mut receiver = emc1::Receiver::default();
     let mut words = None;
-    let mut ps = PollSet::with_capacity(2);
     loop {
         live()?;
         let ms = until.left()?;
@@ -223,6 +239,13 @@ fn finish_report(owner: &mut Watch, output: &File) -> Result<()> {
     {
         return Ok(());
     }
+    wait_for_report(owner)
+}
+
+// Only after the server is gone. An owner that withdrew stdout is
+// allowed to finish its diagnostic. A blocked console cannot delay
+// withdrawal. Losing the wait consumes the PID even during this grace.
+fn wait_for_report(owner: &mut Watch) -> Result<()> {
     let mut until = Deadline::new(1_000)?;
     // Bound attempts as well as time, even on repeated early wakeups.
     for _ in 0..1_000u32.div_ceil(READY_POLL_MS) {
@@ -294,7 +317,11 @@ fn quiet(output: &File) -> Result<()> {
 // EOF revokes the record even while the owner is still alive. Any
 // other event outside an exchange is an error too.
 fn watch_output(output: &File, timeout: PollTimeout) -> Result<()> {
-    let mut ps = PollSet::with_capacity(1);
+    watch_on(&mut PollSet::with_capacity(1), output, timeout)
+}
+
+fn watch_on(ps: &mut PollSet, output: &File, timeout: PollTimeout) -> Result<()> {
+    ps.clear();
     ps.add(output, PollEvents::READ);
     if ps
         .poll(timeout)
@@ -310,11 +337,15 @@ fn watch_output(output: &File, timeout: PollTimeout) -> Result<()> {
 // The sole writer has no requests outstanding. Refuse unsolicited output
 // before asking for a fresh observation. Even if the owner dies between
 // the poll and write, the native runtime masks the pipe note (EPIPE).
-fn confirm(
+fn confirm(owner: &mut Watch, output: &mut File, live: impl FnMut() -> Result<()>) -> Result<()> {
+    confirm_time(owner, output, live).map(|_| ())
+}
+
+fn confirm_time(
     owner: &mut Watch,
     output: &mut File,
     mut live: impl FnMut() -> Result<()>,
-) -> Result<()> {
+) -> Result<u64> {
     let mut until = Deadline::new(SAME_WAIT_MS)?;
     owner.live()?;
     live()?;
@@ -334,27 +365,13 @@ fn confirm(
     live()?;
     owner.live()?;
     until.left()?;
-    Ok(())
+    Ok(until.last)
 }
 
-fn compare<const EMULATED_OWNER: bool>() -> Result<()> {
-    // The calling example fixes the choice at link time. Never fall
-    // through from failed physical discovery to a simulated provider.
-    let (provider, slot, die) = if EMULATED_OWNER {
-        board::owner_rehearsal(&Hardware)?
-    } else {
-        let (owner, slot) = board::comparison(&Hardware)?;
-        (owner, slot, false)
-    };
-    let &[(base, 0x100)] = slot.grant.mmio.as_slice() else {
-        return Err("bad slot grant");
-    };
-
-    // No ordinary binds, bus drivers or restarts in this RAM image.
-    // Reverse drop order on failure stops the consumer before its owner.
-    let (key, empty) = card::shutdown()?;
-    let mut keeper = Watch::new(start_required(&key, &empty, &[], None).ok_or("no shutdown keeper")?);
-    let (mut reader, writer) = libthyla_rs::process::pipe().map_err(|_| "cannot make EMC1 pipe")?;
+fn launch_owner<const EMULATED_OWNER: bool>(
+    provider: &board::Binding,
+) -> Result<(Child, File, Deadline)> {
+    let (reader, writer) = libthyla_rs::process::pipe().map_err(|_| "cannot make EMC1 pipe")?;
     let mut cmd = driver_command(
         &provider.driver,
         &provider.grant,
@@ -377,9 +394,30 @@ fn compare<const EMULATED_OWNER: bool>() -> Result<()> {
         );
     }
     cmd.stdin(Stdio::Piped).inherit_fd(writer.as_raw_fd());
-    let mut start = Deadline::new(READY_WAIT_MS)?;
+    let start = Deadline::new(READY_WAIT_MS)?;
     let child = cmd.spawn().map_err(|_| "cannot start owner")?;
     drop(writer);
+    Ok((child, reader, start))
+}
+
+fn compare<const EMULATED_OWNER: bool>() -> Result<()> {
+    // The calling example fixes the choice at link time. Never fall
+    // through from failed physical discovery to a simulated provider.
+    let (provider, slot, die) = if EMULATED_OWNER {
+        board::owner_rehearsal(&Hardware)?
+    } else {
+        let (owner, slot) = board::comparison(&Hardware)?;
+        (owner, slot, false)
+    };
+    let &[(base, 0x100)] = slot.grant.mmio.as_slice() else {
+        return Err("bad slot grant");
+    };
+
+    // No ordinary binds, bus drivers or restarts in this RAM image.
+    // Reverse drop order on failure stops the consumer before its owner.
+    let (key, empty) = card::shutdown()?;
+    let mut keeper = Watch::new(start_required(&key, &empty, &[], None).ok_or("no shutdown keeper")?);
+    let (child, mut reader, mut start) = launch_owner::<EMULATED_OWNER>(&provider)?;
     with_owner(child, |owner, output| {
         let words = exchange(
             &mut start,

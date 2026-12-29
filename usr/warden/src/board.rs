@@ -1,5 +1,5 @@
-//! Only the two private RAM experiments of BOARD-STORAGE-DESIGN §11.
-//! Neither calls the ordinary discovery loop. The other occupants of
+//! BOARD-STORAGE-DESIGN §§11–12. Only the private RAM experiments
+//! may bind a real owner. The other occupants of
 //! the mailbox page (including VCHIQ and USB) must never be granted it,
 //! even before the owner starts or after it exits.
 use super::card::{self, mismatch, Result, Tree};
@@ -293,7 +293,7 @@ pub(super) fn rehearsal(t: &impl Tree) -> Result<Binding> {
     slot(t, &Links::read(t)?)
 }
 
-/// Only the qemu-owner-read example uses this manifest. Its owner reads
+/// Only the QEMU owner examples use this manifest. Its owner reads
 /// the firmware scenario itself. Even a tree with a real mailbox gets no grant
 /// for that page here. Keep the actual slot checks and record validation.
 pub(super) fn owner_rehearsal(t: &impl Tree) -> Result<(Binding, Binding, bool)> {
@@ -308,6 +308,30 @@ pub(super) fn owner_rehearsal(t: &impl Tree) -> Result<(Binding, Binding, bool)>
         Some(v) if v.is_empty() && t.required(card::OWNER_SCENARIO)? == b"good\0" => true,
         Some(_) => return Err("bad Warden death rehearsal"),
     };
+    let (owner, slot) = simulated(t)?;
+    Ok((owner, slot, die))
+}
+
+// A separate executable joins the two fixtures. Neither marker alone
+// may authorize a writable launch. The owner parses the scenario and
+// cannot produce EMC1 unless that parse succeeds.
+pub(super) fn owner_pool(t: &impl Tree) -> Result<(Binding, Binding)> {
+    if !card::selected(&t.required("/chosen/bootargs")?)?
+        || !t.required("/chosen/thylacine,qemu-card")?.is_empty()
+        || !t.required(card::QEMU_OWNER)?.is_empty()
+        || t.prop(card::QEMU_READ)?.is_some()
+        || t.prop(card::WARDEN_DIES)?.is_some()
+    {
+        return Err("wrong writable owner rehearsal markers");
+    }
+    let scenario = t.required(card::OWNER_SCENARIO)?;
+    if !matches!(scenario.strip_suffix(&[0]), Some(s) if !s.is_empty() && s.len() < 64 && !s.contains(&0)) {
+        return Err("expected one owner scenario");
+    }
+    simulated(t)
+}
+
+fn simulated(t: &impl Tree) -> Result<(Binding, Binding)> {
     let manifest = r#"
 driver "board-owner" {
     abi = 1
@@ -330,5 +354,5 @@ driver "board-owner" {
         },
     );
     let owner = bind(manifest, &node)?;
-    Ok((owner, slot(t, &Links::read(t)?)?, die))
+    Ok((owner, slot(t, &Links::read(t)?)?))
 }

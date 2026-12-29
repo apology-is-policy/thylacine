@@ -429,6 +429,12 @@ pub fn run(qemu_card_hz: Option<u32>) -> i64 {
         }
     };
 
+    bind(notice, |residents| finish_bind(residents, card))
+}
+
+// The executable chooses the storage transaction before discovery.
+// All installed profiles use the same bind and restart policy.
+fn bind(notice: Option<notice::Notice>, finish: impl FnOnce(Residents) -> i64) -> i64 {
     // #230: the fixture manifests are opt-in, and the log SAYS which database
     // this run used -- a boot that silently bound a different device set than
     // the reader assumes is the whole class of bug this arc has been closing.
@@ -630,7 +636,33 @@ pub fn run(qemu_card_hz: Option<u32>) -> i64 {
     if failed > 0 {
         return 1;
     }
-    finish_bind(residents, card)
+    finish(residents)
+}
+
+fn publish(residents: &mut Residents) -> bool {
+    // joey waits for this line, not for the warden's exit, and reads from it
+    // whether a display is to be expected, and by their names which services come
+    // back under the same one. Nothing is written to stdout after it, and closing
+    // it makes sure: joey has closed its end, and a write there would raise a pipe
+    // note.
+    let kept = || residents.kept.iter();
+    let display = kept().any(|k| matches!(k.what, Keep::Compositor));
+    let mut line = String::from(if display { "READY" } else { "STAYING" });
+    for k in kept() {
+        if let Keep::Driver(m) = &k.what {
+            if m.reopen {
+                line.push(' ');
+                line.push_str(&m.name);
+            }
+        }
+    }
+    line.push('\n');
+    let published = libthyla_rs::io::stdout().write_all(line.as_bytes());
+    // No second cardfs will ever be started. Leave it the sole notice
+    // writer before any console wait, even if keep() never runs. The
+    // independent stop writer stays with the Child or the slot worker.
+    if let Some(pair) = &mut residents.notice { pair.withdraw(); }
+    published.is_ok()
 }
 
 fn finish_bind(mut residents: Residents, card: Option<card::Plan>) -> i64 {
@@ -665,29 +697,7 @@ fn finish_bind(mut residents: Residents, card: Option<card::Plan>) -> i64 {
     if residents.kept.is_empty() && card_child.is_none() {
         return 0;
     }
-    // joey waits for this line, not for the warden's exit, and reads from it
-    // whether a display is to be expected, and by their names which services come
-    // back under the same one. Nothing is written to stdout after it, and closing
-    // it makes sure: joey has closed its end, and a write there would raise a pipe
-    // note.
-    let kept = || residents.kept.iter();
-    let display = kept().any(|k| matches!(k.what, Keep::Compositor));
-    let mut line = String::from(if display { "READY" } else { "STAYING" });
-    for k in kept() {
-        if let Keep::Driver(m) = &k.what {
-            if m.reopen {
-                line.push(' ');
-                line.push_str(&m.name);
-            }
-        }
-    }
-    line.push('\n');
-    let published = libthyla_rs::io::stdout().write_all(line.as_bytes());
-    // No second cardfs will ever be started. Leave it the sole notice
-    // writer before any console wait, even if keep() never runs. The
-    // Child still holds the independent writer that stops the server.
-    if let Some(pair) = &mut residents.notice { pair.withdraw(); }
-    if published.is_err() {
+    if !publish(&mut residents) {
         let failed_card = card_child.is_some();
         if let Some(child) = card_child.take() {
             stop_required(child);
@@ -1165,8 +1175,15 @@ impl Kept {
 /// all, so an end is reaped whatever another waits for. The other services left running
 /// are the warden's children too: one that exits is reaped here and named, and none is
 /// restarted. Returns the warden's exit status once there is nothing to keep.
-fn keep(residents: Residents, mut card_child: Option<Child>) -> i64 {
-    // The Child owns the sole writer to cardfs stdin. Never write to it
+fn keep(residents: Residents, card_child: Option<Child>) -> i64 {
+    supervise_residents(residents, card_child, |_| {})
+}
+
+// One reaper across all profiles. Retire a dependent watch before
+// reporting a reaped PID. None means tracking failed, with no safe PID.
+fn supervise_residents(residents: Residents, mut card_child: Option<Child>,
+                       mut retired: impl FnMut(Option<i32>)) -> i64 {
+    // The Child or the independent worker owns the sole writer to cardfs stdin. Never write to it
     // or pass it to a restarted service. Losing Warden closes it even if
     // no user code unwinds. Keep it through other children's restarts.
     // A card boot cannot outlive this server. Remember that verdict even
@@ -1179,7 +1196,7 @@ fn keep(residents: Residents, mut card_child: Option<Child>) -> i64 {
         if let Some(ms) = idle {
             listen(&mut kept, ms.min(READY_POLL_MS as u64) as u32);
         }
-        if !reap(&mut kept, &services, &mut card_child, idle.is_none()) {
+        if !reap(&mut kept, &services, &mut card_child, idle.is_none(), &mut retired) {
             break;
         }
         kept.retain_mut(|k| match k.watch.due(now_ms()) {
@@ -1225,7 +1242,7 @@ fn listen(kept: &mut [Kept], ms: u32) {
 /// a blocking wait found no child. A card exit consumes just its own
 /// PID. Drain the rest of the ready children in the same round.
 fn reap(kept: &mut Vec<Kept>, services: &[(i32, String)], card_child: &mut Option<Child>,
-        mut wait: bool) -> bool {
+        mut wait: bool, retired: &mut impl FnMut(Option<i32>)) -> bool {
     loop {
         let mut word: i32 = 0;
         let hang = if wait { 0 } else { libthyla_rs::T_WAIT_WNOHANG };
@@ -1237,6 +1254,7 @@ fn reap(kept: &mut Vec<Kept>, services: &[(i32, String)], card_child: &mut Optio
             if got == 0 && !wait {
                 return true;
             }
+            retired(None);
             // Lost track. Close the stop pipe before any console wait. The
             // PID is uncertain, so neither signal it nor claim a reap.
             if let Some(child) = card_child.take() {
@@ -1250,6 +1268,7 @@ fn reap(kept: &mut Vec<Kept>, services: &[(i32, String)], card_child: &mut Optio
             return !wait;
         }
         wait = false;
+        retired(Some(got as i32));
         let code = if libthyla_rs::t_wait_if_exited(word) {
             Some(libthyla_rs::t_wait_exitstatus(word))
         } else {
