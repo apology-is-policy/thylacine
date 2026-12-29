@@ -1,3 +1,66 @@
+// These questions also compile alone with -std=c++20 -fsyntax-only and Shared/thylacine on the include path.
+#include "WorkerOwnership.h"
+
+namespace WorkerOwnershipTests {
+
+using namespace WebKit::WorkerOwnership;
+
+struct Worker {
+    unsigned identifier;
+    constexpr unsigned webProcessIdentifier() const { return identifier; }
+};
+
+struct Load {
+    Worker requester;
+    constexpr const Worker& connectionToWebProcess() const { return requester; }
+};
+
+constexpr Worker owner { 7 };
+constexpr const Worker* disconnected = nullptr;
+static_assert(mayUseNavigationPreload(&owner, Load { { 7 } }));
+static_assert(!mayUseNavigationPreload(&owner, Load { { 8 } }));
+static_assert(!mayUseNavigationPreload(disconnected, Load { { 7 } }));
+
+struct Domain {
+    unsigned value;
+    constexpr bool isEmpty() const { return !value; }
+    constexpr bool operator==(const Domain&) const = default;
+};
+
+struct Site {
+    Domain name;
+    constexpr Domain domain() const { return name; }
+};
+
+struct Process {
+    bool local;
+    bool committed;
+    struct Grants { Site second[2]; } grants;
+    constexpr const Grants& allowedFirstPartiesForCookiesData() const { return grants; }
+    constexpr bool hasCommittedAnyProvisionalLoads() const { return committed; }
+    constexpr const Process& localPlace() const { return *this; }
+    constexpr bool isGiven() const { return local; }
+};
+
+constexpr Domain here { 1 }, elsewhere { 2 }, empty { 0 };
+constexpr Process process(bool local, bool committed, Domain first, Domain second)
+{
+    return { local, committed, { { Site { first }, Site { second } } } };
+}
+
+constexpr auto oneSite = process(false, true, here, empty);
+static_assert(mayRunWorkersOfSite(oneSite, here));
+static_assert(!mayRunWorkersOfSite(oneSite, elsewhere));
+static_assert(!mayRunWorkersOfSite(process(true, true, here, empty), here));
+static_assert(!mayRunWorkersOfSite(process(false, true, here, elsewhere), here));
+static_assert(!mayRunWorkersOfSite(process(false, true, elsewhere, here), here));
+static_assert(mayRunWorkersOfSite(process(false, false, empty, empty), here));
+static_assert(!mayRunWorkersOfSite(process(false, true, empty, empty), here));
+static_assert(!mayRunWorkersOfSite(process(false, false, elsewhere, empty), here));
+
+} // namespace WorkerOwnershipTests
+
+#ifdef EACH
 // Put behind the rule and its faulty copies by placetest.sh.
 #include <cstdio>
 #include <wtf/MainThread.h>
@@ -129,3 +192,4 @@ int main()
     EACH(FAULT)
     return 0;
 }
+#endif

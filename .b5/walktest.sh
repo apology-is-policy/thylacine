@@ -646,6 +646,29 @@ STEPS
 run fills-cache <<STEPS
 open=file://$one/fills-cache.html => ~fills-cache: \w+ at \d+ \| /one/fills-cache\.html \| /one/ \| 1/1
 STEPS
+# Two bodies leave just under 8 MiB for names. Each long name needs 2 MiB even with no records.
+# Keep the list short as the engine sends it back to the page whenever it changes.
+cat > one/fills-names.html <<'PAGE'
+<!DOCTYPE html><title>...</title><script>
+(async () => {
+    const cache = await caches.open('bodies');
+    for (const path of ['one', 'two'])
+        await cache.put('http://localhost/' + path, new Response(new Uint8Array(28 << 20)));
+
+    const suffix = '\u0100'.repeat(1 << 20);
+    for (const prefix of ['a', 'b', 'c'])
+        await caches.open(prefix + suffix);
+    const next = 'd' + suffix;
+    const answer = await caches.open(next).then(() => 'opened', error => error.name);
+    await caches.open('a' + suffix);
+    await caches.open('short');
+    document.title = `fills-names: three opened, fourth ${answer}, ${await caches.has(next) ? 'present' : 'absent'}, reopened and short OK`;
+})().catch(error => { document.title = `fills-names: ${error}`; });
+</script>
+PAGE
+run fills-names <<STEPS
+open=file://$one/fills-names.html => fills-names: three opened, fourth QuotaExceededError, absent, reopened and short OK | /one/fills-names.html | /one/ | 1/1
+STEPS
 # What is put in the place of something else is paid for in full: for a while both are there.
 cat > one/fills-again.html <<'PAGE'
 <!DOCTYPE html><title>...</title><script>

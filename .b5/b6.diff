@@ -1249,22 +1249,32 @@ index 027b1ff..1b5053e 100644
          ASSERT(RunLoop::isMain());
  
 diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
-index 37b124a..2078b53 100644
+index 37b124a..222f930 100644
 --- a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
 +++ b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
-@@ -67,6 +67,11 @@ RefPtr<ServiceWorkerFetchTask> ServiceWorkerFetchTask::fromNavigationPreloader(W
+@@ -25,6 +25,9 @@
+ 
+ #include "config.h"
+ #include "ServiceWorkerFetchTask.h"
++#if PLATFORM(THYLACINE)
++#include "WorkerOwnership.h"
++#endif
+ 
+ #include "Connection.h"
+ #include "FormDataReference.h"
+@@ -67,6 +70,11 @@ RefPtr<ServiceWorkerFetchTask> ServiceWorkerFetchTask::fromNavigationPreloader(W
          return nullptr;
  
      RefPtr task = session ? session->navigationPreloaderTaskFromFetchIdentifier(*loader.parameters().navigationPreloadIdentifier) : nullptr;
 +#if PLATFORM(THYLACINE)
 +    // The number is a counter's. The answer is for the worker that was asked about this page.
-+    if (RefPtr asked = task ? task->m_serviceWorkerConnection.get() : nullptr; !asked || asked->webProcessIdentifier() != loader.connectionToWebProcess().webProcessIdentifier())
++    if (RefPtr asked = task ? task->m_serviceWorkerConnection.get() : nullptr; !WorkerOwnership::mayUseNavigationPreload(asked.get(), loader))
 +        task = nullptr;
 +#endif
      if (!task || !task->m_preloader || task->m_isLoadingFromPreloader) {
          RELEASE_LOG_ERROR(ServiceWorker, "Unable to retrieve preloader, load will go to the network");
          return nullptr;
-@@ -75,15 +80,11 @@ RefPtr<ServiceWorkerFetchTask> ServiceWorkerFetchTask::fromNavigationPreloader(W
+@@ -75,15 +83,11 @@ RefPtr<ServiceWorkerFetchTask> ServiceWorkerFetchTask::fromNavigationPreloader(W
      return adoptRef(*new ServiceWorkerFetchTask(swServerConnection, loader, std::exchange(task->m_preloader, { })));
  }
  
@@ -3752,6 +3762,67 @@ index 0000000..cc9fec6
 +}
 +
 +} // namespace WebKit
+diff --git b/Source/WebKit/Shared/thylacine/WorkerOwnership.h b/Source/WebKit/Shared/thylacine/WorkerOwnership.h
+new file mode 100644
+index 0000000..05c2b3d
+--- /dev/null
++++ b/Source/WebKit/Shared/thylacine/WorkerOwnership.h
+@@ -0,0 +1,55 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++namespace WebKit::WorkerOwnership {
++
++// A preload number identifies a task. Only the process of the worker we asked can take the answer.
++constexpr bool mayUseNavigationPreload(const auto* asked, const auto& loader)
++{
++    return asked && asked->webProcessIdentifier() == loader.connectionToWebProcess().webProcessIdentifier();
++}
++
++// A process can hold several windows. Its current site alone says nothing about the others.
++constexpr bool isOnlyFor(const auto& process, const auto& domain)
++{
++    bool hasGone = false;
++    for (auto& site : process.allowedFirstPartiesForCookiesData().second) {
++        if (site.domain().isEmpty())
++            continue;
++        if (site.domain() != domain)
++            return false;
++        hasGone = true;
++    }
++    return hasGone || !process.hasCommittedAnyProvisionalLoads();
++}
++
++constexpr bool mayRunWorkersOfSite(const auto& process, const auto& domain)
++{
++    return !process.localPlace().isGiven() && isOnlyFor(process, domain);
++}
++
++} // namespace WebKit::WorkerOwnership
 diff --git a/Source/WebKit/UIProcess/API/APINavigation.cpp b/Source/WebKit/UIProcess/API/APINavigation.cpp
 index 2617848..886c4f5 100644
 --- a/Source/WebKit/UIProcess/API/APINavigation.cpp
@@ -5681,10 +5752,20 @@ index c5dc3c6..f8ff89d 100644
  }
  
 diff --git a/Source/WebKit/UIProcess/WebProcessPool.cpp b/Source/WebKit/UIProcess/WebProcessPool.cpp
-index 3b284fd..4c07ae0 100644
+index 3b284fd..37b9f7f 100644
 --- a/Source/WebKit/UIProcess/WebProcessPool.cpp
 +++ b/Source/WebKit/UIProcess/WebProcessPool.cpp
-@@ -704,6 +704,15 @@ void WebProcessPool::establishRemoteWorkerContextConnectionToNetworkProcess(Remo
+@@ -25,6 +25,9 @@
+ 
+ #include "config.h"
+ #include "WebProcessPool.h"
++#if PLATFORM(THYLACINE)
++#include "WorkerOwnership.h"
++#endif
+ 
+ #include "APIArray.h"
+ #include "APIAutomationClient.h"
+@@ -704,6 +707,15 @@ void WebProcessPool::establishRemoteWorkerContextConnectionToNetworkProcess(Remo
          RELEASE_ASSERT(!process.isInProcessCache());
      };
  
@@ -5692,7 +5773,7 @@ index 3b284fd..4c07ae0 100644
 +    // This port has no page that is a service worker. The number is what a page's process has said, and could be any page's.
 +    serviceWorkerPageIdentifier = std::nullopt;
 +    auto mayRunWorkersOfSite = [&](const WebProcessProxy& process) {
-+        return !process.localPlace().isGiven() && process.isOnlyFor(site.domain());
++        return WorkerOwnership::mayRunWorkersOfSite(process, site.domain());
 +    };
 +#else
 +    auto mayRunWorkersOfSite = [](const WebProcessProxy&) { return true; };
@@ -5700,7 +5781,7 @@ index 3b284fd..4c07ae0 100644
      if (serviceWorkerPageIdentifier) {
          ASSERT(workerType == RemoteWorkerType::ServiceWorker);
          // This is a service worker for a service worker page so we need to make sure we use use the page's WebProcess for the service worker.
-@@ -713,7 +722,7 @@ void WebProcessPool::establishRemoteWorkerContextConnectionToNetworkProcess(Remo
+@@ -713,7 +725,7 @@ void WebProcessPool::establishRemoteWorkerContextConnectionToNetworkProcess(Remo
  
      // Prioritize the requesting WebProcess for running the service worker.
      if (!remoteWorkerProcessProxy && !s_useSeparateServiceWorkerProcess && requestingProcess && requestingProcess->state() != WebProcessProxy::State::Terminated) {
@@ -5709,7 +5790,7 @@ index 3b284fd..4c07ae0 100644
              useProcessForRemoteWorkers(*requestingProcess);
      }
  
-@@ -723,7 +732,7 @@ void WebProcessPool::establishRemoteWorkerContextConnectionToNetworkProcess(Remo
+@@ -723,7 +735,7 @@ void WebProcessPool::establishRemoteWorkerContextConnectionToNetworkProcess(Remo
                  continue;
              if (process->websiteDataStore() != websiteDataStore)
                  continue;
@@ -5718,7 +5799,7 @@ index 3b284fd..4c07ae0 100644
                  continue;
              if (process->lockdownMode() != lockdownMode)
                  continue;
-@@ -961,6 +970,14 @@ WebProcessDataStoreParameters WebProcessPool::webProcessDataStoreParameters(WebP
+@@ -961,6 +973,14 @@ WebProcessDataStoreParameters WebProcessPool::webProcessDataStoreParameters(WebP
      }
  #endif // PLATFORM(IOS_FAMILY) && !USE(EXTENSIONKIT)
  
@@ -5733,7 +5814,7 @@ index 3b284fd..4c07ae0 100644
      return WebProcessDataStoreParameters {
          websiteDataStore.sessionID(),
          WTF::move(mediaCacheDirectory),
-@@ -2206,6 +2223,39 @@ unsigned WebProcessPool::prewarmedProcessCountLimit() const
+@@ -2206,6 +2226,39 @@ unsigned WebProcessPool::prewarmedProcessCountLimit() const
      return m_hasUsedSiteIsolation ? 2 : 1;
  }
  
@@ -5773,7 +5854,7 @@ index 3b284fd..4c07ae0 100644
  void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& frame, const API::Navigation& navigation, const URL& sourceURL, BrowsingContextGroup& browsingContextGroup, WebProcessProxy::IsolatedProcessType isolatedProcessType, const Site& mainFrameSite, ProcessSwapRequestedByClient processSwapRequestedByClient, WebProcessProxy::LockdownMode lockdownMode, EnhancedSecurity enhancedSecurity, LoadedWebArchive loadedWebArchive, const FrameInfoData& frameInfo, Ref<WebsiteDataStore>&& dataStore, CompletionHandler<void(Ref<WebProcessProxy>&&, SuspendedPageProxy*, ASCIILiteral)>&& completionHandler)
  {
      Site site { navigation.currentRequest().url() };
-@@ -2273,6 +2323,22 @@ void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& fra
+@@ -2273,6 +2326,22 @@ void WebProcessPool::processForNavigation(WebPageProxy& page, WebFrameProxy& fra
      ASSERT(isolatedProcessType != WebProcessProxy::IsolatedProcessType::Shared);
      auto [process, suspendedPage, reason] = processForNavigationInternal(page, frame, navigation, sourceURL, isolatedProcessType, mainFrameSite, processSwapRequestedByClient, lockdownMode, enhancedSecurity, frameInfo, dataStore.copyRef());
  
@@ -5797,25 +5878,27 @@ index 3b284fd..4c07ae0 100644
      bool doingAnAutomaticProcessSwap = processSwapRequestedByClient == ProcessSwapRequestedByClient::No && process.ptr() != sourceProcess.ptr();
      Ref configuration = this->configuration();
 diff --git a/Source/WebKit/UIProcess/WebProcessProxy.cpp b/Source/WebKit/UIProcess/WebProcessProxy.cpp
-index 15b71da..997aec9 100644
+index 15b71da..b20eaed 100644
 --- a/Source/WebKit/UIProcess/WebProcessProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebProcessProxy.cpp
-@@ -292,6 +292,31 @@ void WebProcessProxy::forWebPagesWithOrigin(PAL::SessionID sessionID, const Secu
+@@ -25,6 +25,9 @@
+ 
+ #include "config.h"
+ #include "WebProcessProxy.h"
++#if PLATFORM(THYLACINE)
++#include "WorkerOwnership.h"
++#endif
+ 
+ #include "APIFrameHandle.h"
+ #include "APIPageConfiguration.h"
+@@ -292,6 +295,23 @@ void WebProcessProxy::forWebPagesWithOrigin(PAL::SessionID sessionID, const Secu
      }
  }
  
 +#if PLATFORM(THYLACINE)
 +bool WebProcessProxy::isOnlyFor(const RegistrableDomain& domain) const
 +{
-+    bool hasGone = false;
-+    for (auto& site : m_allowedFirstPartiesForCookies.second) {
-+        if (site.domain().isEmpty())
-+            continue;
-+        if (site.domain() != domain)
-+            return false;
-+        hasGone = true;
-+    }
-+    return hasGone || !m_hasCommittedAnyProvisionalLoads;
++    return WorkerOwnership::isOnlyFor(*this, domain);
 +}
 +
 +bool WebProcessProxy::hasGoneTo(const URL& url) const
@@ -5832,7 +5915,7 @@ index 15b71da..997aec9 100644
  void WebProcessProxy::addAllowedFirstPartyForCookies(const WebCore::Site& site, LoadedWebArchive loadedWebArchive)
  {
      m_allowedFirstPartiesForCookies.second.add(site);
-@@ -1142,6 +1167,16 @@ void WebProcessProxy::assumeReadAccessToBaseURLs(WebPageProxy& page, const Vecto
+@@ -1142,6 +1162,16 @@ void WebProcessProxy::assumeReadAccessToBaseURLs(WebPageProxy& page, const Vecto
      });
  }
  
@@ -5849,7 +5932,7 @@ index 15b71da..997aec9 100644
  bool WebProcessProxy::hasAssumedReadAccessToURL(const URL& url) const
  {
      if (!url.protocolIsFile()) {
-@@ -2994,6 +3029,11 @@ void WebProcessProxy::disableRemoteWorkers(OptionSet<RemoteWorkerType> workerTyp
+@@ -2994,6 +3024,11 @@ void WebProcessProxy::disableRemoteWorkers(OptionSet<RemoteWorkerType> workerTyp
  void WebProcessProxy::enableRemoteWorkers(RemoteWorkerType workerType, const WebUserContentControllerProxy& userContentController)
  {
      WEBPROCESSPROXY_RELEASE_LOG(ServiceWorker, "enableWorkers: workerType=%u", static_cast<unsigned>(workerType));
