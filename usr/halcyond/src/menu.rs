@@ -379,8 +379,8 @@ pub enum MenuKey {
 }
 
 /// Map a KEY press on the menu surface (rune-first, then evdev code).
-pub fn menu_key(code: u16, rune: u32) -> MenuKey {
-    match rune {
+pub fn menu_key(code: u16, rune: u32, shift: bool) -> MenuKey {
+    match crate::input::command_rune(rune, shift) {
         0x6b => MenuKey::Up,           // k
         0x6a => MenuKey::Down,         // j
         0x0d | 0x0a => MenuKey::Enter, // Enter
@@ -1368,16 +1368,16 @@ mod tests {
     fn keys_move_clamped_and_enter_chooses() {
         let rules = parse("path ls ls {}\npath cat cat {}\n", false);
         let mut m = build_menu(&rules, "path", "/x");
-        assert_eq!(m.key(menu_key(0, 0x6b)), None);
+        assert_eq!(m.key(menu_key(0, 0x6b, false)), None);
         assert_eq!(m.sel, 0, "up at the top stays");
-        m.key(menu_key(108, 0));
-        m.key(menu_key(108, 0));
+        m.key(menu_key(108, 0, false));
+        m.key(menu_key(108, 0, false));
         assert_eq!(m.sel, 1, "down clamps at the last item");
         assert_eq!(
-            m.key(menu_key(28, 0x0d)),
+            m.key(menu_key(28, 0x0d, false)),
             Some(Action::Command(String::from("cat '/x'")))
         );
-        assert_eq!(menu_key(30, 0x61), MenuKey::None);
+        assert_eq!(menu_key(30, 0x61, false), MenuKey::None);
         let mut empty = build_menu(&rules, "pid", "1");
         assert_eq!(empty.key(MenuKey::Enter), None);
     }
@@ -1544,8 +1544,8 @@ mod tests {
         assert_eq!(m3.key(MenuKey::Enter), None);
         assert_eq!(m3.key(MenuKey::Down), None);
         assert_eq!(m3.sel, 0);
-        assert_eq!(menu_key(102, 0), MenuKey::Home);
-        assert_eq!(menu_key(107, 0), MenuKey::End);
+        assert_eq!(menu_key(102, 0, false), MenuKey::Home);
+        assert_eq!(menu_key(107, 0, false), MenuKey::End);
     }
 
     /// 14.2 on Carbon: the Instrument menu's geometry and inks -- `pane`

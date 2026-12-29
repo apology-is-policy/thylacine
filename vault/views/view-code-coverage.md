@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**859 owned · 34 unowned · 893 files (96% owned) · ~13491 unswept lines.**
+**860 owned · 34 unowned · 894 files (96% owned) · ~13491 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **108 files, ~56788 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -99,7 +99,7 @@ Excluded as harness and counted here rather than dropped: **108 files, ~56788 li
 | usr/joey | 1 | 0 | 0 |
 | usr/kaua-term | 5 | 0 | 0 |
 | usr/lantern | 4 | 0 | 0 |
-| usr/lictor | 40 | 0 | 0 |
+| usr/lictor | 41 | 0 | 0 |
 | usr/login | 1 | 0 | 0 |
 | usr/loom-fixture | 1 | 0 | 0 |
 | usr/loom-stress | 1 | 0 | 0 |
