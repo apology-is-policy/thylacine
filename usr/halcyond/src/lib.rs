@@ -60,6 +60,7 @@ pub mod status;
 pub mod tile;
 pub mod tiles;
 pub mod transcript;
+pub mod turns;
 pub mod viewtest;
 
 /// Whether a user of this name can have a service `halcyon-<name>`: what corvus lets a new user be
