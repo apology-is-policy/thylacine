@@ -134,8 +134,14 @@ the pool save and can lose acknowledged writes. The broker and
 5. Report `STAYING` to joey on a headless boot, or `READY` with a
    compositor. Neither new service appears on the list of names to reopen.
 
-A console write can block, even on a short line. The required-service
-path must act on each failure before reporting it.
+A console write can block, even on a short line. Handle a failed
+child before reporting its readiness failure. A shutdown keeper
+started for cardfs is a separate case. If cardfs fails to start,
+command construction, spawn or the readiness check can print the
+reason before control returns to `finish_bind`. Until then a newly
+started shutdown keeper can stay alive. It has no slot grant. Warden
+attempts rollback on return, before the final boot failure line.
+Failed publication has a stronger ordering, described below.
 
 * A malformed line or timeout with a tracked child calls for termination.
   Wait after a successful kill. If it fails, check once without blocking
@@ -1264,6 +1270,24 @@ These observations apply to the RAM rehearsals. They do not establish
 recovery after a physical power cut, progress of a stalled supervisor,
 or the clock and signalling voltage at a cold CM4 handoff.
 
+### Installed image, two starts from the same emulated card
+
+Leda's V-1B check passed both starts (10:40:44 to 11:12:00 UTC on
+29 December). The installed image used cardfs, Warden and power-key
+from the `3a17dd27f` write control. Both starts reached login. A line
+written without an explicit sync survived the orderly shutdown and
+was found after reboot. The card server held 172 pages both before
+and after a 40 MB read. This checks orderly shutdown on the emulator.
+The comparison says nothing about durability on sudden loss of power.
+
+The first start took 1149 seconds. It provisioned accounts on a fresh
+pool, including a new user in each of 20 login cycles. Leda measured
+10 to 13 seconds per creation. The next boot could reuse those users.
+Comparing that first start to a 737-second run on an existing pool
+confounds provisioning and login. The first Go build was also slower
+by about 30 to 40 seconds. An empty cache is a possible cause that
+has not been tested.
+
 ### Separate Warden startup change on `3a17dd27f`
 
 The strengthened tests check the server's writer at the call that
@@ -1290,6 +1314,56 @@ above includes the startup change. Before allowing writes on a real
 slot, keep the supervision thread out of the console, test loss and
 recovery with a live pool and resolve the warning display described
 in [BOARD-CARD-LOSS.md](BOARD-CARD-LOSS.md).
+
+### Review 59, ordinary Warden on the emulated card
+
+The follow-up to `181186dfb` leaves executable code alone. It records
+the shutdown keeper exception on a failed card start (F1) and the
+console wait between publication and the first supervision pass (F2).
+That wait is acceptable here only because the ordinary entry has no
+physical slot owner.
+
+For F3 the host double counts nonblocking child checks separately
+from blocking waits and the keeper liveness checks. The old double
+missed an extra check after loss of tracking and a retry after a
+failed check at READY. With the new double both faults failed their
+intended tests. A third fault reported success before writing the
+readiness line to joey. The keyless keeper test caught it at the
+diagnostic call.
+
+All 53 normal tests passed on ARM64 Linux. All 16 faults targeting
+the six affected startup tests were caught, including those three.
+The previous 88 and three additions give 91 distinct faults across
+the two runs. Only the focused set was rerun for review 59.
+
+The `qemu-card` Warden built from `181186dfb` matched the rebuild
+with the review comments byte for byte. It replaced only
+`bin/warden` in the checked `3a17dd27f` QEMU write control. The new
+ordinary Warden's one unordered read is at file offset `0x9044`.
+This image belongs only in the emulator.
+
+| Input | Bytes | SHA-256 |
+|---|---:|---|
+| Startup Warden | 309560 | `54c4c1cba1f513a26a6226d56adf418faa5d6e275d5c5c170128a3783229f5bd` |
+| QEMU write control with that Warden | 859552 | `8499790066ce14aa611e3d65aca5a79ec94a29d441767de59080cf962a63e615` |
+
+Leda checked both digests before the guest tests. Both passed on
+29 December from 11:25:11 to 11:37:21 UTC with kernel
+`d3fbaec4fa680119` in QEMU 10.0.11 (`raspi4b`).
+
+* In the 17-second write control the reader's close ended the server.
+  Warden reaped it with code zero, reported both disks closed until
+  restart and stayed resident.
+* The whole boot used the earlier installed image with just this
+  Warden substituted. It reached the shell in 706 seconds on the
+  previously used pool. Power-key came up at 169.4 seconds. The
+  server's success line and joey's resident line appeared at 169.6
+  seconds. Both pools were served and the boot check passed.
+
+The server message appeared first. Scheduling can let either process
+log first after the readiness write. The host test checks the actual
+pipe at the logging call. Neither successful guest start exercised
+the rejection paths.
 
 ## Verification and remaining work
 

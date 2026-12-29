@@ -198,9 +198,13 @@ bad line from a tracked required service triggers termination before
 the diagnostic. On loss of tracking at readiness, release the Child
 without another wait or signal. That closes the server's stdin writer.
 The untracked keeper can outlive Warden and must never be replaced.
-A failed publication rolls back the server and newly started keeper
-before any failure log. The card success log follows publication so
-it cannot interpose before the keeper check or the write to joey.
+On card start failure an inner diagnostic can delay return to the
+caller that rolls back a newly started keeper. That keeper holds
+no slot. On publication failure, Warden stops the server and rolls
+back only the keeper started here before logging.
+The success line follows publication to joey but still precedes the
+first supervision pass. Move it and the steady-state reports off
+the supervising thread before adding a slot owner there.
 This gives no progress bound for steady-state logging. Publication
 does not guarantee that either child survives. The card PID is watched outside
 the restart set. The sole client's existing partition files cannot follow a

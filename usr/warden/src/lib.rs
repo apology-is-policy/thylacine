@@ -669,8 +669,8 @@ fn finish_bind(mut residents: Residents, card: Option<card::Plan>) -> i64 {
     }
     // SAFETY: closes the warden's own descriptor 1; nothing holds it.
     let _ = unsafe { libthyla_rs::t_close(1) };
-    // Do not interpose a console wait between starting the server,
-    // checking the keeper and publishing the result to joey.
+    // Publication is done, but this console wait still delays keep().
+    // Move it and keep's reports off this thread before it watches a slot owner.
     if let Some(child) = &card_child {
         say!("warden: cardfs pid={} up (READY) -> serving /srv/card", child.pid());
     }

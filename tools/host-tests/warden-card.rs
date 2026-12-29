@@ -321,10 +321,12 @@ struct Log {
     shutdown_ready: bool,
     shutdown_kills: usize,
     shutdown_waits: usize,
+    shutdown_try_waits: usize,
     shutdown_checks: usize,
     starts: usize,
     kills: usize,
     waits: usize,
+    card_try_waits: usize,
     reaps: usize,
     card_reaped: bool,
     now_ms: u64,
@@ -555,6 +557,7 @@ impl Child {
             return owner::check(self.pid);
         }
         if self.pid == 90 {
+            event(|l| l.shutdown_try_waits += 1);
             if mode() == "keeper-wait-error" {
                 return Err(());
             }
@@ -564,6 +567,7 @@ impl Child {
             event(|l| l.shutdown_ready = true);
             return Ok(None);
         }
+        event(|l| l.card_try_waits += 1);
         match mode() {
             "race" => Ok(Some(ExitStatus(7))),
             "untracked" => Err(()),
@@ -888,6 +892,10 @@ fn no_ready_on_failure() {
         let kill = matches!(mode, "timeout" | "bad" | "kill" | "pipe");
         assert_eq!(l.kills, usize::from(kill), "{mode}");
         assert_eq!(l.waits, usize::from(kill && mode != "kill"), "{mode}");
+        // One nonblocking check at READY or after a failed kill. No
+        // check on lost readiness, and no retry on a lost READY check.
+        let check = matches!(mode, "kill" | "untracked" | "race" | "pipe");
+        assert_eq!(l.card_try_waits, usize::from(check), "{mode}");
     }
 }
 
@@ -1168,6 +1176,8 @@ fn keeper_failure_prevents_card_boot() {
         assert!(l.line.is_empty());
         let kill = usize::from(matches!(mode, "keeper-bad" | "keeper-silent"));
         assert_eq!((l.shutdown_kills, l.shutdown_waits), (kill, kill));
+        let check = matches!(mode, "keeper-race" | "keeper-wait-error");
+        assert_eq!(l.shutdown_try_waits, usize::from(check), "{mode}");
     }
 }
 #[test]
