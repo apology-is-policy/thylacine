@@ -335,6 +335,20 @@ And the pool of each start is looked at from the host, with `tools/board-pool-ch
 *An open panel alone shows nothing.* The kernel keeps the first 8 KiB of the log while a panel is open and lets the writer go on (`cons_held_put`). So a Warden that speaks before it stops the server would come through as if it had stopped it first. `board-owner fill-log` of the
 example fills these 8 KiB, and `late`, `panel` and `panel-stuck` count only when it is seen that they were full.
 
+*Seen on 2026-12-29, 22:43Z to 23:13Z*, with the tools of 8402d7026 on QEMU 10.0.11: one chain in the order `late`, `panel-stuck`, `panel`, `high`, `silent`, `stuck`, `killed`, `last`. Eight PASS, none FAILED, and the pool GOOD behind each. All times are behind what went wrong, or in the two starts under a panel behind the panel's end, unless something else is said.
+
+| Start | The last write to the card | The sentence | Neither the server nor its owner in the list |
+|---|---|---|---|
+| `high` | 2.9 s before it | at once | 3.2 s |
+| `silent` | 3.0 s | 3.0 s | 6.2 s |
+| `stuck` | 8.0 s | 8.0 s | 11.2 s |
+| `killed` | 4.0 s before it | at once | 3.2 s |
+| `panel` | 0.8 s behind the loss at the most | 0.2 s | 3.4 s |
+| `panel-stuck` | 6.3 to 7.8 s behind the loss | 0.2 s | 3.3 s |
+
+A server that had written on for 3.3 s in `panel`, or for 17.6 s in `panel-stuck`, would have been seen. In `late` the panel stood open for 30 s while answers took up to 3.3 s: the program wrote 22 lines meanwhile, and the card was quiet for 5.7 s at the longest. A start from an empty disk with joey's boot tests (`first`, archive `8e18d05879ba9d1ff95b2b49a121a7c670c7b0059345b3e8a6af8debeefc3dfc`, the same kernel, judge and starter) passed alone afterwards, with its pool GOOD.
+The kernel (SHA-256 `d3fbaec4fa680119d1dd95d6b75ff686e376f1ca4713d5666d77ccb7e1c2ccf2`) has no boot tests and does without a random number generator, which this QEMU does not have; the archive is `ee002f4ca2b72fee1765d6c1da8c9f8eadb41900813c993e4492f19cbd727225`, the judge `a79a6b6c44e678332807705a5f2224af27da76955cd372a12acf2397319e1922`, the starter `f1d8162eebfc280c35057f164d6b4a929c987d8a233cbe6e98cd927b1e9d1991`. Neither that kernel nor the two examples may ever get to a real card.
+
 What this does not show is shown elsewhere. That the server ends because the Warden has ended, and not because its user has let go of it, says the image that only reads: it looks at the processes first. It gives them five seconds for that, so of "at once" it says no more than this. That the sentence is there with a session on the screen, on
 the text console and beside an open secure attention screen say three scenarios on the desktop's machine (`ls-gfx-card-lost`, `ls-gfx-console-card-lost`, `ls-graphical-sak-card-lost`; BOARD-CARD-LOSS). On the unit the same, with the card that may be lost.
 
