@@ -306,6 +306,12 @@ impl Model {
         self.state == State::Transfer
     }
 
+    /// It goes on programming for so long, as one does that puts its own store in order.
+    pub fn tidies(&mut self, ns: u64) {
+        self.state = State::Programming;
+        self.busy_until = self.t + ns;
+    }
+
     /// This stands where the controller has the answer to its own CMD12, until something else does.
     pub fn stands(&mut self, what: u32) {
         *self.reg(0x1c) = what;

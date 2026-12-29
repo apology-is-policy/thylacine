@@ -538,12 +538,36 @@ fn a_slow_card_is_told_of() {
     };
     assert_eq!(read(0, 200), none);
     assert_eq!(read(480, 4), none);
-    assert_eq!(read(510, 4), ["a request took 2 s"]);
+    assert_eq!(read(510, 4), ["a request took 2 s: to read 2048 bytes at 0 of the pool"]);
     assert_eq!(read(510, 4), none);
     assert_eq!(read(500, 7), none);
-    assert_eq!(read(500, 9), ["a request took 4 s"]);
-    assert_eq!(read(800, 30), ["a request took 24 s"]);
+    assert_eq!(read(500, 9), ["a request took 4 s: to read 4608 bytes at 0 of the pool"]);
+    assert_eq!(read(800, 30), ["a request took 24 s: to read 15360 bytes at 0 of the pool"]);
     assert_eq!(read(900, 30), none);
+}
+
+/// And the line says which it was: a machine that is slow at one place shows there.
+#[test]
+fn a_slow_request_is_named() {
+    for (at, want) in ["to read 2048 bytes at 4096 of the system's disk", "to write 2048 bytes at 1024 of the pool", "to finish what was written"].iter().enumerate() {
+        let mut m = model();
+        let mut c = Client::open(&mut m);
+        match at {
+            0 => {
+                c.card().block_ns = 510_000_000;
+                c.read(2, 4096, 2048).unwrap();
+            }
+            1 => {
+                c.card().block_ns = 510_000_000;
+                c.write(3, 1024, &[7; 2048]).unwrap();
+            }
+            _ => {
+                c.card().tidies(2_500_000_000);
+                c.fsync(3).unwrap();
+            }
+        }
+        assert_eq!(told(c.server.disks()), [format!("a request took 2 s: {want}")]);
+    }
 }
 
 /// The client gets good bytes and no word of what it took, so the console gets it: at the first, and then when they are twice as many.

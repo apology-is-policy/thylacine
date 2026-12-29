@@ -204,7 +204,7 @@ withdrawal. Such an exit voids the RAM comparison.
 | a command fails on its way three times | EIO | the card's sentence, 32 of them at most |
 | the card says an error to a write | EIO, and EIO for each Tfsync from then on | the same |
 | the card takes no writes | EROFS for who opens the pool to write | that it does not, at the start |
-| the card is slow | nothing up to 30 s for one request, then EIO | how long one took: 2 s, and each time that it doubles |
+| the card is slow | nothing up to 30 s for one request, then EIO | how long one took, and which: read or write, how much, where on which disk; at 2 s, and each time that it doubles |
 | a transfer is good only when it is done again | nothing | how many so far and the last cause: at the first, and each time that they double |
 | the client goes in order | nothing | how many were repeated, or that none was |
 | the card is gone | EIO, and then a connection that has ended | that it is, and the last line |
