@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/SHARED-MEMORY-ACCOUNTING.md"]
 created: 2026-11-03
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -42,8 +42,10 @@ claimed to be right:
   own reference to one allocation.
 - `mm0.today_orphan_pin_charges_no_proc`: once the sharer detaches, a client's mapping
   keeps the backing in the pool and on nobody's `page_count`.
-- `mm0.today_dma_bypasses_the_pool`: plain, weave and GPU BO backing are raw pages,
-  with anonymous backing beside them as the control that moves the pool.
+- `mm0.today_dma_bypasses_the_pool`: plain and weave backing are raw pages, with
+  anonymous backing beside them as the control that moves the pool. A GPU buffer was the
+  third until December 28: made without a voucher it now asks the pool, since it is a
+  client's whoever makes it (S29-701).
 
 A red in one of these means the behaviour moved. The commit that moves it changes the
 test and says why.
@@ -90,10 +92,9 @@ shared-in, waterhole or own DMA mapping, a hold in its descriptor ([[sub-kernel-
 ([[sub-kernel-mycelium]]), and a child before it can run. What an object is, and how large, is the
 object's to say: `burrow_retainee`, `kobj_dma_retainee`, `Dev.held`.
 
-The limit in force is still the old one. The 128 MiB limit, `PROC_SHARED_MAP_MAX_PAGES`, is
-enforced by `addrspace_charge_shared_map` alone and stays in force until the accounts
-replace it as a set: [[sub-kernel-addrspace]] owns that axis, [[sub-kernel-pagemap]]
-the capacity pool.
+What one space maps is bounded beside this by its page budget, each mapping whole
+([[sub-kernel-addrspace]]); the pool by what exists ([[sub-kernel-pagemap]]). The 128 MiB constant that
+stood here before the accounts went with MM-4.
 
 ## Data structures
 

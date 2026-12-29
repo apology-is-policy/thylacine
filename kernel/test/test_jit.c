@@ -813,13 +813,17 @@ static enum fault_result jit_data(struct Proc *p, u64 vaddr, bool is_write) {
 
 // bti c; movz x0, #42; ret -- and a pattern after it, to a length that ends
 // inside the second page.
-static u8 g_sealed_src[4096 + 100];
+#define SEALED_SRC_SIZE (4096u + 100u)
+static u8 *sealed_src(void) {
+    static void *slot;
+    return test_fixture(&slot, SEALED_SRC_SIZE);
+}
 
 static void sealed_src_fill(void) {
     static const u32 code[3] = { 0xd503245fu, 0xd2800540u, 0xd65f03c0u };
-    for (u32 i = 0; i < sizeof g_sealed_src; i++) g_sealed_src[i] = (u8)(i * 7u + 3u);
+    for (u32 i = 0; i < SEALED_SRC_SIZE; i++) sealed_src()[i] = (u8)(i * 7u + 3u);
     for (u32 i = 0; i < 3; i++)
-        for (u32 k = 0; k < 4; k++) g_sealed_src[i * 4u + k] = (u8)(code[i] >> (8u * k));
+        for (u32 k = 0; k < 4; k++) sealed_src()[i * 4u + k] = (u8)(code[i] >> (8u * k));
 }
 
 void test_jit_sealed_region(void) {
@@ -829,7 +833,7 @@ void test_jit_sealed_region(void) {
     u64 s0 = __atomic_load_n(&g_icache_sync_calls_for_test, __ATOMIC_RELAXED);
 
     u64 xva = 0;
-    TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, g_sealed_src, 0, sizeof g_sealed_src, &xva),
+    TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, sealed_src(), 0, SEALED_SRC_SIZE, &xva),
         0, "a sealed create with CAP_JIT succeeds");
     TEST_ASSERT(xva != 0 && (xva & (ONE_PAGE - 1)) == 0, "it returns a page-aligned VA");
     TEST_ASSERT(xva >= EXEC_USER_BURROW_BASE && xva + 2 * ONE_PAGE <= EXEC_USER_BURROW_TOP,
@@ -851,8 +855,8 @@ void test_jit_sealed_region(void) {
     const u8 *k0 = (const u8 *)pa_to_kva(page_to_pa(jit_slot(b, 0)));
     const u8 *k1 = (const u8 *)pa_to_kva(page_to_pa(jit_slot(b, 1)));
     bool same = true, zero = true;
-    for (u32 i = 0; i < ONE_PAGE; i++) if (k0[i] != g_sealed_src[i]) same = false;
-    for (u32 i = 0; i < 100; i++) if (k1[i] != g_sealed_src[ONE_PAGE + i]) same = false;
+    for (u32 i = 0; i < ONE_PAGE; i++) if (k0[i] != sealed_src()[i]) same = false;
+    for (u32 i = 0; i < 100; i++) if (k1[i] != sealed_src()[ONE_PAGE + i]) same = false;
     for (u32 i = 100; i < ONE_PAGE; i++) if (k1[i] != 0) zero = false;
     TEST_ASSERT(same, "the pages hold the source bytes");
     TEST_ASSERT(zero, "the tail past the length is zero (UDF #0)");
@@ -923,9 +927,9 @@ void test_jit_sealed_rejects(void) {
 
     struct Proc *q = jit_make_proc(/*with_cap=*/false);
     TEST_ASSERT(q != NULL, "proc_alloc failed");
-    TEST_EXPECT_EQ(sys_jit_create_sealed_region(q, g_sealed_src, 0, 12, &xva), -T_E_ACCES,
+    TEST_EXPECT_EQ(sys_jit_create_sealed_region(q, sealed_src(), 0, 12, &xva), -T_E_ACCES,
         "no CAP_JIT: refused");
-    TEST_EXPECT_EQ(sys_jit_create_sealed_region(q, g_sealed_src, 0, 0, &xva), -T_E_ACCES,
+    TEST_EXPECT_EQ(sys_jit_create_sealed_region(q, sealed_src(), 0, 0, &xva), -T_E_ACCES,
         "the cap is judged before the length");
     TEST_ASSERT(q->as->vmas == NULL, "a refused create maps nothing");
     TEST_EXPECT_EQ(jit_pages(q), 0u, "and charges nothing");
@@ -933,13 +937,13 @@ void test_jit_sealed_rejects(void) {
 
     struct Proc *p = jit_make_proc(/*with_cap=*/true);
     TEST_ASSERT(p != NULL, "proc_alloc failed");
-    TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, g_sealed_src, 0, 0, &xva), -T_E_INVAL,
+    TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, sealed_src(), 0, 0, &xva), -T_E_INVAL,
         "length 0");
-    TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, g_sealed_src, 0, (u64)JIT_SEALED_MAX + 1u,
+    TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, sealed_src(), 0, (u64)JIT_SEALED_MAX + 1u,
                                                 &xva), -T_E_INVAL, "length over JIT_SEALED_MAX");
     TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, NULL, 0, 12, &xva), -T_E_INVAL,
         "no source");
-    TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, g_sealed_src, EXEC_USER_BURROW_BASE, 12,
+    TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, sealed_src(), EXEC_USER_BURROW_BASE, 12,
                                                 &xva), -T_E_INVAL, "two sources");
     TEST_ASSERT(p->as->vmas == NULL, "the refusals map nothing");
     TEST_EXPECT_EQ(jit_pages(p), 0u, "and charge nothing");
@@ -964,7 +968,7 @@ void test_jit_placement_not_first_fit(void) {
                 reg.exec_va >= EXEC_USER_BURROW_BASE && reg.exec_va + JIT_LEN <= EXEC_USER_BURROW_TOP,
         "both inside the burrow window");
     u64 xva = 0;
-    TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, g_sealed_src, 0, 12, &xva), 0, "sealed create");
+    TEST_EXPECT_EQ(sys_jit_create_sealed_region(p, sealed_src(), 0, 12, &xva), 0, "sealed create");
     TEST_ASSERT(xva != EXEC_USER_BURROW_BASE, "the sealed alias is not at the window's base either");
     TEST_EXPECT_EQ(sys_jit_destroy_for_proc(p, xva), 0, "cleanup (sealed)");
     TEST_EXPECT_EQ(sys_jit_destroy_for_proc(p, reg.writer_va), 0, "cleanup (pair)");

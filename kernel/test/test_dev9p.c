@@ -8,6 +8,7 @@
 // composition.
 
 #include "test.h"
+#include "test_ear.h"
 
 #include <thylacine/9p_client.h>
 #include <thylacine/9p_session.h>
@@ -2695,6 +2696,20 @@ int test_p9_handshake_reply(const u8 *req, size_t req_len, u8 type, u16 tag,
     return (int)total;
 }
 
+// A server that is silent: it takes a Tflush and a Tclunk, and answers when np_speak lets it.
+static bool g_np_silent;
+static u32  g_np_owed_n;
+static struct { u8 type; u16 tag; } g_np_owed[8];
+
+static int np_end_reply(u8 *resp, size_t cap, u8 type, u16 tag) {
+    if (!g_np_silent || g_np_owed_n == sizeof g_np_owed / sizeof g_np_owed[0])
+        return test_p9_header_reply(resp, cap, type, tag);
+    g_np_owed[g_np_owed_n].type = type;
+    g_np_owed[g_np_owed_n].tag  = tag;
+    g_np_owed_n++;
+    return 0;
+}
+
 // Runs inside mq_send under the mq lock, so it may set the ring's eagain budget.
 static int np_responder(void *ctx, const u8 *req, size_t req_len,
                         u8 *resp, size_t resp_cap) {
@@ -2728,13 +2743,13 @@ static int np_responder(void *ctx, const u8 *req, size_t req_len,
         g_np_flush_seq = g_np_seq;
         if (req_len >= P9_HDR_LEN + 2)
             g_np_flush_oldtag = (u16)(req[7] | ((u16)req[8] << 8));
-        return test_p9_header_reply(resp, resp_cap, P9_RFLUSH, tag);
+        return np_end_reply(resp, resp_cap, P9_RFLUSH, tag);
     }
     if (type == P9_TCLUNK) {
         g_np_clunks++;
         if (req_len >= P9_HDR_LEN + 4 && le32_at(req + 7) == g_np_ready_fid)
             g_np_ready_clunked = true;
-        return test_p9_header_reply(resp, resp_cap, P9_RCLUNK, tag);
+        return np_end_reply(resp, resp_cap, P9_RCLUNK, tag);
     }
     return -1;
 }
@@ -2754,6 +2769,21 @@ static void mq_inject_rread(struct p9_mq_loopback *mq, u16 tag, u16 revents) {
 
 static void np_inject_rread(u16 tag, u16 revents) {
     mq_inject_rread(fx_np_mq(), tag, revents);
+}
+
+static void np_speak(void) {
+    struct p9_mq_loopback *mq = fx_np_mq();
+    spin_lock(&mq->lock);
+    g_np_silent = false;
+    for (u32 i = 0; i < g_np_owed_n; i++) {
+        u8 frame[P9_HDR_LEN];
+        (void)test_p9_header_reply(frame, sizeof frame, g_np_owed[i].type, g_np_owed[i].tag);
+        for (u32 b = 0; b < sizeof frame; b++) mq->ring[mq->tail + b] = frame[b];
+        mq->tail += (u32)sizeof frame;
+    }
+    g_np_owed_n = 0;
+    spin_unlock(&mq->lock);
+    poll_waiter_list_wake(&mq->ready_list);
 }
 
 // The one message-queue fixture, and everything a test hangs on it, live in
@@ -2797,7 +2827,7 @@ static struct np_fixture *np_setup(void) {
     *f = (struct np_fixture){0};
     g_np_live = true;               // from here the teardown owns what is set up
     g_np_level = 0; g_np_rise_level = 0; g_np_rise_after = 0; g_np_hung = false;
-    g_np_eagain_after_snap = 0;
+    g_np_eagain_after_snap = 0; g_np_silent = false; g_np_owed_n = 0;
     g_np_snaps = 0; g_np_arms = 0; g_np_flushes = 0; g_np_clunks = 0; g_np_bad_offsets = 0;
     g_np_seq = 0; g_np_arm_seq = 0; g_np_flush_seq = 0;
     g_np_snap_tag = 0; g_np_arm_tag = 0; g_np_flush_oldtag = 0xffff;
@@ -3172,7 +3202,8 @@ static void npm_room_taken(void) {
 }
 
 void test_dev9p_poll_in_a_full_pool(void) {
-    static u8 bytes[LARDER_PAGE_SIZE];
+    u8 *bytes = test_scratch(LARDER_PAGE_SIZE);
+    if (!bytes) return;
     struct np_fixture *f = np_setup();
     TEST_ASSERT(f != NULL, "fixture");
     p9_session_use_pool(&fx_np_client()->session, NULL, NULL, 0);
@@ -3195,7 +3226,7 @@ void test_dev9p_poll_in_a_full_pool(void) {
     larder_init(&g_npm_cache);
     larder_use_pool(&g_npm_cache);
     for (u64 i = 0; i < NPM_CACHED; i++)
-        larder_page_install(&g_npm_cache, larder_gen_snapshot(&g_npm_cache), 7, i, 1, bytes, sizeof(bytes));
+        larder_page_install(&g_npm_cache, larder_gen_snapshot(&g_npm_cache), 7, i, 1, bytes, LARDER_PAGE_SIZE);
     u32 cached = g_npm_cache.page_bufs;
     g_npm_parked = 0;
     npm_fill_the_pool();
@@ -3476,6 +3507,100 @@ void test_dev9p_poll_gc_flushes_with_the_unlink(void) {
                 "the collector had flushed the arm in the step that unlinked it");
     dev9p_poll_test_gc(DEV9P_POLL_GC_RUN);
     np_teardown(f);
+}
+
+// The answer to its snapshot ends a poll's wait, not the bound of that wait.
+void test_dev9p_poll_an_answer_ends_the_settle(void) {
+    struct np_fixture *f = np_setup();
+    TEST_ASSERT(f != NULL, "fixture");
+    g_np_hung = true;
+    poll_test_set_snap_bound_ns(NP_NO_BOUND_NS);
+    g_np_poll_proc = f->proc; g_np_poll_fd = f->fd;
+    g_np_poll_result = -999; g_np_poll_exited = false;
+    struct Thread *t = thread_create(f->proc, np_dying_entry);
+    TEST_ASSERT(t != NULL, "thread_create");
+    int tid = t->tid;
+    ready(t);
+    TEST_YIELD_UNTIL_SOFT(g_np_snaps == 1 && test_thread_sleeping(f->proc, tid));
+    const bool waits = g_np_snaps == 1 && test_thread_sleeping(f->proc, tid);
+    np_inject_rread(g_np_snap_tag, POLLIN);
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_np_poll_result, __ATOMIC_ACQUIRE) != -999);
+    const s64 result = __atomic_load_n(&g_np_poll_result, __ATOMIC_ACQUIRE);
+
+    if (result == -999) {                         // ended by a death, so that it can be joined
+        __atomic_store_n(&f->proc->group_exit_msg, "killed", __ATOMIC_RELEASE);
+        test_thread_wake(f->proc, tid, false);
+    }
+    test_thread_join_last(f->proc, &g_np_poll_exited);
+    poll_test_set_snap_bound_ns(0);
+    if (!test_proc_threads_freed(f->proc)) f->proc = NULL;    // its thread may still run: left standing
+    np_teardown(f);
+    TEST_ASSERT(waits, "premise: the poll waits for the server's answer");
+    TEST_EXPECT_EQ(result, 1L, "the answer ends the wait");
+}
+
+// The kthread hears of what others do to the reads it serves: another reader took an arm's answer
+// off the wire, a snapshot was released, a file closed with its arm out. No frame comes that would
+// wake it besides, and its clean-up timer is off (DEV9P_POLL_GC_SKIP).
+static bool np_kthread_on_client(void) {
+    return __atomic_load_n(&fx_np_client()->poll_hook.place, __ATOMIC_ACQUIRE) == P9_HOOK_READY &&
+           dev9p_poll_parked_for_test();
+}
+
+void test_dev9p_poll_kthread_hears_of_others(void) {
+    struct np_fixture *f = np_setup();
+    TEST_ASSERT(f != NULL, "fixture");
+    struct p9_mq_loopback *mq = fx_np_mq();
+    dev9p_poll_test_gc(DEV9P_POLL_GC_SKIP);
+
+    // Told to nobody: its reader has it already.
+    const int armed = dev9p_poll_arm(f->ready, (short)POLLIN, &f->pw[0]);
+    TEST_YIELD_UNTIL_SOFT(np_kthread_on_client());
+    const bool on_arm = np_kthread_on_client();
+    u8 frame[P9_HDR_LEN + 8];
+    const int n = np_rread(frame, sizeof frame, g_np_arm_tag, POLLIN);
+    spin_lock(&mq->lock);
+    for (int i = 0; i < n; i++) mq->ring[mq->tail + (u32)i] = frame[i];
+    mq->tail += (u32)n;
+    spin_unlock(&mq->lock);
+    const int pumped = p9_client_reader_pump_ready(fx_np_client());
+    TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&f->pw[0].ready, __ATOMIC_ACQUIRE));
+    const bool told = __atomic_load_n(&f->pw[0].ready, __ATOMIC_ACQUIRE);
+    poll_waiter_list_unregister(&f->pw[0]);
+
+    // One leg after the other: what the server owes comes at its end, and wakes the kthread anyway.
+    g_np_hung   = true;
+    g_np_silent = true;
+    struct poll_snap s = { .rendez = &f->r[1] };
+    dev9p_poll_snapshot(f->ready, (short)POLLIN, &s);
+    TEST_YIELD_UNTIL_SOFT(np_kthread_on_client());
+    const bool on_snap = np_kthread_on_client();
+    dev9p_poll_snapshot_release(f->ready, &s);
+    TEST_YIELD_UNTIL_SOFT(!np_kthread_on_client());
+    const bool off_snap = !np_kthread_on_client();
+    np_speak();
+    TEST_YIELD_UNTIL_SOFT(!np_kthread_on_client());
+
+    g_np_silent = true;
+    const int again = dev9p_poll_arm(f->ready, (short)POLLIN, &f->pw[2]);
+    TEST_YIELD_UNTIL_SOFT(np_kthread_on_client());
+    const bool on_close = np_kthread_on_client();
+    poll_waiter_list_unregister(&f->pw[2]);
+    const s64 closed = handle_close(f->proc, f->fd);
+    TEST_YIELD_UNTIL_SOFT(!np_kthread_on_client());
+    const bool off_close = !np_kthread_on_client();
+    np_speak();
+    TEST_YIELD_UNTIL_SOFT(!np_kthread_on_client());
+    dev9p_poll_test_gc(DEV9P_POLL_GC_RUN);
+    np_teardown(f);
+
+    TEST_ASSERT(armed == 1 && on_arm, "an arm is out and the kthread sleeps over its session");
+    TEST_EXPECT_EQ(pumped, (int)P9_PUMP_PROGRESS, "another reader takes the answer");
+    TEST_ASSERT(told, "the poller hears of it");
+    TEST_ASSERT(on_snap, "a snapshot is out and the kthread sleeps over its session");
+    TEST_ASSERT(off_snap, "released, the kthread lets the session go");
+    TEST_ASSERT(again == 1 && on_close && closed == 0, "a file closes with its arm out");
+    TEST_ASSERT(off_close, "the kthread lets that session go too");
 }
 
 // The kthread reads for every client with a read out. Seventeen arms are held,

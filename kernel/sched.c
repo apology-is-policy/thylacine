@@ -954,12 +954,25 @@ static void sched_notify_cpu(unsigned target) {
     (void)gic_send_ipi(target, IPI_RESCHED);
 }
 
+#ifdef KERNEL_TESTS
+static struct Thread *g_kick_watched;
+static u32            g_kicks;
+u32 sched_kick_watch_for_test(struct Thread *t) {
+    __atomic_store_n(&g_kick_watched, t, __ATOMIC_RELEASE);
+    return __atomic_exchange_n(&g_kicks, 0u, __ATOMIC_ACQ_REL);
+}
+#endif
+
 // ARCH 8.8.3 (#964): make `t`, if it runs on another CPU, take an IRQ now, so
 // its EL0-return tail meets a note posted for it -- Linux's kick_process. The
 // reads are unlocked: a stale on_cpu or last_cpu costs a spurious IPI or a
 // missed one, and the tick bounds a missed one, since a busy CPU is never
 // tickless. Gated with sched_notify_cpu.
 void sched_kick_thread(struct Thread *t) {
+#ifdef KERNEL_TESTS
+    if (t && t == __atomic_load_n(&g_kick_watched, __ATOMIC_ACQUIRE))
+        __atomic_fetch_add(&g_kicks, 1u, __ATOMIC_RELEASE);
+#endif
     if (!t || !__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) return;
     sched_notify_cpu(__atomic_load_n(&t->last_cpu, __ATOMIC_RELAXED));
 }
@@ -2500,6 +2513,27 @@ int sleep_brief(struct Rendez *r, int (*cond)(void *arg), void *arg) {
     return sleep_common(r, cond, arg, SLEEP_UNWIND_BRIEF);
 }
 
+#ifdef KERNEL_TESTS
+// Sleeps that their deadline ended with the condition met: no waker came, or one came just then,
+// or the condition is one that time makes true.
+// The caller cannot tell them from sleeps that were woken, so a lost wake costs time and nothing else.
+static u32 g_tsleep_rescued;
+static int (*g_tsleep_rescued_cond)(void *arg);
+
+u32 sched_rescued_take_for_test(int (**cond)(void *arg)) {
+    *cond = __atomic_load_n(&g_tsleep_rescued_cond, __ATOMIC_RELAXED);
+    return __atomic_exchange_n(&g_tsleep_rescued, 0u, __ATOMIC_RELAXED);
+}
+
+static void tsleep_met(const struct Thread *t, int (*cond)(void *arg)) {
+    if (!t->sleep_timedout) return;
+    __atomic_store_n(&g_tsleep_rescued_cond, cond, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_tsleep_rescued, 1u, __ATOMIC_RELAXED);
+}
+#else
+static inline void tsleep_met(const struct Thread *t, int (*cond)(void *arg)) { (void)t; (void)cond; }
+#endif
+
 // P5-tsleep: sleep bounded by an absolute deadline. See rendez.h for the
 // contract. Modeled by specs/tsleep.tla; the action names in the
 // comments below cross-reference that spec.
@@ -2559,7 +2593,7 @@ static int tsleep_common(struct Rendez *r, int (*cond)(void *arg), void *arg,
     for (;;) {
         // cond has precedence — tsleep.tla's correct Commit checks cond first,
         // so a wait satisfied at (or past) the deadline still reports AWOKEN.
-        if (cond(arg)) { ret = TSLEEP_AWOKEN; break; }
+        if (cond(arg)) { tsleep_met(t, cond); ret = TSLEEP_AWOKEN; break; }
 
         // Timed out: the tick scan flagged us (sleep_timedout), or the deadline
         // already lay in the past at this (re-)evaluation.

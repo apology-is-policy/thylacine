@@ -1500,6 +1500,13 @@ cannot read fails instead of escaping). `test_devcap_clearance_audio_graph`
 ran zero times for 51 days that way; the check fails the tree just before its
 registration (a3144a8c5^) on exactly that test.
 
+An entry counts only where it runs: within the braces of `g_tests`, outside comments,
+before the `{ NULL` that ends the loop. A second one of those, anything behind it and any
+line of the preprocessor among the entries fail the build. The look at what all tests have
+left, `account.the_ledger_is_the_pool_at_the_end`, has to be the last entry. Until
+2026-12-29 the check read the file's bare text, and passed with that entry in a comment,
+under `#if 0` or behind the end (S29-790).
+
 `pheno-offline` is a copy of the pheno bundle without the grant of `/net`, for a machine without a network.
 The pheno bundle supplies `pheno-notelf` and `pheno-empty`, 0755, for viv-pheno-probe's L369 and L370.
 `pheno-badinterp` is a one-`PT_INTERP` header naming `/pheno-notelf`, for L373. `pheno-wx` is one W+X `PT_LOAD`, for L374. The ramfs carries `/bin/exec-notelf` and `/bin/exec-empty` for `execve.interpreter_says_why` and `/bin/exec-wx` for `execve.policy_refusal_says_eacces`: the kernel tests run before the bundle is mounted, so a bundle file cannot serve them.

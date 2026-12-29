@@ -1931,7 +1931,11 @@ void test_poll_mixed_spoor_and_srv(void) {
 // heap above: the last of the one, the first of the other, and the longest call.
 // Every entry must be scanned and answered, whichever holds it. All-POLLNVAL is the
 // cheapest such setup.
-static struct pollfd g_long_pfds[POLL_MAX_NFDS];
+#define LONG_PFDS_SIZE (POLL_MAX_NFDS * sizeof(struct pollfd))
+static struct pollfd *long_pfds(void) {
+    static void *slot;
+    return test_fixture(&slot, LONG_PFDS_SIZE);
+}
 static u32 g_long_charged;
 
 static void long_scan(u64 i) { if (i == 0) g_long_charged = capacity_pool_charged(); }
@@ -1943,11 +1947,11 @@ void test_poll_max_nfds(void) {
     static const u32 lengths[3] = { POLL_FEW_NFDS, POLL_FEW_NFDS + 1, POLL_MAX_NFDS };
     for (u32 k = 0; k < 3; k++) {
         for (u32 i = 0; i < lengths[k]; i++)
-            g_long_pfds[i] = (struct pollfd){ .fd = (s32)i, .events = POLLIN, .revents = 0 };
-        TEST_EXPECT_EQ(sys_poll_for_proc(p, g_long_pfds, lengths[k], 0), (s64)lengths[k],
+            long_pfds()[i] = (struct pollfd){ .fd = (s32)i, .events = POLLIN, .revents = 0 };
+        TEST_EXPECT_EQ(sys_poll_for_proc(p, long_pfds(), lengths[k], 0), (s64)lengths[k],
                        "every entry of a call of this length is counted");
         u32 answered = 0;
-        for (u32 i = 0; i < lengths[k]; i++) answered += g_long_pfds[i].revents == POLLNVAL;
+        for (u32 i = 0; i < lengths[k]; i++) answered += long_pfds()[i].revents == POLLNVAL;
         TEST_EXPECT_EQ(answered, lengths[k], "and every one of them reads POLLNVAL");
     }
 
@@ -1962,14 +1966,14 @@ void test_poll_long_call_is_paid_for(void) {
     (void)image_cache_evict_idle_for_test();
     const u32 pool0 = capacity_pool_charged();
     for (u32 i = 0; i < POLL_MAX_NFDS; i++)
-        g_long_pfds[i] = (struct pollfd){ .fd = -1, .events = POLLIN, .revents = 0 };
+        long_pfds()[i] = (struct pollfd){ .fd = -1, .events = POLLIN, .revents = 0 };
 
     static const u32 lengths[3] = { POLL_FEW_NFDS, POLL_FEW_NFDS + 1, POLL_MAX_NFDS };
     u32 held[3];
     s64 r[3];
     g_poll_scan_hook = long_scan;
     for (u32 k = 0; k < 3; k++) {
-        r[k]    = sys_poll_for_proc(p, g_long_pfds, lengths[k], 0);
+        r[k]    = sys_poll_for_proc(p, long_pfds(), lengths[k], 0);
         held[k] = g_long_charged - pool0;
     }
     g_poll_scan_hook = NULL;
@@ -1979,11 +1983,11 @@ void test_poll_long_call_is_paid_for(void) {
     const u32 room = capacity_pool_pages() - pool0 - (held[2] - 1u);
     capacity_pool_park_for_test(room);
     const u32 parked   = capacity_pool_charged();
-    s64       refused  = sys_poll_for_proc(p, g_long_pfds, POLL_MAX_NFDS, 0);
+    s64       refused  = sys_poll_for_proc(p, long_pfds(), POLL_MAX_NFDS, 0);
     const u32 after    = capacity_pool_charged();
-    s64       few      = sys_poll_for_proc(p, g_long_pfds, POLL_FEW_NFDS, 0);
+    s64       few      = sys_poll_for_proc(p, long_pfds(), POLL_FEW_NFDS, 0);
     p->principal_id    = PRINCIPAL_SYSTEM;
-    s64       tcb      = sys_poll_for_proc(p, g_long_pfds, POLL_MAX_NFDS, 0);
+    s64       tcb      = sys_poll_for_proc(p, long_pfds(), POLL_MAX_NFDS, 0);
     capacity_pool_unpark_for_test(room);
     drop_test_proc(p);
 
@@ -2009,7 +2013,7 @@ static s64 pb_call(u32 k) {
     for (int i = 0; i < 31; i++) x.regs[i] = 0;
     switch (k) {
     case PB_SLOTS:
-        return sys_poll_for_proc(g_pb.p, g_long_pfds, POLL_MAX_NFDS, 0);
+        return sys_poll_for_proc(g_pb.p, long_pfds(), POLL_MAX_NFDS, 0);
     case PB_POLL:
         x.regs[8] = SYS_POLL;      x.regs[0] = u; x.regs[1] = POLL_MAX_NFDS;
         break;
@@ -2033,7 +2037,7 @@ static long pb_legs(void *arg) {
     (void)arg;
     struct Proc *p = g_pb.p;
     const u64 none[2] = { 0, 0 };
-    g_pb.in = uaccess_copy_out(g_pb.va, g_long_pfds, sizeof(g_long_pfds)) == 0 &&
+    g_pb.in = uaccess_copy_out(g_pb.va, long_pfds(), LONG_PFDS_SIZE) == 0 &&
               uaccess_copy_out(g_pb.va + 2u * PAGE_SIZE, none, sizeof(none)) == 0;
     const u32 whole = p->page_budget;
     for (u32 k = 0; k < PB_CALLS; k++)
@@ -2060,7 +2064,7 @@ void test_poll_arrays_are_counted_on_the_proc(void) {
     // A number that is not open: every poll reports it. Linux's passes over a negative
     // one, and a call of nothing else takes no slots.
     for (u32 i = 0; i < POLL_MAX_NFDS; i++)
-        g_long_pfds[i] = (struct pollfd){ .fd = 1000, .events = POLLIN, .revents = 0 };
+        long_pfds()[i] = (struct pollfd){ .fd = 1000, .events = POLLIN, .revents = 0 };
     g_pb.va = test_user_pages(p, 3u * PAGE_SIZE);
     // A select asks for the numbers its table reaches: 1024 of them here.
     hidx_t rd = -1, wr = -1;
@@ -2093,7 +2097,7 @@ void test_poll_arrays_are_counted_on_the_proc(void) {
 
 static void consumer_poll_long_entry(void *arg) {
     (void)arg;
-    s64 r = sys_poll_for_proc(g_pollee_proc, g_long_pfds, LONG_POLL_PIPES, -1);
+    s64 r = sys_poll_for_proc(g_pollee_proc, long_pfds(), LONG_POLL_PIPES, -1);
     __atomic_store_n(&g_poll_result, r, __ATOMIC_RELEASE);
 }
 
@@ -2106,7 +2110,7 @@ void test_poll_long_call_sleeps_and_wakes(void) {
         if (pipe_create(&ends[made], &writers[made]) != 0) break;
         hidx_t h = install_spoor(p, ends[made], RIGHT_READ);
         (void)install_spoor(p, writers[made], RIGHT_WRITE);
-        g_long_pfds[made] = (struct pollfd){ .fd = h, .events = POLLIN, .revents = 0 };
+        long_pfds()[made] = (struct pollfd){ .fd = h, .events = POLLIN, .revents = 0 };
     }
     if (made < LONG_POLL_PIPES) { drop_test_proc(p); TEST_ASSERT(false, "pipes"); }
 
@@ -2127,10 +2131,10 @@ void test_poll_long_call_sleeps_and_wakes(void) {
     TEST_YIELD_UNTIL(__atomic_load_n(&g_poll_result, __ATOMIC_ACQUIRE) != -999);
     TEST_EXPECT_EQ(g_poll_result, 1L, "one entry is ready");
     TEST_ASSERT(poll_reap(), "the poller returned and was reaped");
-    TEST_EXPECT_EQ((s64)g_long_pfds[LONG_POLL_PIPES - 1].revents, (s64)POLLIN, "the last one");
+    TEST_EXPECT_EQ((s64)long_pfds()[LONG_POLL_PIPES - 1].revents, (s64)POLLIN, "the last one");
     u32 quiet = 0, freed = 0;
     for (u32 i = 0; i < LONG_POLL_PIPES; i++) {
-        quiet += g_long_pfds[i].revents == 0;
+        quiet += long_pfds()[i].revents == 0;
         freed += __atomic_load_n(&ends[i]->ref, __ATOMIC_ACQUIRE) == 1;
     }
     TEST_EXPECT_EQ(quiet, (u32)LONG_POLL_PIPES - 1, "and no other");

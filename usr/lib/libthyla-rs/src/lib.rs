@@ -3641,7 +3641,8 @@ pub unsafe fn t_execve(path: &[u8], argv_data: &[u8], argc: u64) -> i64 {
 }
 
 // t_weft_map -- lazily map a /net data fd's per-flow ring into this Proc; returns
-// the guest ring VA, or -1. Idempotent (a second call returns the cached VA).
+// the guest ring VA, -ENOMEM (no room) or -1. Idempotent (a second call returns the same VA, while
+// the mapping is there). The mapping goes with the last close of the file.
 // `hint_va` is reserved (v1.0 ignores it). The guest side of the Weft dataplane
 // (Weft-6a-2): on the first call the kernel issues Tweft on the fd's 9P client
 // and shares netd's ring in.

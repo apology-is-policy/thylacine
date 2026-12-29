@@ -889,7 +889,11 @@ memory as well, all but what a line `free N` leaves. It asks that an image as la
 memory left, the session's ballast gone, the program is told `ENOMEM` at the first byte, and that an image is taken again
 afterwards. That a session without its ballast takes none whatever the room is, only a host test shows (`ImageLimits::of`).
 Its terminals open while there is memory, so one that ends or says that it lacks some fails the scenario; `ls-halcyon-ballast`
-lets only those end that said so when they began, by the pid that `kaua-term` and halcyond both name (S29-632).
+lets only those end that said so when they began, by the pid that `kaua-term` and halcyond both name (S29-632). What it lets grow under
+the limit is the history of a terminal that is empty then: one that has printed for five seconds is at its tile's share and
+asks for nothing, so there is nothing to refuse (S29-784). It goes by what the programs have said, whichever wait read the
+line, for the session's word can stand before the one that is waited for (S29-787). And it counts that history's rows three
+times: at the limit, three seconds later, when there may be no more, and with the limit gone, when there have to be.
 
 `pci-net-load` drives the existing netperf NIC workload against a bounded
 loopback peer: 200 immediate and delayed round trips, 40 connections, and an

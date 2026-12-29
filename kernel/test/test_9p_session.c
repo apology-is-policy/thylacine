@@ -2276,8 +2276,9 @@ void test_9p_session_shares_follow_the_table(void) {
 void test_9p_session_own_chunks_need_no_memory(void) {
     enum { OWN = 3, TAGS = (OWN + 1) * P9_TAG_CHUNK };
     static struct p9_session s;
-    static struct p9_tag_chunk own[OWN];
-    for (size_t i = 0; i < sizeof(own); i++) ((u8 *)own)[i] = 0xff;
+    struct p9_tag_chunk *own = test_scratch(OWN * sizeof(*own));
+    if (!own) return;
+    for (size_t i = 0; i < OWN * sizeof(*own); i++) ((u8 *)own)[i] = 0xff;
     TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
     p9_session_use_pool(&s, NULL, own, OWN);
     (void)image_cache_evict_idle_for_test();
@@ -2317,7 +2318,8 @@ void test_9p_session_own_chunks_need_no_memory(void) {
 void test_9p_session_tables_in_a_full_pool(void) {
     static struct p9_session s, t;
     static struct larder cache;
-    static u8 bytes[LARDER_PAGE_SIZE];
+    u8 *bytes = test_scratch(LARDER_PAGE_SIZE);
+    if (!bytes) return;
     TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
     p9_session_use_pool(&s, NULL, NULL, 0);
     larder_init(&cache);
@@ -2340,7 +2342,7 @@ void test_9p_session_tables_in_a_full_pool(void) {
     capacity_pool_unpark_for_test(park);
     p9_session_destroy(&t);
     for (u64 i = 0; i < 16; i++)
-        larder_page_install(&cache, larder_gen_snapshot(&cache), 7, i, 1, bytes, sizeof(bytes));
+        larder_page_install(&cache, larder_gen_snapshot(&cache), 7, i, 1, bytes, LARDER_PAGE_SIZE);
     u32 cached = cache.page_bufs;
     park = capacity_pool_pages() - capacity_pool_charged();
     capacity_pool_park_for_test(park);

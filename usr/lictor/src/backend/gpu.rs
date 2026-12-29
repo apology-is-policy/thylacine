@@ -163,6 +163,12 @@ struct ParkedRing {
     ring: HostRing,
     clear: bool,
 }
+impl ParkedRing {
+    /// Whether lictor's own mapping is the last. An answer in doubt is a no.
+    fn let_go(&self) -> bool {
+        unsafe { t_hostmem_refcount(self.ring.va, self.ring.size) == 1 }
+    }
+}
 
 /// One display-condemned resource. `unref_requested` is what keeps the drain
 /// from ACCELERATING a free: an id parked at a pre-quiesce eviction whose
@@ -2338,7 +2344,7 @@ pub struct Gpu {
     /// V-3b-1c: the persistent hostmem-BAR ring-offset allocator (None on a
     /// device with no hostmem shm region). Outlives any single ring so the
     /// Model B ring path can mint + retire across a client's session.
-    hostmem: Option<crate::extents::Extents>,
+    hostmem: Option<crate::window::Window>,
     /// V-3b-1c-2b F2: HOST3D rings retired while a client still references the
     /// GPA. The host bytes (the QEMU subregion) live OUTSIDE the kernel #847
     /// count, so reclaiming the offset here while a client's weft map -- or a
@@ -2347,7 +2353,8 @@ pub struct Gpu {
     /// total ref count is still > 1 (any client ref beyond lictor's own map)
     /// is parked here -- lictor KEEPS its own VA mapped so `t_hostmem_refcount`
     /// can re-query it -- and reaped by `reap_hostmem_parked` once the count drops
-    /// to 1. Bounded: a client that never unmaps pins only its own I-32 budget.
+    /// to 1. A client that never unmaps pins no more than its program's share of the
+    /// window (`Objects::window_room`), which counts what is parked.
     hostmem_parked: alloc::vec::Vec<ParkedRing>,
     /// V-3b-2 xproc-E2E: the host3d-ring reap ledger. `park` counts retires that
     /// PARKED (a client ref beyond lictor's own map kept the offset live);
@@ -2356,7 +2363,7 @@ pub struct Gpu {
     /// the warp ctl to witness park-on-mapped-retire -> reclaim-on-release with a
     /// REAL client refcount. A real leak-shape ledger like `warp_probe_parked`
     /// (readable on production, not test-mode): a park that never reaps is the
-    /// shape of a client that never released, bounded by its I-32 budget.
+    /// shape of a client that never released, bounded by its share of the window.
     hostmem_park_count: u64,
     hostmem_reap_count: u64,
     _ring: Dma,
@@ -2465,7 +2472,7 @@ impl Gpu {
         let hostmem = pci
             .shm_region(1)
             .filter(|_| host_memory)
-            .map(|(_, len)| crate::extents::Extents::new(len));
+            .map(|(_, len)| crate::window::Window::new(len));
         if !host_memory && pci.shm_region(1).is_some() {
             say!("lictor: Vulkan is off until the machine restarts: an earlier lictor may have left host memory mapped");
         }
@@ -3018,14 +3025,14 @@ impl Gpu {
     /// regression is diagnosable from the boot log.
     fn hostmem_ring_probe(&mut self) {
         let len = PAGE_SIZE as u32;
-        let a = match self.mint_host3d_ring(HOSTMEM_PROBE_RES, HOSTMEM_PROBE_CTX_ID, len, 0) {
+        let a = match self.mint_host3d_ring(HOSTMEM_PROBE_RES, HOSTMEM_PROBE_CTX_ID, len, 0, 0) {
             Ok(r) => r,
             Err(_) => {
                 say!("tapestryd: gpu hostmem-ring mint A refused");
                 return;
             }
         };
-        let b = match self.mint_host3d_ring(HOSTMEM_PROBE_RES_2, HOSTMEM_PROBE_CTX_ID, len, 0) {
+        let b = match self.mint_host3d_ring(HOSTMEM_PROBE_RES_2, HOSTMEM_PROBE_CTX_ID, len, 0, 0) {
             Ok(r) => r,
             Err(_) => {
                 say!("tapestryd: gpu hostmem-ring mint B refused");
@@ -3049,7 +3056,7 @@ impl Gpu {
         self.drop_host3d_ring(b);
         // Re-mint: the allocator must hand back a FREED offset (A's or B's), not a
         // fresh bump past both -- proof the free-list reclaimed on teardown.
-        let reuse = match self.mint_host3d_ring(HOSTMEM_PROBE_RES, HOSTMEM_PROBE_CTX_ID, len, 0) {
+        let reuse = match self.mint_host3d_ring(HOSTMEM_PROBE_RES, HOSTMEM_PROBE_CTX_ID, len, 0, 0) {
             Ok(c) => {
                 let ok = c.offset == a_off || c.offset == b_off;
                 self.drop_host3d_ring(c);
@@ -3640,13 +3647,15 @@ impl Gpu {
     }
 
     /// The resources this service is still to free, or has freed since the last
-    /// `take_retired_resources`: a debt, a ring that waits for its last mapping,
-    /// and one that waits for the display. One given up is in none of them, and one
+    /// `take_retired_resources`: a debt, a ring that waits to be reaped, and one
+    /// that waits for the display. A ring that a program still maps is not among
+    /// them: the program itself is to let go of it, and would wait for that in
+    /// vain. One given up is in none of them, and one
     /// that a poisoned chain bars is left out (`held_by` as `pay_owed_frees` has it).
     pub fn frees_coming(&self, held_by: impl Fn(u32) -> alloc::vec::Vec<u32>) -> alloc::vec::Vec<u32> {
         let c = &self.ctrl;
         let owed = self.owed_frees.iter().map(|o| o.res)
-            .chain(self.hostmem_parked.iter().map(|p| p.ring.res_id))
+            .chain(self.hostmem_parked.iter().filter(|p| p.let_go()).map(|p| p.ring.res_id))
             .chain(self.condemned[..self.condemned_n].iter().filter(|e| e.unref_requested).map(|e| e.res));
         let poisoned = (0..FENCED_SLOTS).filter(|&i| c.fslot_poisoned[i]).map(|i| c.fslot_reach[i]);
         crate::gpu_api::frees_that_come(owed, c.dead, poisoned, held_by).into_iter()
@@ -3980,8 +3989,9 @@ impl Gpu {
     /// exactly what it acquired (offset -> resource -> subregion) so no half-minted
     /// ring is left behind. `res_id` is the caller's, unique among LIVE rings (an
     /// id may be reused once its ring is retired -- the probe's re-mint does).
-    /// Fails Hardware without a hostmem region, when the region is full, or when
-    /// `len` page-rounds past a u32 (holotype F3 -- the engine carries its own
+    /// `payer` is the program behind the context, whose place it is (`window`).
+    /// Fails TooManyResources when the region has no room for it, with nothing made, and
+    /// Hardware without a hostmem region or when `len` page-rounds past a u32 (holotype F3 -- the engine carries its own
     /// size bound rather than inheriting the region size as an accidental guard).
     pub fn mint_host3d_ring(
         &mut self,
@@ -3989,6 +3999,7 @@ impl Gpu {
         ctx_id: u32,
         len: u32,
         blob_id: u64,
+        payer: u64,
     ) -> Result<HostRing, Error> {
         // A stalled engine must not drive the reap below: it would tear down
         // parked rings it cannot finish.
@@ -4012,10 +4023,10 @@ impl Gpu {
         // and the region is still full.
         let off = loop {
             let reclaimed = self.reap_hostmem_parked();
-            match self.hostmem.as_mut().and_then(|a| a.alloc(size)) {
+            match self.hostmem.as_mut().ok_or(Error::Hardware)?.alloc(size, payer, res_id) {
                 Some(o) => break o,
                 None if reclaimed > 0 => continue,
-                None => return Err(Error::Hardware),
+                None => return Err(Error::TooManyResources),
             }
         };
         if let Err(e) = self.create_host3d_blob(
@@ -4089,7 +4100,7 @@ impl Gpu {
                 // a negative errno means the VA no longer resolves to this hostmem
                 // burrow. Park conservatively -- never reclaim on an uncertain
                 // count -- and log; the reaper frees it if/when the count reads 1,
-                // else it is bounded by the client's own I-32 budget.
+                // and until then it counts in the client's share of the window.
                 say!(
                     "tapestryd: hostmem ring res {} unexpected refcount {} at retire -- parking",
                     ring.res_id,
@@ -4138,7 +4149,7 @@ impl Gpu {
     /// or a ring let go of while no one mints would never come back. NOT from the
     /// completion pump: reclaim issues controlq teardown (`drop_host3d_ring`),
     /// and a synchronous wait runs the pump itself. A parked ring whose client
-    /// never unmaps stays parked, bounded by that client's own I-32 budget; Proc
+    /// never unmaps stays parked, in its program's share of the window; Proc
     /// death drops the mapping (address-space teardown). Bounded
     /// per PASS (`HOSTMEM_REAP_PER_PASS`) so no single pass issues an unbounded
     /// burst of controlq teardowns; a mint under offset pressure may run several
@@ -4156,8 +4167,7 @@ impl Gpu {
         let mut reclaimed: u32 = 0;
         let mut i = 0;
         while i < self.hostmem_parked.len() && reclaimed < HOSTMEM_REAP_PER_PASS {
-            let (va, size) = (self.hostmem_parked[i].ring.va, self.hostmem_parked[i].ring.size);
-            if unsafe { t_hostmem_refcount(va, size) } == 1 {
+            if self.hostmem_parked[i].let_go() {
                 let ParkedRing { ring, clear } = self.hostmem_parked.swap_remove(i);
                 self.release_host3d_ring(ring, clear);
                 reclaimed += 1;
@@ -4168,6 +4178,19 @@ impl Gpu {
             }
         }
         reclaimed
+    }
+
+    /// The most of the window that one program may take. A device without one refuses the
+    /// mint itself.
+    pub fn window_share(&self) -> u64 {
+        self.hostmem.as_ref().map_or(u64::MAX, |w| crate::limits::window_share(w.len()))
+    }
+
+    pub fn window_worth_waiting(&self, len: u32, payer: u64, coming: impl Fn(u32) -> bool) -> bool {
+        self.hostmem.as_ref().is_some_and(|w| w.worth_waiting(len.into(), payer, coming))
+    }
+    pub fn window_would_fit(&self, len: u32, payer: u64, coming: impl Fn(u32) -> bool) -> bool {
+        self.hostmem.as_ref().is_some_and(|w| w.would_fit(len.into(), payer, coming))
     }
 
     /// Whether `res_id` is a ring a program still maps.

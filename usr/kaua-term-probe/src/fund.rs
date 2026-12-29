@@ -12,7 +12,7 @@ use libthyla_rs::{t_account_query, t_voucher_close, t_voucher_create, t_write, T
 use tapestry::{send_funded, EventRing, Surface, TapError};
 
 pub const EAGAIN: i64 = -11;
-const ENOMEM: i64 = -12;
+pub const ENOMEM: i64 = -12;
 const EEXIST: i64 = -17;
 const EINVAL: i64 = -22;
 const ENOSPC: i64 = -28;

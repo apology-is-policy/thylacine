@@ -9,7 +9,7 @@ guarded-by: [inv-i7, inv-i32, inv-i44]
 validated-by: [spec-burrow, spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-burrow]
 created: 2026-08-02
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -502,7 +502,7 @@ survivor by the private images and shared anonymous Burrows it maps.
 sparse pagemap with every page installed at creation, nodes charged to the pool alone, no
 payer. `burrow_create_waterhole` asks `sched_loop_pause` after each page ([[sub-kernel-sched]]),
 so its caller holds no lock, and answers NULL to a thread that is to die. `burrow_map_waterhole` is its only way into a space: it inserts the VMA, marks it
-`VMA_FLAG_SHARED_IN` and charges the whole object (`addrspace_charge_waterhole_map`).
+`VMA_FLAG_SHARED_IN` and charges the whole object (`addrspace_charge_shared_map`).
 `burrow_fill` then puts every leaf in before the call returns, as for any memory that is there
 (below).
 
@@ -632,19 +632,23 @@ its own refs.
 
 Its preconditions are the caller's to satisfy and are not checked: hold the
 destination's address-space lock, and guarantee the Burrow stays live across the
-call.
+call. Where the destination has no room (its budget for what others share in, its
+cap of VMAs, no memory for the VMA) it answers `-T_E_NOMEM`, and -1 for a share
+that cannot be (S29-699).
 
 **It is no longer anon-only**, and the widening is the worked example of this
 note's own prosecution rule being honoured rather than bypassed. Admissible
 now: `BURROW_TYPE_ANON`, or a DMA Burrow whose hardware object carries one of
 two **kernel-minted, create-immutable, mutually-exclusive** subtype bits —
-`weave` (device-passive: pinned Normal-WB RAM the device only DMA-*reads*,
-pixels outbound) or `gpu_bo` (device-*written*: a render target or readback
+`weave` (device-passive where it is shared: pinned Normal-WB RAM the device
+only DMA-*reads*, pixels outbound) or `gpu_bo` (device-*written*: a render target or readback
 destination). Plain DMA and MMIO remain structurally unshareable.
 
 The two bits are not one relaxation with two names; **their safety arguments
 differ and each lives on its own field.** The weave's is that the device only
-reads. The GPU BO's is that what the device may *write* is bounded by GPU-side
+reads one that is shared. The kernel does not see to that, its owner does: the
+compositor has the device write into weaves of its own, the readback probes'
+pages (S29-706), and shares none of those. The GPU BO's is that what the device may *write* is bounded by GPU-side
 address translation that only the trusted device owner programs — a claim about
 hardware the kernel does not itself enforce, which is why it is a distinct bit
 carrying a distinct argument rather than a widened `weave`. Neither conveys
@@ -1157,8 +1161,8 @@ short unmap (`long_loops.one_leaves_at_a_time`). Before that rule each thread in
 could hold 65,280 of them, counted nowhere (audit round 29, F2). What the mappings leave dead, the
 Burrows and the claims, has the same bound: who releases a piece frees it before it takes another,
 so a thread holds the records of 256 mappings (`long_loops.help_frees_what_it_takes`), and those of
-what its own hold took whole: shares, as many as the budget of shared-in pages lets it have, and a driver's device windows,
-for which there is no such bound.
+what its own hold took whole: a driver's own device windows, for which there is no such bound. Lent memory leaves
+in pieces as the rest does (`may_leave` in `vma.c`).
 While helpers left the dead to the unmap's call, that could wait for its CPU with as many as it had
 mappings, and the next long unmap start beside it; and a waterhole's mappings did not leave at all,
 so one call was owed a claim for each of 32,768 (leda's reading of the landing, 2026-12-26,

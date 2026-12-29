@@ -178,12 +178,14 @@ struct KObj_DMA {
     // ONLY when this bit is set, so a device-command region (virtqueue,
     // descriptor table — allocated via plain SYS_DMA_CREATE) is structurally
     // unshareable exactly as MMIO is. The bit conveys no hardware authority of
-    // its own: a weave is pinned Normal-WB RAM the device only DMA-reads
-    // (pixels); what it changes is share-ADMISSIBILITY, not device reach.
+    // its own: a weave is pinned Normal-WB RAM, and one that is shared the
+    // device only DMA-reads (pixels). Its owner keeps to that: the compositor
+    // has the device write into weaves of its own, and shares none of those.
+    // What the bit changes is share-ADMISSIBILITY, not device reach.
     bool          weave;
     // Warp-2 (GPU-DESIGN.md §6.1): the KERNEL-MINTED GPU-BO subtype bit — the
     // second share-admissible kind, with a DIFFERENT safety argument than the
-    // weave's. A weave is device-READ only (pixels out); a GPU BO is
+    // weave's. A shared weave is device-READ only (pixels out); a GPU BO is
     // device-WRITTEN (a render target, a readback destination), which breaks
     // the weave's "device-passive" argument. The GPU-BO argument is §2.1's:
     // what the GPU may write is bounded by the GPU's own address translation,
@@ -295,6 +297,12 @@ struct retainee kobj_dma_retainee(struct KObj_DMA *k);
 
 // The pages an object of `size` bytes takes, that rounding included, before there is one.
 u64 kobj_dma_plan_pages(u64 size);
+
+// Before a program keeps a buffer that a service allocated: one from outside the pool enters it,
+// asked as for the program's own memory. False, with nothing changed, when the pool has no room.
+// One that is in the pool already (a voucher paid, or a GPU buffer) is not asked about again.
+// The caller holds a reference and no spinlock.
+bool kobj_dma_enter_pool(struct KObj_DMA *k);
 // A weave or a GPU buffer whose pages nobody has been charged for: the caller has drawn
 // kobj_dma_plan_pages(size) from a voucher, and either spends them on it, after which nothing
 // is owed, or drops it.

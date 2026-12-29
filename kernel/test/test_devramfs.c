@@ -578,7 +578,10 @@ void test_devramfs_walk_attrs(void) {
 
 #define FX_BLOB_MAX 8192
 #define FX_CAP      24
-static u8                 g_fx_blob[FX_BLOB_MAX];
+static u8 *fx_blob(void) {
+    static void *slot;
+    return test_fixture(&slot, FX_BLOB_MAX);
+}
 static struct ramfs_entry g_fx_entries[FX_CAP];
 
 static void fx_hex8(u8 *dst, u32 v) {
@@ -598,15 +601,15 @@ static size_t fx_put(size_t off, const char *name, u32 mode, const char *data) {
     if (off >= FX_BLOB_MAX || off + 110 + namesize + dsize + 8 > FX_BLOB_MAX)
         return FX_BLOB_MAX;
     static const char magic[] = "070701";
-    u8 *h = g_fx_blob + off;
+    u8 *h = fx_blob() + off;
     for (int i = 0; i < 6; i++) h[i] = (u8)magic[i];
     const u32 f[13] = { 0, mode, 0, 0, 1, 0, (u32)dsize, 0, 0, 0, 0, (u32)namesize, 0 };
     for (int i = 0; i < 13; i++) fx_hex8(h + 6 + 8 * i, f[i]);
     size_t p = off + 110;
-    for (size_t i = 0; i < namesize; i++) g_fx_blob[p++] = (u8)name[i];
-    while (p & 3u) g_fx_blob[p++] = 0;
-    for (size_t i = 0; i < dsize; i++) g_fx_blob[p++] = (u8)data[i];
-    while (p & 3u) g_fx_blob[p++] = 0;
+    for (size_t i = 0; i < namesize; i++) fx_blob()[p++] = (u8)name[i];
+    while (p & 3u) fx_blob()[p++] = 0;
+    for (size_t i = 0; i < dsize; i++) fx_blob()[p++] = (u8)data[i];
+    while (p & 3u) fx_blob()[p++] = 0;
     return p;
 }
 
@@ -628,7 +631,7 @@ static size_t fx_tree(void) {
 static int fx_load(struct ramfs_table *t, size_t len, int cap) {
     t->e = g_fx_entries;
     t->cap = cap;
-    return ramfs_table_load(t, g_fx_blob, len);
+    return ramfs_table_load(t, fx_blob(), len);
 }
 
 static bool fx_walk(const struct ramfs_table *t, u64 cur, const char *name,

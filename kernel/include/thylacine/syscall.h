@@ -1786,15 +1786,19 @@ enum {
     //   that serves the session made the share or, as the seat's compositor,
     //   passes on the seat service's), burrow_share_into's
     //   the ring, and records the binding in the data Spoor's dev9p_priv.
-    //   Idempotent (a second call returns the cached ring_va without a second
-    //   Tweft). hint_va is reserved (v1.0 ignores it; the kernel picks the VA in
+    //   Idempotent (a second call returns the same ring_va without a second
+    //   Tweft, and -1 to a caller that has the mapping no more, or whose address
+    //   space never had it). The mapping ends with the last close of the file, when the
+    //   Proc that mapped it makes that close, and else with its space. hint_va is reserved (v1.0 ignores it; the kernel picks the VA in
     //   the burrow-attach window). -1 on: bad fd / not a dev9p file / Tweft
     //   failure (e.g. a server with no Tweft handler) / a bad share_id / a share
-    //   that is not the server's to offer / OOM; -T_E_NOMEM when the caller's account
-    //   refuses the claim or a page table, and the share is then used up. Every leaf is in
-    //   when the call returns, so no touch needs memory (ARCH 6.5). The mapping can be
-    //   written; no right is asked for, except of a confined Proc: -T_E_ACCES without the
-    //   write right.
+    //   that is not the server's to offer; -T_E_NOMEM when the caller has no room: its
+    //   account or the pool refuses the claim or a page table, what others share in would
+    //   pass its page budget, it has no VMA or no addresses left, or the kernel has no
+    //   memory for its record of the mapping. The share is used up then. Every leaf is in
+    //   when the call returns, so no touch needs memory (ARCH 6.5).
+    //   The mapping can be written; no right is asked for, except of a confined Proc:
+    //   -T_E_ACCES without the write right.
     SYS_WEFT_MAP = 82,     // arg: data_fd (x0), hint_va (x1)
 
     // Overcommit / I-32 (ARCH section 6.5 "The overcommit model"). A DEDICATED
@@ -2062,7 +2066,8 @@ enum {
     //   via plain SYS_DMA_CREATE) stays as structurally unshareable as MMIO:
     //   admissibility is minted at allocation by the KERNEL, never asserted
     //   by the creator afterward. A weave conveys no hardware authority --
-    //   pinned Normal-WB RAM the device only DMA-reads (pixels).
+    //   pinned Normal-WB RAM, and one that is shared the device only DMA-reads
+    //   (pixels): its owner shares none that it has the device write.
     SYS_DMA_CREATE_WEAVE = 99,   // arg: size (x0), rights (x1)
 
     // SYS_WEFT_UNSHARE(share_id) -> 0 / -1  (G-2; TAPESTRY.md §18.11 F3 +
@@ -2610,7 +2615,7 @@ enum {
     //   (-EACCES); X is refused (-EACCES), as is a range past the waterhole's last
     //   page, one that has no size yet, W without R, and BURROW_MAP_FIXED or an addr
     //   (-EINVAL). The page tables are built and the whole object is counted against
-    //   the 128 MiB of shared memory one address space may map, for each mapping
+    //   the shared memory one address space may map, its page budget, for each mapping
     //   (-ENOMEM, nothing mapped), so no touch of it can fail. The mapping stays as
     //   made: SYS_BURROW_PROTECT refuses it and SYS_BURROW_DETACH takes it whole. It
     //   outlives the handle. A fork is refused while one is mapped.

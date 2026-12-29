@@ -21,7 +21,8 @@
 #define KMEM_SMOKE_SMALL_N 1500
 
 void test_slub_kmem_smoke(void) {
-    static void *smalls[KMEM_SMOKE_SMALL_N];
+    void **smalls = test_scratch(KMEM_SMOKE_SMALL_N * sizeof(*smalls));
+    if (!smalls) return;
 
     u64 baseline = test_free_pages_settled();
 

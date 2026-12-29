@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md"]
 created: 2026-08-03
-updated: 2026-12-26
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -194,7 +194,8 @@ With no struct for a part, that part is released in the hold (`long_loops.no_str
 memory leaves as any other since 2026-12-26: its lender's teardown looks for the mapping by its
 address, and one that is in no list has no leaf left either; it counts in `shared_map_pages` to
 its end. A device window never leaves, whose claim another call may ask for next (`may_leave`).
-A waterhole leaves too, and a program can have one page mapped 32,768 times (`long_loops.waterholes_leave`).
+A waterhole leaves too, and a program can have one page mapped as often as it may have mappings
+(`PROC_VMA_MAX`), if its page budget is as large (`long_loops.waterholes_leave`).
 
 One hold for the whole range is what makes a refused call change nothing and a sibling find the
 range mapped whole or not at all, so that hold is as long as the range has mappings, 65,536 at
@@ -692,7 +693,15 @@ With three walks instead of one the first row was 12,607. The last row is the lo
 16,384 mappings of one waterhole, each in a page table of its own, and each table keeps a leaf
 until the hold ([[sub-kernel-waterhole]]). In five more boots that day it was 19.2 to 21.3 ms, and
 the same 16,384 side by side, with nothing between them, 4.9 to 5.5. Before the long calls gave way
-(dfe6c7492) the two were 30.1 and 18.5. `PROC_SHARED_MAP_MAX_PAGES` allows twice as many. A table
+(dfe6c7492) the two were 30.1 and 18.5.
+
+The longest hold is a mapping of two pages of a waterhole that lies across the border of two
+tables, since each table keeps a leaf, with a mapping of the program's own behind each to hold them apart. On the
+Pi (KVM, one boot, 2026-12-28, S29-704): 11.6 ms for 8,192 such pairs, 22.8 for 16,384, which were all that 128 MiB of
+others' memory let a program have. Since that constant went (MM-4) the space's page budget and `PROC_VMA_MAX` bound
+their number, so there can be 32,768 pairs: about 45 ms by the same line, not measured. A program
+takes minutes to make that many, because each mapping looks for its place from the start (50 s for the 16,384).
+A cure would take whole tables out of the level above in the hold, and their leaves after it. A table
 that no other memory uses must keep its leaf too: a sibling may map and unmap beside it between
 two pieces, and that unmap gives an empty table back.
 

@@ -598,17 +598,49 @@ impl Device {
     fn room(&self, ask: impl Fn(&dyn Fn(u32) -> bool) -> Room) -> Room {
         match ask(&|_| true) {
             Room::Later => {
-                let mut coming = self.gpu.frees_coming(|ctx| self.objects.held_by(ctx));
-                coming.extend(self.retiring.iter().filter(|r| r.done && !r.unlinking).map(|r| r.resource));
-                coming.sort_unstable();
+                let coming = self.coming();
                 ask(&|id| coming.binary_search(&id).is_ok())
             }
             sure => sure,
         }
     }
+    /// The resources that the device is still to let go of, sorted.
+    fn coming(&self) -> Vec<u32> {
+        let mut coming = self.gpu.frees_coming(|ctx| self.objects.held_by(ctx));
+        coming.extend(self.retiring.iter().filter(|r| r.done && !r.unlinking).map(|r| r.resource));
+        coming.sort_unstable();
+        coming
+    }
     fn reserve_in(&mut self, id: u32, ctx: u32, len: u32) -> Result<(), Error> {
         self.room(|coming| self.objects.host_room(ctx, len.into(), coming)).admit()?;
         self.objects.reserve_in(self.owner, id, ctx, len.into()).map_err(Error::from)
+    }
+    /// `reserve_in` for a blob in the device's window. Where the client would be told to
+    /// wait, the rings that it has let go of since are freed now, not at the next look.
+    fn reserve_window(&mut self, id: u32, ctx: u32, len: u32) -> Result<(), Error> {
+        let share = self.gpu.window_share();
+        let room = self.room(|coming| self.objects.host_room(ctx, len.into(), coming)).admit()
+            .and_then(|()| self.room(|coming| self.objects.window_room(ctx, len.into(), share, coming)).admit()
+                .map_err(|e| if e == Error::Later { self.over_share(ctx, len) } else { e }));
+        if room == Err(Error::Later) { self.gpu.reap_hostmem_parked(); }
+        room?;
+        self.objects.reserve_window(self.owner, id, ctx, len.into()).map_err(Error::from)
+    }
+    /// The answer to a program whose share is full only by what it gave back: to ask again, if the
+    /// window has a place for it then. Of what it gave back the place may be free already.
+    fn over_share(&self, ctx: u32, len: u32) -> Error {
+        let coming = self.coming();
+        let payer = self.objects.context_payer(ctx);
+        if self.gpu.window_would_fit(len, payer, |id| coming.binary_search(&id).is_ok()) { return Error::Later; }
+        Error::TooManyResources
+    }
+    /// The answer to a program for which the window has no place now: to ask again, if one will do
+    /// that it gave back itself.
+    fn no_place(&self, ctx: u32, len: u32) -> Error {
+        let coming = self.coming();
+        let payer = self.objects.context_payer(ctx);
+        if self.gpu.window_worth_waiting(len, payer, |id| coming.binary_search(&id).is_ok()) { return Error::Later; }
+        Error::TooManyResources
     }
     /// Nothing is sent: tapestryd serves everybody, so its request is not held here.
     fn create_turn(&self, ctx: u32, blob: u64) -> Result<(), Error> {
@@ -1142,10 +1174,12 @@ impl Device {
                 self.check(ctx_id, Kind::Context)?;
                 if len == 0 || len as u64 > CTX_HOSTMEM_MAX { return Err(Error::BadField); }
                 self.create_turn(ctx_id, blob_id)?;
-                self.reserve_in(res_id, ctx_id, len)?;
+                self.reserve_window(res_id, ctx_id, len)?;
                 let stalls = self.gpu.stalls();
-                let result = self.gpu.mint_host3d_ring(res_id, ctx_id, len, blob_id);
+                let payer = self.objects.context_payer(ctx_id);
+                let mut result = self.gpu.mint_host3d_ring(res_id, ctx_id, len, blob_id, payer);
                 if result.is_err() { self.unreserve(res_id, Kind::Resource, stalls); }
+                if matches!(result, Err(Error::TooManyResources)) { result = Err(self.no_place(ctx_id, len)); }
                 let result = result.map(|ring| {
                     let soiled = soil(ring.va, ring.size);
                     let info = RingInfo { res_id: ring.res_id, size: ring.size, cache: ring.cache, soiled };
@@ -1186,8 +1220,8 @@ impl Device {
                 }
                 result.put(&mut out);
             }
-            Request::CtxCreateVenus { ctx_id } => {
-                self.reserve(ctx_id, Kind::Context)?;
+            Request::CtxCreateVenus { ctx_id, payer } => {
+                self.objects.reserve_context(self.owner, ctx_id, payer).map_err(Error::from)?;
                 let stalls = self.gpu.stalls();
                 let result = self.gpu.ctx_create_venus(ctx_id);
                 if result.is_err() { self.unreserve(ctx_id, Kind::Context, stalls); }

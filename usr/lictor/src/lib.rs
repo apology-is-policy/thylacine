@@ -16,7 +16,7 @@ pub mod keymap;
 pub mod batch;
 pub mod limits;
 pub mod texture;
-pub mod extents;
+pub mod window;
 pub mod quiescence;
 pub mod fence;
 pub mod cursor_queue;

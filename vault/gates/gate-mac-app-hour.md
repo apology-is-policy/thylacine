@@ -38,14 +38,14 @@ run goes on and is red at its end. The kernel tells nobody of another's processo
 beside those programs was the system's.
 
 The guest keeps what was read: the kernel the files of the home, and each file server up to 128 MB. A round that
-builds a program adds 2.4 MB to both. So a file of 155 MB is written and read before the first round (3 s), and from
-then on what grows is a leak: 569 to 575 MB from the first round on (2026-12-28), where an hour without it went from
-352 MB to 557 and was full only in its 45th round. Programs that nobody runs are kept as well (128 images), but one
+builds a program adds 2.4 MB to both. So 64 files of 2.4 MB are written and read before the first round, and from
+then on what grows is a leak. An hour without such a filling went from 352 MB to 557 and was full only in its 45th
+round. Programs that nobody runs are kept as well (128 images), but one
 that is removed is let go.
 
-A cache at its limit goes up and down: the file server's between 230 and 238 MB, a step of 2.4 up in each round and
-one of 8.5 back. So the last third is compared with the middle one twice, by the figure in the middle and by the
-lowest, and only what is over its limit in both has grown. A leak lifts both.
+A cache at its limit goes up and down: the file server lets go of whole pieces, a file's or up to 8 MB of a long one.
+So what fills it has the length of what a round adds. And the last third is compared with the middle one twice, by the
+figure in the middle and by the lowest, and only what is over its limit in both has grown. A leak lifts both.
 
 ## What it has and has not caught
 
@@ -65,7 +65,15 @@ lowest, and only what is over its limit in both has grown. A leak lifts both.
   figure of each third, and a cache that goes up and down a little differently (2.2 MB up, 9 back) can have those
   2.8 MB apart, where 2 are allowed. Hence the lowest beside it. On the rounds kept from both runs the two rules find the
   same planted leaks, from 0.2 MB a round in any one program.
-- No hour has been green yet (2026-12-28). By today's rules the first one, with 33 rounds that had the display on,
+- The hour of 2026-12-29, 51 rounds, was red for "stratumd grows" once more, 235.2 MB and 240.2, the lowest 230.5 and
+  232.6. The caches had been filled with one file of 155 MB. While its pieces of 8 MB went out the server stood up to 8
+  MB under its limit; they were gone after 40 rounds, and from then on it stood close to it, so the lowest figure rose
+  without a leak. That there is none was looked at by itself: in 300 builds and in nine kinds of operations on files,
+  a thousand of each and then again, nothing but the cache grew. Hence the files of 2.4 MB.
+- The same hour had one answer of 2.4 s, in its second round, while a compiler took 2.9 of the Mac's processors; the
+  48 rounds after the third had none over 1 s. The test said only the first thing that was wrong and kept this one to
+  itself. It says all of them now. Nothing else may be built on the Mac while it runs.
+- No hour has been green yet (2026-12-29). By today's rules the first one, with 33 rounds that had the display on,
   is red for that answer alone. The one of 2026-12-28 had the Mac's screen locked from its first round to its last,
   so it would have been red without the file server too. The test says at its start now that this is so.
 - Before its first whole run the test was wrong twice in reading the screen: it looked for the grid of cells in the

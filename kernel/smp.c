@@ -188,7 +188,14 @@ void smp_boot_cpu_ipi_init(void) {
 // Proc simply no-ops its die-check. Rare path (process group-exit / kill); at
 // most ncpus-1 SGI writes. gic_send_ipi bounds-checks the target, so an
 // out-of-range / offline index is a quiet no-op (-smp 1 sends nothing).
+#ifdef KERNEL_TESTS
+static u32 g_resched_asked;
+u32 smp_resched_asked_for_test(void) { return __atomic_exchange_n(&g_resched_asked, 0u, __ATOMIC_ACQ_REL); }
+#endif
 void smp_resched_others(void) {
+#ifdef KERNEL_TESTS
+    __atomic_fetch_add(&g_resched_asked, 1u, __ATOMIC_RELEASE);
+#endif
     unsigned self = smp_cpu_idx_self();
     unsigned n    = smp_cpu_count();
     for (unsigned c = 0; c < n; c++) {

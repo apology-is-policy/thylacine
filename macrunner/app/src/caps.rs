@@ -3,6 +3,8 @@
 // key when the two differ, and they stay together over whatever the app does not see: the Mac's key pressed in
 // another program, a guest that starts anew, a machine that was saved.
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // For this long after a press the lamp may still be as it was before. One that has not followed by then: the press
@@ -21,6 +23,7 @@ struct Press {
     on: bool,
     at: Instant,
     answer: Duration,
+    resets: u32,
 }
 
 #[derive(Default)]
@@ -29,10 +32,16 @@ pub struct Caps {
     keyboard: Option<zbus::Proxy<'static>>,
     // The last press. None: the lamp has followed it and stayed so, or there was none.
     pressed: Cell<Option<Press>>,
+    // How often the machine was reset. Its lock is off then, and it knows of no press that was before.
+    resets: Arc<AtomicU32>,
 }
 impl Caps {
-    pub fn new(keyboard: Option<zbus::Proxy<'static>>) -> Caps {
-        Caps { keyboard, pressed: Cell::new(None) }
+    pub fn new(keyboard: Option<zbus::Proxy<'static>>, resets: Arc<AtomicU32>) -> Caps {
+        Caps { keyboard, pressed: Cell::new(None), resets }
+    }
+    #[cfg(test)]
+    pub fn resets(&self) -> u32 {
+        self.resets.load(Ordering::Relaxed)
     }
     // Whether the guest's key is to be pressed, once, for its lock to be as the Mac's. Whoever asks presses it.
     pub fn differs(&self, on: bool) -> bool {
@@ -44,7 +53,9 @@ impl Caps {
         said(lamps.ok()??)
     }
     fn differs_at(&self, on: bool, lamp: Option<bool>, now: Instant) -> bool {
-        let (guest, answer) = match (self.pressed.get(), lamp) {
+        let resets = self.resets.load(Ordering::Relaxed);
+        let pressed = self.pressed.get().filter(|last| last.resets == resets);
+        let (guest, answer) = match (pressed, lamp) {
             (None, _) => (lamp.unwrap_or(false), ANSWER),
             // With no lamp the presses are counted.
             (Some(last), None) => (last.on, ANSWER),
@@ -60,7 +71,7 @@ impl Caps {
             },
         };
         if guest != on {
-            self.pressed.set(Some(Press { on, at: now, answer }));
+            self.pressed.set(Some(Press { on, at: now, answer, resets }));
         }
         guest != on
     }
@@ -126,6 +137,31 @@ mod tests {
         let caps = Caps::default();
         let asked: Vec<u64> = (0..200).filter(|s| caps.differs_at(true, Some(false), t + Duration::from_secs(*s))).collect();
         assert_eq!(asked, [0, 2, 6, 14, 30, 62, 94, 126, 158, 190]);
+    }
+
+    // A guest hangs while somebody types, so the key was pressed again and again, and is started anew.
+    #[test]
+    fn a_guest_that_starts_anew_is_believed_at_once() {
+        let t = Instant::now();
+        let s = |n| t + Duration::from_secs(n);
+        for typed_while_it_starts in [false, true] {
+            let caps = Caps::default();
+            for at in [0, 2, 6, 14, 30] {
+                assert!(caps.differs_at(true, Some(false), s(at)));
+            }
+            assert!(!caps.differs_at(true, Some(false), s(33)), "premise: the last press has 32 s");
+            caps.resets.fetch_add(1, Ordering::Relaxed);
+            if typed_while_it_starts {
+                assert!(caps.differs_at(true, None, s(34)) && !caps.differs_at(true, None, s(35)));
+            }
+            assert!(caps.differs_at(true, Some(false), s(36)), "its lamp says that the lock is off");
+            assert!(!caps.differs_at(true, Some(true), s(37)) && !caps.differs_at(true, Some(true), s(90)));
+        }
+        // One that has no lamp has its lock off then too.
+        let caps = Caps::default();
+        assert!(caps.differs_at(true, None, s(0)) && !caps.differs_at(true, None, s(50)));
+        caps.resets.fetch_add(1, Ordering::Relaxed);
+        assert!(!caps.differs_at(false, None, s(51)) && caps.differs_at(true, None, s(52)) && !caps.differs_at(true, None, s(99)));
     }
 
     // A letter each 200 ms with the Mac's lock on, in a guest that does all it is given `lag` later. Whoever took the

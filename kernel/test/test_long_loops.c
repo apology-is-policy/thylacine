@@ -678,14 +678,18 @@ static void *ll_small(u32 burrows) {
 
 // A payer's end takes its name off each record, under a lock that every mint takes. The
 // Burrows outlive it, for somebody holds each.
-static struct Burrow *g_ll_owed[664];
+#define LL_OWED 664u
+static struct Burrow **ll_owed(void) {
+    static void *slot;
+    return test_fixture(&slot, LL_OWED * sizeof(struct Burrow *));
+}
 static u32            g_ll_nowed;
 static void *ll_payer(u32 records) {
     struct Proc *p = proc_alloc();
     for (; p && records > 0; records--) {
         struct Burrow *b = burrow_create_anon_shared(PAGE_SIZE, p->as, true);
         if (!b) { ll_space_free(p); return NULL; }
-        g_ll_owed[g_ll_nowed++] = b;
+        ll_owed()[g_ll_nowed++] = b;
     }
     return p;
 }
@@ -731,10 +735,10 @@ void test_long_loops_records_lapse(void) {
     g_ll_nowed = 0;
     const char *err = ll_judge_end(&(struct ll_end){ ll_payer, ll_space_end, 64, 600 });
     u32 named = 0;
-    for (u32 i = 0; i < g_ll_nowed; i++) named += burrow_payer_for_test(g_ll_owed[i]) != NULL;
-    for (u32 i = 0; i < g_ll_nowed && !named; i++) burrow_unref(g_ll_owed[i]);
+    for (u32 i = 0; i < g_ll_nowed; i++) named += burrow_payer_for_test(ll_owed()[i]) != NULL;
+    for (u32 i = 0; i < g_ll_nowed && !named; i++) burrow_unref(ll_owed()[i]);
     TEST_ASSERT(err == NULL, err);
-    TEST_ASSERT(g_ll_nowed == 664 && named == 0, "no record names either payer any more");
+    TEST_ASSERT(g_ll_nowed == LL_OWED && named == 0, "no record names either payer any more");
 }
 
 static u32          g_ll_pauses;     // between pieces, with the range as it was
