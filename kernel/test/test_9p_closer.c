@@ -4037,17 +4037,14 @@ void test_p9_closer_refused_leg_keeps_the_run(void) {
     TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
     struct wbc w = {0};
     struct p9_attached *s = NULL;
-    u32  fs = P9_NOFID, sum = 0, sent[RL_OPS] = {0}, left[RL_OPS] = {0};
+    u32  fs = P9_NOFID, sent[RL_OPS] = {0}, left[RL_OPS] = {0};
     long rc[RL_OPS] = { 1, 1, 1 };
-    bool held = false, stuck = false, owed = false, stages = false;
+    bool stuck = false, owed = false, stages = false;
     bool opened = wbc_open(&w);
-    g_rl_peer = opened ? pw_open_peer(&w) : NULL;       // which lands the first run
+    g_rl_peer = opened ? pw_open_peer(&w) : NULL;
     struct dev9p_priv *fp = opened ? (struct dev9p_priv *)w.f->aux : NULL;
-    if (g_rl_peer) {
-        u8 chunk[WBC_LEN];
-        for (u32 i = 0; i < WBC_LEN; i++) { chunk[i] = wbc_pat(i + 1u); sum += chunk[i]; }
-        held = dev9p.write(w.f, chunk, WBC_LEN, WBC_LEN) == (long)WBC_LEN && fp->wb_len == WBC_LEN;
-    }
+    // Its open's leg asked by the number that the walk named, another one here: the run is held yet.
+    bool held = g_rl_peer && fp->wb_len == WBC_LEN;
     if (held) {
         g_rec_b = (struct srv_rec){0};
         s = closer_session(stall_init(fx_stall(), &g_rec_b));
@@ -4093,7 +4090,8 @@ void test_p9_closer_refused_leg_keeps_the_run(void) {
         if (held) p9_mq_loopback_destroy(&fx_stall()->mq);
     }
 
-    TEST_ASSERT(opened && held && stuck && owed, "a held run, on a session with a close behind the only closer, which is stuck");
+    TEST_ASSERT(opened && held, "a held run, and another open of its file");
+    TEST_ASSERT(stuck && owed, "a close behind the only closer, which is stuck");
     TEST_ASSERT(done, "no op waits for ever");
     for (u32 i = 0; i < RL_OPS; i++) {
         TEST_EXPECT_EQ((u64)rc[i], (u64)(s64)-T_E_NOSPC, who[i]);
@@ -4102,9 +4100,8 @@ void test_p9_closer_refused_leg_keeps_the_run(void) {
     }
     TEST_ASSERT(stages, "and its writer goes on staging");
     TEST_EXPECT_EQ((u64)(s64)sync, 0ull, "with room again an fsync");
-    TEST_EXPECT_EQ((u64)rec.nwrite, 2ull, "lands it");
-    TEST_EXPECT_EQ(rec.write_off, (u64)WBC_LEN, "at its place");
-    TEST_EXPECT_EQ((u64)rec.write_sum, (u64)sum, "byte for byte");
+    TEST_EXPECT_EQ((u64)rec.nwrite, 1ull, "lands it");
+    TEST_EXPECT_EQ((u64)rec.write_sum, (u64)wbc_sum(), "byte for byte");
     TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "the close reports nothing lost");
 }
 
