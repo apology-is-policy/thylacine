@@ -117,7 +117,8 @@ Pouch's 0065. Pouch's host checker parses the same values from this header.
 
 ## SYS_FSTAT answers an errno (2026-10-20, ERRORS.md ER-2)
 
-`SYS_FSTAT` (50; handle, stat_va) answers 0 or a -errno, where it answered a
+The times it tells of a file are those behind every byte that the open's writes took (S29-806): it asks the
+Dev's `stat_landed` where there is one. `SYS_FSTAT` (50; handle, stat_va) answers 0 or a -errno, where it answered a
 bare -1 for every refusal. A handle that names no Spoor (empty, closed, out of
 range, or another kind) is -EBADF, the answer `docs/ERRORS.md`'s table already
 gave it. A stat_va that is not user memory, or that faults during the copy-out,
