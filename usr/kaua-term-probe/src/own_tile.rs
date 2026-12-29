@@ -12,17 +12,18 @@ use libthyla_rs::{
     env,
     io::Read,
     process::Command,
-    t_putstr, t_read, t_write,
+    t_poll, t_putstr, t_read, t_write,
     time::{monotonic_ns, sleep, Duration},
-    T_OREAD, T_OWRITE,
+    TPollFd, T_OREAD, T_OWRITE, T_POLLIN,
 };
-use tapestry::{EventRing, Surface, TEV_KEY, TEV_PTR_BTN};
+use tapestry::{Event, EventRing, Surface, TEV_KEY, TEV_PTR_BTN};
 
 const PROBE: &str = "/bin/kaua-term-probe";
 const EPERM: i64 = -1;
 const EBUSY: i64 = -16;
 const TEXT: &[u8] = b"copied in a tile of its own";
 const PATIENCE_NS: u64 = 5_000_000_000;
+const LEFT_SUPER: u16 = 125;
 
 /// The errno of a registration by `own`, 0 when it is taken.
 fn asked() -> Result<(Client, i64)> {
@@ -86,54 +87,100 @@ fn middle(ring: &EventRing, at: u32) -> Result<(u32, u32)> {
 }
 /// Somebody presses a key in this tile, which has the focus. The scenario does it when it
 /// reads the line.
-fn pressed(surface: &mut Surface) -> Result<()> {
-    handed(surface, TEV_KEY, "PRESS")
+fn pressed(ring: &EventRing, surface: &mut Surface) -> Result<()> {
+    let it = |e: &Event| e.kind == TEV_KEY && e.rune == 'a' as u32;
+    handed(ring, surface, it, "PRESS")
 }
 /// Somebody presses Super and nothing with it.
-fn modifier(surface: &mut Surface) -> Result<()> {
-    handed(surface, TEV_KEY, "MODIFIER")
+fn modifier(ring: &EventRing, surface: &mut Surface) -> Result<()> {
+    let it = |e: &Event| e.kind == TEV_KEY && e.code == LEFT_SUPER;
+    handed(ring, surface, it, "MODIFIER")
+}
+/// How many lines the terminal has for this program, read as they are. Waits up to `ms` for
+/// the first.
+fn lines(ms: i32) -> Result<usize> {
+    let mut p = TPollFd {
+        fd: 0,
+        events: T_POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one record of this frame's own.
+    match unsafe { t_poll(&mut p, 1, ms) } {
+        0 => return Ok(0),
+        n if n < 0 => return Err("wait for the terminal"),
+        _ => {}
+    }
+    let mut b = [0u8; 256];
+    // SAFETY: a buffer of this frame's own.
+    let got = unsafe { t_read(0, b.as_mut_ptr(), b.len()) };
+    if got <= 0 || b[..got as usize].iter().any(|&b| b != b'\n') {
+        return Err("the terminal has something else");
+    }
+    Ok(got as usize)
 }
 /// A key is held in the terminal, and the focus comes to this program's tile meanwhile:
-/// what the keyboard says of that key from then on is no press here.
+/// what the keyboard says of that key from then on is no press here. The key is Enter, so
+/// that the terminal's line says that it went down there, and each one after it that it is
+/// held.
 fn held(ring: &EventRing, own: &mut Client, terminal: u32, at: u32) -> Result<()> {
     focus(ring, terminal)?;
     t_putstr("clipboard-probe: own HELD\n");
-    sleep(Duration::from_millis(1500)).map_err(|_| "a pause")?;
+    if lines(20_000)? == 0 {
+        return Err("nobody held a key");
+    }
     focus(ring, at)?;
     sleep(Duration::from_millis(500)).map_err(|_| "a pause")?;
     refused(own, "a key that was held since before counted")?;
-    // The key was held indeed: the terminal has it, over three seconds' worth.
-    focus(ring, terminal)?;
-    t_putstr("clipboard-probe: own ENTER\n");
-    let (mut line, mut n) = ([0u8; 256], 0);
-    while n == 0 || line[n - 1] != b'\n' {
-        let got = unsafe { t_read(0, line[n..].as_mut_ptr(), line.len() - n) };
-        if got <= 0 {
-            return Err("the held key's line");
-        }
-        n += got as usize;
-    }
-    if n < 90 || line[..n - 1].iter().any(|&b| b != b'a') {
+    while lines(0)? != 0 {}
+    if lines(1_000)? == 0 {
         return Err("the key was not held");
     }
+    // Until it is up: a repeat comes every 30 ms.
+    while lines(1_000)? != 0 {}
     Ok(())
 }
 fn clicked(ring: &EventRing, surface: &mut Surface, at: u32) -> Result<()> {
     let (x, y) = middle(ring, at)?;
-    handed(surface, TEV_PTR_BTN, &::alloc::format!("CLICK {x} {y}"))
+    let ask = ::alloc::format!("CLICK {x} {y}");
+    handed(ring, surface, |e| e.kind == TEV_PTR_BTN, &ask)
 }
-fn handed(surface: &mut Surface, kind: u16, ask: &str) -> Result<()> {
-    while surface.poll_event().map_err(|_| "its events")?.is_some() {}
+/// Asks for a press and takes `it`, the one that was asked for. What else is in the queue may
+/// be from long before: of a chord that went by, say. Of these there is one for each time
+/// that it is asked for.
+fn handed(
+    ring: &EventRing,
+    surface: &mut Surface,
+    it: impl Fn(&Event) -> bool,
+    ask: &str,
+) -> Result<()> {
     t_putstr(&::alloc::format!("clipboard-probe: own {ask}\n"));
     let deadline = monotonic_ns() + 4 * PATIENCE_NS;
     loop {
         match surface.poll_event().map_err(|_| "its events")? {
-            Some(e) if e.kind == kind && e.value == 1 => return Ok(()),
+            Some(e) if it(&e) && e.value == 1 => return Ok(()),
             Some(_) => {}
-            None if monotonic_ns() >= deadline => return Err("nobody pressed anything"),
-            None => sleep(Duration::from_millis(20)).map_err(|_| "a pause")?,
+            None => {
+                let left = deadline.saturating_sub(monotonic_ns()).div_ceil(1_000_000);
+                let mut p = TPollFd {
+                    fd: ring.poll_fd(),
+                    events: T_POLLIN,
+                    revents: 0,
+                };
+                if left == 0 {
+                    return Err("nobody pressed anything");
+                }
+                // SAFETY: one record of this frame's own.
+                if unsafe { t_poll(&mut p, 1, left as i32) } < 0 {
+                    return Err("wait for its events");
+                }
+            }
         }
     }
+}
+/// What is done at the keyboard is no answer to a call of this program's, so somebody has to
+/// fetch it: the kernel's thread, on a ring of this kind and on no other.
+fn listening() -> Result<EventRing> {
+    EventRing::connect_sqpoll().map_err(|_| "compositor")
 }
 fn tile(ring: &EventRing) -> Result<(Surface, u32)> {
     let mut surface = Surface::open_on(ring, 320, 200).map_err(|_| "a tile")?;
@@ -146,7 +193,7 @@ fn tile(ring: &EventRing) -> Result<(Surface, u32)> {
 /// those, and taken by one of its own, beside its parent.
 fn child() -> Result<()> {
     expect(asked()?.1, EPERM, "a child came in by its parent's tile")?;
-    let ring = EventRing::connect().map_err(|_| "compositor")?;
+    let ring = listening()?;
     let (mut surface, at) = tile(&ring)?;
     focus(&ring, at)?;
     let (mut own, errno) = asked()?;
@@ -155,7 +202,7 @@ fn child() -> Result<()> {
         &mut own,
         "a key pressed in the parent's tile served its child",
     )?;
-    pressed(&mut surface)?;
+    pressed(&ring, &mut surface)?;
     reads(&mut own, "in the child's tile")
 }
 /// Registers as soon as the service has let the earlier connection go.
@@ -174,11 +221,11 @@ fn again() -> Result<Client> {
 /// Secure attention with a registration of this kind alive. The focus stays in the tile all
 /// the while, so it is the trusted screen alone that ends what the press before it gave.
 fn hold() -> Result<()> {
-    let ring = EventRing::connect().map_err(|_| "compositor")?;
+    let ring = listening()?;
     let (mut surface, at) = tile(&ring)?;
     focus(&ring, at)?;
     let mut own = again()?;
-    pressed(&mut surface)?;
+    pressed(&ring, &mut surface)?;
     own.replace(TEXT)?;
     t_putstr("clipboard-probe: own SAK READY\n");
     // Its connection ends with the trusted screen, and nothing else ends it.
@@ -205,14 +252,14 @@ fn hold() -> Result<()> {
     )?;
     // Whoever drives this reads the end of the trusted screen first.
     sleep(Duration::from_millis(1500)).map_err(|_| "a pause")?;
-    pressed(&mut surface)?;
+    pressed(&ring, &mut surface)?;
     reads(&mut own, "after SAK, registered again")
 }
 /// The focus goes to and fro between two tiles that are both registered, by programs that
 /// ask for it as fast as they are answered. Nobody can read of each change in time, and the
 /// session has to stand it.
 fn storm() -> Result<()> {
-    let ring = EventRing::connect().map_err(|_| "compositor")?;
+    let ring = listening()?;
     let terminal = focused(&ring)?;
     let (mut surface, at) = tile(&ring)?;
     focus(&ring, at)?;
@@ -233,7 +280,7 @@ fn storm() -> Result<()> {
         }
     }
     focus(&ring, at)?;
-    pressed(&mut surface)?;
+    pressed(&ring, &mut surface)?;
     own.replace(TEXT)?;
     reads(&mut own, "on the registration from before the storm")
 }
@@ -310,7 +357,7 @@ pub fn test(mode: &str) -> Result<()> {
     }
     expect(asked()?.1, EPERM, "registered without a tile")?;
     publish(b"from the terminal before")?;
-    let ring = EventRing::connect().map_err(|_| "compositor")?;
+    let ring = listening()?;
     let terminal = focused(&ring)?;
     let (mut first, at_first) = tile(&ring)?;
     let (mut second, at_second) = tile(&ring)?;
@@ -318,11 +365,10 @@ pub fn test(mode: &str) -> Result<()> {
     let (mut own, errno) = asked()?;
     expect(errno, 0, "refused with a tile")?;
     refused(&mut own, "read before anybody pressed a key in its tile")?;
-    modifier(&mut first)?;
+    modifier(&ring, &mut first)?;
     refused(&mut own, "the first half of a chord counted as a key")?;
     held(&ring, &mut own, terminal, at_first)?;
-    focus(&ring, at_first)?;
-    pressed(&mut first)?;
+    pressed(&ring, &mut first)?;
     own.replace(TEXT)?;
     reads(&mut own, "what it copied")?;
     expect(asked()?.1, EBUSY, "registered twice")?;
@@ -354,7 +400,7 @@ pub fn test(mode: &str) -> Result<()> {
     }
     focus(&ring, at_first)?;
     refused(&mut own, "back in its tile, and no key since")?;
-    pressed(&mut first)?;
+    pressed(&ring, &mut first)?;
     reads(&mut own, "back in its tile, on the same registration")?;
     // What was begun before the focus went is over, though it has come back.
     let (transfer, generation) = own.staged(b"never")?;
@@ -363,7 +409,7 @@ pub fn test(mode: &str) -> Result<()> {
     if own.commit(transfer, generation).is_ok() {
         return Err("a copy outlived the loss of the focus");
     }
-    pressed(&mut first)?;
+    pressed(&ring, &mut first)?;
     reads(&mut own, "the copy before that one")?;
     // The place lasts as long as the registration: a connection that has ended its own and
     // stays open keeps nobody out, and goes.
@@ -379,7 +425,7 @@ pub fn test(mode: &str) -> Result<()> {
     // One tile closes, the registration stays; with the other it ends, unasked.
     drop(first);
     focus(&ring, at_second)?;
-    pressed(&mut second)?;
+    pressed(&ring, &mut second)?;
     reads(&mut own, "with one tile left")?;
     drop(second);
     let deadline = monotonic_ns() + PATIENCE_NS;

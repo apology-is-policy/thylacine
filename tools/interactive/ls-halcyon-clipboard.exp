@@ -27,8 +27,7 @@ proc press {said} {
     switch -- $said {
         "own PRESS" { return [key "a"] }
         "own MODIFIER" { return [key "meta_l"] }
-        "own HELD" { return [key "a*110"] }
-        "own ENTER" { return [key "ret"] }
+        "own HELD" { return [key "ret*110"] }
     }
     foreach op [list "abs [lrange $said 2 3]" {btn left down} {btn left up}] {
         if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -p $op} e]} { lc_fail $e }
@@ -38,7 +37,7 @@ proc press {said} {
 # One pattern for both lines: what comes first is what it matches.
 proc own_expect {token what} {
     lc_within 60 {
-        -re "clipboard-probe: (own PRESS|own MODIFIER|own HELD|own ENTER|own CLICK \[0-9]+ \[0-9]+|$token)\[\r\n]" {
+        -re "clipboard-probe: (own PRESS|own MODIFIER|own HELD|own CLICK \[0-9]+ \[0-9]+|$token)\[\r\n]" {
             set said $expect_out(1,string)
             if {$said ne $token} { press $said; exp_continue }
             lc_step "saw: $what"
