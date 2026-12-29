@@ -20,6 +20,7 @@
 #include <thylacine/exec.h>
 #include <thylacine/handle.h>
 #include <thylacine/image.h>
+#include <thylacine/larder.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/mmio_handle.h>
 #include <thylacine/page.h>
@@ -2529,4 +2530,108 @@ void test_long_loops_dying_file_map(void) {
     TEST_ASSERT(g_ll[2], "what was there is there, and all that is paid for");
     TEST_ASSERT(g_ll[3], "control: one that is not to die does");
     TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
+}
+
+// The wipe of what comes back: a large block, and a session's cache of files with its pages,
+// which are taken off under its lock and freed behind it.
+static struct larder g_ll_cache[2];
+static bool ll_cached(struct larder *l, u32 pages) {
+    static const u8 byte[1] = { 7 };
+    larder_init(l);
+    larder_use_pool(l);
+    for (u32 i = 0; i < pages; i++) larder_page_install(l, larder_gen_snapshot(l), 9, i, 1, byte, 1);
+    return l->page_bufs == pages;
+}
+static void ll_wiped_block_child(void *arg) {
+    (void)arg;
+    struct page *few = alloc_pages(6, 0), *many = alloc_pages(10, 0);
+    g_ll[0] = few && many && test_beside_start();
+    free_pages_in_turns(few, 6);
+    g_ll[1] = !test_beside_ran();
+    free_pages_in_turns(many, 10);
+    g_ll[2] = test_beside_ran();
+    exits("ok");
+}
+static void ll_wiped_cache_child(void *arg) {
+    (void)arg;
+    const bool few = ll_cached(&g_ll_cache[0], 64), many = ll_cached(&g_ll_cache[1], 600);
+    g_ll[0] = few && many && test_beside_start();
+    larder_destroy(&g_ll_cache[0]);
+    g_ll[1] = !test_beside_ran();
+    larder_destroy(&g_ll_cache[1]);
+    g_ll[2] = test_beside_ran();
+    exits("ok");
+}
+static const char *ll_wiped(void (*child)(void *)) {
+    for (u32 i = 0; i < 6; i++) g_ll[i] = false;
+    int pid = rfork(RFPROC, child, NULL), st = -1;
+    int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
+    bool beside = test_beside_end();
+    if (!(pid > 0 && got == pid && st == 0 && beside && g_ll[0])) return "fixture: a few pages and many, and a thread beside";
+    if (!g_ll[1]) return "control: 64 pages are wiped in one go";
+    return g_ll[2] ? NULL : "many let the thread beside run";
+}
+
+// An eager attach that is refused when its memory is there already: that is wiped behind the
+// space's lock, whichever refusal it was.
+static struct Thread *g_ll_tester;
+static const char *volatile g_ll_refused;
+enum { REFUSED_DYING, REFUSED_NO_GAP, REFUSED_NO_MAPPING, NOT_REFUSED, REFUSALS };
+static const char *ll_refused(struct Proc *self, u32 how) {
+    struct Proc *p = proc_alloc();
+    if (!p) return "fixture: a space";
+    p->principal_id = 1000;                                     // the system's own has no limit
+    const u64 window = EXEC_USER_BURROW_TOP - EXEC_USER_BURROW_BASE;
+    // A mapping in every case: the last record of a cache would take its slab's page along, and
+    // that is a page wiped under the space's lock.
+    const bool mapped = sys_burrow_attach_lazy_for_proc(p, how == REFUSED_NO_GAP ? window : PAGE_SIZE) > 0;
+    const u32 paid = p->as->page_count, maps = p->as->vma_count;
+    if (how == REFUSED_DYING) {                                 // somebody's fork copies the space, and
+        p->as->copying = g_ll_tester;                           // whoever is to die waits for no copy
+        __atomic_store_n(&self->group_exit_msg, "killed", __ATOMIC_RELEASE);
+    }
+    if (how == REFUSED_NO_MAPPING) p->as->vma_count = PROC_VMA_MAX;
+    phys_wipes_watch_for_test(true);
+    const s64 rc = sys_burrow_attach_for_proc(p, 64 * PAGE_SIZE);
+    phys_wipes_watch_for_test(false);
+    if (how == REFUSED_NO_MAPPING) p->as->vma_count = maps;
+    p->as->copying = NULL;
+    __atomic_store_n(&self->group_exit_msg, NULL, __ATOMIC_RELEASE);
+    const u32 wiped = phys_wipes_pages_for_test(), locks = phys_wipes_locks_for_test();
+    const bool back = p->as->page_count == paid;
+    p->state = PROC_STATE_ZOMBIE;
+    proc_free(p);
+    if (!mapped) return "fixture: a mapping, of the whole window or of a page";
+    if (how == NOT_REFUSED) return rc > 0 && wiped == 0 ? NULL : "control: with room it is made, and nothing is wiped";
+    if (rc >= 0) return "fixture: an attach that is refused";
+    if (wiped < 64u) return "its memory is wiped";
+    if (wiped > 64u) return "fixture: and nothing else is";
+    if (!back) return "the budget has its pages back";
+    return locks == 0 ? NULL : "under a lock";
+}
+static void ll_refused_child(void *arg) {
+    (void)arg;
+    const char *err = NULL;
+    for (u32 how = 0; how < REFUSALS && !err; how++) err = ll_refused(current_thread()->proc, how);
+    g_ll_refused = err;
+    exits("ok");
+}
+void test_long_loops_a_refused_attach_is_wiped_unlocked(void) {
+    g_ll_tester  = current_thread();
+    g_ll_refused = "the child has not run";
+    const u64 live = burrow_total_created() - burrow_total_destroyed();
+    int pid = rfork(RFPROC, ll_refused_child, NULL), st = -1;
+    int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
+    TEST_ASSERT(pid > 0 && got == pid && st == 0, "fixture: a child");
+    TEST_ASSERT(g_ll_refused == NULL, g_ll_refused);
+    TEST_EXPECT_EQ(burrow_total_created() - burrow_total_destroyed(), live, "nothing is left");
+}
+
+void test_long_loops_a_block_is_wiped(void) {
+    const char *err = ll_wiped(ll_wiped_block_child);
+    TEST_ASSERT(err == NULL, err);
+}
+void test_long_loops_a_cache_is_wiped(void) {
+    const char *err = ll_wiped(ll_wiped_cache_child);
+    TEST_ASSERT(err == NULL, err);
 }

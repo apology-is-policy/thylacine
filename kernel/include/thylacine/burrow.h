@@ -1207,14 +1207,16 @@ u32 burrow_lazy_footprint(struct Burrow *v);
 
 // B-1a' audit F8: the Image cache's reclaim, on a FILE Burrow. The resident
 // count (v->lock; 0 for any other type), and the strip: up to `want` resident
-// pages taken out of the map, lowest slots first, and freed (the nodes they
+// pages taken out of the map, lowest slots first (the nodes they
 // empty too), leaving the Burrow live, cached, and empty once every page has
 // gone -- a later mapper pages it in again. The
 // CALLER guarantees no mapping and no handle but the cache's can reach the map
 // (image.c's {1,0} idleness proof under g_image_lock); FILE pages are never
-// COW-shared, so the free is direct. Returns the pages freed.
+// COW-shared, so they are its to free. They go on `leaving`, strung together by
+// page->next, for the caller to free once it holds no lock that others need: a
+// free wipes them. Returns how many, without the nodes.
 u32 burrow_image_resident_count(struct Burrow *v);
-u32 burrow_image_strip(struct Burrow *v, u32 want);
+u32 burrow_image_strip(struct Burrow *v, u32 want, struct page **leaving);
 
 // #106: burrow_backing_pages — the number of physical pages an EAGER Burrow of
 // `size` bytes actually OCCUPIES, i.e. the buddy's power-of-two rounding rather
