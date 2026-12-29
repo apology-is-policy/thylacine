@@ -112,7 +112,11 @@ impl Driver for Owner {
         let Owner { task, clock, registers, at, page, theirs } = self;
         let io = Box { registers, at, page, clock: &clock };
         let mut mail = Channel::new(io, theirs, PAGE / 4).map_err(|_| Error::Hardware)?;
-        let good = own(task, &mut mail, &mut Warden(task, &clock));
+        let mut warden = Warden::new(task, &clock).ok_or_else(|| {
+            say(format_args!("no thread for what there will be to say"));
+            Error::Hardware
+        })?;
+        let good = own(task, &mut mail, &mut warden);
         if good { Ok(()) } else { Err(Error::Hardware) }
     }
 }

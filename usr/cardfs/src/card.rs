@@ -16,6 +16,8 @@ pub struct OnCard<R: Regs> {
     slow: bool,
     /// How many repeated transfers were told of. They are told again when there are twice as many.
     repeated: u32,
+    /// The pool was open for writing, and is not any more.
+    let_go: bool,
 }
 
 /// What was good only with help.
@@ -28,8 +30,8 @@ impl fmt::Display for Repeated {
     }
 }
 
-/// The last line. Whoever wants to know whether the slot's lines are good reads this one alone, so all that speaks against them
-/// is in it, and the words of the good one stand in no other.
+/// The last line, and behind the pool's end the same for the time until then. Whoever wants to know whether the slot's lines are good
+/// reads the last of them alone, so all that speaks against them is in it, and the words of the good one stand nowhere else.
 pub(crate) struct Whole {
     pub(crate) pace: (u32, u32),
     pub(crate) held_back: Option<Error>,
@@ -78,7 +80,7 @@ impl<R: Regs> OnCard<R> {
     /// The partitions of a card that has been started.
     pub fn new(card: Card<R>) -> Result<OnCard<R>, NoDisks> {
         let [system, pool] = partitions(card.first(), card.sectors()).map_err(NoDisks::Table)?;
-        Ok(OnCard { card, system: Disk::new(system, false), pool: Disk::new(pool, true), wrong: None, slowest: SECOND, slow: false, repeated: 0 })
+        Ok(OnCard { card, system: Disk::new(system, false), pool: Disk::new(pool, true), wrong: None, slowest: SECOND, slow: false, repeated: 0, let_go: false })
     }
 
     /// The two disks of the card behind `r`, for reading alone if that is asked for: then no command that writes ever goes to it.
@@ -121,10 +123,22 @@ impl<R: Regs> OnCard<R> {
         }
     }
 
+    fn whole(&self) -> Whole {
+        let c = &self.card;
+        Whole { pace: c.pace(), held_back: c.held_back(), failed: c.never_good(), repeated: c.repeated() }
+    }
+
     /// What is said when the client has gone. It is said each time, for a line that is missing cannot tell why.
     pub fn at_the_end(&self, say: impl FnOnce(fmt::Arguments)) {
-        let c = &self.card;
-        say(format_args!("{}", Whole { pace: c.pace(), held_back: c.held_back(), failed: c.never_good(), repeated: c.repeated() }))
+        say(format_args!("{}", self.whole()))
+    }
+
+    /// The same, once the pool has been let go. A machine that runs from the card keeps the system's disk until its power goes, so
+    /// there the client is never gone, and this is the last that anybody hears of the card.
+    pub fn without_the_pool(&self, say: impl FnOnce(fmt::Arguments)) {
+        if self.let_go {
+            say(format_args!("the pool's file is closed: {}", self.whole()))
+        }
     }
 
     fn disk(&self, which: Which) -> Disk {
@@ -165,5 +179,13 @@ impl<R: Regs> Disks for OnCard<R> {
     fn settle(&mut self) -> Result<(), ()> {
         let r = self.card.settle();
         self.note(r)
+    }
+
+    fn let_go(&mut self) {
+        self.let_go = true;
+    }
+
+    fn gone(&self) -> bool {
+        self.card.gone()
     }
 }

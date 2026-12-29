@@ -42,6 +42,8 @@ pub trait Line {
 pub enum End {
     /// The client has let go.
     Closed,
+    /// The card is not there any more, and the client knows.
+    Gone,
     Broken(&'static str),
 }
 
@@ -75,6 +77,9 @@ pub fn talk<D: Disks>(server: &mut Server<D>, line: &mut impl Line, asked: &mut 
                 }
             }
             after(server.disks());
+            if server.disks().gone() {
+                return End::Gone;
+            }
             at += size;
         }
         asked.copy_within(at..have, 0);
@@ -116,14 +121,14 @@ impl fmt::Write for Text {
     }
 }
 
-/// So many sentences while it serves, and then no more: a card that is gone fails every request.
+/// So many sentences while it serves, and then no more: a card that is bad may give a new one with every request.
 pub const SENTENCES: usize = 32;
 
 /// What there is to say once both disks hang on this program. The console may take no line for as long as somebody
 /// has a trusted panel open, and the disks must not wait for that. So the server leaves its sentences here, and a
-/// thread that serves nobody says them. Each has a place of its own, and there is one more for the end.
+/// thread that serves nobody says them. Each has a place of its own, and there is one more for the pool's end and one for the end.
 pub struct Said {
-    texts: [UnsafeCell<Text>; SENTENCES + 1],
+    texts: [UnsafeCell<Text>; SENTENCES + 2],
     left: AtomicUsize,
 }
 
@@ -132,11 +137,11 @@ unsafe impl Sync for Said {}
 
 impl Said {
     pub const fn new() -> Said {
-        Said { texts: [const { UnsafeCell::new(Text::EMPTY) }; SENTENCES + 1], left: AtomicUsize::new(0) }
+        Said { texts: [const { UnsafeCell::new(Text::EMPTY) }; SENTENCES + 2], left: AtomicUsize::new(0) }
     }
 
     pub fn split(&mut self) -> (Pen<'_>, Reader<'_>) {
-        (Pen(self), Reader(self))
+        (Pen { said: self, sentences: 0, pool: true }, Reader(self))
     }
 }
 
@@ -147,34 +152,58 @@ impl Default for Said {
 }
 
 /// There is one for each `Said`, for `split` borrows it whole.
-pub struct Pen<'a>(&'a Said);
+pub struct Pen<'a> {
+    said: &'a Said,
+    sentences: usize,
+    /// The place for the pool's end is free.
+    pool: bool,
+}
 
 impl Pen<'_> {
     /// Whether there was a place for it.
     pub fn leave(&mut self, what: fmt::Arguments) -> bool {
-        let n = self.0.left.load(Ordering::Relaxed);
-        n < SENTENCES && self.put(n, format_args!("{what}{}", if n == SENTENCES - 1 { " (no more of these are told)" } else { "" }))
+        if self.sentences == SENTENCES {
+            return false;
+        }
+        self.sentences += 1;
+        self.put(format_args!("{what}{}", if self.sentences == SENTENCES { " (no more of these are told)" } else { "" }));
+        true
+    }
+
+    /// The one about the pool's end, which has a place however much was told before. It is told once.
+    fn pool(&mut self, what: fmt::Arguments) -> bool {
+        core::mem::take(&mut self.pool) && {
+            self.put(what);
+            true
+        }
     }
 
     /// The last one, which always has a place.
     pub fn end(mut self, what: fmt::Arguments) {
-        let n = self.0.left.load(Ordering::Relaxed);
-        self.put(n, what);
+        self.put(what);
     }
 
-    fn put(&mut self, n: usize, what: fmt::Arguments) -> bool {
+    fn put(&mut self, what: fmt::Arguments) {
+        let n = self.said.left.load(Ordering::Relaxed);
         // SAFETY: the one Pen, and nobody reads a place that is not counted yet.
-        unsafe { *self.0.texts[n].get() = Text::line(what) };
-        self.0.left.store(n + 1, Ordering::Release);
-        true
+        unsafe { *self.said.texts[n].get() = Text::line(what) };
+        self.said.left.store(n + 1, Ordering::Release);
     }
+}
+
+/// What there is to say behind an answer. Whether it was anything.
+pub fn behind<R: Regs>(disks: &mut OnCard<R>, pen: &mut Pen) -> bool {
+    let mut any = false;
+    disks.tell(|what| any |= pen.leave(what));
+    disks.without_the_pool(|what| any |= pen.pool(what));
+    any
 }
 
 /// The last line, by why nobody is served any more, and whether that was in order. The error is what the kernel said when it was
 /// asked for the client.
 pub fn last<R: Regs>(served: Result<End, i64>, disks: &OnCard<R>, pen: Pen) -> bool {
     match &served {
-        Ok(End::Closed) => disks.at_the_end(|what| pen.end(what)),
+        Ok(End::Closed | End::Gone) => disks.at_the_end(|what| pen.end(what)),
         Ok(End::Broken(why)) => pen.end(format_args!("{why}; both disks are gone until the machine starts again")),
         Err(h) => pen.end(format_args!("nobody can be waited for: {h}")),
     }

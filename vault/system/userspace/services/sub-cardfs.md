@@ -77,6 +77,10 @@ disk digest before and after the run, and again at `3476b4ca3`, with an input cl
 - **It dies once.** `restart = never`: whoever had the files keeps dead ones, and
   the machine says that it wants a restart
   ([[dec-2026-12-28-one-program-has-the-card]]).
+- **It dies with its Warden** ([[dec-2026-12-29-stop-at-once-when-nobody-vouches]]). Its stdin is a pipe whose other end the Warden alone holds, and nobody writes to it. `keep` asks before a register is touched that there is nothing to
+  hear on it, so `/dev/null`, a pipe that is closed and a byte are no start; then a thread reads there (`kept`), on a stack whose pages are all there before it starts, and whatever comes ends the process, by `t_exit_group`. That thread says nothing and shares nothing. It is
+  not the one that speaks, which may wait a minute for the console.
+- **It ends when the card is gone** (`End::Gone`): the answer to whoever asked, why, the last line, and an exit with an error.
 
 ## Mechanism
 
@@ -117,10 +121,11 @@ says it:
 
 **Good bytes do not say what they took**, so what was good only with help is counted, with the last cause (`Card::repeated`): a try that was done again, a first CMD8 that nobody heard, a read that got its CMD12 from
 the driver, and COM_CRC_ERROR behind good blocks. A request that comes to nothing after every try is counted beside that (`Card::never_good`), at the one place that each of them leaves by (`tried`). `OnCard::tell` says it at the first and each time the count has doubled. `boot::last` always leaves a last line when the client goes (`Whole`): the pace, and either
-`no request had to be repeated` or `NOT CLEAN` with why the card is held back and what was counted, both kinds. The first of the two is said of nothing else, for whoever looks for a clean run looks for that line alone. One
+`no request had to be repeated` or `NOT CLEAN` with why the card is held back and what was counted, both kinds. The first of the two is said of nothing else, for whoever looks for a clean run looks for the last such line. The line at the pool's end has the same words and speaks for the time until then, so a last one behind it may still say `NOT CLEAN`. One
 that is missing says nothing. A wire that loses every tenth block brings right bytes too, and so does a card that runs on one line because the others are broken (round 57B, F1). And a client that
 hears of an error may go in order as well: without the second count a card that had failed three times running was told of as a clean one (57C, F1).
-On a machine that runs from the card the client does not go before the power does, so there is no last line there (seen on the emulated Pi, 2026-12-29); what `tell` said while it ran is all.
+On a machine that runs from the card the client does not go before the power does, so that line never comes there (seen on the emulated Pi, 2026-12-29). So the same words come when a file that was open for writing is let go, which only the pool's can be, by
+a clunk or a removal: `the pool's file is closed: `, and then the line. The pool's stratumd is the only one that writes and ends at every shutdown. It is said once.
 
 So each answer is read before the lines are reset, also by a driver that comes late
 and finds an error of the data beside it (`failed`). Two things are excused (`excused`). A write that ends
@@ -131,7 +136,7 @@ The two looks at the cache end with a CMD13 as well (54C, F2).
 
 **The disks do not wait for the console.** Who writes to it can be held for as long as a trusted panel is open.
 So an answer goes out before anything is said about it, and from READY on the server only leaves its sentences
-(`Said`: 32 places, and one for the end), which a second thread puts on the console. When the server ends,
+(`Said`: 32 places, one for the pool's end and one for the end), which a second thread puts on the console. When the server ends,
 that thread has five seconds for what is left.
 
 **A card that is gone stays gone.** Taken out, silent for three tries, or in a state
@@ -155,7 +160,7 @@ long write would end inside a sector, which is then read first and written twice
 
 ## Concurrency
 
-One thread, one request after the other. An answer to a Tflush therefore comes when
+One thread serves, one request after the other; one speaks, and one waits for the Warden's end. An answer to a Tflush therefore comes when
 the request that it names is over, and a Tfsync speaks for every write that was
 answered. From `READY` on nothing is allocated: its buffers are static and its
 sentences are made on the stack, for memory may have to be got from the very disk
@@ -189,7 +194,10 @@ withdrawal. Such an exit voids the RAM comparison.
 | the card is slow | nothing up to 30 s for one request, then EIO | how long one took: 2 s, and each time that it doubles |
 | a transfer is good only when it is done again | nothing | how many so far and the last cause: at the first, and each time that they double |
 | the client goes in order | nothing | how many were repeated, or that none was |
-| the card is gone | EIO for everything, for good | the same |
+| the card is gone | EIO, and then a connection that has ended | that it is, and the last line |
+| the Warden ends | a connection that has ended | nothing: nobody may wait for the console then |
+| nobody holds the other end of its stdin | nobody at `/srv/card` | a sentence, and no `READY` |
+| the pool's file is closed | nothing | the last line's words, behind `the pool's file is closed: ` |
 | the client breaks the protocol | the connection ends, both disks with it | why, and that a restart is what helps |
 
 ## Performance
@@ -227,7 +235,7 @@ beside a virtio disk is to be measured on QEMU (design, section 8).
 
 `tools/test-card.py` runs both crates' tests on the host: a controller and a card that
 are made up (`model.rs`), with each fault of the design's section 6 at each step.
-`--mutants` plants 315 faults in the driver and the server. That every page is there before `READY` has no test on the host.
+`--mutants` plants 331 faults in the driver and the server. That every page is there before `READY` has no test on the host, and neither has the thread that waits for the Warden: a guest has to show both.
 
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)

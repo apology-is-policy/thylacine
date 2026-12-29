@@ -326,6 +326,7 @@ struct Log {
     kills: usize,
     waits: usize,
     reaps: usize,
+    card_reaped: bool,
     now_ms: u64,
     compositor_starts: usize,
     line: Vec<u8>,
@@ -339,7 +340,15 @@ fn mode() -> &'static str {
     event(|l| l.mode)
 }
 macro_rules! say {
-    ($($a:tt)*) => {{ let s = format!($($a)*); crate::event(|l| l.messages.push_str(&s)); }}
+    ($($a:tt)*) => {{
+        let s = format!($($a)*);
+        // A console write can block. Inspect ownership at the call,
+        // before the next drain or the end of the enclosing scope.
+        if s.starts_with("warden: cannot track cardfs pid=") && s.contains("Both disks") {
+            assert!(!crate::card_writer_live(), "diagnostic before withdrawal");
+        }
+        crate::event(|l| l.messages.push_str(&s));
+    }}
 }
 mod board;
 mod card;
@@ -445,7 +454,8 @@ impl Command {
         if mode().starts_with("board-") {
             return owner::spawn(self);
         }
-        assert!(!self.owner && !self.input && self.inherited.is_empty());
+        assert!(!self.owner && self.inherited.is_empty());
+        assert_eq!(self.input, !self.power);
         let allow = self.allow.expect("must narrow even for the keyless keeper");
         assert_eq!((allow.irq_count, allow.pci_count, allow.dma_max), (0, 0, 0));
         let grant = BoundResources::parse_descriptor(&self.args[0]).unwrap();
@@ -506,7 +516,7 @@ impl Command {
         } else {
             Ok(Child {
                 pid: 42,
-                stdin: None,
+                stdin: Some(File::card_writer()),
                 stdout: None,
             })
         }
@@ -604,6 +614,9 @@ mod libthyla_rs {
         pub(crate) use crate::owner::pipe;
     }
     pub fn t_putstr(_: &str) {}
+    pub unsafe fn t_exit_group(status: i64) -> ! {
+        crate::owner::abrupt_exit(status)
+    }
     pub mod env {
         pub fn args() -> impl Iterator<Item = &'static [u8]> {
             std::iter::once(&b"warden"[..])
@@ -680,10 +693,26 @@ mod libthyla_rs {
         let blocking = flags == T_WAIT_PACKED;
         crate::event(|l| {
             l.reaps += 1;
+            if l.reaps == 1 {
+                assert!(crate::card_writer_live());
+            }
+            if l.mode == "lost-draining" {
+                assert_eq!(blocking, l.reaps == 1 || l.reaps == 3);
+                return match l.reaps {
+                    1 => 61,
+                    2 => -1,
+                    3 if !crate::card_writer_live() => 90,
+                    4 => 0,
+                    _ => panic!("guard retained or PID reused after wait failure"),
+                };
+            }
             if matches!(l.mode, "keyless" | "no-button") {
                 // Both services are ready. The keeper ends cleanly.
                 // Force every restart attempt to fail. Warden must
                 // still own the card until that process ends.
+                // After reaping the server we still drain the ready list.
+                // Its writer must have gone before that final empty wait.
+                assert_eq!(crate::card_writer_live(), !l.card_reaped);
                 assert!(l.reaps < 20);
                 if l.reaps == 1 {
                     assert!(blocking);
@@ -691,6 +720,7 @@ mod libthyla_rs {
                 }
                 if blocking {
                     assert_eq!(l.shutdown_starts, 1 + crate::RESTART_LIMIT as usize);
+                    l.card_reaped = true;
                     return 42;
                 }
                 return 0;
@@ -716,6 +746,7 @@ mod libthyla_rs {
                     9 => (false, 0, 0),
                     _ => panic!("wait after final exit"),
                 };
+                assert_eq!(crate::card_writer_live(), l.reaps == 1);
                 assert_eq!(blocking, block, "wait {}", l.reaps);
                 *word = status;
                 return child;
@@ -845,11 +876,20 @@ fn no_ready_on_failure() {
 }
 
 #[test]
+fn lost_card_wait_closes_the_writer_but_keeps_supervising() {
+    let l = simulate("lost-draining");
+    assert_eq!((l.kills, l.waits, l.reaps), (0, 0, 4));
+    assert!(l.messages.contains("cannot track cardfs pid=42"));
+    assert!(!card_writer_live());
+}
+
+#[test]
 fn headless_card_stays_and_never_restarts() {
     assert_eq!(finish_bind(Residents::default(), None), 0);
     assert!(event(|l| l.line.is_empty() && l.starts == 0));
     for mode in ["exit", "failure", "signal", "lost"] {
         let l = simulate(mode);
+        assert!(!card_writer_live());
         assert_eq!(l.line, b"STAYING\n");
         assert_eq!((l.starts, l.kills, l.waits), (1, 0, 0));
         if mode == "exit" {
@@ -899,7 +939,19 @@ fn card_exit_preserves_compositor_supervision() {
 // The kernel-facing entry path runs over the same fixture as plan().
 // Stand in for devhw reads and optional device enumeration, leaving
 // Hardware's error mapping, storage selection and the actual bind loop intact.
+// This writer is distinct from the record, challenge and readiness pipes.
+// Model its actual lifetime, including any early drop at publication.
+thread_local! { static CARD_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+fn card_writer_live() -> bool {
+    CARD_WRITER.get()
+}
 struct File(Vec<u8>);
+impl File {
+    fn card_writer() -> File {
+        assert!(!CARD_WRITER.replace(true));
+        File(b"test card stdin writer".to_vec())
+    }
+}
 impl File {
     fn open(path: &str) -> Result<File, libthyla_rs::err::Error> {
         use libthyla_rs::err::Error;
@@ -1062,6 +1114,7 @@ fn card_boot_needs_a_keyless_keeper_if_no_button_is_ready() {
         assert_eq!(l.starts, 1);
         assert_eq!(l.shutdown_checks, 1);
         assert_eq!(l.shutdown_starts, 1 + RESTART_LIMIT as usize);
+        assert!(l.card_reaped && !card_writer_live());
         assert!(l.messages.contains("power-key gave up after"));
         assert!(l.messages.contains("cardfs pid=42 ended normally"));
     }
