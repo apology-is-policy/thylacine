@@ -23,13 +23,14 @@ pub struct FlatRow {
 }
 
 /// H-4d: the `FlatRow.block` of a LIVE GRID row -- the virtual trailing
-/// block (HALCYON 14.11.5); `item` is the grid row, `row` is `usize::MAX`.
+/// block (HALCYON 14.11.5); `item` is the row of the screen, which begins behind
+/// the grid's rows that have arrived (`Transcript::rows_here`), `row` is `usize::MAX`.
 /// Its runs come from the tile's cell spans (`Tile::grid_runs`), not the
 /// transcript.
 pub const GRID_BLOCK: usize = usize::MAX - 1;
 
 /// The rows a Normal-mode cursor walks, oldest first: the transcript's text
-/// rows, then `grid` live-grid rows (the virtual trailing block) in a tile.
+/// rows, then `grid` rows of the screen (the virtual trailing block) in a tile.
 /// A count for each block and no entry for a row, so a long history needs no
 /// memory here that its budget does not see. A row is named by its place, and
 /// found in the transcript the counts were taken of; of one that has moved
@@ -174,7 +175,9 @@ fn row_of(item: &Item, k: usize) -> usize {
 
 /// Bring a Normal-mode row list and its selection current with the
 /// transcript: when it moved since `seq`, or the grid is another height,
-/// count again (with `grid_rows` live-grid rows trailing, a tile's shape) and
+/// count again (with those of `grid_rows` live-grid rows trailing that are not in
+/// the transcript already, and at least the one that the next to come will be: a
+/// tile's shape) and
 /// rebase the selection. Both hosts call it before a key acts AND before a
 /// frame paints -- a stale list indexes the wrong blocks. Returns the ends
 /// the rebase could not follow on the grid (`Sel::rebase`).
@@ -185,7 +188,7 @@ pub fn refresh(
     seq: &mut u64,
     sel: Option<&mut Sel>,
 ) -> (bool, bool) {
-    let grid = grid_rows.unwrap_or(0);
+    let grid = grid_rows.map_or(0, |n| n.saturating_sub(t.rows_here()).max(1));
     if *seq == t.seq && rows.grid == grid {
         return (false, false);
     }
@@ -252,7 +255,7 @@ impl Stamp {
     pub fn of(t: &Transcript, rows: &Rows) -> Stamp {
         Stamp {
             dropped: t.rows_dropped(),
-            scrolled: t.rows_left(),
+            scrolled: t.first_row(),
             rewraps: t.rewraps(),
             repaints: t.repaints(),
             hist: rows.hist,
@@ -320,9 +323,10 @@ impl Sel {
 
     /// Follow the transcript to a fresh flatten. The indices are positions.
     /// A transcript row moves only when rows go from the FRONT (the budget,
-    /// a forget), up by what went. A live-grid row that stays on the grid
-    /// moves up one per row the grid has shown leaving -- at the repaint
-    /// that shows it gone, not when the row arrives here -- (down one per
+    /// a forget), up by what went. A live-grid row that stays on the screen
+    /// moves up one per row that has left it -- as the row arrives here, for
+    /// the screen's rows are counted behind it from then on, and not again at
+    /// the repaint that shows it gone -- (down one per
     /// row a resize's repaint brought back); one that left the grid is found
     /// where its text went -- the history row its line joined (a wrapped
     /// line's halves join one row; a clear moves the screen into history), or
@@ -900,15 +904,18 @@ mod tests {
             &[true, false, false],
             &spans,
         );
-        // Until the producer's repaint shows them gone, the grid still shows
-        // the rows that arrived: an end keeps its grid row, and its run.
+        // The screen begins behind the rows that arrived, and an end is on its
+        // text at once; the repaint that shows them gone moves nothing.
         refresh(&t, Some(4), &mut flat, &mut seq, Some(&mut head));
-        assert_eq!(flat.get(&t, head.cursor).unwrap(), G0, "the grid shows the first half on row 0 until the repaint");
-        assert_eq!(head.obj, Some(1), "on the row it was on");
+        assert_eq!(flat.len(), 3 + 1, "one row of four is left on the screen until the repaint");
+        tail.rebase(&t, Stamp::of(&t, &flat), flat.len());
+        stays.rebase(&t, Stamp::of(&t, &flat), flat.len());
+        let ends = [head.cursor, tail.cursor, stays.cursor];
         t.note_grid_moved();
         refresh(&t, Some(4), &mut flat, &mut seq, Some(&mut head));
         tail.rebase(&t, Stamp::of(&t, &flat), flat.len());
         stays.rebase(&t, Stamp::of(&t, &flat), flat.len());
+        assert_eq!([head.cursor, tail.cursor, stays.cursor], ends, "the repaint moves none");
         assert_eq!(
             flat.len(),
             3 + 4,

@@ -2114,11 +2114,42 @@ impl Transcript {
         self.rows_scrolled.saturating_add(self.rows_shed)
     }
 
-    /// The rows that had left a tile's grid as it last showed it -- the
-    /// count a selection follows (`select::Stamp`). It moves when the grid
-    /// does: at a resize's reflow, and at each repaint of the producer's.
+    /// The rows that had left a tile's grid as the producer last painted it: the
+    /// number of the grid's first row. It moves when the grid does: at a
+    /// resize's reflow, and at each repaint of the producer's.
     pub fn rows_left(&self) -> u64 {
         self.rows_left
+    }
+
+    /// How many rows at the top of a tile's grid are here already: they left
+    /// the producer's screen, and the repaint that shows it is on its way. The
+    /// screen begins behind them, or it would show them a second time. None
+    /// while a re-cut is unsettled: rows arrive cut at another width than the
+    /// grid's then, and their count is none of its rows.
+    pub fn rows_here(&self) -> usize {
+        if self.rewraps % 2 == 1 {
+            return 0;
+        }
+        usize::try_from(self.rows_scrolled().saturating_sub(self.rows_left)).unwrap_or(usize::MAX)
+    }
+
+    /// The number of the screen's first row, the first of the grid that is not
+    /// here -- what a selection follows (`select::Stamp`). It moves as rows
+    /// arrive, and the repaint that shows them gone changes nothing.
+    pub fn first_row(&self) -> u64 {
+        self.rows_left.saturating_add(self.rows_here() as u64)
+    }
+
+    /// Whether the fragment of a line that is held here, if any, goes on in the
+    /// screen's first row, whatever the producer said of the row that was the
+    /// first before: every row up to it has arrived.
+    pub fn reaches_screen(&self) -> bool {
+        self.rewraps % 2 == 0 && self.rows_shed == 0
+    }
+
+    /// Whether half a line is held: the last row that arrived was wrapped.
+    pub fn holds_fragment(&self) -> bool {
+        !self.scroll_pending.is_empty()
     }
 
     /// A resize's reflow dropped `n` rows off the top of the grid
@@ -2664,8 +2695,8 @@ impl Transcript {
         }
     }
 
-    /// The history line that the row numbered `a` (`rows_left`'s numbering:
-    /// the grid's first row has the number `rows_left()`) is part of now.
+    /// The history line that the row numbered `a` (the screen's first row has
+    /// the number `first_row()`) is part of now.
     /// None while it has not come, or is held as half of a line. A row older
     /// than the lines remembered is taken for the oldest of them.
     pub fn landed(&self, a: u64) -> Option<LineAt> {
@@ -3052,6 +3083,10 @@ impl Transcript {
         }
         // A trailing soft-wrapped row (the grid ends mid-logical-line) still lays.
         if from < rows || !head.is_empty() {
+            // With no row left on the screen the next one to come goes on there.
+            if rows == 0 {
+                prov.push((0, usize::MAX, head.len()));
+            }
             lines.push(line_of(head, from, rows));
         }
         // Intern each line's cells
