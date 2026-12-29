@@ -8,10 +8,11 @@
 #   /late...html              a page, after 0.6 seconds each time          /late-none  an answer without a page as late
 #   /over/NAME                sent on to /NAME of the other name that this server has          /NAME.js   a worker's script that does nothing but keep what it hears
 #   /waits.js                 a worker that is installed when it is told so, and takes the pages that are there
+#   /forget-cache?clear=...   four of them are answered at once     /v.html?after-worker  when /counter-corp.js has just been fetched
 #   /breaks.js                a classic worker script that does not parse (a same-origin worker whose parse error the maker's own process reports)
 #   everything else is one letter
-import http.server, os, socketserver, sys, time
-visits = 0; counted = 0; batched = 0; pages = 0; asked = set()
+import http.server, os, socketserver, sys, threading, time
+visits = 0; counted = 0; batched = 0; pages = 0; asked = set(); four = threading.Barrier(4); script = threading.Event()
 class Answer(http.server.BaseHTTPRequestHandler):
     def do_POST(self): self.send_response(204); self.end_headers()
     def do_GET(self):
@@ -25,6 +26,11 @@ class Answer(http.server.BaseHTTPRequestHandler):
         if path.startswith('/once'): asked.add(path)
         if isEmpty and 'slow' in path: time.sleep(30)
         if path.startswith('/late'): time.sleep(.6)
+        if self.path.startswith('/forget-cache?clear='):
+            try: four.wait(10)
+            except threading.BrokenBarrierError: pass
+        # The next page comes when the worker's script has been there for a moment: its host is on the way then, and nobody waits for it any more.
+        if self.path == '/v.html?after-worker': script.wait(10); time.sleep(.03)
         body = open(os.path.join(sys.argv[1], path[1:] if path in ('/taken.html', '/stores.html', '/writes.html', '/fills.html', '/room.html', '/fills-cache.html') else 'plain.html'), 'rb').read() if path.endswith('.html') else b'x'
         if path == '/sandbox.html': body = b'<!doctype html><title>sandbox</title>'
         if path == '/counted-page.html':
@@ -89,6 +95,7 @@ onmessage = event => event.waitUntil((async () => {
         if path == '/forget-cache': self.send_header('Clear-Site-Data', '"cache"')
         self.send_header('Content-Type', 'text/html' if path.endswith('.html') else 'text/javascript' if path.endswith('.js') else 'text/plain'); self.send_header('Cache-Control', 'max-age=600' if path in ('/counted', '/batch-counted', '/counted-page.html') else 'no-store'); self.send_header('Access-Control-Allow-Origin', '*'); self.end_headers()
         if not isEmpty: self.wfile.write(body)
+        if path == '/counter-corp.js': self.wfile.flush(); script.set()
     def log_message(self, form, *words): print(self.path[:80], file=sys.stderr, flush=True)
 class Server(socketserver.ThreadingTCPServer): allow_reuse_address = daemon_threads = True
 with Server(('127.0.0.1', 0), Answer) as server:

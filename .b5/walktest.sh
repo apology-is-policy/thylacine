@@ -462,9 +462,9 @@ STEPS
 # The page leaves while the shared worker is starting. No other window keeps it alive.
 run leaves-shared <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
-js=window.counter = new SharedWorker('/counter-corp.js'); location.href = '/v.html' => v - - | web/v.html | - | 2/2
-later=10000 => v - - | web/v.html | - | 2/2
-hosts => v - - | web/v.html | - | 2/2 (worker hosts 0)
+js=window.counter = new SharedWorker('/counter-corp.js'); location.href = '/v.html?after-worker' => v - - | web/v.html?after-worker | - | 2/2
+later=10000 => v - - | web/v.html?after-worker | - | 2/2
+hosts => v - - | web/v.html?after-worker | - | 2/2 (worker hosts 0)
 STEPS
 # See the dedicated shared worker host before the last page leaves it.
 run idle-shared <<STEPS
@@ -892,11 +892,11 @@ run saves-forty <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
 js=document.title='...'; (async () => { const c=await caches.open('files'), keys=Array.from({ length: 40 }, (_,i) => '/file-' + i); await Promise.all(keys.map(k => c.put(k, new Response(k)))); const values=await Promise.all(keys.map(async k => (await c.match(k)).text())); document.title = values.filter((v,i) => v === keys[i]).length + ' read back'; })().catch(e => { document.title=e.name; }) => 40 read back | web/w.html | - | 1/1
 STEPS
-# Navigate in the same step as the saves. The next document checks all eight distinct bodies.
+# Navigate in the same step as the saves, which are large enough to take longer. The next document checks all eight distinct bodies.
 run saves-before-leaving <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
-js=document.title='...'; caches.open('leaving').then(c => { for (let i=0; i<8; ++i) c.put('/part-' + i, new Response('body-' + i)); location.href='/v.html'; }) => v - - | web/v.html | - | 2/2
-js=document.title='...'; (async () => { const c=await caches.open('leaving'); for (let n=0; n<100 && (await c.keys()).length<8; ++n) await new Promise(done => setTimeout(done, 50)); for (let i=0; i<8; ++i) if (await (await c.match('/part-' + i)).text() !== 'body-' + i) throw Error(); document.title='eight read back'; })().catch(e => { document.title=e.name; }) => eight read back | web/v.html | - | 2/2
+js=document.title='...'; caches.open('leaving').then(c => { for (let i=0; i<8; ++i) c.put('/part-' + i, new Response('body-' + i + 'x'.repeat(4000000))); location.href='/v.html'; }) => v - - | web/v.html | - | 2/2
+js=document.title='...'; (async () => { const c=await caches.open('leaving'); for (let n=0; n<100 && (await c.keys()).length<8; ++n) await new Promise(done => setTimeout(done, 50)); for (let i=0; i<8; ++i) if (await (await c.match('/part-' + i)).text() !== 'body-' + i + 'x'.repeat(4000000)) throw Error(); document.title='eight read back'; })().catch(e => { document.title=e.name; }) => eight read back | web/v.html | - | 2/2
 STEPS
 # Overlapping saves to one existing address all complete. The last response is one of the eight.
 run saves-together <<STEPS
