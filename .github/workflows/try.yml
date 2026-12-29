@@ -1,0 +1,25 @@
+# THROWAWAY: not to land. The ordinary kernel, without any patch, for the first start on the board.
+name: leda-kernel
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          for i in 1 2 3 4 5 6 7 8; do wget -qO key.asc --timeout=20 https://apt.llvm.org/llvm-snapshot.gpg.key || true; grep -q 'BEGIN PGP PUBLIC KEY' key.asc && break; echo "no key at try $i, $(wc -c < key.asc) bytes"; sleep 15; done; sudo cp key.asc /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang-22 lld-22 llvm-22 > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          git diff --quiet HEAD -- . || exit 1; L=/usr/lib/llvm-22; mkdir -p build
+          cmake -S . -B build/kernel -DCMAKE_TOOLCHAIN_FILE=$PWD/cmake/Toolchain-aarch64-thylacine.cmake -DLLVM_PREFIX=$L -DLLD_PREFIX=$L -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTHYLACINE_SANITIZE= -DKERNEL_TESTS=OFF > build/cfg 2>&1 || { tail -n 20 build/cfg; exit 1; }
+          cmake --build build/kernel -j4 > build/make 2>&1 || { tail -n 20 build/make; exit 1; }
+          LLVM_PREFIX=$L LLD_PREFIX=$L tools/regen-halls-symtab.sh build/kernel > build/sym 2>&1 || { tail -n 12 build/sym; exit 1; }
+          LLVM_PREFIX=$L python3 tools/check-kernel-stack.py --elf build/kernel/thylacine.elf | tail -n 1
+          $L/bin/clang --version | head -n 1; sha256sum build/kernel/thylacine.bin build/kernel/thylacine.elf; mkdir out; cp build/kernel/thylacine.bin build/kernel/thylacine.elf out/
+      - uses: actions/upload-artifact@v4
+        with: {name: kernel, path: out, retention-days: 1}
