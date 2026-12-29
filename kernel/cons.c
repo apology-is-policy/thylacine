@@ -585,6 +585,19 @@ static struct cons_tx g_cons_tx = {
 // Single-waiter by construction -- see the header comment.
 static struct Rendez g_cons_tx_room = RENDEZ_INIT;
 
+#ifdef KERNEL_TESTS
+static u64 g_cons_tx_room_wait_ns = CONS_TX_ROOM_WAIT_NS;
+static u64 cons_tx_room_wait_ns(void) { return __atomic_load_n(&g_cons_tx_room_wait_ns, __ATOMIC_RELAXED); }
+
+// A sleep asks its condition once more at its deadline, so a writer whose wake was lost would go on
+// 20 ms later all the same. A test that asks for the wake sets the deadline far; 0 is the ordinary one.
+void cons_test_tx_room_wait_far(u64 ns) {
+    __atomic_store_n(&g_cons_tx_room_wait_ns, ns ? ns : CONS_TX_ROOM_WAIT_NS, __ATOMIC_RELAXED);
+}
+#else
+static u64 cons_tx_room_wait_ns(void) { return CONS_TX_ROOM_WAIT_NS; }
+#endif
+
 // #75-audit F6: count + writing (and kept) are written under g_cons_tx.lock but read
 // LOCKLESSLY in the tsleep conds (cons_tx_has_room / cons_tx_role_free) and the
 // test hook -- a mixed atomic/non-atomic access to one object is a C11 data race
@@ -1188,7 +1201,7 @@ static u32 cons_serial_push_wait(const u8 *b, u32 n, bool *intr) {
         cons_tx_kick();
         cons_tx_count_room_wait();
         int ts = tsleep_noteintr(&g_cons_tx_room, cons_tx_has_room, NULL,
-                                 timer_now_ns() + CONS_TX_ROOM_WAIT_NS);
+                                 timer_now_ns() + cons_tx_room_wait_ns());
         if (ts == TSLEEP_INTR) break;                       // #811 death -> short write
         if (ts == TSLEEP_NOTEINTR) {                        // caught note -> short write
             *intr = true;
@@ -1399,6 +1412,27 @@ static void cons_tx_keep(u32 more, u32 less, u32 dropped) {
     spin_unlock_irqrestore(&g_cons_tx.lock, s);
 }
 
+// The window between a lockless episode check and the locked apply it
+// guards. A test runs a function there -- an episode opening inside the
+// window -- to prove the apply asks again under g_cons.lock. Between two chunks
+// of a write as well, where an episode may cut it, and between a line's last look at the
+// wire and its kick, where the wire may empty the ring. Compiled out of production: no
+// indirect-call slot on a path every renderer drives.
+#ifdef KERNEL_TESTS
+static void (*g_cons_test_window)(void);
+
+void cons_test_set_window_hook(void (*fn)(void)) {
+    __atomic_store_n(&g_cons_test_window, fn, __ATOMIC_RELEASE);
+}
+
+static inline void cons_test_window(void) {
+    void (*fn)(void) = __atomic_load_n(&g_cons_test_window, __ATOMIC_ACQUIRE);
+    if (fn) fn();
+}
+#else
+static inline void cons_test_window(void) {}
+#endif
+
 // A program that writes on is parked for room, and takes each byte of it as soon as the ring
 // has sent one, and so does the echo of what is typed: without what is kept the line would
 // never fit. The writer is woken when that is given back, since the kick can have emptied the
@@ -1412,6 +1446,7 @@ void cons_diag_line_say(struct cons_diag_line *l) {
     cons_diag_line_end(l);
     cons_tx_keep(l->len, 0u, 0u);
     const bool in = cons_tx_drain_until(tx_has_taken, l);
+    cons_test_window();
     cons_tx_keep(0u, l->len, in ? 0u : l->len);
     if (in) cons_tx_kick();
     else uart_keep(l->buf, l->len);
@@ -1892,6 +1927,13 @@ static int cons_mgr_pending(void *arg) {
 void cons_test_mgr_hold(bool on) {
     __atomic_store_n(&g_cons_mgr_hold, on, __ATOMIC_RELEASE);
     if (!on) wakeup(&g_cons_mgr_rendez);   // release re-arms the mgr
+}
+
+bool cons_test_mgr_rests(void) {
+    const irq_state_t s = spin_lock_irqsave(&g_cons_mgr_rendez.lock);
+    const bool rests = g_cons_mgr_rendez.waiter != NULL && !cons_mgr_pending(NULL);
+    spin_unlock_irqrestore(&g_cons_mgr_rendez.lock, s);
+    return rests;
 }
 #endif
 
@@ -2394,26 +2436,6 @@ static bool cons_caller_frozen(void) {
     if (!t || !t->proc) return false;
     return !proc_is_console_attached(t->proc);
 }
-
-// The window between a lockless episode check and the locked apply it
-// guards. A test runs a function there -- an episode opening inside the
-// window -- to prove the apply asks again under g_cons.lock. Between two chunks
-// of a write as well, where an episode may cut it. Compiled out of production: no
-// indirect-call slot on a path every renderer drives.
-#ifdef KERNEL_TESTS
-static void (*g_cons_test_window)(void);
-
-void cons_test_set_window_hook(void (*fn)(void)) {
-    __atomic_store_n(&g_cons_test_window, fn, __ATOMIC_RELEASE);
-}
-
-static inline void cons_test_window(void) {
-    void (*fn)(void) = __atomic_load_n(&g_cons_test_window, __ATOMIC_ACQUIRE);
-    if (fn) fn();
-}
-#else
-static inline void cons_test_window(void) {}
-#endif
 
 // A writer waits for the kept log lines as well: nothing it writes overtakes them.
 static bool cons_writer_frozen(void) {

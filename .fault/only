@@ -1,0 +1,6 @@
+kernel/proc.c:caught_rouse_locked:sched_kick_thread:1
+kernel/proc.c:note_rouse_fatal_locked:sched_kick_thread:1
+kernel/proc.c:proc_caught_note_walk_locked:sched_kick_thread:1
+kernel/proc.c:proc_console_sak_from:proc_caught_note_wake:1
+kernel/proc.c:proc_interrupt_terminate_wake:sched_kick_thread:1
+kernel/proc.c:proc_note_thread:proc_caught_note_wake:1

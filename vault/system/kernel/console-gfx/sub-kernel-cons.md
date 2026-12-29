@@ -20,7 +20,7 @@ design:
   - "docs/TAPESTRY.md section 18.7 (the renderer drain/feed)"
   - "docs/LIFE-SUPPORT.md LS-8"
 created: 2026-08-02
-updated: 2026-12-27
+updated: 2026-12-29
 ---
 ## Graphical attention and serial posture
 
@@ -913,5 +913,7 @@ into the ring and every whole unit that the ring refuses; `cons.ring_and_record`
 `cons.line_waits_for_its_room` and `cons.line_on_a_wire_that_stands`.
 
 The loop wakes the parked writer after a drain that moved bytes, as the interrupt does.
-`cons_tx_kick` does not. A writer that was asleep then would sleep on to its own deadline of
-20 ms. No test shows either.
+`cons_tx_kick` does not. A writer whose wake is lost sleeps on to its own deadline of 20 ms, looks
+once more and goes on ([[sub-kernel-rendez]]), so such a loss costs time and shows in no result.
+The tests of the two wakes therefore set that deadline far (`cons_test_tx_room_wait_far`):
+`cons.tx_room_wait_and_deadline` for the interrupt's, `cons.tx_flush_wakes_the_writer` for the loop's.

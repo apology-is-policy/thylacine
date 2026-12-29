@@ -278,7 +278,7 @@ static volatile bool fault_wait_exited;
 static int fault_wait_result;
 static void fault_wait_entry(void) {
     struct pci_irq_event event;
-    fault_wait_result = pci_irq_wait(fault_wait_irq, 1000000000ull, &event);
+    fault_wait_result = pci_irq_wait(fault_wait_irq, TEST_FAR_NS, &event);
     test_kthread_park_terminal(&fault_wait_exited);
 }
 static bool fault_wait_parked(struct Thread *thread) {
@@ -591,4 +591,47 @@ cleanup_poll:
     }
     TEST_ASSERT(failure == NULL, failure ? failure : "PCI endpoint poll");
 #undef POLL_CHECK
+}
+
+// Who sleeps in WAIT goes on with a ticket, and when an ARM finds the function gone: the state
+// that ends the wait is written by others, and the wait has a time limit far off.
+static const char *pci_wait_leg(u32 intid, bool gone) {
+    struct fixture f = {0};
+    struct KObj_IRQ *k = NULL;
+    const char *failure = NULL;
+    int err = 0;
+    if (!fixture_init(&f, intid)) return "fixture";
+    k = pci_irq_create(f.pci, PCI_IRQ_INTX, 0, &err);
+    if (!k) { kfree(f.pci); return "endpoint"; }
+    const int armed = gone ? 0 : pci_irq_arm(k);
+    fault_wait_irq = k; fault_wait_exited = false; fault_wait_result = 99;
+    struct Thread *t = test_kthread_create(fault_wait_entry);
+    if (!t) { kobj_irq_unref(k); kfree(f.pci); return "waiter"; }
+    ready(t);
+    TEST_YIELD_UNTIL_SOFT(fault_wait_parked(t));
+    if (armed != 0 || !fault_wait_parked(t)) failure = "a thread sleeps in WAIT";
+    if (gone) {
+        f.pci->revoked = true;
+        if (pci_irq_arm(k) != -T_E_CANCELED) failure = "an ARM finds the function gone";
+    } else {
+        f.config[PCI_CFG_STATUS] = PCI_STATUS_INTERRUPT;
+        pci_irq_test_dispatch(intid);
+    }
+    TEST_YIELD_UNTIL_SOFT(fault_wait_exited);
+    const bool woke = fault_wait_exited;
+    if (!woke) wakeup(&k->rendez);
+    if (!test_kthread_join_free(t, &fault_wait_exited)) return "the waiter never ended";   // it keeps both
+    if (!failure && !woke) failure = gone ? "the refusal wakes the sleeper" : "the ticket wakes the sleeper";
+    if (!failure && fault_wait_result != (gone ? -T_E_CANCELED : 1)) failure = "with what ended its wait";
+    kobj_irq_unref(k);
+    kfree(f.pci);
+    return failure;
+}
+
+void test_pci_irq_wakes_the_sleeper(void) {
+    u32 intid = 0;
+    if (!test_board_has(dtb_pci_intx_route(0, 1, &intid), "a PCI INTx route")) return;
+    const char *ticket = pci_wait_leg(intid, false), *gone = pci_wait_leg(intid, true);
+    TEST_ASSERT(!ticket, ticket ? ticket : "a ticket");
+    TEST_ASSERT(!gone, gone ? gone : "a function that is gone");
 }

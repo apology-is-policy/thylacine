@@ -707,7 +707,9 @@ static void dev9p_poll_service_once(void) {
             // kproc never group-terminates, so SLEEP_INTR (a defensive
             // death-interrupt) just re-loops: there is no caller state to unwind.
             struct dev9p_poll_wait w = { head, gen0 };
-            if (arm_out)
+            // The clean-up looks again for arms that nobody waits for. A test that has it leave
+            // them alone has no use for the look, which would hide a kick that never came.
+            if (arm_out && gc_mode != DEV9P_POLL_GC_SKIP)
                 (void)tsleep(&g_dev9p_poll_rendez, dev9p_poll_park_cond, &w,
                              timer_now_ns() + DEV9P_POLL_GC_NS);
             else
