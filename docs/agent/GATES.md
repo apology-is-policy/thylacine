@@ -102,6 +102,18 @@ THYLACINE_EL2=1 THYLACINE_CPU=cortex-a72 THYLACINE_GIC=2 tools/board-boots.py --
 tools/board-boots.py --logs <new dir> --only pi4 pi4_as_the_uconsole    # QEMU 11.2 or later, and dtc;
 #                                                       with 9 to 11.1 add --no-generator
 
+# The whole system on the emulated Pi 4, over a card that is written to, with an owner of the slot that is made up: slow answers under an
+# open trusted panel, three ways to lose the slot, two of them again under the open panel, a Warden that is killed, and what the disk has
+# afterwards. It measures how soon the card is quiet. One start a call, a chain of them over one card with one kernel, one archive and one
+# judge; a start that failed stays in it, and the verdicts behind it say FAILED. Its head says what goes into the archive. About four
+# minutes a start on the Pi, twenty for `first`. Run it before an image that may write to a real card. Its own test needs no guest:
+# tools/test-board-owner-boots.py.
+tools/board-owner-boots.py TREE RAMFS <new dir> CARD CHAIN.json first       # then late high panel silent stuck panel-stuck killed last
+# Behind each start, on the host that has build/host-stratum: is every folder and every file whole outside the encrypted homes? Of
+# these it says nothing. With the word `control` it spoils eight blocks of its copy first, and has to say POOL BAD. Its own test needs no
+# card: tools/test-board-pool-check.py.
+tools/board-pool-check.py CARD RAMFS <new dir> [control]
+
 # verify-kaslr multi-boots and PASSes iff the slide varies across N: ROADMAP
 # section 4.2's exit criterion for I-16, and that invariant's ONLY runtime
 # witness. `make test` accepts any SINGLE boot, so it is structurally blind to a

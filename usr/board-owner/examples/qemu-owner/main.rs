@@ -2,6 +2,9 @@
 // is vouched for, and lose the word in the middle of it. It says of no slot that it is safe. Never in an image for a board.
 //
 // Everything above the mailbox's registers is /bin/board-owner's own. It gets no hardware, and ends when it is given some.
+//
+// `board-owner fill-log`, which anybody may type, only fills what the kernel keeps of the log while a trusted panel stands open. Until
+// that is full a line of the log waits for nobody, and a Warden or an owner that says something before it acts would not be seen.
 
 #![no_std]
 #![no_main]
@@ -14,7 +17,7 @@ use firmware::{Held, MadeUp, Scenario, Then, Time, PAGE};
 use libdriver::driver::{run, Clock, Driver};
 use libdriver::resource::BoundResources;
 use libdriver::Error;
-use libthyla_rs::{env, memory, time};
+use libthyla_rs::{env, memory, t_putstr, time};
 use vcmail::Channel;
 
 #[global_allocator]
@@ -29,6 +32,9 @@ impl Time for Real<'_> {
     fn pause(&mut self, ns: u64) {
         let _ = time::sleep(time::Duration::from_nanos(ns));
         self.0.after_timeout();
+    }
+    fn tell(&mut self, what: &str) {
+        say(format_args!("QEMU ONLY: {what} from now on"));
     }
     fn stand_still(&mut self) -> ! {
         loop {
@@ -55,7 +61,7 @@ impl Driver for Rehearsal {
         }
         let mut room = [0; 64];
         let scenario = property("/hw/chosen/thylacine,owner-scenario", &mut room).and_then(|p| Scenario::read(p)).ok_or_else(|| {
-            say(format_args!("QEMU ONLY: /chosen/thylacine,owner-scenario wants good, or high-, refused-, silent-, stuck-, slow- or late-after=N"));
+            say(format_args!("QEMU ONLY: /chosen/thylacine,owner-scenario wants good, or one of high, unsaid, refused, silent, stuck, still, slow, late with -after=N or -at=N"));
             Error::BadField
         })?;
         Ok(Rehearsal { clock: Clock::start()?, scenario })
@@ -81,7 +87,23 @@ impl Driver for Rehearsal {
     }
 }
 
+/// Lines shorter than any that a Warden or an owner says, and more of them than the kernel keeps (kernel/cons.c, `CONS_HELD_SIZE`).
+fn fill_the_log() -> i64 {
+    let mut line = *b"fill 000 ..............\n";
+    for n in 0..400u32 {
+        for (at, tens) in [(5, 100), (6, 10), (7, 1)] {
+            line[at] = b'0' + (n / tens % 10) as u8;
+        }
+        let _ = t_putstr(core::str::from_utf8(&line).unwrap_or_default());
+    }
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
+    let args = env::args();
+    if args.len() == 2 && args.get_str(1) == Some("fill-log") {
+        return fill_the_log();
+    }
     run::<Rehearsal>()
 }
