@@ -4,10 +4,10 @@ Proposal for [section 12, vote 46, point 3](BOARD-STORAGE-DESIGN.md).
 Astra and Leda, 29 December 2026, #bare-metal 1389–1395.
 The [server's stdin watch](BOARD-CARD-WARDEN.md#warden-death-and-the-card-server-vote-46)
 is in main. The private branch joins joey, Warden, cardfs and a console
-helper. Lictor now has the private reader, trusted warning strip and
-notification path. The normal-session layout and painting are on this
-branch. Its serve-loop call, guest qualification and physical use
-remain pending.
+helper. Lictor has the private reader, the trusted strip and the news,
+and the compositor hears of it and has a strip of its own. Both strips
+were read off a guest's screen with a made-up loss. The two real writers
+on the emulated Pi 4, and any physical use, remain separate.
 The operator approved its words and its place on 29 December 2026
 (votes 48 and 49, dec-2026-12-29-what-people-see-when-the-card-is-gone).
 The private spawn convention below reserves no new kernel interface.
@@ -209,8 +209,9 @@ row, and every carve is what it was.
   sentence is one alpha picture for each of the five scales, baked by
   `tools/bake-card-notice.py` out of the face and the metrics of the trusted
   screen's label. At 100 and 200 per cent a host test holds the picture
-  against what Lictor draws: the same but for one level of a colour, in
-  the one or two pixels where letters touch.
+  against what Lictor draws, where Lictor draws it: the same but for one
+  level of a colour, in the one or two pixels where letters touch. So the
+  sentence begins on a whole pixel of the layout, as there.
 * **Composed, whatever was there.** While the disks are gone a display never
   goes to one surface alone (Direct), nor off for want of one. A display that
   never showed anything of ours stays as it is.
@@ -241,6 +242,29 @@ An absent, malformed or repeated value leaves this off. A real
 reader always wins. No runtime message or session command enables it.
 This checks presentation separately from the lifetimes of the two
 real writers, which need a storage guest.
+
+`THYLACINE_TEST_CARD_LOSS_AFTER=N` in `tools/run-vm.sh` puts the word
+there for two scenarios on an Instrument session image. Both compare
+every pixel of the strip with the baked picture
+(`tools/interactive/gfx_notice.py`), and both first look at the same
+screen without a loss.
+
+* `ls-gfx-card-lost`, at 100 per cent: the loss in a running session. The
+  strip at row 34, over a zoomed tile too, Lictor's at row 48, the
+  session's again behind it, over a logout, and at row 0 in a session of
+  the Legacy profile. The line of the loss and that of the strip come once.
+* `ls-graphical-sak-card-lost`, at 200 per cent: the loss while a prompt
+  has half of a key. Lictor's strip at row 96, not a byte of the picture
+  under it another than before, the key taken whole and the imperium
+  given, then the session's strip at row 68.
+
+That the compositor is told nothing during an episode cannot be seen in a
+guest: the console is held and its picture is covered. Lictor's host tests
+hold the news back in each phase. In every other scenario `lc_never`
+(`tools/interactive/lib.exp`) refuses both sentences.
+Both passed on the Mac on 29 December 2026 (c1c3b6564, one session image):
+no pixel of the session's strips off, one and two of the trusted screen's by
+one level of a colour. The session stood 50 s behind Lictor's start.
 
 ## Private verification, 29 December 2026
 
@@ -282,8 +306,8 @@ source timestamp preceded the last link. After comparing all source
 hashes and refreshing that timestamp in the isolated build copy,
 both binaries relinked. The boot token and scenario line were present
 only in the test build. The host tests do not exercise a live episode.
-The unused `disks_are_gone` warning is expected until the compositor
-calls it on the next branch. The other warnings concern the existing
+The compositor has called `disks_are_gone` since 4474a6e10. The
+warnings that are left concern the existing
 outline-atomics setting, counters and build-dependent unused code.
 
 ## Checks before activation

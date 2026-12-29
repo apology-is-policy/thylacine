@@ -251,11 +251,11 @@ beside a virtio disk is to be measured on QEMU (design, section 8).
 are made up (`model.rs`), with each fault of the design's section 6 at each step.
 `--mutants` plants 334 faults in the driver and the server. That every page is there before `READY` has no test on the host, and neither has the thread that waits for the Warden: a guest has to show both. The second was seen on the emulated Pi 4 with the packer's archives of b331ab159 ([[sub-board-owner]]), with a server that has no such thread as the control. A guest is also what told that a build did not start at all, for a call that the kernel refuses (101e9af86).
 
-`tools/test-card-notice.py`: nine tests and 27 planted faults, over a pipe that is made up and a strip in memory. That descriptor 3 is held to the end, and that the sentence comes on a console, no guest has shown yet: the Warden does not hand the pipe on yet.
+`tools/test-card-notice.py`: nine tests and 28 planted faults, over a pipe that is made up and a strip in memory. It also holds `tools/interactive/gfx_notice.py`, with which two scenarios read a guest's screen, against the painter. That descriptor 3 is held to the end, and that the sentence comes on a console, no guest has shown yet.
 
 **The strip for a screen** (`usr/card-notice/src/strip.rs`). Whoever paints it needs no font: the sentence is one alpha picture for each of a display's five scales, 77 KB, baked by
 `tools/bake-card-notice.py` out of the face, size, box and whole advances of the trusted screen's label ([[sub-lictor]]). `strip::paint` gives every pixel of a strip once, the sentence in the middle, of one
-that is too long the start. The test tool draws the same sentence with Lictor's own `typography.rs` and compares: at 100 and 200 per cent no pixel is further off than one level of a colour, which happens in
+that is too long the start. It begins on a whole pixel of the layout, as the trusted screen's does. The test tool draws the same sentence with Lictor's own `typography.rs` and compares: at 100 and 200 per cent no pixel is further off than one level of a colour, which happens in
 one and two pixels, where letters touch and Lictor rounds twice. The baker needs fonttools and is run by hand; `--check` says whether what is there is what it bakes, and the words it was baked for are a test.
 
 ## Provenance

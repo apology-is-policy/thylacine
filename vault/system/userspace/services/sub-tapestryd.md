@@ -2901,8 +2901,11 @@ rectangle now, as the Instrument carve does. With the disks there both answers a
 `paint_strips` paints it last, from `card_notice::strip` ([[sub-cardfs]]): a picture for each scale, so the compositor still has no font and no text. It is among the rects that a focus-only repaint pushes. The display is
 composed for it even with nothing else to show, except where it never showed anything of ours (`Scanout::Boot`); its rows keep a leaf off Direct by themselves. It is no surface: no owner, no bind, no event.
 
-Two host tests hold the division and the moved carve, over both profiles, tabs, stacks and zooms, with the pointer asked over every row of the strip; seven planted faults were each seen (2026-12-29, by hand). What
-calls `disks_are_gone` is Lictor's news (`Watch`), which is not there yet, and no guest has painted it.
+Two host tests hold the division and the moved carve, over both profiles, tabs, stacks and zooms, with the pointer asked over every row of the strip; seven planted faults were each seen (2026-12-29, by hand).
+
+`disks_are_gone` is called from the serve loop, behind the reading of the seat and only in the normal phase, when `Watch::card_lost` says so ([[sub-lictor]], `news::CARD`). The fact is the watch's and not the
+pending bit's, for it is told once. The compositor says one line of it, behind the repaint, since a console may hold its writer. Two scenarios read the pixels, `ls-gfx-card-lost` and `ls-graphical-sak-card-lost`,
+with a loss that a test build of Lictor makes up. Both passed on the Mac on 29 December 2026 (c1c3b6564, one session image): no pixel of the session's strips off, one and two of the trusted screen's by one level of a colour. The session stood 50 s behind Lictor's start.
 
 ## The #56 patchwork latch re-keyed on slot rotation (2026-09-05, the fullscreen-zoom fix)
 
