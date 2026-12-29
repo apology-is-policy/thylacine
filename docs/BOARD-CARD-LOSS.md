@@ -10,8 +10,10 @@ were read off a guest's screen with a made-up loss. On the emulated
 Pi 4 the real writers were held through two starts and a shutdown, and
 with the server killed the console had the sentence 0.2 s later, with
 the card pulled out 1.7 s later, each time once. A Warden with a
-spoilt word for the notice started no driver. These runs had the
-Warden that kept its writer. Any physical use remains separate.
+spoilt word for the notice started no driver. Those runs had the
+Warden that kept its writer. With the one that closes it behind its
+readiness write the killed server gave the same (b26863f80). Any
+physical use remains separate.
 The operator approved its words and its place on 29 December 2026
 (votes 48 and 49, dec-2026-12-29-what-people-see-when-the-card-is-gone).
 The private spawn convention below reserves no new kernel interface.
@@ -294,9 +296,16 @@ emulated Pi 4 has no display that Lictor drives. So the Warden handing its
 reader to a Lictor that runs, at the start and at a restart, is held by
 host tests alone until there is a picture on the board.
 
-The first two passed on the Mac on 29 December 2026 (c1c3b6564, one session image):
-no pixel of the session's strips off, one and two of the trusted screen's by
-one level of a colour. The session stood 50 s behind Lictor's start.
+All three passed on the Mac on 29 December 2026, behind the cures of audit 60
+(b26863f80, the third again at 8091b71da): no pixel of the session's or the
+console's strips off, one and two of the trusted screen's by one level of a
+colour. Session and shell stood within 50 s of Lictor's start, and the loss
+comes 120 s behind it.
+
+The third was run with two faulty compositors as well. One finds no memory for
+a screen three times and then does: the strip comes, and its line stands behind
+the third refusal. The other never asks again, as before audit 60: no strip, no
+line, and the scenario is red for that.
 
 ## Private verification, 29 December 2026
 

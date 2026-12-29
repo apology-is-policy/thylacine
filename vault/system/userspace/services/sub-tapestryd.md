@@ -2903,13 +2903,13 @@ composed for it even with nothing else to show, except where it never showed any
 
 What a display shows, nothing, one surface alone or everything composed, is `pane::show`, from how many surfaces and leaves there are, whether a menu, a bar or a rail is up, the strip, and whether the one surface covers the
 display; `reconcile` only asks it. Its host test goes over every case, and seven planted faults were each seen (2026-12-29, by hand). To compose for the first time takes a screen, 3.9 MiB at 1280 by 800, and there may be no
-memory for it. Then the display stays as it is, `screen_owed` keeps the time, and `frame_tick` makes a whole pass again after a second (`SCREEN_AGAIN_MS`), for a menu or a bar as for the strip. Until round 60 nothing came back to it before the next change of the layout.
+memory for it. Then the display stays as it is, `screen_owed` keeps the time, and `frame_tick` makes a whole pass again after a second (`SCREEN_AGAIN_MS`), for a menu or a bar as for the strip. Until round 60 nothing came back to it before the next change of the layout. In a guest (2026-12-29, 8091b71da): with a compositor that finds no memory three times the strip comes behind the third refusal, with one that does not ask again it never does, and `ls-gfx-console-card-lost` is red for that.
 
 Two host tests hold the division and the moved carve, over both profiles, tabs, stacks and zooms, with the pointer asked over every row of the strip; seven planted faults were each seen (2026-12-29, by hand).
 
 `disks_are_gone` is called from the serve loop, behind the reading of the seat and only in the normal phase, when `Watch::card_lost` says so ([[sub-lictor]], `news::CARD`). The fact is the watch's and not the
 pending bit's, for it is told once. The compositor says one line of it, when the display is composed and behind the repaint, since a console may hold its writer. Three scenarios read the pixels, `ls-gfx-card-lost`, `ls-graphical-sak-card-lost` and `ls-gfx-console-card-lost`,
-with a loss that a test build of Lictor makes up. The first two passed on the Mac on 29 December 2026 (c1c3b6564, one session image): no pixel of the session's strips off, one and two of the trusted screen's by one level of a colour. The session stood 50 s behind Lictor's start.
+with a loss that a test build of Lictor makes up. All three passed on the Mac on 29 December 2026 (b26863f80): no pixel of the session's or the console's strips off, one and two of the trusted screen's by one level of a colour.
 
 ## The #56 patchwork latch re-keyed on slot rotation (2026-09-05, the fullscreen-zoom fix)
 
