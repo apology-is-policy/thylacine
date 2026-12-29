@@ -10,7 +10,7 @@ mod firmware;
 
 use board_owner::machine::{property, say, Warden, DEEP};
 use board_owner::{own, task, Task};
-use firmware::{MadeUp, Scenario, Time, PAGE};
+use firmware::{Held, MadeUp, Scenario, Then, Time, PAGE};
 use libdriver::driver::{run, Clock, Driver};
 use libdriver::resource::BoundResources;
 use libdriver::Error;
@@ -55,7 +55,7 @@ impl Driver for Rehearsal {
         }
         let mut room = [0; 64];
         let scenario = property("/hw/chosen/thylacine,owner-scenario", &mut room).and_then(|p| Scenario::read(p)).ok_or_else(|| {
-            say(format_args!("QEMU ONLY: /chosen/thylacine,owner-scenario wants good, or high-, refused-, silent- or stuck-after=N"));
+            say(format_args!("QEMU ONLY: /chosen/thylacine,owner-scenario wants good, or high-, refused-, silent-, stuck- or slow-after=N"));
             Error::BadField
         })?;
         Ok(Rehearsal { clock: Clock::start()?, scenario })
@@ -70,7 +70,13 @@ impl Driver for Rehearsal {
         say(format_args!("QEMU ONLY: the firmware is made up, {scenario:?}"));
         let firmware = MadeUp::new(scenario, Real(&clock));
         let mut mail = Channel::new(firmware, PAGE, MadeUp::<Real>::WORDS).map_err(|_| Error::Hardware)?;
-        if own(Task::Record, &mut mail, &mut Warden(Task::Record, &clock)) { Ok(()) } else { Err(Error::Hardware) }
+        // The Warden gives an owner a second for its sentences once it has taken its word back.
+        let wait = || {
+            let _ = time::sleep(time::Duration::from_nanos(500_000_000));
+        };
+        let slow = matches!(scenario.0, Some((_, Then::Slow)));
+        let mut warden = Held { warden: Warden(Task::Record, &clock), wait: slow.then_some(wait), back: false };
+        if own(Task::Record, &mut mail, &mut warden) { Ok(()) } else { Err(Error::Hardware) }
     }
 }
 

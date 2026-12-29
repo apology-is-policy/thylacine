@@ -115,8 +115,9 @@ puts the same version text on both: joey is to compare an identity for each plac
   is done again, three times in all. That goes for a write as well: the same blocks written twice are the same blocks, however many of them came over before. After that the request is
   answered with EIO. Every wait has an end, and a request has one too: after 30 s it is not waited for any longer and not tried again, however well each of its blocks comes and however many transfers it is made of. Then the
   card is brought back, for at most some seconds more. The start has an end as well: 8.5 s for both tries, for whoever waits for the server ends it after 10, and then nobody hears why. A card that is slow
-  is named on the console, when a request takes 2 s and then whenever one takes twice as long as any before. So is one that needs its second or third try: good bytes do not show that, so the tries that
-  helped are counted, and the console hears of the first, of each doubling, and of their number when the client goes, none too.
+  is named on the console, when a request takes 2 s and then whenever one takes twice as long as any before. So is one that needs its second or third try: good bytes do not show that, so what was
+  good only with help is counted (a try that was done again, a read that the controller had not ended, a spoiled command behind good blocks), and the console hears of the first, of each doubling, and when the client goes of all of it in one line:
+  the pace, whether the card is held back at one line and 25 MHz, and their number. That line begins with `NOT CLEAN`, or says `no request had to be repeated` when there was nothing of the kind.
 - **The card says of itself that something went wrong** (its status has an error that is not about a command's checksum), in the answer to a write, at its end, in the status after it, or while
   it is brought back from another fault. A write is not tried again then, for the error can be about any sector, and a second write that goes well would hide it. It is answered with EIO. For a read
   the error is about that read, since whatever was before it was over and without one, and a read is tried again. What the card finds while it sends the data of a read stands in its next answer and nowhere else, so a read
@@ -264,8 +265,8 @@ with SD 3.0. Its own register says it (SD_SPEC 2, SD_SPEC3 clear). The slot's vo
 card is no such card: it ran at 1.8 V there.
 
 **Tests.** `tools/test-mailbox.py` has the channel over a made-up firmware. QEMU's firmware knows the state of the clock, and leaves the measured rate and both
-questions about the selector without an answer (QEMU 10.0), so there the owner has to refuse: that is its test in a guest. A good answer is seen on the host and
-on the unit only.
+questions about the selector without an answer (QEMU 10.0), so there the owner has to refuse: that is its test in a guest. A good answer comes from a
+made-up firmware, on the host and in a guest (`usr/board-owner/examples/qemu-owner`). None has been seen on the unit yet.
 
 **Open.** The reason for the clock's bounds (above). What a pool that is written does when the owner ends: step 3 needs its own answer, for a write that is cut
 there is not void as a comparison is.

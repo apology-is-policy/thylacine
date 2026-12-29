@@ -18,7 +18,7 @@
 
 use core::fmt;
 
-use cardfs::boot::{talk, told, End, Line, Pen, Reader, Said, Text};
+use cardfs::boot::{last, talk, told, Line, Pen, Reader, Said, Text};
 use cardfs::card::OnCard;
 use cardfs::{Server, MOST};
 use libdriver::driver::{map_mmio, run, Clock, Driver, DriverVa};
@@ -172,24 +172,11 @@ impl Driver for CardServer {
             unsafe { t_close(client.0) };
             end
         });
-        let done = match served {
-            Ok(End::Closed) => {
-                server.disks().at_the_end(|what| pen.end(what));
-                Ok(())
-            }
-            Ok(End::Broken(why)) => {
-                pen.end(format_args!("{why}; both disks are gone until the machine starts again"));
-                Err(Error::Hardware)
-            }
-            Err(h) => {
-                pen.end(format_args!("nobody can be waited for: {h}"));
-                Err(Error::Hardware)
-            }
-        };
+        let good = last(served, server.disks(), pen);
         // It says what is left, for five seconds at most. Dropped, it would be asked once more.
         let _ = speaker.shutdown();
         core::mem::forget(speaker);
-        done
+        if good { Ok(()) } else { Err(Error::Hardware) }
     }
 }
 

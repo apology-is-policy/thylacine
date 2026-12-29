@@ -115,9 +115,10 @@ says it:
   read is, since whatever was before it was over and without one. What the card finds while it sends stands in its next answer, once: so a read ends with a CMD13 of its own, or that
   answer would be the next write's, and no flush would ever say yes again (round 54A, F1).
 
-**Good bytes do not say what they took**, so what was good only when it was done again is counted, with the last cause (`Card::repeated`). `OnCard::tell` says it at the first
-and each time the count has doubled, and `OnCard::at_the_end` always leaves a last line when the client goes, `no request had to be repeated` if there were none: a line that is
-missing says nothing. A wire that loses every tenth block brings right bytes too.
+**Good bytes do not say what they took**, so what was good only with help is counted, with the last cause (`Card::repeated`): a try that was done again, a first CMD8 that nobody heard, a read that got its CMD12 from
+the driver, and COM_CRC_ERROR behind good blocks. `OnCard::tell` says it at the first and each time the count has doubled. `boot::last` always leaves a last line when the client goes (`Whole`): the pace, and either
+`no request had to be repeated` or `NOT CLEAN` with why the card is held back and what was counted. The first of the two is said of nothing else, for whoever looks for a clean run looks for that line alone. One
+that is missing says nothing. A wire that loses every tenth block brings right bytes too, and so does a card that runs on one line because the others are broken (round 57B, F1).
 
 So each answer is read before the lines are reset, also by a driver that comes late
 and finds an error of the data beside it (`failed`). Two things are excused (`excused`). A write that ends
@@ -224,7 +225,7 @@ beside a virtio disk is to be measured on QEMU (design, section 8).
 
 `tools/test-card.py` runs both crates' tests on the host: a controller and a card that
 are made up (`model.rs`), with each fault of the design's section 6 at each step.
-`--mutants` plants 298 faults in the driver and the server. That every page is there before `READY` has no test on the host.
+`--mutants` plants 308 faults in the driver and the server. That every page is there before `READY` has no test on the host.
 
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)

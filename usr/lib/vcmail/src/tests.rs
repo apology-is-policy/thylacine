@@ -157,6 +157,24 @@ fn an_answer_may_take_a_second_and_a_look() {
     }
 }
 
+/// From the mail to the look that finds the answer, and not what was waited for before: the board's own firmware has to say how
+/// long that may be. A refusal is an answer.
+#[test]
+fn how_long_an_answer_took_is_known() {
+    let mut m = Made::new(Whim::None);
+    m.full_until = 50_000_000;
+    let mut c = Channel::new(&mut m, PAGE, 1024).unwrap();
+    assert_eq!(c.took(), 0);
+    for ns in [3_000_000, 20_000, 7_000_000] {
+        c.m.whim = Whim::Late(ns);
+        assert_eq!(c.ask(&mut TEXT.clone()), Ok(()));
+        assert!((ns..ns + 20_000).contains(&c.took()), "{ns}: {}", c.took());
+    }
+    c.m.whim = Whim::Code(0x8000_0001);
+    assert_eq!(c.ask(&mut TEXT.clone()), Err(Error::Refused(0x8000_0001)));
+    assert!((40_000..60_000).contains(&c.took()), "{}", c.took());
+}
+
 #[test]
 fn after_a_question_without_an_answer_none_is_asked() {
     for (whim, why) in [

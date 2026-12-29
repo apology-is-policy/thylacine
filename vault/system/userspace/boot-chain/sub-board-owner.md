@@ -66,7 +66,8 @@ longer than this program.
 `examples/qemu-owner` is the owner over a firmware that is made up, for the emulated board, whose own firmware does not know the slot. Everything above the
 mailbox's registers is the program that a board gets (`Channel`, `own`, `machine.rs`), so that the Warden's side and the loss of the word can be rehearsed. It takes no
 grant, says `QEMU ONLY`, and goes wrong as `/chosen/thylacine,owner-scenario` says: `good`, or so many good answers and then 1.8 V (`high-after=N`), a refusal
-(`refused-after=N`), silence (`silent-after=N`) or an owner that lives and does nothing (`stuck-after=N`). It must be in no image for a board.
+(`refused-after=N`), silence (`silent-after=N`), an owner that lives and does nothing (`stuck-after=N`), or 1.8 V and a console that holds the owner's reason back for half a second (`slow-after=N`, `Held`).
+It must be in no image for a board.
 
 `usr/board-first` is `/bin/joey` of the image that only asks, for the emulator and for the unit: it starts `/bin/warden` once, which is
 [[sub-warden]]'s `cm4-query` there, with `T_CAP_HW_CREATE` and nothing else, looks each 100 ms for its end, at most 90 s, says how it ended and stays. A
@@ -79,7 +80,7 @@ Twalkgetattr: the kernel keeps pages of a strict session too when the server has
 borders of sectors, a run of 1 MiB, 64 scattered sectors, and each sector whose number has one bit alone or all below it, where a lost bit of the address shows.
 A byte that is wrong on purpose has to be seen. Behind each read it looks whether the Warden still runs, since nobody asks the owner without it. It closes the whole session, which ends the server, and only a Warden that ends
 with 0 behind that makes the comparison count, for the owner is asked once more there. Before `THE CARD READS RIGHT.` it says how many bytes that were, some 1.1 MB of each partition,
-and that the last line of the card's server has to say whether a request was repeated: good bytes do not show that. Any other end is said to be void. A read that never comes back leaves the machine without a verdict.
+and that the last line of the card's server has to say whether the card needed help for it: good bytes do not show that. Any other end is said to be void. A read that never comes back leaves the machine without a verdict.
 The whole run has one clock, which is looked at behind each call that may block and before anything is accepted. An answer that comes late is none, and a clock
 that shows 0, an earlier time or the same time twice voids the run, whatever it shows afterwards. The start has 60 s, the session with all reads 600 s, the end 60 s.
 `tools/board-read-card.py` makes the card's image and the line for `/board-read.card` in the RAM image (a salt and the two sizes). It has the pattern and the list of
@@ -121,7 +122,7 @@ Never recycle a DMA page on this path.
 
 ## Performance
 
-One question a second. How long the unit's firmware takes for one is not measured, and the program spins meanwhile. A question that is
+One question a second. How long the unit's firmware takes for one is not known, and the program spins meanwhile; `ask-only` says the longest of its sixty (`Channel::took`). A question that is
 not answered costs a second of one CPU, once, for the program ends with it.
 
 ## Prosecution
@@ -129,8 +130,8 @@ not answered costs a second of one CPU, once, for the program ends with it.
 Look for a way to a record without a whole good answer; for a sentence before stdout is closed; for a `SAME` whose question began before
 its `?` was taken; for a page that is used again after `Error::Lost`; for anything allocated behind `have_own`.
 
-No host test runs `machine.rs` or a `main.rs`. What a good rehearsal cannot show of them, the bad ones do (below): that `take_back` closes both pipes, that `open_to_write` does not
-answer 30 by itself, and that `look` hands on how the Warden ended. A `dma_rmb` that is missing behind the mailbox's answer shows nowhere but on a board, if at all.
+No host test runs `machine.rs` or a `main.rs`. What a good rehearsal cannot show of them, the bad ones do (below): that `open_to_write` does not
+answer 30 by itself, and that `look` hands on how the Warden ended. That `take_back` closes the pipes shows in `slow-after=N` alone: an owner that only ends closes them too, and its reason stands in front of the reader's failure then, not behind it. A `dma_rmb` that is missing behind the mailbox's answer shows nowhere but on a board, if at all.
 
 ## Seams
 
@@ -144,7 +145,7 @@ firmware that changes the clock between two questions is found late.
 
 ## Provenance
 
-`tools/test-board-owner.py --mutants`: 11 tests over the real channel and the real record and four of the made-up firmware, 61 planted faults.
+`tools/test-board-owner.py --mutants`: 12 tests over the real channel and the real record and five of the made-up firmware, 70 planted faults.
 `tools/test-board-first.py --mutants`: 7 tests of the first program, 17 planted faults. The image that only asks was started once on
 the emulated Pi 4 (2026-12-29, 3e7e6812f): 60 answers in 59 s, refused as not fitting, the Warden ended with 0, and the last line came. Never on a board.
 `tools/test-board-read.py --mutants`: 18 tests of the reader, one over a card of 4 GiB that the maker made, 55 planted faults.
@@ -162,5 +163,5 @@ At `3476b4ca3` ten more starts there, each with the card's bytes the same before
 | `high-after=3`, `refused-after=3`, `silent-after=3` | the server ended in the middle of the reading: void at the next read |
 | `stuck-after=3` | every byte was right, and the Warden got no `SAME` and ended with 1: void |
 | no owner, and a server that may write | the pool opened for writing: void, and nothing was read |
-`tools/test-mailbox.py --mutants`: the channel, 35 faults. QEMU's firmware does not know the measured rate and the selector, so in a guest
+`tools/test-mailbox.py --mutants`: the channel, 9 tests, 38 planted faults. QEMU's firmware does not know the measured rate and the selector, so in a guest
 the owner has to refuse.

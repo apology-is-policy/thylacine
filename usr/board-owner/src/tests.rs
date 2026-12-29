@@ -21,17 +21,24 @@ struct Firmware {
     page: Vec<u32>,
     from: VecDeque<u32>,
     now: u64,
+    /// How long each answer takes, by the number of the question, and when this one is there.
+    slow: Vec<u64>,
+    due: u64,
+}
+
+fn made(answers: Vec<Option<[u32; 26]>>) -> Firmware {
+    Firmware { answers, asked: 0, page: vec![0; 1024], from: VecDeque::new(), now: 0, slow: vec![], due: 0 }
 }
 
 fn firmware(answers: Vec<Option<[u32; 26]>>) -> Channel<Firmware> {
-    Channel::new(Firmware { answers, asked: 0, page: vec![0; 1024], from: VecDeque::new(), now: 0 }, PAGE, 1024).unwrap()
+    Channel::new(made(answers), PAGE, 1024).unwrap()
 }
 
 impl Mail for Firmware {
     fn get(&mut self, at: u32) -> u32 {
         match at {
             0x00 => self.from.pop_front().unwrap_or(0),
-            0x18 => if self.from.is_empty() { EMPTY } else { 1 },
+            0x18 => if self.from.is_empty() || self.now < self.due { EMPTY } else { 1 },
             0x38 => 0,
             _ => panic!("a register that is none: {at:#x}"),
         }
@@ -40,6 +47,7 @@ impl Mail for Firmware {
         assert_eq!((at, value), (0x20, PAGE | 8));
         assert_eq!(self.page[..26], QUERY, "the question");
         let n = self.asked.min(self.answers.len() - 1);
+        self.due = self.now + self.slow.get(self.asked).unwrap_or(&0);
         self.asked += 1;
         if let Some(answer) = self.answers[n] {
             self.page[..26].copy_from_slice(&answer);
@@ -283,6 +291,23 @@ fn a_rate_that_moves_between_the_bounds_is_the_same() {
     assert_eq!(w.acts(), ["record", "READY"]);
 }
 
+/// The bound for an answer rests on what the board's own firmware takes, so the first look at it says that. The first answer and the
+/// last are among them.
+#[test]
+fn the_longest_answer_is_told() {
+    for (at, us) in [(0, 900), (1, 4_000), (30, 70_000), (59, 900_000)] {
+        let mut slow = vec![20_000; 60];
+        slow[at] = us * 1_000;
+        let mut firmware = Firmware { slow, ..made(vec![Some(good(100_000_000))]) };
+        firmware.now = 77;
+        let mut w = Warden::default();
+        assert!(own(Task::AskOnly, &mut Channel::new(firmware, PAGE, 1024).unwrap(), &mut w));
+        let said = *w.said().last().unwrap();
+        let told: u64 = said.split("the firmware took ").nth(1).unwrap().strip_suffix(" us at the longest").unwrap().parse().unwrap();
+        assert!((us..us + 20).contains(&told), "answer {at}: {said}");
+    }
+}
+
 #[test]
 fn a_warden_that_takes_nothing() {
     for (deaf, acts, good) in [("record", vec!["record", "back"], false), ("READY", vec!["record", "READY", "back"], false), ("SAME", vec!["record", "READY", "SAME"], true)] {
@@ -318,7 +343,7 @@ fn looking_for_a_minute_vouches_for_nothing() {
     assert_eq!(said[4], "this answer fits, and says nothing of a card");
     assert_eq!(said[7], "its measured rate: 00030047 answered 80000008: 0000000c 05f5e2f4", "the rate of that answer, not of the first");
     assert_eq!((said[5], said[9]), ("answer 13 is another one:", "its level: 00030041 answered 80000008: 00000000 00000001"));
-    assert_eq!(said[10], "60 answers in 59 s; the rate was between 99999000 and 100000900 Hz");
+    assert_eq!(said[10], "60 answers in 59 s; the rate was between 99999000 and 100000900 Hz, and the firmware took 0 us at the longest");
     let ready = w.done.iter().position(|d| d == "READY").unwrap();
     assert_eq!(ready, 5, "ready with the first answers said, good or bad");
 
