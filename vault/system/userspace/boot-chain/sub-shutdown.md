@@ -22,7 +22,7 @@ hazards: []
 abis: []
 design: ["docs/POWER-DESIGN.md"]
 created: 2026-12-24
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -69,7 +69,8 @@ A file server that ends during a wait cuts it short. An answer that does not com
 4. Attach the file server's control tree from `/srv/stratum-ctl`, read the daemon's pid
    from `halt`, write `halt` there ([[sub-stratum-boot]]). The answer comes when the
    pool is committed. A thread of its own does that and hands the answer over. Then wait until the
-   process is gone or a zombie, for 20 s at most.
+   process is gone or a zombie, for 20 s at most, and one more pause of 50 ms: the pool's file is closed then, and on a
+   card its server says how the slot did ([[sub-cardfs]]). The power would cut that line off.
 5. `off` or `reboot`, whichever the state says.
 
 What stops it: `/ctl/power` that does not read or refuses the hangup, and a save that fails. Then not

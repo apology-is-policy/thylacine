@@ -6,7 +6,9 @@
 // disks and hands them on, and they live as long as its connection does.
 //
 // Two words stand behind the grant, from whoever knows the board: the rate of the controller's input clock
-// and the voltage of the card's lines (boot::told).
+// and the voltage of the card's lines (boot::told). Both hold only as long as the Warden lives, which stops this program
+// when they do not hold any more. So its stdin is a pipe that the Warden alone can write to and never does: the end of that
+// is the Warden's, and then this program ends (`kept`).
 //
 // From READY on nothing is allocated here, and every page of it is there: this program serves the disk that memory
 // may have to be got from (`memory::have_own`, and the other thread is made with its whole stack).
@@ -18,18 +20,18 @@
 
 use core::fmt;
 
-use cardfs::boot::{last, talk, told, Line, Pen, Reader, Said, Text};
+use cardfs::boot::{behind, last, talk, told, Line, Pen, Reader, Said, Text};
 use cardfs::card::OnCard;
 use cardfs::{Server, MOST};
-use libdriver::driver::{map_mmio, run, Clock, Driver, DriverVa};
+use libdriver::driver::{map_mmio, run, Clock, Driver, DriverVa, EXIT_SERVE};
 use libdriver::resource::BoundResources;
 use libdriver::Error;
 use libthyla_rs::hardware::Mmio;
 use libthyla_rs::io::Write as _;
 use libthyla_rs::service_worker::{Control, ServiceWorker};
 use libthyla_rs::{
-    env, memory, t_close, t_open, t_poll, t_putstr, t_read, t_srv_accept, t_srv_peer, t_walk_create, t_write, time, TPollFd, TSrvPeerInfo, T_OPATH, T_OREAD, T_POLLIN,
-    T_WALK_CREATE_DMSRVBULK, T_WALK_CREATE_DMSRVBYTE, T_WALK_OPEN_FROM_ROOT,
+    env, memory, t_burrow_attach, t_close, t_exit_group, t_open, t_poll, t_putstr, t_read, t_srv_accept, t_srv_peer, t_walk_create, t_write, thread, time, TPollFd,
+    TSrvPeerInfo, T_OPATH, T_OREAD, T_POLLIN, T_WALK_CREATE_DMSRVBULK, T_WALK_CREATE_DMSRVBYTE, T_WALK_OPEN_FROM_ROOT,
 };
 use sdhci::Regs;
 
@@ -45,6 +47,33 @@ fn say(what: fmt::Arguments) {
 
 /// More than the server ever has on its stack.
 const DEEP: usize = 64 * 1024;
+
+/// The stack of the thread below, which makes two system calls.
+const SHALLOW: u64 = 16 * 1024;
+
+/// The thread that waits for the Warden's end, whatever that was, and does nothing else. No sentence, for the console can make
+/// who writes to it wait, and until this program is gone it may write to a slot that nobody vouches for.
+extern "C" fn kept(_: u64) -> ! {
+    // SAFETY: a byte of its own, and then the end of every thread here.
+    unsafe {
+        t_read(0, [0u8].as_mut_ptr(), 1);
+        t_exit_group(EXIT_SERVE)
+    }
+}
+
+/// Whether somebody keeps this program, and its end will be this one's. Asked before a register is touched.
+fn keep() -> bool {
+    let mut input = TPollFd { fd: 0, events: T_POLLIN, revents: 0 };
+    // SAFETY: a record of its own, and a stack that is the new thread's alone and stays.
+    unsafe {
+        // Anything to hear now is an end, or no such pipe.
+        t_poll(&mut input, 1, 0) == 0 && {
+            // Every page of it is there from here on, as such a mapping's always are.
+            let stack = t_burrow_attach(SHALLOW);
+            stack > 0 && thread::spawn_raw(kept as *const () as u64, stack as u64 + SHALLOW, 0, 0).is_ok()
+        }
+    }
+}
 
 /// The thread that serves nobody: it says what the server leaves, and may wait for the console as long as that takes.
 fn speak(said: &Reader<'static>, control: &Control) -> Result<(), libthyla_rs::err::Error> {
@@ -124,6 +153,10 @@ impl Driver for CardServer {
         if len < 0x100 {
             return Err(Error::NoSuchResource);
         }
+        if !keep() {
+            say(format_args!("nobody keeps this program: its input is no open pipe, or there is no thread to wait for its end"));
+            return Err(Error::BadField);
+        }
         let clock = Clock::start()?;
         let mmio = map_mmio(res, 0, &mut DriverVa::new())?;
         let window = Window { clock, mmio, at: (base & 0xfff) as usize };
@@ -161,11 +194,9 @@ impl Driver for CardServer {
         }
         let served = first(listener, &mut pen, &speaker).map(|mut client| {
             let end = talk(&mut server, &mut client, asked, answer, |disks| {
-                disks.tell(|what| {
-                    if pen.leave(what) {
-                        let _ = speaker.wake();
-                    }
-                })
+                if behind(disks, &mut pen) {
+                    let _ = speaker.wake();
+                }
             });
             // Whoever waits for an answer is not to wait for the console.
             // SAFETY: a handle of this program, and nothing uses it any more.
