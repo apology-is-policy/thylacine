@@ -9842,8 +9842,8 @@ void test_dev9p_walk_create_refuses_dmsrv_bits(void) {
 // server_end), by a Proc of `principal`. absent: the existence probe finds no
 // such name. dev: the parent's Dev (NULL keeps dev9p). Returns the create's
 // answer; *seen = the Tlcreates it sent.
-static s64 m7_create(u32 client_end, u32 server_end, u32 principal, bool absent,
-                     struct Dev *dev, u32 *seen) {
+static s64 m7_create_caps(u32 client_end, u32 server_end, u32 principal, caps_t caps,
+                          bool absent, struct Dev *dev, u32 *seen) {
     *seen = 0xBADu;
     struct Spoor *root = make_open_client_and_root();
     if (!root) return 0x7BAD;
@@ -9851,6 +9851,7 @@ static s64 m7_create(u32 client_end, u32 server_end, u32 principal, bool absent,
     struct Proc *p = oc9_proc(root, &base);
     if (!p) { teardown(root); return 0x7BAE; }
     p->principal_id = principal;
+    p->caps         = caps;
     p9_client_set_ends(fx_client(), client_end, server_end);
     struct Handle h;
     if (dev && handle_get(p, base, &h) == 0) {
@@ -9866,6 +9867,44 @@ static s64 m7_create(u32 client_end, u32 server_end, u32 principal, bool absent,
     proc_free(p);
     teardown(root);
     return r;
+}
+
+static s64 m7_create(u32 client_end, u32 server_end, u32 principal, bool absent,
+                     struct Dev *dev, u32 *seen) {
+    return m7_create_caps(client_end, server_end, principal, CAP_DAC_OVERRIDE, absent, dev,
+                          seen);
+}
+
+// M158: the host owner creates where BOTH ends are the system's, and nowhere
+// else by that authority. Each refusal is one variable away from the admitted
+// create, and the DAC override alone, which passes the mode, does not do.
+void test_dev9p_create_admits_host_owner_on_system(void) {
+    const u32 sys = PRINCIPAL_SYSTEM;
+    u32 seen = 0;
+    TEST_ASSERT(m7_create_caps(sys, sys, M7_CREATOR, CAP_HOSTOWNER, true, NULL, &seen) >= 0,
+                "the host owner creates where both ends are the system");
+    TEST_EXPECT_EQ((u64)seen, 1ull, "its create reached the wire");
+    static const struct { u32 client, server; caps_t caps; const char *what; } no[] = {
+        { PRINCIPAL_SYSTEM, PRINCIPAL_SYSTEM, CAP_DAC_OVERRIDE, "the DAC override alone" },
+        { PRINCIPAL_SYSTEM, PRINCIPAL_SYSTEM, CAP_ALL & ~(caps_t)CAP_HOSTOWNER,
+          "every other fork-grantable right" },
+        { PRINCIPAL_SYSTEM, M7_OTHER_A, CAP_HOSTOWNER, "a home: only the client end is the system" },
+        { M7_OTHER_A, PRINCIPAL_SYSTEM, CAP_HOSTOWNER, "only the server end is the system" },
+        { PRINCIPAL_SYSTEM, PRINCIPAL_INVALID, CAP_HOSTOWNER, "a transport somebody brought" },
+        { PRINCIPAL_INVALID, PRINCIPAL_INVALID, CAP_HOSTOWNER, "a session never stamped" },
+        { M7_OTHER_A, M7_OTHER_A, CAP_HOSTOWNER, "both ends one other person" },
+    };
+    for (u32 i = 0; i < sizeof no / sizeof no[0]; i++) {
+        TEST_EXPECT_EQ((u64)m7_create_caps(no[i].client, no[i].server, M7_CREATOR, no[i].caps,
+                                           true, NULL, &seen),
+                       (u64)(s64)-T_E_ACCES, no[i].what);
+        TEST_EXPECT_EQ((u64)seen, 0ull, "the refused create sent no Tlcreate");
+    }
+    TEST_EXPECT_EQ((u64)m7_create_caps(sys, sys, M7_CREATOR, CAP_HOSTOWNER, false, NULL, &seen),
+                   (u64)(s64)-T_E_EXIST, "a name that is there answers EEXIST");
+    TEST_EXPECT_EQ((u64)m7_create_caps(sys, sys, PRINCIPAL_INVALID, CAP_HOSTOWNER, true, NULL,
+                                       &seen),
+                   (u64)(s64)-T_E_ACCES, "nobody is not the host owner");
 }
 
 void test_dev9p_create_admits_session_ends(void) {
@@ -10124,16 +10163,16 @@ void test_dev9p_client_init_clears_ends(void) {
     TEST_ASSERT(root != NULL, "client+root");
     p9_client_set_ends(fx_client(), M7_CREATOR, M7_OTHER_A);
     p9_client_set_server(fx_client(), 0x57A1u);
-    bool stamped = dev9p_create_admits(root, M7_CREATOR) &&
-                   dev9p_create_admits(root, M7_OTHER_A) &&
-                   !dev9p_create_admits(root, M7_OTHER_B);
+    bool stamped = dev9p_create_admits(root, M7_CREATOR, 0) &&
+                   dev9p_create_admits(root, M7_OTHER_A, 0) &&
+                   !dev9p_create_admits(root, M7_OTHER_B, 0);
     teardown(root);
     root = make_open_client_and_root();
     TEST_ASSERT(root != NULL, "the same client, re-initialized");
     u32 ce = fx_client()->client_end, se = fx_client()->server_end;
     u64 server = fx_client()->server_stripes;
-    bool readmits = dev9p_create_admits(root, M7_CREATOR) ||
-                    dev9p_create_admits(root, M7_OTHER_A);
+    bool readmits = dev9p_create_admits(root, M7_CREATOR, 0) ||
+                    dev9p_create_admits(root, M7_OTHER_A, 0);
     teardown(root);
     TEST_ASSERT(stamped, "control: a stamped session admits its two ends and no other");
     TEST_EXPECT_EQ((u64)ce, (u64)PRINCIPAL_INVALID, "re-init clears the client end");
@@ -10144,13 +10183,13 @@ void test_dev9p_client_init_clears_ends(void) {
     struct Spoor *bare = spoor_alloc(&dev9p);   // a dev9p Spoor with no priv
     struct Spoor *other = spoor_alloc(&devnone);
     TEST_ASSERT(bare != NULL && other != NULL, "two bare Spoors");
-    bool bare_admits  = dev9p_create_admits(bare, M7_CREATOR);
-    bool other_admits = dev9p_create_admits(other, M7_CREATOR);
+    bool bare_admits  = dev9p_create_admits(bare, M7_CREATOR, CAP_HOSTOWNER);
+    bool other_admits = dev9p_create_admits(other, M7_CREATOR, 0);
     spoor_unref(bare);
     spoor_unref(other);
     TEST_ASSERT(!bare_admits, "a dev9p Spoor without a priv refuses");
     TEST_ASSERT(other_admits, "another Dev's Spoor is not a 9P session");
-    TEST_ASSERT(!dev9p_create_admits(NULL, M7_CREATOR), "no Spoor refuses");
+    TEST_ASSERT(!dev9p_create_admits(NULL, M7_CREATOR, CAP_HOSTOWNER), "no Spoor refuses");
 }
 
 // LR-1 (HAUL-DESIGN 4.8): the remote declaration on the mount list. A member

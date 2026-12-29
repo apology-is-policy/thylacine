@@ -5149,13 +5149,15 @@ static s64 spoor_create_install(struct Proc *p, struct Spoor *src,
     //
     // M7 (IDENTITY-DESIGN 9.7): the server stamps a create with its session's
     // credential, never the caller's, so a create through a 9P session is
-    // admitted only to a principal at one of the session's two ends. The
-    // refusal joins the W|X one -- an existing name keeps its EEXIST answer --
-    // and is decided even where the Dev does not enforce rwx, and whatever the
-    // caller's DAC override: perm_check answers for the mode bits, not for whom
-    // the server will name as the creator.
+    // admitted only to a principal at one of the session's two ends, or to the
+    // host owner where both ends are the system's. The refusal joins the W|X
+    // one -- an existing name keeps its EEXIST answer -- and is decided even
+    // where the Dev does not enforce rwx, and whatever the caller's DAC
+    // override: perm_check answers for the mode bits, not for whom the server
+    // will name as the creator.
     bool admitted = dev9p_create_admits(src, __atomic_load_n(&p->principal_id,
-                                                             __ATOMIC_ACQUIRE));
+                                                             __ATOMIC_ACQUIRE),
+                                        __atomic_load_n(&p->caps, __ATOMIC_ACQUIRE));
     // The parent's stat also bounds the new mode below (M8), wherever the Dev
     // enforces rwx, and names the new object's group (F-5) on every Dev.
     struct t_stat parent_st;
