@@ -644,7 +644,7 @@ fn a_focus_that_the_layout_moves_itself_and_gives_back_is_told() {
     let (mut c, r) = owners();
     c.ordered_install(3).unwrap();
     c.ordered_pop(3).unwrap();
-    focus(&mut c, Some(1));
+    used(&mut c, 1);
     c.interaction_request(3, r).unwrap();
     c.refocus(3);
     let epoch = c.layout.epoch;
@@ -652,6 +652,7 @@ fn a_focus_that_the_layout_moves_itself_and_gives_back_is_told() {
     c.interaction_sweep();
     assert_eq!(heard(&mut c), Some(Body::FocusLost { leaf: 0, binding: r.binding, epoch }));
     assert_eq!(heard(&mut c), Some(Body::FocusGained { leaf: 11, binding: r.binding }));
+    assert_eq!(check(&mut c, r), false, "the press was before the focus went");
     c.interaction_touched(1);
     assert_eq!(check(&mut c, r), true, "it has the focus again");
 }

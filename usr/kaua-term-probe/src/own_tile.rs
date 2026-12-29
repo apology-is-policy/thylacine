@@ -89,6 +89,35 @@ fn middle(ring: &EventRing, at: u32) -> Result<(u32, u32)> {
 fn pressed(surface: &mut Surface) -> Result<()> {
     handed(surface, TEV_KEY, "PRESS")
 }
+/// Somebody presses Super and nothing with it.
+fn modifier(surface: &mut Surface) -> Result<()> {
+    handed(surface, TEV_KEY, "MODIFIER")
+}
+/// A key is held in the terminal, and the focus comes to this program's tile meanwhile:
+/// what the keyboard says of that key from then on is no press here.
+fn held(ring: &EventRing, own: &mut Client, terminal: u32, at: u32) -> Result<()> {
+    focus(ring, terminal)?;
+    t_putstr("clipboard-probe: own HELD\n");
+    sleep(Duration::from_millis(1500)).map_err(|_| "a pause")?;
+    focus(ring, at)?;
+    sleep(Duration::from_millis(500)).map_err(|_| "a pause")?;
+    refused(own, "a key that was held since before counted")?;
+    // The key was held indeed: the terminal has it, over three seconds' worth.
+    focus(ring, terminal)?;
+    t_putstr("clipboard-probe: own ENTER\n");
+    let (mut line, mut n) = ([0u8; 256], 0);
+    while n == 0 || line[n - 1] != b'\n' {
+        let got = unsafe { t_read(0, line[n..].as_mut_ptr(), line.len() - n) };
+        if got <= 0 {
+            return Err("the held key's line");
+        }
+        n += got as usize;
+    }
+    if n < 90 || line[..n - 1].iter().any(|&b| b != b'a') {
+        return Err("the key was not held");
+    }
+    Ok(())
+}
 fn clicked(ring: &EventRing, surface: &mut Surface, at: u32) -> Result<()> {
     let (x, y) = middle(ring, at)?;
     handed(surface, TEV_PTR_BTN, &::alloc::format!("CLICK {x} {y}"))
@@ -142,32 +171,40 @@ fn again() -> Result<Client> {
         sleep(Duration::from_millis(50)).map_err(|_| "a pause")?;
     }
 }
-/// Secure attention with a registration of this kind alive. The keyboard is the
-/// terminal's meanwhile, for the key that says it is over.
+/// Secure attention with a registration of this kind alive. The focus stays in the tile all
+/// the while, so it is the trusted screen alone that ends what the press before it gave.
 fn hold() -> Result<()> {
     let ring = EventRing::connect().map_err(|_| "compositor")?;
-    let terminal = focused(&ring)?;
     let (mut surface, at) = tile(&ring)?;
     focus(&ring, at)?;
     let mut own = again()?;
     pressed(&mut surface)?;
     own.replace(TEXT)?;
-    focus(&ring, terminal)?;
     t_putstr("clipboard-probe: own SAK READY\n");
-    let mut key = [0u8; 1];
-    if unsafe { t_read(0, key.as_mut_ptr(), 1) } <= 0 {
-        return Err("hold input");
-    }
-    if own.text().is_ok_and(|r| r.is_ok()) || own.call(Request::Hello).is_ok() {
-        return Err("SAK retained the connection of a program with a tile");
+    // Its connection ends with the trusted screen, and nothing else ends it.
+    let deadline = monotonic_ns() + 12 * PATIENCE_NS;
+    while own.call(Request::Hello).is_ok() {
+        if monotonic_ns() >= deadline {
+            return Err("SAK retained the connection of a program with a tile");
+        }
+        sleep(Duration::from_millis(50)).map_err(|_| "a pause")?;
     }
     drop(own);
-    focus(&ring, at)?;
-    let mut own = again()?;
+    let mut own = loop {
+        match again() {
+            Err(_) if monotonic_ns() < deadline => {}
+            r => break r?,
+        }
+    };
+    if focused(&ring)? != at {
+        return Err("(premise) the focus stayed in its tile");
+    }
     refused(
         &mut own,
         "a key from before the trusted screen counted after it",
     )?;
+    // Whoever drives this reads the end of the trusted screen first.
+    sleep(Duration::from_millis(1500)).map_err(|_| "a pause")?;
     pressed(&mut surface)?;
     reads(&mut own, "after SAK, registered again")
 }
@@ -255,7 +292,10 @@ fn modes() -> Result<()> {
     focus(&ring, at_first)?;
     says(&mut own, 3, Mode::Normal, false)?;
     own.call(Request::Unbind { scope: own.scope })?;
-    sleep(Duration::from_millis(900)).map_err(|_| "a pause")
+    sleep(Duration::from_millis(900)).map_err(|_| "a pause")?;
+    // Its end would take the mode from the bar too: by here it has gone.
+    t_putstr("clipboard-probe: own-modes GIVEN UP\n");
+    Ok(())
 }
 
 pub fn test(mode: &str) -> Result<()> {
@@ -278,6 +318,10 @@ pub fn test(mode: &str) -> Result<()> {
     let (mut own, errno) = asked()?;
     expect(errno, 0, "refused with a tile")?;
     refused(&mut own, "read before anybody pressed a key in its tile")?;
+    modifier(&mut first)?;
+    refused(&mut own, "the first half of a chord counted as a key")?;
+    held(&ring, &mut own, terminal, at_first)?;
+    focus(&ring, at_first)?;
     pressed(&mut first)?;
     own.replace(TEXT)?;
     reads(&mut own, "what it copied")?;

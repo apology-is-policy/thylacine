@@ -1242,6 +1242,9 @@ a successful graphical grant.
 
 A press of a key that is down already is handed on as a repeat, the value 2
 (`keymap::key_value`, which `Seat::deliver` asks with what `held` says, for a keyboard).
+`keymap::is_modifier` names the eight keys that `Mods::update` folds in, and a test holds
+the two to each other for every code. The compositor asks it where it hands a key out: a
+modifier by itself is no sign that somebody uses the program (S29-785).
 QEMU's keyboard has no word for a repeat: each one of the host's came as a press. The
 kernel takes the text of a press alone, so an Enter that is held gives the trusted screen
 one Enter, and does not close the panel that comes after it (`ls-graphical-sak`, and the

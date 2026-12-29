@@ -386,13 +386,19 @@ window gets it. What counts:
 
 - a press of a key that reaches the program, or of a pointer button in one of its
   tiles. The click that gives a tile the focus counts;
-- not a release, a repeat of a key that is held, the wheel or motion, and not a
-  chord of the compositor's or a press on a tile's header, for the program never
+- not a release, a repeat of a key that is held, the wheel or motion;
+- not Shift, Control, Alt or Super by itself. Each chord of the compositor's begins
+  with one, and that press reaches the program that has the focus: who leaves a
+  window that took the focus from them would otherwise hand it the clipboard;
+- not the rest of such a chord, nor a press on a tile's header, for the program never
   gets those;
 - from one tile of the program to another the press stays good. When the focus goes
   to anything else it is over, and so it is with a trusted screen;
 - it is the program's and not the registration's: a program may first connect
   because of the key it was just given.
+
+What it does not tell: whom a key was meant for. One that is typed just as a window
+takes the focus goes to that window, and counts there.
 
 Tapestry keeps this, in the loop that hands out the keys, and refuses the focus
 check without it. The client sees the refusal of a program that has not the focus.

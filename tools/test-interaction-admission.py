@@ -42,14 +42,65 @@ server = (ROOT/'usr/tapestryd/src/server.rs').read_text()
 after = server[server.index('    fn reconcile(&mut self) {\n'):].split('\n')[1]
 assert after.strip() == 'self.interaction_sweep();', 'the focus is not followed where the layout changes'
 body = server[server.index('    fn reconcile(&mut self) {\n'):]; body = body[:body.index('\n    }\n')]
-# A press counts where it is handed to a surface, and nothing else does.
-for head, press in (('    fn push_key(', 'if value == 1 {'), ('    fn push_btn(', 'if pressed {')):
-    given = server[server.index(head):]; given = given[:given.index('\n    }\n')]
-    assert press+'\n            self.interaction_touched(n);' in given, head+': the press is not counted'
-assert server.count('self.interaction_touched(') == 2, 'something else counts as a press'
+# A press counts where it is handed to a surface, and nothing else does: the two functions that
+# hand one over, as they are, with the keymap's own list of modifiers.
+def method_of(text, head):
+    body = text[text.index(head):]
+    return body[:body.index('\n    }\n')+7]
+given = method_of(server, '    fn push_key(')+method_of(server, '    fn push_btn(')
+assert server.count('self.interaction_touched(') == 2 and given.count('self.interaction_touched(') == 2, 'something else counts as a press'
+assert server.count('self.push_key(') == server.count('self.push_key(n, code, value, rune, mods);') == 2, 'a key is handed on as another event'
+PRESS = '''#![allow(dead_code)]
+mod tapestryd { #[path = "KEYMAP"] pub mod keymap; }
+const TEV_KEY: u16 = 1;
+const TEV_PTR_BTN: u16 = 2;
+struct Tevent { kind: u16, code: u16, value: u32, rune: u32, mods: u16, flags: u16, tick: u64 }
+#[derive(Default)]
+struct Comp { tick: u64, touched: Vec<usize>, given: usize }
+impl Comp {
+    fn interaction_touched(&mut self, n: usize) { self.touched.push(n); }
+    fn push_event(&mut self, _: usize, e: Tevent) -> bool { let _ = (e.kind, e.code, e.value, e.rune, e.mods, e.flags, e.tick); self.given += 1; true }
+    fn retire(&mut self, _: usize) {}
+GIVEN}
+#[test]
+fn a_press_of_a_key_or_a_button_counts_and_nothing_else() {
+    // Shift, Control, Alt and Super, left and right, by their numbers.
+    let held = [42, 54, 29, 97, 56, 100, 125, 126];
+    for code in 0..768u16 {
+        for value in 0..3 {
+            let mut c = Comp::default();
+            c.push_key(7, code, value, 0, 0);
+            let want: &[usize] = if value == 1 && !held.contains(&code) { &[7] } else { &[] };
+            assert_eq!((c.touched.as_slice(), c.given), (want, 1), "key {code}, value {value}");
+        }
+    }
+    for pressed in [false, true] {
+        let mut c = Comp::default();
+        c.push_btn(7, 0x110, pressed, 0);
+        assert_eq!((c.touched.len(), c.given), (pressed as usize, 1), "a button, {pressed}");
+    }
+}
+'''.replace('KEYMAP', str(ROOT/'usr/lictor/src/keymap.rs'))
+counts = 'a_press_of_a_key_or_a_button_counts_and_nothing_else'
+run('press', PRESS.replace('GIVEN', given))
+for name, old, new in (
+ ('press-chord', ' && !tapestryd::keymap::is_modifier(code)', ''),
+ ('press-repeat', 'if value == 1 &&', 'if value != 0 &&'),
+ ('press-release', 'if pressed {', 'if true {'),
+):
+    assert given.count(old) == 1, (name, given.count(old))
+    run(name, PRESS.replace('GIVEN', given.replace(old, new)), counts, True)
 main = (ROOT/'usr/tapestryd/src/main.rs').read_text()
 seat = main[main.index('    fn seat_read('):]; seat = seat[:seat.index('\n    }\n')]
 assert seat.count('self.comp.interaction_on_seat(seat.0);') == 2, 'a key can come before its seat is known'
+# Either of these covers for the other in most orders, so nobody would miss one.
+assert 'Reading::Resumed => {\n                self.comp.interaction_suspend();' in seat, 'a seat that is back keeps what was before'
+assert 'if epoch.away() {\n                self.comp.interaction_suspend();' in main, 'a trusted screen begins and nothing ends'
+# A virtual keyboard says "down" again for a key that is held; a repeat is none of a press.
+drain = (ROOT/'usr/lictor/src/backend/seat.rs').read_text()
+assert 'if input.keyboard { event.value = keymap::key_value(event.value, *held); }\n            *held = event.value != 0;' in drain, 'a held key is pressed again and again'
+places = (ROOT/'usr/halcyond/src/paneplace.rs').read_text()
+assert 'a.may_register(place);\n        }\n        let result = self.protocol.dispatch_with(' in places, 'a registration is taken without a place for it'
 assert 'self.refocus(' in body and 'self.layout.focus(' not in body, 'reconcile moves the focus and tells nobody'
 a = server.index('    pub fn next_conn_id(')
 b = server.index('\n    }',a)+6
@@ -94,6 +145,7 @@ for name,old,new,selected in [
  ('terminal-focus','if core::mem::replace(&mut b.focused, has) && !has {','if false {','ordered_producer_replays_decision_without_repeating_kernel_authority'),
  ('terminal-unfocused','focused: self.layout.focused_surface() == Some(surface),','focused: false,','a_terminal_that_is_bound_with_the_focus_is_told_of_its_first_loss'),
  ('silent-refocus','self.layout.focus(slot);\n        self.interaction_focus();','self.layout.focus(slot);','a_focus_that_the_layout_moves_itself_and_gives_back_is_told'),
+ ('press-outlives-a-moved-focus','self.layout.focus(slot);\n        self.interaction_focus();','self.layout.focus(slot);\n        let t = self.touched; self.interaction_focus(); self.touched = t;','a_focus_that_the_layout_moves_itself_and_gives_back_is_told'),
  ('owner-gain-untold','} else if gained {','} else if false {','the_session_hears_which_tile_of_a_program_has_the_focus'),
  ('owner-gain-each-time','core::mem::replace(&mut o.told, leaf) != leaf && has','has','the_session_hears_which_tile_of_a_program_has_the_focus'),
  ('owner-gain-at-the-next-change','        comp.interaction_focus();\n        Ok(())','        Ok(())','the_session_hears_which_tile_of_a_program_has_the_focus'),

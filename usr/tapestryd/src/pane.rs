@@ -4993,6 +4993,8 @@ mod tests {
         assert_eq!(l.focused, s1[1]);
         // The dump carries the weights after the rects, nothing else moved.
         let t = l.render_text();
+        let starred = t.lines().find_map(|row| row.split_whitespace().next()?.strip_suffix('*')?.parse().ok());
+        assert!(starred.is_some() && l.focused_id() == starred, "{t}");
         assert!(t.contains(" w=515\n") && t.contains(" w=485\n") && t.contains(" w=49\n") && t.contains(" w=51\n"), "{t}");
         assert!(t.contains("[4,102,733,704]\n"), "{t}");
         assert!(t.contains("[0,0,0,0] hidden\n"), "{t}");

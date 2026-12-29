@@ -96,6 +96,13 @@ impl Mods {
     }
 }
 
+/// A key that is held for another's sake: what `Mods::update` folds in. Super's press is the first half of every
+/// chord, and reaches the program that has the focus.
+pub fn is_modifier(code: u16) -> bool {
+    matches!(code, KEY_LEFTSHIFT | KEY_RIGHTSHIFT | KEY_LEFTCTRL | KEY_RIGHTCTRL | KEY_LEFTALT | KEY_RIGHTALT
+        | KEY_LEFTMETA | KEY_RIGHTMETA)
+}
+
 /// What a key's event is (0 up, 1 down, 2 repeat), given whether the key was down before it. A press of a key
 /// that is down is a repeat: a virtual keyboard may have no word for one and say "down" again, as QEMU's does,
 /// and a chord or an answer at the trusted screen is for a press.
@@ -271,6 +278,15 @@ mod tests {
         }
         assert_eq!(turned, 26);
         assert!(!Mods::default().update(KEY_CAPSLOCK, true), "it is not held as a modifier is");
+    }
+
+    #[test]
+    fn a_modifier_is_what_changes_the_mask() {
+        for code in 0..=u16::MAX {
+            let mut m = Mods::default();
+            assert_eq!(is_modifier(code), m.update(code, true), "key {code}");
+            assert_eq!(is_modifier(code), m.mask() != 0, "key {code}");
+        }
     }
 
     #[test]

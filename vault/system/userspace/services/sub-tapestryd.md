@@ -266,8 +266,9 @@ session's own connection, stands in the layout; a later one of the same process
 replaces it, and no controller generation is taken twice. An owner's Check wants
 the stored scope, one of the program's surfaces focused, and a real press since the
 program got the focus. `Comp.touched` holds the stripes of the program that has both:
-`push_key` and `push_btn` set it for a press (no release, repeat, wheel or chord) in a
-surface of the program with the focus, `interaction_focus` clears it when another
+`push_key` and `push_btn` set it for a press in a surface of the program with the focus: no
+release, repeat or wheel, and no modifier by itself (`keymap::is_modifier`), since Super
+goes past the chord layer to whoever has the focus (S29-785); `interaction_focus` clears it when another
 program's surface has the focus or none, and a trusted screen clears it. It is one
 field and the program's, not the registration's, since a program may first connect for
 the key it was just given. The loop names the seat (`interaction_on_seat`) before it

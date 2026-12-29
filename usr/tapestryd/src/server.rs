@@ -10756,8 +10756,9 @@ impl Comp {
     }
 
     fn push_key(&mut self, n: usize, code: u16, value: u32, rune: u32, mods: u16) {
-        // A press, not a release or a repeat.
-        if value == 1 {
+        // A press: no release, no repeat, and no modifier by itself, with which every
+        // chord of the compositor's begins.
+        if value == 1 && !tapestryd::keymap::is_modifier(code) {
             self.interaction_touched(n);
         }
         let ev = Tevent {

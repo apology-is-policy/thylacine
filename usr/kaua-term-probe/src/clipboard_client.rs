@@ -329,6 +329,8 @@ fn modes(c: &mut Client) -> Result<()> {
     time::sleep(pause).map_err(|_| "pause")?;
     c.call(Request::Unbind { scope: c.scope })?;
     time::sleep(pause).map_err(|_| "pause")?;
+    // Its end would take the mode from the bar too: by here it has gone.
+    t_putstr("clipboard-probe: modes GIVEN UP\n");
     Ok(())
 }
 
