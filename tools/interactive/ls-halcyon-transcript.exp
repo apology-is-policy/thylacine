@@ -17,7 +17,7 @@
 #     and nothing runs until Enter.
 #   - A drag copies the rows it went over, character for character, one line feed between.
 #   - A drag into the tile beside goes on in its own tile, which keeps the focus,
-#     and over the divider between them it keeps the text's pointer.
+#     and over the divider between them it keeps the tile's pointer.
 #   - A drag held at the tile's upper edge selects more rows than the tile shows.
 #   - Output that arrives meanwhile moves nothing: the copy is what was selected. While
 #     the command runs Space p says that there is no prompt.

@@ -15,8 +15,8 @@
 #     the characters gone over in VIS, and neither while the shell has the keys.
 #   - Nora's tile shows the pasted text, and after one undo is what it was before, pixel
 #     for pixel.
-#   - The cursor's plane has the text pointer, in the picture and not in the framebuffer,
-#     at the place the guest itself gives for it.
+#   - The cursor's plane has the pointer, in the picture and not in the framebuffer, at the
+#     place the guest itself gives for it. It is the arrow: a tile asks for no other shape.
 # No colour is written down here: each is read off the chip, so another theme changes nothing.
 #
 # The pictures stay in build/halcyon-seen (SEEN_SCREENSHOT_DIR), for eyes.
@@ -73,7 +73,7 @@ proc bar {mode} {
 # The guest's own word for where its cursor is and what it looks like. The shell asks.
 proc cursor_is {x y} {
     type "tapestry-battery --pointer-state\n"
-    want "pointer-probe: cursor text 100 $x $y ready" "the text pointer is at $x,$y"
+    want "pointer-probe: cursor arrow 100 $x $y ready" "the guest has its pointer at $x,$y"
     settle 1
 }
 proc tool {name args} {
@@ -201,7 +201,7 @@ type ":q!\n"
 want {nora: EXIT path=quit code=0} "Nora leaves"
 bar APP
 cursor_is $X $BELOW
-lc_pass "the guest gives the places its text pointer has in the pictures"
+lc_pass "the guest gives the places its pointer has in the pictures"
 
 # What the pictures say.
 set all [list $app $nor $vis $cmd $ins]
