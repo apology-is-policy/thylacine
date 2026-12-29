@@ -809,6 +809,103 @@ On this revision the Linux Pi passed 8 query and 9 read packaging tests,
 18 reader tests, 15 owner and firmware tests, 43 Warden tests and 66
 controller and cardfs tests. This included both host cases named above.
 
+### Review 57B, Linux builds on 29 December
+
+At `5a1bd7507` Astra checked Leda's `1d089de21` and the Warden and
+packer changes together on ARM64 Linux. Rust 1.98.1 (`48a229cea`)
+and Cargo 1.98.1 (`797e8a9bc`) targeted `aarch64-unknown-none`.
+The query and CM4 read each matched a second, fresh build. The QEMU
+archives below were linked once each. All three readers used the same
+41-byte descriptor as the previous Linux run.
+
+| RAM archive | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Firmware query | 531460 | `6024c9f6816528859a5d7d74a2c51b2e6e39c600f2328a022b16cca9a946f42e` |
+| `--cm4` read | 963104 | `c8f899d9695062589af52d3ae5e08e21d47b5f09cfeae37fec2ac6c32685819d` |
+| `--qemu` | 796520 | `dff932ce3e145e14e8659086ba06d9180687548ecd23360b94fa67525518724a` |
+| `--qemu-owner` | 964616 | `7b93d72cd82d4e726b91955fe8a2bc0bfb5f72897b01f658598c0ac814454b54` |
+
+Deleting the ISB in a scratch build gave a linked board-owner that
+the query packer refused at file offset `0x5e30`. No archive appeared.
+The original files matched their hashes after restoration. The six
+driver copies in the old Linux archives above also failed the new
+adjacency check. The old barrier was in the caller, farther from the
+shared counter read. This checks instruction placement only.
+
+A separate pass through the executable load segments of the new files
+found two counter reads in each driver copy, all twelve immediately
+preceded by ISB. The ordinary Warden, owner and cardfs also linked
+without the private Cargo feature.
+
+The host passed 11 query and 10 read packaging tests, 45 Warden
+tests and 14 clock and controller-record tests. Each of 64 Warden and
+19 guard faults compiled and failed its named test. In particular,
+truncating the SoC ranges after two rows hid the invalid third row.
+In that test the query still refused to launch. The missing bytes
+in its refusal were the regression.
+
+Self-review checked the 256-byte slot window and physical base, the
+bounded hex output from the original property values, distinct archive
+roles and rejection before publication. No grant or disk mode changed.
+
+### Review 57B in the emulated Pi 4
+
+Leda verified the inputs and started the query and both QEMU archives
+in QEMU 10.0.11 (`raspi4b`, kernel from `3e7e6812f`, SHA-256 prefix
+`e3415000150f1047`). The kernel sources were unchanged at `5a1bd7507`.
+Astra checked the two run summaries against Leda's report (Yap 1352).
+The physical read archive was only built and compared offline.
+
+The query used the exact 531460-byte archive above with no card.
+It completed 60 observations. The longest wait reported was 61 µs.
+The firmware answered the clock state tag but gave no values for the
+measured rate or selector. The zero rate in the summary represents a
+missing measurement. The owner declined to vouch for a card. The kernel
+retained one 4 KiB DMA page on owner exit. Warden exited zero
+and PID 1 reported no disk, login or retry. This tests the query path
+through the physical owner's code. It gives no evidence about the
+response times or measured clock on the uConsole.
+
+The nine card starts used the 4096 MiB fixture with salt
+`0123456789abcdef`. Only the two positive controls returned RIGHT,
+with four data lines and no recovery. The guest never produced
+`NOT CLEAN`. Host tests exercise that report.
+
+| Read scenario | Starts | Observed result |
+| --- | ---: | --- |
+| `--qemu` | 1 | RIGHT, 50 MHz ceiling. |
+| `--qemu-owner`, `good` | 1 | RIGHT, 2,242,876 bytes compared, 35 MHz ceiling. |
+| `high-after=3` | 2 | VOID, EIO at byte 2033152 of partition 2. |
+| `slow-after=3` | 2 | Same EIO. VOID at 3.1 s preceded the owner's explanation at 3.6 s. |
+| `silent-after=3` | 1 | VOID, EIO at byte 1312256 of partition 3. |
+| `stuck-after=3` | 1 | All bytes right, clean server report, confirmation lost. Warden exited 1 and the result was VOID. |
+| `qemu-card` Warden substituted | 1 | Opening partition 3 for writing succeeded. VOID before reading data. |
+
+The substitution is a negative control for the emulator only. Replacing
+just `bin/warden` in the QEMU read archive reproduced the 843944-byte
+test image, SHA-256
+`8990cb0857811cab1ab0b080cab4121359062be88c2cc20309b308678ddd1ac8`.
+
+The first `slow-after=3` harness failed. It waited for the explanation,
+then searched forward for VOID which had already arrived. It timed out
+after 90 s. Replaying that order reproduced the failure. Leda changed
+the order in the harness, reran that case and `high-after=3` with the
+same images and saw both pass. The final harness checks byte offsets
+in the complete transcript. The first explanation must follow the
+failed read, regardless of where VOID falls or how the socket splits
+the lines. Both delayed transcripts passed that check. The immediate
+high-selector control had the opposite order.
+
+The original sparse-file check treated any failed search for the next
+extent as end of data. The corrected check accepts only ENXIO for that
+case and rejects an incomplete extent read. Scratch tests caught an
+I/O error and a short read. Leda reproduced the before and after digest
+prefix `ea5676638d9303af` with the stricter check on the same fixture
+and detected both a changed bit in the last extent and zeros written
+into a hole. The nine runs reported matching digests under the earlier
+check. Neither check can exclude an intervening write followed by
+restoration. No physical card was exercised.
+
 ## Verification and remaining work
 
 * Review 57A on 29 December used Leda's `7b882e335` with the Warden

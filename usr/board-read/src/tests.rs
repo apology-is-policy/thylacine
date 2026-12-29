@@ -205,7 +205,9 @@ fn a_right_card_is_read_and_said_to_be_right_at_the_very_end() {
     assert_eq!(w.said.len(), 7);
     let bytes: u64 = w.reads.iter().map(|&(p, at, n)| (n as u64).min((CARD.sectors[p] * 512).saturating_sub(at))).sum();
     assert_eq!(w.said[3], std::format!("{bytes} bytes were compared, at both ends, the middle and places in between, and not the rest of the two partitions."));
-    assert!(w.said[2].contains(&std::format!(" {bytes} bytes so far, 0 wrong")) && w.said[4].contains("in the last line of its server: NOT CLEAN, or no request had to be repeated"));
+    assert!(w.said[2].contains(&std::format!(" {bytes} bytes so far, 0 wrong")) && w.said[4].contains("in the last line that begins with cardfs:"));
+    // Whoever looks for the server's words in the log finds the server's line alone.
+    assert!(!w.said.iter().any(|s| s.contains("NOT CLEAN") || s.contains("had to be repeated")));
     // Both ends, and nothing beyond what was made: every bit of the greater partition's addresses is used.
     for (which, n) in CARD.sectors.into_iter().enumerate() {
         let of: Vec<_> = w.reads.iter().filter(|r| r.0 == which).map(|r| r.1).collect();

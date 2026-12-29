@@ -30,21 +30,25 @@ impl fmt::Display for Repeated {
 
 /// The last line. Whoever wants to know whether the slot's lines are good reads this one alone, so all that speaks against them
 /// is in it, and the words of the good one stand in no other.
-struct Whole {
-    pace: (u32, u32),
-    held_back: Option<Error>,
-    repeated: Option<(u32, Error)>,
+pub(crate) struct Whole {
+    pub(crate) pace: (u32, u32),
+    pub(crate) held_back: Option<Error>,
+    pub(crate) failed: Option<(u32, Error)>,
+    pub(crate) repeated: Option<(u32, Error)>,
 }
 
 impl fmt::Display for Whole {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let (khz, lines) = (self.pace.0.div_ceil(1000), self.pace.1);
-        if self.held_back.is_none() && self.repeated.is_none() {
+        if self.held_back.is_none() && self.failed.is_none() && self.repeated.is_none() {
             return write!(f, "no request had to be repeated, at {khz} kHz at most over {lines} line(s)");
         }
         write!(f, "NOT CLEAN, at {khz} kHz at most over {lines} line(s)")?;
         if let Some(why) = &self.held_back {
             write!(f, "; held back for this: {why}")?;
+        }
+        if let Some((n, why)) = &self.failed {
+            write!(f, "; {n} request(s) failed for good, the last one with this: {why}")?;
         }
         match self.repeated {
             Some(r) => write!(f, "; {}", Repeated(r)),
@@ -119,7 +123,8 @@ impl<R: Regs> OnCard<R> {
 
     /// What is said when the client has gone. It is said each time, for a line that is missing cannot tell why.
     pub fn at_the_end(&self, say: impl FnOnce(fmt::Arguments)) {
-        say(format_args!("{}", Whole { pace: self.card.pace(), held_back: self.card.held_back(), repeated: self.card.repeated() }))
+        let c = &self.card;
+        say(format_args!("{}", Whole { pace: c.pace(), held_back: c.held_back(), failed: c.never_good(), repeated: c.repeated() }))
     }
 
     fn disk(&self, which: Which) -> Disk {
