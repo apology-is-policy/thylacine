@@ -16,8 +16,8 @@
 //! producer here is what it drives.
 //!
 //! The seam contract (HALCYON 14.3): the record ORDER is load-bearing -- it
-//! delimits Beacon zones -- so the producer emits in VT-stream order, flushing a
-//! pending CellDiff before every ScrollOff/Control/Mode and at end-of-chunk.
+//! delimits Beacon zones -- so the producer emits in VT-stream order: before every
+//! Control/Mode and at end-of-chunk the rows that left, and one CellDiff behind them.
 
 #![no_std]
 
@@ -333,6 +333,10 @@ pub struct Producer {
     last_top: bool,
     // The wrap flags as last emitted, for the same reason.
     last_wrapped: Vec<bool>,
+    // Rows have left since the last CellDiff. The next one goes out though the
+    // screen look as it did (`yes`): until it comes the consumer takes the rows
+    // that left for the first ones of its grid.
+    scrolled: bool,
     // Whole frames, and at the end the ScrollOff that is not: where it begins, and its rows so far.
     out: Vec<u8>,
     rows: Option<(usize, u32)>,
@@ -357,6 +361,7 @@ impl Producer {
             last_cursor: (vt.cy as u16, vt.cx as u16, vt.cursor_visible),
             last_top: vt.top_continues(),
             last_wrapped,
+            scrolled: false,
             out,
             rows: None,
         }
@@ -521,6 +526,7 @@ impl Producer {
         self.ship(SHIP_BYTES, write);
         let (at, n) = self.rows.unwrap_or_else(|| (wire::begin_rows(&mut self.out), 0));
         wire::put_row(&mut self.out, row, wrapped);
+        self.scrolled = true;
         self.rows = Some((at, n + 1));
         if n as usize + 1 >= self.scroll_cap() {
             self.end_rows();
@@ -542,7 +548,7 @@ impl Producer {
     }
 
     // Diff `current` against the shadow; emit a CellDiff iff a cell changed,
-    // the cursor moved, or a wrap flag or the top flag flipped, then update the
+    // the cursor moved, a wrap flag or the top flag flipped, or rows left, then update the
     // shadow and what was last emitted of the others. A geometry mismatch (should only happen via
     // resize, which sends the screen whole) is resynced without emitting
     // garbage.
@@ -561,12 +567,13 @@ impl Producer {
                 n += 1;
             }
         }
-        if n == 0 && cursor == self.last_cursor && top_continues == self.last_top && wrapped == self.last_wrapped {
+        let same = n == 0 && cursor == self.last_cursor && top_continues == self.last_top && wrapped == self.last_wrapped;
+        if same && !self.scrolled {
             self.out.truncate(at);
             return;
         }
         wire::end_cells(&mut self.out, at, n, wrapped, top_continues);
-        (self.last_cursor, self.last_top) = (cursor, top_continues);
+        (self.last_cursor, self.last_top, self.scrolled) = (cursor, top_continues, false);
         self.set_wrapped(wrapped);
     }
 
@@ -577,7 +584,7 @@ impl Producer {
         self.reset_shadow(current, cursor);
         // Recorded like the cursor: the next incremental diff compares
         // against what was last EMITTED, and this is an emission.
-        self.last_top = top_continues;
+        (self.last_top, self.scrolled) = (top_continues, false);
         self.set_wrapped(wrapped);
         self.ship(SHIP_BYTES, write);
         let at = wire::begin_cells(&mut self.out, cursor);
@@ -1410,6 +1417,29 @@ mod tests {
         assert_eq!(so.len(), 1);
         let s: String = so[0].iter().map(|c| c.ch).collect();
         assert_eq!(s, "top!");
+    }
+
+    /// Without it the consumer takes the rows that left for the first ones of the
+    /// screen for good.
+    #[test]
+    fn a_repaint_follows_rows_that_leave_a_screen_of_equal_lines() {
+        let mut vt = Vt::new(8, 3);
+        vt.set_capture_events(true);
+        let mut p = Producer::new(&vt);
+        let mut out = Vec::new();
+        p.feed(&mut vt, b"y\r\ny\r\n", &mut out);
+        for n in [1usize, 1, 5, 400, 5000] {
+            out.clear();
+            p.feed(&mut vt, "y\r\n".repeat(n).as_bytes(), &mut out);
+            let left: usize = out.iter().map(|r| if let Record::ScrollOff { rows, .. } = r { rows.len() } else { 0 }).sum();
+            assert_eq!(left, n);
+            assert!(matches!(out.last(), Some(Record::CellDiff { changed, .. }) if changed.is_empty()), "{n}: {:?}", out.last());
+            let repaints = out.iter().filter(|r| matches!(r, Record::CellDiff { .. })).count();
+            assert_eq!(repaints, 1, "one for all of them");
+        }
+        out.clear();
+        p.feed(&mut vt, b"\x1b[m", &mut out);
+        assert!(out.is_empty(), "and none without cause: {out:?}");
     }
 
     #[test]

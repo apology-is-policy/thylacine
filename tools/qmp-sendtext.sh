@@ -27,7 +27,8 @@
 # chord down for MS milliseconds first: -k "ctrl+alt+f10@6500". A trailing *N
 # sends the last key's press N times more, 30 ms apart, as a keyboard that is
 # held does it: -k "meta_l+h*8". Several, with spaces between them, go one
-# after the other in the SAME QMP session.
+# after the other in the SAME QMP session. `wheel-up` and `wheel-down` are keys
+# here too: one notch, 60 ms at most from the key before or behind it.
 # -c CHORD types TEXT after one chord in the SAME QMP session, so nothing but
 # the pacing lies between them (two processes put a start-up between them).
 # -p sends ONE pointer op to the virtio tablet (G-7c): `abs X Y` moves
@@ -129,6 +130,8 @@ def cmd(name, **args):
 
 
 def key(qcode, down):
+    if qcode in ("wheel-up", "wheel-down"):
+        return send_events([{"type": "btn", "data": {"down": down, "button": qcode}}])
     cmd("input-send-event",
         events=[{"type": "key",
                  "data": {"down": down,
