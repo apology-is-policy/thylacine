@@ -472,9 +472,16 @@ static int leg_mapped(void) {
     return 0;
 }
 
+static long now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000L + t.tv_nsec / 1000000L;
+}
+
 static int leg_mapped_write(void) {
     int w = open(FILE_M3, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (w < 0) return fail("mapped-write: create");
+    long began = now_ms();
     if (write(w, "z", 1) != 1) return fail("mapped-write: write");
     void *m = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, w, 0);
     if (m == MAP_FAILED) return fail("mapped-write: mmap");
@@ -482,6 +489,10 @@ static int leg_mapped_write(void) {
     // No look from another open before the close: it would land the staged byte
     // itself (vote M23). Staging itself is the kernel suite's to pin.
     if (close(w) != 0) return fail("mapped-write: close");
+    // The kernel saves a held write by itself when it is a second old.
+    long took = now_ms() - began;
+    if (took >= 900)
+        printf("pouch-hello-locks: mapped-write took %ld ms, so the close's flush is not shown\n", took);
     if (child(FILE_M3, "size", "1", 0, 0, 0) != 0) return fail("mapped-write: the byte is not on the server after the last close");
     if (child(FILE_M3, "rbyte", "0", "z", 0, 0) != 0) return fail("mapped-write: another open does not read the byte");
     if (munmap(m, 4096) != 0) return fail("mapped-write: munmap");

@@ -373,6 +373,10 @@ bool larder_attr_serve_who(struct larder *l, u64 qid_path, const struct larder_w
 // larder_attr_install.
 u64 larder_gen_snapshot(struct larder *l);
 
+// Whether an event named the file since that snapshot, or may have (a window past
+// the ring): what a fill's guard asks, for an answer that installs nothing.
+bool larder_changed_since(struct larder *l, u64 seq0, u64 qid_path);
+
 // FRESH-attr size read (the EOF serve, task #44). Returns true + *size_out iff a
 // cached attr for `qid_path` exists AND its cvers matches `cvers` (the reading
 // fid's open-time qid.vers -- the SAME freshness gate as the page serve, unlike

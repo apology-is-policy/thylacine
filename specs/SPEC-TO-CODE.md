@@ -5037,3 +5037,21 @@ cancellation point, another cancels it, and other notes come at any time.
 
 Gate: `specs/check-note-break.sh`. Clean counts (distinct / generated): `note_break` 261 / 488,
 `note_break_data` 499 / 983. The library's half is patch 0088; `tools/test-pouch-cancel.py` runs it against a kernel of the test's own.
+
+## wb_ager.tla -- a held run has an age (operator vote 45, 2026-12-28)
+
+LARDER-DESIGN 12.7, I-9. The kernel holds what a program appends to a file, and one thread has it
+flushed a second after its first byte. That thread sleeps without an end while nothing is held.
+
+| action | binds to |
+|---|---|
+| `Begin`, `Second` | `wb_write_prepare`: the first bytes and `wb_since` under `wb_lock`; `wb_ager_arm` behind the unlock |
+| `FlushStart`, `FlushLands`, `FlushGivenUp` | any other flush of the run (`wb_flush_try_locked`: `wb_flushers` up; down with the run retired or lost; down with it kept, for a caught note or a death) |
+| `Clear`, `Look`, `Looked`, `Wake` | `dev9p_wb_ager_main`: the flag down, `wb_sweep` over the holders' registry, `tsleep` to the time it found or `sleep` until armed |
+| `LookAir` | `wb_sweep`: `wb_flushers` is not 0, so no job, and a look again a second later |
+| `LookQueue`, `LookRefused` | `wb_sweep`: `wb_aging` up and `lock_flush_give`; its refusal takes the mark down and looks again a second later |
+| `JobStart`, `JobTakesOver` | `dev9p_lock_flush_job_run`: the flush and `wb_aging` down, in one hold of `wb_lock` at its end. A closer's flush ends its run, landed or lost |
+| `JobWaits`, `JobOver` | the same job behind another's flight (`wb_flight_wait_locked`); `met` is `wb_run` as it was when the job came |
+| `JobArms` | its `wb_ager_arm`, behind the unlock, for a run begun meanwhile |
+
+Gate: `specs/check-wb-ager.sh`. Clean count: 164,759 distinct. The six buggy cfgs each fire `NoneForgotten`.

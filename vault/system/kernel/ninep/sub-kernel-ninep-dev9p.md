@@ -9,13 +9,13 @@ code:
   - kernel/test/test_dev9p.c
 audit: hard
 guarded-by: [inv-i38]
-validated-by: [spec-fs-cache, gate-smp]
+validated-by: [spec-fs-cache, spec-wb-ager, gate-smp]
 locks: [lock-dev9p-wb-priv, lock-dev9p-wb-reg]
 hazards: [haz-shared-stream-desync]
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md, docs/POUNCE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## An op refused for want of room goes out once more (vote 214, 2026-12-22)
 
@@ -31,9 +31,9 @@ of a counter.
   refused, and its second try be refused for that. It waits before its one try. When the
   wait gives up for want of a closer it has that try all the same.
 - A flush does not wait as the file's one flusher. `wb_flush_try_locked` leaves the run staged
-  with nothing latched and answers `WB_FLUSH_AGAIN`; `wb_flush_locked` waits without `wb_lock`
+  with nothing latched and answers `WB_FLUSH_AGAIN`; `wb_flush_run_locked` waits without `wb_lock`
   and tries again. One of the entries it waits for may be a job that flushes the same open file
-  (`dev9p_lock_flush_queue`), and that job waits for `wb_flushers` to reach 0: with the place
+  (`dev9p_lock_flush_queue`), and that job waits for the flight to end: with the place
   held the two would wait for each other. After the wait the run may be gone, landed by the job
   or refused and latched, and the second try answers for that.
 - What a waiter may still hold: a pin on the file, a Spoor reference, mkdir's reserved fid slot.
@@ -170,9 +170,8 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
   what stood at the close (`j->staged`), since a flush can retire before the closer looks,
   as the first of a lock's two jobs always does. It also gives back the buffer, and
   reports a failure itself, its own or the latch that flush left, since nobody reads the
-  latch from there. A thread no death
-  reaches sleeps out a peer's flush (`wb_flush_wait`, doubling to 64 ms) rather than
-  yield for as long as a server hangs. A dying last close of an attach root queues the
+  latch from there. It sleeps out
+  a peer's flush as every waiter does (`wb_flight_wait_locked`). A dying last close of an attach root queues the
   job with no holder, since no clunk follows it. Legs:
   `p9_closer.dying_last_close_with_holder`, `.job_loses_a_run_loudly`,
   `.job_waits_out_a_peer_flush`, `.job_drops_a_flush_that_retired_first`,
@@ -765,18 +764,40 @@ completed flushes and through-writes), `wb_flushers` (freezes the run),
 `wb_err` (the latched NFS-model errno).
 
 `wb_write_prepare` decides: latched error → return it; stageable (anchored
-+ exactly-append + ≤ `DEV9P_WB_STAGE_MAX` 32 KiB + no flusher) → stage;
-run-full → inline flush then retry the stage; non-append with a live run →
-if DISJOINT from a frozen mid-flight run, write through immediately
-(appends-never-wait); if overlapping, flush FIRST (ordering: the staged
-older bytes must land before an interior pwrite) then write through;
-budget/alloc denial → write through (graceful — the budget is a DoS floor,
-not correctness).
++ exactly-append + ≤ `DEV9P_WB_STAGE_MAX` 32 KiB) → stage, behind the wait for a
+flush that is in the air; run-full → inline flush then retry the stage;
+everything else goes through, and so does an append with no budget or no memory to
+be held (graceful — the budget is a DoS floor, not correctness).
+`wb_go_through_locked` is the one way there: what is held is flushed FIRST, so the
+server has the older bytes before the write. An append sent beside the run would
+be disjoint from it and still not order-free: the server takes requests in any
+order, and a commit between the two leaves zeros in the run's place after a power cut.
 
-`wb_flush_locked` is **single-flight** (the SA-F1 close): a second
-flush-needing party yield-waits (`sched()` loop — the on_cpu-spin class:
-bounded by the flusher's independent progress incl. its #811 death-unwind;
-no Rendez → no new I-9 leg). A duplicate flush would be UNSOUND, not
+A flush is **single-flight** (the SA-F1 close): a second
+flush-needing party sleeps in `wb_flight_wait_locked` on `wb_waiters`, hooked under
+`wb_lock` before it is let go. Whoever ends a flight sets `wb_ended` in the hold that takes
+`wb_flushers` down, and that hold ends in `wb_unlock`, which walks the list behind the
+unlock: every unlock of `wb_lock` is that one, so an end cannot be missed (I-9). The flusher can
+be a closer with the ager's job, so a program with one thread meets this wait, for
+as long as the server takes. A death ends it with EIO and a caught note with
+EINTR, the run staged as it was; a plain file's write, fsync, ftruncate and close take no
+note at all, so the EINTR is for a leg under an open with OINTR or an F_SETLKW.
+
+**What a wait owes.** Runs are numbered from 1 (`wb_run`, moved in `wb_write_prepare` where one
+begins). `wb_flush_locked` is for who owes what was written before it came (an fsync, an
+observing leg, a closer's job): it waits for the run that stands, and one begun behind it is
+nobody's debt, or a busy writer would hold a reader up for ever. `wb_flush_all_locked` is for who changes the
+file or who may write it (a write that goes through, a wstat, a changing leg, a Loom
+registration, the last descriptor's close): on 0 nothing is held and nothing in the air. Tests:
+`dev9p.wb_flush_wait_sleeps`, `.wb_flush_wait_owes_the_run_it_met`,
+`.wb_flush_wait_ends_for_a_caught_note`.
+
+**A stop waits for a flush** (DEBUG-FS-DESIGN 5c.8). `wb_flush_try_locked` sets the thread's
+`stop_held` around `wb_write_run`, so a program under Ctrl-Z or a debugger parks behind its flush
+([[sub-kernel-rendez]]): parked inside, it would keep the flusher's place, and with it the file's writers and
+readers and its session's closer (`p9_closer.a_stop_waits_for_the_flush`).
+
+A duplicate flush would be UNSOUND, not
 redundant: it completes while the first flusher's stale residual chunks
 still fly, an ordering-dependent through-write lands between, and the
 residuals silently overwrite it. The flusher count freezes the run (no
@@ -789,7 +810,7 @@ open **installs the run's pages as OWN** (G1a — `larder_page_install_own_run`,
 the write-populate: the build's read-back of just-written archives serves
 from cache; the `err==0` coupling is pinned by the
 `fs_cache_buggy_populate_unflushed` counterexample cfg). The install has a
-gen guard (LARDER-DESIGN 13, votes M24, M24a): `wb_flush_locked` snapshots
+gen guard (LARDER-DESIGN 13, votes M24, M24a): `wb_flush_try_locked` snapshots
 the Larder's gen after freezing the run and before sending it, and an event
 naming the file since then, a change on this client that may have reached
 the server after the run, skips the install and drops the file's pages
@@ -798,6 +819,36 @@ boundary page extends only an OWN page ending exactly at the run start:
 nothing on the client changes the file while its holder's run is frozen (a
 changing leg waits the flush out, or pinned the file before the open became
 the holder), and the guard catches what gets past.
+
+**A held run has an age** (LARDER-DESIGN 12.7, vote 45, 2026-12-28). `wb_since` is when its first
+byte was staged, and one kernel thread, the ager (`dev9p_wb_ager_main`), has it flushed
+`DEV9P_WB_AGE_NS` (1 s) later, though nobody closes, syncs or looks at the file. With Stratum's own
+5 s, what a program has written is on the disk about 6 s later. The ager sleeps without an end while
+nothing is held. `wb_ager_arm` wakes it, called behind the unlock that made a run visible; the ager
+clears `g_wb_armed` before `wb_sweep` walks the holders' registry, so of a run and a look one sees the
+other (`specs/wb_ager.tla`, `NoneForgotten`). It never waits for a server: a run that is due goes to
+its session's closer as the job that a lock's release uses (`lock_flush_give`, without the
+release), with the sweep's reference on the holder's Spoor, and `wb_aging` keeps a second one from being queued
+while that stands. A run that somebody's flush has in the air is passed over and looked at a second later, since a
+caught note may yet end that flush with the run kept. On a closer a flush ends its run, landed or refused (it takes no note, does not die,
+and `p9_attached_closes_owed` gives it nothing to wait for). A run begun meanwhile was passed over for the mark,
+so the job arms the ager when one stands as it clears `wb_aging`. A refusal
+latches on the holder and in the client's record as every flush's does. Tests:
+`p9_closer.an_old_run_lands`, `.an_old_run_is_queued_once`, `.old_runs_land_in_their_turn`,
+`.old_runs_past_one_look_land`, `.an_old_run_without_a_job_is_tried_again`,
+`.a_run_behind_the_look_arms_the_ager`, `.an_old_run_in_the_air_is_not_queued`, `.a_flush_job_owes_one_run`,
+`.an_old_runs_job_clunks_before_it_is_done`; `.the_ager_lands_a_run_by_itself` runs the thread's own body
+(`wb_ager_turn`), since the suite runs before `kernel/main.c` makes the thread. `ls-power-cut` is the
+one test of the thread that main makes, on a file of the system's: a home is a strict mount, and the
+kernel holds nothing for it.
+
+**What a flush by another thread voids.** Before the ager, a run left `wb_len` by an operation of its
+own open or by another open's leg. Now it can go at any moment, so an answer and a look at the run
+are two steps with a flush between them. `wb_held_end` is taken before an fstat asks for the size
+(`dev9p.wb_fstat_while_the_run_lands`), and a stat by name asks again when an event named the file
+between its answer and its look (`wb_answer_is_older`, `larder_changed_since`;
+`dev9p.m23_stat_by_name_while_the_run_lands`). The cached open needs neither: its pages fail closed on
+the same event.
 
 ### The file's holder (LARDER-DESIGN 12.6, vote M23, 2026-11-15)
 
@@ -861,8 +912,8 @@ client's leg returns 0 at once (F9). A holder with nothing held is passed (a
 changing leg drops its anchor in place). A holder holding a run or a flush:
 the leg takes a reference on its Spoor only while one is held
 (`spoor_tryref`; a closing holder is refused) and collects it, at most eight
-in a pass (`WB_LEG_VISIT_MAX`), then flushes each outside every lock through
-`wb_flush_locked` (single-flight). A changing leg drops the anchor of every
+in a pass (`WB_LEG_VISIT_MAX`), then flushes each outside every lock, an observing leg through
+`wb_flush_locked` and a changing one through `wb_flush_all_locked`. A changing leg drops the anchor of every
 holder it collected (vote M35a: a change through an open with no name may be
 any of them's own file's). A job, or a holder refused as closing:
 `wb_leg_wait`, a sleep doubling from 1 ms to 64 ms on every thread
@@ -1088,14 +1139,16 @@ diagnostics: `dev9p_wb_holder_flushes`, `dev9p_wb_holders`,
 `dev9p_wb_leg_waits`, `dev9p_wb_leg_sleeps`, `dev9p_wb_pins`; hooks:
 `dev9p_wb_test_pin`, `dev9p_wb_test_job` and `dev9p_wb_test_job_gen` (a closer
 job's entry, by number or under a generation, so it can stand between two
-holders), `dev9p_wb_test_leg_window` (once,
-between a leg's look and its flush), `dev9p_wb_test_report_window` (once,
-between an fsync's leg and its loss report), `dev9p_wb_test_loss` and
+holders), `dev9p_wb_test_window` (a hook run once at one of five places, `enum dev9p_window`: before a
+leg looks, between its look and its flush, behind the ager's look, between an fsync's leg and its
+loss report, behind the Larder's answer to an fstat), `dev9p_wb_test_flight` (another thread's flush by
+hand, whose end wakes as a real one's does), `dev9p_wb_test_loss` and
 `dev9p_wb_test_loss_gen` (a lost run by hand, by number or under a
 generation), `dev9p_wb_fail_close_jobs_for_test` (the hand-off's no-job arm),
+`dev9p_wb_fail_buffers_for_test` (a write's no-memory arm, `dev9p.wb_no_memory_keeps_the_order`),
 `dev9p_wb_test_release_knobs` (the runner's CLOSER-KNOB release after every
-test: the close-job failures, the two windows and the budget bias, named when
-a test left one set; round 8 F5, round 9 F4), and `dev9p_wb_test_purge`, which
+test: the failures asked for, the windows and the budget bias, each named when
+a test left it set; round 8 F5, round 9 F4), and `dev9p_wb_test_purge`, which
 the runner's WB-REGISTRY release calls after every test, so a test that
 fails with a holder registered on the suite's shared client leaves no entry
 for the next one to find; it unlinks only the test's own static pin, and
@@ -1411,9 +1464,9 @@ Legs: `dev9p.lock_close_order`, `dev9p.wb_last_close_with_holder`,
   `stat_native` is the real surface — its `valid`-mask gating on
   mode/uid/gid is fail-closed for the A-3 enforcement, and `qid_type` maps
   through `qid_type_p9_to_kernel` including the QTPOLL carry-through).
-- `wb_patch_stat_size` patches fstat on the STAGING fd only (the Go
-  buildid truncate-gate); path-stats via other fids see last-flushed state
-  (close-to-open-legal).
+- An fstat on the STAGING fd reports the held run's end (`wb_held_end`; the Go
+  buildid truncate-gate); a stat through any other name or open lands the run first
+  (12.6).
 - `t_stat_from_p9_attr` is shared by stat_native and walk_attrs — the two
   MUST report identical shapes or the pounce X-search diverges from the
   per-component loop. It takes the client because the identity cape is
@@ -1448,8 +1501,9 @@ return AND the dentry drop), the Larder integration
 `dev9p.create_invalidates_reused_child_pages`,
 `dev9p.page_cache_serve_and_gate`), the wb battery
 (`dev9p.wb_{coalesce_one_twrite,overlay_read,flush_at_close,
-fsync_flush_and_error,nonappend_writethrough,fstat_staged_size,cap_flush,
-budget_fallback,populate_readback,append_chain,failed_flush,
+fsync_flush_and_error,nonappend_writethrough,fstat_staged_size,
+fstat_while_the_run_lands,cap_flush,flush_wait_sleeps,flush_wait_ends_for_a_caught_note,
+budget_fallback,budget_keeps_the_order,populate_readback,append_chain,failed_flush,
 writethrough_range}`), the G2 dirfid battery
 (`dev9p.dirfid_{consume_and_recycle,perm_only_leaf_consume,
 create_reuse_drop,rmdir_drop_and_no_stale_repark,suspect_not_reparked,

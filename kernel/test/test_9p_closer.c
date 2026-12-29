@@ -88,6 +88,9 @@ struct srv_rec {
     u32 room_after;
     u32 nroom;       // requests of that type, the refused ones included
     u32 nroom_refused;
+    bool gens;       // each Rgetattr names another generation: files of one number
+    struct p9_attached *owes;    // at the last Tclunk, what this session's closers owed
+    u64 owed;
 };
 
 // Every request on the session wbc_open builds, in arrival order, with the
@@ -170,6 +173,9 @@ static int rec_responder(void *ctx, const u8 *req, size_t req_len,
             __atomic_store_n(&r->nwrite, r->nwrite + 1, __ATOMIC_RELEASE);
         } else if (type == P9_TCLUNK && req_len >= P9_HDR_LEN + 4) {
             r->clunk_at = r->nmsg;
+            if (r->owes)
+                r->owed = __atomic_load_n(&r->owes->closes_queued, __ATOMIC_ACQUIRE) -
+                          __atomic_load_n(&r->owes->closes_done, __ATOMIC_ACQUIRE);
             u32 n = r->nclunk;
             if (n < SRV_FIDS)
                 r->clunk_fid[n] = (u32)req[7] | (u32)req[8] << 8 |
@@ -199,6 +205,13 @@ static int rec_responder(void *ctx, const u8 *req, size_t req_len,
             return 8;
         } else if (type == P9_TGETATTR) {
             __atomic_store_n(&r->ngetattr, r->ngetattr + 1, __ATOMIC_RELEASE);
+            if (r->gens) {
+                int n = canonical_responder(ctx, req, req_len, resp, resp_cap);
+                if (n < 152) return -1;
+                resp[P9_HDR_LEN + 1] |= (u8)(P9_GETATTR_GEN >> 8);
+                resp[144] = (u8)r->ngetattr;              // gen, before data_version
+                return n;
+            }
         } else if (type == P9_TFSYNC) {
             r->fsync_at = r->nmsg;
             __atomic_store_n(&r->nfsync, r->nfsync + 1, __ATOMIC_RELEASE);
@@ -440,8 +453,29 @@ static u32 wbc_sum(void) {
     return s;
 }
 
-static bool wbc_open(struct wbc *w) {
+// Another file of the session with WBC_LEN bytes held. The server gives every file one
+// number, so two of them need generations (rec.gens).
+static struct Spoor *wbc_file(struct wbc *w) {
+    struct Spoor *nc = spoor_clone(w->root);
+    if (!nc) return NULL;
+    struct Walkqid *wq = dev9p.walk(w->root, nc, NULL, 0);
+    if (!wq) { nc->aux = NULL; spoor_unref(nc); return NULL; }   // it shares root's priv
+    walkqid_free(wq);
+    struct Spoor *f = dev9p.create(nc, "wbfile", 1 /*OWRITE*/, 0644u, 1000u);
+    if (!f) { spoor_clunk(nc); return NULL; }
+    u8 chunk[WBC_LEN];
+    for (u32 i = 0; i < WBC_LEN; i++) chunk[i] = wbc_pat(i);
+    if (dev9p.write(f, chunk, WBC_LEN, 0) != (long)WBC_LEN ||
+        ((struct dev9p_priv *)f->aux)->wb_len != WBC_LEN) {
+        spoor_clunk(f);
+        return NULL;
+    }
+    return f;
+}
+
+static bool wbc_open_as(struct wbc *w, bool gens) {
     g_rec_a = (struct srv_rec){0};
+    g_rec_a.gens = gens;
     g_wire_rec = &g_rec_a;
     g_wire_n   = 0;
     if (p9_mq_loopback_init(fx_mq_a(), rec_responder, &g_rec_a) != 0) return false;
@@ -452,21 +486,14 @@ static bool wbc_open(struct wbc *w) {
     p9_attached_ref(w->a);
     w->a->client->loose = true;
     __atomic_store_n(&w->a->client->cacheable, true, __ATOMIC_RELAXED);
-    w->f = NULL;
-    struct Spoor *nc = spoor_clone(w->root);
-    if (!nc) return false;
-    struct Walkqid *wq = dev9p.walk(w->root, nc, NULL, 0);
-    if (!wq) { nc->aux = NULL; spoor_unref(nc); return false; }   // it shares root's priv
-    walkqid_free(wq);
-    w->f = dev9p.create(nc, "wbfile", 1 /*OWRITE*/, 0644u, 1000u);
-    if (!w->f) { spoor_clunk(nc); return false; }
     w->budget0 = dev9p_wb_budget_used();
-    u8 chunk[WBC_LEN];
-    for (u32 i = 0; i < WBC_LEN; i++) chunk[i] = wbc_pat(i);
-    if (dev9p.write(w->f, chunk, WBC_LEN, 0) != (long)WBC_LEN) return false;
+    w->f = wbc_file(w);
+    if (!w->f) return false;
     w->fid = ((struct dev9p_priv *)w->f->aux)->fid;
     return __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE) == 0;   // staged
 }
+
+static bool wbc_open(struct wbc *w) { return wbc_open_as(w, false); }
 
 static void wbc_end(struct wbc *w) {
     if (w->root) spoor_clunk(w->root);
@@ -659,6 +686,535 @@ void test_p9_closer_dying_lock_release_flushes_shared_run(void) {
     TEST_EXPECT_EQ(st.dropped, base.dropped, "and the job alone asked for none");
     TEST_EXPECT_EQ(st.refused, base.refused, "nor had one refused");
     TEST_EXPECT_EQ((u64)(s64)crc, 0ull, "the shared file's close later loses nothing");
+}
+
+static void wbs_release(void *arg) {
+    (void)arg;
+    (void)dev9p.lock_sync(g_t1_spoor, DEV_LOCK_SYNC_RELEASE);
+}
+
+// A held run is flushed a second after its first byte, though nobody closes, syncs or
+// looks at the file (LARDER-DESIGN 12.7), and the open goes on holding what comes later.
+void test_p9_closer_an_old_run_lands(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    struct wbc w = {0};
+    bool opened = wbc_open(&w);
+    u64  since = 0, since1 = 0, since2 = 1, since3 = 0, early = 0, next = 1;
+    bool armed = false, armed1 = true, armed3 = false;
+    u32  w_early = 1, w_later = 1;
+    long more = 0, later = 0;
+    struct srv_rec rec = {0};
+    if (opened) {
+        u8 tail[16] = {0};
+        armed   = dev9p_wb_ager_armed_for_test();
+        since   = dev9p_wb_since_for_test(w.f);
+        early   = dev9p_wb_sweep_for_test(since + DEV9P_WB_AGE_NS - 1);
+        w_early = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
+        more    = dev9p.write(w.f, tail, sizeof(tail), WBC_LEN);
+        since1  = dev9p_wb_since_for_test(w.f);
+        armed1  = dev9p_wb_ager_armed_for_test();
+        next    = dev9p_wb_sweep_for_test(since + DEV9P_WB_AGE_NS);
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE) != 0);
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+        rec_take(&rec);
+        since2  = dev9p_wb_since_for_test(w.f);
+        later   = dev9p.write(w.f, tail, sizeof(tail), WBC_LEN + sizeof(tail));
+        w_later = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
+        since3  = dev9p_wb_since_for_test(w.f);
+        armed3  = dev9p_wb_ager_armed_for_test();
+        (void)dev9p_wb_sweep_for_test(since3 + DEV9P_WB_AGE_NS);
+        TEST_YIELD_UNTIL_SOFT(__atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE) != 1);
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    }
+    struct p9_closer_stats st = closer_now();
+    u32 w_end = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
+    int crc = w.f ? wbc_fd_close(w.f) : 0;
+    TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
+    bool clunked = srv_clunked(&g_rec_a, w.fid);
+    u32 w_close = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
+    wbc_end(&w);
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+
+    TEST_ASSERT(opened, "a staged file on a closer session");
+    TEST_ASSERT(since != 0, "the run says when it began");
+    TEST_ASSERT(armed, "and has armed the ager");
+    TEST_EXPECT_EQ(early, since + DEV9P_WB_AGE_NS, "a look before its time says when to look again");
+    TEST_EXPECT_EQ((u64)w_early, 0ull, "and sends nothing");
+    TEST_EXPECT_EQ((u64)more, 16ull, "an append to it is held");
+    TEST_EXPECT_EQ(since1, since, "and makes it no younger");
+    TEST_ASSERT(!armed1, "nor arms the ager again");
+    TEST_EXPECT_EQ(next, 0ull, "a look at its time leaves nothing to come back for");
+    TEST_EXPECT_EQ((u64)rec.nwrite, 1ull, "one Twrite");
+    TEST_EXPECT_EQ((u64)rec.write_len, (u64)WBC_LEN + 16ull, "with all of the run");
+    TEST_EXPECT_EQ((u64)rec.write_off, 0ull, "from its start");
+    TEST_EXPECT_EQ(st.jobs, base.jobs + 2, "each run sent by a closer's job");
+    TEST_EXPECT_EQ(since2, 0ull, "nothing is held behind it");
+    TEST_EXPECT_EQ((u64)later, 16ull, "the open writes on");
+    TEST_EXPECT_EQ((u64)w_later, 1ull, "and holds that");
+    TEST_ASSERT(since3 != 0 && armed3, "a run of its own, with an age of its own");
+    TEST_EXPECT_EQ((u64)w_end, 2ull, "which lands in its turn");
+    TEST_EXPECT_EQ((s64)crc, 0ll, "the close loses nothing");
+    TEST_EXPECT_EQ((u64)w_close, 2ull, "and has nothing left to send");
+    TEST_ASSERT(clunked, "but the fid's Tclunk: the ager kept no hold on the open");
+}
+
+// A server that does not answer holds its own closer: the ager queues one flush and does
+// not wait, nor queue another while that one stands.
+void test_p9_closer_an_old_run_is_queued_once(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    struct wbc w = {0};
+    bool opened = wbc_open(&w);
+    u64  n1 = 1, n2 = 1;
+    u64  pend1 = 0, pend2 = 0;
+    u32  w0 = 1;
+    if (opened) {
+        u64 at  = dev9p_wb_since_for_test(w.f) + DEV9P_WB_AGE_NS;
+        closer_stall(w.a->client);
+        n1    = dev9p_wb_sweep_for_test(at);
+        pend1 = closer_now().pending;
+        n2    = dev9p_wb_sweep_for_test(at + DEV9P_WB_AGE_NS);
+        pend2 = closer_now().pending;
+        w0    = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
+        wbc_unstall(&w);
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    }
+    struct p9_closer_stats st = closer_now();
+    u32 w1  = __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE);
+    int crc = w.f ? wbc_fd_close(w.f) : 0;
+    wbc_end(&w);
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+
+    TEST_ASSERT(opened, "a staged file on a closer session");
+    TEST_EXPECT_EQ(n1, 0ull, "the ager has handed the run on");
+    TEST_EXPECT_EQ(pend1, base.pending + 1, "one flush is queued");
+    TEST_EXPECT_EQ(n2, 0ull, "a second later it has nothing to do");
+    TEST_EXPECT_EQ(pend2, pend1, "and queues no other");
+    TEST_EXPECT_EQ((u64)w0, 0ull, "with nothing at the server yet");
+    TEST_EXPECT_EQ((u64)w1, 1ull, "which gets the run when it takes requests again");
+    TEST_EXPECT_EQ(st.jobs, base.jobs + 1, "from one job");
+    TEST_EXPECT_EQ((s64)crc, 0ll, "and the close has nothing left to send");
+}
+
+static void wbc_set_since(struct Spoor *f, u64 at) {
+    struct dev9p_priv *p = (struct dev9p_priv *)f->aux;
+    spin_lock(&p->wb_lock);
+    p->wb_since = at;
+    spin_unlock(&p->wb_lock);
+}
+
+static u32 wbc_nwrite(void) { return __atomic_load_n(&g_rec_a.nwrite, __ATOMIC_ACQUIRE); }
+
+// Two files of different age, the older one made first and then second: each lands in
+// its own time, and the ager comes back for the older one first.
+void test_p9_closer_old_runs_land_in_their_turn(void) {
+    for (u32 i = 0; i < 2; i++) {
+        TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+        struct wbc w = {0};
+        bool opened = wbc_open_as(&w, true);
+        struct Spoor *g = opened ? wbc_file(&w) : NULL;
+        u64 n0 = 0, n1 = 0, n2 = 1, due = 0;
+        u32 w0 = 1, w1 = 0, w2 = 0;
+        bool older_first = false;
+        if (g) {
+            struct Spoor *older = i ? g : w.f, *newer = i ? w.f : g;
+            u64 s = dev9p_wb_since_for_test(w.f);
+            wbc_set_since(older, s);
+            wbc_set_since(newer, s + 1000u);
+            due = s + DEV9P_WB_AGE_NS;
+            n0  = dev9p_wb_sweep_for_test(due - 1);
+            TEST_YIELD_UNTIL_SOFT(closer_quiet());
+            w0  = wbc_nwrite();
+            n1  = dev9p_wb_sweep_for_test(due);
+            TEST_YIELD_UNTIL_SOFT(wbc_nwrite() != 0 && closer_quiet());
+            w1  = wbc_nwrite();
+            older_first = dev9p_wb_since_for_test(older) == 0 &&
+                          dev9p_wb_since_for_test(newer) != 0;
+            n2  = dev9p_wb_sweep_for_test(due + 1000u);
+            TEST_YIELD_UNTIL_SOFT(wbc_nwrite() > 1 && closer_quiet());
+            w2  = wbc_nwrite();
+        }
+        int gc = g ? wbc_fd_close(g) : 0, fc = w.f ? wbc_fd_close(w.f) : 0;
+        wbc_end(&w);
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+
+        TEST_ASSERT(opened && g, "two staged files on a closer session");
+        TEST_EXPECT_EQ(n0, due, "the ager comes back for the older one");
+        TEST_EXPECT_EQ((u64)w0, 0ull, "and has sent nothing before");
+        TEST_EXPECT_EQ(n1, due + 1000u, "then for the newer one");
+        TEST_EXPECT_EQ((u64)w1, 1ull, "with one run sent");
+        TEST_ASSERT(older_first, "the older one's");
+        TEST_EXPECT_EQ(n2, 0ull, "then for nothing");
+        TEST_EXPECT_EQ((u64)w2, 2ull, "with both sent");
+        TEST_ASSERT(gc == 0 && fc == 0, "and the closes lose nothing");
+    }
+}
+
+// More files due at once than one look carries: none is forgotten.
+void test_p9_closer_old_runs_past_one_look_land(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    struct wbc w = {0};
+    bool opened = wbc_open_as(&w, true);
+    struct Spoor *g[8] = {0};
+    bool all = opened;
+    u64  next = 1;
+    if (opened) {
+        u64 s = dev9p_wb_since_for_test(w.f);
+        for (u32 k = 0; k < 8; k++) {
+            g[k] = wbc_file(&w);
+            all  = all && g[k];
+            if (g[k]) wbc_set_since(g[k], s);
+        }
+        next = dev9p_wb_sweep_for_test(s + DEV9P_WB_AGE_NS);
+        TEST_YIELD_UNTIL_SOFT(wbc_nwrite() >= 9 && closer_quiet());
+    }
+    struct p9_closer_stats st = closer_now();
+    u32 sent = wbc_nwrite();
+    int lost = 0;
+    for (u32 k = 0; k < 8; k++) if (g[k] && wbc_fd_close(g[k]) != 0) lost++;
+    if (w.f && wbc_fd_close(w.f) != 0) lost++;
+    u32 sent2 = wbc_nwrite();
+    wbc_end(&w);
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+
+    TEST_ASSERT(all, "nine staged files with one number: one bucket");
+    TEST_EXPECT_EQ(next, 0ull, "one turn has them all on their way");
+    TEST_EXPECT_EQ(st.jobs, base.jobs + 9, "in a job each");
+    TEST_EXPECT_EQ((u64)sent, 9ull, "and each run is sent");
+    TEST_EXPECT_EQ((u64)sent2, 9ull, "so the closes send nothing");
+    TEST_EXPECT_EQ((u64)lost, 0ull, "and lose nothing");
+}
+
+// No memory for the job: the run stays held, and the ager comes back a second later.
+void test_p9_closer_an_old_run_without_a_job_is_tried_again(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct wbc w = {0};
+    bool opened = wbc_open(&w);
+    u64  at = 0, n1 = 0, n2 = 1;
+    u32  left = 1, w1 = 1, w2 = 0;
+    if (opened) {
+        at = dev9p_wb_since_for_test(w.f) + DEV9P_WB_AGE_NS;
+        (void)p9_closer_fail_nodes_for_test(1);
+        n1   = dev9p_wb_sweep_for_test(at);
+        left = p9_closer_fail_nodes_for_test(0);
+        w1   = wbc_nwrite();
+        n2   = dev9p_wb_sweep_for_test(at + DEV9P_WB_AGE_NS);
+        TEST_YIELD_UNTIL_SOFT(wbc_nwrite() != 0 && closer_quiet());
+        w2   = wbc_nwrite();
+    }
+    int crc = w.f ? wbc_fd_close(w.f) : 0;
+    TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
+    bool clunked = srv_clunked(&g_rec_a, w.fid);
+    wbc_end(&w);
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+
+    TEST_ASSERT(opened, "a staged file on a closer session");
+    TEST_EXPECT_EQ((u64)left, 0ull, "premise: the job's entry found no memory");
+    TEST_EXPECT_EQ(n1, at + DEV9P_WB_AGE_NS, "the ager comes back a second later");
+    TEST_EXPECT_EQ((u64)w1, 0ull, "with nothing sent");
+    TEST_EXPECT_EQ(n2, 0ull, "and has it on its way then");
+    TEST_EXPECT_EQ((u64)w2, 1ull, "to the server");
+    TEST_EXPECT_EQ((s64)crc, 0ll, "the close loses nothing");
+    TEST_ASSERT(clunked, "and the refused job kept no hold on the open");
+}
+
+// The ager itself, which the kernel starts behind the suite: asleep while nothing is
+// held, woken by a run, asleep until that is a second old, and done when it is on its
+// way. Nobody else looks at the file.
+static void wbc_ager(void *arg) {
+    (void)arg;
+    dev9p_wb_ager_turn_for_test();
+}
+
+void test_p9_closer_the_ager_lands_a_run_by_itself(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    (void)dev9p_wb_sweep_for_test(0);              // what earlier tests armed
+    bool idle = !dev9p_wb_ager_armed_for_test();
+    bool started = test_dying_start(&g_wbc_thread, wbc_ager, NULL, /*dead_now=*/false);
+    if (started) TEST_YIELD_UNTIL_SOFT(test_dying_parked(&g_wbc_thread) ||
+                                       test_dying_done(&g_wbc_thread));
+    bool asleep = started && !test_dying_done(&g_wbc_thread);
+    struct wbc w = {0};
+    bool opened = wbc_open(&w);
+    u64  since = opened ? dev9p_wb_since_for_test(w.f) : 0, landed = 0;
+    if (opened && asleep) {
+        TEST_YIELD_UNTIL_SOFT(wbc_nwrite() != 0);
+        landed = timer_now_ns();
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_wbc_thread));
+    }
+    bool done = started && test_dying_done(&g_wbc_thread);
+    u32  sent = wbc_nwrite();
+    int  crc  = w.f ? wbc_fd_close(w.f) : 0;
+    if (started) {
+        if (!done) test_dying_kill(&g_wbc_thread);
+        TEST_YIELD_UNTIL(test_dying_done(&g_wbc_thread));
+        test_dying_reap(&g_wbc_thread);
+    }
+    wbc_end(&w);
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+
+    TEST_ASSERT(idle && started, "the ager, with nothing held");
+    TEST_ASSERT(asleep, "sleeps");
+    TEST_ASSERT(opened, "a staged file on a closer session");
+    TEST_EXPECT_EQ((u64)sent, 1ull, "its run is sent, though nobody asked");
+    TEST_ASSERT(landed >= since + DEV9P_WB_AGE_NS, "and not before it is a second old");
+    TEST_ASSERT(done, "then nothing is held, and the turn is over");
+    TEST_EXPECT_EQ((s64)crc, 0ll, "the close loses nothing");
+}
+
+// A run that begins behind the ager's look: the flag says so, and no look forgets it.
+static struct wbc *g_wbc_behind;
+static struct Spoor *g_wbc_later;
+
+static void wbc_begins(void *arg) {
+    (void)arg;
+    g_wbc_later = wbc_file(g_wbc_behind);
+}
+
+void test_p9_closer_a_run_behind_the_look_arms_the_ager(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct wbc w = {0};
+    bool opened = wbc_open_as(&w, true);
+    u64  next = 1;
+    bool armed = false, idle = true;
+    g_wbc_later  = NULL;
+    g_wbc_behind = &w;
+    if (opened) {
+        u64 at = dev9p_wb_since_for_test(w.f) + DEV9P_WB_AGE_NS;
+        dev9p_wb_test_window(DEV9P_WINDOW_SWEEP, wbc_begins, NULL);
+        next  = dev9p_wb_sweep_for_test(at);
+        armed = dev9p_wb_ager_armed_for_test();
+        if (g_wbc_later) {
+            (void)dev9p_wb_sweep_for_test(dev9p_wb_since_for_test(g_wbc_later) + DEV9P_WB_AGE_NS);
+            idle = !dev9p_wb_ager_armed_for_test();
+        }
+        TEST_YIELD_UNTIL_SOFT(wbc_nwrite() >= 2 && closer_quiet());
+    }
+    u32 sent = wbc_nwrite();
+    int gc = g_wbc_later ? wbc_fd_close(g_wbc_later) : 0, fc = w.f ? wbc_fd_close(w.f) : 0;
+    wbc_end(&w);
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+
+    TEST_ASSERT(opened && g_wbc_later, "a staged file, and one that begins behind the look");
+    TEST_EXPECT_EQ(next, 0ull, "the look has not seen it");
+    TEST_ASSERT(armed, "but the ager is armed for it");
+    TEST_ASSERT(idle, "CONTROL: a look with nothing behind it leaves the flag down");
+    TEST_EXPECT_EQ((u64)sent, 2ull, "both runs are sent");
+    TEST_ASSERT(gc == 0 && fc == 0, "and the closes lose nothing");
+}
+
+// The ager's job can hold the open's last reference: the program closed the file while
+// the job stood. The file's Tclunk goes out while the job still counts as owed, so an op
+// that waits for the room the close gives back comes behind it.
+void test_p9_closer_an_old_runs_job_clunks_before_it_is_done(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct wbc w = {0};
+    bool opened = wbc_open(&w), early = true;
+    if (opened) {
+        u64 at = dev9p_wb_since_for_test(w.f) + DEV9P_WB_AGE_NS;
+        g_rec_a.owes = w.a;
+        closer_stall(w.a->client);
+        (void)dev9p_wb_sweep_for_test(at);
+        spoor_clunk(w.f);                          // the program's; the job has its own
+        early = srv_clunked(&g_rec_a, w.fid);
+        wbc_unstall(&w);
+        TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, w.fid));
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    }
+    struct srv_rec rec; rec_take(&rec);
+    g_rec_a.owes = NULL;
+    wbc_end(&w);
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+
+    TEST_ASSERT(opened, "a staged file on a closer session");
+    TEST_ASSERT(!early, "the program's close does not end the open");
+    TEST_EXPECT_EQ((u64)rec.nwrite, 1ull, "the job sends the run");
+    TEST_ASSERT(srv_clunked(&rec, w.fid), "and its end sends the Tclunk");
+    TEST_ASSERT(rec.write_at < rec.clunk_at, "in that order");
+    TEST_EXPECT_EQ(rec.owed, 1ull, "while the job is still owed");
+}
+
+// A run that a program's own flush has in the air is on its way: the ager queues no job
+// beside it. A caught note can end that flush, so it looks again a second later.
+void test_p9_closer_an_old_run_in_the_air_is_not_queued(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    struct wbc w = {0};
+    bool opened = wbc_open(&w);
+    u64  at = 0, n1 = 0, n2 = 1;
+    u64  jobs1 = 1;
+    if (opened) {
+        at = dev9p_wb_since_for_test(w.f) + DEV9P_WB_AGE_NS;
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_BEGINS);
+        n1    = dev9p_wb_sweep_for_test(at);
+        jobs1 = closer_now().pending + closer_now().jobs - base.pending - base.jobs;
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_GIVEN_UP);
+        n2    = dev9p_wb_sweep_for_test(at + DEV9P_WB_AGE_NS);
+        TEST_YIELD_UNTIL_SOFT(wbc_nwrite() != 0 && closer_quiet());
+    }
+    u32 sent = wbc_nwrite();
+    int crc  = w.f ? wbc_fd_close(w.f) : 0;
+    wbc_end(&w);
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+
+    TEST_ASSERT(opened, "a staged file on a closer session");
+    TEST_EXPECT_EQ(jobs1, 0ull, "no job is queued beside the flush");
+    TEST_EXPECT_EQ(n1, at + DEV9P_WB_AGE_NS, "but the ager comes back");
+    TEST_EXPECT_EQ(n2, 0ull, "and has the run on its way then");
+    TEST_EXPECT_EQ((u64)sent, 1ull, "to the server");
+    TEST_EXPECT_EQ((s64)crc, 0ll, "the close loses nothing");
+}
+
+// A closer's job owes the run that stood when it came. The writer has the next one in the
+// air before the closer runs: the job is over, the session's next entry has its turn, and
+// the ager hears of the run that it passed over for the job's mark.
+void test_p9_closer_a_flush_job_owes_one_run(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct wbc w = {0};
+    bool opened = wbc_open(&w), started = false, waited = false, over = false, armed = false;
+    u32  w1 = 1, w2 = 0;
+    u64  n = 1;
+    if (opened) {
+        struct dev9p_priv *p = (struct dev9p_priv *)w.f->aux;
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_BEGINS);
+        spin_lock(&p->wb_lock);
+        p->wb_aging = true;                        // as the ager's own job is queued
+        spin_unlock(&p->wb_lock);
+        (void)dev9p_wb_sweep_for_test(0);          // takes the flag down
+        u64 s0     = dev9p_wb_flush_sleeps();
+        g_t1_spoor = w.f;
+        started    = test_dying_start(&g_wbc_thread, wbs_release, NULL, /*dead_now=*/true);
+        if (started) {
+            TEST_YIELD_UNTIL(test_dying_done(&g_wbc_thread));
+            test_dying_reap(&g_wbc_thread);
+        }
+        TEST_YIELD_UNTIL_SOFT(dev9p_wb_flush_sleeps() > s0);
+        waited = dev9p_wb_flush_sleeps() > s0;
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_NEXT);
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+        over  = closer_quiet();
+        armed = dev9p_wb_ager_armed_for_test();
+        w1    = wbc_nwrite();
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_GIVEN_UP);
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());     // a job that stayed for it
+        n = dev9p_wb_sweep_for_test(dev9p_wb_since_for_test(w.f) + DEV9P_WB_AGE_NS);
+        TEST_YIELD_UNTIL_SOFT(wbc_nwrite() != 0 && closer_quiet());
+        w2 = wbc_nwrite();
+    }
+    int crc = w.f ? wbc_fd_close(w.f) : 0;
+    wbc_end(&w);
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+
+    TEST_ASSERT(opened, "a staged file on a closer session");
+    TEST_ASSERT(started && waited, "premise: a job waits for the peer's flush");
+    TEST_ASSERT(over, "and is over when that lands, though the next is in the air");
+    TEST_EXPECT_EQ((u64)w1, 0ull, "with nothing sent");
+    TEST_ASSERT(armed, "the ager is armed for the run that stands");
+    TEST_EXPECT_EQ(n, 0ull, "and has it on its way in its time");
+    TEST_EXPECT_EQ((u64)w2, 1ull, "to the server");
+    TEST_EXPECT_EQ((s64)crc, 0ll, "the close loses nothing");
+}
+
+// A program that is stopped (^Z) with its flush in the air holds nobody up. The stop waits
+// for the flush, so the file's writer goes on when the server has answered; the program
+// parks behind it, with nothing in its hands, and its fsync ends well when it is continued.
+// 0: stopped while the flush waits for room. 1: with its Twrite sent.
+static struct test_dying g_wbs_peer;
+static int               g_wbs_rc;
+static long              g_wbs_got;
+
+static void wbs_fsync(void *arg) {
+    (void)arg;
+    g_wbs_rc = dev9p.fsync(g_t1_spoor, 0);
+}
+
+static void wbs_append(void *arg) {
+    (void)arg;
+    u8 tail[16] = {0};
+    g_wbs_got = dev9p.write(g_t1_spoor, tail, sizeof(tail), WBC_LEN);
+}
+
+static void wbs_stop(const struct test_dying *d, bool on) {
+    irq_state_t s = proc_table_lock_acquire();
+    if (on) (void)proc_job_stop_proc(d->proc);
+    else    proc_job_cont_proc(d->proc);
+    proc_table_lock_release(s);
+}
+
+static bool wbs_stop_parked(const struct test_dying *d) {
+    struct test_thread_view v = test_dying_view(d);
+    return v.present && v.state == THREAD_SLEEPING && v.on_debug_rendez;
+}
+
+static int wbs_never(void *arg) { (void)arg; return 0; }
+
+// *done: it ended by itself.
+static void wbs_finish(struct test_dying *d, bool *done) {
+    TEST_YIELD_UNTIL_SOFT(test_dying_done(d));
+    *done = test_dying_done(d);
+    if (!*done) test_dying_kill(d);
+    TEST_YIELD_UNTIL(test_dying_done(d));
+    test_dying_reap(d);
+}
+
+void test_p9_closer_a_stop_waits_for_the_flush(void) {
+    for (u32 i = 0; i < 2; i++) {
+        TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+        struct wbc w = {0};
+        bool opened = wbc_open(&w), started = false, waits = false, wrote = false, parked = false,
+             peer = false, synced = false;
+        u32  air = 0, seats = 1, held = 0;
+        g_wbs_rc  = 1;
+        g_wbs_got = 0;
+        if (opened) {
+            struct p9_client  *c = w.a->client;
+            struct dev9p_priv *p = (struct dev9p_priv *)w.f->aux;
+            g_t1_spoor = w.f;
+            if (i == 0) closer_stall(c);
+            else        hold_reader(c, true);
+            started = test_dying_start(&g_wbc_thread, wbs_fsync, NULL, /*dead_now=*/false);
+            TEST_YIELD_UNTIL_SOFT(!started || (test_dying_parked(&g_wbc_thread) &&
+                                               (i ? wbc_nwrite() == 1u : closer_send_waits(c))));
+            waits = started && test_dying_parked(&g_wbc_thread);
+            air   = wbc_nwrite();
+            if (started) wbs_stop(&g_wbc_thread, true);
+            struct Rendez r;
+            rendez_init(&r);
+            (void)tsleep(&r, wbs_never, NULL, timer_now_ns() + 20000000ull);   // it has seen it
+            peer = test_dying_start(&g_wbs_peer, wbs_append, NULL, /*dead_now=*/false);
+            TEST_YIELD_UNTIL_SOFT(!peer || test_dying_parked(&g_wbs_peer) || test_dying_done(&g_wbs_peer));
+            wbc_unstall(&w);
+            if (peer) wbs_finish(&g_wbs_peer, &wrote);
+            TEST_YIELD_UNTIL_SOFT(!started || wbs_stop_parked(&g_wbc_thread) || test_dying_done(&g_wbc_thread));
+            parked = started && wbs_stop_parked(&g_wbc_thread);
+            spin_lock(&p->wb_lock);
+            seats = p->wb_flushers;
+            held  = p->wb_len;
+            spin_unlock(&p->wb_lock);
+            if (started) wbs_stop(&g_wbc_thread, false);
+            if (started) wbs_finish(&g_wbc_thread, &synced);
+        }
+        struct srv_rec rec; rec_take(&rec);
+        int crc = w.f ? wbc_fd_close(w.f) : 0;
+        wbc_end(&w);
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+
+        TEST_ASSERT(opened && started && peer, "a staged file, its program's fsync, and a writer");
+        TEST_ASSERT(waits, "premise: the fsync's flush waits");
+        TEST_EXPECT_EQ((u64)air, (u64)i, i ? "with its Twrite sent" : "for room to send it");
+        TEST_ASSERT(wrote, "the writer goes on, though the program is stopped");
+        TEST_EXPECT_EQ((u64)g_wbs_got, 16ull, "with all it wrote");
+        TEST_ASSERT(parked, "the stop parks the program behind its flush");
+        TEST_EXPECT_EQ((u64)seats, 0ull, "with no flusher's place");
+        TEST_EXPECT_EQ((u64)held, 16ull, "and the writer's bytes are held");
+        TEST_ASSERT(synced, "continued, it goes on");
+        TEST_EXPECT_EQ((s64)g_wbs_rc, 0ll, "and its fsync has succeeded");
+        TEST_EXPECT_EQ((u64)rec.nwrite, 1ull, "the run was sent once");
+        TEST_EXPECT_EQ((s64)crc, 0ll, "the close loses nothing");
+    }
 }
 
 // A plain exit close waits for its server (I-38: the parent's wait returns after
@@ -1034,10 +1590,7 @@ void test_p9_closer_job_waits_out_a_peer_flush(void) {
     u32  nwrite_mid = 1, inside = 0, past = 1;
     u8   pg[16];
     if (opened) {
-        struct dev9p_priv *p = (struct dev9p_priv *)w.f->aux;
-        spin_lock(&p->wb_lock);
-        p->wb_flushers++;          // the peer: wbc_open's run is frozen, on the wire
-        spin_unlock(&p->wb_lock);
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_BEGINS);   // the peer: wbc_open's run is on the wire
         spoor_ref(w.f);            // the holder
         sleeps0 = dev9p_wb_flush_sleeps();
         g_t1_spoor = w.f;
@@ -1057,10 +1610,7 @@ void test_p9_closer_job_waits_out_a_peer_flush(void) {
         larder_page_install_own(&w.a->client->larder, w.f->qid.path, 0, 0, chunk, WBC_LEN);
         inside = larder_page_serve(&w.a->client->larder, w.f->qid.path, 0, 0,
                                    sizeof(pg), 0, pg, NULL);
-        spin_lock(&p->wb_lock);
-        p->wb_flushers--;
-        p->wb_len = 0;
-        spin_unlock(&p->wb_lock);
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_LANDS);
         TEST_YIELD_UNTIL_SOFT(closer_now().jobs > base.jobs);
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
         past = larder_page_serve(&w.a->client->larder, w.f->qid.path, 0, 0,
@@ -1108,10 +1658,7 @@ void test_p9_closer_job_drops_a_flush_that_retired_first(void) {
     u32  inside = 0, past = 1;
     u8   pg[16];
     if (opened) {
-        struct dev9p_priv *p = (struct dev9p_priv *)w.f->aux;
-        spin_lock(&p->wb_lock);
-        p->wb_flushers++;          // the flush: wbc_open's run, on the wire
-        spin_unlock(&p->wb_lock);
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_BEGINS);   // the flush: wbc_open's run is on the wire
         g_t1_spoor = w.f;
         g_wbc_crc  = 1;
         started = test_dying_start(&g_wbc_thread, hc_sync_close, NULL, /*dead_now=*/true);
@@ -1125,10 +1672,7 @@ void test_p9_closer_job_drops_a_flush_that_retired_first(void) {
         larder_page_install_own(&w.a->client->larder, w.f->qid.path, 0, 0, chunk, WBC_LEN);
         inside = larder_page_serve(&w.a->client->larder, w.f->qid.path, 0, 0,
                                    sizeof(pg), 0, pg, NULL);
-        spin_lock(&p->wb_lock);
-        p->wb_flushers--;
-        p->wb_len = 0;
-        spin_unlock(&p->wb_lock);
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_LANDS);
         TEST_YIELD_UNTIL_SOFT(closer_now().jobs >= base.jobs + 2);
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
         past = larder_page_serve(&w.a->client->larder, w.f->qid.path, 0, 0,
@@ -1163,10 +1707,7 @@ void test_p9_closer_job_reports_a_first_jobs_loss(void) {
     struct wbc w = {0};
     bool opened = wbc_open(&w), started = false;
     if (opened) {
-        struct dev9p_priv *p = (struct dev9p_priv *)w.f->aux;
-        spin_lock(&p->wb_lock);
-        p->wb_flushers++;          // holds the first job until both are queued
-        spin_unlock(&p->wb_lock);
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_BEGINS);   // holds the first job until both are queued
         p9_close_flush_quiet_for_test(true);
         g_rec_a.fail_writes = 1;
         g_t1_spoor = w.f;
@@ -1176,9 +1717,7 @@ void test_p9_closer_job_reports_a_first_jobs_loss(void) {
             TEST_YIELD_UNTIL(test_dying_done(&g_wbc_thread));
             test_dying_reap(&g_wbc_thread);
         }
-        spin_lock(&p->wb_lock);
-        p->wb_flushers--;          // the run stays staged: the first job lands it
-        spin_unlock(&p->wb_lock);
+        dev9p_wb_test_flight(w.f, DEV9P_FLIGHT_GIVEN_UP);   // the run stays: the first job lands it
         TEST_YIELD_UNTIL_SOFT(closer_now().jobs >= base.jobs + 2);
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
         p9_close_flush_quiet_for_test(false);
