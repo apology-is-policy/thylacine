@@ -28,6 +28,25 @@ struct Run {
     line_split: usize,
     polls: usize,
 }
+impl Run {
+    // When SA and then ME (or EOF) become visible, measured from the
+    // same question. The second answer tests the post-exit boundary.
+    fn fragment_due(&self) -> u64 {
+        let last = match mode() {
+            "board-partial-hup" => 3_200_000_000,
+            "board-slow-same" | "board-late-same" if !self.published => 6_000_000_000,
+            "board-slow-same" => 7_999_999_999,
+            "board-late-same" => 8_000_000_000,
+            _ => return self.now,
+        };
+        let delay = if self.pipes[&6].len() == 2 {
+            3_000_000_000
+        } else {
+            last
+        };
+        self.questions.last().unwrap().0 + delay
+    }
+}
 thread_local! { static RUN: RefCell<Run> = RefCell::new(Run::default()); }
 fn step<T>(f: impl FnOnce(&mut Run) -> T) -> T {
     RUN.with(|r| f(&mut r.borrow_mut()))
@@ -64,6 +83,9 @@ impl File {
 }
 impl Drop for File {
     fn drop(&mut self) {
+        if self.0 == b"test card stdin writer" {
+            assert!(CARD_WRITER.replace(false));
+        }
         if self.0 == [4] && mode().starts_with("board-") {
             step(|r| r.writer_closed = true);
         }
@@ -118,6 +140,10 @@ impl Write for File {
             match mode() {
                 "board-broken" => return Err(()),
                 "board-silent" => {}
+                "board-partial-hup" => {
+                    stdout.push_back(b"SA".to_vec());
+                    stdout.push_back(vec![]);
+                }
                 "board-stuck" | "board-fixture-stuck" if r.requests == 2 => {}
                 "board-wrong" => stdout.push_back(b"NO\n".to_vec()),
                 "board-final" if r.requests == 2 => stdout.push_back(vec![]),
@@ -178,6 +204,18 @@ impl PollSet {
                 }
                 if self.0.len() == 2 && self.0.contains(&3) && ((fd == 3) == r.lines_first) {
                     continue;
+                }
+                // A zero poll must not see a future fragment either.
+                if fd == 6 && r.requests != 0 {
+                    let wait = match timeout {
+                        PollTimeout::Zero => 0,
+                        PollTimeout::Millis(ms) => u64::from(ms) * 1_000_000,
+                    };
+                    let due = r.fragment_due();
+                    if due > r.now + wait {
+                        continue;
+                    }
+                    r.now = r.now.max(due);
                 }
                 events.push(Event {
                     fd,
@@ -306,7 +344,7 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
                 assert!(r.eof && r.pipes[&6].is_empty());
                 (71_000_000, 140_000_000, true)
             };
-            assert!(!cmd.input && cmd.inherited.is_empty());
+            assert!(cmd.input && cmd.inherited.is_empty());
             assert_eq!(
                 (cmd.caps, cmd.perm),
                 (T_CAP_HW_CREATE, T_SPAWN_PERM_MAY_POST_SERVICE)
@@ -330,6 +368,7 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
             if mode() == "board-server-spawn" {
                 return Err(());
             }
+            child.stdin = Some(File::card_writer());
             let stdout = r.pipes.entry(7).or_default();
             match mode() {
                 "board-sim-eof" => stdout.push_back(vec![]),
@@ -359,6 +398,9 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
 pub(super) fn check(pid: i32) -> Result<Option<ExitStatus>, ()> {
     step(|r| {
         assert!(!r.reaped.contains(&pid));
+        if pid == SERVER {
+            assert!(card_writer_live());
+        }
         let exit = match (pid, mode()) {
             (OWNER, "board-ask" | "board-ask-eof") => r.sleeping,
             (OWNER, "board-report") => r.now >= 201_000_000,
@@ -374,6 +416,7 @@ pub(super) fn check(pid: i32) -> Result<Option<ExitStatus>, ()> {
             (KEY, "board-key-exit" | "board-sim-key") => r.launches.contains(&SERVER),
             (KEY, "board-sim-end-key") => r.reaped.contains(&SERVER),
             (KEY, "board-watch-key") => r.published && r.sleeping,
+            (SERVER, "board-fixture-dies") => r.now > 3_200_000_000,
             (SERVER, "board-long") => r.now >= 4_501_000_000,
             (SERVER, "board-mid-exit") => r.requests == 2 && r.pipes[&6].len() == 1,
             (
@@ -479,6 +522,7 @@ fn start(
     } else {
         reader::rs_main()
     };
+    assert!(!card_writer_live());
     let run = step(std::mem::take);
     assert_eq!(run.reaped.len(), run.launches.len(), "{case}");
     assert_eq!(
@@ -575,9 +619,40 @@ fn revoke_before_publication() {
             assert_eq!(r.requests, 0);
         }
         if case == "board-silent" {
-            assert_eq!(r.now, 5_001_000_000);
+            assert_eq!(r.stop_times[0], (SERVER, 8_001_000_000));
         }
     }
+}
+
+#[test]
+fn one_deadline_for_a_split_confirmation() {
+    // At publication the owner can have one firmware query in flight
+    // and still owe a fresh one. A clean server exit needs a new check.
+    for (case, expected, elapsed) in [
+        ("board-slow-same", 0, 7_999_999_999),
+        ("board-late-same", 1, 8_000_000_000),
+    ] {
+        let (rc, r) = start(&ram(), case, 16, 6, false);
+        assert!(r.published && r.closed, "{case}");
+        assert_eq!(r.questions, [(1_000_000, false), (6_101_000_000, true)]);
+        assert_eq!(r.now - r.questions[1].0, elapsed);
+        assert_eq!(rc, expected, "{case}");
+        assert_eq!(r.stops, [OWNER, KEY]);
+    }
+}
+
+#[test]
+fn withdrawal_interrupts_an_incomplete_confirmation() {
+    let (rc, r) = start(&ram(), "board-partial-hup", 16, 6, false);
+    assert_eq!(rc, 1);
+    assert!(!r.published);
+    assert_eq!(r.requests, 1);
+    assert_eq!(r.stop_times[0], (SERVER, 3_201_000_000));
+    assert_eq!(r.stop_times[1], (OWNER, 4_201_000_000));
+    assert_eq!(r.stops, [SERVER, OWNER, KEY]);
+    assert!(event(|l| l
+        .messages
+        .contains("owner closed stdout before SAME")));
 }
 
 #[test]
@@ -637,7 +712,7 @@ fn challenge_during_service_and_again_after_exit() {
     assert_eq!(rc, 1);
     assert!(r.published);
     assert_eq!(r.requests, 2);
-    assert_eq!(r.stop_times[0], (SERVER, 7_001_000_000));
+    assert_eq!(r.stop_times[0], (SERVER, 10_001_000_000));
     assert_eq!(r.stops, [SERVER, OWNER, KEY]);
 }
 
@@ -1041,13 +1116,13 @@ fn rehearsal_owner_gets_only_the_protocol() {
     assert!(event(|l| l.messages.contains("QEMU ONLY")));
     let (rc, r) = start(&t, "board-fixture-stuck", 16, 6, false);
     assert_eq!(rc, 1);
-    assert_eq!(r.stop_times[0], (SERVER, 7_001_000_000));
+    assert_eq!(r.stop_times[0], (SERVER, 10_001_000_000));
     assert_eq!(r.stops, [SERVER, OWNER, KEY]);
 }
 
 #[test]
 fn owner_fixture_is_a_separate_ram_entry() {
-    for name in [card::QEMU_OWNER, "/chosen/thylacine,owner-scenario"] {
+    for name in [card::QEMU_OWNER, card::OWNER_SCENARIO, card::WARDEN_DIES] {
         let mut t = ram();
         t.props.insert(name.into(), vec![]);
         assert!(board::diagnostic(&t).is_err());
@@ -1077,6 +1152,53 @@ fn owner_fixture_is_a_separate_ram_entry() {
         let (rc, r) = start(&bad, "board-fixture", 0, 0, false);
         assert!(rc == 1 && r.launches.is_empty());
     }
+}
+
+// Sample the syscall boundary. The harness will unwind after this point.
+// Only a guest can demonstrate the kernel's close and the watcher's exit.
+pub(crate) fn abrupt_exit(status: i64) -> ! {
+    let now = step(|r| {
+        assert!(r.published && r.closed && card_writer_live());
+        assert!(r.reaped.is_empty() && r.stops.is_empty());
+        assert_eq!(r.questions, [(1_000_000, false), (2_001_000_000, false)]);
+        assert!(r.pipes[&6].is_empty());
+        r.now
+    });
+    std::panic::panic_any((status, now))
+}
+
+#[test]
+fn only_the_owner_fixture_can_abandon_a_live_server() {
+    let mut t = ram();
+    t.props.insert(card::QEMU_OWNER.into(), vec![]);
+    t.props.insert(card::WARDEN_DIES.into(), vec![]);
+    for (marker, scenario) in [
+        (vec![], None),
+        (vec![], Some(&b"stuck-after=3\0"[..])),
+        (vec![0], Some(&b"good\0"[..])),
+    ] {
+        let mut bad = t.clone();
+        bad.props.insert(card::WARDEN_DIES.into(), marker);
+        if let Some(s) = scenario {
+            bad.props.insert(card::OWNER_SCENARIO.into(), s.to_vec());
+        }
+        let (rc, r) = start(&bad, "board-fixture", 0, 0, false);
+        assert!(rc == 1 && r.launches.is_empty());
+    }
+    t.props
+        .insert(card::OWNER_SCENARIO.into(), b"good\0".to_vec());
+    // A fast comparison can finish before the fault. Never count that
+    // as a successful run of this scenario.
+    let (rc, r) = start(&t, "board-fixture", 0, 0, false);
+    assert_eq!(rc, 1);
+    assert!(r.reaped.contains(&SERVER));
+    assert!(event(|l| l
+        .messages
+        .contains("before the planned Warden exit")));
+    let exit = std::panic::catch_unwind(|| start(&t, "board-fixture-dies", 0, 0, false))
+        .err()
+        .expect("rehearsal returned without abrupt exit");
+    assert_eq!(exit.downcast_ref::<(i64, u64)>(), Some(&(1, 3_001_000_000)));
 }
 
 #[test]

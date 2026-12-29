@@ -12,7 +12,7 @@ use core::fmt::Arguments;
 mod tests;
 
 pub const SECOND: u64 = 1_000_000_000;
-/// The Warden gives the owner and the card's server 10 s each to start, and 5 s for the owner's word between them and it.
+/// The Warden gives the owner and cardfs 10 s each to start, then 8 s to confirm the slot before publication.
 pub const STARTING: u64 = 60 * SECOND;
 /// The session, the sizes, and some 5 MB on a bus that may be slow.
 pub const READING: u64 = 600 * SECOND;

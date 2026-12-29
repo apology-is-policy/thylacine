@@ -11,8 +11,13 @@ use libdriver::{resolve, BoundResources, DeviceNode, Manifest, NodeResources};
 
 pub(super) const QEMU_OWNER: &str = "/chosen/thylacine,qemu-owner";
 
+pub(super) const WARDEN_DIES: &str = "/chosen/thylacine,warden-dies";
+pub(super) const OWNER_SCENARIO: &str = "/chosen/thylacine,owner-scenario";
+
 pub(super) fn owner_fixture(t: &impl Tree) -> Result<bool> {
-    Ok(t.prop(QEMU_OWNER)?.is_some() || t.prop("/chosen/thylacine,owner-scenario")?.is_some())
+    Ok(t.prop(QEMU_OWNER)?.is_some()
+        || t.prop(OWNER_SCENARIO)?.is_some()
+        || t.prop(WARDEN_DIES)?.is_some())
 }
 
 pub(super) const QEMU_READ: &str = "/chosen/thylacine,qemu-read";

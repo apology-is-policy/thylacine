@@ -89,6 +89,10 @@ Behind the verdict it says whether anybody has the slot without a Warden (`alone
 clock, for the clock may be what was wrong. When the Warden ended first, it looks before it closes the session, for the close alone ends the server, with the pipe or without it (round 58, F2). It looks once while the card is served too, and says which of the two it saw then: a list that never
 had the server's name proves nothing by not having it later, and is said to say nothing, and so is one that was read where no card was served.
 The keeper of a shutdown lives on and is not meant.
+Of the reader's 60 seconds for startup, [[sub-warden]] allows 10 each
+for the owner and server and eight for a fresh confirmation before
+publication. Live challenges and the check after a clean exit each
+have the same eight-second bound. Any loss still voids the comparison.
 The whole run has one clock, which is looked at behind each call that may block and before anything is accepted. An answer that comes late is none, and a clock
 that shows 0, an earlier time or the same time twice voids the run, whatever it shows afterwards. The start has 60 s, the session with all reads 600 s, the end 60 s.
 `tools/board-read-card.py` makes the card's image and the line for `/board-read.card` in the RAM image (a salt and the two sizes). It has the pattern and the list of
