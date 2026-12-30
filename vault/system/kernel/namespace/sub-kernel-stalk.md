@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/POUNCE-DESIGN.md", "docs/FID-LIFECYCLE-DESIGN.md", "docs/DISTRO.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -476,7 +476,9 @@ obligations:
 `clone_walk_zero` of the handle's walkable form, and for a union handle a point-only
 `union_snap`, so the whole union stays reachable from it. It resolves nothing, so it asks for no
 search permission and crosses no mount. SYS_SPAWN_FULL_ARGV makes a child's root with it
-([[sub-kernel-syscall-dispatch]]). It once was a lookup of ".", which did both: it refused a
+([[sub-kernel-syscall-dispatch]]), and SYS_CHROOT and SYS_PIVOT_ROOT the caller's own when they are
+given a directory that is open ([[sub-kernel-territory]]): resolution walks from the root itself,
+where a mount's opened source is copied at each crossing. It once was a lookup of ".", which did both: it refused a
 directory the spawner may not search, and dropped the `noexec` mark of a mount on it, because the
 child's root was then the mounted one (audit round 2, B2-2). Witnesses: `spawn_root.a_union`,
 `spawn_root.the_directory_itself`.

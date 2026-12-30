@@ -59,7 +59,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md", "docs/BOARD-CARD-WARDEN.md"]
 created: 2026-08-01
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## CM4 firmware diagnostic from RAM (2026-12-29)
 
@@ -234,6 +234,8 @@ inputs, while `forage.sh` resolves and checks those inputs before a build.
 `MANIFEST` and `FORAGE_ROOT` isolate fixture tests; they are not permission to
 silently substitute downloaded bytes for a pinned archive. DOSBox and game
 baking follow the same configured input path as the existing toolchain.
+A download may name a `mirror` beside its `url`. `forage.sh` asks it only when the
+first address fails, and the pinned `sha256` decides about the bytes of either.
 
 The display-group `HALCYON_INTERACTION_QUALIFICATION` bool defaults off in all
 presets. Its environment shim is `THYLACINE_INTERACTION_QUALIFICATION`; the

@@ -308,6 +308,275 @@ booted. `default-smp1` is now `ci-smp-gate.sh`'s first row. A peer CPU is a
 rescue mechanism as well as extra concurrency, and a hazard a rescue mechanism
 hides is one the matrix can no longer observe.
 
+## B-6 engine review (2026-12-29, local branch `b6-engine`)
+
+Patch 0013 now includes the sixth review's corrections to site grants, worker ownership, cache partitioning, history and in-memory storage accounting.
+At `f9c1e724f`, applying the regenerated patch to the B-5 fork base `14deafb0b6` reproduced the overlay tree `6b318322e6`. Main reported four clean builds and green baselines in run 52492488627.
+Two end-to-end cases remain with Main.
+
+- The provisional address test (24) checks whether a website can replace the displayed address with a local file path while a page loads. It still passed with one check removed. By reading the code, Main found that a second check enforces the same restriction. That explanation still needs a run.
+- The navigation preload test (127) must show that only the process running the service worker asked about a page can take the preloaded response. The isolated checks below cover the decision only.
+
+Walk `fills-names` checks name accounting and the state after refusal using Cache Storage. Its script passed with a test double that charges bytes and rejected six wrong outcomes.
+The engine and `placetest.cpp` now share `WorkerOwnership.h`. All 11 compile-time assertions passed with GCC 14.2 on ARM64 using stand-in connections and site lists.
+They check the decisions in isolation. Main reviewed the callers and test expectations through `1e704ff4f`. In [run 52520682856](https://github.com/apology-is-policy/thylacine/actions/runs/52520682856) Main confirmed that all four builds compiled and all 153 walks passed, including `fills-names`.
+The job failed because test 24 missed its fault. The other 152 negative cases detected theirs. A negative run for cache names remains with Main.
+
+**Navigation identifiers (review follow-up).** A host that is itself a public suffix and a site below it must have distinct registrable domains whichever address the browser started with.
+The previous comparison treated them as one site in one direction. `NavigationIdentifierPolicy.h` now compares both registrable domains for equality.
+A standalone ARM64 check with substitute URL objects and libpsl 0.21.2 reproduced the error in one of 17 cases. All 17 passed after the change.
+Main reviewed `1260c30ee` and tagged the matching WebKit tree `00e0dc513d` as `b6-review7`. Review round 7 returned on December 29.
+
+**Engine verification.** [Run 52527157897](https://github.com/apology-is-policy/thylacine/actions/runs/52527157897) compiled the 11 worker assertions and passed all 17 navigation cases with WebCore's URL handling (`PLACE ok navigation: 0 wrong answers`).
+The four build logs contain no compiler errors. WALK, TAKEN, LITTER, KEEP, STORE, PLACE and CONFINE reported zero baseline failures. All 153 walks passed.
+The negative suite detected 152 cases and missed the provisional address case (24), as in run 52520682856. The overall job therefore failed.
+This run covered the Linux engine. Target-image verification and integration are still pending.
+
+**Self-review.** The worker check holds the connection during comparison. The navigation check borrows its inputs only for the call and clears both the number and navigation reference on refusal.
+I checked the patch against the generated sources and the changed call sites against the two decision tables. Neither table exercises a complete cross-process navigation.
+
+**Worker hosts.** A shared worker needs a website on top. The browser tries an eligible page process first.
+There are four places per pool for workers that need their own process. Both servers make at most one retry per unanswered start.
+Five new compile-time cases in `placetest.cpp` cover selection of shared workers waiting for a host.
+Self-review traced the pending key through both asynchronous replies, the lifetime of the detached work and the accounting on process exit.
+Applying 0013 to the B-5 base reproduced the generated source tree.
+
+**Origins and HTTP cache.** Main reviewed the worker engine changes at `2ef249712`. Website origins now round-trip through the URL parser.
+The 27 new PLACE rows include a trailing dot, which the URL parser keeps, and explicit default ports, which it drops.
+The `remembers` walk now asks one website to clear its HTTP cache, revisits a second website, then rechecks both the miss and the next hit on the first site.
+The fixture returned the expected counter and header in memory. Shell syntax, patch application and overlay comparison passed.
+Self-review followed the two worker registration sources and the single-origin cache deletion path.
+
+**Message ports and retained storage.** Main reviewed the origin and cache changes at `1a9809f42` and updated the test harness at `23f80951b`.
+The service worker paths for immediate and queued messages now share the same port delivery function.
+The linked registry table checks sender release, recipient claims, duplicate transfers and channel cleanup.
+`greeted` answers through a port sent before the navigation response. `shared-counter` tests two windows and a second script with a different embedder policy.
+`remembers` also loads a numbered HTML document as a main page. The quota walks require a working small index before large indexes are refused
+and check the exception and count for both long URLs and long integrity strings.
+
+The local HTTP fixture checks passed. Node ran the worker greeting over a real message channel with a stand-in client.
+The counter, index and cache scripts passed with test doubles. These checks cover the test logic only. Self-review followed the two port delivery paths,
+both manager removal paths and store shutdown. The generated tree and patch agree.
+Main's review of `b65a0db9d` caught a construction error before the engine run. The quota table now uses a default-constructible value for empty buckets.
+I checked the map's empty-value traits, insertion and return by strong reference.
+
+**Linux engine round 168.** Main reviewed `069eb1989`. [Run 52541854002](https://github.com/apology-is-policy/thylacine/actions/runs/52541854002)
+compiled all four builds, including the worker assertions. TAKEN, LITTER, KEEP, STORE, PLACE and CONFINE passed. The linked port, website and navigation tables had zero wrong answers.
+155 of 156 walks passed, including `greeted`, `shared-counter`, `fills-cache` and `fills-integrity`. The main page checks in `remembers` passed,
+but the first site still saw its original count after clearing the cache. The job failed. The negative suite reported 149 passes and four failures.
+Two involved the same cache walk (0 and 135). The index test missed case 129 and case 24 remains open.
+
+**Site names.** The curl port now uses the same suffix rules for hosts with and without a final DNS dot, keeping that dot in the site name.
+The new PLACE table pairs the two spellings for single-label, multi-label and private suffixes. It also checks the bare suffix and direct lookup.
+I checked the callers, string lifetimes, cache keys and empty results. Main reviewed the draft and caller list. Applying the patch to B-5 reproduced
+the generated source tree. The linked site table and target verification are pending.
+
+**Cache and index follow-up.** The HTTP cache now includes queued responses when clearing a site and orders writes with removal.
+`remembers` covers both a delayed clear and an immediate one after reading a fresh response. `fills-index` checks a small index first,
+then requests a single large index over 36 records to measure its keys in one operation.
+Self-review covered the selected directory, decoded key, header lifetime, pending queue, active write and completion order.
+The HTTP fixture and shell syntax passed. Node checked the 24-step history and scripts with a simulated cache, and the index test with a stand-in database.
+Patch application reproduced the generated source. Main reviewed `d205f2c6a` and `fbe6a5a77`.
+
+[Round 169](https://github.com/apology-is-policy/thylacine/actions/runs/52551125903) stopped at compile time. The snapshot map's 216-byte entry exceeded
+WebKit's 150-byte limit. No tests ran. Each entry now owns the header record by unique pointer. I checked the constructor, move into the handler,
+borrow during delivery and destruction on the main loop. The Linux rerun and target verification are pending.
+
+[Round 170](https://github.com/apology-is-policy/thylacine/actions/runs/52553571808) compiled all four builds. All 156 walks passed.
+In `remembers` the first site saw counts 3 and 5 after the two clears and the other kept 2. PLACE disagreed on the IPv6 expectation.
+The negative suite passed 151 of 153 checks. The corrected tests use `::1` for direct lookup and `[::1]` in a URL.
+The index walk waits for the lookup transaction to complete and checks the upgrade transaction's error by name with 20 records and four indexes.
+
+Main reviewed the test changes in `db5df9e49`. [Round 171](https://github.com/apology-is-policy/thylacine/actions/runs/52562196192)
+compiled all four builds. All seven baseline suites passed, including PLACE and 156 walks. The index walk reported
+`small found, large QuotaExceededError`. The separate negative suite passed 152 of 153 checks. Case 24 remains open with Main.
+
+**Worker lifetimes.** A service worker can retry activation when a page returns. An interrupted installation finishes against its own job.
+An unused host starts its idle check even if it arrived after the page left. Self-review covered callback order, worker and registration identity,
+the lifetime of the weak timer targets and the boundary between active installations and idle hosts.
+Seven new walks cover local cache use, a sandboxed page, idle shared and installing workers, a named localhost, deferred activation with four dedicated hosts,
+and another installation after the host leaves. Their 44 steps expanded in the shell. The fixture and JavaScript checks passed with stand-ins.
+The generated patch reproduced the source tree. The new walks still need a Linux engine run. Target verification is pending.
+
+**Cache Storage sizes.** Open indexes and cache names count toward site memory with both disk and memory stores.
+Varying header names and values count in each retained copy, with at most 256 names per record. A replacement keeps the larger of the incoming and retained sizes.
+I checked the order of the read, quota grant, recheck, index publication and write, plus error delivery to all pending opens.
+Main's review led to separate name listing and index admission, and ordered cache changes with a limit of 16 waiting operations.
+`saves-together` tests eight replacements and another eight with an intervening delete. `stores-vary` also deletes a cache by name after restart.
+The PLACE table counts names and values. The new `fills-vary` and `stores-vary` walks check the boundary, absence after refusal and reopening after a network restart.
+Shell syntax passed. The scripts distinguished 256 from the adjacent limits using a stand-in store. The patch reproduced the generated source tree.
+The linked table, the browser walks and target verification are pending.
+
+**Overlapping HTTP cache clears.** Each partition has one active pass and one waiting batch. Each request keeps its original scope.
+General walks include buffered headers. User clears drop matching queued writes and follow the active write. The curl task follows the accepted request's partition.
+Self-review covered origin selection, reentrant completion, queue ordering, the mapping lifetime and header range.
+The `clears-together` fixture and 11-step script passed with a stand-in cache. Four requests finished and the other site kept its count.
+The generated patch reproduced the source tree. Engine and target verification are pending.
+
+**Linux round 172 and cache reloads.** Run `52571903478` at `f1228fda2` built all four configurations. The six other baseline suites passed,
+including PLACE. Of 168 walks, 165 passed, including all 12 runs of the new walks. Both `stores` runs and `stores-framed` reported a cache error.
+The separate negative suite passed 147 of 153 checks. Five depend on these baselines. Case 24 remains with Main.
+
+On last release the in-memory cache now gives up its records together with their index. Its next user starts empty and can save the same address.
+Disk caches retain their files. Self-review covered the last reference, size accounting, the active change and its generation during reopen,
+and completion of pending opens during destruction. The `stores.html` script reproduced the observed write error with a stand-in store.
+The new `reopens-cache` walk passed two reloads with the corrected stand-in and distinguished missing and stale readbacks.
+Shell syntax, patch replay and the comparison of other platforms' code passed. Linux verification of the fix and target verification are pending.
+
+**Linux round 173.** Main reviewed `7768b6d9b`. The engine tree for `b6-review9` matches the regenerated patch.
+Run `52581703789` completed both engine and both walk builds. All seven baseline suites passed. All 170 walks passed, including
+both `stores` runs and `stores-framed`. In both modes `reopens-cache` found only session storage, local storage and the database
+after each reload, then read the new response and its replacement (`one then again`). The separate negative suite passed
+152 of 153 checks. Case 24 remains with Main and the overall job failed. Target verification is pending.
+
+**Cache requests.** Self-review covered URL handling in `cacheStorageRetrieveRecords`, `cacheStorageRemoveRecords` and
+`cacheStoragePutRecords`, and both the index match and store result in `queryCaches`. An all-records request still accepts a null URL.
+`idle-shared` now observes the live host before the page leaves.
+`leaves-shared` retains departure during startup. The shell checks and patch replay passed. Linux and target verification are pending.
+
+**Installation after the requester leaves.** Only a job already assigned to the starting or installing worker continues.
+Self-review covered loss of the connection or requesting worker, queue and worker identity, one install event, host loss and the original deadline.
+`installs-without-page` closes the requesting process and waits for activation in the older window. In `updates-without-page` a worker requests its own update.
+The page leaves for 25 seconds and asks the new version for an answer on return. The 13 steps expanded in the shell.
+The server scripts and JavaScript checks passed with stand-in clients and timers. Patch replay and comparison of other platforms' code passed.
+Linux and target verification are pending.
+
+**Disk cache queues and cache names.** Each disk cache uses one of four process-wide serial queues, as do background fetch stores.
+Self-review covered ordering across a reopen, callback queue ownership, the path from listing background fetches to store creation and the two salt files.
+The 1024-name limit applies to new names. The `many-caches` script checked listing, reopening, refusal and replacement with stand-in stores.
+It passed at 1024 and distinguished both adjacent limits. Shell syntax, patch replay and the comparison of other platforms' code passed.
+Linux and target verification are pending.
+
+**Cache changes in transit.** A process holds a reference through each change and queues later changes for that cache.
+The site has a separate allowance for changes in the network process. Self-review covered worker transfer, lock scope, old replies after disconnect,
+waiting versus active charges, synchronous completion, and references returning before idle close. Removing a name leaves live handles counted.
+The `saves-forty`, `saves-before-leaving` and `many-caches` scripts passed with stand-ins and distinguished missing bodies and early release.
+The Linux driver measures thread growth across 1024 opens. Patch replay and comparison of other platforms' code passed.
+Linux thread counts, engine runs and target verification are pending.
+
+**Review of in-flight changes.** Main's review changed input accounting from the site to each connection. A large save in one process
+leaves another process's allowance available. Input is charged once until completion. Replacements use the preceding request without its response body.
+Self-review covered the ordinary full read, header identity and bounds, completion after disconnect and the interval between an open reply and its reference.
+The storage lock now spans that interval. Patch replay and comparison of other platforms' code passed. Linux and target verification are pending.
+
+**Cache size and retry checks.** Cache sizes now arrive one at a time as numbers. Disk index reads stop at the available memory.
+A refusal reuses the measured room briefly. Cache releases allow an immediate retry. Last release also removes the empty connection list.
+Self-review covered removal during a count, outstanding replies, memory stores at origin retirement and the second check before publishing an index.
+`fills-disk-index` checks the limit and a save after deletion. `reuses-cache-name` checks the old and new handles after a delete and open in one turn.
+Patch replay, comparison of other platforms' code and shell syntax passed. Linux and target verification are pending.
+
+**Network restarts and cache recovery.** Dedicated hosts release shared workers when their network process stops. A declined connection releases its unused host.
+Main reviewed the cache scans and requested that the measured room also cover an index that stops early. Both paths now reuse the count for the same interval.
+Self-review covered store identity during an explicit stop, pool changes during shutdown, duplicate replies and the test profile boundary.
+`restarts-shared` checks the host count on both sides of a network stop. `repairs-cache` replaces a shortened body between browser starts.
+Patch replay, comparison of other platforms' code, shell syntax and stand-in checks passed. The fixture refused to change a different body.
+Linux engine and target runs are pending.
+
+**Linux round 174 (52600094684).** Compilation stopped in `WebCacheStorageConnection::batchDeleteOperation`.
+The queued lambda owns its query options by value and needs the complete definition. Added the direct WebCore include inside the port guard.
+Self-review and patch replay confirmed this one-line engine change. Runtime checks await the next build.
+
+**Linux round 175 (52601622126).** Main reviewed the include fix at `d58150fdd`. The tree of `b6-review10a` matches the regenerated patch.
+Both engine builds and both walk builds completed. All seven baseline suites passed, including 183 of 183 walks.
+Installation and update finished after the requester left. The shared worker host count went from one to zero across a network restart.
+At 1024 caches the network process went from 7 to 7 threads in memory and 10 to 14 on disk.
+Both modes read back all 40 saves and kept the old and new handles separate after reusing a name.
+The next page read all eight saves. On disk, 31 long addresses fit. After the next save was refused, deleting one let that save succeed.
+A shortened body gave a miss on the second start and its replacement was readable.
+The separate negative suite passed 166 of 172 checks, including case 24. Cases 138, 141, 142, 144, 148 and 150 remain with Main.
+The overall job failed. Target verification is pending.
+
+**Replacing external cache bodies.** Disk writes retire the old name before creating the next body or switching to an inline response.
+Self-review covered file ownership, queue order and short writes. A private mapping on the development Mac retained all old bytes across both changes.
+`reads-during-save` checks twelve complete responses and the network process identity. `saves-inline` checks the value and the absence of a body file.
+Patch replay, other-platform comparison, shell syntax and stand-in checks passed. Linux engine and target checks are pending.
+
+**Cache lifetime and partial saves.** Retired names now survive in-progress opens and changes. Storage reset separates old size replies from the next count.
+A disk replacement can use the live index when its header is missing. A failed batch returns the positions of individual errors.
+Self-review covered credit, partial writes, callback lifetime, repeated references and quota manager teardown.
+`opens-while-removed` exercises two windows. `leaves-during-start` and `leaves-before-reply` exercise requester departure during script startup and before promise settlement.
+Patch replay, other-platform comparison, shell and server syntax and stand-ins for both open orders and both registration steps passed.
+Linux engine and target checks are pending.
+
+**Cache reads across origins.** Each origin sends one cache read at a time to the shared queues. A waiting read holds only the request.
+The page process queues additional reads after 64 in flight or its byte allowance. Changes use their own allowance and keep per-cache order.
+Self-review covered independent accounting, progress for a large request, connection loss, removed handles, synchronous replies, internal lookups and reset.
+`reads-beside` checks 3200 reads and a second site's response. Stand-ins verified the startup signal and distinguished a missing answer and both sides of the time limit.
+The timing claim awaits the Linux run. Patch replay, comparison of other platforms' code and shell and fixture syntax passed. Target checks are pending.
+
+**Stored Blob times and worker cache replies (December 30).** Patch 0009 now converts file times directly to the whole system second.
+This addresses S29-807, where the second run could fail to read a saved Blob. Patches 0010 through 0013 replayed unchanged over that edit.
+The worker can start cache requests on an established connection and receive replies while its host page is busy.
+Self-review covered concurrent sends, per-cache order, closure after reservation, the last reference, late replies and a stopped worker.
+Patch replay and comparison of the other platforms' code passed. The repeated Blob read and the busy-page check await runtime verification.
+
+**Reads across frames.** A site's origin managers now take turns on the same queue, including the first disk scan for an open or a change.
+A lookup that needs to open a cache uses its existing turn. `Cache.keys()` uses the header path and leaves separate body files unopened.
+Self-review covered shared quota keys, closure, removed names, an active scan across reset, nested opens, inline replies and release of the final turn.
+Patch replay and comparison of the other platforms' code passed. Linux and target checks are pending. A single read can still cover an entire cache.
+
+**Outstanding opens.** A connection can have up to 64 MiB of cache opens waiting or in progress, counting 256 bytes and the name per request.
+Self-review followed the charge through early replies, a scan shared by several opens, a cancelled wait and a reset during the scan.
+Patch replay and comparison of the other platforms' code passed. Linux and target checks are pending.
+
+**Failed saves and disk cleanup.** The initial cleanup released the index entry and charge for every failed write. The replacement rule below supersedes that behavior.
+The disk queue attempts to remove both files. Complete scans check for unused separate bodies. Cache removal includes unreadable entries.
+A filesystem that refuses deletion can still leave files behind. The design records lookup timing and the need to retry a save when an open delays space recovery.
+Self-review covered partial batches, resets, incomplete directory listings, failed opens and unlinks, and removal with or without a loaded index.
+Stand-ins passed 15,120 directory order and mode cases, two partial listings and 216 batch accounting cases.
+Patch replay and comparison of the other platforms' code passed. Linux and target checks are pending.
+
+**Test-only storage operations (December 30).** The port requires `AllowTestOnlyIPC` to clear or inspect the cache representation or reset the quota update for testing.
+Self-review covered both storage and web-process network message lists. WebKit's message parser confirmed the two annotation changes.
+The patch replay passed. Runtime verification of this change is pending.
+
+**Publishing the cache list.** A complete sibling file replaces the list by rename. Removing the last name writes a count of zero so clearing site data still finds a cache held by a page.
+Self-review covered absence, incomplete reads, malformed counts and names, trailing data, short writes, failed flush or rename and both callers' error paths.
+Patch replay and comparison of the other platforms' code passed. Linux and target checks are pending.
+
+**Retiring unlisted disk caches.** The first successful cache-list read schedules one removal per unlisted cache UUID on its existing disk queue.
+Self-review covered partial lists, names without directories, repeated names across partitions, non-directory entries, a second manager and memory storage.
+Removals share the four disk queues. There is no separate per-site limit for cleanup. Only the listed names enter the first count.
+Patch replay and comparison of the other platforms' code passed. Linux and target checks are pending.
+
+**Settling a batch of cache writes.** A replacement that fails while the record file may remain restores its previous index entry.
+Each position has a distinct key. The disk charge covers the larger size until completion, and the previous index remains counted.
+Self-review covered repeated matches, a queued deletion, a reset, a smaller replacement, mixed results and the synchronous memory store.
+Patch replay and comparison of the other platforms' code passed. Linux and target checks are pending.
+
+**Measuring caches.** Each disk scan for the initial size takes one turn in the site's read queue.
+Self-review covered removal before and during a turn, reset, connection loss, an intervening open and a save waiting for space.
+Patch replay and comparison of the other platforms' code passed. Linux and target checks are pending.
+
+**Request sites.** One site comparison covers the network task, redirects and downloads on Thylacine.
+Self-review covered sibling hosts, public suffixes, both directions and addresses without hosts.
+Added compile-time checks and WebCore URL cases in `placetest.cpp`. Patch replay and comparison of the other platforms' code passed.
+Compilation, Linux and target checks are pending.
+
+**Main-page HTTPS upgrades.** An upgrade lookup requires the current request and first party to have hosts in the same site.
+Self-review traced a main-frame redirect through the document loader, the network loader and the replacement curl request, plus standalone downloads and preconnects.
+Added compile-time and WebCore URL checks. Patch replay and comparison of the other platforms' code passed. Compilation, Linux and target checks are pending.
+
+**First navigation question.** A browser request keeps its number and its contents through the first policy decision, including a change of process.
+Self-review followed the main frame and process checks, the address passed to the window, the stored navigation and the request sent to a new process.
+The linked test now uses WebCore requests for bodies, headers, parsed URLs, direct loads, upgrades, exceptions and subsequent questions.
+Patch replay and comparison of the other platforms' code passed. Compilation, Linux and target checks are pending.
+
+**Local file approval.** The asynchronous policy reply checks the asking process's place before recording a file approval.
+Self-review traced a fresh file load, navigation within the same directory, history and transfer to a new process.
+Patch replay and comparison of the other platforms' code passed. Linux and target checks are pending.
+
+**Main-page request fields.** A process change skips the usual setup for a continuing request. The browser now supplies the main-page flag
+and first party after an HTTP upgrade or direct web load. The first question also clears four fields specific to page actions, even on an equal request.
+Self-review traced the frame loader, policy client and process change. The request table covers all three site dispositions, bodies, upgrades,
+equal requests, later fragments and page actions. The design records the space needed to replace the cache list.
+Patch replay and comparison with the port header passed. Compilation, Linux and target checks are pending.
+
+**First questions for browser loads.** History, reload, local files and supplied content now clear the same four page action fields as direct browser loads.
+Their requests retain their existing handling. Self-review traced page navigation creation, same-document actions and a window opened by a page.
+The navigation table checks the fields and request preservation for those paths, later questions and redirects.
+Patch replay and comparison with the port header passed. Compilation, Linux and target checks are pending.
+
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 
 | Phase | What | Exit |
