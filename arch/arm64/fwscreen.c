@@ -16,6 +16,7 @@
 
 #include <thylacine/dtb.h>
 #include <thylacine/extinction.h>
+#include <thylacine/fault_test.h>
 #include <thylacine/fwpicture.h>
 #include <thylacine/logscreen.h>
 #include <thylacine/mmio_handle.h>
@@ -97,6 +98,9 @@ static const char *find(struct fwp_mail *m) {
         .get = get, .set = set, .handed_over = sweep, .taken_back = sweep, .now = now, .pause = pause, .is_ram = is_ram, .is_kept = is_kept,
         .page = g_page, .page_bus = g_regs.page_bus, .ram_bus = g_regs.ram_bus, .ram_pa = g_regs.ram_pa, .ram_size = g_regs.ram_size,
     };
+#ifdef THYLACINE_FAULT_TEST_screen_of_qemu
+    fault_test_screen_of_qemu(m);
+#endif
     return 0;
 }
 

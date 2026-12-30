@@ -17,6 +17,7 @@ code:
   - tools/test-fwpicture.py
   - tools/test-logscreen.py
   - tools/bake-logfont.py
+  - tools/logpicture.py
 audit: hard
 guarded-by: [inv-i12, inv-i15, inv-i27, inv-i34]
 validated-by: [prose, gate-smp]
@@ -120,7 +121,10 @@ of 64 stores.
 
 ## Seams
 
-- QEMU's `raspi4b` does not know the question for the display's id, so nothing but a kernel for tests gets a picture there.
+- QEMU's `raspi4b` does not know the question for the display's id and names the picture by the CPU's address. A kernel built with `THYLACINE_FAULT_TEST=screen_of_qemu`
+  makes a board's answers of these two (`fault_test_screen_of_qemu`), and can fall silent at the first question or at the picture's. With it `tools/board-boots.py --screen` starts five such boards
+  and reads the picture back as text by the kernel's own letters (`tools/logpicture.py`): the log, the last words of a stop before and behind the thread's start, a lost question, an unknown end, a picture given back.
+  No other rule is changed for it, and none in a kernel for a board.
 - A handover of the display to a driver is not designed (BOARD-SCREEN-DESIGN 6).
 
 ## Caveats

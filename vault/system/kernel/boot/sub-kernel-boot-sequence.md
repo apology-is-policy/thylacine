@@ -488,6 +488,9 @@ why, on a board whose devices do not reach everything ([[sub-kernel-devmem]]).
 find no tree that was read, so it says that nothing was wiped. The boot must stop there, again with
 `  tests:` absent: it is the one check that the answer of `dtb_wipe_seeds` is acted on.
 
+**A variant for a monitor (2026-12-30).** `screen_of_qemu` has the firmware of QEMU's Raspberry Pi 4 answer as a board's does, for `tools/board-boots.py --screen` ([[sub-kernel-fwscreen]]); `screen_gone`, a fault, is in
+`tools/test-fault.sh`.
+
 **Two variants that are no faults (2026-12-28).** `machine_off` and `machine_reboot` write the word to
 `power_write` as the kernel itself ([[sub-kernel-power]]). Such a kernel prints no extinction, so
 `tools/test-fault.sh` has neither; `tools/board-boots.py --ends` asks the emulator how the machine

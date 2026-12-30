@@ -166,7 +166,8 @@ than a screen of 7200 cells, and `keep()` writes into both:
   its ends, and that nothing goes on behind a picture nobody can vouch for), the cells against a picture in memory, planted faults.
 - **QEMU's `raspi4b`** has a graphic console: the picture is dumped and read back as text. It has not all the tags: 10.0.11 counts one display,
   does not know the display's id, calls an unknown tag answered, with length 0, and gives nothing back when it is told to. Its picture's memory lies elsewhere than the unit's. What
-  it needs beside the rules above is in a kernel for tests alone; no rule for the board is made weaker for it.
+  it needs beside the rules above is in a kernel for tests alone; no rule for the board is made weaker for it. That is `THYLACINE_FAULT_TEST=screen_of_qemu`, two answers changed behind QEMU's back, and
+  `tools/board-boots.py --screen` reads the picture of five such boards back, letter by letter.
 - **The setting, on the host and in the suite:** the word once; absent; another value; the word twice alike; the word and another value in both orders; the name inside another word's value; longer and shorter by a
   character; cut by the end of the read. Only the first draws.
 - **The kernel's suite:** the painter behind a ring that runs away, places never
