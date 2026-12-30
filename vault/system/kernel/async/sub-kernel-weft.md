@@ -398,6 +398,13 @@ threads of one guest mapping the same fid each build a binding from a distinct
 identifier; exactly one wins, and the loser tears its own down and returns the
 winner's address.
 
+**A batch of the reaper meets no fork.** It takes the space's lock plainly, under the registry's, where it could not
+wait for a fork's copy ([[sub-kernel-addrspace]], `addrspace_lock_change`). It never has to: what it unmaps or refills is lent
+memory (`VMA_FLAG_SHARED_IN`), and no copy of a space begins while `shared_map_pages` counts any. After a
+refill the zero pages are the client's ordinary memory, and the sweep has let the binding go; the close that unmaps them holds
+copies off. The leaves that `weft_reap_leaves_ahead` takes down before the batches are another matter: by then the client's own memory
+may lie there, so it drops the registry's lock and holds copies off itself.
+
 **The reaper's order** is registry lock, then the process table, then the
 target's address-space lock -- but never the space's lock under the table lock.
 The find, under the table lock, matches the pid, gates ALIVE and PINS the space

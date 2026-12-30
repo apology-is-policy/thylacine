@@ -1,7 +1,7 @@
-From 2635e0f308ee844dda7b126c13443578cf7c6102 Mon Sep 17 00:00:00 2001
+From a7e0db3c1224ed33656a4ea4cd1d4eb701c9926a Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
 Date: Tue, 13 Oct 2026 13:27:56 +0200
-Subject: [PATCH] thylacine: B-2e3 Wasm's BBQ and OMG on, synchronized by
+Subject: [PATCH 6/8] thylacine: B-2e3 Wasm's BBQ and OMG on, synchronized by
  SYS_ICACHE_SYNC_SPACE
 
 Every JIT tier now runs at run time: the OS(THYLACINE) force-off of
@@ -152,10 +152,10 @@ index 33140a3ea1..49fae138e4 100644
  
      
 diff --git a/Source/JavaScriptCore/wasm/js/WasmToJS.cpp b/Source/JavaScriptCore/wasm/js/WasmToJS.cpp
-index 59662940cf..76c50e4f91 100644
+index 4645a296ef..323d51e398 100644
 --- a/Source/JavaScriptCore/wasm/js/WasmToJS.cpp
 +++ b/Source/JavaScriptCore/wasm/js/WasmToJS.cpp
-@@ -527,7 +527,7 @@ Expected<MacroAssemblerCodeRef<WasmEntryPtrTag>, BindingFailure> wasmToJS(const
+@@ -530,7 +530,7 @@ Expected<MacroAssemblerCodeRef<WasmEntryPtrTag>, BindingFailure> wasmToJS(const
          jit.farJump(GPRInfo::returnValueGPR, ExceptionHandlerPtrTag);
      }
  
