@@ -130,6 +130,8 @@ worth nothing.
 owner may keep that in a file. The renderer of the screen turns that copy off when the machine is
 started with `thylacine.display=gpu` (DISPLAY-MODES.md 1b), which the Mac app does. On a machine
 whose console is the serial line the phrase is shown on it, because there is no other place.
+A board whose card has the kernel's text on a monitor (BOARD-SCREEN-DESIGN.md) shows it there too,
+until the program erases the screen, which that text obeys.
 
 ## 5. The build
 

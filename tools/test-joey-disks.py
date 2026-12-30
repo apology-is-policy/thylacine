@@ -62,9 +62,9 @@ MUTANTS = [
     ("a-bad-word-in-silence", "if (at != -1 && s <= 0)", "if (s == 0)", "a thylacine.commit-interval=86401:"),
     ("the-kernel-joins-lines", " || c == '\\n'", "", BOTH),
     ("the-kernel-reads-to-a-nul", " || c == 0;", ";", BOTH),
-    ("the-kernel-takes-the-last-of-two", "if (words != 1) return false;", "if (words == 0) return false;", BOTH),
+    ("the-kernel-takes-the-last-of-two", "name, &at) != 1) return false;", "name, &at) == 0) return false;", BOTH),
     ("the-kernel-takes-what-is-cut", "digits == 0 || at == BOOTARGS_READ", "digits == 0", BOTH),
-    ("the-kernel-reads-on", "    if (len > BOOTARGS_READ) len = BOOTARGS_READ;\n", "", BOTH),
+    ("the-kernel-reads-on", "    if (len > BOOTARGS_READ) len = BOOTARGS_READ;\n    u32 at = 0;\n", "    u32 at = 0;\n", BOTH),
     ("the-kernel-takes-any-end", "    if (at < len && !bootargs_blank(args[at])) return false;\n", "", BOTH),
     ("the-kernel-takes-no-digit", "if (digits == 0 || at", "if (at", BOTH),
     ("the-kernel-has-another-limit", "if (v >= limit) return false;", "if (v > limit) return false;", BOTH),
@@ -120,7 +120,8 @@ def main():
             try: behind_the_boot(joey.replace(old, new))
             except AssertionError as e: print("PASS " + name + ": " + str(e), flush=True)
             else: raise SystemExit("FAIL " + name + ": nobody saw it")
-    kernel = cut((ROOT / "lib/dtb.c").read_text(), "static bool bootargs_blank(u8 c) {", "static bool dtb_bootargs(")
+    kernel = cut((ROOT / "kernel/include/thylacine/dtb.h").read_text(), "enum dtb_word {", "enum dtb_word dtb_bootargs_word(") \
+        + cut((ROOT / "lib/dtb.c").read_text(), "static bool bootargs_blank(u8 c) {", "static bool dtb_bootargs(")
     template = (ROOT / "tools/host-tests/joey-disks.c").read_text()
     assert template.count("/* ACTUAL_DISKS */") == 1 and template.count("/* ACTUAL_KERNEL */") == 1
     cc, extra = sanitizer_cc.select(a.logs, a.sanitize)

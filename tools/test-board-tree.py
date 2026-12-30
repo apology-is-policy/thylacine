@@ -44,13 +44,14 @@ hold 0+1000
 keep linux,cma reusable 0
 keep nvram@0 nomap 1 3ef750a0+1b4
 keep nvram@1 nomap 1 3ef74e60+200
-reach soc 0+40000000 fc000000+3800000
-reach emmc2-bus@fe000000 0+fc000000
+reach soc c0000000>0+40000000 7c000000>fc000000+3800000
+reach emmc2-bus@fe000000 0>0+fc000000
 kind arm,pl011 fe201000+200
 each arm,pl011 fe201000+200
 kind brcm,bcm2835-aux-uart fe215040+40
 kind brcm,bcm2835-aux fe215000+8
 clock aux@7e215000 0
+mailbox mailbox@7e00b880
 kind arm,gic-400 ff841000+1000 ff842000+2000 ff844000+2000 ff846000+2000
 each arm,gic-400 ff841000+1000
 kind brcm,bcm2711-rng200 fe104000+28
@@ -135,6 +136,8 @@ def boards() -> dict[str, tuple[bytes, str]]:
     def below(ranges: str) -> bytes:
         """The host behind a bus with these windows."""
         return blob(ways, (host, f"bus {{ #address-cells = <2>; #size-cells = <2>; ranges = <{ranges}>; {host} }}; "))
+    boxes = """/dts-v1/; / { box { phandle = <1>; #mbox-cells = <0>; }; dev { mboxes = <1>; }; };"""
+    reach = "/dts-v1/; / { #address-cells = <2>; #size-cells = <2>; bus { #address-cells = <2>; #size-cells = <2>; ranges = <1 0 0 1 0 0 1>; }; };"
     ticks = """/dts-v1/; / { osc { phandle = <1>; #clock-cells = <1>; }; dev { clocks = <1 6>; }; };"""
     four = ("#interrupt-cells = <3>;", "#interrupt-cells = <4>;"), ('"arm,gic-400"', '"arm,gic-v3"')
 
@@ -241,6 +244,23 @@ def boards() -> dict[str, tuple[bytes, str]]:
         "clock-of-no-clock": (blob(ticks, ("#clock-cells = <1>;", "")), ""),
         "clock-of-nobody": (blob(ticks, ("<1 6>", "<2 6>")), ""),
         "clock-twice": (blob(ticks, ("clocks = <1 6>;", "clocks = <1 6>; clocks = <1 6>;")), ""),
+        "mailbox": (blob(boxes), "mailbox box"),
+        "mailbox-of-two": (blob(boxes, ("mboxes = <1>;", "mboxes = <1>, <1>;")), ""),
+        "mailbox-with-a-number": (blob(boxes, ("mboxes = <1>;", "mboxes = <1 0>;"), ("#mbox-cells = <0>;", "#mbox-cells = <1>;")), ""),
+        "mailbox-counted-with-one-cell": (blob(boxes, ("#mbox-cells = <0>;", "#mbox-cells = <1>;")), ""),
+        "mailbox-of-no-mailbox": (blob(boxes, ("#mbox-cells = <0>;", "")), ""),
+        "mailbox-of-nobody": (blob(boxes, ("mboxes = <1>;", "mboxes = <2>;")), ""),
+        "mailbox-twice": (blob(boxes, ("mboxes = <1>;", "mboxes = <1>; mboxes = <1>;")), ""),
+        "reach-that-wraps-at-the-device": (blob(reach, ("ranges = <1 0 0 1 0 0 1>;", "dma-ranges = <0xffffffff 0xfffff000 0 0 0 0x2000>;")), "reach bus bad"),
+        "reach-to-the-devices-last-byte-but-one": (blob(reach, ("ranges = <1 0 0 1 0 0 1>;", "dma-ranges = <0xffffffff 0xfffff000 0 0 0 0xfff>;")), "reach bus fffffffffffff000>0+fff"),
+        "reach-cut-twice": (blob(reach, ("ranges = <1 0 0 1 0 0 1>;", "dma-ranges = <0 0x1000 0 0x20000 0 0x8000>;"),
+                                 ("bus {", "far { #address-cells = <2>; #size-cells = <2>; dma-ranges = <0 0x20000 0 0x80000 0 0x20000>; }; bus {")),
+                            "reach bus 1000>20000+8000\nreach far 20000>80000+20000"),
+        "reach-cut-by-two-buses": (blob(reach, ("bus { #address-cells = <2>; #size-cells = <2>; ranges = <1 0 0 1 0 0 1>; };",
+            """outer { #address-cells = <2>; #size-cells = <2>; dma-ranges = <0 0x2000 0 0x40000 0 0x8000>;
+             middle { #address-cells = <2>; #size-cells = <2>; dma-ranges = <0 0x700000 0 0x1000 0 0x8000>;
+              inner { #address-cells = <2>; #size-cells = <2>; dma-ranges = <0 0x9000000 0 0x6ff000 0 0x5000>; }; }; };""")),
+            "reach outer 2000>40000+8000\nreach middle 701000>40000+7000\nreach inner 9002000>40000+3000"),
         # gpu_mem=128 instead of 76: the low bank ends where firmware says.
         "uconsole-cm4-gpu128": (blob(cm4, ("0x3b400000>,", "0x38000000>,")), "bank 0+38000000\nbank 40000000+bc000000"),
         "uconsole-cm4-empty-bank": (blob(cm4, ("reg = <0x0 0x00000000 0x3b400000>,", "reg = <0 0 0>, <0x0 0x00000000 0x3b400000>,")),
@@ -398,12 +418,12 @@ def up(bus: Node, start: int, size: int) -> int:
 CUT: collections.Counter = collections.Counter()     # what the random trees made of it
 
 
-def let_through(bus: Node, start: int, size: int) -> tuple[int, int]:
-    """Where the CPU sees what a device on `bus` means by [start, start + size), as far as the buses above let it through."""
+def let_through(bus: Node, start: int, size: int, cut: int = 0) -> tuple[int, int, int]:
+    """Where the CPU sees what a device on `bus` means by [start, start + size), as far as the buses above let it through, and how much of its beginning they do not."""
     if start + size > TOP:
         raise Bad
     if bus.parent is None:
-        return start, size
+        return start, size, cut
     (own, span), (there, rest) = bus.widths(), bus.parent.widths()
     ranges = bus.prop("dma-ranges")
     if there not in (1, 2, 3) or rest not in (1, 2):
@@ -415,10 +435,10 @@ def let_through(bus: Node, start: int, size: int) -> tuple[int, int]:
         mine = [(max(c, start), min(c + n, start + size), p - c) for c, p, n in windows]
         first = next(((a, b, by) for a, b, by in mine if a < b), None)
         if first is None:
-            return 0, 0
+            return 0, 0, 0
         CUT["whole" if first[:2] == (start, start + size) else "cut", "PCI" if there == 3 or own == 3 else "a bus"] += 1
-        start, size = first[0] + first[2], first[1] - first[0]
-    return let_through(bus.parent, start, size)
+        start, size, cut = first[0] + first[2], first[1] - first[0], cut + first[0] - start
+    return let_through(bus.parent, start, size, cut)
 
 
 def reaches(bus: Node) -> list[str]:
@@ -429,9 +449,12 @@ def reaches(bus: Node) -> list[str]:
         there, rest = above.widths()
         if not {own, there} <= {1, 2, 3} or not {span, rest} <= {1, 2}:
             raise Bad
-        for _, start, size in numbers(bus.prop("dma-ranges"), own, there, span):
-            start, size = let_through(above, start % (TOP + 1), size) if size else (0, 0)
-            out.append(f"{start:x}+{size:x}" if size else "none")
+        for dev, start, size in numbers(bus.prop("dma-ranges"), own, there, span):
+            dev %= TOP + 1
+            if dev + size > TOP:
+                raise Bad
+            start, size, cut = let_through(above, start % (TOP + 1), size) if size else (0, 0, 0)
+            out.append(f"{dev + cut:x}>{start:x}+{size:x}" if size else "none")
     except Bad:
         out.append("bad")
     return out
@@ -659,16 +682,16 @@ def ways(order: list[Node], every: list[Node], gic: Node | None) -> list[str]:
     return lines
 
 
-def clock(node: Node, every: list[Node]) -> str:
-    """Who gives a node its one clock, and which of that one's it is."""
-    row, one = node.prop("clocks"), cells(1, 1)
+def provided(node: Node, every: list[Node], what: str, width: int) -> str:
+    """Who gives a node its one clock, and which of that one's it is; or its one mailbox, which has no number."""
+    row = node.prop({"clock": "clocks", "mailbox": "mboxes"}[what])
     handles = [(n, n.prop("phandle")) for n in every]
-    if row is None or len(row) != 8 or any(h is not None and len(h) != 4 for _, h in handles):
+    if row is None or len(row) != 4 + 4 * width or any(h is not None and len(h) != 4 for _, h in handles):
         raise Bad
     those = [n for n, h in handles if h == row[:4]]
-    if len(those) != 1 or row[:4] in (bytes(4), b"\xff" * 4) or those[0].prop("#clock-cells") != one:
+    if len(those) != 1 or row[:4] in (bytes(4), b"\xff" * 4) or those[0].prop({"clock": "#clock-cells", "mailbox": "#mbox-cells"}[what]) != cells(width, 1):
         raise Bad
-    return f"clock {those[0].name or '/'} {int.from_bytes(row[4:], 'big')}"
+    return f"{what} {those[0].name or '/'}" + (f" {int.from_bytes(row[4:], 'big')}" if width else "")
 
 
 def processors(root: Node) -> list[str]:
@@ -749,10 +772,11 @@ def model(tokens: list[tuple], reserve: list[tuple[int, int]]) -> tuple[str, lis
             lines.append(line(node, every, gic))
         except Bad:
             pass
-        try:
-            lines.append(clock(node, every))
-        except Bad:
-            pass
+        for what, width in (("clock", 1), ("mailbox", 0)):
+            try:
+                lines.append(provided(node, every, what, width))
+            except Bad:
+                pass
         depth, bus = 0, node.parent
         while bus and bus.parent:
             depth, bus = depth + 1, bus.parent
@@ -804,6 +828,7 @@ class Random:
         self.r, self.cpus = random.Random(seed), random.Random(f"cpus {seed}")
         self.clocks = random.Random(-1 - seed)      # its own, and put behind the shuffle, so that what the others draw stays
         self.dmas, self.reach = random.Random(f"reach {seed}"), []
+        self.boxes = random.Random(f"mailboxes {seed}")
         self.tokens: list[tuple] = []
         self.count = 0
 
@@ -886,6 +911,9 @@ class Random:
         c = self.clocks
         if c.random() < 0.8:
             self.put("prop", "#clock-cells", cells(c.choices([1, 0, 2], [8, 1, 1])[0], 1) + (bytes(4) if c.random() < 0.05 else b""))
+        m = self.boxes
+        if m.random() < 0.8:
+            self.tokens.append(("prop", "#mbox-cells", cells(m.choices([0, 1, 2], [8, 1, 1])[0], 1) + (bytes(4) if m.random() < 0.05 else b"")))
         self.put("end")
 
     def device(self, areas, ac: int, sc: int, name="dev", more=()) -> None:
@@ -898,6 +926,10 @@ class Random:
         if c.random() < 0.3:
             row = cells(c.choices([1, 2, 3, 0, 9], [12, 6, 3, 1, 1])[0], 1) + cells(c.choice([0, 1, 5]), 1)
             self.put("prop", "clocks", row * c.choice([1, 1, 1, 2]) + (bytes(4) if c.random() < 0.05 else b""))
+        m = self.boxes
+        if m.random() < 0.3:
+            row = cells(m.choices([1, 2, 3, 0, 9], [12, 6, 3, 1, 1])[0], 1)
+            self.tokens += [("prop", "mboxes", row * m.choice([1, 1, 1, 1, 2]))] * (1 + (m.random() < 0.03))
         self.put("end")
 
     def dma(self, ac: int, pac: int, sc: int) -> list[tuple[int, int]]:
@@ -1312,11 +1344,14 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "reach_of_a_bus_that_is_off": (" && dtb_node_enabled(*bus)) return true;", ") return true;"),
     "reach_of_an_empty_property": ("(said < 0 || len != 0) && dtb_node_enabled", "dtb_node_enabled"),
     "reach_said_twice_is_none": ("(said < 0 || len != 0) && dtb_node_enabled", "said > 0 && len != 0 && dtb_node_enabled"),
-    "reach_from_the_devices_side": ("p += (size_t)idx * stride + own[0] * 4;\n    u64 at = bus_address(p, up[0]), span = prop_cells(p + up[0] * 4, own[1]);",
-                                    "p += (size_t)idx * stride;\n    u64 at = bus_address(p, own[0]), span = prop_cells(p + (own[0] + up[0]) * 4, own[1]);"),
+    "reach_from_the_devices_side": ("    u64 at = bus_address(p, up[0]), span", "    u64 at = from, span"),
+    "reach_of_the_first_window": ("    p += (size_t)idx * stride;\n    u64 from = bus_address(p, own[0]), cut = 0;\n", "    u64 from = bus_address(p, own[0]), cut = 0;\n    p += (size_t)idx * stride;\n"),
+    "reach_where_the_device_begins": ("*dev = from + cut;", "*dev = from;"),
+    "reach_cut_by_the_last_bus": ("*cut += before;", "*cut = before;"),
+    "reach_wraps_at_the_device": ("    if (!range_holds(from, span)) return DTB_REG_BAD;\n", ""),
     "reach_with_the_parents_size": ("prop_cells(p + up[0] * 4, own[1]);", "prop_cells(p + up[0] * 4, up[1]);"),
-    "reach_is_not_translated": ("span != 0 ? seen_by_cpu(parent, up[0], up[1], true, &span, &at) : DTB_REG_NONE;", "span != 0 ? DTB_REG_OK : DTB_REG_NONE;"),
-    "reach_of_nothing_is_translated": ("span != 0 ? seen_by_cpu(parent, up[0], up[1], true, &span, &at) : DTB_REG_NONE;", "seen_by_cpu(parent, up[0], up[1], true, &span, &at);"),
+    "reach_is_not_translated": ("span != 0 ? seen_by_cpu(parent, up[0], up[1], true, &span, &at, &cut) : DTB_REG_NONE;", "span != 0 ? DTB_REG_OK : DTB_REG_NONE;"),
+    "reach_of_nothing_is_translated": ("span != 0 ? seen_by_cpu(parent, up[0], up[1], true, &span, &at, &cut) : DTB_REG_NONE;", "seen_by_cpu(parent, up[0], up[1], true, &span, &at, &cut);"),
     "reach_of_a_cut_list": ("|| node_prop(bus, \"dma-ranges\", &p, &len) != 1)\n        return DTB_REG_BAD;\n    const u32 stride = (own[0] + up[0] + own[1]) * 4;\n    if (len % stride) return DTB_REG_BAD;",
                             "|| node_prop(bus, \"dma-ranges\", &p, &len) != 1)\n        return DTB_REG_BAD;\n    const u32 stride = (own[0] + up[0] + own[1]) * 4;"),
     "reach_of_two_cells_at_most": ("return ac - 1u <= 2u && sc - 1u <= 1u;", "return ac - 1u <= 1u && sc - 1u <= 1u;"),
@@ -1405,7 +1440,7 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "map_no_mask_is_none": (": ~0u)) == 0", ": 0u)) == 0"),
     "map_pin_unasked": ("i < DTB_PCI_CHILD; i++)\n            same", "i < DTB_PCI_CHILD - 1u; i++)\n            same"),
     "window_of_another_space": ("& 3u) != space) continue;", "& 2u) != (space & 2u)) continue;"),
-    "window_where_the_bus_has_it": (" || seen_by_cpu(bus, ac, sc, false, &size, &base) != DTB_REG_OK || base != there) return false;", " || (seen_by_cpu(bus, ac, sc, false, &size, &base) == DTB_REG_BAD && 0)) return false;"),
+    "window_where_the_bus_has_it": (" || seen_by_cpu(bus, ac, sc, false, &size, &base, &cut) != DTB_REG_OK || base != there) return false;", " || (seen_by_cpu(bus, ac, sc, false, &size, &base, &cut) == DTB_REG_BAD && 0)) return false;"),
     "window_at_two_places": (" || base != there) return false;", " || (there && 0)) return false;"),
     "window_of_two_cells_always": ("u64 base = prop_cells(p + 12, ac), size", "u64 base = prop_cells(p + 12, 2), size"),
     "window_of_any_host": ("|| cells != 3 || !node_u32", "|| cells == 0 || !node_u32"),
@@ -1435,12 +1470,14 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "timer_by_place_despite_names": ('if (node_prop(node, "interrupt-names", &p, &len) != 0) return false;', ""),
     "every_entry_is_the_first": ("} while (idx-- != 0);", "} while (idx-- == 77u);"),
     "handle_twice": ("if (found++) return false;", "if (found++) continue;", "    return found == 1;\n", "    return found != 0;\n"),
-    "clock_of_several": ('node_prop(node, "clocks", &p, &len) != 1 || len != 8)', 'node_prop(node, "clocks", &p, &len) != 1 || len < 8)'),
-    "clock_twice": ('node_prop(node, "clocks", &p, &len) != 1 || len != 8)', 'node_prop(node, "clocks", &p, &len) == 0 || len != 8)'),
-    "clock_of_any_width": ('if (!node_u32(from, "#clock-cells", &cells) || cells != 1) return false;', 'if (!node_u32(from, "#clock-cells", &cells)) return false;'),
-    "clock_of_anybody": ('if (!node_u32(from, "#clock-cells", &cells) || cells != 1) return false;', "(void)cells;"),
-    "clock_is_the_handle": ("const u32 number = prop_be32(p + 4);", "const u32 number = prop_be32(p);"),
-    "clock_told_too_early": ("    const u32 number = prop_be32(p + 4);\n", "    const u32 number = prop_be32(p + 4);\n    *which = number;\n"),
+    "clock_of_several": ("node_prop(node, prop, &p, &len) != 1 || len != 4u + cells * 4u)", "node_prop(node, prop, &p, &len) != 1 || len < 4u + cells * 4u)"),
+    "clock_twice": ("node_prop(node, prop, &p, &len) != 1 || len != 4u + cells * 4u)", "node_prop(node, prop, &p, &len) == 0 || len != 4u + cells * 4u)"),
+    "clock_of_any_width": ("if (!node_u32(from, counts, &own) || own != cells) return false;", "if (!node_u32(from, counts, &own)) return false;"),
+    "clock_of_anybody": ("if (!node_u32(from, counts, &own) || own != cells) return false;", "(void)counts; (void)own;"),
+    "clock_is_the_handle": ("    *which = p + 4;\n", "    *which = p;\n"),
+    "clock_told_too_early": ("    if (!node_by_phandle(prop_be32(p), &from)) return false;\n    if (!node_u32(from, counts", "    if (!node_by_phandle(prop_be32(p), &from)) return false;\n    *provider = from;\n    if (!node_u32(from, counts"),
+    "mailbox_with_a_number": ('provided(node, "mboxes", "#mbox-cells", 0,', 'provided(node, "mboxes", "#mbox-cells", 1,'),
+    "mailbox_counted_as_a_clock": ('provided(node, "mboxes", "#mbox-cells", 0,', 'provided(node, "mboxes", "#clock-cells", 0,'),
     "handle_of_nobody": ("if (phandle == 0 || phandle == 0xffffffffu) return false;", ""),
     "handle_unreadable": ("if (has < 0 || (has && len != 4)) return false;", "if (has < 0 || (has && len != 4)) continue;"),
     "parent_unreadable": ("if (named < 0 || (named && len != 4)) return false;", "if (named < 0) return false;"),
@@ -1534,7 +1571,7 @@ def main() -> int:
         want[name] = f"health {health}\n", []
     rare = [f"{answer} behind {depth} buses" for depth in range(4) for answer in ("ok", "bad", "none")
             if tally[depth, answer] < (10 if answer == "none" or depth == 0 else 100)]
-    rare += [word for word in ("bank", "away", "keep", "hold", "initrd", "initrd bad", "stdout", "stdout bad", "line", "clock", "timer", "cpus", "cpu") if words[word] < 5]
+    rare += [word for word in ("bank", "away", "keep", "hold", "initrd", "initrd bad", "stdout", "stdout bad", "line", "clock", "mailbox", "timer", "cpus", "cpu") if words[word] < 5]
     rare += [word for word in ("reach a piece", "reach bad", "reach none") if words[word] < 40]
     rare += [" ".join(kind) for kind in (("whole", "PCI"), ("cut", "PCI"), ("whole", "a bus"), ("cut", "a bus")) if CUT[kind] < 5]
     rare += [word for word in ("lines edge", "lines level", "lines disputed", "lines unreadable", "intx", "window") if words[word] < 20]
