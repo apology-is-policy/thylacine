@@ -79,6 +79,7 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "frames_rounded_in": ("page_up((span->end - span->start) / PAGE_SIZE * each)", "page_down((span->end - span->start) / PAGE_SIZE * each)"),
     "frames_not_held": ("return ram_hold(m, at->start, bytes, false);", "return true;"),
     "frames_with_no_map": ("return ram_hold(m, at->start, bytes, false);", "return ram_hold(m, at->start, bytes, true);"),
+    "ram_that_we_do_not_use": ("return meets(&m->ram, start, size); }", "return meets(&m->banks, start, size); }"),
     "nomap_is_mapped": ("return ram_covers(m, pa, 1) && !ram_meets_nomap(m, pa, 1);", "return ram_covers(m, pa, 1);"),
 }
 

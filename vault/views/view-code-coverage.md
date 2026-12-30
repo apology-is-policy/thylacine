@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**903 owned · 32 unowned · 935 files (96% owned) · ~5546 unswept lines.**
+**909 owned · 32 unowned · 941 files (96% owned) · ~5546 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **111 files, ~58129 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -73,13 +73,13 @@ Excluded as harness and counted here rather than dropped: **111 files, ~58129 li
 |---|---:|---:|---:|
 | usr/ports | 19 | 5 | 1864 |
 | usr/pouch-hello | 32 | 12 | 1640 |
-| kernel | 214 | 10 | 1244 |
+| kernel | 216 | 10 | 1244 |
 | usr/gl-sdl-prove | 0 | 1 | 333 |
 | usr/libthyla-rs | 41 | 1 | 196 |
 | usr/corvus | 9 | 1 | 134 |
 | usr/lib | 149 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
-| arch | 58 | 0 | 0 |
+| arch | 62 | 0 | 0 |
 | mm | 14 | 0 | 0 |
 | usr/aurora | 5 | 0 | 0 |
 | usr/board-first | 2 | 0 | 0 |
