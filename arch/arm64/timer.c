@@ -240,6 +240,7 @@ void timer_irq_handler(u32 intid, void *arg) {
 
 u64 timer_get_ticks(void)   { return g_ticks; }
 u64 timer_get_counter(void) { return read_cntvct_el0(); }
+u64 timer_read_hz(void)     { return read_cntfrq_el0(); }
 u32 timer_get_freq(void)    { return (u32)g_freq; }
 // The FULL CNTVCT frequency -- the same u64 divisor timer_now_ns() uses. The
 // vDSO page must seed this (NOT the u32-truncating timer_get_freq) so a reader's
