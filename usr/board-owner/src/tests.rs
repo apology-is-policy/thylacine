@@ -80,8 +80,11 @@ struct Warden {
     deaf: &'static str,
     /// Wakes for nothing before each wait's end.
     early: u32,
+    woken: u32,
     /// Its word stands: the Warden may ask, and a console may not let go.
     stands: bool,
+    /// When it was given.
+    since: u64,
     done: Vec<String>,
 }
 
@@ -116,17 +119,17 @@ impl World for Warden {
             self.now = self.now.max(at);
             return Event::Asked;
         }
-        if self.early > 0 {
-            self.early -= 1;
+        if self.woken < self.early {
+            self.woken += 1;
             self.now += 1;
         } else {
-            self.now = until;
+            (self.woken, self.now) = (0, until);
         }
         Event::Time
     }
     fn record(&mut self, bytes: &[u8; 16]) -> bool {
         assert_eq!(bytes, b"EMC1\0\0\x34\xfe\0\x3b\x58\x08\xe4\x0c\0\0");
-        self.stands = true;
+        (self.stands, self.since) = (true, self.now);
         self.takes("record")
     }
     fn ready(&mut self) -> bool {
@@ -230,7 +233,7 @@ fn a_slot_that_is_not_good_gets_no_record() {
         assert_eq!(w.said()[4], UNVERIFIED);
     }
     for hz in [71_000_000, 140_000_000] {
-        let (_, w) = run(Task::Record, vec![Some(good(hz))], Warden { gone: Some(1), ..Warden::default() });
+        let (_, w) = run(Task::Record, vec![Some(good(hz))], Warden { gone: Some(SECOND / 2), ..Warden::default() });
         assert_eq!(w.acts(), ["record", "READY"], "{hz}");
     }
 }
@@ -270,7 +273,7 @@ fn a_firmware_that_refuses_one_question() {
         }
         // Later on it is the same: no word stands, and the page is told.
         let ok = Some(good(100_000_000));
-        let (good_end, w) = run(Task::Record, vec![ok, Some(answer)], Warden::default());
+        let (good_end, w) = run(Task::Record, vec![ok, ok, Some(answer)], Warden::default());
         assert!(!good_end);
         let back = w.done.iter().position(|d| d == "back").unwrap();
         assert_eq!((w.acts(), w.done.len()), (vec!["record", "READY", "back"], back + 7));
@@ -287,21 +290,52 @@ fn a_later_answer_that_does_not_fit_ends_it() {
     let mut off = good(100_000_000);
     off[6] = 0;
     for later in [Some(high()), Some(good(200_000_000)), Some(off), None] {
-        // Asked by the clock, at the third question.
+        // Asked by the clock, at the fourth question.
         let ok = Some(good(100_000_000));
-        let (good_end, w) = run(Task::Record, vec![ok, ok, later], Warden::default());
+        let (good_end, w) = run(Task::Record, vec![ok, ok, ok, later], Warden::default());
         assert!(!good_end);
         assert_eq!(w.acts(), ["record", "READY", "back"]);
-        assert_eq!(w.now, 2 * SECOND);
+        assert_eq!(w.now, SETTLE + 2 * SECOND);
         let back = w.done.iter().position(|d| d == "back").unwrap();
         assert_eq!(w.done[back - 1], "READY", "nothing is said before the word is taken back");
         assert!(w.done[back + 1..].iter().all(|d| d.starts_with(':')) && w.done.len() > back + 2, "the reason stands behind it");
         assert_eq!(*w.said().last().unwrap(), "the slot is not what it was, so the card's server has to end");
         // And by the Warden: no SAME for it.
-        let (good_end, w) = run(Task::Record, vec![ok, later], Warden { asks: [SECOND / 4].into(), ..Warden::default() });
+        let (good_end, w) = run(Task::Record, vec![ok, ok, later], Warden { asks: [SECOND / 4].into(), ..Warden::default() });
         assert!(!good_end);
         assert_eq!((w.acts(), w.now), (vec!["record", "READY", "back"], SECOND / 4));
     }
+}
+
+/// The word rests on two answers with a pause between them. Whatever is another one in the second but the rate, and a rate that is
+/// outside, is no word, and nobody was given one before.
+#[test]
+fn two_answers_stand_behind_the_word() {
+    let ok = Some(good(100_000_000));
+    let other = |at: usize, to: u32| {
+        let mut a = good(100_000_000);
+        a[at] = to;
+        Some(a)
+    };
+    for second in [Some(high()), other(6, 0), other(17, 1), other(18, 1), other(19, 1), Some(good(200_000_000)), Some(good(70_999_999)), other(1, 0x8000_0001), None] {
+        let (good_end, w) = run(Task::Record, vec![ok, second, ok], Warden::default());
+        assert!(!good_end);
+        assert_eq!((w.acts(), w.now), (vec!["back"], SETTLE), "{second:?}");
+        // The first answer, its word's end, and then the second one or why there is none.
+        assert_eq!(w.done[4], "back");
+        assert_eq!(w.said().len(), 4 + if second.is_some() { 4 } else { 0 } + if second.is_some_and(|a| a[1] == 1 << 31) { 0 } else { 1 } + 1);
+        assert_eq!(*w.said().last().unwrap(), format!("the second answer is not the first one. {UNVERIFIED}"));
+    }
+    // It is a pause, also when it is woken for nothing.
+    for early in [0, 1, 7] {
+        let (good_end, w) = run(Task::Record, vec![ok], Warden { early, gone: Some(SECOND / 2), ..Warden::default() });
+        assert!(good_end);
+        assert_eq!((w.acts(), w.since), (vec!["record", "READY"], SETTLE));
+    }
+    assert_eq!(SETTLE, 5_000_000);
+    // A Warden that is gone by then gets nothing, and nothing was wrong.
+    let (good_end, w) = run(Task::Record, vec![ok], Warden { gone: Some(1), ..Warden::default() });
+    assert!(good_end && w.acts().is_empty() && w.said().len() == 4);
 }
 
 #[test]
@@ -336,7 +370,12 @@ fn a_slower_answer_than_any_before_is_told() {
     let firmware = Firmware { slow: [150_000, 90_000, 110_000, 149_000, 2_000_000, 1_900_000].map(|us| us * 1_000).to_vec(), ..made(vec![Some(good(100_000_000))]) };
     let mut w = Warden { asks: [1, 2, 3, 4, 5, 6, 7].map(|s| s * SECOND / 2).into(), gone: Some(9 * SECOND), ..Warden::default() };
     assert!(own(Task::Record, &mut Channel::new(firmware, PAGE, 1024).unwrap(), &mut w));
-    assert_eq!(w.done[4..], ["record", "READY", "150 ms", "SAME", "SAME", "SAME", "SAME", "2000 ms", "SAME", "SAME", "SAME"]);
+    assert_eq!(w.done[4..], ["record", "READY", "150 ms", "SAME", "SAME", "SAME", "2000 ms", "SAME", "SAME", "SAME", "SAME"]);
+    // Of the two before the word it is the longer one.
+    let firmware = Firmware { slow: vec![120_000_000, 150_000_000], ..made(vec![Some(good(100_000_000))]) };
+    let mut w = Warden { gone: Some(SECOND / 2), ..Warden::default() };
+    assert!(own(Task::Record, &mut Channel::new(firmware, PAGE, 1024).unwrap(), &mut w));
+    assert_eq!(w.done[4..], ["record", "READY", "150 ms"]);
     // A tenth is not slow.
     let firmware = Firmware { slow: vec![99_000_000; 9], ..made(vec![Some(good(100_000_000))]) };
     let mut w = Warden { gone: Some(5 * SECOND), ..Warden::default() };
@@ -398,14 +437,14 @@ impl World for Tied<(Vec<(u64, u64)>, String)> {
     }
 }
 
-/// The next question comes a second behind the answer, however long that one took.
+/// The next question comes a second behind the answer, however long that one took, and so does the second one behind the pause.
 #[test]
 fn a_slow_firmware_is_not_pressed() {
     let clock = Rc::new(Cell::new(0));
     let firmware = Firmware { slow: vec![2 * SECOND; 9], ..made(vec![Some(good(100_000_000))]) };
     let mut w = Tied(clock.clone(), (vec![], String::new()));
     assert!(own(Task::Record, &mut Channel::new(Tied(clock, firmware), PAGE, 1024).unwrap(), &mut w));
-    assert!(w.1.0.iter().enumerate().all(|(n, (at, long))| at / SECOND == 2 + 3 * n as u64 && *long == SECOND), "{:?}", w.1);
+    assert_eq!(w.1.0, [(2 * SECOND, SETTLE), (4 * SECOND + SETTLE, SECOND), (7 * SECOND + SETTLE, SECOND), (10 * SECOND + SETTLE, SECOND)]);
 }
 
 /// Who only looks comes to its last line within 70 s of its start, however slow the firmware is, and says how long that was.
@@ -424,7 +463,7 @@ fn a_look_ends_by_the_clock() {
 #[test]
 fn a_warden_that_takes_nothing() {
     for (deaf, acts, good) in [("record", vec!["record", "back"], false), ("READY", vec!["record", "READY", "back"], false), ("SAME", vec!["record", "READY", "SAME"], true)] {
-        let w = Warden { deaf, asks: [5].into(), gone: Some(9 * SECOND), ..Warden::default() };
+        let w = Warden { deaf, asks: [SECOND / 2].into(), gone: Some(9 * SECOND), ..Warden::default() };
         let (good_end, w) = run(Task::Record, vec![Some(super::tests::good(100_000_000))], w);
         assert_eq!((good_end, w.acts()), (good, acts), "{deaf}");
         assert!(w.now < SECOND, "{deaf}");
@@ -435,8 +474,8 @@ fn a_warden_that_takes_nothing() {
 fn a_wait_that_ends_too_early_is_no_second() {
     let bad = Some(high());
     let ok = Some(good(100_000_000));
-    let (_, w) = run(Task::Record, vec![ok, bad], Warden { early: 7, ..Warden::default() });
-    assert_eq!(w.now, SECOND);
+    let (_, w) = run(Task::Record, vec![ok, ok, bad], Warden { early: 7, ..Warden::default() });
+    assert_eq!(w.now, SETTLE + SECOND);
 }
 
 #[test]
