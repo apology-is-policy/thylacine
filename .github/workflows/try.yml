@@ -1,0 +1,36 @@
+# THROWAWAY: not to land. The Mac app: planted faults in the clipboard's version, in two halves.
+name: aux-app
+on:
+  push:
+    branches: ['try/aux-app**']
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: 1.97.1
+  CARGO_INCREMENTAL: 0
+  HOMEBREW_NO_AUTO_UPDATE: 1
+jobs:
+  faults:
+    name: faults-${{ matrix.k }}
+    runs-on: macos-26
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        k: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - name: the libraries
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal -t aarch64-unknown-none > "$RUNNER_TEMP/rust" 2>&1 || { tail -n 5 "$RUNNER_TEMP/rust"; exit 1; }
+          rustc --version; sw_vers -productVersion; sysctl -n hw.ncpu
+          python3 -B tools/patch-crates.py
+          cd macrunner/app; cargo build --release --locked 2>&1 | tail -n 3; exit ${PIPESTATUS[0]}
+      - name: the faults
+        env:
+          SRC: macrunner/app/src
+          DEPS: macrunner/app/target/release/deps
+          SIDE: 2
+        run: |
+          python3 -u -B tools/cntfaults.py "$RUNNER_TEMP/m" part=${{ matrix.k }}/2 | tee "$RUNNER_TEMP/said"
+          grep -qE '^END [0-9]+ rows, 0 not as wanted' "$RUNNER_TEMP/said"
