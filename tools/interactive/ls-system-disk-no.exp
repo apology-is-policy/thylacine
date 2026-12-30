@@ -98,6 +98,7 @@ set keys [file join $::lc_repo build fixtures]
 if {[catch {exec python3 -B -c $over $ramfs $keys/system.key $keys/system-disk.key 2>@1} out]} { lc_fail "no archive with one key for both: $out" }
 set own $pool
 set pool $copy
+set ::env(THYLACINE_SYSTEM_IMG) $system
 set ::env(THYLACINE_POOL_IMG) $copy
 set ::env(THYLACINE_RAMFS_CPIO) $ramfs
 refused "copy" {the pool has the same key, so it may be the same disk}
@@ -106,7 +107,6 @@ set pool $own
 set ::env(THYLACINE_POOL_IMG) $pool
 file delete $copy $ramfs
 
-set ::env(THYLACINE_SYSTEM_IMG) $system
 set written [file mtime $pool]
 lc_boot
 set timeout $lc_boot_timeout
