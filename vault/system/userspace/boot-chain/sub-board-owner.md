@@ -43,8 +43,9 @@ The read rehearsal bypasses it. A physical comparison still needs independent sl
 
 [[sub-warden]] starts it with the mailbox's page, 4 KiB for devices, and one word behind the grant.
 
-- `record=3`: it asks once and says the four answers. When they are good it writes the 16 bytes of [[sub-emc1]] to descriptor 3, closes
-  that, and says `READY`. It asks again a second behind each answer, and at once for a `?` on stdin, which a good answer turns into `SAME`.
+- `record=3`: it asks once and says the four answers. When they are good it waits 5 ms and asks once more. Only when the second answer is good too, and the same
+  but for the measured rate, it writes the 16 bytes of [[sub-emc1]] to descriptor 3, closes
+  that, and says `READY`. A switch that moves while it asks shows there; what was before the first answer, nothing here says. It asks again a second behind each answer, and at once for a `?` on stdin, which a good answer turns into `SAME`.
 - `ask-only`: it says the answers of a minute, those that are not good too, and vouches for nothing. This is meant for the first start of the unit.
 
 **Its word holds as long as its stdout is open.** An answer that does not fit, or none, closes stdout before a sentence goes to the
@@ -167,7 +168,7 @@ firmware that changes the clock between two questions is found late.
 
 `usr/board-read` starts its Warden with `card-notice=none`, in so many words: it has nobody to tell of the card's end, and a Warden that is told nothing is to refuse a card (`docs/BOARD-CARD-LOSS.md`).
 
-`tools/test-board-owner.py --mutants`: 15 tests over the real channel and the real record and nine of the made-up firmware, 100 planted faults. On the emulated Pi 4 fifteen starts of b331ab159 (2026-12-29, 11:56Z to 12:00Z), with the archives that `tools/board-read-ramfs.py` made, were as they have to be, and the thirteen over a card left its bytes as they were. `late-after=2`: answers of 2.5 s are good, the comparison is right, and the thread names the one that was longer than any before (2501 ms). `silent-after=3`: the server is stopped at 6.1 s of the start.
+`tools/test-board-owner.py --mutants`: 26 tests over the real channel and the real record, nine of them of the made-up firmware, 114 planted faults. The second answer in front of the word (2026-12-31) has not run in a guest yet; what follows is from before it. On the emulated Pi 4 fifteen starts of b331ab159 (2026-12-29, 11:56Z to 12:00Z), with the archives that `tools/board-read-ramfs.py` made, were as they have to be, and the thirteen over a card left its bytes as they were. `late-after=2`: answers of 2.5 s are good, the comparison is right, and the thread names the one that was longer than any before (2501 ms). `silent-after=3`: the server is stopped at 6.1 s of the start.
 A rehearsal is of the packer's files. A plain `cargo build` of these programs reads the counter without ISB outside the device clock, so it makes other programs than the unit would run.
 `tools/board-owner-boots.py`: the whole system on the emulated Pi 4 over a card that is written to, this example as the owner and `qemu-owner-card` as the Warden ([[sub-warden]]), one start a call and a chain of them over one card. `late` and `last` have to
 run on; in `high`, `silent`, `stuck`, `panel`, `panel-stuck` and `killed` the word ends while a program writes. The sentence has to come within a bound from what the example says of the cause (1 s, 5 s, 11 s), from the panel's end (5 s) and from the Warden's end (2 s), and the image is not written behind it.
