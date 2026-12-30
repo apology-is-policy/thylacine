@@ -131,9 +131,9 @@ bool dtb_node_enabled(u32 node);        // it is on
 // one, is not. The next limited one that is on: start with DTB_NODE_NONE, false after the last.
 bool dtb_next_dma_bus(u32 *bus);
 // The idx'th piece of the CPU's addresses that they reach: what the buses above let through of
-// it, PCI's among them. One of which nothing is left is OK, with *size 0. NONE behind the last. BAD: the
-// bus or one above it contradicts itself.
-enum dtb_reg dtb_dma_window(u32 bus, u32 idx, u64 *pa, u64 *size);
+// it, PCI's among them, and in *dev by which address they have its first byte. One of which nothing is left is
+// OK, with *size 0. NONE behind the last. BAD: the bus or one above it contradicts itself.
+enum dtb_reg dtb_dma_window(u32 bus, u32 idx, u64 *dev, u64 *pa, u64 *size);
 
 // The node that firmware's `stdout-path` names, by a path from the root or by an alias,
 // whatever stands behind a colon. NONE: it names none. BAD: it names what is not there, or
@@ -224,6 +224,8 @@ bool dtb_get_compat_prop(const char *compat, const char *prop,
 // The one clock of a node: the node that gives it, and which of that node's it is. False if it
 // names none or several, or if the provider counts them with anything but one cell.
 bool dtb_node_clock(u32 node, u32 *provider, u32 *which);
+// The one mailbox of a node, by `mboxes`. False likewise; it counts with no cell.
+bool dtb_node_mailbox(u32 node, u32 *mailbox);
 
 // The GIC INTID of the first interrupt of a node, and whether its line is level-triggered.
 // False if it names none that can be read, if the line goes to another controller than `gic`,

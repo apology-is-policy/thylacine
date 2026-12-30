@@ -113,7 +113,8 @@ empty property does so between unlike widths too. PCI's addresses have three cel
 kind one is, is passed over. A window that says more than the buses above let through is cut to what gets through, by the first of their windows
 that has a part of it; until audit round 50 such a tree counted as one that contradicts itself, and so did any bus below a PCI function (a Raspberry Pi 5's). A piece of no size, or
 one of which nothing gets through, is `OK` with size 0, so that the ones
-behind it are not lost. [[sub-kernel-mm-phys]] is the only caller.
+behind it are not lost. With each piece comes by which address the devices have its first byte: of a window that is cut at its
+beginning, that much further on. [[sub-kernel-mm-phys]] asks for the pieces, and [[sub-kernel-fwscreen]] for the one that has a page of ours in it.
 
 **The console that firmware names.** `dtb_stdout` follows `/chosen/stdout-path` to its node: a path, or
 the name of an alias, up to the colon. A step of the path without its unit address fits the only
@@ -125,7 +126,8 @@ twice, or is no string, is `BAD` and not "none named": the caller would go on to
 its clocks it is. The number in the property is a phandle, which a firmware build is free to
 change, so it is resolved and never compared with a constant. A node with none or several, a
 provider that counts its clocks with other than one cell, or two nodes with one phandle: no.
-The only caller is the console's, for the switch of an AUX UART ([[sub-kernel-uart]]).
+The only caller is the console's, for the switch of an AUX UART ([[sub-kernel-uart]]). `dtb_node_mailbox` goes by the same
+rules from `mboxes` to the one mailbox of a node, which counts with no cell ([[sub-kernel-fwscreen]]).
 
 **What a walk costs.** The map of memory is made with the MMU off, where every word is an
 access to the memory itself. A lookup by number starts at the front each time, and the first

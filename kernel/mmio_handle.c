@@ -22,6 +22,8 @@
 #include <thylacine/types.h>
 #include <thylacine/virtio.h>
 
+#include "../arch/arm64/fwscreen.h"
+#include "../arch/arm64/fwscreen_tree.h"
 #include "../arch/arm64/mmio.h"
 #include "../arch/arm64/mmu.h"
 #include "../arch/arm64/uart.h"
@@ -30,10 +32,10 @@
 
 // Claim table. At v1.0 P4-Ib a static array bounds the number of
 // alive KObj_MMIO at KOBJ_MMIO_MAX. Real drivers (P4-Ic+) need a
-// handful per driver process; 32 is enough headroom for the immediate
-// future. Phase 5+ refactors to a growable RB-tree keyed by PA when
+// handful per driver process. The kernel's own reservations are here too:
+// about 30 on a BCM2711 whose display it holds. Phase 5+ refactors to a growable RB-tree keyed by PA when
 // the system has hundreds of MMIO regions live.
-#define KOBJ_MMIO_MAX 32
+#define KOBJ_MMIO_MAX 64
 
 struct mmio_claim {
     struct KObj_MMIO *owner;   // NULL = slot free; non-NULL = claimed
@@ -354,10 +356,13 @@ static bool reserve_range(struct mmio_claim *claims, u64 pa, size_t size) {
                                       .pa = first, .size = (size_t)(end - first) };
     return true;
 }
+static void hold_range(u64 pa, size_t size) {
+    if (size && !reserve_range(g_mmio_claims, pa, size))
+        extinction("kernel MMIO reservation invalid, conflicting or exhausted");
+}
 static void reserve_kernel_range(u64 pa, size_t size, const char *what) {
     if (!size) return;
-    if (!reserve_range(g_mmio_claims, pa, size))
-        extinction("kernel MMIO reservation invalid, conflicting or exhausted");
+    hold_range(pa, size);
     uart_puts("  kobj_mmio: reserved kernel range ");
     uart_puts(what); uart_puts(" PA="); uart_puthex64(pa);
     uart_puts(" size="); uart_puthex64((u64)size); uart_puts("\n");
@@ -388,15 +393,19 @@ bool kobj_mmio_test_reservation_union(void) {
 
 // All registers of all nodes of a kind that the kernel drives, of those that are not on as
 // well: a node that is off can lie over one that is not, and a device has registers that we
-// never use and nobody else may (a GICv2's virtual interfaces). None is no error.
-static void reserve_compat(const char *compat) {
+// never use and nobody else may (a GICv2's virtual interfaces). None is no error. How many
+// ranges those were.
+static u32 hold_compat(const char *compat, bool one_by_one) {
+    u32 held = 0;
     for (u32 node = DTB_NODE_NONE; dtb_next_compat(compat, &node); ) {
         const int n = dtb_node_regs(node);
         bool placed = n >= 0;
         for (int i = 0; i < n; i++) {
             u64 pa, size;
             const enum dtb_reg got = dtb_node_reg(node, (u32)i, &pa, &size);
-            if (got == DTB_REG_OK) reserve_kernel_range(pa, (size_t)size, compat);
+            if (got == DTB_REG_OK && one_by_one) reserve_kernel_range(pa, (size_t)size, compat);
+            else if (got == DTB_REG_OK) hold_range(pa, (size_t)size);
+            held += got == DTB_REG_OK;
             placed = placed && got != DTB_REG_BAD;
         }
         if (placed) continue;
@@ -404,6 +413,23 @@ static void reserve_compat(const char *compat) {
         uart_puts(compat);
         uart_puts("\n");
     }
+    return held;
+}
+
+static void reserve_compat(const char *compat) { (void)hold_compat(compat, true); }
+
+// While the kernel draws on a monitor the whole display is its own, for a program with any
+// of its registers could show memory that is not that program's, or take the picture away.
+static void reserve_screen(void) {
+    u64 pa, size;
+    const char *what;
+    for (u32 i = 0; fwscreen_held(i, &pa, &size, &what); i++) reserve_kernel_range(pa, (size_t)size, what);
+    if (!fwscreen_on()) return;
+    u32 held = 0;
+    for (u32 i = 0; fwscreen_display(i); i++) held += hold_compat(fwscreen_display(i), false);
+    uart_puts("  kobj_mmio: reserved the display's registers, ranges: ");
+    uart_putdec(held);
+    uart_puts("\n");
 }
 
 volatile void *kobj_mmio_map_kernel(u64 pa, u64 size) {
@@ -465,6 +491,8 @@ void kobj_mmio_reserve_kernel_ranges(void) {
     // 256 MiB on QEMU virt). Drivers should use individual VirtIO PCI
     // device handles, not raw ECAM.
     reserve_compat("pci-host-ecam-generic");
+
+    reserve_screen();
 
     // VirtIO MMIO transports — DELIBERATELY NOT RESERVED at P4-Ic5b1a
     // (refinement of R10 F154).

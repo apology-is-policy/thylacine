@@ -1,0 +1,127 @@
+---
+id: sub-kernel-fwscreen
+type: sub
+parent: moc-kernel-devices
+title: "What the kernel prints, on a monitor — a picture that a Raspberry Pi's firmware gives"
+code:
+  - arch/arm64/fwscreen.c
+  - arch/arm64/fwscreen.h
+  - arch/arm64/fwscreen_tree.c
+  - arch/arm64/fwscreen_tree.h
+  - lib/fwpicture.c
+  - lib/logscreen.c
+  - lib/logfont.c
+  - kernel/include/thylacine/fwpicture.h
+  - kernel/include/thylacine/logscreen.h
+  - tools/test-fwscreen-tree.py
+  - tools/test-fwpicture.py
+  - tools/test-logscreen.py
+  - tools/bake-logfont.py
+audit: hard
+guarded-by: [inv-i12, inv-i15, inv-i27]
+validated-by: [prose, gate-smp]
+locks: []
+abis: []
+design:
+  - "docs/BOARD-SCREEN-DESIGN.md"
+created: 2026-12-30
+updated: 2026-12-30
+---
+## Purpose
+
+The console's text on a monitor, for a board whose serial wire nobody can reach (ClockworkPi's uConsole). Output only, and
+no trusted path: a program can print what looks like a question. The firmware shows a span of its own memory, and no driver of
+the display is needed. The operator's votes are in [[dec-2026-12-30-the-kernel-draws-its-log]].
+
+## Contract
+
+Nothing happens unless the card's boot settings have the word `thylacine.log-screen=firmware`, once
+(`dtb_bootargs_word`, [[sub-kernel-dtb]]). Anything else behind that name is off, and one line says so without the text.
+
+- `fwscreen_init`: the questions to the firmware, once, in `boot_main` before `phys_init`. It comes back with a picture, with none,
+  or not at all: when nobody can say what the monitor shows it is an extinction.
+- `fwscreen_turn`: paints what was printed since. `boot_main` calls it before each step that a new board may hang in, until the thread
+  of `fwscreen_main` is there; from then on nobody else does.
+- `fwscreen_last(from)`: the last words, in twelve lines that no turn touches. The last thing that `extinction`, its recursion and
+  `el1_sync_runaway` do ([[sub-kernel-halls]]).
+- `fwscreen_held`, `fwscreen_display`: what no program may have. [[sub-kernel-hwcap]] reserves it.
+
+## Mechanism
+
+**Where the firmware is asked** (`fwscreen_from_tree`). One firmware node that is on, its one mailbox (`dtb_node_mailbox`) with 0x40 bytes of
+registers in one page that shares nothing with memory, both on one bus, and the only window of that bus' `dma-ranges` that has the page of the
+questions. That window is how the firmware's addresses of our memory are translated, both ways. A tree without the BCM2711's HVS
+gets no picture, for the list of what has to be held would not fit it.
+
+**What is asked and what an answer has to pass** is `lib/fwpicture.c`: three questions that change nothing, each by itself, and then one for 1280 x 720 at 16
+bits. It has four ends:
+
+| end | what it means | what follows |
+|---|---|---|
+| `FWP_PICTURE` | it passed | it is mapped and painted |
+| `FWP_NONE` | none, and nothing is open | the boot goes on, the mailbox is free for its owner |
+| `FWP_LOST` | a harmless question has no good answer | the mailbox's page is held for good; no card in this start |
+| `FWP_UNKNOWN` | the question for the picture has none, or a refused one was not surely given back | extinction |
+
+The page of the questions is one of the image with nothing else in it. The image is held, so an answer that comes after all lies in a page that nobody is
+ever given. It is cleaned and invalidated around each question, for the firmware does not see the caches.
+
+**The map** is `mmu_map_shown` ([[sub-kernel-mmu]]): past the caches, never executed, and refused when fewer than 256 pages of the range would be left. A
+picture that finds no room is given back.
+
+**The text** goes through a ring of its own (`uart_mirror`, [[sub-kernel-uart]]), where each place says itself which byte it is. `lib/logscreen.c`
+reads it, makes lines of it and draws the cells that changed. A byte that was given out and is not there is waited for one second, and then counted
+as missing on the screen. At an extinction nobody is waited for.
+
+**The look** is Cornucopia at 7 x 16 in cells of 8, from `tools/bake-logfont.py`: 160 columns, a label that no output reaches, 32 lines, and the
+twelve for the last words on red.
+
+## Data structures
+
+`g_page`, `g_regs`, `g_picture`, `g_to`, `g_ring`: written by the boot CPU before a second one runs, read from then on. `g_screen`
+(10 KiB), `g_seen`, `g_open`: the painter's alone.
+
+## Concurrency
+
+No lock, by order. The questions come while one CPU runs with interrupts off. The painter is one at any time: the boot CPU, then the
+thread. `keep()` writes into the ring from any context and knows no painter. An extinction may come while the painter is in the middle of a
+turn on another CPU: `fwscreen_last` takes nothing of its state and paints other lines.
+
+## Invariants enforced
+
+- **I-15.** No address is written down here. The mailbox, the bus' window and the display's registers are the tree's; the picture's address is the
+  firmware's, and is believed only inside the memory that the firmware names, outside of all RAM of the tree and of all that it keeps.
+- **I-27.** The first line says for good that this is a copy of the console. Nothing is typed there. Passphrases are not echoed and so not shown.
+- **I-12.** The picture's map is not executable (asserted in `mmu.c`).
+
+## Error paths
+
+Each reason that there is no picture is one line, `  screen: no picture: ...`. The banner and the dump of an extinction are on the wire before anything is painted.
+`tools/test-fault.sh screen_gone` has a picture that is not mapped: all of the dump arrives, and then the fault in the painting.
+
+## Performance
+
+Without the word in the boot settings: one more flag for each printed piece. With it a thread wakes ten times a second and looks at one count. A screen of new text is 5120 cells
+of 64 stores.
+
+## Prosecution
+
+- **Every value of an answer** decides which memory the kernel writes to. `tools/test-fwpicture.py` changes each.
+- **Two ends must not be taken for a milder one:** a lost question for `FWP_NONE` gives the page's mailbox to an owner while the firmware may still
+  write; `FWP_UNKNOWN` for `FWP_NONE` leaves memory of ours on a monitor.
+- **A block of the display that is not in `fwscreen_display`** can be granted to a driver while the kernel draws.
+- **A second caller of `fwscreen_turn`** once the thread runs is a race on `g_screen`.
+- **A mapping of the picture's memory with the caches on** would be a second one of another kind.
+
+## Seams
+
+- QEMU's `raspi4b` does not know the question for the display's id, so nothing but a kernel for tests gets a picture there.
+- A handover of the display to a driver is not designed (BOARD-SCREEN-DESIGN 6).
+
+## Caveats
+
+No board has run this yet. That this firmware gives a picture to a kernel that asks, and that it scales one, is not shown by anything that we have read.
+
+## Provenance
+
+2026-12-30: `lib/fwpicture.c`, `lib/logscreen.c` and the kernel's half (Leda, with Astra's review of the design).
