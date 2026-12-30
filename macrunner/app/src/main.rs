@@ -14,11 +14,13 @@ mod helper;
 mod install;
 mod interop;
 mod keymap;
+mod layout;
 mod private;
 mod record;
 mod saved;
 mod script;
 mod seal;
+mod shortcuts;
 mod stuck;
 mod surfaces;
 mod systems;
@@ -57,8 +59,8 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSActivityOptions, NSArray, NSDate, NSDateFormatter,
-    NSDateFormatterStyle, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol,
-    NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
+    NSDateFormatterStyle, NSDistributedNotificationCenter, NSNotification, NSNotificationCenter,
+    NSNotificationSuspensionBehavior, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
 };
 
 use display::{Display, Memory, Qemu, QmpError, Told};
@@ -69,6 +71,7 @@ use interop::Share;
 use private::{Private, LINE};
 use record::{Logs, Record};
 use saved::{Belongs, Free, Keys, Loading, Mark, No, Place, Saving};
+use shortcuts::Shortcuts;
 use stuck::Stuck;
 use surfaces::Surfaces;
 use systems::{About, Home, Offered};
@@ -336,6 +339,7 @@ struct Ivars {
     first_run: Cell<Option<Template>>, // what the person's system is still to be made from
     running: RefCell<Option<Running>>,
     folders: Option<Folders>, // what the line to the Mac shares, if there is one
+    shortcuts: Shortcuts,     // whether the Mac's own go to the guest
     line: RefCell<Option<mpsc::Sender<()>>>, // let go of, it lets the line connect to the machine
     folder_menu: Retained<NSMenu>, // made anew at every change of them
     system_menu: Retained<NSMenu>, // made anew when it is opened
@@ -473,9 +477,21 @@ define_class!(
             self.choose_folder();
         }
 
+        #[unsafe(method(toggleShortcuts:))]
+        fn toggle_shortcuts(&self, _sender: Option<&AnyObject>) {
+            if let Err(why) = self.ivars().shortcuts.toggle() {
+                self.not_kept("The Mac’s shortcuts", &why);
+            }
+        }
+
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
             match item.action() {
+                Some(a) if a == sel!(toggleShortcuts:) => {
+                    let ours = &self.ivars().shortcuts;
+                    item.setState(if ours.wanted() { NSControlStateValueOn } else { NSControlStateValueOff });
+                    ours.can()
+                }
                 // A folder is chosen in a sheet of the window, and the first run has none yet.
                 Some(a) if a == sel!(shareFolder:) => self.open_window().is_some(),
                 Some(a) if a == sel!(closeWindow:) => {
@@ -555,6 +571,11 @@ define_class!(
         fn menu_did_begin_tracking(&self, _n: &NSNotification) {
             self.let_go();
         }
+
+        #[unsafe(method(layoutChanged:))]
+        fn layout_changed(&self, _n: &NSNotification) {
+            layout::look();
+        }
     }
 
     // The System menu's: what it offers changes with the systems, and the room they take with every start.
@@ -566,8 +587,15 @@ define_class!(
     }
 
     unsafe impl NSWindowDelegate for Delegate {
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn did_become_key(&self, _n: &NSNotification) {
+            self.ivars().shortcuts.window_has_keys(true);
+            layout::look();
+        }
+
         #[unsafe(method(windowDidResignKey:))]
         fn did_resign_key(&self, _n: &NSNotification) {
+            self.ivars().shortcuts.window_has_keys(false);
             self.let_go();
         }
 
@@ -1069,10 +1097,16 @@ impl Delegate {
 
     fn folders_changed(&self, done: Result<(), String>) {
         self.fill_folder_menu();
-        let Err(why) = done else { return };
+        if let Err(why) = done {
+            self.not_kept("Sharing a folder", &why);
+        }
+    }
+
+    // A choice of the menu's that could not be made or kept as it was meant.
+    fn not_kept(&self, what: &str, why: &str) {
         eprintln!("thylacine-mac: {why}");
         if let (true, Some(window)) = (self.has_a_person(), self.ivars().window.get()) {
-            let alert = alert(self.mtm(), "Sharing a folder", &why);
+            let alert = alert(self.mtm(), what, why);
             alert.addButtonWithTitle(&NSString::from_str("OK"));
             alert.beginSheetModalForWindow_completionHandler(window, None);
         }
@@ -2404,11 +2438,15 @@ impl Delegate {
         }
     }
 
-    // A test's choice of a menu's item, as a person's reaches it, by how its title begins.
+    // A test's choice of a menu's item, as a person's reaches it, by how its title begins. "hang <s>" is none: the
+    // main thread stands still for so long.
     fn choose_next(&self) {
         let Some(title) = self.ivars().choices.borrow_mut().pop_front() else {
             return eprintln!("thylacine-mac: SIGUSR1: there is no --choose left");
         };
+        if let Some(s) = title.strip_prefix("hang ").and_then(|s| s.parse().ok()) {
+            return std::thread::sleep(Duration::from_secs(s));
+        }
         // AppKit asks for this one when it opens the menu, and not when it is told to look at the items again.
         self.fill_system_menu();
         let bar = self.ivars().bar.get();
@@ -2689,6 +2727,13 @@ fn menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
                 "g",
                 NSEventModifierFlags::Command | NSEventModifierFlags::Control,
             ),
+            item(
+                mtm,
+                "Send Mac Shortcuts to Thylacine",
+                sel!(toggleShortcuts:),
+                "",
+                NSEventModifierFlags::empty(),
+            ),
         ],
     );
     bar
@@ -2696,11 +2741,11 @@ fn menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
 
 const USAGE: &str = "usage: thylacine-mac [--home <directory> | --boot <build directory> | --attach <qmp socket>]
   a machine of its own: [--cpus <n>] [--memory <MiB>] [--silent] [--gl] [--logs <directory>] [--boot-word <word>]...
-    [--print-machine] [--answer <button>]... [--choose <menu item>]... [--state-keys <directory>]
-  the window: [--stats] [--no-activate] [--exit-after <s>] [--dump <ppm>] [--resize-to <w>x<h>] [--script <pipe>] [--scripted-input]
+    [--print-machine] [--answer <button>]... [--state-keys <directory>]
+  the window: [--choose <menu item>|'hang <s>']... [--stats] [--no-activate] [--exit-after <s>] [--dump <ppm>] [--resize-to <w>x<h>] [--script <pipe>] [--scripted-input]
     [--scripted-bar] [--scripted-capture] [--scripted-hold] [--scripted-click <x>,<y>] [--scripted-captured-click <x>,<y>,<dx>,<dy>]
   the line to the Mac: [--mac-line <socket>] [--share <name>=<path>[:ro]]... [--line-log <path>]
-    [--snarf-memory <text> | --snarf-board <name>] [--line-once]";
+    [--snarf-memory <text> | --snarf-board <name>] [--keymap <input source>] [--line-once]";
 
 // The signals that ask a program to end: kill's, a terminal's Control-C, and a terminal that closes.
 // Each ends the app as Quit does: the guest shuts down and nothing of the app's is left behind. The
@@ -2750,6 +2795,21 @@ fn quit_on(ends: libc::sigset_t, delegate: Retained<Delegate>) {
         .expect("a thread for the signals");
 }
 
+fn watch_shortcuts(delegate: Retained<Delegate>) {
+    let mtm = delegate.mtm();
+    let this = Arc::new(MainThreadBound::new(delegate, mtm));
+    this.get(mtm).ivars().shortcuts.watch({
+        let this = this.clone();
+        move || {
+            let this = this.clone();
+            DispatchQueue::main().exec_async(move || {
+                let mtm = MainThreadMarker::new().expect("the main queue's thread");
+                this.get(mtm).ivars().shortcuts.settle();
+            });
+        }
+    });
+}
+
 // A program from the Finder may have 256 files open, and the guest has the files of its shared folders
 // open through this one.
 fn more_files() {
@@ -2784,6 +2844,7 @@ fn main() {
     let mut line_log: Option<PathBuf> = None;
     let mut memory_snarf: Option<String> = None;
     let mut snarf_board: Option<String> = None;
+    let mut keymap_named: Option<String> = None;
     let mut line_once = false;
     let mut boot: Option<PathBuf> = None;
     let mut home: Option<PathBuf> = None;
@@ -2820,7 +2881,7 @@ fn main() {
                 i += 1;
             }
             option @ ("--cpus" | "--memory" | "--boot-word" | "--logs" | "--answer"
-            | "--choose" | "--state-keys") => {
+            | "--state-keys") => {
                 let given = args.get(i + 1);
                 match (option, given) {
                     // The kernel brings up no more (DTB_MAX_CPUS).
@@ -2829,11 +2890,18 @@ fn main() {
                     ("--boot-word", Some(w)) => words.push(w.clone()),
                     ("--logs", Some(d)) => logs = Some(PathBuf::from(d)),
                     ("--answer", Some(button)) => answers.push_back(button.clone()),
-                    ("--choose", Some(title)) => choices.push_back(title.clone()),
                     ("--state-keys", Some(d)) => state_keys = Some(PathBuf::from(d)),
                     _ => fail(format!("{option} takes a value")),
                 }
                 boot_option = Some(option);
+                i += 1;
+            }
+            // A test's: some of the menus' items are the window's, whoever's machine it shows.
+            "--choose" => {
+                match args.get(i + 1) {
+                    Some(title) => choices.push_back(title.clone()),
+                    None => fail("--choose takes a value"),
+                }
                 i += 1;
             }
             option @ ("--silent" | "--gl" | "--print-machine") => {
@@ -2874,6 +2942,11 @@ fn main() {
             // A test's too: the pasteboard of this name in the place of the person's.
             "--snarf-board" => {
                 snarf_board = args.get(i + 1).cloned();
+                i += 1;
+            }
+            // A test's: what the keys type in this one of macOS's layouts, and not in the person's.
+            "--keymap" => {
+                keymap_named = args.get(i + 1).cloned();
                 i += 1;
             }
             "--line-once" => line_once = true,
@@ -2968,6 +3041,7 @@ fn main() {
         || line_log.is_some()
         || memory_snarf.is_some()
         || snarf_board.is_some()
+        || keymap_named.is_some()
         || line_once;
     let mut folders = None;
     if guest.is_some() || mac_line.is_some() {
@@ -2996,6 +3070,8 @@ fn main() {
             }
         }
     }
+    // Remembered with their own system, as the folders are.
+    let kept = guest.as_ref().and_then(|(_, home)| home.as_ref()).map(|h| h.shortcuts());
     let boot = match guest {
         Some((guest, home)) => {
             let log_dir = match logs {
@@ -3051,23 +3127,34 @@ fn main() {
     };
     let line = match (mac_line, &folders) {
         (Some(socket), Some(all)) => {
+            let leave = |why: String| -> ! {
+                if let Some(dir) = boot.as_ref().and_then(|b| b.line_dir.as_ref()) {
+                    dir.remove();
+                }
+                fail(why)
+            };
             let log = match interop::Log::open(line_log.as_deref()) {
                 Ok(l) => Arc::new(l),
-                Err(e) => {
-                    if let Some(dir) = boot.as_ref().and_then(|b| b.line_dir.as_ref()) {
-                        dir.remove();
-                    }
-                    fail(format!("--line-log: {e}"));
-                }
+                Err(e) => leave(format!("--line-log: {e}")),
             };
             let pasteboard: Arc<dyn interop::Pasteboard> = match memory_snarf {
                 Some(text) => Arc::new(interop::MemoryPasteboard::new(&text)),
                 None => Arc::new(interop::SystemPasteboard::new(snarf_board)),
             };
+            let keymap = Arc::new(interop::Keymap::default());
+            let named = keymap_named.is_some();
+            let put = {
+                let keymap = keymap.clone();
+                move |text: String| keymap.put(text.into_bytes())
+            };
+            if !layout::keep(keymap_named, put) && named {
+                leave("--keymap takes the name of a layout that macOS has, such as com.apple.keylayout.Czech".into());
+            }
             Some((
                 interop::Config {
                     socket,
                     shares: all.shares(),
+                    keymap,
                     once: line_once,
                     from,
                 },
@@ -3077,7 +3164,7 @@ fn main() {
         }
         _ => {
             if line_option && refused.is_none() {
-                eprintln!("thylacine-mac: --share, --line-log, --snarf-memory, --snarf-board and --line-once need a line to the Mac: --attach alone has none");
+                eprintln!("thylacine-mac: --share, --line-log, --snarf-memory, --snarf-board, --keymap and --line-once need a line to the Mac: --attach alone has none");
                 std::process::exit(2);
             }
             None
@@ -3122,6 +3209,7 @@ fn main() {
             source,
             first_run: Cell::new(first_run),
             folders,
+            shortcuts: Shortcuts::new(shortcuts::of_macos(), kept),
             line: RefCell::new(begins),
             folder_menu: NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Folders")),
             system_menu: NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("System")),
@@ -3153,6 +3241,19 @@ fn main() {
     };
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     quit_on(ends, delegate.clone());
+    watch_shortcuts(delegate.clone());
+    // The person goes to another layout, with the window in front or not.
+    // SAFETY: the delegate lives as long as the application, and the selector is its own.
+    unsafe {
+        NSDistributedNotificationCenter::defaultCenter()
+            .addObserver_selector_name_object_suspensionBehavior(
+                &delegate,
+                sel!(layoutChanged:),
+                Some(ns_string!("com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged")),
+                None,
+                NSNotificationSuspensionBehavior::DeliverImmediately,
+            );
+    }
     app.run();
 }
 

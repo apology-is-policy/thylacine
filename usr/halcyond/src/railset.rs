@@ -50,6 +50,8 @@ pub enum RailAction {
     Reset,
     /// The keyboard reference (the help modal, I-7b).
     Help,
+    /// The keyboard's layout: its menu hangs under the item, with its right end at the item's.
+    Keymap { right: u32, y: u32 },
     /// The structural close chord (Super+Q) the compositor DELIVERED here
     /// rather than acting on it (9.5 / 14.5, I-7b), carrying the pane it
     /// says is focused. The owner asks first when that tile's job is
@@ -138,6 +140,15 @@ impl RailBar {
         RailAction::Theme {
             x: x.max(0) as u32,
             y: y.max(0) as u32,
+        }
+    }
+
+    /// Where the keyboard's menu hangs: as far below the rail as the picker.
+    fn keymap_anchor(zones: &RailZones, sh: i32, sheet: &Sheet) -> RailAction {
+        let item = zones.buttons.iter().find(|(h, _)| *h == RailHit::Keymap);
+        RailAction::Keymap {
+            right: item.map_or(0, |(_, b)| b.0 + b.2).max(0) as u32,
+            y: (sh + sheet.ipx(5)).max(0) as u32,
         }
     }
 
@@ -271,6 +282,7 @@ impl RailBar {
                                     Some(RailHit::Theme) => Some(Self::theme_anchor(&self.zones, surf.w as i32, surf.h as i32, sheet)),
                                     Some(RailHit::Reset) => Some(RailAction::Reset),
                                     Some(RailHit::Help) => Some(RailAction::Help),
+                                    Some(RailHit::Keymap) => Some(Self::keymap_anchor(&self.zones, surf.h as i32, sheet)),
                                     None => None,
                                 };
                                 if let Some(a) = action {
@@ -384,13 +396,13 @@ impl RailBar {
                                 .unwrap_or_else(|| String::from("[]"))
                         };
                         say(&format!(
-                            "halcyond: rail {} painted brand [{} {} {} {}] ctx [{} {}] splith {} splitv {} theme {} reset {} help {} clock [{} {}]",
+                            "halcyond: rail {} painted brand [{} {} {} {}] ctx [{} {}] splith {} splitv {} theme {} reset {} help {} clock [{} {}] keymap {}",
                             surf.id,
                             zones.brand.0, zones.brand.1, zones.brand.2, zones.brand.3,
                             zones.ctx.0, zones.ctx.1,
                             b(RailHit::SplitH), b(RailHit::SplitV), b(RailHit::Theme),
                             b(RailHit::Reset), b(RailHit::Help),
-                            zones.clock.0, zones.clock.1
+                            zones.clock.0, zones.clock.1, b(RailHit::Keymap)
                         ));
                         self.said_zones = Some(key);
                     }

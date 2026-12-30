@@ -312,20 +312,19 @@ static void *kstack_new(void) {
     return (void *)(uintptr_t)va;
 fail:
     while (got != 0) {
-        free_pages(pa_to_page(pa[--got]), 0);
+        free_pages_unwritten(pa_to_page(pa[--got]), 0);
         kstack_pages_counted(-1);
     }
     return NULL;
 }
 
 // A kernel stack for a new thread: the cached one freed last, else a new one.
-// Either way the whole usable region is poisoned before it is handed out. That
-// resets the watermark, and it is the only thing that keeps a dead thread's
-// frames from being readable on the next thread's stack: a reused stack is never
-// zeroed. NULL on OOM.
+// Either way the whole usable region is poison, which is the watermark's zero:
+// a cached one had it when it came back. NULL on OOM.
 static void *kstack_alloc(void) {
     void *base = kstack_cache_pop();
-    if (!base) base = kstack_new();
+    if (base) return base;
+    base = kstack_new();
     if (base) kstack_poison(base);
     return base;
 }
@@ -344,8 +343,11 @@ static void kstack_release(void *base) {
 
 // A dead thread's stack: cached, still mapped, while there is room, released
 // otherwise. The caller has seen the thread's last switch-out complete (on_cpu
-// clear), so nothing executes on it any more.
+// clear), so nothing executes on it any more. Poisoned here and not when it is
+// handed out again: its frames hold what its last calls carried, and neither the
+// next thread nor the machine's memory is to have that.
 static void kstack_free(void *base) {
+    kstack_poison(base);
     irq_state_t s = spin_lock_irqsave(&g_kstack_lock);
     if (g_kstack_cache_n < THREAD_KSTACK_CACHE_MAX) {
         g_kstack_cache[g_kstack_cache_n++] = base;

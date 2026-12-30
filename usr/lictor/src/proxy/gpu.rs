@@ -273,6 +273,10 @@ impl Gpu {
         self.scanout_answered(resource_id, r.is_ok());
         r
     }
+    /// The trusted screen types by the layout of this word from here on, once it has read it.
+    pub fn keymap(&mut self, word: &str) -> Result<(), Error> {
+        self.invoke(Request::Keymap { word: word.into() })
+    }
     pub fn cursor(&mut self, shape: u8, scale: u16, x: u32, y: u32, visible: bool) -> Result<(), Error> {
         self.invoke(Request::Cursor { shape, scale, x, y, visible }).unwrap_or(Err(Error::Hardware))
     }

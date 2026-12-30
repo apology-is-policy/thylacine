@@ -37,7 +37,7 @@ use halcyond::select::{FlatRow, Rows, Sel, Stamp, GRID_BLOCK};
 use halcyond::session_init;
 use halcyond::tile::Tile;
 use halcyond::tile::{selection_bands, selection_mark, Bands, Mark, GRID_KEY};
-use halcyond::tiles::{plan_tiles, when_none_is_left, Next, Seen};
+use halcyond::tiles::{ends_the_session, plan_tiles, when_none_is_left, Next, Seen};
 use halcyond::turns::{Turn, Turns};
 use kaua_term::wire::{encode_input, parse_record, FrameDecoder, Input};
 use kaua_term::{Record, ScreenMode};
@@ -71,6 +71,7 @@ use crate::paneplace::PanePlaceServer;
 use crate::menuset::{self, MenuEvent};
 use crate::statusset;
 use halcyond::chrome::{Described, Fate};
+use halcyond::keymap;
 use halcyond::menu::{tile_menu, workspace_menu};
 use halcyond::rail::{hints_from_chords, reset_plan, RailModel};
 
@@ -185,6 +186,21 @@ fn layout_verb(troot: i64, cmd: &str) -> bool {
     layout_verb_in(troot, cmd, &mut chromeset::VerbBudget::pass())
 }
 
+/// Closes a pane. A terminal in it is counted no more from here on, though it stays
+/// in the map until its surface ends.
+fn close_pane(troot: i64, tiles: &mut BTreeMap<u32, SessionTile>, id: u32) -> bool {
+    let took = layout_verb(troot, &format!("close {}", id));
+    if let Some(t) = tiles.get_mut(&id) {
+        t.goes |= took;
+    }
+    took
+}
+
+/// Whether closing `id` would end the session.
+fn is_the_last(tiles: &BTreeMap<u32, SessionTile>, id: u32) -> bool {
+    ends_the_session(tiles.iter().map(|(&id, t)| (id, t.goes)), id)
+}
+
 /// `layout_verb` on a shared retry budget: a plan of many verbs (the reset)
 /// naps at most one verb's worth across the whole pass (r2 C-F8).
 fn layout_verb_in(troot: i64, cmd: &str, budget: &mut chromeset::VerbBudget) -> bool {
@@ -232,8 +248,7 @@ fn tile_verb(act: &str) -> Option<(&str, u32)> {
 }
 
 /// The size of the stack holding leaf `id`, off the layout (1 for a stack
-/// of one; the final-tile rule's input when a menu choice, not a header
-/// press, asks for a close).
+/// of one).
 pub(crate) fn tile_count(troot: i64, id: u32) -> u32 {
     read_file(troot, "layout")
         .map(|l| {
@@ -308,6 +323,8 @@ struct SessionTile {
     /// at one pixel, as does a session with no other tile, and until its size
     /// comes nothing is laid out for it.
     sized: bool,
+    /// The compositor took the close of its pane, and its surface has yet to end.
+    goes: bool,
     /// The binding announcements its sealed host may still make.
     announces: halcyond::hostbindings::Announces,
     /// One came since the session last looked.
@@ -507,6 +524,7 @@ impl SessionTile {
             rows,
             dirty: true,
             sized,
+            goes: false,
             announces: halcyond::hostbindings::Announces::at_spawn(),
             announced: false,
             #[cfg(feature = "test-mode")]
@@ -1663,10 +1681,10 @@ pub(crate) fn gallery_bundle(id: &str, profile: instrument::Profile) -> Option<(
     Some((any.bundle(profile), name))
 }
 
-/// Durable-write the picker's word to `$HOME/lib/halcyon/theme` (9.4): mkdir
-/// -p the two components, then the swap. False on any failure -- the theme is
+/// Durable-write a choice's word to `$HOME/lib/halcyon/<file>` (9.4), `theme` or `keymap`: mkdir
+/// -p the two components, then the swap. False on any failure -- the choice is
 /// in force either way; only its persistence failed.
-fn write_user_pick(home: Option<&str>, id: &str) -> bool {
+fn write_user_pick(home: Option<&str>, file: &str, word: &str) -> bool {
     let Some(home) = home else { return false };
     let base = alloc::format!("{}/lib", home.trim_end_matches('/'));
     let dir = alloc::format!("{}/halcyon", base);
@@ -1677,10 +1695,10 @@ fn write_user_pick(home: Option<&str>, id: &str) -> bool {
             Err(_) => return false,
         }
     }
-    let path = alloc::format!("{}/theme", dir);
+    let path = alloc::format!("{}/{}", dir, file);
     let tmp = alloc::format!("{}.tmp", path);
     match File::create(&tmp) {
-        Ok(f) => fs::install(f, &tmp, &path, id.as_bytes()).is_ok(),
+        Ok(f) => fs::install(f, &tmp, &path, word.as_bytes()).is_ok(),
         Err(_) => false,
     }
 }
@@ -1711,26 +1729,36 @@ fn request_env_scale(ring: &EventRing) {
     request_scale(ring, &arg, &format!("{} {}", HALCYON_SCALE_ENV_PATH, why));
 }
 
-/// The gated `scale` verb, retried through the per-pass verb budget; `why` says
-/// where the value came from.
+/// The gated `scale` verb; `why` says where the value came from.
 fn request_scale(ring: &EventRing, arg: &str, why: &str) {
-    let cmd = format!("scale {}", arg);
+    request(ring, &format!("scale {}", arg), why);
+}
+
+/// The keyboard's layout by the gated `keymap` verb (TAPESTRY 18.4): what the menu sent or a person's
+/// file holds. True when it is in force from here on, on the trusted screen too.
+fn request_keymap(ring: &EventRing, choice: &str, why: &str) -> bool {
+    request(ring, &format!("{}{}", keymap::VERB, choice), why)
+}
+
+/// A gated verb of the seat's, retried through the per-pass verb budget; whether it was taken.
+fn request(ring: &EventRing, cmd: &str, why: &str) -> bool {
     for _ in 0..VERB_RETRIES {
-        match ring.global_ctl(&cmd) {
+        match ring.global_ctl(cmd) {
             Ok(()) => {
                 say!("halcyond: {} requested ({})", cmd, why);
-                return;
+                return true;
             }
             Err(TapError::Busy) => {
                 let _ = sleep(Duration::from_millis(VERB_NAP_MS));
             }
             Err(e) => {
                 say!("halcyond: {} refused {:?} ({})", cmd, e, why);
-                return;
+                return false;
             }
         }
     }
     say!("halcyond: {} not admitted (budget) ({})", cmd, why);
+    false
 }
 
 /// Forward the motion preference to the compositor as the gated `motion`
@@ -1965,6 +1993,12 @@ pub fn run(home: Option<String>) -> i64 {
             .map(|h| alloc::format!("{}{}", h.trim_end_matches('/'), rel))
             .and_then(|p| read_file(libthyla_rs::T_WALK_OPEN_FROM_ROOT, &p))
     };
+    // The keyboard's layout that this person chose, before a key is typed in the session. With none the
+    // compositor's own stands: a choice ends with the session that made it.
+    let kept = under_home(keymap::USER_REL).filter(|_| declared);
+    let kept = kept.as_deref().and_then(keymap::kept);
+    let mut keymap_asked = kept.filter(|choice| request_keymap(&ring, choice, "kept")).map(String::from);
+    let mut keys = keymap::InForce::default();
     let system_profile = read_file(libthyla_rs::T_WALK_OPEN_FROM_ROOT, instrument::SYSTEM_PROFILE_PATH);
     let user_profile = under_home(instrument::USER_PROFILE_REL);
     let user_pick = under_home(instrument::USER_PICK_REL);
@@ -2304,6 +2338,7 @@ pub fn run(home: Option<String>) -> i64 {
                 &mut rebinds,
                 inst_profile,
                 motion_word.as_deref(),
+                keymap_asked.as_deref(),
                 &sheet,
                 &display,
             ) {
@@ -2402,6 +2437,18 @@ pub fn run(home: Option<String>) -> i64 {
                         let _ = layout_verb(troot, &format!("workspace {}", n.trim()));
                         continue;
                     }
+                    if let Some(choice) = act.strip_prefix(keymap::VERB) {
+                        let what = keymap::said(choice, &keymap::listed(&read_file(troot, keymap::LIST).unwrap_or_default()));
+                        if !request_keymap(&ring, choice, "chosen") {
+                            status.notify("KEYBOARD LAYOUT REFUSED", true);
+                            continue;
+                        }
+                        keymap_asked = Some(String::from(choice));
+                        let saved = write_user_pick(home.as_deref(), "keymap", choice);
+                        say!("halcyond: keymap {} {}", choice, if saved { "written" } else { "not written (no home or write failed)" });
+                        status.notify(&format!("{}{}", what, if saved { "" } else { " (NOT SAVED)" }), !saved);
+                        continue;
+                    }
                     match tile_verb(&act) {
                         Some(("close", id)) => tile_actions.push(ChromeAction::Close {
                             id,
@@ -2468,7 +2515,7 @@ pub fn run(home: Option<String>) -> i64 {
                             theme_name = if name.is_empty() { String::from("built-in") } else { name };
                             say!("halcyond: theme {} applied", id);
                             // Only the session seat persists the pick (9.4).
-                            if write_user_pick(home.as_deref(), &id) {
+                            if write_user_pick(home.as_deref(), "theme", &id) {
                                 say!("halcyond: theme {} written", id);
                                 status.notify(&format!("THEME \u{b7} {}", theme_name.to_uppercase()), false);
                             } else {
@@ -2521,17 +2568,16 @@ pub fn run(home: Option<String>) -> i64 {
                         }
                         "close" => {
                             if let Some((id, _, protected)) = pending_close.take() {
-                                // Re-derive the count at resolution, not the snapshot
-                                // taken when the dialog opened: the final-tile
-                                // protection must hold against the CURRENT tree.
+                                // Asked again at resolution, not the answer of when the
+                                // dialog opened: the final-tile
+                                // protection must hold against the CURRENT tiles.
                                 // Super+Q carries no such protection (6.5): it is
-                                // the structural act, and the only reading under
-                                // which a pane holding a RETAINED tile can be
-                                // removed at all.
-                                if protected && tile_count(troot, id) <= 1 {
+                                // the structural act, by which a person ends the
+                                // session with its last tile.
+                                if protected && is_the_last(&tiles, id) {
                                     status.notify("FINAL TILE IS PROTECTED", true);
                                 } else {
-                                    layout_verb(troot, &format!("close {}", id));
+                                    close_pane(troot, &mut tiles, id);
                                     relayout = true;
                                 }
                             }
@@ -2931,7 +2977,8 @@ pub fn run(home: Option<String>) -> i64 {
                 // (`rescale`) and drops what was sized beside it: a menu at the
                 // old scale, the strips and the bar (the compositor re-carved
                 // them; their CONFIGUREs deliver the new sizes).
-                if let Some(di) = ring.display_info() {
+                if let Some((di, line)) = ring.display_and_keymap() {
+                    keys = keymap::InForce::parse(&line);
                     if (di.w, di.h) != (display.w, display.h) {
                         display.w = di.w;
                         display.h = di.h;
@@ -3118,8 +3165,9 @@ pub fn run(home: Option<String>) -> i64 {
                 // session's authority (the compositor judges every write; a
                 // refused one is a no-op here). Focus expands the tile (the
                 // container's `active` follows focus); `x` closes it through
-                // the tile's existing lifecycle unless it is its stack's final
-                // tile, which is protected (the status notice says so);
+                // the tile's existing lifecycle, and the pane goes with its
+                // only one, unless it is the last tile of all, which is
+                // protected (the status notice says so);
                 // a secondary press summons the tile menu; the placard's
                 // action re-admits a closed empty leaf to the spawn plan.
                 tile_actions.extend(chrome.take_actions());
@@ -3130,7 +3178,7 @@ pub fn run(home: Option<String>) -> i64 {
                             relayout = true;
                         }
                         ChromeAction::Close { id, count } => {
-                            if count <= 1 {
+                            if is_the_last(&tiles, id) {
                                 say!("halcyond: final tile is protected (pane {})", id);
                                 status.notify("FINAL TILE IS PROTECTED", true);
                             } else if tiles.get(&id).is_some_and(|t| t.tile.running()) {
@@ -3154,16 +3202,16 @@ pub fn run(home: Option<String>) -> i64 {
                                     status.notify("CANNOT CONFIRM CLOSE -- TRY AGAIN", true);
                                 }
                             } else {
-                                layout_verb(troot, &format!("close {}", id));
+                                close_pane(troot, &mut tiles, id);
                                 relayout = true;
                             }
                         }
-                        ChromeAction::Menu { id, count, x, y } => {
+                        ChromeAction::Menu { id, x, y, .. } => {
                             let (name, retained) = tiles
                                 .get(&id)
                                 .map(|t| (t.program.clone(), t.fate != Fate::Live))
                                 .unwrap_or_default();
-                            if menus.open(tile_menu(id, &name, count, retained), x, y, (x, y, 0, 0), &sheet, &mut gs) {
+                            if menus.open(tile_menu(id, &name, !is_the_last(&tiles, id), retained), x, y, (x, y, 0, 0), &sheet, &mut gs) {
                                 menu_leaf = None;
                             }
                         }
@@ -3335,6 +3383,7 @@ pub fn run(home: Option<String>) -> i64 {
                     minute,
                     workspaces: ws_list.clone(),
                     active: ws_pos,
+                    keymap: keys.name.clone(),
                     ..RailModel::empty()
                 };
                 rail.refresh(&rm, &sheet, &mut gs);
@@ -3407,7 +3456,7 @@ pub fn run(home: Option<String>) -> i64 {
                                     pending_close = None;
                                     status.notify("CANNOT CONFIRM CLOSE -- TRY AGAIN", true);
                                 }
-                            } else if layout_verb(troot, &format!("close {}", id)) {
+                            } else if close_pane(troot, &mut tiles, id) {
                                 relayout = true;
                             } else {
                                 // The compositor refused it (a pane this seat does
@@ -3434,6 +3483,15 @@ pub fn run(home: Option<String>) -> i64 {
                                     "halcyond: history chord for pane {} -- no tile here, dropped",
                                     id
                                 ),
+                            }
+                        }
+                        railset::RailAction::Keymap { right, y } => {
+                            let list = keymap::listed(&read_file(troot, keymap::LIST).unwrap_or_default());
+                            if list.is_empty() {
+                                say!("halcyond: no keyboard layouts to choose from");
+                                status.notify("NO KEYBOARD LAYOUTS", true);
+                            } else if menus.open_under(keymap::menu(&keys, &list), right, y, &sheet, &mut gs) {
+                                menu_leaf = None;
                             }
                         }
                         railset::RailAction::Workspaces { x, y } => {
@@ -3909,6 +3967,7 @@ fn surface_lost(tiles: &mut BTreeMap<u32, SessionTile>, places: &mut Option<Pane
     let key = relayout::free_waiting_key(|k| tiles.contains_key(&k));
     t.drop_surface();
     t.sized = false;
+    t.goes = false;
     t.leaf = key;
     if let Some(p) = places.as_mut() {
         if !p.rehome(leaf, key) {
@@ -3959,11 +4018,11 @@ fn attach_once() -> Result<(EventRing, Surface, bool), TapError> {
     Ok((r, s, declared))
 }
 
-/// The session's theme, scale and motion, said again to a compositor that came
+/// The session's theme, scale, motion and keyboard layout, said again to a compositor that came
 /// back before anything is laid out on it. A scale chosen while the session ran
 /// was the old compositor's: the same display coming back at another one gets
 /// it again.
-fn restate(ring: &EventRing, motion_word: Option<&str>, sheet: &Sheet, display: &DisplayInfo) {
+fn restate(ring: &EventRing, motion_word: Option<&str>, keymap_asked: Option<&str>, sheet: &Sheet, display: &DisplayInfo) {
     let _ = push_theme(ring, &sheet.bundle());
     request_env_scale(ring);
     if ring
@@ -3973,6 +4032,9 @@ fn restate(ring: &EventRing, motion_word: Option<&str>, sheet: &Sheet, display: 
         request_scale(ring, &format!("{}", sheet.scale), "as before the compositor restart");
     }
     request_env_motion(ring, libhalcyon::motion::stated(motion_word));
+    if let Some(choice) = keymap_asked {
+        request_keymap(ring, choice, "as before the compositor restart");
+    }
 }
 
 /// Mount the compositor's tree at /dev/tapestry in this namespace, which each
@@ -4033,13 +4095,14 @@ fn reattach_session(
     rebinds: &mut Rebinds,
     instrument: bool,
     motion_word: Option<&str>,
+    keymap_asked: Option<&str>,
     sheet: &Sheet,
     display: &DisplayInfo,
 ) -> Result<Reattached, TapError> {
     let (ring, first, declared) = attach_once()?;
     let disp = ring.display_dims().ok_or(TapError::Protocol)?;
     if declared {
-        restate(&ring, motion_word, sheet, display);
+        restate(&ring, motion_word, keymap_asked, sheet, display);
     }
     let (mut moved, fresh) = match rebuild(&ring, first, declared, tiles, copies, instrument) {
         Ok(x) => x,

@@ -646,7 +646,9 @@ Under the Instrument profile (the legacy profile's i3 tree is unchanged):
    new one beside it, any other becomes a stack of two. On a tile of the other
    kind the verb answers `EINVAL`: a stack holds tiles, not stacks. A layout
    restore and a session's rebuild grow every stack this way, so a stack needs
-   its headers' room, never the room its tiles would take side by side.
+   its headers' room, never the room its tiles would take side by side. With
+   `nofocus` behind the mode the new tile does not take the focus, and the stack
+   stays open on the tile it was open on (operator, 2026-12-29; HALCYON.md 13.7).
    A program's window from a stacked tile already joins the stack (above).
 3. **Stacking a group that holds a split is REFUSED.** `Super+S`,
    `Super+Shift+T` and the `mode` verb act on the focused tile's parent; when
@@ -777,14 +779,18 @@ dirty — no program does yet).
 `×` sends the graceful close through the tile's existing lifecycle (a
 `close` on the leaf under the owner's authority); a dirty document or a
 foreground job asks first (§9.5). The successor is the tile at the removed
-index, else the previous one. A stack's final tile refuses with the status
-`FINAL TILE IS PROTECTED`; removing a pane is a separate structural act
-(today's `close` of an empty leaf), never `×`.
+index, else the previous one. The last tile of all refuses with the status
+`FINAL TILE IS PROTECTED`: that is the session's one terminal, on whatever
+workspace, because the session ends with it, and a program's own pane beside
+it would end too. Any other pane goes with its only tile (operator,
+2026-12-29: "x" on a pane's only tile closes it; until then a stack's final
+tile refused and `×` never removed a pane).
 
 **As built at I-3.** `×` yields `ChromeAction::Close { id, count }` to the
-owner; a `count` of one is refused with the transient status `FINAL TILE
-IS PROTECTED` (§8.2's notice, shown in the H-3d bar's condition slot until
-I-4's rail takes it; 1800 ms) and said (`halcyond: final tile is
+owner; the last tile (then: a `count` of one; since 2026-12-29
+`tiles::ends_the_session`, which counts a tile no more once its close was
+accepted, and on the console its own tile unless that is stacked) is refused with the transient status `FINAL TILE IS PROTECTED`
+(§8.2's notice, shown in the H-3d bar's condition slot until I-4's rail takes it; 1800 ms) and said (`halcyond: final tile is
 protected (pane N)`); otherwise the owner writes `close <id>` — the session
 through the `layout` file under its `Session` authority, the console
 renderer through the pane's `ctl` as the renderer. The successor rule is
@@ -794,8 +800,8 @@ one left `active` naming the next tile over
 (`closing_a_stacked_tile_keeps_or_hands_on_the_open_one_by_the_successor_rule`).
 Super+Q (the compositor's `Close` chord) stays the structural act: it
 closes the focused leaf (never one that hosts a system surface, 9.5's
-amendment of 2026-11-13) without the final-tile protection — the only
-reading under which a pane holding a retained tile can be removed at all
+amendment of 2026-11-13) without the final-tile protection, so it is what
+ends a session by its last tile
 (a §9.3 delta for the operator: its "with the §6.5 protections" is read as
 §9.5's dirty-document / foreground-job ask, I-7's dialog).
 
@@ -1259,6 +1265,10 @@ Left to right, padding 10 / 8:
   (the split chords' pointer twins — new distinct tile in the new pane,
   §9.5), `■ <theme name> ⌄` (the picker, §9.4), `↺ RESET` (§9.5),
   `?` (help, icon-only, min-width 28).
+- **Keyboard** (operator vote, 2026-12-29): the short name of the layout in force,
+  `CZ`, in mono 10 between `?` and the clock, a button like the others. Its menu
+  (§14.2) hangs under it. There is none where the compositor has no session's choice
+  to take, as on the console.
 - **Clock**: `HH:MM`, mono 11/500, `text`, padding 10 / 5; UTC as today
   (the RTC's zone; no zone database yet).
 
@@ -1287,6 +1297,17 @@ AVAILABLE`, `HELP NOT AVAILABLE`) until I-7. The theme's name is the
 resolved bundle's (`built-in` when none was loaded). The minute now WAKES
 both owners' polls (`statusset::clock_timeout_ms`); before I-4 the clock
 lagged until an unrelated event.
+
+**The keyboard's item, as built (2026-12-30).** Without a name the rail is the golden's,
+box for box; with one everything left of the clock moves by the item's width and a gap
+(`rail_list`; the narrow rail keeps it). The menu is `keymap::menu`: `As on the Mac` where
+there is a Mac, `Both Option keys type letters` (`Both Alt keys` where there is none), then
+the system's layouts by their titles, with a rule between the three and a check at what is
+in force; it opens with the selection there. A choice is the compositor's `keymap` verb
+(TAPESTRY 18.4). What it takes is written to `~/lib/halcyon/keymap` and said in the footer
+(`KEYBOARD · CZECH`); what it refuses changes neither. The next session of the same person
+sends the file's word before its first key, and a session whose compositor came back sends
+its last choice again.
 
 ### 8.2 The bottom rail (25)
 
@@ -1352,7 +1373,8 @@ At 821 the wide layout returns.
 **As built at I-4.** Both lists take the narrow form at a surface width ≤
 820 logical (`rail::NARROW_W`): the cluster is 54 wide with the mark and
 the active number, the context and the button labels hide (icon-only
-buttons of 28; the theme control keeps its swatch and chevron), the
+buttons of 28; the theme control keeps its swatch and chevron, the
+keyboard's item its name), the
 footer's hints hide and its type is 9 (the free-running mono serves 10
 and 9 since I-5a; the island floor served both until then). Host-tested at
 800 and 821. The workspace root's 840
@@ -1747,8 +1769,8 @@ focus rather than re-deriving it from a `layout` file it may have read a
 wake ago. The owner asks with §14.5's running-close dialog when that tile's
 last command is RUNNING, and otherwise closes at once, by verb, under its
 own authority. It carries NO final-tile protection: §6.5 reads Super+Q as
-the structural act, and that is the only reading under which a pane holding
-a retained tile can be removed at all. With NO rail in the legacy profile, or
+the structural act. (Until 2026-12-29 no other act removed a pane that held a
+retained tile; now `×` and Close do, but for the last tile of all.) With NO rail in the legacy profile, or
 with no session declared, there is nobody to ask, so the compositor closes the
 pane itself exactly as before. A declared session's rail that went, also one
 whose event queue was too full to take the chord (which retires it), is waited
@@ -2574,6 +2596,12 @@ title row is Sans 500 and the items Sans 400 (the sheet's `face_medium` /
 display as H-3c's did), the shadow (§10), the scroll indicator (§7.7), the
 hint column (no `MenuItem` carries a hint yet).
 
+**The check (2026-12-30).** `MenuItem::checked` puts the theme picker's `✓` (mono 12,
+`amber`) at the right end of its row, and a menu with one keeps a column of 16 and a gap
+of 10 for it. A label that is wider than its row ends in an ellipsis. A list that scrolls
+counts the rules between its rows (`menu::items_from`): until then the last row of a long
+list with rules was cut at the surface's end.
+
 **The pointer (2026-12-28).** Hover selects an enabled item and a primary
 press chooses the one under the pointer, in this menu, the header's (§14.9)
 and the workspace list (§14.1); until then only the keyboard could. Painter
@@ -2825,8 +2853,9 @@ protocol or a reviewed registry entry — no `pill` mark is assumed built.
 Middle-click executable-text semantics stay inside the transcript; the
 header's primary click still selects or opens the tile.
 
-**As built at I-3.** `menu::tile_menu(id, name, count, retained)`: Restart
-(enabled for a retained tile), Close (enabled with a sibling), then Rename
+**As built at I-3.** `menu::tile_menu(id, name, closes, retained)`: Restart
+(enabled for a retained tile), Close (`closes`: for any tile but the last of
+all, §6.5; until 2026-12-29 with a sibling), then Rename
 tile… and Move to workspace… disabled behind a separator (the dialog
 family and the workspace mechanism are I-7's and I-4's); each an INTERNAL
 action `tile <verb> <id>` the owner interprets — never a shell command —

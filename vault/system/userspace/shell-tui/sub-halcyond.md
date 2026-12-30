@@ -34,6 +34,7 @@ code:
   - usr/halcyond/src/layout.rs
   - usr/halcyond/src/raster.rs
   - usr/halcyond/src/input.rs
+  - usr/halcyond/src/keymap.rs
   - usr/halcyond/src/select.rs
   - usr/halcyond/src/chrome.rs
   - usr/halcyond/src/chromeset.rs
@@ -74,7 +75,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -354,6 +355,40 @@ memory when a test asks for that, and counts what a thread holds. It is a file, 
 `tools/` build these modules one by one, each `mod` with its path: a module that names a new
 sibling has to be given it in every checker that builds it (`tools/test-host-checkers.sh` runs them).
 Images with little memory left are asked for by `ls-halcyon-session-short`, in a session that login starts.
+
+## Which tile the header's x leaves (2026-12-29)
+
+`x` and the tile menu's Close act on every tile but the session's last
+(HALCYON-INSTRUMENT 6.5; the operator's vote: a pane goes with its only tile
+while others are open). `tiles::ends_the_session`, asked by `is_the_last`, says
+which that is: the one terminal in the session's own map, the same map that
+`when_none_is_left` ends the session by. It is asked at the press, when the
+menu opens, and again when the running-close dialog resolves.
+
+A tile leaves the map only when its surface's `TEV_CLOSE` is read, in a later
+pass, and one pass works off every press that waits. So `close_pane` marks the
+tile when the compositor takes the verb (`SessionTile::goes`), and a marked one
+is not counted: of two presses on the x of the last two tiles the second is
+refused. `surface_lost` takes the mark back, for that tile waits for a pane.
+
+The layout file cannot answer it. The console's leaf stays hosted behind the
+session, so the first workspace is listed with no tile of the session on it,
+and a rule "another workspace is live" let the x of the last tile on workspace 2
+log the person out. A program's own pane beside the last terminal is no
+reason to close that terminal either: it would go with the session. A program's
+own pane is not in the map, so its x always closes it.
+
+`count` (a tile's place in its stack) is still what the header shows, and what
+the console renderer goes by for its OWN tile, which leaves only out of a stack
+(`main.rs`, by the layout as it is at the press, `session::tile_count`; other
+panes on the console close by their x).
+Super+Shift+Q asks nothing of this: `pending_close`'s third field is false for
+it.
+
+Witnesses: `tiles::only_the_sessions_one_terminal_is_protected`, the menu's
+`the_tile_menu_offers_restart_and_close_by_state_and_skips_the_disabled`, and
+`ls-halcyon-manual` 8b (a pane's only tile closes) and 17c (the last tile on
+workspace 2, with workspace 1 listed, does not).
 
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)
 
@@ -1660,7 +1695,8 @@ specifies.
   `model_hover` / `model_click`). Since 2026-12-28 the pointer chooses in the
   verb menu too (`menu::item_at`, `Menu::point`, `Menu::press`; a disabled item
   is neither selected nor chosen). `item_rows` is the one list of rows that the
-  painters draw and the pointer is looked up in; `Menu::top` keeps the first row
+  painters draw and the pointer is looked up in, and `items_from` counts what has
+  room, the rules between the rows too; `Menu::top` keeps the first row
   in view from paint to paint, so hover never scrolls the list under itself, and
   the pointer is looked up from there: a wheel step that is not painted yet does
   not change what a press means. `Menu::place` puts a menu that does not fit
@@ -1704,6 +1740,19 @@ specifies.
   and status invalidate -- so chrome and panes can never disagree, and a refusal
   (`E_PERM`, or the busy cadence spent) leaves the previous bundle whole and says
   so. An empty gallery opens nothing (`NO THEMES`).
+
+  **The keyboard's layout** (2026-12-30; HALCYON-INSTRUMENT 8.1, TAPESTRY 18.4) has its short
+  name in the top rail and a verb menu under it. `keymap` is the pure half: `InForce::parse`
+  reads the compositor's line, `listed` its list (bounded, as another program wrote it),
+  `menu` builds the rows with their checks, `kept` takes the first line of
+  `$HOME/lib/halcyon/keymap` when it can be a word of the verb. Whether there is such a layout
+  only the compositor says. The session asks for the kept one at its start, while it is
+  declared; sends a choice (`request_keymap`), and only what was accepted is written
+  (`write_user_pick`) and becomes what `restate` says again to a compositor that came back.
+  The name in the rail is never set by the choice: it comes from `ctl` with the LAYOUT event
+  (`display_and_keymap` in the reconcile), so it shows what the keys do go by. `MenuSet::open_under`
+  hangs the menu from the item's right end and ends it above the footer, as the picker. The
+  console's renderer has no such item.
 
   **The two seats are deliberately asymmetric.** The SESSION seat also persists
   the pick -- `write_user_pick` puts it into `$HOME/lib/halcyon/theme` with
@@ -2832,7 +2881,7 @@ Stack arm lays out only the shown members and the Tab arm opens the first shown
 one ([[sub-tapestryd]], KT-1.5d-3 F2). halcyond read the same rows without the
 token. On a root row stacked by Super+S ([console, tour, shell]) `parse_tree`
 numbered the two shown tiles 02 and 03 of a stack of 3, so the last shown tile's
-close box -- which refuses only a stack of one (HALCYON-INSTRUMENT 6.5, FINAL
+close box -- which then refused only a stack of one (HALCYON-INSTRUMENT 6.5, FINAL
 TILE IS PROTECTED) -- closed it, and the session with it; and `reset_plan`
 planned a focus on the console leaf, which the compositor refuses, so RESET
 reported RESET REFUSED.

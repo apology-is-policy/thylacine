@@ -386,7 +386,10 @@ things):
    enum: the runtime has no TTF rasterizer, so a continuous scale would need
    one — the user's call (2026-07-23) was several pre-baked sizes, which fits
    the pipeline (a re-bake at `--advance N`) and stays crisp at every step. A
-   smaller cell → more cols/rows at the same display px; the winsize cascade
+   smaller cell → more cols/rows at the same display px. The setting is the size
+   on a display of 100%; at a larger display scale the console draws with the
+   baked size next under the product, as long as 80 x 24 stay (HALCYON-SCALE 6;
+   operator, 2026-12-29). The winsize cascade
    (§3.4 / #55) reports the new grid. Renderer-side (a different atlas + the
    Metrics rebuilt), NOT a GPU mode change and NOT gated (no compositor
    round-trip). Continuous scaling / anti-aliased vector type is the
