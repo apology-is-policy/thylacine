@@ -2202,7 +2202,7 @@ pub fn run(home: Option<String>) -> i64 {
 
         // The heap was refused something in the last pass and lives on its
         // ballast: here nothing is borrowed, and what can go goes.
-        let there = !libthyla_rs::alloc::ballast_used();
+        let there = halcyond::aside::is_whole();
         let turn = ballast.turn(
             there,
             libthyla_rs::time::monotonic_ns(),
@@ -3660,7 +3660,7 @@ pub fn run(home: Option<String>) -> i64 {
             (down.is_none() && tiles.keys().any(|&k| relayout::is_waiting(k))).then_some(waiting_due),
             relief.deadline(),
             chrome.deadline(),
-            ballast.deadline(!libthyla_rs::alloc::ballast_used(), hold_now),
+            ballast.deadline(halcyond::aside::is_whole(), hold_now),
             // What (3a) and the chrome changed is reconciled in the next pass.
             (relayout && down.is_none()).then_some(hold_now),
             tiles.values().filter(|t| t.drawable() && !t.dirty).filter_map(|t| t.tile.drag_due()).min(),

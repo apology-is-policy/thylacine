@@ -369,15 +369,41 @@ impl Lines for View<'_> {
     }
 }
 
+/// The list of a view's rows, before there are any: the longest that a reader has.
+#[derive(Default)]
+pub struct Rows(Vec<Row>);
+
+impl Rows {
+    /// Room for those of `t` and `more` behind them, or none: from what the heap has free or the
+    /// account has left, and never from the ballast (`aside`). So the place that one reader has
+    /// left is the next one's, also when there is something behind it that keeps it in the heap.
+    pub fn spare(t: &Transcript, more: usize) -> Rows {
+        Rows(crate::spare::vec(rows_of(t) + more).unwrap_or_default())
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.0.capacity() * core::mem::size_of::<Row>()
+    }
+}
+
+fn rows_of(t: &Transcript) -> usize {
+    t.frozen_blocks().iter().chain([t.open_block()]).map(Block::flat_rows).sum()
+}
+
 impl Inspection {
     /// The view of `t`, a still copy, followed by `tail`, the caret at column
     /// `col` of line `sub` of the tail's item `item` (its last row when there
     /// is none such).
-    pub fn new(t: &Transcript, tail: Block, (item, sub, col): (usize, usize, usize)) -> Inspection {
+    pub fn new(t: &Transcript, tail: Block, at: (usize, usize, usize)) -> Inspection {
+        Inspection::with(Rows::default(), t, tail, at)
+    }
+
+    /// The same, with the list that there is for its rows.
+    pub fn with(Rows(mut rows): Rows, t: &Transcript, tail: Block, (item, sub, col): (usize, usize, usize)) -> Inspection {
         let frozen = t.frozen_blocks().len();
-        let rows = t.frozen_blocks().iter().chain([t.open_block(), &tail]).map(Block::flat_rows).sum();
+        rows.reserve_exact(rows_of(t) + tail.flat_rows());
         let mut i = Inspection {
-            rows: Vec::with_capacity(rows),
+            rows,
             first_block: t.blocks_dropped(),
             first_row: t.rows_dropped(),
             frozen,
@@ -550,8 +576,7 @@ impl Inspection {
     /// The bytes that a view of `t` and of `more` rows behind it takes, and a
     /// still copy of `t` with it.
     pub fn cost_of(t: &Transcript, more: usize) -> usize {
-        let rows = t.frozen_blocks().iter().chain([t.open_block()]).map(Block::flat_rows).sum::<usize>() + more;
-        rows * core::mem::size_of::<Row>() + t.still_bytes()
+        (rows_of(t) + more) * core::mem::size_of::<Row>() + t.still_bytes()
     }
 
     /// The bytes this view and the still copy `t` hold beside the transcript

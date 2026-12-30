@@ -930,8 +930,11 @@ fn a_ballast_made_larger_for_a_copy_keeps_what_it_was_for() {
     assert!(h.lay_ballast(whole));
     assert_eq!((h.ballast_lacks(whole), h.ballast_lacks(whole + 1)), (0, PAGE));
     assert_eq!(h.ballast_lacks(usize::MAX), usize::MAX);
-    let lacks = h.ballast_lacks(frame + copy);
-    assert!(lacks == 2 * MIB && h.more_ballast(lacks) && h.ballast_lacks(frame + copy) == 0);
+    // Asked for at once: a system that has too little says no before anybody has paid.
+    let commits = m.commits.load(Ordering::SeqCst);
+    assert!(h.fill_ballast(frame + copy) && h.ballast_lacks(frame + copy) == 0);
+    assert_eq!((h.ballast(), m.commits.load(Ordering::SeqCst)), (frame + copy + BESIDE, commits + 1));
+    assert!(h.fill_ballast(whole) && h.ballast() == frame + copy + BESIDE, "it has more than that");
     // Somebody else has the rest of the account, and the copy takes half of what was asked for.
     m.leave(0);
     let held = copied(&h, copy / 2);
@@ -944,7 +947,12 @@ fn a_ballast_made_larger_for_a_copy_keeps_what_it_was_for() {
     assert_eq!(h.footprint(), m.cost());
     // Refused, it is as it was, its size too.
     m.leave(MIB);
-    assert!(!h.more_ballast(2 * MIB) && h.ballast() == whole + BESIDE && !h.ballast_used());
+    for more in [2 * MIB, usize::MAX, usize::MAX - whole] {
+        assert!(!h.more_ballast(more) && h.ballast() == whole + BESIDE && !h.ballast_used());
+    }
+    for size in [whole + 2 * MIB, usize::MAX] {
+        assert!(!h.fill_ballast(size) && h.ballast() == whole + BESIDE && !h.ballast_used());
+    }
     assert_eq!(h.footprint(), m.cost());
     // A size alone asks for nothing.
     assert!(h.size_ballast(2 * whole) && h.ballast() == whole + BESIDE && h.ballast_used());

@@ -66,7 +66,7 @@ fn ballast_for(size: usize) -> Option<usize> {
     if size == 0 { Some(0) } else { page_round(size)?.checked_add(BESIDE) }
 }
 
-/// So much of a ballast is committed in one hold of the heap's lock.
+/// So much of a ballast goes back in one hold of the heap's lock.
 const LAY_STEP: usize = 4 * GRANULE;
 
 /// The kernel calls the heap is built from. A refusal (`None` or `false`)
@@ -348,35 +348,43 @@ impl<B: Backend> Reservations<B> {
         true
     }
 
-    /// Up to `LAY_STEP` more for the ballast, which is to have `all` bytes: whether it has
-    /// them now, or None when the step is refused.
-    fn lay(&self, all: usize) -> Option<bool> {
+    /// The ballast has as many bytes after this as `all` says, given those it has, or nothing
+    /// has changed. What it lacks is asked for in one call, under the lock: the system looks whether
+    /// there is room for all of it before anybody pays. Asked for in pieces, those before the
+    /// one that is refused would have been, for that moment, the page that a sibling or another
+    /// program was about to touch.
+    fn lay(&self, all: impl FnOnce(usize) -> Option<usize>) -> bool {
         let t = &mut *self.table.borrow_mut();
-        t.want = cmp::max(t.want, all);
+        let Some(all) = all(t.ahead) else {
+            return false;
+        };
         let lacks = all.saturating_sub(t.ahead);
-        let step = cmp::min(lacks, LAY_STEP);
-        if step != 0 {
-            if !t.fits(lacks) && !self.open(t, 0) || !self.backend.commit(t.end(), step) {
-                return None;
-            }
-            t.ahead += step;
-            t.grew();
+        if lacks == 0 {
+            return true;
         }
-        Some(t.ahead >= all)
+        let want = t.want;
+        t.want = cmp::max(want, all);
+        if !t.fits(lacks) && !self.open(t, 0) || !self.backend.commit(t.end(), lacks) {
+            t.want = want;
+            return false;
+        }
+        t.ahead = all;
+        t.grew();
+        true
     }
 
-    /// Up to `LAY_STEP` of what the ballast has beyond `most` bytes goes back to the system,
-    /// and it is to have `want`, or what is still there if that is more. Whether there is more
-    /// to give back.
-    fn cut(&self, most: usize, want: usize) -> bool {
+    /// The ballast is to have `want` bytes. Up to `LAY_STEP` of what it has beyond that goes
+    /// back to the system, and what is still there is what it is to have for as long. Whether
+    /// there is more to give back.
+    fn cut(&self, want: usize) -> bool {
         let t = &mut *self.table.borrow_mut();
-        let step = cmp::min(t.ahead.saturating_sub(most), LAY_STEP);
+        let step = cmp::min(t.ahead.saturating_sub(want), LAY_STEP);
         let cut = step != 0 && self.backend.decommit(t.end() - step, step);
         if cut {
             t.ahead -= step;
         }
         t.want = cmp::max(want, t.ahead);
-        cut && t.ahead > most
+        cut && t.ahead > want
     }
 
     fn shrink(&self, ptr: *mut u8, old: usize, new: usize) -> bool {
@@ -520,7 +528,7 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
     /// trimmed fills it again; so does this call, when there is room. False when there is
     /// not: then nothing has changed but the size it is to have. With a `size` of 0 there is none.
     pub fn lay_ballast(&self, size: usize) -> bool {
-        self.size_ballast(size) && self.more_ballast(self.ballast_lacks(size))
+        self.size_ballast(size) && self.fill_ballast(size)
     }
 
     /// The ballast is to be enough for a block of `size` bytes from now on. What it has
@@ -530,37 +538,19 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
         let Some(want) = ballast_for(size) else {
             return false;
         };
-        while self.small.lock().allocator().cut(want, want) {}
+        while self.small.lock().allocator().cut(want) {}
         true
     }
 
-    /// So many bytes more for the ballast than are there, or none of them; and if it is
-    /// larger then than it was to be, that is its size, until [`Heap::size_ballast`].
-    /// They are asked for step by step: who looks first whether there is room for them does
-    /// not take what is left of it for the moment until one is refused.
+    /// The ballast gets what it lacks to be enough for a block of `size` bytes, or nothing. If
+    /// it is larger then than it was to be, that is its size, until [`Heap::size_ballast`].
+    pub fn fill_ballast(&self, size: usize) -> bool {
+        self.small.lock().allocator().lay(|_| ballast_for(size))
+    }
+
+    /// The same with `bytes` more than are there.
     pub fn more_ballast(&self, bytes: usize) -> bool {
-        if bytes == 0 {
-            return true;
-        }
-        let (before, want) = {
-            let small = self.small.lock();
-            let t = small.allocator().table.borrow();
-            (t.ahead, t.want)
-        };
-        let Some(all) = page_round(bytes).and_then(|b| b.checked_add(before)) else {
-            return false;
-        };
-        loop {
-            let there = self.small.lock().allocator().lay(all);
-            match there {
-                Some(true) => return true,
-                Some(false) => {}
-                None => {
-                    while self.small.lock().allocator().cut(before, want) {}
-                    return false;
-                }
-            }
-        }
+        self.small.lock().allocator().lay(|there| page_round(bytes)?.checked_add(there))
     }
 
     /// The bytes of the ballast that are there.

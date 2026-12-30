@@ -6,7 +6,7 @@
 use core::cell::Cell;
 
 use crate::input::Act;
-use crate::inspect::{Inspection, Part, Unit, Want, OPEN_KEY, TAIL_KEY};
+use crate::inspect::{Inspection, Part, Rows, Unit, Want, OPEN_KEY, TAIL_KEY};
 use crate::layout::{lay, pending_block, Edge, LaidBlock, Lead, Sheet, View};
 use crate::menu::{object_under, Placed};
 use crate::mouse::{Mouse, Reads, Shown};
@@ -44,9 +44,10 @@ impl Reader {
     pub fn new(t: &Transcript, query: &str, width: i32) -> Option<Reader> {
         let tail = pending_block(t.pending_line(), &t.open_block().styles);
         let takes = core::mem::size_of::<Reader>() + Inspection::cost_of(t, 1) + tail.footprint();
-        let _room = crate::aside::for_reader(2 * takes + t.marks_bytes())?;
+        let rows = Rows::spare(t, 1);
+        let _room = crate::aside::for_reader(2 * takes + t.marks_bytes() - rows.bytes())?;
         let still = t.still();
-        let mut i = Inspection::new(&still, tail, (0, 0, t.pending_col()));
+        let mut i = Inspection::with(rows, &still, tail, (0, 0, t.pending_col()));
         i.query = query.into();
         let holds = i.cost(&still);
         Some(Reader { i, still, width: Cell::new(width), holds })
@@ -267,7 +268,7 @@ mod tests {
         // It is copied while the room for it is held; the line that has not ended is before that.
         let line = crate::short::bare(|| pending_block(live.pending_line(), &live.open_block().styles)).1;
         let (r, bare) = crate::short::bare(|| Reader::new(&live, "abc", W));
-        assert!(r.is_some() && bare == line + 1, "{bare} blocks, {line} of them the line's");
+        assert!(r.is_some() && bare == line + 2, "{bare} blocks, {line} of them the line's, one the list's, and one asks");
     }
 
     #[test]

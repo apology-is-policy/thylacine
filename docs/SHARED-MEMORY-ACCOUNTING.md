@@ -1662,6 +1662,7 @@ ballast is whole, and if not it gives up what it can and asks for what is missin
     alloc::ballast() -> usize             // the bytes of it that are there
     alloc::spare_vec(n) -> Option<Vec<T>> // for what the program can do without: never from the ballast
     alloc::ballast_lacks(bytes) -> usize  // what it lacks to be enough for a block of `bytes`
+    alloc::fill_ballast(bytes) -> bool    // it gets what it lacks for that, or nothing
     alloc::more_ballast(bytes) -> bool    // so many more for it than are there, or none
     alloc::size_ballast(bytes) -> bool    // the size it is to have: what is beyond goes back, and nobody is asked for more
 
@@ -1676,10 +1677,11 @@ them. A page that a running program maps is not taken back. The stack of its ser
 when the thread is made, as that of any `service_worker` is: 128 KiB, or no thread.
 
 The session lays in a byte and a half for each pixel of the display at the start, at least 2 MiB, so that a frame of all its
-tiles fits with a colour for every letter, however narrow the letters are, and as much again and 2 MiB for a reader (below). When there is no room for all of it, a frame's part is laid. Before any of it is
-asked for the session reads what the account has left: the bytes come in steps, and a call that is refused at the last of
-them has taken for a moment what another program of the account was about to touch. When that is not enough, what the heap has free goes back first
-and it looks once more.
+tiles fits with a colour for every letter, however narrow the letters are, and as much again and 2 MiB for a reader (below). When there is no room for all of it, a frame's part is laid. What
+it lacks is one commit, so the kernel looks for all of it before anybody pays (above) and a no costs nobody anything. Until 2026-12-30 it came in steps, to keep
+the heap's lock short, and those before the one that was refused were, for that moment, what another program of the account was about to touch
+(S29-823). The session reads what the account has left before it asks all the same, for the kernel gives up what its caches hold before it says no. When
+that is not enough, what the heap has free goes into the ballast first, and it looks once more.
 
 It looks at the ballast once in each turn of its loop. When some of it is used:
 
@@ -1690,7 +1692,8 @@ It looks at the ballast once in each turn of its loop. When some of it is used:
    it used at once. That holds for one that a trim has filled again too.
 3. Until then histories and images do not grow: each takes the size it has as its bound, at least 64 KiB for a history, and its
    oldest rows go as new ones come. Nothing that is on the screen is lost, and no history is cut to make room, not for a reader
-   either: there was memory for what they hold, and it counts only against the share that a history has at all times (S29-821). A
+   either: there was memory for what they hold, and it counts only against the share that a history has at all times (S29-821). What goes otherwise than for new rows, because the user has it
+forgotten or another terminal takes of its share, does not come back while memory is short (S29-822). A
    program that sends an image hears `ENOMEM`, also in the middle of one. With a ballast the limit an image is held to leaves
    the account as much room as a frame's part takes, and an image that is refused memory all the same is refused, and no more.
    That limit is for the header of an image. Its own bytes lower the room while they come, so one that is finished is held only to
@@ -1736,7 +1739,10 @@ beyond a frame's part. What it lacks for that the ballast is given for as long a
 The copy is many blocks that cannot fail. Its bytes used to be asked for as one block that was given back before the first of them, and then
 they were anybody's in the account: had a program taken them in between, the copy would have lived on what the next frame needs, or ended the session.
 Now they are in the ballast from the answer on until the copy is made, where nobody else has them. A row that lands in a block which a reader has too copies
-that block's lists, and asks in the same way (`aside::for_row`), but beyond the whole ballast: it can go into the next block instead.
+that block's lists, and asks in the same way (`aside::for_row`), but beyond the whole ballast, and nothing is given up for it: it can go into the next block instead.
+
+The longest list of the copy, an entry for each row, is asked for before the rest and not of the ballast. So it finds the place that the last reader's had, also when
+rows have come behind that and keep it from going back into the ballast.
 
 What is asked for is at least twice what the copy takes. Measured, for a display with one tile of text and for one that `ls` has coloured:
 

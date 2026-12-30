@@ -338,7 +338,8 @@ state, without a clock or a system call of its own:
 - *Used*: the caches go, the user is told, and each tile stops growing. `Tile::stop_growing` makes the bound of the history
   what it has, at least 64 KiB, and that of the images what they have; the oldest go as new ones come, and nothing goes when
   it begins (`Transcript::stand_still`: the open block keeps its cap until its next line). That bound is for the history alone; what a reader
-  holds beside it counts against its share, and costs it nothing here (S29-821). No image is taken: the place
+  holds beside it counts against its share, and costs it nothing here (S29-821). It is taken anew (`stand_here`) when something went for a forget or a smaller share, so
+  that does not come back while memory is short, and the blocks behind the one that was open have the cap of a history of that size (S29-822). No image is taken: the place
   service answers `ENOMEM`, in the middle of one too. It is said again in
   every pass while there is no ballast, for the tiles that came meanwhile.
 - *Asked for again* in the next pass and after 10, 20, 40 ms and so on up to two seconds, or at once when the account's level
@@ -347,15 +348,16 @@ state, without a clock or a system call of its own:
 - *Back*: the tiles have their share of the budget again.
 - The user is told once of a shortage that comes and goes: not of a ballast that had been back for under ten seconds.
 
-Who may have how much of it `aside` decides, for the session's loop too (`aside::lay`): whole or else a frame's part, and never more asked for than
-the account has left; before a refusal the heap gives back what it has free, for a reader who has just left had some of it. The decisions are
+Who may have how much of it `aside` decides, for the session's loop too (`aside::lay`, `aside::is_whole`): whole or else a frame's part, and nothing asked for that
+the account says it has not; before a refusal the heap puts what it has free into it, for a reader who has just left had some of it. The decisions are
 methods of `Parts` over a trait, `Heap`, and tested against a heap that is four numbers.
 
 Its second part is for one reader of a history (S29-819, 2026-12-30). `Tile::freeze` asks `aside::for_reader` for `reader_cost`, at least twice what the
 still copy takes. The answer is an `aside::Room` when the ballast holds that beyond a frame's part, or was given what it lacks; it is held until the
-copy is made and then gives the ballast its size again, so no other program has the bytes in between. Without one the tile stays in INS with
+copy is made and then gives the ballast its size again, so no other program has the bytes in between. The list of the rows, the longest of the copy, comes first and not from
+the ballast (`inspect::Rows::spare`). Without a room the tile stays in INS with
 `NO MEMORY TO READ THE HISTORY`. The console's reader (`conview::Reader::new`) asks in the same way, and a late row whose block a reader shares
-with `aside::for_row`, which leaves the whole ballast alone. Text, what `ls` colours and a history at its cap of rows with one letter each fit (`a_reader_of_a_whole_display_fits_beyond_the_frame`);
+with `aside::for_row`, which leaves the whole ballast alone and gives nothing up. Text, what `ls` colours and a history at its cap of rows with one letter each fit (`a_reader_of_a_whole_display_fits_beyond_the_frame`);
 a colour for each letter does not, nor a second reader when the first has taken too much.
 
 The wait ends at once when the heap has used the ballast in the pass before it, so the session does not sleep

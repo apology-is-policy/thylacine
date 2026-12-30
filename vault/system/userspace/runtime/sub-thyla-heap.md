@@ -51,8 +51,9 @@ and the fixed 16 to 192 MiB variants six programs declared (B-1c, 2026-09-24;
   brings a ballast that is there to another size. What the kernel refuses the heap comes from it, without a call.
   `ballast()` is what is there of it, `ballast_used()` whether some lacks, `ballast_lacks(bytes)` what it lacks to be
   enough for a block of that size. A size of 0 is no ballast. It is two calls in one: `size_ballast(bytes)` says how large it is to be, gives back
-  what is beyond that and asks nobody for more, and `more_ballast(bytes)` asks for so many beyond what is there, or changes nothing.
-  Both go in steps of `LAY_STEP`, with the lock let go in between. A program that is about to make many blocks which cannot fail asks for more
+  what is beyond that and asks nobody for more, in steps of `LAY_STEP` with the lock let go in between, and `fill_ballast(bytes)` asks for
+  what it lacks, or changes nothing. `more_ballast(bytes)` is the same for so many beyond what is there. What is asked for is worked out and committed in
+  one hold of the lock and one call: the kernel then refuses it before anybody has paid, and no trim comes in between (S29-823). A program that is about to make many blocks which cannot fail asks for more
   first and says the size again after them: then nobody else has the memory in between (S29-819).
 - A block that is refused a reservation of its own comes from dlmalloc, if that has the room, unless its
   alignment is 256 KiB or more. Its free and its realloc find that out by its address (`Reservations::holds`).

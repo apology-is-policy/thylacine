@@ -84,6 +84,12 @@ apart from its share, and only the share counts a reader.
 history copy a block that the reader has too, and the budget is enforced in that same step, before the tile hears of it: rows would have gone
 for that. A second bound inside the history needs no moving.
 
+**What the second round found in the cures.** One race, and it was new: how much the ballast lacks was read in one hold of the heap's lock and added in
+another. A trim in between made it larger than its size for good, and then the loop's two questions, is it whole and does some of it lack, both had the answer yes, and it
+turned without a pause. The cause was older than that: the ballast is asked for in steps of 256 KiB, which I had made to keep the lock short. The kernel's own commit
+looks for all of a call before anybody pays, so that a refusal costs nobody anything, and my steps had thrown that away (S29-823, on main too). With one call there
+is no race, no rollback, and no guess at what the account has. Three smaller ones were of the same kind, cures that stopped one step early (S29-822 among them, on main too).
+
 **What it costs.** 4 MiB more committed for each session at 1280x800, 5 at 1920x1080, 14 at 3840x2160. The part was sized twice: 1 MiB beyond a
 frame's was enough for `seq`, by three in a hundred, and not for `yes`.
 

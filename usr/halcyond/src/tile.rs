@@ -33,7 +33,7 @@ use crate::layout::{
 use crate::inks::Inks;
 use crate::inlinecache::InlineCache;
 use crate::input::{inspects, Act, HeldKey};
-use crate::inspect::{Inspection, Note, Part, Shape, Unit, Want};
+use crate::inspect::{Inspection, Note, Part, Rows, Shape, Unit, Want};
 use crate::menu::{object_under, Placed};
 use crate::mouse::{Mouse, Reads, Release, Shown};
 use crate::raster::{GlyphSource, FACE_BODY, FACE_MONO};
@@ -46,10 +46,6 @@ use kaua_term::{Control, Record, ScreenMode};
 use libhalcyon::interaction_wire::MAX_TEXT;
 use textnav::Pos;
 use vt::{Palette, ATTR_ITALIC, ATTR_REVERSE, ATTR_UNDERLINE};
-
-/// A history that stops growing keeps at least this much: a terminal that has just
-/// begun has something to scroll back to.
-const STILL_MIN_COST: usize = 64 << 10;
 
 /// PL-4b-ii: a render's cached proportional live tail -- the laid live block,
 /// the per-grid-row provenance `(item, row within the item, start column)`
@@ -576,11 +572,12 @@ impl Tile {
     /// The view as it is, with a caret in it where the program's is. None when
     /// there is no memory for that but what a frame needs (`ballast`).
     fn freeze(&self, spots: usize) -> Option<Box<Reader>> {
-        let _room = crate::aside::for_reader(self.reader_cost(spots))?;
-        Some(self.copied())
+        let rows = Rows::spare(&self.scrollback, self.grid.dims().1);
+        let _room = crate::aside::for_reader(self.reader_cost(spots) - rows.bytes())?;
+        Some(self.copied(rows))
     }
 
-    fn copied(&self) -> Box<Reader> {
+    fn copied(&self, rows: Rows) -> Box<Reader> {
         let app = !self.holds_normal_frame();
         let (tail, prov) = if app { self.app_tail() } else { self.live_block() };
         let mut still = self.still(&prov);
@@ -595,7 +592,7 @@ impl Tile {
             Some(&(item, sub, start)) => (item, sub, start + col),
             None => (usize::MAX, 0, 0),
         };
-        let mut i = Inspection::new(&still.scrollback, tail, at);
+        let mut i = Inspection::with(rows, &still.scrollback, tail, at);
         i.query = self.query.clone();
         i.app = app;
         i.begins(if app { 0 } else { self.painted.up });
@@ -990,7 +987,7 @@ impl Tile {
             return;
         }
         self.stopped = stop.then(|| self.media.bytes());
-        self.scrollback.stand_still(stop.then(|| self.scrollback.stored_cost().max(STILL_MIN_COST)));
+        self.scrollback.stand_still(stop);
         self.share_out();
     }
 
@@ -2145,7 +2142,7 @@ mod tests {
     use super::*;
     use crate::layout::{daylight_sheet, layout_block, layout_block_media};
     use crate::modeview::DisplayMode;
-    use crate::transcript::{Item, OPEN_BLOCK_MAX_COST};
+    use crate::transcript::{Item, OPEN_BLOCK_MAX_COST, STILL_MIN_COST};
     use alloc::vec;
     use alloc::vec::Vec;
     use libhalcyon::theme::DAYLIGHT;
@@ -2212,7 +2209,8 @@ mod tests {
         t.set_content_budget(share / 2);
         assert_eq!((t.scrollback.max_cost(), whole(&t)), (had, before), "a new share gives it no more, and takes nothing");
         feed(&mut t, 4000);
-        assert!(t.scrollback.stored_cost() <= had + OPEN_BLOCK_MAX_COST, "it grew to {}", t.scrollback.stored_cost());
+        // The block that was open at first could go on; those behind it are of its size.
+        assert!(t.scrollback.stored_cost() <= had + had / 8 + 8192, "it grew to {} from {had}", t.scrollback.stored_cost());
         assert!(t.scrollback.rows_dropped() > before.0, "the oldest goes as new comes");
         t.set_content_budget(32 << 10);
         assert_eq!(t.scrollback.max_cost(), 16 << 10, "a smaller share holds");
@@ -3784,8 +3782,15 @@ mod tests {
     fn a_still_copy_is_made_while_its_room_is_held() {
         let sheet = daylight_sheet(100);
         let d = Desk::new(&sheet, 20, 6, (400, 300), "abc def\r\n".repeat(50).as_bytes());
-        let (all, bare) = (crate::short::bare(|| d.t.copied()).1, crate::short::bare(|| d.t.freeze(0).unwrap()).1);
-        assert!(all > 5 && bare == 1, "{all} blocks, {bare} of them before there was room: one asks for it");
+        let (all, bare) = (crate::short::bare(|| d.t.copied(Rows::default())).1, crate::short::bare(|| d.t.freeze(0).unwrap()).1);
+        assert!(all > 5 && bare == 2, "{all} blocks, {bare} of them before there was room: the rows' list, and one asks for it");
+        // What is asked for is beyond a frame's part, and without what the list has already.
+        let parts = crate::aside::Parts { frame: 1 << 20, reader: 1 << 20 };
+        crate::aside::ballast_is(parts);
+        let (r, cost) = (d.t.freeze(0).unwrap(), d.t.reader_cost(0));
+        let list = Rows::spare(&d.t.scrollback, d.t.grid.dims().1).bytes();
+        assert!(list > 50 * 12 && r.i.row_count() * 12 <= list, "premise: {list}");
+        assert_eq!(crate::short::laid(), (parts.frame + cost - list, parts.whole()));
     }
 
     /// What is asked for before a reader begins is twice what that takes, or more, whatever
@@ -3812,7 +3817,7 @@ mod tests {
                 let mut d = Desk::new(&sheet, cols, rows, (900, 500), bytes.as_bytes());
                 // The marks are the history's to copy, not the reader's.
                 let asked = (d.t.reader_cost(d.t.frame.len()) - d.t.scrollback.marks_bytes()) as isize;
-                let (r, most, _) = crate::short::peak(|| d.t.copied());
+                let (r, most, _) = crate::short::peak(|| d.t.copied(Rows::default()));
                 assert!(most > 0 && most <= asked / 2, "{what}, {cols}x{rows}: {most} of {asked}");
                 d.t.begin(r);
                 let (_, frame, _) = crate::short::peak(|| d.draw());
@@ -3841,7 +3846,7 @@ mod tests {
                 d.draw();
                 assert_eq!(d.t.scrollback.blocks_dropped() > 0, what == "yes", "premise: {what} at the cap");
                 let asked = d.t.reader_cost(d.t.frame.len());
-                let (_, takes, _) = crate::short::peak(|| d.t.copied());
+                let (_, takes, _) = crate::short::peak(|| d.t.copied(Rows::default()));
                 let part = crate::ballast::parts_for(w as u32, h as u32).reader;
                 std::eprintln!("COST reader {what} at {w}x{h}: {asked} of {part}, {takes} taken, {} rows gone", d.t.scrollback.rows_dropped());
                 assert!(takes > 0 && 2 * takes <= asked as isize && asked <= part, "{what} at {w}x{h}: {asked} asked, {takes} taken, of {part}");
@@ -9928,7 +9933,7 @@ mod tests {
                 }
                 d.print("a line\r\n".repeat(20_000).as_bytes());
                 d.t.leave_inspection();
-                assert!(d.t.scrollback.stored_cost() <= most + OPEN_BLOCK_MAX_COST, "{} of {most}", d.t.scrollback.stored_cost());
+                assert!(d.t.scrollback.stored_cost() <= most + most / 8 + 8192, "{} of {most}", d.t.scrollback.stored_cost());
             }
             assert!(d.t.scrollback.blocks_dropped() > was.2);
         }

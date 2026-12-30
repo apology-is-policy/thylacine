@@ -163,6 +163,11 @@ pub fn ballast_lacks(bytes: usize) -> usize {
     HEAP.ballast_lacks(bytes)
 }
 
+/// The ballast gets what it lacks to be enough for a block of `bytes`, or nothing.
+pub fn fill_ballast(bytes: usize) -> bool {
+    HEAP.fill_ballast(bytes)
+}
+
 /// So many bytes more for the ballast than are there, or none of them.
 pub fn more_ballast(bytes: usize) -> bool {
     HEAP.more_ballast(bytes)

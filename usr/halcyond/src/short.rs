@@ -11,8 +11,8 @@ std::thread_local! {
     static SPARE: Cell<bool> = const { Cell::new(true) };
     // Whether room is held for a copy, and the blocks that were given while none was.
     static BARE: Cell<(bool, usize)> = const { Cell::new((false, 0)) };
-    // The size that this thread's ballast is to have.
-    static LAID: Cell<usize> = const { Cell::new(0) };
+    // What was last asked for this thread's ballast, and the size that it is to have.
+    static LAID: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
 /// What a block of `size` takes of a guest's heap (`thyla_heap`): dlmalloc's chunk of it, or whole pages.
@@ -95,10 +95,14 @@ pub fn bare<R>(f: impl FnOnce() -> R) -> (R, usize) {
 }
 
 pub fn lay(n: usize) {
-    LAID.with(|l| l.set(n));
+    LAID.with(|l| l.set((n, n)));
 }
 
-pub fn laid() -> usize {
+pub fn size(n: usize) {
+    LAID.with(|l| l.set((l.get().0, n)));
+}
+
+pub fn laid() -> (usize, usize) {
     LAID.with(|l| l.get())
 }
 

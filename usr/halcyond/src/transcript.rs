@@ -1256,6 +1256,10 @@ const TILE_LINES_PER_BLOCK: usize = 256;
 /// froze). 64 such blocks fill the default budget; the block cap holds 1000.
 pub const OPEN_BLOCK_MAX_COST: usize = 512 << 10;
 
+/// A history that stands still keeps at least this much: a terminal that has just
+/// begun has something to scroll back to.
+pub const STILL_MIN_COST: usize = 64 << 10;
+
 /// What one retained line costs beyond its cells: the `Item` slot, the
 /// `Line`'s vector header, and the allocator's per-block overhead. A cost
 /// model that charged only cells let an empty line be free, and a count cap
@@ -2216,6 +2220,10 @@ impl Transcript {
         let mut b = core::mem::replace(&mut self.open, Block::new(id, next));
         self.open.continuation = continuation;
         self.open.from_cells = self.cells_mode;
+        if self.stands_still() {
+            // Only the block that was open then could go on past it.
+            self.max_open_cost = open_cap(self.max_cost());
+        }
         if !continuation {
             self.open_serial = self.cur_serial;
             self.open_written = false;
@@ -2404,6 +2412,9 @@ impl Transcript {
         self.rows_dropped += rows as u64;
         // A husk can cost more than the block it was.
         self.enforce_budget();
+        if self.stands_still() {
+            self.stand_here();
+        }
         self.seq = self.seq.wrapping_add(1);
     }
 
@@ -3697,25 +3708,43 @@ impl Transcript {
         }
         self.max_cost = max_cost;
         // One that stands still is cut for a share that is too small for it, and not for another one.
-        if self.still_cost == usize::MAX || self.counted() > max_cost {
-            self.max_open_cost = open_cap(max_cost);
+        if !self.stands_still() || self.counted() > max_cost {
+            self.max_open_cost = open_cap(self.max_cost());
         }
+        let was = self.blocks_dropped;
         self.enforce_block_cap();
+        self.enforce_budget();
+        if self.stands_still() && self.blocks_dropped != was {
+            self.stand_here();
+        }
+        self.seq = self.seq.wrapping_add(1);
+    }
+
+    /// For as long as there is no memory for more the history has no more than what is there
+    /// already, or [`STILL_MIN_COST`]. A reader takes nothing of that: what they hold beside it there
+    /// was memory for, and it counts against the share alone. Nothing goes when it begins.
+    pub fn stand_still(&mut self, is: bool) {
+        self.still_cost = usize::MAX;
+        if is {
+            self.stand_here();
+        } else {
+            self.max_open_cost = open_cap(self.max_cost);
+        }
         self.enforce_budget();
         self.seq = self.seq.wrapping_add(1);
     }
 
-    /// For as long as there is no memory for more the history has no more than `most`: what is there
-    /// already. A reader takes nothing of that: what they hold beside it there was memory for, and
-    /// it counts against the share alone. Nothing goes for it now: [`Transcript::set_max_cost`] would
-    /// freeze an open block that is past the smaller cap and evict for what the freeze adds. Here that
-    /// block freezes at its next line, and then the oldest goes for it. None: it grows again.
-    pub fn stand_still(&mut self, most: Option<usize>) {
-        self.still_cost = most.unwrap_or(usize::MAX);
-        let cap = open_cap(self.max_cost());
-        self.max_open_cost = if most.is_some() { cap.max(self.open.cost + 1) } else { cap };
-        self.enforce_budget();
-        self.seq = self.seq.wrapping_add(1);
+    fn stands_still(&self) -> bool {
+        self.still_cost != usize::MAX
+    }
+
+    /// It has what it has now, and not again what has gone from it otherwise than for new rows: that memory
+    /// is somebody else's by now. [`Transcript::set_max_cost`] would freeze an open block that is
+    /// past the smaller cap and evict for what the freeze adds; here it freezes at its next line, and
+    /// then the oldest goes for it.
+    fn stand_here(&mut self) {
+        self.still_cost = self.still_cost.min(self.stored_cost.max(STILL_MIN_COST));
+        self.max_open_cost = open_cap(self.max_cost()).max(self.open.cost + 1);
     }
 
     /// This transcript's current content budget (its share of the session
@@ -6675,6 +6704,13 @@ mod tests {
         let ((), bare) = crate::short::bare(|| c.row("late", em));
         assert_eq!((c.t.frozen_blocks()[0].late, still.frozen_blocks()[0].late), (1, 0), "premise");
         assert!(copy > 200 && bare < copy / 4, "a copy is {copy} blocks, and {bare} came without room");
+        // It asks for that beyond all that is there, a reader's part too.
+        let (mut c, _still, em) = make();
+        let parts = crate::aside::Parts { frame: 1 << 20, reader: 1 << 20 };
+        crate::aside::ballast_is(parts);
+        let bytes = c.t.frozen.to_copy(0);
+        c.row("late", em);
+        assert_eq!(crate::short::laid(), (bytes, parts.whole()));
     }
 
     /// A program can erase its screen as often as it likes. Under a view that reads no block
@@ -6789,38 +6825,83 @@ mod tests {
         assert_eq!(c.t.theirs(), still.left_alone_with());
     }
 
+    /// `n` commands with a line of `cells` letters each.
+    fn commands(c: &mut Tc1b, n: usize, cells: usize) {
+        for _ in 0..n {
+            let z = c.zone();
+            c.row(&"x".repeat(cells), z);
+            c.close();
+        }
+    }
+
     /// There was memory for what a reader holds, and for what late rows leave to them: a history
     /// that stands still has all that it had. Its share is for both.
     #[test]
     fn a_history_that_stands_still_does_not_pay_for_a_reader() {
         let mut c = Tc1b::new();
-        for i in 0..8 {
-            let z = c.zone();
-            c.row(&alloc::format!("row {i} {}", "x".repeat(300)), z);
-            c.close();
-        }
+        commands(&mut c, 40, 300);
         let _still = c.t.still();
         let stored = c.t.stored_cost();
-        c.t.stand_still(Some(stored));
+        assert!(stored > STILL_MIN_COST, "premise: {stored}");
+        c.t.stand_still(true);
         c.t.set_held_beside(stored);
-        for i in 0..8 {
+        for i in 0..40 {
             c.t.block_for_a_row(i).rev += 1;
         }
         c.t.enforce_budget();
         assert!(c.t.theirs() > stored / 2, "premise");
         assert_eq!((c.t.blocks_dropped(), c.t.stored_cost(), c.t.max_cost()), (0, stored, stored));
+        commands(&mut c, 3, 300);
+        assert_eq!((c.t.blocks_dropped(), c.t.stored_cost()), (3, stored), "what comes takes the place of the oldest");
         c.t.set_max_cost(c.t.counted() - 1);
-        assert_eq!(c.t.blocks_dropped(), 1, "the share");
-        c.t.set_max_cost(usize::MAX);
-        for _ in 0..3 {
-            let z = c.zone();
-            c.row(&"y".repeat(300), z);
-            c.close();
-        }
-        assert!(c.t.stored_cost() <= stored, "it grew");
-        assert_eq!(c.t.blocks_dropped(), 3, "what comes takes the place of the oldest");
-        c.t.stand_still(None);
+        assert_eq!(c.t.blocks_dropped(), 4, "the share");
+        c.t.stand_still(false);
         assert!(c.t.max_cost() > stored);
+    }
+
+    /// What has gone from it is somebody else's memory by then.
+    #[test]
+    fn a_history_that_stands_still_does_not_grow_back() {
+        for forget in [true, false] {
+            let mut c = Tc1b::new();
+            let share = c.t.max_cost();
+            commands(&mut c, 150, 300);
+            let stored = c.t.stored_cost();
+            c.t.stand_still(true);
+            c.t.set_max_cost(share - 1);
+            assert_eq!((c.t.blocks_dropped(), c.t.max_cost()), (0, stored), "a share that is large enough");
+            if forget {
+                c.t.forget(&BTreeSet::new());
+            } else {
+                c.t.set_max_cost(stored / 2);
+            }
+            let left = c.t.stored_cost().max(STILL_MIN_COST);
+            c.t.set_max_cost(share);
+            assert!(left <= stored / 2 && c.t.max_cost() == left, "{left} of {stored}, and {}", c.t.max_cost());
+            commands(&mut c, 300, 300);
+            assert!(c.t.stored_cost() <= left, "{} of {left}", c.t.stored_cost());
+        }
+    }
+
+    /// The block that is open when it begins can be larger than those of a history of its size are.
+    #[test]
+    fn only_the_first_block_of_a_history_that_stands_still_is_past_its_cap() {
+        let mut c = Tc1b::new();
+        let z = c.zone();
+        for _ in 0..80 {
+            c.row(&"x".repeat(100), z);
+        }
+        let stored = c.t.stored_cost();
+        assert!(stored > STILL_MIN_COST && stored == c.t.open_block().cost, "premise: one block of {stored}");
+        c.t.stand_still(true);
+        assert_eq!((c.t.frozen_blocks().len(), c.t.stored_cost()), (0, stored), "nothing goes when it begins");
+        let mut most = 0;
+        for _ in 0..1000 {
+            c.row(&"x".repeat(100), z);
+            most = most.max(c.t.stored_cost());
+        }
+        assert!(most <= stored + open_cap(stored) + 4096, "{most} from {stored}");
+        assert!(c.t.frozen_blocks().iter().all(|b| b.cost <= open_cap(stored) + 4096), "premise: the first has gone");
     }
 
     #[test]

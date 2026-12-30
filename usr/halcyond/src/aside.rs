@@ -4,6 +4,7 @@
 //! the ballast is made larger for as long as it takes, if what is there is not enough. Nobody else has
 //! what is in it, and the heap finds it there when the kernel refuses it more.
 
+#[cfg(not(test))]
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// What of the ballast is for what: `frame` for all that a frame takes, and `reader` more for the
@@ -18,28 +19,16 @@ pub struct Parts {
 trait Heap {
     /// The bytes the ballast lacks to be enough for a block of `size`.
     fn lacks(&self, size: usize) -> usize;
-    /// So many more for the ballast, or none.
+    /// It has what it lacks for that, all in one ask, or nothing has changed.
+    fn fill(&self, size: usize) -> bool;
+    /// So many more for it than are there, in the same way.
     fn more(&self, bytes: usize) -> bool;
     /// It is to be enough for a block of `size`; what it has beyond that goes back.
     fn size(&self, size: usize);
     /// What the heap has free goes into the ballast, and to the account when that is whole.
     fn trim(&self);
-    /// The bytes that the account has left.
+    /// The bytes that the account has left, as far as it knows: another above it can have less.
     fn room(&self) -> u64;
-}
-
-/// Give the ballast what `lacks` says, once more after what the heap has free. The account is looked at
-/// first: bytes that are asked for step by step until one step is refused would be, for that moment,
-/// the page that another program of the account was about to touch.
-fn had(heap: &impl Heap, lacks: impl Fn() -> usize) -> bool {
-    let ask = || {
-        let n = lacks();
-        n == 0 || heap.room() >= n as u64 && heap.more(n)
-    };
-    ask() || {
-        heap.trim();
-        ask()
-    }
 }
 
 impl Parts {
@@ -47,11 +36,29 @@ impl Parts {
         self.frame + self.reader
     }
 
+    /// The ballast is enough for a block of `size`, after what the heap has free went into it if need be.
+    /// The account is looked at first, for the kernel empties the machine's caches before it says no.
+    fn has(&self, heap: &impl Heap, size: usize) -> bool {
+        let ask = || match heap.lacks(size) {
+            0 => true,
+            n => heap.room() >= n as u64 && heap.fill(size),
+        };
+        ask() || {
+            // Not to the account first, where another program may have it next.
+            heap.size(size.max(self.whole()));
+            heap.trim();
+            ask() || {
+                heap.size(self.whole());
+                false
+            }
+        }
+    }
+
     /// What the ballast lacks, when there is room for that, and else what a frame's part lacks.
     /// Whether it is whole.
     fn lay(&self, heap: &impl Heap) -> bool {
-        had(heap, || heap.lacks(self.whole())) || {
-            had(heap, || heap.lacks(self.frame));
+        self.has(heap, self.whole()) || {
+            self.has(heap, self.frame);
             false
         }
     }
@@ -60,19 +67,22 @@ impl Parts {
     fn for_reader(&self, heap: &impl Heap, n: usize) -> bool {
         self.frame
             .checked_add(n)
-            .is_some_and(|all| had(heap, || heap.lacks(all)))
+            .is_some_and(|all| self.has(heap, all))
     }
 
-    /// `n` bytes for a row, beyond all that is there: it can land elsewhere.
+    /// `n` bytes for a row, beyond all that is there: it can land elsewhere, so nothing is given up for it.
     fn for_row(&self, heap: &impl Heap, n: usize) -> bool {
-        had(heap, || n)
+        heap.room() >= n as u64 && heap.more(n)
     }
 }
 
 /// This program's; no part of anything in one that lays no ballast.
+#[cfg(not(test))]
 static FRAME: AtomicUsize = AtomicUsize::new(0);
+#[cfg(not(test))]
 static READER: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(not(test))]
 fn parts() -> Parts {
     Parts {
         frame: FRAME.load(Ordering::Relaxed),
@@ -80,16 +90,42 @@ fn parts() -> Parts {
     }
 }
 
-/// The ballast is to have these parts from now on. [`lay`] asks for them.
-pub fn ballast_is(parts: Parts) {
+#[cfg(not(test))]
+fn set_parts(parts: Parts) {
     FRAME.store(parts.frame, Ordering::Relaxed);
     READER.store(parts.reader, Ordering::Relaxed);
+}
+
+// Each test is on a thread of its own.
+#[cfg(test)]
+std::thread_local! {
+    static PARTS: core::cell::Cell<Parts> = const { core::cell::Cell::new(Parts { frame: 0, reader: 0 }) };
+}
+
+#[cfg(test)]
+fn parts() -> Parts {
+    PARTS.with(|p| p.get())
+}
+
+#[cfg(test)]
+fn set_parts(parts: Parts) {
+    PARTS.with(|p| p.set(parts));
+}
+
+/// The ballast is to have these parts from now on. [`lay`] asks for them.
+pub fn ballast_is(parts: Parts) {
+    set_parts(parts);
     Own.size(parts.whole());
 }
 
 /// Ask for what the ballast lacks, as far as there is room for it. Whether it is whole.
 pub fn lay() -> bool {
     parts().lay(&Own)
+}
+
+/// Whether nothing of the ballast lacks, as [`lay`] would say.
+pub fn is_whole() -> bool {
+    Own.lacks(parts().whole()) == 0
 }
 
 /// Held while a copy is made; one at a time.
@@ -129,6 +165,9 @@ impl Heap for Own {
     fn lacks(&self, size: usize) -> usize {
         libthyla_rs::alloc::ballast_lacks(size)
     }
+    fn fill(&self, size: usize) -> bool {
+        libthyla_rs::alloc::fill_ballast(size)
+    }
     fn more(&self, bytes: usize) -> bool {
         libthyla_rs::alloc::more_ballast(bytes)
     }
@@ -149,6 +188,9 @@ impl Heap for Own {
     fn lacks(&self, size: usize) -> usize {
         size
     }
+    fn fill(&self, size: usize) -> bool {
+        self.more(size)
+    }
     fn more(&self, bytes: usize) -> bool {
         let had = crate::spare::vec::<u8>(bytes).is_some();
         #[cfg(test)]
@@ -159,7 +201,7 @@ impl Heap for Own {
     }
     fn size(&self, _size: usize) {
         #[cfg(test)]
-        crate::short::lay(_size);
+        crate::short::size(_size);
     }
     fn trim(&self) {}
     fn room(&self) -> u64 {
@@ -177,25 +219,32 @@ mod tests {
         reader: 70,
     };
 
-    /// `there` of the ballast, of `want`; the heap has `free`, and the account `left`.
+    /// `there` of the ballast, of `want`; the heap has `free`, and the account `left`, of which another
+    /// above it has no more than `above`.
     struct Fake {
         there: Cell<usize>,
         want: Cell<usize>,
         free: Cell<usize>,
         left: Cell<usize>,
+        above: Cell<usize>,
+        refused: Cell<usize>,
     }
 
     fn fake(there: usize, free: usize, left: usize) -> Fake {
-        let [there, want, free, left] = [there, PARTS.whole(), free, left].map(Cell::new);
+        let [there, want, free, left, above, refused] =
+            [there, PARTS.whole(), free, left, usize::MAX, 0].map(Cell::new);
         Fake {
             there,
             want,
             free,
             left,
+            above,
+            refused,
         }
     }
 
     impl Fake {
+        /// What is there, free and left.
         fn is(&self) -> (usize, usize, usize) {
             (self.there.get(), self.free.get(), self.left.get())
         }
@@ -205,12 +254,19 @@ mod tests {
         fn lacks(&self, size: usize) -> usize {
             size.saturating_sub(self.there.get())
         }
+        fn fill(&self, size: usize) -> bool {
+            self.more(self.lacks(size))
+        }
         fn more(&self, bytes: usize) -> bool {
             assert!(
                 bytes <= self.left.get(),
                 "{bytes} asked of an account that has {}",
                 self.left.get()
             );
+            if bytes > self.above.get() {
+                self.refused.set(self.refused.get() + 1);
+                return false;
+            }
             self.left.set(self.left.get() - bytes);
             self.there.set(self.there.get() + bytes);
             self.want.set(self.want.get().max(self.there.get()));
@@ -254,7 +310,11 @@ mod tests {
                 whole,
                 "{there} there, {free} free, {left} left"
             );
-            assert_eq!(heap.is(), then, "{there} there, {free} free, {left} left");
+            assert_eq!(
+                (heap.is(), heap.want.get()),
+                (then, 120),
+                "{there} there, {free} free, {left} left"
+            );
         }
     }
 
@@ -269,7 +329,8 @@ mod tests {
             (20, (40, 35, 0), true, (75, 0, 0)),
             (71, (120, 0, 1), true, (121, 0, 0)),
             (71, (120, 0, 0), false, (120, 0, 0)),
-            (71, (120, 1, 0), true, (121, 0, 0)),
+            (75, (120, 3, 1), false, (120, 0, 4)),
+            (75, (120, 9, 0), true, (125, 0, 4)),
             (usize::MAX, (120, 9, 9), false, (120, 9, 9)),
         ] {
             let heap = fake(there, free, left);
@@ -279,17 +340,18 @@ mod tests {
                 "{n} of {there}, {free} and {left}"
             );
             assert_eq!(heap.is(), then, "{n} of {there}, {free} and {left}");
+            let want = if had { (50 + n).max(120) } else { 120 };
+            assert_eq!(heap.want.get(), want, "{n} of {there}, {free} and {left}");
         }
     }
 
     #[test]
-    fn a_row_has_nothing_of_what_is_there() {
+    fn a_row_has_nothing_of_what_is_there_and_nothing_is_given_up_for_it() {
         for (n, (there, free, left), had, then) in [
             (5, (120, 0, 5), true, (125, 0, 0)),
-            (5, (120, 0, 4), false, (120, 0, 4)),
+            (5, (120, 9, 4), false, (120, 9, 4)),
             (5, (90, 0, 5), true, (95, 0, 0)),
-            (5, (90, 40, 0), true, (125, 0, 5)),
-            (0, (0, 0, 0), true, (0, 0, 0)),
+            (5, (90, 40, 0), false, (90, 40, 0)),
         ] {
             let heap = fake(there, free, left);
             assert_eq!(
@@ -297,19 +359,62 @@ mod tests {
                 had,
                 "{n} of {there}, {free} and {left}"
             );
-            assert_eq!(heap.is(), then, "{n} of {there}, {free} and {left}");
+            assert_eq!(
+                (heap.is(), heap.want.get()),
+                (then, then.0.max(120)),
+                "{n} of {there}, {free} and {left}"
+            );
         }
+    }
+
+    /// An account can have more left than one above it, or than the machine.
+    #[test]
+    fn a_no_that_the_account_did_not_foretell_changes_nothing() {
+        for (above, then, refused) in [
+            (119, (50, 0, 950), 2),
+            (50, (50, 0, 950), 2),
+            (49, (0, 0, 1000), 4),
+        ] {
+            let heap = fake(0, 0, 1000);
+            heap.above.set(above);
+            assert!(!PARTS.lay(&heap));
+            assert_eq!(
+                (heap.is(), heap.want.get(), heap.refused.get()),
+                (then, 120, refused),
+                "{above} above it"
+            );
+        }
+        let heap = fake(120, 3, 1000);
+        heap.above.set(4);
+        assert!(!PARTS.for_reader(&heap, 90) && !PARTS.for_row(&heap, 5));
+        assert_eq!(
+            (heap.is(), heap.want.get(), heap.refused.get()),
+            ((120, 0, 1003), 120, 3)
+        );
     }
 
     #[test]
     fn the_ballast_has_its_size_again_when_the_copy_is_made() {
-        for room in [for_reader, for_row] {
-            let held = room(5000).unwrap();
-            assert_eq!(crate::short::laid(), 5000);
-            drop(held);
-            assert_eq!(crate::short::laid(), 0);
-            assert!(crate::short::without_spare(|| room(5000)).is_none());
-            assert_eq!(crate::short::laid(), 0);
+        for frame in [0, 4096] {
+            ballast_is(Parts {
+                frame,
+                reader: 2 * frame,
+            });
+            for (room, asked) in [
+                (for_reader as fn(usize) -> Option<Room>, frame + 5000),
+                (for_row, 5000),
+            ] {
+                let held = room(5000).unwrap();
+                assert_eq!(
+                    crate::short::laid(),
+                    (asked, asked),
+                    "a reader leaves a frame's part, a row all of it"
+                );
+                drop(held);
+                assert_eq!(crate::short::laid(), (asked, 3 * frame));
+                assert!(crate::short::without_spare(|| room(5000)).is_none());
+                assert_eq!(crate::short::laid(), (asked, 3 * frame));
+            }
         }
     }
 }
