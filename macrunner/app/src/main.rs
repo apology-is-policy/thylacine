@@ -14,6 +14,7 @@ mod helper;
 mod install;
 mod interop;
 mod keymap;
+mod layout;
 mod private;
 mod record;
 mod saved;
@@ -57,8 +58,8 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSActivityOptions, NSArray, NSDate, NSDateFormatter,
-    NSDateFormatterStyle, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol,
-    NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
+    NSDateFormatterStyle, NSDistributedNotificationCenter, NSNotification, NSNotificationCenter,
+    NSNotificationSuspensionBehavior, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
 };
 
 use display::{Display, Memory, Qemu, QmpError, Told};
@@ -555,6 +556,11 @@ define_class!(
         fn menu_did_begin_tracking(&self, _n: &NSNotification) {
             self.let_go();
         }
+
+        #[unsafe(method(layoutChanged:))]
+        fn layout_changed(&self, _n: &NSNotification) {
+            layout::look();
+        }
     }
 
     // The System menu's: what it offers changes with the systems, and the room they take with every start.
@@ -566,6 +572,11 @@ define_class!(
     }
 
     unsafe impl NSWindowDelegate for Delegate {
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn did_become_key(&self, _n: &NSNotification) {
+            layout::look();
+        }
+
         #[unsafe(method(windowDidResignKey:))]
         fn did_resign_key(&self, _n: &NSNotification) {
             self.let_go();
@@ -2700,7 +2711,7 @@ const USAGE: &str = "usage: thylacine-mac [--home <directory> | --boot <build di
   the window: [--stats] [--no-activate] [--exit-after <s>] [--dump <ppm>] [--resize-to <w>x<h>] [--script <pipe>] [--scripted-input]
     [--scripted-bar] [--scripted-capture] [--scripted-hold] [--scripted-click <x>,<y>] [--scripted-captured-click <x>,<y>,<dx>,<dy>]
   the line to the Mac: [--mac-line <socket>] [--share <name>=<path>[:ro]]... [--line-log <path>]
-    [--snarf-memory <text> | --snarf-board <name>] [--line-once]";
+    [--snarf-memory <text> | --snarf-board <name>] [--keymap <input source>] [--line-once]";
 
 // The signals that ask a program to end: kill's, a terminal's Control-C, and a terminal that closes.
 // Each ends the app as Quit does: the guest shuts down and nothing of the app's is left behind. The
@@ -2784,6 +2795,7 @@ fn main() {
     let mut line_log: Option<PathBuf> = None;
     let mut memory_snarf: Option<String> = None;
     let mut snarf_board: Option<String> = None;
+    let mut keymap_named: Option<String> = None;
     let mut line_once = false;
     let mut boot: Option<PathBuf> = None;
     let mut home: Option<PathBuf> = None;
@@ -2874,6 +2886,11 @@ fn main() {
             // A test's too: the pasteboard of this name in the place of the person's.
             "--snarf-board" => {
                 snarf_board = args.get(i + 1).cloned();
+                i += 1;
+            }
+            // A test's: what the keys type in this one of macOS's layouts, and not in the person's.
+            "--keymap" => {
+                keymap_named = args.get(i + 1).cloned();
                 i += 1;
             }
             "--line-once" => line_once = true,
@@ -2968,6 +2985,7 @@ fn main() {
         || line_log.is_some()
         || memory_snarf.is_some()
         || snarf_board.is_some()
+        || keymap_named.is_some()
         || line_once;
     let mut folders = None;
     if guest.is_some() || mac_line.is_some() {
@@ -3051,23 +3069,34 @@ fn main() {
     };
     let line = match (mac_line, &folders) {
         (Some(socket), Some(all)) => {
+            let leave = |why: String| -> ! {
+                if let Some(dir) = boot.as_ref().and_then(|b| b.line_dir.as_ref()) {
+                    dir.remove();
+                }
+                fail(why)
+            };
             let log = match interop::Log::open(line_log.as_deref()) {
                 Ok(l) => Arc::new(l),
-                Err(e) => {
-                    if let Some(dir) = boot.as_ref().and_then(|b| b.line_dir.as_ref()) {
-                        dir.remove();
-                    }
-                    fail(format!("--line-log: {e}"));
-                }
+                Err(e) => leave(format!("--line-log: {e}")),
             };
             let pasteboard: Arc<dyn interop::Pasteboard> = match memory_snarf {
                 Some(text) => Arc::new(interop::MemoryPasteboard::new(&text)),
                 None => Arc::new(interop::SystemPasteboard::new(snarf_board)),
             };
+            let keymap = Arc::new(interop::Keymap::default());
+            let named = keymap_named.is_some();
+            let put = {
+                let keymap = keymap.clone();
+                move |text: String| keymap.put(text.into_bytes())
+            };
+            if !layout::keep(keymap_named, put) && named {
+                leave("--keymap takes the name of a layout that macOS has, such as com.apple.keylayout.Czech".into());
+            }
             Some((
                 interop::Config {
                     socket,
                     shares: all.shares(),
+                    keymap,
                     once: line_once,
                     from,
                 },
@@ -3077,7 +3106,7 @@ fn main() {
         }
         _ => {
             if line_option && refused.is_none() {
-                eprintln!("thylacine-mac: --share, --line-log, --snarf-memory, --snarf-board and --line-once need a line to the Mac: --attach alone has none");
+                eprintln!("thylacine-mac: --share, --line-log, --snarf-memory, --snarf-board, --keymap and --line-once need a line to the Mac: --attach alone has none");
                 std::process::exit(2);
             }
             None
@@ -3153,6 +3182,18 @@ fn main() {
     };
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     quit_on(ends, delegate.clone());
+    // The person goes to another layout, with the window in front or not.
+    // SAFETY: the delegate lives as long as the application, and the selector is its own.
+    unsafe {
+        NSDistributedNotificationCenter::defaultCenter()
+            .addObserver_selector_name_object_suspensionBehavior(
+                &delegate,
+                sel!(layoutChanged:),
+                Some(ns_string!("com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged")),
+                None,
+                NSNotificationSuspensionBehavior::DeliverImmediately,
+            );
+    }
     app.run();
 }
 

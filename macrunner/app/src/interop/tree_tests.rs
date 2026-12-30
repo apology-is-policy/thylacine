@@ -133,7 +133,7 @@ impl Client {
         let log_path = log_dir.0.join("line.log");
         let log = Arc::new(Log::open(Some(&log_path)).unwrap());
         let shares = Arc::new(Shares::new(shares, barred).unwrap());
-        let mut shared = Shared::new(shares, board, log);
+        let mut shared = Shared::new(shares, board, Arc::default(), log);
         bounds(&mut shared);
         Client::of(7, Arc::new(shared), pb, log_path)
     }
@@ -300,13 +300,13 @@ fn share(name: &str, d: &Dir, read_only: bool) -> Share {
 }
 
 #[test]
-fn the_root_lists_folders_and_snarf_and_everything_is_the_attachers() {
+fn the_root_lists_what_the_mac_has_and_everything_is_the_attachers() {
     let logs = Dir::new("root-log");
     let mut c = Client::new(vec![], "", &logs);
     assert_eq!(c.attr(1), (S_IFDIR | 0o500, ME, ME, 0));
     c.walk(2, "").ok(P9_RWALK);
     c.open(2, 0).ok(P9_RLOPEN);
-    assert_eq!(c.names(2, 8192), ["folders", "snarf"]);
+    assert_eq!(c.names(2, 8192), ["folders", "keymap", "snarf"]);
     c.walk(3, "folders").ok(P9_RWALK);
     c.open(3, 0).ok(P9_RLOPEN);
     assert!(c.names(3, 8192).is_empty(), "nothing shared: an empty list");
@@ -618,7 +618,7 @@ fn an_answer_that_was_on_its_way_at_a_version_is_nobodys() {
     let a = c.heard();
     c.call(P9_TVERSION, B::default().u32(65536).s(b"9P2000.L"))
         .ok(P9_RVERSION);
-    assert_eq!(c.s.asking, [1], "it comes yet");
+    assert_eq!(c.s.asking, [(1, Text::Snarf)], "it comes yet");
     assert!(c.takes(a).is_empty(), "its tag is another's by now");
     assert!(c.s.asking.is_empty());
 }
@@ -645,7 +645,7 @@ fn a_question_that_no_read_waits_for_is_not_put_and_not_counted() {
             c.clunk(fid);
         }
     }
-    assert_eq!(c.s.asking, [1]);
+    assert_eq!(c.s.asking, [(1, Text::Snarf)]);
     assert_eq!(board.given_up.load(Ordering::SeqCst), 0, "that one has a read that waits");
     // Of two reads that wait for one question one is interrupted: it is put.
     assert!(c.send(P9_TREAD, tread(3, 0, 9)).is_empty());
@@ -922,6 +922,130 @@ fn a_question_that_fails_is_answered_and_a_set_that_is_refused_is_an_errno() {
     assert_eq!(c.open(3, 1).errno(), Some(E_IO));
     c.open(3, 0).ok(P9_RLOPEN);
     assert_eq!(c.read(3, 0, 9), b"well");
+}
+
+/// A client with `keymap` open as fid 2, and the text that it reads.
+fn with_a_layout(logs: &Dir, text: &str) -> (Client, Arc<Keymap>) {
+    let mut c = Client::new(vec![], "", logs);
+    let keymap = c.s.shared.keymap.clone();
+    keymap.put(text.into());
+    c.walk(2, "keymap").ok(P9_RWALK);
+    c.open(2, 0).ok(P9_RLOPEN);
+    (c, keymap)
+}
+
+#[test]
+fn a_layout_is_read_at_once_and_then_when_it_is_another() {
+    let logs = Dir::new("keymap-log");
+    let (mut c, keymap) = with_a_layout(&logs, "the first layout");
+    assert_eq!(c.attr(2), (S_IFREG | 0o400, ME, ME, 0));
+    assert_eq!(c.read(2, 0, 9), b"the first");
+    assert_eq!((c.read(2, 9, 99), c.read(2, 16, 99)), (b" layout".to_vec(), vec![]), "and it has an end");
+
+    // From the beginning again: it waits, and so does the rest of what comes then. The session goes on.
+    assert!(c.send(P9_TREAD, tread(2, 0, 3)).is_empty());
+    let first = c.tag;
+    assert!(c.send(P9_TREAD, tread(2, 3, 99)).is_empty());
+    let rest = c.tag;
+    keymap.put(b"the first layout".to_vec());
+    assert!(c.told.try_recv().is_err(), "the same again is no other");
+    c.walk(3, "keymap").ok(P9_RWALK);
+    c.open(3, 0).ok(P9_RLOPEN);
+    assert_eq!(c.read(3, 0, 99), b"the first layout", "one that has read nothing does not wait");
+    keymap.put(b"another".to_vec());
+    let out = c.answer();
+    assert_eq!(reads(&out), [(first, Ok(b"ano".to_vec())), (rest, Ok(b"ther".to_vec()))]);
+    assert_eq!(c.read(3, 4, 99), b"first layout", "whoever is in the middle of one has that");
+    assert_eq!(c.read(3, 0, 99), b"another", "and does not wait for what is there already");
+    let log = c.logged();
+    assert_eq!(log.matches("chan 7 keymap read 16 bytes").count(), 2, "{log}");
+    assert_eq!(log.matches("chan 7 keymap read 7 bytes").count(), 2, "{log}");
+}
+
+#[test]
+fn before_there_is_a_layout_a_read_of_it_waits() {
+    let logs = Dir::new("no-keymap-log");
+    let mut c = Client::new(vec![], "", &logs);
+    c.walk(2, "keymap").ok(P9_RWALK);
+    c.open(2, 0).ok(P9_RLOPEN);
+    assert!(c.send(P9_TREAD, tread(2, 0, 9)).is_empty());
+    let tag = c.tag;
+    c.s.shared.keymap.clone().put(b"here".to_vec());
+    assert_eq!(reads(&c.answer()), [(tag, Ok(b"here".to_vec()))]);
+}
+
+#[test]
+fn a_flushed_read_of_a_layout_asks_for_no_more_than_it_did() {
+    let logs = Dir::new("keymap-flush-log");
+    let (mut c, keymap) = with_a_layout(&logs, "one");
+    assert_eq!(c.read(2, 0, 9), b"one");
+    assert!(c.send(P9_TREAD, tread(2, 0, 9)).is_empty());
+    let old = c.tag;
+    assert_eq!(keymap.askers(), 1);
+    c.call(P9_TFLUSH, B::default().u16(old)).ok(P9_RFLUSH);
+    assert_eq!(keymap.askers(), 0);
+    assert_eq!(c.read(2, 1, 9), b"ne", "what it has is there still");
+    assert!(c.send(P9_TREAD, tread(2, 0, 9)).is_empty(), "and it waits for another than that");
+    let tag = c.tag;
+    keymap.put(b"two".to_vec());
+    assert_eq!(reads(&c.answer()), [(tag, Ok(b"two".to_vec()))], "the flushed one has no answer");
+}
+
+#[test]
+fn a_read_that_waits_for_a_layout_ends_with_its_file_and_with_its_session() {
+    let logs = Dir::new("keymap-clunk-log");
+    let (mut c, keymap) = with_a_layout(&logs, "one");
+    assert_eq!(c.read(2, 0, 9), b"one");
+    assert!(c.send(P9_TREAD, tread(2, 0, 9)).is_empty());
+    let tag = c.tag;
+    let clunked = c.send(P9_TCLUNK, B::default().u32(2));
+    assert_eq!(peek_header(&clunked).unwrap().mtype, P9_RCLUNK);
+    assert_eq!(reads(&c.answer()), [(tag, Err(E_BADF))], "nobody waits for days");
+    assert_eq!(keymap.askers(), 0);
+
+    c.walk(2, "keymap").ok(P9_RWALK);
+    c.open(2, 0).ok(P9_RLOPEN);
+    assert_eq!(c.read(2, 0, 9), b"one");
+    assert!(c.send(P9_TREAD, tread(2, 0, 9)).is_empty());
+    assert_eq!(keymap.askers(), 1);
+    drop(c);
+    assert_eq!(keymap.askers(), 0);
+}
+
+#[test]
+fn those_who_wait_for_a_layout_keep_nobody_from_the_clipboard() {
+    let logs = Dir::new("keymap-many-log");
+    let (mut c, _keymap) = with_a_layout(&logs, "one");
+    let all = 10..10 + ASKS_OWN as u32;
+    for fid in all.clone() {
+        c.walk(fid, "keymap").ok(P9_RWALK);
+        c.open(fid, 0).ok(P9_RLOPEN);
+        assert_eq!(c.read(fid, 0, 9), b"one");
+    }
+    for fid in all {
+        assert!(c.send(P9_TREAD, tread(fid, 0, 9)).is_empty());
+    }
+    let more = c.send(P9_TREAD, tread(2, 0, 9));
+    assert_eq!(reads(&more), [(c.tag, Err(E_NOMEM))], "a session has so many");
+    c.walk(3, "snarf").ok(P9_RWALK);
+    c.open(3, 0).ok(P9_RLOPEN);
+    assert_eq!(c.read(3, 0, 9), b"");
+}
+
+#[test]
+fn a_layout_is_the_macs_to_change() {
+    let logs = Dir::new("keymap-write-log");
+    let (mut c, _keymap) = with_a_layout(&logs, "one");
+    c.walk(3, "keymap").ok(P9_RWALK);
+    assert_eq!([1, 2, 3].map(|how| c.open(3, how).errno()), [Some(E_ACCES), Some(E_ACCES), Some(E_INVAL)]);
+    let write = B::default().u32(2).u64(0).u32(1).bytes(b"x");
+    assert_eq!(c.call(P9_TWRITE, write).errno(), Some(E_BADF));
+    let of = |valid: u32| B::default().u32(3).u32(valid).u32(0).u32(ME).u32(ME).u64(0).u64(0).u64(0).u64(0).u64(0);
+    for valid in [P9_SETATTR_MODE, P9_SETATTR_SIZE, P9_SETATTR_MTIME] {
+        assert_eq!(c.call(P9_TSETATTR, of(valid)).errno(), Some(E_PERM), "{valid}");
+    }
+    assert_eq!(c.walk(4, "keymap/x").errno(), None, "a walk that ends at it is a short one");
+    assert_eq!(c.found(5, "keymap/x"), 1);
 }
 
 #[test]
