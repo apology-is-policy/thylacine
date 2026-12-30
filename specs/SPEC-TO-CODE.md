@@ -1450,19 +1450,19 @@ load-bearing invariant is I-9's deferred poll-wake (`cons_poll.tla`), not I-20.
 
 ## pressure.tla -- who is told that a level of memory pressure has changed (2026-12-25)
 
-Status: **written beside the mechanism (SHARED-MEMORY-ACCOUNTING 18) and run whole, last on 2026-12-28.** One limit with its
+Status: **written beside the mechanism (SHARED-MEMORY-ACCOUNTING 18) and run whole, last on 2026-12-30.** One limit with its
 three levels, one or two who charge, refund and are refused, a poller, another program that only asks, and the teller. The pool
-has a second count, of what caches give back.
+has a second count, of what caches give back, in the same word.
 
 | Spec | Code |
 |---|---|
 | `Move` / `Look` / `Cross` / `Done` | `charge` or `account_refund`: the count, `pressure_rose` or `pressure_fell`, `pressure_cross`, `pressure_deliver` |
 | `Take` / `Judge` / `Fall` | `pressure_judge` under the tree lock, for an account (`judge`) and for the pool (`capacity_judge`) |
 | `Again` | the end of `pressure_judge`: `pressure_moved` with the count read once more |
-| `Lessen` / `Both` / `JudgeLess` / `Reread` | the second count's load: `pool_taken`, `capacity_spare_moved`, `pressure_counted` (which reads it before the first count too; the model has the weaker form) |
-| `Late` | no code: the wrong order of `BUGGY_READS_FIRST`, the other count read before the own one is moved |
+| `Taken` | `pressure_less_spare` of the word, which the mover has from its own step (`pool_take`, `pool_uncharge`, `capacity_spare_moved`) and a judgement from one load (`counted`) |
+| `Late` | no code: the wrong order of `BUGGY_READS_FIRST`, a look by a word that was read before the own step |
 | `Shift` | `capacity_spare_moved` (`spare_settle_locked` in `kernel/burrow.c`): an image's first user, or its last |
-| `Cache` / `Cached` | `alloc_user_cache_page`, and `free_pages` of a `PG_SPARE` page: the second count first, then the charge |
+| `Cache` | `alloc_user_cache_page`, and `free_pages` of a `PG_SPARE` page: both halves in one step |
 | `Refuse` / `Refused` | `refused` in `kernel/account.c`: the count, then `pressure_tell`; `Done` is the `pressure_deliver` after it |
 | `Drop` / `Decide` | the end of `look`, `account_tree_unlock` and its `pressure_deliver`; then `account_poll`'s answer, with `poll_waiter_due` as `timed` |
 | `Register` | `pressure_watch`, before `look` in `account_poll` |
@@ -1481,12 +1481,37 @@ has a second count, of what caches give back.
 | `pressure_blind_clear_buggy.cfg` | `NothingMissed` | violation | -- |
 | `pressure_tells_first_buggy.cfg` | `NothingMissed` | violation | -- |
 | `pressure_no_due_buggy.cfg` | `NothingMissed` | violation | -- |
-| `pressure_spare.cfg` | `TypeOk`, `NothingMissed`, `Rested` | clean | 13487500 |
+| `pressure_spare.cfg` | `TypeOk`, `NothingMissed`, `Rested` | clean | 41357217 |
 | `pressure_spare_quiet_buggy.cfg` | `NothingMissed` | violation | -- |
 | `pressure_reads_first_buggy.cfg` | `NothingMissed` | violation | -- |
-| `pressure_quiet_last_buggy.cfg` | `NothingMissed` | violation | -- |
 
-`specs/check-pressure.sh` checks every verdict.
+Until 2026-12-30 the two counts were two words, and `Lessen`, `Both`, `JudgeLess`, `Reread` and `Cached` were the loads and
+steps between them. `BUGGY_QUIET_LAST`, a page refunded first and counted off after the look, went with them: it has no code to be wrong in.
+
+`specs/check-pressure.sh` checks every verdict, and `pool_counts.tla`'s with them.
+
+## pool_counts.tla -- what the pool's two counts say while pages come and go (2026-12-30)
+
+Status: **written before the change, and run whole on 2026-12-30.** The pool, two whose pages come and go, and one who was refused and asks
+whether a give-back can help. `NotRefused`: nobody is told no who had room without the spare pages all the while.
+`NoMoreThanThereIs`: a look never promises a page too many.
+
+| Spec | Code |
+|---|---|
+| `Program` | `pool_take` and `pool_uncharge` for a program |
+| `Image` | `capacity_spare_moved` |
+| `Cache` | the same two for a page with `PG_SPARE`, both halves of `g_user_pool` in one step |
+| `Taken` | `capacity_pool_taken`, for `look` in `kernel/account.c` and for `give_back_helps` |
+| `Ask` | `give_back_helps`: asked once |
+| `Second` / `Again` | no code since 2026-12-30: the other word, and the question again behind the give-backs under way (`BUGGY_TWO_WORDS`) |
+
+| Config | Checked | Result | Distinct |
+|---|---|---|---|
+| `pool_counts.cfg` | `TypeOk`, `NotRefused`, `NoMoreThanThereIs` | clean | 652 |
+| `pool_counts_reached.cfg` | `Reached` | red on purpose | -- |
+| `pool_counts_reached_no.cfg` | `ReachedNo` | red on purpose | -- |
+| `pool_counts_refused_buggy.cfg` | `NotRefused` | violation | -- |
+| `pool_counts_look_buggy.cfg` | `NoMoreThanThereIs` | violation | -- |
 
 ## pty_read.tla -- whose line it is when a job reads the terminal (2026-12-25, `dec-2026-12-25-background-read`)
 
