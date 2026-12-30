@@ -120,7 +120,7 @@ hazards: []
 abis: []
 design: ["docs/MAC-RUNNER.md", "docs/SYSTEM-DISK-DESIGN.md"]
 created: 2026-12-23
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -540,6 +540,9 @@ with tests writes to the first disk that it finds, and an image for people canno
 each start and at each save, since a person can go from one of their systems to another in between, and an update gives one another version.
 `Running` keeps the mark of the disk that its machine was given, and a save that finds none or another fails (`Belongs::of_one_with`): the machine stays open. A saved machine belongs to that disk too, since
 its memory has files of it. The packer refuses a disk whose key or version is not the ramfs's.
+
+**The keyboard's layout.** A machine with a line to the Mac has the word `thylacine.keymap=mac` on its kernel's command line
+(`docs/TAPESTRY.md` 18.4): without it no guest asks a Mac for a layout. A test's own words come behind it, and the last one counts.
 
 **A restart** is another process: launchd starts one at the next message, once the last has ended. The
 two images are locked by QEMU while it runs, so a second machine on them is refused by QEMU, whoever

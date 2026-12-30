@@ -34,6 +34,8 @@ pub struct Seat {
     sequence: u64,
     masked: u32,
     model: Model,
+    /// The layout that is in force from here on: not before the question on the screen names it.
+    next_layout: Option<crate::choice::InForce>,
     /// When this generation's takeover first reached the device, and how many fenced
     /// chains stood on it then: what the takeover line reports.
     takeover_began: Option<(u64, u32, libthyla_rs::time::Instant)>,
@@ -210,6 +212,22 @@ impl Seat {
         self.phase == 0 && (ep::call(ep::STATUS, &mut m).is_err()
             || (m.phase, m.generation) != (self.phase, self.generation))
     }
+    /// What the owner of the choice found (follow.rs).
+    pub fn keymap(&mut self, news: crate::choice::News) {
+        if let Some(why) = news.refused { super::diagnostic(&alloc::format!("lictor: keymap refused: {why}\n")); }
+        let Some(now) = news.in_force else { return };
+        if news.chosen { super::diagnostic(&alloc::format!("lictor: keymap {}\n", now.layout.name())); }
+        self.next_layout = Some(now);
+    }
+    /// The name that a frame gets, and once it is painted the keys go by that layout.
+    fn layout_name(&self) -> &str {
+        self.next_layout.as_ref().map_or(self.mods.layout().name(), |next| next.layout.name())
+    }
+    fn layout_is_shown(&mut self) {
+        let Some(now) = self.next_layout.take() else { return };
+        self.mods.both = now.both;
+        self.mods.set_layout(now.layout);
+    }
     fn deliver(&mut self, input: &mut Input, mut event: RawInputEvent, lost: &mut bool) {
         #[cfg(feature = "test-mode")]
         if event.etype == EV_KEY && event.code == intake::test::BLIND_KEY && event.value == 1 { self.test_blind = true; }
@@ -227,7 +245,7 @@ impl Seat {
             let mut m = ep::Message::default();
             m.code = event.code as u32; m.value = event.value;
             if event.value == 1 {
-                if let Some(ch) = char::from_u32(self.mods.rune(event.code)) {
+                if let Some(ch) = char::from_u32(self.mods.press(event.code, false)) {
                     if ch != '\0' { m.length = ch.encode_utf8(&mut m.data[..4]).len() as u32; }
                 }
             }
@@ -302,6 +320,7 @@ impl Seat {
         let mut m = ep::Message::default();
         if ep::call(ep::STATUS, &mut m).is_err() { self.fail("status"); return; }
         self.adopt(&m);
+        if self.phase != 2 { self.layout_is_shown(); }
         // Before any pump this pass, the takeover's included: a chain a client parked
         // must not reach the device while the episode is open (`Gpu::hold_parked`).
         device.gpu.hold_parked(self.phase != 0);
@@ -389,7 +408,7 @@ impl Seat {
                         self.test_shot_due = device.test_latch_seat_shot();
                         if self.test_shot_due == Some(SeatShot::StallInPaint) { device.gpu.test_latch_now(false); }
                     }
-                    if screen.paint(&mut device.gpu, &self.model, 0, None).is_err() {
+                    if screen.paint(&mut device.gpu, &self.model, 0, self.mods.layout().name(), None).is_err() {
                         self.takeover_refused(device);
                         return;
                     }
@@ -462,7 +481,7 @@ impl Seat {
                     }
                     // The frame stays owed, so the next pass paints it again. Corvus
                     // reads no key until it is visible, and bounds that wait.
-                    let painted = screen.paint(&mut device.gpu, &model, m.code as usize, None);
+                    let painted = screen.paint(&mut device.gpu, &model, m.code as usize, self.layout_name(), None);
                     #[cfg(feature = "test-mode")]
                     if painted.is_err() { self.test_frame_retries += 1; }
                     if painted.is_err() {
@@ -476,12 +495,15 @@ impl Seat {
                     let masked = m.code;
                     if ep::call(ep::VISIBLE, &mut m).is_err() { self.fail("visibility acknowledgement"); return; }
                     self.model = model; self.sequence = m.sequence; self.masked = masked;
-                } else if screen.strip_due() && !device.gpu.stall_pending() {
+                    self.mods.at(m.sequence);
+                    self.layout_is_shown();
+                } else if (screen.strip_due() || self.next_layout.is_some()) && !device.gpu.stall_pending() {
                     // The last acknowledged prompt is still current. Repaint
                     // only from our private model. This cannot acknowledge a
                     // new frame, release a key, or advance the episode.
-                    if screen.paint(&mut device.gpu, &self.model, self.masked as usize, None).is_err()
-                        && !device.gpu.stall_pending() {
+                    if screen.paint(&mut device.gpu, &self.model, self.masked as usize, self.layout_name(), None).is_ok() {
+                        self.layout_is_shown();
+                    } else if !device.gpu.stall_pending() {
                         self.fail("private frame repaint");
                     }
                 }
@@ -573,7 +595,7 @@ impl Seat {
                         else if self.displaced { "displaced" } else { "normal" }));
                     if self.active == Some(self.generation) {
                         let model = Model { state: State::Failed, ..Model::default() };
-                        let _ = screen.paint(&mut device.gpu, &model, 0, None);
+                        let _ = screen.paint(&mut device.gpu, &model, 0, self.mods.layout().name(), None);
                     }
                     libthyla_rs::time::Instant::now()
                 });
