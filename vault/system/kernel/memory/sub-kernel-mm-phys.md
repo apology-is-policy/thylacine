@@ -96,8 +96,8 @@ table lists it as a trigger surface in its own right.
 - `alloc_user_cache_page(sponsor)` — one such page that the cache gives back when the pool asks. It is
   counted as spare from its first moment to its free ("What a cache gives back" below). There is none while anybody
   searches for room.
-- `capacity_pool_spare()`, `capacity_pool_taken()` (charged less spare), `capacity_judge()` (the pool's level
-  afresh, under the account tree's lock) and `capacity_spare_moved(was, now)`, for pages that become spare, or
+- `capacity_pool_taken()` (charged less spare), `capacity_pool_counts(&charged, &spare)` (both of one moment;
+  `capacity_pool_spare()` alone is for tests), `capacity_judge()` (the pool's level afresh, under the account tree's lock) and `capacity_spare_moved(was, now)`, for pages that become spare, or
   stop being so, with nothing allocated or freed ([[sub-kernel-burrow]]). The last may tell of the pressure, so
   any lock may be held but a run queue's and the tree's.
 - `capacity_charge(npages, exempt)` / `capacity_uncharge(npages)` -- the

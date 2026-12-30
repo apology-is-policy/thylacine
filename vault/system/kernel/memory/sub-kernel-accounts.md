@@ -87,7 +87,7 @@ section 14 is the as-built statement; sections 3 and 4 are the design it serves.
 - `account_query3_fill` adds the room of each class, `struct tightest`'s `each`: the figure `look` reads for the levels, and
   for a class that reaches the pool never more than the pool has left. `account.query_v3_has_the_room_of_each_class`.
   A driver's DMA is on the ledger and not in the pool (`account_unpooled`; what a program claims of it goes into the pool,
-  `account_block_pooled_locked`), so where no limit is set it takes nothing
+  `account_block_pooled_locked`), and where no limit is set `look` asks the pool alone for `CLASS_ALLOC`, so it takes nothing
   off anybody's room: `account.room_is_not_less_by_what_no_pool_pays` (S29-628; until 2026-12-26 `room` and `headroom`
   were too small by all of it, 8.6 MiB in a graphical session, and Halcyon refused images there was memory for).
 - A child costs its parent one `CLASS_META` page and the pool one page, until its last
@@ -132,8 +132,10 @@ they move the limit or what is reserved. `pressure_judge` sets the level by sect
 two thresholds, `rise` and `fall`, in terms of `used` alone, and then reads `used` once more against them.
 The pool's level is judged by `capacity_judge` ([[sub-kernel-mm-phys]]), for its charged pages less those that a
 cache gives back, both of which are in one word (`pressure_less_spare`), and `look` answers the pool's room and `reclaim_target` by the same difference (S29-747,
-2026-12-28). The spare pages are on the root's ledger too, which bounds an account without limits, so `look` takes them off
-there as it does a driver's DMA (S29-757; `account.room_is_not_less_by_what_a_cache_holds`). A program is told of no shortage that its next request would end.
+2026-12-28). The spare pages are on the root's ledger too, which bounded an account without limits until 2026-12-30: `look` took
+them off there, and since the ledger and the pool move a step apart it could answer too few pages (review TTTT). Each page of the
+ledger is in the pool or no pool paid for it, and `account_reserve` charges the pool too, so for `CLASS_ALLOC` the pool's own room is
+all there is to ask (`account.room_is_not_less_by_what_a_cache_holds`, `account.query_reports_bytes_up_the_chain`). A program is told of no shortage that its next request would end.
 `charge`, `account_refund` and the two retention halves compare what they leave with one threshold a level.
 Whoever crosses takes it down by compare-and-swap (0 is down) and sets `g_due`, and `pressure_deliver` calls
 the teller, a kproc thread, which clears `g_due`, walks the one list of all who poll an account, and rests 10 ms.

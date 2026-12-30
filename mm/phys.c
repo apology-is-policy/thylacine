@@ -197,7 +197,6 @@ void capacity_init(void) {
 u32 capacity_pool_pages(void)    { return g_user_pool_pages; }
 u32 capacity_reserve_pages(void) { return g_user_reserve_pages; }
 u32 capacity_pool_charged(void)  { return (u32)pool_now(); }
-u32 capacity_pool_spare(void)    { return (u32)(pool_now() >> 32); }
 u32 capacity_pool_taken(void)    { return (u32)pressure_less_spare(pool_now()); }
 void capacity_pool_counts(u32 *charged, u32 *spare) {
     const u64 word = pool_now();
@@ -206,6 +205,9 @@ void capacity_pool_counts(u32 *charged, u32 *spare) {
 }
 u64 capacity_pool_aside(void) { return __atomic_load_n(&g_user_pool_aside, __ATOMIC_RELAXED); }
 struct pressure *capacity_pressure(void) { return &g_user_pool_pressure; }
+#ifdef KERNEL_TESTS
+u32 capacity_pool_spare(void) { return (u32)(pool_now() >> 32); }
+#endif
 
 void capacity_judge(void) {
     pressure_judge(&g_user_pool_pressure, g_user_pool_pages, 0u, &g_user_pool, true);

@@ -123,7 +123,6 @@ struct pressure *capacity_pressure(void);   // the pool's level; judged under th
 // maps. They are charged, and in nobody's way. What a program may still have, and how near the
 // pool is to its end, goes by the others: capacity_pool_taken. Both counts are one word, and a
 // cache's page comes and goes in both at once: at no moment is it taken.
-u32  capacity_pool_spare(void);
 void capacity_pool_counts(u32 *charged, u32 *spare);      // both as they are at one moment
 u32  capacity_pool_taken(void);
 void capacity_judge(void);                  // the pool's level afresh, under the account tree's lock
@@ -268,6 +267,7 @@ void capacity_spare_taken(void);        // says so of spare pages: extinct outsi
 // never refused), and give them back.
 void capacity_pool_park_for_test(u32 npages);
 void capacity_pool_unpark_for_test(u32 npages);
+u32  capacity_pool_spare(void);
 // `fn` alone, or nothing at all, in place of every registered step, until the restore.
 void capacity_reclaim_only_for_test(capacity_reclaim_fn fn);
 // The same, but as a registered one is: in a step, and in it whatever a step may do.

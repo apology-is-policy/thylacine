@@ -675,9 +675,9 @@ ancestor's, which is what bounds it. A class that meets none reads section 4's d
 pool for a RAM class, and all ones for device storage, which has no budget yet. `headroom` is the
 least of each class's room at its nearest limit, or at the root when it meets none, and the
 pool's own room when a RAM class met none, floored at zero. The pool's room is its size less what is
-taken of it, and a page that a kernel cache would give back is not taken (section 18). At the root the blocks of drivers' DMA
-that no pool paid for are left out: they are on the ledger, and they come out of the kernel's
-reserve. `limiting` names the class of the
+taken of it, and a page that a kernel cache would give back is not taken (section 18). For `CLASS_ALLOC` that
+room is all there is to ask at the root. Each page of it on the ledger is in the pool too, or no pool paid for it:
+drivers' DMA, which comes out of the kernel's reserve. `limiting` names the class of the
 tightest of those rooms, and `CLASS_ALLOC` when that is the pool. `generation`, `level` and
 `reclaim_target` are section 18's; `retained_after_exit` and `awaiting_device` are still zero.
 The header is read once and the whole record then written, so a peer thread
@@ -1251,8 +1251,8 @@ shortage that the next request would have ended, and Halcyon answered it by givi
 - *What is refused has not changed.* The pool still admits by what is charged, and reclaims first.
 - *An account's own limit knows nothing of it.* The system cache account pays for these pages, so none of them
   counts against a program's limit.
-- *Neither does the root's ledger lessen the room by it.* These pages are on it, and it bounds an account that
-  has no limit as the pool does.
+- *Neither does the root's ledger lessen the room by it.* These pages are on it, and for `CLASS_ALLOC` an account with
+  no limit on its way up is bounded by the pool alone.
 - *A cache's tables are not spare.* They stay as long as their session.
 - *What leaves a cache is spare until it is freed,* and the reclaim finds it until then. An image that has left the
   table and a session that ends give their pages back in steps, and a program that is refused waits for a step
@@ -1292,9 +1292,11 @@ sleeps on the change. A refusal is counted before it is told.
 
 The pool has two counts, and they are the halves of one word: what is charged, and what of it is spare. A page that a
 cache takes or frees moves both in one step, so at no moment does anybody find it in one count and not in the other: the
-pool's level and its room are never a page off, and no request is refused for a page that is on its way back. A program with
-no limit of its own is told the smaller of that room and of what the ledger leaves, and the ledger is moved a step apart from
-the pool. So for a moment its answer can be too small by what a cache just gave back, and never too large.
+pool's level and its room are never a page off, and no request is refused for a page that is on its way back.
+A program with no limit on its way up is told that room for `CLASS_ALLOC`. Until 2026-12-30 it was the smaller of that and
+of what the ledger left, and the ledger is moved a step apart from the pool: on a host, beside three CPUs whose cached pages
+came and went, 287,248 of 33 million answers were too small, by up to 85 pages, and of 68 million since then none. (With nothing
+else of the pool's in use. What `CLASS_META` has makes the ledger's figure the larger one, and hides most of it.)
 Whoever moves the word compares with the thresholds what it is behind his own step. The steps have one order, so of two
 that cross a threshold together the later one meets it. `specs/pressure.tla` has all of this, with a configuration for
 each of nine ways to get it wrong, and `specs/pool_counts.tla` what two words in place of the one get wrong.
