@@ -74,7 +74,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md"]
 created: 2026-09-05
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -1301,9 +1301,27 @@ nothing waits.
 
 Three frames in a row are waited for at most (`IN_A_ROW`), then all that has come is taken
 at once: a held key beside a turning wheel is a change of kind for each event, and behind
-paints that are put off (150 ms) the queue of the surface would fill, which ends it. Leaving
-Normal mode drops the key that waits, or a program that took the whole screen meanwhile
-would get it.
+paints that are put off (150 ms) the queue of the surface would fill, which ends it. When
+Normal mode ends by anything but a key (`end_normal`: a program took the whole screen, a
+menu's command), the key that waits is dropped, or that program would get it.
+
+**What is typed before a tile's next picture (2026-12-30).** A tile that was given a new
+size has new pixels and is not `ready()` until it has painted them, and a new tile is not
+until its first picture. Until this date a key that came in between was dropped without a
+word: the first letter of a session, and a few more with each pane that was opened or closed
+beside the shell, for a key that stands behind the size in the surface's queue is read in the
+same pass. Now `sight()` says what the tile shows: `Shown`, `Due` (pixels, no picture yet) or
+`Nothing` (no pixels: hidden, or none to be had). A key that comes at `Due` is kept
+(`Turns::early`, 128 at the most) and marks the tile dirty, and `Turns::next` gives it out
+behind the paint, after the event that waits for a frame and before the surface's queue. All
+other events are read when they come, for the picture may need the size that stands behind
+the key. At `Nothing` what is kept is forgotten, and keys are dropped as before
+(TAPESTRY-STORAGE.md: no blind input before the repaint). A press of a button and a step of
+the wheel are aimed at a picture, and are still dropped until there is one; so nothing waits
+for a frame at `Due` (`Turns::waits`), or a step would be read before a key that was there
+first. Keys let go of are not kept. A key that finds no room is said, once a tile. The latency
+line's `dropped` counts neither that one nor a key typed at a tile without pixels, so a 0
+there does not say that nothing was lost.
 
 Known: Escape after scrolling starts at the prompt, and pasted text does not
 take the view back.

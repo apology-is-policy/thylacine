@@ -819,7 +819,7 @@ impl Surface {
             None => return fail(&[ctl], TapError::Protocol),
         };
 
-        // create W H [role=chrome bind=<pane-id> | role=menu | role=status | role=rail | claim=<tok>]
+        // create W H [role=chrome bind=<pane-id> | role=menu | role=status | role=rail | claim=<tok>], and by hand: [nofocus]
         let mut cmd = alloc::string::String::new();
         let _ = core::fmt::write(&mut cmd, format_args!("create {} {}", w, h));
         match mint {

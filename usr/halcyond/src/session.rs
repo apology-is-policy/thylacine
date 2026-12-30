@@ -60,6 +60,7 @@ use tapestry::{
 };
 use halcyond::rebinds::{Rebinds, Step};
 use halcyond::relayout::{self, Copies};
+use halcyond::turns::Sight;
 use libhalcyon::dump::{self, Dump};
 use libhalcyon::fund::{Keep, Leaves};
 use libhalcyon::layout::LayoutNode;
@@ -610,6 +611,21 @@ impl SessionTile {
         self.sized && self.surf.as_ref().is_some_and(|s| s.is_ready())
     }
 
+    /// What the tile shows to who types at it.
+    fn sight(&self) -> Sight {
+        match (self.ready(), self.drawable()) {
+            (true, _) => Sight::Shown,
+            (false, true) => Sight::Due,
+            (false, false) => Sight::Nothing,
+        }
+    }
+
+    /// Whether `e` is a key that was typed before the picture it is for: it is read behind that. A
+    /// key let go of is nothing to anybody here, and takes no room.
+    fn early(&self, e: &tapestry::Event) -> bool {
+        e.kind == TEV_KEY && e.value != 0 && self.sight() == Sight::Due
+    }
+
     /// The Normal-mode cursor as `Tile::render` paints it.
     fn mark(&self) -> Option<Mark> {
         match (self.mode, self.sel.as_ref()) {
@@ -673,7 +689,7 @@ impl SessionTile {
     /// it: then it is kept, and read again behind that. A tile without pixels has
     /// no frame to wait for.
     fn waits(&mut self, e: &tapestry::Event) -> bool {
-        if self.mode != Mode::Normal || !self.drawable() {
+        if self.mode != Mode::Normal {
             return false;
         }
         let turn = match e.kind {
@@ -682,7 +698,7 @@ impl SessionTile {
             TEV_KEY => Turn::Key,
             _ => return false,
         };
-        let waits = self.turns.waits(turn);
+        let waits = self.turns.waits(turn, self.sight());
         if waits {
             self.turns.keep(*e);
         }
@@ -719,14 +735,18 @@ impl SessionTile {
         self.dirty = true;
     }
 
+    /// Back to Insert, and not by a key: what still waits was meant for Normal mode, not for the program.
+    fn end_normal(&mut self) {
+        self.turns = Turns::new();
+        self.leave_normal();
+    }
+
     /// Back to Insert: the prompt, re-anchored at the bottom.
     fn leave_normal(&mut self) {
         self.mode = Mode::Insert;
         self.sel = None;
         self.scroll_up = 0;
         self.dirty = true;
-        // A key that still waits was meant for this mode, not for the program.
-        self.turns = Turns::new();
         #[cfg(feature = "test-mode")]
         say!("halcyond: session tile leaf={} insert mode", self.leaf);
     }
@@ -1191,7 +1211,7 @@ impl SessionTile {
                         // resume, with a stale selection, when the app leaves
                         // -- leave it now (the H-arc round-1 audit, B-F5).
                         if alt_enter && self.mode == Mode::Normal {
-                            self.leave_normal();
+                            self.end_normal();
                         }
                         self.dirty = true;
                     }
@@ -2389,7 +2409,7 @@ pub fn run(home: Option<String>) -> i64 {
                     menus.close();
                     say!("halcyond: menu ran: {}", cmd);
                     if let Some(t) = menu_leaf.take().and_then(|l| tiles.get_mut(&l)) {
-                        t.leave_normal();
+                        t.end_normal();
                         // A program that has taken the whole screen since the
                         // menu came would read the command as keys.
                         if t.tile.normal_screen_shown() {
@@ -2696,8 +2716,16 @@ pub fn run(home: Option<String>) -> i64 {
             let mut menu_req: Option<(u32, MenuReq)> = None;
             for (&leaf, t) in tiles.iter_mut() {
                 loop {
+                    let sight = t.sight();
                     let Some(surf) = t.surf.as_mut() else { break };
-                    match t.turns.next().map_or_else(|| surf.poll_event(), |e| Ok(Some(e))) {
+                    match t.turns.next(sight).map_or_else(|| surf.poll_event(), |e| Ok(Some(e))) {
+                        Ok(Some(e)) if t.early(&e) => {
+                            t.dirty = true;
+                            if !t.turns.early(e) && !t.drop_said {
+                                t.drop_said = true;
+                                say!("halcyond: session tile input dropped (its next picture does not come)");
+                            }
+                        }
                         Ok(Some(e)) if t.waits(&e) => break,
                         Ok(Some(e)) => match {
                             #[cfg(feature = "test-mode")]
