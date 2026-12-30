@@ -5,6 +5,7 @@
 
 #include "cache.h"
 #include "fwscreen_tree.h"
+#include "halls.h"
 #include "kaslr.h"
 #include "mmio.h"
 #include "mmu.h"
@@ -19,7 +20,11 @@
 #include <thylacine/logscreen.h>
 #include <thylacine/mmio_handle.h>
 #include <thylacine/page.h>
+#include <thylacine/proc.h>
 #include <thylacine/rendez.h>
+#include <thylacine/sched.h>
+#include <thylacine/smp.h>
+#include <thylacine/thread.h>
 
 #define TURN_NS         (100ull * 1000000ull)
 #define LEAVE_PAGES     256u            // of the kernel's range for registers, for all that is mapped later
@@ -36,6 +41,8 @@ static enum { NO_SCREEN, SCREEN, MAILBOX_GONE } g_state;
 static struct fwp_picture g_picture;
 static struct logpicture g_to;
 static const u32 *g_ring;
+
+static bool g_threaded;                 // the painter is a thread; until then it is the boot CPU
 
 // The painter's own.
 static struct logscreen g_screen;
@@ -104,7 +111,7 @@ void fwscreen_init(void) {
     switch (dtb_bootargs_word("thylacine.log-screen=", "firmware")) {
     case DTB_WORD_IS: break;
     // Not the text that stands there.
-    case DTB_WORD_OTHER: say("off: ", "thylacine.log-screen is not once in the boot settings, or is not `firmware`"); return;
+    case DTB_WORD_OTHER: say("off: ", "thylacine.log-screen is there more than once, or is not firmware"); return;
     case DTB_WORD_NONE: return;
     }
     struct fwp_mail m;
@@ -154,7 +161,7 @@ void fwscreen_turn(void) {
 
 static int never(void *arg) { (void)arg; return 0; }
 
-void fwscreen_main(void) {
+static void painter_main(void) {
     static struct Rendez tick = RENDEZ_INIT;
     for (;;) {
         fwscreen_turn();
@@ -162,9 +169,23 @@ void fwscreen_main(void) {
     }
 }
 
+void fwscreen_start(void) {
+    if (!fwscreen_on()) return;
+    struct Thread *const painter = thread_create(kproc(), painter_main);
+    if (!painter) extinction("fwscreen_start: thread alloc failed");
+    g_threaded = true;
+    ready(painter);
+}
+
 void fwscreen_last(u64 from) {
     if (extinction_mmu_off() || !fwscreen_on()) return;
-    logscreen_last(g_to, g_ring, from, uart_written());
+    struct logspan registers;
+    halls_registers(&registers.from, &registers.to);
+    logscreen_last(g_to, g_ring, (struct logspan){ from, uart_written() }, registers);
+    dsb_sy();
+    // What was printed before them and behind the last turn: nobody else would paint it any more.
+    if (g_threaded || smp_cpu_idx_self() != 0) return;
+    (void)logscreen_turn(&g_screen, g_ring, from, now());
     dsb_sy();
 }
 

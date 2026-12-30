@@ -7,7 +7,8 @@
 //
 //   fwscreen.what_is_printed
 //     Printed text comes on the picture by a turn, below the label. The last words come in the lines at the bottom, which
-//     no turn touches, with the same letters, and leave the log as it was.
+//     no turn touches, with the same letters, and leave the log as it was. What was printed before them and behind the last
+//     turn comes into the log with them.
 
 #include "test.h"
 
@@ -65,6 +66,13 @@ static bool alike(const u32 *px, u32 a, u32 b) {
     return true;
 }
 
+// How many lines of the log are the first of the last words.
+static u32 in_the_log(const u32 *px) {
+    u32 n = 0;
+    for (u32 line = 1; line <= LOGSCREEN_LOG; line++) n += alike(px, line, 1u + LOGSCREEN_LOG);
+    return n;
+}
+
 static u64 sum(const u32 *px, u32 line, u32 n) {
     u64 h = 14695981039346656037ull;
     for (u32 i = line * LOGSCREEN_CELL_H * (PITCH / 4u); i < (line + n) * LOGSCREEN_CELL_H * (PITCH / 4u); i++) h = (h ^ px[i]) * 1099511628211ull;
@@ -95,14 +103,23 @@ void test_fwscreen_what_is_printed(void) {
     const u32 red = px[(1u + LOGSCREEN_LOG) * LOGSCREEN_CELL_H * (PITCH / 4u)];
     const bool kept = sum(px, 0, 1u + LOGSCREEN_LOG) == log;
     const u32 words = ink_of(px, 1u + LOGSCREEN_LOG);
-    bool there = false;
-    for (u32 line = 1; line <= LOGSCREEN_LOG; line++) there = there || alike(px, line, 1u + LOGSCREEN_LOG);
+    const bool there = in_the_log(px) == 1u;
     fwscreen_last(uart_written());
     const u32 none = ink_of(px, 1u + LOGSCREEN_LOG);
+    static const char late[] = "  fwscreen: what nobody has painted yet\n";
+    uart_puts(late);
+    const u64 again = uart_written();
+    uart_puts(late);
+    fwscreen_last(again);
+    const u32 once = in_the_log(px);
+    fwscreen_turn();
+    const u32 twice = in_the_log(px);
+    const u64 all = sum(px, 0, LINES);
     fwscreen_show_for_test(NULL, 0);
+    uart_puts(late);
     fwscreen_turn();
     fwscreen_last(from);
-    const bool off = !fwscreen_on() && ink_of(px, 1u + LOGSCREEN_LOG) == 0;
+    const bool off = !fwscreen_on() && sum(px, 0, LINES) == all;
     free_pages(block, ORDER);
 
     TEST_ASSERT(held, "a driver could be given the picture");
@@ -112,5 +129,7 @@ void test_fwscreen_what_is_printed(void) {
     TEST_ASSERT(there, "the log does not have the line that the last words have");
     TEST_ASSERT(kept, "the last words changed the log");
     TEST_ASSERT(none == 0, "last words that nobody said");
+    TEST_ASSERT(once == 1u, "what was printed before the last words is not in the log, or they are too");
+    TEST_ASSERT(twice == 2u, "a turn does not go on behind the last words");
     TEST_ASSERT(off, "it paints without a picture");
 }

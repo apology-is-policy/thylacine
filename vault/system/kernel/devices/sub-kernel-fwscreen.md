@@ -18,7 +18,7 @@ code:
   - tools/test-logscreen.py
   - tools/bake-logfont.py
 audit: hard
-guarded-by: [inv-i12, inv-i15, inv-i27]
+guarded-by: [inv-i12, inv-i15, inv-i27, inv-i34]
 validated-by: [prose, gate-smp]
 locks: []
 abis: []
@@ -40,8 +40,8 @@ Nothing happens unless the card's boot settings have the word `thylacine.log-scr
 
 - `fwscreen_init`: the questions to the firmware, once, in `boot_main` before `phys_init`. It comes back with a picture, with none,
   or not at all: when nobody can say what the monitor shows it is an extinction.
-- `fwscreen_turn`: paints what was printed since. `boot_main` calls it before each step that a new board may hang in, until the thread
-  of `fwscreen_main` is there; from then on nobody else does.
+- `fwscreen_turn`: paints what was printed since. `boot_main` calls it before each step that a new board may hang in, until
+  `fwscreen_start` gives that to a thread; from then on nobody else does.
 - `fwscreen_last(from)`: the last words, in twelve lines that no turn touches. The last thing that `extinction`, its recursion and
   `el1_sync_runaway` do ([[sub-kernel-halls]]).
 - `fwscreen_held`, `fwscreen_display`: what no program may have. [[sub-kernel-hwcap]] reserves it.
@@ -73,13 +73,17 @@ picture that finds no room is given back.
 reads it, makes lines of it and draws the cells that changed. A byte that was given out and is not there is waited for one second, and then counted
 as missing on the screen. At an extinction nobody is waited for.
 
+**The last words** are what was printed from the banner on, in two columns of the twelve lines, 82 and 78 wide, and without the values of x0 to x28, whose
+place in the text [[sub-kernel-halls]] notes (`halls_registers`). Of a dump of 47 lines the first twelve end before the backtrace; so it is there. Until there is a thread the boot CPU is the painter,
+and when that one dies it brings the log up to the banner as well: what was printed since its last turn stood right before the end. The dump does not go into the log then, for it would push that out.
+
 **The look** is Cornucopia at 7 x 16 in cells of 8, from `tools/bake-logfont.py`: 160 columns, a label that no output reaches, 32 lines, and the
 twelve for the last words on red.
 
 ## Data structures
 
 `g_page`, `g_regs`, `g_picture`, `g_to`, `g_ring`: written by the boot CPU before a second one runs, read from then on. `g_screen`
-(10 KiB), `g_seen`, `g_open`: the painter's alone.
+(10 KiB), `g_seen`, `g_open`: the painter's alone. `g_threaded`: whether that is a thread; the boot CPU sets it before the thread can run.
 
 ## Concurrency
 
@@ -92,6 +96,7 @@ turn on another CPU: `fwscreen_last` takes nothing of its state and paints other
 - **I-15.** No address is written down here. The mailbox, the bus' window and the display's registers are the tree's; the picture's address is the
   firmware's, and is believed only inside the memory that the firmware names, outside of all RAM of the tree and of all that it keeps.
 - **I-27.** The first line says for good that this is a copy of the console. Nothing is typed there. Passphrases are not echoed and so not shown.
+- **I-34.** While it draws, no program can have a register of the display, the picture's memory, or, behind a lost question, the mailbox (`reserve_screen`, [[sub-kernel-hwcap]]).
 - **I-12.** The picture's map is not executable (asserted in `mmu.c`).
 
 ## Error paths
@@ -110,7 +115,7 @@ of 64 stores.
 - **Two ends must not be taken for a milder one:** a lost question for `FWP_NONE` gives the page's mailbox to an owner while the firmware may still
   write; `FWP_UNKNOWN` for `FWP_NONE` leaves memory of ours on a monitor.
 - **A block of the display that is not in `fwscreen_display`** can be granted to a driver while the kernel draws.
-- **A second caller of `fwscreen_turn`** once the thread runs is a race on `g_screen`.
+- **A second caller of `fwscreen_turn`** once the thread runs is a race on `g_screen`. `fwscreen_last` paints the log on the boot CPU alone, and only before the thread.
 - **A mapping of the picture's memory with the caches on** would be a second one of another kind.
 
 ## Seams

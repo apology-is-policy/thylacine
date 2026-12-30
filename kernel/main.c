@@ -901,12 +901,8 @@ void boot_main(void) {
         if (!cons_held) extinction("boot_main: cons_held alloc failed");
         ready(cons_held);
     }
-    // The monitor is painted by this thread alone from here on.
-    if (fwscreen_on()) {
-        struct Thread *painter = thread_create(kproc(), fwscreen_main);
-        if (!painter) extinction("boot_main: fwscreen alloc failed");
-        ready(painter);
-    }
+    // The monitor is painted by a thread alone from here on.
+    fwscreen_start();
     // Tells whoever polls an account that a level of memory pressure has changed. Asleep until one
     // that somebody looked at does.
     {

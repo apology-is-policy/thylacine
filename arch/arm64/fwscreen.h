@@ -15,13 +15,14 @@ void fwscreen_init(void);
 // Whether there is a picture. All of the below is nothing without one.
 bool fwscreen_on(void);
 
-// Paints what was printed since. By the boot CPU before whatever may never come back, until fwscreen_main has its thread;
-// from then on by nobody else.
+// Paints what was printed since. By the boot CPU before whatever may never come back, until fwscreen_start gives that to a
+// thread; from then on by nobody else.
 void fwscreen_turn(void);
-void fwscreen_main(void);
+void fwscreen_start(void);
 
-// The last words of a kernel that ends: what was printed from byte `from` on, in lines that are kept for them. Behind all
-// that goes over the wire. From any CPU, with whatever lock held.
+// The last words of a kernel that ends: what was printed from byte `from` on, without the registers' values, in lines that
+// are kept for them; and before the thread is there, what came before them. Behind all that goes over the wire. From any CPU,
+// with whatever lock held.
 void fwscreen_last(u64 from);
 
 // What no program may have, piece by piece: the picture's memory, or the mailbox when the firmware may still write

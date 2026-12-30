@@ -259,7 +259,7 @@ allocator gave, rounding included, and every wrapper of one object is one object
 
 **The display, while the kernel draws on it** (2026-12-30, [[sub-kernel-fwscreen]]). `reserve_screen` holds the picture's memory and every register of every
 kind in `fwscreen_display`, on or off, or, when the firmware may still write behind a lost question, the page of its mailbox. Nothing without a picture and without such a question. The display of a BCM2711 is about 20 pieces
-beside the 11 that the kernel holds of that chip anyway, so the table has 64 places (32 before).
+beside the 11 that the kernel holds of that chip anyway, so the table has 64 places (32 before). `KOBJ_MMIO_MAX` is in the header: the suite's test that fills the table takes the number from there.
 
 ## Data structures
 

@@ -136,7 +136,8 @@ can fire before feature detection has run — a rare and correct instinct: the c
 path must not depend on initialized global state.
 
 **On a monitor** (2026-12-30). Behind the last line on the wire `extinction` paints from its banner on, for a board that has a picture ([[sub-kernel-fwscreen]]): where the banner begins
-is taken from the console's count before its first byte. The recursion's banner and `el1_sync_runaway`'s are painted too. A fault in the painting is a second extinction on
+is taken from the console's count before its first byte. The screen has no room for all of a dump, so `halls_registers` says where the values of x0 to x28 lie in it, and those are left out there; the wire's order stays, with
+what cannot fault before the walks. The recursion's banner and `el1_sync_runaway`'s are painted too. A fault in the painting is a second extinction on
 that CPU, or a third, which prints nothing: `tools/test-fault.sh screen_gone`.
 
 ## Data structures

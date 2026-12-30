@@ -71,14 +71,22 @@ FAULTS = {
     "painted_again": ("            s->shown[y][x] = want[x];\n", ""),
     "a_hole_is_not_told": ("    return is == LOGRING_WAIT;", "    return false;"),
     "the_label_is_written_on": ("draw(s->to, 1u + y, x, want[x], OF_LOG);", "draw(s->to, y, x, want[x], OF_LOG);"),
-    "last_words_over_the_log": ("draw(l->to, 1u + LOGSCREEN_LOG + l->row,", "draw(l->to, LOGSCREEN_LOG + l->row,"),
-    "last_words_past_the_picture": ("if (what < 0x20u || l->row >= LOGSCREEN_LAST) return;", "if (what < 0x20u) return;", "l.row < LOGSCREEN_LAST; ) {", "; ) {"),
-    "a_long_last_line_is_cut": (" || (what >= 0x20u && l->col >= LOGSCREEN_COLS)) {", ") {"),
+    "last_words_over_the_log": ("draw(l->to, 1u + LOGSCREEN_LOG + l->row %", "draw(l->to, LOGSCREEN_LOG + l->row %"),
+    "last_words_past_the_picture": ("if (what < 0x20u || l->row >= 2u * LOGSCREEN_LAST) return;", "if (what < 0x20u) return;", "l.row < 2u * LOGSCREEN_LAST; ) {", "; ) {"),
+    "one_column": ("if (what < 0x20u || l->row >= 2u * LOGSCREEN_LAST) return;", "if (what < 0x20u || l->row >= LOGSCREEN_LAST) return;"),
+    "columns_of_one_width": ("(right ? LOGSCREEN_COLS - LOGSCREEN_LEFT : LOGSCREEN_LEFT)", "LOGSCREEN_LEFT"),
+    "the_right_one_over_the_left": ("(l->row < LOGSCREEN_LAST ? 0 : LOGSCREEN_LEFT) + l->col++", "l->col++"),
+    "an_empty_line_first": ("    if (what == LOGTEXT_LINE && !l->begun) return;", "    if (0) return;"),
+    "no_empty_line_ever": ("    if (what == LOGTEXT_LINE && !l->begun) return;", "    if (what == LOGTEXT_LINE && l->col == 0) return;"),
+    "nothing_is_left_out": ("        if (at.next >= without.from && at.next < without.to) at.next = without.to;\n", ""),
+    "left_out_from_its_beginning_alone": ("at.next >= without.from && at.next < without.to", "at.next == without.from && at.next < without.to"),
+    "one_more_is_left_out": ("at.next < without.to) at.next = without.to;", "at.next <= without.to) at.next = without.to + 1u;"),
+    "a_long_last_line_is_cut": (" || (what >= 0x20u && l->col >= (right ? LOGSCREEN_COLS - LOGSCREEN_LEFT : LOGSCREEN_LEFT))) {", " || (right && l->col > 9999u)) {"),
     "last_words_return": ("    if (what == LOGTEXT_RETURN) l->col = 0;\n", ""),
     "last_words_tab": ("    if (what == LOGTEXT_TAB) l->col = (l->col / TAB + 1u) * TAB;\n", ""),
     "last_words_back": ("    if (what == LOGTEXT_BACK) l->col -= l->col != 0;\n", ""),
-    "last_words_from_the_beginning": (".next = from };", ".next = 0 };"),
-    "last_words_wait": ("logring_next(&at, ring, written, 0, true, &c, &lost)", "logring_next(&at, ring, written, 0, false, &c, &lost)"),
+    "last_words_from_the_beginning": (".next = words.from };", ".next = 0 };"),
+    "last_words_wait": ("logring_next(&at, ring, words.to, 0, true, &c, &lost)", "logring_next(&at, ring, words.to, 0, false, &c, &lost)"),
     "last_words_gaps": ("            gone += lost;\n", ""),
     "last_words_ground": ("    for (u32 y = 0; y < LOGSCREEN_LAST; y++)\n        for (u32 x = 0; x < LOGSCREEN_COLS; x++) draw(to, 1u + LOGSCREEN_LOG + y, x, ' ', OF_LAST);\n", ""),
 }
@@ -106,7 +114,7 @@ def main() -> int:
         print("FAIL")
         return 1
     font = hostc.compiled(FONT, logs / "the-face.o", "-c")
-    if check(hostc.build(PROGRAM, SRC, logs / "logscreen", *hostc.SANE, "-Wno-format", str(font)), logs / "true", print):
+    if check(hostc.build(PROGRAM, SRC, logs / "logscreen", *hostc.SANE, str(font)), logs / "true", print):
         print("FAIL")
         return 1
     if mutants and hostc.unseen(PROGRAM, SRC, FAULTS, logs, check, [FONT]):

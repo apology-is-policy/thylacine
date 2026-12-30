@@ -1,6 +1,7 @@
 # The board's text on a monitor
 
-2026-12-30, Leda; reviewer Astra (Yap 1822 to 1833 and 1892, in the text). **Voted by the operator on 2026-12-30 (votes 55 to 57, section 9); nothing is built yet.** The look at
+2026-12-30, Leda; reviewer Astra (Yap 1822 to 1833 and 1892, in the text). **Voted by the operator on 2026-12-30 (votes 55 to 57, section 9).** Built: `vault/system/kernel/devices/sub-kernel-fwscreen.md`;
+no board has run it yet. The look at
 the unit with an ordinary Linux card is done (8).
 
 ## 1. What it is for
@@ -127,8 +128,12 @@ than a screen of 7200 cells, and `keep()` writes into both:
 - **An extinction has 12 lines of its own at the bottom, and the painter never draws there** (Astra, Yap 1825). The painter may be in the
   middle of a pass on another CPU, and nobody can wait for it: over the same lines its late strokes would lie on the last words. The first
   line is a label that neither scrolls nor can be printed over (6), 32 are the log's, and the strip is empty until it is needed.
-  The dying CPU, behind the banner and the dump on the wire, draws the last lines there, with nothing taken from the painter's state. A fault in there finds the message already out. With the MMU off there is
+  The dying CPU, behind the banner and the dump on the wire, draws the last words there, with nothing taken from the painter's state. A fault in there finds the message already out. With the MMU off there is
   no map of the picture, and nothing is drawn.
+- **What the 12 lines have to show is why and where** (from a real dump of a board's kernel, 2026-12-30). A dump has 32 lines, or 47 with the registers' values, and its first 12 end before the backtrace. So the lines are two columns, from
+  the banner on, without the values of x0 to x28: the message, the syndrome, the addresses, then the backtrace. The wire gets the whole dump in its order, which has what cannot fault first.
+- **Before threads the painter is the CPU that dies.** What was printed since its last turn would never be seen, and that is what stood right before the end. So the boot CPU, behind the last words, brings the log up to the banner and no
+  further: the dump would push out what came before it. Once there is a thread it paints on, on another CPU, and the log gets the dump as well.
 - Escape sequences are dropped, a character outside ASCII is a box. No VT: this is a log.
 
 ## 5. What it must not change

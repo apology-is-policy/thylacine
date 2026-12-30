@@ -38,7 +38,8 @@ enum logring_step logring_next(struct logring_reader *r, const u32 ring[LOGRING_
 #define LOGSCREEN_CELL_H    16u
 #define LOGSCREEN_COLS      160u
 #define LOGSCREEN_LOG       32u         // lines, below the label
-#define LOGSCREEN_LAST      12u         // lines at the bottom, for an extinction alone
+#define LOGSCREEN_LAST      12u         // lines at the bottom, for an extinction alone,
+#define LOGSCREEN_LEFT      82u         // in two columns: this one has the longest line that is there each time
 #define LOGFONT_GLYPHS      96u
 extern const u32 logfont[LOGFONT_GLYPHS][LOGSCREEN_CELL_H];
 
@@ -69,8 +70,12 @@ void logscreen_begin(struct logscreen *s, struct logpicture to);
 // though nothing is printed.
 bool logscreen_turn(struct logscreen *s, const u32 ring[LOGRING_PLACES], u64 written, u64 now_ns);
 
-// The last words of a kernel that ends, from byte `from` on, in the lines that are kept for them. It takes nothing from a
-// logscreen, whose owner may be in the middle of a turn on another CPU, and waits for nobody.
-void logscreen_last(struct logpicture to, const u32 ring[LOGRING_PLACES], u64 from, u64 written);
+// Bytes by their number, `to` not among them.
+struct logspan { u64 from, to; };
+
+// The last words of a kernel that ends, in the lines that are kept for them: `words`, but nothing of `without`, until the
+// lines are full. It takes nothing from a logscreen, whose owner may be in the middle of a turn on another CPU, and waits
+// for nobody.
+void logscreen_last(struct logpicture to, const u32 ring[LOGRING_PLACES], struct logspan words, struct logspan without);
 
 #endif

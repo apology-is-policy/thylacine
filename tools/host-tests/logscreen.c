@@ -1,4 +1,5 @@
 // lib/logscreen.c and lib/logfont.c, for tools/test-logscreen.py. A line for each part, "ok" or "FAIL".
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,20 +52,20 @@ static void ring(u64 begin, u32 rounds, u32 most, bool stopping) {
             char c = 0; u64 lost = 0; const u64 at = r.next;
             const u32 lap = g_ring[at % LOGRING_PLACES] >> 8, mine = (u32)(at / LOGRING_PLACES + 1u);
             const enum logring_step is = logring_next(&r, g_ring, look, now, false, &c, &lost);
-            if (is == LOGRING_ALL) { WANT(at == (look < LOGRING_END ? look : LOGRING_END) || at > look, "all, at %llu of %llu", at, look); break; }
+            if (is == LOGRING_ALL) { WANT(at == (look < LOGRING_END ? look : LOGRING_END) || at > look, "all, at %" PRIu64 " of %" PRIu64, at, look); break; }
             if (is == LOGRING_WAIT) {
                 WANT(lap < mine && r.next == at, "it waits for a byte that is there");
-                WANT(now - given_at[at & 0xffffu] < 3 * SEC, "it waits %llu ms", (now - given_at[at & 0xffffu]) / 1000000);
+                WANT(now - given_at[at & 0xffffu] < 3 * SEC, "it waits %" PRIu64 " ms", (now - given_at[at & 0xffffu]) / 1000000);
                 break;
             }
-            WANT(at == seen && r.next > at && r.next <= look && r.next <= LOGRING_END, "from %llu to %llu", at, r.next);
+            WANT(at == seen && r.next > at && r.next <= look && r.next <= LOGRING_END, "from %" PRIu64 " to %" PRIu64, at, r.next);
             if (is == LOGRING_BYTE) {
-                WANT(r.next == at + 1 && c == truth(at), "byte %llu is another one", at);
+                WANT(r.next == at + 1 && c == truth(at), "byte %" PRIu64 " is another one", at);
                 bytes++;
             } else {
-                WANT(lost == r.next - at, "%llu lost, not %llu", lost, r.next - at);
+                WANT(lost == r.next - at, "%" PRIu64 " lost, not %" PRIu64, lost, r.next - at);
                 if (look - at > LOGRING_PLACES) WANT(r.next == look - LOGRING_PLACES, "further back than the ring, or too far on");
-                else WANT(lost == 1 && (lap > mine || (lap < mine && now - given_at[at & 0xffffu] >= SEC)), "byte %llu is given up: lap %u for %u, %llu ms", at, lap, mine, (now - given_at[at & 0xffffu]) / 1000000);
+                else WANT(lost == 1 && (lap > mine || (lap < mine && now - given_at[at & 0xffffu] >= SEC)), "byte %" PRIu64 " is given up: lap %u for %u, %" PRIu64 " ms", at, lap, mine, (now - given_at[at & 0xffffu]) / 1000000);
                 lost_ones++;
             }
             seen = r.next;
@@ -295,6 +296,9 @@ static void pictures(void) {
     picture_is(g_want, "a cut sequence"); part("a gap ends a sequence");
 }
 
+static const struct logspan ALL_OF_IT = { 0, 0 };
+static void last(u64 from, struct logspan without) { logscreen_last(PIC, g_ring, (struct logspan){ from, g_written }, without); }
+
 static void last_words(void) {
     fresh();
     say("the log\n");
@@ -302,10 +306,10 @@ static void last_words(void) {
     const struct logscreen kept = g_s;
     const u64 from = g_written;
     for (u32 y = 33; y < 45; y++) g_want[y][160] = 1;
-    static const char words[] = "LAST WORDS: why\r\n\tx0 1\b2 \x1b[1mx1\nab\rX";
+    static const char words[] = "\r\n\nLAST WORDS: why\r\n\tx0 1\b2 \x1b[1mx1\nab\rX";
     for (const char *p = words; *p; p++) logring_put(g_ring, g_written++, *p);
     memcpy(g_want[33], "LAST WORDS: why", 15); memcpy(g_want[34] + 8, "x0 2 x1", 7); memcpy(g_want[35], "Xb", 2);
-    logscreen_last(PIC, g_ring, from, g_written);
+    last(from, ALL_OF_IT);
     picture_is(g_want, "last words");
     WANT(!memcmp(&kept, &g_s, sizeof(kept)), "the painter's own state is changed");
     part("the last words, below the log");
@@ -321,23 +325,49 @@ static void last_words(void) {
 
     fresh();
     for (u32 y = 33; y < 45; y++) g_want[y][160] = 1;
-    const u64 long_from = g_written;
-    for (u32 i = 0; i < 20; i++) { char l[8]; snprintf(l, sizeof(l), "%u\n", i); for (char *p = l; *p; p++) logring_put(g_ring, g_written++, *p); if (i < 12) memcpy(g_want[33 + i], l, strlen(l) - 1); }
-    logscreen_last(PIC, g_ring, long_from, g_written);
-    picture_is(g_want, "too many last words"); part("more last words than lines: the first ones");
+    for (u32 i = 0; i < 30; i++) { char l[8]; snprintf(l, sizeof(l), "%u\n", i); for (char *p = l; *p; p++) logring_put(g_ring, g_written++, *p); if (i < 24) memcpy(g_want[33 + i % 12] + i / 12 * 82, l, strlen(l) - 1); }
+    last(0, ALL_OF_IT);
+    picture_is(g_want, "too many last words"); part("more last words than two columns have: the first ones");
+
+    // The same, and lines 3 to 7 are left out, as the registers' values are. What is left out before the words is nothing.
+    fresh();
+    for (u32 y = 33; y < 45; y++) g_want[y][160] = 1;
+    struct logspan without = { 0, 0 };
+    say("before\n"); blank(); for (u32 y = 33; y < 45; y++) g_want[y][160] = 1;
+    const u64 whole_from = g_written;
+    for (u32 i = 0; i < 40; i++) {
+        char l[8]; snprintf(l, sizeof(l), "%u\n", i);
+        if (i == 3) without.from = g_written;
+        if (i == 8) without.to = g_written;
+        for (char *p = l; *p; p++) logring_put(g_ring, g_written++, *p);
+        const u32 at = i < 3 ? i : i - 5u;
+        if ((i < 3 || i >= 8) && at < 24) memcpy(g_want[33 + at % 12] + at / 12 * 82, l, strlen(l) - 1);
+    }
+    last(whole_from, without);
+    picture_is(g_want, "a part left out");
+    fresh(); for (u32 y = 33; y < 45; y++) g_want[y][160] = 1;
+    say("0123456789"); blank(); for (u32 y = 33; y < 45; y++) g_want[y][160] = 1;
+    memcpy(g_want[33], "56789", 5);
+    last(5, (struct logspan){ 1, 4 });
+    picture_is(g_want, "left out before the words");
+    memcpy(g_want[33], "789  ", 5);
+    last(5, (struct logspan){ 2, 7 });
+    picture_is(g_want, "the words begin in what is left out"); part("a part that is left out");
 
     fresh();
     for (u32 y = 33; y < 45; y++) g_want[y][160] = 1;
     logring_put(g_ring, 0, 'a'); logring_put(g_ring, 3, 'b'); g_written = 5;
     memcpy(g_want[33], "a<2 bytes are missing>b<1 bytes are missing>", 44);
-    logscreen_last(PIC, g_ring, 0, g_written);
+    last(0, ALL_OF_IT);
     picture_is(g_want, "holes in the last words"); part("nobody is waited for");
 
     fresh();
     for (u32 y = 33; y < 45; y++) g_want[y][160] = 1;
-    for (u32 i = 0; i < 170; i++) { logring_put(g_ring, g_written++, 'w'); g_want[33 + i / 160][i % 160] = 'w'; }
-    logscreen_last(PIC, g_ring, 0, g_written);
-    picture_is(g_want, "a long last line"); part("a long last line");
+    for (u32 i = 0; i < 90; i++) { logring_put(g_ring, g_written++, 'w'); g_want[33 + i / 82][i % 82] = 'w'; }
+    for (u32 i = 0; i < 11; i++) logring_put(g_ring, g_written++, '\n');
+    for (u32 i = 0; i < 80; i++) { logring_put(g_ring, g_written++, 'v'); g_want[33 + i / 78][82 + i % 78] = 'v'; }
+    last(0, ALL_OF_IT);
+    picture_is(g_want, "long last lines"); part("long last lines, in either column");
 }
 
 int main(void) {

@@ -30,13 +30,7 @@
 #include "../mm/phys.h"
 #include "../mm/slub.h"
 
-// Claim table. At v1.0 P4-Ib a static array bounds the number of
-// alive KObj_MMIO at KOBJ_MMIO_MAX. Real drivers (P4-Ic+) need a
-// handful per driver process. The kernel's own reservations are here too:
-// about 30 on a BCM2711 whose display it holds. Phase 5+ refactors to a growable RB-tree keyed by PA when
-// the system has hundreds of MMIO regions live.
-#define KOBJ_MMIO_MAX 64
-
+// Claim table: every live KObj_MMIO, and the kernel's own reservations.
 struct mmio_claim {
     struct KObj_MMIO *owner;   // NULL = slot free; non-NULL = claimed
     u64               pa;       // first byte of the claimed range

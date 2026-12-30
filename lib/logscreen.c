@@ -189,30 +189,34 @@ bool logscreen_turn(struct logscreen *s, const u32 ring[LOGRING_PLACES], u64 wri
     return is == LOGRING_WAIT;
 }
 
-struct last { struct logpicture to; u32 row, col; };
+struct last { struct logpicture to; u32 row, col; bool begun; };
 
 static void last_cell(struct last *l, u8 what) {
-    if (what == LOGTEXT_LINE || (what >= 0x20u && l->col >= LOGSCREEN_COLS)) {
+    const bool right = l->row >= LOGSCREEN_LAST;
+    if (what == LOGTEXT_LINE && !l->begun) return;             // an empty line to begin with says nothing
+    if (what == LOGTEXT_LINE || (what >= 0x20u && l->col >= (right ? LOGSCREEN_COLS - LOGSCREEN_LEFT : LOGSCREEN_LEFT))) {
         l->row++;
         l->col = 0;
     }
     if (what == LOGTEXT_RETURN) l->col = 0;
     if (what == LOGTEXT_TAB) l->col = (l->col / TAB + 1u) * TAB;
     if (what == LOGTEXT_BACK) l->col -= l->col != 0;
-    if (what < 0x20u || l->row >= LOGSCREEN_LAST) return;
-    draw(l->to, 1u + LOGSCREEN_LOG + l->row, l->col++, what, OF_LAST);
+    if (what < 0x20u || l->row >= 2u * LOGSCREEN_LAST) return;
+    l->begun = true;
+    draw(l->to, 1u + LOGSCREEN_LOG + l->row % LOGSCREEN_LAST, (l->row < LOGSCREEN_LAST ? 0 : LOGSCREEN_LEFT) + l->col++, what, OF_LAST);
 }
 
-void logscreen_last(struct logpicture to, const u32 ring[LOGRING_PLACES], u64 from, u64 written) {
+void logscreen_last(struct logpicture to, const u32 ring[LOGRING_PLACES], struct logspan words, struct logspan without) {
     struct last l = { .to = to };
-    struct logring_reader at = { .next = from };
+    struct logring_reader at = { .next = words.from };
     struct logtext text = { 0 };
     for (u32 y = 0; y < LOGSCREEN_LAST; y++)
         for (u32 x = 0; x < LOGSCREEN_COLS; x++) draw(to, 1u + LOGSCREEN_LOG + y, x, ' ', OF_LAST);
-    for (u64 gone = 0; l.row < LOGSCREEN_LAST; ) {
+    for (u64 gone = 0; l.row < 2u * LOGSCREEN_LAST; ) {
         char c = 0;
         u64 lost;
-        const enum logring_step is = logring_next(&at, ring, written, 0, true, &c, &lost);
+        if (at.next >= without.from && at.next < without.to) at.next = without.to;
+        const enum logring_step is = logring_next(&at, ring, words.to, 0, true, &c, &lost);
         if (is == LOGRING_LOST) {
             gone += lost;
             text = (struct logtext){ 0 };
