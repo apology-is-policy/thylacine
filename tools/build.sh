@@ -16,6 +16,9 @@
 # Per-target (run `tools/build.sh <target>`):
 #   all          full bootable image. ALIAS for `kernel` (same chain). USE THIS.
 #   kernel       kernel ELF (CMake) + the entire userspace/ramfs/disk chain.
+#   kernel-image the kernel ELF alone, with all of its checks, in the folder that
+#                --build-dir names and that is not there yet. build/ keeps its
+#                image and its record.
 #   userspace    native libt C binaries (usr/*, incl. joey) + the Rust workspace
 #                (usr/Cargo.toml: corvus, libthyla-rs, ut, ...). NOT the kernel.
 #   sysroot      the pouch POSIX libc: copies pristine third_party/musl, applies
@@ -284,8 +287,23 @@ if [[ "$show_config" == 1 ]]; then
     if [[ ${#extra_cmake_args[@]} -gt 0 ]]; then printf 'cmake extra:'; printf ' %s' "${extra_cmake_args[@]}"; echo; fi
     exit 0
 fi
-mkdir -p "$BUILD_DIR"
-bc_emit_config "$BUILD_DIR/.config.part"
+record="$BUILD_DIR/.config"
+if [[ "$target" == kernel-image ]]; then
+    # In build/kernel it would be a kernel that the image and the record beside it do not have.
+    [[ -n "$build_dir_override" ]] || { echo "kernel-image wants a folder of its own: --build-dir=DIR" >&2; exit 1; }
+    # A new one: what another build left there, its settings above all, would be in this kernel.
+    [[ ! -e "$build_dir_override" && ! -L "$build_dir_override" ]] || { echo "kernel-image wants a new folder, and $build_dir_override is there" >&2; exit 1; }
+    mkdir -p "$(dirname "$build_dir_override")"
+    mkdir "$build_dir_override"         # and of two that ask for it, one
+    build_dir_override="$(cd "$build_dir_override" && pwd -P)"
+    # And neither build/ nor what the other targets keep a kernel in.
+    if [[ "$build_dir_override" == "$(cd "$REPO_ROOT" && pwd -P)"/build || "$build_dir_override" == "$(cd "$REPO_ROOT" && pwd -P)"/build/kernel* ]]; then
+        rmdir "$build_dir_override"; echo "kernel-image: $build_dir_override is another target's" >&2; exit 1
+    fi
+    record="$build_dir_override/.config"
+fi
+mkdir -p "$BUILD_DIR" "$(dirname "$record")"
+bc_emit_config "$record.part"
 
 # Translate user-friendly --sanitize values to the CMake variable.
 sanitize_cmake=""
@@ -503,7 +521,7 @@ kernel_room() {
         "$end" "$(( 16#${at[3]} ))" "$(( (16#${at[3]} - 16#${at[4]} - end) / 1024 ))"
 }
 
-build_kernel() {
+build_kernel_image() {
     echo "==> Building kernel (build_type=$build_type, sanitize='${sanitize_cmake}', tests=$kernel_tests, dir=$KERNEL_BUILD)"
     cmake -S "$REPO_ROOT" -B "$KERNEL_BUILD" \
         -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN_FILE" \
@@ -602,6 +620,10 @@ build_kernel() {
     echo "==> Kernel built: $KERNEL_BUILD/thylacine.elf"
     ledger "kernel ELF: BUILT ($build_type, sanitize='${sanitize_cmake:-none}', tests=$kernel_tests)"
     ls -la "$KERNEL_BUILD/thylacine.elf"
+}
+
+build_kernel() {
+    build_kernel_image
 
     # P4-E: build the ramfs cpio alongside the kernel so QEMU's
     # -initrd has something to load. The cpio is independent of
@@ -10302,6 +10324,7 @@ fi
 
 case "$target" in
     kernel)      build_kernel      ;;
+    kernel-image) build_kernel_image ;;
     ramfs)       build_ramfs       ;;
     sysroot)     build_sysroot     ;;
     pouch-progs) build_pouch_progs ;;
@@ -10346,12 +10369,12 @@ case "$target" in
     clean)       clean             ;;
     *)
         echo "Unknown target: $target" >&2
-        echo "Valid: kernel, ramfs, sysroot, pouch-progs, rust-progs, sdl2, tyrquake, vkquake, dosbox-x, gnumake, libcxx, icu, lib-tests, codecs, libxml2, fonts, sqlite, openssl, curl, jsc, webkit, stratumd, userspace, disk, pool, go-probes, all, clean" >&2
+        echo "Valid: kernel, kernel-image, ramfs, sysroot, pouch-progs, rust-progs, sdl2, tyrquake, vkquake, dosbox-x, gnumake, libcxx, icu, lib-tests, codecs, libxml2, fonts, sqlite, openssl, curl, jsc, webkit, stratumd, userspace, disk, pool, go-probes, all, clean" >&2
         exit 1
         ;;
 esac
 # `clean` took the .part with build/.
-if [[ -f "$BUILD_DIR/.config.part" ]]; then mv -f "$BUILD_DIR/.config.part" "$BUILD_DIR/.config"; fi
+if [[ -f "$record.part" ]]; then mv -f "$record.part" "$record"; fi
 
 # --- build summary ------------------------------------------------------------
 # Print EXACTLY what this invocation (re)built / reused / preserved, so a session

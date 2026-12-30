@@ -20,7 +20,7 @@ abis: [abi-boot-banner]
 design:
   - "docs/TOOLING.md section 10"
 created: 2026-08-02
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -312,6 +312,11 @@ offer records; the Devs whose files can be offered register after it. [[sub-kern
 
 **`account_init` (MM-1)** runs just before `proc_init`, for the slab cache of child accounts. The root and the system cache are static and work before it. [[sub-kernel-accounts]]. `retain_init` (MM-2) follows it, for the three slab caches of the retention claims ([[sub-kernel-retention]]), and `voucher_init`, for the vouchers' two ([[sub-kernel-voucher]]).
 
+**A monitor** (2026-12-30, [[sub-kernel-fwscreen]]). `fwscreen_init` is the last thing before `phys_init`: the firmware is asked while one CPU runs with interrupts off, before there is a user of
+the mailbox and before a page is given to anybody. `fwscreen_turn` stands before each step that a new board may hang in, so that what was printed before it is on the screen. Its thread starts
+behind the suite, as the clock's look does and for the same reason: the tests of the timed sleepers count every one there is, and on a board with a picture they were red with it. Until then the runner paints behind each test's name.
+From then on `boot_main` does not paint. Without the word in the boot settings all of it is nothing.
+
 ## Data structures
 
 Almost none of its own: a one-shot completion flag, a painted boot stack for
@@ -489,6 +494,9 @@ why, on a board whose devices do not reach everything ([[sub-kernel-devmem]]).
 **Fault variant append (2026-12-28).** `seeds_left` has the wipe of the seeds
 find no tree that was read, so it says that nothing was wiped. The boot must stop there, again with
 `  tests:` absent: it is the one check that the answer of `dtb_wipe_seeds` is acted on.
+
+**A variant for a monitor (2026-12-30).** `screen_of_qemu` has the firmware of QEMU's Raspberry Pi 4 answer as a board's does, for `tools/board-boots.py --screen` ([[sub-kernel-fwscreen]]); `screen_gone`, a fault, is in
+`tools/test-fault.sh`.
 
 **Two variants that are no faults (2026-12-28).** `machine_off` and `machine_reboot` write the word to
 `power_write` as the kernel itself ([[sub-kernel-power]]). Such a kernel prints no extinction, so

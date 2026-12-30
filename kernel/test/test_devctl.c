@@ -611,8 +611,10 @@ static bool ksw_has(const struct ksw_shape *o, int pid) {
 // every Proc, its row shown or not. A table that stopped at the first row
 // that did not fit said nothing and lost its peak.
 void test_devctl_kstack_ends_whole(void) {
-    static char buf[2048];
-    static char whole[2048];
+    enum { ROOM = 2048 };
+    char *const buf = test_scratch(ROOM);
+    char *const whole = test_scratch(ROOM);
+    if (!buf || !whole) return;
 
     // The deepest stack there can be, on a Proc of the test's own, and a
     // shallow one linked after it: kproc's children are walked newest first,
@@ -637,7 +639,7 @@ void test_devctl_kstack_ends_whole(void) {
     int ahead_pid = ahead->pid;
 
     struct ksw_shape ref, sh;
-    size_t full = devctl_format_kstack_for_test(NULL, whole, sizeof whole);
+    size_t full = devctl_format_kstack_for_test(NULL, whole, ROOM);
     ksw_shape_of(whole, full, &ref);
     bool ref_ok = full > 0 && !ref.bad && !ref.cut && !ref.trunc && ref.rows >= 2 &&
                   ksw_has(&ref, deep_pid) &&
@@ -652,7 +654,7 @@ void test_devctl_kstack_ends_whole(void) {
     // whole table fits again.
     int bad = 0, not_prefix = 0, silent = 0, lying = 0, low_peak = 0;
     int sized = 0, cut_before_deep = 0, uncut = 0;
-    for (size_t cap = 1; ref_ok && cap <= sizeof buf && cap <= full + 256; cap++) {
+    for (size_t cap = 1; ref_ok && cap <= ROOM && cap <= full + 256; cap++) {
         size_t got = devctl_format_kstack_for_test(NULL, buf, cap);
         if (got == 0) continue;                  // no room for the header and the table's end
         sized++;
@@ -695,14 +697,16 @@ void test_devctl_kstack_ends_whole(void) {
 // the cut line and the budget line both fitting the smallest.
 #define KSF_MAX 1100
 void test_devctl_kstack_says_truncated(void) {
-    static char buf[2048];
+    enum { ROOM = 2048 };
+    char *const buf = test_scratch(ROOM);
+    if (!buf) return;
     struct Proc **farm = test_scratch(KSF_MAX * sizeof *farm);
     if (!farm) return;
     struct ksw_shape sh;
     u32 visit = devctl_kstack_visit_words_for_test();
     u32 whole_budget = devctl_kstack_budget_words_for_test();
 
-    size_t got = devctl_format_kstack_budget_for_test(buf, sizeof buf, 0);
+    size_t got = devctl_format_kstack_budget_for_test(buf, ROOM, 0);
     ksw_shape_of(buf, got, &sh);
     bool zero_says = got > 0 && !sh.bad && sh.trunc && sh.rows == 0;
 
@@ -711,7 +715,7 @@ void test_devctl_kstack_says_truncated(void) {
     // that budget stays enough for the system; the farm is what it cannot pay.
     u32 enough = 0;
     for (u32 b = 2u * visit; b != 0 && b <= whole_budget && enough == 0; b *= 2u) {
-        got = devctl_format_kstack_budget_for_test(buf, sizeof buf, b);
+        got = devctl_format_kstack_budget_for_test(buf, ROOM, b);
         ksw_shape_of(buf, got, &sh);
         if (got > 0 && !sh.bad && !sh.trunc) enough = b;
     }
@@ -730,7 +734,7 @@ void test_devctl_kstack_says_truncated(void) {
     }
 
     int sized = 0, bad = 0, unsaid = 0, both = 0;
-    for (size_t cap = 1; have == want && want > 0 && cap <= sizeof buf; cap += (cap < 400 ? 1 : 97)) {
+    for (size_t cap = 1; have == want && want > 0 && cap <= ROOM; cap += (cap < 400 ? 1 : 97)) {
         got = devctl_format_kstack_budget_for_test(buf, cap, enough);
         if (got == 0) continue;                  // no room for the header and the table's end
         sized++;
@@ -746,7 +750,7 @@ void test_devctl_kstack_says_truncated(void) {
         proc_free(farm[i]);
     }
 
-    got = enough ? devctl_format_kstack_budget_for_test(buf, sizeof buf, enough) : 0;
+    got = enough ? devctl_format_kstack_budget_for_test(buf, ROOM, enough) : 0;
     ksw_shape_of(buf, got, &sh);
     bool control_ok = got > 0 && !sh.bad && !sh.trunc;
 
@@ -1100,7 +1104,9 @@ static long status_number(const char *buf, long got, const char *label) {
     return n;
 }
 void test_devctl_status_of_the_dead_has_its_peak(void) {
-    static char buf[2048];
+    enum { ROOM = 2048 };
+    char *const buf = test_scratch(ROOM);
+    if (!buf) return;
     g_dead_peak = 0;
     int pid = rfork(RFPROC, dead_peak_child, NULL), status = -1;
     TEST_ASSERT(pid > 0, "rfork failed");
@@ -1108,7 +1114,7 @@ void test_devctl_status_of_the_dead_has_its_peak(void) {
     struct test_limit from = test_limit(TEST_YIELD_BUDGET_NS);
     do {
         sched();
-        got  = read_status_of(pid, buf, sizeof buf);
+        got  = read_status_of(pid, buf, ROOM);
         left = status_number(buf, got, "exit:");
     } while (left < 0 && test_limit_left(&from));
     const long pages = status_number(buf, got, "pages:"), peak = status_number(buf, got, "peak:");
@@ -1325,8 +1331,10 @@ static void prw_shape_of(const char *buf, size_t got, struct prw_shape *o) {
 // plausible smaller figure, and a table short without a sign reads as "no
 // other Proc".
 void test_devctl_procs_rows_whole(void) {
-    static char buf[2048];
-    static char whole[2048];
+    enum { ROOM = 2048 };
+    char *const buf = test_scratch(ROOM);
+    char *const whole = test_scratch(ROOM);
+    if (!buf || !whole) return;
     const struct Proc *self = current_thread()->proc;
 
     // Two rows of the test's own beside kproc's: with three rows some buffer
@@ -1340,7 +1348,7 @@ void test_devctl_procs_rows_whole(void) {
     }
 
     struct prw_shape ref, sh;
-    size_t full = devctl_format_procs_for_test(self, whole, sizeof whole);
+    size_t full = devctl_format_procs_for_test(self, whole, ROOM);
     prw_shape_of(whole, full, &ref);
     bool ref_ok = full > 0 && !ref.torn && !ref.short_row && !ref.cut && ref.rows >= 3;
 
@@ -1360,7 +1368,7 @@ void test_devctl_procs_rows_whole(void) {
         if (sh.cut && sh.rows == ref.rows) lying++;
         if (sh.cut && sh.rows > 0) cuts_with_rows++;
     }
-    size_t again = devctl_format_procs_for_test(self, buf, sizeof buf);
+    size_t again = devctl_format_procs_for_test(self, buf, ROOM);
     prw_shape_of(buf, again, &sh);
 
     for (int i = 0; i < 2; i++) {
