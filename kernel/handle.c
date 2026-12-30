@@ -1061,7 +1061,7 @@ void handle_table_free(struct HandleTable *t) {
     // Close any in-use handles before releasing the table. Calls the
     // per-kind release path so underlying refcounts (KOBJ_BURROW at P2-Fd)
     // are decremented correctly even on orphan-table cleanup. The blocks go
-    // last: a close still walks them (handle_fd_drop, the lock owners).
+    // last: the walk over the slots below reads them to its end.
     //
     // #844: NO table lock here -- this is the teardown path. It is reached at
     // proc_free (all threads reaped), at orphan-table cleanup, AND (since

@@ -168,9 +168,9 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
   them, and the job of a last close that left a run or a flush standing drops what that
   flush installed: that write is unordered with the file's later writers. The job goes by
   what stood at the close (`j->staged`), since a flush can retire before the closer looks,
-  as the first of a lock's two jobs always does. It also gives back the buffer, and
-  reports a failure itself, its own or the latch that flush left, since nobody reads the
-  latch from there. It sleeps out
+  as the first of a lock's two jobs always does. It also gives back the buffer. A run lost
+  from there on is reported where it is lost, since nobody reads the latch any more. It
+  sleeps out
   a peer's flush as every waiter does (`wb_flight_wait_locked`). A dying last close of an attach root queues the
   job with no holder, since no clunk follows it. Legs:
   `p9_closer.dying_last_close_with_holder`, `.job_loses_a_run_loudly`,
@@ -211,33 +211,47 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
   not;
   a server's refusal is an answer, its Rlerror(EAGAIN) and Rlerror(EINTR) included. A job that
   cannot be allocated for an owed unlock is reported with the unlock line.
-- **A lock and the file's run** (2026-12-30, rounds 62C and 62D). Every set-lock, and a close
+- **A lock and the file's run** (2026-12-30, rounds 62C to 62E). Every set-lock, and a close
   that gives a lock up, first lands the file's held run through the leg every other
   operation runs (`wb_holders_land`): an unlock gives its range up, and a conversion to a
   read lock admits readers. The registry names the holder whichever descriptor has it: the
-  Proc's own, a child's, a waiting offer's, one whose last close is in the air on a sibling,
+  Proc's own, a child's, one whose last close is in the air on a sibling,
   or a closer that took the run from a dying thread, which is waited for
   (`p9_closer.an_unlock_lands_a_run_no_table_names`, `.an_unlock_waits_for_a_closed_run`,
   `dev9p.wb_flush_wait_owes_the_run_it_met`). Until then the lock layer walked the Proc's
-  table, and an unlock could pass the first three of these besides. A test lands nothing.
+  table, and an unlock could pass the last three of these. A test lands nothing.
+- A close (`WB_LAND_CLOSE`) does not wait at a run that stands in the session's queue: the leg
+  lands the others and answers `-T_E_AGAIN`, and `dev9p_fd_close` queues its unlock behind that
+  run and waits for the closer with `p9_attached_closes_wait`, which gives up where no closer
+  can be had (`p9_closer.a_close_leaves_its_unlock_behind_the_run`). An exit is made of these
+  closes and gives its memory back only behind them. With no memory for that job either it
+  naps and looks again.
 - A flush a caught note cancelled answers `-T_E_INTR` and
   sends nothing: the run stays staged, and under `SA_RESTART` the call runs again
   (`dev9p.lock_cancelled_flush_says_eintr`, with a server's own EINTR and a mark
   with nothing staged as its controls; an fsync after each leg resends the
   cancelled run with nothing latched). A flush that fails otherwise still sends
   the request, and the error latches on the holder for its next write or fsync. Where the server
-  has no room and the wait for some gave up, `keep` decides: a take is refused with
+  has no room and the wait for some gave up, `enum wb_land` decides: a take is refused with
   `-T_E_NOLCK` and the run stays held; an unlock and the close that gives a lock up lose it
-  that way too (`p9_closer.lock_passes_no_held_run`, `.a_last_close_is_the_last_try`); a
-  last close with no lock keeps it for a closer
-  (`.a_last_close_without_a_lock_hands_its_run_on`).
+  that way too (`p9_closer.lock_passes_no_held_run`, `.a_last_close_is_the_last_try`),
+  another Proc's as well. Who gives no lock up loses nobody a run: an unlock whose open or
+  owner has no `lock_granted` is sent past it, and a last close with none keeps it for a
+  closer (`.a_last_close_without_a_lock_hands_its_run_on`).
+- A run lost past its open's last close (`wb_closed`) has no latch reader left: `wb_run_lost_locked`
+  leaves the loss in `wb_untold`, and `wb_unlock` prints it once the lock is gone, whoever lost
+  it (`p9_closer.a_loss_past_the_last_close_is_told`).
 - A thread that a death has reached sends nothing. Where it leaves a closer the release of a
   lock, by `dev9p_unlock_queue` or by the clunk of a fid that may hold one (`dev9p_close`),
   `wb_holders_queue` first queues a flush of each run of the file as a job alone
   (`P9_NOFID`, see [[sub-kernel-ninep-attach]]); the closer serves a session's entries in
   order (`p9_closer.a_dying_close_leaves_the_files_runs_first`,
-  `.dying_lock_release_flushes_shared_run`). An open at its last reference on another thread at
-  that moment hands its own run on, in either order.
+  `.dying_lock_release_flushes_shared_run`). An open at its last reference on another thread
+  hands its own run on: the release yields until that job stands in the queue
+  (`p9_close_job.queued`, stored under the closer lock), which waits on no server, and never on
+  this thread, for an open with a run shares its file's name with no other holder
+  (`.a_dying_close_waits_for_a_run_on_its_way`). A run with no memory to queue it is lost and
+  latched (`.a_dying_close_loses_what_it_cannot_queue`).
 - `dev9p_lock_owner(c)` mints a second owner on `c`'s file: a zero-name
   Twalk clone of `c`'s fid into a fresh fid (Stratum admits the clone of an
   open fid). A clone that fails answers ESTALE or EINTR as they are and otherwise

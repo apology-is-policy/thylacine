@@ -1144,18 +1144,38 @@ is not sent keeps everybody out, and nobody asks a closed descriptor again. Past
 run that stays held the lock's next holder, on another session, would find older
 bytes land over its own. So for these two the try behind the wait is the last one:
 the run lands, or it is lost as any refused run is, with the error on the open that
-held it, and a close answers its own. A take can be refused, so it answers `ENOLCK`
-and the run stays held. A last close with no lock to give up keeps the run as well,
-and leaves it to the session's closer, behind the close that makes the room.
+held it, and a close answers its own. In that state one program's unlock can so cost
+another program its run, and a read lock, which a program that may only read the file
+can take, is enough for it. An unlock whose owner took no lock gives nothing up, and
+needs no right on the file at all: it is sent, and the run stays held. A take can be
+refused, so it answers `ENOLCK` and the run stays held. A last close with no lock to
+give up keeps the run as well, and leaves it to the session's closer, behind the
+close that makes the room.
+
+A run that is lost past the last close of its open has no write, `fsync` or close
+left to tell it. Whoever loses it says so on the console, and the file's next `fsync`
+through another open answers it.
 
 **A lock and the file's run.** An unlock, a take and a close that gives a lock up
 run the leg like any other operation: they land the file's run whichever open has
 it, and wait for one that a closer has. Until 2026-12-30 they landed the runs of the
 opens in the Proc's own descriptor table. An unlock could go out ahead of bytes that
 the Proc had written under the lock, when the writer's descriptor had passed to a
-child or into an offer, when its last close was still under way on another thread, or
-when the thread that closed it had died. A dying thread runs no leg: it has the
-closer land the file's runs ahead of its own release.
+child, when its last close was still under way on another thread, or when the thread
+that closed it had died.
+
+A run that a closer has is waited for by an unlock and a take, as by every other
+operation. A close leaves its unlock to the closer, behind that run, and waits until
+the closer is done with both. The queue can stand behind closers that all wait on
+silent servers, with no memory for another; the close gives its wait up then, as the
+wait for room does. An exit is made of such closes, and what it holds may be the
+memory that the closer needs. The lock is given up when the run has landed.
+
+A dying thread runs no leg: it has the closer land the file's runs ahead of its own
+release. A run whose open is at its last reference on another thread is on its way to
+the closer's queue, and the release waits for it to stand there, which takes no
+server. A run there is no memory to queue is lost, as by a refusal: the release must
+not pass it, and cannot be refused.
 
 **A stat by name asks again.** The walk-fused getattr (POUNCE) learns which
 file it reached only from the walk. When the leaf is a held file, the leg

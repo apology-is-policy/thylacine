@@ -278,7 +278,7 @@ struct p9_attached *p9_attached_create(
     if (!block) { if (out_err) *out_err = -T_E_NOMEM; return NULL; }
     struct p9_attached *a = &block->a;
     a->late = &block->late;
-    a->late->job   = (struct p9_close_job){ late_shares_run, late_shares_release };
+    a->late->job   = (struct p9_close_job){ .run = late_shares_run, .release = late_shares_release };
     a->late->entry = (struct p9_closer_entry){ .fid = P9_NOFID, .job = &a->late->job, .own = true };
 
     // The p9_client struct is ~50 KiB (it inlines the DEFAULT-tier
@@ -1021,6 +1021,7 @@ int p9_attached_defer_close(struct p9_attached *a, u32 fid,
     p9_attached_ref(a);          // the entry's; the caller's own keeps it above 0
     spin_lock(&g_closer_lock);
     closer_enqueue_locked(a, e);
+    if (job) __atomic_store_n(&job->queued, true, __ATOMIC_RELEASE);
     bool spawn = closer_wanted_locked();
     spin_unlock(&g_closer_lock);
     if (spawn) (void)closer_spawn();
@@ -1291,8 +1292,8 @@ static void closer_serve(struct p9_closer *self, struct p9_attached *a) {
         // A job alone (fid P9_NOFID) has no Tclunk to send. Its failure stays
         // with the open file it wrote for: the run is dropped and the error
         // latches for that open's next write, fsync or close. Past that open's
-        // last close nobody reads the latch, so that close reports it, or its job
-        // if a flush still stood then (p9_close_job_lost). A flush a death
+        // last close nobody reads the latch, so that close reports it, or whoever
+        // loses the run after it (p9_close_job_lost). A flush a death
         // cancelled keeps its run for the close that follows.
         bool clunk = e->fid != P9_NOFID;
         // A closer is kproc's, which never dies and never stops, so its Tclunk waits

@@ -3415,9 +3415,9 @@ writes, as with NFS and Linux's v9fs, so:
   including `wstat`, which binds the same way.
 - **Setting a lock** lands the file's write-behind run first, for either owner and
   whichever open of the session holds it. The bytes a Proc wrote under its lock need
-  not be with a descriptor of its own any more: a child or a waiting offer may have
-  the writer's descriptor, or its last close may be under way on another thread, or
-  have left the run to the session's closer. Linux's NFS client syncs the file's whole
+  not be with a descriptor of its own any more: a child may have the writer's
+  descriptor, or its last close may be under way on another thread, or have left the
+  run to the session's closer. Linux's NFS client syncs the file's whole
   mapping the same way, whoever wrote it. This applies to an unlock, to a take and to
   the close that drops a lock, and the request is sent after the flush returns. A
   conversion is why a take needs it: a write lock turned into a read lock admits
@@ -3427,9 +3427,15 @@ writes, as with NFS and Linux's v9fs, so:
   its next write, `fsync` or close. Where the server has no room for the run and the
   wait for some gave up (LARDER-DESIGN 12.6), a take answers `ENOLCK` and the run stays
   held; an unlock, and a close that gives a lock up, cannot be refused, so the run is
-  lost then, as by any failure. A thread a death has reached can send neither: it
-  leaves the session's closer the flush of the file's runs and its release behind them,
-  and the closer serves a session in order (FID-LIFECYCLE section 9).
+  lost then, as by any failure, whichever Proc wrote it. An unlock whose owner took no
+  lock gives nothing up: it is sent, and the run stays held. A close that finds a run
+  with the session's closer leaves its unlock there, behind the run, and waits until
+  both are done. It gives that wait up where the closer's queue cannot move for want of
+  memory: the lock then goes when the run has landed, and an exit goes on to give its
+  own memory back. A thread a death has reached can send neither: it leaves the
+  session's closer the flush of the file's runs and its release behind them, and the
+  closer serves a session in order (FID-LIFECYCLE section 9). A run there is no memory
+  to queue is lost, and told as any other.
 
 **Pouch.**
 - `fcntl` `F_SETLK`, `F_SETLKW` and `F_GETLK` use the Proc owner.

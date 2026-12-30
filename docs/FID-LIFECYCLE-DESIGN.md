@@ -579,7 +579,8 @@ session (operator vote 2026-09-29).
 - A queued entry is a fid, or a close job (2026-10-07,
   `dec-2026-10-07-exit-close` part C): the rest of a dev9p last reference that
   finds a write-behind run still staged, because a die-pending thread's close
-  could not flush it (ARCH 7.9.1). `Dev.close` itself never flushes, since it can
+  could not flush it (ARCH 7.9.1), or because the server had no room for it and a
+  close with no lock to give up kept it (LARDER-DESIGN 12.6). `Dev.close` itself never flushes, since it can
   fall on any thread. The closer writes the staged run with Twrites,
   waiting as long as the server takes, drops the file's cached attributes and
   pages, sends the Tclunk, and frees the run and its budget charge. A session
@@ -590,8 +591,12 @@ session (operator vote 2026-09-29).
   whichever open has it, then the lock fid's Tclunk, which its death
   refuses too. The closer runs the job and sends no Tclunk for it; a failed
   flush drops the run and latches on the open file. Only a death keeps a run.
-  Past the file's last close nobody reads that latch, so such a job reports its
-  own failure (`p9_close_job_lost`) and drops the file's cached pages.
+  Past the open's last close nobody reads that latch, so whoever loses the run
+  then, this job or another open's operation, reports it (`p9_close_job_lost`);
+  the job drops the file's cached pages.
+- A live close that gives a lock up, and finds a run of the file queued here,
+  queues its unlock behind it and waits until the closer is done with both
+  (`p9_attached_closes_wait`, which gives up as described below).
 - A die-pending thread's last close of a descriptor whose Spoor another
   reference still holds (a map, a Loom op) queues the same kind of job with
   `release_locks` set: the closer flushes, then sends the whole-file unlock
