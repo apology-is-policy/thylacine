@@ -175,14 +175,17 @@ set err [mode_frac "panel survives the reweave" $GRAY 0.02 1]
 if {$err ne ""} { lc_fail "the panel vanished across the mode change: $err" }
 lc_pass "mode: OSD applied 1600x900 (scanout header + panel redrawn)"
 
-# Close; the #55 winsize cascade: aurora re-reported its grid
-# (1600/10 = 160 cols, 900/22 = 40 rows) through consctl -> /dev/winsize.
+# Close; the #55 winsize cascade: aurora re-reported its grid through consctl
+# -> /dev/winsize. The display gives its size as that of 1280x800 at 100 dpi, so
+# a mode of 1600x900 on it has a scale of 125% (HALCYON-SCALE.md section 3), and
+# the console's text follows the scale (section 6): cells of 13 by 29, so
+# 1600/13 = 123 cols and 900/29 = 31 rows.
 # The write-through proof (config carries `mode 1600 900`) is boot 2's
 # pre-login geometry -- transitive, and one fewer typed command on the
 # #60-sensitive serial path.
 mode_key "esc"
-lc_run_expect "cat /dev/winsize" "winsize 160 40"
-lc_pass "mode: the winsize cascade landed (160x40 cells)"
+lc_run_expect "cat /dev/winsize" "winsize 123 31"
+lc_pass "mode: the winsize cascade landed (123x31 cells at 125%)"
 
 # The OSC channel cannot smuggle `mode` (the authority-laundering close):
 # a session file carrying a mode line pushes via aurora-push's operand
