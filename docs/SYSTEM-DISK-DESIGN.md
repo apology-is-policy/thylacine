@@ -20,7 +20,7 @@ person's. That pool then has nothing in it that a build made, except the directo
 
 | Path | Where | Why |
 |---|---|---|
-| `/thylacine-version` | both | the system's says which build the disk is of (section 4), the pool's which one made the pool |
+| `/thylacine-version` | both | the system's says which build the disk is of (section 4), the pool's which one made the pool, and that it is a pool |
 | `/goroot` | system | Go's tree and the tools beside it |
 | `/lib`, but `/lib/aurora` and `/lib/pouch-links` | system | defaults: Halcyon, DOSBox, beacon, ndb |
 | `/lib/aurora/config` | pool | aurora writes it at every change of the F10 menu, so it is state. A person's pool has none before that |
@@ -75,6 +75,22 @@ system disk, belong together, and the app keeps them in one directory. A mismatc
 line and ends the start:
 
     joey: the system's disk: it is of another build than this kernel's files FAILED
+
+**The pool's text has one line more, "This is the pool of that build."** Each disk has a key of its own, so the two in each other's place do not
+open. With the keys changed over as well they do, and until 2026-12-30 the pool had the very text of the disk that made it: it passed for the system's, and the
+system's disk was then opened as a pool, to be written to. Now joey says this, and ends the start before the pool's server runs:
+
+    joey: the system's disk: it is the pool, so the two disks may have each other's place FAILED
+
+The line is joey's (`pool_says`). It writes it into a person's pool, and `tools/build.sh` reads it there for a developer's. A pool that was made before has no
+such line, but its text is an older build's. Only a developer can have two alike still: a pair of disks from before that day, kept by
+`THYLACINE_MKFS_PRESERVE=1`, or by a target that builds programs and the ramfs and no disk, until the next bake of both.
+
+**The two keys have to differ.** The line says that a pool is no system disk. It cannot say that what is in the pool's place is no copy of the
+system's disk, with that disk's key beside it, for the pool's server has written before anybody can read there. So joey compares the two keys before it starts
+either server, and leaves nothing of them in its memory:
+
+    joey: the system's disk: the pool has the same key, so it may be the same disk FAILED
 
 The system's server is started first, and the pool's when the two texts have been compared: a server writes to its pool as soon as it
 has it, and beside a wrong system disk the pool may be somebody else's.
@@ -177,7 +193,7 @@ The archive of a version has no `bin/system.key`. The app copies the archive (a 
 ends, and writes the key's member and that one again behind it. The kernel reads one archive, as before. A version that has a `bin/system.key` is one for
 the harness, and pack-guest.py refuses it.
 
-The pool is empty, and joey makes what a pool has to have: `/thylacine-version`, from the system's disk; `/tmp`; and `/var/lib/corvus` with the word
+The pool is empty, and joey makes what a pool has to have: `/thylacine-version`, from the system's disk, with the pool's line (section 4); `/tmp`; and `/var/lib/corvus` with the word
 that nobody owns this system yet, which is what lets the first start ask for its owner. The order matters, since that word gives a system away.
 joey does it only in a pool whose top directory has nothing in it. It makes `/being-made` first and takes it away last, and a pool that still has that
 name is filled again. Stratum's commits are of everything up to one moment, so a cut leaves a pool that is empty, one with that name, or a whole one.
@@ -276,7 +292,7 @@ know is a failure, and so is one that it did not look at. What the first version
 ## 8. What proves it
 
 - The build: a path on the wrong disk, a path that no rule knows, and a name on both disks each end it. The three are planted in the host test.
-- joey: a scenario starts with a disk of another build, with none in the named slot, and with one that cannot be read, and sees the one line each time.
+- joey: a scenario starts with a disk of another build, with one that says that it is the pool, with none in the named slot, and with one that cannot be read, and sees the one line each time.
 - The unions: a file of the host owner's in `/lib/halcyon` is found first, the system's other files stay, and removing it brings the system's back.
 - The disk takes no writes: its bytes are the same after the whole gate as before.
 - The second daemon's cost, measured on the image for people against the one from before (2026-12-26, M2, 2 GiB, HVF): in eight starts each the first

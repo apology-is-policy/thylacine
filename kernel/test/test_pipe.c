@@ -1011,7 +1011,7 @@ void test_pipe_client_death_hangs_up_the_tx_pipe(void) {
 // diagnostic at all. devpipe simply had no .stat_native, and
 // spoor_stat_native returns -1 when the slot is NULL.
 //
-// This drives spoor_stat_native -- the exact function SYS_FSTAT calls -- not
+// This drives spoor_stat_native -- what SYS_FSTAT comes to on a Dev without stat_landed -- not
 // the vtable slot directly, so a future refactor that reintroduces the NULL
 // slot fails here.
 void test_pipe_fstat_reports_fifo(void) {

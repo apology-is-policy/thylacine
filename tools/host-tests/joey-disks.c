@@ -87,6 +87,11 @@ static int t_stat_path(const char *path, size_t len, struct t_stat *st) {
 /* The system disk's server and its text are tools/test-joey-sysdisk.py's: here it says what was asked of them, and when. */
 #define SYSDISK_TEXT 256u
 static void t_putstr(const char *s) { say("%s", s); }
+static int disks_have_two_keys(void) {
+    if (!fails || strcmp(fails, "keys")) return 0;
+    say("one key for both\n");
+    return -1;
+}
 static long sysdisk_attach(long rd) {
     say("  serves what is behind %s\n", rd >= 0 && handle[rd] ? handle[rd] : "nothing");
     return give("system's root");
@@ -323,6 +328,8 @@ int main(void) {
     /* The pool has no server then, and was not written to. */
     run("a system disk of another build", 1, "thylacine.pool-disk=31 thylacine.system-disk=23", "compare",
         "spawn stratumd /dev/virtio-blk/23" SYSTEM_TAIL "  has in in in, random, hardware\n" SYSTEM_IS "holds out system's root\n");
+    /* Then neither disk gets a server. */
+    run("one key for both disks", 1, "thylacine.pool-disk=31 thylacine.system-disk=23", "keys", "one key for both\n");
     run("a system disk that nobody serves", 1, "thylacine.pool-disk=31 thylacine.system-disk=23", "system's root",
         "spawn stratumd /dev/virtio-blk/23" SYSTEM_TAIL "  has in in in, random, hardware\n  is stratumd-system\n  serves what is behind out\n");
     run("one disk, and its stratumd does not start", 0, "thylacine.pool-disk=7", "spawn", "spawn stratumd /dev/virtio-blk/7" POOL_TAIL

@@ -6,11 +6,12 @@
 #   no pool  the machine has no pool. Its server would find the system's disk, and take it from its own.
 #   empty    the system's disk is nothing but zeros.
 #   other    it is a good disk of another build: the same one, with another /thylacine-version.
+#   pool     it says of itself what this build's pool does. So a pool in its place, with its key, is refused too.
 #
 # None of them writes to the pool, which may then be somebody else's: its server is started when the system's disk
 # has been compared. The last start is a good one, and writes to it: the look at the file's time can see that.
 #
-# Any image will do that has a system disk: nobody logs in.
+# Any image will do that has a system disk: nobody logs in. One for people asks for its owner where another offers a login.
 
 set ::env(THYLACINE_ACCEL) hvf
 
@@ -60,12 +61,20 @@ refused "empty" {its server ended before it served}
 
 file delete $made
 if {[catch {exec cp -c $system $made}]} { exec cp $system $made }
-set said [file join $dir system-disk.version]
-set f [open $said w]; puts $f "Thylacine of another day"; close $f
-set ::env(THYLACINE_POOL_KEY) [file join $::lc_repo build fixtures system-disk.key]
-if {[catch {exec -ignorestderr [file join $::lc_repo tools pool-edit.sh] $made "write /thylacine-version $said" 2>@1} out]} { lc_fail "the copy could not be changed: $out" }
-unset ::env(THYLACINE_POOL_KEY)
+set said [file join $dir system-disk.said]      ;# by hand $dir is build/fixtures, which has a system-disk.version
+proc says {text} {
+    global said made
+    set f [open $said w]; puts $f $text; close $f
+    set ::env(THYLACINE_POOL_KEY) [file join $::lc_repo build fixtures system-disk.key]
+    if {[catch {exec -ignorestderr [file join $::lc_repo tools pool-edit.sh] $made "write /thylacine-version $said" 2>@1} out]} { lc_fail "the copy could not be changed: $out" }
+    unset ::env(THYLACINE_POOL_KEY)
+}
+says "Thylacine of another day"
 refused "other" {it is of another build than this kernel's files}
+
+set f [open [file join $::lc_repo build fixtures system-disk.version]]; set its [read -nonewline $f]; close $f
+says "$its\nThis is the pool of that build."
+refused "pool" {it is the pool, so the two disks may have each other's place}
 
 file delete $made $said
 
@@ -75,8 +84,9 @@ lc_boot
 set timeout $lc_boot_timeout
 expect {
     -re {joey: the system's disk: [^\r\n]* FAILED[\r\n]} { lc_fail "a good disk is refused: [string trim $expect_out(0,string)]" }
-    -ex "Thylacine login: " { lc_step "the good disk starts" }
-    timeout                 { lc_fail "no login within ${lc_boot_timeout}s with the good disk" }
+    -ex "Thylacine login: "             { lc_step "the good disk starts, and a login is offered" }
+    -ex "This system has no owner yet." { lc_step "the good disk starts, and an owner is asked for" }
+    timeout                 { lc_fail "neither a login nor the questions within ${lc_boot_timeout}s with the good disk" }
     eof                     { lc_fail "qemu exited before the login with the good disk" }
 }
 lc_cut_power "good"
