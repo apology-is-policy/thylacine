@@ -114,12 +114,12 @@ Generated — do not edit between the markers (`quaestor render`).
 
 ## Recent changes
 
+- 2026-12-30 [[chg-2026-12-30-a-restore-leaves-the-keys-with-the-shell]] — A layout that is restored leaves the keys with the shell
+- 2026-12-30 [[chg-2026-12-30-login-says-what-the-server-answered]] — login says what the file server answered at the logout
+- 2026-12-30 [[chg-2026-12-30-the-console-follows-the-displays-scale]] — The console's text follows the display's scale
+- 2026-12-30 [[chg-2026-12-30-the-first-green-hour]] — The Mac app's first green hour
+- 2026-12-30 [[chg-2026-12-30-the-macs-shortcuts-for-the-guest]] — The Mac's own shortcuts can go to the guest
+- 2026-12-30 [[chg-2026-12-30-the-x-closes-a-panes-only-tile]] — The x closes a pane's only tile
 - 2026-12-29 [[chg-2026-12-29-a-lost-wake-is-seen]] — A wake that is lost turns a test red
 - 2026-12-29 [[chg-2026-12-29-a-theme-picked-while-a-program-prints]] — A theme picked while a program prints is whole
-- 2026-12-29 [[chg-2026-12-29-caps-lock-and-the-number-pad]] — Caps Lock, the number pad and the ISO key
-- 2026-12-29 [[chg-2026-12-29-caps-lock-over-a-restart]] — Caps Lock over a restart of the machine
-- 2026-12-29 [[chg-2026-12-29-the-guests-caps-lock-is-the-macs]] — The guest's Caps Lock is the Mac's
-- 2026-12-29 [[chg-2026-12-29-the-hour-fills-in-small-pieces]] — The hour's test fills the caches in small pieces
-- 2026-12-29 [[chg-2026-12-29-the-hour-test-says-whose-time-it-was]] — The hour test says whose time it was
-- 2026-12-29 [[chg-2026-12-29-the-wheel-in-a-low-tile]] — In Normal mode the wheel passes over nothing in a low tile
 <!-- generated:end -->
