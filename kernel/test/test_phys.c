@@ -886,15 +886,110 @@ void test_phys_who_finds_nothing_waits(void) {
     TEST_ASSERT(!g_one.early && g_one.had, "refused while two pages were on their way back");
 }
 
-// phys.a_page_between_its_two_counts_is_had: a page that a cache gives back leaves the count of the spare
-// ones first and the pool then. Who is refused in between, with nothing else to be had, waits for that
-// step's end and has it.
+// phys.a_caches_page_is_never_taken: a page that a cache takes or gives back moves both of the pool's
+// counts at once. So whoever looks finds as much taken as before, whenever he looks. Only this thread's
+// own steps are asked about: others may move the pool meanwhile. The same where the machine has no page
+// for it, and then none is left on either count.
+void test_phys_a_caches_page_is_never_taken(void) {
+    capacity_pool_alone_for_test(true);
+    struct page *p = alloc_user_cache_page(account_root());
+    const bool cached = p != NULL, marked = p && (p->flags & PG_SPARE);
+    if (p) free_pages(p, 0);
+    const struct pool_steps come = capacity_pool_own_steps_for_test();
+    bool none = false;
+    for (u32 tries = 0; !none && tries < TEST_POOL_TRIES; tries++) {    // somebody else can give one back just then
+        struct page *const all = test_hoard(0);
+        p = alloc_user_cache_page(account_root());
+        none = p == NULL;
+        if (p) free_pages(p, 0);
+        test_hoard_back(all);
+    }
+    const struct pool_steps not_had = capacity_pool_own_steps_for_test();
+    p = alloc_user_pages(0, 0, false);
+    const bool own = p != NULL;
+    if (p) free_pages(p, 0);
+    const struct pool_steps control = capacity_pool_own_steps_for_test();
+    capacity_pool_alone_for_test(false);
+    TEST_ASSERT(cached && own, "premise: a cache's page, and a program's");
+    TEST_ASSERT(marked, "a cache's page does not say that it is spare");
+    TEST_ASSERT(come.least == 0 && come.most == 0, "a cache's page was taken for a moment, or missing");
+    TEST_ASSERT(come.charged == 0 && come.spare == 0, "it has gone, and stays on both counts");
+    TEST_ASSERT(none, "premise: a machine without a page");
+    TEST_ASSERT(not_had.least == 0 && not_had.most == 0, "a page that was not had stays on one of the counts");
+    TEST_ASSERT(not_had.charged == 0 && not_had.spare == 0, "a page that was not had stays on both");
+    TEST_ASSERT(control.least == 0 && control.most == 1, "control: a program's page is seen to come and to go");
+}
+
+// phys.a_look_is_of_one_moment: who asks what is taken reads both counts at once. A cache's page that
+// comes behind the first read of one look is in neither count of it; read one after the other, they would
+// be a page apart, each time. (That somebody else moves the pool just then, each time, is not so.)
+static struct page *g_comes;
+static void a_cache_takes_a_page(void) { g_comes = alloc_user_cache_page(account_root()); }
+static u32 taken_by_one_call(void) { return capacity_pool_taken(); }
+static u32 taken_by_both_counts(void) {
+    u32 charged, spare;
+    capacity_pool_counts(&charged, &spare);
+    return charged - spare;
+}
+static u32 looks_as_a_page_comes(u32 (*look)(void), bool *came) {
+    g_comes = NULL;
+    capacity_pool_behind_a_look_for_test(a_cache_takes_a_page);
+    const u32 seen = look();
+    capacity_pool_behind_a_look_for_test(NULL);
+    if (g_comes) free_pages(g_comes, 0);
+    else         *came = false;
+    return seen;
+}
+void test_phys_a_look_is_of_one_moment(void) {
+    u32 tries = 0, before, seen, both;
+    bool came = true;
+    struct page *const some = alloc_user_pages(0, 0, false);
+    TEST_ASSERT(some, "a program's page");
+    do {
+        before = capacity_pool_taken();
+        seen = looks_as_a_page_comes(taken_by_one_call, &came);
+        both = looks_as_a_page_comes(taken_by_both_counts, &came);
+    } while ((seen != before || both != before) && ++tries < TEST_POOL_TRIES);
+    free_pages(some, 0);
+    TEST_ASSERT(came, "premise: a cache's page came behind the look");
+    TEST_ASSERT(tries < TEST_POOL_TRIES, "a look puts two moments together");
+}
+
+// phys.a_charge_past_32_bits_is_refused: also one that is never refused for want of room, for the count
+// of what is charged ends where that of the spare ones begins.
+void test_phys_a_charge_past_32_bits_is_refused(void) {
+    struct page *const some = alloc_user_pages(0, 0, false);
+    TEST_ASSERT(some, "a program's page");
+    capacity_pool_alone_for_test(true);
+    const bool had = capacity_charge(0xFFFFFFFFu, true);
+    const struct pool_steps own = capacity_pool_own_steps_for_test();
+    capacity_pool_alone_for_test(false);
+    if (had) {      // one fewer charged and one more spare is what it did: undone by the same, for the tests behind this one
+        capacity_spare_moved(1u, 0u);
+        (void)capacity_charge(1u, true);
+    }
+    free_pages(some, 0);
+    TEST_ASSERT(!had && own.charged == 0 && own.spare == 0, "it went over into the count of the spare ones");
+}
+
+// phys.a_return_too_many_takes_none_of_the_other: with more pages coming back than are counted the one half ends at
+// 0, and the other is as it was. Asked of the sum alone: no pairing of the pool's own is broken for it.
+void test_phys_a_return_too_many_takes_none_of_the_other(void) {
+    const u64 word = 5ull << 32 | 7u;
+    TEST_EXPECT_EQ(pool_word_less(word, 2u, false), 5ull << 32 | 5u, "control: a program's two");
+    TEST_EXPECT_EQ(pool_word_less(word, 2u, true), 3ull << 32 | 5u, "control: a cache's two");
+    TEST_EXPECT_EQ(pool_word_less(word, 9u, false), 5ull << 32, "of what is charged");
+    TEST_EXPECT_EQ(pool_word_less(word, 6u, true), 1ull, "of the spare ones");
+    TEST_EXPECT_EQ(pool_word_less(word, 0xFFFFFFFFu, true), 0ull, "of both");
+}
+
+// phys.a_page_on_its_way_out_is_had: a page that a cache lets go is spare until it has left the pool, and
+// no look finds it on the way. Who is refused then, with nothing else to be had, waits for that step's
+// end and has it.
 static struct { struct page *gives; bool between, asks, told, early, exited; } g_two;
 static void gives_one_back(void *arg) {
     (void)arg;
     capacity_step_begin();
-    g_two.gives->flags &= ~PG_SPARE;
-    capacity_spare_moved(1u, 0u);
     __atomic_store_n(&g_two.between, true, __ATOMIC_RELEASE);
     struct test_limit far = test_limit(TEST_YIELD_BUDGET_NS);
     while (!__atomic_load_n(&g_two.asks, __ATOMIC_ACQUIRE) && test_limit_left(&far)) {}
@@ -905,12 +1000,12 @@ static void gives_one_back(void *arg) {
     capacity_step_end();
     test_kthread_park_terminal(&g_two.exited);
 }
-void test_phys_a_page_between_its_two_counts_is_had(void) {
+void test_phys_a_page_on_its_way_out_is_had(void) {
     if (smp_cpu_online_count() < 2u) return;
     const char *bad = NULL;
     u32 tries = 0, moves;
     bool had;
-    do {                                        // the other thread moves each of the two once
+    do {                                        // the other thread moves the pool once
         g_two.between = g_two.asks = g_two.told = g_two.early = g_two.exited = false;
         (void)image_cache_evict_idle_for_test();
         struct Thread *t = test_kthread_create_with_arg(gives_one_back, NULL);
@@ -933,10 +1028,10 @@ void test_phys_a_page_between_its_two_counts_is_had(void) {
         moves = test_pool_back_moves();
         if (!ended || !g_two.between) bad = "fixture: a thread that gives a page back on another CPU";
         else if (spare != 1u)         bad = "premise: nothing else is spare";
-    } while (!bad && moves > 2u && ++tries < TEST_POOL_TRIES);
+    } while (!bad && moves > 1u && ++tries < TEST_POOL_TRIES);
     TEST_ASSERT(bad == NULL, bad);
     TEST_ASSERT(tries < TEST_POOL_TRIES, "premise: a pool that nobody else moves");
-    TEST_ASSERT(!g_two.early && had, "refused while a page was between its two counts");
+    TEST_ASSERT(!g_two.early && had, "refused while a page was on its way out");
 }
 
 // phys.a_wrong_order_wipes_nothing: a free by an order that no block has ends before the wipe, which
