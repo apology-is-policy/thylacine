@@ -1,5 +1,5 @@
 diff --git a/Source/WTF/wtf/RandomDevice.cpp b/Source/WTF/wtf/RandomDevice.cpp
-index 95921fd..a20adfd 100644
+index 95921fd376..a20adfd3a9 100644
 --- a/Source/WTF/wtf/RandomDevice.cpp
 +++ b/Source/WTF/wtf/RandomDevice.cpp
 @@ -35,6 +35,11 @@
@@ -57,7 +57,7 @@ index 95921fd..a20adfd 100644
      ssize_t amountRead = 0;
      while (static_cast<size_t>(amountRead) < buffer.size()) {
 diff --git a/Source/WTF/wtf/RandomDevice.h b/Source/WTF/wtf/RandomDevice.h
-index ce4af34..d4a20f6 100644
+index ce4af34736..d4a20f6fb1 100644
 --- a/Source/WTF/wtf/RandomDevice.h
 +++ b/Source/WTF/wtf/RandomDevice.h
 @@ -36,7 +36,7 @@ class RandomDevice {
@@ -79,7 +79,7 @@ index ce4af34..d4a20f6 100644
      int m_fd { -1 };
  #else
 diff --git a/Source/WebCore/Modules/cache/DOMCacheStorage.cpp b/Source/WebCore/Modules/cache/DOMCacheStorage.cpp
-index 25ab906..b16e6eb 100644
+index 25ab906e3a..b16e6eb7e2 100644
 --- a/Source/WebCore/Modules/cache/DOMCacheStorage.cpp
 +++ b/Source/WebCore/Modules/cache/DOMCacheStorage.cpp
 @@ -252,12 +252,14 @@ void DOMCacheStorage::doOpen(const String& name, DOMPromiseDeferred<IDLInterface
@@ -110,7 +110,7 @@ index 25ab906..b16e6eb 100644
      });
  }
 diff --git a/Source/WebCore/Modules/indexeddb/server/IDBBackingStore.h b/Source/WebCore/Modules/indexeddb/server/IDBBackingStore.h
-index 1f763d5..4d37b1f 100644
+index 1f763d554c..4d37b1f4d6 100644
 --- a/Source/WebCore/Modules/indexeddb/server/IDBBackingStore.h
 +++ b/Source/WebCore/Modules/indexeddb/server/IDBBackingStore.h
 @@ -112,6 +112,8 @@ public:
@@ -123,7 +123,7 @@ index 1f763d5..4d37b1f 100644
  
      virtual void close() = 0;
 diff --git a/Source/WebCore/Modules/indexeddb/server/IDBServer.cpp b/Source/WebCore/Modules/indexeddb/server/IDBServer.cpp
-index 0cd2a96..8d4351e 100644
+index 0cd2a96805..8d4351e78c 100644
 --- a/Source/WebCore/Modules/indexeddb/server/IDBServer.cpp
 +++ b/Source/WebCore/Modules/indexeddb/server/IDBServer.cpp
 @@ -741,11 +741,11 @@ void IDBServer::renameOrigin(const WebCore::SecurityOriginData& oldOrigin, const
@@ -141,7 +141,7 @@ index 0cd2a96..8d4351e 100644
      completionHandler(result);
  }
 diff --git a/Source/WebCore/Modules/indexeddb/server/IDBServer.h b/Source/WebCore/Modules/indexeddb/server/IDBServer.h
-index a172011..d576ce9 100644
+index a172011e3b..d576ce9486 100644
 --- a/Source/WebCore/Modules/indexeddb/server/IDBServer.h
 +++ b/Source/WebCore/Modules/indexeddb/server/IDBServer.h
 @@ -96,7 +96,7 @@ public:
@@ -154,7 +154,7 @@ index a172011..d576ce9 100644
      WEBCORE_EXPORT HashSet<SecurityOriginData> getOrigins() const;
      WEBCORE_EXPORT void closeAndDeleteDatabasesModifiedSince(WallTime);
 diff --git a/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp b/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp
-index b39d78a..e087713 100644
+index b39d78aad8..e087713150 100644
 --- a/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp
 +++ b/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.cpp
 @@ -55,6 +55,15 @@ SQLiteMemoryIDBBackingStore::~SQLiteMemoryIDBBackingStore()
@@ -185,7 +185,7 @@ index b39d78a..e087713 100644
          // Note: WAL mode and automatic truncation are not relevant for in-memory databases
          // as they are file-based features. In-memory databases use default journaling.
 diff --git a/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.h b/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.h
-index a83eeb2..f813efb 100644
+index a83eeb21e0..f813efb62f 100644
 --- a/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.h
 +++ b/Source/WebCore/Modules/indexeddb/server/SQLiteMemoryIDBBackingStore.h
 @@ -47,6 +47,7 @@ public:
@@ -197,7 +197,7 @@ index a83eeb2..f813efb 100644
      // SQLite only allows one transaction per connection, even for in-memory databases
      bool supportsSimultaneousReadWriteTransactions() final { return false; }
 diff --git a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.cpp b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.cpp
-index 897f5e5..f85ed5a 100644
+index 897f5e5100..f85ed5a640 100644
 --- a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.cpp
 +++ b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.cpp
 @@ -211,7 +211,7 @@ void UniqueIDBDatabase::performCurrentOpenOperation()
@@ -397,7 +397,7 @@ index 897f5e5..f85ed5a 100644
  {
      return m_backingStore && protect(m_backingStore)->isEphemeral();
 diff --git a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.h b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.h
-index 5a49d2a..9827202 100644
+index 5a49d2aaa7..9827202e2c 100644
 --- a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.h
 +++ b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabase.h
 @@ -94,6 +94,8 @@ public:
@@ -418,7 +418,7 @@ index 5a49d2a..9827202 100644
  
      WEBCORE_EXPORT bool isVersionChangeTransactionFinishingOrFinished(const IDBResourceIdentifier& transactionIdentifier) const;
 diff --git a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseManager.h b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseManager.h
-index 17e908f..11926fd 100644
+index 17e908fb18..11926fd932 100644
 --- a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseManager.h
 +++ b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseManager.h
 @@ -54,7 +54,7 @@ public:
@@ -431,7 +431,7 @@ index 17e908f..11926fd 100644
  
  } // namespace IDBServer
 diff --git a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseTransaction.cpp b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseTransaction.cpp
-index 038fc8e..8d7daa9 100644
+index 038fc8e1f1..8d7daa9c04 100644
 --- a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseTransaction.cpp
 +++ b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseTransaction.cpp
 @@ -635,18 +635,35 @@ bool UniqueIDBDatabaseTransaction::generateIndexKeyForRecord(const IDBIndexInfo&
@@ -473,7 +473,7 @@ index 038fc8e..8d7daa9 100644
  }
  
 diff --git a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseTransaction.h b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseTransaction.h
-index 395f7b8..ded9382 100644
+index 395f7b8b29..ded93825be 100644
 --- a/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseTransaction.h
 +++ b/Source/WebCore/Modules/indexeddb/server/UniqueIDBDatabaseTransaction.h
 @@ -101,7 +101,7 @@ public:
@@ -486,7 +486,7 @@ index 395f7b8..ded9382 100644
      bool isFinishingOrFinished() const { return m_isFinishingOrFinished; }
  
 diff --git a/Source/WebCore/Modules/indexeddb/shared/IDBOpenRequestData.h b/Source/WebCore/Modules/indexeddb/shared/IDBOpenRequestData.h
-index 4dff929..17b2cd6 100644
+index 4dff9298bf..17b2cd6151 100644
 --- a/Source/WebCore/Modules/indexeddb/shared/IDBOpenRequestData.h
 +++ b/Source/WebCore/Modules/indexeddb/shared/IDBOpenRequestData.h
 @@ -46,6 +46,14 @@ public:
@@ -505,7 +505,7 @@ index 4dff929..17b2cd6 100644
      bool isDeleteRequest() const { return m_requestType == IndexedDB::RequestType::Delete; }
  
 diff --git a/Source/WebCore/dom/messageports/MessagePortChannelRegistry.cpp b/Source/WebCore/dom/messageports/MessagePortChannelRegistry.cpp
-index 7505096..f8dd0d7 100644
+index 7505096991..f8dd0d71cb 100644
 --- a/Source/WebCore/dom/messageports/MessagePortChannelRegistry.cpp
 +++ b/Source/WebCore/dom/messageports/MessagePortChannelRegistry.cpp
 @@ -178,9 +178,25 @@ bool MessagePortChannelRegistry::claimPendingTransferOrigin(const MessagePortIde
@@ -535,7 +535,7 @@ index 7505096..f8dd0d7 100644
  }
  
 diff --git a/Source/WebCore/dom/messageports/MessagePortChannelRegistry.h b/Source/WebCore/dom/messageports/MessagePortChannelRegistry.h
-index e6b3e0a..8250c2b 100644
+index e6b3e0a7f8..8250c2baf3 100644
 --- a/Source/WebCore/dom/messageports/MessagePortChannelRegistry.h
 +++ b/Source/WebCore/dom/messageports/MessagePortChannelRegistry.h
 @@ -60,6 +60,8 @@ public:
@@ -548,7 +548,7 @@ index e6b3e0a..8250c2b 100644
      WEBCORE_EXPORT bool claimPendingTransferDestination(const MessagePortIdentifier&, ProcessIdentifier expected);
  
 diff --git a/Source/WebCore/history/HistoryItem.h b/Source/WebCore/history/HistoryItem.h
-index d1ec81c..1a5e2b1 100644
+index d1ec81c012..1a5e2b10bc 100644
 --- a/Source/WebCore/history/HistoryItem.h
 +++ b/Source/WebCore/history/HistoryItem.h
 @@ -92,6 +92,9 @@ public:
@@ -562,7 +562,7 @@ index d1ec81c..1a5e2b1 100644
  
      // Resets the HistoryItem to its initial state, as returned by create().
 diff --git a/Source/WebCore/loader/FrameLoader.cpp b/Source/WebCore/loader/FrameLoader.cpp
-index 37eee98..d12211b 100644
+index 37eee989af..d12211bcfc 100644
 --- a/Source/WebCore/loader/FrameLoader.cpp
 +++ b/Source/WebCore/loader/FrameLoader.cpp
 @@ -4230,6 +4230,11 @@ void FrameLoader::continueLoadAfterNavigationPolicy(const ResourceRequest& reque
@@ -578,7 +578,7 @@ index 37eee98..d12211b 100644
              m_checkTimer.stop();
              m_crossOriginParentSyntheticSameDocLoadEventTimer.stop();
 diff --git a/Source/WebCore/loader/HistoryController.cpp b/Source/WebCore/loader/HistoryController.cpp
-index a2a6f7b..73d5782 100644
+index a2a6f7bac6..73d578296b 100644
 --- a/Source/WebCore/loader/HistoryController.cpp
 +++ b/Source/WebCore/loader/HistoryController.cpp
 @@ -1016,6 +1016,23 @@ bool HistoryController::itemsAreClones(HistoryItem& item1, HistoryItem* item2)
@@ -626,7 +626,7 @@ index a2a6f7b..73d5782 100644
  
      if (document && document->settings().navigationAPIEnabled())
 diff --git a/Source/WebCore/page/SecurityOrigin.cpp b/Source/WebCore/page/SecurityOrigin.cpp
-index fb5959d..76bb60a 100644
+index fb5959dfbf..76bb60a272 100644
 --- a/Source/WebCore/page/SecurityOrigin.cpp
 +++ b/Source/WebCore/page/SecurityOrigin.cpp
 @@ -375,7 +375,7 @@ bool SecurityOrigin::canDisplay(const URL& url, const OriginAccessPatterns& patt
@@ -639,7 +639,7 @@ index fb5959d..76bb60a 100644
          return false;
  #endif
 diff --git a/Source/WebCore/platform/network/BlobRegistryImpl.cpp b/Source/WebCore/platform/network/BlobRegistryImpl.cpp
-index 4a5bf4a..7b66c26 100644
+index 4a5bf4a2b0..7b66c263a3 100644
 --- a/Source/WebCore/platform/network/BlobRegistryImpl.cpp
 +++ b/Source/WebCore/platform/network/BlobRegistryImpl.cpp
 @@ -434,6 +434,10 @@ Vector<Ref<BlobDataFileReference>> BlobRegistryImpl::filesInBlob(const URL& url,
@@ -654,7 +654,7 @@ index 4a5bf4a..7b66c26 100644
      if (!addResult.isNewEntry)
          return;
 diff --git a/Source/WebCore/platform/network/ResourceRequestBase.cpp b/Source/WebCore/platform/network/ResourceRequestBase.cpp
-index b291ffd..d08a9ef 100644
+index b291ffd275..d08a9ef22f 100644
 --- a/Source/WebCore/platform/network/ResourceRequestBase.cpp
 +++ b/Source/WebCore/platform/network/ResourceRequestBase.cpp
 @@ -876,9 +876,12 @@ unsigned initializeMaximumHTTPConnectionCountPerHost()
@@ -672,7 +672,7 @@ index b291ffd..d08a9ef 100644
      if (domain.isEmpty())
          return emptyString();
 diff --git a/Source/WebCore/platform/network/curl/CurlContext.cpp b/Source/WebCore/platform/network/curl/CurlContext.cpp
-index b9c680d..6763c4e 100644
+index b9c680d990..6763c4efd5 100644
 --- a/Source/WebCore/platform/network/curl/CurlContext.cpp
 +++ b/Source/WebCore/platform/network/curl/CurlContext.cpp
 @@ -553,7 +553,12 @@ void CurlHandle::enableAcceptEncoding()
@@ -689,7 +689,7 @@ index b9c680d..6763c4e 100644
  
  void CurlHandle::enableAltSvc()
 diff --git a/Source/WebCore/platform/network/curl/PublicSuffixStoreCurl.cpp b/Source/WebCore/platform/network/curl/PublicSuffixStoreCurl.cpp
-index c813bc8..999d559 100644
+index c813bc872d..999d559b77 100644
 --- a/Source/WebCore/platform/network/curl/PublicSuffixStoreCurl.cpp
 +++ b/Source/WebCore/platform/network/curl/PublicSuffixStoreCurl.cpp
 @@ -28,11 +28,22 @@
@@ -750,7 +750,7 @@ index c813bc8..999d559 100644
  
  } // namespace WebCore
 diff --git a/Source/WebCore/storage/StorageMap.h b/Source/WebCore/storage/StorageMap.h
-index 5e18fdb..3835cd1 100644
+index 5e18fdbb33..3835cd1c88 100644
 --- a/Source/WebCore/storage/StorageMap.h
 +++ b/Source/WebCore/storage/StorageMap.h
 @@ -54,6 +54,8 @@ public:
@@ -763,7 +763,7 @@ index 5e18fdb..3835cd1 100644
      bool isShared() const { return !m_impl->hasOneRef(); }
  
 diff --git a/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp b/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp
-index 0c8fc55..872170d 100644
+index 0c8fc55652..872170d0ab 100644
 --- a/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp
 +++ b/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp
 @@ -214,8 +214,9 @@ void dispatchFetchEvent(Ref<Client>&& client, ServiceWorkerGlobalScope& globalSc
@@ -778,7 +778,7 @@ index 0c8fc55..872170d 100644
  
      CertificateInfo certificateInfo = globalScope.certificateInfo();
 diff --git a/Source/WebCore/workers/service/server/SWServer.cpp b/Source/WebCore/workers/service/server/SWServer.cpp
-index 8a6ba59..9c8d4a2 100644
+index 8a6ba590e4..9c8d4a2fe5 100644
 --- a/Source/WebCore/workers/service/server/SWServer.cpp
 +++ b/Source/WebCore/workers/service/server/SWServer.cpp
 @@ -855,6 +855,9 @@ void SWServer::scriptContextFailedToStart(const std::optional<ServiceWorkerJobDa
@@ -1037,7 +1037,7 @@ index 8a6ba59..9c8d4a2 100644
  }
  
 diff --git a/Source/WebCore/workers/service/server/SWServer.h b/Source/WebCore/workers/service/server/SWServer.h
-index dd407d4..66e5e54 100644
+index dd407d43dc..66e5e54bb2 100644
 --- a/Source/WebCore/workers/service/server/SWServer.h
 +++ b/Source/WebCore/workers/service/server/SWServer.h
 @@ -251,6 +251,9 @@ public:
@@ -1062,7 +1062,7 @@ index dd407d4..66e5e54 100644
      void updateAppInitiatedValueForWorkers(const ClientOrigin&, LastNavigationWasAppInitiated);
      void originImportComplete(const SecurityOriginData& topOrigin, MonotonicTime startTime);
 diff --git a/Source/WebCore/workers/service/server/SWServerJobQueue.cpp b/Source/WebCore/workers/service/server/SWServerJobQueue.cpp
-index a550174..7423d3d 100644
+index a550174174..7423d3d0ca 100644
 --- a/Source/WebCore/workers/service/server/SWServerJobQueue.cpp
 +++ b/Source/WebCore/workers/service/server/SWServerJobQueue.cpp
 @@ -160,6 +160,21 @@ void SWServerJobQueue::scriptAndImportedScriptsFetchFinished(const ServiceWorker
@@ -1155,7 +1155,7 @@ index a550174..7423d3d 100644
          if (m_jobQueue.isEmpty())
              m_jobTimer.stop();
 diff --git a/Source/WebCore/workers/service/server/SWServerJobQueue.h b/Source/WebCore/workers/service/server/SWServerJobQueue.h
-index b2a0e19..0883046 100644
+index b2a0e19d17..0883046e14 100644
 --- a/Source/WebCore/workers/service/server/SWServerJobQueue.h
 +++ b/Source/WebCore/workers/service/server/SWServerJobQueue.h
 @@ -56,6 +56,9 @@ public:
@@ -1169,7 +1169,7 @@ index b2a0e19..0883046 100644
      void scriptContextStarted(const ServiceWorkerJobDataIdentifier&, ServiceWorkerIdentifier);
      void didFinishInstall(const ServiceWorkerJobDataIdentifier&, SWServerWorker&, bool wasSuccessful);
 diff --git a/Source/WebCore/workers/service/server/SWServerToContextConnection.cpp b/Source/WebCore/workers/service/server/SWServerToContextConnection.cpp
-index bdbdeca..f63f2a8 100644
+index bdbdeca495..f63f2a8f9c 100644
 --- a/Source/WebCore/workers/service/server/SWServerToContextConnection.cpp
 +++ b/Source/WebCore/workers/service/server/SWServerToContextConnection.cpp
 @@ -50,45 +50,51 @@ SWServer* SWServerToContextConnection::server() const
@@ -1272,7 +1272,7 @@ index bdbdeca..f63f2a8 100644
  }
  
 diff --git a/Source/WebCore/workers/service/server/SWServerToContextConnection.h b/Source/WebCore/workers/service/server/SWServerToContextConnection.h
-index 2f528d3..cde6a5a 100644
+index 2f528d3726..cde6a5a687 100644
 --- a/Source/WebCore/workers/service/server/SWServerToContextConnection.h
 +++ b/Source/WebCore/workers/service/server/SWServerToContextConnection.h
 @@ -35,6 +35,10 @@
@@ -1342,7 +1342,7 @@ index 2f528d3..cde6a5a 100644
  };
  
 diff --git a/Source/WebCore/workers/service/server/SWServerWorker.cpp b/Source/WebCore/workers/service/server/SWServerWorker.cpp
-index bfd5141..b402afe 100644
+index bfd5141292..b402afe878 100644
 --- a/Source/WebCore/workers/service/server/SWServerWorker.cpp
 +++ b/Source/WebCore/workers/service/server/SWServerWorker.cpp
 @@ -205,6 +205,10 @@ void SWServerWorker::scriptContextStarted(const std::optional<ServiceWorkerJobDa
@@ -1374,7 +1374,7 @@ index bfd5141..b402afe 100644
      }
      ASSERT(state() == ServiceWorkerState::Activated);
 diff --git a/Source/WebCore/workers/service/server/SWServerWorker.h b/Source/WebCore/workers/service/server/SWServerWorker.h
-index 61468f1..93ec5c3 100644
+index 61468f15a7..93ec5c326c 100644
 --- a/Source/WebCore/workers/service/server/SWServerWorker.h
 +++ b/Source/WebCore/workers/service/server/SWServerWorker.h
 @@ -34,6 +34,9 @@
@@ -1428,7 +1428,7 @@ index 61468f1..93ec5c3 100644
      Vector<ServiceWorkerRoute> m_routes;
      bool m_needsScriptLoading { false };
 diff --git a/Source/WebKit/NetworkProcess/NetworkBroadcastChannelRegistry.cpp b/Source/WebKit/NetworkProcess/NetworkBroadcastChannelRegistry.cpp
-index d73a71c..aaa6bb1 100644
+index d73a71c52d..aaa6bb193c 100644
 --- a/Source/WebKit/NetworkProcess/NetworkBroadcastChannelRegistry.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkBroadcastChannelRegistry.cpp
 @@ -30,6 +30,9 @@
@@ -1483,7 +1483,7 @@ index d73a71c..aaa6bb1 100644
      ASSERT(channelsForOriginIterator != m_broadcastChannels.end());
      if (channelsForOriginIterator == m_broadcastChannels.end())
 diff --git a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
-index 4ce5076..a46c77c 100644
+index 4ce5076c01..a46c77cd56 100644
 --- a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
 @@ -75,6 +75,9 @@
@@ -1830,7 +1830,7 @@ index 4ce5076..a46c77c 100644
  }
  
 diff --git a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.h b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.h
-index 08c63d6..dcb2595 100644
+index 08c63d6ea5..dcb25958cf 100644
 --- a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.h
 +++ b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.h
 @@ -281,6 +281,14 @@ public:
@@ -1861,7 +1861,7 @@ index 08c63d6..dcb2595 100644
      HashSet<String> m_allowedFilePaths;
  #if ENABLE(IPC_TESTING_API)
 diff --git a/Source/WebKit/NetworkProcess/NetworkProcess.cpp b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
-index 9a1a08d..84ed709 100644
+index 9a1a08d3ac..84ed709048 100644
 --- a/Source/WebKit/NetworkProcess/NetworkProcess.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
 @@ -26,6 +26,9 @@
@@ -1918,7 +1918,7 @@ index 9a1a08d..84ed709 100644
      }
      if (NetworkStorageManager::canHandleTypes(websiteDataTypes) && session)
 diff --git a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
-index 027b1ff..1aa9bc6 100644
+index 027b1ff020..1aa9bc69a8 100644
 --- a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
 @@ -25,6 +25,9 @@
@@ -2020,7 +2020,7 @@ index 027b1ff..1aa9bc6 100644
          ASSERT(RunLoop::isMain());
  
 diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
-index 37b124a..222f930 100644
+index 37b124a727..222f930c64 100644
 --- a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
 +++ b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
 @@ -25,6 +25,9 @@
@@ -2066,7 +2066,7 @@ index 37b124a..222f930 100644
      WebCore::RetrieveRecordsOptions options {
          .request { request },
 diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.h b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.h
-index 949f388..dd9cabc 100644
+index 949f388ae3..dd9cabc0b3 100644
 --- a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.h
 +++ b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.h
 @@ -72,7 +72,7 @@ class ServiceWorkerFetchTask : public RefCountedAndCanMakeWeakPtr<ServiceWorkerF
@@ -2079,7 +2079,7 @@ index 949f388..dd9cabc 100644
  
      ~ServiceWorkerFetchTask();
 diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWRegistrationStore.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWRegistrationStore.cpp
-index e72f3b3..49b6167 100644
+index e72f3b30ed..49b6167b19 100644
 --- a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWRegistrationStore.cpp
 +++ b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWRegistrationStore.cpp
 @@ -27,6 +27,10 @@
@@ -2119,7 +2119,7 @@ index e72f3b3..49b6167 100644
  
  void WebSWRegistrationStore::importOriginList(CompletionHandler<void(std::optional<HashSet<WebCore::ClientOrigin>>&&)>&& callback)
 diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.cpp
-index 09ea8b9..19d4b28 100644
+index 09ea8b9ccb..19d4b287ff 100644
 --- a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.cpp
 +++ b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.cpp
 @@ -47,6 +47,9 @@
@@ -2458,7 +2458,7 @@ index 09ea8b9..19d4b28 100644
  {
      MESSAGE_CHECK_WITH_RETURN_VALUE(!origin.isNull(), false);
 diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.h b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.h
-index 095bada..ffba4b5 100644
+index 095bada5fe..ffba4b5d69 100644
 --- a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.h
 +++ b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerConnection.h
 @@ -140,6 +140,9 @@ private:
@@ -2488,7 +2488,7 @@ index 095bada..ffba4b5 100644
      URL clientURLFromIdentifier(WebCore::ServiceWorkerOrClientIdentifier);
  
 diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp
-index 9c30d97..5c0ac1d 100644
+index 9c30d97bef..5c0ac1dd85 100644
 --- a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp
 +++ b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp
 @@ -37,6 +37,7 @@
@@ -2582,7 +2582,7 @@ index 9c30d97..5c0ac1d 100644
          callback(makeUnexpected(ExceptionData { ExceptionCode::TypeError, "no service worker"_s }));
          return;
 diff --git a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServer.cpp b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServer.cpp
-index cf085c2..202c0d5 100644
+index cf085c237f..202c0d556e 100644
 --- a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServer.cpp
 +++ b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServer.cpp
 @@ -33,9 +33,15 @@
@@ -2678,7 +2678,7 @@ index cf085c2..202c0d5 100644
  }
  
 diff --git a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServer.h b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServer.h
-index da7c1d3..e67b6b9 100644
+index da7c1d34e7..e67b6b917c 100644
 --- a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServer.h
 +++ b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServer.h
 @@ -69,6 +69,9 @@ public:
@@ -2702,7 +2702,7 @@ index da7c1d3..e67b6b9 100644
      bool needsContextConnectionForRegistrableDomain(const WebCore::RegistrableDomain&) const;
      void contextConnectionCreated(WebSharedWorkerServerToContextConnection&);
 diff --git a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp
-index 307f66f..7308789 100644
+index 307f66f2da..7308789f82 100644
 --- a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp
 +++ b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerConnection.cpp
 @@ -35,6 +35,10 @@
@@ -2743,7 +2743,7 @@ index 307f66f..7308789 100644
      if (CheckedPtr session = this->session())
          session->ensureSharedWorkerServer().requestSharedWorker(WTF::move(sharedWorkerKey), sharedWorkerObjectIdentifier, WTF::move(port), WTF::move(workerOptions));
 diff --git a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerToContextConnection.cpp b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerToContextConnection.cpp
-index 2a33868..96fef5c 100644
+index 2a338680be..96fef5c390 100644
 --- a/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerToContextConnection.cpp
 +++ b/Source/WebKit/NetworkProcess/SharedWorker/WebSharedWorkerServerToContextConnection.cpp
 @@ -67,6 +67,10 @@ WebSharedWorkerServerToContextConnection::WebSharedWorkerServerToContextConnecti
@@ -2792,7 +2792,7 @@ index 2a33868..96fef5c 100644
          server->sharedWorkerTerminated(sharedWorkerIdentifier);
  }
 diff --git a/Source/WebKit/NetworkProcess/cache/NetworkCache.cpp b/Source/WebKit/NetworkProcess/cache/NetworkCache.cpp
-index 83f4ef3..16d309b 100644
+index 83f4ef3196..16d309ba2b 100644
 --- a/Source/WebKit/NetworkProcess/cache/NetworkCache.cpp
 +++ b/Source/WebKit/NetworkProcess/cache/NetworkCache.cpp
 @@ -32,6 +32,9 @@
@@ -2903,7 +2903,7 @@ index 83f4ef3..16d309b 100644
  {
      return pathByAppendingComponent(m_storage->versionPath(), "dump.json"_s);
 diff --git a/Source/WebKit/NetworkProcess/cache/NetworkCache.h b/Source/WebKit/NetworkProcess/cache/NetworkCache.h
-index aa96049..6e2c58d 100644
+index aa96049358..6e2c58dd9e 100644
 --- a/Source/WebKit/NetworkProcess/cache/NetworkCache.h
 +++ b/Source/WebKit/NetworkProcess/cache/NetworkCache.h
 @@ -34,6 +34,9 @@
@@ -2948,7 +2948,7 @@ index aa96049..6e2c58d 100644
      String m_storageDirectory;
  };
 diff --git a/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp b/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp
-index 014fb9d..3f0f95d 100644
+index 014fb9d121..3f0f95d5cf 100644
 --- a/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp
 +++ b/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.cpp
 @@ -363,12 +363,36 @@ RefPtr<Storage> Storage::open(const String& baseCachePath, Mode mode, size_t cap
@@ -3186,7 +3186,7 @@ index 014fb9d..3f0f95d 100644
          traverseRecordsFiles(recordsPath, type, [modifiedSinceTime](const String& fileName, const String& hashString, const String& type, bool isBlob, const String& recordDirectoryPath) {
              auto filePath = FileSystem::pathByAppendingComponent(recordDirectoryPath, fileName);
 diff --git a/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.h b/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.h
-index 7b403c7..f071f7a 100644
+index 7b403c701b..f071f7a298 100644
 --- a/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.h
 +++ b/Source/WebKit/NetworkProcess/cache/NetworkCacheStorage.h
 @@ -120,6 +120,9 @@ public:
@@ -3210,7 +3210,7 @@ index 7b403c7..f071f7a 100644
      void synchronize();
      void deleteOldVersions();
 diff --git a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
-index 11a21b9..2ec0487 100644
+index 11a21b9e8e..2ec0487161 100644
 --- a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
 +++ b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
 @@ -25,6 +25,10 @@
@@ -3271,7 +3271,7 @@ index 11a21b9..2ec0487 100644
  
  void NetworkDataTaskCurl::updateNetworkLoadMetrics(WebCore::NetworkLoadMetrics& networkLoadMetrics)
 diff --git a/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp
-index d01bd56..bea6bda 100644
+index d01bd56a66..bea6bda6e5 100644
 --- a/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp
 +++ b/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp
 @@ -30,6 +30,10 @@
@@ -3297,7 +3297,7 @@ index d01bd56..bea6bda 100644
  }
  
 diff --git a/Source/WebKit/NetworkProcess/storage/BackgroundFetchStoreManager.cpp b/Source/WebKit/NetworkProcess/storage/BackgroundFetchStoreManager.cpp
-index bfb2e3d..b15df2d 100644
+index bfb2e3d8e8..b15df2dbed 100644
 --- a/Source/WebKit/NetworkProcess/storage/BackgroundFetchStoreManager.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/BackgroundFetchStoreManager.cpp
 @@ -25,6 +25,9 @@
@@ -3323,7 +3323,7 @@ index bfb2e3d..b15df2d 100644
  {
      m_ioQueue->dispatch([directoryPath = m_path.isolatedCopy()]() mutable {
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
-index 59c894b..45d806b 100644
+index 59c894b316..45d806bc7c 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
 @@ -26,8 +26,13 @@
@@ -4016,7 +4016,7 @@ index 59c894b..45d806b 100644
      m_records.clear();
      m_isInitialized = false;
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.h b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.h
-index 92da018..7033581 100644
+index 92da018f6d..7033581aae 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.h
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.h
 @@ -30,6 +30,9 @@
@@ -4097,7 +4097,7 @@ index 92da018..7033581 100644
  
  } // namespace WebKit
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageDiskStore.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageDiskStore.cpp
-index 37aab3f..6c030c6 100644
+index 37aab3f63e..6c030c6192 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageDiskStore.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageDiskStore.cpp
 @@ -27,10 +27,22 @@
@@ -4403,7 +4403,7 @@ index 37aab3f..6c030c6 100644
  }
  
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageDiskStore.h b/Source/WebKit/NetworkProcess/storage/CacheStorageDiskStore.h
-index 8dc4d86..0a2a85d 100644
+index 8dc4d86d17..0a2a85dc5d 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageDiskStore.h
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageDiskStore.h
 @@ -44,6 +44,10 @@ namespace WebKit {
@@ -4456,7 +4456,7 @@ index 8dc4d86..0a2a85d 100644
      String m_cacheName;
      String m_path;
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageManager.cpp
-index 7469ede..7dec046 100644
+index 7469ede310..7dec0469d4 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageManager.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageManager.cpp
 @@ -26,8 +26,22 @@
@@ -5168,7 +5168,7 @@ index 7469ede..7dec046 100644
          callback({ });
          return;
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageManager.h b/Source/WebKit/NetworkProcess/storage/CacheStorageManager.h
-index 054921a..bbcadde 100644
+index 054921a866..bbcaddef4d 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageManager.h
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageManager.h
 @@ -26,8 +26,14 @@
@@ -5288,7 +5288,7 @@ index 054921a..bbcadde 100644
      HashMap<WebCore::DOMCacheIdentifier, Ref<CacheStorageCache>> m_removedCaches;
      HashMap<WebCore::DOMCacheIdentifier, Vector<IPC::Connection::UniqueID>> m_cacheRefConnections;
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.cpp
-index aa43a76..618eab5 100644
+index aa43a76e51..618eab5cef 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.cpp
 @@ -26,6 +26,7 @@
@@ -5388,7 +5388,7 @@ index aa43a76..618eab5 100644
  
  }
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.h b/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.h
-index fdd6f01..ae414f2 100644
+index fdd6f0193e..ae414f2fd1 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.h
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageMemoryStore.h
 @@ -39,10 +39,22 @@ public:
@@ -5415,7 +5415,7 @@ index fdd6f01..ae414f2 100644
      HashMap<uint64_t, std::unique_ptr<CacheStorageRecord>> m_records;
  };
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageRecord.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageRecord.cpp
-index 06aa353..518ed84 100644
+index 06aa353283..518ed8407f 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageRecord.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageRecord.cpp
 @@ -49,12 +49,26 @@ void CacheStorageRecordInformation::updateVaryHeaders(const WebCore::ResourceReq
@@ -5446,7 +5446,7 @@ index 06aa353..518ed84 100644
          m_varyHeaders = { };
  }
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageRecord.h b/Source/WebKit/NetworkProcess/storage/CacheStorageRecord.h
-index 7599378..69c17a1 100644
+index 7599378a36..69c17a1cd9 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageRecord.h
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageRecord.h
 @@ -47,6 +47,9 @@ public:
@@ -5460,7 +5460,7 @@ index 7599378..69c17a1 100644
      void setKey(const NetworkCache::Key& key) { m_key = key; }
      void setSize(uint64_t size) { m_size = size; }
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageRegistry.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageRegistry.cpp
-index 0c59691..53e33f0 100644
+index 0c5969162a..53e33f0982 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageRegistry.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageRegistry.cpp
 @@ -25,6 +25,11 @@
@@ -5578,7 +5578,7 @@ index 0c59691..53e33f0 100644
  {
      return m_caches.get(identifier);
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageRegistry.h b/Source/WebKit/NetworkProcess/storage/CacheStorageRegistry.h
-index 99b8833..fc90d02 100644
+index 99b88334eb..fc90d02bf5 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageRegistry.h
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageRegistry.h
 @@ -26,6 +26,10 @@
@@ -5650,7 +5650,7 @@ index 99b8833..fc90d02 100644
  };
  
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageStore.h b/Source/WebKit/NetworkProcess/storage/CacheStorageStore.h
-index 353dfcc..6523857 100644
+index 353dfcc50a..6523857cdb 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageStore.h
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageStore.h
 @@ -32,17 +32,44 @@ namespace WebKit {
@@ -5699,7 +5699,7 @@ index 353dfcc..6523857 100644
  protected:
      CacheStorageStore() = default;
 diff --git a/Source/WebKit/NetworkProcess/storage/IDBStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/IDBStorageManager.cpp
-index d85bc69..3cb7609 100644
+index d85bc693a8..3cb7609d7f 100644
 --- a/Source/WebKit/NetworkProcess/storage/IDBStorageManager.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/IDBStorageManager.cpp
 @@ -217,6 +217,14 @@ bool IDBStorageManager::isActive() const
@@ -5746,7 +5746,7 @@ index d85bc69..3cb7609 100644
  
  void IDBStorageManager::handleLowMemoryWarning()
 diff --git a/Source/WebKit/NetworkProcess/storage/IDBStorageManager.h b/Source/WebKit/NetworkProcess/storage/IDBStorageManager.h
-index 39d1769..6bfc9af 100644
+index 39d1769503..6bfc9af517 100644
 --- a/Source/WebKit/NetworkProcess/storage/IDBStorageManager.h
 +++ b/Source/WebKit/NetworkProcess/storage/IDBStorageManager.h
 @@ -55,11 +55,12 @@ public:
@@ -5773,7 +5773,7 @@ index 39d1769..6bfc9af 100644
      String m_path;
      const CheckedRef<IDBStorageRegistry> m_registry;
 diff --git a/Source/WebKit/NetworkProcess/storage/LocalStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/LocalStorageManager.cpp
-index c4e65e0..3a90bb0 100644
+index c4e65e0f05..3a90bb04bd 100644
 --- a/Source/WebKit/NetworkProcess/storage/LocalStorageManager.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/LocalStorageManager.cpp
 @@ -113,6 +113,13 @@ bool LocalStorageManager::isActive() const
@@ -5791,7 +5791,7 @@ index c4e65e0..3a90bb0 100644
  {
      RefPtr memoryLocalStorage = dynamicDowncast<MemoryStorageArea>(m_localStorageArea);
 diff --git a/Source/WebKit/NetworkProcess/storage/LocalStorageManager.h b/Source/WebKit/NetworkProcess/storage/LocalStorageManager.h
-index e484b7b..b40c58b 100644
+index e484b7b497..b40c58b9ad 100644
 --- a/Source/WebKit/NetworkProcess/storage/LocalStorageManager.h
 +++ b/Source/WebKit/NetworkProcess/storage/LocalStorageManager.h
 @@ -52,6 +52,7 @@ public:
@@ -5803,7 +5803,7 @@ index e484b7b..b40c58b 100644
      void clearDataOnDisk();
      void close();
 diff --git a/Source/WebKit/NetworkProcess/storage/MemoryStorageArea.h b/Source/WebKit/NetworkProcess/storage/MemoryStorageArea.h
-index cca4e75..f3ebc8a 100644
+index cca4e75d01..f3ebc8ac62 100644
 --- a/Source/WebKit/NetworkProcess/storage/MemoryStorageArea.h
 +++ b/Source/WebKit/NetworkProcess/storage/MemoryStorageArea.h
 @@ -42,6 +42,7 @@ public:
@@ -5815,7 +5815,7 @@ index cca4e75..f3ebc8a 100644
      Ref<MemoryStorageArea> clone() const;
  
 diff --git a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp
-index 1d6637c..99618b1 100644
+index 1d6637c308..99618b16be 100644
 --- a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp
 @@ -44,6 +44,9 @@
@@ -6168,7 +6168,7 @@ index 1d6637c..99618b1 100644
  
      auto iterator = m_originStorageManagers.find(origin);
 diff --git a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.h b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.h
-index 8267c81..2a47185 100644
+index 8267c815c0..2a4718597f 100644
 --- a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.h
 +++ b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.h
 @@ -312,6 +312,8 @@ private:
@@ -6193,7 +6193,7 @@ index 8267c81..2a47185 100644
      RefPtr<FileSystemStorageHandleRegistry> m_fileSystemStorageHandleRegistry;
      const std::unique_ptr<StorageAreaRegistry> m_storageAreaRegistry;
 diff --git a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.messages.in b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.messages.in
-index d23efd9..74f0d80 100644
+index d23efd9ba1..74f0d80db3 100644
 --- a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.messages.in
 +++ b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.messages.in
 @@ -100,8 +100,8 @@
@@ -6208,7 +6208,7 @@ index d23efd9..74f0d80 100644
 +    [EnabledBy=AllowTestOnlyIPC] ResetQuotaUpdatedBasedOnUsageForTesting(struct WebCore::ClientOrigin origin)
  }
 diff --git a/Source/WebKit/NetworkProcess/storage/OriginQuotaManager.cpp b/Source/WebKit/NetworkProcess/storage/OriginQuotaManager.cpp
-index e36c243..bcc5d6d 100644
+index e36c243ca8..bcc5d6d0b2 100644
 --- a/Source/WebKit/NetworkProcess/storage/OriginQuotaManager.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/OriginQuotaManager.cpp
 @@ -27,6 +27,7 @@
@@ -6328,7 +6328,7 @@ index e36c243..bcc5d6d 100644
      handleRequests();
  }
 diff --git a/Source/WebKit/NetworkProcess/storage/OriginQuotaManager.h b/Source/WebKit/NetworkProcess/storage/OriginQuotaManager.h
-index 7215e7e..9ed9efb 100644
+index 7215e7eb50..9ed9efb7ff 100644
 --- a/Source/WebKit/NetworkProcess/storage/OriginQuotaManager.h
 +++ b/Source/WebKit/NetworkProcess/storage/OriginQuotaManager.h
 @@ -29,6 +29,9 @@
@@ -6385,7 +6385,7 @@ index 7215e7e..9ed9efb 100644
  
  } // namespace WebKit
 diff --git a/Source/WebKit/NetworkProcess/storage/OriginStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/OriginStorageManager.cpp
-index ecce98d..aa904bb 100644
+index ecce98d0b1..aa904bb0fb 100644
 --- a/Source/WebKit/NetworkProcess/storage/OriginStorageManager.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/OriginStorageManager.cpp
 @@ -89,6 +89,7 @@ public:
@@ -6484,7 +6484,7 @@ index ecce98d..aa904bb 100644
  {
      return defaultBucket().hasDataInMemory();
 diff --git a/Source/WebKit/NetworkProcess/storage/OriginStorageManager.h b/Source/WebKit/NetworkProcess/storage/OriginStorageManager.h
-index 527ab62..b52a7c2 100644
+index 527ab62f1d..b52a7c26a0 100644
 --- a/Source/WebKit/NetworkProcess/storage/OriginStorageManager.h
 +++ b/Source/WebKit/NetworkProcess/storage/OriginStorageManager.h
 @@ -63,7 +63,7 @@ class OriginStorageManager final : public CanMakeWeakPtr<OriginStorageManager>,
@@ -6513,7 +6513,7 @@ index 527ab62..b52a7c2 100644
      Markable<WallTime> m_originFileCreationTimestamp;
  #if PLATFORM(IOS_FAMILY)
 diff --git a/Source/WebKit/NetworkProcess/storage/SessionStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/SessionStorageManager.cpp
-index fda45c1..fe79096 100644
+index fda45c177d..fe79096ac3 100644
 --- a/Source/WebKit/NetworkProcess/storage/SessionStorageManager.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/SessionStorageManager.cpp
 @@ -47,6 +47,14 @@ bool SessionStorageManager::isActive() const
@@ -6532,7 +6532,7 @@ index fda45c1..fe79096 100644
  {
      return std::ranges::any_of(m_storageAreas.values(), [&](auto& storageArea) {
 diff --git a/Source/WebKit/NetworkProcess/storage/SessionStorageManager.h b/Source/WebKit/NetworkProcess/storage/SessionStorageManager.h
-index 588dc71..f37fc10 100644
+index 588dc71908..f37fc10c4e 100644
 --- a/Source/WebKit/NetworkProcess/storage/SessionStorageManager.h
 +++ b/Source/WebKit/NetworkProcess/storage/SessionStorageManager.h
 @@ -46,6 +46,7 @@ public:
@@ -6544,7 +6544,7 @@ index 588dc71..f37fc10 100644
      void connectionClosed(IPC::Connection::UniqueID);
      void removeNamespace(StorageNamespaceIdentifier);
 diff --git a/Source/WebKit/Platform/IPC/ArgumentCoders.h b/Source/WebKit/Platform/IPC/ArgumentCoders.h
-index 0d92fe3..39c4432 100644
+index 0d92fe33ad..39c4432691 100644
 --- a/Source/WebKit/Platform/IPC/ArgumentCoders.h
 +++ b/Source/WebKit/Platform/IPC/ArgumentCoders.h
 @@ -472,6 +472,12 @@ template<typename T, size_t inlineCapacity, typename OverflowHandler, size_t min
@@ -6574,7 +6574,7 @@ index 0d92fe3..39c4432 100644
          if (!hashMapSize)
              return std::nullopt;
 diff --git a/Source/WebKit/Platform/IPC/Decoder.cpp b/Source/WebKit/Platform/IPC/Decoder.cpp
-index 40d8819..1650bb0 100644
+index 40d8819fa9..1650bb0e8f 100644
 --- a/Source/WebKit/Platform/IPC/Decoder.cpp
 +++ b/Source/WebKit/Platform/IPC/Decoder.cpp
 @@ -50,6 +50,13 @@ static MallocSpan<uint8_t> copyBuffer(std::span<const uint8_t> buffer)
@@ -6592,7 +6592,7 @@ index 40d8819..1650bb0 100644
  {
      auto bufferCopy = copyBuffer(buffer);
 diff --git a/Source/WebKit/Platform/IPC/Decoder.h b/Source/WebKit/Platform/IPC/Decoder.h
-index 54f3e0e..6c4a0fa 100644
+index 54f3e0ef51..6c4a0fa7b3 100644
 --- a/Source/WebKit/Platform/IPC/Decoder.h
 +++ b/Source/WebKit/Platform/IPC/Decoder.h
 @@ -138,6 +138,24 @@ public:
@@ -6631,7 +6631,7 @@ index 54f3e0e..6c4a0fa 100644
  
      Vector<uint32_t> m_indicesOfObjectsFailingDecoding;
 diff --git a/Source/WebKit/PlatformThylacine.cmake b/Source/WebKit/PlatformThylacine.cmake
-index d58ae27..437e9be 100644
+index d58ae27028..437e9be00d 100644
 --- a/Source/WebKit/PlatformThylacine.cmake
 +++ b/Source/WebKit/PlatformThylacine.cmake
 @@ -28,6 +28,8 @@ list(APPEND WebKit_SOURCES
@@ -6681,7 +6681,7 @@ index d58ae27..437e9be 100644
      "${WEBKIT_DIR}/UIProcess/API/playstation"
      "${WEBKIT_DIR}/UIProcess/CoordinatedGraphics"
 diff --git a/Source/WebKit/Shared/AuxiliaryProcess.h b/Source/WebKit/Shared/AuxiliaryProcess.h
-index 637e3d9..597df50 100644
+index 637e3d973c..597df50952 100644
 --- a/Source/WebKit/Shared/AuxiliaryProcess.h
 +++ b/Source/WebKit/Shared/AuxiliaryProcess.h
 @@ -89,6 +89,9 @@ public:
@@ -6695,7 +6695,7 @@ index 637e3d9..597df50 100644
  
  #if PLATFORM(COCOA)
 diff --git a/Source/WebKit/Shared/AuxiliaryProcess.messages.in b/Source/WebKit/Shared/AuxiliaryProcess.messages.in
-index e66188b..9eb0459 100644
+index e66188b440..9eb045983b 100644
 --- a/Source/WebKit/Shared/AuxiliaryProcess.messages.in
 +++ b/Source/WebKit/Shared/AuxiliaryProcess.messages.in
 @@ -30,6 +30,9 @@ messages -> AuxiliaryProcess WantsDispatchMessage {
@@ -6709,7 +6709,7 @@ index e66188b..9eb0459 100644
  #if ENABLE(CFPREFS_DIRECT_MODE)
      [DeferSendingIfSuspendedWithCoalescingKeys=(domain, key)] PreferenceDidUpdate(String domain, String key, std::optional<String> encodedValue)
 diff --git a/Source/WebKit/Shared/NetworkProcessConnectionParameters.h b/Source/WebKit/Shared/NetworkProcessConnectionParameters.h
-index 054cc8f..cd608d0 100644
+index 054cc8f663..cd608d0e39 100644
 --- a/Source/WebKit/Shared/NetworkProcessConnectionParameters.h
 +++ b/Source/WebKit/Shared/NetworkProcessConnectionParameters.h
 @@ -45,6 +45,9 @@ struct NetworkProcessConnectionParameters {
@@ -6723,7 +6723,7 @@ index 054cc8f..cd608d0 100644
  
  } // namespace WebKit
 diff --git a/Source/WebKit/Shared/NetworkProcessConnectionParameters.serialization.in b/Source/WebKit/Shared/NetworkProcessConnectionParameters.serialization.in
-index 1d1252b..e5c03aa 100644
+index 1d1252b8f4..e5c03aa13b 100644
 --- a/Source/WebKit/Shared/NetworkProcessConnectionParameters.serialization.in
 +++ b/Source/WebKit/Shared/NetworkProcessConnectionParameters.serialization.in
 @@ -30,4 +30,7 @@ struct WebKit::NetworkProcessConnectionParameters {
@@ -6735,7 +6735,7 @@ index 1d1252b..e5c03aa 100644
 +#endif
  };
 diff --git a/Source/WebKit/Shared/WebBackForwardListFrameItem.cpp b/Source/WebKit/Shared/WebBackForwardListFrameItem.cpp
-index dbf795c..b508cc6 100644
+index dbf795c434..b508cc679a 100644
 --- a/Source/WebKit/Shared/WebBackForwardListFrameItem.cpp
 +++ b/Source/WebKit/Shared/WebBackForwardListFrameItem.cpp
 @@ -47,15 +47,25 @@ WebBackForwardListFrameItem::WebBackForwardListFrameItem(WebBackForwardListItem&
@@ -6785,7 +6785,7 @@ index dbf795c..b508cc6 100644
  {
      m_frameState->frameID = newFrameID;
 diff --git a/Source/WebKit/Shared/WebBackForwardListFrameItem.h b/Source/WebKit/Shared/WebBackForwardListFrameItem.h
-index abca699..05ce434 100644
+index abca699d87..05ce434c5d 100644
 --- a/Source/WebKit/Shared/WebBackForwardListFrameItem.h
 +++ b/Source/WebKit/Shared/WebBackForwardListFrameItem.h
 @@ -67,6 +67,10 @@ public:
@@ -6800,7 +6800,7 @@ index abca699..05ce434 100644
      void NODELETE updateFrameID(WebCore::FrameIdentifier);
  
 diff --git a/Source/WebKit/Shared/WebBackForwardListItem.cpp b/Source/WebKit/Shared/WebBackForwardListItem.cpp
-index a21607f..f3ababa 100644
+index a21607f284..f3ababac9b 100644
 --- a/Source/WebKit/Shared/WebBackForwardListItem.cpp
 +++ b/Source/WebKit/Shared/WebBackForwardListItem.cpp
 @@ -34,6 +34,8 @@
@@ -6985,7 +6985,7 @@ index a21607f..f3ababa 100644
  {
      for (auto& child : frameState.children) {
 diff --git a/Source/WebKit/Shared/WebBackForwardListItem.h b/Source/WebKit/Shared/WebBackForwardListItem.h
-index c3e86cd..064ac3d 100644
+index c3e86cd177..064ac3d6f1 100644
 --- a/Source/WebKit/Shared/WebBackForwardListItem.h
 +++ b/Source/WebKit/Shared/WebBackForwardListItem.h
 @@ -44,6 +44,9 @@ class SuspendedPageProxy;
@@ -7064,7 +7064,7 @@ index c3e86cd..064ac3d 100644
      const RefPtr<BrowsingContextGroup> m_browsingContextGroup;
  #if PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE)
 diff --git a/Source/WebKit/Shared/WebProcessCreationParameters.h b/Source/WebKit/Shared/WebProcessCreationParameters.h
-index af57b97..b39241c 100644
+index af57b978bb..b39241cd87 100644
 --- a/Source/WebKit/Shared/WebProcessCreationParameters.h
 +++ b/Source/WebKit/Shared/WebProcessCreationParameters.h
 @@ -198,6 +198,10 @@ struct WebProcessCreationParameters {
@@ -7079,7 +7079,7 @@ index af57b97..b39241c 100644
      bool isServiceWorkerProcess { false };
      UnixFileDescriptor hostClientFileDescriptor;
 diff --git a/Source/WebKit/Shared/WebProcessCreationParameters.serialization.in b/Source/WebKit/Shared/WebProcessCreationParameters.serialization.in
-index c85c399..16f2798 100644
+index c85c399b31..16f2798d89 100644
 --- a/Source/WebKit/Shared/WebProcessCreationParameters.serialization.in
 +++ b/Source/WebKit/Shared/WebProcessCreationParameters.serialization.in
 @@ -135,6 +135,10 @@ using WebCore::SystemSettings::State = WebCore::SystemSettingsState;
@@ -7093,9 +7093,9 @@ index c85c399..16f2798 100644
  #if USE(WPE_RENDERER)
      bool isServiceWorkerProcess;
      UnixFileDescriptor hostClientFileDescriptor;
-diff --git b/Source/WebKit/Shared/thylacine/KernelCall.h b/Source/WebKit/Shared/thylacine/KernelCall.h
+diff --git a/Source/WebKit/Shared/thylacine/KernelCall.h b/Source/WebKit/Shared/thylacine/KernelCall.h
 new file mode 100644
-index 0000000..af1e09f
+index 0000000000..af1e09f1cb
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/KernelCall.h
 @@ -0,0 +1,83 @@
@@ -7182,9 +7182,9 @@ index 0000000..af1e09f
 +} // namespace WebKit::KernelCall
 +
 +#endif
-diff --git b/Source/WebKit/Shared/thylacine/LinuxStandIns.cpp b/Source/WebKit/Shared/thylacine/LinuxStandIns.cpp
+diff --git a/Source/WebKit/Shared/thylacine/LinuxStandIns.cpp b/Source/WebKit/Shared/thylacine/LinuxStandIns.cpp
 new file mode 100644
-index 0000000..1ed3dfd
+index 0000000000..1ed3dfde4b
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/LinuxStandIns.cpp
 @@ -0,0 +1,149 @@
@@ -7337,9 +7337,9 @@ index 0000000..1ed3dfd
 +}
 +
 +} // namespace WebKit::LinuxStandIns
-diff --git b/Source/WebKit/Shared/thylacine/OwnOrigin.h b/Source/WebKit/Shared/thylacine/OwnOrigin.h
+diff --git a/Source/WebKit/Shared/thylacine/OwnOrigin.h b/Source/WebKit/Shared/thylacine/OwnOrigin.h
 new file mode 100644
-index 0000000..a85ebba
+index 0000000000..a85ebbaf12
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/OwnOrigin.h
 @@ -0,0 +1,63 @@
@@ -7406,9 +7406,9 @@ index 0000000..a85ebba
 +}
 +
 +} // namespace WebKit
-diff --git b/Source/WebKit/Shared/thylacine/ProcessStart.cpp b/Source/WebKit/Shared/thylacine/ProcessStart.cpp
+diff --git a/Source/WebKit/Shared/thylacine/ProcessStart.cpp b/Source/WebKit/Shared/thylacine/ProcessStart.cpp
 new file mode 100644
-index 0000000..23206bd
+index 0000000000..23206bd50b
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/ProcessStart.cpp
 @@ -0,0 +1,96 @@
@@ -7508,9 +7508,9 @@ index 0000000..23206bd
 +} // namespace NetworkProcessStart
 +
 +} // namespace WebKit
-diff --git b/Source/WebKit/Shared/thylacine/ProcessStart.h b/Source/WebKit/Shared/thylacine/ProcessStart.h
+diff --git a/Source/WebKit/Shared/thylacine/ProcessStart.h b/Source/WebKit/Shared/thylacine/ProcessStart.h
 new file mode 100644
-index 0000000..da19b64
+index 0000000000..da19b6475f
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/ProcessStart.h
 @@ -0,0 +1,101 @@
@@ -7615,9 +7615,9 @@ index 0000000..da19b64
 +
 +} // namespace WebKit::LinuxStandIns
 +#endif
-diff --git b/Source/WebKit/Shared/thylacine/RequestSite.h b/Source/WebKit/Shared/thylacine/RequestSite.h
+diff --git a/Source/WebKit/Shared/thylacine/RequestSite.h b/Source/WebKit/Shared/thylacine/RequestSite.h
 new file mode 100644
-index 0000000..507eb8e
+index 0000000000..507eb8e1f9
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/RequestSite.h
 @@ -0,0 +1,43 @@
@@ -7664,9 +7664,9 @@ index 0000000..507eb8e
 +}
 +
 +} // namespace WebKit
-diff --git b/Source/WebKit/Shared/thylacine/SizeInMemory.h b/Source/WebKit/Shared/thylacine/SizeInMemory.h
+diff --git a/Source/WebKit/Shared/thylacine/SizeInMemory.h b/Source/WebKit/Shared/thylacine/SizeInMemory.h
 new file mode 100644
-index 0000000..ea34352
+index 0000000000..ea34352511
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/SizeInMemory.h
 @@ -0,0 +1,125 @@
@@ -7795,9 +7795,9 @@ index 0000000..ea34352
 +}
 +
 +} // namespace WebKit
-diff --git b/Source/WebKit/Shared/thylacine/WorkerOwnership.h b/Source/WebKit/Shared/thylacine/WorkerOwnership.h
+diff --git a/Source/WebKit/Shared/thylacine/WorkerOwnership.h b/Source/WebKit/Shared/thylacine/WorkerOwnership.h
 new file mode 100644
-index 0000000..2216b58
+index 0000000000..2216b58c04
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/WorkerOwnership.h
 @@ -0,0 +1,63 @@
@@ -7865,7 +7865,7 @@ index 0000000..2216b58
 +
 +} // namespace WebKit::WorkerOwnership
 diff --git a/Source/WebKit/UIProcess/API/APINavigation.cpp b/Source/WebKit/UIProcess/API/APINavigation.cpp
-index 2617848..886c4f5 100644
+index 26178487d7..886c4f5c14 100644
 --- a/Source/WebKit/UIProcess/API/APINavigation.cpp
 +++ b/Source/WebKit/UIProcess/API/APINavigation.cpp
 @@ -77,6 +77,9 @@ Navigation::Navigation(WebCore::ProcessIdentifier processID, Ref<WebBackForwardL
@@ -7891,7 +7891,7 @@ index 2617848..886c4f5 100644
  
  bool Navigation::isRequestFromClientOrUserInput() const
 diff --git a/Source/WebKit/UIProcess/API/APINavigation.h b/Source/WebKit/UIProcess/API/APINavigation.h
-index cdfc8a9..a47079f 100644
+index cdfc8a9141..a47079f0a8 100644
 --- a/Source/WebKit/UIProcess/API/APINavigation.h
 +++ b/Source/WebKit/UIProcess/API/APINavigation.h
 @@ -151,6 +151,17 @@ public:
@@ -7924,7 +7924,7 @@ index cdfc8a9..a47079f 100644
      RefPtr<WebKit::WebBackForwardListItem> m_reloadItem;
      std::optional<WebCore::FrameLoadType> m_backForwardFrameLoadType;
 diff --git a/Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h b/Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h
-index a774a75..e38ed23 100644
+index a774a75dce..e38ed2329b 100644
 --- a/Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h
 +++ b/Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h
 @@ -25,11 +25,27 @@
@@ -7957,7 +7957,7 @@ index a774a75..e38ed23 100644
 +
  } // namespace WebKit
 diff --git a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
-index 9542d43..9f69a71 100644
+index 9542d43d2c..9f69a71c29 100644
 --- a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 +++ b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 @@ -28,6 +28,10 @@
@@ -8302,7 +8302,7 @@ index 9542d43..9f69a71 100644
  
      RunLoop::mainSingleton().dispatch([protectedThis = Ref { *this }, child, server = WTF::move(socketPair.server)] mutable {
 diff --git a/Source/WebKit/UIProcess/Network/NetworkProcessProxy.cpp b/Source/WebKit/UIProcess/Network/NetworkProcessProxy.cpp
-index f5db2f7..e46b917 100644
+index f5db2f7972..e46b9176c5 100644
 --- a/Source/WebKit/UIProcess/Network/NetworkProcessProxy.cpp
 +++ b/Source/WebKit/UIProcess/Network/NetworkProcessProxy.cpp
 @@ -347,6 +347,9 @@ void NetworkProcessProxy::getNetworkProcessConnection(WebProcessProxy& webProces
@@ -8361,7 +8361,7 @@ index f5db2f7..e46b917 100644
  
      auto& pair = m_allowedFirstPartiesForCookies.ensure(webProcessProxy, [] {
 diff --git a/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp b/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp
-index 097b2e9..295db51 100644
+index 097b2e9a3e..295db5141b 100644
 --- a/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/ProvisionalPageProxy.cpp
 @@ -188,6 +188,12 @@ ProvisionalPageProxy::~ProvisionalPageProxy()
@@ -8428,7 +8428,7 @@ index 097b2e9..295db51 100644
          page->backForwardGoToItemShared(identifier, WTF::move(completionHandler));
      else
 diff --git a/Source/WebKit/UIProcess/VisitedLinkStore.cpp b/Source/WebKit/UIProcess/VisitedLinkStore.cpp
-index 32bedd7..b93db68 100644
+index 32bedd75c3..b93db68e2f 100644
 --- a/Source/WebKit/UIProcess/VisitedLinkStore.cpp
 +++ b/Source/WebKit/UIProcess/VisitedLinkStore.cpp
 @@ -100,8 +100,14 @@ void VisitedLinkStore::removeAll()
@@ -8448,7 +8448,7 @@ index 32bedd7..b93db68 100644
          if (!page || !page->addsVisitedLinks())
              return;
 diff --git a/Source/WebKit/UIProcess/VisitedLinkStore.h b/Source/WebKit/UIProcess/VisitedLinkStore.h
-index 9315e87..b7fdbbe 100644
+index 9315e8702b..b7fdbbec7c 100644
 --- a/Source/WebKit/UIProcess/VisitedLinkStore.h
 +++ b/Source/WebKit/UIProcess/VisitedLinkStore.h
 @@ -65,7 +65,7 @@ private:
@@ -8461,7 +8461,7 @@ index 9315e87..b7fdbbe 100644
      void sendStoreHandleToProcess(WebProcessProxy&);
  
 diff --git a/Source/WebKit/UIProcess/WebBackForwardList.cpp b/Source/WebKit/UIProcess/WebBackForwardList.cpp
-index e8bbbf5..6b86894 100644
+index e8bbbf5eb2..6b868940af 100644
 --- a/Source/WebKit/UIProcess/WebBackForwardList.cpp
 +++ b/Source/WebKit/UIProcess/WebBackForwardList.cpp
 @@ -590,6 +590,9 @@ void WebBackForwardList::restoreFromState(BackForwardListState backForwardListSt
@@ -8825,7 +8825,7 @@ index e8bbbf5..6b86894 100644
          completionHandler(nullptr);
  }
 diff --git a/Source/WebKit/UIProcess/WebBackForwardList.h b/Source/WebKit/UIProcess/WebBackForwardList.h
-index f1c2a0f..ad09973 100644
+index f1c2a0ff36..ad09973b6b 100644
 --- a/Source/WebKit/UIProcess/WebBackForwardList.h
 +++ b/Source/WebKit/UIProcess/WebBackForwardList.h
 @@ -44,6 +44,7 @@ namespace WebKit {
@@ -8883,7 +8883,7 @@ index f1c2a0f..ad09973 100644
  };
  
 diff --git a/Source/WebKit/UIProcess/WebLockRegistryProxy.cpp b/Source/WebKit/UIProcess/WebLockRegistryProxy.cpp
-index 72b27ed..5a3f92f 100644
+index 72b27edc01..5a3f92f175 100644
 --- a/Source/WebKit/UIProcess/WebLockRegistryProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebLockRegistryProxy.cpp
 @@ -27,6 +27,9 @@
@@ -8947,7 +8947,7 @@ index 72b27ed..5a3f92f 100644
          dataStore->webLockRegistry().clientIsGoingAway(m_process->sessionID(), WTF::move(clientOrigin), clientID);
  }
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index a3ca585..fdb5d7e 100644
+index a3ca585a3d..fdb5d7e024 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
 @@ -26,6 +26,9 @@
@@ -9796,7 +9796,7 @@ index a3ca585..fdb5d7e 100644
          return;
      protect(backForwardCache())->removeEntry(*item);
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.h b/Source/WebKit/UIProcess/WebPageProxy.h
-index 1bfa824..253af5b 100644
+index 1bfa8247f6..253af5b2e9 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.h
 +++ b/Source/WebKit/UIProcess/WebPageProxy.h
 @@ -3533,6 +3533,11 @@ private:
@@ -9823,7 +9823,7 @@ index 1bfa824..253af5b 100644
      unsigned m_recentCrashCount { 0 };
  
 diff --git a/Source/WebKit/UIProcess/WebPreferences.cpp b/Source/WebKit/UIProcess/WebPreferences.cpp
-index c5dc3c6..f8ff89d 100644
+index c5dc3c6822..f8ff89d6d4 100644
 --- a/Source/WebKit/UIProcess/WebPreferences.cpp
 +++ b/Source/WebKit/UIProcess/WebPreferences.cpp
 @@ -58,9 +58,11 @@ Ref<WebPreferences> WebPreferences::create(const String& identifier, const Strin
@@ -9839,7 +9839,7 @@ index c5dc3c6..f8ff89d 100644
  }
  
 diff --git a/Source/WebKit/UIProcess/WebProcessPool.cpp b/Source/WebKit/UIProcess/WebProcessPool.cpp
-index 3b284fd..4afa78a 100644
+index 3b284fd8c1..4afa78ab56 100644
 --- a/Source/WebKit/UIProcess/WebProcessPool.cpp
 +++ b/Source/WebKit/UIProcess/WebProcessPool.cpp
 @@ -25,6 +25,9 @@
@@ -10033,7 +10033,7 @@ index 3b284fd..4afa78a 100644
      bool doingAnAutomaticProcessSwap = processSwapRequestedByClient == ProcessSwapRequestedByClient::No && process.ptr() != sourceProcess.ptr();
      Ref configuration = this->configuration();
 diff --git a/Source/WebKit/UIProcess/WebProcessPool.h b/Source/WebKit/UIProcess/WebProcessPool.h
-index cad2f07..dc52697 100644
+index cad2f07df6..dc526974a8 100644
 --- a/Source/WebKit/UIProcess/WebProcessPool.h
 +++ b/Source/WebKit/UIProcess/WebProcessPool.h
 @@ -631,7 +631,21 @@ public:
@@ -10059,7 +10059,7 @@ index cad2f07..dc52697 100644
      void platformInitialize(NeedsGlobalStaticInitialization);
  
 diff --git a/Source/WebKit/UIProcess/WebProcessProxy.cpp b/Source/WebKit/UIProcess/WebProcessProxy.cpp
-index 15b71da..bdf1ad0 100644
+index 15b71daa82..bdf1ad0b6c 100644
 --- a/Source/WebKit/UIProcess/WebProcessProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebProcessProxy.cpp
 @@ -25,6 +25,9 @@
@@ -10149,7 +10149,7 @@ index 15b71da..bdf1ad0 100644
      ASSERT(!workerInformation);
  
 diff --git a/Source/WebKit/UIProcess/WebProcessProxy.h b/Source/WebKit/UIProcess/WebProcessProxy.h
-index 1fe271c..e5a7adc 100644
+index 1fe271c1bc..e5a7adcb7e 100644
 --- a/Source/WebKit/UIProcess/WebProcessProxy.h
 +++ b/Source/WebKit/UIProcess/WebProcessProxy.h
 @@ -56,6 +56,9 @@
@@ -10225,7 +10225,7 @@ index 1fe271c..e5a7adc 100644
      EnhancedSecurity m_enhancedSecurity { EnhancedSecurity::Disabled };
      WebCore::CrossOriginMode m_crossOriginMode { WebCore::CrossOriginMode::Shared };
 diff --git a/Source/WebKit/UIProcess/WebURLSchemeHandler.cpp b/Source/WebKit/UIProcess/WebURLSchemeHandler.cpp
-index 447e3dc..ea4c448 100644
+index 447e3dc41f..ea4c448c90 100644
 --- a/Source/WebKit/UIProcess/WebURLSchemeHandler.cpp
 +++ b/Source/WebKit/UIProcess/WebURLSchemeHandler.cpp
 @@ -43,6 +43,9 @@ WebURLSchemeHandler::~WebURLSchemeHandler()
@@ -10239,7 +10239,7 @@ index 447e3dc..ea4c448 100644
      ASSERT(result.isNewEntry);
  
 diff --git a/Source/WebKit/UIProcess/WebURLSchemeHandler.h b/Source/WebKit/UIProcess/WebURLSchemeHandler.h
-index c4021a4..724971e 100644
+index c4021a4b98..724971e516 100644
 --- a/Source/WebKit/UIProcess/WebURLSchemeHandler.h
 +++ b/Source/WebKit/UIProcess/WebURLSchemeHandler.h
 @@ -63,6 +63,10 @@ protected:
@@ -10254,7 +10254,7 @@ index c4021a4..724971e 100644
      virtual void platformStopTask(WebPageProxy&, WebURLSchemeTask&) = 0;
      virtual void platformTaskCompleted(WebURLSchemeTask&) { };
 diff --git a/Source/WebKit/UIProcess/WebURLSchemeTask.h b/Source/WebKit/UIProcess/WebURLSchemeTask.h
-index 28b78d8..a229e16 100644
+index 28b78d8fe9..a229e168aa 100644
 --- a/Source/WebKit/UIProcess/WebURLSchemeTask.h
 +++ b/Source/WebKit/UIProcess/WebURLSchemeTask.h
 @@ -98,6 +98,9 @@ public:
@@ -10268,7 +10268,7 @@ index 28b78d8..a229e16 100644
  
      const Ref<WebURLSchemeHandler> m_urlSchemeHandler;
 diff --git a/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStore.cpp b/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStore.cpp
-index b7d5524..08f784b 100644
+index b7d5524fcd..08f784b8fe 100644
 --- a/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStore.cpp
 +++ b/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStore.cpp
 @@ -25,6 +25,9 @@
@@ -10294,7 +10294,7 @@ index b7d5524..08f784b 100644
          if (!updatedRequest.hasHTTPHeaderField(WebCore::HTTPHeaderName::UserAgent))
              updatedRequest.setHTTPUserAgent(initiatingPage->userAgentForURL(downloadProxy.request().url()));
 diff --git a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
-index ea32e36..3d62e79 100644
+index ea32e368e7..3d62e796ff 100644
 --- a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
 +++ b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
 @@ -26,6 +26,12 @@
@@ -10647,7 +10647,7 @@ index ea32e36..3d62e79 100644
  
  String WebsiteDataStore::defaultCookieStorageFile(const String& baseDataDirectory)
 diff --git a/Source/WebKit/UIProcess/playstation/WebPageProxyPlayStation.cpp b/Source/WebKit/UIProcess/playstation/WebPageProxyPlayStation.cpp
-index 076d3c4..92cf077 100644
+index 076d3c4f87..92cf077c99 100644
 --- a/Source/WebKit/UIProcess/playstation/WebPageProxyPlayStation.cpp
 +++ b/Source/WebKit/UIProcess/playstation/WebPageProxyPlayStation.cpp
 @@ -36,11 +36,22 @@
@@ -10673,9 +10673,9 @@ index 076d3c4..92cf077 100644
  }
  
  #if USE(LIBWPE)
-diff --git b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp
+diff --git a/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp
 new file mode 100644
-index 0000000..c2e01b9
+index 0000000000..c2e01b9285
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp
 @@ -0,0 +1,225 @@
@@ -10904,9 +10904,9 @@ index 0000000..c2e01b9
 +}
 +
 +} // namespace WebKit
-diff --git b/Source/WebKit/UIProcess/thylacine/LocalFileReader.h b/Source/WebKit/UIProcess/thylacine/LocalFileReader.h
+diff --git a/Source/WebKit/UIProcess/thylacine/LocalFileReader.h b/Source/WebKit/UIProcess/thylacine/LocalFileReader.h
 new file mode 100644
-index 0000000..a4da979
+index 0000000000..a4da979566
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/LocalFileReader.h
 @@ -0,0 +1,69 @@
@@ -10979,9 +10979,9 @@ index 0000000..a4da979
 +};
 +
 +} // namespace WebKit
-diff --git b/Source/WebKit/UIProcess/thylacine/LocalPlace.cpp b/Source/WebKit/UIProcess/thylacine/LocalPlace.cpp
+diff --git a/Source/WebKit/UIProcess/thylacine/LocalPlace.cpp b/Source/WebKit/UIProcess/thylacine/LocalPlace.cpp
 new file mode 100644
-index 0000000..667ca83
+index 0000000000..667ca83230
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/LocalPlace.cpp
 @@ -0,0 +1,112 @@
@@ -11097,9 +11097,9 @@ index 0000000..667ca83
 +}
 +
 +} // namespace WebKit
-diff --git b/Source/WebKit/UIProcess/thylacine/LocalPlace.h b/Source/WebKit/UIProcess/thylacine/LocalPlace.h
+diff --git a/Source/WebKit/UIProcess/thylacine/LocalPlace.h b/Source/WebKit/UIProcess/thylacine/LocalPlace.h
 new file mode 100644
-index 0000000..76d048d
+index 0000000000..76d048dd56
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/LocalPlace.h
 @@ -0,0 +1,66 @@
@@ -11169,9 +11169,9 @@ index 0000000..76d048d
 +};
 +
 +} // namespace WebKit
-diff --git b/Source/WebKit/UIProcess/thylacine/NavigationIdentifierPolicy.h b/Source/WebKit/UIProcess/thylacine/NavigationIdentifierPolicy.h
+diff --git a/Source/WebKit/UIProcess/thylacine/NavigationIdentifierPolicy.h b/Source/WebKit/UIProcess/thylacine/NavigationIdentifierPolicy.h
 new file mode 100644
-index 0000000..872654c
+index 0000000000..872654cd91
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/NavigationIdentifierPolicy.h
 @@ -0,0 +1,86 @@
@@ -11262,7 +11262,7 @@ index 0000000..872654c
 +
 +} // namespace WebKit
 diff --git a/Source/WebKit/UIProcess/thylacine/WebProcessPoolThylacine.cpp b/Source/WebKit/UIProcess/thylacine/WebProcessPoolThylacine.cpp
-index 3c650b3..c147b25 100644
+index 3c650b33d6..c147b25589 100644
 --- a/Source/WebKit/UIProcess/thylacine/WebProcessPoolThylacine.cpp
 +++ b/Source/WebKit/UIProcess/thylacine/WebProcessPoolThylacine.cpp
 @@ -29,9 +29,40 @@
@@ -11319,7 +11319,7 @@ index 3c650b3..c147b25 100644
  
  void WebProcessPool::platformInvalidateContext()
 diff --git a/Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.cpp b/Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.cpp
-index 66e20a0..7085344 100644
+index 66e20a0c2a..7085344bf0 100644
 --- a/Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.cpp
 +++ b/Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.cpp
 @@ -32,6 +32,14 @@
@@ -11516,7 +11516,7 @@ index 66e20a0..7085344 100644
  
  }
 diff --git a/Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.h b/Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.h
-index 2dbd13e..6b94c0d 100644
+index 2dbd13ed7e..6b94c0d5bc 100644
 --- a/Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.h
 +++ b/Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.h
 @@ -29,6 +29,10 @@
@@ -11557,7 +11557,7 @@ index 2dbd13e..6b94c0d 100644
      HashCountedSet<WebCore::DOMCacheIdentifier> m_connectedIdentifierCounters WTF_GUARDED_BY_LOCK(m_connectionLock);
      HashCountedSet<WebCore::ClientOrigin> m_clientOriginLockRequestCounters WTF_GUARDED_BY_LOCK(m_connectionLock);
 diff --git a/Source/WebKit/WebProcess/WebPage/VisitedLinkTableController.cpp b/Source/WebKit/WebProcess/WebPage/VisitedLinkTableController.cpp
-index 04a24e8..7944ff3 100644
+index 04a24e8555..7944ff3422 100644
 --- a/Source/WebKit/WebProcess/WebPage/VisitedLinkTableController.cpp
 +++ b/Source/WebKit/WebProcess/WebPage/VisitedLinkTableController.cpp
 @@ -72,6 +72,10 @@ VisitedLinkTableController::~VisitedLinkTableController()
@@ -11598,7 +11598,7 @@ index 04a24e8..7944ff3 100644
      invalidateStylesForAllLinks();
  }
 diff --git a/Source/WebKit/WebProcess/WebPage/VisitedLinkTableController.h b/Source/WebKit/WebProcess/WebPage/VisitedLinkTableController.h
-index 8c6ab18..100ad01 100644
+index 8c6ab18095..100ad018d1 100644
 --- a/Source/WebKit/WebProcess/WebPage/VisitedLinkTableController.h
 +++ b/Source/WebKit/WebProcess/WebPage/VisitedLinkTableController.h
 @@ -30,6 +30,7 @@
@@ -11620,7 +11620,7 @@ index 8c6ab18..100ad01 100644
  
  } // namespace WebKit
 diff --git a/Source/WebKit/WebProcess/WebPage/WebPage.cpp b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
-index 85a7fc3..076fb19 100644
+index 85a7fc37c4..076fb191e3 100644
 --- a/Source/WebKit/WebProcess/WebPage/WebPage.cpp
 +++ b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
 @@ -5370,8 +5370,10 @@ void WebPage::updatePreferences(const WebPreferencesStore& store)
@@ -11652,7 +11652,7 @@ index 85a7fc3..076fb19 100644
      m_identifierToURLSchemeHandlerProxyMap.add(handlerIdentifier, Ref { schemeResult.iterator->value }.get());
  }
 diff --git a/Source/WebKit/WebProcess/WebProcess.cpp b/Source/WebKit/WebProcess/WebProcess.cpp
-index a2e5585..828a7d1 100644
+index a2e5585db6..828a7d1861 100644
 --- a/Source/WebKit/WebProcess/WebProcess.cpp
 +++ b/Source/WebKit/WebProcess/WebProcess.cpp
 @@ -1353,7 +1353,7 @@ void WebProcess::setInjectedBundleParameters(std::span<const uint8_t> value)
@@ -11665,7 +11665,7 @@ index a2e5585..828a7d1 100644
      // In this particular case, the network process can be terminated by the UI process while the
      // Web process is still initializing, so we always want to exit instead of crashing. This can
 diff --git a/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp b/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
-index 79a2428..e6f86b0 100644
+index 79a242877e..e6f86b0307 100644
 --- a/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
 +++ b/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
 @@ -27,27 +27,57 @@
@@ -11745,9 +11745,9 @@ index 79a2428..e6f86b0 100644
      return AuxiliaryProcessMain<WebProcessMainThylacine>(argc, argv);
  }
  
-diff --git b/Source/WebKit/WebProcess/thylacine/WebProcessThylacine.cpp b/Source/WebKit/WebProcess/thylacine/WebProcessThylacine.cpp
+diff --git a/Source/WebKit/WebProcess/thylacine/WebProcessThylacine.cpp b/Source/WebKit/WebProcess/thylacine/WebProcessThylacine.cpp
 new file mode 100644
-index 0000000..1f665ec
+index 0000000000..1f665ecf90
 --- /dev/null
 +++ b/Source/WebKit/WebProcess/thylacine/WebProcessThylacine.cpp
 @@ -0,0 +1,116 @@
@@ -11868,7 +11868,7 @@ index 0000000..1f665ec
 +
 +} // namespace WebKit
 diff --git a/Tools/PagePaint/pagepaint.cpp b/Tools/PagePaint/pagepaint.cpp
-index e75f195..49c61f9 100644
+index e75f195732..49c61f993a 100644
 --- a/Tools/PagePaint/pagepaint.cpp
 +++ b/Tools/PagePaint/pagepaint.cpp
 @@ -23,7 +23,7 @@
@@ -11997,3 +11997,6 @@ index e75f195..49c61f9 100644
 +    WebKit::endEngine();
      return job.result;
  }
+-- 
+2.43.0
+

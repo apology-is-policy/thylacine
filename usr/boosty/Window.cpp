@@ -1,57 +1,42 @@
 #include "config.h"
 #include "Window.h"
 
-#include "Keys.h"
-
 #include "Address.h"
 #include "Ink.h"
-#include <WebKit/WKClipboardThylacine.h>
-#include <WebKit/WKContextPrivateThylacine.h>
-#include <WebKit/WKPageDragThylacine.h>
 #include <WebKit/WKEvent.h>
 #include <WebKit/WKEventPlayStation.h>
-#include <WebKit/WKPageListThylacine.h>
-#include <WebKit/WKPageConfigurationRef.h>
 #include <WebKit/WKPagePrivate.h>
 #include <WebKit/WKPagePrivatePlayStation.h>
 #include <WebKit/WKPagePrivateThylacine.h>
 #include <WebKit/WKRunLoop.h>
-#include <WebKit/WKString.h>
-#include <algorithm>
 #include <stdio.h>
-#include <utility>
 #include <wtf/RunLoop.h>
 #include <wtf/text/MakeString.h>
 
 namespace Boosty {
 using Button = Event::Button;
 
+// Places on the keyboard, evdev's numbers.
+enum Key : uint16_t {
+    Escape = 1, Digit1 = 2, Digit8 = 9, Digit9 = 10, Digit0 = 11, Minus = 12, Equal = 13, Backspace = 14, TabKey = 15, Enter = 28,
+    F5 = 63, F6 = 64, KeypadMinus = 74, KeypadPlus = 78, KeypadEnter = 96, Home = 102, PageUp = 104, Left = 105, Right = 106, End = 107, PageDown = 109, Delete = 111
+};
+
+// The letter on a key that is pressed with Control, which most layouts turn into a control character.
+static char16_t letterOf(const Event& event)
+{
+    if (event.character && event.character <= 26)
+        return 'a' + event.character - 1;
+    return event.character < 0x80 ? toASCIILower(static_cast<char16_t>(event.character)) : 0;
+}
+
 Window::Window(WKPageConfigurationRef configuration, const Colors& colors)
     : m_configuration(configuration)
     , m_colors(colors)
-    , m_roomTimer(RunLoop::mainSingleton(), "Boosty: room for another page"_s, [this] { makeRoom(); })
-    , m_wakeTimer(RunLoop::mainSingleton(), "Boosty: a page that was put aside"_s, [this] { wakeCurrent(); })
-    , m_pasteTimer(RunLoop::mainSingleton(), "Boosty: what the clipboard holds"_s, [this] { pasteTakesLong(); })
 {
-    WKClipboardSetDidCopyCallback([](WKStringRef text, const void* info) {
-        const_cast<Window*>(static_cast<const Window*>(info))->pageCopied(text ? toString(text) : String { });
-    }, this);
-    WKContextSetMemoryIsShortCallback([](const void* info) {
-        const_cast<Window*>(static_cast<const Window*>(info))->m_roomTimer.startOneShot(0_s);
-    }, this);
 }
 
-Window::~Window()
-{
-    WKClipboardSetDidCopyCallback(nullptr, nullptr);
-    WKContextSetMemoryIsShortCallback(nullptr, nullptr);
-    *m_self = nullptr;
-    // Each of these gives the answers that it still owes, and they reach the rest of the window.
-    closeMenu();
-    m_finder = nullptr;
-    auto tabs = std::exchange(m_tabs, { });
-    tabs.clear();
-}
+Window::~Window() = default;
 
 bool Window::open()
 {
@@ -72,10 +57,6 @@ Tab* Window::addTab(size_t at, WKPageConfigurationRef configuration, const Tab* 
 {
     if (m_tabs.size() >= mostTabs) {
         setNotice(makeString(mostTabs, " pages are open, and more than that Boosty does not keep. Close one first."_s));
-        return nullptr;
-    }
-    if (processes() >= mostProcesses + spareProcesses && !nextToSleep()) {
-        setNotice("The pages that are open are all in use, and there is no room for another. Close one first."_s);
         return nullptr;
     }
     auto tab = makeUnique<Tab>(static_cast<TabClient&>(*this), ++m_lastNumber, configuration, opener);
@@ -159,54 +140,6 @@ void Window::openBehind(Tab& opener, WKURLRequestRef request)
     }
 }
 
-void Window::fileComes(Tab& tab, WKDownloadRef download)
-{
-    auto asker = tab.number();
-    // A tab that was opened for the file alone has nothing to show. It goes, and the question stands where the link is. Not while its user writes an address into it, has
-    // asked for something in it, or has used what another page wrote there.
-    static constexpr auto isForFileAlone = [](const Window& window, const Tab& tab) {
-        return !tab.pagesSoFar() && !tab.isAsked() && !tab.wasUsed() && !(&tab == window.current() && window.m_isEditing);
-    };
-    if (auto from = isForFileAlone(*this, tab) ? indexOf(tab.opener() ? tab.opener() : tab.linkedFrom()) : notFound; from != notFound && !m_tabs[from]->isAsleep()) {
-        asker = m_tabs[from]->number();
-        RunLoop::mainSingleton().dispatch([this, number = tab.number()] {
-            if (auto index = indexOf(number); index != notFound && isForFileAlone(*this, *m_tabs[index]))
-                closeTab(index);
-        });
-    }
-    bool isTaken = m_files.take(download, asker, [this, asker](const String& address, Question&& question) {
-        auto index = indexOf(asker);
-        if (index == notFound)
-            return question.answer({ });
-        // A website that sends a file is known by the way it came. One that a page has made says in its address who made it, and that is the page's word.
-        auto site = siteOf(address);
-        auto maker = address.startsWith("blob:"_s) ? address.substring(5) : String { };
-        question.who = makeString(site.isEmpty() ? m_tabs[index]->nameOf(maker, false).begins() : site, question.who);
-        question.outlivesPage = true;
-        if (m_tabs[index]->isPageSilenced())
-            tell(*m_tabs[index], "You wanted no more questions from this page, so its file is not saved."_s);
-        m_tabs[index]->askAboutPage(WTF::move(question));
-    });
-    if (!isTaken) {
-        // The tab that is asked may come to the front first.
-        RunLoop::mainSingleton().dispatch([this, asker] {
-            if (auto index = indexOf(asker); index != notFound)
-                tell(*m_tabs[index], "Four files of this page are waiting already, so Boosty has refused one more."_s);
-        });
-    }
-}
-
-void Window::filesChanged()
-{
-    if (!m_files.onTheirWay())
-        m_isToldOfFiles = false;
-    auto before = m_files.rect();
-    if (!before.isEmpty())
-        damage(before);
-    if (auto now = m_files.placeIn(pageRect()); !now.isEmpty())
-        damage(now);
-}
-
 void Window::showTab(size_t index)
 {
     if (index >= m_tabs.size())
@@ -221,19 +154,7 @@ void Window::bringToFront(size_t index)
 {
     setNotice({ });
     m_current = index;
-    if (auto* sheet = m_tabs[index]->sheet())
-        sheet->isShownAnew();
-    // All of it, and with a little of the one beside it.
-    static constexpr int margin = 24;
-    auto place = tabRect(index);
-    if (auto strip = stripRect(); place.x() < strip.x())
-        moveTabs(place.x() - strip.x() - margin);
-    else if (place.maxX() > strip.maxX())
-        moveTabs(place.maxX() - strip.maxX() + margin);
     updateStates();
-    // Whoever only passes by on the way to another tab wakes nothing.
-    if (current()->isAsleep())
-        m_wakeTimer.startOneShot(150_ms);
     updateTitle();
     damage({ { }, m_size });
 }
@@ -242,7 +163,6 @@ void Window::closeTab(size_t index)
 {
     if (index >= m_tabs.size())
         return;
-    m_files.tabHasGone(m_tabs[index]->number());
     auto next = neighbourOf(index);
     auto tab = std::exchange(m_tabs[index], nullptr);
     m_tabs.removeAt(index);
@@ -255,56 +175,6 @@ void Window::closeTab(size_t index)
         --m_current;
     updateStates();
     damageLines();
-}
-
-unsigned Window::processes() const
-{
-    return WKContextCountPageProcesses(WKPageConfigurationGetContext(m_configuration.get()));
-}
-
-// Of the tabs behind, the one that was not seen for the longest time. Never one of two that live in one process: that would end both, and what they are to each
-// other.
-Tab* Window::nextToSleep() const
-{
-    Tab* next = nullptr;
-    for (auto& tab : m_tabs) {
-        if (tab.get() == current() || !tab->maySleep())
-            continue;
-        auto process = tab->processIdentifier();
-        if (process <= 0 || std::ranges::count_if(m_tabs, [&](auto& other) { return other->processIdentifier() == process; }) > 1)
-            continue;
-        if (!next || tab->lastSeen() < next->lastSeen())
-            next = tab.get();
-    }
-    return next;
-}
-
-void Window::makeRoom()
-{
-    bool isMemoryShort = WKContextIsMemoryShort();
-    if (processes() <= mostProcesses && !isMemoryShort)
-        return;
-    // First the pages that the engine only keeps so that going back to them is quick.
-    WKContextForgetPagesLeft(WKPageConfigurationGetContext(m_configuration.get()));
-    // What has been told to end may still be counted for a moment, so as many as are too many now and not until the count is right. One where memory is
-    // short: what its process had is free when that has ended, and then it may be enough.
-    for (auto count = std::max(processes(), mostProcesses + isMemoryShort); count > mostProcesses; --count) {
-        auto* tab = nextToSleep();
-        if (!tab) {
-            // Nobody may go now. A page that is still loading may later, and nobody tells of that.
-            m_roomTimer.startOneShot(5_s);
-            return;
-        }
-        tab->fallAsleep();
-    }
-    if (isMemoryShort)
-        m_roomTimer.startOneShot(1_s);
-}
-
-void Window::wakeCurrent()
-{
-    if (auto* tab = current())
-        tab->wake();
 }
 
 // Whoever is done with a page that another one opened goes on with that one.
@@ -324,7 +194,7 @@ void Window::tabAsksToClose(Tab& tab)
         if (index == notFound)
             return;
         bool isWrittenIn = index == m_current && m_isEditing;
-        if (m_tabs[index]->isClosing() || (!isWrittenIn && !m_tabs[index]->isAsked() && m_tabs.size() > 1))
+        if (!isWrittenIn && !m_tabs[index]->isAsked() && m_tabs.size() > 1)
             return closeTab(index);
         // The user is writing an address into this tab, or has asked for another page in it, or has no other one: a page does not take that away. The tab
         // stays, without its page.
@@ -344,13 +214,9 @@ void Window::tabAsksToClose(Tab& tab)
 
 void Window::updateStates()
 {
-    lookAfterFinder();
     settleInput();
     for (size_t i = 0; i < m_tabs.size(); ++i)
-        m_tabs[i]->setState(i == m_current, m_isActive, pageGetsKeys() && m_tabs[i]->takesInput());
-    // A line of text shows whether it gets the keys.
-    damageSheet();
-    damageFinder();
+        m_tabs[i]->setState(i == m_current, m_isActive, !m_isEditing && m_tabs[i]->takesInput());
 }
 
 // A page that loses the user's input is told that everything is up that it saw go down. The one that gets it has seen nothing go down.
@@ -360,7 +226,7 @@ void Window::settleInput()
     auto taker = tab && tab->takesInput() ? tab->number() : 0;
     auto page = tab ? tab->pagesSoFar() : 0;
     for (auto& [place, held] : m_held) {
-        if (!held.tab || (held.tab == taker && held.page == page && pageGetsKeys()))
+        if (!held.tab || (held.tab == taker && held.page == page && !m_isEditing))
             continue;
         sendRelease(place, held);
         held.tab = 0;
@@ -406,8 +272,6 @@ void Window::updateTitle()
 void Window::tabChanged(Tab& tab)
 {
     damageLines();
-    if (processes() > mostProcesses && !m_roomTimer.isActive())
-        m_roomTimer.startOneShot(500_ms);
     if (&tab != current())
         return;
     if ((m_noticeUntil == Until::PageIsHere && !tab.isOnItsWay()) || (m_noticeUntil == Until::PageAnswers && !tab.doesNotAnswer()))
@@ -438,40 +302,11 @@ void Window::tell(Tab& tab, const String& words, Until until)
 
 IntRect Window::tabRect(size_t index) const
 {
+    static constexpr int widest = 240;
     int count = std::max<size_t>(m_tabs.size(), 1);
-    int all = lengthOfTabs();
+    int all = std::min(std::max(m_size.width() - newTabRect().width(), 0), count * widest);
     int left = all * static_cast<int>(index) / count;
-    return { stripRect().x() + left - leftOfTabs(), 0, all * (static_cast<int>(index) + 1) / count - left, tabLine - 1 };
-}
-
-// The signs at its ends, when there are more tabs than it can show.
-static constexpr int moreSign = 20;
-
-int Window::lengthOfTabs() const
-{
-    static constexpr int widest = 240, narrowest = 72;
-    int count = std::max<size_t>(m_tabs.size(), 1);
-    return std::clamp(std::max(m_size.width() - newTabRect().width(), 0), count * narrowest, count * widest);
-}
-
-IntRect Window::stripRect() const
-{
-    int room = std::max(m_size.width() - newTabRect().width(), 0);
-    if (lengthOfTabs() <= room)
-        return { 0, 0, lengthOfTabs(), tabLine - 1 };
-    return { moreSign, 0, std::max(room - 2 * moreSign, 0), tabLine - 1 };
-}
-
-int Window::leftOfTabs() const
-{
-    return std::clamp(m_leftOfTabs, 0, std::max(lengthOfTabs() - stripRect().width(), 0));
-}
-
-void Window::moveTabs(int pixels)
-{
-    m_leftOfTabs = leftOfTabs() + pixels;
-    m_leftOfTabs = leftOfTabs();
-    damageLines();
+    return { left, 0, all * (static_cast<int>(index) + 1) / count - left, tabLine - 1 };
 }
 
 IntRect Window::newTabRect() const
@@ -509,256 +344,6 @@ IntRect Window::noticeRect() const
     return m_notice.isEmpty() ? IntRect { } : IntRect { 8, top, std::max(m_size.width() - 16, 0), std::clamp(m_size.height() - top, 0, height) };
 }
 
-IntRect Window::sheetRect() const
-{
-    auto* tab = m_current < m_tabs.size() ? m_tabs[m_current].get() : nullptr;
-    if (!tab || !tab->sheet())
-        return { };
-    static constexpr int widest = 560;
-    int top = m_notice.isEmpty() ? fieldRect().maxY() + 2 : noticeRect().maxY() + 2, width = std::clamp(m_size.width() - 16, 0, widest);
-    return { 8, top, width, std::clamp(tab->sheet()->heightFor(width, m_size.height() - top), 0, std::max(m_size.height() - top, 0)) };
-}
-
-void Window::damageSheet()
-{
-    auto before = std::exchange(m_sheetRect, sheetRect());
-    if (!before.isEmpty())
-        damage(before);
-    if (!m_sheetRect.isEmpty())
-        damage(m_sheetRect);
-}
-
-IntRect Window::finderRect() const
-{
-    if (!m_finder)
-        return { };
-    int top = (m_notice.isEmpty() ? fieldRect() : noticeRect()).maxY() + 2;
-    return m_finder->placeIn({ 0, top, m_size.width(), std::max(m_size.height() - top, 0) });
-}
-
-void Window::damageFinder()
-{
-    auto before = std::exchange(m_finderRect, finderRect());
-    if (!before.isEmpty())
-        damage(before);
-    if (!m_finderRect.isEmpty())
-        damage(m_finderRect);
-}
-
-void Window::find()
-{
-    auto* tab = current();
-    if (!tab->isSeen() || !tab->takesInput())
-        return;
-    if (!m_finder) {
-        ++m_finderNumber;
-        m_finderTab = tab->number();
-        m_finderPage = tab->pagesSoFar();
-        m_finder = makeUnique<Finder>(m_wordsLookedFor, [this](auto& words, bool isBackwards) {
-            if (auto index = indexOf(m_finderTab); index != notFound)
-                m_tabs[index]->lookFor(words, isBackwards, Finder::most);
-        });
-    }
-    m_finder->takeKeys();
-    endEditing();
-    updateStates();
-}
-
-void Window::findAgain(bool isBackwards)
-{
-    if (!m_finder)
-        find();
-    if (m_finder)
-        finderDid(m_finder->goOn(isBackwards));
-}
-
-void Window::closeFinder()
-{
-    auto finder = std::exchange(m_finder, nullptr);
-    if (!finder)
-        return;
-    m_wordsLookedFor = finder->words();
-    if (auto index = indexOf(m_finderTab); index != notFound && m_tabs[index]->pagesSoFar() == m_finderPage)
-        m_tabs[index]->lookFor(emptyString(), false, 0);
-    damageFinder();
-}
-
-// It belongs to the page that was in front when it opened, and what a page asks goes before it.
-void Window::lookAfterFinder()
-{
-    auto* tab = m_finder ? current() : nullptr;
-    if (m_finder && (!tab || tab->number() != m_finderTab || tab->pagesSoFar() != m_finderPage || !tab->isSeen() || tab->sheet()))
-        closeFinder();
-}
-
-void Window::finderDid(Finder::Did did)
-{
-    if (did == Finder::Did::Closed) {
-        closeFinder();
-        updateStates();
-    } else if (did == Finder::Did::Changed)
-        damageFinder();
-}
-
-void Window::wordsWereFound(Tab& tab, const String& words, unsigned count, int index)
-{
-    if (m_finder && tab.number() == m_finderTab && tab.pagesSoFar() == m_finderPage)
-        finderDid(m_finder->wasFound(words, count, index));
-}
-
-// What the browser itself says stays in sight: a page's list has its place between that.
-IntRect Window::menuRoom() const
-{
-    auto room = pageRect();
-    if (!m_isMenuOfPage)
-        return room;
-    int top = std::max({ room.y(), noticeRect().maxY(), finderRect().maxY() });
-    int end = m_files.rect().isEmpty() ? room.maxY() : std::min(room.maxY(), m_files.rect().y());
-    return { room.x(), top, room.width(), std::max(end - top, 0) };
-}
-
-void Window::openMenu(Tab& tab, Vector<MenuItem>&& items, int chosen, const IntRect& anchor, bool isOfPage, Menu::Answer&& answer)
-{
-    closeMenu();
-    m_menu = makeUnique<Menu>(WTF::move(items), chosen, anchor, WTF::move(answer));
-    m_menuTab = tab.number();
-    m_menuPage = tab.pagesSoFar();
-    m_isMenuOfPage = isOfPage;
-    damage(m_menu->placeIn(menuRoom()));
-}
-
-void Window::closeMenu()
-{
-    if (auto menu = std::exchange(m_menu, nullptr))
-        damage(menu->rect());
-}
-
-void Window::menuDid(Menu::Did did)
-{
-    if (did == Menu::Did::Closed)
-        closeMenu();
-    else if (did == Menu::Did::Changed)
-        damage(m_menu->rect());
-}
-
-// A list belongs to what was in front when it opened.
-void Window::lookAfterMenu()
-{
-    auto* tab = m_menu ? current() : nullptr;
-    if (m_menu && (!tab || tab->number() != m_menuTab || tab->pagesSoFar() != m_menuPage || m_isEditing || tab->sheet()))
-        closeMenu();
-}
-
-void Window::pageOffers(Tab& tab, Vector<MenuItem>&& items, int chosen, const IntRect& control)
-{
-    if (&tab != current() || !tab.takesClicks() || tab.sheet() || m_isEditing)
-        return WKPageAnswerList(tab.page(), -1);
-    auto anchor = control;
-    anchor.move(0, pageTop);
-    openMenu(tab, WTF::move(items), chosen, anchor, true, [this, number = tab.number(), page = tab.pagesSoFar()](int index) {
-        if (auto at = indexOf(number); at != notFound && m_tabs[at]->pagesSoFar() == page)
-            WKPageAnswerList(m_tabs[at]->page(), index);
-    });
-}
-
-void Window::pageTakesBack(Tab& tab)
-{
-    if (m_menu && m_isMenuOfPage && tab.number() == m_menuTab)
-        closeMenu();
-}
-
-void Window::menuWasAsked(Tab& tab, const String& link, bool isEditable)
-{
-    // Only as the answer to a click: no page puts a list of the browser's under a hand that does something else.
-    auto awaited = std::exchange(m_menuAwaited, std::nullopt);
-    if (!awaited || awaited->tab != tab.number() || awaited->page != tab.pagesSoFar() || &tab != current() || tab.sheet() || m_isEditing)
-        return WKPageContextMenuIsClosed(tab.page());
-    enum class Act : uint8_t { None, OpenLink, CopyLink, Cut, Copy, Paste, Back, Forward, Reload };
-    Vector<MenuItem> items;
-    Vector<Act> acts;
-    auto add = [&](Act act, MenuItem&& item) {
-        acts.append(act);
-        items.append(WTF::move(item));
-    };
-    if (!link.isNull()) {
-        add(Act::OpenLink, { "Open in a tab behind"_s });
-        add(Act::CopyLink, { "Copy the address"_s });
-        add(Act::None, { .isSeparator = true });
-    }
-    if (bool hasSelection = WKPageHasSelection(tab.page()); isEditable || hasSelection) {
-        if (isEditable)
-            add(Act::Cut, { "Cut"_s, hasSelection });
-        add(Act::Copy, { "Copy"_s, hasSelection });
-        if (isEditable)
-            add(Act::Paste, { "Paste"_s });
-        add(Act::None, { .isSeparator = true });
-    }
-    add(Act::Back, { "Back"_s, tab.canGoBack() });
-    add(Act::Forward, { "Forward"_s, tab.canGoForward() });
-    add(Act::Reload, { "Reload"_s });
-    openMenu(tab, WTF::move(items), -1, { awaited->position, IntSize { 1, 1 } }, false, [this, link, awaited = *awaited, acts = WTF::move(acts)](int index) {
-        auto at = indexOf(awaited.tab);
-        if (at == notFound)
-            return;
-        auto& tab = *m_tabs[at];
-        WKPageContextMenuIsClosed(tab.page());
-        if (index < 0 || tab.pagesSoFar() != awaited.page)
-            return;
-        switch (acts[index]) {
-        case Act::OpenLink:
-            return openLinkAt(tab, awaited.position);
-        case Act::CopyLink:
-            return copy(link);
-        case Act::Cut:
-        case Act::Copy:
-            command(tab, acts[index] == Act::Cut ? "Cut"_s : "Copy"_s);
-            return awaitCopyOf(tab);
-        case Act::Paste:
-            return paste([this, awaited](Clipboard::Content&& content) {
-                if (auto at = indexOf(awaited.tab); at != notFound && m_tabs[at]->pagesSoFar() == awaited.page)
-                    command(*m_tabs[at], "Paste"_s, content);
-            });
-        case Act::Back:
-            return tab.goBack();
-        case Act::Forward:
-            return tab.goForward();
-        case Act::Reload:
-            return tab.reload();
-        case Act::None:
-            return;
-        }
-    });
-}
-
-// Not by its address, which would be a load of the user's own: the page is clicked with the middle button, and all that is asked of such a click is asked.
-void Window::openLinkAt(Tab& tab, const IntPoint& point)
-{
-    Event event;
-    event.kind = Event::Kind::PointerButton;
-    event.button = Button::Middle;
-    event.position = point;
-    tab.giveLeaveToOpen();
-    event.isDown = true;
-    sendMouse(tab, event, kWKEventMouseDown);
-    event.isDown = false;
-    sendMouse(tab, event, kWKEventMouseUp);
-}
-
-void Window::sheetDid(Sheet::Did did)
-{
-    if (did == Sheet::Did::Answered)
-        current()->answered();
-    else if (did == Sheet::Did::Changed)
-        damageSheet();
-}
-
-// Its page may ask the user to stay, once.
-void Window::closeByUser(size_t index)
-{
-    if (index < m_tabs.size() && m_tabs[index]->mayClose())
-        closeTab(index);
-}
-
 IntRect Window::pageRect() const
 {
     return { 0, pageTop, m_size.width(), std::max(m_size.height() - pageTop, 0) };
@@ -768,20 +353,9 @@ Window::Hit Window::hitTest(IntPoint point) const
 {
     if (noticeRect().contains(point))
         return { Place::Notice };
-    if (sheetRect().contains(point))
-        return { Place::Sheet };
-    if (finderRect().contains(point))
-        return { Place::Finder };
-    if (m_files.rect().contains(point))
-        return { Place::Files };
     if (point.y() < tabLine) {
-        auto strip = stripRect();
-        if (strip.x() && point.x() < strip.x())
-            return { Place::TabsBefore };
-        if (strip.x() && point.x() >= strip.maxX() && !newTabRect().contains(point))
-            return { Place::TabsBehind };
         for (size_t i = 0; i < m_tabs.size(); ++i) {
-            if (strip.contains(point) && tabRect(i).contains(point))
+            if (tabRect(i).contains(point))
                 return { Place::Tab, i };
         }
         return { newTabRect().contains(point) ? Place::NewTab : Place::Nowhere };
@@ -801,17 +375,9 @@ Window::Hit Window::hitTest(IntPoint point) const
 
 void Window::handle(const Event& event)
 {
-    if (m_pasteThen)
-        return m_waiting.append(event);
     // The last tab may have gone with the event before this one.
     auto* tab = current();
     if (!tab)
-        return;
-    lookAfterMenu();
-    lookAfterDrag();
-    if (event.kind == Event::Kind::PointerMove || event.kind == Event::Kind::PointerButton)
-        m_pointer = event.position;
-    if (m_drag && handleDrag(event))
         return;
     switch (event.kind) {
     case Event::Kind::Key:
@@ -819,20 +385,11 @@ void Window::handle(const Event& event)
     case Event::Kind::PointerButton:
         return handleButton(event);
     case Event::Kind::Wheel:
-        if (m_menu) {
-            if (m_menu->rect().contains(event.position))
-                menuDid(m_menu->handleWheel(event.notches));
-            return;
-        }
-        if (event.position.y() < tabLine)
-            return moveTabs(-event.notches * 72);
         // The page may still be read while another one is awaited.
         if (tab->isSeen() && hitTest(event.position).place == Place::Page)
             sendWheel(event);
         return;
     case Event::Kind::PointerMove:
-        if (m_menu)
-            return menuDid(m_menu->handleMove(event.position));
         if (m_pressed == Place::Field) {
             auto text = fieldTextRect();
             m_isUntouched = false;
@@ -845,11 +402,6 @@ void Window::handle(const Event& event)
     case Event::Kind::Focus:
         // What is held down goes up here all the same: the display sends the release where it sent the press.
         m_isActive = event.isDown;
-        if (!m_isActive)
-            closeMenu();
-        // The click or the key that brought the user here is no answer.
-        if (auto* sheet = current() ? current()->sheet() : nullptr)
-            sheet->isShownAnew();
         updateStates();
         damageLines();
         return;
@@ -863,197 +415,13 @@ void Window::handle(const Event& event)
     }
 }
 
-static void giveForPaste(Tab& tab, const String& text, bool isLastCopyOfPage)
-{
-    WKPageGiveForPaste(tab.page(), adoptWK(WKStringCreateWithUTF8CString(text.utf8().data())).get(), isLastCopyOfPage);
-}
-
 void Window::sendKey(Tab& tab, const Event& event, char32_t character, bool isDown, bool isRepeat)
 {
-    WKPageUserActs(tab.page());
-    bool pastes = isDown && !event.text.isEmpty();
-    if (pastes)
-        giveForPaste(tab, event.text, event.isLastCopyOfPage);
     WKPageHandleKey(tab.page(), event.place, character, event.modifiers, isDown, isRepeat);
-    if (pastes)
-        WKPageTakeBackPaste(tab.page());
-    if (isDown && (isCopy(event) || isCut(event)))
-        awaitCopyOf(tab);
-}
-
-// What the page's list says, done as the key for it does it.
-void Window::command(Tab& tab, ASCIILiteral name, const Clipboard::Content& content)
-{
-    WKPageUserActs(tab.page());
-    if (name != "Copy"_s)
-        tab.wasWrittenIn();
-    if (!content.text.isEmpty())
-        giveForPaste(tab, content.text, isLastCopyOfPage(content));
-    WKPageExecuteCommand(tab.page(), adoptWK(WKStringCreateWithUTF8CString(name.characters())).get());
-    if (!content.text.isEmpty())
-        WKPageTakeBackPaste(tab.page());
-}
-
-// The clipboard.
-
-auto Window::fieldWithKeys() const -> Field
-{
-    if (m_isEditing)
-        return { &m_edit };
-    if (auto* sheet = current()->sheet())
-        return { sheet->edit(), sheet->isSecret() };
-    if (finderGetsKeys())
-        return { &m_finder->edit() };
-    return { };
-}
-
-void Window::fieldDid(const Event& event)
-{
-    if (m_isEditing)
-        handleFieldKey(event);
-    else if (auto* sheet = current()->sheet())
-        sheetDid(sheet->handleKey(event));
-    else if (finderGetsKeys())
-        finderDid(m_finder->handleKey(event));
-}
-
-void Window::copy(const String& text)
-{
-    m_screen->clipboard().copy(text, [this](Clipboard::Trouble trouble, uint64_t) {
-        tellOfClipboard(trouble);
-    });
-}
-
-// Null when it was more than the engine takes. Its text alone goes to the desktop. The rest of it stays with the engine, and a page gets that too as long
-// as nobody has copied anything else.
-void Window::pageCopied(const String& text)
-{
-    if (text.isNull())
-        return tellOfClipboard(Clipboard::Trouble::TooLong);
-    m_lastCopyOfPage = 0;
-    m_screen->clipboard().copy(text, [this, number = ++m_copiesOfPages](Clipboard::Trouble trouble, uint64_t which) {
-        if (number == m_copiesOfPages)
-            m_lastCopyOfPage = which;
-        tellOfClipboard(trouble);
-    });
-}
-
-void Window::awaitCopyOf(Tab& tab)
-{
-    ++m_copiesUnderWay;
-    WKPageCallWhenHandled(tab.page(), [](const void* info) {
-        std::unique_ptr<const Box<Window*>> self { static_cast<const Box<Window*>*>(info) };
-        if (!**self)
-            return;
-        auto& window = ***self;
-        --window.m_copiesUnderWay;
-        window.m_lateCopies = std::min(window.m_lateCopies, window.m_copiesUnderWay);
-        window.askClipboard();
-    }, new Box<Window*>(m_self));
-}
-
-static constexpr auto longestPause = 2_s;
-
-void Window::paste(Clipboard::Pasted&& then)
-{
-    m_pasteThen = WTF::move(then);
-    m_pasteTimer.startOneShot(longestPause);
-    askClipboard();
-}
-
-// Who copies in a page and pastes at once wants what they have copied.
-void Window::askClipboard()
-{
-    if (!m_pasteThen || m_isClipboardAsked || m_copiesUnderWay > m_lateCopies)
-        return;
-    m_isClipboardAsked = true;
-    m_pasteTimer.startOneShot(longestPause);
-    m_screen->clipboard().paste([this, number = m_pastes](Clipboard::Content&& content) {
-        if (number == m_pastes)
-            pasted(WTF::move(content));
-    });
-}
-
-void Window::pasteTakesLong()
-{
-    if (m_isClipboardAsked)
-        return pasted({ .trouble = Clipboard::Trouble::NoAnswer });
-    // A page that does not come to what it was told to copy keeps nobody from what is there.
-    m_lateCopies = m_copiesUnderWay;
-    askClipboard();
-}
-
-void Window::pasted(Clipboard::Content&& content)
-{
-    ++m_pastes;
-    m_pasteTimer.stop();
-    m_isClipboardAsked = false;
-    auto trouble = content.trouble;
-    std::exchange(m_pasteThen, nullptr)(WTF::move(content));
-    while (!m_pasteThen && !m_waiting.isEmpty())
-        handle(m_waiting.takeFirst());
-    // After the keys behind it: each of them takes away what was said before.
-    if (auto words = std::exchange(m_wordsBehindPaste, { }); !words.isNull())
-        setNotice(words);
-    tellOfClipboard(trouble);
-}
-
-void Window::tellOfClipboard(Clipboard::Trouble trouble)
-{
-    switch (trouble) {
-    case Clipboard::Trouble::None:
-        return;
-    case Clipboard::Trouble::TooLong:
-        return setNotice("This is too much to copy. What was copied before is still there."_s);
-    case Clipboard::Trouble::NoAnswer:
-        return setNotice("The clipboard does not answer."_s);
-    case Clipboard::Trouble::Refused:
-        return setNotice("The clipboard did not do this."_s);
-    }
-}
-
-bool Window::menuGetsKey(const Event& event) const
-{
-    return m_menu && !(event.modifiers & (Modifier::Control | Modifier::Alt | Modifier::Super));
-}
-
-auto Window::pasteTarget(const Event& event) const -> PasteTarget
-{
-    auto* tab = current();
-    if (!tab || menuGetsKey(event))
-        return { };
-    if (m_isEditing)
-        return { Place::Field, m_editNumber };
-    if (auto* sheet = tab->sheet()) {
-        if (sheet->edit() && sheet->takesAnswers())
-            return { Place::Sheet, sheet->number(), 0, sheet->field() };
-        return { };
-    }
-    if (finderGetsKeys())
-        return { Place::Finder, m_finderNumber };
-    if (tab->takesInput())
-        return { Place::Page, tab->number(), tab->pagesSoFar() };
-    return { };
 }
 
 void Window::handleKey(const Event& event)
 {
-    auto target = event.isDown && event.text.isNull() && isPaste(event) ? pasteTarget(event) : PasteTarget { };
-    if (target.place != Place::Nowhere) {
-        return paste([this, target, event = Event { event }](Clipboard::Content&& content) mutable {
-            // Nothing has gone down yet. If the keys go elsewhere now, leave the release without a taker as well.
-            if (pasteTarget(event) != target) {
-                m_wordsBehindPaste = target.place == Place::Page ? "The page has changed, so nothing was pasted."_s : "The field has changed, so nothing was pasted."_s;
-                return;
-            }
-            bool isTooLong = target.place != Place::Page && content.text.length() > LineEdit::longest;
-            if (isTooLong)
-                m_wordsBehindPaste = "This is too long for one line."_s;
-            event.isLastCopyOfPage = isLastCopyOfPage(content);
-            event.text = content.text.isNull() || isTooLong ? emptyString() : WTF::move(content.text);
-            handleKey(event);
-        });
-    }
     if (auto found = m_held.find(event.place); found != m_held.end()) {
         auto held = found->second;
         auto index = held.tab ? indexOf(held.tab) : notFound;
@@ -1061,14 +429,8 @@ void Window::handleKey(const Event& event)
             // The browser's own keys do their work once.
             if (index != notFound)
                 sendKey(*m_tabs[index], event, event.character, true, true);
-            else if (held.isInField && m_menu)
-                menuDid(m_menu->handleKey(event));
             else if (held.isInField && m_isEditing)
                 handleFieldKey(event);
-            else if (held.isInField && finderGetsKeys())
-                finderDid(m_finder->handleKey(event));
-            else if (held.isInField && current()->sheet())
-                sheetDid(current()->sheet()->handleKey(event));
             return;
         }
         m_held.erase(found);
@@ -1080,44 +442,11 @@ void Window::handleKey(const Event& event)
         return;
 
     m_held[event.place] = { 0, 0, event.character, false };
-    if (menuGetsKey(event)) {
-        m_held[event.place].isInField = true;
-        return menuDid(m_menu->handleKey(event));
-    }
-    closeMenu();
-    m_menuAwaited = std::nullopt;
-    // Escape refuses what is asked before it ends anything else.
-    auto* sheet = m_isEditing ? nullptr : current()->sheet();
-    if (sheet && event.place == Escape && !event.modifiers)
-        return sheetDid(sheet->handleKey(event));
-    if (finderGetsKeys() && event.place == Escape && !event.modifiers)
-        return finderDid(m_finder->handleKey(event));
     if (handleShortcut(event))
         return;
-    if (auto field = fieldWithKeys(); field.edit && (isCopy(event) || isCut(event))) {
-        // What is shown as dots is for nobody to read.
-        if (field.isSecret || !field.edit->hasSelection())
-            return;
-        copy(field.edit->selectedText());
-        if (isCut(event)) {
-            Event erase;
-            erase.place = Delete;
-            erase.isDown = true;
-            fieldDid(erase);
-        }
-        return;
-    }
-    if (sheet) {
-        m_held[event.place].isInField = true;
-        return sheetDid(sheet->handleKey(event));
-    }
     if (m_isEditing) {
         m_held[event.place].isInField = true;
         return handleFieldKey(event);
-    }
-    if (finderGetsKeys()) {
-        m_held[event.place].isInField = true;
-        return finderDid(m_finder->handleKey(event));
     }
     auto* tab = current();
     if (!tab->takesInput()) {
@@ -1129,8 +458,6 @@ void Window::handleKey(const Event& event)
     m_held[event.place].tab = tab->number();
     m_held[event.place].page = tab->pagesSoFar();
     tab->giveLeaveToOpen();
-    if ((event.character >= ' ' && !(event.modifiers & (Modifier::Control | Modifier::Alt))) || !event.text.isEmpty() || isCut(event))
-        tab->wasWrittenIn();
     sendKey(*tab, event, event.character, true, false);
 }
 
@@ -1191,12 +518,6 @@ bool Window::handleShortcut(const Event& event)
         case 'l':
             beginEditing();
             return true;
-        case 'f':
-            find();
-            return true;
-        case 'g':
-            findAgain(withShift);
-            return true;
         case 'r':
             tab->reload();
             return true;
@@ -1204,7 +525,7 @@ bool Window::handleShortcut(const Event& event)
             openEmptyTab();
             return true;
         case 'w':
-            closeByUser(m_current);
+            closeTab(m_current);
             return true;
         }
         break;
@@ -1215,10 +536,6 @@ bool Window::handleShortcut(const Event& event)
         }
         break;
     case 0:
-        if (event.place == F3) {
-            findAgain(withShift);
-            return true;
-        }
         if (event.place == F5) {
             tab->reload();
             return true;
@@ -1238,6 +555,9 @@ bool Window::handleShortcut(const Event& event)
 
 void Window::handleFieldKey(const Event& event)
 {
+    using Unit = LineEdit::Unit;
+    bool withShift = event.modifiers & Modifier::Shift;
+    auto unit = event.modifiers & Modifier::Control ? Unit::Word : Unit::Character;
     if (event.isRepeat && (event.place == Escape || event.place == Enter || event.place == KeypadEnter || event.place == TabKey))
         return;
     switch (event.place) {
@@ -1250,8 +570,24 @@ void Window::handleFieldKey(const Event& event)
         return go();
     case TabKey:
         return endEditing();
+    case Backspace:
+    case Delete:
+        m_edit.erase(unit, event.place == Delete);
+        break;
+    case Left:
+    case Right:
+        m_edit.move(unit, event.place == Right, withShift);
+        break;
+    case Home:
+    case End:
+        m_edit.move(Unit::Line, event.place == End, withShift);
+        break;
     default:
-        if (!write(m_edit, event))
+        if (event.modifiers == Modifier::Control && letterOf(event) == 'a')
+            m_edit.selectAll();
+        else if (!(event.modifiers & (Modifier::Control | Modifier::Alt | Modifier::Super)) && event.character >= 0x20 && event.character != 0x7F)
+            m_edit.insert(String::fromCodePoint(event.character));
+        else
             return;
     }
     m_isUntouched = false;
@@ -1263,18 +599,7 @@ void Window::handleFieldKey(const Event& event)
 
 void Window::handleButton(const Event& event)
 {
-    if (m_menu) {
-        if (event.isDown) {
-            // The click that ends a list is nobody else's.
-            if (!m_menu->rect().contains(event.position))
-                closeMenu();
-            return;
-        }
-        menuDid(m_menu->handleRelease(event.position));
-    }
     auto* tab = current();
-    if (event.isDown)
-        m_menuAwaited = std::nullopt;
     if (!event.isDown) {
         if (event.button != m_pressedButton || std::exchange(m_pressed, Place::Nowhere) != Place::Page)
             return;
@@ -1296,10 +621,6 @@ void Window::handleButton(const Event& event)
     if (hit.place == Place::Page) {
         tellOfSilence();
         endEditing();
-        // What was found stays in sight while the user goes on in the page.
-        if (m_finder)
-            m_finder->leaveKeys();
-        updateStates();
         if (!tab->takesInput())
             return tellWhatIsAwaited();
         // It was meant for the page before.
@@ -1309,13 +630,11 @@ void Window::handleButton(const Event& event)
         m_pressedTab = tab->number();
         m_pressedPage = tab->pagesSoFar();
         tab->giveLeaveToOpen();
-        if (event.button == Button::Right)
-            m_menuAwaited = Awaited { tab->number(), tab->pagesSoFar(), event.position };
         return sendMouse(*tab, event, kWKEventMouseDown);
     }
     m_pressed = hit.place;
     if (hit.place == Place::Tab && event.button == Button::Middle)
-        return closeByUser(hit.tab);
+        return closeTab(hit.tab);
     if (event.button != Button::Left)
         return;
 
@@ -1326,12 +645,6 @@ void Window::handleButton(const Event& event)
         break;
     case Place::NewTab:
         openEmptyTab();
-        break;
-    case Place::TabsBefore:
-        moveTabs(-stripRect().width() / 2);
-        break;
-    case Place::TabsBehind:
-        moveTabs(stripRect().width() / 2);
         break;
     case Place::Back:
         tab->goBack();
@@ -1357,20 +670,6 @@ void Window::handleButton(const Event& event)
     case Place::Notice:
         setNotice({ });
         break;
-    case Place::Sheet: {
-        endEditing();
-        auto rect = sheetRect();
-        sheetDid(tab->sheet()->handleClick(event.position - toIntSize(rect.location()), event.modifiers & Modifier::Shift));
-        break;
-    }
-    case Place::Finder:
-        endEditing();
-        finderDid(m_finder->handlePress(event.position, event.modifiers & Modifier::Shift));
-        updateStates();
-        break;
-    case Place::Files:
-        m_files.handlePress(event.position);
-        break;
     case Place::Page:
     case Place::Nowhere:
         break;
@@ -1384,8 +683,6 @@ static WKPoint toPage(IntPoint point, int top)
 
 void Window::sendMouse(Tab& tab, const Event& event, int type)
 {
-    if (type != kWKEventMouseMove)
-        WKPageUserActs(tab.page());
     auto button = type == kWKEventMouseMove ? (m_pressed == Place::Page ? m_pressedButton : Button::None) : event.button;
     if (type == kWKEventMouseDown) {
         static constexpr auto longest = 500_ms;
@@ -1405,115 +702,6 @@ void Window::sendMouse(Tab& tab, const Event& event, int type)
     WKPageHandleMouseEvent(tab.page(), WKMouseEventMake(type, wkButton, toPage(event.position, pageTop), type == kWKEventMouseMove ? 0 : m_clicks, event.modifiers));
 }
 
-// The page may say so late, when the user has let go long ago or is somewhere else.
-void Window::dragBegins(Tab& tab, Dragged&& dragged)
-{
-    bool isHeld = &tab == current() && !m_drag && m_pressed == Place::Page && m_pressedButton == Button::Left && m_pressedTab == tab.number() && m_pressedPage == tab.pagesSoFar() && tab.takesClicks();
-    WKPageTakeDrag(tab.page(), isHeld);
-    if (!isHeld)
-        return;
-    m_drag = Drag { tab.number(), tab.pagesSoFar(), WTF::move(dragged), m_pointer };
-    moveDrag(m_pointer, false);
-}
-
-void Window::dragLooks(Tab& tab, bool isTaken)
-{
-    if (!m_drag || m_drag->tab != tab.number() || m_drag->isTaken == isTaken)
-        return;
-    m_drag->isTaken = isTaken;
-    damage(dragRect());
-}
-
-static constexpr int dragSign = 18;
-
-// The page's picture and the browser's sign beside the pointer.
-IntRect Window::dragRect() const
-{
-    if (!m_drag)
-        return { };
-    IntRect rect { m_drag->at, { dragSign + 12, dragSign + 12 } };
-    if (!m_drag->dragged.points.isEmpty())
-        rect.unite({ m_drag->at - toIntSize(m_drag->dragged.hotspot), m_drag->dragged.size });
-    return intersection(rect, pageRect());
-}
-
-void Window::moveDrag(const IntPoint& point, bool wantsCopy)
-{
-    auto index = indexOf(m_drag->tab);
-    if (index == notFound)
-        return;
-    damage(dragRect());
-    m_drag->at = point;
-    m_drag->wantsCopy = wantsCopy;
-    damage(dragRect());
-    // Out of its page it is nowhere: no page gets what another one's user drags.
-    if (hitTest(point).place == Place::Page)
-        WKPageDragTo(m_tabs[index]->page(), toPage(point, pageTop), wantsCopy);
-    else
-        WKPageDragLeaves(m_tabs[index]->page());
-}
-
-void Window::endDrag(bool mayDrop)
-{
-    damage(dragRect());
-    auto drag = *std::exchange(m_drag, std::nullopt);
-    // The page has heard the end of the press by the end of the drag.
-    m_pressed = Place::Nowhere;
-    m_pressedTab = 0;
-    // The next press is a first one again, wherever it is.
-    m_clickButton = Button::None;
-    if (auto index = indexOf(drag.tab); index != notFound) {
-        bool isDropped = mayDrop && hitTest(drag.at).place == Place::Page;
-        // What the user drops into a text is theirs as what they write.
-        if (isDropped)
-            m_tabs[index]->wasWrittenIn();
-        WKPageEndDrag(m_tabs[index]->page(), toPage(drag.at, pageTop), isDropped, drag.wantsCopy);
-    }
-}
-
-// It belongs to the page in front that it began in.
-void Window::lookAfterDrag()
-{
-    auto* tab = m_drag ? current() : nullptr;
-    if (m_drag && (!tab || tab->number() != m_drag->tab || tab->pagesSoFar() != m_drag->page || !tab->takesInput()))
-        endDrag(false);
-}
-
-// True when the event was meant for the drag alone.
-bool Window::handleDrag(const Event& event)
-{
-    switch (event.kind) {
-    case Event::Kind::PointerMove:
-        moveDrag(event.position, event.modifiers & Modifier::Control);
-        return true;
-    case Event::Kind::PointerButton:
-        if (event.button == Button::Left && !event.isDown) {
-            m_drag->at = event.position;
-            endDrag(true);
-        }
-        return true;
-    case Event::Kind::Key:
-        if (event.place == LeftControl || event.place == RightControl)
-            moveDrag(m_pointer, event.isDown);
-        if (isModifier(event))
-            return true;
-        if (!event.isDown)
-            return false;
-        endDrag(false);
-        return event.place == Escape;
-    case Event::Kind::AllUp:
-        endDrag(false);
-        return false;
-    case Event::Kind::Focus:
-        if (!event.isDown)
-            endDrag(false);
-        return false;
-    case Event::Kind::Wheel:
-        return false;
-    }
-    return false;
-}
-
 void Window::sendWheel(const Event& event)
 {
     static constexpr int step = 60;
@@ -1528,7 +716,6 @@ void Window::sendWheel(const Event& event)
 
 void Window::beginEditing()
 {
-    ++m_editNumber;
     m_isEditing = true;
     m_isUntouched = true;
     showAddressToEdit();
@@ -1589,14 +776,9 @@ void Window::setNotice(const String& words, Until until)
     m_noticeUntil = until;
     if (words.isEmpty() && m_notice.isEmpty())
         return;
-    if (!words.isEmpty() && m_isMenuOfPage)
-        closeMenu();
     damage(noticeRect());
     m_notice = oneLine(words);
     damage(noticeRect());
-    // What stands below it has moved.
-    damageSheet();
-    damageFinder();
 }
 
 // Painting.
@@ -1619,21 +801,7 @@ void Window::pictureIsHere(Picture picture, bool isNew)
 
 void Window::closeWasAsked()
 {
-    auto files = m_files.onTheirWay();
-    if (!files || std::exchange(m_isToldOfFiles, true))
-        return WKRunLoopStopMain();
-    if (m_tabs.isEmpty())
-        openEmptyTab();
-    setNotice(files == 1 ? String { "A file is still on its way. Close once more, and it ends too."_s } : makeString(files, " files are still on their way. Close once more, and they end too."_s));
-}
-
-void Window::countForTesting(uint64_t& number, bool& kept, WKPageMemoryCount& sample) const
-{
-    if (auto* tab = current()) {
-        number = tab->number();
-        kept = tab->keepsLoad();
-        sample = WKPageCountRetained(tab->page());
-    }
+    WKRunLoopStopMain();
 }
 
 auto Window::state() const -> State
@@ -1641,8 +809,7 @@ auto Window::state() const -> State
     auto* tab = current();
     if (!tab)
         return { };
-    return { m_tabs.size(), static_cast<int>(WKPageGetProcessIdentifier(tab->page())), m_paintedLine, m_notice, tab->trouble().heading, tab->trouble().words, tab->isLoading(), tab->awaitsPicture(), tab->timesLost(),
-        static_cast<size_t>(std::ranges::count_if(m_tabs, [](auto& tab) { return tab->isAsleep(); })), tab->sheet() ? tab->sheet()->state() : emptyString(), m_menu ? m_menu->state() : emptyString(), m_finder ? m_finder->state() : emptyString(), m_files.state(), m_paintedDrag, tab->sheet() && tab->sheet()->takesClicks() };
+    return { m_tabs.size(), static_cast<int>(WKPageGetProcessIdentifier(tab->page())), m_paintedLine, m_notice, tab->trouble().heading, tab->trouble().words, tab->isLoading(), tab->awaitsPicture(), tab->timesLost() };
 }
 
 void Window::screenIsGone()
@@ -1675,12 +842,6 @@ void Window::paint()
 {
     if (m_picture.isEmpty() || m_damage.isEmpty())
         return;
-    lookAfterMenu();
-    lookAfterDrag();
-    if (m_menu) {
-        m_damage.unite(m_menu->rect());
-        m_damage.unite(m_menu->placeIn(menuRoom()));
-    }
     // Where a page has no picture yet the one before it stands, whole or not at all.
     if (auto* tab = current(); tab && m_damage.intersects(pageRect()))
         tab->pictureWasDamaged();
@@ -1689,7 +850,6 @@ void Window::paint()
     if (rects.size() > most)
         rects = Vector<IntRect> { m_damage.bounds() };
     m_damage = { };
-    bool isSheetShown = false, isMenuShown = false;
 
     for (auto& rect : rects) {
         Ink ink { m_picture, rect };
@@ -1699,44 +859,11 @@ void Window::paint()
             paintAddress(ink);
         if (auto page = intersection(rect, pageRect()); !page.isEmpty())
             paintPage(page);
-        if (rect.intersects(dragRect())) {
-            Ink inPage { m_picture, intersection(rect, pageRect()) };
-            paintDrag(inPage);
-        }
-        if (rect.intersects(m_files.placeIn(pageRect())))
-            m_files.paint(ink, m_colors);
-        if (auto box = sheetRect(); rect.intersects(box)) {
-            current()->sheet()->paint(ink, box, m_colors, m_isActive && !m_isEditing);
-            isSheetShown = true;
-        }
-        if (rect.intersects(finderRect()))
-            m_finder->paint(ink, m_colors, m_isActive && !m_isEditing);
         if (rect.intersects(noticeRect()))
             paintNotice(ink);
-        if (m_menu && rect.intersects(m_menu->rect())) {
-            m_menu->paint(ink, m_colors);
-            isMenuShown = true;
-        }
     }
-    if (!m_drag)
-        m_paintedDrag = emptyString();
     m_picture = { };
     m_screen->show(rects);
-    if (isSheetShown)
-        current()->sheet()->wasShown(sheetRect().location());
-    if (isMenuShown && m_menu)
-        m_menu->wasShown();
-}
-
-void Window::paintDrag(Ink& ink)
-{
-    auto& [points, size, hotspot] = m_drag->dragged;
-    ink.points(points.span(), size, m_drag->at - toIntSize(hotspot));
-    IntRect sign { m_drag->at + IntSize { 12, 12 }, { dragSign, dragSign } };
-    ink.fill(sign, m_colors.field);
-    ink.frame(sign, m_colors.line);
-    ink.sign(m_drag->isTaken ? Ink::Sign::Plus : Ink::Sign::Stop, sign, m_drag->isTaken ? m_colors.accent : m_colors.quiet);
-    m_paintedDrag = makeString(points.isEmpty() ? "nothing"_s : "a picture"_s, m_drag->isTaken ? "|taken"_s : "|refused"_s);
 }
 
 void Window::paintTabs(Ink& ink)
@@ -1754,22 +881,7 @@ void Window::paintTabs(Ink& ink)
         ink.fill({ rect.maxX() - 1, 0, 1, tabLine }, m_colors.line);
         static constexpr int padding = 10;
         IntRect text { rect.x() + padding, 1, std::max(rect.width() - 2 * padding, 0), tabLine - 2 };
-        // One behind that wants an answer says so, and does no more.
-        if (!isOpen && m_tabs[i]->sheet()) {
-            static constexpr int mark = 6;
-            text.setWidth(std::max(text.width() - mark - 4, 0));
-            ink.fill({ rect.maxX() - padding - mark, (tabLine - mark) / 2, mark, mark }, m_colors.accent);
-        }
         ink.text(m_tabs[i]->name(), text, isOpen ? Type::OpenTab : Type::Tab, isOpen ? m_colors.ink : m_colors.quiet);
-    }
-    if (auto strip = stripRect(); strip.x()) {
-        for (IntRect end : { IntRect { 0, 0, moreSign, tabLine - 1 }, IntRect { strip.maxX(), 0, m_size.width() - strip.maxX(), tabLine - 1 } })
-            ink.fill(end, m_colors.lifted);
-        ink.fill({ 0, tabLine - 1, moreSign, 1 }, m_colors.line);
-        ink.fill({ strip.maxX(), tabLine - 1, m_size.width() - strip.maxX(), 1 }, m_colors.line);
-        // Dimmed when there is nothing more on that side.
-        ink.sign(Ink::Sign::Back, { 0, 0, moreSign, tabLine - 1 }, leftOfTabs() ? m_colors.ink : m_colors.line);
-        ink.sign(Ink::Sign::Forward, { strip.maxX(), 0, moreSign, tabLine - 1 }, leftOfTabs() + strip.width() < lengthOfTabs() ? m_colors.ink : m_colors.line);
     }
     ink.sign(Ink::Sign::Plus, newTabRect(), m_colors.quiet);
 }
