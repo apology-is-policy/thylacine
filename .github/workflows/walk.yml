@@ -28,7 +28,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh run download 52813860814 -R "$GITHUB_REPOSITORY" -n native-planted -D "$RUNNER_TEMP/prog" && ls -la "$RUNNER_TEMP/prog"
       - name: again
-        run: bash .w/beside.sh ${{ matrix.wait }} 600 2>&1 | tee "$RUNNER_TEMP/beside.out"
+        run: bash .w/beside.sh ${{ matrix.wait }} 240 2>&1 | tee "$RUNNER_TEMP/beside.out"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
