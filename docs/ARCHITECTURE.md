@@ -5369,7 +5369,7 @@ Task #952 (LS-8) builds the **single physical console's** line discipline and po
 
 | Flag | When set (cooked default) | When clear |
 |---|---|---|
-| `ICANON` | line-buffer until Enter; backspace erases | char-at-a-time (raw input) |
+| `ICANON` | line-buffer until Enter; backspace erases a letter, all its bytes of UTF-8 | char-at-a-time (raw input) |
 | `ECHO` | typed chars echoed to console output | no echo (the enforced password mask) |
 | `ISIG` | `Ctrl-C` → the `interrupt` note (§8.8.2, LS-5) | a literal `0x03` byte to the reader |
 | `ICRNL` | CR→NL on input | CR passed through |

@@ -1,11 +1,13 @@
 // The compositor-owned keymap (TAPESTRY.md section 18.4): every KEY tevent
 // carries BOTH the raw evdev code (games read it) and the resolved UTF-32
 // rune (shells read it) -- the anti-Wayland-xkb decision. No keymap hand-off
-// protocol exists; layouts are a tapestryd config concern. Stage 0 bakes US
-// QWERTY; the layout table is the single point a config file replaces later.
+// protocol to a client exists. US QWERTY is the layout that is built in; another
+// is a text (layout.rs), which each owner of the keys reads itself (choice.rs).
 //
 // Modifier tracking lives here too: the compositor folds mod-key press/
 // release into a running bitmask stamped on every event.
+
+use crate::layout::{Layout, Sign};
 
 pub const MOD_SHIFT: u16 = 1 << 0;
 pub const MOD_CTRL: u16 = 1 << 1;
@@ -31,10 +33,17 @@ pub const LED_CAPSL: u16 = 1;
 /// Num Lock's. The number pad always types numbers, so this one is always lit.
 pub const LED_NUML: u16 = 0;
 
-/// The running modifier state, and Caps Lock, which is no held key.
+/// The running modifier state, Caps Lock, which is no held key, and the layout in force.
 #[derive(Default)]
 pub struct Mods {
     pub caps: bool,
+    /// Both Option keys type the layout's third letters, not the right one alone.
+    pub both: bool,
+    layout: Layout,
+    /// The accent that waits for its letter.
+    dead: Option<char>,
+    /// Where the last key went (`at`).
+    place: u64,
     shift_l: bool,
     shift_r: bool,
     ctrl_l: bool,
@@ -65,17 +74,73 @@ impl Mods {
 
     /// Every key is up, whatever was seen of it. The lock stays as it is.
     pub fn release(&mut self) {
-        *self = Mods { caps: self.caps, ..Mods::default() };
+        let layout = core::mem::take(&mut self.layout);
+        *self = Mods { caps: self.caps, both: self.both, layout, ..Mods::default() };
     }
 
-    /// What a press of the key types (0 = nothing). The lock makes a small letter a
-    /// capital, so with Shift it is one too, and it is no part of a shortcut: with
-    /// Alt or Super the letter is the one without it.
-    pub fn rune(&self, code: u16) -> u32 {
+    pub fn layout(&self) -> &Layout { &self.layout }
+
+    /// Another layout from the next key on. What is held stays held.
+    pub fn set_layout(&mut self, layout: Layout) {
+        self.layout = layout;
+        self.dead = None;
+    }
+
+    /// Where the next key goes: a program's window, a question. An accent waits for a letter of
+    /// the same place.
+    pub fn at(&mut self, place: u64) {
+        if core::mem::replace(&mut self.place, place) != place { self.dead = None; }
+    }
+
+    /// A shortcut that is kept from every program takes the accent as another one does.
+    pub fn drop_accent(&mut self) { self.dead = None; }
+
+    fn third(&self) -> bool {
+        self.layout.has_third() && (self.alt_r || (self.both && self.alt_l))
+    }
+
+    /// The key of a US keyboard whose shortcuts this one has: the one with the letter that is
+    /// printed on it.
+    pub fn chord(&self, code: u16) -> u16 { self.layout.chord(code) }
+
+    /// What a press of the key types (0 = nothing), or a repeat of one that is held. An accent
+    /// types nothing and is on the letter after it; with a letter that has none like it, it is
+    /// gone. Twice, or with the space bar, it is typed itself, and so it is with Control, Alt
+    /// or Super, which make a shortcut of a key. The lock makes a small letter a capital, so
+    /// with Shift it is one too, and it is no part of a shortcut: with Alt or Super the letter
+    /// is the one without it.
+    pub fn press(&mut self, code: u16, repeat: bool) -> u32 {
+        if is_modifier(code) || code == KEY_CAPSLOCK { return 0; }
         let mask = self.mask();
-        let rune = resolve(code, mask);
-        let turned = self.caps && mask & (MOD_ALT | MOD_SUPER) == 0;
-        if turned && (b'a' as u32..=b'z' as u32).contains(&rune) { rune - 0x20 } else { rune }
+        let sign = self.layout.sign(code, mask & MOD_SHIFT != 0, self.third());
+        if mask & (MOD_CTRL | MOD_ALT | MOD_SUPER) != 0 {
+            self.dead = None;
+            let control = if mask & MOD_CTRL != 0 { self.layout.control(code) } else { None };
+            return control.unwrap_or(match sign {
+                Sign::Char(c) | Sign::Dead(c) => c as u32,
+                Sign::None => 0,
+            });
+        }
+        let c = match sign {
+            Sign::Dead(_) if repeat => return 0,
+            Sign::Dead(accent) => {
+                let Some(before) = self.dead.take() else { self.dead = Some(accent); return 0 };
+                match self.layout.pair(before, accent) {
+                    Some(both) => both,
+                    None if before == accent => accent,
+                    None => { self.dead = Some(accent); return 0 }
+                }
+            }
+            Sign::Char(c) => {
+                let c = if self.caps { capital(c, self.layout.sign(code, true, self.third())) } else { c };
+                match self.dead.take() {
+                    Some(accent) => self.layout.pair(accent, c).unwrap_or(if c == ' ' { accent } else { c }),
+                    None => c,
+                }
+            }
+            Sign::None => { self.dead = None; return 0 }
+        };
+        c as u32
     }
 
     pub fn mask(&self) -> u16 {
@@ -86,13 +151,32 @@ impl Mods {
         if self.ctrl_l || self.ctrl_r {
             m |= MOD_CTRL;
         }
-        if self.alt_l || self.alt_r {
+        let letters = self.layout.has_third();
+        if (self.alt_l && !(letters && self.both)) || (self.alt_r && !letters) {
             m |= MOD_ALT;
         }
         if self.super_l || self.super_r {
             m |= MOD_SUPER;
         }
         m
+    }
+}
+
+fn is_modifier(code: u16) -> bool {
+    matches!(code, KEY_LEFTSHIFT | KEY_RIGHTSHIFT | KEY_LEFTCTRL | KEY_RIGHTCTRL | KEY_LEFTALT | KEY_RIGHTALT
+        | KEY_LEFTMETA | KEY_RIGHTMETA)
+}
+
+/// The capital of a small letter: the one that its key has with Shift, for a Turkish i has another,
+/// else the one of one character. Any other sign as it is.
+fn capital(c: char, shifted: Sign) -> char {
+    if let Sign::Char(up) = shifted {
+        if up.is_uppercase() && up.to_lowercase().next() == Some(c) { return up; }
+    }
+    let mut up = c.to_uppercase();
+    match (up.next(), up.next()) {
+        (Some(one), None) if c.is_lowercase() => one,
+        _ => c,
     }
 }
 
@@ -260,8 +344,8 @@ mod tests {
             }
             assert_eq!(plain.mask(), locked.mask(), "the lock is no modifier of a chord");
             for code in 0..256 {
-                let (was, is) = (char::from_u32(plain.rune(code)).unwrap(), char::from_u32(locked.rune(code)).unwrap());
-                assert_eq!(plain.rune(code), resolve(code, plain.mask()));
+                let (was, is) = (char::from_u32(plain.press(code, false)).unwrap(), char::from_u32(locked.press(code, false)).unwrap());
+                assert_eq!(was as u32, resolve(code, plain.mask()), "the layout that is built in is the table");
                 let want = if keys.is_empty() { was.to_ascii_uppercase() } else { was };
                 assert_eq!(is, want, "key {code} with {keys:?}");
                 turned += usize::from(is != was);

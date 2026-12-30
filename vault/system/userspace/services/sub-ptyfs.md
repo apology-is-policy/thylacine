@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/PTY-DESIGN.md"]
 created: 2026-08-02
-updated: 2026-12-26
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -84,7 +84,8 @@ Input (a master write — the emulator's keystrokes), in order:
    echoed. The set (rather than a queue) dedups repeats and cannot
    overflow, so a distinct class can never be lost behind a same-class
    run — the G-3-era F2 fix.
-3. **ICANON** — erase pops the last unflushed byte and echoes `\b \b` per column;
+3. **ICANON** — erase pops the last unflushed letter of UTF-8, all its bytes
+   (`libthyla_rs::utf8::last_letter`), and echoes `\b \b` per column;
    NL flushes the line *including its newline*; `^D` flushes it without itself and
    unechoed, and on an empty line the slave's read returns 0, once (PTY-DESIGN 5);
    anything else assembles.

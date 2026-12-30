@@ -1,7 +1,8 @@
 // One channel's 9P2000.L session over the tree version 1 (docs/MAC-RUNNER.md 4.4):
 //
-//   /           snarf, folders
+//   /           folders, keymap, snarf
 //   snarf       the Mac pasteboard's text
+//   keymap      what the keys type in the Mac's keyboard layout
 //   folders/    one directory per shared folder, each that host folder's tree
 //
 // Every file is reported as owned by the attaching user (the attach's n_uname): the owner bits
@@ -15,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ninep::*;
 
 use super::folder::{self, name_ok, FileId, Rel, Target};
+use super::keys::Keymap;
 use super::locks::{Ask, Locks, Owner, Through};
 use super::log::{latin1, repr, Log};
 use super::meter::{Meter, Queue, Taken};
@@ -44,9 +46,9 @@ const NAME_COST: usize = 48;
 /// The sessions there are at most. The guest's driver has 32 channels; a session outlives its own for as
 /// long as the Mac takes to answer what it asked last.
 pub const CHANNELS_MAX: usize = 256;
-/// The questions of a session that the pasteboard has not answered.
+/// The questions of a session that have no answer yet, for each of the texts.
 const ASKS_OWN: usize = 16;
-/// The reads of a session that wait for the pasteboard.
+/// The reads of a session that wait for an answer.
 const LATER_MAX: usize = 256;
 /// The longest name of a lock's owner: this kernel's have ten bytes.
 const CLIENT_MAX: usize = 256;
@@ -71,6 +73,7 @@ const SYNTH: u64 = 1 << 63;
 const Q_ROOT: u64 = SYNTH | 1;
 const Q_SNARF: u64 = SYNTH | 2;
 const Q_FOLDERS: u64 = SYNTH | 3;
+const Q_KEYMAP: u64 = SYNTH | 4;
 // A share whose folder cannot be opened is still listed, under this qid path plus its place.
 const Q_ABSENT_SHARE: u64 = SYNTH | 0x100;
 // A host file's qid path: its device's index + 1 among the devices seen, in bits 56..62, over the
@@ -84,6 +87,7 @@ pub struct Shared {
     shares: Arc<Shares>,
     pasteboard: Arc<dyn Pasteboard>,
     board: Board,
+    keymap: Arc<Keymap>,
     pub log: Arc<Log>,
     locks: Locks,
     sessions: AtomicU64,
@@ -109,7 +113,12 @@ fn files_max() -> usize {
 }
 
 impl Shared {
-    pub fn new(shares: Arc<Shares>, pasteboard: Arc<dyn Pasteboard>, log: Arc<Log>) -> Shared {
+    pub fn new(
+        shares: Arc<Shares>,
+        pasteboard: Arc<dyn Pasteboard>,
+        keymap: Arc<Keymap>,
+        log: Arc<Log>,
+    ) -> Shared {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
@@ -117,6 +126,7 @@ impl Shared {
             shares,
             board: Board::new(pasteboard.clone(), SNARF_MAX),
             pasteboard,
+            keymap,
             log,
             locks: Locks::default(),
             sessions: AtomicU64::new(0),
@@ -156,6 +166,14 @@ impl Shared {
         self.shares.root(share)
     }
 
+    /// Nobody waits any more. True when the question was not answered yet, and it never will be.
+    fn forget(&self, of: Text, who: u64, ask: u64) -> bool {
+        match of {
+            Text::Snarf => self.board.forget(who, ask),
+            Text::Keymap => self.keymap.forget(who, ask),
+        }
+    }
+
     fn qpath(&self, dev: u64, ino: u64) -> u64 {
         if ino < 1 << 56 {
             let mut d = self.devs.lock().unwrap_or_else(|e| e.into_inner());
@@ -176,10 +194,34 @@ impl Shared {
     }
 }
 
+/// The files that are a text of the Mac's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Text {
+    Snarf,
+    Keymap,
+}
+
+impl Text {
+    fn name(self) -> &'static str {
+        match self {
+            Text::Snarf => "snarf",
+            Text::Keymap => "keymap",
+        }
+    }
+
+    fn qid(self) -> Qid {
+        let path = match self {
+            Text::Snarf => Q_SNARF,
+            Text::Keymap => Q_KEYMAP,
+        };
+        synth_qid(path, false)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Node {
     Root,
-    Snarf,
+    Text(Text),
     Folders,
     Host { share: usize, rel: Rel },
 }
@@ -198,9 +240,10 @@ enum Open {
         fd: Option<HostFile>,
         list: Option<(Vec<Dirent>, Taken)>,
     },
-    /// `snarf` for reading: the text taken at the read from offset 0, and the question for one
-    /// that has no answer yet. Never both.
-    SnarfRead {
+    /// A text for reading: the one taken at the read from offset 0, and the question for the next that
+    /// has no answer yet. Of `snarf`, which can be long, never both.
+    TextRead {
+        of: Text,
         snap: Option<(Arc<Vec<u8>>, Taken)>,
         asked: Option<u64>,
     },
@@ -259,7 +302,7 @@ impl Fid {
     }
 }
 
-/// A read of `snarf` whose reply waits for the pasteboard's answer to `ask`.
+/// A read of a text whose reply waits for the answer to `ask`.
 struct Later {
     ask: u64,
     tag: u16,
@@ -267,7 +310,7 @@ struct Later {
     room: usize,
 }
 
-/// The pasteboard's answer to the question `ask`: a text, counted for the session that asked, or an errno.
+/// The answer to the question `ask`: a text, counted for the session that asked, or an errno.
 pub struct Answer {
     ask: u64,
     text: Result<(Arc<Vec<u8>>, Taken), u32>,
@@ -287,8 +330,8 @@ pub struct Session {
     tell: Tell,
     /// The number of the last question.
     asks: u64,
-    /// The questions that have no answer yet.
-    asking: Vec<u64>,
+    /// The questions that have no answer yet, and which text each is for.
+    asking: Vec<(u64, Text)>,
     later: Vec<Later>,
     chan: u32,
     id: u64,
@@ -306,8 +349,8 @@ pub struct Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.shared.locks.release_session(self.id);
-        for &ask in &self.asking {
-            self.shared.board.forget(self.id, ask);
+        for &(ask, of) in &self.asking {
+            self.shared.forget(of, self.id, ask);
         }
     }
 }
@@ -348,7 +391,7 @@ impl Session {
     }
 
     /// Bytes of the channel's stream in; every whole request answered, in order, through `send`, but
-    /// for a read that waits for the pasteboard (`told`). An error is a stream that is not 9P, and the
+    /// for a read that waits for a text (`told`). An error is a stream that is not 9P, and the
     /// caller closes the channel.
     pub fn feed(&mut self, data: &[u8], send: &mut dyn FnMut(&[u8])) -> Result<(), String> {
         self.buf.extend_from_slice(data);
@@ -449,7 +492,7 @@ impl Session {
             P9_TLOCK => self.lock(tag, parse_tlock(msg).map_err(proto)?),
             P9_TGETLOCK => self.getlock(tag, parse_tgetlock(msg).map_err(proto)?),
             // Requests are answered in order, so the one flushed was answered before this, or it
-            // waits for the pasteboard and has no answer any more.
+            // waits for a text and has no answer any more.
             P9_TFLUSH => {
                 let old = parse_tflush(msg).map_err(proto)?.oldtag;
                 self.later.retain(|l| l.tag != old);
@@ -561,7 +604,7 @@ impl Session {
         if name == b".." {
             return Ok(match node {
                 Node::Root | Node::Folders => (Node::Root, synth_qid(Q_ROOT, true)),
-                Node::Snarf => return Err(E_NOTDIR),
+                Node::Text(_) => return Err(E_NOTDIR),
                 Node::Host { rel, .. } if rel.is_empty() => {
                     (Node::Folders, synth_qid(Q_FOLDERS, true))
                 }
@@ -584,11 +627,12 @@ impl Session {
         }
         match node {
             Node::Root => match name {
-                b"snarf" => Ok((Node::Snarf, synth_qid(Q_SNARF, false))),
+                b"snarf" => Ok((Node::Text(Text::Snarf), Text::Snarf.qid())),
+                b"keymap" => Ok((Node::Text(Text::Keymap), Text::Keymap.qid())),
                 b"folders" => Ok((Node::Folders, synth_qid(Q_FOLDERS, true))),
                 _ => Err(E_NOENT),
             },
-            Node::Snarf => Err(E_NOTDIR),
+            Node::Text(_) => Err(E_NOTDIR),
             Node::Folders => {
                 let i = self.shared.shares.find(name).ok_or(E_NOENT)?;
                 let r = self.shared.shares.look(i)?;
@@ -625,7 +669,8 @@ impl Session {
             // Nothing is created in / or folders/ from here: what is shared is the person's to say.
             Node::Root => (synth_qid(Q_ROOT, true), S_IFDIR | 0o500),
             Node::Folders => (synth_qid(Q_FOLDERS, true), S_IFDIR | 0o500),
-            _ => (synth_qid(Q_SNARF, false), S_IFREG | 0o600),
+            Node::Text(Text::Keymap) => (Text::Keymap.qid(), S_IFREG | 0o400),
+            _ => (Text::Snarf.qid(), S_IFREG | 0o600),
         };
         let t = match node {
             Node::Folders => self.shared.shares.changed(),
@@ -741,7 +786,7 @@ impl Session {
     fn node_name(&self, node: &Node) -> String {
         match node {
             Node::Root => String::from("/"),
-            Node::Snarf => String::from("snarf"),
+            Node::Text(of) => String::from(of.name()),
             Node::Folders => String::from("folders"),
             Node::Host { share, rel } => {
                 let mut s = format!("folders/{}", self.shared.shares.name(*share));
@@ -782,10 +827,11 @@ impl Session {
                     q,
                 )
             }
-            Node::Snarf => {
-                let q = synth_qid(Q_SNARF, false);
+            Node::Text(of) => {
+                let (of, q) = (*of, of.qid());
                 match acc {
-                    0 => (Open::SnarfRead { snap: None, asked: None }, q),
+                    0 => (Open::TextRead { of, snap: None, asked: None }, q),
+                    1 | 2 if of == Text::Keymap => return Err(E_ACCES),
                     1 => {
                         let (buf, held) = (Vec::new(), self.bytes.take(0).ok_or(E_NOMEM)?);
                         if !self.shared.pasteboard.can_set() {
@@ -855,12 +901,19 @@ impl Session {
         let data: Vec<u8> = match &mut f.open {
             Open::No | Open::SnarfWrite { .. } => return Err(E_BADF),
             Open::Dir { .. } => return Err(E_ISDIR),
-            Open::SnarfRead { snap, asked } => match snap {
-                Some((text, _)) if a.offset != 0 => part(text, a.offset, room).to_vec(),
+            Open::TextRead { of, snap, asked } => match snap {
+                Some((text, _)) if a.offset != 0 && asked.is_none() => part(text, a.offset, room).to_vec(),
                 _ => {
-                    *snap = None;
-                    let standing = *asked;
-                    return self.read_later(standing, tag, &a, room);
+                    let (of, standing) = (*of, *asked);
+                    let had = match of {
+                        Text::Snarf => {
+                            *snap = None;
+                            None
+                        }
+                        // The next is one that is not this. It is kept for the read after a flush too.
+                        Text::Keymap => snap.as_ref().map(|(text, _)| text.clone()),
+                    };
+                    return self.read_later(of, standing, had, tag, &a, room);
                 }
             },
             Open::File { fd, read, .. } => {
@@ -877,12 +930,14 @@ impl Session {
         build_rread(&mut self.reply, tag, &data).map_err(|_| E_IO)
     }
 
-    /// The pasteboard may be long in answering, and this session has other requests meanwhile. A fid has
-    /// one question at a time, and what is read from it until the answer comes waits for that one: so it
-    /// gets one text.
+    /// An answer may be long in coming, and this session has other requests meanwhile. A fid has one
+    /// question at a time, and what is read from it until the answer comes waits for that one: so it gets
+    /// one text.
     fn read_later(
         &mut self,
+        of: Text,
         standing: Option<u64>,
+        had: Option<Arc<Vec<u8>>>,
         tag: u16,
         a: &TreadArgs,
         room: usize,
@@ -893,7 +948,7 @@ impl Session {
         let ask = match standing {
             Some(ask) => ask,
             None => {
-                if self.asking.len() >= ASKS_OWN {
+                if self.asking.iter().filter(|a| a.1 == of).count() >= ASKS_OWN {
                     return Err(E_NOMEM);
                 }
                 let (ask, tell, bytes) = (self.asks + 1, self.tell.clone(), self.bytes.clone());
@@ -905,12 +960,19 @@ impl Session {
                     });
                     tell(Answer { ask, text });
                 };
-                if !self.shared.board.ask(self.id, ask, hear) {
+                let is_put = match of {
+                    Text::Snarf => self.shared.board.ask(self.id, ask, hear),
+                    Text::Keymap => {
+                        self.shared.keymap.ask(self.id, ask, had, hear);
+                        true
+                    }
+                };
+                if !is_put {
                     return Err(E_NOMEM);
                 }
                 self.asks = ask;
-                self.asking.push(ask);
-                if let Open::SnarfRead { asked, .. } = &mut self.fid_mut(a.fid)?.open {
+                self.asking.push((ask, of));
+                if let Open::TextRead { asked, .. } = &mut self.fid_mut(a.fid)?.open {
                     *asked = Some(ask);
                 }
                 ask
@@ -928,38 +990,46 @@ impl Session {
     /// The questions that no read waits for any more are not put, or are given up. The next read of such
     /// a fid asks again.
     fn forget(&mut self) {
-        let (id, later, board) = (self.id, &self.later, &self.shared.board);
-        let gone = |&ask: &u64| !later.iter().any(|l| l.ask == ask) && board.forget(id, ask);
-        let gone: Vec<u64> = self.asking.iter().copied().filter(gone).collect();
-        self.asking.retain(|ask| !gone.contains(ask));
+        let (id, later, shared) = (self.id, &self.later, &self.shared);
+        let gone = |&(ask, of): &(u64, Text)| {
+            (!later.iter().any(|l| l.ask == ask) && shared.forget(of, id, ask)).then_some(ask)
+        };
+        let gone: Vec<u64> = self.asking.iter().filter_map(gone).collect();
+        self.asking.retain(|(ask, _)| !gone.contains(ask));
         for f in self.fids.values_mut() {
-            if let Open::SnarfRead { asked, .. } = &mut f.open {
+            if let Open::TextRead { asked, .. } = &mut f.open {
                 *asked = asked.filter(|ask| !gone.contains(ask));
             }
         }
     }
 
-    /// The pasteboard's answer: the reads that wait for it are answered through `send`. Where the
-    /// fid has been clunked since, it is not theirs any more.
+    /// An answer: the reads that wait for it are answered through `send`. Where the fid has been clunked
+    /// since, it is not theirs any more.
     pub fn told(&mut self, a: Answer, send: &mut dyn FnMut(&[u8])) {
         let Answer { ask, text } = a;
-        self.asking.retain(|&a| a != ask);
+        self.asking.retain(|a| a.0 != ask);
+        // A read that was flushed when its answer was on its way leaves the file as it was: what
+        // nobody got is not what the next read of a layout waits to see the end of.
+        let waited = self.later.iter().any(|l| l.ask == ask);
         let mut answer: Result<&[u8], u32> = Err(E_BADF);
         for f in self.fids.values_mut() {
-            let Open::SnarfRead { snap, asked } = &mut f.open else {
+            let Open::TextRead { of, snap, asked } = &mut f.open else {
                 continue;
             };
             if *asked != Some(ask) {
                 continue;
             }
             *asked = None;
+            if !waited {
+                break;
+            }
             let said = match &text {
                 Ok((t, _)) => format!("{} bytes", t.len()),
                 Err(e) => format!("refused: errno {e}"),
             };
             self.shared
                 .log
-                .line(&format!("chan {} snarf read {said}", self.chan));
+                .line(&format!("chan {} {} read {said}", self.chan, of.name()));
             answer = match text {
                 Ok(held) => Ok(&snap.insert(held).0),
                 Err(e) => Err(e),
@@ -1041,10 +1111,14 @@ impl Session {
         held.len()
     }
 
-    /// A fid's clunk: its locks go, and a write to snarf sets the pasteboard. `how` heads the
+    /// A fid's clunk: its locks go, a read of a layout does not wait for the next one any more, and a
+    /// write to snarf sets the pasteboard. `how` heads the
     /// record of a clunk the hangup or a Tversion made. False when the pasteboard did not take it.
     fn clunked(&mut self, fid: u32, f: Fid, how: &str) -> bool {
         self.shared.locks.release_fid(self.id, fid);
+        if let Open::TextRead { of: Text::Keymap, asked: Some(ask), .. } = f.open {
+            self.shared.keymap.close(self.id, ask);
+        }
         if let Open::SnarfWrite { buf, .. } = f.open {
             let set = self.shared.pasteboard.set_text(&buf);
             if self.shared.log.kept() {
@@ -1092,7 +1166,7 @@ impl Session {
         let times = P9_SETATTR_ATIME | P9_SETATTR_MTIME | P9_SETATTR_CTIME;
         let (share, rel) = match &f.node {
             Node::Host { share, rel } => (*share, rel.clone()),
-            Node::Snarf => {
+            Node::Text(Text::Snarf) => {
                 // `> snarf` may truncate it, and a touch may set its times: nothing to keep.
                 if a.valid & P9_SETATTR_MODE != 0 || (a.valid & P9_SETATTR_SIZE != 0 && a.size != 0)
                 {
@@ -1178,9 +1252,14 @@ impl Session {
                     qid: synth_qid(Q_FOLDERS, true),
                 },
                 Dirent {
+                    name: b"keymap".to_vec(),
+                    dtype: DT_REG,
+                    qid: Text::Keymap.qid(),
+                },
+                Dirent {
                     name: b"snarf".to_vec(),
                     dtype: DT_REG,
-                    qid: synth_qid(Q_SNARF, false),
+                    qid: Text::Snarf.qid(),
                 },
             ],
             Node::Folders => {
@@ -1216,7 +1295,7 @@ impl Session {
                     })
                     .collect()
             }
-            Node::Snarf => return Err(E_NOTDIR),
+            Node::Text(_) => return Err(E_NOTDIR),
         })
     }
 
@@ -1342,7 +1421,7 @@ impl Session {
     fn writable_dir(&self, fid: u32, name: &[u8]) -> Result<(usize, Rel, OwnedFd), u32> {
         let (share, rel) = match &self.fid(fid)?.node {
             Node::Host { share, rel } => (*share, rel.clone()),
-            Node::Snarf => return Err(E_NOTDIR),
+            Node::Text(_) => return Err(E_NOTDIR),
             // The tree's shape is fixed.
             Node::Root | Node::Folders => return Err(E_PERM),
         };
@@ -1453,7 +1532,7 @@ impl Session {
                     r.push(name.to_vec());
                     (*share, r)
                 }
-                Node::Snarf => return Err(E_NOTDIR),
+                Node::Text(_) => return Err(E_NOTDIR),
                 _ => return Err(E_PERM),
             },
         };
@@ -1558,7 +1637,7 @@ impl Session {
         match &f.node {
             Node::Host { share, rel } => Ok(folder::id(&self.shared.root(*share)?.lstat(rel)?)),
             Node::Root => Ok((u64::MAX, Q_ROOT)),
-            Node::Snarf => Ok((u64::MAX, Q_SNARF)),
+            Node::Text(of) => Ok((u64::MAX, of.qid().path)),
             Node::Folders => Ok((u64::MAX, Q_FOLDERS)),
         }
     }
