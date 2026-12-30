@@ -801,6 +801,26 @@ void test_tickless_target_cnt(void) {
         "past deadline -> selected as-is (the one-shot clamp fires it ASAP)");
 }
 
+// How long an idle CPU sleeps before it looks again: longer while nothing comes,
+// shorter with each thread that does.
+void test_tickless_idle_depth(void) {
+    unsigned d = 0;
+    for (unsigned i = 1; i <= TICKLESS_IDLE_DEEPEST; i++) {
+        d = tickless_idle_depth(d, false, true);
+        TEST_EXPECT_EQ(d, i, "a park that lasted doubles the next");
+    }
+    TEST_EXPECT_EQ(tickless_idle_depth(d, false, true), d, "and not past the longest");
+    TEST_EXPECT_EQ(tickless_idle_depth(d, false, false), d, "one that was ended early changes nothing");
+    TEST_EXPECT_EQ(tickless_idle_depth(d, true, true), d - 1, "a thread that ran halves it, the last park or not");
+    while (d) {
+        unsigned was = d;
+        d = tickless_idle_depth(d, true, false);
+        TEST_EXPECT_EQ(d, was - 1, "each thread halves it");
+    }
+    TEST_EXPECT_EQ(tickless_idle_depth(0, true, false), 0u, "and not below the shortest");
+    TEST_EXPECT_EQ(tickless_idle_depth(0, false, false), 0u, "a wake for nothing leaves it there");
+}
+
 // The runner's claim on this suite's slot: a consumer a failed test left is
 // killed and reaped by its sweep, which leaves its rendez empty for the next
 // test's init. Nothing else of it outlives the test, so there is no release.

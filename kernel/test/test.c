@@ -1456,6 +1456,7 @@ struct test_case g_tests[] = {
                                        test_timerbase_ender_wakes_a_stranded_consumer,
                                                                            false, NULL },
     { "tickless.target_cnt",           test_tickless_target_cnt,           false, NULL },
+    { "tickless.idle_depth",           test_tickless_idle_depth,           false, NULL },
     { "smp.bringup_smoke",             test_smp_bringup_smoke,             false, NULL },
     { "smp.exception_stack_smoke",     test_smp_exception_stack_smoke,     false, NULL },
     { "smp.per_cpu_idle_smoke",        test_smp_per_cpu_idle_smoke,        false, NULL },

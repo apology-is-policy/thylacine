@@ -151,6 +151,13 @@ struct CpuSched {
     // for idle_ns. READ-ONLY telemetry: no scheduling decision reads it, so
     // I-8 / I-17 / the EEVDF math are untouched (the prowl-3a discipline).
     u64            nctxt;
+
+    // The idle park's own: how many times its re-poll is doubled, nctxt at the
+    // last park, and whether that one lasted until its re-poll. Only this CPU's
+    // idle reads or writes them, with IRQs masked.
+    u64            idle_nctxt;
+    u8             idle_depth;
+    bool           idle_slept_out;
 };
 
 static struct CpuSched g_cpu_sched[DTB_MAX_CPUS];
@@ -2831,6 +2838,18 @@ static void timerwait_tick(void) {
 // per_cpu_main (smp.c) reach it via the sched.h declaration.
 // ===========================================================================
 
+// One step up for a park that nobody ended, one down for a thread that ran. So a
+// CPU with work is back at the short re-poll after a few of them, one that a
+// thread visits now and then sleeps about as long as that stays away, and one
+// with nothing to do goes to the longest. A park that an IPI or a deadline
+// ended without a thread for this CPU changes nothing.
+VISIBLE_IF_KERNEL_TESTS
+unsigned tickless_idle_depth(unsigned depth, bool ran, bool slept_out) {
+    if (ran)
+        return depth ? depth - 1 : 0;
+    return slept_out && depth < TICKLESS_IDLE_DEEPEST ? depth + 1 : depth;
+}
+
 VISIBLE_IF_KERNEL_TESTS
 u64 tickless_target_cnt(u64 now_cnt, u64 earliest_deadline, u64 backstop_cnt) {
     // now_cnt + backstop_cnt cannot overflow on v1.0 targets (a 62.5 MHz CNTVCT
@@ -2964,10 +2983,17 @@ void sched_idle_park(bool tickless) {
         // observe: a peer placing work sends IPI_RESCHED which the WFI sees
         // pending, so the work-arrival wake is never lost across the arm
         // (I-9; specs/sched_tickless.tla Register-before-Park).
+        u64 nctxt = __atomic_load_n(&cs->nctxt, __ATOMIC_RELAXED);
+        cs->idle_depth = (u8)tickless_idle_depth(cs->idle_depth, nctxt != cs->idle_nctxt,
+                                                 cs->idle_slept_out);
+        cs->idle_nctxt = nctxt;
+        // Over a peer's backlog the look at it comes again as soon as ever.
+        u64 repoll = TICKLESS_IDLE_BACKSTOP_NS << (starved ? 0 : cs->idle_depth);
         u64 now    = timer_get_counter();
-        armed_target = tickless_target_cnt(now, timerwait_earliest_deadline(),
-                                           timer_ns_to_counter(TICKLESS_IDLE_BACKSTOP_NS));
+        u64 last   = now + timer_ns_to_counter(repoll);
+        armed_target = tickless_target_cnt(now, timerwait_earliest_deadline(), last - now);
         timer_arm_oneshot_cnt(armed_target);
+        cs->idle_slept_out = armed_target == last;
     }
     __asm__ __volatile__("wfi" ::: "memory");
     sched_set_idle_in_wfi(false);
@@ -2978,10 +3004,12 @@ void sched_idle_park(bool tickless) {
         // signal -- TI-4e measured 99.85% IPI under the 100 ms deep-park, proving
         // the wake path correct (the boot slowdown was HVF deep-park resume
         // LATENCY, not a stranding gap), which the 4 ms re-poll then mitigates.
-        if (timer_get_counter() >= armed_target)
+        if (timer_get_counter() >= armed_target) {
             __atomic_fetch_add(&g_wc_tickless_oneshot_wakes, 1, __ATOMIC_RELAXED);
-        else
+        } else {
             __atomic_fetch_add(&g_wc_tickless_ipi_wakes, 1, __ATOMIC_RELAXED);
+            cs->idle_slept_out = false;
+        }
         // Wake-to-running restore, under the same IRQ-masked region so it runs
         // BEFORE any placed work is dispatched. Two jobs:
         //   1. timer_arm_this_cpu() re-arms the periodic tick, so a CPU woken

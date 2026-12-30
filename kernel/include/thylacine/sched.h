@@ -166,8 +166,15 @@ void timer_base_unlock_for_test(irq_state_t s);
 // v1.x adaptive (warm-while-active / deep-when-idle) or accel-gated backstop is
 // the recorded path to reclaim 0.3% HVF idle without the dev-boot cost.
 #define TICKLESS_IDLE_BACKSTOP_NS  4000000ull
+// A CPU that finds nothing to run sleeps longer each time, twice as long as the
+// last, up to 4 ms << this = 128 ms.
+#define TICKLESS_IDLE_DEEPEST      5u
 
 #ifdef KERNEL_TESTS
+// Pure: how many times the re-poll is doubled at the next park. `ran`: a thread
+// ran here since the last one; `slept_out`: that one lasted until its re-poll.
+unsigned tickless_idle_depth(unsigned depth, bool ran, bool slept_out);
+
 // Tickless idle (NO_HZ_IDLE; docs/TICKLESS-IDLE.md TI-2). Pure: the absolute
 // CNTVCT value an idle CPU arms its one-shot to, given the current counter, the
 // nearest pending deadline (0 = none), and the backstop delta in counter ticks.
