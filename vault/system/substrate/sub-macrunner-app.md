@@ -133,7 +133,8 @@ between. It starts its own QEMU, hidden in the app's bundle
   exchanged, because macOS reports them with each other's codes there. A key
   comes up as the place it went down as, whatever keyboard was typed on in
   between. Modifiers come from `flagsChanged`, each by its own left or right
-  bit when the event has one.
+  bit when the event has one. What a key types is not sent with it: the guest
+  reads the Mac's layout from the line's `keymap` ([[sub-mac-app-line]]).
 - **Caps Lock** is kept as the Mac's (`caps.rs`). Each key event says whether the
   Mac's lock is on, and the guest lights the keyboard's lamp by its own, which
   QEMU has as `Modifiers` of `org.qemu.Display1.Keyboard`; the connection's proxy
@@ -895,8 +896,8 @@ every step of a drag is a mode the guest sets at every step.
   app knows nothing of the guest.
 - The line to the Mac ([[sub-mac-app-line]]): `--mac-line <socket>` serves it
   beside the window, on its own thread, or alone without `--attach`; `--share`,
-  `--line-log`, `--snarf-memory`, `--snarf-board` and `--line-once` are its
-  arguments. The Folders menu changes what it shares, on the main thread. The
+  `--line-log`, `--snarf-memory`, `--snarf-board`, `--keymap` and `--line-once`
+  are its arguments. The Folders menu changes what it shares, on the main thread. The
   same program with `--pasteboard` first is one of that line's two processes for
   the clipboard: `main` looks for it before it does anything else.
 

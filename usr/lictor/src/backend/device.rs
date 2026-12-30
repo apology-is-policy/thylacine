@@ -1497,7 +1497,7 @@ impl Device {
             Request::TextureRoom { target, format, width, height, depth, array_size, last_level, nr_samples, payer } => {
                 self.texture_room(payer, Shape { target, format, width, height, depth, array_size, last_level, nr_samples }).map(|_| ()).put(&mut out);
             }
-            Request::InputInfo { .. } => {
+            Request::Keymap { .. } | Request::InputInfo { .. } => {
                 return Err(Error::BadField);
             }
             Request::InputDrain { .. } => {
