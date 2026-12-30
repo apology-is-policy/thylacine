@@ -171,6 +171,15 @@ Reading the cures once more before that, I found a view that would have moved by
 
 **Round 4, over the cures** (one reader, Opus reading Opus; none of the first three severities, seven of the fourth): it found 20 of 23 earlier findings cured and three cured in part, and one of my two hollow tests by itself. The edges: the `inspect` action let the next key act before its first frame; a press on a cleared page, between rows that leave it and its repaint, met another row than the screen showed, and waits now; a program that erases an empty screen under a view had a whole block read each time; a late row under a button cost history that no click may cost; the console's reader pinned its history while the compositor was gone.
 
+**What the Mac said** (2026-12-29 and 30). The first thing it found was a page: the welcome page's "Keys and clicks" still named the old keys. A scenario that waits for a line does not read a page, so I read the pictures of the green runs too.
+
+- *Two scenarios of the clipboard's plan had never met a guest.* `ls-halcyon-clipboard-restart` was green at once. `ls-halcyon-clipboard-uploads` first had two mistakes of its own, and then showed a real fault, which main has: while a tile is being built nobody takes the finished pictures, two of them fill the service's two places, and every write after that is answered "busy" (S29-809). `view` says that the channel refused the picture, with 1.3 GB to spare. The cure is on a branch of its own, corona/picture-waits; until it lands that scenario stays red.
+- *The held key's scenario was wrong twice in its last leg.* It typed a Ctrl-C on the graphical keyboard after a program that does not read, and wanted the shell back. A key typed there waits behind the bytes that were refused, as it does on Linux, and the operator had voted for that; a Ctrl-C from the serial line does not wait. Then it read a match that the library's wait keeps to itself. The legs it was written for, F10 and Escape beside a program that does not read, were green each time, and with main's console program the first of them is red.
+
+**Where it stands on the Mac.** 43 scenarios, 42 of them green in their last run; the red one is `ls-halcyon-clipboard-uploads`. 14 ran after the merge with b5-port, 29 before it. Between those two the programs of the graphical session changed in three places: the welcome page's text, a function that `interaction-native` has more, and main's own correction in the kernel's shared rings. The host tests saw all 51 planted faults (4e27c518d).
+
+**The merge with b5-port** (main 2115a7c2f). One generated view was in conflict. Main's own files are as on main, and ours are unchanged except six documents that both sides wrote in.
+
 ## 2026-12-29 -- corona: somebody has to press a key before a window gets the clipboard
 
 Branch corona/own-clipboard, after the entry of December 28. Opus 5.6. The clipboard stays off by default.
