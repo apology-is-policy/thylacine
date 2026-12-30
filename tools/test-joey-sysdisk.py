@@ -54,6 +54,7 @@ MUTANTS = [
     ("a-key-by-its-length", "one = g_disk_key[0][i] == g_disk_key[1][i];", "one = 1;", "a key for each"),
     ("a-key-unread-is-another", "    if (n <= 0 || m <= 0) return sysdisk_no(\"its key", "    if (n < 0 && m < 0) return sysdisk_no(\"its key", "no key for the pool"),
     ("an-empty-key-is-one", "    if (n <= 0 || m <= 0) return sysdisk_no(\"its key", "    if (n < 0 || m < 0) return sysdisk_no(\"its key", "an empty one"),
+    ("no-room-for-a-key", "#define DISK_KEY 8192u", "#define DISK_KEY 3656u", "a key of its real length"),
     ("the-keys-stay", "((volatile char *)g_disk_key[0])[i] = ((volatile char *)g_disk_key[1])[i] = 0;", "((volatile char *)g_disk_key[0])[i] = 0;", "bytes of a key are left"),
     ("a-handle-is-kept", "    (void)t_close(s);\n    return rc;\n", "    return rc;\n", "a fresh pool"),
     ("the-path-stays", "    path[len] = 0;\nout:", "out:", "a directory of the system's cannot be read"),

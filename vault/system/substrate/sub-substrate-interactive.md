@@ -557,7 +557,8 @@ a file of the host owner's in a directory of the system's, takes it away again, 
 starts against the one before. `ls-system-disk-no` starts without that disk, without the pool, with a disk of zeros and
 with one of another build: each start has to say its line and end, and to leave the pool's file as it was. The last start is a
 good one, which does write to the pool: the look at the file's time can see that. It needs no login, so any image will do;
-one for people asks for its owner there. A disk that says what this build's pool says of itself is refused with a line of its own.
+one for people asks for its owner there. A disk that says what this build's pool says of itself is refused with a line of its own, and so is a copy of the right one in the pool's
+place, for which the scenario writes that disk's key over the pool's in a copy of the archive.
 
 `ls-lean-accounts` is for an image without the start's probes and skips on any other.
 `tools/check-production.sh --all` bakes one, runs it, and takes only its PASS for a pass: a default

@@ -88,9 +88,13 @@ such line, but its text is an older build's. Only a developer can have two alike
 
 **The two keys have to differ.** The line says that a pool is no system disk. It cannot say that what is in the pool's place is no copy of the
 system's disk, with that disk's key beside it, for the pool's server has written before anybody can read there. So joey compares the two keys before it starts
-either server, and leaves nothing of them in its memory:
+either server (`disk_keys_check`), and leaves nothing of them in its memory:
 
     joey: the system's disk: the pool has the same key, so it may be the same disk FAILED
+
+What remains: the system's disk of **another** build in the pool's place, with that disk's own key as the pool's. The keys differ then, and the disk in the
+system's place is the right one, so that other disk is written to and becomes the root. It takes two mistakes and is not this machine's system disk. A
+rule that a pool has to have the line would end such a start; it cannot come while pools from before the line are in use.
 
 The system's server is started first, and the pool's when the two texts have been compared: a server writes to its pool as soon as it
 has it, and beside a wrong system disk the pool may be somebody else's.
@@ -292,7 +296,7 @@ know is a failure, and so is one that it did not look at. What the first version
 ## 8. What proves it
 
 - The build: a path on the wrong disk, a path that no rule knows, and a name on both disks each end it. The three are planted in the host test.
-- joey: a scenario starts with a disk of another build, with one that says that it is the pool, with none in the named slot, and with one that cannot be read, and sees the one line each time.
+- joey: a scenario starts with a disk of another build, with one that says that it is the pool, with a copy of the right one and its key in the pool's place, with none in the named slot, and with one that cannot be read, and sees the one line each time.
 - The unions: a file of the host owner's in `/lib/halcyon` is found first, the system's other files stay, and removing it brings the system's back.
 - The disk takes no writes: its bytes are the same after the whole gate as before.
 - The second daemon's cost, measured on the image for people against the one from before (2026-12-26, M2, 2 GiB, HVF): in eight starts each the first

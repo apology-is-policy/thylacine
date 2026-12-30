@@ -190,7 +190,7 @@ static void run(const char *name, const char *s, const char *p, int want_rc, con
 /* The two keys, as the ramfs has them. */
 static void keys(const char *name, const char *has, int want_rc, const char *want) {
     fill(&initrd, has); memset(handle, 0, sizeof(handle)); said[0] = 0;
-    int rc = disks_have_two_keys(), left = 0;
+    int rc = disk_keys_check(), left = 0;
     for (int i = 1; i < HANDLES; i++) left += handle[i].used;
     for (size_t i = 0; i < sizeof(g_disk_key); i++) left += ((const char *)g_disk_key)[i] != 0;
     if (rc != want_rc || strcmp(said, want) || left) { bad = 1; fprintf(stderr, "FAIL %s: %d, %d handles or bytes of a key are left, and it says\n%s---- meant:\n%s", name, rc, left, said, want); }
@@ -352,6 +352,7 @@ int main(void) {
     its[0] = 't'; started("another build's pool", -1, ENDS("it is of another build than this kernel's files")); its[0] = 'o';
     its[3] = 't'; started("a line that is not a pool's", -1, ENDS("it is of another build than this kernel's files")); its[3] = 'T';
     its[strlen(its) - 1] = 0; started("a pool's line cut short", -1, ENDS("it is of another build than this kernel's files"));
+    if (DISK_KEY <= 3656u) { bad = 1; fprintf(stderr, "FAIL a key of its real length: there is room for %u bytes\n", DISK_KEY); }   /* STM_KEYFILE_SIZE */
     keys("a key for each", "its-key=one-of-many pools-key=one-of-mine", 0, "");
     keys("a key that begins like the other", "its-key=one pools-key=one-of-mine", 0, "");
     keys("and the other way", "its-key=one-of-many pools-key=one", 0, "");

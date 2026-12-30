@@ -7,6 +7,7 @@
 #   empty    the system's disk is nothing but zeros.
 #   other    it is a good disk of another build: the same one, with another /thylacine-version.
 #   pool     it says of itself what this build's pool does. So a pool in its place, with its key, is refused too.
+#   copy     the right one is there, and a copy of it is in the pool's place, with its key: a server would write to it.
 #
 # None of them writes to the pool, which may then be somebody else's: its server is started when the system's disk
 # has been compared. The last start is a good one, and writes to it: the look at the file's time can see that.
@@ -77,6 +78,33 @@ says "$its\nThis is the pool of that build."
 refused "pool" {it is the pool, so the two disks may have each other's place}
 
 file delete $made $said
+
+# The archive is the build's, with the one key written over the other: both have one length. Of the copy the look at the
+# file's time is asked, as of the pool.
+set copy [file join $dir system-disk.copy.img]
+set ramfs [file join $dir system-disk.copy.cpio]
+foreach {from to} [list $system $copy [file join $::lc_repo build ramfs.cpio] $ramfs] {
+    file delete $to
+    if {[catch {exec cp -c $from $to}]} { exec cp $from $to }
+    file attributes $to -permissions 0600
+}
+set over {import sys
+old, new = (open(f, "rb").read() for f in sys.argv[2:])
+with open(sys.argv[1], "r+b") as archive:
+    has = archive.read()
+    assert len(old) == len(new) and old != new and has.count(old) == 1, "the pool's key is not in the archive once"
+    archive.seek(has.index(old)); archive.write(new)}
+set keys [file join $::lc_repo build fixtures]
+if {[catch {exec python3 -B -c $over $ramfs $keys/system.key $keys/system-disk.key 2>@1} out]} { lc_fail "no archive with one key for both: $out" }
+set own $pool
+set pool $copy
+set ::env(THYLACINE_POOL_IMG) $copy
+set ::env(THYLACINE_RAMFS_CPIO) $ramfs
+refused "copy" {the pool has the same key, so it may be the same disk}
+unset ::env(THYLACINE_RAMFS_CPIO)
+set pool $own
+set ::env(THYLACINE_POOL_IMG) $pool
+file delete $copy $ramfs
 
 set ::env(THYLACINE_SYSTEM_IMG) $system
 set written [file mtime $pool]

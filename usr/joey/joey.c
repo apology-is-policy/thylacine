@@ -8070,10 +8070,10 @@ static long sysdisk_is_ours(long root, char its[SYSDISK_TEXT]) {
 }
 
 // With one key for both disks the pool's place may hold the system's disk, or a copy of it, and a server would write to it.
-// The system's key is public besides. joey reads the two for this alone and leaves nothing of them.
-#define DISK_KEY 8192u        // more than a key's file has
+// The system's key is public besides. joey reads the two for this alone and leaves nothing of them. 0 when they differ.
+#define DISK_KEY 8192u        // a key's file has 3656 bytes
 static char g_disk_key[2][DISK_KEY];
-static int disks_have_two_keys(void) {
+static int disk_keys_check(void) {
     static const char of_system[] = "/bin/system-disk.key", of_pool[] = "/bin/system.key";
     long n = sysdisk_text(T_WALK_OPEN_FROM_ROOT, of_system, sizeof(of_system) - 1, g_disk_key[0], DISK_KEY);
     long m = sysdisk_text(T_WALK_OPEN_FROM_ROOT, of_pool, sizeof(of_pool) - 1, g_disk_key[1], DISK_KEY);
@@ -8137,7 +8137,7 @@ static int disks_start(struct disks_up *up) {
     up->pool_rd = up->sys_root = up->text_len = -1;
     if (two) {
         long rd = -1;
-        if (disks_have_two_keys() != 0) return -1;
+        if (disk_keys_check() != 0) return -1;
         if (sysdisk_start(&sys, &rd) != 0 || (up->sys_root = sysdisk_attach(rd)) < 0) return -1;
         if ((up->text_len = sysdisk_is_ours(up->sys_root, up->text)) < 0) return -1;
     }
