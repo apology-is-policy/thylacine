@@ -551,8 +551,7 @@ void test_phys_what_comes_back_is_wiped(void) {
     // Each is looked at before the next is made, which may be of the same pages.
     if (of_v) { mark(of_v, 1); burrow_unref(v); }
     const size_t in_v = of_v ? marks(of_v, 1) : 0;
-    int err = 0;
-    struct KObj_DMA *k = kobj_dma_create(4u * PAGE_SIZE, &err);
+    struct KObj_DMA *k = test_paid_buffer(4u * PAGE_SIZE);      // whose pages go back to the buddy on every board
     struct page *of_k = k ? k->blk[0].pages : NULL;
     if (of_k) { mark(of_k, 2); kobj_dma_unref(k); }
     const size_t in_k = of_k ? marks(of_k, 2) : 0;

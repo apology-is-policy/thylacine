@@ -119,6 +119,8 @@ register that starts the question, `taken_back` a read barrier after the one tha
 
 - [[inv-i15]]: the mailbox's page comes from the node that the Warden bound, and the page's address for the firmware from `dma-ranges`.
 - [[inv-i34]]: its grant is the mailbox and 4 KiB for devices. It has no window on the card's controller, so it cannot touch the card whatever the firmware says.
+- **It asks nothing about the display.** The kernel may be drawing on a picture that this firmware gave ([[sub-kernel-fwscreen]]) and does not hold the mailbox against its owner; a question about
+  the picture could give that memory back under it. `asks_nothing_about_a_picture` goes through the tags of `QUERY`.
 
 ## Error paths
 
