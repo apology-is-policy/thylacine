@@ -331,6 +331,16 @@ static int         g_fix_readdir_calls;     // readdirs of an opened directory
 static void      (*g_fix_readdir_hook)(void);   // != NULL: run by the next one, once
 static u64         g_fix_stat_size;         // the size that every stat answers
 
+// The leaf of a fused walk or a cached open with this name is refused as dev9p's
+// write-behind leg refuses it, which a plain walk does not run (LARDER-DESIGN 12.6).
+static const char *g_fix_leg_name;
+
+static bool fix_leg_refused(const char *name) {
+    if (!g_fix_leg_name || !fix_streq(name, g_fix_leg_name)) return false;
+    dev_walk_failed(-T_E_NOSPC);
+    return true;
+}
+
 static bool fix_walk_refused(u64 parent, const char *name) {
     if (!g_fix_walk_err_name || !fix_streq(name, g_fix_walk_err_name)) return false;
     if (g_fix_walk_err2_parent && g_fix_walk_err2_parent == parent) {
@@ -465,7 +475,7 @@ static struct Walkqid *fix_walk_attrs(struct Spoor *c, struct Spoor *nc,
         if (l == 0 || l > SYS_WALK_OPEN_NAME_MAX) break;
         for (size_t k = 0; k < l; k++) nb[k] = names[i][k];
         nb[l] = '\0';
-        if (fix_walk_refused(cur, nb)) { walkqid_free(wq); return NULL; }
+        if (fix_walk_refused(cur, nb) || fix_leg_refused(nb)) { walkqid_free(wq); return NULL; }
         struct Qid next;
         if (!fix_walk_one(cur, nb, &next)) break;
         if (fix_stat_qid(next.path, &sts[n]) != 0) break;
@@ -647,6 +657,7 @@ static struct Spoor *fix_open_cached(struct Spoor *c, const char *const *names,
         if (l == 0 || l > SYS_WALK_OPEN_NAME_MAX) return NULL;
         for (size_t k = 0; k < l; k++) nb[k] = names[i][k];
         nb[l] = '\0';
+        if (fix_walk_refused(cur, nb) || fix_leg_refused(nb)) return NULL;
         struct Qid next;
         if (!fix_walk_one(cur, nb, &next)) return NULL;
         if (fix_stat_qid(next.path, &sts[i]) != 0) return NULL;
@@ -4461,7 +4472,7 @@ void test_stalk_pounce_unsupported_fallback(void) {
     TEST_ASSERT(q != NULL, "resolution degrades to the loop and succeeds");
     TEST_EXPECT_EQ((u64)q->qid.path, (u64)4, "same answer as the pounce");
     TEST_EXPECT_EQ((u64)g_fix_walk_calls, (u64)3, "three per-component walks");
-    TEST_ASSERT(g_fix_walkattrs_calls >= 3, "the sentinel was consulted per hop");
+    TEST_EXPECT_EQ((u64)g_fix_walkattrs_calls, (u64)1, "the sentinel was consulted once for the run");
     spoor_clunk(q);
 
     // stalk_stat degrades too: the fallback quarry path stats + clunks.
@@ -6672,15 +6683,95 @@ void test_stalk_fused_failure_keeps_the_x_gate(void) {
     walk_reason_set("sekret", 0, -T_E_IO, 0);
     struct Spoor *g = stalk_err(&p, root, "nox/sekret", 10, STALK_WALK, 0, &e_gated);
     int fused = g_fix_walkattrs_calls - calls;
+    // The cached open's reason, which stands before any walk.
+    int e_cached = 0, e_told = 0;
+    g_fix_co_enable = true;
+    g_fix_co_calls  = 0;
+    walk_reason_set("sekret", 0, -T_E_NOSPC, 0);
+    struct Spoor *o = stalk_err(&p, root, "nox/sekret", 10, STALK_OPEN, 0, &e_cached);
+    int asked = g_fix_co_calls;
+    walk_reason_set("b", 0, -T_E_NOSPC, 0);
+    struct Spoor *t = stalk_err(&p, root, "a/b", 3, STALK_OPEN, 0, &e_told);
+    g_fix_co_enable = false;
     walk_reason_clear();
     struct Spoor *c = stalk_err(&p, root, "nox/sekret", 10, STALK_WALK, 0, &e_plain);
     if (g) spoor_clunk(g);
+    if (o) spoor_clunk(o);
+    if (t) spoor_clunk(t);
     if (c) spoor_clunk(c);
     spoor_unref(root);
     TEST_ASSERT(fused >= 1, "the run went through the fused walk");
     TEST_ASSERT(g == NULL && c == NULL, "neither resolved");
     TEST_EXPECT_EQ(e_plain, T_E_ACCES, "control: no search on nox");
     TEST_EXPECT_EQ(e_gated, T_E_ACCES, "a failure past it says no more than that");
+    TEST_ASSERT(o == NULL && t == NULL && asked == 1, "the cached open was asked, and gave a reason");
+    TEST_EXPECT_EQ(e_cached, T_E_ACCES, "which says no more either");
+    TEST_EXPECT_EQ(e_told, T_E_NOSPC, "control: who may search the directory hears it");
+}
+
+// A Dev may have waited before it gave its reason (a write-behind leg does), so a run that
+// failed is not asked for again with each name that gets through.
+void test_stalk_a_failed_run_is_not_asked_again(void) {
+    struct Proc p; mkproc_system(&p);
+    struct Spoor *root = fix_root();
+    int e_walk = 0, e_open = 0, e_good = 0;
+    walk_reason_set("leaf", 0, -T_E_NOSPC, 0);
+    int calls = g_fix_walkattrs_calls;
+    struct Spoor *w = stalk_err(&p, root, "a/deep/leaf", 11, STALK_WALK, 0, &e_walk);
+    int walked = g_fix_walkattrs_calls - calls;
+    g_fix_co_enable = true;
+    g_fix_co_calls  = 0;
+    calls = g_fix_walkattrs_calls;
+    struct Spoor *o = stalk_err(&p, root, "a/deep/leaf", 11, STALK_OPEN, 0, &e_open);
+    int cached = g_fix_co_calls, behind = g_fix_walkattrs_calls - calls;
+    walk_reason_clear();
+    // Refused by the leg alone, the leaf is reached name by name, from one name as from three.
+    struct Spoor *deep = stalk(&p, root, "a/deep", 6, STALK_WALK, 0);
+    struct Spoor *by[4] = { NULL, NULL, NULL, NULL };
+    int e_by[4] = { 0, 0, 0, 0 }, by_fused[4];
+    g_fix_leg_name = "leaf";
+    for (u32 i = 0; i < 4u; i++) {
+        int amode = i < 2u ? STALK_WALK : STALK_OPEN;
+        calls = g_fix_walkattrs_calls;
+        if (deep) by[i] = (i & 1u) ? stalk_err(&p, deep, "leaf", 4, amode, 0, &e_by[i])
+                                   : stalk_err(&p, root, "a/deep/leaf", 11, amode, 0, &e_by[i]);
+        by_fused[i] = g_fix_walkattrs_calls - calls;
+    }
+    g_fix_leg_name = NULL;
+    g_fix_co_enable = false;
+    bool all = true;
+    for (u32 i = 0; i < 4u; i++) {
+        all = all && by[i] && by[i]->qid.path == 4u && by_fused[i] == (i < 2u ? 1 : 0);
+        if (by[i]) spoor_clunk(by[i]);
+    }
+    if (deep) spoor_clunk(deep);
+    // A server that cannot name what failed: one fused walk of the run too.
+    g_fix_wa_unknown = true;
+    calls = g_fix_walkattrs_calls;
+    int e_unknown = 0;
+    struct Spoor *u = stalk_err(&p, root, "a/deep/leaf", 11, STALK_WALK, 0, &e_unknown);
+    int unknown = g_fix_walkattrs_calls - calls;
+    g_fix_wa_unknown = false;
+    if (u) spoor_clunk(u);
+    calls = g_fix_walkattrs_calls;
+    struct Spoor *g = stalk_err(&p, root, "a/deep/leaf", 11, STALK_WALK, 0, &e_good);
+    int fused = g_fix_walkattrs_calls - calls;
+    u64 qid = g ? g->qid.path : 0u;
+    if (w) spoor_clunk(w);
+    if (o) spoor_clunk(o);
+    if (g) spoor_clunk(g);
+    spoor_unref(root);
+    TEST_ASSERT(w == NULL && o == NULL, "neither resolved");
+    TEST_EXPECT_EQ(e_walk, T_E_NOSPC, "the leaf's own reason");
+    TEST_EXPECT_EQ(walked, 1, "after one fused walk of the three names");
+    TEST_EXPECT_EQ(e_open, T_E_NOSPC, "the cached open's");
+    TEST_EXPECT_EQ(cached, 1, "asked once");
+    TEST_EXPECT_EQ(behind, 0, "with no fused walk behind it");
+    TEST_ASSERT(all, "a leg's reason stops neither one name nor three, and is asked once");
+    TEST_ASSERT(u != NULL && unknown == 1, "nor does the server's, and the run is fused once");
+    TEST_EXPECT_EQ(e_good, 0, "control: with no reason it resolves");
+    TEST_EXPECT_EQ(qid, (u64)4, "to the leaf");
+    TEST_EXPECT_EQ(fused, 1, "in one fused walk");
 }
 
 // A spawn is a walk: it reports the walk's reason, and only a miss reads ENOENT. A
@@ -6987,13 +7078,14 @@ void test_stalk_union_shortage_is_no_hole(void) {
     s64  next_rc[UNS_N], short_rc[UNS_N];
     static u8 buf[512];
     s64 live = -(s64)(spoor_total_allocated() - spoor_total_freed());
-    int none_e[3] = { 0 };
-    for (u32 k = 0; q && k < 3; k++) {                 // no fixture's word: the Walkqid itself
-        g_walkqid_fail_in = (int)k % 2 + 1;            // the cross's, then the name's
+    int none_e[4] = { 0 };
+    for (u32 k = 0; q && k < 4; k++) {                 // no fixture's word: the Walkqid itself
+        g_walkqid_fail_in   = k == 1 ? 2 : 1;          // the cross's, then the name's
+        g_walkqid_fail_more = k == 2;                  // a path's name is walked once more
         struct Spoor *c = k < 2
             ? stalk_union_member_holding(&p, pt, "shared", &none_e[k])
             : stalk_err(&p, root, "umpt", 4, STALK_OPEN, 0, &none_e[k]);
-        g_walkqid_fail_in = 0;
+        g_walkqid_fail_in = g_walkqid_fail_more = 0;
         if (c) { none_e[k] = -1; spoor_clunk(c); }
     }
     int shy_n = 0, shy_odd = 0;                        // each Spoor they take, refused in turn
@@ -7062,6 +7154,7 @@ void test_stalk_union_shortage_is_no_hole(void) {
     TEST_EXPECT_EQ(live, 0ll, "no early end leaves a Spoor behind");
     for (u32 k = 0; k < 3; k++)
         TEST_EXPECT_EQ(none_e[k], T_E_NOMEM, "a walk that finds no memory for its answer says so");
+    TEST_EXPECT_EQ(none_e[3], -1, "and one that finds it at the second try opens the union");
     TEST_ASSERT(shy_n >= 3, "a walk and a search that each find no memory for a Spoor");
     TEST_EXPECT_EQ(shy_odd, 0, "say so, and never answer with um2's");
     for (u32 r = 0; r < UNS_N; r++) {

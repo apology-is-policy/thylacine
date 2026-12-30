@@ -232,7 +232,7 @@ struct dev9p_priv {
     // 20): fstat, a wstat and a lock address it. A loose client's has no fid,
     // and co_stat, the open-time metadata, serves its fstat. co_rfid stays
     // P9_NOFID until the open must read what the server holds (a lock's
-    // DEV_LOCK_SYNC_ACQUIRE, a Loom registration): then a clone of its lock fid
+    // Dev.lock_sync, a Loom registration): then a clone of its lock fid
     // (`fid`, or a loose open's co_kfid), opened for reading, is installed once
     // (CAS), and reads go through it.
     bool                      cached_open;
@@ -366,6 +366,7 @@ u64  dev9p_wb_sweep_for_test(u64 now);
 void dev9p_wb_ager_turn_for_test(void);
 u64  dev9p_wb_since_for_test(struct Spoor *c);
 bool dev9p_wb_ager_armed_for_test(void);
+int  dev9p_wb_queue_for_test(struct Spoor *c);   // a closer's flush of c's run, now
 // A hook run once, with no lock held, the next time a thread comes to one of these.
 enum dev9p_window {
     DEV9P_WINDOW_LOOK,      // a leg, before it looks for a holder

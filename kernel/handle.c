@@ -786,12 +786,11 @@ static void lock_walk_end_locked(struct HandleTable *t, struct lock_walk *w) {
 // it has moved to meanwhile (lock_walks_note_locked); a program that keeps moving
 // it can keep its own walk going, so a walk that goes back lets others run.
 //
-// A take's release (stop_cancelled) ends at a flush a caught note cancelled, the
-// mark still set: one more RPC answered in time would clear it (client_run), and
-// the call's EINTR would be one no restart follows. A close or an unlock goes on to
-// every open: it is not to be refused, and gives the lock up next.
-static int lock_sync_table(struct HandleTable *t, struct Spoor *owner, u32 how,
-                           bool stop_cancelled) {
+// It ends at an open that cannot read the server, and the take is refused, unless that
+// open answers ESTALE: it can no longer reach the file (a loose cached open of a file
+// renamed since) and keeps its snapshot, and the take through the descriptor that can
+// reach it stands. A dead file refuses that descriptor's own sync first.
+static int lock_sync_table(struct HandleTable *t, struct Spoor *owner) {
     struct Dev *d = owner->dev;
     if (!d || !d->lock_sync || !d->lock_same_file) return 0;
     struct lock_walk w = { .owner = owner, .at = 0, .again = HANDLE_NUMBER_MAX };
@@ -827,27 +826,16 @@ static int lock_sync_table(struct HandleTable *t, struct Spoor *owner, u32 how,
         spin_unlock(&t->lock);
         if (back) (void)sched_yield_hint();
         if (sp) {
-            int rc = d->lock_sync(sp, how);
+            int rc = d->lock_sync(sp);
             spoor_clunk(sp);
-            // A release lands what it can. A take that cannot have an open of
-            // its file read the server is refused, unless that open answers
-            // ESTALE: it can no longer reach the file (a loose cached open of a
-            // file renamed since) and keeps its snapshot, and the take through
-            // the descriptor that can reach it stands. A dead file refuses that
-            // descriptor's own sync first.
-            if (rc != 0 && rc != -T_E_STALE && how == DEV_LOCK_SYNC_ACQUIRE)
-                ended = rc;
-            struct Thread *self = current_thread();
-            if (stop_cancelled && rc == -T_E_INTR && self && self->note_call_unwound)
-                ended = rc;
+            if (rc != 0 && rc != -T_E_STALE) ended = rc;
         }
     }
 }
 
-int handle_lock_sync_file(struct Proc *p, struct Spoor *owner, u32 how,
-                          bool stop_cancelled) {
+int handle_lock_sync_file(struct Proc *p, struct Spoor *owner) {
     if (!owner) return 0;
-    return lock_sync_table(proc_handles_or_extinct(p), owner, how, stop_cancelled);
+    return lock_sync_table(proc_handles_or_extinct(p), owner);
 }
 
 u32 handle_lock_owner_count(struct Proc *p) {
@@ -860,11 +848,10 @@ u32 handle_lock_owner_count(struct Proc *p) {
 
 // A descriptor naming `obj` has just left t (its slot is already empty) and obj
 // is not yet released. Linux drops every POSIX lock the process holds on the
-// file at any close of it, so if the Proc owns locks on obj's file: land the
-// file's staged writes (obj's own, and every other open of it the table still
-// holds), unlock the whole file through the entry and wait for the answer, and
-// remove the entry unless a lock call is using it (struct lock_owner_ent). The
-// release is sent only after the flushes return (ARCH 9.6.11).
+// file at any close of it, so if the Proc owns locks on obj's file: unlock the
+// whole file through the entry and wait for the answer, and remove the entry
+// unless a lock call is using it (struct lock_owner_ent). The Dev lands the
+// file's staged writes, obj's among them, before it sends that (ARCH 9.6.11).
 static void lock_owners_on_close(struct HandleTable *t, enum kobj_kind kind,
                                  void *obj) {
     if (kind != KOBJ_SPOOR || !obj) return;
@@ -905,8 +892,6 @@ static void lock_owners_on_close(struct HandleTable *t, enum kobj_kind kind,
     if (!owner) return;
 
     struct Dev *d = owner->dev;
-    if (d->lock_sync) (void)d->lock_sync(c, DEV_LOCK_SYNC_RELEASE);
-    (void)lock_sync_table(t, owner, DEV_LOCK_SYNC_RELEASE, /*stop_cancelled=*/false);
     // A refusal (a dying thread cannot send) still removes the entry below, and
     // its clunk releases every lock the fid held.
     (void)d->lock(owner, SYS_FILE_LOCK_UN, 0, 0, NULL);
@@ -925,19 +910,15 @@ static void lock_owners_on_close(struct HandleTable *t, enum kobj_kind kind,
 }
 
 // A slot has stopped naming a Spoor. Its last close runs here, on this thread,
-// though other references may keep the Spoor alive. The lock that close drops
-// admits a waiter, so every open of the file the table still holds lands its
-// writes first (ARCH 9.6.11). 0, or the close's negative errno.
-static int handle_fd_drop(struct HandleTable *t, enum kobj_kind kind, void *obj,
-                          bool heard) {
+// though other references may keep the Spoor alive. 0, or the close's negative
+// errno.
+static int handle_fd_drop(enum kobj_kind kind, void *obj, bool heard) {
     if (kind != KOBJ_SPOOR || !obj) return 0;
     struct Spoor *c = (struct Spoor *)obj;
     if (!spoor_fd_drop(c)) return 0;
     spoor_union_left(c);
     struct Dev *d = c->dev;
     if (!d || !d->fd_close) return 0;
-    if (d->lock_held && d->lock_held(c))
-        (void)lock_sync_table(t, c, DEV_LOCK_SYNC_RELEASE, /*stop_cancelled=*/false);
     return d->fd_close(c, heard);
 }
 
@@ -1059,7 +1040,7 @@ static int slot_left(struct HandleTable *t, enum kobj_kind kind, void *obj, bool
                      struct held_out out) {
     struct retain_claim own = { 0 };
     if (kind != KOBJ_SPOOR || out.pages) own = handle_claim_name(t, kind, obj);
-    int frc = handle_fd_drop(t, kind, obj, heard);
+    int frc = handle_fd_drop(kind, obj, heard);
     mycelium_release(out.ended);
     int crc = handle_release_owner(kind, obj);
     if (out.pages) handle_held_gone(t, out.pages);
@@ -1102,20 +1083,11 @@ void handle_table_free(struct HandleTable *t) {
     // Another Proc does reach this table when it claims or drops an offer made
     // here, but never a slot: only the held count and the offers, which are
     // under the lock, and it holds a reference while it does.
-    // B-3h: land each locked file's staged writes before its owner gives the
-    // lock up. The entries go after the slots: a last close that cannot wait
-    // hands its run and its clunk to a closer, and the owner's clunk must not
-    // overtake it.
+    // The lock owners go after the slots: a last close that cannot wait hands its
+    // run and its clunk to a closer, and the owner's clunk must not overtake it.
     // Each slot leaves its ring as at a close, so the last to name a file settles what
     // the table owes for it. A file in an offer that somebody is releasing now is that
     // release's to settle, on this table, which its reference keeps.
-    // Each owner costs a walk of every live slot, so a full table with many of them
-    // gives the CPU up in between.
-    for (u32 j = 0; j < t->nlockowners; j++) {
-        lock_sync_table(t, t->lockowners[j].spoor, DEV_LOCK_SYNC_RELEASE,
-                        /*stop_cancelled=*/false);
-        (void)sched_yield_hint();
-    }
     struct Handle *s;
     for (hidx_t h = 0; (s = handle_next_live(t, &h)) != NULL; h++) {
         table_lock(t);
