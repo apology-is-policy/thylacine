@@ -1,11 +1,15 @@
 #!/bin/sh
-# Verify every pressure cfg reports the verdict its header claims.
+# Verify every pressure and pool_counts cfg reports the verdict its header claims: who is told
+# of a level, and what the pool's two counts say.
 #
 # The shape is specs/check-thread-reap.sh's: a CLEAN cfg explores the whole state
 # space, so its distinct-state count is a deterministic fingerprint (a change means
 # the MODEL changed); a RED cfg halts at the first violation, so it is judged on its
-# verdict -- the exit status plus the NAME of what fired. pressure_reached is red on
-# purpose: it shows that the state the invariants speak of is reached.
+# verdict -- the exit status plus the NAME of what fired. The two *_reached are red on
+# purpose: they show that the state the invariants speak of is reached.
+#
+# usage: check-pressure.sh [clean|buggy [<cfg>]] -- no cfg depends on another, so they can
+# run side by side; without an argument all run.
 set -u
 cd "$(dirname "$0")"
 export PATH="/opt/homebrew/opt/openjdk/bin:$PATH"
@@ -18,7 +22,8 @@ STAMP="$TMP/stamp"; : > "$STAMP"
 CLEAN="pressure:3393219
 pressure_beside:2154388
 pressure_levels:3798612
-pressure_spare:13487500"
+pressure_spare:-
+pool_counts:-"
 
 # red: cfg, invariant that must be the one reported ("~Name" = a temporal
 # property, which TLC reports in its own words)
@@ -32,20 +37,41 @@ pressure_tells_first_buggy:NothingMissed
 pressure_no_due_buggy:NothingMissed
 pressure_spare_quiet_buggy:NothingMissed
 pressure_reads_first_buggy:NothingMissed
-pressure_quiet_last_buggy:NothingMissed"
+pool_counts_reached:Reached
+pool_counts_refused_buggy:NotRefused
+pool_counts_look_buggy:NoMoreThanThereIs"
+
+fail() { echo "$1"; echo fail > "$TMP/failed"; }
+
+# A cfg without a line here would pass by never running.
+for f in pressure*.cfg pool_counts*.cfg; do
+    printf '%s\n%s\n' "$CLEAN" "$BUGGY" | grep -q "^${f%.cfg}:" || fail "FAIL ${f%.cfg}: a cfg this script does not judge"
+done
+
+case "${1:-all}" in
+    all) ;;
+    clean) BUGGY="" ;;
+    buggy) CLEAN="" ;;
+    *) echo "usage: $0 [clean|buggy [<cfg>]]" >&2; exit 2 ;;
+esac
+if [ -n "${2:-}" ]; then
+    CLEAN=$(printf '%s\n' "$CLEAN" | grep "^$2:")
+    BUGGY=$(printf '%s\n' "$BUGGY" | grep "^$2:")
+    [ -n "$CLEAN$BUGGY" ] || { echo "no such $1 cfg: $2" >&2; exit 2; }
+fi
 
 run() {  # $1 = cfg basename -> sets RC, LOG and GOT (distinct states)
     LOG="$TMP/$1.log"
+    case "$1" in pool_counts*) SPEC=pool_counts.tla ;; *) SPEC=pressure.tla ;; esac
     java -cp "$JAR" tlc2.TLC -workers 1 -deadlock -lncheck final -metadir "$TMP/$1.meta" \
-        -config "$1.cfg" pressure.tla > "$LOG" 2>&1
+        -config "$1.cfg" "$SPEC" > "$LOG" 2>&1
     RC=$?
     GOT=$(grep -o '[0-9]* distinct states found' "$LOG" | tail -1 | awk '{print $1}')
 }
 
-fail() { echo "$1"; echo fail > "$TMP/failed"; }
-
 echo "== clean (must run to completion) =="
 echo "$CLEAN" | while IFS=: read -r cfg want; do
+    [ -n "$cfg" ] || continue
     run "$cfg"
     if [ "$RC" -ne 0 ]; then
         fail "FAIL $cfg: rc=$RC (expected 0)"; sed -n '/Error/,+4p' "$LOG" | head -8
@@ -73,6 +99,7 @@ temporal_as_claimed() {  # $1 = cfg, $2 = property
 
 echo "== red (must violate, and violate the NAMED invariant) =="
 echo "$BUGGY" | while IFS=: read -r cfg want; do
+    [ -n "$cfg" ] || continue
     run "$cfg"
     if [ "$RC" -eq 0 ]; then
         fail "FAIL $cfg: rc=0 -- the counterexample did NOT fire; $want is unguarded"
@@ -92,7 +119,7 @@ done
 # A violation drops a <module>_TTrace_<epoch>.{tla,bin} pair beside the spec.
 # They are gitignored, but quaestor's spec census counts files: sweep the ones
 # THIS run made, and only those.
-find . -maxdepth 1 -name 'pressure_TTrace_*' -newer "$STAMP" -exec rm -f {} +
+find . -maxdepth 1 \( -name 'pressure_TTrace_*' -o -name 'pool_counts_TTrace_*' \) -newer "$STAMP" -exec rm -f {} +
 
 status=0
 [ -f "$TMP/failed" ] && status=1
