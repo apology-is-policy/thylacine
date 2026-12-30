@@ -1919,9 +1919,7 @@ impl Editor {
             // Cycle dashboard focus while debugging; inert (falls through to the
             // no-op) when there is no session, so normal-mode Tab is unchanged.
             KeyCode::Tab if self.debugging() => self.cycle_focus(),
-            KeyCode::Char('n') if !self.last_search.is_empty() => {
-                self.search(&self.last_search.clone());
-            }
+            KeyCode::Char(c @ ('n' | 'N')) => self.search_again(c == 'N'),
             KeyCode::Char('p') if editable => {
                 if !self.register.is_empty() {
                     self.text.checkpoint();
@@ -2098,6 +2096,7 @@ impl Editor {
             KeyCode::Char('W') => self.text.move_long_word_forward(),
             KeyCode::Char('e') => self.text.move_word_end(),
             KeyCode::Char('b') => self.text.move_word_back(),
+            KeyCode::Char(c @ ('n' | 'N')) => self.search_again(c == 'N'),
             KeyCode::PageUp => self.page(true),
             KeyCode::PageDown => self.page(false),
             _ => {}
@@ -2867,8 +2866,8 @@ impl Editor {
         self.mode = Mode::Normal;
         if let Some(pat) = buf.strip_prefix('/') {
             let pat = pat.to_string();
-            self.last_search = pat.clone();
-            self.search(&pat);
+            self.last_search = pat;
+            self.search_again(false);
             return;
         }
         let cmd = buf.trim_start_matches(':').trim();
@@ -2942,13 +2941,19 @@ impl Editor {
         }
     }
 
-    fn search(&mut self, pat: &str) {
-        if pat.is_empty() {
+    /// To the next match of the last search text, or the one before.
+    fn search_again(&mut self, back: bool) {
+        if self.last_search.is_empty() {
             return;
         }
-        match self.text.find(pat) {
-            Some((r, c)) => self.text.set_cursor(r, c),
-            None => self.status = Some(string_fmt_not_found(pat)),
+        match self.text.find(&self.last_search, back) {
+            Some(((r, c), wrapped)) => {
+                self.text.set_cursor(r, c);
+                if wrapped {
+                    self.status = Some("search wrapped".to_string());
+                }
+            }
+            None => self.status = Some(string_fmt_not_found(&self.last_search)),
         }
     }
 
@@ -3237,7 +3242,7 @@ Space then c) to return to your work.
     u             undo
     v             start a visual selection
     %             select the whole buffer
-    /  then  n    search forward, then repeat
+    /  then  n    search forward, then repeat; N repeats it backward
     :             run a command (see below)
     Space         open the which-key menu (see below)
 
@@ -4118,8 +4123,30 @@ mod tests {
         type_str(&mut ed, "/foo");
         ed.handle_key(code(KeyCode::Enter));
         assert_eq!(ed.text.cursor(), (2, 0)); // next "foo" after (0,0)
+        assert_eq!(ed.status, None);
         ed.handle_key(ch('n'));
         assert_eq!(ed.text.cursor(), (0, 0)); // wrapped
+        assert_eq!(ed.status.as_deref(), Some("search wrapped"));
+    }
+
+    #[test]
+    fn n_and_shift_n_search_both_ways_and_extend_a_selection() {
+        let mut ed = Editor::new(None, "foo\nbar foo\nfoo", false);
+        ed.handle_key(ch('N'));
+        assert_eq!((ed.text.cursor(), ed.status.take()), ((0, 0), None), "nothing searched for yet");
+        type_str(&mut ed, "/foo");
+        ed.handle_key(code(KeyCode::Enter));
+        assert_eq!(ed.text.cursor(), (1, 4));
+        ed.handle_key(ch('N'));
+        assert_eq!((ed.text.cursor(), ed.status.take()), ((0, 0), None));
+        ed.handle_key(ch('N'));
+        assert_eq!((ed.text.cursor(), ed.status.take().as_deref()), ((2, 0), Some("search wrapped")));
+        ed.handle_key(ch('v'));
+        ed.handle_key(ch('N'));
+        assert_eq!(ed.selection(), Some(((1, 4), (2, 0))));
+        ed.handle_key(ch('n'));
+        assert_eq!(ed.selection(), Some(((2, 0), (2, 0))));
+        assert_eq!(ed.mode, Mode::Visual);
     }
 
     #[test]

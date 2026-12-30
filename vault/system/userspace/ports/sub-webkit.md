@@ -685,10 +685,28 @@ under `thylacine/`.
   handler that is told what became of a load: the number counts when that navigation belongs to the asking process, the frame is the main frame and the item is not closed to it; else the
   message is one without a number. A question (`decidePolicyForNavigationAction`) loses a frame's number or a foreign one. The process that a load is given to is noted also when it is the page's
   old one (`setProcessID`). While the browser looks for a process the address may be changed by an honest answer of a server; it has to be the one that the process was chosen for (`chosenFor`), or the
-  load ends. `shouldDropNavigationID` in `NavigationIdentifierPolicy.h` runs after the main-frame and process checks. For a browser-initiated HTTP or HTTPS request
-  without a target or reload item, a non-redirect must have an equal `RegistrableDomain` on both URLs. A redirect needs an earlier action on the navigation.
+  load ends. After the main-frame and process checks, `restoreBrowserRequest` in `NavigationIdentifierPolicy.h` uses the browser's request for the first policy
+  question about its own navigation. An earlier action, a redirect, history, reload, local files and substitute content skip restoration.
+  The current request supplies the method, body, headers and parsed URL. A same-host HTTP upgrade uses WebCore's port mapping and preserves the fragment.
+  Before comparing HTTP and HTTPS requests, the browser marks the load as a main page and uses its final URL as the first party.
+  A continuing load skips the usual main-frame setup. The comparison distinguishes all three site dispositions in both requests.
+  Typed addresses leave the disposition unset for the receiving loader. For a link opened in another tab, the window passes on the disposition reported by the page's process.
+  Before deciding whether to replace a request, `restoreBrowserRequest` clears the download attribute, owner permissions policy, client redirect history source and
+  private click measurement for a named navigation with no prior action or redirect. This includes history and reload, which lack the API mark.
+  A page's first question precedes creation of its navigation. A window opened by a page already carries the opening action.
+  On replacement the original request falls back to the restored one.
+  `decidePolicyForNavigationActionAsync` records a file approval on `Use` only if the asking process holds the original URL in its `LocalPlace`.
+  A process that takes over a navigation gets the destination and target history approvals in `continueNavigationInNewProcess`.
+  `shouldDropNavigationID` then checks redirects for an earlier action and compares both registrable domains for HTTP and HTTPS.
   On refusal `decidePolicyForNavigationAction` clears the identifier and the reference to the navigation together, before consulting history.
-  The 17 cases in `placetest.cpp` use WebCore URLs and stand-ins for the navigation and action. A switch to a new process after an answer (`triggerBrowsingContextGroupSwitchForNavigation`) is for the site that the load asks for, and never for a local page (no test).
+  The cases in `placetest.cpp` use WebCore requests and stand-ins for the navigation and action. A switch to a new process after an answer (`triggerBrowsingContextGroupSwitchForNavigation`) is for the site that the load asks for, and never for a local page (no test).
+- *Request sites.* `sameRequestSite` in `RequestSite.h` compares full registrable domains for two hosts.
+  The network task uses it for a redirect and for the request's relation to the top site. The data store uses it for a download.
+  `NetworkDataTaskCurl::upgradeToHTTPS` also requires two hosts with equal registrable domains before consulting transport policy.
+  On main-frame redirects `DocumentLoader` updates the first party. The continuing request reaches the curl task before it resumes.
+  Standalone downloads and browser preconnects leave the main-frame flag clear.
+  If either host is empty, the left domain still matches against the right host for the ordinary site comparison. Local files, data URLs and empty addresses share the empty-host case.
+  A blob on the left can supply its embedded origin. A blob on the right still supplies its outer host.
 - *What goes by origin.* All local pages have the origin `file://`, and where WebKit compares sites everything without a host has one name (`nullOrigin`), an empty page as well. `keptAs` (`OwnOrigin.h`) makes the
   name under which something is kept: a website's stays, any other becomes `file://process N`, where N is the connection (in the network's process) or the process (in the browser), and no host has a space in it. The
   handlers of `NetworkStorageManager` that name an origin call themselves with that name; `isSiteAllowedForConnection`, which every such handler asks, knows the
@@ -713,7 +731,9 @@ under `thylacine/`.
   A cache can still be deleted by name. Its last reference releases the record files even if its index was never opened.
   `CacheStorageStore::scan` counts sizes and removes closed caches one header at a time. Only an index scan collects a list.
   A snapshot bounds the list. Publication checks the entire charge again on the storage queue. A refusal discards the partial list.
-  `CacheStorageManager` measures one cache at a time. Deletions debit the pending total only for caches already measured or being measured.
+  `CacheStorageManager` measures one cache at a time. Each cold disk measurement takes a site read turn without a connection.
+  A cache removed before its turn contributes zero. An intervening open lets the measurement use the index.
+  Only a started measurement sets `m_sizing`. Deletions debit the pending total only for caches already measured or being measured.
   The final reference drops the empty connection list. The origin still checks `hasDataInMemory` for all stores before ordinary retirement.
   `WebCacheStorageConnection` accepts reads and changes from workers and pages under its connection lock. The requesting thread can start either window.
   A serial work queue handles the replies and restarts waiting work. The sender reserves bytes and the cache's turn under the lock before encoding.
@@ -729,6 +749,15 @@ under `thylacine/`.
   `InputCount` also limits each connection to 1024 reads across origins, counting a question until its answer or cancellation.
   Cache opens have their own 64 MiB cap per connection, charging `costOfEntry` plus the name before lookup.
   The reply releases that charge even on cancellation, an immediate error or when multiple opens share an index scan.
+  `NetworkStorageManager.messages.in` requires `AllowTestOnlyIPC` for clearing or inspecting the in-memory cache representation
+  and resetting the quota update for testing. Ordinary reads and changes use the normal storage interface.
+  `readCachesList` treats only `lstat` returning `ENOENT` as an absent list. A present list must be a regular file, read at its full length,
+  with a version 4 UUID per entry and no trailing bytes. The entry count does not determine an allocation.
+  The storage queue exclusively creates `cacheslist.new`, checks the whole write and flush, then renames it over `cacheslist`.
+  A zero count keeps the origin visible to site data clearing even while a page holds the last removed cache. An error leaves the in-memory name change unpublished.
+  On its first successful cache-list read a disk manager queues removal of unlisted version 4 UUID directories before publishing the list.
+  `CacheStorageDiskStore::removeUnlisted` checks directory types without following links and queues one `Scan::Remove` per name across partitions.
+  The original name selects the same serial queue on reopen. Only listed caches enter the initial size. Memory managers skip this step.
   `CacheStorageRegistry::site` groups reads and memory charges by the same top site. On the storage queue each waiting manager has one weak entry.
   It takes one turn, then returns to the tail if it has more requests. A queued page read holds the options and cache identifier. Lookup happens on dispatch.
   A cold disk open for a page or a change holds the cache busy and queues its index scan. A read already holding the turn opens directly.
@@ -745,8 +774,12 @@ under `thylacine/`.
   A missing directory entry alone does not establish absence. An unreadable record and its body stay together until removal.
   `Scan::Remove` attempts every file even if the cache was open and its index omitted some records.
   On a missing disk header the incoming request supplies the metadata. The index supplies key, identifier, insertion time and the maximum credit.
-  The store returns failed input positions. In the same generation, the completion removes all identifiers at those positions,
-  returns their current size and reports a write error. Successful writes stand. A new save after a failed replacement gets a fresh identifier.
+  Each old entry can supply one position in a batch. Further matches keep their fresh keys.
+  While disk writes run, `memorySize()` includes the previous index entries. Each position with old size O and new size N
+  adds max(N - O, 0) to disk usage, holding max(O, N). Completion releases max(O - N, 0) on success.
+  The store reports failed positions and whether each record may remain. A failed replacement with a possible record
+  restores the saved index entry and releases max(N - O, 0). Other failures release max(O, N). The batch reports a write error.
+  Reset invalidates the old generation's accounting. The memory store completes synchronously at the new size.
   `repairs-cache` starts the browser twice in its own test profile. The second start checks a miss on a shortened body, then saves and reads a new body.
   Synchronous replies drain iteratively. A storage lock keeps the index through the open reply and reference. Unlock or connection loss checks unused caches.
   Last release checks again after opens and changes finish. Each connection holds one reference regardless of its local handle count.

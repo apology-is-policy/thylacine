@@ -24,6 +24,10 @@ preference of its first quantifier, so one behind `\\d+` or `x*` is as greedy as
 when two of the guest's lines come in one read the match spans both. Say what the text may
 not hold: `[^\\r\\n]+`.
 
+A scenario may not name a proc after one of expect's own commands. The library's helpers
+would call it: with a `proc send` of the scenario's, lc_raw_send typed the login's name into
+that, and not at the guest. (`exit` may be wrapped, by one that keeps the real one.)
+
 Run with no arguments to check the tree (rc 1 on a hit) or --self-test for the
 checker's own controls. --root DIR checks another tree.
 """
@@ -38,6 +42,7 @@ INDIRECT = re.compile(r"(?:^|[;{\[])[ \t]*(?:uplevel[ \t]+#?\d+|eval)[ \t]+(?:ex
 # These end the command's own flags. -brace is an error on expect 5.45, so it is no quiet wait.
 NOT_A_FLAG = {"-re", "-ex", "-gl", "-brace"}
 LAZY = re.compile(r"(?:\.|\]|\)|\\[dwsDWS])[*+]\?")
+OWN = re.compile(r"^[ \t]*proc[ \t]+(send(?:_error|_log|_tty|_user)?|expect(?:_after|_background|_before|_tty|_user)?|exp_\w+|spawn|sleep|wait|close|interact|system|trap|stty|match_max|log_file|log_user)[ \t]", re.M)
 ARM_WORDS = {"timeout", "eof", "default", "full_buffer", "null"}
 
 
@@ -140,6 +145,10 @@ def lazy(text):
     return [n for n, line in lines if LAZY.search(line) and not line.lstrip().startswith("#")]
 
 
+def taken(text):
+    return [line_of(text, m.start(1)) for m in OWN.finditer(text)]
+
+
 def self_test():
     bad = [
         'expect -timeout 5 {\n    -ex "a" { puts b }\n    timeout {}\n}\n',
@@ -217,6 +226,14 @@ def self_test():
         if lazy(t):
             print("check-expect-forms: self-test FALSE HIT:", repr(t))
             ok = False
+    for t in ("proc send {args} {\n}\n", "    proc expect_user {} {}\n", "proc wait {n} {\n}\n"):
+        if taken("#\n" + t) != [2]:
+            print("check-expect-forms: self-test MISSED:", repr(t))
+            ok = False
+    for t in ("proc sender {args} {\n}\n", "# proc send {args} {\n", "proc want {re} {\n    send x\n}\n", "proc exit {{code 0}} {\n}\n"):
+        if taken(t):
+            print("check-expect-forms: self-test FALSE HIT:", repr(t))
+            ok = False
     return ok
 
 
@@ -240,6 +257,9 @@ def main():
             bad += 1
         for line in lazy(f.read_text(errors="replace")):
             print(f"{f}:{line}: Tcl takes a lazy quantifier for a greedy one behind any other; say what the text may not hold")
+            bad += 1
+        for line in taken(f.read_text(errors="replace")):
+            print(f"{f}:{line}: this proc takes the name of one of expect's commands, which lib.exp calls; name it something else")
             bad += 1
     return 1 if bad else 0
 

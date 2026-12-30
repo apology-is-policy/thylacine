@@ -591,7 +591,11 @@ secondary mis-init. It is kept as a loud failure rather than deleted.
   syscall body or under a plain lock, which `preempt_check_irq` will not
   preempt) is charged within a tick; the stamp moves with every fold
   (`proc.cpu_ns_running_thread` holds that what was charged is exactly how
-  far the stamp moved). The rest are
+  far the stamp moved, over a window of three ticks with no switch in it. A
+  host that stops the CPU for a few ms uses the slice up and breaks the
+  window, any number of them in a row, so the test looks for a second, stops
+  left out, and prints `BROKEN-WINDOWS(n)` with what broke the last seven
+  when it was two or more). The rest are
   stamped at the single switch chokepoint, single-writer by the
   `on_cpu`/`I-21` discipline. **Two of them are policy as well**: `ready_on`
   takes `nsched == 0` as "has never run" and grants the first slice there, and a

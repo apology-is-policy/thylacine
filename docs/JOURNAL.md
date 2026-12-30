@@ -85,6 +85,39 @@ needed the operator.
 
 **Tried:** in guests on the Mac, over one image of main 2115a7c2f with the six: ls-display-follow, ls-display-follow-declared, ls-gfx-font, ls-gfx-mode, ls-gfx-panes and ls-logout; with a graphical session ls-halcyon-manual, ls-halcyon-login-close, ls-halcyon-session-instrument, ls-halcyon-scale-fitted, ls-halcyon-scale-session, ls-graphical-sak-scale, and ls-gfx-session under the older look; ls-halcyon-instrument on the console. ls-halcyon-login-keys with Halcyon built anew: 60 of 60 words at 30 and at 10 ms a key, and on the programs of main before this it is red for lost words. On GitHub: the app with its shortcuts on macOS 15 and 26, the device build, the host tests (halcyond 759, tapestryd 183, lictor 215, aurora 14), 32 planted faults, all red. Not tried: a person's own Mac with the switch for the shortcuts on.
 
+## 2026-12-30 -- corona: a picture waits for its turn
+
+Branch corona/picture-waits, on top of text selection. Opus 5.6.
+
+**What was wrong** (S29-809, on main). While a session builds a tile, its UI thread takes no finished pictures. Two of them fill the picture service's two places, and every write after that was answered "busy". `view` said that the channel refused the picture, eight times in a row, with 1.37 GB of the session's memory left. `ls-halcyon-clipboard-uploads` found it, a scenario written for something else that had never met a guest before.
+
+**The cure.** A write that only finished pictures stand in the way of stays where it is, first in its connection and unread, until the UI has taken one. Nothing has happened to it by then, so there is no half state and no second buffer. What does not fit for another reason is refused as before. Answering the last write only when the UI has taken the picture would have been shorter; but then no program that shows a picture could end while the UI rests.
+
+**What the review found** (one reader, Opus reading Opus: one of the third severity, five of the fourth). The mechanism held, the evidence around it did not.
+
+- *The cure broke a checker that I had not run.* `tools/test-pane-routes.py` compiles parts of the file I changed, and no type check sees that. It has three planted faults more now.
+- *The new test passed with most of the mechanism taken out.* It measures now that the service sleeps while a picture waits, and it has legs for a writer that is killed, for a tile that goes or moves, and for memory that lets a picture on.
+- *A program that hands its connection on and goes* lost the picture, against two earlier decisions of the operator (M58, M62). Its write runs in its turn now, as long as the peer lives.
+- The other cures: a waiting write hears of it when another transfer gives memory back, and `view` makes its picture smaller once more when the limit fell under it.
+
+**What a guest said** (the Pi, final form with the new `view`). `ls-halcyon-clipboard-uploads` is green: 981 pictures in two tiles, none refused, while ten texts went through the clipboard. `ls-halcyon-session-short` was red at first, by itself: it left 12 MiB and wanted the memory to set a picture's limit, but a session with the clipboard's service sets memory aside for that and allows a picture less from the start. It would have turned red on the day the clipboard goes on by default. It reckons what it leaves from the session's own limit now.
+
+On the Mac the service's own fixture (`service-wire`) ran twice over one image, with the service of 668d6cfd9 and with the one of corona/interaction-rows, which has the fault: over that one it ends at "a picture was refused, or taken in, over finished ones", with the cure every leg passes, and `service-capacity` with it.
+
+**What stays.** A request to cancel a write that waits is read after that write. The next pass of the UI ends both.
+
+**Before and after, measured** (2026-12-30, 05:53 to 06:17Z). The clipboard's plan asks for latency and idle wakeups as numbers and not as "smooth". `ls-halcyon-paste-latency` has recorded both for a while, but never with main's programs beside ours. Now it has: on the Pi 400, in a guest under KVM, one kernel (main's, with the private ring), two runs each of main d7677a58f, of this branch, and of this branch with the clipboard's service.
+
+| Median of 40 keys, both runs | main | this branch | with the clipboard's service |
+|---|---|---|---|
+| first output after a key in ut, ms | 7.2, 7.3 | 7.2, 7.4 | 7.4, 7.5 |
+| first output after a key in Nora, ms | 11.7, 11.8 | 11.6, 12.0 | 12.0, 12.0 |
+| halcyond's dispatches a second, idle | 20.8, 20.9 | 21.1, 21.2 | 20.8, 20.7 |
+
+So neither the text selection nor the clipboard's service costs a key or an idle second anything that two runs can show. Three in four idle dispatches are the service worker's, which polls eight times a second, and main has them too. With a paste of 24 KB into Nora in front of the 40 keys the median was 11.8 and 11.7 ms, with 4 KB into ut 14.1 both times. This is that board's processor, not that board: bare metal and its display are still to be measured.
+
+*The clipboard's five scenarios on the Pi.* They were thought to need the Mac. `field` and `paste-flow` were green at once; `transcript`, `both-ways` and `seen` were red, all by their own geometry: a session starts with one tile there, and they aim at the right one of two. With the tile split first they are green.
+
 ## 2026-12-30 -- Main: the browser's engine paints its first pages on Thylacine
 
 WebKit's page engine runs on Thylacine now (B-5). A program, `pagepaint`, loads a page through WebKit's own three processes and writes what it looks like into a picture. There is no window yet, and no image holds the engine unless one asks for it.
@@ -157,6 +190,25 @@ Its own test, without a guest: 290 cases with a made-up machine, and all 218 fau
 
 **What is not covered.** The kernel of the rehearsal is built to do without a random number generator, which this QEMU does not have, and its firmware is made up: neither ever goes on a real card. What the unit's own firmware says while its card is written nobody has seen. A server that writes on for less than some three seconds behind a loss under a panel is not seen, only that it is gone. The encrypted homes are read by the next start's guest, not by the check from the host. A loss with a session on the screen is shown on the Mac's guest with a loss that is made up there.
 
+## 2026-12-29 -- corona: a kernel test that could lose to its host eight times in a row
+
+One boot of 162 on the Mac ended in the suite: `proc.cpu_ns_running_thread` found no window of
+three ticks without a switch in eight tries (S29-805). None of 122 on the Pi did. The test said
+nothing of what had broken them, so the first thing written was a measuring kernel: 10,000
+windows a boot. One was broken on a quiet Mac, seven beside four niced loops, each by a stop of
+2 to 31 ms that used the slice up, never two in a row.
+
+Two causes were ruled out. A thread that wakes on this CPU every millisecond breaks nothing: a
+wake displaces only a lower band, and a planted one showed it. Nor does the slice begin used:
+`sched()` grants it whole. What is left is a CPU that the host stopped again and again, or
+interrupts that took the time. The Mac's own log has a burst of Spotlight's indexing in that
+minute, and the whole suite of that boot has more waits that needed a second look (166) than any
+other (149 to 157). That fits the first and proves nothing.
+
+So the count is gone. The test looks for a second, in which a stop counts for 20 ms at most,
+like every other wait here, and prints what broke the windows when it was two or more. The cause
+of the boot of 18:42Z stays open; the next one will say it.
+
 ## 2026-12-29 -- Leda and Astra: what people are told when both disks go away
 
 On the uConsole the system and the files of its people lie on one SD card, behind one program. When that program ends, both disks are gone until the next start. Until now a line in the log said so, and nobody reads the log.
@@ -186,6 +238,97 @@ On the uConsole the system and the files of its people lie on one SD card, behin
 **Open.** In one start on the emulated Pi three requests to the card took 5, 10 and 27 seconds, the day before one took 3. Nothing was lost, and nobody knows why yet. The card's server names a slow request now, and the next run writes down what the Pi's own card did in the same seconds. There is a suspect with a time: once a day that Pi writes its idle compressed memory into a swap file on the same microSD, it did so at 14:51:16Z, and the first of the three began about 14:51:22Z. Three starts in the evening had none. A start with such a load in one window alone is to show it; until then the entry stays open.
 
 **What is not covered.** The Warden giving its reader to a Lictor that runs: the Mac's guest has no card, and the emulated Pi has no display that Lictor drives. Each half is shown alone, the joint by host tests only. A Warden that lives and hangs. The real board.
+
+## 2026-12-29 -- corona: text selection meets one flow and the wheel
+
+Branch corona/hi3-port. Opus 5.6. The branch of December 24 and 25 (corona/transcript-text, 28 commits), in which Normal mode reads a transcript character by character, moved over what main has got since: history and screen laid as one flow, a wheel that holds the view by its first line, an account that a session can exhaust. The clipboard stays off by default.
+
+**What did not survive the move.** In December the frozen view rested on one sentence: an ended block never changes. On main it does. A row that leaves the screen lands in its own zone's block, also when that has ended; a badge comes late; a structure frame makes a whole zone a document. The first cure I wrote down was a list of the blocks that can still change, to be copied at entry. It is gone: every new cure in the transcript would have to know of that list. Now the blocks are shared behind counts, and whoever changes one gets a copy of its own if a reader holds it.
+
+**The view is a still copy of the tile.** I had half of a second renderer planned for the reader, with heights and a walk of its own. The tile already has all of that, so the reader gets a tile: the same functions lay, paint, hold and hit it. That took the selection's whole bookkeeping with it, about 45 tests among it, which had followed rows over the live grid.
+
+**The wheel and the caret.** Main's wheel took the row cursor along; the caret goes the same way, character by character. A key and a notch that meet in one frame both count.
+
+**Two things a user will see:** G in Normal mode no longer follows what is printed later, since the view is still; and an object's menu opens when the button comes up, not when it goes down, so that a drag can begin on an object.
+
+**Found on the way.** The console renderer kept a block's layout by its width and its theme and not by its change (S29-796): an exit badge that came late was not shown. Aurora, holding input that the console refuses, asked for events on a ring where only a blocking wait fetches them (S29-795): F10, a resize and a close waited until the program read. Both by reading; the second has a scenario now, `ls-gfx-held-input`.
+
+**An inspection without memory is refused.** The copies are asked for whole before anything is copied, and the bar says so. In December the first allocation that failed would have ended the session.
+
+**What the tests said.** The first run of the merged code left 27 of 839 tests red, the second 10 of 840. Faults of the port, all corrected: a resize no longer ended a press of the mouse; a key before the first frame met a width of 0, where each letter is a line; the columns cut off at the tile's edge came before letters that reach past it; a point between two lines asked only the nearest block, while on main blocks stand directly against each other; a key's frame laid the held block twice; an object right of the tile had its place off the tile; and in a tile as low as the wheel's step the caret went to a line behind the other edge. The rest were tests that spoke December's language: capitals without Shift, rows where a caret goes by lines, a comparison of what is painted where the question is what is seen. One of them had never measured what it said: the peak it compared with the memory asked for was the block of the asking itself.
+
+**What only a session showed.** The programs type-checked and 839 host tests were green, and in a session on the Pi the wheel did nothing. I first wrote that down as the Pi's own fault, since no log of that machine had a moving pointer; the menu scenario passed there whole, by eleven presses of the mouse, and with the programs from before the port the wheel turned. In resolving the event loop I had left out the arm that gives a wheel step to the tile. The compiler had said so at each of four checks (method `wheel` is never used), among 112 warnings of which I read the number. The check now fails on code of the session program that nobody uses and main does not have. The same guest showed that two scenarios still typed `b` for the last object, which is a word back now, and that three of them wait for two programs' lines in one order (S29-797).
+
+**An inspection asked for less than it took.** With the asking and the copying measured apart, a line of 4,000 letters that had half left the screen took twice what was asked for. What the tail takes is counted from its cells now: twice each cell, and for each change of colour or frame a style, an object and a table's cell.
+
+**Checked so far.** halcyond's 839 host tests; a type check of the 23 programs that depend on it, with no unused code that main does not have; in a session on the Pi, on the kernel of corona/spare-pages, the scenarios ls-halcyon-wheel and ls-halcyon-menu-click whole. Of 27 planted faults the tests caught 19. Eight got past them and are owed a test or a reason: the wheel's share of a drag, the caret that leads for ever, a search that goes home without the wheel's part, the uncounted half line and styles, a still copy that forgets its place, dropped history that is still shown, and a late badge in the console's cache. Not run: the scenarios on the Mac.
+
+**The eight, read again (written, not yet run).** The late badge had its test; the fault script had asked for another. The wheel's share of a drag was compared between two frames that both lost it, so the test now also says where the view has to be. The others got a test of their own, or a smaller screen where the uncounted part is most of the whole. `reader_cost` is held to its own sentence there: a reader takes at most half of what is asked for.
+
+**The clipboard was empty after the compositor came back (S29-799, on main).** The verification plan of the clipboard names a restart of the renderer, and no test had one. The design says that committed contents survive it; the code made a new broker, with a new empty store, for each lane. The value and its count now go from the old lane to the next. Two scenarios are written for open rows of that plan, `ls-halcyon-clipboard-restart` and `ls-halcyon-clipboard-uploads`; neither has run. A wait of the second would never have ended while images kept coming; a fake serial line showed that before a guest did.
+
+**What the review found (round 3, two readers, Opus reading Opus: none of the first severity, two of the second, four of the third, seventeen of the fourth; S29-800 to 804).** All of it is the port's own and none of it is on main.
+
+- *The cure of the first evening was too coarse.* A block that changes under a reader was copied whole. One short frame of a program makes a zone of any length a document, so it copied the tile's whole history at once, up to 16 MiB, from a heap whose end is the session's end. Both readers found it. A block's lists have counts of their own now, and a frame copies marks of some two hundred bytes. Reading my cure again I found a relative that neither had named: a row that lands late does have to copy its block's lists, and nobody asked for the memory.
+- *A drag selected the wrong text* when the view had been turned back and output had come since: it began in the right view, at the wrong height.
+- *The account of what a reader holds* went over the whole history at every record, and a budget that was full dropped up to twice what it had to. It is a running sum now, and the old count is the test's oracle.
+- *A button held down pinned the history*: what the budget dropped stayed in the view of the press.
+- *A lower tile, a resize or a picture that went* moved the caret, and with it the end of a selection. The view goes to the caret now.
+
+The two of the second severity have one origin. I had tested that a view keeps what it had, and not what that costs, nor from where the reader had been looking.
+
+**What the first run of the cures said.** 855 of 858 host tests were green. Two of the three reds were tests that had never run: one did not let a search get to its end, one built its premise with the spans of the shell's screen. The third was a fault of a cure. `leads &= !take(turned)` had become `leads(..) && !take(turned)`, which leaves the second half out when the first is false, so a view once turned by the wheel stayed turned, and the caret went on with every frame. No reader of the diff had seen it, I among them, twice.
+
+Reading the cures once more before that, I found a view that would have moved by a part of a line whenever the budget let go of old text, in a tile too low to show a line whole: the height of the whole text told a new layout from an old one, and what is dropped changes it too.
+
+**What the planted faults said.** 41 of 44 were seen. One of the other three showed code that did nothing: the flag that sends the view to the caret stayed up until the wheel turned, and by then the caret was always in view. It holds for one frame now, as its opposite does. Two were tests that could not fail; one counted all blocks as "in view". The guest build found a type that only the console's program has to name.
+
+**Round 4, over the cures** (one reader, Opus reading Opus; none of the first three severities, seven of the fourth): it found 20 of 23 earlier findings cured and three cured in part, and one of my two hollow tests by itself. The edges: the `inspect` action let the next key act before its first frame; a press on a cleared page, between rows that leave it and its repaint, met another row than the screen showed, and waits now; a program that erases an empty screen under a view had a whole block read each time; a late row under a button cost history that no click may cost; the console's reader pinned its history while the compositor was gone.
+
+**What the Mac said** (2026-12-29 and 30). The first thing it found was a page: the welcome page's "Keys and clicks" still named the old keys. A scenario that waits for a line does not read a page, so I read the pictures of the green runs too.
+
+- *Two scenarios of the clipboard's plan had never met a guest.* `ls-halcyon-clipboard-restart` was green at once. `ls-halcyon-clipboard-uploads` first had two mistakes of its own, and then showed a real fault, which main has: while a tile is being built nobody takes the finished pictures, two of them fill the service's two places, and every write after that is answered "busy" (S29-809). `view` says that the channel refused the picture, with 1.3 GB to spare. The cure is on a branch of its own, corona/picture-waits; until it lands that scenario stays red.
+- *The held key's scenario was wrong twice in its last leg.* It typed a Ctrl-C on the graphical keyboard after a program that does not read, and wanted the shell back. A key typed there waits behind the bytes that were refused, as it does on Linux, and the operator had voted for that; a Ctrl-C from the serial line does not wait. Then it read a match that the library's wait keeps to itself. The legs it was written for, F10 and Escape beside a program that does not read, were green each time, and with main's console program the first of them is red.
+
+**Where it stands on the Mac.** 43 scenarios, 42 of them green in their last run; the red one is `ls-halcyon-clipboard-uploads`. 14 ran after the merge with b5-port, 29 before it. Between those two the programs of the graphical session changed in three places: the welcome page's text, a function that `interaction-native` has more, and main's own correction in the kernel's shared rings. The host tests saw all 51 planted faults (4e27c518d).
+
+**The merge with b5-port** (main 2115a7c2f). One generated view was in conflict. Main's own files are as on main, and ours are unchanged except six documents that both sides wrote in.
+
+**The merge with aux's kept keys** (main d7677a58f). While this branch waited to land, main got a cure for keys that are typed at a tile before its next picture: they are kept, and read behind it. That is the same loop in which this branch lets a key wait for the frame it goes by. Both are needed, and an event goes through them in one order now: what stands still for a search comes first, then the picture that is due, then the frame. Whether a press comes too early is asked only of a tile that shows a picture; without one it is aimed at nothing, and would overtake the keys that came before it. I compared the lines of both sides in every file that both had changed, and none was lost.
+
+*The review of that merge* (one reader, Opus reading Opus) found nothing of the first two severities, one finding of the third and five of the fourth (S29-810 to 815). Five are cured on this branch only, since main has no Normal mode by character; the sixth is on main. The worst had been in this branch before the merge: Super+K, or the menu's command, ends an inspection while a search still runs, and the keys typed behind the search went to the shell as input. Whoever ends a reader by something that is not one of its keys now says so, and what was typed for that reader goes to nobody. One limit is left in this: with keys kept for a picture that is due, an `i` among them does not save what stands behind it. The other four of this branch: a press right behind the end of an inspection could go by half of a program's frame, or by the picture of the inspection; a press that waited could outlive the size of the tile it was aimed at; and the session went round without a pause, for up to 150 ms, while a press waited for a program's frame. On main: a tile whose x had been clicked just before the compositor died was counted out for ever after it came back.
+
+*Checked on the Pi:* type checks of the session's programs in three forms, 1,100 host tests (871 of halcyond, three of them new), and 15 planted faults in the four functions that the cures rest on, each seen by the test named for it. The calls of those functions in the session's loop have no test of their own: a search ends sooner than a scenario can type behind it. The scenarios are in the next paragraph.
+
+*And in a guest, after the merge* (2026-12-30, 05:05 to 07:36Z). On the Mac, on 1a221b74a: `ls-halcyon-wheel`, `-menu-click`, `-modes`, `-session-instrument`, `-manual`, `ls-halcyon`, `ls-gfx-held-input` and `ls-gfx-panes`, all green. On the Pi, on corona/picture-waits, which has this branch in it: the first three again and the clipboard's five. Aux's own scenario for the kept keys, `ls-halcyon-login-keys`, was red twice before any guest started. I took the image for the cause, baked the other one, and it was red there as well. It wrote its layout to a directory that the pool does not have since the system's files have a disk of their own (S29-816, on main); its green runs were on an image made by hand. It makes the directory now, and all sixty words typed under the welcome reach the shell, with the picture branch's programs.
+
+## 2026-12-29 -- corona: somebody has to press a key before a window gets the clipboard
+
+Branch corona/own-clipboard, after the entry of December 28. Opus 5.6. The clipboard stays off by default.
+
+**What the operator decided** (2026-12-29), on the two questions that entry left open:
+
+- A program with a tile of its own may use the clipboard only after a real key press or click in its tile since it got the focus. Until then a program could open a window, get the focus by that, and read what somebody had copied elsewhere.
+- The compositor may tell Halcyon which such program has the focus (`FocusGained`), so that the status bar shows its mode. The other way, a row in the layout file, would have told every reader of that file who uses the clipboard.
+
+**How the press is kept.** The compositor holds one number: which program has the focus and has been handed a press. The loop that hands out the keys sets it, a focus that goes elsewhere clears it, and so does a trusted screen. It belongs to the program and not to its registration, since a program may first connect because of the key it was just given. What stays: a window that opens under the hands of somebody who is typing gets the next key. HALCYON-INTERACTION section 9 says so.
+
+**What the review found (round 3, Opus reading Opus: one of the third severity, three of the fourth).** The chord that leaves a window counted as a press in it (S29-785). Super's own key-down goes past the chords to the program that has the focus; so a program that opened a window and took the focus got the clipboard from the very chord with which the user went away from it. Shift, Control, Alt and Super by themselves count for nothing now. I had read the same rule an hour before and missed it, because I began at the function that takes the key and not at its caller.
+
+The other three were tests that could not fail (S29-786). The leg "a key from before the trusted screen" moved the focus first, which clears the press anyway; the bar's last APP came with the program's end, which brings it too. The functions that hand out a press are now compiled as they stand, with the real keymap, and run over every key and value.
+
+**What the first guest runs found (S29-794), on the Pi.** Three reds, none of them the compositor's or the service's.
+
+- My probe waited for a key where none can arrive. It asked and slept on an ordinary event ring, where only a blocking wait or a call of the program's own fetches what the compositor says; a key press is no answer to a call. The library says so at `poll_fd`, and the storage probe beside it does it right. An "a" sent three seconds after the Super that went missing showed it in one run: neither arrived.
+- The leg with a held key went by the clock: a second and a half for the key to go down. It holds Enter now. The terminal's first line says that the key is down, the focus moves, and the lines after it say that it is still held.
+- That leg was then red with cause: the image on the Pi carried a Lictor of December 26, from before "a press of a key that is down is a repeat" (63285f832), and there every repeat is a press. So it does find the fault it was written for.
+
+03dbc4c1a and 0148d44d1 lack the lines that name their author; both are of this session.
+
+**Checked, at caef0a236 (main's wheel merged in).** On the Pi: the 23 programs' check; host tests of libhalcyon (279), interaction-native (28), halcyond (763), lictor (210), tapestryd (177); the clipboard's scenario, once. The admission checker with 35 planted faults ran at the tip before the merge.
+On the Mac: one session image, the clipboard's scenario twice, both green (177 s and 176 s). The leg that moves the focus faster than it can be told had 1,089 and 1,088 records merged there, 192 on the Pi.
+
+**Not run:** the kernel suite and the boot gates on this tip; nothing under kernel/ differs from main.
 
 ## 2026-12-29 (aux): the wheel while a program prints, and rows that were shown twice
 
@@ -673,6 +816,57 @@ What was seen in the end, on QEMU 10.0.11's Raspberry Pi 4: READY 0.1 s after th
 
 **What was run on the tree that landed.** On the Mac, 023f59c47 (this tree without its last two commits to `viv-run.exp` and this entry): a fresh `--config ci` bake; 13 host checkers that GitHub's machines have no tools for; the kernel suite, 3,435 of 3,438 with 3 skipped; `ls-power` (558 s), `ls-system-disk`, `ls-system-disk-no`, `ls-ci`; `viv-run` on 889a04b1d, the same image, green at the third try. On GitHub (run 52389705382) the other host checkers, beside main's: the same are red on both sides, for want of a tool or an argument there. On the emulated Pi the two starts above. The landing changes nothing in the kernel. Not run: the full CI gate, the sanitizers, and anything on the real board.
 
+## 2026-12-28 (corona, 12:36Z-15:01Z): a program with a window of its own reaches the clipboard
+
+Branch corona/own-clipboard, on the heap branch and corona/pasted-generation. Opus 5.6. Nothing of it is on main, and the clipboard stays off by default.
+
+Until now a program was known to the clipboard by its terminal. Boosty has none: it draws its own tile. The operator approved two additions
+(2026-12-28): the fixed name `own` beside the terminals' tokens, and one more request from Halcyon to the compositor, `BindOwner`. The
+program is known by its connection and may copy and paste while one of its own tiles has the focus.
+
+- **One request does what two do for a terminal.** The first design had the compositor number these bindings and send a leaf with every change
+  of the focus. Halcyon numbers them now (bit 63 over a generation), which left the reply's form alone, and nobody read the leaf yet.
+- **The first two guest runs were red, and both were mine.** The compositor was from before leda's kernel, which no longer tells a surface's
+  addresses to a program without registers: kernel and compositor go together. Then the scenario waited for a welcome page the Pi's pool
+  does not have.
+- **The review (Opus of Opus, 0/0/3/3) found a focus nobody missed.** The notice that a focus was lost hung on a surface the compositor
+  remembered, and closing a surface makes it forget. A tile that closed onto an empty pane took the focus with it in silence, and a copy begun
+  before could be committed after. The compositor compares now, first thing whenever the layout is settled, who has the focus with who had it.
+- **One program could hold every connection.** There is one slot a pane, and for these programs it was one a registration, which a client can end
+  and make again. It is one a process.
+- **A full queue would have ended the session** (S29-768). The compositor tells Halcyon in order what happens, held 64 such records, and gave
+  up at the 65th. A larger number would only have moved it. What is unread is merged now where a reader ends the same, never across a decision, and
+  the room is what can then be left at most. A test tells one reader everything and another the merged records, 5,000 rounds at random, and
+  wants both to stand the same.
+- **Two of my tests were wrong when the code first ran.** One closed a tile without moving the focus and wanted silence: since the cure that is
+  a loss, and it is told. The other read while the same program had a copy open, which the clipboard refuses.
+- **It needed no hostile program.** With the programs from before the cure and the service switched on, two terminals running `/bin/true` in a
+  loop ended the session after about 13,000 commands (Halcyon itself quit: "login: session ended (code 1)"; the processes' numbers say the
+  same count). Every command changes a terminal's foreground job twice, and each change is a record. With the cure four terminals ran all of
+  their 40,000 commands and the clipboard worked afterwards. A program that moves the focus between two tiles of its own as fast as it can
+  ended the session before, and does not now.
+- **The second review (Opus of Opus, 0/0/1/4) found a fault that is on main** (S29-772). A hidden tile gives its pixels back. If it closed
+  before it had them again, the compositor took it out of the layout and settled nothing: the tile beside it kept the old size and was
+  never told that it has the keys. The cure is a commit of its own (0aa8c20e2), so that it can go to main without this branch.
+- **It also found what I had found meanwhile** (S29-771): the compositor moves the focus itself in three places after its comparison has been,
+  and a focus that came back by then was told to nobody. Those three compare again.
+- **And a place that outlived its registration** (S29-773). A connection that ended its registration and stayed open kept its pane's one place,
+  so the next program there was told Busy for as long as the first liked. The place goes with the registration now; the connection
+  has a handshake's two seconds to make another. Where there is no place, the program is told before the compositor is asked.
+- **The status bar shows the mode a program reports.** Nora had reported its mode since it learnt the clipboard, Halcyon checked and kept every
+  report, and nothing showed one: the manual said so in a sentence. The thread that draws reads them now, by the focused pane's present life.
+  A program with tiles of its own is still APP there: which of its tiles shows the mode takes a notice from the compositor.
+- **A planted fault that no test saw.** A terminal bound without the focus it has went through every test, because the next request looks again. Only
+  a loss straight after the binding tells the two apart. There is a test for it now.
+- **Open, the operator's** (review F3): a program can open a window, which gets the focus by that, and so use the clipboard without a key
+  pressed. HALCYON-INTERACTION section 9 says a background process cannot.
+
+**Checked on the Pi:** the programs' check; host tests of halcyond (665), libhalcyon (278), interaction-native (28); eight checkers with their planted faults;
+in guests under KVM the clipboard's scenario (128 and 192 records merged in the focus storm), the two storms with the programs from before and from after,
+tapestry-storage (red at the new leg with the old compositor, green with the cure), and Nora's modes on a kernel with the private ring.
+**Not checked:** the Mac, HVF, the sanitizers, more than one display size, and `ls-halcyon-paste-flow`, which has a new leg.
+
+---
 
 ## 2026-12-28 -- aux: the line that `cat` did not show
 
@@ -3179,6 +3373,36 @@ The Mac runner arc, station 6, on main 44056536c. Opus 5.6. What the reviews of 
 **Evidence.** The tree of the six commits on HVF guests: kernel suite 2908/2908, `ls-3b`, `ls-gfx-restore`, `ls-corvus-kept` (nine boots), `ls-first-start`, all rc 0. Planted faults: six on guests and 22 in host tests, each red where it should be; the old `corvus` is red at boot 9. The source checkers 18/18. No full gate, and no image was baked: the disk is under the build's floor, so the changed programs and kernel stood beside an image that was there.
 
 **What "fixed" does not cover.** The window between corvus's save and the phrase on the screen. A program of an earlier session at the console, on a guest. A tag that the compositor refuses to read.
+
+## 2026-12-25 (corona, 02:30Z-09:00Z): a letter and its mark, and text selection seen in a real session
+
+Branch corona/transcript-text (HI-3), now with main 44056536c merged (19d2ad5c7). Opus 5.6.
+
+- **An accent was lost between the program and the reader (S29-445).** macOS spells a name with an accent as a
+  letter and a mark after it. A cell of the terminal holds one character, and the mark was dropped: the name was
+  shown and copied without its accents. ee44a96d6 folds the mark into the letter where Unicode has one
+  character for the two (903 pairs, generated). Beside it a Korean syllable in parts took a column for each part
+  (S29-473); it is put together by arithmetic now. **Half of S29-445 stays open**: a mark that has no such
+  character is still dropped. Carrying it changes the record between a tile's terminal and halcyond.
+- **The proof typed ASCII only.** The scenario types over QMP, which knows no accent. d7144150b lets the probe
+  print any byte into its tile, one a write, so the letter and its mark arrive apart.
+- **The merge first, then the run.** Waiting for the Mac, I merged main, so one turn covered both. Each side had
+  cured a defect that the other's text of nora still listed; both notes went.
+- **Green: `ls-halcyon`, 49 checks, and `ls-halcyon-transcript`, all nine legs.** The second had never got past
+  its login. Today it took three runs, and what stopped the first two was the scenario (S29-477). It read the
+  first answer of a search that answers at every key, so "7" stood for "75" and a right double click was called
+  wrong. It waited for a tile to close that the instrument profile keeps on purpose. And a place meant for the
+  reader's tile lay in its neighbour's.
+- **Two of these a run had not shown yet.** Mending the search I saw that a wrapped search finds the oldest copy of
+  a number that several legs print; a scripted guest with two copies then showed that my cure held only from
+  the end of the history. The misplaced click was found by reading the leg that had failed for something else.
+- **The image was baked once for the last two runs.** The scenario is no part of it, so W/q52b.sh repeats a scenario
+  alone, and refuses a commit that changes what the image holds.
+
+Open: three questions for the operator (section 10 of HALCYON-INTERACTION-TRANSCRIPT.md); marks without a
+character of their own; no fault was planted in a guest, only on the host. The clipboard stays nondefault.
+
+---
 
 ## 2026-12-25 (aux): a copied system gets its owner
 

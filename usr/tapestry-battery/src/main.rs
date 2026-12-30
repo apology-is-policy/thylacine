@@ -67,12 +67,12 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 
 use alloc::string::String;
 
-use libthyla_rs::time::{sleep, Duration};
+use libthyla_rs::time::{monotonic_ns, sleep, Duration};
 use libthyla_rs::{
     t_close, t_open, t_read, t_setsid, t_write, T_ORDWR, T_OREAD, T_OWRITE, T_WALK_OPEN_FROM_ROOT,
 };
 use tapestry::{
-    Event, Rect, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_FOCUS, TEV_FRAME, TEV_KEY,
+    Event, EventRing, Rect, Surface, TapError, TEV_CLOSE, TEV_CONFIGURE, TEV_FOCUS, TEV_FRAME, TEV_KEY,
     TEV_PTR_REL,
 };
 
@@ -553,19 +553,14 @@ fn frame_optin_leg(root: i64, a: &mut Surface) -> bool {
     }
 }
 
-/// Drain a surface's event backlog to quiet (3 consecutive empty polls).
+/// Takes the events that are on their way to a surface: all that come within
+/// 60 ms. The surface is on a polled ring, or none would come here.
 fn drain_settle(surf: &mut Surface) {
-    let mut quiet = 0;
-    let mut budget = 4 * LEG_EVENT_BUDGET;
-    while quiet < 3 && budget > 0 {
-        budget -= 1;
-        match surf.poll_event() {
-            Ok(Some(_)) => quiet = 0,
-            Ok(None) => {
-                quiet += 1;
-                nap(20);
-            }
-            Err(_) => return,
+    let end = monotonic_ns() + 60_000_000;
+    loop {
+        let left = end.saturating_sub(monotonic_ns()).div_ceil(1_000_000);
+        if left == 0 || surf.wait_event_for(left as u32).is_err() {
+            return;
         }
     }
 }
@@ -796,7 +791,7 @@ pub extern "C" fn rs_main() -> i64 {
 
     // Client A: display-sized (will be cropped into its pane). Its
     // host-at-create takes focus -- the first TEV_FOCUS gained (G-6c).
-    let mut a = match Surface::open(disp.0, disp.1) {
+    let mut a = match EventRing::connect_sqpoll().and_then(|r| Surface::open_on(&r, disp.0, disp.1)) {
         Ok(s) => s,
         Err(e) => {
             say!("tapestry-battery: FAIL client A {:?}", e);

@@ -95,33 +95,7 @@ proc login {which} {
 }
 
 lc_boot
-set timeout $lc_boot_timeout
-expect {
-    -re {aurora: console up [^\r\n]*[\r\n]} {
-    }
-    -re {EXTINCTION:} {
-        lc_extinction_fail "boot"
-    }
-    timeout {
-        lc_fail "no aurora at boot"
-    }
-    eof {
-        lc_fail "EOF before aurora"
-    }
-}
-expect {
-    -ex "Thylacine login: " {
-    }
-    -re {EXTINCTION:} {
-        lc_extinction_fail "boot"
-    }
-    timeout {
-        lc_fail "no login prompt"
-    }
-    eof {
-        lc_fail "EOF before the login prompt"
-    }
-}
+lc_console_login
 set timeout 60
 
 login first
@@ -219,8 +193,8 @@ key backspace
 shot typed
 is end typed 0 "a key takes the view back to the prompt"
 
-# Normal mode's cursor follows the view and does not hold it. Its row, banded, is
-# the last one in view, which the box leaves out.
+# Normal mode's caret goes along with the view and does not hold it. It is on the
+# last line in view, which the box leaves out.
 key esc
 wheel up 5
 shot normal
@@ -229,8 +203,7 @@ key i
 shot left
 is end left 0 "and Insert mode is at the prompt again"
 
-# A long listing is one row of many lines for the cursor, and with a name of it selected
-# the frame asks for that line alone. The name is one of the last, with more said
+# The caret on a name in a long listing. The name is one of the last, with more said
 # behind it than a view holds: its line is at the top of the view, and most of the
 # listing over that.
 typed "ls -l /bin; seq 1 100\n"
@@ -250,14 +223,15 @@ lc_within 60 {
 after 1500
 key esc
 shot listed
-key "b b b"
+set back "bracket_left o"
+key "$back $back $back"
 shot named
 if {[moved listed named] eq "0"} {
-    lc_fail "premise: no name is selected"
+    lc_fail "premise: the caret is on no name"
 }
 wheel up 1
 shot named1
-is named named1 $step "with a name of a listing selected a step up is one step"
+is named named1 $step "with the caret on a name of a listing a step up is one step"
 wheel up 1
 shot named2
 is named1 named2 $step "and so is the next"
@@ -266,7 +240,7 @@ shot named3
 is named2 named3 [expr {-$step}] "and one down"
 wheel down 1
 shot named4
-# The cursor goes on to the first line behind the listing: its band is left out.
+# The caret goes on to the first line that is still in view, which the box leaves out.
 wheel down 1
 shot named5
 is named4 named5 [expr {-$step}] "and the one that takes the name out of the view" 680 200
@@ -315,15 +289,18 @@ proc meanwhile {up said rows what {normal 0}} {
     is before after 0 $what $rows
 }
 
-# From the top of the history back to its end by a key: there the view follows again.
-# Ten lines are said, each at least as high as a cell, and a step is three cells.
-paused "seq 261 270" 1 {{key g} {key shift+g}}
-set went [moved before after]
-if {![string is integer -strict $went] || $went > -10 * $step / 3} {
-    lc_fail "G goes to the end and what is said then is not followed: the text moved by $went"
-}
-lc_pass "G in Normal mode follows what is said from then on"
+# Normal mode reads what was there when it began, also at its end. What is said
+# meanwhile is there when the reader goes back to the prompt. Ten lines are said, each
+# at least as high as a cell, and a step is three cells.
+paused "seq 261 270" 1 {{key "g g"} {key shift+g}}
+is before after 0 "in Normal mode nothing that is said comes into the view, not at its end either"
 key i
+shot tail
+set went [moved before tail]
+if {![string is integer -strict $went] || $went > -10 * $step / 3} {
+    lc_fail "Insert mode is not at the prompt: the text moved by $went"
+}
+lc_pass "and Insert mode shows it"
 
 meanwhile 5 "seq 201 230" 680 "what is said meanwhile does not move the view"
 wheel down 40
@@ -363,10 +340,8 @@ lc_within 60 {
 meanwhile 1 "for (n in \$(seq 1 9)) { echo said \$n }" 400 "rows of the screen that go into the history stay where they are"
 wheel down 40
 
-# A key and a step of the wheel have a frame each. A program that ends a synchronized
-# frame and opens the next in one write, again and again, puts each paint of its tile
-# off by up to 150 ms, so the two, sent at once, would share one. In some tries a paint
-# falls between them all the same: each pair is sent several times.
+# A key and a step of the wheel that come together: the second goes by what the first
+# has shown. Each pair is sent several times.
 typed "ls /bin\n"
 lc_within 60 {
     -re {halcyond: status bar \d+ painted [^\r\n]*ls /bin"[^\r\n]*running false panes[^\r\n]*[\r\n]} {
@@ -381,43 +356,9 @@ lc_within 60 {
         lc_fail "EOF: the names"
     }
 }
-# A script does it: its commands stay one job, where a loop typed at the prompt
-# makes each its own, and the terminal tells its host of every change of the job.
-typed "echo -n 'X\[?2026lX\[?2026h' | tr X '\\033' > /home/michael/open; echo 'while (1) { cat /home/michael/open }' > /home/michael/again; ut /home/michael/again\n"
-# The tile says once that it put a paint off: behind the bar's line or before it.
-set off 0
-lc_within 60 {
-    -re {halcyond: (status bar \d+ painted [^\r\n]*running true panes|session tile leaf=\d+ synchronized frame abandoned at its bound)} {
-        if {[string match "session tile*" $expect_out(1,string)]} {
-            set off 1
-            exp_continue
-        }
-    }
-    -re {EXTINCTION:} {
-        lc_extinction_fail "the program that puts paints off"
-    }
-    timeout {
-        lc_fail "the program that puts paints off: the bar never said running true"
-    }
-    eof {
-        lc_fail "EOF: the program that puts paints off"
-    }
-}
 after 1500
 key esc
-if {!$off} {
-    lc_within 30 {
-        -re {synchronized frame abandoned at its bound} {
-        }
-        timeout {
-            lc_fail "premise: no paint was put off"
-        }
-        eof {
-            lc_fail "EOF: a paint is put off"
-        }
-    }
-}
-# The menu of the name that is selected: which name, and how far down that is.
+# The menu of the name that the caret is on: which name, and how far down that is.
 proc menu_of {keys what} {
     key $keys
     set got {}
@@ -438,7 +379,7 @@ proc menu_of {keys what} {
     key esc
     return $got
 }
-key "b b b b b b"
+key "$back $back $back $back $back $back"
 lassign [menu_of ret "Enter on a name"] name y
 for {set i 1} {$i <= 6} {incr i} {
     lassign [menu_of "wheel-up ret" "Enter behind a step of the wheel, try $i"] same lower
@@ -451,7 +392,7 @@ lc_pass "Enter behind a step of the wheel opens the menu where the step took the
 key shift+g
 wheel up 1
 shot low
-key g
+key "g g"
 wheel down 1
 shot apart
 if {[moved low apart] eq "0"} {
@@ -459,13 +400,11 @@ if {[moved low apart] eq "0"} {
 }
 for {set i 1} {$i <= 4} {incr i} {
     key shift+g
-    key "g wheel-down"
+    key "g g wheel-down"
     shot jumped
     is jumped apart 0 "a step behind a jump to the first row goes on from there, try $i"
 }
 key i
-key ctrl+c
-running false "the program is stopped"
 
 # A program with the whole screen: no history, no movement.
 typed "seq 1 200 > /home/michael/wheel.txt; nora /home/michael/wheel.txt\n"

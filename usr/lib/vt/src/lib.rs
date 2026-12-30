@@ -25,6 +25,8 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+mod compose;
+
 // Bonfire (UTOPIA-VISUAL.md section 1). The 16-color map derives from the
 // section-1.4 role table (slate=blue, sage=cyan, sand=yellow, moss/fen=green,
 // dusk=magenta, cinnabar=red); the bright tier lifts each role toward fg
@@ -252,7 +254,9 @@ pub const ATTR_STRIKE: u8 = 1 << 6;
 /// Cell geometry, not an SGR pen attr: the parser sets it on the LEFT half of
 /// a double-width glyph so a consumer draws it two cells wide and skips the
 /// next (blank) continuation cell. It lives above the SGR pen bits (which the
-/// SgrPen owns, 0..=6) so the pen never sets it.
+/// SgrPen owns, 0..=6) so the pen never sets it. On a space, which is never
+/// wide, it marks the cell at a row's end that such a glyph did not fit and
+/// so left over (`Cell::left_over`).
 pub const ATTR_WIDE: u8 = 1 << 7;
 
 // Cell display width (a wcwidth over Unicode scalars -- the parser decodes
@@ -299,7 +303,14 @@ pub fn is_combining(c: char) -> bool {
     in_ranges(c as u32, COMBINING)
 }
 
-fn char_width(c: char) -> usize {
+/// Whether cell `i` of a line has no character of its own: the second column
+/// of a double-width glyph, or the one such a glyph left over.
+pub fn no_text(line: &[Cell], i: usize) -> bool {
+    let wide = |c: &Cell| c.attrs & ATTR_WIDE != 0 && !c.left_over();
+    line[i].left_over() || line[i].ch == ' ' && i > 0 && wide(&line[i - 1])
+}
+
+pub fn char_width(c: char) -> usize {
     let cp = c as u32;
     if cp == 0 || is_combining(c) {
         return 0;
@@ -420,6 +431,7 @@ const COMBINING: &[(u32, u32)] = &[
     (0x1085, 0x1086),
     (0x108D, 0x108D),
     (0x109D, 0x109D),
+    (0x1160, 0x11FF), // Hangul vowels and finals, which join the leading consonant
     (0x135D, 0x135F),
     (0x1712, 0x1714),
     (0x1732, 0x1734),
@@ -576,6 +588,16 @@ impl Cell {
             span: 0,
         }
     }
+
+    fn as_left_over(self, span: u32) -> Cell {
+        Cell { attrs: ATTR_WIDE, span, ..self }
+    }
+
+    /// The cell at a row's end that a double-width glyph did not fit. It
+    /// shows as a blank and is no text: nobody printed a space there.
+    pub fn left_over(&self) -> bool {
+        self.ch == ' ' && self.attrs & ATTR_WIDE != 0
+    }
 }
 
 /// A boundary event emitted DURING feed, in VT-stream order, when the parser
@@ -669,8 +691,8 @@ pub struct Reflowed {
 /// out. A hard-wrapped row (an explicit LF) stays a line of its own. The
 /// result is what writing each line's cells through `put_char` at the new
 /// width would leave: rows fill to `ncols`, a double-width glyph moves
-/// whole to the next row (its margin pad blank is kept as a cell -- the
-/// grid cannot tell it from a typed space), a final row's trailing
+/// whole to the next row (the cell it leaves over is marked, so the next
+/// width drops it: `Cell::left_over`), a final row's trailing
 /// never-written padding is dropped and re-padded. The cursor keeps its
 /// logical cell (the deferred-wrap state included; a cursor parked on a
 /// final row's padding keeps its distance past the content, clamped to
@@ -784,7 +806,7 @@ impl Grid<'_> {
         // alone does not make a cell content).
         let is_pad = |c: &Cell| c.ch == ' ' && c.attrs == 0 && c.span == 0 && c.fg == blank.fg;
         // A wide glyph's continuation half: the blank put_char writes after it.
-        let is_cont = |c: &Cell| c.ch == ' ' && c.attrs & ATTR_WIDE == 0;
+        let is_cont = |c: &Cell| c.ch == ' ';
         let (mut row, mut cur, mut end) = (0, (0, 0), 0);
         let mut r = 0;
         while r < rows {
@@ -795,27 +817,47 @@ impl Grid<'_> {
             let line = &self.cells[r * cols..(r_end + 1) * cols];
             let cur_o = (cy >= r && cy <= r_end).then(|| (cy - r) * cols + cx);
             // Only the final row carries padding: a wrapped row filled to its
-            // last column (or its wide pad, kept).
+            // last column, or to the cell a wide glyph left over there.
             let mut len = line.len();
-            while len > (r_end - r) * cols && is_pad(&line[len - 1]) {
+            while len > (r_end - r) * cols && is_pad(&line[len - 1]) && !no_text(line, len - 1) {
                 len -= 1;
             }
             let (mut i, mut col) = (0, 0);
             while i < len {
-                let wide = line[i].attrs & ATTR_WIDE != 0 && i + 1 < len && is_cont(&line[i + 1]);
-                // Single-width in a one-column grid: put_char writes no
-                // continuation there, so none is kept.
-                let w = if wide && ncols >= 2 { 2 } else { 1 };
+                let c = line[i];
+                if c.left_over() {
+                    // The old width's. The new one leaves its own.
+                    if cur_o == Some(i) {
+                        cur = (row, col);
+                    }
+                    i += 1;
+                    continue;
+                }
+                let has_cont = i + 1 < len && is_cont(&line[i + 1]);
+                let marked = c.attrs & ATTR_WIDE != 0;
+                // One put into a single column was not marked, and gets its second
+                // one here; one whose second column was written over does not.
+                let w = if ncols >= 2 && if marked { has_cont } else { char_width(c.ch) == 2 } { 2 } else { 1 };
                 if col + w > ncols {
-                    (col..ncols).for_each(|c| to.cell(row, c, blank));
+                    (col..ncols).for_each(|k| to.cell(row, k, blank.as_left_over(c.span)));
                     to.end(row, true);
                     (row, col) = (row + 1, 0);
                 }
-                let read = if wide { 2 } else { 1 };
+                let read = if marked && has_cont { 2 } else { 1 };
                 if let Some(o) = cur_o.filter(|o| (i..i + read).contains(o)) {
                     cur = (row, col + (o - i).min(w - 1));
                 }
-                (0..w).for_each(|k| to.cell(row, col + k, line[i + k]));
+                let half = Cell { attrs: c.attrs & !ATTR_WIDE, ..c };
+                let first = match w {
+                    2 => Cell { attrs: c.attrs | ATTR_WIDE, ..c },
+                    // A grid of one column has no wide glyph.
+                    _ if ncols < 2 => half,
+                    _ => c,
+                };
+                to.cell(row, col, first);
+                if w == 2 {
+                    to.cell(row, col + 1, if marked { line[i + 1] } else { Cell { ch: ' ', ..half } });
+                }
                 (i, col) = (i + read, col + w);
             }
             if let Some(o) = cur_o.filter(|&o| o >= len) {
@@ -1151,6 +1193,9 @@ pub struct Vt {
     /// H-4d: the current span serial (see `Cell.span`) + the counter.
     span: u32,
     span_serial: u32,
+    /// The cell of the last character printed, as long as nothing has moved the
+    /// cursor or changed the screen since: where a mark that follows belongs.
+    last: Option<usize>,
     state: State,
     params: [u32; MAX_PARAMS],
     nparams: usize,
@@ -1356,6 +1401,7 @@ impl Vt {
             attrs: 0,
             span: 0,
             span_serial: 0,
+            last: None,
             state: State::Ground,
             params: [0; MAX_PARAMS],
             nparams: 0,
@@ -1612,6 +1658,7 @@ impl Vt {
         if (ncols == self.cols && nrows == self.rows) || ncols == 0 || nrows == 0 {
             return;
         }
+        self.last = None;
         let blank = Cell::blank(self.pal.fg, self.pal.bg);
         let capture = self.capture_events;
         let (mut to, mut flags) = (core::mem::take(&mut self.spare), core::mem::take(&mut self.spare_flags));
@@ -1757,6 +1804,7 @@ impl Vt {
     /// CSI alike (DEC STD-070), so a control never cuts a sequence short and
     /// spills its tail as text. ESC is the caller's.
     fn execute(&mut self, b: u8) {
+        self.last = None;
         match b {
             b'\n' => self.line_feed(),
             b'\r' => {
@@ -1782,6 +1830,9 @@ impl Vt {
 
     fn esc(&mut self, b: u8) {
         self.state = State::Ground;
+        if b != b'[' && b != b']' {
+            self.last = None;
+        }
         match b {
             b'[' => {
                 self.nparams = 0;
@@ -1925,6 +1976,9 @@ impl Vt {
     }
 
     fn dispatch_csi(&mut self, fin: u8) {
+        if fin != b'm' {
+            self.last = None;
+        }
         if self.csi_bad {
             return;
         }
@@ -2166,9 +2220,15 @@ impl Vt {
     fn put_char(&mut self, ch: char) {
         let w = char_width(ch);
         if w == 0 {
-            // Combining / zero-width: no column of its own, no advance. (A
-            // fuller impl folds it into the preceding cell; either way the
-            // grid stays width-correct -- the invariant is it takes no column.)
+            // No column of its own, no advance. A cell holds one character, so
+            // the mark stays where there is one for it and what it follows,
+            // and is lost where there is none.
+            if let Some(i) = self.last {
+                if let Some(both) = compose::compose(self.cells[i].ch, ch) {
+                    self.cells[i].ch = both;
+                    self.mark(i / self.cols);
+                }
+            }
             return;
         }
         // A double-width glyph in a terminal too narrow to ever hold one shows
@@ -2198,6 +2258,9 @@ impl Vt {
         // width paint clamped into the last cell.
         if w == 2 && self.cx + 1 >= self.cols {
             if self.wrap {
+                let idx = self.cy * self.cols + self.cx;
+                self.cells[idx] = Cell::blank(self.pal.fg, self.bg).as_left_over(self.span);
+                self.mark(self.cy);
                 self.wrapped[self.cy] = true;
                 self.cx = 0;
                 self.line_feed();
@@ -2206,6 +2269,7 @@ impl Vt {
                 let (cx, cy) = (self.cols - 1, self.cy);
                 self.write_cell(cx, cy, ch, self.attrs);
                 self.cx = self.cols - 1;
+                self.last = Some(cy * self.cols + cx);
                 return;
             }
         }
@@ -2232,6 +2296,7 @@ impl Vt {
             // reverse video / bg covers both cells), NOT marked wide.
             self.write_cell(cx + 1, cy, ' ', self.attrs);
         }
+        self.last = Some(cy * self.cols + cx);
         self.cx += w;
     }
 
@@ -3215,6 +3280,8 @@ mod tests {
         assert_eq!(char_width('\u{FF21}'), 2); // fullwidth A
         assert_eq!(char_width('\u{1F600}'), 2); // emoji
         assert_eq!(char_width('\u{1100}'), 2); // Hangul Jamo leading
+        assert_eq!(char_width('\u{1161}'), 0); // a vowel joins it
+        assert_eq!(char_width('\u{11A8}'), 0); // and so does a final
         assert_eq!(char_width('\u{303F}'), 1); // the Kuhn wide-range exclusion
     }
 
@@ -3256,12 +3323,88 @@ mod tests {
     #[test]
     fn combining_mark_takes_no_column() {
         let mut vt = Vt::new(4, 2);
-        feed(&mut vt, b"e"); // 'e' at col 0; cx = 1
-        feed(&mut vt, b"\xcc\x81"); // U+0301 combining acute -> width 0
-        assert_eq!(vt.cells[0].ch, 'e');
-        assert_eq!(vt.cx, 1); // no advance for the combining mark
+        feed(&mut vt, "q\u{301}".as_bytes()); // no one character for the two: the mark is lost
+        assert_eq!((vt.cells[0].ch, vt.cx), ('q', 1));
         feed(&mut vt, b"x"); // lands at col 1, not col 2
         assert_eq!(vt.cells[1].ch, 'x');
+    }
+
+    /// The text of the first row, and the column of the cursor.
+    fn shown(cols: usize, text: &str) -> (String, usize) {
+        let mut vt = Vt::new(cols, 2);
+        feed(&mut vt, text.as_bytes());
+        let row = vt.cells[..cols].iter().map(|c| c.ch).collect::<String>();
+        (String::from(row.trim_end()), vt.cx)
+    }
+
+    #[test]
+    fn a_mark_and_its_character_are_one() {
+        assert_eq!(shown(6, "cafe\u{301}!"), (String::from("caf\u{e9}!"), 5));
+        // Two marks, one after the other: Vietnamese in the order that a normalized text has.
+        assert_eq!(shown(6, "e\u{323}\u{302}"), (String::from("\u{1ec7}"), 1));
+        // A wide character stays wide: kana with its voicing mark, and a syllable from its three parts.
+        assert_eq!(shown(6, "\u{304b}\u{3099}x"), (String::from("\u{304c} x"), 3));
+        assert_eq!(shown(6, "\u{1112}\u{1161}\u{11ab}x"), (String::from("\u{d55c} x"), 3));
+        // In the last column, where the cursor waits to wrap, and in the one that a glyph sticks to.
+        assert_eq!(shown(3, "abe\u{301}"), (String::from("ab\u{e9}"), 3));
+        assert_eq!(shown(3, "\x1b[?7lab\u{1112}\u{1161}"), (String::from("ab\u{d558}"), 2));
+    }
+
+    #[test]
+    fn a_mark_belongs_to_what_was_printed_last() {
+        for (moved, why) in [
+            ("e\r\u{301}", "the cursor went to the start of the line"),
+            ("e\x1b[D\u{301}", "one to the left"),
+            ("e\x1b[C\u{301}", "one to the right"),
+            ("e\x1b7\u{301}", "an escape sequence of two characters"),
+            ("e\x08\u{301}", "a backspace"),
+            ("\u{301}e", "a mark that came first"),
+        ] {
+            assert_eq!(shown(6, moved).0, "e", "{why}");
+        }
+        assert_eq!(shown(6, "e\x1b[1m\u{301}").0, "\u{e9}", "a colour or a weight moves nothing");
+        assert_eq!(shown(6, "e\x1b]0;t\x07\u{301}").0, "\u{e9}", "nor does a title");
+        let mut vt = Vt::new(6, 2);
+        feed(&mut vt, b"abcde");
+        vt.resize(3, 2);
+        feed(&mut vt, "\u{301}".as_bytes());
+        assert!(vt.cells.iter().all(|c| c.ch.is_ascii()), "the cells were laid out again");
+    }
+
+    #[test]
+    fn a_mark_shows_the_row_again() {
+        let mut vt = Vt::new(6, 2);
+        feed(&mut vt, b"\r\ne");
+        vt.dirty.iter_mut().for_each(|d| *d = false);
+        feed(&mut vt, "\u{301}".as_bytes());
+        assert_eq!(vt.dirty, [false, true]);
+    }
+
+    #[test]
+    fn one_character_is_as_wide_as_the_two() {
+        assert!(compose::PAIRS.windows(2).all(|w| (w[0].0, w[0].1) < (w[1].0, w[1].1)), "sorted, each pair once");
+        assert!(compose::PAIRS.len() > 900);
+        let wide = |cp: u32| char_width(char::from_u32(cp).unwrap());
+        for &(base, mark, both) in compose::PAIRS {
+            assert_eq!((wide(base), wide(mark)), (wide(both), 0), "{base:#x} {mark:#x} {both:#x}");
+        }
+        let (mut n, mut last) = (0, 0xABFF);
+        for l in 0x1100..0x1113 {
+            for v in 0x1161..0x1176 {
+                let lv = compose::compose(char::from_u32(l).unwrap(), char::from_u32(v).unwrap()).unwrap();
+                for t in 0x11A7..0x11C3 {
+                    let t = char::from_u32(t).unwrap();
+                    let s = if t == '\u{11a7}' { lv } else { compose::compose(lv, t).unwrap() };
+                    assert_eq!((s as u32, char_width(s)), (last + 1, 2));
+                    (n, last) = (n + 1, s as u32);
+                }
+            }
+        }
+        assert_eq!((n, last), (11_172, 0xD7A3), "every syllable, each once");
+        for (a, b) in [('\u{1112}', '\u{1160}'), ('\u{1113}', '\u{1161}'), ('\u{1112}', '\u{1176}'), ('\u{d558}', '\u{11a7}'),
+                       ('\u{d558}', '\u{11c3}'), ('\u{d55c}', '\u{11ab}'), ('\u{d7a4}', '\u{11a8}'), ('\u{abff}', '\u{11a8}')] {
+            assert_eq!(compose::compose(a, b), None, "{a:?} {b:?}");
+        }
     }
 
     #[test]
@@ -4336,9 +4479,6 @@ keeps an arrangement, and $HOME/lib/halcyon.rc runs at every login (an empty one
         // A property over widths: the joined lines never change, and a
         // second reflow back to the origin width reproduces the origin grid
         // exactly (cells and flags).
-        // (Single-width text only: a double-width glyph that lands on a
-        // margin gains put_char's pad blank, kept as a cell -- the one
-        // documented departure from exactness.)
         let mut vt = Vt::new(40, 12);
         feed(&mut vt, TOUR.as_bytes());
         feed(&mut vt, b"\r\nshort\r\n\r\nx  y   z\r\n");
@@ -4355,6 +4495,68 @@ keeps an arrangement, and $HOME/lib/halcyon.rc runs at every login (an empty one
             assert_eq!(vt.wrapped(), &origin_wrapped[..], "width {w}");
             assert_eq!((vt.cx, vt.cy), origin_cursor, "width {w}");
         }
+    }
+
+    /// A grid's text, a line feed after each line, without the columns that
+    /// have none.
+    fn text_of(vt: &Vt) -> String {
+        let mut out = String::new();
+        let mut line = Vec::new();
+        for r in 0..vt.rows {
+            line.extend_from_slice(&vt.cells[r * vt.cols..(r + 1) * vt.cols]);
+            if !vt.wrapped()[r] {
+                let said: String = (0..line.len()).filter(|&i| !no_text(&line, i)).map(|i| line[i].ch).collect();
+                out.push_str(said.trim_end());
+                out.push('\n');
+                line.clear();
+            }
+        }
+        out.truncate(out.trim_end().len());
+        out
+    }
+
+    #[test]
+    fn a_wide_glyph_leaves_a_cell_over_that_is_no_text_at_any_width() {
+        let text = "ab \u{65e5}\u{672c}\u{8a9e} ok \u{4e2d}a\u{6587}\nx \u{5b57}\u{5b57}\u{5b57}\u{5b57}\u{5b57}\nend";
+        for cols in 2..30 {
+            let mut vt = Vt::new(cols, 30);
+            feed(&mut vt, text.replace('\n', "\r\n").as_bytes());
+            assert_eq!(text_of(&vt), text, "printed at {cols}");
+            let printed = (vt.cells.clone(), vt.wrapped().to_vec(), vt.cx, vt.cy);
+            for w in (1..30).chain([200]) {
+                vt.resize(w, 200);
+                assert_eq!(text_of(&vt), text, "{cols} to {w}");
+                // Another width on the way changes nothing.
+                vt.resize(w % 7 + 2, 200);
+                assert_eq!(text_of(&vt), text, "{cols} to {w} and on");
+                vt.resize(cols, 30);
+                let now = (vt.cells.clone(), vt.wrapped().to_vec(), vt.cx, vt.cy);
+                let odd = now.0.iter().zip(&printed.0).position(|(a, b)| a != b);
+                assert_eq!(odd.map(|i| (i, now.0[i], printed.0[i])), None, "{cols} to {w} and back");
+                assert_eq!((now.1, now.2, now.3), (printed.1.clone(), printed.2, printed.3), "{cols} to {w} and back");
+            }
+        }
+        // What stood in that cell does not show there again.
+        let mut vt = Vt::new(3, 2);
+        feed(&mut vt, "xyz\r\u{1b}[7mab\u{65e5}".as_bytes());
+        assert!(vt.cells[2].left_over() && vt.cells[2].ch == ' ');
+        // A space printed there is one.
+        let mut vt = Vt::new(3, 2);
+        feed(&mut vt, "ab \u{65e5}".as_bytes());
+        assert!(!vt.cells[2].left_over());
+        assert_eq!(text_of(&vt), "ab \u{65e5}");
+        // And one printed after it, over the glyph that went on.
+        let mut vt = Vt::new(3, 2);
+        feed(&mut vt, "ab\u{65e5}\r x".as_bytes());
+        assert!(vt.cells[2].left_over(), "premise");
+        assert_eq!(text_of(&vt), "ab x");
+        // The cursor on a glyph's second column is on the glyph where that
+        // has one column.
+        let mut vt = Vt::new(6, 2);
+        feed(&mut vt, "ab\u{65e5}\u{1b}[D".as_bytes());
+        assert_eq!((vt.cx, vt.cy), (3, 0), "premise");
+        vt.resize(1, 9);
+        assert_eq!((vt.cx, vt.cy), (0, 2));
     }
 
     // --- FL-1: marked CSI sequences, DECRQM, synchronized output (?2026) ---

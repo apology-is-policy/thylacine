@@ -34,8 +34,9 @@ cursor is not an error: it is clamped. Those two absences are what make the laye
 exhaustively testable without a terminal, a filesystem, or a process — and unlike
 most of the native tree, the tests genuinely run.
 
-It sits on [[sub-kaua]] for exactly one thing — the `KeyEvent` type it matches on
-— and on nothing else. No libthyla-rs, no syscall, no allocator beyond `alloc`.
+It sits on [[sub-kaua]] for the `KeyEvent` type it matches on and on
+[[sub-textnav]] for what a word is, a rule it shares with halcyond's transcript.
+No libthyla-rs, no syscall, no allocator beyond `alloc`.
 
 ## Contract
 
@@ -289,35 +290,17 @@ The count prefix is bounded twice over (saturating arithmetic, then a cap), so
 - **A col-0 line-join does not shift other carets** during a multi-cursor
   backspace. Documented as rare in a multi-insert and left.
 - **Character indexing is linear.** Every `char_len` / `char_at` walks the line.
-- **`find` and `find_all` are literal, single-line, and non-overlapping.** No
-  regex, and a pattern is never matched across a newline.
+- **`find` and `find_all` are literal and single-line.** No regex, and a pattern
+  is never matched across a newline. `find_all` lists matches that do not overlap;
+  `find` goes to the nearest one that starts after the cursor's character, or
+  before it (`N`), overlapping or not, and says whether it went round the text's
+  end, which the status line then shows. Its loop visits the cursor's line twice:
+  first what is on the way, last the rest. Both directions leave behind the accents
+  drawn over the cursor's character, or `n` would find a match among them for ever.
 
 A paste's answer goes to whoever asked for that paste: the binary's `Clip` keeps `PasteAskers`, a queue with one entry per paste the client has taken, because an answer can be waiting in the client's queue when the next paste is taken.
 
 ## Caveats
-
-- **`find_all`'s documentation opens with a description of a different
-  function.** The doc comment above it reads "Find `pat` starting just after the
-  cursor, wrapping to the top. Returns the match-start position" — which is
-  `find`'s contract, not `find_all`'s, since `find_all` returns *every* match,
-  buffer-wide, and neither starts at the cursor nor wraps. The mechanism is
-  visible in the layout: `find_all` was inserted between `find`'s doc comment and
-  `find`'s signature, so the comment silently re-parented to the new function and
-  `find` was left with none. The rendered docs therefore give `find_all` the
-  wrong contract and `find` no contract at all. Sibling of the same shape in
-  [[sub-kaua]], by a different mechanism — that one updated the wrong prose, this
-  one moved the right prose to the wrong symbol.
-
-- **`find`'s wrap pass is written twice, and the second copy is dead.** The
-  search loop runs `0..=n` over n lines, so its final iteration revisits the
-  cursor's own line with the start offset at 0 — which *is* the wrap pass, and it
-  returns any earlier match on that line. Immediately below it sits an explicit
-  `if off == n` block performing the identical search over the identical line,
-  which can only run when the loop body just failed to find the same thing. It is
-  harmless and it is also the block a reader checks when verifying that wrapping
-  works, so the loop bound that actually does the work reads as incidental. A
-  later tightening of the bound to `0..n` would leave the wrap silently resting
-  on the redundant copy.
 
 - **Nothing ends the editor over unsaved text but the person.** `:q`, the menu's quit and `:wq`
   go through `try_quit`, which asks every buffer, not the one in sight: a changed one comes to

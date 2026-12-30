@@ -1797,6 +1797,13 @@ impl Layout {
         })
     }
 
+    /// Where hosted surface `n` shows: its pane's content rect. None while
+    /// the pane is hidden.
+    pub fn content_of(&self, n: usize) -> Option<Rect> {
+        let p = self.get(self.find_hosting(n)?)?;
+        p.visible.then_some(p.content)
+    }
+
     /// The VISIBLE hosted surface whose pane content rect contains display
     /// point (x, y), with that content rect (the caller translates to
     /// surface-relative coords -- G-7c pointer routing: events go to the
@@ -3949,6 +3956,11 @@ impl Layout {
         self.leaf_surface(self.focused)
     }
 
+    /// The focused leaf's public id.
+    pub fn focused_id(&self) -> Option<u32> {
+        self.id_of(self.focused)
+    }
+
     /// The layout text (the `layout` file read): one pane per line,
     /// depth-indented; `*` marks the focused leaf.
     pub fn render_text(&self) -> String {
@@ -5032,6 +5044,8 @@ mod tests {
         assert_eq!(l.focused, s1[1]);
         // The dump carries the weights after the rects, nothing else moved.
         let t = l.render_text();
+        let starred = t.lines().find_map(|row| row.split_whitespace().next()?.strip_suffix('*')?.parse().ok());
+        assert!(starred.is_some() && l.focused_id() == starred, "{t}");
         assert!(t.contains(" w=515\n") && t.contains(" w=485\n") && t.contains(" w=49\n") && t.contains(" w=51\n"), "{t}");
         assert!(t.contains("[4,102,733,704]\n"), "{t}");
         assert!(t.contains("[0,0,0,0] hidden\n"), "{t}");
@@ -6062,6 +6076,9 @@ mod tests {
         assert_eq!(pa.content, r(4, 70, 1272, 668), "body: 733 - 32 - 32 - 1");
         assert_eq!(pa.separator, r(4, 738, 1272, 1), "the row after the open body");
         assert_eq!(pb.tagbar, r(4, 739, 1272, 32), "the second header follows the separator");
+        assert_eq!(l.content_of(7), Some(pa.content), "where a held pointer is mapped to");
+        assert_eq!(l.content_of(8), None, "a collapsed tile shows nowhere");
+        assert_eq!(l.content_of(9), None, "nor does a surface no pane hosts");
         assert_eq!(pb.separator, Rect::ZERO);
         assert!(!pb.visible && pb.content.is_empty());
         // The SECOND open: last in the stack, no separator anywhere.

@@ -38,6 +38,11 @@ pub enum ChordAction {
     /// only DELIVERED to the rail's owner, and unlike the close there is no
     /// fallback (the compositor has no record to forget).
     History,
+    /// Read the focused tile's text whatever program has its screen
+    /// (HALCYON-INTERACTION 3). Delivered like the history chord. No key has
+    /// it until a config names one: the environment's own is Ctrl+Shift+Esc,
+    /// which this table, all of it under Super, cannot say.
+    Inspect,
     /// HALCYON-SCALE 6: one 25% step of the display scale (+1 / -1).
     ScaleStep(i8),
     /// Back to the EDID-derived scale (`scale auto`).
@@ -235,6 +240,7 @@ pub fn action_name(a: ChordAction) -> &'static str {
         ChordAction::TabCycle(false) => "cycle-back",
         ChordAction::Close => "close",
         ChordAction::History => "history",
+        ChordAction::Inspect => "inspect",
         ChordAction::ScaleStep(s) if s > 0 => "scale-up",
         ChordAction::ScaleStep(_) => "scale-down",
         ChordAction::ScaleReset => "scale-reset",
@@ -295,6 +301,7 @@ fn action_of(name: &str) -> Option<Option<ChordAction>> {
         "cycle-back" => ChordAction::TabCycle(false),
         "close" => ChordAction::Close,
         "history" => ChordAction::History,
+        "inspect" => ChordAction::Inspect,
         "scale-up" => ChordAction::ScaleStep(1),
         "scale-down" => ChordAction::ScaleStep(-1),
         "scale-reset" => ChordAction::ScaleReset,
@@ -536,6 +543,14 @@ mod tests {
             Some(Some(ChordAction::History))
         ));
         assert_eq!(key_code("k"), Some(KEY_K));
+        // Inspect waits for a config to name its key, and takes one.
+        let mut c = c;
+        assert!(!c.render().contains(" inspect"));
+        assert!(c.bind("super+shift+k", "inspect").is_ok());
+        assert!(matches!(c.lookup(KEY_K, true), Some(ChordAction::Inspect)));
+        assert!(matches!(c.lookup(KEY_K, false), Some(ChordAction::History)));
+        assert!(c.render().contains("super+shift+k inspect\n"));
+        assert!(c.bind("super+shift+k", "none").is_ok());
         // HALCYON-SCALE 6: the scale chords (Super+= / Super+- / Super+0),
         // shift-free, and their config names.
         assert!(matches!(c.lookup(KEY_EQUAL, false), Some(ChordAction::ScaleStep(1))));
@@ -667,7 +682,8 @@ mod tests {
         for name in [
             "focus-left", "focus-right", "focus-up", "focus-down", "move-left", "move-right",
             "move-up", "move-down", "split-h", "split-v", "split-toggle", "zoom", "tab", "stack",
-            "cycle", "cycle-back", "close", "history", "scale-up", "scale-down", "scale-reset",
+            "cycle", "cycle-back", "close", "history", "inspect", "scale-up", "scale-down",
+            "scale-reset",
             // HALCYON-WORKSPACES 4: the parsed pair must invert too -- this
             // is the only check that the table direction and the parse
             // direction agree about all eighteen.

@@ -30,7 +30,7 @@
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
-use alloc::collections::VecDeque;
+use alloc::collections::vec_deque::{self, VecDeque};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -164,8 +164,12 @@ pub enum BlockKind {
 pub struct TCell {
     pub ch: char,
     pub style: u16,
+    /// A terminal's column that nothing was printed in for itself
+    /// (`vt::no_text`): laid as the blank it is, and no part of the text.
+    pub rest: bool,
 }
 
+#[derive(Clone)]
 pub struct Line {
     pub cells: Vec<TCell>,
     pub class: LineClass,
@@ -193,6 +197,7 @@ impl Line {
 /// A captured Beacon table: `cols` holds the alignment spec bytes
 /// (b'l'/b'r'/b'c'), `rows` -> cells -> styled content. Inter-cell padding
 /// (the plain realization) is dropped -- rich layout re-derives geometry.
+#[derive(Clone)]
 pub struct TableModel {
     pub cols: Vec<u8>,
     pub hdr: bool,
@@ -212,7 +217,7 @@ pub struct TableModel {
 }
 
 /// The plain realization's cell offsets for a byte-fed table row (cells
-/// joined by two spaces -- `select::row_text`'s currency).
+/// joined by two spaces).
 fn plain_starts(row: &[Vec<TCell>]) -> Vec<usize> {
     let mut out = Vec::with_capacity(row.len());
     let mut off = 0usize;
@@ -223,6 +228,7 @@ fn plain_starts(row: &[Vec<TCell>]) -> Vec<usize> {
     out
 }
 
+#[derive(Clone)]
 pub enum Item {
     Line(Line),
     Table(TableModel),
@@ -236,25 +242,30 @@ pub enum Item {
     /// I-47 inline media (the `view` inline path A): a decoded ARGB raster,
     /// `w`-tight rows, placed as its own transcript item. Layout letterboxes it
     /// to the block width (resampling into a `cartoon::Blob`) and reflows it
-    /// like any other item; `render_block` blits it via `cartoon::Op::Image`.
+    /// like any other item; `paint_block` blits it via `cartoon::Op::Image`.
     /// The bytes arrive out of band (a bounded write on the per-pane control
     /// endpoint), never down the pts -- see HALCYON.md 14.7.
     Image { w: u32, h: u32, argb: Vec<u32> },
 }
 
 impl Item {
-    /// The rows this item contributes to the flat selection list
-    /// (`select::flatten`): a table one per row, a rule none, any other item
-    /// one. The transcript counts the rows it drops by the same rule.
+    /// The rows this item contributes to an inspected view
+    /// (`inspect::Inspection`): a table one per row, a `pre` one per line, a
+    /// rule none, any other item one. The transcript counts the rows it drops
+    /// by the same rule.
     pub fn flat_rows(&self) -> usize {
         match self {
             Item::Table(t) => t.rows.len(),
+            Item::Pre(lines) => lines.len(),
             Item::Rule => 0,
-            _ => 1,
+            Item::Line(_) | Item::Image { .. } => 1,
         }
     }
 }
 
+/// One piece of a zone. Its lists have counts of their own: a still copy of the history
+/// shares them, and what changes no more than the fields beside them copies no list.
+#[derive(Clone)]
 pub struct Block {
     /// Stable identity for layout caching (survives freeze; never reused).
     pub id: u64,
@@ -266,10 +277,10 @@ pub struct Block {
     /// H-3d: the command this OUTPUT block ran -- ut's `mark k=cmd`, the
     /// zone's first child (BEACON.md 12.2); None for a prompt / foreign
     /// block, or an output zone from a shell that does not mark.
-    pub cmd: Option<String>,
-    pub items: Vec<Item>,
-    pub styles: Vec<Style>,
-    pub objs: Vec<Obj>,
+    pub cmd: Option<Rc<str>>,
+    pub items: Rc<Vec<Item>>,
+    pub styles: Rc<Vec<Style>>,
+    pub objs: Rc<Vec<Obj>>,
     /// Approximate stored size, for the content budget.
     pub cost: usize,
     /// This block's OWN zone carried an annotation (an em / obj / hdr on a
@@ -308,9 +319,9 @@ impl Block {
             continuation: false,
             exit: None,
             cmd: None,
-            items: Vec::new(),
-            styles: Vec::new(),
-            objs: Vec::new(),
+            items: Rc::default(),
+            styles: Rc::default(),
+            objs: Rc::default(),
             cost: 0,
             annotated_own: false,
             from_cells: false,
@@ -324,7 +335,73 @@ impl Block {
     /// A block that is made to be laid and never kept: a line being written,
     /// the live screen.
     pub(crate) fn passing(kind: BlockKind, items: Vec<Item>, styles: Vec<Style>, objs: Vec<Obj>, annotated_own: bool) -> Block {
+        let (items, styles, objs) = (items.into(), styles.into(), objs.into());
         Block { items, styles, objs, annotated_own, ..Block::new(u64::MAX, kind) }
+    }
+
+    /// One that shares no list with this.
+    fn copy(&self) -> Block {
+        let mut b = self.clone();
+        b.own_lists();
+        b
+    }
+
+    /// The bytes of the lists that `these` says yes to, by how many blocks have one. An
+    /// object's texts are shared by every copy of it.
+    fn lists_bytes(&self, these: fn(usize) -> bool) -> usize {
+        fn of<T>(list: &Rc<Vec<T>>, these: fn(usize) -> bool, bytes: impl FnOnce() -> usize) -> usize {
+            if these(Rc::strong_count(list)) { SHARED_LIST + bytes() } else { 0 }
+        }
+        of(&self.items, these, || self.text_bytes())
+            + of(&self.styles, these, || core::mem::size_of_val(&self.styles[..]))
+            + of(&self.objs, these, || core::mem::size_of_val(&self.objs[..]))
+    }
+
+    /// Make the lists this block's own, to change them: the bytes that a still copy is left
+    /// alone with.
+    fn own_lists(&mut self) -> usize {
+        let theirs = self.lists_bytes(|n| n > 1);
+        Rc::make_mut(&mut self.items);
+        Rc::make_mut(&mut self.styles);
+        Rc::make_mut(&mut self.objs);
+        theirs
+    }
+
+    /// The bytes of a block without its lists.
+    fn marks_bytes(&self) -> usize {
+        MARKS + core::mem::size_of_val(&self.badges[..])
+    }
+
+    /// Every resolved colour that is one of `old`'s becomes `new`'s.
+    pub fn remap_palette(&mut self, old: Palette, new: Palette) {
+        for st in Rc::make_mut(&mut self.styles).iter_mut() {
+            st.fg = vt::remap_color(old, new, st.fg);
+            st.bg = vt::remap_color(old, new, st.bg);
+        }
+    }
+
+    /// What a copy of the block takes: what the budget charges for an ended one,
+    /// counted from what is in it.
+    pub fn footprint(&self) -> usize {
+        BLOCK_OVERHEAD + core::mem::size_of_val(&self.styles[..]) + retained_cost(self) + self.text_bytes()
+    }
+
+    fn text_bytes(&self) -> usize {
+        let text = |c: &[TCell]| core::mem::size_of_val(c);
+        let items = self.items.iter().map(|it| match it {
+            Item::Line(l) => ITEM_OVERHEAD + text(&l.cells),
+            Item::Pre(lines) => {
+                let lines = lines.iter().map(|l| ITEM_OVERHEAD + text(&l.cells));
+                core::mem::size_of::<Line>() + HEAP_BLOCK + lines.sum::<usize>()
+            }
+            Item::Table(t) => {
+                let rows = t.rows.iter().map(|r| ITEM_OVERHEAD + r.iter().map(|c| CELL_OVERHEAD + text(c)).sum::<usize>());
+                TABLE_OVERHEAD + rows.sum::<usize>()
+            }
+            Item::Rule => ITEM_OVERHEAD,
+            Item::Image { argb, .. } => ITEM_OVERHEAD + core::mem::size_of_val(&argb[..]),
+        });
+        items.sum()
     }
 
     /// The badge that the block's command earned: a failure's code.
@@ -343,7 +420,7 @@ impl Block {
         if let Some(i) = self.styles.iter().position(|st| *st == s) {
             return i as u16;
         }
-        self.styles.push(s);
+        Rc::make_mut(&mut self.styles).push(s);
         (self.styles.len() - 1) as u16
     }
 
@@ -351,7 +428,7 @@ impl Block {
         !self.items.is_empty() || self.exit.is_some() || !self.badges.is_empty()
     }
 
-    /// The rows this block contributes to the flat selection list.
+    /// The rows of text this block has (`Item::flat_rows`).
     pub fn flat_rows(&self) -> usize {
         self.items.iter().map(Item::flat_rows).sum()
     }
@@ -394,11 +471,11 @@ struct Husk {
 }
 
 impl Husk {
-    fn of(mut b: Block, named: &BTreeSet<(u64, u16)>) -> Husk {
+    fn of(b: &Block, named: &BTreeSet<(u64, u16)>) -> Husk {
         let mut objs = Vec::new();
         for &(_, o) in named.range((b.id, 1)..=(b.id, u16::MAX)) {
-            if let Some(slot) = b.objs.get_mut(o as usize - 1) {
-                objs.push((o, core::mem::take(slot)));
+            if let Some(slot) = b.objs.get(o as usize - 1) {
+                objs.push((o, slot.clone()));
             }
         }
         let mut block = Block::new(b.id, b.kind);
@@ -869,9 +946,117 @@ fn place_tagged_line(
     (items.len() - 1, usize::MAX)
 }
 
+/// An ended block, and the bytes that a still copy of the history holds of it alone,
+/// because it has changed here since that was made.
+pub struct Ended {
+    block: Rc<Block>,
+    theirs: usize,
+}
+
+/// The ended blocks of a history, the oldest first. A reader of the history
+/// (`inspect`) may hold them too. An ended block still changes: rows leave the
+/// screen after their zone has ended, an exit comes late, a later part of the zone
+/// makes it a document. Whoever changes one that a reader holds changes a copy of its
+/// own, of the lists too only to change those, and the reader keeps what it had.
+#[derive(Default)]
+pub struct Blocks {
+    list: VecDeque<Ended>,
+    /// The `theirs` of them all.
+    theirs: usize,
+}
+
+type EachBlock<'a> = core::iter::Map<vec_deque::Iter<'a, Ended>, fn(&'a Ended) -> &'a Block>;
+
+impl Blocks {
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    pub fn iter(&self) -> EachBlock<'_> {
+        fn block(b: &Ended) -> &Block {
+            &b.block
+        }
+        self.list.iter().map(block)
+    }
+
+    pub fn get(&self, at: usize) -> Option<&Block> {
+        self.list.get(at).map(|b| &*b.block)
+    }
+
+    pub fn front(&self) -> Option<&Block> {
+        self.get(0)
+    }
+
+    pub fn back(&self) -> Option<&Block> {
+        self.list.back().map(|b| &*b.block)
+    }
+
+    /// The same blocks, for a still copy.
+    fn shared(&self) -> Blocks {
+        let list = self.list.iter().map(|b| Ended { block: b.block.clone(), theirs: 0 }).collect();
+        Blocks { list, theirs: 0 }
+    }
+
+    /// The block at `at`, to change it: its lists too if `lists` says so.
+    fn own(&mut self, at: usize, lists: bool) -> Option<&mut Block> {
+        let b = self.list.get_mut(at)?;
+        let mut theirs = if Rc::strong_count(&b.block) > 1 { b.block.marks_bytes() } else { 0 };
+        let block = Rc::make_mut(&mut b.block);
+        if lists {
+            theirs += block.own_lists();
+        }
+        b.theirs += theirs;
+        self.theirs += theirs;
+        Some(block)
+    }
+
+    /// The bytes that `own` copies to change the lists of the block at `at`.
+    fn to_copy(&self, at: usize) -> usize {
+        let b = &self.list[at].block;
+        // One that is shared whole has its lists once.
+        if Rc::strong_count(b) > 1 { b.marks_bytes() + b.lists_bytes(|_| true) } else { b.lists_bytes(|n| n > 1) }
+    }
+
+    fn push_back(&mut self, b: Block) {
+        self.list.push_back(Ended { block: Rc::new(b), theirs: 0 });
+    }
+
+    fn pop_front(&mut self) -> Option<Rc<Block>> {
+        let b = self.list.pop_front()?;
+        self.theirs -= b.theirs;
+        Some(b.block)
+    }
+
+    /// There is no still copy any more.
+    fn settle(&mut self) {
+        if core::mem::take(&mut self.theirs) > 0 {
+            self.list.iter_mut().for_each(|b| b.theirs = 0);
+        }
+    }
+}
+
+impl core::ops::Index<usize> for Blocks {
+    type Output = Block;
+    fn index(&self, at: usize) -> &Block {
+        &self.list[at].block
+    }
+}
+
+impl<'a> IntoIterator for &'a Blocks {
+    type Item = &'a Block;
+    type IntoIter = EachBlock<'a>;
+    fn into_iter(self) -> EachBlock<'a> {
+        self.iter()
+    }
+}
+
 /// The transcript: feed bytes in, read frozen blocks + the open tail out.
 pub struct Transcript {
-    frozen: VecDeque<Block>,
+    frozen: Blocks,
     open: Block,
     /// The line being built (column-addressed; the line discipline).
     line: Vec<TCell>,
@@ -970,10 +1155,13 @@ pub struct Transcript {
     /// selected; charged to the budget and evicted before any frozen block
     /// (every one is older than all of them).
     husks: VecDeque<Husk>,
-    /// The flat selection rows dropped from the FRONT so far (every budget
-    /// eviction and every forget). Monotonic: a selection rebases by the
-    /// difference since it last looked (`select::Sel::rebase`).
+    /// The rows (`Item::flat_rows`) dropped from the FRONT so far, by every budget
+    /// eviction and every forget. Monotonic: a reader's view lets go of the
+    /// difference (`inspect::Inspection::settle`).
     rows_dropped: u64,
+    blocks_dropped: u64,
+    /// The bytes that a reader of the history holds beside it.
+    held_beside: usize,
     /// The rows `push_scrolled_rows` has taken off a tile's grid so far
     /// (monotonic). Each moved every live-grid row up one, whatever the
     /// transcript made of it: a soft-wrapped half is held, a pre line joins
@@ -985,8 +1173,7 @@ pub struct Transcript {
     /// takes one back rather than leaving twice -- until the producer's
     /// repaint of the whole grid settles what never comes (`settle_grid_shed`).
     rows_shed: u64,
-    /// The rows that had left a tile's grid as it last showed it: what a
-    /// selection counts. A row that scrolls here is still on the grid until
+    /// The rows that had left a tile's grid as it last showed it. A row that scrolls here is still on the grid until
     /// the producer's repaint shows it gone (`note_grid_moved`); a resize's
     /// reflow takes its rows off at once.
     rows_left: u64,
@@ -995,12 +1182,9 @@ pub struct Transcript {
     /// another width, until the producer's repaint at the grid's dims. Rows
     /// cut at another width are no count of how far the grid's rows moved.
     rewraps: u64,
-    /// The producer's repaints of a tile's grid so far, one per CellDiff: a
-    /// run a re-cut holds in place goes once the grid is repainted under it.
-    repaints: u64,
     /// One entry per logical line a scroll-off finalized, oldest first, the
-    /// last `SCROLL_LINES_MAX`: where a selection on a grid row that left the
-    /// grid finds the history row its text joined (`scrolled_row`).
+    /// last `SCROLL_LINES_MAX`: where a view that is held by a row of the grid
+    /// finds the line its text joined (`landed`).
     scroll_lines: VecDeque<ScrollLine>,
     /// Where the oldest remembered line's rows start, in `rows_scrolled`'s
     /// numbering.
@@ -1066,13 +1250,19 @@ pub const OPEN_BLOCK_MAX_COST: usize = 512 << 10;
 const ITEM_OVERHEAD: usize = core::mem::size_of::<Item>() + core::mem::size_of::<Line>() + 16;
 /// What a husk costs beyond its objects: the block itself. Never zero, so the
 /// byte budget bounds how many husks a tile keeps.
-const HUSK_OVERHEAD: usize = core::mem::size_of::<Block>();
+const HUSK_OVERHEAD: usize = core::mem::size_of::<Block>() + 3 * SHARED_LIST;
 /// The least that a list or a text with bytes of its own takes of the heap.
 const HEAP_BLOCK: usize = 32;
-/// What a block of the history costs beyond what is in it: itself, the heap
-/// blocks of its items and its styles, and the places that a list of styles is
-/// born with. A command that says one line has a block or two of its own.
-const BLOCK_OVERHEAD: usize = core::mem::size_of::<Block>() + 2 * HEAP_BLOCK + 3 * core::mem::size_of::<Style>();
+/// What one of a block's lists takes beyond what is in it: itself with its two counts.
+const SHARED_LIST: usize = 48;
+/// What a block takes without its lists and badges: itself with its two counts.
+const MARKS: usize = core::mem::size_of::<Block>() + HEAP_BLOCK;
+/// What a block of the history costs beyond what is in it: itself with its two
+/// counts and its place in the list, its lists, the heap blocks of its items and its styles,
+/// and the places that a list of styles is born with. A command that says one line
+/// has a block or two of its own.
+const BLOCK_OVERHEAD: usize =
+    core::mem::size_of::<Block>() + 3 * SHARED_LIST + 3 * HEAP_BLOCK + 3 * core::mem::size_of::<Style>();
 /// What an obj costs beyond its text: its slot in the block's table, and a
 /// heap block with two counts for each of its texts. Never zero, so a stream
 /// of bare `obj` frames cannot grow a table the budget does not see.
@@ -1089,21 +1279,18 @@ fn rows_cost(rows: &[Vec<Vec<TCell>>]) -> usize {
     let cell = |c: &Vec<TCell>| c.len() * core::mem::size_of::<TCell>() + CELL_OVERHEAD;
     rows.iter().map(|r| ITEM_OVERHEAD + r.iter().map(cell).sum::<usize>()).sum()
 }
-/// How many lines a scroll-off finalized the transcript remembers. A
-/// selection that looks less often than this falls back to counting every
-/// scrolled row as one history row.
+/// How many lines a scroll-off finalized the transcript remembers. A view held by a
+/// row that left before those goes to the oldest of them (`landed`).
 const SCROLL_LINES_MAX: usize = 1024;
 
 /// More rows than any screen has.
 const SCREEN_ROWS_MOST: u32 = 1024;
 
 /// One logical line a scroll-off finalized: where its rows end in
-/// `rows_scrolled`'s numbering, and the flat rows it added -- 0 when it joined
-/// the last row (a pre line into its fence).
+/// `rows_scrolled`'s numbering, and where it is.
 #[derive(Clone, Copy)]
 struct ScrollLine {
     end: u64,
-    added: u32,
     at: LineAt,
 }
 
@@ -1120,21 +1307,6 @@ pub struct LineAt {
 impl LineAt {
     /// A line that is gone: no block has this id.
     pub const GONE: LineAt = LineAt { block: u64::MAX, item: 0, row: 0 };
-}
-
-/// Where the text of a row a scroll-off took lies now (`scrolled_row`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ScrolledRow {
-    /// This history row.
-    History(usize),
-    /// Still held, half of a line the grid's first row goes on with.
-    Held,
-    /// Not here yet: counted as gone before it arrived.
-    Ahead,
-    /// Dropped: the budget or a forget took its row.
-    Gone,
-    /// Older than the lines remembered.
-    Unknown,
 }
 
 impl Transcript {
@@ -1154,7 +1326,7 @@ impl Transcript {
         max_lines: usize,
     ) -> Transcript {
         Transcript {
-            frozen: VecDeque::new(),
+            frozen: Blocks::default(),
             open: Block::new(0, BlockKind::Foreign),
             last_exit: None,
             last_exit_code: None,
@@ -1202,11 +1374,12 @@ impl Transcript {
             next_id: 1,
             husks: VecDeque::new(),
             rows_dropped: 0,
+            blocks_dropped: 0,
+            held_beside: 0,
             rows_scrolled: 0,
             rows_shed: 0,
             rows_left: 0,
             rewraps: 0,
-            repaints: 0,
             scroll_lines: VecDeque::new(),
             scroll_base: 0,
             scroll_end: 0,
@@ -1233,17 +1406,16 @@ impl Transcript {
         if old == new {
             return;
         }
+        for b in self.frozen.list.iter_mut() {
+            Rc::make_mut(&mut b.block).remap_palette(old, new);
+        }
+        self.remap_the_rest(old, new);
+    }
+
+    /// `remap_palette` of all but the ended blocks.
+    fn remap_the_rest(&mut self, old: Palette, new: Palette) {
         let map = |c: u32| vt::remap_color(old, new, c);
-        for b in self.frozen.iter_mut() {
-            for st in b.styles.iter_mut() {
-                st.fg = map(st.fg);
-                st.bg = map(st.bg);
-            }
-        }
-        for st in self.open.styles.iter_mut() {
-            st.fg = map(st.fg);
-            st.bg = map(st.bg);
-        }
+        self.open.remap_palette(old, new);
         // The half of a line that has left the screen has colours of its own.
         for c in self.scroll_pending.iter_mut() {
             c.fg = map(c.fg);
@@ -1255,7 +1427,106 @@ impl Transcript {
         self.seq = self.seq.wrapping_add(1);
     }
 
-    pub fn frozen_blocks(&self) -> &VecDeque<Block> {
+    /// The history as it is now, for a reader: nothing is ever fed to it. Its
+    /// ended blocks are this one's too, until one of them changes; the open one
+    /// is a copy.
+    pub fn still(&self) -> Transcript {
+        let mut t = Transcript::with_caps(self.pal, usize::MAX, usize::MAX, self.max_lines_per_block);
+        t.cells_mode = self.cells_mode;
+        t.frozen = self.frozen.shared();
+        t.parts = self.parts;
+        t.open = self.open.copy();
+        (t.rows_dropped, t.blocks_dropped) = (self.rows_dropped, self.blocks_dropped);
+        t.seq = self.seq;
+        t
+    }
+
+    /// Let the oldest ended blocks go until `n` have gone (`blocks_dropped`).
+    pub fn drop_to(&mut self, n: u64) {
+        while self.blocks_dropped < n && self.drop_oldest() {}
+    }
+
+    /// The bytes that a still copy takes: its ended blocks are shared.
+    pub fn still_bytes(&self) -> usize {
+        self.open.footprint() + self.frozen.len() * core::mem::size_of::<Ended>()
+    }
+
+    /// The bytes that the history copies at most, while a still copy has its ended blocks,
+    /// for all that changes no list of theirs: a zone of any length may become a document
+    /// with one frame.
+    pub fn marks_bytes(&self) -> usize {
+        self.frozen.iter().map(Block::marks_bytes).sum()
+    }
+
+    /// What `live_block` of `grid` takes at most, with the half of a line that has left
+    /// the screen: its cells twice, and for each change of colour or frame among them a
+    /// style, an object and a cell of a table. A list that grows holds three times what
+    /// is in it while it moves.
+    pub fn live_bytes(&self, grid: &[vt::Cell]) -> usize {
+        let cells = || self.scroll_pending.iter().chain(grid);
+        let look = |c: &vt::Cell| (c.fg, c.bg, c.attrs, c.span);
+        let runs = 1 + cells().zip(cells().skip(1)).filter(|(a, b)| look(a) != look(b)).count();
+        let run = 3 * (core::mem::size_of::<Style>() + core::mem::size_of::<Obj>()) + CELL_OVERHEAD + 2 * HEAP_BLOCK;
+        cells().count() * (core::mem::size_of::<vt::Cell>() + core::mem::size_of::<TCell>()) + runs * run
+    }
+
+    /// Of a still copy, the bytes of the ended blocks that it alone holds, counted from
+    /// what it has: what the history it is of has to have reckoned (`Ended::theirs`).
+    #[cfg(test)]
+    pub(crate) fn left_alone_with(&self) -> usize {
+        let of = |b: &Ended| match Rc::strong_count(&b.block) {
+            1 => b.block.marks_bytes() + b.block.lists_bytes(|n| n == 1),
+            _ => 0,
+        };
+        self.frozen.list.iter().map(of).sum()
+    }
+
+    /// The bytes that a still copy is alone with because of what has changed here.
+    #[cfg(test)]
+    pub(crate) fn theirs(&self) -> usize {
+        self.frozen.theirs
+    }
+
+    /// `remap_palette` of this transcript and of a still copy of it, which has
+    /// let go of as many blocks. What the two share changes once and stays shared.
+    pub fn remap_palette_with(&mut self, still: &mut Transcript, old: Palette, new: Palette) {
+        if old == new {
+            return;
+        }
+        let nothing = Rc::new(Block::new(u64::MAX, BlockKind::Foreign));
+        let mut theirs = still.frozen.list.iter_mut();
+        for b in self.frozen.list.iter_mut() {
+            let its = theirs.next();
+            let same = its.as_ref().is_some_and(|its| Rc::ptr_eq(&its.block, &b.block));
+            match its {
+                Some(its) if same => {
+                    its.block = nothing.clone();
+                    Rc::make_mut(&mut b.block).remap_palette(old, new);
+                    its.block = b.block.clone();
+                }
+                Some(its) => {
+                    let (its, b) = (Rc::make_mut(&mut its.block), Rc::make_mut(&mut b.block));
+                    if Rc::ptr_eq(&its.styles, &b.styles) {
+                        its.styles = nothing.styles.clone();
+                        b.remap_palette(old, new);
+                        its.styles = b.styles.clone();
+                    } else {
+                        its.remap_palette(old, new);
+                        b.remap_palette(old, new);
+                    }
+                }
+                None => Rc::make_mut(&mut b.block).remap_palette(old, new),
+            }
+        }
+        self.remap_the_rest(old, new);
+        still.remap_the_rest(old, new);
+    }
+
+    pub fn palette(&self) -> Palette {
+        self.pal
+    }
+
+    pub fn frozen_blocks(&self) -> &Blocks {
         &self.frozen
     }
 
@@ -1322,8 +1593,7 @@ impl Transcript {
     /// like every other malformed reference on the render path). An image is a
     /// non-Line item, so the block's `class()` is Doc (the PROSE margins the
     /// Role::Image arm wants) with no styles table needed.
-    /// Returns whether it placed one: the image freezes in FRONT of the open
-    /// block's rows, and a selection there must move with them.
+    /// Returns whether it placed one, in FRONT of the open block's rows.
     pub fn inject_image(&mut self, w: u32, h: u32, argb: Vec<u32>) -> bool {
         if w == 0 || h == 0 || argb.len() != (w as usize).saturating_mul(h as usize) {
             return false;
@@ -1332,7 +1602,7 @@ impl Transcript {
         self.next_id += 1;
         let cost = argb.len() * core::mem::size_of::<u32>() + ITEM_OVERHEAD + BLOCK_OVERHEAD;
         let mut b = Block::new(id, BlockKind::Foreign);
-        b.items.push(Item::Image { w, h, argb });
+        b.items = Rc::new(alloc::vec![Item::Image { w, h, argb }]);
         b.cost = cost;
         self.stored_cost += cost;
         self.frozen.push_back(b);
@@ -1501,7 +1771,7 @@ impl Transcript {
                     // too, so eviction's `sub(dead.cost)` cannot drift the
                     // budget to zero (else max_cost never enforces).
                     self.stored_cost += bytes;
-                    self.open.objs.push(Obj { ty: ty.into(), refv: refv.into() });
+                    Rc::make_mut(&mut self.open.objs).push(Obj { ty: ty.into(), refv: refv.into() });
                     self.open.objs.len() as u16 // idx+1 encoding, <= u16::MAX
                 };
                 self.obj_push(idx);
@@ -1636,7 +1906,7 @@ impl Transcript {
                     self.open.cost += cost;
                     self.stored_cost += cost;
                     let starts = t.rows.iter().map(|r| plain_starts(r)).collect();
-                    self.open.items.push(Item::Table(TableModel {
+                    Rc::make_mut(&mut self.open.items).push(Item::Table(TableModel {
                         cols: t.cols,
                         hdr: t.hdr,
                         rows: t.rows,
@@ -1708,7 +1978,7 @@ impl Transcript {
                     }
                     self.open.cost += cost;
                     self.stored_cost += cost;
-                    self.open.items.push(Item::Pre(lines));
+                    Rc::make_mut(&mut self.open.items).push(Item::Pre(lines));
                     self.enforce_block_cap();
                 }
             }
@@ -1812,7 +2082,7 @@ impl Transcript {
                             // `sub(dead.cost)` drifts the byte budget to zero
                             // and max_cost never enforces again (F1).
                             self.stored_cost += t.len();
-                            self.open.cmd = Some(String::from(t));
+                            self.open.cmd = Some(t.into());
                         }
                     }
                 }
@@ -1833,13 +2103,15 @@ impl Transcript {
                         self.last_exit_code = code;
                         if self.open.kind != BlockKind::Foreign || self.open.has_content() || self.open_written {
                             self.open.exit = code;
-                        } else if let Some(last) = self.frozen.back_mut() {
+                        } else if let Some(n) = self.frozen.len().checked_sub(1) {
                             // Tolerate the pre-deviation-8 floating order:
                             // a mark right AFTER the output close lands on
                             // the block it completed, the last one that was
                             // open: not on an older one that is still there
                             // where that one left nothing.
+                            let last = &self.frozen[n];
                             if last.kind == BlockKind::Output && last.exit.is_none() && last.id + 1 == self.open.id {
+                                let last = self.block_at_mut(n);
                                 last.exit = code;
                                 last.rev = last.rev.wrapping_add(1);
                             }
@@ -1858,7 +2130,7 @@ impl Transcript {
                     return;
                 }
                 self.flush_line();
-                self.open.items.push(Item::Rule);
+                Rc::make_mut(&mut self.open.items).push(Item::Rule);
                 self.enforce_block_cap();
             }
             _ => {}
@@ -1903,7 +2175,7 @@ impl Transcript {
                     }
                     self.open.cost += cost;
                     self.stored_cost += cost;
-                    self.open.items.push(Item::Pre(lines));
+                    Rc::make_mut(&mut self.open.items).push(Item::Pre(lines));
                 }
                 self.pre_bytes = 0;
             }
@@ -1958,7 +2230,7 @@ impl Transcript {
             }
         }
         if keep {
-            b.items.shrink_to_fit();
+            Rc::make_mut(&mut b.items).shrink_to_fit();
             let cost = BLOCK_OVERHEAD + b.styles.len() * core::mem::size_of::<Style>();
             b.cost += cost;
             self.stored_cost += cost;
@@ -1978,27 +2250,45 @@ impl Transcript {
         self.hdr = 0;
     }
 
+    /// The bytes that count against the budget: what is stored, and what a still copy holds
+    /// beside it once somebody reads that (`set_held_beside`). One of a press that nobody has
+    /// seen costs no history, also when a late row makes it hold a block of its own.
+    pub fn counted(&self) -> usize {
+        let beside = if self.held_beside > 0 { self.held_beside.saturating_add(self.frozen.theirs) } else { 0 };
+        self.stored_cost.saturating_add(beside)
+    }
+
+    fn over_budget(&self) -> bool {
+        self.counted() > self.max_cost
+    }
+
     fn enforce_budget(&mut self) {
         while self.frozen.len() - self.parts > self.max_blocks
-            || (self.stored_cost > self.max_cost
-                && (self.frozen.len() > 1 || !self.husks.is_empty()))
+            || (self.over_budget() && (self.frozen.len() > 1 || !self.husks.is_empty()))
         {
             // Over on bytes, the husks go first: each is older than every
             // frozen block, and none holds anything a view shows.
-            if self.stored_cost > self.max_cost {
+            if self.over_budget() {
                 if let Some(h) = self.husks.pop_front() {
                     self.stored_cost = self.stored_cost.saturating_sub(h.block.cost);
                     continue;
                 }
             }
-            if let Some(dead) = self.frozen.pop_front() {
-                self.stored_cost = self.stored_cost.saturating_sub(dead.cost);
-                self.parts -= usize::from(dead.continuation && self.cells_mode);
-                self.rows_dropped += dead.flat_rows() as u64;
-            } else {
+            if !self.drop_oldest() {
                 break;
             }
         }
+    }
+
+    fn drop_oldest(&mut self) -> bool {
+        let Some(dead) = self.frozen.pop_front() else {
+            return false;
+        };
+        self.stored_cost = self.stored_cost.saturating_sub(dead.cost);
+        self.parts -= usize::from(dead.continuation && self.cells_mode);
+        self.rows_dropped += dead.flat_rows() as u64;
+        self.blocks_dropped += 1;
+        true
     }
 
     /// TC-1b (HALCYON 14.13): forget the history -- every frozen block, the
@@ -2025,7 +2315,8 @@ impl Transcript {
             }
         }
         self.parts = 0;
-        for b in core::mem::take(&mut self.frozen) {
+        self.blocks_dropped += self.frozen.len() as u64;
+        for b in core::mem::take(&mut self.frozen).iter() {
             rows += b.flat_rows();
             self.loose.extend(b.failed().filter(|_| self.cells_mode).map(|code| (b.id, code)));
             if named.range((b.id, 0)..=(b.id, u16::MAX)).next().is_some() {
@@ -2037,13 +2328,13 @@ impl Transcript {
         self.husks.make_contiguous().sort_by_key(|h| h.block.id);
         // A zone's class is decided per zone: latch it before its items go.
         self.open.annotated_own = self.open.annotated();
-        self.open.items.clear();
+        self.open.items = Rc::default();
         self.open.badges.clear();
         self.open.rev = self.open.rev.wrapping_add(1);
         // The held half ends here: no later row joins a line it began.
         if !self.scroll_pending.is_empty() {
             self.scroll_pending.clear();
-            self.note_scroll_line(0, LineAt::GONE);
+            self.note_scroll_line(LineAt::GONE);
         }
         // A byte-fed zone gathers an open pre's lines and an open table's
         // finished rows itself: they are history. The row still being written
@@ -2087,7 +2378,7 @@ impl Transcript {
                 .map(|c| styles.get(c.style as usize).map_or(0, |st| st.obj))
                 .filter(|&o| o != 0),
         );
-        for (i, o) in self.open.objs.iter_mut().enumerate() {
+        for (i, o) in Rc::make_mut(&mut self.open.objs).iter_mut().enumerate() {
             if !used.contains(&(i as u16 + 1)) {
                 *o = Obj::default();
             }
@@ -2102,9 +2393,30 @@ impl Transcript {
         self.seq = self.seq.wrapping_add(1);
     }
 
-    /// The flat selection rows dropped from the front so far (monotonic).
+    /// The rows (`Item::flat_rows`) dropped from the front so far (monotonic).
     pub fn rows_dropped(&self) -> u64 {
         self.rows_dropped
+    }
+
+    /// The ended blocks that went with those rows.
+    pub fn blocks_dropped(&self) -> u64 {
+        self.blocks_dropped
+    }
+
+    /// Count `bytes` that a reader holds beside the history against its budget from
+    /// now on. What of the ended blocks its still copy comes to hold alone is counted as
+    /// that happens, and goes with the block here.
+    pub fn set_held_beside(&mut self, bytes: usize) {
+        if bytes != self.held_beside {
+            self.held_beside = bytes;
+            self.enforce_budget();
+        }
+    }
+
+    /// There is no still copy any more: nothing is held beside the history.
+    pub fn nobody_reads(&mut self) {
+        self.held_beside = 0;
+        self.frozen.settle();
     }
 
     /// The rows that have left a tile's grid so far: scrolled into this
@@ -2134,7 +2446,7 @@ impl Transcript {
     }
 
     /// The number of the screen's first row, the first of the grid that is not
-    /// here -- what a selection follows (`select::Stamp`). It moves as rows
+    /// here: what a view that is held by a row of the grid goes by. It moves as rows
     /// arrive, and the repaint that shows them gone changes nothing.
     pub fn first_row(&self) -> u64 {
         self.rows_left.saturating_add(self.rows_here() as u64)
@@ -2168,7 +2480,8 @@ impl Transcript {
     /// The screen was erased: what is written on it from here on is the open
     /// zone's or a later one's.
     pub fn note_screen_erased(&mut self) {
-        self.settle_badges(self.open.id, self.landing(None, false));
+        // A badge copies no list: nothing is asked for.
+        self.settle_badges(self.open.id, self.place_for(None, false, |_| true));
         self.above = self.open.id;
     }
 
@@ -2196,7 +2509,6 @@ impl Transcript {
     /// is unsettled every repaint is a change, count or none: it paints over
     /// rows the re-cut holds in place.
     pub fn note_grid_moved(&mut self) {
-        self.repaints = self.repaints.wrapping_add(1);
         let left = self.rows_scrolled();
         if left != self.rows_left || self.rewraps % 2 == 1 {
             self.rows_left = left;
@@ -2236,11 +2548,6 @@ impl Transcript {
     /// Odd while a re-cut is unsettled (`rewraps`).
     pub fn rewraps(&self) -> u64 {
         self.rewraps
-    }
-
-    /// The producer's repaints of the grid so far.
-    pub fn repaints(&self) -> u64 {
-        self.repaints
     }
 
     fn at_its_caps(&self, b: &Block) -> bool {
@@ -2283,7 +2590,7 @@ impl Transcript {
         let cost = cells.len() * core::mem::size_of::<TCell>() + ITEM_OVERHEAD;
         self.open.cost += cost;
         self.stored_cost += cost;
-        self.open.items.push(Item::Line(Line::framed(cells, self.aside)));
+        Rc::make_mut(&mut self.open.items).push(Item::Line(Line::framed(cells, self.aside)));
         self.enforce_block_cap();
     }
 
@@ -2462,7 +2769,7 @@ impl Transcript {
                     let style = self.style_idx();
                     for i in 0..=end {
                         if i < self.line.len() {
-                            self.line[i] = TCell { ch: ' ', style };
+                            self.line[i] = TCell { ch: ' ', style, rest: false };
                         }
                     }
                 }
@@ -2553,6 +2860,7 @@ impl Transcript {
                 t.cell.push(TCell {
                     ch: if ch < ' ' { ' ' } else { ch },
                     style,
+                    rest: false,
                 });
                 t.bytes = t.bytes.saturating_add(core::mem::size_of::<TCell>());
             }
@@ -2567,12 +2875,12 @@ impl Transcript {
             self.flush_line();
         }
         if self.col < self.line.len() {
-            self.line[self.col] = TCell { ch, style };
+            self.line[self.col] = TCell { ch, style, rest: false };
         } else {
             while self.line.len() < self.col {
-                self.line.push(TCell { ch: ' ', style });
+                self.line.push(TCell { ch: ' ', style, rest: false });
             }
-            self.line.push(TCell { ch, style });
+            self.line.push(TCell { ch, style, rest: false });
         }
         self.col += 1;
     }
@@ -2598,7 +2906,7 @@ impl Transcript {
             let cost = ITEM_OVERHEAD;
             self.open.cost += cost;
             self.stored_cost += cost;
-            self.open.items.push(Item::Line(Line::framed(Vec::new(), self.aside)));
+            Rc::make_mut(&mut self.open.items).push(Item::Line(Line::framed(Vec::new(), self.aside)));
             self.enforce_block_cap();
             return;
         }
@@ -2671,22 +2979,15 @@ impl Transcript {
                 self.finalize_scroll_pending(spans);
             }
         }
-        // The flat list changed -- rows arrived, and a freeze or an eviction
-        // they caused moved the blocks under it -- so a Normal-mode selection
-        // must re-read it.
         if !rows.is_empty() {
             self.seq = self.seq.wrapping_add(1);
         }
     }
 
     /// Record a logical line a scroll-off finalized: its rows end at the
-    /// present `rows_scrolled`, it added `added` flat rows, and it is at `at`.
-    fn note_scroll_line(&mut self, added: usize, at: LineAt) {
-        self.scroll_lines.push_back(ScrollLine {
-            at,
-            end: self.rows_scrolled,
-            added: u32::try_from(added).unwrap_or(u32::MAX),
-        });
+    /// present `rows_scrolled`, and it is at `at`.
+    fn note_scroll_line(&mut self, at: LineAt) {
+        self.scroll_lines.push_back(ScrollLine { at, end: self.rows_scrolled });
         self.scroll_end = self.rows_scrolled;
         if self.scroll_lines.len() > SCROLL_LINES_MAX {
             if let Some(old) = self.scroll_lines.pop_front() {
@@ -2707,38 +3008,6 @@ impl Transcript {
         self.scroll_lines.get(i).map(|l| l.at)
     }
 
-    /// Where the text of the scrolled row numbered `a` (in `rows_scrolled`'s
-    /// numbering) lies in a flat list whose history holds `hist` rows. Every
-    /// row a tile's transcript holds came off the grid through a line
-    /// recorded here, so counting back from the end finds it: its line's row
-    /// is the last one, less what every later line added.
-    pub fn scrolled_row(&self, a: u64, hist: usize) -> ScrolledRow {
-        if a >= self.rows_scrolled {
-            return ScrolledRow::Ahead;
-        }
-        if a >= self.scroll_end {
-            return ScrolledRow::Held;
-        }
-        if a < self.scroll_base {
-            return ScrolledRow::Unknown;
-        }
-        let mut later = 0usize;
-        for (i, line) in self.scroll_lines.iter().enumerate().rev() {
-            let start = match i {
-                0 => self.scroll_base,
-                _ => self.scroll_lines[i - 1].end,
-            };
-            if a >= start {
-                return match hist.checked_sub(later.saturating_add(1)) {
-                    Some(r) => ScrolledRow::History(r),
-                    None => ScrolledRow::Gone,
-                };
-            }
-            later = later.saturating_add(line.added as usize);
-        }
-        ScrolledRow::Unknown
-    }
-
     /// The block, by its place (`frozen.len()` = the open one), that the next
     /// row to leave the screen lands in: the first at or behind its own zone's
     /// and at or behind the last that has rows -- rows leave in the order they
@@ -2749,8 +3018,18 @@ impl Transcript {
     /// So a block at its caps takes what was on the screen when its zone ended:
     /// rows with a tag, and empty ones, no more of them than a screen has. A
     /// zone-less block that was dropped at its freeze leaves its rows to the
-    /// next one.
+    /// next one, and so does a block that a reader has too, when there is no memory
+    /// to copy its lists for them (`spare`): that many bytes at once are not to be
+    /// had else, and the session would end for them.
     fn landing(&self, owner: Option<u64>, text: bool) -> usize {
+        self.place_for(owner, text, |at| match self.frozen.to_copy(at) {
+            0 => true,
+            bytes => crate::spare::vec::<u8>(bytes).is_some(),
+        })
+    }
+
+    /// `landing`, for what a block takes if `has_room`.
+    fn place_for(&self, owner: Option<u64>, text: bool, has_room: impl Fn(usize) -> bool) -> usize {
         let n = self.frozen.len();
         if !self.open.items.is_empty() {
             return n;
@@ -2759,7 +3038,8 @@ impl Transcript {
         while at < n
             && (self.frozen[at].id < owner.unwrap_or(0)
                 || self.block_at(at + 1).continuation
-                || (self.frozen[at].late >= SCREEN_ROWS_MOST || owner.is_none() && text) && self.at_its_caps(&self.frozen[at]))
+                || (self.frozen[at].late >= SCREEN_ROWS_MOST || owner.is_none() && text) && self.at_its_caps(&self.frozen[at])
+                || !has_room(at))
         {
             at += 1;
         }
@@ -2770,8 +3050,15 @@ impl Transcript {
         self.frozen.get(at).unwrap_or(&self.open)
     }
 
+    /// The block at `at`, to change what is beside its lists.
     fn block_at_mut(&mut self, at: usize) -> &mut Block {
-        self.frozen.get_mut(at).unwrap_or(&mut self.open)
+        self.frozen.own(at, false).unwrap_or(&mut self.open)
+    }
+
+    /// The block at `at`, for a row to land in it. That copies the lists that a still copy
+    /// has too: `landing` has asked for the memory.
+    fn block_for_a_row(&mut self, at: usize) -> &mut Block {
+        self.frozen.own(at, true).unwrap_or(&mut self.open)
     }
 
     /// Whether block `id` is a part of the zone that the block at `at` belongs
@@ -2848,7 +3135,7 @@ impl Transcript {
         let mut cells: Vec<TCell> = Vec::with_capacity(raw.len());
         let mut annotated = false;
         let styles_before = self.block_at(at).styles.len();
-        for c in &raw {
+        for (i, c) in raw.iter().enumerate() {
             let tag = spans.get(c.span).unwrap_or_default();
             let obj = self.local_obj(at, tag, &mut remap);
             let st = Style {
@@ -2860,8 +3147,8 @@ impl Transcript {
                 hdr: tag_style_hdr(tag.hdr),
             };
             annotated |= own && st.annotated();
-            let style = self.block_at_mut(at).intern(st);
-            cells.push(TCell { ch: c.ch, style });
+            let style = self.block_for_a_row(at).intern(st);
+            cells.push(TCell { ch: c.ch, style, rest: vt::no_text(&raw, i) });
         }
         let mut cost = cells.len() * core::mem::size_of::<TCell>() + ITEM_OVERHEAD;
         // The open block's styles are charged at its freeze.
@@ -2884,19 +3171,19 @@ impl Transcript {
             foreign_class.unwrap_or(LineClass::Inherit)
         };
         let late = u32::from(at < self.frozen.len());
-        let b = self.block_at_mut(at);
+        let b = self.block_for_a_row(at);
         b.late = b.late.saturating_add(late);
         // A screen of rows at most lands in a block that is frozen: most blocks of
         // a tile get all they have like that, a line or two, and pay for no more.
+        let items = Rc::make_mut(&mut b.items);
         if late > 0 {
-            b.items.reserve_exact(1);
+            items.reserve_exact(1);
         }
         // The line lands at the end: a new item, or the last one grown (a pre
-        // line, a table row). What it added is the tail's growth.
-        let before = b.items.len();
-        let tail = b.items.last().map_or(0, Item::flat_rows);
+        // line, a table row).
+        let before = items.len();
         let (item, row) = place_tagged_line(
-            &mut b.items,
+            items,
             cells,
             &raw,
             shape,
@@ -2919,16 +3206,11 @@ impl Transcript {
         };
         b.cost += cost;
         self.stored_cost += cost;
-        let b = self.block_at_mut(at);
-        let landed = LineAt { block: b.id, item, row };
-        let grown = b.items[before.saturating_sub(1)..]
-            .iter()
-            .map(Item::flat_rows)
-            .sum::<usize>();
+        let landed = LineAt { block: self.block_at(at).id, item, row };
         if annotated {
             self.annotate_zone(at);
         }
-        self.note_scroll_line(grown - if before > 0 { tail } else { 0 }, landed);
+        self.note_scroll_line(landed);
         self.last_rule_serial = last_rule;
         if at == self.frozen.len() {
             self.enforce_block_cap();
@@ -3010,7 +3292,7 @@ impl Transcript {
     /// into the transient block's own tables, and returns it plus, per grid row,
     /// the `(logical-line item index, starting column in that line)` so the
     /// caller maps a grid row / cursor / obj-run back to its proportional
-    /// position (the caret + the live selection, PL-4b). READ-ONLY -- a
+    /// position (the program's caret, a click's cell). READ-ONLY -- a
     /// per-frame render, never history, so nothing here mutates the transcript
     /// (the obj-copy and style-intern build fresh transient tables, unlike
     /// `finalize_scroll_pending` which writes into the row's own block).
@@ -3096,7 +3378,7 @@ impl Transcript {
         let mut remap: BTreeMap<(u64, u16), u16> = BTreeMap::new();
         for l in lines.iter_mut() {
             l.cells.reserve_exact(l.raw.len());
-            for c in l.raw.iter() {
+            for (i, c) in l.raw.iter().enumerate() {
                 let tag = spans.get(c.span).unwrap_or_default();
                 let obj = if tag.obj == 0 {
                     0
@@ -3130,7 +3412,7 @@ impl Transcript {
                     styles.push(st);
                     (styles.len() - 1) as u16
                 };
-                l.cells.push(TCell { ch: c.ch, style });
+                l.cells.push(TCell { ch: c.ch, style, rest: vt::no_text(&l.raw, i) });
             }
         }
         // Pass 2: class each line from its zone and place it -- a rule before
@@ -3220,9 +3502,9 @@ impl Transcript {
             Some(o) => {
                 let bytes = OBJ_OVERHEAD + o.ty.len() + o.refv.len();
                 self.stored_cost += bytes;
-                let b = self.block_at_mut(at);
+                let b = self.block_for_a_row(at);
                 b.cost += bytes;
-                b.objs.push(o);
+                Rc::make_mut(&mut b.objs).push(o);
                 b.objs.len() as u16
             }
         };
@@ -4967,17 +5249,16 @@ mod tests {
 
     #[test]
     fn a_repaint_inside_an_open_re_cut_is_a_change() {
-        // Outside a re-cut a repaint that shows no row gone changes nothing a
-        // selection reads; inside one it paints over rows the re-cut holds.
+        // Outside a re-cut a repaint that shows no row gone changes nothing;
+        // inside one it paints over rows the re-cut holds.
         let mut t = Transcript::with_caps(daylight(), 1000, 1 << 20, 10_000);
         let seq = t.seq;
         t.note_grid_moved();
-        assert_eq!((t.seq, t.repaints()), (seq, 1), "counted, and no change");
+        assert_eq!(t.seq, seq, "no change");
         t.note_grid_recut();
         let seq = t.seq;
         t.note_grid_moved();
         assert_ne!(t.seq, seq, "inside a re-cut every repaint is a change");
-        assert_eq!(t.repaints(), 2);
     }
 
     #[test]
@@ -5026,7 +5307,7 @@ mod tests {
             !t.open_block().items.is_empty(),
             "the endless line hard-split at least once"
         );
-        for it in &t.open_block().items {
+        for it in t.open_block().items.iter() {
             if let Item::Line(l) = it {
                 assert!(
                     l.cells.len() <= MAX_LINE_CELLS + 256,
@@ -5646,7 +5927,7 @@ mod tests {
     fn live_block_joins_soft_wrapped_grid_rows() {
         // PL-4b: "abc"(wrapped) + "def"(not) on a 3x2 grid -> ONE logical line
         // "abcdef"; the provenance maps grid row 1 to column 3 of line 0, the
-        // key the caret + live selection need.
+        // key the program's caret and a click need.
         let t = Transcript::with_caps(daylight(), 1000, 1 << 20, 10_000);
         let grid = wrow("abcdef");
         let (b, prov) = t.live_block(&grid, 3, 2, &[true, false], &SpanMap::new(), false);
@@ -6261,8 +6542,231 @@ mod tests {
         );
     }
 
+    /// What an ended block still takes: a row that leaves the screen late and makes
+    /// the zone a document, and an exit. One copy is made for a reader, of that
+    /// block, and what the reader has does not change; without a reader, none.
     #[test]
-    fn rows_dropped_counts_the_budget_and_the_forget_by_the_selection_rule() {
+    fn a_reader_of_ended_blocks_keeps_what_it_had() {
+        for held in [false, true] {
+            let mut c = Tc1b::new();
+            for text in ["a", "b"] {
+                let z = c.zone();
+                c.row(text, z);
+                c.close();
+            }
+            let z = c.zone();
+            let em = c.frame(&|b| wire::open(b, Op::Em, &[("class", "strong")]));
+            c.frame(&|b| wire::close(b, Op::Em));
+            c.row("c", z);
+            c.close();
+            let told = |b: &Block| (b.rev, b.late, b.exit, b.class(), Tc1b::texts(b));
+            let at: Vec<*const Block> = c.t.frozen_blocks().iter().map(|b| b as *const Block).collect();
+            let still = held.then(|| c.t.still());
+            let reader = || still.iter().flat_map(|s| s.frozen_blocks());
+            let before: Vec<_> = reader().map(told).collect();
+            c.row("late", em);
+            c.frame(&|b| wire::point(b, Op::Mark, &[("k", "exit"), ("code", "3")]));
+            let now = c.t.frozen_blocks();
+            let (_, late, exit, class, texts) = told(&now[2]);
+            assert_eq!((late, exit, class), (1, Some(3), LineClass::Doc), "premise");
+            assert_eq!(texts, ["c", "late"], "premise");
+            assert!(reader().map(told).eq(before), "the reader's blocks are what they were");
+            let same: Vec<bool> = now.iter().zip(&at).map(|(b, at)| core::ptr::eq(b, *at)).collect();
+            assert_eq!(same, [true, true, !held], "held: {held}");
+            if let Some(s) = still {
+                let its = &s.frozen_blocks()[2];
+                let own = its.marks_bytes() + its.lists_bytes(|_| true);
+                assert_eq!((c.t.theirs(), s.left_alone_with()), (own, own), "the changed one is the reader's to pay for");
+                c.t.nobody_reads();
+                assert_eq!(c.t.theirs(), 0);
+            }
+        }
+    }
+
+    /// An exit that comes late, and a frame that makes a zone a document, change no list of
+    /// a block: a reader keeps the marks, and the text is of both. A row takes a copy of
+    /// that, and goes on to the next block without the memory for one.
+    #[test]
+    fn a_mark_copies_no_text_and_a_row_asks_before_it_does() {
+        for room in [true, false] {
+            let mut c = Tc1b::new();
+            let z = c.zone();
+            let em = c.frame(&|b| wire::open(b, Op::Em, &[("class", "strong")]));
+            c.frame(&|b| wire::close(b, Op::Em));
+            c.row("c", z);
+            c.close();
+            let still = c.t.still();
+            let texts = |a: &Transcript, b: &Transcript| Rc::ptr_eq(&a.frozen_blocks()[0].items, &b.frozen_blocks()[0].items);
+            c.frame(&|b| wire::point(b, Op::Mark, &[("k", "exit"), ("code", "3")]));
+            assert_eq!((c.t.frozen_blocks()[0].exit, still.frozen_blocks()[0].exit), (Some(3), None), "premise");
+            assert!(texts(&c.t, &still), "one text");
+            assert_eq!(c.t.theirs(), still.frozen_blocks()[0].marks_bytes());
+            if room {
+                c.row("late", em);
+            } else {
+                crate::short::without_spare(|| c.row("late", em));
+            }
+            let (there, open) = (Tc1b::texts(&c.t.frozen_blocks()[0]), Tc1b::texts(c.t.open_block()));
+            let want: (&[&str], &[&str]) = if room { (&["c", "late"], &[]) } else { (&["c"], &["late"]) };
+            assert_eq!((there.as_slice(), open.as_slice()).0, want.0, "room: {room}");
+            assert_eq!(open, want.1, "room: {room}");
+            assert_eq!(texts(&c.t, &still), !room);
+            assert_eq!(Tc1b::texts(&still.frozen_blocks()[0]), ["c"], "the reader has what there was");
+            assert_eq!(c.t.theirs(), still.left_alone_with());
+            if !room {
+                assert_eq!(line_classes(c.t.open_block()), [LineClass::Doc], "with its own zone's class");
+            }
+        }
+    }
+
+    /// A program can erase its screen as often as it likes. Under a view that reads no block
+    /// and asks for no memory, and a badge finds its place without any.
+    #[test]
+    fn an_erase_under_a_view_reads_no_block() {
+        let mut c = Tc1b::new();
+        let z = c.zone();
+        for i in 0..200 {
+            c.row(&alloc::format!("row {i}"), z);
+        }
+        c.close();
+        let still = c.t.still();
+        assert!(c.t.frozen.to_copy(0) > 8192, "premise");
+        let ((), most, _) = crate::short::peak(|| c.t.note_screen_erased());
+        assert!(most < 1024, "{most}");
+        c.t.loose.push_back((c.t.frozen_blocks()[0].id, 1));
+        crate::short::without_spare(|| c.t.note_screen_erased());
+        assert_eq!((c.t.frozen_blocks()[0].badges.len(), c.t.open_block().badges.len()), (1, 0));
+        assert_eq!(c.t.theirs(), still.left_alone_with());
+    }
+
+    /// A block that goes takes along what a still copy had of it alone: the budget lets go
+    /// of no more than that makes necessary.
+    #[test]
+    fn what_goes_from_the_history_goes_from_the_account_with_its_copy() {
+        let mut c = Tc1b::new();
+        let mut last = 0;
+        for i in 0..8 {
+            last = c.zone();
+            c.row(&alloc::format!("row {i} {}", "x".repeat(300)), last);
+            c.close();
+        }
+        let mut still = c.t.still();
+        c.t.set_max_cost(usize::MAX);
+        c.t.set_held_beside(1);
+        for i in 0..8 {
+            c.t.block_for_a_row(i).rev += 1;
+        }
+        let (stored, theirs) = (c.t.stored_cost(), c.t.theirs());
+        assert!(theirs > stored / 2 && theirs == still.left_alone_with(), "premise: {theirs} of {stored}, zone {last}");
+        c.t.set_max_cost((stored + theirs) / 2);
+        still.drop_to(c.t.blocks_dropped());
+        assert!((4..=5).contains(&c.t.blocks_dropped()), "{} of 8 gone for half of the bytes", c.t.blocks_dropped());
+        assert_eq!(c.t.theirs(), still.left_alone_with());
+    }
+
+    /// A theme change reaches both, and copies nothing that they share; what has
+    /// gone from the history goes from its still copy when that is told so.
+    #[test]
+    fn a_still_copy_takes_a_theme_and_an_eviction_with_its_history() {
+        let row = |c: &mut Tc1b, text: &str, span: u32| {
+            let (fg, bg) = (c.t.pal.fg, c.t.pal.bg);
+            let cells = Tc1b::cells(text, span).into_iter().map(|x| vt::Cell { fg, bg, ..x }).collect();
+            c.t.push_scrolled_rows(&[cells], &[false], &c.spans);
+        };
+        let mut c = Tc1b::new();
+        let mut late = 0;
+        for text in ["a", "b", "c"] {
+            let z = c.zone();
+            late = c.frame(&|b| wire::open(b, Op::Em, &[("class", "strong")]));
+            c.frame(&|b| wire::close(b, Op::Em));
+            row(&mut c, text, z);
+            c.close();
+        }
+        let mut still = c.t.still();
+        row(&mut c, "late", late);
+        let (old, new) = (c.t.pal, Palette { fg: 0xff01_0203, bg: 0xff04_0506, ..c.t.pal });
+        let fg = |b: &Block| b.styles[0].fg;
+        assert!(c.t.frozen_blocks().iter().all(|b| fg(b) == old.fg), "premise");
+        let shared = |t: &Transcript, s: &Transcript| -> Vec<bool> {
+            t.frozen_blocks().iter().zip(s.frozen_blocks()).map(|(a, b)| core::ptr::eq(a, b)).collect()
+        };
+        let before = shared(&c.t, &still);
+        assert_eq!(before, [true, true, false], "premise: one has changed");
+        let at: Vec<*const Block> = c.t.frozen_blocks().iter().map(|b| b as *const Block).collect();
+        c.t.remap_palette_with(&mut still, old, new);
+        assert_eq!(shared(&c.t, &still), before, "what was shared is");
+        for t in [&c.t, &still] {
+            assert!(t.frozen_blocks().iter().all(|b| fg(b) == new.fg), "both changed");
+        }
+        assert!(c.t.frozen_blocks().iter().zip(at).all(|(b, at)| core::ptr::eq(b, at)), "in place");
+
+        let gone = Rc::downgrade(&c.t.frozen.list[0].block);
+        c.t.set_max_cost(c.t.stored_cost() - 1);
+        assert_eq!((c.t.blocks_dropped(), still.blocks_dropped()), (1, 0), "premise");
+        assert!(gone.upgrade().is_some(), "the copy still has it");
+        still.drop_to(c.t.blocks_dropped());
+        assert!(gone.upgrade().is_none(), "nobody has it now");
+        assert_eq!((still.blocks_dropped(), still.rows_dropped()), (1, 1));
+        still.drop_to(u64::MAX);
+        assert!(still.frozen_blocks().is_empty(), "and no more than there is");
+    }
+
+    /// A theme takes no memory for the blocks that a still copy has too, nor for the lists
+    /// of those that have changed beside them since: a history has a thousand.
+    #[test]
+    fn a_theme_takes_no_memory_for_what_two_have() {
+        let mut c = Tc1b::new();
+        for i in 0..200 {
+            let z = c.zone();
+            c.row(&alloc::format!("row {i}"), z);
+            c.close();
+        }
+        let mut still = c.t.still();
+        for at in 0..100 {
+            c.t.block_at_mut(at).rev += 1;
+        }
+        let (old, new) = (c.t.pal, Palette { fg: 0xff01_0203, ..c.t.pal });
+        let ((), most, held) = crate::short::peak(|| c.t.remap_palette_with(&mut still, old, new));
+        assert!(most < 4096 && held == 0, "{most} at most, {held} for good");
+        assert_eq!(c.t.theirs(), still.left_alone_with());
+    }
+
+    #[test]
+    fn what_a_reader_holds_counts_against_the_budget() {
+        let mut c = Tc1b::new();
+        for i in 0..8 {
+            let z = c.zone();
+            c.row(&alloc::format!("row {i}"), z);
+            c.close();
+        }
+        let (blocks, stored) = (c.t.frozen_blocks().len(), c.t.stored_cost());
+        let first = c.t.frozen_blocks()[0].cost;
+        // Room for the first block's bytes, and no more.
+        c.t.set_max_cost(stored + first);
+        c.t.set_held_beside(first);
+        assert_eq!(c.t.frozen_blocks().len(), blocks, "just fits");
+        c.t.set_held_beside(first + 1);
+        assert_eq!(c.t.frozen_blocks().len(), blocks - 1, "the oldest block makes room");
+        assert_eq!((c.t.blocks_dropped(), c.t.rows_dropped(), c.t.stored_cost()), (1, 1, stored - first));
+        // Until it is let go, everything that lands makes room for it too.
+        let z = c.zone();
+        c.row(&"x".repeat(200), z);
+        c.close();
+        assert!(c.t.frozen_blocks().len() < blocks, "the new block cost older ones");
+        assert!(c.t.stored_cost() + first < c.t.max_cost(), "held stays counted");
+        c.t.set_held_beside(0);
+        let n = c.t.frozen_blocks().len();
+        let z = c.zone();
+        c.row("y", z);
+        c.close();
+        assert_eq!(c.t.frozen_blocks().len(), n + 1, "and is counted no more");
+        let gone = c.t.blocks_dropped();
+        c.t.forget(&BTreeSet::new());
+        assert_eq!(c.t.blocks_dropped(), gone + n as u64 + 1, "a forget drops them all");
+    }
+
+    #[test]
+    fn rows_dropped_counts_the_rows_of_the_budget_and_of_the_forget() {
         let mut t = Transcript::with_caps(daylight(), 2, 1 << 20, 10_000);
         let zone = |t: &mut Transcript, lines: &str| {
             t.feed(&frames(&[
@@ -6472,48 +6976,6 @@ mod tests {
     }
 
     #[test]
-    fn a_scrolled_row_is_found_in_the_history_row_its_line_joined() {
-        let mut c = Tc1b::new();
-        let s = c.zone();
-        let rows = |texts: &[&str]| texts.iter().map(|t| Tc1b::cells(t, s)).collect::<Vec<_>>();
-        c.t.push_scrolled_rows(&rows(&["before"]), &[false], &c.spans);
-        // Rows 1-2 are one line wrapped over two rows, 3 a plain line, and 4
-        // half a line still held.
-        c.t.push_scrolled_rows(
-            &rows(&["long ", "line", "plain", "held "]),
-            &[true, false, false, true],
-            &c.spans,
-        );
-        let hist = c.t.open_block().flat_rows();
-        assert_eq!(hist, 3, "before, the joined line, plain");
-        assert_eq!(c.t.scrolled_row(0, hist), ScrolledRow::History(0));
-        assert_eq!(
-            c.t.scrolled_row(1, hist),
-            ScrolledRow::History(1),
-            "the first half"
-        );
-        assert_eq!(
-            c.t.scrolled_row(2, hist),
-            ScrolledRow::History(1),
-            "the second half"
-        );
-        assert_eq!(c.t.scrolled_row(3, hist), ScrolledRow::History(2));
-        assert_eq!(c.t.scrolled_row(4, hist), ScrolledRow::Held);
-        assert_eq!(c.t.scrolled_row(5, hist), ScrolledRow::Ahead, "no row this far is here");
-        c.t.forget(&BTreeSet::new());
-        assert_eq!(
-            c.t.scrolled_row(1, 0),
-            ScrolledRow::Gone,
-            "a forget takes the row"
-        );
-        assert_eq!(
-            c.t.scrolled_row(4, 0),
-            ScrolledRow::Gone,
-            "and ends the held half"
-        );
-    }
-
-    #[test]
     fn a_forget_takes_the_last_exit_label_with_its_command() {
         let mut t = Transcript::new(daylight());
         t.feed(&frames(&[
@@ -6605,11 +7067,10 @@ mod tests {
                 .any(|b| b.items.iter().any(|it| matches!(it, Item::Pre(l) if l.is_empty()))),
             "no empty fence"
         );
-        let hist: usize = blocks.iter().map(|b| b.flat_rows()).sum();
-        assert_eq!(hist, 3, "one, the fence holding pre a, the fence holding pre b");
-        assert_eq!(c.t.scrolled_row(0, hist), ScrolledRow::History(0), "one");
-        assert_eq!(c.t.scrolled_row(1, hist), ScrolledRow::History(1), "pre a");
-        assert_eq!(c.t.scrolled_row(2, hist), ScrolledRow::History(2), "pre b");
+        let rows: Vec<usize> = blocks.iter().map(|b| b.flat_rows()).collect();
+        assert_eq!(rows, [2, 1], "one and the fence holding pre a, the fence holding pre b");
+        let at = |b: usize, item, row| Some(LineAt { block: blocks[b].id, item, row });
+        assert_eq!([c.t.landed(0), c.t.landed(1), c.t.landed(2)], [at(0, 0, usize::MAX), at(0, 1, 0), at(1, 0, 0)]);
         let Some(Item::Pre(lines)) = c.t.open_block().items.last() else {
             panic!("pre b is a pre line: the pre went on past the freeze")
         };
@@ -6781,45 +7242,21 @@ mod tests {
     fn past_the_scroll_line_ring_a_row_falls_back_and_the_oldest_remembered_resolves() {
         // More lines than the ring remembers within one refresh window.
         // Each line its own zone, so the budget evicts the oldest meanwhile.
-        use crate::select::{Rows, Sel, Stamp};
         let mut c = Tc1b::new();
         c.t = Transcript::with_caps(daylight(), SCROLL_LINES_MAX + 66, 1 << 20, 10_000);
         c.t.set_cells_mode(true);
-        let flat = Rows::of(&c.t, 16);
-        let mut sel = Sel::at(12, Stamp::of(&c.t, &flat));
         let n = SCROLL_LINES_MAX + 76;
         for i in 0..n {
             let z = c.zone();
             c.row(&alloc::format!("r{}", i), z);
             c.close();
         }
-        let hist: usize = c
-            .t
-            .frozen_blocks()
-            .iter()
-            .chain(core::iter::once(c.t.open_block()))
-            .map(|b| b.flat_rows())
-            .sum();
-        assert_eq!(hist, n - 10, "premise: the budget evicted the ten oldest lines");
-        assert_eq!(c.t.scrolled_row(75, hist), ScrolledRow::Unknown, "older than the ring");
-        assert_eq!(
-            c.t.scrolled_row(76, hist),
-            ScrolledRow::History(66),
-            "the oldest remembered, less the ten evicted"
-        );
-        assert_eq!(
-            c.t.scrolled_row(n as u64 - 1, hist),
-            ScrolledRow::History(hist - 1),
-            "the newest"
-        );
-        // A selection that last looked before all of it, brought current at
-        // the repaint that shows the rows gone: one history row per scrolled
-        // row, less what went from the front -- exact here, where no line
-        // wrapped.
-        c.t.note_grid_moved();
-        let flat = Rows::of(&c.t, 16);
-        sel.rebase(&c.t, Stamp::of(&c.t, &flat), flat.len());
-        assert_eq!(sel.cursor, 2, "grid row 12 became r12, history row 2 once r0-r9 went");
+        let ids: Vec<u64> = c.t.frozen_blocks().iter().filter(|b| b.flat_rows() == 1).map(|b| b.id).collect();
+        assert_eq!(ids.len(), n - 10, "premise: the budget evicted the ten oldest lines");
+        let block = |a: usize| c.t.landed(a as u64).map(|l| l.block);
+        assert_eq!(block(76), Some(ids[66]), "the oldest remembered, less the ten evicted");
+        assert_eq!(block(75), block(76), "one older than the ring is taken for that");
+        assert_eq!(block(n - 1), ids.last().copied(), "the newest");
     }
 
     #[test]

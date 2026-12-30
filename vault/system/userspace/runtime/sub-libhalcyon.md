@@ -82,12 +82,13 @@ same messages, so the session compositor's rebuild after a compositor restart
 ## Ordered ownership codec and journal
 
 `interaction_events` defines the strict 80-byte HIO1 notification/decision record,
-a journal and a contiguous-sequence receiver. Sequence gaps, malformed
-records or journal overflow poison the history. Initial normal seat generation
-zero is valid; it is not absence of seat membership. `Journal::push` merges what is
-unread (the first loss of the focus, the last foreground job, the end), never across a
-decision, and `CAPACITY` (334 records, reserved whole by `new`) is what that can leave
-at most, so no program can fill it. That a merged journal tells a reader no less
+a journal and a contiguous-sequence receiver. Sequence gaps, malformed records or
+journal overflow poison the history. Initial normal seat generation zero is valid; it
+is not absence of seat membership. `Journal::push` merges what is unread (the first
+loss of the focus and the last gain behind it, the last foreground job, the end), never
+across a decision, and `CAPACITY` (532 records, reserved whole by `new`) is what that
+can leave at most, of a terminal and a program for each pane and one more, so no program
+can fill it. `pop` gives the numbers. That a merged journal tells a reader no less
 is shown by `a_merged_journal_tells_a_reader_no_less` in halcyond's interaction owner,
 which hears the same happenings merged and one by one, its terminals' hosts
 (`hostbindings`) beside it. `merged` counts what was spared. See
@@ -124,6 +125,14 @@ fails its named mutations at their intended assertions. This does not activate H
 It is distinct from application HIN1. Replies echo operation/request ID and
 focus/seat/foreground epochs; consumers must match a single pending operation.
 They are never transferable authority. Clipboard activation remains separate.
+BindOwner = 5 is for a program with a tile of its own. Its binding is
+`owner_binding(controller)`, bit 63 over the controller generation, and it has no
+leaf, host PID or foreground; decode takes exactly that form, for BindOwner and
+Check alone, and refuses a terminal's number for BindOwner. On the ordered stream
+such a binding has FocusLost, Retired and Decision records with leaf 0, never a
+Terminal one, and a Decision's foreground is 0. FocusGained (kind 7) is its alone and
+names the leaf that has the focus; `route` counts it to the binding with leaf 0, so a
+loss or the end takes it out of what is unread.
 
 
 ## Shared capacity
@@ -376,6 +385,10 @@ the whole scaled rect. Because `scaled_clip` is built on the same `nearest_src`
 the compose samples by, a clipped compose is pixel-identical to a whole one with
 no seam -- the host tests prove exactly that (`scaled_clip_covers_every_pixel_
 the_damage_reaches`, the letterbox identity/pillarbox/never-empty cases).
+`surface_point` is the way back, from a display point to a surface's pixel, for a
+surface shown by `letterbox` or cropped (a latched patchwork); a point beside what is
+shown, on any side, is on its nearest edge, and one past the pane is never on a pixel
+the crop cuts off.
 Pure math, host-tested; the drift it exists to prevent is a compositor that
 scales one way and a test that expects another. See [[sub-tapestryd]]'s
 fullscreen-zoom section and [[haz-latch-keyed-on-proxy]].
@@ -1112,7 +1125,8 @@ use, and a Get changes nothing, so the first key after a trusted-path episode wo
 A commit is never retried. Once its record has been handed to the transport, a lost
 connection or a missed deadline reports `CopyUnknown`; a refusal the server chose is
 a definite `CopyFailed`. A paste is delivered whole and checked as text, or not at
-all. A failed job's open transfer is released first, since it holds one of the
+all, and with the generation of the snapshot it was read from, so a host can tell
+whether what it holds is still the clipboard's text. A failed job's open transfer is released first, since it holds one of the
 session's slots until it expires. `cancel` closes the connection, because only that is
 sure to end a request the server has stopped answering.
 

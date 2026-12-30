@@ -27,6 +27,18 @@ static bool planted(int number)
         fprintf(stderr, "REACHED %d %s\\n", number, what);
     return planted(number);
 }
+// The disk is as slow as the addresses say (?slow=MS), until somebody reads what has no such number.
+[[maybe_unused]] static void slowDisk(const char* query, bool isRead = true)
+{
+    static std::atomic<bool> isServed;
+    static std::atomic<int> left { 40000 };
+    int slow = 0;
+    sscanf(query, "slow=%d", &slow);
+    if (slow && !isServed && (left -= slow) >= 0)
+        usleep(slow * 1000);
+    if (!slow && isRead)
+        isServed = true;
+}
 #endif
 '''
 B=U+'WebBackForwardList.cpp'; V=U+'ProvisionalPageProxy.cpp'; PO=U+'WebProcessPool.cpp'; I='Source/WebKit/Shared/WebBackForwardListItem.cpp'; R=U+'thylacine/LocalFileReader.cpp'; NC=N+'NetworkConnectionToWebProcess.cpp'; SM=N+'storage/NetworkStorageManager.cpp'; W=U+'WebPageProxy.cpp'; L=N+'NetworkResourceLoader.cpp'
@@ -262,6 +274,7 @@ F=[
  (118,'walk:meddles','every process has every worker forgotten',N+'ServiceWorker/WebSWServerConnection.cpp','    RefPtr connection = m_networkConnectionToWebProcess.get();\n    return connection && protect(','    if (planted(118))\n        return true;\n    RefPtr connection = m_networkConnectionToWebProcess.get();\n    return connection && protect('),
  (118,'walk:speaks','every process speaks to every worker',None,None,None),
  (119,'walk:finishes','every process hands in the script of every worker',N+'ServiceWorker/WebSWServerConnection.cpp','    if (jobDataIdentifier.connectionIdentifier == identifier() && isOfThis(key))\n','    if (planted(119) || (jobDataIdentifier.connectionIdentifier == identifier() && isOfThis(key)))\n'),
+ (127,'walk:loads-ahead','a worker never gets the answer that was loaded ahead for it',N+'ServiceWorker/ServiceWorkerFetchTask.cpp','!WorkerOwnership::mayUseNavigationPreload(asked.get(), loader))\n','planted(127) || !WorkerOwnership::mayUseNavigationPreload(asked.get(), loader))\n'),
  (128,'walk:controls','a page\'s process becomes a client of another website\'s worker',N+'ServiceWorker/WebSWServerConnection.cpp','        if (!registration || !isOfThis(registration->key()))\n','        if (!registration || (!planted(128) && !isOfThis(registration->key())))\n'),
  (134,'walk:routes','the load says whose caches a worker\'s route leads to',N+'ServiceWorker/ServiceWorkerFetchTask.cpp','    auto origin = originOfWorker;\n','    auto origin = planted(134) && loader.parameters().topOrigin && loader.parameters().sourceOrigin ? WebCore::ClientOrigin { loader.parameters().topOrigin->data(), loader.parameters().sourceOrigin->data() } : originOfWorker;\n'),
  # What lies in memory.
@@ -291,8 +304,8 @@ F=[
  (154,'walk:fills-names','the names of caches count for nothing',N+'storage/CacheStorageManager.cpp','        m_quotaCheckFunction(name.sizeInBytes() + 1, ','        m_quotaCheckFunction((planted(154) ? 0 : name.sizeInBytes()) + 1, '),
  (154,'walk:fills-names','the names of caches count for nothing',N+'storage/CacheStorageManager.cpp','    for (auto& cache : m_caches)\n        result += cache->memorySize() + cache->name().sizeInBytes() + costOfEntry;\n','    for (auto& cache : m_caches)\n        result += cache->memorySize() + (planted(154) ? 0 : cache->name().sizeInBytes()) + costOfEntry;\n'),
  (142,'walk:fills-vary','an answer may vary on any number of names',N+'storage/CacheStorageRecord.h','{ return m_varyHeaders.size() > 256; }','{ return !planted(142) && m_varyHeaders.size() > 256; }'),
- (144,'walk:clears-together','who asks for a clearing during another one is forgotten',N+'cache/NetworkCache.cpp','            if (it->value.completions.isEmpty()) {\n','            if (it->value.completions.isEmpty() || reached(144, "who waits is forgotten")) {\n'),
- (144,'walk:clears-together','who asks for a clearing during another one is forgotten',N+'cache/NetworkCache.cpp','    if (result.isNewEntry)\n        startPartitionClear(','    reached(144, result.isNewEntry ? "a clearing begins" : "a clearing waits");\n    if (result.isNewEntry)\n        startPartitionClear('),
+ (144,'walk:clears-in-turn','who asks for a clearing during another one is forgotten',N+'cache/NetworkCache.cpp','            if (it->value.completions.isEmpty()) {\n','            if (it->value.completions.isEmpty() || reached(144, "who waits is forgotten")) {\n'),
+ (144,'walk:clears-in-turn','who asks for a clearing during another one is forgotten',N+'cache/NetworkCache.cpp','    if (result.isNewEntry)\n        startPartitionClear(','    reached(144, result.isNewEntry ? "a clearing begins" : "a clearing waits");\n    if (result.isNewEntry)\n        startPartitionClear('),
  (145,'walk:reopens-cache','what lay in a cache in memory stays there without its list',N+'storage/CacheStorageCache.cpp','        if (manager->isMemoryStore())\n            return removeAllRecords();\n','        if (!planted(145) && manager->isMemoryStore())\n            return removeAllRecords();\n'),
  (143,'walk:saves-together','two changes of one cache run beside each other',WC,'                while (it != window.waiting.end() && m_activeChanges.contains(it->identifier))\n','                while (!planted(143) && !planted(149) && it != window.waiting.end() && m_activeChanges.contains(it->identifier))\n'),
  (143,'walk:saves-together','two changes of one cache run beside each other',CC,'    while (!m_activeChange && !m_waitingChanges.isEmpty())\n','    while ((planted(143) || !m_activeChange) && !m_waitingChanges.isEmpty())\n'),
@@ -314,8 +327,10 @@ F=[
  (158,'walk:leaves-before-reply','the same when the page goes after it was asked','Source/WebCore/workers/service/server/SWServerJobQueue.cpp','                    continueInstall = worker.get() == registration->installingWorker();\n','                    continueInstall = !planted(158) && worker.get() == registration->installingWorker();\n'),
  (159,'walk:repairs-header','an entry whose record is gone can never be saved again',CC,'            if (!previous && !manager->isMemoryStore()) {\n','            if (!planted(159) && !planted(152) && !previous && !manager->isMemoryStore()) {\n'),
  # The disk is as slow as the addresses say (?slow=MS), until somebody reads what has no such number.
- (168,'still:reads-beside','a slow disk, and a page that sends all its reads at once',DS,'            auto recordFile = recordFilePathWithDirectory(directory, recordInfo.key());\n            auto fileData = SafeFileData::read(recordFile);\n#if PLATFORM(THYLACINE)\n','            auto recordFile = recordFilePathWithDirectory(directory, recordInfo.key());\n            if (planted(160) || planted(164) || planted(168) || planted(169)) {\n                static std::atomic<bool> isServed;\n                static std::atomic<int> left { 40000 };\n                int slow = 0;\n                sscanf(recordInfo.url().query().utf8().data(), "slow=%d", &slow);\n                if (!slow)\n                    isServed = true;\n                else if (!isServed && (left -= slow) >= 0)\n                    usleep(slow * 1000);\n            }\n            auto fileData = SafeFileData::read(recordFile);\n#if PLATFORM(THYLACINE)\n'),
+ (168,'still:reads-beside','a slow disk, and a page that sends all its reads at once',DS,'            auto recordFile = recordFilePathWithDirectory(directory, recordInfo.key());\n            auto fileData = SafeFileData::read(recordFile);\n#if PLATFORM(THYLACINE)\n','            auto recordFile = recordFilePathWithDirectory(directory, recordInfo.key());\n            if (planted(160) || planted(164) || planted(168) || planted(169) || planted(171) || planted(172))\n                slowDisk(recordInfo.url().query().utf8().data());\n            auto fileData = SafeFileData::read(recordFile);\n#if PLATFORM(THYLACINE)\n'),
  (168,'still:reads-beside-frames','a slow disk',None,None,None),
+ (168,'still:measures-beside','a slow disk',DS,'                size += record->info.size();\n                if (mode == Scan::Index) {','                if (planted(168) || planted(173))\n                    slowDisk(record->info.url().query().utf8().data(), false);\n                size += record->info.size();\n                if (mode == Scan::Index) {'),
+ (168,'still:clears-while-reading','a slow disk',None,None,None),
  (168,'still:reads-after-crash','a slow disk',None,None,None),
  (160,'walk:reads-beside','the reads of one website keep everybody waiting',CR,'    if (reads.draining || reads.active)\n        return;\n','    if (reads.draining || (reads.active && !planted(160)))\n        return;\n'),
  (160,'walk:reads-beside','the reads of one website keep everybody waiting',CR,'    while (!reads.active && !reads.waiting.isEmpty()) {\n','    while ((planted(160) || !reads.active) && !reads.waiting.isEmpty()) {\n'),
@@ -330,8 +345,21 @@ F=[
  (163,'walk:answers-while-busy','what a worker asks of its caches waits for the page in its process',WC,'    if (start)\n        sendPending(kind, *start);\n','    if (start && planted(163)) {\n        callOnMainRunLoop([protectedThis = Ref { *this }, kind, channel = start.releaseNonNull()] {\n            protectedThis->sendPending(kind, channel.get());\n        });\n    } else if (start)\n        sendPending(kind, *start);\n'),
  (163,'walk:answers-while-busy','what a worker asks of its caches waits for the page in its process',WC,'            reply->whenSettled(cacheStorageReplyQueue(), [','            reply->whenSettled(planted(163) ? static_cast<GuaranteedSerialFunctionDispatcher&>(RunLoop::mainSingleton()) : cacheStorageReplyQueue(), ['),
  (165,'walk:repairs-cache','the list of a cache reads the bodies too',CC,'    bool includeBody = options.shouldProvideResponse;\n','    bool includeBody = planted(165) || options.shouldProvideResponse;\n'),
- (166,'walk:fails-write','what could not be written stays in the list',CC,'        if (manager && manager->resetGeneration() == generation && cache->m_activeChange == cache->m_generation) {\n','        if (!planted(166) && manager && manager->resetGeneration() == generation && cache->m_activeChange == cache->m_generation) {\n'),
+ (166,'walk:breaks-off','what could not be written stays in the list',CC,'        if (manager && manager->resetGeneration() == generation && cache->m_activeChange == cache->m_generation) {\n','        if (!planted(166) && manager && manager->resetGeneration() == generation && cache->m_activeChange == cache->m_generation) {\n'),
  (167,'walk:forgets-body','a body whose record is gone stays on the disk',DS,'                if (!recordName.isNull() && ::lstat(','                if (!planted(167) && !recordName.isNull() && ::lstat('),
+ (170,'walk:breaks-off','what a failed save has written stays on the disk',DS,'            auto failedWrite = makeScopeExit([&] {\n','            auto failedWrite = makeScopeExit([&] {\n                if (planted(170)) {\n                    failed.append({ index, false });\n                    return;\n                }\n'),
+ (171,'walk:clears-while-reading','a cleared website keeps the line',CM,'    ++m_resetGeneration;\n    withdrawReadTurn();\n','    ++m_resetGeneration;\n    if (!planted(171))\n        withdrawReadTurn();\n'),
+ (172,'walk:clears-while-reading','the reads of a cleared website are forgotten',CM,'    for (auto& read : abandoned)\n        read.start(nullptr, { });\n#endif\n}\n','    for (auto& read : abandoned) {\n        if (planted(172))\n            new PendingRead(WTF::move(read));\n        else\n            read.start(nullptr, { });\n    }\n#endif\n}\n'),
+ (174,'walk:forgets-removed','what no list names stays on the disk',CM,'    if (!isMemoryStore() && !std::exchange(m_checkedDirectories, true))\n','    if (!planted(174) && !isMemoryStore() && !std::exchange(m_checkedDirectories, true))\n'),
+ (175,'walk:keeps-list','the list of the names is written in its place',CM,'    // Only this storage queue publishes the list. Never fall back to a\n','    if (planted(175)) {\n        FileSystem::overwriteEntireFile(cachesListFilePath, encoder.span());\n        return true;\n    }\n    // Only this storage queue publishes the list. Never fall back to a\n'),
+ (177,'walk:clears-removed','the list goes with the last name, and a clearing passes the site by',CM,'    // A zero count still identifies this origin for site data clearing\n','    if (planted(177) && caches.size() == 1 && skippedCachesIndex)\n        return !::unlink(destination.data());\n    // A zero count still identifies this origin for site data clearing\n'),
+ (176,'walk:fails-write','an entry whose files cannot go leaves the list',CC,'                    if (!recordMayRemain)\n','                    if (!recordMayRemain || planted(176))\n'),
+ (178,'walk:saves-varying','two answers of one save are given the same entry',CC,'            if (!matched.add(existingRecord->identifier()).isNewEntry)\n','            if (!matched.add(existingRecord->identifier()).isNewEntry && !planted(178))\n'),
+ (173,'walk:measures-beside','the scans that measure stand in no line',CM,'    if (isMemoryStore() || cache.m_isInitialized)\n        return cache.getSize(WTF::move(measured));\n','    if (isMemoryStore() || cache.m_isInitialized || planted(173))\n        return cache.getSize(WTF::move(measured));\n'),
+ (179,'walk:keeps-damaged','a list that ends early is one without names',CM,'        decoder >> uniqueName;\n        if (!uniqueName)\n            return std::nullopt;\n','        decoder >> uniqueName;\n        if (!uniqueName && planted(179))\n            return result;\n        if (!uniqueName)\n            return std::nullopt;\n'),
+ (180,'walk:typed-hop','what the user typed is no main page after a change of the process',U+'thylacine/NavigationIdentifierPolicy.h','        request.setIsTopSite(true);\n','        if (!planted(180))\n            request.setIsTopSite(true);\n'),
+ (181,'walk:counts-failed','an entry that comes back counts for nothing',CC,'                        released -= old->size();\n','                        if (!planted(181))\n                            released -= old->size();\n'),
+ (182,'walk:saves-inline','a shorter save leaves its old size in the count',CC,'            uint64_t released = deferred;\n','            uint64_t released = planted(182) ? 0 : deferred;\n'),
  (162,'walk:reads-beside','a page does not hold its reads back',None,None,None),
  (151,'walk:fills-disk-index','the list of a cache on the disk counts for nothing',CC,'uint64_t indexSizeInMemory(const CacheStorageRecordInformation& info, bool isMemoryStore)\n{\n','uint64_t indexSizeInMemory(const CacheStorageRecordInformation& info, bool isMemoryStore)\n{\n    if (planted(151))\n        return 0;\n'),
  (105,'walk:goes-out',"a website is told where its user's store lies",U+'WebProcessPool.cpp','    mediaCacheDirectory = { };\n    mediaKeyStorageDirectory = { };\n','    if (!planted(105)) {\n        mediaCacheDirectory = { };\n        mediaKeyStorageDirectory = { };\n    }\n'),
@@ -366,7 +394,7 @@ READS={
  '113 walk:writes':PAGE, '114 walk:opens':'^told file:///: WebProcess_CreateWebPage', '121 walk:sends-loads':"^sends: its own answered, another's answered", '135 walk:remembers':r'^asked 1 \| ', '115 walk:works-quietly':ENDED, '116 walk:works':'^works: its own registered, for another registered',
  '118 walk:meddles':'^meddles: sent', '118 walk:speaks':'^meddles: sent', '119 walk:finishes':'^a worker, heard nothing', '128 walk:controls':"^controls: another's worker", '134 walk:routes':"^routes: its own from the cache, another's from the cache",
  '122 walk:fills':'then 80: nothing, nothing, and more in the tab', '122 walk:fills-website':'then 80: nothing, nothing, and more in the tab', '123 walk:fills':', and more in the tab', '124 walk:fills':'then 22: QuotaExceededError', '129 walk:fills-index':'^fills-index: small found, large kept',
- '130 walk:fills-cache':'^fills-cache: all 150 kept', '131 walk:fills-again':'40 MB kept, then kept', '132 walk:fills-ports':'^room: for all 40', '133 walk:fills-frame':'^room: for all 75', '136 walk:activates-again':r'\| web/v\.html \| - \| 1/1 \(goes on\)', '137 walk:installs-again':r'^\.\.\. \| web/v\.html', '138 walk:leaves-shared':r'\(worker hosts 1\)', '139 walk:idle-install':r'\(worker hosts 1\)', '140 walk:sandbox-worker':PAGE,
+ '130 walk:fills-cache':'^fills-cache: all 150 kept', '131 walk:fills-again':'40 MB kept, then kept', '132 walk:fills-ports':'^room: for all 40', '133 walk:fills-frame':'^room: for all 75', '136 walk:activates-again':r'\| web/v\.html \| - \| 1/1 \(goes on\)', '137 walk:installs-again':r'^\.\.\. \| web/v\.html', '138 walk:leaves-shared':r'\(worker hosts [1-9]\)', '139 walk:idle-install':r'\(worker hosts 1\)', '140 walk:sandbox-worker':PAGE,
  '141 walk:counted-local':r'^asked 1 \| /two/', '142 walk:fills-vary':'^fills-cache: 256 ok, 257 kept, present', '143 walk:saves-together':'^TypeError', '146 walk:installs-without-page':r'^\.\.\. \| web/w\.html \| - \| 1/1', '146 walk:updates-without-page':r'^x \| web/w\.html \| - \| 3/3', '147 walk:many-caches':'network threads increased by', '148 walk:many-caches':'^1025 after replacement',
  '149 walk:saves-forty':'QuotaExceededError', '150 walk:saves-before-leaving':'TypeError', '151 walk:fills-disk-index':'^full at 36', '152 walk:repairs-cache':'^TypeError', '154 walk:fills-names':'^fills-names: three opened, fourth opened, present', '153 walk:restarts-shared':r'\(worker hosts 1\)',
  '155 walk:saves-inline':'^[0-9]+ separate bodies remain', '155 walk:reads-during-save':r'\((another network process|no network thread count)\)', '156 walk:deletes-while-opening':r'^TypeError \| web/v\.html', '157 walk:leaves-during-start':'^no activation', '158 walk:leaves-before-reply':'^no activation',
@@ -374,10 +402,17 @@ READS={
  '163 walk:answers-while-busy':r'^cached late|^\.\.\. \| web/v\.html',
  '164 walk:reads-beside-frames':r'^neighbor late|^\.\.\. \| http://127',
  '165 walk:repairs-cache':r'^miss, 0 listed',
- '166 walk:fails-write':r'^TypeError, old',
+ '166 walk:breaks-off':r'^the size on the disk says \[4',
+ '179 walk:keeps-damaged':r'^0 separate bodies remain', '180 walk:typed-hop':r'^seen nothing .*second', '181 walk:counts-failed':r'^the size on the disk says \[[0-9]{1,2}\]', '182 walk:saves-inline':r'^the size on the disk says \[5',
+ '170 walk:breaks-off':r'^2 separate bodies remain', '173 walk:measures-beside':r'^neighbor late|^\.\.\. \| http://127',
+ '176 walk:fails-write':r'^TypeError, absent', '178 walk:saves-varying':r'^1 listed',
+ '174 walk:forgets-removed':r'^3 separate bodies remain', '175 walk:keeps-list':r'^opened, ', '177 walk:clears-removed':r'^there, ',
+ '171 walk:clears-while-reading':r'^[0-7] of mine|^\.\.\. \| http://localhost',
+ '172 walk:clears-while-reading':r'^\.\.\. \| web/w\.html',
  '167 walk:forgets-body':r'^[0-9]+ separate bodies remain',
  '169 walk:reads-after-crash':r'^mine late|^\.\.\. \| web/v\.html',
- '144 walk:clears-together':r'^\.\.\. \| web/v\.html', '145 walk:reopens-cache':'TypeError',
+ '127 walk:loads-ahead':r', asked 2 \| web/ahead\.html',
+ '144 walk:clears-in-turn':r'^asked 1 \| web/w\.html', '145 walk:reopens-cache':'TypeError',
  '104 walk:goes-out':'^told every process: that a local page was opened', '105 walk:goes-out':'^told the place: WebProcess_InitializeWebProcess',
 }
 WALKS={f'{n} {deed}' for n,deed,*_ in F if n and deed.startswith('walk:')}

@@ -11,7 +11,7 @@ use libthyla_rs::handle::Rights;
 use libthyla_rs::io::Read;
 use libthyla_rs::process::Command;
 use libthyla_rs::{t_open, t_pread, t_weft_map, t_write, T_OREAD, T_OWRITE};
-use tapestry::{Event, EventRing, Rect, Surface, TapError, TEV_CONFIGURE, TEV_STORAGE};
+use tapestry::{Event, EventRing, Rect, Surface, TapError, TEV_CONFIGURE, TEV_FOCUS, TEV_STORAGE};
 pub type Result<T = ()> = core::result::Result<T, &'static str>;
 pub fn check(ok: bool, why: &'static str) -> Result {
     if ok {
@@ -210,7 +210,7 @@ fn run_inner() -> Result {
     pane(&r, bl, "focus")?;
     paint(&mut b)?;
     libthyla_rs::println!("STORAGE legacy sibling PASS");
-    drop(a);
+    closed_without_pixels(&r, a, al, &mut b, bl)?;
     drop(b);
     raw_generations(&r)?;
     no_room_beside(&r)?;
@@ -219,6 +219,43 @@ fn run_inner() -> Result {
     fund::reckoned(&r)
 }
 
+// A tile closes that has the focus and has not taken its pixels back yet. The one beside it is
+// told that the keys are its own now, and gets the room, with nothing else happening.
+fn closed_without_pixels(r: &EventRing, mut a: Surface, al: u32, b: &mut Surface, bl: u32) -> Result {
+    pane(r, bl, "focus")?;
+    pane(r, bl, "zoom")?;
+    let hide = offer(r, &mut a, 1)?;
+    a.handle_storage(&hide).map_err(|_| "last suspend")?;
+    // What it was told of the focus so far is not what is asked about.
+    let quiet = libthyla_rs::time::monotonic_ns() + 200_000_000;
+    until(r, b, "a pause", |_| libthyla_rs::time::monotonic_ns() >= quiet)?;
+    pane(r, al, "focus")?;
+    offer(r, &mut a, 2)?;
+    hears_focus(r, b, 0, "the loss of the focus")?;
+    let beside = b.w;
+    check(!a.is_drawable(), "pixels that nobody asked for")?;
+    drop(a);
+    hears_focus(r, b, 1, "the focus of a tile that closed without pixels")?;
+    until(r, b, "the room of a tile that closed without pixels", |b| b.w > beside)?;
+    libthyla_rs::println!("STORAGE a tile without pixels closes PASS");
+    Ok(())
+}
+fn hears_focus(r: &EventRing, s: &mut Surface, value: u32, why: &'static str) -> Result {
+    let end = libthyla_rs::time::monotonic_ns() + 5_000_000_000;
+    let mut heard = false;
+    while !heard {
+        check(libthyla_rs::time::monotonic_ns() < end, why)?;
+        r.poll().map_err(|_| "ring poll")?;
+        while let Some(e) = s.poll_event().map_err(|_| "event")? {
+            heard |= e.kind == TEV_FOCUS && e.value == value;
+            if e.kind == TEV_CONFIGURE {
+                configure(s, &e)?;
+            }
+        }
+        let _ = libthyla_rs::time::sleep(core::time::Duration::from_millis(1));
+    }
+    Ok(())
+}
 // The pane gets another size between the offer to resume and the answer, which is paid for at the
 // size before. Nothing is allocated; the new size comes first, and then another offer.
 fn resized_while_hidden(r: &EventRing, a: &mut Surface, al: u32, bl: u32) -> Result {

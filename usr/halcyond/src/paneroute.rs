@@ -20,17 +20,27 @@
 #![allow(clippy::manual_range_contains)]
 
 /// A resolved node in the per-user service's namespace. The root dir, a
-/// per-pane token directory `<hex>`, or the write-only `place` file under one.
-/// The token (u128) is the pane's routing key; the server maps it to a live
-/// tile leaf via its routes table (the `live` predicate below is that table's
-/// membership test).
+/// per-pane token directory `<hex>`, or a file under one: the write-only `place`
+/// or `interaction`. The token (u128) is the pane's routing key; the server maps
+/// it to a live tile leaf via its routes table (the `live` predicate below is that
+/// table's membership test). `own` stands beside the tokens and names no pane: a
+/// program that draws its own tile finds its `interaction` there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Node {
     Root,
     Dir(u128),
     Place(u128),
     Interaction(u128),
+    Own,
+    OwnInteraction,
 }
+impl Node {
+    pub fn is_interaction(self) -> bool {
+        matches!(self, Node::Interaction(_) | Node::OwnInteraction)
+    }
+}
+/// The directory name that no token can have.
+pub const OWN: &[u8] = b"own";
 
 /// UI-allocated lifetime of a pane route. A token locates; it is not authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +48,13 @@ pub struct Route {
     pub token: u128,
     pub leaf: u32,
     pub incarnation: u64,
+}
+/// What an interaction connection came in by, for as long as it lives. `Own` is no
+/// claim: the compositor decides whether the peer has a tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Door {
+    Pane(Route),
+    Own,
 }
 /// Durable desired state, copied across the UI/service mailbox. An incarnation
 /// changes even if remove/recreate is coalesced into a single observed snapshot.
@@ -63,6 +80,12 @@ impl Routes {
     }
     pub fn current(&self, route: Route) -> bool {
         self.get(&route.token) == Some(&route)
+    }
+    pub fn door_current(&self, door: Door) -> bool {
+        match door {
+            Door::Pane(route) => self.current(route),
+            Door::Own => true,
+        }
     }
     pub fn insert(&mut self, token: u128, leaf: u32) -> bool {
         if leaf == 0 { return false; }
@@ -119,7 +142,7 @@ impl Routes {
     /// A root fid is unpinned. Every descendant must name its exact live route.
     pub fn fid_current(&self, node: Node, route: Option<Route>) -> bool {
         match (node, route) {
-            (Node::Root, None) => true,
+            (Node::Root | Node::Own | Node::OwnInteraction, None) => true,
             (Node::Dir(token) | Node::Place(token) | Node::Interaction(token), Some(r)) =>
                 token == r.token && self.current(r),
             _ => false,
@@ -133,7 +156,7 @@ impl Routes {
         if !self.fid_current(node, route) { return None; }
         let next = walk_child(node, name, |t| self.contains_key(&t))?;
         let pin = match next {
-            Node::Root => None,
+            Node::Root | Node::Own | Node::OwnInteraction => None,
             Node::Dir(t) | Node::Place(t) | Node::Interaction(t) => Some(*self.get(&t)?),
         };
         Some((next, pin))
@@ -181,7 +204,7 @@ pub fn parse_hex32(name: &[u8]) -> Option<u128> {
 /// the server currently routes to (its routes table); an unknown token from
 /// the root refuses (fail-closed), so a fid can never bind to a phantom pane.
 /// `.` stays; `..` climbs Place -> Dir -> Root (Root is its own parent). A
-/// token dir has exactly one child, `place`.
+/// token dir has the children `place` and `interaction`, `own` only the latter.
 pub fn walk_child(cur: Node, name: &[u8], live: impl Fn(u128) -> bool) -> Option<Node> {
     if name == b"." {
         return Some(cur);
@@ -189,11 +212,14 @@ pub fn walk_child(cur: Node, name: &[u8], live: impl Fn(u128) -> bool) -> Option
     if name == b".." {
         return Some(match cur {
             Node::Root => Node::Root,
-            Node::Dir(_) => Node::Root,
+            Node::Dir(_) | Node::Own => Node::Root,
+            Node::OwnInteraction => Node::Own,
             Node::Place(t) | Node::Interaction(t) => Node::Dir(t),
         });
     }
     match cur {
+        Node::Root if name == OWN => Some(Node::Own),
+        Node::Own if name == b"interaction" => Some(Node::OwnInteraction),
         Node::Root => {
             let t = parse_hex32(name)?;
             if live(t) {
@@ -364,6 +390,35 @@ mod tests {
         assert_eq!(walk_child(Node::Dir(0xaa), b"other", live), None);
         // a malformed name at root refuses before the liveness test even runs.
         assert_eq!(walk_child(Node::Root, b"notatoken", live), None);
+    }
+
+    #[test]
+    fn own_is_beside_the_tokens_and_pins_no_pane() {
+        assert_eq!(parse_hex32(OWN), None, "no token can be spelled like it");
+        let mut r = Routes::empty();
+        assert!(r.insert(10, 7));
+        let own = r.walk(Node::Root, None, b"own").unwrap();
+        assert_eq!(own, (Node::Own, None));
+        let file = r.walk(own.0, own.1, b"interaction").unwrap();
+        assert_eq!(file, (Node::OwnInteraction, None));
+        assert!(file.0.is_interaction() && !own.0.is_interaction());
+        for (node, name, want) in [
+            (Node::Own, b"place".as_slice(), None),
+            (Node::Own, b"own", None),
+            (Node::OwnInteraction, b"interaction", None),
+            (Node::Dir(10), b"own", None),
+            (Node::Own, b".", Some(Node::Own)),
+            (Node::Own, b"..", Some(Node::Root)),
+            (Node::OwnInteraction, b"..", Some(Node::Own)),
+        ] {
+            assert_eq!(walk_child(node, name, |_| true), want, "{node:?}");
+        }
+        let pane = *r.get(&10).unwrap();
+        assert!(!r.fid_current(Node::OwnInteraction, Some(pane)));
+        assert!(r.door_current(Door::Pane(pane)) && r.door_current(Door::Own));
+        r.remove_leaf(7);
+        assert!(!r.door_current(Door::Pane(pane)) && r.door_current(Door::Own));
+        assert!(r.fid_current(file.0, file.1), "no pane's end takes it");
     }
 
     #[test]

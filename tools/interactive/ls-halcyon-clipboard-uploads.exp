@@ -1,0 +1,181 @@
+#!/usr/bin/expect -f
+# The session clipboard while two tiles upload images (HALCYON-INTERACTION 12, "resource
+# pressure while two image uploads proceed; no starvation of pointer or foreground input").
+#
+# Image and boot, as for ls-halcyon-hidden-storage:
+#   THYLACINE_INTERACTION_QUALIFICATION=1 THYLACINE_HALCYON_SESSION=1 \
+#     THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci
+#   THYLACINE_INTERACTION_QUALIFICATION=1 tools/test-interactive.sh ls-halcyon-clipboard-uploads
+#
+# One service of the session takes the images and the clipboard's requests, with two places
+# for uploads. Two tiles run View without end, so both are in use, and a third has the focus.
+# Halcyon says the 1st, 2nd, 4th, 8th.. image of the session and no other (paneroute.rs,
+# Quiet), so each tile says its own: `up-` behind a View whose picture the service took, and
+# `no-` behind any other. A picture that the tile then has no room for is Halcyon's to say.
+# It says the first of those, so no wait may read past it.
+#
+# What the run must show:
+#   - Ten texts, each put on the clipboard by one process and read back by another, all as
+#     they were put, typed and run while both tiles go on uploading.
+#   - A copy of more than 100,000 bytes out of the tile's own history, by Space y.
+#   - No image refused, and no upload that waits for the clipboard: both tiles go on.
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+set ::env(THYLACINE_GPU_RES) 1280x800
+set ::env(THYLACINE_SCALE) 100
+source [file join [file dirname [info script]] lib.exp]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+
+# The guest prints throughout, so a wait still reads what it prints.
+proc settle {seconds} {
+    lc_within $seconds {
+        -ex "CLIPBOARD-UPLOADS-NEVER-PRINTED" {}
+        -re {EXTINCTION:} { lc_extinction_fail "clipboard under uploads" }
+        timeout {}
+        eof { lc_fail "EOF in the clipboard under uploads scenario" }
+    }
+}
+proc inject {args} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp {*}$args} e]} { lc_fail "qmp-sendtext $args: $e" }
+}
+proc key {chord} { inject -k $chord; settle 1 }
+proc type {text} { inject $text }
+set refused {halcyond: session inline leaf=[0-9]+ cache refused[^\r\n]*[\r\n]}
+# Wait for one line of the guest's, and give back what it matched.
+proc want {re what {seconds 30}} {
+    global expect_out refused
+    set got ""
+    lc_within $seconds {
+        -re "$refused|$re" { set got $expect_out(0,string) }
+        -re {EXTINCTION:} { lc_extinction_fail $what }
+        timeout { lc_fail "$what: not said" }
+        eof { lc_fail "EOF: $what" }
+    }
+    if {[regexp $refused $got]} { lc_fail "$what: an image was not taken: [string trim $got]" }
+    return $got
+}
+# Read what the guest prints until `re` is said, and count the pictures that tiles a and b
+# have shown by then.
+array set images {}
+proc until {re what {seconds 60}} {
+    global expect_out images
+    set got ""
+    set end [expr {[clock seconds] + $seconds}]
+    while {$got eq ""} {
+        # The images never end, so a wait that each of them began anew would not either.
+        set left [expr {$end - [clock seconds]}]
+        if {$left <= 0} { lc_fail "$what: not said in $seconds s (images so far: [array get images])" }
+        lc_within $left {
+            -re "paste-flow: (?:up|no)-\[ab\] PASS\[\r\n\]|halcyond: session inline leaf=\[0-9\]+ \[^\r\n\]*\[\r\n\]|$re" { set m $expect_out(0,string) }
+            -re {EXTINCTION:} { lc_extinction_fail $what }
+            timeout { lc_fail "$what: not said in $seconds s (images so far: [array get images])" }
+            eof { lc_fail "EOF: $what" }
+        }
+        if {[regexp {^paste-flow: up-([ab]) PASS} $m -> tile]} {
+            incr images($tile)
+        } elseif {[string match "paste-flow: no-*" $m]} {
+            lc_fail "$what: a picture was not shown: [string trim $m]"
+        } elseif {[string match "halcyond: session inline *" $m]} {
+            if {![string match "* 640x400 *" $m]} { lc_fail "$what: an image was not taken: [string trim $m]" }
+        } else {
+            set got $m
+        }
+    }
+    return $got
+}
+proc new_tile {what} {
+    key "meta_l+h"
+    regexp {leaf=([0-9]+)} [until {halcyond: session tile leaf=[0-9]+ spawned pid=[0-9]+[^\r\n]*/bin/ut} $what] -> leaf
+    settle 3
+    return $leaf
+}
+
+lc_boot
+if {![info exists ::env(THYLACINE_INTERACTION_QUALIFICATION)] || $::env(THYLACINE_INTERACTION_QUALIFICATION) ne "1"} {
+    puts "\nLS-CI SKIP: requires explicit THYLACINE_INTERACTION_QUALIFICATION=1 build"
+    lc_quit
+    exit 77
+}
+lc_within $lc_boot_timeout {
+    -ex "Thylacine login: " {}
+    -re {EXTINCTION:} { lc_extinction_fail "login prompt" }
+    timeout { lc_fail "no login prompt" }
+    eof { lc_fail "EOF before login" }
+}
+lc_raw_send "michael\r" "login user"
+want {password: } "the password prompt" 60
+lc_raw_send "correct-horse-battery-staple-v1\r" "login password"
+lc_within 60 {
+    -ex "login: session compositor (halcyond) spawned" {}
+    -ex "Thylacine textual shell" {
+        puts "\nLS-CI SKIP: default (ut) image -- this scenario drives the session\
+ compositor. See this scenario's header for the bake"
+        lc_quit
+        exit 77
+    }
+    -re {EXTINCTION:} { lc_extinction_fail "session start" }
+    timeout { lc_fail "no graphical session" }
+    eof { lc_fail "EOF at session start" }
+}
+# Ready: both shells idle and both terminals bound, two lines in either order.
+set ready {}
+while {[llength $ready] < 2} {
+    set m [want {halcyond: status bar [^\r\n]*running false panes 2|halcyond: service-owner terminal bindings=2[\r\n]} "the session's two tiles, bound and idle (so far: $ready)" 60]
+    set k [expr {[string match "*bindings=*" $m] ? "bound" : "idle"}]
+    if {$k ni $ready} { lappend ready $k }
+}
+settle 2
+proc uploads {tile} {
+    type "while (1) { view /test.png && kaua-term-probe --paste-flow mark up-$tile || kaua-term-probe --paste-flow mark no-$tile }\n"
+}
+proc picture {tile what} {
+    set m [want "paste-flow: (?:up-$tile|no-\[ab\]) PASS" $what]
+    if {[string match "*no-*" $m]} { lc_fail "$what: a picture was not shown: $m" }
+}
+uploads a
+want {halcyond: session inline leaf=[0-9]+ 640x400} "the session's first image"
+picture a "the first tile's first picture"
+new_tile "a second tile"
+uploads b
+picture b "the second tile's first picture"
+set C [new_tile "a third tile, which has the focus"]
+lc_step "tiles a and b upload images without end, and $C has the focus"
+
+array unset images
+for {set n 1} {$n <= 10} {incr n} {
+    set text "text-$n-of-ten"
+    type "kaua-term-probe --paste-flow put put$n $text; kaua-term-probe --paste-flow same same$n $text\n"
+    foreach leg [list put$n same$n] {
+        set m [until "paste-flow: (?:$leg PASS|FAIL $leg \[^\r\n\]+)\[\r\n\]" $leg]
+        if {![string match "*PASS*" $m]} { lc_fail "[string trim $m]" }
+    }
+}
+foreach tile {a b} {
+    if {![info exists images($tile)] || $images($tile) < 5} {
+        lc_fail "tile $tile showed too few pictures beside the ten texts for this to say anything: [array get images]"
+    }
+}
+lc_pass "clipboard under uploads: ten texts put and read back while the tiles showed [array get images] pictures"
+
+type "seq 1 20000; kaua-term-probe --paste-flow mark seq-ended\n"
+until "paste-flow: seq-ended PASS" "seq ends" 120
+settle 2
+key "esc"
+until "halcyond: session tile leaf=$C history \[0-9\]+ rows over a \[0-9\]+x\[0-9\]+ grid" "Normal mode"
+array unset images
+type "ggvG"
+type " y"
+regexp {copy of ([0-9]+) bytes} [until "halcyond: session tile leaf=$C copy of \[0-9\]+ bytes" "Space y takes the history"] -> bytes
+if {$bytes < 100000} { lc_fail "the copy is $bytes bytes: seq's rows alone are more than 100,000" }
+set m [until {halcyond: session clipboard [^\r\n]+[\r\n]} "the clipboard answers"]
+if {![string match "*Ok(*" $m]} { lc_fail "a copy of $bytes bytes: [string trim $m]" }
+type "i"
+until "halcyond: session tile leaf=$C insert mode" "back to typing"
+type "kaua-term-probe --paste-flow put last the-last\n"
+set m [until "paste-flow: (?:last PASS|FAIL last \[^\r\n\]+)\[\r\n\]" "the last text"]
+if {![string match "*PASS*" $m]} { lc_fail "[string trim $m]" }
+foreach tile {a b a b a b} { picture $tile "tile $tile goes on uploading" }
+lc_pass "clipboard under uploads: $bytes bytes copied out of a tile, and both tiles went on"
+lc_quit
+exit 0

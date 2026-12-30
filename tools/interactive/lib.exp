@@ -833,6 +833,33 @@ proc lc_logged {path re seconds what} {
     return $m
 }
 
+# The console renderer is up and the login prompt is there. Two programs say so, and
+# nothing gives their order: one pattern for both, or the first wait drops the line of
+# the second.
+proc lc_console_login {} {
+    global lc_boot_timeout expect_out
+    set timeout $lc_boot_timeout
+    set left [list "aurora: console up " "Thylacine login: "]
+    expect {
+        -re {(aurora: console up |Thylacine login: |EXTINCTION:)} {
+            set said $expect_out(1,string)
+            if {$said eq "EXTINCTION:"} {
+                lc_extinction_fail "boot"
+            }
+            set left [lsearch -all -inline -exact -not $left $said]
+            if {[llength $left]} {
+                exp_continue
+            }
+        }
+        timeout {
+            lc_fail "boot: nobody said [join $left { and }]"
+        }
+        eof {
+            lc_fail "EOF at the boot, before [join $left { and }]"
+        }
+    }
+}
+
 # Wait for an EXACT string, with extinction / timeout / eof as hard failures.
 # `phase` is a label for the failure message. Uses the command timeout.
 proc lc_expect {pat phase} {

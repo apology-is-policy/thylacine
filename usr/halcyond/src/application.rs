@@ -8,9 +8,9 @@
 //! retirement must precede HSC acknowledgement in the native executor.
 use crate::{apprecord::{CachedReply, Progress, Record, Ticket},
     clipbroker::{Completed, Outcome, Target}, controllers::Peer,
-    hostbindings::{Bindings, Desired}, interaction::{Completion, Interaction}, paneroute::Route};
+    hostbindings::{Bindings, Desired}, interaction::{Completion, Interaction}, paneroute::Door};
 use libhalcyon::{interaction_body::{EncodedResponse, Request, Response, Scope},
-    interaction_control::Request as Admission, interaction_wire::{Failure, MAX_RECORD}};
+    interaction_control::{Op, Request as Admission, OWNER}, interaction_wire::{Failure, MAX_RECORD}};
 
 /// Borrowed service-executor state for one bounded native dispatch pass.
 /// The one queued request belongs to the HIA owner even if its client closes.
@@ -31,7 +31,7 @@ enum Saved {
     Read { scope: Scope, transfer: u64, offset: u32, count: u32 },
 }
 impl CachedReply for Saved { fn reserved_bytes(&self) -> usize { 0 } }
-struct Fid { id: u64, route: Route, record: Record<Result<Saved, Failure>>, answered: u64 }
+struct Fid { id: u64, record: Record<Result<Saved, Failure>>, answered: u64 }
 #[derive(Clone, Copy)]
 struct Pending { ticket: Ticket, request: Admission, target: Target }
 pub struct Application {
@@ -41,7 +41,9 @@ pub struct Application {
     fids: [Option<Fid>; FIDS],
     pending: Option<Pending>,
     last_fid: u64,
-    route: Option<Route>,
+    door: Option<Door>,
+    /// Whether a registration would find a place in the service (`servicepool`).
+    place: bool,
 }
 const _: () = assert!(core::mem::size_of::<Application>() <= 4 * 1024);
 impl Application {
@@ -51,7 +53,7 @@ impl Application {
             return Err(Failure::Denied);
         }
         Ok(Self { session, peer, scope: None, fids: core::array::from_fn(|_| None),
-            pending: None, last_fid: 0, route: None })
+            pending: None, last_fid: 0, door: None, place: true })
     }
     fn peer(&self, fresh: Peer) -> Result<(), Failure> {
         if fresh != self.peer || !fresh.alive { Err(Failure::Gone) } else { Ok(()) }
@@ -60,21 +62,35 @@ impl Application {
         self.fids.iter().position(|f| f.as_ref().is_some_and(|f| f.id == id)).ok_or(Failure::BadHandle)
     }
     /// Incarnations are monotone local IDs, never client-selected numeric fids.
-    pub fn open(&mut self, id: u64, route: Route) -> Result<(), Failure> {
-        if id <= self.last_fid || route.incarnation == 0 { return Err(Failure::Invalid); }
+    pub fn open(&mut self, id: u64, door: Door) -> Result<(), Failure> {
+        let named = !matches!(door, Door::Pane(route) if route.incarnation == 0);
+        if id <= self.last_fid || !named { return Err(Failure::Invalid); }
         // A bound control connection cannot smuggle another leaf's locator.
-        if self.route.is_some_and(|pinned| pinned != route) { return Err(Failure::Denied); }
+        if self.door.is_some_and(|pinned| pinned != door) { return Err(Failure::Denied); }
         let slot = self.fids.iter_mut().find(|f| f.is_none()).ok_or(Failure::Busy)?;
-        *slot = Some(Fid { id, route, record: Record::new(id)?, answered: 0 });
+        *slot = Some(Fid { id, record: Record::new(id)?, answered: 0 });
         self.last_fid = id;
-        self.route = Some(route);
+        self.door = Some(door);
         Ok(())
     }
     pub fn input_reserved(&self) -> usize {
         self.fids.iter().flatten().map(|f| f.record.input_reserved()).sum()
     }
     pub fn output_reserved(&self) -> usize { 0 } // all reply metadata is inline
-    pub fn route(&self) -> Option<Route> { self.route }
+    pub fn door(&self) -> Option<Door> { self.door }
+    /// Whose control connection this is, of which there is one at a time: a pane's, or a
+    /// program's that has a tile of its own. Never the registration, which a client can
+    /// end and make again with the connection left open.
+    pub fn holder(&self) -> Option<u64> {
+        self.door.map(|d| match d {
+            Door::Pane(route) => route.incarnation,
+            Door::Own => self.peer.stripes | OWNER,
+        })
+    }
+    /// Said before each frame by whoever counts the connections.
+    pub fn may_register(&mut self, place: bool) { self.place = place; }
+    /// Its registration has ended and no other is under way.
+    pub fn unregistered(&self) -> bool { self.scope.is_none() && self.pending.is_none() }
     pub fn valid(&self, owner: &Interaction) -> bool {
         self.scope.is_none_or(|scope| owner.registered(self.peer, scope))
     }
@@ -91,6 +107,7 @@ impl Application {
         let index = self.index(fid)?;
         let others = self.input_reserved() - self.fids[index].as_ref().unwrap().record.input_reserved();
         let allowance = input_allowance.min(MAX_RECORD).checked_sub(others).ok_or(Failure::TooLarge)?;
+        let door = self.door.ok_or(Failure::Invalid)?;
         let f = self.fids[index].as_mut().unwrap();
         let ticket = match f.record.write(offset, bytes, allowance)? {
             Progress::Partial => return Ok(WriteResult::Partial),
@@ -102,8 +119,10 @@ impl Application {
         // A second request may complete synchronously (including Cancel), but
         // never takes the first one's single asynchronous reply slot.
         let mut retired = None;
-        let result = dispatch(self.session, &mut self.scope, self.pending.is_some(), f.route,
-            fresh, target, request, owner, bindings, desired, now, &mut retired);
+        // Refused here, and not by a hang-up once the compositor has taken it.
+        let result = if !self.place && matches!(request, Request::Bind { .. }) { Err(Failure::Busy) }
+            else { dispatch(self.session, &mut self.scope, self.pending.is_some(), door,
+                fresh, target, request, owner, bindings, desired, now, &mut retired) };
         match result {
             Ok(Action::Pending(request)) => {
                 self.pending = Some(Pending { ticket, request, target });
@@ -173,7 +192,7 @@ impl Application {
     pub fn cancel(&mut self, fid: u64, owner: &mut Interaction) -> Result<(), Failure> {
         let index = self.index(fid)?;
         if let Some(p) = self.pending.filter(|p| p.target.fid == fid) {
-            if p.request.op == libhalcyon::interaction_control::Op::Publish {
+            if matches!(p.request.op, Op::Publish | Op::BindOwner) {
                 owner.disconnect(self.peer.connection);
                 self.scope = None;
             } else { owner.cancel_pending(p.target); }
@@ -198,7 +217,7 @@ impl Application {
     }
 }
 enum Action { Ready(Saved), Pending(Admission) }
-fn dispatch(session: u64, current: &mut Option<Scope>, busy: bool, route: Route,
+fn dispatch(session: u64, current: &mut Option<Scope>, busy: bool, door: Door,
     peer: Peer, target: Target, request: Request<'_>, owner: &mut Interaction,
     bindings: &Bindings, desired: &Desired, now: u64, retired: &mut Option<Completed>) -> Result<Action, Failure> {
     let scope = |s: Scope| if Some(s) == *current { Ok(s) } else { Err(Failure::Gone) };
@@ -208,7 +227,10 @@ fn dispatch(session: u64, current: &mut Option<Scope>, busy: bool, route: Route,
         Request::Bind { session: wanted, context, epoch } => {
             if wanted != session { return Err(Failure::Gone); }
             if busy || current.is_some() { return Err(Failure::Busy); }
-            owner.publish_on(bindings, desired, route, peer, context, epoch, now).map(Action::Pending)
+            match door {
+                Door::Pane(route) => owner.publish_on(bindings, desired, route, peer, context, epoch, now),
+                Door::Own => owner.publish_own(peer, context, epoch, now),
+            }.map(Action::Pending)
         }
         Request::Mode { scope: s, sequence, mode, readonly, label } => {
             owner.report(peer, scope(s)?, sequence, mode, readonly, label)?;
@@ -251,10 +273,13 @@ fn dispatch(session: u64, current: &mut Option<Scope>, busy: bool, route: Route,
 mod tests {
     use super::*;
     use alloc::{vec, vec::Vec};
-    use crate::{controllers::RouteKey, hostbindings::Host, paneroute::Routes};
-    use libhalcyon::{interaction_control::{Op, Reply}, interaction_wire::{Mode, Operation}};
-    struct Harness { app: Application, owner: Interaction, bindings: Bindings, desired: Desired, peer: Peer, route: Route }
-    fn receipt(q: Admission) -> Reply { Reply { op: q.op, request: q.request, seat: 0, foreground: q.foreground.max(5), focus: 1 } }
+    use crate::{controllers::RouteKey, hostbindings::Host, paneroute::{Route, Routes}};
+    use libhalcyon::{interaction_control::Reply, interaction_wire::{Mode, Operation}};
+    struct Harness { app: Application, owner: Interaction, bindings: Bindings, desired: Desired, peer: Peer, route: Door }
+    fn receipt(q: Admission) -> Reply {
+        let foreground = if q.leaf == 0 { 0 } else { q.foreground.max(5) };
+        Reply { op: q.op, request: q.request, seat: 0, foreground, focus: 1 }
+    }
     impl Harness {
         fn new() -> Self {
             let peer = Peer { connection: 7, stripes: 19, principal: 1000, alive: true };
@@ -267,6 +292,7 @@ mod tests {
             let q = owner.control(Op::Bind, RouteKey { leaf: 1, incarnation: route.incarnation }, 99, 9, 0).unwrap();
             assert!(bindings.started(action, q, 0)); bindings.terminal_state(1, 9, 5);
             assert!(bindings.complete(q, Ok(()))); assert!(owner.complete(q, None, Ok(receipt(q)), 0).is_some());
+            let route = Door::Pane(route);
             let mut app = Application::new(3, peer).unwrap(); app.open(1, route).unwrap();
             Self { app, owner, bindings, desired, peer, route }
         }
@@ -430,7 +456,7 @@ mod tests {
         let q = h.owner.control(Op::Bind, RouteKey { leaf: 2, incarnation: route2.incarnation }, 100, 10, 0).unwrap();
         assert!(h.bindings.started(action, q, 0)); h.bindings.terminal_state(2, 10, 5);
         assert!(h.bindings.complete(q, Ok(()))); assert!(h.owner.complete(q, None, Ok(receipt(q)), 0).is_some());
-        let mut other = Application::new(3, peer2).unwrap(); other.open(1, route2).unwrap();
+        let mut other = Application::new(3, peer2).unwrap(); other.open(1, Door::Pane(route2)).unwrap();
         core::mem::swap(&mut h.app, &mut other); h.peer = h.app.peer;
         h.bind(); let transfer = h.get(1, 2);
         let bytes = h.do_request(1, 3, Request::Read { transfer, offset: 0, count: 10 });
@@ -480,6 +506,58 @@ mod tests {
     #[test]
     fn controller_route_remains_pinned_after_all_fids_clunk() {
         let mut h = Harness::new(); h.bind(); h.app.clunk(1, &mut h.owner).unwrap();
-        assert_eq!(h.app.open(2, Route { incarnation: 2, ..h.route }), Err(Failure::Denied));
+        let Door::Pane(route) = h.route else { panic!() };
+        assert_eq!(h.app.open(2, Door::Pane(Route { incarnation: 2, ..route })), Err(Failure::Denied));
+        assert_eq!(h.app.open(2, Door::Own), Err(Failure::Denied), "a pane's connection is no program's own");
+    }
+    #[test]
+    fn a_program_with_a_tile_of_its_own_registers_without_a_route() {
+        let mut h = Harness::new();
+        let first = h.bind();
+        // The same process on a second connection, by `own`: its terminal's stays.
+        let peer = Peer { connection: 8, ..h.peer };
+        let mut own = Application::new(3, peer).unwrap();
+        own.open(1, Door::Own).unwrap(); own.open(2, Door::Own).unwrap();
+        assert_eq!(own.open(3, h.route), Err(Failure::Denied));
+        assert_eq!(own.door(), Some(Door::Own));
+        let held = |stripes, connection| {
+            let peer = Peer { stripes, connection, ..peer };
+            let mut app = Application::new(3, peer).unwrap();
+            assert_eq!(app.holder(), None);
+            app.open(1, Door::Own).unwrap();
+            app.holder()
+        };
+        assert_eq!(own.holder(), held(peer.stripes, 9), "a process has one, on any connection");
+        assert_ne!(own.holder(), held(peer.stripes + 1, 8), "another process has its own");
+        let Door::Pane(route) = h.route else { panic!() };
+        assert_eq!(h.app.holder(), Some(route.incarnation));
+        assert_ne!(h.app.holder(), own.holder());
+        // Without a place in the service it is told so, and nothing is asked of the compositor.
+        own.may_register(false);
+        let bind = Request::Bind { session: 3, context: 4, epoch: 5 }.encode(1).unwrap();
+        let sent = own.write(1, peer, 0, &bind, MAX_RECORD, &mut h.owner, &h.bindings, &h.desired, 0);
+        assert_eq!((sent, own.unregistered()), (Ok(WriteResult::Answered), true));
+        assert_eq!(own.response(1, peer, &mut h.owner, 0).err(), Some(Failure::Busy));
+        assert_eq!(h.owner.busy(), false, "the compositor was asked all the same");
+        let mut own = Application::new(3, peer).unwrap();
+        own.open(1, Door::Own).unwrap(); own.open(2, Door::Own).unwrap();
+        core::mem::swap(&mut h.app, &mut own); h.peer = peer;
+        let sent = h.send(1, 1, Request::Bind { session: 3, context: 4, epoch: 5 });
+        assert_ne!(sent, WriteResult::Answered, "refused");
+        let WriteResult::Pending(q) = sent else { panic!() };
+        assert_eq!((q.op, q.leaf, q.subject), (Op::BindOwner, 0, peer.stripes));
+        h.finish(q);
+        let scope = h.app.scope().unwrap();
+        assert_ne!(scope.controller, first.controller);
+        assert_eq!(h.copy(2, b"from a tile"), 1);
+        assert!(h.app.valid(&h.owner));
+        // Clunked before its receipt, a registration is taken back like a terminal's.
+        h.do_request(1, 9, Request::Unbind { scope });
+        let WriteResult::Pending(q) = h.send(1, 10, Request::Bind { session: 3, context: 4, epoch: 6 }) else { panic!() };
+        h.app.clunk(1, &mut h.owner).unwrap();
+        assert!(h.owner.complete(q, Some(h.peer), Ok(receipt(q)), 0).is_none_or(|done| !h.app.complete(done)));
+        let again = h.send(2, 1, Request::Bind { session: 3, context: 4, epoch: 7 });
+        assert_eq!(matches!(again, WriteResult::Pending(_)), true, "cancelled registration leaked an owner");
+        assert!(own.valid(&h.owner));
     }
 }

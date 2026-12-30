@@ -101,6 +101,7 @@ const ACTION_ROWS: &[(&str, &str)] = &[
     ("cycle-back", "Open the previous tile"),
     ("close", "Close the focused tile"),
     ("history", "Forget the focused tile's history"),
+    ("inspect", "Read the focused tile's text"),
     ("picker", "Choose a display theme"),
     ("help", "Show this reference"),
     ("scale-up", "Enlarge the display"),

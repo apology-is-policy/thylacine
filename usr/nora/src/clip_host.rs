@@ -128,8 +128,8 @@ impl Clip {
                     t_putstr(&alloc::format!("nora: clipboard copy failed: {}\n", why(reason)));
                     ed.set_status(alloc::format!("clipboard: copy failed: {}", why(reason)))
                 }
-                Event::Pasted(bytes) => match (
-                    core::str::from_utf8(&bytes),
+                Event::Pasted { text, .. } => match (
+                    core::str::from_utf8(&text),
                     self.paste_askers.answered(),
                 ) {
                     (Ok(text), Some(into)) => {

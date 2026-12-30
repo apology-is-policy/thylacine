@@ -1,4 +1,4 @@
-From 9fa01036077d7c346a870a85ef921ff38080dcac Mon Sep 17 00:00:00 2001
+From 64330bb7e9f35c6c99992ea478de15c37faeda96 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
 Date: Mon, 28 Dec 2026 08:06:53 +0100
 Subject: [PATCH] thylacine: B-6 two processes that can name nothing
@@ -224,7 +224,7 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  .../platform/network/curl/CurlContext.cpp     |   5 +
  .../network/curl/PublicSuffixStoreCurl.cpp    |  30 ++
  Source/WebCore/storage/StorageMap.h           |   2 +
- .../workers/service/server/SWServer.cpp       | 142 +++++-
+ .../workers/service/server/SWServer.cpp       | 142 ++++-
  .../WebCore/workers/service/server/SWServer.h |   7 +
  .../service/server/SWServerJobQueue.cpp       |  50 ++
  .../workers/service/server/SWServerJobQueue.h |   3 +
@@ -251,29 +251,30 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  .../NetworkProcess/cache/NetworkCache.h       |  19 +
  .../cache/NetworkCacheStorage.cpp             | 127 +++++
  .../cache/NetworkCacheStorage.h               |   6 +
- .../curl/NetworkDataTaskCurl.cpp              |   3 +
+ .../curl/NetworkDataTaskCurl.cpp              |  20 +
  .../curl/NetworkProcessMainCurl.cpp           |   8 +
  .../storage/BackgroundFetchStoreManager.cpp   |   7 +
- .../storage/CacheStorageCache.cpp             | 454 ++++++++++++++++++
- .../storage/CacheStorageCache.h               |  41 ++
- .../storage/CacheStorageDiskStore.cpp         | 169 +++++++
- .../storage/CacheStorageDiskStore.h           |  21 +
- .../storage/CacheStorageManager.cpp           | 347 ++++++++++++-
- .../storage/CacheStorageManager.h             |  68 +++
- .../storage/CacheStorageMemoryStore.cpp       |  56 ++-
+ .../storage/CacheStorageCache.cpp             | 487 ++++++++++++++++++
+ .../storage/CacheStorageCache.h               |  42 ++
+ .../storage/CacheStorageDiskStore.cpp         | 211 ++++++++
+ .../storage/CacheStorageDiskStore.h           |  22 +
+ .../storage/CacheStorageManager.cpp           | 446 +++++++++++++++-
+ .../storage/CacheStorageManager.h             |  69 +++
+ .../storage/CacheStorageMemoryStore.cpp       |  56 +-
  .../storage/CacheStorageMemoryStore.h         |  12 +
  .../storage/CacheStorageRecord.cpp            |  14 +
  .../storage/CacheStorageRecord.h              |   3 +
  .../storage/CacheStorageRegistry.cpp          |  93 ++++
  .../storage/CacheStorageRegistry.h            |  43 ++
- .../storage/CacheStorageStore.h               |  23 +
+ .../storage/CacheStorageStore.h               |  27 +
  .../storage/IDBStorageManager.cpp             |  20 +-
  .../storage/IDBStorageManager.h               |   5 +-
  .../storage/LocalStorageManager.cpp           |   7 +
  .../storage/LocalStorageManager.h             |   1 +
  .../storage/MemoryStorageArea.h               |   1 +
- .../storage/NetworkStorageManager.cpp         | 166 ++++++-
+ .../storage/NetworkStorageManager.cpp         | 166 +++++-
  .../storage/NetworkStorageManager.h           |   7 +
+ .../storage/NetworkStorageManager.messages.in |   4 +-
  .../storage/OriginQuotaManager.cpp            |  87 ++++
  .../storage/OriginQuotaManager.h              |  25 +
  .../storage/OriginStorageManager.cpp          |  36 +-
@@ -291,44 +292,46 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  .../Shared/WebBackForwardListFrameItem.cpp    |  23 +
  .../Shared/WebBackForwardListFrameItem.h      |   4 +
  .../WebKit/Shared/WebBackForwardListItem.cpp  | 160 ++++++
- Source/WebKit/Shared/WebBackForwardListItem.h |  54 +++
+ Source/WebKit/Shared/WebBackForwardListItem.h |  54 ++
  .../Shared/WebProcessCreationParameters.h     |   4 +
  ...ProcessCreationParameters.serialization.in |   4 +
- Source/WebKit/Shared/thylacine/KernelCall.h   |  83 ++++
+ Source/WebKit/Shared/thylacine/KernelCall.h   |  83 +++
  .../WebKit/Shared/thylacine/LinuxStandIns.cpp | 149 ++++++
  Source/WebKit/Shared/thylacine/OwnOrigin.h    |  63 +++
  .../WebKit/Shared/thylacine/ProcessStart.cpp  |  96 ++++
  Source/WebKit/Shared/thylacine/ProcessStart.h | 101 ++++
+ Source/WebKit/Shared/thylacine/RequestSite.h  |  43 ++
  Source/WebKit/Shared/thylacine/SizeInMemory.h | 125 +++++
  .../WebKit/Shared/thylacine/WorkerOwnership.h |  63 +++
  Source/WebKit/UIProcess/API/APINavigation.cpp |   7 +
  Source/WebKit/UIProcess/API/APINavigation.h   |  15 +
  .../Launcher/thylacine/EngineProgram.h        |  18 +-
- .../thylacine/ProcessLauncherThylacine.cpp    | 270 ++++++++++-
- .../UIProcess/Network/NetworkProcessProxy.cpp |  27 ++
- .../WebKit/UIProcess/ProvisionalPageProxy.cpp |  27 ++
+ .../thylacine/ProcessLauncherThylacine.cpp    | 270 +++++++++-
+ .../UIProcess/Network/NetworkProcessProxy.cpp |  27 +
+ .../WebKit/UIProcess/ProvisionalPageProxy.cpp |  27 +
  Source/WebKit/UIProcess/VisitedLinkStore.cpp  |   8 +-
  Source/WebKit/UIProcess/VisitedLinkStore.h    |   2 +-
- .../WebKit/UIProcess/WebBackForwardList.cpp   | 252 +++++++++-
+ .../WebKit/UIProcess/WebBackForwardList.cpp   | 252 ++++++++-
  Source/WebKit/UIProcess/WebBackForwardList.h  |  25 +-
  .../WebKit/UIProcess/WebLockRegistryProxy.cpp |  18 +
- Source/WebKit/UIProcess/WebPageProxy.cpp      | 410 +++++++++++++++-
+ Source/WebKit/UIProcess/WebPageProxy.cpp      | 417 ++++++++++++++-
  Source/WebKit/UIProcess/WebPageProxy.h        |   9 +
  Source/WebKit/UIProcess/WebPreferences.cpp    |   2 +
- Source/WebKit/UIProcess/WebProcessPool.cpp    | 113 ++++-
+ Source/WebKit/UIProcess/WebProcessPool.cpp    | 113 +++-
  Source/WebKit/UIProcess/WebProcessPool.h      |  14 +
  Source/WebKit/UIProcess/WebProcessProxy.cpp   |  44 ++
  Source/WebKit/UIProcess/WebProcessProxy.h     |  30 ++
  .../WebKit/UIProcess/WebURLSchemeHandler.cpp  |   3 +
  Source/WebKit/UIProcess/WebURLSchemeHandler.h |   4 +
  Source/WebKit/UIProcess/WebURLSchemeTask.h    |   3 +
- .../thylacine/WebsiteDataStoreThylacine.cpp   | 309 +++++++++++-
+ .../WebsiteData/WebsiteDataStore.cpp          |   7 +
+ .../thylacine/WebsiteDataStoreThylacine.cpp   | 309 ++++++++++-
  .../playstation/WebPageProxyPlayStation.cpp   |  11 +
- .../UIProcess/thylacine/LocalFileReader.cpp   | 225 +++++++++
+ .../UIProcess/thylacine/LocalFileReader.cpp   | 225 ++++++++
  .../UIProcess/thylacine/LocalFileReader.h     |  69 +++
- .../WebKit/UIProcess/thylacine/LocalPlace.cpp | 112 +++++
+ .../WebKit/UIProcess/thylacine/LocalPlace.cpp | 112 ++++
  .../WebKit/UIProcess/thylacine/LocalPlace.h   |  66 +++
- .../thylacine/NavigationIdentifierPolicy.h    |  47 ++
+ .../thylacine/NavigationIdentifierPolicy.h    |  86 ++++
  .../thylacine/WebProcessPoolThylacine.cpp     |  35 +-
  .../Cache/WebCacheStorageConnection.cpp       | 156 ++++++
  .../Cache/WebCacheStorageConnection.h         |  23 +
@@ -339,12 +342,13 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  .../thylacine/WebProcessMainThylacine.cpp     |  46 +-
  .../thylacine/WebProcessThylacine.cpp         | 116 +++++
  Tools/PagePaint/pagepaint.cpp                 |  58 ++-
- 140 files changed, 6518 insertions(+), 177 deletions(-)
+ 143 files changed, 6815 insertions(+), 178 deletions(-)
  create mode 100644 Source/WebKit/Shared/thylacine/KernelCall.h
  create mode 100644 Source/WebKit/Shared/thylacine/LinuxStandIns.cpp
  create mode 100644 Source/WebKit/Shared/thylacine/OwnOrigin.h
  create mode 100644 Source/WebKit/Shared/thylacine/ProcessStart.cpp
  create mode 100644 Source/WebKit/Shared/thylacine/ProcessStart.h
+ create mode 100644 Source/WebKit/Shared/thylacine/RequestSite.h
  create mode 100644 Source/WebKit/Shared/thylacine/SizeInMemory.h
  create mode 100644 Source/WebKit/Shared/thylacine/WorkerOwnership.h
  create mode 100644 Source/WebKit/UIProcess/thylacine/LocalFileReader.cpp
@@ -3551,10 +3555,45 @@ index 7b403c701b..f071f7a298 100644
      void synchronize();
      void deleteOldVersions();
 diff --git a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
-index 11a21b9e8e..211ed792a9 100644
+index 11a21b9e8e..2ec0487161 100644
 --- a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
 +++ b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
-@@ -462,6 +462,9 @@ void NetworkDataTaskCurl::willPerformHTTPRedirection()
+@@ -25,6 +25,10 @@
+ 
+ #include "config.h"
+ #include "NetworkDataTaskCurl.h"
++#if PLATFORM(THYLACINE)
++#include "RequestSite.h"
++#include <WebCore/RegistrableDomain.h>
++#endif
+ 
+ #include "APIError.h"
+ #include "AuthenticationChallengeDisposition.h"
+@@ -128,6 +132,11 @@ bool NetworkDataTaskCurl::upgradeToHTTPS()
+         return false;
+ 
+     auto url = m_curlRequest->resourceRequest().url();
++#if PLATFORM(THYLACINE)
++    // A redirect has already installed the continuing request for this hop.
++    if (!mayCheckHTTPSUpgrade<WebCore::RegistrableDomain>(url, m_curlRequest->resourceRequest().firstPartyForCookies()))
++        return false;
++#endif
+     auto upgradedURL = static_cast<NetworkSessionCurl&>(*m_session).hstsPolicies().upgradedURL(url);
+     if (upgradedURL.isNull())
+         return false;
+@@ -408,7 +417,11 @@ void NetworkDataTaskCurl::willPerformHTTPRedirection()
+         redirectedURL.setFragmentIdentifier(request.url().fragmentIdentifier());
+     request.setURL(WTF::move(redirectedURL));
+     // Each hop starts from the first request, whose site was judged by its own address.
++#if PLATFORM(THYLACINE)
++    request.setIsSameSite(m_firstRequest.isSameSite() && sameRequestSite<WebCore::RegistrableDomain>(m_firstRequest.url(), request.url()));
++#else
+     request.setIsSameSite(m_firstRequest.isSameSite() && WebCore::areRegistrableDomainsEqual(m_firstRequest.url(), request.url()));
++#endif
+ 
+     m_hasCrossOriginRedirect = m_hasCrossOriginRedirect || !SecurityOrigin::create(m_response.url())->canRequest(request.url(), WebCore::EmptyOriginAccessPatterns::singleton());
+ 
+@@ -462,6 +475,9 @@ void NetworkDataTaskCurl::willPerformHTTPRedirection()
          if (m_curlRequest)
              m_curlRequest->cancel();
  
@@ -3564,6 +3603,18 @@ index 11a21b9e8e..211ed792a9 100644
          auto requestCopy = newRequest;
          restrictRequestReferrerToOriginIfNeeded(requestCopy);
          m_curlRequest = createCurlRequest(WTF::move(requestCopy));
+@@ -653,7 +669,11 @@ bool NetworkDataTaskCurl::shouldBlockCookies(const WebCore::ResourceRequest& req
+ 
+ bool NetworkDataTaskCurl::isThirdPartyRequest(const WebCore::ResourceRequest& request)
+ {
++#if PLATFORM(THYLACINE)
++    return !sameRequestSite<WebCore::RegistrableDomain>(request.url(), request.firstPartyForCookies());
++#else
+     return !WebCore::areRegistrableDomainsEqual(request.url(), request.firstPartyForCookies());
++#endif
+ }
+ 
+ void NetworkDataTaskCurl::updateNetworkLoadMetrics(WebCore::NetworkLoadMetrics& networkLoadMetrics)
 diff --git a/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp
 index d01bd56a66..bea6bda6e5 100644
 --- a/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp
@@ -3617,7 +3668,7 @@ index bfb2e3d8e8..b15df2dbed 100644
  {
      m_ioQueue->dispatch([directoryPath = m_path.isolatedCopy()]() mutable {
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
-index 59c894b316..2b9191cbfe 100644
+index 59c894b316..45d806bc7c 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
 @@ -26,8 +26,13 @@
@@ -3667,7 +3718,7 @@ index 59c894b316..2b9191cbfe 100644
 +{
 +#if PLATFORM(THYLACINE)
 +    RefPtr manager = m_manager.get();
-+    uint64_t result = m_store->memorySize();
++    uint64_t result = m_store->memorySize() + m_previousIndexBytes;
 +    for (auto& group : m_records.values()) {
 +        for (auto& info : group)
 +            result += indexSizeInMemory(info, manager && manager->isMemoryStore());
@@ -3812,16 +3863,16 @@ index 59c894b316..2b9191cbfe 100644
 +#else
      });
 +#endif
- }
- 
++}
++
 +#if PLATFORM(THYLACINE)
 +// Mutations of one cache use the preceding write's result. Reads stay independent.
 +void CacheStorageCache::closeIfUnused()
 +{
 +    if (RefPtr manager = m_manager.get())
 +        manager->closeIfUnused(identifier());
-+}
-+
+ }
+ 
 +void CacheStorageCache::enqueueChange(uint64_t connection, Change&& change)
 +{
 +    assertIsOnCorrectQueue();
@@ -3933,7 +3984,7 @@ index 59c894b316..2b9191cbfe 100644
  
      m_store->deleteRecords(targetRecordInfos, [targetIdentifiers = WTF::move(targetRecordIdentifiers), callback = WTF::move(callback)](bool succeeded) mutable {
          if (!succeeded)
-@@ -298,23 +514,75 @@ CacheStorageRecordInformation* CacheStorageCache::findExistingRecord(const WebCo
+@@ -298,23 +514,77 @@ CacheStorageRecordInformation* CacheStorageCache::findExistingRecord(const WebCo
      return &iterator->value[index];
  }
  
@@ -3964,6 +4015,7 @@ index 59c894b316..2b9191cbfe 100644
 +    auto records = WTF::map(WTF::move(incoming), [&](WebCore::DOMCacheEngine::CrossThreadRecord&& input) {
 +        input.response.networkLoadMetrics.reset();
 +        auto record = toCacheStorageRecord(WTF::move(input), manager->salt(), m_uniqueName);
++        record.info.setIdentifier(0);
 +        priceRecord(record);
 +        return record;
 +    });
@@ -3983,6 +4035,7 @@ index 59c894b316..2b9191cbfe 100644
 +
 +void CacheStorageCache::readRecordsForPut(Vector<CacheStorageRecord>&& records, WebCore::DOMCacheEngine::RecordIdentifiersCallback&& callback)
 +{
++    HashSet<uint64_t> matched;
 +#else
      CheckedUint64 spaceRequested = 0;
      CheckedUint64 spaceAvailable = 0;
@@ -4009,7 +4062,7 @@ index 59c894b316..2b9191cbfe 100644
              if (spaceRequested.hasOverflowed() || spaceAvailable.hasOverflowed())
                  isSpaceRequestedValid = false;
              else {
-@@ -352,6 +620,7 @@ void CacheStorageCache::putRecordsAfterQuotaCheck(Vector<CacheStorageRecord>&& r
+@@ -352,9 +622,15 @@ void CacheStorageCache::putRecordsAfterQuotaCheck(Vector<CacheStorageRecord>&& r
      ASSERT(m_isInitialized);
      assertIsOnCorrectQueue();
  
@@ -4017,7 +4070,15 @@ index 59c894b316..2b9191cbfe 100644
      Vector<CacheStorageRecordInformation> targetRecordInfos;
      for (auto& record : records) {
          if (auto* existingRecord = findExistingRecord(record.request)) {
-@@ -365,16 +634,110 @@ void CacheStorageCache::putRecordsAfterQuotaCheck(Vector<CacheStorageRecord>&& r
++#if PLATFORM(THYLACINE)
++            // Each replacement owns one position. Later matches keep their fresh keys.
++            if (!matched.add(existingRecord->identifier()).isNewEntry)
++                continue;
++#endif
+             record.info.setIdentifier(existingRecord->identifier());
+             targetRecordInfos.append(*existingRecord);
+         }
+@@ -365,16 +641,114 @@ void CacheStorageCache::putRecordsAfterQuotaCheck(Vector<CacheStorageRecord>&& r
          if (!protectedThis)
              return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal));
  
@@ -4033,8 +4094,8 @@ index 59c894b316..2b9191cbfe 100644
 +#else
      m_store->readRecords(targetRecordInfos, WTF::move(readRecordsCallback));
 +#endif
- }
- 
++}
++
 +#if PLATFORM(THYLACINE)
 +void CacheStorageCache::requestSpaceForRecords(Vector<CacheStorageRecord>&& records, Vector<std::optional<CacheStorageRecord>>&& existingRecords, WebCore::DOMCacheEngine::RecordIdentifiersCallback&& callback)
 +{
@@ -4096,8 +4157,8 @@ index 59c894b316..2b9191cbfe 100644
 +            return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::QuotaExceeded));
 +        cache->putRecordsInStore(WTF::move(records), WTF::move(old), WTF::move(callback));
 +    });
-+}
-+
+ }
+ 
 +#endif
  void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records, Vector<std::optional<CacheStorageRecord>>&& existingRecords, WebCore::DOMCacheEngine::RecordIdentifiersCallback&& callback)
  {
@@ -4123,12 +4184,16 @@ index 59c894b316..2b9191cbfe 100644
 +        if (indexBytes.hasOverflowed() || !owner->mayKeepInMemory(indexBytes))
 +            return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::QuotaExceeded));
 +    }
++    Vector<std::optional<CacheStorageRecordInformation>> previous;
++    if (!owner->isMemoryStore())
++        previous.resize(records.size());
++    uint64_t deferred = 0;
 +
 +#endif
      Vector<uint64_t> targetIdentifiers;
      uint64_t sizeIncreased = 0, sizeDecreased = 0;
      for (auto& record : records) {
-@@ -402,6 +765,7 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
+@@ -402,6 +776,7 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
                  continue;
              }
  
@@ -4136,7 +4201,7 @@ index 59c894b316..2b9191cbfe 100644
              record.info.setKey(existingRecordInfo->key());
              record.info.setInsertionTime(existingRecordInfo->insertionTime());
              record.info.setURL(existingRecordInfo->url());
-@@ -410,9 +774,16 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
+@@ -410,9 +785,26 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
              record.options = WTF::move(existingRecord->options);
              record.referrer = WTF::move(existingRecord->referrer);
              record.info.updateVaryHeaders(record.request, record.responseData);
@@ -4144,44 +4209,66 @@ index 59c894b316..2b9191cbfe 100644
              sizeIncreased += record.info.size();
              sizeDecreased += existingRecordInfo->size();
 +#if PLATFORM(THYLACINE)
-+            if (indexSizeInMemory(record.info, owner->isMemoryStore()) < indexSizeInMemory(*existingRecordInfo, owner->isMemoryStore()))
-+                owner->memoryDecreased();
-+            *existingRecordInfo = record.info;
++            if (owner->isMemoryStore()) {
++                if (indexSizeInMemory(record.info, true) < indexSizeInMemory(*existingRecordInfo, true))
++                    owner->memoryDecreased();
++                *existingRecordInfo = record.info;
++            } else {
++                // Both indexes fit the grant. Keep the larger disk charge
++                // until this position can no longer revert to the old one.
++                auto shrink = existingRecordInfo->size() - std::min(existingRecordInfo->size(), record.info.size());
++                deferred += shrink;
++                sizeDecreased -= shrink;
++                m_previousIndexBytes += indexSizeInMemory(*existingRecordInfo, false);
++                previous[targetIdentifiers.size()] = std::exchange(*existingRecordInfo, record.info);
++            }
 +#else
              existingRecordInfo->setSize(record.info.size());
 +#endif
          }
  
          targetIdentifiers.append(record.info.identifier());
-@@ -429,18 +800,68 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
+@@ -429,18 +821,80 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
              manager->sizeDecreased(sizeDecreased - sizeIncreased);
      }
  
 +#if PLATFORM(THYLACINE)
-+    m_store->writeRecords(WTF::move(records), [weakThis = WeakPtr { *this }, generation = owner->resetGeneration(), targetIdentifiers = WTF::move(targetIdentifiers), callback = WTF::move(callback)](Vector<size_t>&& failed) mutable {
-+        if (failed.isEmpty())
-+            return callback(WTF::move(targetIdentifiers));
-+
-+        // A failed entry leaves no credit for a later save. Successful
-+        // siblings keep their identifiers and their charges.
++    m_store->writeRecords(WTF::move(records), [weakThis = WeakPtr { *this }, generation = owner->resetGeneration(), targetIdentifiers = WTF::move(targetIdentifiers), previous = WTF::move(previous), deferred, callback = WTF::move(callback)](Vector<CacheStorageStore::FailedWrite>&& failed) mutable {
 +        RefPtr cache = weakThis.get();
 +        RefPtr manager = cache ? cache->manager() : nullptr;
++        bool heldIndex = cache && std::exchange(cache->m_previousIndexBytes, 0);
 +        if (manager && manager->resetGeneration() == generation && cache->m_activeChange == cache->m_generation) {
-+            HashSet<uint64_t> discard;
-+            for (auto i : failed)
-+                discard.add(targetIdentifiers[i]);
-+            uint64_t released = 0;
-+            for (auto& group : cache->m_records.values()) {
-+                group.removeAllMatching([&](const auto& entry) {
-+                    if (!discard.contains(entry.identifier()))
++            uint64_t released = deferred;
++            if (!failed.isEmpty()) {
++                HashMap<uint64_t, size_t> positions;
++                for (auto [i, recordMayRemain] : failed) {
++                    positions.add(targetIdentifiers[i], i);
++                    if (!recordMayRemain)
++                        previous[i] = std::nullopt;
++                }
++                for (auto& group : cache->m_records.values()) {
++                    group.removeAllMatching([&](auto& entry) {
++                        auto it = positions.find(entry.identifier());
++                        if (it == positions.end())
++                            return false;
++                        released += entry.size();
++                        auto& old = previous[it->value];
++                        if (!old)
++                            return true;
++                        released -= old->size();
++                        entry = WTF::move(*old);
 +                        return false;
-+                    released += entry.size();
-+                    return true;
-+                });
++                    });
++                }
++                cache->m_records.removeIf([](auto& entry) { return entry.value.isEmpty(); });
 +            }
-+            cache->m_records.removeIf([](auto& entry) { return entry.value.isEmpty(); });
++            if (heldIndex)
++                manager->memoryDecreased();
 +            manager->sizeDecreased(released);
 +        }
++        previous.clear();
++        if (failed.isEmpty())
++            return callback(WTF::move(targetIdentifiers));
 +        callback(makeUnexpected(WebCore::DOMCacheEngine::Error::WriteDisk));
 +    });
 +#else
@@ -4222,7 +4309,7 @@ index 59c894b316..2b9191cbfe 100644
      uint64_t sizeDecreased = 0;
      Vector<CacheStorageRecordInformation> targetRecordInfos;
      for (auto& urlRecords : m_records.values()) {
-@@ -449,17 +870,50 @@ void CacheStorageCache::removeAllRecords()
+@@ -449,17 +903,50 @@ void CacheStorageCache::removeAllRecords()
              sizeDecreased += record.size();
          }
      }
@@ -4274,7 +4361,7 @@ index 59c894b316..2b9191cbfe 100644
      m_records.clear();
      m_isInitialized = false;
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.h b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.h
-index 92da018f6d..6aeb69d4a0 100644
+index 92da018f6d..7033581aae 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.h
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.h
 @@ -30,6 +30,9 @@
@@ -4324,7 +4411,7 @@ index 92da018f6d..6aeb69d4a0 100644
      void putRecordsInStore(Vector<CacheStorageRecord>&&, Vector<std::optional<CacheStorageRecord>>&&, WebCore::DOMCacheEngine::RecordIdentifiersCallback&&);
      void assertIsOnCorrectQueue() const
      {
-@@ -93,6 +112,28 @@ private:
+@@ -93,6 +112,29 @@ private:
      const Ref<WorkQueue> m_queue;
  #endif
      const Ref<CacheStorageStore> m_store;
@@ -4349,15 +4436,16 @@ index 92da018f6d..6aeb69d4a0 100644
 +    unsigned m_sendingOpenReplies { 0 };
 +    uint64_t m_generation { 0 };
 +    std::optional<uint64_t> m_activeChange;
++    uint64_t m_previousIndexBytes { 0 };
 +#endif
  };
  
  } // namespace WebKit
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageDiskStore.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageDiskStore.cpp
-index 37aab3f63e..bc4b55f85c 100644
+index 37aab3f63e..6c030c6192 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageDiskStore.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageDiskStore.cpp
-@@ -27,10 +27,21 @@
+@@ -27,10 +27,22 @@
  #include "CacheStorageDiskStore.h"
  
  #include "CacheStorageRecord.h"
@@ -4374,12 +4462,13 @@ index 37aab3f63e..bc4b55f85c 100644
 +#include <sys/stat.h>
 +#include <wtf/FileHandle.h>
 +#include <wtf/HashSet.h>
++#include <wtf/UUID.h>
 +#include <wtf/text/CString.h>
 +#endif
  #include <wtf/PageBlock.h>
  #include <wtf/RefCounted.h>
  #include <wtf/Scope.h>
-@@ -148,6 +159,22 @@ struct StoredRecordInformation {
+@@ -148,6 +160,22 @@ struct StoredRecordInformation {
      RecordHeader header;
  };
  
@@ -4402,7 +4491,7 @@ index 37aab3f63e..bc4b55f85c 100644
  Ref<CacheStorageDiskStore> CacheStorageDiskStore::create(const String& cacheName, const String& path, Ref<WorkQueue>&& queue)
  {
      return adoptRef(*new CacheStorageDiskStore(cacheName, path, WTF::move(queue)));
-@@ -158,7 +185,11 @@ CacheStorageDiskStore::CacheStorageDiskStore(const String& cacheName, const Stri
+@@ -158,7 +186,11 @@ CacheStorageDiskStore::CacheStorageDiskStore(const String& cacheName, const Stri
      , m_path(path)
      , m_salt(valueOrDefault(FileSystem::readOrMakeSalt(saltFilePath())))
      , m_callbackQueue(WTF::move(queue))
@@ -4414,7 +4503,7 @@ index 37aab3f63e..bc4b55f85c 100644
  {
      ASSERT(!m_cacheName.isEmpty());
      ASSERT(!m_path.isEmpty());
-@@ -338,6 +369,10 @@ static std::optional<StoredRecordInformation> readRecordInfoFromFileData(const F
+@@ -338,6 +370,10 @@ static std::optional<StoredRecordInformation> readRecordInfoFromFileData(const F
      if (metaData->cacheStorageVersion != currentVersion || metaData->timeStamp > WallTime::now())
          return std::nullopt;
  
@@ -4425,11 +4514,46 @@ index 37aab3f63e..bc4b55f85c 100644
      auto headerData = fileData.subspan(metaData->headerOffset, metaData->headerSize);
      if (metaData->headerHash != computeSHA1(headerData, salt))
          return std::nullopt;
-@@ -390,6 +425,76 @@ std::optional<CacheStorageRecord> CacheStorageDiskStore::readRecordFromFileData(
+@@ -390,6 +426,114 @@ std::optional<CacheStorageRecord> CacheStorageDiskStore::readRecordFromFileData(
      return CacheStorageRecord { storedInfo->info, storedInfo->header.requestHeadersGuard, storedInfo->header.request, storedInfo->header.options, storedInfo->header.referrer, storedInfo->header.responseHeadersGuard, WTF::move(storedInfo->header.responseData), storedInfo->header.responseBodySize, WTF::move(*responseBody) };
  }
  
 +#if PLATFORM(THYLACINE)
++static bool isCacheDirectory(const String& path)
++{
++    auto name = FileSystem::fileSystemRepresentation(path);
++    struct stat status;
++    return !name.isNull() && !::lstat(name.data(), &status) && S_ISDIR(status.st_mode);
++}
++
++void CacheStorageDiskStore::removeUnlisted(const String& path, const Vector<std::pair<String, String>>& caches, WorkQueue& queue)
++{
++    auto version = FileSystem::pathByAppendingComponent(path, makeString(versionDirectoryPrefix, currentVersion));
++    auto records = FileSystem::pathByAppendingComponent(version, recordsDirectoryName);
++    if (!isCacheDirectory(version) || !isCacheDirectory(records))
++        return;
++
++    HashSet<String> seen;
++    for (auto& cache : caches)
++        seen.add(cache.second.convertToASCIILowercase());
++    for (auto& partition : FileSystem::listDirectory(records)) {
++        auto parent = FileSystem::pathByAppendingComponent(records, partition);
++        if (!isCacheDirectory(parent))
++            continue;
++        for (auto& name : FileSystem::listDirectory(parent)) {
++            if (!WTF::isVersion4UUID(name) || name != name.convertToASCIILowercase() || seen.contains(name))
++                continue;
++            if (!isCacheDirectory(FileSystem::pathByAppendingComponent(parent, name)))
++                continue;
++            // Each scan covers every partition on the original name's
++            // serial queue. Only listed caches enter the manager's size.
++            seen.add(name);
++            auto store = create(name, path, Ref { queue });
++            store->scan(Scan::Remove, 0, [](auto&&, uint64_t, bool) { });
++        }
++    }
++}
++
 +void CacheStorageDiskStore::scan(Scan mode, uint64_t available, ScanCallback&& callback)
 +{
 +    m_ioQueue->dispatch([this, protectedThis = Ref { *this }, directory = recordsDirectoryPath().isolatedCopy(), name = m_cacheName.isolatedCopy(), salt = m_salt, mode, available, callback = WTF::move(callback)]() mutable {
@@ -4437,7 +4561,10 @@ index 37aab3f63e..bc4b55f85c 100644
 +        uint64_t size = 0;
 +        bool fits = true;
 +        for (auto& partition : FileSystem::listDirectory(directory)) {
-+            auto path = FileSystem::pathByAppendingComponent(FileSystem::pathByAppendingComponent(directory, partition), name);
++            auto parent = FileSystem::pathByAppendingComponent(directory, partition);
++            auto path = FileSystem::pathByAppendingComponent(parent, name);
++            if (!isCacheDirectory(parent) || !isCacheDirectory(path))
++                continue;
 +            auto files = FileSystem::listDirectory(path);
 +            // No writer for this cache can run during the scan. Collect
 +            // the separate bodies first, independent of directory order.
@@ -4502,7 +4629,7 @@ index 37aab3f63e..bc4b55f85c 100644
  void CacheStorageDiskStore::readAllRecordInfosInternal(ReadAllRecordInfosCallback&& callback)
  {
      m_ioQueue->dispatch([this, protectedThis = Ref { *this }, recordsDirectory = recordsDirectoryPath().isolatedCopy(), cacheName = m_cacheName.isolatedCopy(), salt = m_salt, callback = WTF::move(callback)]() mutable {
-@@ -422,16 +527,43 @@ void CacheStorageDiskStore::readAllRecordInfos(ReadAllRecordInfosCallback&& call
+@@ -422,16 +566,43 @@ void CacheStorageDiskStore::readAllRecordInfos(ReadAllRecordInfosCallback&& call
      readAllRecordInfosInternal(WTF::move(callback));
  }
  
@@ -4546,7 +4673,7 @@ index 37aab3f63e..bc4b55f85c 100644
              if (!record) {
                  RELEASE_LOG(CacheStorage, "%p - CacheStorageDiskStore::readRecordsInternal fails to decode record from file", this);
                  records.append(std::nullopt);
-@@ -548,7 +680,11 @@ static Vector<uint8_t> encodeRecord(const NetworkCache::Key& key, const Vector<u
+@@ -548,7 +719,11 @@ static Vector<uint8_t> encodeRecord(const NetworkCache::Key& key, const Vector<u
      return result;
  }
  
@@ -4558,12 +4685,12 @@ index 37aab3f63e..bc4b55f85c 100644
  {
      Vector<String> recordFiles;
      Vector<Vector<uint8_t>> recordDatas;
-@@ -568,13 +704,39 @@ void CacheStorageDiskStore::writeRecords(Vector<CacheStorageRecord>&& records, W
+@@ -568,13 +743,42 @@ void CacheStorageDiskStore::writeRecords(Vector<CacheStorageRecord>&& records, W
      }
  
      m_ioQueue->dispatch([this, protectedThis = Ref { *this }, recordFiles = crossThreadCopy(WTF::move(recordFiles)), recordDatas = crossThreadCopy(WTF::move(recordDatas)), recordBlobDatas = crossThreadCopy(WTF::move(recordBlobDatas)), callback = WTF::move(callback)]() mutable {
 +#if PLATFORM(THYLACINE)
-+        Vector<size_t> failed;
++        Vector<FailedWrite> failed;
 +#else
          bool result = true;
          // FIXME: we should probably stop writing and revert changes when result becomes false.
@@ -4577,12 +4704,15 @@ index 37aab3f63e..bc4b55f85c 100644
 +            // Readers keep their original mapping. Always retire its name,
 +            // even when the new body fits inside the record.
 +            auto blobPath = recordBlobFilePath(recordFile);
-+            // On any failure retire both names before reporting this position.
-+            // A replacement follows the same rule as the first save.
 +            auto failedWrite = makeScopeExit([&] {
 +                FileSystem::deleteFile(blobPath);
-+                FileSystem::deleteFile(recordFile);
-+                failed.append(index);
++                bool gone = FileSystem::deleteFile(recordFile);
++                if (!gone) {
++                    auto name = FileSystem::fileSystemRepresentation(recordFile);
++                    struct stat status;
++                    gone = !name.isNull() && ::lstat(name.data(), &status) && errno == ENOENT;
++                }
++                failed.append({ index, !gone });
 +            });
 +            if (!FileSystem::deleteFile(blobPath) && FileSystem::fileExists(blobPath))
 +                continue;
@@ -4598,7 +4728,7 @@ index 37aab3f63e..bc4b55f85c 100644
              if (!recordBlobData.isEmpty())  {
                  if (!FileSystem::overwriteEntireFile(recordBlobFilePath(recordFile), recordBlobData)) {
                      result = false;
-@@ -583,11 +745,18 @@ void CacheStorageDiskStore::writeRecords(Vector<CacheStorageRecord>&& records, W
+@@ -583,11 +787,18 @@ void CacheStorageDiskStore::writeRecords(Vector<CacheStorageRecord>&& records, W
              }
              if (!FileSystem::overwriteEntireFile(recordFile, recordData))
                  result = false;
@@ -4618,20 +4748,21 @@ index 37aab3f63e..bc4b55f85c 100644
  }
  
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageDiskStore.h b/Source/WebKit/NetworkProcess/storage/CacheStorageDiskStore.h
-index 8dc4d86d17..6f989e7dea 100644
+index 8dc4d86d17..0a2a85dc5d 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageDiskStore.h
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageDiskStore.h
-@@ -44,6 +44,9 @@ namespace WebKit {
+@@ -44,6 +44,10 @@ namespace WebKit {
  class CacheStorageDiskStore final : public CacheStorageStore {
  public:
      static Ref<CacheStorageDiskStore> create(const String& cacheName, const String& path, Ref<WorkQueue>&&);
 +#if PLATFORM(THYLACINE)
 +    static Ref<WorkQueue> ioQueueFor(const String&);
++    static void removeUnlisted(const String&, const Vector<std::pair<String, String>>&, WorkQueue&);
 +#endif
      static size_t computeRealBodySizeForStorage(const WebCore::DOMCacheEngine::ResponseBody&);
  
  private:
-@@ -59,10 +62,21 @@ private:
+@@ -59,10 +63,21 @@ private:
      };
  
      // CacheStorageStore
@@ -4653,7 +4784,7 @@ index 8dc4d86d17..6f989e7dea 100644
  
      String versionDirectoryPath() const;
      String saltFilePath() const;
-@@ -72,8 +86,15 @@ private:
+@@ -72,8 +87,15 @@ private:
      String blobsDirectoryPath() const;
      String blobFilePath(const String&) const;
      std::optional<CacheStorageRecord> readRecordFromFileData(std::span<const uint8_t>, SafeFileData&&);
@@ -4670,19 +4801,141 @@ index 8dc4d86d17..6f989e7dea 100644
      String m_cacheName;
      String m_path;
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageManager.cpp
-index 7469ede310..d84013cb0b 100644
+index 7469ede310..7dec0469d4 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageManager.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageManager.cpp
-@@ -26,6 +26,8 @@
+@@ -26,8 +26,22 @@
  #include "config.h"
  #include "CacheStorageManager.h"
  
 +#include "SizeInMemory.h"
 +
  #include "CacheStorageCache.h"
++#if PLATFORM(THYLACINE)
++#include "CacheStorageDiskStore.h"
++#endif
  #include "CacheStorageRegistry.h"
++#if PLATFORM(THYLACINE)
++#include <cerrno>
++#include <cstdio>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <wtf/FileHandle.h>
++#include <wtf/UUID.h>
++#include <wtf/text/CString.h>
++#endif
  #include <WebCore/ClientOrigin.h>
-@@ -263,11 +265,22 @@ CacheStorageManager::~CacheStorageManager()
+ #include <WebCore/StorageUtilities.h>
+ #include <wtf/Borrow.h>
+@@ -57,12 +71,31 @@ static std::optional<Vector<std::pair<String, String>>> readCachesList(const Str
+         return result;
+ 
+     auto cachesListFilePath = FileSystem::pathByAppendingComponent(cachesListDirectoryPath, cachesListFileName);
++#if PLATFORM(THYLACINE)
++    // Only a missing list means an empty cache directory. Initialization
++    // uses this answer to decide which directories still belong to caches.
++    auto path = FileSystem::fileSystemRepresentation(cachesListFilePath);
++    if (path.isNull())
++        return std::nullopt;
++    struct stat status;
++    if (::lstat(path.data(), &status)) {
++        if (errno == ENOENT)
++            return result;
++        return std::nullopt;
++    }
++    if (!S_ISREG(status.st_mode) || status.st_size <= 0)
++        return std::nullopt;
++    auto cachesList = FileSystem::readEntireFile(cachesListFilePath);
++    if (!cachesList || cachesList->size() != static_cast<uint64_t>(status.st_size))
++        return std::nullopt;
++#else
+     if (!FileSystem::fileExists(cachesListFilePath))
+         return result;
+ 
+     auto cachesList = FileSystem::readEntireFile(cachesListFilePath);
+     if (!cachesList)
+         return std::nullopt;
++#endif
+ 
+     WTF::Persistence::Decoder decoder(*cachesList);
+     std::optional<uint64_t> count;
+@@ -70,7 +103,9 @@ static std::optional<Vector<std::pair<String, String>>> readCachesList(const Str
+     if (!count)
+         return std::nullopt;
+ 
++#if !PLATFORM(THYLACINE)
+     result.reserveInitialCapacity(*count);
++#endif
+     for (size_t index = 0; index < *count; ++index) {
+         std::optional<String> name;
+         decoder >> name;
+@@ -81,9 +116,17 @@ static std::optional<Vector<std::pair<String, String>>> readCachesList(const Str
+         decoder >> uniqueName;
+         if (!uniqueName)
+             return std::nullopt;
++#if PLATFORM(THYLACINE)
++        if (!WTF::isVersion4UUID(*uniqueName))
++            return std::nullopt;
++#endif
+ 
+         result.append({ WTF::move(*name), WTF::move(*uniqueName) });
+     }
++#if PLATFORM(THYLACINE)
++    if (decoder.currentOffset() != decoder.length())
++        return std::nullopt;
++#endif
+ 
+     return result;
+ }
+@@ -94,10 +137,18 @@ static bool writeCachesList(const String& cachesListDirectoryPath, const Vector<
+         return true;
+ 
+     auto cachesListFilePath = FileSystem::pathByAppendingComponent(cachesListDirectoryPath, cachesListFileName);
++#if PLATFORM(THYLACINE)
++    auto destination = FileSystem::fileSystemRepresentation(cachesListFilePath);
++    if (destination.isNull())
++        return false;
++    // A zero count still identifies this origin for site data clearing
++    // while a page holds a cache whose name it has removed.
++#else
+     if (caches.isEmpty()) {
+         FileSystem::deleteFile(cachesListFilePath);
+         return true;
+     }
++#endif
+ 
+     FileSystem::makeAllDirectories(FileSystem::parentPath(cachesListFilePath));
+     WTF::Persistence::Encoder encoder;
+@@ -112,8 +163,28 @@ static bool writeCachesList(const String& cachesListDirectoryPath, const Vector<
+         encoder << caches[index]->uniqueName();
+     }
+ 
++#if PLATFORM(THYLACINE)
++    // Only this storage queue publishes the list. Never fall back to a
++    // copy over the live file if the same-directory rename fails.
++    auto temporary = FileSystem::pathByAppendingComponent(cachesListDirectoryPath, "cacheslist.new"_s);
++    auto source = FileSystem::fileSystemRepresentation(temporary);
++    if (source.isNull() || (::unlink(source.data()) && errno != ENOENT))
++        return false;
++    auto file = FileSystem::openFile(temporary, FileSystem::FileOpenMode::Truncate, FileSystem::FileAccessPermission::User, { }, true);
++    if (!file)
++        return false;
++    auto cleanup = makeScopeExit([&] { FileSystem::deleteFile(temporary); });
++    if (file.write(encoder.span()) != encoder.span().size() || !file.flush())
++        return false;
++    file = { };
++    if (::rename(source.data(), destination.data()))
++        return false;
++    cleanup.release();
++    return true;
++#else
+     FileSystem::overwriteEntireFile(cachesListFilePath, encoder.span());
+     return true;
++#endif
+ }
+ 
+ static std::optional<uint64_t> readSizeFile(const String& sizeDirectoryPath)
+@@ -263,11 +334,22 @@ CacheStorageManager::~CacheStorageManager()
  
  void CacheStorageManager::reset()
  {
@@ -4705,7 +4958,7 @@ index 7469ede310..d84013cb0b 100644
      for (Ref cache : borrow(m_caches).get())
          m_registry->unregisterCache(cache->identifier());
      m_caches.clear();
-@@ -278,9 +291,17 @@ void CacheStorageManager::reset()
+@@ -278,9 +360,17 @@ void CacheStorageManager::reset()
  
      m_cacheRefConnections.clear();
      m_size = std::nullopt;
@@ -4723,7 +4976,20 @@ index 7469ede310..d84013cb0b 100644
  }
  
  bool CacheStorageManager::initializeCaches()
-@@ -302,8 +323,23 @@ bool CacheStorageManager::initializeCaches()
+@@ -292,6 +382,12 @@ bool CacheStorageManager::initializeCaches()
+     if (!cachesList)
+         return false;
+ 
++#if PLATFORM(THYLACINE)
++    // Only the first successful list read authorizes cleanup. Enqueue it
++    // before publishing caches or allowing a new name on this storage queue.
++    if (!isMemoryStore() && !std::exchange(m_checkedDirectories, true))
++        CacheStorageDiskStore::removeUnlisted(m_path, *cachesList, m_queue.get());
++#endif
+     m_isInitialized = true;
+     for (auto& [name, uniqueName] : *cachesList) {
+         Ref cache = CacheStorageCache::create(*this, name, uniqueName, m_path, m_queue.copyRef());
+@@ -302,8 +398,23 @@ bool CacheStorageManager::initializeCaches()
      return true;
  }
  
@@ -4731,9 +4997,8 @@ index 7469ede310..d84013cb0b 100644
 +void CacheStorageManager::openCache(IPC::Connection::UniqueID connection, const String& name, WebCore::DOMCacheEngine::CacheIdentifierCallback&& callback)
 +#else
  void CacheStorageManager::openCache(const String& name, WebCore::DOMCacheEngine::CacheIdentifierCallback&& callback)
--{
 +#endif
-+{
+ {
 +#if PLATFORM(THYLACINE)
 +    // Keep the charge with the reply, whether this open waits for a site
 +    // turn, joins an existing scan, or finishes on this stack.
@@ -4748,7 +5013,7 @@ index 7469ede310..d84013cb0b 100644
      if (!initializeCaches())
          return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::ReadDisk));
  
-@@ -311,8 +347,26 @@ void CacheStorageManager::openCache(const String& name, WebCore::DOMCacheEngine:
+@@ -311,8 +422,26 @@ void CacheStorageManager::openCache(const String& name, WebCore::DOMCacheEngine:
          return cache->name() == name;
      });
      if (index != notFound)
@@ -4776,7 +5041,7 @@ index 7469ede310..d84013cb0b 100644
      Ref cache = CacheStorageCache::create(*this, name, createVersion4UUIDString(), m_path, m_queue.copyRef());
      m_caches.append(cache);
      bool written = writeCachesList(m_path, m_caches);
-@@ -323,7 +377,11 @@ void CacheStorageManager::openCache(const String& name, WebCore::DOMCacheEngine:
+@@ -323,7 +452,11 @@ void CacheStorageManager::openCache(const String& name, WebCore::DOMCacheEngine:
  
      makeDirty();
      m_registry->registerCache(cache->identifier(), cache);
@@ -4788,7 +5053,7 @@ index 7469ede310..d84013cb0b 100644
  }
  
  void CacheStorageManager::removeCache(WebCore::DOMCacheIdentifier cacheIdentifier, WebCore::DOMCacheEngine::RemoveCacheIdentifierCallback&& callback)
-@@ -340,6 +398,10 @@ void CacheStorageManager::removeCache(WebCore::DOMCacheIdentifier cacheIdentifie
+@@ -340,6 +473,10 @@ void CacheStorageManager::removeCache(WebCore::DOMCacheIdentifier cacheIdentifie
      makeDirty();
      m_removedCaches.set(cacheIdentifier, WTF::move(m_caches[index]));
      m_caches.removeAt(index);
@@ -4799,7 +5064,7 @@ index 7469ede310..d84013cb0b 100644
      return callback(true);
  }
  
-@@ -351,13 +413,33 @@ void CacheStorageManager::allCaches(uint64_t updateCounter, WebCore::DOMCacheEng
+@@ -351,16 +488,38 @@ void CacheStorageManager::allCaches(uint64_t updateCounter, WebCore::DOMCacheEng
      auto cacheInfos = WTF::map(m_caches, [](const auto& cache) {
          return WebCore::DOMCacheEngine::CacheInfo { cache->identifier(), cache->name() };
      });
@@ -4820,10 +5085,8 @@ index 7469ede310..d84013cb0b 100644
 +{
 +    while (!m_pendingSize.second.isEmpty()) {
 +        auto id = *m_pendingSize.second.begin();
-+        if (RefPtr cache = m_registry->cache(id)) {
-+            m_sizing = id;
++        if (RefPtr cache = m_registry->cache(id))
 +            return initializeCacheSize(*cache);
-+        }
 +        m_pendingSize.second.remove(id);
 +    }
 +    finishInitializingSize();
@@ -4832,8 +5095,15 @@ index 7469ede310..d84013cb0b 100644
 +#endif
  void CacheStorageManager::initializeCacheSize(CacheStorageCache& cache)
  {
++#if PLATFORM(THYLACINE)
++    auto measured = [weakThis = WeakPtr { *this }, cacheIdentifier = cache.identifier()](uint64_t size) mutable {
++#else
      cache.getSize([weakThis = WeakPtr { *this }, cacheIdentifier = cache.identifier()](auto size) mutable {
-@@ -369,13 +451,29 @@ void CacheStorageManager::initializeCacheSize(CacheStorageCache& cache)
++#endif
+         RefPtr protectedThis = weakThis.get();
+         if (!protectedThis)
+             return;
+@@ -369,13 +528,53 @@ void CacheStorageManager::initializeCacheSize(CacheStorageCache& cache)
              return;
  
          protectedThis->m_pendingSize.first += size;
@@ -4843,15 +5113,39 @@ index 7469ede310..d84013cb0b 100644
 +            return protectedThis->finishInitializingSize();
 +
 +        // Avoid recursing through a long list of synchronous answers.
-+        protectedThis->m_queue->dispatch([weakThis] {
-+            if (RefPtr manager = weakThis.get(); manager && !manager->m_sizing && !manager->m_pendingSize.second.isEmpty())
++        protectedThis->m_queue->dispatch([weakThis, generation = protectedThis->resetGeneration()] {
++            if (RefPtr manager = weakThis.get(); manager && manager->resetGeneration() == generation && !manager->m_sizing && !manager->m_pendingSize.second.isEmpty())
 +                manager->initializeNextCacheSize();
 +        });
 +#else
          if (protectedThis->m_pendingSize.second.isEmpty())
              protectedThis->finishInitializingSize();
 +#endif
++#if PLATFORM(THYLACINE)
++    };
++    if (isMemoryStore() || cache.m_isInitialized)
++        return cache.getSize(WTF::move(measured));
++
++    // An unstarted scan has no size to debit on deletion. Check membership
++    // again at the front. An intervening open may already have the index.
++    m_waitingReads.append(PendingRead { std::nullopt, [id = cache.identifier(), measured = WTF::move(measured)](CacheStorageManager* manager, CompletionHandler<void()>&& finish) mutable {
++        if (!manager)
++            return;
++        RefPtr current = manager->registry().cache(id);
++        if (!current) {
++            measured(0);
++            return finish();
++        }
++        manager->m_sizing = id;
++        current->getSize([measured = WTF::move(measured), finish = WTF::move(finish)](uint64_t size) mutable {
++            measured(size);
++            finish();
++        });
++    } });
++    runReads();
++#else
      });
++#endif
  }
  
  void CacheStorageManager::finishInitializingSize()
@@ -4863,7 +5157,7 @@ index 7469ede310..d84013cb0b 100644
      m_size = std::exchange(m_pendingSize.first, 0);
      writeSizeFile(m_path, *m_size);
  
-@@ -395,6 +493,13 @@ void CacheStorageManager::requestSpaceAfterInitializingSize(uint64_t spaceReques
+@@ -395,6 +594,13 @@ void CacheStorageManager::requestSpaceAfterInitializingSize(uint64_t spaceReques
          return;
  
      m_pendingSize = { 0, { } };
@@ -4877,7 +5171,7 @@ index 7469ede310..d84013cb0b 100644
      auto caches = borrow(m_caches);
      for (Ref cache : caches.get())
          m_pendingSize.second.add(cache->identifier());
-@@ -407,6 +512,7 @@ void CacheStorageManager::requestSpaceAfterInitializingSize(uint64_t spaceReques
+@@ -407,6 +613,7 @@ void CacheStorageManager::requestSpaceAfterInitializingSize(uint64_t spaceReques
  
      for (Ref cache : m_removedCaches.values())
          initializeCacheSize(cache);
@@ -4885,7 +5179,7 @@ index 7469ede310..d84013cb0b 100644
  }
  
  void CacheStorageManager::requestSpace(uint64_t size, CompletionHandler<void(bool)>&& completionHandler)
-@@ -425,6 +531,16 @@ void CacheStorageManager::sizeIncreased(uint64_t amount)
+@@ -425,6 +632,16 @@ void CacheStorageManager::sizeIncreased(uint64_t amount)
  
  void CacheStorageManager::sizeDecreased(uint64_t amount)
  {
@@ -4902,7 +5196,7 @@ index 7469ede310..d84013cb0b 100644
      if (!m_size || !amount)
          return;
  
-@@ -432,11 +548,23 @@ void CacheStorageManager::sizeDecreased(uint64_t amount)
+@@ -432,11 +649,23 @@ void CacheStorageManager::sizeDecreased(uint64_t amount)
      writeSizeFile(m_path, *m_size);
  }
  
@@ -4926,7 +5220,7 @@ index 7469ede310..d84013cb0b 100644
      references.append(connection);
  }
  
-@@ -457,6 +585,9 @@ void CacheStorageManager::dereference(IPC::Connection::UniqueID connection, WebC
+@@ -457,6 +686,9 @@ void CacheStorageManager::dereference(IPC::Connection::UniqueID connection, WebC
      if (!refConnections.isEmpty())
          return;
  
@@ -4936,7 +5230,7 @@ index 7469ede310..d84013cb0b 100644
      removeUnusedCache(cacheIdentifier);
  }
  
-@@ -466,14 +597,60 @@ void CacheStorageManager::lockStorage(IPC::Connection::UniqueID connection)
+@@ -466,14 +698,60 @@ void CacheStorageManager::lockStorage(IPC::Connection::UniqueID connection)
      m_activeConnections.add(connection);
  }
  
@@ -4997,7 +5291,7 @@ index 7469ede310..d84013cb0b 100644
      m_activeConnections.remove(connection);
  
      HashSet<WebCore::DOMCacheIdentifier> unusedCacheIdentifiers;
-@@ -489,11 +666,23 @@ void CacheStorageManager::connectionClosed(IPC::Connection::UniqueID connection)
+@@ -489,11 +767,23 @@ void CacheStorageManager::connectionClosed(IPC::Connection::UniqueID connection)
  
      for (auto& identifier : unusedCacheIdentifiers)
          m_cacheRefConnections.remove(identifier);
@@ -5021,7 +5315,7 @@ index 7469ede310..d84013cb0b 100644
          cache->removeAllRecords();
          m_registry->unregisterCache(cacheIdentifier);
          return;
-@@ -507,6 +696,21 @@ void CacheStorageManager::removeUnusedCache(WebCore::DOMCacheIdentifier cacheIde
+@@ -507,6 +797,21 @@ void CacheStorageManager::removeUnusedCache(WebCore::DOMCacheIdentifier cacheIde
      }
  }
  
@@ -5043,7 +5337,7 @@ index 7469ede310..d84013cb0b 100644
  bool CacheStorageManager::hasDataInMemory()
  {
      // Cache data is stored on disk.
-@@ -518,6 +722,18 @@ bool CacheStorageManager::hasDataInMemory()
+@@ -518,6 +823,18 @@ bool CacheStorageManager::hasDataInMemory()
  
  bool CacheStorageManager::isActive()
  {
@@ -5062,7 +5356,7 @@ index 7469ede310..d84013cb0b 100644
      return !m_cacheRefConnections.isEmpty() || !m_activeConnections.isEmpty();
  }
  
-@@ -546,6 +762,95 @@ String CacheStorageManager::representationString()
+@@ -546,6 +863,95 @@ String CacheStorageManager::representationString()
      return builder.toString();
  }
  
@@ -5158,7 +5452,7 @@ index 7469ede310..d84013cb0b 100644
  static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, WebCore::RetrieveRecordsOptions&& options, bool shouldIterate, CompletionHandler<void(std::optional<WebCore::DOMCacheEngine::CrossThreadRecord>&&)>&& callback)
  {
      if (index >= caches.size()) {
-@@ -554,7 +859,17 @@ static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, W
+@@ -554,7 +960,17 @@ static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, W
      }
  
      Ref cache = caches[index];
@@ -5176,7 +5470,7 @@ index 7469ede310..d84013cb0b 100644
          if (!openResult.has_value()) {
              if (!shouldIterate) {
                  callback({ });
-@@ -573,6 +888,10 @@ static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, W
+@@ -573,6 +989,10 @@ static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, W
                      callback({ });
                      return;
                  }
@@ -5187,7 +5481,7 @@ index 7469ede310..d84013cb0b 100644
                  callback(WTF::move(result.value()[0]));
              });
              return;
-@@ -583,6 +902,30 @@ static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, W
+@@ -583,6 +1003,30 @@ static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, W
  
  void CacheStorageManager::query(WebCore::RetrieveRecordsOptions&& options, String&& cacheName, CompletionHandler<void(std::optional<WebCore::DOMCacheEngine::CrossThreadRecord>&&)>&& callback)
  {
@@ -5219,7 +5513,7 @@ index 7469ede310..d84013cb0b 100644
          callback({ });
          return;
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageManager.h b/Source/WebKit/NetworkProcess/storage/CacheStorageManager.h
-index 054921a866..954fd7db9b 100644
+index 054921a866..bbcaddef4d 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageManager.h
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageManager.h
 @@ -26,8 +26,14 @@
@@ -5297,12 +5591,13 @@ index 054921a866..954fd7db9b 100644
      void query(WebCore::RetrieveRecordsOptions&&, String&&, CompletionHandler<void(std::optional<WebCore::DOMCacheEngine::CrossThreadRecord>&&)>&&);
  
  private:
-@@ -87,7 +130,29 @@ private:
+@@ -87,7 +130,30 @@ private:
      void makeDirty();
      bool initializeCaches();
      void removeUnusedCache(WebCore::DOMCacheIdentifier);
 +#if PLATFORM(THYLACINE)
 +    void initializeNextCacheSize();
++    bool m_checkedDirectories { false };
 +    std::optional<WebCore::DOMCacheIdentifier> m_sizing;
 +    uint64_t m_pendingDecreases { 0 };
 +    uint64_t m_resetGeneration { 0 };
@@ -5327,7 +5622,7 @@ index 054921a866..954fd7db9b 100644
      void finishInitializingSize();
      void requestSpaceAfterInitializingSize(uint64_t size, CompletionHandler<void(bool)>&&);
  
-@@ -100,6 +165,9 @@ private:
+@@ -100,6 +166,9 @@ private:
      FileSystem::Salt m_salt;
      const Ref<CacheStorageRegistry> m_registry;
      QuotaCheckFunction m_quotaCheckFunction;
@@ -5700,10 +5995,10 @@ index 99b88334eb..fc90d02bf5 100644
  };
  
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageStore.h b/Source/WebKit/NetworkProcess/storage/CacheStorageStore.h
-index 353dfcc50a..1dd634897a 100644
+index 353dfcc50a..6523857cdb 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageStore.h
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageStore.h
-@@ -32,17 +32,40 @@ namespace WebKit {
+@@ -32,17 +32,44 @@ namespace WebKit {
  
  class CacheStorageRecordInformation;
  struct CacheStorageRecord;
@@ -5723,7 +6018,11 @@ index 353dfcc50a..1dd634897a 100644
      using ReadRecordsCallback = CompletionHandler<void(Vector<std::optional<CacheStorageRecord>>&&)>;
      using WriteRecordsCallback = CompletionHandler<void(bool)>;
 +#if PLATFORM(THYLACINE)
-+    using PutRecordsCallback = CompletionHandler<void(Vector<size_t>&&)>;
++    struct FailedWrite {
++        size_t position;
++        bool recordMayRemain;
++    };
++    using PutRecordsCallback = CompletionHandler<void(Vector<FailedWrite>&&)>;
 +#endif
 +#if PLATFORM(THYLACINE)
 +    virtual void scan(Scan, uint64_t available, ScanCallback&&) = 0;
@@ -6238,6 +6537,21 @@ index 8267c815c0..2a4718597f 100644
      ThreadSafeWeakHashSet<IPC::Connection> m_connections;
      RefPtr<FileSystemStorageHandleRegistry> m_fileSystemStorageHandleRegistry;
      const std::unique_ptr<StorageAreaRegistry> m_storageAreaRegistry;
+diff --git a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.messages.in b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.messages.in
+index d23efd9ba1..74f0d80db3 100644
+--- a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.messages.in
++++ b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.messages.in
+@@ -100,8 +100,8 @@
+     CacheStorageRetrieveRecords(WebCore::DOMCacheIdentifier cacheIdentifier, struct WebCore::RetrieveRecordsOptions options) -> (WebCore::DOMCacheEngine::CrossThreadRecordsOrError result)
+     CacheStorageRemoveRecords(WebCore::DOMCacheIdentifier cacheIdentifier, WebCore::ResourceRequest request, struct WebCore::CacheQueryOptions options) -> (WebCore::DOMCacheEngine::RecordIdentifiersOrError result)
+     CacheStoragePutRecords(WebCore::DOMCacheIdentifier cacheIdentifier, Vector<WebCore::DOMCacheEngine::CrossThreadRecord> records) -> (WebCore::DOMCacheEngine::RecordIdentifiersOrError result)
+-    CacheStorageClearMemoryRepresentation(struct WebCore::ClientOrigin origin) -> ()
++    [EnabledBy=AllowTestOnlyIPC] CacheStorageClearMemoryRepresentation(struct WebCore::ClientOrigin origin) -> ()
+     [EnabledBy=AllowTestOnlyIPC] CacheStorageRepresentation() -> (String representation)
+ 
+-    ResetQuotaUpdatedBasedOnUsageForTesting(struct WebCore::ClientOrigin origin)
++    [EnabledBy=AllowTestOnlyIPC] ResetQuotaUpdatedBasedOnUsageForTesting(struct WebCore::ClientOrigin origin)
+ }
 diff --git a/Source/WebKit/NetworkProcess/storage/OriginQuotaManager.cpp b/Source/WebKit/NetworkProcess/storage/OriginQuotaManager.cpp
 index e36c243ca8..bcc5d6d0b2 100644
 --- a/Source/WebKit/NetworkProcess/storage/OriginQuotaManager.cpp
@@ -7646,6 +7960,55 @@ index 0000000000..da19b6475f
 +
 +} // namespace WebKit::LinuxStandIns
 +#endif
+diff --git a/Source/WebKit/Shared/thylacine/RequestSite.h b/Source/WebKit/Shared/thylacine/RequestSite.h
+new file mode 100644
+index 0000000000..507eb8e1f9
+--- /dev/null
++++ b/Source/WebKit/Shared/thylacine/RequestSite.h
+@@ -0,0 +1,43 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++namespace WebKit {
++
++template<typename Domain> constexpr bool sameRequestSite(const auto& left, const auto& right)
++{
++    // Hostless addresses keep WebCore's handling of embedded origins.
++    if (left.host().isEmpty() || right.host().isEmpty())
++        return Domain { left }.matches(right);
++    return Domain { left } == Domain { right };
++}
++
++template<typename Domain> constexpr bool mayCheckHTTPSUpgrade(const auto& url, const auto& firstParty)
++{
++    return !url.host().isEmpty() && !firstParty.host().isEmpty() && Domain { url } == Domain { firstParty };
++}
++
++} // namespace WebKit
 diff --git a/Source/WebKit/Shared/thylacine/SizeInMemory.h b/Source/WebKit/Shared/thylacine/SizeInMemory.h
 new file mode 100644
 index 0000000000..ea34352511
@@ -8928,7 +9291,7 @@ index 72b27edc01..5a3f92f175 100644
          dataStore->webLockRegistry().clientIsGoingAway(m_process->sessionID(), WTF::move(clientOrigin), clientID);
  }
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index a3ca585a3d..af3d8a668a 100644
+index a3ca585a3d..fdb5d7e024 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
 @@ -26,6 +26,9 @@
@@ -9002,13 +9365,13 @@ index a3ca585a3d..af3d8a668a 100644
  #if !RELEASE_LOG_DISABLED
      auto urlHash = url.isValid() ? WTF::URLHash::hash(url) : 0;
      auto resourceDirectoryURLHash = resourceDirectoryURL.isValid() ? WTF::URLHash::hash(resourceDirectoryURL) : 0;
-@@ -2182,7 +2218,74 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
+@@ -2182,8 +2218,75 @@ void WebPageProxy::maybeInitializeSandboxExtensionHandle(WebProcessProxy& proces
  
      WEBPAGEPROXY_RELEASE_LOG_ERROR(Sandbox, "maybeInitializeSandboxExtensionHandle: unable to create sandbox extension");
      completionHandler(std::nullopt);
 +#endif
-+}
-+
+ }
+ 
 +#if PLATFORM(THYLACINE)
 +// A process that will not show a local page only asks whether it may go there. Which one it is the browser puts in itself, at decidePolicyForNavigationAction.
 +// And nobody is told which local page of another place the tab comes from, nor the name of a Blob that is not his: a frame that a website keeps apart names its
@@ -9072,11 +9435,12 @@ index a3ca585a3d..af3d8a668a 100644
 +    }
 +    RefPtr item = navigation.reloadItem() ? navigation.reloadItem() : navigation.targetItem();
 +    return item && URL { item->url() } == url;
- }
++}
 +#endif
- 
++
  void WebPageProxy::prepareToLoadWebPage(WebProcessProxy& process, LoadParameters& parameters)
  {
+     addPlatformLoadParameters(process, parameters);
 @@ -2231,7 +2334,11 @@ RefPtr<API::Navigation> WebPageProxy::loadRequest(WebCore::ResourceRequest&& req
      if (!hasRunningProcess())
          launchProcess(Site { request.url() }, ProcessLaunchReason::InitialProcess);
@@ -9529,7 +9893,21 @@ index a3ca585a3d..af3d8a668a 100644
  #if ENABLE(MEDIA_STREAM)
      if (m_userMediaPermissionRequestManager) {
          auto shouldClearAllGrantedRequests = [&] {
-@@ -9700,6 +9993,42 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9642,7 +9935,13 @@ void WebPageProxy::decidePolicyForNavigationActionAsync(IPC::Connection& connect
+     auto url = data.request.url();
+     MESSAGE_CHECK_COMPLETION(process, (!data.frameInfo.webPageProxyID || process->isAssociatedWithPage(*data.frameInfo.webPageProxyID)), completionHandler({ }));
+     decidePolicyForNavigationAction(process.copyRef(), *frame, WTF::move(data), [completionHandler = WTF::move(completionHandler), process, url = WTF::move(url)] (PolicyDecision&& policyDecision) mutable {
++#if PLATFORM(THYLACINE)
++        // The policy decision may concern a restored request. Check the
++        // original file against the place of the process that asked.
++        if (policyDecision.policyAction == PolicyAction::Use && url.protocolIsFile() && process->localPlace().holds(url))
++#else
+         if (policyDecision.policyAction == PolicyAction::Use && url.protocolIsFile())
++#endif
+             process->addPreviouslyApprovedFileURL(url);
+ 
+         completionHandler(WTF::move(policyDecision));
+@@ -9700,6 +9999,43 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
          }
      }
  
@@ -9542,6 +9920,7 @@ index a3ca585a3d..af3d8a668a 100644
 +    }
 +    if (frame.isMainFrame()) {
 +        RefPtr asked = navigationActionData.navigationID ? m_navigationState->navigation(*navigationActionData.navigationID) : nullptr;
++        restoreBrowserRequest(asked.get(), navigationActionData);
 +        if (shouldDropNavigationID(asked.get(), navigationActionData)) {
 +            navigationActionData.navigationID = std::nullopt;
 +            asked = nullptr;
@@ -9572,7 +9951,7 @@ index a3ca585a3d..af3d8a668a 100644
      auto completionHandler = [
          originalCompletionHandler = WTF::move(originalCompletionHandler),
          frameStateForBackForwardNavigation
-@@ -9753,6 +10082,10 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9753,6 +10089,10 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
          if (auto targetBackForwardItemIdentifier = navigationActionData.targetBackForwardItemIdentifier) {
              if (RefPtr item = backForwardList().itemForID(*targetBackForwardItemIdentifier)) {
                  RefPtr fromItem = navigationActionData.sourceBackForwardItemIdentifier ? backForwardList().itemForID(*navigationActionData.sourceBackForwardItemIdentifier) : nullptr;
@@ -9583,7 +9962,7 @@ index a3ca585a3d..af3d8a668a 100644
                  if (!fromItem)
                      fromItem = backForwardList().currentItem();
                  navigation = m_navigationState->createBackForwardNavigation(process->coreProcessIdentifier(), item->mainFrameItem(), WTF::move(fromItem), FrameLoadType::IndexedBackForward);
-@@ -9766,6 +10099,13 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9766,6 +10106,13 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
      if (frameStateForBackForwardNavigation && navigation)
          navigation->setBackForwardFrameState(WTF::move(frameStateForBackForwardNavigation));
  
@@ -9597,7 +9976,7 @@ index a3ca585a3d..af3d8a668a 100644
      if (!checkURLReceivedFromCurrentOrPreviousWebProcess(process, request.url())) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(Process, "Ignoring request to load this main resource because it is outside the sandbox");
  #if PLATFORM(COCOA)
-@@ -10241,6 +10581,11 @@ void WebPageProxy::decidePolicyForNewWindowAction(IPC::Connection& connection, N
+@@ -10241,6 +10588,11 @@ void WebPageProxy::decidePolicyForNewWindowAction(IPC::Connection& connection, N
          return completionHandler({ });
  
      Ref process = WebProcessProxy::fromConnection(connection);
@@ -9609,7 +9988,7 @@ index a3ca585a3d..af3d8a668a 100644
      MESSAGE_CHECK_COMPLETION(process, frame->page() == this, completionHandler({ }));
      MESSAGE_CHECK_COMPLETION(process, !frameInfo.webPageProxyID || *frameInfo.webPageProxyID == m_identifier, completionHandler({ }));
      MESSAGE_CHECK_URL_COMPLETION(process, request.url(), completionHandler({ }));
-@@ -10291,6 +10636,9 @@ void WebPageProxy::decidePolicyForResponseShared(Ref<WebProcessProxy>&& process,
+@@ -10291,6 +10643,9 @@ void WebPageProxy::decidePolicyForResponseShared(Ref<WebProcessProxy>&& process,
          return completionHandler({ });
      MESSAGE_CHECK_URL_COMPLETION(process, request.url(), completionHandler({ }));
      MESSAGE_CHECK_URL_COMPLETION(process, response.url(), completionHandler({ }));
@@ -9619,7 +9998,7 @@ index a3ca585a3d..af3d8a668a 100644
      RefPtr navigation = navigationID ? m_navigationState->navigation(*navigationID) : nullptr;
  
      // COOP only applies to top-level browsing contexts.
-@@ -10544,6 +10892,11 @@ void WebPageProxy::triggerBrowsingContextGroupSwitchForNavigation(WebCore::Navig
+@@ -10544,6 +10899,11 @@ void WebPageProxy::triggerBrowsingContextGroupSwitchForNavigation(WebCore::Navig
      WEBPAGEPROXY_RELEASE_LOG(ProcessSwapping, "triggerBrowsingContextGroupSwitchForNavigation: bcgDecision=%u, navigation=%p, existingNetworkResourceLoadIdentifierToResume=%" PRIu64, static_cast<unsigned>(browsingContextGroupSwitchDecision), navigation.get(), existingNetworkResourceLoadIdentifierToResume.toUInt64());
      if (!navigation)
          return completionHandler(std::nullopt);
@@ -9631,7 +10010,7 @@ index a3ca585a3d..af3d8a668a 100644
  
      m_openedMainFrameName = { };
      setBrowsingContextGroup(BrowsingContextGroup::create());
-@@ -10766,6 +11119,12 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+@@ -10766,6 +11126,12 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
      bool openedBlobURL = request.url().protocolIsBlob();
      Ref process = WebProcessProxy::fromConnection(connection);
  
@@ -9644,7 +10023,7 @@ index a3ca585a3d..af3d8a668a 100644
      MESSAGE_CHECK_URL_COMPLETION(process, navigationActionData.invalidURLString, reply(std::nullopt, std::nullopt));
      MESSAGE_CHECK_COMPLETION(process, navigationActionData.invalidURLString.isNull() || !URL(navigationActionData.invalidURLString).isValid(), reply(std::nullopt, std::nullopt));
  
-@@ -10853,6 +11212,11 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+@@ -10853,6 +11219,11 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
          // When site isolation is enabled, blobs get a dedicated process if its opener process is cross-site from the main process.
          if (navigationDataForNewProcess && (protect(preferences())->siteIsolationEnabled() || !openedBlobURL))  {
              bool isRequestFromClientOrUserInput = navigationDataForNewProcess->isRequestFromClientOrUserInput;
@@ -9656,7 +10035,7 @@ index a3ca585a3d..af3d8a668a 100644
  
              if (openedBlobURL) {
                  newPage->m_pendingBlobURLReleaseForOldPage = PendingBlobURLReleaseForOldPage { process, webPageIDInProcess(process) };
-@@ -13033,6 +13397,9 @@ void WebPageProxy::didChooseFilesForOpenPanelWithDisplayStringAndIcon(const Vect
+@@ -13033,6 +13404,9 @@ void WebPageProxy::didChooseFilesForOpenPanelWithDisplayStringAndIcon(const Vect
  
          openPanelResultListener->invalidate();
      };
@@ -9666,7 +10045,7 @@ index a3ca585a3d..af3d8a668a 100644
      protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(process->coreProcessIdentifier(), fileURLs), WTF::move(completionHandler));
  }
  #endif
-@@ -13172,6 +13539,9 @@ void WebPageProxy::didChooseFilesForOpenPanel(const Vector<String>& fileURLs, co
+@@ -13172,6 +13546,9 @@ void WebPageProxy::didChooseFilesForOpenPanel(const Vector<String>& fileURLs, co
  
          openPanelResultListener->invalidate();
      };
@@ -9676,7 +10055,7 @@ index a3ca585a3d..af3d8a668a 100644
      protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(process->coreProcessIdentifier(), fileURLs), WTF::move(completionHandler));
  }
  
-@@ -14155,6 +14525,12 @@ void WebPageProxy::resetStateAfterProcessExited(ProcessTerminationReason termina
+@@ -14155,6 +14532,12 @@ void WebPageProxy::resetStateAfterProcessExited(ProcessTerminationReason termina
      if (terminationReason != ProcessTerminationReason::NavigationSwap)
          m_provisionalPage = nullptr;
  
@@ -9689,7 +10068,7 @@ index a3ca585a3d..af3d8a668a 100644
      if (protectedPageClient) {
          if (terminationReason == ProcessTerminationReason::NavigationSwap)
              protectedPageClient->processWillSwap();
-@@ -14306,7 +14682,11 @@ WebPageCreationParameters WebPageProxy::creationParameters(WebProcessProxy& proc
+@@ -14306,7 +14689,11 @@ WebPageCreationParameters WebPageProxy::creationParameters(WebProcessProxy& proc
          .mainFrameIdentifier = mainFrameIdentifier,
          .openedMainFrameName = m_openedMainFrameName,
          .mainFrameOpenerIdentifier = m_mainFrame && m_mainFrame->opener() ? std::optional(m_mainFrame->opener()->frameID()) : std::nullopt,
@@ -9701,7 +10080,7 @@ index a3ca585a3d..af3d8a668a 100644
          .initialSandboxFlags = m_mainFrame ? m_mainFrame->effectiveSandboxFlags() : SandboxFlags { },
          .initialReferrerPolicy = m_mainFrame ? m_mainFrame->effectiveReferrerPolicy() : ReferrerPolicy::EmptyString,
          .shouldSendConsoleLogsToUIProcessForTesting = m_configuration->shouldSendConsoleLogsToUIProcessForTesting(),
-@@ -19433,14 +19813,18 @@ Vector<Ref<WebProcessProxy>> WebPageProxy::activeRemoteFrameProcesses() const
+@@ -19433,14 +19820,18 @@ Vector<Ref<WebProcessProxy>> WebPageProxy::activeRemoteFrameProcesses() const
  
  // When enabled, resolves a WebContent-supplied identifier through the page's own list.
  // When disabled, falls back to the process-global map.
@@ -9722,7 +10101,7 @@ index a3ca585a3d..af3d8a668a 100644
      if (!item) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(ProcessSwapping, "didCacheBackForwardItem: unknown itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data());
          return completionHandler(false);
-@@ -19454,6 +19838,10 @@ void WebPageProxy::didCacheBackForwardItem(BackForwardItemIdentifier itemID, Com
+@@ -19454,6 +19845,10 @@ void WebPageProxy::didCacheBackForwardItem(BackForwardItemIdentifier itemID, Com
          WEBPAGEPROXY_RELEASE_LOG(ProcessSwapping, "didCacheBackForwardItem: redirecting cache from stale itemID %" PUBLIC_LOG_STRING " to current itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data(), currentItem->identifier().toString().utf8().data());
          item = WTF::move(currentItem);
          itemID = item->identifier();
@@ -9733,7 +10112,7 @@ index a3ca585a3d..af3d8a668a 100644
      }
  
      // Race guard: skip when the item is the target of a pending API navigation
-@@ -19509,7 +19897,7 @@ void WebPageProxy::didEvictBackForwardItem(BackForwardItemIdentifier itemID)
+@@ -19509,7 +19904,7 @@ void WebPageProxy::didEvictBackForwardItem(BackForwardItemIdentifier itemID)
      // WP-initiated eviction (capacity / expiration). Idempotent: drop our entry
      // if any. UI→WP discard IPCs are NOT sent because the WP that informed us
      // has already evicted on its side.
@@ -9742,7 +10121,7 @@ index a3ca585a3d..af3d8a668a 100644
      if (!item || !item->backForwardCacheEntry())
          return;
      protect(backForwardCache())->removeEntry(*item);
-@@ -19521,7 +19909,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
+@@ -19521,7 +19916,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
      // immediately after BackForwardCache::take() succeeds, ahead of any
      // DidCacheBackForwardItem for the outgoing page in the same load. Drops
      // the UI-side entry.
@@ -9751,7 +10130,7 @@ index a3ca585a3d..af3d8a668a 100644
      if (!item) {
          WEBPAGEPROXY_RELEASE_LOG_ERROR(ProcessSwapping, "didTakeBackForwardItemForRestoration: unknown itemID %" PUBLIC_LOG_STRING, itemID.toString().utf8().data());
          return;
-@@ -19540,7 +19928,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
+@@ -19540,7 +19935,7 @@ void WebPageProxy::didTakeBackForwardItemForRestoration(BackForwardItemIdentifie
  
  void WebPageProxy::discardBackForwardCacheEntry(BackForwardItemIdentifier itemID)
  {
@@ -10232,6 +10611,32 @@ index 28b78d8fe9..a229e168aa 100644
      bool isSync() const { return !!m_syncCompletionHandler; }
  
      const Ref<WebURLSchemeHandler> m_urlSchemeHandler;
+diff --git a/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStore.cpp b/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStore.cpp
+index b7d5524fcd..08f784b8fe 100644
+--- a/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStore.cpp
++++ b/Source/WebKit/UIProcess/WebsiteData/WebsiteDataStore.cpp
+@@ -25,6 +25,9 @@
+ 
+ #include "config.h"
+ #include "WebsiteDataStore.h"
++#if PLATFORM(THYLACINE)
++#include "RequestSite.h"
++#endif
+ 
+ #include "APIHTTPCookieStore.h"
+ #include "APIProcessPoolConfiguration.h"
+@@ -2748,7 +2751,11 @@ void WebsiteDataStore::download(const DownloadProxy& downloadProxy, const String
+ 
+         auto& initiatingPageURL = initiatingPage->pageLoadState().url();
+         updatedRequest.setFirstPartyForCookies(initiatingPageURL);
++#if PLATFORM(THYLACINE)
++        updatedRequest.setIsSameSite(sameRequestSite<WebCore::RegistrableDomain>(initiatingPageURL, downloadProxy.request().url()));
++#else
+         updatedRequest.setIsSameSite(WebCore::areRegistrableDomainsEqual(initiatingPageURL, downloadProxy.request().url()));
++#endif
+         topOrigin = initiatingPage->pageLoadState().origin();
+         if (!updatedRequest.hasHTTPHeaderField(WebCore::HTTPHeaderName::UserAgent))
+             updatedRequest.setHTTPUserAgent(initiatingPage->userAgentForURL(downloadProxy.request().url()));
 diff --git a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
 index ea32e368e7..3d62e796ff 100644
 --- a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
@@ -11110,10 +11515,10 @@ index 0000000000..76d048dd56
 +} // namespace WebKit
 diff --git a/Source/WebKit/UIProcess/thylacine/NavigationIdentifierPolicy.h b/Source/WebKit/UIProcess/thylacine/NavigationIdentifierPolicy.h
 new file mode 100644
-index 0000000000..91aa3075dd
+index 0000000000..872654cd91
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/NavigationIdentifierPolicy.h
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,86 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -11142,20 +11547,59 @@ index 0000000000..91aa3075dd
 +#pragma once
 +
 +#include <WebCore/RegistrableDomain.h>
++#include <WebCore/ResourceRequest.h>
 +
 +namespace WebKit {
 +
-+// The first policy question for the browser's own load must be about the site it chose.
-+// A later server redirect can take that load to another site with the same identifier.
++inline void restoreBrowserRequest(const auto* asked, auto& action)
++{
++    // A page navigation either gets its number after this check or already
++    // has its opening action. Browser history and reload have no API mark.
++    if (!asked || asked->lastNavigationAction() || !action.redirectResponse.isNull())
++        return;
++
++    action.downloadAttribute = String { };
++    action.ownerPermissionsPolicy = std::nullopt;
++    action.clientRedirectSourceForHistory = String { };
++    action.privateClickMeasurement = std::nullopt;
++
++    // Only a direct API request supplies its own method, body and headers.
++    if (!asked->isFromAPIClientRequest() || asked->targetItem() || asked->reloadItem() || asked->substituteData() || asked->currentRequest().url().protocolIsFile())
++        return;
++
++    auto request = asked->currentRequest();
++    auto& proposed = action.request.url();
++    if (request.url().protocolIs("http"_s) && proposed.protocolIs("https"_s) && request.url().host() == proposed.host()) {
++        auto upgraded = request.url();
++        if (WebCore::ResourceRequest::upgradeInsecureRequest(upgraded) && upgraded.port() == proposed.port())
++            request.setURL(WTF::move(upgraded), request.didFilterLinkDecoration());
++    }
++    // A continuing load skips the usual main-frame request setup.
++    if (request.url().protocolIsInHTTPFamily()) {
++        request.setIsTopSite(true);
++        request.setFirstPartyForCookies(request.url());
++    }
++
++    // WebCore equality alone treats an unset disposition as cross-site.
++    auto matches = [&](const auto& candidate) {
++        return request.sameSiteDisposition() == candidate.sameSiteDisposition() && request == candidate;
++    };
++    if (matches(action.request) && (!action.originalRequest || matches(*action.originalRequest)))
++        return;
++    action.request = WTF::move(request);
++    action.originalRequest = std::nullopt;
++}
++
++// A later server redirect can take the load to another site with the same identifier.
 +inline bool shouldDropNavigationID(const auto* asked, const auto& action)
 +{
 +    if (!asked || !asked->isFromAPIClientRequest() || asked->targetItem() || asked->reloadItem())
 +        return false;
 +    auto& url = asked->currentRequest().url();
++    if (!action.redirectResponse.isNull())
++        return !asked->lastNavigationAction() && (url.protocolIsInHTTPFamily() || (!url.protocolIsFile() && !asked->substituteData()));
 +    if (!url.protocolIsInHTTPFamily())
 +        return false;
-+    if (!action.redirectResponse.isNull())
-+        return !asked->lastNavigationAction();
 +    // A suffix can be a host in its own right. Compare both sites in full, in either direction.
 +    return WebCore::RegistrableDomain { action.request.url() } != WebCore::RegistrableDomain { url };
 +}

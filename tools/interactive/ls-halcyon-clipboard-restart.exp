@@ -1,0 +1,196 @@
+#!/usr/bin/expect -f
+# The session clipboard outlives the compositor (HALCYON-INTERACTION 12, "renderer restart";
+# COMPOSITOR-SUPERVISION 10, item 3).
+#
+# Image and boot, as for ls-halcyon-paste-flow:
+#   THYLACINE_INTERACTION_QUALIFICATION=1 THYLACINE_HALCYON_SESSION=1 \
+#     THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci --set PRIVATE_ASYNC_QUAL=y
+#   THYLACINE_INTERACTION_QUALIFICATION=1 THYLACINE_BUILD_DIR=build/kernel-private-async-qual \
+#     tools/test-interactive.sh ls-halcyon-clipboard-restart
+#
+# A line of the shell's is copied out of its tile. The compositor then dies by the lever of
+# ls-halcyon-session-restart (the create of a 61x53 surface loses its transport), another
+# one is started, and the session goes on with it. What the clipboard holds is read by a
+# process of its own, over its own connection (the probe's --paste-flow same).
+#
+# What the run must show:
+#   before:  the copy is on the clipboard, and a text that is not is told apart.
+#   restart: the session re-attaches with its two tiles, and both terminals are bound anew.
+#   after:   the clipboard holds the same text for a process started now, and Space p puts it
+#            in the line of the shell that was there before.
+#   anew:    a second copy replaces it and is the next value, not the first of a new count.
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+set ::env(THYLACINE_TEST_GPU_SEVER) 1
+set ::env(THYLACINE_GPU_RES) 1280x800
+set ::env(THYLACINE_SCALE) 100
+source [file join [file dirname [info script]] lib.exp]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+
+# The guest prints throughout, so a wait still reads what it prints.
+proc settle {seconds} {
+    lc_within $seconds {
+        -ex "CLIPBOARD-RESTART-NEVER-PRINTED" {}
+        -re {EXTINCTION:} { lc_extinction_fail "clipboard restart" }
+        timeout {}
+        eof { lc_fail "EOF in the clipboard restart scenario" }
+    }
+}
+proc inject {args} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp {*}$args} e]} { lc_fail "qmp-sendtext $args: $e" }
+}
+proc key {chord} { inject -k $chord; settle 1 }
+proc type {text} { inject $text }
+# Wait for one line of the guest's, and give back what it matched.
+proc want {re what {seconds 30}} {
+    global expect_out
+    set got ""
+    lc_within $seconds {
+        -re $re { set got $expect_out(0,string) }
+        -re {EXTINCTION:} { lc_extinction_fail $what }
+        timeout { lc_fail "$what: not said" }
+        eof { lc_fail "EOF: $what" }
+    }
+    return $got
+}
+# The answer of the probe for a leg: PASS, or why not.
+proc answer {leg} {
+    global lc_cmd_timeout expect_out
+    set got ""
+    lc_within $lc_cmd_timeout {
+        -ex "paste-flow: $leg PASS" { set got PASS }
+        -ex "paste-flow: UNAVAILABLE" {
+            puts "\nLS-CI SKIP: no private ring in this kernel -- see this scenario's header for the bake"
+            lc_quit
+            exit 77
+        }
+        -re "paste-flow: FAIL $leg -- (\[^\r\n\]+)\[\r\n\]" { set got $expect_out(1,string) }
+        -re {EXTINCTION:} { lc_extinction_fail $leg }
+        timeout { lc_fail "$leg: no verdict" }
+        eof { lc_fail "EOF at $leg" }
+    }
+    return $got
+}
+proc holds {leg text what} {
+    type "kaua-term-probe --paste-flow same $leg $text\n"
+    set got [answer $leg]
+    if {$got ne "PASS"} { lc_fail "$what: $got" }
+    settle 1
+}
+# Print `text` on a line of its own, copy that line out of the tile, and give back the
+# number that the clipboard has for the value.
+proc copy_line {text what} {
+    type "echo $text\n"
+    settle 2
+    key "esc"
+    want {halcyond: session tile leaf=[0-9]+ history [0-9]+ rows over a [0-9]+x[0-9]+ grid} "Normal mode ($what)"
+    type "k"
+    type "0v\$"
+    type " y"
+    regexp {copy of ([0-9]+) bytes} [want {halcyond: session tile leaf=[0-9]+ copy of [0-9]+ bytes} "Space y takes the text ($what)"] -> n
+    if {$n != [string length $text]} { lc_fail "$what: $n bytes were copied, not the [string length $text] of $text" }
+    regexp {Ok\(([0-9]+)\)} [want {halcyond: session clipboard [^\r\n]+[\r\n]} "the clipboard answers ($what)"] -> value
+    if {![info exists value]} { lc_fail "$what: the clipboard refused the copy" }
+    type "i"
+    want {halcyond: session tile leaf=[0-9]+ insert mode} "back to typing ($what)"
+    return $value
+}
+
+lc_boot
+if {![info exists ::env(THYLACINE_INTERACTION_QUALIFICATION)] || $::env(THYLACINE_INTERACTION_QUALIFICATION) ne "1"} {
+    puts "\nLS-CI SKIP: requires explicit THYLACINE_INTERACTION_QUALIFICATION=1 build"
+    lc_quit
+    exit 77
+}
+lc_within $lc_boot_timeout {
+    -ex "Thylacine login: " {}
+    -re {EXTINCTION:} { lc_extinction_fail "login prompt" }
+    timeout { lc_fail "no login prompt" }
+    eof { lc_fail "EOF before login" }
+}
+lc_raw_send "michael\r" "login user"
+want {password: } "the password prompt" 60
+lc_raw_send "correct-horse-battery-staple-v1\r" "login password"
+lc_within 60 {
+    -ex "login: session compositor (halcyond) spawned" {}
+    -ex "Thylacine textual shell" {
+        puts "\nLS-CI SKIP: default (ut) image -- this scenario drives the session\
+ compositor. See this scenario's header for the bake"
+        lc_quit
+        exit 77
+    }
+    -re {EXTINCTION:} { lc_extinction_fail "session start" }
+    timeout { lc_fail "no graphical session" }
+    eof { lc_fail "EOF at session start" }
+}
+# Ready: both shells idle and both terminals bound, two lines in either order.
+set ready {}
+while {[llength $ready] < 2} {
+    set m [want {halcyond: status bar [^\r\n]*running false panes 2|halcyond: service-owner terminal bindings=2[\r\n]} "the session's two tiles, bound and idle (so far: $ready)" 60]
+    set k [expr {[string match "*bindings=*" $m] ? "bound" : "idle"}]
+    if {$k ni $ready} { lappend ready $k }
+}
+settle 2
+type "kaua-term-probe --paste-flow ring ring\n"
+if {[answer ring] ne "PASS"} { lc_fail "the private ring does not work: nothing below could be read" }
+
+set first [copy_line "kept-4711" "before the restart"]
+holds before "kept-4711" "the clipboard before the restart"
+type "kaua-term-probe --paste-flow same other kept-4712\n"
+if {[answer other] eq "PASS"} { lc_fail "the probe tells no text from another: nothing below could be read" }
+lc_step "a copied line is on the clipboard, value $first"
+
+type "echo 'create 61 53' > /dev/tapestry/surface/new\n"
+want {test-gpu-sever: the transport to the broker is lost and the gpu client latched} "the lever (was it armed?)"
+# Told by three processes, so one alternation is asked until each line has been seen.
+set wanted {gone restart session asked bound bar}
+set seen {}
+while {[llength $seen] < [llength $wanted]} {
+    lc_within 60 {
+        -re {halcyond: compositor gone; session re-attaching|warden: compositor -> restart 1/3 after [0-9]+ms|warden: compositor (-> restart [2-9]|gave up)[^\r\n]*[\r\n]|halcyond: scale [0-9a-z]+ requested \(as before the compositor restart\)|halcyond: (workspace [0-9]+ not rebuilt|workspace [0-9]+ rebuild stopped|tile [0-9]+ waits for a pane|[^\r\n]*placed anew|terminal [0-9]+ did not bind afresh)[^\r\n]*[\r\n]|halcyond: session re-attached \([0-9]+ tile\(s\), [0-9]+ waiting for a pane\)|halcyond: the compositor did not come back|halcyond: [0-9]+ terminals to bind afresh|halcyond: service-owner terminal bindings=[0-9]+[\r\n]|halcyond: seat lane not rejoined[^\r\n]*[\r\n]|halcyond: /dev/tapestry (mounted again|not mounted again[^\r\n]*[\r\n])|aurora: console re-attached [0-9]+x[0-9]+ cells|halcyond: status bar [^\r\n]*running false panes [0-9]+|halcyond: session logout|EXTINCTION:} {
+            set m [string trim $expect_out(0,string)]
+            set k ""
+            switch -glob -- $m {
+                "*EXTINCTION:*"                 { lc_extinction_fail "kernel extinction during the compositor's restart" }
+                "*compositor gone*"             { set k gone }
+                "*restart 1/3*"                 { set k restart }
+                "*requested (as before*"        { }
+                "*re-attached (2 tile(s), 0 w*" { set k session }
+                "*: 2 terminals to bind*"       { set k asked }
+                "*bindings=2"                   { if {"asked" in $seen} { set k bound } }
+                "*bindings=*"                   { }
+                "*tapestry mounted again"       { }
+                "*console re-attached*"         { }
+                "*status bar *"                 { if {"session" in $seen && [string match "*panes 2" $m]} { set k bar } }
+                default                         { lc_fail "the restart went wrong (seen so far: $seen): $m" }
+            }
+            if {$k ne "" && $k ni $seen} { lappend seen $k }
+        }
+        timeout { lc_fail "the restart stopped short: saw {$seen} of {$wanted} (60s without another line)" }
+        eof { lc_fail "unexpected EOF during the restart" }
+    }
+}
+lc_step "another compositor runs, and the session's two terminals are bound to it"
+settle 2
+
+holds after "kept-4711" "the clipboard after the restart"
+lc_pass "clipboard restart: what was copied is still on the clipboard"
+type "kaua-term-probe --paste-flow mark got-"
+settle 1
+key "esc"
+want {halcyond: session tile leaf=[0-9]+ history [0-9]+ rows over a [0-9]+x[0-9]+ grid} "Normal mode (the paste)"
+type " p"
+want {halcyond: session tile leaf=[0-9]+ paste key sent} "Space p asks ut to paste"
+settle 2
+key "ret"
+if {[answer "got-kept-4711"] ne "PASS"} { lc_fail "the line with the pasted text did not run" }
+lc_pass "clipboard restart: the shell from before it pastes what was copied before it"
+
+settle 1
+set next [copy_line "new-4713-text" "after the restart"]
+if {$next != $first + 1} { lc_fail "the copy after the restart is value $next, and the one before it was value $first" }
+holds anew "new-4713-text" "the clipboard after a new copy"
+lc_pass "clipboard restart: a new copy is the next value ($first, then $next)"
+lc_quit
+exit 0

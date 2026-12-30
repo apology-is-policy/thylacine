@@ -57,7 +57,7 @@
 #      control), then each key must change it; `p` returns to typing; Escape in
 #      a full-screen program never opens Normal mode (its control: the same
 #      Escape on the ordinary screen did).
-#  11. [Objects] `w` / `b` step between objects, Enter opens the object's menu,
+#  11. [Objects] `]o` / `[o` step between objects, Enter opens the object's menu,
 #      Escape closes it without running anything, and a click on the object
 #      opens the same menu, whose first command runs on exactly that object.
 #      [History] Super+K reaches the rail's owner and leaves no history rows.
@@ -842,7 +842,7 @@ if {[band normal-entered normal-entered2] ne "same" || [band normal-entered norm
 }
 # Capture names differ in more than case: this host's filesystem ignores case,
 # so `normal-G` would overwrite `normal-g` and compare a capture with itself.
-type "g"
+type "gg"
 snap normal-top
 type "G"
 snap normal-bottom
@@ -858,14 +858,17 @@ if {[band normal-k10 normal-k10b] ne "same"} {
 type "v"
 type "kkk"
 snap normal-select
+key "esc"
+snap normal-cleared
+# This image has no session clipboard, and the keys for one say so.
 type "y"
-snap normal-yanked
-type "p"
-want {halcyond: session tile leaf=[0-9]+ insert mode} "p returns to typing"
-foreach {a b} {normal-entered normal-top normal-top normal-bottom normal-bottom normal-k10 normal-k10 normal-select normal-select normal-yanked} {
+want {halcyond: status notice "NO CLIPBOARD IN THIS SESSION" \(refusal\)} "y says that there is no clipboard"
+type "i"
+want {halcyond: session tile leaf=[0-9]+ insert mode} "i returns to typing"
+foreach {a b} {normal-entered normal-top normal-top normal-bottom normal-bottom normal-k10 normal-k10 normal-select normal-select normal-cleared} {
     if {[band $a $b] ne "differ"} { lc_fail "Normal mode: the view did not change between $a and $b" }
 }
-lc_pass "manual(10a): Normal mode's g, G, k, v and y each change the view (the band is steady with no key), and p returns to typing"
+lc_pass "manual(10a): Normal mode's gg, G, k, v and Escape each change the view (the band is steady with no key), y says there is no clipboard, and i returns to typing"
 
 # The control first: Escape on the ordinary screen opens Normal mode (above, and
 # the probes). Then a full-screen program, which owns Escape.
@@ -879,7 +882,7 @@ want {halcyond: session tile leaf=[0-9]+ screenmode -> Normal} "prowl left on Es
 key "meta_l+f"
 lc_pass "manual(10b): a full-screen program receives Escape itself; Normal mode does not open"
 
-# --- 11. Objects: w / b / Enter, Escape, a click; Super+K ------------------------------------
+# --- 11. Objects: ]o / [o / Enter, Escape, a click; Super+K ------------------------------------
 key "meta_l+f"
 drain
 type "ls /lib/halcyon\n"
@@ -888,12 +891,12 @@ regexp {leaf=([0-9]+) presents} $m -> L
 after 1000
 key "esc"
 want "halcyond: session tile leaf=$L normal mode" "Normal mode for the objects"
-type "b"
-want "halcyond: session tile leaf=$L run -> row \[0-9\]+ obj \[0-9\]+" "b selects an object"
-type "w"
-want "halcyond: session tile leaf=$L (run -> row \[0-9\]+ obj \[0-9\]+|no run forward)" "w steps"
-type "b"
-want "halcyond: session tile leaf=$L run -> row \[0-9\]+ obj \[0-9\]+" "b selects an object again"
+type {[o}
+want "halcyond: session tile leaf=$L object -> row \[0-9\]+ path /lib/halcyon" "\[o goes to the last object"
+type {[o}
+want "halcyond: session tile leaf=$L object -> row \[0-9\]+ path /lib/halcyon" "\[o goes to the one before it"
+type {]o}
+want "halcyond: session tile leaf=$L object -> row \[0-9\]+ path /lib/halcyon" "\]o goes to the next"
 key "ret"
 set m [want {halcyond: menu [0-9]+ placed at [0-9]+ [0-9]+ \([0-9]+x[0-9]+\) for path (/lib/halcyon[^ ]*) run at ([0-9]+) ([0-9]+) ([0-9]+) ([0-9]+)} "Enter opens the object's menu"]
 regexp {for path (/lib/halcyon[^ ]*) run at ([0-9]+) ([0-9]+) ([0-9]+) ([0-9]+)} $m -> P rx ry rw rh
@@ -908,7 +911,7 @@ want "halcyond: menu \[0-9\]+ placed at \[0-9\]+ \[0-9\]+ \\(\[0-9\]+x\[0-9\]+\\
 key "ret"
 want_ex "halcyond: menu ran: ls -l -- '$P'" "the first command runs on exactly that object"
 want "halcyond: session tile leaf=$L insert mode" "a chosen command returns the tile to typing"
-lc_pass "manual(11a): w / b step between objects, Enter opens the object's menu, Escape runs nothing, and a click opens the same menu, whose ls runs on $P"
+lc_pass "manual(11a): \]o / \[o step between objects, Enter opens the object's menu, Escape runs nothing, and a click opens the same menu, whose ls runs on $P"
 
 drain
 key "meta_l+k"
@@ -934,10 +937,11 @@ proc show_section {name pages} {
     after 1000
     key "esc"
     want "halcyond: session tile leaf=$L normal mode" "Normal mode over `manual $name`"
-    type "g"
+    type "gg"
     capture "section-$name-01"
     for {set p 2} {$p <= $pages} {incr p} {
-        type "dd"
+        type "2"
+        key "ctrl+d"
         capture [format "section-%s-%02d" $name $p]
     }
     type "i"

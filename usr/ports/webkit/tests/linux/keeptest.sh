@@ -74,6 +74,8 @@ if [ "${TRUST:-0}" = 1 ]; then # a throwaway machine: the certificate is vouched
     how hsts-kept https http://strict.test:8732/how
     how hsts-below https http://www.strict.test:8732/how
     how hsts-other http http://other.test:8731/how
+    # Sent on by another website: the page is a page of the one that promised, from then on.
+    how hsts-hop https "http://other.test:8731/hop?http://strict.test:8732/how"
     grep -q '^strict.test [0-9]* [0-9]* 1$' "$H/lib/webkit/kept/cache/HSTS/hsts.txt"; say $? "the host stands in lib/webkit/kept/cache/HSTS/hsts.txt"
     how hsts-forget https "https://strict.test:8732/how?forget"
     how hsts-after http http://strict.test:8731/how

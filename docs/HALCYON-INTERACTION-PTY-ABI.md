@@ -280,7 +280,9 @@ not an application endpoint. Each request is exactly 80 bytes: magic HIA1 at0,
 u16 version1 at4, u16 operation at6, u64 nonzero request ID at8, u32 leaf at16,
 u32 expected host PID at20, and u64 binding/foreground epoch/subject stripes/
 controller generation/context ID/context epoch at24/32/40/48/56/64. The final
-u64 at72 is reserved zero. Operations1..4 are Bind, Publish, Check, Unbind.
+u64 at72 is reserved zero. Operations1..4 are Bind, Publish, Check, Unbind;
+5 is BindOwner, for a program with a tile of its own, which has no terminal
+(HALCYON-INTERACTION-ABI.md). The rules here are a terminal's.
 Bind uses leaf/host PID/binding; Unbind uses leaf/binding. Their remaining fields
 are zero. Publish/Check use every identity/epoch field, all nonzero, with PID0.
 A fixed40-byte reply echoes the prefix/op/request, then u64 focus, seat and

@@ -519,12 +519,63 @@ Patch replay and comparison of the other platforms' code passed. Linux and targe
 Self-review followed the charge through early replies, a scan shared by several opens, a cancelled wait and a reset during the scan.
 Patch replay and comparison of the other platforms' code passed. Linux and target checks are pending.
 
-**Failed saves and disk cleanup.** A failed write now releases its index entry and charge, including for a replacement.
+**Failed saves and disk cleanup.** The initial cleanup released the index entry and charge for every failed write. The replacement rule below supersedes that behavior.
 The disk queue attempts to remove both files. Complete scans check for unused separate bodies. Cache removal includes unreadable entries.
 A filesystem that refuses deletion can still leave files behind. The design records lookup timing and the need to retry a save when an open delays space recovery.
 Self-review covered partial batches, resets, incomplete directory listings, failed opens and unlinks, and removal with or without a loaded index.
 Stand-ins passed 15,120 directory order and mode cases, two partial listings and 216 batch accounting cases.
 Patch replay and comparison of the other platforms' code passed. Linux and target checks are pending.
+
+**Test-only storage operations (December 30).** The port requires `AllowTestOnlyIPC` to clear or inspect the cache representation or reset the quota update for testing.
+Self-review covered both storage and web-process network message lists. WebKit's message parser confirmed the two annotation changes.
+The patch replay passed. Runtime verification of this change is pending.
+
+**Publishing the cache list.** A complete sibling file replaces the list by rename. Removing the last name writes a count of zero so clearing site data still finds a cache held by a page.
+Self-review covered absence, incomplete reads, malformed counts and names, trailing data, short writes, failed flush or rename and both callers' error paths.
+Patch replay and comparison of the other platforms' code passed. Linux and target checks are pending.
+
+**Retiring unlisted disk caches.** The first successful cache-list read schedules one removal per unlisted cache UUID on its existing disk queue.
+Self-review covered partial lists, names without directories, repeated names across partitions, non-directory entries, a second manager and memory storage.
+Removals share the four disk queues. There is no separate per-site limit for cleanup. Only the listed names enter the first count.
+Patch replay and comparison of the other platforms' code passed. Linux and target checks are pending.
+
+**Settling a batch of cache writes.** A replacement that fails while the record file may remain restores its previous index entry.
+Each position has a distinct key. The disk charge covers the larger size until completion, and the previous index remains counted.
+Self-review covered repeated matches, a queued deletion, a reset, a smaller replacement, mixed results and the synchronous memory store.
+Patch replay and comparison of the other platforms' code passed. Linux and target checks are pending.
+
+**Measuring caches.** Each disk scan for the initial size takes one turn in the site's read queue.
+Self-review covered removal before and during a turn, reset, connection loss, an intervening open and a save waiting for space.
+Patch replay and comparison of the other platforms' code passed. Linux and target checks are pending.
+
+**Request sites.** One site comparison covers the network task, redirects and downloads on Thylacine.
+Self-review covered sibling hosts, public suffixes, both directions and addresses without hosts.
+Added compile-time checks and WebCore URL cases in `placetest.cpp`. Patch replay and comparison of the other platforms' code passed.
+Compilation, Linux and target checks are pending.
+
+**Main-page HTTPS upgrades.** An upgrade lookup requires the current request and first party to have hosts in the same site.
+Self-review traced a main-frame redirect through the document loader, the network loader and the replacement curl request, plus standalone downloads and preconnects.
+Added compile-time and WebCore URL checks. Patch replay and comparison of the other platforms' code passed. Compilation, Linux and target checks are pending.
+
+**First navigation question.** A browser request keeps its number and its contents through the first policy decision, including a change of process.
+Self-review followed the main frame and process checks, the address passed to the window, the stored navigation and the request sent to a new process.
+The linked test now uses WebCore requests for bodies, headers, parsed URLs, direct loads, upgrades, exceptions and subsequent questions.
+Patch replay and comparison of the other platforms' code passed. Compilation, Linux and target checks are pending.
+
+**Local file approval.** The asynchronous policy reply checks the asking process's place before recording a file approval.
+Self-review traced a fresh file load, navigation within the same directory, history and transfer to a new process.
+Patch replay and comparison of the other platforms' code passed. Linux and target checks are pending.
+
+**Main-page request fields.** A process change skips the usual setup for a continuing request. The browser now supplies the main-page flag
+and first party after an HTTP upgrade or direct web load. The first question also clears four fields specific to page actions, even on an equal request.
+Self-review traced the frame loader, policy client and process change. The request table covers all three site dispositions, bodies, upgrades,
+equal requests, later fragments and page actions. The design records the space needed to replace the cache list.
+Patch replay and comparison with the port header passed. Compilation, Linux and target checks are pending.
+
+**First questions for browser loads.** History, reload, local files and supplied content now clear the same four page action fields as direct browser loads.
+Their requests retain their existing handling. Self-review traced page navigation creation, same-document actions and a window opened by a page.
+The navigation table checks the fields and request preservation for those paths, later questions and redirects.
+Patch replay and comparison with the port header passed. Compilation, Linux and target checks are pending.
 
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 

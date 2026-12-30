@@ -1,5 +1,5 @@
 //! Ordered compositor ownership changes and decisions; never drawing events.
-use crate::interaction_control::{Op, Reply, Request};
+use crate::interaction_control::{Op, Reply, Request, OWNER};
 use alloc::collections::VecDeque;
 
 pub const RECORD_BYTES: usize = 80;
@@ -29,6 +29,11 @@ pub enum Body {
         request: u64,
         op: Op,
         result: Result<Reply, u32>,
+    },
+    /// Of a program with tiles of its own: the one that has the focus now.
+    FocusGained {
+        leaf: u32,
+        binding: u64,
     },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +77,7 @@ impl Record {
                     Err(e) => [op as u64, e as u64, 0, 0, 0],
                 },
             ),
+            Body::FocusGained { leaf, binding } => (7, 0, leaf, binding, [0; 5]),
         };
         let mut b = [0; RECORD_BYTES];
         b[..4].copy_from_slice(b"HIO1");
@@ -109,12 +115,20 @@ impl Record {
             word(b, 64),
             word(b, 72),
         ];
-        let route = leaf != 0 && binding != 0 && binding <= i64::MAX as u64;
+        let route = leaf != 0 && binding != 0 && binding & OWNER == 0;
+        // A program with a tile of its own: no leaf, and nothing of a terminal's.
+        let program = binding & OWNER != 0 && binding != OWNER;
+        let owner = leaf == 0 && program;
         let body = match b[6] {
             1 if request == 0 && leaf == 0 && binding == 0 && w[0] != 0 && w[1..] == [0; 4] => {
                 Body::Ready(w[0])
             }
-            2 if request == 0 && route && w[0] != 0 && w[0] != u64::MAX && w[1..] == [0; 4] => {
+            2 if request == 0
+                && (route || owner)
+                && w[0] != 0
+                && w[0] != u64::MAX
+                && w[1..] == [0; 4] =>
+            {
                 Body::FocusLost {
                     leaf,
                     binding,
@@ -127,18 +141,21 @@ impl Record {
                 foreground: w[0],
                 subject: w[1],
             },
-            4 if request == 0 && route && w == [0; 5] => Body::Retired { leaf, binding },
+            4 if request == 0 && (route || owner) && w == [0; 5] => Body::Retired { leaf, binding },
             5 if request == 0 && leaf == 0 && binding == 0 && w == [0; 5] => Body::Reset,
-            6 if request != 0 && route => {
-                let op = match w[0] {
-                    1 => Op::Bind,
-                    2 => Op::Publish,
-                    3 => Op::Check,
-                    4 => Op::Unbind,
-                    _ => return None,
+            6 if request != 0 && (route || owner) => {
+                let op = Op::of(w[0])?;
+                let its_own = match op {
+                    Op::Check => true,
+                    Op::BindOwner => owner,
+                    _ => route,
                 };
+                if !its_own {
+                    return None;
+                }
                 let result = if w[1] == 0 {
-                    if w[2] == 0 || w[2] == u64::MAX || (op == Op::Unbind) != (w[4] == 0) {
+                    let without = owner || op == Op::Unbind;
+                    if w[2] == 0 || w[2] == u64::MAX || without != (w[4] == 0) {
                         return None;
                     }
                     Ok(Reply {
@@ -162,13 +179,17 @@ impl Record {
                     result,
                 }
             }
+            // Which of its tiles: the one record of such a program that names a leaf.
+            7 if request == 0 && leaf != 0 && program && w == [0; 5] => {
+                Body::FocusGained { leaf, binding }
+            }
             _ => return None,
         };
         Some(Self { sequence, body })
     }
 }
 impl Body {
-    /// Whose terminal it is about.
+    /// Whose terminal or program it is about.
     fn route(&self) -> (u32, u64) {
         match *self {
             Self::Ready(_) | Self::Reset => (0, 0),
@@ -176,6 +197,7 @@ impl Body {
             | Self::Terminal { leaf, binding, .. }
             | Self::Retired { leaf, binding }
             | Self::Decision { leaf, binding, .. } => (leaf, binding),
+            Self::FocusGained { binding, .. } => (0, binding),
         }
     }
     pub fn decision(r: Request, result: Result<Reply, u32>) -> Self {
@@ -188,18 +210,21 @@ impl Body {
         }
     }
 }
-/// Terminals: one a pane, and one that is just being bound.
+/// Terminals, and as many programs with tiles of their own: one a pane, and one that is
+/// just being bound.
 pub const BINDINGS: usize = crate::layout::MAX_PANES + 1;
 /// The states of one foreground job that `push` keeps apart.
 const STATES: usize = 3;
 /// All that can be unread. One request is out at a time, so one decision at most stands in
 /// the journal, with a run of records before it and one after. In a run there are of a
-/// terminal a focus loss, its states and its end, and one Reset.
-pub const CAPACITY: usize = 2 * (BINDINGS * (1 + STATES + 1) + 1) + 2;
+/// terminal a focus loss, its states and its end, of a program a loss, a gain and its end,
+/// and one Reset.
+pub const CAPACITY: usize = 2 * (BINDINGS * (1 + STATES + 1 + 3) + 1) + 2;
 
 /// What the compositor has to say and nobody has read yet. A program can change the
 /// foreground job or the focus faster than the session reads, so records are merged where a
-/// reader ends the same: the first loss of the focus, the last foreground job, the end.
+/// reader ends the same: the first loss of the focus and the last gain, the last
+/// foreground job, the end.
 /// Never across a decision, which was made between what stands before and after it.
 /// Should it fill all the same, the whole history is poisoned and none of it hidden.
 pub struct Journal {
@@ -269,10 +294,19 @@ impl Journal {
             Body::Ready(_) | Body::Decision { .. } => true,
             // What it cancels was begun by a decision, and none stands in between; or the
             // reader began it since, and that decision comes after both.
-            Body::Reset | Body::FocusLost { .. } => !self
-                .entries
-                .range(run..)
-                .any(|b| its(b) && core::mem::discriminant(b) == core::mem::discriminant(&body)),
+            Body::Reset | Body::FocusLost { .. } => {
+                // What was gained before a loss is not there any more.
+                let gained = |b: &Body| its(b) && matches!(b, Body::FocusGained { .. });
+                self.remove(run, gained);
+                !self
+                    .entries
+                    .range(run..)
+                    .any(|b| its(b) && core::mem::discriminant(b) == core::mem::discriminant(&body))
+            }
+            Body::FocusGained { .. } => {
+                self.remove(run, |b| its(b) && matches!(b, Body::FocusGained { .. }));
+                true
+            }
             Body::Terminal { foreground, .. } => {
                 // A foreground job's number is never used again: the new one ends whatever
                 // stood under it. Under the SAME number a nomination that came and went has
@@ -372,7 +406,7 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec::Vec;
+    use alloc::{vec, vec::Vec};
     fn lost(epoch: u64) -> Body {
         Body::FocusLost {
             leaf: 2,
@@ -443,6 +477,10 @@ mod tests {
                 binding: 3,
             },
             Body::Reset,
+            Body::FocusGained {
+                leaf: 2,
+                binding: OWNER | 3,
+            },
             Body::Decision {
                 leaf: 2,
                 binding: 3,
@@ -512,6 +550,79 @@ mod tests {
         out
     }
     #[test]
+    fn an_owner_has_no_leaf_no_terminal_record_and_no_foreground() {
+        let binding = crate::interaction_control::owner_binding(7).unwrap();
+        let taken = |body| {
+            let r = Record { sequence: 1, body };
+            Record::decode(&r.encode()) == Some(r)
+        };
+        let decided = |op, leaf, binding, foreground| Body::Decision {
+            leaf,
+            binding,
+            request: 5,
+            op,
+            result: Ok(Reply {
+                op,
+                request: 5,
+                focus: 6,
+                seat: 0,
+                foreground,
+            }),
+        };
+        let refused = |op, leaf, binding| Body::Decision {
+            leaf,
+            binding,
+            request: 5,
+            op,
+            result: Err(1),
+        };
+        assert!(taken(Body::FocusLost {
+            leaf: 0,
+            binding,
+            epoch: 4
+        }));
+        assert!(taken(Body::Retired { leaf: 0, binding }));
+        assert_eq!(
+            taken(Body::FocusGained { leaf: 2, binding }),
+            true,
+            "it names a tile"
+        );
+        for (leaf, binding) in [(0, binding), (2, 3), (2, OWNER), (2, 0)] {
+            let gained = Body::FocusGained { leaf, binding };
+            assert_eq!(taken(gained), false, "{gained:?}");
+        }
+        assert!(!taken(Body::Terminal {
+            leaf: 0,
+            binding,
+            foreground: 1,
+            subject: 6
+        }));
+        for (leaf, binding) in [(2, binding), (0, 3), (0, OWNER)] {
+            assert!(!taken(Body::FocusLost {
+                leaf,
+                binding,
+                epoch: 4
+            }));
+            assert!(!taken(Body::Retired { leaf, binding }));
+            assert!(!taken(decided(Op::BindOwner, leaf, binding, 0)));
+            assert!(!taken(refused(Op::BindOwner, leaf, binding)));
+        }
+        for op in [Op::Bind, Op::Publish, Op::Check, Op::Unbind, Op::BindOwner] {
+            let its_own = matches!(op, Op::Check | Op::BindOwner);
+            assert_eq!(taken(decided(op, 0, binding, 0)), its_own, "{op:?}");
+            assert_eq!(taken(refused(op, 0, binding)), its_own, "{op:?}");
+            assert!(
+                !taken(decided(op, 0, binding, 8)),
+                "{op:?}: an owner has no foreground"
+            );
+            assert_eq!(
+                taken(refused(op, 2, 3)),
+                op != Op::BindOwner,
+                "{op:?}: a terminal's"
+            );
+        }
+    }
+    #[test]
     fn overflow_discards_history_and_never_recovers_in_place() {
         let mut j = Journal::new(1).unwrap();
         for n in 1..CAPACITY {
@@ -570,6 +681,52 @@ mod tests {
         );
     }
     #[test]
+    fn of_a_program_s_focus_the_first_loss_and_the_last_gain_stay() {
+        let gain = |leaf, n| Body::FocusGained {
+            leaf,
+            binding: OWNER | n,
+        };
+        let loss = |epoch, n| Body::FocusLost {
+            leaf: 0,
+            binding: OWNER | n,
+            epoch,
+        };
+        for (told, stays) in [
+            (vec![gain(2, 1), gain(3, 1)], vec![gain(3, 1)]),
+            (vec![gain(2, 1), loss(5, 1)], vec![loss(5, 1)]),
+            (
+                vec![loss(5, 1), gain(2, 1), loss(6, 1), gain(3, 1)],
+                vec![loss(5, 1), gain(3, 1)],
+            ),
+            (vec![loss(5, 1), gain(2, 1), loss(6, 1)], vec![loss(5, 1)]),
+            // Another program's, and a terminal's that has the leaf's number.
+            (
+                vec![gain(2, 1), loss(5, 2), of(1, 6)],
+                vec![gain(2, 1), loss(5, 2), of(1, 6)],
+            ),
+            (vec![gain(2, 1), gain(2, 2)], vec![gain(2, 1), gain(2, 2)]),
+            (
+                vec![
+                    gain(2, 1),
+                    Body::Retired {
+                        leaf: 0,
+                        binding: OWNER | 1,
+                    },
+                ],
+                vec![Body::Retired {
+                    leaf: 0,
+                    binding: OWNER | 1,
+                }],
+            ),
+            (
+                vec![gain(2, 1), decided(1), loss(5, 1), gain(2, 1)],
+                vec![gain(2, 1), decided(1), loss(5, 1), gain(2, 1)],
+            ),
+        ] {
+            assert_eq!(unread(&told), stays, "{told:?}");
+        }
+    }
+    #[test]
     fn nothing_merges_across_a_decision() {
         let told = [
             of(3, 5),
@@ -586,8 +743,8 @@ mod tests {
             [of(3, 5), state(3, 1, 9), decided(1), end(3)]
         );
     }
-    /// Every terminal there can be, whatever runs in it, around the one decision that can
-    /// be unread.
+    /// Every terminal and every program there can be, whatever they do, around the one
+    /// decision that can be unread.
     #[test]
     fn no_storm_fills_the_journal() {
         let mut j = Journal::new(1).unwrap();
@@ -601,12 +758,26 @@ mod tests {
         for run in 0..2 {
             for epoch in 1..100_000 {
                 let binding = 3 + some(BINDINGS as u64);
-                let body = match some(4) {
+                let owner = binding | OWNER;
+                let body = match some(8) {
                     0 => of(binding, epoch),
                     1 => state(binding, epoch / 5000 + 1, some(5)),
                     2 => Body::Reset,
+                    3 | 4 => Body::FocusGained {
+                        leaf: 1 + some(BINDINGS as u64) as u32,
+                        binding: owner,
+                    },
+                    5 => Body::FocusLost {
+                        leaf: 0,
+                        binding: owner,
+                        epoch,
+                    },
                     // Rare, for an end takes out all that would pile up.
-                    _ if some(64) == 0 => end(binding),
+                    6 if some(64) == 0 => end(binding),
+                    6 if some(64) == 0 => Body::Retired {
+                        leaf: 0,
+                        binding: owner,
+                    },
                     _ => state(binding, epoch / 5000 + 1, 0),
                 };
                 assert_eq!(j.push(body), Ok(()), "{epoch}: {body:?}");

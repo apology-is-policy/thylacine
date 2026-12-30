@@ -744,11 +744,9 @@ if {$v ne $ground} { lc_fail "after Esc the sample rect read {$v}, not the groun
 lc_pass "session-instrument: a DIALOG dims the whole display ({$ground} -> {$dimmed}), the scene behind it keeps drawing (the footer changed as a job ended under it), and Esc puts the ground back (section 10 as revised 2026-09-16)"
 
 # --- Normal mode in a listing of the history --------------------------------
-# `ls -l` writes one code block with an object on each line, and a block is one
-# row of the history. From the top `w` marks its first entry and then the next
-# one, on the same row. Off the run and back nothing in it is marked: Enter
-# marks the first entry again and opens no menu, and the next Enter opens the
-# menu of that one, on a line that the tile shows.
+# `ls -l` writes one code block with an object on each line. From the top `]o` goes
+# to its first entry and then to the next one, a line further down, and Enter opens
+# the menu of that one, on a line that the tile shows.
 set timeout 60
 htype "ls -l /bin; sleep 2\n"
 expect {
@@ -765,40 +763,28 @@ expect {
 }
 hkey "esc"
 expect {
-    -re "halcyond: session tile leaf=$A history (\\d+) rows\[\\r\\n\]" {}
+    -re "halcyond: session tile leaf=$A history (\\d+) rows over a \\d+x\\d+ grid\[\\r\\n\]" {}
     timeout { lc_fail "Esc did not enter Normal mode in tile $A" }
     eof     { lc_fail "EOF waiting for Normal mode" }
 }
 if {$expect_out(1,string) < 2} { lc_fail "the listing left $expect_out(1,string) rows of history: no block to walk" }
-proc marked_run {what} {
+proc next_object {what} {
     global A
+    htype {]o}
     expect {
-        -re "halcyond: session tile leaf=$A run -> row (\\d+) obj (\\d+)\[\\r\\n\]" {
+        -re "halcyond: session tile leaf=$A object -> row (\\d+) path (/bin/\\S+)\[\\r\\n\]" {
             return [list $expect_out(1,string) $expect_out(2,string)]
         }
-        -re "halcyond: session tile leaf=$A no run \[^\\r\\n\]*" { lc_fail "$what: $expect_out(0,string)" }
-        timeout { lc_fail "$what: no run was marked" }
+        -re "halcyond: session tile leaf=$A (object ->|no object) \[^\\r\\n\]*\[\\r\\n\]" { lc_fail "$what: $expect_out(0,string)" }
+        timeout { lc_fail "$what: the caret went to no object" }
         eof     { lc_fail "$what: EOF" }
     }
 }
-hkey "g"
-hkey "w"
-lassign [marked_run "the first object of the history"] row1 obj1
-hkey "w"
-lassign [marked_run "the next object"] row2 obj2
-if {$row1 == 0 || $row2 != $row1 || $obj2 == $obj1} {
-    lc_fail "`w` went from row $row1 object $obj1 to row $row2 object $obj2, not along one block below the prompt"
-}
-hkey "k"
-hkey "j"
-hkey "ret"
-expect {
-    -re "halcyond: session tile leaf=$A selects obj (\\d+)\[\\r\\n\]" {
-        if {$expect_out(1,string) != $obj1} { lc_fail "Enter marked object $expect_out(1,string), not the block's first, $obj1" }
-    }
-    -re {halcyond: menu (\d+) placed[^\r\n]*} { lc_fail "Enter opened a menu for an object that was not marked: $expect_out(0,string)" }
-    timeout { lc_fail "Enter on the block marked nothing" }
-    eof     { lc_fail "EOF waiting for Enter to mark an object" }
+htype "gg"
+lassign [next_object "the first object of the history"] row1 obj1
+lassign [next_object "the next object"] row2 obj2
+if {$row2 != $row1 + 1 || $obj2 eq $obj1} {
+    lc_fail "`]o` went from row $row1, $obj1, to row $row2, $obj2, not to the next line of the listing"
 }
 hkey "ret"
 expect {
@@ -807,9 +793,10 @@ expect {
         set ry $expect_out(8,string); set rh $expect_out(10,string)
     }
     -re {halcyond: menu (surface failed|place refused)[^\r\n]*} { lc_fail "the menu was refused: $expect_out(0,string)" }
-    timeout { lc_fail "the second Enter opened no menu" }
+    timeout { lc_fail "Enter opened no menu" }
     eof     { lc_fail "EOF waiting for the menu" }
 }
+if {$mref ne $obj2} { lc_fail "Enter opened the menu of $mref, and the caret is on $obj2" }
 lassign [header_of $A] ax ay aw ah
 if {$rx < $ax || $rx >= $ax + $aw || $ry < $ay + $ah || $ry + $rh > $H} {
     lc_fail "the menu's object is at $rx,$ry + $rh, outside tile $A (x $ax + $aw, below [expr {$ay + $ah}])"
@@ -826,7 +813,7 @@ expect {
     timeout { lc_fail "`i` did not return tile $A to typing" }
     eof     { lc_fail "EOF waiting for Insert" }
 }
-lc_pass "session-instrument: Normal mode walks the objects of a listing in the history, and Enter marks one before it opens its menu ($mref)"
+lc_pass "session-instrument: Normal mode goes along the objects of a listing in the history, and Enter opens the menu of the one it is on ($mref)"
 
 # --- I-7b (9.5 / 14.5): Super+Q ASKS while a job runs; Cancel keeps both -------
 # The chord is no longer the compositor's act: it is DELIVERED to the rail's

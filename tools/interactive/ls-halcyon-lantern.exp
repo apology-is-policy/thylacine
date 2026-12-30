@@ -351,9 +351,9 @@ after 800
 key "meta_l+0"
 after 1500
 
-# Esc opens Normal mode, which says the flat list's size and the history's
-# share of it; `i` returns. With a SHOT name it also pages three screens up
-# (`u` is half a page) and captures the view there: a tile's history is
+# Esc opens Normal mode, which says how many rows it shows, the history's
+# share of them, and the grid's size; `i` returns. With a SHOT name it also pages three screens up
+# (Ctrl-U is half a page) and captures the view there: a tile's history is
 # reachable only through Normal mode (the view follows the cursor; a tile
 # takes no wheel). It consumes every line it waits for, so no later call can
 # read an earlier call's count.
@@ -366,13 +366,17 @@ proc normal_rows {what {shot ""}} {
         eof { lc_fail "EOF waiting for Normal mode ($what)" }
     }
     expect {
-        -re {halcyond: session tile leaf=[0-9]+ history ([0-9]+) rows} { set hist $expect_out(1,string) }
+        -re {halcyond: session tile leaf=[0-9]+ history ([0-9]+) rows over a [0-9]+x([0-9]+) grid} {
+            set hist $expect_out(1,string)
+            set grid $expect_out(2,string)
+        }
         timeout { lc_fail "Normal mode said no history count ($what)" }
         eof { lc_fail "EOF waiting for the history count ($what)" }
     }
     set png ""
     if {$shot ne ""} {
-        type "uuuuuu"
+        type "6"
+        key "ctrl+u"
         set png [capture $shot]
     }
     type "i"
@@ -382,7 +386,7 @@ proc normal_rows {what {shot ""}} {
         eof { lc_fail "EOF waiting for Insert mode ($what)" }
     }
     lc_step "$what: $hist history rows of $all"
-    return [list $hist [expr {$all - $hist}] $png]
+    return [list $hist $grid $png]
 }
 
 # (6) TC-1a's move, which (5) cannot see.

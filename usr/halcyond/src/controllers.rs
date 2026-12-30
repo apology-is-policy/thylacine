@@ -10,7 +10,7 @@
 use crate::{clipboard::Owner, clipbroker::Authority};
 use libhalcyon::{
     interaction_body::{Scope, MAX_CONTROLLERS},
-    interaction_control::{Op, Reply, Request},
+    interaction_control::{owner_binding, Op, Reply, Request},
     interaction_wire::{Failure, Mode, MAX_LABEL},
 };
 
@@ -27,6 +27,16 @@ pub struct Peer {
 pub struct RouteKey {
     pub leaf: u32,
     pub incarnation: u64,
+}
+impl RouteKey {
+    /// A program with a tile of its own stands on no route: leaf 0, which no pane
+    /// has, and the binding, which is never used again.
+    pub fn own(binding: u64) -> Self {
+        Self {
+            leaf: 0,
+            incarnation: binding,
+        }
+    }
 }
 /// Authenticated host route after HIA setup, with app-owned context names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +61,29 @@ impl ModeReport {
         core::str::from_utf8(&self.label[..self.length as usize]).unwrap()
     }
 }
+/// What the programs in the terminals say of themselves, by pane, for a reader that knows
+/// which pane has the focus; and the program with tiles of its own that has it, by its leaf.
+/// No authority and no label.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modes {
+    panes: [Option<(RouteKey, Mode, bool)>; MAX_CONTROLLERS as usize],
+    own: Option<(u32, Mode, bool)>,
+}
+impl Modes {
+    /// In a leaf that is none of the session's terminals.
+    pub fn of_own(&self, leaf: u32) -> Option<(Mode, bool)> {
+        self.own
+            .filter(|own| own.0 == leaf)
+            .map(|(_, mode, readonly)| (mode, readonly))
+    }
+    pub fn of(&self, pane: RouteKey) -> Option<(Mode, bool)> {
+        self.panes
+            .iter()
+            .flatten()
+            .find(|(route, ..)| *route == pane)
+            .map(|&(_, mode, readonly)| (mode, readonly))
+    }
+}
 #[derive(Clone, Copy)]
 struct Entry {
     terminal: Terminal,
@@ -66,6 +99,8 @@ pub struct Controllers {
     next: u64,
     last_publish: u64,
     entries: [Option<Entry>; MAX_CONTROLLERS as usize],
+    /// The leaf with the focus and the binding of the program whose own tile it is.
+    own_focus: Option<(u32, u64)>,
 }
 const _: () = assert!(core::mem::size_of::<Controllers>() <= 16 * 1024);
 
@@ -81,6 +116,7 @@ impl Controllers {
             next: 1,
             last_publish: 0,
             entries: [None; MAX_CONTROLLERS as usize],
+            own_focus: None,
         })
     }
     fn peer_valid(&self, p: Peer) -> bool {
@@ -108,6 +144,40 @@ impl Controllers {
         }) {
             return Err(Failure::Busy);
         }
+        self.enter(Op::Publish, t, p, request)
+    }
+    /// The same for a program with a tile of its own, which the compositor looks for:
+    /// here it is only a live peer, registered once.
+    pub fn prepare_own(
+        &mut self,
+        context: u64,
+        epoch: u64,
+        p: Peer,
+        request: u64,
+    ) -> Result<Request, Failure> {
+        if self.normal.is_none() || !self.peer_valid(p) {
+            return Err(Failure::Denied);
+        }
+        if [context, epoch, request].contains(&0) || request <= self.last_publish {
+            return Err(Failure::Invalid);
+        }
+        if self.entries.iter().flatten().any(|e| {
+            e.pending.is_some() || (e.terminal.route.leaf == 0 && e.peer.stripes == p.stripes)
+        }) {
+            return Err(Failure::Busy);
+        }
+        let binding = owner_binding(self.next).ok_or(Failure::Busy)?;
+        let route = RouteKey::own(binding);
+        let t = Terminal {
+            route,
+            binding,
+            foreground: 0,
+            context,
+            epoch,
+        };
+        self.enter(Op::BindOwner, t, p, request)
+    }
+    fn enter(&mut self, op: Op, t: Terminal, p: Peer, request: u64) -> Result<Request, Failure> {
         let slot = self
             .entries
             .iter()
@@ -131,7 +201,7 @@ impl Controllers {
             subject: p.stripes,
         };
         let publish = Request {
-            op: Op::Publish,
+            op,
             request,
             leaf: t.route.leaf,
             binder_pid: 0,
@@ -170,7 +240,7 @@ impl Controllers {
         let e = self.entries[slot].unwrap();
         let valid = match result {
             Ok(r)
-                if r.op == Op::Publish
+                if r.op == request.op
                     && r.request == request.request
                     && r.foreground == request.foreground
                     && r.focus != 0
@@ -251,6 +321,25 @@ impl Controllers {
             .flatten()
             .find(|e| e.pending.is_none() && e.terminal.route == focused)
             .and_then(|e| e.report)
+    }
+    /// A program with tiles of its own has the focus in `leaf`, or has lost it.
+    pub fn own_focus(&mut self, binding: u64, leaf: Option<u32>) {
+        if leaf.is_some() || self.own_focus.is_some_and(|(_, had)| had == binding) {
+            self.own_focus = leaf.map(|leaf| (leaf, binding));
+        }
+    }
+    /// Every pane's report, and that of the program whose own tile has the focus.
+    pub fn modes(&self) -> Modes {
+        let mut out = Modes::default();
+        let panes = self.entries.iter().flatten().map(|e| e.terminal.route);
+        for (slot, route) in out.panes.iter_mut().zip(panes.filter(|r| r.leaf != 0)) {
+            *slot = self.mode(route).map(|r| (route, r.mode, r.readonly));
+        }
+        out.own = self.own_focus.and_then(|(leaf, binding)| {
+            let r = self.mode(RouteKey::own(binding))?;
+            Some((leaf, r.mode, r.readonly))
+        });
+        out
     }
     /// Only for the owner's trusted ordered notifications; never a wire query.
     pub(crate) fn on_route(&self, route: RouteKey, mut visit: impl FnMut(Authority)) {
@@ -552,6 +641,34 @@ mod tests {
         assert_eq!(c.mode(terminal(1).route).unwrap().label().len(), 64);
     }
     #[test]
+    fn the_table_of_modes_holds_what_is_true_now_and_nobody_elses() {
+        let mut c = table();
+        let s = bind(&mut c, 1);
+        let s2 = bind(&mut c, 2);
+        c.report(peer(), s2, 1, Mode::Insert, true, "").unwrap();
+        let modes = c.modes();
+        assert_eq!(modes.of(terminal(1).route), None, "it has not said");
+        assert_eq!(modes.of(terminal(2).route), Some((Mode::Insert, true)));
+        let later = RouteKey {
+            incarnation: terminal(2).route.incarnation + 1,
+            ..terminal(2).route
+        };
+        assert_eq!(modes.of(later), None, "the pane's next life");
+        // A change is a change, and the same said again is none.
+        c.report(peer(), s2, 2, Mode::Insert, true, "other")
+            .unwrap();
+        assert_eq!(c.modes(), modes);
+        c.report(peer(), s, 1, Mode::Normal, false, "").unwrap();
+        assert_eq!(c.modes().of(terminal(1).route), Some((Mode::Normal, false)));
+        // With the seat away nobody has a mode, and with the registration it goes.
+        let normal = c.normal.take();
+        assert_eq!(c.modes(), Modes::default());
+        c.normal = normal;
+        c.route_gone(terminal(2).route, |_| {});
+        assert_eq!(c.modes().of(terminal(2).route), None);
+        assert_eq!(c.modes().of(terminal(1).route), Some((Mode::Normal, false)));
+    }
+    #[test]
     fn quotas_duplicates_and_counters_fail_without_evicting_live_entries() {
         let mut c = table();
         let s = bind(&mut c, 1);
@@ -619,6 +736,130 @@ mod tests {
             assert_eq!(gone[0].scope, s);
             assert!(c.authority(peer(), s).is_err());
         }
+    }
+    fn bind_own(c: &mut Controllers, p: Peer, request: u64) -> (Request, Scope) {
+        let r = c.prepare_own(4, 5, p, request).unwrap();
+        (r, c.finish(r, p, Ok(reply(r)), |_| {}).unwrap())
+    }
+    #[test]
+    fn an_owner_is_registered_once_and_beside_the_terminals() {
+        let mut c = table();
+        bind(&mut c, 1);
+        let (r, s) = bind_own(&mut c, peer(), 2);
+        assert_eq!(Request::decode(&r.encode()), Some(r));
+        assert_eq!(
+            (r.op, r.subject, r.controller),
+            (Op::BindOwner, peer().stripes, s.controller)
+        );
+        assert_eq!((s.context, s.epoch), (4, 5));
+        let a = c.authority(peer(), s).unwrap();
+        assert_eq!(
+            (a.leaf, a.binding, a.foreground, a.subject),
+            (0, r.binding, 0, 17)
+        );
+        // The same process again, on this connection or on another.
+        assert_eq!(c.prepare_own(6, 7, peer(), 3), Err(Failure::Busy));
+        let other = Peer {
+            connection: 8,
+            ..peer()
+        };
+        assert_eq!(c.prepare_own(6, 7, other, 3), Err(Failure::Busy));
+        // Another process has a place of its own, and so has a terminal.
+        let second = Peer {
+            stripes: 18,
+            ..other
+        };
+        let taken = c.prepare_own(4, 5, second, 3);
+        assert_eq!(taken.as_ref().err(), None, "another process is refused");
+        let q = taken.unwrap();
+        c.finish(q, second, Ok(reply(q)), |_| {}).unwrap();
+        assert_ne!(q.binding, r.binding);
+        bind(&mut c, 4);
+        let mut gone = Vec::new();
+        c.route_gone(RouteKey::own(r.binding), |o| gone.push(o.scope));
+        assert_eq!(gone, [s]);
+        let (again, _) = bind_own(&mut c, peer(), 5);
+        assert!(again.binding > q.binding, "a number is used once");
+    }
+    #[test]
+    fn a_program_s_mode_is_at_its_own_tile_while_that_has_the_focus() {
+        let mut c = table();
+        let (r, s) = bind_own(&mut c, peer(), 1);
+        let second = Peer {
+            connection: 8,
+            stripes: 18,
+            ..peer()
+        };
+        let (r2, s2) = bind_own(&mut c, second, 2);
+        c.own_focus(r.binding, Some(4));
+        assert_eq!(c.modes().of_own(4), None, "it has not said");
+        c.report(peer(), s, 1, Mode::Visual, true, "").unwrap();
+        c.report(second, s2, 1, Mode::Insert, false, "").unwrap();
+        assert_eq!(c.modes().of_own(4), Some((Mode::Visual, true)));
+        assert_eq!(c.modes().of_own(5), None, "another leaf");
+        assert_eq!(
+            c.modes().of(RouteKey::own(r.binding)),
+            None,
+            "it has no pane"
+        );
+        // The next one's gain can come before the loss of the one before.
+        c.own_focus(r2.binding, Some(5));
+        c.own_focus(r.binding, None);
+        assert_eq!(c.modes().of_own(5), Some((Mode::Insert, false)));
+        assert_eq!(c.modes().of_own(4), None);
+        c.own_focus(r2.binding, None);
+        assert_eq!(c.modes(), Modes::default());
+        c.own_focus(r.binding, Some(6));
+        assert_eq!(
+            c.modes().of_own(6),
+            Some((Mode::Visual, true)),
+            "said once, kept"
+        );
+        c.route_gone(RouteKey::own(r.binding), |_| {});
+        assert_eq!(c.modes(), Modes::default());
+    }
+    #[test]
+    fn an_owner_s_registration_asks_what_a_terminal_s_does() {
+        let mut c = table();
+        for dead in [
+            Peer {
+                alive: false,
+                ..peer()
+            },
+            Peer {
+                principal: 1,
+                ..peer()
+            },
+            Peer {
+                stripes: 0,
+                ..peer()
+            },
+        ] {
+            assert_eq!(c.prepare_own(4, 5, dead, 1), Err(Failure::Denied));
+        }
+        assert_eq!(c.prepare_own(0, 5, peer(), 1), Err(Failure::Invalid));
+        assert_eq!(c.prepare_own(4, 0, peer(), 1), Err(Failure::Invalid));
+        let r = c.prepare_own(4, 5, peer(), 1).unwrap();
+        assert_eq!(
+            c.prepare(terminal(1), peer(), 2),
+            Err(Failure::Busy),
+            "one at a time"
+        );
+        let as_publish = Reply {
+            op: Op::Publish,
+            ..reply(r)
+        };
+        assert_eq!(
+            c.finish(r, peer(), Ok(as_publish), |_| {}),
+            Err(Failure::Gone)
+        );
+        assert_eq!(
+            c.prepare_own(4, 5, peer(), 1),
+            Err(Failure::Invalid),
+            "an old request"
+        );
+        c.seat(None, |_| {});
+        assert_eq!(c.prepare_own(4, 5, peer(), 2), Err(Failure::Denied));
     }
     #[test]
     fn failed_publication_and_old_request_cannot_reuse_a_generation() {

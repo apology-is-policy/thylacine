@@ -1,5 +1,44 @@
 // These questions also compile alone with -std=c++20 -fsyntax-only and Shared/thylacine on the include path.
 #include "WorkerOwnership.h"
+#include "RequestSite.h"
+
+namespace RequestSiteTests {
+
+struct Host {
+    int value;
+    constexpr bool isEmpty() const { return !value; }
+};
+struct Address {
+    int name;
+    int site;
+    constexpr Host host() const { return { name }; }
+};
+struct Domain {
+    int value;
+    constexpr explicit Domain(Address address) : value(address.site) { }
+    constexpr bool operator==(const Domain&) const = default;
+    constexpr bool matches(Address address) const { return value == address.name; }
+};
+
+using WebKit::sameRequestSite;
+constexpr Address left { 1, 3 }, right { 2, 3 }, other { 4, 4 }, empty { 0, 0 }, embedded { 0, 4 };
+static_assert(sameRequestSite<Domain>(left, right));
+static_assert(sameRequestSite<Domain>(right, left));
+static_assert(!sameRequestSite<Domain>(left, other));
+static_assert(!sameRequestSite<Domain>(other, left));
+static_assert(sameRequestSite<Domain>(empty, empty));
+static_assert(sameRequestSite<Domain>(embedded, other));
+static_assert(!sameRequestSite<Domain>(other, embedded));
+
+using WebKit::mayCheckHTTPSUpgrade;
+static_assert(mayCheckHTTPSUpgrade<Domain>(left, left));
+static_assert(mayCheckHTTPSUpgrade<Domain>(left, right));
+static_assert(!mayCheckHTTPSUpgrade<Domain>(left, other));
+static_assert(!mayCheckHTTPSUpgrade<Domain>(other, empty));
+static_assert(!mayCheckHTTPSUpgrade<Domain>(embedded, other));
+static_assert(!mayCheckHTTPSUpgrade<Domain>(empty, empty));
+
+} // namespace RequestSiteTests
 
 namespace WorkerOwnershipTests {
 
@@ -121,6 +160,32 @@ static unsigned wrongSiteAnswers()
     check(site("a.github.io", "a.github.io") != site("b.github.io", "b.github.io"), "private suffix");
     check(site("localhost.", "localhost.") != site("localhost", "localhost"), "localhost");
 
+    auto same = [](const URL& a, const URL& b) { return WebKit::sameRequestSite<RegistrableDomain>(a, b); };
+    URL first { "http://a.example.com/a"_s }, second { "https://b.example.com:8443/b"_s };
+    URL suffix { "https://co.uk/"_s }, below { "https://a.co.uk/"_s };
+    check(same(first, second) && same(second, first), "request siblings");
+    check(!same(suffix, below) && !same(below, suffix), "request domains");
+    auto upgrade = [](const URL& url, const URL& top) { return WebKit::mayCheckHTTPSUpgrade<RegistrableDomain>(url, top); };
+    check(upgrade(first, second), "page site for upgrade");
+    URL nextHop { "http://www.example.org/after"_s };
+    check(!upgrade(nextHop, first) && upgrade(nextHop, nextHop), "new first party on a main-page redirect");
+    check(!upgrade(suffix, below) && !upgrade(below, suffix), "distinct upgrade sites");
+    check(!upgrade(first, URL { }) && !upgrade(URL { }, first), "no upgrade site");
+    std::array addresses { URL { }, URL { "file:///a"_s }, URL { "data:,a"_s }, URL { "blob:https://a.example.com/id"_s }, URL { "blob:null/id"_s }, first };
+    // Rows and columns follow addresses. Only a left-hand blob supplies its embedded origin.
+    constexpr bool expected[][6] = {
+        { true, true, true, true, true, false }, // empty
+        { true, true, true, true, true, false }, // file
+        { true, true, true, true, true, false }, // data
+        { false, false, false, false, false, true }, // blob with a website
+        { true, true, true, true, true, false }, // blob with an opaque origin
+        { false, false, false, false, false, true }, // website
+    };
+    for (size_t i = 0; i < addresses.size(); ++i) {
+        for (size_t j = 0; j < addresses.size(); ++j)
+            check(same(addresses[i], addresses[j]) == expected[i][j], "request site table");
+    }
+
     auto& store = PublicSuffixStore::singleton();
     check(store.isPublicSuffix("co.uk."_s) && store.isPublicSuffix("co.uk"_s), "direct suffix");
     check(store.isPublicSuffix(".co.uk."_s) && store.isPublicSuffix(".co.uk"_s), "cookie domain");
@@ -224,10 +289,7 @@ static unsigned wrongWebsiteAnswers()
 namespace NavigationIdentifierTests {
 
 // Keep WebCore's URL parsing and comparison. Only the objects that would need a live page are stand-ins.
-struct Request {
-    URL address;
-    const URL& url() const { return address; }
-};
+using Request = WebCore::ResourceRequest;
 
 struct Navigation {
     Request request;
@@ -235,6 +297,8 @@ struct Navigation {
     bool history { false };
     bool reload { false };
     bool alreadyAsked { false };
+    bool supplied { false };
+    bool substituteData() const { return supplied; }
     const Request& currentRequest() const { return request; }
     bool isFromAPIClientRequest() const { return fromBrowser; }
     bool targetItem() const { return history; }
@@ -248,6 +312,11 @@ struct Action {
         bool present;
         bool isNull() const { return !present; }
     } redirectResponse;
+    std::optional<Request> originalRequest { };
+    String downloadAttribute { };
+    std::optional<unsigned> ownerPermissionsPolicy { };
+    String clientRedirectSourceForHistory { };
+    std::optional<unsigned> privateClickMeasurement { };
 };
 
 static unsigned wrongAnswers()
@@ -258,6 +327,7 @@ static unsigned wrongAnswers()
     Navigation local { request("file:///one") };
     auto page = browser, history = browser, reload = browser, later = browser;
     page.fromBrowser = false;
+    page.alreadyAsked = true;
     history.history = true;
     reload.reload = true;
     later.alreadyAsked = true;
@@ -269,7 +339,8 @@ static unsigned wrongAnswers()
     Action sameRedirect { same.request, { true } };
 
     unsigned wrong = 0;
-    auto check = [&](const char* name, bool drop, const Navigation* navigation, const Action& action) {
+    auto check = [&](const char* name, bool drop, const Navigation* navigation, Action action) {
+        WebKit::restoreBrowserRequest(navigation, action);
         if (WebKit::shouldDropNavigationID(navigation, action) != drop) {
             printf("PLACE wrong: %s should %s the navigation ID\n", name, drop ? "drop" : "keep");
             ++wrong;
@@ -278,8 +349,8 @@ static unsigned wrongAnswers()
     check("no navigation", false, nullptr, other);
     check("same domain", false, &browser, same);
     check("HTTP to HTTPS", false, &browser, upgrade);
-    check("different domain", true, &browser, other);
-    check("different domain from HTTPS", true, &secure, other);
+    check("browser request", false, &browser, other);
+    check("secure browser request", false, &secure, other);
     check("another question without a redirect", true, &later, other);
     check("early redirect", true, &browser, redirect);
     check("redirect after the first question", false, &later, redirect);
@@ -292,9 +363,125 @@ static unsigned wrongAnswers()
     Navigation sibling { request("https://a.example.com/") };
     Navigation suffix { request("https://github.io/") };
     Navigation tenant { request("https://a.github.io/") };
+    sibling.alreadyAsked = suffix.alreadyAsked = tenant.alreadyAsked = true;
     check("sibling hosts", false, &sibling, { request("https://b.example.com/"), { false } });
     check("public suffix to tenant", true, &suffix, { tenant.request, { false } });
     check("tenant to public suffix", true, &tenant, { suffix.request, { false } });
+
+    auto mainPage = [](Request value) {
+        value.setIsTopSite(true);
+        value.setFirstPartyForCookies(value.url());
+        return value;
+    };
+    auto expect = [&](const char* name, const Navigation& navigation, Action action, const Request& wanted) {
+        WebKit::restoreBrowserRequest(&navigation, action);
+        auto matches = [&](const Request& actual) {
+            return actual.isTopSite() == wanted.isTopSite()
+                && actual.firstPartyForCookies() == wanted.firstPartyForCookies()
+                && actual.sameSiteDisposition() == wanted.sameSiteDisposition()
+                && actual == wanted;
+        };
+        if (!matches(action.request) || (action.originalRequest && !matches(*action.originalRequest))) {
+            printf("PLACE wrong request: %s\n", name);
+            ++wrong;
+        }
+    };
+    expect("page", page, same, same.request);
+    expect("history", history, same, same.request);
+    expect("reload", reload, same, same.request);
+    expect("local file", local, same, same.request);
+    expect("later action", later, same, same.request);
+    expect("redirect", browser, redirect, redirect.request);
+    auto supplied = browser;
+    supplied.supplied = true;
+    expect("substitute content", supplied, same, same.request);
+    expect("browser path", browser, same, mainPage(browser.request));
+    expect("browser address", browser, other, mainPage(browser.request));
+    expect("HTTPS", browser, upgrade, mainPage(secure.request));
+    expect("HTTPS stays", secure, same, mainPage(secure.request));
+    expect("nonstandard port", browser, { request("https://localhost:8443/one"), { false } }, mainPage(browser.request));
+    Navigation port { request("http://localhost:8080/a#part") };
+    expect("same port", port, { request("https://localhost:8080/a#part"), { false } }, mainPage(request("https://localhost:8080/a#part")));
+    Navigation canonical { request("http://reader@EXAMPLE.com:80#part") };
+    expect("parsed URL", canonical, { request("http://reader@example.com/#part"), { false } }, mainPage(canonical.request));
+    expect("upgrade with fragment", canonical, { request("https://example.com:443/"), { false } }, mainPage(request("https://reader@example.com/#part")));
+    for (auto* address : { "about:blank", "data:,hello" }) {
+        Navigation direct { request(address) };
+        expect(address, direct, same, direct.request);
+        check("before a direct load", true, &direct, redirect);
+    }
+
+    auto post = browser;
+    post.request.setHTTPMethod("POST"_s);
+    post.request.setHTTPContentType("text/plain"_s);
+    post.request.setHTTPBody(WebCore::FormData::create(Vector<uint8_t> { 1, 2, 3 }));
+    expect("request with body", post, { browser.request, { false }, same.request }, mainPage(post.request));
+    auto topPost = mainPage(post.request);
+    auto anotherBody = topPost;
+    anotherBody.setHTTPBody(WebCore::FormData::create(Vector<uint8_t> { 4, 5 }));
+    expect("body alone", post, { anotherBody, { false } }, topPost);
+    auto anotherType = topPost;
+    anotherType.setHTTPContentType("application/octet-stream"_s);
+    expect("header alone", post, { anotherType, { false } }, topPost);
+    Action equal { topPost, { false }, topPost };
+    WebKit::restoreBrowserRequest(&post, equal);
+    if (!equal.originalRequest || equal.request != topPost || *equal.originalRequest != topPost) {
+        printf("PLACE wrong request: equal request changed\n");
+        ++wrong;
+    }
+    expect("original alone", post, { topPost, { false }, anotherType }, topPost);
+    auto securePost = post.request;
+    securePost.setURL(URL { secure.request.url() });
+    expect("upgrade with body", post, upgrade, mainPage(securePost));
+
+    auto top = mainPage(browser.request);
+    expect("direct address", browser, { browser.request, { false } }, top);
+    using Disposition = Request::SameSiteDisposition;
+    constexpr std::array dispositions { Disposition::Unspecified, Disposition::SameSite, Disposition::CrossSite };
+    for (auto given : dispositions) {
+        auto source = browser;
+        source.request.setSameSiteDisposition(given);
+        auto wanted = mainPage(source.request);
+        for (auto reported : dispositions) {
+            if (reported == given)
+                continue;
+            auto current = top;
+            current.setSameSiteDisposition(reported);
+            expect("browser disposition", source, { current, { false } }, wanted);
+            expect("original disposition", source, { wanted, { false }, current }, wanted);
+        }
+    }
+
+    auto details = [&](const char* name, const Navigation* navigation, Action action, bool cleared, const Request* replacement = nullptr) {
+        auto expected = replacement ? *replacement : action.request;
+        auto original = action.originalRequest;
+        action.downloadAttribute = "report"_s;
+        action.ownerPermissionsPolicy = 1;
+        action.clientRedirectSourceForHistory = "https://example.com/start"_s;
+        action.privateClickMeasurement = 2;
+        WebKit::restoreBrowserRequest(navigation, action);
+        bool ok = cleared
+            ? action.downloadAttribute.isNull() && !action.ownerPermissionsPolicy && action.clientRedirectSourceForHistory.isNull() && !action.privateClickMeasurement
+            : action.downloadAttribute == "report"_s && action.ownerPermissionsPolicy == 1 && action.clientRedirectSourceForHistory == "https://example.com/start"_s && action.privateClickMeasurement == 2;
+        if (!ok || action.request != expected || action.originalRequest != original) {
+            printf("PLACE wrong action details: %s\n", name);
+            ++wrong;
+        }
+    };
+    details("first", &browser, same, true, &top);
+    details("equal", &browser, { top, { false }, top }, true);
+    details("page", nullptr, same, false);
+    details("page window", &page, same, false);
+    details("later equal", &later, { top, { false } }, false);
+    details("later fragment", &later, { request("http://localhost/one#part"), { false } }, false);
+    details("redirect", &browser, redirect, false);
+    history.fromBrowser = false;
+    reload.fromBrowser = false;
+    supplied.fromBrowser = false;
+    details("history", &history, same, true);
+    details("reload", &reload, same, true);
+    details("substitute content", &supplied, same, true);
+    details("file", &local, same, true);
     return wrong;
 }
 

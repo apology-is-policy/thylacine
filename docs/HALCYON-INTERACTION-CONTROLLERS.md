@@ -4,8 +4,8 @@ Implementation detail of the approved HI-1 ownership contract; no new wire,
 kernel authority or admission point. The service executor owns a fixed table of
 32 terminal controller entries. A pane token locates an already authenticated
 host route and is never a credential. Each route includes its local incarnation,
-leaf, binding and foreground epoch. Direct graphical ownership is a later adapter
-to the existing surface contract, not a terminal-route shortcut.
+leaf, binding and foreground epoch. A program with a tile of its own has no such
+route: see "Owners" below.
 
 Preparation requires a live kernel peer snapshot (connection incarnation,
 process stripes and principal), the session principal, an authenticated host route,
@@ -35,6 +35,12 @@ Unknown or pending controllers have no reported mode; presentation derives APP
 or its own transcript state rather than guessing INS/NOR. Presentation chooses
 an exact host route; peer reports never choose the focused tile.
 
+The thread that draws does not own this table. After each pass the service puts
+every pane's mode and read-only flag into the mailbox the two share (`Modes`,
+no label) and wakes that thread when something in it changed. It looks up the
+focused pane by its present incarnation, so a report never passes to a pane's
+next life. The transcript's own inspection comes before what a program reports.
+
 Disconnect, route removal/replacement, terminal foreground/subject retirement and seat
 loss remove pending and active entries. Retirement yields the exact old Owner
 to the broker cancellation callback before a replacement can register. A stale
@@ -51,6 +57,25 @@ Public dispatch remains disabled until authenticated route/context delivery,
 ordered focus and terminal retirement, request serialization, pending/partial
 reply cancellation, clients and the complete activation ledger are connected
 and exercised together.
+
+## Owners
+
+A program with a tile of its own registers through `own/interaction` and one
+BindOwner request; no Bind comes before it and no Unbind follows. Its entry
+stands in the same table under the same rules: a pending publication, an exact
+receipt, a fresh peer. Its route key is leaf 0 with the binding as incarnation,
+which no pane's can equal, and its binding is derived from the controller
+generation, so neither is ever used twice. A second registration of the same
+process is Busy while the first lives, whatever connection it comes on. Of the 32
+control connections a process holds one through `own`, and a pane one through its
+token. The place lasts as long as the registration: a connection that has ended its
+own is a handshake again, with the two seconds of one to make another, and is closed
+after them, or at once where its process is shaking hands on another connection or
+the handshakes are full. So panes and tiles bound the places. A registration that
+would find none is answered Busy before the compositor is asked.
+No route table or host table has a part in it: Tapestry decides whether the
+process has a tile, at BindOwner and again at every CHECK, and tells of the end
+with Retired.
 
 ## Shared execution owner
 

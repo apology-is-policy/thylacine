@@ -84,6 +84,7 @@ the addresses in messages, and give nothing. Instead:
   before. Any other gets a new process without a place.
 - A process that has run a website never gets one, and one that has a place never runs a website. A tab that goes from the one to the other, or from a local page in one
   directory to one in another, gets a new process.
+- After a navigation decision the browser records a file approval for the asking process only within that process's place.
 - The place is never "/". A page that lies in the root itself has itself alone.
 - Whatever a page asks for (a file, a way, a new tab, an item of the history) is compared with this place. A question for anything else gets no answer, and nobody is ended for a
   link that leads nowhere. A page that says it already shows such a file, or begins to load it, is ended: no honest one does.
@@ -102,9 +103,13 @@ page's process: as an address, as a number that makes two pages one document, or
   When the load comes to nothing the item goes back as it was, whatever was written meanwhile. Between two websites, what its former page wrote after it was given away is in it; beside a local page nothing is written into an item that was given away.
 - The numbers of loads can be guessed, and every process says what became of "its" load. So a process is heard only about a load of its own, in its own main frame, and not
   about one whose item is closed to it. What it says of any other counts as said without a number (fourth review, 2026-12-28).
-- For a new HTTP or HTTPS request from the browser, a policy question keeps the load number only for the same registrable domain.
-  Sibling hosts can share that domain. A public suffix and a site directly below it cannot. A server redirect can keep the number across sites once the browser
-  has seen the initial question. History traversal and reload use their own items.
+- At the first policy question the browser keeps its own request and load number, including the method, body, headers and fragment.
+  HTTP can become HTTPS on the same host with the corresponding port. Local files, supplied content, history traversal and reload keep their own rules.
+  For HTTP and HTTPS the browser marks the request as a main page and sets its first party to the address after any upgrade.
+  A typed address leaves the site relationship for the receiving loader to determine. When a link opens in a new tab, the window passes on the relationship reported by the page's process.
+  At the first question for any browser-initiated load, the browser clears the download attribute, owner permissions policy, client redirect history source and private click measurement.
+  This includes history, reload, local files and supplied content. Their requests still follow their own rules.
+  Later HTTP and HTTPS questions keep the number within the same registrable domain. A server redirect can take it across sites after the initial question.
 - A page that puts itself in the place of another one (`location.replace`) gets that one's item and nothing that stood in it. Its own state is what it writes first, the frames
   of the page before are gone with that, and the other addresses of that page stay with the process they belong to.
 - The page's own item is what travels, never a frame's: a frame of a local page may be a website.
@@ -119,6 +124,8 @@ Cross-site prefetching is off. A website can clear its partition with `Clear-Sit
 Clears of one partition have one pass in progress and at most one waiting. Requests that arrive during the first pass share the next one.
 Only a top website can request the whole partition. Other callers contribute their own origins.
 User clears also cover queued writes. An answer still in progress, including a revalidation, can be stored after a clear.
+For two hosts, requests, redirects and downloads compare the complete registrable domains in both directions.
+For a main page the browser looks up an HTTPS upgrade only when the current address and its first party have hosts in the same site.
 After a redirect the network task uses the partition of the request that continues.
 
 **What a page keeps goes by its origin, and all local pages have one: `file://`.** So what a page keeps that is no website's belongs to its process: session and local storage, databases, caches, locks and channels to other pages work, they lie in memory
@@ -140,17 +147,22 @@ When measuring room for an index or refusing a save, the browser remembers the r
 Smaller saves can still fit. Deleting a record or releasing a cache's storage lets the next save ask immediately. Other stores may wait for that interval to expire.
 A cache lookup can ask for all records. Otherwise the network process checks the request URL, as it does for writes and record deletions.
 A read that returns no records counts as a miss.
+The browser replaces the cache list only after writing and flushing its complete replacement. Removing the last name leaves an empty list for site data clearing. An unreadable or incomplete list stops initialization.
+If there is no room for a new list, a site can still delete individual entries but cannot remove a cache by name.
+After a successful first read of the list, the browser schedules cleanup of unlisted cache directories with names in the format it generates.
 Listing names and deleting a cache do not require opening its index. Writes and record deletes run in arrival order within each cache.
 The page process queues changes for pages and workers. It sends one change per cache at a time, up to 16 MiB together, or a larger one alone.
 On an established connection a worker can send a cache read or change even while its host page is busy.
 The page process has one serial queue for these replies. The first change for a free cache goes next. If it needs more room, it waits for earlier changes to finish.
 Reads have their own allowance. A page process sends at most 64 reads at once, up to 16 MiB of requests together or one larger request alone.
 The network process allows one cache read per site at a time. Frames and other ports share the site used for memory accounting.
-Origin managers take turns. The first disk scan of a cache takes a turn too. A lookup can open a cache within its turn.
+Origin managers take turns. Opening an index and measuring a cache each take a turn if they need a disk scan. A lookup can open a cache within its turn.
 Each disk read can wait behind one read from each other site on that queue. A single read can cover an entire cache.
+Deletions use the disk queues without taking a read turn, so reads can wait behind a batch of deletions, including cleanup at startup.
 `Cache.keys()` asks for headers alone. Only the request waits. The browser looks up matching entries when the request reaches the front.
 If the page deletes an entry before waiting for its read to finish, the read can miss that entry.
 Each answer can still include all matching bodies at once. The request limits do not bound the size of that response.
+The read window limits requests in flight. If a page keeps asking without taking its answers, replies can accumulate as fast as the disk supplies them.
 Removing a name takes effect immediately. Existing handles still work.
 An open already underway can finish with its own handle. The browser waits for outstanding work and the last handle before freeing the removed cache.
 While a page or worker of that origin is still opening a cache, the removed cache still counts toward quota, so a save refused with `QuotaExceededError` can succeed on retry after the open finishes.
@@ -160,7 +172,8 @@ Each connection has a separate 64 MiB for cache opens, counting 256 bytes plus t
 That allowance counts each input once through completion. Encoding a write can hold up to three copies. A replacement reads only the old request metadata. The disk queue removes the old body file by name. A reader that already opened it keeps the complete old response.
 An inline replacement leaves no separate body file. If a body is incomplete, a read misses and a new save can replace it.
 If an indexed entry has lost its header, a save keeps the entry's identity and uses the new request. Only the indexed size counts toward the replacement.
-A batch with a failed write reports an error. Successful entries remain available. Every failed entry, including a replacement, leaves the index and releases its charge.
+A batch with a failed write reports an error. Successful entries remain available. A failed entry leaves the index and releases its charge when its file is gone.
+If a replacement fails and the record file may still exist, the index keeps the previous key, headers and charge. A read still requires a complete response.
 The disk queue tries to delete both files on failure. Scans remove separate bodies left beside an inline record or without a record.
 An unreadable record is left alone until the cache is removed. Removing the cache includes files outside its index.
 A cache can have up to 1024 waiting changes.

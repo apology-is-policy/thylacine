@@ -48,6 +48,24 @@ and five u64 payload words at 40,48,56,64,72. Unused fields must be zero.
 | Retired = 4 | 0 / old leaf / old binding | all zero |
 | Reset = 5 | all zero | all zero |
 | Decision = 6 | original request / leaf / binding | HIA op, errno (0 for success), focus, seat, foreground |
+| FocusGained = 7 | 0 / leaf with the focus / an owner's binding | all zero |
+
+A program with a tile of its own has a binding with bit 63 set and no leaf:
+its records carry leaf 0, and a Decision's foreground is 0. It has FocusLost,
+Retired and Decision records and never a Terminal one. FocusLost is sent when the
+focus leaves the last of its tiles, not when it goes from one of them to another.
+
+FocusGained (December 29) is the one record of such a program that names a leaf: the
+tile of its own that has the focus now. It is sent when the program gets the focus
+and again when the focus goes to another of its tiles, without a loss between the
+two; for a program that has the focus as it registers, right behind the Decision
+that registers it, since before that nobody knows the binding. A terminal has none:
+its binding names its leaf. The record is there to show the right mode. It admits
+nothing, and a reader that has no registration under the binding passes over it.
+
+FocusLost, of either kind, is made where the layout changes and before anything is
+drawn or any request decided, also when the focus goes to a pane that no surface is
+in. A focus that has come back by the time somebody reads is told of all the same.
 
 A successful Decision may have seat generation zero: that is the initial normal
 seat before any secure-attention episode. Seat membership is an explicit option,
@@ -56,8 +74,8 @@ the existing controller/Broker owner. Sequences start at one for Ready and never
 wrap or skip; duplicate, missing, malformed or stale records poison the client.
 No application can select a stream or manufacture its source metadata.
 
-Each subscribed connection has a journal whose room, for 334 records or about
-21 KiB, is reserved whole when the stream is selected; a stream that finds no room
+Each subscribed connection has a journal whose room, for 532 records or about
+33 KiB, is reserved whole when the stream is selected; a stream that finds no room
 is refused with ENOMEM. At most eight connections can have one, and only a declared
 session's does.
 
@@ -72,6 +90,8 @@ what leaves a reader the same, and never across a Decision:
   by the reader itself since it read the first one: a copy it asks for between the two
   goes on, where told one by one it would be cancelled, and the compositor, which judges
   the focus after both, says whether it may;
+- of FocusGained the last one stays, and a loss takes it out: behind the first loss
+  stands where the focus is now, if it came back;
 - a Terminal takes out the unread ones of its binding that have another foreground
   epoch, for an epoch is never used again. Under the SAME epoch each state is told
   (three at most: two that differ have ended every registration there was), since a
@@ -79,9 +99,10 @@ what leaves a reader the same, and never across a Decision:
 - Retired takes out what is unread of its binding, and a second Reset adds nothing.
 
 One request is out at a time, so one Decision at most is unread, with a run of
-records before it and one after. The room is what 33 terminals (one a pane, and one that
-is just being bound) can leave in two such runs, so no program can fill it. Sequence numbers are given as records are read;
-there is no gap.
+records before it and one after. The room is what 33 terminals (one a pane, and one
+that is just being bound) and 33 programs with tiles of their own can leave in two such
+runs, the end of each beside all that can stand of it; so no program can fill it.
+Sequence numbers are given as records are read; there is no gap.
 
 Each consumer retains one 80-byte read buffer and one 80-byte write buffer,
 page-rounded by Loom registration. One read and one write may be in flight,

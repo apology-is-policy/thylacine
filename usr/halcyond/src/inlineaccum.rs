@@ -55,6 +55,32 @@ impl ImageLimits {
     }
 }
 
+/// Whether there is room for the next piece of an image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Room {
+    Now,
+    /// Only images that are finished and not yet taken stand in the way. They go
+    /// with the renderer's next pass, so the piece waits for that.
+    Later,
+    No,
+}
+
+impl Room {
+    /// Of `most` bytes the image takes `peak` at most, the transfers beside it have `others`, and the
+    /// images that are finished `finished`. `places`: how many more of those can be kept.
+    /// Transfers do not wait for each other, or two that are half here would for good.
+    pub fn of(places: usize, finished: u64, others: u64, peak: u64, most: u64) -> Self {
+        let taken = others.saturating_add(peak);
+        if taken > most {
+            Room::No
+        } else if places == 0 || taken.saturating_add(finished) > most {
+            Room::Later
+        } else {
+            Room::Now
+        }
+    }
+}
+
 /// Accumulates one place-request at a time from sequential writes. `max_pixels`
 /// is the caller's heap-safe per-image cap; it MUST be <= `inlinewire::MAX_PIXELS`
 /// (the wire's own ceiling) and is what keeps a decoded raster within the
@@ -248,6 +274,26 @@ mod tests {
         assert_eq!(limit(MOST, u64::MAX, 16 * LEAST), LEAST);
         for (kept, room) in [(u64::MAX, 16 * LEAST - 1), (u64::MAX, 0), (LEAST - 1, u64::MAX), (0, u64::MAX)] {
             assert_eq!(limit(0, kept, room), 0, "{kept} and {room} are not enough for the least");
+        }
+    }
+
+    #[test]
+    fn an_image_waits_for_those_that_are_finished_and_for_nothing_else() {
+        for (places, finished, others, peak, want) in [
+            (2, 0, 0, 100, Room::Now),
+            (1, 50, 0, 50, Room::Now),
+            (1, 51, 0, 50, Room::Later),
+            (1, 20, 40, 41, Room::Later),
+            (0, 0, 0, 0, Room::Later),
+            (0, 60, 0, 100, Room::Later),
+            (2, 0, 0, 101, Room::No),
+            (2, 0, 60, 41, Room::No),
+            (0, 60, 60, 41, Room::No),
+            (2, 0, 1, u64::MAX, Room::No),
+            (2, u64::MAX, 1, 1, Room::Later),
+        ] {
+            assert_eq!(Room::of(places, finished, others, peak, 100), want,
+                "places {places}, finished {finished}, others {others}, peak {peak}");
         }
     }
 

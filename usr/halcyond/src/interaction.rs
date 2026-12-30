@@ -6,9 +6,9 @@
 //! does. Transport storage still follows Channel's separate CQE/drop discipline.
 //! No kernel peer sampling or application wire dispatch is performed here.
 use crate::{
-    clipboard::Owner,
+    clipboard::{Kept, Owner},
     clipbroker::{Broker, Completed, Target, ADMISSION_MS},
-    controllers::{Controllers, ModeReport, Peer, RouteKey, Terminal},
+    controllers::{Controllers, ModeReport, Modes, Peer, RouteKey, Terminal},
 };
 use libhalcyon::{
     interaction_body::Scope,
@@ -56,14 +56,23 @@ const _: () = assert!(core::mem::size_of::<Interaction>() <= 18 * 1024);
 
 impl Interaction {
     pub fn new(session: u64, principal: u32) -> Result<Self, Failure> {
+        Self::resume(session, principal, &mut Kept::default())
+    }
+    /// The next lane's: what was copied on the last one, `kept`, is still the value. If this
+    /// fails, `kept` has it as before.
+    pub fn resume(session: u64, principal: u32, kept: &mut Kept) -> Result<Self, Failure> {
         Ok(Self {
             controllers: Controllers::new(session, principal)?,
-            broker: Broker::new(session)?,
+            broker: Broker::resume(session, kept)?,
             normal: None,
             flight: None,
             closed: false,
             parked: false,
         })
+    }
+    /// The lane is over: what the next one goes on from.
+    pub fn keep(self) -> Kept {
+        self.broker.keep()
     }
     fn idle(&self) -> Result<(), Failure> {
         if self.flight.is_some() {
@@ -165,6 +174,21 @@ impl Interaction {
         let r = self.controllers.prepare(terminal, peer, id)?;
         Ok(self.start(r, Some(terminal.route), Kind::Publish, now))
     }
+    /// A program with a tile of its own. No table here knows it: the compositor looks
+    /// for a tile of the peer's, now and at each check.
+    pub fn publish_own(
+        &mut self,
+        peer: Peer,
+        context: u64,
+        epoch: u64,
+        now: u64,
+    ) -> Result<Request, Failure> {
+        self.idle()?;
+        now.checked_add(ADMISSION_MS).ok_or(Failure::Invalid)?;
+        let id = self.broker.control_id()?;
+        let r = self.controllers.prepare_own(context, epoch, peer, id)?;
+        Ok(self.start(r, Some(RouteKey::own(r.binding)), Kind::Publish, now))
+    }
     pub fn begin(
         &mut self,
         peer: Peer,
@@ -206,6 +230,15 @@ impl Interaction {
         let a = self.controllers.authority(peer, scope)?;
         let r = self.broker.commit(a, target, transfer, expected, now)?;
         Ok(self.start(r, None, Kind::Clipboard, now))
+    }
+    /// What the user copied out of a tile's transcript. The session took the
+    /// key itself, and the compositor gives a key only to the focused tile of
+    /// the normal seat: that is its admission, so no CHECK is asked and focus
+    /// that moved since does not matter. The seat does: nothing is copied from
+    /// when a trusted episode is known here until it has ended. An
+    /// application's commit still being decided loses to this one.
+    pub fn put(&mut self, data: alloc::vec::Vec<u8>) -> Result<u64, Failure> {
+        self.broker.put(data)
     }
     /// Apply all observed invalidations before calling. `fresh` is required for
     /// publication; it is freshly sampled kernel metadata, not a cached Hello.
@@ -291,6 +324,8 @@ impl Interaction {
             Body::FocusLost { leaf, binding, .. }
             | Body::Terminal { leaf, binding, .. }
             | Body::Retired { leaf, binding } => (leaf, binding),
+            // The leaf it names is where the focus is; the registration has none.
+            Body::FocusGained { binding, .. } => (0, binding),
             Body::Reset => {
                 let normal = self.normal;
                 let done = self.seat(None);
@@ -311,7 +346,14 @@ impl Interaction {
             return Ok(None);
         };
         Ok(match body {
-            Body::FocusLost { epoch, .. } => self.focus_lost(route, epoch),
+            Body::FocusGained { leaf, .. } => {
+                self.controllers.own_focus(binding, Some(leaf));
+                None
+            }
+            Body::FocusLost { epoch, .. } => {
+                self.controllers.own_focus(binding, None);
+                self.focus_lost(route, epoch)
+            }
             Body::Terminal {
                 foreground,
                 subject,
@@ -335,6 +377,9 @@ impl Interaction {
     }
     pub fn mode(&self, route: RouteKey) -> Option<ModeReport> {
         self.controllers.mode(route)
+    }
+    pub fn modes(&self) -> Modes {
+        self.controllers.modes()
     }
     pub fn write(
         &mut self,
@@ -524,6 +569,7 @@ impl Interaction {
 mod tests {
     use super::*;
     use crate::clipbroker::{Outcome, ADMISSION_MS};
+    use alloc::vec::Vec;
     fn peer() -> Peer {
         Peer {
             connection: 7,
@@ -603,6 +649,79 @@ mod tests {
                 ..
             }))
         ));
+    }
+    fn read(i: &mut Interaction, s: Scope) -> (u64, Vec<u8>) {
+        let q = i.get(peer(), s, target(), 0).unwrap();
+        read_reply(i, s, q)
+    }
+    fn read_reply(i: &mut Interaction, s: Scope, q: Request) -> (u64, Vec<u8>) {
+        let Some(Completion::Clipboard(Completed { result: Ok(Outcome::Clipboard(c)), .. })) = finish(i, q, 10)
+        else {
+            panic!()
+        };
+        let bytes = i.read(peer(), s, c.transfer, 0, 64, 0).unwrap().to_vec();
+        i.cancel_transfer(peer(), s, c.transfer).unwrap();
+        (c.generation, bytes)
+    }
+    #[test]
+    fn the_sessions_own_copy_needs_the_normal_seat_and_no_check() {
+        let mut i = Interaction::new(1, 1000).unwrap();
+        assert_eq!(i.put(b"early".to_vec()), Err(Failure::Denied), "before the seat is known");
+        i.seat(Some(2));
+        assert_eq!(i.put(b"one".to_vec()), Ok(1));
+        assert!(i.request().is_none() && i.deadline().is_none(), "nothing is asked of the compositor");
+        let s = register(&mut i);
+        assert_eq!(read(&mut i, s), (1, b"one".to_vec()));
+        i.seat(None);
+        assert_eq!(i.put(b"during".to_vec()), Err(Failure::Denied), "a trusted episode");
+        i.seat(Some(3));
+        assert_eq!(i.generation(), 1);
+        assert_eq!(i.put(b"after".to_vec()), Ok(2));
+        i.transport_closed(0);
+        assert_eq!(i.put(b"closed".to_vec()), Err(Failure::Denied));
+        assert_eq!(i.generation(), 2);
+    }
+    /// A compositor that is started anew gets another lane, with a number of its own.
+    #[test]
+    fn what_was_copied_outlives_the_lane_and_a_transfer_does_not() {
+        let mut i = owner();
+        let s = register(&mut i);
+        copy(&mut i, s, b"one");
+        copy(&mut i, s, b"two");
+        let staged = stage(&mut i, s, b"never committed");
+        let mut kept = i.keep();
+        assert!(Interaction::resume(0, 1000, &mut kept).is_err(), "premise: no session has the number 0");
+        let mut i = Interaction::resume(2, 1000, &mut kept).unwrap();
+        assert_eq!(i.generation(), 2, "a program that knew the value knows it still");
+        assert_eq!(Interaction::resume(3, 1000, &mut kept).unwrap().generation(), 0, "one lane took it");
+        i.seat(Some(2));
+        let s = register(&mut i);
+        assert_eq!(i.cancel_transfer(peer(), s, staged), Ok(false), "it went with its lane");
+        assert_eq!(read(&mut i, s), (2, b"two".to_vec()));
+        copy(&mut i, s, b"three");
+        assert_eq!(read(&mut i, s), (3, b"three".to_vec()));
+    }
+
+    #[test]
+    fn the_sessions_own_copy_goes_before_what_an_application_waits_for() {
+        let mut i = owner();
+        let s = register(&mut i);
+        copy(&mut i, s, b"old");
+        // A paste being admitted has its value already.
+        let q = i.get(peer(), s, target(), 0).unwrap();
+        assert_eq!(i.put(b"user".to_vec()), Ok(2));
+        assert_eq!(read_reply(&mut i, s, q), (1, b"old".to_vec()));
+        // A copy being admitted was made over a value that is gone.
+        let id = stage(&mut i, s, b"app");
+        let q = i.commit(peer(), s, target(), id, 2, 0).unwrap();
+        assert_eq!(i.put(b"again".to_vec()), Ok(3));
+        assert!(matches!(
+            finish(&mut i, q, 10),
+            Some(Completion::Clipboard(Completed { result: Err(Failure::Conflict), .. }))
+        ));
+        assert_eq!(read(&mut i, s), (3, b"again".to_vec()));
+        copy(&mut i, s, b"app");
+        assert_eq!(read(&mut i, s), (4, b"app".to_vec()));
     }
     #[test]
     fn observed_registration_uses_kernel_nomination_and_fresh_completion_peer() {
@@ -751,6 +870,181 @@ mod tests {
             ),
             Some(Completion::Published { result: Ok(_), .. })
         ));
+    }
+    fn register_own(i: &mut Interaction) -> (Request, Scope) {
+        let q = i.publish_own(peer(), 6, 7, 0).unwrap();
+        match finish(i, q, 10).unwrap() {
+            Completion::Published { result: Ok(s), .. } => (q, s),
+            other => panic!("{other:?}"),
+        }
+    }
+    #[test]
+    fn an_owner_copies_pastes_and_loses_its_work_with_the_focus() {
+        use libhalcyon::interaction_events::Body;
+        let mut i = owner();
+        let (bound, s) = register_own(&mut i);
+        copy(&mut i, s, b"from a tile");
+        i.report(peer(), s, 1, Mode::Insert, false, "address").unwrap();
+        let q = i.get(peer(), s, target(), 0).unwrap();
+        assert_eq!((q.op, q.leaf, q.binding, q.foreground), (Op::Check, 0, bound.binding, 0));
+        let lost = |binding, epoch| Body::FocusLost { leaf: 0, binding, epoch };
+        assert_eq!(i.observe(lost(bound.binding + 1, 9)), Ok(None));
+        i.observe(lost(bound.binding, 11)).unwrap();
+        let Some(Completion::Clipboard(done)) = finish(&mut i, q, 10) else { panic!() };
+        let Ok(Outcome::Clipboard(snapshot)) = done.result else { panic!("admitted before the loss") };
+        assert_eq!(i.read(peer(), s, snapshot.transfer, 0, 100, 0), Ok(&b"from a tile"[..]));
+        i.cancel_transfer(peer(), s, snapshot.transfer).unwrap();
+        let q = i.get(peer(), s, target(), 0).unwrap();
+        i.observe(lost(bound.binding, 13)).unwrap();
+        let Some(Completion::Clipboard(done)) = finish(&mut i, q, 14) else { panic!() };
+        assert_eq!(done.result, Err(Failure::Gone));
+        assert!(i.registered(peer(), s), "the registration stays");
+    }
+    #[test]
+    fn a_program_s_mode_comes_and_goes_with_the_focus_in_its_own_tile() {
+        use libhalcyon::interaction_events::Body;
+        let mut i = owner();
+        let gained = |leaf, binding| Body::FocusGained { leaf, binding };
+        let (bound, s) = register_own(&mut i);
+        i.report(peer(), s, 1, Mode::Insert, true, "").unwrap();
+        assert_eq!(i.modes().of_own(9), None, "it has not the focus");
+        i.observe(gained(9, bound.binding + 1)).unwrap();
+        assert_eq!(i.modes().of_own(9), None, "nobody registered that");
+        i.observe(gained(9, bound.binding)).unwrap();
+        assert_eq!(i.modes().of_own(9), Some((Mode::Insert, true)));
+        i.observe(gained(8, bound.binding)).unwrap();
+        assert_eq!((i.modes().of_own(9), i.modes().of_own(8)), (None, Some((Mode::Insert, true))));
+        i.observe(Body::FocusLost { leaf: 0, binding: bound.binding, epoch: 11 }).unwrap();
+        assert_eq!(i.modes().of_own(8), None);
+        i.observe(gained(8, bound.binding)).unwrap();
+        i.observe(Body::Reset).unwrap();
+        assert_eq!(i.modes().of_own(8), None, "after a trusted screen");
+    }
+    #[test]
+    fn an_owner_s_end_takes_its_own_registration_and_no_later_one() {
+        use libhalcyon::interaction_events::Body;
+        let mut i = owner();
+        let t = register(&mut i);
+        let (bound, s) = register_own(&mut i);
+        let retired = |binding| Body::Retired { leaf: 0, binding };
+        i.observe(retired(bound.binding)).unwrap();
+        assert!(!i.registered(peer(), s) && i.registered(peer(), t));
+        let (next, s) = register_own(&mut i);
+        assert!(next.binding > bound.binding);
+        i.observe(retired(bound.binding)).unwrap();
+        assert!(i.registered(peer(), s), "told of the one before");
+        i.observe(retired(next.binding)).unwrap();
+        // Its last tile closes before the decision is read.
+        let q = i.publish_own(peer(), 6, 7, 0).unwrap();
+        i.observe(retired(q.binding)).unwrap();
+        assert!(matches!(finish(&mut i, q, 10),
+            Some(Completion::Published { result: Err(Failure::Gone), .. })));
+        let (_, s) = register_own(&mut i);
+        i.seat(None);
+        i.seat(Some(2));
+        assert!(!i.registered(peer(), s));
+    }
+    /// The compositor merges what nobody has read yet. Told one by one or merged, the same
+    /// happenings leave a reader the same.
+    #[test]
+    fn a_merged_journal_tells_a_reader_no_less() {
+        use crate::{hostbindings::{Bindings, Desired, Host}, paneroute::Routes};
+        use libhalcyon::interaction_events::{Body, Journal};
+        // The reader is two: this owner, and the terminals' hosts beside it.
+        let mut routes = Routes::empty();
+        assert!(routes.insert(123, 2));
+        let route = *routes.get(&123).unwrap();
+        let mut desired = Desired::empty();
+        assert!(desired.announce(&routes, Host { route, pid: 11, binding: 4 }));
+        let hosts = || {
+            let (mut b, mut i) = (Bindings::new(), owner());
+            let action = b.plan(&desired, Some(2)).unwrap();
+            let key = RouteKey { leaf: 2, incarnation: route.incarnation };
+            let q = i.control(Op::Bind, key, 11, 4, 0).unwrap();
+            assert!(b.started(action, q, 2));
+            b.terminal_state(2, 4, 5);
+            assert!(b.complete(q, Ok(())));
+            b
+        };
+        let mut seed = 1u64;
+        let mut some = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..5000 {
+            let waits = some(6);
+            let start = || {
+                let mut i = owner();
+                let t = register(&mut i);
+                let (bound, o) = register_own(&mut i);
+                i.report(peer(), o, 1, Mode::Insert, false, "").unwrap();
+                copy(&mut i, t, b"text");
+                // One transfer at a time each: with a copy open, the other one reads.
+                let (s, reader) = if waits % 2 == 0 { (t, o) } else { (o, t) };
+                let staged = stage(&mut i, s, b"half");
+                let q = match waits / 2 {
+                    0 => Some(i.get(peer(), reader, target(), 0).unwrap()),
+                    1 => Some(i.commit(peer(), s, target(), staged, i.generation(), 0).unwrap()),
+                    _ => None,
+                };
+                (i, q, [t, o], s, staged, bound.binding)
+            };
+            let hear = |i: &mut Interaction, b: &mut Bindings, q: Option<Request>, body: Body| match body {
+                Body::Decision { result, .. } => i.complete(q.unwrap(), Some(peer()), Ok(result.unwrap()), 0),
+                body => {
+                    match body {
+                        Body::Retired { leaf, binding } => b.retired(leaf, binding),
+                        Body::Terminal { leaf, binding, foreground, .. } => b.terminal_state(leaf, binding, foreground),
+                        _ => {}
+                    }
+                    i.observe(body).unwrap().map(Completion::Clipboard)
+                }
+            };
+            let (mut told_hosts, mut merged_hosts) = (hosts(), hosts());
+            let (mut told, q, scopes, s, staged, own) = start();
+            let mut merged = start().0;
+            let mut journal = Journal::new(1).unwrap();
+            journal.pop().unwrap();
+            let (mut of_told, mut of_merged) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
+            let (mut epoch, mut job) = (10, 5);
+            let (count, decided) = (some(12), some(12));
+            for k in 0..=count {
+                if let Some(q) = q.filter(|_| k == decided.min(count)) {
+                    let body = Body::decision(q, Ok(receipt(q, epoch)));
+                    of_told.extend(hear(&mut told, &mut told_hosts, Some(q), body));
+                    journal.push(body).unwrap();
+                }
+                epoch += 1;
+                job += some(3) / 2;
+                let body = match some(24) {
+                    20..=23 => Body::FocusGained { leaf: 5 + some(2) as u32, binding: own },
+                    0..=5 => Body::FocusLost { leaf: 2, binding: 4, epoch },
+                    6..=11 => Body::FocusLost { leaf: 0, binding: own, epoch },
+                    12..=16 => Body::Terminal { leaf: 2, binding: 4, foreground: job, subject: some(2) * 17 },
+                    17 => Body::Retired { leaf: 2, binding: 4 },
+                    18 => Body::Retired { leaf: 0, binding: own },
+                    _ => Body::Reset,
+                };
+                of_told.extend(hear(&mut told, &mut told_hosts, q, body));
+                journal.push(body).unwrap();
+                if some(3) == 0 {
+                    let r = journal.pop().unwrap().unwrap();
+                    of_merged.extend(hear(&mut merged, &mut merged_hosts, q, r.body));
+                }
+            }
+            while let Some(r) = journal.pop().unwrap() {
+                of_merged.extend(hear(&mut merged, &mut merged_hosts, q, r.body));
+            }
+            let rest = |i: &mut Interaction| {
+                (scopes.map(|s| i.registered(peer(), s)), i.busy(), i.modes(), i.write(peer(), s, staged, 0, b"half", 0))
+            };
+            assert_eq!(alloc::format!("{of_merged:?}"), alloc::format!("{of_told:?}"), "round {round}");
+            assert_eq!(rest(&mut merged), rest(&mut told), "round {round}");
+            let seen = |b: &Bindings| b.observed(&desired, route);
+            assert_eq!(seen(&merged_hosts), seen(&told_hosts), "round {round}");
+        }
     }
     fn control_request(i: &mut Interaction, publish: bool, now: u64) -> Request {
         if publish {
@@ -1238,14 +1532,13 @@ mod tests {
         i.observe(Body::Reset).unwrap();
         assert_eq!(i.publish(terminal(), peer(), 0), Err(Failure::Denied));
     }
-    /// The compositor merges what nobody has read yet. Told one by one or merged, the same
-    /// happenings leave a reader the same.
+    /// The same of two terminals with a program in each: what is told of one says nothing of
+    /// the other.
     #[test]
-    fn a_merged_journal_tells_a_reader_no_less() {
+    fn a_merged_journal_says_nothing_of_another_terminal() {
         use crate::{hostbindings::{Bindings, Desired, Host}, paneroute::Routes};
         use libhalcyon::interaction_events::{Body, Journal};
         // The reader is two: this owner, and the terminals' hosts beside it.
-        // Two terminals, a program in each: what is told of one says nothing of the other.
         let at = [terminal(), Terminal { route: RouteKey { leaf: 3, incarnation: 3 }, binding: 9, ..terminal() }];
         let by = [peer(), Peer { connection: 27, stripes: 19, ..peer() }];
         let mut routes = Routes::empty();
