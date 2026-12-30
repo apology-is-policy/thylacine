@@ -635,6 +635,17 @@ impl Driver for Tapestryd {
             Ok(w) => w,
             Err(error) => { say!("tapestryd: lictor news failed {:?}", error); return Err(error); }
         };
+        // A pipe like the watch's: the reader of the Mac's layout has a thread of its own.
+        let layouts = match lictor::follow::start(lictor::follow::bootargs(&mut [0; 1024])) {
+            Ok(fd) => fd,
+            Err(error) => { say!("tapestryd: the keymap's reader did not start: {}", error); return Err(Error::Hardware); }
+        };
+        // The trusted screen may still have the choice of a session that ended with a compositor before this one.
+        if let Err(error) = self.comp.gpu.keymap("system") {
+            say!("tapestryd: lictor did not take the machine's keymap: {:?}", error);
+            return Err(error);
+        }
+        let mut layouts_told = false;
         let mut pending = 0u32;
         let mut epoch = SeatEpoch::new();
         // Per device: one device's unanswered drain is no word on another's.
@@ -679,6 +690,15 @@ impl Driver for Tapestryd {
             // The keyboard's events come with the seat they are of. With no
             // keyboard, no input news, or a drain the broker did not answer,
             // the seat stands as last read.
+            if core::mem::take(&mut layouts_told) {
+                let news = lictor::follow::news(layouts);
+                if let Some(why) = news.refused { say!("tapestryd: keymap refused: {}", why); }
+                if let Some(now) = news.in_force {
+                    self.comp.keymap_is(&now, news.chosen);
+                    self.mods.both = now.both;
+                    self.mods.set_layout(now.layout);
+                }
+            }
             raw_events.clear();
             if drain_input {
                 let read = self.kbd.as_mut().map(|kbd| kbd.drain(|ev| raw_events.push(ev)));
@@ -721,11 +741,13 @@ impl Driver for Tapestryd {
                 let pressed = ev.value != 0;
                 let was_mod = self.mods.update(ev.code, pressed);
                 let mask = self.mods.mask();
-                if !was_mod && self.comp.chord_key(ev.code, ev.value, mask) {
+                if !was_mod && self.comp.chord_key(ev.code, self.mods.chord(ev.code), ev.value, mask) {
+                    if ev.value == 1 { self.mods.drop_accent(); }
                     continue;
                 }
                 let rune = if pressed {
-                    self.mods.rune(ev.code)
+                    self.mods.at(self.comp.keys_go_to());
+                    self.mods.press(ev.code, ev.value == 2)
                 } else {
                     0
                 };
@@ -1013,6 +1035,7 @@ impl Driver for Tapestryd {
                 events: T_POLLIN,
                 revents: 0,
             });
+            pollfds.push(TPollFd { fd: layouts as i32, events: T_POLLIN, revents: 0 });
             let timeout = if frozen {
                 30 // no tick scheduled; a short pace keeps input drained
             } else {
@@ -1024,6 +1047,7 @@ impl Driver for Tapestryd {
             // not pollable, so Lictor's loop keeps a 1 ms pace while chains are out.
             let rc = unsafe { t_poll(pollfds.as_mut_ptr(), pollfds.len(), timeout) };
             if rc >= 0 { self.comp.interaction_ready(&pollfds[interaction_base..]); }
+            layouts_told = pollfds.last().is_some_and(|p| p.revents != 0);
             if rc < 0 {
                 continue;
             }
