@@ -60,18 +60,21 @@ The app does not connect the guest to servers that listen only on the Mac's own 
 
 In the app the Mac's Command key is Super, and its Option key is Alt. Super+H, which opens a shell in a new pane of Halcyon, is Command-H, and Super+Shift+Q, which closes a tile, is Shift-Command-Q. While the app is in front and shows the guest, that shortcut does not log you out of the Mac, not even when a question of the app's has the keyboard. While one of the app's menus is open the keyboard is the Mac's, and the shortcut asks whether to log out. A chord counts once, however long its key is held.
 
-The guest reads the keyboard as one with the US layout, whatever layout the Mac uses. The number pad always types numbers. Caps Lock is the Mac's: it turns letters into capitals in the guest while it is on, also at the login and at the trusted screen.
+The guest uses the keyboard layout of the Mac and follows it when you change it. Another one can be chosen on the top rail of Halcyon; see Halcyon. The right Option key types the characters that the layout has on it, such as `@` on a German keyboard, and the left one is Alt. A few layouts have a key that types several characters at once; such a key types nothing in the guest. The number pad always types numbers. Caps Lock is the Mac's: it turns letters into capitals in the guest while it is on, also at the login and at the trusted screen.
 
-The app keeps three commands of its menus: Command-Q quits, Control-Command-F or Globe-F enters and leaves full screen, and Control-Command-G captures the pointer. A shortcut that you give one of its menu items in **System Settings** is the app's too. Command together with Control or Option goes to the Mac first, as in every app; Option-Command-Escape still opens the window to force an app to quit.
+The app keeps three commands of its menus: Command-Q quits, Control-Command-F or Globe-F enters and leaves full screen, and Control-Command-G captures the pointer. A shortcut that you give one of its menu items in **System Settings** is the app's too. Command together with Control or Option goes to the Mac first, as in every app; Option-Command-Escape opens the window to force an app to quit, unless the Mac's shortcuts are sent to Thylacine.
 
-macOS takes a few shortcuts before any app sees them, so they do not reach Halcyon:
+macOS takes a few shortcuts before any app sees them. Unless they are sent to Thylacine, they do not reach Halcyon:
 
 | Shortcut | On the Mac | In Halcyon |
 | --- | --- | --- |
 | Command-Tab, Shift-Command-Tab | changes to another app | next or previous tile of a stack |
 | Shift-Command-3, 4 and 5 | takes a picture of the screen | moves the tile to workspace 3, 4 or 5 |
+| Command-Space | opens Spotlight | nothing |
 
-A click on a tile's header shows that tile of a stack as well. To have the other three in Halcyon, turn off the screenshot shortcuts of the Mac in **System Settings**, under **Keyboard**, **Keyboard Shortcuts**.
+**Send Mac Shortcuts to Thylacine** in the **View** menu sends them there. The switch is off at first, and the app remembers it. While it is on and Thylacine's window has the keyboard, macOS acts on none of its shortcuts but those for accessibility. Those in the table go to Thylacine, and so do others, such as Control-Up for Mission Control. When another window has the keyboard they are the Mac's again. To change to another app, click its window or its icon in the Dock. If the app stops answering, macOS has its shortcuts back a few seconds later. To force the app to quit then, click another app and choose **Force Quit…** in the Apple menu.
+
+Two ways need no switch: a click on a tile's header shows that tile of a stack, and with the screenshot shortcuts of the Mac turned off in **System Settings**, under **Keyboard**, **Keyboard Shortcuts**, those three reach Halcyon.
 
 ### Read the system's log
 

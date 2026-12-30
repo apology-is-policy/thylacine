@@ -105,7 +105,13 @@ Once the machine is closing (POWER-DESIGN.md) it is not started.
 It leaves with 0 when the system is founded; `joey` then offers the login. On any other end `joey`
 starts it again, paced as logins are.
 
-It is a sequence of questions, not a form, so that it reads the same on a screen and on a line:
+It is a sequence of questions, not a form, so that it is the same on a screen and on a line. On a line they
+follow one another down the terminal. Where a screen of at least 80 by 24 cells shows the console, each has a page of
+its own (operator vote, 2026-12-29): a column of 64 cells in the middle, a band of stripes over it that fills with the
+four steps (name, passphrase, second key, recovery phrase), and what was wrong with an answer under the place where it
+is typed. `/dev/winsize` says how large the screen is; the renderer comes up while the start goes on, so `founding`
+waits up to five seconds for a size once `/dev/beacon` names one. A screen that changes its size is looked at again with
+the next page. The order:
 
 1. a welcome, and that nothing it asks for leaves the machine;
 2. the name: letters, digits, `.`, `_`, `-`, at most 24; asked again with the reason when it does not
@@ -130,6 +136,12 @@ worth nothing.
 owner may keep that in a file. The renderer of the screen turns that copy off when the machine is
 started with `thylacine.display=gpu` (DISPLAY-MODES.md 1b), which the Mac app does. On a machine
 whose console is the serial line the phrase is shown on it, because there is no other place.
+
+A serial line beside a screen gets the page that the screen has, with the escape sequences that place it. A terminal
+there which is smaller than the screen shows it cut or broken. `login` and its `!recover` have the same pages
+(`founding::page`): the login's two prompts stand under the whole band, and what it has to say to the person, such as why
+a login was refused, stands under them until the next passphrase is typed. No line of the log stands on a page. Whoever
+reads the serial line for the start's lines keeps them: only a page that a phrase was on takes the scrollback with it.
 
 ## 5. The build
 

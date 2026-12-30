@@ -219,6 +219,8 @@ pub struct MenuItem {
     pub enabled: bool,
     /// A 1 px `separator` rule above this item (14.2).
     pub separator_before: bool,
+    /// What is in force: a check at the right end of its row, as in the theme picker (14.2).
+    pub checked: bool,
 }
 
 impl MenuItem {
@@ -228,6 +230,7 @@ impl MenuItem {
             action,
             enabled: true,
             separator_before: false,
+            checked: false,
         }
     }
 }
@@ -303,11 +306,11 @@ pub fn build_menu(rules: &[Rule], ty: &str, refv: &str) -> Menu {
 /// then the shell-owned Rename tile / Move to workspace / Restart / Close,
 /// each an INTERNAL action the owner interprets (`tile <verb> <id>`), never
 /// a shell command; unavailable ones disabled visibly. Restart is for a
-/// retained tile (14.6: a distinct NEW process); Close needs a sibling
-/// (6.5: the final tile is protected); Rename and Move wait on the dialog
+/// retained tile (14.6: a distinct NEW process); Close is not for a tile
+/// that is protected (6.5: the last of all); Rename and Move wait on the dialog
 /// family (I-7) and the workspace mechanism (I-4). The title row carries
 /// `tile` + the tile's name (a label, bounded by the painter's ellipsis).
-pub fn tile_menu(id: u32, name: &str, count: u32, retained: bool) -> Menu {
+pub fn tile_menu(id: u32, name: &str, closes: bool, retained: bool) -> Menu {
     let act = |verb: &str| {
         let mut a = String::from("tile ");
         a.push_str(verb);
@@ -317,7 +320,7 @@ pub fn tile_menu(id: u32, name: &str, count: u32, retained: bool) -> Menu {
     let mut restart = MenuItem::new("Restart", act("restart"));
     restart.enabled = retained;
     let mut close = MenuItem::new("Close", act("close"));
-    close.enabled = count > 1;
+    close.enabled = closes;
     let mut rename = MenuItem::new("Rename tile\u{2026}", act("rename"));
     rename.enabled = false;
     rename.separator_before = true;
@@ -575,6 +578,10 @@ const INST_MARK_Y: i32 = 6;
 const INST_MARK_H: i32 = 16;
 const INST_SEP_MARGIN: i32 = 4;
 const INST_SEP_INSET: i32 = 8;
+/// The check of what is in force, and the column that it has in a menu with one (the picker's).
+const INST_CHECK_W: i32 = 16;
+const INST_CHECK_GAP: i32 = 10;
+const INST_CHECK_PX: f32 = 12.0;
 
 /// The menu's surface size for its content at the sheet's scale: the
 /// widest of the title (type label + ref) and the items, padded; one row
@@ -608,16 +615,38 @@ pub fn menu_size(m: &Menu, sheet: &Sheet, gs: &mut GlyphSource, max_h: u32) -> (
 /// first item shown: the one shown last time, moved only as far as the
 /// selection needs, so that the list stands still under the pointer.
 pub fn item_window(m: &Menu, h: u32, sheet: &Sheet, gs: &GlyphSource) -> (usize, usize) {
-    let rh = row_h(gs, sheet).max(1);
-    let pad_y = if sheet.profile == libhalcyon::instrument::Profile::Instrument {
-        sheet.ipx(INST_PAD)
+    let fit = |first| items_from(m, first, h, sheet, gs);
+    let mut first = m.top.min(m.sel);
+    // While there are items above, no room is left below the last one.
+    while first > 0 && first - 1 + fit(first - 1) >= m.items.len() {
+        first -= 1;
+    }
+    while first + fit(first) <= m.sel {
+        first += 1;
+    }
+    (first, fit(first))
+}
+
+/// How many items from `first` on have room in `h`, each with the rule above it; one at the least.
+fn items_from(m: &Menu, first: usize, h: u32, sheet: &Sheet, gs: &GlyphSource) -> usize {
+    let pad = if sheet.profile == libhalcyon::instrument::Profile::Instrument {
+        INST_PAD
     } else {
-        sheet.ipx(MENU_PAD_Y)
+        MENU_PAD_Y
     };
-    let fit = ((h as i32 - 2 * pad_y - sheet.hairline - title_h(gs, sheet)) / rh).max(1) as usize;
-    let last = m.items.len().saturating_sub(fit);
-    let first = m.top.min(last).min(m.sel).max((m.sel + 1).saturating_sub(fit));
-    (first, fit)
+    let mut room = h as i32 - 2 * sheet.ipx(pad) - sheet.hairline - title_h(gs, sheet);
+    let mut n = 0;
+    for it in m.items.iter().skip(first) {
+        room -= row_h(gs, sheet);
+        if it.separator_before && n > 0 {
+            room -= sep_h(sheet);
+        }
+        if room < 0 {
+            break;
+        }
+        n += 1;
+    }
+    n.max(1)
 }
 
 /// The item rows in view from item `first` on: each item and the top of its
@@ -630,7 +659,7 @@ fn item_rows(m: &Menu, first: usize, h: u32, sheet: &Sheet, gs: &GlyphSource) ->
         MENU_PAD_Y
     };
     let mut y = sheet.ipx(pad) + title_h(gs, sheet) + sheet.hairline;
-    let (_, fit) = item_window(m, h, sheet, gs);
+    let fit = items_from(m, first, h, sheet, gs);
     let mut out = Vec::new();
     for (i, it) in m.items.iter().enumerate().skip(first).take(fit) {
         if it.separator_before && i > first {
@@ -685,7 +714,7 @@ fn menu_size_inst(m: &Menu, sheet: &Sheet, gs: &mut GlyphSource, max_h: u32) -> 
         w = w.max(run_width(gs, item_face, ipx, NO_VERBS.chars()));
     }
     for it in m.items.iter() {
-        w = w.max(run_width(gs, item_face, ipx, it.label.chars()));
+        w = w.max(run_width(gs, item_face, ipx, it.label.chars()) + check_w(m, sheet));
     }
     let w = (w + 2 * sheet.ipx(INST_PAD_X) + 2 * sheet.ipx(INST_PAD))
         .clamp(sheet.ipx(INST_MIN_W), sheet.ipx(INST_MAX_W))
@@ -697,6 +726,15 @@ fn menu_size_inst(m: &Menu, sheet: &Sheet, gs: &mut GlyphSource, max_h: u32) -> 
         + m.items.len().max(1) as i32 * row_h(gs, sheet)
         + seps * sep_h(sheet);
     (w, (h.max(1) as u32).min(max_h.max(1)))
+}
+
+/// What the checks take of a menu's rows: nothing where no item has one.
+fn check_w(m: &Menu, sheet: &Sheet) -> i32 {
+    if m.items.iter().any(|it| it.checked) {
+        sheet.ipx(INST_CHECK_GAP) + sheet.ipx(INST_CHECK_W)
+    } else {
+        0
+    }
 }
 
 fn push_body(
@@ -953,11 +991,22 @@ fn menu_list_inst(m: &Menu, w: u32, h: u32, sheet: &Sheet, gs: &mut GlyphSource)
                 color: i.amber,
             });
         }
-        let (refs, _) = gs.shape_run(item_face, ipx, it.label.chars());
+        let room = wi - 2 * (pad + pad_x) - check_w(m, sheet);
+        let cut = run_width(gs, item_face, ipx, it.label.chars()) > room;
+        let cut = cut.then(|| crate::chrome::fit_end_pub(gs, item_face, ipx, &it.label, room));
+        let (refs, _) = gs.shape_run(item_face, ipx, cut.as_deref().unwrap_or(&it.label).chars());
         if !refs.is_empty() {
             let base = y + centre(gs, item_face, ipx, rh);
             let ink = if it.enabled { i.text } else { i.dim };
             cart.push_glyphs(gen, pad + pad_x, base, ink, &refs);
+        }
+        if it.checked {
+            let cpx = sheet.px(INST_CHECK_PX);
+            let (refs, _) = gs.shape_run(sheet.face_mono_text, cpx, "\u{2713}".chars());
+            if !refs.is_empty() {
+                let base = y + centre(gs, sheet.face_mono_text, cpx, rh);
+                cart.push_glyphs(gen, wi - pad - pad_x - sheet.ipx(INST_CHECK_W), base, i.amber, &refs);
+            }
         }
     }
     cart
@@ -1311,7 +1360,7 @@ mod tests {
             100,
             crate::layout::TEST_DISPLAY_W,
         );
-        let menu = tile_menu(7, "renderer.rs", 3, true);
+        let menu = tile_menu(7, "renderer.rs", true, true);
         let h = help::Help::from_chords("super+h split-h\nsuper+t picker\n");
         crate::short::without_spare(|| {
             for s in [sheet(), instrument] {
@@ -1507,20 +1556,20 @@ mod tests {
         assert_eq!(empty.sel, 0);
     }
     /// HALCYON-INSTRUMENT 14.9: the tile verb menu's four shell-owned items,
-    /// enabled by the tile's state (Restart for a retained tile, Close with
-    /// a sibling), the two unbuilt ones disabled behind a separator; the
+    /// enabled by the tile's state (Restart for a retained tile, Close for
+    /// one that is not the last), the two unbuilt ones disabled behind a separator; the
     /// keyboard skips disabled items and never activates one.
     #[test]
     fn the_tile_menu_offers_restart_and_close_by_state_and_skips_the_disabled() {
-        let m = tile_menu(7, "ut", 1, false);
+        let m = tile_menu(7, "ut", false, false);
         assert_eq!((m.ty.as_str(), m.refv.as_str()), ("tile", "ut"));
         let labels: Vec<&str> = m.items.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels, ["Restart", "Close", "Rename tile\u{2026}", "Move to workspace\u{2026}"]);
         assert!(!m.items[0].enabled, "a live tile does not restart");
-        assert!(!m.items[1].enabled, "a lone tile is protected");
+        assert!(!m.items[1].enabled, "the last tile is protected");
         assert!(!m.items[2].enabled && !m.items[3].enabled);
         assert!(m.items[2].separator_before && !m.items[1].separator_before);
-        let mut m2 = tile_menu(7, "ut", 3, true);
+        let mut m2 = tile_menu(7, "ut", true, true);
         assert!(m2.items[0].enabled && m2.items[1].enabled);
         assert_eq!(m2.sel, 0);
         assert_eq!(m2.key(MenuKey::Down), None);
@@ -1539,7 +1588,7 @@ mod tests {
         assert_eq!(m2.key(MenuKey::Up), None);
         assert_eq!(m2.sel, 1);
         // Every item disabled: Enter yields nothing, the selection stays.
-        let mut m3 = tile_menu(1, "x", 1, false);
+        let mut m3 = tile_menu(1, "x", false, false);
         assert_eq!(m3.sel, 0);
         assert_eq!(m3.key(MenuKey::Enter), None);
         assert_eq!(m3.key(MenuKey::Down), None);
@@ -1561,7 +1610,7 @@ mod tests {
             crate::layout::TEST_DISPLAY_W,
         );
         let mut gs = GlyphSource::new_vendored(64);
-        let m = tile_menu(7, "renderer.rs", 3, true);
+        let m = tile_menu(7, "renderer.rs", true, true);
         let (w, h) = menu_size(&m, &s, &mut gs, 900);
         assert!((224..=320).contains(&w), "clamped to 14.2's width: {}", w);
         // 4 + 24 + 1 + 4 x 28 + (4 + 1 + 4) + 4
@@ -1623,7 +1672,7 @@ mod tests {
         for (s, band, side) in [(sheet(), 0xFFCE_C4B6u32, 1), (instrument(), 0xFF19_1C1D, 4)] {
             let mut gs = GlyphSource::new_vendored(64);
             // Two rows apart by a separator, and a list with more than fits.
-            let mut apart = tile_menu(7, "ut", 3, true);
+            let mut apart = tile_menu(7, "ut", true, true);
             apart.items[2].enabled = true;
             apart.items[3].enabled = true;
             let many = workspace_menu(&[1, 2, 3, 4, 5, 6, 7, 8, 9], 0);
@@ -1668,7 +1717,7 @@ mod tests {
     fn the_pointer_selects_and_its_press_chooses() {
         for s in [sheet(), instrument()] {
             let mut gs = GlyphSource::new_vendored(64);
-            let (mut m, w, h) = painted(tile_menu(7, "ut", 3, true), 900, &s, &mut gs);
+            let (mut m, w, h) = painted(tile_menu(7, "ut", true, true), 900, &s, &mut gs);
             let at: Vec<(i32, i32)> = (0..4).map(|i| (w as i32 / 2, found(&m, i, w, h, &s, &gs)[0])).collect();
             let title = (w as i32 / 2, s.ipx(MENU_PAD_Y));
             assert_eq!((m.point(at[1], w, h, &s, &gs), m.sel), (true, 1));
@@ -1699,6 +1748,90 @@ mod tests {
         assert_eq!(m.press((50, y), w, h, &s, &gs), Some(m.items[top].action.clone()));
         m.key(MenuKey::Up);
         assert_eq!(item_window(&m, h, &s, &gs).0, top - 1, "the keyboard scrolls it by one");
+    }
+
+    /// A menu with rules between its rows, at every height: the selection is on a whole row, and
+    /// where a row is left out there was no room for it.
+    #[test]
+    fn a_list_with_rules_shows_whole_rows_at_every_height() {
+        for s in [sheet(), instrument(), instrument_at(150)] {
+            let mut gs = GlyphSource::new_vendored(64);
+            let mut m = workspace_menu(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 0);
+            for i in [1, 2, 7] {
+                m.items[i].separator_before = true;
+            }
+            let (_, all) = menu_size(&m, &s, &mut gs, u32::MAX);
+            let (rh, pad) = (row_h(&gs, &s), if s.profile == instrument().profile { INST_PAD } else { MENU_PAD_Y });
+            let above = |it: &MenuItem| rh + if it.separator_before { sep_h(&s) } else { 0 };
+            let least = (2 * s.ipx(pad) + title_h(&gs, &s) + s.hairline + rh) as u32;
+            for h in least..=all {
+                let room = h as i32 - s.ipx(pad);
+                for sel in (0..12).chain((0..12).rev()) {
+                    m.sel = sel;
+                    m.top = item_window(&m, h, &s, &gs).0;
+                    let rows = item_rows(&m, m.top, h, &s, &gs);
+                    let &(last, y) = rows.last().unwrap();
+                    assert!(rows.iter().any(|r| r.0 == sel), "{sel} of {h}");
+                    assert!(y + rh <= room, "row {last} ends at {} of {room}", y + rh);
+                    match m.items.get(last + 1) {
+                        Some(next) => assert!(y + rh + above(next) > room, "{h}: room for {}", last + 1),
+                        None if m.top > 0 => {
+                            // The row above the first one brings the rule of the first one along.
+                            let more = above(&m.items[m.top]);
+                            assert!(y + rh + more > room, "{h}: room for {}", m.top - 1);
+                        }
+                        None => {}
+                    }
+                }
+                // Shown last on a lower display: the rows above come back.
+                (m.sel, m.top) = (11, 0);
+                let first = item_window(&m, h, &s, &gs);
+                m.top = 11;
+                assert_eq!(item_window(&m, h, &s, &gs), first, "{h}: from the last row alone");
+            }
+            m.sel = 11;
+            m.top = 0;
+            assert_eq!(item_window(&m, all, &s, &gs), (0, 12), "its own size shows all of it");
+        }
+    }
+
+    /// (x, ink, width) of the runs of a menu's rows, in their order.
+    fn row_runs(c: &Cartoon) -> Vec<(i32, u32, i32)> {
+        let runs = c.ops.iter().filter_map(|op| match *op {
+            Op::Glyphs { baseline_x, color, start, count, .. } => {
+                let g = &c.runs[start as usize..(start + count) as usize];
+                Some((baseline_x, color, g.iter().map(|r| r.advance).sum()))
+            }
+            _ => None,
+        });
+        runs.skip(1).collect()
+    }
+
+    #[test]
+    fn what_is_in_force_has_a_check_that_no_label_reaches() {
+        let s = instrument();
+        let mut gs = GlyphSource::new_vendored(64);
+        let mut m = workspace_menu(&[1, 2, 3], 0);
+        let (w0, h0) = menu_size(&m, &s, &mut gs, 900);
+        assert_eq!(row_runs(&menu_list(&m, w0, h0, &s, &mut gs)).len(), 3, "no check, no run for one");
+        m.items[1].checked = true;
+        for (label, whole) in [("A keyboard's title that is just wide", true), (&"long ".repeat(20), false)] {
+            m.items[2].label = String::from(label);
+            let (w, h) = menu_size(&m, &s, &mut gs, 900);
+            assert_eq!(h, h0);
+            let runs = row_runs(&menu_list(&m, w, h, &s, &mut gs));
+            assert_eq!(runs.len(), 4);
+            let col = w as i32 - 4 - 10 - 16;
+            assert_eq!((runs[2].0, runs[2].1), (col, s.inst.amber), "after the label of its own row");
+            let label_w = run_width(&mut gs, s.face_body, s.px(INST_ITEM_PX), label.chars());
+            assert_eq!(runs[3].2 >= label_w - 1, whole, "{} of {label_w}", runs[3].2);
+            assert!(runs[3].0 + runs[3].2 <= col - 9, "{label}: {} at {col}", runs[3].0 + runs[3].2);
+        }
+        // A label that is too long for a menu without checks ends in it too.
+        m.items[1].checked = false;
+        let (w, h) = menu_size(&m, &s, &mut gs, 900);
+        let long = row_runs(&menu_list(&m, w, h, &s, &mut gs))[2];
+        assert!(w == 320 && long.0 + long.2 <= 320 - 14, "{long:?}");
     }
 
     /// Every place on two small displays where an object can be clicked twice.
@@ -1751,8 +1884,8 @@ mod tests {
     #[test]
     fn a_tremor_does_not_take_the_choice_from_the_keyboard() {
         let (s, mut gs) = (instrument(), GlyphSource::new_vendored(64));
-        let (mut m, w, h) = painted(tile_menu(7, "ut", 3, true), 900, &s, &mut gs);
-        m.pointer = tile_menu(7, "ut", 3, true).pointer;
+        let (mut m, w, h) = painted(tile_menu(7, "ut", true, true), 900, &s, &mut gs);
+        m.pointer = tile_menu(7, "ut", true, true).pointer;
         assert_eq!(m.place((40, 50), 40, (w, h), (1280, 800), &s), (40, 50));
         let y = found(&m, 1, w, h, &s, &gs)[4];
         assert_eq!(m.press((60, y), w, h, &s, &gs), None, "a press where nobody has seen the pointer");

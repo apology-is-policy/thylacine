@@ -11,6 +11,7 @@ code:
   - macrunner/app/src/surfaces.rs
   - macrunner/app/src/keymap.rs
   - macrunner/app/src/caps.rs
+  - macrunner/app/src/shortcuts.rs
   - macrunner/app/src/script.rs
   - macrunner/app/test/hour.py
   - macrunner/app/test/headless.sh
@@ -132,7 +133,8 @@ between. It starts its own QEMU, hidden in the app's bundle
   exchanged, because macOS reports them with each other's codes there. A key
   comes up as the place it went down as, whatever keyboard was typed on in
   between. Modifiers come from `flagsChanged`, each by its own left or right
-  bit when the event has one.
+  bit when the event has one. What a key types is not sent with it: the guest
+  reads the Mac's layout from the line's `keymap` ([[sub-mac-app-line]]).
 - **Caps Lock** is kept as the Mac's (`caps.rs`). Each key event says whether the
   Mac's lock is on, and the guest lights the keyboard's lamp by its own, which
   QEMU has as `Modifiers` of `org.qemu.Display1.Keyboard`; the connection's proxy
@@ -676,6 +678,27 @@ Control or Option as well a key goes the way AppKit has for it, which keeps
 Lock Screen and Force Quit macOS's. What macOS takes before any app hears of
 it, Command-Tab, Command-Space and Shift-Command-3 to 5, does not come this way.
 
+**The Mac's own shortcuts** (`shortcuts.rs`). View > Send Mac Shortcuts to Thylacine, off
+at first, has macOS leave those alone, and then they come as every other key does. The
+call for it is private (`CGSSetGlobalHotKeyOperatingMode`; SDL makes it too): it is looked
+up by name, and where macOS has none the item is grey. What it sets holds for the WHOLE
+Mac and not for the app in front (measured: with it in force and Finder in front,
+Command-Space does nothing at all). So `Shortcuts` asks macOS only while the switch is on
+AND the window has the keys: `windowDidBecomeKey:`, `windowDidResignKey:` and the switch
+itself end in `settle`, which calls only where the answer changes, and remembers what
+macOS agreed to (`Told::left`). The mode is the one that spares the shortcuts for
+accessibility. An app whose main thread hangs does not hear that it has lost the keys, and
+the Mac would be without its shortcuts in every app. So while macOS leaves them alone a
+thread, `watch`, has the main queue call `settle` once a second, and when no sign has come
+for 3 s it takes the call back itself (`Told::look`). The questions that waited in the
+queue are answered when the main thread goes on, and the first of them asks macOS anew if
+the window still has the keys. The same question each second is what tries again when macOS
+refused to take them back: a window hears only once that it lost the keys. A process that
+is stopped whole has its watch stopped too, and is not covered. An app that is killed
+needs no clean-up: macOS has its shortcuts back by itself (measured). The choice is an
+empty file, `shortcuts`, beside `folders`; one that cannot be kept holds for this run, and
+the person is told so.
+
 **A menu.** While a menu is open AppKit gives the key events to the menu, the
 releases with them, and the window stays the key window throughout. So the
 app observes `NSMenuDidBeginTrackingNotification` and lets go of everything
@@ -873,8 +896,8 @@ every step of a drag is a mode the guest sets at every step.
   app knows nothing of the guest.
 - The line to the Mac ([[sub-mac-app-line]]): `--mac-line <socket>` serves it
   beside the window, on its own thread, or alone without `--attach`; `--share`,
-  `--line-log`, `--snarf-memory`, `--snarf-board` and `--line-once` are its
-  arguments. The Folders menu changes what it shares, on the main thread. The
+  `--line-log`, `--snarf-memory`, `--snarf-board`, `--keymap` and `--line-once`
+  are its arguments. The Folders menu changes what it shares, on the main thread. The
   same program with `--pasteboard` first is one of that line's two processes for
   the clipboard: `main` looks for it before it does anything else.
 

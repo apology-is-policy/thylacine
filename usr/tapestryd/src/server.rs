@@ -112,6 +112,7 @@ use libthyla_rs::{
     T_SRV_PEER_FLAG_CONSOLE_OWNER, T_SRV_PEER_FLAG_CONSOLE_RENDERER,
 };
 use tapestryd::bound::Bound;
+use tapestryd::keymap::Choice;
 use tapestryd::motion::AbsBase;
 use tapestryd::owed::{Debt, Owed, Push};
 use tapestryd::pointer::{add_steps, Unread};
@@ -228,7 +229,7 @@ fn principal_is_session(p: u32) -> bool {
 /// syntax gate rather than re-checked downstream.
 #[derive(Clone, Copy)]
 enum Host {
-    Content { claim: Option<u128> },
+    Content { claim: Option<u128>, takes_focus: bool },
     Chrome { bind: u32 },
     Menu,
     Status,
@@ -526,6 +527,7 @@ const P_PANE_DIR: u64 = 5; // pane/
 const P_STATUSBAR: u64 = 6; // the status bar's rect, "x y w h" (H-3d)
 const P_RAIL: u64 = 7; // the top rail's rect, "x y w h" (HALCYON-INSTRUMENT 8)
 const P_CHORDS: u64 = 8; // the chord table in force, one binding per line (8.2)
+const P_KEYMAPS: u64 = 9; // the keyboard layouts that may be chosen, a line for each (TAPESTRY 18.4)
 
 const SURF_FLAG: u64 = 1 << 40;
 const PANE_FLAG: u64 = 1 << 41; // pane qids (G-6): PANE_FLAG | id<<8 | fk
@@ -2066,6 +2068,11 @@ pub struct Comp {
     /// the right posture under the console renderer, where there is no
     /// session and so no preference to forward.
     pub motion: bool,
+    /// The keyboard's layout: the choice, who made it, and what is in force by it, as `ctl` says it
+    /// (TAPESTRY 18.4).
+    keymap: Choice,
+    keymap_conn: Option<u64>,
+    keymap_line: String,
     /// Present-pressure buckets (#164; see PRESENT_BURST_WINDOW_MS).
     /// Single-threaded like all of Comp -- written by `present()`, read
     /// by the main loop's tick-rate decision, same loop pass.
@@ -2976,6 +2983,9 @@ impl Comp {
             ticks_coalesced: 0,
             clock_hz: 60,
             motion: true,
+            keymap: Choice::default(),
+            keymap_conn: None,
+            keymap_line: lictor::choice::InForce::default().line(),
             present_bucket_start: None,
             present_bucket_count: 0,
             present_prev_count: 0,
@@ -5120,6 +5130,39 @@ impl Comp {
         say!("tapestryd: motion {} ({})", if on { "on" } else { "off" }, who);
     }
 
+    /// Which layout the keys type by from here on. The trusted screen is told the same word:
+    /// what it does not take, no program's keys go by either. It stands as long as the
+    /// connection that chose it.
+    fn choose_keymap(&mut self, choice: Choice, conn: Option<u64>) -> Result<(), u32> {
+        if let Err(why) = lictor::follow::choose(&choice) {
+            say!("tapestryd: keymap refused: {}", why);
+            return Err(p9::E_INVAL);
+        }
+        if self.gpu.keymap(&choice.text()).is_err() {
+            // One that was in force is there to be read again.
+            let _ = lictor::follow::choose(&self.keymap);
+            return Err(p9::E_IO);
+        }
+        self.keymap = choice;
+        self.keymap_conn = conn;
+        Ok(())
+    }
+
+    /// The session of this connection has the seat no longer: whoever types next does so by the machine's
+    /// own layout, as after a start, until a session has chosen another.
+    fn keymap_back(&mut self, conn: u64) {
+        if self.keymap_conn == Some(conn) && self.choose_keymap(Choice::default(), None).is_err() {
+            say!("tapestryd: the keymap of a gone session stays: lictor did not take the machine's");
+        }
+    }
+
+    /// What is in force now, for whoever asks. The session shows its name, so it is told to ask.
+    pub fn keymap_is(&mut self, now: &lictor::choice::InForce, chosen: bool) {
+        if chosen { say!("tapestryd: keymap {}", now.layout.name()); }
+        self.keymap_line = now.line();
+        self.notify_session_layout();
+    }
+
     fn apply_scale(&mut self, pct: u16, why: &str) {
         if pct == self.scale || !scale::is_valid_pct(pct) {
             return;
@@ -5810,8 +5853,9 @@ impl Comp {
     /// `create W H`: the spec's WeaveFirst -- allocate + zero the weave,
     /// create the 2D resource, attach the whole weave as its backing.
     fn create(&mut self, n: usize, w: u32, h: u32, host: Host, fund: Funding) -> Result<(), u32> {
+        let takes_focus = !matches!(host, Host::Content { takes_focus: false, .. });
         let (chrome_bind, is_menu, is_status, is_rail, claim) = match host {
-            Host::Content { claim } => (None, false, false, false, claim),
+            Host::Content { claim, .. } => (None, false, false, false, claim),
             Host::Chrome { bind } => (Some(bind), false, false, false, None),
             Host::Menu => (None, true, false, false, None),
             Host::Status => (None, false, true, false, None),
@@ -6000,8 +6044,8 @@ impl Comp {
             Some(slot) => self
                 .layout
                 .host_into(n, slot)
-                .or_else(|| self.layout.host_for(n, conn, peer)),
-            None => self.layout.host_for(n, conn, peer),
+                .or_else(|| self.layout.host_with(n, conn, peer, takes_focus)),
+            None => self.layout.host_with(n, conn, peer, takes_focus),
         };
         if hosted.is_none() {
             say!("tapestryd: surface {} unhosted (pane table full)", n);
@@ -9528,7 +9572,7 @@ impl Comp {
     }
 
     /// The `layout` file grammar (G-6): `<verb> <pane-id> [args]` --
-    /// `split <id> h|v|stacked|tabbed`, `close <id>`, `focus <id>`, `mode <id> <mode>`,
+    /// `split <id> h|v|stacked|tabbed [nofocus]`, `close <id>`, `focus <id>`, `mode <id> <mode>`,
     /// `move <id> <dir>`, `zoom <id>`, `weight <id> <1..65535>` (I-2) --
     /// plus the id-less verbs acting on the focused leaf (G-6c):
     /// `focusdir <dir>`, `tab next|prev`.
@@ -9809,6 +9853,11 @@ impl Comp {
         // subtree mutation needs the subtree; taking focus (focus, zoom)
         // needs the tile itself.
         if let Some(rest) = cmd.strip_prefix("split ") {
+            // `split <mode> nofocus`: the new leaf is there, and the focus stays where it is.
+            let (rest, takes_focus) = match rest.trim().strip_suffix(" nofocus") {
+                Some(rest) => (rest, false),
+                None => (rest, true),
+            };
             let mode = Mode::of_split_arg(rest.trim()).ok_or(p9::E_INVAL)?;
             if !self.layout.is_leaf(slot) {
                 return Err(p9::E_INVAL);
@@ -9829,7 +9878,7 @@ impl Comp {
                 return Err(p9::E_NOMEM);
             }
             self.layout.unzoom();
-            let new_leaf = self.layout.split(slot, mode).ok_or(p9::E_NOMEM)?;
+            let new_leaf = self.layout.split_for(slot, mode, takes_focus).ok_or(p9::E_NOMEM)?;
             // H-4b-2: the new empty leaf records its creator's principal, so
             // the creator (and only it, or the renderer) may later mint a
             // placement claim on it -- "placement is a capability".
@@ -10133,6 +10182,7 @@ impl Comp {
         }
         self.teardown_conn = None;
         self.session_conns.retain(|&(c, _)| c != conn_id);
+        self.keymap_back(conn_id);
         // H-4d: the empties this conn split are reserved no longer -- they
         // are the principal's to host now (a restore tool exits after
         // tagging them). Nothing about the geometry changed, so the
@@ -10702,6 +10752,13 @@ impl Comp {
             if self.btn_owner[button] != 0 { self.ptr_btn(BTN_BASE + button as u16, false, 0); }
         }
         self.btn_owner.fill(0);
+    }
+
+    /// Whose the next press is, as a number that no other has: the menu's that is up, else the focused
+    /// leaf's surface; 0 for nobody's.
+    pub fn keys_go_to(&self) -> u64 {
+        let n = self.menu.as_ref().map(|m| m.n).or_else(|| self.layout.focused_surface());
+        n.and_then(|n| Some(owner_pack(n, self.surf(n)?.gen))).unwrap_or(0)
     }
 
     /// Deliver a key to the FOCUSED leaf's surface (G-6 routing).
@@ -11341,7 +11398,9 @@ impl Comp {
     /// pressed BEFORE Super went down keeps flowing (its release must
     /// reach the client that saw its press). Returns true = consumed.
     /// The caller filters modifier keys (they flow -- clients see mods).
-    pub fn chord_key(&mut self, code: u16, value: u32, mods: u16) -> bool {
+    /// `chord` is the code by which the layout has the key's shortcuts. What was swallowed is kept by the
+    /// key itself: the layout may be another when it comes up.
+    pub fn chord_key(&mut self, code: u16, chord: u16, value: u32, mods: u16) -> bool {
         if value == 0 {
             // Release: consume iff its press was swallowed.
             if self.chord_bit(code) {
@@ -11366,7 +11425,7 @@ impl Comp {
         // races a capture over the tree it is about to change.
         self.drag_end("chord");
         self.menu_dismiss("chord");
-        self.chord_action(code, mods & tapestryd::keymap::MOD_SHIFT != 0);
+        self.chord_action(chord, mods & tapestryd::keymap::MOD_SHIFT != 0);
         true
     }
 
@@ -11621,9 +11680,10 @@ impl Comp {
                 // closes it here: under the legacy profile, which has none,
                 // and with no session declared. A declared session's rail that
                 // went is waited for (`RAIL_BACK_NS`), and the chord refused
-                // meanwhile. After that it closes: the chord is the only way
-                // to remove a pane that holds an ended program, and what it
-                // frees may be the memory that the rail has none of.
+                // meanwhile. After that it closes: with no rail, and no header
+                // that anyone answers, the chord is the only way to remove a
+                // pane, and what it frees may be the memory that the rail has
+                // none of.
                 // 9.5 as amended 2026-11-13: never a pane that hosts a system
                 // surface (the console renderer's, where the login prompt is),
                 // with or without a session: closed with no rail, the renderer
@@ -17622,6 +17682,8 @@ impl Conn {
                     Some((P_RAIL, 0))
                 } else if name == b"chords" {
                     Some((P_CHORDS, 0))
+                } else if name == b"keymaps" {
+                    Some((P_KEYMAPS, 0))
                 } else {
                     None
                 }
@@ -18082,10 +18144,11 @@ impl Conn {
             let _ = core::fmt::write(
                 &mut s,
                 format_args!(
-                    "display {} {}\nscale {}\nsurfaces {}\nclock-rate {}\ntick {}\npanes {}\nfocused {}\nmenu {}\n",
+                    "display {} {}\nscale {}\nkeymap {}\nsurfaces {}\nclock-rate {}\ntick {}\npanes {}\nfocused {}\nmenu {}\n",
                     comp.gpu.width,
                     comp.gpu.height,
                     comp.scale,
+                    comp.keymap_line,
                     comp.live_count(),
                     comp.clock_hz,
                     comp.tick,
@@ -18203,6 +18266,11 @@ impl Conn {
             // config grammar -- what an environment derives its hints from
             // (never a literal). Read-only; ungated like every other read.
             let s = comp.chords.render();
+            return self.read_text_snapped(a.fid, f.path, tag, s, a.offset, cap);
+        }
+        if f.path == P_KEYMAPS {
+            // TAPESTRY 18.4: what the `keymap` verb takes, for a menu of them. No text of a layout is here.
+            let s = lictor::follow::known();
             return self.read_text_snapped(a.fid, f.path, tag, s, a.offset, cap);
         }
         if is_pane(f.path) && pane_fk(f.path) == PFK_CLAIM {
@@ -20505,6 +20573,7 @@ impl Conn {
                             self.conn_id
                         );
                         comp.session_conns.clear();
+                        comp.keymap_back(other);
                         // So do the seat's empty panes: stamped with the idle
                         // holder's principal, the newcomer could neither bind
                         // its placard to one nor claim it for a shell, and the
@@ -20592,6 +20661,7 @@ impl Conn {
                     let seat = comp.session_declared(self.conn_id);
                     comp.retire_seat_declaration(self.conn_id);
                     comp.session_conns.retain(|&(c, _)| c != self.conn_id);
+                    comp.keymap_back(self.conn_id);
                     // The mirror of the declare above, and TY-6 F7: a seat
                     // that gives the display back must give the display's
                     // status bar back with it. Without this the departing
@@ -20680,6 +20750,11 @@ impl Conn {
         let session_motion_verb = s.starts_with("motion ")
             && comp.session_declared(self.conn_id)
             && comp.conn_hosts(self.conn_id);
+        // TAPESTRY 18.4: the keyboard is the SEAT's too, on the same terms. The choice is a word;
+        // the layout itself comes out of the boot image or from the Mac, never from here.
+        let session_keymap_verb = s.starts_with("keymap ")
+            && comp.session_declared(self.conn_id)
+            && comp.conn_hosts(self.conn_id);
         // Vote 136: the determinism verbs meet their own gate, judged before
         // any arm runs -- so a refused caller sees E_PERM in every build,
         // never the stripped build's E_OPNOTSUPP.
@@ -20703,6 +20778,7 @@ impl Conn {
             && !session_scale_verb
             && !session_theme_verb
             && !session_motion_verb
+            && !session_keymap_verb
         {
             return Err(p9::E_PERM);
         }
@@ -20740,6 +20816,12 @@ impl Conn {
             let who = if self.peer_is_renderer() { "renderer" } else { "session" };
             comp.set_motion(on, who);
             return Ok(());
+        }
+        if let Some(word) = s.strip_prefix("keymap ") {
+            // Budgeted: each asks the broker, and two processes read a file.
+            self.layout_verb_budget()?;
+            let choice = Choice::parse(word.trim()).ok_or(p9::E_INVAL)?;
+            return comp.choose_keymap(choice, Some(self.conn_id));
         }
         if let Some(rest) = s.strip_prefix("scale ") {
             // `scale auto` re-derives (the declaration, else the EDID);
@@ -21056,6 +21138,7 @@ impl Conn {
             let mut role = Role::Content;
             let mut bind: Option<u32> = None;
             let mut claim: Option<u128> = None;
+            let mut takes_focus = true;
             let mut fund: Option<Funding> = None;
             for tok in it {
                 if let Some(r) = tok.strip_prefix("role=") {
@@ -21077,6 +21160,9 @@ impl Conn {
                         return Err(p9::E_INVAL);
                     }
                     claim = Some(u128::from_str_radix(c, 16).map_err(|_| p9::E_INVAL)?);
+                } else if tok == "nofocus" {
+                    // A tool's own surface, put up while a person types: the focused tile keeps the keys.
+                    takes_focus = false;
                 } else if let Some(id) = libhalcyon::fund::parse(tok) {
                     // Who asks pays, whatever the role (TAPESTRY.md 18.3a). One line, one voucher.
                     if fund.is_some() { return Err(p9::E_INVAL); }
@@ -21090,11 +21176,11 @@ impl Conn {
             // any other role is a malformed line: E_INVAL for every peer,
             // judged BEFORE the renderer gate below (syntax before
             // authority); past here the Host type cannot carry one.
-            if claim.is_some() && !matches!(role, Role::Content) {
+            if (claim.is_some() || !takes_focus) && !matches!(role, Role::Content) {
                 return Err(p9::E_INVAL);
             }
             let host = match (role, bind) {
-                (Role::Content, None) => Host::Content { claim },
+                (Role::Content, None) => Host::Content { claim, takes_focus },
                 // The DECLARED session compositor (HALCYON.md 14.12, the
                 // user's rio) decorates ITS OWN tiles: a chrome bind is
                 // admitted from it only for a pane the session's principal
@@ -22035,6 +22121,7 @@ impl Conn {
                 names.push((b"statusbar".to_vec(), P_STATUSBAR));
                 names.push((b"rail".to_vec(), P_RAIL));
                 names.push((b"chords".to_vec(), P_CHORDS));
+                names.push((b"keymaps".to_vec(), P_KEYMAPS));
                 names.push((b"pane".to_vec(), P_PANE_DIR));
             }
             P_PANE_DIR => {

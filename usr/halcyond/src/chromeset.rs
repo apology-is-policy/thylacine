@@ -240,8 +240,8 @@ pub enum ChromeAction {
     /// A primary press on the index, the name or the metadata: focus (and
     /// so expand) the tile.
     Focus(u32),
-    /// A primary press on `x`: close the tile; `count` is its stack's size
-    /// (a stack's final tile is protected, 6.5).
+    /// A primary press on `x`: close the tile; `count` is its stack's size.
+    /// The owner knows which tile is protected (6.5).
     Close { id: u32, count: u32 },
     /// A secondary press anywhere but `x`: the tile verb menu at display
     /// point (x, y).

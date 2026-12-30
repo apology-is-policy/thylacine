@@ -57,7 +57,8 @@ static A6: &[u8] = include_bytes!("atlas-6.bin"); // 6x14
 // HALCYON-SCALE 6: the display-scale cells -- the island (advance 6 at
 // 100%) and the grid (advance 10) at the 0.25 steps, `round_half_up(6 x s)`
 // / `round_half_up(10 x s)`: 125% -> 8 / 13, 150% -> 9 / 15, 175% -> 11 /
-// 18, 200% -> 12 / 20 (8 and 9 are above). Feature-gated: halcyond's.
+// 18, 200% -> 12 / 20 (8 and 9 are above). Feature-gated: aurora's, whose
+// text follows the display's scale.
 #[cfg(feature = "scale")]
 static A20: &[u8] = include_bytes!("atlas-20.bin"); // 20x44
 #[cfg(feature = "scale")]
@@ -93,8 +94,7 @@ pub static SUBSET_ITALIC_TTF: &[u8] = include_bytes!("cornucopia-subset-italic.t
 pub const ADVANCES: [u8; 5] = [10, 9, 8, 7, 6];
 pub const DEFAULT_ADVANCE: u8 = 10;
 /// The display-scale advances (HALCYON-SCALE 6), LARGEST FIRST -- served by
-/// `for_advance` only with the `scale` feature; NOT part of `ADVANCES` (the
-/// aurora cycler's set is unchanged).
+/// `scaled`; NOT part of `ADVANCES`, the sizes a person chooses from.
 #[cfg(feature = "scale")]
 pub const SCALE_ADVANCES: [u8; 6] = [20, 18, 15, 13, 12, 11];
 
@@ -120,26 +120,31 @@ impl Atlas {
             8 => A8,
             7 => A7,
             6 => A6,
-            #[cfg(feature = "scale")]
-            20 => A20,
-            #[cfg(feature = "scale")]
-            18 => A18,
-            #[cfg(feature = "scale")]
-            15 => A15,
-            #[cfg(feature = "scale")]
-            13 => A13,
-            #[cfg(feature = "scale")]
-            12 => A12,
-            #[cfg(feature = "scale")]
-            11 => A11,
             _ => A10,
         };
         Atlas { blob }
     }
 
+    /// The atlas for a baked advance of either set. Apart from `for_advance`:
+    /// the programs of one build share their features, and only one that calls
+    /// this carries the larger bakes (~650 KB).
+    #[cfg(feature = "scale")]
+    pub fn scaled(advance: u8) -> Atlas {
+        let blob = match advance {
+            20 => A20,
+            18 => A18,
+            15 => A15,
+            13 => A13,
+            12 => A12,
+            11 => A11,
+            _ => return Atlas::for_advance(advance),
+        };
+        Atlas { blob }
+    }
+
     /// Whether `advance` names a baked atlas in THIS build (the five sizes,
-    /// plus the scale set with the `scale` feature); `for_advance` falls
-    /// back to the default for any other, so a caller that needs to know
+    /// plus the scale set with the `scale` feature); `for_advance` and `scaled`
+    /// fall back to the default for any other, so a caller that needs to know
     /// asks here first.
     pub fn is_baked(advance: u8) -> bool {
         if ADVANCES.contains(&advance) {
@@ -256,7 +261,7 @@ pub fn verify_all() -> bool {
     {
         let mut j = 0;
         while j < SCALE_ADVANCES.len() {
-            if !Atlas::for_advance(SCALE_ADVANCES[j]).verify() {
+            if !Atlas::scaled(SCALE_ADVANCES[j]).verify() {
                 return false;
             }
             j += 1;
@@ -331,7 +336,7 @@ mod tests {
         let mut prev_w = usize::MAX;
         let mut prev_h = usize::MAX;
         for &a in SCALE_ADVANCES.iter() {
-            let at = Atlas::for_advance(a);
+            let at = Atlas::scaled(a);
             assert!(at.verify(), "advance {} fails verify", a);
             assert!(Atlas::is_baked(a));
             assert_eq!(at.cell_w(), a as usize, "cell_w == advance for {}", a);

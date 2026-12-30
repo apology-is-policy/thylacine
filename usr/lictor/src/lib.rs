@@ -13,6 +13,10 @@ mod typography;
 
 pub mod skein;
 pub mod keymap;
+pub mod layout;
+pub mod choice;
+#[cfg(feature = "guest")]
+pub mod follow;
 pub mod batch;
 pub mod limits;
 pub mod texture;
