@@ -39,6 +39,9 @@ KEYS = dict(zip("asdfhgzxcvbqweryt123465=97-80]ou[ip\nlj'k;\\,/nm.\t `",
      0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d,
      0x2e, 0x2f, 0x30, 0x31, 0x32]))
 SHIFTED = dict(zip('!@#$%^&*()_+{}|:"<>?~', "1234567890-=[]\\;',./`"))
+# The green of the console's ground is 12. What is no brighter than FAINT, such as the band's dark stripes, is no letter.
+FAINT = 100
+INK = [bytes(2 * (i - 12) > most - 12 for i in range(256)) for most in range(256)]
 BACKSPACE, ESCAPE = 0x33, 0x35
 
 libc = ctypes.CDLL(None)
@@ -229,15 +232,16 @@ class Hour:
         (cols, rows, w, h, cw, ch), (pw, ph, pixels) = map(int, grid[-1]), shot
         if (pw, ph) != (w, h):
             raise Failed(f"the screen is {pw}x{ph} and the console {w}x{h}")
-        ink, found = bytes(i > 100 for i in range(256)), {}
+        # A letter has the same shape in each colour: what is more than half as bright as its brightest point.
+        found = {}
         for r in range(rows):
-            lines = [pixels[3 * (r * ch + y) * w:3 * (r * ch + y + 1) * w][1::3].translate(ink) for y in range(ch)]
-            if not any(1 in line for line in lines):
+            lines = [pixels[3 * (r * ch + y) * w:3 * (r * ch + y + 1) * w][1::3] for y in range(ch)]
+            if max(map(max, lines)) <= FAINT:
                 continue
             for c in range(cols):
-                shape = b"".join(line[c * cw:(c + 1) * cw] for line in lines)
-                if 1 in shape:
-                    found[r, c] = shape
+                cell = b"".join(line[c * cw:(c + 1) * cw] for line in lines)
+                if (most := max(cell)) > FAINT:
+                    found[r, c] = cell.translate(INK[most])
         return found
 
     def screen(self):
@@ -248,7 +252,7 @@ class Hour:
 
     def learn(self):
         """The letters, from the console's own echo of them at a prompt."""
-        every = "abcdefghijklmnopqrstuvwxyz0123456789.,:;()'-!ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        every = "abcdefghijklmnopqrstuvwxyz0123456789.,:;()'->!ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         before = self.cells("before")
         self.type(every)
         time.sleep(1.5)
@@ -261,14 +265,15 @@ class Hour:
                 raise Failed(f"{other} and {letter} look the same: the screen is not read as it is drawn")
         for _ in every:
             self.press(BACKSPACE)
-        self.shown("Welcome to Thylacine.")  # and so the keys are the letters they are meant to be
+        self.shown("Welcome to Thylacine")  # and so the keys are the letters they are meant to be
 
-    def shown(self, words, seconds=ANSWER, last=False):
-        """Wait until the screen says this, in its last line if that is meant."""
+    def shown(self, words, seconds=ANSWER, last=False, ends=False):
+        """Wait until the screen says this: in its last line, or with nothing behind it, if that is meant."""
         def there():
             lines = self.screen()
             # What the cursor stands on is no letter.
-            return lines if any(words in " ".join(l.split()) for l in (lines[-1:] if last else lines)) else None
+            says = [" ".join(l.split()) for l in (lines[-1:] if last else lines)]
+            return lines if any(l.rstrip("? ").endswith(words) if ends else words in l for l in says) else None
         return self.wait(f"the screen says '{words}'", there, seconds)
 
     # ---------- the first start ----------
@@ -276,12 +281,14 @@ class Hour:
         self.heard("founding: asks for an owner")
         time.sleep(1.5)
         self.learn()
-        for prompt, answer in [("name:", NAME), ("passphrase (not shown):", PASS), ("the same once more:", PASS),
-                               ("or Enter for none:", "")]:
-            self.shown(prompt, last=True)
+        # Each stands on a page, and the answer goes into the last row of it.
+        for page, answer in [("What name do you want to log in with", NAME), ("At least 8 characters.", PASS),
+                             ("The same once more", PASS), ("Press Enter to go without one.", "")]:
+            self.shown(page)
+            self.shown(">", last=True)
             self.type(answer + "\n")
         table = "\n".join(self.shown("Press Enter when you have written them down."))
-        words = {int(n): w for n, w in re.findall(r"(\d+)\. ([a-z]+)", table)}
+        words = {int(n): w for n, w in re.findall(r"(\d+)  ([a-z]+)", table)}
         if sorted(words) != list(range(1, 25)):
             raise Failed(f"the phrase was read as {len(words)} words of 24")
         self.type("\n")
@@ -294,14 +301,14 @@ class Hour:
             self.type(words[int(asked)] + "\n")
         for f in ("screen.ppm", "before.ppm", "letters.ppm"):
             (self.out / f).unlink(missing_ok=True)  # one has the phrase on it
-        # As the table has it, a number and its word, or the words alone in their order.
-        log = self.console()
-        numbered = {(int(n), w) for n, w in re.findall(r"(\d+)\. +([a-z]+)", log)}
+        # As a table has it, a number and its word, or the words alone in their order.
+        log = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", self.console())
+        numbered = {(int(n), w) for n, w in re.findall(r"(\d+)(?:\. +|  )([a-z]+)", log)}
         if numbered & set(words.items()) or any(f"{words[n]} {words[n + 1]}" in " ".join(log.split()) for n in range(1, 24)):
             raise Failed("the phrase is in the log")
 
     def login(self):
-        self.shown("Thylacine login:", BOOT, last=True) if self.letters else self.heard("login: asks for a name")
+        self.shown("Thylacine login:", BOOT, ends=True) if self.letters else self.heard("login: asks for a name")
         time.sleep(0.5)
         self.type(NAME + "\n")
         time.sleep(1.5)

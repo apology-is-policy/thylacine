@@ -976,7 +976,18 @@ real_leg() {
     return $rc
 }
 
+# layout_leg: the person goes to another keyboard layout while the app runs, and `keymap` is that one (keymap.py).
+layout_leg() {
+    [ "${GITHUB_ACTIONS:-}" = true ] || { echo "layout: SKIP: the Mac's keyboard layout is changed: only on GitHub's Macs"; return 77; }
+    local d=$repo/build/macrunner-app-test/layout rc=0
+    rm -rf "${d:?}"; mkdir -p "$d" && cd "$d" && start_qemu layout || return 1
+    python3 -I "$here/keymap.py" "$app" --change q.sock > said 2>&1 || { rc=1; echo "layout: FAIL"; }
+    cat said; quit_qemu
+    return $rc
+}
+
 if [ "${1:-}" = real ]; then real_leg; exit; fi
+if [ "${1:-}" = layout ]; then layout_leg; exit; fi
 if [ "${1:-}" = caps ]; then caps_leg; rc=$?; caps_older_leg || rc=1; caps_saved_leg || rc=1; exit $rc; fi
 rc=0
 pixels="mapped";          leg map || rc=1

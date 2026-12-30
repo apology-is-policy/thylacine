@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-12-28
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -361,7 +361,10 @@ that make the shared-client exposure sound:
    RPC-shaped populate window (above).
 
 `larder_destroy` runs from `p9_client_destroy` — no op in flight (the
-last attached ref dropped), the lock is defensive. Memory ordering: none
+last attached ref dropped), the lock is defensive. It takes the buffers off under it, at most 128 in a hold, and
+frees them behind it: each is wiped as it is freed ([[sub-kernel-mm-phys]]), up to 128 MiB, and the CPU is offered
+between two holds (`long_loops.a_cache_is_wiped`). The buffers wait in a list strung through their own first bytes.
+The tables go last, taken off in one hold and freed behind it. Memory ordering: none
 beyond the lock — the `p9_client.cacheable` gate that admits callers is
 the policy side's RELAXED flag (sound because the lock orders the cache
 content; the flag only gates whether a caller tries).
@@ -398,8 +401,12 @@ The tables are taken as before and are not spare, for the reclaim leaves them.
 A cached page is nobody's own, as an image's is not ([[sub-kernel-accounts]]): on the account of
 whoever read first it would stand after that program's end, and a program with a limit would be
 refused memory for what it has read (corona's merge, 2026-12-26; witness
-`account.own_a_session_and_what_it_caches`). A table rounds up to a power of two of pages, and its zeroed array is asked for
-after its hashes, so that a pool with little left refuses it cheaply on every fill.
+`account.own_a_session_and_what_it_caches`). A table rounds up to a power of two of pages. It is an array and one or two
+hashes, and `table_fits` asks before the first is taken whether the pool has room for all of them and the machine the
+blocks: the page table's array is one of 2 MiB. Until 2026-12-30 the hashes were taken first and given back when the
+array was refused, on every fill: 128 pages for the page table, which a program that asked just then was refused for
+(`larder.a_table_that_does_not_fit_is_not_begun`). A session that has no page table caches no page, and `pooled_join`
+says so. A read then asks once, and a write once more for each of its pages, which is a look at two counts.
 
 **The pool takes the pages back.** They are copies, so an allocation is not refused while
 a user's session still holds one. `larder_reclaim`, the pool's step after the idle images
@@ -411,15 +418,23 @@ more round, and a slot that loses its buffer leaves both indexes and is free.
 
 One call holds `g_pooled_lock` and one `l->lock`, often with interrupts masked (a page
 fault), so what it does is bounded. It compares the sessions on the list, which join it with
-their first page and so have each paid for a page table, some 2.6 MiB. It takes 32 pages at
+their page table, before their first page, and so have each paid some 2.6 MiB. It takes 32 pages at
 least, so that a run of single-page demands does not compare them each time (from the
 fullest, and where that one has fewer, from the others that hold any, as they come), and 128 at most; the pool asks again while it is short, and the locks are let go
-between. In a session it passes over 1,024 pages that were read, then takes read ones too. The first
+between. What it takes is wiped and freed behind both locks (`larder.one_step_is_bounded` counts it). In a session it passes over 1,024 pages that were read, then takes read ones too. The first
 version walked the table by index: a session read while the pool was full had used every slot
 and held no page, and one page taken back cost up to 65,536 looks (audit round 10, F1).
-`page_bufs` counts the buffers, written under `l->lock` and compared without it.
-`larder_destroy` gives the pages back in the reclaim's own steps, offering the CPU between two, and leaves the list then: as long as a page counts as spare a reclaim finds it (S29-759). Nobody holds an `l->lock` when it asks: a fill takes
-spare pages alone. The tables stay with the session, some 3 MiB when all three are in use.
+`page_bufs` counts the buffers, written under `l->lock` and compared without it. A session that shows none is asked
+under its lock when nothing else was found: the pool counts a page before the session does, in one hold of that lock.
+Until 2026-12-30 it was passed over, and a session joined the list behind its first fill, up to 65 pages: so a program
+could be refused beside pages that counted as spare (`larder.a_page_on_its_way_in_is_had`,
+`larder.a_session_is_known_before_its_first_page`; both need two CPUs).
+`larder_destroy` gives the pages back in the reclaim's own steps (`larder_give_step`), offering the CPU between two, and
+leaves the list then: a page that counts as spare is one that a reclaim finds (S29-759), or on its way in a step, which
+a reclaim that finds nothing waits for (2026-12-30; for a day it was wiped with nobody waiting). While anybody looks
+for room a fill gets no page and takes the CLOCK's victim, or caches nothing: it would have what the look is for
+([[sub-kernel-mm-phys]]; `larder.a_fill_leaves_a_search_alone`). Nobody holds an `l->lock` when it asks with a reclaim: a
+fill takes free pages alone. The tables stay with the session, some 3 MiB when all three are in use.
 
 Witnesses: `larder.a_users_is_user_memory`, `larder.gives_way`, `larder.most_gives_first`,
 `larder.refused_fills_cost_nothing` and `one_step_is_bounded` (which count the looks),
@@ -432,9 +447,8 @@ the buckets as made, then with so few that keys share chains, then that chains a
 chain hidden, so neither the find nor the unlink can have walked it), `an_eviction_is_bounded`,
 `sys_attach_9p.whose_cache`, `9p_srvconn_transport.whose_cache` (all four pairs of ends, and
 both marks).
-No test shows the order of a table's blocks, nor that a reclaim leaves the lock of a session
-without pages alone, nor that a fill of a system session asks with
-`KP_NOWAIT`.
+No test shows the order of a table's blocks, nor that a reclaim that has found something leaves the lock of a session
+without pages alone, nor that a fill of a system session asks with `KP_NOWAIT`.
 
 ## Error paths
 

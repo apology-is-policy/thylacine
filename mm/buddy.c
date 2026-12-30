@@ -179,6 +179,21 @@ void buddy_free_region(struct buddy_zone *zone, paddr_t start_pa, paddr_t end_pa
 // Allocate. Caller holds no lock; we acquire/release zone->lock here.
 // ---------------------------------------------------------------------------
 
+// A block halves into smaller ones, so they are all there if, for each order, the blocks of it and
+// above come to no less than those that are wanted.
+bool buddy_has(struct buddy_zone *zone, const u32 pages[MAX_ORDER + 1]) {
+    u64  there = 0, wanted = 0;
+    bool has = true;
+    irq_state_t s = spin_lock_irqsave(&zone->lock);
+    for (unsigned order = MAX_ORDER + 1u; has && order-- > 0u;) {
+        there  += zone->free_pages_per_order[order] << order;
+        wanted += pages[order];
+        has     = there >= wanted;
+    }
+    spin_unlock_irqrestore(&zone->lock, s);
+    return has;
+}
+
 static struct page *alloc_locked(struct buddy_zone *zone, unsigned order) {
     if (order > MAX_ORDER) return NULL;
 

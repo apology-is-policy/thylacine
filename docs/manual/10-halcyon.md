@@ -412,6 +412,34 @@ reference, Home and End jump to its ends, and Escape, Enter or Space closes
 it. The keys it shows are read from the compositor's bindings each time it
 opens, so a changed binding appears there.
 
+### Choose the keyboard layout
+
+The top rail shows the short name of the keyboard layout in use beside the clock, for
+example `US` or `CZ`. Clicking the name opens a menu of the installed layouts, in
+which a check marks the one in use. The arrow keys and Enter, or a click, choose
+another. It applies at once to every program and to the trusted screen, and it is
+saved in `~/lib/halcyon/keymap` for your later sessions. The login prompt always
+uses the machine's own layout.
+
+In the Mac app the menu begins with As on the Mac, which is the setting until you
+choose another. It follows the layout of the Mac, also when that changes while the
+system runs.
+
+The right Option key, on other keyboards the right Alt key, types the third
+character of a key where the layout has one, such as `@` on the Q key of a German
+keyboard. The left key is Alt. Both Option keys type letters in the menu gives the
+left key the same use, and in such a layout neither key is Alt then. Choosing the
+line again undoes it.
+
+An accent key types nothing by itself. The accent appears on the letter typed
+after it, and pressing the key twice, or the space bar after it, types the accent
+alone. Shortcuts follow the printed letters: Super+Q is the key labelled Q.
+
+The `legacy` profile has no top rail. There the first line of
+`~/lib/halcyon/keymap`, for example `cz` or `cz both`, sets the layout from the
+next session on. The names are those of the files in `/lib/keymap` of the boot
+image. A layout file that you add on the disk is not used.
+
 ### Change the theme and the size of the display
 
 Super+T opens the theme picker, which the theme control on the top rail also
@@ -510,6 +538,7 @@ To arrange tiles at every login, put the commands in `~/lib/halcyon.rc`.
 |---|---|
 | `~/lib/halcyon.rc` | A Utopia script run at session start in place of the tour |
 | `~/lib/halcyon/theme` | The theme chosen in the picker |
+| `~/lib/halcyon/keymap` | The keyboard layout chosen on the top rail |
 | `~/lib/halcyon/profile` | `legacy` or `instrument`, overriding the image's profile |
 | `~/lib/halcyon/layouts/` | Layouts saved with `halcyon layout save` |
 | `/lib/halcyon/layouts/` | The layouts supplied with the image, including the tour's |

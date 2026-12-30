@@ -282,6 +282,11 @@ bool kmem_cache_test_refused(void) {
 }
 #endif
 
+// actual_size is a multiple of SLUB_MIN_ALIGN, so whole words.
+static void object_wipe(const struct kmem_cache *c, void *obj) {
+    for (size_t i = 0; i < c->actual_size / sizeof(u64); i++) ((u64 *)obj)[i] = 0;
+}
+
 void *kmem_cache_alloc(struct kmem_cache *c, unsigned flags) {
     irq_state_t s = spin_lock_irqsave(&c->lock);
     // Beside the real allocation, so a refusal takes the same way out as a shortfall.
@@ -290,10 +295,7 @@ void *kmem_cache_alloc(struct kmem_cache *c, unsigned flags) {
 
     if (!obj) return NULL;
 
-    if (flags & KP_ZERO) {
-        u8 *q = (u8 *)obj;
-        for (size_t i = 0; i < c->actual_size; i++) q[i] = 0;
-    }
+    if (flags & KP_ZERO) object_wipe(c, obj);
     return obj;
 }
 
@@ -334,6 +336,8 @@ void kmem_cache_free(struct kmem_cache *c, void *obj) {
     if (!(slab->flags & PG_SLAB) || slab->holder.slab_cache != c) {
         extinction("kmem_cache_free: object not from this cache");
     }
+    // What was in it goes with it, as with a page (free_pages): a dead thread's registers, a name.
+    object_wipe(c, obj);
     irq_state_t s = spin_lock_irqsave(&c->lock);
     cache_free_locked(c, obj, slab);
     spin_unlock_irqrestore(&c->lock, s);
