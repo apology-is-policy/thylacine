@@ -1301,8 +1301,11 @@ Three frames in a row are waited for at most (`IN_A_ROW`), then all that has com
 at once: a held key beside a turning wheel is a change of kind for each event, and behind
 paints that are put off (150 ms) the queue of the surface would fill, which ends it. When
 Normal mode ends by anything but a key (`end_normal`: a menu's command, Super+K), the key
-that waits is dropped, or the program would get it. What stands behind the key that ends it
-is for the program and stays.
+that waits is dropped, or the program would get it, and so are the keys that stand unread in
+the surface's queue behind it, or behind a search that ran (`Turns::gone`, `stale` until all
+is read; S29-810). What stands behind the key that ends it is for the program and stays, and
+begins with frames of its own to wait for (`handed_on`, S29-812). Known: keys kept for a
+picture that is due go with the reader too, also those typed behind an `i` among them.
 
 **What is typed before a tile's next picture (2026-12-30).** A tile that was given a new
 size has new pixels and is not `ready()` until it has painted them, and a new tile is not
@@ -1319,7 +1322,9 @@ the key. At `Nothing` what is kept is forgotten, and keys are dropped as before
 the wheel are aimed at a picture, and are still dropped until there is one; so nothing waits
 for a frame at `Due` (`Turns::waits`), or a step would be read before a key that was there
 first. `SessionTile::too_early` asks for `Shown` for the same reason: the key that begins an
-inspection goes with the other keys, and a press may not overtake them. Keys let go of are not kept. A key that finds no room is said, once a tile. The latency
+inspection goes with the other keys, and a press may not overtake them. A press that waits when new
+pixels come is dropped like one at `Due` (`Turns::forget` in `take_offer`, S29-813: the relief takes
+offers outside the drain, so a press can stand there). Keys let go of are not kept. A key that finds no room is said, once a tile. The latency
 line's `dropped` counts neither that one nor a key typed at a tile without pixels, so a 0
 there does not say that nothing was lost.
 
@@ -1713,7 +1718,8 @@ tile ([[sub-tapestryd]], "A press holds the pointer"). A drag at the edge takes 
 step only when the last one is on the screen. While a program holds a synchronized
 frame, a left press or a key that begins an inspection is kept back with all that
 follows it, at a tile that shows a picture (`SessionTile::too_early`, in the one slot of `Turns`), or the
-view would freeze a grid half drawn. So is one on a cleared page that rows have left and whose repaint is on its way
+view would freeze a grid half drawn. `unsettled` asks `Tile::holds` and not `waits`: a frame opened under
+an inspection has held no paint, so its bound begins with the question (S29-811). So is one on a cleared page that rows have left and whose repaint is on its way
 (`Tile.page`): the screen shows those rows where the grid has others by then. Both waits end
 after 150 ms. A press right behind the key that ended an inspection waits a frame too: until that
 the tile's hit map is of the last live frame, and the console's is empty. The `inspect` action comes by the rail and not by the tile's own events; it is

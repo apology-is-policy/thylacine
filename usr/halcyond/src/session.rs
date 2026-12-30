@@ -674,14 +674,23 @@ impl SessionTile {
     /// release comes from the compositor that saw the press.
     fn drop_surface(&mut self) {
         self.surf = None;
+        self.goes = false;
         self.turns = Turns::new();
         self.asked = false;
         self.tile.let_go();
     }
 
-    /// Back to the live prompt, and not by a key: what still waits was meant for the reader, not for the program.
+    /// Whether nothing of the tile's is read for now: a search looks for its end, and the keys typed
+    /// behind it begin there, or the `inspect` action waits, and those behind it are the reader's.
+    fn stands(&self) -> bool {
+        self.asked || self.tile.insp().is_some_and(|i| i.keeps_keys_waiting())
+    }
+
+    /// Back to the live prompt, and not by a key: what still waits was meant for the reader, not for the
+    /// program, and so are the keys behind it that nobody has read.
     fn end_normal(&mut self) {
-        self.turns = Turns::new();
+        let stood = self.stands();
+        self.turns.gone(stood);
         self.leave_normal();
     }
 
@@ -691,6 +700,7 @@ impl SessionTile {
         self.tile.leave_inspection();
         self.scroll_up = 0;
         self.dirty = true;
+        self.turns.handed_on();
         self.turns.owes(Turn::Key);
         #[cfg(feature = "test-mode")]
         say!("halcyond: session tile leaf={} insert mode", self.leaf);
@@ -855,9 +865,12 @@ impl SessionTile {
                 || self.exit.is_none() && self.drawable() && self.tile.page.holds(libthyla_rs::time::monotonic_ns()))
     }
 
-    /// Whether the tile holds part of a frame that the screen does not show.
-    fn unsettled(&self) -> bool {
-        self.exit.is_none() && self.drawable() && self.tile.waits()
+    /// Whether the tile holds part of a frame that the screen does not show. A frame that was opened
+    /// under an inspection held no paint yet: its bound begins here, and the paint comes at its end.
+    fn unsettled(&mut self) -> bool {
+        let part = self.exit.is_none() && self.drawable() && self.tile.holds(libthyla_rs::time::monotonic_ns());
+        self.dirty |= part;
+        part
     }
 
     /// The `inspect` action, now or as soon as there is a whole frame.
@@ -984,6 +997,8 @@ impl SessionTile {
             self.sized = true;
             self.fit_to_surface(geom, wire_out);
         }
+        // A press that waits was aimed at the old picture.
+        self.turns.forget(|e| e.kind == TEV_PTR_BTN);
         self.dirty = true;
         // A synchronized frame's hold is cut short (HALCYON 14.3): the slots
         // are new or suspect, and the program redraws anyway.
@@ -2638,15 +2653,16 @@ pub fn run(home: Option<String>) -> i64 {
                     t.asked();
                 }
                 loop {
-                    // The keys typed behind a search begin where it ends, and
-                    // those behind the `inspect` action are the reader's.
-                    if t.asked || t.tile.insp().is_some_and(|i| i.keeps_keys_waiting()) {
+                    if t.stands() {
                         break;
                     }
                     let sight = t.sight();
                     let Some(surf) = t.surf.as_mut() else { break };
                     let next = t.turns.next(sight).map_or_else(|| surf.poll_event(), |e| Ok(Some(e)));
                     if let Ok(Some(e)) = next {
+                        if e.kind == TEV_KEY && t.turns.stale() {
+                            continue;
+                        }
                         if t.early(&e) {
                             t.dirty = true;
                             if !t.turns.early(e) && !t.drop_said {
@@ -3579,8 +3595,13 @@ pub fn run(home: Option<String>) -> i64 {
             .filter_map(|t| t.tile.hold.due_ms(hold_now))
             .min();
         let timeout = libhalcyon::motion::fold_timeout(timeout, hold_due);
-        // A press that waits for a page's repaint is due then too.
-        let page_due = tiles.values().filter(|t| t.turns.keeps()).filter_map(|t| t.tile.page.due_ms(hold_now)).min();
+        // A press that waits for a page's repaint is due then too, unless it waits
+        // for the program's own frame first.
+        let page_due = tiles
+            .values()
+            .filter(|t| t.turns.keeps() && !t.tile.waits())
+            .filter_map(|t| t.tile.page.due_ms(hold_now))
+            .min();
         let timeout = libhalcyon::motion::fold_timeout(timeout, page_due);
         // A terminal hung up is reaped soon after it exits; one to bind afresh
         // and a tile waiting for a pane have their times.
