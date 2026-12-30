@@ -42,7 +42,7 @@
 #             session's seat; Esc dismisses it.
 #   logout  : Super+Q twice more empties the session -> `session logout` ->
 #             the login prompt returns (the compositor's rail and bar retire
-#             with the seat).
+#             with the seat, and the console has the whole display again).
 #
 # aurora is the pre-login console renderer and does NOT silence serial, so
 # login is drivable over serial exactly as ls-gfx-session; the session's
@@ -1245,6 +1245,15 @@ expect {
     -re {tapestryd: rail (\d+) retired} {}
     timeout { lc_fail "the compositor did not retire the session's rail with the seat" }
     eof     { lc_fail "EOF waiting for the rail's retire" }
+}
+# With the rails goes the profile that carves their rows, so the console covers the display and is scanned out itself.
+# Two processes speak from here on, the compositor and login, in no order: this waits without taking login's lines away.
+set timeout 30
+expect {
+    -notransfer -re {tapestryd: scanout pending-direct \d+ } { lc_step "the display is the console's alone again" }
+    -re {EXTINCTION:} { lc_extinction_fail "extinction after logout" }
+    timeout { lc_fail "the console does not have the whole display after the logout" }
+    eof     { lc_fail "EOF waiting for the console's own scanout" }
 }
 # The logout completes: login's own steps say so (the home proxy's reap is
 # the step that STALLED while a killed tile's shell survived as an orphan

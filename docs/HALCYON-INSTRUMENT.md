@@ -2844,6 +2844,14 @@ authentication, no new authority for a session theme file; logout returns
 the console to its own theme. "Carbon default" is the Halcyon USER SESSION
 (§4.1's scope), not the boot or authentication environment.
 
+**As built (2026-12-30).** The compositor keeps the bundle of a display that no
+session has, the system's or the one the console's renderer pushed last, and
+goes back to it when a session has the seat no longer: at `session off`, at a
+takeover and when its connection goes. It once kept the session's. §5.1 leaves
+the rows of both rails out always, so the console never filled the display
+again, and since no rectangle had moved, nothing painted over the two bars of
+the session that was gone: they stood around the login's page.
+
 ### 14.9 Header commands: the tile verb menu (no hamburger, no command pills)
 
 The reference header anatomy stands (§6.4; the tag-bar PILLS of ruling 5

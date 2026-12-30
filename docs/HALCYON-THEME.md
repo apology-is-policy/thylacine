@@ -233,7 +233,7 @@ tapestryd by being read — it is pushed. The session's `declare` already
 carries per-display authority (`H-4b`), and `scale <pct>` is the precedent
 for a ctl verb that re-decides a display-wide visual: a declared session
 pushes its resolved theme the same way. A display with no declared session
-keeps the system file.
+keeps the system file, and has it again when a session departs.
 
 ### 3.5 The existing export stays downstream
 

@@ -1804,6 +1804,10 @@ pub struct Comp {
     /// painter (`recompute_instrument`, `paint_instrument`) read `inst` and
     /// the Instrument marks. Which pair runs is `bundle.profile`.
     pub bundle: libhalcyon::instrument::Bundle,
+    /// The bundle of a display that no session has: the system's, or what
+    /// the console's renderer pushed last. `bundle` is this one again when
+    /// a session has the seat no longer.
+    own_bundle: libhalcyon::instrument::Bundle,
     surfaces: [Option<Surface>; MAX_SURFACES],
     gen_seq: u32,
     conn_seq: u64,
@@ -2904,6 +2908,7 @@ impl Comp {
             metrics: bundle.at(scale).metrics,
             theme,
             bundle,
+            own_bundle: bundle,
             surfaces: [NO_SURFACE; MAX_SURFACES],
             gen_seq: 0,
             conn_seq: 0,
@@ -5097,10 +5102,20 @@ impl Comp {
     /// and no geometry moved to trigger a redraw on its own (the scale
     /// round's F3 lesson: a fan keyed on geometry misses every change that
     /// moves no geometry).
-    fn apply_theme(&mut self, b: libhalcyon::instrument::Bundle, who: &str) {
+    fn apply_theme(&mut self, b: libhalcyon::instrument::Bundle, from_the_renderer: bool) {
+        if from_the_renderer {
+            self.own_bundle = b;
+        }
         if b == self.bundle {
             return; // idempotent: a re-push of the same bundle fans nothing
         }
+        self.wear(b, Some(if from_the_renderer { "renderer" } else { "session" }));
+        self.reconcile();
+    }
+
+    /// The display's bundle from here on, up to the reconcile that carves
+    /// and paints by it, which is the caller's. `who` pushed it.
+    fn wear(&mut self, b: libhalcyon::instrument::Bundle, who: Option<&str>) {
         // Section 10: a standing card's reach was measured at the profile this
         // replaces (a Legacy flip drops its effects entirely), so a dismiss
         // after the change would put back the wrong band. Dismissed first, as
@@ -5111,7 +5126,9 @@ impl Comp {
         self.bundle = b;
         self.theme = b.theme;
         self.metrics = self.bundle.at(self.scale).metrics;
-        say!("tapestryd: theme applied ({} push)", who);
+        if let Some(who) = who {
+            say!("tapestryd: theme applied ({} push)", who);
+        }
         self.rescale_fan_due = true;
         if let Some(st) = self.status {
             let stale = self
@@ -5122,7 +5139,14 @@ impl Comp {
             }
         }
         self.retire_stale_rail();
-        self.reconcile();
+    }
+
+    /// The session has the seat no longer, and its look goes with it, up to
+    /// the reconcile as in `wear`. Silent, for `session_departed`'s reason.
+    fn look_back(&mut self) {
+        if self.bundle != self.own_bundle {
+            self.wear(self.own_bundle, None);
+        }
     }
 
     /// Adopt the seat's motion preference. Said on a CHANGE only, like every
@@ -10241,6 +10265,10 @@ impl Comp {
     /// and the workspace holding the console renderer's leaf becomes the
     /// active one -- the reap drops the others, now empty -- so the login
     /// prompt shows and takes the keys wherever the session last stood.
+    /// The session's look goes with it (HALCYON-INSTRUMENT 14.8): under
+    /// Instrument the rails' rows stay carved with no rail on them, so the
+    /// console would never fill the display again, and with the carve as it
+    /// was, nothing would paint over the bars that are gone.
     fn session_departed(&mut self) {
         for id in self.layout.fresh_ids() {
             if let Some(slot) = self.layout.slot_of_id(id) {
@@ -10256,6 +10284,7 @@ impl Comp {
         if let Some(number) = console.and_then(|(slot, _)| self.layout.workspace_number_of(slot)) {
             let _ = self.layout.switch_workspace(number, 0);
         }
+        self.look_back();
         self.reconcile();
     }
 
@@ -20672,6 +20701,7 @@ impl Conn {
                         );
                         comp.session_conns.clear();
                         comp.keymap_back(other);
+                        comp.look_back();
                         // So do the seat's empty panes: stamped with the idle
                         // holder's principal, the newcomer could neither bind
                         // its placard to one nor claim it for a shell, and the
@@ -20891,12 +20921,7 @@ impl Conn {
             let Some(b) = libhalcyon::theme::from_wire(rest) else {
                 return Err(p9::E_INVAL);
             };
-            let who = if self.peer_is_renderer() {
-                "renderer"
-            } else {
-                "session"
-            };
-            comp.apply_theme(b, who);
+            comp.apply_theme(b, self.peer_is_renderer());
             return Ok(());
         }
         if let Some(rest) = s.strip_prefix("motion ") {

@@ -1947,6 +1947,24 @@ construction: one IRQ wait per GPU command.
   foreign same-display peer can no longer re-mint under the restore tool's
   tokens (it does not own the leaf). See "The Session actor" note below.
 
+## The look goes with the session (2026-12-30)
+
+`Comp.bundle` is what the display is carved and painted by, and `own_bundle` what it
+has with no session at it: `system_theme()`'s at the start, then whatever the console's
+renderer pushes. `apply_theme` takes a push from either and keeps the renderer's as the
+display's own. `look_back` puts `own_bundle` in force again where the seat changes hands,
+as `keymap_back` does with the keys: in `session_departed` (`session off`, `retire_conn`)
+and at a takeover. Both ways go through `wear`, which owes the redraw fan and retires a
+bar or a rail that no longer fits; the reconcile after it is the caller's. The scale stays:
+it is the seat's (docs/HALCYON-SCALE.md 4).
+
+It has to be the bundle and no mere repaint. Under Instrument `pane::workspace` leaves
+the rows of both rails out with nothing on them, so with a departed session's profile the
+console's leaf never covers the display, `fills` is false for good, and the console is
+composed between two empty strips. `calc_geom_sig` does not move either when the rails
+retire, so that pass is not structural and their pixels stay. ls-people looks at the picture
+after a logout, and ls-halcyon-session-instrument asks for the console's own scanout.
+
 ## Caveats
 
 - **The system tier is read from a root that never has it (2026-09-21, OPEN).**
@@ -1960,7 +1978,7 @@ construction: one IRQ wait per GPU command.
   only because every halcyond resolves the bundle itself and PUSHES it before
   it mints chrome (`theme applied (renderer push)` / `(session push)`), and the
   default pre-login console (aurora) draws no compositor chrome -- so the
-  legacy built-in is in force only in the pre-push window. Cures, undecided:
+  legacy built-in is in force only while no session has the display. Cures, undecided:
   bake both files into the ramfs too; re-read on the first renderer connect;
   or delete the tier and name the push as the only channel (then HALCYON-THEME
   3.4 changes with it). A gate must never read this boot line as "the profile
