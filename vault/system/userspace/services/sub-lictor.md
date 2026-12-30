@@ -29,7 +29,10 @@ code:
   - usr/lictor/src/framing.rs
   - usr/lictor/src/gpu_api.rs
   - usr/lictor/src/batch.rs
+  - usr/lictor/src/choice.rs
+  - usr/lictor/src/follow.rs
   - usr/lictor/src/keymap.rs
+  - usr/lictor/src/layout.rs
   - usr/lictor/src/lib.rs
   - usr/lictor/src/texture.rs
   - usr/lictor/src/limits.rs
@@ -51,6 +54,8 @@ code:
   - usr/lictor/examples/render-preview.rs
   - tools/bake-lictor.py
   - tools/interactive/ls-graphical-sak.exp
+  - tools/interactive/ls-halcyon-keymap.exp
+  - tools/interactive/keys_in.py
   - tools/interactive/ls-graphical-keys-overrun.exp
   - tools/interactive/ls-graphical-keys-behind.exp
   - tools/interactive/ls-graphical-keys-deaf.exp
@@ -79,7 +84,7 @@ hazards: [haz-driver-panic-dos]
 abis: [abi-trusted-seat, abi-native-nonblock]
 design: ["docs/BOARD-CARD-LOSS.md", "docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md", "docs/COMPOSITOR-SUPERVISION.md"]
 created: 2026-09-18
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## A gone compositor is retired, then the next admitted (2026-12-15; COMPOSITOR-SUPERVISION.md section 4)
 
@@ -1328,16 +1333,44 @@ Super+Shift+Q held closes one tile ([[sub-tapestryd]]; `ls-halcyon-login-close`)
 program has the repeats as such, and a letter that is held types with each (`ls-gfx`).
 After an overrun `held` says up for a key that is down, and its next repeat is a press.
 
-A key becomes a letter in one place, `keymap::resolve`, for the compositor and for the
-trusted screen: the US layout, with `<` and `>` on the key that an ISO keyboard has beside
+A key becomes a letter in one place, `Mods::press`, for the compositor and for the
+trusted screen, by the layout in force (`layout.rs`): what the key types alone, with
+Shift, with the right Option key and with both. A key that the layout has no line for is
+a US one (`keymap::resolve`), with `<` and `>` on the key that an ISO keyboard has beside
 its left Shift. The number pad types numbers, with Shift too: nothing here knows a Num
-Lock.
+Lock. An accent is kept until the next sign of the same place (`Mods::dead`, `Mods::at`: a
+surface for the compositor, a question here), and `release`, a new layout and a chord that no
+program sees (`drop_accent`) drop it. `layout::parse` takes no control character, no line for Enter, Escape, Tab,
+Backspace or the pad's digits, at most 64 KiB and 1,024 pairs, so no layout can make a key
+answer the trusted screen that does not say so on a US keyboard.
+
+Which layout that is, each owner finds itself (`choice.rs`, `follow.rs`; TAPESTRY.md 18.4):
+the machine's (the last `thylacine.keymap=` of the kernel's command line), the Mac's or a file
+of the boot image. `/srv/mac` is asked only where one of those words is `mac` (`Kept::of_mac`).
+Elsewhere no driver holds the name, and tapestryd, netd and every other service that may post
+could: its text would type at the trusted screen under a name of its choice. On a Mac the name
+is the driver's; between a crash of that and its restart the registry would give it to another
+service of the system, as it would any name there. The compositor
+sends a choice as a word (`Request::Keymap`; with ` both` when the left Option key is to
+type letters too), never a text, so a session's program cannot
+have the trusted screen type other letters than the printed ones. The card shows the layout's short
+name at the right of the label `Imperium key` while a key is typed (`render`, `keymap`). The
+request is ordinary work and waits while an episode is on, but the Mac's own change comes
+through: whoever answers the question may just have made it, and types by what they see there.
+So it stands in `Seat::next_layout` until a frame that names it has been painted, and only then
+do the keys go by it (`layout_is_shown`); with a stalled device both wait. The thread
+that waits for the Mac holds no lock while it does, and a Mac that never answers keeps no
+key waiting: the layout before it stands. The line is up some seconds after its two readers, so
+it is looked for four times a second for two minutes, then every four seconds
+(`choice::look_again`), and a text is taken at most ten times a second.
 
 Caps Lock is kept in one place, the seat's `Mods::caps`, which a press of the key turns, at
-a trusted screen too. `Mods::rune` makes a small letter a capital by it, so that Shift gives
+a trusted screen too. `Mods::press` makes a small letter a capital by it, so that Shift gives
 a capital as well (Plan 9's rule, and the Mac's), and leaves a letter with Alt or Super
-alone: the lock is no bit of the mask and no part of a shortcut. `Mods::release`, which the
-seat's return and a loss of events call, lets go of the keys and not of the lock. The
+alone: the lock is no bit of the mask and no part of a shortcut. The capital is the one that
+the letter's key has with Shift, where that is one of it (a Turkish i has its own), and
+otherwise Unicode's of one character. `Mods::release`, which the
+seat's return and a loss of events call, lets go of the keys and not of the lock or the layout. The
 compositor folds the held keys itself and cannot fold this one, for the press may have been
 made at a trusted screen or its event lost. So `batch.rs` puts the lock's state, as the
 event EV_LED/LED_CAPSL, before the first key of each batch and again where it changes, and

@@ -23,7 +23,7 @@ design:
   - "docs/ARCHITECTURE.md section 13"
   - "docs/VIRTIO-PCI-DESIGN.md"
 created: 2026-08-02
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## A refused create says why (2026-12-14, operator votes M84, M89, M90)
 
@@ -111,7 +111,8 @@ code to inspect, and the property holds because of what allocation already means
 Buffers are zeroed on allocation, for two reasons that are stated separately: so a
 driver bug cannot leak a previous user's bytes through descriptor padding, and so
 a client's first view of a shared surface cannot be another surface's stale
-pixels.
+pixels. A block that goes back is wiped as well, as every page is
+(`free_pages_in_turns`, [[sub-kernel-mm-phys]]); one that is set aside for a device that may still write is not.
 
 Where a board keeps memory for its devices, a plain buffer comes from there
 (`dma_create_uncached`, [[sub-kernel-devmem]]) and the cursors of that region are the partition. It is one

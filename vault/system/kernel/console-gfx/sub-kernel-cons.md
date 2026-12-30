@@ -20,7 +20,7 @@ design:
   - "docs/TAPESTRY.md section 18.7 (the renderer drain/feed)"
   - "docs/LIFE-SUPPORT.md LS-8"
 created: 2026-08-02
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## Graphical attention and serial posture
 
@@ -214,7 +214,11 @@ A canonical read ends at its line: a reader taking one line leaves the next in
 the ring for whoever reads after it, and a read shorter than the line leaves the
 rest. A raw read takes what is there. A control byte in a canonical line echoes
 as `^X`, as N_TTY's ECHOCTL does, and erases as two columns; a tab echoes as
-itself, raw echo is unchanged, and the line holds the byte itself.
+itself, raw echo is unchanged, and the line holds the byte itself. An erase takes
+the last letter of UTF-8 with all its bytes and one column (`cons_last_letter`,
+N_TTY's IUTF8, with no switch: the console is UTF-8); what is no UTF-8 goes a byte
+at a time. A keyboard layout with letters outside ASCII types them at the login's
+prompts too, and half of one would be refused without a sign of why.
 
 **Ctrl-D ends the input, in line mode** (PTY-DESIGN 5, operator vote 2026-12-26). It
 delivers the line typed so far without itself, unechoed, and on an empty line a read
