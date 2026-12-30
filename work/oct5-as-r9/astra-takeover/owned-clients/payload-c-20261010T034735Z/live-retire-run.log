@@ -1,1 +1,0 @@
-Assertion failed: (!t_payload_progress(r)), function main, file test_payload_owner.c, line 26.
