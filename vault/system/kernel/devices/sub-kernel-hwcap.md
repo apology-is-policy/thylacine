@@ -23,7 +23,7 @@ design:
   - "docs/ARCHITECTURE.md section 13"
   - "docs/VIRTIO-PCI-DESIGN.md"
 created: 2026-08-02
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## A refused create says why (2026-12-14, operator votes M84, M89, M90)
 
@@ -257,6 +257,10 @@ gone.
 claim on the object, `KObj_DMA.retain` ([[sub-kernel-retention]]): each handle, the maker's own
 mapping, each mapping or binding through a wrapper Burrow. `kobj_dma_retainee` counts what the buddy
 allocator gave, rounding included, and every wrapper of one object is one object to the accounts.
+
+**The display, while the kernel draws on it** (2026-12-30, [[sub-kernel-fwscreen]]). `reserve_screen` holds the picture's memory and every register of every
+kind in `fwscreen_display`, on or off, or, when the firmware may still write behind a lost question, the page of its mailbox. Nothing without a picture and without such a question. The display of a BCM2711 is about 20 pieces
+beside the 11 that the kernel holds of that chip anyway, so the table has 64 places (32 before). `KOBJ_MMIO_MAX` is in the header: the suite's test that fills the table takes the number from there.
 
 ## Data structures
 

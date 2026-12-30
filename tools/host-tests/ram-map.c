@@ -166,6 +166,7 @@ static void ask(const struct ram_map *m) {
         any_ram |= ram[p], any_held |= held[p], any_nomap |= nomap[p], whole &= used[p];
     }
     if (ram_touches(m, start, size) != (any_ram || any_held)) differ("touches %llx + %llx", (unsigned long long)start, (unsigned long long)size);
+    if (ram_meets_ram(m, start, size) != any_ram) differ("meets_ram %llx + %llx", (unsigned long long)start, (unsigned long long)size);
     if (ram_meets_held(m, start, size) != any_held) differ("meets_held %llx + %llx", (unsigned long long)start, (unsigned long long)size);
     if (ram_meets_nomap(m, start, size) != any_nomap) differ("meets_nomap %llx + %llx", (unsigned long long)start, (unsigned long long)size);
     if (ram_covers(m, start, size) != whole) differ("covers %llx + %llx", (unsigned long long)start, (unsigned long long)size);

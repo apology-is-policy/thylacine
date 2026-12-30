@@ -15,6 +15,7 @@
 #             reach. The same program from the shell is the control: it has to reach all that they are refused
 #   blank     a page with nothing on it, judged by the same rules: the judge has to refuse it
 #   missing   a file that is not there: the program says so and ends with 1
+#   named     the shell finds the browser by its bare name, and what it finds is the browser
 #   after     none of the engine's processes is left
 #
 # The picture stays beside the transcript as build/ls-ci-webkit-page.png.
@@ -170,6 +171,10 @@ set compiled [loop compiled "" $sum]
 set plain [loop interpreted "env JSC_useJIT=0 " $sum]
 if {$plain < 2 * $compiled} { lc_fail "with its compilers off the page's loop took $plain ms, and $compiled ms with them: they do not run" }
 lc_pass "the page's scripts are compiled ($compiled ms, interpreted $plain ms)"
+
+# A name in a directory of the shell's search list. A wrong option ends the browser before it looks for a display.
+leg named "which boosty" 0 "the browser is on the search list" "" "/webkit/bin/boosty"
+leg bare "boosty --nosuch" 2 "a bare name starts the browser" "" "usage: boosty"
 
 # What the engine's processes can name and do, asked from inside: a refused attempt is the only witness.
 leg asks "/bin/mycelium-probe asks" 0 "an ordinary program reaches all that is there" "" "mycelium-probe: plain PASS"

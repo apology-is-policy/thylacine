@@ -354,3 +354,34 @@ void test_dtb_bootargs_number(void) {
         TEST_EXPECT_EQ(got, is ? rows[i].gives : 77u, rows[i].line);
     }
 }
+
+void test_dtb_bootargs_word(void) {
+    static const char name[] = "log-screen=";
+    static const struct { const char *line; enum dtb_word is; } rows[] = {
+        { "log-screen=firmware", DTB_WORD_IS }, { "a log-screen=firmware b", DTB_WORD_IS }, { "a\tlog-screen=firmware\n", DTB_WORD_IS },
+        { "x.log-screen=off log-screen=firmware", DTB_WORD_IS },
+        { "", DTB_WORD_NONE }, { "log-screen", DTB_WORD_NONE }, { "x.log-screen=firmware", DTB_WORD_NONE },
+        { "a=log-screen=firmware", DTB_WORD_NONE },
+        { "log-screen=", DTB_WORD_OTHER }, { "log-screen= firmware", DTB_WORD_OTHER }, { "log-screen=firmwar", DTB_WORD_OTHER },
+        { "log-screen=firmwares", DTB_WORD_OTHER }, { "log-screen=firmware,", DTB_WORD_OTHER }, { "log-screen=off", DTB_WORD_OTHER },
+        { "log-screen=Firmware", DTB_WORD_OTHER },
+        { "log-screen=firmware log-screen=firmware", DTB_WORD_OTHER }, { "log-screen=firmware log-screen=off", DTB_WORD_OTHER },
+        { "log-screen=off log-screen=firmware", DTB_WORD_OTHER }, { "log-screen=firmware log-screen=", DTB_WORD_OTHER },
+    };
+    for (u32 i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        u32 len = 0;
+        while (rows[i].line[len]) len++;
+        TEST_EXPECT_EQ(dtb_bootargs_scan_word((const u8 *)rows[i].line, len, name, "firmware"), rows[i].is, rows[i].line);
+    }
+
+    // The word's end against the end of what is read: one byte before it stands, at it the word may go on.
+    static u8 line[4200];
+    static const char word[] = "log-screen=firmware";
+    const u32 wlen = sizeof(word) - 1u;
+    for (u32 end = 4093u; end <= 4097u; end++) {
+        for (u32 i = 0; i < sizeof(line); i++) line[i] = ' ';
+        for (u32 i = 0; i < wlen; i++) line[end - wlen + i] = (u8)word[i];
+        TEST_EXPECT_EQ(dtb_bootargs_scan_word(line, sizeof(line), name, "firmware"), end < 4095u ? DTB_WORD_IS : DTB_WORD_OTHER,
+                       "a word at the end of what is read");
+    }
+}

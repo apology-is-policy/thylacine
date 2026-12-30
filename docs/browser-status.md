@@ -582,6 +582,15 @@ The launcher had cleared all capabilities. Its spawn mask now passes only `CAP_C
 Self-review traced the mask from login through Pouch to the kernel and checked that a failed `getentropy` still ends the process.
 Patch replay passed. The device probe for both children and the page rerun are pending.
 
+**Window integration.** Patch 0014 applies directly after 0013 on the U11 engine. Replaying the previous window patch with a three-way merge
+and regenerating it from the window sources produced identical trees across all 27 files. The sparse checkout includes the cache and window sources.
+Self-review checked the Boosty build inputs, the `pagepaint` link and the process and window contracts. The combined build and runtime tests are pending.
+
+**Background links.** The window used to pass the page's request straight to the new tab. Patch 0014 now copies an eligible link against
+the committed page before the tab answers the policy listener. Only a GET without a body qualifies. A different or missing site always marks the copy cross-site.
+Self-review traced the retained copy through `Window::openBehind` to `Tab::load` and the separate local file path.
+Patch replay passed. Linux and device checks are pending.
+
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 
 | Phase | What | Exit |

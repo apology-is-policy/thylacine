@@ -28,7 +28,7 @@ abis: []
 design:
   - "docs/UTOPIA-SHELL-DESIGN.md sections 5-10"
 created: 2026-08-03
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## October 1 spawn and foreground recheck
 
@@ -162,8 +162,8 @@ tests. The live shell replaces it with the kernel's cwd at startup
 **function → builtin → external**. A function runs in a pushed scope; a builtin
 runs in-process because it mutates shell state; anything else is spawned, with
 `$path` handled shell-side (a bare name is searched over `/bin`,
-`/goroot/bin`, `/clade/bin`, `/viv/bin`, `/viv/abin` in order — first existing
-hit wins, a miss falls back to `/bin/<name>` for a clean spawn error; the
+`/goroot/bin`, `/clade/bin`, `/webkit/bin`, `/viv/bin`, `/viv/abin` in order
+(`PROG_DIRS`) — first existing hit wins, a miss falls back to `/bin/<name>` for a clean spawn error; the
 toolchain and phenotype dirs come last so `/bin` stays authoritative, and the
 two `/viv` dirs are `MPHENO_LINUX` mounts so a Linux binary there runs
 seamlessly; a `/`-bearing name is used as-is) and the actual resolution done by

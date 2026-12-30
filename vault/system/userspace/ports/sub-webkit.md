@@ -18,6 +18,7 @@ code:
   - usr/ports/webkit/patches/0011-thylacine-port-webkit-b5.patch
   - usr/ports/webkit/patches/0012-thylacine-pagepaint-b5.patch
   - usr/ports/webkit/patches/0013-thylacine-confined-pages-b6.patch
+  - usr/ports/webkit/patches/0014-thylacine-window-b6.patch
   - cmake/Toolchain-aarch64-pouch-cxx.cmake
   - cmake/Platform/Thylacine.cmake
   - usr/ports/webkit/sunspider-run.js
@@ -53,8 +54,9 @@ updated: 2026-12-30
 The WebKit port for Boosty, the Thylacine web browser
 ([[dec-2026-09-21-browser-engine-order]]: WebKit first, then Servo). It is
 two programs from one source: `jsc`, JavaScriptCore alone (`PORT=JSCOnly`), and
-`pagepaint`, WebCore and WebKit2 (`PORT=Thylacine`, B-5), which paints a page
-without a display. Both are static, built against Pouch, libc++ and a cross-built
+`boosty`, WebCore and WebKit2 with the window from [[sub-boosty]] (`PORT=Thylacine`, patch 0014).
+The stage links `pagepaint` to `boosty`. Under that name the same program paints a page
+without a display. Both programs are static, built against Pouch, libc++ and a cross-built
 ICU; the engine adds the browser's libraries. B-0 ran `jsc`
 with every JIT tier off to measure what a real engine asks of the platform
 before any kernel work was designed — the findings list in
@@ -693,7 +695,9 @@ under `thylacine/`.
   The current request supplies the method, body, headers and parsed URL. A same-host HTTP upgrade uses WebCore's port mapping and preserves the fragment.
   Before comparing HTTP and HTTPS requests, the browser marks the load as a main page and uses its final URL as the first party.
   A continuing load skips the usual main-frame setup. The comparison distinguishes all three site dispositions in both requests.
-  Typed addresses leave the disposition unset for the receiving loader. For a link opened in another tab, the window passes on the disposition reported by the page's process.
+  Typed addresses leave the disposition unset for the receiving loader. In patch 0014, `WKNavigationActionCopyRequestForNewTab` accepts only a GET
+  without a body for HTTP, HTTPS or a file. `requestForNewTab` in `NewTabRequest.h` compares `pageLoadState().url()` with the destination
+  through `sameRequestSite<RegistrableDomain>`. Different sites, a local file or a page without a website force the copy to cross-site. Matching sites preserve the original disposition, including cross-site and unset.
   Before deciding whether to replace a request, `restoreBrowserRequest` clears the download attribute, owner permissions policy, client redirect history source and
   private click measurement for a named navigation with no prior action or redirect. This includes history and reload, which lack the API mark.
   A page's first question precedes creation of its navigation. A window opened by a page already carries the opening action.
@@ -809,6 +813,10 @@ under `thylacine/`.
   so neither the page's address nor an entry's last process decides. `mayBeThereAt` at the commit ends a process that names such a website as its page's address. `addressToBelieve` puts `about:blank` in the place of
   such an address everywhere else (start, redirect, changed address, a part of the page, `document.open`), and an unreachable address counts only with the browser's own substitute data. `mayHearOfOpener` keeps the
   opener's address from a process that may not know it. The check for the browser's own request is described above. Walks `poses`, `says-part-site`, `says-open-site`; faults 109, 110.
+- *Who made a blank page.* In patch 0014, `makerForDisplay` checks the process that sent the message. An HTTP or HTTPS origin needs a site
+  the browser sent it to (`hasGoneTo`). A file origin needs a local place (`localPlace().isGiven()`).
+  `WebPageProxy::createNewPage` saves the result on the navigation action before it reaches the window. `WKNavigationActionCopyOriginOfSource` copies only that result.
+  At a main frame commit, the same check supplies `m_originOfPage`. A failed check or any other scheme leaves the maker unnamed.
 - *Service workers.* `mayRunWorkersOfSite` lets a living process have a site's workers when it has no `LocalPlace` and `isOnlyFor` the site; the page number in the request is not looked at
   (`establishRemoteWorkerContextConnectionToNetworkProcess`), and `enableRemoteWorkers` asserts that there is no place. In the network's process `scheduleJobInServer` refuses a job that names a service worker's page, another connection or another process's client, and
   every top origin that is no website's. `WebSWServerConnection::{isOfThis, registrationForThis, workerForThis}` and `SWServerToContextConnection::workerOfThisSite` stand wherever a registration, a worker or a job is looked up by its number, for the

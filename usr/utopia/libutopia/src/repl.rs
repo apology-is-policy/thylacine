@@ -57,6 +57,7 @@ use libthyla_rs::t_putstr;
 
 use crate::ansi;
 use crate::completion::ShellCompletionSource;
+use crate::eval::stmt::PROG_DIRS;
 use crate::eval::{builtin, deliver_pending_notes, eval_source, Env, Value};
 use crate::line_editor::{EditorAction, LineEditor, PasteRefused};
 use crate::palette::{PromptRoles, Role};
@@ -567,20 +568,19 @@ impl Repl {
     }
 
     /// #115a: install namespace-driven Tab completion. Scans the static `$path`
-    /// dirs ONCE (`/bin` + `/goroot/bin` + `/clade/bin` + `/viv/bin` + `/viv/abin` -- the #58 exec
-    /// namespace, matching `resolve_command`'s search list so a resolvable command
-    /// is a completable one; static for a session) and builds the initial command
+    /// dirs ONCE (`PROG_DIRS`, the list that `resolve_command` searches, so a resolvable
+    /// command is a completable one; static for a session) and builds the initial command
     /// index, then installs the production `ShellCompletionSource` into the editor.
     /// Called by the consumer ON-TARGET (gated on a live console, like `open_notes`)
     /// -- `new()` stays syscall-free so host tests + the bare-spawn boot check
     /// pay nothing. A failed scan degrades to builtins + aliases + funcs only
-    /// (Tab still completes those; `/goroot/bin` + `/clade/bin` + `/viv/*` are
-    /// absent on a non-bake / non-clade / non-viv image); it never fails startup.
+    /// (Tab still completes those; a directory whose chunk the image does not
+    /// have is absent); it never fails startup.
     /// Idempotent (a re-call re-scans). `/viv/bin` is the shipped Linux binaries
     /// (git), run under the Linux phenotype by the MPHENO_LINUX mount (section 13).
     pub fn install_completion(&mut self) {
         self.bin_commands.clear();
-        for dir in ["/bin", "/goroot/bin", "/clade/bin", "/viv/bin", "/viv/abin"] {
+        for dir in PROG_DIRS {
             if let Ok(rd) = libthyla_rs::fs::read_dir(dir) {
                 for ent in rd.flatten() {
                     if ent.is_file() {

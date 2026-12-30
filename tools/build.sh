@@ -16,6 +16,9 @@
 # Per-target (run `tools/build.sh <target>`):
 #   all          full bootable image. ALIAS for `kernel` (same chain). USE THIS.
 #   kernel       kernel ELF (CMake) + the entire userspace/ramfs/disk chain.
+#   kernel-image the kernel ELF alone, with all of its checks, in the folder that
+#                --build-dir names and that is not there yet. build/ keeps its
+#                image and its record.
 #   userspace    native libt C binaries (usr/*, incl. joey) + the Rust workspace
 #                (usr/Cargo.toml: corvus, libthyla-rs, ut, ...). NOT the kernel.
 #   sysroot      the pouch POSIX libc: copies pristine third_party/musl, applies
@@ -284,8 +287,23 @@ if [[ "$show_config" == 1 ]]; then
     if [[ ${#extra_cmake_args[@]} -gt 0 ]]; then printf 'cmake extra:'; printf ' %s' "${extra_cmake_args[@]}"; echo; fi
     exit 0
 fi
-mkdir -p "$BUILD_DIR"
-bc_emit_config "$BUILD_DIR/.config.part"
+record="$BUILD_DIR/.config"
+if [[ "$target" == kernel-image ]]; then
+    # In build/kernel it would be a kernel that the image and the record beside it do not have.
+    [[ -n "$build_dir_override" ]] || { echo "kernel-image wants a folder of its own: --build-dir=DIR" >&2; exit 1; }
+    # A new one: what another build left there, its settings above all, would be in this kernel.
+    [[ ! -e "$build_dir_override" && ! -L "$build_dir_override" ]] || { echo "kernel-image wants a new folder, and $build_dir_override is there" >&2; exit 1; }
+    mkdir -p "$(dirname "$build_dir_override")"
+    mkdir "$build_dir_override"         # and of two that ask for it, one
+    build_dir_override="$(cd "$build_dir_override" && pwd -P)"
+    # And neither build/ nor what the other targets keep a kernel in.
+    if [[ "$build_dir_override" == "$(cd "$REPO_ROOT" && pwd -P)"/build || "$build_dir_override" == "$(cd "$REPO_ROOT" && pwd -P)"/build/kernel* ]]; then
+        rmdir "$build_dir_override"; echo "kernel-image: $build_dir_override is another target's" >&2; exit 1
+    fi
+    record="$build_dir_override/.config"
+fi
+mkdir -p "$BUILD_DIR" "$(dirname "$record")"
+bc_emit_config "$record.part"
 
 # Translate user-friendly --sanitize values to the CMake variable.
 sanitize_cmake=""
@@ -503,7 +521,7 @@ kernel_room() {
         "$end" "$(( 16#${at[3]} ))" "$(( (16#${at[3]} - 16#${at[4]} - end) / 1024 ))"
 }
 
-build_kernel() {
+build_kernel_image() {
     echo "==> Building kernel (build_type=$build_type, sanitize='${sanitize_cmake}', tests=$kernel_tests, dir=$KERNEL_BUILD)"
     cmake -S "$REPO_ROOT" -B "$KERNEL_BUILD" \
         -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN_FILE" \
@@ -602,6 +620,10 @@ build_kernel() {
     echo "==> Kernel built: $KERNEL_BUILD/thylacine.elf"
     ledger "kernel ELF: BUILT ($build_type, sanitize='${sanitize_cmake:-none}', tests=$kernel_tests)"
     ls -la "$KERNEL_BUILD/thylacine.elf"
+}
+
+build_kernel() {
+    build_kernel_image
 
     # P4-E: build the ramfs cpio alongside the kernel so QEMU's
     # -initrd has something to load. The cpio is independent of
@@ -658,7 +680,7 @@ build_kernel() {
         build_jsc
         webkit_stage_fits
         # An engine paints text, and the library tests that stage the fonts too may not be asked for.
-        [[ ! -e "$BUILD_DIR/webkit/stage/pagepaint" ]] || build_font_runtime
+        [[ ! -e "$BUILD_DIR/webkit/stage/boosty" ]] || build_font_runtime
     fi
     # Boosty B-3: the browser libraries' compiled upstream tests and their data
     # (-> /var/icu_tests in the pool; ls-libs runs them). DEFAULT-OFF: ~200 MiB
@@ -4133,7 +4155,7 @@ pool_data_stage() {
         webkit)     d="$BUILD_DIR/webkit/stage"
                     [[ "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$d/jsc" ]] ;;
         fonts)      d="$BUILD_DIR/pouch/fonts/stage"    # fontconfig's runtime and faces, for its two users
-                    [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" || ( "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$BUILD_DIR/webkit/stage/pagepaint" ) ]] \
+                    [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" || ( "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$BUILD_DIR/webkit/stage/boosty" ) ]] \
                         && [[ -x "$d/usr/bin/fc-match" ]] ;;
         vivarium)   d="$BUILD_DIR/vivarium"    # test containers, for the boot probes and the gates
                     [[ "$first_start" != ON && -d "$d/probe/rootfs" ]] ;;
@@ -5524,8 +5546,10 @@ DBXCONF /lib/dosbox-x/dosbox-x.conf"
 WEBKIT /webkit/jsc
 SUNSPIDER /webkit/sunspider/run.js"
     fi
-    if [[ "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$vp_webkit/pagepaint" ]]; then
+    if [[ "${THYLACINE_BAKE_WEBKIT:-0}" == "1" && -f "$vp_webkit/boosty" ]]; then
         bake_want="$bake_want
+BOOSTY /webkit/boosty
+BOOSTYNAME /webkit/bin/boosty
 PAGEPAINT /webkit/pagepaint
 PAGETEST /webkit/tests/page.html
 PAGELOOP /webkit/tests/loop.html
@@ -9411,7 +9435,7 @@ build_nogl() {
     ledger "nogl (Khronos' headers; an EGL without a display): BUILT"
 }
 
-# What /webkit/PROGRAM (pagepaint or jsc) is made of, one line each. The program is hours of
+# What /webkit/PROGRAM (boosty or jsc) is made of, one line each. The program is hours of
 # work on a small machine and may come from another one, so its stage carries this and the bake
 # compares: a program of another port, by another compiler, or over another C library, OpenSSL
 # or curl than this tree's is no part of an image. The stage adds the program's own sum: the
@@ -9420,14 +9444,15 @@ build_nogl() {
 # sum stands in the sysroot's record and not here.
 webkit_made_of() {
     local fns pins base recipes port pouch compiler libraries lib
-    local -a libs=() trees=()
+    local -a libs=() trees=() ours=( usr/ports/webkit/patches usr/lib/thylajit )
     case "$1" in
         jsc)       fns="build_icu webkit_build_dir build_jsc"
                    pins="$ICU_SHA256"
                    libs=( icu ) ;;
-        pagepaint) fns="cmake_lib meson_tool meson_lib build_zlib build_icu build_libpng build_libjpeg build_libwebp build_libxml2 build_freetype_nohb build_harfbuzz build_freetype build_fontconfig build_sqlite build_openssl build_libpsl build_curl build_nogl webkit_build_dir build_webkit"
+        boosty)    fns="cmake_lib meson_tool meson_lib build_zlib build_icu build_libpng build_libjpeg build_libwebp build_libxml2 build_freetype_nohb build_harfbuzz build_freetype build_fontconfig build_sqlite build_openssl build_libpsl build_curl build_nogl webkit_build_dir build_webkit"
                    pins="$ICU_SHA256 $PNG_SHA256 $JPEG_SHA256 $WEBP_SHA256 $XML_SHA256 $FT_SHA256 $HB_SHA256 $FC_SHA256 $SQLITE_SHA256 $OPENSSL_SHA256 $PSL_SHA256 $CURL_SHA256"
                    libs=( icu libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite openssl libpsl curl )
+                   ours+=( usr/boosty usr/ports/sdl2/thylacine/thyla_tap.c usr/ports/sdl2/thylacine/thyla_tap.h )
                    trees=( usr/ports/webkit/nogl third_party/khronos-headers third_party/zlib ) ;;
         *)         echo "==> webkit_made_of: no program $1" >&2; exit 1 ;;
     esac
@@ -9437,7 +9462,7 @@ webkit_made_of() {
     done
     recipes="$(recipe_text $fns)" || exit 1
     base="$(fork_llvm_base)" \
-        && port="$(files_sum usr/ports/webkit/patches usr/lib/thylajit)" \
+        && port="$(files_sum "${ours[@]}")" \
         && pouch="$(files_sum third_party/musl third_party/compiler-rt third_party/mesa-gl-headers usr/lib/pouch usr/lib/libt/include/thyla)" \
         && compiler="$(files_sum usr/ports/llvm/patches cmake/Toolchain-aarch64-pouch.cmake cmake/Toolchain-aarch64-pouch-cxx.cmake cmake/Platform tools/pouch-clang tools/pouch-ld)" \
         && libraries="$([[ ${#trees[@]} -eq 0 ]] || files_sum "${trees[@]}")" \
@@ -9476,12 +9501,18 @@ webkit_staged() {
 # (a kernel build makes jsc, never the engine: `tools/build.sh webkit` does).
 webkit_stage_fits() {
     local stage="$BUILD_DIR/webkit/stage"
-    if [[ ! -e "$stage/pagepaint" ]]; then
-        ledger "webkit (the engine): NOT STAGED -- 'tools/build.sh webkit' makes /webkit/pagepaint"
+    if [[ ! -e "$stage/boosty" ]]; then
+        ledger "webkit (the engine): NOT STAGED -- 'tools/build.sh webkit' makes /webkit/boosty"
         return 0
     fi
-    webkit_staged pagepaint \
+    webkit_staged boosty \
         || { echo "    build it again ('tools/build.sh webkit'), or take it out of the stage" >&2; exit 1; }
+    # Under this name it paints a page without a window (usr/boosty/main.cpp).
+    ln -sfn boosty "$stage/pagepaint"
+    # The shell's search list has a directory of each tree, and this one holds what a user starts.
+    rm -rf "${stage:?}/bin"
+    mkdir "$stage/bin"
+    ln -s ../boosty "$stage/bin/boosty"
     # The pages it is tried on are no part of it: this tree's, at every bake.
     rm -rf "${stage:?}/tests"
     mkdir -p "$stage/tests"
@@ -9493,11 +9524,12 @@ webkit_stage_fits() {
     # store under the name that it has in there (WebKit's Shared/thylacine/ProcessStart.h).
     rm -rf "${stage:?}/network" "${stage:?}/store"
     mkdir -p "$stage"/network/{net,etc/ssl/certs,tmp,webkit/store} "$stage/store"
-    ledger "webkit (the engine): STAGED -> $stage/pagepaint (baked at /webkit/pagepaint)"
+    ledger "webkit (the engine): STAGED -> $stage/boosty (baked at /webkit/boosty)"
 }
 
-# WebCore, WebKit2 and the program that paints a page without a display, PORT=Thylacine:
-# static archives all the way, one program for every role (docs/BROWSER-DESIGN.md 4.2).
+# WebCore, WebKit2 and the browser over them (usr/boosty), PORT=Thylacine: static archives all
+# the way, one program for every role (docs/BROWSER-DESIGN.md 4.2). The one that paints a page
+# without a window is a role too: the tests try the program that a user has.
 build_webkit() {
     local sysroot="$BUILD_DIR/sysroot"
     local fork="${LLVMFORK:-$HOME/projects/llvm-thylacine}"
@@ -9507,7 +9539,7 @@ build_webkit() {
     local jobs; jobs="$(webkit_jobs)"
     local tool why lib made roots=""
 
-    made="$(webkit_made_of pagepaint)" || exit 1
+    made="$(webkit_made_of boosty)" || exit 1
     [[ -x "$fork/build/bin/clang++" ]] \
         || { echo "==> webkit: fork clang++ not found under $fork/build (build the LLVM fork)" >&2; exit 1; }
     why="$(fork_compiler_ok "$fork")" \
@@ -9533,7 +9565,7 @@ build_webkit() {
         roots="$roots;$BUILD_DIR/pouch/$lib/stage"
     done
 
-    echo "==> building WebKit $WEBKIT_PIN (PORT=Thylacine: WebCore, WebKit2, pagepaint; static, -j$jobs)"
+    echo "==> building WebKit $WEBKIT_PIN (PORT=Thylacine: WebCore, WebKit2, boosty; static, -j$jobs)"
     mkdir -p "$stage"
     webkit_build_dir "$bdir" "$made"
     # Half of the stages are installed under /usr, the others under /, and the platform file
@@ -9545,18 +9577,19 @@ build_webkit() {
         -DTHYLACINE_EXTRA_INCLUDES="$REPO_ROOT/usr/lib/thylajit" \
         "-DCMAKE_PREFIX_PATH=/;/usr" -DICU_ROOT="$BUILD_DIR/pouch/icu/stage" -DCMAKE_BUILD_TYPE=Release \
         -DPORT=Thylacine -DDEVELOPER_MODE=OFF -DENABLE_WEBKIT=ON -DENABLE_TOOLS=ON \
+        -DBOOSTY_DIR="$REPO_ROOT/usr/boosty" \
         ${WEBKIT_CMAKE_ARGS:+$WEBKIT_CMAKE_ARGS} \
         > "$bdir/configure.log" 2>&1 \
         || { echo "==> webkit: cmake configure failed -- see $bdir/configure.log" >&2; tail -20 "$bdir/configure.log" >&2; exit 1; }
-    local out="$bdir/bin/pagepaint"
+    local out="$bdir/bin/boosty"
     rm -f "$out"   # libc.a is not a ninja input: force the relink
-    ninja -C "$bdir" -j"$jobs" ${WEBKIT_KEEP_GOING:+-k 0} PagePaint > "$bdir/build.log" 2>&1 \
+    ninja -C "$bdir" -j"$jobs" ${WEBKIT_KEEP_GOING:+-k 0} Boosty > "$bdir/build.log" 2>&1 \
         || { echo "==> webkit: build failed -- see $bdir/build.log" >&2; tail -30 "$bdir/build.log" >&2; exit 1; }
     webkit_program_ok webkit "$out"
-    rm -f "$stage/pagepaint.made-of"
-    "$LLVM_PREFIX/bin/llvm-strip" -o "$stage/pagepaint" "$out"
-    webkit_stage_record pagepaint "$made"
-    ledger "webkit (WebCore, WebKit2, PORT=Thylacine): BUILT -> $stage/pagepaint ($(wc -c < "$stage/pagepaint" | tr -d ' ') bytes stripped; baked at /webkit/pagepaint)"
+    rm -f "$stage/boosty.made-of"
+    "$LLVM_PREFIX/bin/llvm-strip" -o "$stage/boosty" "$out"
+    webkit_stage_record boosty "$made"
+    ledger "webkit (WebCore, WebKit2, PORT=Thylacine): BUILT -> $stage/boosty ($(wc -c < "$stage/boosty" | tr -d ' ') bytes stripped; baked at /webkit/boosty)"
 }
 
 build_clade() {
@@ -10306,6 +10339,7 @@ fi
 
 case "$target" in
     kernel)      build_kernel      ;;
+    kernel-image) build_kernel_image ;;
     ramfs)       build_ramfs       ;;
     sysroot)     build_sysroot     ;;
     pouch-progs) build_pouch_progs ;;
@@ -10350,12 +10384,12 @@ case "$target" in
     clean)       clean             ;;
     *)
         echo "Unknown target: $target" >&2
-        echo "Valid: kernel, ramfs, sysroot, pouch-progs, rust-progs, sdl2, tyrquake, vkquake, dosbox-x, gnumake, libcxx, icu, lib-tests, codecs, libxml2, fonts, sqlite, openssl, curl, jsc, webkit, stratumd, userspace, disk, pool, go-probes, all, clean" >&2
+        echo "Valid: kernel, kernel-image, ramfs, sysroot, pouch-progs, rust-progs, sdl2, tyrquake, vkquake, dosbox-x, gnumake, libcxx, icu, lib-tests, codecs, libxml2, fonts, sqlite, openssl, curl, jsc, webkit, stratumd, userspace, disk, pool, go-probes, all, clean" >&2
         exit 1
         ;;
 esac
 # `clean` took the .part with build/.
-if [[ -f "$BUILD_DIR/.config.part" ]]; then mv -f "$BUILD_DIR/.config.part" "$BUILD_DIR/.config"; fi
+if [[ -f "$record.part" ]]; then mv -f "$record.part" "$record"; fi
 
 # --- build summary ------------------------------------------------------------
 # Print EXACTLY what this invocation (re)built / reused / preserved, so a session

@@ -197,6 +197,12 @@ Each `/ctl` verb is **one Twrite of an exact-length payload**. A partial
 write is a partial payload and therefore EINVAL — a short write is a hard
 failure, never resumable.
 
+**What a session's programs inherit** (`seed_session_env`): login writes `HOME`, `USER`, `PATH`,
+the two paths that git needs and `OPENSSL_armcap` into its own `/env` before it starts the
+shell. `PATH` names the directories that the shell searches (`PROG_DIRS`, [[sub-utopia-eval]]),
+in that order; a host test of [[sub-libhalcyon]]'s compares the two. No credential goes there:
+every program of the session gets a copy.
+
 ## Mechanism
 
 **Logout under an elevated shell (2026-09-17).** Login arms the kernel's

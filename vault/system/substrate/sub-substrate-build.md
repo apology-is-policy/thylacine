@@ -61,6 +61,13 @@ design: ["docs/TOOLING.md", "docs/BOARD-CARD-WARDEN.md"]
 created: 2026-08-01
 updated: 2026-12-30
 ---
+## The kernel by itself (2026-12-30)
+
+`tools/build.sh kernel-image --build-dir=DIR` compiles the kernel and runs all the checks that `kernel` runs on it, and stops there: no program, no
+ramfs, no disk. `build_kernel` begins with the same function, so there is one list of checks. It wants a new folder, for the settings that another build
+left in one would be in this kernel, and refuses `build/kernel*`, where the other targets keep theirs: a kernel there would not be the one of the image and the record beside it. Its record is `DIR/.config`, and `build/.config` stays. It is for the
+kernel of a board's card, which is `--release --production` and goes with an archive of its own. Without `--build-dir` nothing is built.
+
 ## CM4 firmware diagnostic from RAM (2026-12-29)
 
 The firmware query and all three read profiles use `tools/board_ramfs.py`
@@ -1019,7 +1026,8 @@ device gate is `tools/interactive/ls-jsc.exp` (SKIPs with 77 when nothing is
 staged).
 
 **The engine: `tools/build.sh webkit`.** `build_webkit` makes WebCore, WebKit2 and
-`pagepaint` (`PORT=Thylacine`, [[sub-webkit]]) out of the same checkout as `jsc`.
+`boosty` (`PORT=Thylacine`, [[sub-webkit]], [[sub-boosty]]) out of the same checkout as `jsc`. `pagepaint` in the stage is a link to it, and so is
+`bin/boosty`: `/webkit/bin` is on the shell's search list ([[sub-utopia-eval]]).
 No kernel build calls it: it is hours of work on a small machine, so a kernel build with
 `CHUNK_WEBKIT` makes `jsc` and bakes the engine only if it finds it staged.
 
@@ -1037,11 +1045,11 @@ No kernel build calls it: it is hours of work on a small machine, so a kernel bu
   With `--host` alone autoconf starts the first program that it links to find out whether
   it crosses. macOS cannot start one of Thylacine's; an ARM Linux can, and it never ends.
 - *The program.* `webkit_program_ok NAME OUT` asks a linked program for the shape and the
-  fences described above, for `jsc` and `pagepaint` alike;
+  fences described above, for `jsc` and `boosty` alike;
   `tools/test-webkit-program.py` runs it over programs made to break each rule.
-- *A program from another machine.* The stage carries `pagepaint.made-of` and `jsc.made-of`,
-  one line each (`webkit_made_of PROGRAM`): the pin; a sum over the port's series and the JIT
-  thunk's headers; one over the C library, which is musl, the compiler runtime, Pouch's series
+- *A program from another machine.* The stage carries `boosty.made-of` and `jsc.made-of`,
+  one line each (`webkit_made_of PROGRAM`): the pin; a sum over the port's series, the JIT
+  thunk's headers and, for the browser, `usr/boosty` with the display's C client; one over the C library, which is musl, the compiler runtime, Pouch's series
   with its order, and the system call headers; one over the compiler's base, its series, the
   cross files and the C compiler's wrappers; one over the pinned sums, the series and the
   vendored sources of every library that is linked in; one over the recipes that make them
