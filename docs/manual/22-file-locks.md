@@ -67,9 +67,11 @@ A native program written in Rust calls `t_file_lock` in `libthyla-rs`, and a nat
 | `EINVAL` | `invalid argument` | `l_whence`, `l_type` or a `flock` operation is not valid, the range starts before the beginning of the file, or an `F_OFD_` request has a non-zero `l_pid`. A native `SYS_FILE_LOCK` call whose range would reach 2^64 also receives it. |
 | `EFAULT` | `bad address` | A native `SYS_FILE_LOCK` test names an answer address that cannot be written. The service is not asked if the address is outside the process's half of memory. |
 | `EOVERFLOW` | not applicable | The range ends past the largest offset a signed 64-bit number can hold, or `F_GETLK` cannot represent the conflicting lock. |
-| `ENOLCK` | `no locks available` | The file's service does not support locks, a limit described above has been reached, or the service refused a request. A request to take a lock also receives it when the service has no room for recent writes to the file and the kernel could not wait for room, as described under Cached data and locks. The writes are kept, and the request can be tried again. A process-owner lock on a 9P server that does not support cloning an open file's connection also receives it. |
+| `ENOLCK` | `no locks available` | The file's service does not support locks, a limit described above has been reached, or the service refused a request. Two further causes are described after this table. |
 | `ESTALE` | `stale file handle` | The file has been removed. On the system's own files, a read-only descriptor of a small file can also receive this error after the file has been renamed or replaced, as described in Technical Details. |
 | `ENOSYS` | not applicable | The descriptor is a socket. |
+
+A request to take a lock also receives `ENOLCK` when the service has no room for recent writes to the file and the kernel could not wait for room, as described under Cached data and locks. The writes are kept, and the request can be tried again. A process-owner lock on a 9P server that does not support cloning an open file's connection receives `ENOLCK` as well.
 
 ## Technical Details
 
