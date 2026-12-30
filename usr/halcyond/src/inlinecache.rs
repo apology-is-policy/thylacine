@@ -18,38 +18,36 @@ impl InlineCache {
     pub fn max_pixels(&self) -> u64 { (self.limit / 4) as u64 }
     /// What the images held take.
     pub fn bytes(&self) -> usize { self.bytes }
-    fn evict(&mut self) {
-        if let Some(id) = self.order.pop_front() {
-            if let Some(r) = self.images.remove(&id) { self.bytes -= r.argb.len() * 4; }
-        }
+    /// The oldest image goes: which one it was.
+    fn evict(&mut self) -> Option<u128> {
+        let id = self.order.pop_front()?;
+        if let Some(r) = self.images.remove(&id) { self.bytes -= r.argb.len() * 4; }
+        Some(id)
     }
-    pub fn set_limit(&mut self, limit: usize) -> bool {
+    /// The images that went for it: their captions stand as text again.
+    pub fn set_limit(&mut self, limit: usize) -> Vec<u128> {
         self.limit = limit;
-        let old = self.images.len();
-        while self.bytes > limit { self.evict(); }
-        old != self.images.len()
+        let mut gone = Vec::new();
+        while self.bytes > limit { gone.extend(self.evict()); }
+        gone
     }
-    pub fn insert(&mut self, id: u128, w: u32, h: u32, argb: Vec<u32>) -> bool {
+    /// The images whose captions look different now: this one, and those that went for it.
+    /// None when it is not taken.
+    pub fn insert(&mut self, id: u128, w: u32, h: u32, argb: Vec<u32>) -> Option<Vec<u128>> {
         let cost = argb.len().saturating_mul(4);
         if id == 0 || w == 0 || h == 0 || cost > self.limit
             || argb.len() != (w as usize).saturating_mul(h as usize)
-            || self.images.contains_key(&id) { return false; }
-        while self.bytes.saturating_add(cost) > self.limit || self.images.len() >= 64 { self.evict(); }
+            || self.images.contains_key(&id) { return None; }
+        let mut changed = alloc::vec![id];
+        while self.bytes.saturating_add(cost) > self.limit || self.images.len() >= 64 { changed.extend(self.evict()); }
         self.bytes += cost;
         self.order.push_back(id);
         self.images.insert(id, Raster { w, h, argb });
-        true
+        Some(changed)
     }
-    /// Only replace an entire line belonging to ONE explicit image object.
-    /// Mixed text, tables and arbitrary ref strings remain ordinary text.
-    /// Returns the image's id with its raster.
+    /// The image that stands in the place of a line, with its id.
     pub fn resolve<'a>(&'a self, b: &Block, item: &Item) -> Option<(u128, &'a Raster)> {
-        let Item::Line(line) = item else { return None; };
-        let first = line.cells.first()?;
-        let obj = b.styles.get(first.style as usize)?.obj;
-        if obj == 0 || !line.cells.iter().all(|c| b.styles.get(c.style as usize).is_some_and(|s| s.obj == obj)) { return None; }
-        let o = b.objs.get(obj as usize - 1)?;
-        let id = image_id(&o.ty, &o.refv)?;
+        let id = captioned(b, item)?;
         self.images.get(&id).map(|r| (id, r))
     }
     /// Keep only the images `keep` names; true when any went.
@@ -67,6 +65,18 @@ impl InlineCache {
     pub fn contains(&self, id: u128) -> bool { self.images.contains_key(&id) }
 }
 
+/// The image that a line is the caption of, held or not: only an entire line
+/// belonging to ONE explicit image object is replaced. Mixed text, tables and
+/// arbitrary ref strings remain ordinary text.
+pub fn captioned(b: &Block, item: &Item) -> Option<u128> {
+    let Item::Line(line) = item else { return None; };
+    let first = line.cells.first()?;
+    let obj = b.styles.get(first.style as usize)?.obj;
+    if obj == 0 || !line.cells.iter().all(|c| b.styles.get(c.style as usize).is_some_and(|s| s.obj == obj)) { return None; }
+    let o = b.objs.get(obj as usize - 1)?;
+    image_id(&o.ty, &o.refv)
+}
+
 /// The cache key an obj names: an `inline-image` whose ref is its 32-digit
 /// hex id. The one rule `resolve` and a forget's keep set share.
 pub fn image_id(ty: &str, refv: &str) -> Option<u128> {
@@ -79,29 +89,30 @@ mod tests {
     #[test]
     fn quota_eviction_duplicate_and_resize() {
         let mut c = InlineCache::new(8);
-        assert!(c.insert(1, 1, 1, alloc::vec![1]));
-        assert!(!c.insert(1, 1, 1, alloc::vec![2]));
-        assert!(c.insert(2, 1, 1, alloc::vec![2]));
-        assert!(c.insert(3, 1, 1, alloc::vec![3]));
+        assert_eq!(c.insert(1, 1, 1, alloc::vec![1]), Some(alloc::vec![1]));
+        assert_eq!(c.insert(1, 1, 1, alloc::vec![2]), None);
+        assert_eq!(c.insert(2, 1, 1, alloc::vec![2]), Some(alloc::vec![2]));
+        assert_eq!(c.insert(3, 1, 1, alloc::vec![3]), Some(alloc::vec![3, 1]), "one went for it");
         assert!(!c.images.contains_key(&1));
         assert_eq!(c.bytes, 8);
-        assert!(c.set_limit(0));
+        assert_eq!(c.set_limit(8), []);
+        assert_eq!(c.set_limit(0), [2, 3]);
         assert_eq!(c.bytes, 0);
-        assert!(!c.insert(4, 1, 1, alloc::vec![4]));
+        assert_eq!(c.insert(4, 1, 1, alloc::vec![4]), None);
     }
     #[test]
     fn invalid_and_zero_ids_never_publish() {
         let mut c = InlineCache::new(100);
-        assert!(!c.insert(0, 1, 1, alloc::vec![1]));
-        assert!(!c.insert(1, 2, 2, alloc::vec![1]));
-        assert!(!c.insert(1, 0, 1, alloc::vec![]));
+        assert!(c.insert(0, 1, 1, alloc::vec![1]).is_none());
+        assert!(c.insert(1, 2, 2, alloc::vec![1]).is_none());
+        assert!(c.insert(1, 0, 1, alloc::vec![]).is_none());
         assert_eq!(c.bytes, 0);
     }
     #[test]
     fn only_a_whole_matching_caption_resolves_pixels() {
         use crate::transcript::{BlockKind, Line, Obj, Style, TCell};
         let mut cache = InlineCache::new(4);
-        assert!(cache.insert(1, 1, 1, alloc::vec![0xffff0000]));
+        assert!(cache.insert(1, 1, 1, alloc::vec![0xffff0000]).is_some());
         let mut b = Block::passing(
             BlockKind::Output,
             alloc::vec![],
@@ -132,8 +143,8 @@ mod tests {
     #[test]
     fn retain_releases_the_bytes_and_the_eviction_order() {
         let mut c = InlineCache::new(16);
-        assert!(c.insert(1, 1, 1, alloc::vec![1]));
-        assert!(c.insert(2, 1, 1, alloc::vec![2]));
+        assert!(c.insert(1, 1, 1, alloc::vec![1]).is_some());
+        assert!(c.insert(2, 1, 1, alloc::vec![2]).is_some());
         assert!(c.retain(|id| id == 2));
         assert!(!c.contains(1) && c.contains(2));
         assert_eq!(c.bytes, 4);

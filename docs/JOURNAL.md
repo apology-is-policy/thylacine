@@ -23,6 +23,24 @@ needed the operator.
 
 ---
 
+## 2026-12-30 -- corona: a picture costs what it shows
+
+**The red.** With main merged in, `ls-halcyon-clipboard-uploads` ended on the Mac with "seq ends: not said in 120 s": two tiles show pictures without end, and `seq 1 20000` in a third did not get through. Twice on 7d3da75f4 (19:34Z, 19:41Z), green on 6aa870f22 from before the merge (19:50Z). Nothing hung; the session went round 25 times a second where it had gone round 250 times.
+
+**The cause was older than the merge.** `Tile::place_image` dropped the cached height of every block, so the frame behind each picture laid the tile's whole history: 3,144 lines for one picture in a host test. The dearest frames cost the same before the merge and after it (render p99 31.8 and 31.9 ms beside the pointer). Reckoned from 60 pictures a second at some 15 ms each, the session was nine tenths busy with that already; a little more work tipped it over, and from then on every pass found a new picture in both tiles and no frame was cheap (the median went from 1.4 to 14.7 ms).
+
+**The cure.** The image cache says which pictures came and which went for them, and only the blocks with their captions are laid again, in a reader's still copy too. The first form was not enough: under the Instrument profile a picture moves all that follows by a part of a pixel, and 3,109 lines were laid for that. Every step of the flow takes as much wherever it begins, so `layout::moved` works out where such a block ends and lays nothing.
+
+**Wrong turns.** I told the operator that all three clipboard scenarios had passed: I had read the exit code of the job, which was that of its last command, not the `rc=` lines of the log. Then I took the merged version for the one that shows pictures faster; the counts say the opposite. And the run on the Mac that I had announced did not start, since its output went to a folder that did not exist.
+
+**What the review was worth** (Opus 5.6 on Opus 5.6: 0 P0, 0 P1, 1 P2, 5 P3). It found no wrong height, but a test of a view that nobody has seen yet, which asserted the old behaviour and was the only one on that path; and three tests of mine that could not fail: a caption that is never part of a deck, a tile whose heights the test itself had cleared before the reader left, boxes that never lay across an edge. The fault run said the first of these in the same quarter of an hour (`lead-is-kept` passed). A block that only names a picture in other text is not marked any more.
+
+**Measured on the Pi**, with a kernel of main 8c236c753: the scenario is green, and the dearest frames cost the same however much has been shown: render p99 18.2, 18.0, 19.1 and 16.9 ms through its phases, where the run from before the merge went 23.0, 38.8, 51.7. The Mac has still to run it.
+
+**Open.** S29-826: a selection that begins between a picture and its frame may take the wrong line; older than this. And the merge did add something of its own: in the first phase, with as many pictures, the median frame went from 6.1 to 8.5 ms on the Pi and from 1.6 to some 2.8 on the Mac (S29-827, cause not known yet).
+
+---
+
 ## 2026-12-30 -- aux: the person's keyboard, a page for each question, one's own files in front of the system's, memory that is wiped as it comes back
 
 **Six things voted on 29 December.** Every key typed what is printed on an American keyboard; a row of a long listing was sent to its tile with nearly the whole screen, once for each of its columns; the operator had walked through the first start and found the letters tiny and the look bare; `imperium` was to let a person change a file of the system although the system's disk is read-only; and a search of the guest's memory after a logout had found a home's file in pages that nobody held any more; and whoever keeps a copy of the Mac's clipboard had to read it to learn whether it had changed.

@@ -2607,7 +2607,9 @@ storage: a layout resamples each cached image once per block and size, however
 many rows name it. The
 layout resolver substitutes only a complete standalone inline-image object;
 ordinary text around an object is never silently discarded. New or evicted
-raster data invalidates the tile's layout-height cache. Restart drops both
+raster data invalidates the cached heights of the blocks with its caption, in a
+reader's view too, and of no others: a program that shows one picture after
+another must not have every frame lay the whole history. Restart drops both
 routing tokens and raster references. An id names presentation data only and
 confers no authority: service peer checks and per-pane routes remain the gates.
 The routes keep a request from being misrouted and from crossing a principal; they
