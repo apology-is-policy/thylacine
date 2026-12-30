@@ -1,0 +1,35 @@
+# THROWAWAY: not to land.
+name: walk-174
+on:
+  push:
+    branches: ['try/**']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  walk:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libegl-dev libgles-dev zlib1g-dev libharfbuzz-dev libicu-dev libjpeg-dev libpng-dev libwebp-dev libxml2-dev libsqlite3-dev libfreetype-dev libfontconfig-dev libcurl4-openssl-dev libpsl-dev libssl-dev fonts-dejavu-core fonts-liberation > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          nproc; free -m | head -n 2
+      - name: the programs of round 181
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download 52775765489 -R "$GITHUB_REPOSITORY" -n native-planted -D "$RUNNER_TEMP/prog" && ls -la "$RUNNER_TEMP/prog"
+      - name: slow or stuck
+        env:
+          RUNS: 240
+          BESIDE: 8
+        run: bash .w/w174.sh 2>&1 | tee "$RUNNER_TEMP/w174.out"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: w174
+          path: |
+            ${{ runner.temp }}/w174.out
+            ${{ runner.temp }}/load.txt
+            ${{ runner.temp }}/late*-*.out

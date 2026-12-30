@@ -1,2 +1,0 @@
-pooled nonzero size: got0 want-22
-Assertion failed: (0), function check, file pool-empty.c, line 73.
