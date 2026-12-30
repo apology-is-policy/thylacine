@@ -17,4 +17,15 @@ void fault_test_run(void);
 void fault_test_unaligned_load(void);
 #endif
 
+#ifdef THYLACINE_FAULT_TEST_screen_of_qemu
+struct fwp_mail;
+// Has QEMU's Raspberry Pi 4 answer as a board's firmware does, or fall silent (tools/board-boots.py --screen).
+void fault_test_screen_of_qemu(struct fwp_mail *m);
+#endif
+
+#if defined(THYLACINE_FAULT_TEST_screen_of_qemu) || defined(THYLACINE_FAULT_TEST_el1_sync_runaway)
+// A fault behind the banner of an extinction_with_addr. The first only where the card asks for it.
+void fault_test_behind_the_banner(void);
+#endif
+
 #endif // THYLACINE_FAULT_TEST_H
