@@ -188,7 +188,8 @@ struct Walkqid *(*walk_attrs)(struct Spoor *c, struct Spoor *nc,
   KNOWN COST on the latched fallback (P-5 audit F1, P3, tracked as #372):
   the pounce block runs its base X-check `stat_native` BEFORE the sentinel
   returns, and the per-component fall-through then X-searches the same
-  parent again — 2 Tgetattr per component on a latched session's paths
+  parent again — 2 Tgetattr for a run's first component on a latched session's
+  paths, and until 2026-12-30 for each of them
   (idempotent, no correctness impact; `/net` paths are shallow setup-only
   ops). The fix — the base X-check moved after the sentinel arm, sound
   because a walk has no observable side effect (§6) — rides the next

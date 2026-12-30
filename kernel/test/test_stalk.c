@@ -4472,7 +4472,7 @@ void test_stalk_pounce_unsupported_fallback(void) {
     TEST_ASSERT(q != NULL, "resolution degrades to the loop and succeeds");
     TEST_EXPECT_EQ((u64)q->qid.path, (u64)4, "same answer as the pounce");
     TEST_EXPECT_EQ((u64)g_fix_walk_calls, (u64)3, "three per-component walks");
-    TEST_ASSERT(g_fix_walkattrs_calls >= 3, "the sentinel was consulted per hop");
+    TEST_EXPECT_EQ((u64)g_fix_walkattrs_calls, (u64)1, "the sentinel was consulted once for the run");
     spoor_clunk(q);
 
     // stalk_stat degrades too: the fallback quarry path stats + clunks.
