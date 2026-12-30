@@ -112,6 +112,7 @@ use libthyla_rs::{
     T_SRV_PEER_FLAG_CONSOLE_OWNER, T_SRV_PEER_FLAG_CONSOLE_RENDERER,
 };
 use tapestryd::bound::Bound;
+use tapestryd::keymap::Choice;
 use tapestryd::motion::AbsBase;
 use tapestryd::owed::{Debt, Owed, Push};
 use tapestryd::pointer::{add_steps, Unread};
@@ -2066,6 +2067,11 @@ pub struct Comp {
     /// the right posture under the console renderer, where there is no
     /// session and so no preference to forward.
     pub motion: bool,
+    /// The keyboard's layout: the choice, who made it, and what of it is in force (TAPESTRY 18.4).
+    keymap: Choice,
+    keymap_conn: Option<u64>,
+    keymap_name: String,
+    keymap_title: String,
     /// Present-pressure buckets (#164; see PRESENT_BURST_WINDOW_MS).
     /// Single-threaded like all of Comp -- written by `present()`, read
     /// by the main loop's tick-rate decision, same loop pass.
@@ -2976,6 +2982,10 @@ impl Comp {
             ticks_coalesced: 0,
             clock_hz: 60,
             motion: true,
+            keymap: Choice::default(),
+            keymap_conn: None,
+            keymap_name: "US".into(),
+            keymap_title: "US".into(),
             present_bucket_start: None,
             present_bucket_count: 0,
             present_prev_count: 0,
@@ -5118,6 +5128,31 @@ impl Comp {
         }
         self.motion = on;
         say!("tapestryd: motion {} ({})", if on { "on" } else { "off" }, who);
+    }
+
+    /// Which layout the keys type by from here on. The trusted screen is told the same word:
+    /// what it does not take, no program's keys go by either. It stands as long as the
+    /// connection that chose it.
+    fn choose_keymap(&mut self, choice: Choice, conn: Option<u64>) -> Result<(), u32> {
+        if let Err(why) = lictor::follow::choose(&choice) {
+            say!("tapestryd: keymap refused: {}", why);
+            return Err(p9::E_INVAL);
+        }
+        if self.gpu.keymap(choice.word()).is_err() {
+            // One that was in force is there to be read again.
+            let _ = lictor::follow::choose(&self.keymap);
+            return Err(p9::E_IO);
+        }
+        self.keymap = choice;
+        self.keymap_conn = conn;
+        Ok(())
+    }
+
+    /// The layout that is in force now, for whoever asks.
+    pub fn keymap_is(&mut self, layout: &lictor::layout::Layout, chosen: bool) {
+        self.keymap_name = layout.name().into();
+        self.keymap_title = layout.title().into();
+        if chosen { say!("tapestryd: keymap {}", self.keymap_name); }
     }
 
     fn apply_scale(&mut self, pct: u16, why: &str) {
@@ -10133,6 +10168,10 @@ impl Comp {
         }
         self.teardown_conn = None;
         self.session_conns.retain(|&(c, _)| c != conn_id);
+        // The next to log in types by the machine's own layout, as after a start.
+        if self.keymap_conn == Some(conn_id) && self.choose_keymap(Choice::System, None).is_err() {
+            say!("tapestryd: the keymap of a gone session stays: lictor did not take the machine's");
+        }
         // H-4d: the empties this conn split are reserved no longer -- they
         // are the principal's to host now (a restore tool exits after
         // tagging them). Nothing about the geometry changed, so the
@@ -18082,10 +18121,11 @@ impl Conn {
             let _ = core::fmt::write(
                 &mut s,
                 format_args!(
-                    "display {} {}\nscale {}\nsurfaces {}\nclock-rate {}\ntick {}\npanes {}\nfocused {}\nmenu {}\n",
+                    "display {} {}\nscale {}\nkeymap {} {} {}\nsurfaces {}\nclock-rate {}\ntick {}\npanes {}\nfocused {}\nmenu {}\n",
                     comp.gpu.width,
                     comp.gpu.height,
                     comp.scale,
+                    comp.keymap.word(), comp.keymap_name, comp.keymap_title,
                     comp.live_count(),
                     comp.clock_hz,
                     comp.tick,
@@ -20680,6 +20720,11 @@ impl Conn {
         let session_motion_verb = s.starts_with("motion ")
             && comp.session_declared(self.conn_id)
             && comp.conn_hosts(self.conn_id);
+        // TAPESTRY 18.4: the keyboard is the SEAT's too, on the same terms. The choice is a word;
+        // the layout itself comes out of the boot image or from the Mac, never from here.
+        let session_keymap_verb = s.starts_with("keymap ")
+            && comp.session_declared(self.conn_id)
+            && comp.conn_hosts(self.conn_id);
         // Vote 136: the determinism verbs meet their own gate, judged before
         // any arm runs -- so a refused caller sees E_PERM in every build,
         // never the stripped build's E_OPNOTSUPP.
@@ -20703,6 +20748,7 @@ impl Conn {
             && !session_scale_verb
             && !session_theme_verb
             && !session_motion_verb
+            && !session_keymap_verb
         {
             return Err(p9::E_PERM);
         }
@@ -20740,6 +20786,12 @@ impl Conn {
             let who = if self.peer_is_renderer() { "renderer" } else { "session" };
             comp.set_motion(on, who);
             return Ok(());
+        }
+        if let Some(word) = s.strip_prefix("keymap ") {
+            // Budgeted: each asks the broker, and two processes read a file.
+            self.layout_verb_budget()?;
+            let choice = Choice::parse(word.trim()).ok_or(p9::E_INVAL)?;
+            return comp.choose_keymap(choice, Some(self.conn_id));
         }
         if let Some(rest) = s.strip_prefix("scale ") {
             // `scale auto` re-derives (the declaration, else the EDID);

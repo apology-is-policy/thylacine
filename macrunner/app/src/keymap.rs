@@ -9,11 +9,17 @@ extern "C" {
     fn KBGetLayoutType(keyboard_type: i16) -> u32;
 }
 
-// Whether the keyboard that was last typed on is an ISO one (the tall Enter, a key beside left Shift).
+// The kind of the keyboard that was last typed on, by macOS's number.
+pub fn keyboard() -> u8 {
+    // SAFETY: it reads a value the system keeps.
+    unsafe { LMGetKbdType() }
+}
+
+// Whether that is an ISO one (the tall Enter, a key beside left Shift).
 pub fn iso_keyboard() -> bool {
     const ISO: u32 = u32::from_be_bytes(*b"ISO ");
-    // SAFETY: both read a value the system keeps; neither takes a pointer.
-    unsafe { KBGetLayoutType(LMGetKbdType() as i16) == ISO }
+    // SAFETY: it reads a value the system keeps, and takes no pointer.
+    unsafe { KBGetLayoutType(keyboard().into()) == ISO }
 }
 
 // The code for where a key is. On an ISO keyboard macOS reports the key left of 1 and the key beside
