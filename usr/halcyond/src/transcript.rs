@@ -1199,6 +1199,8 @@ pub struct Transcript {
     /// however it is kept, and the byte budget bounds its parts.
     parts: usize,
     max_cost: usize,
+    /// What the history may have itself while it stands still (`stand_still`), and no bound else.
+    still_cost: usize,
     max_lines_per_block: usize,
     /// The OPEN block's byte cap: the budget evicts only FROZEN blocks, so
     /// an open block that never freezes escapes it entirely (the H-3b round
@@ -1387,6 +1389,7 @@ impl Transcript {
             max_blocks,
             parts: 0,
             max_cost,
+            still_cost: usize::MAX,
             max_lines_per_block: max_lines.max(1),
             max_open_cost: open_cap(max_cost),
             seq: 0,
@@ -2259,7 +2262,7 @@ impl Transcript {
     }
 
     fn over_budget(&self) -> bool {
-        self.counted() > self.max_cost
+        self.counted() > self.max_cost || self.stored_cost > self.still_cost
     }
 
     fn enforce_budget(&mut self) {
@@ -3673,32 +3676,40 @@ impl Transcript {
     /// number of the tile count. The open block freezes if it alone exceeds
     /// the new open cap, so the eviction loop can reach it.
     pub fn set_max_cost(&mut self, max_cost: usize) {
+        if max_cost == self.max_cost {
+            return;
+        }
         self.max_cost = max_cost;
-        self.max_open_cost = open_cap(max_cost);
+        // One that stands still is cut for a share that is too small for it, and not for another one.
+        if self.still_cost == usize::MAX || self.counted() > max_cost {
+            self.max_open_cost = open_cap(max_cost);
+        }
         self.enforce_block_cap();
         self.enforce_budget();
         self.seq = self.seq.wrapping_add(1);
     }
 
-    /// A budget of what is there already, for as long as there is no memory for more. Nothing goes
-    /// for it now: [`Transcript::set_max_cost`] would freeze an open block that is past the smaller
-    /// cap and evict for what the freeze adds. Here that block freezes at its next line, and then
-    /// the oldest goes for it.
-    pub fn hold_max_cost(&mut self, max_cost: usize) {
-        self.max_cost = max_cost;
-        self.max_open_cost = open_cap(max_cost).max(self.open.cost + 1);
+    /// For as long as there is no memory for more the history has no more than `most`: what is there
+    /// already. A reader takes nothing of that: what they hold beside it there was memory for, and
+    /// it counts against the share alone. Nothing goes for it now: [`Transcript::set_max_cost`] would
+    /// freeze an open block that is past the smaller cap and evict for what the freeze adds. Here that
+    /// block freezes at its next line, and then the oldest goes for it. None: it grows again.
+    pub fn stand_still(&mut self, most: Option<usize>) {
+        self.still_cost = most.unwrap_or(usize::MAX);
+        let cap = open_cap(self.max_cost());
+        self.max_open_cost = if most.is_some() { cap.max(self.open.cost + 1) } else { cap };
         self.enforce_budget();
         self.seq = self.seq.wrapping_add(1);
     }
 
     /// This transcript's current content budget (its share of the session
-    /// scrollback budget). The caller bounds an inline-media raster against it
+    /// scrollback budget, or what it has while it stands still). The caller bounds an inline-media raster against it
     /// (I-47 F1): `enforce_budget` never evicts the last frozen block, so a
     /// single image block CAN exceed `max_cost` -- the caller must refuse an
     /// oversized image at inject so K image-panes cannot aggregate past the
     /// shared budget into a compositor OOM.
     pub fn max_cost(&self) -> usize {
-        self.max_cost
+        self.max_cost.min(self.still_cost)
     }
 
     /// The per-tile cap on the pre/table in-progress accumulators (each
@@ -3710,7 +3721,7 @@ impl Transcript {
     /// set_max_cost(1)) still admits a small transient; the floor never binds
     /// for a real tile (N <= MAX_PANES keeps max_cost/2 above it).
     fn transient_cap(&self) -> usize {
-        (self.max_cost / 2).max(OPEN_BLOCK_MAX_COST)
+        (self.max_cost() / 2).max(OPEN_BLOCK_MAX_COST)
     }
 
     /// The retained cost the budget bounds (the frozen blocks, the open one
@@ -6760,6 +6771,40 @@ mod tests {
         let ((), most, held) = crate::short::peak(|| c.t.remap_palette_with(&mut still, old, new));
         assert!(most < 4096 && held == 0, "{most} at most, {held} for good");
         assert_eq!(c.t.theirs(), still.left_alone_with());
+    }
+
+    /// There was memory for what a reader holds, and for what late rows leave to them: a history
+    /// that stands still has all that it had. Its share is for both.
+    #[test]
+    fn a_history_that_stands_still_does_not_pay_for_a_reader() {
+        let mut c = Tc1b::new();
+        for i in 0..8 {
+            let z = c.zone();
+            c.row(&alloc::format!("row {i} {}", "x".repeat(300)), z);
+            c.close();
+        }
+        let _still = c.t.still();
+        let stored = c.t.stored_cost();
+        c.t.stand_still(Some(stored));
+        c.t.set_held_beside(stored);
+        for i in 0..8 {
+            c.t.block_for_a_row(i).rev += 1;
+        }
+        c.t.enforce_budget();
+        assert!(c.t.theirs() > stored / 2, "premise");
+        assert_eq!((c.t.blocks_dropped(), c.t.stored_cost(), c.t.max_cost()), (0, stored, stored));
+        c.t.set_max_cost(c.t.counted() - 1);
+        assert_eq!(c.t.blocks_dropped(), 1, "the share");
+        c.t.set_max_cost(usize::MAX);
+        for _ in 0..3 {
+            let z = c.zone();
+            c.row(&"y".repeat(300), z);
+            c.close();
+        }
+        assert!(c.t.stored_cost() <= stored, "it grew");
+        assert_eq!(c.t.blocks_dropped(), 3, "what comes takes the place of the oldest");
+        c.t.stand_still(None);
+        assert!(c.t.max_cost() > stored);
     }
 
     #[test]

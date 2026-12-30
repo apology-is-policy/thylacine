@@ -158,9 +158,20 @@ pub fn ballast() -> usize {
     HEAP.ballast()
 }
 
-/// Whether what is there of the ballast is enough for a block of `bytes`.
-pub fn ballast_holds(bytes: usize) -> bool {
-    HEAP.ballast_holds(bytes)
+/// The bytes that what is there of the ballast lacks to be enough for a block of `bytes`.
+pub fn ballast_lacks(bytes: usize) -> usize {
+    HEAP.ballast_lacks(bytes)
+}
+
+/// So many bytes more for the ballast than are there, or none of them.
+pub fn more_ballast(bytes: usize) -> bool {
+    HEAP.more_ballast(bytes)
+}
+
+/// The ballast is to be enough for a block of `bytes` from now on. What it has beyond that goes
+/// back, and what it lacks nobody is asked for.
+pub fn size_ballast(bytes: usize) -> bool {
+    HEAP.size_ballast(bytes)
 }
 
 /// Whether the ballast is not whole: the heap was refused memory, or there was no

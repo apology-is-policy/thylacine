@@ -27,7 +27,7 @@ needed the operator.
 
 **What came out.** Normal mode opens again when the account of a session is at its limit. Text selection
 (ff0b4c873) had given it a still copy of the tile, and that was refused there, like a picture. The session's
-ballast has a second half now, for one reader. S29-819, and S29-820 found on the way.
+ballast has a second part now, for one reader. S29-819, and S29-820 and S29-821 found on the way.
 
 **How it was found.** `ls-halcyon-ballast` was red over another branch of mine, and then over main alike: "terminal 4
 does not say its rows". The scenario counts rows by reading the history. I had landed text selection without running it.
@@ -42,10 +42,22 @@ limit it is what somebody wants to do: see what the program said last. So the se
 given back before the copy is made, and nobody else can have it in between", and that was not true: a block of 256 KiB or
 more goes back to the account. It had not been true before either, in all three places that ask like that. The second form lays the
 ballast larger for as long as the copy takes. That closes the gap, and the heap needs no new way to allocate, only the
-question whether the ballast is enough. A control in `a_ballast_made_larger_for_a_copy_keeps_what_it_was_for` shows the old way losing the frame's part.
+question what the ballast lacks. A control in `a_ballast_made_larger_for_a_copy_keeps_what_it_was_for` shows the old way losing the frame's part.
 
-**What it costs.** 2 MiB more committed for each session at 1280x800, 3 at 1920x1080, 12 at 3840x2160, and pictures are held to that
-much less room.
+**What a review found in the second form.** Nothing that would have ended a session, and four things that had to be cured before it could land.
+The ballast was laid whole or not at all, so where a frame's part would have fitted there was none. A refused ask took all that the
+account had, for a moment. A reader was refused where there was room for what they lacked. And one who began to read at the limit pushed out
+the oldest of what they came to read: what they hold counted against a bound that had been taken without them (S29-821). The scenario had shown that: its
+second count of rows was lower than its first, 98 after 128, and it was green, because nothing compared the two. I had seen both numbers and not asked.
+The decisions are now in one place, over a trait, and a heap of four numbers tests them; the bound of a history that stands still is its own,
+apart from its share, and only the share counts a reader.
+
+**The first cure for that one was wrong too.** It moved the bound each time the tile reckoned with its reader. A late row makes the
+history copy a block that the reader has too, and the budget is enforced in that same step, before the tile hears of it: rows would have gone
+for that. A second bound inside the history needs no moving.
+
+**What it costs.** 4 MiB more committed for each session at 1280x800, 5 at 1920x1080, 14 at 3840x2160. The part was sized twice: 1 MiB beyond a
+frame's was enough for `seq`, by three in a hundred, and not for `yes`.
 
 **Still open.** A view with a colour for each letter asks for 5.5 to 30 MiB and is refused at the limit, and so is a second reader when the
 first has left too little. S29-820 was read in the code and not seen in a run.

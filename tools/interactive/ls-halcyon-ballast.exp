@@ -210,6 +210,7 @@ stands "at the limit" 3
 set still [rows_of "at the limit, later" $tile]
 if {$backs} { lc_step "the ballast was back meanwhile, so the two are not compared" }
 if {!$backs && [more $few $still]} { lc_fail "a history goes on growing while memory is short: $few rows, then $still" }
+if {!$backs && [more $still $few]} { lc_fail "reading a history while memory is short cost it rows: $few, then $still" }
 lc_pass "at its limit the session lives on its ballast and tells the user"
 
 foreach chord {meta_l+slash esc meta_l+equal meta_l+0 meta_l+t esc meta_l+n meta_l+3 meta_l+2 meta_l+f meta_l+f} {

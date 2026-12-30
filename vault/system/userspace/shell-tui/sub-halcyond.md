@@ -330,37 +330,42 @@ probes, one of which gives michael the level imperium.
 ## A refusal the session lives through (2026-12-26, S29-518)
 
 What the session leaves itself keeps its own heap going against its own pixels, and not against what others in the account
-take. So it lays a ballast at the start (`ballast::whole_for` the display: twice `bytes_for`, which is what a frame takes, a byte and a half a pixel and at least 2 MiB, S29-635 and S29-643; [[sub-thyla-heap]] lives on it when the kernel refuses the heap, and no surface or program of the account can have it first, S29-636; a display of another size has it laid to that)
+take. So it lays a ballast at the start (`ballast::parts_for` the display: `frame`, which is `bytes_for`, what a frame takes, a byte and a half a pixel and at least 2 MiB, S29-635 and S29-643, and `reader`, as much again and 2 MiB; [[sub-thyla-heap]] lives on it when the kernel refuses the heap, and no surface or program of the account can have it first, S29-636; a display of another size has it laid to that)
 and looks at it once a pass, behind `evict_if_full`, where nothing is borrowed. `halcyond::ballast::Ballast` is the
 state, without a clock or a system call of its own:
 
 - *Used*: the caches go, the user is told, and each tile stops growing. `Tile::stop_growing` makes the bound of the history
   what it has, at least 64 KiB, and that of the images what they have; the oldest go as new ones come, and nothing goes when
-  it begins (`Transcript::hold_max_cost`: the open block keeps its cap until its next line). No image is taken: the place
+  it begins (`Transcript::stand_still`: the open block keeps its cap until its next line). That bound is for the history alone; what a reader
+  holds beside it counts against its share, and costs it nothing here (S29-821). No image is taken: the place
   service answers `ENOMEM`, in the middle of one too. It is said again in
   every pass while there is no ballast, for the tiles that came meanwhile.
 - *Asked for again* in the next pass and after 10, 20, 40 ms and so on up to two seconds, or at once when the account's level
-  falls, as soon as there is room for it (S29-647). It is *back* only with room for it and a frame's part more (`Ballast::room`), what is there of it included. The heap's own trims fill it too, and a whole one without
+  falls, as soon as there is room for what it lacks (S29-647), or for what a frame's part lacks. It is *back* only when it is whole and the account has a frame's part left (`Ballast::beside`). The heap's own trims fill it too, and a whole one without
   that room is not back: the histories would grow at once by what the caches gave up.
 - *Back*: the tiles have their share of the budget again.
 - The user is told once of a shortage that comes and goes: not of a ballast that had been back for under ten seconds.
 
-Its second half is for one reader of a history (S29-819, 2026-12-30). `Tile::freeze` asks `aside::for_reader` for `reader_cost`, at least twice what the
-still copy takes. The answer is an `aside::Room` when the ballast holds that beyond a frame's part, or could be made larger by what it lacks; it is held until the
+Who may have how much of it `aside` decides, for the session's loop too (`aside::lay`): whole or else a frame's part, and never more asked for than
+the account has left; before a refusal the heap gives back what it has free, for a reader who has just left had some of it. The decisions are
+methods of `Parts` over a trait, `Heap`, and tested against a heap that is four numbers.
+
+Its second part is for one reader of a history (S29-819, 2026-12-30). `Tile::freeze` asks `aside::for_reader` for `reader_cost`, at least twice what the
+still copy takes. The answer is an `aside::Room` when the ballast holds that beyond a frame's part, or was given what it lacks; it is held until the
 copy is made and then gives the ballast its size again, so no other program has the bytes in between. Without one the tile stays in INS with
 `NO MEMORY TO READ THE HISTORY`. The console's reader (`conview::Reader::new`) asks in the same way, and a late row whose block a reader shares
-with `aside::for_row`, which leaves the whole ballast alone. Text and what `ls` colours fit (`a_reader_of_a_whole_display_fits_beyond_the_frame`);
+with `aside::for_row`, which leaves the whole ballast alone. Text, what `ls` colours and a history at its cap of rows with one letter each fit (`a_reader_of_a_whole_display_fits_beyond_the_frame`);
 a colour for each letter does not, nor a second reader when the first has taken too much.
 
 The wait ends at once when the heap has used the ballast in the pass before it, so the session does not sleep
 over it.
 
 Three touches are not the heap's. Once the first tile is up, `memory::have_own` ([[sub-libthyla-rs]]) commits the next MiB of the stack and the variables, and reads each page
-of the program's code and constants (`libthyla_rs::memory`, [[sub-libthyla-rs]]), if the account has room for that and for as much as the ballast is (`Ballast::bytes`);
+of the program's code and constants (`libthyla_rs::memory`, [[sub-libthyla-rs]]), if the account has room for that and for a frame's part more (`Ballast::beside`);
 if not, it is asked for again when there is a ballast again or the level falls.
 
 An image is held to `inlineaccum::ImageLimits`, worked out in every pass. `new` is for one whose header comes: the pane's share of the
-working budget, at least 64 Kpx, but no more than its image cache keeps and than the account has room for with as much left over as the ballast is; if
+working budget, at least 64 Kpx, but no more than its image cache keeps and than the account has room for with a frame's part left over; if
 that is not 64 Kpx, none, and the program hears `ENOMEM`. `kept`, what every pane keeps, is for one that is finished. An image's own bytes
 take of the room while they come, so held to `new` again the largest that fits was refused at its last byte (audit round 14).
 Without a ballast both are 0, and one that is half here ends too. Both of an image's

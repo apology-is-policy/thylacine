@@ -1659,7 +1659,9 @@ ballast is whole, and if not it gives up what it can and asks for what is missin
     alloc::ballast_used() -> bool         // some of it lacks
     alloc::ballast() -> usize             // the bytes of it that are there
     alloc::spare_vec(n) -> Option<Vec<T>> // for what the program can do without: never from the ballast
-    alloc::ballast_holds(bytes) -> bool   // whether what is there of it is enough for a block of `bytes`
+    alloc::ballast_lacks(bytes) -> usize  // what it lacks to be enough for a block of `bytes`
+    alloc::more_ballast(bytes) -> bool    // so many more for it than are there, or none
+    alloc::size_ballast(bytes) -> bool    // the size it is to have: what is beyond goes back, and nobody is asked for more
 
 ### Halcyon
 
@@ -1672,17 +1674,23 @@ them. A page that a running program maps is not taken back. The stack of its ser
 when the thread is made, as that of any `service_worker` is: 128 KiB, or no thread.
 
 The session lays in a byte and a half for each pixel of the display at the start, at least 2 MiB, so that a frame of all its
-tiles fits with a colour for every letter, however narrow the letters are, and as much again for a reader (below). It looks at the ballast once in each turn of its loop. When some of it is used:
+tiles fits with a colour for every letter, however narrow the letters are, and as much again and 2 MiB for a reader (below). When there is no room for all of it, a frame's part is laid. Before any of it is
+asked for the session reads what the account has left: the bytes come in steps, and a call that is refused at the last of
+them has taken for a moment what another program of the account was about to touch. When that is not enough, what the heap has free goes back first
+and it looks once more.
+
+It looks at the ballast once in each turn of its loop. When some of it is used:
 
 1. The caches go, as for a warning (section 19).
 2. What it lacks is asked for, after 10 ms, 20 ms and so on up to every two seconds, and at once when the account's
-   level falls, as soon as there is room for it: another program of the account may have that room next. The shortage
-   is over only when there is room for it and for a frame's part more, what is there of it included: with less, the caches that fill again would have
+   level falls, as soon as there is room for that: another program of the account may have it next. The shortage
+   is over only when it is whole and the account then has a frame's part left: with less, the caches that fill again would have
    it used at once. That holds for one that a trim has filled again too.
 3. Until then histories and images do not grow: each takes the size it has as its bound, at least 64 KiB for a history, and its
-   oldest rows go as new ones come. Nothing that is on the screen is lost, and no history is cut to make room. A
+   oldest rows go as new ones come. Nothing that is on the screen is lost, and no history is cut to make room, not for a reader
+   either: there was memory for what they hold, and it counts only against the share that a history has at all times (S29-821). A
    program that sends an image hears `ENOMEM`, also in the middle of one. With a ballast the limit an image is held to leaves
-   the account as much room as the ballast takes, and an image that is refused memory all the same is refused, and no more.
+   the account as much room as a frame's part takes, and an image that is refused memory all the same is refused, and no more.
    That limit is for the header of an image. Its own bytes lower the room while they come, so one that is finished is held only to
    what the panes keep.
 4. The user is told, and not again of a ballast that had been back for less than ten seconds.
@@ -1720,8 +1728,8 @@ the clipboard are asked for with `spare_vec`, which is refused as if there were 
 
 **Reading a history is not one of them** (S29-819, 2026-12-30). Normal mode opens over a still copy of the tile
 (HALCYON-INTERACTION-TRANSCRIPT, "The frozen view"), and that was asked for like a picture. So at the limit nobody could read what a program had said last,
-which is when one wants to. The second half of the ballast is for that copy (`aside::for_reader`): it may be made when the ballast holds what it asks for
-beyond a frame's part. If it does not, the ballast is made larger for as long as the copy takes, with what the account has, and without that the answer is no.
+which is when one wants to. The second part of the ballast is for that copy (`aside::for_reader`): it may be made when the ballast holds what it asks for
+beyond a frame's part. What it lacks for that the ballast is given for as long as the copy takes, from the account, and without that the answer is no.
 
 The copy is many blocks that cannot fail. Its bytes used to be asked for as one block that was given back before the first of them, and then
 they were anybody's in the account: had a program taken them in between, the copy would have lived on what the next frame needs, or ended the session.
@@ -1732,14 +1740,17 @@ What is asked for is at least twice what the copy takes. Measured, for a display
 
 | display | asked for | the reader's part |
 |---|---|---|
-| 1280x800 | 0.5 to 1.5 MiB | 2.0 MiB |
-| 1920x1080 | 0.9 to 2.1 MiB | 3.0 MiB |
-| 3840x2160 | 3.3 to 7.3 MiB | 11.9 MiB |
+| 1280x800 | 1.1 to 1.3 MiB | 4.0 MiB |
+| 1920x1080 | 1.6 to 2.7 MiB | 5.0 MiB |
+| 3840x2160 | 3.3 to 6.8 MiB | 13.9 MiB |
+
+The reader has an entry of 12 bytes for each row, so a history at its cap asks for more the shorter its rows are: 3.5 MiB at 1280x800 for the 120,000 rows
+of one letter that `yes` leaves.
 
 A view with a colour for each letter asks for 5.5 to 30 MiB. At the limit it is refused as before, and so is a second reader for whom
 the first has left too little: the tile stays as it is and its status bar says `NO MEMORY TO READ THE HISTORY`. While a reader is on the ballast some of
 it lacks, so the caches stay away, the histories do not grow and no picture is taken, until the reader leaves. The price is the
-second half itself, committed for as long as the session runs, and pictures that are held to that much less.
+second part itself, committed for as long as the session runs: 4 MiB at 1280x800, 5 at 1920x1080 and 14 at 3840x2160.
 
 ### A window's pixels
 

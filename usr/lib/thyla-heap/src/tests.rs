@@ -40,6 +40,8 @@ struct Mock {
     arena: usize,
     maps: Mutex<Vec<Map>>,
     decommitted: AtomicUsize,
+    // The largest of them.
+    at_once: AtomicUsize,
     reserves: AtomicUsize,
     // By page of the arena, and how many; under one lock.
     committed: Mutex<(Vec<bool>, usize)>,
@@ -62,6 +64,7 @@ impl Mock {
             arena,
             maps: Mutex::new(Vec::new()),
             decommitted: AtomicUsize::new(0),
+            at_once: AtomicUsize::new(0),
             reserves: AtomicUsize::new(0),
             committed: Mutex::new((std::vec![false; ARENA / PAGE], 0)),
             limit: AtomicUsize::new(usize::MAX),
@@ -196,6 +199,7 @@ impl Backend for Mock {
         unsafe { ptr::write_bytes(va as *mut u8, POISON, len) };
         self.uncommit(va, len);
         self.decommitted.fetch_add(len, Ordering::SeqCst);
+        self.at_once.fetch_max(len, Ordering::SeqCst);
         true
     }
 
@@ -919,24 +923,34 @@ fn a_ballast_made_larger_for_a_copy_keeps_what_it_was_for() {
     unsafe { h.dealloc(p, l) };
     m.leave(0);
     copied(&h, copy / 2);
-    assert!(!h.ballast_holds(frame), "{} left", h.ballast());
+    assert!(h.ballast_lacks(frame) > 0, "{} left", h.ballast());
 
     let (m, h) = heap(RESERVATION_LEN);
-    assert!(!h.ballast_holds(1) && h.lay_ballast(whole));
-    assert!(h.ballast_holds(whole) && !h.ballast_holds(whole + PAGE));
-    assert!(h.lay_ballast(frame + copy));
+    assert_eq!((h.ballast_lacks(1), h.ballast_lacks(0)), (PAGE + BESIDE, 0));
+    assert!(h.lay_ballast(whole));
+    assert_eq!((h.ballast_lacks(whole), h.ballast_lacks(whole + 1)), (0, PAGE));
+    assert_eq!(h.ballast_lacks(usize::MAX), usize::MAX);
+    let lacks = h.ballast_lacks(frame + copy);
+    assert!(lacks == 2 * MIB && h.more_ballast(lacks) && h.ballast_lacks(frame + copy) == 0);
     // Somebody else has the rest of the account, and the copy takes half of what was asked for.
     m.leave(0);
     let held = copied(&h, copy / 2);
-    assert!(h.ballast_used() && h.ballast_holds(frame + copy / 4), "{} left", h.ballast());
-    // It goes back to its size, and what it had more to the account.
-    assert!(h.lay_ballast(whole) && h.ballast() == whole + BESIDE && !h.ballast_used());
+    assert!(h.ballast_used() && h.ballast_lacks(frame + copy / 4) == 0, "{} left", h.ballast());
+    // It goes back to its size, and what it had more to the account, in steps: a thread that
+    // wants a block waits for one of them.
+    m.at_once.store(0, Ordering::SeqCst);
+    assert!(h.size_ballast(whole) && h.ballast() == whole + BESIDE && !h.ballast_used());
+    assert_eq!(m.at_once.load(Ordering::SeqCst), LAY_STEP);
     assert_eq!(h.footprint(), m.cost());
-    m.leave(0);
-    // Refused, it is as it was.
-    assert!(!h.lay_ballast(frame + copy) && h.ballast() == whole + BESIDE);
-    assert!(h.lay_ballast(whole) && !h.ballast_used());
-    assert!(h.lay_ballast(0) && h.ballast() == 0 && !h.ballast_used() && !h.ballast_holds(1));
+    // Refused, it is as it was, its size too.
+    m.leave(MIB);
+    assert!(!h.more_ballast(2 * MIB) && h.ballast() == whole + BESIDE && !h.ballast_used());
+    assert_eq!(h.footprint(), m.cost());
+    // A size alone asks for nothing.
+    assert!(h.size_ballast(2 * whole) && h.ballast() == whole + BESIDE && h.ballast_used());
+    assert!(h.more_ballast(MIB) && h.ballast() == whole + BESIDE + MIB && h.ballast_used());
+    assert!(!h.size_ballast(usize::MAX) && h.ballast() == whole + BESIDE + MIB);
+    assert!(h.lay_ballast(0) && h.ballast() == 0 && !h.ballast_used() && h.more_ballast(0));
     for (k, &(p, l)) in held.iter().enumerate() {
         unsafe {
             check(p, l.size(), k);

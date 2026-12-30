@@ -248,10 +248,10 @@ pub struct Tile {
     inks: Inks,
     pub media: crate::inlinecache::InlineCache,
     pub scrollback: Transcript,
-    /// What history and images may take together, and what they took when they
-    /// were told to stop growing, each.
+    /// What history and images may take together, and what the images took when both
+    /// were told to stop growing.
     allowance: usize,
-    stopped: Option<(usize, usize)>,
+    stopped: Option<usize>,
     pub mode: ScreenMode,
     /// OSC 0/2 title (the child's own; "" until it sets one).
     pub title: String,
@@ -988,22 +988,15 @@ impl Tile {
         if stop == self.stopped.is_some() {
             return;
         }
-        self.stopped = stop.then(|| (self.scrollback.counted().max(STILL_MIN_COST), self.media.bytes()));
+        self.stopped = stop.then(|| self.media.bytes());
+        self.scrollback.stand_still(stop.then(|| self.scrollback.stored_cost().max(STILL_MIN_COST)));
         self.share_out();
     }
 
     fn share_out(&mut self) {
         let half = self.allowance / 2;
-        let (text, images) = self.stopped.unwrap_or((half, half));
-        let cost = half.min(text);
-        if cost != self.scrollback.max_cost() {
-            if cost < half {
-                self.scrollback.hold_max_cost(cost);
-            } else {
-                self.scrollback.set_max_cost(cost);
-            }
-        }
-        if self.media.set_limit(half.min(images)) { self.lay_anew(); }
+        self.scrollback.set_max_cost(half);
+        if self.media.set_limit(half.min(self.stopped.unwrap_or(half))) { self.lay_anew(); }
     }
 
     /// Every block is laid anew for its height, those of a view too.
@@ -2215,7 +2208,7 @@ mod tests {
         assert_eq!(whole(&t), before, "nothing goes when it begins");
         t.stop_growing(true);
         t.set_content_budget(share / 2);
-        assert_eq!(t.scrollback.max_cost(), had, "a new share gives it no more");
+        assert_eq!((t.scrollback.max_cost(), whole(&t)), (had, before), "a new share gives it no more, and takes nothing");
         feed(&mut t, 4000);
         assert!(t.scrollback.stored_cost() <= had + OPEN_BLOCK_MAX_COST, "it grew to {}", t.scrollback.stored_cost());
         assert!(t.scrollback.rows_dropped() > before.0, "the oldest goes as new comes");
@@ -3827,19 +3820,28 @@ mod tests {
         }
     }
 
-    /// The part of the ballast that is a reader's is enough for a whole display of text, the
-    /// history behind it, and the colours that `ls` gives it.
+    /// The part of the ballast that is a reader's is enough for a whole display of text, for the colours
+    /// that `ls` gives it, and for a history at its cap behind it that is rows of one letter, as `yes` writes them.
     #[test]
     fn a_reader_of_a_whole_display_fits_beyond_the_frame() {
         let sheet = daylight_sheet(100);
         let name = |i| alloc::format!("\x1b[34mdirectory{i:02}\x1b[0m  \x1b[32mprogram{i:02}\x1b[0m  file{i:02}.txt  ");
         let ls = (0..60).map(name).collect::<String>() + "\r\n";
         for (cols, rows, w, h) in [(160, 45, 1280, 800), (240, 62, 1920, 1080), (480, 126, 3840, 2160)] {
-            for (what, bytes) in [("text", "0123456789 ".repeat(43 * 126) + "\r\n" + &"a line\r\n".repeat(3000)), ("ls", ls.repeat(130))] {
-                let d = Desk::new(&sheet, cols, rows, (w, h - 20), bytes.as_bytes());
+            for (what, bytes) in [("text", "0123456789 ".repeat(43 * 126)), ("ls", ls.repeat(130)), ("yes", "y\r\n".repeat(150_000))] {
+                // The history is the same on each, and the part the smallest here.
+                if what == "yes" && w != 1280 {
+                    continue;
+                }
+                let mut d = Desk::new(&sheet, cols, rows, (w, h - 20), b"");
+                d.t.set_content_budget(32 << 20);
+                d.print(bytes.as_bytes());
+                d.draw();
+                assert_eq!(d.t.scrollback.blocks_dropped() > 0, what == "yes", "premise: {what} at the cap");
                 let asked = d.t.reader_cost(d.t.frame.len());
                 let (_, takes, _) = crate::short::peak(|| d.t.copied());
-                let part = crate::ballast::whole_for(w as u32, h as u32) - crate::ballast::bytes_for(w as u32, h as u32);
+                let part = crate::ballast::parts_for(w as u32, h as u32).reader;
+                std::eprintln!("COST reader {what} at {w}x{h}: {asked} of {part}, {takes} taken, {} rows gone", d.t.scrollback.rows_dropped());
                 assert!(takes > 0 && 2 * takes <= asked as isize && asked <= part, "{what} at {w}x{h}: {asked} asked, {takes} taken, of {part}");
             }
         }
@@ -9820,6 +9822,38 @@ mod tests {
         assert!(blocks > 60 && d.t.scrollback.stored_cost() > STILL_MIN_COST, "premise: {blocks}");
         d.t.stop_growing(true);
         assert_eq!((d.t.scrollback.frozen_blocks().len(), d.t.scrollback.blocks_dropped()), (blocks, 0));
+    }
+
+    /// Nor does a reader who begins when it has stopped, on a long history and on one that has just
+    /// begun; and it does not grow for that when they leave.
+    #[test]
+    fn a_reader_of_a_history_that_stands_still_costs_it_nothing() {
+        let sheet = &inst_sheet();
+        for (lines, least) in [(30_000, false), (300, true)] {
+            let mut d = Desk::new(sheet, 40, 4, (400, 300), "a line\r\n".repeat(lines).as_bytes());
+            let had = |d: &Desk| (d.t.scrollback.stored_cost(), d.t.scrollback.frozen_blocks().len(), d.t.scrollback.blocks_dropped());
+            let was = had(&d);
+            assert!((was.0 < STILL_MIN_COST) == least && (least || was.1 > 60), "premise: {was:?}");
+            d.t.stop_growing(true);
+            let most = d.t.scrollback.max_cost();
+            for _ in 0..3 {
+                assert!(d.t.inspect());
+                assert_eq!((had(&d), d.t.reader.as_ref().unwrap().still.scrollback.blocks_dropped()), (was, 0));
+                assert!(d.t.scrollback.counted() > was.0, "premise: they hold something");
+                d.t.leave_inspection();
+                assert_eq!((had(&d), d.t.scrollback.max_cost()), (was, most));
+            }
+            // What comes pushes out the oldest, under a reader too.
+            for reads in [true, false] {
+                if reads {
+                    assert!(d.t.inspect());
+                }
+                d.print("a line\r\n".repeat(20_000).as_bytes());
+                d.t.leave_inspection();
+                assert!(d.t.scrollback.stored_cost() <= most + OPEN_BLOCK_MAX_COST, "{} of {most}", d.t.scrollback.stored_cost());
+            }
+            assert!(d.t.scrollback.blocks_dropped() > was.2);
+        }
     }
 
     /// The screen of a full-screen program is that alone: no badge of a command that failed
