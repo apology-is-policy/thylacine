@@ -126,6 +126,17 @@ another than before (`scrolled`; a program that says one line over and over): un
 comes the consumer takes the rows that left for the first ones of its grid
 ([[sub-halcyond]]), and without it the screen would lose them for good.
 
+**The frames of a line do not send the screen (operator, 2026-12-29).** `row`, `cell`, `obj`
+and `em` and their ends (`says_what_follows`) go out behind the rows that left, and the
+cells follow with the next record that waits for them. They only say what the cells behind
+them are, and a cell names the frame that it was written behind (`Cell::span`). A row of
+`ls -l` has two such frames and a table's row two and two more for each cell; while output
+scrolls nearly every row of the screen is another than before, so each frame cost nearly the
+whole screen (20,000 rows of `ls -l` at 150 x 50: 125 us a row and 39,611 bytes before, 15 us
+and 3,474 with this, on GitHub's arm64). A frame that begins or ends a block (`zone`,
+`table`, `hdr`, `pre`, `aside`), a point (`rule`, `mark`), and one that is not known still
+stand between the cells on their two sides, so the screen goes first.
+
 **A whole-screen erase is three records, in an order the tile depends on
 (TC-1, HALCYON 14.13).** The vt hands the erased screen over as ordinary `Scroll`
 boundaries (every row through the last with text), blanks, then reports

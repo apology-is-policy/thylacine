@@ -1488,6 +1488,19 @@ static bool cons_echoes_as_caret(u8 b) {
     return b < 0x20u && b != (u8)'\t';
 }
 
+// How many bytes the last letter of a line takes: 1 to 4, and 0 of an empty line. The
+// console is UTF-8. A letter that is not whole yet goes as one; what is no UTF-8 goes a
+// byte at a time. As `last_letter` in usr/lib/libthyla-rs/src/utf8.rs.
+static u32 cons_last_letter(const u8 *line, u32 len) {
+    for (u32 n = 1u; n <= len && n <= 4u; n++) {
+        u8 b = line[len - n];
+        if ((b & 0xc0u) == 0x80u) continue;
+        u32 whole = b > 0xf4u ? 1u : b >= 0xf0u ? 4u : b >= 0xe0u ? 3u : b >= 0xc2u ? 2u : 1u;
+        return n <= whole ? n : 1u;
+    }
+    return len > 0u ? 1u : 0u;
+}
+
 // Enqueue one entry to the RX ring under g_cons.lock. Returns true iff it was
 // actually enqueued (-> a data-Rendez wake is owed). On the empty->non-empty
 // edge it arms the LS-8a deferred poll-wake (poll_wake_pending) and sets
@@ -1642,9 +1655,9 @@ static bool cons_rx_take_locked(u8 byte, bool is_break, u32 marks,
             if (tio & CONS_ICANON) g_cons.line_len = 0u;
         } else if (tio & CONS_ICANON) {
             // Canonical (cooked) mode: assemble a line; deliver it on NL.
-            if (byte == 0x7fu || byte == 0x08u) {     // DEL / BS: erase one char
+            if (byte == 0x7fu || byte == 0x08u) {     // DEL / BS: erase one letter
                 if (g_cons.line_len > 0u) {
-                    g_cons.line_len--;
+                    g_cons.line_len -= cons_last_letter(g_cons.line, g_cons.line_len);
                     if (tio & CONS_ECHO) {            // visually erase: back, space, back
                         int columns = cons_echoes_as_caret(g_cons.line[g_cons.line_len]) ? 2 : 1;
                         for (int i = 0; i < columns; i++) {

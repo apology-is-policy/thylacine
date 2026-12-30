@@ -86,7 +86,7 @@ call) still refuses a shared range;
 decommit and the range detach both loop over, returning the slots it released.
 `burrow_lazy_resident_count` (what a mapping can cost an unmap, and the tests' reader) is O(1) (the pagemap keeps the count) and
 `burrow_lazy_footprint` adds the map's node pages to it.
-`burrow_image_resident_count(v)` / `burrow_image_strip(v, want)` are the FILE-side
+`burrow_image_resident_count(v)` / `burrow_image_strip(v, want, leaving)` are the FILE-side
 pair the Image cache's reclaim uses (the round-2 close, below): the resident
 count, and every resident page taken out of the map and freed, the Burrow left
 live, empty and cached.
@@ -181,7 +181,8 @@ deliberately so: it is the tripwire for a future caller that frees without it.
 ### Eager and sparse are two different lifetimes
 
 Two types hold **one contiguous chunk** in `pages` with an `order`; the free
-arm calls `free_pages` once. Four types hold a **sparse per-page slot table** --
+arm calls `free_pages_in_turns` once, which wipes it and offers the CPU as it goes
+([[sub-kernel-mm-phys]]). Four types hold a **sparse per-page slot table** --
 the pagemap `pm` ([[sub-kernel-pagemap]]; B-1a' replaced the flat `filepages`
 array), each slot absent until faulted in, its nodes allocated as slots fill and
 charged to the mapping address space for ANON_LAZY and CODE (uncharged for FILE, the
@@ -880,7 +881,7 @@ A chunk can be 256 MiB (`SYS_BURROW_ATTACH`), and a populate the whole budget.
 `burrow_create_anon` takes its block unzeroed and zeroes it 256 pages at a time
 (`pages_zero`), and `burrow_lazy_populate` fills page by page; both ask
 `sched_loop_pause` in between and answer a dying thread as they answer a full pool,
-with everything given back. So neither may be called under a spin lock.
+with everything given back (the block unwiped: it has had nothing but zeros written to it). So neither may be called under a spin lock.
 `SYS_BURROW_ATTACH` zeroed under `as->lock` until 2026-12-25, and every page fault
 of the process waited for it. It charges under the lock, makes the block without it,
 and takes it again to find a place and map. With no place left the block and the
@@ -1212,18 +1213,18 @@ re-fault. Its shape refusals are `-T_E_INVAL` now, its surgery's `-T_E_*`
 pass through, and `burrow_map_fixed` passes the owner as the payer.
 
 **The strip (the round-2 close; bounded at round 3).** `burrow_image_strip(v,
-want)` is the Image cache's reclaim on a FILE Burrow ([[sub-kernel-image]]):
+want, leaving)` is the Image cache's reclaim on a FILE Burrow ([[sub-kernel-image]]):
 `pagemap_take_next` by resident slot from 0 with `as = NULL` (a FILE map's
-nodes were never charged to a space), the nodes and the page freed OUTSIDE
-`v->lock` (leaf order), no COW put (FILE never shares a page), until `want`
-pages are freed or the map holds nothing (B-1a' audit F14: a pick costs what
+nodes were never charged to a space), the nodes and the pages strung on the
+caller's list through `page->next`, no COW put (FILE never shares a page), until `want`
+pages are taken or the map holds nothing (B-1a' audit F14: a pick costs what
 was asked, never a whole image; the next strip of the same image continues
 from the lowest slot left);
 the Burrow stays live and cached, so the next mapper's fault pages it in
 again from the pinned Spoor. The caller guarantees no mapping and no handle
 but the cache's can reach the map -- the {1,0} idleness the cache proves
-under its own lock -- which is what makes freeing a page nothing else names
-safe. No address space is refunded here: a FILE page's holders were refunded
+under its own lock -- which is what makes taking a page nothing else names
+safe. It frees them once it has let that lock go, for a free wipes (2026-12-29). No address space is refunded here: a FILE page's holders were refunded
 when their leaves went ([[sub-kernel-vma]]), and an idle image has none. The
 protect, the unmap and the decommit clear their leaves
 through `vma_uninstall_range_in`, and the detach's phase 2 through `vma_clear_one_in`, mapping by mapping,

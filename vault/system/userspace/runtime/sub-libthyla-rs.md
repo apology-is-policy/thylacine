@@ -42,6 +42,7 @@ code:
   - usr/lib/libthyla-rs/src/thread.rs
   - usr/lib/libthyla-rs/src/time.rs
   - usr/lib/libthyla-rs/src/torpor.rs
+  - usr/lib/libthyla-rs/src/utf8.rs
   - usr/lib/libthyla-rs/src/weft.rs
   - usr/lib/ninep/src/lib.rs
 audit: light
@@ -54,7 +55,7 @@ design:
   - "docs/UTOPIA-SHELL-DESIGN.md section 15"
   - "docs/ARCHITECTURE.md section 3.5"
 created: 2026-08-03
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## A hardware create's refusal says why (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -242,6 +243,12 @@ display dead for up to about 90 s).
 
 `Command` keeps `Stdio::Null` after a spawn, so each child of one command gets it; `Piped` and
 `File` are used up by the first, and the next inherits.
+
+- **`utf8::{last_letter, letters}`** (2026-12-30) -- for whoever edits a line of typed bytes:
+  how many bytes an erase takes, and how many letters there are to show. A letter that is not
+  whole yet goes as one, and what is no UTF-8 goes a byte at a time, the same as the kernel's
+  `cons_last_letter` ([[sub-kernel-cons]]). [[sub-corvus]]'s key prompt and [[sub-ptyfs]] use
+  them. A width on the screen is not their business: a sign two columns wide counts as one.
 
 ## Mechanism
 
@@ -894,6 +901,9 @@ shared page nor the fallback. It orders no DMA or device accesses.
   `Error::NoSpace` (28) for a full table; `territory::unmount` maps the value
   too (`InvalidArgument` when nothing is mounted) instead of answering
   `NotFound` for every failure. A bare -1 still reads as `InvalidArgument`.
+  Since 2026-12-29 one mount of a directory on itself is no `SymlinkLoop`:
+  with exactly `REPL | CREATE` it makes the directory's own entry, which takes
+  the creates of the union that later mounts make there (ARCH 9.5).
 
 - **`Stdio::Null` is `/dev/null`, opened by the spawn** (2026-12-25), for reading at the
   input and for writing at the outputs, in the caller's namespace; where that has no such

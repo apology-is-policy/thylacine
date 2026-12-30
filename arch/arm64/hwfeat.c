@@ -61,12 +61,32 @@ void hw_icache_aliasing_force_for_test(bool on) {
 }
 #endif
 
+// DCZID_EL0: DZP (bit 4) forbids DC ZVA, BS (bits 3:0) is log2 of the block in words. A CPU that
+// comes up lowers it before it runs any thread, and the one that brings it up runs only that.
+#define ZVA_NOT_ASKED 0xFFFFFFFFu
+static u32 g_zva_block = ZVA_NOT_ASKED;
+
+VISIBLE_IF_KERNEL_TESTS
+u32 hw_zva_meet(u32 so_far, u64 dczid) {
+    const u32 block = (dczid & (1u << 4)) ? 0u : 4u << (dczid & 0xFu);
+    return block < so_far ? block : so_far;
+}
+
+u32 hw_zva_block(void) {
+    const u32 block = __atomic_load_n(&g_zva_block, __ATOMIC_ACQUIRE);
+    return block == ZVA_NOT_ASKED ? 0u : block;
+}
+
 void hw_cpu_ident_detect(unsigned cpu) {
     if (cpu >= DTB_MAX_CPUS) return;
 
-    u64 midr, ctr;
+    u64 midr, ctr, dczid;
     __asm__ __volatile__("mrs %0, midr_el1" : "=r"(midr));
     __asm__ __volatile__("mrs %0, ctr_el0"  : "=r"(ctr));
+    __asm__ __volatile__("mrs %0, dczid_el0" : "=r"(dczid));
+    u32 zva = __atomic_load_n(&g_zva_block, __ATOMIC_RELAXED);
+    while (!__atomic_compare_exchange_n(&g_zva_block, &zva, hw_zva_meet(zva, dczid), true,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) { }
 
     // CTR_EL0.DminLine (bits 19:16) is log2 of the minimum D-cache line in
     // WORDS, so the line is (4 << DminLine) bytes — the same decode

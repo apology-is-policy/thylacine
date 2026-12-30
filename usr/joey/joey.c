@@ -7740,13 +7740,15 @@ static void sd_drain_start(struct sd_daemon *d, long rd) {
 // === The system's own disk (docs/SYSTEM-DISK-DESIGN.md) ===
 //
 // /goroot, /manual and most of /lib come from a disk that nobody writes to, with a stratumd of its own. The
-// pool stays the root. A directory of the system's that the pool has none of is mounted there whole. One that
-// both have is a union, the pool's first, and what both have below it is one again: a union is of one level,
-// so the pool's /lib/halcyon would hide the system's.
+// pool stays the root. Where a host owner may want a file of their own in front of the system's, the two are a
+// union: the pool's own directory first, mounted on itself so that it takes the creates, then the system's. A
+// union is of one level, so the pool's /lib/halcyon would hide the system's: each directory that the system has
+// below /lib and /etc gets one in the pool, and is a union again. The rest (/goroot) is the system's alone, and
+// is mounted whole.
 //
 // What is to be mounted is found out before the first mount, on the two bare trees: a walk through the
 // namespace would cross into what is mounted already.
-#define SYSDISK_BINDS 64u    // directories that the pool shares with the system; a host owner makes them by hand
+#define SYSDISK_BINDS 64u    // directories that the two disks share; tools/test-joey-sysdisk.py counts the system's
 #define SYSDISK_TOP   16u    // of these for the ones at the top, which the pool's below them cannot use up
 #define SYSDISK_DEPTH 8u
 #define SYSDISK_PATH  160u
@@ -7776,6 +7778,12 @@ static int sysdisk_left(const char *what, const char *where) {
 }
 static int sysdisk_below(const char *what, const char *where) {
     const char *const line[] = { "joey: the system's disk: ", what, where, ", so a directory in it hides the system's of that name\n" };
+    joey_put_line(line, sizeof(line) / sizeof(line[0]));
+    return 0;
+}
+// The pool has nothing there, and gets nothing: the system's is seen, through the union above it.
+static int sysdisk_alone(const char *what, const char *where) {
+    const char *const line[] = { "joey: the system's disk: ", what, where, ", so no file can go in front of the system's there\n" };
     joey_put_line(line, sizeof(line) / sizeof(line[0]));
     return 0;
 }
@@ -8156,8 +8164,14 @@ static int sysdisk_dots(const char *name, long el) {
     return (el == 1 && name[0] == '.') || (el == 2 && name[0] == '.' && name[1] == '.');
 }
 
-// A directory below `at`, to walk on from: -1 for none of that name (or for something else than a directory, a link
-// too), -2 when that cannot be told, -3 when `at` lets nobody like joey look for a name in it.
+static int disk_named(const char *name, long el, const char *want) {
+    long i = 0;
+    while (i < el && want[i] && name[i] == want[i]) i++;
+    return i == el && want[i] == 0;
+}
+
+// A directory below `at`, to walk on from: -1 for none of that name, -2 when that cannot be told, -3 when `at` lets
+// nobody like joey look for a name in it, -4 for something else than a directory, a link too.
 static long sysdisk_dir(long at, const char *name, unsigned long len) {
     struct t_stat st;
     long fd = t_open(at, name, len, T_OPATH | T_ONOFOLLOW);
@@ -8166,12 +8180,28 @@ static long sysdisk_dir(long at, const char *name, unsigned long len) {
     int known = t_fstat(fd, &st) == 0;
     if (known && (st.qid_type & 0x80u)) return fd;
     (void)t_close(fd);
-    return known ? -1 : -2;
+    return known ? -4 : -2;
+}
+
+// What becomes of a directory of the system's at the top. ALONE: it is mounted whole, unless the pool has something in
+// its own. MINE: a union with the pool's own. EACH: that, and so is each directory that the system has below it.
+enum sysdisk_how { SYSDISK_ALONE, SYSDISK_MINE, SYSDISK_EACH };
+static enum sysdisk_how sysdisk_top(const char *name, unsigned long el) {
+    static const struct { char name[8]; enum sysdisk_how how; } shared[] = {
+        { "lib", SYSDISK_EACH }, { "etc", SYSDISK_EACH }, { "manual", SYSDISK_MINE }, { "deck", SYSDISK_MINE },
+    };
+    for (unsigned int i = 0; i < sizeof(shared) / sizeof(shared[0]); i++)
+        if (disk_named(name, (long)el, shared[i].name)) return shared[i].how;
+    return SYSDISK_ALONE;
+}
+
+static int sysdisk_room(unsigned int depth) {
+    return g_sysdisk.n < (depth == 1 ? SYSDISK_BINDS : SYSDISK_BINDS - SYSDISK_TOP);
 }
 
 // 1 when there is no room for it. `depth` is 1 for a directory at the top.
 static int sysdisk_note(const char *path, unsigned long len, int whole, unsigned int depth) {
-    if (g_sysdisk.n >= (depth == 1 ? SYSDISK_BINDS : SYSDISK_BINDS - SYSDISK_TOP)) return 1;
+    if (!sysdisk_room(depth)) return 1;
     unsigned int i = g_sysdisk.n++;
     for (unsigned long k = 0; k <= len; k++) g_sysdisk.bind[i].path[k] = path[k];
     g_sysdisk.bind[i].len = (unsigned short)len;
@@ -8181,42 +8211,46 @@ static int sysdisk_note(const char *path, unsigned long len, int whole, unsigned
 
 static const char sysdisk_many[] = "the pool shares too many directories, at ";
 
-// The two behind each other, where nobody can say what the pool's has below it.
-static int sysdisk_blind(const char *what, const char *path, unsigned long len, unsigned int depth) {
-    return sysdisk_note(path, len, 0, depth) == 0 ? sysdisk_below(what, path) : sysdisk_left(sysdisk_many, path);
-}
+static int sysdisk_plan(long sys, long pool, char *path, unsigned long len, unsigned int depth, enum sysdisk_how how);
 
-static int sysdisk_plan(long sys, long pool, char *path, unsigned long len, unsigned int depth);
-
-// One name of the pool's below a directory that both have, or of the system's at the top (depth 0). What the system has
-// no directory for is the pool's own business, whatever it is. 1 when the names after it would say no more.
-static int sysdisk_name(long sys, long pool, char *path, unsigned long len, unsigned int depth,
+// One name below a directory that both have, or at the top (depth 0). What the system has no directory for is the
+// pool's own business, whatever it is. 1 when the names after it would say no more.
+static int sysdisk_name(long sys, long pool, char *path, unsigned long len, unsigned int depth, enum sysdisk_how how,
                         const char *name, unsigned long el) {
-    long s = sysdisk_dir(sys, name, el), p = -1;
-    if (s == -1) return 0;
+    static const char too_long[] = "a path is too long, in ", refused[] = "the pool takes no directory ";
+    long s = sysdisk_dir(sys, name, el);
+    if (s == -1 || s == -4) return 0;
     if (s < 0) return sysdisk_no("a directory of its own cannot be read, in ", path);
+    long p = sysdisk_dir(pool, name, el);
     int rc = 0;
-    if (len + 2 + el > SYSDISK_PATH) { rc = sysdisk_left("a path of the pool's is too long, in ", path); goto out; }
+    if (len + 2 + el > SYSDISK_PATH) {
+        rc = p == -1 && depth != 0 ? sysdisk_alone(too_long, path) : sysdisk_left(too_long, path);
+        goto out;
+    }
     unsigned long to = len;
     path[to++] = '/';
     for (unsigned long k = 0; k < el; k++) path[to++] = name[k];
     path[to] = 0;
-    p = sysdisk_dir(pool, name, el);
-    if (p >= 0) rc = sysdisk_plan(s, p, path, to, depth + 1);
-    else if (p == -3 && depth != 0) {   // whoever it keeps out finds the system's there, and nobody else does
+    if (p == -1) {   // a place for it, and none that nothing would be mounted at: it would hide the system's
+        if (!sysdisk_room(depth + 1)) {
+            rc = depth == 0 ? sysdisk_no("it has too many directories at its top, at ", path)
+                            : sysdisk_alone("it has too many directories, at ", path);
+            goto back;
+        }
+        long made = t_walk_create(pool, name, el, T_OREAD, T_WALK_CREATE_DMDIR | 0755u);
+        if (made < 0) { rc = depth == 0 ? sysdisk_left(refused, path) : sysdisk_alone(refused, path); goto back; }
+        (void)t_close(made);
+        p = sysdisk_dir(pool, name, el);
+    }
+    if (p >= 0) {
+        enum sysdisk_how below = depth == 0 ? sysdisk_top(name, el) : how == SYSDISK_ALONE ? SYSDISK_MINE : how;
+        rc = sysdisk_plan(s, p, path, to, depth + 1, below);
+    } else if (p == -3 && depth != 0) {   // whoever it keeps out finds the system's there, and nobody else does
         path[len] = 0;
         (void)sysdisk_below("the pool's own cannot be looked into: ", path);
         rc = 1;
-    } else if (p < -1) rc = sysdisk_left("the pool's own cannot be read: ", path);
-    else if (depth != 0) rc = sysdisk_left("the pool has something else at ", path);
-    else {   // the pool has none: a place for it, unless something else has the name
-        long made = t_walk_create(pool, name, el, T_OREAD, T_WALK_CREATE_DMDIR | 0755u);
-        if (made >= 0) {
-            (void)t_close(made);
-            if (sysdisk_note(path, to, 1, 1) != 0) rc = sysdisk_no("it has too many directories at its top, at ", path);
-        } else if (made == -17 /* -T_E_EXIST */) rc = sysdisk_left("the pool has something else at ", path);
-        else rc = sysdisk_left("the pool takes no directory ", path);
-    }
+    } else rc = sysdisk_left(p == -4 ? "the pool has something else at " : "the pool's own cannot be read: ", path);
+back:
     path[len] = 0;
 out:
     if (p >= 0) (void)t_close(p);
@@ -8224,37 +8258,39 @@ out:
     return rc;
 }
 
-// The directory `path` that both trees have, then each below it that both have, parents first. An empty one of the
-// pool's says nothing, and the system's is mounted whole there: joey makes such places itself. The top is no mount, and
-// goes by the system's entries, since the pool may have none of them; below, the pool's are looked at, which are few.
-// One of the pool's that does not say what is in it still goes in front of the system's, whose files are found by name
-// all the same; a list of the two is the first one's to refuse. -1 is a disk of the system's that cannot be read.
-static int sysdisk_plan(long sys, long pool, char *path, unsigned long len, unsigned int depth) {
-    static const char unlisted[] = "the pool's own cannot be listed: ";
-    if (depth == SYSDISK_DEPTH) return sysdisk_blind("the pool shares directories too deep down, at ", path, len, depth);
+// The directory `path` that both trees have, then each below it, parents first. The top is no mount. It and what is
+// EACH go by the system's names, and the pool gets what it has none of; the others go by the pool's, which are few. An
+// empty one of the pool's says nothing where the system's is ALONE: joey makes such places itself. One of the pool's
+// that does not say what is in it still goes in front of the system's, whose files are found by name all the same; a
+// list of the two is the first one's to refuse. -1 is a disk of the system's that cannot be read.
+static int sysdisk_plan(long sys, long pool, char *path, unsigned long len, unsigned int depth, enum sysdisk_how how) {
+    int its = depth == 0 || how == SYSDISK_EACH, noted = depth == 0;
+    if (!noted && how != SYSDISK_ALONE) {
+        if (sysdisk_note(path, len, 0, depth) != 0) return sysdisk_left(sysdisk_many, path);
+        noted = 1;
+    }
+    if (depth == SYSDISK_DEPTH) return sysdisk_below("the pool shares directories too deep down, at ", path);
     unsigned char *db = g_sysdisk.entries[depth];
-    long list = t_open(depth ? pool : sys, ".", 1, T_OREAD), dn = 0;
-    if (list < 0) return depth ? sysdisk_blind(unlisted, path, len, depth) : sysdisk_no("its top cannot be read", "");
-    int rc = 0, any = depth == 0;
-    while (rc == 0 && (dn = t_readdir(list, db, sizeof(g_sysdisk.entries[depth]))) > 0) {
+    long list = t_open(its ? sys : pool, ".", 1, T_OREAD), dn = list < 0 ? -1 : 0;
+    int rc = 0;
+    while (rc == 0 && list >= 0 && (dn = t_readdir(list, db, sizeof(g_sysdisk.entries[depth]))) > 0) {
         for (long off = 0, el; rc == 0 && off + 24 <= dn; off += 24 + el) {
             el = (long)db[off + 22] | ((long)db[off + 23] << 8);
             const char *name = (const char *)db + off + 24;
             if (off + 24 + el > dn) break;
             if (sysdisk_dots(name, el)) continue;
-            if (!any) {
-                any = 1;
+            if (!noted) {
+                noted = 1;
                 if (sysdisk_note(path, len, 0, depth) != 0) { (void)t_close(list); return sysdisk_left(sysdisk_many, path); }
             }
-            rc = sysdisk_name(sys, pool, path, len, depth, name, (unsigned long)el);
+            rc = sysdisk_name(sys, pool, path, len, depth, how, name, (unsigned long)el);
         }
     }
-    (void)t_close(list);
+    if (list >= 0) (void)t_close(list);
     if (rc != 0) return rc < 0 ? rc : 0;
-    if (dn < 0 && depth == 0) return sysdisk_no("its top cannot be read", "");
-    if (dn < 0) return any ? sysdisk_below(unlisted, path) : sysdisk_blind(unlisted, path, len, depth);
-    if (any) return 0;
-    return sysdisk_note(path, len, 1, depth) == 0 ? 0 : sysdisk_left(sysdisk_many, path);
+    if (dn < 0 && its) return sysdisk_no(depth ? "a directory of its own cannot be listed: " : "its top cannot be read", path);
+    if (!noted && sysdisk_note(path, len, dn == 0, depth) != 0) return sysdisk_left(sysdisk_many, path);
+    return dn < 0 ? sysdisk_below("the pool's own cannot be listed: ", path) : 0;
 }
 
 // === A pool that is new (docs/SYSTEM-DISK-DESIGN.md 7.2) ===
@@ -8278,12 +8314,6 @@ static unsigned long pool_len(const char *name) {
     return n;
 }
 
-static int pool_named(const char *name, long el, const char *want) {
-    long i = 0;
-    while (i < el && want[i] && name[i] == want[i]) i++;
-    return i == el && want[i] == 0;
-}
-
 // 1 for a directory with nothing in it but perhaps `but`, 0 for one that has something, -1 when that cannot be told.
 static int pool_is_empty(long at, const char *but) {
     unsigned char *db = g_sysdisk.entries[0];
@@ -8294,7 +8324,7 @@ static int pool_is_empty(long at, const char *but) {
         for (long off = 0, el; empty && off + 24 <= dn; off += 24 + el) {
             el = (long)db[off + 22] | ((long)db[off + 23] << 8);
             const char *name = (const char *)db + off + 24;
-            empty = off + 24 + el <= dn && (sysdisk_dots(name, el) || pool_named(name, el, but));
+            empty = off + 24 + el <= dn && (sysdisk_dots(name, el) || disk_named(name, el, but));
         }
     (void)t_close(list);
     return dn < 0 ? -1 : empty;
@@ -8368,19 +8398,34 @@ static int sysdisk_look(long sys, long pool, const char *version, long n) {
     static char path[SYSDISK_PATH];
     if (pool_fill(pool, version, n) != 0) return -1;
     path[0] = 0;
-    return sysdisk_plan(sys, pool, path, 0, 0);
+    return sysdisk_plan(sys, pool, path, 0, 0, SYSDISK_ALONE);
 }
 
-// After it. The initrd's lib/ goes in front of what is at /lib then, so this comes before that.
+// The pool's own directory at `path`, on itself: it replaces nothing that is to be seen, and takes the creates of the
+// union that the system's makes with it.
+static long sysdisk_mine(const char *path, unsigned long len) {
+    long own = t_open(T_WALK_OPEN_FROM_ROOT, path, len, T_OPATH);
+    if (own < 0) return own;
+    long rc = t_mount(path, len, own, T_MREPL | T_MCREATE);
+    (void)t_close(own);
+    return rc;
+}
+
+// After it, parents first: a path is looked for in the pool's own directory before the system's, so both names of
+// sysdisk_mine's mount lead to the pool's. The initrd's lib/ goes in front of what is at /lib then, so this comes
+// before that.
 static int sysdisk_bind(long sys) {
     unsigned int whole = 0;
     for (unsigned int i = 0; i < g_sysdisk.n; i++) {
         const char *path = g_sysdisk.bind[i].path;
-        long src = t_open(sys, path + 1, g_sysdisk.bind[i].len - 1u, T_OPATH);
-        long rc = src < 0 ? src : t_mount(path, g_sysdisk.bind[i].len, src, g_sysdisk.bind[i].whole ? T_MREPL : T_MAFTER);
+        unsigned long len = g_sysdisk.bind[i].len;
+        int all = g_sysdisk.bind[i].whole;
+        long src = t_open(sys, path + 1, len - 1u, T_OPATH);
+        long rc = src < 0 ? src : all ? 0 : sysdisk_mine(path, len);
+        if (rc == 0) rc = t_mount(path, len, src, all ? T_MREPL : T_MAFTER);
         if (src >= 0) (void)t_close(src);
         if (rc != 0) return sysdisk_no("no mount at ", path);
-        whole += g_sysdisk.bind[i].whole;
+        whole += (unsigned int)all;
     }
     char a[24], b[24];
     const char *const line[] = { "joey: the system's disk is in the tree: ", itoa_dec((long)whole, a, sizeof(a)),
@@ -8388,6 +8433,26 @@ static int sysdisk_bind(long sys) {
                                  " behind the pool's own OK\n" };
     joey_put_line(line, sizeof(line) / sizeof(line[0]));
     return 0;
+}
+
+// /bin/sh, for whoever asks for one: its directory goes behind the programs of /bin (UM-6). With a system disk it is
+// taken from there: in the tree /lib/shcompat is the pool's own directory, which sysdisk_bind has put in front, and a
+// mount takes that one alone. So a shell of somebody's own is found in /lib/shcompat, and does not change /bin.
+static void bin_shim(long sys) {
+    static const char at[] = "/lib/shcompat";
+    const char *line = "joey: UM-6 /bin/sh shim SKIPPED (no /lib/shcompat)\n";
+    long src = sys >= 0 ? t_open(sys, at + 1, sizeof(at) - 2, T_OPATH)
+                        : t_open(T_WALK_OPEN_FROM_ROOT, at, sizeof(at) - 1, T_OPATH);
+    if (src >= 0) {
+        long rc = t_mount("/bin", 4, src, T_MAFTER);
+        (void)t_close(src);
+        long sh = rc == 0 ? t_open(T_WALK_OPEN_FROM_ROOT, "/bin/sh", 7, T_OPATH | T_ONOFOLLOW) : -1;
+        if (sh >= 0) (void)t_close(sh);
+        line = rc != 0 ? "joey: UM-6 /bin/sh shim t_mount(/bin MAFTER) FAILED\n"
+             : sh < 0  ? "joey: UM-6 /bin/sh shim FAILED: no sh in it\n"
+                       : "joey: UM-6 /bin/sh shim mount OK (union /bin: devramfs + shcompat)\n";
+    }
+    joey_put_line(&line, 1);
 }
 
 #if THYLA_BOOT_PROBES
@@ -10843,17 +10908,17 @@ static int joey_main(void) {
 
             if (up.sys_root >= 0) {
                 if (sysdisk_bind(up.sys_root) != 0) return 1;
-                (void)t_close(up.sys_root);
             }
 
             // B-1d (ARCH 6.5 "Dynamic loading"): /lib becomes a Plan 9 union,
             // the initrd's lib/ (libc.so, which every dynamic program names as
             // its interpreter, and the loader's plugins) in FRONT of the disk's
             // /lib, which stays searched as the covered directory -- ndb,
-            // aurora, dosbox-x, beacon and shcompat still resolve (the UM-6
-            // open below is the first to go through the union). No member is
-            // MCREATE, so a create directly in /lib is refused (Plan 9); the
-            // device creates nothing there -- the pool is populated host-side.
+            // aurora, dosbox-x and beacon still resolve. A create
+            // directly in /lib goes to the pool's own /lib, for whoever may
+            // write there, when the system's files have a disk of their own
+            // (sysdisk_bind); without one no member is MCREATE, and the create
+            // is refused (Plan 9).
             // An image without the LLVM fork has no lib/ (checked pre-pivot)
             // and leaves the disk's alone.
             if (lib_src_h >= 0) {
@@ -10880,19 +10945,8 @@ static int joey_main(void) {
             // Design D re-anchors the absolute target -> /viv/abin MPHENO_LINUX
             // busybox. SOFT: no /lib/shcompat (no busybox tarball) -> /bin stays
             // the single devramfs member, unchanged (no /bin/sh, as before).
-            {
-                long shsrc = t_open(T_WALK_OPEN_FROM_ROOT, "/lib/shcompat", 13, T_OPATH);
-                if (shsrc < 0) {
-                    t_putstr("joey: UM-6 /bin/sh shim SKIPPED (no /lib/shcompat)\n");
-                } else {
-                    if (t_mount("/bin", 4, shsrc, T_MAFTER) != 0) {
-                        t_putstr("joey: UM-6 /bin/sh shim t_mount(/bin MAFTER) FAILED\n");
-                    } else {
-                        t_putstr("joey: UM-6 /bin/sh shim mount OK (union /bin: devramfs + shcompat)\n");
-                    }
-                    (void)t_close(shsrc);
-                }
-            }
+            bin_shim(up.sys_root);
+            if (up.sys_root >= 0) (void)t_close(up.sys_root);
 
 #if THYLA_BOOT_PROBES
             // === /capacity-probe vouchers (MM-2c) ===
