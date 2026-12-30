@@ -1,4 +1,4 @@
-From f6c6e7d059ae4ca39c3835ea076aaae695bb645b Mon Sep 17 00:00:00 2001
+From 4e307fa939a054c44b12f5dc439d6ace1ac4590d Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
 Date: Mon, 28 Dec 2026 08:06:53 +0100
 Subject: [PATCH] thylacine: B-6 two processes that can name nothing
@@ -226,6 +226,7 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  .../platform/network/curl/CurlContext.cpp     |   5 +
  .../network/curl/PublicSuffixStoreCurl.cpp    |  30 ++
  Source/WebCore/storage/StorageMap.h           |   2 +
+ .../service/context/ServiceWorkerFetch.cpp    |   3 +-
  .../workers/service/server/SWServer.cpp       | 142 ++++-
  .../WebCore/workers/service/server/SWServer.h |   7 +
  .../service/server/SWServerJobQueue.cpp       |  50 ++
@@ -344,7 +345,7 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  .../thylacine/WebProcessMainThylacine.cpp     |  46 +-
  .../thylacine/WebProcessThylacine.cpp         | 116 +++++
  Tools/PagePaint/pagepaint.cpp                 |  58 ++-
- 143 files changed, 6816 insertions(+), 178 deletions(-)
+ 144 files changed, 6818 insertions(+), 179 deletions(-)
  create mode 100644 Source/WebKit/Shared/thylacine/KernelCall.h
  create mode 100644 Source/WebKit/Shared/thylacine/LinuxStandIns.cpp
  create mode 100644 Source/WebKit/Shared/thylacine/OwnOrigin.h
@@ -1124,6 +1125,21 @@ index 5e18fdbb33..3835cd1c88 100644
  
      bool isShared() const { return !m_impl->hasOneRef(); }
  
+diff --git a/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp b/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp
+index 0c8fc55652..872170d0ab 100644
+--- a/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp
++++ b/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp
+@@ -214,8 +214,9 @@ void dispatchFetchEvent(Ref<Client>&& client, ServiceWorkerGlobalScope& globalSc
+     };
+     auto event = FetchEvent::create(*globalScope.globalObject(), eventNames().fetchEvent, WTF::move(init), Event::IsTrusted::Yes);
+     if (isServiceWorkerNavigationPreloadEnabled) {
+-        globalScope.addFetchEvent({ connectionIdentifier, fetchIdentifier }, event.get());
++        // addFetchEvent can deliver a preload response immediately.
+         event->setNavigationPreloadIdentifier(fetchIdentifier);
++        globalScope.addFetchEvent({ connectionIdentifier, fetchIdentifier }, event.get());
+     }
+ 
+     CertificateInfo certificateInfo = globalScope.certificateInfo();
 diff --git a/Source/WebCore/workers/service/server/SWServer.cpp b/Source/WebCore/workers/service/server/SWServer.cpp
 index 8a6ba590e4..9c8d4a2fe5 100644
 --- a/Source/WebCore/workers/service/server/SWServer.cpp

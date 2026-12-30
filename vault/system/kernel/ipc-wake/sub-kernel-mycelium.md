@@ -9,7 +9,7 @@ guarded-by: [inv-i5, inv-i32]
 validated-by: [spec-mycelium, spec-handles, gate-smp]
 locks: []
 created: 2026-12-22
-updated: 2026-12-24
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -162,7 +162,9 @@ eleven things: a path, a relative path, the environment, a program, a child, a s
 shared and private memory over its budget, the system console, a capability, and a session with a
 file server that it plays itself over two pipes. The plain one must reach them all and the
 confined one none. Neither may write or pass on the memory it was given for reading, nor open the
-file it was given again, whose control is a directory in the parent. A third leg kills a parent and waits for its confined child to
+file it was given again, whose control is a directory in the parent. Under the names of the
+browser's two processes the same program asks from their place instead (`page.rs`,
+[[sub-webkit]]); joey never starts it so. A third leg kills a parent and waits for its confined child to
 be gone.
 The probe starts itself once with a variable in its environment, so that the confined
 child has something to be without, and also sends files with the library's combined calls,

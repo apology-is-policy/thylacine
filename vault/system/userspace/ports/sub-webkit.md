@@ -814,6 +814,7 @@ under `thylacine/`.
   every top origin that is no website's. `WebSWServerConnection::{isOfThis, registrationForThis, workerForThis}` and `SWServerToContextConnection::workerOfThisSite` stand wherever a registration, a worker or a job is looked up by its number, for the
   numbers are counters; `FinishFetchingScriptInServer` takes the script of its own job.
   Only an HTTP or HTTPS site receives a first-party grant. The disk cache partitions requests by the first party even if a page asks to turn partitioning off.
+  `dispatchFetchEvent` gives the event its navigation preload identifier before `addFetchEvent` can deliver a response that has already arrived.
   `WebSWServerConnection::createFetchTask` uses the registration's client origin for a cache route. `ServiceWorkerFetchTask::fromNavigationPreloader` requires
   a live connection to the worker asked about the load and the same process on the request. The network process checks the worker and derives the sender's origin
   before delivery to a client. `MessagePortChannelRegistry::mayHandOver` claims the pending sender for each open port on both service worker message paths and on shared worker requests.
