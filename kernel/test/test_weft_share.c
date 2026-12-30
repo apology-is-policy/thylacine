@@ -38,10 +38,12 @@
 #include <thylacine/dma_handle.h>   // G-2: the weave mint + kobj live count
 #include <thylacine/errno.h>
 #include <thylacine/exec.h>
+#include <thylacine/image.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/proc.h>
 #include <thylacine/retain.h>
 #include <thylacine/sched.h>
+#include <thylacine/smp.h>
 #include <thylacine/types.h>
 #include <thylacine/vdso.h>
 #include <thylacine/vma.h>
@@ -52,6 +54,7 @@
 #include "../../mm/phys.h"          // the pool, parked full
 #include <thylacine/syscall.h>
 #include <thylacine/thread.h>
+#include "../../arch/arm64/gic.h"       // a claim on another CPU
 #include "../../arch/arm64/fault.h"     // M102: the refill tests' synthetic touch
 
 #define WEFT_TEST_VA 0x12000000ull
@@ -2164,6 +2167,42 @@ void test_weft_enters_the_pool_once(void) {
     capacity_reclaim_restore_for_test();
     if (parked) capacity_pool_unpark_for_test(parked);
     TEST_ASSERT(error == NULL, error);
+    struct page *p = alloc_user_cache_page(account_root());
+    if (p) free_pages(p, 0);
+    TEST_ASSERT(p, "a cache has a page again after the searches");
+}
+// Two claims of one buffer, and room for one: the other comes in behind the question that the first was
+// refused, and before the count by which its search ends. The buffer is in the pool all the same.
+static struct { struct KObj_DMA *k; u32 plan; bool in; } g_last;
+static void the_other_claims(void) {
+    capacity_reclaim_spare_asked_for_test(NULL);
+    capacity_pool_unpark_for_test(g_last.plan);
+    g_last.in = kobj_dma_enter_pool(g_last.k);
+}
+void test_weft_a_claim_beside_the_last_look_counts(void) {
+    u32 tries = 0, room;
+    bool in, quiet;
+    capacity_reclaim_only_for_test(NULL);
+    capacity_reclaim_spare_for_test(0);
+    do {
+        int err = 0;
+        g_last.k = kobj_dma_create_weave(PAGE_SIZE, &err);
+        if (!g_last.k) break;
+        g_last.plan = (u32)kobj_dma_plan_pages(PAGE_SIZE);
+        g_last.in   = false;
+        test_pool_leave(0);
+        capacity_reclaim_spare_asked_for_test(the_other_claims);
+        in    = kobj_dma_enter_pool(g_last.k);
+        room  = capacity_pool_pages() - capacity_pool_charged();
+        kobj_dma_unref(g_last.k);
+        quiet = test_pool_back();
+    } while (!quiet && ++tries < TEST_POOL_TRIES);
+    capacity_reclaim_restore_for_test();
+    TEST_ASSERT(g_last.k, "a buffer");
+    TEST_ASSERT(quiet, "premise: a pool that nobody else moves");
+    TEST_ASSERT(g_last.in, "premise: another claim, when the first has been refused");
+    TEST_ASSERT(in, "it is in the pool, by the other claim");
+    TEST_EXPECT_EQ(room, 0u, "and once");
 }
 // Each step of the reclaim can give as little as one page, so a thread that is to die goes no
 // further than the step it is in: the look for the pool's size, the charge, and what is set aside

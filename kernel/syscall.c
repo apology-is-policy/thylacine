@@ -7650,6 +7650,14 @@ static s64 sys_note_mask_handler(u64 new_mask, u64 old_mask_out_va) {
 // SVC handlers are the thin current_thread() wrappers (the
 // sys_pipe_for_proc pattern).
 
+// Nothing maps `b`, and all of it is wiped as it goes: never under the space's lock. The space pays
+// until that is done, or its threads could hold as much again meanwhile.
+static s64 attach_refused(struct Proc *p, struct Burrow *b, u32 npages, s64 rc) {
+    if (b) burrow_unref(b);
+    proc_page_uncharge(p, npages);
+    return rc;
+}
+
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     if (!p)                                          return -1;
@@ -7691,12 +7699,9 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     struct Burrow *b = burrow_create_anon(length, proc_resource_exempt(p));
 
     const bool lives = addrspace_lock_change(p->as);
-    if (!lives) spin_lock(&p->as->lock);    // to give the charge back
     if (!b || !lives) {
-        if (b) burrow_unref(b);
-        proc_page_uncharge(p, npages);
-        spin_unlock(&p->as->lock);
-        return -T_E_NOMEM;              // the pool refused: the cap's verdict (audit F10)
+        if (lives) spin_unlock(&p->as->lock);
+        return attach_refused(p, b, npages, -T_E_NOMEM);    // the pool refused: the cap's verdict (audit F10)
     }
 
     // Pick a free VA — first-fit in the burrow-attach window. The gap is
@@ -7705,10 +7710,8 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     u64 vaddr;
     if (vma_find_gap(p, length, EXEC_USER_BURROW_BASE,
                      EXEC_USER_BURROW_TOP, &vaddr) != 0) {
-        burrow_unref(b);
-        proc_page_uncharge(p, npages);
         spin_unlock(&p->as->lock);
-        return -1;
+        return attach_refused(p, b, npages, -1);
     }
 
     // burrow_map installs the VMA (vma_alloc → burrow_acquire_mapping,
@@ -7718,10 +7721,8 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     // burrow_map failure the construction handle is the only reference;
     // burrow_unref frees the Burrow (mapping_count still 0).
     if (burrow_map(p, b, vaddr, length, VMA_PROT_RW) != 0) {
-        burrow_unref(b);
-        proc_page_uncharge(p, npages);
         spin_unlock(&p->as->lock);
-        return -1;
+        return attach_refused(p, b, npages, -1);
     }
     // #131/#132: stamp the payer BEFORE dropping the construction handle, so
     // the record exists for every path that can later settle this region --

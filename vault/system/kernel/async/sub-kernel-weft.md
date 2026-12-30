@@ -629,6 +629,8 @@ outside the pool enters it (`kobj_dma_enter_pool`, [[sub-kernel-hwcap]]), and on
 share up. `weft.nothing_from_the_reserve` has both kinds one page short, one page short with something to reclaim, with
 room, and for an exempt caller, and a buffer that is in the pool already mapped once more with not a page left there.
 `weft.enters_the_pool_once` has a weave of two blocks, and a second claim of it that comes while the first looks for room.
+`weft.a_claim_beside_the_last_look_counts` has the second take the last room when the first has been refused and is about
+to be told so: the first asks once more (2026-12-30).
 `weft.unmapped_before_its_entry` (S29-700) has the sibling that unmaps a ring between the
 look of `SYS_WEFT_SHARE` and the entry in the table.
 

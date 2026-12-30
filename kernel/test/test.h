@@ -209,12 +209,27 @@ bool test_kthread_join_free(struct Thread *t, volatile bool *exited);
 // exited, or never readied. One that is running, or asleep without having
 // exited, is not freed: false, the test failed, and the sweep judges it.
 bool test_kthread_claim_free(struct Thread *t);
+// The pool with room for `pages` more at the most, until test_pool_back: false when another thread moved
+// one of its counts meanwhile, or what is charged to it is not what it was, since what others gave back
+// or took was room or took some, and the test does it again.
+#define TEST_POOL_TRIES 100u
+void test_pool_leave(u32 pages);
+__attribute__((warn_unused_result))
+bool test_pool_back(void);
+// The same for a test that has others move them: how often they did.
+u32 test_pool_back_moves(void);
+// Every block of 2 to the `least` pages and more there is, outside the pool, and all of them back.
+struct page;
+struct page *test_hoard(unsigned least);
+void test_hoard_back(struct page *all);
 // Does a long syscall give its CPU away? test_beside_start, called inside it by a
 // thread that exits when its test is over, marks the caller as in a syscall, queues
-// a kernel thread on its CPU, pins it there and asks for the CPU, as the tick would
+// a kernel thread on its CPU, pins both there and asks for the CPU, as the tick would
 // when the caller's slice is up. Nothing preempts a syscall and no peer may take a
 // pinned thread, so test_beside_ran turns true only when the caller has yielded.
-// test_beside_end joins the thread; false if it never ran.
+// test_beside_end joins the thread; false if it never ran. test_beside_does, before the
+// start, says what the thread does once it has run; it may offer the CPU itself.
+void test_beside_does(void (*does)(void));
 bool test_beside_start(void);
 bool test_beside_ran(void);
 bool test_beside_end(void);
