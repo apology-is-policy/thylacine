@@ -40,6 +40,8 @@ Branch corona/picture-waits, on top of text selection. Opus 5.6.
 
 **What a guest said** (the Pi, final form with the new `view`). `ls-halcyon-clipboard-uploads` is green: 981 pictures in two tiles, none refused, while ten texts went through the clipboard. `ls-halcyon-session-short` was red at first, by itself: it left 12 MiB and wanted the memory to set a picture's limit, but a session with the clipboard's service sets memory aside for that and allows a picture less from the start. It would have turned red on the day the clipboard goes on by default. It reckons what it leaves from the session's own limit now.
 
+On the Mac the service's own fixture (`service-wire`) ran twice over one image, with the service of 668d6cfd9 and with the one of corona/interaction-rows, which has the fault: over that one it ends at "a picture was refused, or taken in, over finished ones", with the cure every leg passes, and `service-capacity` with it.
+
 **What stays.** A request to cancel a write that waits is read after that write. The next pass of the UI ends both.
 
 ## 2026-12-30 -- Main: the browser's engine paints its first pages on Thylacine
