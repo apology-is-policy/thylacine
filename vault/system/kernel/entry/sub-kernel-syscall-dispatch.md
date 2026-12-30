@@ -25,7 +25,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-28
+updated: 2026-12-30
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -315,7 +315,9 @@ at one of the session's two ends
 ([[dec-2026-10-18-create-speaks-for-a-session-end]], IDENTITY-DESIGN 9.7 M7):
 the server stamps a create with its session's credential, never the caller's,
 so anyone else's create would be recorded as an end's.
-`dev9p_create_admits(src, principal_id)` ([[sub-kernel-ninep-dev9p]]) answers
+`dev9p_create_admits(src, principal_id, caps)` ([[sub-kernel-ninep-dev9p]]; an
+authority that overrides every mode is admitted where both ends are the system's,
+since 2026-12-29) answers
 it before the `/srv` branch and answers true for every other Dev, so a service
 post is unaffected. The parent's stat block now runs where the Dev enforces rwx
 OR the create is not admitted, and the refusal joins the W|X one: -T_E_ACCES,
@@ -1605,6 +1607,11 @@ staging buffers are private by construction. Three shared concerns:
   takes the payment record with it, and a claim taken before a non-final drop
   could only be put back through a pointer another holder's final drop may
   already have freed.
+- **An attach that is refused gives its pages back first, and the charge after them.**
+  `attach_refused` is what each refusal of `sys_burrow_attach_for_proc` behind the charge
+  ends in. The last drop of the region wipes every page of it ([[sub-kernel-mm-phys]]), up to
+  256 MiB, so it runs outside the address-space lock; and the space pays until the drop has
+  returned, or its other threads could hold as much again while the pages are wiped.
 
 - **A claim is taken before the lock and settled after the drop** (MM-2,
   [[sub-kernel-retention]]). `sys_dma_map_for_proc`, the shared arm of the file map,
@@ -2887,6 +2894,13 @@ address and an empty payload, so no user memory is read), and the KERNEL_TESTS
 hook `viv_sock_pin_hook_for_test`, which runs a test's stand-in peer thread
 between an arm's row read and its pin.
 
+
+## A refused eager attach frees behind the lock (2026-12-29)
+
+`SYS_BURROW_ATTACH` (37) makes its memory, up to 256 MiB, before it takes `as->lock` to place it, and can be refused then: the
+space ends, the window has no gap, or the space has no mapping left. The Burrow's last reference goes after the unlock on
+each of the three, for a free wipes ([[sub-kernel-mm-phys]]): under the lock that was some 4 ms of one CPU without a
+switch on the development Mac, as often as a program asked with its window full. Witness: `long_loops.a_refused_attach_is_wiped_unlocked`, which counts the locks held.
 
 ## Lazy reservations share one core, and it merges (2026-10-19, B-3e vote 2)
 

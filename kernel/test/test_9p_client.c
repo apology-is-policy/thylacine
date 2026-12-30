@@ -4717,6 +4717,20 @@ void test_9p_client_loom_create_session_ends(void) {
     p9_client_set_ends(fx_client(), 0x2222u, 0x3333u);
     who->caps = CAP_DAC_OVERRIDE;
     DM_MKDIR(l, -(s32)T_E_ACCES, "CAP_DAC_OVERRIDE at neither end: -EACCES");
+
+    // (4b) It is admitted where both ends are the system, as the host owner is, and
+    // only there. No other right is, though the parent's mode lets this creator write.
+    p9_client_set_ends(fx_client(), PRINCIPAL_SYSTEM, PRINCIPAL_SYSTEM);
+    DM_MKDIR(l,   0, "DAC override, both ends the system: MKDIR reaches the wire");
+    DM_MKNOD(l,   0, "DAC override, both ends the system: MKNOD reaches the wire");
+    DM_SYMLINK(l, 0, "DAC override, both ends the system: SYMLINK reaches the wire");
+    who->caps = CAP_HOSTOWNER;
+    DM_MKDIR(l,   0, "host owner, both ends the system: MKDIR reaches the wire");
+    who->caps = CAP_CHOWN | CAP_KILL | CAP_POST_SERVICE | CAP_POWER;
+    DM_MKDIR(l, -(s32)T_E_ACCES, "imperium's other rights, both ends the system: -EACCES");
+    p9_client_set_ends(fx_client(), PRINCIPAL_SYSTEM, 0x3333u);
+    who->caps = CAP_DAC_OVERRIDE;
+    DM_MKDIR(l, -(s32)T_E_ACCES, "DAC override, a home's session: -EACCES");
     who->caps = 0;
 
     // (5) A session never stamped admits no create; and PRINCIPAL_INVALID never

@@ -3061,8 +3061,8 @@ void test_demand_page_idle_image_reclaimed_under_pressure(void) {
 // request. An exempt overshoot (the pool charged past its size by the TCB) is
 // folded in: one scan of the cache frees what the allocation is short by,
 // rather than one scan per page of the overshoot -- each of those under the
-// faulter's address-space lock. No more than 512 pages go in one scan, for the
-// cache's lock is held through it.
+// faulter's address-space lock. No more than 256 pages go in one scan, for each is
+// wiped, and that behind the cache's lock.
 void test_demand_page_reclaim_asks_for_the_shortfall(void) {
     (void)image_cache_evict_idle_for_test();      // start from no idle image
     struct Proc *p = make_proc();
@@ -3099,17 +3099,67 @@ void test_demand_page_reclaim_asks_for_the_shortfall(void) {
     TEST_EXPECT_EQ(capacity_pool_charged(), pool + n - 1, "over-full");
     const u64 r0  = image_cache_reclaims_for_test();
     const u64 rp0 = image_cache_reclaimed_pages_for_test();
+    phys_wipes_watch_for_test(true);
     struct page *pg = alloc_user_pages(0, 0, /*exempt=*/false);
+    phys_wipes_watch_for_test(false);
     TEST_ASSERT(pg != NULL, "served at the overshoot");
-    TEST_EXPECT_EQ(image_cache_reclaims_for_test(), r0 + 2,
-                   "TWO reclaim calls, of 512 pages and of the rest: not one, and not one per page");
-    TEST_EXPECT_EQ(image_cache_reclaimed_pages_for_test(), rp0 + n - 1,
-                   "and they freed what the charge was short by: these and the node over the first 512");
+    TEST_EXPECT_EQ(phys_wipes_pages_for_test(), n, "each page is wiped, and the node");
+    TEST_EXPECT_EQ(phys_wipes_locks_for_test(), 1u, "on one CPU, and under no lock");
+    TEST_EXPECT_EQ(image_cache_reclaims_for_test(), r0 + 3,
+                   "THREE reclaim calls, of 256 pages twice and of the rest: not one, and not one per page");
+    TEST_EXPECT_EQ(image_cache_reclaimed_pages_for_test(), rp0 + n,
+                   "and they freed what the charge was short by: 513 and the node over the first 512");
     TEST_EXPECT_EQ(burrow_image_resident_count(v), 1u, "so the image keeps a page");
     TEST_EXPECT_EQ(capacity_pool_charged(), pool, "at the edge");
     free_pages(pg, 0);
     capacity_pool_unpark_for_test(room + n - 1);
     TEST_ASSERT(image_cache_evict_idle_for_test() >= 1, "evicted at the end");
+}
+
+// Where the pages lie far apart each fault's have a node of their own, which is wiped as they are: a
+// strip counts the nodes, so that a step of the reclaim is no longer than it says.
+void test_demand_page_a_strip_counts_the_nodes(void) {
+    enum { FAR = PAGEMAP_NODE_ENTRIES, PLACES = 8, OF_THEM = 6 };
+    (void)image_cache_evict_idle_for_test();
+    struct Proc *p = make_proc();
+    TEST_ASSERT(p != NULL, "proc_alloc failed");
+    g_rev_read_fail = false;
+    struct Spoor *s = spoor_alloc(&g_rev_test_dev);
+    TEST_ASSERT(s != NULL, "spoor_alloc");
+    const size_t size = (size_t)PLACES * FAR * ONE_PAGE;
+    struct Burrow *v = image_lookup_or_create(s, 0, size, /*exec=*/false, BURROW_FILE_LIMIT_UNKNOWN,
+                                              NULL, false);
+    TEST_ASSERT(v != NULL, "image_lookup_or_create");
+    TEST_EXPECT_EQ(burrow_map(p, v, USER_VA, size, VMA_PROT_READ), 0, "burrow_map R");
+    bool in = true;
+    for (u32 i = 0; i < PLACES; i++) {
+        struct fault_info fi;
+        make_fi(&fi, USER_VA + (u64)i * FAR * ONE_PAGE, /*is_write=*/false, /*is_instr=*/false);
+        in = in && userland_demand_page(p, &fi) == FAULT_HANDLED;
+    }
+    drop_proc(p);
+    burrow_unref(v);
+    const u32 had = burrow_image_resident_count(v);
+    const u32 want = OF_THEM * (had / PLACES);                  // a fault reads ahead: so many at a place
+    struct page *leaving = NULL;
+    capacity_step_begin();
+    const u32 said = burrow_image_strip(v, want, &leaving);     // idle, and nobody else runs
+    const u32 pages = had - burrow_image_resident_count(v);
+    u32 left = 0;
+    while (leaving) {
+        struct page *pg = leaving;
+        leaving = pg->next;
+        pg->next = NULL;
+        free_pages(pg, 0);
+        left++;
+    }
+    capacity_step_end();
+    const bool evicted = image_cache_evict_idle_for_test() >= 1;
+    TEST_ASSERT(in && evicted && had >= PLACES && had % PLACES == 0,
+                "fixture: an idle image with as many pages at each place, far apart");
+    TEST_ASSERT(pages > 0 && left > pages, "control: nodes go with them");
+    TEST_EXPECT_EQ(said, left, "it says all that it took");
+    TEST_ASSERT(left >= want && left <= want + PAGEMAP_MAX_DEPTH, "and took no more than it was asked for");
 }
 
 // B-1a' audit F17: an abort that is neither a translation, an access-flag nor

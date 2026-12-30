@@ -27,3 +27,7 @@ device = ["dep:libthyla-rs"]
 corvus = { path = "../corvus", default-features = false }
 corvus-crypto = { path = "../lib/corvus-crypto" }
 libthyla-rs = { path = "../lib/libthyla-rs", optional = true }
+
+[dev-dependencies]
+# The screen that the tests look at the pages on.
+vt = { path = "../lib/vt" }

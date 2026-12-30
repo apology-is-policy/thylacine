@@ -66,6 +66,48 @@ void test_slub_kmem_smoke(void) {
         "phys_free_pages drift: free count not restored after kmem smoke");
 }
 
+static u64 obj_mark(size_t i) { return 0x4F424A4543540000ull | (u64)i; }
+static bool obj_marked(volatile u64 *w, size_t n) {
+    for (size_t i = 0; i < n; i++) w[i] = obj_mark(i);
+    return w[n - 1u] == obj_mark(n - 1u);
+}
+static size_t obj_marks(const volatile u64 *w, size_t n) {
+    size_t left = 0;
+    for (size_t i = 0; i < n; i++) left += w[i] == obj_mark(i);
+    return left;
+}
+
+// An object that is free holds nothing of whoever had it, in its cache as in a page of its own.
+// Beside each one another stays, so that its page is not given back and wiped for that.
+void test_slub_what_comes_back_is_wiped(void) {
+    static const size_t size[] = { 8, 16, 64, 1024, 2048, 3 * PAGE_SIZE };
+    const char *bad = NULL;
+    for (u32 i = 0; i < sizeof size / sizeof size[0] && !bad; i++) {
+        void *stays = kmalloc(size[i], 0);
+        u64 *w = kmalloc(size[i], 0);
+        if (!stays || !w || !obj_marked(w, size[i] / 8u)) bad = "fixture: two objects of a size";
+        kfree(w);
+        if (!bad && obj_marks(w, size[i] / 8u)) bad = "what kfree takes back keeps its marks";
+        kfree(stays);
+    }
+    struct kmem_cache *c = kmem_cache_create("wiped-typed", 200, 8, 0);
+    void *stays = c ? kmem_cache_alloc(c, 0) : NULL;
+    u64  *w     = c ? kmem_cache_alloc(c, 0) : NULL;
+    const bool typed = stays && w && obj_marked(w, 25);
+    kmem_cache_free(c, w);
+    const size_t left = typed ? obj_marks(w, 25) : 0;
+    u64 *again = c ? kmem_cache_alloc(c, KP_ZERO) : NULL;
+    bool zero = again != NULL;
+    for (u32 i = 0; zero && i < 25; i++) zero = again[i] == 0;
+    kmem_cache_free(c, again);
+    kmem_cache_free(c, stays);
+    if (c) kmem_cache_destroy(c);
+    TEST_ASSERT(bad == NULL, bad);
+    TEST_ASSERT(typed, "fixture: a cache of its own");
+    TEST_EXPECT_EQ(left, 0u, "an object of a cache keeps its marks");
+    TEST_ASSERT(zero, "one that is asked for zeroed is, its first word too");
+}
+
 // RW-1 A-F1 regression: a near-SIZE_MAX kmalloc must fail, not wrap.
 // Pre-fix, `(n + PAGE_SIZE - 1) >> PAGE_SHIFT` wrapped for n within
 // PAGE_SIZE-1 of SIZE_MAX, so the large path computed pages ~ 0,

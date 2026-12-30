@@ -23,7 +23,7 @@ design:
   - "docs/ARCHITECTURE.md section 13"
   - "docs/VIRTIO-PCI-DESIGN.md"
 created: 2026-08-02
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## A refused create says why (2026-12-14, operator votes M84, M89, M90)
 
@@ -111,7 +111,8 @@ code to inspect, and the property holds because of what allocation already means
 Buffers are zeroed on allocation, for two reasons that are stated separately: so a
 driver bug cannot leak a previous user's bytes through descriptor padding, and so
 a client's first view of a shared surface cannot be another surface's stale
-pixels.
+pixels. A block that goes back is wiped as well, as every page is
+(`free_pages_in_turns`, [[sub-kernel-mm-phys]]); one that is set aside for a device that may still write is not.
 
 Where a board keeps memory for its devices, a plain buffer comes from there
 (`dma_create_uncached`, [[sub-kernel-devmem]]) and the cursors of that region are the partition. It is one
@@ -250,7 +251,7 @@ client's BAR keeps answering. Full MEM-decode disable is deferred to the last
 unreference, once the last hostmem Burrow (hence the last client mapping) is
 gone.
 
-**Who pays (MM-1, MM-2 step (f)).** `dma_create_body` charges the caller's account for the whole order of every buddy block, outside the capacity pool, and `free_pages` refunds each. A GPU buffer without a voucher is in the pool all the same, asked as for a program (S29-701, `skein.gpu_buffer_asks_the_pool`), because it is made for a client. What the compositor makes for itself is a weave (S29-706). `kobj_dma_enter_pool` puts any other object there before a program maps it (SYS_WEFT_MAP), every block and once: it is charged and marked in one hold of the account tree's lock, and the reclaim runs between two tries, with no lock held (`weft.enters_the_pool_once`). A block that names no account yet is a voucher's, in the call that allocates it, and its pages are in the pool with the voucher. Both charges offer the CPU between two steps of the reclaim (`capacity_reclaim_in_turn`, [[sub-kernel-mm-phys]]). `dma_create_body` asks the account for all of them at once (`account_admit` with `kobj_dma_plan_pages`), before the first is allocated and zeroed, and a limit on the account refuses the object with ENOMEM ([[sub-kernel-accounts]]). Idle program images and cached files give their pages back before a block is refused (`alloc_pages_reclaiming`, [[sub-kernel-mm-phys]]). A block that cannot be had gives back what no block carries yet. A limit can also refuse the handle, which is a claim on the buffer ([[sub-kernel-retention]]), and the caller then still has the buffer. A weave or a GPU buffer that a voucher pays for is made without a sponsor (`kobj_dma_create_funded`), and `kobj_dma_spend` puts its blocks on the payer once the handle stands ([[sub-kernel-voucher]]). `kobj_dma_plan_pages` says beforehand what an object will take; `dma_map.plan_is_what_an_object_takes` holds it to `dma_create_body`'s blocks.
+**Who pays (MM-1, MM-2 step (f)).** `dma_create_body` charges the caller's account for the whole order of every buddy block, outside the capacity pool, and `free_pages` refunds each. A GPU buffer without a voucher is in the pool all the same, asked as for a program (S29-701, `skein.gpu_buffer_asks_the_pool`), because it is made for a client. What the compositor makes for itself is a weave (S29-706). `kobj_dma_enter_pool` puts any other object there before a program maps it (SYS_WEFT_MAP), every block and once: it is charged and marked in one hold of the account tree's lock, and the reclaim runs between two tries, with no lock held (`weft.enters_the_pool_once`), and once more at the end, for another claim may have put it there with the last room (`weft.a_claim_beside_the_last_look_counts`). A block that names no account yet is a voucher's, in the call that allocates it, and its pages are in the pool with the voucher. Both charges offer the CPU between two steps of the reclaim (`capacity_search_on`, [[sub-kernel-mm-phys]]). `dma_create_body` asks the account for all of them at once (`account_admit` with `kobj_dma_plan_pages`), before the first is allocated and zeroed, and a limit on the account refuses the object with ENOMEM ([[sub-kernel-accounts]]). Idle program images and cached files give their pages back before a block is refused (`alloc_pages_reclaiming`, [[sub-kernel-mm-phys]]). A block that cannot be had gives back what no block carries yet. A limit can also refuse the handle, which is a claim on the buffer ([[sub-kernel-retention]]), and the caller then still has the buffer. A weave or a GPU buffer that a voucher pays for is made without a sponsor (`kobj_dma_create_funded`), and `kobj_dma_spend` puts its blocks on the payer once the handle stands ([[sub-kernel-voucher]]). `kobj_dma_plan_pages` says beforehand what an object will take; `dma_map.plan_is_what_an_object_takes` holds it to `dma_create_body`'s blocks.
 
 **And who keeps it (MM-2).** The maker pays for the blocks; whoever can keep them alive also has a
 claim on the object, `KObj_DMA.retain` ([[sub-kernel-retention]]): each handle, the maker's own

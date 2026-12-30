@@ -61,6 +61,9 @@ void buddy_free_region(struct buddy_zone *zone, paddr_t start_pa, paddr_t end_pa
 // is no longer on any free list.
 struct page *buddy_alloc(struct buddy_zone *zone, unsigned order);
 
+// Whether the zone has all of these at one moment: for each order, how many pages in blocks of it.
+bool buddy_has(struct buddy_zone *zone, const u32 pages[MAX_ORDER + 1]);
+
 // Free a 2^order page block back to the zone. Iteratively merges with
 // the buddy at order, order+1, ... up to MAX_ORDER as long as the
 // buddy is also PG_FREE at the same order.

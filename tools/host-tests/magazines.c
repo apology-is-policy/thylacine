@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #define NCPUS 4
+#define MAX_ORDER 18
 #define PG_KERNEL 0x4u
 /* MAGAZINE_DEFINES */
 typedef uint32_t u32;
@@ -65,6 +66,9 @@ static struct page *buddy_alloc(struct zone *z,unsigned order) {
     pthread_mutex_lock(&z->lock);
     if(z->nfree>0)p=z->free[--z->nfree];
     pthread_mutex_unlock(&z->lock);return p;
+}
+__attribute__((unused)) static bool buddy_has(struct zone *z,const u32 *pages) {
+    (void)pages;pthread_mutex_lock(&z->lock);bool has=z->nfree>0;pthread_mutex_unlock(&z->lock);return has;
 }
 static _Thread_local int t_cpu;
 static unsigned smp_cpu_idx_self(void) {return (unsigned)t_cpu;}
@@ -148,8 +152,22 @@ static bool scene(int parked,void (*gap)(void)) {
     magazines_drain_all();
     return ran;
 }
+#ifndef NO_FINDS
+// Who only asks whether a last try would find one is told of the pages a peer has parked, and of none.
+static bool finds(int parked) {
+    while(g_nowned<g_pool){int n=g_nowned;own();if(g_nowned==n)return false;}
+    t_cpu=2;for(int i=0;i<parked;i++)page_put(g_owned[--g_nowned]);
+    t_cpu=0;if(mag_finds_last(0)!=(parked>0))g_scenes++;
+    while(g_nowned)give();
+    magazines_drain_all();
+    return true;
+}
+#else
+static bool finds(int parked) {(void)parked;return true;}
+#endif
 static bool scenes(void) {
-    return scene(8,NULL)      // a peer has parked pages: the drain brings them
+    return finds(8)&&finds(0)
+        && scene(8,NULL)      // a peer has parked pages: the drain brings them
         && scene(0,give)      // the only page comes back in the gap: into the zone, not a magazine
         && scene(8,own);      // a peer allocates in the gap: it takes one page, not half a magazine
 }

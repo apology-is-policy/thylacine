@@ -41,6 +41,7 @@ use objc2_quartz_core::{CADisplayLink, CALayer, CAMetalDrawable, CAMetalLayer};
 
 use crate::display::{pixels, Display, Input, Memory, Order, Pixels, Place, Pointer, Rect, UiInfo};
 use crate::keymap;
+use crate::layout;
 use crate::saved::Free;
 use crate::script::{Hand, Mouse, Step};
 use crate::surfaces::{Frame, Surface};
@@ -1985,6 +1986,9 @@ impl GuestView {
     // `code` is the event's key code. Where that key is depends on the keyboard, and is settled
     // when it goes down.
     fn key(&self, code: u16, down: bool) {
+        if down {
+            layout::typed();
+        }
         let sent = {
             let mut held = self.ivars().held.borrow_mut();
             if down {

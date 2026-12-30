@@ -184,3 +184,14 @@ struct page *mag_alloc_last(unsigned order) {
     __atomic_fetch_sub(&g_mag_short, 1u, __ATOMIC_RELAXED);
     return p;
 }
+
+bool mag_finds_last(unsigned order) {
+    u32 one[MAX_ORDER + 1] = { 0 };
+    one[order] = 1u << order;
+    if (buddy_has(&g_zone0, one)) return true;
+    __atomic_fetch_add(&g_mag_short, 1u, __ATOMIC_RELAXED);
+    magazines_drain_all();
+    const bool has = buddy_has(&g_zone0, one);
+    __atomic_fetch_sub(&g_mag_short, 1u, __ATOMIC_RELAXED);
+    return has;
+}

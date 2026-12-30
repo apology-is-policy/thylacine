@@ -472,7 +472,8 @@ struct p9_client {
     // The session's two ends (IDENTITY-DESIGN 9.7 M7): the principal the server
     // authenticates (a /srv conn's opener, or a caller-supplied transport's
     // attacher) and the /srv poster (PRINCIPAL_INVALID for a caller-supplied
-    // transport). A create through the session is admitted only to one of them
+    // transport). A create through the session is admitted only to one of them,
+    // or to whoever holds an authority over every file where both are the system
     // (dev9p_create_admits). Stamped once by the attach path before the root
     // Spoor publishes, like `cape`, never flipped; a client never stamped holds
     // PRINCIPAL_INVALID in both and admits no create.

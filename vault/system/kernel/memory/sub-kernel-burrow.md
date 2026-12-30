@@ -9,7 +9,7 @@ guarded-by: [inv-i7, inv-i32, inv-i44]
 validated-by: [spec-burrow, spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-burrow]
 created: 2026-08-02
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -86,7 +86,7 @@ call) still refuses a shared range;
 decommit and the range detach both loop over, returning the slots it released.
 `burrow_lazy_resident_count` (what a mapping can cost an unmap, and the tests' reader) is O(1) (the pagemap keeps the count) and
 `burrow_lazy_footprint` adds the map's node pages to it.
-`burrow_image_resident_count(v)` / `burrow_image_strip(v, want)` are the FILE-side
+`burrow_image_resident_count(v)` / `burrow_image_strip(v, want, leaving)` are the FILE-side
 pair the Image cache's reclaim uses (the round-2 close, below): the resident
 count, and every resident page taken out of the map and freed, the Burrow left
 live, empty and cached.
@@ -181,7 +181,8 @@ deliberately so: it is the tripwire for a future caller that frees without it.
 ### Eager and sparse are two different lifetimes
 
 Two types hold **one contiguous chunk** in `pages` with an `order`; the free
-arm calls `free_pages` once. Four types hold a **sparse per-page slot table** --
+arm calls `free_pages_in_turns` once, which wipes it and offers the CPU as it goes
+([[sub-kernel-mm-phys]]). Four types hold a **sparse per-page slot table** --
 the pagemap `pm` ([[sub-kernel-pagemap]]; B-1a' replaced the flat `filepages`
 array), each slot absent until faulted in, its nodes allocated as slots fill and
 charged to the mapping address space for ANON_LAZY and CODE (uncharged for FILE, the
@@ -880,7 +881,7 @@ A chunk can be 256 MiB (`SYS_BURROW_ATTACH`), and a populate the whole budget.
 `burrow_create_anon` takes its block unzeroed and zeroes it 256 pages at a time
 (`pages_zero`), and `burrow_lazy_populate` fills page by page; both ask
 `sched_loop_pause` in between and answer a dying thread as they answer a full pool,
-with everything given back. So neither may be called under a spin lock.
+with everything given back (the block unwiped: it has had nothing but zeros written to it). So neither may be called under a spin lock.
 `SYS_BURROW_ATTACH` zeroed under `as->lock` until 2026-12-25, and every page fault
 of the process waited for it. It charges under the lock, makes the block without it,
 and takes it again to find a place and map. With no place left the block and the
@@ -1212,7 +1213,10 @@ re-fault. Its shape refusals are `-T_E_INVAL` now, its surgery's `-T_E_*`
 pass through, and `burrow_map_fixed` passes the owner as the payer.
 
 **An idle image's pages are spare** (S29-747, 2026-12-28). `v->spare` is how many of a FILE Burrow's pages the pool
-counts as spare: all that are resident while the cache's handle is its only holder, else none.
+counts as spare: all that are resident, and since 2026-12-30 the nodes over them, while the cache's handle is its only
+holder, else none. A node goes with the last page below it, so the count is what a strip of the whole image gives. While
+the nodes were left out, a program that was short by these alone was refused, once a search for room ended by that count
+([[sub-kernel-mm-phys]]; `image.the_nodes_over_idle_pages_are_spare`).
 `spare_settle_locked` sets it and moves the pool's count by the difference (`capacity_spare_moved`,
 [[sub-kernel-mm-phys]]). It runs under `v->lock` where a handle comes (`burrow_ref`) and where a handle or a mapping
 goes and another holder is left. A mapping comes only to a Burrow that somebody holds or maps already, and a page is
@@ -1223,28 +1227,30 @@ and its payer has it.
 teller is woken under it, which takes that thread's own lock and a run queue's. Nothing takes a Burrow's lock under
 either.
 
-A page that an idle image gives up is spare until it is free. The strip and the last free of an image take each page
-off `v->spare` and put `PG_SPARE` on it, and `free_pages` takes both of the pool's counts down together. In its
+A page that an idle image gives up is spare until it is free. The strip takes each page off `v->spare`, with the nodes
+that go with it, and puts `PG_SPARE` on them, and `free_pages` takes both of the pool's counts down together. In its
 first form the last drop of an idle image had all its pages taken at once, before the first was freed, so for as
 long as the free took the pool looked fuller by the whole image, and whoever polled for pressure was woken for it.
+Since 2026-12-30 an image that the cache lets go of is stripped first, in steps ([[sub-kernel-image]]): the last free
+of a FILE Burrow meets no spare page, and stops the machine at one.
 
 Witnesses: `image.idle_pages_are_spare`, `image.an_idle_one_goes_quietly` (beside either threshold, stripped and
 evicted, with nobody told), and `tools/test-burrow-files.py`, which compares the count with the idle images after
-every call, and once between a lookup and its map; six planted faults, one for each place.
+every call, between a lookup and its map, and wherever the CPU is offered; fourteen planted faults.
 
 **The strip (the round-2 close; bounded at round 3).** `burrow_image_strip(v,
-want)` is the Image cache's reclaim on a FILE Burrow ([[sub-kernel-image]]):
+want, leaving)` is the Image cache's reclaim on a FILE Burrow ([[sub-kernel-image]]):
 `pagemap_take_next` by resident slot from 0 with `as = NULL` (a FILE map's
-nodes were never charged to a space), the nodes and the page freed OUTSIDE
-`v->lock` (leaf order), no COW put (FILE never shares a page), until `want`
-pages are freed or the map holds nothing (B-1a' audit F14: a pick costs what
+nodes were never charged to a space), the nodes and the pages strung on the
+caller's list through `page->next`, no COW put (FILE never shares a page), until `want`
+pages are taken or the map holds nothing (B-1a' audit F14: a pick costs what
 was asked, never a whole image; the next strip of the same image continues
 from the lowest slot left);
 the Burrow stays live and cached, so the next mapper's fault pages it in
 again from the pinned Spoor. The caller guarantees no mapping and no handle
 but the cache's can reach the map -- the {1,0} idleness the cache proves
-under its own lock -- which is what makes freeing a page nothing else names
-safe. No address space is refunded here: a FILE page's holders were refunded
+under its own lock -- which is what makes taking a page nothing else names
+safe. It frees them once it has let that lock go, for a free wipes (2026-12-29). No address space is refunded here: a FILE page's holders were refunded
 when their leaves went ([[sub-kernel-vma]]), and an idle image has none. The
 protect, the unmap and the decommit clear their leaves
 through `vma_uninstall_range_in`, and the detach's phase 2 through `vma_clear_one_in`, mapping by mapping,

@@ -132,6 +132,16 @@ impl MenuSet {
         self.summon(Model::Verbs(model), w, h, x, y, &desc, sheet, gs)
     }
 
+    /// Summon a list under a control of the top bar: its right end at `right`, its top at `y`. It ends
+    /// above the footer, as the picker does, and scrolls when it is longer.
+    pub fn open_under(&mut self, model: Menu, right: u32, y: u32, sheet: &Sheet, gs: &mut GlyphSource) -> bool {
+        let (_, dh) = display_dims(self.troot);
+        let cap = dh.saturating_sub(sheet.ipx(picker::DISPLAY_MARGIN).max(0) as u32);
+        let (w, h) = menu_size(&model, sheet, gs, cap);
+        let desc = format!("{} {} under {} {}", model.ty, model.refv, right, y);
+        self.summon(Model::Verbs(model), w, h, right.saturating_sub(w), y, &desc, sheet, gs)
+    }
+
     /// Summon the theme picker anchored at display point (x, y) -- the
     /// control's bottom-left (9.4); the compositor clamps into the display.
     pub fn open_picker(&mut self, picker: Picker, x: u32, y: u32, sheet: &Sheet, gs: &mut GlyphSource) -> bool {
