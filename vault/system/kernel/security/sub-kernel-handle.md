@@ -82,9 +82,10 @@ because the handle table already has the right lifetime and sharing.
   return yields the CPU, for a program that keeps moving its open keeps its own walk
   going. `filelock.walk_meets_an_open_that_moves`,
   `filelock.walk_goes_back_for_what_it_missed`.
-  A take's release (`handle_lock_sync_file` with `stop_cancelled`) stops at a flush
+  A take's (`handle_lock_sync_file` with `DEV_LOCK_SYNC_TAKE`) stops at a flush
   a caught note cancelled and answers `-T_E_INTR` with the call's mark still set,
-  since one more answered RPC would clear it; an unlock and the close paths walk to
+  since one more answered RPC would clear it, and at a run that the server has no room for
+  (`-T_E_NOLCK`); an unlock and the close paths walk to
   the end ([[sub-kernel-filelock]]).
 - `lock_owners_on_close` runs after a descriptor leaves the table and before
   its object is released, from `handle_close`'s report path,

@@ -321,6 +321,10 @@ u64 p9_attached_closes_owed(struct p9_attached *a);
 // nothing a closer waits for.
 int p9_attached_closes_wait(struct p9_attached *a, u64 upto);
 
+// For who waits, in naps, for what a closer carries: a spare whose thread found no memory is
+// tried again. No close that comes and no closer that finishes may be there to do it.
+void p9_closers_look(void);
+
 // Print `9p: close: clunk of fid N refused rc R` and count it. Only for a fid
 // that stays live on a live session: tools/test.sh fails on the line.
 void p9_clunk_refused(u32 fid, int rc);
