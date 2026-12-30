@@ -20,7 +20,7 @@ abis: [abi-boot-banner]
 design:
   - "docs/TOOLING.md section 10"
 created: 2026-08-02
-updated: 2026-12-28
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -305,6 +305,10 @@ thread that cannot block. See [[sub-kernel-loom]] for the lifecycle it serves.
 offer records; the Devs whose files can be offered register after it. [[sub-kernel-mycelium]].
 
 **`account_init` (MM-1)** runs just before `proc_init`, for the slab cache of child accounts. The root and the system cache are static and work before it. [[sub-kernel-accounts]]. `retain_init` (MM-2) follows it, for the three slab caches of the retention claims ([[sub-kernel-retention]]), and `voucher_init`, for the vouchers' two ([[sub-kernel-voucher]]).
+
+**A monitor** (2026-12-30, [[sub-kernel-fwscreen]]). `fwscreen_init` is the last thing before `phys_init`: the firmware is asked while one CPU runs with interrupts off, before there is a user of
+the mailbox and before a page is given to anybody. `fwscreen_turn` stands before each step that a new board may hang in, so that what was printed before it is on the screen. Its thread starts with the console's,
+and from then on `boot_main` does not paint. Without the word in the boot settings all of it is nothing.
 
 ## Data structures
 

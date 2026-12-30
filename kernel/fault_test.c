@@ -14,6 +14,13 @@
 
 #include "../arch/arm64/mmu.h"
 #include "../arch/arm64/uart.h"
+#ifdef THYLACINE_FAULT_TEST_screen_gone
+#include "../arch/arm64/fwscreen.h"
+#include "../mm/phys.h"
+#include <thylacine/extinction.h>
+#include <thylacine/fwpicture.h>
+#include <thylacine/page.h>
+#endif
 #include <thylacine/power.h>
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
@@ -578,6 +585,16 @@ void fault_test_run(void) {
     uart_puts("  fault-test: invoking el1_sync_runaway...\n");
     provoke_el1_sync_runaway();
     uart_puts("FAIL: provoke_el1_sync_runaway returned (no fault fired)\n");
+#elif defined(THYLACINE_FAULT_TEST_screen_gone)
+    // The last words are painted behind all that goes over the wire: a picture that is not there must not cost a line of it.
+    struct page *const block = alloc_pages(9, KP_ZERO);
+    if (!block) {
+        uart_puts("FAIL: no 2 MiB for a picture\n");
+        return;
+    }
+    fwscreen_show_for_test(pa_to_kva(page_to_pa(block)), FWP_WIDTH * 2u);
+    fwscreen_lose_for_test();
+    extinction("a picture that is not there");
 #elif defined(THYLACINE_FAULT_TEST_extinction_peer_chatter)
     uart_puts("  fault-test: invoking extinction_peer_chatter...\n");
     provoke_extinction_peer_chatter();
