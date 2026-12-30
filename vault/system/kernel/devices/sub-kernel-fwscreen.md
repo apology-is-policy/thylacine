@@ -102,7 +102,7 @@ turn on another CPU: `fwscreen_last` takes nothing of its state and paints other
 
 - **I-15.** No address is written down here. The mailbox, the bus' window and the display's registers are the tree's; the picture's address is the
   firmware's, and is believed only inside the memory that the firmware names, outside of all RAM of the tree and of all that it keeps.
-- **I-27.** The first line says for good that this is a copy of the console. Nothing is typed there. Passphrases are not echoed and so not shown.
+- **I-27.** The first line says for good that this is a copy of the console. Nothing is typed there. A passphrase is not echoed and so not shown; a recovery phrase is printed, and stands there until its program erases the screen.
 - **I-34.** While it draws, no program can have a register of the display, the picture's memory, or, behind a lost question, the mailbox (`reserve_screen`, [[sub-kernel-hwcap]]).
 - **I-12.** The picture's map is not executable (asserted in `mmu.c`).
 
