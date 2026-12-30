@@ -1018,6 +1018,15 @@ EOF
         done
     fi
 
+    # The keyboard layouts that can be chosen by name (TAPESTRY.md 18.4), with the
+    # licence of the tables that they were made of. The compositor and the trusted
+    # screen read them, and have this archive for their root; behind the pivot it is
+    # the first of /lib, so everybody else sees the same files.
+    mkdir -p "$ramfs_src/lib/keymap"
+    cp "$REPO_ROOT"/usr/lib/keymap/* "$ramfs_src/lib/keymap/"
+    chmod 0755 "$ramfs_src/lib" "$ramfs_src/lib/keymap"
+    chmod 0444 "$ramfs_src"/lib/keymap/*
+
     # DX-2c (Cryptid: run a real DOS program): emit the DX2C.COM DOS program
     # into the initrd's bin/. It is a DATA file (a DOS .COM the emulated guest
     # runs, NOT a Thylacine binary), so it rides the bake directly rather than
