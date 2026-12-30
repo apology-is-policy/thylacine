@@ -35,6 +35,9 @@ pub enum Dispatch {
     Reply,
     Park(u64),
     Cancel(u64),
+    /// Not now: the frame stays first in the input, and nothing is read or run
+    /// before the caller serves this stream again.
+    Wait,
 }
 
 pub trait Handler {
@@ -71,6 +74,8 @@ pub struct Stream {
     closed: bool,
     /// A write found the peer gone: no reply is written again.
     gone: bool,
+    /// The first frame waits for what its handler named.
+    waits: bool,
 }
 
 impl Stream {
@@ -114,6 +119,7 @@ impl Stream {
         self.reply_len = 0;
         self.parked = 0;
         self.sent = 0;
+        self.waits = false;
         !self.closed
     }
 
@@ -128,7 +134,13 @@ impl Stream {
     /// A complete (or malformed) buffered header needs a UI turn. Partial
     /// frames wait for READ; pending replies wait for WRITE. No timer polling.
     pub fn runnable(&self) -> bool {
-        self.closed || (self.reply_len == 0 && !matches!(self.frame_len(), Ok(None)))
+        self.closed || (!self.waits && self.reply_len == 0 && !matches!(self.frame_len(), Ok(None)))
+    }
+
+    /// The first frame waits (`Dispatch::Wait`). Whoever holds the stream knows what for:
+    /// it serves it again when that has changed, and asks the descriptor for nothing until then.
+    pub fn waits(&self) -> bool {
+        self.waits && !self.closed
     }
 
     fn frame_len(&self) -> Result<Option<usize>, ()> {
@@ -154,6 +166,7 @@ impl Stream {
         if self.closed {
             return false;
         }
+        self.waits = false;
         let mut frames = 0;
         let mut bytes = 0;
         loop {
@@ -201,6 +214,10 @@ impl Stream {
                     };
                     let reply_len = handler.reply().len();
                     match action {
+                        Dispatch::Wait => {
+                            self.waits = true;
+                            return reply_len == 0;
+                        }
                         Dispatch::Park(ticket) => {
                             if ticket == 0
                                 || ticket <= self.last_park
@@ -356,7 +373,7 @@ mod tests {
         fn dispatch(&mut self, req: &[u8]) -> Result<Dispatch, ()> {
             self.seen.push(req[4]);
             let action = self.actions.pop_front().ok_or(())?;
-            self.bytes = if matches!(action, Dispatch::Park(_)) {
+            self.bytes = if matches!(action, Dispatch::Park(_) | Dispatch::Wait) {
                 Vec::new()
             } else {
                 req.to_vec()
@@ -424,6 +441,51 @@ mod tests {
         assert!(h.echo.seen.is_empty());
         assert!(s.input_reserved() <= 1000);
         assert!(p.output.is_empty());
+    }
+    #[test]
+    fn a_frame_that_waits_is_run_whole_and_once_and_before_the_next() {
+        let mut s = Stream::new();
+        let mut h = deferred(&[Dispatch::Reply, Dispatch::Wait, Dispatch::Wait, Dispatch::Reply, Dispatch::Reply]);
+        let mut p = Peer::new([frame(1, 7), frame(2, 9), frame(3, 8)].concat());
+        assert!(s.service(&mut p, &mut h, u64::MAX));
+        assert_eq!(h.seen, [1, 2], "the frame behind it ran first");
+        assert!(s.waits() && !s.runnable(), "it asks for a turn while it waits");
+        assert_eq!(p.output, frame(1, 7), "an answer to what has not run");
+        // What its peer sends meanwhile stays where it is.
+        p.input.extend(frame(4, 7));
+        assert!(s.service(&mut p, &mut h, u64::MAX));
+        assert!(s.waits());
+        assert_eq!((h.seen.as_slice(), p.input.len()), ([1, 2, 2].as_slice(), 7), "it read on");
+        h.actions.push_back(Dispatch::Reply);
+        assert!(s.service(&mut p, &mut h, u64::MAX));
+        assert_eq!(h.seen, [1, 2, 2, 2, 3, 4]);
+        assert_eq!(p.output, [frame(1, 7), frame(2, 9), frame(3, 8), frame(4, 7)].concat());
+        assert!(!s.waits() && !s.runnable());
+    }
+    #[test]
+    fn a_frame_that_waits_takes_no_answer_along_and_goes_with_its_stream() {
+        // An answer beside it would be sent for a request that has not run.
+        struct Both(Vec<u8>);
+        impl Handler for Both {
+            fn dispatch(&mut self, req: &[u8]) -> Result<Dispatch, ()> {
+                self.0 = req.to_vec();
+                Ok(Dispatch::Wait)
+            }
+            fn reply(&self) -> &[u8] { &self.0 }
+        }
+        let (mut s, mut p) = (Stream::new(), Peer::new(frame(1, 7)));
+        assert!(!s.service(&mut p, &mut Both(Vec::new()), u64::MAX));
+        assert!(p.output.is_empty());
+
+        let mut s = Stream::new();
+        let mut h = deferred(&[Dispatch::Wait, Dispatch::Reply]);
+        let mut p = Peer::new(frame(1, 7));
+        assert!(s.service(&mut p, &mut h, u64::MAX) && s.waits());
+        assert!(s.cancel_output(), "no byte of an answer is out");
+        assert!(!s.waits() && !s.runnable());
+        p.input.extend(frame(2, 7));
+        assert!(s.service(&mut p, &mut h, u64::MAX));
+        assert_eq!((h.seen.as_slice(), p.output), ([1, 2].as_slice(), frame(2, 7)));
     }
     #[test]
     fn parked_read_allows_flush_and_stale_resumption_cannot_replace_output() {

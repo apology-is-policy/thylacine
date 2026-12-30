@@ -49,7 +49,7 @@ use halcyond::application::{Application, Context as AppContext, WriteResult};
 use halcyond::controllers::Peer;
 use halcyond::servicepool::{Pool, Connection, CONNECTION_SLOTS};
 use libhalcyon::interaction_wire::Failure;
-use halcyond::inlineaccum::{AccumStep, ImageLimits, PlaceAccum};
+use halcyond::inlineaccum::{AccumStep, ImageLimits, PlaceAccum, Room};
 use halcyond::paneroute::{self, Door, Node, Quiet, Route, Routes};
 use libthyla_rs::ninep as p9;
 use libthyla_rs::{
@@ -148,15 +148,18 @@ enum Disp {
     Fatal,
     Park(u64),
     Cancel(u64, usize),
+    Wait,
 }
 
 /// The live place-path budget for one service pass (F2/F5): the per-image pixel
-/// cap, the bytes the OTHER connections have already reserved, and the total
+/// cap, the bytes the OTHER connections have already reserved, those of the finished
+/// images that the UI has yet to take, the places left for more of these, and the total
 /// residual ceiling. Bundled so it threads as one argument.
 #[derive(Copy, Clone)]
 struct Budget {
     limits: ImageLimits,
     others_reserved: usize,
+    finished_bytes: usize,
     residual_bytes: u64,
     completion_slots: usize,
 }
@@ -175,6 +178,8 @@ struct Conn {
     charged: bool,
     file: File,
     ready: i16,
+    /// The mailbox's `turn` that the last request was judged by.
+    judged: u64,
     stream: Stream,
     protocol: Protocol,
 }
@@ -186,16 +191,25 @@ impl Conn {
         Ok(Self {
             id, peer, charged: false, file,
             ready: 0,
+            judged: 0,
             stream: Stream::new(),
             protocol,
         })
     }
-    fn runnable(&self) -> bool {
+    /// `turn`: the mailbox's now.
+    fn runnable(&self, turn: u64) -> bool {
+        if self.stream.waits() {
+            return self.judged != turn;
+        }
         self.stream.runnable() || self.protocol.pending.is_some_and(|p|
             self.stream.resume_available(p.ticket) && self.protocol.application.as_ref()
                 .is_some_and(|a| a.answer_status(p.fid) != Err(Failure::Busy)))
     }
     fn events(&self) -> i16 {
+        // Nothing is read behind a frame that waits, and what came would wake the poll for good.
+        if self.stream.waits() {
+            return 0;
+        }
         match self.stream.interest() {
             Interest::Read => T_POLLIN,
             Interest::Write => T_POLLOUT,
@@ -214,7 +228,7 @@ impl Conn {
     ) -> bool {
         let fd = self.file.as_raw_fd() as i64;
         let mut reply = Reply {
-            id: self.id, charged: &mut self.charged, pool,
+            id: self.id, charged: &mut self.charged, judged: &mut self.judged, pool,
             fd, accepted: self.peer,
             app_context: seat.map(|s| s.context(self.peer)),
             protocol: &mut self.protocol,
@@ -240,6 +254,7 @@ impl Conn {
 struct Reply<'a> {
     id: Connection,
     charged: &'a mut bool,
+    judged: &'a mut u64,
     pool: &'a mut Pool,
     fd: i64,
     accepted: Peer,
@@ -272,16 +287,13 @@ impl Handler for Reply<'_> {
             if m.failed {
                 return Err(());
             }
+            *self.judged = m.turn;
             (
                 m.routes,
                 Budget {
                     limits: m.limits,
-                    others_reserved: self.other_accums
-                        + m.completed
-                            .iter()
-                            .flatten()
-                            .map(|i| i.argb.len() * 4)
-                            .sum::<usize>(),
+                    others_reserved: self.other_accums,
+                    finished_bytes: m.completed.iter().flatten().map(|i| i.argb.len() * 4).sum::<usize>(),
                     residual_bytes: m.residual,
                     completion_slots: m.completed.iter().filter(|s| s.is_none()).count(),
                 },
@@ -304,6 +316,7 @@ impl Handler for Reply<'_> {
         }
         match result {
             Disp::Fatal => Err(()),
+            Disp::Wait => Ok(Dispatch::Wait),
             Disp::Park(ticket) => Ok(Dispatch::Park(ticket)),
             Disp::Cancel(ticket, n) => { self.protocol.out_buf.truncate(n); Ok(Dispatch::Cancel(ticket)) }
             Disp::Reply(n) => {
@@ -407,6 +420,8 @@ struct Protocol {
     /// per connection (a second concurrent place-open is refused E_BUSY), so a
     /// hostile conn cannot hold many partial rasters.
     accum: Option<(u32, PlaceAccum)>,
+    /// The write just looked at was not begun: finished images are in its way.
+    later: bool,
 }
 
 impl Protocol {
@@ -422,6 +437,7 @@ impl Protocol {
             fids: [None; MAX_FIDS],
             out_buf: Vec::new(),
             accum: None,
+            later: false,
         }
     }
 
@@ -506,7 +522,10 @@ impl Protocol {
             self.out_buf.resize(11, 0);
             p9::build_rlerror(&mut self.out_buf, tag, p9::E_PROTO).unwrap_or(0)
         });
-        if len == 0 {
+        if core::mem::take(&mut self.later) {
+            self.out_buf.clear();
+            Disp::Wait
+        } else if len == 0 {
             Disp::Fatal
         } else {
             Disp::Reply(len)
@@ -806,9 +825,6 @@ impl Protocol {
         budget: Budget,
         diag: &mut Diag,
     ) -> Result<usize, ()> {
-        if out.len() >= budget.completion_slots {
-            return self.err(tag, p9::E_BUSY);
-        }
         let a = match p9::parse_twrite(tmsg) {
             Ok(a) => a,
             Err(_) => return self.err(tag, p9::E_PROTO),
@@ -829,35 +845,34 @@ impl Protocol {
             Node::Place(t) if f.opened => t,
             _ => return self.err(tag, p9::E_INVAL),
         };
-        // Charge queued completions and the current conversion peak even on
-        // a reused fid. Keeping an accumulator object cannot bypass admission
-        // for the next image after an earlier completion moved into the queue.
+        // Admit a piece only if the buffers OTHER connections have reserved, the images
+        // the UI has yet to take and this transfer's worst-case peak fit the current
+        // residual (F2/F5). The OTHER conns' ACTUAL bytes catch a sibling accum sized at a
+        // pre-resize (larger) cap, so two transfers cannot combine to over-commit the
+        // compositor heap. The current conversion peak counts on a reused fid too: keeping
+        // an accumulator object cannot bypass admission for the next image after an earlier
+        // completion moved into the queue.
         let current_peak = (self.reserved() as u64).saturating_mul(2);
         let next_peak = budget.limits.new.saturating_mul(8).max(current_peak);
-        if (budget.others_reserved as u64).saturating_add(next_peak) > budget.residual_bytes {
-            self.accum = None;
-            return self.err(tag, p9::E_NOMEM);
+        match Room::of(budget.completion_slots, budget.finished_bytes as u64, budget.others_reserved as u64,
+            next_peak, budget.residual_bytes) {
+            Room::Now => {}
+            Room::Later => {
+                self.later = true;
+                return Ok(0);
+            }
+            // Fail clean (the client falls back to a report), never OOM.
+            Room::No => {
+                self.accum = None;
+                return self.err(tag, p9::E_NOMEM);
+            }
         }
         // One place transfer per connection at a time: a second place-fid write
         // while one is in flight is refused (bounds the held partials).
         match &mut self.accum {
             Some((afid, _)) if *afid != a.fid => return self.err(tag, p9::E_BUSY),
             Some(_) => {}
-            None => {
-                // A new transfer: admit it only if the buffers OTHER connections
-                // already reserved, plus this transfer's worst-case peak, fit
-                // the current residual (F2/F5). Using the OTHER conns' ACTUAL
-                // reserved bytes catches a sibling accum sized at a pre-resize
-                // (larger) cap, so two transfers cannot combine to over-commit
-                // the compositor heap. Fail clean (the client falls back to a
-                // report), never OOM.
-                let new_peak = budget.limits.new.saturating_mul(8);
-                if (budget.others_reserved as u64).saturating_add(new_peak) > budget.residual_bytes
-                {
-                    return self.err(tag, p9::E_NOMEM);
-                }
-                self.accum = Some((a.fid, PlaceAccum::new(budget.limits.new)));
-            }
+            None => self.accum = Some((a.fid, PlaceAccum::new(budget.limits.new))),
         }
         let acc = &mut self.accum.as_mut().unwrap().1;
         // The limits of now for a continuation too, or a next image on a reused fid: its header
@@ -995,6 +1010,9 @@ struct Mailbox {
     limits: ImageLimits,
     residual: u64,
     completed: [Option<PaneCompletedImage>; MAX_CONNS],
+    /// Moves with everything an image that waits for its turn is judged by: the finished
+    /// ones, the limits and the routes. Whoever moves it wakes the owner.
+    turn: u64,
     /// The owner's, for the bar.
     modes: halcyond::controllers::Modes,
     /// What the user copied out of a tile, for the owner to take.
@@ -1067,6 +1085,7 @@ impl PanePlaceServer {
                 limits: ImageLimits { new: PLACE_MAX_PIXELS_HARD, kept: PLACE_MAX_PIXELS_HARD },
                 residual: PLACE_MAX_PIXELS_HARD * 8 * MAX_CONNS as u64,
                 completed: core::array::from_fn(|_| None),
+                turn: 0,
                 modes: Default::default(),
                 copy: None,
                 copied: None,
@@ -1110,6 +1129,7 @@ impl PanePlaceServer {
                 return false;
             };
             m.revision = n;
+            m.turn = m.turn.wrapping_add(1);
         }
         self.owner.wake().is_ok()
     }
@@ -1142,6 +1162,7 @@ impl PanePlaceServer {
             } else {
                 m.failed = true;
             }
+            m.turn = m.turn.wrapping_add(1);
         }
         let _ = self.owner.wake();
     }
@@ -1170,6 +1191,7 @@ impl PanePlaceServer {
                 return false;
             };
             m.revision = n;
+            m.turn = m.turn.wrapping_add(1);
         }
         self.owner.wake().is_ok()
     }
@@ -1195,6 +1217,7 @@ impl PanePlaceServer {
                 return false;
             };
             m.revision = n;
+            m.turn = m.turn.wrapping_add(1);
         }
         self.owner.wake().is_ok()
     }
@@ -1208,6 +1231,9 @@ impl PanePlaceServer {
         let changed = m.limits != limits || m.residual != residual;
         m.limits = limits;
         m.residual = residual;
+        if changed {
+            m.turn = m.turn.wrapping_add(1);
+        }
         drop(m);
         if changed {
             let _ = self.owner.wake();
@@ -1315,6 +1341,9 @@ impl PanePlaceServer {
                 freed = true;
                 if completion_route_current(&routes, &img) { out.push(img); }
             }
+        }
+        if freed {
+            m.turn = m.turn.wrapping_add(1);
         }
         drop(m);
         // Only a freed slot changes the owner's admission budget, and this runs
@@ -1669,13 +1698,18 @@ fn serve_owner(
                 conns.rotate_left(1);
             }
             let deadline = libthyla_rs::time::monotonic_ns() + 2_000_000;
+            let turn = shared.mail.lock().turn;
             let mut i = conns.len();
             while i > 0 {
                 i -= 1;
                 let c: &Conn = &conns[i];
-                if c.ready == 0 && !c.runnable() {
+                let runnable = c.runnable(turn);
+                if c.ready == 0 && !runnable {
                     continue;
                 }
+                // Nobody will name the image whose peer hung up while it waited, and the
+                // hang-up would wake the poll until its turn came.
+                let left = c.stream.waits() && !runnable;
                 let others = conns
                     .iter()
                     .enumerate()
@@ -1686,6 +1720,7 @@ fn serve_owner(
                 // lives: each request asks again who the peer is, and a dead one's requests
                 // go with the connection. Only a bad handle goes at once.
                 let close = conns[i].ready & T_POLLNVAL != 0
+                    || left
                     || !conns[i].service(
                         &mut completed,
                         shared,
@@ -1772,7 +1807,10 @@ fn serve_owner(
         }
         let timeout = if seat.as_ref().is_some_and(|s| s.runnable())
             || remains.as_ref().is_some_and(|r| r.runnable())
-            || (!stopping && conns.iter().any(|c| c.runnable()))
+            || (!stopping && {
+                let turn = shared.mail.lock().turn;
+                conns.iter().any(|c| c.runnable(turn))
+            })
         {
             0
         } else {
