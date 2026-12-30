@@ -234,8 +234,8 @@ fn hold<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: 
         return false;
     };
     tell(w, &first);
-    // A switch that was thrown just before the first answer has not settled, and one that is being thrown shows in the second. What was before
-    // the first one, no answer says.
+    // A switch that was thrown just before the first answer has not settled, and one that stands elsewhere at the second question shows. What was before
+    // the first one, no answer says, and what comes behind the second, the next one does.
     let mut took = mail.took();
     let next = w.now() + SETTLE;
     while w.now() < next {
@@ -247,7 +247,10 @@ fn hold<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: 
     if !again.as_ref().is_ok_and(|text| unmoved(&first, text) && vouch(text) == Some(record)) {
         w.take_back();
         explain(&again, w);
-        w.say(format_args!("the second answer is not the first one. {UNVERIFIED}"));
+        if took > SLOW {
+            w.say(format_args!("the first answer took {} ms", took.div_ceil(1_000_000)));
+        }
+        w.say(format_args!("no second answer is like the first one. {UNVERIFIED}"));
         return false;
     }
     took = took.max(mail.took());

@@ -236,12 +236,13 @@ It says nothing of buttons, for none of them is known to take the slot's power a
 **Two answers stand behind the word** (Astra, 2076; 2026-12-31). A switch that was thrown just before the first answer has not settled. So the owner waits 5 ms
 behind a good answer, asks once more, and gives the record away only when the second one is good too and says the same, word for word but
 for the measured rate, which has to lie between the bounds. Whatever else comes, silence among it, is no word: the stdout is closed, the second answer is
-said, and the sentence above with it. This is a guard for what happens *while* the owner asks. It proves nothing about the time before the first
+said, how long the first one took if that was more than a tenth of a second, and the sentence above with it. The two take 6.2 s at the most, and the Warden waits ten
+for the word (`READY_WAIT_MS`), from before the owner is started; `machine.rs` does not compile where that is no longer so. This is a guard for what happens *while* the owner asks. It proves nothing about the time before the first
 answer, and the two prerequisites (the clock's bounds, the card at 3.3 V since its reset) are as open as they were.
 
 **The owner.** It holds the page of the mailbox (0xfe00b000, which the second window of the USB controller shares, and no other driver gets) and one page of the memory for devices.
 It asks Astra's four questions in one text, by `usr/lib/vcmail`: one at a time, three seconds for an answer (section 12), and after a question without a good answer the page is the firmware's
-and nothing is asked any more. A good answer goes to the Warden as one record of 16 bytes over a pipe that it was born with (`EMC1`, the controller's address, U,
+and nothing is asked any more. What two good answers say goes to the Warden as one record of 16 bytes over a pipe that it was born with (`EMC1`, the controller's address, U,
 3300), then the end of the file, then READY. It lives on as long as the server does. It is not started again; when it is gone, the server is stopped.
 It is `/bin/board-owner` (`usr/board-owner`), with one word behind its grant: `ask-only` for the first start of the unit, which says the answers of a minute and
 has nothing to vouch with, or `record=3`. It asks again a second behind each answer, and at once for a `?` on its stdin, which it answers with `SAME`: so the Warden's last look

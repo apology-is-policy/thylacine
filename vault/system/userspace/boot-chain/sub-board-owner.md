@@ -45,7 +45,7 @@ The read rehearsal bypasses it. A physical comparison still needs independent sl
 
 - `record=3`: it asks once and says the four answers. When they are good it waits 5 ms and asks once more. Only when the second answer is good too, and the same
   but for the measured rate, it writes the 16 bytes of [[sub-emc1]] to descriptor 3, closes
-  that, and says `READY`. A switch that moves while it asks shows there; what was before the first answer, nothing here says. It asks again a second behind each answer, and at once for a `?` on stdin, which a good answer turns into `SAME`.
+  that, and says `READY`. A switch that stands elsewhere at the second question shows there. One that moves behind it is found by the next question, up to a second later, and what was before the first answer, nothing here says. It asks again a second behind each answer, and at once for a `?` on stdin, which a good answer turns into `SAME`.
 - `ask-only`: it says the answers of a minute, those that are not good too, and vouches for nothing. This is meant for the first start of the unit.
 
 **Its word holds as long as its stdout is open.** An answer that does not fit, or none, closes stdout before a sentence goes to the
@@ -63,14 +63,14 @@ that property, or with another number of cells, the program ends: there is no ad
 of what happened in the tests. Before `own` begins, the second thread is made and then each page is there (`memory::have_own`), and nothing is allocated any more: the machine's disks live no
 longer than this program.
 While its word stands, who vouches says nothing: a trusted panel holds the console for as long as somebody leaves it open, the Warden's next `?` would find nobody, and a healthy server would be stopped (round 58, F1). Of each answer that took longer than a tenth of a
-second and than any before it, it gives the number away (`slowest`), and a thread that vouches for nothing says it (`tell` in `machine.rs`, a [[sub-libthyla-rs]] `ServiceWorker`). Nobody waits for that thread, at the end of the program neither. The next question comes a
+second and than any before it (of the two in front of the word, the longer one), it gives the number away (`slowest`), and a thread that vouches for nothing says it (`tell` in `machine.rs`, a [[sub-libthyla-rs]] `ServiceWorker`). Nobody waits for that thread, at the end of the program neither. The next question comes a
 second behind the last answer. Who only looks asks 60 times or for a minute, whichever ends first, and says how long that was: the Warden ends it after 75 s, and a firmware that takes seconds each time
 would never have come to the line that says so (found by Astra, #bare-metal 1386).
 `machine.rs` is that Warden in a guest: the two pipes, the record, the console.
 
 `examples/qemu-owner` is the owner over a firmware that is made up, for the emulated board, whose own firmware does not know the slot. Everything above the
 mailbox's registers is the program that a board gets (`Channel`, `own`, `machine.rs`), so that the Warden's side and the loss of the word can be rehearsed. It takes no
-grant, says `QEMU ONLY`, and goes wrong as `/chosen/thylacine,owner-scenario` says: `good`, or so many good answers and then 1.8 V (`high-after=N`), a refusal
+grant, says `QEMU ONLY`, and goes wrong as `/chosen/thylacine,owner-scenario` says: `good`, or so many good answers (two are used up before the word) and then 1.8 V (`high-after=N`), a refusal
 (`refused-after=N`), silence (`silent-after=N`), an owner that lives and does nothing (`stuck-after=N`), or 1.8 V and a console that holds the owner's reason back for half a second (`slow-after=N`, `Held`). In `late-after=N` nothing is wrong: each later answer is good and takes 2.2 s, and 8 ms more than the one before really took up to 2.9 s, so that the owner has a new longest one to name each time. (Counted from what was planned, one answer of an emulator that stood still for a moment was the longest for the rest of the start: round 61C, F6.) With `-at=N` instead of `-after=N` it goes wrong at the N-th second of the counter that `date` reads too on a machine without a clock of its own. Before the first wrong answer the example says what is wrong (`QEMU ONLY: the slot is switched from now on`): from there the rehearsal measures how soon it is found out. `unsaid` is `high` and `still` is `stuck` without that word, for a loss under a trusted panel, where it could make the owner wait.
 `board-owner fill-log` of this example, which anybody may type, only writes 400 short lines into the log: what the kernel keeps of it under an open trusted panel (8 KiB, [[sub-kernel-cons]]) is full then, and the next line has to wait. `board-owner save-often FILE` writes a line to FILE and has it saved, twice a second until that fails.
 It must be in no image for a board.
@@ -168,7 +168,7 @@ firmware that changes the clock between two questions is found late.
 
 `usr/board-read` starts its Warden with `card-notice=none`, in so many words: it has nobody to tell of the card's end, and a Warden that is told nothing is to refuse a card (`docs/BOARD-CARD-LOSS.md`).
 
-`tools/test-board-owner.py --mutants`: 26 tests over the real channel and the real record, nine of them of the made-up firmware, 114 planted faults. The second answer in front of the word (2026-12-31) has not run in a guest yet; what follows is from before it. On the emulated Pi 4 fifteen starts of b331ab159 (2026-12-29, 11:56Z to 12:00Z), with the archives that `tools/board-read-ramfs.py` made, were as they have to be, and the thirteen over a card left its bytes as they were. `late-after=2`: answers of 2.5 s are good, the comparison is right, and the thread names the one that was longer than any before (2501 ms). `silent-after=3`: the server is stopped at 6.1 s of the start.
+`tools/test-board-owner.py --mutants`: 26 tests over the real channel and the real record, nine of them of the made-up firmware, 120 planted faults. The second answer in front of the word (2026-12-31) has not run in a guest yet; what follows is from before it. On the emulated Pi 4 fifteen starts of b331ab159 (2026-12-29, 11:56Z to 12:00Z), with the archives that `tools/board-read-ramfs.py` made, were as they have to be, and the thirteen over a card left its bytes as they were. `late-after=2`: answers of 2.5 s are good, the comparison is right, and the thread names the one that was longer than any before (2501 ms). `silent-after=3`: the server is stopped at 6.1 s of the start.
 A rehearsal is of the packer's files. A plain `cargo build` of these programs reads the counter without ISB outside the device clock, so it makes other programs than the unit would run.
 `tools/board-owner-boots.py`: the whole system on the emulated Pi 4 over a card that is written to, this example as the owner and `qemu-owner-card` as the Warden ([[sub-warden]]), one start a call and a chain of them over one card. `late` and `last` have to
 run on; in `high`, `silent`, `stuck`, `panel`, `panel-stuck` and `killed` the word ends while a program writes. The sentence has to come within a bound from what the example says of the cause (1 s, 5 s, 11 s), from the panel's end (5 s) and from the Warden's end (2 s), and the image is not written behind it.
@@ -190,7 +190,7 @@ At `3476b4ca3` ten more starts there, each with the card's bytes the same before
 |---|---|
 | no owner (`--qemu`), and `good` with the made-up one | right, 2,242,876 bytes, no request repeated. With the owner's bounds the card's clock was 35 MHz at most |
 | `high-after=0` | no record, and no server |
-| `high-after=1`, `stuck-after=1` | the server was up, and the reader never heard of a card. The second took the Warden's five seconds |
+| `high-after=1`, `stuck-after=1` (one answer stood behind the word then: N=2 now) | the server was up, and the reader never heard of a card. The second took the Warden's five seconds |
 | `high-after=3`, `refused-after=3`, `silent-after=3` | the server ended in the middle of the reading: void at the next read |
 | `stuck-after=3` | every byte was right, and the Warden got no `SAME` and ended with 1: void |
 | no owner, and a server that may write | the pool opened for writing: void, and nothing was read |
