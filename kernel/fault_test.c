@@ -14,6 +14,17 @@
 
 #include "../arch/arm64/mmu.h"
 #include "../arch/arm64/uart.h"
+#ifdef THYLACINE_FAULT_TEST_screen_gone
+#include "../arch/arm64/fwscreen.h"
+#include "../mm/phys.h"
+#include <thylacine/extinction.h>
+#include <thylacine/fwpicture.h>
+#include <thylacine/page.h>
+#endif
+#ifdef THYLACINE_FAULT_TEST_screen_of_qemu
+#include <thylacine/dtb.h>
+#include <thylacine/fwpicture.h>
+#endif
 #include <thylacine/power.h>
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
@@ -528,6 +539,47 @@ void fault_test_unaligned_load(void) {
 // In a production build, evaluates to a single return.
 // ---------------------------------------------------------------------------
 
+#ifdef THYLACINE_FAULT_TEST_screen_of_qemu
+// Two of its answers are none that a board gives. It does not know the question for the display's id and calls it answered,
+// with nothing; and it names the picture by the CPU's address, not by the bus'. They are made a board's before anybody
+// judges them. The setting `thylacine.test-firmware=` has it answer nothing at all (`lost`), nothing to the fourth
+// question, which is the one for the picture (`unknown`), or give a picture of another depth (`refused`).
+static struct fwp_mail g_qemu;
+static u32 g_asked;
+
+static bool told(const char *word) { return dtb_bootargs_word("thylacine.test-firmware=", word) == DTB_WORD_IS; }
+
+static u32 board_get(u32 at) {
+    const u32 v = g_qemu.get(at);
+    return at == 0x18u && (told("lost") || (g_asked == 4u && told("unknown"))) ? 1u << 30 : v;      // "empty"
+}
+
+static void board_handed_over(void) {
+    g_asked++;
+    g_qemu.handed_over();
+}
+
+static void board_taken_back(void) {
+    g_qemu.taken_back();
+    volatile u32 *const w = g_qemu.page;
+    for (u32 at = 2; at + 4u < FWP_WORDS && w[at] != 0; at += 3u + w[at + 1u] / 4u) {
+        if (w[at] == 0x00040016u) {
+            w[at + 2u] = 0x80000004u;
+            w[at + 3u] = 2u;
+        }
+        if (w[at] == 0x00040001u) w[at + 3u] |= 0xc0000000u;
+        if (w[at] == 0x00048005u && told("refused")) w[at + 3u] = 32u;
+    }
+}
+
+void fault_test_screen_of_qemu(struct fwp_mail *m) {
+    g_qemu = *m;
+    m->get = board_get;
+    m->handed_over = board_handed_over;
+    m->taken_back = board_taken_back;
+}
+#endif
+
 void fault_test_run(void) {
 #if defined(THYLACINE_FAULT_TEST_canary_smash)
     uart_puts("  fault-test: invoking canary_smash...\n");
@@ -578,6 +630,16 @@ void fault_test_run(void) {
     uart_puts("  fault-test: invoking el1_sync_runaway...\n");
     provoke_el1_sync_runaway();
     uart_puts("FAIL: provoke_el1_sync_runaway returned (no fault fired)\n");
+#elif defined(THYLACINE_FAULT_TEST_screen_gone)
+    // The last words are painted behind all that goes over the wire: a picture that is not there must not cost a line of it.
+    struct page *const block = alloc_pages(9, KP_ZERO);
+    if (!block) {
+        uart_puts("FAIL: no 2 MiB for a picture\n");
+        return;
+    }
+    fwscreen_show_for_test(pa_to_kva(page_to_pa(block)), FWP_WIDTH * 2u);
+    fwscreen_lose_for_test();
+    extinction("a picture that is not there");
 #elif defined(THYLACINE_FAULT_TEST_extinction_peer_chatter)
     uart_puts("  fault-test: invoking extinction_peer_chatter...\n");
     provoke_extinction_peer_chatter();
