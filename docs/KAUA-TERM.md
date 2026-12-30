@@ -116,7 +116,8 @@ kaua-term process); halcyond's renderer sees only TRUSTED cells.
 
 **THE CONTRACT (firm; both tracks concur). One ordered record stream up, a small
 stream down. The record ORDER is load-bearing (it delimits Beacon zones); the
-kaua-term emits in VT-stream order, flushing a pending CellDiff at every boundary.**
+kaua-term emits in VT-stream order, flushing a pending CellDiff at every boundary but
+the frames of a line (HALCYON 14.3: `row`, `cell`, `obj`, `em` and their ends).**
 
 kaua-term -> halcyond (ordered):
 - `CellDiff { changed (row,col,cell)[], cursor(row,col,vis), wrapped bool[], top_continues bool }` -- the
