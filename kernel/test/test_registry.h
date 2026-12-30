@@ -3192,6 +3192,7 @@ void test_sys_prw_no_room_for_the_stage(void);
 void test_sys_prw_a_short_answer_goes_on(void);
 void test_sys_prw_a_long_call_gives_way(void);
 void test_sys_prw_a_long_call_parks_for_a_stop(void);
+void test_sys_prw_a_long_write_is_staged_once(void);
 void test_sys_pread_devramfs_offset_and_cursor(void);
 void test_sys_prw_rights_and_walkonly(void);
 void test_sys_pipe_dup_spoor_handle_acquires_ref(void);

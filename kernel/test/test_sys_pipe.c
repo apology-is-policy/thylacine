@@ -1071,6 +1071,77 @@ void test_sys_prw_a_long_call_parks_for_a_stop(void) {
     }
 }
 
+// A server with a small message takes a long write in many steps. The bytes are staged
+// once for all of them: each step is asked of the same block, where the last one ended,
+// and for all that is left of it. A stop in between gives the block back, and what is left
+// is staged again behind it. A Dev that refuses the rest is asked once.
+#define SI_LEN  (5u * PAGE_SIZE + 77u)
+#define SI_TAKE 3000u
+#define SI_FAIL (~0u)
+static struct {
+    u32 calls, blocks, wrong, short_asks, stop_at, fail_at;
+    u64 taken;
+    s64 next_off;
+    const u8 *next;
+} g_si;
+
+static u8 si_byte(u64 i) { return (u8)(i * 7u + (i >> 8)); }
+
+static long si_write(struct Spoor *c, const void *buf, long n, s64 off) {
+    (void)c;
+    const u8 *b = buf;
+    g_si.calls++;
+    if (b != g_si.next) g_si.blocks++;
+    if (g_si.taken + (u64)n != SI_LEN || off != g_si.next_off) g_si.short_asks++;
+    if (g_si.calls == g_si.fail_at) return -T_E_NOSPC;
+    const long take = n < (long)SI_TAKE ? n : (long)SI_TAKE;
+    for (long i = 0; i < take; i++) g_si.wrong += b[i] != si_byte(g_si.taken + (u64)i);
+    g_si.taken   += (u64)take;
+    g_si.next     = b + take;
+    g_si.next_off = off + take;
+    if (g_si.calls == g_si.stop_at) sa_job(true);
+    return take;
+}
+static struct Dev g_si_dev = { .dc = 's', .name = "sipper", .write = si_write, .seekable = true };
+
+static long si_call(void *arg) {
+    g_sp_tid = current_thread()->tid;
+    for (u64 i = 0; i < SI_LEN; i++) {
+        const u8 z = si_byte(i);
+        if (uaccess_copy_out(g_sa.va + i, &z, 1) != 0) return -99;
+    }
+    const bool at = arg != NULL;
+    g_si.next_off = at ? 7 : 0;
+    return (long)sys_write_staged(g_sa.p, g_sa.fd, g_sa.va, SI_LEN, at, at ? 7 : 0);
+}
+
+void test_sys_prw_a_long_write_is_staged_once(void) {
+    const u32 steps = (SI_LEN + SI_TAKE - 1u) / SI_TAKE;
+    static const char *const what[4] = { "at the cursor", "at an offset", "stopped in between", "refused in between" };
+    for (u32 k = 0; k < 4; k++) {
+        for (size_t i = 0; i < sizeof(g_sa); i++) ((u8 *)&g_sa)[i] = 0;
+        for (size_t i = 0; i < sizeof(g_si); i++) ((u8 *)&g_si)[i] = 0;
+        g_si.stop_at = k == 2 ? SP_AT : 0u;
+        g_si.fail_at = k == 3 ? SP_AT : SI_FAIL;
+        g_sa.p  = test_caught_proc(/*linux_pheno=*/false);
+        g_sa.c  = g_sa.p ? spoor_alloc(&g_si_dev) : NULL;
+        g_sa.fd = g_sa.c ? handle_alloc(g_sa.p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, g_sa.c) : -1;
+        g_sa.va = g_sa.fd >= 0 ? test_user_pages(g_sa.p, SI_LEN) : 0;
+        const bool up = g_sa.va != 0;
+        struct test_caught_leg leg = test_caught_run(up ? g_sa.p : NULL, si_call, k == 2 ? sp_look : NULL,
+                                                     k == 2 ? sp_go_on : NULL, k == 1 ? (void *)1 : NULL, false);
+        test_caught_proc_free(g_sa.p, &leg);
+
+        TEST_ASSERT(up && leg.joined, "a Spoor of that Dev, its pages and a thread");
+        TEST_EXPECT_EQ(leg.rc, (long)(k == 3 ? (SP_AT - 1u) * SI_TAKE : SI_LEN), what[k]);
+        TEST_EXPECT_EQ(g_si.calls, k == 3 ? SP_AT : steps, what[k]);
+        TEST_EXPECT_EQ(g_si.wrong, 0u, "each byte once and in its place");
+        TEST_EXPECT_EQ(g_si.short_asks, 0u, "each step is asked for all that is left, where the last one ended");
+        TEST_EXPECT_EQ(g_si.blocks, k == 2 ? 2u : 1u, "from one stage, and one more behind a stop");
+        if (k == 2) TEST_ASSERT(leg.parked, "premise: it was stopped");
+    }
+}
+
 // A buffer outside the user half is EFAULT for the positioned twins exactly as
 // for SYS_READ / SYS_WRITE (#100); it used to be a flat -1, which a Linux-shaped
 // caller reads as EPERM and Pouch as EIO. The control is the same call with an
