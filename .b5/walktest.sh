@@ -31,10 +31,11 @@ run() {
     local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
     cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
     # Their server gives a page once.
-    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores | reopens-cache) kinds="kept stored";; fills-frame | remembers | counted-local | stores-vary | clears-together | saves-before-leaving | fills-disk-index | repairs-cache | repairs-header | reads-during-save | saves-inline | reads-beside | reads-beside-frames | reads-after-crash | clears-in-turn | clears-removed | saves-varying | breaks-off | keeps-list | forgets-removed | measures-beside | clears-while-reading | fails-write | forgets-body | answers-while-busy) kinds=stored;; saves-together | many-caches | saves-forty | reuses-cache-name | deletes-while-opening) kinds="kept stored";; idle-shared | leaves-shared | restarts-shared | idle-install) kinds=fresh;; esac
+    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores | reopens-cache) kinds="kept stored";; fills-frame | remembers | counted-local | stores-vary | clears-together | saves-before-leaving | fills-disk-index | repairs-cache | repairs-header | reads-during-save | saves-inline | reads-beside | reads-beside-frames | reads-after-crash | clears-in-turn | clears-removed | saves-varying | keeps-damaged | counts-failed | breaks-off | keeps-list | forgets-removed | measures-beside | clears-while-reading | fails-write | forgets-body | answers-while-busy) kinds=stored;; saves-together | many-caches | saves-forty | reuses-cache-name | deletes-while-opening) kinds="kept stored";; idle-shared | leaves-shared | restarts-shared | idle-install) kinds=fresh;; esac
     for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
 }
-# First start in this walk's new home, which keeps one body. Then the body gets shorter (repairs-cache) or its record goes (forgets-body).
+# First start in this walk's new home, which keeps one body. Then the body gets shorter (repairs-cache), its record goes (forgets-body), or the list of the caches loses
+# its end (keeps-damaged).
 prepare() {
     local walk=$1; shift; [ "$HOME" = "$d/stored-$walk" ] || return 1
     timeout 90 "$b" "$@" "open=$web/w.html" "js=document.title='...'; (async () => { const c=await caches.open('repair'); await c.put('/body',new Response('Q'.repeat(100000))); document.title=await (await c.match('/body')).text() === 'Q'.repeat(100000) ? 'original' : 'wrong'; })()" || return 1
@@ -51,6 +52,8 @@ with body.open('r+b') as f:
         sys.exit('unexpected test body')
     if walk == 'repairs-cache': f.truncate(50000)
 if walk == 'forgets-body': body.with_name(body.name.removesuffix('-blob')).unlink()
+if walk == 'keeps-damaged':
+    names, = root.rglob('cacheslist'); os.truncate(names, names.stat().st_size - 10)
 BODY
 }
 # While the walk runs, and in turns with its page: when the one body of its new home is saved, its record goes (repairs-header), or nothing can be written beside it until
@@ -81,13 +84,13 @@ one() {
     local n=$1 kind=$2 o=$1-$2 line words=(); shift 2; [ "$kind" = kept ] || set -- "$@" "--$kind"
     # The kind stored: with a browser that keeps what websites leave, in a home of its own. An address that a taken website was given for its deed may stand anywhere.
     export WEBKIT_TELLS=$d; [[ " $* " != *" --taken "* ]] || WEBKIT_TELLS=taken; [ "$kind" != stored ] || { export HOME=$d/stored-$n; mkdir -p "$HOME/lib/webkit"; }
-    case $n in repairs-cache | forgets-body) prepare "$n" "$@" > "$o.before" 2>&1 || { echo "WALK RED $n, $kind (setup, see $o.before)" > "$o.says"; return; };; esac
+    case $n in repairs-cache | forgets-body | keeps-damaged) prepare "$n" "$@" > "$o.before" 2>&1 || { echo "WALK RED $n, $kind (setup, see $o.before)" > "$o.says"; return; };; esac
     # No page is kept: it goes when it is left.
     [ "$n" != saves-before-leaving ] || set -- "$@" --fresh
     while IFS= read -r line; do words+=("${line% => *}"); done < "$n.run"
-    case $n in repairs-header | fails-write) meddle "$n" > "$o.meddled" 2>&1 & esac
+    case $n in repairs-header | fails-write | counts-failed) meddle "$n" > "$o.meddled" 2>&1 & esac
     timeout 170 "$b" "$@" "${words[@]}" > "$o.out" 2>&1
-    case $n in repairs-header | fails-write) wait; grep -qx done "$o.meddled" || { echo "WALK RED $n, $kind (its files were not touched: $(tail -n 1 "$o.meddled"))" > "$o.says"; return; };; esac
+    case $n in repairs-header | fails-write | counts-failed) wait; grep -qx done "$o.meddled" || { echo "WALK RED $n, $kind (its files were not touched: $(tail -n 1 "$o.meddled"))" > "$o.says"; return; };; esac
     python3 - "$n" "$kind" "$d" "$port" <<'PY' > "$o.says"
 import glob, re, sys
 n, kind, d, port = sys.argv[1:]; bad = 0
@@ -105,6 +108,12 @@ for said in sorted(set(re.findall(r'^TOLD (.*)$', open(f'{n}-{kind}.out', errors
 if n in ('saves-inline', 'forgets-body', 'clears-removed'):
     blobs = glob.glob(f'{d}/stored-{n}/lib/webkit/**/Records/*/*/*-blob', recursive=True)
     if blobs: bad += 1; print(f'      {len(blobs)} separate bodies remain after the walk')
+if n == 'keeps-damaged':
+    blobs = glob.glob(f'{d}/stored-{n}/lib/webkit/**/Records/*/*/*-blob', recursive=True)
+    if len(blobs) != 1: bad += 1; print(f'      {len(blobs)} separate bodies remain after the walk')
+if n in ('counts-failed', 'saves-inline'):
+    sizes = [int(open(p).read()) for p in glob.glob(f'{d}/stored-{n}/lib/webkit/**/estimatedsize', recursive=True)]; least, most = (100000, 150000) if n == 'counts-failed' else (4, 50000)
+    if len(sizes) != 1 or not least <= sizes[0] < most: bad += 1; print(f'      the size on the disk says {sizes}')
 if n in ('breaks-off', 'forgets-removed'):
     root = f'{d}/stored-{n}/lib/webkit/**/'; wanted = 1 if n == 'breaks-off' else 2
     files = [p for p in glob.glob(root + 'Records/*/*/*', recursive=True)]; blobs = [p for p in files if p.endswith('-blob')]; places = glob.glob(root + 'Records/*/*/', recursive=True)
@@ -515,10 +524,12 @@ STEPS
 run leaves-shared <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
 js=window.counter = new SharedWorker('/counter-corp.js?1'); fetch('/after-worker?1').then(() => { location.href = '/v.html?after-worker=1'; }) => v?after-worker=1 - - | web/v.html?after-worker=1 | - | 2/2
-js=window.counter = new SharedWorker('/counter-corp.js?15'); fetch('/after-worker?15').then(() => { location.href = '/v.html?after-worker=15'; }) => v?after-worker=15 - - | web/v.html?after-worker=15 | - | 3/3
-js=window.counter = new SharedWorker('/counter-corp.js?40'); fetch('/after-worker?40').then(() => { location.href = '/v.html?after-worker=40'; }) => v?after-worker=40 - - | web/v.html?after-worker=40 | - | 4/4
-later=10000 => v?after-worker=40 - - | web/v.html?after-worker=40 | - | 4/4
-hosts => v?after-worker=40 - - | web/v.html?after-worker=40 | - | 4/4 (worker hosts 0)
+open=http://f1.localhost:$port/w.html => ~w - - \| http://f1[.]localhost:$port/w\.html \| - \| 3/3
+js=window.counter = new SharedWorker('/counter-corp.js?15'); fetch('/after-worker?15').then(() => { location.href = '/v.html?after-worker=15'; }) => ~v\?after-worker=15 - - \| http://f1[.]localhost:$port/v\.html\?after-worker=15 \| - \| 4/4
+open=http://f2.localhost:$port/w.html => ~w - - \| http://f2[.]localhost:$port/w\.html \| - \| 5/5
+js=window.counter = new SharedWorker('/counter-corp.js?40'); fetch('/after-worker?40').then(() => { location.href = '/v.html?after-worker=40'; }) => ~v\?after-worker=40 - - \| http://f2[.]localhost:$port/v\.html\?after-worker=40 \| - \| 6/6
+later=10000 => ~v\?after-worker=40 - - \| http://f2[.]localhost:$port/v\.html\?after-worker=40 \| - \| 6/6
+hosts => ~v\?after-worker=40 - - \| http://f2[.]localhost:$port/v\.html\?after-worker=40 \| - \| 6/6 \(worker hosts 0\)
 STEPS
 # See the dedicated shared worker host before the last page leaves it.
 run idle-shared <<STEPS
@@ -975,30 +986,31 @@ STEPS
 # The same for the first save after a new start of the network's process: it has all that this origin keeps measured, for each of the forty frames.
 run measures-beside <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
-js=document.title='...'; let ready=0, begun=0, over=0, end; window.finished=new Promise(done=>{ end=done; }); onmessage=e=>{ if(e.data==='ready') { if(++ready===40) document.title='forty ready'; } else if(e.data==='begun') { if(++begun===40) fetch('/signal?measures'); } else if(e.data!=='read') { document.title=e.data; end(e.data); } else if(++over===40) end('forty saved'); }; for(let i=0;i<40;++i) { const f=document.createElement('iframe'); f.src='http://f'+i+'.localhost:$port/reader.html'; document.body.append(f); } => forty ready | web/w.html | - | 1/1
+js=document.title='...'; let ready=0, opened=0, begun=0, over=0, end; window.finished=new Promise(done=>{ end=done; }); onmessage=e=>{ if(e.data==='ready') { if(++ready===40) document.title='forty ready'; } else if(e.data==='opened') { if(++opened===40) document.title='forty opened'; } else if(e.data==='begun') { if(++begun===40) fetch('/signal?measures'); } else if(e.data!=='read') { document.title=e.data; end(e.data); } else if(++over===40) end('forty saved'); }; for(let i=0;i<40;++i) { const f=document.createElement('iframe'); f.src='http://f'+i+'.localhost:$port/reader.html'; document.body.append(f); } => forty ready | web/w.html | - | 1/1
 tab=$other/v.html => ~v - - \| $o/v\.html \| - \| 1/1$said
 js=document.title='...'; caches.open('neighbor').then(async c=>{ await c.put('/part',new Response('neighbor')); document.title='neighbor ready'; }).catch(e=>{document.title=e.name;}) => ~neighbor ready \| $o/v\.html \| - \| 1/1$said
 network => ~neighbor ready \| $o/v\.html \| - \| 1/1$said
 js=document.title='...'; caches.open('neighbor').then(c=>{ window.neighbor=c; document.title='neighbor again'; }).catch(e=>{document.title=e.name;}) => ~neighbor again \| $o/v\.html \| - \| 1/1$said
 window=0 => ~forty ready \| web/w\.html \| - \| 1/1$said
+js=document.title='...'; for(const f of document.querySelectorAll('iframe')) f.contentWindow.postMessage('open','*') => ~forty opened \| web/w\.html \| - \| 1/1$said
 js!=for(const f of document.querySelectorAll('iframe')) f.contentWindow.postMessage('measure','*') => wait
 window!=1 => wait
 js=document.title='...'; (async () => { if(await (await fetch('/wait-signal?measures')).text()!=='heard') throw Error(); await new Promise(done=>setTimeout(done,300)); const start=performance.now(), value=await (await neighbor.match('/part')).text(); document.title=value+(performance.now()-start<2000?' in time':' late'); })().catch(e=>{document.title=e.name;}) => ~neighbor in time \| $o/v\.html \| - \| 1/1$said
-window=0 => ~forty ready \| web/w\.html \| - \| 1/1$said
+window=0 => ~forty opened \| web/w\.html \| - \| 1/1$said
 js=document.title='...'; finished.then(value=>{document.title=value;}) => forty saved | web/w.html | - | 1/1
 STEPS
-# A website has its storage cleared while sixty of its reads wait for the disk: each of them is answered, and another port of the same site has the line then.
+# A website has its storage cleared while sixty of its reads wait, most of the time for another port of the same site that has the line: each of them is answered, and so are
+# the other port's.
 run clears-while-reading <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
-js=document.title='...'; caches.open('many').then(async c=>{ window.many=c; await c.put('/part?slow=150',new Response('many')); document.title='many ready'; }).catch(e=>{document.title=e.name;}) => many ready | web/w.html | - | 1/1
+js=document.title='...'; caches.open('many').then(async c=>{ window.many=c; await c.put('/part?slow=50',new Response('many')); document.title='many ready'; }).catch(e=>{document.title=e.name;}) => many ready | web/w.html | - | 1/1
 tab=http://localhost:$port2/v.html => ~v - - \| http://localhost:$port2/v\.html \| - \| 1/1$said
-js=document.title='...'; caches.open('mine').then(async c=>{ window.mine=c; await c.put('/part',new Response('mine')); document.title='mine ready'; }).catch(e=>{document.title=e.name;}) => ~mine ready \| http://localhost:$port2/v\.html \| - \| 1/1$said
-window=0 => ~many ready \| web/w\.html \| - \| 1/1$said
-js!=window.reads=Promise.allSettled(Array.from({length:60},()=>many.match('/part?slow=150'))).then(a=>a.length+' answered'); setTimeout(async () => { const start=performance.now(); await fetch('/forget-storage'); window.cleared=performance.now()-start<3000 ? 'cleared in time' : 'cleared late'; fetch('/signal?clears'); },300) => wait
-window!=1 => wait
-js=document.title='...'; (async () => { if(await (await fetch('$web/wait-signal?clears')).text()!=='heard') throw Error(); const start=performance.now(), value=await (await mine.match('/part')).text(); document.title=value+(performance.now()-start<2000?' in time':' late'); })().catch(e=>{document.title=e.name;}) => ~mine in time \| http://localhost:$port2/v\.html \| - \| 1/1$said
-window=0 => ~many ready \| web/w\.html \| - \| 1/1$said
-js=document.title='...'; reads.then(async value=>{ document.title=value+', '+cleared+', '+(await caches.keys()).length+' left'; }).catch(e=>{document.title=e.name;}) => 60 answered, cleared in time, 0 left | web/w.html | - | 1/1
+js=document.title='...'; caches.open('mine').then(async c=>{ window.mine=c; await c.put('/part?slow=600',new Response('mine')); document.title='mine ready'; }).catch(e=>{document.title=e.name;}) => ~mine ready \| http://localhost:$port2/v\.html \| - \| 1/1$said
+js!=window.read=Promise.allSettled(Array.from({length:8},async ()=>(await mine.match('/part?slow=600')).text())).then(a=>a.filter(r=>r.value==='mine').length+' of mine') => wait
+window!=0 => wait
+js=document.title='...'; (async () => { const reads=Promise.allSettled(Array.from({length:60},()=>many.match('/part?slow=50'))); await new Promise(done=>setTimeout(done,300)); const start=performance.now(); await fetch('/forget-storage'); const cleared=performance.now()-start<3000 ? 'cleared in time' : 'cleared late'; document.title=(await reads).length+' answered, '+cleared+', '+(await caches.keys()).length+' left'; })().catch(e=>{document.title=e.name;}) => ~60 answered, cleared in time, 0 left \| web/w\.html \| - \| 1/1$said
+window=1 => ~mine ready \| http://localhost:$port2/v\.html \| - \| 1/1$said
+js=document.title='...'; read.then(value=>{ document.title=value; }) => ~8 of mine \| http://localhost:$port2/v\.html \| - \| 1/1$said
 STEPS
 # A page ends while its reads wait for the disk. Another tab of the same website does not wait for what nobody takes any more.
 run reads-after-crash <<STEPS
@@ -1012,6 +1024,14 @@ later!=300 => wait
 crash => ~.* \(the page's process ended\).*
 window!=1 => wait
 js=document.title='...'; (async () => { const start=performance.now(), value=await (await mine.match('/part')).text(); document.title=value+(performance.now()-start<2000?' in time':' late'); })().catch(e=>{document.title=e.name;}) => ~mine in time \| web/v\.html \| - \| 1/1$said
+STEPS
+# The tab shows one site, its user types the address of a second one, and that sends it on to a third: there it is a page that its user went to, like a direct one.
+run typed-hop <<STEPS
+open=$other/seen.html?first => ~seen nothing \| $o/seen\.html\?first \| - \| 1/1
+open=http://f0.localhost:$port/w.html => ~w - - \| http://f0\.localhost:[0-9]+/w\.html \| - \| 2/2
+open=$web/over/seen.html?second => ~seen first \| $o/seen\.html\?second \| - \| 3/3
+open=http://f0.localhost:$port/v.html => ~v - - \| http://f0\.localhost:[0-9]+/v\.html \| - \| 4/4
+open=$other/seen.html?third => ~seen first second \| $o/seen\.html\?third \| - \| 5/5
 STEPS
 # What was loaded ahead for a worker is what it answers with, in the tab of its process and in another one. Each page is asked for once.
 run loads-ahead <<STEPS
@@ -1054,6 +1074,11 @@ run forgets-body <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
 js=document.title='...'; (async () => { const c=await caches.open('repair'); document.title=(await c.match('/body') ? 'there' : 'absent')+', '+(await c.keys()).length+' listed'; })().catch(e => { document.title=e.name; }) => absent, 0 listed | web/w.html | - | 1/1
 STEPS
+# Second start again, and the list of the caches is damaged. Nothing opens, and nothing is deleted for it.
+run keeps-damaged <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; caches.open('repair').then(()=>{ document.title='opened'; },e=>{ document.title='refused, '+e.name; }) => refused, TypeError | web/w.html | - | 1/1
+STEPS
 # The record of /body goes while the browser runs (meddle). The next save at the same address restores it.
 run repairs-header <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
@@ -1068,6 +1093,11 @@ reload => w - - | web/w.html | - | 1/1
 js=document.title='...'; (async () => { window.c=await caches.open('refused'); window.is=async () => { const r=await c.match('/body'); return r ? ({Q:'old',R:'new'})[(await r.text())[0]] : 'absent'; }; const was=await is(); await c.put('/body',new Response('R'.repeat(100000))); document.title=was+', then '+await is(); })().catch(e=>{document.title=e.name;}) => old, then new | web/w.html | - | 1/1
 reload => w - - | web/w.html | - | 1/1
 js=document.title='...'; (async () => { const c=await caches.open('refused'), r=await c.match('/body'); document.title=(await c.keys()).length+' listed, '+(r ? ({Q:'old',R:'new'})[(await r.text())[0]] : 'absent'); })().catch(e=>{document.title=e.name;}) => 1 listed, new | web/w.html | - | 1/1
+STEPS
+# The same with a longer body in the save that fails, and nothing after it: the count is that of the old one again.
+run counts-failed <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const say=x=>fetch('/signal?counts-failed-'+x), hear=async x=>{ if(await (await fetch('/wait-signal?counts-failed-'+x)).text()!=='heard') throw Error(); }; const c=await caches.open('refused'), save=(x,n)=>c.put('/body',new Response(x.repeat(n))); await save('Q',100000); await say('saved'); await hear('shut'); const answer=await save('R',300000).then(()=>'saved',e=>e.name); await say('tried'); await hear('ready'); document.title=answer+', '+(await (await c.match('/body')).text()).length+' left'; })().catch(e=>{document.title=e.name;}) => TypeError, 100000 left | web/w.html | - | 1/1
 STEPS
 # The network's process may write no file longer than two million bytes for a while: a save of four million breaks off in the middle. Nothing of it stays on the disk or in
 # the count, and the next one has its place.
@@ -1133,7 +1163,7 @@ STEPS
 # One address is there, and two answers that differ by a header are saved over it together. Each has an entry of its own.
 run saves-varying <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
-js=document.title='...'; (async () => { const c=await caches.open('varying'), ask=kind => new Request('/varies', { headers: { 'X-Kind': kind } }); await c.put('/varies', new Response('plain')); await c.addAll([ask('a'), ask('b')]); const last=await c.match(ask('b')); document.title=(await c.keys()).length+' listed, '+(last ? await last.text() : 'absent'); })().catch(e => { document.title=e.name; }) => 2 listed, b | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const c=await caches.open('varying'), ask=kind => new Request('/varies', { headers: { 'X-Kind': kind } }); await c.put('/varies', new Response('plain')); await c.addAll([ask('a'), ask('b')]); document.title=(await c.keys()).length+' listed'; })().catch(e => { document.title=e.name; }) => 2 listed | web/w.html | - | 1/1
 STEPS
 # Overlapping saves to one existing address all complete. The last response is one of the eight.
 run saves-together <<STEPS

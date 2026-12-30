@@ -11155,10 +11155,10 @@ index 0000000..76d048d
 +} // namespace WebKit
 diff --git b/Source/WebKit/UIProcess/thylacine/NavigationIdentifierPolicy.h b/Source/WebKit/UIProcess/thylacine/NavigationIdentifierPolicy.h
 new file mode 100644
-index 0000000..8d47502
+index 0000000..0682ead
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/NavigationIdentifierPolicy.h
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,85 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -11207,7 +11207,23 @@ index 0000000..8d47502
 +        if (WebCore::ResourceRequest::upgradeInsecureRequest(upgraded) && upgraded.port() == proposed.port())
 +            request.setURL(WTF::move(upgraded), request.didFilterLinkDecoration());
 +    }
-+    if (request == action.request && (!action.originalRequest || request == *action.originalRequest))
++    // A continuing load skips the usual main-frame request setup.
++    if (request.url().protocolIsInHTTPFamily()) {
++        request.setIsTopSite(true);
++        request.setFirstPartyForCookies(request.url());
++    }
++
++    // These describe a page action, even when both requests compare equal.
++    action.downloadAttribute = String { };
++    action.ownerPermissionsPolicy = std::nullopt;
++    action.clientRedirectSourceForHistory = String { };
++    action.privateClickMeasurement = std::nullopt;
++
++    // WebCore equality alone treats an unset disposition as cross-site.
++    auto matches = [&](const auto& candidate) {
++        return request.sameSiteDisposition() == candidate.sameSiteDisposition() && request == candidate;
++    };
++    if (matches(action.request) && (!action.originalRequest || matches(*action.originalRequest)))
 +        return;
 +    action.request = WTF::move(request);
 +    action.originalRequest = std::nullopt;

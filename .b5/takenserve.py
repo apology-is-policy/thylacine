@@ -13,6 +13,7 @@
 #   /signal?NAME  /wait-signal?NAME   the second one is answered when the first one has come, with "heard", or with "nothing" after ten seconds
 #   /after-worker?N           N ms after /counter-corp.js?N      /count-NAME   how often it was asked for, and may be kept for ten minutes
 #   /cached.js                a worker that answers /cached from its cache      /reader.html   a frame that reads from its cache when it is told to
+#   /seen.html?NAME           names the marks that came along, and leaves NAME
 #   /ahead.html                says whether it was loaded ahead for a worker, and how often it was asked for      /ahead.js   the worker that has it loaded ahead
 #   /breaks.js                a classic worker script that does not parse (a same-origin worker whose parse error the maker's own process reports)
 #   everything else is one letter
@@ -73,11 +74,12 @@ onmessage = event => event.waitUntil((async () => {
             if path == '/signal': signal.set()
             body = b'heard' if signal.wait(10) else b'nothing'
         elif path == '/varies': body = self.headers.get('X-Kind', 'none').encode()
+        elif path == '/seen.html': body = b'<!doctype html><title>seen %s</title>' % (' '.join(sorted(part.split('=')[0] for part in self.headers.get('Cookie', 'nothing').split('; '))).encode())
         elif path == '/ahead.js':
             body = b"""oninstall = event => event.waitUntil(skipWaiting());
 onactivate = event => event.waitUntil(registration.navigationPreload.enable().then(() => clients.claim()));
 onfetch = event => {
-    if (new URL(event.request.url).pathname === '/ahead.html') event.respondWith(event.preloadResponse.then(answer => answer ?? new Response('<title>nothing came ahead</title>', { headers: { 'Content-Type': 'text/html' } })));
+    if (new URL(event.request.url).pathname === '/ahead.html') event.respondWith(event.preloadResponse.then(async answer => new Response(answer ? await answer.text() : '<title>nothing came ahead</title>', { headers: { 'Content-Type': 'text/html' } })));
 };"""
         elif path == '/ahead.html':
             asked_for[self.path] = asked_for.get(self.path, 0) + 1
@@ -95,13 +97,16 @@ onfetch = event => {
             body = b"""<!doctype html><title>reader</title><script>
 let kept;
 const say = word => parent.postMessage(word, '*'), read = async () => (await kept.match('/part?slow=900')).text();
+let more;
+const openMore = async () => { more = await caches.open('more'); say('opened'); };
 const measure = async () => {
-    const saved = (await caches.open('more')).put('/new', new Response('new'));
+    const saved = more.put('/new', new Response('new'));
     say('begun');
     await saved;
     say('read');
 };
 onmessage = async event => {
+    if (event.data === 'open') return openMore().catch(error => say(error.name));
     if (event.data === 'measure') return measure().catch(error => say(error.name));
     const first = read();
     say('begun');
@@ -154,6 +159,7 @@ caches.open('frame').then(async cache => { kept = cache; await cache.put('/part?
         if path == '/counter-corp.js': self.send_header('Cross-Origin-Embedder-Policy', 'require-corp')
         if path == '/forget-cache': self.send_header('Clear-Site-Data', '"cache"')
         if path == '/varies': self.send_header('Vary', 'X-Kind')
+        if path == '/seen.html': self.send_header('Set-Cookie', f"{self.path.partition('?')[2] or 'plain'}=1; SameSite=Lax; Path=/seen.html")
         if path == '/forget-storage': self.send_header('Clear-Site-Data', '"storage"')
         self.send_header('Content-Type', 'text/html' if path.endswith('.html') else 'text/javascript' if path.endswith('.js') else 'text/plain'); self.send_header('Cache-Control', 'max-age=600' if path in ('/counted', '/batch-counted', '/filler', '/counted-page.html') or path.startswith('/count-') else 'no-store'); self.send_header('Access-Control-Allow-Origin', '*'); self.end_headers()
         if not isEmpty: self.wfile.write(body)
