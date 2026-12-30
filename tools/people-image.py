@@ -19,10 +19,12 @@ name in a finished ramfs to be `in`: macrunner/pack-guest.py asks that once more
 What is `in` has to be there for people, too: a tool that a build did not find must not leave out what they are told
 that they have. ramfs and archive see all of theirs at once; pool notes what it lets through, and met asks at the end.
 --self-test also wants a line for each program that tools/build.sh names, before a build stages any, and a disk for each
-name of the pool (disk_of there): the system's, for all that people get, since their pool is made with nothing in it.
+name of the pool (disk_of there): the system's, for all that people get, since their pool is made with nothing in it. And
+it asks macrunner/licences.py on whose terms each is given that is no program of ours: without that the app is not made.
 
 Exit 0: as the list has it. 3: something is `out`, or anybody may write to it. 4: something has no line. 5: something
 that is `in` is not there. Another: it could not be looked at."""
+import importlib.util
 import os
 import re
 import subprocess
@@ -47,6 +49,8 @@ def read_list(text):
             raise ValueError(f"line {n} has no name of the ramfs (bin/...) or of the pool (/...): {name}")
         if name.endswith("*") and which == "in":
             raise ValueError(f"line {n} lets in names that nobody wrote out: {name}")
+        if name.endswith("/") and which == "in" and name[0] != "/":
+            raise ValueError(f"line {n} lets in a directory of the ramfs, whose files have a line each: {name}")
         if name in rules:
             raise ValueError(f"line {n} is there twice: {name}")
         rules[name] = which == "in"
@@ -245,6 +249,13 @@ def packed(rules, data):
     return OUT if out else UNKNOWN if new else absent(rules, names, False)
 
 
+def termless(rules, parts):
+    """What people get and macrunner/licences.py has no terms for, but for the programs, whose crates it asks; and what
+    it has terms for though nobody gets it."""
+    there = {n for n, ok in rules.items() if ok}
+    return sorted(n for n in there - set(parts) if not n.startswith("bin/")), sorted(set(parts) - there)
+
+
 def self_test():
     text = "# a list\nin bin/cat\nout bin/cat-probe*   # why\nout bin/go-*\nin bin/go-on\nin /manual/\nout /manual/draft\nout /games/\nin /etc/one\n"
     rules = read_list(text)
@@ -252,7 +263,7 @@ def self_test():
             "/manual/a/b": True, "/manual/draft": False, "/manual/draft2": True, "/manual": None, "/games/x": False, "/etc/one": True, "/etc/one/two": None,
             "lib/cat": None, "cat": None}
     bad = [f"{n}: {is_in(rules, n)}, and not {w}" for n, w in want.items() if is_in(rules, n) is not w]
-    for wrong in ("in", "in bin/a b", "yes bin/a", "in bin/*", "in bin/a\nout bin/a", "out *", "out /", "in cat", "in bin/a*b", "in bin//a", "out bin/a", ""):
+    for wrong in ("in", "in bin/a b", "yes bin/a", "in bin/*", "in bin/a\nout bin/a", "out *", "out /", "in cat", "in bin/a*b", "in bin//a", "in lib/maps/", "out bin/a", ""):
         try:
             bad.append(f"the list {wrong!r} is taken: {read_list(wrong)}")
         except ValueError:
@@ -316,6 +327,9 @@ def self_test():
                 mkcpio.emit_entry(f, "TRAILER!!!", b"", 0)
             with open(at, "rb") as f:
                 run(want, f"an archive with {names}", packed, f.read())
+        got = termless(read_list("in bin/ours\nin lib/a\nin /b\nout /c\n"), {"lib/a": (), "/c": (), "bin/gone": ()})
+        if got != (["/b"], ["/c", "bin/gone"]):
+            bad.append(f"what has no terms, and whose are for nothing: {got}")
         told = 'local usr_bins=( "joey" "cat" )\nx_bins+=("login" "$bin")\nlocal pouch_bins=(\n "stratumd" )\n'
         if programs(told) != ["bin/cat", "bin/joey", "bin/login", "bin/stratumd"]:
             bad.append(f"the programs of a build: {programs(told)}")
@@ -360,6 +374,14 @@ def main(args):
             print(f"people-image: joey starts these without its boot probes too, and people do not get them: {few(tests)}\n"
                   "    An image for people ends at its start. A test belongs inside `#if THYLA_BOOT_PROBES`.", file=sys.stderr)
             return OUT
+        spec = importlib.util.spec_from_file_location("licences", os.path.join(os.path.dirname(LIST), "../macrunner/licences.py"))
+        licences = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(licences)
+        lack, gone = termless(rules, licences.PARTS)
+        if lack or gone:
+            print(f"people-image: PARTS in macrunner/licences.py does not say on whose terms these are given: {few(lack) or 'none'}; and it\n"
+                  f"    says it of these, which people do not get: {few(gone) or 'none'}. The app is not made so.", file=sys.stderr)
+            return UNKNOWN
         new, wrong = sort_out(rules, programs(text))[1], misplaced(rules, text)
         for w in wrong:
             print(f"people-image: on the wrong disk (disk_of in tools/build.sh): {w}", file=sys.stderr)

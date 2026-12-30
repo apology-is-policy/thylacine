@@ -114,12 +114,12 @@ Generated — do not edit between the markers (`quaestor render`).
 
 ## Recent changes
 
+- 2026-12-30 [[chg-2026-12-30-a-page-for-each-question-of-the-first-start]] — A page for each question of the first start and the login
 - 2026-12-30 [[chg-2026-12-30-a-restore-leaves-the-keys-with-the-shell]] — A layout that is restored leaves the keys with the shell
 - 2026-12-30 [[chg-2026-12-30-login-says-what-the-server-answered]] — login says what the file server answered at the logout
+- 2026-12-30 [[chg-2026-12-30-own-files-in-front-of-the-systems]] — A person's own files in front of the system's
 - 2026-12-30 [[chg-2026-12-30-the-console-follows-the-displays-scale]] — The console's text follows the display's scale
 - 2026-12-30 [[chg-2026-12-30-the-first-green-hour]] — The Mac app's first green hour
-- 2026-12-30 [[chg-2026-12-30-the-macs-shortcuts-for-the-guest]] — The Mac's own shortcuts can go to the guest
-- 2026-12-30 [[chg-2026-12-30-the-x-closes-a-panes-only-tile]] — The x closes a pane's only tile
-- 2026-12-29 [[chg-2026-12-29-a-lost-wake-is-seen]] — A wake that is lost turns a test red
-- 2026-12-29 [[chg-2026-12-29-a-theme-picked-while-a-program-prints]] — A theme picked while a program prints is whole
+- 2026-12-30 [[chg-2026-12-30-the-frames-of-a-line-go-before-its-cells]] — The frames of a line go before its cells
+- 2026-12-30 [[chg-2026-12-30-the-keys-type-in-the-persons-layout]] — The keys type in the layout of the person
 <!-- generated:end -->
