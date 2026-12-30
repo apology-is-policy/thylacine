@@ -365,6 +365,40 @@ memory when a test asks for that, and counts what a thread holds. It is a file, 
 sibling has to be given it in every checker that builds it (`tools/test-host-checkers.sh` runs them).
 Images with little memory left are asked for by `ls-halcyon-session-short`, in a session that login starts.
 
+## Which tile the header's x leaves (2026-12-29)
+
+`x` and the tile menu's Close act on every tile but the session's last
+(HALCYON-INSTRUMENT 6.5; the operator's vote: a pane goes with its only tile
+while others are open). `tiles::ends_the_session`, asked by `is_the_last`, says
+which that is: the one terminal in the session's own map, the same map that
+`when_none_is_left` ends the session by. It is asked at the press, when the
+menu opens, and again when the running-close dialog resolves.
+
+A tile leaves the map only when its surface's `TEV_CLOSE` is read, in a later
+pass, and one pass works off every press that waits. So `close_pane` marks the
+tile when the compositor takes the verb (`SessionTile::goes`), and a marked one
+is not counted: of two presses on the x of the last two tiles the second is
+refused. `surface_lost` takes the mark back, for that tile waits for a pane.
+
+The layout file cannot answer it. The console's leaf stays hosted behind the
+session, so the first workspace is listed with no tile of the session on it,
+and a rule "another workspace is live" let the x of the last tile on workspace 2
+log the person out. A program's own pane beside the last terminal is no
+reason to close that terminal either: it would go with the session. A program's
+own pane is not in the map, so its x always closes it.
+
+`count` (a tile's place in its stack) is still what the header shows, and what
+the console renderer goes by for its OWN tile, which leaves only out of a stack
+(`main.rs`, by the layout as it is at the press, `session::tile_count`; other
+panes on the console close by their x).
+Super+Shift+Q asks nothing of this: `pending_close`'s third field is false for
+it.
+
+Witnesses: `tiles::only_the_sessions_one_terminal_is_protected`, the menu's
+`the_tile_menu_offers_restart_and_close_by_state_and_skips_the_disabled`, and
+`ls-halcyon-manual` 8b (a pane's only tile closes) and 17c (the last tile on
+workspace 2, with workspace 1 listed, does not).
+
 ## Compositor gone: the console renderer re-attaches (December 15, M86 d)
 
 In renderer mode (main.rs) a `TapError::Gone` from the console surface's event
@@ -1265,9 +1299,29 @@ nothing waits.
 
 Three frames in a row are waited for at most (`IN_A_ROW`), then all that has come is taken
 at once: a held key beside a turning wheel is a change of kind for each event, and behind
-paints that are put off (150 ms) the queue of the surface would fill, which ends it. Leaving
-Normal mode drops the key that waits, or a program that took the whole screen meanwhile
-would get it.
+paints that are put off (150 ms) the queue of the surface would fill, which ends it. When
+Normal mode ends by anything but a key (`end_normal`: a menu's command, Super+K), the key
+that waits is dropped, or the program would get it. What stands behind the key that ends it
+is for the program and stays.
+
+**What is typed before a tile's next picture (2026-12-30).** A tile that was given a new
+size has new pixels and is not `ready()` until it has painted them, and a new tile is not
+until its first picture. Until this date a key that came in between was dropped without a
+word: the first letter of a session, and a few more with each pane that was opened or closed
+beside the shell, for a key that stands behind the size in the surface's queue is read in the
+same pass. Now `sight()` says what the tile shows: `Shown`, `Due` (pixels, no picture yet) or
+`Nothing` (no pixels: hidden, or none to be had). A key that comes at `Due` is kept
+(`Turns::early`, 128 at the most) and marks the tile dirty, and `Turns::next` gives it out
+behind the paint, after the event that waits for a frame and before the surface's queue. All
+other events are read when they come, for the picture may need the size that stands behind
+the key. At `Nothing` what is kept is forgotten, and keys are dropped as before
+(TAPESTRY-STORAGE.md: no blind input before the repaint). A press of a button and a step of
+the wheel are aimed at a picture, and are still dropped until there is one; so nothing waits
+for a frame at `Due` (`Turns::waits`), or a step would be read before a key that was there
+first. `SessionTile::too_early` asks for `Shown` for the same reason: the key that begins an
+inspection goes with the other keys, and a press may not overtake them. Keys let go of are not kept. A key that finds no room is said, once a tile. The latency
+line's `dropped` counts neither that one nor a key typed at a tile without pixels, so a 0
+there does not say that nothing was lost.
 
 Known: pasted text does not take the view back.
 
@@ -1658,8 +1712,8 @@ that enters or leaves NOR, a resize, a theme change, another size of the surface
 tile ([[sub-tapestryd]], "A press holds the pointer"). A drag at the edge takes its next
 step only when the last one is on the screen. While a program holds a synchronized
 frame, a left press or a key that begins an inspection is kept back with all that
-follows it (`SessionTile::too_early`, in the one slot of `Turns`), or the view would freeze a grid half
-drawn. So is one on a cleared page that rows have left and whose repaint is on its way
+follows it, at a tile that shows a picture (`SessionTile::too_early`, in the one slot of `Turns`), or the
+view would freeze a grid half drawn. So is one on a cleared page that rows have left and whose repaint is on its way
 (`Tile.page`): the screen shows those rows where the grid has others by then. Both waits end
 after 150 ms. A press right behind the key that ended an inspection waits a frame too: until that
 the tile's hit map is of the last live frame, and the console's is empty. The `inspect` action comes by the rail and not by the tile's own events; it is
@@ -3019,7 +3073,7 @@ Stack arm lays out only the shown members and the Tab arm opens the first shown
 one ([[sub-tapestryd]], KT-1.5d-3 F2). halcyond read the same rows without the
 token. On a root row stacked by Super+S ([console, tour, shell]) `parse_tree`
 numbered the two shown tiles 02 and 03 of a stack of 3, so the last shown tile's
-close box -- which refuses only a stack of one (HALCYON-INSTRUMENT 6.5, FINAL
+close box -- which then refused only a stack of one (HALCYON-INSTRUMENT 6.5, FINAL
 TILE IS PROTECTED) -- closed it, and the session with it; and `reset_plan`
 planned a focus on the console leaf, which the compositor refuses, so RESET
 reported RESET REFUSED.

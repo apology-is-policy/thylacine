@@ -23,6 +23,24 @@ needed the operator.
 
 ---
 
+## 2026-12-30 -- aux: five things a person ran into, and the hour that was green
+
+**What the walk brought up.** The operator walked through the Mac app's test version on 28 December and wrote down what was in the way. Three of the five changes come from that list: the x of a tile said "final tile is protected" while other panes were open, macOS took keys that were meant for the guest, and the first start's letters were tiny, for the console drew them at half the size of everything else on a display of 200 %. The other two were found beside it: keys typed into a session that had just begun went nowhere, and login said "dek evicted" whatever the file server had answered. What changes the system's behaviour was voted on first.
+
+**The Mac's shortcuts.** macOS has a call that makes it leave its shortcuts alone. It is private, and what it sets holds for the whole Mac, which its name does not say: measured on GitHub's Macs, a program that never takes it back leaves Command-Space dead with Finder in front. So the app has it in force only while its window has the keys, and gives it back from a second thread when its main one hangs.
+
+**The last tile.** Which tile ends the session looked like a question for the layout file, and that would have logged a person out from workspace 2. The session's own map of terminals ends the session, so that is what is asked.
+
+**Keys that nobody saw go.** The first cure left the keys with the shell's tile, and its scenario was green, for the welcome is built in 50 ms and hardly a key fell into that time. With ten panes to build, `echo w1 w2` arrived as `chow2`. What sends the keys was looked at first and was right. The keys had all been sent to the right tile, and Halcyon dropped them: a tile with a new size counts as not ready until it has painted, and a key that comes in between went into a branch that does nothing. Nothing said so, and the figure for dropped keys read 0. It had been so since hidden tiles give their pixels back, at every split beside a shell. The rule that nothing typed blindly may reach a program stands: the keys wait for the picture. Review GGGG read this part before it landed (P3 4, all cured): a step of the wheel could be read before a key that was there first, and a key that finds no room was lost without a word.
+
+**Review BBBB** (P0 0, P1 0, P2 2, P3 8) read all five before they landed. The two that mattered: two presses on the x in one pass ended the session, and an app that hangs would have kept the whole Mac without its shortcuts. All ten are cured. Two of the ten were scenarios or tests of mine that could be red on a right system or green on a wrong one.
+
+**A check that could not fail.** The landing's host tests stopped at one that main had already lost: `test-builder-paths.py --mutants`. Since the browser engine's port one write into the pool is named by a loop's variable alone, was read as a write of `/`, and stood for every name that people are to have. The build runs the test without its planted faults, so nothing said it. It reads the loop's words now.
+
+**The hour.** The alpha is to stand an hour of use. Three hours before this one were red, and each red was looked into: the app's memory while the display is off, one answer of 4.3 s, the file server's cache filling. This one had 53 rounds with the display on, 799 answers and none over 0.312 s. What made the 4.3 s is still not known, and the file server's low points rise by 0.1 MB a round; both are open.
+
+**Tried:** in guests on the Mac, over one image of main 2115a7c2f with the six: ls-display-follow, ls-display-follow-declared, ls-gfx-font, ls-gfx-mode, ls-gfx-panes and ls-logout; with a graphical session ls-halcyon-manual, ls-halcyon-login-close, ls-halcyon-session-instrument, ls-halcyon-scale-fitted, ls-halcyon-scale-session, ls-graphical-sak-scale, and ls-gfx-session under the older look; ls-halcyon-instrument on the console. ls-halcyon-login-keys with Halcyon built anew: 60 of 60 words at 30 and at 10 ms a key, and on the programs of main before this it is red for lost words. On GitHub: the app with its shortcuts on macOS 15 and 26, the device build, the host tests (halcyond 759, tapestryd 183, lictor 215, aurora 14), 32 planted faults, all red. Not tried: a person's own Mac with the switch for the shortcuts on.
+
 ## 2026-12-30 -- corona: a picture waits for its turn
 
 Branch corona/picture-waits, on top of text selection. Opus 5.6.

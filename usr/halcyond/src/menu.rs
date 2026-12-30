@@ -191,11 +191,11 @@ pub fn build_menu(rules: &[Rule], ty: &str, refv: &str) -> Menu {
 /// then the shell-owned Rename tile / Move to workspace / Restart / Close,
 /// each an INTERNAL action the owner interprets (`tile <verb> <id>`), never
 /// a shell command; unavailable ones disabled visibly. Restart is for a
-/// retained tile (14.6: a distinct NEW process); Close needs a sibling
-/// (6.5: the final tile is protected); Rename and Move wait on the dialog
+/// retained tile (14.6: a distinct NEW process); Close is not for a tile
+/// that is protected (6.5: the last of all); Rename and Move wait on the dialog
 /// family (I-7) and the workspace mechanism (I-4). The title row carries
 /// `tile` + the tile's name (a label, bounded by the painter's ellipsis).
-pub fn tile_menu(id: u32, name: &str, count: u32, retained: bool) -> Menu {
+pub fn tile_menu(id: u32, name: &str, closes: bool, retained: bool) -> Menu {
     let act = |verb: &str| {
         let mut a = String::from("tile ");
         a.push_str(verb);
@@ -205,7 +205,7 @@ pub fn tile_menu(id: u32, name: &str, count: u32, retained: bool) -> Menu {
     let mut restart = MenuItem::new("Restart", act("restart"));
     restart.enabled = retained;
     let mut close = MenuItem::new("Close", act("close"));
-    close.enabled = count > 1;
+    close.enabled = closes;
     let mut rename = MenuItem::new("Rename tile\u{2026}", act("rename"));
     rename.enabled = false;
     rename.separator_before = true;
@@ -1013,7 +1013,7 @@ mod tests {
             100,
             crate::layout::TEST_DISPLAY_W,
         );
-        let menu = tile_menu(7, "renderer.rs", 3, true);
+        let menu = tile_menu(7, "renderer.rs", true, true);
         let h = help::Help::from_chords("super+h split-h\nsuper+t picker\n");
         crate::short::without_spare(|| {
             for s in [sheet(), instrument] {
@@ -1209,20 +1209,20 @@ mod tests {
         assert_eq!(empty.sel, 0);
     }
     /// HALCYON-INSTRUMENT 14.9: the tile verb menu's four shell-owned items,
-    /// enabled by the tile's state (Restart for a retained tile, Close with
-    /// a sibling), the two unbuilt ones disabled behind a separator; the
+    /// enabled by the tile's state (Restart for a retained tile, Close for
+    /// one that is not the last), the two unbuilt ones disabled behind a separator; the
     /// keyboard skips disabled items and never activates one.
     #[test]
     fn the_tile_menu_offers_restart_and_close_by_state_and_skips_the_disabled() {
-        let m = tile_menu(7, "ut", 1, false);
+        let m = tile_menu(7, "ut", false, false);
         assert_eq!((m.ty.as_str(), m.refv.as_str()), ("tile", "ut"));
         let labels: Vec<&str> = m.items.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels, ["Restart", "Close", "Rename tile\u{2026}", "Move to workspace\u{2026}"]);
         assert!(!m.items[0].enabled, "a live tile does not restart");
-        assert!(!m.items[1].enabled, "a lone tile is protected");
+        assert!(!m.items[1].enabled, "the last tile is protected");
         assert!(!m.items[2].enabled && !m.items[3].enabled);
         assert!(m.items[2].separator_before && !m.items[1].separator_before);
-        let mut m2 = tile_menu(7, "ut", 3, true);
+        let mut m2 = tile_menu(7, "ut", true, true);
         assert!(m2.items[0].enabled && m2.items[1].enabled);
         assert_eq!(m2.sel, 0);
         assert_eq!(m2.key(MenuKey::Down), None);
@@ -1241,7 +1241,7 @@ mod tests {
         assert_eq!(m2.key(MenuKey::Up), None);
         assert_eq!(m2.sel, 1);
         // Every item disabled: Enter yields nothing, the selection stays.
-        let mut m3 = tile_menu(1, "x", 1, false);
+        let mut m3 = tile_menu(1, "x", false, false);
         assert_eq!(m3.sel, 0);
         assert_eq!(m3.key(MenuKey::Enter), None);
         assert_eq!(m3.key(MenuKey::Down), None);
@@ -1263,7 +1263,7 @@ mod tests {
             crate::layout::TEST_DISPLAY_W,
         );
         let mut gs = GlyphSource::new_vendored(64);
-        let m = tile_menu(7, "renderer.rs", 3, true);
+        let m = tile_menu(7, "renderer.rs", true, true);
         let (w, h) = menu_size(&m, &s, &mut gs, 900);
         assert!((224..=320).contains(&w), "clamped to 14.2's width: {}", w);
         // 4 + 24 + 1 + 4 x 28 + (4 + 1 + 4) + 4
@@ -1325,7 +1325,7 @@ mod tests {
         for (s, band, side) in [(sheet(), 0xFFCE_C4B6u32, 1), (instrument(), 0xFF19_1C1D, 4)] {
             let mut gs = GlyphSource::new_vendored(64);
             // Two rows apart by a separator, and a list with more than fits.
-            let mut apart = tile_menu(7, "ut", 3, true);
+            let mut apart = tile_menu(7, "ut", true, true);
             apart.items[2].enabled = true;
             apart.items[3].enabled = true;
             let many = workspace_menu(&[1, 2, 3, 4, 5, 6, 7, 8, 9], 0);
@@ -1370,7 +1370,7 @@ mod tests {
     fn the_pointer_selects_and_its_press_chooses() {
         for s in [sheet(), instrument()] {
             let mut gs = GlyphSource::new_vendored(64);
-            let (mut m, w, h) = painted(tile_menu(7, "ut", 3, true), 900, &s, &mut gs);
+            let (mut m, w, h) = painted(tile_menu(7, "ut", true, true), 900, &s, &mut gs);
             let at: Vec<(i32, i32)> = (0..4).map(|i| (w as i32 / 2, found(&m, i, w, h, &s, &gs)[0])).collect();
             let title = (w as i32 / 2, s.ipx(MENU_PAD_Y));
             assert_eq!((m.point(at[1], w, h, &s, &gs), m.sel), (true, 1));
@@ -1453,8 +1453,8 @@ mod tests {
     #[test]
     fn a_tremor_does_not_take_the_choice_from_the_keyboard() {
         let (s, mut gs) = (instrument(), GlyphSource::new_vendored(64));
-        let (mut m, w, h) = painted(tile_menu(7, "ut", 3, true), 900, &s, &mut gs);
-        m.pointer = tile_menu(7, "ut", 3, true).pointer;
+        let (mut m, w, h) = painted(tile_menu(7, "ut", true, true), 900, &s, &mut gs);
+        m.pointer = tile_menu(7, "ut", true, true).pointer;
         assert_eq!(m.place((40, 50), 40, (w, h), (1280, 800), &s), (40, 50));
         let y = found(&m, 1, w, h, &s, &gs)[4];
         assert_eq!(m.press((60, y), w, h, &s, &gs), None, "a press where nobody has seen the pointer");

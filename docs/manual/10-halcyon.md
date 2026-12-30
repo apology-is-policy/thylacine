@@ -58,10 +58,9 @@ Typing `exit` in a shell ends the shell but keeps its tile on the screen, with
 its output and a final line such as `Process ended · exit 0`. A kept tile can
 be restarted in place from its header menu, which a right click on the tile's
 header opens: Restart starts the tile's program again as a new process with an
-empty history. Close removes the tile when its pane holds another tile; for a
-pane's only tile the entry is unavailable, and Super+Shift+Q closes the tile
-instead. The menu's Rename tile and Move to workspace entries are shown but
-not available.
+empty history. Close removes the tile, and its pane with it when it holds no
+other. For the last tile of the session the entry is unavailable. The menu's
+Rename tile and Move to workspace entries are shown but not available.
 
 ### Move between tiles and arrange them
 
@@ -149,11 +148,11 @@ the tile and ends the command. Tab, Left and Right move between the two
 buttons, Enter or Space chooses, and Escape cancels.
 
 The `×` in a tile's header and Close in its header menu close the tile the same
-way, asking the same question over a running command. The `×` refuses to close
-a pane's only tile, which is reported as `FINAL TILE IS PROTECTED` on the
-bottom rail, and the menu's Close is unavailable for such a tile. Super+Shift+Q
-has no such restriction, which is how a pane's last tile, and finally the
-session, is closed.
+way, asking the same question over a running command. A pane goes when its only
+tile closes. The `×` refuses to close the last tile of the session, which is
+reported as `FINAL TILE IS PROTECTED` on the bottom rail, and the menu's Close is
+unavailable for it. Super+Shift+Q has no such restriction, and closing the last
+tile with it ends the session.
 
 The question is asked through the top rail. If the session's memory limit
 leaves no room for that rail, the bottom rail reports `NO MEMORY FOR THE TOP BAR`.
