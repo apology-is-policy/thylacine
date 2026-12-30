@@ -204,7 +204,10 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
   else holds the Spoor, a reference or the image cache's keep (`spoor_others_hold`;
   `dev9p_lock_flush_queue` with `release_locks`), and
   otherwise leaves them to the last reference, which follows at once and hands the
-  run to a closer with its clunk. An unlock the server never applied (`-P9_E_INTR` with the
+  run to a closer with its clunk. Before its unlock a close waits for the runs of the file that dying
+  threads' closes left to a closer (`wb_closed_runs_wait`; `wb_closed` marks an open whose last
+  descriptor has gone), as every set-lock does: no table names those opens any more
+  (`p9_closer.an_unlock_waits_for_a_closed_run`; round 62C F1). An unlock the server never applied (`-P9_E_INTR` with the
   call's mark, `wb_note_cancelled`: flushed) on a
   fid the session still holds stays owed the same way, as does one a death cut short, sent or
   not;
@@ -219,7 +222,8 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
   (`dev9p.lock_cancelled_flush_says_eintr`, with a server's own EINTR and a mark
   with nothing staged as its controls; an fsync after each leg resends the
   cancelled run with nothing latched). A flush that fails otherwise still sends
-  the request, and the error latches for the next write or fsync. The same
+  the request, and the error latches for the next write or fsync; a run that finds no room
+  is lost that way too at an unlock, and refuses a take with `-T_E_NOLCK`. The same
   `-T_E_INTR` from `dev9p_lock_sync` stops a lock call's flush of the file's other
   opens ([[sub-kernel-filelock]]); `P9_E_INTR == T_E_INTR` is asserted where the
   value crosses.
@@ -238,7 +242,7 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
   file a fid names, and reuses inode numbers. On a session that stages, a
   plain file's identity is learned where its fid is made (vote M33: **A file's
   name**), so a lock call asks nothing more; elsewhere the first asks once.
-- `dev9p_lock_sync(c, RELEASE)` flushes `c`'s run when the thread may wait.
+- `dev9p_lock_sync(c, RELEASE or TAKE)` flushes `c`'s run when the thread may wait.
   A thread that may not (a death is pending) queues `dev9p_lock_flush_job`,
   which holds `c`, on the session closer as a job alone (`P9_NOFID`, see
   [[sub-kernel-ninep-attach]]). It is queued ahead of the owner's deferred
@@ -319,7 +323,7 @@ The vtable (all slots non-stub today unless noted): `walk`, `walk_attrs`
 `poll_snapshot_release` / `poll_arm` (→ [[sub-kernel-ninep-dev9p-poll]]; there
 is no `.poll` since #98: a QTPOLL file asks its server, any other file answers
 always-ready without a wire op), `fsync`, `readdir`,
-`rename`, `unlink`, `stat_native`, `wstat_native`, plus `seekable = true`
+`rename`, `unlink`, `stat_native`, `stat_landed`, `wstat_native`, plus `seekable = true`
 (positioned I/O honors the byte offset — the #37 pread/pwrite gate) and
 `perm_enforced = true` (A-3b: kernel rwx enforcement ACTIVE on dev9p; the
 in-struct comment records the reconciliation that made the flip sound).
@@ -845,7 +849,7 @@ kernel holds nothing for it.
 
 **What a flush by another thread voids.** Before the ager, a run left `wb_len` by an operation of its
 own open or by another open's leg. Now it can go at any moment, so an answer and a look at the run
-are two steps with a flush between them. `wb_held_end` is taken before an fstat asks for the size
+are two steps with a flush between them. `wb_held_end` is taken before a stat asks for the size
 (`dev9p.wb_fstat_while_the_run_lands`), and a stat by name asks again when an event named the file
 between its answer and its look (`wb_answer_is_older`, `larder_changed_since`;
 `dev9p.m23_stat_by_name_while_the_run_lands`). The cached open needs neither: its pages fail closed on
@@ -896,8 +900,8 @@ fixed at attach), so its operations run no leg and take no pin (round 6 F9).
 **`wb_holder_flush(cl, key, self, pin, refused)`** -- the leg, by the caller's
 name (`struct dev9p_fkey`: **A file's name**, below). Observing
 legs pass no pin: `dev9p_open` (any mode but OTRUNC, before the Tlopen),
-`dev9p_open_cached`, `dev9p_read`, `dev9p_stat_native`, `dev9p_fsync`, and the
-walk-fused getattr; with no entry on any file (`g_wb_reg_count`) they return
+`dev9p_open_cached`, `dev9p_read`, `dev9p_stat_native`, `dev9p_stat_landed` (which passes no `self`, so the
+open's own run lands too), `dev9p_fsync`, and the walk-fused getattr; with no entry on any file (`g_wb_reg_count`) they return
 at once. Changing legs pass their pin and also drop the holder's anchor so
 it stops staging: `dev9p_write`, an OTRUNC `dev9p_open`,
 `dev9p_wstat_native`, `dev9p_loom_register`. Under the bucket lock the leg links
@@ -931,7 +935,13 @@ put in `*refused` when the caller asks, as is a refusal latched between the
 leg's look, which found the run held, and its flush, which found nothing left
 (round 6 F2a); or a run was waited out), `-T_E_INTR` (this thread's caught
 note cancelled the flush or ended the wait: `wb_note_cancelled`,
-`thread_caught_note_unwinds`) or `-T_E_IO` (a death). On a negative return
+`thread_caught_note_unwinds`), `-T_E_IO` (a death) or `-T_E_NOSPC` (the server had no room, and
+`p9_attached_closes_wait` gave up: the run is held still and nothing is latched, so another open's
+change must not pass it; round 62 F1, `p9_closer.refused_leg_keeps_the_run`. Behind that wait the run
+has one more try, for it may have landed meanwhile or room have come from elsewhere:
+`p9_closer.a_wait_given_up_looks_again`. An unlock and a last close cannot be refused: for them that
+try is the last, `keep` false, and lands the run or latches its error,
+`p9_closer.lock_passes_no_held_run`, `.a_last_close_is_the_last_try`). On a negative return
 the operation does not happen, its pin is released, and a run it flushed
 stays held. A server's own Rlerror(EINTR), with no caught note behind it, is
 a refusal like any other (R5b-F6). A refusal is latched, put in `*refused`
@@ -956,8 +966,8 @@ reports one to every descriptor's next fsync; the holder keeps its latch for
 its own next write, fsync or last close. A third open's fsync, which flushes
 nothing, is told of the refusal once, by its record (below). A cached open whose leg failed fails the open:
 `dev9p_open_cached` records the errno with `dev_walk_failed` and returns
-NULL, and the resolver fails the open with it rather than take the normal
-path with the run still held (M15 round 5, R5b-F3; [[sub-kernel-stalk]]). A
+NULL, and the resolver fails the open with an EINTR at once and goes name by name with
+any other, where the normal open's leg answers (M15 round 5, R5b-F3; [[sub-kernel-stalk]]). A
 leg that landed a run returns NULL with no errno, and the normal path opens
 the file after the flush.
 
@@ -1465,9 +1475,13 @@ Legs: `dev9p.lock_close_order`, `dev9p.wb_last_close_with_holder`,
   `stat_native` is the real surface — its `valid`-mask gating on
   mode/uid/gid is fail-closed for the A-3 enforcement, and `qid_type` maps
   through `qid_type_p9_to_kernel` including the QTPOLL carry-through).
-- An fstat on the STAGING fd reports the held run's end (`wb_held_end`; the Go
-  buildid truncate-gate); a stat through any other name or open lands the run first
-  (12.6).
+- SYS_FSTAT asks `stat_landed`: the run lands first, the open's own as well, so the times it tells are
+  those behind every write and stay until the next one. What is held behind that leg is a write beside
+  the ask, and its bytes are left out of the size, for the time would be from before them (S29-806; `dev9p.wb_fstat_tells_the_time_behind_the_run`).
+  A run that is refused and lost is told to the holder's next write (`dev9p.wb_fstat_leaves_a_refusal_to_the_writer`);
+  one that is held still for want of room is this ask's own ENOSPC.
+- `stat_native` through the holder reports the held run's end (`wb_held_end`) and leaves the run held, with
+  the server's times from before it. It is for SEEK_END and for who wants the type or the owner.
 - `t_stat_from_p9_attr` is shared by stat_native and walk_attrs — the two
   MUST report identical shapes or the pounce X-search diverges from the
   per-component loop. It takes the client because the identity cape is
@@ -1503,6 +1517,7 @@ return AND the dentry drop), the Larder integration
 `dev9p.page_cache_serve_and_gate`), the wb battery
 (`dev9p.wb_{coalesce_one_twrite,overlay_read,flush_at_close,
 fsync_flush_and_error,nonappend_writethrough,fstat_staged_size,
+fstat_tells_the_time_behind_the_run,fstat_leaves_a_refusal_to_the_writer,
 fstat_while_the_run_lands,cap_flush,flush_wait_sleeps,flush_wait_ends_for_a_caught_note,
 budget_fallback,budget_keeps_the_order,populate_readback,append_chain,failed_flush,
 writethrough_range}`), the G2 dirfid battery

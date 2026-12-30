@@ -2577,8 +2577,8 @@ s64 sys_close_for_test(struct Proc *p, u64 h) { return sys_close_in(p, h); }
 // syscalls, stratumd's keyfile_load fails at the first fstat / lseek and
 // the system-pool mount never starts.
 //
-// SYS_FSTAT routes through dev->stat_native. Every Dev a namespace fd can carry
-// implements it except devcap (the /cap elevation leaves); the other slotless
+// SYS_FSTAT routes through dev->stat_landed, or stat_native where a Dev has none.
+// Every Dev a namespace fd can carry implements the latter except devcap (the /cap elevation leaves); the other slotless
 // Devs (devnull, devzero, devfull, devrandom, devnone) are reached only by a
 // direct attach, since /dev/* fds carry devdev. A slotless Dev answers
 // -T_E_IO. A /srv listener, which is no Spoor, is a socket (vote 222); a handle of any
@@ -2591,16 +2591,9 @@ s64 sys_close_for_test(struct Proc *p, u64 h) { return sys_close_in(p, h); }
 // no per-Spoor cursor lock — concurrent lseek/read/write on the same fd
 // from different threads is unspecified (POSIX user serializes).
 
-// Inner — kernel-side helper exposing the t_stat fill for a Spoor.
-// Returns 0 on success (out populated), -1 for a NULL Spoor or a Dev with no
-// stat_native slot, or the Dev's own failure verbatim (dev9p's is the server's
-// -errno; other Devs answer -1).
-// Non-static (declared in <thylacine/spoor.h>): the stalk resolver shares this
-// stat-fetch for its per-component X-search.
-int spoor_stat_native(struct Spoor *c, struct t_stat *out) {
-    if (!c || !out)                                  return -1;
-    if (!c->dev || !c->dev->stat_native)             return -1;
-    int rc = c->dev->stat_native(c, out);
+static int stat_by(int (*ask)(struct Spoor *, struct t_stat *), struct Spoor *c, struct t_stat *out) {
+    if (!ask)                                        return -1;
+    int rc = ask(c, out);
     // #100: the device identity is the Spoor's (Plan 9 Chan.dev), not the Dev's.
     // Stamp it after a clean fill so (devno, qid.path) uniquely names a file across
     // mount sessions -- fstat and the stat leaf-Spoor fallback both land here; the
@@ -2608,6 +2601,25 @@ int spoor_stat_native(struct Spoor *c, struct t_stat *out) {
     // instance Dev has one number for all its Spoors, a dev9p session one of its own.
     if (rc == 0) out->devno = c->devno;
     return rc;
+}
+
+// Inner — kernel-side helper exposing the t_stat fill for a Spoor.
+// Returns 0 on success (out populated), -1 for a NULL Spoor or a Dev with no
+// stat_native slot, or the Dev's own failure verbatim (dev9p's is the server's
+// -errno; other Devs answer -1).
+// Non-static (declared in <thylacine/spoor.h>): the stalk resolver shares this
+// stat-fetch for its per-component X-search.
+int spoor_stat_native(struct Spoor *c, struct t_stat *out) {
+    if (!c || !out || !c->dev)                       return -1;
+    return stat_by(c->dev->stat_native, c, out);
+}
+
+// The same for who is told the times: they stand still until the next write only if every
+// write before the ask has reached the file. Who wants the size or the type alone asks
+// spoor_stat_native, which leaves held writes held (LARDER-DESIGN 12.6).
+static int spoor_stat_landed(struct Spoor *c, struct t_stat *out) {
+    if (!c || !out || !c->dev)                       return -1;
+    return stat_by(c->dev->stat_landed ? c->dev->stat_landed : c->dev->stat_native, c, out);
 }
 
 // #194: sample the backing file's size for the Image-cache file_limit stamp.
@@ -2688,7 +2700,7 @@ s64 sys_fstat_for_proc(struct Proc *p, u64 hraw, struct t_stat *out_k) {
         return 0;
     }
 
-    int sr = spoor_stat_native(c, out_k);
+    int sr = spoor_stat_landed(c, out_k);
     spoor_clunk(c);
     if (sr == 0)                                     return 0;
     if (sr == -(int)T_E_BADF)                        return -(s64)T_E_IO;

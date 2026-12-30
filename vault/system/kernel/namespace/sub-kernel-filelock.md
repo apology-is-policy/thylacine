@@ -380,7 +380,8 @@ sync fails (`do_setlk` after `nfs_sync_mapping`). Now `handle_lock_sync_file` st
 the cancelled flush and both arms return `-T_E_INTR`, so the restart lands every run.
 Only a take stops early. An unlock goes on, since nothing may refuse it; the
 re-check of a Proc take whose descriptor closed mid-call sends one inside a take's
-call, where a note can cancel a flush. The close paths pass `stop_cancelled = false`.
+call, where a note can cancel a flush. The close paths go on as well (`DEV_LOCK_SYNC_RELEASE`).
+A take is refused with `-T_E_NOLCK` too, where the server has no room for a run, which stays held.
 
 Leg `filelock.cancelled_flush_ends_call` drives both owners through three opens of one
 file with the fake Dev's release sync failing on the middle one. It checks the EINTR,

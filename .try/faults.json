@@ -1,0 +1,406 @@
+{
+"ab_wait_owes_all": [
+"kernel/dev9p.c",
+[
+[
+"    return wb_flush_run_locked(p, qid_path, p->wb_run, /*keep=*/true);\n",
+"    return wb_flush_run_locked(p, qid_path, WB_ANY_RUN, /*keep=*/true);\n"
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met, p9_closer.a_flush_job_owes_one_run"
+],
+"ft_skips_itself": [
+"kernel/dev9p.c",
+[
+[
+"lands ? NULL : p, NULL, NULL);",
+"p, NULL, NULL);"
+]
+],
+"dev9p.wb_fstat_tells_the_time_behind_the_run"
+],
+"ft_fstat_asks_the_size": [
+"kernel/syscall.c",
+[
+[
+"    int sr = spoor_stat_landed(c, out_k);",
+"    int sr = spoor_stat_native(c, out_k); (void)spoor_stat_landed;"
+]
+],
+"dev9p.wb_fstat_tells_the_time_behind_the_run"
+],
+"ft_seek_lands": [
+"kernel/syscall.c",
+[
+[
+"        if (spoor_stat_native(c, &ks) != 0)         { spoor_clunk(c); return -T_E_IO; }\n        s64 size",
+"        if (spoor_stat_landed(c, &ks) != 0)         { spoor_clunk(c); return -T_E_IO; }\n        s64 size"
+]
+],
+"dev9p.wb_fstat_tells_the_time_behind_the_run"
+],
+"ft_size_lands": [
+"kernel/dev9p.c",
+[
+[
+"return stat_of(c, out, false); }",
+"return stat_of(c, out, true); }"
+]
+],
+"dev9p.wb_fstat_tells_the_time_behind_the_run"
+],
+"ft_stops_staging": [
+"kernel/dev9p.c",
+[
+[
+"lands ? NULL : p, NULL, NULL);\n        if (lr < 0) return lr;",
+"lands ? NULL : p, NULL, NULL);\n        if (lr < 0) return lr;\n        if (lands) p->wb_known = false;"
+]
+],
+"dev9p.wb_fstat_tells_the_time_behind_the_run"
+],
+"ft_tells_the_refusal": [
+"kernel/dev9p.c",
+[
+[
+"        int lr = wb_holder_flush(p->client, wb_key_of(p, c->qid.path), lands ? NULL : p, NULL, NULL);\n        if (lr < 0) return lr;",
+"        int re = 0;\n        int lr = wb_holder_flush(p->client, wb_key_of(p, c->qid.path), lands ? NULL : p, NULL, &re);\n        if (lr < 0) return lr;\n        if (re < 0) return re;"
+]
+],
+"dev9p.wb_fstat_leaves_a_refusal_to_the_writer"
+],
+"ft_waits_for_all": [
+"kernel/dev9p.c",
+[
+[
+"static int dev9p_stat_landed(struct Spoor *c, struct t_stat *out) { return stat_of(c, out, true); }",
+"static int dev9p_stat_landed(struct Spoor *c, struct t_stat *out) {\n    struct dev9p_priv *p = priv_of(c);\n    if (p) { spin_lock(&p->wb_lock); if (p->wb_len || p->wb_flushers) (void)wb_flush_all_locked(p, c->qid.path); wb_unlock(p); }\n    return stat_of(c, out, true);\n}"
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met"
+],
+"ft_held_end_beside": [
+"kernel/dev9p.c",
+[
+[
+"    u64 held_end = lands ? 0 : wb_held_end(p);",
+"    u64 held_end = wb_held_end(p);"
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met"
+],
+"ft_held_end_before": [
+"kernel/dev9p.c",
+[
+[
+"    // LARDER-DESIGN 12.6: what the file's holder holds lands first. A run that is refused\n",
+"    const u64 held0 = wb_held_end(p);\n    // LARDER-DESIGN 12.6: what the file's holder holds lands first. A run that is refused\n"
+],
+[
+"    u64 held_end = lands ? 0 : wb_held_end(p);",
+"    u64 held_end = held0;"
+]
+],
+"dev9p.wb_fstat_leaves_a_refusal_to_the_writer"
+],
+"ft_leg_passes_a_held_run": [
+"kernel/dev9p.c",
+[
+[
+"                else if (rc != 0 && h->wb_len)                         stop = rc;   // a latch holds no run\n",
+""
+]
+],
+"p9_closer.refused_leg_keeps_the_run"
+],
+"ft_leg_passes_for_who_asks": [
+"kernel/dev9p.c",
+[
+[
+"                else if (rc != 0 && h->wb_len)                         stop = rc;   // a latch holds no run\n",
+"                else if (rc != 0 && h->wb_len && changing)                         stop = rc;   // a latch holds no run\n"
+]
+],
+"p9_closer.refused_leg_keeps_the_run"
+],
+"ft_leg_drops_the_anchor": [
+"kernel/dev9p.c",
+[
+[
+"                if (changing && stop == 0) {\n",
+"                if (changing) {\n"
+]
+],
+"p9_closer.refused_leg_keeps_the_run"
+],
+"ft_nobody_looks_for_a_closer": [
+"kernel/dev9p.c",
+[
+[
+"    p9_closers_look();\n",
+""
+]
+],
+"p9_closer.an_unlock_waits_for_a_closed_run"
+],
+"ft_cached_tells_a_name": [
+"kernel/stalk.c",
+[
+[
+"                    if (cwhy != T_E_INTR) {\n                        i           = ends[0];\n                        pounce_past = ends[nrun - 1];\n",
+"                    if (cwhy == 0) {\n                        i           = ends[0];\n                        pounce_past = ends[nrun - 1];\n"
+]
+],
+"stalk.fused_failure_keeps_the_x_gate"
+],
+"ft_cached_asks_again": [
+"kernel/stalk.c",
+[
+[
+"                    if (cwhy != T_E_INTR) {\n                        i           = ends[0];\n                        pounce_past = ends[nrun - 1];\n",
+"                    if (cwhy != T_E_INTR) {\n                        i           = ends[0];\n                        pounce_past = 0;\n"
+]
+],
+"stalk.a_failed_run_is_not_asked_again"
+],
+"ft_cached_one_name_apart": [
+"kernel/stalk.c",
+[
+[
+"                    if (cwhy != T_E_INTR) {\n                        i           = ends[0];\n                        pounce_past = ends[nrun - 1];\n",
+"                    if (cwhy != T_E_INTR && nrun > 1) {\n                        i           = ends[0];\n                        pounce_past = ends[nrun - 1];\n"
+]
+],
+"stalk.a_failed_run_is_not_asked_again"
+],
+"ft_walk_asks_again": [
+"kernel/stalk.c",
+[
+[
+"                if (why && why != T_E_NOENT && why != T_E_INTR) {\n                    i           = ends[0];\n                    pounce_past = ends[nrun - 1];\n",
+"                if (why && why != T_E_NOENT && why != T_E_INTR) {\n                    i           = ends[0];\n                    pounce_past = 0;\n"
+]
+],
+"stalk.a_failed_run_is_not_asked_again"
+],
+"ft_walk_one_name_apart": [
+"kernel/stalk.c",
+[
+[
+"                if (why && why != T_E_NOENT && why != T_E_INTR) {\n                    i           = ends[0];\n                    pounce_past = ends[nrun - 1];\n",
+"                if (why && why != T_E_NOENT && why != T_E_INTR && nrun > 1) {\n                    i           = ends[0];\n                    pounce_past = ends[nrun - 1];\n"
+]
+],
+"stalk.a_failed_run_is_not_asked_again"
+],
+"ft_unknown_asks_again": [
+"kernel/stalk.c",
+[
+[
+"                i           = ends[0];\n                pounce_past = ends[nrun - 1];\n                goto per_component;\n            }\n            if (!w) {\n",
+"                i           = ends[0];\n                pounce_past = 0;\n                goto per_component;\n            }\n            if (!w) {\n"
+]
+],
+"stalk.a_failed_run_is_not_asked_again"
+],
+"ft_given_up_looks_no_more": [
+"kernel/dev9p.c",
+[
+[
+"    if (!again && rc != -T_E_NOSPC) return rc;\n",
+"    if (!again) return rc;\n"
+]
+],
+"p9_closer.a_wait_given_up_looks_again"
+],
+"ft_given_up_drops": [
+"kernel/dev9p.c",
+[
+[
+"run, keep && !again);",
+"run, keep && again);"
+]
+],
+"p9_closer.refused_leg_keeps_the_run"
+],
+"ad_look_owes_all": [
+"kernel/dev9p.c",
+[
+[
+"rc = wb_flush_run_locked(h, path, changing ? WB_ANY_RUN : h->wb_run, keep);",
+"rc = wb_flush_run_locked(h, path, WB_ANY_RUN, keep);"
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met"
+],
+"ad_leg_change_owes_one": [
+"kernel/dev9p.c",
+[
+[
+"rc = wb_flush_run_locked(h, path, changing ? WB_ANY_RUN : h->wb_run, keep);",
+"rc = wb_flush_run_locked(h, path, h->wb_run, keep);"
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met"
+],
+"ad_close_owes_one": [
+"kernel/dev9p.c",
+[
+[
+"            rc = wb_flush_run_locked(p, c->qid.path, WB_ANY_RUN,       // or the latched failure\n                                     /*keep=*/!__atomic_load_n(&p->lock_granted, __ATOMIC_SEQ_CST));\n",
+"            rc = wb_flush_run_locked(p, c->qid.path, p->wb_run,       // or the latched failure\n                                     /*keep=*/!__atomic_load_n(&p->lock_granted, __ATOMIC_SEQ_CST));\n"
+]
+],
+"dev9p.wb_flush_wait_owes_the_run_it_met"
+],
+"ft_unlock_keeps": [
+"kernel/dev9p.c",
+[
+[
+"    int wr = wb_holders_land(p->client, wb_key_of(p, c->qid.path), NULL, NULL, NULL,\n                             /*keep=*/take);\n",
+"    int wr = wb_holders_land(p->client, wb_key_of(p, c->qid.path), NULL, NULL, NULL,\n                             /*keep=*/true);\n"
+]
+],
+"p9_closer.lock_passes_no_held_run"
+],
+"ft_take_loses_the_run": [
+"kernel/dev9p.c",
+[
+[
+"    int wr = wb_holders_land(p->client, wb_key_of(p, c->qid.path), NULL, NULL, NULL,\n                             /*keep=*/take);\n",
+"    int wr = wb_holders_land(p->client, wb_key_of(p, c->qid.path), NULL, NULL, NULL,\n                             /*keep=*/false);\n"
+]
+],
+"p9_closer.lock_passes_no_held_run"
+],
+"ft_take_goes_ahead": [
+"kernel/dev9p.c",
+[
+[
+"    if (wr == -T_E_NOSPC) return -T_E_NOLCK;\n    if (wr < 0)           return wr;\n",
+"    if (wr < 0 && wr != -T_E_NOSPC) return wr;\n"
+]
+],
+"p9_closer.lock_passes_no_held_run"
+],
+"ft_note_goes_ahead": [
+"kernel/dev9p.c",
+[
+[
+"    if (wr == -T_E_NOSPC) return -T_E_NOLCK;\n    if (wr < 0)           return wr;\n",
+"    if (wr == -T_E_NOSPC) return -T_E_NOLCK;\n    if (wr < 0 && wr != -T_E_INTR) return wr;\n"
+]
+],
+"dev9p.wb_flush_wait_ends_for_a_caught_note"
+],
+"ft_lock_lands_its_own": [
+"kernel/dev9p.c",
+[
+[
+"    int wr = wb_holders_land(p->client, wb_key_of(p, c->qid.path), NULL, NULL, NULL,\n                             /*keep=*/take);\n",
+"    int wr = !p->wb_eligible ? 0 : wb_holders_land(p->client, wb_key_of(p, c->qid.path), NULL, NULL, NULL,\n                             /*keep=*/take);\n"
+]
+],
+"p9_closer.an_unlock_lands_a_run_no_table_names"
+],
+"ft_take_lands_its_own": [
+"kernel/dev9p.c",
+[
+[
+"    int wr = wb_holders_land(p->client, wb_key_of(p, c->qid.path), NULL, NULL, NULL,\n                             /*keep=*/take);\n",
+"    int wr = take && !p->wb_eligible ? 0 : wb_holders_land(p->client, wb_key_of(p, c->qid.path), NULL, NULL, NULL,\n                             /*keep=*/take);\n"
+]
+],
+"p9_closer.an_unlock_lands_a_run_no_table_names"
+],
+"ft_close_lands_its_own": [
+"kernel/dev9p.c",
+[
+[
+"    if (granted && close_may_wait() &&\n        wb_holders_land(p->client, wb_key_of(p, c->qid.path), p, NULL, NULL,\n                        /*keep=*/false) >= 0) {\n",
+"    if (granted && close_may_wait()) {\n"
+]
+],
+"p9_closer.an_unlock_lands_a_run_no_table_names"
+],
+"ft_close_keeps": [
+"kernel/dev9p.c",
+[
+[
+"            rc = wb_flush_run_locked(p, c->qid.path, WB_ANY_RUN,       // or the latched failure\n                                     /*keep=*/!__atomic_load_n(&p->lock_granted, __ATOMIC_SEQ_CST));\n",
+"            rc = wb_flush_run_locked(p, c->qid.path, WB_ANY_RUN,       // or the latched failure\n                                     /*keep=*/true);\n"
+]
+],
+"p9_closer.a_last_close_is_the_last_try"
+],
+"ft_close_never_keeps": [
+"kernel/dev9p.c",
+[
+[
+"            rc = wb_flush_run_locked(p, c->qid.path, WB_ANY_RUN,       // or the latched failure\n                                     /*keep=*/!__atomic_load_n(&p->lock_granted, __ATOMIC_SEQ_CST));\n",
+"            rc = wb_flush_run_locked(p, c->qid.path, WB_ANY_RUN,       // or the latched failure\n                                     /*keep=*/false);\n"
+]
+],
+"p9_closer.a_last_close_without_a_lock_hands_its_run_on"
+],
+"ft_dying_clunk_first": [
+"kernel/dev9p.c",
+[
+[
+"    if (__atomic_load_n(&p->lock_granted, __ATOMIC_ACQUIRE) && !close_may_wait())\n        wb_holders_queue(p, c->qid.path);\n",
+""
+]
+],
+"p9_closer.a_dying_close_leaves_the_files_runs_first"
+],
+"ft_dying_unlock_first": [
+"kernel/dev9p.c",
+[
+[
+"        if (granted && !close_may_wait()) wb_holders_queue(p, c->qid.path);\n",
+""
+]
+],
+"p9_closer.a_dying_close_leaves_the_files_runs_first"
+],
+"ft_queue_has_its_own": [
+"kernel/dev9p.c",
+[
+[
+"            if (!h || h == self) continue;\n",
+"            if (!h) continue;\n"
+]
+],
+"p9_closer.dying_last_close_with_holder"
+],
+"ft_leg_passes_a_closers_run": [
+"kernel/dev9p.c",
+[
+[
+"            if (!h) { wait = true; lim = e->seq + 1u; break; }",
+"            if (!h) continue;"
+]
+],
+"p9_closer.an_unlock_waits_for_a_closed_run"
+],
+"ft_acquire_goes_on": [
+"kernel/handle.c",
+[
+[
+"            if (rc != 0 && rc != -T_E_STALE) ended = rc;\n",
+"            (void)rc;\n"
+]
+],
+"filelock.acquire_syncs"
+],
+"ft_acquire_stale_refuses": [
+"kernel/handle.c",
+[
+[
+"            if (rc != 0 && rc != -T_E_STALE) ended = rc;\n",
+"            if (rc != 0) ended = rc;\n"
+]
+],
+"filelock.acquire_syncs"
+]
+}
