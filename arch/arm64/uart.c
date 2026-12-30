@@ -101,6 +101,11 @@ static uintptr_t wire(void) {
 #define KEPT_LINE 64u                 // bytes of a cache's line; a longer one is cleaned whole
 static struct uart_kept g_kept __attribute__((aligned(KEPT_LINE)));
 
+// The last of the same bytes once more, each with its number (logscreen.h): `written` says what
+// was given out and not what is there. Nothing goes in before somebody reads it.
+static u32 g_mirror[LOGRING_PLACES];
+static bool g_mirrored;
+
 // Before the MMU is on one CPU runs, and an exclusive to Device memory may never complete.
 //
 // With it on the bytes lie in a cache, and a board that stops and is reset leaves them there:
@@ -123,6 +128,8 @@ static void keep(const char *b, uint32_t n) {
     }
     for (uint32_t i = 0; i < n; i++) g_kept.text[(at + i) % UART_KEPT] = b[i];
     if (alone) return;
+    if (__atomic_load_n(&g_mirrored, __ATOMIC_RELAXED))
+        for (uint32_t i = 0; i < n; i++) logring_put(g_mirror, at + i, b[i]);
     for (uint32_t i = 0; i < n; ) {
         const uint32_t from = (uint32_t)((at + i) % UART_KEPT);
         uint32_t to = from + KEPT_LINE - (uint32_t)((uintptr_t)&g_kept.text[from] % KEPT_LINE);
@@ -137,6 +144,18 @@ static void keep(const char *b, uint32_t n) {
 
 const struct uart_kept *uart_kept(void) {
     return &g_kept;
+}
+
+uint64_t uart_written(void) {
+    return __atomic_load_n(&g_kept.written, __ATOMIC_RELAXED);
+}
+
+const u32 *uart_mirror(void) {
+    if (g_mirrored) return g_mirror;
+    const uint64_t end = g_kept.written;
+    for (uint64_t at = end > LOGRING_PLACES ? end - LOGRING_PLACES : 0; at < end; at++) logring_put(g_mirror, at, g_kept.text[at % UART_KEPT]);
+    __atomic_store_n(&g_mirrored, true, __ATOMIC_RELAXED);
+    return g_mirror;
 }
 
 void uart_map(void) {
