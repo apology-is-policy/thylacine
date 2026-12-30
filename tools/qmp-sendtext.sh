@@ -35,6 +35,8 @@
 # (QEMU's absolute axis range is 0..32767, scaled by the guest to the
 # display), `btn left|right|middle down|up` clicks, `wheel up|down`
 # scrolls one notch. THYLACINE_QMP_PACE_MS sets the gap between typed characters (default 30).
+# THYLACINE_QMP_TIMES=<file> writes when each typed character was sent, one to a line, in
+# milliseconds since 1970: for a scenario that has to know what was typed while something ran.
 
 set -euo pipefail
 
@@ -265,6 +267,7 @@ if mode == "chord":
     sys.exit(0)
 text = text.replace("\\n", "\n")
 PACE_S = int(os.environ.get("THYLACINE_QMP_PACE_MS", "30")) / 1000.0
+times = open(os.environ.get("THYLACINE_QMP_TIMES") or os.devnull, "w", buffering=1)
 prechord = sys.argv[4] if len(sys.argv) > 4 else ""
 if prechord:
     codes = [c for c in prechord.split("+") if c]
@@ -287,6 +290,7 @@ for ch in text:
     key(q, False)
     if shifted:
         key("shift", False)
+    print(time.time_ns() // 1000000, file=times)
     time.sleep(PACE_S)  # keystroke pacing (the guest drains per FRAME tick)
 print(f"qmp-sendtext: typed {text!r}")
 PYEOF
