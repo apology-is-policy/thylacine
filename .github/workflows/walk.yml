@@ -1,5 +1,5 @@
 # THROWAWAY: not to land.
-name: again-183
+name: busy
 on:
   push:
     branches: ['try/**']
@@ -11,9 +11,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6]
+        n: [1, 2]
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 180
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: tools
@@ -24,15 +24,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh run download 52813860814 -R "$GITHUB_REPOSITORY" -n native-planted -D "$RUNNER_TEMP/prog" && ls -la "$RUNNER_TEMP/prog"
       - name: again
-        env:
-          RUNS: 60
-        run: bash .w/again.sh 2>&1 | tee "$RUNNER_TEMP/again.out"
+        run: bash .w/busy.sh 20 2>&1 | tee "$RUNNER_TEMP/busy.out"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: again-${{ matrix.n }}
-          path: |
-            ${{ runner.temp }}/again.out
-            ${{ runner.temp }}/spread.txt
-            ${{ runner.temp }}/plantedtest.out
-            ${{ runner.temp }}/raw.out
+          name: busy-${{ matrix.n }}
+          path: ${{ runner.temp }}/busy.out

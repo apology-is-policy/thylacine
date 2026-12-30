@@ -80,6 +80,7 @@ onmessage = event => event.waitUntil((async () => {
         elif path == '/ahead.js':
             body = b"""oninstall = event => event.waitUntil(skipWaiting());
 onactivate = event => event.waitUntil(registration.navigationPreload.enable().then(() => clients.claim()));
+onmessage = event => { for (const end = Date.now() + event.data; Date.now() < end;); };
 onfetch = event => {
     if (new URL(event.request.url).pathname === '/ahead.html') event.respondWith(event.preloadResponse.then(async answer => new Response(answer ? await answer.text() : '<title>nothing came ahead</title>', { headers: { 'Content-Type': 'text/html' } })));
 };"""

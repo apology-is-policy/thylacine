@@ -1041,6 +1041,14 @@ js=document.title='...'; navigator.serviceWorker.oncontrollerchange=()=>{ docume
 open=$web/ahead.html?one => ahead true, asked 1 | web/ahead.html?one | - | 2/2
 tab=$web/ahead.html?two => ~ahead true, asked 1 \| web/ahead\.html\?two \| - \| 1/1$said
 STEPS
+# The same while the worker is busy with a message: what was loaded ahead is there before the worker hears that somebody asks.
+run loads-ahead-busy <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; navigator.serviceWorker.oncontrollerchange=()=>{ document.title='has a worker'; }; navigator.serviceWorker.register('/ahead.js').catch(e=>{document.title=e.name;}) => has a worker | web/w.html | - | 1/1
+open=$web/ahead.html?three => ahead true, asked 1 | web/ahead.html?three | - | 2/2
+js!=navigator.serviceWorker.controller.postMessage(3000) => wait
+tab=$web/ahead.html?four => ~ahead true, asked 1 \| web/ahead\.html\?four \| - \| 1/1$said
+STEPS
 # The first tab's process has the worker. While the page there is busy, the worker answers the second tab from its cache.
 run answers-while-busy <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
