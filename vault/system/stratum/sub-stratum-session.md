@@ -15,7 +15,7 @@ locks: []
 abis: []
 design: ["docs/IDENTITY-DESIGN.md section 9.9", "docs/CORVUS-DESIGN.md"]
 created: 2026-08-02
-updated: 2026-12-28
+updated: 2026-12-30
 ---
 ## Route to the console renderer's place channel
 
@@ -218,6 +218,13 @@ That last part is why ordering rather than narrowing is the fix. The symptom is
 "wrong password" — indistinguishable from actually typing the wrong password —
 so the defect has no diagnostic signature of its own and could not be found from
 a report.
+
+**On a screen the login is a page** (`founding::page`, [[sub-founding]]): the band, the two prompts with the words that they have on a
+line, and under them what login had to say last. `tell` puts it there: a login that is refused ends, and the next
+one draws its page over everything but that. It goes when a passphrase has been typed. `screen` is asked only where
+login has the console's control descriptor, so a login on a terminal of its own or on a pipe has lines. The screen is cleared
+before a text session and after it, and the scrollback stays (`page::AWAY`): it has the start's lines for whoever
+reads the serial port. A page of `!recover` had a phrase on it, and takes the scrollback along (`page::CLEAR`).
 
 **The log says when login asks.** `login: asks for a name` goes to the log (`t_putstr`, not the console) just before the username
 prompt, each time. The Mac app reads it ([[sub-founding]], [[sub-mac-app-machine]]).
@@ -437,7 +444,7 @@ box where the compositor cannot come up (console-mode, headless, a GPU that
 never binds).
 
 **A login that comes to nothing after the passphrase says so on fd 1** (`no_session`): one sentence for every
-cause, with the cause in the log. The log is not on a graphical console
+cause, with the cause in the log; on a screen it stands under the next login's prompts. The log is not on a graphical console
 ([[dec-2026-12-25-the-log-off-the-screen]]), and before that sentence the person would have been back at the
 prompt without a word. In the seeded CI login fd 1 is the read end of a pipe and the sentence goes nowhere.
 

@@ -14,6 +14,7 @@ extern crate alloc;
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use corvus::founding::VERB_FOUND;
+use founding::page::{self, Size};
 use founding::{read_line, run, Line, Machine, Secret, Terminal, FOUNDING_ASKS};
 use libthyla_rs::fs::{File, OpenOptions};
 use libthyla_rs::io::{Read, Write};
@@ -76,6 +77,13 @@ fn connect() -> Option<File> {
 impl Terminal for Console {
     fn say(&mut self, text: &[u8]) {
         let _ = io::stdout().write_all(text);
+    }
+
+    fn screen(&mut self) -> Option<Size> {
+        let read = |path: &str, into: &mut [u8]| File::open(path).and_then(|mut f| f.read(into)).unwrap_or(0);
+        page::screen(read, |rest| {
+            let _ = sleep(rest);
+        })
     }
 
     fn ask(&mut self, prompt: &[u8], shown: bool, into: &mut Secret) -> Line {
