@@ -887,15 +887,44 @@ void test_phys_who_finds_nothing_waits(void) {
     TEST_ASSERT(!g_one.early && g_one.had, "refused while two pages were on their way back");
 }
 
-// phys.a_page_between_its_two_counts_is_had: a page that a cache gives back leaves the count of the spare
-// ones first and the pool then. Who is refused in between, with nothing else to be had, waits for that
-// step's end and has it.
+// phys.a_caches_page_is_never_taken: a page that a cache takes or gives back moves both of the pool's
+// counts at once. So whoever looks finds as much taken as before, whenever he looks.
+void test_phys_a_caches_page_is_never_taken(void) {
+    const u32 pool = capacity_pool_pages();
+    u32 was, held, least, most, own_least, own_most, moves, tries = 0;
+    bool cached, own;
+    struct page *const some = alloc_user_pages(0, 0, false);    // or a page too few would not show in an empty pool
+    TEST_ASSERT(some, "a program's page");
+    do {
+        capacity_pool_alone_for_test(true);
+        was = capacity_pool_taken();
+        held = capacity_pool_spare();
+        struct page *p = alloc_user_cache_page(account_root());
+        cached = p != NULL && capacity_pool_spare() == held + 1u;
+        if (p) free_pages(p, 0);
+        cached = cached && capacity_pool_spare() == held;
+        capacity_pool_taken_span_for_test(&least, &most);
+        p = alloc_user_pages(0, 0, false);
+        own = p != NULL;
+        if (p) free_pages(p, 0);
+        capacity_pool_taken_span_for_test(&own_least, &own_most);
+        moves = capacity_pool_beside_for_test();
+        capacity_pool_alone_for_test(false);
+    } while (moves != 0u && ++tries < TEST_POOL_TRIES);
+    free_pages(some, 0);
+    TEST_ASSERT(tries < TEST_POOL_TRIES, "premise: a pool that nobody else moves");
+    TEST_ASSERT(was != 0u && was < pool && cached && own, "premise: a cache's page that counts as spare, and a program's");
+    TEST_ASSERT(least == was && most == was, "a cache's page was taken for a moment, or missing");
+    TEST_ASSERT(own_least == was && own_most == was + 1u, "control: a program's page is seen to come and to go");
+}
+
+// phys.a_page_on_its_way_out_is_had: a page that a cache lets go is spare until it has left the pool, and
+// no look finds it on the way. Who is refused then, with nothing else to be had, waits for that step's
+// end and has it.
 static struct { struct page *gives; bool between, asks, told, early, exited; } g_two;
 static void gives_one_back(void *arg) {
     (void)arg;
     capacity_step_begin();
-    g_two.gives->flags &= ~PG_SPARE;
-    capacity_spare_moved(1u, 0u);
     __atomic_store_n(&g_two.between, true, __ATOMIC_RELEASE);
     struct test_limit far = test_limit(TEST_YIELD_BUDGET_NS);
     while (!__atomic_load_n(&g_two.asks, __ATOMIC_ACQUIRE) && test_limit_left(&far)) {}
@@ -906,12 +935,12 @@ static void gives_one_back(void *arg) {
     capacity_step_end();
     test_kthread_park_terminal(&g_two.exited);
 }
-void test_phys_a_page_between_its_two_counts_is_had(void) {
+void test_phys_a_page_on_its_way_out_is_had(void) {
     if (smp_cpu_online_count() < 2u) return;
     const char *bad = NULL;
     u32 tries = 0, moves;
     bool had;
-    do {                                        // the other thread moves each of the two once
+    do {                                        // the other thread moves the pool once
         g_two.between = g_two.asks = g_two.told = g_two.early = g_two.exited = false;
         (void)image_cache_evict_idle_for_test();
         struct Thread *t = test_kthread_create_with_arg(gives_one_back, NULL);
@@ -934,10 +963,10 @@ void test_phys_a_page_between_its_two_counts_is_had(void) {
         moves = test_pool_back_moves();
         if (!ended || !g_two.between) bad = "fixture: a thread that gives a page back on another CPU";
         else if (spare != 1u)         bad = "premise: nothing else is spare";
-    } while (!bad && moves > 2u && ++tries < TEST_POOL_TRIES);
+    } while (!bad && moves > 1u && ++tries < TEST_POOL_TRIES);
     TEST_ASSERT(bad == NULL, bad);
     TEST_ASSERT(tries < TEST_POOL_TRIES, "premise: a pool that nobody else moves");
-    TEST_ASSERT(!g_two.early && had, "refused while a page was between its two counts");
+    TEST_ASSERT(!g_two.early && had, "refused while a page was on its way out");
 }
 
 // phys.a_wrong_order_wipes_nothing: a free by an order that no block has ends before the wipe, which
