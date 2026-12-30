@@ -23,6 +23,50 @@ needed the operator.
 
 ---
 
+## 2026-12-30 -- Leda: a pool says that it is one
+
+**What came out.** A machine with the system's disk and the pool in each other's place is refused at the start also when the two keys were changed over with them, and so is one with one key for both. Before, the pool passed for the system's disk, and the system's disk was opened as a pool, to be written to.
+
+**How it was found.** It stood in BOARD-STORAGE-DESIGN 4 as owed, with a way to do it: Stratum says an identity to whoever is attached, and joey compares one for each place. Before that interface was designed I looked at what joey compares today. The two disks carried the same text, and one line more in the pool's is enough: the question has two answers, not 2^128.
+
+**The wrong turns.**
+
+- *A test that looked at the front.* Of the three faults planted for the build's half, the one that would have joey refuse every good machine was not caught: the case asked whether the wanted text is in the output, and the fault only added behind it. The whole list of planted faults showed it; the plain run was green.
+- *One mistake more.* I had asked what happens when the two are changed over. The review (63, F3) asked what happens when the system's disk is copied into the pool's place with its key. The line cannot see that, for the pool's server has written before anybody can read there. joey compares the two keys now, before it starts either server.
+- *A scenario that ate the build's own file.* By hand, `ls-system-disk-no` wrote over `build/fixtures/system-disk.version` and deleted it. In the harness each run has a folder of its own, so no gate ever showed it (63, F5; seen by both of us).
+
+- *Three bakes that stopped at texts and stand-ins.* The first stopped at a host test whose stand-in for `handle_fd_drop` still had the old arguments (2363f8fff), the next two at a table cell of 468 characters in the manual, where 256 is the most (ca03ac818). Both can be asked in a second without a bake, and nobody had asked. The manual's checker is one of the light checks now.
+- *A list kept by hand.* "All 109 host programs" were not all: five had come with B-5 and stood in no list of mine. The list is made from the tree now (114). The first run of one of the five on Linux was red, and the fault was the test's: it gave `LC_ALL` a locale that there is not, and a younger bash warns of that by itself (18c10756e).
+
+**What was run.** Over the join with `main` d7677a58f. On the Mac, ca03ac818 with a ci image: the suite 3516 of 3519 with three skipped, `ls-ci`, `ls-5`, `git-shell`, `spawn-mount-probe`, `ls-power-cut` and `ls-system-disk`; with an image for people `ls-first-start`. `ls-system-disk-no` was red in both images there, by its own script: the start with a copy in the pool's place was given a disk that the scenario had deleted, so joey refused it for another reason. Cured (0ed032998) it is green in both, with a new ci image. On GitHub's machines, 18c10756e: all 114 host programs; red or skipped are 35 that want a Mac, a tool or a tree that is not there, and all but one of them were green on the Mac (2363f8fff; `test-netd-faults` is run by hand and was not). Between these four tips lie a table row of the manual, one value in a test and one line of that scenario.
+
+**What is not covered.** The system's disk of another build in the pool's place, with that disk's own key: it is written to and becomes the root. A rule that a pool has to have the line would end that, and it waits until no older pool is in use.
+
+## 2026-12-30 -- Leda: the time of a file that is still being written, and a flush with three ends
+
+**What came out.** A program that asks for the times of a file it has just written gets the time behind its last write. Until now it got the server's time from before the bytes that the kernel still held, and the time moved a moment later with no write in between (S29-806).
+
+**How it was found.** Corona read it in the code, not in a run: `fstat` through the writer's own descriptor patched the size with the bytes still held and left the server's time beside it.
+
+**What the operator decided.** The bytes are sent first, and then the question is answered (vote 53). Bytes written under a lock go to the server before the lock is given up, always, also where that can cost the program that wrote them its bytes, which is then told (vote 54).
+
+**The older defect behind it.** The review (round 62, Opus xhigh) asked what the flush does when the server is full, closes that would make room are owed, and no memory is left for another closer. The wait gives up, and the bytes stay held with nothing said. The leg in front of another program's operation knew two ends of a flush, landed and refused, and read the third as the second: the other program's change went ahead, and the older bytes landed over it later. It was on `main` before this work. The leg answers ENOSPC now, and nothing is lost.
+
+**A lock and the bytes written under it.** From the same question came a second line of findings, one in each round (62C, 62D, 62E), all of them on `main` before or made by the cure of the round before. An unlock must not reach the server ahead of the bytes that were written under the lock. The lock layer looked for them in the descriptor table of the process that unlocks. They need not be there: the writer's descriptor may be a child's, its last close may be under way on another thread, or a dying thread may have left them to a closer. The rule is now the one that every other operation of a file follows: ask the registry of who holds bytes of this file, and land them first. The walk over the table, two of its modes and a slot of `Dev` are gone (31a84a12f).
+
+**The wrong turns.**
+
+- *One caller, not all.* The review and I cured the leg. Beside the second round I asked every other caller of the flush the same question, and two had the same fault: a lock call went to the server past bytes that were held still, and a last close sent its unlock ahead of them. The next holder of the lock, on another session, could have found older bytes land over its own.
+- *A test that was red on right code.* My first test of the cure believed that a second open had landed the first run. In that fixture it lands nothing. The three faults planted for it were therefore "missed", which is how it came out.
+- *The table that usually has it.* Rounds 62C and 62D each cured one more way for the bytes to be somewhere else. Both times the question was "which descriptors of this process name the file", when a registry that is defined as the answer stood beside it.
+- *A rule that was too strong.* Once an unlock could not be refused, it made its last try, and lost the bytes where the server was full, for every unlock: one by a program that never took a lock, and may only read the file, cost another program its bytes (62E F1, P2). It gives nothing up, so now it costs nothing.
+- *A wait inside an exit.* The same rule had a close wait for bytes that a closer has, without an end. Where the closers are stuck for want of memory, the exit holds that memory (62E F2). The close leaves its unlock behind the bytes and waits only as long as the closer's queue can move.
+- *Cured in one build of two.* The kernel's deepest call path was 16 bytes past its limit in the build with tests. A commit of mine said that it had cured this; it had looked at the build without them (79b8f6ec4). The next cures took that one past the limit too. The path was a close below a close: a dying thread's release kept eight references on the stack while it dropped one that was another open's last. One at a time takes a third of the room (ca9b5b08d).
+- *A kernel nobody would have built.* An accessor for a test stood outside its guard, so the kernel without test code, the one to be used, did not compile (62F F1, P2). Every compile check of mine had the tests on. There are two now, one for each.
+- *A check that had gone blind.* The run of all host programs showed that a check of people's images could not fail any more since B-5: a loop's variable was cut to `/`. Its plain run stays green; only its planted changes tell (4c0a7f8bc).
+
+**What was run.** On GitHub's machines over 3f4ac216a, merged with `main` 2115a7c2f: the kernel suite on one, four and eight CPUs and under UBSan, with the same reds as `main` there (that machine has no user programs) and none of ours; the kernel without tests; the stack check on both; 51 of 51 planted faults, each red in the test that names it; 24 host programs. On the Mac it ran together with the entry above, which has the numbers.
+
 ## 2026-12-30 -- aux: five things a person ran into, and the hour that was green
 
 **What the walk brought up.** The operator walked through the Mac app's test version on 28 December and wrote down what was in the way. Three of the five changes come from that list: the x of a tile said "final tile is protected" while other panes were open, macOS took keys that were meant for the guest, and the first start's letters were tiny, for the console drew them at half the size of everything else on a display of 200 %. The other two were found beside it: keys typed into a session that had just begun went nowhere, and login said "dek evicted" whatever the file server had answered. What changes the system's behaviour was voted on first.

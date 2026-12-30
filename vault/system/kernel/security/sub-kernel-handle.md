@@ -13,16 +13,17 @@ locks: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 18", "specs/handles.tla", "specs/handle_slots.tla"]
 created: 2026-08-02
-updated: 2026-12-26
+updated: 2026-12-30
 ---
 ## A take's sync across the table (B-3h3, 2026-11-02)
 
-`handle_lock_sync_file` now answers an int, with a new `DEV_LOCK_SYNC_ACQUIRE`:
+`handle_lock_sync_file` answers an int:
 before a take, every open of the file in the table leaves its snapshot
 ([[sub-kernel-ninep-dev9p]]). The walk stops at the first refusal, with one
 exception: a peer answering ESTALE keeps its snapshot, because it can no longer
 reach the file (a loose cached open of a file renamed since), and the take through
-the descriptor that can reach it stands. A release still lands what it can.
+the descriptor that can reach it stands. (Until 2026-12-30 the same walk landed the
+table's staged writes before a release; that is the Dev's now, [[sub-kernel-ninep-dev9p]].)
 
 ## Descriptor counts and the last close (B-3h audit round 3, 2026-11-02)
 
@@ -32,10 +33,9 @@ claim included, and
 `handle_replace_hooked`, which swaps a live slot. `handle_get`'s snapshot is no slot
 and does not count. `handle_fd_left` is the path out of a slot: `lock_owners_on_close`, then
 `handle_fd_drop`, then the release, reporting `fd_close`'s error before the
-release's. `handle_fd_drop`, on the slot that takes the count to zero, lands every
-staged write the table can reach if `Dev.lock_held` says a lock is held, and runs
-`Dev.fd_close` on the closing thread. The sync sits after the decrement, so of two
-racing closes the one that sees the count reach zero does it. The teardown runs
+release's. `handle_fd_drop`, on the slot that takes the count to zero, runs
+`Dev.fd_close` on the closing thread, which lands the file's staged writes before it gives a
+lock up. The teardown runs
 `handle_fd_drop` and the release per slot, and `fd_close` on each owner entry
 before its clunk. Leg: `filelock.last_descriptor_closes`.
 
@@ -75,27 +75,22 @@ because the handle table already has the right lifetime and sharing.
   stands in the table's `walks` list while it is at work, and a dup or a move that
   gives an open of the walk's file a number behind it (`lock_walks_note_locked`)
   sends it back to that number: the old one may be gone before the walk gets there,
-  and the open's staged writes would then miss the unlock (B-3k audit K-F5). Only
+  and the open would then keep its snapshot under the lock (B-3k audit K-F5). Only
   where the walk has still to come to the old number, counted from where it is to go
-  back to if it is: an open whose number it has passed was flushed there, and a
+  back to if it is: an open whose number it has passed was asked there, and a
   program that goes on duplicating it cannot keep the walk at work (R2K-5). Each
   return yields the CPU, for a program that keeps moving its open keeps its own walk
   going. `filelock.walk_meets_an_open_that_moves`,
   `filelock.walk_goes_back_for_what_it_missed`.
-  A take's release (`handle_lock_sync_file` with `stop_cancelled`) stops at a flush
-  a caught note cancelled and answers `-T_E_INTR` with the call's mark still set,
-  since one more answered RPC would clear it; an unlock and the close paths walk to
-  the end ([[sub-kernel-filelock]]).
 - `lock_owners_on_close` runs after a descriptor leaves the table and before
   its object is released, from `handle_close`'s report path,
   `handle_replace` and `handle_dup_to`. A navigation-only descriptor is no open
   of the file, and its close skips all of this. If an entry names the closed file
   (by number, then confirmed by the closed Spoor's identity; a descriptor that
-  cannot learn its identity, a dead file's included, shows no entry), it lands every staged write of that file the
-  table can reach (`lock_sync_table`). It then sends the whole-file unlock
+  cannot learn its identity, a dead file's included, shows no entry), it sends the whole-file unlock
   through the entry, waits for it, and removes the entry unless a lock call
   is using it.
-- The teardown syncs every entry's file, releases the slots, then clunks the
+- The teardown releases the slots, then clunks the
   entries. A last close that cannot wait hands its run to a closer, and the
   owner's clunk must not overtake it.
 - An rfork child's table starts with no entries.

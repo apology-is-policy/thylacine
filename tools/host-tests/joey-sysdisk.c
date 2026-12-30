@@ -65,7 +65,14 @@ static long give(struct tree *t, const char *path, int file) {
 }
 static long t_open(long at, const char *name, size_t len, unsigned flags) {
     char path[MAXPATH], kind;
-    if (at == T_WALK_OPEN_FROM_ROOT) return give(&initrd, "version", find(&initrd, "version", &kind));
+    if (at == T_WALK_OPEN_FROM_ROOT) {
+        static const char *const of[][2] = { { "/bin/system-disk.version", "version" }, { "/bin/system-disk.key", "its-key" }, { "/bin/system.key", "pools-key" } };
+        for (size_t i = 0; i < sizeof(of) / sizeof(of[0]); i++) if (strlen(of[i][0]) == len && !memcmp(name, of[i][0], len)) {
+            int file = find(&initrd, of[i][1], &kind);
+            return file < 0 ? -2 : give(&initrd, of[i][1], file);
+        }
+        fprintf(stderr, "%.*s is not asked for here\n", (int)len, name); bad = 1; return -2;
+    }
     if (len == 1 && name[0] == '.') return marked(handle[at].t, handle[at].path, '!') ? -13 : give(handle[at].t, handle[at].path, -1);
     for (size_t i = 0, part = 0; i < len; i++) if ((part = name[i] == '/' ? 0 : part + 1) > 255) return -22;
     snprintf(path, sizeof(path), "%s%s%.*s", handle[at].path, *handle[at].path ? "/" : "", (int)len, name);
@@ -180,6 +187,14 @@ static void started(const char *name, int want_rc, const char *want) {
 static void run(const char *name, const char *s, const char *p, int want_rc, const char *want) {
     fill(&sys, s); fill(&pool, p); started(name, want_rc, want);
 }
+/* The two keys, as the ramfs has them. */
+static void keys(const char *name, const char *has, int want_rc, const char *want) {
+    fill(&initrd, has); memset(handle, 0, sizeof(handle)); said[0] = 0;
+    int rc = disk_keys_check(), left = 0;
+    for (int i = 1; i < HANDLES; i++) left += handle[i].used;
+    for (size_t i = 0; i < sizeof(g_disk_key); i++) left += ((const char *)g_disk_key)[i] != 0;
+    if (rc != want_rc || strcmp(said, want) || left) { bad = 1; fprintf(stderr, "FAIL %s: %d, %d handles or bytes of a key are left, and it says\n%s---- meant:\n%s", name, rc, left, said, want); }
+}
 static int by_name(const void *a, const void *b) { return strcmp(a, b); }
 static void holds(const char *name, const char *want) {   /* what the pool has, by name */
     static struct tree t; static char has[1 << 12]; size_t at = 0;
@@ -197,7 +212,9 @@ int main(void) {
     run("a fresh pool", SYS, POOL, 0, "behind /lib\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 1 behind the pool's own OK\n");
 #define MOUNTED "behind /lib\nwhole /manual\nwhole /etc\n" SEEN "2 directories whole, 1 behind the pool's own OK\n"
 #define READY(was) "joey: the pool was " was " and has now what a first start needs OK\n"
-#define NOBODYS "etc/\nlib/\nlib/aurora/\nmanual/\nthylacine-version=one\ntmp/\nvar/\nvar/lib/\nvar/lib/corvus/\nvar/lib/corvus/unfounded=This system has no owner yet.\n\n"
+/* The text of the disk that made it, and the line of a pool (pool_says). */
+#define SAYS "oneThis is the pool of that build.\n\n"
+#define NOBODYS "etc/\nlib/\nlib/aurora/\nmanual/\nthylacine-version=" SAYS "tmp/\nvar/\nvar/lib/\nvar/lib/corvus/\nvar/lib/corvus/unfounded=This system has no owner yet.\n\n"
     run("a new pool", SYS, "", 0, READY("empty") MOUNTED);
     holds("a new pool", NOBODYS);
     if (!saved) { bad = 1; fprintf(stderr, "FAIL a new pool: it was not saved when it was whole\n"); }
@@ -231,13 +248,13 @@ int main(void) {
         started(name, 0, marked_new ? READY("not finished") MOUNTED : i == 1 ? READY("empty") MOUNTED : MOUNTED);
         holds(name, NOBODYS);
     }
-    run("the mark in a pool with an owner", SYS, "being-made thylacine-version=an-older-one-with-a-longer-text var/ var/lib/ var/lib/corvus/ var/lib/corvus/founded", 0, READY("not finished") MOUNTED);
-    holds("the mark in a pool with an owner", "etc/\nlib/\nlib/aurora/\nmanual/\nthylacine-version=one\ntmp/\nvar/\nvar/lib/\nvar/lib/corvus/\nvar/lib/corvus/founded\n");
+    run("the mark in a pool with an owner", SYS, "being-made thylacine-version=an-older-one-with-a-longer-text-than-the-new-one-and-its-line var/ var/lib/ var/lib/corvus/ var/lib/corvus/founded", 0, READY("not finished") MOUNTED);
+    holds("the mark in a pool with an owner", "etc/\nlib/\nlib/aurora/\nmanual/\nthylacine-version=" SAYS "tmp/\nvar/\nvar/lib/\nvar/lib/corvus/\nvar/lib/corvus/founded\n");
 #define NEW_ENDS(what) "joey: the new pool: " what " FAILED\n"
     run("an owner beside the word for none", SYS, "being-made var/ var/lib/ var/lib/corvus/ var/lib/corvus/unfounded=before var/lib/corvus/system-wrap", 0, READY("not finished") MOUNTED);
-    holds("an owner beside the word for none", "etc/\nlib/\nlib/aurora/\nmanual/\nthylacine-version=one\ntmp/\nvar/\nvar/lib/\nvar/lib/corvus/\nvar/lib/corvus/system-wrap\nvar/lib/corvus/unfounded=before\n");
+    holds("an owner beside the word for none", "etc/\nlib/\nlib/aurora/\nmanual/\nthylacine-version=" SAYS "tmp/\nvar/\nvar/lib/\nvar/lib/corvus/\nvar/lib/corvus/system-wrap\nvar/lib/corvus/unfounded=before\n");
     run("a name that begins like it", SYS, "being-made var/ var/lib/ var/lib/corvus/ var/lib/corvus/unfounded.old", 0, READY("not finished") MOUNTED);
-    holds("a name that begins like it", "etc/\nlib/\nlib/aurora/\nmanual/\nthylacine-version=one\ntmp/\nvar/\nvar/lib/\nvar/lib/corvus/\nvar/lib/corvus/unfounded.old\n");
+    holds("a name that begins like it", "etc/\nlib/\nlib/aurora/\nmanual/\nthylacine-version=" SAYS "tmp/\nvar/\nvar/lib/\nvar/lib/corvus/\nvar/lib/corvus/unfounded.old\n");
     run("the mark, and an owner that nobody can see", SYS, "being-made var/ var/lib/ var/lib/corvus/ var/lib/corvus/! var/lib/corvus/founded", -1, NEW_ENDS("nobody can say whether the system has an owner"));
     run("a list of corvus's that breaks off", SYS, "being-made var/ var/lib/ var/lib/corvus/ var/lib/corvus/? var/lib/corvus/founded", -1, NEW_ENDS("nobody can say whether the system has an owner"));
     run("the mark, and a file in a directory's place", SYS, "being-made tmp", -1, NEW_ENDS("it takes no directory tmp"));
@@ -325,6 +342,24 @@ int main(void) {
     run("a directory of the system's cannot be read", SYS "lib/ndb/#", POOL "lib/halcyon/ lib/ndb/", -1, ENDS("a directory of its own cannot be read, in /lib"));
     run("another build's", "thylacine-version=two lib/", POOL, -1, ENDS("it is of another build than this kernel's files"));
     run("a longer text", "thylacine-version=one, lib/", POOL, -1, ENDS("it is of another build than this kernel's files"));
+    /* The two disks in each other's place, and their keys with them: what joey made of an empty disk is the system's now. */
+#define ITS_POOL ENDS("it is the pool, so the two disks may have each other's place")
+    fill(&sys, SYS); fill(&pool, ""); started("a pool to change over", 0, READY("empty") MOUNTED);
+    static struct tree before; char kind_of;
+    sys = pool; fill(&pool, SYS); before = pool; started("the two changed over", -1, ITS_POOL);
+    if (memcmp(&before, &pool, sizeof(pool))) { bad = 1; fprintf(stderr, "FAIL the two changed over: the system's disk was written to\n"); }
+    char *its = strchr(sys.at[find(&sys, "thylacine-version", &kind_of)], '=') + 1;
+    its[0] = 't'; started("another build's pool", -1, ENDS("it is of another build than this kernel's files")); its[0] = 'o';
+    its[3] = 't'; started("a line that is not a pool's", -1, ENDS("it is of another build than this kernel's files")); its[3] = 'T';
+    its[strlen(its) - 1] = 0; started("a pool's line cut short", -1, ENDS("it is of another build than this kernel's files"));
+    if (DISK_KEY <= 3656u) { bad = 1; fprintf(stderr, "FAIL a key of its real length: there is room for %u bytes\n", DISK_KEY); }   /* STM_KEYFILE_SIZE */
+    keys("a key for each", "its-key=one-of-many pools-key=one-of-mine", 0, "");
+    keys("a key that begins like the other", "its-key=one pools-key=one-of-mine", 0, "");
+    keys("and the other way", "its-key=one-of-many pools-key=one", 0, "");
+    keys("one key for both", "its-key=one-of-many pools-key=one-of-many", -1, ENDS("the pool has the same key, so it may be the same disk"));
+    keys("no key for the pool", "its-key=one", -1, ENDS("its key or the pool's cannot be read"));
+    keys("none for the system's", "pools-key=one", -1, ENDS("its key or the pool's cannot be read"));
+    keys("an empty one", "its-key=one pools-key=", -1, ENDS("its key or the pool's cannot be read"));
     run("no text", "thylacine-version= lib/", POOL, -1, ENDS("it does not say what it is"));
     run("no version", "lib/", POOL, -1, ENDS("it does not say what it is"));
     if (!bad) printf("joey-sysdisk: every case holds\n");

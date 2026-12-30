@@ -126,6 +126,7 @@ struct dev9p_wb_reg {
     struct dev9p_wb_reg *next;
     struct p9_client    *cl;
     struct dev9p_priv   *holder;
+    struct p9_close_job *job;      // with no holder: the closer's job that has the run
     u64                  path;
     u64                  gen;
     u64                  seq;      // registration order in its bucket, newest at the head
@@ -232,7 +233,7 @@ struct dev9p_priv {
     // 20): fstat, a wstat and a lock address it. A loose client's has no fid,
     // and co_stat, the open-time metadata, serves its fstat. co_rfid stays
     // P9_NOFID until the open must read what the server holds (a lock's
-    // DEV_LOCK_SYNC_ACQUIRE, a Loom registration): then a clone of its lock fid
+    // Dev.lock_sync, a Loom registration): then a clone of its lock fid
     // (`fid`, or a loose open's co_kfid), opened for reading, is installed once
     // (CAS), and reads go through it.
     bool                      cached_open;
@@ -285,6 +286,10 @@ struct dev9p_priv {
     struct poll_waiter_list   wb_waiters;   // who waits for a flight to end
     bool                      wb_ended;     // one has, and the list is still to be walked
     bool                      wb_aging;     // the ager has queued a flush of it (12.7)
+    // The open's last descriptor has closed: nobody reads wb_err any more, so who loses
+    // a run says so. wb_untold is that loss until wb_unlock has let the lock go.
+    bool                      wb_closed;
+    int                       wb_untold;    // a negative errno, 0 = none
     // LARDER-DESIGN 12.6 (vote M23): the open's entry while it is the file's
     // one holder on this client, and its own Spoor for a leg's reference.
     struct dev9p_wb_reg       wb_reg;
@@ -346,6 +351,8 @@ u32 dev9p_wb_holders(void);
 u64 dev9p_wb_leg_waits(void);
 // Sleeps those waits took (every leg wait sleeps, a user thread's included).
 u64 dev9p_wb_leg_sleeps(void);
+// Looks again of a dying thread's close, for a run on its way to a closer.
+u64 dev9p_wb_queue_waits(void);
 
 // The holder registry's test hooks (votes M24, M24a): the pins standing on
 // (cl, path) now; a static pin linked or unlinked by hand; a static entry with
@@ -366,6 +373,7 @@ u64  dev9p_wb_sweep_for_test(u64 now);
 void dev9p_wb_ager_turn_for_test(void);
 u64  dev9p_wb_since_for_test(struct Spoor *c);
 bool dev9p_wb_ager_armed_for_test(void);
+int  dev9p_wb_queue_for_test(struct Spoor *c);   // a closer's flush of c's run, now
 // A hook run once, with no lock held, the next time a thread comes to one of these.
 enum dev9p_window {
     DEV9P_WINDOW_LOOK,      // a leg, before it looks for a holder
@@ -374,6 +382,8 @@ enum dev9p_window {
     DEV9P_WINDOW_REPORT,    // an fsync of a plain file, between its leg and its loss report
     DEV9P_WINDOW_SERVE,     // an fstat, behind the Larder's answer
     DEV9P_WINDOW_GIVEN,     // the ager, behind a run it queued
+    DEV9P_WINDOW_LAST_REF,  // a last reference with a run, before a job takes the run
+    DEV9P_WINDOW_HAND_OFF,  // the same, between that and the job's place in the queue
     DEV9P_WINDOWS
 };
 void dev9p_wb_test_window(enum dev9p_window w, void (*fn)(void *), void *arg);
