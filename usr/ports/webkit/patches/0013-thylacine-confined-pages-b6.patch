@@ -1,17 +1,19 @@
-From 64330bb7e9f35c6c99992ea478de15c37faeda96 Mon Sep 17 00:00:00 2001
+From f6c6e7d059ae4ca39c3835ea076aaae695bb645b Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
 Date: Mon, 28 Dec 2026 08:06:53 +0100
 Subject: [PATCH] thylacine: B-6 two processes that can name nothing
 
-What the port did until here: a page's process was started like any program, with
-its user's names, environment and terminal. Now the browser starts it without a
-root, without a capability and without an environment, and gives it what it needs:
+Both children start with no root, an empty environment and one capability,
+CAP_CSPRNG_READ. The kernel intersects this mask with the browser's own
+capabilities. JavaScriptCore needs getentropy to start the VM and OpenSSL
+uses getrandom to seed its generator. Both calls reach SYS_GETRANDOM.
+
+The browser gives the page's process what it needs to start.
 
 - the fonts' directory as a descriptor, which becomes its root, and the text of
   fontconfig's rules in the message that starts it;
 - behind its arguments the few variables that the engine reads, the time zone and
   the number of processors (Shared/thylacine/ProcessStart.h);
-- random numbers by getentropy, not from /dev/urandom;
 - the leave to compile. The browser has corvus make the capability out to the child
   by name, on a thread of its own, and tells the child by one byte on a pipe. A
   child that hears no yes within five seconds runs its scripts interpreted.
@@ -306,7 +308,7 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  Source/WebKit/UIProcess/API/APINavigation.cpp |   7 +
  Source/WebKit/UIProcess/API/APINavigation.h   |  15 +
  .../Launcher/thylacine/EngineProgram.h        |  18 +-
- .../thylacine/ProcessLauncherThylacine.cpp    | 270 +++++++++-
+ .../thylacine/ProcessLauncherThylacine.cpp    | 271 +++++++++-
  .../UIProcess/Network/NetworkProcessProxy.cpp |  27 +
  .../WebKit/UIProcess/ProvisionalPageProxy.cpp |  27 +
  Source/WebKit/UIProcess/VisitedLinkStore.cpp  |   8 +-
@@ -342,7 +344,7 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  .../thylacine/WebProcessMainThylacine.cpp     |  46 +-
  .../thylacine/WebProcessThylacine.cpp         | 116 +++++
  Tools/PagePaint/pagepaint.cpp                 |  58 ++-
- 143 files changed, 6815 insertions(+), 178 deletions(-)
+ 143 files changed, 6816 insertions(+), 178 deletions(-)
  create mode 100644 Source/WebKit/Shared/thylacine/KernelCall.h
  create mode 100644 Source/WebKit/Shared/thylacine/LinuxStandIns.cpp
  create mode 100644 Source/WebKit/Shared/thylacine/OwnOrigin.h
@@ -8302,7 +8304,7 @@ index a774a75dce..e38ed2329b 100644
 +
  } // namespace WebKit
 diff --git a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
-index 9542d43d2c..e54c6e1782 100644
+index 9542d43d2c..9f69a71c29 100644
 --- a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 +++ b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 @@ -28,6 +28,10 @@
@@ -8386,7 +8388,7 @@ index 9542d43d2c..e54c6e1782 100644
              if (MonotonicTime::now() >= nextKill) {
                  kill(child, SIGKILL);
                  nextKill += betweenKills;
-@@ -99,32 +127,250 @@ static void endChild(pid_t child, Seconds grace)
+@@ -99,32 +127,251 @@ static void endChild(pid_t child, Seconds grace)
      })->detach();
  }
  
@@ -8620,8 +8622,9 @@ index 9542d43d2c..e54c6e1782 100644
 +    posix_spawnattr_t attributes;
 +    RELEASE_ASSERT(!posix_spawnattr_init(&attributes));
 +#if OS(THYLACINE)
-+    // What is loaded from anywhere runs in these two, so they get nothing of what this process may do and no name for anything.
-+    RELEASE_ASSERT(!posix_spawnattr_setcaps_np(&attributes, 0));
++    // CAP_CSPRNG_READ (kernel caps.h) lets JSC create its VM and OpenSSL seed its generator through SYS_GETRANDOM.
++    static constexpr auto capCSPRNGRead = 1ULL << 2;
++    RELEASE_ASSERT(!posix_spawnattr_setcaps_np(&attributes, capCSPRNGRead));
 +    RELEASE_ASSERT(!posix_spawnattr_setroot_np(&attributes, -1));
 +#endif
 +    char* nothing = nullptr;

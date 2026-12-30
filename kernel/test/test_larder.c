@@ -12,8 +12,12 @@
 #include <thylacine/larder.h>
 #include <thylacine/types.h>
 
+#include "../../arch/arm64/gic.h"
 #include "../../mm/phys.h"
 #include <thylacine/image.h>   // image_cache_evict_idle_for_test
+#include <thylacine/sched.h>
+#include <thylacine/smp.h>
+#include <thylacine/thread.h>
 
 // struct larder is now small (pointers + counters): all three sub-cache arrays are
 // HEAP + lazy (attr 4096 / dentry 4096 / page 32768 entries; the page BUFFERS too),
@@ -1159,6 +1163,279 @@ void test_larder_refused_fills_cost_nothing(void) {
     TEST_EXPECT_EQ(looks, 2ull, "for two looks at it: read, and not read since");
 }
 
+// A page that a session is just taking counts as spare before the session shows it. Who is refused
+// meanwhile, with nothing else to be had, waits for the session's lock and has that page.
+static struct { bool held, asks, told, early, exited; } g_way_in;
+static void takes_its_first(void *arg) {
+    (void)arg;
+    spin_lock(&g_larder.lock);
+    const u32 has = g_larder.page_bufs;
+    g_larder.page_bufs = 0;
+    __atomic_store_n(&g_way_in.held, true, __ATOMIC_RELEASE);
+    struct test_limit far = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!__atomic_load_n(&g_way_in.asks, __ATOMIC_ACQUIRE) && test_limit_left(&far)) {}
+    struct test_limit on = test_limit(20ull * 1000000ull);          // long, for an answer that does not wait
+    while (!__atomic_load_n(&g_way_in.told, __ATOMIC_ACQUIRE) && test_limit_left(&on)) {}
+    g_way_in.early = __atomic_load_n(&g_way_in.told, __ATOMIC_ACQUIRE);
+    g_larder.page_bufs = has;
+    spin_unlock(&g_larder.lock);
+    test_kthread_park_terminal(&g_way_in.exited);
+}
+static void run_on_the_next_cpu(struct Thread *t) {
+    const unsigned cpu = (smp_cpu_idx_self() + 1u) % smp_cpu_count();
+    ready_on(cpu, t);
+    (void)gic_send_ipi(cpu, IPI_RESCHED);
+}
+void test_larder_a_page_on_its_way_in_is_had(void) {
+    if (smp_cpu_online_count() < 2u) return;
+    g_way_in.held = g_way_in.asks = g_way_in.told = g_way_in.early = g_way_in.exited = false;
+    struct Thread *t = test_kthread_create_with_arg(takes_its_first, NULL);
+    TEST_ASSERT(t, "no thread to run beside");
+    larder_reset();
+    larder_use_pool(&g_larder);
+    fill_pattern(g_pgsrc, LARDER_PAGE_SIZE, 5);
+    put_page_in(&g_larder, 0);
+    const u32 park = pool_filled();
+    u32 took = press_out();
+    capacity_uncharge(1);
+    took--;
+    put_page_in(&g_larder, 1);
+    const bool one = g_larder.page_bufs == 1u;
+    run_on_the_next_cpu(t);
+    struct test_limit far = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!__atomic_load_n(&g_way_in.held, __ATOMIC_ACQUIRE) && test_limit_left(&far)) {}
+    const bool held = __atomic_load_n(&g_way_in.held, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_way_in.asks, true, __ATOMIC_RELEASE);
+    const bool had = capacity_charge(1, false);
+    __atomic_store_n(&g_way_in.told, true, __ATOMIC_RELEASE);
+    const bool ended = test_kthread_join_free(t, &g_way_in.exited);
+    capacity_uncharge(took + had);
+    capacity_pool_unpark_for_test(park);
+    larder_reset();
+    TEST_ASSERT(one && held && ended, "fixture: the one page there is, held back on another CPU");
+    TEST_ASSERT(!g_way_in.early, "refused while a page was on its way into a session");
+    TEST_ASSERT(had, "and it is had");
+}
+
+// What comes back while somebody searches is the searcher's: a fill meanwhile takes none of it, and
+// goes on with the page that its session has. Afterwards a fill has one more again.
+static u32 g_beside_bufs;
+static u32 comes_back_and_a_fill(u32 want) {
+    (void)want;
+    if (g_beside_bufs) return 0;
+    capacity_pool_unpark_for_test(1);
+    put_page_in(&g_larder, 1);
+    g_beside_bufs = g_larder.page_bufs;
+    return 0;
+}
+void test_larder_a_fill_leaves_a_search_alone(void) {
+    larder_reset();
+    larder_use_pool(&g_larder);
+    fill_pattern(g_pgsrc, LARDER_PAGE_SIZE, 5);
+    put_page_in(&g_larder, 0);
+    const u32 park = pool_filled();
+    g_beside_bufs = 0;
+    capacity_reclaim_step_for_test(comes_back_and_a_fill);
+    const bool had = capacity_charge(1, false);
+    capacity_reclaim_restore_for_test();
+    const bool filled = has_page(1);
+    if (had) capacity_uncharge(1);
+    put_page_in(&g_larder, 2);
+    const u32 after = g_larder.page_bufs;
+    capacity_pool_unpark_for_test(park - 1u);
+    larder_reset();
+    TEST_ASSERT(filled, "premise: a page was filled meanwhile");
+    TEST_EXPECT_EQ(g_beside_bufs, 1u, "with the buffer that the session had");
+    TEST_ASSERT(had, "and what came back is had by who searched");
+    TEST_EXPECT_EQ(after, 2u, "a fill has one more once nobody searches");
+}
+
+// A request for more than there is with all that is spare is refused as it stands: no cache loses a page
+// for it. One for all of that has it.
+void test_larder_what_cannot_be_had_takes_nothing(void) {
+    u32 had[2], left[2], tries[2] = { 0, 0 };
+    bool got[2];
+    fill_pattern(g_pgsrc, LARDER_PAGE_SIZE, 5);
+    for (u32 more = 0; more < 2u; more++) {
+        do {
+            larder_reset();
+            larder_use_pool(&g_larder);
+            (void)image_cache_evict_idle_for_test();
+            test_pool_leave(capacity_pool_pages());
+            put_pages(0, GW_N);
+            had[more] = g_larder.page_bufs;
+            const u32 all = capacity_pool_pages() - capacity_pool_taken() + more;
+            got[more] = capacity_charge(all, false);
+            if (got[more]) capacity_uncharge(all);
+            left[more] = g_larder.page_bufs;
+            larder_reset();
+        } while (!test_pool_back() && ++tries[more] < TEST_POOL_TRIES);
+    }
+    TEST_ASSERT(tries[0] < TEST_POOL_TRIES && tries[1] < TEST_POOL_TRIES, "premise: a pool that nobody else moves");
+    TEST_ASSERT(had[0] == GW_N && had[1] == GW_N, "premise: the pages are cached");
+    TEST_ASSERT(got[0] && left[0] == 0u, "all that there is, with the session's pages");
+    TEST_ASSERT(!got[1], "one page more is refused");
+    TEST_EXPECT_EQ(left[1], GW_N, "and the session has kept all of its own");
+}
+
+// A table is several blocks. A session that cannot have them all takes none, for what it takes and gives
+// back is missing meanwhile for whoever looks for room; and while somebody does it begins none.
+static void fills_a_stat(void) {
+    const struct t_stat a = mk_stat(0755);
+    larder_attr_install(&g_larder, larder_gen_snapshot(&g_larder), 7, 1, &a, NULL);
+}
+static void fills_a_name(void) {
+    larder_dentry_install(&g_larder, larder_gen_snapshot(&g_larder), 7, "n", 1, 8, false);
+}
+static void fills_a_page(void) { put_page_in(&g_larder, 0); }
+static void writes_pages(void) {
+    const struct larder_who by = { .kind = LARDER_WHO_NUMBER };
+    (void)larder_page_install_own_run(&g_larder, larder_gen_snapshot(&g_larder), 7, 0, sizeof g_pgsrc, g_pgsrc, &by);
+}
+static void (*g_first_of)(void);
+static bool g_began;
+static bool has_a_table(void) { return g_larder.attr || g_larder.dentry || g_larder.page; }
+static void a_new_session(void) {
+    larder_reset();
+    larder_use_pool(&g_larder);
+}
+static u32 comes_back_and_a_first_fill(u32 want) {
+    (void)want;
+    (void)capacity_pool_unpark_all_for_test();
+    g_first_of();
+    g_began = has_a_table();
+    return 0;
+}
+void test_larder_a_table_that_does_not_fit_is_not_begun(void) {
+    static void (*const fill[])(void) = { fills_a_stat, fills_a_name, fills_a_page };
+    const char *bad = NULL;
+    fill_pattern(g_pgsrc, LARDER_PAGE_SIZE, 5);
+    for (u32 i = 0; i < 3u && !bad; i++) {
+        a_new_session();
+        fill[i]();
+        const bool one = has_a_table();
+        const u32 bufs = g_larder.page_bufs;
+        phys_wipes_watch_for_test(true);
+        a_new_session();
+        phys_wipes_watch_for_test(false);
+        const u32 table = phys_wipes_freed_for_test() - bufs;
+        for (u32 fits = 0; fits < 2u && !bad; fits++) {
+            u32 tries = 0, freed;
+            bool has;
+            do {
+                a_new_session();
+                test_pool_leave(table - 1u + fits);
+                phys_wipes_watch_for_test(true);
+                fill[i]();
+                phys_wipes_watch_for_test(false);
+                freed = phys_wipes_freed_for_test();
+                has = has_a_table();
+                a_new_session();
+            } while (!test_pool_back() && ++tries < TEST_POOL_TRIES);
+            if (!one || table < 2u)            bad = "premise: a table of more than a page";
+            else if (tries == TEST_POOL_TRIES) bad = "premise: a pool that nobody else moves";
+            else if (has != (fits != 0u))      bad = fits ? "control: there is room for the table" : "a table without room for it";
+            else if (freed != 0u)              bad = "blocks were taken and given back";
+        }
+        g_first_of = fill[i];
+        bool had;
+        u32 tries = 0;
+        capacity_reclaim_step_for_test(comes_back_and_a_first_fill);
+        do {
+            a_new_session();
+            g_began = true;
+            test_pool_leave(0);
+            had = capacity_charge(1, false);
+            if (had) capacity_uncharge(1);
+            a_new_session();
+        } while (!test_pool_back() && ++tries < TEST_POOL_TRIES);
+        capacity_reclaim_restore_for_test();
+        if (!bad && tries == TEST_POOL_TRIES) bad = "premise: a pool that nobody else moves, in a search";
+        fill[i]();
+        if (!bad && !had)            bad = "premise: what came back is had by who searched";
+        if (!bad && g_began)         bad = "a table was begun while somebody searched";
+        if (!bad && !has_a_table())  bad = "a session has none once nobody searches";
+    }
+    // Room by the count, and no block of 2 MiB, which the page table's array is: the halves of three are free,
+    // each with its other half taken, so that there are pages enough.
+    static void (*const page[])(void) = { fills_a_page, writes_pages };
+    for (u32 i = 0; i < 2u && !bad; i++) {
+        u32  tries = 0, freed;
+        bool has, none;
+        do {
+            a_new_session();
+            struct page *half[6], *late, *all;
+            for (u32 b = 0; b < 3u; b++) half[b] = alloc_pages(9, 0);
+            all = test_hoard(8);
+            for (u32 b = 0; b < 3u; b++) if (half[b]) free_pages(half[b], 9);
+            for (u32 b = 0; b < 6u; b++) half[b] = alloc_pages(8, 0);
+            for (u32 b = 0; b < 6u; b += 2u) if (half[b]) free_pages(half[b], 8);
+            phys_wipes_watch_for_test(true);
+            page[i]();
+            phys_wipes_watch_for_test(false);
+            freed = phys_wipes_freed_for_test();
+            has   = has_a_table();
+            a_new_session();
+            late = alloc_pages(9, KP_NOWAIT);
+            none = late == NULL && half[5] != NULL;
+            if (late) free_pages(late, 9);
+            for (u32 b = 1; b < 6u; b += 2u) if (half[b]) free_pages(half[b], 8);
+            test_hoard_back(all);
+        } while (!none && ++tries < TEST_POOL_TRIES);
+        if (!none)            bad = "premise: no block of 2 MiB";
+        else if (has)         bad = "a table without its block";
+        else if (freed != 0u) bad = i ? "a write took blocks and gave them back" : "a read took blocks and gave them back";
+        else {
+            page[i]();
+            if (!has_a_table()) bad = "control: with the blocks it has one";
+        }
+    }
+    larder_reset();
+    TEST_ASSERT(bad == NULL, bad);
+}
+
+// A session's first fill: at no moment has it a page while the pool's reclaim does not know it.
+#define FF_PAGES 33u
+static struct { bool on, stop, exited; u32 pages, unfound; } g_first_fill;
+static void watches_the_fill(void *arg) {
+    (void)arg;
+    struct test_limit far = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!__atomic_load_n(&g_first_fill.stop, __ATOMIC_ACQUIRE) && test_limit_left(&far)) {
+        const u32 has = __atomic_load_n(&g_larder.page_bufs, __ATOMIC_ACQUIRE);
+        if (has && !__atomic_load_n(&g_larder.listed, __ATOMIC_ACQUIRE)) g_first_fill.unfound = has;
+        if (has) g_first_fill.pages = has;
+        __atomic_store_n(&g_first_fill.on, true, __ATOMIC_RELEASE);
+    }
+    test_kthread_park_terminal(&g_first_fill.exited);
+}
+void test_larder_a_session_is_known_before_its_first_page(void) {
+    if (smp_cpu_online_count() < 2u) return;
+    static const struct larder_who by_number = { .kind = LARDER_WHO_NUMBER };
+    u8 *data = test_scratch(FF_PAGES * LARDER_PAGE_SIZE);
+    if (!data) return;
+    g_first_fill.on = g_first_fill.stop = g_first_fill.exited = false;
+    g_first_fill.pages = g_first_fill.unfound = 0;
+    larder_reset();
+    larder_use_pool(&g_larder);
+    struct Thread *t = test_kthread_create_with_arg(watches_the_fill, NULL);
+    TEST_ASSERT(t, "no thread to run beside");
+    run_on_the_next_cpu(t);
+    struct test_limit far = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!__atomic_load_n(&g_first_fill.on, __ATOMIC_ACQUIRE) && test_limit_left(&far)) {}
+    (void)larder_page_install_own_run(&g_larder, larder_gen_snapshot(&g_larder), 7, 0,
+                                      FF_PAGES * LARDER_PAGE_SIZE, data, &by_number);
+    const u32 bufs = g_larder.page_bufs;
+    struct test_limit on = test_limit(TEST_YIELD_BUDGET_NS);        // until it has seen them
+    while (__atomic_load_n(&g_first_fill.pages, __ATOMIC_RELAXED) != bufs && test_limit_left(&on)) {}
+    __atomic_store_n(&g_first_fill.stop, true, __ATOMIC_RELEASE);
+    const bool ended = test_kthread_join_free(t, &g_first_fill.exited);
+    larder_reset();
+    TEST_ASSERT(ended && g_first_fill.on, "fixture: a thread that watches on another CPU");
+    TEST_EXPECT_EQ(bufs, FF_PAGES, "premise: the whole run is cached");
+    TEST_EXPECT_EQ(g_first_fill.pages, FF_PAGES, "premise: and seen from there");
+    TEST_EXPECT_EQ(g_first_fill.unfound, 0u, "pages of a session that no reclaim would find");
+}
+
 // Of two sessions the one that holds more gives first, whichever of them came last.
 void test_larder_most_gives_first(void) {
     static struct larder other;
@@ -1231,7 +1508,9 @@ void test_larder_one_step_is_bounded(void) {
     u32  had   = g_larder.page_bufs;
     u32  park  = pool_filled();
     u64  looks = g_larder.page_give_looks;
+    phys_wipes_watch_for_test(true);
     bool got   = capacity_charge(ask, false);
+    phys_wipes_watch_for_test(false);
     looks = g_larder.page_give_looks - looks;
     u32  left  = g_larder.page_bufs;
     if (got) capacity_uncharge(ask);
@@ -1241,6 +1520,8 @@ void test_larder_one_step_is_bounded(void) {
     TEST_EXPECT_EQ(had, n, "control: the pages are cached");
     TEST_ASSERT(got, "a request larger than a step is served");
     TEST_EXPECT_EQ(left, n - ask, "page for page");
+    TEST_EXPECT_EQ(phys_wipes_pages_for_test(), ask, "each is wiped");
+    TEST_EXPECT_EQ(phys_wipes_locks_for_test(), 1u, "on one CPU, and under no lock");
     // The first step spends its chances and takes the next; the second passes over the late
     // ones and is back at those the first passed over.
     TEST_EXPECT_EQ(looks, (u64)(LARDER_CHANCES + LARDER_GIVE_MAX + OS_LATE + OS_MORE),

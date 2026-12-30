@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-12-26
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -86,7 +86,7 @@ a bare `-1` ([[sub-kernel-syscall-dispatch]]).
 point (`struct PgrpMhead`, below) records its `(dc, devno, qid_path)`, and
 its entries hang off it; the mountpoint Spoor itself is retained only as
 the covered member of a union the mount starts (the covered directory,
-below); otherwise the caller stalks it, `mount` copies the key, and the
+below) or as the point's own entry; otherwise the caller stalks it, `mount` copies the key, and the
 caller clunks it. All three components are
 load-bearing: `qid.path` is unique only *within* a `(dc, devno)`
 instance, and every dev9p session shares `dc == '9'` with root
@@ -303,8 +303,8 @@ a Haul mount `mount /tmp/haul-post /srv/haul-e2e remote` (the shell's mount of
 the posted service) or `mount /tmp/host2 #| remote` (Haul's private form).
 
 A line ends in its suffixes, each a word after a space, in a fixed order:
-` noexec`, ` pheno-linux`, ` covered`, then ` remote` (LR-1, HAUL-DESIGN
-4.8). ` remote` marks a member whose source belongs to a 9P session
+` noexec`, ` pheno-linux`, ` covered`, ` create` (on the own entry alone), then
+` remote` (LR-1, HAUL-DESIGN 4.8). ` remote` marks a member whose source belongs to a 9P session
 declared remote at its attach or its /srv post, asked of the source through
 `dev9p_spoor_remote`. It is never written on the covered entry: nobody
 mounted that entry, and its line already names the directory, even when the
@@ -1001,6 +1001,35 @@ the disk's `/lib` ([[sub-stratum-boot]]). Spec: `UnionHasCovered` /
 buggy config ([[spec-territory]]). Tests: ten `territory_mount.*` cases
 (`union_keeps_covered`, `no_covered_unless_fresh`, the `covered_*` eight),
 seven `stalk.union_covered_*`, and `territory.shed_covered_shares_fate`.
+
+## The own entry (2026-12-29) — a directory mounted on itself takes the creates
+
+`mount(d, d, MREPL|MCREATE)` at a directory is Plan 9's `bind -c d d` (operator
+votes M151 and M158; ARCH 9.5, SYSTEM-DISK-DESIGN 7.6). `mount()` recognises it by
+the two keys being equal, the point a directory and the flags exactly these, and
+leaves one entry flagged `MCOVERED|MCREATE` in place of what the point hosted.
+Any other mount of a point on itself is still the cycle check's `-3`: with
+`MBEFORE` / `MAFTER` the directory would be a member twice, `MNOEXEC` or
+`MPHENO_LINUX` would reach the covered device, and a file has nothing to search.
+
+- **It is a covered member to every reader**: searched, listed, never crossed, no
+  edge of the mount graph (a self-edge that leads back to its own point), skipped
+  by `mount_source_replace`. A later ordered mount finds the point hosting a
+  member, so it adds no second covered entry: at most one of the two kinds is there.
+- **It retains the point's Spoor, not the caller's** (`source = mountpoint`): the
+  caller's handle may be an opened one, and a 9P server refuses a walk from an
+  opened fid.
+- **It leaves differently.** Somebody mounted it, so `unmount` takes the other
+  members first and leaves it standing alone, where a plain covered entry goes with
+  the last of them; the next `unmount` takes it.
+- `/proc/<pid>/ns` says ` covered create`. `territory_mount_check`'s rule 9 allows
+  `MCREATE` beside `MCOVERED` and nothing else.
+
+Spec: `MountOwn` / `UnmountOwn` / `OwnStays` with `CoveredIsItsPoint` and
+`NoOrphanCovered` restated, and four buggy configs (lost with the last other member,
+added beside others, recorded as a plain covered entry, at a file)
+([[spec-territory]]). Tests: `territory_mount.own_entry`, `own_entry_stays`,
+`own_entry_format_ns`, `stalk.union_own_create`.
 
 ## The dynamic table (2026-10-19) — Plan 9's `Mhead` and `Mount`
 

@@ -5168,13 +5168,15 @@ static s64 spoor_create_install(struct Proc *p, struct Spoor *src,
     //
     // M7 (IDENTITY-DESIGN 9.7): the server stamps a create with its session's
     // credential, never the caller's, so a create through a 9P session is
-    // admitted only to a principal at one of the session's two ends. The
-    // refusal joins the W|X one -- an existing name keeps its EEXIST answer --
-    // and is decided even where the Dev does not enforce rwx, and whatever the
-    // caller's DAC override: perm_check answers for the mode bits, not for whom
-    // the server will name as the creator.
+    // admitted only to a principal at one of the session's two ends, or, where
+    // both ends are the system's, to one whose authority overrides every mode.
+    // The refusal joins the W|X one -- an existing name keeps its EEXIST answer
+    // -- and is decided even where the Dev does not enforce rwx. Through any
+    // other session that authority does not do: perm_check answers for the mode
+    // bits, not for whom the server will name as the creator.
     bool admitted = dev9p_create_admits(src, __atomic_load_n(&p->principal_id,
-                                                             __ATOMIC_ACQUIRE));
+                                                             __ATOMIC_ACQUIRE),
+                                        __atomic_load_n(&p->caps, __ATOMIC_ACQUIRE));
     // The parent's stat also bounds the new mode below (M8), wherever the Dev
     // enforces rwx, and names the new object's group (F-5) on every Dev.
     struct t_stat parent_st;
@@ -7641,6 +7643,14 @@ static s64 sys_note_mask_handler(u64 new_mask, u64 old_mask_out_va) {
 // SVC handlers are the thin current_thread() wrappers (the
 // sys_pipe_for_proc pattern).
 
+// Nothing maps `b`, and all of it is wiped as it goes: never under the space's lock. The space pays
+// until that is done, or its threads could hold as much again meanwhile.
+static s64 attach_refused(struct Proc *p, struct Burrow *b, u32 npages, s64 rc) {
+    if (b) burrow_unref(b);
+    proc_page_uncharge(p, npages);
+    return rc;
+}
+
 VISIBLE_IF_KERNEL_TESTS
 s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     if (!p)                                          return -1;
@@ -7682,12 +7692,9 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     struct Burrow *b = burrow_create_anon(length, proc_resource_exempt(p));
 
     const bool lives = addrspace_lock_change(p->as);
-    if (!lives) spin_lock(&p->as->lock);    // to give the charge back
     if (!b || !lives) {
-        if (b) burrow_unref(b);
-        proc_page_uncharge(p, npages);
-        spin_unlock(&p->as->lock);
-        return -T_E_NOMEM;              // the pool refused: the cap's verdict (audit F10)
+        if (lives) spin_unlock(&p->as->lock);
+        return attach_refused(p, b, npages, -T_E_NOMEM);    // the pool refused: the cap's verdict (audit F10)
     }
 
     // Pick a free VA — first-fit in the burrow-attach window. The gap is
@@ -7696,10 +7703,8 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     u64 vaddr;
     if (vma_find_gap(p, length, EXEC_USER_BURROW_BASE,
                      EXEC_USER_BURROW_TOP, &vaddr) != 0) {
-        burrow_unref(b);
-        proc_page_uncharge(p, npages);
         spin_unlock(&p->as->lock);
-        return -1;
+        return attach_refused(p, b, npages, -1);
     }
 
     // burrow_map installs the VMA (vma_alloc → burrow_acquire_mapping,
@@ -7709,10 +7714,8 @@ s64 sys_burrow_attach_for_proc(struct Proc *p, u64 length_raw) {
     // burrow_map failure the construction handle is the only reference;
     // burrow_unref frees the Burrow (mapping_count still 0).
     if (burrow_map(p, b, vaddr, length, VMA_PROT_RW) != 0) {
-        burrow_unref(b);
-        proc_page_uncharge(p, npages);
         spin_unlock(&p->as->lock);
-        return -1;
+        return attach_refused(p, b, npages, -1);
     }
     // #131/#132: stamp the payer BEFORE dropping the construction handle, so
     // the record exists for every path that can later settle this region --

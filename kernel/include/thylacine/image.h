@@ -163,6 +163,7 @@ void image_cache_reclaim_unnamed(int dc, u64 devno);
 #ifdef KERNEL_TESTS
 // Number of live (used) cache entries. Snapshot under the cache lock.
 int image_cache_live_count_for_test(void);
+u32 image_cache_idle_pages_for_test(void);      // of the images that nobody uses, with the nodes over them
 // Evict every IDLE entry (handle_count==1 && mapping_count==0): drop the cache's
 // ref so the image frees (clunking its Spoor). Entries with live mappings are
 // left intact. Returns the count evicted. For test isolation between cases AND a

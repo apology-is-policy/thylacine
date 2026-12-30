@@ -117,13 +117,24 @@ u32  capacity_pool_charged(void);   // user pages allocated and not yet freed, e
 u64  capacity_pool_aside(void);     // of those, what pages_set_aside took off its account for good
 struct pressure;
 struct pressure *capacity_pressure(void);   // the pool's level; judged under the account tree's lock
-const u64 *capacity_pool_count(void);       // what capacity_pool_charged reads, for that judgement
+
+// Of the charged pages, those that a cache holds and gives back when the pool asks
+// (capacity_set_reclaim): what users' 9P sessions have cached, and the images that no program
+// maps. They are charged, and in nobody's way. What a program may still have, and how near the
+// pool is to its end, goes by the others: capacity_pool_taken.
+u32  capacity_pool_spare(void);
+u32  capacity_pool_taken(void);
+void capacity_judge(void);                  // the pool's level afresh, under the account tree's lock
+// Some that were `was` are `now`, with no page allocated or freed. Any lock may be held but a run
+// queue's and the account tree's.
+void capacity_spare_moved(u32 was, u32 now);
 u32  capacity_reserve_pages(void);  // the TCB reserve
 
 // A user allocation: charged to the pool (refused past it unless `exempt`),
 // then allocated like alloc_pages, then tagged PG_USER so free_pages returns
 // the charge. NULL, with nothing charged, when the pool or the buddy refuses. A
-// buddy without such a block reclaims like a full pool (alloc_pages_reclaiming).
+// buddy without such a block reclaims like a full pool (alloc_pages_reclaiming); for one
+// above 2 MiB, which that cannot make, neither does.
 struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt);
 // The same with the account named: alloc_user_pages charges the caller's own.
 struct MemoryAccount;
@@ -133,7 +144,17 @@ struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
 // The same from what is free now, for a cache: never exempt, and a refusal reclaims
 // nothing and counts as none on `sponsor`. A caller may hold a spinlock, so no limit is
 // asked: where one is set, on `sponsor` or above it, there is nothing to have.
-struct page *alloc_user_pages_spare(struct MemoryAccount *sponsor, unsigned order, unsigned flags);
+struct page *alloc_user_pages_at_hand(struct MemoryAccount *sponsor, unsigned order, unsigned flags);
+// One page of those, for a cache that gives it back when the pool asks: spare from its first
+// moment to its free. The caller holds the lock under which the cache is looked at for the pool
+// (capacity_set_reclaim) until the page can be found there. There is none while somebody has looked for
+// room and not asked the pool again.
+struct page *alloc_user_cache_page(struct MemoryAccount *sponsor);
+// Whether a cache may take blocks of these sizes for its tables, all of them, asked before the first:
+// the pool has the room and the machine has the blocks.
+// Those that it takes and gives back for want of the next are missing for whoever searches meanwhile,
+// and no look finds them.
+bool capacity_cache_fits(const size_t *bytes, unsigned n);
 
 // Single pages for a caller that must have all of them or none: `n` are asked of the
 // sponsor's limits and of the pool in one step, and then taken one by one. Refused, nobody
@@ -178,13 +199,14 @@ static inline void user_stock_put(struct user_stock *s, struct page *pg, bool ow
 // Kernel data that a user pays for: `bytes` rounded up to 2^n pages of the pool, on
 // `sponsor`. The first for a caller that may hold a spinlock: NULL where a limit is set, as
 // above. The second asks the limits, and its caller holds no lock that account_admit's may
-// not. `spare`: from what is free now, as above; else a refusal reclaims first, and `exempt`
+// not. `at_hand`: from what is free now, as above; else a refusal reclaims first, and `exempt`
 // is never refused by the pool. None sleeps. free_user_bytes takes the same `bytes`; NULL is
 // nothing.
 void *alloc_user_bytes(struct MemoryAccount *sponsor, size_t bytes, unsigned flags,
-                       bool spare, bool exempt);
+                       bool at_hand, bool exempt);
 void *alloc_user_bytes_asking(struct MemoryAccount *sponsor, size_t bytes, unsigned flags, bool exempt);
 void free_user_bytes(void *at, size_t bytes);
+void free_user_bytes_unwritten(void *at, size_t bytes);  // as free_pages_unwritten
 
 // The kernel memory a user Proc's existence costs that is not a user page (a
 // thread's kernel stack and slot, ARCH 7.3.5): charged to the same pool, with
@@ -195,10 +217,16 @@ bool capacity_charge(u32 npages, bool exempt);
 // A program's charge if the pool has room as it is, for a caller that holds a lock: nothing is
 // reclaimed, and pressure_deliver is owed once the lock is dropped (account_tree_unlock calls it).
 bool capacity_charge_now(u32 npages);
-// One step of the reclaim toward a refused charge of `npages`, by a caller that holds no lock. There are
-// as many steps as the caches are large, so it offers the CPU after each. False when nothing was
-// left to give, or the thread is to die.
-bool capacity_reclaim_in_turn(u32 npages);
+// The same search for a caller with a question of its own, which holds no lock: it asks, and while it
+// is refused, takes one step of the reclaim toward `npages` and asks again. There are as many steps
+// as the caches are large, so the CPU is offered before each but the first. False: the last answer
+// holds, since `npages` more would not fit though all that is spare were given, or since several looks
+// in a row found nothing, or the thread is to die (`dead`). A question that others can turn into a yes
+// without room is asked once more then. As long as each look finds something it goes on: whoever
+// makes room is the first to ask for it, but others may take it.
+struct capacity_search { u32 vain; bool looked, on, dead; };     // all 0 at first
+bool capacity_search_on(struct capacity_search *s, u32 npages);
+void capacity_search_end(struct capacity_search *s);
 // capacity_charge for a program and a caller that holds no lock: by those steps.
 bool capacity_charge_in_turns(u32 npages);
 void capacity_uncharge(u32 npages);
@@ -214,11 +242,24 @@ bool capacity_within_size(void);
 // nothing was reclaimable. A function may free less than was asked for, and is asked
 // again before the next one is. The Image cache adds image_cache_reclaim at init,
 // then the Larder larder_reclaim. Runs in
-// the allocating context, under whatever that holds (as->lock for a fault):
-// the function must take no lock an allocator's caller can hold,
-// and must allocate nothing. alloc_pages_reclaiming runs the same steps.
+// the allocating context, under whatever that holds (as->lock for a fault), and on several
+// CPUs at once: the function must take no lock an allocator's caller can hold,
+// must allocate nothing, and returns when what it took off is back in the pool, never on its
+// way. Before it says that it has nothing it has looked at each of its caches under the lock that
+// the cache takes pages under (alloc_user_cache_page).
+// It gives SCHED_LOOP_STRIDE pages at most, for each is wiped. alloc_pages_reclaiming runs the
+// same steps.
 typedef u32 (*capacity_reclaim_fn)(u32 npages);
-void capacity_set_reclaim(capacity_reclaim_fn fn);   // one step more; at boot, before the first Proc
+void capacity_set_reclaim(capacity_reclaim_fn fn);   // one function more; at boot, before the first Proc
+
+// Around what a cache gives back of itself, since a session or a file ends: as much as the function
+// above gives in a call, taken off, freed, and then the end. Spare pages go in no other way. Until
+// they are taken the reclaim must find them, and from then on whoever finds nothing waits for the
+// end. So the CPU is offered between two such steps, and in none; each does what that function
+// may do, and nothing else. The caller holds no lock.
+void capacity_step_begin(void);
+void capacity_step_end(void);
+void capacity_spare_taken(void);        // says so of spare pages: extinct outside a step
 
 #ifdef KERNEL_TESTS
 // Tests only: hold `npages` of the pool without allocating (an exempt charge,
@@ -227,6 +268,19 @@ void capacity_pool_park_for_test(u32 npages);
 void capacity_pool_unpark_for_test(u32 npages);
 // `fn` alone, or nothing at all, in place of every registered step, until the restore.
 void capacity_reclaim_only_for_test(capacity_reclaim_fn fn);
+// The same, but as a registered one is: in a step, and in it whatever a step may do.
+void capacity_reclaim_step_for_test(capacity_reclaim_fn fn);
+// How many pages count as spare meanwhile, for a search that asks whether a look can help: with too few
+// there is none. Until this nobody says, and one look in vain is the last.
+void capacity_reclaim_spare_for_test(u32 pages);
+// `fn` runs each time that a search asks so: behind a question that was refused, before the answer.
+void capacity_reclaim_spare_asked_for_test(void (*fn)(void));
+// From here until it says false the calling thread wants the pool to itself: how often another thread
+// moved one of its counts, and whether anybody was between a look and the question (alloc_user_cache_page)
+// when the last charge of its own landed.
+void capacity_pool_alone_for_test(bool on);
+u32  capacity_pool_beside_for_test(void);
+bool capacity_pool_had_in_search_for_test(void);
 void capacity_reclaim_restore_for_test(void);
 // The runner releases whatever a test left parked, after every test, and
 // reddens a test that passed while leaking it; answers the pages released.
@@ -238,11 +292,39 @@ u64 phys_block_pages_for_test(u32 flag);
 
 // Public allocation API per ARCHITECTURE.md §6.3.
 struct page *alloc_pages(unsigned order, unsigned flags);
-// The same, but for a block of up to 2 MiB idle memory is reclaimed, 2 MiB at a time
+// The same, but for a block of up to 2 MiB idle memory is reclaimed, 1 MiB at a time
 // and 32 at most, until there is one or nothing idle is left. Charges nothing. Same
 // calling context as alloc_user_pages; with KP_NOWAIT it is alloc_pages.
 struct page *alloc_pages_reclaiming(unsigned order, unsigned flags);
+// What was in a block goes with it: a page that is free holds nothing, whoever had it, so that no
+// file, no message and no key outlives its owner in the memory of the machine. Wiping is most of
+// the cost of a free, and grows with the block: a caller that holds a spinlock takes its blocks
+// off under it and frees them behind it, unless it is a page or two. Where the lock is only its
+// own space's or its own group's, no more than SCHED_LOOP_STRIDE pages go in one hold.
 void free_pages(struct page *p, unsigned order);
+// The same for a large block and a caller that holds no spinlock: the CPU is offered in between.
+void free_pages_in_turns(struct page *p, unsigned order);
+// For a block that has had nothing but zeros written to it since it was allocated.
+void free_pages_unwritten(struct page *p, unsigned order);
+#ifdef KERNEL_TESTS
+// In steps of `block` bytes, which is no more than a CPU's own; 0 as where there is no DC ZVA.
+void pages_wipe_for_test(struct page *p, size_t n, u32 block);
+// Of what the calling thread frees from here on, until it says false: the pages that are wiped
+// for it, and the most spin locks it held at any one free.
+void phys_wipes_watch_for_test(bool on);
+u32 phys_wipes_pages_for_test(void);
+u32 phys_wipes_locks_for_test(void);
+// Asked behind the watch's start: the least that `of` says while a block is wiped for the thread.
+void phys_wipes_least_of_for_test(const u32 *of);
+u32 phys_wipes_least_for_test(void);
+// Frees by an order that no block has: the thread that watches is told, any other's is the end.
+u32 phys_wipes_refused_for_test(void);
+// The spare pages among them, and those of these that went outside a step or, in one, under a lock.
+u32 phys_wipes_spare_for_test(void);
+u32 phys_wipes_loose_for_test(void);
+// All that it freed, wiped or not.
+u32 phys_wipes_freed_for_test(void);
+#endif
 // For pages of alloc_pages that nobody may have again, since a device could still write there: whoever
 // paid for them pays no longer, and they stay taken. Pages of the pool stay in its count, for it has
 // no room for others in their place.

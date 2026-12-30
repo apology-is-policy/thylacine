@@ -577,6 +577,11 @@ Their requests retain their existing handling. Self-review traced page navigatio
 The navigation table checks the fields and request preservation for those paths, later questions and redirects.
 Patch replay and comparison with the port header passed. Compilation, Linux and target checks are pending.
 
+**Entropy at child startup.** On Thylacine the first page in `ls-webkit` stopped at the `RandomDevice` assertion during VM creation.
+The launcher had cleared all capabilities. Its spawn mask now passes only `CAP_CSPRNG_READ` to each child for JavaScriptCore and OpenSSL.
+Self-review traced the mask from login through Pouch to the kernel and checked that a failed `getentropy` still ends the process.
+Patch replay passed. The device probe for both children and the page rerun are pending.
+
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 
 | Phase | What | Exit |

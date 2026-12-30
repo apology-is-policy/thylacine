@@ -72,7 +72,8 @@ supplies these ordered fields:
    a time limit for a request with none.
 5. **Imperium key** — a labelled secret field, followed by explicit action
    hints. The sign-in password and the distinct imperium key must not be
-   described as interchangeable.
+   described as interchangeable. At the right end of the label stands the short name
+   of the keyboard layout by which the key is typed (operator vote, 2026-12-29).
 
 The runtime uses baked IBM Plex Sans for proportional text and Cornucopia for
 numeric/capability text. The HTML's platform system font is a visual reference,

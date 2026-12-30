@@ -30,6 +30,7 @@ PARTS = {
     "bin/stratumd": ("Stratum", "BLAKE3", "xxHash", "libsodium", *C),
     "bin/dosbox-x": ("DOSBox-X", "SDL2", "zlib", *C),
     "lib/libc.so": C,
+    **{f"lib/keymap/{name}": ("xkeyboard-config",) for name in os.listdir(os.path.join(REPO, "usr/lib/keymap")) if name[0] != "."},
     "/goroot/bin/gopls": ("gopls",), "/goroot/bin/ambush": ("Ambush",), "/goroot/bin/nora-demo": ("Go",), "/goroot/demo/": (),
     **{f"/goroot/{name}": ("Go",) for name in ("VERSION", "go.env", "bin/go", "bin/gofmt", "lib/", "src/", "pkg/include/")},
     **{f"/goroot/pkg/tool/thylacine_arm64/{tool}": ("Go",) for tool in ("asm", "buildid", "compile", "cover", "link", "pack", "vet")},
@@ -50,6 +51,8 @@ SOURCES = {
     "libsodium": (os.path.join(THIRD, "libsodium"), False), "musl": (os.path.join(THIRD, "musl"), False),
     "LLVM's libraries": (os.path.join(THIRD, "compiler-rt"), False), "SDL2": (os.path.join(THIRD, "SDL2"), False),
     "zlib": (os.path.join(THIRD, "zlib"), False),
+    # Our keyboard layouts, made of its tables; its text lies beside them.
+    "xkeyboard-config": (os.path.join(REPO, "usr/lib/keymap"), False),
     "DOSBox-X": (os.path.join(THIRD, "dosbox-x"), False),
     "Go": (os.environ.get("GOFORK") or os.path.join(PROJECTS, "go-thylacine"), False),
     "gopls": (os.environ.get("GOPLSFORK") or os.path.join(PROJECTS, "gopls"), True),

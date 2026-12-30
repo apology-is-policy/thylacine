@@ -113,6 +113,15 @@ bool hw_ctr_icache_aliases(u64 ctr);
 // arch_icache_sync_range then invalidates the whole I-cache instead of by VA.
 bool hw_icache_aliasing(void);
 
+// How many bytes one DC ZVA clears on every CPU that has come up: the smallest of what they
+// say, for a loop can be taken to another CPU in the middle, and steps of the larger one's would
+// leave gaps there. 0 when it is not to be used: a CPU forbids it (DCZID_EL0.DZP), or none has
+// come up yet.
+u32 hw_zva_block(void);
+#ifdef KERNEL_TESTS
+u32 hw_zva_meet(u32 so_far, u64 dczid);
+#endif
+
 #ifdef KERNEL_TESTS
 // Witnesses for the sync policy: arch_icache_sync_range counts its calls, and
 // separately the ones that invalidated the whole I-cache; a test may force the

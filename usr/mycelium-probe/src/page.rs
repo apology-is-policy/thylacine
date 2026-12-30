@@ -17,7 +17,8 @@ use libthyla_rs::jit::{CodeRegion, JitError};
 use libthyla_rs::mycelium::Channel;
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::process::Command;
-use libthyla_rs::{println, rfork_spawn, t_chroot, t_fd_devclass, t_handle_flags_get, t_mount, t_open, t_putstr, t_wait_pid_for, T_CAP_JIT, T_OPATH};
+use libthyla_rs::rand;
+use libthyla_rs::{println, rfork_spawn, t_chroot, t_fd_devclass, t_handle_flags_get, t_mlockall, t_mount, t_open, t_putstr, t_wait_pid_for, T_CAP_JIT, T_OPATH};
 
 /// What each process finds in its places (WebKit's ProcessStart.h).
 const CONNECTION: i32 = 3;
@@ -166,6 +167,11 @@ fn word_says_yes() -> Result<bool, Error> {
     Ok(libthyla_rs::io::Read::read(&mut pipe, &mut word)? == 1 && word[0] == MAY_COMPILE)
 }
 
+fn gives_random_numbers() -> bool {
+    let mut numbers = [0u8; 32];
+    rand::fill_bytes(&mut numbers).is_ok() && numbers != [0; 32]
+}
+
 fn compiles() -> Result<bool, JitError> {
     match CodeRegion::new(4096) {
         Ok(_) => Ok(true),
@@ -194,6 +200,11 @@ fn asked(role: Role) -> bool {
     answers.note("an environment", env::vars().next().is_some(), plain);
     ask(&mut answers, "", |_| plain, plain);
 
+    // Of the two capabilities that a user's programs have, the confined ones keep the first: an
+    // engine without random numbers ends itself before it has read a page.
+    answers.note("random numbers", gives_random_numbers(), true);
+    // SAFETY: the call touches no memory of this process.
+    answers.note("memory locked in place", unsafe { t_mlockall(0) } == 0, plain);
     // Nobody compiles who was not granted it.
     answers.note("the compiler's memory", compiles() != Ok(false), false);
     if page {

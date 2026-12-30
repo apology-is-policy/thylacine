@@ -40,7 +40,14 @@
 // and the drop of that reference asks the cache again where the file is to go.
 //
 // So the entry's reference is the victim's last, and its burrow_unref OUTSIDE the
-// lock frees it, once. Lock order: g_image_lock -> v->lock (burrow_ref/unref take
+// lock frees it, once.
+//
+// ITS PAGES GO FIRST. An idle image's pages are spare, as room that a program can have, until each is
+// free. So one that leaves the table goes on g_image_leaving, where the reclaim finds it like an
+// entry, and whoever took it out gives them back in steps that a reclaim which finds nothing waits
+// for (leaver_empty). The image is off that list, empty, before its reference is dropped.
+//
+// Lock order: g_image_lock -> v->lock (burrow_ref/unref take
 // v->lock); never the reverse. The free closes the file, and that close can end a
 // session and come back here for the images of its device (attached_let_go), with no
 // lock held and the entry gone before the reference was dropped.
@@ -80,6 +87,7 @@ struct image_entry {
 static struct image_entry g_image[IMAGE_CACHE_MAX];
 static spin_lock_t        g_image_lock = SPIN_LOCK_INIT;
 static u64                g_image_clock;      // monotonic LRU source (under lock)
+static struct Burrow     *g_image_leaving;    // out of the table, until empty; by deferred_free_next (under lock)
 static bool               g_image_inited;
 
 // Diagnostics (under the lock; a future /ctl image-stats surface + the tests).
@@ -150,13 +158,48 @@ static int find_install_slot(void) {
     return victim;
 }
 
-// The entry goes, under g_image_lock. Its reference is the caller's to drop, past the lock.
+// An idle entry goes, under g_image_lock. Past the lock its pages are the caller's to give back
+// (leaver_empty), and then its reference to drop.
 static struct Burrow *entry_leave(struct image_entry *e) {
     struct Burrow *b = e->burrow;
-    b->cached = false;
     e->used   = false;
     e->burrow = NULL;
+    b->deferred_free_next = g_image_leaving;
+    g_image_leaving       = b;
     return b;
+}
+
+static void leaving_free(struct page *leaving) {
+    while (leaving) {
+        struct page *pg = leaving;
+        leaving  = pg->next;
+        pg->next = NULL;
+        free_pages(pg, 0);
+    }
+}
+
+// At most IMAGE_STEP pages go in one hold of the cache's lock, the nodes over them among them (or
+// those over the last, PAGEMAP_MAX_DEPTH more): as many as are ever wiped without an offer of the CPU.
+#define IMAGE_STEP SCHED_LOOP_STRIDE
+static void leaver_empty(struct Burrow *b) {
+    for (bool more = true; more;) {
+        struct page *leaving = NULL;
+        capacity_step_begin();
+        spin_lock(&g_image_lock);
+        (void)burrow_image_strip(b, IMAGE_STEP, &leaving);
+        more = burrow_image_resident_count(b) != 0;
+        if (!more) {
+            struct Burrow **at = &g_image_leaving;
+            while (*at != b) at = &(*at)->deferred_free_next;
+            *at = b->deferred_free_next;
+            b->deferred_free_next = NULL;
+            b->cached = false;
+        }
+        spin_unlock(&g_image_lock);
+        leaving_free(leaving);
+        capacity_step_end();
+        if (more) sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
+    }
 }
 
 struct Burrow *image_lookup_or_create(struct Spoor *spoor, u64 file_offset,
@@ -297,51 +340,59 @@ struct Burrow *image_lookup_or_create_at(struct Spoor *spoor, u64 file_offset,
     // reference keeps `fresh` from being evicted meanwhile.
     burrow_keep_spoor(fresh);
 
-    if (victim)
+    if (victim) {
+        leaver_empty(victim);
         burrow_unref(victim);                 // drop the cache's ref: {1,0} -> {0,0} -> free + clunk spoor
+    }
     return fresh;
 }
 
 // B-1a' audit F8: the pool's reclaim step (mm/phys.h capacity_set_reclaim;
 // registered by image_cache_init). Strips IDLE images -- cached, mapped by no
-// one, holding resident pages -- of their pages, least recently used first,
-// until `want` pages are freed or no idle image holds a page -- each pick
-// strips only what is still wanted (B-1a' audit F14), so a refused allocation
-// costs the cache its own size and an image stripped in part yields the rest
-// on the next pick. At most IMAGE_RECLAIM_STEP pages go in one call, for they go
-// under the cache's lock; who wants more asks again. The entry stays cached, and
-// empty once every page has gone; the next mapper pages it in again (the Plan 9
-// imagereclaim shape: the Image outlives its pages). Returns the pages freed. Runs in the
-// allocating context under whatever that holds (as->lock for a
-// fault); takes g_image_lock -> v->lock -> the buddy, never the cache's own
-// allocation path, and allocates nothing.
-#define IMAGE_RECLAIM_STEP 512u
-static u32 image_cache_reclaim(u32 want) {
-    u32 freed = 0;
-    if (want > IMAGE_RECLAIM_STEP) want = IMAGE_RECLAIM_STEP;
-    spin_lock(&g_image_lock);
-    while (freed < want) {
-        // The least recently used IDLE entry that still holds pages. An idle
-        // entry ({1,0}) gets no user under g_image_lock -- the file header's
-        // eviction proof: a mapper must pass through this lock first, and neither
-        // reference taken without it puts a page of the image into a page table --
-        // so the strip below, under the lock, takes pages that no PTE names (the
-        // last mapping's teardown cleared them).
-        int victim = -1;
-        u64 best = (u64)-1;
-        for (int i = 0; i < IMAGE_CACHE_MAX; i++) {
-            if (!g_image[i].used) continue;
-            struct Burrow *b = g_image[i].burrow;
-            if (!burrow_idle(b)) continue;
-            if (burrow_image_resident_count(b) == 0) continue;
-            if (g_image[i].lru < best) { best = g_image[i].lru; victim = i; }
-        }
-        if (victim < 0) break;
-        freed += burrow_image_strip(g_image[victim].burrow, want - freed);
+// one, holding resident pages -- of their pages, those that are leaving the
+// cache first and then the least recently used, until `want` pages are freed or
+// no idle image holds a page -- each pick strips only what is still wanted
+// (B-1a' audit F14), so a refused allocation costs the cache its own size and
+// an image stripped in part yields the rest on the next pick. At most
+// IMAGE_STEP pages go in one call; who wants more asks again. They are taken
+// off under the cache's lock, which every start of a program needs, and freed
+// behind it. The entry stays cached, and empty once every page has gone; the
+// next mapper pages it in again (the Plan 9 imagereclaim shape: the Image
+// outlives its pages). Returns the pages freed. Runs in the allocating context
+// under whatever that holds (as->lock for a fault); takes g_image_lock ->
+// v->lock, never the cache's own allocation path, and allocates nothing.
+//
+// An idle image ({1,0}) gets no user under g_image_lock -- the file header's
+// eviction proof: a mapper must pass through this lock first, and neither
+// reference taken without it puts a page of the image into a page table -- so
+// the strip, under the lock, takes pages that no PTE names (the last mapping's
+// teardown cleared them). One that is leaving gets none at all.
+static struct Burrow *next_to_strip(void) {
+    for (struct Burrow *b = g_image_leaving; b; b = b->deferred_free_next)
+        if (burrow_image_resident_count(b) != 0) return b;
+    struct Burrow *next = NULL;
+    u64 best = (u64)-1;
+    for (int i = 0; i < IMAGE_CACHE_MAX; i++) {
+        if (!g_image[i].used) continue;
+        struct Burrow *b = g_image[i].burrow;
+        if (!burrow_idle(b)) continue;
+        if (burrow_image_resident_count(b) == 0) continue;
+        if (g_image[i].lru < best) { best = g_image[i].lru; next = b; }
     }
-    if (freed) { g_image_reclaims++; g_image_reclaimed_pages += freed; }
+    return next;
+}
+static u32 image_cache_reclaim(u32 want) {
+    struct page *leaving = NULL;
+    struct Burrow *b;
+    u32 taken = 0;
+    if (want > IMAGE_STEP) want = IMAGE_STEP;
+    spin_lock(&g_image_lock);
+    while (taken < want && (b = next_to_strip()) != NULL)
+        taken += burrow_image_strip(b, want - taken, &leaving);
+    if (taken) { g_image_reclaims++; g_image_reclaimed_pages += taken; }
     spin_unlock(&g_image_lock);
-    return freed;
+    leaving_free(leaving);
+    return taken;
 }
 
 // A few at a time, so the stack holds no table-sized array: each batch's victims
@@ -377,6 +428,7 @@ static int idle_leave(int dc, u64 devno, enum leaving which, u64 qid_path) {
         for (int i = 0; i < nv; i++) {
             // Between two images: one may be too short to offer the CPU itself.
             if (gone++ > 0) sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
+            leaver_empty(victims[i]);
             // An open file, or another window of the same one, holds on to the
             // Spoor, and then this entry gives nothing back.
             if (spoor_keep_is_last(victims[i]->spoor)) total++;
@@ -400,6 +452,16 @@ int image_cache_live_count_for_test(void) {
     return n;
 }
 
+u32 image_cache_idle_pages_for_test(void) {
+    u32 n = 0;
+    spin_lock(&g_image_lock);
+    for (int i = 0; i < IMAGE_CACHE_MAX; i++)
+        if (g_image[i].used && burrow_idle(g_image[i].burrow)) n += burrow_image_pages_for_test(g_image[i].burrow);
+    for (struct Burrow *b = g_image_leaving; b; b = b->deferred_free_next) n += burrow_image_pages_for_test(b);
+    spin_unlock(&g_image_lock);
+    return n;
+}
+
 int image_cache_evict_idle_for_test(void) {
     struct Burrow *victims[IMAGE_CACHE_MAX];
     int nv = 0;
@@ -414,8 +476,10 @@ int image_cache_evict_idle_for_test(void) {
     spin_unlock(&g_image_lock);
     // Outside the lock: each victim was the cache's last ref ({1,0}) on an entry
     // reachable by no other path (just detached) -> unref frees + clunks spoor.
-    for (int i = 0; i < nv; i++)
+    for (int i = 0; i < nv; i++) {
+        leaver_empty(victims[i]);
         burrow_unref(victims[i]);
+    }
     return nv;
 }
 
@@ -428,7 +492,10 @@ u32 image_cache_test_release(void) {
             continue;
         if (burrow_idle(g_image[i].burrow))
             continue;
-        held[n++] = entry_leave(&g_image[i]);
+        held[n] = g_image[i].burrow;
+        burrow_uncached_for_test(held[n++]);        // idle by now, it may be
+        g_image[i].used   = false;
+        g_image[i].burrow = NULL;
     }
     spin_unlock(&g_image_lock);
     for (u32 i = 0; i < n; i++)

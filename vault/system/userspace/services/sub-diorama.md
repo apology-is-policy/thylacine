@@ -16,7 +16,7 @@ hazards: []
 abis: []
 design: ["docs/VIVARIUM.md", "docs/IMPERIUM-DESIGN.md section 11.3 item 10"]
 created: 2026-08-04
-updated: 2026-11-13
+updated: 2026-12-28
 ---
 ## Purpose
 
@@ -49,6 +49,11 @@ set under every live `<pid>` (minus `environ`), plus `meminfo`, `uptime`,
 sysctls. Under `sys`: `devices/system/cpu/{online,possible,present}`, one
 `cpuN` directory per CPU, and each one's
 `cache/index0/coherency_line_size`.
+
+`meminfo` has `MemTotal`, `MemFree`, `MemAvailable` and `Cached`. The third is what a program may still have: the
+user pool's room, never more than is free, and with it the pages that the kernel's caches give back when somebody
+asks (`/ctl/memory`'s `spare:`), which are the fourth. Until 2026-12-28 it was `MemFree` again, which counts the
+kernel's reserve, that no program gets, and leaves the caches out.
 
 **A dump-sealed native Proc answers the diorama as it answers anyone.** corvus,
 login, halcyond, the home proxy and any `SPAWN_PERM_SEAL` child refuse every reader

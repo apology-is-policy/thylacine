@@ -595,6 +595,8 @@ fi
 #   THYLACINE_FULLSCREEN=1   the cocoa window full-screen: with
 #                             THYLACINE_GPU_RES at the panel's physical
 #                             pixel size the guest fills the display 1:1.
+#   THYLACINE_KEYMAP=<word>  the machine's keyboard layout: the name of a
+#                             file of usr/lib/keymap, or mac (the default).
 #   THYLACINE_SCALE=<pct>    declare the display scale to the guest
 #                             (thylacine.scale=<pct> on the cmdline; the
 #                             compositor boots at it instead of deriving
@@ -920,6 +922,14 @@ if [[ -z "$scale_decl" && "${THYLACINE_HIDPI:-0}" != "0" ]]; then
 fi
 if [[ -n "$scale_decl" ]]; then
     append_tokens+=("thylacine.scale=${scale_decl}")
+fi
+# TAPESTRY 18.4: the keyboard layout of this machine for whoever has chosen none, by the
+# last such word. `mac` also says that there is a Mac to ask for one.
+if [[ -n "${THYLACINE_MAC_LINE:-}" ]]; then
+    append_tokens+=("thylacine.keymap=mac")
+fi
+if [[ -n "${THYLACINE_KEYMAP:-}" ]]; then
+    append_tokens+=("thylacine.keymap=${THYLACINE_KEYMAP}")
 fi
 
 # Nocturne N-1 (docs/NOCTURNE.md section 4.3): the virtio-sound function

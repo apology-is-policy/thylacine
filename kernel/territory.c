@@ -101,7 +101,8 @@ struct PgrpMount {
     struct Spoor     *source;
     struct Path      *mp_path;
     u32               flags;           // MREPL / MBEFORE / MAFTER / MCREATE /
-                                       // MNOEXEC / MPHENO_LINUX, or MCOVERED alone
+                                       // MNOEXEC / MPHENO_LINUX, or MCOVERED with
+                                       // nothing or MCREATE
     u32               _pad;
 };
 _Static_assert(sizeof(struct PgrpMount) == 64,
@@ -801,7 +802,7 @@ u64 territory_mount_points_live(void)  { return kmem_cache_live_count(g_mhead_ca
 //   6  a member's head is not the point whose list holds it
 //   7  the points' members do not add up to nmounts
 //   8  a point's search order is not its members' order in the table
-//   9  a covered entry carries another flag, is the second at its point, or
+//   9  a covered entry carries a flag beside MCREATE, is the second at its point, or
 //      is not the point's own directory
 // O(entries x points): for tests.
 int territory_mount_check(struct Territory *t) {
@@ -832,7 +833,7 @@ int territory_mount_check(struct Territory *t) {
                 if (m->prev != mp)        { rule = 5; goto out; }
                 if (m->head != h)         { rule = 6; goto out; }
                 if ((m->flags & MCOVERED) &&
-                    (m->flags != MCOVERED || ++covered > 1 || !m->source ||
+                    ((m->flags & ~(u32)MCREATE) != MCOVERED || ++covered > 1 || !m->source ||
                      m->source->dc != h->dc || m->source->devno != h->devno ||
                      m->source->qid.path != h->qid_path)) { rule = 9; goto out; }
                 if (++k > PGRP_MOUNT_CAP) { rule = 5; goto out; }
@@ -995,6 +996,8 @@ u64 territory_format_ns(struct Territory *p, u64 off, char *buf, u64 cap) {
         // reads "mount <pt> <pt> covered"): shown, so an operator can see that
         // the point's own names are searched and in what order.
         if (m->flags & MCOVERED) ns_emit_str(&w, " covered");
+        // The point's own entry: where a create at the union goes.
+        if ((m->flags & MCOVERED) && (m->flags & MCREATE)) ns_emit_str(&w, " create");
         // LR-1 (HAUL-DESIGN 4.8): a member whose source belongs to a 9P session
         // declared remote at its attach or its /srv post. Never the covered
         // entry: nobody mounted it, and its line already names the directory.
@@ -1249,7 +1252,19 @@ int mount(struct Territory *territory, struct Spoor *source,
     // (a self-mount, or a cross-tree oscillation). stalk-2 audit F1 -- enforce
     // the DAG here rather than relying on cross_mounts' loop bound, so a
     // cyclic mount cannot be installed + then resolve to a wrong endpoint.
-    if (would_create_mount_cycle(territory, spoor_mkey(source), spoor_mkey(mountpoint))) { rc = -3; goto out; }
+    //
+    // One mount of a point on itself is no edge: a directory's, with exactly
+    // these flags, makes the point's own entry (MCOVERED|MCREATE), which no
+    // resolution crosses (ARCH 9.5; territory.tla MountOwn).
+    bool own = flags == (MREPL | MCREATE) && (mountpoint->qid.type & QTDIR) &&
+               mkey_eq(spoor_mkey(source), spoor_mkey(mountpoint));
+    if (!own && would_create_mount_cycle(territory, spoor_mkey(source), spoor_mkey(mountpoint))) {
+        rc = -3;
+        goto out;
+    }
+    // As the covered member of a union, it keeps the point's own Spoor: the
+    // caller's may be an opened one, which a 9P server does not walk from.
+    if (own) source = mountpoint;
 
     h = mhead_of(territory, mountpoint);
 
@@ -1368,7 +1383,7 @@ int mount(struct Territory *territory, struct Spoor *source,
     m->source  = source;
     m->mp_path = mountpoint->path;
     path_ref(m->mp_path);
-    m->flags   = flags;
+    m->flags   = own ? (MCOVERED | MCREATE) : flags;
     struct PgrpMount *cov = NULL;
     if (starts_union) {
         cov          = e_cov;
@@ -1418,7 +1433,9 @@ int unmount(struct Territory *territory, struct Spoor *mountpoint) {
     spin_lock(&territory->ns_lock);
     struct PgrpMhead *h = mhead_of(territory, mountpoint);
     struct PgrpMount *m = h ? h->first : NULL;
-    while (m && (m->flags & MCOVERED)) m = m->next;   // never unmounted by itself
+    while (m && (m->flags & MCOVERED)) m = m->next;   // never unmounted before the others
+    // Only the point's own entry can stand alone, and then it is what was mounted here.
+    if (!m && h && (h->first->flags & MCREATE)) m = h->first;
     if (m) {
         // Released with spoor_clunk (not spoor_unref) so the Dev's close hook
         // runs if this is the last holder -- the ARCH 9.6.6 lifecycle where the
@@ -1431,12 +1448,13 @@ int unmount(struct Territory *territory, struct Spoor *mountpoint) {
         rc = 0;
         // The covered directory leaves with the last member mounted at the
         // point, so the point is a plain directory again rather than a union of
-        // itself -- and a point left with no member leaves the hash.
+        // itself -- and a point left with no member leaves the hash. The own
+        // entry was itself mounted, so it stays (territory.tla OwnStays).
         struct PgrpMount *cov = NULL;
         bool mounted = false;
         for (struct PgrpMount *o = h->first; o; o = o->next) {
-            if (o->flags & MCOVERED) cov = o;
-            else                     mounted = true;
+            if (o->flags == MCOVERED) cov = o;
+            else                      mounted = true;
         }
         if (cov && !mounted) {
             mount_unlink(territory, cov);

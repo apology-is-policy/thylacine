@@ -16,6 +16,7 @@
 #include <thylacine/territory.h>
 #include <thylacine/vivarium.h>  // VIV_PROT_READ
 #include <thylacine/vma.h>
+#include <thylacine/memaccount.h>
 #include <thylacine/page.h>       // prowl-6: PAGE_SIZE
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>     // V-4c-2b: sched_cpu_ctxt
@@ -32,6 +33,7 @@
 #include "../../arch/arm64/timer.h"
 #include "../../arch/arm64/uaccess.h"
 #include "../../mm/slub.h"     // kfree_large_watch: the snapshot's page is freed
+#include "../../mm/phys.h"
 #include <thylacine/devctl.h>
 
 // =============================================================================
@@ -373,6 +375,19 @@ void test_devctl_read_memory_format(void) {
     TEST_ASSERT(contains(buf, (size_t)got, "reserved:"), "has reserved:");
     TEST_ASSERT(contains(buf, (size_t)got, "pages"),     "uses page units");
     TEST_ASSERT(contains(buf, (size_t)got, "ledger:"),   "has ledger:");
+    struct page *cache = alloc_user_cache_page(account_system_cache());     // so that there is one at least
+    const u32 spare = capacity_pool_spare();
+    got = devctl.read(c, buf, 512, 0);
+    const bool still = spare == capacity_pool_spare();
+    if (cache) free_pages(cache, 0);
+    u64 shown = 0;
+    for (long i = 0; i + 6 < got; i++) {
+        if (buf[i] != 's' || buf[i + 1] != 'p' || buf[i + 2] != 'a' || buf[i + 3] != 'r' || buf[i + 4] != 'e' || buf[i + 5] != ':') continue;
+        for (i += 6; i < got && buf[i] == ' '; i++) {}
+        for (; i < got && buf[i] >= '0' && buf[i] <= '9'; i++) shown = shown * 10u + (u64)(buf[i] - '0');
+        break;
+    }
+    TEST_ASSERT(still && spare > 0u && shown == spare, "spare: is what caches give back");
     TEST_ASSERT(contains(buf, (size_t)got, "unpaired: 0\n"), "no pairing has broken");
     TEST_ASSERT(contains(buf, (size_t)got, "overrefund: 0\n"), "no space count was refunded past zero");
 

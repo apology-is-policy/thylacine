@@ -215,8 +215,8 @@ struct Burrow {
     // against concurrent ref/unref/{acquire,release}_mapping from sibling
     // threads of a multi-threaded Proc. Plain spin_lock (process-context only,
     // never from IRQ -- matches p->as->lock). KP_ZERO at create inits it
-    // unlocked (SPIN_LOCK_INIT == {0}). A leaf lock: burrow_free_internal runs
-    // OUTSIDE it. Lock order (with #844): handle-table lock -> v->lock (a
+    // unlocked (SPIN_LOCK_INIT == {0}). burrow_free_internal runs OUTSIDE it, and
+    // nothing is taken under it but what a wakeup takes (capacity_spare_moved). Lock order (with #844): handle-table lock -> v->lock (a
     // handle_get/dup acquire is under the table lock); never the reverse.
     spin_lock_t    lock;
     int            handle_count;   // open handles to this BURROW (under lock)
@@ -266,9 +266,12 @@ struct Burrow {
     // FILE: its file lost a name (burrow_lose_name), so the cache keeps it no longer than it
     // is in use. Written under the cache's lock and this one, read under either; never cleared.
     bool              unnamed;
-    // FILE: an entry of the image cache names this Burrow (image.c, with the entry). Its
-    // handle reference is the cache's, so a free meanwhile is another's drop too many.
+    // FILE: the image cache holds a handle reference, from the entry until an image that has left
+    // it is empty (image.c), so a free meanwhile is another's drop too many.
     bool              cached;
+    // FILE: the pages counted as spare in the pool (capacity_spare_moved): all that are resident,
+    // and the nodes over them, while nobody but the cache holds this Burrow, else none. Under v->lock.
+    u32               spare;
     u64               file_offset;  // FILE: segment base byte offset in the backing file
     // #194 (I-32): bytes in the backing file, sampled ONCE when the Burrow is
     // created (image_lookup_or_create stamps it from the caller's stat; the
@@ -375,7 +378,9 @@ struct Burrow {
     // unreachable by any other path, so the write needs no lock; NULL always
     // otherwise. (Or a cached image whose session nobody else holds, with a handle
     // reference of the stack's own. No second stack takes it: a drop pushes at a
-    // handle count of 1 only, and this reference makes it 2.) This is the teardown twin of #193 (which hoisted the mmap
+    // handle count of 1 only, and this reference makes it 2. Or an image that is
+    // leaving the cache, until it is empty, under the cache's lock: it has the cache's
+    // reference and no mapping, so no drop but the last is to come.) This is the teardown twin of #193 (which hoisted the mmap
     // success-path construction-handle unref outside the lock for the same
     // reason). Freeing inline was the pre-D-3 norm because every detachable
     // Burrow's free was non-sleeping (ANON free_pages); D-3 put a 9P-backed
@@ -1207,14 +1212,22 @@ u32 burrow_lazy_footprint(struct Burrow *v);
 
 // B-1a' audit F8: the Image cache's reclaim, on a FILE Burrow. The resident
 // count (v->lock; 0 for any other type), and the strip: up to `want` resident
-// pages taken out of the map, lowest slots first, and freed (the nodes they
+// pages taken out of the map, lowest slots first (the nodes they
 // empty too), leaving the Burrow live, cached, and empty once every page has
 // gone -- a later mapper pages it in again. The
 // CALLER guarantees no mapping and no handle but the cache's can reach the map
 // (image.c's {1,0} idleness proof under g_image_lock); FILE pages are never
-// COW-shared, so the free is direct. Returns the pages freed.
+// COW-shared, so they are its to free. They go on `leaving`, strung together by
+// page->next, for the caller to free once it holds no lock that others need: a
+// free wipes them. Returns how many, the nodes among them: `want`, or up to
+// PAGEMAP_MAX_DEPTH more.
 u32 burrow_image_resident_count(struct Burrow *v);
-u32 burrow_image_strip(struct Burrow *v, u32 want);
+u32 burrow_image_strip(struct Burrow *v, u32 want, struct page **leaving);
+#ifdef KERNEL_TESTS
+// The cache lets go of an image that is in use, or just was: none of its pages is spare from here on.
+void burrow_uncached_for_test(struct Burrow *v);
+u32 burrow_image_pages_for_test(struct Burrow *v);      // what is resident, and the nodes over it
+#endif
 
 // #106: burrow_backing_pages — the number of physical pages an EAGER Burrow of
 // `size` bytes actually OCCUPIES, i.e. the buddy's power-of-two rounding rather

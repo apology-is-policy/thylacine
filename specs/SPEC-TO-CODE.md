@@ -429,6 +429,26 @@ and a fresh Territory do not, so the clean counts should stay. *(pending: the wh
 kora since 17:13Z; so far the new cfg fails as claimed and `territory_cov_alias` is clean with its
 202,800 states.)*
 
+**A person's own files in front of the system's (operator votes 2026-12-26 and 2026-12-29,
+SYSTEM-DISK-DESIGN 7.6).** `MountOwn(p, pt)` is `kernel/territory.c::mount` with exactly
+`MREPL|MCREATE` and the point's own directory as the source: the group becomes that directory
+alone, as a member that takes creates. A later `MAFTER` (the system's directory) comes behind
+it. Every other mount of a directory on itself is refused as before (`NoSelfMount`).
+`UnmountOwn` is an unmount once the entry stands alone; while others are mounted beside it an
+unmount takes one of them and the entry stays (`OwnStays`, a property of the step). `unioned`
+says "no", "union" or "own", so `CoveredIsItsPoint` can ask for MCREATE exactly where the entry
+was mounted for it. `OWN_MOUNTS` is FALSE in the cfgs of before, whose distinct-state counts
+are therefore the same as they were, which is the check that nothing else moved.
+
+| Config | Flags | Expected | Distinct states |
+|---|---|---|---|
+| `territory_own.cfg` | `OWN_MOUNTS`, `Procs = {p1}` | clean | 691,536 |
+| `territory_own_fork.cfg` | `OWN_MOUNTS`, `Spoors = {s1}` | clean | 154,296 |
+| `territory_buggy_own_lost.cfg` | `BUGGY_OWN_LOST` | `OwnStays` violated | (fast) |
+| `territory_buggy_own_adds.cfg` | `BUGGY_OWN_ADDS` | `CoveredIsItsPoint` violated | (fast) |
+| `territory_buggy_own_plain.cfg` | `BUGGY_OWN_PLAIN` | `CoveredIsItsPoint` violated | (fast) |
+| `territory_buggy_own_file.cfg` | `BUGGY_OWN_FILE` | `NoCoveredFile` violated | (fast) |
+
 Impl mapping: `EmountOK` -> `sys_mount_for_proc`'s check (`source_dir !=
 point_dir || (!point_dir && !(flags & MREPL))`, `-T_E_NOTDIR`, the lookup's
 reference released); `CovGuard` -> `starts_union`'s QTDIR conjunct in
@@ -1430,14 +1450,19 @@ load-bearing invariant is I-9's deferred poll-wake (`cons_poll.tla`), not I-20.
 
 ## pressure.tla -- who is told that a level of memory pressure has changed (2026-12-25)
 
-Status: **written beside the mechanism (SHARED-MEMORY-ACCOUNTING 18), not run yet.** One limit with its three levels, one
-or two who charge, refund and are refused, a poller, another program that only asks, and the teller.
+Status: **written beside the mechanism (SHARED-MEMORY-ACCOUNTING 18) and run whole, last on 2026-12-28.** One limit with its
+three levels, one or two who charge, refund and are refused, a poller, another program that only asks, and the teller. The pool
+has a second count, of what caches give back.
 
 | Spec | Code |
 |---|---|
 | `Move` / `Look` / `Cross` / `Done` | `charge` or `account_refund`: the count, `pressure_rose` or `pressure_fell`, `pressure_cross`, `pressure_deliver` |
-| `Take` / `Judge` / `Fall` | `pressure_judge` under the tree lock, for an account (`judge`) and for the pool (`judge_pool`) |
+| `Take` / `Judge` / `Fall` | `pressure_judge` under the tree lock, for an account (`judge`) and for the pool (`capacity_judge`) |
 | `Again` | the end of `pressure_judge`: `pressure_moved` with the count read once more |
+| `Lessen` / `Both` / `JudgeLess` / `Reread` | the second count's load: `pool_taken`, `capacity_spare_moved`, `pressure_counted` (which reads it before the first count too; the model has the weaker form) |
+| `Late` | no code: the wrong order of `BUGGY_READS_FIRST`, the other count read before the own one is moved |
+| `Shift` | `capacity_spare_moved` (`spare_settle_locked` in `kernel/burrow.c`): an image's first user, or its last |
+| `Cache` / `Cached` | `alloc_user_cache_page`, and `free_pages` of a `PG_SPARE` page: the second count first, then the charge |
 | `Refuse` / `Refused` | `refused` in `kernel/account.c`: the count, then `pressure_tell`; `Done` is the `pressure_deliver` after it |
 | `Drop` / `Decide` | the end of `look`, `account_tree_unlock` and its `pressure_deliver`; then `account_poll`'s answer, with `poll_waiter_due` as `timed` |
 | `Register` | `pressure_watch`, before `look` in `account_poll` |
@@ -1456,6 +1481,10 @@ or two who charge, refund and are refused, a poller, another program that only a
 | `pressure_blind_clear_buggy.cfg` | `NothingMissed` | violation | -- |
 | `pressure_tells_first_buggy.cfg` | `NothingMissed` | violation | -- |
 | `pressure_no_due_buggy.cfg` | `NothingMissed` | violation | -- |
+| `pressure_spare.cfg` | `TypeOk`, `NothingMissed`, `Rested` | clean | 13487500 |
+| `pressure_spare_quiet_buggy.cfg` | `NothingMissed` | violation | -- |
+| `pressure_reads_first_buggy.cfg` | `NothingMissed` | violation | -- |
+| `pressure_quiet_last_buggy.cfg` | `NothingMissed` | violation | -- |
 
 `specs/check-pressure.sh` checks every verdict.
 

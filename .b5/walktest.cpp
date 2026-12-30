@@ -16,14 +16,17 @@
 //   worker=ADDRESS  the network's process says that a service worker sends the page there      workers=  whether one runs in a local page's process
 //   writes=BYTES the network's process writes no file longer than that from now on; without a number as long as it likes
 //   runs         whether a service worker runs in the page's process
+//   slow-start=MS  the network's next processes begin that long after somebody has asked for them; without a number at once
 //   threads      mark the network process thread count, then check its growth on the next call
 // With ! behind it (open!=ADDRESS) the next step does not wait until the page is at rest: loaded, and its title does not end with "...".
+// A step that is a script lasts until the page's process has gone on from it: on the way it may wait for another process, and its title is told later.
 // One line per step: "WALK number: title | address | place, - without one | which item of how many"; what happened meanwhile stands behind it, and
 // what other titles there were. A browser that holds much more than it did before the step says so.
 #include "config.h"
 
 #include "APINavigation.h"
 #include "APIPageConfiguration.h"
+#include "AuxiliaryProcessMessages.h"
 #include "EngineProgram.h"
 #include "FrameInfoData.h"
 #include "FrameTreeNodeData.h"
@@ -62,6 +65,7 @@
 #include <malloc.h>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <sys/resource.h>
 #include <vector>
 #include <wtf/FileSystem.h>
@@ -78,6 +82,8 @@ namespace {
 
 constexpr auto isRest = 700_ms, mostForAStep = 15_s;
 constexpr long mostWeight = 160;
+// The launcher hands the network's process the words of its browser that begin like curl's.
+constexpr const char* slowStart = "WEBKIT_CURL_SLOW_START";
 
 struct Walk {
     std::vector<std::string> steps;
@@ -102,6 +108,7 @@ struct Walk {
     std::vector<std::string> said;
     std::string last;
     WTF::MonotonicTime began, changed;
+    bool awaitsProcess { false };
     long weight { 0 };
     std::optional<WTF::MonotonicTime> heavySince;
 };
@@ -228,10 +235,12 @@ void wait()
     }
     auto& state = page().pageLoadState();
     bool goesOn = state.isLoading() || text(state.title()).ends_with("...");
-    if ((goesOn || now - walk.changed < isRest) && now - walk.began < mostForAStep) {
+    if ((goesOn || walk.awaitsProcess || now - walk.changed < isRest) && now - walk.began < mostForAStep) {
         RunLoop::mainSingleton().dispatchAfter(50_ms, [] { wait(); });
         return;
     }
+    if (std::exchange(walk.awaitsProcess, false))
+        happened("its process does not answer");
     if (std::exchange(walk.asksMarked, false))
         happened(walk.marked == page().legacyMainFrameProcess().coreProcessIdentifier() ? "the process of before" : "another process");
     if (std::exchange(walk.asksHosts, false)) {
@@ -295,6 +304,7 @@ void takeStep()
     walk.began = WTF::MonotonicTime::now();
     walk.weight = weight();
     walk.heavySince = { };
+    walk.awaitsProcess = false;
 
     if (word == "open")
         open(what);
@@ -331,9 +341,20 @@ void takeStep()
         });
         return;
     } else if (word == "js") {
-        WKPageEvaluateJavaScriptInMainFrame(walk.page, adoptWK(WKStringCreateWithUTF8CString(what.c_str())).get(), nullptr, [](WKTypeRef, WKErrorRef error, void*) {
+        walk.awaitsProcess = waits;
+        WKPageEvaluateJavaScriptInMainFrame(walk.page, adoptWK(WKStringCreateWithUTF8CString(what.c_str())).get(), reinterpret_cast<void*>(walk.next), [](WKTypeRef, WKErrorRef error, void* context) {
             if (error)
                 happened("the script threw");
+            auto step = reinterpret_cast<size_t>(context);
+            if (step != walk.next || !walk.awaitsProcess)
+                return;
+            // What the script has set is told in a turn of its own. This one comes behind it, or at once when the process has ended.
+            page().legacyMainFrameProcess().sendWithAsyncReply(Messages::AuxiliaryProcess::MainThreadPing(), [step] {
+                if (step != walk.next)
+                    return;
+                walk.awaitsProcess = false;
+                walk.changed = WTF::MonotonicTime::now();
+            });
         });
     } else if (word == "choose")
         walk.chosen = what;
@@ -341,6 +362,8 @@ void takeStep()
         checkNetworkThreads();
     else if (word == "writes")
         limitNetworkWrites(what);
+    else if (word == "slow-start")
+        what.empty() ? unsetenv(slowStart) : setenv(slowStart, what.c_str(), 1);
     else if (word == "runs")
         happened(page().legacyMainFrameProcess().isRunningServiceWorkers() ? "runs a worker" : "runs no worker");
     else if (word == "hosts")
@@ -439,8 +462,14 @@ int main(int argc, char** argv)
 {
     if (!strcmp(argv[0], "WebKitWebProcess"))
         return WebKit::WebProcessMain(argc, argv);
-    if (!strcmp(argv[0], "WebKitNetworkProcess"))
+    if (!strcmp(argv[0], "WebKitNetworkProcess")) {
+        auto slow = std::string(slowStart) + '=';
+        for (int i = 1; i < argc; ++i) {
+            if (std::string_view(argv[i]).starts_with(slow))
+                WTF::sleep(Seconds::fromMilliseconds(atoi(argv[i] + slow.size())));
+        }
         return WebKit::NetworkProcessMain(argc, argv);
+    }
 
     setvbuf(stdout, nullptr, _IOLBF, 0);
     // For the step `writes`: the processes that are started from here have it from here.

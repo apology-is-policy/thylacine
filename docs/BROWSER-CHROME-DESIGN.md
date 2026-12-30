@@ -20,8 +20,11 @@ Exit of B-6: a page over TLS from the network in a tile; the page's process prov
 | Process | Born with | Can name | Holds |
 |---|---|---|---|
 | **browser** (`boosty`, one) | the user's namespace | as any program of the user | the tile, the profile's lock, the only copy of what a page may keep |
-| **network** (one) | **no root**, and four or five open directories | `/net`, `/etc/ssl/certs`, its own `/tmp`, the user's `lib/webkit` | cookies, https promises, cache, databases |
-| **page** (one a tab; a new one when the tab goes to another site: WebKit's own rule, on by default) | **no root**, and one open directory: the fonts | the fonts | `CAP_JIT` if it was granted; channels to the two others |
+| **network** (one) | **no root**, `CAP_CSPRNG_READ` and four or five open directories | `/net`, `/etc/ssl/certs`, its own `/tmp`, the user's `lib/webkit` | cookies, https promises, cache, databases |
+| **page** (one a tab; a new one when the tab goes to another site: WebKit's own rule, on by default) | **no root**, `CAP_CSPRNG_READ` and the open fonts directory | the fonts | `CAP_JIT` if it was granted; channels to the two others |
+
+The browser passes just one capability to both children at birth. The kernel intersects the spawn mask with the browser's own capabilities.
+Login gives `CAP_CSPRNG_READ` to the user's shell. The page's process may take a separate JIT grant later (section 3).
 
 Both are born without a root and keep the six refusals of such a birth for good (BROWSER-IPC-DESIGN 10.2): no child process, no code from a file, no
 system console, no file-server session, no terminal, and an end with the browser. The network's process makes itself a root (`ProcessStart.h`): an empty
@@ -63,7 +66,7 @@ longer look up, it is given or asks the kernel for by a call:
 | the time zone, when `TZ` is not set | the browser's, as `TZ` |
 | the number of processors (`/ctl/sched`) | a word, `WTF_numberOfProcessorCores` |
 | the machine's memory (`/ctl/memory`) | nothing: the engine then counts with 512 MB, which is the page's allowance (section 4) |
-| random numbers | `getentropy` |
+| random numbers | `CAP_CSPRNG_READ` allows `SYS_GETRANDOM` in both children. JavaScriptCore uses `getentropy` when creating its VM and OpenSSL seeds through `getrandom` in the network process. |
 
 ### 2.2 `file:` pages
 
@@ -266,7 +269,7 @@ local file that the engine cannot show must not become a download (the browser c
 
 ## 3. The JIT for a page that can name nothing
 
-`CAP_JIT` is stripped at every fork (I-2, I-42), so the browser cannot hand it down. Today the page's process asks corvus itself, over `/srv/corvus`.
+`CAP_JIT` is stripped at every fork (I-2, I-42), so the browser cannot hand it down. Before B-6 the page's process asked corvus itself over `/srv/corvus`.
 
 **The browser asks for it, and corvus grants it to the page's process by name** (operator vote 238). The browser says to corvus: "the
 clearance `jit` for my child N". corvus knows the browser by its connection, asks the kernel whether N is that very process's living

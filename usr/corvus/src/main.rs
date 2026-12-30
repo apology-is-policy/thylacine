@@ -123,6 +123,7 @@ use libthyla_rs::{
     T_WALK_OPEN_FROM_ROOT,
 };
 use libthyla_rs::notes::Notes;
+use libthyla_rs::utf8;
 use libthyla_rs::poll::AsFd;
 use libthyla_rs::time::monotonic_ns;
 
@@ -3983,10 +3984,9 @@ unsafe fn console_read_key(fd: &mut EpisodeIo, timeout_ms: u64) -> KeyRead {
             }
             0x0d | 0x0a => return KeyRead::Key(key),
             0x7f | 0x08 => {
-                if let Some(last) = key.len().checked_sub(1) {
-                    key[last] = 0;
-                    key.truncate(last);
-                }
+                let left = key.len() - utf8::last_letter(&key);
+                wipe(&mut key[left..]);
+                key.truncate(left);
             }
             0x15 => {
                 wipe(&mut key);
@@ -4000,7 +4000,7 @@ unsafe fn console_read_key(fd: &mut EpisodeIo, timeout_ms: u64) -> KeyRead {
                 key.push(c);
             }
         }
-        if !fd.mask(key.len()) { wipe(&mut key); return KeyRead::Error; }
+        if !fd.mask(utf8::letters(&key)) { wipe(&mut key); return KeyRead::Error; }
     }
 }
 

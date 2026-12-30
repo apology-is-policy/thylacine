@@ -575,6 +575,16 @@ pub extern "C" fn rs_main() -> i64 {
     if mn == 0 || &mbuf[..9] != b"MemTotal:" {
         fail("meminfo shape");
     }
+    let kb = |key: &[u8]| {
+        let at = mbuf[..mn].windows(key.len()).position(|w| w == key)? + key.len();
+        let digits = mbuf[at..mn].iter().skip_while(|c| **c == b' ').take_while(|c| c.is_ascii_digit());
+        digits.fold(None, |v: Option<u64>, c| Some(v.unwrap_or(0) * 10 + (c - b'0') as u64))
+    };
+    // The programs that ran before this one are cached, and the kernel's reserve is free and no program's.
+    match (kb(b"MemFree:"), kb(b"MemAvailable:"), kb(b"Cached:")) {
+        (Some(free), Some(room), Some(cached)) if 0 < cached && cached <= room && room < free + cached => {}
+        _ => fail("meminfo: what a program may still have"),
+    }
     let mut ubuf = [0u8; 64];
     let un = match read_all(b"/dio/proc/uptime", &mut ubuf) {
         Some(n) => n,

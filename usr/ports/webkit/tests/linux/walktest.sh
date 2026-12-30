@@ -31,7 +31,7 @@ run() {
     local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
     cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
     # Their server gives a page once.
-    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores | reopens-cache) kinds="kept stored";; fills-frame | remembers | counted-local | stores-vary | clears-together | saves-before-leaving | fills-disk-index | repairs-cache | repairs-header | reads-during-save | saves-inline | reads-beside | reads-beside-frames | reads-after-crash | clears-in-turn | clears-removed | saves-varying | keeps-damaged | counts-failed | breaks-off | keeps-list | forgets-removed | measures-beside | clears-while-reading | fails-write | forgets-body | answers-while-busy) kinds=stored;; saves-together | many-caches | saves-forty | reuses-cache-name | deletes-while-opening) kinds="kept stored";; idle-shared | leaves-shared | restarts-shared | idle-install) kinds=fresh;; esac
+    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores | reopens-cache) kinds="kept stored";; fills-frame | remembers | counted-local | stores-vary | clears-together | saves-before-leaving | fills-disk-index | repairs-cache | repairs-header | reads-during-save | saves-inline | reads-beside | reads-beside-frames | reads-after-crash | clears-in-turn | clears-removed | saves-varying | keeps-damaged | counts-failed | breaks-off | keeps-list | forgets-removed | begins-late | measures-beside | clears-while-reading | fails-write | forgets-body | answers-while-busy) kinds=stored;; saves-together | many-caches | saves-forty | reuses-cache-name | deletes-while-opening) kinds="kept stored";; idle-shared | leaves-shared | restarts-shared | idle-install) kinds=fresh;; esac
     for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
 }
 # First start in this walk's new home, which keeps one body. Then the body gets shorter (repairs-cache), its record goes (forgets-body), or the list of the caches loses
@@ -983,7 +983,8 @@ js=document.title='...'; (async () => { if(await (await fetch('/wait-signal?fram
 window=0 => ~forty ready \| web/w\.html \| - \| 1/1$said
 js=document.title='...'; finished.then(value=>{document.title=value;}) => forty read | web/w.html | - | 1/1
 STEPS
-# The same for the first save after a new start of the network's process: it has all that this origin keeps measured, for each of the forty frames.
+# The same for the first save after a new start of the network's process: it has all that this origin keeps measured, for each of the forty frames. The other website asks
+# when the first of these scans is over: each save looks for its entry on the disk before it asks for a scan, and thirty-nine of them wait behind the first one with that.
 run measures-beside <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
 js=document.title='...'; let ready=0, opened=0, begun=0, over=0, end; window.finished=new Promise(done=>{ end=done; }); onmessage=e=>{ if(e.data==='ready') { if(++ready===40) document.title='forty ready'; } else if(e.data==='opened') { if(++opened===40) document.title='forty opened'; } else if(e.data==='begun') { if(++begun===40) fetch('/signal?measures'); } else if(e.data!=='read') { document.title=e.data; end(e.data); } else if(++over===40) end('forty saved'); }; for(let i=0;i<40;++i) { const f=document.createElement('iframe'); f.src='http://f'+i+'.localhost:$port/reader.html'; document.body.append(f); } => forty ready | web/w.html | - | 1/1
@@ -995,7 +996,7 @@ window=0 => ~forty ready \| web/w\.html \| - \| 1/1$said
 js=document.title='...'; for(const f of document.querySelectorAll('iframe')) f.contentWindow.postMessage('open','*') => ~forty opened \| web/w\.html \| - \| 1/1$said
 js!=for(const f of document.querySelectorAll('iframe')) f.contentWindow.postMessage('measure','*') => wait
 window!=1 => wait
-js=document.title='...'; (async () => { if(await (await fetch('/wait-signal?measures')).text()!=='heard') throw Error(); await new Promise(done=>setTimeout(done,300)); const start=performance.now(), value=await (await neighbor.match('/part')).text(); document.title=value+(performance.now()-start<2000?' in time':' late'); })().catch(e=>{document.title=e.name;}) => ~neighbor in time \| $o/v\.html \| - \| 1/1$said
+js=document.title='...'; (async () => { if(await (await fetch('/wait-signal?measures')).text()!=='heard') throw Error(); await new Promise(done=>setTimeout(done,1300)); const start=performance.now(), value=await (await neighbor.match('/part')).text(); document.title=value+(performance.now()-start<2000?' in time':' late'); })().catch(e=>{document.title=e.name;}) => ~neighbor in time \| $o/v\.html \| - \| 1/1$said
 window=0 => ~forty opened \| web/w\.html \| - \| 1/1$said
 js=document.title='...'; finished.then(value=>{document.title=value;}) => forty saved | web/w.html | - | 1/1
 STEPS
@@ -1053,12 +1054,12 @@ js!=fetch('/signal?busy').then(()=>{ const end=performance.now()+7000; while(per
 window!=1 => wait
 js=document.title='...'; (async () => { if(await (await fetch('/wait-signal?busy')).text()!=='heard') throw Error(); await new Promise(done=>setTimeout(done,500)); const start=performance.now(), value=await (await fetch('/cached')).text(); document.title=value+(performance.now()-start<2000?' in time':' late'); })().catch(e=>{document.title=e.name;}) => ~cached in time \| web/v\.html \| - \| 1/1$said
 STEPS
-# The readers on either side of the save each get one complete response.
+# The readers on either side of the save each get one complete response, twelve times over: who writes into a file that is being read has to meet its reader.
 run reads-during-save <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
 threads => w - - | web/w.html | - | 1/1 (network threads marked)
-js=document.title='...'; (async () => { const c=await caches.open('versions'), old='a'.repeat(3*1024*1024), next='b'.repeat(8192), read=async () => (await c.match('/version')).text(), readers=() => Array.from({length:6},read); await c.put('/version',new Response(old)); const early=readers(), save=c.put('/version',new Response(next)), late=readers(); const [values]=await Promise.all([Promise.all([...early,...late]),save]); if (!values.every(x=>x===old || x===next) || await read()!==next) throw Error(); document.title=values.length+' complete, '+(values.includes(old) ? 'old seen' : 'none old')+', new saved'; })().catch(e=>{document.title=e.name;}) => 12 complete, old seen, new saved | web/w.html | - | 1/1
-threads => 12 complete, old seen, new saved | web/w.html | - | 1/1 (network threads bounded)
+js=document.title='...'; (async () => { const c=await caches.open('versions'), old='a'.repeat(3*1024*1024), next='b'.repeat(8192), read=async () => (await c.match('/version')).text(), readers=() => Array.from({length:6},read); let whole=0, seen=0; for (let round=0;round<12;++round) { await c.put('/version',new Response(old)); const early=readers(), save=c.put('/version',new Response(next)), late=readers(); const [values]=await Promise.all([Promise.all([...early,...late]),save]); if (!values.every(x=>x===old || x===next) || await read()!==next) throw Error(); whole+=values.length; seen+=values.includes(old); } document.title=whole+' complete, '+(seen ? 'old seen' : 'none old')+', new saved'; })().catch(e=>{document.title=e.name;}) => 144 complete, old seen, new saved | web/w.html | - | 1/1
+threads => 144 complete, old seen, new saved | web/w.html | - | 1/1 (network threads bounded)
 STEPS
 run saves-inline <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
@@ -1118,6 +1119,14 @@ open=$web/w.html => w - - | web/w.html | - | 1/1
 js=document.title='...'; (async () => { const save=async (name,x)=>{ const c=await caches.open(name); await c.put('/body',new Response(x.repeat(100000))); return c; }; await save('kept','K'); window.held=await save('held','H'); if(!await caches.delete('held')) throw Error(); document.title='holds '+(await (await held.match('/body')).text())[0]; })().catch(e=>{document.title=e.name;}) => holds H | web/w.html | - | 1/1
 network => holds H | web/w.html | - | 1/1
 js=document.title='...'; (async () => { await (await caches.open('next')).put('/body',new Response('N'.repeat(100000))); const read=async name=>(await (await (await caches.open(name)).match('/body')).text())[0]; document.title=(await caches.keys()).join(' ')+', '+await read('kept')+await read('next'); })().catch(e=>{document.title=e.name;}) => kept next, KN | web/w.html | - | 1/1
+STEPS
+# The network's next process begins two and a half seconds late. The page waits for it in the middle of its script, and goes on then.
+run begins-late <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; (async () => { await (await caches.open('kept')).put('/word',new Response('found again')); document.title='saved'; })().catch(e=>{document.title=e.name;}) => saved | web/w.html | - | 1/1
+slow-start=2500 => saved | web/w.html | - | 1/1
+network => saved | web/w.html | - | 1/1
+js=document.title='...'; (async () => { document.title=await (await (await caches.open('kept')).match('/word')).text(); })().catch(e=>{document.title=e.name;}) => found again | web/w.html | - | 1/1
 STEPS
 # The only name goes while the page holds its cache, and then the site's storage is cleared: the cache and its files go with it.
 run clears-removed <<STEPS

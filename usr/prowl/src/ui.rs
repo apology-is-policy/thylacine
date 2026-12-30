@@ -262,16 +262,16 @@ fn render_meter(buf: &mut Buffer, area: Rect, y: u16, app: &App) {
     buf.set_str(x, y, &trailing, normal());
 }
 
-/// `MEM [████░░░░] 1234/458752 pg  free 490112` -- the user-pool meter (prowl-6):
-/// fill = charged over pool from /ctl/memory, the figures in pages, the physical
-/// free count beside them (the pool is a bound, not a free list). All zero when
-/// the read was empty.
+/// `MEM [████░░░░] 1234/458752 pg  cache 21760  free 490112` -- the user-pool meter
+/// (prowl-6): fill = what is taken of the pool, from /ctl/memory, the figures in
+/// pages, beside them what caches would give back and the physical free count (the
+/// pool is a bound, not a free list). All zero when the read was empty.
 fn render_membar(buf: &mut Buffer, area: Rect, y: u16, app: &App) {
-    let (charged, pool, free) = match &app.mem {
-        Some(m) => (m.charged, m.pool, m.free),
-        None => (0, 0, 0),
+    let (taken, pool, spare, free) = match &app.mem {
+        Some(m) => (m.charged.saturating_sub(m.spare), m.pool, m.spare, m.free),
+        None => (0, 0, 0, 0),
     };
-    let trailing = format!(" {}/{} pg  free {}", charged, pool, free);
+    let trailing = format!(" {}/{} pg  cache {}  free {}", taken, pool, spare, free);
     let trailing_w = trailing.chars().count() as u16;
 
     let x0 = buf.set_str(area.x, y, "MEM ", dim());
@@ -282,7 +282,7 @@ fn render_membar(buf: &mut Buffer, area: Rect, y: u16, app: &App) {
     let filled = if bar_w == 0 || pool == 0 {
         0
     } else {
-        (charged.saturating_mul(bar_w as u64) / pool).min(bar_w as u64) as u16
+        (taken.saturating_mul(bar_w as u64) / pool).min(bar_w as u64) as u16
     };
     for i in 0..bar_w {
         let (ch, st) = if i < filled {

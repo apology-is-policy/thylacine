@@ -59,6 +59,8 @@ onfetch = event => { if (new URL(event.request.url).pathname === '/which-update'
 onmessage = event => event.waitUntil((async () => {
     await fetch('/start-update' + location.search);
     const r = await registration.update();
+    // The answer and the new worker's state come to this one by two ways.
+    for (let i = 0; i < 100 && !r.installing; ++i) await new Promise(done => setTimeout(done, 20));
     event.source.postMessage(r.installing ? 'updating' : 'unchanged');
 })());"""
         elif path == '/start-worker.js':

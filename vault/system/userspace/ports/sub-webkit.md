@@ -147,7 +147,9 @@ series; `tools/forage.sh webkit` gathers the source and the ICU tarball, and
   role in `argv[0]`: `WebKitWebProcess` or `WebKitNetworkProcess`.
 - Only the page's process holds `CAP_JIT`. The browser has corvus make it out to that child by name
   (`thyla_capjit_for_child`, corvus verb 22), and the child takes it (`thyla_capjit_take`) before `InitializeWebKit2`.
-- Both children are born with no root, no capability and an empty environment. What they find is said in `ProcessStart.h` and
+- Both children start with no root, an empty environment and one capability, `CAP_CSPRNG_READ`.
+  The kernel intersects the mask passed to `posix_spawnattr_setcaps_np` with the browser's own capabilities.
+  What they find is said in `ProcessStart.h` and
   nowhere else: the channel as descriptor 3, and words behind the arguments. A page's process has the pipe with the browser's word
   on compiling as 4 and the fonts' directory as 5. The network's has five directories, of which it makes its root: an empty tree as 4,
   `/net` as 5, the certificates as 6, one for temporary files as 7, and the stores as 8, which is absent when the browser keeps nothing.
@@ -637,7 +639,8 @@ under `thylacine/`.
 - *The page's process* is `WebProcessMainThylacine`. It takes its words, waits five seconds at most for the browser's word on compiling, takes
   `CAP_JIT` or switches the compilers off, then starts Skia and the engine. The browser asks corvus on the work queue
   "WebKit: clearances" (`sayWhetherToCompile`), over a connection for that one question, because the window must not wait for corvus.
-  Random numbers come from `getentropy` (`RandomDevice`).
+- *Random numbers.* JavaScriptCore calls `getentropy` through `RandomDevice` when creating its VM. A refusal still ends the process.
+  OpenSSL seeds through `getrandom` in the network process. Both paths use `SYS_GETRANDOM`, which requires `CAP_CSPRNG_READ` even before the child has a root.
 - *Its fonts.* `WebProcessPool::platformInitializeWebProcess` sends the text of the files that the browser's fontconfig reads, the outermost first;
   `loadFonts` gives them to fontconfig from memory, takes the directory of descriptor 5 as its root (`SYS_CHROOT`, which leaves every refusal
   of a birth without a root in place) and adds what is in there name by name: fontconfig shortens `/` to an empty name, so a root cannot be a
