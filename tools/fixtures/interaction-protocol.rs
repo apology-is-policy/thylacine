@@ -117,6 +117,7 @@ mod application_protocol_tests {
                 Budget {
                     limits: ImageLimits { new: 64, kept: 64 },
                     others_reserved: 0,
+                    finished_bytes: 0,
                     residual_bytes: 512,
                     completion_slots: 2,
                 },

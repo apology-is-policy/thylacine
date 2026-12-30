@@ -65,6 +65,8 @@ const ACTIVE_CONNECTIONS: usize = if cfg!(feature="interaction-qualification") {
 /// The compositor divides its image residual by this count. Promotion must
 /// succeed before a media request can allocate its first accumulator.
 pub const MAX_CONNS: usize = 2;
+/// How often the owner asks whether a peer that hung up is still alive, while its image waits.
+const HUNG_LOOK_NS: u64 = 100_000_000;
 const P9_VERSION: &[u8] = b"9P2000.L";
 /// STATX_SIZE -- ninep exports MODE/NLINK/UID/GID but not SIZE.
 const P9_GETATTR_SIZE: u64 = 0x200;
@@ -178,8 +180,11 @@ struct Conn {
     charged: bool,
     file: File,
     ready: i16,
-    /// The mailbox's `turn` that the last request was judged by.
-    judged: u64,
+    /// What the last request was judged by: the mailbox's `turn`, and what the other
+    /// connections had reserved.
+    judged: (u64, usize),
+    /// The peer hung up while its first request waits.
+    hung: bool,
     stream: Stream,
     protocol: Protocol,
 }
@@ -191,19 +196,27 @@ impl Conn {
         Ok(Self {
             id, peer, charged: false, file,
             ready: 0,
-            judged: 0,
+            judged: (0, 0),
+            hung: false,
             stream: Stream::new(),
             protocol,
         })
     }
-    /// `turn`: the mailbox's now.
-    fn runnable(&self, turn: u64) -> bool {
+    /// `turn`: the mailbox's now. `others`: what the other connections have reserved.
+    fn runnable(&self, turn: u64, others: usize) -> bool {
         if self.stream.waits() {
-            return self.judged != turn;
+            return self.judged.0 != turn || others < self.judged.1;
         }
         self.stream.runnable() || self.protocol.pending.is_some_and(|p|
             self.stream.resume_available(p.ticket) && self.protocol.application.as_ref()
                 .is_some_and(|a| a.answer_status(p.fid) != Err(Failure::Busy)))
+    }
+    /// Poll would say of it for good that the peer hung up.
+    fn unpolled(&self) -> bool {
+        self.hung && self.stream.waits()
+    }
+    fn peer_lives(&self) -> bool {
+        sample_peer(self.file.as_raw_fd() as i64, self.peer.connection) == Some(self.peer)
     }
     fn events(&self) -> i16 {
         // Nothing is read behind a frame that waits, and what came would wake the poll for good.
@@ -254,7 +267,7 @@ impl Conn {
 struct Reply<'a> {
     id: Connection,
     charged: &'a mut bool,
-    judged: &'a mut u64,
+    judged: &'a mut (u64, usize),
     pool: &'a mut Pool,
     fd: i64,
     accepted: Peer,
@@ -287,7 +300,7 @@ impl Handler for Reply<'_> {
             if m.failed {
                 return Err(());
             }
-            *self.judged = m.turn;
+            *self.judged = (m.turn, self.other_accums);
             (
                 m.routes,
                 Budget {
@@ -1010,8 +1023,8 @@ struct Mailbox {
     limits: ImageLimits,
     residual: u64,
     completed: [Option<PaneCompletedImage>; MAX_CONNS],
-    /// Moves with everything an image that waits for its turn is judged by: the finished
-    /// ones, the limits and the routes. Whoever moves it wakes the owner.
+    /// Moves with what this mailbox says of an image that waits: the finished ones, the
+    /// limits and the routes. Whoever moves it wakes the owner.
     turn: u64,
     /// The owner's, for the bar.
     modes: halcyond::controllers::Modes,
@@ -1702,24 +1715,30 @@ fn serve_owner(
             let mut i = conns.len();
             while i > 0 {
                 i -= 1;
-                let c: &Conn = &conns[i];
-                let runnable = c.runnable(turn);
-                if c.ready == 0 && !runnable {
-                    continue;
-                }
-                // Nobody will name the image whose peer hung up while it waited, and the
-                // hang-up would wake the poll until its turn came.
-                let left = c.stream.waits() && !runnable;
                 let others = conns
                     .iter()
                     .enumerate()
                     .filter(|(j, _)| *j != i)
                     .map(|(_, c)| c.protocol.reserved())
                     .sum::<usize>();
+                let c = &mut conns[i];
+                let runnable = c.runnable(turn, others);
+                if c.ready == 0 && !runnable && !c.unpolled() {
+                    continue;
+                }
+                let bad = c.ready & T_POLLNVAL != 0;
+                // It was asked for nothing, so it says that the peer hung up. What a living
+                // one sent runs all the same, when its turn comes.
+                let left = c.stream.waits() && !runnable;
+                if left && !bad && c.peer_lives() {
+                    c.hung = true;
+                    c.ready = 0;
+                    continue;
+                }
                 // A peer that hung up is still served to its end (servicewire) while it
                 // lives: each request asks again who the peer is, and a dead one's requests
                 // go with the connection. Only a bad handle goes at once.
-                let close = conns[i].ready & T_POLLNVAL != 0
+                let close = bad
                     || left
                     || !conns[i].service(
                         &mut completed,
@@ -1796,7 +1815,7 @@ fn serve_owner(
         };
         let base = n;
         if !stopping {
-            for c in &conns {
+            for c in conns.iter().filter(|c| !c.unpolled()) {
                 poll[n] = TPollFd {
                     fd: c.file.as_raw_fd(),
                     events: c.events(),
@@ -1809,14 +1828,18 @@ fn serve_owner(
             || remains.as_ref().is_some_and(|r| r.runnable())
             || (!stopping && {
                 let turn = shared.mail.lock().turn;
-                conns.iter().any(|c| c.runnable(turn))
+                let all = conns.iter().map(|c| c.protocol.reserved()).sum::<usize>();
+                conns.iter().any(|c| c.runnable(turn, all - c.protocol.reserved()))
             })
         {
             0
         } else {
-            let deadline = [pool.deadline(), seat.as_ref().and_then(|s| s.deadline()), relink.deadline()]
+            let now = libthyla_rs::time::monotonic_ns();
+            // A process closes its files before it counts as dead, and nothing tells of the rest.
+            let hung = conns.iter().any(Conn::unpolled).then(|| now + HUNG_LOOK_NS);
+            let deadline = [pool.deadline(), seat.as_ref().and_then(|s| s.deadline()), relink.deadline(), hung]
                 .into_iter().flatten().min();
-            halcyond::servicepool::poll_timeout(libthyla_rs::time::monotonic_ns(), deadline)
+            halcyond::servicepool::poll_timeout(now, deadline)
         };
         let polled = unsafe { libthyla_rs::t_poll(poll.as_mut_ptr(), n, timeout) };
         // Test builds: why this thread woke (HALCYON-INTERACTION 12's idle wakeups).
@@ -1847,8 +1870,8 @@ fn serve_owner(
             }
         }
         if !stopping {
-            for (i, c) in conns.iter_mut().enumerate() {
-                c.ready |= poll[base + i].revents;
+            for (c, p) in conns.iter_mut().filter(|c| !c.unpolled()).zip(&poll[base..n]) {
+                c.ready |= p.revents;
             }
         }
         if listener_index.is_some_and(|i| poll[i].revents & T_POLLIN != 0) {

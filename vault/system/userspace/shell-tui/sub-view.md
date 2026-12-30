@@ -30,7 +30,7 @@ hazards: []
 abis: []
 design: ["docs/HALCYON.md", "docs/LANTERN-DESIGN.md section 14", "docs/BROWSER-IPC-DESIGN.md section 10"]
 created: 2026-09-09
-updated: 2026-12-22
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -221,8 +221,10 @@ each bound allows, the narrowest winning, then `h' = w'h/w`, then both clamped
 so `w'h' <= limit`, never 0, never above the source -- and each new pixel is the AREA AVERAGE of the source pixels its span
 covers, colour weighted by alpha (straight alpha: a transparent pixel lends no
 colour), rounded to nearest. A read that fails or does not parse holds the
-raster to the side bound alone and lets the server judge its size; a limit that falls between the
-read and the upload is refused as before. The fit's peak is the source raster
+raster to the side bound alone and lets the server judge its size. When the channel refuses the
+upload, the limit is read again: if the raster is over it now (a tile opened meanwhile, and the
+upload can have waited for just that, S29-809), it is reduced once more and sent again over a new
+handle, each round smaller than the one before; any other refusal stands. The fit's peak is the source raster
 beside the reduced one (4 B/px each: at most 12 MiB + 4 MiB at the 3 Mpx budget
 and the 1 Mpx ceiling), below the decode's own peak, because the compressed
 input and the decoder's buffers are already freed.

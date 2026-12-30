@@ -36,7 +36,8 @@ pub enum Dispatch {
     Park(u64),
     Cancel(u64),
     /// Not now: the frame stays first in the input, and nothing is read or run
-    /// before the caller serves this stream again.
+    /// before the caller serves this stream again, a Tflush behind it included. So
+    /// it is for what ends soon by itself.
     Wait,
 }
 

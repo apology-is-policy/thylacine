@@ -218,6 +218,7 @@ pub extern "C" fn rs_main() -> i64 {
         if arg == b"--service" { return service::run(); }
         if arg == b"--service-transport" { return service::transport_child(); }
         if arg == b"--service-media-client" { return service::media_client(); }
+        if arg == b"--service-media-writer" { return service::media_writer(); }
         if let Some(result) = seat_control::run(arg) { return result; }
         if let Some(result) = admission::run(arg) { return result; }
         if let Some(result) = observer::run(arg) {

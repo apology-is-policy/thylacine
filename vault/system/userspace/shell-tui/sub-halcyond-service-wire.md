@@ -52,7 +52,8 @@ overtake that output. Explicit Park accepts one nonzero increasing local ticket
 with no reply bytes. While parked, later requests including Tflush can dispatch.
 Wait says "not now": the frame is not consumed, no reply may stand beside it, and
 nothing is read or run on this stream until its owner serves it again, which runs
-the same frame anew. `waits()` tells the owner so; it knows what the frame waits
+the same frame anew. That holds for a Tflush behind it too, so Wait is for what ends
+soon by itself; what may last is Park's. `waits()` tells the owner so; it knows what the frame waits
 for, and polls the descriptor for nothing meanwhile. Cancel retires the exact ticket and queues the ordinary flush reply. The protocol
 owns pending tags, fids and semantic state; tickets are never raw client tags.
 

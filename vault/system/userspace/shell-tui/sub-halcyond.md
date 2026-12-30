@@ -2246,11 +2246,18 @@ each raster to the tile it came from. `paneplace.rs` (the syscall shell) +
   finished images are in the way. The write then stays unread at the head of its stream
   (`Dispatch::Wait`, [[sub-halcyond-service-wire]]).
   A transfer never waits for another transfer, or two that are half here would wait for
-  good. `Mailbox.turn` moves with whatever that judgement rests on (an image taken or
-  dropped, the limits, the routes), and each of these wakes the owner; a connection that
-  waits is served again when `turn` is another than the one it was judged by
-  (`Conn.judged`, read under the same lock as the rest), and asks its descriptor for
-  nothing before. A peer that hangs up meanwhile loses its connection.
+  good. `Mailbox.turn` moves with what the mailbox says to that judgement (an image taken
+  or dropped, the limits, the routes), and each of these wakes the owner. A connection that
+  waits keeps the `turn` it was judged by and what the other connections had reserved
+  (`Conn.judged`); it is served again when the first is another or the second has fallen,
+  and asks its descriptor for nothing before. A peer that hangs up meanwhile and lives has
+  its request run in its turn like any other (votes M58, M62). Poll would report the
+  hang-up for good, so the connection is left out of it (`Conn.hung`), and the owner asks ten
+  times a second whether the peer still lives: a process closes its files before it counts
+  as dead. A Tflush behind a write that waits is read after it, with the UI's next pass at
+  the latest; `view` catches no note, so an interrupt ends it at once. The UI's pass can
+  lower the limits before it takes the images, when a tile opened: a header over the new
+  limit is refused, and `view` reduces its picture and sends it again ([[sub-view]]).
 
 ## Data structures
 
