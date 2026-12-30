@@ -155,6 +155,29 @@ their roots, as the Mac user, and nothing else.
   - O_RDWR is EACCES.
   - Past 16 MiB, a write answers EFBIG, and so does a read of a larger text.
   - Its stat is mode 0100600, size 0.
+  - Its qid version is the pasteboard's change count, the low 32 bits (`Session::text_qid`), in Rwalk,
+    Rlopen and Rgetattr; a Treaddir's entry has 0, like every other. The process that sets says it (`c`),
+    so a text that stands does not hold it up, and it costs a round trip to that process, which the first
+    one starts. `keymap`'s version is always 0.
+  - One thread asks for the count (`Counts`, board.rs), for all who want one at that time. A session waits
+    1 s for it, and not at all while a question has stood for so long: then the version is 0, not known. The
+    process has 10 s, ends, and the next one starts 1 s later at the earliest. So one that stands costs a
+    session's folders a second in eleven and not all of the time. An open for writing and a set wait for the
+    process itself, as before.
+  - The version is 0 also while the pasteboard is at the count of the last answer without a text
+    (`SystemPasteboard::bare`: no bytes, EACCES, EIO; not EFBIG, whose text is there). A copy that takes longer
+    than the 200 ms that `Patience` gives it, or a person who allows the app afterwards, brings a text by the
+    same count, and whoever had kept that version would never look again. A text that is read at that count
+    does not change this: another reader may have kept the version with none, and until 2026-12-30 it was told
+    that version again. An EIO without a look at the pasteboard is about the count that was told last. A
+    question that was given up is no answer and changes nothing here. Where the process that looked was behind
+    for longer than it is waited for, or the counts have begun again, nobody can say which: then two counts are
+    marked, the look's and the one that was told before the question.
+  - The process that reads may see a copy some milliseconds after the one that counts. A question carries
+    the higher one of the last count that was told and of the last set, and waits up to 2 s for the
+    pasteboard to reach it. Without that a guest that had seen a new version could get the text from before,
+    and would never look again. Counts that have begun again take both back, also where each question is
+    given up before it has looked.
   - A Tversion or the session's end sets the pasteboard from an unclunked write, as its clunk
     would, recorded `chan N version: snarf set ...` or `chan N hangup: snarf set ...`.
   - A set waits for the sets before it and for no question. Its clunk is answered when the text is set.
@@ -460,6 +483,13 @@ Host tests (`cargo test interop` in macrunner/app), 128 of them (2026-12-27):
     taken back in a loop, what ends the wait after them (a text of the app's, another program's copy, and what is
     asked meanwhile), an answer without a text beside a set, a pasteboard
     that never rests, and the memory of both after 200 texts of 1 MiB;
+  - snarf's version in a walk, an open and a stat: after a copy, before and after the clunk of a set, of a
+    count that is not known or is longer than 32 bits; the count of the pasteboard itself beside 100 sets,
+    another program's copy, a text that stands, a process that ended and one that does not answer; what a
+    question carries after a count, after a set, after a count that failed, and when the counts begin again;
+    a text that comes after its count was told, and which answers make a count unknown; the thread that asks:
+    one question for all who wait, one that stands, one that panics, its end; a folder beside a process that
+    never answers;
   - a session's end: every fid clunked, lowest first, an unclunked write set and recorded as the
     hangup's, the count recorded last, nothing left for a second end but its count of none (red
     with `hangup` emptied, and with the count line gone, 2026-12-01);
@@ -513,7 +543,7 @@ test red, 15 leave one that does not end, and one does not build. `test/snarf.py
 
 The pasteboard's tests use the Mac's own pasteboards of names of their own, never the person's, and the
 real processes: the test program starts itself as one. `macrunner/app/test/snarf.py` plays QEMU and a guest
-to the app's own program: the text comes back, the two processes are replaced when they are killed, are no
+to the app's own program: the text comes back, a set raises the file's version by one, the two processes are replaced when they are killed, are no
 apps to macOS, and end with the app, also when that is killed. With the program deleted a set, an open for
 writing and a read are EIO. boot.sh runs it as its leg `snarf`.
 

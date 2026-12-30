@@ -46,6 +46,20 @@ Each write replaces the whole clipboard, and takes effect when the program close
 
 macOS can ask on the Mac whether Thylacine may read the clipboard. The read waits for the answer, and the shared folders stay usable meanwhile. When the answer is no, the read fails with `permission denied`, and so does every later read until something is copied again or macOS is set to allow it.
 
+A script can see whether something else has been copied without reading the clipboard. `qid` prints a number for it that every copy raises, the `v3121` in this example:
+
+```sh
+qid /mnt/mac/snarf
+```
+
+```
+f:v3121:0x8000000000000002  /mnt/mac/snarf
+```
+
+Ask for the number first and read the text after that. While `qid` prints the same number, the clipboard still holds the text that you read. If the read failed, read again.
+
+`v0` says nothing about the text: read the clipboard again when you need it. You see `v0` when the Mac does not say its number. You also see it from a read that brought no text until the next copy, since the text can still arrive without a new number.
+
 Whoever can run a program in the session can read the Mac's clipboard this way, including anything a password manager has placed on it.
 
 ### Move files into and out of a shared folder

@@ -2,11 +2,12 @@
 """snarf.py <the app's program>: /mnt/mac/snarf through the app, as QEMU and a guest speak to it.
 
 The app serves a line to this script and its `snarf` is a pasteboard of the script's own name, never
-the person's. Looked at from outside: the text comes back, the two processes that use the pasteboard
-are the app's, are no apps of their own to macOS, are replaced when they die, and end with the app
-however that ends. A program that is no bundle is moved after its start, and twice deleted: then a text
-that is not set is an errno, and so is an open for writing. Prints what is wrong, and PASS or FAIL at
-the end; exit 0 or 1.
+the person's. Looked at from outside: the text comes back, the version of the file's qid is the
+pasteboard's change count and grows by one with a set, the two processes that use the pasteboard are
+the app's, are no apps of their own to macOS, are replaced when they die, and end with the app
+however that ends. A program that is no bundle is moved after its start, and twice deleted: then a
+text that is not set is an errno, and so is an open for writing. Prints what is wrong, and PASS or
+FAIL at the end; exit 0 or 1.
 """
 import os
 import shutil
@@ -83,6 +84,13 @@ class Guest:
             return 0
         self.clunk()
         return said
+
+    def version(self):
+        """The version of the file's qid, as a walk to it says it."""
+        said = self.call(110, struct.pack("<IIHH5s", 1, 2, 1, 5, b"snarf"))
+        assert not isinstance(said, int) and len(said) == 15, f"a walk to the file gave {said!r}"
+        self.clunk()
+        return struct.unpack("<HBIQ", said)[2]
 
     def clunk(self):
         said = self.call(120, struct.pack("<I", 2))
@@ -176,11 +184,16 @@ def main():
                 print(f"macOS knows {apps.count('pid = ')} apps")
                 check("macOS names no apps at all, so the next check says nothing", "pid = " in apps)
                 check("they are apps of their own to macOS", not any(f"pid = {p} " in apps for p in own))
+                was = guest.version()
+                check(f"the file has a version: {was}", was > 0)
                 for pid in own:
                     os.kill(pid, signal.SIGKILL)
-                guest.write(b"again")
+                check("the next set is taken", guest.write(b"again") == 0)
+                said = guest.version()
+                check(f"it raised the version by one, though they died: {was}, {said}", said == was + 1)
                 said = guest.read()
                 check(f"after they died: {said!r}", said == b"again")
+                check("a read leaves the version alone", guest.version() == was + 1)
                 own = helpers(app)
                 check(f"two others: {own}", len(own) == 2)
                 if n >= 2 and starts != program:

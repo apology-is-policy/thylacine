@@ -1057,6 +1057,21 @@ for later trees. A file added later is not a format break; a name or format chan
   - Opening O_RDWR answers EACCES.
   - Past 16 MiB, a write answers EFBIG, and so does a read of a larger pasteboard text.
   - Its stat shows size 0 and mode 0600.
+  - Its qid version is the pasteboard's change count (an addition, vote M159, 2026-12-29), the low 32 bits
+    of it, in a walk, an open and a stat alike. Every copy raises it, and a set through this file by one.
+    So a program sees that there is another text without reading it, which macOS may ask the person about.
+    The version is asked for BEFORE the text, and that one is kept with it: a read that is asked for after a
+    count was told gets no older text than the one that was counted. The exception is a fid whose question
+    stands already: its next read gets the answer to that one. A listing says 0, as of the files of a folder.
+  - The version 0 is equal to no other, and says nothing about the text. Whoever gets it reads again when the
+    text is wanted, not at each look. It stands for a count that is not known: an app from before this, no
+    process to ask, or one that did not answer within a second. It also stands for a count whose text was
+    read and did not come: the read gave no bytes, EACCES or EIO. A text may come by that same count, for a
+    copy clears the pasteboard, which is counted, and brings its text after that, which is not; and a person
+    may allow the app later on. Such a count is not told again when somebody has read the text that came, for
+    another may have kept it with none. The next copy ends that. A read that is refused for another reason
+    (ENOMEM: no room for the text at the moment, or too many reads wait) says nothing about the text, and its
+    version stays what it was: it is not kept with no text, and the next look reads again.
   - It cannot be created, removed or renamed.
   - When to read it and when to write it is the guest's clipboard broker's business (corona's
     policy). The file is an offer, never a second clipboard.
@@ -2003,7 +2018,7 @@ overturn any of them.
 | F4 3D route | virgl GL over ANGLE first, Venus (MoltenVK; KosmicKrisp on 26+) second, one build | vote M2 | Venus only; Apple CoreGL in place of ANGLE (kept as a measured alternative, 4.3); gfxstream |
 | F5 display transport | Unix.Map shared memory at alpha, an IOSurface scanout (new D-Bus interface, XPC object) at beta | recommended | IOSurface from day one; in-band `Update` pixels |
 | F6 interop transport | 9P over a virtio-serial port, served by the app, mounted at `/mnt/mac`, shared folders inside it | vote M5 | folders via `-virtfs local`; 9P over TCP through slirp |
-| F7 clipboard | `/mnt/mac/snarf` (a read from offset 0 takes the pasteboard's text, a write replaces it at close), used by the session's clipboard broker under corona's policy; no change counter in version 1 | vote M11 (2026-11-13; recommended 2026-11-10 with `snarfseq`) | QEMU's D-Bus Clipboard interface (it bypasses the guest's broker); a `snarfseq` counter now |
+| F7 clipboard | `/mnt/mac/snarf` (a read from offset 0 takes the pasteboard's text, a write replaces it at close), used by the session's clipboard broker under corona's policy; no change counter in version 1; its qid version is the Mac's change count since vote M159 (2026-12-29) | votes M11 (2026-11-13; recommended 2026-11-10 with `snarfseq`), M159 | QEMU's D-Bus Clipboard interface (it bypasses the guest's broker); a `snarfseq` counter now |
 | F8 audio | `-audiodev coreaudio` in the helper at alpha; `-audiodev dbus` to the app at product | recommended | dbus from day one; coreaudio for good |
 | F9 floor | Apple silicon, macOS 15+; no Intel build | vote M3 | macOS 12+ with the emulated GICv2 fallback; a universal binary with a TCG Intel slice |
 | F10 updates | Sparkle 2 with EdDSA, pending M-7 | vote M7 | an in-app updater (the fallback if M-7 fails); none |

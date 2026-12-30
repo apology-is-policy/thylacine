@@ -34,7 +34,8 @@ O_ACCMODE, O_WRONLY, O_RDWR = 3, 1, 2
 
 QTDIR, QTFILE = 0x80, 0x00
 S_IFDIR, S_IFREG = 0o040000, 0o100000
-ROOT, SNARF, FOLDERS, KEYMAP = 1, 2, 3, 4
+# The numbers that the app gives them too: the guest prints them (`qid`).
+ROOT, SNARF, FOLDERS, KEYMAP = (1 << 63 | n for n in (1, 2, 3, 4))
 NODES = {
     ROOT: (QTDIR, S_IFDIR | 0o700, {b"snarf": SNARF, b"folders": FOLDERS, b"keymap": KEYMAP}),
     SNARF: (QTFILE, S_IFREG | 0o600, None),
@@ -103,8 +104,8 @@ class Reader:
         return self.take(self.u16())
 
 
-def qid(node):
-    return struct.pack("<BIQ", NODES[node][0], 0, node)
+def qid(node, version=0):
+    return struct.pack("<BIQ", NODES[node][0], version, node)
 
 
 class Session:
@@ -118,12 +119,17 @@ class Session:
         self.fids = {}  # fid -> {"node", "mode" (None until opened), "snap", "wbuf"}
         self.waiting = {}  # tag -> the fid whose read of `keymap` waits for another layout
 
+    def qid(self, node):
+        """The version of snarf is how often it was set, as the Mac's change count says."""
+        return qid(node, self.state["count"] if node == SNARF else 0)
+
     def clunked(self, f, how):
         """A fid's clunk: a write to snarf sets it. `how` heads the record of the hangup's or a
         Tversion's."""
         if "wbuf" in f:
             text = f["wbuf"].decode("utf-8", "replace").encode("utf-8")
             self.state["snarf"] = text
+            self.state["count"] += 1
             self.log("chan %d %ssnarf set %d bytes %r" % (self.chan, how, len(text), text.decode("utf-8")))
 
     def hangup(self):
@@ -211,7 +217,7 @@ class Session:
             if nxt is None:
                 break
             node = nxt
-            qids.append(qid(node))
+            qids.append(self.qid(node))
         if names and not qids:
             raise OSError(ENOENT, "walk")
         if len(qids) == len(names):
@@ -269,7 +275,7 @@ class Session:
             if node == SNARF and acc == O_WRONLY:
                 f["wbuf"] = b""
             self.log("chan %d open %s flags=%#o" % (self.chan, self.name(node), flags))
-            return 13, qid(node) + struct.pack("<I", 0)
+            return 13, self.qid(node) + struct.pack("<I", 0)
         if t == 116:  # Tread fid offset count
             fid, off, count = r.u32(), r.u64(), r.u32()
             f = self.fid(fid)
@@ -309,7 +315,7 @@ class Session:
             fid, _mask = r.u32(), r.u64()
             node = self.fid(fid)["node"]
             uid = self.uid or 0
-            body = struct.pack("<Q", 0x3FFF) + qid(node) + struct.pack(
+            body = struct.pack("<Q", 0x3FFF) + self.qid(node) + struct.pack(
                 "<IIIQQQQQ", NODES[node][1], uid, uid, 1, 0, 0, 4096, 0) + b"\0" * (8 * 10)
             return 25, body
         if t == 40:  # Treaddir fid offset count
@@ -466,7 +472,7 @@ def main():
     ap.add_argument("--once", action="store_true")
     a = ap.parse_args()
     log = Log(a.log)
-    state = {"snarf": a.snarf.encode("utf-8")}
+    state = {"snarf": a.snarf.encode("utf-8"), "count": 1}
     log("start pid=%d socket=%s" % (os.getpid(), a.socket))
     while True:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

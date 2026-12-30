@@ -2,7 +2,7 @@
 // (kernel/9p_wire.c's layouts).
 use super::*;
 use crate::interop::shares::MAX_SHARES;
-use crate::interop::apart::tests::through;
+use crate::interop::apart::tests::{hung, through};
 use crate::interop::snarf::tests::Own;
 use crate::interop::snarf::MemoryPasteboard;
 use std::fs;
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ME: u32 = 1000;
 
@@ -466,6 +466,86 @@ fn snarf_reads_the_pasteboard_and_a_clunked_write_sets_it() {
     };
     assert_eq!(errno, Some(E_FBIG));
     assert!(off as usize <= SNARF_MAX && off as usize + chunk.len() > SNARF_MAX);
+}
+
+/// A pasteboard of this change count.
+struct Counted(i64);
+
+impl Pasteboard for Counted {
+    fn text(&self, _: usize, _: u64) -> Result<Vec<u8>, u32> {
+        Ok(Vec::new())
+    }
+    fn count(&self) -> i64 {
+        self.0
+    }
+    fn set_text(&self, _: &[u8]) -> bool {
+        true
+    }
+}
+
+#[test]
+fn the_version_of_snarf_is_the_pasteboards_change_count() {
+    let logs = Dir::new("count-log");
+    // What the walk, the open, and a stat before and after that say.
+    let said = |c: &mut Client, fid: u32, flags: u32| {
+        let walk = c.walk(fid, "snarf");
+        assert_eq!(walk.ok(P9_RWALK).len(), 2 + 13);
+        let (walk, stat) = (walk.qid(2), c.qid_of(fid));
+        let open = c.open(fid, flags);
+        open.ok(P9_RLOPEN);
+        let all = [walk, stat, open.qid(0), c.qid_of(fid)];
+        for q in all {
+            assert_eq!((q.kind, q.path), (P9_QTFILE, Q_SNARF));
+        }
+        all.map(|q| q.version)
+    };
+    let mut c = Client::new(vec![], "one", &logs);
+    assert_eq!(said(&mut c, 2, 0), [1; 4]);
+    // A copy on the Mac.
+    c.pb.set_text(b"two");
+    assert_eq!(c.qid_of(2).version, 2, "of a fid that is open too");
+    assert_eq!(said(&mut c, 3, 0), [2; 4]);
+    // The guest's own text raises it by one, and when it is set.
+    assert_eq!(said(&mut c, 4, 1), [2; 4]);
+    let body = B::default().u32(4).u64(0).u32(5).bytes(b"three");
+    c.call(P9_TWRITE, body).ok(P9_RWRITE);
+    assert_eq!(c.qid_of(4).version, 2);
+    c.clunk(4);
+    assert_eq!((c.qid_of(2).version, c.read(2, 0, 9)), (3, b"three".to_vec()));
+    // Nothing else has it.
+    c.walk(5, "folders").ok(P9_RWALK);
+    c.walk(6, "keymap").ok(P9_RWALK);
+    assert_eq!([1, 5, 6].map(|fid| c.qid_of(fid).version), [0; 3]);
+    let layout = c.open(6, 0);
+    layout.ok(P9_RLOPEN);
+    assert_eq!(layout.qid(0).version, 0);
+    let none = Arc::new(MemoryPasteboard::new(""));
+    for (count, version) in [(0, 0), (7, 7), ((3 << 32) + 5, 5)] {
+        let mut c = Client::over(Arc::new(Counted(count)), none.clone(), vec![], &logs, None, |_| ());
+        assert_eq!(said(&mut c, 2, 1), [version; 4], "{count}");
+    }
+}
+
+#[test]
+fn the_folders_do_not_stand_with_the_process_that_says_the_version() {
+    let (logs, work) = (Dir::new("hung-log"), Dir::new("hung"));
+    fs::write(work.0.join("a.txt"), "in the folder").unwrap();
+    let none = Arc::new(MemoryPasteboard::new(""));
+    let all = vec![share("work", &work, true)];
+    let mut c = Client::over(Arc::new(hung()), none, all, &logs, None, |_| ());
+    let begun = Instant::now();
+    assert_eq!(c.walk(2, "snarf").qid(2).version, 0);
+    let first = begun.elapsed();
+    // While that question stands nobody waits for it again.
+    let begun = Instant::now();
+    for fid in 3..50 {
+        assert_eq!(c.walk(fid, "snarf").qid(2).version, 0);
+        assert_eq!(c.qid_of(fid).version, 0);
+        c.walk(100 + fid, "folders/work/a.txt").ok(P9_RWALK);
+    }
+    let then = begun.elapsed();
+    let limit = Duration::from_secs(5);
+    assert!(first < limit && then < limit, "{first:?}, then {then:?}");
 }
 
 /// A pasteboard that gives what the test says and when it says it, as macOS does when it asks the

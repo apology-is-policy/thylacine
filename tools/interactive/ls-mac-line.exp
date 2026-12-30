@@ -196,11 +196,28 @@ lc_pass "ls-mac-line: the attach carried michael's principal ($me) and every fil
 set wrote [fake_wait $mark {chan [0-9]+ snarf set 14 bytes 'from-the-guest'} 10 "the guest's write reached the Mac, set at its clunk"]
 fake_wait $mark "close chan [lindex $wrote 1]\$" 10 "the probe's connection closed its channel"
 lc_pass "ls-mac-line: snarf read the Mac's text and a write set it; O_RDWR refused; folders/ empty"
-# As the Operator's Manual has it: the shell's own redirection, which asks for a file to be made or emptied.
+# As the Operator's Manual has it: the shell's own redirection, which asks for a file to be made or emptied,
+# and what `qid` says of the file before and after.
+proc snarf_version {} {
+    lc_send "qid /mnt/mac/snarf"
+    lc_within $::lc_cmd_timeout {
+        -re {f:v([0-9]+):0x8000000000000002} { return $expect_out(1,string) }
+        -re {qid: ([^\r\n]*)[\r\n]}          { lc_fail "qid /mnt/mac/snarf failed: $expect_out(1,string)" }
+        -re {EXTINCTION:}                    { lc_extinction_fail "kernel extinction at qid /mnt/mac/snarf" }
+        timeout                              { lc_fail "qid /mnt/mac/snarf printed no qid" }
+        eof                                  { lc_fail "unexpected EOF at qid /mnt/mac/snarf" }
+    }
+}
+set was [snarf_version]
 set mark [fake_count]
 lc_send "echo 'from the shell' > /mnt/mac/snarf"
 fake_wait $mark {chan [0-9]+ snarf set 15 bytes 'from the shell} 10 "the shell's redirection reached the Mac's clipboard"
 lc_pass "ls-mac-line: a redirection in the shell sets the Mac's clipboard"
+set now [snarf_version]
+if {$was == 0 || $now != $was + 1} {
+    lc_fail "a set raises the clipboard's version by one, and it was $was and is $now"
+}
+lc_pass "ls-mac-line: the version of snarf went from $was to $now with that"
 
 # ---- 4. a connection ends while the line is full.
 set mark [fake_count]

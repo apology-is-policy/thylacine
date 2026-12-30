@@ -22,7 +22,7 @@ use super::log::{latin1, repr, Log};
 use super::meter::{Meter, Queue, Taken};
 use super::numbers::Numbers;
 use super::shares::{OpenRoot, Opened, Shares};
-use super::board::{Board, Said};
+use super::board::{Board, Counts, Said};
 use super::snarf::Pasteboard;
 use super::Share;
 
@@ -87,6 +87,7 @@ pub struct Shared {
     shares: Arc<Shares>,
     pasteboard: Arc<dyn Pasteboard>,
     board: Board,
+    counts: Counts,
     keymap: Arc<Keymap>,
     pub log: Arc<Log>,
     locks: Locks,
@@ -125,6 +126,7 @@ impl Shared {
         Shared {
             shares,
             board: Board::new(pasteboard.clone(), SNARF_MAX),
+            counts: Counts::new(pasteboard.clone()),
             pasteboard,
             keymap,
             log,
@@ -593,6 +595,16 @@ impl Session {
         Ok(HostFile { open, _one: one })
     }
 
+    /// The version of `snarf` is the pasteboard's change count (operator vote, 2026-12-29), its low 32 bits,
+    /// and 0 where that is not known. A listing says 0, as of any file.
+    fn text_qid(&self, of: Text) -> Qid {
+        let version = match of {
+            Text::Snarf => self.shared.counts.count() as u32,
+            Text::Keymap => 0,
+        };
+        Qid { version, ..of.qid() }
+    }
+
     fn share_qid(&self, share: usize) -> Qid {
         match self.shared.shares.look(share).and_then(|r| r.lstat(&[])) {
             Ok(st) => self.host_qid(&st),
@@ -627,7 +639,7 @@ impl Session {
         }
         match node {
             Node::Root => match name {
-                b"snarf" => Ok((Node::Text(Text::Snarf), Text::Snarf.qid())),
+                b"snarf" => Ok((Node::Text(Text::Snarf), self.text_qid(Text::Snarf))),
                 b"keymap" => Ok((Node::Text(Text::Keymap), Text::Keymap.qid())),
                 b"folders" => Ok((Node::Folders, synth_qid(Q_FOLDERS, true))),
                 _ => Err(E_NOENT),
@@ -670,7 +682,7 @@ impl Session {
             Node::Root => (synth_qid(Q_ROOT, true), S_IFDIR | 0o500),
             Node::Folders => (synth_qid(Q_FOLDERS, true), S_IFDIR | 0o500),
             Node::Text(Text::Keymap) => (Text::Keymap.qid(), S_IFREG | 0o400),
-            _ => (Text::Snarf.qid(), S_IFREG | 0o600),
+            _ => (self.text_qid(Text::Snarf), S_IFREG | 0o600),
         };
         let t = match node {
             Node::Folders => self.shared.shares.changed(),
@@ -828,21 +840,22 @@ impl Session {
                 )
             }
             Node::Text(of) => {
-                let (of, q) = (*of, of.qid());
-                match acc {
-                    0 => (Open::TextRead { of, snap: None, asked: None }, q),
+                let of = *of;
+                let open = match acc {
+                    0 => Open::TextRead { of, snap: None, asked: None },
                     1 if of == Text::Keymap => return Err(E_ACCES),
                     1 => {
                         let (buf, held) = (Vec::new(), self.bytes.take(0).ok_or(E_NOMEM)?);
                         if !self.shared.pasteboard.can_set() {
                             return Err(E_IO);
                         }
-                        (Open::SnarfWrite { buf, held }, q)
+                        Open::SnarfWrite { buf, held }
                     }
                     // A file that is an offer in each direction is never both at once.
                     2 => return Err(E_ACCES),
                     _ => return Err(E_INVAL),
-                }
+                };
+                (open, self.text_qid(of))
             }
             Node::Host { share, rel } => {
                 let r = self.shared.root(*share)?;
