@@ -9511,6 +9511,10 @@ webkit_stage_fits() {
     for page in "$REPO_ROOT"/usr/ports/webkit/tests/*; do
         [[ ! -f "$page" ]] || cp "$page" "$stage/tests/"
     done
+    # Empty places: the root of the network's process, and where the browser shows the user's
+    # store under the name that it has in there (WebKit's Shared/thylacine/ProcessStart.h).
+    rm -rf "${stage:?}/network" "${stage:?}/store"
+    mkdir -p "$stage"/network/{net,etc/ssl/certs,tmp,webkit/store} "$stage/store"
     ledger "webkit (the engine): STAGED -> $stage/pagepaint (baked at /webkit/pagepaint)"
 }
 

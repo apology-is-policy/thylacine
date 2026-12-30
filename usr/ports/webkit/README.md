@@ -20,6 +20,8 @@ tools/test-interactive.sh ls-webkit    # after a kernel build with CHUNK_WEBKIT=
 `PORT=Thylacine` also builds for the ARM Linux host that builds it (Debian or Ubuntu with clang, and the distribution's
 harfbuzz, ICU, png, jpeg, webp, xml2, sqlite, freetype, fontconfig, curl, psl and OpenSSL). It is a way to look at a
 page, and to ask what no page can ask on the device; it is not a check of the device.
+A page's process gives up its root there by a user namespace, which Ubuntu refuses to unprivileged programs until
+`sysctl kernel.apparmor_restrict_unprivileged_userns=0`; it says so when it could not.
 
 ```
 sed -i '/HyphaCalls/d' "$WEBKITFORK/Source/WTF/wtf/PlatformThylacine.cmake"    # the system calls that Linux has not
@@ -34,6 +36,28 @@ bash tests/linux/storetest.sh "$PWD/b" "$PWD/tests/linux/storetest.cpp" "$PWD/st
 which cookie goes where, over a test server with several names (`sites.html`, `keepserve.py`). With `TRUST=1` it makes
 the machine trust the server's certificate and writes names into `/etc/hosts`: for a machine that is thrown away. `storetest.cpp`
 asks the engine's cookie store and its list of https hosts directly.
+
+`bash tests/linux/confinetest.sh "$PWD/b/bin/pagepaint" born` looks at the engine's processes from outside while a page goes on: what each
+has for a root, an environment and descriptors, what becomes of a child's words, and which local files a page reads.
+
+`takentest.sh` asks what a process of the engine gets when somebody else has taken it over. `taken.html` sends its process's messages by itself, with
+another file's name in the place of the one that was there; the network's process is spoken for by links in its two directories. This wants a build
+with WebKit's testing interface for messages, which no build for Thylacine may have (`ProcessStart.h` stops one). `plant.py` puts a switch into the
+tree that takes a wall back, one for each number, and `plantedtest.sh` wants each question to be answered then: a wall whose loss nobody sees is not tested.
+With `--taken` the engine passes over a message that is not right and ends nobody for it (`ignoreInvalidMessageForTesting`), so these tests show what
+is refused, not that whoever asked is ended. A deed whose right answer is that nothing happens has a control beside it, the same forgery with a
+harmless address, and that one has to come about: `turns` for `goes`, `pinged` for `pings`. A navigation is forged behind a redirect: such a message also
+names the address that it began with, and that stays honest. It is sent with every address in it forged, and then with one of them honest at a time.
+`littertest.sh` leaves what a killed browser may leave in its directory of temporary files, and looks at what the next one makes of it. Nothing else of the
+engine may run beside it. `placetest.sh` asks the rule behind most of the walls (`LocalPlace`) directly, with a table of addresses, and each of its lines taken back.
+
+```
+cmake b -DCMAKE_CXX_FLAGS=-DENABLE_IPC_TESTING_API=1 && ninja -C b PagePaint
+bash tests/linux/takentest.sh "$PWD/b/bin/pagepaint" taken      # TAKEN ok|RED, ends with TAKEN END
+bash tests/linux/littertest.sh "$PWD/b/bin/pagepaint" litter    # LITTER ok|RED, ends with LITTER END
+bash tests/linux/placetest.sh "$PWD/b" "$WEBKITFORK" place        # PLACE ok|RED, ends with PLACE END
+python3 tests/linux/plant.py "$WEBKITFORK" && ninja -C b PagePaint && bash tests/linux/plantedtest.sh "$PWD/b/bin/pagepaint" planted    # PLANTED END
+```
 
 `CHUNK_WEBKIT` defaults OFF: on an 8-core / 8 GiB host ICU and JavaScriptCore took about 40 min
 cold when first measured, and 5 min on 2026-12-25, with nothing beside them and ICU's host tools
@@ -85,3 +109,4 @@ What each patch changes, and why, is recorded in `docs/browser-status.md`.
 | 0010 | WebCore: the conditions the port shares, keys, user agent, certificates | `webkit` |
 | 0011 | WebKit2: one program for every process, input, `WKPagePaint`, the pasteboard | `webkit` |
 | 0012 | `pagepaint`, the program that paints a page without a display | `webkit` |
+| 0013 | the engine's two processes without a root, an environment or a terminal of their user's; the browser reads local pages itself | `webkit` |
