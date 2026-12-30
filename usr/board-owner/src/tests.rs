@@ -159,6 +159,19 @@ fn high() -> [u32; 26] {
     a
 }
 
+// The kernel may be drawing on a monitor (arch/arm64/fwscreen.c), and it does not hold the mailbox against its owner: a question
+// about the picture could take that from under its hands.
+#[test]
+fn asks_nothing_about_a_picture() {
+    let (mut at, mut questions) = (2, 0);
+    while QUERY[at] != 0 {
+        assert_ne!(QUERY[at] >> 16, 4, "{:#x} is of the display", QUERY[at]);
+        at += 3 + QUERY[at + 1] as usize / 4;
+        questions += 1;
+    }
+    assert_eq!((at, questions), (QUERY.len() - 1, 4));
+}
+
 #[test]
 fn the_word_behind_the_grant() {
     assert_eq!(task(&[Some("ask-only")]), Some(Task::AskOnly));

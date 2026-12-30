@@ -11,7 +11,8 @@
 //   keep NAME nomap reusable  a child of /reserved-memory, with its registers
 //   node NAME on|off|other N       each node, and the number of its registers
 //   line INTID level|edge     its interrupt, when that is a shared line of the GIC
-//   reach NAME, each        the memory that the devices of a bus with `dma-ranges` go to, up to the first piece that is bad
+//   clock NAME WHICH, mailbox NAME      who gives the node its one clock, its one mailbox
+//   reach NAME DEVICE>, each            the memory that the devices of a bus with `dma-ranges` go to and by which address, up to the first piece that is bad
 //   trigger INTID level|edge|disputed   each shared line that some node names; `trigger unreadable` when one of the others may be named where it cannot be read
 //   intx DEV PIN INTID level|edge       the lines of the PCI host's functions
 //   window 32|64 ADDRESS+SIZE           its windows for BARs
@@ -102,7 +103,7 @@ static int show(size_t shift, const char *in, const char *to, char **kinds) {
         u32 node = DTB_NODE_NONE, intid;
         bool level;
         struct dtb_reserved r = { .node = DTB_NODE_NONE };
-        const bool silent = dtb_cpu_count() == 0 && !dtb_cpu(0, &(struct dtb_cpu){ 0 }) && !dtb_node_spi(4, 4, &intid, &level) && !dtb_node_clock(4, &node, &intid) && !dtb_timer_ppi(4, &intid) && dtb_stdout(&node) != DTB_REG_OK && !dtb_next_node(&node) && !dtb_next_dma_bus(&node) && dtb_dma_window(4, 0, &a, &b) == DTB_REG_BAD && !dtb_next_reserved(&r) && dtb_next_memory(&m) != DTB_REG_OK &&
+        const bool silent = dtb_cpu_count() == 0 && !dtb_cpu(0, &(struct dtb_cpu){ 0 }) && !dtb_node_spi(4, 4, &intid, &level) && !dtb_node_clock(4, &node, &intid) && !dtb_timer_ppi(4, &intid) && dtb_stdout(&node) != DTB_REG_OK && !dtb_next_node(&node) && !dtb_next_dma_bus(&node) && !dtb_node_mailbox(4, &node) && dtb_dma_window(4, 0, &a, &a, &b) == DTB_REG_BAD && !dtb_next_reserved(&r) && dtb_next_memory(&m) != DTB_REG_OK &&
                             dtb_next_memreserve(&next, &a, &b) != DTB_REG_OK && dtb_chosen_initrd(&a, &b) != DTB_REG_OK;
         return fclose(out) != 0 ? 2 : silent ? 0 : 5;
     }
@@ -142,14 +143,22 @@ static int show(size_t shift, const char *in, const char *to, char **kinds) {
             if (!dtb_node_at(from, &name, NULL)) return 5;
             fprintf(out, "clock %s %u\n", *name ? name : "/", which);
         } else if (from != 7 || which != 7) return 5;
+        u32 box = 7;
+        if (dtb_node_mailbox(node, &box)) {
+            if (!dtb_node_at(box, &name, NULL)) return 5;
+            fprintf(out, "mailbox %s\n", *name ? name : "/");
+        } else if (box != 7) return 5;
     }
     for (u32 bus = DTB_NODE_NONE; dtb_next_dma_bus(&bus); ) {
         const char *name;
         if (!dtb_node_at(bus, &name, NULL)) return 5;
         fprintf(out, "reach %s", *name ? name : "/");
+        u64 dev = 0;
         r = DTB_REG_OK;
-        for (u32 i = 0; r == DTB_REG_OK && (r = dtb_dma_window(bus, i, &a, &b)) != DTB_REG_NONE; i++)
-            say(out, r == DTB_REG_OK && b == 0 ? DTB_REG_NONE : r, a, b);
+        for (u32 i = 0; r == DTB_REG_OK && (r = dtb_dma_window(bus, i, &dev, &a, &b)) != DTB_REG_NONE; i++) {
+            if (r == DTB_REG_OK && b != 0) fprintf(out, " %llx>%llx+%llx", (unsigned long long)dev, (unsigned long long)a, (unsigned long long)b);
+            else fprintf(out, r == DTB_REG_OK ? " none" : " bad");
+        }
         fprintf(out, "\n");
     }
     static const char *const said[] = { "", "edge", "level", "disputed" };

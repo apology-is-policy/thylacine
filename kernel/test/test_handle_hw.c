@@ -201,7 +201,7 @@ static s64 hwc_faulted(enum hw_fault f, u64 nr, u64 a0, u64 a1, u64 a2, bool *sp
 
 // A synthetic page run past the other tests' ranges: neither a device nor RAM.
 #define HWC_MMIO_PA    0xF00100000ull
-#define HWC_MMIO_FILL  40u          // past the claim table's 32 slots
+#define HWC_MMIO_FILL  (KOBJ_MMIO_MAX + 8u)     // past the claim table
 
 void test_handle_hw_mmio_create_answers_each_cause(void) {
     u64 live = kobj_mmio_live_count();
