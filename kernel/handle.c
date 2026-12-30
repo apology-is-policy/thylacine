@@ -786,12 +786,12 @@ static void lock_walk_end_locked(struct HandleTable *t, struct lock_walk *w) {
 // it has moved to meanwhile (lock_walks_note_locked); a program that keeps moving
 // it can keep its own walk going, so a walk that goes back lets others run.
 //
-// A take's release (stop_cancelled) ends at a flush a caught note cancelled, the
+// A take's ends at an open whose run stays staged: the server has no room for it
+// (-T_E_NOLCK), or a caught note cancelled its flush, the
 // mark still set: one more RPC answered in time would clear it (client_run), and
 // the call's EINTR would be one no restart follows. A close or an unlock goes on to
 // every open: it is not to be refused, and gives the lock up next.
-static int lock_sync_table(struct HandleTable *t, struct Spoor *owner, u32 how,
-                           bool stop_cancelled) {
+static int lock_sync_table(struct HandleTable *t, struct Spoor *owner, u32 how) {
     struct Dev *d = owner->dev;
     if (!d || !d->lock_sync || !d->lock_same_file) return 0;
     struct lock_walk w = { .owner = owner, .at = 0, .again = HANDLE_NUMBER_MAX };
@@ -838,16 +838,17 @@ static int lock_sync_table(struct HandleTable *t, struct Spoor *owner, u32 how,
             if (rc != 0 && rc != -T_E_STALE && how == DEV_LOCK_SYNC_ACQUIRE)
                 ended = rc;
             struct Thread *self = current_thread();
-            if (stop_cancelled && rc == -T_E_INTR && self && self->note_call_unwound)
+            if (how == DEV_LOCK_SYNC_TAKE &&
+                (rc == -T_E_NOLCK ||
+                 (rc == -T_E_INTR && self && self->note_call_unwound)))
                 ended = rc;
         }
     }
 }
 
-int handle_lock_sync_file(struct Proc *p, struct Spoor *owner, u32 how,
-                          bool stop_cancelled) {
+int handle_lock_sync_file(struct Proc *p, struct Spoor *owner, u32 how) {
     if (!owner) return 0;
-    return lock_sync_table(proc_handles_or_extinct(p), owner, how, stop_cancelled);
+    return lock_sync_table(proc_handles_or_extinct(p), owner, how);
 }
 
 u32 handle_lock_owner_count(struct Proc *p) {
@@ -906,7 +907,7 @@ static void lock_owners_on_close(struct HandleTable *t, enum kobj_kind kind,
 
     struct Dev *d = owner->dev;
     if (d->lock_sync) (void)d->lock_sync(c, DEV_LOCK_SYNC_RELEASE);
-    (void)lock_sync_table(t, owner, DEV_LOCK_SYNC_RELEASE, /*stop_cancelled=*/false);
+    (void)lock_sync_table(t, owner, DEV_LOCK_SYNC_RELEASE);
     // A refusal (a dying thread cannot send) still removes the entry below, and
     // its clunk releases every lock the fid held.
     (void)d->lock(owner, SYS_FILE_LOCK_UN, 0, 0, NULL);
@@ -937,7 +938,7 @@ static int handle_fd_drop(struct HandleTable *t, enum kobj_kind kind, void *obj,
     struct Dev *d = c->dev;
     if (!d || !d->fd_close) return 0;
     if (d->lock_held && d->lock_held(c))
-        (void)lock_sync_table(t, c, DEV_LOCK_SYNC_RELEASE, /*stop_cancelled=*/false);
+        (void)lock_sync_table(t, c, DEV_LOCK_SYNC_RELEASE);
     return d->fd_close(c, heard);
 }
 
@@ -1112,8 +1113,7 @@ void handle_table_free(struct HandleTable *t) {
     // Each owner costs a walk of every live slot, so a full table with many of them
     // gives the CPU up in between.
     for (u32 j = 0; j < t->nlockowners; j++) {
-        lock_sync_table(t, t->lockowners[j].spoor, DEV_LOCK_SYNC_RELEASE,
-                        /*stop_cancelled=*/false);
+        lock_sync_table(t, t->lockowners[j].spoor, DEV_LOCK_SYNC_RELEASE);
         (void)sched_yield_hint();
     }
     struct Handle *s;

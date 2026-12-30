@@ -154,13 +154,13 @@ bestiary, a `.wstat_native` slot on a Dev that does not set
 are structural gates rather than hygiene checks, and the first of them
 is the most interesting line in the file (Mechanism).
 
-**Sixteen of the 49 slots are mandatory; thirty-three are NULL-permitted.**
-The optional set is `stat_native`, `wstat_native`, `walk_attrs`,
+**Sixteen of the 53 slots are mandatory; thirty-seven are NULL-permitted.**
+The optional set is `stat_native`, `stat_landed` (`stat_native` for fstat, by a Dev that holds writes back), `wstat_native`, `walk_attrs`,
 `open_cached`, `fsync`, `fsync_report`, `readdir`, `rename`, `unlink`,
 `readlink`, `remote`, `poll`, the remote-readiness triple `poll_snapshot` /
 `poll_snapshot_release` / `poll_arm`, and the slots their own sections give:
 the five lock slots, `wstat_bind`, `fd_close`, `lock_held`, `held`,
-`offer_kind`, `offers`, `read_now`, `write_now`, `content_versioned`, `stored`, `lends`, `handover` and `unheld` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
+`offer_kind`, `offers`, `read_now`, `write_now`, `content_versioned`, `stored`, `lends`, `again`, `family`, `newest`, `handover` and `unheld` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
 meanings are not uniform: a NULL `poll` (with no triple) means ALWAYS
 READY (the POSIX-correct answer for a regular file), while a NULL
 `fsync` or `readdir` makes its syscall answer -T_E_OPNOTSUPP, a NULL
@@ -439,8 +439,9 @@ Two disciplines, split by who is at fault:
   can still do; the resolver's own clones say `ENOMEM` themselves. A value the Dev
   passes is bounded by `stalk_err_code`: `-1` and anything outside `[-4095,-2]` read
   `T_E_IO`. ERRORS.md ER-2. `open_cached` uses the same slot: a NULL after
-  `dev_walk_failed` fails the open with that errno, a NULL without it takes the normal
-  path ([[sub-kernel-stalk]]).
+  `dev_walk_failed` with EINTR fails the open, with another reason the resolver goes on name by
+  name, and a NULL without one takes the normal path ([[sub-kernel-stalk]]). `lock_sync` has three
+  ways: RELEASE for an unlock and a close, TAKE, which may be refused, and ACQUIRE.
 
 `dev_simple_attach` propagates a `spoor_alloc` NULL. The helpers are
 NULL-safe in their Spoor argument.

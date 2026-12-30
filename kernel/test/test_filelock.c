@@ -1128,6 +1128,21 @@ static void cancelled_release_body(struct lk_fix *f, int a, int b, int e) {
     TEST_EXPECT_EQ(w.calls, 0u, "and no lock reached the server");
     TEST_EXPECT_EQ(w.entries, entries, "and it spent no slot");
 
+    // A run that stays staged since the server has no room for it: the same.
+    w = lk_cancel_call(f, a, b, e, W, -T_E_NOLCK, false);
+    TEST_EXPECT_EQ(w.rc, -(s64)T_E_NOLCK, "an open-file take past a run that stays held is ENOLCK");
+    TEST_EXPECT_EQ(w.calls, 0u, "and no lock reached the server");
+    TEST_ASSERT(!w.synced_e, "the flushes stopped at b");
+    w = lk_cancel_call(f, a, b, e, W | P, -T_E_NOLCK, false);
+    TEST_EXPECT_EQ(w.rc, -(s64)T_E_NOLCK, "a Proc take too");
+    TEST_EXPECT_EQ(w.calls, 0u, "and no lock reached the server");
+    TEST_EXPECT_EQ(w.entries, entries, "and it spent no slot");
+    TEST_EXPECT_EQ(lk_call(f, a, W, 0, 4), (s64)0, "a take");
+    w = lk_cancel_call(f, a, b, e, U, -T_E_NOLCK, false);
+    TEST_EXPECT_EQ(w.rc, (s64)0, "whose unlock no such run refuses");
+    TEST_EXPECT_EQ(w.calls, 1u, "it reached the server");
+    TEST_ASSERT(w.synced_e, "after every open's flush");
+
     w = lk_cancel_call(f, a, b, e, W, -T_E_INTR, false);
     TEST_EXPECT_EQ(w.rc, (s64)0, "CONTROL: the same EINTR with no mark is no cancellation");
     TEST_EXPECT_EQ(w.calls, 1u, "CONTROL: the take reached the server");
@@ -1501,7 +1516,7 @@ static void walk_meets_body(struct lk_fix *f, int a, int c) {
     lk_sync_reset();
     g_wm_proc    = f->p;
     g_lk_sync_do = wm_hop;
-    int rc = handle_lock_sync_file(f->p, f->sp[a], DEV_LOCK_SYNC_RELEASE, false);
+    int rc = handle_lock_sync_file(f->p, f->sp[a], DEV_LOCK_SYNC_RELEASE);
     f->fd[c] = g_wm_got;
     TEST_EXPECT_EQ(rc, 0, "the walk");
     TEST_ASSERT(g_wm_got >= 5 && g_wm_got <= 7, "the far one hopped behind it");
@@ -1544,7 +1559,7 @@ void test_filelock_walk_goes_back_for_what_it_missed(void) {
             lk_sync_reset();
             g_wm_proc    = f.p;
             g_lk_sync_do = leg == 0 ? wm_dup_passed : wm_hop_twice;
-            rc = handle_lock_sync_file(f.p, f.sp[a], DEV_LOCK_SYNC_RELEASE, false);
+            rc = handle_lock_sync_file(f.p, f.sp[a], DEV_LOCK_SYNC_RELEASE);
             if (leg == 1 && g_wm_got == 7) f.fd[c] = 7;
         }
         u32  syncs = g_lk_sync_n;
