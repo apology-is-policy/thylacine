@@ -30,6 +30,7 @@ in bin/diorama
 in bin/imperium
 in bin/power-key
 in bin/cardfs
+in bin/card-notice
 in bin/board-owner
 in bin/fshalt
 in bin/ut
@@ -284,8 +285,18 @@ out /storm/
 out /webkit/
 out /etc/fonts/
 out /lib/font/
+out /usr/bin/fc-cache
+out /usr/bin/fc-cat
+out /usr/bin/fc-conflist
+out /usr/bin/fc-genconf
+out /usr/bin/fc-list
 out /usr/bin/fc-match
+out /usr/bin/fc-pattern
+out /usr/bin/fc-query
+out /usr/bin/fc-scan
+out /usr/bin/fc-validate
 out /usr/share/fontconfig/
 out /usr/share/xml/fontconfig/
 out /var/icu_tests/
 out /var/lib_tests/
+out /var/testdata/

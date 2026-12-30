@@ -1,13 +1,20 @@
-//! Private RAM programs, never selected by Warden's installed entry.
-//! BOARD-STORAGE-DESIGN §11. The comparison entries share a read-only
+//! Private RAM and guest programs, never selected by Warden's installed entry.
+//! BOARD-STORAGE-DESIGN §§11–12. The comparison entries share a read-only
 //! server lifetime. The diagnostic cannot start cardfs.
+
+#[path = "pool.rs"]
+mod pool;
+pub use pool::qemu_owner_card;
 
 use super::libthyla_rs;
 use super::{
     board, card, driver_command, spawn_driver, start_required, stop_required, Hardware,
     READY_POLL_MS,
 };
-use super::{monotonic_ns, sleep, Child, Duration, File, PollEvents, PollSet, PollTimeout, Stdio};
+// Deadlines and rollback detection can take adjacent samples. Always
+// order the counter here, including when ordered-counter is disabled.
+use libthyla_rs::time::ordered_monotonic_ns;
+use super::{sleep, Child, Duration, File, PollEvents, PollSet, PollTimeout, Stdio};
 use super::{Read, Write};
 use alloc::string::String;
 use libdriver::supervise::READY_WAIT_MS;
@@ -34,21 +41,27 @@ impl Watch {
         self.0.as_mut().ok_or("lost child")
     }
 
-    fn ended(&mut self) -> Result<bool> {
+    // A nonzero exit is still a positive reap. Preserve that distinction
+    // when waiting for a refusing owner to finish its diagnostic.
+    fn completion(&mut self) -> Result<Option<bool>> {
         match self.child()?.try_wait() {
-            Ok(None) => Ok(false),
+            Ok(None) => Ok(None),
             Ok(Some(status)) => {
                 self.0.take();
-                if status.success() {
-                    Ok(true)
-                } else {
-                    Err("child failed")
-                }
+                Ok(Some(status.success()))
             }
             Err(_) => {
                 self.0.take();
                 Err("cannot track child")
             }
+        }
+    }
+
+    fn ended(&mut self) -> Result<bool> {
+        match self.completion()? {
+            None => Ok(false),
+            Some(true) => Ok(true),
+            Some(false) => Err("child failed"),
         }
     }
 
@@ -79,7 +92,7 @@ struct Deadline {
 
 impl Deadline {
     fn new(ms: u64) -> Result<Self> {
-        let last = monotonic_ns();
+        let last = ordered_monotonic_ns();
         if last == 0 {
             return Err("no monotonic clock");
         }
@@ -90,9 +103,12 @@ impl Deadline {
     }
 
     fn left(&mut self) -> Result<u32> {
-        let now = monotonic_ns();
-        if now < self.last || now >= self.end {
-            return Err("board deadline expired or clock lost");
+        let now = ordered_monotonic_ns();
+        if now < self.last {
+            return Err("board clock lost or reversed");
+        }
+        if now >= self.end {
+            return Err("board deadline expired");
         }
         self.last = now;
         Ok((self.end - now).div_ceil(MS).min(u64::from(READY_POLL_MS)) as u32)
@@ -116,6 +132,19 @@ fn exchange(
     reply: Reply,
     record: Option<(&mut File, u64)>,
     withdrawn: Option<&File>,
+    live: impl FnMut() -> Result<()>,
+) -> Result<Option<[&'static str; 3]>> {
+    receive(&mut PollSet::with_capacity(2), until, output, reply, record, withdrawn, live)
+}
+
+// The writable QEMU watcher keeps one poll set for its lifetime.
+fn receive(
+    ps: &mut PollSet,
+    until: &mut Deadline,
+    output: &mut File,
+    reply: Reply,
+    record: Option<(&mut File, u64)>,
+    withdrawn: Option<&File>,
     mut live: impl FnMut() -> Result<()>,
 ) -> Result<Option<[&'static str; 3]>> {
     let (mut expected, closed): (&[u8], _) = match reply {
@@ -126,7 +155,6 @@ fn exchange(
     let mut record = record;
     let mut receiver = emc1::Receiver::default();
     let mut words = None;
-    let mut ps = PollSet::with_capacity(2);
     loop {
         live()?;
         let ms = until.left()?;
@@ -223,21 +251,28 @@ fn finish_report(owner: &mut Watch, output: &File) -> Result<()> {
     {
         return Ok(());
     }
+    wait_for_report(owner)
+}
+
+// Only after the server is gone. An owner that withdrew stdout is
+// allowed to finish its diagnostic. A blocked console cannot delay
+// withdrawal. Losing the wait consumes the PID even during this grace.
+fn wait_for_report(owner: &mut Watch) -> Result<()> {
     let mut until = Deadline::new(1_000)?;
     // Bound attempts as well as time, even on repeated early wakeups.
     for _ in 0..1_000u32.div_ceil(READY_POLL_MS) {
-        if owner.ended()? {
+        if owner.completion()?.is_some() {
             return Ok(());
         }
         let ms = until.left()?;
         sleep(Duration::from_millis(u64::from(ms))).map_err(|_| "owner wait failed")?;
-        let now = monotonic_ns();
+        let now = ordered_monotonic_ns();
         if now <= until.last {
             return Err("owner wait clock stalled");
         }
         until.last = now;
     }
-    owner.ended()?;
+    owner.completion()?;
     Ok(())
 }
 
@@ -252,7 +287,7 @@ fn ask() -> Result<()> {
         b.grant.dma_max
     );
     let mut start = Deadline::new(READY_WAIT_MS)?;
-    let child = spawn_driver(&b.driver, &b.grant, false, &["ask-only".into()])
+    let child = spawn_driver(&b.driver, &b.grant, false, &["ask-only".into()], None)
         .map_err(|_| "cannot start board diagnostic")?;
     with_owner(child, |owner, stdout| {
         exchange(&mut start, stdout, Reply::OwnerReady, None, None, || {
@@ -274,6 +309,10 @@ fn ask() -> Result<()> {
 }
 
 pub fn ask_only() -> i64 {
+    if super::notice::admit(super::notice::Profile::NoCard).is_err() {
+        say!("warden: wrong private card notice profile");
+        return 1;
+    }
     match ask() {
         Ok(()) => 0,
         Err(why) => {
@@ -290,15 +329,18 @@ fn quiet(output: &File) -> Result<()> {
 // EOF revokes the record even while the owner is still alive. Any
 // other event outside an exchange is an error too.
 fn watch_output(output: &File, timeout: PollTimeout) -> Result<()> {
-    let mut ps = PollSet::with_capacity(1);
+    watch_on(&mut PollSet::with_capacity(1), output, timeout)
+}
+
+fn watch_on(ps: &mut PollSet, output: &File, timeout: PollTimeout) -> Result<()> {
+    ps.clear();
     ps.add(output, PollEvents::READ);
-    if ps
-        .poll(timeout)
-        .map_err(|_| "owner poll failed")?
-        .next()
-        .is_some()
-    {
-        return Err("unexpected owner output");
+    if let Some(event) = ps.poll(timeout).map_err(|_| "owner poll failed")?.next() {
+        return Err(if event.is_hup() {
+            "owner closed stdout"
+        } else {
+            "unexpected owner output"
+        });
     }
     Ok(())
 }
@@ -306,11 +348,15 @@ fn watch_output(output: &File, timeout: PollTimeout) -> Result<()> {
 // The sole writer has no requests outstanding. Refuse unsolicited output
 // before asking for a fresh observation. Even if the owner dies between
 // the poll and write, the native runtime masks the pipe note (EPIPE).
-fn confirm(
+fn confirm(owner: &mut Watch, output: &mut File, live: impl FnMut() -> Result<()>) -> Result<()> {
+    confirm_time(owner, output, live).map(|_| ())
+}
+
+fn confirm_time(
     owner: &mut Watch,
     output: &mut File,
     mut live: impl FnMut() -> Result<()>,
-) -> Result<()> {
+) -> Result<u64> {
     let mut until = Deadline::new(SAME_WAIT_MS)?;
     owner.live()?;
     live()?;
@@ -330,27 +376,13 @@ fn confirm(
     live()?;
     owner.live()?;
     until.left()?;
-    Ok(())
+    Ok(until.last)
 }
 
-fn compare<const EMULATED_OWNER: bool>() -> Result<()> {
-    // The calling example fixes the choice at link time. Never fall
-    // through from failed physical discovery to a simulated provider.
-    let (provider, slot, die) = if EMULATED_OWNER {
-        board::owner_rehearsal(&Hardware)?
-    } else {
-        let (owner, slot) = board::comparison(&Hardware)?;
-        (owner, slot, false)
-    };
-    let &[(base, 0x100)] = slot.grant.mmio.as_slice() else {
-        return Err("bad slot grant");
-    };
-
-    // No ordinary binds, bus drivers or restarts in this RAM image.
-    // Reverse drop order on failure stops the consumer before its owner.
-    let (key, empty) = card::shutdown()?;
-    let mut keeper = Watch::new(start_required(&key, &empty, &[]).ok_or("no shutdown keeper")?);
-    let (mut reader, writer) = libthyla_rs::process::pipe().map_err(|_| "cannot make EMC1 pipe")?;
+fn launch_owner<const EMULATED_OWNER: bool>(
+    provider: &board::Binding,
+) -> Result<(Child, File, Deadline)> {
+    let (reader, writer) = libthyla_rs::process::pipe().map_err(|_| "cannot make EMC1 pipe")?;
     let mut cmd = driver_command(
         &provider.driver,
         &provider.grant,
@@ -373,9 +405,30 @@ fn compare<const EMULATED_OWNER: bool>() -> Result<()> {
         );
     }
     cmd.stdin(Stdio::Piped).inherit_fd(writer.as_raw_fd());
-    let mut start = Deadline::new(READY_WAIT_MS)?;
+    let start = Deadline::new(READY_WAIT_MS)?;
     let child = cmd.spawn().map_err(|_| "cannot start owner")?;
     drop(writer);
+    Ok((child, reader, start))
+}
+
+fn compare<const EMULATED_OWNER: bool>() -> Result<()> {
+    // The calling example fixes the choice at link time. Never fall
+    // through from failed physical discovery to a simulated provider.
+    let (provider, slot, die) = if EMULATED_OWNER {
+        board::owner_rehearsal(&Hardware)?
+    } else {
+        let (owner, slot) = board::comparison(&Hardware)?;
+        (owner, slot, false)
+    };
+    let &[(base, 0x100)] = slot.grant.mmio.as_slice() else {
+        return Err("bad slot grant");
+    };
+
+    // No ordinary binds, bus drivers or restarts in this RAM image.
+    // Reverse drop order on failure stops the consumer before its owner.
+    let (key, empty) = card::shutdown()?;
+    let mut keeper = Watch::new(start_required(&key, &empty, &[], None).ok_or("no shutdown keeper")?);
+    let (child, mut reader, mut start) = launch_owner::<EMULATED_OWNER>(&provider)?;
     with_owner(child, |owner, output| {
         let words = exchange(
             &mut start,
@@ -416,7 +469,7 @@ fn serve_read(
     let mut witness = witness;
     let mut probe = Deadline::new(READY_WAIT_MS)?;
     let mut server = Watch::new(
-        spawn_driver(&slot.driver, &slot.grant, false, &words)
+        spawn_driver(&slot.driver, &slot.grant, false, &words, None)
             .map_err(|_| "cannot start cardfs")?,
     );
     // Take stdout only. The server Watch retains the unique stdin
@@ -448,7 +501,7 @@ fn serve_read(
         })?;
     }
     drop(ready);
-    let mut last = monotonic_ns();
+    let mut last = ordered_monotonic_ns();
     if last < probe.last {
         return Err("card watch lost its clock");
     }
@@ -459,7 +512,7 @@ fn serve_read(
     if unsafe { libthyla_rs::t_close(1) } < 0 {
         return Err("cannot close publication pipe");
     }
-    let published = monotonic_ns();
+    let published = ordered_monotonic_ns();
     if published < last {
         return Err("card publication lost its clock");
     }
@@ -486,7 +539,7 @@ fn serve_read(
                     }
                     Ok(())
                 })?;
-                let now = monotonic_ns();
+                let now = ordered_monotonic_ns();
                 if now < last {
                     return Err("card challenge lost its clock");
                 }
@@ -500,7 +553,7 @@ fn serve_read(
             sleep(Duration::from_millis(u64::from(READY_POLL_MS)))
                 .map_err(|_| "card watch failed")?;
         }
-        let now = monotonic_ns();
+        let now = ordered_monotonic_ns();
         if now <= last {
             return Err("card watch clock stalled");
         }
@@ -520,6 +573,10 @@ fn serve_read(
 /// For the dedicated RAM comparison client only. Neither installed
 /// Warden nor the diagnostic selects this path. No writable mode.
 pub fn read_only() -> i64 {
+    if super::notice::admit(super::notice::Profile::Comparison).is_err() {
+        say!("warden: wrong private card notice profile");
+        return 1;
+    }
     match compare::<false>() {
         Ok(()) => 0,
         Err(why) => {
@@ -532,6 +589,10 @@ pub fn read_only() -> i64 {
 /// Exercise the record, stdin challenges and withdrawal with a fake
 /// firmware transport. The actual owner example has no hardware.
 pub fn qemu_owner_read_only() -> i64 {
+    if super::notice::admit(super::notice::Profile::Comparison).is_err() {
+        say!("warden: wrong private card notice profile");
+        return 1;
+    }
     say!("warden: QEMU ONLY owner rehearsal");
     match compare::<true>() {
         Ok(()) => 0,
@@ -545,7 +606,7 @@ pub fn qemu_owner_read_only() -> i64 {
 fn rehearse() -> Result<()> {
     let slot = board::rehearsal(&Hardware)?;
     let (key, empty) = card::shutdown()?;
-    let mut keeper = Watch::new(start_required(&key, &empty, &[]).ok_or("no shutdown keeper")?);
+    let mut keeper = Watch::new(start_required(&key, &empty, &[], None).ok_or("no shutdown keeper")?);
     let words = [
         "emmc2-hz=100000000-100000000".into(),
         "emmc2-io-mv=3300".into(),
@@ -556,6 +617,10 @@ fn rehearse() -> Result<()> {
 
 /// For the emulator's comparison client alone. No mailbox or write access.
 pub fn qemu_read_only() -> i64 {
+    if super::notice::admit(super::notice::Profile::Comparison).is_err() {
+        say!("warden: wrong private card notice profile");
+        return 1;
+    }
     say!("warden: QEMU ONLY read rehearsal, synthetic 100 MHz and 3.3 V");
     match rehearse() {
         Ok(()) => 0,

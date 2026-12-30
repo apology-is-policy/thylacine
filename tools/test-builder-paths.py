@@ -83,7 +83,8 @@ class Bench:
         self.names = cut(sh, '\nHOME_REAL="', "\nrust_source_names() {")[:-len("rust_source_names() {")] + cut(sh, "\nrust_source_names() {", "\n}\n")
         self.look = cut(sh, "\nno_builder_paths() {", "\n}\n") + cut(sh, "\npeople_image() {", "\n}\n")
         self.ramfs = cut(sh, '\n    people_image ramfs "$ramfs_src"', "|| exit 1\n")
-        self.sysroot = cut(sh, "\nsysroot_is_stale() {", "\n}\n")
+        # What it is built from is test-build-inputs.py's question.
+        self.sysroot = cut(sh, "\nsysroot_is_stale() {", "\n}\n") + "sysroot_made_of() { echo made; }\n"
         self.sysroot_says = cut(sh, "\n    printf '%s\\n' \"${SOURCE_NAMES[", '.source-names"\n')
         self.disk_of = cut(sh, "\ndisk_of() {", "\n}\n")
         ways = self.disk_of + "".join(cut(sh, f"\n    {way}() {{", "\n    }\n") for way in ("on_disk", "pool_put", "pool_write"))
@@ -140,9 +141,11 @@ def maps(b, out, option="-ffile-prefix-map="):
 
 
 def writers(sh):
-    """[(how the path of a write into the pool begins, what the build asks before it)], by the script's indentation."""
+    """[(how the path of a write into the pool begins, what the build asks before it)], by the script's indentation. Where
+    a loop's variable stands behind the first of it, one for each of the loop's words."""
     asked, found = [], []
-    for line in re.sub(r"(?m)\s*\\\n\s*|\s+#.*$", " ", cut(sh, "\npopulate_stratum_pool() {", "\n}\n")).splitlines():
+    lines = re.sub(r"(?m)\s*\\\n\s*|\s+#.*$", " ", cut(sh, "\npopulate_stratum_pool() {", "\n}\n")).splitlines()
+    for at, line in enumerate(lines):
         if m := re.match(r" *if (.*); then *$", line):
             asked.append(m.group(1))
         elif re.match(r" *else *$", line):
@@ -151,8 +154,12 @@ def writers(sh):
             raise SystemExit(f"test-builder-paths.py: not known: {line.strip()}")
         elif re.match(r" *fi *$", line):
             asked.pop()
-        elif m := re.search(r'\bpool_(?:write|put "[^"]*") "?(/[^" $]*)', line):
-            found.append((m.group(1), list(asked)))
+        elif m := re.search(r'\bpool_(?:write|put "[^"]*") "?(/[^" $]*)(?:\$(\w+))?', line):
+            words = words_of(m.group(2), lines, at, None) if m.group(2) else [""]
+            if words is None or "x" in words:
+                words = [""]
+            # A bare "/", which every path begins with, says nothing about any of them.
+            found.extend((m.group(1) + word, list(asked)) for word in words if m.group(1) + word != "/")
     return found
 
 
@@ -373,6 +380,7 @@ def cases(files):
     def sysroot():
         """Made here, then asked of: by the same tree, by the same without links, with another name, and without its note."""
         body = ('sysroot=$BUILD_DIR/sysroot; mkdir -p "$sysroot/lib"; touch "$sysroot"/lib/lib{c,clang_rt.builtins,clang_rt.builtins_pic}.a\n'
+                'echo made > "$sysroot/.made-of"; echo sum > "$sysroot/.headers"; mkdir -p "$REPO_ROOT/usr/lib/libt/include/thyla" "$sysroot/include/thyla"\n'
                 'export POUCH_CC=/none; ask() { if sysroot_is_stale; then echo "$1 stale"; else echo "$1 fresh"; fi; }\n'
                 + b.sysroot_says + 'touch "$sysroot/.complete"; ask same\nHOME=$HOME_REAL REPO_ROOT=$REPO_REAL\n' + b.names + "ask moved\n"
                 'SOURCE_NAMES[3]="${SOURCE_NAMES[3]}s"; ask renamed; ' + b.names + 'rm "${sysroot:?}/.source-names"; ask none')

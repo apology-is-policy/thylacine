@@ -219,6 +219,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "card-notice"
+version = "0.1.0"
+dependencies = [
+ "libthyla-rs",
+]
+
+[[package]]
 name = "cardfs"
 version = "0.1.0"
 dependencies = [
@@ -1074,6 +1081,7 @@ dependencies = [
 name = "lictor"
 version = "0.1.0"
 dependencies = [
+ "card-notice",
  "cornucopia",
  "libdriver",
  "libhalcyon",
@@ -2099,6 +2107,7 @@ dependencies = [
 name = "tapestryd"
 version = "0.1.0"
 dependencies = [
+ "card-notice",
  "cartoon",
  "libdriver",
  "libhalcyon",

@@ -262,6 +262,9 @@ past its deadline (`tools/interactive/ls-gpu-gap-late.exp`).
 `THYLACINE_TEST_SET_ASIDE=1` appends `thylacine.test-set-aside`, which has a test-mode
 Lictor take one free of its first retire as refused
 (`tools/interactive/ls-gpu-set-aside.exp`).
+`THYLACINE_TEST_CARD_LOSS_AFTER=N` appends `thylacine.test-card-loss-after=N`, which has a
+test-mode Lictor with no card's notice make itself one and end it N seconds behind its start
+(`tools/interactive/ls-gfx-card-lost.exp`, `ls-gfx-console-card-lost.exp`, `ls-graphical-sak-card-lost.exp`; [[sub-lictor]]).
 `THYLACINE_TEST_DEAF_INPUT=1` appends `thylacine.test-deaf-input`, which has a test-mode
 Lictor switch off the interrupts of its input devices
 (`tools/interactive/ls-graphical-keys-deaf.exp`).

@@ -11,6 +11,7 @@ pinned-by:
   - "docs/TOOLING.md §10"
 mirrors:
   - "tools/board-boots.py (EXTINCTION: and the success line -- how a boot on a changed board ends)"
+  - "tools/board-owner-boots.py (EXTINCTION: only -- an extinction is a fault in every start over a written card)"
   - "tools/interactive/ls-halcyon-modes.exp (EXTINCTION: only — modal status and focus witness)"
   - "tools/interactive/ls-halcyon-hidden-storage.exp"
   - "tools/interactive/tapestry-storage.exp (EXTINCTION: only -- an SDL program and the storage probe, and who pays for their pixels)"
@@ -48,11 +49,15 @@ mirrors:
   - "tools/interactive/ls-halcyon-scale-session.exp (EXTINCTION: only)"
   - "tools/interactive/ls-halcyon-scale-fitted.exp (EXTINCTION: only)"
   - "tools/interactive/ls-halcyon-login-close.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-halcyon-login-keys.exp (EXTINCTION: only -- what is typed while the welcome is built)"
   - "tools/interactive/ls-gfx-console-close.exp (EXTINCTION: only)"
   - "tools/interactive/ls-gpu-dead.exp (EXTINCTION: only -- the dead-engine witness)"
   - "tools/interactive/ls-graphical-sak-dead.exp (EXTINCTION: only -- the dead-engine seat witness)"
   - "tools/interactive/ls-graphical-sak-chained.exp (EXTINCTION: only -- two takeover waits in series, ended by the bound from the chord)"
   - "tools/interactive/ls-graphical-sak-blank.exp (EXTINCTION: only -- a restore that gives the compositor's frame up, told to the compositor)"
+  - "tools/interactive/card-lost.tcl (EXTINCTION: only -- what ls-gfx-card-lost, ls-gfx-console-card-lost and ls-graphical-sak-card-lost share)"
+  - "tools/interactive/ls-gfx-card-lost.exp (EXTINCTION: only -- the normal session's strip for two lost disks)"
+  - "tools/interactive/ls-graphical-sak-card-lost.exp (EXTINCTION: only -- the disks lost under a standing prompt)"
   - "tools/interactive/ls-gpu-sever.exp (EXTINCTION: only -- a latched gpu client ends the compositor's loop)"
   - "tools/interactive/ls-gpu-sever-boot.exp (EXTINCTION: only -- a compositor that dies under joey's boot check)"
   - "tools/interactive/ls-gpu-gap-late.exp (EXTINCTION: only -- a device that answers every command between two compositors late)"
@@ -130,6 +135,7 @@ mirrors:
   - "tools/interactive/ls-halcyon-manual.exp (EXTINCTION: only — the Operator's Manual's Halcyon tasks on the default image)"
   - "tools/interactive/ls-jsc.exp (EXTINCTION: only — the JIT write thunk's out-of-bounds legs)"
   - "tools/interactive/ls-curl.exp (EXTINCTION: only — curl on the device's network)"
+  - "tools/interactive/ls-webkit.exp (EXTINCTION: only — curl on the device's network)"
   - "tools/interactive/ls-libs.exp (EXTINCTION: only — the browser library tests' gate)"
   - "tools/interactive/ls-logout.exp (EXTINCTION: only — what a logout ends)"
   - "tools/interactive/ls-descriptors.exp (EXTINCTION: only — the native descriptor witnesses' gate)"
@@ -189,11 +195,12 @@ literals:
 literal-scan:
   - "tools"
 literal-mentions:
+  - "tools/test-board-owner-boots.py (a made-up machine says it to tools/board-owner-boots.py)"
   - "tools/warp-host.sh (a usage comment)"
   - "tools/interactive/go8d.exp (a prose note)"
   - "tools/check-console-lines.py (exempts the base line by its text; a reword only drops the exemption, and the check then fails)"
 created: 2026-08-01
-updated: 2026-12-26
+updated: 2026-12-29
 ---
 ## The surface
 
@@ -644,6 +651,11 @@ session. It is a new mirror of the unchanged prefix.
 
 The opt-in `ls-ut-paste` scenario fails on `EXTINCTION:` during its probe's run. It is a
 new mirror of the unchanged prefix.
+
+### Login-keys consumer (December 29)
+
+The `ls-halcyon-login-keys` scenario fails on `EXTINCTION:` at every wait of its
+session. It is a new mirror of the unchanged prefix.
 
 ### Session-account consumer (November 4)
 

@@ -9,10 +9,18 @@
 
 #define T_WALK_OPEN_FROM_ROOT (-1L)
 #define T_OREAD    0u
+#define T_OWRITE   1u
 #define T_ORDWR    2u
+#define T_RIGHT_WRITE     (1u << 1)
 #define T_CAP_HW_CREATE   (1UL << 0)
 #define T_CAP_CSPRNG_READ (1UL << 2)
+#define T_CAP_POWER       (1UL << 15)
+#define T_CAP_TCB_DIAL    (1UL << 16)
 #define T_SPAWN_PERM_MAY_POST_SERVICE 1u
+#define T_SPAWN_PERM_SEAT_MANAGER 2u
+#ifndef THYLA_BOOT_PROBES
+#define THYLA_BOOT_PROBES 0
+#endif
 #define T_SPAWN_EXT_ACCOUNT 8u
 struct t_stat { unsigned char qid_type; };
 struct t_sys_spawn_args {
@@ -26,7 +34,7 @@ enum { HANDLES = 32 };
 static const char *handle[HANDLES];     /* what each is, NULL for one that is closed */
 static const char *line, *fails;        /* the command line, and the step that is refused */
 static size_t line_at, line_len;        /* line_len: for a line with a NUL in it, 0 for any other */
-static int wanted, bad;
+static int wanted, bad, pipes;           /* pipes: how many were made: the Warden's second is the card's news */
 static char said[1 << 13];
 static long g_services_account = 5;
 static unsigned long long g_services_incarnation = 77;
@@ -44,6 +52,7 @@ static long t_open(long at, const char *path, size_t len, unsigned mode) {
     if (at != T_WALK_OPEN_FROM_ROOT || strlen(path) != len) bad = 1;
     if (!strcmp(path, "/hw/chosen/bootargs")) { line_at = 0; return give("line"); }
     if (!strcmp(path, "/srv/card") && mode == T_ORDWR) return give("conn");
+    if (!strcmp(path, "/dev/null")) return give(mode == T_OWRITE ? "null:write" : mode == T_ORDWR ? "null" : "null:?");
     return -2;
 }
 static long t_read(long h, void *buf, size_t n) {
@@ -88,18 +97,35 @@ static long sysdisk_is_ours(long root, char its[SYSDISK_TEXT]) {
     return fails && !strcmp(fails, "compare") ? -1 : 13;
 }
 static int t_pipe(long *rd, long *wr) {
-    long r = give("out"), w = r < 0 ? r : give("in");
+    int news = pipes++ == 1;
+    long r = give(news ? "news" : "out"), w = r < 0 ? r : give(news ? "news-in" : "in");
     if (w < 0) { if (r >= 0) (void)t_close(r); return -24; }
     *rd = r; *wr = w;
     return 0;
 }
+static long t_dup(long h, unsigned long rights) {
+    if (h < 0 || !handle[h] || strcmp(handle[h], "console")) return -9;
+    return give(rights == T_RIGHT_WRITE ? "console:write" : "console:?");
+}
+static int pivoted;
 static long t_spawn_full_argv(const struct t_sys_spawn_args *a) {
     const char *argv = (const char *)a->argv_data_va;
     const unsigned int *fd = (const unsigned int *)a->fd_list_va;
     unsigned int words = 0;
     const struct joey_service_record *rec = (const struct joey_service_record *)a;
-    if (a->name_len != 8 || memcmp((const char *)a->name_va, "stratumd", 8) || a->perm_flags != T_SPAWN_PERM_MAY_POST_SERVICE ||
-        a->ext_flags != T_SPAWN_EXT_ACCOUNT || rec->acct.account_h != 5 || rec->acct.incarnation != 77) bad = 1;
+    /* Behind the pivot joey stands in "/": what is in /bin has no other name than its path there, and before it none is asked for by path. */
+    const int by_path = a->name_len > 5 && !memcmp((const char *)a->name_va, "/bin/", 5);
+    if (by_path != pivoted) { say("spawn of a program that is not found\n"); return -2; }
+    const int helper = a->name_len == 16 && !memcmp((const char *)a->name_va, "/bin/card-notice", 16);
+    const int warden = a->name_len == 6 && !memcmp((const char *)a->name_va, "warden", 6);
+    if (helper) {
+        if (a->perm_flags || a->ext_flags || a->cap_mask) bad = 1;
+    } else {
+        if (!warden && (a->name_len != 8 || memcmp((const char *)a->name_va, "stratumd", 8))) bad = 1;
+        if (a->perm_flags != (T_SPAWN_PERM_MAY_POST_SERVICE | (warden ? T_SPAWN_PERM_SEAT_MANAGER : 0u)) ||
+            a->ext_flags != T_SPAWN_EXT_ACCOUNT || rec->acct.account_h != 5 || rec->acct.incarnation != 77) bad = 1;
+        if (warden && a->cap_mask != (T_CAP_HW_CREATE | T_CAP_CSPRNG_READ | T_CAP_POWER | T_CAP_TCB_DIAL)) bad = 1;
+    }
     say("spawn");
     for (unsigned int i = 0; i < a->argv_data_len; i += (unsigned)strlen(argv + i) + 1, words++) say(" %s", argv + i);
     if (argv[a->argv_data_len - 1] || words != a->argc) say(" (%u words, not %u)", words, a->argc);
@@ -108,6 +134,7 @@ static long t_spawn_full_argv(const struct t_sys_spawn_args *a) {
     say("%s%s\n", a->cap_mask & T_CAP_CSPRNG_READ ? ", random" : "", a->cap_mask & T_CAP_HW_CREATE ? ", hardware" : "");
     return fails && !strcmp(fails, "spawn") ? -12 : 40;
 }
+static int g_joey_daemon_overflow;
 static void joey_daemon_record(long pid, const char *who) { say("  is %s\n", who); if (pid != 40) bad = 1; }
 static void joey_put_line(const char *const *parts, size_t count) { for (size_t i = 0; i < count; i++) say("%s", parts[i]); }
 static const char *itoa_dec(long v, char *b, size_t n) { snprintf(b, n, "%ld", v); return b; }
@@ -165,7 +192,7 @@ static void every_line(void) {
 /* The start up to the pool's stratumd; what it holds at the end stands behind it. */
 static void run(const char *name, int image, const char *words, const char *refused, const char *want) {
     struct disks_up up;
-    memset(handle, 0, sizeof(handle)); said[0] = 0; line = words; wanted = image; fails = refused;
+    memset(handle, 0, sizeof(handle)); said[0] = 0; line = words; wanted = image; fails = refused; pipes = 9;
     int is = disks_start(&up);
     if (is == 0) {
         if (up.pool_rd < 0 || (up.sys_root >= 0) != image || (image && (up.text_len != 13 || memcmp(up.text, "of this build", 13)))) say("handed on wrongly\n");
@@ -176,6 +203,30 @@ static void run(const char *name, int image, const char *words, const char *refu
         say("\n");
     }
     if (is != 0 && is != -1) bad = 1;
+    if (strcmp(said, want)) { bad = 1; fprintf(stderr, "FAIL %s:\n%s---- meant:\n%s", name, said, want); }
+}
+
+/* The start of the Warden, and what joey has then; and the console's helper behind the boot. */
+static void news(const char *name, int image, const char *words, const char *refused, long pid, const char *want) {
+    memset(handle, 0, sizeof(handle)); said[0] = 0; line = words; wanted = image; fails = refused; pipes = 0; g_card_notice = -1; g_joey_daemon_overflow = refused && !strcmp(refused, "-full");
+    long rd = -1, is = warden_start(&rd);
+    if (is != pid) { bad = 1; fprintf(stderr, "FAIL %s: the Warden is %ld and not %ld\n", name, is, pid); }
+    if (is > 0) {
+        say("holds");
+        for (int i = 0; i < HANDLES; i++) if (handle[i]) say(" %s", handle[i]);
+        say("\n");
+        if ((rd < 0 || strcmp(handle[rd], "out")) || (g_card_notice >= 0 && strcmp(handle[g_card_notice], "news"))) say("handed on wrongly\n");
+        (void)t_close(rd);
+        long console = give("console");
+        if (refused && *refused == '-') fails = refused + 1;
+        pivoted = 1;
+        card_notice_start(console);
+        pivoted = 0;
+        if (g_card_notice != -1) say("the reader is still named\n");
+        say("holds");
+        for (int i = 0; i < HANDLES; i++) if (handle[i]) say(" %s", handle[i]);
+        say("\n");
+    }
     if (strcmp(said, want)) { bad = 1; fprintf(stderr, "FAIL %s:\n%s---- meant:\n%s", name, said, want); }
 }
 
@@ -277,6 +328,34 @@ int main(void) {
     run("one disk, and its stratumd does not start", 0, "thylacine.pool-disk=7", "spawn", "spawn stratumd /dev/virtio-blk/7" POOL_TAIL
         "  has in in in, random, hardware\njoey: stratumd-boot t_spawn_full_argv FAILED\nholds\n");
     run("no pipe", 1, "thylacine.pool-disk=31 thylacine.system-disk=23", "in", NO("its server does not start"));
+
+    /* Who is told when the card goes, and how. */
+#if THYLA_BOOT_PROBES
+#define FIXTURES " --with-fixtures"
+#else
+#define FIXTURES ""
+#endif
+#define WARDEN(word, has) "spawn warden" FIXTURES word "\n  has null in null" has ", random, hardware\n"
+    static const char quiet[] = WARDEN("", "") "holds out\nholds console\n";
+#define ARMED WARDEN(" card-notice=3,4", " news news-in") "holds out news\n"
+#define HELPER "spawn card-notice\n  has news console:write null:write\n"
+#define UNTOLD "joey: card-notice did not start: the console will not say it when the card's disks go\nholds console\n"
+    news("news of a card", 1, good, NULL, 40, ARMED HELPER "  is card-notice\nholds console\n");
+    news("news of a card, the words the other way round", 1, "thylacine.pool-disk=card/3 c thylacine.system-disk=card/2", NULL, 40, ARMED HELPER "  is card-notice\nholds console\n");
+    news("no news of a card without the image", 0, good, NULL, 40, quiet);
+    static const char *const elsewhere[] = {
+        "", "quiet", "thylacine.pool-disk=31 thylacine.system-disk=23", "thylacine.system-disk=card/2", "thylacine.pool-disk=card/3",
+        "thylacine.system-disk=card/3 thylacine.pool-disk=card/2", "thylacine.system-disk=2 thylacine.pool-disk=3",
+        "thylacine.system-disk=card/2 thylacine.pool-disk=card/3 thylacine.pool-disk=card/3", "thylacine.system-disk=card/2 thylacine.pool-disk=card/4",
+    };
+    for (size_t i = 0; i < sizeof(elsewhere) / sizeof(elsewhere[0]); i++) news(elsewhere[i], 1, elsewhere[i], NULL, 40, quiet);
+    news("no pipe for the Warden", 1, good, "in", -2, "joey: warden readiness pipe FAILED\n");
+    news("no pipe for the news", 1, good, "news-in", -2, "joey: the pipe that tells of the card's end FAILED\n");
+    news("a Warden that does not start", 1, good, "spawn", -12, WARDEN(" card-notice=3,4", " news news-in"));
+    news("a table with no place for the helper", 1, good, "-full", 40, ARMED HELPER "  is card-notice\njoey: the daemon registry is full with card-notice: bump JOEY_DAEMON_MAX\nholds console\n");
+    news("a helper that does not start", 1, good, "-spawn", 40, ARMED HELPER UNTOLD);
+    news("a helper without a console", 1, good, "-console:write", 40, ARMED UNTOLD);
+    news("a helper without its third", 1, good, "-null:write", 40, ARMED UNTOLD);
 
     /* A lever is a word of its own, once or more often. */
     static const struct { const char *line; int is; } lever[] = {

@@ -18,7 +18,7 @@ updated: 2026-12-29
 
 Lictor tells the compositor when one of its answers changed (`/srv/lictor/news`,
 sub-lictor "News"), and the serve loop asks only then. A `lictor::proxy::news::Watch`
-for SEAT, INPUT and GPU is one more descriptor in the poll, after the
+for SEAT, INPUT, GPU and CARD is one more descriptor in the poll, after the
 interaction watches (`interaction_ready` finds its own by descriptor; the static
 bound counts it). Each pass ORs `take()` into `pending`: SeatState only on SEAT;
 the three input drains only on INPUT (an empty drain did nothing anyway); on GPU,
@@ -203,8 +203,10 @@ series against a server, an account and the kernel's own rounding, on every buil
 
 A fresh live kernel peer matching the declared session may select HIO1 on one
 unused ctl fid. The normal compositor owner orders terminal snapshots, focus
-loss, retirement, reset and HIA decisions in one bounded 64-record journal per
-connection. At most one read parks on that fid. Clunk/reset/disconnect removes
+loss, retirement, reset and HIA decisions in one bounded journal per connection,
+which merges what nobody has read yet (libhalcyon's `Journal`): every tile whose
+foreground job changes adds to it, as often as a program likes, with the clipboard on
+or off. A stream that finds no room for it is refused with ENOMEM. At most one read parks on that fid. Clunk/reset/disconnect removes
 it; flush cancels the pending tag. Overflow poisons all unread history and clears
 that connection's published contexts. Exact HIA retries use the existing cached
 decision and never repeat kernel ACK/CHECK. Kernel generation zero is the initial
@@ -2193,7 +2195,7 @@ the leaf and the first token is stale.
 **Spend = `create W H claim=<32 hex>`** (the surface ctl's create arm).
 Syntax first: exactly 32 hex digits, and `claim=` beside any role but
 content is E_INVAL for every peer -- judged BEFORE the renderer gate; past
-the gate the typed `Host` enum (`Content { claim } | Chrome { bind } | Menu
+the gate the typed `Host` enum (`Content { claim, takes_focus } | Chrome { bind } | Menu
 | Status`, which replaced the three loose create parameters) cannot carry a
 claim on a never-hosted class. At the host step, after the weave allocation
 (a failed alloc spends nothing), `Layout::consume_claim` finds the EMPTY
@@ -2890,6 +2892,26 @@ bar N retired; the display returns`). The global `statusbar` file
 (`P_STATUSBAR` = 6; walk/readdir/read) reports "x y w h", zeros with no bar.
 The halcyond-side chrome (`status.rs`/`statusset.rs`, OSC 7 + the cmd mark)
 and libutopia's `cwd_report`/`mark_cmd` are not vault-owned here.
+
+## The strip that says both disks are gone (2026-12-29, votes 49 and 50)
+
+`docs/BOARD-CARD-LOSS.md` has the design. `Comp::disks_gone` starts false and `disks_are_gone` turns it, once and for good; it forces a structural pass, for with a rail alone no pane would move and nothing would be
+painted. `pane::workspace` divides the display: the strip's rows come off the pane tree's area alone, directly under the top rail (Instrument) or at row 0 (Legacy), and `workspace_area` is the one place that asks
+it. So the tree, a zoomed leaf and `surface_at` all leave the strip room, and nothing the pointer hits is under it. `recompute_legacy` used to carve at the origin whatever its area said, and takes the whole
+rectangle now, as the Instrument carve does. With the disks there both answers are what they were.
+
+`paint_strips` paints it last, from `card_notice::strip` ([[sub-cardfs]]): a picture for each scale, so the compositor still has no font and no text. It is among the rects that a focus-only repaint pushes. The display is
+composed for it even with nothing else to show, except where it never showed anything of ours (`Scanout::Boot`); its rows keep a leaf off Direct by themselves. It is no surface: no owner, no bind, no event.
+
+What a display shows, nothing, one surface alone or everything composed, is `pane::show`, from how many surfaces and leaves there are, whether a menu, a bar or a rail is up, the strip, and whether the one surface covers the
+display; `reconcile` only asks it. Its host test goes over every case, and seven planted faults were each seen (2026-12-29, by hand). To compose for the first time takes a screen, 3.9 MiB at 1280 by 800, and there may be no
+memory for it. Then the display stays as it is, `screen_owed` keeps the time, and `frame_tick` makes a whole pass again after a second (`SCREEN_AGAIN_MS`), for a menu or a bar as for the strip. Until round 60 nothing came back to it before the next change of the layout. In a guest (2026-12-29, 8091b71da): with a compositor that finds no memory three times the strip comes behind the third refusal, with one that does not ask again it never does, and `ls-gfx-console-card-lost` is red for that.
+
+Two host tests hold the division and the moved carve, over both profiles, tabs, stacks and zooms, with the pointer asked over every row of the strip; seven planted faults were each seen (2026-12-29, by hand).
+
+`disks_are_gone` is called from the serve loop, behind the reading of the seat and only in the normal phase, when `Watch::card_lost` says so ([[sub-lictor]], `news::CARD`). The fact is the watch's and not the
+pending bit's, for it is told once. The compositor says one line of it, when the display is composed and behind the repaint, since a console may hold its writer. Three scenarios read the pixels, `ls-gfx-card-lost`, `ls-graphical-sak-card-lost` and `ls-gfx-console-card-lost`,
+with a loss that a test build of Lictor makes up. All three passed on the Mac on 29 December 2026 (b26863f80): no pixel of the session's or the console's strips off, one and two of the trusted screen's by one level of a colour.
 
 ## The #56 patchwork latch re-keyed on slot rotation (2026-09-05, the fullscreen-zoom fix)
 
@@ -3854,6 +3876,16 @@ one-variable control):
   h|v|stacked|tabbed`, vote M111; `Mode::of_split_arg`) and answers `E_INVAL`
   where there is no target; the last two are how a restore grows a stack at a
   size where its tiles' row does not fit.
+- **`nofocus`** (`split <id> <mode> nofocus`, `create W H nofocus`; operator,
+  2026-12-29) places the new leaf and moves no focus: `split_for` and `host_with`
+  with `takes_focus` false. Each container stays open on the child it was open on,
+  also when the new leaf comes before that one. An EMPTY leaf that has the focus
+  still takes the surface, as `create` alone would, and keeps the focus. Beside any
+  role but content the word is E_INVAL, as `claim=` is. A client can only leave the
+  keys where they are with it. Witnesses:
+  `a_quiet_surface_and_a_quiet_split_leave_the_keys_where_they_are`,
+  `a_quiet_split_before_the_open_child_leaves_it_open`,
+  `a_quiet_surface_takes_an_empty_leaf_that_has_the_focus`.
 - **`host_for`** joins a stacked tile's stack (`stack_parent_mode`) before it
   considers an aspect split, and refuses the host like a full pane table when
   the join does not fit the minima.

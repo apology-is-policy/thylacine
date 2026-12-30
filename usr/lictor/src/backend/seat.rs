@@ -476,6 +476,14 @@ impl Seat {
                     let masked = m.code;
                     if ep::call(ep::VISIBLE, &mut m).is_err() { self.fail("visibility acknowledgement"); return; }
                     self.model = model; self.sequence = m.sequence; self.masked = masked;
+                } else if screen.strip_due() && !device.gpu.stall_pending() {
+                    // The last acknowledged prompt is still current. Repaint
+                    // only from our private model. This cannot acknowledge a
+                    // new frame, release a key, or advance the episode.
+                    if screen.paint(&mut device.gpu, &self.model, self.masked as usize, None).is_err()
+                        && !device.gpu.stall_pending() {
+                        self.fail("private frame repaint");
+                    }
                 }
             }
             3 => {

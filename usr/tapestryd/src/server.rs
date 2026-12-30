@@ -228,7 +228,7 @@ fn principal_is_session(p: u32) -> bool {
 /// syntax gate rather than re-checked downstream.
 #[derive(Clone, Copy)]
 enum Host {
-    Content { claim: Option<u128> },
+    Content { claim: Option<u128>, takes_focus: bool },
     Chrome { bind: u32 },
     Menu,
     Status,
@@ -367,6 +367,9 @@ const WARP_WATCH_MS: u64 = 30_000;
 /// How long the pointer waits to try the backend again after a refusal. A refusal
 /// costs the backend nothing: it answers from its lane's state.
 const CURSOR_RETRY_MS: u128 = 250;
+
+/// How long after there was no memory for a screen it is asked for again.
+const SCREEN_AGAIN_MS: u128 = 1000;
 const _: () = {
     // Round-6 F2: the share is a DIVISION, so it silently degenerates.
     // At FENCED_SLOTS = 1 the cap is 0 and `fences_in_flight >= 0` is
@@ -1907,6 +1910,9 @@ pub struct Comp {
     comp_health_stalls: u32,
     /// A latch asked for a structural repaint; `frame_tick` performs it.
     comp_repaint_pending: bool,
+    /// When there was no memory for a screen that something has to be
+    /// composed on. Until there is one the display shows what it did.
+    screen_owed: Option<Instant>,
     /// The tick the compositor context's health was last attended to: at
     /// most ONE health step per tick, run after the first GPU-composed
     /// present of that tick (`comp_health_tick`).
@@ -2099,6 +2105,10 @@ pub struct Comp {
     /// between the two rails); registration only PLACES the surface there
     /// and, like the bar, keeps the display off Direct.
     rail: Option<StatusState>,
+    /// Both disks are gone until the next boot. It only ever turns true.
+    disks_gone: bool,
+    /// The log has the line that the strip is up.
+    strip_said: bool,
     /// When the last rail there was went, on the monotonic clock.
     rail_went: Option<u64>,
     /// H-3c round F1: where each pressed KEY went -- packed (slot+1) |
@@ -2919,6 +2929,7 @@ impl Comp {
             comp_health_unknown: false,
             comp_health_stalls: 0,
             comp_repaint_pending: false,
+            screen_owed: None,
             comp_verify_tick: u64::MAX,
             comp_verify_pending: false,
             comp_verify_issue_tick: u64::MAX,
@@ -2975,6 +2986,8 @@ impl Comp {
             fx_save_failed_said: false,
             status: None,
             rail: None,
+            disks_gone: false,
+            strip_said: false,
             rail_went: None,
             key_owner: [0; KEYCODE_SPAN],
             btn_owner: [0; BTNCODE_SPAN],
@@ -5202,31 +5215,42 @@ impl Comp {
         Some(top)
     }
 
-    /// The rectangle the pane tree is carved in: under legacy the display
-    /// at the origin less a registered status bar (`layout_h`); under
-    /// Instrument (HALCYON-INSTRUMENT 5.1) the space between the two rails,
-    /// which are always carved -- `rail_h` at the top, `status_h` at the
-    /// bottom -- even with nothing registered on them. A display too short
-    /// for both rails yields an empty area (nothing to carve; the rails
-    /// still paint what fits).
-    fn workspace_area(&self, dw: u32, dh: u32, layout_h: u32) -> Rect {
-        match self.bundle.profile {
-            libhalcyon::instrument::Profile::Legacy => Rect {
-                x: 0,
-                y: 0,
-                w: dw,
-                h: layout_h,
-            },
-            libhalcyon::instrument::Profile::Instrument => {
-                let top = self.metrics.rail_h.max(0) as u32;
-                let bottom = self.metrics.status_h.max(0) as u32;
-                Rect {
-                    x: 0,
-                    y: top.min(dh),
-                    w: dw,
-                    h: dh.saturating_sub(top).saturating_sub(bottom),
-                }
-            }
+    /// The rectangle the pane tree is carved in, and the strip over it that
+    /// says that both disks are gone (`pane::workspace`). The one place that
+    /// takes the strip's rows off, so the tree, a zoomed leaf and what the
+    /// pointer hits all leave it room.
+    fn workspace_area(&self) -> (Rect, Rect) {
+        let (dw, dh) = (self.gpu.width, self.gpu.height);
+        // H-3d: a registered status bar takes the bottom strip and the layout
+        // lives above it (a zoomed leaf too: the bar is the system's).
+        let layout_h = self.status_rect().map_or(dh, |bar| dh - bar.h);
+        pane::workspace(
+            self.bundle.profile,
+            dw,
+            dh,
+            layout_h,
+            self.metrics.rail_h.max(0) as u32,
+            self.metrics.status_h.max(0) as u32,
+            if self.disks_gone { card_notice::strip::rows(self.scale) } else { 0 },
+        )
+    }
+
+    /// Both disks are gone until the next boot (docs/BOARD-CARD-LOSS.md).
+    /// Told as often as anybody likes: only the first time counts, and
+    /// nothing takes it back.
+    pub fn disks_are_gone(&mut self) {
+        if !self.disks_gone {
+            self.disks_gone = true;
+            // A full repaint whatever moves: with a rail alone nothing would.
+            self.geom_sig = self.geom_sig.wrapping_add(1);
+            self.reconcile();
+        }
+        // Not before it is there, which can be later: with no memory for a
+        // screen, or nothing on the display yet. And behind the frame: a
+        // console that takes nothing must not hold it.
+        if !self.strip_said && self.scanout == Scanout::Composed {
+            self.strip_said = true;
+            say!("tapestryd: both disks are gone: the strip went up");
         }
     }
 
@@ -5786,8 +5810,9 @@ impl Comp {
     /// `create W H`: the spec's WeaveFirst -- allocate + zero the weave,
     /// create the 2D resource, attach the whole weave as its backing.
     fn create(&mut self, n: usize, w: u32, h: u32, host: Host, fund: Funding) -> Result<(), u32> {
+        let takes_focus = !matches!(host, Host::Content { takes_focus: false, .. });
         let (chrome_bind, is_menu, is_status, is_rail, claim) = match host {
-            Host::Content { claim } => (None, false, false, false, claim),
+            Host::Content { claim, .. } => (None, false, false, false, claim),
             Host::Chrome { bind } => (Some(bind), false, false, false, None),
             Host::Menu => (None, true, false, false, None),
             Host::Status => (None, false, true, false, None),
@@ -5976,8 +6001,8 @@ impl Comp {
             Some(slot) => self
                 .layout
                 .host_into(n, slot)
-                .or_else(|| self.layout.host_for(n, conn, peer)),
-            None => self.layout.host_for(n, conn, peer),
+                .or_else(|| self.layout.host_with(n, conn, peer, takes_focus)),
+            None => self.layout.host_with(n, conn, peer, takes_focus),
         };
         if hosted.is_none() {
             say!("tapestryd: surface {} unhosted (pane table full)", n);
@@ -8544,6 +8569,18 @@ impl Comp {
             }
         }
         drop(fill);
+        // Last, over whatever the frame painted: what both disks' end leaves
+        // to be said. The one text here, and no text to the compositor: a
+        // picture for each scale (card_notice::strip).
+        let (_, strip) = self.workspace_area();
+        if !strip.is_empty() {
+            card_notice::strip::paint(self.scale, strip.w, strip.h, |x, y, color| {
+                // SAFETY: `workspace` keeps the strip inside the display,
+                // whose pixels the buffer holds.
+                unsafe { *px.add(((strip.y + y) as u64 * dw + (strip.x + x) as u64) as usize) = color }
+            });
+            painted.push(strip);
+        }
         painted
     }
 
@@ -8664,23 +8701,12 @@ impl Comp {
     fn reconcile(&mut self) {
         self.reap_orphan_chrome();
         let (dw, dh) = (self.gpu.width, self.gpu.height);
-        // H-3d: the carve -- a registered status bar takes the bottom strip
-        // and the layout lives above it (a zoomed leaf too: the bar is the
-        // system's, never a pane's). ONLY the layout: every other use of the
-        // height below (the Direct test, the scanout bind, the CONFIGURE
-        // offers, the reassert rect) is the DISPLAY's -- shadowing `dh` with
-        // the carved height bound the display at 1280x780 and the strip was
+        // The area is ONLY the layout's: every other use of the height below
+        // (the Direct test, the scanout bind, the CONFIGURE offers, the
+        // reassert rect) is the DISPLAY's -- shadowing `dh` with the carved
+        // height bound the display at 1280x780 and the bottom strip was
         // never scanned out (the lever's first pixel read).
-        let layout_h = match self.status_rect() {
-            Some(sr) => dh - sr.h,
-            None => dh,
-        };
-        // HALCYON-INSTRUMENT 5.1: under Instrument BOTH rails are carved
-        // whether or not anything is registered on them (the compositor
-        // fills `rail` under them from the carve on), and the layout lives
-        // between them. Under legacy the area is the display less a
-        // registered bar, at the origin -- the line above, unchanged.
-        let area = self.workspace_area(dw, dh, layout_h);
+        let (area, _) = self.workspace_area();
         // F2 (d-1b tiling completion): determine backgrounding from the TREE
         // BEFORE recompute so layout_pane can exclude a backgrounded leaf from
         // tiling. A leaf is backgrounded iff it hosts a NON-session surface AND
@@ -8862,50 +8888,25 @@ impl Comp {
             );
         }
 
-        // H-3c round F2: a placed menu is a visible thing with nothing under
-        // it too -- Off would leave an invisible grab.
-        // H-3d: a status bar is a visible thing too (Off would hide it), and a
-        // leaf above the carve is smaller than the display (Direct is a
-        // display-sized weave): both arms need no bar.
-        let want = if active_vis.is_empty()
-            && active_nleaves <= 1
-            && self.menu.is_none()
-            && self.status.is_none()
-            && self.rail.is_none()
-        {
-            match self.scanout {
-                Scanout::Boot => Scanout::Boot,
-                _ => Scanout::Off,
-            }
-        } else if active_vis.len() == 1
-            && active_nleaves == 1
-            && self.menu.is_none()
-            && self.status.is_none()
-            && self.rail.is_none()
-        {
-            // H-3c: a placed menu is a second visible thing -- it composes
-            // over the leaf, so Direct is off while one is up.
-            let n = active_vis[0].1;
-            // Direct shows the surface at the display origin, so the layout
-            // must agree: a lone foreground leaf beside a zero-rect
-            // backgrounded one is borderless (recompute counts foreground
-            // leaves), and this conjunct is the guard that it stayed so.
-            let full = self.surf(n).is_some_and(|s| s.w == dw && s.h == dh
-                && (!s.storage.enabled() || s.storage.phase() == tapestryd::storage::Phase::Resident))
-                && active_vis[0].2
-                    == (Rect {
-                        x: 0,
-                        y: 0,
-                        w: dw,
-                        h: dh,
-                    });
-            if full {
-                Scanout::Direct(n)
-            } else {
-                Scanout::Composed
-            }
-        } else {
-            Scanout::Composed
+        // Direct shows the surface at the display origin, so the layout must
+        // agree: a lone foreground leaf beside a zero-rect backgrounded one is
+        // borderless (recompute counts foreground leaves), and this is the
+        // guard that it stayed so.
+        let fills = active_vis.first().is_some_and(|&(_, n, rect)| {
+            rect == (Rect { x: 0, y: 0, w: dw, h: dh })
+                && self.surf(n).is_some_and(|s| {
+                    s.w == dw && s.h == dh
+                        && (!s.storage.enabled() || s.storage.phase() == tapestryd::storage::Phase::Resident)
+                })
+        });
+        let over = self.menu.is_some() || self.status.is_some() || self.rail.is_some();
+        // A display that never showed anything of ours stays as it is.
+        let boot = self.scanout == Scanout::Boot;
+        let want = match pane::show(active_vis.len(), active_nleaves, over, self.disks_gone && !boot, fills) {
+            pane::Show::Nothing if boot => Scanout::Boot,
+            pane::Show::Nothing => Scanout::Off,
+            pane::Show::Alone => Scanout::Direct(active_vis[0].1),
+            pane::Show::Composed => Scanout::Composed,
         };
 
         match want {
@@ -8978,8 +8979,12 @@ impl Comp {
                 }
                 self.pending_direct = None;
                 if !self.ensure_screen() {
-                    return; // degraded: keep the current scanout; retried
+                    // Degraded: the current scanout stays, and `frame_tick`
+                    // asks again. Nothing else has to happen before then.
+                    self.screen_owed = Some(Instant::now());
+                    return;
                 }
+                self.screen_owed = None;
                 let entering = self.scanout != Scanout::Composed;
                 let sig = self.calc_geom_sig();
                 // A scale change is structural whatever the geometry did
@@ -9524,7 +9529,7 @@ impl Comp {
     }
 
     /// The `layout` file grammar (G-6): `<verb> <pane-id> [args]` --
-    /// `split <id> h|v|stacked|tabbed`, `close <id>`, `focus <id>`, `mode <id> <mode>`,
+    /// `split <id> h|v|stacked|tabbed [nofocus]`, `close <id>`, `focus <id>`, `mode <id> <mode>`,
     /// `move <id> <dir>`, `zoom <id>`, `weight <id> <1..65535>` (I-2) --
     /// plus the id-less verbs acting on the focused leaf (G-6c):
     /// `focusdir <dir>`, `tab next|prev`.
@@ -9805,6 +9810,11 @@ impl Comp {
         // subtree mutation needs the subtree; taking focus (focus, zoom)
         // needs the tile itself.
         if let Some(rest) = cmd.strip_prefix("split ") {
+            // `split <mode> nofocus`: the new leaf is there, and the focus stays where it is.
+            let (rest, takes_focus) = match rest.trim().strip_suffix(" nofocus") {
+                Some(rest) => (rest, false),
+                None => (rest, true),
+            };
             let mode = Mode::of_split_arg(rest.trim()).ok_or(p9::E_INVAL)?;
             if !self.layout.is_leaf(slot) {
                 return Err(p9::E_INVAL);
@@ -9825,7 +9835,7 @@ impl Comp {
                 return Err(p9::E_NOMEM);
             }
             self.layout.unzoom();
-            let new_leaf = self.layout.split(slot, mode).ok_or(p9::E_NOMEM)?;
+            let new_leaf = self.layout.split_for(slot, mode, takes_focus).ok_or(p9::E_NOMEM)?;
             // H-4b-2: the new empty leaf records its creator's principal, so
             // the creator (and only it, or the renderer) may later mint a
             // placement claim on it -- "placement is a capability".
@@ -10577,8 +10587,10 @@ impl Comp {
         // fan can wedge-retire a surface, and retiring the surface whose
         // present is mid-dispatch would leave that dispatch holding a
         // record that is gone.
-        if self.comp_repaint_pending {
+        let again = |since: Instant| since.elapsed().as_millis() >= SCREEN_AGAIN_MS;
+        if self.comp_repaint_pending || self.screen_owed.is_some_and(again) {
             self.comp_repaint_pending = false;
+            self.screen_owed = None;
             self.geom_sig = self.geom_sig.wrapping_add(1);
             self.reconcile();
         }
@@ -11615,9 +11627,10 @@ impl Comp {
                 // closes it here: under the legacy profile, which has none,
                 // and with no session declared. A declared session's rail that
                 // went is waited for (`RAIL_BACK_NS`), and the chord refused
-                // meanwhile. After that it closes: the chord is the only way
-                // to remove a pane that holds an ended program, and what it
-                // frees may be the memory that the rail has none of.
+                // meanwhile. After that it closes: with no rail, and no header
+                // that anyone answers, the chord is the only way to remove a
+                // pane, and what it frees may be the memory that the rail has
+                // none of.
                 // 9.5 as amended 2026-11-13: never a pane that hosts a system
                 // surface (the console renderer's, where the login prompt is),
                 // with or without a session: closed with no rail, the renderer
@@ -21050,6 +21063,7 @@ impl Conn {
             let mut role = Role::Content;
             let mut bind: Option<u32> = None;
             let mut claim: Option<u128> = None;
+            let mut takes_focus = true;
             let mut fund: Option<Funding> = None;
             for tok in it {
                 if let Some(r) = tok.strip_prefix("role=") {
@@ -21071,6 +21085,9 @@ impl Conn {
                         return Err(p9::E_INVAL);
                     }
                     claim = Some(u128::from_str_radix(c, 16).map_err(|_| p9::E_INVAL)?);
+                } else if tok == "nofocus" {
+                    // A tool's own surface, put up while a person types: the focused tile keeps the keys.
+                    takes_focus = false;
                 } else if let Some(id) = libhalcyon::fund::parse(tok) {
                     // Who asks pays, whatever the role (TAPESTRY.md 18.3a). One line, one voucher.
                     if fund.is_some() { return Err(p9::E_INVAL); }
@@ -21084,11 +21101,11 @@ impl Conn {
             // any other role is a malformed line: E_INVAL for every peer,
             // judged BEFORE the renderer gate below (syntax before
             // authority); past here the Host type cannot carry one.
-            if claim.is_some() && !matches!(role, Role::Content) {
+            if (claim.is_some() || !takes_focus) && !matches!(role, Role::Content) {
                 return Err(p9::E_INVAL);
             }
             let host = match (role, bind) {
-                (Role::Content, None) => Host::Content { claim },
+                (Role::Content, None) => Host::Content { claim, takes_focus },
                 // The DECLARED session compositor (HALCYON.md 14.12, the
                 // user's rio) decorates ITS OWN tiles: a chrome bind is
                 // admitted from it only for a pane the session's principal

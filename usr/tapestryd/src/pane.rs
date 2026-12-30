@@ -358,6 +358,48 @@ pub fn rect_union(a: Rect, b: Rect) -> Rect {
     }
 }
 
+/// Where the pane tree is carved on a `dw` x `dh` display, and the strip over
+/// it that says that both disks are gone (docs/BOARD-CARD-LOSS.md), which is
+/// `notice_h` high and has no row while they are there.
+///
+/// Under legacy the tree has the rows down to `layout_h`, the display less a
+/// registered status bar; under Instrument (HALCYON-INSTRUMENT 5.1) those
+/// between the two rails, which are always carved, even with nothing
+/// registered on them. A display too short for them has no area, and of the
+/// strip what still fits.
+pub fn workspace(profile: Profile, dw: u32, dh: u32, layout_h: u32, rail_h: u32, status_h: u32, notice_h: u32) -> (Rect, Rect) {
+    let (top, room) = match profile {
+        Profile::Legacy => (0, layout_h),
+        Profile::Instrument => (rail_h.min(dh), dh.saturating_sub(rail_h).saturating_sub(status_h)),
+    };
+    let strip = notice_h.min(room);
+    (Rect { x: 0, y: top + strip, w: dw, h: room - strip }, Rect { x: 0, y: top, w: dw, h: strip })
+}
+
+/// What a display shows of ours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Show {
+    Nothing,
+    /// The one surface there is, scanned out itself.
+    Alone,
+    /// Whatever there is, composed into the screen.
+    Composed,
+}
+
+/// `shown` surfaces are visible in `leaves` leaves, those of the background
+/// not counted. `over`: a menu, a status bar or a rail is there, which is
+/// something to show with nothing under it too, and which a surface alone
+/// would hide. `strip`: the display says that both disks are gone, and is
+/// composed for that alone. `fills`: the first of the surfaces covers the
+/// display from its origin; under the strip none does (`workspace`).
+pub fn show(shown: usize, leaves: usize, over: bool, strip: bool, fills: bool) -> Show {
+    match shown {
+        0 if leaves <= 1 && !over && !strip => Show::Nothing,
+        1 if leaves == 1 && !over && fills => Show::Alone,
+        _ => Show::Composed,
+    }
+}
+
 /// `r` grown by `by` on every side, clipped to a `disp_w` x `disp_h`
 /// display; `Rect::ZERO` when nothing of it lies on the display.
 pub fn grow_clamped(r: Rect, by: u32, disp_w: u32, disp_h: u32) -> Rect {
@@ -1784,6 +1826,12 @@ impl Layout {
     /// a stacked leaf's split-mode split acts on its STACK (HALCYON-INSTRUMENT
     /// 6.1, 2026-09-16) -- so no caller can nest a container inside one.
     pub fn split(&mut self, slot: usize, mode: Mode) -> Option<usize> {
+        self.split_for(slot, mode, true)
+    }
+
+    /// `split`; `takes_focus` false leaves the focus where it is, and every container open on the child
+    /// it was open on: the new leaf is there and nobody's keys go to it.
+    pub fn split_for(&mut self, slot: usize, mode: Mode, takes_focus: bool) -> Option<usize> {
         if !self.is_leaf(slot) {
             return None;
         }
@@ -1804,7 +1852,11 @@ impl Layout {
                 {
                     let at = children.iter().position(|&c| c == slot).unwrap_or(0);
                     children.insert(at + 1, new_leaf);
-                    *active = at + 1;
+                    if takes_focus {
+                        *active = at + 1;
+                    } else if *active > at {
+                        *active += 1; // the same child, one place on
+                    }
                 }
                 self.get_mut(new_leaf).unwrap().weight = share;
                 // Round 1 F2, the FLATTEN branch. `split` moves focus in TWO
@@ -1813,7 +1865,7 @@ impl Layout {
                 // went on one carve of two and the other was the one that
                 // shipped. Same reason as the nest branch: `host_for` places
                 // the next surface at `self.focused`.
-                if self.in_active_root(new_leaf) {
+                if takes_focus && self.in_active_root(new_leaf) {
                     self.set_focus(new_leaf);
                 }
                 self.epoch = self.epoch.saturating_add(1);
@@ -1830,7 +1882,7 @@ impl Layout {
             Kind::Container {
                 mode,
                 children: Vec::new(),
-                active: 1,
+                active: usize::from(takes_focus),
             },
         )?;
         let new_leaf = match self.alloc(Some(container), Kind::Leaf { surface: None }) {
@@ -1864,7 +1916,7 @@ impl Layout {
         // the active tree. Not cosmetic -- `host_for` places the next surface
         // at `self.focused`, so the next client would be hosted into an
         // invisible workspace and never seen.
-        if self.in_active_root(new_leaf) {
+        if takes_focus && self.in_active_root(new_leaf) {
             self.set_focus(new_leaf);
         }
         self.epoch = self.epoch.saturating_add(1);
@@ -2006,6 +2058,12 @@ impl Layout {
     /// conn + its per-surface conns) fills its own leaf as before. `conn` 0
     /// = the environment, never held off.
     pub fn host_for(&mut self, n: usize, conn: u64, peer: u64) -> Option<usize> {
+        self.host_with(n, conn, peer, true)
+    }
+
+    /// `host_for`, for a surface that may say it takes no focus (`create ... nofocus`): it stands beside the
+    /// focused tile, which keeps the keys. An empty leaf that has the focus still takes the surface, and keeps it.
+    pub fn host_with(&mut self, n: usize, conn: u64, peer: u64, takes_focus: bool) -> Option<usize> {
         let f = self.focused;
         let reserved_elsewhere = conn != 0
             && self.get(f).map_or(false, |p| {
@@ -2062,7 +2120,7 @@ impl Layout {
                 }
             }
         }
-        let leaf = self.split(f, mode)?;
+        let leaf = self.split_for(f, mode, takes_focus)?;
         if let Some(Kind::Leaf { surface }) = self.get_mut(leaf).map(|p| &mut p.kind) {
             *surface = Some(n);
         }
@@ -2911,9 +2969,9 @@ impl Layout {
     }
 
     /// Recompute geometry + visibility for the whole tree inside `area`
-    /// (the display under legacy, less a registered status bar -- always at
-    /// the origin; the workspace between the rails under Instrument), for
-    /// `profile`. The two carves are separate functions on purpose: the
+    /// (`workspace`: the display under legacy, less a registered status bar;
+    /// the workspace between the rails under Instrument; under both less the
+    /// strip of the lost disks), for `profile`. The two carves are separate functions on purpose: the
     /// legacy one is the pre-profile code, byte for byte (the compose gate
     /// at 1.0 and 2.0 and ls-halcyon witness it).
     pub fn recompute(&mut self, area: Rect, gaps: u32, metrics: theme::Metrics, profile: Profile) {
@@ -2930,15 +2988,15 @@ impl Layout {
             p.separator = Rect::ZERO;
         }
         match profile {
-            Profile::Legacy => self.recompute_legacy(area.w, area.h, gaps),
+            Profile::Legacy => self.recompute_legacy(area, gaps),
             Profile::Instrument => self.recompute_instrument(area),
         }
     }
 
-    /// The legacy carve (Tapestry G-6; HALCYON-VISUAL 2-4), on the display
-    /// (`disp_w` x `disp_h` at the origin) -- unchanged by the profile.
-    fn recompute_legacy(&mut self, disp_w: u32, disp_h: u32, gaps: u32) {
-        // A zoomed leaf preempts the walk: it alone fills the display
+    /// The legacy carve (Tapestry G-6; HALCYON-VISUAL 2-4), on `area`: the
+    /// display, less what lies over and under it (`workspace`).
+    fn recompute_legacy(&mut self, area: Rect, gaps: u32) {
+        // A zoomed leaf preempts the walk: it alone fills the area
         // (one visible leaf -> no inset -> borderless, the stage-0 look).
         // A stale zoom target (closed/retired) self-clears here.
         if let Some(zid) = self.zoomed_id {
@@ -2952,31 +3010,17 @@ impl Layout {
                 // of the carve I was reading, false of the system, and Legacy
                 // is the profile that actually ships.
                 Some(z) if self.is_leaf(z) && self.in_active_root(z) => {
-                    let full = Rect {
-                        x: 0,
-                        y: 0,
-                        w: disp_w,
-                        h: disp_h,
-                    };
                     let p = self.get_mut(z).unwrap();
                     p.visible = true;
-                    p.rect = full;
-                    p.content = full;
+                    p.rect = area;
+                    p.content = area;
                     return;
                 }
                 _ => self.zoomed_id = None,
             }
         }
         let root = self.root();
-        self.layout_pane(
-            root,
-            Rect {
-                x: 0,
-                y: 0,
-                w: disp_w,
-                h: disp_h,
-            },
-        );
+        self.layout_pane(root, area);
         // Pass 2: the content inset -- the Daylight chrome ring per leaf iff
         // >1 FOREGROUND leaf visible (a backgrounded zero-rect leaf does not
         // count). A single fullscreen leaf stays borderless (the stage-0
@@ -5229,6 +5273,73 @@ mod tests {
         );
     }
 
+    /// The children of `slot`'s parent, and the one the parent is open on.
+    fn siblings(l: &Layout, slot: usize) -> (Vec<usize>, usize) {
+        match &l.get(l.get(slot).unwrap().parent.unwrap()).unwrap().kind {
+            Kind::Container { children, active, .. } => (children.clone(), children[*active]),
+            Kind::Leaf { .. } => panic!("a leaf has no children"),
+        }
+    }
+
+    /// A tool's surface, or a split of a tool's, that takes no focus: whichever way the tree grows, the keys go on
+    /// to the tile that had them, its container stays open on it, and nothing changes when the tool's part goes.
+    #[test]
+    fn a_quiet_surface_and_a_quiet_split_leave_the_keys_where_they_are() {
+        for (mode, profile, what) in [(Mode::SplitH, Profile::Legacy, "a row"), (Mode::Stacked, Profile::Instrument, "a stack")] {
+            let mut l = Layout::new();
+            l.recompute(r(0, 0, 1440, 900), 1, inst100(), profile);
+            let shell = l.host_for(1, 7, 7).expect("the shell's tile");
+            let beside = l.split(shell, mode).expect("a tile beside it");
+            assert_eq!(l.host_into(2, beside), Some(beside));
+            assert_eq!((l.focused, siblings(&l, shell).1), (beside, beside), "a split takes the focus");
+            assert!(l.focus(shell));
+
+            // Beside the focused tile, in its container and before the tile that was open or not.
+            let ph = l.host_with(3, 8, 8, false).expect("the tool's tile");
+            assert_eq!((l.focused, l.focused_surface()), (shell, Some(1)), "{what}: the shell keeps the keys");
+            assert_eq!(siblings(&l, shell).1, shell, "{what}: and is the one its container is open on");
+            assert_eq!(l.leaf_surface(ph), Some(3));
+
+            // The skeleton: a split of the other kind nests, one of the same kind joins, before the open child too.
+            let grown = l.split_for(ph, Mode::SplitV, false).expect("a leaf below it");
+            let more = l.split_for(grown, Mode::SplitH, false).expect("a leaf beside that");
+            assert!(l.get(more).is_some());
+            assert_eq!((l.focused, siblings(&l, shell).1), (shell, shell), "{what}");
+            l.close(ph);
+            assert_eq!((l.focused, siblings(&l, shell).1), (shell, shell), "{what}: the tool's tile went");
+        }
+    }
+
+    #[test]
+    fn a_quiet_split_before_the_open_child_leaves_it_open() {
+        let mut l = Layout::new();
+        l.recompute(r(0, 0, 1440, 900), 1, inst100(), Profile::Legacy);
+        let first = l.host_for(1, 7, 7).expect("a tile");
+        let open = l.host_for(2, 7, 7).expect("a second, which has the focus");
+        let new = l.split_for(first, Mode::SplitH, false).expect("a leaf between them");
+        assert_eq!(siblings(&l, open), (vec![first, new, open], open));
+        assert_eq!(l.focused, open);
+
+        // The focused tile itself, in a container of its own now: it is the open one there.
+        let under = l.split_for(open, Mode::SplitV, false).expect("a leaf below it");
+        assert_eq!(siblings(&l, open), (vec![open, under], open));
+        assert_eq!(l.focused, open);
+
+        // On a workspace that is not shown nobody gets the focus, and a split that takes it opens the new leaf.
+        assert!(l.switch_workspace(2, 7));
+        let far = l.split(first, Mode::SplitV).expect("a leaf over there");
+        assert_eq!(siblings(&l, first), (vec![first, far], far));
+        assert!(l.focused != far);
+    }
+
+    #[test]
+    fn a_quiet_surface_takes_an_empty_leaf_that_has_the_focus() {
+        let mut l = Layout::new();
+        let root = l.root();
+        assert_eq!(l.host_with(1, 7, 7, false), Some(root));
+        assert_eq!((l.focused, l.leaf_surface(root)), (root, Some(1)));
+    }
+
     /// The chrome bind's judgement (9.1; r1 A-F6): a session may decorate
     /// its own tile or its own empty leaf, never another principal's tile,
     /// and an empty leaf another principal split is not its to placard.
@@ -5305,6 +5416,107 @@ mod tests {
         assert!(l.render_text().contains(" w=3\n"));
         assert_eq!(l.min_size(), (0, 0), "no minima under legacy");
         assert!(l.split_fits(a, Mode::SplitH) && l.split_fits(b, Mode::SplitV));
+    }
+
+    /// docs/BOARD-CARD-LOSS.md: with the disks there the workspace is what it
+    /// was before there was a strip; without them the strip and the area
+    /// share those rows, the strip on top, and neither leaves the display.
+    #[test]
+    fn the_strip_of_the_lost_disks_takes_its_rows_from_the_workspace_alone() {
+        for (dw, dh) in [(1280, 800), (1280, 720), (2560, 1600), (640, 60), (640, 59), (320, 40), (320, 12), (0, 0)] {
+            for (rail, status) in [(34, 25), (68, 50), (0, 0)] {
+                for bar in [0, 20.min(dh)] {
+                    let before = [(Profile::Legacy, r(0, 0, dw, dh - bar)),
+                        (Profile::Instrument, r(0, rail.min(dh), dw, dh.saturating_sub(rail).saturating_sub(status)))];
+                    for (profile, was) in before {
+                        let there = workspace(profile, dw, dh, dh - bar, rail, status, 0);
+                        assert_eq!(there, (was, r(0, was.y, dw, 0)), "{dw}x{dh}");
+                        for high in [20u32, 40, 5000] {
+                            let (area, strip) = workspace(profile, dw, dh, dh - bar, rail, status, high);
+                            assert_eq!(strip, r(0, was.y, dw, high.min(was.h)), "{dw}x{dh}, {high}");
+                            assert_eq!(area, r(0, was.y + strip.h, dw, was.h - strip.h), "{dw}x{dh}, {high}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The display goes to one surface only where that hides nothing, and off
+    /// only where there is nothing to show; the strip is something to show.
+    #[test]
+    fn a_display_is_composed_wherever_something_would_be_hidden() {
+        for shown in 0..4 {
+            for leaves in shown..5 {
+                for bits in 0..8 {
+                    let (over, strip, fills) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+                    let want = if over || leaves > 1 {
+                        Show::Composed
+                    } else if shown == 0 {
+                        if strip { Show::Composed } else { Show::Nothing }
+                    } else if fills {
+                        Show::Alone
+                    } else {
+                        Show::Composed
+                    };
+                    assert_eq!(show(shown, leaves, over, strip, fills), want, "{shown} of {leaves}, over {over}, strip {strip}, fills {fills}");
+                }
+            }
+        }
+        // What `fills` is asked of: with the strip up no area is the display.
+        for (dw, dh) in [(1280, 800), (2560, 1600), (320, 200)] {
+            for profile in [Profile::Legacy, Profile::Instrument] {
+                assert_ne!(workspace(profile, dw, dh, dh, 0, 0, 20).0, r(0, 0, dw, dh));
+                assert_eq!(workspace(profile, dw, dh, dh, 0, 0, 0).0, r(0, 0, dw, dh));
+            }
+        }
+    }
+
+    /// Whatever a carve makes, it makes the same `down` rows lower when its
+    /// area begins there, and nothing of it lies over the area: no pane, no
+    /// header, no track, and no place where the pointer finds a surface.
+    #[test]
+    fn a_carve_that_begins_lower_is_the_same_carve_moved_down() {
+        type Made = (Vec<(usize, bool, Rect, Rect, Rect, Rect, Vec<Rect>)>, Vec<(usize, Rect)>);
+        fn made(l: &Layout) -> Made {
+            let panes = l.live_ids().into_iter().map(|(s, _)| {
+                let p = l.get(s).unwrap();
+                (s, p.visible, p.rect, p.content, p.tagbar, p.separator, p.dividers.clone())
+            }).collect();
+            (panes, l.visible_strips().into_iter().map(|(s, area, ..)| (s, area)).collect())
+        }
+        // A rect that is there. An empty one stands for "none" and has no place.
+        let drop = |x: Rect, by: u32| if x.is_empty() { x } else { Rect { y: x.y + by, ..x } };
+        for profile in [Profile::Legacy, Profile::Instrument] {
+            for shape in 0..5 {
+                let mut l = Layout::new();
+                let a = l.root();
+                if shape > 0 {
+                    let b = l.split(a, Mode::SplitH).unwrap();
+                    let c = l.split(b, if shape == 3 { Mode::Tabbed } else { Mode::Stacked }).unwrap();
+                    let d = l.split(a, Mode::SplitV).unwrap();
+                    assert!([(7, d), (8, c), (9, b)].iter().all(|&(n, at)| l.host_into(n, at).is_some()));
+                    if shape == 2 { assert!(l.zoom_toggle(d)); }
+                    if shape == 4 { assert!(l.zoom_toggle(c)); }
+                }
+                assert!(l.host_into(6, a).is_some());
+                let m = if profile == Profile::Legacy { theme::builtin().metrics.at(100) } else { inst100() };
+                l.recompute(r(0, 0, 1280, 700), 1, m, profile);
+                let high = made(&l);
+                for down in [20, 54] {
+                    l.recompute(r(0, down, 1280, 700), 1, m, profile);
+                    let low = made(&l);
+                    let moved = (high.0.iter().map(|(s, v, a, b, c, d, e)| {
+                        (*s, *v, drop(*a, down), drop(*b, down), drop(*c, down), drop(*d, down), e.iter().map(|x| drop(*x, down)).collect())
+                    }).collect(), high.1.iter().map(|(s, x)| (*s, drop(*x, down))).collect());
+                    assert_eq!(low, moved, "{profile:?}, shape {shape}, {down} rows");
+                    assert!(low.0.iter().any(|p| p.1 && p.3.y >= down && !p.3.is_empty()), "nothing is shown: shape {shape}");
+                    for x in (0..1280).step_by(16) {
+                        for y in 0..down { assert!(l.surface_at(x, y).is_none(), "a surface at {x},{y}"); }
+                    }
+                }
+            }
+        }
     }
 
     /// The weight rules (5.2): a newcomer to a container takes the mean of

@@ -9,6 +9,9 @@ code:
   - usr/warden/src/card.rs
   - usr/warden/src/board.rs
   - usr/warden/src/cm4.rs
+  - usr/warden/src/pool.rs
+  - usr/warden/examples/qemu-owner-card.rs
+  - usr/warden/src/notice.rs
   - usr/warden/examples/cm4-query.rs
   - usr/warden/examples/cm4-read.rs
   - usr/warden/examples/qemu-read.rs
@@ -26,16 +29,116 @@ locks: []
 hazards: []
 abis: []
 design:
-  - docs/BOARD-STORAGE-DESIGN.md sections 4, 6-8 and 11
+  - docs/BOARD-STORAGE-DESIGN.md sections 4, 6-8 and 11-12
   - docs/BOARD-MEMORY-DESIGN.md section 20
   - docs/BOARD-CARD-WARDEN.md
+  - docs/BOARD-CARD-LOSS.md
   - docs/POWER-DESIGN.md section 7
   - docs/MENAGERIE.md sections 3-6
   - docs/COMPOSITOR-SUPERVISION.md section 3
   - docs/NET-SUPERVISION-DESIGN.md section 3
 created: 2026-08-04
-updated: 2026-12-29
+updated: 2026-12-30
 ---
+## The two writers for the card (2026-12-29)
+
+Before driver discovery, validate joey's profile and the empty FIFO
+pair by identity and direction. The Warden alone holds the stdin
+writer for [[sub-cardfs]]. On a boot with both disks on the card,
+the two processes share a second writer only at startup. Neither
+ever writes. Retire the notice writer on 4 immediately after the
+readiness write, on success or error, or on earlier rollback. Never
+close it again, even if a later open reuses that slot. Only cardfs
+holds the notice writer in service. An unrelated diagnostic can
+block Warden without holding up EOF when cardfs exits. A confirmed
+exit or loss of tracking retires the stdin writer before reporting.
+Never signal an uncertain PID.
+
+Keep the reader on 3 even after withdrawal. The initial Lictor and
+every restart receive only that end. Only cardfs gets the writer.
+The compositor and keeper get neither. The host checks substitute
+hardware and child processes. Receiving a descriptor alone does
+not draw a warning. The harness exercises a fixture-enabled launch
+and a plain one, including keyless keeper retries. On ARM64 Linux
+all 57 tests passed and the six new notice faults were caught.
+After audit 60 the same suite on the Mac checks descriptor 4 at
+publication, stdout close, logging and the first wait. All 57 tests
+passed and all 98 faults were caught. See BOARD-CARD-LOSS for the
+remaining gates.
+
+## Writable QEMU rehearsal with an owner (2026-12-29)
+
+Only `qemu-owner-card` combines both disk selections, an empty
+`thylacine,qemu-card`, an empty `thylacine,qemu-owner`, one scenario
+and the validated notice pair. Reject the read and forced death markers.
+This example runs normal discovery and keeps the ordinary live shutdown
+keeper requirement. Give the simulated owner only the private record
+writer and its standard streams. The owner checks the scenario. Validate
+the record through EOF against the resolved controller and require READY.
+Only here convert the two validated values from [[sub-emc1]] into writable
+arguments, with the notice on a distinct pipe. Watch the owner during
+the probe and demand a fresh SAME with the keeper and server still live.
+
+Before publication, move the only server stop writer and both owner
+streams into a dedicated service worker. Never reset the last good
+reply time during handoff. Refuse publication if another check is
+already due. The worker takes its state once and holds no lock while
+polling. It checks idle output, waits two seconds between proofs and
+allows eight seconds for a whole reply. It drops the stop writer before
+reporting failure to the runtime. No console access or child wait on
+that path. A blocked log can delay reaping, never a scheduled worker's
+withdrawal of the slot.
+
+Use ordered counter reads throughout the CM4 checks. In the example
+suppress panic output before launching any children. Worker state owns
+a second reference to a per-launch reason until shutdown frees it.
+The worker closes the stop writer before storing a static error under
+the reason lock. One thread owns all waits. On loss it cancels and
+joins the worker before reading that reason. Hold no lock across
+a wait, signal or log. A shutdown error forces silent group exit.
+If construction fails, require exclusive ownership of the reason
+before proceeding. A timed-out constructor can retain its state when
+its own join fails. In that case also exit the group silently.
+
+On failed startup unwind the server and withdraw the notice writer
+before allowing a tracked owner up to one second to explain a hangup.
+Skip the grace for an open pipe unless it already moved to the worker.
+In service allow the same grace after confirmed server exit. Stop a
+still tracked owner, then report any watch failure before the cardfs
+loss line. A nonzero exit is still a positive reap. Never signal an
+uncertain or retired PID. Cancellation alone is quiet. No card
+replacement. Keep the notice reader for Lictor restarts. Process
+death closes every Warden writer.
+
+After audit 61, the ARM64 Linux host passed 67 clean Warden tests.
+All 129 compiled faults failed their designated test on the same
+sources. These tests simulate time, pipes, scheduling and child
+exits. The bare ARM64 Warden and all seven examples linked offline.
+The ordered clock helper in the CM4 query, read and writable guest programs
+contains the instruction barrier.
+
+After audit 61B the host also schedules owner EOF before the wait
+result. An owner reaped first gets one `reaped` report. A lost
+general wait or a lost targeted wait after server exit gets one
+`untracked` report. Check the reason before the ordinary reaper
+diagnostic in all three orders. All 68 clean tests passed on ARM64
+Linux. The new test caught three wrong labels that the earlier
+suite accepted. During a trusted episode a Warden log can still fit
+in the shared 8 KiB buffer. Demonstrating a blocked log requires
+exhausting that space.
+
+On 30 December Leda reported eight consecutive QEMU passes on one
+writable card with the tools at `8402d7026`. The pool passed after
+each start. Both panel loss cases filled the log before the fault.
+The notice arrived 0.2 s after the panel closed in each case.
+Following each of the six losses, neither server nor owner appeared
+in the two later process checks. See BOARD-CARD-WARDEN for timing
+and limits of the observations.
+
+This grants no hardware to the owner. Physical writable admission
+still needs a real owner, exclusive page grants and the evidence
+required by BOARD-STORAGE-DESIGN §§11–12.
+
 ## Private CM4 runs from RAM (2026-12-29)
 
 The only entry for the diagnostic is the `cm4-query` example. It starts
@@ -77,11 +180,11 @@ The `qemu-read` example alone requires the empty chosen property
 100 MHz and 3.3 V to the same read-only server. Keep this example out of
 physical archives.
 
-The separate `qemu-owner-read` entry alone accepts the empty
+Of the RAM entries, only `qemu-owner-read` accepts the empty
 `thylacine,qemu-owner` marker. Give its example owner an empty
 allowance, no capabilities, no posting permissions and the same record
-writer at fd 3. The owner reads its own scenario. All other entries
-refuse either the marker or the scenario. Reuse slot resolution, EMC1
+writer at fd 3. The owner reads its own scenario. Only the writable
+owner example above also accepts these two properties. Reuse slot resolution, EMC1
 validation, the read-only profile and every liveness check. Neither
 example can be selected as fallback on failed physical discovery.
 Only the owner rehearsal with the good scenario accepts an empty
@@ -175,14 +278,13 @@ Both the synthetic node and its manifest take the identity from
 executes that check on Warden's actual descriptor at each launch.
 
 Every cardfs launch uses a private pipe at stdin. The only writer
-belongs to the Warden's Child until reap, loss of tracking or Warden
-death. Keep it through other services' restarts. Never write, pass it
+belongs to Warden until withdrawal, reap, loss of tracking or Warden
+death. Only the writable owner example moves it from Child to a worker. Keep it through other services' restarts. Never write, pass it
 on or keep a duplicate. On a failed wait release it before logging,
 even during a nonblocking drain. An empty poll preserves ownership.
 The watcher in [[sub-cardfs]] must terminate the group on loss.
-Reparenting alone leaves the grant live. A stalled Warden can retain
-the writer. The separate post-stop warning in
-`docs/BOARD-CARD-LOSS.md` remains a proposal.
+Reparenting alone leaves the grant live. An unscheduled Warden can retain
+the writer. See `docs/BOARD-CARD-LOSS.md` for the separate warning.
 
 For a negative test only, replace `bin/cardfs` in a private
 QEMU image with `qemu-silent-card`. It keeps the readiness pipe open,
@@ -192,7 +294,7 @@ runtime switch, manifest or installed path for this fixture.
 
 For the card server Warden supplies `emmc2-hz=<least>-<most>` and the
 signalling voltage. The host test passes all words after the grant
-to the real cardfs parser. The QEMU example must give the same input
+to the real cardfs parser. The fixed-rate QEMU example must give the same input
 rate at both ends and leave the pool writable. The physical
 read test in BOARD-STORAGE-DESIGN §11 requires `read-only` as well.
 Warden then waits for cardfs to post `/srv/card` and say `READY`, checks
@@ -210,9 +312,9 @@ caller that rolls back a newly started keeper. That keeper holds
 no slot. On publication failure, Warden stops the server and rolls
 back only the keeper started here before logging.
 The success line follows publication to joey but still precedes the
-first supervision pass. Move it and the steady-state reports off
-the supervising thread before adding a slot owner there.
-This gives no progress bound for steady-state logging. Publication
+first supervision pass. The writable owner example keeps
+slot checks on a separate thread. Steady-state logging itself
+has no progress bound. Publication
 does not guarantee that either child survives. The card PID is watched outside
 the restart set. The sole client's existing partition files cannot follow a
 new server. On a card exit, `reap` retires that PID before any other wait

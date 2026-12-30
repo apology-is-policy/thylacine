@@ -15,6 +15,8 @@ code:
   - tools/host-tests/joey-sysdisk.c
   - tools/test-joey-warden.py
   - tools/host-tests/joey-warden.c
+  - tools/test-joey-reaped.py
+  - tools/host-tests/joey-reaped.c
 audit: hard
 guarded-by: [inv-i28, inv-i45]
 validated-by: [prose, gate-smp, gate-interactive]
@@ -22,7 +24,7 @@ locks: []
 abis: []
 design: ["docs/reference/86-pouch-stratumd-boot.md (the 16c design section)"]
 created: 2026-08-02
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Session factory handoff
 
@@ -381,6 +383,12 @@ not LOOSE, and its server keeps the kernel from caching it. `tools/test-joey-dis
 made-up spawn: what is said, and what each stratumd is born with. In a guest it ran first on 2026-12-28, on QEMU's Raspberry Pi: both stratumds
 came up from the card, and the ladder ran with its root there.
 
+**Who hears that the card is gone** (`docs/BOARD-CARD-LOSS.md`, votes 48 and 49). Where the image has a system's disk and the two words are `card/2` and
+`card/3` (`disks_on_card`), `warden_start` makes one pipe more, gives the Warden its reader as descriptor 3 and its writer as 4 with the word
+`card-notice=3,4`, and closes joey's writer behind the spawn: held here, the end would never come. Behind the boot, with the console open, `card_notice_start` starts, once the console's renderer listens, since it says its sentence only once,
+`/bin/card-notice` (by its path: behind the pivot joey stands in `/`, and the initial RAM image is the first at `/bin`, so no page of it has to come from a disk that is gone) with that reader, and with a copy of the console that can only be written (`t_dup`), for what is typed is not for it. When it does not start, a line says so and the machine goes on. A loss before
+that is joey's own failed boot. `tools/test-joey-disks.py` runs both functions too, in both shapes of the build. On QEMU's Raspberry Pi 4 (2026-12-29) the program was there from the login to the shutdown and said nothing, and with the card's server killed the sentence stood on the console 0.2 s later, once.
+
 **A machine without a network device** has no netd, no `/net`, and goes on. Of the ladder's rungs the ones that need `/net` stand inside its mount;
 `/go-net` stands behind it and is fatal, so such a machine did not start. It is left out now where warden's ready line names no netd
 (`netd_kept`), under a state of its own, `net=NO-NETD`: there is no such device, or its driver never came up, and joey cannot tell which. Where netd
@@ -736,7 +744,10 @@ login waited for the home's server, and joey for login. A server's end is said w
 happens. An orphan's line would fall into the middle of what somebody works on, so the first 32
 are kept and said at the session's end, and the rest are counted.
 
-Each reap prints one line. A pid
+Each reap prints one line, in one console write: whoever watched the same server says so in
+the same moment. While it came in pieces, the emulated Pi's log had the Warden's words inside
+("DAEMON EXITED: warden: lost cardfs", 2026-12-29), which reads as if the Warden had ended.
+`tools/test-joey-reaped.py` runs the three functions over a made-up wait, with 16 planted faults. A pid
 in the daemon registry is labelled `DAEMON EXITED`, a registry that overflowed
 is labelled UNKNOWN, and anything else is an adopted orphan; the kernel's
 adoption line (`proc: orphan pid=... name=...`) names which Proc it was. The

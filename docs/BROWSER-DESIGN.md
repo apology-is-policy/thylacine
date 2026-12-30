@@ -489,6 +489,11 @@ over virgl, and no EGL. WebKit's GLib-free ports require EGL + GLES2 at
 configure time; Servo can be handed an embedder-owned context. Options: a
 small EGL-over-OSMesa shim (surfaceless and pbuffer only), or patching the
 engine's compositing to a CPU path. Probe before designing.
+**RESOLVED 2026-12-26: neither is needed** (operator vote 237,
+`dec-2026-12-26-the-browser-draws-on-the-cpu`). WebKit without accelerated
+compositing paints through Skia into shared memory; EGL and GLES are there to
+compile and link against and are never called. WebGL is off. A road over a GPU
+is a step of its own, later.
 
 **P6. The desktop contract.** Clipboard, text input beyond raw keys, a
 system font directory, a certificate store, a downloads location, and a page
@@ -639,7 +644,9 @@ before any syscall, and the engine then runs its interpreter.
 - **No near branch may silently leave the pool.** With jump islands off, the
   three encoders of a 26-bit branch (`linkJumpOrCall`, `replaceWithJump`,
   `fillNearTailCall`) checked the range only in debug builds and masked the
-  offset in release; a target out of range now stops the process. The 64 MiB
+  offset in release; a target out of range now stops the process (our patch at
+  first; upstream's own check in `unconditionalBranchImmediate` since
+  webkitgtk-2.54.6). The 64 MiB
   pool's static assert proves every branch inside the pool in range; the check
   catches a target outside it. A conditional branch is encoded directly only
   when the link step has measured its target in range; otherwise it goes
@@ -967,7 +974,10 @@ it after B-5.
   its ceiling. ARCH 6.5 "The permission ceiling".**
 - **O-2** Which WebKit line to track: `main` (where the PlayStation port
   lives) or Igalia's stable branches (which carry the security backports but
-  are only tested for GTK and WPE). To be measured at B-5.
+  are only tested for GTK and WPE). To be measured at B-5. **RESOLVED
+  2026-12-26: Igalia's stable line** (operator vote 236,
+  `dec-2026-12-26-boosty-follows-webkits-stable-line`): webkitglib/2.54 now, each
+  point release as it comes, the next stable line about twice a year.
 - **O-3** P2: generalise the Weft share gate, or build Mycelium. **RESOLVED
   2026-12-22: the first piece of Mycelium** (operator vote,
   `dec-2026-12-22-b4-hypha-waterhole`; `docs/BROWSER-IPC-DESIGN.md`).

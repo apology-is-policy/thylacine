@@ -188,11 +188,9 @@ pub struct Env {
     /// An accepted line is running under job control: the terminal is what its
     /// commands read, from the Accept to the next prompt, across every gap between them.
     pub line_running: bool,
-    /// Nesting depth of `try { ... }` blocks. While > 0, implicit-
-    /// fail is suppressed regardless of `interactive` -- the
-    /// enclosing try will pick up the failure via its post-body
-    /// $status check (scripture 8.6).
-    pub implicit_fail_suppressed: u32,
+    /// The body of a `try` runs, or something that it called: the first
+    /// failure ends it, at the prompt as in a script (scripture 7.7).
+    pub in_try: bool,
     /// Nesting depth of `trace { ... }` blocks (scripture 7.8).
     /// While > 0, each command is conceptually echoed to stderr
     /// before execution. At U-6b only the depth is tracked; the
@@ -301,7 +299,7 @@ impl Env {
             consctl_fd: None, // #94-B-b: set by Repl::set_consctl_fd if forwarded
             job_control: None, // PTY-4b: set by Repl::init_pts_session on a pts
             line_running: false,
-            implicit_fail_suppressed: 0,
+            in_try: false,
             trace_depth: 0,
             pending_exit: None,
             jobs: JobTable::new(),

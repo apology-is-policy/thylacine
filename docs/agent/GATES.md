@@ -102,6 +102,18 @@ THYLACINE_EL2=1 THYLACINE_CPU=cortex-a72 THYLACINE_GIC=2 tools/board-boots.py --
 tools/board-boots.py --logs <new dir> --only pi4 pi4_as_the_uconsole    # QEMU 11.2 or later, and dtc;
 #                                                       with 9 to 11.1 add --no-generator
 
+# The whole system on the emulated Pi 4, over a card that is written to, with an owner of the slot that is made up: slow answers under an
+# open trusted panel, three ways to lose the slot, two of them again under the open panel, a Warden that is killed, and what the disk has
+# afterwards. It measures how soon the card is quiet. One start a call, a chain of them over one card with one kernel, one archive, one
+# judge and one tools/board-boots.py; a start that failed stays in it, and the verdicts behind it say FAILED. Its head says what goes
+# into the archive. About four minutes a start on the Pi, twenty for `first`. Run it before an image that may write to a real card. Its
+# own test needs no guest: tools/test-board-owner-boots.py.
+tools/board-owner-boots.py TREE RAMFS <new dir> CARD CHAIN.json first       # then late high panel silent stuck panel-stuck killed last
+# Behind each start, on the host that has build/host-stratum: is every folder and every file whole outside the encrypted homes? Of
+# these it says nothing. With the word `control` it spoils eight blocks of its copy first, and has to say POOL BAD. Its own test needs no
+# card: tools/test-board-pool-check.py.
+tools/board-pool-check.py CARD RAMFS <new dir> [control]
+
 # verify-kaslr multi-boots and PASSes iff the slide varies across N: ROADMAP
 # section 4.2's exit criterion for I-16, and that invariant's ONLY runtime
 # witness. `make test` accepts any SINGLE boot, so it is structurally blind to a
@@ -324,7 +336,7 @@ tools/test-interactive.sh ls-ci         # one scenario by name
 
 # WebKit's message layer over hyphae (port patches 0007 and 0008), under WebKit's own
 # tests of connections, events and streams and ours, with a stand-in for the kernel's
-# calls. Nothing else runs patch 0008 until WebCore is ported (B-5). Two steps: stage
+# calls. A browser that paints a page (ls-webkit) uses patch 0008 and tests little of it. Two steps: stage
 # where the gathered fork is, build and run on a Linux host with clang 19, ninja, ICU
 # and gtest. Run all four after any change to either patch. Each planted fault names
 # the tests that are for it. One whose run only exceeds its time is caught when its
@@ -337,6 +349,14 @@ tools/webkit-ipc.py stage DIR                       # then copy DIR to the Linux
 python3 DIR/webkit-ipc.py build DIR plain           # and asan, tsan
 python3 DIR/webkit-ipc.py run DIR plain             # and asan, tsan
 python3 DIR/webkit-ipc.py faults DIR
+
+# The browser engine (B-5): WebCore and WebKit2 paint a page without a display, and a judge looks
+# at the picture. The engine is hours of work on a small machine, so no kernel build makes it: the
+# first line does, or its stage (build/webkit/stage, each program with its .made-of) comes from
+# another machine that built the same tree. The bake refuses another tree's engine and builds
+# another tree's jsc again.
+tools/forage.sh engine && tools/build.sh webkit     # when anything that it is made of changed
+THYLACINE_BAKE_WEBKIT=1 tools/build.sh kernel --config ci && tools/test-interactive.sh ls-webkit
 
 # Signal witness (#200): NAME the sender of the SIGKILL that makes a QEMU vanish
 # with a healthy guest. SIGKILL is uncatchable, so the victim can never report
