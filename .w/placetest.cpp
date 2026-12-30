@@ -119,7 +119,6 @@ static_assert(!waitsForSharedHost(Shared { true, here, { { 1 } }, true }, pendin
 
 #ifdef EACH
 // Put behind the rule and its faulty copies by placetest.sh.
-#include "NavigationIdentifierPolicy.h"
 #include "OwnOrigin.h"
 #include "SizeInMemory.h"
 #include <WebCore/MessagePortChannelRegistry.h>
@@ -319,7 +318,7 @@ struct Action {
     std::optional<unsigned> privateClickMeasurement { };
 };
 
-static unsigned wrongAnswers()
+template<class Rule> static unsigned wrongAnswers(bool isLoud)
 {
     auto request = [](const char* text) { return Request { URL { String::fromUTF8(text) } }; };
     Navigation browser { request("http://localhost/one") };
@@ -340,9 +339,10 @@ static unsigned wrongAnswers()
 
     unsigned wrong = 0;
     auto check = [&](const char* name, bool drop, const Navigation* navigation, Action action) {
-        WebKit::restoreBrowserRequest(navigation, action);
-        if (WebKit::shouldDropNavigationID(navigation, action) != drop) {
-            printf("PLACE wrong: %s should %s the navigation ID\n", name, drop ? "drop" : "keep");
+        Rule::restore(navigation, action);
+        if (Rule::drops(navigation, action) != drop) {
+            if (isLoud)
+                printf("PLACE wrong: %s should %s the navigation ID\n", name, drop ? "drop" : "keep");
             ++wrong;
         }
     };
@@ -374,7 +374,7 @@ static unsigned wrongAnswers()
         return value;
     };
     auto expect = [&](const char* name, const Navigation& navigation, Action action, const Request& wanted) {
-        WebKit::restoreBrowserRequest(&navigation, action);
+        Rule::restore(&navigation, action);
         auto matches = [&](const Request& actual) {
             return actual.isTopSite() == wanted.isTopSite()
                 && actual.firstPartyForCookies() == wanted.firstPartyForCookies()
@@ -382,7 +382,8 @@ static unsigned wrongAnswers()
                 && actual == wanted;
         };
         if (!matches(action.request) || (action.originalRequest && !matches(*action.originalRequest))) {
-            printf("PLACE wrong request: %s\n", name);
+            if (isLoud)
+                printf("PLACE wrong request: %s\n", name);
             ++wrong;
         }
     };
@@ -424,9 +425,10 @@ static unsigned wrongAnswers()
     anotherType.setHTTPContentType("application/octet-stream"_s);
     expect("header alone", post, { anotherType, { false } }, topPost);
     Action equal { topPost, { false }, topPost };
-    WebKit::restoreBrowserRequest(&post, equal);
+    Rule::restore(&post, equal);
     if (!equal.originalRequest || equal.request != topPost || *equal.originalRequest != topPost) {
-        printf("PLACE wrong request: equal request changed\n");
+        if (isLoud)
+            printf("PLACE wrong request: equal request changed\n");
         ++wrong;
     }
     expect("original alone", post, { topPost, { false }, anotherType }, topPost);
@@ -459,12 +461,13 @@ static unsigned wrongAnswers()
         action.ownerPermissionsPolicy = 1;
         action.clientRedirectSourceForHistory = "https://example.com/start"_s;
         action.privateClickMeasurement = 2;
-        WebKit::restoreBrowserRequest(navigation, action);
+        Rule::restore(navigation, action);
         bool ok = cleared
             ? action.downloadAttribute.isNull() && !action.ownerPermissionsPolicy && action.clientRedirectSourceForHistory.isNull() && !action.privateClickMeasurement
             : action.downloadAttribute == "report"_s && action.ownerPermissionsPolicy == 1 && action.clientRedirectSourceForHistory == "https://example.com/start"_s && action.privateClickMeasurement == 2;
         if (!ok || action.request != expected || action.originalRequest != original) {
-            printf("PLACE wrong action details: %s\n", name);
+            if (isLoud)
+                printf("PLACE wrong action details: %s\n", name);
             ++wrong;
         }
     };
@@ -701,8 +704,10 @@ int main()
     printf("PLACE %s ports: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
     wrong = wrongWebsiteAnswers();
     printf("PLACE %s websites: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
-    wrong = NavigationIdentifierTests::wrongAnswers();
-    printf("PLACE %s navigation: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
+    wrong = NavigationIdentifierTests::wrongAnswers<Rule0>(true);
+    printf("PLACE %s navigation 0 the rule: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
+#define POLICY_FAULT(n, what) wrong = NavigationIdentifierTests::wrongAnswers<Rule##n>(false); printf("PLACE %s navigation %d %s: %u wrong answers\n", wrong ? "ok" : "RED", n, what, wrong);
+    EACH_POLICY(POLICY_FAULT)
     wrong = wrongAnswers<Place0::LocalPlace>(true);
     printf("PLACE %s 0 the rule: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
 #define FAULT(n, what) wrong = wrongAnswers<Place##n::LocalPlace>(false); printf("PLACE %s %d %s: %u wrong answers\n", wrong ? "ok" : "RED", n, what, wrong);
