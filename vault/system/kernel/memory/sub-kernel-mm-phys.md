@@ -9,7 +9,7 @@ guarded-by: [inv-i32]
 validated-by: [gate-smp, spec-capacity, gate-magazines-tsan]
 locks: [lock-buddy-zone, lock-magazine-set]
 created: 2026-08-01
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 
 ## Shared-memory accounting review
@@ -55,13 +55,19 @@ table lists it as a trigger surface in its own right.
   longer and are still held against the pool ([[sub-kernel-accounts]]).
 - `alloc_pages_reclaiming(order, flags)` is the same for a caller that may have
   others' idle memory taken for it: when there is no such block the reclaim steps
-  run, 512 pages asked at a time and 16 times at most, until there is one or they
+  run, 256 pages at a time and 32 times at most, until there is one or they
   have nothing left. It charges nothing. An order above 9 (2 MiB) and `KP_NOWAIT`
   reclaim nothing. A block of the user pool (`user_block`) and `dma_create_body`
   allocate by it.
-- `free_pages(p, order)` — magazine first (`mag_free` returns false
-  for any order but 0), buddy fallback. NULL is a no-op. A `PG_USER`
+- `free_pages(p, order)` — wipes the block (below), then magazine first (`mag_free`
+  returns false for any order but 0), buddy fallback. NULL is a no-op. A `PG_USER`
   page returns its user-pool charge here first (B-1a'; below).
+- `free_pages_in_turns(p, order)` — the same for a large block and a caller that holds no
+  spin lock: 256 pages at a time, the CPU offered in between ([[sub-kernel-sched]]).
+- `free_pages_unwritten(p, order)` — without the wipe, for a block that has had nothing but
+  zeros written to it since it was allocated. Three callers: an eager Burrow whose maker is
+  to die half way, a kernel stack that could not be made whole, and a Larder table that is
+  given back under its lock because the next one was refused.
 - `alloc_user_pages(order, flags, exempt)` — the user pool's allocation
   (B-1a' round-1 close, 2026-09-23; "The user pool" below): charge the
   pool, `alloc_pages`, tag the head page `PG_USER`; NULL with nothing
@@ -74,7 +80,7 @@ table lists it as a trigger surface in its own right.
   parking test otherwise left the pool full for the rest of the boot. `capacity_set_reclaim(fn)`
   registers one more reclaim step the allocator tries before refusing, in the order
   of the calls and one at a time, the next only when the one before has nothing (the Image cache's
-  `image_cache_reclaim`, at most 512 pages a step, then the Larder's
+  `image_cache_reclaim`, at most 256 pages a step, then the Larder's
   `larder_reclaim`; two at most, and a third is an extinction at boot; the round-2
   close, below).
 - `capacity_within_size()` — whether the pool is within its size with everything charged to it, after the same reclaim.
@@ -82,13 +88,14 @@ table lists it as a trigger surface in its own right.
 - `capacity_charge_in_turns(npages)` — a program's charge for a caller that holds no lock (`dma_handle.c`, and
   `account_reserve` for a voucher, which may ask for as much as the pool: S29-719). It and
   `capacity_within_size` offer the CPU after each step of the reclaim, which may give one page, and stop there for a thread
-  that is to die (`capacity_reclaim_in_turn`, S29-710; `weft.reclaim_stops_for_a_death`). `capacity_charge_now(npages)` is one try
+  that is to die (`capacity_search_on`, S29-710; `weft.reclaim_stops_for_a_death`). `capacity_charge_now(npages)` is one try
   that reclaims nothing, for a caller that holds the account tree's lock, whose release tells of the pressure.
 - `alloc_user_pages_at_hand(order, flags)` (until 2026-12-28 `_spare`, a word that means something else now) — the same for a cache that can do
   without: never exempt, and a refusal reclaims nothing, so the caller may hold a
   spinlock ([[sub-kernel-larder]], a user's session).
 - `alloc_user_cache_page(sponsor)` — one such page that the cache gives back when the pool asks. It is
-  counted as spare from its first moment to its free ("What a cache gives back" below).
+  counted as spare from its first moment to its free ("What a cache gives back" below). There is none while anybody
+  searches for room.
 - `capacity_pool_spare()`, `capacity_pool_taken()` (charged less spare), `capacity_judge()` (the pool's level
   afresh, under the account tree's lock) and `capacity_spare_moved(was, now)`, for pages that become spare, or
   stop being so, with nothing allocated or freed ([[sub-kernel-burrow]]). The last may tell of the pressure, so
@@ -261,15 +268,23 @@ block is never parked, for every order the machine has a block of: `phys.big_blo
 **Room in the pool and no block** (2026-12-26). The pool counts pages and the buddy gives blocks, so
 a charge can land and the allocation behind it fail while an idle image or a session's cache holds
 the pages. The reclaim steps ran for a full pool alone. They run for a missing block too
-(`alloc_pages_reclaiming`), 2 MiB at a time, because what they give back lies anywhere and seldom
+(`alloc_pages_reclaiming`), 1 MiB at a time, because what they give back lies anywhere and seldom
 makes the block at once. Two bounds stand on it, for what is taken is others' cache and the caller
 may hold `as->lock`. A block above 2 MiB takes nothing: scattered pages do not make one, and a
 confined program could strip every idle image by asking for 64 MiB again and again, refused each time
-with its charges returned (audit round 8, S29-548). And a call asks 16 times at most, 32 MiB, so
+with its charges returned (audit round 8, S29-548). That held for the block and not for the room: the pool was asked
+first, so where it was full of cached pages the same request emptied every cache all the same. `user_block` looks for
+such a block before it asks the pool (`mag_finds_last`: in the buddy, and once more with the CPUs' single pages back
+in it; review RRRR, 2026-12-30). And a call asks 32 times at most, 32 MiB, so
 it ends whatever peers put back meanwhile. The TCB's block reclaims as a user's does: its charge is never
 refused, its block can be. Witnesses: `phys.idle_memory_goes_for_a_block`, for a program, the TCB and
 device memory, and that a cache's page, `KP_NOWAIT` and an impossible order ask for nothing;
-`phys.a_block_that_cannot_be_made_is_given_up` for both bounds.
+`phys.a_block_that_cannot_be_made_is_given_up` for both bounds, and that a full pool gives nothing for a block that is
+not there.
+
+Not bounded is how often. A block of up to 2 MiB that cannot be made costs others up to 32 MiB of cache in each call and
+the caller nothing that it keeps: on a host with the kernel's files one call every 10 ms, 1 % of a CPU, kept a reader of
+a file from ever finding a page of it (review RRRR). It takes a machine that has no free block of that size.
 
 **What a cache gives back** (S29-747, 2026-12-28). `g_user_pool_charged` has every user page, those too that the
 reclaim steps would return. `g_user_pool_spare` counts these: a Larder's pages by `PG_SPARE` on the page, an idle
@@ -286,6 +301,26 @@ Witnesses: `pressure.what_a_cache_holds_is_not_taken` (48 pages, 24 short of a W
 as the control), `pressure.a_caches_page_tells_nobody` (to the page beside both thresholds, and the refusal),
 `pressure.pages_that_become_spare_are_told`, and `account.blocks_that_exist_are_the_ledger`, which walks every
 frame and every idle image and compares their number with the count.
+
+**What is free holds nothing** (operator vote 2026-12-29). Until then `free_pages` gave a block back as
+it was, and only an allocation zeroed. No program could read another's bytes, but the memory of the
+machine kept them: 24 s behind a logout 64.7 MB of 64 MB of a home's text were in free pages (`ramsee.py`
+over the whole of the guest's memory), nearly all of it the Larder's. The wipe is `pages_wipe`, which
+`pages_zero` shares: `DC ZVA`, which clears a block of the CPU's cache without reading it, by the smallest size
+that any CPU's `DCZID_EL0` says (`hw_zva_block`, [[sub-kernel-boot-sequence]]), and words where one prohibits it.
+The smallest, because a wipe that is preempted can go on on another CPU, and steps of a larger block would leave gaps
+there. An order past `MAX_ORDER` stops the machine before the wipe, not behind it: `kfree` frees by the
+order in the frame, and a corrupted one would clear whatever lies behind the block. It runs before the charge goes back, so the pool
+has no room for the next while it lasts. It needs no barrier: the block becomes free under a lock that
+its next owner takes. Objects are wiped by their cache ([[sub-kernel-mm-slub]]), a stack by its poison
+([[sub-kernel-thread]]). Blocks that `pages_set_aside` keeps are not wiped, for a device may still
+write there, nor is a board's memory for devices ([[sub-kernel-devmem]]).
+Witnesses: `phys.what_comes_back_is_wiped` (every way back, by a mark in each word),
+`phys.a_wipe_is_exact` (both means, and nothing beside the pages asked for),
+`long_loops.a_block_is_wiped` (the CPU is offered). `phys_wipes_watch_for_test` counts, for one thread, the
+pages that its frees wiped and the most spin locks it held at one: none for a refused attach of 256 MiB
+(`long_loops.a_refused_attach_is_wiped_unlocked`), one for a reclaim. The allocation still zeroes for `KP_ZERO`: a block
+that was never given out is as the board left it, and no mark says which one that is.
 
 **Kernel data that a user pays for.** `alloc_user_bytes(sponsor, bytes, flags, spare, exempt)`
 and `free_user_bytes` give a block of the pool by its size in bytes and its address in the direct
@@ -421,6 +456,10 @@ Hot path is a masked stack pop (~a dozen instructions); miss cost is
 8 buddy-lock round-trips (the seam); `KP_ZERO` is the dominant cost
 of a zeroed alloc (page-sized store loop + one `dsb ish`).
 
+The wipe of what comes back costs a small Go build 0.9 % (216 ms without, 218 ms with it; 95 % of
+resamples 0.0 to +1.6), and ten builds in a row 1.5 % (+0.1 to +3.0): eight runs in turn of two kernels
+that differ in it alone, 2026-12-30.
+
 ## The user pool (B-1a', 2026-09-23; physical since the round-1 close)
 
 The memory bar (ARCH 6.5 "Capacity, and the I-32 default") says a program
@@ -504,28 +543,95 @@ stay the cache's.
 Proc's cached text held the pool -- pool-charged, counted against no space,
 evicted only when 120 more distinct images pushed it out of the table -- so
 every later user allocation was refused while free-able memory existed).
-`capacity_set_reclaim(fn)` registers one step more (`capacity_reclaim_only_for_test` puts one function, or none, in the place of all of them until `capacity_reclaim_restore_for_test`); `alloc_user_pages` asks
+`capacity_set_reclaim(fn)` registers one step more (`capacity_reclaim_only_for_test` puts one function, or none, in the place of all of them until `capacity_reclaim_restore_for_test`, and without the lock below, since a test's may do what a step may not; `capacity_reclaim_step_for_test` puts one there as a step); `alloc_user_pages` asks
 them in order for the charge's SHORTFALL -- the pages that have to leave the pool for
 the charge to land, never 0 (`pool_shortfall`; the round-4 audit's F19: an
 exempt overshoot used to cost one full scan of the cache per PAGE, each under
 the faulter's `as->lock`, and is folded into the one request) -- each time
 `pool_charge` refuses a NON-exempt charge, and asks the pool again, giving up
 only when nothing is registered or nothing was reclaimable. The Image cache registers `image_cache_reclaim`
-([[sub-kernel-image]]): under `g_image_lock` it strips the least recently
+([[sub-kernel-image]]): it strips the least recently
 used IDLE entries -- one handle (the cache's), no mapping, resident pages --
 of their pages (`burrow_image_strip`, [[sub-kernel-burrow]]) and leaves
 them cached and empty for the next mapper to page in again: Plan 9's
 `imagereclaim` when the page pool runs low, Linux's page cache giving way
-to anonymous demand. It gives at most 512 pages in one step, for its lock is held through it, and is asked again as long as it gives
-any. What is still missing then comes out of the pages that users' 9P
+to anonymous demand. It gives at most 256 pages in one step, the nodes over them among them (`demand_page.a_strip_counts_the_nodes`),
+for each is wiped, and is asked again as long as it gives any. What is still missing then comes out of the pages that users' 9P
 sessions cache (`larder_reclaim`, [[sub-kernel-larder]]: `g_pooled_lock` -> one
 `l->lock` -> the allocator's own locks). A thread create reaches it too, through
 `capacity_charge`, holding no lock. It runs in the allocating context, under whatever that
 holds (`as->lock` for a fault), takes `g_image_lock` -> the
-victim's `v->lock` -> the buddy, and allocates nothing; no allocator caller
+victim's `v->lock`, then behind both the buddy's, and allocates nothing; no allocator caller
 holds any of those (the pagemap allocates its nodes outside `v->lock`; the
 cache creates outside its own lock). An exempt charge never refuses, so the
 TCB never reclaims and never waits on a strip.
+
+**Who finds nothing waits, and asks again** (2026-12-29, reviews CCCC and DDDD; 2026-12-30, reviews PPPP and QQQQ). What a step takes off is on its way
+until it is wiped and back, so another CPU that found the caches empty meanwhile was refused although 512 KiB were
+coming; and before that, although they had come, since it had asked the pool before the step. Steps run side by side,
+each on one CPU to its end, its frees too, and `g_step_on` has a number for each CPU that is odd meanwhile. A step that
+gives nothing waits until every number that was odd has changed, one step's time at the most, as no step waits for
+another. (One lock around the steps, the first cure, made a fault wait for the wipes of all CPUs before it, with
+interrupts masked.) So a step that gives nothing says that nothing is on its way either.
+
+To ask once more behind it was not enough. While one CPU waited for a step, a file read on another took each page as it
+came back, charged it and had it counted as spare again, in a session that the first had looked at before: its program
+was refused with all of the pool's room spare (37,652 of 9.5 million questions, with this file, the Larder and the image
+cache built for a host whose threads are the CPUs, and a reader that asks no server; rarer in a kernel, but the order is
+the same). So whoever is refused searches (`struct capacity_search`, `search_goes_on`), and all five who ask the pool do
+it alike: `capacity_charge`, `capacity_charge_in_turns`, `capacity_within_size`, `user_pages_pay` and
+`kobj_dma_enter_pool`. A search is a look, which is a step and the wait for those under way, and the question again.
+From before the look until the question it is in `g_searches`, and meanwhile `alloc_user_cache_page` gives no page: a
+cache goes on with those it has, and a read that is not cached is served all the same. A cache is looked at under the
+lock it takes pages under, so a page it took before the count went up is found. What can become spare behind a look is
+then only an image that a program lets go of.
+
+*It ends by what is taken.* `give_back_helps` asks whether `n` more would fit without all that is spare
+(`capacity_pool_taken`), and before the first look too: a request that no give-back can help costs no cache a page. A
+page on its way out is no longer spare a moment before it has left the pool, so a no is asked for again behind the steps
+under way. (Two pages, each between its two counts at one of the two moments, can still make a no of it. That order was
+played by hand and not met in 193 million questions; both counts in one word would end it.) In the first form a search ended when nothing was spare. Then a program could be told no with three pages
+free: they went from spare to free, off by somebody who wanted more and got none, between its question and that count.
+Where something is spare in each count and in no look, as an image that programs take up and let go of can be, eight
+looks in vain in a row (`SEARCH_LOOKS`) are the end, for the caller may hold `as->lock`.
+
+*It is on only while its thread runs*, a program's in a system call or a fault. Before each further look the CPU is offered, which a caller with a lock turns into
+nothing ([[sub-kernel-sched]]), and the count is down then. In the first form it stayed up over the whole search: a
+program that asked for as much as the pool is large, which nobody is charged for, put its thread behind twenty others in
+the middle of one, and no session of any user had a page more until its turn. Two such threads kept a reader of a file at
+50 pages in a millisecond instead of 30,000 (run on a host with the kernel's files and a run queue made of sleeps). A
+kernel thread the tick can switch out between the look and the question. The one that asks the pool so is a polled
+ring's, for its session's tables, and the caches then take no page until its next turn.
+
+*A search for a block keeps nobody off*, though it takes what they have. `alloc_pages_reclaiming` is asked by those the
+pool has said yes to, and for device memory outside it; it is the machine that has no block of that size. It makes at most 32 turns while each gives something, asks after each, also after
+one that gave nothing, and is not in `g_searches`.
+
+*A cache's tables* are asked for as a whole before the first is taken (`capacity_cache_fits`), and not while anybody
+searches: what is taken and given back for want of the next is missing meanwhile, and no look finds it. The pool has to
+have the room and the buddy the blocks (`buddy_has`, for all of them at one moment). With the room alone a session read
+a page and took 128 pages and gave them back, each time, for as long as there was no free block of 2 MiB for the array;
+of 10 million questions beside three such readers 427,486 were refused with 637 pages free or spare.
+
+With the kernel's files on a host whose threads are the CPUs, 83 million questions in eight runs beside readers, programs
+from files and sessions that end: none refused. Without the count of who searches and with one look only it was 866 of
+5.6 million; with either of the two left out alone none was seen.
+Witnesses: `phys.whoever_is_refused_asks_once_more`, `phys.a_search_looks_again` (how often, that no cache has a page
+in a look, and that one has afterwards), `phys.who_waits_for_a_turn_keeps_no_cache_off`,
+`phys.a_page_between_its_two_counts_is_had`, `larder.what_cannot_be_had_takes_nothing`,
+`larder.a_table_that_does_not_fit_is_not_begun`, `larder.a_fill_leaves_a_search_alone`,
+`phys.a_block_that_came_back_is_had`, `phys.who_finds_nothing_waits`, `phys.a_long_search_offers_the_cpu`.
+
+**A cache that gives back of itself does so in the same steps** (2026-12-30, review OOOO). A session that ends has cached
+pages, and so has an image that leaves the cache. They count as spare until they are free, no reclaim had them, and
+nobody waited for them: a program was refused while the account said that there was room. `capacity_step_begin` and
+`capacity_step_end` are what `capacity_reclaim` puts around its own step, for `larder_destroy` ([[sub-kernel-larder]])
+and `leaver_empty` ([[sub-kernel-image]]): the CPU's number odd and preemption off, as much as one call of the reclaim
+gives taken off and freed, and the number even again. Pages with `PG_SPARE` go in no other way, and until a step takes
+them the reclaim has to find them. Where they are taken off (`burrow_image_strip`, a session's `pages_give_back_locked`)
+`capacity_spare_taken` stops the machine outside a step: a step that begins behind that is one that nobody waits for,
+and no test that looks at the frees alone can tell. `phys_wipes_loose_for_test` counts, for the thread that is watched,
+those that were freed outside a step or under a lock.
 
 Witnesses: `demand_page.reclaim_asks_for_the_shortfall` (the pool parked ONE
 PAST full, a two-page idle image: one reclaim call frees both pages and the

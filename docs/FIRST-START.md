@@ -105,7 +105,13 @@ Once the machine is closing (POWER-DESIGN.md) it is not started.
 It leaves with 0 when the system is founded; `joey` then offers the login. On any other end `joey`
 starts it again, paced as logins are.
 
-It is a sequence of questions, not a form, so that it reads the same on a screen and on a line:
+It is a sequence of questions, not a form, so that it is the same on a screen and on a line. On a line they
+follow one another down the terminal. Where a screen of at least 80 by 24 cells shows the console, each has a page of
+its own (operator vote, 2026-12-29): a column of 64 cells in the middle, a band of stripes over it that fills with the
+four steps (name, passphrase, second key, recovery phrase), and what was wrong with an answer under the place where it
+is typed. `/dev/beacon` says whether a renderer shows the console, and `/dev/winsize` how large its screen is. The size
+comes with its first picture, while the start goes on, so `founding` waits for that before it logs that it asks: five
+seconds at most, and once. A screen that changes its size is looked at again with the next page. The order:
 
 1. a welcome, and that nothing it asks for leaves the machine;
 2. the name: letters, digits, `.`, `_`, `-`, at most 24; asked again with the reason when it does not
@@ -130,6 +136,23 @@ worth nothing.
 owner may keep that in a file. The renderer of the screen turns that copy off when the machine is
 started with `thylacine.display=gpu` (DISPLAY-MODES.md 1b), which the Mac app does. On a machine
 whose console is the serial line the phrase is shown on it, because there is no other place.
+
+A serial line beside a screen gets the page that the screen has, with the escape sequences that place it. A terminal
+there which is smaller than the screen shows it cut or broken. `login` and its `!recover` have the same pages
+(`founding::page`): the login's two prompts stand under the whole band, and what it has to say to the person, such as why
+a login was refused, stands under them until a passphrase has been typed or a recovery begins. An Enter alone asks for
+the name again and leaves it there. What the person needs for the next tries, such as that both recovery phrases are to be
+kept, stands under that again, and no refused login takes it away: it stands until a session, the next recovery or another
+window size. A recovery whose phrase is refused therefore says itself that the other of two phrases may be the right one.
+Nothing of a login's page stays beside a session, and nothing of a session beside
+the next login's page.
+
+On a machine started with `thylacine.display=gpu` no line of the log gets onto a page, since the log goes to the serial
+line alone once the renderer is up. On any other machine with a screen one may come up in the row that is typed in, and
+stands there until the next page.
+
+Every page of the first start and of a recovery clears the scrollback of a terminal on the serial line too, so that
+nothing of a phrase is left there. The login's own page leaves it, with the lines of the start.
 
 ## 5. The build
 
@@ -185,6 +208,9 @@ Built: `corvus` (`usr/corvus/src/founding.rs`, `handle_found`), `/bin/founding` 
 pool, and once more after a cut in that; the power is cut while the phrase is shown and again while the founding is
 written; the owner logs in, starts again and uses the phrase; a founded disk that looks unfinished gets no other
 owner; the table of users is lost). The legs about the empty pool are written and have not run yet.
+`ls-login-page` holds what stands under the login's places: that the system has an owner, why a login was refused, also
+after the window was made larger or smaller, what a recovery said, through two refusals, and what one says that is given
+the phrase that has been replaced. It has not run in a guest yet. Over founding's own pages, said by a program in the guest's place, it is red with each of ten faults.
 
 Run on 2026-12-25 on an Apple M2, on the image that `FIRST_START=y` makes. The scenario passes with
 the power cut 0, 20, 40, 80, 160 and 320 ms behind "Saving.": up to 40 ms the next start asked again,

@@ -1242,7 +1242,7 @@ have to go for that limit to be NORMAL again.
 
 **What a cache gives back is not taken.** The pool counts every page that is charged to it, and of those the
 ones that the kernel only keeps in case somebody wants them again: the file pages that the 9P sessions of users
-have cached, and the pages of images that no program maps. Before the pool refuses a program it takes these
+have cached, and the pages of images that no program maps, with the nodes that index them. Before the pool refuses a program it takes these
 back, so they are in nobody's way. The pool's level, its thresholds and its room therefore go by the charged
 pages less the spare ones, and `/ctl/memory` shows both, `charged:` and `spare:`. Until 2026-12-28 they went
 by the charged pages alone. A session that had read much, 85 MiB after one boot and a login, was told of a
@@ -1254,9 +1254,11 @@ shortage that the next request would have ended, and Halcyon answered it by givi
 - *Neither does the root's ledger lessen the room by it.* These pages are on it, and it bounds an account that
   has no limit as the pool does.
 - *A cache's tables are not spare.* They stay as long as their session.
-- *An image that has left the cache is spare until it is freed,* though no reclaim finds it any more: its pages are
-  on their way back. A program that asks in just that moment can be refused one of them. A session gives its
-  pages back before it leaves the reclaim's list.
+- *What leaves a cache is spare until it is freed,* and the reclaim finds it until then. An image that has left the
+  table and a session that ends give their pages back in steps, and a program that is refused waits for a step
+  that is under way.
+- *A request is refused when it would not fit though all that is spare were given.* Then no cache gives up a page
+  for it.
 - *Not every caller can have them.* One that may not make the pool reclaim, such as a cache filling itself under
   a spinlock, is refused while the pool is full of spare pages. It is the caller that can do without.
 

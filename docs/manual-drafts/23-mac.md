@@ -1,6 +1,6 @@
 # The Mac's files at /mnt/mac
 
-When Thylacine runs in Thylacine for Mac, the Mac app serves each login session a small tree at `/mnt/mac`. The tree holds `snarf`, the text on the Mac's pasteboard, and `folders`, which holds one directory for each folder shared from the Mac. A program in the session reads and changes these files with the ordinary tools; a change to a shared folder is made on the Mac at once, by the Mac app, as the Mac user who runs it.
+When Thylacine runs in Thylacine for Mac, the Mac app serves each login session a small tree at `/mnt/mac`. The tree holds `keymap`, the Mac's keyboard layout, `snarf`, the text on the Mac's pasteboard, and `folders`, which holds one directory for each folder shared from the Mac. A program in the session reads and changes these files with the ordinary tools; a change to a shared folder is made on the Mac at once, by the Mac app, as the Mac user who runs it.
 
 The tree is present only while the Mac app is running and connected. Under any other host there is no line to the Mac, and `/mnt/mac` stays an empty directory. A session has its own mount of the tree, made when the session started, so another user's session cannot reach it. A shared folder can be shared read-only, in which case every change to it is refused. Links that a shared folder holds are followed within `/mnt/mac`, as links in a Haul mount are within that mount (see Remote files with Haul).
 
@@ -14,7 +14,7 @@ List the tree:
 ls /mnt/mac
 ```
 
-A connected session lists `folders` and `snarf`. If the Mac app was not on the line when the session started, login printed `newns: /mnt/mac not mounted: I/O error` before the shell's first prompt, and `/mnt/mac` is empty for the whole session. When the Mac app is connected again, log in again to get a session with the tree. Under a host other than the Mac app, login prints nothing about `/mnt/mac`.
+A connected session lists `folders`, `keymap` and `snarf`. If the Mac app was not on the line when the session started, login printed `newns: /mnt/mac not mounted: I/O error` before the shell's first prompt, and `/mnt/mac` is empty for the whole session. When the Mac app is connected again, log in again to get a session with the tree. Under a host other than the Mac app, login prints nothing about `/mnt/mac`.
 
 ### Read and set the Mac's pasteboard
 
