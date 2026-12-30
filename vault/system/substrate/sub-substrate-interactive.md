@@ -75,7 +75,7 @@ locks: []
 abis: []
 design: ["docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -112,7 +112,7 @@ This is not the pending/partial-output SAK or multi-session capacity witness.
 private-async kernel as well: its header has the bake and the boot. One boot runs the
 probe once per submission of the client's run, held before the submission and after it,
 with physical Ctrl+Alt+F10 at each. See [[sub-interaction-native]] for what a run checks.
-It skips without the image, and it has not yet run.
+It skips without the image. It ran green on 2026-12-29, in 634 s.
 
 `ls-ut-paste` needs the same bake and posting. Its probe hosts a real ut on a pts against
 [[sub-loom-fixture]]: the key puts text in the line and nothing runs until Enter, a line too
