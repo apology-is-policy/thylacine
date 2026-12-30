@@ -81,23 +81,15 @@ static void judge_test_window(const struct pressure *p) {
 static inline void judge_test_window(const struct pressure *p) { (void)p; }
 #endif
 
-// The thresholds are of what is counted, and the reservations, which move only under the tree
-// lock, are taken off them here. Whoever changes a reservation judges again.
-u64 pressure_counted(const u64 *count, const u64 *spare) {
-    if (!spare) return __atomic_load_n(count, __ATOMIC_SEQ_CST);
-    // Both as they were at one moment, for a reader that is held up between the two loads. While
-    // others keep moving them it does with what it has: they look after it.
-    u64 all, off, was = __atomic_load_n(spare, __ATOMIC_SEQ_CST);
-    for (u32 turn = 0; ; turn++, was = off) {
-        all = __atomic_load_n(count, __ATOMIC_SEQ_CST);
-        off = __atomic_load_n(spare, __ATOMIC_SEQ_CST);
-        if (off == was || turn == 7u) break;
-    }
-    return all > off ? all - off : 0u;
+static u64 counted(const u64 *count, bool with_spare) {
+    const u64 word = __atomic_load_n(count, __ATOMIC_SEQ_CST);
+    return with_spare ? pressure_less_spare(word) : word;
 }
 
-void pressure_judge(struct pressure *p, u64 limit, u64 reserved, const u64 *count, const u64 *spare) {
-    u64 used = pressure_counted(count, spare);
+// The thresholds are of what is counted, and the reservations, which move only under the tree
+// lock, are taken off them here. Whoever changes a reservation judges again.
+void pressure_judge(struct pressure *p, u64 limit, u64 reserved, const u64 *count, bool with_spare) {
+    u64 used = counted(count, with_spare);
     judge_test_window(p);
     u32 level = pressure_level(limit, used + reserved, p->level);
     if (level != p->level) {
@@ -107,7 +99,7 @@ void pressure_judge(struct pressure *p, u64 limit, u64 reserved, const u64 *coun
     u64 rise = rises_at(limit, level), fall = falls_below(limit, level);
     __atomic_store_n(&p->rise, rise > reserved ? rise - reserved : 0u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&p->fall, fall > reserved ? fall - reserved : 0u, __ATOMIC_SEQ_CST);
-    pressure_moved(p, pressure_counted(count, spare));
+    pressure_moved(p, counted(count, with_spare));
 }
 
 void pressure_clear(struct pressure *p) {

@@ -1290,14 +1290,14 @@ a judgement has met the new thresholds or is seen by that second look. A judgeme
 level changed tells too, since it may have been made by a program that only asked, while another
 sleeps on the change. A refusal is counted before it is told.
 
-The pool has two counts, and whoever moves one of them reads the other after it. Of two that move at once the
-later therefore sees what both have done, and meets the threshold that they cross together. A page that a cache
-takes is counted as spare first and charged then, and one that it frees is counted off the spare ones first and
-off the charged ones then. In between, the difference is off by that page for whoever reads it just then,
-and the look at the thresholds comes with the second step, when it is right again. A judgement reads the spare count
-before and after the other one and begins again when it has moved, so that one which is held up between the two
-does not take pages that have gone for a shortage. `specs/pressure.tla` has all
-of this, with a configuration for each of ten ways to get it wrong.
+The pool has two counts, and they are the halves of one word: what is charged, and what of it is spare. A page that a
+cache takes or frees moves both in one step, so at no moment does anybody find it in one count and not in the other: the
+pool's level and its room are never a page off, and no request is refused for a page that is on its way back. A program with
+no limit of its own is told the smaller of that room and of what the ledger leaves, and the ledger is moved a step apart from
+the pool. So for a moment its answer can be too small by what a cache just gave back, and never too large.
+Whoever moves the word compares with the thresholds what it is behind his own step. The steps have one order, so of two
+that cross a threshold together the later one meets it. `specs/pressure.tla` has all of this, with a configuration for
+each of nine ways to get it wrong, and `specs/pool_counts.tla` what two words in place of the one get wrong.
 
 **`generation` says that there is something unread.** It is the account's own count of the looks that
 found something changed: a level that it reads, a refusal that it hears of, or a limit that came or
