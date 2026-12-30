@@ -26,6 +26,7 @@
 #include "kaslr.h"                    // what the image's addresses can be, for the SP test's pins
 #include "mmu.h"                      // the ranges the SP test tells apart
 #include "uaccess.h"                  // R12-uaccess: kernel-mode user-VA fault-fixup
+#include "fwscreen.h"
 #include "uart.h"                     // #214: raw banner in the recursion-guard runaway path
 
 #include <thylacine/cons.h>           // #214: cons_tx_claim_for_dump in the runaway path
@@ -181,6 +182,7 @@ static void el1_sync_runaway(unsigned cpu, const struct exception_context *ctx) 
     // say so AFTER the line, on extinction()'s exact terms -- the note must not
     // precede the ABI line and must carry no EXTINCTION token at column 0.
     bool ring = cons_tx_claim_for_dump();
+    const u64 from = uart_written();
     uart_puts("\nEXTINCTION: el1-sync recursion, cpu ");
     uart_putdec((u64)cpu);
     uart_puts(" elr ");
@@ -192,6 +194,7 @@ static void el1_sync_runaway(unsigned cpu, const struct exception_context *ctx) 
     uart_puts(" (parked; corpse intact)\n");
     if (!ring)
         uart_puts("  console-ring: NOT held (a peer kept it past the bound; the line above may be torn)\n");
+    fwscreen_last(from);                                 // the last thing: nobody handles a fault of it
     _torpor();
 }
 

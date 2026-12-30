@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <thylacine/logscreen.h>
 #include <thylacine/types.h>
 
 enum uart_kind { UART_PL011, UART_AUX };
@@ -51,6 +52,13 @@ struct uart_kept {
     char text[UART_KEPT];
 };
 const struct uart_kept *uart_kept(void);
+uint64_t uart_written(void);                // its `written`, on any CPU
+
+// The ring of logscreen.h with the last LOGRING_PLACES of them, for a reader that goes along. What
+// was printed before the first call is copied into it, and from then on each byte goes into both:
+// that call comes with the MMU on and while one CPU runs.
+_Static_assert(LOGRING_PLACES <= UART_KEPT, "the record has them");
+const u32 *uart_mirror(void);
 
 // Keep these as well. The ring of cons.c does as they go into it, in the order in which they
 // were printed: what a wire that stands never takes is in the record all the same.
