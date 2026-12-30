@@ -194,18 +194,19 @@ void test_9p_session_version_handshake(void) {
 }
 
 void test_9p_session_attach_handshake(void) {
-    static struct p9_session s;      // under the 8192-byte frame bound
-    p9_session_init(&s, /*root_fid=*/0, 8192);
+    struct p9_session *const s = test_scratch(sizeof *s);
+    if (!s) return;
+    p9_session_init(s, /*root_fid=*/0, 8192);
 
     // Drive Tversion + Rversion.
-    int len = p9_session_send_version(&s, g_buf, sizeof(g_buf), NULL, 0);
+    int len = p9_session_send_version(s, g_buf, sizeof(g_buf), NULL, 0);
     TEST_ASSERT(len > 0, "Tversion built");
     len = synth_rversion(g_buf, sizeof(g_buf), 8192);
     struct p9_dispatch_result r;
-    p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r);
+    p9_session_dispatch_rmsg(s, g_buf, (size_t)len, &r);
 
     // Tattach.
-    len = p9_session_send_attach(&s, g_buf, sizeof(g_buf),
+    len = p9_session_send_attach(s, g_buf, sizeof(g_buf),
                                  (const u8 *)"alice", 5,
                                  (const u8 *)"/", 1, 1000);
     TEST_ASSERT(len > 0, "send_attach ok");
@@ -214,16 +215,16 @@ void test_9p_session_attach_handshake(void) {
     TEST_EXPECT_EQ((u64)ty, (u64)P9_TATTACH, "Tattach type");
     // Tag should be 0 (first allocation).
     TEST_EXPECT_EQ((u64)tag, (u64)0, "first allocated tag = 0");
-    TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)1, "one inflight after Tattach");
+    TEST_EXPECT_EQ((u64)p9_session_inflight(s), (u64)1, "one inflight after Tattach");
 
     // Synthesize Rattach.
     len = synth_rattach(g_buf, sizeof(g_buf), tag, P9_QTDIR, 1, 42);
     struct p9_dispatch_result r2;
-    int rc = p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r2);
+    int rc = p9_session_dispatch_rmsg(s, g_buf, (size_t)len, &r2);
     TEST_EXPECT_EQ(rc, 0, "dispatch Rattach ok");
-    TEST_EXPECT_EQ((u64)s.state, (u64)P9_SESS_OPEN, "post-Rattach state = OPEN");
-    TEST_ASSERT(p9_session_fid_bound(&s, 0), "root_fid bound after Rattach");
-    TEST_EXPECT_EQ((u64)p9_session_inflight(&s), (u64)0, "no inflight after dispatch");
+    TEST_EXPECT_EQ((u64)s->state, (u64)P9_SESS_OPEN, "post-Rattach state = OPEN");
+    TEST_ASSERT(p9_session_fid_bound(s, 0), "root_fid bound after Rattach");
+    TEST_EXPECT_EQ((u64)p9_session_inflight(s), (u64)0, "no inflight after dispatch");
     TEST_EXPECT_EQ((u64)r2.kind, (u64)P9_TATTACH, "result kind = TATTACH");
     TEST_EXPECT_EQ(r2.attach_qid.path, (u64)42, "Rattach qid path round-trip");
 }
@@ -736,20 +737,21 @@ void test_9p_session_flush_owner_waits_keeps_fid_live(void) {
 }
 
 void test_9p_session_clunk_round_trip(void) {
-    static struct p9_session s;      // under the 8192-byte frame bound
-    drive_session_open(&s, /*root_fid=*/0);
+    struct p9_session *const s = test_scratch(sizeof *s);
+    if (!s) return;
+    drive_session_open(s, /*root_fid=*/0);
     // Walk + bind a fid.
     u32 nf = P9_NOFID;
-    int len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &nf, 1, g_wnames, g_wlens);
+    int len = p9_session_send_walk(s, g_buf, sizeof(g_buf), 0, true, &nf, 1, g_wnames, g_wlens);
     u32 sz; u8 ty; u16 tag;
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
     len = synth_rwalk_single(g_buf, sizeof(g_buf), tag, P9_QTFILE, 1, 300);
     struct p9_dispatch_result r;
-    p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r);
-    TEST_ASSERT(p9_session_fid_bound(&s, nf), "the fid bound after walk");
+    p9_session_dispatch_rmsg(s, g_buf, (size_t)len, &r);
+    TEST_ASSERT(p9_session_fid_bound(s, nf), "the fid bound after walk");
 
     // Clunk it.
-    len = p9_session_send_clunk(&s, g_buf, sizeof(g_buf), nf, true);
+    len = p9_session_send_clunk(s, g_buf, sizeof(g_buf), nf, true);
     TEST_ASSERT(len > 0, "send_clunk ok");
     p9_peek_header(g_buf, (size_t)len, &sz, &ty, &tag);
     TEST_EXPECT_EQ((u64)ty, (u64)P9_TCLUNK, "Tclunk type");
@@ -757,13 +759,13 @@ void test_9p_session_clunk_round_trip(void) {
     // Synthesize Rclunk.
     len = synth_rclunk(g_buf, sizeof(g_buf), tag);
     struct p9_dispatch_result r2;
-    int rc = p9_session_dispatch_rmsg(&s, g_buf, (size_t)len, &r2);
+    int rc = p9_session_dispatch_rmsg(s, g_buf, (size_t)len, &r2);
     TEST_EXPECT_EQ(rc, 0, "dispatch Rclunk ok");
     TEST_EXPECT_EQ((u64)r2.kind, (u64)P9_TCLUNK, "result kind = TCLUNK");
-    TEST_ASSERT(!p9_session_fid_bound(&s, nf), "the fid unbound after Rclunk");
+    TEST_ASSERT(!p9_session_fid_bound(s, nf), "the fid unbound after Rclunk");
     // The Rclunk frees the number: it is the lowest free again.
     u32 again = P9_NOFID;
-    len = p9_session_send_walk(&s, g_buf, sizeof(g_buf), 0, true, &again, 1, g_wnames, g_wlens);
+    len = p9_session_send_walk(s, g_buf, sizeof(g_buf), 0, true, &again, 1, g_wnames, g_wlens);
     TEST_ASSERT(len > 0, "a walk after the Rclunk");
     TEST_EXPECT_EQ((u64)again, (u64)nf, "takes the clunked number again");
 }
@@ -2168,32 +2170,34 @@ static u32 fill_op_share(struct p9_session *s, u32 n, u16 *first) {
 // abandon the headroom exists to prevent.
 void test_9p_session_flush_headroom_grows_table(void) {
     const u32 share = P9_TAG_CHUNK;
-    static struct p9_session s;      // two would nearly fill a thread stack
-    TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
-    s.ops_max = share;
+    struct p9_session *const s = test_scratch(sizeof *s);
+    if (!s) return;
+    TEST_EXPECT_EQ(drive_session_open(s, 0), 0, "open");
+    s->ops_max = share;
     u16 first = P9_NOTAG;
-    u32 held = fill_op_share(&s, share, &first);
-    bool op_refused = p9_session_send_getattr(&s, g_buf, sizeof(g_buf), 0,
+    u32 held = fill_op_share(s, share, &first);
+    bool op_refused = p9_session_send_getattr(s, g_buf, sizeof(g_buf), 0,
                                               P9_GETATTR_BASIC) < 0;
-    bool no_op_tag  = !p9_session_has_free_tag(&s);
-    int  flen = p9_session_send_flush(&s, g_buf, sizeof(g_buf), first);
+    bool no_op_tag  = !p9_session_has_free_tag(s);
+    int  flen = p9_session_send_flush(s, g_buf, sizeof(g_buf), first);
     u32 sz; u8 ty; u16 ft = P9_NOTAG;
     if (flen > 0) (void)p9_peek_header(g_buf, (size_t)flen, &sz, &ty, &ft);
-    u32 chunks = s.n_chunks;
+    u32 chunks = s->n_chunks;
     int rlen = synth_rmsg(g_buf, sizeof(g_buf), P9_RFLUSH, ft, NULL, 0);
     struct p9_dispatch_result r;
-    int drc = p9_session_dispatch_rmsg(&s, g_buf, (size_t)rlen, &r);
-    u64 after = p9_session_inflight(&s);
-    p9_session_destroy(&s);
+    int drc = p9_session_dispatch_rmsg(s, g_buf, (size_t)rlen, &r);
+    u64 after = p9_session_inflight(s);
+    p9_session_destroy(s);
 
-    static struct p9_session c;
-    TEST_EXPECT_EQ(drive_session_open(&c, 0), 0, "open (control)");
-    c.ops_max   = share;
-    c.tag_limit = share;
+    struct p9_session *const c = test_scratch(sizeof *c);
+    if (!c) return;
+    TEST_EXPECT_EQ(drive_session_open(c, 0), 0, "open (control)");
+    c->ops_max   = share;
+    c->tag_limit = share;
     u16 cfirst = P9_NOTAG;
-    u32 cheld  = fill_op_share(&c, share, &cfirst);
-    int cflen  = p9_session_send_flush(&c, g_buf, sizeof(g_buf), cfirst);
-    p9_session_destroy(&c);
+    u32 cheld  = fill_op_share(c, share, &cfirst);
+    int cflen  = p9_session_send_flush(c, g_buf, sizeof(g_buf), cfirst);
+    p9_session_destroy(c);
 
     TEST_EXPECT_EQ((u64)held, (u64)share, "the op share filled");
     TEST_ASSERT(op_refused && no_op_tag, "an op finds no tag");
@@ -2211,18 +2215,19 @@ void test_9p_session_flush_headroom_grows_table(void) {
 void test_9p_session_tables_are_paid_for(void) {
     enum { TAGS = 3 * P9_TAG_CHUNK, FIDS = 9 * P9_FID_CHUNK };
     const u32 per_page = (u32)(PAGE_SIZE / sizeof(struct p9_fid_chunk));
-    static struct p9_session s;
+    struct p9_session *const s = test_scratch(sizeof *s);
+    if (!s) return;
     u32 paid[2], left[2], filled[2];
     int grown[2];
     (void)image_cache_evict_idle_for_test();
     for (u32 k = 0; k < 2; k++) {
-        TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
-        if (k == 0) p9_session_use_pool(&s, NULL, NULL, 0);
+        TEST_EXPECT_EQ(drive_session_open(s, 0), 0, "open");
+        if (k == 0) p9_session_use_pool(s, NULL, NULL, 0);
         u32 was   = capacity_pool_charged();
-        grown[k]  = p9_session_reserve_tags(&s, TAGS) | p9_session_reserve_fids(&s, FIDS);
-        filled[k] = (u32)p9_session_fill_fids_for_test(&s, FIDS);
+        grown[k]  = p9_session_reserve_tags(s, TAGS) | p9_session_reserve_fids(s, FIDS);
+        filled[k] = (u32)p9_session_fill_fids_for_test(s, FIDS);
         paid[k]   = capacity_pool_charged() - was;
-        p9_session_destroy(&s);
+        p9_session_destroy(s);
         left[k]   = capacity_pool_charged() - was;
     }
     TEST_ASSERT(per_page > 1u && per_page < 8u, "premise: nine chunks take two pages");
@@ -2239,30 +2244,31 @@ void test_9p_session_tables_are_paid_for(void) {
 // kind has room, and yet every op's Tflush still finds a tag. Control: with memory both do.
 void test_9p_session_shares_follow_the_table(void) {
     enum { HALF = P9_TAG_CHUNK / 2, QUARTER = P9_TAG_CHUNK / 4 };
-    static struct p9_session s;
+    struct p9_session *const s = test_scratch(sizeof *s);
+    if (!s) return;
     static u16 tag[HALF];
-    TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
-    p9_session_use_pool(&s, NULL, NULL, 0);
+    TEST_EXPECT_EQ(drive_session_open(s, 0), 0, "open");
+    p9_session_use_pool(s, NULL, NULL, 0);
     (void)image_cache_evict_idle_for_test();
     u32 park = capacity_pool_pages() - capacity_pool_charged();
     capacity_pool_park_for_test(park);
     u32 ops = 0, async = 0, flushes = 0;
     for (u32 i = 0; i < P9_TAG_CHUNK; i++) {
-        bool a = p9_session_async_room(&s, P9_GROW_RECLAIM);
+        bool a = p9_session_async_room(s, P9_GROW_RECLAIM);
         u16 t = P9_NOTAG;
-        if (fill_op_share(&s, 1, &t) == 0) break;
-        if (a) { p9_session_mark_async(&s, t, true); async++; }
+        if (fill_op_share(s, 1, &t) == 0) break;
+        if (a) { p9_session_mark_async(s, t, true); async++; }
         if (ops < HALF) tag[ops] = t;
         ops++;
     }
-    bool no_room = !p9_session_has_free_tag(&s) && !p9_session_async_room(&s, P9_GROW_RECLAIM);
+    bool no_room = !p9_session_has_free_tag(s) && !p9_session_async_room(s, P9_GROW_RECLAIM);
     for (u32 i = 0; i < ops && i < HALF; i++)
-        if (p9_session_send_flush(&s, g_buf, sizeof(g_buf), tag[i]) > 0) flushes++;
-    u32 chunks = s.n_chunks;
+        if (p9_session_send_flush(s, g_buf, sizeof(g_buf), tag[i]) > 0) flushes++;
+    u32 chunks = s->n_chunks;
     capacity_pool_unpark_for_test(park);
-    bool sync_room  = p9_session_has_free_tag(&s);
-    bool async_room = p9_session_async_room(&s, P9_GROW_RECLAIM);
-    p9_session_destroy(&s);
+    bool sync_room  = p9_session_has_free_tag(s);
+    bool async_room = p9_session_async_room(s, P9_GROW_RECLAIM);
+    p9_session_destroy(s);
     TEST_EXPECT_EQ(async, (u32)QUARTER, "async ops hold at most a quarter of the tags there are");
     TEST_EXPECT_EQ(ops, (u32)HALF, "and ops of both kinds half");
     TEST_ASSERT(no_room, "then there is room for neither");
@@ -2275,34 +2281,35 @@ void test_9p_session_shares_follow_the_table(void) {
 // of what they held before; past them it asks the pool, and gives back what it had from there.
 void test_9p_session_own_chunks_need_no_memory(void) {
     enum { OWN = 3, TAGS = (OWN + 1) * P9_TAG_CHUNK };
-    static struct p9_session s;
+    struct p9_session *const s = test_scratch(sizeof *s);
+    if (!s) return;
     struct p9_tag_chunk *own = test_scratch(OWN * sizeof(*own));
     if (!own) return;
     for (size_t i = 0; i < OWN * sizeof(*own); i++) ((u8 *)own)[i] = 0xff;
-    TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
-    p9_session_use_pool(&s, NULL, own, OWN);
+    TEST_EXPECT_EQ(drive_session_open(s, 0), 0, "open");
+    p9_session_use_pool(s, NULL, own, OWN);
     (void)image_cache_evict_idle_for_test();
     u32 was  = capacity_pool_charged(), park = capacity_pool_pages() - was;
     capacity_pool_park_for_test(park);
     u32 async = 0, ops = 0, flushes = 0;
     u16 first = P9_NOTAG;
-    for (; async < TAGS && p9_session_async_room(&s, P9_GROW_RECLAIM); async++, ops++) {
+    for (; async < TAGS && p9_session_async_room(s, P9_GROW_RECLAIM); async++, ops++) {
         u16 t = P9_NOTAG;
-        if (fill_op_share(&s, 1, &t) != 1) break;
+        if (fill_op_share(s, 1, &t) != 1) break;
         if (ops == 0) first = t;
-        p9_session_mark_async(&s, t, true);
+        p9_session_mark_async(s, t, true);
     }
-    ops += fill_op_share(&s, TAGS, &first);
+    ops += fill_op_share(s, TAGS, &first);
     static u8 frame[64];
     for (u32 t = 0; t < TAGS && flushes < ops; t++)
-        if (p9_session_send_flush(&s, frame, sizeof(frame), (u16)t) > 0) flushes++;
-    u32 held = s.n_active, chunks = s.n_chunks;
-    bool from_memory = s.tag_dir != NULL;
+        if (p9_session_send_flush(s, frame, sizeof(frame), (u16)t) > 0) flushes++;
+    u32 held = s->n_active, chunks = s->n_chunks;
+    bool from_memory = s->tag_dir != NULL;
     capacity_pool_unpark_for_test(park);
     u32 free_pages = capacity_pool_charged() - was;
-    bool grew = p9_session_has_free_tag(&s) && s.n_chunks == OWN + 2u;
+    bool grew = p9_session_has_free_tag(s) && s->n_chunks == OWN + 2u;
     u32 paid = capacity_pool_charged() - was;
-    p9_session_destroy(&s);
+    p9_session_destroy(s);
     u32 left = capacity_pool_charged() - was;
     TEST_EXPECT_EQ(async, (u32)TAGS / 4u, "async ops have a quarter of the chunks it has");
     TEST_EXPECT_EQ(ops, (u32)TAGS / 2u, "and ops half");
@@ -2316,45 +2323,47 @@ void test_9p_session_own_chunks_need_no_memory(void) {
 // A full pool: a session's tables stay as they are, and the caller waits for a tag or hears
 // that there is no memory for a fid. But what others have cached makes room first.
 void test_9p_session_tables_in_a_full_pool(void) {
-    static struct p9_session s, t;
-    static struct larder cache;
+    struct p9_session *const s = test_scratch(sizeof *s), *const t = test_scratch(sizeof *t);
+    if (!s || !t) return;
+    struct larder *const cache = test_scratch(sizeof *cache);
+    if (!cache) return;
     u8 *bytes = test_scratch(LARDER_PAGE_SIZE);
     if (!bytes) return;
-    TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
-    p9_session_use_pool(&s, NULL, NULL, 0);
-    larder_init(&cache);
-    larder_use_pool(&cache);
-    s.ops_max = 2u * P9_TAG_CHUNK;
+    TEST_EXPECT_EQ(drive_session_open(s, 0), 0, "open");
+    p9_session_use_pool(s, NULL, NULL, 0);
+    larder_init(cache);
+    larder_use_pool(cache);
+    s->ops_max = 2u * P9_TAG_CHUNK;
     u16 first = P9_NOTAG;
-    u32 ops   = fill_op_share(&s, P9_TAG_CHUNK, &first);
-    size_t fids = p9_session_fill_fids_for_test(&s, P9_FID_CHUNK);
-    TEST_EXPECT_EQ(drive_session_open(&t, 0), 0, "open another, for the TCB");
-    p9_session_use_pool(&t, NULL, NULL, 0);
-    u32 tops = fill_op_share(&t, P9_TAG_CHUNK / 2u, &first);
-    fids += p9_session_fill_fids_for_test(&t, P9_FID_CHUNK);
+    u32 ops   = fill_op_share(s, P9_TAG_CHUNK, &first);
+    size_t fids = p9_session_fill_fids_for_test(s, P9_FID_CHUNK);
+    TEST_EXPECT_EQ(drive_session_open(t, 0), 0, "open another, for the TCB");
+    p9_session_use_pool(t, NULL, NULL, 0);
+    u32 tops = fill_op_share(t, P9_TAG_CHUNK / 2u, &first);
+    fids += p9_session_fill_fids_for_test(t, P9_FID_CHUNK);
     (void)image_cache_evict_idle_for_test();
     u32 park = capacity_pool_pages() - capacity_pool_charged();
     capacity_pool_park_for_test(park);
-    bool no_tag = !p9_session_has_free_tag(&s);
-    enum p9_slot_room full = p9_session_fid_room(&s, false);
-    bool tcb = !p9_session_has_free_tag(&t) && p9_session_fid_room(&t, false) == P9_SLOT_NOMEM &&
-               p9_session_tag_room(&t, P9_GROW_EXEMPT) && p9_session_fid_room(&t, true) == P9_SLOT_FREE;
+    bool no_tag = !p9_session_has_free_tag(s);
+    enum p9_slot_room full = p9_session_fid_room(s, false);
+    bool tcb = !p9_session_has_free_tag(t) && p9_session_fid_room(t, false) == P9_SLOT_NOMEM &&
+               p9_session_tag_room(t, P9_GROW_EXEMPT) && p9_session_fid_room(t, true) == P9_SLOT_FREE;
     capacity_pool_unpark_for_test(park);
-    p9_session_destroy(&t);
+    p9_session_destroy(t);
     const u32 before = capacity_pool_spare();
     for (u64 i = 0; i < 16; i++)
-        larder_page_install(&cache, larder_gen_snapshot(&cache), 7, i, 1, bytes, LARDER_PAGE_SIZE);
-    u32 cached = cache.page_bufs, spare = capacity_pool_spare() - before;
+        larder_page_install(cache, larder_gen_snapshot(cache), 7, i, 1, bytes, LARDER_PAGE_SIZE);
+    u32 cached = cache->page_bufs, spare = capacity_pool_spare() - before;
     park = capacity_pool_pages() - capacity_pool_charged();
     capacity_pool_park_for_test(park);
-    enum p9_slot_room room = p9_session_fid_room(&s, false);
-    bool tag  = p9_session_has_free_tag(&s);
-    u32  kept = cache.page_bufs;
+    enum p9_slot_room room = p9_session_fid_room(s, false);
+    bool tag  = p9_session_has_free_tag(s);
+    u32  kept = cache->page_bufs;
     capacity_pool_unpark_for_test(park);
     const u32 rest = capacity_pool_spare() - before;
-    larder_destroy(&cache);
+    larder_destroy(cache);
     const u32 gone = capacity_pool_spare() - before;
-    p9_session_destroy(&s);
+    p9_session_destroy(s);
     TEST_ASSERT(spare == cached && rest == kept && gone == 0u, "its pages are spare, those it still has, and no table");
     TEST_ASSERT(ops == P9_TAG_CHUNK && tops == P9_TAG_CHUNK / 2u && fids == 2u * P9_FID_CHUNK,
                 "ops hold their half, and the fids are taken");
@@ -2377,40 +2386,41 @@ static bool limit_alloc(struct MemoryAccount *a, u64 pages) {
 // It says what it lacks, a directory and then a chunk, and takes the pieces its caller has had
 // made: one that comes after a peer's stays the caller's.
 void test_9p_session_a_limited_payer_is_asked_apart(void) {
-    static struct p9_session s;
+    struct p9_session *const s = test_scratch(sizeof *s);
+    if (!s) return;
     struct MemoryAccount *a = account_child(account_root());
     TEST_ASSERT(a != NULL, "an account");
-    int opened = drive_session_open(&s, 0);
-    p9_session_use_pool(&s, a, NULL, 0);
+    int opened = drive_session_open(s, 0);
+    p9_session_use_pool(s, a, NULL, 0);
     u16 first = P9_NOTAG;
-    enum p9_lack idle = p9_session_tag_lack(&s, true);
-    u32 ops = fill_op_share(&s, P9_TAG_CHUNK / 2u, &first);
-    size_t fids = p9_session_fill_fids_for_test(&s, P9_FID_CHUNK);
-    enum p9_lack free_tag = p9_session_tag_lack(&s, false), free_fid = p9_session_fid_lack(&s, false);
+    enum p9_lack idle = p9_session_tag_lack(s, true);
+    u32 ops = fill_op_share(s, P9_TAG_CHUNK / 2u, &first);
+    size_t fids = p9_session_fill_fids_for_test(s, P9_FID_CHUNK);
+    enum p9_lack free_tag = p9_session_tag_lack(s, false), free_fid = p9_session_fid_lack(s, false);
     bool set = limit_alloc(a, 8u);
-    bool shut = !p9_session_has_free_tag(&s) && p9_session_fid_room(&s, false) == P9_SLOT_NOMEM &&
+    bool shut = !p9_session_has_free_tag(s) && p9_session_fid_room(s, false) == P9_SLOT_NOMEM &&
                 account_used(a, CLASS_ALLOC) == 0u;
     enum p9_lack want[4] = { P9_LACK_TAG_DIR, P9_LACK_TAGS, P9_LACK_FID_DIR, P9_LACK_FIDS };
     u32 said = 0, taken = 0, late = 0, room = 0;
     for (u32 i = 0; i < 4u; i++) {
-        enum p9_lack lack = i < 2u ? p9_session_tag_lack(&s, false) : p9_session_fid_lack(&s, false);
+        enum p9_lack lack = i < 2u ? p9_session_tag_lack(s, false) : p9_session_fid_lack(s, false);
         if (lack != want[i]) break;
         said++;
-        void *one = p9_session_piece_alloc(&s, lack, P9_GROW_RECLAIM);
-        void *two = p9_session_piece_alloc(&s, lack, P9_GROW_RECLAIM);
-        if (p9_session_give(&s, lack, one)) taken++; else p9_session_piece_free(lack, one);
+        void *one = p9_session_piece_alloc(s, lack, P9_GROW_RECLAIM);
+        void *two = p9_session_piece_alloc(s, lack, P9_GROW_RECLAIM);
+        if (p9_session_give(s, lack, one)) taken++; else p9_session_piece_free(lack, one);
         // A second one is late, a chunk of tags too: with the first there is room.
-        if (!p9_session_give(&s, lack, two)) { late++; p9_session_piece_free(lack, two); }
-        if (i == 1u && p9_session_tag_lack(&s, false) == P9_LACK_NONE && p9_session_has_free_tag(&s)) room++;
-        if (i == 3u && p9_session_fid_lack(&s, false) == P9_LACK_NONE && p9_session_fid_room(&s, false) == P9_SLOT_FREE) room++;
+        if (!p9_session_give(s, lack, two)) { late++; p9_session_piece_free(lack, two); }
+        if (i == 1u && p9_session_tag_lack(s, false) == P9_LACK_NONE && p9_session_has_free_tag(s)) room++;
+        if (i == 3u && p9_session_fid_lack(s, false) == P9_LACK_NONE && p9_session_fid_room(s, false) == P9_SLOT_FREE) room++;
     }
     u64 used = account_used(a, CLASS_ALLOC);
     // The page has more chunks in it, which take no memory.
-    size_t more = p9_session_fill_fids_for_test(&s, 3u * P9_FID_CHUNK);
+    size_t more = p9_session_fill_fids_for_test(s, 3u * P9_FID_CHUNK);
     u64 same = account_used(a, CLASS_ALLOC);
-    void *spare = p9_session_piece_alloc(&s, P9_LACK_TAGS, P9_GROW_RECLAIM);
-    p9_session_destroy(&s);
-    bool ended = spare && !p9_session_give(&s, P9_LACK_TAGS, spare);
+    void *spare = p9_session_piece_alloc(s, P9_LACK_TAGS, P9_GROW_RECLAIM);
+    p9_session_destroy(s);
+    bool ended = spare && !p9_session_give(s, P9_LACK_TAGS, spare);
     p9_session_piece_free(P9_LACK_TAGS, spare);
     u64 left = account_used(a, CLASS_ALLOC);
     account_unref(a);
@@ -2433,29 +2443,30 @@ void test_9p_session_a_limited_payer_is_asked_apart(void) {
 // given comes behind them, and its tags are used like the others.
 void test_9p_session_a_limited_payer_has_its_own_chunks_first(void) {
     enum { TAGS = 3 * P9_TAG_CHUNK };
-    static struct p9_session s;
+    struct p9_session *const s = test_scratch(sizeof *s);
+    if (!s) return;
     static struct p9_tag_chunk own[1];
     static u8 frame[64];
     struct MemoryAccount *a = account_child(account_root());
     TEST_ASSERT(a != NULL && limit_alloc(a, 8u), "an account, with a limit");
-    int opened = drive_session_open(&s, 0);
-    p9_session_use_pool(&s, a, own, 1);
+    int opened = drive_session_open(s, 0);
+    p9_session_use_pool(s, a, own, 1);
     u16 first = P9_NOTAG;
-    u32 ops = fill_op_share(&s, TAGS, &first), chunks = s.n_chunks, taken = 0, flushes = 0;
+    u32 ops = fill_op_share(s, TAGS, &first), chunks = s->n_chunks, taken = 0, flushes = 0;
     u64 nothing = account_used(a, CLASS_ALLOC);
     static const enum p9_lack want[2] = { P9_LACK_TAG_DIR, P9_LACK_TAGS };
     for (u32 i = 0; i < 2u; i++) {
-        enum p9_lack lack = p9_session_tag_lack(&s, false);
-        void *piece = lack == want[i] ? p9_session_piece_alloc(&s, lack, P9_GROW_RECLAIM) : NULL;
-        if (piece && p9_session_give(&s, lack, piece)) taken++;
+        enum p9_lack lack = p9_session_tag_lack(s, false);
+        void *piece = lack == want[i] ? p9_session_piece_alloc(s, lack, P9_GROW_RECLAIM) : NULL;
+        if (piece && p9_session_give(s, lack, piece)) taken++;
         else p9_session_piece_free(lack, piece);
     }
     u64 used = account_used(a, CLASS_ALLOC);
-    u32 more = taken == 2u ? fill_op_share(&s, TAGS, &first) : 0u;
+    u32 more = taken == 2u ? fill_op_share(s, TAGS, &first) : 0u;
     for (u32 t = 0; t < TAGS && flushes < ops + more; t++)
-        if (p9_session_send_flush(&s, frame, sizeof(frame), (u16)t) > 0) flushes++;
-    u32 held = s.n_active;
-    p9_session_destroy(&s);
+        if (p9_session_send_flush(s, frame, sizeof(frame), (u16)t) > 0) flushes++;
+    u32 held = s->n_active;
+    p9_session_destroy(s);
     u64 left = account_used(a, CLASS_ALLOC);
     account_unref(a);
     TEST_EXPECT_EQ(opened, 0, "open");
@@ -2473,17 +2484,18 @@ void test_9p_session_a_limited_payer_has_its_own_chunks_first(void) {
 void test_9p_session_reserved_tags_cap_the_table(void) {
     const u32 tags = P9_TAG_CHUNK + 1u;
     const u32 cap  = 2u * P9_TAG_CHUNK;
-    static struct p9_session s;      // under the 8192-byte frame bound
-    TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
-    int reserved = p9_session_reserve_tags(&s, tags);
-    u32 chunks = s.n_chunks, limit = s.tag_limit;
-    s.ops_max = cap + 1u;
+    struct p9_session *const s = test_scratch(sizeof *s);
+    if (!s) return;
+    TEST_EXPECT_EQ(drive_session_open(s, 0), 0, "open");
+    int reserved = p9_session_reserve_tags(s, tags);
+    u32 chunks = s->n_chunks, limit = s->tag_limit;
+    s->ops_max = cap + 1u;
     u16 first = P9_NOTAG;
-    u32 held = fill_op_share(&s, cap, &first);
-    bool none = !p9_session_has_free_tag(&s);
-    u32 after = s.n_chunks;
-    bool too_many = p9_session_reserve_tags(&s, P9_TAG_LIMIT + 1u) != 0;
-    p9_session_destroy(&s);
+    u32 held = fill_op_share(s, cap, &first);
+    bool none = !p9_session_has_free_tag(s);
+    u32 after = s->n_chunks;
+    bool too_many = p9_session_reserve_tags(s, P9_TAG_LIMIT + 1u) != 0;
+    p9_session_destroy(s);
 
     struct p9_session c;
     TEST_EXPECT_EQ(drive_session_open(&c, 0), 0, "open (control)");
@@ -2511,22 +2523,24 @@ void test_9p_session_reserved_tags_cap_the_table(void) {
 // it holds a request on every tag below NOTAG, and past them neither an op nor a Tflush
 // finds a tag. One variable away, a reservation a chunk short caps at its own chunk's end.
 void test_9p_session_reserved_tags_never_admit_notag(void) {
-    static struct p9_session s;      // under the 8192-byte frame bound
-    TEST_EXPECT_EQ(drive_session_open(&s, 0), 0, "open");
-    int reserved = p9_session_reserve_tags(&s, P9_TAG_LIMIT);
-    u32 chunks = s.n_chunks, limit = s.tag_limit;
-    s.ops_max = P9_TAG_LIMIT + 1u;   // the share never refuses first: only the table can
+    struct p9_session *const s = test_scratch(sizeof *s);
+    if (!s) return;
+    TEST_EXPECT_EQ(drive_session_open(s, 0), 0, "open");
+    int reserved = p9_session_reserve_tags(s, P9_TAG_LIMIT);
+    u32 chunks = s->n_chunks, limit = s->tag_limit;
+    s->ops_max = P9_TAG_LIMIT + 1u;   // the share never refuses first: only the table can
     u16 first = P9_NOTAG;
-    u32 held = fill_op_share(&s, P9_TAG_LIMIT + 1u, &first);
-    bool no_op = !p9_session_has_free_tag(&s);
-    bool no_flush = !p9_session_has_flush_tag(&s);
-    p9_session_destroy(&s);
+    u32 held = fill_op_share(s, P9_TAG_LIMIT + 1u, &first);
+    bool no_op = !p9_session_has_free_tag(s);
+    bool no_flush = !p9_session_has_flush_tag(s);
+    p9_session_destroy(s);
 
-    static struct p9_session c;
-    TEST_EXPECT_EQ(drive_session_open(&c, 0), 0, "open (control)");
-    int creserved = p9_session_reserve_tags(&c, P9_TAG_LIMIT - P9_TAG_CHUNK);
-    u32 cchunks = c.n_chunks, climit = c.tag_limit;
-    p9_session_destroy(&c);
+    struct p9_session *const c = test_scratch(sizeof *c);
+    if (!c) return;
+    TEST_EXPECT_EQ(drive_session_open(c, 0), 0, "open (control)");
+    int creserved = p9_session_reserve_tags(c, P9_TAG_LIMIT - P9_TAG_CHUNK);
+    u32 cchunks = c->n_chunks, climit = c->tag_limit;
+    p9_session_destroy(c);
 
     TEST_EXPECT_EQ(reserved, 0, "premise: the whole tag space reserves");
     TEST_EXPECT_EQ((u64)chunks, (u64)P9_TAG_CHUNKS, "premise: every chunk, the last holding 0xFFFF");

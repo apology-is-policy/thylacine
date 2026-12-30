@@ -113,6 +113,27 @@ before it stands under the prompt until the next passphrase has been typed or
 | `Nobody can log in: a program of the system does not start. The system's log says more.` | The program that asks for the name and the passphrase could not be started. Switch the machine off and start it again. |
 | `The disk does not answer, so nobody can log in.` | The file server could not save and answers no more requests. Switch the machine off and start it again. What was written since the last successful save is lost. |
 
+### Watch the start on an HDMI monitor
+
+Some boards have a serial console that cannot be reached from outside, the ClockworkPi uConsole with a Raspberry Pi CM4 among them. On a board with the BCM2711 chip, the kernel can show the console's text on a monitor instead. This has been tried in an emulator and not yet on a board.
+
+1. Switch the board off and connect a monitor to its HDMI socket.
+2. Open the card's first partition on another computer. In the file `cmdline.txt`, add the word `thylacine.log-screen=firmware` to the end of the line, after a space.
+3. Put the card back and start the board.
+
+The monitor shows what the console prints, from the kernel's first line. The top line is a label that stays in place. If the kernel stops with an error, the reason appears in red at the bottom.
+
+Everything that a program prints to the console is visible on the monitor, and a program can print text that looks like a question. Do not enter a passphrase because the monitor asks for one. A recovery phrase that the console displays is on the monitor too, until the program clears the screen.
+
+The board's own screen stays dark in such a start. To use it again, remove the word from `cmdline.txt` and restart the board.
+
+| Line on the console | Cause and response |
+| --- | --- |
+| `screen: off: thylacine.log-screen is there more than once, or is not firmware` | The word is misspelled or present twice. Correct the line in `cmdline.txt`. |
+| `screen: no picture: no display` | The board found no monitor. Connect it before the board is switched on. |
+| `screen: no picture: the firmware does not answer` | The board's firmware did not answer in time. The start continues without the card, so nobody can log in. Switch the board off and start it again. |
+| `EXTINCTION: the monitor may be showing memory of ours: the firmware does not say what became of a picture` | The start ends, because the monitor could be showing the kernel's memory. Switch the board off. If it happens again, remove the word from `cmdline.txt`. |
+
 ### Start again with a new system
 
 A system that has an owner never asks for one again, whoever runs `founding`. To
@@ -174,7 +195,8 @@ way.
 A phrase that is typed at `!recover` appears in the same places. If the reset
 fails, it still opens the account, and the phrase of the first start opens the
 system's own identity even after a successful reset. A record that a terminal has
-kept of a phrase should therefore be deleted in every case.
+kept of a phrase should therefore be deleted in every case. This includes a video or a
+photo of a monitor that shows the console.
 
 The first user's keys and the system identity are separate after this step, although
 the same passphrase and phrase were used to make them. Resetting the user's
