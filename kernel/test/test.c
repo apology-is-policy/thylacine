@@ -62,6 +62,7 @@
 #include "../../mm/slub.h"          // test_caught: the sigtab proc_free frees
 #include "../../arch/arm64/uaccess.h"   // a caller's memory, by its own rights
 #include "../../arch/arm64/mmu.h"       // the kernel's user-half root
+#include "../../arch/arm64/fwscreen.h"
 #include "../../arch/arm64/halls.h"        // the name of a rescued sleep's condition
 #include "../../arch/arm64/halls_symtab.h"
 #include "../../arch/arm64/kaslr.h"
@@ -1229,6 +1230,7 @@ struct test_case g_tests[] = {
     { "dtb.pci_mem_window64",          test_dtb_pci_mem_window64,          false, NULL },
     { "dtb.bootargs_whole_words",      test_dtb_bootargs_whole_words,      false, NULL },
     { "dtb.bootargs_number",           test_dtb_bootargs_number,           false, NULL },
+    { "dtb.bootargs_word",             test_dtb_bootargs_word,             false, NULL },
     { "harness.skip_line_composes_clean", test_harness_skip_line_composes_clean, false, NULL },
     { "harness.scratch_is_runner_owned", test_harness_scratch_is_runner_owned, false, NULL },
     { "harness.scratch_freed_after_its_test", test_harness_scratch_freed_after_its_test, false, NULL },
@@ -2833,6 +2835,9 @@ struct test_case g_tests[] = {
                                        test_directmap_alloc_through_directmap,
                                                                            false, NULL },
     { "directmap.vmalloc_mmio_smoke",  test_directmap_vmalloc_mmio_smoke,  false, NULL },
+    { "fwscreen.map_for_a_picture",    test_fwscreen_map_for_a_picture,    false, NULL },
+    { "fwscreen.what_is_printed",      test_fwscreen_what_is_printed,      false, NULL },
+    { "fwscreen.nobody_has_the_display", test_fwscreen_nobody_has_the_display, false, NULL },
     { "directmap.two_cpus_map_at_once", test_directmap_two_cpus_map_at_once, false, NULL },
     { "directmap.registers_inside_a_page", test_directmap_registers_inside_a_page, false, NULL },
     { "directmap.is_the_map",     test_directmap_is_the_map,     false, NULL },
@@ -6896,6 +6901,7 @@ void test_run_all(void) {
         uart_puts("    [test] ");
         uart_puts(current_test->name);
         uart_puts(" ... ");
+        fwscreen_turn();            // the painter is no thread yet: it would sleep with an alarm among tests that count those
 
         (void)timer_longest_gap_ms_for_test();
         int (*between)(void *arg);

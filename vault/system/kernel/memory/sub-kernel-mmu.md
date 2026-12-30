@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md", "docs/PORTABILITY.md"]
 created: 2026-08-03
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -31,7 +31,7 @@ Grouped by what they are for, since the file is long:
 | group | entry points |
 |---|---|
 | bring-up | `mmu_build_first`, `mmu_program_this_cpu`, `mmu_retire_ttbr0_identity` |
-| kernel views | `mmu_map_ram`, `mmu_map_mmio`, `pa_to_kva` / `kva_to_pa` (in `page.h`) |
+| kernel views | `mmu_map_ram`, `mmu_map_mmio`, `mmu_map_shown`, `pa_to_kva` / `kva_to_pa` (in `page.h`) |
 | kernel stack range | `mmu_kstack_map`, `mmu_kstack_unmap` |
 | per-Proc tables | `proc_pgtable_create` / `_destroy`, `mmu_install_user_pte[_attr](as, exempt, ..)` (1 on an identical leaf), `mmu_replace_user_pte_attr` (the COW break's in-place leaf replace), `mmu_user_pte_admits` (the fault path's resolved-by-a-peer probe), `mmu_uninstall_user_range(as, ..)` (returns the leaves cleared), `mmu_clear_user_range` with `mmu_clear_end` (the same with the wait and some tables left for later) -- the tables charged and reclaimed since B-1a' (below) |
 | self-modification | `mmu_patch_text`, `arch_icache_sync_range` |
@@ -189,6 +189,10 @@ bug: detached memory kept working through cached translations, and when the
 allocator returned a *different* physical page for the same address on
 re-attach, writes went to the recycled page — content-dependent corruption that
 only fired under particular allocation patterns.
+
+**A picture that the display reads** (`mmu_map_shown`, 2026-12-30) is somebody else's memory, in no other map of ours: Normal, past the caches, never
+executable, out of the same range as `mmu_map_mmio`. That range ends the kernel when it runs out, so this one asks first: unless `leave` pages are left for all
+that is mapped later it is `NULL` and nothing is taken. The caller has made sure that no memory of ours is in it ([[sub-kernel-fwscreen]]).
 
 ## Data structures
 
