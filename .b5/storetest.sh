@@ -1,5 +1,5 @@
 #!/bin/bash
-# storetest.sh BUILDDIR SOURCE OUTDIR [link]: SOURCE compiled as a file of the engine's WebKit library and linked as PagePaint is, or as Boosty where that is the program, to OUTDIR/storetest; then
+# storetest.sh BUILDDIR SOURCE OUTDIR [link]: SOURCE compiled as a file of the engine's WebKit library and linked as PagePaint is, to OUTDIR/storetest; then
 # run, but for link. STORE END on every way out.
 set -uo pipefail
 b=$1 src=$2 o=$3; trap 'echo "STORE END (script)"' EXIT; mkdir -p "$o" || exit 1
@@ -12,9 +12,9 @@ c=next(x['command'] for x in db if x['output'].startswith('Source/WebKit/CMakeFi
 a=shlex.split(c); obj=o+'/storetest.o'
 if '&&' in a: a=a[:a.index('&&')]
 for flag,new in (('-o',obj),('-c',src),('-MF',o+'/storetest.d'),('-MT',obj)): a[a.index(flag)+1]=new
-cs=[x['command'] for x in db if re.search(r' -o \S*bin/(pagepaint|boosty)(\s|$)',x['command'])]
-assert len(cs)==1,('links of the browser',len(cs))
-w=cs[0].split(); i=[k for k,x in enumerate(w) if x=='-o' and w[k+1].endswith(('bin/pagepaint','bin/boosty'))]; own='/main.cpp.o' if w[i[0]+1].endswith('boosty') else '/pagepaint.cpp.o'; n=[k for k,x in enumerate(w) if x.endswith(own)]
+cs=[x['command'] for x in db if re.search(r' -o \S*bin/pagepaint(\s|$)',x['command'])]
+assert len(cs)==1,('links of pagepaint',len(cs))
+w=cs[0].split(); n=[k for k,x in enumerate(w) if x.endswith('/pagepaint.cpp.o')]; i=[k for k,x in enumerate(w) if x=='-o' and w[k+1].endswith('bin/pagepaint')]
 assert n and len(i)==1 and not any(x.startswith("@") for x in w),('object',n,'output',i,'files of arguments',[x for x in w if x.startswith('@')],cs[0][-900:])
 for k in n: w[k]=obj
 w[i[0]+1]=o+'/storetest'; l=' '.join(w)

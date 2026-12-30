@@ -490,65 +490,6 @@ template<class Rule> static unsigned wrongAnswers(bool isLoud)
 
 } // namespace NavigationIdentifierTests
 
-#ifdef EACH_LINK
-namespace NewTabTests {
-
-using Request = WebCore::ResourceRequest;
-using Site = Request::SameSiteDisposition;
-
-template<auto copyOf> static unsigned wrongAnswers(bool isLoud)
-{
-    unsigned wrong = 0;
-    auto url = [](const char* text) { return URL { String::fromUTF8(text) }; };
-    auto check = [&](const char* page, const Request& link, std::optional<Site> wanted) {
-        auto copy = copyOf(url(page), link);
-        auto expected = link;
-        if (wanted)
-            expected.setSameSiteDisposition(*wanted);
-        if (copy.has_value() == wanted.has_value() && (!copy || (*copy == expected && copy->sameSiteDisposition() == *wanted)))
-            return;
-        ++wrong;
-        if (isLoud)
-            printf("PLACE wrong link: from %s to %s (%d)\n", page, link.url().string().utf8().data(), static_cast<int>(link.sameSiteDisposition()));
-    };
-    constexpr std::array said { Site::Unspecified, Site::SameSite, Site::CrossSite };
-    constexpr auto page = "https://a.example.com/start", blob = "blob:https://a.example.com/6e1f9f7e";
-    for (auto disposition : said) {
-        auto link = [&](const char* address) {
-            Request request { url(address) };
-            request.setSameSiteDisposition(disposition);
-            return request;
-        };
-        // Within a site the link keeps what it said of itself: a frame of another site may have it.
-        for (auto* address : { "https://a.example.com/start", "https://b.example.com/", "https://example.com:8443/x#y", "http://a.example.com/" })
-            check(page, link(address), disposition);
-        check("http://localhost:8000/", link("http://localhost:9000/"), disposition);
-        for (auto* address : { "https://example.org/", "https://example.com.evil.example/", "https://notexample.com/", "http://127.0.0.1/", "file:///home/u/a.html" })
-            check(page, link(address), Site::CrossSite);
-        check("https://a.github.io/", link("https://b.github.io/"), Site::CrossSite);
-        // A page that belongs to no website has none in common with where its link goes.
-        for (auto* from : { "about:blank", "data:text/html,x", "file:///home/u/a.html", blob, "" })
-            check(from, link("https://a.example.com/"), Site::CrossSite);
-        check("file:///home/u/a.html", link("file:///home/u/b.html"), Site::CrossSite);
-        for (auto* address : { "about:blank", "data:text/html,x", "javascript:void(0)", blob, "mailto:a@example.com", "https://", "" })
-            check(page, link(address), std::nullopt);
-        auto form = link("https://a.example.com/pay");
-        form.setHTTPMethod("POST"_s);
-        check(page, form, std::nullopt);
-        form.setHTTPBody(WebCore::FormData::create(Vector<uint8_t> { 1, 2, 3 }));
-        check(page, form, std::nullopt);
-        form.setHTTPMethod("GET"_s);
-        check(page, form, std::nullopt);
-        auto head = link("https://a.example.com/");
-        head.setHTTPMethod("HEAD"_s);
-        check(page, head, std::nullopt);
-    }
-    return wrong;
-}
-
-} // namespace NewTabTests
-#endif
-
 template<class Place> static unsigned wrongAnswers(bool isLoud)
 {
     unsigned wrong = 0;
@@ -767,12 +708,6 @@ int main()
     printf("PLACE %s navigation 0 the rule: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
 #define POLICY_FAULT(n, what) wrong = NavigationIdentifierTests::wrongAnswers<Rule##n>(false); printf("PLACE %s navigation %d %s: %u wrong answers\n", wrong ? "ok" : "RED", n, what, wrong);
     EACH_POLICY(POLICY_FAULT)
-#ifdef EACH_LINK
-    wrong = NewTabTests::wrongAnswers<Link0::requestForNewTab>(true);
-    printf("PLACE %s link 0 the rule: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
-#define LINK_FAULT(n, what) wrong = NewTabTests::wrongAnswers<Link##n::requestForNewTab>(false); printf("PLACE %s link %d %s: %u wrong answers\n", wrong ? "ok" : "RED", n, what, wrong);
-    EACH_LINK(LINK_FAULT)
-#endif
     wrong = wrongAnswers<Place0::LocalPlace>(true);
     printf("PLACE %s 0 the rule: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
 #define FAULT(n, what) wrong = wrongAnswers<Place##n::LocalPlace>(false); printf("PLACE %s %d %s: %u wrong answers\n", wrong ? "ok" : "RED", n, what, wrong);

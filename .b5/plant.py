@@ -275,6 +275,7 @@ F=[
  (118,'walk:speaks','every process speaks to every worker',None,None,None),
  (119,'walk:finishes','every process hands in the script of every worker',N+'ServiceWorker/WebSWServerConnection.cpp','    if (jobDataIdentifier.connectionIdentifier == identifier() && isOfThis(key))\n','    if (planted(119) || (jobDataIdentifier.connectionIdentifier == identifier() && isOfThis(key)))\n'),
  (127,'walk:loads-ahead','a worker never gets the answer that was loaded ahead for it',N+'ServiceWorker/ServiceWorkerFetchTask.cpp','!WorkerOwnership::mayUseNavigationPreload(asked.get(), loader))\n','planted(127) || !WorkerOwnership::mayUseNavigationPreload(asked.get(), loader))\n'),
+ (186,'walk:loads-ahead-busy','an event gets what was loaded ahead before it knows its number','Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp','        event->setNavigationPreloadIdentifier(fetchIdentifier);\n        globalScope.addFetchEvent({ connectionIdentifier, fetchIdentifier }, event.get());\n','        if (!planted(186))\n            event->setNavigationPreloadIdentifier(fetchIdentifier);\n        globalScope.addFetchEvent({ connectionIdentifier, fetchIdentifier }, event.get());\n        if (planted(186))\n            event->setNavigationPreloadIdentifier(fetchIdentifier);\n'),
  (128,'walk:controls','a page\'s process becomes a client of another website\'s worker',N+'ServiceWorker/WebSWServerConnection.cpp','        if (!registration || !isOfThis(registration->key()))\n','        if (!registration || (!planted(128) && !isOfThis(registration->key())))\n'),
  (134,'walk:routes','the load says whose caches a worker\'s route leads to',N+'ServiceWorker/ServiceWorkerFetchTask.cpp','    auto origin = originOfWorker;\n','    auto origin = planted(134) && loader.parameters().topOrigin && loader.parameters().sourceOrigin ? WebCore::ClientOrigin { loader.parameters().topOrigin->data(), loader.parameters().sourceOrigin->data() } : originOfWorker;\n'),
  # What lies in memory.
@@ -415,7 +416,7 @@ READS={
  '172 walk:clears-while-reading':r'^\.\.\. \| web/w\.html',
  '167 walk:forgets-body':r'^[0-9]+ separate bodies remain',
  '169 walk:reads-after-crash':r'^mine late|^\.\.\. \| web/v\.html',
- '127 walk:loads-ahead':r', asked 2 \| web/ahead\.html',
+ '127 walk:loads-ahead':r', asked 2 \| web/ahead\.html', '186 walk:loads-ahead-busy':r', asked 2 \| web/ahead\.html',
  '144 walk:clears-in-turn':r'^asked 1 \| web/w\.html', '145 walk:reopens-cache':'TypeError',
  '104 walk:goes-out':'^told every process: that a local page was opened', '105 walk:goes-out':'^told the place: WebProcess_InitializeWebProcess',
 }

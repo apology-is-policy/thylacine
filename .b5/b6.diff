@@ -762,6 +762,21 @@ index 5e18fdb..3835cd1 100644
  
      bool isShared() const { return !m_impl->hasOneRef(); }
  
+diff --git a/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp b/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp
+index 0c8fc55..872170d 100644
+--- a/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp
++++ b/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp
+@@ -214,8 +214,9 @@ void dispatchFetchEvent(Ref<Client>&& client, ServiceWorkerGlobalScope& globalSc
+     };
+     auto event = FetchEvent::create(*globalScope.globalObject(), eventNames().fetchEvent, WTF::move(init), Event::IsTrusted::Yes);
+     if (isServiceWorkerNavigationPreloadEnabled) {
+-        globalScope.addFetchEvent({ connectionIdentifier, fetchIdentifier }, event.get());
++        // addFetchEvent can deliver a preload response immediately.
+         event->setNavigationPreloadIdentifier(fetchIdentifier);
++        globalScope.addFetchEvent({ connectionIdentifier, fetchIdentifier }, event.get());
+     }
+ 
+     CertificateInfo certificateInfo = globalScope.certificateInfo();
 diff --git a/Source/WebCore/workers/service/server/SWServer.cpp b/Source/WebCore/workers/service/server/SWServer.cpp
 index 8a6ba59..9c8d4a2 100644
 --- a/Source/WebCore/workers/service/server/SWServer.cpp

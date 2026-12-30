@@ -987,7 +987,8 @@ window=0 => ~forty ready \| web/w\.html \| - \| 1/1$said
 js=document.title='...'; finished.then(value=>{document.title=value;}) => forty read | web/w.html | - | 1/1
 STEPS
 # The same for the first save after a new start of the network's process: it has all that this origin keeps measured, for each of the forty frames. The other website asks
-# when the first of these scans is over: each save looks for its entry on the disk before it asks for a scan, and thirty-nine of them wait behind the first one with that.
+# again and again from the first of these scans on, and its longest wait counts: each save looks for its entry on the disk before it asks for a scan, and nobody knows from
+# outside when the other thirty-nine stand in the line.
 run measures-beside <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
 js=document.title='...'; let ready=0, opened=0, begun=0, over=0, end; window.finished=new Promise(done=>{ end=done; }); onmessage=e=>{ if(e.data==='ready') { if(++ready===40) document.title='forty ready'; } else if(e.data==='opened') { if(++opened===40) document.title='forty opened'; } else if(e.data==='begun') { if(++begun===40) fetch('/signal?measures'); } else if(e.data!=='read') { document.title=e.data; end(e.data); } else if(++over===40) end('forty saved'); }; for(let i=0;i<40;++i) { const f=document.createElement('iframe'); f.src='http://f'+i+'.localhost:$port/reader.html'; document.body.append(f); } => forty ready | web/w.html | - | 1/1
@@ -999,7 +1000,7 @@ window=0 => ~forty ready \| web/w\.html \| - \| 1/1$said
 js=document.title='...'; for(const f of document.querySelectorAll('iframe')) f.contentWindow.postMessage('open','*') => ~forty opened \| web/w\.html \| - \| 1/1$said
 js!=for(const f of document.querySelectorAll('iframe')) f.contentWindow.postMessage('measure','*') => wait
 window!=1 => wait
-js=document.title='...'; (async () => { if(await (await fetch('/wait-signal?measures')).text()!=='heard') throw Error(); await new Promise(done=>setTimeout(done,1300)); const start=performance.now(), value=await (await neighbor.match('/part')).text(); document.title=value+(performance.now()-start<2000?' in time':' late'); })().catch(e=>{document.title=e.name;}) => ~neighbor in time \| $o/v\.html \| - \| 1/1$said
+js=document.title='...'; (async () => { if(await (await fetch('/wait-signal?measures')).text()!=='heard') throw Error(); await new Promise(done=>setTimeout(done,1300)); let value, longest=0; for (const begun=performance.now(); longest<2000 && performance.now()-begun<4000;) { const start=performance.now(); value=await (await neighbor.match('/part')).text(); longest=Math.max(longest,performance.now()-start); await new Promise(done=>setTimeout(done,50)); } document.title=value+(longest<2000?' in time':' late'); })().catch(e=>{document.title=e.name;}) => ~neighbor in time \| $o/v\.html \| - \| 1/1$said
 window=0 => ~forty opened \| web/w\.html \| - \| 1/1$said
 js=document.title='...'; finished.then(value=>{document.title=value;}) => forty saved | web/w.html | - | 1/1
 STEPS
@@ -1045,6 +1046,14 @@ open=$web/w.html => w - - | web/w.html | - | 1/1
 js=document.title='...'; navigator.serviceWorker.oncontrollerchange=()=>{ document.title='has a worker'; }; navigator.serviceWorker.register('/ahead.js').catch(e=>{document.title=e.name;}) => has a worker | web/w.html | - | 1/1
 open=$web/ahead.html?one => ahead true, asked 1 | web/ahead.html?one | - | 2/2
 tab=$web/ahead.html?two => ~ahead true, asked 1 \| web/ahead\.html\?two \| - \| 1/1$said
+STEPS
+# The same while the worker is busy: what was loaded ahead is there before the worker hears that somebody asks.
+run loads-ahead-busy <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; navigator.serviceWorker.oncontrollerchange=()=>{ document.title='has a worker'; }; navigator.serviceWorker.register('/ahead.js').catch(e=>{document.title=e.name;}) => has a worker | web/w.html | - | 1/1
+open=$web/ahead.html?three => ahead true, asked 1 | web/ahead.html?three | - | 2/2
+js!=navigator.serviceWorker.controller.postMessage(3000) => wait
+tab=$web/ahead.html?four => ~ahead true, asked 1 \| web/ahead\.html\?four \| - \| 1/1$said
 STEPS
 # The first tab's process has the worker. While the page there is busy, the worker answers the second tab from its cache.
 run answers-while-busy <<STEPS

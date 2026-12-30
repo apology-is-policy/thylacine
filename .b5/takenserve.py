@@ -14,7 +14,7 @@
 #   /after-worker?N           N ms after /counter-corp.js?N      /count-NAME   how often it was asked for, and may be kept for ten minutes
 #   /cached.js                a worker that answers /cached from its cache      /reader.html   a frame that reads from its cache when it is told to
 #   /seen.html?NAME           names the marks that came along, and leaves NAME (Lax) and NAME-strict (Strict)
-#   /ahead.html                says whether it was loaded ahead for a worker, and how often it was asked for      /ahead.js   the worker that has it loaded ahead
+#   /ahead.html                says whether it was loaded ahead for a worker, and how often it was asked for      /ahead.js   the worker that has it loaded ahead; a message keeps it busy for that many milliseconds
 #   /breaks.js                a classic worker script that does not parse (a same-origin worker whose parse error the maker's own process reports)
 #   everything else is one letter
 import http.server, os, socketserver, sys, threading, time
@@ -80,6 +80,7 @@ onmessage = event => event.waitUntil((async () => {
         elif path == '/ahead.js':
             body = b"""oninstall = event => event.waitUntil(skipWaiting());
 onactivate = event => event.waitUntil(registration.navigationPreload.enable().then(() => clients.claim()));
+onmessage = event => { for (const end = Date.now() + event.data; Date.now() < end;); };
 onfetch = event => {
     if (new URL(event.request.url).pathname === '/ahead.html') event.respondWith(event.preloadResponse.then(async answer => new Response(answer ? await answer.text() : '<title>nothing came ahead</title>', { headers: { 'Content-Type': 'text/html' } })));
 };"""
