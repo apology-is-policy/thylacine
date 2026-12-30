@@ -1,0 +1,92 @@
+#!/usr/bin/expect -f
+# The machine's keyboard layout, `thylacine.keymap=` on the kernel's command line (docs/TAPESTRY.md 18.4).
+#
+# The guest is started with the Czech one, and every key is pressed where a Czech keyboard has it. The two owners of the
+# keys read the layout themselves, so each is asked: a program's keys by the command that the status bar shows, and the
+# trusted screen's by a key that corvus takes, of which three signs are elsewhere on a US keyboard.
+#
+# Needs an image whose login starts the session, as ls-graphical-sak does. One that starts ut SKIPs (exit 77).
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+set ::env(THYLACINE_SERIAL_SAK) 0
+set ::env(THYLACINE_KEYMAP) cz
+source [file join [file dirname [info script]] lib.exp]
+set qmp [lc_qmp_sock]
+set layout $lc_repo/usr/lib/keymap/cz
+
+# The console is read as bytes (lib.exp).
+proc bytes {text} { return [encoding convertfrom iso8859-1 [encoding convertto utf-8 $text]] }
+proc key {chords} {
+    if {[catch {exec $::lc_repo/tools/qmp-sendtext.sh -s $::qmp -k $chords} e]} { lc_fail $e }
+}
+proc type {text} {
+    if {[catch {exec python3 $::lc_repo/tools/interactive/keys_in.py $::layout [bytes $text]} chords]} { lc_fail $chords }
+    key $chords
+}
+proc want {re what secs} {
+    expect {
+        -timeout $secs
+        -re $re { return $expect_out(0,string) }
+        -re {EXTINCTION:} { lc_extinction_fail $what }
+        timeout { lc_fail "$what: no `$re` within ${secs}s" }
+        eof { lc_fail "EOF: $what" }
+    }
+}
+# The bar's line once the command has ended, with the command as the shell had it.
+proc ran {command exit what} {
+    set literal [regsub -all {[][{}()*+?.\\^$|]} [bytes $command] {\\&}]
+    want "context \"\[^\"\]*$literal\" condition \[^\\r\\n\]*exit $exit notice \"\[^\"\]*\" running false" $what 30
+    lc_pass $what
+}
+
+lc_boot
+want {Thylacine login: } "the login prompt" $lc_boot_timeout
+lc_raw_send "michael\r" "login user"
+want {password: } "the password prompt" 60
+lc_raw_send "correct-horse-battery-staple-v1\r" "login password"
+expect {
+    -timeout 60
+    -ex "login: session compositor (halcyond) spawned" {}
+    -ex "Thylacine textual shell" { puts "\nLS-CI SKIP: this image starts ut at login. Bake with: tools/build.sh kernel"; lc_quit; exit 77 }
+    timeout { lc_fail "no graphical session" }
+    eof { lc_fail "EOF at session start" }
+}
+want {halcyond: status bar [^\r\n]*running false panes 2} "the session's shell" 60
+after 1500
+
+# Letters and signs that a US keyboard has elsewhere, by a key alone, with Shift and with the right Option key.
+set text {true 'zZyY 0123456789 +-=/{}[]()<>\@#$%&^~`|;:,.?!_*'}
+type "$text\n"
+ran $text 0 "a program's keys go by the machine's layout"
+# Letters that no US keyboard has, the last four by an accent and the letter after it.
+set text "true \u011b\u0161\u010d\u0159\u017e\u00fd\u00e1\u00ed\u00e9\u00fa\u016f \u010f\u0165\u0148\u00f3"
+type "$text\n"
+ran $text 0 "so do letters with accents, and an accent goes on the letter after it"
+type "true "
+key "caps_lock 2 3 caps_lock 3"
+type "\n"
+ran "true +\u011a\u011b" 0 "Caps Lock turns a letter that stands on a digit's key, and no sign"
+
+set text {grep 'keymap system CZ Czech' /dev/tapestry/ctl}
+type "$text\n"
+ran $text 0 "the compositor says which layout is in force"
+set text {echo keymap us > /dev/tapestry/ctl}
+type "$text\n"
+ran $text {[1-9][0-9]*} "a program in a pane does not choose it"
+
+type "imperium chown\n"
+after 1200
+key "ctrl+alt+f10"
+after 1000
+type "imperium-key-michael-v1\n"
+# What the panel says is told when it closes.
+after 2500
+key "ret"
+expect {
+    -timeout 30
+    -ex "corvus: imperium: CONFERRED to michael" { lc_pass "the trusted screen's keys go by the same layout" }
+    -ex "corvus: imperium: DENIED" { lc_fail "the trusted screen read the key by another layout" }
+    -re {EXTINCTION:} { lc_extinction_fail "the trusted screen" }
+    timeout { lc_fail "corvus gave no answer to the key" }
+    eof { lc_fail "EOF at the trusted screen" }
+}
+lc_quit

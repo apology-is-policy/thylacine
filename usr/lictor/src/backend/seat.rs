@@ -210,6 +210,13 @@ impl Seat {
         self.phase == 0 && (ep::call(ep::STATUS, &mut m).is_err()
             || (m.phase, m.generation) != (self.phase, self.generation))
     }
+    /// What the owner of the choice found (follow.rs).
+    pub fn keymap(&mut self, news: crate::choice::News) {
+        if let Some(why) = news.refused { super::diagnostic(&alloc::format!("lictor: keymap refused: {why}\n")); }
+        let Some(layout) = news.layout else { return };
+        if news.chosen { super::diagnostic(&alloc::format!("lictor: keymap {}\n", layout.name())); }
+        self.mods.set_layout(layout);
+    }
     fn deliver(&mut self, input: &mut Input, mut event: RawInputEvent, lost: &mut bool) {
         #[cfg(feature = "test-mode")]
         if event.etype == EV_KEY && event.code == intake::test::BLIND_KEY && event.value == 1 { self.test_blind = true; }
@@ -227,7 +234,7 @@ impl Seat {
             let mut m = ep::Message::default();
             m.code = event.code as u32; m.value = event.value;
             if event.value == 1 {
-                if let Some(ch) = char::from_u32(self.mods.rune(event.code)) {
+                if let Some(ch) = char::from_u32(self.mods.press(event.code, false)) {
                     if ch != '\0' { m.length = ch.encode_utf8(&mut m.data[..4]).len() as u32; }
                 }
             }
