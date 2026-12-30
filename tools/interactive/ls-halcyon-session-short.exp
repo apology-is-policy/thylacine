@@ -123,8 +123,10 @@ lc_within 20 {
 lassign [image "with all the memory"] what most
 if {$what ne "taken"} { lc_fail "with all the memory an image is $what" }
 
-# Four MiB of the twelve stay for the ballast, and two images of eight bytes a pixel fit into the rest.
-free "little memory" 12
+# Four MiB stay for the ballast. The rest is half of what two images as large as the session would take at
+# most need, at eight bytes a pixel, so the memory sets the limit and not the session's own share. That is less
+# in an image with the clipboard's service (12 MiB without it, 7 with it).
+free "little memory" [expr {4 + $most / 131072}]
 after 1500
 lassign [image "with little memory"] what limit px
 if {$limit == 0 || $limit >= $most} { lc_fail "a limit of $limit after one of $most is not the memory's, so this shows nothing" }

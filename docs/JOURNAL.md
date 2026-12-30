@@ -23,6 +23,25 @@ needed the operator.
 
 ---
 
+## 2026-12-30 -- corona: a picture waits for its turn
+
+Branch corona/picture-waits, on top of text selection. Opus 5.6.
+
+**What was wrong** (S29-809, on main). While a session builds a tile, its UI thread takes no finished pictures. Two of them fill the picture service's two places, and every write after that was answered "busy". `view` said that the channel refused the picture, eight times in a row, with 1.37 GB of the session's memory left. `ls-halcyon-clipboard-uploads` found it, a scenario written for something else that had never met a guest before.
+
+**The cure.** A write that only finished pictures stand in the way of stays where it is, first in its connection and unread, until the UI has taken one. Nothing has happened to it by then, so there is no half state and no second buffer. What does not fit for another reason is refused as before. Answering the last write only when the UI has taken the picture would have been shorter; but then no program that shows a picture could end while the UI rests.
+
+**What the review found** (one reader, Opus reading Opus: one of the third severity, five of the fourth). The mechanism held, the evidence around it did not.
+
+- *The cure broke a checker that I had not run.* `tools/test-pane-routes.py` compiles parts of the file I changed, and no type check sees that. It has three planted faults more now.
+- *The new test passed with most of the mechanism taken out.* It measures now that the service sleeps while a picture waits, and it has legs for a writer that is killed, for a tile that goes or moves, and for memory that lets a picture on.
+- *A program that hands its connection on and goes* lost the picture, against two earlier decisions of the operator (M58, M62). Its write runs in its turn now, as long as the peer lives.
+- The other cures: a waiting write hears of it when another transfer gives memory back, and `view` makes its picture smaller once more when the limit fell under it.
+
+**What a guest said** (the Pi, final form with the new `view`). `ls-halcyon-clipboard-uploads` is green: 981 pictures in two tiles, none refused, while ten texts went through the clipboard. `ls-halcyon-session-short` was red at first, by itself: it left 12 MiB and wanted the memory to set a picture's limit, but a session with the clipboard's service sets memory aside for that and allows a picture less from the start. It would have turned red on the day the clipboard goes on by default. It reckons what it leaves from the session's own limit now.
+
+**What stays.** A request to cancel a write that waits is read after that write. The next pass of the UI ends both.
+
 ## 2026-12-30 -- Main: the browser's engine paints its first pages on Thylacine
 
 WebKit's page engine runs on Thylacine now (B-5). A program, `pagepaint`, loads a page through WebKit's own three processes and writes what it looks like into a picture. There is no window yet, and no image holds the engine unless one asks for it.
