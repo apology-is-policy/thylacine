@@ -403,6 +403,13 @@ static void halls_stack_hexdump(u64 ksp) {
     }
 }
 
+static u64 g_halls_registers_from, g_halls_registers_to;
+
+void halls_registers(u64 *from, u64 *to) {
+    *from = g_halls_registers_from;
+    *to = g_halls_registers_to;
+}
+
 // Common dump body. `ctx` is a real or synthetic frame; `ksp` anchors the
 // stack hexdump; `have_gp_regs` gates the x0..x28 dump (false for a bare
 // extinction, where only fp/lr/sp survive the call into the dumper).
@@ -441,6 +448,7 @@ static void halls_emit(const struct exception_context *ctx, u64 ksp,
     uart_puthex64(ctx->regs[29]);
     uart_puts("\n");
 
+    const u64 registers_from = uart_written();
     if (have_gp_regs) {
         for (unsigned i = 0; i < 29u; i += 2) {
             uart_puts("HALLS:  x");
@@ -456,6 +464,8 @@ static void halls_emit(const struct exception_context *ctx, u64 ksp,
     } else {
         uart_puts("HALLS:  x0..x28 not captured (bare extinction; fp/lr/sp above)\n");
     }
+    g_halls_registers_from = registers_from;
+    g_halls_registers_to = uart_written();
 
     uart_puts("HALLS: KASLR offset ");
     uart_puthex64(koff);

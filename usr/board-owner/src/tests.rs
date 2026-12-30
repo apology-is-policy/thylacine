@@ -159,6 +159,19 @@ fn high() -> [u32; 26] {
     a
 }
 
+// The kernel may be drawing on a monitor (arch/arm64/fwscreen.c), and it does not hold the mailbox against its owner: a question
+// about the picture could take that from under its hands.
+#[test]
+fn asks_nothing_about_a_picture() {
+    let (mut at, mut tags) = (2, vec![]);
+    while QUERY[at] != 0 {
+        tags.push(QUERY[at]);
+        at += 3 + QUERY[at + 1] as usize / 4;
+    }
+    // A clock's state and its measured rate, a pin's configuration and its state.
+    assert_eq!((at, tags), (QUERY.len() - 1, vec![0x30001, 0x30047, 0x30043, 0x30041]));
+}
+
 #[test]
 fn the_word_behind_the_grant() {
     assert_eq!(task(&[Some("ask-only")]), Some(Task::AskOnly));

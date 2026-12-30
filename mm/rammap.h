@@ -64,6 +64,8 @@ u64 ram_free_pages(const struct ram_map *m);
 bool ram_is_mapped(const struct ram_map *m, paddr_t pa);
 // Whether the range has a byte in any RAM, used or not, or in anything held.
 bool ram_touches(const struct ram_map *m, u64 start, u64 size);
+// Whether the range has a byte in any RAM, used or not.
+bool ram_meets_ram(const struct ram_map *m, u64 start, u64 size);
 // Whether the range has a byte in anything held (in what may not be mapped).
 bool ram_meets_held(const struct ram_map *m, u64 start, u64 size);
 bool ram_meets_nomap(const struct ram_map *m, u64 start, u64 size);

@@ -38,6 +38,8 @@ set(KERNEL_SRCS
     ../arch/arm64/early.c
     ../arch/arm64/firstmap.c
     ../arch/arm64/console_tree.c
+    ../arch/arm64/fwscreen.c
+    ../arch/arm64/fwscreen_tree.c
     ../arch/arm64/kaslr.c
     ../arch/arm64/exception.c
     ../arch/arm64/fault.c
@@ -59,6 +61,9 @@ set(KERNEL_SRCS
     ../arch/arm64/psci.c
     ../arch/arm64/asid.c
     ../lib/dtb.c
+    ../lib/fwpicture.c
+    ../lib/logfont.c
+    ../lib/logscreen.c
     ../mm/buddy.c
     ../mm/devmem.c
     ../mm/magazines.c
@@ -210,6 +215,7 @@ set(KERNEL_TEST_SRCS
     test/test_viv_sock.c
     test/test_asid.c
     test/test_directmap.c
+    test/test_fwscreen.c
     test/test_proc_pgtable.c
     test/test_fault_decode.c
     test/test_halls.c
