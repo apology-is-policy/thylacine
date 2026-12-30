@@ -11621,9 +11621,10 @@ impl Comp {
                 // closes it here: under the legacy profile, which has none,
                 // and with no session declared. A declared session's rail that
                 // went is waited for (`RAIL_BACK_NS`), and the chord refused
-                // meanwhile. After that it closes: the chord is the only way
-                // to remove a pane that holds an ended program, and what it
-                // frees may be the memory that the rail has none of.
+                // meanwhile. After that it closes: with no rail, and no header
+                // that anyone answers, the chord is the only way to remove a
+                // pane, and what it frees may be the memory that the rail has
+                // none of.
                 // 9.5 as amended 2026-11-13: never a pane that hosts a system
                 // surface (the console renderer's, where the login prompt is),
                 // with or without a session: closed with no rail, the renderer
