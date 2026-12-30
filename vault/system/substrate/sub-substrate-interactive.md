@@ -192,7 +192,11 @@ image of the session and no other (`paneroute.rs`, `Quiet`), so each tile's loop
 of its own behind every View, one for a picture that the service took and another for any
 other end. `until` counts the first and fails at the second while it waits, so the run says
 how much went on beside the clipboard. Halcyon says the first image that a tile has no room
-for, and every wait of the scenario fails at that line.
+for, and every wait of the scenario fails at that line. Beside the uploads it also moves the
+pointer onto a divider and off it, drags over text, and goes back to typing, ten times each:
+the compositor or the session says a line for each, the longest time goes into an `LS-CI
+RECORD:` line, and one of a second is a failure. The time counts from the start of the tool
+that sends the last step.
 
 A bounded wait with a braced block goes through `lc_within`. `expect -timeout N {arms}`
 reads the block as one pattern and arms nothing, so it waits out its time and returns,

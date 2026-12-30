@@ -23,6 +23,26 @@ needed the operator.
 
 ---
 
+## 2026-12-30 -- corona: two rows that said "there"
+
+Branch corona/clipboard-behind, on top of corona/picture-waits. Tests only. Opus 5.6.
+
+**The first row: background processes** (S29-817, on main). The design says that a background process cannot register for the clipboard, that a child has nothing of its parent's registration, and that a job which leaves the foreground loses its own. The matrix for switching the clipboard on had a row for it, marked "there; not read leg by leg". Read leg by leg, the host tests ask the service's table about every field, and the guest scenario asks about programs with a tile of their own. Nothing asked the kernel's half: whether the process it is told about is in the terminal's foreground group and session. Every leg of the kernel test that moved a process out of the group did it by a real call, which also moves the epoch, and the epoch is compared first.
+
+**Shown before it was cured.** A kernel without those two comparisons passed the whole suite, 3499 of 3502 with 3 skipped. That kernel would have given the clipboard to any job behind the shell.
+
+**What asks now.** Six assertions at the epoch that holds, one thing wrong at a time. Without the group's comparison the suite is red at "HI1 background job refused", without the session's at "HI1 other session refused". In a guest `kaua-term-probe --clipboard jobs` registers, has a second process try with its numbers, is stopped by Ctrl-Z and goes on by `bg`, comes back by `fg`, and at the end starts a process that leaves the session. The focus is in the same terminal all the while, so it is never the focus that refuses, and each refusal has the same process accepted one step away.
+
+**What a guest said** (the Pi). The scenario is green in 128 s. Over a kernel without the group's comparison, whose own suite passes, the same programs are red with "a job behind the shell registered". So it was a real hole that nothing would have shown, and not only a line without a test.
+
+**A wrong guess of mine.** The first run was red: behind the shell the old connection answered with an input/output error, and I had written "gone". The service closes a connection whose registration is over, on purpose. The probe asks the better question since: the same process, on a new connection, with the numbers it had.
+
+**The second row: the pointer.** Section 12 asks that neither the pointer nor the keys starve while images are uploaded and texts pasted. The keys had a scenario that fails on a lost one. The pointer had none. `ls-halcyon-clipboard-uploads` has a leg now, beside two tiles that upload without end: ten times onto a divider and off it, a drag over text, Escape and back to typing. On the Pi the longest answers were 177, 239 and 301 ms, with the start of the tool that sends the last step in each, and some 80 pictures a tile went by meanwhile. With a halcyond that handles each release of the button 1.2 s late the drag took 1,401 ms, and the run is red.
+
+**A clock that flattered.** The first run said a median of 1 ms. It counted from the end of the sending tool, by which time the guest had long answered. A number that is too good is a fault of the clock until shown otherwise; it counts from the start of the tool now, and says the most that the guest can have taken.
+
+**Still open.** Neither leg has run on the Mac. The other rows of the matrix that say "there" are not read leg by leg yet.
+
 ## 2026-12-30 -- Leda: a pool says that it is one
 
 **What came out.** A machine with the system's disk and the pool in each other's place is refused at the start also when the two keys were changed over with them, and so is one with one key for both. Before, the pool passed for the system's disk, and the system's disk was opened as a pool, to be written to.
