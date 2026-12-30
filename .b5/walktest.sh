@@ -31,7 +31,7 @@ run() {
     local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
     cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
     # Their server gives a page once.
-    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores | reopens-cache) kinds="kept stored";; fills-frame | remembers | counted-local | stores-vary | clears-together | saves-before-leaving | fills-disk-index | repairs-cache | repairs-header | reads-during-save | saves-inline | reads-beside | reads-beside-frames | reads-after-crash | clears-in-turn | clears-removed | saves-varying | keeps-damaged | counts-failed | breaks-off | keeps-list | forgets-removed | measures-beside | clears-while-reading | fails-write | forgets-body | answers-while-busy) kinds=stored;; saves-together | many-caches | saves-forty | reuses-cache-name | deletes-while-opening) kinds="kept stored";; idle-shared | leaves-shared | restarts-shared | idle-install) kinds=fresh;; esac
+    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores | reopens-cache) kinds="kept stored";; fills-frame | remembers | counted-local | stores-vary | clears-together | saves-before-leaving | fills-disk-index | repairs-cache | repairs-header | reads-during-save | saves-inline | reads-beside | reads-beside-frames | reads-after-crash | clears-in-turn | clears-removed | saves-varying | keeps-damaged | counts-failed | breaks-off | keeps-list | forgets-removed | begins-late | measures-beside | clears-while-reading | fails-write | forgets-body | answers-while-busy) kinds=stored;; saves-together | many-caches | saves-forty | reuses-cache-name | deletes-while-opening) kinds="kept stored";; idle-shared | leaves-shared | restarts-shared | idle-install) kinds=fresh;; esac
     for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
 }
 # First start in this walk's new home, which keeps one body. Then the body gets shorter (repairs-cache), its record goes (forgets-body), or the list of the caches loses
@@ -1118,6 +1118,14 @@ open=$web/w.html => w - - | web/w.html | - | 1/1
 js=document.title='...'; (async () => { const save=async (name,x)=>{ const c=await caches.open(name); await c.put('/body',new Response(x.repeat(100000))); return c; }; await save('kept','K'); window.held=await save('held','H'); if(!await caches.delete('held')) throw Error(); document.title='holds '+(await (await held.match('/body')).text())[0]; })().catch(e=>{document.title=e.name;}) => holds H | web/w.html | - | 1/1
 network => holds H | web/w.html | - | 1/1
 js=document.title='...'; (async () => { await (await caches.open('next')).put('/body',new Response('N'.repeat(100000))); const read=async name=>(await (await (await caches.open(name)).match('/body')).text())[0]; document.title=(await caches.keys()).join(' ')+', '+await read('kept')+await read('next'); })().catch(e=>{document.title=e.name;}) => kept next, KN | web/w.html | - | 1/1
+STEPS
+# The network's next process begins two and a half seconds late. The page waits for it in the middle of its script, and goes on then.
+run begins-late <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; (async () => { await (await caches.open('kept')).put('/word',new Response('found again')); document.title='saved'; })().catch(e=>{document.title=e.name;}) => saved | web/w.html | - | 1/1
+slow-start=2500 => saved | web/w.html | - | 1/1
+network => saved | web/w.html | - | 1/1
+js=document.title='...'; (async () => { document.title=await (await (await caches.open('kept')).match('/word')).text(); })().catch(e=>{document.title=e.name;}) => found again | web/w.html | - | 1/1
 STEPS
 # The only name goes while the page holds its cache, and then the site's storage is cleared: the cache and its files go with it.
 run clears-removed <<STEPS
