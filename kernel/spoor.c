@@ -525,7 +525,14 @@ void spoor_path_transplant(struct Spoor *dst, struct Spoor *src) {
 // nqid; an unused slot is fine).
 #ifdef KERNEL_TESTS
 int g_walkqid_fail_in;
+int g_walkqid_fail_more;
 
+// The one that fail_in counts down to, and as many behind it as fail_more says.
+static bool walkqid_refused(void) {
+    if (g_walkqid_fail_in == 0 || --g_walkqid_fail_in != 0) return false;
+    if (g_walkqid_fail_more > 0) { g_walkqid_fail_more--; g_walkqid_fail_in = 1; }
+    return true;
+}
 #endif
 struct Walkqid *walkqid_alloc(int max_qids) {
     if (max_qids < 0) return NULL;
@@ -533,7 +540,7 @@ struct Walkqid *walkqid_alloc(int max_qids) {
     size_t bytes = sizeof(struct Walkqid) + (size_t)slots * sizeof(struct Qid);
     struct Walkqid *w = NULL;
 #ifdef KERNEL_TESTS
-    if (g_walkqid_fail_in == 0 || --g_walkqid_fail_in != 0)
+    if (!walkqid_refused())
 #endif
     w = kmalloc(bytes, KP_ZERO);
     // Said here for every Dev: a walk's NULL without a reason is "no such name",

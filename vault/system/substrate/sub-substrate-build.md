@@ -576,7 +576,8 @@ not know ends the build. `test-builder-paths.py` asks it before a bake for every
 whether the directory of each is on the same disk. Each pool has its own
 key and its own stratumd while the bake runs. `fixtures/system-disk.version` is the text of the system
 disk's `/thylacine-version`, with a number drawn for the bake; it and `system-disk.key` go into the ramfs, and
-joey refuses a disk with another text ([[sub-stratum-boot]]). A run with `PRESERVE=1` keeps the pair. With one of
+joey refuses a disk with another text ([[sub-stratum-boot]]). `on_disk` gives the pool's own `/thylacine-version` one line
+more, which it reads out of `usr/joey/joey.c` (`pool_says`), and the bake ends if it is not there. A run with `PRESERVE=1` keeps the pair. With one of
 the five files missing it stops and touches none, since a bake would delete a pool that was to be kept. No guest writes to `system.img`, so it has no `.baked-snapshot` twin.
 
 **`ramfs.cpio` is not re-baked by `disk` or `userspace`.** The devramfs
