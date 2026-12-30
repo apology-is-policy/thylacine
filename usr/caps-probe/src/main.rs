@@ -98,12 +98,21 @@ fn seat_probe(stage: &str) -> i64 {
         t_putstr("seat-probe: FAIL ordinary process claimed GPU\n");
         return 1;
     }
-    // Elevation overrides rwx and is not a session end (IDENTITY-DESIGN 9.7 M7):
-    // a create on system's mount is refused at every stage, and only an elevated
-    // caller may open system's file for write. The open writes nothing.
+    // Elevation overrides rwx, and what it makes on system's mount is system's own
+    // (IDENTITY-DESIGN 9.7): only an elevated caller creates there or opens system's file
+    // for write. The directory goes again, and the open writes nothing.
     let path = alloc::format!("/home/graphical-sak-{}", &stage[7..]);
     let create = fs::create_dir(&path);
-    if create != Err(Error::PermissionDenied) {
+    if elevated {
+        let owner = fs::metadata(&path).map(|m| m.uid());
+        let made = create.and(fs::remove_dir(&path));
+        if made.is_err() {
+            return seat_mismatch("a directory made and removed on system's mount", made);
+        }
+        if owner != Ok(libthyla_rs::T_PRINCIPAL_SYSTEM) {
+            return seat_mismatch("the owner of what was made there", owner.map(|_| ()));
+        }
+    } else if create != Err(Error::PermissionDenied) {
         return seat_mismatch("create on system's mount", create);
     }
     let write = fs::OpenOptions::new().write(true).open("/thylacine-version").map(|_| ());

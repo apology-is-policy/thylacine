@@ -18,8 +18,9 @@
 //     not translate; the usable pages do.
 //
 //   thread.kstack_recycled_stack_is_fully_poisoned
-//     A reused stack carries nothing of the thread that last ran on it: every
-//     usable word is poison again, so the watermark starts at 0.
+//     A stack carries nothing of the thread that last ran on it, neither in the
+//     cache nor reused: every usable word is poison again, so the watermark
+//     starts at 0.
 //
 //   thread.kstack_cache_is_bounded
 //     Past THREAD_KSTACK_CACHE_MAX a freed stack is unmapped whole, one change
@@ -156,6 +157,10 @@ void test_thread_kstack_recycled_stack_is_fully_poisoned(void) {
     for (u32 i = 0; i < THREAD_KSTACK_SIZE / 8u; i++)
         w[i] = 0xD1EDD1EDD1EDD1EDull ^ i;
     thread_free(a);
+    // It waits in the cache, still mapped, and what was on it is gone already.
+    u32 kept = 0;
+    for (u32 i = 0; i < THREAD_KSTACK_SIZE / 8u; i++)
+        if (w[i] == (0xD1EDD1EDD1EDD1EDull ^ i)) kept++;
 
     struct Thread *b = test_kthread_create(kstack_never_runs);
     TEST_ASSERT(b != NULL, "thread_create failed");
@@ -169,6 +174,7 @@ void test_thread_kstack_recycled_stack_is_fully_poisoned(void) {
     thread_free(b);
 
     TEST_ASSERT(same, "the create took back the stack the free cached");
+    TEST_EXPECT_EQ(kept, 0u, "no word of the last thread's stack is there while it waits");
     TEST_EXPECT_EQ(stale, 0u,
         "no word of the last thread's stack survives into the next thread's");
     TEST_EXPECT_EQ(used, 0u,

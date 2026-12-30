@@ -73,6 +73,7 @@ use crate::paneplace::PanePlaceServer;
 use crate::menuset::{self, MenuEvent};
 use crate::statusset;
 use halcyond::chrome::{Described, Fate};
+use halcyond::keymap;
 use halcyond::menu::{tile_menu, workspace_menu};
 use halcyond::rail::{hints_from_chords, reset_plan, RailModel};
 
@@ -1621,10 +1622,10 @@ pub(crate) fn gallery_bundle(id: &str, profile: instrument::Profile) -> Option<(
     Some((any.bundle(profile), name))
 }
 
-/// Durable-write the picker's word to `$HOME/lib/halcyon/theme` (9.4): mkdir
-/// -p the two components, then the swap. False on any failure -- the theme is
+/// Durable-write a choice's word to `$HOME/lib/halcyon/<file>` (9.4), `theme` or `keymap`: mkdir
+/// -p the two components, then the swap. False on any failure -- the choice is
 /// in force either way; only its persistence failed.
-fn write_user_pick(home: Option<&str>, id: &str) -> bool {
+fn write_user_pick(home: Option<&str>, file: &str, word: &str) -> bool {
     let Some(home) = home else { return false };
     let base = alloc::format!("{}/lib", home.trim_end_matches('/'));
     let dir = alloc::format!("{}/halcyon", base);
@@ -1635,10 +1636,10 @@ fn write_user_pick(home: Option<&str>, id: &str) -> bool {
             Err(_) => return false,
         }
     }
-    let path = alloc::format!("{}/theme", dir);
+    let path = alloc::format!("{}/{}", dir, file);
     let tmp = alloc::format!("{}.tmp", path);
     match File::create(&tmp) {
-        Ok(f) => fs::install(f, &tmp, &path, id.as_bytes()).is_ok(),
+        Ok(f) => fs::install(f, &tmp, &path, word.as_bytes()).is_ok(),
         Err(_) => false,
     }
 }
@@ -1669,26 +1670,36 @@ fn request_env_scale(ring: &EventRing) {
     request_scale(ring, &arg, &format!("{} {}", HALCYON_SCALE_ENV_PATH, why));
 }
 
-/// The gated `scale` verb, retried through the per-pass verb budget; `why` says
-/// where the value came from.
+/// The gated `scale` verb; `why` says where the value came from.
 fn request_scale(ring: &EventRing, arg: &str, why: &str) {
-    let cmd = format!("scale {}", arg);
+    request(ring, &format!("scale {}", arg), why);
+}
+
+/// The keyboard's layout by the gated `keymap` verb (TAPESTRY 18.4): what the menu sent or a person's
+/// file holds. True when it is in force from here on, on the trusted screen too.
+fn request_keymap(ring: &EventRing, choice: &str, why: &str) -> bool {
+    request(ring, &format!("{}{}", keymap::VERB, choice), why)
+}
+
+/// A gated verb of the seat's, retried through the per-pass verb budget; whether it was taken.
+fn request(ring: &EventRing, cmd: &str, why: &str) -> bool {
     for _ in 0..VERB_RETRIES {
-        match ring.global_ctl(&cmd) {
+        match ring.global_ctl(cmd) {
             Ok(()) => {
                 say!("halcyond: {} requested ({})", cmd, why);
-                return;
+                return true;
             }
             Err(TapError::Busy) => {
                 let _ = sleep(Duration::from_millis(VERB_NAP_MS));
             }
             Err(e) => {
                 say!("halcyond: {} refused {:?} ({})", cmd, e, why);
-                return;
+                return false;
             }
         }
     }
     say!("halcyond: {} not admitted (budget) ({})", cmd, why);
+    false
 }
 
 /// Forward the motion preference to the compositor as the gated `motion`
@@ -1923,6 +1934,12 @@ pub fn run(home: Option<String>) -> i64 {
             .map(|h| alloc::format!("{}{}", h.trim_end_matches('/'), rel))
             .and_then(|p| read_file(libthyla_rs::T_WALK_OPEN_FROM_ROOT, &p))
     };
+    // The keyboard's layout that this person chose, before a key is typed in the session. With none the
+    // compositor's own stands: a choice ends with the session that made it.
+    let kept = under_home(keymap::USER_REL).filter(|_| declared);
+    let kept = kept.as_deref().and_then(keymap::kept);
+    let mut keymap_asked = kept.filter(|choice| request_keymap(&ring, choice, "kept")).map(String::from);
+    let mut keys = keymap::InForce::default();
     let system_profile = read_file(libthyla_rs::T_WALK_OPEN_FROM_ROOT, instrument::SYSTEM_PROFILE_PATH);
     let user_profile = under_home(instrument::USER_PROFILE_REL);
     let user_pick = under_home(instrument::USER_PICK_REL);
@@ -2262,6 +2279,7 @@ pub fn run(home: Option<String>) -> i64 {
                 &mut rebinds,
                 inst_profile,
                 motion_word.as_deref(),
+                keymap_asked.as_deref(),
                 &sheet,
                 &display,
             ) {
@@ -2369,6 +2387,18 @@ pub fn run(home: Option<String>) -> i64 {
                         let _ = layout_verb(troot, &format!("workspace {}", n.trim()));
                         continue;
                     }
+                    if let Some(choice) = act.strip_prefix(keymap::VERB) {
+                        let what = keymap::said(choice, &keymap::listed(&read_file(troot, keymap::LIST).unwrap_or_default()));
+                        if !request_keymap(&ring, choice, "chosen") {
+                            status.notify("KEYBOARD LAYOUT REFUSED", true);
+                            continue;
+                        }
+                        keymap_asked = Some(String::from(choice));
+                        let saved = write_user_pick(home.as_deref(), "keymap", choice);
+                        say!("halcyond: keymap {} {}", choice, if saved { "written" } else { "not written (no home or write failed)" });
+                        status.notify(&format!("{}{}", what, if saved { "" } else { " (NOT SAVED)" }), !saved);
+                        continue;
+                    }
                     match tile_verb(&act) {
                         Some(("close", id)) => tile_actions.push(ChromeAction::Close {
                             id,
@@ -2435,7 +2465,7 @@ pub fn run(home: Option<String>) -> i64 {
                             theme_name = if name.is_empty() { String::from("built-in") } else { name };
                             say!("halcyond: theme {} applied", id);
                             // Only the session seat persists the pick (9.4).
-                            if write_user_pick(home.as_deref(), &id) {
+                            if write_user_pick(home.as_deref(), "theme", &id) {
                                 say!("halcyond: theme {} written", id);
                                 status.notify(&format!("THEME \u{b7} {}", theme_name.to_uppercase()), false);
                             } else {
@@ -2930,7 +2960,8 @@ pub fn run(home: Option<String>) -> i64 {
                 // (`rescale`) and drops what was sized beside it: a menu at the
                 // old scale, the strips and the bar (the compositor re-carved
                 // them; their CONFIGUREs deliver the new sizes).
-                if let Some(di) = ring.display_info() {
+                if let Some((di, line)) = ring.display_and_keymap() {
+                    keys = keymap::InForce::parse(&line);
                     if (di.w, di.h) != (display.w, display.h) {
                         display.w = di.w;
                         display.h = di.h;
@@ -3335,6 +3366,7 @@ pub fn run(home: Option<String>) -> i64 {
                     minute,
                     workspaces: ws_list.clone(),
                     active: ws_pos,
+                    keymap: keys.name.clone(),
                     ..RailModel::empty()
                 };
                 rail.refresh(&rm, &sheet, &mut gs);
@@ -3443,6 +3475,15 @@ pub fn run(home: Option<String>) -> i64 {
                             Some(t) => t.asked(),
                             None => say!("halcyond: inspect chord for pane {} -- no tile here, dropped", id),
                         },
+                        railset::RailAction::Keymap { right, y } => {
+                            let list = keymap::listed(&read_file(troot, keymap::LIST).unwrap_or_default());
+                            if list.is_empty() {
+                                say!("halcyond: no keyboard layouts to choose from");
+                                status.notify("NO KEYBOARD LAYOUTS", true);
+                            } else if menus.open_under(keymap::menu(&keys, &list), right, y, &sheet, &mut gs) {
+                                menu_leaf = None;
+                            }
+                        }
                         railset::RailAction::Workspaces { x, y } => {
                             let wm = workspace_menu(&ws_list, ws_pos);
                             if menus.open(wm, x, y, (x, y, 0, 0), &sheet, &mut gs) {
@@ -3996,11 +4037,11 @@ fn attach_once() -> Result<(EventRing, Surface, bool), TapError> {
     Ok((r, s, declared))
 }
 
-/// The session's theme, scale and motion, said again to a compositor that came
+/// The session's theme, scale, motion and keyboard layout, said again to a compositor that came
 /// back before anything is laid out on it. A scale chosen while the session ran
 /// was the old compositor's: the same display coming back at another one gets
 /// it again.
-fn restate(ring: &EventRing, motion_word: Option<&str>, sheet: &Sheet, display: &DisplayInfo) {
+fn restate(ring: &EventRing, motion_word: Option<&str>, keymap_asked: Option<&str>, sheet: &Sheet, display: &DisplayInfo) {
     let _ = push_theme(ring, &sheet.bundle());
     request_env_scale(ring);
     if ring
@@ -4010,6 +4051,9 @@ fn restate(ring: &EventRing, motion_word: Option<&str>, sheet: &Sheet, display: 
         request_scale(ring, &format!("{}", sheet.scale), "as before the compositor restart");
     }
     request_env_motion(ring, libhalcyon::motion::stated(motion_word));
+    if let Some(choice) = keymap_asked {
+        request_keymap(ring, choice, "as before the compositor restart");
+    }
 }
 
 /// Mount the compositor's tree at /dev/tapestry in this namespace, which each
@@ -4070,13 +4114,14 @@ fn reattach_session(
     rebinds: &mut Rebinds,
     instrument: bool,
     motion_word: Option<&str>,
+    keymap_asked: Option<&str>,
     sheet: &Sheet,
     display: &DisplayInfo,
 ) -> Result<Reattached, TapError> {
     let (ring, first, declared) = attach_once()?;
     let disp = ring.display_dims().ok_or(TapError::Protocol)?;
     if declared {
-        restate(&ring, motion_word, sheet, display);
+        restate(&ring, motion_word, keymap_asked, sheet, display);
     }
     let (mut moved, fresh) = match rebuild(&ring, first, declared, tiles, copies, instrument) {
         Ok(x) => x,

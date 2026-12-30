@@ -30,11 +30,19 @@ MUTANTS=[
  ('a-user-comes-and-the-pages-stay-spare','burrow','    v->handle_count++;\n    spare_settle_locked(v);\n','    v->handle_count++;\n','sessions','are counted as spare, and|less than nothing is spare'),
  ('a-handle-goes-and-they-stay-taken','burrow','    if (!should_free) spare_settle_locked(v);','    (void)0;','sessions','are counted as spare, and|less than nothing is spare'),
  ('a-mapping-goes-and-they-stay-taken','burrow','    if (let_go) v->handle_count++;\n    spare_settle_locked(v);\n','    if (let_go) v->handle_count++;\n','sessions','are counted as spare, and|less than nothing is spare'),
- ('what-the-pool-took-stays-spare','burrow','        if (v->spare) {\n            v->spare--;\n            pg->flags |= PG_SPARE;\n        }\n','','sessions','are counted as spare, and|less than nothing is spare'),
- ('an-image-goes-and-its-pages-stay-spare','burrow','v->spare ? spare_put_page : file_put_page','((void)spare_put_page, file_put_page)','sessions','are counted as spare, and'),
+ ('what-the-pool-took-stays-spare','burrow','        if (spare) {\n            capacity_spare_taken();\n            v->spare -= nnodes + 1u;\n        }\n','','sessions','are counted as spare, and|less than nothing is spare'),
+ ('the-nodes-are-not-spare','burrow','(u32)pagemap_resident(&v->pm) + pagemap_node_count(&v->pm) : 0u;\n}\nstatic void spare_settle_locked','(u32)pagemap_resident(&v->pm) : 0u;\n}\nstatic void spare_settle_locked','sessions','less than nothing is spare|with pages that count as spare|are counted as spare, and'),
+ ('a-node-leaves-without-its-count','burrow','            nodes[k]->flags |= spare;\n','','sessions','are counted as spare, and'),
+ ('a-node-keeps-its-count','burrow','            v->spare -= nnodes + 1u;\n','            v->spare--;\n','sessions','are counted as spare, and|with pages that count as spare|less than nothing is spare'),
+ ('an-image-goes-with-its-pages','image','        more = burrow_image_resident_count(b) != 0;\n','        more = false;\n','sessions','with pages that count as spare'),
+ ('what-leaves-is-not-found','image','    for (struct Burrow *b = g_image_leaving; b; b = b->deferred_free_next)\n        if (burrow_image_resident_count(b) != 0) return b;\n','','sessions','who asks has none'),
+ ('spare-pages-go-behind-the-step','image','        leaving_free(leaving);\n        capacity_step_end();\n','        capacity_step_end();\n        leaving_free(leaving);\n','sessions','freed outside a step'),
+ ('spare-pages-are-taken-before-the-step','image','        capacity_step_begin();\n        spin_lock(&g_image_lock);\n        (void)burrow_image_strip(b, IMAGE_STEP, &leaving);\n','        spin_lock(&g_image_lock);\n        (void)burrow_image_strip(b, IMAGE_STEP, &leaving);\n        spin_unlock(&g_image_lock);\n        capacity_step_begin();\n        spin_lock(&g_image_lock);\n','sessions','taken off outside a step'),
+ ('the-cpu-is-offered-in-a-step','image','        capacity_step_end();\n        if (more) sched_loop_offer(SCHED_LOOP_STRIDE - 1u);\n','        if (more) sched_loop_offer(SCHED_LOOP_STRIDE - 1u);\n        capacity_step_end();\n','sessions','offered in a step'),
+ ('another-leaver-is-taken-off','image','            while (*at != b) at = &(*at)->deferred_free_next;\n            *at = b->deferred_free_next;\n','            *at = b->deferred_free_next;\n','sessions','sanitizer: heap-use-after-free'),
  ('a-mapped-image-is-spare','burrow','v->cached && v->handle_count == 1 && v->mapping_count == 0;','v->cached && v->handle_count == 1;','sessions','are counted as spare, and|less than nothing is spare'),
 ]
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--logs',type=Path,required=True);p.add_argument('--sanitize',action='store_true');p.add_argument('--mutants',action='store_true')
     p.add_argument('--only',default='',help='of the faults, those whose name matches');p.add_argument('--seeds',type=int,help='this many random runs of each kind, for a longer look')
-    burrow_host.main(p.parse_args(),'burrow-files',['burrow','vma','pagemap','addrspace','retain','image'],{'sessions':(['2500'],18)},MUTANTS)
+    burrow_host.main(p.parse_args(),'burrow-files',['burrow','vma','pagemap','addrspace','retain','image'],{'sessions':(['2500'],20)},MUTANTS)

@@ -30,6 +30,7 @@ void spoor_clunk(struct Spoor *c)  { (void)c; FAIL("spoor_clunk was called"); }
 int  image_cache_reclaim_dev(int dc, u64 devno) { (void)dc; (void)devno; FAIL("the image cache was asked"); return 0; }
 void image_cache_reclaim_unnamed(int dc, u64 devno) { (void)dc; (void)devno; FAIL("the image cache was asked"); }
 void capacity_spare_moved(u32 was, u32 now) { (void)was; (void)now; FAIL("a page was called spare"); }
+void capacity_spare_taken(void) { FAIL("a page was called spare"); }
 static void spare_page_goes(void) { FAIL("a page was called spare"); }
 void spoor_keep(struct Spoor *c)   { (void)c; FAIL("spoor_keep was called"); }
 void spoor_unkeep(struct Spoor *c) { (void)c; FAIL("spoor_unkeep was called"); }

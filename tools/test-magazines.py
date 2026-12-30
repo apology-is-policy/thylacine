@@ -18,6 +18,7 @@ NAMES=['magazines_init','my_cpu','mag_refill','mag_drain','mag_alloc','mag_free'
 BY_ORDER=['order_to_mag_idx','mag_idx_to_order']   # only in a source with a magazine for each of two orders
 LAST_TRY=['mag_short','mag_alloc_last']   # not in the older source
 HELD=['magazines_held_pages']
+FINDS=['mag_finds_last']
 DEFINED=re.compile(r'^[A-Za-z][\w \t*]*?(\w+)\([^;{}]*\)\s*\{',re.M)
 DEFINES=['MAGAZINE_SIZE']
 BY_ORDER_DEFINES=['MAG_IDX_ORDER_4K','MAG_IDX_ORDER_2M','NUM_MAG_ORDERS']
@@ -37,6 +38,7 @@ REFUSALS=[
  ('last-try-own-alone','mag_alloc_last','    magazines_drain_all();\n',
   '    struct percpu_data *pc = &g_percpu[my_cpu()];\n    spin_lock(&pc->lock);\n'
   '    while (pc->mag.count > 0) buddy_free(&g_zone0, pc->mag.entries[--pc->mag.count], 0);\n    spin_unlock(&pc->lock);\n'),
+ ('look-no-drain','mag_finds_last','    magazines_drain_all();\n',''),
  ('refill-parks','mag_refill','mag_short() ? 1 : MAGAZINE_SIZE / 2','MAGAZINE_SIZE / 2'),
  ('free-parks','mag_free','    if (mag_short()) {\n','    if (0) {\n'),
 ]
@@ -47,8 +49,8 @@ def unlock_too(label,body):
     if label in('alloc-unlocked','free-unlocked'):return body.replace('spin_unlock(&pc->lock);','')
     return body
 def model(source,header,mutant=None):
-    last='mag_alloc_last' in source;two='order_to_mag_idx' in source;held='magazines_held_pages' in source
-    names=LAST_TRY[:1]*last+BY_ORDER*two+NAMES+LAST_TRY[1:]*last+HELD*held
+    last='mag_alloc_last' in source;two='order_to_mag_idx' in source;held='magazines_held_pages' in source;finds='mag_finds_last' in source
+    names=LAST_TRY[:1]*last+BY_ORDER*two+NAMES+LAST_TRY[1:]*last+HELD*held+FINDS*finds
     # A function the harness does not know would be missing from the model without a word.
     extra=set(DEFINED.findall(source))^set(names);assert not extra,('not in the model, or not in the source',sorted(extra))
     bodies={n:helper.function(source,n) for n in names}
@@ -65,7 +67,7 @@ def model(source,header,mutant=None):
         i=header.index(s);structs.append(header[i:header.index('};',i)+2])
     t=(ROOT/'tools/host-tests/magazines.c').read_text()
     for k,v in (('/* MAGAZINE_DEFINES */','\n'.join(defs)),('/* MAGAZINE_STRUCTS */','\n'.join(structs)),
-                ('/* MAGAZINE_BODIES */',('static u32 g_mag_short;\n' if last else '#define NO_LAST_TRY\n')+('' if held else '#define NO_HELD\n')+
+                ('/* MAGAZINE_BODIES */',('static u32 g_mag_short;\n' if last else '#define NO_LAST_TRY\n')+('' if held else '#define NO_HELD\n')+('' if finds else '#define NO_FINDS\n')+
                  '\n\n'.join(bodies[n] for n in names))):
         assert t.count(k)==1,k;t=t.replace(k,v)
     return t

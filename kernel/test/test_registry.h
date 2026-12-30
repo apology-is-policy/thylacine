@@ -22,6 +22,17 @@ void test_dtb_bootargs_whole_words(void);
 void test_dtb_bootargs_number(void);
 void test_phys_alloc_smoke(void);
 void test_phys_leak_10k(void);
+void test_phys_what_comes_back_is_wiped(void);
+void test_phys_a_wipe_is_exact(void);
+void test_phys_the_block_of_every_cpu(void);
+void test_phys_whoever_is_refused_asks_once_more(void);
+void test_phys_a_block_that_came_back_is_had(void);
+void test_phys_a_long_search_offers_the_cpu(void);
+void test_phys_who_finds_nothing_waits(void);
+void test_phys_a_search_looks_again(void);
+void test_phys_a_page_between_its_two_counts_is_had(void);
+void test_phys_who_waits_for_a_turn_keeps_no_cache_off(void);
+void test_phys_a_wrong_order_wipes_nothing(void);
 void test_phys_parked_pages_come_back(void);
 void test_phys_big_blocks_are_never_parked(void);
 void test_phys_drain_meets_live_owners(void);
@@ -32,6 +43,7 @@ void test_slub_kmem_smoke(void);
 void test_slub_leak_10k(void);
 void test_slub_kmalloc_overflow_guard(void);
 void test_slub_cache_destroy_guards(void);
+void test_slub_what_comes_back_is_wiped(void);
 void test_slab_refusal_proc(void);
 void test_slab_refusal_territory(void);
 void test_slab_refusal_thread(void);
@@ -341,6 +353,9 @@ void test_territory_mount_covered_reposition(void);   // Plan 9 unions
 void test_territory_mount_covered_leaves_with_last(void);   // Plan 9 unions
 void test_territory_mount_covered_needs_two_slots(void);   // Plan 9 unions
 void test_territory_mount_covered_self_mount_refused(void);   // Plan 9 unions
+void test_territory_mount_own_entry(void);   // Plan 9 unions
+void test_territory_mount_own_entry_stays(void);   // Plan 9 unions
+void test_territory_mount_own_entry_format_ns(void);   // Plan 9 unions
 void test_territory_mount_covered_clone(void);   // Plan 9 unions
 void test_territory_mount_covered_noexec_scoped(void);   // Plan 9 unions
 void test_territory_mount_covered_format_ns(void);   // Plan 9 unions
@@ -418,6 +433,7 @@ void test_image_mapping_keys_on_the_probe_version(void);
 void test_image_devno_full_width_distinct_entry(void);
 void test_image_handover_when_only_the_cache_is_left(void);
 void test_image_reclaim_counts_what_it_closes(void);
+void test_image_the_nodes_over_idle_pages_are_spare(void);
 void test_image_idle_pages_are_spare(void);
 void test_image_an_idle_one_goes_quietly(void);
 void test_image_reclaim_dev_takes_only_its_idle(void);
@@ -429,6 +445,7 @@ void test_image_a_lost_names_number_is_anothers(void);
 void test_image_distinct_offset_distinct_entry(void);
 void test_image_exec_discriminates_key(void);
 void test_image_eviction_bounds_cache(void);
+void test_image_what_makes_room_goes_in_a_step(void);
 void test_image_a_left_image_leaves_the_cache(void);
 void test_image_bad_arg_retains_spoor(void);
 void test_asid_width_valid(void);
@@ -473,6 +490,7 @@ void test_weft_owner_left_the_space(void);
 void test_weft_unmapped_before_its_entry(void);
 void test_weft_goes_with_its_file(void);
 void test_weft_nothing_from_the_reserve(void);
+void test_weft_a_claim_beside_the_last_look_counts(void);
 void test_weft_enters_the_pool_once(void);
 void test_weft_reclaim_stops_for_a_death(void);
 void test_weft_hostmem_share(void);
@@ -557,6 +575,7 @@ void test_shared_anon_one_account_pays_for_a_fork(void);
 void test_shared_anon_hand_over_in_one_step(void);
 void test_shared_anon_the_budget_is_back_in_the_hold(void);
 void test_demand_page_idle_image_reclaimed_under_pressure(void);
+void test_demand_page_a_strip_counts_the_nodes(void);
 void test_demand_page_reclaim_asks_for_the_shortfall(void);
 void test_demand_page_alignment_abort_is_bus_not_handled(void);
 void test_demand_page_file_rodata_prot(void);
@@ -1485,6 +1504,7 @@ void test_cons_poll_deferred_wake(void); // LS-8a
 void test_cons_mgr_hold_defers_consumption(void); // #187
 void test_cons_termios_default(void);            // LS-8b
 void test_cons_cook_canonical_line(void);        // LS-8b
+void test_cons_erase_takes_a_letter(void);
 void test_cons_cook_echo_off_no_output(void);    // LS-8b
 void test_cons_cook_isig_toggle(void);           // LS-8b
 void test_cons_cook_icrnl(void);                 // LS-8b
@@ -1881,6 +1901,7 @@ void test_stalk_union_covered_walk(void);
 void test_stalk_union_covered_after(void);
 void test_stalk_union_covered_readdir(void);
 void test_stalk_union_covered_create(void);
+void test_stalk_union_own_create(void);
 void test_stalk_union_covered_unmount(void);
 void test_stalk_union_covered_dissolved(void);
 void test_stalk_union_covered_holder(void);
@@ -3001,6 +3022,10 @@ void test_long_loops_lent_beside_own(void);
 void test_long_loops_many_lent_mappings(void);
 void test_long_loops_protect_refused_late(void);
 void test_long_loops_dying_file_map(void);
+void test_long_loops_a_block_is_wiped(void);
+void test_long_loops_a_cache_is_wiped(void);
+void test_long_loops_an_image_is_wiped(void);
+void test_long_loops_a_refused_attach_is_wiped_unlocked(void);
 void test_long_loops_small_burrows(void);
 void test_long_loops_map_file_over(void);
 void test_long_loops_file_copy_has_its_leaves(void);
@@ -3432,6 +3457,11 @@ void test_larder_gives_way(void);
 void test_larder_refused_fills_cost_nothing(void);
 void test_larder_most_gives_first(void);
 void test_larder_own_pages_go_too(void);
+void test_larder_a_page_on_its_way_in_is_had(void);
+void test_larder_a_fill_leaves_a_search_alone(void);
+void test_larder_what_cannot_be_had_takes_nothing(void);
+void test_larder_a_table_that_does_not_fit_is_not_begun(void);
+void test_larder_a_session_is_known_before_its_first_page(void);
 void test_larder_one_step_is_bounded(void);
 void test_larder_few_each(void);
 void test_larder_full_pool_goes_on(void);
@@ -3452,6 +3482,7 @@ void test_dev9p_wstat_times_permission(void);
 void test_dev9p_wstat_spoor_private(void);
 void test_dev9p_wstat_errnos(void);
 void test_dev9p_create_admits_session_ends(void);
+void test_dev9p_create_admits_authority_on_system(void);
 void test_dev9p_create_into_a_file_is_enotdir(void);
 void test_dev9p_create_refuses_invalid_principal(void);
 void test_dev9p_create_refusal_keeps_eexist(void);
