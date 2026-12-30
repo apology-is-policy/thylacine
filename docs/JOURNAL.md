@@ -62,6 +62,18 @@ On the Mac the service's own fixture (`service-wire`) ran twice over one image, 
 
 **What stays.** A request to cancel a write that waits is read after that write. The next pass of the UI ends both.
 
+**Before and after, measured** (2026-12-30, 05:53 to 06:17Z). The clipboard's plan asks for latency and idle wakeups as numbers and not as "smooth". `ls-halcyon-paste-latency` has recorded both for a while, but never with main's programs beside ours. Now it has: on the Pi 400, in a guest under KVM, one kernel (main's, with the private ring), two runs each of main d7677a58f, of this branch, and of this branch with the clipboard's service.
+
+| Median of 40 keys, both runs | main | this branch | with the clipboard's service |
+|---|---|---|---|
+| first output after a key in ut, ms | 7.2, 7.3 | 7.2, 7.4 | 7.4, 7.5 |
+| first output after a key in Nora, ms | 11.7, 11.8 | 11.6, 12.0 | 12.0, 12.0 |
+| halcyond's dispatches a second, idle | 20.8, 20.9 | 21.1, 21.2 | 20.8, 20.7 |
+
+So neither the text selection nor the clipboard's service costs a key or an idle second anything that two runs can show. Three in four idle dispatches are the service worker's, which polls eight times a second, and main has them too. With a paste of 24 KB into Nora in front of the 40 keys the median was 11.8 and 11.7 ms, with 4 KB into ut 14.1 both times. This is that board's processor, not that board: bare metal and its display are still to be measured.
+
+*The clipboard's five scenarios on the Pi.* They were thought to need the Mac. `field` and `paste-flow` were green at once; `transcript`, `both-ways` and `seen` were red, all by their own geometry: a session starts with one tile there, and they aim at the right one of two. With the tile split first they are green.
+
 ## 2026-12-30 -- Main: the browser's engine paints its first pages on Thylacine
 
 WebKit's page engine runs on Thylacine now (B-5). A program, `pagepaint`, loads a page through WebKit's own three processes and writes what it looks like into a picture. There is no window yet, and no image holds the engine unless one asks for it.
