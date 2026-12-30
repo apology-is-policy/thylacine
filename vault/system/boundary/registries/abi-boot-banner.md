@@ -93,6 +93,7 @@ mirrors:
   - "tools/interactive/tag-tile.exp (EXTINCTION: only -- the program that a pane's tag names)"
   - "tools/interactive/ls-early-key.exp (EXTINCTION: only -- a key that is pressed before the console listens)"
   - "tools/interactive/ls-first-start.exp (EXTINCTION: only -- a system without an owner gets one, across power cuts)"
+  - "tools/interactive/ls-login-page.exp (EXTINCTION: only -- what stands on the login's page after a refusal and a recovery)"
   - "tools/interactive/ls-kept-disk.exp (EXTINCTION: only -- a disk that an earlier version left behind, under this system)"
   - "tools/interactive/ls-system-disk.exp (EXTINCTION: only -- the system's files on a disk of their own, behind the host owner's)"
   - "tools/interactive/ls-system-disk-no.exp (joey exited non-zero -- a start with the wrong system disk)"
@@ -200,7 +201,7 @@ literal-mentions:
   - "tools/interactive/go8d.exp (a prose note)"
   - "tools/check-console-lines.py (exempts the base line by its text; a reword only drops the exemption, and the check then fails)"
 created: 2026-08-01
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## The surface
 
@@ -651,6 +652,11 @@ session. It is a new mirror of the unchanged prefix.
 
 The opt-in `ls-ut-paste` scenario fails on `EXTINCTION:` during its probe's run. It is a
 new mirror of the unchanged prefix.
+
+### Login-page consumer (December 30)
+
+The `ls-login-page` scenario fails on `EXTINCTION:` at every wait from the boot to the
+session. It is a new mirror of the unchanged prefix.
 
 ### Login-keys consumer (December 29)
 
