@@ -11155,10 +11155,10 @@ index 0000000..76d048d
 +} // namespace WebKit
 diff --git b/Source/WebKit/UIProcess/thylacine/NavigationIdentifierPolicy.h b/Source/WebKit/UIProcess/thylacine/NavigationIdentifierPolicy.h
 new file mode 100644
-index 0000000..0682ead
+index 0000000..872654c
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/NavigationIdentifierPolicy.h
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,86 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -11191,13 +11191,20 @@ index 0000000..0682ead
 +
 +namespace WebKit {
 +
-+// The browser already owns this request. A process change carries its
-+// method, body, headers and parsed address to the next page together.
 +inline void restoreBrowserRequest(const auto* asked, auto& action)
 +{
-+    if (!asked || !asked->isFromAPIClientRequest() || asked->targetItem() || asked->reloadItem() || asked->substituteData())
++    // A page navigation either gets its number after this check or already
++    // has its opening action. Browser history and reload have no API mark.
++    if (!asked || asked->lastNavigationAction() || !action.redirectResponse.isNull())
 +        return;
-+    if (asked->lastNavigationAction() || !action.redirectResponse.isNull() || asked->currentRequest().url().protocolIsFile())
++
++    action.downloadAttribute = String { };
++    action.ownerPermissionsPolicy = std::nullopt;
++    action.clientRedirectSourceForHistory = String { };
++    action.privateClickMeasurement = std::nullopt;
++
++    // Only a direct API request supplies its own method, body and headers.
++    if (!asked->isFromAPIClientRequest() || asked->targetItem() || asked->reloadItem() || asked->substituteData() || asked->currentRequest().url().protocolIsFile())
 +        return;
 +
 +    auto request = asked->currentRequest();
@@ -11212,12 +11219,6 @@ index 0000000..0682ead
 +        request.setIsTopSite(true);
 +        request.setFirstPartyForCookies(request.url());
 +    }
-+
-+    // These describe a page action, even when both requests compare equal.
-+    action.downloadAttribute = String { };
-+    action.ownerPermissionsPolicy = std::nullopt;
-+    action.clientRedirectSourceForHistory = String { };
-+    action.privateClickMeasurement = std::nullopt;
 +
 +    // WebCore equality alone treats an unset disposition as cross-site.
 +    auto matches = [&](const auto& candidate) {

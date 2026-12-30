@@ -327,6 +327,7 @@ static unsigned wrongAnswers()
     Navigation local { request("file:///one") };
     auto page = browser, history = browser, reload = browser, later = browser;
     page.fromBrowser = false;
+    page.alreadyAsked = true;
     history.history = true;
     reload.reload = true;
     later.alreadyAsked = true;
@@ -451,30 +452,36 @@ static unsigned wrongAnswers()
         }
     }
 
-    auto details = [&](const char* name, const Navigation& navigation, Action action, bool cleared) {
+    auto details = [&](const char* name, const Navigation* navigation, Action action, bool cleared, const Request* replacement = nullptr) {
+        auto expected = replacement ? *replacement : action.request;
+        auto original = action.originalRequest;
         action.downloadAttribute = "report"_s;
         action.ownerPermissionsPolicy = 1;
         action.clientRedirectSourceForHistory = "https://example.com/start"_s;
         action.privateClickMeasurement = 2;
-        WebKit::restoreBrowserRequest(&navigation, action);
+        WebKit::restoreBrowserRequest(navigation, action);
         bool ok = cleared
             ? action.downloadAttribute.isNull() && !action.ownerPermissionsPolicy && action.clientRedirectSourceForHistory.isNull() && !action.privateClickMeasurement
             : action.downloadAttribute == "report"_s && action.ownerPermissionsPolicy == 1 && action.clientRedirectSourceForHistory == "https://example.com/start"_s && action.privateClickMeasurement == 2;
-        if (!ok) {
+        if (!ok || action.request != expected || action.originalRequest != original) {
             printf("PLACE wrong action details: %s\n", name);
             ++wrong;
         }
     };
-    details("first", browser, same, true);
-    details("equal", browser, { top, { false }, top }, true);
-    details("page", page, same, false);
-    details("later equal", later, { top, { false } }, false);
-    details("later fragment", later, { request("http://localhost/one#part"), { false } }, false);
-    details("redirect", browser, redirect, false);
-    details("history", history, same, false);
-    details("reload", reload, same, false);
-    details("substitute content", supplied, same, false);
-    details("file", local, same, false);
+    details("first", &browser, same, true, &top);
+    details("equal", &browser, { top, { false }, top }, true);
+    details("page", nullptr, same, false);
+    details("page window", &page, same, false);
+    details("later equal", &later, { top, { false } }, false);
+    details("later fragment", &later, { request("http://localhost/one#part"), { false } }, false);
+    details("redirect", &browser, redirect, false);
+    history.fromBrowser = false;
+    reload.fromBrowser = false;
+    supplied.fromBrowser = false;
+    details("history", &history, same, true);
+    details("reload", &reload, same, true);
+    details("substitute content", &supplied, same, true);
+    details("file", &local, same, true);
     return wrong;
 }
 
