@@ -7942,7 +7942,7 @@ index a774a75..e38ed23 100644
 +
  } // namespace WebKit
 diff --git a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
-index 9542d43..e54c6e1 100644
+index 9542d43..9f69a71 100644
 --- a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 +++ b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 @@ -28,6 +28,10 @@
@@ -8026,7 +8026,7 @@ index 9542d43..e54c6e1 100644
              if (MonotonicTime::now() >= nextKill) {
                  kill(child, SIGKILL);
                  nextKill += betweenKills;
-@@ -99,32 +127,250 @@ static void endChild(pid_t child, Seconds grace)
+@@ -99,32 +127,251 @@ static void endChild(pid_t child, Seconds grace)
      })->detach();
  }
  
@@ -8260,8 +8260,9 @@ index 9542d43..e54c6e1 100644
 +    posix_spawnattr_t attributes;
 +    RELEASE_ASSERT(!posix_spawnattr_init(&attributes));
 +#if OS(THYLACINE)
-+    // What is loaded from anywhere runs in these two, so they get nothing of what this process may do and no name for anything.
-+    RELEASE_ASSERT(!posix_spawnattr_setcaps_np(&attributes, 0));
++    // CAP_CSPRNG_READ (kernel caps.h) lets JSC create its VM and OpenSSL seed its generator through SYS_GETRANDOM.
++    static constexpr auto capCSPRNGRead = 1ULL << 2;
++    RELEASE_ASSERT(!posix_spawnattr_setcaps_np(&attributes, capCSPRNGRead));
 +    RELEASE_ASSERT(!posix_spawnattr_setroot_np(&attributes, -1));
 +#endif
 +    char* nothing = nullptr;
