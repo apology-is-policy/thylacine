@@ -37,6 +37,10 @@ struct exception_context;
 // returns immediately; the caller then reaches _torpor().
 void halls_dump(const struct exception_context *ctx);
 
+// Where the last dump has the values of x0 to x28, in all that was ever printed (uart_written).
+// Nothing before the first dump. For a screen that has no room for all of it.
+void halls_registers(u64 *from, u64 *to);
+
 // Per-CPU live-exception-frame tracking. The exception entry C handlers
 // (exception.c) call halls_enter_frame at the top and halls_leave_frame on
 // normal return. An extinction (noreturn) inside the handler skips the

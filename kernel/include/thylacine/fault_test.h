@@ -17,4 +17,10 @@ void fault_test_run(void);
 void fault_test_unaligned_load(void);
 #endif
 
+#ifdef THYLACINE_FAULT_TEST_screen_of_qemu
+struct fwp_mail;
+// Has QEMU's Raspberry Pi 4 answer as a board's firmware does, or fall silent (tools/board-boots.py --screen).
+void fault_test_screen_of_qemu(struct fwp_mail *m);
+#endif
+
 #endif // THYLACINE_FAULT_TEST_H

@@ -23,6 +23,7 @@
 #include "../arch/arm64/hwfeat.h"
 #include "../arch/arm64/kaslr.h"
 #include "../arch/arm64/early.h"
+#include "../arch/arm64/fwscreen.h"
 #include "../arch/arm64/mmu.h"          // mmu_retire_ttbr0_identity (P3-Bda)
 #include "../arch/arm64/bcm2835_pm.h"
 #include "../arch/arm64/rng200.h"
@@ -463,6 +464,10 @@ void boot_main(void) {
     uart_puts(kaslr_seed_source_str(kaslr_get_seed_source()));
     uart_puts(")\n");
 
+    // A monitor for what is printed, when the card asks for one. Until its thread is there the
+    // text is painted here, before each step that a new board may not come back from.
+    fwscreen_init();
+
     // Phase 2: bring up the physical allocator. Reads RAM range from
     // DTB, reserves [low firmware, kernel image, struct page array,
     // DTB blob], pushes the rest onto the buddy.
@@ -481,6 +486,7 @@ void boot_main(void) {
     uart_putdec((reserved * PAGE_SIZE) / 1024UL);
     uart_puts(" KiB reserved (kernel + struct_page + DTB)\n");
     print_devices_memory();
+    fwscreen_turn();
 
     // P3-Bda: relocate the DTB blob from its original PA (where QEMU
     // placed it; reachable only via TTBR0 identity) to a buddy-allocated
@@ -505,6 +511,8 @@ void boot_main(void) {
     // slot is wired by P1-G below.
     exception_vectors_verify();
 
+    fwscreen_turn();
+
     // Phase 5: bring up the GIC, ARM generic timer, and route the
     // timer IRQ (PPI 11 → INTID 27, the virtual timer) through. After this the kernel
     // receives SCHED_TICK_HZ ticks; tick observation below confirms the
@@ -517,6 +525,7 @@ void boot_main(void) {
         extinction("gic_init returned false (no extinction caught — bug?)");
     }
     exception_bus_error_look("the memory, the console and the GIC");
+    fwscreen_turn();
     if (!timer_init(SCHED_TICK_HZ)) {
         extinction("timer_init failed (CNTFRQ_EL0 = 0 or hz out of range)");
     }
@@ -539,6 +548,7 @@ void boot_main(void) {
     // masked, unmask below -- the same order as the timer + the secondaries'
     // smp_cpu_ipi_init.
     smp_boot_cpu_ipi_init();
+    fwscreen_turn();
     // Unmask IRQs at PSTATE. The DAIF.I bit gates IRQ delivery;
     // clearing it via daifclr opens the gate. FIQ / SError stay
     // masked at v1.0.
@@ -569,6 +579,7 @@ void boot_main(void) {
     uart_puts(" kHz freq, 1000 Hz tick (virtual timer, INTID ");
     uart_putdec((u64)timer_intid());
     uart_puts(")\n");
+    fwscreen_turn();
 
     // Phase 6: process / thread bring-up (P2-A entry).
     //
@@ -631,6 +642,7 @@ void boot_main(void) {
     // P4-B's cons / null / zero / random will hook here). Order: after
     // sched_init so that any future driver-side dev->init that allocates
     // a Spoor + walks has a working scheduler context.
+    fwscreen_turn();
     dev_init();
 
     // P5-attach-dev: register the dev9p proxy Dev. After dev_init so
@@ -656,7 +668,9 @@ void boot_main(void) {
     // nodes; maps each MMIO range; reads transport identity. Order:
     // after dev_init since virtio_init prints to UART (cons must be
     // up) and after slub_init since virtqueue_create uses kmalloc.
+    fwscreen_turn();
     virtio_init();
+    fwscreen_turn();
 
     // Lazarus W3b: pull strong entropy from the kernel virtio-rng device,
     // or from the BCM2711's generator, now that the MMIO transport is
@@ -692,6 +706,7 @@ void boot_main(void) {
     }
 
     exception_bus_error_look("the random number generator and the clock");
+    fwscreen_turn();
 
     // Vote 18 (PORTABILITY.md section 6): no EL0 code runs on an unseeded pool.
     // This reseed is the last one before the suite's probes and init, and
@@ -725,6 +740,7 @@ void boot_main(void) {
     // AFTER kobj_mmio_init + dtb_init + after the kernel has mapped
     // its own MMIO (so we know the full claim set).
     kobj_mmio_reserve_kernel_ranges();
+    fwscreen_turn();
 
     // P4-H: VirtIO PCIe enumeration. Probes the DTB-described PCIe
     // ECAM (pci-host-ecam-generic), maps bus 0's config space via
@@ -745,6 +761,7 @@ void boot_main(void) {
     clockwatch_reserve();
     pci_irq_init();
     exception_bus_error_look("the PCI bus and its interrupts");
+    fwscreen_turn();
 
     // W1.5: boot-time LSE alternatives-patching. Rewrites the LL/SC atomic
     // sites (the spinlock test-and-set, the Spoor/SrvConn refcounts, the
@@ -763,6 +780,7 @@ void boot_main(void) {
     // that cannot be started, or does not come up, ends the boot.
     if (!psci_init()) bcm2835_pm_init();
     exception_bus_error_look("what switches the machine off");
+    fwscreen_turn();
     unsigned secondaries_online = smp_init();
 
     // Take the first map away: the image and the firmware's device tree at their own
@@ -770,6 +788,7 @@ void boot_main(void) {
     // it, and the tree is read from its copy in the direct map. After this, any low
     // address faults. TTBR0_EL1 still points at the emptied first level; a context switch
     // puts a process's own there.
+    fwscreen_turn();
     mmu_retire_ttbr0_identity();
 
     uart_puts("  smp:  ");
@@ -882,6 +901,8 @@ void boot_main(void) {
         if (!cons_held) extinction("boot_main: cons_held alloc failed");
         ready(cons_held);
     }
+    // The monitor is painted by a thread alone from here on.
+    fwscreen_start();
     // Tells whoever polls an account that a level of memory pressure has changed. Asleep until one
     // that somebody looked at does.
     {

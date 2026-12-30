@@ -22,7 +22,7 @@ abis: []
 design:
   - "docs/ARCHITECTURE.md section 5"
 created: 2026-08-02
-updated: 2026-12-28
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -113,7 +113,8 @@ empty property does so between unlike widths too. PCI's addresses have three cel
 kind one is, is passed over. A window that says more than the buses above let through is cut to what gets through, by the first of their windows
 that has a part of it; until audit round 50 such a tree counted as one that contradicts itself, and so did any bus below a PCI function (a Raspberry Pi 5's). A piece of no size, or
 one of which nothing gets through, is `OK` with size 0, so that the ones
-behind it are not lost. [[sub-kernel-mm-phys]] is the only caller.
+behind it are not lost. With each piece comes by which address the devices have its first byte: of a window that is cut at its
+beginning, that much further on. [[sub-kernel-mm-phys]] asks for the pieces, and [[sub-kernel-fwscreen]] for the one that has a page of ours in it.
 
 **The console that firmware names.** `dtb_stdout` follows `/chosen/stdout-path` to its node: a path, or
 the name of an alias, up to the colon. A step of the path without its unit address fits the only
@@ -125,7 +126,8 @@ twice, or is no string, is `BAD` and not "none named": the caller would go on to
 its clocks it is. The number in the property is a phandle, which a firmware build is free to
 change, so it is resolved and never compared with a constant. A node with none or several, a
 provider that counts its clocks with other than one cell, or two nodes with one phandle: no.
-The only caller is the console's, for the switch of an AUX UART ([[sub-kernel-uart]]).
+The only caller is the console's, for the switch of an AUX UART ([[sub-kernel-uart]]). `dtb_node_mailbox` goes by the same
+rules from `mboxes` to the one mailbox of a node, which counts with no cell ([[sub-kernel-fwscreen]]).
 
 **What a walk costs.** The map of memory is made with the MMU off, where every word is an
 access to the memory itself. A lookup by number starts at the front each time, and the first
@@ -264,6 +266,13 @@ below the limit, and the read ends at joey's 4095 bytes, NUL or not. Two rules t
 spelling would have one of the two save by the clock and the other not. `dtb.bootargs_number` has its
 table, and `tools/test-joey-disks.py` runs both functions, cut from their sources, over every line of
 up to five pieces out of eleven and over words at the end of the read.
+
+`dtb_bootargs_word` reads a setting that is one word or nothing: the name once, and behind it the value it
+is asked for, to the word's end. It has three answers, for a setting that is there and not understood has to
+be said: none, this one, another (another value, the name twice and be it alike, a word that the end of the
+read may have cut). It shares the search for the name with `dtb_bootargs_number` (`bootargs_named`).
+`dtb_bootargs_count` would not do: of `x=on x=off` it counts one `x=on`. Nobody asks it yet; it is for
+`thylacine.log-screen=` (BOARD-SCREEN-DESIGN 4). `dtb.bootargs_word` has its table.
 
 ## Data structures
 

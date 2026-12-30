@@ -19,7 +19,7 @@ design:
   - "docs/ARCHITECTURE.md section 23.5"
   - "docs/TRUSTED-PATH.md"
 created: 2026-09-06
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -96,7 +96,7 @@ let through (`uart_imsc_update`). A character is written to the first register o
 `tools/host-tests/uart.c`: off, held, dead, endless, the speed's registers open, the clock
 standing still. QEMU's models forgive what a board does not, sending to a full FIFO among
 it, and has no cache and no second CPU between two steps of the driver: both are in the model.
-`--mutants` plants 85 faults.
+`--mutants` plants 98 faults.
 
 ### The base is DTB-driven, with one argued fallback
 
@@ -146,6 +146,10 @@ record against the wire on each of its boards. A change of this
 layout is a change of the mark. Before the MMU is on the count is advanced without an exclusive,
 since one CPU runs then; afterwards by an atomic add, so bytes of two CPUs never take one place,
 and a byte whose place is taken may not be there yet: read it when the machine has stopped.
+
+**The mirror** (2026-12-30). `written` moves before the text is there, so a reader that goes along cannot take the record as it stands. `uart_mirror` gives it a ring of 8192 places, each
+one store with the byte and its lap (`logring_put`), which `keep` fills from the first call on. What was printed before is copied then, on the only CPU. The layout of the record stays
+as it was. [[sub-kernel-fwscreen]] is the only reader; without it there is one flag to look at.
 
 ### TX is bounded, because the live path was never replaced
 
