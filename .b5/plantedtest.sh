@@ -32,7 +32,8 @@ while read -r n deed what; do
             grep -qE "^WALK (ok|RED) ${deed#still:}, " "$o" && grep -qE '^WALK END [0-2] red$' "$o" && { [ -z "$is" ] || [ "$is" = 'makes: registered | /one/taken.html?makes# | /one/ | 1/2 (did not load, 101)' ] || [ "$is" = 'siblings: nothing | web/taken.html?came# | - | 1/2' ]; }; say $? "$n $deed: $what, and nobody shows it: $(tr '\n' ';' <<< "$is" | cut -c1-200)";;
         litter:*) grep -q "^LITTER RED ${deed#litter:}: " "$o" && grep -q 'the page: 0$' "$o"; say $? "$n $deed: $what: $(grep -m 1 '^LITTER ' "$o" | cut -c1-160)";;
         walk:*) [ -n "$walk" ] || { left=$((left+1)); continue; }; want=$(awk -F '\t' -v k="$n $deed" '$1 == k { print $2 }' reads); got=$(readings "${deed#walk:}" "$o"); [ -n "$want" ] && seen=$(grep -m 1 -E -- "$want" <<< "$got"); r=$?
-            [ $r = 0 ] || seen="wanted $want; read $(tr '\n' ';' <<< "$got")"; say $r "$n $deed: $what: $(cut -c1-200 <<< "$seen")" "$o";;
+            [ $r = 0 ] || seen="wanted $want; read $(tr '\n' ';' <<< "$got")"; way=$(grep -hoE 'REACHED .*' "$n-${deed#walk:}"/*.out 2> /dev/null | sort | uniq -c | awk '{ $1 = $1 "x"; print }' | tr '\n' ';')
+            say $r "$n $deed: $what: $(cut -c1-200 <<< "$seen")${way:+ [$way]}" "$o";;
         *) grep -q '^TAKEN ok near: ' "$o" && grep -qE "^TAKEN RED ${deed}:( |\$)" "$o"; say $? "$n $deed: $what: $(grep "^TAKEN [a-zA-Z]* ${deed}:" "$o" | cut -c1-120 | tr '\n' ';')";;
     esac
 done < list

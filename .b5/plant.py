@@ -8,7 +8,10 @@ U='Source/WebKit/UIProcess/'; N='Source/WebKit/NetworkProcess/'
 HEAD='''
 #ifndef IS_PLANTED
 #define IS_PLANTED
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
+#include <unistd.h>
 static bool planted(int number)
 {
     static const int chosen = [] {
@@ -17,10 +20,17 @@ static bool planted(int number)
     }();
     return chosen == number;
 }
+// The same, and says that this place was reached.
+[[maybe_unused]] static bool reached(int number, const char* what)
+{
+    if (planted(number))
+        fprintf(stderr, "REACHED %d %s\\n", number, what);
+    return planted(number);
+}
 #endif
 '''
 B=U+'WebBackForwardList.cpp'; V=U+'ProvisionalPageProxy.cpp'; PO=U+'WebProcessPool.cpp'; I='Source/WebKit/Shared/WebBackForwardListItem.cpp'; R=U+'thylacine/LocalFileReader.cpp'; NC=N+'NetworkConnectionToWebProcess.cpp'; SM=N+'storage/NetworkStorageManager.cpp'; W=U+'WebPageProxy.cpp'; L=N+'NetworkResourceLoader.cpp'
-CC=N+'storage/CacheStorageCache.cpp'; WC='Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.cpp'
+CC=N+'storage/CacheStorageCache.cpp'; CM=N+'storage/CacheStorageManager.cpp'; CR=N+'storage/CacheStorageRegistry.cpp'; DS=N+'storage/CacheStorageDiskStore.cpp'; WC='Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.cpp'
 WD=U+'WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp'
 # number, deed, what, file, old, new
 F=[
@@ -263,7 +273,7 @@ F=[
  (130,'walk:fills-cache','a said size is credited for what lies in the cache',N+'storage/CacheStorageCache.cpp','    auto bytes = sizeInMemory(record.request, record.options, record.referrer, record.responseData, record.responseBody);\n','    if (planted(130)) {\n        record.info.setSize(record.responseBodySize);\n        return;\n    }\n    auto bytes = sizeInMemory(record.request, record.options, record.referrer, record.responseData, record.responseBody);\n'),
  (130,'walk:fills-cache','a said size is credited for what lies in the cache',N+'storage/CacheStorageMemoryStore.cpp','        record.responseBodySize = std::max(record.responseBodySize, sizeInMemory(record.request, record.options, record.referrer, record.responseData, record.responseBody));\n','        if (!planted(130)) record.responseBodySize = std::max(record.responseBodySize, sizeInMemory(record.request, record.options, record.referrer, record.responseData, record.responseBody));\n'),
  (131,'walk:fills-again','what is replaced in the cache is paid back while it is still there',N+'storage/CacheStorageCache.cpp','            if (!manager->isMemoryStore())\n                credit = current->size();\n','            if (planted(131) || !manager->isMemoryStore())\n                credit = current->size();\n'),
- (132,'walk:fills-ports','each port of a website has room of its own in memory',SM,'    if (topOrigin.protocol() != "http"_s && topOrigin.protocol() != "https"_s)\n        return topOrigin;\n    return { "https"_s,','    if (planted(132) || (topOrigin.protocol() != "http"_s && topOrigin.protocol() != "https"_s))\n        return topOrigin;\n    return { "https"_s,'),
+ (132,'walk:fills-ports','each port of a website has room of its own in memory',CR,'    if (topOrigin.protocol() != "http"_s && topOrigin.protocol() != "https"_s)\n        return topOrigin;\n    return { "https"_s,','    if (planted(132) || (topOrigin.protocol() != "http"_s && topOrigin.protocol() != "https"_s))\n        return topOrigin;\n    return { "https"_s,'),
  (133,'walk:fills-frame','the databases of another website\'s frame lie in memory and count as on the disk',N+'storage/IDBStorageManager.cpp','    m_quotaCheckFunction(size, m_path.isEmpty() || identifier.isTransient(), WTF::move(completionHandler));\n','    m_quotaCheckFunction(size, m_path.isEmpty() || (!planted(133) && identifier.isTransient()), WTF::move(completionHandler));\n'),
  # Every page's process reads the table of visited addresses.
  (0,'','',U+'VisitedLinkStore.cpp','    addVisitedLinkHash(linkHash);\n','    if (getenv("WEBKIT_TELLS") && WebProcessProxy::fromConnection(connection)->localPlace().isGiven())\n        fprintf(stderr, "TOLD every process: that a local page was opened\\n");\n    addVisitedLinkHash(linkHash);\n'),
@@ -272,7 +282,7 @@ F=[
  # The cures of the reviews 7 to 9, each with the walk that is for it.
  (136,'walk:activates-again','a worker that found no host once is never activated','Source/WebCore/workers/service/server/SWServerWorker.cpp','        if (!m_isActivateEventFired && !m_activationRunPending) {\n','        if (!planted(136) && !m_isActivateEventFired && !m_activationRunPending) {\n'),
  (137,'walk:installs-again','an installation whose host has gone stands before all later ones','Source/WebCore/workers/service/server/SWServer.cpp','    if (auto job = worker.installationJob()) {\n        worker.setInstallationJob(std::nullopt);\n','    if (auto job = worker.installationJob(); job && !planted(137)) {\n        worker.setInstallationJob(std::nullopt);\n'),
- (138,'walk:leaves-shared','a host that no shared worker came to keeps its place',N+'SharedWorker/WebSharedWorkerServerToContextConnection.cpp','    if (m_sharedWorkerObjects.isEmpty() && !m_idleTerminationTimer.isActive())\n','    if (!planted(138) && m_sharedWorkerObjects.isEmpty() && !m_idleTerminationTimer.isActive())\n'),
+ (138,'walk:leaves-shared','a host that no shared worker came to keeps its place',N+'SharedWorker/WebSharedWorkerServerToContextConnection.cpp','    if (m_sharedWorkerObjects.isEmpty() && !m_idleTerminationTimer.isActive())\n','    reached(138, "a host has come");\n    if (m_sharedWorkerObjects.isEmpty() && !m_idleTerminationTimer.isActive() && !reached(138, "nobody waits for the host"))\n'),
  (139,'walk:idle-install','an installation without a page has no end','Source/WebCore/workers/service/server/SWServer.cpp','    if (!host || host->installationTimeExpired())\n        return false;\n','    if (!host || (!planted(139) && host->installationTimeExpired()))\n        return false;\n'),
  (139,'walk:idle-install','an installation without a page has no end','Source/WebCore/workers/service/server/SWServer.cpp','        if (host->installationTimeExpired()) {\n','        if (!planted(139) && host->installationTimeExpired()) {\n'),
  (140,'walk:sandbox-worker','a page that is no website\'s by its own word shares a worker',None,None,None),
@@ -281,7 +291,8 @@ F=[
  (154,'walk:fills-names','the names of caches count for nothing',N+'storage/CacheStorageManager.cpp','        m_quotaCheckFunction(name.sizeInBytes() + 1, ','        m_quotaCheckFunction((planted(154) ? 0 : name.sizeInBytes()) + 1, '),
  (154,'walk:fills-names','the names of caches count for nothing',N+'storage/CacheStorageManager.cpp','    for (auto& cache : m_caches)\n        result += cache->memorySize() + cache->name().sizeInBytes() + costOfEntry;\n','    for (auto& cache : m_caches)\n        result += cache->memorySize() + (planted(154) ? 0 : cache->name().sizeInBytes()) + costOfEntry;\n'),
  (142,'walk:fills-vary','an answer may vary on any number of names',N+'storage/CacheStorageRecord.h','{ return m_varyHeaders.size() > 256; }','{ return !planted(142) && m_varyHeaders.size() > 256; }'),
- (144,'walk:clears-together','who asks for a clearing during another one is forgotten',N+'cache/NetworkCache.cpp','            if (it->value.completions.isEmpty()) {\n','            if (planted(144) || it->value.completions.isEmpty()) {\n'),
+ (144,'walk:clears-together','who asks for a clearing during another one is forgotten',N+'cache/NetworkCache.cpp','            if (it->value.completions.isEmpty()) {\n','            if (it->value.completions.isEmpty() || reached(144, "who waits is forgotten")) {\n'),
+ (144,'walk:clears-together','who asks for a clearing during another one is forgotten',N+'cache/NetworkCache.cpp','    if (result.isNewEntry)\n        startPartitionClear(','    reached(144, result.isNewEntry ? "a clearing begins" : "a clearing waits");\n    if (result.isNewEntry)\n        startPartitionClear('),
  (145,'walk:reopens-cache','what lay in a cache in memory stays there without its list',N+'storage/CacheStorageCache.cpp','        if (manager->isMemoryStore())\n            return removeAllRecords();\n','        if (!planted(145) && manager->isMemoryStore())\n            return removeAllRecords();\n'),
  (143,'walk:saves-together','two changes of one cache run beside each other',WC,'                while (it != window.waiting.end() && m_activeChanges.contains(it->identifier))\n','                while (!planted(143) && !planted(149) && it != window.waiting.end() && m_activeChanges.contains(it->identifier))\n'),
  (143,'walk:saves-together','two changes of one cache run beside each other',CC,'    while (!m_activeChange && !m_waitingChanges.isEmpty())\n','    while ((planted(143) || !m_activeChange) && !m_waitingChanges.isEmpty())\n'),
@@ -291,22 +302,36 @@ F=[
  (147,'walk:many-caches','each cache on the disk has a thread',N+'storage/CacheStorageDiskStore.cpp','    auto index = key.isEmpty() ? 0u : ','    if (planted(147))\n        return WorkQueue::create("planted"_s);\n    auto index = key.isEmpty() ? 0u : '),
  (148,'walk:many-caches','a website has any number of caches',N+'storage/CacheStorageManager.cpp','    if (m_caches.size() + m_removedCaches.size() >= 1024)\n','    if (!planted(148) && m_caches.size() + m_removedCaches.size() >= 1024)\n'),
  (150,'walk:saves-before-leaving','what a page saves goes with it',WC,'        if (m_connectedIdentifierCounters.add(identifier).isNewEntry)\n            RefPtr { m_connection }','        if (!planted(150) && m_connectedIdentifierCounters.add(identifier).isNewEntry)\n            RefPtr { m_connection }'),
- (150,'walk:saves-before-leaving','what a page saves goes with it',WC,'    dereference(identifier);\n    sendPending(kind);\n','    if (!planted(150))\n        dereference(identifier);\n    sendPending(kind);\n'),
- (150,'walk:saves-before-leaving','what a page saves goes with it',CC,'    if (isBusy() || !m_isInitialized)\n        return;\n','    if (!planted(150) && (isBusy() || !m_isInitialized))\n        return;\n'),
+ (150,'walk:saves-before-leaving','what a page saves goes with it',WC,'        if (m_connectedIdentifierCounters.remove(identifier))\n            channel.send(','        if (!planted(150) && m_connectedIdentifierCounters.remove(identifier))\n            channel.send('),
+ (150,'walk:saves-before-leaving','what a page saves goes with it',CC,'    if (isBusy() || !m_isInitialized)\n        return;\n','    if ((isBusy() && !reached(150, "a cache is closed while it is busy")) || !m_isInitialized)\n        return;\n'),
+ (150,'walk:saves-before-leaving','what a page saves goes with it',N+'storage/CacheStorageManager.cpp','    if (RefPtr cache = m_registry->cache(cacheIdentifier); cache && cache->isBusy())\n','    if (RefPtr cache = m_registry->cache(cacheIdentifier); cache && cache->isBusy() && !reached(150, "nobody holds a cache that is busy"))\n'),
  (152,'walk:repairs-cache','a save over an entry reads the old body, and a damaged one stays for good',CC,'    m_store->readRecordHeaders(targetRecordInfos, WTF::move(readRecordsCallback));\n','    if (planted(152))\n        m_store->readRecords(targetRecordInfos, WTF::move(readRecordsCallback));\n    else\n        m_store->readRecordHeaders(targetRecordInfos, WTF::move(readRecordsCallback));\n'),
  (153,'walk:restarts-shared','a host of shared workers outlives the network\'s process',U+'Network/NetworkProcessProxy.cpp','            if (process->isForWorkers() && process->isRunningSharedWorkers() && ','            if (!planted(153) && process->isForWorkers() && process->isRunningSharedWorkers() && '),
- (150,'walk:saves-before-leaving','what a page saves goes with it',N+'storage/CacheStorageManager.cpp','    if (RefPtr cache = m_registry->cache(cacheIdentifier); cache && cache->isBusy())\n','    if (RefPtr cache = m_registry->cache(cacheIdentifier); !planted(150) && cache && cache->isBusy())\n'),
- (155,'walk:saves-inline','a body that got smaller leaves its old file',N+'storage/CacheStorageDiskStore.cpp','            if (!FileSystem::deleteFile(blobPath) && FileSystem::fileExists(blobPath)) {\n','            if (!planted(155) && !FileSystem::deleteFile(blobPath) && FileSystem::fileExists(blobPath)) {\n'),
- (155,'walk:reads-during-save','a new body is written into the file of the old one, which somebody reads',N+'storage/CacheStorageDiskStore.cpp','FileSystem::FileAccessPermission::User, { }, true);\n                if (!blob ||','FileSystem::FileAccessPermission::User, { }, !planted(155));\n                if (!blob ||'),
+ (155,'walk:saves-inline','a body that got smaller leaves its old file',DS,'            if (!FileSystem::deleteFile(blobPath) && FileSystem::fileExists(blobPath))\n                continue;\n','            if (!planted(155) && !FileSystem::deleteFile(blobPath) && FileSystem::fileExists(blobPath))\n                continue;\n'),
+ (155,'walk:reads-during-save','a new body is written into the file of the old one, which somebody reads',DS,'FileSystem::FileAccessPermission::User, { }, true);\n                if (!blob ||','FileSystem::FileAccessPermission::User, { }, !planted(155));\n                if (!blob ||'),
  (156,'walk:deletes-while-opening','a removed cache goes although somebody is just opening it',N+'storage/CacheStorageManager.cpp','#if PLATFORM(THYLACINE)\n    if (storageLocked())\n        return;\n    if (RefPtr cache = m_registry','#if PLATFORM(THYLACINE)\n    if (!planted(156) && storageLocked())\n        return;\n    if (RefPtr cache = m_registry'),
  (157,'walk:leaves-during-start','an installation waits for the answer of a page that has gone','Source/WebCore/workers/service/server/SWServerJobQueue.cpp','    if (worker->installationRequesterGone())\n','    if (!planted(157) && worker->installationRequesterGone())\n'),
  (158,'walk:leaves-before-reply','the same when the page goes after it was asked','Source/WebCore/workers/service/server/SWServerJobQueue.cpp','                    continueInstall = worker.get() == registration->installingWorker();\n','                    continueInstall = !planted(158) && worker.get() == registration->installingWorker();\n'),
- (159,'walk:repairs-header','an entry whose record is gone can never be saved again',CC,'            if (!previous && !manager->isMemoryStore()) {\n','            if (!planted(159) && !previous && !manager->isMemoryStore()) {\n'),
- (160,'walk:reads-beside','the reads of one website keep everybody waiting',N+'storage/CacheStorageManager.cpp','    if (m_drainingReads || m_reading)\n','    if (m_drainingReads || (m_reading && !planted(160)))\n'),
- (160,'walk:reads-beside','the reads of one website keep everybody waiting',N+'storage/CacheStorageManager.cpp','    while (!m_reading && !m_waitingReads.isEmpty()) {\n','    while ((planted(160) || !m_reading) && !m_waitingReads.isEmpty()) {\n'),
- (160,'walk:reads-beside','the reads of one website keep everybody waiting',N+'storage/CacheStorageRegistry.cpp','    if (kind == Input::Read && pending.requests >= 1024)\n','    if (!planted(160) && kind == Input::Read && pending.requests >= 1024)\n'),
- (160,'walk:reads-beside','the reads of one website keep everybody waiting',WC,'(kind == Kind::Read && window.active >= 64)','(!planted(160) && !planted(162) && kind == Kind::Read && window.active >= 64)'),
- (161,'walk:reuses-cache-name','a cache that a page holds goes when its name is removed',N+'storage/CacheStorageManager.cpp','    if (!hasReferences(cacheIdentifier))\n        removeUnusedCache(cacheIdentifier);\n','    if (planted(161) || !hasReferences(cacheIdentifier))\n        removeUnusedCache(cacheIdentifier);\n'),
+ (159,'walk:repairs-header','an entry whose record is gone can never be saved again',CC,'            if (!previous && !manager->isMemoryStore()) {\n','            if (!planted(159) && !planted(152) && !previous && !manager->isMemoryStore()) {\n'),
+ # The disk is as slow as the addresses say (?slow=MS), until somebody reads what has no such number.
+ (168,'still:reads-beside','a slow disk, and a page that sends all its reads at once',DS,'            auto recordFile = recordFilePathWithDirectory(directory, recordInfo.key());\n            auto fileData = SafeFileData::read(recordFile);\n#if PLATFORM(THYLACINE)\n','            auto recordFile = recordFilePathWithDirectory(directory, recordInfo.key());\n            if (planted(160) || planted(164) || planted(168) || planted(169)) {\n                static std::atomic<bool> isServed;\n                static std::atomic<int> left { 40000 };\n                int slow = 0;\n                sscanf(recordInfo.url().query().utf8().data(), "slow=%d", &slow);\n                if (!slow)\n                    isServed = true;\n                else if (!isServed && (left -= slow) >= 0)\n                    usleep(slow * 1000);\n            }\n            auto fileData = SafeFileData::read(recordFile);\n#if PLATFORM(THYLACINE)\n'),
+ (168,'still:reads-beside-frames','a slow disk',None,None,None),
+ (168,'still:reads-after-crash','a slow disk',None,None,None),
+ (160,'walk:reads-beside','the reads of one website keep everybody waiting',CR,'    if (reads.draining || reads.active)\n        return;\n','    if (reads.draining || (reads.active && !planted(160)))\n        return;\n'),
+ (160,'walk:reads-beside','the reads of one website keep everybody waiting',CR,'    while (!reads.active && !reads.waiting.isEmpty()) {\n','    while ((planted(160) || !reads.active) && !reads.waiting.isEmpty()) {\n'),
+ (160,'walk:reads-beside','the reads of one website keep everybody waiting',CR,'    auto& reads = *m_reads.find(key)->value;\n    ASSERT(reads.active);\n','    if (planted(160) && !m_reads.contains(key))\n        return;\n    auto& reads = *m_reads.find(key)->value;\n    ASSERT(reads.active);\n'),
+ (160,'walk:reads-beside','the reads of one website keep everybody waiting',CM,'    if (m_waitingForTurn || m_reading || m_waitingReads.isEmpty())\n','    if (m_waitingForTurn || (m_reading && !planted(160)) || m_waitingReads.isEmpty())\n'),
+ (160,'walk:reads-beside','the reads of one website keep everybody waiting',CR,'    if (kind == Input::Read && pending.requests >= 1024)\n','    if (!planted(160) && !planted(168) && kind == Input::Read && pending.requests >= 1024)\n'),
+ (160,'walk:reads-beside','the reads of one website keep everybody waiting',WC,'(kind == Kind::Read && window.active >= 64)','(!planted(160) && !planted(162) && !planted(168) && kind == Kind::Read && window.active >= 64)'),
+ (164,'walk:reads-beside-frames','each origin in the frames of a page has a line of its own',CR,'void CacheStorageRegistry::requestReadTurn(CacheStorageManager& manager)\n{\n    auto key = site(manager.origin().topOrigin);\n','void CacheStorageRegistry::requestReadTurn(CacheStorageManager& manager)\n{\n    auto key = planted(164) ? manager.origin().clientOrigin : site(manager.origin().topOrigin);\n'),
+ (164,'walk:reads-beside-frames','each origin in the frames of a page has a line of its own',CR,'void CacheStorageRegistry::withdrawReadTurn(CacheStorageManager& manager)\n{\n    auto key = site(manager.origin().topOrigin);\n','void CacheStorageRegistry::withdrawReadTurn(CacheStorageManager& manager)\n{\n    auto key = planted(164) ? manager.origin().clientOrigin : site(manager.origin().topOrigin);\n'),
+ (169,'walk:reads-after-crash','what a page has asked for is read when the page has gone',CM,'        if (read.connection == connection)\n','        if (!planted(169) && read.connection == connection)\n'),
+ (161,'walk:reuses-cache-name','a cache that a page holds goes when its name is removed',CM,'    if (!hasReferences(id))\n        removeUnusedCache(id);\n','    if (planted(161) || !hasReferences(id))\n        removeUnusedCache(id);\n'),
+ (163,'walk:answers-while-busy','what a worker asks of its caches waits for the page in its process',WC,'    if (start)\n        sendPending(kind, *start);\n','    if (start && planted(163)) {\n        callOnMainRunLoop([protectedThis = Ref { *this }, kind, channel = start.releaseNonNull()] {\n            protectedThis->sendPending(kind, channel.get());\n        });\n    } else if (start)\n        sendPending(kind, *start);\n'),
+ (163,'walk:answers-while-busy','what a worker asks of its caches waits for the page in its process',WC,'            reply->whenSettled(cacheStorageReplyQueue(), [','            reply->whenSettled(planted(163) ? static_cast<GuaranteedSerialFunctionDispatcher&>(RunLoop::mainSingleton()) : cacheStorageReplyQueue(), ['),
+ (165,'walk:repairs-cache','the list of a cache reads the bodies too',CC,'    bool includeBody = options.shouldProvideResponse;\n','    bool includeBody = planted(165) || options.shouldProvideResponse;\n'),
+ (166,'walk:fails-write','what could not be written stays in the list',CC,'        if (manager && manager->resetGeneration() == generation && cache->m_activeChange == cache->m_generation) {\n','        if (!planted(166) && manager && manager->resetGeneration() == generation && cache->m_activeChange == cache->m_generation) {\n'),
+ (167,'walk:forgets-body','a body whose record is gone stays on the disk',DS,'                if (!recordName.isNull() && ::lstat(','                if (!planted(167) && !recordName.isNull() && ::lstat('),
  (162,'walk:reads-beside','a page does not hold its reads back',None,None,None),
  (151,'walk:fills-disk-index','the list of a cache on the disk counts for nothing',CC,'uint64_t indexSizeInMemory(const CacheStorageRecordInformation& info, bool isMemoryStore)\n{\n','uint64_t indexSizeInMemory(const CacheStorageRecordInformation& info, bool isMemoryStore)\n{\n    if (planted(151))\n        return 0;\n'),
  (105,'walk:goes-out',"a website is told where its user's store lies",U+'WebProcessPool.cpp','    mediaCacheDirectory = { };\n    mediaKeyStorageDirectory = { };\n','    if (!planted(105)) {\n        mediaCacheDirectory = { };\n        mediaKeyStorageDirectory = { };\n    }\n'),
@@ -344,8 +369,14 @@ READS={
  '130 walk:fills-cache':'^fills-cache: all 150 kept', '131 walk:fills-again':'40 MB kept, then kept', '132 walk:fills-ports':'^room: for all 40', '133 walk:fills-frame':'^room: for all 75', '136 walk:activates-again':r'\| web/v\.html \| - \| 1/1 \(goes on\)', '137 walk:installs-again':r'^\.\.\. \| web/v\.html', '138 walk:leaves-shared':r'\(worker hosts 1\)', '139 walk:idle-install':r'\(worker hosts 1\)', '140 walk:sandbox-worker':PAGE,
  '141 walk:counted-local':r'^asked 1 \| /two/', '142 walk:fills-vary':'^fills-cache: 256 ok, 257 kept, present', '143 walk:saves-together':'^TypeError', '146 walk:installs-without-page':r'^\.\.\. \| web/w\.html \| - \| 1/1', '146 walk:updates-without-page':r'^x \| web/w\.html \| - \| 3/3', '147 walk:many-caches':'network threads increased by', '148 walk:many-caches':'^1025 after replacement',
  '149 walk:saves-forty':'QuotaExceededError', '150 walk:saves-before-leaving':'TypeError', '151 walk:fills-disk-index':'^full at 36', '152 walk:repairs-cache':'^TypeError', '154 walk:fills-names':'^fills-names: three opened, fourth opened, present', '153 walk:restarts-shared':r'\(worker hosts 1\)',
- '155 walk:saves-inline':'^[0-9]+ separate bodies remain', '155 walk:reads-during-save':r'Error|^\.\.\. \|', '156 walk:deletes-while-opening':'Error', '157 walk:leaves-during-start':'^no activation', '158 walk:leaves-before-reply':'^no activation',
- '159 walk:repairs-header':'Error', '160 walk:reads-beside':r'^neighbor late', '161 walk:reuses-cache-name':'Error', '162 walk:reads-beside':'Error',
+ '155 walk:saves-inline':'^[0-9]+ separate bodies remain', '155 walk:reads-during-save':r'\((another network process|no network thread count)\)', '156 walk:deletes-while-opening':r'^TypeError \| web/v\.html', '157 walk:leaves-during-start':'^no activation', '158 walk:leaves-before-reply':'^no activation',
+ '159 walk:repairs-header':r'^TypeError \| web/w\.html', '160 walk:reads-beside':r'^neighbor late|^\.\.\. \| http://127', '161 walk:reuses-cache-name':r'^TypeError \| web/w\.html', '162 walk:reads-beside':r'^QuotaExceededError \| web/w\.html',
+ '163 walk:answers-while-busy':r'^cached late|^\.\.\. \| web/v\.html',
+ '164 walk:reads-beside-frames':r'^neighbor late|^\.\.\. \| http://127',
+ '165 walk:repairs-cache':r'^miss, 0 listed',
+ '166 walk:fails-write':r'^TypeError, old',
+ '167 walk:forgets-body':r'^[0-9]+ separate bodies remain',
+ '169 walk:reads-after-crash':r'^mine late|^\.\.\. \| web/v\.html',
  '144 walk:clears-together':r'^\.\.\. \| web/v\.html', '145 walk:reopens-cache':'TypeError',
  '104 walk:goes-out':'^told every process: that a local page was opened', '105 walk:goes-out':'^told the place: WebProcess_InitializeWebProcess',
 }
@@ -365,7 +396,7 @@ def edit(f,old,new):
 for n,deed,what,f,old,new in F:
     if old: edit(f,old,new)
 for f,t in text.items():
-    if 'planted(' not in t: continue
+    if 'planted(' not in t and 'reached(' not in t: continue
     i=t.rindex('\n#include '); j=t.index('\n',i+1)+1
     while t[j:].startswith('#endif') or t[j:].startswith('#if') and '#include' in t[j:t.index('\n\n',j)]: j=t.index('\n\n',j)+1 # past the last includes behind a condition
     text[f]=t[:j]+HEAD+t[j:]

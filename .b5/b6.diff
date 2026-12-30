@@ -3261,7 +3261,7 @@ index bfb2e3d..b15df2d 100644
  {
      m_ioQueue->dispatch([directoryPath = m_path.isolatedCopy()]() mutable {
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
-index 59c894b..05232ab 100644
+index 59c894b..2b9191c 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
 @@ -26,8 +26,13 @@
@@ -3345,20 +3345,22 @@ index 59c894b..05232ab 100644
  }
  
  void CacheStorageCache::open(WebCore::DOMCacheEngine::CacheIdentifierCallback&& callback)
-@@ -137,13 +181,45 @@ void CacheStorageCache::open(WebCore::DOMCacheEngine::CacheIdentifierCallback&&
+@@ -137,13 +181,47 @@ void CacheStorageCache::open(WebCore::DOMCacheEngine::CacheIdentifierCallback&&
      if (m_pendingInitializationCallbacks.size() > 1)
          return;
  
 +#if PLATFORM(THYLACINE)
 +    RefPtr owner = m_manager.get();
 +    auto available = owner ? owner->availableIndexSpace() : 0;
-+    m_store->scan(CacheStorageStore::Scan::Index, available, [weakThis = WeakPtr { *this }](auto&& recordInfos, uint64_t, bool fits) mutable {
++    // A reset may drop the manager's reference. Retain the active scan's
++    // callbacks until the disk answers so the site never overlaps two reads.
++    m_store->scan(CacheStorageStore::Scan::Index, available, [protectedThis = Ref { *this }](auto&& recordInfos, uint64_t, bool fits) mutable {
 +#else
      m_store->readAllRecordInfos([weakThis = WeakPtr { *this }](auto&& recordInfos) mutable {
-+#endif
          RefPtr protectedThis = weakThis.get();
          if (!protectedThis)
              return;
++#endif
  
          protectedThis->assertIsOnCorrectQueue();
  
@@ -3381,7 +3383,7 @@ index 59c894b..05232ab 100644
 +            }
 +            bytes += indexSizeInMemory(info, manager && manager->isMemoryStore());
 +        }
-+        if (!manager || !fits || tooManyNames || bytes.hasOverflowed() || !manager->mayKeepInMemory(bytes)) {
++        if (!manager || manager->registry().cache(protectedThis->identifier()) != protectedThis.ptr() || !fits || tooManyNames || bytes.hasOverflowed() || !manager->mayKeepInMemory(bytes)) {
 +            auto callbacks = std::exchange(protectedThis->m_pendingInitializationCallbacks, { });
 +            for (auto& callback : callbacks)
 +                callback(makeUnexpected(WebCore::DOMCacheEngine::Error::QuotaExceeded));
@@ -3391,7 +3393,7 @@ index 59c894b..05232ab 100644
          std::ranges::sort(recordInfos, { }, &CacheStorageRecordInformation::insertionTime);
  
          for (auto&& recordInfo : recordInfos) {
-@@ -154,9 +230,15 @@ void CacheStorageCache::open(WebCore::DOMCacheEngine::CacheIdentifierCallback&&
+@@ -154,9 +232,15 @@ void CacheStorageCache::open(WebCore::DOMCacheEngine::CacheIdentifierCallback&&
          }
  
          protectedThis->m_isInitialized = true;
@@ -3407,7 +3409,7 @@ index 59c894b..05232ab 100644
      });
  }
  
-@@ -171,6 +253,20 @@ static CacheStorageRecord toCacheStorageRecord(WebCore::DOMCacheEngine::CrossThr
+@@ -171,6 +255,20 @@ static CacheStorageRecord toCacheStorageRecord(WebCore::DOMCacheEngine::CrossThr
  
  void CacheStorageCache::retrieveRecords(WebCore::RetrieveRecordsOptions&& options, WebCore::DOMCacheEngine::CrossThreadRecordsCallback&& callback)
  {
@@ -3428,8 +3430,32 @@ index 59c894b..05232ab 100644
      auto targetRecordInfos = findRecords(options);
      retrieveRecords(targetRecordInfos, WTF::move(options), WTF::move(callback));
  }
-@@ -241,8 +337,101 @@ void CacheStorageCache::retrieveRecords(const Vector<CacheStorageRecordInformati
+@@ -212,7 +310,12 @@ void CacheStorageCache::retrieveRecords(const Vector<CacheStorageRecordInformati
+     if (targetRecordInfos.isEmpty())
+         return callback({ });
+     
++#if PLATFORM(THYLACINE)
++    bool includeBody = options.shouldProvideResponse;
++    CacheStorageStore::ReadRecordsCallback received = [options = WTF::move(options), callback = WTF::move(callback)](auto&& cacheStorageRecords) mutable {
++#else
+     m_store->readRecords(targetRecordInfos, [options = WTF::move(options), callback = WTF::move(callback)](auto&& cacheStorageRecords) mutable {
++#endif
+         using namespace WebCore::DOMCacheEngine;
+         Vector<CrossThreadRecord> result;
+         result.reserveInitialCapacity(cacheStorageRecords.size());
+@@ -238,11 +341,115 @@ void CacheStorageCache::retrieveRecords(const Vector<CacheStorageRecordInformati
+         std::ranges::sort(result, { }, &CrossThreadRecord::identifier);
+ 
+         callback(WTF::move(result));
++#if PLATFORM(THYLACINE)
++    };
++    if (includeBody)
++        m_store->readRecords(targetRecordInfos, WTF::move(received));
++    else
++        m_store->readRecordHeaders(targetRecordInfos, WTF::move(received));
++#else
      });
++#endif
  }
  
 +#if PLATFORM(THYLACINE)
@@ -3489,7 +3515,10 @@ index 59c894b..05232ab 100644
 +
 +    // The previous page can release the last reference between open and use.
 +    // Reopen inside the active slot so later changes still join the bounded queue.
-+    open([weakThis = WeakPtr { *this }, perform = WTF::move(change.perform), done = WTF::move(done)](const auto& result) mutable {
++    RefPtr manager = m_manager.get();
++    if (!manager || manager->registry().cache(identifier()) != this)
++        return done(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal));
++    manager->openWhenReady(*this, std::nullopt, [weakThis = WeakPtr { *this }, perform = WTF::move(change.perform), done = WTF::move(done)](const auto& result) mutable {
 +        if (!result)
 +            return done(makeUnexpected(result.error()));
 +        RefPtr cache = weakThis.get();
@@ -3514,7 +3543,7 @@ index 59c894b..05232ab 100644
 +#else
  void CacheStorageCache::removeRecords(WebCore::ResourceRequest&& request, WebCore::CacheQueryOptions&& options, WebCore::DOMCacheEngine::RecordIdentifiersCallback&& callback)
 +#endif
- {
++{
 +#if PLATFORM(THYLACINE)
 +    auto bytes = costOfEntry + request.url().string().sizeInBytes() + sizeInMemory(request.httpHeaderFields());
 +    if (RefPtr form = request.httpBody())
@@ -3525,12 +3554,12 @@ index 59c894b..05232ab 100644
 +}
 +
 +void CacheStorageCache::removeRecordsNow(WebCore::ResourceRequest&& request, WebCore::CacheQueryOptions&& options, ChangeCallback&& callback)
-+{
+ {
 +#endif
      ASSERT(m_isInitialized);
      assertIsOnCorrectQueue();
      
-@@ -268,8 +457,17 @@ void CacheStorageCache::removeRecords(WebCore::ResourceRequest&& request, WebCor
+@@ -268,8 +475,17 @@ void CacheStorageCache::removeRecords(WebCore::ResourceRequest&& request, WebCor
      if (iterator->value.isEmpty())
          m_records.remove(iterator);
  
@@ -3548,7 +3577,7 @@ index 59c894b..05232ab 100644
  
      m_store->deleteRecords(targetRecordInfos, [targetIdentifiers = WTF::move(targetRecordIdentifiers), callback = WTF::move(callback)](bool succeeded) mutable {
          if (!succeeded)
-@@ -298,23 +496,75 @@ CacheStorageRecordInformation* CacheStorageCache::findExistingRecord(const WebCo
+@@ -298,23 +514,75 @@ CacheStorageRecordInformation* CacheStorageCache::findExistingRecord(const WebCo
      return &iterator->value[index];
  }
  
@@ -3624,7 +3653,7 @@ index 59c894b..05232ab 100644
              if (spaceRequested.hasOverflowed() || spaceAvailable.hasOverflowed())
                  isSpaceRequestedValid = false;
              else {
-@@ -352,6 +602,7 @@ void CacheStorageCache::putRecordsAfterQuotaCheck(Vector<CacheStorageRecord>&& r
+@@ -352,6 +620,7 @@ void CacheStorageCache::putRecordsAfterQuotaCheck(Vector<CacheStorageRecord>&& r
      ASSERT(m_isInitialized);
      assertIsOnCorrectQueue();
  
@@ -3632,7 +3661,7 @@ index 59c894b..05232ab 100644
      Vector<CacheStorageRecordInformation> targetRecordInfos;
      for (auto& record : records) {
          if (auto* existingRecord = findExistingRecord(record.request)) {
-@@ -365,21 +616,121 @@ void CacheStorageCache::putRecordsAfterQuotaCheck(Vector<CacheStorageRecord>&& r
+@@ -365,16 +634,110 @@ void CacheStorageCache::putRecordsAfterQuotaCheck(Vector<CacheStorageRecord>&& r
          if (!protectedThis)
              return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal));
  
@@ -3740,21 +3769,10 @@ index 59c894b..05232ab 100644
 +    }
 +
 +#endif
-+#if PLATFORM(THYLACINE)
-+    HashSet<uint64_t> added;
-+#endif
      Vector<uint64_t> targetIdentifiers;
      uint64_t sizeIncreased = 0, sizeDecreased = 0;
      for (auto& record : records) {
-         if (!record.info.identifier()) {
-             record.info.setIdentifier(nextRecordIdentifier());
-+#if PLATFORM(THYLACINE)
-+            added.add(record.info.identifier());
-+#endif
-             sizeIncreased += record.info.size();
-             m_records.ensure(computeKeyURL(record.info.url()), [] {
-                 return Vector<CacheStorageRecordInformation> { };
-@@ -402,6 +753,7 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
+@@ -402,6 +765,7 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
                  continue;
              }
  
@@ -3762,7 +3780,7 @@ index 59c894b..05232ab 100644
              record.info.setKey(existingRecordInfo->key());
              record.info.setInsertionTime(existingRecordInfo->insertionTime());
              record.info.setURL(existingRecordInfo->url());
-@@ -410,9 +762,16 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
+@@ -410,9 +774,16 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
              record.options = WTF::move(existingRecord->options);
              record.referrer = WTF::move(existingRecord->referrer);
              record.info.updateVaryHeaders(record.request, record.responseData);
@@ -3779,25 +3797,23 @@ index 59c894b..05232ab 100644
          }
  
          targetIdentifiers.append(record.info.identifier());
-@@ -429,17 +788,62 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
+@@ -429,18 +800,68 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
              manager->sizeDecreased(sizeDecreased - sizeIncreased);
      }
  
 +#if PLATFORM(THYLACINE)
-+    m_store->writeRecords(WTF::move(records), [weakThis = WeakPtr { *this }, generation = owner->resetGeneration(), added = WTF::move(added), targetIdentifiers = WTF::move(targetIdentifiers), callback = WTF::move(callback)](Vector<size_t>&& failed) mutable {
++    m_store->writeRecords(WTF::move(records), [weakThis = WeakPtr { *this }, generation = owner->resetGeneration(), targetIdentifiers = WTF::move(targetIdentifiers), callback = WTF::move(callback)](Vector<size_t>&& failed) mutable {
 +        if (failed.isEmpty())
 +            return callback(WTF::move(targetIdentifiers));
 +
-+        // Keep successful siblings. A failed replacement retains its slot
-+        // for the next save, but a new entry has nothing to refer to.
++        // A failed entry leaves no credit for a later save. Successful
++        // siblings keep their identifiers and their charges.
 +        RefPtr cache = weakThis.get();
 +        RefPtr manager = cache ? cache->manager() : nullptr;
-+        if (manager && manager->resetGeneration() == generation && cache->m_activeChange == cache->m_generation && !added.isEmpty()) {
++        if (manager && manager->resetGeneration() == generation && cache->m_activeChange == cache->m_generation) {
 +            HashSet<uint64_t> discard;
-+            for (auto i : failed) {
-+                if (added.contains(targetIdentifiers[i]))
-+                    discard.add(targetIdentifiers[i]);
-+            }
++            for (auto i : failed)
++                discard.add(targetIdentifiers[i]);
 +            uint64_t released = 0;
 +            for (auto& group : cache->m_records.values()) {
 +                group.removeAllMatching([&](const auto& entry) {
@@ -3840,11 +3856,21 @@ index 59c894b..05232ab 100644
 +    }
 +#endif
  
++#if PLATFORM(THYLACINE)
++    uint64_t sizeDecreased = 0;
++    for (auto& group : m_records.values()) {
++        for (auto& record : group)
++            sizeDecreased += record.size();
++    }
++#else
      uint64_t sizeDecreased = 0;
      Vector<CacheStorageRecordInformation> targetRecordInfos;
-@@ -450,8 +854,17 @@ void CacheStorageCache::removeAllRecords()
+     for (auto& urlRecords : m_records.values()) {
+@@ -449,17 +870,50 @@ void CacheStorageCache::removeAllRecords()
+             sizeDecreased += record.size();
          }
      }
++#endif
  
 +#if PLATFORM(THYLACINE)
 +    if (RefPtr manager = m_manager.get(); manager && sizeDecreased) {
@@ -3859,8 +3885,15 @@ index 59c894b..05232ab 100644
 +#endif
  
      m_records.clear();
++#if PLATFORM(THYLACINE)
++    // The index need not describe every file. Remove the entire cache
++    // even when an earlier scan skipped an unreadable record.
++    m_store->scan(CacheStorageStore::Scan::Remove, 0, [](auto&&, uint64_t, bool) { });
++#else
      m_store->deleteRecords(targetRecordInfos, [](auto) { });
-@@ -460,6 +873,23 @@ void CacheStorageCache::removeAllRecords()
++#endif
+ }
+ 
  void CacheStorageCache::close()
  {
      assertIsOnCorrectQueue();
@@ -3885,7 +3918,7 @@ index 59c894b..05232ab 100644
      m_records.clear();
      m_isInitialized = false;
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.h b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.h
-index 92da018..a49c63f 100644
+index 92da018..6aeb69d 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.h
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.h
 @@ -30,6 +30,9 @@
@@ -3918,7 +3951,7 @@ index 92da018..a49c63f 100644
      void removeAllRecords();
      void close();
 +#if PLATFORM(THYLACINE)
-+    bool isBusy() const { return m_activeChange || m_sendingOpenReplies || !m_pendingInitializationCallbacks.isEmpty() || !m_waitingChanges.isEmpty(); }
++    bool isBusy() const { return m_queuedOpens || m_activeChange || m_sendingOpenReplies || !m_pendingInitializationCallbacks.isEmpty() || !m_waitingChanges.isEmpty(); }
 +#endif
  
      Vector<CacheStorageRecordInformation> findRecords(const WebCore::RetrieveRecordsOptions&);
@@ -3935,7 +3968,7 @@ index 92da018..a49c63f 100644
      void putRecordsInStore(Vector<CacheStorageRecord>&&, Vector<std::optional<CacheStorageRecord>>&&, WebCore::DOMCacheEngine::RecordIdentifiersCallback&&);
      void assertIsOnCorrectQueue() const
      {
-@@ -93,6 +112,26 @@ private:
+@@ -93,6 +112,28 @@ private:
      const Ref<WorkQueue> m_queue;
  #endif
      const Ref<CacheStorageStore> m_store;
@@ -3955,6 +3988,8 @@ index 92da018..a49c63f 100644
 +    void closeIfUnused();
 +    void runNextChange();
 +    bool m_runningChanges { false };
++    friend class CacheStorageManager;
++    unsigned m_queuedOpens { 0 };
 +    unsigned m_sendingOpenReplies { 0 };
 +    uint64_t m_generation { 0 };
 +    std::optional<uint64_t> m_activeChange;
@@ -3963,10 +3998,10 @@ index 92da018..a49c63f 100644
  
  } // namespace WebKit
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageDiskStore.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageDiskStore.cpp
-index 37aab3f..3dd542c 100644
+index 37aab3f..bc4b55f 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageDiskStore.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageDiskStore.cpp
-@@ -27,10 +27,17 @@
+@@ -27,10 +27,21 @@
  #include "CacheStorageDiskStore.h"
  
  #include "CacheStorageRecord.h"
@@ -3979,12 +4014,16 @@ index 37aab3f..3dd542c 100644
  #include <WebCore/DOMCacheEngine.h>
  #include <WebCore/ResourceResponse.h>
 +#if PLATFORM(THYLACINE)
++#include <cerrno>
++#include <sys/stat.h>
 +#include <wtf/FileHandle.h>
++#include <wtf/HashSet.h>
++#include <wtf/text/CString.h>
 +#endif
  #include <wtf/PageBlock.h>
  #include <wtf/RefCounted.h>
  #include <wtf/Scope.h>
-@@ -148,6 +155,22 @@ struct StoredRecordInformation {
+@@ -148,6 +159,22 @@ struct StoredRecordInformation {
      RecordHeader header;
  };
  
@@ -4007,7 +4046,7 @@ index 37aab3f..3dd542c 100644
  Ref<CacheStorageDiskStore> CacheStorageDiskStore::create(const String& cacheName, const String& path, Ref<WorkQueue>&& queue)
  {
      return adoptRef(*new CacheStorageDiskStore(cacheName, path, WTF::move(queue)));
-@@ -158,7 +181,11 @@ CacheStorageDiskStore::CacheStorageDiskStore(const String& cacheName, const Stri
+@@ -158,7 +185,11 @@ CacheStorageDiskStore::CacheStorageDiskStore(const String& cacheName, const Stri
      , m_path(path)
      , m_salt(valueOrDefault(FileSystem::readOrMakeSalt(saltFilePath())))
      , m_callbackQueue(WTF::move(queue))
@@ -4019,7 +4058,7 @@ index 37aab3f..3dd542c 100644
  {
      ASSERT(!m_cacheName.isEmpty());
      ASSERT(!m_path.isEmpty());
-@@ -338,6 +365,10 @@ static std::optional<StoredRecordInformation> readRecordInfoFromFileData(const F
+@@ -338,6 +369,10 @@ static std::optional<StoredRecordInformation> readRecordInfoFromFileData(const F
      if (metaData->cacheStorageVersion != currentVersion || metaData->timeStamp > WallTime::now())
          return std::nullopt;
  
@@ -4030,7 +4069,7 @@ index 37aab3f..3dd542c 100644
      auto headerData = fileData.subspan(metaData->headerOffset, metaData->headerSize);
      if (metaData->headerHash != computeSHA1(headerData, salt))
          return std::nullopt;
-@@ -390,6 +421,51 @@ std::optional<CacheStorageRecord> CacheStorageDiskStore::readRecordFromFileData(
+@@ -390,6 +425,76 @@ std::optional<CacheStorageRecord> CacheStorageDiskStore::readRecordFromFileData(
      return CacheStorageRecord { storedInfo->info, storedInfo->header.requestHeadersGuard, storedInfo->header.request, storedInfo->header.options, storedInfo->header.referrer, storedInfo->header.responseHeadersGuard, WTF::move(storedInfo->header.responseData), storedInfo->header.responseBodySize, WTF::move(*responseBody) };
  }
  
@@ -4043,22 +4082,37 @@ index 37aab3f..3dd542c 100644
 +        bool fits = true;
 +        for (auto& partition : FileSystem::listDirectory(directory)) {
 +            auto path = FileSystem::pathByAppendingComponent(FileSystem::pathByAppendingComponent(directory, partition), name);
-+            for (auto& file : FileSystem::listDirectory(path)) {
-+                if (file.endsWith(blobSuffix))
++            auto files = FileSystem::listDirectory(path);
++            // No writer for this cache can run during the scan. Collect
++            // the separate bodies first, independent of directory order.
++            HashSet<String> bodies;
++            if (mode != Scan::Remove) {
++                for (auto& file : files) {
++                    if (file.endsWith(blobSuffix))
++                        bodies.add(file.left(file.length() - blobSuffix.length()));
++                }
++            }
++            for (auto& file : files) {
++                if (file.endsWith(blobSuffix)) {
++                    if (mode == Scan::Remove)
++                        FileSystem::deleteFile(FileSystem::pathByAppendingComponent(path, file));
 +                    continue;
++                }
++                bool hasBody = bodies.remove(file);
 +                auto recordPath = FileSystem::pathByAppendingComponent(path, file);
 +                auto data = SafeFileData::read(recordPath);
++                if (mode == Scan::Remove)
++                    FileSystem::deleteFile(recordPath);
 +                if (!data)
 +                    continue;
 +                auto record = readRecordInfoFromFileData(salt, data.span());
 +                if (!record)
 +                    continue;
++                if (hasBody && record->metaData.isBodyInline)
++                    FileSystem::deleteFile(recordBlobFilePath(recordPath));
 +
 +                size += record->info.size();
-+                if (mode == Scan::Remove) {
-+                    FileSystem::deleteFile(recordBlobFilePath(recordPath));
-+                    FileSystem::deleteFile(recordPath);
-+                } else if (mode == Scan::Index) {
++                if (mode == Scan::Index) {
 +                    auto bytes = indexSizeInMemory(record->info, false);
 +                    if (record->info.hasTooManyVaryHeaders() || bytes > available) {
 +                        fits = false;
@@ -4071,6 +4125,16 @@ index 37aab3f..3dd542c 100644
 +            }
 +            if (!fits)
 +                break;
++            // A directory listing can end early. Confirm absence before
++            // removing any unmatched body. Leave unreadable records alone.
++            for (auto& orphan : bodies) {
++                auto recordName = FileSystem::fileSystemRepresentation(FileSystem::pathByAppendingComponent(path, orphan));
++                struct stat status;
++                if (!recordName.isNull() && ::lstat(recordName.data(), &status) && errno == ENOENT)
++                    FileSystem::deleteFile(FileSystem::pathByAppendingComponent(path, makeString(orphan, blobSuffix)));
++            }
++            if (mode == Scan::Remove)
++                FileSystem::deleteEmptyDirectory(path);
 +        }
 +        m_callbackQueue->dispatch([protectedThis = WTF::move(protectedThis), infos = crossThreadCopy(WTF::move(infos)), size, fits, callback = WTF::move(callback)]() mutable {
 +            callback(WTF::move(infos), size, fits);
@@ -4082,7 +4146,7 @@ index 37aab3f..3dd542c 100644
  void CacheStorageDiskStore::readAllRecordInfosInternal(ReadAllRecordInfosCallback&& callback)
  {
      m_ioQueue->dispatch([this, protectedThis = Ref { *this }, recordsDirectory = recordsDirectoryPath().isolatedCopy(), cacheName = m_cacheName.isolatedCopy(), salt = m_salt, callback = WTF::move(callback)]() mutable {
-@@ -422,16 +498,43 @@ void CacheStorageDiskStore::readAllRecordInfos(ReadAllRecordInfosCallback&& call
+@@ -422,16 +527,43 @@ void CacheStorageDiskStore::readAllRecordInfos(ReadAllRecordInfosCallback&& call
      readAllRecordInfosInternal(WTF::move(callback));
  }
  
@@ -4126,7 +4190,7 @@ index 37aab3f..3dd542c 100644
              if (!record) {
                  RELEASE_LOG(CacheStorage, "%p - CacheStorageDiskStore::readRecordsInternal fails to decode record from file", this);
                  records.append(std::nullopt);
-@@ -548,7 +651,11 @@ static Vector<uint8_t> encodeRecord(const NetworkCache::Key& key, const Vector<u
+@@ -548,7 +680,11 @@ static Vector<uint8_t> encodeRecord(const NetworkCache::Key& key, const Vector<u
      return result;
  }
  
@@ -4138,7 +4202,7 @@ index 37aab3f..3dd542c 100644
  {
      Vector<String> recordFiles;
      Vector<Vector<uint8_t>> recordDatas;
-@@ -568,13 +675,41 @@ void CacheStorageDiskStore::writeRecords(Vector<CacheStorageRecord>&& records, W
+@@ -568,13 +704,39 @@ void CacheStorageDiskStore::writeRecords(Vector<CacheStorageRecord>&& records, W
      }
  
      m_ioQueue->dispatch([this, protectedThis = Ref { *this }, recordFiles = crossThreadCopy(WTF::move(recordFiles)), recordDatas = crossThreadCopy(WTF::move(recordDatas)), recordBlobDatas = crossThreadCopy(WTF::move(recordBlobDatas)), callback = WTF::move(callback)]() mutable {
@@ -4157,30 +4221,28 @@ index 37aab3f..3dd542c 100644
 +            // Readers keep their original mapping. Always retire its name,
 +            // even when the new body fits inside the record.
 +            auto blobPath = recordBlobFilePath(recordFile);
-+            if (!FileSystem::deleteFile(blobPath) && FileSystem::fileExists(blobPath)) {
-+                failed.append(index);
-+                continue;
-+            }
-+            if (!recordBlobData.isEmpty()) {
-+                auto blob = FileSystem::openFile(blobPath, FileSystem::FileOpenMode::Truncate, FileSystem::FileAccessPermission::User, { }, true);
-+                if (!blob || blob.write(recordBlobData.span()) != recordBlobData.size()) {
-+                    if (blob)
-+                        FileSystem::deleteFile(blobPath);
-+                    failed.append(index);
-+                    continue;
-+                }
-+            }
-+            if (FileSystem::overwriteEntireFile(recordFile, recordData) != recordData.size()) {
-+                if (!recordBlobData.isEmpty())
-+                    FileSystem::deleteFile(blobPath);
++            // On any failure retire both names before reporting this position.
++            // A replacement follows the same rule as the first save.
++            auto failedWrite = makeScopeExit([&] {
++                FileSystem::deleteFile(blobPath);
 +                FileSystem::deleteFile(recordFile);
 +                failed.append(index);
++            });
++            if (!FileSystem::deleteFile(blobPath) && FileSystem::fileExists(blobPath))
++                continue;
++            if (!recordBlobData.isEmpty()) {
++                auto blob = FileSystem::openFile(blobPath, FileSystem::FileOpenMode::Truncate, FileSystem::FileAccessPermission::User, { }, true);
++                if (!blob || blob.write(recordBlobData.span()) != recordBlobData.size())
++                    continue;
 +            }
++            if (FileSystem::overwriteEntireFile(recordFile, recordData) != recordData.size())
++                continue;
++            failedWrite.release();
 +#else
              if (!recordBlobData.isEmpty())  {
                  if (!FileSystem::overwriteEntireFile(recordBlobFilePath(recordFile), recordBlobData)) {
                      result = false;
-@@ -583,11 +718,18 @@ void CacheStorageDiskStore::writeRecords(Vector<CacheStorageRecord>&& records, W
+@@ -583,11 +745,18 @@ void CacheStorageDiskStore::writeRecords(Vector<CacheStorageRecord>&& records, W
              }
              if (!FileSystem::overwriteEntireFile(recordFile, recordData))
                  result = false;
@@ -4252,7 +4314,7 @@ index 8dc4d86..6f989e7 100644
      String m_cacheName;
      String m_path;
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageManager.cpp
-index 7469ede..1a857c9 100644
+index 7469ede..d84013c 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageManager.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageManager.cpp
 @@ -26,6 +26,8 @@
@@ -4264,12 +4326,13 @@ index 7469ede..1a857c9 100644
  #include "CacheStorageCache.h"
  #include "CacheStorageRegistry.h"
  #include <WebCore/ClientOrigin.h>
-@@ -263,11 +265,21 @@ CacheStorageManager::~CacheStorageManager()
+@@ -263,11 +265,22 @@ CacheStorageManager::~CacheStorageManager()
  
  void CacheStorageManager::reset()
  {
 +#if PLATFORM(THYLACINE)
 +    ++m_resetGeneration;
++    withdrawReadTurn();
 +    m_reading = false;
 +    m_waitingQueries = 0;
 +    auto abandoned = std::exchange(m_waitingReads, { });
@@ -4286,7 +4349,7 @@ index 7469ede..1a857c9 100644
      for (Ref cache : borrow(m_caches).get())
          m_registry->unregisterCache(cache->identifier());
      m_caches.clear();
-@@ -278,9 +290,17 @@ void CacheStorageManager::reset()
+@@ -278,9 +291,17 @@ void CacheStorageManager::reset()
  
      m_cacheRefConnections.clear();
      m_size = std::nullopt;
@@ -4299,15 +4362,47 @@ index 7469ede..1a857c9 100644
      makeDirty();
 +#if PLATFORM(THYLACINE)
 +    for (auto& read : abandoned)
-+        read.start(nullptr);
++        read.start(nullptr, { });
 +#endif
  }
  
  bool CacheStorageManager::initializeCaches()
-@@ -313,6 +333,20 @@ void CacheStorageManager::openCache(const String& name, WebCore::DOMCacheEngine:
-     if (index != notFound)
-         return Ref { m_caches[index] }->open(WTF::move(callback));
+@@ -302,8 +323,23 @@ bool CacheStorageManager::initializeCaches()
+     return true;
+ }
  
++#if PLATFORM(THYLACINE)
++void CacheStorageManager::openCache(IPC::Connection::UniqueID connection, const String& name, WebCore::DOMCacheEngine::CacheIdentifierCallback&& callback)
++#else
+ void CacheStorageManager::openCache(const String& name, WebCore::DOMCacheEngine::CacheIdentifierCallback&& callback)
+-{
++#endif
++{
++#if PLATFORM(THYLACINE)
++    // Keep the charge with the reply, whether this open waits for a site
++    // turn, joins an existing scan, or finishes on this stack.
++    auto bytes = costOfEntry + name.sizeInBytes();
++    if (!m_registry->chargeInput(connection.toUInt64(), bytes, CacheStorageRegistry::Input::Open))
++        return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::QuotaExceeded));
++    callback = [registry = m_registry.copyRef(), connection, bytes, reply = WTF::move(callback)](const auto& result) mutable {
++        registry->releaseInput(connection.toUInt64(), bytes, CacheStorageRegistry::Input::Open);
++        reply(result);
++    };
++#endif
+     if (!initializeCaches())
+         return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::ReadDisk));
+ 
+@@ -311,8 +347,26 @@ void CacheStorageManager::openCache(const String& name, WebCore::DOMCacheEngine:
+         return cache->name() == name;
+     });
+     if (index != notFound)
++#if PLATFORM(THYLACINE)
++        return openWhenReady(m_caches[index].get(), connection, WTF::move(callback));
++#else
+         return Ref { m_caches[index] }->open(WTF::move(callback));
+-
++#endif
++
 +#if PLATFORM(THYLACINE)
 +    // Existing names, including those from an older profile, remain usable.
 +    if (m_caches.size() + m_removedCaches.size() >= 1024)
@@ -4325,7 +4420,19 @@ index 7469ede..1a857c9 100644
      Ref cache = CacheStorageCache::create(*this, name, createVersion4UUIDString(), m_path, m_queue.copyRef());
      m_caches.append(cache);
      bool written = writeCachesList(m_path, m_caches);
-@@ -340,6 +374,10 @@ void CacheStorageManager::removeCache(WebCore::DOMCacheIdentifier cacheIdentifie
+@@ -323,7 +377,11 @@ void CacheStorageManager::openCache(const String& name, WebCore::DOMCacheEngine:
+ 
+     makeDirty();
+     m_registry->registerCache(cache->identifier(), cache);
++#if PLATFORM(THYLACINE)
++    openWhenReady(cache.get(), connection, WTF::move(callback));
++#else
+     cache->open(WTF::move(callback));
++#endif
+ }
+ 
+ void CacheStorageManager::removeCache(WebCore::DOMCacheIdentifier cacheIdentifier, WebCore::DOMCacheEngine::RemoveCacheIdentifierCallback&& callback)
+@@ -340,6 +398,10 @@ void CacheStorageManager::removeCache(WebCore::DOMCacheIdentifier cacheIdentifie
      makeDirty();
      m_removedCaches.set(cacheIdentifier, WTF::move(m_caches[index]));
      m_caches.removeAt(index);
@@ -4336,7 +4443,7 @@ index 7469ede..1a857c9 100644
      return callback(true);
  }
  
-@@ -351,13 +389,33 @@ void CacheStorageManager::allCaches(uint64_t updateCounter, WebCore::DOMCacheEng
+@@ -351,13 +413,33 @@ void CacheStorageManager::allCaches(uint64_t updateCounter, WebCore::DOMCacheEng
      auto cacheInfos = WTF::map(m_caches, [](const auto& cache) {
          return WebCore::DOMCacheEngine::CacheInfo { cache->identifier(), cache->name() };
      });
@@ -4370,7 +4477,7 @@ index 7469ede..1a857c9 100644
  void CacheStorageManager::initializeCacheSize(CacheStorageCache& cache)
  {
      cache.getSize([weakThis = WeakPtr { *this }, cacheIdentifier = cache.identifier()](auto size) mutable {
-@@ -369,13 +427,29 @@ void CacheStorageManager::initializeCacheSize(CacheStorageCache& cache)
+@@ -369,13 +451,29 @@ void CacheStorageManager::initializeCacheSize(CacheStorageCache& cache)
              return;
  
          protectedThis->m_pendingSize.first += size;
@@ -4400,7 +4507,7 @@ index 7469ede..1a857c9 100644
      m_size = std::exchange(m_pendingSize.first, 0);
      writeSizeFile(m_path, *m_size);
  
-@@ -395,6 +469,13 @@ void CacheStorageManager::requestSpaceAfterInitializingSize(uint64_t spaceReques
+@@ -395,6 +493,13 @@ void CacheStorageManager::requestSpaceAfterInitializingSize(uint64_t spaceReques
          return;
  
      m_pendingSize = { 0, { } };
@@ -4414,7 +4521,7 @@ index 7469ede..1a857c9 100644
      auto caches = borrow(m_caches);
      for (Ref cache : caches.get())
          m_pendingSize.second.add(cache->identifier());
-@@ -407,6 +488,7 @@ void CacheStorageManager::requestSpaceAfterInitializingSize(uint64_t spaceReques
+@@ -407,6 +512,7 @@ void CacheStorageManager::requestSpaceAfterInitializingSize(uint64_t spaceReques
  
      for (Ref cache : m_removedCaches.values())
          initializeCacheSize(cache);
@@ -4422,7 +4529,7 @@ index 7469ede..1a857c9 100644
  }
  
  void CacheStorageManager::requestSpace(uint64_t size, CompletionHandler<void(bool)>&& completionHandler)
-@@ -425,6 +507,16 @@ void CacheStorageManager::sizeIncreased(uint64_t amount)
+@@ -425,6 +531,16 @@ void CacheStorageManager::sizeIncreased(uint64_t amount)
  
  void CacheStorageManager::sizeDecreased(uint64_t amount)
  {
@@ -4439,7 +4546,7 @@ index 7469ede..1a857c9 100644
      if (!m_size || !amount)
          return;
  
-@@ -432,11 +524,23 @@ void CacheStorageManager::sizeDecreased(uint64_t amount)
+@@ -432,11 +548,23 @@ void CacheStorageManager::sizeDecreased(uint64_t amount)
      writeSizeFile(m_path, *m_size);
  }
  
@@ -4463,7 +4570,7 @@ index 7469ede..1a857c9 100644
      references.append(connection);
  }
  
-@@ -457,6 +561,9 @@ void CacheStorageManager::dereference(IPC::Connection::UniqueID connection, WebC
+@@ -457,6 +585,9 @@ void CacheStorageManager::dereference(IPC::Connection::UniqueID connection, WebC
      if (!refConnections.isEmpty())
          return;
  
@@ -4473,7 +4580,7 @@ index 7469ede..1a857c9 100644
      removeUnusedCache(cacheIdentifier);
  }
  
-@@ -466,14 +573,58 @@ void CacheStorageManager::lockStorage(IPC::Connection::UniqueID connection)
+@@ -466,14 +597,60 @@ void CacheStorageManager::lockStorage(IPC::Connection::UniqueID connection)
      m_activeConnections.add(connection);
  }
  
@@ -4526,13 +4633,15 @@ index 7469ede..1a857c9 100644
 +        else
 +            m_waitingReads.append(WTF::move(read));
 +    }
++    if (m_waitingReads.isEmpty())
++        withdrawReadTurn();
 +    for (auto& read : abandoned)
-+        read.start(nullptr);
++        read.start(nullptr, { });
 +#endif
      m_activeConnections.remove(connection);
  
      HashSet<WebCore::DOMCacheIdentifier> unusedCacheIdentifiers;
-@@ -489,11 +640,23 @@ void CacheStorageManager::connectionClosed(IPC::Connection::UniqueID connection)
+@@ -489,11 +666,23 @@ void CacheStorageManager::connectionClosed(IPC::Connection::UniqueID connection)
  
      for (auto& identifier : unusedCacheIdentifiers)
          m_cacheRefConnections.remove(identifier);
@@ -4556,7 +4665,7 @@ index 7469ede..1a857c9 100644
          cache->removeAllRecords();
          m_registry->unregisterCache(cacheIdentifier);
          return;
-@@ -507,6 +670,21 @@ void CacheStorageManager::removeUnusedCache(WebCore::DOMCacheIdentifier cacheIde
+@@ -507,6 +696,21 @@ void CacheStorageManager::removeUnusedCache(WebCore::DOMCacheIdentifier cacheIde
      }
  }
  
@@ -4578,7 +4687,7 @@ index 7469ede..1a857c9 100644
  bool CacheStorageManager::hasDataInMemory()
  {
      // Cache data is stored on disk.
-@@ -518,6 +696,18 @@ bool CacheStorageManager::hasDataInMemory()
+@@ -518,6 +722,18 @@ bool CacheStorageManager::hasDataInMemory()
  
  bool CacheStorageManager::isActive()
  {
@@ -4597,35 +4706,65 @@ index 7469ede..1a857c9 100644
      return !m_cacheRefConnections.isEmpty() || !m_activeConnections.isEmpty();
  }
  
-@@ -546,6 +736,65 @@ String CacheStorageManager::representationString()
+@@ -546,6 +762,95 @@ String CacheStorageManager::representationString()
      return builder.toString();
  }
  
 +#if PLATFORM(THYLACINE)
-+// Only a question waits. Look up the cache and any matching records
-+// when it reaches the front. A memory hit can answer synchronously.
-+void CacheStorageManager::runReads()
++// Only a cold open needs a turn. A read or internal lookup that already
++// holds one calls cache.open() directly, including its initial index scan.
++// Keep the original cache busy even if its name disappears while waiting.
++void CacheStorageManager::openWhenReady(CacheStorageCache& cache, std::optional<IPC::Connection::UniqueID> connection, WebCore::DOMCacheEngine::CacheIdentifierCallback&& callback)
 +{
-+    if (m_drainingReads || m_reading)
-+        return;
-+    Ref protectedThis { *this };
-+    m_drainingReads = true;
-+    while (!m_reading && !m_waitingReads.isEmpty()) {
-+        auto read = m_waitingReads.takeFirst();
-+        if (!read.connection)
-+            --m_waitingQueries;
-+        m_reading = true;
-+        read.start(this);
-+    }
-+    m_drainingReads = false;
++    using namespace WebCore::DOMCacheEngine;
++    if (cache.m_isInitialized || isMemoryStore() || !cache.m_pendingInitializationCallbacks.isEmpty())
++        return cache.open(WTF::move(callback));
++    ++cache.m_queuedOpens;
++    m_waitingReads.append(PendingRead { connection, [cache = Ref { cache }, callback = WTF::move(callback)](CacheStorageManager* manager, CompletionHandler<void()>&& finish) mutable {
++        --cache->m_queuedOpens;
++        if (!manager)
++            return callback(makeUnexpected(Error::Internal));
++        if (manager->registry().cache(cache->identifier()) != cache.ptr()) {
++            callback(makeUnexpected(Error::Internal));
++            return finish();
++        }
++        cache->open([callback = WTF::move(callback), finish = WTF::move(finish)](const auto& result) mutable {
++            callback(result);
++            finish();
++        });
++    } });
++    runReads();
 +}
 +
-+void CacheStorageManager::finishRead(uint64_t generation)
++void CacheStorageManager::runReads()
 +{
-+    if (m_resetGeneration != generation)
++    if (m_waitingForTurn || m_reading || m_waitingReads.isEmpty())
 +        return;
-+    m_reading = false;
-+    runReads();
++    m_waitingForTurn = true;
++    m_registry->requestReadTurn(*this);
++}
++
++void CacheStorageManager::withdrawReadTurn()
++{
++    if (std::exchange(m_waitingForTurn, false))
++        m_registry->withdrawReadTurn(*this);
++}
++
++void CacheStorageManager::startRead(const WebCore::SecurityOriginData& site)
++{
++    ASSERT(m_waitingForTurn && !m_reading && !m_waitingReads.isEmpty());
++    m_waitingForTurn = false;
++    m_reading = true;
++    auto read = m_waitingReads.takeFirst();
++    // An active operation, even one whose manager has gone, owns the
++    // site's turn until the disk answers. A reset starts a new generation.
++    read.start(this, [weakThis = WeakPtr { *this }, generation = m_resetGeneration, registry = m_registry.copyRef(), site] {
++        if (RefPtr manager = weakThis.get(); manager && manager->resetGeneration() == generation) {
++            manager->m_reading = false;
++            manager->runReads();
++        }
++        registry->finishReadTurn(site);
++    });
 +}
 +
 +void CacheStorageManager::retrieveRecords(IPC::Connection::UniqueID connection, WebCore::DOMCacheIdentifier id, WebCore::RetrieveRecordsOptions&& options, WebCore::DOMCacheEngine::CrossThreadRecordsCallback&& callback)
@@ -4635,7 +4774,7 @@ index 7469ede..1a857c9 100644
 +    if (!m_registry->chargeInput(connection.toUInt64(), bytes, CacheStorageRegistry::Input::Read))
 +        return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::QuotaExceeded));
 +
-+    m_waitingReads.append(PendingRead { connection, [connection, bytes, registry = m_registry.copyRef(), id, options = WTF::move(options), callback = WTF::move(callback)](CacheStorageManager* manager) mutable {
++    m_waitingReads.append(PendingRead { connection, [connection, bytes, registry = m_registry.copyRef(), id, options = WTF::move(options), callback = WTF::move(callback)](CacheStorageManager* manager, CompletionHandler<void()>&& finish) mutable {
 +        auto release = [registry = registry.copyRef(), connection, bytes] {
 +            registry->releaseInput(connection.toUInt64(), bytes, CacheStorageRegistry::Input::Read);
 +        };
@@ -4643,13 +4782,13 @@ index 7469ede..1a857c9 100644
 +            release();
 +            return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal));
 +        }
-+        CrossThreadRecordsCallback done = [release = WTF::move(release), weakThis = WeakPtr { *manager }, generation = manager->resetGeneration(), callback = WTF::move(callback)](CrossThreadRecordsOrError&& result) mutable {
++        CrossThreadRecordsCallback done = [release = WTF::move(release), weakThis = WeakPtr { *manager }, generation = manager->resetGeneration(), finish = WTF::move(finish), callback = WTF::move(callback)](CrossThreadRecordsOrError&& result) mutable {
 +            release();
++            auto releaseTurn = makeScopeExit([&] { finish(); });
 +            RefPtr owner = weakThis.get();
 +            if (!owner || owner->resetGeneration() != generation)
 +                return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal));
 +            callback(WTF::move(result));
-+            owner->finishRead(generation);
 +        };
 +        RefPtr cache = registry->cache(id);
 +        if (!cache || cache->manager() != manager)
@@ -4663,7 +4802,7 @@ index 7469ede..1a857c9 100644
  static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, WebCore::RetrieveRecordsOptions&& options, bool shouldIterate, CompletionHandler<void(std::optional<WebCore::DOMCacheEngine::CrossThreadRecord>&&)>&& callback)
  {
      if (index >= caches.size()) {
-@@ -554,7 +803,17 @@ static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, W
+@@ -554,7 +859,17 @@ static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, W
      }
  
      Ref cache = caches[index];
@@ -4681,7 +4820,7 @@ index 7469ede..1a857c9 100644
          if (!openResult.has_value()) {
              if (!shouldIterate) {
                  callback({ });
-@@ -573,6 +832,10 @@ static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, W
+@@ -573,6 +888,10 @@ static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, W
                      callback({ });
                      return;
                  }
@@ -4692,7 +4831,7 @@ index 7469ede..1a857c9 100644
                  callback(WTF::move(result.value()[0]));
              });
              return;
-@@ -583,6 +846,29 @@ static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, W
+@@ -583,6 +902,30 @@ static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, W
  
  void CacheStorageManager::query(WebCore::RetrieveRecordsOptions&& options, String&& cacheName, CompletionHandler<void(std::optional<WebCore::DOMCacheEngine::CrossThreadRecord>&&)>&& callback)
  {
@@ -4702,15 +4841,16 @@ index 7469ede..1a857c9 100644
 +    if (m_waitingQueries >= 1024)
 +        return callback({ });
 +    ++m_waitingQueries;
-+    m_waitingReads.append(PendingRead { std::nullopt, [options = WTF::move(options), name = WTF::move(cacheName), callback = WTF::move(callback)](CacheStorageManager* manager) mutable {
++    m_waitingReads.append(PendingRead { std::nullopt, [options = WTF::move(options), name = WTF::move(cacheName), callback = WTF::move(callback)](CacheStorageManager* manager, CompletionHandler<void()>&& finish) mutable {
 +        if (!manager)
 +            return callback({ });
-+        manager->queryNow(WTF::move(options), WTF::move(name), [weakThis = WeakPtr { *manager }, generation = manager->resetGeneration(), callback = WTF::move(callback)](QueryResult&& result) mutable {
++        --manager->m_waitingQueries;
++        manager->queryNow(WTF::move(options), WTF::move(name), [weakThis = WeakPtr { *manager }, generation = manager->resetGeneration(), finish = WTF::move(finish), callback = WTF::move(callback)](QueryResult&& result) mutable {
++            auto releaseTurn = makeScopeExit([&] { finish(); });
 +            RefPtr owner = weakThis.get();
 +            if (!owner || owner->resetGeneration() != generation)
 +                return callback({ });
 +            callback(WTF::move(result));
-+            owner->finishRead(generation);
 +        });
 +    } });
 +    runReads();
@@ -4723,7 +4863,7 @@ index 7469ede..1a857c9 100644
          callback({ });
          return;
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageManager.h b/Source/WebKit/NetworkProcess/storage/CacheStorageManager.h
-index 054921a..d768579 100644
+index 054921a..954fd7d 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageManager.h
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageManager.h
 @@ -26,8 +26,14 @@
@@ -4741,7 +4881,19 @@ index 054921a..d768579 100644
  #include <wtf/RefCountedAndCanMakeWeakPtr.h>
  #include <wtf/TZoneMalloc.h>
  #include <wtf/WeakPtr.h>
-@@ -72,14 +78,46 @@ public:
+@@ -62,7 +68,11 @@ public:
+     static Ref<CacheStorageManager> create(const String& path, CacheStorageRegistry&, const WebCore::ClientOrigin&, ShouldWriteOriginFile, QuotaCheckFunction&&, Ref<WorkQueue>&&);
+     ~CacheStorageManager();
+     const WebCore::ClientOrigin& origin() const { return m_origin; }
++#if PLATFORM(THYLACINE)
++    void openCache(IPC::Connection::UniqueID, const String& name, WebCore::DOMCacheEngine::CacheIdentifierCallback&&);
++#else
+     void openCache(const String& name, WebCore::DOMCacheEngine::CacheIdentifierCallback&&);
++#endif
+     void removeCache(WebCore::DOMCacheIdentifier, WebCore::DOMCacheEngine::RemoveCacheIdentifierCallback&&);
+     void allCaches(uint64_t updateCounter, WebCore::DOMCacheEngine::CacheInfosCallback&&);
+     void reference(IPC::Connection::UniqueID, WebCore::DOMCacheIdentifier);
+@@ -72,14 +82,47 @@ public:
  
      void connectionClosed(IPC::Connection::UniqueID);
      bool NODELETE hasDataInMemory();
@@ -4767,6 +4919,7 @@ index 054921a..d768579 100644
 +    bool hasReferences(WebCore::DOMCacheIdentifier) const;
 +    bool storageLocked() const { return !m_activeConnections.isEmpty(); }
 +    void closeUnusedCaches();
++    void openWhenReady(CacheStorageCache&, std::optional<IPC::Connection::UniqueID>, WebCore::DOMCacheEngine::CacheIdentifierCallback&&);
 +    void closeIfUnused(WebCore::DOMCacheIdentifier);
 +    uint64_t resetGeneration() const { return m_resetGeneration; }
 +#endif
@@ -4788,7 +4941,7 @@ index 054921a..d768579 100644
      void query(WebCore::RetrieveRecordsOptions&&, String&&, CompletionHandler<void(std::optional<WebCore::DOMCacheEngine::CrossThreadRecord>&&)>&&);
  
  private:
-@@ -87,7 +125,27 @@ private:
+@@ -87,7 +130,29 @@ private:
      void makeDirty();
      bool initializeCaches();
      void removeUnusedCache(WebCore::DOMCacheIdentifier);
@@ -4804,19 +4957,21 @@ index 054921a..d768579 100644
 +    void queryNow(WebCore::RetrieveRecordsOptions&&, String&&, CompletionHandler<void(QueryResult&&)>&&);
 +    struct PendingRead {
 +        std::optional<IPC::Connection::UniqueID> connection;
-+        CompletionHandler<void(CacheStorageManager*)> start;
++        CompletionHandler<void(CacheStorageManager*, CompletionHandler<void()>&&)> start;
 +    };
++    friend class CacheStorageRegistry;
 +    void runReads();
-+    void finishRead(uint64_t generation);
++    void startRead(const WebCore::SecurityOriginData&);
++    void withdrawReadTurn();
 +    Deque<PendingRead> m_waitingReads;
 +    unsigned m_waitingQueries { 0 };
 +    bool m_reading { false };
-+    bool m_drainingReads { false };
++    bool m_waitingForTurn { false };
 +#endif
      void finishInitializingSize();
      void requestSpaceAfterInitializingSize(uint64_t size, CompletionHandler<void(bool)>&&);
  
-@@ -100,6 +158,9 @@ private:
+@@ -100,6 +165,9 @@ private:
      FileSystem::Salt m_salt;
      const Ref<CacheStorageRegistry> m_registry;
      QuotaCheckFunction m_quotaCheckFunction;
@@ -4999,33 +5154,103 @@ index 7599378..69c17a1 100644
      void setKey(const NetworkCache::Key& key) { m_key = key; }
      void setSize(uint64_t size) { m_size = size; }
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageRegistry.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageRegistry.cpp
-index 0c59691..13d8807 100644
+index 0c59691..53e33f0 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageRegistry.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageRegistry.cpp
-@@ -25,6 +25,9 @@
+@@ -25,6 +25,11 @@
  
  #include "config.h"
  #include "CacheStorageRegistry.h"
 +#if PLATFORM(THYLACINE)
++#include "CacheStorageManager.h"
++#include <WebCore/RegistrableDomain.h>
 +#include <limits>
 +#endif
  
  #include "CacheStorageCache.h"
  #include <wtf/TZoneMallocInlines.h>
-@@ -54,6 +57,33 @@ void CacheStorageRegistry::unregisterCache(WebCore::DOMCacheIdentifier identifie
+@@ -32,6 +37,9 @@
+ namespace WebKit {
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(CacheStorageRegistry);
++#if PLATFORM(THYLACINE)
++WTF_MAKE_STRUCT_TZONE_ALLOCATED_IMPL(CacheStorageRegistry::SiteReads);
++#endif
+ 
+ CacheStorageRegistry::CacheStorageRegistry() = default;
+ 
+@@ -54,6 +62,91 @@ void CacheStorageRegistry::unregisterCache(WebCore::DOMCacheIdentifier identifie
      m_caches.remove(identifier);
  }
  
 +#if PLATFORM(THYLACINE)
++WebCore::SecurityOriginData CacheStorageRegistry::site(const WebCore::SecurityOriginData& topOrigin)
++{
++    if (topOrigin.protocol() != "http"_s && topOrigin.protocol() != "https"_s)
++        return topOrigin;
++    return { "https"_s, WebCore::RegistrableDomain { topOrigin }.string(), std::nullopt };
++}
++
++// The registry is shared by the origin managers of a session. Each waiting
++// manager has just one place and rejoins at the back after its turn.
++void CacheStorageRegistry::requestReadTurn(CacheStorageManager& manager)
++{
++    auto key = site(manager.origin().topOrigin);
++    auto& reads = *m_reads.ensure(key, [] { return makeUnique<SiteReads>(); }).iterator->value;
++    reads.waiting.append(WeakPtr { manager });
++    runReads(key, reads);
++}
++
++void CacheStorageRegistry::withdrawReadTurn(CacheStorageManager& manager)
++{
++    auto key = site(manager.origin().topOrigin);
++    auto it = m_reads.find(key);
++    if (it != m_reads.end())
++        it->value->waiting.removeFirstMatching([&](auto& waiting) { return waiting.get() == &manager; });
++}
++
++void CacheStorageRegistry::finishReadTurn(const WebCore::SecurityOriginData& key)
++{
++    auto& reads = *m_reads.find(key)->value;
++    ASSERT(reads.active);
++    reads.active = false;
++    runReads(key, reads);
++}
++
++void CacheStorageRegistry::runReads(const WebCore::SecurityOriginData& key, SiteReads& reads)
++{
++    // A memory hit can answer inline, including while another site is added.
++    // Keep the queue stable across rehashes and drain without recursion.
++    if (reads.draining || reads.active)
++        return;
++    Ref protectedThis { *this };
++    reads.draining = true;
++    while (!reads.active && !reads.waiting.isEmpty()) {
++        auto waiting = reads.waiting.takeFirst();
++        if (RefPtr manager = waiting.get()) {
++            reads.active = true;
++            manager->startRead(key);
++        }
++    }
++    reads.draining = false;
++    if (!reads.active)
++        m_reads.remove(key);
++}
++
 +// This storage queue serves many clients. Account each input once and
 +// let its completion return the bytes, independently of connection teardown.
 +bool CacheStorageRegistry::chargeInput(uint64_t connection, uint64_t bytes, Input kind)
 +{
-+    auto& inputs = kind == Input::Read ? m_readInputs : m_changeInputs;
++    constexpr uint64_t limit = 64 * 1024 * 1024;
++    if (kind == Input::Open && bytes > limit)
++        return false;
++    auto& inputs = inputsFor(kind);
 +    auto& pending = inputs.ensure(connection, [] { return InputCount { }; }).iterator->value;
 +    if (kind == Input::Read && pending.requests >= 1024)
 +        return false;
-+    if (pending.bytes >= 64 * 1024 * 1024 || bytes > std::numeric_limits<uint64_t>::max() - pending.bytes)
++    if (kind == Input::Open && pending.bytes > limit - bytes)
++        return false;
++    if (pending.bytes >= limit || bytes > std::numeric_limits<uint64_t>::max() - pending.bytes)
 +        return false;
 +    pending.bytes += bytes;
 +    ++pending.requests;
@@ -5034,7 +5259,7 @@ index 0c59691..13d8807 100644
 +
 +void CacheStorageRegistry::releaseInput(uint64_t connection, uint64_t bytes, Input kind)
 +{
-+    auto& inputs = kind == Input::Read ? m_readInputs : m_changeInputs;
++    auto& inputs = inputsFor(kind);
 +    auto it = inputs.find(connection);
 +    ASSERT(it != inputs.end() && it->value.bytes >= bytes && it->value.requests);
 +    it->value.bytes -= bytes;
@@ -5047,15 +5272,41 @@ index 0c59691..13d8807 100644
  {
      return m_caches.get(identifier);
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageRegistry.h b/Source/WebKit/NetworkProcess/storage/CacheStorageRegistry.h
-index 99b8833..6442a66 100644
+index 99b8833..fc90d02 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageRegistry.h
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageRegistry.h
-@@ -42,10 +42,23 @@ public:
+@@ -26,6 +26,10 @@
+ #pragma once
+ 
+ #include <WebCore/DOMCacheIdentifier.h>
++#if PLATFORM(THYLACINE)
++#include <WebCore/SecurityOriginData.h>
++#include <wtf/Deque.h>
++#endif
+ #include <wtf/CheckedPtr.h>
+ #include <wtf/TZoneMalloc.h>
+ #include <wtf/ThreadSafeRefCounted.h>
+@@ -34,6 +38,9 @@
+ namespace WebKit {
+ 
+ class CacheStorageCache;
++#if PLATFORM(THYLACINE)
++class CacheStorageManager;
++#endif
+ 
+ class CacheStorageRegistry : public ThreadSafeRefCounted<CacheStorageRegistry> {
+     WTF_MAKE_TZONE_ALLOCATED(CacheStorageRegistry);
+@@ -42,10 +49,46 @@ public:
  
      void registerCache(WebCore::DOMCacheIdentifier, CacheStorageCache&);
      void unregisterCache(WebCore::DOMCacheIdentifier);
 +#if PLATFORM(THYLACINE)
-+    enum class Input : uint8_t { Change, Read };
++    static WebCore::SecurityOriginData site(const WebCore::SecurityOriginData&);
++    void requestReadTurn(CacheStorageManager&);
++    void withdrawReadTurn(CacheStorageManager&);
++    void finishReadTurn(const WebCore::SecurityOriginData&);
++
++    enum class Input : uint8_t { Change, Read, Open };
 +    bool chargeInput(uint64_t connection, uint64_t bytes, Input = Input::Change);
 +    void releaseInput(uint64_t connection, uint64_t bytes, Input = Input::Change);
 +#endif
@@ -5064,10 +5315,28 @@ index 99b8833..6442a66 100644
  private:
      CacheStorageRegistry();
 +#if PLATFORM(THYLACINE)
++    struct SiteReads {
++        WTF_MAKE_STRUCT_TZONE_ALLOCATED(SiteReads);
++        Deque<WeakPtr<CacheStorageManager>> waiting;
++        bool active { false };
++        bool draining { false };
++    };
++    void runReads(const WebCore::SecurityOriginData&, SiteReads&);
++    HashMap<WebCore::SecurityOriginData, std::unique_ptr<SiteReads>> m_reads;
++
 +    struct InputCount {
 +        uint64_t bytes { 0 };
 +        unsigned requests { 0 };
 +    };
++    HashMap<uint64_t, InputCount>& inputsFor(Input kind)
++    {
++        if (kind == Input::Read)
++            return m_readInputs;
++        if (kind == Input::Open)
++            return m_openInputs;
++        return m_changeInputs;
++    }
++    HashMap<uint64_t, InputCount> m_openInputs;
 +    HashMap<uint64_t, InputCount> m_changeInputs;
 +    HashMap<uint64_t, InputCount> m_readInputs;
 +#endif
@@ -5236,7 +5505,7 @@ index cca4e75..f3ebc8a 100644
      Ref<MemoryStorageArea> clone() const;
  
 diff --git a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp
-index 1d6637c..8aad192 100644
+index 1d6637c..99618b1 100644
 --- a/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/NetworkStorageManager.cpp
 @@ -44,6 +44,9 @@
@@ -5275,16 +5544,20 @@ index 1d6637c..8aad192 100644
              }
              return shouldRemove;
          });
-@@ -786,11 +798,57 @@ OriginQuotaManager::Parameters NetworkStorageManager::originQuotaManagerParamete
+@@ -786,11 +798,61 @@ OriginQuotaManager::Parameters NetworkStorageManager::originQuotaManagerParamete
      return { roundedQuota, roundedStandardReportedQuota, WTF::move(increaseQuotaFunction), WTF::move(notifySpaceGrantedFunction) };
  }
  
 +// All names and ports of one website count together. Whatever is no website counts by itself.
 +static WebCore::SecurityOriginData countedAs(const WebCore::SecurityOriginData& topOrigin)
 +{
++#if PLATFORM(THYLACINE)
++    return CacheStorageRegistry::site(topOrigin);
++#else
 +    if (topOrigin.protocol() != "http"_s && topOrigin.protocol() != "https"_s)
 +        return topOrigin;
 +    return { "https"_s, WebCore::RegistrableDomain { topOrigin }.string(), std::nullopt };
++#endif
 +}
 +
 +Ref<OriginQuotaManager> NetworkStorageManager::acquireMemoryQuota(const WebCore::SecurityOriginData& topOrigin)
@@ -5333,7 +5606,7 @@ index 1d6637c..8aad192 100644
          auto originDirectory = originDirectoryPath(m_path, origin, m_salt);
          auto localStoragePath = LocalStorageManager::localStorageFilePath(m_customLocalStoragePath, origin);
          auto idbStoragePath = IDBStorageManager::idbStorageOriginDirectory(m_customIDBStoragePath, origin);
-@@ -800,7 +858,15 @@ CheckedRef<OriginStorageManager> NetworkStorageManager::originStorageManager(con
+@@ -800,7 +862,15 @@ CheckedRef<OriginStorageManager> NetworkStorageManager::originStorageManager(con
              if (connection)
                  IPC::Connection::send(*connection, Messages::NetworkProcessProxy::IncreaseQuota(sessionID, origin, identifier, currentQuota, currentUsage, requestedIncrease), 0);
          };
@@ -5350,7 +5623,7 @@ index 1d6637c..8aad192 100644
      }).iterator->value;
  
      if (shouldWriteOriginFile == ShouldWriteOriginFile::Yes)
-@@ -824,6 +890,9 @@ bool NetworkStorageManager::removeOriginStorageManagerIfPossible(const WebCore::
+@@ -824,6 +894,9 @@ bool NetworkStorageManager::removeOriginStorageManagerIfPossible(const WebCore::
      manager->deleteEmptyDirectory();
      deleteEmptyOriginDirectory(manager->path());
  
@@ -5360,7 +5633,7 @@ index 1d6637c..8aad192 100644
      m_originStorageManagers.remove(iterator);
      return true;
  }
-@@ -1887,6 +1956,14 @@ bool NetworkStorageManager::isSiteAllowedForConnection(IPC::Connection::UniqueID
+@@ -1887,6 +1960,14 @@ bool NetworkStorageManager::isSiteAllowedForConnection(IPC::Connection::UniqueID
  {
      assertIsCurrent(workQueue());
  
@@ -5375,7 +5648,7 @@ index 1d6637c..8aad192 100644
      if (!m_allowedSitesForConnections)
          return true;
  
-@@ -1911,6 +1988,7 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
+@@ -1911,6 +1992,7 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
  {
      assertIsCurrent(workQueue());
  
@@ -5383,7 +5656,7 @@ index 1d6637c..8aad192 100644
      // When storage blocking policy is AllowAll, third-party context will use non-partitioned storage,
      // but currently m_allowedSitesForConnections only tracks first-party sites, so we skip the check.
      auto isStorageBlockingPolicyAllowAll = [&]() {
-@@ -1921,6 +1999,7 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
+@@ -1921,6 +2003,7 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
  
      if (isStorageBlockingPolicyAllowAll())
          return true;
@@ -5391,7 +5664,7 @@ index 1d6637c..8aad192 100644
  
      return isSiteAllowedForConnection(connection.uniqueID(), site);
  }
-@@ -1928,6 +2007,10 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
+@@ -1928,6 +2011,10 @@ bool NetworkStorageManager::canConnectionAccessSiteForWebStorage(IPC::Connection
  void NetworkStorageManager::connectToStorageArea(IPC::Connection& connection, WebCore::StorageType type, StorageAreaMapIdentifier sourceIdentifier, std::optional<StorageNamespaceIdentifier> namespaceIdentifier, const WebCore::ClientOrigin& origin, CompletionHandler<void(std::optional<StorageAreaIdentifier>, HashMap<String, String>, uint64_t)>&& completionHandler)
  {
      ASSERT(!RunLoop::isMain());
@@ -5402,7 +5675,7 @@ index 1d6637c..8aad192 100644
      STORAGE_MESSAGE_CHECK_COMPLETION(canConnectionAccessSiteForWebStorage(connection, WebCore::RegistrableDomain { origin.topOrigin }), connection, completionHandler(std::nullopt, { }, StorageAreaBase::nextMessageIdentifier()));
  
      MESSAGE_CHECK_COMPLETION(isStorageTypeEnabled(connection, type), connection, completionHandler(std::nullopt, { }, StorageAreaBase::nextMessageIdentifier()));
-@@ -1969,6 +2052,10 @@ void NetworkStorageManager::connectToStorageAreaSync(IPC::Connection& connection
+@@ -1969,6 +2056,10 @@ void NetworkStorageManager::connectToStorageAreaSync(IPC::Connection& connection
  void NetworkStorageManager::cancelConnectToStorageArea(IPC::Connection& connection, WebCore::StorageType type, std::optional<StorageNamespaceIdentifier> namespaceIdentifier, const WebCore::ClientOrigin& origin)
  {
      assertIsCurrent(workQueue());
@@ -5413,7 +5686,7 @@ index 1d6637c..8aad192 100644
      STORAGE_MESSAGE_CHECK(canConnectionAccessSiteForWebStorage(connection, WebCore::RegistrableDomain { origin.topOrigin }), connection);
  
      auto iterator = m_originStorageManagers.find(origin);
-@@ -2027,6 +2114,14 @@ void NetworkStorageManager::setItem(IPC::Connection& connection, StorageAreaIden
+@@ -2027,6 +2118,14 @@ void NetworkStorageManager::setItem(IPC::Connection& connection, StorageAreaIden
  
      MESSAGE_CHECK_COMPLETION(isStorageAreaTypeEnabled(connection, storageArea->storageType()), connection, completionHandler(true, HashMap<String, String> { }));
  
@@ -5428,7 +5701,7 @@ index 1d6637c..8aad192 100644
      auto result = storageArea->setItem(connection.uniqueID(), implIdentifier, WTF::move(key), WTF::move(value), WTF::move(urlString));
      hasError = !result;
      if (hasError)
-@@ -2095,6 +2190,10 @@ void NetworkStorageManager::registerFileSystemHandleRecordsForOrigin(const WebCo
+@@ -2095,6 +2194,10 @@ void NetworkStorageManager::registerFileSystemHandleRecordsForOrigin(const WebCo
  void NetworkStorageManager::openDatabase(IPC::Connection& connection, const WebCore::IDBOpenRequestData& requestData)
  {
      auto origin = requestData.databaseIdentifier().origin();
@@ -5439,7 +5712,7 @@ index 1d6637c..8aad192 100644
      MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
      MESSAGE_CHECK(requestData.requestIdentifier().connectionIdentifier(), connection);
  
-@@ -2108,6 +2207,10 @@ void NetworkStorageManager::openDatabase(IPC::Connection& connection, const WebC
+@@ -2108,6 +2211,10 @@ void NetworkStorageManager::openDatabase(IPC::Connection& connection, const WebC
  void NetworkStorageManager::openDBRequestCancelled(IPC::Connection& connection, const WebCore::IDBOpenRequestData& requestData)
  {
      auto origin = requestData.databaseIdentifier().origin();
@@ -5450,7 +5723,7 @@ index 1d6637c..8aad192 100644
      MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
  
      protect(idbStorageManagerForOrigin(origin))->openDBRequestCancelled(requestData);
-@@ -2116,6 +2219,10 @@ void NetworkStorageManager::openDBRequestCancelled(IPC::Connection& connection,
+@@ -2116,6 +2223,10 @@ void NetworkStorageManager::openDBRequestCancelled(IPC::Connection& connection,
  void NetworkStorageManager::deleteDatabase(IPC::Connection& connection, const WebCore::IDBOpenRequestData& requestData)
  {
      auto origin = requestData.databaseIdentifier().origin();
@@ -5461,7 +5734,7 @@ index 1d6637c..8aad192 100644
      STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
      MESSAGE_CHECK(requestData.requestIdentifier().connectionIdentifier(), connection);
  
-@@ -2387,6 +2494,10 @@ void NetworkStorageManager::iterateCursor(IPC::Connection& connection, const Web
+@@ -2387,6 +2498,10 @@ void NetworkStorageManager::iterateCursor(IPC::Connection& connection, const Web
  
  void NetworkStorageManager::getAllDatabaseNamesAndVersions(IPC::Connection& connection, const WebCore::IDBResourceIdentifier& requestIdentifier, const WebCore::ClientOrigin& origin)
  {
@@ -5472,7 +5745,7 @@ index 1d6637c..8aad192 100644
      STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
      MESSAGE_CHECK(requestIdentifier.connectionIdentifier(), connection);
  
-@@ -2400,6 +2511,10 @@ void NetworkStorageManager::getAllDatabaseNamesAndVersions(IPC::Connection& conn
+@@ -2400,9 +2515,17 @@ void NetworkStorageManager::getAllDatabaseNamesAndVersions(IPC::Connection& conn
  
  void NetworkStorageManager::cacheStorageOpenCache(IPC::Connection& connection, const WebCore::ClientOrigin& origin, const String& cacheName, WebCore::DOMCacheEngine::CacheIdentifierCallback&& callback)
  {
@@ -5482,8 +5755,15 @@ index 1d6637c..8aad192 100644
 +#endif
      MESSAGE_CHECK_COMPLETION(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
  
++#if PLATFORM(THYLACINE)
++    protect(originStorageManager(origin, ShouldWriteOriginFile::Yes, ShouldUpdateOriginAccessTime::Yes)->cacheStorageManager(*m_cacheStorageRegistry, origin, m_queue.copyRef()))->openCache(connection.uniqueID(), cacheName, WTF::move(callback));
++#else
      protect(originStorageManager(origin, ShouldWriteOriginFile::Yes, ShouldUpdateOriginAccessTime::Yes)->cacheStorageManager(*m_cacheStorageRegistry, origin, m_queue.copyRef()))->openCache(cacheName, WTF::move(callback));
-@@ -2423,6 +2538,10 @@ void NetworkStorageManager::cacheStorageRemoveCache(IPC::Connection& connection,
++#endif
+ }
+ 
+ void NetworkStorageManager::cacheStorageRemoveCache(IPC::Connection& connection, WebCore::DOMCacheIdentifier cacheIdentifier, WebCore::DOMCacheEngine::RemoveCacheIdentifierCallback&& callback)
+@@ -2423,6 +2546,10 @@ void NetworkStorageManager::cacheStorageRemoveCache(IPC::Connection& connection,
  
  void NetworkStorageManager::cacheStorageAllCaches(IPC::Connection& connection, const WebCore::ClientOrigin& origin, uint64_t updateCounter, WebCore::DOMCacheEngine::CacheInfosCallback&& callback)
  {
@@ -5494,7 +5774,7 @@ index 1d6637c..8aad192 100644
      MESSAGE_CHECK_COMPLETION(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
  
      protect(originStorageManager(origin)->cacheStorageManager(*m_cacheStorageRegistry, origin, m_queue.copyRef()))->allCaches(updateCounter, WTF::move(callback));
-@@ -2462,6 +2581,10 @@ void NetworkStorageManager::cacheStorageDereference(IPC::Connection& connection,
+@@ -2462,6 +2589,10 @@ void NetworkStorageManager::cacheStorageDereference(IPC::Connection& connection,
  
  void NetworkStorageManager::lockCacheStorage(IPC::Connection& connection, const WebCore::ClientOrigin& origin)
  {
@@ -5505,7 +5785,7 @@ index 1d6637c..8aad192 100644
      STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
  
      protect(originStorageManager(origin)->cacheStorageManager(*m_cacheStorageRegistry, origin, m_queue.copyRef()))->lockStorage(connection.uniqueID());
-@@ -2469,6 +2592,10 @@ void NetworkStorageManager::lockCacheStorage(IPC::Connection& connection, const
+@@ -2469,6 +2600,10 @@ void NetworkStorageManager::lockCacheStorage(IPC::Connection& connection, const
  
  void NetworkStorageManager::unlockCacheStorage(IPC::Connection& connection, const WebCore::ClientOrigin& origin)
  {
@@ -5516,7 +5796,7 @@ index 1d6637c..8aad192 100644
      STORAGE_MESSAGE_CHECK(isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin.topOrigin }), connection);
  
      if (RefPtr cacheStorageManager = originStorageManager(origin)->existingCacheStorageManager())
-@@ -2484,7 +2611,17 @@ void NetworkStorageManager::cacheStorageRetrieveRecords(IPC::Connection& connect
+@@ -2484,7 +2619,17 @@ void NetworkStorageManager::cacheStorageRetrieveRecords(IPC::Connection& connect
      auto origin = cache->origin();
      MESSAGE_CHECK_COMPLETION(origin && isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin->topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
  
@@ -5534,7 +5814,7 @@ index 1d6637c..8aad192 100644
  }
  
  void NetworkStorageManager::cacheStorageRemoveRecords(IPC::Connection& connection, WebCore::DOMCacheIdentifier cacheIdentifier, WebCore::ResourceRequest&& request, WebCore::CacheQueryOptions&& options, WebCore::DOMCacheEngine::RecordIdentifiersCallback&& callback)
-@@ -2496,7 +2633,14 @@ void NetworkStorageManager::cacheStorageRemoveRecords(IPC::Connection& connectio
+@@ -2496,7 +2641,14 @@ void NetworkStorageManager::cacheStorageRemoveRecords(IPC::Connection& connectio
      auto origin = cache->origin();
      MESSAGE_CHECK_COMPLETION(origin && isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin->topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
  
@@ -5549,7 +5829,7 @@ index 1d6637c..8aad192 100644
  }
  
  void NetworkStorageManager::cacheStoragePutRecords(IPC::Connection& connection, WebCore::DOMCacheIdentifier cacheIdentifier, Vector<WebCore::DOMCacheEngine::CrossThreadRecord>&& records, WebCore::DOMCacheEngine::RecordIdentifiersCallback&& callback)
-@@ -2508,15 +2652,27 @@ void NetworkStorageManager::cacheStoragePutRecords(IPC::Connection& connection,
+@@ -2508,15 +2660,27 @@ void NetworkStorageManager::cacheStoragePutRecords(IPC::Connection& connection,
      auto origin = cache->origin();
      MESSAGE_CHECK_COMPLETION(origin && isSiteAllowedForConnection(connection.uniqueID(), WebCore::RegistrableDomain { origin->topOrigin }), connection, callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal)));
  
@@ -10583,10 +10863,10 @@ index 3c650b3..c147b25 100644
  
  void WebProcessPool::platformInvalidateContext()
 diff --git a/Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.cpp b/Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.cpp
-index 66e20a0..e490e0b 100644
+index 66e20a0..7085344 100644
 --- a/Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.cpp
 +++ b/Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.cpp
-@@ -32,6 +32,12 @@
+@@ -32,6 +32,14 @@
  #include "NetworkStorageManagerMessages.h"
  #include "WebCacheStorageProvider.h"
  #include "WebProcess.h"
@@ -10594,12 +10874,14 @@ index 66e20a0..e490e0b 100644
 +#include "SizeInMemory.h"
 +#include <WebCore/CacheQueryOptions.h>
 +#include <wtf/CheckedArithmetic.h>
++#include <wtf/NeverDestroyed.h>
 +#include <wtf/RunLoop.h>
++#include <wtf/WorkQueue.h>
 +#endif
  #include <wtf/MainThread.h>
  #include <wtf/NativePromise.h>
  
-@@ -85,17 +91,134 @@ auto WebCacheStorageConnection::retrieveCaches(const WebCore::ClientOrigin& orig
+@@ -85,17 +93,146 @@ auto WebCacheStorageConnection::retrieveCaches(const WebCore::ClientOrigin& orig
  
  auto WebCacheStorageConnection::retrieveRecords(WebCore::DOMCacheIdentifier cacheIdentifier, WebCore::RetrieveRecordsOptions&& options) -> Ref<RetrieveRecordsPromise>
  {
@@ -10614,6 +10896,14 @@ index 66e20a0..e490e0b 100644
 +}
 +
 +#if PLATFORM(THYLACINE)
++// Share a serial dispatcher across both kinds of reply and all caller threads.
++// A worker may have to answer a fetch while the page is in a dialog.
++static WorkQueue& cacheStorageReplyQueue()
++{
++    static NeverDestroyed<Ref<WorkQueue>> queue { WorkQueue::create("org.webkit.CacheStorageReplies"_s) };
++    return queue.get().get();
+ }
+ 
 +// Both windows keep waiting requests in this process. Each accepted
 +// operation owns a reference through its reply, even after navigation.
 +template<typename Promise, typename Send>
@@ -10621,7 +10911,7 @@ index 66e20a0..e490e0b 100644
 +{
 +    typename Promise::Producer producer;
 +    auto promise = producer.promise();
-+    bool start = false;
++    RefPtr<IPC::Connection> start;
 +    {
 +        Locker locker { m_connectionLock };
 +        if (!m_connection) {
@@ -10631,33 +10921,36 @@ index 66e20a0..e490e0b 100644
 +        if (m_connectedIdentifierCounters.add(identifier).isNewEntry)
 +            RefPtr { m_connection }->send(Messages::NetworkStorageManager::CacheStorageReference(identifier), 0);
 +        auto& window = kind == Kind::Read ? m_reads : m_changes;
-+        start = window.waiting.isEmpty() || kind == Kind::Change;
++        if (window.waiting.isEmpty() || kind == Kind::Change)
++            start = m_connection;
 +        window.waiting.append(Pending { identifier, bytes, [kind, identifier, bytes, send = WTF::move(send), producer = WTF::move(producer)](WebCacheStorageConnection& owner, IPC::Connection* channel) mutable {
 +            if (!channel) {
 +                producer.reject(WebCore::DOMCacheEngine::Error::Internal);
 +                return;
 +            }
 +            auto reply = send(*channel);
-+            reply->whenSettled(RunLoop::mainSingleton(), [protectedThis = Ref { owner }, channel = Ref { *channel }, kind, identifier, bytes, producer = WTF::move(producer)](auto&& result) mutable {
++            reply->whenSettled(cacheStorageReplyQueue(), [protectedThis = Ref { owner }, channel = Ref { *channel }, kind, identifier, bytes, producer = WTF::move(producer)](auto&& result) mutable {
 +                protectedThis->completed(channel.get(), kind, identifier, bytes);
 +                producer.settle(WTF::move(result));
 +            });
 +        } });
 +    }
 +    if (start)
-+        callOnMainRunLoop([protectedThis = Ref { *this }, kind] { protectedThis->sendPending(kind); });
++        sendPending(kind, *start);
 +    return promise;
 +}
 +
-+void WebCacheStorageConnection::sendPending(Kind kind)
++// The caller pins the channel. Claim each operation under the lock, including
++// the turn for a change, then encode and send without holding the lock.
++void WebCacheStorageConnection::sendPending(Kind kind, IPC::Connection& channel)
 +{
-+    ASSERT(RunLoop::isMain());
 +    constexpr uint64_t limit = 16 * 1024 * 1024;
 +    for (;;) {
-+        RefPtr<IPC::Connection> channel;
 +        std::optional<Pending> next;
 +        {
 +            Locker locker { m_connectionLock };
++            if (m_connection.get() != &channel)
++                return;
 +            auto& window = kind == Kind::Read ? m_reads : m_changes;
 +            if (window.waiting.isEmpty() || (kind == Kind::Read && window.active >= 64))
 +                return;
@@ -10672,7 +10965,6 @@ index 66e20a0..e490e0b 100644
 +            }
 +            if (window.active && (window.bytes >= limit || it->bytes > limit - window.bytes))
 +                return;
-+            channel = m_connection;
 +            next.emplace(WTF::move(*it));
 +            window.waiting.remove(it);
 +            window.bytes += next->bytes;
@@ -10680,13 +10972,13 @@ index 66e20a0..e490e0b 100644
 +            if (kind == Kind::Change)
 +                m_activeChanges.add(next->identifier);
 +        }
-+        next->dispatch(*this, channel.get());
++        next->dispatch(*this, &channel);
 +    }
- }
- 
++}
++
 +void WebCacheStorageConnection::completed(IPC::Connection& channel, Kind kind, WebCore::DOMCacheIdentifier identifier, uint64_t bytes)
 +{
-+    ASSERT(RunLoop::isMain());
++    assertIsCurrent(cacheStorageReplyQueue());
 +    {
 +        Locker locker { m_connectionLock };
 +        if (m_connection.get() != &channel)
@@ -10696,9 +10988,11 @@ index 66e20a0..e490e0b 100644
 +        window.bytes -= bytes;
 +        if (kind == Kind::Change)
 +            m_activeChanges.remove(identifier);
++        // Keep the identity check and the last release in the same critical section.
++        if (m_connectedIdentifierCounters.remove(identifier))
++            channel.send(Messages::NetworkStorageManager::CacheStorageDereference(identifier), 0);
 +    }
-+    dereference(identifier);
-+    sendPending(kind);
++    sendPending(kind, channel);
 +}
 +
 +#endif
@@ -10734,7 +11028,7 @@ index 66e20a0..e490e0b 100644
  }
  
  void WebCacheStorageConnection::reference(WebCore::DOMCacheIdentifier cacheIdentifier)
-@@ -143,11 +266,30 @@ void WebCacheStorageConnection::updateQuotaBasedOnSpaceUsage(const WebCore::Clie
+@@ -143,11 +280,30 @@ void WebCacheStorageConnection::updateQuotaBasedOnSpaceUsage(const WebCore::Clie
  
  void WebCacheStorageConnection::networkProcessConnectionClosed()
  {
@@ -10766,7 +11060,7 @@ index 66e20a0..e490e0b 100644
  
  }
 diff --git a/Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.h b/Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.h
-index 2dbd13e..86a4aea 100644
+index 2dbd13e..6b94c0d 100644
 --- a/Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.h
 +++ b/Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.h
 @@ -29,6 +29,10 @@
@@ -10797,7 +11091,7 @@ index 2dbd13e..86a4aea 100644
 +        unsigned active { 0 };
 +    };
 +    template<typename Promise, typename Send> Ref<Promise> enqueue(Kind, WebCore::DOMCacheIdentifier, uint64_t, Send&&);
-+    void sendPending(Kind);
++    void sendPending(Kind, IPC::Connection&);
 +    void completed(IPC::Connection&, Kind, WebCore::DOMCacheIdentifier, uint64_t);
 +    Window m_changes WTF_GUARDED_BY_LOCK(m_connectionLock);
 +    Window m_reads WTF_GUARDED_BY_LOCK(m_connectionLock);

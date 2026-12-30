@@ -64,10 +64,24 @@ index f4b97e5..c1acbad 100644
      static double lastTime = 0;
      double currentTimeNow = currentTime();
 diff --git a/Source/WTF/wtf/FileSystem.cpp b/Source/WTF/wtf/FileSystem.cpp
-index 7771695..4986101 100644
+index 7771695..2137cc3 100644
 --- a/Source/WTF/wtf/FileSystem.cpp
 +++ b/Source/WTF/wtf/FileSystem.cpp
-@@ -386,6 +386,35 @@ void finalizeMappedFileData(MappedFileData& mappedFileData, size_t bytesSize)
+@@ -153,8 +153,13 @@ typename std::time_t toTimeT(FileTimeType fileTime)
+ 
+ static WallTime toWallTime(std::filesystem::file_time_type fileTime)
+ {
++#if PLATFORM(THYLACINE)
++    // Keep stat's whole second, including before the epoch, without sampling either clock.
++    return WallTime::fromRawSeconds(std::chrono::floor<std::chrono::seconds>(std::chrono::file_clock::to_sys(fileTime)).time_since_epoch().count());
++#else
+     // FIXME: Use std::chrono::file_clock::to_sys() once we can use C++20.
+     return WallTime::fromRawSeconds(toTimeT(fileTime));
++#endif
+ }
+ 
+ #endif // HAVE(STD_FILESYSTEM) || HAVE(STD_EXPERIMENTAL_FILESYSTEM)
+@@ -386,6 +391,35 @@ void finalizeMappedFileData(MappedFileData& mappedFileData, size_t bytesSize)
  #endif
  }
  
@@ -103,7 +117,7 @@ index 7771695..4986101 100644
  MappedFileData mapToFile(const String& path, size_t bytesSize, NOESCAPE const Function<void(const Function<bool(std::span<const uint8_t>)>&)>& apply, FileHandle* outputHandle)
  {
      auto mappedFile = createMappedFileData(path, bytesSize, outputHandle);
-@@ -403,6 +432,7 @@ MappedFileData mapToFile(const String& path, size_t bytesSize, NOESCAPE const Fu
+@@ -403,6 +437,7 @@ MappedFileData mapToFile(const String& path, size_t bytesSize, NOESCAPE const Fu
  
      return mappedFile;
  }
@@ -111,7 +125,7 @@ index 7771695..4986101 100644
  
  static Salt makeSalt()
  {
-@@ -837,17 +867,15 @@ String pathByAppendingComponents(StringView path, std::span<const StringView> co
+@@ -837,17 +872,15 @@ String pathByAppendingComponents(StringView path, std::span<const StringView> co
  String createTemporaryDirectory()
  {
      std::error_code ec;
