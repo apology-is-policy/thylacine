@@ -202,6 +202,10 @@ line, the polarity and the key from that node (I-15): the child whose `linux,cod
   it. Once a shutdown has begun, only the button brings another try. While none has, a shell may still
   begin one.
 
+**The uConsole's button cuts the power by itself.** Held for about six seconds it ends whatever runs, with no program of ours, and the unit
+stays off (seen once, 2026-12-30: the operator's estimate, and a film of the HDMI output). That is a power cut, for which section 10 is
+there, and no shutdown. A short press reaches nobody yet.
+
 **On a machine without a button it keeps the shutdown alone.** `fshalt` asks for a keeper, and where nobody can read the button yet (the uConsole's
 hangs on its power chip) there would be none. The warden starts the same program there under the name `thylacine,shutdown`, which no node of a tree
 can ask for, with `CAP_POWER` and `CAP_TCB_DIAL` and no hardware at all; the driver refuses to start with any. A program's request is carried through as

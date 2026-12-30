@@ -27,6 +27,11 @@ const MINUTE: u64 = 60 * SECOND;
 /// Who vouches gives away how long an answer took that was longer than this and than any before it, for somebody else to say: a firmware that is silent for
 /// too long ends the word, so it should be known how near it comes to that.
 const SLOW: u64 = SECOND / 10;
+/// How far apart the two answers are, at the least, that the word for the slot rests on. It is what a card has to be left alone for when its
+/// signals move.
+const SETTLE: u64 = SECOND / 200;
+/// Where the measured rate stands: the one word that differs from second to second on a good board.
+const RATE: usize = 11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Task {
@@ -141,6 +146,24 @@ fn vouch(text: &[u32]) -> Option<[u8; SIZE]> {
     Observation::from_reply(text)?.record(CONTROLLER as u64, SlotState::ResetAndSettled3v3, Some(PROFILE))
 }
 
+/// The same but for the rate, which only has to stay between the bounds.
+fn unmoved(first: &[u32; QUERY.len()], text: &[u32; QUERY.len()]) -> bool {
+    first.iter().zip(text).enumerate().all(|(at, (a, b))| at == RATE || a == b)
+}
+
+/// What came in place of the answer that was wanted.
+fn explain(answer: &Result<[u32; QUERY.len()], NoAnswer>, w: &mut impl World) {
+    match answer {
+        Ok(text) => tell(w, text),
+        Err(e) => {
+            if let Some(text) = &e.text {
+                tell(w, text);
+            }
+            w.say(format_args!("{e}"));
+        }
+    }
+}
+
 /// Runs to its end. False when something was wrong.
 pub fn own<M: Mail, W: World>(task: Task, mail: &mut Channel<M>, w: &mut W) -> bool {
     let text = match ask(mail) {
@@ -163,8 +186,6 @@ pub fn own<M: Mail, W: World>(task: Task, mail: &mut Channel<M>, w: &mut W) -> b
 }
 
 fn look<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: &mut W) -> bool {
-    /// Where the measured rate stands: the one word that differs from second to second on a good board.
-    const RATE: usize = 11;
     tell(w, &first);
     w.say(format_args!("this answer {}", if vouch(&first).is_some() { "fits, and says nothing of a card" } else { "does not fit: no card with it" }));
     if !w.ready() {
@@ -213,6 +234,23 @@ fn hold<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: 
         return false;
     };
     tell(w, &first);
+    // A switch that was thrown just before the first answer has not settled, and one that is being thrown shows in the second. What was before
+    // the first one, no answer says.
+    let mut took = mail.took();
+    let next = w.now() + SETTLE;
+    while w.now() < next {
+        if w.wait(next) == Event::Gone {
+            return true;
+        }
+    }
+    let again = ask(mail);
+    if !again.as_ref().is_ok_and(|text| unmoved(&first, text) && vouch(text) == Some(record)) {
+        w.take_back();
+        explain(&again, w);
+        w.say(format_args!("the second answer is not the first one. {UNVERIFIED}"));
+        return false;
+    }
+    took = took.max(mail.took());
     if !w.record(&record) || !w.ready() {
         w.take_back();
         w.say(format_args!("the record is not taken. {UNVERIFIED}"));
@@ -220,7 +258,6 @@ fn hold<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: 
     }
     let mut longest = SLOW;
     loop {
-        let took = mail.took();
         if took > longest {
             longest = took;
             w.slowest(took.div_ceil(1_000_000));
@@ -239,18 +276,11 @@ fn hold<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: 
         let answer = ask(mail);
         if !answer.as_ref().is_ok_and(|text| vouch(text) == Some(record)) {
             w.take_back();
-            match answer {
-                Ok(text) => tell(w, &text),
-                Err(e) => {
-                    if let Some(text) = &e.text {
-                        tell(w, text);
-                    }
-                    w.say(format_args!("{e}"));
-                }
-            }
+            explain(&answer, w);
             w.say(format_args!("the slot is not what it was, so the card's server has to end"));
             return false;
         }
+        took = mail.took();
         if event == Event::Asked && !w.same() {
             return true;
         }

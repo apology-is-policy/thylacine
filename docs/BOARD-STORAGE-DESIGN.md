@@ -233,6 +233,12 @@ where the switch stands now and nothing about the card. That the firmware has ju
 observation: the firmware may have moved the switch afterwards. The sentence is *SD signalling or card reset state unverified. Card boot disabled.*
 It says nothing of buttons, for none of them is known to take the slot's power away.
 
+**Two answers stand behind the word** (Astra, 2076; 2026-12-31). A switch that was thrown just before the first answer has not settled. So the owner waits 5 ms
+behind a good answer, asks once more, and gives the record away only when the second one is good too and says the same, word for word but
+for the measured rate, which has to lie between the bounds. Whatever else comes, silence among it, is no word: the stdout is closed, the second answer is
+said, and the sentence above with it. This is a guard for what happens *while* the owner asks. It proves nothing about the time before the first
+answer, and the two prerequisites (the clock's bounds, the card at 3.3 V since its reset) are as open as they were.
+
 **The owner.** It holds the page of the mailbox (0xfe00b000, which the second window of the USB controller shares, and no other driver gets) and one page of the memory for devices.
 It asks Astra's four questions in one text, by `usr/lib/vcmail`: one at a time, three seconds for an answer (section 12), and after a question without a good answer the page is the firmware's
 and nothing is asked any more. A good answer goes to the Warden as one record of 16 bytes over a pipe that it was born with (`EMC1`, the controller's address, U,
@@ -267,7 +273,8 @@ card is no such card: it ran at 1.8 V there.
 
 **Tests.** `tools/test-mailbox.py` has the channel over a made-up firmware. QEMU's firmware knows the state of the clock, and leaves the measured rate and both
 questions about the selector without an answer (QEMU 10.0), so there the owner has to refuse: that is its test in a guest. A good answer comes from a
-made-up firmware, on the host and in a guest (`usr/board-owner/examples/qemu-owner`). None has been seen on the unit yet.
+made-up firmware, on the host and in a guest (`usr/board-owner/examples/qemu-owner`). On the unit all 60 answers of step 1 were good ones
+(2026-12-30): 99,997,560 to 100,010,744 Hz, and the selector an output, not inverted, low. Nobody has given a record away there yet.
 
 **Open.** The reason for the clock's bounds (above).
 

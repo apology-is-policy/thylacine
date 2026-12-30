@@ -43,8 +43,9 @@ The read rehearsal bypasses it. A physical comparison still needs independent sl
 
 [[sub-warden]] starts it with the mailbox's page, 4 KiB for devices, and one word behind the grant.
 
-- `record=3`: it asks once and says the four answers. When they are good it writes the 16 bytes of [[sub-emc1]] to descriptor 3, closes
-  that, and says `READY`. It asks again a second behind each answer, and at once for a `?` on stdin, which a good answer turns into `SAME`.
+- `record=3`: it asks once and says the four answers. When they are good it waits 5 ms and asks once more. Only when the second answer is good too, and the same
+  but for the measured rate, it writes the 16 bytes of [[sub-emc1]] to descriptor 3, closes
+  that, and says `READY`. A switch that moves while it asks shows there; what was before the first answer, nothing here says. It asks again a second behind each answer, and at once for a `?` on stdin, which a good answer turns into `SAME`.
 - `ask-only`: it says the answers of a minute, those that are not good too, and vouches for nothing. This is meant for the first start of the unit.
 
 **Its word holds as long as its stdout is open.** An answer that does not fit, or none, closes stdout before a sentence goes to the
@@ -167,7 +168,7 @@ firmware that changes the clock between two questions is found late.
 
 `usr/board-read` starts its Warden with `card-notice=none`, in so many words: it has nobody to tell of the card's end, and a Warden that is told nothing is to refuse a card (`docs/BOARD-CARD-LOSS.md`).
 
-`tools/test-board-owner.py --mutants`: 15 tests over the real channel and the real record and nine of the made-up firmware, 100 planted faults. On the emulated Pi 4 fifteen starts of b331ab159 (2026-12-29, 11:56Z to 12:00Z), with the archives that `tools/board-read-ramfs.py` made, were as they have to be, and the thirteen over a card left its bytes as they were. `late-after=2`: answers of 2.5 s are good, the comparison is right, and the thread names the one that was longer than any before (2501 ms). `silent-after=3`: the server is stopped at 6.1 s of the start.
+`tools/test-board-owner.py --mutants`: 26 tests over the real channel and the real record, nine of them of the made-up firmware, 114 planted faults. The second answer in front of the word (2026-12-31) has not run in a guest yet; what follows is from before it. On the emulated Pi 4 fifteen starts of b331ab159 (2026-12-29, 11:56Z to 12:00Z), with the archives that `tools/board-read-ramfs.py` made, were as they have to be, and the thirteen over a card left its bytes as they were. `late-after=2`: answers of 2.5 s are good, the comparison is right, and the thread names the one that was longer than any before (2501 ms). `silent-after=3`: the server is stopped at 6.1 s of the start.
 A rehearsal is of the packer's files. A plain `cargo build` of these programs reads the counter without ISB outside the device clock, so it makes other programs than the unit would run.
 `tools/board-owner-boots.py`: the whole system on the emulated Pi 4 over a card that is written to, this example as the owner and `qemu-owner-card` as the Warden ([[sub-warden]]), one start a call and a chain of them over one card. `late` and `last` have to
 run on; in `high`, `silent`, `stuck`, `panel`, `panel-stuck` and `killed` the word ends while a program writes. The sentence has to come within a bound from what the example says of the cause (1 s, 5 s, 11 s), from the panel's end (5 s) and from the Warden's end (2 s), and the image is not written behind it.
@@ -176,7 +177,8 @@ The whole chain of eight passed on 2026-12-29 with the tools of 8402d7026, each 
 Its own test, `tools/test-board-owner-boots.py --mutants`, needs no guest: 290 cases with QEMU made up, 218 faults planted in the driver. Under a panel over a full log the owner is ended before it has said a word (seen 2026-12-29): there the Warden's reason stands for its word.
 `warden-dies`: the Warden ends in the middle of partition 3, the read under way fails with -5, and neither of the two is left, seen before the session was closed. The same over the card's server of f1ed34b38, which knows no pipe: it reads on, the reader finds it for the whole of its five seconds and says so.
 `tools/test-board-first.py --mutants`: 7 tests of the first program, 17 planted faults. The image that only asks was started once on
-the emulated Pi 4 (2026-12-29, 3e7e6812f): 60 answers in 59 s, refused as not fitting, the Warden ended with 0, and the last line came. Never on a board.
+the emulated Pi 4 (2026-12-29, 3e7e6812f): 60 answers in 59 s, refused as not fitting, the Warden ended with 0, and the last line came.
+**On the uConsole (2026-12-30, 76955c6b7, read from the film of its HDMI output):** the clock is on, its measured rate 100010744 Hz in the first answer and between 99997560 and 100010744 Hz over the minute, the selector's pin an output with polarity 0 at level 0, which is 3.3 V in the board's tree. 60 answers in 59 s, none that differs from the first in anything but the rate, 1191 us for the slowest. The answer fits; it says nothing of a card, and no voltage was measured.
 `tools/test-board-read.py --mutants`: 20 tests of the reader, one over a card of 4 GiB that the maker made, 77 planted faults.
 The maker test also checks the 4096 MiB default against the explicit size.
 On the emulated Pi 4 at `2377f7151` the reader accepted 234 locations and

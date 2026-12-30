@@ -138,7 +138,7 @@ of 64 stores.
 
 ## Caveats
 
-No board has run this yet. That this firmware gives a picture to a kernel that asks, and that it scales one, is not shown by anything that we have read.
+One board has run this, once: the uConsole's CM4, 2026-12-30, 76955c6b7. Its firmware gave the picture, scaled it by 1.366 on 1920 x 1080 with a black border around it, and took the colours as they are written (BOARD-SCREEN-DESIGN 8b). Nothing went wrong there, so what the painter does at a crash or without an answer is shown by the emulator and the host test alone.
 
 ## Provenance
 
