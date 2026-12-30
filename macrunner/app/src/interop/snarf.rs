@@ -21,6 +21,14 @@ pub trait Pasteboard: Send + Sync {
     fn can_set(&self) -> bool {
         true
     }
+    /// The pasteboard's change count, or 0 when it is not known. Every copy raises it, and a `set_text` by
+    /// one. So whoever asks sees that there is another text without a look at it, which macOS may ask the
+    /// person about. A `text` that is asked for afterwards is no older than what was counted. The count may be
+    /// 0 also when a `text` brought none by that count, until the next copy: one that comes later does not
+    /// raise it, and somebody else may have the count with none.
+    fn count(&self) -> i64 {
+        0
+    }
     /// Replace what the pasteboard holds with `text`, whatever is no UTF-8 in it replaced. False when
     /// the pasteboard refused it or did not answer. It does not wait for a `text` that stands.
     fn set_text(&self, text: &[u8]) -> bool;
@@ -34,7 +42,7 @@ pub struct Question {
     /// A change count whose text is not asked for, and the errno that is said instead. One that was
     /// refused is asked for all the same when macOS would no longer ask or deny.
     pub skip: Option<(i64, u32)>,
-    /// The change count of the last text that is known to have been set, or 0.
+    /// A change count that the pasteboard is known to have reached, or 0.
     pub since: i64,
 }
 
@@ -144,23 +152,28 @@ pub fn set_on(pb: &NSPasteboard, text: &str) -> Option<i64> {
 }
 
 /// A pasteboard that is a string, for a test that must not touch the person's pasteboard.
-pub struct MemoryPasteboard(Mutex<String>);
+pub struct MemoryPasteboard(Mutex<(String, i64)>);
 
 impl MemoryPasteboard {
     pub fn new(text: &str) -> MemoryPasteboard {
-        MemoryPasteboard(Mutex::new(text.to_string()))
+        MemoryPasteboard(Mutex::new((text.to_string(), 1)))
     }
 }
 
 impl Pasteboard for MemoryPasteboard {
     fn text(&self, _: usize, _: u64) -> Result<Vec<u8>, u32> {
-        let text = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(text.clone().into_bytes())
+        let has = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(has.0.clone().into_bytes())
+    }
+
+    fn count(&self) -> i64 {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).1
     }
 
     fn set_text(&self, text: &[u8]) -> bool {
         let text = String::from_utf8_lossy(text).into_owned();
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = text;
+        let mut has = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *has = (text, has.1 + 1);
         true
     }
 }

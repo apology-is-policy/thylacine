@@ -103,6 +103,7 @@ MUTANTS=[
  ('rest-in-one-hold','burrow','            if (upto < hi) {\n','            if (false) {\n','alone',LEAVES),
  ('rest-takes-what-lies-between','burrow','made_piece(m, v, vaddr, end) != ours) break;\n','false) break;\n','siblings','is gone|would not go|a piece of what it made is left'),
  ('fork-keeps-a-leaf','burrow','    (void)mmu_clear_user_range(as, at + (u64)(from - slot) * PAGE_SIZE, *stop, c);\n','','siblings','outlived the fork|writes into a page that a fork shares'),
+ ('a-written-block-goes-back-unwiped','burrow','        free_pages_in_turns(v->pages, v->order);\n','        free_pages_unwritten(v->pages, v->order);\n','alone','goes back unwiped and was written to'),
 ]
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--logs',type=Path,required=True);p.add_argument('--sanitize',action='store_true');p.add_argument('--mutants',action='store_true')

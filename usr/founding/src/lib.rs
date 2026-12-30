@@ -1,13 +1,20 @@
 //! What /bin/founding asks and says (docs/FIRST-START.md section 4), and how login shows the phrase
 //! that a recovery gives. The console and corvus are behind traits, so it all runs on a host too.
+//! A screen with room for it has a page for each question (page.rs); on a line they run down.
 #![no_std]
 
 extern crate alloc;
+
+use alloc::format;
 
 use corvus::founding::{user_name_ok, MAX_NEW_USER_LEN, STEP_BEGIN, STEP_COMMIT};
 pub use corvus::recover;
 pub use corvus::secret::Secret;
 use corvus::MAX_PASS_LEN;
+use page::{Ink, Page, Size, QUESTION, STEPS};
+
+pub mod page;
+
 use corvus_crypto::{wipe, BIP39_MAX_WORD_LEN, RECOVERY_PHRASE_MAX, RECOVERY_WORD_COUNT as WORDS};
 
 /// What login and /bin/founding write to the log when the person can answer them: the system has started. The
@@ -35,11 +42,35 @@ const WELCOME: &str = "
 
 ";
 
+const WELCOME_PAGE: &[Said] = &[
+    (
+        Ink::Plain,
+        "This system has no owner yet. Answer four questions and it is yours. \
+         Nothing you type here leaves this machine.\n\n",
+    ),
+    (
+        Ink::Quiet,
+        "If you were asked before and wrote down a recovery phrase, throw it away: \
+         you get a new one now.\n\n",
+    ),
+    (Ink::Plain, "What name do you want to log in with?\n"),
+    (Ink::Quiet, "Letters, digits and . _ -\n\n"),
+];
+
 const PASSPHRASE: &str = "
   Now a passphrase, at least 8 characters long. It locks your files: without it,
   or the recovery phrase that comes next, nobody can read them, you included.
 
 ";
+
+const PASSPHRASE_PAGE: &[Said] = &[
+    (
+        Ink::Plain,
+        "It locks your files: without it, or the recovery phrase that comes later, \
+         nobody can read them, you included.\n\nAt least 8 characters.",
+    ),
+    (Ink::Quiet, UNSEEN),
+];
 
 const ADMIN_KEY: &str = "
   A second key, if you want one. With it you can act on the whole system from a
@@ -53,6 +84,30 @@ const ADMIN_KEY: &str = "
 
 ";
 
+const ADMIN_KEY_PAGE: &[Said] = &[
+    (
+        Ink::Plain,
+        "With it you can act on the whole system from a shell: change files that are \
+         not yours, end any program, switch the machine off. The command for that is \
+         `imperium`. It asks for this key after you press Ctrl-Alt-F10. Do not type \
+         the key without pressing those first: a program can draw the same question, \
+         and only the system answers those keys.\n\n",
+    ),
+    (
+        Ink::Quiet,
+        "This version of the system can neither add the key later nor change it.\n\n",
+    ),
+    (Ink::Plain, "Press Enter to go without one."),
+    (Ink::Quiet, UNSEEN),
+];
+
+const AGAIN_PAGE: &[Said] = &[
+    (Ink::Plain, "The same once more, to see that it is what you meant.\n"),
+    (Ink::Quiet, UNSEEN),
+];
+
+const UNSEEN: &str = "What you type is not shown.\n\n";
+
 const PHRASE: &str = "
   Your recovery phrase. If you forget the passphrase, these 24 words are the
   only way back to your files. Write them down on paper, with their numbers, and
@@ -60,10 +115,63 @@ const PHRASE: &str = "
 
 ";
 
+const PHRASE_PAGE: &str = "If you forget the passphrase, these 24 words are the only way back to \
+    your files. Write them down on paper, with their numbers, and keep them safe. They are shown \
+    only now and are kept nowhere.\n\n";
+
+const THE_PHRASE: &str = "Your recovery phrase";
+const WRITTEN: &str = "Press Enter when you have written them down. ";
+const TWO_WORDS: &str = "Two of the words, to see that they are written down.";
+const ALL_AGAIN: &str = "An empty line shows them all again.";
+const HERE_AGAIN: &str = "Here they are again.";
+const ANOTHER_WORD: &str =
+    "That is another word than the one you were shown. Here they are again.";
+
 const NOT_SAVED: &str = "
   This system did not say that it was saved. If the questions come again, the
   phrase you wrote down is worth nothing.
 ";
+
+/// A piece of a page's text and how it is written.
+type Said = (Ink, &'static str);
+
+/// Something that is asked for: what a line says of it, once, and what stands before each answer
+/// there; and its page. Neither the prompt nor the page of one that is not `shown` shows the answer.
+struct Question {
+    line: &'static str,
+    prompt: &'static str,
+    step: usize,
+    title: &'static str,
+    page: &'static [Said],
+    shown: bool,
+}
+
+const NAME: Question = Question {
+    line: WELCOME,
+    prompt: "name: ",
+    step: 1,
+    title: "Welcome to Thylacine",
+    page: WELCOME_PAGE,
+    shown: true,
+};
+const PASS: Question = Question {
+    line: PASSPHRASE,
+    prompt: "passphrase (not shown): ",
+    step: 2,
+    title: "Your passphrase",
+    page: PASSPHRASE_PAGE,
+    shown: false,
+};
+const KEY: Question = Question {
+    line: ADMIN_KEY,
+    prompt: "second key (not shown), or Enter for none: ",
+    step: 3,
+    title: "A second key, if you want one",
+    page: ADMIN_KEY_PAGE,
+    shown: false,
+};
+/// Before an answer on a page.
+const MARK: &str = "> ";
 
 pub enum Line {
     Whole,
@@ -74,6 +182,8 @@ pub enum Line {
 
 pub trait Terminal {
     fn say(&mut self, text: &[u8]);
+    /// How large the screen is on which a page is shown. None: the text runs down a line.
+    fn screen(&mut self) -> Option<Size>;
     /// Say `prompt` and read one line in place of what is in `into`. When it is not to be
     /// `shown`, that holds from before the prompt.
     fn ask(&mut self, prompt: &[u8], shown: bool, into: &mut Secret) -> Line;
@@ -130,50 +240,75 @@ pub fn run(m: &mut impl Machine) -> bool {
     let stop = match converse(m) {
         Ok(name) => {
             m.say(WIPE);
-            m.say(b"\n  This system is yours, ");
-            m.say(&name);
-            m.say(b". Log in with your passphrase.\n");
+            let name = core::str::from_utf8(&name).unwrap_or("");
+            if let Some(size) = m.screen() {
+                // The login's page leaves it there.
+                let text = format!("This system is yours, {name}. Log in with your passphrase.");
+                m.say(page::under_the_login(size, Ink::Plain, &[&text]).text());
+            } else {
+                m.say(b"\n  This system is yours, ");
+                m.say(name.as_bytes());
+                m.say(b". Log in with your passphrase.\n");
+            }
             return true;
         }
         Err(stop) => stop,
     };
     m.say(WIPE);
     if let Stop::Failed(why) = stop {
-        m.say(why.as_bytes());
-        m.ask(
-            b"\nPress Enter to go on. ",
-            true,
-            &mut Secret::with_room(MAX_PASS_LEN),
-        );
+        let mut enter = Secret::with_room(MAX_PASS_LEN);
+        if let Some(size) = m.screen() {
+            let page = Page::new(size, QUESTION, |page| {
+                page.band(0);
+                page.retell(Ink::Wrong, why);
+                page.gap();
+                page.place();
+            });
+            m.say(page.text());
+            m.ask(&page.prompt(0, Ink::Plain, "Press Enter to go on. "), true, &mut enter);
+        } else {
+            m.say(why.as_bytes());
+            m.ask(b"\nPress Enter to go on. ", true, &mut enter);
+        }
     }
     false
 }
 
+/// What is done while the person waits.
+fn meanwhile(m: &mut impl Machine, step: usize, title: &str, more: &str, line: &str) {
+    match m.screen() {
+        Some(size) => {
+            let page = Page::new(size, QUESTION, |page| {
+                page.head(title, Some(step));
+                page.say(Ink::Plain, more);
+            });
+            m.say(page.text());
+        }
+        None => m.say(line.as_bytes()),
+    }
+}
+
 fn converse(m: &mut impl Machine) -> Result<Secret, Stop> {
     m.say(WIPE);
-    m.say(WELCOME.as_bytes());
     let mut name = Secret::with_room(MAX_PASS_LEN);
-    until_right(m, b"name: ", true, &mut name, name_fault)?;
+    begin(m, &NAME);
+    until_right(m, &NAME, &mut name, name_fault)?;
 
-    m.say(PASSPHRASE.as_bytes());
     let mut pass = Secret::with_room(MAX_PASS_LEN);
-    typed_twice(
-        m,
-        b"passphrase (not shown): ",
-        &mut pass,
-        passphrase_fault,
-    )?;
+    begin(m, &PASS);
+    typed_twice(m, &PASS, &mut pass, passphrase_fault)?;
 
-    m.say(ADMIN_KEY.as_bytes());
     let mut key = Secret::with_room(MAX_PASS_LEN);
-    typed_twice(
-        m,
-        b"second key (not shown), or Enter for none: ",
-        &mut key,
-        |k| admin_key_fault(k, &pass),
-    )?;
+    begin(m, &KEY);
+    typed_twice(m, &KEY, &mut key, |k| admin_key_fault(k, &pass))?;
 
-    m.say(b"\nMaking your keys. This takes a few seconds.\n");
+    meanwhile(
+        m,
+        KEY.step,
+        "Making your keys",
+        "This takes a few seconds.",
+        "\nMaking your keys. This takes a few seconds.\n",
+    );
     let mut request = Secret::with_room(2 + MAX_NEW_USER_LEN + 2 * (2 + MAX_PASS_LEN));
     let whole = request.push(&[STEP_BEGIN, name.len() as u8])
         && request.push(&name)
@@ -191,9 +326,9 @@ fn converse(m: &mut impl Machine) -> Result<Secret, Stop> {
     let words = words(&reply).ok_or(Stop::Failed(
         "\n  There is no recovery phrase. Nothing was saved.\n",
     ))?;
-    written_down(m, "", &words)?;
+    written_down(m, "", &words, Some(STEPS))?;
 
-    m.say(b"\nSaving.\n");
+    meanwhile(m, STEPS, "Saving", "", "\nSaving.\n");
     let mut owner = Secret::with_room(8);
     match m.found(&[STEP_COMMIT], &mut owner) {
         Some(STATUS_OK) => Ok(name),
@@ -201,52 +336,89 @@ fn converse(m: &mut impl Machine) -> Result<Secret, Stop> {
     }
 }
 
+/// What a line says of a question before it is asked; a page says it with each try.
+fn begin(m: &mut impl Machine, q: &Question) {
+    if m.screen().is_none() {
+        m.say(q.line.as_bytes());
+    }
+}
+
 /// Ask for something that is not shown until it comes twice in a row. An empty line, where `fault`
 /// takes one, is asked for once.
 fn typed_twice(
     m: &mut impl Machine,
-    prompt: &[u8],
+    q: &Question,
     into: &mut Secret,
     fault: impl Fn(&[u8]) -> Option<&'static str>,
 ) -> Result<(), Stop> {
     let mut again = Secret::with_room(MAX_PASS_LEN);
+    let once_more = Question {
+        prompt: "the same once more: ",
+        page: AGAIN_PAGE,
+        ..*q
+    };
+    let mut wrong = "";
     loop {
-        until_right(m, prompt, false, into, &fault)?;
+        asked(m, q, wrong, into, &fault)?;
         if into.is_empty() {
             return Ok(());
         }
-        until_right(m, b"the same once more: ", false, &mut again, |_| None)?;
+        until_right(m, &once_more, &mut again, |_| None)?;
         if **into == *again {
             return Ok(());
         }
-        m.say(b"The two are not the same.\n");
+        wrong = "The two are not the same.";
     }
 }
 
 fn until_right(
     m: &mut impl Machine,
-    prompt: &[u8],
-    shown: bool,
+    q: &Question,
+    into: &mut Secret,
+    fault: impl Fn(&[u8]) -> Option<&'static str>,
+) -> Result<(), Stop> {
+    asked(m, q, "", into, fault)
+}
+
+/// Ask, with what was `wrong` before, until there is no fault in the answer.
+fn asked(
+    m: &mut impl Machine,
+    q: &Question,
+    mut wrong: &'static str,
     into: &mut Secret,
     fault: impl Fn(&[u8]) -> Option<&'static str>,
 ) -> Result<(), Stop> {
     loop {
-        let line = m.ask(prompt, shown, into);
-        if !shown {
-            m.say(b"\n");
-        }
-        let why = match line {
-            Line::Whole => fault(into),
-            Line::TooLong => Some("That is too long."),
-            Line::End => return Err(Stop::End),
-        };
-        match why {
-            None => return Ok(()),
-            Some(why) => {
-                m.say(why.as_bytes());
+        let line = if let Some(size) = m.screen() {
+            let page = Page::new(size, QUESTION, |page| {
+                page.head(q.title, Some(q.step));
+                for (ink, text) in q.page {
+                    page.say(*ink, text);
+                }
+                page.place();
+                page.wrong(wrong);
+            });
+            m.say(page.text());
+            m.ask(&page.prompt(0, Ink::Stripe, MARK), q.shown, into)
+        } else {
+            if !wrong.is_empty() {
+                m.say(wrong.as_bytes());
                 m.say(b"\n");
             }
-        }
+            let line = m.ask(q.prompt.as_bytes(), q.shown, into);
+            if !q.shown {
+                m.say(b"\n");
+            }
+            line
+        };
+        wrong = match line {
+            Line::Whole => match fault(into) {
+                None => return Ok(()),
+                Some(why) => why,
+            },
+            Line::TooLong => "That is too long.",
+            Line::End => return Err(Stop::End),
+        };
     }
 }
 
@@ -255,42 +427,106 @@ fn until_right(
 /// so of a read that failed. None, with nothing shown: `reply` is not a length and 24 words.
 pub fn confirmed(t: &mut impl Terminal, before: &str, reply: &[u8]) -> Option<bool> {
     let words = words(reply)?;
-    let done = written_down(t, before, &words).is_ok();
+    let done = written_down(t, before, &words, None).is_ok();
     t.say(WIPE);
     Some(done)
 }
 
 /// Show the phrase until two of its words, drawn anew each time, come back right.
-fn written_down(m: &mut impl Terminal, before: &str, words: &[&[u8]; WORDS]) -> Result<(), Stop> {
+fn written_down(
+    m: &mut impl Terminal,
+    before: &str,
+    words: &[&[u8]; WORDS],
+    step: Option<usize>,
+) -> Result<(), Stop> {
     let mut typed = Secret::with_room(MAX_PASS_LEN);
     let mut text = Secret::with_room(ROWS * (COLUMNS * (6 + BIP39_MAX_WORD_LEN) + 1));
     table(words, &mut text);
     m.say(WIPE);
-    m.say(before.as_bytes());
+    let mut before = before;
     loop {
-        m.say(PHRASE.as_bytes());
-        m.say(&text);
-        if let Line::End = m.ask(
-            b"\nPress Enter when you have written them down. ",
-            true,
-            &mut typed,
-        ) {
+        let line = if let Some(size) = m.screen() {
+            let page = Page::new(size, QUESTION, |page| {
+                page.head(THE_PHRASE, step);
+                if !before.is_empty() {
+                    let wrong = before == ANOTHER_WORD;
+                    page.retell(if wrong { Ink::Wrong } else { Ink::Bright }, before);
+                    page.gap();
+                }
+                page.say(Ink::Plain, PHRASE_PAGE);
+                page.words(words);
+                page.gap();
+                page.place();
+            });
+            m.say(page.text());
+            m.ask(&page.prompt(0, Ink::Plain, WRITTEN), true, &mut typed)
+        } else {
+            m.say(before.as_bytes());
+            m.say(PHRASE.as_bytes());
+            m.say(&text);
+            m.say(b"\n");
+            m.ask(WRITTEN.as_bytes(), true, &mut typed)
+        };
+        if let Line::End = line {
             return Err(Stop::End);
         }
         m.say(WIPE);
-        m.say(b"\n  Two of the words, to see that they are written down.\n");
-        m.say(b"  An empty line shows them all again.\n\n");
-        let (a, b) = two_numbers(m);
-        if word_known(m, a, words[a], &mut typed)? && word_known(m, b, words[b], &mut typed)? {
+        let two = two_numbers(m);
+        if both_known(m, two, words, step, &mut typed)? {
             return Ok(());
         }
         m.say(WIPE);
-        if typed.is_empty() {
-            m.say(b"\n  Here they are again.\n");
-        } else {
-            m.say(b"\n  That is another word than the one you were shown. Here they are again.\n");
+        before = match (m.screen(), typed.is_empty()) {
+            (Some(_), true) => HERE_AGAIN,
+            (Some(_), false) => ANOTHER_WORD,
+            (None, true) => "\n  Here they are again.\n",
+            (None, false) => "\n  That is another word than the one you were shown. Here they are again.\n",
+        };
+    }
+}
+
+fn both_known(
+    m: &mut impl Terminal,
+    (a, b): (usize, usize),
+    words: &[&[u8]; WORDS],
+    step: Option<usize>,
+    typed: &mut Secret,
+) -> Result<bool, Stop> {
+    let page = m.screen().map(|size| {
+        Page::new(size, QUESTION, |page| {
+            page.head(THE_PHRASE, step);
+            page.retell(Ink::Plain, TWO_WORDS);
+            page.retell(Ink::Quiet, ALL_AGAIN);
+            page.gap();
+            page.place();
+            page.gap();
+            page.place();
+        })
+    });
+    match &page {
+        Some(page) => m.say(page.text()),
+        None => {
+            for line in ["\n  ", TWO_WORDS, "\n  ", ALL_AGAIN, "\n\n"] {
+                m.say(line.as_bytes());
+            }
         }
     }
+    for (place, i) in [a, b].into_iter().enumerate() {
+        let asked = format!("word {:>2}: ", i + 1);
+        let line = match &page {
+            Some(page) => m.ask(&page.prompt(place, Ink::Plain, &asked), true, typed),
+            None => m.ask(asked.as_bytes(), true, typed),
+        };
+        let known = match line {
+            Line::Whole => typed.trim_ascii().eq_ignore_ascii_case(words[i]),
+            Line::TooLong => false,
+            Line::End => return Err(Stop::End),
+        };
+        if !known {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn two_numbers(m: &mut impl Terminal) -> (usize, usize) {
@@ -305,25 +541,6 @@ fn two_numbers(m: &mut impl Terminal) -> (usize, usize) {
     }
     // Which words are asked for is no secret.
     (0, WORDS - 1)
-}
-
-fn word_known(
-    m: &mut impl Terminal,
-    i: usize,
-    word: &[u8],
-    typed: &mut Secret,
-) -> Result<bool, Stop> {
-    let n = i as u8 + 1;
-    let mut prompt = *b"word   : ";
-    if n >= 10 {
-        prompt[5] = b'0' + n / 10;
-    }
-    prompt[6] = b'0' + n % 10;
-    match m.ask(&prompt, true, typed) {
-        Line::Whole => Ok(typed.trim_ascii().eq_ignore_ascii_case(word)),
-        Line::TooLong => Ok(false),
-        Line::End => Err(Stop::End),
-    }
 }
 
 /// Why a name will not do. It agrees with corvus's own rule.
