@@ -124,6 +124,10 @@ struct ram_map;               // mm/rammap.h
      PTE_ATTR_IDX(MAIR_IDX_NORMAL_WB) | PTE_AP_RW_EL1 | PTE_UXN | PTE_PXN)
 //   Block form of PTE_KERN_RW, 2 MiB or 1 GiB.
 
+#define PTE_KERN_RW_NC \
+    (PTE_VALID | PTE_TYPE_PAGE | PTE_AF | PTE_SH_INNER | \
+     PTE_ATTR_IDX(MAIR_IDX_NORMAL_NC) | PTE_AP_RW_EL1 | PTE_UXN | PTE_PXN)
+
 #define PTE_KERN_RW_NC_BLOCK \
     (PTE_VALID | PTE_TYPE_BLOCK | PTE_AF | PTE_SH_INNER | \
      PTE_ATTR_IDX(MAIR_IDX_NORMAL_NC) | PTE_AP_RW_EL1 | PTE_UXN | PTE_PXN)
@@ -202,6 +206,13 @@ void mmu_map_ram(struct ram_map *ram);
 // On any CPU, at any time. It asks nothing about the range: kobj_mmio_map_kernel
 // (mmio_handle.h) refuses what lies over memory, and takes registers inside a page.
 void *mmu_map_mmio(paddr_t pa, size_t size);
+
+// Map memory that is somebody else's and in no other map of ours, a picture that the
+// display reads: written past the caches, never executed. `pa` begins a page, `size` is
+// rounded up. Out of the same range as mmu_map_mmio, where a map too many ends the
+// kernel: NULL, and nothing taken, unless `leave` pages of it are left for all that comes.
+// Whoever asks makes sure that no memory of ours is in it.
+void *mmu_map_shown(paddr_t pa, size_t size, u32 leave);
 
 // W1.5: write `n` bytes from `src` over kernel .text at `dst` (a canonical
 // RO+X high VA), via a transient RW-not-X scratch alias + ARM-ARM-B2

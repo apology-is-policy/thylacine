@@ -131,9 +131,9 @@ bool dtb_node_enabled(u32 node);        // it is on
 // one, is not. The next limited one that is on: start with DTB_NODE_NONE, false after the last.
 bool dtb_next_dma_bus(u32 *bus);
 // The idx'th piece of the CPU's addresses that they reach: what the buses above let through of
-// it, PCI's among them. One of which nothing is left is OK, with *size 0. NONE behind the last. BAD: the
-// bus or one above it contradicts itself.
-enum dtb_reg dtb_dma_window(u32 bus, u32 idx, u64 *pa, u64 *size);
+// it, PCI's among them, and in *dev by which address they have its first byte. One of which nothing is left is
+// OK, with *size 0. NONE behind the last. BAD: the bus or one above it contradicts itself.
+enum dtb_reg dtb_dma_window(u32 bus, u32 idx, u64 *dev, u64 *pa, u64 *size);
 
 // The node that firmware's `stdout-path` names, by a path from the root or by an alias,
 // whatever stands behind a colon. NONE: it names none. BAD: it names what is not there, or
@@ -224,6 +224,8 @@ bool dtb_get_compat_prop(const char *compat, const char *prop,
 // The one clock of a node: the node that gives it, and which of that node's it is. False if it
 // names none or several, or if the provider counts them with anything but one cell.
 bool dtb_node_clock(u32 node, u32 *provider, u32 *which);
+// The one mailbox of a node, by `mboxes`. False likewise; it counts with no cell.
+bool dtb_node_mailbox(u32 node, u32 *mailbox);
 
 // The GIC INTID of the first interrupt of a node, and whether its line is level-triggered.
 // False if it names none that can be read, if the line goes to another controller than `gic`,
@@ -461,6 +463,11 @@ bool dtb_bootargs_has_token(const char *token);
 // tools/test-joey-disks.py runs both over the same lines.
 bool dtb_bootargs_number(const char *name, u32 limit, u32 *out);
 
+// Whether the one word that begins with `name`, which ends in '=', goes on with `value` and ends there.
+// OTHER: it goes on in another way, the name stands there twice (alike or not), or the word may have been cut.
+enum dtb_word { DTB_WORD_NONE, DTB_WORD_IS, DTB_WORD_OTHER };
+enum dtb_word dtb_bootargs_word(const char *name, const char *value);
+
 #ifdef KERNEL_TESTS
 // The word test both apply, over `len` bytes of a bootargs string: never a
 // substring (serial-sak=10 does not answer serial-sak=1), and a NUL ends the
@@ -468,6 +475,7 @@ bool dtb_bootargs_number(const char *name, u32 limit, u32 *out);
 u32 dtb_bootargs_scan_count(const u8 *args, u32 len, const char *token);
 bool dtb_bootargs_scan(const u8 *args, u32 len, const char *token);
 bool dtb_bootargs_scan_number(const u8 *args, u32 len, const char *name, u32 limit, u32 *out);
+enum dtb_word dtb_bootargs_scan_word(const u8 *args, u32 len, const char *name, const char *value);
 #endif // KERNEL_TESTS
 
 #endif // THYLACINE_DTB_H
