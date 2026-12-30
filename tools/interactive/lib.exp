@@ -578,6 +578,8 @@ proc lc_boot {} {
     # scope, so without this the spawn would be local to lc_boot and every later
     # proc's expect/send would find no open spawn (instant spurious EOF).
     global lc_repo lc_boot_timeout timeout spawn_id
+    # Each start asks its questions on a page or on a line, all of them.
+    unset -nocomplain ::lc_form
     set accel [expr {[info exists ::env(THYLACINE_ACCEL)] ? $::env(THYLACINE_ACCEL) : "tcg"}]
     set timeout $lc_boot_timeout
     # #66: on macOS (26.4) a reader parked in poll()/select() on an
@@ -907,19 +909,90 @@ proc lc_run_expect {cmd expected} {
     lc_expect $expected "output-of: $cmd"
 }
 
-# The 24 words of a recovery phrase, by their numbers, from the table that stands on the screen now.
-proc lc_read_phrase {phase} {
+# What the first start, the login and a recovery say to a person stands on a page where a screen shows the console,
+# and one line after the other where none does. On a page the words are broken over its rows anywhere, and each row
+# begins with an escape sequence. This is the regular expression for `text` in both.
+proc lc_words {text} {
+    set out {}
+    foreach word [split $text " "] { lappend out [regsub -all {[][\\.*+?(){}|^$]} $word {\\&}] }
+    return [join $out {(?:[ \r\n]|\x1b\[[0-9;]*[A-Za-z])+}]
+}
+proc lc_expect_words {text phase} {
+    lc_expect_re [lc_words $text] $phase
+}
+# `texts`, one behind the other, in what was said; an empty one is anywhere.
+proc lc_said_in_order {said texts phase} {
+    set at 0
+    foreach text $texts {
+        if {![regexp -indices -start $at [lc_words $text] $said found]} { lc_fail "'$text' is not said, or not in its place ($phase)" }
+        set at [expr {[lindex $found 1] + 1}]
+    }
+}
+
+# The questions of the first start: what stands before an answer on a line, and what a page says over it.
+array set lc_questions {
+    name         {"name: "                   {"What name do you want to log in with?"}}
+    passphrase   {"passphrase (not shown): " {"Your passphrase" "At least 8 characters."}}
+    "same passphrase" {"the same once more: " {"Your passphrase" "The same once more,"}}
+    key          {"or Enter for none: "      {"A second key, if you want one" "Press Enter to go without one."}}
+    "same key"   {"the same once more: "     {"A second key, if you want one" "The same once more,"}}
+}
+# The colour in which `text` begins in `said`: the parameters of the last SGR before it.
+proc lc_ink {text said} {
+    if {![regexp -indices [lc_words $text] $said found]} { return "none" }
+    set inks [regexp -all -inline {\x1b\[([0-9;]*)m} [string range $said 0 [lindex $found 0]]]
+    return [lindex $inks end]
+}
+
+# Wait until `question` is asked, on a page or on a line: lc_form says which. `why` is what has to be said of the
+# answer before; a page that calls that one wrong without being asked for it ends the scenario.
+proc lc_asks {question phase {why ""}} {
     global lc_cmd_timeout timeout
-    lc_expect "Your recovery phrase." "the phrase is shown ($phase)"
+    lassign $::lc_questions($question) prompt page
+    set timeout $lc_cmd_timeout
+    expect {
+        -ex $prompt                { set form "a line" }
+        -ex "\x1b\[33m> \x1b\[0m"  { set form "a page" }
+        -re {EXTINCTION:}          { lc_extinction_fail "extinction before the $question is asked for ($phase)" }
+        timeout                    { lc_fail "the $question is not asked for ($phase)" }
+        eof                        { lc_fail "unexpected EOF before the $question is asked for ($phase)" }
+    }
+    set said $expect_out(buffer)
+    if {[info exists ::lc_form] && $::lc_form ne $form} { lc_fail "the questions went from $::lc_form to $form at the $question ($phase)" }
+    set ::lc_form $form
+    if {$::lc_form eq "a line"} {
+        lc_said_in_order $said [list $why] $phase
+    } else {
+        lc_said_in_order $said [concat $page [list $why]] $phase
+        if {$why eq "" && [string first "\x1b\[91m" $said] >= 0} { lc_fail "the page calls the answer before wrong ($phase)" }
+        if {$why ne "" && [lc_ink $why $said] ne "91"} { lc_fail "'$why' is not in the colour of a wrong answer ($phase)" }
+    }
+    lc_step "the $question is asked for on $::lc_form ($phase)[expr {$why eq "" ? "" : ": '$why'"}]"
+}
+proc lc_answer {question text phase {why ""}} {
+    lc_asks $question $phase $why
+    lc_send $text
+}
+
+# The 24 words of a recovery phrase, by their numbers, from what is on the screen now. `before` is what has to be
+# said beside them.
+proc lc_read_phrase {phase {before ""}} {
+    global lc_cmd_timeout timeout
     set timeout $lc_cmd_timeout
     expect {
         -ex "Press Enter when you have written them down. " {}
         -re {EXTINCTION:} { lc_extinction_fail "extinction while the phrase is shown ($phase)" }
-        timeout           { lc_fail "the phrase does not end ($phase)" }
+        timeout           { lc_fail "the phrase is not shown, or does not end ($phase)" }
         eof               { lc_fail "unexpected EOF while the phrase is shown ($phase)" }
     }
+    set said $expect_out(buffer)
+    lc_said_in_order $said [list $before] $phase
+    if {![regexp -indices [lc_words "Your recovery phrase"] $said at]} { lc_fail "nothing says that this is the phrase ($phase)" }
+    set said [string range $said [lindex $at 0] end]
+    # On a page a number and its word have a colour each; on a line a dot is between them.
+    set form [expr {[string first "\x1b\[97m" $said] >= 0 ? {\x1b\[33m +([0-9]+) +\x1b\[97m([a-z]+) } : {([0-9]+)\. ([a-z]+)}}]
     array set word {}
-    foreach {- n w} [regexp -all -inline {([0-9]+)\. ([a-z]+)} $expect_out(buffer)] { set word($n) $w }
+    foreach {- n w} [regexp -all -inline $form $said] { set word($n) $w }
     set words {}
     for {set n 1} {$n <= 24} {incr n} {
         if {![info exists word($n)]} { lc_fail "word $n of the phrase is not in the table ($phase)" }
@@ -950,12 +1023,8 @@ proc lc_give_words {words phase} {
 # The questions of the first start, from the name to a system with an owner. With an empty `key` the
 # owner has none for `imperium`. The phrase comes back.
 proc lc_found {name pass key phase} {
-    set answers [list "name: " $name "passphrase (not shown): " $pass "the same once more: " $pass "or Enter for none: " $key]
-    if {$key ne ""} { lappend answers "the same once more: " $key }
-    foreach {prompt answer} $answers {
-        lc_expect $prompt "'[string trim $prompt]' is asked for ($phase)"
-        lc_send $answer
-    }
+    foreach {question answer} [list name $name passphrase $pass "same passphrase" $pass key $key] { lc_answer $question $answer $phase }
+    if {$key ne ""} { lc_answer "same key" $key $phase }
     set phrase [lc_read_phrase $phase]
     lc_send ""
     lc_give_words $phrase $phase
@@ -971,12 +1040,11 @@ proc lc_recover {name phrase pass phase} {
         lc_expect $prompt "the recovery asks ($phase)"
         lc_send $text
     }
-    lc_expect "Until then nothing is changed." "the phrase opens the keys of $name ($phase)"
-    set next [lc_read_phrase $phase]
+    set next [lc_read_phrase $phase "Until then nothing is changed."]
     lc_send ""
     lc_give_words $next $phase
-    lc_expect "Passphrase reset." "$name has a new passphrase ($phase)"
-    lc_expect "Log in with your new passphrase." "the recovery is done ($phase)"
+    lc_expect_words "Passphrase reset." "$name has a new passphrase ($phase)"
+    lc_expect_words "Log in with your new passphrase." "the recovery is done ($phase)"
     return $next
 }
 
@@ -1075,35 +1143,40 @@ proc lc_session {name pass phase} {
 }
 
 # ---------- the questions of the first start, on the screen ----------
-# How many scan lines of the screen hold something left of column 92, and how many right of it.
-# No line of the questions is that long.
-proc lc_screen_sides {} {
+# A page is 64 cells wide, in the middle of the screen. How many scan lines have something in its first cell, in its
+# last ten, and beside it.
+proc lc_page_sides {} {
     set ppm [file rootname [lc_pool]].ppm
     file delete -force $ppm
-    if {[catch {exec $::lc_repo/tools/screendump.sh -s [lc_qmp_sock] -P $ppm}]} { return {0 0} }
+    if {[catch {exec $::lc_repo/tools/screendump.sh -s [lc_qmp_sock] -P $ppm}]} { return {0 0 0} }
     set f [open $ppm rb]; set p [read $f]; close $f
-    if {![regexp {^P6\s+([0-9]+)\s+([0-9]+)\s+255\s} $p head w h]} { return {0 0} }
-    set x [expr {92 * 10 * 3}]
+    if {![regexp {^P6\s+([0-9]+)\s+([0-9]+)\s+255\s} $p head w h]} { return {0 0 0} }
+    set cell [expr {10 * 3}]
+    set left [expr {($w / 10 - 64) / 2 * $cell}]
+    set right [expr {$left + 64 * $cell}]
     set row [expr {$w * 3}]
     set ground [string repeat [binary format c3 {14 12 12}] $w]
-    set left 0; set right 0
+    set first 0; set last 0; set beside 0
     for {set y 0} {$y < $h} {incr y} {
         set line [string range $p [expr {[string length $head] + $y * $row}] [expr {[string length $head] + ($y + 1) * $row - 1}]]
-        if {[string range $line 0 [expr {$x - 1}]] ne [string range $ground 0 [expr {$x - 1}]]} { incr left }
-        if {[string range $line $x end] ne [string range $ground $x end]} { incr right }
+        foreach {count from to} [list first $left [expr {$left + $cell - 1}] last [expr {$right - 10 * $cell}] [expr {$right - 1}] beside 0 [expr {$left - 1}] beside $right end] {
+            if {[string range $line $from $to] ne [string range $ground $from $to]} { incr $count }
+        }
     }
-    return [list $left $right]
+    return [list $first $last $beside]
 }
 
-# The questions stand on the screen as they do on the serial line, whose text ends its lines itself.
+# The questions stand on the screen as a page: a text that a serial line takes for one stands at the left edge. A
+# machine that is started without `thylacine.display=gpu` shows its log on the screen too, so three rows of that may
+# have come since the page was drawn; what was there before it filled the screen.
 proc lc_questions_stand {phase} {
     for {set i 0} {$i < 60} {incr i} {
-        if {[lindex [lc_screen_sides] 0] >= 100} {
+        if {[lindex [lc_page_sides] 0] >= 60} {
             after 500
-            lassign [lc_screen_sides] left right
-            if {$left < 100} { continue }
-            if {$right} { lc_fail "$right scan lines of the questions stand at the right edge of the screen ($phase)" }
-            lc_step "the questions begin at the left edge of the screen, $left scan lines ($phase)"
+            lassign [lc_page_sides] first last beside
+            if {$first < 60} { continue }
+            if {$beside > 3 * 22 || $last < 10} { lc_fail "the questions are no page: $first scan lines in its first cell, $last in its last ten, $beside beside it ($phase)" }
+            lc_step "the questions are a page in the middle of the screen, $first and $last scan lines at its edges ($phase)"
             return
         }
         after 250
