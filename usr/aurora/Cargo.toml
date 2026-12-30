@@ -27,5 +27,5 @@ libthyla-rs = { path = "../lib/libthyla-rs", optional = true }
 libtapestry = { path = "../lib/libtapestry", optional = true }
 # The table of the keys only (`key`); no `bin`, so not the process.
 kaua-term = { path = "../kaua-term", default-features = false, optional = true }
-cornucopia = { path = "../lib/cornucopia" }
+cornucopia = { path = "../lib/cornucopia", features = ["scale"] }
 vt = { path = "../lib/vt" }

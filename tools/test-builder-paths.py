@@ -141,10 +141,11 @@ def maps(b, out, option="-ffile-prefix-map="):
 
 
 def writers(sh):
-    """[(how the path of a write into the pool begins, what the build asks before it)], by the script's indentation. A path
-    that begins with a loop's variable is one for each of the loop's words: cut at the variable it would be all of the pool."""
-    asked, found, words = [], [], {}
-    for line in re.sub(r"(?m)\s*\\\n\s*|\s+#.*$", " ", cut(sh, "\npopulate_stratum_pool() {", "\n}\n")).splitlines():
+    """[(how the path of a write into the pool begins, what the build asks before it)], by the script's indentation. Where
+    a loop's variable stands behind the first of it, one for each of the loop's words."""
+    asked, found = [], []
+    lines = re.sub(r"(?m)\s*\\\n\s*|\s+#.*$", " ", cut(sh, "\npopulate_stratum_pool() {", "\n}\n")).splitlines()
+    for at, line in enumerate(lines):
         if m := re.match(r" *if (.*); then *$", line):
             asked.append(m.group(1))
         elif re.match(r" *else *$", line):
@@ -153,12 +154,12 @@ def writers(sh):
             raise SystemExit(f"test-builder-paths.py: not known: {line.strip()}")
         elif re.match(r" *fi *$", line):
             asked.pop()
-        elif m := re.match(r" *for (\w+) in ([^;$]*); do *$", line):
-            words[m.group(1)] = m.group(2).split()
         elif m := re.search(r'\bpool_(?:write|put "[^"]*") "?(/[^" $]*)(?:\$(\w+))?', line):
-            if m.group(1) == "/" and not words.get(m.group(2)):
-                raise SystemExit(f"test-builder-paths.py: not known: {line.strip()}")
-            found += [(m.group(1) + w, list(asked)) for w in (words[m.group(2)] if m.group(1) == "/" else [""])]
+            words = words_of(m.group(2), lines, at, None) if m.group(2) else [""]
+            if words is None or "x" in words:
+                words = [""]
+            # A bare "/", which every path begins with, says nothing about any of them.
+            found.extend((m.group(1) + word, list(asked)) for word in words if m.group(1) + word != "/")
     return found
 
 

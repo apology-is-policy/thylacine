@@ -73,9 +73,15 @@ figure in the middle and by the lowest, and only what is over its limit in both 
 - The same hour had one answer of 2.4 s, in its second round, while a compiler took 2.9 of the Mac's processors; the
   48 rounds after the third had none over 1 s. The test said only the first thing that was wrong and kept this one to
   itself. It says all of them now. Nothing else may be built on the Mac while it runs.
-- No hour has been green yet (2026-12-29). By today's rules the first one, with 33 rounds that had the display on,
-  is red for that answer alone. The one of 2026-12-28 had the Mac's screen locked from its first round to its last,
-  so it would have been red without the file server too. The test says at its start now that this is so.
+- By today's rules the first hour, with 33 rounds that had the display on, is red for that answer alone. The one of
+  2026-12-28 had the Mac's screen locked from its first round to its last, so it would have been red without the file
+  server too. The test says at its start now that this is so.
+- The first green hour is of 2026-12-29 (main 64ff793a9, the image for people): 53 rounds, all with the display on;
+  799 answers, half of them within 0.023 s and none over 0.312; the app at 94.4 MB from the 16th round to the last, the
+  helper 1324.5 MB in the middle third and 1329.8 in the last. The caches were filled before the first round, in 2.5 s
+  as a whole, so what made one answer take 4.3 s at the time when they became full (above) did not happen there; it
+  is still not known. And stratumd passes with its lowest figure 1.6 MB up where 2 are allowed, while the low points
+  of its curve rise by about 0.1 MB a round from the 22nd on: not explained, and too slow for the rule.
 - Before its first whole run the test was wrong twice in reading the screen: it looked for the grid of cells in the
   middle of the picture, where aurora begins at the corner, so that letters had the shapes of others; and its table
   of keys had G and H in each other's places. It stops now where two letters have one shape, and reads a line that
