@@ -293,9 +293,11 @@ if [[ "$target" == kernel-image ]]; then
     [[ -n "$build_dir_override" ]] || { echo "kernel-image wants a folder of its own: --build-dir=DIR" >&2; exit 1; }
     # A new one: what another build left there, its settings above all, would be in this kernel.
     [[ ! -e "$build_dir_override" && ! -L "$build_dir_override" ]] || { echo "kernel-image wants a new folder, and $build_dir_override is there" >&2; exit 1; }
-    mkdir -p "$build_dir_override"; build_dir_override="$(cd "$build_dir_override" && pwd -P)"
-    # And none of those that the other targets keep a kernel in.
-    if [[ "$build_dir_override" == "$(cd "$REPO_ROOT" && pwd -P)"/build/kernel* ]]; then
+    mkdir -p "$(dirname "$build_dir_override")"
+    mkdir "$build_dir_override"         # and of two that ask for it, one
+    build_dir_override="$(cd "$build_dir_override" && pwd -P)"
+    # And neither build/ nor what the other targets keep a kernel in.
+    if [[ "$build_dir_override" == "$(cd "$REPO_ROOT" && pwd -P)"/build || "$build_dir_override" == "$(cd "$REPO_ROOT" && pwd -P)"/build/kernel* ]]; then
         rmdir "$build_dir_override"; echo "kernel-image: $build_dir_override is another target's" >&2; exit 1
     fi
     record="$build_dir_override/.config"
