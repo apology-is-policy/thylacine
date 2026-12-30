@@ -44,8 +44,10 @@ lock. Once the owner may run, the kernel asks nothing, changes nothing and gives
   see the CPU's caches: cleaned before it is sent, thrown out of the cache before it is read. The rules are `vcmail`'s: the address and the
   channel of the answer have to be ours, the frame has to be whole, and there is one more look at the end of the time.
 - Only on a board whose tree has `raspberrypi,bcm2835-firmware` and its mailbox, the nodes checked as `usr/warden/src/board.rs` does.
-- Only when the card's boot settings ask for it: `thylacine.log-screen=firmware` in the card's `cmdline.txt`, off without it (Astra, Yap 1824). Another
-  value is said and taken for none.
+- Only when the card's boot settings ask for it: `thylacine.log-screen=firmware` in the card's `cmdline.txt`, off without it (Astra, Yap 1824 and 1892). The rule is
+  `dtb_bootargs_number`'s: the name stands there once, as the beginning of a whole word, inside the 4095 bytes that joey reads too, and the word is this one to its end. Another value, the name twice
+  (alike or not, in either order), a word that the end of the read may have cut: off, and one line says so without the text that was given. `dtb_bootargs_count` does not do for it: it counts one exact word,
+  so `firmware` beside another value would be one.
 - **First three questions that change nothing, each by itself:** how many displays, which one (its id), and the firmware's own memory
   (`0x00040013`, `0x00040016`, `0x00010006`). Not in one message with the picture's: there the firmware does all Sets first and
   answers the Gets behind them. Nothing there: said, and over. A size (`0x00040003`) proves neither a monitor nor that it scales.
@@ -53,7 +55,8 @@ lock. Once the owner may run, the kernel asks nothing, changes nothing and gives
   expected not to know; nobody has measured that. More than one display, or a default that cannot be told to be HDMI0 by its id
   (`0x00040016`): no drawing, and the reason is said.
 - Then a picture of **1280 x 720 at 16 bits**, whatever the monitor has: 1.76 MiB, 450 pages, and the firmware scales it.
-  (Seen on the unit: its start picture is a small one made large. Not seen: that it does so for one that was asked for. It is how `framebuffer_width` is documented.) 160 columns and 45 lines of 8 x 16.
+  (Seen on the unit: its start picture is a small one made large. Not seen: that it does so for one that was asked for, and no source we
+  read says it in words.) 160 columns and 45 lines of 8 x 16.
 - An answer may be waited for 3 s, as `vcmail` does. Three ends, and they are not alike (Astra):
   - **Never sent** (no mailbox, no room in it): the page is ours still, the owner may ask later.
   - **A whole answer that says no screen,** or does not know the display's tags: the same. The mailbox works.
@@ -159,6 +162,8 @@ than a screen of 7200 cells, and `keep()` writes into both:
 - **QEMU's `raspi4b`** has a graphic console: the picture is dumped and read back as text. It has not all the tags: 10.0.11 counts one display,
   does not know the display's id, calls an unknown tag answered, with length 0, and gives nothing back when it is told to. Its picture's memory lies elsewhere than the unit's. What
   it needs beside the rules above is in a kernel for tests alone; no rule for the board is made weaker for it.
+- **The setting, on the host and in the suite:** the word once; absent; another value; the word twice alike; the word and another value in both orders; the name inside another word's value; longer and shorter by a
+  character; cut by the end of the read. Only the first draws.
 - **The kernel's suite:** the painter behind a ring that runs away, places never
   written, a writer stopped between the counter and its store, one late by a lap, a pass under writers that never stop, the last lap (the
   counter seeded, and one piece that lies across its end), a hole that is filled with nothing printed after it, one that never is, the
@@ -172,7 +177,7 @@ The unit's ordinary Linux card; a monitor on the HDMI socket (operator), then a 
 
 | | |
 |---|---|
-| Is there a picture before Linux takes the display? | **Yes, on HDMI, and none on the panel.** The firmware's start picture, a square of blended colours, stands for 6.4 s on the film. It is a small picture made as high as the screen. |
+| Is there a picture before Linux takes the display? | **Yes, on HDMI, and none on the panel.** The firmware's start picture, a square of blended colours, stood for 6.4 s on this film. It is a small picture made as high as the screen. |
 | Which socket, and does `config.txt` say anything for it? | Linux calls it HDMI-A-1, connected; HDMI-A-2 is not. The file has the overlays `vc4-kms-v3d`, `-pi4` and `-pi5` and `max_framebuffers=2`, and no line that names HDMI, the splash or a mode. |
 | Does a capture stick keep up? | **Yes**: full HD, 30 pictures a second, the firmware's first picture is on the film, and text about 16 lines high is sharp. A start of ours can be recorded and read. |
 | How long is a screen dark in a good start? | Linux: 4.5 s behind the firmware's picture, and 7.2 s before its desktop. Some dark seconds say nothing. |
@@ -182,20 +187,24 @@ The unit's ordinary Linux card; a monitor on the HDMI socket (operator), then a 
 Nothing was asked of the firmware from Linux (Astra, Yap 1831): the split of the memory follows `config.txt`, so an answer there does not hold for our start, and the count of displays says nothing once
 Linux has them. Each start of ours asks anew and holds the answer against its own tree.
 
-**Open:** whether the first `config.txt` wants a line `max_framebuffers` where no `vc4` overlay is loaded (Astra has the question).
+**In the first `config.txt`: `max_framebuffers=2`,** as the unit's own file has it and whatever overlays are loaded (Astra, Yap 1892). The vendor's page calls it the most framebuffers that firmware makes: 0 makes
+none, a Raspberry Pi 4's configuration has 2 by default (it does not name the CM4), and they "will only be created when an attached device is actually detected". So 2 is a ceiling and no sign of two displays, and nobody sets it to 1
+to make the count of displays come out right. Nothing shows that the line is needed, or that the start picture or a picture asked for hangs on it. The page says of these options that they are for the firmware's own graphics and not supported any more.
 
 **Not in the first `config.txt`** (Astra): `display_default_lcd=0`, which is for a Raspberry Pi touch display that was detected, and `hdmi_force_hotplug=1`, which makes up a monitor, so that a count of displays
 says nothing. The monitor is attached before the start. `hdmi_force_hotplug:0=1` only in a separate diagnostic, asked for, once the detection has been seen to fail.
 
 ## 9. What the operator decides
 
-1. **Who draws:** the kernel, from its own record of what was printed (A in 3).
-2. **When:** only when the card's boot settings ask for it, off by default. What programs print should not appear on a wall because a cable was plugged in.
-3. **What a silent firmware costs, with that setting on.** A lost preflight question: that start goes on without the card. A lost question for the picture, or a refused picture that was not surely given back:
-   that start ends, because the monitor may then be showing memory of ours. A refused picture can take the firmware's own one away.
+1. **Who draws:** the kernel, from its own record of what was printed (A in 3). Once it has a picture it keeps the display hardware until the machine is reset, so **in such a start the unit's own panel stays dark**: its driver
+   gets nothing (6).
+2. **When:** only when the card's boot settings ask for it, off by default. Whoever sees the monitor, or has a capture stick on the socket, sees all of it: what was printed before the picture was there, what programs print, and
+   the last words of a crash. No question for a secret on it may be believed (6). To be rid of it: take the word out of `cmdline.txt` and start again.
+3. **What a silent firmware costs, with that setting on.** A lost preflight question: that start goes on without the card, and this can happen with nothing on the monitor. A lost question for the picture, or a refused picture
+   that was not surely given back: that start ends, because the monitor may then be showing memory of ours. A refused picture can take the firmware's own one away.
 
 ## Sources read
 
-Linux's `bcm2711.dtsi` and `vc4_crtc.c` (Astra), the vendor's page on the old config.txt options (Astra); firmware wiki "Mailbox property interface"; Linux `bcm2708_fb.c` (rpi-6.6.y); FreeBSD `bcm2835_fbd.c`; U-Boot `bcm2835.c`; Zephyr
+Linux's `bcm2711.dtsi` and `vc4_crtc.c` (Astra), the vendor's page on the old config.txt options (raspberrypi.com, "Legacy config.txt options"; read by both); firmware wiki "Mailbox property interface"; Linux `bcm2708_fb.c` (rpi-6.6.y); FreeBSD `bcm2835_fbd.c`; U-Boot `bcm2835.c`; Zephyr
 `display_rpi_bcm2711_fb.c`; QEMU 10.0 `bcm2835_property.c`, `bcm2835_fb.c`. Facts, no code. No driver of these checks the span; all
 trust the firmware. No source found says what firmware does when `vc4-kms-v3d` is not loaded.
