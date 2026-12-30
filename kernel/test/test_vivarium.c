@@ -3293,50 +3293,51 @@ void test_vivarium_conn_n(void) {
 // API is snapshot-read (get) + identity-guarded keyed writes -- a returned entry
 // pointer no longer exists -- so these drive it through that surface.
 void test_vivarium_socktab(void) {
-    static struct viv_socktab tab;
+    struct viv_socktab *const tab = test_scratch(sizeof *tab);
+    if (!tab) return;
     for (u32 i = 0; i < VIV_SOCK_MAX; i++) {
-        tab.s[i].fd = -1; tab.s[i].state = VIV_SOCK_FREE;
-        tab.s[i].proto = 0; tab.s[i].n = 0;
+        tab->s[i].fd = -1; tab->s[i].state = VIV_SOCK_FREE;
+        tab->s[i].proto = 0; tab->s[i].n = 0;
     }
 
     struct viv_sock e;
-    TEST_ASSERT(!viv_socktab_get(&tab, 0, &e), "fd 0 does not match a free entry");
+    TEST_ASSERT(!viv_socktab_get(tab, 0, &e), "fd 0 does not match a free entry");
     TEST_ASSERT(!viv_socktab_get(NULL, 3, &e), "NULL table is safe");
 
-    TEST_ASSERT(viv_socktab_claim(&tab, 0, VIV_NET_TCP, 5, VIV_SOCK_FRESH, NULL),
+    TEST_ASSERT(viv_socktab_claim(tab, 0, VIV_NET_TCP, 5, VIV_SOCK_FRESH, NULL),
                 "fd 0 is a claimable socket");
-    TEST_ASSERT(viv_socktab_get(&tab, 0, &e) && e.fd == 0 && e.n == 5, "found by fd");
+    TEST_ASSERT(viv_socktab_get(tab, 0, &e) && e.fd == 0 && e.n == 5, "found by fd");
     TEST_ASSERT(e.state == VIV_SOCK_FRESH, "a new socket is FRESH, not CONNECTED");
-    TEST_ASSERT(!viv_socktab_get(&tab, 1, NULL), "a different fd does not match");
+    TEST_ASSERT(!viv_socktab_get(tab, 1, NULL), "a different fd does not match");
 
-    TEST_ASSERT(viv_socktab_claim(&tab, 9, VIV_NET_UDP, 2, VIV_SOCK_FRESH, NULL),
+    TEST_ASSERT(viv_socktab_claim(tab, 9, VIV_NET_UDP, 2, VIV_SOCK_FRESH, NULL),
                 "second, distinct");
-    TEST_ASSERT(viv_socktab_get(&tab, 9, &e) && e.proto == VIV_NET_UDP,
+    TEST_ASSERT(viv_socktab_get(tab, 9, &e) && e.proto == VIV_NET_UDP,
                 "the second is a distinct UDP entry");
 
     // Drop clears the WHOLE entry: a later claim must not inherit stale state.
-    viv_socktab_drop(&tab, 0);
-    TEST_ASSERT(!viv_socktab_get(&tab, 0, NULL), "dropped");
-    TEST_ASSERT(viv_socktab_get(&tab, 9, &e) && e.n == 2,
+    viv_socktab_drop(tab, 0);
+    TEST_ASSERT(!viv_socktab_get(tab, 0, NULL), "dropped");
+    TEST_ASSERT(viv_socktab_get(tab, 9, &e) && e.n == 2,
                 "the sibling survives the drop");
-    viv_socktab_drop(&tab, 0);              // idempotent
-    viv_socktab_drop(&tab, 12345);          // an fd that was never a socket
+    viv_socktab_drop(tab, 0);              // idempotent
+    viv_socktab_drop(tab, 12345);          // an fd that was never a socket
     viv_socktab_drop(NULL, 9);              // NULL-safe
 
-    TEST_ASSERT(viv_socktab_claim(&tab, 0, VIV_NET_TCP, 77, VIV_SOCK_FRESH, NULL),
+    TEST_ASSERT(viv_socktab_claim(tab, 0, VIV_NET_TCP, 77, VIV_SOCK_FRESH, NULL),
                 "reclaim fd 0");
-    TEST_ASSERT(viv_socktab_get(&tab, 0, &e) && e.n == 77 && e.state == VIV_SOCK_FRESH,
+    TEST_ASSERT(viv_socktab_get(tab, 0, &e) && e.n == 77 && e.state == VIV_SOCK_FRESH,
                 "a reused slot carries no stale (proto, N) -- the close-hook "
                 "bug this table exists to prevent would show up here");
 
     // Exhaustion is EMFILE-shaped (false), not a wrap or an overwrite.
     u32 claimed = 2;   // fds 0 and 9 are live
     for (s32 fd = 100; claimed < VIV_SOCK_MAX; fd++) {
-        if (!viv_socktab_claim(&tab, fd, VIV_NET_TCP, 1, VIV_SOCK_FRESH, NULL)) break;
+        if (!viv_socktab_claim(tab, fd, VIV_NET_TCP, 1, VIV_SOCK_FRESH, NULL)) break;
         claimed++;
     }
     TEST_ASSERT(claimed == VIV_SOCK_MAX, "the table fills to exactly VIV_SOCK_MAX");
-    TEST_ASSERT(!viv_socktab_claim(&tab, 9999, VIV_NET_TCP, 1, VIV_SOCK_FRESH, NULL),
+    TEST_ASSERT(!viv_socktab_claim(tab, 9999, VIV_NET_TCP, 1, VIV_SOCK_FRESH, NULL),
                 "a full table refuses rather than overwriting");
 }
 
@@ -3348,51 +3349,52 @@ void test_vivarium_socktab(void) {
 // stays monotonic across the reset so a keyed write from before it lands
 // nowhere.
 void test_vivarium_socktab_reset(void) {
-    static struct viv_socktab tab;
+    struct viv_socktab *const tab = test_scratch(sizeof *tab);
+    if (!tab) return;
     for (u32 i = 0; i < VIV_SOCK_MAX; i++) {
-        tab.s[i].fd = -1; tab.s[i].state = VIV_SOCK_FREE;
-        tab.s[i].proto = 0; tab.s[i].n = 0; tab.s[i].epoch = 0;
+        tab->s[i].fd = -1; tab->s[i].state = VIV_SOCK_FREE;
+        tab->s[i].proto = 0; tab->s[i].n = 0; tab->s[i].epoch = 0;
     }
-    tab.next_epoch = 0;
+    tab->next_epoch = 0;
     struct viv_sock e;
 
     // Replace-on-claim: fd 5 claimed twice ends up as ONE row, the second.
-    TEST_ASSERT(viv_socktab_claim(&tab, 5, VIV_NET_TCP, 7, VIV_SOCK_FRESH, NULL), "claim fd 5 (tcp,7)");
-    TEST_ASSERT(viv_socktab_claim(&tab, 6, VIV_NET_TCP, 8, VIV_SOCK_FRESH, NULL), "claim fd 6 (sibling)");
-    TEST_ASSERT(viv_socktab_get(&tab, 5, &e) && e.proto == VIV_NET_TCP && e.n == 7,
+    TEST_ASSERT(viv_socktab_claim(tab, 5, VIV_NET_TCP, 7, VIV_SOCK_FRESH, NULL), "claim fd 5 (tcp,7)");
+    TEST_ASSERT(viv_socktab_claim(tab, 6, VIV_NET_TCP, 8, VIV_SOCK_FRESH, NULL), "claim fd 6 (sibling)");
+    TEST_ASSERT(viv_socktab_get(tab, 5, &e) && e.proto == VIV_NET_TCP && e.n == 7,
                 "pre: fd 5 is (tcp,7)");
     u64 stale_epoch = e.epoch;
-    TEST_ASSERT(viv_socktab_claim(&tab, 5, VIV_NET_UDP, 9, VIV_SOCK_FRESH, NULL), "re-claim fd 5 (udp,9)");
+    TEST_ASSERT(viv_socktab_claim(tab, 5, VIV_NET_UDP, 9, VIV_SOCK_FRESH, NULL), "re-claim fd 5 (udp,9)");
     u32 rows = 0, rows_fd5 = 0;
     for (u32 i = 0; i < VIV_SOCK_MAX; i++) {
-        if (tab.s[i].state != VIV_SOCK_FREE) { rows++; if (tab.s[i].fd == 5) rows_fd5++; }
+        if (tab->s[i].state != VIV_SOCK_FREE) { rows++; if (tab->s[i].fd == 5) rows_fd5++; }
     }
-    TEST_ASSERT(viv_socktab_get(&tab, 5, &e) && e.proto == VIV_NET_UDP && e.n == 9,
+    TEST_ASSERT(viv_socktab_get(tab, 5, &e) && e.proto == VIV_NET_UDP && e.n == 9,
                 "F2: the re-claim REPLACES the stale row (fd 5 reads (udp,9))");
     TEST_EXPECT_EQ((u64)rows_fd5, 1ull, "exactly one row keyed on fd 5");
     TEST_EXPECT_EQ((u64)rows, 2ull, "CONTROL: the sibling row survives the replace");
-    TEST_ASSERT(!viv_socktab_set_state(&tab, 5, stale_epoch, VIV_SOCK_CONNECTED),
+    TEST_ASSERT(!viv_socktab_set_state(tab, 5, stale_epoch, VIV_SOCK_CONNECTED),
                 "a keyed write with the replaced row's epoch lands nowhere");
-    TEST_ASSERT(viv_socktab_get(&tab, 5, &e) && e.state == VIV_SOCK_FRESH,
+    TEST_ASSERT(viv_socktab_get(tab, 5, &e) && e.state == VIV_SOCK_FRESH,
                 "...and the new row is untouched");
 
     // Reset: every row gone, the object usable, the epoch still monotonic.
     u64 epoch_before_reset = e.epoch;
-    viv_socktab_reset(&tab);
-    TEST_ASSERT(!viv_socktab_get(&tab, 5, NULL) && !viv_socktab_get(&tab, 6, NULL),
+    viv_socktab_reset(tab);
+    TEST_ASSERT(!viv_socktab_get(tab, 5, NULL) && !viv_socktab_get(tab, 6, NULL),
                 "F2: reset drops every row");
     rows = 0;
-    for (u32 i = 0; i < VIV_SOCK_MAX; i++) if (tab.s[i].state != VIV_SOCK_FREE) rows++;
+    for (u32 i = 0; i < VIV_SOCK_MAX; i++) if (tab->s[i].state != VIV_SOCK_FREE) rows++;
     TEST_EXPECT_EQ((u64)rows, 0ull, "no slot left claimed");
-    TEST_ASSERT(viv_socktab_has_room(&tab), "the table is usable after the reset");
-    TEST_ASSERT(viv_socktab_claim(&tab, 5, VIV_NET_TCP, 1, VIV_SOCK_FRESH, NULL), "re-claim after the reset");
-    TEST_ASSERT(viv_socktab_get(&tab, 5, &e) && e.epoch > epoch_before_reset,
+    TEST_ASSERT(viv_socktab_has_room(tab), "the table is usable after the reset");
+    TEST_ASSERT(viv_socktab_claim(tab, 5, VIV_NET_TCP, 1, VIV_SOCK_FRESH, NULL), "re-claim after the reset");
+    TEST_ASSERT(viv_socktab_get(tab, 5, &e) && e.epoch > epoch_before_reset,
                 "the epoch stays monotonic across a reset");
-    TEST_ASSERT(!viv_socktab_set_state(&tab, 5, epoch_before_reset, VIV_SOCK_CONNECTED),
+    TEST_ASSERT(!viv_socktab_set_state(tab, 5, epoch_before_reset, VIV_SOCK_CONNECTED),
                 "a keyed write from before the reset lands nowhere");
     viv_socktab_reset(NULL);   // NULL-safe (a Proc that was never Linux)
-    viv_socktab_reset(&tab);   // idempotent
-    TEST_ASSERT(!viv_socktab_get(&tab, 5, NULL), "idempotent");
+    viv_socktab_reset(tab);   // idempotent
+    TEST_ASSERT(!viv_socktab_get(tab, 5, NULL), "idempotent");
 }
 
 // The close hook's regression (V-5). The hook lives in viv_linux_dispatch,
@@ -3405,32 +3407,33 @@ void test_vivarium_socktab_reset(void) {
 // stale entry -- writing a dial verb to a STRANGER'S connection. That is the
 // failure this asserts is impossible once drop has run.
 void test_vivarium_socktab_close_hook(void) {
-    static struct viv_socktab tab;
+    struct viv_socktab *const tab = test_scratch(sizeof *tab);
+    if (!tab) return;
     for (u32 i = 0; i < VIV_SOCK_MAX; i++) {
-        tab.s[i].fd = -1; tab.s[i].state = VIV_SOCK_FREE;
-        tab.s[i].proto = 0; tab.s[i].n = 0;
+        tab->s[i].fd = -1; tab->s[i].state = VIV_SOCK_FREE;
+        tab->s[i].proto = 0; tab->s[i].n = 0;
     }
 
     // fd 4 is a TCP socket on connection 11, born CONNECTED (accept's shape).
     struct viv_sock e;
-    TEST_ASSERT(viv_socktab_claim(&tab, 4, VIV_NET_TCP, 11, VIV_SOCK_CONNECTED, NULL),
+    TEST_ASSERT(viv_socktab_claim(tab, 4, VIV_NET_TCP, 11, VIV_SOCK_CONNECTED, NULL),
                 "claim fd 4 connected");
-    TEST_ASSERT(viv_socktab_get(&tab, 4, &e) && e.state == VIV_SOCK_CONNECTED,
+    TEST_ASSERT(viv_socktab_get(tab, 4, &e) && e.state == VIV_SOCK_CONNECTED,
                 "an accepted fd is born CONNECTED, not FRESH");
 
     // close(4) -- the hook.
-    viv_socktab_drop(&tab, 4);
+    viv_socktab_drop(tab, 4);
 
     // The kernel hands index 4 back to an unrelated open(). A socket call on it
     // must now say "not a socket", NOT resolve to connection 11.
-    TEST_ASSERT(!viv_socktab_get(&tab, 4, NULL),
+    TEST_ASSERT(!viv_socktab_get(tab, 4, NULL),
                 "a recycled fd index resolves to NO socket -- if this finds an "
                 "entry, connect() on an unrelated file would dial connection 11");
 
     // And when fd 4 legitimately becomes a socket again, it is a FRESH one.
-    TEST_ASSERT(viv_socktab_claim(&tab, 4, VIV_NET_UDP, 3, VIV_SOCK_FRESH, NULL),
+    TEST_ASSERT(viv_socktab_claim(tab, 4, VIV_NET_UDP, 3, VIV_SOCK_FRESH, NULL),
                 "reclaim fd 4");
-    TEST_ASSERT(viv_socktab_get(&tab, 4, &e) && e.state == VIV_SOCK_FRESH,
+    TEST_ASSERT(viv_socktab_get(tab, 4, &e) && e.state == VIV_SOCK_FRESH,
                 "the new socket is FRESH, not CONNECTED");
     TEST_ASSERT(e.proto == VIV_NET_UDP && e.n == 3,
                 "the new socket carries its OWN (proto, N) -- no bleed from the "
@@ -3441,32 +3444,33 @@ void test_vivarium_socktab_close_hook(void) {
 // kept the previous socket's port would let listen() announce a port THIS
 // socket never asked for -- the close-hook bug wearing a different hat.
 void test_vivarium_socktab_bind_fields(void) {
-    static struct viv_socktab tab;
+    struct viv_socktab *const tab = test_scratch(sizeof *tab);
+    if (!tab) return;
     for (u32 i = 0; i < VIV_SOCK_MAX; i++) {
-        tab.s[i].fd = -1; tab.s[i].state = VIV_SOCK_FREE;
-        tab.s[i].proto = 0; tab.s[i].n = 0;
-        tab.s[i].bound_addr = 0; tab.s[i].bound_port = 0;
+        tab->s[i].fd = -1; tab->s[i].state = VIV_SOCK_FREE;
+        tab->s[i].proto = 0; tab->s[i].n = 0;
+        tab->s[i].bound_addr = 0; tab->s[i].bound_port = 0;
     }
 
-    TEST_ASSERT(viv_socktab_has_room(&tab), "an empty table has room");
+    TEST_ASSERT(viv_socktab_has_room(tab), "an empty table has room");
     TEST_ASSERT(!viv_socktab_has_room(NULL), "NULL has no room (and does not fault)");
 
     struct viv_sock e;
-    TEST_ASSERT(viv_socktab_claim(&tab, 7, VIV_NET_TCP, 3, VIV_SOCK_FRESH, NULL), "claim fd 7");
-    TEST_ASSERT(viv_socktab_get(&tab, 7, &e) && e.bound_addr == 0 && e.bound_port == 0,
+    TEST_ASSERT(viv_socktab_claim(tab, 7, VIV_NET_TCP, 3, VIV_SOCK_FRESH, NULL), "claim fd 7");
+    TEST_ASSERT(viv_socktab_get(tab, 7, &e) && e.bound_addr == 0 && e.bound_port == 0,
                 "a fresh socket carries NO bind");
 
     // The keyed writers (bind + listen record through these), identity-guarded on
     // the snapshotted epoch.
-    TEST_ASSERT(viv_socktab_set_bound(&tab, 7, e.epoch, 0x7F000001u, 7789),
+    TEST_ASSERT(viv_socktab_set_bound(tab, 7, e.epoch, 0x7F000001u, 7789),
                 "set_bound applies to the current entry");   // 127.0.0.1!7789
-    TEST_ASSERT(viv_socktab_set_state(&tab, 7, e.epoch, VIV_SOCK_LISTENING),
+    TEST_ASSERT(viv_socktab_set_state(tab, 7, e.epoch, VIV_SOCK_LISTENING),
                 "set_state applies to the current entry");
 
-    viv_socktab_drop(&tab, 7);
+    viv_socktab_drop(tab, 7);
 
-    TEST_ASSERT(viv_socktab_claim(&tab, 7, VIV_NET_TCP, 4, VIV_SOCK_FRESH, NULL), "reclaim fd 7");
-    TEST_ASSERT(viv_socktab_get(&tab, 7, &e) && e.bound_port == 0 && e.bound_addr == 0,
+    TEST_ASSERT(viv_socktab_claim(tab, 7, VIV_NET_TCP, 4, VIV_SOCK_FRESH, NULL), "reclaim fd 7");
+    TEST_ASSERT(viv_socktab_get(tab, 7, &e) && e.bound_port == 0 && e.bound_addr == 0,
                 "the recycled slot carries NO stale bind -- if it did, this "
                 "socket's listen() would announce 127.0.0.1!7789");
     TEST_ASSERT(e.state == VIV_SOCK_FRESH, "and it is FRESH, not LISTENING");
@@ -3476,12 +3480,12 @@ void test_vivarium_socktab_bind_fields(void) {
     // has to hang up on it.
     u32 claimed = 1;
     for (s32 fd = 200; claimed < VIV_SOCK_MAX; fd++) {
-        if (!viv_socktab_claim(&tab, fd, VIV_NET_TCP, 1, VIV_SOCK_FRESH, NULL)) break;
+        if (!viv_socktab_claim(tab, fd, VIV_NET_TCP, 1, VIV_SOCK_FRESH, NULL)) break;
         claimed++;
     }
     TEST_ASSERT(claimed == VIV_SOCK_MAX, "filled to VIV_SOCK_MAX");
-    TEST_ASSERT(!viv_socktab_has_room(&tab), "a full table reports no room");
-    TEST_ASSERT(!viv_socktab_claim(&tab, 9999, VIV_NET_TCP, 1, VIV_SOCK_FRESH, NULL),
+    TEST_ASSERT(!viv_socktab_has_room(tab), "a full table reports no room");
+    TEST_ASSERT(!viv_socktab_claim(tab, 9999, VIV_NET_TCP, 1, VIV_SOCK_FRESH, NULL),
                 "and a claim on it does fail -- has_room agrees with claim");
 }
 
@@ -3512,30 +3516,31 @@ static bool socktab_commit(struct viv_socktab *tab, s32 fd, u64 epoch,
 // greater monotonic epoch. A test that recycled to a DIFFERENT n would pass on
 // the broken n-key too, and prove nothing.
 void test_vivarium_socktab_keyed_write_identity(void) {
-    static struct viv_socktab tab;
+    struct viv_socktab *const tab = test_scratch(sizeof *tab);
+    if (!tab) return;
     for (u32 i = 0; i < VIV_SOCK_MAX; i++) {
-        tab.s[i].fd = -1; tab.s[i].state = VIV_SOCK_FREE;
-        tab.s[i].proto = 0; tab.s[i].n = 0; tab.s[i].epoch = 0;
-        tab.s[i].bound_addr = 0; tab.s[i].bound_port = 0;
-        tab.s[i].remote_addr = 0; tab.s[i].remote_port = 0;
+        tab->s[i].fd = -1; tab->s[i].state = VIV_SOCK_FREE;
+        tab->s[i].proto = 0; tab->s[i].n = 0; tab->s[i].epoch = 0;
+        tab->s[i].bound_addr = 0; tab->s[i].bound_port = 0;
+        tab->s[i].remote_addr = 0; tab->s[i].remote_port = 0;
     }
-    tab.next_epoch = 0;
+    tab->next_epoch = 0;
 
     struct viv_sock e;
 
     // fd 3 is connection n=5; a connect() on it snapshotted its epoch, then blocked.
-    TEST_ASSERT(viv_socktab_claim(&tab, 3, VIV_NET_TCP, 5, VIV_SOCK_FRESH, NULL),
+    TEST_ASSERT(viv_socktab_claim(tab, 3, VIV_NET_TCP, 5, VIV_SOCK_FRESH, NULL),
                 "claim fd 3 n=5");
-    TEST_ASSERT(viv_socktab_get(&tab, 3, &e), "snapshot fd 3");
+    TEST_ASSERT(viv_socktab_get(tab, 3, &e), "snapshot fd 3");
     u64 stale_epoch = e.epoch;
     TEST_ASSERT(stale_epoch != 0, "a claimed socket has a nonzero epoch");
 
     // While it blocked, a peer close()d fd 3 and socket()ed a new one that netd
     // handed the SAME n=5 (its lowest-free default) at the SAME fd number.
-    viv_socktab_drop(&tab, 3);
-    TEST_ASSERT(viv_socktab_claim(&tab, 3, VIV_NET_TCP, 5, VIV_SOCK_FRESH, NULL),
+    viv_socktab_drop(tab, 3);
+    TEST_ASSERT(viv_socktab_claim(tab, 3, VIV_NET_TCP, 5, VIV_SOCK_FRESH, NULL),
                 "reclaim fd 3 with the SAME n=5 (netd's default recycle)");
-    TEST_ASSERT(viv_socktab_get(&tab, 3, &e), "snapshot the recycled fd 3");
+    TEST_ASSERT(viv_socktab_get(tab, 3, &e), "snapshot the recycled fd 3");
     TEST_ASSERT(e.n == 5 && e.epoch > stale_epoch,
                 "the recycled socket has the SAME n but a STRICTLY GREATER epoch "
                 "-- which is exactly why n cannot be the identity key (F1)");
@@ -3543,24 +3548,24 @@ void test_vivarium_socktab_keyed_write_identity(void) {
 
     // The stale connect's commit, keyed on the epoch IT snapshotted, must be
     // REFUSED even though n is unchanged -- the corruption an n-key would allow.
-    TEST_ASSERT(!socktab_commit(&tab, 3, stale_epoch, 0x0A000001u, 53),
+    TEST_ASSERT(!socktab_commit(tab, 3, stale_epoch, 0x0A000001u, 53),
                 "a keyed write on a stale epoch is refused -- EVEN WITH THE SAME n");
-    TEST_ASSERT(viv_socktab_get(&tab, 3, &e) &&
+    TEST_ASSERT(viv_socktab_get(tab, 3, &e) &&
                 e.n == 5 && e.state == VIV_SOCK_FRESH && e.remote_port == 0,
                 "the recycled socket is UNCORRUPTED -- still fresh, no stranger's peer");
 
     // set_state + set_bound honour the same epoch guard.
-    TEST_ASSERT(!viv_socktab_set_state(&tab, 3, stale_epoch, VIV_SOCK_LISTENING),
+    TEST_ASSERT(!viv_socktab_set_state(tab, 3, stale_epoch, VIV_SOCK_LISTENING),
                 "set_state on a stale epoch is refused");
-    TEST_ASSERT(!viv_socktab_set_bound(&tab, 3, stale_epoch, 0x7F000001u, 22),
+    TEST_ASSERT(!viv_socktab_set_bound(tab, 3, stale_epoch, 0x7F000001u, 22),
                 "set_bound on a stale epoch is refused");
-    TEST_ASSERT(viv_socktab_get(&tab, 3, &e) && e.state == VIV_SOCK_FRESH &&
+    TEST_ASSERT(viv_socktab_get(tab, 3, &e) && e.state == VIV_SOCK_FRESH &&
                 e.bound_port == 0, "the stale-epoch refusals changed nothing");
 
     // The matching-epoch write (the non-raced common case) DOES apply.
-    TEST_ASSERT(socktab_commit(&tab, 3, fresh_epoch, 0x0A000002u, 80),
+    TEST_ASSERT(socktab_commit(tab, 3, fresh_epoch, 0x0A000002u, 80),
                 "a keyed write on the CURRENT epoch applies");
-    TEST_ASSERT(viv_socktab_get(&tab, 3, &e) &&
+    TEST_ASSERT(viv_socktab_get(tab, 3, &e) &&
                 e.state == VIV_SOCK_CONNECTED && e.remote_port == 80 &&
                 e.remote_addr == 0x0A000002u,
                 "the current socket is now connected to its OWN peer");
@@ -3574,52 +3579,53 @@ void test_vivarium_socktab_keyed_write_identity(void) {
 // writer refuses a row in the wrong state and a stale epoch, one variable away
 // from the write it allows.
 void test_vivarium_socktab_connecting(void) {
-    static struct viv_socktab tab;
-    tab.lock = SPIN_LOCK_INIT;
+    struct viv_socktab *const tab = test_scratch(sizeof *tab);
+    if (!tab) return;
+    tab->lock = SPIN_LOCK_INIT;
     for (u32 i = 0; i < VIV_SOCK_MAX; i++) {
-        tab.s[i].fd = -1; tab.s[i].state = VIV_SOCK_FREE;
-        tab.s[i].proto = 0; tab.s[i].n = 0; tab.s[i].epoch = 0;
-        tab.s[i].bound_addr = 0; tab.s[i].bound_port = 0;
-        tab.s[i].remote_addr = 0; tab.s[i].remote_port = 0;
+        tab->s[i].fd = -1; tab->s[i].state = VIV_SOCK_FREE;
+        tab->s[i].proto = 0; tab->s[i].n = 0; tab->s[i].epoch = 0;
+        tab->s[i].bound_addr = 0; tab->s[i].bound_port = 0;
+        tab->s[i].remote_addr = 0; tab->s[i].remote_port = 0;
     }
-    tab.next_epoch = 0;
+    tab->next_epoch = 0;
     struct viv_sock e;
 
-    TEST_ASSERT(viv_socktab_claim(&tab, 4, VIV_NET_TCP, 7, VIV_SOCK_FRESH, NULL), "claim fd 4");
-    TEST_ASSERT(viv_socktab_get(&tab, 4, &e), "snapshot fd 4");
+    TEST_ASSERT(viv_socktab_claim(tab, 4, VIV_NET_TCP, 7, VIV_SOCK_FRESH, NULL), "claim fd 4");
+    TEST_ASSERT(viv_socktab_get(tab, 4, &e), "snapshot fd 4");
     u64 ep = e.epoch;
 
-    TEST_ASSERT(!viv_socktab_abort_connect(&tab, 4, ep),
+    TEST_ASSERT(!viv_socktab_abort_connect(tab, 4, ep),
                 "abort refuses a FRESH row -- there is no dial to abandon");
-    TEST_ASSERT(!viv_socktab_begin_connect(&tab, 4, ep + 1, 0x0A000002u, 80),
+    TEST_ASSERT(!viv_socktab_begin_connect(tab, 4, ep + 1, 0x0A000002u, 80),
                 "begin refuses a stale epoch");
-    TEST_ASSERT(viv_socktab_get(&tab, 4, &e) && e.state == VIV_SOCK_FRESH &&
+    TEST_ASSERT(viv_socktab_get(tab, 4, &e) && e.state == VIV_SOCK_FRESH &&
                 e.remote_port == 0, "the refusals changed nothing");
 
-    TEST_ASSERT(viv_socktab_begin_connect(&tab, 4, ep, 0x0A000002u, 80),
+    TEST_ASSERT(viv_socktab_begin_connect(tab, 4, ep, 0x0A000002u, 80),
                 "begin moves a FRESH row");
-    TEST_ASSERT(viv_socktab_get(&tab, 4, &e) && e.state == VIV_SOCK_CONNECTING &&
+    TEST_ASSERT(viv_socktab_get(tab, 4, &e) && e.state == VIV_SOCK_CONNECTING &&
                 e.remote_addr == 0x0A000002u && e.remote_port == 80 && e.n == 7,
                 "CONNECTING, carrying the dialed peer");
-    TEST_ASSERT(!viv_socktab_begin_connect(&tab, 4, ep, 0x0A000003u, 81),
+    TEST_ASSERT(!viv_socktab_begin_connect(tab, 4, ep, 0x0A000003u, 81),
                 "a second begin refuses: the row is no longer FRESH");
-    TEST_ASSERT(viv_socktab_get(&tab, 4, &e) && e.remote_port == 80,
+    TEST_ASSERT(viv_socktab_get(tab, 4, &e) && e.remote_port == 80,
                 "and keeps the FIRST dial's peer");
 
-    TEST_ASSERT(!viv_socktab_abort_connect(&tab, 4, ep + 1), "abort refuses a stale epoch");
-    TEST_ASSERT(viv_socktab_abort_connect(&tab, 4, ep), "abort moves a CONNECTING row");
-    TEST_ASSERT(viv_socktab_get(&tab, 4, &e) && e.state == VIV_SOCK_FRESH &&
+    TEST_ASSERT(!viv_socktab_abort_connect(tab, 4, ep + 1), "abort refuses a stale epoch");
+    TEST_ASSERT(viv_socktab_abort_connect(tab, 4, ep), "abort moves a CONNECTING row");
+    TEST_ASSERT(viv_socktab_get(tab, 4, &e) && e.state == VIV_SOCK_FRESH &&
                 e.remote_addr == 0 && e.remote_port == 0,
                 "FRESH again with the peer forgotten, so a retry dials anew");
 
-    TEST_ASSERT(viv_socktab_begin_connect(&tab, 4, ep, 0x0A000002u, 80), "dial again");
-    TEST_ASSERT(socktab_commit(&tab, 4, ep, 0x0A000002u, 80),
+    TEST_ASSERT(viv_socktab_begin_connect(tab, 4, ep, 0x0A000002u, 80), "dial again");
+    TEST_ASSERT(socktab_commit(tab, 4, ep, 0x0A000002u, 80),
                 "the handshake completed");
-    TEST_ASSERT(viv_socktab_get(&tab, 4, &e) && e.state == VIV_SOCK_CONNECTED &&
+    TEST_ASSERT(viv_socktab_get(tab, 4, &e) && e.state == VIV_SOCK_CONNECTED &&
                 e.remote_port == 80, "CONNECTED from CONNECTING");
-    TEST_ASSERT(!viv_socktab_abort_connect(&tab, 4, ep),
+    TEST_ASSERT(!viv_socktab_abort_connect(tab, 4, ep),
                 "abort refuses a CONNECTED row -- a late failure path cannot un-connect it");
-    TEST_ASSERT(viv_socktab_get(&tab, 4, &e) && e.state == VIV_SOCK_CONNECTED,
+    TEST_ASSERT(viv_socktab_get(tab, 4, &e) && e.state == VIV_SOCK_CONNECTED,
                 "still CONNECTED");
 }
 
@@ -5451,48 +5457,49 @@ void test_vivarium_socktab_arm_refusals(void) {
 // The alias rule's table op, directly: copy-with-fresh-epoch, replace-on-claim
 // at the target, the non-socket no-op, and the full-table refusal.
 void test_vivarium_socktab_alias(void) {
-    static struct viv_socktab tab;
+    struct viv_socktab *const tab = test_scratch(sizeof *tab);
+    if (!tab) return;
     for (u32 i = 0; i < VIV_SOCK_MAX; i++) {
-        tab.s[i].fd = -1; tab.s[i].state = VIV_SOCK_FREE;
-        tab.s[i].proto = 0; tab.s[i].n = 0; tab.s[i].epoch = 0;
+        tab->s[i].fd = -1; tab->s[i].state = VIV_SOCK_FREE;
+        tab->s[i].proto = 0; tab->s[i].n = 0; tab->s[i].epoch = 0;
     }
-    tab.next_epoch = 0;
-    tab.lock = SPIN_LOCK_INIT;
+    tab->next_epoch = 0;
+    tab->lock = SPIN_LOCK_INIT;
     struct viv_sock e, a;
 
-    TEST_ASSERT(viv_socktab_claim(&tab, 3, VIV_NET_TCP, 40, VIV_SOCK_CONNECTED, NULL), "claim fd 3");
-    TEST_ASSERT(viv_socktab_set_bound(&tab, 3, 1, 0x7f000001u, 8080)
-                || viv_socktab_get(&tab, 3, &e), "bound fields (epoch 1) or readable");
-    viv_socktab_get(&tab, 3, &e);
-    TEST_EXPECT_EQ(viv_socktab_alias(&tab, 3, 9), 1, "alias fd 3 -> 9");
-    TEST_ASSERT(viv_socktab_get(&tab, 9, &a) && a.proto == VIV_NET_TCP && a.n == 40
+    TEST_ASSERT(viv_socktab_claim(tab, 3, VIV_NET_TCP, 40, VIV_SOCK_CONNECTED, NULL), "claim fd 3");
+    TEST_ASSERT(viv_socktab_set_bound(tab, 3, 1, 0x7f000001u, 8080)
+                || viv_socktab_get(tab, 3, &e), "bound fields (epoch 1) or readable");
+    viv_socktab_get(tab, 3, &e);
+    TEST_EXPECT_EQ(viv_socktab_alias(tab, 3, 9), 1, "alias fd 3 -> 9");
+    TEST_ASSERT(viv_socktab_get(tab, 9, &a) && a.proto == VIV_NET_TCP && a.n == 40
                 && a.state == VIV_SOCK_CONNECTED && a.bound_port == e.bound_port,
                 "the alias carries the row's fields");
     TEST_ASSERT(a.epoch != e.epoch, "...with a FRESH epoch");
-    TEST_ASSERT(!viv_socktab_set_state(&tab, 9, e.epoch, VIV_SOCK_FRESH),
+    TEST_ASSERT(!viv_socktab_set_state(tab, 9, e.epoch, VIV_SOCK_FRESH),
                 "a keyed write with the source's epoch lands nowhere on the alias");
-    TEST_ASSERT(viv_socktab_get(&tab, 3, &e) && e.state == VIV_SOCK_CONNECTED,
+    TEST_ASSERT(viv_socktab_get(tab, 3, &e) && e.state == VIV_SOCK_CONNECTED,
                 "the source row is untouched");
-    TEST_EXPECT_EQ(viv_socktab_alias(&tab, 5, 10), 0, "a non-socket source is a no-op");
-    TEST_ASSERT(!viv_socktab_get(&tab, 10, NULL), "...and mints no row");
+    TEST_EXPECT_EQ(viv_socktab_alias(tab, 5, 10), 0, "a non-socket source is a no-op");
+    TEST_ASSERT(!viv_socktab_get(tab, 10, NULL), "...and mints no row");
     // Replace-on-claim at the target: a stale row keyed on 9 is REPLACED.
-    TEST_ASSERT(viv_socktab_claim(&tab, 4, VIV_NET_UDP, 41, VIV_SOCK_FRESH, NULL), "claim fd 4");
-    TEST_EXPECT_EQ(viv_socktab_alias(&tab, 4, 9), 1, "alias fd 4 -> 9 (over the old alias)");
+    TEST_ASSERT(viv_socktab_claim(tab, 4, VIV_NET_UDP, 41, VIV_SOCK_FRESH, NULL), "claim fd 4");
+    TEST_EXPECT_EQ(viv_socktab_alias(tab, 4, 9), 1, "alias fd 4 -> 9 (over the old alias)");
     u32 rows9 = 0;
     for (u32 i = 0; i < VIV_SOCK_MAX; i++)
-        if (tab.s[i].state != VIV_SOCK_FREE && tab.s[i].fd == 9) rows9++;
+        if (tab->s[i].state != VIV_SOCK_FREE && tab->s[i].fd == 9) rows9++;
     TEST_EXPECT_EQ((u64)rows9, 1ull, "exactly one row keyed on 9");
-    TEST_ASSERT(viv_socktab_get(&tab, 9, &a) && a.proto == VIV_NET_UDP, "...the new one");
-    TEST_ASSERT(viv_socktab_alias_fits(&tab, 3, 9), "fits: the target has a row to reuse");
-    TEST_ASSERT(viv_socktab_alias_fits(&tab, 5, 12), "fits: a non-socket source needs no row");
+    TEST_ASSERT(viv_socktab_get(tab, 9, &a) && a.proto == VIV_NET_UDP, "...the new one");
+    TEST_ASSERT(viv_socktab_alias_fits(tab, 3, 9), "fits: the target has a row to reuse");
+    TEST_ASSERT(viv_socktab_alias_fits(tab, 5, 12), "fits: a non-socket source needs no row");
     // Fill the table; then an alias onto a FRESH number has no room.
     for (s32 fd = 100; ; fd++) {
-        if (!viv_socktab_claim(&tab, fd, VIV_NET_TCP, 1, VIV_SOCK_FRESH, NULL)) break;
+        if (!viv_socktab_claim(tab, fd, VIV_NET_TCP, 1, VIV_SOCK_FRESH, NULL)) break;
     }
-    TEST_ASSERT(!viv_socktab_alias_fits(&tab, 3, 200), "full: an alias onto a fresh number does not fit");
-    TEST_EXPECT_EQ(viv_socktab_alias(&tab, 3, 200), -1, "...and the alias refuses (-1)");
-    TEST_ASSERT(viv_socktab_alias_fits(&tab, 3, 9), "full: onto a number WITH a row still fits");
-    TEST_EXPECT_EQ(viv_socktab_alias(&tab, 3, 9), 1, "...and succeeds by reusing that slot");
+    TEST_ASSERT(!viv_socktab_alias_fits(tab, 3, 200), "full: an alias onto a fresh number does not fit");
+    TEST_EXPECT_EQ(viv_socktab_alias(tab, 3, 200), -1, "...and the alias refuses (-1)");
+    TEST_ASSERT(viv_socktab_alias_fits(tab, 3, 9), "full: onto a number WITH a row still fits");
+    TEST_EXPECT_EQ(viv_socktab_alias(tab, 3, 9), 1, "...and succeeds by reusing that slot");
     TEST_EXPECT_EQ(viv_socktab_alias(NULL, 3, 9), 0, "NULL table: no-op");
 }
 

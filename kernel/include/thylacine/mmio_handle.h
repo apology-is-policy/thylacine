@@ -77,6 +77,10 @@ void kobj_mmio_reserve_kernel_ranges(void);
 // store to them would be one to that. Never given back, so each device is mapped once.
 volatile void *kobj_mmio_map_kernel(u64 pa, u64 size);
 
+// How many ranges can be claimed at once, those that the kernel reserves for itself among them: about 30 on a
+// BCM2711 whose display it holds.
+#define KOBJ_MMIO_MAX 64
+
 // Allocate a fresh KObj_MMIO claiming the PA range [pa, pa+size).
 // Returns NULL on:
 //   - pa or size not page-aligned (pa % PAGE_SIZE != 0; size % PAGE_SIZE != 0).

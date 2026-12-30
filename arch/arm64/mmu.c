@@ -236,6 +236,8 @@ _Static_assert((PTE_KERN_RW & PTE_UXN) != 0,
                "PTE_KERN_RW must NOT allow EL0 execution");
 _Static_assert((PTE_KERN_RW_NC_BLOCK & PTE_PXN) != 0 && (PTE_KERN_RW_NC_BLOCK & PTE_UXN) != 0,
                "PTE_KERN_RW_NC_BLOCK must allow no execution");
+_Static_assert((PTE_KERN_RW_NC & PTE_PXN) != 0 && (PTE_KERN_RW_NC & PTE_UXN) != 0,
+               "PTE_KERN_RW_NC must allow no execution");
 _Static_assert((PTE_KERN_RW_BLOCK & PTE_UXN) != 0,
                "PTE_KERN_RW_BLOCK must NOT allow EL0 execution");
 _Static_assert((PTE_DEVICE_RW & PTE_UXN) != 0 && (PTE_DEVICE_RW_BLOCK & PTE_UXN) != 0,
@@ -627,8 +629,7 @@ void mmu_retire_ttbr0_identity(void) {
 // attributes (PTE_DEVICE_RW). Returns the kernel VA of the first byte.
 //
 // `pa` must be 4 KiB-aligned (extincts otherwise). `size` is rounded
-// up to PAGE_SIZE. Returns NULL if the vmalloc l3 table runs out of
-// entries (logged but not fatal — the caller decides).
+// up to PAGE_SIZE. Extincts when the range runs out of entries.
 //
 // R6-B F121: TLB flush issued post-PTE-write. Some ARMv8 implementations
 // cache invalid PTEs in the TLB (per ARM ARM D5.7 implementation-defined);
@@ -636,6 +637,44 @@ void mmu_retire_ttbr0_identity(void) {
 // entry. After populating real PTEs, broadcast `tlbi vmalle1is` removes
 // any stale invalid entry. Cost is one flush per call (rare: the boot, and
 // the first claim of each PCI function).
+
+// The next `n_pages` places of the range, which show the pages from `pa` on. NULL, and nothing taken,
+// when fewer than `leave` would be left.
+static void *map_window(paddr_t pa, u32 n_pages, u64 attr, u32 leave) {
+    const bool alone = extinction_mmu_off() != 0;
+    const irq_state_t s = alone ? 0 : spin_lock_irqsave(&g_vmalloc_lock);
+    // R6-B F117: subtraction-form bound. Cannot wrap; safe even if
+    // ENTRIES_PER_TABLE were reduced or g_vmalloc_next_idx grew.
+    const u32 room = VMALLOC_MMIO_ENTRIES - g_vmalloc_next_idx;
+    if (n_pages > room || room - n_pages < leave) {
+        if (!alone) spin_unlock_irqrestore(&g_vmalloc_lock, s);
+        return NULL;
+    }
+
+    u32 start_idx = g_vmalloc_next_idx;
+    for (u32 i = 0; i < n_pages; i++) {
+        u32 idx = start_idx + i;
+        paddr_t page_pa = pa + ((paddr_t)i << PAGE_SHIFT);
+        // Two contiguous L3 tables back the window: [0,512) -> l3_vmalloc,
+        // [512,1024) -> l3_vmalloc2. A single mapping may straddle the
+        // boundary; each page is placed by its own global index. The
+        // returned VA stays contiguous because l2_vmalloc[0]/[1] map
+        // adjacent 2 MiB windows.
+        u64 *tbl = (idx < ENTRIES_PER_TABLE) ? l3_vmalloc : l3_vmalloc2;
+        tbl[idx % ENTRIES_PER_TABLE] = make_page_pte_l3(page_pa, attr);
+    }
+    g_vmalloc_next_idx += n_pages;
+
+    // R6-B F121: drain stores then flush TLB to remove any cached invalid
+    // entries on secondary CPUs that walked TTBR1 prior to this call.
+    dsb_ishst();
+    __asm__ __volatile__("tlbi vmalle1is" ::: "memory");
+    __asm__ __volatile__("dsb ish"        ::: "memory");
+    __asm__ __volatile__("isb"            ::: "memory");
+    if (!alone) spin_unlock_irqrestore(&g_vmalloc_lock, s);
+
+    return (void *)(uintptr_t)(VMALLOC_BASE + ((u64)start_idx << PAGE_SHIFT));
+}
 
 void *mmu_map_mmio(paddr_t pa, size_t size) {
     if (size == 0) return NULL;
@@ -660,42 +699,17 @@ void *mmu_map_mmio(paddr_t pa, size_t size) {
     }
 
     size_t aligned_size = (size + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
-    u32 n_pages = (u32)(aligned_size >> PAGE_SHIFT);
+    void *const va = map_window(pa, (u32)(aligned_size >> PAGE_SHIFT), PTE_DEVICE_RW, 0);
+    // v1.0 doesn't expand the range; extinct loudly so the bound is visible (rather than a
+    // silent NULL return that a caller might dereference).
+    if (!va) extinction("mmu_map_mmio: vmalloc MMIO pool exhausted (>1024 4-KiB pages)");
+    return va;
+}
 
-    const bool alone = extinction_mmu_off() != 0;
-    const irq_state_t s = alone ? 0 : spin_lock_irqsave(&g_vmalloc_lock);
-    // R6-B F117: subtraction-form bound. Cannot wrap; safe even if
-    // ENTRIES_PER_TABLE were reduced or g_vmalloc_next_idx grew.
-    if (n_pages > VMALLOC_MMIO_ENTRIES - g_vmalloc_next_idx) {
-        // Out of vmalloc space. v1.0 doesn't expand; extinct loudly so
-        // the bound is visible (rather than silent NULL return that a
-        // caller might dereference).
-        extinction("mmu_map_mmio: vmalloc MMIO pool exhausted (>1024 4-KiB pages)");
-    }
-
-    u32 start_idx = g_vmalloc_next_idx;
-    for (u32 i = 0; i < n_pages; i++) {
-        u32 idx = start_idx + i;
-        paddr_t page_pa = pa + ((paddr_t)i << PAGE_SHIFT);
-        // Two contiguous L3 tables back the window: [0,512) -> l3_vmalloc,
-        // [512,1024) -> l3_vmalloc2. A single mapping may straddle the
-        // boundary; each page is placed by its own global index. The
-        // returned VA stays contiguous because l2_vmalloc[0]/[1] map
-        // adjacent 2 MiB windows.
-        u64 *tbl = (idx < ENTRIES_PER_TABLE) ? l3_vmalloc : l3_vmalloc2;
-        tbl[idx % ENTRIES_PER_TABLE] = make_page_pte_l3(page_pa, PTE_DEVICE_RW);
-    }
-    g_vmalloc_next_idx += n_pages;
-
-    // R6-B F121: drain stores then flush TLB to remove any cached invalid
-    // entries on secondary CPUs that walked TTBR1 prior to this call.
-    dsb_ishst();
-    __asm__ __volatile__("tlbi vmalle1is" ::: "memory");
-    __asm__ __volatile__("dsb ish"        ::: "memory");
-    __asm__ __volatile__("isb"            ::: "memory");
-    if (!alone) spin_unlock_irqrestore(&g_vmalloc_lock, s);
-
-    return (void *)(uintptr_t)(VMALLOC_BASE + ((u64)start_idx << PAGE_SHIFT));
+void *mmu_map_shown(paddr_t pa, size_t size, u32 leave) {
+    if (size == 0 || (pa & (PAGE_SIZE - 1)) != 0 || size > (size_t)VMALLOC_MMIO_ENTRIES << PAGE_SHIFT) return NULL;
+    if (pa + size < pa || (pa + size - 1) >> mmu_pa_bits()) return NULL;
+    return map_window(pa, (u32)((size + PAGE_SIZE - 1) >> PAGE_SHIFT), PTE_KERN_RW_NC, leave);
 }
 
 #ifdef KERNEL_TESTS
