@@ -4291,7 +4291,12 @@ void test_devproc_maps_code_redacted(void) {
     const u64 top_va = EXEC_USER_BURROW_TOP - PAGE_SIZE;
     const u64 jit_len = 2ull * PAGE_SIZE;
 
-    static char a1[2048], a2[2048], b1[2048], b2[2048];
+    enum { ROOM = 2048 };
+    char *const a1 = test_scratch(ROOM);
+    char *const a2 = test_scratch(ROOM);
+    char *const b1 = test_scratch(ROOM);
+    char *const b2 = test_scratch(ROOM);
+    if (!a1 || !a2 || !b1 || !b2) return;
     long na1 = -2, na2 = -2, nb1 = -2, nb2 = -2;
     int  rc_low = -1, rc_top = -1;
     s64  rc_c1 = -1, rc_s1 = -1, rc_c2 = -1, rc_s2 = -1, rc_d1 = -1, rc_e1 = -1;
@@ -4314,9 +4319,9 @@ void test_devproc_maps_code_redacted(void) {
     rc_s1 = sys_jit_create_sealed_region(tgt, g_maps_thunk, 0, sizeof g_maps_thunk, &s1);
     rp->caps |= CAP_JIT;
     tgt->principal_id = foreign;
-    na1 = maps_read(tgt->pid, a1, (long)sizeof a1);
+    na1 = maps_read(tgt->pid, a1, (long)ROOM);
     tgt->principal_id = self_principal;
-    nb1 = maps_read(tgt->pid, b1, (long)sizeof b1);
+    nb1 = maps_read(tgt->pid, b1, (long)ROOM);
 
     // The same shapes again, at whatever addresses the aliases draw this time.
     rc_d1 = rc_c1 == 0 ? sys_jit_destroy_for_proc(tgt, w1) : -1;
@@ -4324,9 +4329,9 @@ void test_devproc_maps_code_redacted(void) {
     rc_c2 = sys_jit_create_region(tgt, jit_len, &w2, &x2);
     rc_s2 = sys_jit_create_sealed_region(tgt, g_maps_thunk, 0, sizeof g_maps_thunk, &s2);
     tgt->principal_id = foreign;
-    na2 = maps_read(tgt->pid, a2, (long)sizeof a2);
+    na2 = maps_read(tgt->pid, a2, (long)ROOM);
     tgt->principal_id = self_principal;
-    nb2 = maps_read(tgt->pid, b2, (long)sizeof b2);
+    nb2 = maps_read(tgt->pid, b2, (long)ROOM);
     rp->caps = rp_caps;
 
     proc_test_unlink(tgt);
@@ -4400,7 +4405,10 @@ void test_devproc_maps_code_truncated(void) {
     enum { CLUSTER = 64 };                            // > 2048 / ~48-byte rows
     const u64 cluster_va = EXEC_USER_BURROW_TOP - 2ull * CLUSTER * PAGE_SIZE;
 
-    static char fa[2048], ow[2048];
+    enum { ROOM = 2048 };
+    char *const fa = test_scratch(ROOM);
+    char *const ow = test_scratch(ROOM);
+    if (!fa || !ow) return;
     long nf = -2, no = -2;
     int mapped = 0;
     s64 rc = -1;
@@ -4421,9 +4429,9 @@ void test_devproc_maps_code_truncated(void) {
     rc = sys_jit_create_region(tgt, 2ull * PAGE_SIZE, &w, &x);
     rp->caps |= CAP_JIT;
     tgt->principal_id = foreign;
-    nf = maps_read(tgt->pid, fa, (long)sizeof fa);
+    nf = maps_read(tgt->pid, fa, (long)ROOM);
     tgt->principal_id = self_principal;
-    no = maps_read(tgt->pid, ow, (long)sizeof ow);
+    no = maps_read(tgt->pid, ow, (long)ROOM);
     rp->caps = rp_caps;
 
     proc_test_unlink(tgt);
@@ -4460,7 +4468,10 @@ void test_devproc_maps_code_trimmed(void) {
     enum { ROWS = 50 };
     const u64 base_va = 0x0000000010000000ull;
 
-    static char fa[2048], ow[2048];
+    enum { ROOM = 2048 };
+    char *const fa = test_scratch(ROOM);
+    char *const ow = test_scratch(ROOM);
+    if (!fa || !ow) return;
     long nf = -2, no = -2;
     int mapped = 0;
     s64 rc_c = -1, rc_s = -1;
@@ -4482,9 +4493,9 @@ void test_devproc_maps_code_trimmed(void) {
     rc_s = sys_jit_create_sealed_region(tgt, g_maps_thunk, 0, sizeof g_maps_thunk, &s);
     rp->caps |= CAP_JIT;
     tgt->principal_id = foreign;
-    nf = maps_read(tgt->pid, fa, (long)sizeof fa);
+    nf = maps_read(tgt->pid, fa, (long)ROOM);
     tgt->principal_id = self_principal;
-    no = maps_read(tgt->pid, ow, (long)sizeof ow);
+    no = maps_read(tgt->pid, ow, (long)ROOM);
     rp->caps = rp_caps;
 
     proc_test_unlink(tgt);
@@ -4536,7 +4547,10 @@ void test_devproc_maps_code_budget_stop(void) {
     const long budget  = (2048L - (long)(sizeof header - 1)) / (long)(sizeof zeroed - 1);
     const int  regions = (int)(budget / 2) + 1;      // two aliases each: past the budget
 
-    static char fa[2048], ow[2048];
+    enum { ROOM = 2048 };
+    char *const fa = test_scratch(ROOM);
+    char *const ow = test_scratch(ROOM);
+    if (!fa || !ow) return;
     long nf = -2, no = -2;
     int rc_top = -1, made = 0;
 
@@ -4554,9 +4568,9 @@ void test_devproc_maps_code_budget_stop(void) {
     }
     rp->caps |= CAP_JIT;
     tgt->principal_id = foreign;
-    nf = maps_read(tgt->pid, fa, (long)sizeof fa);
+    nf = maps_read(tgt->pid, fa, (long)ROOM);
     tgt->principal_id = self_principal;
-    no = maps_read(tgt->pid, ow, (long)sizeof ow);
+    no = maps_read(tgt->pid, ow, (long)ROOM);
     rp->caps = rp_caps;
 
     proc_test_unlink(tgt);
