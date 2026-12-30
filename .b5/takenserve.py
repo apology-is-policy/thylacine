@@ -9,14 +9,16 @@
 #   /late...html              a page, after 0.6 seconds each time          /late-none  an answer without a page as late
 #   /over/NAME                sent on to /NAME of the other name that this server has          /NAME.js   a worker's script that does nothing but keep what it hears
 #   /waits.js                 a worker that is installed when it is told so, and takes the pages that are there
-#   /forget-cache?clear=...   four of them are answered at once     /v.html?after-worker=N  N ms after /counter-corp.js?N (1, 15, 40)
+#   /forget-storage           what its website keeps goes, but not what it has loaded      /forget-cache?clear=...   four of them are answered at once     /v.html?after-worker=N  N ms after /counter-corp.js?N (1, 15, 40)
 #   /signal?NAME  /wait-signal?NAME   the second one is answered when the first one has come, with "heard", or with "nothing" after ten seconds
+#   /after-worker?N           N ms after /counter-corp.js?N      /count-NAME   how often it was asked for, and may be kept for ten minutes
 #   /cached.js                a worker that answers /cached from its cache      /reader.html   a frame that reads from its cache when it is told to
+#   /ahead.html                says whether it was loaded ahead for a worker, and how often it was asked for      /ahead.js   the worker that has it loaded ahead
 #   /breaks.js                a classic worker script that does not parse (a same-origin worker whose parse error the maker's own process reports)
 #   everything else is one letter
 import http.server, os, socketserver, sys, threading, time
 visits = 0; counted = 0; batched = 0; pages = 0; asked = set(); four = threading.Barrier(4); scripts = {str(n): threading.Event() for n in (1, 15, 40)}
-starting = threading.Event(); proceed = threading.Event(); signals = {}
+starting = threading.Event(); proceed = threading.Event(); signals = {}; asked_for = {}
 class Answer(http.server.BaseHTTPRequestHandler):
     def do_POST(self): self.send_response(204); self.end_headers()
     def do_GET(self):
@@ -36,6 +38,7 @@ class Answer(http.server.BaseHTTPRequestHandler):
         # The next page comes N milliseconds after the worker's script: its host is on the way then, and nobody waits for it any more.
         moment = self.path.partition('?')[2].removeprefix('after-worker=')
         if path == '/v.html' and moment in scripts: scripts[moment].wait(10); time.sleep(int(moment) / 1000)
+        if path == '/after-worker' and self.path.partition('?')[2] in scripts: scripts[self.path.partition('?')[2]].wait(10); time.sleep(int(self.path.partition('?')[2]) / 1000)
         body = open(os.path.join(sys.argv[1], path[1:] if path in ('/taken.html', '/stores.html', '/writes.html', '/fills.html', '/room.html', '/fills-cache.html') else 'plain.html'), 'rb').read() if path.endswith('.html') else b'x'
         if path == '/sandbox.html': body = b'<!doctype html><title>sandbox</title>'
         if path == '/counted-page.html':
@@ -69,6 +72,16 @@ onmessage = event => event.waitUntil((async () => {
             signal = signals.setdefault(self.path.partition('?')[2], threading.Event())
             if path == '/signal': signal.set()
             body = b'heard' if signal.wait(10) else b'nothing'
+        elif path == '/varies': body = self.headers.get('X-Kind', 'none').encode()
+        elif path == '/ahead.js':
+            body = b"""oninstall = event => event.waitUntil(skipWaiting());
+onactivate = event => event.waitUntil(registration.navigationPreload.enable().then(() => clients.claim()));
+onfetch = event => {
+    if (new URL(event.request.url).pathname === '/ahead.html') event.respondWith(event.preloadResponse.then(answer => answer ?? new Response('<title>nothing came ahead</title>', { headers: { 'Content-Type': 'text/html' } })));
+};"""
+        elif path == '/ahead.html':
+            asked_for[self.path] = asked_for.get(self.path, 0) + 1
+            body = b'<!doctype html><title>ahead %s, asked %d</title>' % (self.headers.get('Service-Worker-Navigation-Preload', 'without a word').encode(), asked_for[self.path])
         elif path == '/cached.js':
             body = b"""oninstall = event => event.waitUntil(skipWaiting());
 onactivate = event => event.waitUntil((async () => {
@@ -82,7 +95,14 @@ onfetch = event => {
             body = b"""<!doctype html><title>reader</title><script>
 let kept;
 const say = word => parent.postMessage(word, '*'), read = async () => (await kept.match('/part?slow=900')).text();
-onmessage = async () => {
+const measure = async () => {
+    const saved = (await caches.open('more')).put('/new', new Response('new'));
+    say('begun');
+    await saved;
+    say('read');
+};
+onmessage = async event => {
+    if (event.data === 'measure') return measure().catch(error => say(error.name));
     const first = read();
     say('begun');
     try { await first; for (let i = 0; i < 3; ++i) await read(); say('read'); } catch (error) { say(error.name); }
@@ -127,12 +147,15 @@ caches.open('frame').then(async cache => { kept = cache; await cache.put('/part?
         if path == '/visit': visits += 1; body = b'%d' % visits
         if path == '/counted': counted += 1; body = b'%d' % counted
         if path == '/batch-counted': batched += 1; body = b'%d' % batched
+        if path.startswith('/count-'): asked_for[path] = asked_for.get(path, 0) + 1; body = b'%d' % asked_for[path]
         self.send_response(204 if isEmpty else 200)
         if self.path == '/waits.js?alone' or path == '/updates.js': self.send_header('Cross-Origin-Embedder-Policy', 'require-corp')
         if path == '/sandbox.html': self.send_header('Content-Security-Policy', 'sandbox allow-scripts')
         if path == '/counter-corp.js': self.send_header('Cross-Origin-Embedder-Policy', 'require-corp')
         if path == '/forget-cache': self.send_header('Clear-Site-Data', '"cache"')
-        self.send_header('Content-Type', 'text/html' if path.endswith('.html') else 'text/javascript' if path.endswith('.js') else 'text/plain'); self.send_header('Cache-Control', 'max-age=600' if path in ('/counted', '/batch-counted', '/filler', '/counted-page.html') else 'no-store'); self.send_header('Access-Control-Allow-Origin', '*'); self.end_headers()
+        if path == '/varies': self.send_header('Vary', 'X-Kind')
+        if path == '/forget-storage': self.send_header('Clear-Site-Data', '"storage"')
+        self.send_header('Content-Type', 'text/html' if path.endswith('.html') else 'text/javascript' if path.endswith('.js') else 'text/plain'); self.send_header('Cache-Control', 'max-age=600' if path in ('/counted', '/batch-counted', '/filler', '/counted-page.html') or path.startswith('/count-') else 'no-store'); self.send_header('Access-Control-Allow-Origin', '*'); self.end_headers()
         if not isEmpty: self.wfile.write(body)
         if path == '/counter-corp.js' and moment in scripts: self.wfile.flush(); scripts[moment].set()
     def log_message(self, form, *words): print(self.path[:80], file=sys.stderr, flush=True)

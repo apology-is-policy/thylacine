@@ -14,6 +14,8 @@
 //   later=MS     nothing, for so long; also while a page is on its way
 //   choose=PATH  the file that is given when the page asks for one, from now on
 //   worker=ADDRESS  the network's process says that a service worker sends the page there      workers=  whether one runs in a local page's process
+//   writes=BYTES the network's process writes no file longer than that from now on; without a number as long as it likes
+//   runs         whether a service worker runs in the page's process
 //   threads      mark the network process thread count, then check its growth on the next call
 // With ! behind it (open!=ADDRESS) the next step does not wait until the page is at rest: loaded, and its title does not end with "...".
 // One line per step: "WALK number: title | address | place, - without one | which item of how many"; what happened meanwhile stands behind it, and
@@ -54,11 +56,13 @@
 #include <WebKit/WKView.h>
 #include <WebKit/WKWebsiteDataStoreRef.h>
 #include "WKAPICast.h"
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <malloc.h>
 #include <optional>
 #include <string>
+#include <sys/resource.h>
 #include <vector>
 #include <wtf/FileSystem.h>
 #include <wtf/MonotonicTime.h>
@@ -149,6 +153,30 @@ void checkNetworkThreads()
     if (count > walk.initialThreads + 8)
         return happened("network threads increased by " + std::to_string(count - walk.initialThreads));
     happened("network threads bounded");
+}
+
+void limitNetworkWrites(const std::string& most)
+{
+    pid_t pid = page().websiteDataStore().networkProcess().processID();
+    struct rlimit limit;
+    if (pid <= 0 || prlimit(pid, RLIMIT_FSIZE, nullptr, &limit))
+        return happened("no limit for the network's process");
+    limit.rlim_cur = most.empty() ? limit.rlim_max : std::stoul(most);
+    if (prlimit(pid, RLIMIT_FSIZE, &limit, nullptr))
+        return happened("no limit for the network's process");
+    // A write beyond the limit has to fail there, not to end it.
+    unsigned long long ignored = 0;
+    if (auto* file = fopen(("/proc/" + std::to_string(pid) + "/status").c_str(), "r")) {
+        char line[256];
+        while (fgets(line, sizeof(line), file)) {
+            if (sscanf(line, "SigIgn: %llx", &ignored) == 1)
+                break;
+        }
+        fclose(file);
+    }
+    if (!(ignored >> (SIGXFSZ - 1) & 1))
+        return happened("the network's process would end");
+    happened(most.empty() ? "writes are free" : "writes are limited");
 }
 
 // What this process holds, in MB, and no file stands behind.
@@ -311,6 +339,10 @@ void takeStep()
         walk.chosen = what;
     else if (word == "threads")
         checkNetworkThreads();
+    else if (word == "writes")
+        limitNetworkWrites(what);
+    else if (word == "runs")
+        happened(page().legacyMainFrameProcess().isRunningServiceWorkers() ? "runs a worker" : "runs no worker");
     else if (word == "hosts")
         walk.asksHosts = true;
     else if (word == "tab") {
@@ -411,6 +443,8 @@ int main(int argc, char** argv)
         return WebKit::NetworkProcessMain(argc, argv);
 
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    // For the step `writes`: the processes that are started from here have it from here.
+    signal(SIGXFSZ, SIG_IGN);
     bool isTaken = false, isFresh = false, isStored = false;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--taken"))

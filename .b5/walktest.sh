@@ -31,7 +31,7 @@ run() {
     local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
     cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
     # Their server gives a page once.
-    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores | reopens-cache) kinds="kept stored";; fills-frame | remembers | counted-local | stores-vary | clears-together | saves-before-leaving | fills-disk-index | repairs-cache | repairs-header | reads-during-save | saves-inline | reads-beside | reads-beside-frames | reads-after-crash | fails-write | forgets-body | answers-while-busy) kinds=stored;; saves-together | many-caches | saves-forty | reuses-cache-name | deletes-while-opening) kinds="kept stored";; idle-shared | leaves-shared | restarts-shared | idle-install) kinds=fresh;; esac
+    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores | reopens-cache) kinds="kept stored";; fills-frame | remembers | counted-local | stores-vary | clears-together | saves-before-leaving | fills-disk-index | repairs-cache | repairs-header | reads-during-save | saves-inline | reads-beside | reads-beside-frames | reads-after-crash | clears-in-turn | clears-removed | saves-varying | breaks-off | keeps-list | forgets-removed | measures-beside | clears-while-reading | fails-write | forgets-body | answers-while-busy) kinds=stored;; saves-together | many-caches | saves-forty | reuses-cache-name | deletes-while-opening) kinds="kept stored";; idle-shared | leaves-shared | restarts-shared | idle-install) kinds=fresh;; esac
     for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
 }
 # First start in this walk's new home, which keeps one body. Then the body gets shorter (repairs-cache) or its record goes (forgets-body).
@@ -102,9 +102,15 @@ if re.search(r'^timeout: the monitored command dumped core$', open(f'{n}-{kind}.
 # to a local page's never what a website wrote.
 for said in sorted(set(re.findall(r'^TOLD (.*)$', open(f'{n}-{kind}.out', errors='replace').read(), re.M))): bad += 1; print(f'      a process was told {said}')
 # What a local page keeps never lies on the disk, and what a website keeps does.
-if n in ('saves-inline', 'forgets-body'):
+if n in ('saves-inline', 'forgets-body', 'clears-removed'):
     blobs = glob.glob(f'{d}/stored-{n}/lib/webkit/**/Records/*/*/*-blob', recursive=True)
     if blobs: bad += 1; print(f'      {len(blobs)} separate bodies remain after the walk')
+if n in ('breaks-off', 'forgets-removed'):
+    root = f'{d}/stored-{n}/lib/webkit/**/'; wanted = 1 if n == 'breaks-off' else 2
+    files = [p for p in glob.glob(root + 'Records/*/*/*', recursive=True)]; blobs = [p for p in files if p.endswith('-blob')]; places = glob.glob(root + 'Records/*/*/', recursive=True)
+    if [len(blobs), len(files) - len(blobs), len(places)] != [wanted] * 3: bad += 1; print(f'      {len(blobs)} separate bodies remain after the walk, {len(files) - len(blobs)} records, {len(places)} caches; wanted {wanted} of each')
+    sizes = [int(open(p).read()) for p in glob.glob(root + 'estimatedsize', recursive=True)]
+    if len(sizes) != 1 or not wanted * 100000 <= sizes[0] < wanted * 150000: bad += 1; print(f'      the size on the disk says {sizes}')
 if (n, kind) == ('stores', 'stored'):
     kept = ['http' in open(p, errors='replace').read() for p in glob.glob(f'{d}/stored-{n}/lib/webkit/**/origin', recursive=True)]
     if not any(kept) or not all(kept): bad += 1; print(f'      on the disk lies what {kept.count(True)} websites and {kept.count(False)} others have kept')
@@ -436,6 +442,18 @@ open=$web/v.html => v - - | web/v.html | - | 11/11
 js=document.title='...'; setTimeout(() => fetch('/counted?quick').then(r => r.text()).then(n => { document.title = 'asked ' + n; }), 1200) => asked 5 | web/v.html | - | 11/11
 js=document.title='...'; fetch('/counted?quick').then(r => r.text()).then(n => { document.title = 'asked ' + n; }) => asked 5 | web/v.html | - | 11/11
 STEPS
+# One clearing runs, for another port of the site, and the one of all that this site has comes meanwhile: it is not forgotten.
+run clears-in-turn <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=${counted/counted/count-turn} => asked 1 | web/w.html | - | 1/1
+js=document.title='...'; (async () => { for (let i=0; i<1500; i+=50) await Promise.all(Array.from({length:50},async (_,n) => (await fetch('/filler?turn' + (i+n))).text())); document.title='filled'; })().catch(e => { document.title=e.name; }) => filled | web/w.html | - | 1/1
+later=4000 => filled | web/w.html | - | 1/1
+open=$web/v.html => v - - | web/v.html | - | 2/2
+js=${counted/counted/count-turn} => asked 1 | web/v.html | - | 2/2
+js=document.title='...'; (async () => { const part=fetch('http://localhost:$port2/forget-cache?part'); await new Promise(done => setTimeout(done, 10)); const all=fetch('/forget-cache?all'); document.title='cleared ' + (await Promise.all([part, all])).filter(r => r.ok).length; })().catch(e => { document.title=e.name; }) => cleared 2 | web/v.html | - | 2/2
+open=$web/w.html => w - - | web/w.html | - | 3/3
+js=${counted/counted/count-turn} => asked 2 | web/w.html | - | 3/3
+STEPS
 # Overlapping clears have to finish before the site asks again. The other site keeps its answer.
 run clears-together <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
@@ -496,9 +514,9 @@ STEPS
 # The page leaves while the shared worker is starting. No other window keeps it alive.
 run leaves-shared <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
-js=window.counter = new SharedWorker('/counter-corp.js?1'); location.href = '/v.html?after-worker=1' => v?after-worker=1 - - | web/v.html?after-worker=1 | - | 2/2
-js=window.counter = new SharedWorker('/counter-corp.js?15'); location.href = '/v.html?after-worker=15' => v?after-worker=15 - - | web/v.html?after-worker=15 | - | 3/3
-js=window.counter = new SharedWorker('/counter-corp.js?40'); location.href = '/v.html?after-worker=40' => v?after-worker=40 - - | web/v.html?after-worker=40 | - | 4/4
+js=window.counter = new SharedWorker('/counter-corp.js?1'); fetch('/after-worker?1').then(() => { location.href = '/v.html?after-worker=1'; }) => v?after-worker=1 - - | web/v.html?after-worker=1 | - | 2/2
+js=window.counter = new SharedWorker('/counter-corp.js?15'); fetch('/after-worker?15').then(() => { location.href = '/v.html?after-worker=15'; }) => v?after-worker=15 - - | web/v.html?after-worker=15 | - | 3/3
+js=window.counter = new SharedWorker('/counter-corp.js?40'); fetch('/after-worker?40').then(() => { location.href = '/v.html?after-worker=40'; }) => v?after-worker=40 - - | web/v.html?after-worker=40 | - | 4/4
 later=10000 => v?after-worker=40 - - | web/v.html?after-worker=40 | - | 4/4
 hosts => v?after-worker=40 - - | web/v.html?after-worker=40 | - | 4/4 (worker hosts 0)
 STEPS
@@ -954,6 +972,34 @@ js=document.title='...'; (async () => { if(await (await fetch('/wait-signal?fram
 window=0 => ~forty ready \| web/w\.html \| - \| 1/1$said
 js=document.title='...'; finished.then(value=>{document.title=value;}) => forty read | web/w.html | - | 1/1
 STEPS
+# The same for the first save after a new start of the network's process: it has all that this origin keeps measured, for each of the forty frames.
+run measures-beside <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; let ready=0, begun=0, over=0, end; window.finished=new Promise(done=>{ end=done; }); onmessage=e=>{ if(e.data==='ready') { if(++ready===40) document.title='forty ready'; } else if(e.data==='begun') { if(++begun===40) fetch('/signal?measures'); } else if(e.data!=='read') { document.title=e.data; end(e.data); } else if(++over===40) end('forty saved'); }; for(let i=0;i<40;++i) { const f=document.createElement('iframe'); f.src='http://f'+i+'.localhost:$port/reader.html'; document.body.append(f); } => forty ready | web/w.html | - | 1/1
+tab=$other/v.html => ~v - - \| $o/v\.html \| - \| 1/1$said
+js=document.title='...'; caches.open('neighbor').then(async c=>{ await c.put('/part',new Response('neighbor')); document.title='neighbor ready'; }).catch(e=>{document.title=e.name;}) => ~neighbor ready \| $o/v\.html \| - \| 1/1$said
+network => ~neighbor ready \| $o/v\.html \| - \| 1/1$said
+js=document.title='...'; caches.open('neighbor').then(c=>{ window.neighbor=c; document.title='neighbor again'; }).catch(e=>{document.title=e.name;}) => ~neighbor again \| $o/v\.html \| - \| 1/1$said
+window=0 => ~forty ready \| web/w\.html \| - \| 1/1$said
+js!=for(const f of document.querySelectorAll('iframe')) f.contentWindow.postMessage('measure','*') => wait
+window!=1 => wait
+js=document.title='...'; (async () => { if(await (await fetch('/wait-signal?measures')).text()!=='heard') throw Error(); await new Promise(done=>setTimeout(done,300)); const start=performance.now(), value=await (await neighbor.match('/part')).text(); document.title=value+(performance.now()-start<2000?' in time':' late'); })().catch(e=>{document.title=e.name;}) => ~neighbor in time \| $o/v\.html \| - \| 1/1$said
+window=0 => ~forty ready \| web/w\.html \| - \| 1/1$said
+js=document.title='...'; finished.then(value=>{document.title=value;}) => forty saved | web/w.html | - | 1/1
+STEPS
+# A website has its storage cleared while sixty of its reads wait for the disk: each of them is answered, and another port of the same site has the line then.
+run clears-while-reading <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; caches.open('many').then(async c=>{ window.many=c; await c.put('/part?slow=150',new Response('many')); document.title='many ready'; }).catch(e=>{document.title=e.name;}) => many ready | web/w.html | - | 1/1
+tab=http://localhost:$port2/v.html => ~v - - \| http://localhost:$port2/v\.html \| - \| 1/1$said
+js=document.title='...'; caches.open('mine').then(async c=>{ window.mine=c; await c.put('/part',new Response('mine')); document.title='mine ready'; }).catch(e=>{document.title=e.name;}) => ~mine ready \| http://localhost:$port2/v\.html \| - \| 1/1$said
+window=0 => ~many ready \| web/w\.html \| - \| 1/1$said
+js!=window.reads=Promise.allSettled(Array.from({length:60},()=>many.match('/part?slow=150'))).then(a=>a.length+' answered'); setTimeout(async () => { const start=performance.now(); await fetch('/forget-storage'); window.cleared=performance.now()-start<3000 ? 'cleared in time' : 'cleared late'; fetch('/signal?clears'); },300) => wait
+window!=1 => wait
+js=document.title='...'; (async () => { if(await (await fetch('$web/wait-signal?clears')).text()!=='heard') throw Error(); const start=performance.now(), value=await (await mine.match('/part')).text(); document.title=value+(performance.now()-start<2000?' in time':' late'); })().catch(e=>{document.title=e.name;}) => ~mine in time \| http://localhost:$port2/v\.html \| - \| 1/1$said
+window=0 => ~many ready \| web/w\.html \| - \| 1/1$said
+js=document.title='...'; reads.then(async value=>{ document.title=value+', '+cleared+', '+(await caches.keys()).length+' left'; }).catch(e=>{document.title=e.name;}) => 60 answered, cleared in time, 0 left | web/w.html | - | 1/1
+STEPS
 # A page ends while its reads wait for the disk. Another tab of the same website does not wait for what nobody takes any more.
 run reads-after-crash <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
@@ -967,12 +1013,21 @@ crash => ~.* \(the page's process ended\).*
 window!=1 => wait
 js=document.title='...'; (async () => { const start=performance.now(), value=await (await mine.match('/part')).text(); document.title=value+(performance.now()-start<2000?' in time':' late'); })().catch(e=>{document.title=e.name;}) => ~mine in time \| web/v\.html \| - \| 1/1$said
 STEPS
+# What was loaded ahead for a worker is what it answers with, in the tab of its process and in another one. Each page is asked for once.
+run loads-ahead <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; navigator.serviceWorker.oncontrollerchange=()=>{ document.title='has a worker'; }; navigator.serviceWorker.register('/ahead.js').catch(e=>{document.title=e.name;}) => has a worker | web/w.html | - | 1/1
+open=$web/ahead.html?one => ahead true, asked 1 | web/ahead.html?one | - | 2/2
+tab=$web/ahead.html?two => ~ahead true, asked 1 \| web/ahead\.html\?two \| - \| 1/1$said
+STEPS
 # The first tab's process has the worker. While the page there is busy, the worker answers the second tab from its cache.
 run answers-while-busy <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
 js=document.title='...'; navigator.serviceWorker.oncontrollerchange=()=>{ document.title='has a worker'; }; navigator.serviceWorker.register('/cached.js').catch(e=>{document.title=e.name;}) => has a worker | web/w.html | - | 1/1
+runs => has a worker | web/w.html | - | 1/1 (runs a worker)
 tab=$web/v.html => ~v - - \| web/v\.html \| - \| 1/1$said
 js=document.title='...'; fetch('/cached').then(r=>r.text()).then(t=>{ document.title=t+' at rest'; }).catch(e=>{document.title=e.name;}) => ~cached at rest \| web/v\.html \| - \| 1/1$said
+runs => ~cached at rest \| web/v\.html \| - \| 1/1 \(runs no worker\)$said
 window=0 => ~has a worker \| web/w\.html \| - \| 1/1$said
 js!=fetch('/signal?busy').then(()=>{ const end=performance.now()+7000; while(performance.now()<end); }) => wait
 window!=1 => wait
@@ -1004,15 +1059,50 @@ run repairs-header <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
 js=document.title='...'; (async () => { const say=x=>fetch('/signal?repairs-header-'+x), hear=async x=>{ if(await (await fetch('/wait-signal?repairs-header-'+x)).text()!=='heard') throw Error(); }; const c=await caches.open('repair'), late='R'.repeat(100000); await c.put('/body',new Response('Q'.repeat(100000))); await say('saved'); await hear('ready'); await c.put('/body',new Response(late)); document.title=await (await c.match('/body')).text() === late ? 'restored' : 'wrong'; })().catch(e=>{document.title=e.name;}) => restored | web/w.html | - | 1/1
 STEPS
-# For a while nothing can be written beside the body, nor taken away there (meddle). The page hears that its save failed, the entry is gone, and the next save is a new one.
+# For a while nothing can be written beside the body, nor taken away there (meddle). The page hears that its save failed, and has what it had, also when the cache is opened
+# anew. The next save is in its place.
 run fails-write <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
-js=document.title='...'; (async () => { const say=x=>fetch('/signal?fails-write-'+x), hear=async x=>{ if(await (await fetch('/wait-signal?fails-write-'+x)).text()!=='heard') throw Error(); }; const c=await caches.open('refused'), save=x=>c.put('/body',new Response(x.repeat(100000))), is=async () => { const r=await c.match('/body'); return r ? ({Q:'old',R:'new'})[(await r.text())[0]] : 'absent'; }; await save('Q'); await say('saved'); await hear('shut'); const answer=await save('R').then(()=>'saved',e=>e.name), left=await is(); await say('tried'); await hear('ready'); await save('R'); document.title=answer+', '+left+', then '+await is(); })().catch(e=>{document.title=e.name;}) => TypeError, absent, then new | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const say=x=>fetch('/signal?fails-write-'+x), hear=async x=>{ if(await (await fetch('/wait-signal?fails-write-'+x)).text()!=='heard') throw Error(); }; const c=await caches.open('refused'), save=x=>c.put('/body',new Response(x.repeat(100000))), is=async () => { const r=await c.match('/body'); return r ? ({Q:'old',R:'new'})[(await r.text())[0]] : 'absent'; }; await save('Q'); await say('saved'); await hear('shut'); const answer=await save('R').then(()=>'saved',e=>e.name), left=await is(); await say('tried'); await hear('ready'); document.title=answer+', '+left+', still '+await is(); })().catch(e=>{document.title=e.name;}) => TypeError, old, still old | web/w.html | - | 1/1
+reload => w - - | web/w.html | - | 1/1
+js=document.title='...'; (async () => { window.c=await caches.open('refused'); window.is=async () => { const r=await c.match('/body'); return r ? ({Q:'old',R:'new'})[(await r.text())[0]] : 'absent'; }; const was=await is(); await c.put('/body',new Response('R'.repeat(100000))); document.title=was+', then '+await is(); })().catch(e=>{document.title=e.name;}) => old, then new | web/w.html | - | 1/1
+reload => w - - | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const c=await caches.open('refused'), r=await c.match('/body'); document.title=(await c.keys()).length+' listed, '+(r ? ({Q:'old',R:'new'})[(await r.text())[0]] : 'absent'); })().catch(e=>{document.title=e.name;}) => 1 listed, new | web/w.html | - | 1/1
+STEPS
+# The network's process may write no file longer than two million bytes for a while: a save of four million breaks off in the middle. Nothing of it stays on the disk or in
+# the count, and the next one has its place.
+run breaks-off <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const big=await caches.open('big'); window.big=big; window.save=(key,x,n)=>big.put(key,new Response(x.repeat(n))); await save('/body','Q',1000000); document.title='first saved'; })().catch(e=>{document.title=e.name;}) => first saved | web/w.html | - | 1/1
+writes=2000000 => first saved | web/w.html | - | 1/1 (writes are limited)
+js=document.title='...'; (async () => { const answer=await save('/body','R',4000000).then(()=>'saved',e=>e.name), left=await big.match('/body') ? 'there' : 'absent'; await save('/other','S',100000); document.title=answer+', '+left+', '+(await big.keys()).length+' listed, '+(await (await big.match('/other')).text())[0]; })().catch(e=>{document.title=e.name;}) => TypeError, absent, 1 listed, S | web/w.html | - | 1/1
 STEPS
 # The disk index keeps the address and a key without the query. A deletion makes room immediately.
 run fills-disk-index <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
 js=document.title='...'; (async () => { const c=await caches.open('long'), path='x'.repeat(1024*1024), key=i => '/' + i + '/' + path + '?q', save=i => c.put(key(i), new Response('body-' + i)); let n=0, answer='full'; try { for (; n<36; ++n) await save(n); } catch (e) { answer=e.name; } if (await c.match(key(n)) || !(await c.delete(key(0)))) throw Error(); await save(n); document.title=answer + ' at ' + n + ', then ' + await (await c.match(key(n))).text(); })().catch(e => { document.title=e.name; }) => ~QuotaExceededError at (3[01]), then body-\1 \| web/w\.html \| - \| 1/1
+STEPS
+# A name is removed while the page holds its cache, and the network's process ends. The next one lets go of what no list names, and of nothing else.
+run forgets-removed <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const save=async (name,x)=>{ const c=await caches.open(name); await c.put('/body',new Response(x.repeat(100000))); return c; }; await save('kept','K'); window.held=await save('held','H'); if(!await caches.delete('held')) throw Error(); document.title='holds '+(await (await held.match('/body')).text())[0]; })().catch(e=>{document.title=e.name;}) => holds H | web/w.html | - | 1/1
+network => holds H | web/w.html | - | 1/1
+js=document.title='...'; (async () => { await (await caches.open('next')).put('/body',new Response('N'.repeat(100000))); const read=async name=>(await (await (await caches.open(name)).match('/body')).text())[0]; document.title=(await caches.keys()).join(' ')+', '+await read('kept')+await read('next'); })().catch(e=>{document.title=e.name;}) => kept next, KN | web/w.html | - | 1/1
+STEPS
+# The only name goes while the page holds its cache, and then the site's storage is cleared: the cache and its files go with it.
+run clears-removed <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; (async () => { window.only=await caches.open('only'); await only.put('/body',new Response('Q'.repeat(100000))); if(!await caches.delete('only')) throw Error(); document.title='holds '+(await (await only.match('/body')).text())[0]; })().catch(e=>{document.title=e.name;}) => holds Q | web/w.html | - | 1/1
+js=document.title='...'; (async () => { await fetch('/forget-storage'); const left=await only.match('/body').then(r=>r ? 'there' : 'absent',()=>'absent'); document.title=left+', '+(await caches.keys()).length+' names'; })().catch(e=>{document.title=e.name;}) => absent, 0 names | web/w.html | - | 1/1
+STEPS
+# The list of the names cannot be written: the new name is refused, and the next network's process still finds the old ones.
+run keeps-list <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; (async () => { for(const name of ['one','two']) await (await caches.open(name)).put('/word',new Response(name)); document.title='two saved'; })().catch(e=>{document.title=e.name;}) => two saved | web/w.html | - | 1/1
+writes=30 => two saved | web/w.html | - | 1/1 (writes are limited)
+js=document.title='...'; (async () => { const answer=await caches.open('three').then(()=>'opened',e=>e.name); document.title=answer+', '+(await caches.keys()).join(' '); })().catch(e=>{document.title=e.name;}) => TypeError, one two | web/w.html | - | 1/1
+network => TypeError, one two | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const read=async name=>(await (await (await caches.open(name)).match('/word')).text()); document.title=(await caches.keys()).join(' ')+', '+await read('one')+' '+await read('two'); })().catch(e=>{document.title=e.name;}) => one two, one two | web/w.html | - | 1/1
 STEPS
 # Removing a name and opening it again in the same turn preserves the old handle.
 run reuses-cache-name <<STEPS
@@ -1039,6 +1129,11 @@ run saves-before-leaving <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
 js=document.title='...'; caches.open('leaving').then(c => { for (let i=0; i<8; ++i) c.put('/part-' + i, new Response('body-' + i + 'x'.repeat(4000000))); location.href='/v.html'; }) => v - - | web/v.html | - | 2/2
 js=document.title='...'; (async () => { const c=await caches.open('leaving'); for (let n=0; n<100 && (await c.keys()).length<8; ++n) await new Promise(done => setTimeout(done, 50)); for (let i=0; i<8; ++i) if (await (await c.match('/part-' + i)).text() !== 'body-' + i + 'x'.repeat(4000000)) throw Error(); document.title='eight read back'; })().catch(e => { document.title=e.name; }) => eight read back | web/v.html | - | 2/2
+STEPS
+# One address is there, and two answers that differ by a header are saved over it together. Each has an entry of its own.
+run saves-varying <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const c=await caches.open('varying'), ask=kind => new Request('/varies', { headers: { 'X-Kind': kind } }); await c.put('/varies', new Response('plain')); await c.addAll([ask('a'), ask('b')]); const last=await c.match(ask('b')); document.title=(await c.keys()).length+' listed, '+(last ? await last.text() : 'absent'); })().catch(e => { document.title=e.name; }) => 2 listed, b | web/w.html | - | 1/1
 STEPS
 # Overlapping saves to one existing address all complete. The last response is one of the eight.
 run saves-together <<STEPS
