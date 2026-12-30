@@ -14,6 +14,8 @@ void io_write32(volatile void *address, u32 value);
 void dc_civac_range(const volatile void *address, unsigned long bytes);
 void dsb_sy(void);
 u64 timer_now_ns(void);
+u64 timer_get_counter(void);
+u64 timer_read_hz(void);
 struct Rendez { int nobody; };
 #define RENDEZ_INIT { 0 }
 int tsleep(struct Rendez *r, int (*cond)(void *), void *arg, u64 deadline);

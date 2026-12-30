@@ -1,5 +1,5 @@
-// What the kernel prints, on a picture (arch/arm64/fwscreen.h). The picture here is memory of ours, for no machine that
-// the suite runs on has a firmware that gives one.
+// What the kernel prints, on a picture (arch/arm64/fwscreen.h). In the first two the picture is memory of ours, for hardly
+// a machine that the suite runs on has a firmware that gives one. The third is for those that do.
 //
 //   fwscreen.map_for_a_picture
 //     Memory for a picture is mapped past the caches, writable and never executable; what is asked for wrongly, or leaves
@@ -147,7 +147,9 @@ static bool taken(u64 pa, u64 size) { return size != 0 && kobj_mmio_pa_claimed(p
 void test_fwscreen_nobody_has_the_display(void) {
     u64 pa, size;
     const char *what;
-    if (!test_requires(fwscreen_held(0, &pa, &size, &what), "thylacine.log-screen", 0, false, "nothing is held")) return;
+    // A card may ask and get none: that is no fault, but then it is not the launcher's word that is missing.
+    const bool asked = dtb_bootargs_word("thylacine.log-screen=", "firmware") == DTB_WORD_IS;
+    if (!test_requires(fwscreen_held(0, &pa, &size, &what), asked ? "a firmware that gives a picture" : "thylacine.log-screen", 0, false, "nothing is held")) return;
     for (u32 i = 0; fwscreen_held(i, &pa, &size, &what); i++) TEST_ASSERT(taken(pa, size), "a program could have the picture, or the mailbox");
     if (!fwscreen_on()) return;
     u32 tried = 0;

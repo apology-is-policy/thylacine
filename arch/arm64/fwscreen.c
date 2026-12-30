@@ -30,6 +30,7 @@
 #define TURN_NS         (100ull * 1000000ull)
 #define LEAVE_PAGES     256u            // of the kernel's range for registers, for all that is mapped later
 #define CLOCK_LOOKS     (1u << 20)      // at a counter that has to move
+static const char MAILBOX[] = "the firmware's mailbox";
 
 // The questions, in a page of the image with nothing else in it. The image is held, so nobody is ever given this page: an
 // answer that comes after all lies here.
@@ -49,23 +50,17 @@ static struct logscreen g_screen;
 static u64 g_seen;
 static bool g_open;                     // a place was not there yet
 
-static u64 count(void) {
-    u64 v;
-    __asm__ __volatile__("isb\n mrs %0, cntvct_el0" : "=r"(v));
-    return v;
-}
-
-// timer.c does not know the frequency yet.
+// timer_now_ns is 0 until timer_init, which comes later.
 static u64 now(void) {
-    const u64 c = count();
+    const u64 c = timer_get_counter();
     return c / g_hz * 1000000000ull + c % g_hz * 1000000000ull / g_hz;
 }
 
 static bool clock_moves(void) {
-    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(g_hz));
+    g_hz = timer_read_hz();
     if (g_hz == 0) return false;
-    const u64 first = count();
-    for (u32 i = 0; i < CLOCK_LOOKS; i++) if (count() != first) return true;
+    const u64 first = timer_get_counter();
+    for (u32 i = 0; i < CLOCK_LOOKS; i++) if (timer_get_counter() != first) return true;
     return false;
 }
 
@@ -121,8 +116,10 @@ void fwscreen_init(void) {
     enum fwp_end end = FWP_NONE;
     const char *why = find(&m);
     if (!why) {
+        // What waits from before is not the mailbox's.
+        exception_bus_error_look("the memory and the console");
         end = fwp_ask(&m, &g_picture, &why);
-        exception_bus_error_look("the firmware's mailbox");
+        exception_bus_error_look(MAILBOX);
     }
     void *at = 0;
     if (end == FWP_PICTURE) {
@@ -130,6 +127,7 @@ void fwscreen_init(void) {
         if (!at) {
             why = "no room for it in the kernel's map";
             end = fwp_give_back(&m);
+            exception_bus_error_look(MAILBOX);
         }
     }
     if (end != FWP_PICTURE) say("no picture: ", why);
@@ -204,7 +202,7 @@ bool fwscreen_held(u32 i, u64 *pa, u64 *size, const char **what) {
     const bool gone = g_state == MAILBOX_GONE;
     *pa = gone ? g_regs.mailbox : g_picture.pa;
     *size = gone ? FWSCREEN_MAILBOX : g_picture.size;
-    *what = gone ? "the firmware's mailbox" : "the monitor's picture";
+    *what = gone ? MAILBOX : "the monitor's picture";
     return true;
 }
 

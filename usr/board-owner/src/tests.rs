@@ -163,13 +163,13 @@ fn high() -> [u32; 26] {
 // about the picture could take that from under its hands.
 #[test]
 fn asks_nothing_about_a_picture() {
-    let (mut at, mut questions) = (2, 0);
+    let (mut at, mut tags) = (2, vec![]);
     while QUERY[at] != 0 {
-        assert_ne!(QUERY[at] >> 16, 4, "{:#x} is of the display", QUERY[at]);
+        tags.push(QUERY[at]);
         at += 3 + QUERY[at + 1] as usize / 4;
-        questions += 1;
     }
-    assert_eq!((at, questions), (QUERY.len() - 1, 4));
+    // A clock's state and its measured rate, a pin's configuration and its state.
+    assert_eq!((at, tags), (QUERY.len() - 1, vec![0x30001, 0x30047, 0x30043, 0x30041]));
 }
 
 #[test]

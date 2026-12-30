@@ -35,16 +35,21 @@ enum logring_step logring_next(struct logring_reader *r, const u32 ring[LOGRING_
     return LOGRING_LOST;
 }
 
-enum { PLAIN, ESCAPE, CONTROL, STRING, STRING_ESCAPE };
+enum { PLAIN, ESCAPE, CONTROL, STRING };
 
 u8 logtext_take(struct logtext *t, char ch) {
     const u8 c = (u8)ch;
     // No sequence hides the lines behind it.
     if (t->state != PLAIN && (c == '\n' || ++t->length > SEQUENCE)) t->state = PLAIN;
+    // Each escape begins a sequence, wherever it comes: a terminal does so too, and an erasure may stand behind a string
+    // that nobody ended. In a string it is that string's end with a backslash, and without one as well.
+    if (c == 0x1bu) {
+        *t = (struct logtext){ .state = ESCAPE };
+        return LOGTEXT_NOTHING;
+    }
     switch (t->state) {
     case ESCAPE:
-        if (c == 0x1bu) t->number = 0;
-        else if (c == '[') t->state = CONTROL;
+        if (c == '[') t->state = CONTROL;
         else if (c == ']' || c == 'P' || c == 'X' || c == '^' || c == '_') t->state = STRING;
         else if (c >= 0x20u && c <= 0x2fu) t->number = NO_NUMBER;
         else {
@@ -53,10 +58,7 @@ u8 logtext_take(struct logtext *t, char ch) {
         }
         return LOGTEXT_NOTHING;
     case CONTROL:
-        if (c == 0x1bu) {
-            t->state = ESCAPE;
-            t->number = 0;
-        } else if (c >= 0x20u && c <= 0x3fu) {
+        if (c >= 0x20u && c <= 0x3fu) {
             t->number = c >= '0' && c <= '9' && t->number < 25u ? (u8)(t->number * 10u + (c - '0')) : NO_NUMBER;
         } else {
             t->state = PLAIN;
@@ -65,10 +67,6 @@ u8 logtext_take(struct logtext *t, char ch) {
         return LOGTEXT_NOTHING;
     case STRING:
         if (c == 0x07u) t->state = PLAIN;
-        else if (c == 0x1bu) t->state = STRING_ESCAPE;
-        return LOGTEXT_NOTHING;
-    case STRING_ESCAPE:
-        t->state = c == '\\' ? PLAIN : c == 0x1bu ? STRING_ESCAPE : STRING;
         return LOGTEXT_NOTHING;
     default: break;
     }
@@ -82,11 +80,6 @@ u8 logtext_take(struct logtext *t, char ch) {
     case '\r':  return LOGTEXT_RETURN;
     case '\t':  return LOGTEXT_TAB;
     case '\b':  return LOGTEXT_BACK;
-    case 0x1bu:
-        t->state = ESCAPE;
-        t->number = 0;
-        t->length = 0;
-        return LOGTEXT_NOTHING;
     default:    return c >= 0x20u && c < 0x7fu ? c : BOX;
     }
 }

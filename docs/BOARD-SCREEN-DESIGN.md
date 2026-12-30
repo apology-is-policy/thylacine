@@ -173,8 +173,8 @@ than a screen of 7200 cells, and `keep()` writes into both:
 - **QEMU's `raspi4b`** has a graphic console: the picture is dumped and read back as text. It has not all the tags: 10.0.11 counts one display,
   does not know the display's id, calls an unknown tag answered, with length 0, and gives nothing back when it is told to. Its picture's memory lies elsewhere than the unit's. What
   it needs beside the rules above is in a kernel for tests alone; no rule for the board is made weaker for it. That is `THYLACINE_FAULT_TEST=screen_of_qemu`, two answers changed behind QEMU's back, and
-  `tools/board-boots.py --screen` starts eight such boards and reads the picture back, letter by letter: a start that ends by itself, early or late, by a fault, by one more fault behind the banner and by one too many; and a question that
-  is lost, a picture nobody can vouch for, and one given back.
+  `tools/board-boots.py --screen` starts eight such boards. Of five it reads the picture back, letter by letter: a start that ends by itself, early or late, by a fault, by one more fault behind the banner and by one too many. The other three
+  have none, and what they print on the wire is judged: a question that is lost, a picture nobody can vouch for, and one given back.
 - **The setting, on the host and in the suite:** the word once; absent; another value; the word twice alike; the word and another value in both orders; the name inside another word's value; longer and shorter by a
   character; cut by the end of the read. Only the first draws.
 - **The kernel's suite:** the painter behind a ring that runs away, places never

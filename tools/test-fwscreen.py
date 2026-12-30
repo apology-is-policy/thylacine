@@ -5,8 +5,7 @@ arch/arm64/fwscreen.c brings together the questions (lib/fwpicture.c), the map, 
 thread. Here all of them are made up (tools/host-tests/fwscreen.c), and what it does is compared as a text. That has what no
 emulator has: a page that lies in a cache and in memory, and a firmware that sees the memory alone.
 
-Needs clang ($CC, or $LLVM_PREFIX's) and an Arm CPU, for the file reads its counter. Under the address and undefined-behaviour
-sanitizers. --mutants plants faults in a copy of the file; each must be seen.
+Needs clang ($CC, or $LLVM_PREFIX's). Under the address and undefined-behaviour sanitizers. --mutants plants faults in a copy of the file; each must be seen.
 """
 from __future__ import annotations
 
@@ -25,6 +24,14 @@ SWEEP = "    dsb_sy();\n    dc_civac_range(g_page, sizeof(g_page));\n    dsb_sy(
 FAULTS: dict[str, tuple[str, ...]] = {
     "no_sweep": (SWEEP, ""),
     "a_sweep_that_nobody_waits_for": (SWEEP, "    dsb_sy();\n    dc_civac_range(g_page, sizeof(g_page));\n"),
+    "a_sweep_too_early": (SWEEP, "    dc_civac_range(g_page, sizeof(g_page));\n    dsb_sy();\n"),
+    "a_turn_that_may_come_later": ("now(), hurry);\n        dsb_sy();\n", "now(), hurry);\n"),
+    "last_words_that_may_come_later": ("uart_written() }, registers);\n    dsb_sy();\n", "uart_written() }, registers);\n"),
+    "a_clock_not_asked": ('    if (!clock_moves()) return "no clock that moves";\n', "    (void)clock_moves();\n"),
+    "a_clock_that_stands_is_good": ("!= first) return true;\n    return false;", "!= first) return true;\n    return true;"),
+    "a_clock_without_a_rate_is_good": ("    if (g_hz == 0) return false;\n", "    if (g_hz == 0) g_hz = 1;\n"),
+    "a_clock_of_another_rate": ("c % g_hz * 1000000000ull / g_hz", "c % g_hz * 100000000ull / g_hz"),
+    "on_before_it_begins": ("    logscreen_begin(&g_screen, g_to);\n    g_state = SCREEN;\n    fwscreen_turn();", "    g_state = SCREEN;\n    logscreen_begin(&g_screen, g_to);\n    fwscreen_turn();"),
     "half_a_sweep": ("dc_civac_range(g_page, sizeof(g_page));", "dc_civac_range(g_page, sizeof(g_page) / 2u);"),
     "the_question_not_swept": (".handed_over = sweep,", ".handed_over = dsb_sy,"),
     "the_answer_not_swept": (".taken_back = sweep,", ".taken_back = dsb_sy,"),
@@ -37,7 +44,9 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "ram_for_kept": (".is_kept = is_kept,", ".is_kept = is_ram,"),
     "kept_for_ram": (".is_ram = is_ram,", ".is_ram = is_kept,"),
     "a_pause_that_is_none": ("    while (now() - from < ns)", "    while (0 && now() - from < ns)"),
-    "the_mailbox_not_looked_at": ('        exception_bus_error_look("the firmware\'s mailbox");\n', ""),
+    "the_mailbox_not_looked_at": ("&why);\n        exception_bus_error_look(MAILBOX);\n", "&why);\n"),
+    "not_looked_at_when_given_back": ("(&m);\n            exception_bus_error_look(MAILBOX);\n", "(&m);\n"),
+    "blamed_for_what_was_before": ('        exception_bus_error_look("the memory and the console");\n', ""),
     "the_picture_not_looked_at": ('    exception_bus_error_look("the monitor\'s picture");\n', ""),
     "the_picture_looked_at_before": ('    fwscreen_turn();\n    exception_bus_error_look("the monitor\'s picture");\n', '    exception_bus_error_look("the monitor\'s picture");\n    fwscreen_turn();\n'),
     "blamed_though_nobody_asked": ("    struct fwp_mail m;\n", '    exception_bus_error_look("the firmware\'s mailbox");\n    struct fwp_mail m;\n'),

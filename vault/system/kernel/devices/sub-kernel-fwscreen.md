@@ -66,8 +66,8 @@ bits. It has four ends:
 | `FWP_UNKNOWN` | the question for the picture has none, or a refused one was not surely given back | extinction |
 
 The page of the questions is one of the image with nothing else in it. The image is held, so an answer that comes after all lies in a page that nobody is
-ever given. It is cleaned and invalidated around each question, for the firmware does not see the caches. Behind the questions, and behind the first painting, the boot CPU looks for an SError
-(`exception_bus_error_look`): so a mailbox or a picture that does not answer is named, and not what came after it.
+ever given. It is cleaned and invalidated around each question, for the firmware does not see the caches. Before the questions, behind them, behind a giving back and behind the first painting the boot CPU looks for an SError
+(`exception_bus_error_look`): so a mailbox or a picture that does not answer is named, and not what came before or after it.
 
 **The map** is `mmu_map_shown` ([[sub-kernel-mmu]]): past the caches, never executed, and refused when fewer than 256 pages of the range would be left. A
 picture that finds no room is given back.
@@ -77,7 +77,7 @@ reads it, makes lines of it and draws the cells that changed. A byte that was gi
 as missing on the screen. At an extinction nobody is waited for, in the last words and in the log.
 
 **What a program takes from its terminal goes from the log too:** all of the screen, what scrolled off it, or a reset (`LOGTEXT_CLEAR`). `founding` and `login` print a recovery phrase and erase the screen when it is
-written down; without this it stood beside the next login's prompt. An erasure by the cursor's place is not obeyed, for no place is kept.
+written down; without this it stood beside the next login's prompt. An erasure by the cursor's place is not obeyed, for no place is kept. Each escape begins a sequence, as in a terminal, also in a string that nobody ended: else that string would swallow the erasure.
 
 **The last words** are what was printed from the banner on, in two columns of the twelve lines, 81 and 78 wide with a gap, and without the values of x0 to x28, whose
 place in the text [[sub-kernel-halls]] notes (`halls_registers`). Of a dump of 47 lines the first twelve end before the backtrace; so it is there. The dying CPU brings the log up to the banner as well, unless somebody is painting
@@ -130,10 +130,10 @@ of 64 stores.
 ## Seams
 
 - QEMU's `raspi4b` does not know the question for the display's id and names the picture by the CPU's address. A kernel built with `THYLACINE_FAULT_TEST=screen_of_qemu`
-  makes a board's answers of these two (`fault_test_screen_of_qemu`), and can fall silent at the first question or at the picture's. With it `tools/board-boots.py --screen` starts eight such boards
-  and reads the picture back as text by the kernel's own letters (`tools/logpicture.py`): the log, the last words of a stop before and behind the thread's start, of a fault, of one more behind its banner and of a runaway, a lost question, an unknown end, a picture given back.
-- What QEMU has not is a cache that a device does not see. `tools/test-fwscreen.py` runs `fwscreen.c` on the host against a page that lies in both, and compares all that it does, for each end, as a text (20 cases, 49 planted faults).
-  No other rule is changed for it, and none in a kernel for a board.
+  makes a board's answers of these two (`fault_test_screen_of_qemu`), and can fall silent at the first question or at the picture's. With it `tools/board-boots.py --screen` starts eight such boards.
+  Of five it reads the picture back as text by the kernel's own letters (`tools/logpicture.py`): the log, the last words of a stop before and behind the thread's start, of a fault, of one more behind its banner and of a runaway. A lost question, an unknown end and a picture given back are judged by the wire.
+  No other rule is changed for it, and none in a kernel for a board. Without the generator of random numbers (`--no-generator`) those that fault late are not started, for they would end before.
+- What QEMU has not is a cache that a device does not see. `tools/test-fwscreen.py` runs `fwscreen.c` on the host against a page that lies in both, and compares all that it does, for each end, as a text (22 cases, 59 planted faults).
 - A handover of the display to a driver is not designed (BOARD-SCREEN-DESIGN 6).
 
 ## Caveats

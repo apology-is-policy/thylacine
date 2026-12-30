@@ -108,14 +108,15 @@ static void texts(void) {
     static const struct { const char *in, *out; } t[] = {
         { "abc ~", "abc ~" }, { "a\nb\r\tc\bd", "aNbRTcBd" }, { "\x01\x7f\x05", "###" },
         { "\x1b[31mred\x1b[0m.", "red." }, { "\x1b[1;2;3Hx", "x" }, { "\x1b(Bx", "x" }, { "\x1b" "cx", "Cx" }, { "\x1b[?25lx", "x" },
-        { "\x1b]0;title\x07x", "x" }, { "\x1b]0;title\x1b\\x", "x" }, { "\x1bPq\x1b\x1b\\x", "x" }, { "\x1b]a\x1b" "bc\x07x", "x" },
+        { "\x1b]0;title\x07x", "x" }, { "\x1b]0;title\x1b\\x", "x" }, { "\x1bPq\x1b\x1b\\x", "x" }, { "\x1b]a\x1b" "bc\x07x", "c#x" },
         { "\x1b[31\nx", "Nx" }, { "\x1b]never\nx", "Nx" }, { "\x1b\nx", "Nx" }, { "\x1b[3\x1b[1mx", "x" },
         { "\xc3\xa9x", "#x" }, { "\xe2\x82\xacx", "#x" }, { "\xf0\x9f\x98\x80x", "#x" }, { "\xe2x\x82", "#x#" }, { "\x82x", "#x" }, { "\xc3\xc3\xa9", "##" }, { "\xc3\xa9\xa9", "##" }, { "\xe2\x82\xac\xac", "##" },
         { "\xe2\x1b[m\x82", "##" }, { "\x9b" "31mx", "#31mx" },
         // What takes all of the screen away, and what only looks like it.
         { "a\x1b[H\x1b[2J\x1b[3Jb", "aCCb" }, { "\x1b[02Jx", "Cx" }, { "\x1b[Jx", "x" }, { "\x1b[0Jx", "x" }, { "\x1b[1Jx", "x" }, { "\x1b[4Jx", "x" },
         { "\x1b[2Kx", "x" }, { "\x1b[?2Jx", "x" }, { "\x1b[2;3Jx", "x" }, { "\x1b[22Jx", "x" }, { "\x1b[258Jx", "x" }, { "\x1b[2582Jx", "x" }, { "\x1b[2 Jx", "x" },
-        { "\x1b[9\x1b[2Jx", "Cx" }, { "\x1b\x1b[2Jx", "Cx" }, { "\x1b(cx", "x" }, { "\x1b(\x1b" "cx", "Cx" }, { "\x1b[9\x1b" "cx", "Cx" }, { "\x1b[2\nJ", "NJ" }, { "\x1b]\x1b[2J\x07x", "x" },
+        { "\x1b[9\x1b[2Jx", "Cx" }, { "\x1b\x1b[2Jx", "Cx" }, { "\x1b(cx", "x" }, { "\x1b(\x1b" "cx", "Cx" }, { "\x1b[9\x1b" "cx", "Cx" }, { "\x1b[2\nJ", "NJ" }, { "\x1b]\x1b[2J\x07x", "C#x" },
+        { "\x1b]7;a\x1b[H\x1b[2Jb", "Cb" }, { "\x1bPa\x1b" "cb", "Cb" }, { "\x1b]a\x1b\\\x1b[2Jb", "Cb" }, { "\xe2\x1b[2J\x82", "#C#" },
     };
     for (u32 i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
         struct logtext s = { 0 };
@@ -133,6 +134,13 @@ static void texts(void) {
     logtext_take(&s, 0x1b); logtext_take(&s, ']');
     while (hidden < 1000 && !logtext_take(&s, 'x')) hidden++;
     WANT(hidden == 255, "%u bytes are hidden", hidden);
+    // One that comes behind a long one has all of its own.
+    s = (struct logtext){ 0 };
+    logtext_take(&s, 0x1b); logtext_take(&s, ']');
+    for (u32 i = 0; i < 254; i++) logtext_take(&s, 'x');
+    u8 is = 0;
+    for (const char *p = "\x1b[2J"; *p; p++) is = logtext_take(&s, *p);
+    WANT(is == LOGTEXT_CLEAR, "an erasure behind a long string is %u", is);
 }
 
 // ---- the picture

@@ -41,7 +41,7 @@ static jmp_buf g_end;
 static struct {
     enum dtb_word word;
     const char *tree;               // why it says no
-    bool no_registers, no_room, no_thread, mmu_off;
+    bool no_registers, no_room, no_thread, mmu_off, clock_stands, no_rate;
     enum fwp_end end, back;
     u64 written;
     bool hole;                      // the log has a place that is not there yet
@@ -55,6 +55,7 @@ static bool g_way[PAGE / LINE];
 static u32 g_lines;                 // on their way
 
 void dc_civac_range(const volatile void *address, unsigned long bytes) {
+    SEEN("sweep\n");
     if (!g_page) g_page = (volatile u8 *)(uintptr_t)address;
     if (address != g_page || bytes != PAGE) SEEN("sweeps %lu bytes at %ld\n", bytes, (long)((const volatile u8 *)address - g_page));
     for (u32 i = 0; i < PAGE / LINE; i++) g_way[i] = true;
@@ -62,6 +63,7 @@ void dc_civac_range(const volatile void *address, unsigned long bytes) {
 }
 
 void dsb_sy(void) {
+    SEEN("barrier\n");
     for (u32 i = 0; g_lines && i < PAGE; i += LINE) {
         if (!g_way[i / LINE]) continue;
         u8 line[LINE];
@@ -72,6 +74,16 @@ void dsb_sy(void) {
     }
     g_lines = 0;
 }
+
+// ---- the clock: 16 ns more at each look
+
+static u64 g_count = 77;
+static u32 g_looks;
+u64 timer_get_counter(void) {
+    if (++g_looks > 3000000u) { SEEN("looks at the clock for ever\n"); longjmp(g_end, 3); }
+    return g.clock_stands ? g_count : g_count++;
+}
+u64 timer_read_hz(void) { return g.no_rate ? 0 : 62500000u; }
 
 // ---- the questions: of what fwp_ask does, what goes through the hands of the one that asks
 
@@ -98,10 +110,10 @@ enum fwp_end fwp_ask(const struct fwp_mail *m, struct fwp_picture *out, const ch
     if (m->get(0x18) != 0x1018u) SEEN("another register is read\n");
     m->set(0x20, 5);
     if (((uintptr_t)m->page & (PAGE - 1u)) != 0) SEEN("the page is not one\n");
-    const u64 from = m->now();
+    const u64 from = m->now(), counted = g_count;
     m->pause(1000000);
-    const u64 took = m->now() - from;
-    if (took < 1000000u || took > 5000000000ull) SEEN("a millisecond takes %llu ns\n", (unsigned long long)took);
+    const u64 took = m->now() - from, real = 16u * (g_count - counted);
+    if (took < 1000000u || took > 1000100u || took != real) SEEN("a millisecond takes %llu ns, and is %llu\n", (unsigned long long)real, (unsigned long long)took);
     if (!m->is_ram(1, 2) || !m->is_kept(3, 4)) SEEN("the map is not asked\n");
     one_question(m, 1);
     one_question(m, 2);
@@ -163,7 +175,7 @@ void halls_registers(u64 *from, u64 *to) { *from = 70; *to = 80; }
 
 static struct logscreen *g_log;
 void logscreen_begin(struct logscreen *s, struct logpicture to) {
-    SEEN("begins, %s, %u bytes a line\n", to.px == g_px ? "there" : "elsewhere", to.pitch);
+    SEEN("begins, %s, %u bytes a line%s\n", to.px == g_px ? "there" : "elsewhere", to.pitch, fwscreen_on() ? ", and is on already" : "");
     g_log = s;
 }
 static void (*g_meanwhile)(void);       // somebody else, in the middle of a turn
@@ -208,11 +220,15 @@ static void held(void) {
     SEEN("%s\n", fwscreen_on() ? "on" : "off");
 }
 
-#define ASKS    "asks by page c0412000, window c0000000>1000+40000000\nregister 20 = 5\n"
-#define WHOLE   "maps fe00b880+40\n" ASKS "bus? the firmware's mailbox\n"
+#define SWEPT   "barrier\nsweep\nbarrier\n"
+#define ONE     SWEPT SWEPT                             // for the firmware, and from it
+#define MAIL    "bus? the firmware's mailbox\n"
+#define WHOLE   "maps fe00b880+40\nbus? the memory and the console\nasks by page c0412000, window c0000000>1000+40000000\nregister 20 = 5\n" ONE ONE MAIL
+#define BACK    "gives it back\n" ONE MAIL
+#define TURN(n) "turn to " #n "\nbarrier\n"
 #define SHOWS   "shows 3c100000+1c2000, leaves 256\n"
 #define THERE   "  screen: what is printed is on the monitor too: a picture at 0x3c100000, 2560 bytes a line; the display is the kernel's until the reset\n" \
-                "begins, there, 2560 bytes a line\nturn to 100\nbus? the monitor's picture\n"
+                "begins, there, 2560 bytes a line\n" TURN(100) "bus? the monitor's picture\n"
 #define HELD    "held: the monitor's picture 3c100000+1c2000\non\n"
 
 static void a_dying_cpu(void) { fwscreen_last(60); }
@@ -223,25 +239,26 @@ static const struct a_case { const char *name, *seen; } cases[] = {
     { "another word", "  screen: off: thylacine.log-screen is there more than once, or is not firmware\noff\n" },
     { "the tree says no", "  screen: no picture: no such board\noff\n" },
     { "no registers", "maps fe00b880+40\n  screen: no picture: the mailbox's registers cannot be used\noff\n" },
+    { "a clock that stands", "  screen: no picture: no clock that moves\noff\n" },
+    { "a clock without a rate", "  screen: no picture: no clock that moves\noff\n" },
     { "none", WHOLE "  screen: no picture: a reason\noff\n" },
     { "lost", WHOLE "  screen: no picture: a reason\n  screen: the firmware may still answer, so nobody asks it again: this start has no card\n"
               "held: the firmware's mailbox fe00b880+40\noff\n" },
     { "unknown", WHOLE "  screen: no picture: a reason\nEXTINCTION the monitor may be showing memory of ours: the firmware does not say what became of a picture\noff\n" },
     { "a picture", WHOLE SHOWS THERE HELD },
-    { "no room", WHOLE SHOWS "gives it back\n  screen: no picture: no room for it in the kernel's map\noff\n" },
-    { "no room, and not surely given back", WHOLE SHOWS "gives it back\n  screen: no picture: no room for it in the kernel's map\n"
+    { "no room", WHOLE SHOWS BACK "  screen: no picture: no room for it in the kernel's map\noff\n" },
+    { "no room, and not surely given back", WHOLE SHOWS BACK "  screen: no picture: no room for it in the kernel's map\n"
               "EXTINCTION the monitor may be showing memory of ours: the firmware does not say what became of a picture\noff\n" },
     // A turn with nothing new is none, but where a place was not there yet.
-    { "turns", WHOLE SHOWS THERE "nothing new\nturn to 120\nnothing new\nturn to 130\na hole\nturn to 130\nit came\nand now\n" HELD },
-    { "last words", WHOLE SHOWS THERE "last words 60 to 100 without 70 to 80\nturn to 60 in a hurry\nturn to 100\n" HELD },
-    { "last words with a hole", WHOLE SHOWS "  screen: what is printed is on the monitor too: a picture at 0x3c100000, 2560 bytes a line; the display is the kernel's until the reset\n"
-              "begins, there, 2560 bytes a line\nturn to 100\nbus? the monitor's picture\nlast words 100 to 100 without 70 to 80\nturn to 100 in a hurry\nand now\n" HELD },
-    { "last words in the middle of a turn", WHOLE SHOWS THERE "turn to 110\nlast words 60 to 110 without 70 to 80\nand now\nturn to 111\n" HELD },
-    { "a turn in the middle of another", WHOLE SHOWS THERE "turn to 110\nand now\nturn to 111\n" HELD },
+    { "turns", WHOLE SHOWS THERE "nothing new\n" TURN(120) "nothing new\n" TURN(130) "a hole\n" TURN(130) "it came\nand now\n" HELD },
+    { "last words", WHOLE SHOWS THERE "last words 60 to 100 without 70 to 80\nbarrier\nturn to 60 in a hurry\nbarrier\n" TURN(100) HELD },
+    { "last words with a hole", WHOLE SHOWS THERE "last words 100 to 100 without 70 to 80\nbarrier\nturn to 100 in a hurry\nbarrier\nand now\n" HELD },
+    { "last words in the middle of a turn", WHOLE SHOWS THERE "turn to 110\nlast words 60 to 110 without 70 to 80\nbarrier\nbarrier\nand now\n" TURN(111) HELD },
+    { "a turn in the middle of another", WHOLE SHOWS THERE TURN(110) "and now\n" TURN(111) HELD },
     { "last words without a map", WHOLE SHOWS THERE HELD },
     { "last words without a picture", WHOLE "  screen: no picture: a reason\n  screen: the firmware may still answer, so nobody asks it again: this start has no card\n"
               "held: the firmware's mailbox fe00b880+40\noff\n" },
-    { "the thread", WHOLE SHOWS THERE "a thread\nready\nsleeps to 100001000\nturn to 105\nsleeps to 100001000\nturn to 110\nsleeps to 100001000\n" HELD },
+    { "the thread", WHOLE SHOWS THERE "a thread\nready\nsleeps to 100001000\n" TURN(105) "sleeps to 100001000\n" TURN(110) "sleeps to 100001000\n" HELD },
     { "a thread for nobody", "off\n" },
     { "no thread", WHOLE SHOWS THERE "a thread\nEXTINCTION fwscreen_start: thread alloc failed\n" HELD },
 };
@@ -274,6 +291,8 @@ int main(int argc, char **argv) {
     g.word = IS("nobody asks") || IS("a thread for nobody") ? DTB_WORD_NONE : IS("another word") ? DTB_WORD_OTHER : DTB_WORD_IS;
     g.tree = IS("the tree says no") ? "no such board" : NULL;
     g.no_registers = IS("no registers");
+    g.clock_stands = IS("a clock that stands");
+    g.no_rate = IS("a clock without a rate");
     g.no_room = !strncmp(name, "no room", 7);
     g.back = IS("no room") ? FWP_NONE : FWP_UNKNOWN;
     g.no_thread = IS("no thread");
