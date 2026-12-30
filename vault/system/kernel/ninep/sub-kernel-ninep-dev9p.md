@@ -248,7 +248,7 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
   lock, by `dev9p_unlock_queue` or by the clunk of a fid that may hold one (`dev9p_close`),
   `wb_holders_queue` first queues a flush of each run of the file as a job alone
   (`P9_NOFID`, see [[sub-kernel-ninep-attach]]); the closer serves a session's entries in
-  order (`p9_closer.a_dying_close_leaves_the_files_runs_first`,
+  order (`p9_closer.a_dying_close_leaves_the_files_runs_first`, `.a_dying_close_leaves_every_run_first`,
   `.dying_lock_release_flushes_shared_run`). An open at its last reference on another thread
   hands its own run on: the release yields until that job stands in the queue
   (`p9_close_job.queued`, stored under the closer lock), which waits on no server, and never on

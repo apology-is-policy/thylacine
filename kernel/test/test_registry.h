@@ -2755,6 +2755,7 @@ void test_p9_closer_an_unlock_waits_for_a_closed_run(void);
 void test_p9_closer_a_last_close_without_a_lock_hands_its_run_on(void);
 void test_p9_closer_an_unlock_lands_a_run_no_table_names(void);
 void test_p9_closer_a_dying_close_leaves_the_files_runs_first(void);
+void test_p9_closer_a_dying_close_leaves_every_run_first(void);
 void test_p9_closer_a_close_leaves_its_unlock_behind_the_run(void);
 void test_p9_closer_a_dying_close_waits_for_a_run_on_its_way(void);
 void test_p9_closer_a_dying_close_loses_what_it_cannot_queue(void);

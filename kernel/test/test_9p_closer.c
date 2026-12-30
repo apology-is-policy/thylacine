@@ -4439,6 +4439,60 @@ void test_p9_closer_a_dying_close_leaves_the_files_runs_first(void) {
     }
 }
 
+// The server names files by a number alone when the lock's open comes, so that open's file may
+// be any of three of that number: the runs of all three go ahead of its clunk.
+void test_p9_closer_a_dying_close_leaves_every_run_first(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct p9_closer_stats base = closer_now();
+    struct wbc w = {0};
+    struct Spoor *g[2] = {0};
+    u8   chunk[WBC_LEN];
+    u32  pfid = P9_NOFID, landed = 0, left = 1;
+    bool nameless = false, started = false;
+    for (u32 i = 0; i < WBC_LEN; i++) chunk[i] = wbc_pat(i);
+    g_rl_peer = NULL;
+    bool opened = wbc_open_as(&w, true);
+    for (u32 i = 0; i < 2u; i++) opened = opened && (g[i] = wbc_file(&w)) != NULL;
+    g_rec_a.gens = false;
+    bool staged = opened && rl_locked_run(&w);
+    for (u32 i = 0; i < 2u; i++)
+        staged = staged && dev9p.write(g[i], chunk, WBC_LEN, WBC_LEN) == (long)WBC_LEN &&
+                 ((struct dev9p_priv *)g[i]->aux)->wb_len == WBC_LEN;
+    if (staged) {
+        nameless   = ((struct dev9p_priv *)g_rl_peer->aux)->wb_name == DEV9P_WB_NONE;
+        pfid       = ((struct dev9p_priv *)g_rl_peer->aux)->fid;
+        landed     = wbc_nwrite();
+        g_t1_spoor = g_rl_peer;
+        started    = test_dying_start(&g_wbc_thread, wbc_drop, NULL, /*dead_now=*/true);
+        if (started) {
+            TEST_YIELD_UNTIL(test_dying_done(&g_wbc_thread));
+            test_dying_reap(&g_wbc_thread);
+        }
+        TEST_YIELD_UNTIL_SOFT(srv_clunked(&g_rec_a, pfid));
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+        left = ((struct dev9p_priv *)w.f->aux)->wb_len;
+        for (u32 i = 0; i < 2u; i++) left += ((struct dev9p_priv *)g[i]->aux)->wb_len;
+    }
+    struct p9_closer_stats st = closer_now();
+    struct srv_rec rec = {0};
+    rec_take(&rec);
+    if (g_rl_peer && !started) (void)wbc_fd_close(g_rl_peer);
+    for (u32 i = 0; i < 2u; i++) if (g[i]) (void)wbc_fd_close(g[i]);
+    if (w.f) (void)wbc_fd_close(w.f);
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    wbc_end(&w);
+
+    TEST_ASSERT(opened && staged, "a lock, and a run in each of three files of one number");
+    TEST_ASSERT(nameless, "the lock's open is named by that number");
+    TEST_ASSERT(started, "a dying thread");
+    TEST_EXPECT_EQ((u64)rec.nwrite, (u64)landed + 3u, "all three runs land");
+    TEST_EXPECT_EQ((u64)left, 0ull, "nothing is held");
+    TEST_ASSERT(srv_clunked(&rec, pfid), "the clunk goes out");
+    TEST_ASSERT(rec.write_at < rec.clunk_at, "behind the last of them");
+    TEST_EXPECT_EQ(st.jobs, base.jobs + 3, "in a job each");
+    TEST_EXPECT_EQ(st.job_errors, base.job_errors, "and lost nothing");
+}
+
 // A writer killed in its last close leaves its run with a closer: no descriptor names it, and
 // no open has it. An unlock, a conversion and the close that gives a lock up wait for it. The
 // closers are stuck here, and there is memory for another one only as they wait, or as the
@@ -4670,19 +4724,19 @@ void test_p9_closer_a_dying_close_loses_what_it_cannot_queue(void) {
 }
 
 // A last close waits for room, its run lands through another open's flush meanwhile, and a kill
-// ends the wait: nothing is lost, and the console is told of nothing.
+// ends the wait: nothing is lost, and the console is told of nothing. A closer has the close
+// that would make room, so the wait does not give up, and nothing but the kill ends it.
 void test_p9_closer_a_killed_close_tells_no_loss(void) {
     TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
     struct wbc w = {0};
-    struct rl_stuck k = {0};
     u64  told = 1;
     int  sync = 1;
     g_rl_peer = NULL;
-    bool opened = wbc_open(&w), waits = false, killed = false;
+    bool opened = wbc_open(&w), owed = false, waits = false, killed = false;
     if (opened) g_rl_peer = pw_open_peer(&w);
     bool held = g_rl_peer && ((struct dev9p_priv *)w.f->aux)->wb_len == WBC_LEN;
-    if (held) rl_stick(&k, w.a);
-    if (k.owed) {
+    if (held) owed = rr_owe(w.a, P9_TWRITE, /*for_good=*/false);
+    if (owed) {
         u64 errors = closer_now().job_errors, naps = closer_now().room_waits;
         g_rec_a.room_refusals = 1;
         g_t1_spoor = w.f;
@@ -4690,28 +4744,34 @@ void test_p9_closer_a_killed_close_tells_no_loss(void) {
         p9_close_flush_quiet_for_test(true);
         if (test_dying_start(&g_rr_thread, rl_entry, (void *)(u64)RL_CLOSE, /*dead_now=*/false)) {
             TEST_YIELD_UNTIL_SOFT(closer_now().room_waits != naps || test_dying_done(&g_rr_thread));
-            waits = !test_dying_done(&g_rr_thread);
             sync  = dev9p.fsync(g_rl_peer, 0);
-            if (!test_dying_done(&g_rr_thread)) { test_dying_kill(&g_rr_thread); killed = true; }
+            waits = !test_dying_done(&g_rr_thread);
+            test_dying_kill(&g_rr_thread);
             TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_rr_thread));
-            if (test_dying_done(&g_rr_thread)) test_dying_reap(&g_rr_thread);
+            killed = test_dying_done(&g_rr_thread);
         }
         p9_close_flush_quiet_for_test(false);
         told = closer_now().job_errors - errors;
     }
     struct srv_rec rec = {0};
     rec_take(&rec);
-    rl_unstick(&k);
+    if (owed) rr_gate_open();
+    if (g_rr_thread.proc) {
+        TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_rr_thread));
+        if (test_dying_done(&g_rr_thread)) test_dying_reap(&g_rr_thread);
+    }
+    TEST_YIELD_UNTIL_SOFT(closer_quiet());
+    g_rec_a.room_type = 0;
     if (!g_rr_thread.proc && closer_quiet()) {
         if (g_rl_peer) (void)wbc_fd_close(g_rl_peer);
         if (w.f) spoor_clunk(w.f);
         TEST_YIELD_UNTIL_SOFT(closer_quiet());
         wbc_end(&w);
-        rl_end(&k);
     }
 
-    TEST_ASSERT(opened && held && k.owed, "a held run, and a close behind the only closer, which is stuck");
-    TEST_ASSERT(waits && killed, "the last close waits for room, and is killed there");
+    TEST_ASSERT(opened && held && owed, "a held run, and a close that a closer has");
+    TEST_ASSERT(waits, "the last close waits for room");
+    TEST_ASSERT(killed, "and a kill ends the wait with that close still held");
     TEST_EXPECT_EQ((u64)rec.nroom_refused, 1ull, "its run was refused");
     TEST_EXPECT_EQ((u64)(s64)sync, 0ull, "a peer's fsync");
     TEST_EXPECT_EQ((u64)rec.nwrite, 1ull, "lands it");

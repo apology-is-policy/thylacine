@@ -1171,8 +1171,9 @@ closer, behind that run, and wait until the closer is done with both. The queue 
 stand behind closers that all wait on silent servers, with no memory for another; such
 a close gives its wait up then, as the wait for room does, and the lock is given up
 when the run has landed. What an exit holds may be the memory that the closer needs.
-With no memory even for the small job that carries the unlock, the close waits until
-there is some, for its clunk must not pass the run.
+With no memory even for the small job that carries the unlock, the close waits, for its
+clunk must not pass the run: until there is some, or the run has landed and the close
+sends the unlock itself, or a kill ends the wait.
 
 A dying thread runs no leg: it has the closer land the file's runs ahead of its own
 release. A run whose open is at its last reference on another thread is on its way to

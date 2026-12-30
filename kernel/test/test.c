@@ -4834,6 +4834,8 @@ struct test_case g_tests[] = {
                                        test_p9_closer_an_unlock_lands_a_run_no_table_names, false, NULL },
     { "p9_closer.a_dying_close_leaves_the_files_runs_first",
                                        test_p9_closer_a_dying_close_leaves_the_files_runs_first, false, NULL },
+    { "p9_closer.a_dying_close_leaves_every_run_first",
+                                       test_p9_closer_a_dying_close_leaves_every_run_first, false, NULL },
     { "p9_closer.a_close_leaves_its_unlock_behind_the_run",
                                        test_p9_closer_a_close_leaves_its_unlock_behind_the_run, false, NULL },
     { "p9_closer.a_dying_close_waits_for_a_run_on_its_way",
