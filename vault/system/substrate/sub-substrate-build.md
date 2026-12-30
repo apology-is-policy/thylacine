@@ -59,8 +59,15 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md", "docs/BOARD-CARD-WARDEN.md"]
 created: 2026-08-01
-updated: 2026-12-29
+updated: 2026-12-30
 ---
+## The kernel by itself (2026-12-30)
+
+`tools/build.sh kernel-image --build-dir=DIR` compiles the kernel and runs all the checks that `kernel` runs on it, and stops there: no program, no
+ramfs, no disk. `build_kernel` begins with the same function, so there is one list of checks. It wants a folder of its own and refuses the tree, `build/` and
+`build/kernel`: a kernel there would not be the one of the image and the record beside it. Its record is `DIR/.config`, and `build/.config` stays. It is for the
+kernel of a board's card, which is `--release --production` and goes with an archive of its own. Without `--build-dir` nothing is built.
+
 ## CM4 firmware diagnostic from RAM (2026-12-29)
 
 The firmware query and all three read profiles use `tools/board_ramfs.py`
