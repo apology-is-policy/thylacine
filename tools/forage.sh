@@ -249,7 +249,15 @@ do_download() {
     if [[ "$DRY" == 1 ]]; then echo "[dry-run] $sec: curl $url -> $dir/$file; verify sha256 $sha"; return 0; fi
     echo "==> $sec: downloading $url"
     mkdir -p "$REPO_ROOT/$dir"
-    curl -fSL --max-time 300 -o "$dest" "$url" || { echo "forage: download failed ($url)" >&2; return 1; }
+    # The digest says whether the bytes are right, so it does not matter which of the two gave them.
+    local at from=""
+    for at in "$url" "$(manifest_get "$sec" mirror)"; do
+        [[ -n "$at" ]] || continue
+        [[ "$at" == "$url" ]] || echo "    from its mirror: $at"
+        if curl -fSL --connect-timeout 30 --max-time 300 -o "$dest" "$at"; then from="$at"; break; fi
+        echo "forage: download failed ($at)" >&2
+    done
+    [[ -n "$from" ]] || return 1
     if verify_sha "$dest" "$sha"; then echo "    sha256 OK ($file)"; else
         echo "forage: sha256 MISMATCH for $file -- got $(sha_of "$dest"), want $sha" >&2
         echo "    (the mirror may serve a newer -rN; fetch the pinned file from the Alpine archive by sha)" >&2

@@ -23,7 +23,8 @@
 #                 separated dirs), a local `branch`, then `git am` of every
 #                 patch under the in-repo `patches` dir. Upstream + our series;
 #                 no fork of our own to host.
-#   download      curl `url` into `dir`/`file`, then verify `sha256`
+#   download      curl `url` into `dir`/`file` (from `mirror`, where one is
+#                 named, when that fails), then verify `sha256`
 #   remote-pull   run `pull` (delegates to the Clade builder; needs it reachable)
 #   remote-source a source pin for a remotely-built artifact; not fetched locally
 #   manual        no public source; the operator must supply it at `path`
@@ -209,6 +210,7 @@ forageable = "download"
 file       = "freetype-2.15.0.tar.xz"
 dir        = "build/cache"
 url        = "https://download.savannah.gnu.org/releases/freetype/freetype-2.15.0.tar.xz"
+mirror     = "https://downloads.sourceforge.net/project/freetype/freetype2/2.15.0/freetype-2.15.0.tar.xz"
 sha256     = "93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5"
 feeds      = "CHUNK_LIBTESTS (FreeType 2.15.0 static, built twice around HarfBuzz; its meson tests run by muster)"
 forageable = "download"
