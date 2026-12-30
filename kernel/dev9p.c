@@ -3885,7 +3885,8 @@ int dev9p_wb_queue_for_test(struct Spoor *c) {
 // of a lock on self's file: the closer lands the file's held runs first, whichever open
 // has them, since it serves a session in order (FID-LIFECYCLE section 9). It has self's
 // own run with self's close. A run that a closer has already is ahead; an open past its
-// last reference hands its own on. What there is no memory for stays with its open.
+// last reference hands its own on. What there is no memory for stays with its open, unless
+// this was its last reference: its close ends there, for its own name finds no other holder.
 static void wb_holders_queue(struct dev9p_priv *self, u64 path) {
     struct p9_client *cl = self->client;
     if (!cl->loose) return;

@@ -7078,13 +7078,14 @@ void test_stalk_union_shortage_is_no_hole(void) {
     s64  next_rc[UNS_N], short_rc[UNS_N];
     static u8 buf[512];
     s64 live = -(s64)(spoor_total_allocated() - spoor_total_freed());
-    int none_e[3] = { 0 };
-    for (u32 k = 0; q && k < 3; k++) {                 // no fixture's word: the Walkqid itself
-        g_walkqid_fail_in = (int)k % 2 + 1;            // the cross's, then the name's
+    int none_e[4] = { 0 };
+    for (u32 k = 0; q && k < 4; k++) {                 // no fixture's word: the Walkqid itself
+        g_walkqid_fail_in   = k == 1 ? 2 : 1;          // the cross's, then the name's
+        g_walkqid_fail_more = k == 2;                  // a path's name is walked once more
         struct Spoor *c = k < 2
             ? stalk_union_member_holding(&p, pt, "shared", &none_e[k])
             : stalk_err(&p, root, "umpt", 4, STALK_OPEN, 0, &none_e[k]);
-        g_walkqid_fail_in = 0;
+        g_walkqid_fail_in = g_walkqid_fail_more = 0;
         if (c) { none_e[k] = -1; spoor_clunk(c); }
     }
     int shy_n = 0, shy_odd = 0;                        // each Spoor they take, refused in turn
@@ -7153,6 +7154,7 @@ void test_stalk_union_shortage_is_no_hole(void) {
     TEST_EXPECT_EQ(live, 0ll, "no early end leaves a Spoor behind");
     for (u32 k = 0; k < 3; k++)
         TEST_EXPECT_EQ(none_e[k], T_E_NOMEM, "a walk that finds no memory for its answer says so");
+    TEST_EXPECT_EQ(none_e[3], -1, "and one that finds it at the second try opens the union");
     TEST_ASSERT(shy_n >= 3, "a walk and a search that each find no memory for a Spoor");
     TEST_EXPECT_EQ(shy_odd, 0, "say so, and never answer with um2's");
     for (u32 r = 0; r < UNS_N; r++) {
