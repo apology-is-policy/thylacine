@@ -411,7 +411,7 @@ CASES = {
     "pi4_screen_of_no_board": screen(says=["  screen: no picture: the firmware does not know a question", WENT], screen=False),
     # A kernel for these alone.
     "pi4_screen": screen(says=[SHOWN, "  kobj_mmio: reserved kernel range the monitor's picture PA=0x000000003c100000 ",
-                               re.compile(r"  kobj_mmio: reserved the display's registers, ranges: 2\d$"), SPUN, WENT], shows="all"),
+                               re.compile(r"  kobj_mmio: reserved the display's registers, ranges: 37$"), SPUN, WENT], shows="all"),
     "pi4_screen_stops_early": screen(more=cpu(2, enable_method=b"by-hand\0"), says=[SHOWN, UNSTARTED], shows="before"),
     "pi4_screen_lost": screen(b"firmware thylacine.test-firmware=lost",
                               says=["  screen: no picture: the firmware does not answer", "  screen: the firmware may still answer, so nobody asks it again: this start has no card",

@@ -363,7 +363,7 @@ static void last_words(void) {
 
     fresh();
     for (u32 y = 33; y < 45; y++) g_want[y][160] = 1;
-    for (u32 i = 0; i < 90; i++) { logring_put(g_ring, g_written++, 'w'); g_want[33 + i / 82][i % 82] = 'w'; }
+    for (u32 i = 0; i < 90; i++) { logring_put(g_ring, g_written++, 'w'); g_want[33 + i / 81][i % 81] = 'w'; }
     for (u32 i = 0; i < 11; i++) logring_put(g_ring, g_written++, '\n');
     for (u32 i = 0; i < 80; i++) { logring_put(g_ring, g_written++, 'v'); g_want[33 + i / 78][82 + i % 78] = 'v'; }
     last(0, ALL_OF_IT);

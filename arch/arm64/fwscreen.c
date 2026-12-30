@@ -217,6 +217,7 @@ void fwscreen_show_for_test(u32 *px, u32 pitch) {
 }
 
 void fwscreen_lose_for_test(void) {
-    g_to.px = (volatile u32 *)(uintptr_t)(VMALLOC_BASE - PAGE_SIZE);
+    // None of its lines may come to lie in the range of the registers.
+    g_to.px = (volatile u32 *)(uintptr_t)(VMALLOC_BASE - (64ull << 20));
 }
 #endif

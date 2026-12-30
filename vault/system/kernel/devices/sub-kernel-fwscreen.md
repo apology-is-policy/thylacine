@@ -42,7 +42,7 @@ Nothing happens unless the card's boot settings have the word `thylacine.log-scr
 - `fwscreen_init`: the questions to the firmware, once, in `boot_main` before `phys_init`. It comes back with a picture, with none,
   or not at all: when nobody can say what the monitor shows it is an extinction.
 - `fwscreen_turn`: paints what was printed since. `boot_main` calls it before each step that a new board may hang in, until
-  `fwscreen_start` gives that to a thread.
+  `fwscreen_start` gives that to a thread, behind the kernel's own tests ([[sub-kernel-boot-sequence]]).
 - `fwscreen_last(from)`: the last words, in twelve lines that no turn touches. The last thing that `extinction`, its recursion and
   `el1_sync_runaway` do ([[sub-kernel-halls]]).
 - `fwscreen_held`, `fwscreen_display`: what no program may have. [[sub-kernel-hwcap]] reserves it.
@@ -74,7 +74,7 @@ picture that finds no room is given back.
 reads it, makes lines of it and draws the cells that changed. A byte that was given out and is not there is waited for one second, and then counted
 as missing on the screen. At an extinction nobody is waited for.
 
-**The last words** are what was printed from the banner on, in two columns of the twelve lines, 82 and 78 wide, and without the values of x0 to x28, whose
+**The last words** are what was printed from the banner on, in two columns of the twelve lines, 81 and 78 wide with a gap, and without the values of x0 to x28, whose
 place in the text [[sub-kernel-halls]] notes (`halls_registers`). Of a dump of 47 lines the first twelve end before the backtrace; so it is there. The dying CPU brings the log up to the banner as well, unless somebody is painting
 there: what was printed since the last turn stood right before the end, and the painter may never come again (it was this CPU, or a thread whose alarm hangs on this CPU's clock). A painter that lives goes on, and then
 the log gets the dump too.

@@ -94,6 +94,7 @@ void test_fwscreen_what_is_printed(void) {
     const bool held = fwscreen_held(0, &pa, &size, &what) && pa == page_to_pa(block) && size >= (u64)PITCH * FWP_HEIGHT && !fwscreen_held(1, &pa, &size, &what);
     const u32 label = ink_of(px, 0), blank = ink_of(px, LINES - 1u);
 
+    uart_puts("\n");              // behind the name of the test
     const u64 from = uart_written();
     uart_puts("  fwscreen: words that a picture has to show\n");
     fwscreen_turn();

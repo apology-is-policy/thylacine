@@ -901,8 +901,6 @@ void boot_main(void) {
         if (!cons_held) extinction("boot_main: cons_held alloc failed");
         ready(cons_held);
     }
-    // The monitor is painted by a thread alone from here on.
-    fwscreen_start();
     // Tells whoever polls an account that a level of memory pressure has changed. Asleep until one
     // that somebody looked at does.
     {
@@ -970,6 +968,8 @@ void boot_main(void) {
     uart_putdec((u64)sched_runnable_count());
     uart_puts(" (counts console_mgr work; per-CPU idles are BAND_IDLE, excluded)\n");
 
+    fwscreen_turn();
+
     // In-kernel test harness. Runs every test in g_tests[] (kaslr
     // mix64 avalanche, DTB chosen seed presence, refactored phys
     // alloc smoke, refactored slub kmem smoke). Tests cover stable
@@ -1026,6 +1026,9 @@ void boot_main(void) {
     // "EXTINCTION:" prefix are the binding tooling ABI (TOOLING.md §10).
     uart_puts("  tests: DISABLED (KERNEL_TESTS=OFF production build)\n");
 #endif
+
+    // The monitor is painted by a thread from here on.
+    fwscreen_start();
 
     // The look itself, once a minute. After the suite, whose tests of the timed sleepers
     // count every one there is: this thread always is one.

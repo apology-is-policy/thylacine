@@ -62,6 +62,7 @@
 #include "../../mm/slub.h"          // test_caught: the sigtab proc_free frees
 #include "../../arch/arm64/uaccess.h"   // a caller's memory, by its own rights
 #include "../../arch/arm64/mmu.h"       // the kernel's user-half root
+#include "../../arch/arm64/fwscreen.h"
 #include "../../arch/arm64/halls.h"        // the name of a rescued sleep's condition
 #include "../../arch/arm64/halls_symtab.h"
 #include "../../arch/arm64/kaslr.h"
@@ -6809,6 +6810,7 @@ void test_run_all(void) {
         uart_puts("    [test] ");
         uart_puts(current_test->name);
         uart_puts(" ... ");
+        fwscreen_turn();            // the painter is no thread yet: it would sleep with an alarm among tests that count those
 
         (void)timer_longest_gap_ms_for_test();
         int (*between)(void *arg);

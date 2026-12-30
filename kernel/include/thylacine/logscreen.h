@@ -39,7 +39,7 @@ enum logring_step logring_next(struct logring_reader *r, const u32 ring[LOGRING_
 #define LOGSCREEN_COLS      160u
 #define LOGSCREEN_LOG       32u         // lines, below the label
 #define LOGSCREEN_LAST      12u         // lines at the bottom, for an extinction alone,
-#define LOGSCREEN_LEFT      82u         // in two columns: this one has the longest line that is there each time
+#define LOGSCREEN_LEFT      82u         // in two columns, the right one from here on; what is there each time fits into the left one and leaves a gap
 #define LOGFONT_GLYPHS      96u
 extern const u32 logfont[LOGFONT_GLYPHS][LOGSCREEN_CELL_H];
 

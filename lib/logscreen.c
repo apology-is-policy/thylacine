@@ -194,7 +194,7 @@ struct last { struct logpicture to; u32 row, col; bool begun; };
 static void last_cell(struct last *l, u8 what) {
     const bool right = l->row >= LOGSCREEN_LAST;
     if (what == LOGTEXT_LINE && !l->begun) return;             // an empty line to begin with says nothing
-    if (what == LOGTEXT_LINE || (what >= 0x20u && l->col >= (right ? LOGSCREEN_COLS - LOGSCREEN_LEFT : LOGSCREEN_LEFT))) {
+    if (what == LOGTEXT_LINE || (what >= 0x20u && l->col >= (right ? LOGSCREEN_COLS - LOGSCREEN_LEFT : LOGSCREEN_LEFT - 1u))) {
         l->row++;
         l->col = 0;
     }

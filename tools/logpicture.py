@@ -69,7 +69,7 @@ def last_words(text: str) -> list[str]:
     rows = []
     for line in text.lstrip("\n").split("\n"):
         while True:
-            width = LEFT if len(rows) < LAST else COLUMNS - LEFT
+            width = LEFT - 1 if len(rows) < LAST else COLUMNS - LEFT
             rows.append(line[:width])
             line = line[width:]
             if not line:
