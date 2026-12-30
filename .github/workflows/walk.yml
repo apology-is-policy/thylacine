@@ -1,5 +1,5 @@
 # THROWAWAY: not to land.
-name: again-183
+name: beside
 on:
   push:
     branches: ['try/**']
@@ -11,9 +11,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6]
+        include:
+          - { n: 1, wait: 1300 }
+          - { n: 2, wait: 1300 }
+          - { n: 3, wait: 300 }
+          - { n: 4, wait: 300 }
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 180
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: tools
@@ -24,15 +28,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh run download 52813860814 -R "$GITHUB_REPOSITORY" -n native-planted -D "$RUNNER_TEMP/prog" && ls -la "$RUNNER_TEMP/prog"
       - name: again
-        env:
-          RUNS: 60
-        run: bash .w/again.sh 2>&1 | tee "$RUNNER_TEMP/again.out"
+        run: bash .w/beside.sh ${{ matrix.wait }} 600 2>&1 | tee "$RUNNER_TEMP/beside.out"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: again-${{ matrix.n }}
+          name: beside-${{ matrix.n }}
           path: |
-            ${{ runner.temp }}/again.out
-            ${{ runner.temp }}/spread.txt
-            ${{ runner.temp }}/plantedtest.out
-            ${{ runner.temp }}/raw.out
+            ${{ runner.temp }}/beside.out
+            ${{ runner.temp }}/all.txt
