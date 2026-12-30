@@ -142,7 +142,8 @@ settle 2
 type "kaua-term-probe --paste-flow ring ring\n"
 verdict ring
 
-# The field opens beside the shell and takes the keyboard.
+# The field opens below the shell that started it and takes the keyboard. Super+left goes
+# from there to the welcome's shell, into which the rest of this types.
 type "kaua-term-probe --field &\n"
 regexp {READY ([0-9]+ [0-9]+)} [want {field-probe: READY [0-9]+ [0-9]+[\r\n]} "the field is registered with the session"] -> FIELD
 type "thylx"
