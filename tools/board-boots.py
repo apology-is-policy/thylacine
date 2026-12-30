@@ -136,7 +136,7 @@ class Case:
     def __init__(self, change=None, *, says: list[str | re.Pattern], silent=False, reserve=(), entry=IMAGE, tree=TREE,
                  x0: int | None = None, cut: int | None = None, stop=0, pi=False, wire="serial", words=(), el2=False,
                  gic=3, never: list[str] | tuple = (), stay=(), screen=False, shows=""):
-        self.screen, self.shows = screen, shows # for --screen; what the log on the monitor ends with: `all`, or `before` the last words
+        self.screen, self.shows = screen, shows # for --screen; what the log on the monitor has: `before` the last words, or `all` where a painter can go on behind them
         self.el2 = el2                          # QEMU's own board entered at EL2, with the tree of the one that is not
         self.gic = 0 if pi else gic             # which interrupt controller QEMU's own board has
         self.never, self.stay = never, stay     # how no line begins; which of the words are there at the end
@@ -559,7 +559,10 @@ def monitor_shows(work: pathlib.Path, text: str, shows: str) -> list[str]:
     before, banner, behind = text.rpartition("\nEXTINCTION: ")
     if not banner:
         return ["there are no last words to look for on the monitor"]
-    want = logpicture.log(text if shows == "all" else before) + logpicture.last_words(banner + behind)
+    log = logpicture.log(before)
+    if shows == "all" and got[1:33] != log:         # its painter lives, on a CPU that does not lie still
+        log = logpicture.log(text)
+    want = log + logpicture.last_words(banner + behind)
     bad = [] if got[0].startswith(" Thylacine: a copy of the console. ") else [f"the monitor's label is {got[0]!r}"]
     return bad + [f"line {n} of the monitor is {g!r}, not {w!r}" for n, (g, w) in enumerate(zip(got[1:], want), 1) if g != w][:3]
 

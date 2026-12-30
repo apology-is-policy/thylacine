@@ -272,12 +272,14 @@ static void extinction_reentry_guard(const char *msg) {
     g_extinction_depth[cpu] = depth;
     if (depth < 2u) return;
     if (depth == 2u && g_extinction_owner[cpu]) {
+        // None yet when the first one died before its banner.
+        const u64 from = g_extinction_from ? g_extinction_from : uart_written();
         uart_puts("\nEXTINCTION: (recursive on cpu ");
         uart_putdec((u64)cpu);
         uart_puts("; halls dump suppressed) ");
         uart_puts(msg);
         uart_puts("\n");
-        fwscreen_last(g_extinction_from);
+        fwscreen_last(from);
     }
     _torpor();
 }

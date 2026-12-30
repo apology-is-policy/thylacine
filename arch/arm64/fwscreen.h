@@ -16,12 +16,12 @@ void fwscreen_init(void);
 bool fwscreen_on(void);
 
 // Paints what was printed since. By the boot CPU before whatever may never come back, until fwscreen_start gives that to a
-// thread; from then on by nobody else.
+// thread.
 void fwscreen_turn(void);
 void fwscreen_start(void);
 
 // The last words of a kernel that ends: what was printed from byte `from` on, without the registers' values, in lines that
-// are kept for them; and before the thread is there, what came before them. Behind all that goes over the wire. From any CPU,
+// are kept for them; and in the log what came before them, unless somebody else is painting there. Behind all that goes over the wire. From any CPU,
 // with whatever lock held.
 void fwscreen_last(u64 from);
 

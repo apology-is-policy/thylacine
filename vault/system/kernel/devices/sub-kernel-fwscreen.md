@@ -42,7 +42,7 @@ Nothing happens unless the card's boot settings have the word `thylacine.log-scr
 - `fwscreen_init`: the questions to the firmware, once, in `boot_main` before `phys_init`. It comes back with a picture, with none,
   or not at all: when nobody can say what the monitor shows it is an extinction.
 - `fwscreen_turn`: paints what was printed since. `boot_main` calls it before each step that a new board may hang in, until
-  `fwscreen_start` gives that to a thread; from then on nobody else does.
+  `fwscreen_start` gives that to a thread.
 - `fwscreen_last(from)`: the last words, in twelve lines that no turn touches. The last thing that `extinction`, its recursion and
   `el1_sync_runaway` do ([[sub-kernel-halls]]).
 - `fwscreen_held`, `fwscreen_display`: what no program may have. [[sub-kernel-hwcap]] reserves it.
@@ -75,8 +75,9 @@ reads it, makes lines of it and draws the cells that changed. A byte that was gi
 as missing on the screen. At an extinction nobody is waited for.
 
 **The last words** are what was printed from the banner on, in two columns of the twelve lines, 82 and 78 wide, and without the values of x0 to x28, whose
-place in the text [[sub-kernel-halls]] notes (`halls_registers`). Of a dump of 47 lines the first twelve end before the backtrace; so it is there. Until there is a thread the boot CPU is the painter,
-and when that one dies it brings the log up to the banner as well: what was printed since its last turn stood right before the end. The dump does not go into the log then, for it would push that out.
+place in the text [[sub-kernel-halls]] notes (`halls_registers`). Of a dump of 47 lines the first twelve end before the backtrace; so it is there. The dying CPU brings the log up to the banner as well, unless somebody is painting
+there: what was printed since the last turn stood right before the end, and the painter may never come again (it was this CPU, or a thread whose alarm hangs on this CPU's clock). A painter that lives goes on, and then
+the log gets the dump too.
 
 **The look** is Cornucopia at 7 x 16 in cells of 8, from `tools/bake-logfont.py`: 160 columns, a label that no output reaches, 32 lines, and the
 twelve for the last words on red.
@@ -84,12 +85,12 @@ twelve for the last words on red.
 ## Data structures
 
 `g_page`, `g_regs`, `g_picture`, `g_to`, `g_ring`: written by the boot CPU before a second one runs, read from then on. `g_screen`
-(10 KiB), `g_seen`, `g_open`: the painter's alone. `g_threaded`: whether that is a thread; the boot CPU sets it before the thread can run.
+(10 KiB), `g_seen`, `g_open`: of whoever has `g_painting`.
 
 ## Concurrency
 
-No lock, by order. The questions come while one CPU runs with interrupts off. The painter is one at any time: the boot CPU, then the
-thread. `keep()` writes into the ring from any context and knows no painter. An extinction may come while the painter is in the middle of a
+No lock. The questions come while one CPU runs with interrupts off. The log's painter is one at any time, whoever has `g_painting`: it is taken with one try and never waited for, so a CPU that dies in the middle of a turn,
+or beside one, loses nothing but its own. `keep()` writes into the ring from any context and knows no painter. An extinction may come while the painter is in the middle of a
 turn on another CPU: `fwscreen_last` takes nothing of its state and paints other lines.
 
 ## Invariants enforced
@@ -116,7 +117,7 @@ of 64 stores.
 - **Two ends must not be taken for a milder one:** a lost question for `FWP_NONE` gives the page's mailbox to an owner while the firmware may still
   write; `FWP_UNKNOWN` for `FWP_NONE` leaves memory of ours on a monitor.
 - **A block of the display that is not in `fwscreen_display`** can be granted to a driver while the kernel draws.
-- **A second caller of `fwscreen_turn`** once the thread runs is a race on `g_screen`. `fwscreen_last` paints the log on the boot CPU alone, and only before the thread.
+- **Whoever touches `g_screen`** without `g_painting` is a race, and whoever waits for it hangs a CPU that dies: a painter that was switched out has it.
 - **A mapping of the picture's memory with the caches on** would be a second one of another kind.
 
 ## Seams

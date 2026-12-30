@@ -24,7 +24,6 @@
 #include <thylacine/proc.h>
 #include <thylacine/rendez.h>
 #include <thylacine/sched.h>
-#include <thylacine/smp.h>
 #include <thylacine/thread.h>
 
 #define TURN_NS         (100ull * 1000000ull)
@@ -43,9 +42,8 @@ static struct fwp_picture g_picture;
 static struct logpicture g_to;
 static const u32 *g_ring;
 
-static bool g_threaded;                 // the painter is a thread; until then it is the boot CPU
-
-// The painter's own.
+// Who has this paints the log, and has what is below. Nobody waits for it.
+static bool g_painting;
 static struct logscreen g_screen;
 static u64 g_seen;
 static bool g_open;                     // a place was not there yet
@@ -154,13 +152,18 @@ void fwscreen_init(void) {
 
 bool fwscreen_on(void) { return g_state == SCREEN; }
 
+static void paint(u64 upto) {
+    if (__atomic_exchange_n(&g_painting, true, __ATOMIC_ACQUIRE)) return;
+    if (upto != g_seen || g_open) {
+        g_seen = upto;
+        g_open = logscreen_turn(&g_screen, g_ring, upto, now());
+        dsb_sy();
+    }
+    __atomic_store_n(&g_painting, false, __ATOMIC_RELEASE);
+}
+
 void fwscreen_turn(void) {
-    if (!fwscreen_on()) return;
-    const u64 written = uart_written();
-    if (written == g_seen && !g_open) return;
-    g_seen = written;
-    g_open = logscreen_turn(&g_screen, g_ring, written, now());
-    dsb_sy();
+    if (fwscreen_on()) paint(uart_written());
 }
 
 static int never(void *arg) { (void)arg; return 0; }
@@ -177,7 +180,6 @@ void fwscreen_start(void) {
     if (!fwscreen_on()) return;
     struct Thread *const painter = thread_create(kproc(), painter_main);
     if (!painter) extinction("fwscreen_start: thread alloc failed");
-    g_threaded = true;
     ready(painter);
 }
 
@@ -187,10 +189,9 @@ void fwscreen_last(u64 from) {
     halls_registers(&registers.from, &registers.to);
     logscreen_last(g_to, g_ring, (struct logspan){ from, uart_written() }, registers);
     dsb_sy();
-    // What was printed before them and behind the last turn: nobody else would paint it any more.
-    if (g_threaded || smp_cpu_idx_self() != 0) return;
-    (void)logscreen_turn(&g_screen, g_ring, from, now());
-    dsb_sy();
+    // What was printed before them and behind the last turn. The painter may never come again: before it is a thread it is this
+    // CPU, and a thread's alarm is the clock's of one CPU, which may be this one.
+    paint(from);
 }
 
 bool fwscreen_held(u32 i, u64 *pa, u64 *size, const char **what) {

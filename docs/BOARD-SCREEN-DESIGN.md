@@ -132,8 +132,8 @@ than a screen of 7200 cells, and `keep()` writes into both:
   no map of the picture, and nothing is drawn.
 - **What the 12 lines have to show is why and where** (from a real dump of a board's kernel, 2026-12-30). A dump has 32 lines, or 47 with the registers' values, and its first 12 end before the backtrace. So the lines are two columns, from
   the banner on, without the values of x0 to x28: the message, the syndrome, the addresses, then the backtrace. The wire gets the whole dump in its order, which has what cannot fault first.
-- **Before threads the painter is the CPU that dies.** What was printed since its last turn would never be seen, and that is what stood right before the end. So the boot CPU, behind the last words, brings the log up to the banner and no
-  further: the dump would push out what came before it. Once there is a thread it paints on, on another CPU, and the log gets the dump as well.
+- **The painter may die with that CPU:** before threads it is that CPU, and a thread that sleeps is woken by the clock of one CPU. What was printed since its last turn would never be seen, and that is what stood right before the
+  end. So the dying CPU, behind the last words, brings the log up to the banner and no further, for the dump would push that out. It tries once to be the painter and waits for nobody. A painter that lives goes on, and the log gets the dump as well.
 - Escape sequences are dropped, a character outside ASCII is a box. No VT: this is a log.
 
 ## 5. What it must not change
