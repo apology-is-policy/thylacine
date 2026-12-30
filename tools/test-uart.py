@@ -123,6 +123,13 @@ FAULTS = {
     "left_off": ("if ((cr & on) != on) mmio_write32((uintptr_t)pa, PL011_CR, cr | on);", "(void)cr, (void)on;"),
     "switched_on_anyway": ("if ((cr & on) != on) mmio_write32", "mmio_write32"),
     "on_and_nothing_else": ("PL011_CR, cr | on);", "PL011_CR, on);"),
+    "not_mirrored": ("logring_put(g_mirror, at + i, b[i]);", "(void)0;"),
+    "mirrored_at_one_place": ("logring_put(g_mirror, at + i, b[i]);", "logring_put(g_mirror, at, b[i]);"),
+    "mirrored_with_a_line_alone": ("    if (__atomic_load_n(&g_mirrored, __ATOMIC_RELAXED))\n", "    if (__atomic_load_n(&g_mirrored, __ATOMIC_RELAXED) && (n > 1 || *b == '\\n'))\n"),
+    "the_past_not_mirrored": ("logring_put(g_mirror, at, g_kept.text[at % UART_KEPT]);", "(void)at;"),
+    "the_past_from_the_wrong_place": ("logring_put(g_mirror, at, g_kept.text[at % UART_KEPT]);", "logring_put(g_mirror, at, g_kept.text[at % LOGRING_PLACES]);"),
+    "the_past_from_the_start": ("for (uint64_t at = end > LOGRING_PLACES ? end - LOGRING_PLACES : 0; at < end; at++)", "for (uint64_t at = 0; at < end && at < LOGRING_PLACES; at++)"),
+    "never_said_to_be_mirrored": ("    __atomic_store_n(&g_mirrored, true, __ATOMIC_RELAXED);\n", ""),
     "a_dying_cpu_is_talked_over": ("    if (!token) return;\n", ""),
 }
 
