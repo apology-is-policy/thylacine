@@ -949,7 +949,9 @@ run = the cells of a row sharing one obj index; the index is minted per
 frame, so it IS the run's identity), the selected run is underlined in
 ember, Enter opens its menu under the run; a left click on a run's glyphs
 (hit-tested against the last frame's laid geometry) opens the same menu at
-the pointer. The menu: `raised` ground, `border` stroke, the TYPE
+the pointer. (As of H-3c. Since HI-3 the caret goes by characters and words,
+`[o` and `]o` go from object to object, and Enter opens the menu of the object
+at the caret: HALCYON-INTERACTION-TRANSCRIPT.md.) The menu: `raised` ground, `border` stroke, the TYPE
 (proportional, muted) + the RESOLVED ref (monospace, full ink) first -- the
 anti-clickjack line -- a rule, then the verbs in monospace with the selected
 one on a `header` band; Up/Down/j/k move, Enter runs (the owner dismisses
@@ -1088,8 +1090,9 @@ the directory after `cd` and the last command.
 Esc-normal -> select an obj run -> a key opens its verb menu. Click-to-focus +
 click-a-path added in the same chunk if cheap (the survey confirms neither
 exists today; pointer routing is under-the-pointer, no click-to-focus).
-AS-BUILT (H-3c): all four landed -- `w`/`b`/Enter on obj runs, click-a-path,
-click-to-focus (the Menus paragraph above has the mechanics).
+AS-BUILT (H-3c): all four landed -- `w`/`b`/Enter on obj runs (`[o`/`]o`/Enter
+since HI-3), click-a-path, click-to-focus (the Menus paragraph above has the
+mechanics).
 AS-BUILT (the H-3c audit close, 2026-09-02): **a release or a repeat follows
 its press** -- the compositor records where every key and button press went
 (slot + generation) and routes its release or repeat there: across a grab
@@ -1726,7 +1729,7 @@ path.
 
 **14.7.6 The obj-verb menu.** Two verbs on an image file object
 (`/lib/beacon/verbs`): `path view view {}` (inline) and `path gallery gallery {}`
-(fullscreen); the H-3c menu (Esc + w/b + Enter) types the chosen command into the
+(fullscreen); the H-3c menu (Esc + `[o` + Enter) types the chosen command into the
 pane as an ordinary child (`main.rs:802-820`). **Zero mechanism change** — the
 verbs only automate *invoking* the two programs.
 
@@ -2688,4 +2691,5 @@ it is a binding extension, not yet as-built behavior.
 It proposes replacing transcript w/b object motions with text motions and
 explicit [o/]o object motions, preserving local y/p and adding Space y/p for
 shared clipboard access. Existing interfaces remain as documented until their
-implementation chunks land. Mycelium consolidation is a separate arc.
+implementation chunks land. The transcript's selection, search and object
+motions are built (HI-3, HALCYON-INTERACTION-TRANSCRIPT.md). Mycelium consolidation is a separate arc.
