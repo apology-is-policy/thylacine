@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**895 owned · 33 unowned · 928 files (96% owned) · ~5761 unswept lines.**
+**895 owned · 34 unowned · 929 files (96% owned) · ~5808 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **110 files, ~57945 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -73,7 +73,7 @@ Excluded as harness and counted here rather than dropped: **110 files, ~57945 li
 |---|---:|---:|---:|
 | usr/ports | 19 | 5 | 1864 |
 | usr/pouch-hello | 32 | 12 | 1640 |
-| kernel | 214 | 10 | 1244 |
+| kernel | 214 | 11 | 1291 |
 | usr/gl-sdl-prove | 0 | 1 | 333 |
 | usr/halcyond | 56 | 1 | 215 |
 | usr/libthyla-rs | 40 | 1 | 196 |
@@ -170,6 +170,7 @@ Excluded as harness and counted here rather than dropped: **110 files, ~57945 li
 | usr/bus-probe-child/src/main.rs | 63 |
 | usr/pouch-hello/pouch-hello-env.c | 57 |
 | usr/pouch-hello/pouch-hello-argv.c | 51 |
+| kernel/include/thylacine/fwpicture.h | 47 |
 | usr/ports/vkquake/thy_vkloader.c | 47 |
 | usr/pouch-hello/pouch-hello-stdio.c | 42 |
 | usr/pouch-hello/pouch-hello-fault.c | 40 |
