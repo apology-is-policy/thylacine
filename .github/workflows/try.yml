@@ -1,0 +1,51 @@
+# THROWAWAY: not to land. Host tests of the shell, its terminal and Halcyon, their build for the device, and planted faults.
+name: aux-usr
+on:
+  push:
+    branches: ['try/aux-usr**']
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: 1.97.1
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_PROFILE_TEST_OPT_LEVEL: 1
+  CARGO_PROFILE_DEV_DEBUG: 0
+jobs:
+  usr:
+    name: ${{ matrix.g.name }}
+    runs-on: ${{ matrix.g.on }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        g:
+          - {name: device, on: ubuntu-24.04-arm, run: device}
+          - {name: plain-linux, on: ubuntu-24.04-arm, run: plain}
+          - {name: f-halcyond, on: ubuntu-24.04-arm, run: 'halcyond 0 1 only:last-'}
+          - {name: f-early, on: ubuntu-24.04-arm, run: 'halcyond 0 1 only:early-'}
+          - {name: f-tapestryd, on: ubuntu-24.04-arm, run: 'tapestryd 0 1 only:quiet-'}
+          - {name: f-aurora, on: ubuntu-24.04-arm, run: 'aurora 0 1 only:cell-'}
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal -t aarch64-unknown-none > "$RUNNER_TEMP/rust" 2>&1 || { tail -n 5 "$RUNNER_TEMP/rust"; exit 1; }
+          rustc -vV; python3 -B tools/patch-crates.py
+      - name: plain
+        if: matrix.g.run == 'plain'
+        run: |
+          h=$(rustc -vV | sed -n 's/^host: //p'); cd usr; bad=0
+          t() { n=$1; shift; if cargo test --offline --locked --target "$h" --no-default-features --lib "$@" > "$RUNNER_TEMP/$n" 2>&1; then r=0; else r=1; bad=1; fi
+            echo "$n rc $r"; grep -E '^test result|^test .*FAILED|^warning: unused' "$RUNNER_TEMP/$n" | sort | uniq -c; grep -E -A1 '^warning: (unused|value|variable)' "$RUNNER_TEMP/$n" | grep -vE '^--' | head -n 24; [ $r = 0 ] || { grep -E -A14 '^error' "$RUNNER_TEMP/$n" | head -n 60; tail -n 80 "$RUNNER_TEMP/$n"; }; }
+          t libs -p vt -p kaua-term -p aurora -p cornucopia -p libhalcyon; t scale -p cornucopia --features scale; t ut -p libutopia; t uthost --features host-test -p libutopia; t halcyond -p halcyond; t tapestryd -p tapestryd; t lictor -p lictor; exit $bad
+      - name: device
+        if: matrix.g.run == 'device'
+        run: |
+          cd usr; cargo build --offline --locked --release -p utopia-shell -p halcyon -p kaua-term -p halcyond -p tapestryd -p aurora -p login -p lictor > "$RUNNER_TEMP/d" 2>&1 || { grep -E -A12 '^error' "$RUNNER_TEMP/d" | head -n 120; exit 1; }
+          grep -E -A6 '^warning' "$RUNNER_TEMP/d" | grep -B1 -A5 -E ' --> (halcyond|halcyon|tapestryd|aurora|kaua-term|login|lictor|lib/)' | head -n 90; tail -n 2 "$RUNNER_TEMP/d"
+          cargo build --offline --locked --release -p lictor --no-default-features --features backend > "$RUNNER_TEMP/e" 2>&1 || { grep -E -A12 '^error' "$RUNNER_TEMP/e" | head -n 120; exit 1; }
+          grep -E -A6 '^warning' "$RUNNER_TEMP/e" | grep -B1 -A5 -E ' --> lictor' | head -n 60; tail -n 2 "$RUNNER_TEMP/e"
+      - name: faults
+        if: matrix.g.run != 'plain' && matrix.g.run != 'device'
+        run: python3 -B -u tools/usrmut.py ${{ matrix.g.run }}

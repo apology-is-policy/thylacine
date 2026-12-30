@@ -1231,7 +1231,9 @@ void test_larder_one_step_is_bounded(void) {
     u32  had   = g_larder.page_bufs;
     u32  park  = pool_filled();
     u64  looks = g_larder.page_give_looks;
+    phys_wipes_watch_for_test(true);
     bool got   = capacity_charge(ask, false);
+    phys_wipes_watch_for_test(false);
     looks = g_larder.page_give_looks - looks;
     u32  left  = g_larder.page_bufs;
     if (got) capacity_uncharge(ask);
@@ -1241,6 +1243,8 @@ void test_larder_one_step_is_bounded(void) {
     TEST_EXPECT_EQ(had, n, "control: the pages are cached");
     TEST_ASSERT(got, "a request larger than a step is served");
     TEST_EXPECT_EQ(left, n - ask, "page for page");
+    TEST_EXPECT_EQ(phys_wipes_pages_for_test(), ask, "each is wiped");
+    TEST_EXPECT_EQ(phys_wipes_locks_for_test(), 1u, "on one CPU, and under no lock");
     // The first step spends its chances and takes the next; the second passes over the late
     // ones and is back at those the first passed over.
     TEST_EXPECT_EQ(looks, (u64)(LARDER_CHANCES + LARDER_GIVE_MAX + OS_LATE + OS_MORE),

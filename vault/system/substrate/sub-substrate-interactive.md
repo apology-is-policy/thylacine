@@ -67,7 +67,7 @@ locks: []
 abis: []
 design: ["docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -561,6 +561,11 @@ good one, which does write to the pool: the look at the file's time can see that
 `ls-lean-accounts` is for an image without the start's probes and skips on any other.
 `tools/check-production.sh --all` bakes one, runs it, and takes only its PASS for a pass: a default
 account whose wrap is gone must not keep the others from the login.
+
+`ls-login-page` reads where a text stands off the serial line, from the sequence before it, and counts from the login's
+first prompt, so it needs no size in cells. It changes the window while a passphrase is asked for. Nothing on that line says
+when the console has taken the new size: a page that still has the old place is asked for again, and a size that came between
+the reason and the next page is undone and told once more.
 
 A pool baked with `FIRST_START=y` (`owner=none` in the record) has no account, so `lc_require_image`
 refuses it for every scenario that does not name the need `noowner`, and refuses any other pool for

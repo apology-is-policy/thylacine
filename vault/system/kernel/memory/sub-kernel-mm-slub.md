@@ -9,7 +9,7 @@ guarded-by: []
 validated-by: [gate-smp]
 locks: [lock-kmem-cache, lock-cache-list, lock-buddy-zone]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -73,6 +73,9 @@ Alloc: pop the cache's first partial slab (or `slab_new`, a page from
 `alloc_pages`, which gets the caller's `KP_NOWAIT` and no other flag), pop its freelist head, bump the inuse count; a now-full slab
 moves partial → full (**F33** — the explicit full list exists
 precisely because untracked full slabs leaked at destroy). Free:
+wipe the object, all of its `actual_size` and before the lock is taken (operator
+vote 2026-12-29: a dead thread's registers, a name, a message do not wait in a free
+object for the next owner; `slub.what_comes_back_is_wiped`), then
 push onto the slab freelist; full → partial on the transition;
 inuse == 0 ⇒ drain the page back to the buddy. Bootstrap: a static
 `g_meta_cache` carries `struct kmem_cache` itself so
@@ -136,6 +139,8 @@ tolerated-stale lock-free read pair.
 - The create-time geometry pre-check must mirror `init_cache`'s
   sizing exactly (min-align floor, min-object floor, round-up) or
   the rejection drifts from the reality it guards.
+- An object is empty once it is freed: nobody may leave something in one for
+  the next owner, or read a magic behind the free (it is zero, never the old one).
 - No double-free detection exists — a double `kmem_cache_free`
   corrupts the freelist undetected ([[seam-slub-debug-mode]]). The
   audit discipline "one kfree per kmalloc" is the only guard.
