@@ -47,10 +47,6 @@ struct t_timespec;  // <thylacine/syscall.h>; a SYS_WSTAT time
 struct t_file_lock; // <thylacine/syscall.h>; SYS_FILE_LOCK's TEST answer
 struct offer_box;   // <thylacine/mycelium.h>; what waits at the ends of a connection
 
-// Dev.lock_sync's `how`.
-#define DEV_LOCK_SYNC_RELEASE 1u
-#define DEV_LOCK_SYNC_ACQUIRE 2u
-
 // Per-call component cap for Dev.walk_attrs (POUNCE). Vtable-level so
 // non-9P Devs and the resolver need no wire header; dev9p _Static_asserts
 // it equals the wire's P9_MAX_WALK (the Twalkgetattr per-op bound).
@@ -272,6 +268,10 @@ struct Dev {
                             const char **name, int nname);
     int             (*stat)(struct Spoor *c, u8 *dp, int n);
     int             (*stat_native)(struct Spoor *c, struct t_stat *out);
+    // stat_landed(c, out): stat_native for fstat, which is asked for the times too. What
+    // the Dev still holds of c's own writes reaches the file first, so the times are the
+    // ones behind them. NULL: the Dev holds none, and stat_native tells all.
+    int             (*stat_landed)(struct Spoor *c, struct t_stat *out);
     // wstat_bind(c): before SYS_WSTAT reads the stat its policy judges, make
     // stat_native report the file as it is now, not as it was at open. A failure
     // refuses the wstat with that errno. NULL-permitted.
@@ -336,9 +336,11 @@ struct Dev {
     //     to the caller; sts may be scribbled. The caller proceeds with the
     //     normal walk + open path, whose outcome is the observable one.
     //   - NULL after dev_walk_failed(-errno): the open must not go on (dev9p:
-    //     a write-behind leg ended by a caught note or a death, LARDER-DESIGN
-    //     12.6), and the caller fails it with that errno. The caller zeroes the
-    //     thread's walk_errno before the call.
+    //     a write-behind leg ended by a caught note or a death, or that could
+    //     not land its run, LARDER-DESIGN 12.6). The caller fails it with EINTR
+    //     at once, and with any other asks again one name at a time, for it has
+    //     checked no directory of the run yet and no mount. The
+    //     caller zeroes the thread's walk_errno before the call.
     // `c` may be lent (spoor_lend). This is the one hook whose result may hold on to its
     // base, and what it holds is then the lender, never `c`.
     struct Spoor *(*open_cached)(struct Spoor *c, const char *const *names,
@@ -382,9 +384,6 @@ struct Dev {
     //     close, by contrast, runs at the last REFERENCE, which can fall on any
     //     thread (an exec evicting an image, a reap draining a mapping), so it
     //     must never wait on anything outside the kernel.
-    //   lock_held(c) -- might a lock taken through c itself stand? fd_close
-    //     would release it. A cheap read, may answer true after an unlock.
-    //     NULL-permitted.
     int           (*fd_close)(struct Spoor *c, bool heard);
     //   held(c) -- the memory a Proc pays for, once, while a slot of its handle table
     //     names c (I-32; BROWSER-IPC-DESIGN section 9): how many pages, and where the
@@ -410,7 +409,6 @@ struct Dev {
     //     offer_kind otherwise.
     u32               (*offer_kind)(struct Spoor *c, u64 *size);
     struct offer_box *(*offers)(struct Spoor *c, u32 *side);
-    bool          (*lock_held)(struct Spoor *c);
 
     // I/O.
     //   read / write   — byte-stream I/O at offset.
@@ -537,8 +535,12 @@ struct Dev {
     //     sent once, and what it owes goes to a closer while another reference
     //     holds the open, and otherwise with the fid's clunk. A
     //     granted take leaves c reading what the server holds (lock-to-unlock
-    //     consistency); every set-lock sends only after c's staged writes land,
-    //     since an unlock and a conversion each give something up.
+    //     consistency); every set-lock sends only after the file's staged writes,
+    //     whichever open of it has them, have landed or are lost, since an unlock
+    //     and a conversion each give something up. A take can be refused for them:
+    //     -T_E_NOLCK when the server has no room, and -T_E_INTR, the thread's
+    //     note_call_unwound still set, when a caught note cancelled the flush;
+    //     they stay staged. fd_close and close owe the same before the unlock.
     //   lock_owner(c, err) -- mint an UNOPENED Spoor naming c's file with its
     //     own server-side owner (dev9p: a zero-name clone of c's fid). It is
     //     never published as a descriptor; only the Proc owner table holds
@@ -546,14 +548,9 @@ struct Dev {
     //   lock_same_file(a, b) -- do a and b name one file of one server? Called
     //     under the handle-table spinlock: it must not block. It may answer by
     //     what the two Spoors already know of their files.
-    //   lock_sync(c, how) -- DEV_LOCK_SYNC_RELEASE: land c's staged writes
-    //     before a set-lock on its file, by any open of it in the Proc;
-    //     -T_E_INTR, the thread's note_call_unwound still set, when a caught
-    //     note cancelled the flush (the run stays staged; a lock call then
-    //     answers EINTR). DEV_LOCK_SYNC_ACQUIRE: from now
-    //     on c reads what the server holds (dev9p: a cached open leaves its
-    //     snapshot); asked before a take on c's file, and a failure refuses
-    //     the take.
+    //   lock_sync(c) -- from now on c reads what the server holds (dev9p: a cached
+    //     open leaves its snapshot); asked before a take on c's file, and a
+    //     failure refuses the take.
     //   lock_ident(c) -- learn what lock_same_file needs to tell c's file from
     //     a file that has since taken its number (dev9p: the inode generation,
     //     asked of the server once per Spoor). 0, or -T_E_STALE when c's file
@@ -563,7 +560,7 @@ struct Dev {
                            struct t_file_lock *test);
     struct Spoor  *(*lock_owner)(struct Spoor *c, int *err);
     bool           (*lock_same_file)(struct Spoor *a, struct Spoor *b);
-    int            (*lock_sync)(struct Spoor *c, u32 how);
+    int            (*lock_sync)(struct Spoor *c);
     int            (*lock_ident)(struct Spoor *c);
 
     // Readiness probe — the SYS_POLL plumbing (§23.3; specs/poll.tla).

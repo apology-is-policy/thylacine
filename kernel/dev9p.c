@@ -473,7 +473,7 @@ static int wb_write_run(struct p9_client *cl, u32 fid, u64 off, u32 total,
 // here as the same value with no mark, note or none: that is the server failing the
 // write, and it latches.
 _Static_assert(P9_E_INTR == T_E_INTR,
-               "a cancelled flush crosses Dev.lock_sync as -T_E_INTR (handle.c, dev.h)");
+               "a cancelled flush leaves dev9p as -T_E_INTR (Dev.lock, dev.h)");
 static bool wb_note_cancelled(int err) {
     struct Thread *t = current_thread();
     return err == -P9_E_INTR && t && t->note_call_unwound;
@@ -642,12 +642,16 @@ static void wb_loss_record(struct p9_client *cl, struct dev9p_fkey k, int err) {
 }
 
 // Let wb_lock go. If a flight ended in this hold, whoever waits for one is woken
-// behind it: nothing bounds how many there are.
+// behind it: nothing bounds how many there are. A run lost in it past the open's last
+// close is told on the console: no write, fsync or close of that open is left to tell it.
 static void wb_unlock(struct dev9p_priv *p) {
-    bool ended  = p->wb_ended;
-    p->wb_ended = false;
+    bool ended   = p->wb_ended;
+    int  untold  = p->wb_untold;
+    p->wb_ended  = false;
+    p->wb_untold = 0;
     spin_unlock(&p->wb_lock);
     if (ended) poll_waiter_list_wake(&p->wb_waiters);
+    if (untold != 0 && p9_client_fid_held(p->client, p->fid)) p9_close_job_lost(p->fid, untold);
 }
 
 static int wb_flight_ended(void *arg) {
@@ -670,6 +674,16 @@ static int wb_flight_wait_locked(struct dev9p_priv *p) {
     poll_waiter_list_unregister(&pw);
     spin_lock(&p->wb_lock);
     return sr == SLEEP_INTR ? -T_E_IO : sr == SLEEP_NOTEINTR ? -T_E_INTR : 0;
+}
+
+// The held run goes: the failure is latched on its open, and recorded for the file's other
+// opens before the latch can be seen, for a leg reads it under this lock (vote M30a).
+static void wb_run_lost_locked(struct dev9p_priv *p, u64 qid_path, int rep) {
+    if (p->wb_err == 0) p->wb_err = -rep;   // positive errno
+    wb_loss_record(p->client, wb_holder_key(p, qid_path), rep);
+    if (p->wb_closed) p->wb_untold = rep;
+    p->wb_len   = 0;
+    p->wb_known = false;
 }
 
 // One try at the flush of run number `run`, or of whatever is held (WB_ANY_RUN).
@@ -743,12 +757,7 @@ static int wb_flush_try_locked(struct dev9p_priv *p, u64 qid_path, u64 run, bool
             return err;
         if (may_retry && err == -T_E_NOSPC) return WB_FLUSH_AGAIN;
         int rep = wb_refusal_errno(err);
-        if (p->wb_err == 0) p->wb_err = -rep;   // positive errno
-        // Recorded for the file's other opens before the latch can be seen: a
-        // leg reads it under this lock (vote M30a).
-        wb_loss_record(p->client, wb_holder_key(p, qid_path), rep);
-        p->wb_len   = 0;
-        p->wb_known = false;
+        wb_run_lost_locked(p, qid_path, rep);
         return rep;
     }
     u64 fend = off + (u64)total;
@@ -763,8 +772,11 @@ static int wb_flush_try_locked(struct dev9p_priv *p, u64 qid_path, u64 run, bool
 // Land run number `run`, or whatever is held. The wait for the closes a refused run is
 // behind holds no flusher's place: one of them may be a job that flushes this same run,
 // and it waits for that place. The run it leaves staged may be gone when the wait ends,
-// its refusal latched.
-static int wb_flush_run_locked(struct dev9p_priv *p, u64 qid_path, u64 run) {
+// landed or its refusal latched, or room may have come from elsewhere: so there is a try
+// behind a wait that gave up too. Refused there, with `keep`, the run is held still and the
+// answer is -T_E_NOSPC with nothing latched. An unlock, and a close that gives a lock up, do
+// not keep it: they cannot be refused, and it would land behind the next owner's bytes.
+static int wb_flush_run_locked(struct dev9p_priv *p, u64 qid_path, u64 run, bool keep) {
     struct room_try room = room_try_begin(p);
     int rc = wb_flush_try_locked(p, qid_path, run, room.owed != 0);
     if (rc != WB_FLUSH_AGAIN) return rc;
@@ -772,19 +784,21 @@ static int wb_flush_run_locked(struct dev9p_priv *p, u64 qid_path, u64 run) {
     wb_unlock(p);
     bool again = room_try_again(&room, &rc);
     spin_lock(&p->wb_lock);
-    return again ? wb_flush_try_locked(p, qid_path, run, false) : rc;
+    if (!again && rc != -T_E_NOSPC) return rc;
+    rc = wb_flush_try_locked(p, qid_path, run, keep && !again);
+    return rc == WB_FLUSH_AGAIN ? -T_E_NOSPC : rc;
 }
 
 // For a caller that owes what was written before it came: the run that stands now.
 // It waits for no later one, however busy the file's writer is.
 static int wb_flush_locked(struct dev9p_priv *p, u64 qid_path) {
-    return wb_flush_run_locked(p, qid_path, p->wb_run);
+    return wb_flush_run_locked(p, qid_path, p->wb_run, /*keep=*/true);
 }
 
 // For a caller that changes the file: on 0 nothing is held and nothing in the air, and
 // neither can be before the caller lets the lock go.
 static int wb_flush_all_locked(struct dev9p_priv *p, u64 qid_path) {
-    return wb_flush_run_locked(p, qid_path, WB_ANY_RUN);
+    return wb_flush_run_locked(p, qid_path, WB_ANY_RUN, /*keep=*/true);
 }
 
 // Staging has stopped for good (the anchor is gone, never set again) and no
@@ -866,6 +880,7 @@ void dev9p_wb_test_loss_gen(struct p9_client *cl, u64 path, u64 gen, int err) {
 #endif // KERNEL_TESTS
 
 static void wb_ager_arm(void);
+static void wb_holders_queue(struct dev9p_priv *self, u64 path);
 
 // The write goes to the server itself. What is held goes FIRST, so the server has the
 // older bytes before this op, whatever the two ranges are: an interior pwrite that
@@ -985,10 +1000,10 @@ static void wb_note_through(struct dev9p_priv *p, u64 offset, u32 accepted) {
     wb_unlock(p);
 }
 
-// fstat on the staging fd reports size = max(server view, the staged run's end) --
-// the Go buildid/truncate-gate fstats its own O_WRONLY fd mid-open (#46). Every
-// other stat of the file lands the run first (wb_holder_flush, LARDER-DESIGN 12.6).
-// mtime stays the server's (stale until the flush -- the documented writeback posture).
+// Asked for the size alone, the open that holds a run answers max(server view, the run's
+// end) and keeps it held: a program that seeks to the end before each write would lose
+// the write-behind otherwise. The times are the server's from before the run. fstat
+// through this open, and any stat through another, lands the run first (LARDER-DESIGN 12.6).
 //
 // The end is taken BEFORE the size is asked for, by the server or the Larder. The ager
 // can land the run at any moment (12.7): looked at behind the answer it may be gone,
@@ -1282,6 +1297,7 @@ static int wb_leg_wait(u64 *backoff) {
     __atomic_fetch_add(&g_wb_leg_waits, 1u, __ATOMIC_RELAXED);
     struct Rendez r;
     rendez_init(&r);
+    p9_closers_look();
     int sr = tsleep_noteintr(&r, wb_never_cond, NULL, timer_now_ns() + *backoff);
     if (*backoff < WB_LEG_WAIT_NS_MAX) *backoff *= 2;
     if (sr == TSLEEP_INTR)     return -T_E_IO;
@@ -1307,7 +1323,10 @@ static int wb_leg_wait(u64 *backoff) {
 // closer was waited out. Negative: the operation must not go on, the pin is
 // released, and a run this leg flushed stays held for the next flusher --
 // -T_E_INTR when this thread's caught note cancelled the flush (flush(5): never
-// applied) or ended a wait, -T_E_IO when a death reached this thread.
+// applied) or ended a wait, -T_E_IO when a death reached this thread, -T_E_NOSPC
+// when the server had no room and the wait for the closes that make some gave up
+// (room_try_again): past bytes that are held still, an answer would be from before
+// them, and a change would be undone by them later.
 //
 // A key with a generation matches one entry at most (wb_register refuses a
 // second name the first could be). A key without one (an open with no name, a
@@ -1319,10 +1338,23 @@ static int wb_leg_wait(u64 *backoff) {
 // know is its own. A wait, or a look that found more holders than it can carry,
 // looks again from the first holder it has not passed (registration order), so
 // the leg passes each holder once and ends.
+//
+// Who cannot be refused, an unlock and a close that gives a lock up, asks for the last
+// try: a run the server has no room for is lost there, and never -T_E_NOSPC answered. And
+// a close does not wait for a run that stands in the session's queue. That queue may be
+// behind closers that nobody answers, and the exit it is part of holds the memory another
+// closer would need. It answers -T_E_AGAIN with every other run landed, and the close
+// queues its unlock behind that one.
+enum wb_land { WB_LAND_KEEP, WB_LAND_LAST_TRY, WB_LAND_CLOSE };
 #define WB_LEG_VISIT_MAX 8u
-static int wb_holder_flush(struct p9_client *cl, struct dev9p_fkey k,
+
+static bool wb_job_queued(const struct dev9p_wb_reg *e) {
+    return e->job && __atomic_load_n(&e->job->queued, __ATOMIC_ACQUIRE);
+}
+
+static int wb_holders_land(struct p9_client *cl, struct dev9p_fkey k,
                            const struct dev9p_priv *self, struct wb_pin *pin,
-                           int *refused) {
+                           int *refused, enum wb_land how) {
     if (!cl->loose) return 0;
     wb_test_window(DEV9P_WINDOW_LOOK);
     u64 path = k.path;
@@ -1333,6 +1365,7 @@ static int wb_holder_flush(struct p9_client *cl, struct dev9p_fkey k,
     u64 backoff = WB_LEG_WAIT_NS_MIN;
     u64 lim     = ~0ull;    // the entries not yet passed registered before this
     int out     = 0;
+    bool behind = false;    // a close passed a run that a closer has
     for (;;) {
         struct dev9p_priv *hs[WB_LEG_VISIT_MAX];
         struct Spoor      *ss[WB_LEG_VISIT_MAX];
@@ -1349,6 +1382,7 @@ static int wb_holder_flush(struct p9_client *cl, struct dev9p_fkey k,
             struct dev9p_priv *h = e->holder;
             if (h && h == self) continue;
             if (n == WB_LEG_VISIT_MAX) { more = true; lim = e->seq + 1u; break; }
+            if (!h && how == WB_LAND_CLOSE && wb_job_queued(e)) { behind = true; continue; }
             if (!h) { wait = true; lim = e->seq + 1u; break; }  // a closer carries the run
             spin_lock(&h->wb_lock);
             bool held = h->wb_len || h->wb_flushers;
@@ -1379,10 +1413,12 @@ static int wb_holder_flush(struct p9_client *cl, struct dev9p_fkey k,
                 spin_lock(&h->wb_lock);
                 int rc = 0;
                 if (h->wb_len || h->wb_flushers)
-                    rc = changing ? wb_flush_all_locked(h, path) : wb_flush_locked(h, path);
+                    rc = wb_flush_run_locked(h, path, changing ? WB_ANY_RUN : h->wb_run,
+                                             /*keep=*/how == WB_LAND_KEEP);
                 else if (h->wb_err && !e0[i])    rc = -(h->wb_err);   // refused since the look
                 if (rc != 0 && wb_note_cancelled(rc))                  stop = -T_E_INTR;
                 else if (rc != 0 && thread_die_pending(current_thread())) stop = -T_E_IO;
+                else if (rc != 0 && h->wb_len)                         stop = rc;   // a latch holds no run
                 if (changing && stop == 0) {
                     h->wb_known = false;
                     wb_release_dead_locked(h);
@@ -1402,7 +1438,7 @@ static int wb_holder_flush(struct p9_client *cl, struct dev9p_fkey k,
             wb_unpin(pin);
             return stop;
         }
-        if (!wait && !more) return out;
+        if (!wait && !more) return behind ? -T_E_AGAIN : out;
         if (wait) {
             int wr = wb_leg_wait(&backoff);
             if (wr < 0) {
@@ -1412,6 +1448,13 @@ static int wb_holder_flush(struct p9_client *cl, struct dev9p_fkey k,
             out = 1;
         }
     }
+}
+
+// The leg of an operation that can be refused.
+static int wb_holder_flush(struct p9_client *cl, struct dev9p_fkey k,
+                           const struct dev9p_priv *self, struct wb_pin *pin,
+                           int *refused) {
+    return wb_holders_land(cl, k, self, pin, refused, WB_LAND_KEEP);
 }
 
 // Map a 9P qid type to a Plan 9 QT* bit. The wire constants
@@ -1843,7 +1886,8 @@ static const u64 *attr_gen_of(const struct p9_attr *a) {
     return (a->valid & P9_GETATTR_GEN) ? &a->gen : NULL;
 }
 
-static int dev9p_stat_native(struct Spoor *c, struct t_stat *out) {
+// `lands`: c's own held bytes land first as well.
+static int stat_of(struct Spoor *c, struct t_stat *out, bool lands) {
     struct dev9p_priv *p = priv_of(c);
     if (!p || !out) return -1;
     // FID-LIFECYCLE cached-open: a loose one that has bound no fid serves the
@@ -1854,10 +1898,11 @@ static int dev9p_stat_native(struct Spoor *c, struct t_stat *out) {
         *out = p->co_stat;
         return 0;
     }
-    // LARDER-DESIGN 12.6: an fstat through an open that is not the file's
-    // holder lands what the holder holds first.
+    // LARDER-DESIGN 12.6: what the file's holder holds lands first. A run that is refused
+    // and lost is told by the holder's next write, fsync or close, not here; past one that
+    // is held still there is no answer.
     if (c->qid.type == 0) {
-        int lr = wb_holder_flush(p->client, wb_key_of(p, c->qid.path), p, NULL, NULL);
+        int lr = wb_holder_flush(p->client, wb_key_of(p, c->qid.path), lands ? NULL : p, NULL, NULL);
         if (lr < 0) return lr;
     }
     struct larder *l = &p->client->larder;
@@ -1873,7 +1918,9 @@ static int dev9p_stat_native(struct Spoor *c, struct t_stat *out) {
     // + fstat redundancy, the Larder's biggest cheap win. Close-to-open coherent
     // via the own-write invalidation on the mutation paths below.
     u64 seq0 = 0;
-    u64 held_end = wb_held_end(p);
+    // Behind its own leg what is held is a write that runs beside this stat: with its
+    // bytes the size would go with a time from before them.
+    u64 held_end = lands ? 0 : wb_held_end(p);
     struct larder_who who = wb_who_of(p, c);
     if (cacheable && larder_attr_serve_who(l, key, &who, out, &seq0)) {
         wb_test_window(DEV9P_WINDOW_SERVE);
@@ -1920,6 +1967,9 @@ static int dev9p_stat_native(struct Spoor *c, struct t_stat *out) {
     co_patch_stat(p, out);
     return 0;
 }
+
+static int dev9p_stat_native(struct Spoor *c, struct t_stat *out) { return stat_of(c, out, false); }
+static int dev9p_stat_landed(struct Spoor *c, struct t_stat *out) { return stat_of(c, out, true); }
 
 // After a holder leg that found nothing held, for a stat by name whose answer came
 // before the leg: whether the answer may be from before a run that landed in between
@@ -2366,8 +2416,8 @@ static struct Spoor *dev9p_open_cached(struct Spoor *c, const char *const *names
     }
     // LARDER-DESIGN 12.6: a file another open holds bytes of takes the normal
     // path once they land -- the hint's attr and pages are older than they. A
-    // leg that ends the operation fails the open with its reason, which stalk
-    // reads (the walk's channel): the normal path's leg would only wait again.
+    // leg that ends the operation gives its reason, which stalk reads (the
+    // walk's channel).
     struct dev9p_fkey hk = { .path = sts[nname - 1].qid_path };
     hk.has_gen = larder_attr_gen(&client->larder, hk.path, &hk.gen);
     int hl = wb_holder_flush(client, hk, NULL, NULL, NULL);
@@ -2895,8 +2945,8 @@ static void dev9p_close_job_release(struct p9_close_job *job) {
 }
 
 // May a close wait for its server? Not on a thread a death has reached: its
-// sends are refused. Only a last descriptor's close and a lock call ask; a last
-// reference never waits.
+// sends are refused. A last reference never waits for one, whatever this answers;
+// it asks whether an unlock can have been sent before it.
 static bool close_may_wait(void) {
     struct Thread *t = current_thread();
     return t && !thread_die_pending(t);
@@ -2907,7 +2957,7 @@ static bool close_may_wait(void) {
 // queued: the closer's release of j unlinks it.
 static void wb_close_swap(struct dev9p_priv *p, struct dev9p_close_job *j,
                           u64 qid_path) {
-    j->reg = (struct dev9p_wb_reg){ .cl = p->client, .holder = NULL,
+    j->reg = (struct dev9p_wb_reg){ .cl = p->client, .holder = NULL, .job = &j->job,
                                     .path = qid_path, .gen = p->wb_reg.gen,
                                     .seq = p->wb_reg.seq, .has_gen = p->wb_reg.has_gen };
     bool linked = __atomic_load_n(&p->wb_reg.linked, __ATOMIC_ACQUIRE);
@@ -2993,10 +3043,13 @@ static int wb_close_hand_off(struct dev9p_priv *p, u64 qid_path) {
     }
     j->job.run     = dev9p_close_job_run;
     j->job.release = dev9p_close_job_release;
+    j->job.queued  = false;
     j->qid_path    = qid_path;
     j->cl          = p->client;
     j->err         = 0;
+    wb_test_window(DEV9P_WINDOW_LAST_REF);
     wb_close_swap(p, j, qid_path);
+    wb_test_window(DEV9P_WINDOW_HAND_OFF);
     if (p9_attached_defer_close(p->attached_owner, p->fid, &j->job) != 0) {
         // Lost, and reported by the caller: the buffer goes back to p, whose
         // close frees it.
@@ -3020,6 +3073,10 @@ static int dev9p_close(struct Spoor *c) {
     // spoor_tryref refuses it. Nothing stages or flushes past the last
     // reference, so wb_len is settled.
     if (!p->wb_len) wb_unregister(p);
+
+    // A clunk gives up what locks the fid still holds.
+    if (__atomic_load_n(&p->lock_granted, __ATOMIC_ACQUIRE) && !close_may_wait())
+        wb_holders_queue(p, c->qid.path);
 
     // net-6b-2b + #294: release the readiness poll-state (if this was a netd
     // `ready` file). A registered poller holds the Spoor obj-ref, so poll_list is
@@ -3768,7 +3825,8 @@ static int dev9p_lock_flush_job_run(struct p9_close_job *job,
     spin_lock(&p->wb_lock);
     // What stood when this was queued, not what stands now: a flush can retire
     // before the closer gets here, and that flush installed its pages and left any
-    // failure on the latch, which wb_flush_locked answers with.
+    // failure on the latch, which wb_flush_locked answers with. Whoever lost the run
+    // past the open's last close has told it (wb_unlock).
     if (j->staged)
         rc = wb_flush_locked(p, c->qid.path);
     wb_release_dead_locked(p);       // a no-op while the anchor stands
@@ -3786,18 +3844,13 @@ static int dev9p_lock_flush_job_run(struct p9_close_job *job,
     // may hold the file meanwhile. This job's reference keeps p alive.
     if (gone) wb_unregister(p);
 
-    // Past the last close. Nobody reads the latch from here on, so a failure is
-    // reported now (the file's other opens hear it at their next fsync: it was
-    // recorded at its refusal, votes M27, M30a); wb_flush_locked dropped the
-    // run, so there is nothing to retry. A flush that stood at that close installed its pages as the open's:
-    // they go too, as the hand-off's do (dev9p_close_job_run). One that starts
+    // Past the last close. A flush that stood at that close installed its pages as the
+    // open's: they go too, as the hand-off's do (dev9p_close_job_run). One that starts
     // later finds the anchor gone and installs nothing.
     if (j->staged) {
         larder_attr_invalidate(&p->client->larder, c->qid.path);
         larder_page_invalidate(&p->client->larder, c->qid.path);
     }
-    if (rc != 0 && p9_client_fid_held(p->client, p->fid))
-        p9_close_job_lost(p->fid, rc);
     // A closer never dies, so its unlock is sent. A refusal is the server's answer,
     // as at the close: Stratum's ESTALE for a file unlinked under the lock holds
     // nothing.
@@ -3821,6 +3874,7 @@ static int lock_flush_give(struct dev9p_priv *p, struct Spoor *c,
     if (!j) return -T_E_NOMEM;
     j->job.run       = dev9p_lock_flush_job_run;
     j->job.release   = dev9p_lock_flush_job_release;
+    j->job.queued    = false;
     j->c             = c;
     j->release_locks = release_locks;
     j->staged        = staged;
@@ -3831,13 +3885,95 @@ static int lock_flush_give(struct dev9p_priv *p, struct Spoor *c,
     return 0;
 }
 
-// The same for a caller that keeps its reference.
-static int dev9p_lock_flush_queue(struct dev9p_priv *p, struct Spoor *c,
-                                  bool release_locks, bool staged) {
+// The flush, if one is owed, and the unlock, for a caller that keeps its reference.
+static int dev9p_unlock_queue(struct dev9p_priv *p, struct Spoor *c, bool staged) {
     spoor_ref(c);
-    int rc = lock_flush_give(p, c, release_locks, staged);
+    int rc = lock_flush_give(p, c, /*release_locks=*/true, staged);
     if (rc != 0) spoor_clunk(c);       // never the last
     return rc;
+}
+
+#ifdef KERNEL_TESTS
+// A flush of c's run by a closer, as the ager and a dying thread's close queue one.
+int dev9p_wb_queue_for_test(struct Spoor *c) {
+    spoor_ref(c);
+    int rc = lock_flush_give(priv_of(c), c, /*release_locks=*/false, /*staged=*/true);
+    if (rc != 0) spoor_clunk(c);
+    return rc;
+}
+#endif // KERNEL_TESTS
+
+static u64 g_wb_queue_waits;           // looks again for a run on its way to a closer
+
+u64 dev9p_wb_queue_waits(void) {
+    return __atomic_load_n(&g_wb_queue_waits, __ATOMIC_RELAXED);
+}
+
+// For a thread that a death has reached and that is about to leave a closer the release
+// of a lock on self's file: the closer lands the file's held runs first, whichever open
+// has them, since it serves a session in order (FID-LIFECYCLE section 9). It has self's
+// own run with self's close, and what stands in the session's queue is ahead.
+//
+// An open past its last reference hands its run on itself, on another thread, and may not
+// have got so far: this looks again until that job stands in the queue. It is a matter of
+// that thread's few steps in dev9p_close, which wait for nobody, this thread included: an
+// open with a run shares its file's name with no other holder, so it never waits here.
+//
+// A run there is no memory to queue is lost and told, as one the server refuses: a release
+// cannot be refused, and must not pass it. A flight in the air is its flusher's to answer
+// for. The reference may be the last by now, whose close ends there for the same reason.
+static void wb_holders_queue(struct dev9p_priv *self, u64 path) {
+    struct p9_client *cl = self->client;
+    if (!cl->loose) return;
+    struct dev9p_fkey k = wb_key_of(self, path);
+    struct wb_reg_bucket *b = wb_reg_bucket_of(cl, path);
+    u64 lim = ~0ull;
+    for (bool more = true; more;) {
+        struct Spoor *due[WB_LEG_VISIT_MAX];
+        u32  n    = 0;
+        bool soon = false;      // a run on its way to the queue
+        more = false;
+        spin_lock(&b->lock);
+        for (struct dev9p_wb_reg *e = b->head; e; e = e->next) {
+            if (e->seq >= lim || e->cl != cl || !wb_same(k, e->path, e->has_gen, e->gen))
+                continue;
+            struct dev9p_priv *h = e->holder;
+            if (h == self) continue;
+            if (h) {
+                spin_lock(&h->wb_lock);
+                bool held = h->wb_len || h->wb_flushers;
+                wb_unlock(h);
+                if (!held) continue;
+                if (n < WB_LEG_VISIT_MAX) {
+                    if (spoor_tryref(h->wb_spoor)) {
+                        due[n++] = h->wb_spoor;
+                        continue;
+                    }
+                    soon = true;
+                }
+            } else {
+                if (!e->job || wb_job_queued(e)) continue;
+                soon = true;
+            }
+            more = true;
+            lim  = e->seq + 1u;
+            break;
+        }
+        spin_unlock(&b->lock);
+        for (u32 i = 0; i < n; i++) {
+            struct dev9p_priv *h = priv_of(due[i]);
+            if (lock_flush_give(h, due[i], /*release_locks=*/false, /*staged=*/true) == 0)
+                continue;
+            spin_lock(&h->wb_lock);
+            if (h->wb_len && !h->wb_flushers) wb_run_lost_locked(h, path, -T_E_IO);
+            wb_unlock(h);
+            spoor_clunk(due[i]);
+        }
+        if (soon) {
+            __atomic_fetch_add(&g_wb_queue_waits, 1u, __ATOMIC_RELAXED);
+            if (!sched_yield_hint()) __asm__ __volatile__("yield" ::: "memory");
+        }
+    }
 }
 
 // =============================================================================
@@ -4077,38 +4213,15 @@ static int co_read_live(struct dev9p_priv *p) {
     return 0;
 }
 
-// Land c's staged writes (its write-behind run, and a run another thread is
-// flushing) so that a lock released after this returns covers them. A thread
-// that may not wait (a death is pending) hands the flush to the session's
-// closer instead. Its release cannot be sent either and goes to the closer
-// after the flush, which serves a session's entries in order. c's own last
-// close would hand its run over with its clunk, but c may outlive this thread:
-// another Proc can share the open file.
-static int dev9p_lock_sync(struct Spoor *c, u32 how) {
+// Before a take, on each open of the file its Proc has: from now on c reads what the server
+// holds. The take it refuses answers what a lock call can: a refusal of the server's is
+// ENOLCK.
+static int dev9p_lock_sync(struct Spoor *c) {
     struct dev9p_priv *p = priv_of(c);
     if (!p) return 0;
-    if (how == DEV_LOCK_SYNC_ACQUIRE) {
-        // The take it refuses answers what a lock call can: a refusal of the
-        // server's is ENOLCK.
-        int rc = co_read_live(p);
-        if (rc == 0 || rc == -T_E_STALE || rc == -T_E_INTR) return rc;
-        return -T_E_NOLCK;
-    }
-    if (how != DEV_LOCK_SYNC_RELEASE || !p->wb_eligible) return 0;
-    int rc = 0;
-    if (close_may_wait()) {
-        spin_lock(&p->wb_lock);
-        if (p->wb_len || p->wb_flushers)
-            rc = wb_flush_locked(p, c->qid.path);
-        wb_unlock(p);
-        if (close_may_wait()) return rc;   // a death mid-flush keeps the run
-    }
-    spin_lock(&p->wb_lock);
-    bool staged = p->wb_len || p->wb_flushers;
-    wb_unlock(p);
-    if (!staged) return 0;
-    if (!p->fid_owned) return -T_E_IO;         // a test's bare client
-    return dev9p_lock_flush_queue(p, c, /*release_locks=*/false, /*staged=*/true);
+    int rc = co_read_live(p);
+    if (rc == 0 || rc == -T_E_STALE || rc == -T_E_INTR) return rc;
+    return -T_E_NOLCK;
 }
 
 // c's last descriptor has closed, on the closing thread, which may wait for its
@@ -4116,16 +4229,25 @@ static int dev9p_lock_sync(struct Spoor *c, u32 how) {
 // lock c holds released, though a map or a mount may keep c alive for much
 // longer. A clunk releases a fid's locks too, but it never waits and a server's
 // workers need not serve it before the request that follows, so the unlock is
-// sent after the flush returns, and waited on. Nothing stages after this: a
-// write through what keeps c alive goes straight through.
+// sent after the flush returns, and waited on. It follows what the file's other
+// opens hold as well (dev9p_lock). Nothing stages after this: a write through
+// what keeps c alive goes straight through.
+//
+// Where the session's closer has a run of the file already, the unlock is queued behind
+// it, and the close waits for the closer to have sent both. That wait gives up where the
+// queue stands behind closers that all wait on silent servers and there is no memory for
+// another (p9_attached_closes_wait): the lock is given up later then, behind the run, and
+// an exit goes on to give its memory back.
 //
 // A thread that may not wait (a death reached it, or reaches it here) cannot
 // send. With nothing else holding c, its last reference follows at once and
 // hands the run to a closer with the clunk, which releases the locks. With a
 // holder that might never let go (a map's reference, the image cache's keep), a
-// closer does the flush and the unlock now. Either way the run stays in the
+// closer does the flush and the unlock now. Either way the closer has the runs of
+// the file's other opens first (wb_holders_queue), and c's own stays in the
 // holder registry until it lands (LARDER-DESIGN 12.6): c stays registered while
-// staged, and the clunk's job takes c's place.
+// staged, and the clunk's job takes c's place. So does the run of an open with no
+// lock that the server has no room for: a closer can still land it.
 //
 // Reads the grant after spoor_fd_drop, as a lock call reads spoor_fd_open after
 // storing it: a grant this close misses, that call sees it missed.
@@ -4137,14 +4259,16 @@ static int dev9p_fd_close(struct Spoor *c, bool heard) {
     if (p->wb_eligible) {
         spin_lock(&p->wb_lock);
         if (close_may_wait())
-            rc = wb_flush_all_locked(p, c->qid.path);   // or the latched failure
+            rc = wb_flush_run_locked(p, c->qid.path, WB_ANY_RUN,       // or the latched failure
+                                     /*keep=*/!__atomic_load_n(&p->lock_granted, __ATOMIC_SEQ_CST));
         else if (!p->wb_len && p->wb_err)
             rc = -(p->wb_err);
-        p->wb_known = false;
-        staged = p->wb_len || p->wb_flushers;
+        p->wb_known  = false;
+        staged       = p->wb_len || p->wb_flushers;
+        p->wb_closed = true;
         wb_release_dead_locked(p);
         wb_unlock(p);
-        if (staged) rc = 0;                // no loss yet: whoever lands it reports
+        if (staged) rc = 0;                // no loss yet: whoever loses it reports (wb_unlock)
         // Nothing is held and nothing stages after this: another open may hold
         // the file now (12.6).
         if (!staged) wb_unregister(p);
@@ -4164,7 +4288,23 @@ static int dev9p_fd_close(struct Spoor *c, bool heard) {
     // for the clunk or a closer. Any other answer, a refusal among them, is the
     // server's.
     bool granted = __atomic_exchange_n(&p->lock_granted, false, __ATOMIC_SEQ_CST);
-    if (granted && close_may_wait()) {
+    int  wr      = -T_E_IO;
+    u64  nap     = WB_LEG_WAIT_NS_MIN;
+    while (granted && close_may_wait()) {
+        wr = wb_holders_land(p->client, wb_key_of(p, c->qid.path), p, NULL, NULL, WB_LAND_CLOSE);
+        if (wr != -T_E_AGAIN) break;
+        __atomic_store_n(&p->lock_granted, true, __ATOMIC_SEQ_CST);
+        if (dev9p_unlock_queue(p, c, staged) == 0) {
+            struct p9_attached *a = p->attached_owner;
+            (void)p9_attached_closes_wait(a, p9_attached_closes_owed(a));
+            return rc;
+        }
+        (void)__atomic_exchange_n(&p->lock_granted, false, __ATOMIC_SEQ_CST);
+        // No memory for that job, and c's clunk must not pass the run: look again.
+        (void)wb_leg_wait(&nap);
+        wr = -T_E_IO;
+    }
+    if (wr >= 0) {
         int lr = lock_release_all(p);
         granted = (wb_note_cancelled(lr) && p9_client_fid_held(p->client, lock_fid(p))) ||
                   !close_may_wait();
@@ -4175,17 +4315,13 @@ static int dev9p_fd_close(struct Spoor *c, bool heard) {
     // An attach root's clunk never comes: the session owns its fid. A job that
     // cannot be had for memory leaves the locks until the last reference.
     if (spoor_others_hold(c) || (!p->fid_owned && !p->cached_open)) {
-        int qr = dev9p_lock_flush_queue(p, c, /*release_locks=*/true, staged);
+        if (granted && !close_may_wait()) wb_holders_queue(p, c->qid.path);
+        int qr = dev9p_unlock_queue(p, c, staged);
         if (qr == -T_E_NOMEM && granted &&
             p9_client_fid_held(p->client, lock_fid(p)))
             p9_close_unlock_lost(lock_fid(p), qr);
     }
     return rc;
-}
-
-static bool dev9p_lock_held(struct Spoor *c) {
-    struct dev9p_priv *p = priv_of(c);
-    return p && __atomic_load_n(&p->lock_granted, __ATOMIC_ACQUIRE);
 }
 
 static int dev9p_lock(struct Spoor *c, u32 type, u64 start, u64 len,
@@ -4225,14 +4361,24 @@ static int dev9p_lock(struct Spoor *c, u32 type, u64 start, u64 len,
         return 0;
     }
 
-    // Every set-lock lands c's staged writes first: an unlock gives its range
-    // up, and a write lock converted to a read lock admits readers. Linux's NFS
-    // client flushes before any setlk, for the same reason. A caught note that
-    // cancelled that flush cancels the call before the server is asked anything;
-    // the run stays staged, and under SA_RESTART the call runs again. Any other
-    // failure is latched for the next write or close to report, and the lock
-    // goes ahead.
-    if (wb_note_cancelled(dev9p_lock_sync(c, DEV_LOCK_SYNC_RELEASE))) return -T_E_INTR;
+    // Every set-lock lands the file's held writes first, whichever open of the session
+    // has them: an unlock gives its range up, and a write lock converted to a read lock
+    // admits readers. Linux's NFS client syncs the file's whole mapping before any setlk,
+    // for the same reason. The bytes a Proc wrote under its lock need not be with a
+    // descriptor of its own any more: a child may have the writer's, or its last close may
+    // be under way on a sibling, or have left them to a closer. A caught note that
+    // cancelled the flush cancels the call before the server is asked anything; the run
+    // stays staged, and under SA_RESTART the call runs again. A take for whose run the
+    // server has no room is refused. An unlock is not, and that run is lost to it; but an
+    // unlock whose owner took no lock gives nothing up, needs no right on the file, and
+    // costs nobody a byte: it goes ahead of a run that stays held. Any other failure is
+    // latched on its open, and the lock goes ahead.
+    const bool take  = type != SYS_FILE_LOCK_UN;
+    const bool gives = !take && __atomic_load_n(&p->lock_granted, __ATOMIC_SEQ_CST);
+    int wr = wb_holders_land(p->client, wb_key_of(p, c->qid.path), NULL, NULL, NULL,
+                             gives ? WB_LAND_LAST_TRY : WB_LAND_KEEP);
+    if (wr == -T_E_NOSPC && take) return -T_E_NOLCK;
+    if (wr < 0 && wr != -T_E_NOSPC) return wr;
 
     u32  who = type == SYS_FILE_LOCK_UN ? lock_named(p) : lock_taker(p);
     char cid[LOCK_CLIENT_ID_MAX];
@@ -4759,6 +4905,7 @@ VISIBLE_IF_KERNEL_TESTS struct Dev dev9p = {
     .open_cached = dev9p_open_cached, // FID-LIFECYCLE: the fidless cached open
     .stat     = dev9p_stat,
     .stat_native = dev9p_stat_native,
+    .stat_landed = dev9p_stat_landed,
     .seekable = true,   // file content: read/write honor the byte offset (RW-4 R2-F2)
     .stored   = dev9p_stored,
 
@@ -4787,7 +4934,6 @@ VISIBLE_IF_KERNEL_TESTS struct Dev dev9p = {
     .lock_same_file = dev9p_lock_same_file,
     .lock_sync      = dev9p_lock_sync,
     .lock_ident     = dev9p_lock_ident,
-    .lock_held      = dev9p_lock_held,
     .remote   = dev9p_spoor_remote,   // DISTRO 4.6: served-link containment
     .content_versioned = dev9p_content_versioned,
     .handover = dev9p_handover,

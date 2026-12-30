@@ -141,8 +141,9 @@ def maps(b, out, option="-ffile-prefix-map="):
 
 
 def writers(sh):
-    """[(how the path of a write into the pool begins, what the build asks before it)], by the script's indentation."""
-    asked, found = [], []
+    """[(how the path of a write into the pool begins, what the build asks before it)], by the script's indentation. A path
+    that begins with a loop's variable is one for each of the loop's words: cut at the variable it would be all of the pool."""
+    asked, found, words = [], [], {}
     for line in re.sub(r"(?m)\s*\\\n\s*|\s+#.*$", " ", cut(sh, "\npopulate_stratum_pool() {", "\n}\n")).splitlines():
         if m := re.match(r" *if (.*); then *$", line):
             asked.append(m.group(1))
@@ -152,8 +153,12 @@ def writers(sh):
             raise SystemExit(f"test-builder-paths.py: not known: {line.strip()}")
         elif re.match(r" *fi *$", line):
             asked.pop()
-        elif m := re.search(r'\bpool_(?:write|put "[^"]*") "?(/[^" $]*)', line):
-            found.append((m.group(1), list(asked)))
+        elif m := re.match(r" *for (\w+) in ([^;$]*); do *$", line):
+            words[m.group(1)] = m.group(2).split()
+        elif m := re.search(r'\bpool_(?:write|put "[^"]*") "?(/[^" $]*)(?:\$(\w+))?', line):
+            if m.group(1) == "/" and not words.get(m.group(2)):
+                raise SystemExit(f"test-builder-paths.py: not known: {line.strip()}")
+            found += [(m.group(1) + w, list(asked)) for w in (words[m.group(2)] if m.group(1) == "/" else [""])]
     return found
 
 
