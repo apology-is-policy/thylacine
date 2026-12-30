@@ -93,33 +93,7 @@ proc login {which} {
 }
 
 lc_boot
-set timeout $lc_boot_timeout
-expect {
-    -re {aurora: console up [^\r\n]*[\r\n]} {
-    }
-    -re {EXTINCTION:} {
-        lc_extinction_fail "boot"
-    }
-    timeout {
-        lc_fail "no aurora at boot"
-    }
-    eof {
-        lc_fail "EOF before aurora"
-    }
-}
-expect {
-    -ex "Thylacine login: " {
-    }
-    -re {EXTINCTION:} {
-        lc_extinction_fail "boot"
-    }
-    timeout {
-        lc_fail "no login prompt"
-    }
-    eof {
-        lc_fail "EOF before the login prompt"
-    }
-}
+lc_console_login
 set timeout 60
 
 login first
@@ -197,7 +171,7 @@ proc by_keyboard {command where} {
     typed $command
     after 2500
     key esc
-    typed "b"
+    typed {[o}
     after 700
     key ret
     set got [placed "$where: Enter on an object"]

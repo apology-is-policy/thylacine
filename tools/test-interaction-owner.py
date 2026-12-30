@@ -70,12 +70,43 @@ cases = [
      'control_publication_and_clipboard_share_one_sequence_and_slot'),
     ('seat-revival', 'interaction', 'if f.usable { result } else { Err(Failure::Gone) }',
      'result', 'seat_round_trip_cannot_revive_pending_host_control'),
+    ('second-registration', 'controllers',
+     '|| (e.terminal.route.leaf == 0 && e.peer.stripes == p.stripes)', '',
+     'controllers::tests::an_owner_is_registered_once_and_beside_the_terminals'),
+    ('owner-any-peer', 'controllers',
+     '|| (e.terminal.route.leaf == 0 && e.peer.stripes == p.stripes)',
+     '|| e.terminal.route.leaf == 0',
+     'controllers::tests::an_owner_is_registered_once_and_beside_the_terminals'),
+    ('owner-receipt-kind', 'controllers', 'if r.op == request.op\n', 'if true\n',
+     'controllers::tests::an_owner_s_registration_asks_what_a_terminal_s_does'),
+    ('owner-shared-key', 'controllers', 'incarnation: binding,',
+     'incarnation: { let _ = binding; 1 },',
+     'controllers::tests::an_owner_is_registered_once_and_beside_the_terminals'),
+    ('own-in-a-pane', 'paneroute', "Node::Root if name == OWN => Some(Node::Own),",
+     "Node::Root | Node::Dir(_) if name == OWN => Some(Node::Own),",
+     'paneroute::tests::own_is_beside_the_tokens_and_pins_no_pane'),
     ('journal-across-a-decision', 'interaction_events', '.map_or(0, |i| i + 1);', '.map_or(0, |_| 0);',
      'a_merged_journal_tells_a_reader_no_less'),
-    ('journal-mixes-terminals', 'interaction_events', 'let its = |b: &Body| b.route() == body.route();',
-     'let its = |_: &Body| true;', 'a_merged_journal_tells_a_reader_no_less'),
     ('journal-hides-a-nomination', 'interaction_events', 'if *f != foreground)', 'if *f != 0 || foreground == 0)',
      'a_merged_journal_tells_a_reader_no_less'),
+    ('journal-mixes-routes', 'interaction_events', '.any(|b| its(b) &&', '.any(|b| (its(b) || true) &&',
+     'a_merged_journal_tells_a_reader_no_less'),
+    ('gain-for-good', 'interaction', 'self.controllers.own_focus(binding, None);', '',
+     'a_program_s_mode_comes_and_goes_with_the_focus_in_its_own_tile'),
+    ('gain-in-any-leaf', 'controllers', '.filter(|own| own.0 == leaf)', '',
+     'controllers::tests::a_program_s_mode_is_at_its_own_tile_while_that_has_the_focus'),
+    ('loss-of-another', 'controllers', 'is_some_and(|(_, had)| had == binding)', 'is_some()',
+     'controllers::tests::a_program_s_mode_is_at_its_own_tile_while_that_has_the_focus'),
+    ('journal-keeps-a-lost-gain', 'interaction_events', 'self.remove(run, gained);', 'let _ = gained;',
+     'a_merged_journal_tells_a_reader_no_less'),
+    ('journal-keeps-the-first-gain', 'interaction_events',
+     'self.remove(run, |b| its(b) && matches!(b, Body::FocusGained { .. }));\n                true',
+     '!self.entries.range(run..).any(|b| its(b) && matches!(b, Body::FocusGained { .. }))',
+     'a_merged_journal_tells_a_reader_no_less'),
+    ('journal-without-room-for-gains', 'interaction_events', '(1 + STATES + 1 + 3)', '(1 + STATES + 1 + 2)',
+     'interaction_events::tests::no_storm_fills_the_journal'),
+    ('journal-mixes-terminals', 'interaction_events', 'let its = |b: &Body| b.route() == body.route();',
+     'let its = |_: &Body| true;', 'a_merged_journal_says_nothing_of_another_terminal'),
     ('late-host-retirement', 'interaction', 'self.route_gone(route);', '',
      'host_unbind_retires_locally_even_when_transport_refuses'),
 ]
@@ -98,7 +129,7 @@ with tempfile.TemporaryDirectory(prefix='thylacine-interaction-owner-') as tmp:
                                capture_output=True, text=True)
         assert build.returncode == 0, build.stdout + build.stderr
         args = [str(exe)]
-        if test: args += ['interaction::tests::' + test, '--exact']
+        if test: args += [test if '::' in test else 'interaction::tests::' + test, '--exact']
         result = subprocess.run(args, capture_output=True, text=True)
         evidence = result.stdout + result.stderr
         if test:

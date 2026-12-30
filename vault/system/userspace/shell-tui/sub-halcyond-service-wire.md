@@ -16,7 +16,7 @@ hazards: []
 abis: []
 design: ["docs/HALCYON-INTERACTION.md", "docs/HALCYON-INTERACTION-READINESS.md"]
 created: 2026-09-25
-updated: 2026-12-01
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -32,7 +32,9 @@ all-fid record allowance, negotiates 8 KiB frames and grows output lazily. Exact
 park tickets map to native9P tags; cross-fid synchronous cancellation can progress
 while one admission is parked. Pool accounting releases only after descriptor
 close; earliest deadlines bound otherwise-idle polls. WORKING_RESERVE separately
-reserves 7.375 MiB payload/protocol plus 512 KiB metadata/mapping slack; stack/guard
+reserves 7.375 MiB payload/protocol, 3 MiB for the texts a tile's copies have on the
+way from the UI (`COPY_IN_TRANSIT`: the service puts one, one waits, one is made) and
+512 KiB metadata/mapping slack; stack/guard
 are charged by the session. Full all-slot pressure evidence remains HI1-R24.
 
 ## Contract
@@ -48,7 +50,11 @@ fits. Failure to set the mode closes the new connection.
 reply remains immutable until its last byte is written; a later request cannot
 overtake that output. Explicit Park accepts one nonzero increasing local ticket
 with no reply bytes. While parked, later requests including Tflush can dispatch.
-Cancel retires the exact ticket and queues the ordinary flush reply. The protocol
+Wait says "not now": the frame is not consumed, no reply may stand beside it, and
+nothing is read or run on this stream until its owner serves it again, which runs
+the same frame anew. That holds for a Tflush behind it too, so Wait is for what ends
+soon by itself; what may last is Park's. `waits()` tells the owner so; it knows what the frame waits
+for, and polls the descriptor for nothing meanwhile. Cancel retires the exact ticket and queues the ordinary flush reply. The protocol
 owns pending tags, fids and semantic state; tickets are never raw client tags.
 
 `resume_reply` checks the exact ticket and empty output slot BEFORE invoking its
@@ -113,7 +119,8 @@ reply buffer across threads; no lock is held for a service syscall.
 - A partially accepted reply retains its byte offset and buffer unchanged, or
   cancellation closes the connection permanently.
 - Park tickets never repeat; cancelled or busy resumptions never run the builder.
-- A committed request dispatches once, even across multiple WouldBlock returns.
+- A committed request dispatches once, even across multiple WouldBlock returns. One
+  that waits is not committed: a handler that answers Wait has changed nothing.
 - Buffered complete frames cannot lose their wake when the kernel ring is empty.
 - A full reply ring yields to other connections and UI events.
 - A peer that hung up still has every request it sent run, read to its end, as

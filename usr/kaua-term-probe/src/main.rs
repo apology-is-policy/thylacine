@@ -24,6 +24,8 @@ mod apprecord;
 mod servicepool;
 mod clipboard_async;
 mod clipboard_client;
+mod own_tile;
+mod field_tile;
 mod stopped_nora;
 mod nora_tile;
 mod tag_tile;
@@ -199,6 +201,7 @@ pub extern "C" fn rs_main() -> i64 {
         if arg == b"--storage" { return storage::start(); }
         if arg == b"--storage-within" { return storage::run(); }
         if arg == b"--clipboard" { return clipboard_client::run(); }
+        if arg == b"--field" { return field_tile::run(); }
         if arg == b"--stopped-nora" { return stopped_nora::run(); }
         if arg == b"--nora-tile" { return nora_tile::run(); }
         if arg == b"--tag-tile" { return tag_tile::run(); }
@@ -215,6 +218,7 @@ pub extern "C" fn rs_main() -> i64 {
         if arg == b"--service" { return service::run(); }
         if arg == b"--service-transport" { return service::transport_child(); }
         if arg == b"--service-media-client" { return service::media_client(); }
+        if arg == b"--service-media-writer" { return service::media_writer(); }
         if let Some(result) = seat_control::run(arg) { return result; }
         if let Some(result) = admission::run(arg) { return result; }
         if let Some(result) = observer::run(arg) {

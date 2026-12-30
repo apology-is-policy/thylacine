@@ -78,6 +78,12 @@ is insufficient proof of controller identity. Background processes, stale PIDs,
 and arbitrary escape sequences in command output cannot register a controller.
 
 Direct graphical clients bind through their existing Tapestry surface ownership.
+The controller is the process, not one tile: every surface a process made is its
+own, so a program with several windows is one controller, and it has the keyboard
+while any of its tiles has the focus. Its registration ends when none of its
+surfaces is in the layout any more. A child process owns none of its parent's
+surfaces and cannot register through them (approved December 28; section 7 has
+the path, HALCYON-INTERACTION-ABI.md the encoding).
 Terminal clients bind through the terminal host's authenticated foreground-job
 record. This record must be an explicit integration with the actual PTY/job
 owner; do not infer it from an executable name, tag text or the latest writer.
@@ -134,7 +140,9 @@ The appearance is approved; no native implementation or timing result is implied
 Mode updates carry controller generation, context epoch and sequence. Mode reports describe application behavior; they do not grant clipboard or seat
 authority. The broker
 keeps the latest update per live controller, rejects stale updates, and derives
-the displayed record from authoritative keyboard focus. Pointer hover never
+the displayed record from authoritative keyboard focus. For a program with tiles of
+its own Tapestry says which of them has the focus (approved December 29), and the
+widget shows that program's mode while it does. Pointer hover never
 changes the mode widget. Focus switching preserves each controller's state.
 Death, unregistration and foreground handover invalidate old reports immediately;
 APP or the restored transcript state replaces them. Out-of-order IPC cannot
@@ -210,10 +218,13 @@ Starting NOR inspection captures the current live grid into an immutable text
 snapshot and anchors the view. New output continues being consumed; it neither
 steals the view nor mutates the selection. Existing frozen transcript blocks can
 be referenced by stable ID. Inspection uses the existing transcript budget,
-not a second unbounded history. Pinned history counts toward that budget. If
-retention would exceed it, cancel the oldest inspection snapshot, explain
-'History expired', and clear invalid selection/search references. Never stop
-draining the producer to preserve a selection indefinitely.
+not a second unbounded history, and pins no history against it. When the budget
+drops text that is being inspected, clear every selection, caret and search
+reference on it, put the caret on the oldest line left, explain 'History expired',
+and stay in NOR: the reader's next key is still the reader's and never reaches the
+shell. Never stop draining the producer to preserve a selection indefinitely.
+(Corrected 2026-12-25 by the operator's vote; the text first said to cancel the
+inspection.)
 
 Search covers retained text and the captured live snapshot, not hidden Beacon
 attributes. v1 search is literal UTF-8 text, case-sensitive, with forward/backward
@@ -233,7 +244,10 @@ Delivery acknowledgement means insertion, not merely queueing a byte prefix.
 Into Nora it forms one undo
 transaction; into a native field it follows that field's insertion rule. A
 single-line address field rejects multiline content with a visible explanation;
-it does not navigate automatically or silently rewrite line breaks. Into ut it
+it does not navigate automatically or silently rewrite line breaks. A line's end
+at the end of the text is a line break too, so such a line is refused as well:
+neither leaving it out nor taking it for Enter is the field's to decide. The rule
+is `one_line` of the native adapter, so every field asks the same one. Into ut it
 inserts into the editable command buffer and does not submit, even with LF.
 Pasting from transcript NOR returns to live input without modifying history.
 Read-only inspection of a foreground application has no implicit writable target.
@@ -251,6 +265,16 @@ bidirectional transaction file reached by a DIRECT connection to the existing
 /srv listener, using the same ninep codec. Do not grant clipboard access by
 mounting one renderer-owned connection for all applications: peer identity would
 then name the mounting process rather than the requesting application.
+
+A program that draws its own tile reaches the same transaction file as
+/own/interaction (approved December 28). It has no token to be told: it inherits
+HALCYON_INTERACTION from the terminal it was started in, whose token names that
+terminal's pane, and Tapestry does not tell a client where its tile was placed.
+So it keeps the service from the locator and takes `own` for the token, a name no
+token can have (a token is 32 hexadecimal digits). Nothing in the path says who
+asks. The service samples the connection's peer from the kernel, and Tapestry
+admits that process only while it owns a tile in this session's layout.
+A connection is for one of the two, a pane or `own`, from its first open on.
 
 The HALCYON_INTERACTION environment value is a locator, not authority. A pane
 route token and kernel principal check remain necessary, but the controller
@@ -361,6 +385,33 @@ requires the binding in section 3; GetClipboard and CommitCopy additionally
 require its current keyboard-focused context. BeginCopy can reserve staging
 only for a focused controller. Focus/context loss cancels unfinished writes.
 
+A program with a tile of its own needs one thing more: a real key press or click
+in one of its tiles since it got the focus (approved December 29). The focus alone
+does not show that somebody is there, for a program may ask for it, and a new
+window gets it. What counts:
+
+- a press of a key that reaches the program, or of a pointer button in one of its
+  tiles. The click that gives a tile the focus counts;
+- not a release, a repeat of a key that is held, the wheel or motion;
+- not Shift, Control, Alt or Super by itself. Each chord of the compositor's begins
+  with one, and that press reaches the program that has the focus: who leaves a
+  window that took the focus from them would otherwise hand it the clipboard;
+- not the rest of such a chord, nor a press on a tile's header, for the program never
+  gets those;
+- from one tile of the program to another the press stays good. When the focus goes
+  to anything else it is over, and so it is with a trusted screen;
+- it is the program's and not the registration's: a program may first connect
+  because of the key it was just given.
+
+Tapestry keeps this, in the loop that hands out the keys, and refuses the focus
+check without it. The client sees the refusal of a program that has not the focus.
+Registering asks for no press. A program in a terminal does not need one either:
+its terminal got the focus from the person who started it there.
+
+This does not tell a key that was meant for the program from one that was not. A
+window that opens under the hands of somebody who is typing gets the next key, and
+with it the clipboard.
+
 Tapestry is the authority for focus and surface lifetime. A cached focus label
 inside halcyond is insufficient for admission. Add a renderer-authenticated
 focus-check request on the existing Tapestry control connection, ordered in the
@@ -380,6 +431,13 @@ an admitted read may finish after focus changes, within its bounded lifetime.
 This explicitly permits completion, not fresh background reads. A stale reply,
 dead controller or session teardown discards the pending operation. This order
 must be represented in the implementation tests, not approximated by timing.
+
+A copy the reader makes from a transcript (section 5) is the renderer's own and has
+no such request. The key admits it: the compositor gives a key only to the focused
+tile of the normal seat, so a key that arrived is its focus decision, made in the
+order of its event loop. The seat is asked once more when the copy is published:
+nothing is copied while a trusted SAK episode owns it. (Operator's vote,
+2026-12-25.)
 
 This is a foreground-application boundary, not a claim that a focused malicious
 application is harmless. Boosty's privileged chrome is the clipboard participant;
@@ -453,6 +511,9 @@ or trust contract implicitly in this feature.
 | HI-3 | Transcript text anchors, motions, search, mouse selection, typed ut paste | Mixed Beacon/Unicode/soft-wrap tests, continuing-output and retention tests, no implicit command submission |
 | HI-4 | Boosty native text-field adapter and clipboard chrome integration | Address-field copy/paste plus denied direct content-process access, coordinated with Main |
 | HI-5 | End-to-end qualification, manual and Vault as-built updates | Complete workflow matrix and screenshots; no claims for unrun Pi hardware |
+
+HI-3's own design, down to positions, keys and order, is
+HALCYON-INTERACTION-TRANSCRIPT.md.
 
 HI-0 can proceed without clipboard IPC. HI-1/2 must coordinate terminal foreground
 ownership with current ut work; do not build a second job-control ledger. Resolve

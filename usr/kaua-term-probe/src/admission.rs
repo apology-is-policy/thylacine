@@ -26,14 +26,14 @@ impl Drop for Revoke {
         let _ = self.0.unbind();
     }
 }
-fn relative(root: i64, path: &str, mode: u32) -> Result<File> {
+pub(crate) fn relative(root: i64, path: &str, mode: u32) -> Result<File> {
     let fd = unsafe { t_open(root, path.as_ptr(), path.len(), mode) };
     if fd < 0 {
         return Err("relative open");
     }
     Ok(unsafe { File::from_raw_fd(fd as i32, Rights::READ | Rights::WRITE) })
 }
-fn leaf(ring: &EventRing, surf: &Surface) -> Result<u32> {
+pub(crate) fn leaf(ring: &EventRing, surf: &Surface) -> Result<u32> {
     let mut file = relative(ring.root(), "layout", T_OREAD as u32)?;
     let mut text = alloc::string::String::new();
     file.read_to_string(&mut text).map_err(|_| "layout read")?;
@@ -49,7 +49,7 @@ fn leaf(ring: &EventRing, surf: &Surface) -> Result<u32> {
     }
     Err("surface has no leaf")
 }
-fn focus(ring: &EventRing, leaf: u32) -> Result {
+pub(crate) fn focus(ring: &EventRing, leaf: u32) -> Result {
     let fd = relative(ring.root(), &format!("pane/{}/ctl", leaf), T_OWRITE as u32)?;
     require(
         unsafe { t_write(fd.as_raw_fd() as i64, b"focus".as_ptr(), 5) } == 5,

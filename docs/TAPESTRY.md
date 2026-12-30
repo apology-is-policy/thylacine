@@ -848,10 +848,30 @@ struct tevent {              /* little-endian, 24 bytes, version-pinned wire */
   a tapestryd config concern.
 - **Pointer coords are surface-relative** — absolute screen coords would leak
   placement through the D5 wall.
+- **A press holds the pointer.** The hosted surface a button's press went to
+  receives every PTR_MOVE, SCROLL and further press until the last of its
+  buttons is up, wherever the pointer is; a place outside it counts as the
+  nearest one on it. So a drag goes on past the edge it leaves by, and what it
+  passes over is not told. A placed menu and a divider drag come first; the
+  hold ends when the surface leaves the screen; the compositor's strips
+  (headers, rails) never hold. PTR_BTN carries no place, so a PTR_MOVE
+  goes before every press: a surface that came under a resting pointer was
+  told nothing until then. A surface's full queue does not part the two: a
+  PTR_MOVE goes to make room only when a newer one follows it with no button
+  between them, and one that a wheel step acts at goes last.
+- **A release that nobody made says so.** A button's release goes where its
+  press went. When its own was lost (SYN_DROPPED, a trusted-path episode, or a
+  second press of a button that is down), or when the surface leaves the
+  screen with the button down, one is made, and PTR_LEAVE goes before it: the
+  press is over, and it was no click and no end of a drag. A second press then
+  goes to what is under the pointer now; a release that comes after a made one
+  goes nowhere. Chrome surfaces hear PTR_LEAVE as well when the pointer leaves
+  them; hosted ones hear it for this alone.
 - **PTR_REL is the mouse-look stream** (the relative-mouse arc): every
   pointer motion reaches the FOCUSED surface as signed display-pixel deltas
   (a focus companion like KEY — decoupled from the pointer position;
-  PTR_MOVE keeps the under-pointer rule). Deltas are EXACT from a relative
+  PTR_MOVE is for the surface under the pointer, or the one that holds
+  it). Deltas are EXACT from a relative
   device (virtio-mouse) and SYNTHESIZED from consecutive absolute motion —
   load-bearing under abs-only frontends (QEMU cocoa with a tablet present
   never produces host rel events; the edge-stall at the host window
@@ -1137,7 +1157,8 @@ forgery, by construction. Aurora is an ORDINARY tapestryd client
 procedural), a VT subset (truecolor SGR; real alt-screen; DECSTBM
 ignored — the MVP seam), the Bonfire palette, a blinking cursor; its
 event loop BLOCKS on the Loom CQ (the non-SQPOLL pump — a poll-only loop
-starves its own completions, measured). joey spawns it as the resident
+starves its own completions, measured; since 2026-12-29 its ring is an
+SQPOLL one, because the wait has a limit while it holds input). joey spawns it as the resident
 boot presenter; tapestry-demo stays baked for manual runs (first-present-
 wins scanout would race two residents). The per-boot gate EVOLVED again
 (never dropped): `screendump -c` asserts the rendered-console signature
@@ -1548,8 +1569,8 @@ the `snare:segv` contract.
 
 **R2-F4 [P2] — the never-drop set + bounded buffer had no overflow disposition
 (a stalled client → compositor DoS).** Bound: the droppable class is exactly
-{FRAME, PTR_MOVE}; keys/PTR_BTN/SCROLL/CONFIGURE/CLOSE/FOCUS are non-droppable
-and a stalled client fills the bounded buffer with them. Resolution: (a)
+{FRAME, PTR_MOVE, PTR_REL}, less the PTR_MOVE that a PTR_BTN acts at;
+keys/PTR_BTN/SCROLL/CONFIGURE/CLOSE/FOCUS are non-droppable and a stalled client fills the bounded buffer with them. Resolution: (a)
 **present and event ride SEPARATE rings** (resolving the §18.11-F5 A/B — event
 back-pressure then never touches the present recycle gate); (b) when the
 non-coalescible class alone fills a surface's bounded event buffer, tapestryd

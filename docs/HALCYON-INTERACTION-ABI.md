@@ -90,6 +90,53 @@ receiver counts its fixed header plus body capacity. Any framing error poisons
 that receiver until explicit reset. Per-fid duplicate replay, response retention,
 connection-wide accounting and application admission remain broker obligations.
 
+## A program with a tile of its own (approved December 28)
+
+`own/interaction` stands beside `<token>/interaction` in the pane service and
+speaks HIN1 unchanged: Hello, BindController with the application's context and
+epoch, then the clipboard and mode operations. BindController answers Denied
+while the peer has no tile, and Busy while another connection of the same process
+is registered or the service has no place for one more. A place lasts as long as
+the registration: a connection that ends its own and makes no other within two
+seconds is closed. The locator's own form is `/srv/<service>/own/interaction`.
+
+Between Halcyon and Tapestry this takes one more HIA1 operation (the record is
+described in HALCYON-INTERACTION-PTY-ABI.md, "Ordered compositor control
+encoding"). BindOwner = 5 does at once what Bind and Publish do for a terminal,
+for a program has no host to announce it and no foreground to watch:
+
+| Field | BindOwner | Check by an owner |
+|---|---|---|
+| leaf, host PID, foreground epoch | 0 | 0 |
+| binding | bit 63 and, below it, the controller generation | the same |
+| subject | the stripes of the registering process | the same |
+| controller, context, epoch | the HIN1 scope, all nonzero | the same |
+
+Bit 63 is never set in a terminal's binding, so the number alone says which kind
+a record is about. It carries no authority: only the declared session's
+connection may send HIA1. Bind, Publish and Unbind refuse such a number, and
+BindOwner any other. The 80-byte request and the 40-byte reply keep their form;
+the reply's foreground epoch is 0.
+
+Tapestry accepts BindOwner when a surface of that process, not made by the
+session's own connection, is in the layout. It replaces that process's earlier
+registration, and refuses a controller generation that is not above every one it
+holds for the connection. An owner's Check is admitted when the stored scope is
+the same, the focused tile's surface belongs to the process, and the process has
+had a key press or a click in a tile of its own since it got the focus (approved
+December 29; HALCYON-INTERACTION.md section 9 says what counts). Without one of the
+three the answer is EPERM. BindOwner does not ask for the press. There is no
+Unbind: a registration without a tile is retired by Tapestry, and one that a
+client gave up is inert (only Halcyon can name it) until it is replaced or its
+last tile closes. A process holds at most one.
+
+The bar shows the mode of a program in a terminal by its pane. For a program with
+tiles of its own Tapestry tells the session which tile has the focus and whose it
+is (FocusGained, HALCYON-INTERACTION-ORDERED.md; approved December 29), and the bar
+shows that program's ReportMode while the layout's focused tile is that one. The
+layout file does not name the program: whoever may read it would learn from it
+which programs use the clipboard.
+
 ## Error mapping
 
 Failures use existing 9P Rlerror values, never a successful empty HIN1 response:

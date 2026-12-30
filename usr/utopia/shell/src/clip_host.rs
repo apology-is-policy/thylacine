@@ -94,8 +94,8 @@ impl Clip {
         let mut done = false;
         while let Some(event) = fetch.host.take_event() {
             match event {
-                Event::Pasted(bytes) => {
-                    repl.paste(&bytes, out);
+                Event::Pasted { text, .. } => {
+                    repl.paste(&text, out);
                     done = true;
                 }
                 Event::PasteFailed(why) => {

@@ -403,9 +403,13 @@ impl Tapestryd {
     /// the GPU: neither queue was news while it was away.
     fn seat_read(&mut self, epoch: &mut SeatEpoch, seat: (u64, u32), pending: &mut u32) -> bool {
         match epoch.read(seat.0, seat.1) {
-            Reading::Standing => true,
+            Reading::Standing => {
+                self.comp.interaction_on_seat(seat.0);
+                true
+            }
             Reading::Resumed => {
                 self.comp.interaction_suspend();
+                self.comp.interaction_on_seat(seat.0);
                 self.mods.release();
                 self.comp.seat_resumed();
                 *pending |= news::INPUT | news::GPU;

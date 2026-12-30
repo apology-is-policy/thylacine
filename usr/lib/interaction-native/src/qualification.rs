@@ -216,7 +216,7 @@ impl<K: Kernel + 'static, P: FnMut(i32, i32)> Run<K, P> {
             started.then_some(())
         })?;
         match self.event()? {
-            Event::Pasted(bytes) => Ok(Ok(bytes)),
+            Event::Pasted { text, .. } => Ok(Ok(text)),
             Event::PasteFailed(why) => Ok(Err(why)),
             _ => Err("a copy's event for a paste"),
         }

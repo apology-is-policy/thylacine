@@ -5,6 +5,7 @@ title: "vt -- the shared VT interpreter core, extracted and now host-tested"
 parent: moc-userspace-shell-tui
 code:
   - usr/lib/vt/src/lib.rs
+  - usr/lib/vt/src/compose.rs
   - usr/lib/vt/Cargo.toml
 audit: light
 guarded-by: []
@@ -14,7 +15,7 @@ hazards: []
 abis: []
 design: ["docs/AURORA.md", "docs/HALCYON.md section 13.4", "docs/HALCYON.md section 14.3", "docs/KAUA-TERM.md", "docs/UTOPIA-VISUAL.md section 1", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -36,7 +37,7 @@ implementation drives every consumer.
 The headline of the extraction is not reuse -- it is testability. As a module
 inside the unconditionally-`no_std` aurora crate the parser could not be
 compiled for the host at all; here it is a pure `no_std` + `alloc` crate with
-zero dependencies, and the whole byte machine is exercised by 90 host tests
+zero dependencies, and the whole byte machine is exercised by 98 host tests
 (2026-09-28; `cargo test -p vt --lib --no-default-features --target
 aarch64-apple-darwin` from `usr/`, or `tools/test-rust.sh vt`). The most exposed surface
 in the terminal stack -- the machine that eats every byte any program writes
@@ -79,6 +80,19 @@ cells. A painter's bytes need not spell what it leaves on the screen, since kaua
 cell the last frame already had, so a harness watching a full-screen program reads this
 rather than the bytes (`kaua-term-probe --stopped-nora`; a Nora host test renders the
 frames that tear).
+
+`char_width(c)` is the cells a character takes: 0 for a combining mark, 2 for a
+wide one. [[sub-textnav]] reads it to keep a mark with the letter it is drawn over.
+
+**A mark is folded into the character before it** where Unicode has one character for the two
+(`compose`, Normalization Form C): `e` and U+0301 are `é`, a kana takes its voicing mark, and a Hangul
+syllable is made of its two or three parts, by arithmetic. That is how names come from a system that
+keeps them decomposed, macOS for one. The cell then holds, shows and copies the one character. The
+grid keeps the cell of the last character printed (`Vt::last`), and everything but a colour (SGR) and
+an OSC ends it: after a cursor move a mark belongs to nothing. A mark with no such character is lost,
+because a cell holds one; carrying it would change the cell and the seam's record. The table is written
+by `tools/gen-vt-compose.py`, which takes the pairs from Unicode's data and leaves out those whose
+second takes a column of its own, because the program counted that column.
 
 ## Mechanism
 
@@ -352,7 +366,8 @@ than by a kernel check:
 - **A glyph occupies exactly its columns** -- one for narrow, two for wide
   (left marked `ATTR_WIDE`, right a pen-carrying blank), zero for combining
   (`is_combining`, which Halcyon's layout asks too: there such a mark is laid over the
-  letter before it); the grid can never desync from the cursor.
+  letter before it), a Hangul vowel or final among them; a character made of two is as
+  wide as its first; the grid can never desync from the cursor.
 - **Capture-off is byte-identical to the pre-KT-1 machine** -- the property
   that lets the console renderer share the crate at zero behavioural cost.
 
@@ -369,6 +384,14 @@ untrusted bytes:
 - Zero geometry is clamped to `max(1)` at birth *and* on resize, so a
   compositor-supplied `0x0` cannot underflow `scroll_bot = rows - 1` or the
   `cy*cols+cx` index (F2).
+- A double-width glyph that the last column cannot hold goes to the next row, and
+  the column it leaves over is marked (`Cell::left_over`: a space with `ATTR_WIDE`,
+  which no printed space has). `no_text` says of a cell that it is that or a wide
+  glyph's second column, so whoever reads text out of cells leaves both out.
+  `reflow` drops the marks of the old width and leaves its own, keeps a glyph's
+  second column when it is the last thing on a line, and gives one that a grid of
+  one column had degraded its second column back. Before this a resize could cut a
+  wide glyph at a line's end in two, and every width it passed left a space behind.
 - A double-width glyph in a grid too narrow to hold one (`cols < 2`) degrades
   to single-width, so the continuation write cannot run off the row and `cx`
   cannot exceed `cols` (the F1 P0 that would later underflow ICH/DCH/ECH).

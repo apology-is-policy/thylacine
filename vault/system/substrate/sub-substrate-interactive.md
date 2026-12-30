@@ -24,6 +24,15 @@ code:
   - tools/interactive/ls-nora-stopped-copy.exp
   - tools/interactive/ls-ut-paste.exp
   - tools/interactive/ls-halcyon-paste-flow.exp
+  - tools/interactive/ls-halcyon-transcript.exp
+  - tools/interactive/ls-halcyon-seen.exp
+  - tools/interactive/ls-halcyon-field.exp
+  - tools/interactive/ls-halcyon-both-ways.exp
+  - tools/interactive/ls-gfx-direct-pointer.exp
+  - tools/interactive/ls-gfx-held-input.exp
+  - tools/interactive/gfx_differ.py
+  - tools/interactive/ls-halcyon-clipboard-restart.exp
+  - tools/interactive/ls-halcyon-clipboard-uploads.exp
   - tools/interactive/ls-halcyon-session-media.exp
   - tools/interactive/ls-halcyon-session-short.exp
   - tools/interactive/ls-halcyon-session-dosbox.exp
@@ -67,7 +76,7 @@ locks: []
 abis: []
 design: ["docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -104,7 +113,7 @@ This is not the pending/partial-output SAK or multi-session capacity witness.
 private-async kernel as well: its header has the bake and the boot. One boot runs the
 probe once per submission of the client's run, held before the submission and after it,
 with physical Ctrl+Alt+F10 at each. See [[sub-interaction-native]] for what a run checks.
-It skips without the image, and it has not yet run.
+It skips without the image. It ran green on 2026-12-29, in 634 s.
 
 `ls-ut-paste` needs the same bake and posting. Its probe hosts a real ut on a pts against
 [[sub-loom-fixture]]: the key puts text in the line and nothing runs until Enter, a line too
@@ -116,6 +125,70 @@ no posting. It types into a real Nora and a real ut in the session's tiles, and 
 probe's `--paste-flow` verbs read the result over a blocking connection and from the
 files. Nora's alt-screen line, its `nora: clipboard` lines and its exit line are the
 syncs: the mode chip does not follow an application yet.
+
+`ls-halcyon-transcript` boots the same bake. It reads, selects, searches and copies
+`seq`'s output with the keyboard and the mouse, so the row a selection names says what
+the copied text must be, and the probe's `same` verb compares that with the clipboard
+over a connection of its own. QMP types ASCII only, so the probe's `say` verb prints the
+rest: it writes its text into the tile a byte a write, any byte given as `%x` and two hex
+digits. One leg prints a letter with a combining accent and a Korean syllable in three
+parts, and wants them found and copied as two characters. A search is live and says a row
+for each key of its text, so `look_for` awaits one answer a key, and `row_of` goes on to the
+newest match (`G`, the search, `N`), for legs print the same numbers again. It ran green on
+2026-12-25.
+
+`ls-halcyon-seen` boots that bake too and reads pictures, with the guest's cursor in them:
+the cursor is on a plane of its own that no framebuffer has, so `vnc_capture.py` fetches it
+beside the framebuffer and puts it where the scenario says, and the guest is asked for the
+place itself before the pointer moves on. No colour is written down in it: the chip's is read
+off the bar for each of the five modes, and the tile must have NOR's on one character, VIS's
+on what was gone over, and neither while the shell has the keys. `gfx_differ.py` counts the
+pixels of a box in which two pictures differ, and one undo in Nora must leave none.
+
+`ls-halcyon-field` boots that bake too. The probe's `--field` is a field of one line in a
+window of its own, over the adapter a program uses: the stand-in for a browser's address
+field. The probe's `put` verb gives the clipboard rows, a line with its end, a tab and a line
+that is a character too long; each is refused, and the reason is looked for on the screen as
+ink that was not there before. The field prints its mode, its caret and how often Enter was
+pressed on it, never what it holds: a copy out of it says that, and shows with the next paste
+that the refusals changed nothing. A line then goes from the shell's text into the field, over
+a selection, and back into `ut`'s line.
+
+`ls-halcyon-both-ways` boots that bake too and goes through the first workflow of
+HALCYON-INTERACTION section 12. Its text is sixty `i`, an `x` and sixteen `m` a row, and
+`grep` marks the `x`, so the block is laid as a document, in proportional type: a drag of a
+hundred pixels takes about 27 of the one letter and 8 of the other, where a grid would give
+as many of both. The selection has to be painted between the two places of the pointer and
+not beside them. The characters go to Nora, where one undo takes every pixel back, and
+Nora's own copy, with a letter more, goes into `ut`'s line. The rows of `seq` that
+`ls-halcyon-transcript` and `ls-halcyon-seen` select are laid on a grid.
+
+`ls-gfx-direct-pointer` boots the gate image, where no status bar keeps the display from one
+surface. It wants the pointer over the console alone, then zooms the battery's `--cursor-demo`
+until the display is that program's own, and takes each of the five shapes from the cursor's
+plane while the scanned picture stays one colour in every pixel. A `scanout composed` line
+before the program ends is a failure, so no leg can pass over a composed screen.
+
+`ls-gfx-held-input` boots the gate image and holds Enter over a program that does not read,
+until the console refuses input and aurora has to hold it. F10 has to raise the settings panel
+and Escape to drop it all the same. A Ctrl-C from the serial line then ends the program, and a
+command typed on the graphical keyboard runs behind every key that was held; `/ctl/cons` has
+to have counted refusals, or the ring never filled and the panel leg proved nothing.
+
+`ls-halcyon-clipboard-restart` boots that bake too, with the compositor's lever of
+`ls-halcyon-session-restart` armed. It copies a line, lets the compositor die, and wants the
+line from a process started after that and in the prompt of the shell from before; a second
+copy has to be the next value of the clipboard and not the first of a new count.
+
+`ls-halcyon-clipboard-uploads` needs the qualification service and an ordinary kernel. Two
+tiles run View without end, one image after another, so both of the service's places for
+uploads are in use; in a third tile ten texts are put on the clipboard and read back, and the
+tile's history of more than 100,000 bytes is copied. Halcyon says the 1st, 2nd, 4th, 8th..
+image of the session and no other (`paneroute.rs`, `Quiet`), so each tile's loop says a line
+of its own behind every View, one for a picture that the service took and another for any
+other end. `until` counts the first and fails at the second while it waits, so the run says
+how much went on beside the clipboard. Halcyon says the first image that a tile has no room
+for, and every wait of the scenario fails at that line.
 
 A bounded wait with a braced block goes through `lc_within`. `expect -timeout N {arms}`
 reads the block as one pattern and arms nothing, so it waits out its time and returns,
@@ -203,6 +276,12 @@ session, and propagates the exit code.
 **`global spawn_id` in any proc that spawns.** `spawn` writes `spawn_id` in
 the *current* scope; without the declaration in `lc_boot` the spawn is
 proc-local and every later proc reports a spurious immediate EOF.
+
+**Two programs' lines have no order.** A wait drops all that came before the line it
+matches, so a second wait for a line that was said first waits out its time. One
+alternation takes both, as `lc_console_login` does for the console renderer's start and
+the login prompt: with the boot probes in the image the console is up first, without
+them the prompt is there first.
 
 **Match command OUTPUT, never typed input.** The `ut` line editor redraws
 the prompt on every keystroke via cursor positioning, so the typed line

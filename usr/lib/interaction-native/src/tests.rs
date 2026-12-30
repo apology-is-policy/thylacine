@@ -12,6 +12,41 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 const TEXT: &[u8] = b"the clipboard's text";
 const MS: u64 = 1_000_000;
 
+fn pasted(generation: u64, text: Vec<u8>) -> Event {
+    Event::Pasted { generation, text }
+}
+
+#[test]
+fn a_field_of_one_line_takes_a_line_and_no_part_of_more() {
+    let lines = [
+        "",
+        " ",
+        "https://example.org/a?b=c#d",
+        "caf\u{e9} cafe\u{301} \u{d55c}",
+        "a\u{a0}b",
+    ];
+    for line in lines {
+        assert_eq!(one_line(line), Ok(()), "{line:?}");
+    }
+    let ends = [
+        "\n", "\r", "\r\n", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}",
+    ];
+    for end in ends {
+        for (before, after) in [("", ""), ("a", "b"), ("a", ""), ("", "a"), ("\t", "")] {
+            let text = format!("{before}{end}{after}");
+            assert_eq!(one_line(&text), Err(NotOneLine::Break), "{text:?}");
+        }
+    }
+    // Every other control character there is: C0, DEL and C1.
+    let others = |c: &char| c.is_control() && !"\n\r\u{b}\u{c}\u{85}".contains(*c);
+    let others: Vec<char> = ('\0'..='\u{ffff}').filter(others).collect();
+    assert_eq!(others.len(), 60);
+    for c in others {
+        let refused = one_line(&format!("a{c}b"));
+        assert_eq!(refused, Err(NotOneLine::Control), "{c:?}");
+    }
+}
+
 #[derive(Default)]
 struct Wire {
     record: Vec<u8>,
@@ -258,6 +293,8 @@ fn paste(sim: &Sim, host: &mut Host<SimKernel>) -> Event {
 #[test]
 fn a_locator_has_exactly_one_shape() {
     assert_eq!(parse_locator(b"/srv/clip/tok/interaction"), Some(locator()));
+    // A program with a tile of its own: the same service, and its locator reads back.
+    assert_eq!(parse_locator(b"/srv/clip/own/interaction"), Some(locator().own()));
     for bad in [
         &b""[..],
         b"/srv/clip/tok",
@@ -326,7 +363,7 @@ fn a_copy_and_a_paste_round_trip_through_one_poll_loop() {
     let (sim, server, mut host) = fixture();
     assert_eq!(copy(&sim, &mut host, TEXT), Event::Copied { generation: 1 });
     assert_eq!(server.0.borrow().clipboard, TEXT);
-    assert_eq!(paste(&sim, &mut host), Event::Pasted(TEXT.to_vec()));
+    assert_eq!(paste(&sim, &mut host), pasted(1, TEXT.to_vec()));
     assert_eq!(server.0.borrow().connects, 1);
     assert!(host.is_bound());
 }
@@ -340,7 +377,7 @@ fn the_whole_clipboard_crosses_in_chunks_and_records() {
         Event::Copied { generation: 1 }
     );
     assert_eq!(server.0.borrow().clipboard.len(), MAX_TEXT);
-    assert_eq!(paste(&sim, &mut host), Event::Pasted(text));
+    assert_eq!(paste(&sim, &mut host), pasted(1, text));
 }
 
 #[test]
@@ -491,7 +528,7 @@ fn the_buffer_an_abort_still_holds_parks_the_next_request_and_is_no_refusal() {
         .count();
     assert_eq!(log, gets, "the Get waited for its buffer");
     sim.release_terminals();
-    assert_eq!(next_event(&sim, &mut host), Event::Pasted(Vec::new()));
+    assert_eq!(next_event(&sim, &mut host), pasted(0, Vec::new()));
 }
 
 #[test]
@@ -507,7 +544,7 @@ fn a_server_answering_as_fast_as_it_is_asked_cannot_hold_a_pump() {
         None,
         "one pump finished a whole trickled paste"
     );
-    assert_eq!(next_event(&sim, &mut host), Event::Pasted(TEXT.to_vec()));
+    assert_eq!(next_event(&sim, &mut host), pasted(1, TEXT.to_vec()));
 }
 
 #[test]
@@ -588,7 +625,7 @@ fn an_errno_on_a_commits_reply_is_no_answer_and_leaves_it_unknown() {
     assert_eq!(copy(&sim, &mut host, b"two"), Event::CopyUnknown);
     assert_eq!(host.now(), start, "the errno did not wait for a deadline");
     assert_eq!(server.0.borrow().generation, 2, "the commit did land");
-    assert_eq!(paste(&sim, &mut host), Event::Pasted(b"two".to_vec()));
+    assert_eq!(paste(&sim, &mut host), pasted(2, b"two".to_vec()));
 }
 
 #[test]
@@ -596,7 +633,7 @@ fn a_record_too_big_for_one_write_is_written_in_parts_and_refused_on_its_last() 
     let (sim, server, mut host) = fixture();
     let big = alloc::vec![b'x'; 20_000];
     assert_eq!(copy(&sim, &mut host, &big), Event::Copied { generation: 1 });
-    assert_eq!(paste(&sim, &mut host), Event::Pasted(big.clone()));
+    assert_eq!(paste(&sim, &mut host), pasted(1, big.clone()));
     server.0.borrow_mut().refuse = Some((Operation::WriteCopy, -11));
     assert_eq!(
         copy(&sim, &mut host, &big),
@@ -605,7 +642,7 @@ fn a_record_too_big_for_one_write_is_written_in_parts_and_refused_on_its_last() 
     );
     assert_eq!(server.0.borrow().generation, 1);
     // The record had gone in parts, so the fid is not to be trusted again.
-    assert_eq!(paste(&sim, &mut host), Event::Pasted(big));
+    assert_eq!(paste(&sim, &mut host), pasted(1, big));
     assert_eq!(server.0.borrow().connects, 2);
 }
 
@@ -630,7 +667,7 @@ fn a_close_with_nothing_in_flight_still_ends_the_connection() {
     server.0.borrow_mut().garble = true;
     assert_eq!(paste(&sim, &mut host), Event::PasteFailed(Why::Malformed));
     assert_eq!(sim.s().aborts.len(), 1, "the old scope was not aborted");
-    assert_eq!(paste(&sim, &mut host), Event::Pasted(TEXT.to_vec()));
+    assert_eq!(paste(&sim, &mut host), pasted(1, TEXT.to_vec()));
     assert_eq!(server.0.borrow().connects, 2);
 }
 
@@ -944,6 +981,6 @@ mod sak {
                 "{event:?} {value:?}"
             );
         }
-        assert!(check_value(OLD, NEW, &Event::Pasted(NEW.to_vec()), NEW).is_err());
+        assert!(check_value(OLD, NEW, &pasted(2, NEW.to_vec()), NEW).is_err());
     }
 }

@@ -28,7 +28,7 @@ use libthyla_rs::process::Command;
 use libthyla_rs::{t_close, t_open, t_read, t_write, T_OREAD, T_OWRITE, T_WALK_OPEN_FROM_ROOT};
 
 use view::confined::decode;
-use view::{fit, sniff, Kind, Raster, NOT_A_PICTURE, READ_CAP, TOO_LONG, VIEW_MAX_PIXELS};
+use view::{fit, fitted_size, sniff, Kind, Raster, NOT_A_PICTURE, READ_CAP, TOO_LONG, VIEW_MAX_PIXELS};
 
 const USAGE: &str = "usage: view [--check | --embed] <file | ->\n";
 
@@ -251,9 +251,26 @@ fn place_on_halcyon(r: Raster, mode: Mode) -> Result<(u128, u32, u32), &'static 
         0
     };
     let (root, place) = connect()?;
-    let r = fit(r, read_limit(root, &place).unwrap_or(u64::MAX), MAX_SIDE);
-    let fd = unsafe { t_open(root, place.as_ptr(), place.len(), T_OWRITE) };
+    let mut r = fit(r, read_limit(root, &place).unwrap_or(u64::MAX), MAX_SIDE);
+    let sent = loop {
+        match send(root, &place, id, &r) {
+            // The limit falls when a tile opens, and the picture can have waited for just that:
+            // reduced to the new one it goes again. Each round makes it smaller.
+            Ok(false) => match read_limit(root, &place) {
+                Some(now) if now != 0 && fitted_size(r.w, r.h, now, MAX_SIDE).is_some() => r = fit(r, now, MAX_SIDE),
+                _ => break Err("halcyon: the channel refused the picture"),
+            },
+            Ok(true) => break Ok((id, r.w, r.h)),
+            Err(e) => break Err(e),
+        }
+    };
     let _ = unsafe { t_close(root) };
+    sent
+}
+
+/// One upload over a handle of its own; `Ok(false)` when the channel refused it.
+fn send(root: i64, place: &str, id: u128, r: &Raster) -> Result<bool, &'static str> {
+    let fd = unsafe { t_open(root, place.as_ptr(), place.len(), T_OWRITE) };
     if fd < 0 {
         return Err("halcyon: pane channel unreachable");
     }
@@ -268,11 +285,7 @@ fn place_on_halcyon(r: Raster, mode: Mode) -> Result<(u128, u32, u32), &'static 
     let payload: &[u8] = unsafe { core::slice::from_raw_parts(r.argb.as_ptr() as *const u8, r.argb.len() * 4) };
     let ok = write_all(fd, &hdr) && write_all(fd, payload);
     let _ = unsafe { t_close(fd) };
-    if ok {
-        Ok((id, r.w, r.h))
-    } else {
-        Err("halcyon: the channel refused the picture")
-    }
+    Ok(ok)
 }
 
 /// The reference that shows a placed picture: a standalone Beacon object naming
