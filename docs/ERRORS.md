@@ -132,7 +132,7 @@ below are the v1.0 set; additions append (no renumbering).
 | `T_E_PIPE`      | 32    | `EPIPE`      | Broken pipe (write to closed pipe/socket) |
 | `T_E_RANGE`     | 34    | `ERANGE`     | Numerical result out of range |
 | `T_E_NAMETOOLONG` | 36  | `ENAMETOOLONG` | File name too long. A server's `ENAMETOOLONG` crossed by value before this name; named with signoff (vote M15, 2026-11-14), minting no new ABI value. `SYS_CHDIR`'s over-long path wants it and does not answer it yet (OPEN-BUGS 2026-10-20 08:24Z) |
-| `T_E_NOLCK`     | 37    | `ENOLCK`     | No lock available for a reason other than another owner's lock: `SYS_FILE_LOCK` on a file whose Dev serves no locks, a Proc whose lock table is full (I-32), or a server that answered ERROR/GRACE or hit its own bound (B-3h, ARCH 9.6.11; operator votes 34-35, 2026-10-29), or a lock that needs a fid of its own when the Proc's fid share is used or the session's table is full (ARCH 21.12; operator vote M113, 2026-12-21) |
+| `T_E_NOLCK`     | 37    | `ENOLCK`     | No lock available for a reason other than another owner's lock: `SYS_FILE_LOCK` on a file whose Dev serves no locks, a Proc whose lock table is full (I-32), or a server that answered ERROR/GRACE or hit its own bound (B-3h, ARCH 9.6.11; operator votes 34-35, 2026-10-29), or a take when the server has no room for writes to the file that must land before it and the wait for some gave up (LARDER-DESIGN 12.6; they stay staged, and the take can be tried again; operator vote 54, 2026-12-30), or a lock that needs a fid of its own when the Proc's fid share is used or the session's table is full (ARCH 21.12; operator vote M113, 2026-12-21) |
 | `T_E_NOTEMPTY`  | 39    | `ENOTEMPTY`  | Directory not empty. The kernel answers it for an `rmdir` whose last component is `..`, before any server is asked (IDENTITY-DESIGN 9.3.1); for any other directory it is the server's, which crossed by value before this name. Named with signoff (vote 223, 2026-12-25) |
 | `T_E_LOOP`      | 40    | `ELOOP`      | Symlink resolution did not terminate, or terminated on a link the caller refused to follow. THREE emitters share the code. Two are the resolver's, as on Linux (DISTRO D-1, user-signed-off 2026-08-05): (1) the resolver exceeded `STALK_MAX_FOLLOWS` (40) -- a cycle, or a chain deeper than the bound; (2) the final component is a symlink and the open passed `SYS_WALK_OPEN_NOFOLLOW` **without** `T_OPATH`, i.e. Linux `O_NOFOLLOW` semantics: the caller asked for not-a-symlink and got one, and a symlink cannot be opened for byte I/O. With `T_OPATH` the same flag instead RETURNS the link (the v1.0 `lstat` spelling) and no error is raised. A trailing `/` overrides the flag entirely (POSIX 4.13), so `link/` follows and can answer `T_E_NOTDIR` instead. (3) SYS_MOUNT refuses a mount that would close a cycle in the mount graph, I-3 (operator vote 2026-10-19; "Mount and unmount" below) |
 | `T_E_NOTSOCK`   | 88    | `ENOTSOCK`   | Not a socket: a socket call names an fd with no socktab entry (a plain file, or a socket whose entry was dropped) |
@@ -944,8 +944,9 @@ writing, and a Proc lock granted after another thread closed its descriptor
 (the lock is dropped again first). It answers -T_E_NOLCK for a Dev that serves
 no locks, a Proc whose lock table is full, a server that answers ERROR or GRACE
 or does not serve Tlock (`ENOSYS`/`EOPNOTSUPP`), a server that refuses the
-zero-name clone a Proc lock needs, and, until Boosty B-3h3, a fidless cached
-open. A TEST whose `out` cannot be written answers -T_E_FAULT, and a wait a
+zero-name clone a Proc lock needs, a take when the server has no room for writes
+to the file that must land before it and the wait for some gave up (LARDER-DESIGN
+12.6), and, until Boosty B-3h3, a fidless cached open. A TEST whose `out` cannot be written answers -T_E_FAULT, and a wait a
 caught note ends answers -T_E_INTR (Linux phenotype only until ARCH 8.8.3's
 item 11c). A server's errno crosses by value inside [-4095,-2], -T_E_STALE
 for an unlinked file's fid among them, except its `EBADF`, which reads

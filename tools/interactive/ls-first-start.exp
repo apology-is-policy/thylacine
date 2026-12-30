@@ -147,6 +147,11 @@ must_ask "boot 1, again" "not finished"
 lc_cut_power "boot 1, again"
 set lies [lc_disk "what the pool has at its top" "ls /"]
 if {[regexp {\mbeing-made\M} $lies] || ![regexp {\mthylacine-version\M} $lies]} { lc_fail "the pool is not filled: $lies" }
+# What it says of itself: the text of the disk that made it, and that it is a pool (docs/SYSTEM-DISK-DESIGN.md 4).
+lc_disk "what the pool says of itself" "read /thylacine-version $left"
+set f [open $left r]; set says [read $f]; close $f
+set f [open [file join $::lc_repo build fixtures system-disk.version] r]; set its [read $f]; close $f
+if {$its eq "" || $says ne "${its}This is the pool of that build.\n"} { lc_fail "the pool says \[$says\] beside a system disk that says \[$its\]" }
 lc_pass "ls-first-start: a pool that was not filled to the end is, at the next start"
 
 # ---------- boot 2 ----------

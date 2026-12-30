@@ -477,7 +477,8 @@ def shed(d):
     out.append(("and one line names each of them", said(r) == set(THEIRS) and r.stderr.count("\n") == 1, r))
     r, left = go(**{n: "theirs" for n in sorted(handed)})
     out.append((f"nor is what a recipe hands to its tools ({len(handed)} names)", len(handed) >= 8 and not set(left) & handed, (sorted(handed), sorted(set(left) & handed))))
-    ours = {n: "ours" for n in sorted(knobs | set(STAYS)) if n not in ("PATH", "POUCH_SYSROOT")}
+    # Of a locale that there is not, a bash younger than the Mac's warns by itself.
+    ours = {n: "C" if n == "LC_ALL" else "ours" for n in sorted(knobs | set(STAYS)) if n not in ("PATH", "POUCH_SYSROOT")}
     r, left = go(**ours)
     out.append((f"what this script asks for by name stays, and what changes no program ({len(ours)} names)", len(knobs) >= 50 and {**left, **ours} == left and not r.stderr, sorted(set(ours) - set(left))))
     r, left = go(CFLAGS="", LDFLAGS="-L/a -L/b\n*")

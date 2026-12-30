@@ -3332,7 +3332,7 @@ apart. Stratum keys by fid.
     (`O_PATH`) descriptor is no open of the file, and its close drops nothing, as
     Linux's `filp_flush` skips `FMODE_PATH`: `chmod(path)` and `utimensat(path)`
     close one inside the call. The close lands the
-    staged writes of every open of the file the table holds, then unlocks the
+    file's staged writes, whichever open has them, then unlocks the
     whole file through the Proc's fid and waits for the answer, then drops the
     fid. A lock call another thread has in flight on that fid keeps it until
     the call returns. The server orders the close's unlock against the call's
@@ -3413,20 +3413,31 @@ writes, as with NFS and Linux's v9fs, so:
   it stands. A peer that fails for any other reason refuses the take with
   `ENOLCK`, since nothing says the file moved. FID-LIFECYCLE section 3.3 has the rest,
   including `wstat`, which binds the same way.
-- **Setting a lock** flushes the write-behind run first, for either owner: the run
-  of every open of the file in the Proc's table, and the locking open's own, whose
-  descriptor may have left the table. Linux's NFS client syncs the whole mapping
-  the same way. This applies to an unlock, to a take and to the close that drops a
-  lock, and the request is sent after the flush returns. A conversion is why a
-  take needs it: a write lock turned into a read lock admits readers, who must
-  read what the holder wrote (Linux's NFS client flushes before any `setlk`, for
-  this reason). A test changes nothing and flushes nothing. A flush that fails
-  still sends the request: the error latches on the open, for its next write,
-  `fsync` or close. A thread a death has reached can send neither, so its flush goes to
-  the session's closer as a job of its own and its release follows it there;
-  the closer serves a session in order (FID-LIFECYCLE section 9). This covers
-  an open another Proc still shares, whose run no close of this Proc hands
-  over.
+- **Setting a lock** lands the file's write-behind run first, for either owner and
+  whichever open of the session holds it (operator vote 54, 2026-12-30). The bytes a Proc wrote under its lock need
+  not be with a descriptor of its own any more: a child may have the writer's
+  descriptor, or its last close may be under way on another thread, or have left the
+  run to the session's closer. Linux's NFS client syncs the file's whole
+  mapping the same way, whoever wrote it. This applies to an unlock, to a take and to
+  the close that drops a lock, and the request is sent after the flush returns. A
+  conversion is why a take needs it: a write lock turned into a read lock admits
+  readers, who must read what the holder wrote (Linux's NFS client flushes before any
+  `setlk`, for this reason). A test changes nothing and flushes nothing. A flush that
+  fails still sends the request: the error latches on the open that held the run, for
+  its next write, `fsync` or close. Where the server has no room for the run and the
+  wait for some gave up (LARDER-DESIGN 12.6), a take answers `ENOLCK` and the run stays
+  held; an unlock, and a close that gives a lock up, cannot be refused, so the run is
+  lost then, as by any failure, whichever Proc wrote it. An unlock whose owner took no
+  lock gives nothing up: it is answered, and the run stays held. The last close of an
+  open that took a lock, and every close of an exit, that find a run with the session's
+  closer leave their unlock there, behind the run, and wait until both are done. They
+  give that wait up where the closer's queue cannot move for want of memory: the lock
+  then goes when the run has landed, and an exit goes on to give its own memory back. An
+  unlock call, and a close that drops the locks of a Proc which goes on, wait. A thread a
+  death has reached can send neither: it leaves the session's closer the flush of the
+  file's runs and its release behind them, and the closer serves a session in order
+  (FID-LIFECYCLE section 9). LARDER-DESIGN 12.6 says what is left where there is no
+  memory even for those jobs.
 
 **Pouch.**
 - `fcntl` `F_SETLK`, `F_SETLKW` and `F_GETLK` use the Proc owner.
