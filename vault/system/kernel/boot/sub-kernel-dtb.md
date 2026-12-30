@@ -22,7 +22,7 @@ abis: []
 design:
   - "docs/ARCHITECTURE.md section 5"
 created: 2026-08-02
-updated: 2026-12-28
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -264,6 +264,13 @@ below the limit, and the read ends at joey's 4095 bytes, NUL or not. Two rules t
 spelling would have one of the two save by the clock and the other not. `dtb.bootargs_number` has its
 table, and `tools/test-joey-disks.py` runs both functions, cut from their sources, over every line of
 up to five pieces out of eleven and over words at the end of the read.
+
+`dtb_bootargs_word` reads a setting that is one word or nothing: the name once, and behind it the value it
+is asked for, to the word's end. It has three answers, for a setting that is there and not understood has to
+be said: none, this one, another (another value, the name twice and be it alike, a word that the end of the
+read may have cut). It shares the search for the name with `dtb_bootargs_number` (`bootargs_named`).
+`dtb_bootargs_count` would not do: of `x=on x=off` it counts one `x=on`. Nobody asks it yet; it is for
+`thylacine.log-screen=` (BOARD-SCREEN-DESIGN 4). `dtb.bootargs_word` has its table.
 
 ## Data structures
 

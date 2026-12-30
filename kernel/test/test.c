@@ -1177,6 +1177,7 @@ struct test_case g_tests[] = {
     { "dtb.pci_mem_window64",          test_dtb_pci_mem_window64,          false, NULL },
     { "dtb.bootargs_whole_words",      test_dtb_bootargs_whole_words,      false, NULL },
     { "dtb.bootargs_number",           test_dtb_bootargs_number,           false, NULL },
+    { "dtb.bootargs_word",             test_dtb_bootargs_word,             false, NULL },
     { "harness.skip_line_composes_clean", test_harness_skip_line_composes_clean, false, NULL },
     { "harness.scratch_is_runner_owned", test_harness_scratch_is_runner_owned, false, NULL },
     { "harness.scratch_freed_after_its_test", test_harness_scratch_freed_after_its_test, false, NULL },

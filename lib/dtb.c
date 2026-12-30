@@ -1593,20 +1593,38 @@ bool dtb_bootargs_scan(const u8 *args, u32 len, const char *token) {
 // joey reads no more of the line than this (g_bootargs in usr/joey/joey.c).
 #define BOOTARGS_READ 4095u
 
-VISIBLE_IF_KERNEL_TESTS
-bool dtb_bootargs_scan_number(const u8 *args, u32 len, const char *name, u32 limit, u32 *out) {
-    if (!args || !name || !out) return false;
+// How many words of the first `len` bytes begin with `name`, and where the last one goes on behind it.
+static u32 bootargs_named(const u8 *args, u32 len, const char *name, u32 *at) {
     size_t namelen = k_strlen(name);
-    if (namelen == 0) return false;
-    if (len > BOOTARGS_READ) len = BOOTARGS_READ;
-    u32 words = 0, at = 0;
-    for (u32 i = 0; i + namelen <= len; i++) {
+    u32 words = 0;
+    for (u32 i = 0; namelen != 0 && i + namelen <= len; i++) {
         if (i > 0 && !bootargs_blank(args[i - 1])) continue;
         size_t j = 0;
         while (j < namelen && args[i + j] == (u8)name[j]) j++;
-        if (j == namelen) { words++; at = i + (u32)namelen; }
+        if (j == namelen) { words++; *at = i + (u32)namelen; }
     }
-    if (words != 1) return false;          // of two that differ neither is the right one
+    return words;
+}
+
+VISIBLE_IF_KERNEL_TESTS
+enum dtb_word dtb_bootargs_scan_word(const u8 *args, u32 len, const char *name, const char *value) {
+    if (!args || !name || !value) return DTB_WORD_NONE;
+    if (len > BOOTARGS_READ) len = BOOTARGS_READ;
+    u32 at = 0, words = bootargs_named(args, len, name, &at);
+    if (words == 0) return DTB_WORD_NONE;
+    if (words != 1) return DTB_WORD_OTHER;
+    for (; *value; value++, at++)
+        if (at >= len || args[at] != (u8)*value) return DTB_WORD_OTHER;
+    if (at == BOOTARGS_READ) return DTB_WORD_OTHER;        // the end of the read may have cut the word
+    return at == len || bootargs_blank(args[at]) ? DTB_WORD_IS : DTB_WORD_OTHER;
+}
+
+VISIBLE_IF_KERNEL_TESTS
+bool dtb_bootargs_scan_number(const u8 *args, u32 len, const char *name, u32 limit, u32 *out) {
+    if (!args || !name || !out) return false;
+    if (len > BOOTARGS_READ) len = BOOTARGS_READ;
+    u32 at = 0;
+    if (bootargs_named(args, len, name, &at) != 1) return false;   // of two that differ neither is the right one
     u64 v = 0;
     u32 digits = 0;
     for (; at < len && args[at] >= '0' && args[at] <= '9'; at++, digits++) {
@@ -1647,6 +1665,12 @@ u32 dtb_bootargs_count(const char *token) {
 
 bool dtb_bootargs_has_token(const char *token) {
     return dtb_bootargs_count(token) > 0;
+}
+
+enum dtb_word dtb_bootargs_word(const char *name, const char *value) {
+    const u8 *args;
+    u32 len;
+    return dtb_bootargs(&args, &len) ? dtb_bootargs_scan_word(args, len, name, value) : DTB_WORD_NONE;
 }
 
 bool dtb_bootargs_number(const char *name, u32 limit, u32 *out) {

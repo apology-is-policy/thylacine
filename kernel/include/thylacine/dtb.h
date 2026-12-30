@@ -461,6 +461,11 @@ bool dtb_bootargs_has_token(const char *token);
 // tools/test-joey-disks.py runs both over the same lines.
 bool dtb_bootargs_number(const char *name, u32 limit, u32 *out);
 
+// Whether the one word that begins with `name`, which ends in '=', goes on with `value` and ends there.
+// OTHER: it goes on in another way, the name stands there twice (alike or not), or the word may have been cut.
+enum dtb_word { DTB_WORD_NONE, DTB_WORD_IS, DTB_WORD_OTHER };
+enum dtb_word dtb_bootargs_word(const char *name, const char *value);
+
 #ifdef KERNEL_TESTS
 // The word test both apply, over `len` bytes of a bootargs string: never a
 // substring (serial-sak=10 does not answer serial-sak=1), and a NUL ends the
@@ -468,6 +473,7 @@ bool dtb_bootargs_number(const char *name, u32 limit, u32 *out);
 u32 dtb_bootargs_scan_count(const u8 *args, u32 len, const char *token);
 bool dtb_bootargs_scan(const u8 *args, u32 len, const char *token);
 bool dtb_bootargs_scan_number(const u8 *args, u32 len, const char *name, u32 limit, u32 *out);
+enum dtb_word dtb_bootargs_scan_word(const u8 *args, u32 len, const char *name, const char *value);
 #endif // KERNEL_TESTS
 
 #endif // THYLACINE_DTB_H
