@@ -141,9 +141,11 @@ def maps(b, out, option="-ffile-prefix-map="):
 
 
 def writers(sh):
-    """[(how the path of a write into the pool begins, what the build asks before it)], by the script's indentation."""
+    """[(how the path of a write into the pool begins, what the build asks before it)], by the script's indentation. Where
+    a loop's variable stands behind the first of it, one for each of the loop's words."""
     asked, found = [], []
-    for line in re.sub(r"(?m)\s*\\\n\s*|\s+#.*$", " ", cut(sh, "\npopulate_stratum_pool() {", "\n}\n")).splitlines():
+    lines = re.sub(r"(?m)\s*\\\n\s*|\s+#.*$", " ", cut(sh, "\npopulate_stratum_pool() {", "\n}\n")).splitlines()
+    for at, line in enumerate(lines):
         if m := re.match(r" *if (.*); then *$", line):
             asked.append(m.group(1))
         elif re.match(r" *else *$", line):
@@ -152,8 +154,12 @@ def writers(sh):
             raise SystemExit(f"test-builder-paths.py: not known: {line.strip()}")
         elif re.match(r" *fi *$", line):
             asked.pop()
-        elif m := re.search(r'\bpool_(?:write|put "[^"]*") "?(/[^" $]*)', line):
-            found.append((m.group(1), list(asked)))
+        elif m := re.search(r'\bpool_(?:write|put "[^"]*") "?(/[^" $]*)(?:\$(\w+))?', line):
+            words = words_of(m.group(2), lines, at, None) if m.group(2) else [""]
+            if words is None or "x" in words:
+                words = [""]
+            # A bare "/", which every path begins with, says nothing about any of them.
+            found.extend((m.group(1) + word, list(asked)) for word in words if m.group(1) + word != "/")
     return found
 
 
