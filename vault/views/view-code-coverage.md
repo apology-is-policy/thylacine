@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**895 owned · 34 unowned · 929 files (96% owned) · ~5808 unswept lines.**
+**895 owned · 35 unowned · 930 files (96% owned) · ~5884 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **110 files, ~57945 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -73,7 +73,7 @@ Excluded as harness and counted here rather than dropped: **110 files, ~57945 li
 |---|---:|---:|---:|
 | usr/ports | 19 | 5 | 1864 |
 | usr/pouch-hello | 32 | 12 | 1640 |
-| kernel | 214 | 11 | 1291 |
+| kernel | 214 | 12 | 1367 |
 | usr/gl-sdl-prove | 0 | 1 | 333 |
 | usr/halcyond | 56 | 1 | 215 |
 | usr/libthyla-rs | 40 | 1 | 196 |
@@ -161,6 +161,7 @@ Excluded as harness and counted here rather than dropped: **110 files, ~57945 li
 | usr/pouch-hello/pouch-hello-exitgroup.c | 91 |
 | kernel/include/thylacine/9p_spoor_transport.h | 87 |
 | usr/pouch-hello/pouch-hello-getrandom.c | 79 |
+| kernel/include/thylacine/logscreen.h | 76 |
 | kernel/include/thylacine/vdso.h | 73 |
 | usr/lib/pouch/compiler-rt/aarch64-thylacine.c | 72 |
 | kernel/vdso.c | 68 |
