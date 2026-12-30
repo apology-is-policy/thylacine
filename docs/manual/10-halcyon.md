@@ -222,40 +222,105 @@ it, and clicking the mark at the left end of the rail lists the workspaces.
 ### Scroll back through a tile
 
 Output that has scrolled off the top of a tile is kept in the tile's history,
-which is reached through Normal mode. Press Escape to enter Normal mode; a
-marker appears on the row of the shell's prompt, and the keyboard now moves
-the marker instead of typing into the shell. `k` or the up arrow moves up a
-line, `u` or Page Up moves up half the tile's height, and `g` or Home moves to
-the oldest line; `j`, `d`, `G` and their counterparts move down. The view
-follows the marker. `i` returns to the prompt and to typing. The letters are the
-same with Caps Lock on; `G` takes Shift.
+which is reached through Normal mode. Press Escape to enter Normal mode: the
+view stops where it is, and a block appears over the character at the shell's
+cursor, or in the nearest line that shows when you had scrolled that away. The
+keyboard now moves that block instead of typing into the shell. The
+program goes on running, and what it prints is shown when you return. `i`
+returns to the prompt and to typing.
 
-`v` starts a selection at the marker, which then extends the selection as it
-moves; `v` again, or Escape, ends it. A selection cannot be copied in a
-session tile: `y` only ends it, and `p` returns to typing without pasting.
+`h`, `j`, `k`, `l` or the arrow keys move by a character or a line, and `w`, `b`
+and `e` move by a word. Page Up and Ctrl-U move up half the tile's height, and
+`gg` goes to the oldest line; Page Down, Ctrl-D and `G` go the other way. A
+number typed first repeats a movement: `12k` moves up twelve lines. The view
+follows the block.
 
-Escape enters Normal mode only while the tile shows its ordinary screen. A
-full-screen program receives Escape itself, and a tile that switches to such a
-program leaves Normal mode.
+To search the history, type `/` and the text to look for. The status bar shows
+what you type, and the block moves to the first place after it where that text
+occurs. Capital and small letters are different. Enter stays there; Escape goes
+back to where you were. `n` goes to the next occurrence and `N` to the previous
+one. A search that reaches the end goes on from the other end, and the status bar
+shows `SEARCH WRAPPED`; when the text is nowhere, it shows `NO MATCH`. A search
+finds text within one line, and only text that was there when you entered Normal
+mode.
+
+`v` starts a selection at the block, which then extends the selection as it
+moves; `v` again, or Escape, ends it.
+
+The mouse selects too, from Normal mode or while you type. Hold the left button
+and drag over the text: the tile enters Normal mode with that text selected. Drag
+to the tile's top or bottom edge and hold it there to go on through the history.
+A double click selects a word and a triple click a line; hold the button on the
+last click and drag to select by words or lines. In Normal mode a single click
+moves the block and ends a selection. While you type, a single click on text
+changes nothing.
+
+Space and then `y` copies the selection to the session clipboard, or the line the
+block is on when nothing is selected, and the status bar shows `COPIED`. Space and
+then `p` returns to typing and pastes the clipboard into the line, as Alt-P does at
+the prompt. While a command runs there is no prompt, and the status bar says so.
+A copy takes at most 1 MiB. In a session without a clipboard the status bar shows
+`NO CLIPBOARD IN THIS SESSION`. When a copy is refused, the selection stays.
+
+The text cannot be edited, and a key that edits in Nora shows `READ ONLY` in the
+status bar.
+
+A tile keeps a limited amount of history, and the oldest goes first. When output
+that arrives in the meantime pushes out the line you are on, the block moves to
+the oldest line left and the status bar shows `HISTORY EXPIRED`.
+
+Escape enters Normal mode only while the tile shows its ordinary screen; a
+full-screen program receives Escape itself. Press Ctrl-Shift-Escape to read,
+search and copy what a full-screen program shows: the program goes on running, and
+Escape returns to it. If a program takes over the screen
+while you are in Normal mode, you see it when you return. The text of a tile
+whose program has ended can be read in the same way.
+
+Reading a history takes memory for a copy of what is on the screen. When there is
+not enough, the tile stays as it is and the status bar shows
+`NO MEMORY TO READ THE HISTORY`.
 
 The mouse wheel, or two fingers on a touchpad, scrolls the history of the tile
 under the pointer without Normal mode. The first line in view stays where it is
 while the shell prints more below it. A key typed into the shell returns the view
-to the prompt. In a full-screen program the wheel does nothing.
+to the prompt. In a full-screen program the wheel does nothing. In Normal mode the
+wheel moves the view, and the block goes along when its line would leave the view;
+a selection then grows or shrinks with it. When the tile changes its size, the block
+and the selection stay on their text, and the view goes to the block.
 
 ### Read the mode indicator
 
 The bottom status bar shows the focused tile's interaction mode in a filled
 chip. `NOR` uses the normal accent when Halcyon is navigating the transcript;
-`VIS` uses violet while a transcript selection is active. Returning to typing
-shows `APP`: the application has the keyboard and has not reported an editing
-mode to Halcyon. `APP` does not mean that the application is in Insert mode.
+`VIS` uses violet while a transcript selection is active, and `CMD` is shown
+while you type a text to search for. Otherwise the chip shows the mode that the
+program in the tile reports. Nora reports its own: `INS`, `NOR`, `VIS`, or `CMD`
+while you type a command. The words `read only`
+stand to the left of the chip when the program says that its text cannot be
+changed. `APP` means that the program has the keyboard and reports no mode, as
+most programs do; a shell shows it too. `APP` does not mean that the application is in Insert mode.
+For a program that draws its own tiles, the chip shows that program's mode while
+one of them has the focus.
 The chip follows keyboard focus, rather than the pointer. It uses the same
 colour roles as Nora and includes a text label, so colour is not the only cue.
 
-Application mode reporting is not connected yet. Nora continues to show its
-own mode inside its tile; the system chip cannot currently display Nora's
-Insert, Normal, Visual or Command state. The chip adds no clipboard actions.
+Nora also shows its mode inside its tile. A program reports its mode through the
+session's clipboard service. Where that service is off, as it is unless the
+system was built with it, the chip shows `APP` for Nora too. After a trusted
+screen the chip shows `APP` until the program next reports a mode. The chip adds
+no clipboard actions.
+
+### Let a program with its own window use the clipboard
+
+Press a key or click in the program's tile. A program that draws its own tile can
+read or replace the session clipboard only while its tile has the focus, and only
+after a key press or a click there since it got the focus. Until then its copy and
+paste commands are refused. Moving between two tiles of the same program keeps the
+access; when the focus goes to another program, or a trusted screen appears, the
+next key press or click gives it back.
+
+A window that opens while you are typing receives the keys you type from then on,
+and with them this access.
 
 ### Paste into a shell
 
@@ -268,20 +333,43 @@ the line would pass its 64 KiB limit, or when the text has a tab or control
 character. Pressing Enter or Ctrl-C before the text arrives cancels the paste.
 Ctrl-Y still brings back the last text you cut in that shell.
 
+### Copy and paste in Nora
+
+Nora has a register of its own beside the session clipboard. Press `v` to start a
+selection and extend it with the movement keys. `y` then copies the selection into
+the register, `d` cuts it into the register, and `p` pastes the register. The
+register belongs to that one editor and ends with it, and these keys leave the
+session clipboard as it is.
+
+To take text to another tile, press Space and then `y`: the selection goes to the
+session clipboard, and Nora's status line shows `copied to the clipboard`. The text
+can be pasted elsewhere after Nora has ended, until you log out. Space and then `p`
+pastes the session clipboard at the cursor, whichever program put it there, and a
+single `u` takes the whole paste back.
+
+You can go on editing while a paste is on its way. The text goes into the buffer
+that asked for it; when Nora shows another buffer by then, nothing is pasted, and
+the status line says so. A copy or a paste that fails also leaves the buffer and
+the register as they were, and the status line names the reason:
+
+| Message | What to do |
+|---|---|
+| `no session clipboard here` | The session has no clipboard, or Nora runs outside a graphical session. `y` and `p` still work within the editor. |
+| `nothing selected to copy` | Select the text with `v` first. |
+| `clipboard: too large to copy` | Select less: a copy takes at most 1 MiB. |
+| `clipboard: that selection is not plain text` | Leave out the control characters. Tabs and line ends are accepted. |
+| `clipboard: the copy may or may not have landed` | The connection ended before the answer came. Copy the text again. |
+
 ### Open a menu on an object
 
 Programs that write Beacon mark some of what they print as objects: a file
-name printed by `ls` is a path object, for example. In Normal mode, `w` and `b`
-move the marker to the next and the previous object, and Enter opens a menu of
-commands for the selected object; a left click on an object opens the same
-menu. With no object selected, Enter takes the first one on the marker's row.
-In two cases it only selects that object, and pressing Enter again opens the
-menu. The first is a listing such as the output of `ls -l` once it has scrolled
-off the screen: there it is one row, which can be longer than the tile. The
-second is a selection that you lost because new output moved its row. Choosing
-a command types it into the tile's shell, in place of anything partly typed
-there, and runs it on exactly the object the menu names. In a full-screen
-program there are no objects to click.
+name printed by `ls` is a path object, for example. In Normal mode, `]o` and `[o`
+go to the next and the previous object, which is underlined, and Enter opens a
+menu of commands for it; a left click on an object opens the same menu when you
+release the button. Choosing a command types it into the tile's shell, in place of
+anything partly typed there, and runs it on exactly the object the menu names. While
+a command or a full-screen program runs there is no prompt to type it at, and the
+status bar shows `NO PROMPT TO RUN AT`.
 
 | Object | Commands |
 |---|---|
@@ -395,14 +483,25 @@ To arrange tiles at every login, put the commands in `~/lib/halcyon.rc`.
 | Key | Action |
 |---|---|
 | Escape (while typing) | Enter Normal mode |
-| `k` or Up, `j` or Down | Move up or down a line |
-| `u`, Page Up, Ctrl-U | Move up half the tile's height |
-| `d`, Page Down, Ctrl-D | Move down half the tile's height |
-| `g` or Home, `G` or End | Move to the oldest or the newest line |
+| Ctrl-Shift-Escape | Enter Normal mode over a full-screen program too |
+| `h` or Left, `l` or Right | Move back or forward a character |
+| `k` or Up, `j` or Down | Move up or down a line as displayed |
+| `w`, `b` | Move to the next or the previous word |
+| `W` | Move to the next word, counting only blanks as breaks |
+| `e` | Move to the end of the word |
+| `0` or Home, `$` or End | Move to the start or the end of the line |
+| Page Up or Ctrl-U, Page Down or Ctrl-D | Move up or down half the tile's height |
+| `gg`, `G` | Move to the oldest or the newest line |
+| A number and `G` | Move to that line, counting from the oldest |
+| A number and a movement | Repeat the movement |
 | `v` | Start or end a selection |
-| Escape (in Normal mode) | End the selection |
-| `w`, `b` | Select the next or the previous object |
-| Enter | Open the menu for the selected object |
+| Escape (in Normal mode) | End the selection; over a full-screen program, then return to it |
+| Space, `y` | Copy the selection, or the line, to the session clipboard |
+| Space, `p` | Return to the prompt and paste the session clipboard |
+| `/`, text, Enter | Search for the text |
+| `n`, `N` | Go to the next or the previous match |
+| `]o`, `[o` | Go to the next or the previous object |
+| Enter | Open the menu for the object, or for the first on the line |
 | `i` | Return to the prompt |
 
 ### Files

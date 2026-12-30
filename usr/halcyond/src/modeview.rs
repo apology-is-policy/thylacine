@@ -1,6 +1,6 @@
 // Presentation only: application reports and keyboard ownership are resolved
 // by the caller. An unknown application is never inferred to be in Insert.
-use libhalcyon::theme::{Argb, Theme};
+use libhalcyon::{interaction_wire::Mode, theme::{Argb, Theme}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DisplayMode {
@@ -25,11 +25,19 @@ impl DisplayMode {
         }
     }
 
-    pub fn transcript(inspecting: bool, selecting: bool) -> Self {
-        match (inspecting, selecting) {
-            (true, true) => Self::Visual,
-            (true, false) => Self::Normal,
-            _ => Self::Application,
+    /// Of the focused terminal, and whether the program in it says that its text is read only.
+    /// The terminal's own inspection comes before what that program reports.
+    pub fn terminal(inspection: Option<Self>, reported: Option<(Mode, bool)>) -> (Self, bool) {
+        match (inspection, reported) {
+            (Some(mode), _) => (mode, false),
+            (None, None) => (Self::Application, false),
+            (None, Some((mode, readonly))) => (match mode {
+                Mode::Insert => Self::Insert,
+                Mode::Normal => Self::Normal,
+                Mode::Visual => Self::Visual,
+                Mode::Command => Self::Command,
+                Mode::Application => Self::Application,
+            }, readonly),
         }
     }
 
@@ -54,11 +62,19 @@ impl DisplayMode {
 mod tests {
     use super::*;
     #[test]
-    fn transcript_does_not_guess_an_application_mode() {
-        assert_eq!(DisplayMode::transcript(false, false), DisplayMode::Application);
-        assert_eq!(DisplayMode::transcript(false, true), DisplayMode::Application);
-        assert_eq!(DisplayMode::transcript(true, false), DisplayMode::Normal);
-        assert_eq!(DisplayMode::transcript(true, true), DisplayMode::Visual);
+    fn a_terminal_shows_what_its_program_reports_and_guesses_nothing() {
+        let shown = DisplayMode::terminal;
+        assert_eq!(shown(None, None), (DisplayMode::Application, false));
+        for (mode, label) in [(Mode::Insert, "INS"), (Mode::Normal, "NOR"), (Mode::Visual, "VIS"),
+            (Mode::Command, "CMD"), (Mode::Application, "APP")] {
+            for readonly in [false, true] {
+                let (m, r) = shown(None, Some((mode, readonly)));
+                assert_eq!((m.label(), r), (label, readonly));
+                for own in [DisplayMode::Normal, DisplayMode::Visual, DisplayMode::Command] {
+                    assert_eq!(shown(Some(own), Some((mode, readonly))), (own, false));
+                }
+            }
+        }
     }
     #[test]
     fn chip_colors_follow_the_same_roles_as_nora() {
@@ -111,6 +127,15 @@ mod tests {
                         cartoon::execute(&cart, &gs.packer.store, &cartoon::BlobStore::new(), &mut px, width as usize, None);
                         assert_eq!(px[(chip.1 as u32 * width + chip.0 as u32) as usize], fill);
                         assert!(!images.iter().any(|prior| prior == &px), "each mode has a distinct rendered label/fill");
+                        // The words stand to the left of the chip, and nothing right of them moves.
+                        let model = StatusModel { readonly: true, ..model };
+                        let (cart, slots) = status::status_list(&model, width, height, &sheet, &mut gs);
+                        assert_eq!((slots.mode, slots.clock), (geometry.0, geometry.1));
+                        let mut said = alloc::vec![0u32; px.len()];
+                        cartoon::execute(&cart, &gs.packer.store, &cartoon::BlobStore::new(), &mut said, width as usize, None);
+                        let at = |side: fn(i32, i32) -> bool| (0..px.len())
+                            .any(|i| side(i as i32 % width as i32, slots.mode.0) && px[i] != said[i]);
+                        assert_eq!((at(|x, chip| x < chip), at(|x, chip| x >= chip)), (true, false));
                         images.push(px);
                     }
                 }

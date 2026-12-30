@@ -837,21 +837,18 @@ input grab and force the composed mode with no tile of its own).
 console renderer's Helix-modal transcript + obj verb menu are ported into
 the session compositor's tiles (150-halcyond.md "The menu in a session
 tile"): on the VT's normal screen Esc enters Normal (a full-screen app on
-the alt screen owns Esc), the console's Normal keys minus yank/paste walk
-the rows and the obj runs, Enter or a left click on a run summons its menu
+the alt screen owns Esc), the keys of Normal mode (HI-3, HALCYON-INTERACTION.md 5)
+go to the objects, Enter or a left click on one summons its menu
 -- placed by the session compositor at display coordinates -- and a choice
 is typed into the tile it was opened over as ONE `Text` record
 `^E^U<cmd>\n` (the `^E^U` prefix moves a half-typed draft to ut's kill
 buffer instead of running into it; one record so the bounded down-queue
-drops it whole). The view follows the cursor (the marked row drags the
-scroll offset). A tile's yank register lands with the pts clipboard work.
+drops it whole). The view follows the caret.
 
 **The wheel in a session tile (2026-12-28).** A step of the wheel, or of a
 touchpad, over a tile on the normal screen moves its view through the history
 by three cells of the terminal's grid (two to three lines of text), without
-entering Normal mode; in Normal mode the cursor stays on its row while that is in
-view and else goes to the nearest row that is, or the marked row would drag the
-view back. The view is then held by the first line of text in
+entering Normal mode. The view is then held by the first line of text in
 it, or by a picture that is still in it where the line would be. That line
 stands while the program goes on, while a picture above it comes
 or goes, and, once it is a line of the history, when the tile gets another
@@ -863,15 +860,13 @@ the rows that the history has already. (While a new size is on its way to the pr
 and its repaint back, a line can stand twice.) Nothing below it
 moves because rows leave the screen or a command ends ("One flow", below). A
 line that leaves the history takes the view to the oldest row, and the wheel goes
-on from there. In Normal mode the view is held the same way, and a step counts from
-where it stands, whatever has landed since the last frame. A run that is selected stays so
-while its line is in view, and is let go when the wheel takes the view past it. The keys
+on from there. A step counts from where the view stands, whatever has landed since the
+last frame. The tail is followed again once the view is back at it; a key for the program
+takes it there. Normal mode reads a still copy (HALCYON-INTERACTION-TRANSCRIPT.md 2): the
+wheel moves the view in that, and the caret goes along when its line leaves the view. The keys
 of Normal mode and the wheel have a frame each: what comes behind the other waits until
 that is shown, and goes on from there (three frames in a row at most, for a key that is
-held while the wheel turns). The tail is
-followed again once the
-view is back at it: a key for the program takes it there, and in Normal mode a key that
-takes the cursor to the last line of text, until that line is at the top of the view. A program that
+held while the wheel turns). A program that
 has the whole screen gets nothing: a tile sends it no wheel.
 
 **One flow (2026-12-28).** A tile keeps its history and its live screen apart
@@ -954,7 +949,9 @@ run = the cells of a row sharing one obj index; the index is minted per
 frame, so it IS the run's identity), the selected run is underlined in
 ember, Enter opens its menu under the run; a left click on a run's glyphs
 (hit-tested against the last frame's laid geometry) opens the same menu at
-the pointer. The menu: `raised` ground, `border` stroke, the TYPE
+the pointer. (As of H-3c. Since HI-3 the caret goes by characters and words,
+`[o` and `]o` go from object to object, and Enter opens the menu of the object
+at the caret: HALCYON-INTERACTION-TRANSCRIPT.md.) The menu: `raised` ground, `border` stroke, the TYPE
 (proportional, muted) + the RESOLVED ref (monospace, full ink) first -- the
 anti-clickjack line -- a rule, then the verbs in monospace with the selected
 one on a `header` band; Up/Down/j/k move, Enter runs (the owner dismisses
@@ -1093,8 +1090,9 @@ the directory after `cd` and the last command.
 Esc-normal -> select an obj run -> a key opens its verb menu. Click-to-focus +
 click-a-path added in the same chunk if cheap (the survey confirms neither
 exists today; pointer routing is under-the-pointer, no click-to-focus).
-AS-BUILT (H-3c): all four landed -- `w`/`b`/Enter on obj runs, click-a-path,
-click-to-focus (the Menus paragraph above has the mechanics).
+AS-BUILT (H-3c): all four landed -- `w`/`b`/Enter on obj runs (`[o`/`]o`/Enter
+since HI-3), click-a-path, click-to-focus (the Menus paragraph above has the
+mechanics).
 AS-BUILT (the H-3c audit close, 2026-09-02): **a release or a repeat follows
 its press** -- the compositor records where every key and button press went
 (slot + generation) and routes its release or repeat there: across a grab
@@ -1103,7 +1101,10 @@ retired slot (dropped: no stray release in the leaf), and, for a click-away's
 press, to the compositor itself, so BOTH edges of a click-away are swallowed
 (the first cut set the swallow record and let the retire arm clear it -- the
 round's F1: the release reached the pane under the pointer, where a
-release-activated widget acts). A menu taller than the display is capped at
+release-activated widget acts). Between the two the pointer is the hosted
+surface's that took the press (2026-12-24; TAPESTRY.md, "A press holds the
+pointer"), and a tile answers a click when the button comes up, so that a drag
+may begin on an object (HALCYON-INTERACTION-TRANSCRIPT.md section 8). A menu taller than the display is capped at
 it and its list SCROLLS to the selection, by the keys and by the wheel (F3;
 wheel deltas to a menu sum in its queue, F4); a placed menu with nothing
 hosted under it still forces Composed (F2). The structural repaint pre-fills
@@ -1687,7 +1688,11 @@ panes: any Proc of that user can read a pane's `/env` through
 `/proc/<pid>/environ`, and that user's panes are one authority domain (corrected
 2026-09-29: this paragraph first called the token an authority axis, isolated
 from every other pane; `dec-2026-09-29-inline-media-one-principal`). The DoS
-floor: `MAX_CONNS = 2` bounds concurrent transfers; the per-image cap is the heap
+floor: `MAX_CONNS = 2` bounds concurrent transfers, and the finished images that
+the compositor has yet to take. While these leave no place or no memory for more,
+what is sent next waits for the compositor's next pass (until 2026-12-30 it was
+refused, S29-809). A limit that falls meanwhile is met by `view`, which reduces the
+picture to it and sends it again; the per-image cap is the heap
 residual divided by `MAX_CONNS` (so the aggregate in-flight fits the residual);
 the per-pane **stored** quota (live placements + raster bytes) is the tile
 transcript's own content budget (`inject_image` → `enforce_budget` evicts frozen
@@ -1737,7 +1742,7 @@ path.
 
 **14.7.6 The obj-verb menu.** Two verbs on an image file object
 (`/lib/beacon/verbs`): `path view view {}` (inline) and `path gallery gallery {}`
-(fullscreen); the H-3c menu (Esc + w/b + Enter) types the chosen command into the
+(fullscreen); the H-3c menu (Esc + `[o` + Enter) types the chosen command into the
 pane as an ordinary child (`main.rs:802-820`). **Zero mechanism change** — the
 verbs only automate *invoking* the two programs.
 
@@ -1945,95 +1950,36 @@ today). Inline media (`Image`/`Embed`) stays the **out-of-band native seam**
 (§14.7): the grid is text-only; a graphical app in a tile promotes to a Tapestry
 surface (§14.8), it does not paint pixels through the cell stream.
 
-**AS-BUILT at H-4d-2b (2026-09-05):** the grid IS the virtual trailing block.
-`select::GRID_BLOCK` rows follow the transcript's in a tile's flat list
-(`flatten_with_grid`); Normal mode starts on the grid's cursor row (the
-prompt), `w` / `b` step obj runs across both (`Tile::grid_runs` -- a grid run
-is keyed by its start column + 1, the grid's analogue of a block's obj
-index), Enter and a click resolve a grid run through its cell span to the
-owning block's obj (`grid_run_obj`), and the render bands the marked grid row
-and underlines its run under `GRID_KEY`. Yank in a tile is still owed (the
-pts clipboard work). **Fixed (2026-09-29, the Operator's Manual chunk):** a
-session tile banded only the Normal-mode CURSOR row (one `Mark`), while the
-console renderer bands every row of the selection, so a `v` selection in a
-tile was never drawn. `Tile::render_selected` now takes the selection's rows
-(`tile::selection_bands`, each keyed by `tile::block_key` as a `Mark` keys the
-cursor) and bands each row once -- the frozen blocks, the open block and the
-live grid; `render` is the no-selection form, byte-identical.
+**AS-BUILT since HI-3 (2026-12-29).** Normal mode reads a still copy of the tile, the
+grid in it as a trailing block, and its caret and selection are characters of that copy
+(HALCYON-INTERACTION-TRANSCRIPT.md). Until then the selection was rows of a flat list over
+the live transcript and grid, which had to follow its rows (H-4d-2b, TC-1b).
 
-**Fixed at TC-1b (2026-09-25).** The cursor and the `v` anchor are positions in
-the flat list, and both hosts re-flattened on new output by clamping them into
-range, so when the budget evicted frozen blocks from the front every surviving
-row moved up and the selection landed on OTHER rows (a yank took different text;
-Enter opened the menu of another object) -- short of the `(block, item, col)`
-addressing 13.3 binds. The transcript now counts the flat rows it drops from the
-front (the budget and the TC-1b forget; one per-item row rule shared with
-`select::flatten`), and a re-flatten rebases the cursor and the anchor by that
-count: a row that survived is still selected, and a selection whose row was
-dropped moves to the oldest row that remains, its object cleared. A tile's
-live-grid rows follow their text too. The transcript counts the rows scrolled
-off the grid and remembers, for each line a scroll-off completed, how many
-rows it added. A grid row that stays moves up one per row scrolled, counted
-as the rows arrive. They and the producer's repaint that shows them gone can
-straddle reads, and between the two the screen begins behind the rows that have
-arrived (2026-12-29; until then it was shown whole, and a paint there had those
-rows twice, for which the view of a Normal mode moved). One that
-left is found in the history row its line joined (both halves of a
-soft-wrapped line land on that one row, and a clear that moves the screen into
-the history takes the selection with it), or on the grid's first row, where its
-line goes on, while the line is held there (a program that rewrites that row
-first leaves the half a row of its own, and the selection on the first row, as
-on any row rewritten in place). A count that passes a row not here yet places
-no end on it: that end starts again at the prompt. Counting back from the end
-is exact only because
-every history row a tile holds arrives through such a line; nothing else may
-add one (a block the cap freezes mid-pre once gained an empty fence). The
-record holds the last 1024 lines: a selection that last looked before more
-lines than that scrolled off (between two refreshes, and both hosts refresh
-before every key and every paint) counts one history row per row scrolled,
-wrong only for the lines among them that did not add one row per row scrolled
-(a wrapped line's halves, a pre line joining its fence, a table row of padding
-only, which adds none). A grid row is assumed to move up
-with every row scrolled; a row below a scroll region the program set does not,
-nor does a blank row a clear erases in place, and a selection on one lands the
-scrolled count above it. A selection whose grid row left the grid drops its
-run (a grid run's key names no block's object). A width change re-wraps the
-grid, so each end of the selection on a grid row starts again at the prompt; a
-height change keeps each row's text (the window slides to keep the cursor row),
-so an end slides with its row, and only one on a row it slid past or cut off
-starts again at the prompt. The mirror's reflow is its own guess at the
-producer's, which answers each resize it applies with a winsize ack and then a
-repaint of the whole grid (the rows its own reflow dropped go first). The rows a shrinking
-resize drops off the top leave the grid then. Those that arrived before the repaint
-that would have shown them gone are counted once; the ScrollOff that delivers the
-rest later does not count them again; and the acknowledged repaint at the grid's
-dims settles the count: a row the mirror dropped that the producer kept (it applies
-only the last of several resizes it finds pending, and it may be ahead of the
-mirror) is on the grid again, every grid row of the selection moves down by it,
-and an end that moves past the grid's last row (the producer cut that row off)
-starts again at the prompt. Rows cut at another width are no measure of how far
-a row moved: from a width change until its acknowledged repaint, the grid rows
-of the selection keep their places whatever arrives (the mirror's own reflow
-still moves them: a height change slides them with their rows, a width change
-starts them again at the prompt; and a run goes at the grid's first repaint),
-and the repaint starts each of them again at its prompt. That holds on either screen: the
-producer re-cuts its main screen beneath the alt screen too, so a TUI that exits
-before the resize reaches the producer brings back a main screen the reply then
-re-cuts. The ack names no resize, so a reply to one the grid
-has since gone back from can settle at the grid's dims while the producer still
-has resizes to apply; its next reply, at another width, opens the window again,
-and the reply at the grid's dims closes it. Every change to the
-flat list bumps the transcript's `seq`: a scroll-off, a held half's flush and a
-budget re-share did not, so a tile's list went stale until the next Beacon
-frame. The console renderer also re-flattens before it paints, not only before
-a key. Esc enters Normal mode on a press (a held Esc's repeats, like any key's
+A view that the wheel has turned still follows a line of the live tile. The transcript
+counts the rows scrolled off the grid and remembers which line of the history each of
+them became, for the last 1024 lines. The rows that arrive and the producer's repaint that
+shows them gone can straddle reads, and between the two the screen begins behind the rows
+that have arrived. The mirror's reflow is its own guess at the producer's, which answers
+each resize it applies with a winsize ack and then a repaint of the whole grid (the rows
+its own reflow dropped go first). The rows a shrinking resize drops off the top leave the
+grid then, and the ScrollOff that delivers them later does not count them again; the
+acknowledged repaint at the grid's dims settles the count, for the producer applies only
+the last of several resizes it finds pending, and it may be ahead of the mirror. Rows cut at
+another width are no measure of how far a row moved: from a width change until its
+acknowledged repaint the view keeps its distance from the end. That holds on either screen:
+the producer re-cuts its main screen beneath the alt screen too. The ack names no resize,
+so a reply to one the grid has since gone back from can settle at the grid's dims while the
+producer still has resizes to apply; its next reply, at another width, opens the window
+again, and the reply at the grid's dims closes it.
+
+Esc enters Normal mode on a press (a held Esc's repeats, like any key's
 in Insert, go to the program), and only once the grid shows the normal screen:
 when a full-screen app exits, the mode flip arrives ahead of the main screen's repaint,
 and until that repaint lands the grid still shows the app's last frame. Until
 then Esc is still the app's, the frame paints as the app painted it, and a
 resize crops it as it does the alt screen: reflowed, it would count the rows the
 app's cursor slides past as rows that left the normal screen, the producer's
-reply would carry its own, and a selection made before the reply would stay
+reply would carry its own, and a view held in the history would stay
 that many rows off its text. Starting an app is the mirror of it: the mode flip
 arrives ahead of the app's first paint, and until that lands the grid still
 holds the shell's screen, which paints as it did (the producer's last diff of it
@@ -2758,4 +2704,5 @@ it is a binding extension, not yet as-built behavior.
 It proposes replacing transcript w/b object motions with text motions and
 explicit [o/]o object motions, preserving local y/p and adding Space y/p for
 shared clipboard access. Existing interfaces remain as documented until their
-implementation chunks land. Mycelium consolidation is a separate arc.
+implementation chunks land. The transcript's selection, search and object
+motions are built (HI-3, HALCYON-INTERACTION-TRANSCRIPT.md). Mycelium consolidation is a separate arc.

@@ -46,11 +46,12 @@ pub struct Turns<E> {
     kept: Option<E>,
     waited: u8,
     early: VecDeque<E>,
+    stale: bool,
 }
 
 impl<E> Turns<E> {
     pub const fn new() -> Turns<E> {
-        Turns { owed: None, kept: None, waited: 0, early: VecDeque::new() }
+        Turns { owed: None, kept: None, waited: 0, early: VecDeque::new(), stale: false }
     }
 
     /// Whether an event that asks for `turn` waits for the next frame. Keys that move the cursor go
@@ -93,9 +94,42 @@ impl<E> Turns<E> {
         room
     }
 
+    /// Whether an event waits.
+    pub fn keeps(&self) -> bool {
+        self.kept.is_some()
+    }
+
     /// Nothing more has come.
     pub fn all_read(&mut self) {
         self.waited = 0;
+        self.stale = false;
+    }
+
+    /// The event that waits is forgotten if it is one that `aims`: the picture it was aimed at is gone.
+    pub fn forget(&mut self, aims: impl Fn(&E) -> bool) {
+        if self.kept.as_ref().is_some_and(aims) {
+            self.kept = None;
+        }
+    }
+
+    /// Who has read here reads no more, by a key of its own: what comes now is for somebody else, and
+    /// waits for a frame of theirs, however many were waited for before.
+    pub fn handed_on(&mut self) {
+        self.waited = 0;
+    }
+
+    /// Who has read here is gone, and not by a key. What waits was meant for them, and so are the keys
+    /// that were not read because of it, or because the reading stood still (`stood`).
+    pub fn gone(&mut self, stood: bool) {
+        self.stale |= stood || self.kept.is_some();
+        self.kept = None;
+        self.early.clear();
+        self.waited = 0;
+    }
+
+    /// Whether a key that is read now was meant for somebody who is gone. That ends when all is read.
+    pub fn stale(&self) -> bool {
+        self.stale
     }
 
     /// There is something for the next frame to show.
@@ -308,6 +342,66 @@ mod tests {
         turns.keep(3);
         assert_eq!(turns.next(Nothing), None);
         assert_eq!(turns.next(Shown), None);
+    }
+
+    #[test]
+    fn keys_for_a_reader_that_is_gone_go_to_nobody() {
+        // One waits for a frame and the rest was not read: the rest was meant for the reader too.
+        let mut turns = Turns::new();
+        turns.owes(Wheel);
+        turns.keep(1);
+        turns.gone(false);
+        assert_eq!((turns.next(Shown), turns.stale()), (None, true));
+        turns.all_read();
+        assert!(!turns.stale(), "what comes behind is for the program");
+        // The reading stood still for a search, and nothing waits here.
+        turns.gone(true);
+        turns.gone(false);
+        assert!(turns.stale(), "until all is read, whoever goes meanwhile");
+        // All had been read: what comes next is not the reader's. What came early was.
+        let mut turns = Turns::new();
+        assert!(turns.early(2));
+        turns.gone(false);
+        assert_eq!((turns.next(Shown), turns.stale()), (None, false));
+    }
+
+    #[test]
+    fn who_reads_next_has_frames_of_their_own_to_wait_for() {
+        let mut turns = Turns::<()>::new();
+        let both: [fn(&mut Turns<()>); 2] = [|t| t.handed_on(), |t| t.gone(false)];
+        for ends in both {
+            for _ in 0..IN_A_ROW {
+                turns.owes(Wheel);
+                turns.keep(());
+                turns.painted();
+                assert!(turns.next(Shown).is_some());
+            }
+            turns.owes(Key);
+            assert!(!turns.waits(Place, Shown), "premise: enough was waited for");
+            ends(&mut turns);
+            assert!(turns.waits(Place, Shown));
+        }
+        // And the keys behind the one that ended it are the next one's.
+        let mut turns = Turns::new();
+        assert!(turns.early(7));
+        turns.handed_on();
+        assert_eq!((turns.next(Shown), turns.stale()), (Some(7), false));
+    }
+
+    #[test]
+    fn a_new_size_takes_the_press_that_waits_and_no_key() {
+        for (kept, stays) in [(1, None), (2, Some(2))] {
+            let mut turns = Turns::new();
+            turns.keep(kept);
+            assert!(turns.early(1));
+            turns.forget(|&e| e == 1);
+            assert_eq!(turns.next(Due), None);
+            let mut all = Vec::new();
+            while let Some(e) = turns.next(Shown) {
+                all.push(e);
+            }
+            assert_eq!(all, stays.into_iter().chain([1]).collect::<Vec<_>>());
+        }
     }
 
     #[test]

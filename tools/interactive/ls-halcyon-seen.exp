@@ -1,0 +1,229 @@
+#!/usr/bin/expect -f
+# What a reader sees while text is selected, searched, copied and pasted
+# (HALCYON-INTERACTION 4 and 12): pictures with the GUEST's cursor in them, which the
+# compositor puts on a plane of its own and no framebuffer holds.
+#
+# Image and boot, as for ls-halcyon-transcript:
+#   THYLACINE_INTERACTION_QUALIFICATION=1 THYLACINE_HALCYON_SESSION=1 \
+#     THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci --set PRIVATE_ASYNC_QUAL=y
+#   THYLACINE_INTERACTION_QUALIFICATION=1 THYLACINE_BUILD_DIR=build/kernel-private-async-qual \
+#     tools/test-interactive.sh ls-halcyon-seen
+#
+# What the run must show:
+#   - The bar's chip has a colour of its own for each of APP, NOR, VIS, CMD and INS.
+#   - The tile has the chip's colour where the mode is: a block on one character in NOR,
+#     the characters gone over in VIS, and neither while the shell has the keys.
+#   - Nora's tile shows the pasted text, and after one undo is what it was before, pixel
+#     for pixel.
+#   - The cursor's plane has the pointer, in the picture and not in the framebuffer, at the
+#     place the guest itself gives for it. It is the arrow: a tile asks for no other shape.
+# No colour is written down here: each is read off the chip, so another theme changes nothing.
+#
+# The pictures stay in build/halcyon-seen (SEEN_SCREENSHOT_DIR), for eyes.
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+set ::env(THYLACINE_GPU_RES) 1280x800
+set ::env(THYLACINE_SCALE) 100
+set ::env(THYLACINE_VNC_SOCKET) /tmp/seen-vnc-[pid].sock
+set ::env(THYLACINE_DISPLAY) vnc-unix
+set W 1280
+set H 800
+source [file join [file dirname [info script]] lib.exp]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+set dir [expr {[info exists ::env(SEEN_SCREENSHOT_DIR)] ? $::env(SEEN_SCREENSHOT_DIR) : [file join $repo build halcyon-seen]}]
+file mkdir $dir
+
+proc settle {seconds} {
+    lc_within $seconds {
+        -ex "SEEN-NEVER-PRINTED" {}
+        -re {EXTINCTION:} { lc_extinction_fail "pictures" }
+        timeout {}
+        eof { lc_fail "EOF in the pictures' scenario" }
+    }
+}
+proc inject {args} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp {*}$args} e]} { lc_fail "qmp-sendtext $args: $e" }
+}
+proc key {chord} { inject -k $chord; settle 1 }
+proc type {text} { inject $text }
+proc want {re what {seconds 30}} {
+    global expect_out
+    set got ""
+    lc_within $seconds {
+        -re $re { set got $expect_out(0,string) }
+        -re {EXTINCTION:} { lc_extinction_fail $what }
+        timeout { lc_fail "$what: not said" }
+        eof { lc_fail "EOF: $what" }
+    }
+    return $got
+}
+proc to {x y} {
+    global W H
+    inject -p "abs [expr {((2 * $x + 1) * 32767) / (2 * ($W - 1))}] [expr {((2 * $y + 1) * 32767) / (2 * ($H - 1))}]"
+    settle 1
+}
+# The bar's chip shows `mode`: where it is, for the pictures.
+proc bar {mode} {
+    global chip
+    set m [want [format {halcyond: status bar [^\r\n]* mode %s modebox \[[0-9]+ [0-9]+\]} $mode] "the bar shows $mode"]
+    regexp {modebox \[([0-9]+) ([0-9]+)\]} $m -> x w
+    set chip [list $x [expr {$x + $w}]]
+}
+# The guest's own word for where its cursor is and what it looks like. The shell asks.
+proc cursor_is {x y} {
+    type "tapestry-battery --pointer-state\n"
+    want "pointer-probe: cursor arrow 100 $x $y ready" "the guest has its pointer at $x,$y"
+    settle 1
+}
+proc tool {name args} {
+    global repo
+    if {[catch {exec python3 $repo/tools/interactive/$name {*}$args} out]} { lc_fail "$name $args: $out" }
+    return $out
+}
+# How many pixels of a box have the colour.
+proc count {png box colour} {
+    lassign [tool gfx_region.py $png {*}$box {*}$colour] off total
+    return [expr {$total - $off}]
+}
+# One picture: the framebuffer, the cursor's plane, and both as a viewer has them. Gives
+# back the chip's colour.
+proc shot {name x y} {
+    global dir chip
+    set out [file join $dir $name.png]
+    tool vnc_capture.py $::env(THYLACINE_VNC_SOCKET) $out --cursor-at $x $y
+    set f [open $out.cursor.json]; set seen [read $f]; close $f
+    if {![regexp {"visible_pixels": ([0-9]+)} $seen -> n] || $n == 0} { lc_fail "$name: the cursor's plane is empty: $seen" }
+    set apart [tool gfx_differ.py $out $out.framebuffer.png [expr {$x - 32}] [expr {$y - 32}] [expr {$x + 32}] [expr {$y + 32}]]
+    if {$apart == 0} { lc_fail "$name: the picture shows no cursor at $x,$y" }
+    set colour [lrange [tool gfx_region.py $out.framebuffer.png [lindex $chip 0] 781 [lindex $chip 1] 795] 2 4]
+    lc_step "picture $out: chip {$colour}, $apart pixels of the cursor"
+    return $colour
+}
+
+lc_boot
+if {![info exists ::env(THYLACINE_INTERACTION_QUALIFICATION)] || $::env(THYLACINE_INTERACTION_QUALIFICATION) ne "1"} {
+    puts "\nLS-CI SKIP: requires explicit THYLACINE_INTERACTION_QUALIFICATION=1 build"
+    lc_quit
+    exit 77
+}
+lc_within $lc_boot_timeout {
+    -ex "Thylacine login: " {}
+    -re {EXTINCTION:} { lc_extinction_fail "login prompt" }
+    timeout { lc_fail "no login prompt" }
+    eof { lc_fail "EOF before login" }
+}
+lc_raw_send "michael\r" "login user"
+want {password: } "the password prompt" 60
+lc_raw_send "correct-horse-battery-staple-v1\r" "login password"
+lc_within 60 {
+    -ex "login: session compositor (halcyond) spawned" {}
+    -ex "Thylacine textual shell" {
+        puts "\nLS-CI SKIP: default (ut) image -- this scenario drives the session\
+ compositor. See this scenario's header for the bake"
+        lc_quit
+        exit 77
+    }
+    -re {EXTINCTION:} { lc_extinction_fail "session start" }
+    timeout { lc_fail "no graphical session" }
+    eof { lc_fail "EOF at session start" }
+}
+want {halcyond: status bar [^\r\n]*running false panes 2} "the welcome and the shell" 60
+settle 2
+
+# The shell is the right tile of two. Its rows down to the last, where a search may leave the
+# caret, and those of them above any prompt.
+set ROWS {660 70 1260 772}
+set UPPER {660 80 1260 560}
+set X 900
+set Y 420
+set BELOW [expr {$Y + 120}]
+proc raw {name} { global dir; return [file join $dir $name.png.framebuffer.png] }
+
+# Five modes in the shell's tile.
+type "seq 1 150\n"
+settle 3
+to $X $Y
+cursor_is $X $Y
+bar APP
+set app [shot shell $X $Y]
+key "esc"
+bar NOR
+type "/75"
+bar CMD
+settle 2
+set cmd [shot search $X $Y]
+type "\n"
+bar NOR
+settle 1
+set nor [shot normal $X $Y]
+inject -p "btn left down"
+to $X $BELOW
+bar VIS
+settle 1
+set vis [shot visual $X $BELOW]
+inject -p "btn left up"
+set m [want "halcyond: session tile leaf=\[0-9\]+ selected row \[0-9\]+ column \[0-9\]+ to row \[0-9\]+ column \[0-9\]+\[\r\n\]" "the drag selects"]
+regexp {row ([0-9]+) column [0-9]+ to row ([0-9]+)} $m -> from upto
+set rows [expr {$upto - $from + 1}]
+if {$rows < 3} { lc_fail "120 pixels down selected $rows rows" }
+type " y"
+want {halcyond: session clipboard Ok\([0-9]+\)} "the clipboard has the rows"
+type "i"
+bar APP
+cursor_is $X $BELOW
+
+# The same text in Nora, and one undo.
+type "nora ~/seen.txt\n"
+want {halcyond: session tile leaf=[0-9]+ screenmode -> AltScreen} "Nora takes the tile"
+bar NOR
+settle 1
+if {[shot nora $X $BELOW] ne $nor} { lc_fail "NOR has another colour for Nora than for the shell's text" }
+type " p"
+lc_within $lc_cmd_timeout {
+    -ex "nora: clipboard pasted" {}
+    -re {nora: clipboard paste [^\r\n]+[\r\n]} { lc_fail "the paste did not land: $expect_out(0,string)" }
+    -re {EXTINCTION:} { lc_extinction_fail "pasting" }
+    timeout { lc_fail "no answer to the paste" }
+    eof { lc_fail "EOF pasting" }
+}
+settle 2
+shot nora-pasted $X $BELOW
+type "u"
+settle 2
+shot nora-undone $X $BELOW
+type "i"
+bar INS
+settle 1
+set ins [shot nora-insert $X $BELOW]
+key "esc"
+bar NOR
+type ":q!\n"
+want {nora: EXIT path=quit code=0} "Nora leaves"
+bar APP
+cursor_is $X $BELOW
+lc_pass "the guest gives the places its pointer has in the pictures"
+
+# What the pictures say.
+set all [list $app $nor $vis $cmd $ins]
+if {[llength [lsort -unique $all]] != 5} { lc_fail "two modes have one colour: APP, NOR, VIS, CMD, INS are $all" }
+lc_pass "five modes, five colours of the chip: $all"
+foreach {what name box colour least most} [list \
+    "a block of NOR's in the shell"         shell  $UPPER $nor 0 0 \
+    "a selection in the shell"              shell  $UPPER $vis 0 0 \
+    "NOR's block on one character"          normal $ROWS  $nor 60 1000 \
+    "a selection in NOR"                    normal $ROWS  $vis 0 0 \
+    "the $rows rows gone over in VIS"       visual $ROWS  $vis [expr {$rows * 60}] [expr {$rows * 1500}]] {
+    set n [count [raw $name] $box $colour]
+    if {$n < $least || $n > $most} { lc_fail "$what: $n pixels of {$colour}, not $least to $most" }
+    lc_pass "$what: $n pixels"
+}
+set landed [tool gfx_differ.py [raw nora] [raw nora-pasted] {*}$UPPER]
+if {$landed < $rows * 30} { lc_fail "the paste of $rows rows changed $landed pixels of Nora's text" }
+set left [tool gfx_differ.py [raw nora] [raw nora-undone] {*}$UPPER]
+if {$left != 0} { lc_fail "$left pixels of the paste stayed after one undo" }
+lc_pass "Nora shows the $rows rows ($landed pixels), and one undo takes every pixel back"
+
+lc_pass "seen: selection, search, modes and paste, with the guest's cursor"
+lc_quit
+exit 0

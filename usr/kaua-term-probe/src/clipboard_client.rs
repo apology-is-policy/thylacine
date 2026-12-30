@@ -7,12 +7,12 @@ use libhalcyon::{
 };
 use libthyla_rs::{fs::File, handle::Rights, *};
 pub(crate) type Result<T> = core::result::Result<T, &'static str>;
-struct Client {
+pub(crate) struct Client {
     _root: File,
     file: File,
     next: u64,
-    last_errno: i64,
-    scope: Scope,
+    pub(crate) last_errno: i64,
+    pub(crate) scope: Scope,
 }
 fn file(fd: i64) -> Result<File> {
     if fd < 0 {
@@ -23,7 +23,43 @@ fn file(fd: i64) -> Result<File> {
 }
 impl Client {
     fn connect() -> Result<Self> {
-        let addr = env::var("HALCYON_INTERACTION").ok_or("no interaction locator")?;
+        let (mut c, session) = Self::open(false)?;
+        // Foreground handoff and its observer notification are ordered on a
+        // separate channel. A stale pre-authority nomination may be Gone. Only
+        // registration retries; each attempt has a new ID and a strict bound.
+        // Never apply this policy to CommitCopy (its outcome may be unknown).
+        for attempt in 0..8 {
+            match c.register(session) {
+                Ok(()) => return Ok(c),
+                Err(_) if attempt < 7 && matches!(c.last_errno, -2 | -16) => {
+                    time::sleep(time::Duration::from_millis(20))
+                        .map_err(|_| "registration wait")?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err("registration deadline")
+    }
+    /// A connection that has said Hello, and the session: by the terminal's locator, or
+    /// by `own`, for a process with a tile. The service takes one new connection of a
+    /// process at a time, and one that was just dropped can still be the one.
+    pub(crate) fn open(own: bool) -> Result<(Self, u64)> {
+        for _ in 0..20 {
+            if let Ok(found) = Self::open_once(own) {
+                return Ok(found);
+            }
+            time::sleep(time::Duration::from_millis(50)).map_err(|_| "connection wait")?;
+        }
+        Self::open_once(own)
+    }
+    fn open_once(own: bool) -> Result<(Self, u64)> {
+        let mut addr = env::var("HALCYON_INTERACTION").ok_or("no interaction locator")?;
+        if own {
+            let at = interaction_native::parse_locator(addr.as_bytes()).ok_or("locator shape")?;
+            let service = core::str::from_utf8(at.own().service).map_err(|_| "locator text")?;
+            let token = core::str::from_utf8(at.own().token).map_err(|_| "locator text")?;
+            addr = ::alloc::format!("/srv/{service}/{token}/interaction");
+        }
         if !addr.starts_with("/srv/") {
             return Err("bad locator");
         }
@@ -50,42 +86,30 @@ impl Client {
         else {
             return Err("hello body");
         };
-        // Foreground handoff and its observer notification are ordered on a
-        // separate channel. A stale pre-authority nomination may be Gone. Only
-        // registration retries; each attempt has a new ID and a strict bound.
-        // Never apply this policy to CommitCopy (its outcome may be unknown).
-        for attempt in 0..8 {
-            let id = c.next;
-            match c.call(Request::Bind {
-                session,
-                context: 1,
-                epoch: 1,
-            }) {
-                Ok(b) => {
-                    let Response::Bound { controller } =
-                        Response::decode(&b, Operation::BindController, id)
-                            .map_err(|_| "bind reply")?
-                    else {
-                        return Err("bind body");
-                    };
-                    c.scope = Scope {
-                        session,
-                        controller,
-                        context: 1,
-                        epoch: 1,
-                    };
-                    return Ok(c);
-                }
-                Err(_) if attempt < 7 && matches!(c.last_errno, -2 | -16) => {
-                    time::sleep(time::Duration::from_millis(20))
-                        .map_err(|_| "registration wait")?;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Err("registration deadline")
+        Ok((c, session))
     }
-    fn call(&mut self, q: Request<'_>) -> Result<Vec<u8>> {
+    /// Once; a refusal's errno is in `last_errno`.
+    pub(crate) fn register(&mut self, session: u64) -> Result<()> {
+        let id = self.next;
+        let b = self.call(Request::Bind {
+            session,
+            context: 1,
+            epoch: 1,
+        })?;
+        let Response::Bound { controller } =
+            Response::decode(&b, Operation::BindController, id).map_err(|_| "bind reply")?
+        else {
+            return Err("bind body");
+        };
+        self.scope = Scope {
+            session,
+            controller,
+            context: 1,
+            epoch: 1,
+        };
+        Ok(())
+    }
+    pub(crate) fn call(&mut self, q: Request<'_>) -> Result<Vec<u8>> {
         let id = self.next;
         self.next += 1;
         self.last_errno = 0;
@@ -202,65 +226,116 @@ pub(crate) fn current() -> Result<Vec<u8>> {
 /// Replace the clipboard with `text`, in a connection of its own.
 pub(crate) fn publish(text: &[u8]) -> Result<()> {
     let mut c = Client::connect()?;
-    let (old, generation, _) = c.get()?;
-    c.call(Request::Cancel { transfer: old })?;
-    let id = c.next;
-    let b = c.call(Request::Begin {
-        scope: c.scope,
-        length: text.len() as u32,
-    })?;
-    let Response::Begun { transfer } =
-        Response::decode(&b, Operation::BeginCopy, id).map_err(|_| "begin reply")?
-    else {
-        return Err("begin body");
-    };
-    for (i, part) in text.chunks(16384).enumerate() {
-        c.call(Request::Write {
-            transfer,
-            offset: (i * 16384) as u32,
-            data: part,
-        })?;
-    }
-    let id = c.next;
-    let b = c.call(Request::Commit {
-        scope: c.scope,
-        transfer,
-        expected: generation,
-    })?;
-    if Response::decode(&b, Operation::CommitCopy, id).map_err(|_| "commit reply")?
-        != (Response::Committed {
-            generation: generation + 1,
-        })
-    {
-        return Err("commit generation");
-    }
+    c.replace(text)?;
     c.call(Request::Unbind { scope: c.scope })?;
     Ok(())
+}
+impl Client {
+    pub(crate) fn replace(&mut self, text: &[u8]) -> Result<()> {
+        let (transfer, generation) = self.staged(text)?;
+        self.commit(transfer, generation)
+    }
+    /// All of a copy but its commit.
+    pub(crate) fn staged(&mut self, text: &[u8]) -> Result<(u64, u64)> {
+        let c = self;
+        let (old, generation, _) = c.get()?;
+        c.call(Request::Cancel { transfer: old })?;
+        let id = c.next;
+        let b = c.call(Request::Begin {
+            scope: c.scope,
+            length: text.len() as u32,
+        })?;
+        let Response::Begun { transfer } =
+            Response::decode(&b, Operation::BeginCopy, id).map_err(|_| "begin reply")?
+        else {
+            return Err("begin body");
+        };
+        for (i, part) in text.chunks(16384).enumerate() {
+            c.call(Request::Write {
+                transfer,
+                offset: (i * 16384) as u32,
+                data: part,
+            })?;
+        }
+        Ok((transfer, generation))
+    }
+    pub(crate) fn commit(&mut self, transfer: u64, generation: u64) -> Result<()> {
+        let c = self;
+        let id = c.next;
+        let b = c.call(Request::Commit {
+            scope: c.scope,
+            transfer,
+            expected: generation,
+        })?;
+        if Response::decode(&b, Operation::CommitCopy, id).map_err(|_| "commit reply")?
+            != (Response::Committed {
+                generation: generation + 1,
+            })
+        {
+            return Err("commit generation");
+        }
+        Ok(())
+    }
+    /// The clipboard's text, or the errno its admission was refused with.
+    pub(crate) fn text(&mut self) -> Result<core::result::Result<Vec<u8>, i64>> {
+        let (transfer, length) = match self.get() {
+            Ok((transfer, _, length)) => (transfer, length),
+            Err(_) => return Ok(Err(self.last_errno)),
+        };
+        let mut bytes = Vec::new();
+        while bytes.len() < length {
+            let part = self.read(transfer, bytes.len(), 9000)?;
+            if part.is_empty() {
+                return Err("early snapshot EOF");
+            }
+            bytes.extend_from_slice(&part);
+        }
+        self.call(Request::Cancel { transfer })?;
+        Ok(Ok(bytes))
+    }
 }
 
 /// Bind, then ask for the clipboard. The outer result is the bind's. The inner one is
 /// the read, its errno kept so that a refusal can be told from a failure.
 pub(crate) fn read_errno() -> Result<core::result::Result<Vec<u8>, i64>> {
     let mut c = Client::connect()?;
-    let (transfer, length) = match c.get() {
-        Ok((transfer, _, length)) => (transfer, length),
-        Err(_) => return Ok(Err(c.last_errno)),
-    };
-    let mut bytes = Vec::new();
-    while bytes.len() < length {
-        let part = c.read(transfer, bytes.len(), 9000)?;
-        if part.is_empty() {
-            return Err("early snapshot EOF");
-        }
-        bytes.extend_from_slice(&part);
+    let found = c.text()?;
+    if found.is_ok() {
+        c.call(Request::Unbind { scope: c.scope })?;
     }
-    c.call(Request::Cancel { transfer })?;
+    Ok(found)
+}
+
+/// The bar shows what this program says of itself, and no longer than it is registered:
+/// it still runs when it has given that up.
+fn modes(c: &mut Client) -> Result<()> {
+    let pause = time::Duration::from_millis(700);
+    let said = [
+        (Mode::Insert, false),
+        (Mode::Visual, false),
+        (Mode::Command, false),
+        (Mode::Normal, true),
+    ];
+    for (sequence, (mode, readonly)) in (2..).zip(said) {
+        time::sleep(pause).map_err(|_| "pause")?;
+        c.call(Request::Mode {
+            scope: c.scope,
+            sequence,
+            mode,
+            readonly,
+            label: "clipboard qualification",
+        })?;
+    }
+    time::sleep(pause).map_err(|_| "pause")?;
     c.call(Request::Unbind { scope: c.scope })?;
-    Ok(Ok(bytes))
+    time::sleep(pause).map_err(|_| "pause")?;
+    // Its end would take the mode from the bar too: by here it has gone.
+    t_putstr("clipboard-probe: modes GIVEN UP\n");
+    Ok(())
 }
 
 fn test(mode: &str) -> Result<()> {
-    if !matches!(mode, "copy" | "read" | "hold" | "park") {
+    if !matches!(mode, "copy" | "read" | "hold" | "park" | "modes") {
         return Err("mode");
     }
     let mut c = Client::connect()?;
@@ -271,6 +346,9 @@ fn test(mode: &str) -> Result<()> {
         readonly: false,
         label: "clipboard qualification",
     })?;
+    if mode == "modes" {
+        return modes(&mut c);
+    }
     if mode == "park" {
         // A real foreground owner in each terminal retains its own native
         // connection, without using one of the two read-snapshot slots.
@@ -280,7 +358,15 @@ fn test(mode: &str) -> Result<()> {
             return Err("park input");
         }
         let mut output = [0u8; 24];
-        if unsafe { t_pread(c.file.as_raw_fd() as i64, output.as_mut_ptr(), output.len(), 0) } >= 0 {
+        if unsafe {
+            t_pread(
+                c.file.as_raw_fd() as i64,
+                output.as_mut_ptr(),
+                output.len(),
+                0,
+            )
+        } >= 0
+        {
             return Err("park connection survived SAK");
         }
         drop(c);
@@ -377,6 +463,8 @@ pub fn run() -> i64 {
     let mode = core::str::from_utf8(arg).unwrap_or("invalid");
     let result = if mode.starts_with("async") {
         crate::clipboard_async::test(mode)
+    } else if mode.starts_with("own") {
+        crate::own_tile::test(mode)
     } else {
         test(mode)
     };

@@ -1,0 +1,17 @@
+# textnav -- word motion over a text, once for every surface that offers it
+# (docs/HALCYON-INTERACTION-TRANSCRIPT.md section 4). Nora's buffer and
+# halcyond's transcript each say how to read their lines; the rules for `w`,
+# `W`, `e`, `b` and the word under a position live here, so the editor and the
+# transcript cannot come to disagree about what a word is.
+#
+# PURE no_std, no allocation: `cargo test -p textnav --target <host-triple>`.
+[package]
+name = "textnav"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+# The terminal's own table of characters that take no cell.
+vt = { path = "../vt" }

@@ -29,7 +29,9 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use cartoon::{Blob, Canvas, Cartoon, GlyphRef, Op};
+use cartoon::{Blob, Canvas, GlyphRef, Op};
+#[cfg(test)]
+use cartoon::Cartoon;
 use vt::{ATTR_BOLD, ATTR_ITALIC};
 
 use crate::raster::{
@@ -591,7 +593,7 @@ pub const CHROME_OBJ: u8 = 2;
 /// One laid glyph: the codepoint and the advance it was laid with (kerning
 /// folded in). NOT an atlas id: a laid block never references the atlas,
 /// so an atlas eviction invalidates no layout and laying a block out packs
-/// nothing -- `render_block` resolves the id for what it paints, and only
+/// nothing -- `paint_block` resolves the id for what it paints, and only
 /// then (the atlas working set is the painted set, never the transcript).
 /// The whole-pixel width the sub-pixel pen lays a run of chars at: the
 /// SAME accumulation the lay loop performs (1/256 px, one whole division
@@ -723,11 +725,14 @@ pub struct LaidLine {
     pub glyphs: Vec<LaidGlyph>,
     pub cut: Cut,
     /// Source addressing for selection: the block item this visual line
-    /// came from (usize::MAX = layout furniture), and the table row when
-    /// the item is a table (usize::MAX for a plain line). Wrapped lines
-    /// share their item's address -- selection is row-wise over items.
+    /// came from (usize::MAX = layout furniture), and its row in a table or a
+    /// `pre` (usize::MAX for a plain line). Wrapped lines share the address.
     pub src_item: usize,
     pub src_row: usize,
+    /// Where a position stands on a line that laid no glyph: the text inset.
+    pub x0: i32,
+    /// Its source row does not go on below it.
+    pub last: bool,
 }
 
 impl LaidLine {
@@ -848,7 +853,7 @@ impl Chrome {
 /// A laid inline image (I-47 inline media): one placement of a raster in
 /// `LaidBlock::blobs` at its block-relative top-left, shown at that raster's
 /// size. Built in `layout_block` (letterbox + resample), blitted in
-/// `render_block` via `cartoon::Op::Image`.
+/// `paint_block` via `cartoon::Op::Image`.
 pub struct LaidImage {
     pub blob: usize,
     pub x: i32,
@@ -864,7 +869,8 @@ pub struct Piece {
     pub col: usize,
     pub y: i32,
     pub h: i32,
-    pub picture: bool,
+    /// Of a picture, its left edge and its width.
+    pub picture: Option<(i32, i32)>,
 }
 
 /// Which of a block's rows a layout keeps, in pixels from the block's top. Every row is laid and counts
@@ -877,11 +883,6 @@ pub enum View {
     /// Every line, and no picture, which can be taller than any view: a block
     /// that shows one vouches for none of its rows (`LaidBlock::keeps`).
     Text,
-    /// No line and no picture, but where every row lies (`LaidBlock::place_of`).
-    Places,
-    /// The same of one row, of all of an item's for `usize::MAX`: a frame has no
-    /// memory for the places of a long block's.
-    Place(usize, usize),
 }
 
 impl View {
@@ -894,25 +895,13 @@ impl View {
         match self {
             View::Rows(top, bottom) => y < bottom && end > top,
             View::Text => true,
-            View::Places | View::Place(..) => false,
         }
-    }
-
-    /// The row whose place is kept, if that of row `row` of `item` is.
-    fn places(self, item: usize, row: usize) -> Option<(u32, u32)> {
-        let of = match self {
-            View::Places => row,
-            View::Place(i, r) if i == item && (r == usize::MAX || r == row) => r,
-            _ => return None,
-        };
-        (item != usize::MAX).then_some((item as u32, of as u32))
     }
 
     fn ends_below_its_top(self, end: i32) -> bool {
         match self {
             View::Rows(top, _) => end > top,
             View::Text => true,
-            View::Places | View::Place(..) => false,
         }
     }
 }
@@ -925,8 +914,6 @@ pub struct LaidBlock {
     pub kept: (i32, i32),
     /// Where the source row asked for lies, kept or not: y and height (`laid_line_for`).
     pub row: Option<(i32, i32)>,
-    /// Of `View::Places` and `View::Place`, in the order of the rows.
-    places: Vec<Place>,
     /// The first line or picture that ends below the view's top, kept or not. An exit badge is neither.
     pub first: Option<Piece>,
     /// The pictures that show, and the one that the row asked for is shown as.
@@ -943,25 +930,7 @@ pub struct LaidBlock {
     pub images: Vec<LaidImage>,
 }
 
-/// Where a source row lies, all its lines and pictures: from `top` to before `end`.
-struct Place {
-    item: u32,
-    row: u32,
-    top: i32,
-    end: i32,
-}
-
 impl LaidBlock {
-    /// What `row` is of a layout that was asked for this one, of a layout of `View::Places`
-    /// or of this one's `View::Place`.
-    pub fn place_of(&self, item: usize, row: usize) -> Option<(i32, i32)> {
-        let (item, all, row) = (item as u32, row == usize::MAX, row as u32);
-        let from = self.places.partition_point(|p| p.item < item || p.item == item && !all && p.row < row);
-        let mut of = self.places[from..].iter().take_while(|p| p.item == item && (all || p.row == row));
-        let first = of.next()?;
-        Some((first.top, of.last().unwrap_or(first).end - first.top))
-    }
-
     /// The size a placement shows at: its raster's, resampled to it once.
     pub fn image_size(&self, img: &LaidImage) -> (u32, u32) {
         let b = &self.blobs[img.blob];
@@ -1180,7 +1149,6 @@ struct LineBuilder<'a> {
     /// The source row asked for, and where it lies so far: top and end.
     row: Option<(usize, usize)>,
     row_at: Option<(i32, i32)>,
-    places: Vec<Place>,
     first: Option<Piece>,
     pictures: Vec<Piece>,
     /// How far a line's ink can lie outside its box, px.
@@ -1242,7 +1210,6 @@ impl<'a> LineBuilder<'a> {
             view,
             row,
             row_at: None,
-            places: Vec::new(),
             first: None,
             pictures: Vec::new(),
             // A heading's content box is under twice its size, the others' too.
@@ -1274,36 +1241,45 @@ impl<'a> LineBuilder<'a> {
     }
 
     /// A line or a picture of the row being laid has its place.
-    fn place(&mut self, y: i32, h: i32, picture: bool) {
+    fn place(&mut self, y: i32, h: i32, picture: Option<(i32, i32)>) {
         let ((item, row), end) = (self.src, y.saturating_add(h));
         let asked = self.row.is_some_and(|(i, r)| i == item && (r == usize::MAX || r == row));
         if asked {
             let top = self.row_at.map_or(y, |at| at.0);
             self.row_at = Some((top, end));
         }
-        if let Some((item, row)) = self.view.places(item, row) {
-            match self.places.last_mut().filter(|p| (p.item, p.row) == (item, row)) {
-                Some(p) => p.end = end,
-                None => self.places.push(Place { item, row, top: y, end }),
-            }
-        }
         let col = self.segs.first().map_or(0, |s| s.src_col as usize);
         let at = Piece { item, row, col, y, h, picture };
         if item != usize::MAX && self.first.is_none() && self.view.ends_below_its_top(end) {
             self.first = Some(at);
         }
-        if picture && (asked || self.shows(y, end)) {
+        if picture.is_some() && (asked || self.shows(y, end)) {
             self.pictures.push(at);
         }
     }
 
     /// Keep the line under construction, or let it go.
     fn line(&mut self, y: i32, h: i32, baseline: i32, ink: (i32, i32)) {
-        self.place(y, h, false);
+        self.place(y, h, None);
         let (item, row) = self.src;
+        if let Some(l) = self.lines.last_mut().filter(|l| (l.src_item, l.src_row) == self.src) {
+            l.last = false;
+        }
         if self.row == Some(self.src) || self.line_shows(y, h) {
             let (segs, glyphs) = (self.segs.to_vec(), self.glyphs.to_vec());
-            self.lines.push(LaidLine { y, h, baseline, ink, segs, glyphs, cut: self.cut, src_item: item, src_row: row });
+            self.lines.push(LaidLine {
+                y,
+                h,
+                baseline,
+                ink,
+                segs,
+                glyphs,
+                cut: self.cut,
+                src_item: item,
+                src_row: row,
+                x0: self.x0,
+                last: true,
+            });
         }
         self.segs.clear();
         self.glyphs.clear();
@@ -2219,12 +2195,12 @@ fn lay_inline_image<'a>(lb: &mut LineBuilder<'a>, left: i32, right: i32, cached:
     let avail = (right - left).max(1);
     let (dw, dh) = letterbox(from.0 as i32, from.1 as i32, avail, i32::MAX);
     if dw > 0 && dh > 0 && !argb.is_empty() {
-        let y = lb.y();
+        let (x, y) = (left + (avail - dw) / 2, lb.y());
         if lb.shows(y, y.saturating_add(dh)) {
             let to = (dw as u32, dh as u32);
-            lb.images.push(Placed { cached, argb, from, to, x: left + (avail - dw) / 2, y });
+            lb.images.push(Placed { cached, argb, from, to, x, y });
         }
-        lb.place(y, dh, true);
+        lb.place(y, dh, Some((x, dw)));
         lb.advance(dh);
     }
 }
@@ -2311,7 +2287,7 @@ pub(crate) fn layout_flow(blocks: &[&Block], width: i32, sheet: &Sheet, gs: &mut
 /// `view` says which rows of it stay; the height and what it leaves to the next
 /// block are the same for each. `row` is a source row (`LaidLine`'s item and
 /// row) whose place is wanted, and which stays whole wherever it is; of a whole
-/// `pre` (row MAX, one unit in a selection) the place alone.
+/// `pre` (row MAX) the place alone.
 #[allow(clippy::too_many_arguments)]
 pub fn lay<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut GlyphSource,
     media: Option<&'a crate::inlinecache::InlineCache>, from: &Edge, lead: &'a Lead, badge: Option<i64>,
@@ -2770,13 +2746,12 @@ pub fn lay_again<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &mut GlyphS
             (blobs, images, (top, end))
         }
         View::Text if lb.images.is_empty() => (Vec::new(), Vec::new(), (i32::MIN, i32::MAX)),
-        View::Text | View::Places | View::Place(..) => (Vec::new(), Vec::new(), (0, 0)),
+        View::Text => (Vec::new(), Vec::new(), (0, 0)),
     };
     let laid = LaidBlock {
         height: lb.y(),
         kept,
         row: lb.row_at.map(|(top, end)| (top, end - top)),
-        places: lb.places,
         first: lb.first,
         pictures: lb.pictures,
         lines: lb.lines,
@@ -2929,7 +2904,7 @@ fn lay_exit_badge(lb: &mut LineBuilder, code: i64, sheet: &Sheet, gs: &mut Glyph
         obj: 0,
         hdr: 0,
     };
-    let cells: Vec<TCell> = text.chars().map(|ch| TCell { ch, style: 0 }).collect();
+    let cells: Vec<TCell> = text.chars().map(|ch| TCell { ch, style: 0, rest: false }).collect();
     // A synthetic span: bypass the block style table (the badge is layout
     // furniture, not content -- selection never addresses it).
     let saved = lb.width;
@@ -2985,28 +2960,18 @@ fn lay_exit_badge(lb: &mut LineBuilder, code: i64, sheet: &Sheet, gs: &mut Glyph
     lb.break_line(gs);
 }
 
-/// Lay the OPEN block's un-frozen tail line (the prompt under the
-/// cursor). Cells reference the open block's style table, so both come
-/// in; the temp block is layout furniture (never cached, id-less).
-pub fn layout_pending(
-    cells: &[TCell],
-    styles: &[Style],
-    width: i32,
-    sheet: &Sheet,
-    gs: &mut GlyphSource,
-) -> LaidBlock {
-    gs.set_kerning(sheet.kerning);
-    // The pending line IS the prompt under the cursor (the console flow), so
-    // it takes the prompt class -- never the raw mono of an un-annotated
-    // foreign block.
-    let b = Block::passing(
+/// The OPEN block's un-frozen tail line (the prompt under the cursor) as a
+/// block of its own. Cells reference the open block's style table, so both
+/// come in. It is the prompt under the cursor (the console flow), so it takes
+/// the prompt class -- never the raw mono of an un-annotated foreign block.
+pub fn pending_block(cells: &[TCell], styles: &[Style]) -> Block {
+    Block::passing(
         BlockKind::Prompt,
         alloc::vec![Item::Line(crate::transcript::Line::plain(cells.to_vec()))],
         styles.to_vec(),
         Vec::new(),
         styles.iter().any(|s| s.annotated()),
-    );
-    layout_block(&b, width, sheet, gs)
+    )
 }
 
 /// The cursor's pixel position on a laid single-item block: the x of
@@ -3070,9 +3035,9 @@ pub fn caret_in_block(
 /// The visual span (block-relative y, height) of one source row -- a Line
 /// item, one row of a table, one line of a pre -- across its (possibly
 /// wrapped) laid lines, or of the picture it is shown as. `row == usize::MAX` names the whole item (a Line's
-/// only row; every line of a pre, the one selectable unit `select::flatten`
-/// makes of it). None when the row laid nothing.
-pub fn laid_line_for(laid: &LaidBlock, item: usize, row: usize) -> Option<(i32, i32)> {
+/// only row, every line of a pre). None when the row laid nothing.
+#[cfg(test)]
+pub(crate) fn laid_line_for(laid: &LaidBlock, item: usize, row: usize) -> Option<(i32, i32)> {
     let lines = laid.lines.iter().map(|l| (l.src_item, l.src_row, l.y, l.h));
     let pictures = laid.pictures.iter().map(|p| (p.item, p.row, p.y, p.h));
     let mut y0: Option<i32> = None;
@@ -3086,7 +3051,7 @@ pub fn laid_line_for(laid: &LaidBlock, item: usize, row: usize) -> Option<(i32, 
     y0.map(|y| (y, y1 - y))
 }
 
-/// Emit a laid block into the cartoon at (0, y0): background rects first,
+/// Paint a laid block at (0, y0): background rects first,
 /// then glyph runs (paint order is the op order). The glyph ids are
 /// resolved HERE, for the glyphs this call paints (rasterized + packed on
 /// first use): the laid block carries codepoints and advances only, so the
@@ -3094,14 +3059,15 @@ pub fn laid_line_for(laid: &LaidBlock, item: usize, row: usize) -> Option<(i32, 
 /// invalidates nothing laid. A glyph the atlas refuses (the page cap) or
 /// cannot serve paints blank with its laid advance kept -- the line's
 /// geometry never moves with the atlas.
-pub fn render_block(cart: &mut Cartoon, laid: &LaidBlock, y0: i32, gs: &mut GlyphSource) {
-    paint_block(&mut Canvas::list(cart), laid, y0, gs)
-}
-
-/// The same, onto a frame's canvas.
 pub fn paint_block(to: &mut Canvas<'_>, laid: &LaidBlock, y0: i32, gs: &mut GlyphSource) {
     paint_ground(to, laid, y0, gs);
     paint_over(to, laid, y0, gs);
+}
+
+/// The same, into a display list.
+#[cfg(test)]
+pub(crate) fn render_block(cart: &mut Cartoon, laid: &LaidBlock, y0: i32, gs: &mut GlyphSource) {
+    paint_block(&mut Canvas::list(cart), laid, y0, gs)
 }
 
 fn paint_rects(to: &mut Canvas<'_>, rects: impl Iterator<Item = RectSpec>, y0: i32, gs: &GlyphSource) {
@@ -3111,16 +3077,14 @@ fn paint_rects(to: &mut Canvas<'_>, rects: impl Iterator<Item = RectSpec>, y0: i
     }
 }
 
-/// The grounds of a laid block's islands, with their gutter rules. A selection's
-/// bands go over them and under `paint_over`: an island's ground is as wide as
-/// its text, and would hide them.
-pub fn paint_ground(to: &mut Canvas<'_>, laid: &LaidBlock, y0: i32, gs: &GlyphSource) {
+/// The grounds of a laid block's islands, with their gutter rules.
+fn paint_ground(to: &mut Canvas<'_>, laid: &LaidBlock, y0: i32, gs: &GlyphSource) {
     paint_rects(to, laid.grounds(), y0, gs);
 }
 
 /// The rest of a laid block: what its runs wear, its hairlines, its text and its
 /// images, which leave the canvas with it.
-pub fn paint_over(to: &mut Canvas<'_>, laid: &LaidBlock, y0: i32, gs: &mut GlyphSource) {
+fn paint_over(to: &mut Canvas<'_>, laid: &LaidBlock, y0: i32, gs: &mut GlyphSource) {
     paint_rects(to, laid.worn(), y0, gs);
     let mut refs: Vec<GlyphRef> = Vec::new();
     for line in laid.lines.iter() {
@@ -3201,7 +3165,8 @@ pub(crate) fn paint_glyphs(
 /// the whole history on every keystroke once the transcript outgrew it --
 /// the atlas F1 shape on the layout axis.
 pub struct LayoutCache {
-    map: BTreeMap<u64, (i32, u32, LaidBlock)>,
+    /// By block: the width, the sheet's generation and `Block::rev` it was laid for.
+    map: BTreeMap<u64, ((i32, u32, u32), LaidBlock)>,
     misses: u64,
 }
 
@@ -3214,13 +3179,13 @@ impl LayoutCache {
     }
 
     pub fn get(&mut self, b: &Block, width: i32, sheet: &Sheet, gs: &mut GlyphSource) -> &LaidBlock {
-        let hit = matches!(self.map.get(&b.id), Some(e) if e.0 == width && e.1 == sheet.gen);
-        if !hit {
+        let key = (width, sheet.gen, b.rev);
+        if self.map.get(&b.id).is_none_or(|e| e.0 != key) {
             self.misses += 1;
             let laid = layout_block(b, width, sheet, gs);
-            self.map.insert(b.id, (width, sheet.gen, laid));
+            self.map.insert(b.id, (key, laid));
         }
-        &self.map.get(&b.id).unwrap().2
+        &self.map.get(&b.id).unwrap().1
     }
 
     /// Layouts computed so far (every miss). A repeat walk over a warm
@@ -3373,7 +3338,7 @@ pub(crate) mod tests {
 
     fn block_of(atoms: &[Atom]) -> Block {
         use crate::transcript::{Line, TableModel};
-        let cells = |s: &str, style: u16| s.chars().map(|ch| TCell { ch, style }).collect::<Vec<_>>();
+        let cells = |s: &str, style: u16| s.chars().map(|ch| TCell { ch, style, rest: false }).collect::<Vec<_>>();
         let plain = Style { fg: 0x111111, bg: daylight_sheet(100).ground, attrs: 0, em: 0, obj: 0, hdr: 0 };
         let line = |s: &str, style: u16, class: LineClass| Item::Line(Line { cells: cells(s, style), class, episode: 0 });
         let mut items: Vec<Item> = Vec::new();
@@ -3518,29 +3483,20 @@ pub(crate) mod tests {
                             let (top, end) = match view {
                                 View::Rows(top, end) => (top, end),
                                 View::Text => (0, h),
-                                View::Places | View::Place(..) => (0, 0),
                             };
                             let (got, want) = (seen(&v, top, end, 0), seen(&full, top, end, 0));
                             assert_eq!(got.0, want.0, "{at}, {view:?}");
                             assert!(view == View::Text || got.1 == want.1, "{at}, {view:?}");
                             some += usize::from(v.lines.len() < full.lines.len() && !v.lines.is_empty());
                         }
-                        let (places, left) = part(View::Places, None);
-                        assert_eq!((places.height, &left), (h, &to), "{at}, places");
-                        assert!(places.lines.is_empty() && places.images.is_empty() && (h == 0 || !places.keeps(0, h)), "{at}, places");
-                        tall += places.places.iter().filter(|p| full.lines.iter().filter(|l| p.top <= l.y && l.y < p.end).count() > 1).count();
                         for item in 0..b.items.len() {
                             for row in 0..=b.items[item].flat_rows() {
                                 let v = part(View::NONE, Some((item, row))).0;
-                                assert_eq!(places.place_of(item, row), v.row, "{at}, item {item}, row {row}: its place");
-                                let (one, left) = part(View::Place(item, row), Some((item, 0)));
-                                assert_eq!((one.place_of(item, row), one.height, &left), (v.row, h, &to), "{at}, item {item}, row {row}: its place alone");
-                                assert!(one.places.len() < 2 && one.row == part(View::NONE, Some((item, 0))).0.row, "{at}, item {item}, row {row}: beside another");
+                                assert_eq!(v.row, laid_line_for(&full, item, row), "{at}, item {item}, row {row}: its place");
                             }
+                            tall += usize::from(full.lines.iter().filter(|l| (l.src_item, l.src_row) == (item, usize::MAX)).count() > 1);
                             let (v, left) = part(View::NONE, Some((item, usize::MAX)));
-                            assert_eq!(places.place_of(item, usize::MAX), v.row, "{at}, item {item}: its place");
-                            let all = part(View::Place(item, usize::MAX), None).0;
-                            assert!(all.place_of(item, usize::MAX) == v.row && all.places.len() < 2, "{at}, item {item}: its place alone");
+                            assert_eq!(v.row, laid_line_for(&full, item, usize::MAX), "{at}, item {item}: its place");
                             assert_eq!((v.height, &left), (h, &to), "{at}, item {item}");
                             assert_eq!(v.row.is_none(), b.items[item].flat_rows() == 0, "{at}, item {item}: a row has its place");
                         }
@@ -3563,7 +3519,7 @@ pub(crate) mod tests {
             for headed in [false, true] {
                 let part = |rows: &[Atom], id: u64, headed: bool| {
                     let mut b = Block { id, ..block_of(rows) };
-                    if let Some(Item::Table(t)) = b.items.last_mut() {
+                    if let Some(Item::Table(t)) = Rc::make_mut(&mut b.items).last_mut() {
                         t.cols = Vec::from(if headed { &b"lr"[..] } else { &b"ll"[..] });
                         t.hdr = headed;
                     }
@@ -3571,7 +3527,7 @@ pub(crate) mod tests {
                 };
                 let a = part(&[Row("a wide name", "1"), Row("b", "wide too")], 1, headed);
                 let mut b = part(&[Row("c", "2"), Row("d", "3")], 2, false);
-                if let Some(Item::Table(t)) = b.items.last_mut() {
+                if let Some(Item::Table(t)) = Rc::make_mut(&mut b.items).last_mut() {
                     t.cols = Vec::from(if headed { &b"lr"[..] } else { &b"ll"[..] });
                 }
                 let whole = part(&[Row("a wide name", "1"), Row("b", "wide too"), Row("c", "2"), Row("d", "3")], 3, headed);
@@ -3909,6 +3865,28 @@ pub(crate) mod tests {
         let _ = cache.get(b, 120, &sheet, &mut g);
         cache.evict_missing(&|_| false);
         assert!(cache.is_empty());
+    }
+
+    /// The exit of a command can come behind the output it closes, which has
+    /// been painted by then.
+    #[test]
+    fn a_block_that_changed_since_it_was_laid_is_laid_anew() {
+        let mut t = Transcript::new(daylight());
+        let mut buf = Vec::new();
+        wire::open(&mut buf, BOp::Zone, &[("k", "output")]);
+        buf.extend_from_slice(b"no such file\n");
+        wire::close(&mut buf, BOp::Zone);
+        t.feed(&buf);
+        let (sheet, mut g, mut cache) = (daylight_sheet(100), gs(), LayoutCache::new());
+        let h = cache.get(&t.frozen_blocks()[0], 300, &sheet, &mut g).height;
+        let still = t.still();
+        let mut buf = Vec::new();
+        wire::point(&mut buf, BOp::Mark, &[("k", "exit"), ("code", "1")]);
+        t.feed(&buf);
+        assert_eq!(t.frozen_blocks()[0].failed(), Some(1), "premise: it lands on the ended block");
+        assert!(cache.get(&t.frozen_blocks()[0], 300, &sheet, &mut g).height > h, "its badge shows");
+        assert_eq!(cache.get(&still.frozen_blocks()[0], 300, &sheet, &mut g).height, h, "not for who read before");
+        assert_eq!(cache.len(), 1);
     }
 
     #[test]

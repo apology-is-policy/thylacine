@@ -22,6 +22,34 @@ proc capture {name} {
     lc_step "captured $out"
     return $out
 }
+proc press {said} {
+    global repo qmp
+    switch -- $said {
+        "own PRESS" { return [key "a"] }
+        "own MODIFIER" { return [key "meta_l"] }
+        "own HELD" { return [key "ret*110"] }
+    }
+    foreach op [list "abs [lrange $said 2 3]" {btn left down} {btn left up}] {
+        if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp -p $op} e]} { lc_fail $e }
+    }
+}
+# A program with tiles of its own asks for a key or a click where it wants the clipboard.
+# One pattern for both lines: what comes first is what it matches.
+proc own_expect {token what} {
+    lc_within 60 {
+        -re "clipboard-probe: (own PRESS|own MODIFIER|own HELD|own CLICK \[0-9]+ \[0-9]+|$token)\[\r\n]" {
+            set said $expect_out(1,string)
+            if {$said ne $token} { press $said; exp_continue }
+            lc_step "saw: $what"
+        }
+        -re {EXTINCTION:} { lc_extinction_fail $what }
+        -re {clipboard-probe: FAIL [^\r\n]*[\r\n]|login: session ended[^\r\n]*[\r\n]} {
+            lc_fail "$what: [string trim $expect_out(0,string)]"
+        }
+        timeout { lc_fail "no \[$token\]: $what" }
+        eof { lc_fail "EOF: $what" }
+    }
+}
 proc colour_count {png} {
     global repo
     return [exec python3 $repo/tools/interactive/gfx_media.py $png]
@@ -82,6 +110,55 @@ after 500
 type "kaua-term-probe --clipboard read\n"
 lc_expect "clipboard-probe: read PASS" "second process reads published clipboard"
 after 500
+# The bar shows what the focused program reports, until it gives its registration up.
+proc bar_shows {table} {
+    foreach {shown readonly} $table {
+        set line [format {halcyond: status bar [^\r\n]* mode %s modebox \[[0-9]+ [0-9]+\] readonly %s[\r\n]} $shown $readonly]
+        lc_within 15 {
+            -re $line { lc_step "the bar shows $shown, read only $readonly" }
+            -re {clipboard-probe: (FAIL )?(own-)?modes[^\r\n]*[\r\n]} { lc_fail "no $shown (read only $readonly): [string trim $expect_out(0,string)]" }
+            -re {EXTINCTION:} { lc_extinction_fail "the mode $shown" }
+            timeout { lc_fail "the bar did not show $shown (read only $readonly)" }
+            eof { lc_fail "EOF at the mode $shown" }
+        }
+    }
+}
+type "kaua-term-probe --clipboard modes\n"
+bar_shows {NOR false INS false VIS false CMD false NOR true APP false}
+lc_expect "clipboard-probe: modes PASS" "the bar shows the mode a program reports, and drops it with the registration"
+after 500
+# The same for a program in its own tiles: in the first; behind the terminal; in the
+# second, what it said meanwhile; in the first again; without a registration.
+type "kaua-term-probe --clipboard own-modes\n"
+bar_shows {INS false APP false VIS true NOR false APP false}
+lc_expect "clipboard-probe: own-modes PASS" "the bar shows a program's mode at its own tiles while one of them has the focus"
+after 500
+type "kaua-term-probe --clipboard own\n"
+own_expect "own TILES" "a program copies and pastes in its own two tiles after a key or a click there, and in none that is not"
+own_expect "own PASS" "its registration ended with its last tile"
+after 500
+type "kaua-term-probe --clipboard own-storm\n"
+set merged 0
+lc_within 60 {
+    -re {(?:tapestryd: ordered stream|clipboard-probe): (\d+ records merged|own PRESS|own-storm PASS)[\r\n]} {
+        set said $expect_out(1,string)
+        if {$said eq "own PRESS"} { press $said }
+        regexp {^(\d+) records} $said -> merged
+        if {$said ne "own-storm PASS"} { exp_continue }
+    }
+    -re {EXTINCTION:|clipboard-probe: FAIL own-(?:storm|flap)[^\r\n]*[\r\n]|login: session ended[^\r\n]*[\r\n]} {
+        if {$expect_out(0,string) eq "EXTINCTION:"} { lc_extinction_fail "the focus goes to and fro" }
+        lc_fail "the focus goes to and fro: [string trim $expect_out(0,string)]"
+    }
+    timeout { lc_fail "no end of the focus going to and fro" }
+    eof { lc_fail "EOF: the focus goes to and fro" }
+}
+if {$merged < 64} { lc_fail "the storm was no faster than the session reads: $merged records merged" }
+lc_pass "the focus goes to and fro faster than it can be told ($merged records merged), and the session and a registration stand it"
+after 500
+type "kaua-term-probe --clipboard copy\n"
+lc_expect "clipboard-probe: copy PASS" "the value for the hold"
+after 500
 type "kaua-term-probe --clipboard hold\n"
 lc_expect "clipboard-probe: SAK READY" "live read snapshot ready for cancellation"
 capture clipboard-held
@@ -92,6 +169,13 @@ lc_expect "corvus: imperium: SAK with nothing pending" "trusted episode complete
 after 1500
 key "ret"
 lc_expect "clipboard-probe: hold PASS" "old connection retired; fresh binding after SAK reads intact clipboard"
+after 500
+type "kaua-term-probe --clipboard own-hold\n"
+own_expect "own SAK READY" "a program with a tile of its own is registered when secure attention comes"
+key "ctrl+alt+f10"
+key "ret"
+lc_expect "corvus: imperium: SAK with nothing pending" "second trusted episode completed"
+own_expect "own-hold PASS" "its connection is retired; it registers again, is refused by the key from before, and reads after the next"
 capture clipboard-restored
 lc_pass "native clipboard: two process identities, fragmented20KiB, physical F10 cancellation and reconnect"
 lc_quit

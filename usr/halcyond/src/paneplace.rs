@@ -49,8 +49,8 @@ use halcyond::application::{Application, Context as AppContext, WriteResult};
 use halcyond::controllers::Peer;
 use halcyond::servicepool::{Pool, Connection, CONNECTION_SLOTS};
 use libhalcyon::interaction_wire::Failure;
-use halcyond::inlineaccum::{AccumStep, ImageLimits, PlaceAccum};
-use halcyond::paneroute::{self, Node, Quiet, Route, Routes};
+use halcyond::inlineaccum::{AccumStep, ImageLimits, PlaceAccum, Room};
+use halcyond::paneroute::{self, Door, Node, Quiet, Route, Routes};
 use libthyla_rs::ninep as p9;
 use libthyla_rs::{
     t_close, t_getuid, t_open, t_srv_accept, t_srv_peer, t_walk_create, TPollFd, TSrvPeerInfo,
@@ -65,6 +65,8 @@ const ACTIVE_CONNECTIONS: usize = if cfg!(feature="interaction-qualification") {
 /// The compositor divides its image residual by this count. Promotion must
 /// succeed before a media request can allocate its first accumulator.
 pub const MAX_CONNS: usize = 2;
+/// How often the owner asks whether a peer that hung up is still alive, while its image waits.
+const HUNG_LOOK_NS: u64 = 100_000_000;
 const P9_VERSION: &[u8] = b"9P2000.L";
 /// STATX_SIZE -- ninep exports MODE/NLINK/UID/GID but not SIZE.
 const P9_GETATTR_SIZE: u64 = 0x200;
@@ -96,6 +98,9 @@ fn qid_of(node: Node) -> p9::Qid {
         Node::Dir(t) => (p9::P9_QTDIR, fold(t) | 1),
         Node::Place(t) => (p9::P9_QTFILE, fold(t) | 2),
         Node::Interaction(t) => (p9::P9_QTFILE, fold(t) | 3),
+        // The class the root has, where no token's qid falls.
+        Node::Own => (p9::P9_QTDIR, 4),
+        Node::OwnInteraction => (p9::P9_QTFILE, 8),
     };
     p9::Qid {
         kind,
@@ -110,13 +115,13 @@ fn mode_of(node: Node) -> u32 {
         // passes; `place` is world-readable and -writable so the pane's `view`
         // may read its limit and write a raster. The gate is the peer principal
         // at accept; the token routes.
-        Node::Root | Node::Dir(_) => S_IFDIR | 0o555,
-        Node::Place(_) | Node::Interaction(_) => S_IFREG | 0o666,
+        Node::Root | Node::Dir(_) | Node::Own => S_IFDIR | 0o555,
+        Node::Place(_) | Node::Interaction(_) | Node::OwnInteraction => S_IFREG | 0o666,
     }
 }
 
 fn is_dir(node: Node) -> bool {
-    matches!(node, Node::Root | Node::Dir(_))
+    matches!(node, Node::Root | Node::Dir(_) | Node::Own)
 }
 
 /// A raster fully received on a pane's place channel, TAGGED with the tile leaf
@@ -145,15 +150,18 @@ enum Disp {
     Fatal,
     Park(u64),
     Cancel(u64, usize),
+    Wait,
 }
 
 /// The live place-path budget for one service pass (F2/F5): the per-image pixel
-/// cap, the bytes the OTHER connections have already reserved, and the total
+/// cap, the bytes the OTHER connections have already reserved, those of the finished
+/// images that the UI has yet to take, the places left for more of these, and the total
 /// residual ceiling. Bundled so it threads as one argument.
 #[derive(Copy, Clone)]
 struct Budget {
     limits: ImageLimits,
     others_reserved: usize,
+    finished_bytes: usize,
     residual_bytes: u64,
     completion_slots: usize,
 }
@@ -172,6 +180,11 @@ struct Conn {
     charged: bool,
     file: File,
     ready: i16,
+    /// What the last request was judged by: the mailbox's `turn`, and what the other
+    /// connections had reserved.
+    judged: (u64, usize),
+    /// The peer hung up while its first request waits.
+    hung: bool,
     stream: Stream,
     protocol: Protocol,
 }
@@ -183,16 +196,33 @@ impl Conn {
         Ok(Self {
             id, peer, charged: false, file,
             ready: 0,
+            judged: (0, 0),
+            hung: false,
             stream: Stream::new(),
             protocol,
         })
     }
-    fn runnable(&self) -> bool {
+    /// `turn`: the mailbox's now. `others`: what the other connections have reserved.
+    fn runnable(&self, turn: u64, others: usize) -> bool {
+        if self.stream.waits() {
+            return self.judged.0 != turn || others < self.judged.1;
+        }
         self.stream.runnable() || self.protocol.pending.is_some_and(|p|
             self.stream.resume_available(p.ticket) && self.protocol.application.as_ref()
                 .is_some_and(|a| a.answer_status(p.fid) != Err(Failure::Busy)))
     }
+    /// Poll would say of it for good that the peer hung up.
+    fn unpolled(&self) -> bool {
+        self.hung && self.stream.waits()
+    }
+    fn peer_lives(&self) -> bool {
+        sample_peer(self.file.as_raw_fd() as i64, self.peer.connection) == Some(self.peer)
+    }
     fn events(&self) -> i16 {
+        // Nothing is read behind a frame that waits, and what came would wake the poll for good.
+        if self.stream.waits() {
+            return 0;
+        }
         match self.stream.interest() {
             Interest::Read => T_POLLIN,
             Interest::Write => T_POLLOUT,
@@ -211,7 +241,7 @@ impl Conn {
     ) -> bool {
         let fd = self.file.as_raw_fd() as i64;
         let mut reply = Reply {
-            id: self.id, charged: &mut self.charged, pool,
+            id: self.id, charged: &mut self.charged, judged: &mut self.judged, pool,
             fd, accepted: self.peer,
             app_context: seat.map(|s| s.context(self.peer)),
             protocol: &mut self.protocol,
@@ -237,6 +267,7 @@ impl Conn {
 struct Reply<'a> {
     id: Connection,
     charged: &'a mut bool,
+    judged: &'a mut (u64, usize),
     pool: &'a mut Pool,
     fd: i64,
     accepted: Peer,
@@ -269,29 +300,36 @@ impl Handler for Reply<'_> {
             if m.failed {
                 return Err(());
             }
+            *self.judged = (m.turn, self.other_accums);
             (
                 m.routes,
                 Budget {
                     limits: m.limits,
-                    others_reserved: self.other_accums
-                        + m.completed
-                            .iter()
-                            .flatten()
-                            .map(|i| i.argb.len() * 4)
-                            .sum::<usize>(),
+                    others_reserved: self.other_accums,
+                    finished_bytes: m.completed.iter().flatten().map(|i| i.argb.len() * 4).sum::<usize>(),
                     residual_bytes: m.residual,
                     completion_slots: m.completed.iter().filter(|s| s.is_none()).count(),
                 },
             )
         };
+        if let Some(a) = self.protocol.application.as_mut() {
+            let place = *self.charged || a.holder().is_none_or(|h| self.pool.place(h).is_ok());
+            a.may_register(place);
+        }
         let result = self.protocol.dispatch_with(frame, hdr, self.out, &routes, budget,
             self.diag, self.app_context.as_mut(), input_capacity);
+        if *self.charged && self.protocol.class == Class::Control
+            && self.protocol.application.as_ref().is_some_and(|a| a.unregistered()) {
+            self.pool.demote_control(self.id, libthyla_rs::time::monotonic_ns()).map_err(|_| ())?;
+            *self.charged = false;
+        }
         if !*self.charged && self.protocol.class == Class::Media {
             self.pool.promote_media(self.id, libthyla_rs::time::monotonic_ns()).map_err(|_| ())?;
             *self.charged = true;
         }
         match result {
             Disp::Fatal => Err(()),
+            Disp::Wait => Ok(Dispatch::Wait),
             Disp::Park(ticket) => Ok(Dispatch::Park(ticket)),
             Disp::Cancel(ticket, n) => { self.protocol.out_buf.truncate(n); Ok(Dispatch::Cancel(ticket)) }
             Disp::Reply(n) => {
@@ -348,7 +386,7 @@ impl crate::session_seat::Applications for Applications<'_> {
         for i in (0..self.conns.len()).rev() {
             let c = &self.conns[i];
             let invalid = c.protocol.application.as_ref().is_some_and(|a|
-                !a.valid(owner) || a.route().is_some_and(|r| !self.routes.current(r)));
+                !a.valid(owner) || a.door().is_some_and(|d| !self.routes.door_current(d)));
             if invalid { self.remove(i, owner)?; }
         }
         Ok(())
@@ -368,8 +406,8 @@ impl crate::session_seat::Applications for Applications<'_> {
         let app = c.protocol.application.as_mut().ok_or(Error::Io)?;
         if app.decision(owner, q, fresh, result, now).is_err() { self.remove(i, owner)?; return Ok(true); }
         if !c.charged && app.scope().is_some() {
-            let leaf = app.route().ok_or(Error::Io)?.incarnation;
-            if self.pool.promote_control(c.id, leaf, libthyla_rs::time::monotonic_ns()).is_err() {
+            let holder = app.holder().ok_or(Error::Io)?;
+            if self.pool.promote_control(c.id, holder, libthyla_rs::time::monotonic_ns()).is_err() {
                 self.remove(i, owner)?;
             } else { c.charged = true; }
         }
@@ -395,6 +433,8 @@ struct Protocol {
     /// per connection (a second concurrent place-open is refused E_BUSY), so a
     /// hostile conn cannot hold many partial rasters.
     accum: Option<(u32, PlaceAccum)>,
+    /// The write just looked at was not begun: finished images are in its way.
+    later: bool,
 }
 
 impl Protocol {
@@ -410,6 +450,7 @@ impl Protocol {
             fids: [None; MAX_FIDS],
             out_buf: Vec::new(),
             accum: None,
+            later: false,
         }
     }
 
@@ -494,7 +535,10 @@ impl Protocol {
             self.out_buf.resize(11, 0);
             p9::build_rlerror(&mut self.out_buf, tag, p9::E_PROTO).unwrap_or(0)
         });
-        if len == 0 {
+        if core::mem::take(&mut self.later) {
+            self.out_buf.clear();
+            Disp::Wait
+        } else if len == 0 {
             Disp::Fatal
         } else {
             Disp::Reply(len)
@@ -521,7 +565,7 @@ impl Protocol {
                 _ => return None,
             }.ok()?;
             let f = self.fids[self.fid_find(numeric)?]?;
-            if !matches!(f.node, Node::Interaction(_)) { return None; }
+            if !f.node.is_interaction() { return None; }
         } else if self.application.is_none() { return None; }
         let Some(ctx) = context else { return Some(Disp::Fatal); };
         let mut cancel = None;
@@ -543,7 +587,7 @@ impl Protocol {
             }?;
             let i = self.fid_find(numeric).ok_or(())?;
             let f = self.fids[i].unwrap();
-            if !matches!(f.node, Node::Interaction(_)) { return Err(()); }
+            if !f.node.is_interaction() { return Err(()); }
             if hdr.mtype == p9::P9_TCLUNK {
                 if f.app_id != 0 { self.application.as_mut().ok_or(())?.clunk(f.app_id, ctx.owner).map_err(|_| ())?; }
                 if let Some(p) = self.pending.filter(|p| p.fid == f.app_id) {
@@ -558,7 +602,11 @@ impl Protocol {
                 let a = p9::parse_tlopen(frame)?;
                 if a.flags != 2 { return self.err(tag, p9::E_INVAL); }
                 let id = self.next_fid; self.next_fid = id.checked_add(1).ok_or(())?;
-                if let Err(e) = self.application.as_mut().ok_or(())?.open(id, f.route.ok_or(())?) { return self.err(tag, e as u32); }
+                let door = match f.node {
+                    Node::OwnInteraction => Door::Own,
+                    _ => Door::Pane(f.route.ok_or(())?),
+                };
+                if let Err(e) = self.application.as_mut().ok_or(())?.open(id, door) { return self.err(tag, e as u32); }
                 self.class = Class::Control;
                 self.fids[i] = Some(Fid { opened: true, app_id: id, ..f });
                 return p9::build_rlopen(&mut self.out_buf, tag, &qid_of(f.node), 0);
@@ -692,7 +740,7 @@ impl Protocol {
         for k in 0..(a.nwname as usize).min(p9::P9_MAX_WALK) {
             match routes.walk(cur, pin, a.names[k]) {
                 Some((p, route)) => {
-                    if matches!(p, Node::Interaction(_)) && self.application.is_none() { break; }
+                    if (p.is_interaction() || p == Node::Own) && self.application.is_none() { break; }
                     cur = p;
                     pin = route;
                     qids[n] = qid_of(p);
@@ -790,9 +838,6 @@ impl Protocol {
         budget: Budget,
         diag: &mut Diag,
     ) -> Result<usize, ()> {
-        if out.len() >= budget.completion_slots {
-            return self.err(tag, p9::E_BUSY);
-        }
         let a = match p9::parse_twrite(tmsg) {
             Ok(a) => a,
             Err(_) => return self.err(tag, p9::E_PROTO),
@@ -813,35 +858,34 @@ impl Protocol {
             Node::Place(t) if f.opened => t,
             _ => return self.err(tag, p9::E_INVAL),
         };
-        // Charge queued completions and the current conversion peak even on
-        // a reused fid. Keeping an accumulator object cannot bypass admission
-        // for the next image after an earlier completion moved into the queue.
+        // Admit a piece only if the buffers OTHER connections have reserved, the images
+        // the UI has yet to take and this transfer's worst-case peak fit the current
+        // residual (F2/F5). The OTHER conns' ACTUAL bytes catch a sibling accum sized at a
+        // pre-resize (larger) cap, so two transfers cannot combine to over-commit the
+        // compositor heap. The current conversion peak counts on a reused fid too: keeping
+        // an accumulator object cannot bypass admission for the next image after an earlier
+        // completion moved into the queue.
         let current_peak = (self.reserved() as u64).saturating_mul(2);
         let next_peak = budget.limits.new.saturating_mul(8).max(current_peak);
-        if (budget.others_reserved as u64).saturating_add(next_peak) > budget.residual_bytes {
-            self.accum = None;
-            return self.err(tag, p9::E_NOMEM);
+        match Room::of(budget.completion_slots, budget.finished_bytes as u64, budget.others_reserved as u64,
+            next_peak, budget.residual_bytes) {
+            Room::Now => {}
+            Room::Later => {
+                self.later = true;
+                return Ok(0);
+            }
+            // Fail clean (the client falls back to a report), never OOM.
+            Room::No => {
+                self.accum = None;
+                return self.err(tag, p9::E_NOMEM);
+            }
         }
         // One place transfer per connection at a time: a second place-fid write
         // while one is in flight is refused (bounds the held partials).
         match &mut self.accum {
             Some((afid, _)) if *afid != a.fid => return self.err(tag, p9::E_BUSY),
             Some(_) => {}
-            None => {
-                // A new transfer: admit it only if the buffers OTHER connections
-                // already reserved, plus this transfer's worst-case peak, fit
-                // the current residual (F2/F5). Using the OTHER conns' ACTUAL
-                // reserved bytes catches a sibling accum sized at a pre-resize
-                // (larger) cap, so two transfers cannot combine to over-commit
-                // the compositor heap. Fail clean (the client falls back to a
-                // report), never OOM.
-                let new_peak = budget.limits.new.saturating_mul(8);
-                if (budget.others_reserved as u64).saturating_add(new_peak) > budget.residual_bytes
-                {
-                    return self.err(tag, p9::E_NOMEM);
-                }
-                self.accum = Some((a.fid, PlaceAccum::new(budget.limits.new)));
-            }
+            None => self.accum = Some((a.fid, PlaceAccum::new(budget.limits.new))),
         }
         let acc = &mut self.accum.as_mut().unwrap().1;
         // The limits of now for a continuation too, or a next image on a reused fid: its header
@@ -979,6 +1023,15 @@ struct Mailbox {
     limits: ImageLimits,
     residual: u64,
     completed: [Option<PaneCompletedImage>; MAX_CONNS],
+    /// Moves with what this mailbox says of an image that waits: the finished ones, the
+    /// limits and the routes. Whoever moves it wakes the owner.
+    turn: u64,
+    /// The owner's, for the bar.
+    modes: halcyond::controllers::Modes,
+    /// What the user copied out of a tile, for the owner to take.
+    copy: Option<Vec<u8>>,
+    /// How the last one ended, for the UI to say.
+    copied: Option<Result<u64, libhalcyon::interaction_wire::Failure>>,
     failed: bool,
 }
 struct Shared {
@@ -1045,6 +1098,10 @@ impl PanePlaceServer {
                 limits: ImageLimits { new: PLACE_MAX_PIXELS_HARD, kept: PLACE_MAX_PIXELS_HARD },
                 residual: PLACE_MAX_PIXELS_HARD * 8 * MAX_CONNS as u64,
                 completed: core::array::from_fn(|_| None),
+                turn: 0,
+                modes: Default::default(),
+                copy: None,
+                copied: None,
                 failed: false,
             }),
         };
@@ -1085,6 +1142,7 @@ impl PanePlaceServer {
                 return false;
             };
             m.revision = n;
+            m.turn = m.turn.wrapping_add(1);
         }
         self.owner.wake().is_ok()
     }
@@ -1117,6 +1175,7 @@ impl PanePlaceServer {
             } else {
                 m.failed = true;
             }
+            m.turn = m.turn.wrapping_add(1);
         }
         let _ = self.owner.wake();
     }
@@ -1145,6 +1204,7 @@ impl PanePlaceServer {
                 return false;
             };
             m.revision = n;
+            m.turn = m.turn.wrapping_add(1);
         }
         self.owner.wake().is_ok()
     }
@@ -1170,6 +1230,7 @@ impl PanePlaceServer {
                 return false;
             };
             m.revision = n;
+            m.turn = m.turn.wrapping_add(1);
         }
         self.owner.wake().is_ok()
     }
@@ -1183,6 +1244,9 @@ impl PanePlaceServer {
         let changed = m.limits != limits || m.residual != residual;
         m.limits = limits;
         m.residual = residual;
+        if changed {
+            m.turn = m.turn.wrapping_add(1);
+        }
         drop(m);
         if changed {
             let _ = self.owner.wake();
@@ -1214,10 +1278,39 @@ impl PanePlaceServer {
         let _ = self.owner.wake();
         Ok(())
     }
+    /// The mode that the program in the foreground of pane `leaf` reports, or the program
+    /// whose own tile it is, and whether its text is read only; None while none is
+    /// registered there or it has not said.
+    pub fn reported(&self, leaf: u32) -> Option<(libhalcyon::interaction_wire::Mode, bool)> {
+        let m = self.owner.state().ok()?.mail.lock();
+        match m.routes.leaf(leaf).map(|r| r.incarnation) {
+            Some(incarnation) => m.modes.of(halcyond::controllers::RouteKey { leaf, incarnation }),
+            None => m.modes.of_own(leaf),
+        }
+    }
     pub fn runnable(&self) -> bool {
-        self.owner
-            .state()
-            .is_ok_and(|s| s.mail.lock().completed.iter().any(Option::is_some))
+        self.owner.state().is_ok_and(|s| {
+            let m = s.mail.lock();
+            m.copied.is_some() || m.completed.iter().any(Option::is_some)
+        })
+    }
+    /// Whether this session has a clipboard: the programs of its tiles are
+    /// told of one, and the seat that guards it is here.
+    pub fn has_clipboard(&self) -> bool {
+        cfg!(feature="interaction-qualification") && self.owner.state().is_ok_and(|s| s.laned)
+    }
+    /// Hand `text` to the session clipboard; `take_copied` says how that went.
+    /// One the owner has not taken yet gives way to it. False when the owner
+    /// is gone.
+    pub fn copy(&mut self, text: Vec<u8>) -> bool {
+        let Ok(shared) = self.owner.state() else {
+            return false;
+        };
+        shared.mail.lock().copy = Some(text);
+        self.owner.wake().is_ok()
+    }
+    pub fn take_copied(&mut self) -> Option<Result<u64, libhalcyon::interaction_wire::Failure>> {
+        self.owner.state().ok()?.mail.lock().copied.take()
     }
     pub fn push_fds(&self, fds: &mut Vec<TPollFd>) {
         fds.push(TPollFd {
@@ -1261,6 +1354,9 @@ impl PanePlaceServer {
                 freed = true;
                 if completion_route_current(&routes, &img) { out.push(img); }
             }
+        }
+        if freed {
+            m.turn = m.turn.wrapping_add(1);
         }
         drop(m);
         // Only a freed slot changes the owner's admission budget, and this runs
@@ -1419,8 +1515,10 @@ fn serve_owner(
         .map_err(|_| Error::NoMemory)?;
     // From here: a Link that does not come up may have sent its Join.
     shared.may_owe.store(setup.is_some(), core::sync::atomic::Ordering::Release);
+    // What was copied, while no lane has it.
+    let mut kept = halcyond::clipboard::Kept::default();
     let mut seat = match setup {
-        Some(s) => Some(crate::session_seat::Link::new(s, shared.principal).map_err(|_| Error::Io)?),
+        Some(s) => Some(crate::session_seat::Link::new(s, shared.principal, &mut kept).map_err(|_| Error::Io)?),
         None => None,
     };
     const BRING_UP_NS: u64 = 4_000_000_000;
@@ -1524,7 +1622,7 @@ fn serve_owner(
         if relink.outlived(epoch) {
             if let Some(s) = seat.take() {
                 let routes = shared.mail.lock().routes;
-                remains = Some(s.abandon(&mut Applications { conns: &mut conns, pool: &mut pool, routes })?);
+                remains = Some(s.abandon(&mut Applications { conns: &mut conns, pool: &mut pool, routes }, &mut kept)?);
             }
             relink.ended(libthyla_rs::time::monotonic_ns());
         }
@@ -1542,7 +1640,7 @@ fn serve_owner(
             if let Some((e, setup)) = pending {
                 if relink.may_install(e, epoch) {
                     relink.installed(e);
-                    match crate::session_seat::Link::new(setup, shared.principal) {
+                    match crate::session_seat::Link::new(setup, shared.principal, &mut kept) {
                         Ok(link) => {
                             shared.may_owe.store(link.may_owe(), core::sync::atomic::Ordering::Release);
                             seat = Some(link);
@@ -1570,7 +1668,7 @@ fn serve_owner(
             shared.may_owe.store(s.may_owe(), core::sync::atomic::Ordering::Release);
             if pumped.is_err() {
                 if let Some(s) = seat.take() {
-                    remains = Some(s.abandon(&mut Applications { conns: &mut conns, pool: &mut pool, routes })?);
+                    remains = Some(s.abandon(&mut Applications { conns: &mut conns, pool: &mut pool, routes }, &mut kept)?);
                 }
                 relink.ended(libthyla_rs::time::monotonic_ns());
                 continue;
@@ -1589,6 +1687,15 @@ fn serve_owner(
                 return Ok(());
             }
         }
+        let copy = shared.mail.lock().copy.take();
+        if let Some(text) = copy {
+            let done = match seat.as_mut() {
+                Some(s) => s.put(text),
+                None => Err(libhalcyon::interaction_wire::Failure::Gone),
+            };
+            shared.mail.lock().copied = Some(done);
+            control.notify()?;
+        }
         while let Some(id) = pool.expire_one(libthyla_rs::time::monotonic_ns()) {
             if let Some(i) = conns.iter().position(|c| c.id == id) {
                 if let Some(s) = seat.as_mut() { s.disconnect(id.id()); }
@@ -1604,23 +1711,35 @@ fn serve_owner(
                 conns.rotate_left(1);
             }
             let deadline = libthyla_rs::time::monotonic_ns() + 2_000_000;
+            let turn = shared.mail.lock().turn;
             let mut i = conns.len();
             while i > 0 {
                 i -= 1;
-                let c: &Conn = &conns[i];
-                if c.ready == 0 && !c.runnable() {
-                    continue;
-                }
                 let others = conns
                     .iter()
                     .enumerate()
                     .filter(|(j, _)| *j != i)
                     .map(|(_, c)| c.protocol.reserved())
                     .sum::<usize>();
+                let c = &mut conns[i];
+                let runnable = c.runnable(turn, others);
+                if c.ready == 0 && !runnable && !c.unpolled() {
+                    continue;
+                }
+                let bad = c.ready & T_POLLNVAL != 0;
+                // It was asked for nothing, so it says that the peer hung up. What a living
+                // one sent runs all the same, when its turn comes.
+                let left = c.stream.waits() && !runnable;
+                if left && !bad && c.peer_lives() {
+                    c.hung = true;
+                    c.ready = 0;
+                    continue;
+                }
                 // A peer that hung up is still served to its end (servicewire) while it
                 // lives: each request asks again who the peer is, and a dead one's requests
                 // go with the connection. Only a bad handle goes at once.
-                let close = conns[i].ready & T_POLLNVAL != 0
+                let close = bad
+                    || left
                     || !conns[i].service(
                         &mut completed,
                         shared,
@@ -1641,6 +1760,11 @@ fn serve_owner(
                     conns[i].ready = 0;
                 }
             }
+        }
+        // The session waits on its descriptors, so it is told of a change.
+        let modes = seat.as_ref().map(|s| s.modes()).unwrap_or_default();
+        if core::mem::replace(&mut shared.mail.lock().modes, modes) != modes {
+            control.notify()?;
         }
         let mut poll = [TPollFd::default(); CONNECTION_SLOTS + 4];
         poll[0] = TPollFd {
@@ -1691,7 +1815,7 @@ fn serve_owner(
         };
         let base = n;
         if !stopping {
-            for c in &conns {
+            for c in conns.iter().filter(|c| !c.unpolled()) {
                 poll[n] = TPollFd {
                     fd: c.file.as_raw_fd(),
                     events: c.events(),
@@ -1702,13 +1826,20 @@ fn serve_owner(
         }
         let timeout = if seat.as_ref().is_some_and(|s| s.runnable())
             || remains.as_ref().is_some_and(|r| r.runnable())
-            || (!stopping && conns.iter().any(|c| c.runnable()))
+            || (!stopping && {
+                let turn = shared.mail.lock().turn;
+                let all = conns.iter().map(|c| c.protocol.reserved()).sum::<usize>();
+                conns.iter().any(|c| c.runnable(turn, all - c.protocol.reserved()))
+            })
         {
             0
         } else {
-            let deadline = [pool.deadline(), seat.as_ref().and_then(|s| s.deadline()), relink.deadline()]
+            let now = libthyla_rs::time::monotonic_ns();
+            // A process closes its files before it counts as dead, and nothing tells of the rest.
+            let hung = conns.iter().any(Conn::unpolled).then(|| now + HUNG_LOOK_NS);
+            let deadline = [pool.deadline(), seat.as_ref().and_then(|s| s.deadline()), relink.deadline(), hung]
                 .into_iter().flatten().min();
-            halcyond::servicepool::poll_timeout(libthyla_rs::time::monotonic_ns(), deadline)
+            halcyond::servicepool::poll_timeout(now, deadline)
         };
         let polled = unsafe { libthyla_rs::t_poll(poll.as_mut_ptr(), n, timeout) };
         // Test builds: why this thread woke (HALCYON-INTERACTION 12's idle wakeups).
@@ -1739,8 +1870,8 @@ fn serve_owner(
             }
         }
         if !stopping {
-            for (i, c) in conns.iter_mut().enumerate() {
-                c.ready |= poll[base + i].revents;
+            for (c, p) in conns.iter_mut().filter(|c| !c.unpolled()).zip(&poll[base..n]) {
+                c.ready |= p.revents;
             }
         }
         if listener_index.is_some_and(|i| poll[i].revents & T_POLLIN != 0) {

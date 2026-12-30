@@ -11,6 +11,7 @@
 #
 # What the run must show (usr/kaua-term-probe/src/paste_flow.rs is the other path):
 #   - Paste after an edit lands beside it, and one `u` takes back all of a two-line paste.
+#   - The bar's mode chip follows Nora's own modes, and is APP again when Nora has left.
 #   - A copy from Nora is read by another process, after Nora has left.
 #   - A paste works after the editor's tile was hidden in a stack and shown again.
 #   - A foreground process in an unfocused tile is refused the clipboard, and the same
@@ -115,6 +116,17 @@ proc append_text {text} {
     type "A$text"
     settle 1
     key "esc"
+}
+# The bar's chip, by what Nora reports. Nora's own line is inside its tile and proves nothing here.
+proc bar {shown} {
+    global lc_cmd_timeout
+    set line [format {halcyond: status bar [^\r\n]* mode %s modebox } $shown]
+    lc_within $lc_cmd_timeout {
+        -re $line { lc_step "the bar shows $shown" }
+        -re {EXTINCTION:} { lc_extinction_fail "the bar's $shown" }
+        timeout { lc_fail "the bar did not show $shown" }
+        eof { lc_fail "EOF at the bar's $shown" }
+    }
 }
 # Not `screenmode -> Normal`: a dropped alt-screen leave would never say that, and a crash
 # can (s7-nora-probe.exp).
@@ -228,10 +240,18 @@ flow ring ring
 # Paste after an edit, and one undo for a two-line paste.
 flow put a-put CLIPONE
 nora flow-a.txt
+bar NOR
 append_text FIRST
+bar INS
+bar NOR
+type "v"
+bar VIS
+key "esc"
+bar NOR
 space_p
 capture paste-flow-nora
 leave
+bar APP
 flow has a-has flow-a.txt FIRST:1 CLIPONE:1
 
 flow put b-put {'LINEONE%nLINETWO'}

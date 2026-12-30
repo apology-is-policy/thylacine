@@ -448,7 +448,9 @@ Each witness runs both ways (with its fix removed it must fail).
    admission channel, and every clipboard or interaction request in flight
    completes as failed; the old channels are never reused, so no completion
    from the old compositor can answer a request made on the new one. The
-   service stays posted and every pane keeps its token. While disconnected
+   service stays posted and every pane keeps its token. What had been copied is
+   still on the clipboard: the owner hands the value and its generation to the
+   next lane (S29-799). While disconnected
    the lane admits no new request. Once reconnected, before its first present
    on the new connection, the session reserves the new compositor's seat and
    hands the lane to the owner, which joins it and binds its terminals again

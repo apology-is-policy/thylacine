@@ -34,6 +34,33 @@ pub fn letterbox(sw: u32, sh: u32, cw: u32, ch: u32) -> (u32, u32, u32, u32) {
     ((cw - dw) / 2, (ch - dh) / 2, dw, dh)
 }
 
+/// The pixel of a (sw, sh) surface under display point (px, py) while it shows
+/// in content rect (cx, cy, cw, ch): the inverse of `letterbox`, or of the crop
+/// placement (`crop`: its corner at the content's, unscaled). A point beside
+/// what is shown -- over the bars, or anywhere on the display while the surface
+/// holds the pointer -- counts as the nearest one that is. None: nothing shows.
+pub fn surface_point(
+    (px, py): (u32, u32),
+    (cx, cy, cw, ch): (u32, u32, u32, u32),
+    (sw, sh): (u32, u32),
+    crop: bool,
+) -> Option<(u16, u16)> {
+    if sw == 0 || sh == 0 || cw == 0 || ch == 0 {
+        return None;
+    }
+    let (ox, oy, dw, dh) = if crop {
+        (0, 0, sw.min(cw), sh.min(ch))
+    } else {
+        letterbox(sw, sh, cw, ch)
+    };
+    let axis = |p: u32, c: u32, o: u32, d: u32, s: u32| {
+        let l = p.saturating_sub(c).saturating_sub(o).min(d - 1);
+        let at = if crop { l } else { nearest_src(l, s, d) };
+        at.min(s - 1).min(0xFFFF) as u16
+    };
+    Some((axis(px, cx, ox, dw, sw), axis(py, cy, oy, dh, sh)))
+}
+
 /// The nearest-neighbour source coordinate of destination pixel `d` when a
 /// `s`-wide source scales to `dw` -- THE mapping the scaled compose samples
 /// by (`compose_cpu`); `scaled_clip` is derived from it, so the two cannot
@@ -92,6 +119,52 @@ mod tests {
         assert_eq!(letterbox(640, 400, 1280, 800), (0, 0, 1280, 800));
         // In a 632x772 tile: width-bound, centered vertically.
         assert_eq!(letterbox(640, 400, 632, 772), (0, 188, 632, 395));
+    }
+
+    #[test]
+    fn a_point_beside_the_surface_is_on_its_nearest_edge() {
+        // Shown at its own size, at 100,50 of the display.
+        let at = |x, y| surface_point((x, y), (100, 50, 40, 30), (40, 30), false);
+        assert_eq!(at(100, 50), Some((0, 0)));
+        assert_eq!(at(117, 61), Some((17, 11)));
+        assert_eq!(at(139, 79), Some((39, 29)));
+        assert_eq!(at(0, 61), Some((0, 11)), "left of it");
+        assert_eq!(at(900, 61), Some((39, 11)), "right of it");
+        assert_eq!(at(117, 0), Some((17, 0)), "above it");
+        assert_eq!(at(117, 900), Some((17, 29)), "below it");
+    }
+
+    #[test]
+    fn a_point_is_scaled_back_and_the_bars_count_as_the_edge() {
+        // 640x400 in a 632x772 tile at 4,20: 188 px of bar above and below.
+        let at = |x, y| surface_point((x, y), (4, 20, 632, 772), (640, 400), false);
+        assert_eq!(at(4, 20 + 188), Some((0, 0)));
+        assert_eq!(at(4 + 316, 20 + 188 + 197), Some((320, 199)));
+        assert_eq!(at(4 + 316, 20), Some((320, 0)), "over the upper bar");
+        assert_eq!(at(4 + 316, 20 + 771), Some((320, 398)), "over the lower bar");
+        assert_eq!(at(0, 0), Some((0, 0)));
+        assert_eq!(at(4000, 4000), at(4 + 631, 20 + 771));
+    }
+
+    #[test]
+    fn a_cropped_surface_is_met_where_it_shows() {
+        // Larger than its pane: what the pane cuts off is never under a point.
+        let large = |x, y| surface_point((x, y), (10, 10, 50, 40), (80, 60), true);
+        assert_eq!(large(10, 10), Some((0, 0)));
+        assert_eq!(large(35, 30), Some((25, 20)));
+        assert_eq!(large(500, 500), Some((49, 39)));
+        // Smaller: a point past it is on its far edge.
+        let small = |x, y| surface_point((x, y), (10, 10, 50, 40), (20, 15), true);
+        assert_eq!(small(55, 45), Some((19, 14)));
+        assert_eq!(small(0, 12), Some((0, 2)));
+    }
+
+    #[test]
+    fn nothing_shown_is_under_no_point() {
+        assert_eq!(surface_point((5, 5), (0, 0, 10, 10), (0, 10), false), None);
+        assert_eq!(surface_point((5, 5), (0, 0, 10, 10), (10, 0), true), None);
+        assert_eq!(surface_point((5, 5), (0, 0, 0, 10), (10, 10), false), None);
+        assert_eq!(surface_point((5, 5), (0, 0, 10, 0), (10, 10), true), None);
     }
 
     #[test]

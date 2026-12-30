@@ -1,7 +1,7 @@
 //! Terminal authority lives in the compositor's ordered event loop.
 use super::{Comp, Conn};
 use alloc::vec::Vec;
-use libhalcyon::interaction_control::{Op, Reply, Request};
+use libhalcyon::interaction_control::{Op, Reply, Request, OWNER};
 use libthyla_rs::err::Error;
 use libthyla_rs::ninep as p9;
 use libthyla_rs::pty_observer::{BindingId, Watch};
@@ -17,11 +17,22 @@ pub(super) struct Binding {
     state: TPtyInteractionState,
     context: Option<Request>,
     last_controller: u64,
+    focused: bool,
 }
 impl Drop for Binding {
     fn drop(&mut self) {
         let _ = self.id.unbind();
     }
+}
+/// A program with a tile of its own: `bound` is its BindOwner, which is binding and
+/// published context in one. Nothing to unbind and no observer: it lasts while the
+/// program has a tile, and no longer than the normal seat it was made on.
+pub(super) struct Owner {
+    conn: u64,
+    bound: Request,
+    focused: bool,
+    /// The leaf the session was last told of; 0 since a loss, and before the first.
+    told: u32,
 }
 fn errno(e: Error) -> u32 {
     e.as_errno() as u32
@@ -51,11 +62,14 @@ impl Comp {
         Some((n, surface.gen))
     }
     pub fn interaction_suspend(&mut self) {
-        let changed = self
-            .interactions
-            .iter()
-            .flatten()
-            .any(|b| b.context.is_some());
+        let changed = self.owners.iter().any(Option::is_some)
+            || self
+                .interactions
+                .iter()
+                .flatten()
+                .any(|b| b.context.is_some());
+        self.owners.fill_with(|| None);
+        self.touched = 0;
         for b in self.interactions.iter_mut().flatten() {
             b.context = None;
         }
@@ -65,6 +79,18 @@ impl Comp {
             }
         }
     }
+    /// The normal seat is of this generation, and nothing of an earlier one stands. Asked
+    /// before a request is decided and before keys are handed out, so that a key that comes
+    /// before the first request of a seat is not taken for one of the seat before.
+    pub fn interaction_on_seat(&mut self, generation: u64) {
+        if self.interaction_seat != Some(generation) {
+            self.interaction_suspend();
+            self.interaction_seat = Some(generation);
+        }
+    }
+    /// Called where the layout changes, before anything is drawn, and before a request is
+    /// decided. A focus that was away is told of even if it is back by then: what it
+    /// cancels was begun before.
     pub fn interaction_sweep(&mut self) {
         for i in 0..self.interactions.len() {
             let stale = self.interactions[i].as_ref().is_some_and(|b| {
@@ -74,6 +100,156 @@ impl Comp {
                 self.interaction_retire(i);
             }
         }
+        for i in 0..self.owners.len() {
+            let stale = self.owners[i].as_ref().is_some_and(|o| {
+                !self.session_declared(o.conn) || !self.owner_has_tile(o.conn, o.bound.subject)
+            });
+            if stale {
+                self.owner_retire(i);
+            }
+        }
+        self.interaction_focus();
+    }
+    /// Process `stripes` made surface `n` itself. The session's own surfaces are its
+    /// terminals', which bind as terminals.
+    fn owns(&self, conn: u64, stripes: u64, n: usize) -> bool {
+        self.surf(n)
+            .is_some_and(|s| s.owner_peer == stripes && s.owner_conn != conn)
+    }
+    fn owner_has_tile(&self, conn: u64, stripes: u64) -> bool {
+        self.layout
+            .hosted_leaves()
+            .iter()
+            .any(|&(_, n)| self.owns(conn, stripes, n))
+    }
+    fn owner_has_focus(&self, conn: u64, stripes: u64) -> bool {
+        self.layout
+            .focused_surface()
+            .is_some_and(|n| self.owns(conn, stripes, n))
+    }
+    /// Surface `n` is handed a real key press or click. It speaks for the program that has
+    /// the focus, in any of its surfaces; whether it is registered yet does not matter.
+    pub(super) fn interaction_touched(&mut self, n: usize) {
+        let made_by = |n: usize| self.surf(n).map_or(0, |s| s.owner_peer);
+        let focused = self.layout.focused_surface().map_or(0, made_by);
+        if focused != 0 && made_by(n) == focused {
+            self.touched = focused;
+        }
+    }
+    fn owner_retire(&mut self, i: usize) {
+        if let Some(o) = self.owners[i].take() {
+            let (leaf, binding) = (0, o.bound.binding);
+            let _ = self.ordered_emit(o.conn, Body::Retired { leaf, binding });
+        }
+    }
+    /// Tells whoever had the focus and has it no more. From one tile of a program to
+    /// another of its own is no loss: the program keeps the keyboard. Of such a program
+    /// the session hears too which of its tiles it is.
+    fn interaction_focus(&mut self) {
+        let (at, epoch) = (self.layout.focused_surface(), self.layout.epoch);
+        if at.and_then(|n| self.surf(n)).map(|s| s.owner_peer) != Some(self.touched) {
+            self.touched = 0;
+        }
+        for i in 0..self.interactions.len() {
+            let Some(b) = self.interactions[i].as_mut() else {
+                continue;
+            };
+            let has = at == Some(b.surface);
+            if core::mem::replace(&mut b.focused, has) && !has {
+                let (conn, leaf, binding) = (b.conn, b.leaf, b.id.locator());
+                let lost = Body::FocusLost {
+                    leaf,
+                    binding,
+                    epoch,
+                };
+                let _ = self.ordered_emit(conn, lost);
+            }
+        }
+        for i in 0..self.owners.len() {
+            let Some((conn, bound, had)) = self.owners[i]
+                .as_ref()
+                .map(|o| (o.conn, o.bound, o.focused))
+            else {
+                continue;
+            };
+            let has = self.owner_has_focus(conn, bound.subject);
+            let leaf = self.layout.focused_id().filter(|_| has).unwrap_or(0);
+            let o = self.owners[i].as_mut().unwrap();
+            o.focused = has;
+            let gained = core::mem::replace(&mut o.told, leaf) != leaf && has;
+            let binding = bound.binding;
+            if had && !has {
+                let lost = Body::FocusLost {
+                    leaf: 0,
+                    binding,
+                    epoch,
+                };
+                let _ = self.ordered_emit(conn, lost);
+            } else if gained {
+                let _ = self.ordered_emit(conn, Body::FocusGained { leaf, binding });
+            }
+        }
+    }
+    /// A change of the focus that `reconcile` makes, whose sweep has been by then.
+    pub(super) fn refocus(&mut self, slot: usize) {
+        self.layout.focus(slot);
+        self.interaction_focus();
+    }
+    fn owner_request(&mut self, conn: u64, seat: u64, r: Request) -> Result<Reply, u32> {
+        if conn == 0 || !self.session_declared(conn) {
+            return Err(p9::E_PERM);
+        }
+        let focused = self.owner_has_focus(conn, r.subject);
+        if r.op == Op::BindOwner {
+            if !self.owner_has_tile(conn, r.subject) {
+                return Err(p9::E_NOENT);
+            }
+            let held = |o: &Owner| o.conn == conn;
+            if self
+                .owners
+                .iter()
+                .flatten()
+                .any(|o| held(o) && o.bound.controller >= r.controller)
+            {
+                return Err(p9::E_INVAL);
+            }
+            let earlier = self.owners.iter().position(|o| {
+                o.as_ref()
+                    .is_some_and(|o| held(o) && o.bound.subject == r.subject)
+            });
+            let slot = earlier
+                .or_else(|| self.owners.iter().position(Option::is_none))
+                .ok_or(p9::E_NOMEM)?;
+            self.owner_retire(slot);
+            self.owners[slot] = Some(Owner {
+                conn,
+                bound: r,
+                focused,
+                told: 0,
+            });
+        } else {
+            let o = self
+                .owners
+                .iter()
+                .flatten()
+                .find(|o| o.conn == conn && o.bound.binding == r.binding)
+                .ok_or(p9::E_NOENT)?;
+            let same = Request {
+                op: r.op,
+                request: r.request,
+                ..o.bound
+            };
+            if same != r || !focused || self.touched != r.subject {
+                return Err(p9::E_PERM);
+            }
+        }
+        Ok(Reply {
+            op: r.op,
+            request: r.request,
+            focus: self.layout.epoch,
+            seat,
+            foreground: 0,
+        })
     }
     pub fn interaction_poll(&self, fds: &mut Vec<TPollFd>) {
         for b in self.interactions.iter().flatten() {
@@ -127,13 +303,13 @@ impl Comp {
         let (seat, phase) = self.gpu.seat_state().map_err(|_| p9::E_PERM)?;
         // The seat can change after the loop's initial sample. Never accept
         // a previous episode's context under a fresh generation.
-        if self.interaction_seat != Some(seat) {
-            self.interaction_suspend();
-            self.interaction_seat = Some(seat);
-        }
+        self.interaction_on_seat(seat);
         if phase != 0 || self.layout.epoch == u64::MAX {
             self.interaction_suspend();
             return Err(p9::E_PERM);
+        }
+        if r.binding & OWNER != 0 {
+            return self.owner_request(conn, seat, r);
         }
         let (surface, generation) = self.interaction_surface(conn, r.leaf).ok_or(p9::E_PERM)?;
         let index = self
@@ -171,6 +347,7 @@ impl Comp {
                 state: s,
                 context: None,
                 last_controller: 0,
+                focused: self.layout.focused_surface() == Some(surface),
             });
             self.interaction_notify_terminal(slot);
             return Ok(Reply {
@@ -279,7 +456,8 @@ impl Conn {
     }
 }
 
-use libhalcyon::interaction_events::{Body, Journal, Record};
+use libhalcyon::interaction_events::{Body, Journal, Record, BINDINGS};
+const _: () = assert!(super::pane::MAX_PANES < BINDINGS);
 pub(super) struct Feed {
     conn: u64,
     journal: Journal,
@@ -315,14 +493,7 @@ impl Comp {
         #[cfg(feature = "test-mode")]
         let merged = f.journal.merged();
         if f.journal.push(event).is_err() {
-            for b in self
-                .interactions
-                .iter_mut()
-                .flatten()
-                .filter(|b| b.conn == conn)
-            {
-                b.context = None;
-            }
+            self.contexts_gone(conn);
             return Err(super::E_IO);
         }
         #[cfg(feature = "test-mode")]
@@ -334,12 +505,8 @@ impl Comp {
         }
         Ok(())
     }
-    pub(super) fn ordered_remove(&mut self, conn: u64) {
-        for f in &mut self.ordered {
-            if f.as_ref().is_some_and(|f| f.conn == conn) {
-                *f = None;
-            }
-        }
+    /// The stream that told `conn` of its contexts is gone, and they with it.
+    fn contexts_gone(&mut self, conn: u64) {
         for b in self
             .interactions
             .iter_mut()
@@ -348,6 +515,19 @@ impl Comp {
         {
             b.context = None;
         }
+        for o in &mut self.owners {
+            if o.as_ref().is_some_and(|o| o.conn == conn) {
+                *o = None;
+            }
+        }
+    }
+    pub(super) fn ordered_remove(&mut self, conn: u64) {
+        for f in &mut self.ordered {
+            if f.as_ref().is_some_and(|f| f.conn == conn) {
+                *f = None;
+            }
+        }
+        self.contexts_gone(conn);
     }
     pub(super) fn ordered_pop(&mut self, conn: u64) -> Result<Option<Record>, u32> {
         self.ordered
@@ -358,23 +538,6 @@ impl Comp {
             .journal
             .pop()
             .map_err(|_| super::E_IO)
-    }
-    pub(super) fn interaction_focus_lost(&mut self, surface: usize) {
-        for i in 0..self.interactions.len() {
-            if let Some(b) = &self.interactions[i] {
-                if b.surface == surface {
-                    let (conn, event) = (
-                        b.conn,
-                        Body::FocusLost {
-                            leaf: b.leaf,
-                            binding: b.id.locator(),
-                            epoch: self.layout.epoch,
-                        },
-                    );
-                    let _ = self.ordered_emit(conn, event);
-                }
-            }
-        }
     }
     fn interaction_retire(&mut self, i: usize) {
         if let Some(b) = self.interactions[i].take() {
@@ -435,6 +598,9 @@ impl Conn {
         let result = transaction
             .result
             .and_then(|b| Reply::decode(&b, r).ok_or(super::E_IO));
-        comp.ordered_emit(self.conn_id, Body::decision(r, result))
+        comp.ordered_emit(self.conn_id, Body::decision(r, result))?;
+        // A program that registered with the focus: the session knows its binding only now.
+        comp.interaction_focus();
+        Ok(())
     }
 }

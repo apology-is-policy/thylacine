@@ -1,0 +1,397 @@
+#!/usr/bin/expect -f
+# Reading, selecting, searching and copying a tile's text in the real session
+# (HALCYON-INTERACTION-TRANSCRIPT; HALCYON-INTERACTION 3, 5 and 6).
+#
+# Image and boot, as for ls-halcyon-paste-flow:
+#   THYLACINE_INTERACTION_QUALIFICATION=1 THYLACINE_HALCYON_SESSION=1 \
+#     THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci --set PRIVATE_ASYNC_QUAL=y
+#   THYLACINE_INTERACTION_QUALIFICATION=1 THYLACINE_BUILD_DIR=build/kernel-private-async-qual \
+#     tools/test-interactive.sh ls-halcyon-transcript
+#
+# The text is `seq`'s, so a row says what it must read: search finds the row of 75, and
+# row r then holds 75 + r - that row. What was copied is read by another process, over
+# its own connection (the probe's --paste-flow same), and never off the screen.
+#
+# What the run must show:
+#   - A double click selects a number, Space y copies it, Space p puts it in ut's line,
+#     and nothing runs until Enter.
+#   - A drag copies the rows it went over, character for character, one line feed between.
+#   - A drag into the tile beside goes on in its own tile, which keeps the focus,
+#     and over the divider between them it keeps the tile's pointer.
+#   - A drag held at the tile's upper edge selects more rows than the tile shows.
+#   - Output that arrives meanwhile moves nothing: the copy is what was selected. While
+#     the command runs Space p says that there is no prompt.
+#   - `y` and `p` alone name the keys that do it.
+#   - A letter and the mark that follows it are one character, and the parts of a Korean
+#     syllable one syllable two columns wide, on the screen and in the copy.
+#   - A click after the tile beside closed under a resting pointer lands where the pointer
+#     is, not at the last place the tile was told (S29-428).
+#   - A drag ends when its tile goes to another workspace, and so does one whose button is
+#     pressed again with no release between; neither is a click in the tile.
+#   - Ctrl+Shift+Escape reads a full-screen program, whose own Escape stays its own.
+#   - History that goes while it is read says so, and the reader stays in Normal mode.
+#
+# Not here: wrapped lines and tables, which are halcyond's host tests. This keyboard
+# types ASCII only, so the probe's --paste-flow say prints what is not. A trusted episode
+# is ls-halcyon-paste-flow's.
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+set ::env(THYLACINE_GPU_RES) 1280x800
+set ::env(THYLACINE_SCALE) 100
+set W 1280
+set H 800
+source [file join [file dirname [info script]] lib.exp]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+
+# The guest prints throughout, so a wait still reads what it prints.
+proc settle {seconds} {
+    lc_within $seconds {
+        -ex "TRANSCRIPT-NEVER-PRINTED" {}
+        -re {EXTINCTION:} { lc_extinction_fail "transcript" }
+        timeout {}
+        eof { lc_fail "EOF in the transcript scenario" }
+    }
+}
+# Not `send`: that is expect's own, which the library types the login with.
+proc inject {args} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp {*}$args} e]} { lc_fail "qmp-sendtext $args: $e" }
+}
+proc key {chord} { inject -k $chord; settle 1 }
+proc type {text} { inject $text }
+# Wait for one line of the guest's, and give back what it matched.
+proc want {re what {seconds 30}} {
+    global expect_out
+    set got ""
+    lc_within $seconds {
+        -re $re { set got $expect_out(0,string) }
+        -re {EXTINCTION:} { lc_extinction_fail $what }
+        timeout { lc_fail "$what: not said" }
+        eof { lc_fail "EOF: $what" }
+    }
+    return $got
+}
+proc never {re what seconds} {
+    global expect_out
+    lc_within $seconds {
+        -re $re { lc_fail "$what: said $expect_out(0,string)" }
+        -re {EXTINCTION:} { lc_extinction_fail $what }
+        timeout {}
+        eof { lc_fail "EOF: $what" }
+    }
+}
+proc to {x y} {
+    global W H
+    inject -p "abs [expr {((2 * $x + 1) * 32767) / (2 * ($W - 1))}] [expr {((2 * $y + 1) * 32767) / (2 * ($H - 1))}]"
+    settle 1
+}
+proc button {edge} { inject -p "btn left $edge" }
+# What a release that ended a selection says, as {row column row column}.
+proc selected {leaf what} {
+    set m [want "halcyond: session tile leaf=$leaf selected row \[0-9\]+ column \[0-9\]+ to row \[0-9\]+ column \[0-9\]+\[\r\n\]" $what]
+    regexp {row ([0-9]+) column ([0-9]+) to row ([0-9]+) column ([0-9]+)} $m -> a b c d
+    return [list $a $b $c $d]
+}
+# Escape begins an inspection of the focused tile, which says which one it is.
+proc read_text {what} {
+    key "esc"
+    set m [want {halcyond: session tile leaf=[0-9]+ history [0-9]+ rows over a [0-9]+x[0-9]+ grid} "Normal mode ($what)"]
+    regexp {leaf=([0-9]+) history ([0-9]+) rows over a ([0-9]+)x([0-9]+)} $m -> leaf - - rows
+    return [list $leaf $rows]
+}
+proc typing {what} {
+    type "i"
+    want {halcyond: session tile leaf=[0-9]+ insert mode} "back to typing ($what)"
+}
+proc copy {what} {
+    type " y"
+    set m [want {halcyond: session tile leaf=[0-9]+ copy of [0-9]+ bytes} "Space y takes the text ($what)"]
+    want {halcyond: session clipboard Ok\([0-9]+\)} "the clipboard has it ($what)"
+    want {halcyond: status notice "COPIED" \(action\)} "the bar says so ($what)"
+    regexp {copy of ([0-9]+) bytes} $m -> n
+    return $n
+}
+# Where a search has put the caret, as {row column}: each key of its text begins it anew and
+# has an answer of its own, so one is awaited for each.
+proc ended {what} {
+    set m [want "halcyond: session tile leaf=\[0-9\]+ search ended at row \[0-9\]+ column \[0-9\]+\[\r\n\]" $what]
+    regexp {row ([0-9]+) column ([0-9]+)} $m -> r c
+    return [list $r $c]
+}
+proc look_for {text} {
+    type "/"
+    foreach c [split $text ""] { type $c; set at [ended "the search for $text, at its $c"] }
+    type "\n"
+    return $at
+}
+# The row where the text stands last. From the end of the history a search comes round to the
+# oldest, and N goes back round to the newest.
+proc row_of {text} {
+    type "G"
+    look_for $text
+    type "N"
+    lassign [ended "the newest $text"] r c
+    if {$c != 0} { lc_fail "$text was found at column $c, not at its line's start" }
+    return $r
+}
+# What `seq` printed from a selection's first character to its last, row 75 being `at`.
+proc seq_text {at sel} {
+    lassign $sel r0 c0 r1 c1
+    set out {}
+    for {set r $r0} {$r <= $r1} {incr r} {
+        set n [expr {75 + $r - $at}]
+        set from [expr {$r == $r0 ? $c0 : 0}]
+        set upto [expr {$r == $r1 ? $c1 : "end"}]
+        lappend out [string range $n $from $upto]
+    }
+    return $out
+}
+proc verdict {leg} {
+    global lc_cmd_timeout expect_out
+    lc_within $lc_cmd_timeout {
+        -ex "paste-flow: $leg PASS" { lc_step "$leg passed" }
+        -ex "paste-flow: UNAVAILABLE" {
+            puts "\nLS-CI SKIP: no private ring in this kernel -- see this scenario's header for the bake"
+            lc_quit
+            exit 77
+        }
+        -re "paste-flow: FAIL $leg -- (\[^\r\n\]+)\[\r\n\]" { lc_fail "$leg: $expect_out(1,string)" }
+        -re {EXTINCTION:} { lc_extinction_fail $leg }
+        timeout { lc_fail "$leg: no verdict" }
+        eof { lc_fail "EOF at $leg" }
+    }
+}
+proc same {leg lines} {
+    type "kaua-term-probe --paste-flow same $leg '[join $lines %n]'\n"
+    verdict $leg
+    settle 1
+}
+proc fill {} {
+    type "seq 1 150\n"
+    settle 3
+}
+
+lc_boot
+if {![info exists ::env(THYLACINE_INTERACTION_QUALIFICATION)] || $::env(THYLACINE_INTERACTION_QUALIFICATION) ne "1"} {
+    puts "\nLS-CI SKIP: requires explicit THYLACINE_INTERACTION_QUALIFICATION=1 build"
+    lc_quit
+    exit 77
+}
+lc_within $lc_boot_timeout {
+    -ex "Thylacine login: " {}
+    -re {EXTINCTION:} { lc_extinction_fail "login prompt" }
+    timeout { lc_fail "no login prompt" }
+    eof { lc_fail "EOF before login" }
+}
+lc_raw_send "michael\r" "login user"
+want {password: } "the password prompt" 60
+lc_raw_send "correct-horse-battery-staple-v1\r" "login password"
+lc_within 60 {
+    -ex "login: session compositor (halcyond) spawned" {}
+    -ex "Thylacine textual shell" {
+        puts "\nLS-CI SKIP: default (ut) image -- this scenario drives the session\
+ compositor. See this scenario's header for the bake"
+        lc_quit
+        exit 77
+    }
+    -re {EXTINCTION:} { lc_extinction_fail "session start" }
+    timeout { lc_fail "no graphical session" }
+    eof { lc_fail "EOF at session start" }
+}
+want {halcyond: status bar [^\r\n]*running false panes 2} "the welcome and the shell" 60
+settle 2
+type "kaua-term-probe --paste-flow ring ring\n"
+verdict ring
+
+# The shell is the right tile of two; its text ends above the status bar.
+lassign [read_text "which tile"] S rows
+typing "which tile"
+set X 900
+set Y 420
+set BESIDE 200
+
+# A number by a double click, and into ut's line.
+fill
+type "kaua-term-probe --paste-flow mark got-"
+settle 1
+read_text "a number"
+set at [row_of 75]
+to $X $Y
+inject -p "dblclick left"
+set sel [selected $S "a double click selects"]
+lassign $sel r0 c0 r1 c1
+set word [seq_text $at $sel]
+if {$r0 != $r1 || $c0 != 0 || $word ne [expr {75 + $r0 - $at}]} { lc_fail "a double click selected {$sel}, not the number of row $r0" }
+if {[copy "a number"] != [string length $word]} { lc_fail "the copy is not as long as $word" }
+type " p"
+want "halcyond: session tile leaf=$S paste key sent" "Space p asks ut to paste"
+never "paste-flow: got-$word PASS" "the pasted line ran before Enter" 3
+key "ret"
+verdict got-$word
+same number $word
+lc_pass "a double click, Space y and Space p put $word in ut's line, which ran at Enter"
+
+# Several rows by a drag, and on into the tile beside.
+fill
+read_text "a drag"
+set at [row_of 75]
+to $X $Y
+button down
+to $X [expr {$Y + 120}]
+button up
+set sel [selected $S "a drag selects"]
+if {[lindex $sel 2] <= [lindex $sel 0]} { lc_fail "the drag selected {$sel}: no row but one" }
+set text [seq_text $at $sel]
+if {[copy "a drag"] != [string length [join $text "\n"]]} { lc_fail "the copy is not as long as {$text}" }
+typing "a drag"
+same drag $text
+fill
+for {set x 700} {$x > 560} {incr x -4} {
+    inject -p "abs [expr {((2 * $x + 1) * 32767) / (2 * ($W - 1))}] [expr {((2 * $Y + 1) * 32767) / (2 * ($H - 1))}]"
+}
+regexp {at ([0-9]+),} [want {tapestryd: divider hover pane [0-9]+ track [0-9]+ at [0-9]+,[0-9]+[\r\n]} "the divider between the tiles"] -> EDGE
+set over "tapestryd: pointer shape ResizeHorizontal at $EDGE,[expr {$Y - 60}]\[\r\n\]"
+read_text "a drag into the tile beside"
+set at [row_of 75]
+to $X $Y
+button down
+to $EDGE [expr {$Y - 60}]
+never $over "the divider's shape in the middle of a selection" 2
+to $BESIDE [expr {$Y - 60}]
+to $BESIDE [expr {$Y - 90}]
+button up
+set sel [selected $S "a drag into the tile beside goes on in its own"]
+if {[lindex $sel 1] != 0 || [lindex $sel 2] <= [lindex $sel 0]} { lc_fail "the drag to the left selected {$sel}" }
+set text [seq_text $at $sel]
+copy "a drag into the tile beside"
+typing "a drag into the tile beside"
+to $EDGE [expr {$Y - 60}]
+want $over "the divider's shape once the button is up"
+same beside $text
+lc_pass "a drag copies its rows whole, and goes on past the tile's edge"
+
+# Held at the upper edge, past what the tile shows.
+fill
+lassign [read_text "the edge"] - rows
+set at [row_of 140]
+to $X $Y
+button down
+to $X 2
+settle 3
+button up
+set sel [selected $S "a drag held at the edge"]
+if {[lindex $sel 2] - [lindex $sel 0] <= $rows} { lc_fail "three seconds at the edge selected {$sel}, no more than the $rows rows shown" }
+typing "the edge"
+lc_pass "a drag held at the upper edge went on through [expr {[lindex $sel 2] - [lindex $sel 0]}] rows"
+
+# Output meanwhile, the two keys without Space, and no prompt.
+type "seq 1 150; sleep 20; seq 9001 9100\n"
+settle 3
+read_text "output meanwhile"
+set at [row_of 75]
+type "v\$"
+type " p"
+want {halcyond: status notice "NO PROMPT TO PASTE AT" \(refusal\)} "Space p while a command runs"
+type "y"
+want {halcyond: status notice "SPACE Y COPIES TO THE CLIPBOARD" \(refusal\)} "y names its key"
+type "p"
+want {halcyond: status notice "SPACE P PASTES THE CLIPBOARD" \(refusal\)} "p names its key"
+want {halcyond: status bar [^\r\n]*running false} "the command ends under the reader" 40
+if {[copy "output meanwhile"] != 2} { lc_fail "the copy is not the 75 that was selected" }
+typing "output meanwhile"
+same meanwhile 75
+lc_pass "a hundred lines arrived under the reader and moved nothing"
+
+# Text as macOS spells it: an e and its accent, and a syllable in three parts. The
+# command says %x71 for a q, so the search finds what was printed and not what was typed.
+type "kaua-term-probe --paste-flow say said '%x71qz cafe%xcc%x81 %xe1%x84%x92%xe1%x85%xa1%xe1%x86%xab end'\n"
+verdict said
+settle 1
+read_text "marks"
+set at [row_of "qqz"]
+set end [look_for "end"]
+if {$end ne [list $at 12]} { lc_fail "`end` was found at {$end}, not at row $at column 12: the accent takes no column, and the syllable two" }
+type "0v\$"
+if {[copy "marks"] != 17} { lc_fail "the copy is not the 17 bytes of the line in whole characters" }
+typing "marks"
+same marks {{qqz caf%xc3%xa9 %xed%x95%x9c end}}
+lc_pass "a letter and its mark are one character, and a syllable's parts one syllable"
+
+# The tile beside closes under a pointer that rests on it.
+key "meta_l+h"
+regexp {leaf=([0-9]+)} [want {halcyond: session tile leaf=[0-9]+ spawned pid=[0-9]+[^\r\n]*/bin/ut} "a tile beside"] -> CLOSES
+settle 3
+key "meta_l+left"
+fill
+# The last place this tile is told, on another row. It is the middle one of three now.
+to 640 [expr {$Y - 160}]
+key "meta_l+right"
+to 1180 $Y
+# A shell that ends leaves its tile on the screen; the key takes the tile away.
+key "meta_l+shift+q"
+want "halcyond: tile $CLOSES (hung up|killed after the hangup grace)" "the tile beside closes"
+settle 2
+inject -p "dblclick left"
+set rested [selected $S "a click where the pointer rested reaches the tile that is there now"]
+to 1180 [expr {$Y - 60}]
+to 1180 $Y
+inject -p "dblclick left"
+set told [selected $S "a click at a place the tile was told"]
+if {$rested ne $told} { lc_fail "a click under the resting pointer selected {$rested}, and one at that place selects {$told}" }
+typing "a click under a resting pointer"
+lc_pass "a click after the tile beside closed lands where the pointer rests"
+
+# Two releases nobody made on the tile.
+fill
+read_text "a button let go elsewhere"
+to $X $Y
+button down
+to $X [expr {$Y + 60}]
+key "meta_l+2"
+want {tapestryd: ptr btn code 272 let go, surface [0-9]+ left \(made 0\)} "a button still down when its tile leaves the screen"
+button up
+key "meta_l+1"
+never "halcyond: session tile leaf=$S selected row" "a release on another workspace ended the drag as a click here" 2
+to $X $Y
+button down
+to $X [expr {$Y + 60}]
+to $BESIDE $Y
+button down
+want {tapestryd: ptr btn code 272 let go, surface [0-9]+ left \(made 0\)} "a press of a button that is down already"
+button up
+never "halcyond: session tile leaf=$S selected row" "a release that never came ended the drag as a click" 2
+key "meta_l+right"
+typing "a button let go elsewhere"
+lc_pass "a button that nobody let go on the tile ends its drag and is no click"
+
+# A full-screen program's screen.
+type "prowl\n"
+want "halcyond: session tile leaf=$S screenmode -> AltScreen" "prowl takes the screen"
+settle 2
+inject -k "ctrl+shift+esc"
+want "halcyond: session tile leaf=$S normal mode" "Ctrl+Shift+Escape reads it"
+type "gg"
+type "vG"
+if {[copy "a program's screen"] < 40} { lc_fail "next to nothing of prowl's screen was copied" }
+inject -k "esc"
+want "halcyond: session tile leaf=$S insert mode" "Escape gives the screen back"
+never "halcyond: session tile leaf=$S screenmode -> Normal" "that Escape reached prowl" 2
+inject -k "esc"
+want "halcyond: session tile leaf=$S screenmode -> Normal" "the next one is prowl's, which quits on it"
+lc_pass "a full-screen program is read and copied from, and keeps its Escape"
+
+# History that goes while it is read.
+type "seq 1 150; sleep 6; seq 1 400000\n"
+settle 3
+read_text "history that goes"
+type "gg"
+want {halcyond: status notice "HISTORY EXPIRED" \(refusal\)} "the history the reader held went" 180
+type "k"
+never "halcyond: session tile leaf=$S insert mode" "the reader was sent back to the prompt" 2
+type "i"
+want "halcyond: session tile leaf=$S insert mode" "back to typing at last"
+lc_pass "history that went said so, and the reader stayed"
+
+lc_pass "transcript: select, search, copy and paste in a real session"
+lc_quit
+exit 0

@@ -152,6 +152,7 @@ pub mod pty_observer {
     }
 }
 mod pane {
+    pub const MAX_PANES: usize = 2;
     pub enum Kind {
         Leaf { surface: Option<usize> },
     }
@@ -164,20 +165,38 @@ struct Layout {
     leaf: u32,
     node: Node,
     focused: Option<usize>,
+    /// The surfaces with a leaf besides surface 0, which has `leaf`.
+    tiles: Vec<usize>,
 }
 impl Layout {
+    fn hosted_leaves(&self) -> Vec<(usize, usize)> {
+        let own = matches!(self.node.kind, pane::Kind::Leaf { surface: Some(_) });
+        let all = own.then_some(0).into_iter().chain(self.tiles.iter().copied());
+        all.enumerate().collect()
+    }
     fn slot_of_id(&self, n: u32) -> Option<usize> {
         (n == self.leaf).then_some(0)
     }
     fn get(&self, n: usize) -> Option<&Node> {
         (n == 0).then_some(&self.node)
     }
+    fn focus(&mut self, slot: usize) -> bool {
+        self.focused = Some(slot);
+        self.epoch += 1;
+        true
+    }
     fn focused_surface(&self) -> Option<usize> {
         self.focused
     }
+    /// Surface n stands in leaf 10 + n.
+    fn focused_id(&self) -> Option<u32> {
+        self.focused.map(|n| 10 + n as u32)
+    }
 }
+#[derive(Clone, Copy)]
 struct Surface {
     owner_conn: u64,
+    owner_peer: u64,
     gen: u32,
 }
 struct Gpu {
@@ -193,9 +212,13 @@ struct Comp {
     layout: Layout,
     gpu: Gpu,
     surface: Surface,
+    /// Surfaces 1 and up, as other processes made them.
+    others: Vec<Option<Surface>>,
     declared: u64,
     interaction_seat: Option<u64>,
     interactions: [Option<interaction::Binding>; 2],
+    owners: [Option<interaction::Owner>; 2],
+    touched: u64,
     ordered: [Option<interaction::Feed>; 2],
     next_ordered: u64,
 }
@@ -204,7 +227,10 @@ impl Comp {
         c == self.declared
     }
     fn surf(&self, n: usize) -> Option<&Surface> {
-        (n == 0).then_some(&self.surface)
+        match n.checked_sub(1) {
+            None => Some(&self.surface),
+            Some(i) => self.others.get(i)?.as_ref(),
+        }
     }
 }
 struct Fid {
@@ -239,15 +265,20 @@ fn setup() -> (Comp, Request) {
                     kind: pane::Kind::Leaf { surface: Some(0) },
                 },
                 focused: Some(0),
+                tiles: vec![],
             },
             gpu: Gpu { seat: 1, phase: 0 },
             surface: Surface {
                 owner_conn: 3,
+                owner_peer: 77,
                 gen: 1,
             },
+            others: vec![],
             declared: 3,
             interaction_seat: None,
             interactions: [None, None],
+            owners: [None, None],
+            touched: 0,
             ordered: [None,None],
             next_ordered: 1,
         },
@@ -477,6 +508,324 @@ fn reusable_fid_exact_replay_and_decode_gate() {
     conn.interaction_control(&mut c, 0, &Request {request:newer.request+1,..r}.encode()).unwrap();
 }
 
+/// Process 40 has tiles 1 and 2, process 50 tile 3, and surface 4 of process 60 has
+/// none. The focus is on tile 1, and a key was pressed there.
+fn owners() -> (Comp, Request) {
+    let (mut c, _) = setup();
+    c.others = [40, 40, 50, 60]
+        .map(|peer| Some(Surface { owner_conn: 100 + peer, owner_peer: peer, gen: 1 }))
+        .to_vec();
+    c.layout.tiles = vec![1, 2, 3];
+    c.layout.focused = Some(1);
+    c.interaction_on_seat(c.gpu.seat);
+    c.interaction_touched(1);
+    (c, by_owner(1, 40))
+}
+fn by_owner(controller: u64, subject: u64) -> Request {
+    Request {
+        op: Op::BindOwner,
+        request: controller,
+        leaf: 0,
+        binder_pid: 0,
+        binding: interaction_control::owner_binding(controller).unwrap(),
+        foreground: 0,
+        subject,
+        controller,
+        context: 8,
+        epoch: 9,
+    }
+}
+fn focus(c: &mut Comp, n: Option<usize>) {
+    c.layout.focused = n;
+    c.layout.epoch += 1;
+    c.interaction_sweep();
+}
+/// The focus goes there, and somebody presses a key.
+fn used(c: &mut Comp, n: usize) {
+    focus(c, Some(n));
+    c.interaction_touched(n);
+}
+/// By a loss whose epoch no record can hold.
+fn poison(c: &mut Comp) {
+    let epoch = std::mem::replace(&mut c.layout.epoch, u64::MAX);
+    let at = c.layout.focused.take();
+    c.interaction_sweep();
+    (c.layout.epoch, c.layout.focused) = (epoch, at);
+}
+fn heard(c: &mut Comp) -> Option<interaction_events::Body> {
+    c.ordered_pop(3).unwrap().map(|r| r.body)
+}
+#[test]
+fn an_owner_binds_only_with_a_tile_it_made_itself() {
+    let (mut c, r) = owners();
+    assert_eq!(c.interaction_request(4, r), Err(1), "not the declared session");
+    assert_eq!(c.interaction_request(3, by_owner(1, 60)), Err(2), "a surface without a tile");
+    assert_eq!(c.interaction_request(3, by_owner(1, 99)), Err(2), "a process without a surface");
+    assert_eq!(c.interaction_request(3, by_owner(1, 77)), Err(2), "the session's own tiles are terminals");
+    let q = c.interaction_request(3, r).unwrap();
+    assert_eq!((q.op, q.request, q.focus, q.seat, q.foreground), (Op::BindOwner, 1, 1, 1, 0));
+    assert!(check(&mut c, r));
+    K.with(|k| assert_eq!((k.borrow().checks, k.borrow().unbinds), (0, 0), "no terminal has a part in it"));
+}
+#[test]
+fn an_owner_is_admitted_on_any_of_its_tiles_and_on_no_other() {
+    let (mut c, r) = owners();
+    c.interaction_request(3, r).unwrap();
+    c.interaction_request(3, by_owner(2, 50)).unwrap();
+    for (at, first, second) in [(Some(1), true, false), (Some(2), true, false), (Some(3), false, true),
+        (Some(0), false, false), (Some(4), false, false), (None, false, false)] {
+        focus(&mut c, at);
+        if let Some(n) = at {
+            c.interaction_touched(n);
+        }
+        assert_eq!((check(&mut c, r), check(&mut c, by_owner(2, 50))), (first, second), "{at:?}");
+    }
+    used(&mut c, 1);
+    for wrong in [
+        Request { subject: 50, ..r },
+        Request { context: 7, ..r },
+        Request { epoch: 8, ..r },
+        by_owner(3, 40),
+    ] {
+        assert_eq!(check(&mut c, wrong), false, "{wrong:?}");
+    }
+    c.declared = 4;
+    assert!(!check(&mut c, r));
+}
+#[test]
+fn a_later_registration_replaces_an_owner_s_and_an_earlier_one_is_refused() {
+    use interaction_events::Body;
+    let (mut c, _) = owners();
+    c.ordered_install(3).unwrap();
+    c.ordered_pop(3).unwrap();
+    let r = by_owner(5, 40);
+    c.interaction_request(3, r).unwrap();
+    for old in [5, 4] {
+        assert_eq!(c.interaction_request(3, by_owner(old, 40)), Err(22));
+        assert_eq!(c.interaction_request(3, by_owner(old, 50)), Err(22));
+    }
+    assert_eq!(check(&mut c, r), true, "a refusal takes nothing away");
+    let next = by_owner(6, 40);
+    c.interaction_request(3, next).unwrap();
+    assert_eq!(heard(&mut c), Some(Body::Retired { leaf: 0, binding: r.binding }));
+    assert!(!check(&mut c, r) && check(&mut c, next));
+    // Two slots: the replacement took its own, so there is one for another process.
+    c.interaction_request(3, by_owner(7, 50)).unwrap();
+    c.layout.tiles.push(4);
+    assert_eq!(c.interaction_request(3, by_owner(8, 60)), Err(12));
+    assert!(check(&mut c, next));
+}
+#[test]
+fn an_owner_ends_with_its_last_tile_and_with_its_session() {
+    use interaction_events::Body;
+    let (mut c, r) = owners();
+    c.ordered_install(3).unwrap();
+    c.ordered_pop(3).unwrap();
+    c.interaction_request(3, r).unwrap();
+    c.others[0] = None;
+    (c.layout.tiles, c.layout.focused) = (vec![2, 3], Some(2));
+    c.interaction_sweep();
+    assert_eq!(heard(&mut c), Some(Body::FocusGained { leaf: 12, binding: r.binding }));
+    assert_eq!(c.ordered_pop(3), Ok(None), "it has another tile, and the focus there");
+    // The slot of its other surface now holds another process's.
+    c.others[1] = c.others[2];
+    c.interaction_sweep();
+    assert_eq!(heard(&mut c), Some(Body::Retired { leaf: 0, binding: r.binding }));
+    assert!(c.owners.iter().all(Option::is_none));
+    let (mut c, r) = owners();
+    c.interaction_request(3, r).unwrap();
+    c.declared = 4;
+    c.interaction_sweep();
+    c.declared = 3;
+    assert!(!check(&mut c, r));
+}
+#[test]
+fn a_focus_that_the_layout_moves_itself_and_gives_back_is_told() {
+    use interaction_events::Body;
+    let (mut c, r) = owners();
+    c.ordered_install(3).unwrap();
+    c.ordered_pop(3).unwrap();
+    used(&mut c, 1);
+    c.interaction_request(3, r).unwrap();
+    c.refocus(3);
+    let epoch = c.layout.epoch;
+    c.refocus(1);
+    c.interaction_sweep();
+    assert_eq!(heard(&mut c), Some(Body::FocusLost { leaf: 0, binding: r.binding, epoch }));
+    assert_eq!(heard(&mut c), Some(Body::FocusGained { leaf: 11, binding: r.binding }));
+    assert_eq!(check(&mut c, r), false, "the press was before the focus went");
+    c.interaction_touched(1);
+    assert_eq!(check(&mut c, r), true, "it has the focus again");
+}
+#[test]
+fn an_owner_loses_the_focus_when_the_last_of_its_tiles_does() {
+    use interaction_events::Body;
+    let (mut c, r) = owners();
+    c.ordered_install(3).unwrap();
+    c.ordered_pop(3).unwrap();
+    c.interaction_request(3, r).unwrap();
+    focus(&mut c, Some(2));
+    focus(&mut c, Some(2));
+    let gained = |leaf| Some(Body::FocusGained { leaf, binding: r.binding });
+    assert_eq!(heard(&mut c), gained(12));
+    assert_eq!(c.ordered_pop(3), Ok(None), "from one of its tiles to another is no loss");
+    let lost = |epoch| Body::FocusLost { leaf: 0, binding: r.binding, epoch };
+    focus(&mut c, Some(3));
+    let away = c.layout.epoch;
+    assert_eq!(heard(&mut c), Some(lost(away)));
+    focus(&mut c, None);
+    assert_eq!(c.ordered_pop(3), Ok(None), "once");
+    // Its tile closes under it: the surface is gone before the focus is looked at.
+    focus(&mut c, Some(1));
+    assert_eq!(heard(&mut c), gained(11));
+    c.others[0] = None;
+    focus(&mut c, Some(0));
+    let epoch = c.layout.epoch;
+    assert_eq!(heard(&mut c), Some(lost(epoch)));
+    // The other takes the focus and closes onto a pane that nothing is in.
+    let (mut c, r) = owners();
+    c.ordered_install(3).unwrap();
+    c.ordered_pop(3).unwrap();
+    c.interaction_request(3, r).unwrap();
+    c.others[0] = None;
+    c.layout.tiles = vec![2, 3];
+    focus(&mut c, None);
+    let away = c.layout.epoch;
+    focus(&mut c, Some(2));
+    assert_eq!(heard(&mut c), Some(lost(away)), "its focus was away in between");
+}
+/// As the session does it: by the stream it hears the answer from.
+#[test]
+fn the_session_hears_which_tile_of_a_program_has_the_focus() {
+    use interaction_events::Body;
+    let (mut c, r) = owners();
+    c.ordered_install(3).unwrap();
+    c.ordered_pop(3).unwrap();
+    let mut conn = Conn { conn_id: 3, fids: [Some(Fid { interaction: None })] };
+    conn.ordered_control(&mut c, 0, &r.encode()).unwrap();
+    let decided = |b: Option<Body>| matches!(b, Some(Body::Decision { result: Ok(_), .. }));
+    let gained = |leaf| Some(Body::FocusGained { leaf, binding: r.binding });
+    assert_eq!(decided(heard(&mut c)), true, "the binding first");
+    assert_eq!(heard(&mut c), gained(11), "it registered with the focus");
+    conn.ordered_control(&mut c, 0, &Request { op: Op::Check, request: 2, ..r }.encode()).unwrap();
+    assert_eq!(decided(heard(&mut c)), true);
+    assert_eq!(heard(&mut c), None, "told once");
+    // A second program registers without it, and gets it.
+    let other = Request { request: 3, ..by_owner(2, 50) };
+    conn.ordered_control(&mut c, 0, &other.encode()).unwrap();
+    assert_eq!(decided(heard(&mut c)), true);
+    assert_eq!(heard(&mut c), None, "it has not the focus");
+    focus(&mut c, Some(3));
+    let epoch = c.layout.epoch;
+    assert_eq!(heard(&mut c), Some(Body::FocusLost { leaf: 0, binding: r.binding, epoch }));
+    assert_eq!(heard(&mut c), Some(Body::FocusGained { leaf: 13, binding: other.binding }));
+    // The same tile again is a gain again. It may stand before the other one's loss.
+    focus(&mut c, Some(1));
+    let epoch = c.layout.epoch;
+    assert_eq!(heard(&mut c), gained(11));
+    assert_eq!(heard(&mut c), Some(Body::FocusLost { leaf: 0, binding: other.binding, epoch }));
+    assert_eq!(heard(&mut c), None);
+}
+#[test]
+fn an_owner_does_not_outlive_the_seat_or_its_stream() {
+    use interaction_events::Body;
+    let (mut c, r) = owners();
+    c.ordered_install(3).unwrap();
+    c.ordered_pop(3).unwrap();
+    c.interaction_request(3, r).unwrap();
+    c.gpu.seat += 1;
+    c.interaction_on_seat(c.gpu.seat);
+    c.interaction_touched(1);
+    assert_eq!(check(&mut c, r), false, "the seat it was made on is over");
+    assert_eq!(heard(&mut c), Some(Body::Reset));
+    c.interaction_request(3, by_owner(2, 40)).unwrap();
+    for _ in 0..1000 {
+        focus(&mut c, None);
+        used(&mut c, 1);
+    }
+    assert_eq!(check(&mut c, by_owner(2, 40)), true, "no program can fill the journal");
+    poison(&mut c);
+    assert_eq!(c.ordered_pop(3), Err(E_IO), "a journal that failed");
+    c.interaction_touched(1);
+    assert_eq!(check(&mut c, by_owner(2, 40)), false, "its stream failed");
+    c.ordered_remove(3);
+    c.ordered_install(3).unwrap();
+    let last = by_owner(3, 40);
+    c.interaction_request(3, last).unwrap();
+    c.interaction_touched(1);
+    assert_eq!(check(&mut c, last), true, "control");
+    c.ordered_remove(3);
+    assert_eq!(check(&mut c, last), false, "its stream is gone");
+}
+
+#[test]
+fn an_owner_is_admitted_only_after_a_press_since_it_got_the_focus() {
+    let (mut c, r) = owners();
+    c.interaction_request(3, r).unwrap();
+    c.interaction_request(3, by_owner(2, 50)).unwrap();
+    assert_eq!(check(&mut c, r), true, "pressed before it was registered");
+    focus(&mut c, Some(2));
+    assert_eq!(check(&mut c, r), true, "in another tile of its own");
+    for away in [Some(3), Some(0), None] {
+        focus(&mut c, away);
+        focus(&mut c, Some(1));
+        assert_eq!(check(&mut c, r), false, "away on {away:?} and back");
+        c.interaction_touched(1);
+        assert_eq!(check(&mut c, r), true, "a press after {away:?}");
+    }
+    // Pressed on tiles of others while this one has the focus, and on none.
+    focus(&mut c, None);
+    for at in [0, 1, 3, 4] {
+        c.interaction_touched(at);
+    }
+    focus(&mut c, Some(1));
+    assert_eq!(check(&mut c, r), false, "pressed while nothing had the focus");
+    for at in [0, 3, 4, 9] {
+        c.interaction_touched(at);
+        assert_eq!(check(&mut c, r), false, "a press in {at}");
+    }
+    c.interaction_touched(2);
+    assert_eq!(check(&mut c, r), true, "in a tile of its own that has not the focus");
+    // What one program was given is not another's.
+    focus(&mut c, Some(3));
+    assert_eq!(check(&mut c, by_owner(2, 50)), false, "the press was the other program's");
+    used(&mut c, 3);
+    assert_eq!((check(&mut c, by_owner(2, 50)), check(&mut c, r)), (true, false));
+}
+/// The session's own tiles are its terminals', whoever registers.
+#[test]
+fn a_press_in_a_terminal_of_the_session_is_no_owner_s() {
+    let (mut c, _) = owners();
+    c.others[0].as_mut().unwrap().owner_peer = 77;
+    let r = by_owner(1, 77);
+    c.interaction_request(3, r).unwrap();
+    used(&mut c, 1);
+    assert_eq!(check(&mut c, r), true, "control: in the tile it made beside them");
+    used(&mut c, 0);
+    assert_eq!(check(&mut c, r), false);
+}
+#[test]
+fn a_press_does_not_outlive_the_seat() {
+    let (mut c, r) = owners();
+    c.interaction_request(3, r).unwrap();
+    assert_eq!(check(&mut c, r), true);
+    c.gpu.seat += 1;
+    assert_eq!(check(&mut c, r), false, "the registration went with the seat");
+    let next = by_owner(2, 40);
+    c.interaction_request(3, next).unwrap();
+    assert_eq!(check(&mut c, next), false, "and the press with it");
+    c.interaction_touched(1);
+    assert_eq!(check(&mut c, next), true);
+    // The seat is back, and a key comes before the session's first request.
+    c.gpu.seat += 1;
+    c.interaction_on_seat(c.gpu.seat);
+    c.interaction_touched(1);
+    c.interaction_on_seat(c.gpu.seat);
+    let last = by_owner(3, 40);
+    c.interaction_request(3, last).unwrap();
+    assert_eq!(check(&mut c, last), true, "a key of this seat");
+}
+
 #[test]
 fn seat_generation_change_between_loop_and_request_revokes_context() {
     let (mut c, p) = active();
@@ -501,10 +850,10 @@ fn ordered_producer_replays_decision_without_repeating_kernel_authority() {
     conn.ordered_control(&mut c,0,&p.encode()).unwrap();
     assert!(matches!(c.ordered_pop(3).unwrap().unwrap().body,Body::Terminal{subject:30,..}));
     assert!(matches!(c.ordered_pop(3).unwrap().unwrap().body,Body::Decision{result:Ok(_),..}));
-    // Twice away before anybody reads: the first time is told.
-    c.layout.epoch=10;c.interaction_focus_lost(0);c.layout.epoch=12;c.interaction_focus_lost(0);
+    // Twice away and back before anybody reads: the first time is told.
+    c.layout.epoch=9;focus(&mut c,None);focus(&mut c,Some(0));focus(&mut c,None);focus(&mut c,Some(0));
     let q=Request{op:Op::Check,request:3,..p};conn.ordered_control(&mut c,0,&q.encode()).unwrap();
-    assert!(matches!(c.ordered_pop(3).unwrap().unwrap().body,Body::FocusLost{epoch:10,..}));
+    let lost=heard(&mut c);assert_eq!(matches!(lost,Some(Body::FocusLost{epoch:10,..})),true,"{lost:?}");
     let decision=c.ordered_pop(3).unwrap().unwrap();
     assert!(matches!(decision.body,Body::Decision{..}));
     let checks=K.with(|k|k.borrow().checks);conn.ordered_control(&mut c,0,&q.encode()).unwrap();
@@ -514,13 +863,25 @@ fn ordered_producer_replays_decision_without_repeating_kernel_authority() {
 }
 
 #[test]
+fn a_terminal_that_is_bound_with_the_focus_is_told_of_its_first_loss() {
+    use interaction_events::Body;
+    let (mut c, r) = setup();
+    c.ordered_install(3).unwrap();
+    c.ordered_pop(3).unwrap();
+    c.interaction_request(3, r).unwrap();
+    assert_eq!(matches!(heard(&mut c), Some(Body::Terminal { .. })), true);
+    // No other request has looked at the focus in between.
+    focus(&mut c, None);
+    let lost = heard(&mut c);
+    assert_eq!(matches!(lost, Some(Body::FocusLost { binding: 10, .. })), true, "{lost:?}");
+}
+
+#[test]
 fn ordered_overflow_retires_context_and_reopen_cannot_revive_it() {
     let (mut c,p)=active();c.ordered_install(3).unwrap();
     let first=c.ordered_pop(3).unwrap().unwrap();
-    for _ in 0..1000 {c.interaction_focus_lost(0);}
-    assert!(check(&mut c,p),"no program can fill the journal");
-    // A loss whose epoch no record can hold.
-    let epoch=std::mem::replace(&mut c.layout.epoch,u64::MAX);c.interaction_focus_lost(0);c.layout.epoch=epoch;
+    for _ in 0..1000 {focus(&mut c,None);focus(&mut c,Some(0));}
+    assert!(check(&mut c,p),"no program can fill the journal");poison(&mut c);
     assert_eq!(c.ordered_pop(3),Err(E_IO));
     assert!(!check(&mut c,p));
     c.ordered_remove(3);c.ordered_install(3).unwrap();
