@@ -107,6 +107,10 @@ it skips without it. With a matching image it verifies 20,000 bytes across two
 processes, enters physical Ctrl+Alt+F10 with a retained read snapshot, requires
 the old application connection to fail afterward, then rebinds and checks that
 the session value survived. It captures the trusted scene and restored workspace.
+Its job leg (`--clipboard jobs`) keeps the focus in one terminal and moves only the job: a
+second process of the job in front is refused with the first one's numbers, the job itself
+once Ctrl-Z and `bg` have put it behind the shell, and one that left the terminal's session;
+`fg` and nothing else gets it a new registration, and the old one stays over.
 This is not the pending/partial-output SAK or multi-session capacity witness.
 
 `ls-halcyon-clipboard-async` is the same workflow over a private ring, and it needs the

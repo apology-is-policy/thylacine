@@ -133,6 +133,19 @@ type "kaua-term-probe --clipboard own-modes\n"
 bar_shows {INS false APP false VIS true NOR false APP false}
 lc_expect "clipboard-probe: own-modes PASS" "the bar shows a program's mode at its own tiles while one of them has the focus"
 after 500
+# Of a terminal's processes only the one that registered in front has the clipboard, and only
+# while its job is there. The mark says that the shell has the terminal: no line of the serial
+# console does.
+type "kaua-term-probe --clipboard jobs\n"
+own_expect "jobs STOP" "a second process of the job has none of the first one's registration"
+key "ctrl+z"
+type "kaua-term-probe --paste-flow mark stopped\n"
+lc_expect "paste-flow: stopped PASS" "the job is stopped and the shell is in front"
+type "bg\n"
+own_expect "jobs BEHIND" "behind the shell the job has lost its registration and gets no new one"
+type "fg\n"
+own_expect "jobs PASS" "in front again it registers anew, the old registration stays over, and one that leaves the session gets none"
+after 500
 type "kaua-term-probe --clipboard own\n"
 own_expect "own TILES" "a program copies and pastes in its own two tiles after a key or a click there, and in none that is not"
 own_expect "own PASS" "its registration ended with its last tile"
