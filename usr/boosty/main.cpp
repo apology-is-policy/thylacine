@@ -1,4 +1,4 @@
-// boosty [--private] [ADDRESS...]: the browser. Without an address it opens an empty page.
+// boosty [--private] [--] [ADDRESS...]: the browser. Without an address it opens an empty page.
 #include "config.h"
 #include "Window.h"
 
@@ -47,7 +47,7 @@ int main(int argc, char** argv)
             break;
         }
         if (strcmp(argv[first], "--private")) {
-            fprintf(stderr, "usage: boosty [--private] [ADDRESS...]\n");
+            fprintf(stderr, "usage: boosty [--private] [--] [ADDRESS...]\n");
             return 2;
         }
         isPrivate = true;
@@ -57,9 +57,9 @@ int main(int argc, char** argv)
     if (isPrivate)
         WebKit::keepNothing();
     auto contextConfiguration = adoptWK(WKContextConfigurationCreate());
-    // Started by a path, this file is the program of all the engine's processes; by a bare name, the installed one is.
-    if (strchr(program, '/'))
-        WKContextConfigurationSetWebProcessPath(contextConfiguration.get(), adoptWK(WKStringCreateWithUTF8CString(program)).get());
+    // The page and network processes run this same program. A bare name needs the installed path.
+    auto* engineProgram = slash ? program : "/webkit/boosty";
+    WKContextConfigurationSetWebProcessPath(contextConfiguration.get(), adoptWK(WKStringCreateWithUTF8CString(engineProgram)).get());
     auto context = adoptWK(WKContextCreateWithConfiguration(contextConfiguration.get()));
 
     // The default store makes its directories as soon as it is asked for.

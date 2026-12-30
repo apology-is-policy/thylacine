@@ -3,7 +3,7 @@
 # with none taken back all of them are right. One line "WINDOWPLANTED ok|RED number run: what"; WINDOWPLANTED END.
 set -uo pipefail
 boosty=$1 pagepaint=$2; here=$(cd "$(dirname "$0")" && pwd); mkdir "$3" || exit 1; cd "$3" || exit 1; red=0; trap 'echo "WINDOWPLANTED END $red red"' EXIT
-export here boosty pagepaint
+export here boosty pagepaint FORGED=1
 python3 "$here/windowplant.py" --list > list; cut -d' ' -f2 list | sort -u > runs
 ONLY=$(tr '\n' ' ' < runs) bash "$here/windowtest.sh" "$boosty" "$pagepaint" none > none.out 2>&1
 # What some of them do hangs on which of two messages comes first: one that nobody has seen is tried twice more.
