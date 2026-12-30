@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md", "docs/PORTABILITY.md"]
 created: 2026-08-03
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -198,7 +198,8 @@ rest of the direct map's tables come from memory at boot. Per-Proc trees are all
 a recursive walk that frees **only translation-table pages** — leaf pages belong
 to the VMA layer and are freed through the Burrow's refcounts.
 
-Every page-table page is zeroed before it returns to the allocator: a freed
+Every page-table page is wiped as it returns to the allocator, by `free_pages` as every page is
+(since 2026-12-29; by a function of this file until then): a freed
 level-3 table is full of physical addresses of user pages, and a speculative
 walker reaching a recycled page should find zeros.
 
