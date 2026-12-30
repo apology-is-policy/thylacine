@@ -9,6 +9,7 @@
 
 #include <thylacine/cons.h>
 #include <thylacine/extinction.h>
+#include <thylacine/fault_test.h>
 #include <thylacine/smp.h>
 #include <thylacine/sched.h>
 #include <thylacine/spinlock.h>
@@ -17,6 +18,7 @@
 #include "../arch/arm64/halls.h"
 #include "../arch/arm64/timer.h"
 #include "../arch/arm64/exception.h"   // _torpor
+#include "../arch/arm64/fwscreen.h"
 #include "../arch/arm64/uart.h"
 
 // #214: extinction re-entrancy guard. If the dump path itself faults
@@ -258,6 +260,11 @@ static void extinction_report_suppressed(void) {
     uart_puts(" (banners suppressed to keep the line above intact)\n");
 }
 
+// Where the banner begins in all that was printed: from there on it is shown on a monitor,
+// for a board that has one (fwscreen.h), as the last thing that a dying CPU does. Whatever
+// goes wrong in there finds the message on the wire already.
+static u64 g_extinction_from;
+
 // Returns only at depth 1 (the normal path). Depth >= 2 parks.
 static void extinction_reentry_guard(const char *msg) {
     unsigned cpu = smp_cpu_idx_self();
@@ -266,11 +273,14 @@ static void extinction_reentry_guard(const char *msg) {
     g_extinction_depth[cpu] = depth;
     if (depth < 2u) return;
     if (depth == 2u && g_extinction_owner[cpu]) {
+        // None yet when the first one died before its banner.
+        const u64 from = g_extinction_from ? g_extinction_from : uart_written();
         uart_puts("\nEXTINCTION: (recursive on cpu ");
         uart_putdec((u64)cpu);
         uart_puts("; halls dump suppressed) ");
         uart_puts(msg);
         uart_puts("\n");
+        fwscreen_last(from);
     }
     _torpor();
 }
@@ -320,6 +330,7 @@ void extinction(const char *msg) {
     extinction_reentry_guard(msg);
     if (!extinction_claim_console()) extinction_park_suppressed();
     extinction_claim_ring();
+    g_extinction_from = uart_written();
     uart_puts("\n");
     uart_puts("EXTINCTION: ");
     uart_puts(msg);
@@ -332,6 +343,7 @@ void extinction(const char *msg) {
     extinction_report_suppressed();
     extinction_report_ring();
     extinction_report_claim();
+    fwscreen_last(g_extinction_from);
     _torpor();
 }
 
@@ -340,13 +352,14 @@ void extinction_with_addr(const char *msg, uintptr_t addr) {
     extinction_reentry_guard(msg);
     if (!extinction_claim_console()) extinction_park_suppressed();
     extinction_claim_ring();
+    g_extinction_from = uart_written();
     uart_puts("\n");
     uart_puts("EXTINCTION: ");
     uart_puts(msg);
     uart_puts(" ");          // uart_puthex64 emits its own "0x" prefix
     uart_puthex64((uint64_t)addr);
     uart_puts("\n");
-#ifdef THYLACINE_FAULT_TEST_el1_sync_runaway
+#if defined(THYLACINE_FAULT_TEST_screen_of_qemu) || defined(THYLACINE_FAULT_TEST_el1_sync_runaway)
     // #246: the ONLY reachable route to el1_sync_runaway -- take EL1-sync depth
     // from 2 (where the #806 guard called us) to EL1_SYNC_DEPTH_MAX. Placed
     // HERE, after the ring claim and the ABI line and BEFORE halls_dump,
@@ -355,17 +368,14 @@ void extinction_with_addr(const char *msg, uintptr_t addr) {
     // varies with the dump's contents. It also puts the runaway's claim-or-own
     // and cons_tx_claim_for_dump on their ALREADY-OWNED-BY-THIS-CPU arms, which
     // no other test constructs. Absent from every build that does not define
-    // this variant -- verify the production ELF is byte-identical, do not
+    // one of these variants -- verify the production ELF is byte-identical, do not
     // assume it.
-    {
-        volatile uint64_t *q = (volatile uint64_t *)0xffff999911000000ULL;
-        __asm__ __volatile__("" : "+r"(q));
-        *q = 0xdeadu;
-    }
+    fault_test_behind_the_banner();
 #endif
     halls_dump((void *)0);
     extinction_report_suppressed();
     extinction_report_ring();
     extinction_report_claim();
+    fwscreen_last(g_extinction_from);
     _torpor();
 }

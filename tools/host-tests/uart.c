@@ -537,6 +537,45 @@ static const char *cleaned_to_memory(void) {
     return why;
 }
 
+// Each of the last places has its byte with its number: that of the record.
+static bool mirrored(const u32 *ring) {
+    const struct uart_kept *const k = uart_kept();
+    for (u64 at = k->written > LOGRING_PLACES ? k->written - LOGRING_PLACES : 0; at < k->written; at++)
+        if (ring[at % LOGRING_PLACES] != ((u32)(at / LOGRING_PLACES + 1u) << 8 | (u8)k->text[at % UART_KEPT])) return false;
+    return true;
+}
+
+// For a painter: all that was printed before it came, and every byte from then on.
+static const char *mirrored_for_a_painter(void) {
+    const char *why = NULL;
+    d.character = 300;
+    uart_puts("before\n");
+    CHECK(start(), "it was not taken");
+    while (uart_kept()->written < 10000) uart_keep((const u8 *)LONG, sizeof LONG - 1);
+    const u32 *const ring = uart_mirror();
+    CHECK(uart_written() == uart_kept()->written, "another count");
+    CHECK(mirrored(ring), "what was printed before is not there");
+    uart_puts("a line\n");
+    CHECK(mirrored(ring), "a character is not there");
+    uart_keep((const u8 *)LONG LONG LONG, 3 * (sizeof LONG - 1));
+    CHECK(mirrored(ring), "a unit is not there");
+    CHECK(uart_mirror() == ring && mirrored(ring), "a second reader has another");
+    while (uart_kept()->written < 40000) uart_keep((const u8 *)LONG, sizeof LONG - 1);
+    CHECK(mirrored(ring), "it is not there on the way round");
+    return why;
+}
+
+static const char *mirrored_from_the_first_byte(void) {
+    const char *why = NULL;
+    uart_puts("before\n");
+    CHECK(start(), "it was not taken");
+    const u32 *const ring = uart_mirror();
+    uart_puts("\xc2\xa7!");
+    CHECK(mirrored(ring), "it is not all there");
+    for (u32 i = (u32)uart_kept()->written; i < LOGRING_PLACES; i++) CHECK(ring[i] == 0, "a place says that it was printed");
+    return why;
+}
+
 static const char *kept_as_a_test_stalls_it(void) {
     const char *why = NULL;
     started();
@@ -790,6 +829,8 @@ static const struct { const char *name; const char *(*it)(void); int only; } cas
     { "another_cpu_prints", another_cpu_prints, BOTH },
     { "a_dead_cpu_has_the_lock", a_dead_cpu_has_the_lock, BOTH },
     { "cleaned_to_memory", cleaned_to_memory, BOTH },
+    { "mirrored_for_a_painter", mirrored_for_a_painter, BOTH },
+    { "mirrored_from_the_first_byte", mirrored_from_the_first_byte, BOTH },
     { "kept_as_a_test_stalls_it", kept_as_a_test_stalls_it, BOTH },
     { "a_console_without_a_line", a_console_without_a_line, BOTH },
     { "nobody_takes_it_and_no_clock", nobody_takes_it_and_no_clock, BOTH },
