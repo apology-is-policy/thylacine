@@ -11,7 +11,10 @@
 # the layout that the tool restores gets ten panes beside the shell's, and what types waits for its cue, connected.
 # They stand in two columns: a pane is 88 pixels high at the least, so eight in one do not fit on a display of 800.
 #
-# Needs the default image (tools/build.sh kernel): a gate image has no graphical session.
+# The layout goes into the pool, which has nothing of /lib/halcyon as it is baked: what the host owner puts there comes
+# before the file of that name on the system's disk, and the rest stays the system's (docs/SYSTEM-DISK-DESIGN.md 5).
+#
+# Needs an image whose login starts a session: the default one (tools/build.sh kernel), or THYLACINE_HALCYON_SESSION=1.
 set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
 source [file join [file dirname [info script]] lib.exp]
 set qmp [lc_qmp_sock]
@@ -39,7 +42,7 @@ foreach column {1 2} {
 }
 puts $layout "  leaf env"
 close $layout
-lc_disk "a welcome of ten panes" "write /lib/halcyon/layouts/default $qmp.layout"
+lc_disk "a welcome of ten panes" "mkdir /lib/halcyon" "mkdir /lib/halcyon/layouts" "write /lib/halcyon/layouts/default $qmp.layout"
 
 lc_boot
 want {Thylacine login: } "the login prompt" $lc_boot_timeout
