@@ -219,6 +219,8 @@ pub struct MenuItem {
     pub enabled: bool,
     /// A 1 px `separator` rule above this item (14.2).
     pub separator_before: bool,
+    /// What is in force: a check at the right end of its row, as in the theme picker (14.2).
+    pub checked: bool,
 }
 
 impl MenuItem {
@@ -228,6 +230,7 @@ impl MenuItem {
             action,
             enabled: true,
             separator_before: false,
+            checked: false,
         }
     }
 }
@@ -575,6 +578,10 @@ const INST_MARK_Y: i32 = 6;
 const INST_MARK_H: i32 = 16;
 const INST_SEP_MARGIN: i32 = 4;
 const INST_SEP_INSET: i32 = 8;
+/// The check of what is in force, and the column that it has in a menu with one (the picker's).
+const INST_CHECK_W: i32 = 16;
+const INST_CHECK_GAP: i32 = 10;
+const INST_CHECK_PX: f32 = 12.0;
 
 /// The menu's surface size for its content at the sheet's scale: the
 /// widest of the title (type label + ref) and the items, padded; one row
@@ -608,16 +615,38 @@ pub fn menu_size(m: &Menu, sheet: &Sheet, gs: &mut GlyphSource, max_h: u32) -> (
 /// first item shown: the one shown last time, moved only as far as the
 /// selection needs, so that the list stands still under the pointer.
 pub fn item_window(m: &Menu, h: u32, sheet: &Sheet, gs: &GlyphSource) -> (usize, usize) {
-    let rh = row_h(gs, sheet).max(1);
-    let pad_y = if sheet.profile == libhalcyon::instrument::Profile::Instrument {
-        sheet.ipx(INST_PAD)
+    let fit = |first| items_from(m, first, h, sheet, gs);
+    let mut first = m.top.min(m.sel);
+    // While there are items above, no room is left below the last one.
+    while first > 0 && first - 1 + fit(first - 1) >= m.items.len() {
+        first -= 1;
+    }
+    while first + fit(first) <= m.sel {
+        first += 1;
+    }
+    (first, fit(first))
+}
+
+/// How many items from `first` on have room in `h`, each with the rule above it; one at the least.
+fn items_from(m: &Menu, first: usize, h: u32, sheet: &Sheet, gs: &GlyphSource) -> usize {
+    let pad = if sheet.profile == libhalcyon::instrument::Profile::Instrument {
+        INST_PAD
     } else {
-        sheet.ipx(MENU_PAD_Y)
+        MENU_PAD_Y
     };
-    let fit = ((h as i32 - 2 * pad_y - sheet.hairline - title_h(gs, sheet)) / rh).max(1) as usize;
-    let last = m.items.len().saturating_sub(fit);
-    let first = m.top.min(last).min(m.sel).max((m.sel + 1).saturating_sub(fit));
-    (first, fit)
+    let mut room = h as i32 - 2 * sheet.ipx(pad) - sheet.hairline - title_h(gs, sheet);
+    let mut n = 0;
+    for it in m.items.iter().skip(first) {
+        room -= row_h(gs, sheet);
+        if it.separator_before && n > 0 {
+            room -= sep_h(sheet);
+        }
+        if room < 0 {
+            break;
+        }
+        n += 1;
+    }
+    n.max(1)
 }
 
 /// The item rows in view from item `first` on: each item and the top of its
@@ -630,7 +659,7 @@ fn item_rows(m: &Menu, first: usize, h: u32, sheet: &Sheet, gs: &GlyphSource) ->
         MENU_PAD_Y
     };
     let mut y = sheet.ipx(pad) + title_h(gs, sheet) + sheet.hairline;
-    let (_, fit) = item_window(m, h, sheet, gs);
+    let fit = items_from(m, first, h, sheet, gs);
     let mut out = Vec::new();
     for (i, it) in m.items.iter().enumerate().skip(first).take(fit) {
         if it.separator_before && i > first {
@@ -685,7 +714,7 @@ fn menu_size_inst(m: &Menu, sheet: &Sheet, gs: &mut GlyphSource, max_h: u32) -> 
         w = w.max(run_width(gs, item_face, ipx, NO_VERBS.chars()));
     }
     for it in m.items.iter() {
-        w = w.max(run_width(gs, item_face, ipx, it.label.chars()));
+        w = w.max(run_width(gs, item_face, ipx, it.label.chars()) + check_w(m, sheet));
     }
     let w = (w + 2 * sheet.ipx(INST_PAD_X) + 2 * sheet.ipx(INST_PAD))
         .clamp(sheet.ipx(INST_MIN_W), sheet.ipx(INST_MAX_W))
@@ -697,6 +726,15 @@ fn menu_size_inst(m: &Menu, sheet: &Sheet, gs: &mut GlyphSource, max_h: u32) -> 
         + m.items.len().max(1) as i32 * row_h(gs, sheet)
         + seps * sep_h(sheet);
     (w, (h.max(1) as u32).min(max_h.max(1)))
+}
+
+/// What the checks take of a menu's rows: nothing where no item has one.
+fn check_w(m: &Menu, sheet: &Sheet) -> i32 {
+    if m.items.iter().any(|it| it.checked) {
+        sheet.ipx(INST_CHECK_GAP) + sheet.ipx(INST_CHECK_W)
+    } else {
+        0
+    }
 }
 
 fn push_body(
@@ -953,11 +991,22 @@ fn menu_list_inst(m: &Menu, w: u32, h: u32, sheet: &Sheet, gs: &mut GlyphSource)
                 color: i.amber,
             });
         }
-        let (refs, _) = gs.shape_run(item_face, ipx, it.label.chars());
+        let room = wi - 2 * (pad + pad_x) - check_w(m, sheet);
+        let cut = run_width(gs, item_face, ipx, it.label.chars()) > room;
+        let cut = cut.then(|| crate::chrome::fit_end_pub(gs, item_face, ipx, &it.label, room));
+        let (refs, _) = gs.shape_run(item_face, ipx, cut.as_deref().unwrap_or(&it.label).chars());
         if !refs.is_empty() {
             let base = y + centre(gs, item_face, ipx, rh);
             let ink = if it.enabled { i.text } else { i.dim };
             cart.push_glyphs(gen, pad + pad_x, base, ink, &refs);
+        }
+        if it.checked {
+            let cpx = sheet.px(INST_CHECK_PX);
+            let (refs, _) = gs.shape_run(sheet.face_mono_text, cpx, "\u{2713}".chars());
+            if !refs.is_empty() {
+                let base = y + centre(gs, sheet.face_mono_text, cpx, rh);
+                cart.push_glyphs(gen, wi - pad - pad_x - sheet.ipx(INST_CHECK_W), base, i.amber, &refs);
+            }
         }
     }
     cart
@@ -1699,6 +1748,85 @@ mod tests {
         assert_eq!(m.press((50, y), w, h, &s, &gs), Some(m.items[top].action.clone()));
         m.key(MenuKey::Up);
         assert_eq!(item_window(&m, h, &s, &gs).0, top - 1, "the keyboard scrolls it by one");
+    }
+
+    /// A menu with rules between its rows, at every height: the selection is on a whole row, and
+    /// where a row is left out there was no room for it.
+    #[test]
+    fn a_list_with_rules_shows_whole_rows_at_every_height() {
+        for s in [sheet(), instrument(), instrument_at(150)] {
+            let mut gs = GlyphSource::new_vendored(64);
+            let mut m = workspace_menu(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 0);
+            for i in [1, 2, 7] {
+                m.items[i].separator_before = true;
+            }
+            let (_, all) = menu_size(&m, &s, &mut gs, u32::MAX);
+            let (rh, pad) = (row_h(&gs, &s), if s.profile == instrument().profile { INST_PAD } else { MENU_PAD_Y });
+            let above = |it: &MenuItem| rh + if it.separator_before { sep_h(&s) } else { 0 };
+            let least = (2 * s.ipx(pad) + title_h(&gs, &s) + s.hairline + rh) as u32;
+            for h in least..=all {
+                let room = h as i32 - s.ipx(pad);
+                for sel in (0..12).chain((0..12).rev()) {
+                    m.sel = sel;
+                    m.top = item_window(&m, h, &s, &gs).0;
+                    let rows = item_rows(&m, m.top, h, &s, &gs);
+                    let &(last, y) = rows.last().unwrap();
+                    assert!(rows.iter().any(|r| r.0 == sel), "{sel} of {h}");
+                    assert!(y + rh <= room, "row {last} ends at {} of {room}", y + rh);
+                    match m.items.get(last + 1) {
+                        Some(next) => assert!(y + rh + above(next) > room, "{h}: room for {}", last + 1),
+                        None if m.top > 0 => {
+                            // The row above the first one brings the rule of the first one along.
+                            let more = above(&m.items[m.top]);
+                            assert!(y + rh + more > room, "{h}: room for {}", m.top - 1);
+                        }
+                        None => {}
+                    }
+                }
+            }
+            m.sel = 11;
+            m.top = 0;
+            assert_eq!(item_window(&m, all, &s, &gs), (0, 12), "its own size shows all of it");
+        }
+    }
+
+    /// (x, ink, width) of the runs of a menu's rows, in their order.
+    fn row_runs(c: &Cartoon) -> Vec<(i32, u32, i32)> {
+        let runs = c.ops.iter().filter_map(|op| match *op {
+            Op::Glyphs { baseline_x, color, start, count, .. } => {
+                let g = &c.runs[start as usize..(start + count) as usize];
+                Some((baseline_x, color, g.iter().map(|r| r.advance).sum()))
+            }
+            _ => None,
+        });
+        runs.skip(1).collect()
+    }
+
+    #[test]
+    fn what_is_in_force_has_a_check_that_no_label_reaches() {
+        let s = instrument();
+        let mut gs = GlyphSource::new_vendored(64);
+        let mut m = workspace_menu(&[1, 2, 3], 0);
+        let (w0, h0) = menu_size(&m, &s, &mut gs, 900);
+        assert_eq!(row_runs(&menu_list(&m, w0, h0, &s, &mut gs)).len(), 3, "no check, no run for one");
+        m.items[1].checked = true;
+        for (label, whole) in [("A keyboard's title that is just wide", true), (&"long ".repeat(20), false)] {
+            m.items[2].label = String::from(label);
+            let (w, h) = menu_size(&m, &s, &mut gs, 900);
+            assert_eq!(h, h0);
+            let runs = row_runs(&menu_list(&m, w, h, &s, &mut gs));
+            assert_eq!(runs.len(), 4);
+            let col = w as i32 - 4 - 10 - 16;
+            assert_eq!((runs[2].0, runs[2].1), (col, s.inst.amber), "after the label of its own row");
+            let label_w = run_width(&mut gs, s.face_body, s.px(INST_ITEM_PX), label.chars());
+            assert_eq!(runs[3].2 >= label_w - 1, whole, "{} of {label_w}", runs[3].2);
+            assert!(runs[3].0 + runs[3].2 <= col - 9, "{label}: {} at {col}", runs[3].0 + runs[3].2);
+        }
+        // A label that is too long for a menu without checks ends in it too.
+        m.items[1].checked = false;
+        let (w, h) = menu_size(&m, &s, &mut gs, 900);
+        let long = row_runs(&menu_list(&m, w, h, &s, &mut gs))[2];
+        assert!(w == 320 && long.0 + long.2 <= 320 - 14, "{long:?}");
     }
 
     /// Every place on two small displays where an object can be clicked twice.

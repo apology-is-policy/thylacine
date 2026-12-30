@@ -844,8 +844,35 @@ struct tevent {              /* little-endian, 24 bytes, version-pinned wire */
 
 - **The compositor owns the keymap** (anti-Wayland-xkb decision): every KEY
   event carries BOTH the raw code (games) and the resolved rune (shells,
-  Plan 9-style). No keymap hand-off protocol, no client-side xkb. Layouts are
-  a tapestryd config concern.
+  Plan 9-style). No keymap hand-off protocol, no client-side xkb.
+- **A layout is a text** (operator vote, 2026-12-29): what each key types alone,
+  with Shift, with the right Option or Alt key and with both, and what an accent
+  makes of the letter after it (`usr/lictor/src/layout.rs`; a key without a line
+  is a US one, which is what is built in). The left Option key stays Alt. A
+  shortcut is where its letter is printed, not where a US keyboard has it, so the
+  chords below and Control go by the layout too. The raw code of a KEY event does
+  not.
+- **There are two owners of the keys, and each reads the text itself**: the
+  compositor and, for a trusted episode, Lictor. What passes from the one to the
+  other is a word, so no program of a session can put a layout before the trusted
+  screen, on which other letters than the printed ones would be typed. The words:
+  `mac`, the layout in force on the Mac (`/mnt/mac/keymap`; whoever has read it
+  and reads again from its beginning waits until it is another); the name of a
+  file of `/lib/keymap`; `system`, what the machine has for whoever chose nothing:
+  the word of `thylacine.keymap=` on the kernel's command line, else `mac`, and
+  where there is no Mac the built-in one. The files are in the boot image, which
+  is the root of both owners for good, so a layout is there for the first
+  passphrase, before any disk is.
+- **The choice is the seat's**, as the theme and the scale are: `keymap <word>`, or
+  `keymap <word> both` for a left Option key that types the third letters as the right
+  one does, in `ctl` is for the console's renderer and for the session that was
+  declared and hosts, and it ends with the connection that made it. A word that leads
+  to no layout is refused (`E_INVAL`) and changes nothing. A read of `ctl` has the line
+  `keymap <word> <right|both> <short name> <title>` for what is in force; the word there
+  is `mac` or a file's name, never `system`. When that changes the session gets a
+  LAYOUT event, as for a new scale, and reads `ctl` again. The file `keymaps` beside
+  `chords` lists what the verb takes, a line `<word> <short name> <title>` for each: the
+  Mac's first, where there is one, then the files of `/lib/keymap` by their titles.
 - **Pointer coords are surface-relative** — absolute screen coords would leak
   placement through the D5 wall.
 - **PTR_REL is the mouse-look stream** (the relative-mouse arc): every
