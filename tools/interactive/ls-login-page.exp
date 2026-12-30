@@ -1,0 +1,236 @@
+#!/usr/bin/expect -f
+# ls-login-page -- what a person has to read of a login that came to nothing, or of a recovery, stands on the page of
+# the next login, and stays there as long as it is needed (docs/FIRST-START.md section 4). Needs an image baked with
+# FIRST_START=y (tools/build.sh kernel --config people), whose first start gives a recovery phrase.
+#
+#   the first start  a second Enter after the last word takes nothing away: that the system is theirs stands under the
+#                    login's places.
+#   the window       it is made larger, and then smaller, while a passphrase is asked for that is wrong. The page
+#                    was drawn for the old size, so it goes, and "login incorrect" stands where the next page has it.
+#   the recovery     the window is made larger while the phrase is asked for, and Enter is pressed twice after
+#                    the last word. What to do next stands on the login's page, under the rows for a refusal.
+#   refusals         two of them after it: each says its reason in its own rows, and nothing takes away what the
+#                    recovery said.
+#   the other one    a recovery with the phrase that has been replaced is refused, and says beside the reason that
+#                    the other of two phrases may be the right one.
+#   the session      the new passphrase opens one, and the page is gone before it.
+#
+# All of it is read off the serial line, which gets what the screen gets: the row and the column of a text are in the
+# sequence before it. How many cells the screen has is asked of nobody: a page is known by the place of its prompt,
+# and everything else is counted from there. The renderer says nothing on that line when it has taken a new size, so
+# a page that still has the old place is asked for again.
+
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+set ::env(THYLACINE_GPU_RES) 1280x800
+set ::env(THYLACINE_VNC_SOCKET) /tmp/ls-login-page-[pid].sock
+set ::env(THYLACINE_DISPLAY) vnc-unix
+
+source [file join [file dirname [info script]] lib.exp]
+
+lc_require_image {noowner}
+
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+set ppm /tmp/ls-login-page-[pid].ppm
+set what "the boot"
+
+source [file join [file dirname [info script]] display-follow.tcl]
+
+set NAME ada
+set PASS "a first passphrase"
+set NEW "another passphrase"
+# Counted from the row of the login's first prompt: why it came to nothing, and what is to be kept.
+set WHY 4
+set KEPT 8
+
+# Wait for `re` and give back what it captured. All that was said up to its end goes to `since`, which the leg empties.
+set since ""
+proc hears {re phase} {
+    global lc_cmd_timeout timeout
+    set timeout $lc_cmd_timeout
+    set ::what $phase
+    expect {
+        -re $re { }
+        timeout { lc_fail "timeout (${lc_cmd_timeout}s) waiting for \[$re\] during '$phase'" }
+        eof     { lc_fail "unexpected EOF during '$phase'" }
+    }
+    append ::since $expect_out(buffer)
+    return [lrange [regexp -inline -- $re $expect_out(0,string)] 1 end]
+}
+
+# The row and the column at which `text` begins on a page.
+proc place {text phase} {
+    set at [hears "\x1b\\\[(\[0-9\]+);(\[0-9\]+)H(?:\x1b\\\[\[0-9;\]*\[Km\])*[lc_words $text]" $phase]
+    lc_step "'$text' is in row [lindex $at 0], column [lindex $at 1] ($phase)"
+    return $at
+}
+proc under {page rows} { return [list [expr {[lindex $page 0] + $rows}] [lindex $page 1]] }
+proc stands {text at page rows phase} {
+    if {$at ne [under $page $rows]} { lc_fail "'$text' is at $at, and the login's first prompt at $page: $rows rows under it is its place ($phase)" }
+}
+
+# Nothing in `said` erases the screen from some row on, and none from `row` on is erased by itself or with those over it.
+proc nothing_erased {said row phase} {
+    if {[regexp {\x1b\[[023]?J} $said]} { lc_fail "the screen is erased, and with it what has to stay ($phase)" }
+    foreach {- r} [regexp -all -inline {\x1b\[([0-9]+);[0-9]+H\x1b\[(?:[012]?K|1J)} $said] {
+        if {$r >= $row} { lc_fail "row $r is erased, and what has to stay begins in row $row ($phase)" }
+    }
+}
+
+# A login that is refused, from the prompt for the name, which has been seen, to the next one. `meanwhile` is run while
+# the passphrase is asked for. Back come the places of the reason and of the next page, and what was said before the
+# reason and after it.
+proc refused {pass phase {meanwhile ""}} {
+    set ::since ""
+    lc_send $::NAME
+    place "password: " $phase
+    uplevel 1 $meanwhile
+    lc_send $pass
+    set why [place "login incorrect" $phase]
+    set before $::since
+    set ::since ""
+    set next [place "Thylacine login: " $phase]
+    return [list $why $next $before $::since]
+}
+
+proc followed_to {size} {
+    tell $size
+    follow_expect [followed $size] "the display has $size"
+    after 1500
+}
+
+# From a page that was drawn for the size `from` to one for `to`, by a refusal. Back comes the place of the new one, and
+# the two sizes, for it may have gone the other way at last: the second is the one that the window has.
+proc through {page from to phase} {
+    set tell [list followed_to $to]
+    for {set i 0} {$i < 8} {incr i} {
+        lassign [refused "not the passphrase" $phase $tell] why next before after
+        set tell ""
+        if {$next eq $page} {
+            stands "login incorrect" $why $page $::WHY $phase
+            lc_step "note: the console has not yet the size of $to; another refusal"
+            after 500
+        } elseif {$why eq [under $page $::WHY]} {
+            # The size came between the reason and the next page. That is not what is asked here: back, and again.
+            lc_step "note: the console took the size of $to after the refusal; once more from $from"
+            lassign [list $next $from $to] page to from
+            set tell [list followed_to $to]
+        } else {
+            stands "login incorrect" $why $next $::WHY $phase
+            nothing_erased $after [lindex $why 0] $phase
+            if {![regexp {\x1b\[H\x1b\[2J} $before]} { lc_fail "the page for $from stays beside the one for $to ($phase)" }
+            lc_step "the page went from $page to $next, with the reason under it ($phase)"
+            return [list $next $from $to]
+        }
+    }
+    lc_fail "no refusal came between a page for $from and one for $to ($phase)"
+}
+
+# Both words of the phrase that are asked for, and another Enter behind the second.
+proc words_and_enter {words phase} {
+    lc_give_words $words $phase
+    lc_send ""
+}
+
+# ---------- the first start ----------
+lc_boot
+lc_never {
+    -re {EXTINCTION:}           { lc_extinction_fail "extinction during '$::what'" }
+    -ex "login: no username"    { lc_fail "an Enter alone ends a login whose page still has its places" }
+}
+set timeout $lc_boot_timeout
+expect {
+    -ex "This system has no owner yet." { lc_step "the first start asks" }
+    timeout                             { lc_fail "the first start does not ask within ${lc_boot_timeout}s" }
+    eof                                 { lc_fail "qemu exited before the questions" }
+}
+foreach {question answer} [list name $NAME passphrase $PASS "same passphrase" $PASS key ""] { lc_answer $question $answer "the first start" }
+if {$lc_form ne "a page"} { lc_fail "the first start asks on $lc_form: there is no page to look at" }
+set phrase [lc_read_phrase "the first start"]
+lc_send ""
+words_and_enter $phrase "the first start"
+set yours [place "This system is yours, $NAME." "the first start"]
+set since ""
+set page [place "Thylacine login: " "the first start"]
+stands "This system is yours" $yours $page $WHY "the first start"
+nothing_erased $since [lindex $yours 0] "the first start"
+lc_pass "ls-login-page: that the system has an owner now stands on the login's page"
+
+# ---------- the window ----------
+lassign [through $page 1280x800 1600x1000 "another window, once"] page old now
+lassign [through $page $now $old "another window, twice"] page old now
+lc_pass "ls-login-page: a refusal says its reason on the page for the new size, and nothing of the old one stays"
+
+# ---------- the recovery ----------
+set phase "the recovery"
+lc_send "!recover"
+lc_expect "recover user: " "the recovery asks whose"
+lc_send $NAME
+lc_expect "recovery phrase: " "the recovery asks for the phrase"
+followed_to $old
+lc_send $phrase
+for {set i 0} {1} {incr i} {
+    set at [place "new passphrase: " $phase]
+    lc_send $NEW
+    lc_expect "the same once more: " "the new passphrase again"
+    if {[lindex $at 1] != [lindex $page 1]} { break }
+    if {$i == 8} { lc_fail "the pages of the recovery stay where a window of $now has them" }
+    lc_step "note: the console has not yet the size of $old; another try"
+    after 500
+    lc_send "$NEW."
+}
+lc_send $NEW
+set second [lc_read_phrase $phase "Until then nothing is changed."]
+if {$second eq $phrase} { lc_fail "the recovery gives the old phrase again" }
+lc_send ""
+words_and_enter $second $phase
+set kept [place "Passphrase reset." $phase]
+set since ""
+hears [lc_words "Log in with your new passphrase."] "what to do next"
+set page [place "Thylacine login: " $phase]
+if {[lindex $page 1] != [lindex $at 1]} { lc_fail "the login's page is not one for $old ($phase)" }
+stands "Passphrase reset." $kept $page $KEPT $phase
+nothing_erased $since [lindex $kept 0] $phase
+lc_pass "ls-login-page: what to do after a recovery stands on the login's page, in a window that was made another size"
+
+# ---------- refusals ----------
+foreach nth {once twice} {
+    lassign [refused $PASS "the old passphrase, $nth"] why next before after
+    if {$next ne $page} { lc_fail "the login's page went from $page to $next, and the window has the size that it had" }
+    stands "login incorrect" $why $page $WHY "the old passphrase, $nth"
+    nothing_erased $before$after [lindex $kept 0] "the old passphrase, $nth"
+}
+lc_pass "ls-login-page: a refusal says its reason, and what the recovery said stays"
+
+# ---------- the other phrase ----------
+set phase "the other phrase"
+lc_send "!recover"
+lc_expect "recover user: " "the second recovery asks whose"
+lc_send $NAME
+lc_expect "recovery phrase: " "the second recovery asks for the phrase"
+lc_send $phrase
+lc_expect "new passphrase: " "the second recovery asks for a passphrase"
+lc_send $PASS
+lc_expect "the same once more: " "the second recovery asks for it again"
+lc_send $PASS
+set why [place "recovery failed" $phase]
+set kept [place "If a recovery before this one was not finished" $phase]
+set since ""
+set next [place "Thylacine login: " $phase]
+if {$next ne $page} { lc_fail "the login's page went from $page to $next, and the window has the size that it had" }
+stands "recovery failed" $why $page $WHY $phase
+stands "If a recovery before this one" $kept $page $KEPT $phase
+nothing_erased $since [lindex $why 0] $phase
+lc_pass "ls-login-page: a recovery that is refused says so, and that the other phrase may be the right one"
+
+# ---------- the session ----------
+lc_send $NAME
+place "password: " "the new passphrase"
+set since ""
+lc_send $NEW
+hears {(?:Thylacine textual shell|login: session compositor \(halcyond\) spawned)} "the new passphrase opens a session"
+if {![regexp {\x1b\[H\x1b\[2J} $since]} { lc_fail "the login's page stays under the session" }
+lc_cut_power "the session"
+file delete -force $::env(THYLACINE_VNC_SOCKET) $ppm
+lc_pass "ls-login-page: the new passphrase opens a session, and the page is gone before it"
+exit 0

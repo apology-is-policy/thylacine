@@ -39,6 +39,7 @@ code:
   - usr/halcyond/src/find.rs
   - usr/halcyond/src/mouse.rs
   - usr/halcyond/src/conview.rs
+  - usr/halcyond/src/keymap.rs
   - usr/halcyond/src/chrome.rs
   - usr/halcyond/src/chromeset.rs
   - usr/halcyond/src/menu.rs
@@ -1533,6 +1534,12 @@ command's output has to outlive that to stand above the prompt. The rows of a
 ScrollOff are looked at as well as a repaint's cells (`Tile::note_written`): the
 line may have left the screen before any repaint, and until 2026-12-28 the next
 frame's line then got a second rule.
+The frames of a line come before the line's cells (operator, 2026-12-29;
+[[sub-kaua-term]]), so more of them may have been noted by then, each as one that
+still stands under the open rule. `note_written` therefore takes the LEAST serial
+of the text that came, and `SpanMap::end_rule` takes the rule off every frame
+noted behind that one, up to the last. Else the second object of a line that a
+rule stands over would have a rule of its own.
 
 `layout_block_media` opens an aside's frame with a `pre`'s top margin, collapsed
 with the pending bottom (after a prompt, the prompt's own gap), then the hairline
@@ -1882,7 +1889,8 @@ specifies.
   `model_hover` / `model_click`). Since 2026-12-28 the pointer chooses in the
   verb menu too (`menu::item_at`, `Menu::point`, `Menu::press`; a disabled item
   is neither selected nor chosen). `item_rows` is the one list of rows that the
-  painters draw and the pointer is looked up in; `Menu::top` keeps the first row
+  painters draw and the pointer is looked up in, and `items_from` counts what has
+  room, the rules between the rows too; `Menu::top` keeps the first row
   in view from paint to paint, so hover never scrolls the list under itself, and
   the pointer is looked up from there: a wheel step that is not painted yet does
   not change what a press means. `Menu::place` puts a menu that does not fit
@@ -1926,6 +1934,19 @@ specifies.
   and status invalidate -- so chrome and panes can never disagree, and a refusal
   (`E_PERM`, or the busy cadence spent) leaves the previous bundle whole and says
   so. An empty gallery opens nothing (`NO THEMES`).
+
+  **The keyboard's layout** (2026-12-30; HALCYON-INSTRUMENT 8.1, TAPESTRY 18.4) has its short
+  name in the top rail and a verb menu under it. `keymap` is the pure half: `InForce::parse`
+  reads the compositor's line, `listed` its list (bounded, as another program wrote it),
+  `menu` builds the rows with their checks, `kept` takes the first line of
+  `$HOME/lib/halcyon/keymap` when it can be a word of the verb. Whether there is such a layout
+  only the compositor says. The session asks for the kept one at its start, while it is
+  declared; sends a choice (`request_keymap`), and only what was accepted is written
+  (`write_user_pick`) and becomes what `restate` says again to a compositor that came back.
+  The name in the rail is never set by the choice: it comes from `ctl` with the LAYOUT event
+  (`display_and_keymap` in the reconcile), so it shows what the keys do go by. `MenuSet::open_under`
+  hangs the menu from the item's right end and ends it above the footer, as the picker. The
+  console's renderer has no such item.
 
   **The two seats are deliberately asymmetric.** The SESSION seat also persists
   the pick -- `write_user_pick` puts it into `$HOME/lib/halcyon/theme` with

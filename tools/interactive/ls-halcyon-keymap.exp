@@ -1,0 +1,235 @@
+#!/usr/bin/expect -f
+# The machine's keyboard layout, `thylacine.keymap=` on the kernel's command line (docs/TAPESTRY.md 18.4), and the
+# person's own choice of another in the top bar (docs/HALCYON-INSTRUMENT.md 8.1).
+#
+# The guest is started with the Czech one, and every key is pressed where a Czech keyboard has it. The two owners of the
+# keys read the layout themselves, so each is asked: a program's keys by the command that the status bar shows, and the
+# trusted screen's by a key that corvus takes, of which three signs are elsewhere on a US keyboard.
+#
+# Then the German one is chosen in the bar's menu. It is in force for programs and for the trusted screen, it is kept
+# for this person's next session, and it ends with the session: the next login is typed by the machine's own again.
+#
+# Needs an image whose login starts the session, as ls-graphical-sak does. One that starts ut SKIPs (exit 77).
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+set ::env(THYLACINE_SERIAL_SAK) 0
+set ::env(THYLACINE_KEYMAP) cz
+source [file join [file dirname [info script]] lib.exp]
+set qmp [lc_qmp_sock]
+set layout $lc_repo/usr/lib/keymap/cz
+set transcript /tmp/ls-halcyon-keymap-[pid].log
+catch {file delete -force $transcript}
+log_file -a $transcript
+
+# The console is read as bytes (lib.exp).
+proc bytes {text} { return [encoding convertfrom iso8859-1 [encoding convertto utf-8 $text]] }
+proc key {chords} {
+    if {[catch {exec $::lc_repo/tools/qmp-sendtext.sh -s $::qmp -k $chords} e]} { lc_fail $e }
+}
+proc type {text} {
+    if {[catch {exec python3 $::lc_repo/tools/interactive/keys_in.py $::layout [bytes $text]} chords]} { lc_fail $chords }
+    key $chords
+}
+proc want {re what secs} {
+    expect {
+        -timeout $secs
+        -re $re { return $expect_out(0,string) }
+        -re {EXTINCTION:} { lc_extinction_fail $what }
+        timeout { lc_fail "$what: no `$re` within ${secs}s" }
+        eof { lc_fail "EOF: $what" }
+    }
+}
+# The bar's line once the command has ended, with the command as the shell had it.
+proc ran {command exit what} {
+    set literal [regsub -all {[][{}()*+?.\\^$|]} [bytes $command] {\\&}]
+    want "context \"\[^\"\]*$literal\" condition \[^\\r\\n\]*exit $exit notice \"\[^\"\]*\" running false" $what 30
+    lc_pass $what
+}
+
+proc capture {name} {
+    after 1200
+    set out $::lc_repo/build/keymap-$name.png
+    if {[catch {exec $::lc_repo/tools/screendump.sh -s $::qmp $out} e]} { lc_fail $e }
+    lc_step "captured $out"
+}
+# The keyboard's item, off the last line that says where the bar has its controls.
+proc item {} {
+    if {[catch {exec grep -a -E {halcyond: rail [0-9]+ painted .* keymap \[[0-9 ]+\]} $::transcript} found]} {
+        lc_fail "the bar has no layout's name"
+    }
+    if {![regexp {keymap \[(\d+) (\d+) (\d+) (\d+)\]} [lindex [split $found "\n"] end] -> x y w h]} {
+        lc_fail "no place of the layout's name in: $found"
+    }
+    return [list [expr {$x + $w / 2}] [expr {$y + $h / 2}]]
+}
+proc pointer {op} {
+    if {[catch {exec $::lc_repo/tools/qmp-sendtext.sh -s $::qmp -p $op} e]} { lc_fail $e }
+}
+# A press on the layout's name, and its menu, which says the title of the one in force.
+proc open_menu {title what} {
+    lassign [item] x y
+    pointer "abs [expr {((2 * $x + 1) * 32767) / (2 * ($::W - 1))}] [expr {((2 * $y + 1) * 32767) / (2 * ($::H - 1))}]"
+    after 400
+    pointer "btn left down"
+    after 250
+    pointer "btn left up"
+    want {halcyond: rail press Keymap } "$what: the press on the layout's name" 30
+    want "halcyond: menu \[0-9\]+ placed at \[0-9\]+ \[0-9\]+ \\(\[0-9\]+x\[0-9\]+\\) for Keyboard $title under " "$what: the menu of $title" 30
+    after 600
+}
+# How many rows of the menu are between two layouts: it has the system's by their titles.
+proc rows_between {from to} {
+    set titles {}
+    foreach f [glob $::lc_repo/usr/lib/keymap/*] {
+        set in [open $f]
+        if {[regexp -line {^title (.*)$} [read $in] -> title]} { lappend titles $title }
+        close $in
+    }
+    set titles [lsort $titles]
+    return [expr {[lsearch -exact $titles $to] - [lsearch -exact $titles $from]}]
+}
+# A key of corvus's, typed at the trusted screen by the layout in force.
+proc trusted {name what} {
+    type "imperium chown\n"
+    after 1200
+    key "ctrl+alt+f10"
+    capture "trusted-$name"
+    # A letter of two bytes, and one Backspace: were half of it left, the key would be another.
+    type [expr {$name eq "cz" ? "\u011b" : "\u00fc"}]
+    key "backspace"
+    type "imperium-key-michael-v1\n"
+    # What the panel says is told when it closes.
+    after 2500
+    key "ret"
+    expect {
+        -timeout 30
+        -ex "corvus: imperium: CONFERRED to michael" { lc_pass $what }
+        -ex "corvus: imperium: DENIED" { lc_fail "$what: the trusted screen read the key by another layout" }
+        -re {EXTINCTION:} { lc_extinction_fail "the trusted screen" }
+        timeout { lc_fail "$what: corvus gave no answer to the key" }
+        eof { lc_fail "EOF at the trusted screen" }
+    }
+    after 1500
+    type "exit\n"
+    ran {imperium chown} 0 "$what: and its shell ends"
+}
+
+lc_boot
+want {Thylacine login: } "the login prompt" $lc_boot_timeout
+lc_raw_send "michael\r" "login user"
+want {password: } "the password prompt" 60
+lc_raw_send "correct-horse-battery-staple-v1\r" "login password"
+expect {
+    -timeout 60
+    -ex "login: session compositor (halcyond) spawned" {}
+    -ex "Thylacine textual shell" { puts "\nLS-CI SKIP: this image starts ut at login. Bake with: tools/build.sh kernel"; lc_quit; exit 77 }
+    timeout { lc_fail "no graphical session" }
+    eof { lc_fail "EOF at session start" }
+}
+regexp {up ([0-9]+)x([0-9]+)} [want {halcyond: session up [0-9]+x[0-9]+ px} "the session's display" 60] -> W H
+want {halcyond: status bar [^\r\n]*running false panes 2} "the session's shell" 60
+after 1500
+
+# Letters and signs that a US keyboard has elsewhere, by a key alone, with Shift and with the right Option key.
+set text {true 'zZyY 0123456789 +-=/{}[]()<>\@#$%&^~`|;:,.?!_*'}
+type "$text\n"
+ran $text 0 "a program's keys go by the machine's layout"
+# Letters that no US keyboard has, the last four by an accent and the letter after it.
+set text "true \u011b\u0161\u010d\u0159\u017e\u00fd\u00e1\u00ed\u00e9\u00fa\u016f \u010f\u0165\u0148\u00f3"
+type "$text\n"
+ran $text 0 "so do letters with accents, and an accent goes on the letter after it"
+type "true "
+key "caps_lock 2 3 caps_lock 3"
+type "\n"
+ran "true +\u011a\u011b" 0 "Caps Lock turns a letter that stands on a digit's key, and no sign"
+# An accent waits for the next letter typed in its place, and not beyond a key of the compositor's.
+type "true "
+key "equal e equal meta_l+right e"
+type "\n"
+ran "true \u00e9e" 0 "an accent is gone with a shortcut that comes before the letter"
+
+set text {grep 'keymap cz right CZ Czech' /dev/tapestry/ctl}
+type "$text\n"
+ran $text 0 "the compositor says which layout is in force"
+set text {echo keymap us > /dev/tapestry/ctl}
+type "$text\n"
+ran $text {[1-9][0-9]*} "a program in a pane does not choose it"
+
+set text {grep 'us-intl US US, International' /dev/tapestry/keymaps}
+type "$text\n"
+ran $text 0 "nor needs it to: it may read which there are"
+trusted cz "the trusted screen's keys go by the same layout"
+
+# The bar's menu: another layout.
+capture bar-cz
+open_menu Czech "the machine's"
+capture menu-cz
+key [string trim [string repeat "down " [rows_between Czech German]]]
+key "ret"
+want {halcyond: keymap de requested \(chosen\)} "German is asked for" 30
+want {halcyond: keymap de written} "and kept" 30
+lc_pass "the menu of the layout's name chooses another"
+after 1500
+set layout $lc_repo/usr/lib/keymap/de
+set german "true 'zyZY 0123456789 -_=?\\\\@{\[\]}~|<>#+*' \u00e4\u00f6\u00fc\u00df\u00c4\u00e9\u00f4"
+type "$german\n"
+ran $german 0 "a program's keys go by the chosen one from then on"
+type "true "
+key "alt+q"
+type "x\n"
+ran "true x" 0 "the left Option key types nothing: it is Alt"
+
+# Both Option keys: the first row, as there is no Mac here.
+open_menu German "both keys"
+key "home"
+key "ret"
+want {halcyond: keymap de both requested \(chosen\)} "both Option keys are asked for" 30
+want {halcyond: keymap de both written} "and kept" 30
+after 1500
+type "true "
+key "alt+q alt_r+q"
+type "\n"
+ran "true @@" 0 "the left Option key types what the right one does"
+set kept {grep 'de both' lib/halcyon/keymap}
+type "$kept\n"
+ran $kept 0 "the choice is in the person's file"
+open_menu German "both keys in force"
+capture menu-de-both
+key "esc"
+trusted de "the trusted screen's keys go by the chosen layout too"
+
+# Every tile closed is the logout.
+set out 0
+for {set n 0} {!$out && $n < 6} {incr n} {
+    key "meta_l+shift+q"
+    expect {
+        -timeout 3
+        -re {halcyond: session logout \(code [0-9]+\)} { set out 1 }
+        -re {halcyond: menu [0-9]+ placed at [0-9]+ [0-9]+ \([0-9]+x[0-9]+\) for dialog close} { key "right"; key "ret" }
+        -re {EXTINCTION:} { lc_extinction_fail "logging out" }
+        timeout {}
+        eof { lc_fail "EOF logging out" }
+    }
+}
+if {!$out} { lc_fail "closing the tiles did not log out" }
+want {Thylacine login: } "the login prompt after the logout" 60
+after 2000
+# On the display's keyboard. A figure is typed with Shift by the Czech layout and without it by the German one.
+set layout $lc_repo/usr/lib/keymap/cz
+type "michael\u011b"
+key "backspace"
+type "\n"
+want {password: } "the password prompt of the second login" 30
+type "\u011b"
+key "backspace"
+type "correct-horse-battery-staple-v1\n"
+want {halcyond: keymap de both requested \(kept\)} "the next session has the person's layout" 60
+lc_pass "a choice ends with its session, and the next one of this person begins with it"
+lc_pass "one Backspace takes a letter of two bytes away, in the name and in the passphrase"
+want {halcyond: status bar [^\r\n]*running false panes 2} "the second session's shell" 60
+after 1500
+set layout $lc_repo/usr/lib/keymap/de
+type "true zy"
+key "alt+q"
+type "\n"
+ran "true zy@" 0 "whose keys go by it"
+lc_quit

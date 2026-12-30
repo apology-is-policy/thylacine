@@ -203,6 +203,14 @@ struct PgrpMhead;
 //     which would otherwise restrict or re-declare the covered device.
 // MREPL replaces it along with the rest. A flagless mount never adds it (Plan
 // 9's flag 0 is MREPL).
+//
+// The point's OWN entry, MCOVERED|MCREATE, is what `mount(d, d, MREPL|MCREATE)`
+// at a directory leaves (Plan 9's `bind -c d d`; ARCH 9.5, M158): the covered
+// directory as the member that takes the union's creates. The first rule holds
+// for it. The other two differ: it carries MCREATE, and somebody mounted it, so
+// it stays when the last other member is unmounted and goes when it stands
+// alone and the point is unmounted once more. A point holds one of the two
+// kinds at most.
 #define MCOVERED  0x0040
 
 // Design D (VIVARIUM 13.10.3): the NAMESPACE-LEVEL phenotype declaration, a bit
@@ -420,8 +428,14 @@ int unbind(struct Territory *territory, path_id_t src, path_id_t dst);
 // new member ahead of the point's members, MAFTER and a flagless mount append
 // it. An MBEFORE / MAFTER mount at a DIRECTORY hosting no member first installs
 // the covered directory as a member (MCOVERED): the union is <new, covered> or
-// <covered, new>. That entry retains `mountpoint` itself (one ref) -- the only
-// case in which mount() keeps the Spoor rather than copying its key.
+// <covered, new>. That entry retains `mountpoint` itself (one ref); it and the
+// own entry below are the only cases in which mount() keeps the Spoor rather
+// than copying its key.
+//
+// A directory on itself with exactly MREPL|MCREATE (source identity ==
+// mountpoint identity) installs the point's own entry, MCOVERED|MCREATE, in
+// place of what the point hosted: a create in a union made there afterwards
+// lands in the directory itself (ARCH 9.5).
 //
 // Idempotency: mount(t, S, mp, flags) where (key(mp), S) is already in the
 // mount table adds no entry and bumps no refcount (the spec's
@@ -446,7 +460,8 @@ int unbind(struct Territory *territory, path_id_t src, path_id_t dst);
 //   -2   the table holds PGRP_MOUNT_CAP entries, or would past it (a mount
 //        that starts a union adds two, one for the covered directory).
 //   -3   would create a mount cycle (I-3) -- a self-mount (source identity ==
-//        mountpoint identity) or a cross-tree oscillation.
+//        mountpoint identity) other than the one above, or a cross-tree
+//        oscillation.
 //   -4   the entries could not be allocated. Allocation precedes ns_lock, so
 //        the table is unchanged.
 // SYS_MOUNT answers ENOSPC, ELOOP and ENOMEM for -2, -3 and -4.
@@ -461,7 +476,8 @@ int mount(struct Territory *territory, struct Spoor *source,
 // removes the FIRST found that is not the covered directory (MCOVERED);
 // subsequent calls drop the others one by one. When the removed entry was the
 // last one mounted there, the covered directory's entry goes with it and the
-// point is a plain directory again.
+// point is a plain directory again. A point's own entry (MCOVERED|MCREATE)
+// stays then, and is what the next call removes.
 //
 // Return values:
 //    0   success (entry removed; refcount dropped).
