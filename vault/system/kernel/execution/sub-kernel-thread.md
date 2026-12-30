@@ -145,9 +145,11 @@ to nobody: the pool charge belongs to a thread, not a stack) still mapped, and
 stack is released: unmapped, with a by-VA invalidate per page on every CPU, and only
 then do its pages and its slot go back, since the slot's next owner maps other pages
 there. So a create that finds a stack, and a free that finds room, write no PTE and
-invalidate nothing. Whatever its source, a stack is poisoned whole before it is handed
-out. That resets the watermark, and it is the only scrub a reused stack gets, so it is
-also what keeps a dead thread's frames off the next thread's stack.
+invalidate nothing. A stack is poisoned whole as it comes back, before the cache has it, and
+a new one as it is made. That resets the watermark, and it is the only scrub a reused stack
+gets, so it is also what keeps a dead thread's frames off the next thread's stack. Until
+2026-12-29 a stack was poisoned when it was handed out: the frames, with the 4 KiB buffer that a
+small read or write goes through, waited in the cache for as long as nobody made a thread.
 `thread_kstack_cache_drain` releases every cached stack; only tests call it, since the
 cache is a fixed slice of the reserve.
 
@@ -532,9 +534,9 @@ at the bottom of the deepest syscall chain (ARCH 8.12).
   is the ONLY restore: a cached block whose guard is open loses overflow
   detection for every thread that runs on it next. A restore that fails
   extincts; a guard that could not be restored never reaches the buddy.
-- **A reused block is never zeroed.** The poison in `kstack_alloc` is the only
-  scrub between two owners, so it must cover the whole usable region on both
-  paths. Re-poisoning only down to the last owner's watermark would be sound
+- **A reused stack is never zeroed.** The poison in `kstack_free` is the only
+  scrub between two owners, so it must cover the whole usable region, and
+  `kstack_alloc` poisons a new one just so. Re-poisoning only down to the last owner's watermark would be sound
   only from an exact scan; a budgeted scan is a lower bound and would leave the
   deepest frames in place.
 - `_Alignof` in the cache creation must stay; a hardcoded alignment is a

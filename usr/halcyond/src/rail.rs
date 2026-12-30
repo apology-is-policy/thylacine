@@ -125,6 +125,8 @@ pub struct RailModel {
     pub theme: String,
     pub hour: u8,
     pub minute: u8,
+    /// The short name of the keyboard's layout; empty where there is no choice of one.
+    pub keymap: String,
 }
 
 impl RailModel {
@@ -138,6 +140,7 @@ impl RailModel {
             theme: String::new(),
             hour: 0,
             minute: 0,
+            keymap: String::new(),
         }
     }
 }
@@ -157,6 +160,8 @@ pub enum RailHit {
     Theme,
     Reset,
     Help,
+    /// The keyboard's layout: its menu.
+    Keymap,
 }
 
 /// The pointer's state over the rail: what it hovers and what is pressed.
@@ -528,6 +533,17 @@ pub fn rail_list(
             rect(cart, bx + bw - border, by, border, bh, i.structure);
         }
     };
+    // The keyboard's layout, `CZ` (mono), beside the clock: also on the narrow rail.
+    if !m.keymap.is_empty() {
+        let run = tracked(gs, mono, bpx, &m.keymap);
+        let bw = 2 * border + 2 * pad + run.width;
+        let bx = xr - bw;
+        frame(&mut cart, RailHit::Keymap, bx, bw);
+        let base = by + centred_in(gs, mono, bpx, bh);
+        push(&mut cart, gen, bx + border + pad, base, button_ink(RailHit::Keymap), &run);
+        z.buttons.push((RailHit::Keymap, (bx, by, bw, bh)));
+        xr = bx - bgap;
+    }
     // `?` (icon-only, 28 wide, mono).
     {
         let bw = sheet.ipx(HELP_W);
@@ -1193,6 +1209,7 @@ mod tests {
             theme: String::from("Carbon Optics"),
             hour: 9,
             minute: 41,
+            keymap: String::new(),
         }
     }
 
@@ -1414,6 +1431,41 @@ mod tests {
         // The same on the reference width fits whole (the golden's text).
         let (c, _) = rail_list(&model(), RailInk::default(), 1440, 34, &s, &mut gs);
         assert!(runs(&c).iter().any(|x| x.3 == "SRC / RENDERER.RS".len()));
+    }
+
+    /// The keyboard's item stands between `?` and the clock, moves what is left of it by its own
+    /// width and a gap, and nothing else; it is there on the narrow rail too, at every scale.
+    #[test]
+    fn the_keyboards_item_stands_beside_the_clock() {
+        for (scale, w) in [(100, 1440), (100, 800), (150, 1920), (200, 1500)] {
+            let s = crate::layout::sheet_for(&Bundle::builtin(Profile::Instrument), scale, w);
+            let mut gs = GlyphSource::new_vendored(64);
+            gs.set_scale(scale);
+            let h = s.metrics.rail_h as u32;
+            let (without, z0) = rail_list(&model(), RailInk::default(), w, h, &s, &mut gs);
+            for name in ["CZ", "ABC"] {
+                let m = RailModel { keymap: String::from(name), ..model() };
+                let (c, z) = rail_list(&m, RailInk::default(), w, h, &s, &mut gs);
+                assert_eq!((z.clock, z.brand), (z0.clock, z0.brand));
+                let (hit, b) = z.buttons[0];
+                assert_eq!((hit, z.buttons.len()), (RailHit::Keymap, z0.buttons.len() + 1));
+                let help = z0.buttons[0].1;
+                assert_eq!((b.0 + b.2, b.1, b.3), (help.0 + help.2, help.1, help.3), "where `?` stood");
+                for (now, was) in z.buttons[1..].iter().zip(&z0.buttons) {
+                    let (x, rest) = (now.1 .0, (now.0, now.1 .1, now.1 .2, now.1 .3));
+                    assert_eq!(rest, (was.0, was.1 .1, was.1 .2, was.1 .3));
+                    assert_eq!(was.1 .0 - x, b.2 + s.ipx(BTN_GAP), "{:?}", now.0);
+                }
+                let text = runs(&c).into_iter().find(|r| r.0 > b.0 && r.0 < b.0 + b.2).expect("its name");
+                assert_eq!((text.2, text.3), (CARBON_SECONDARY, name.len()));
+                assert_eq!(text.0 - b.0, b.0 + b.2 - (text.0 + text.4), "in the middle of its box");
+                assert_eq!(rail_hit(&z, b.0 + 1, b.1 + 1), Some(RailHit::Keymap));
+                assert_eq!(rail_hit(&z, b.0 + b.2, b.1 + 1), None, "the clock's padding is no target");
+                let (lit, _) = rail_list(&m, RailInk { hover: Some(RailHit::Keymap), pressed: None }, w, h, &s, &mut gs);
+                assert_eq!(rects(&lit).len(), rects(&c).len() + 3, "the ground and the two sides of a hovered one");
+            }
+            assert!(!runs(&without).iter().any(|r| r.0 > z0.buttons[0].1 .0 + z0.buttons[0].1 .2 && r.0 < z0.clock.0));
+        }
     }
 
     /// 8.3 at 800 wide: the brand is the mark and the active number, no

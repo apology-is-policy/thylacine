@@ -1461,9 +1461,12 @@ pollable (§14.11.7 / §14.11.7a). The record set:
   (the kaua-term forwards OSC 1936 Beacon frames **raw** — halcyond keeps the Beacon
   parser, R5) · `Mode{ normal | alt_screen }`. **Ordering is load-bearing** (a Beacon
   zone-frame must land at the exact point between the cells it separates), so the
-  producer **flushes a pending `CellDiff` before every `Control`/`Mode`/`ScrollOff`
-  and at end-of-input-chunk**, never coalescing a frame across a zone boundary.
-  (As built, a `ScrollOff` has none before it: the note of 2026-12-29 in 14.11.2.)
+  producer sends **the rows that left the screen, and one `CellDiff` behind them,
+  before every `Control`/`Mode` and at end-of-input-chunk**, never coalescing a frame
+  across a zone boundary. The Beacon frames `row`, `cell`, `obj` and `em` and their
+  ends wait for the rows alone, not for the `CellDiff` (operator, 2026-12-29): they
+  say what the cells behind them are, and each cell names the frame that it was
+  written behind, so a cell that comes after a later frame still finds its own.
   halcyond replays the stream in order; the block model is exact (a scroll-off after
   a zone-open lands in the new zone). Within a `CellDiff` the cells are position-keyed,
   so only the *boundary* order is load-bearing.
@@ -1883,13 +1886,15 @@ the transcript's blocks are finalized history.
 | `Control(WinsizeAck)` | the producer applied a resize; the CellDiff that follows is its repaint of the whole grid, which settles the mirror's reflow at the grid's dims and, at another width, re-opens it (14.11.5) |
 | `Mode(Normal\|AltScreen)` | the render mode (14.11.3) |
 
-The ORDER is load-bearing and already guaranteed by the producer (a pending
-CellDiff is flushed before every ScrollOff/Control/Mode) -- so a zone frame lands
-at the exact point between the cells it separates, and a scroll-off after a
-zone-open lands in the new zone.
+The ORDER is load-bearing and already guaranteed by the producer (the rows that left
+and one CellDiff behind them go out before every Control/Mode, and before the frames
+of a line the rows alone: 14.3) -- so a zone frame lands at the exact point between the
+cells it separates, and a scroll-off after a zone-open lands in the new zone. What ends
+at the first text behind a point, as a `rule` does, is found by the cells' own numbers
+and not by where in the stream they came.
 
 *As built (noted 2026-12-29):* no CellDiff goes out before a ScrollOff. The rows of a
-boundary go first and one CellDiff follows them, now also when no cell changed. The two
+boundary go first and one CellDiff follows them, also when no cell changed. The two
 can straddle reads, and the grid still has the rows then that the history has already;
 the tile's screen begins behind them, so each row is shown once.
 
