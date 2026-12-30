@@ -176,7 +176,8 @@ The whole chain of eight passed on 2026-12-29 with the tools of 8402d7026, each 
 Its own test, `tools/test-board-owner-boots.py --mutants`, needs no guest: 290 cases with QEMU made up, 218 faults planted in the driver. Under a panel over a full log the owner is ended before it has said a word (seen 2026-12-29): there the Warden's reason stands for its word.
 `warden-dies`: the Warden ends in the middle of partition 3, the read under way fails with -5, and neither of the two is left, seen before the session was closed. The same over the card's server of f1ed34b38, which knows no pipe: it reads on, the reader finds it for the whole of its five seconds and says so.
 `tools/test-board-first.py --mutants`: 7 tests of the first program, 17 planted faults. The image that only asks was started once on
-the emulated Pi 4 (2026-12-29, 3e7e6812f): 60 answers in 59 s, refused as not fitting, the Warden ended with 0, and the last line came. Never on a board.
+the emulated Pi 4 (2026-12-29, 3e7e6812f): 60 answers in 59 s, refused as not fitting, the Warden ended with 0, and the last line came.
+**On the uConsole (2026-12-30, 76955c6b7, read from the film of its HDMI output):** the clock is on, its measured rate 100010744 Hz in the first answer and between 99997560 and 100010744 Hz over the minute, the selector's pin an output with polarity 0 at level 0, which is 3.3 V in the board's tree. 60 answers in 59 s, none that differs from the first in anything but the rate, 1191 us for the slowest. The answer fits; it says nothing of a card, and no voltage was measured.
 `tools/test-board-read.py --mutants`: 20 tests of the reader, one over a card of 4 GiB that the maker made, 77 planted faults.
 The maker test also checks the 4096 MiB default against the explicit size.
 On the emulated Pi 4 at `2377f7151` the reader accepted 234 locations and
