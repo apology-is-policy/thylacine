@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.6.11"]
 created: 2026-10-29
-updated: 2026-12-25
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -96,26 +96,18 @@ interruptible and restartable by the dispatcher's class; the handler loops on
 `file_lock_backoff` (a `tsleep_noteintr` on a private Rendez that is never
 woken) between attempts.
 
-`file_lock_once` for the FILE owner first lands every staged write of the file
-that the Proc can reach, for any set-lock, as the PROC owner does, and is then one
-`c->dev->lock(c, ...)`, which lands `c`'s own: its descriptor may have left the
-table. A flush a caught note cancelled ends a take there with `-T_E_INTR`.
-`handle_lock_sync_file` stops at that flush, the call's mark still set: one more
-RPC answered in time would clear it (`client_run`), and the `-T_E_INTR` would then
-be one no restart follows. An unlock (the post-grant re-check's among them) and the
-close paths walk the same table to the end: nothing may refuse them, and they give
-the lock up next. For the PROC owner it:
+`file_lock_once` for the FILE owner is one `c->dev->lock(c, ...)`, behind the take's
+sync of the table (below). Landing the file's staged writes first is the Dev's duty:
+dev9p finds them in its registry of holders, whichever open has them
+([[sub-kernel-ninep-dev9p]]). Until 2026-12-30 this layer walked the Proc's table for
+them, and missed the run of an open that no slot named any more. For the PROC owner it:
 1. Gets the entry with `handle_lock_owner_get(p, c, mint = take)`. That makes
    `c` learn its file's identity first (`Dev.lock_ident`) and adopts or mints
    the entry.
 2. If there is no entry, treats an unlock as done, and runs a test through a
    temporary owner from `Dev.lock_owner`, clunked after the call.
-3. For any set-lock (an unlock, a take, a conversion), first lands every staged
-   write of the file that the Proc can reach
-   (`handle_lock_sync_file(..., DEV_LOCK_SYNC_RELEASE)`). A conversion gives up its
-   write lock and admits readers. A test lands nothing. A flush a caught note
-   cancelled ends a take or a conversion with `-T_E_INTR`, the entry put back
-   unspent; an unlock goes on.
+3. For a take, has the Proc's opens of the file read the server
+   (`file_lock_acquire_sync`); a failure puts the entry back unspent.
 4. Locks through the owner.
 5. If the owner's fid answers `-T_E_STALE` on the first try, retires the
    entry and asks again once. The entry's file has died: Stratum kills an
@@ -319,7 +311,7 @@ Audit round 6's regressions, each red at its own leg:
 A take must leave the snapshot of every open it covers, or the holder reads the
 file as it was at open. `file_lock_acquire_sync` runs before every take attempt,
 on `c` and then, for either owner, on every open of the file in the table
-(`handle_lock_sync_file(..., DEV_LOCK_SYNC_ACQUIRE)`), because the lock covers what
+(`handle_lock_sync_file`), because the lock covers what
 any of the Proc's opens read. An inherited descriptor names the parent's open file,
 so a child's take has the parent's reads through it leave the snapshot as well: the
 parent sees newer bytes, which any open with a read fid would. The open-file owner learns
@@ -367,29 +359,24 @@ A dying thread cannot send. If it holds the last reference, `Dev.close` follows 
 and hands the run and the fid to a closer, the well-tested path. With another holder,
 `dev9p_fd_close` queues a job that flushes and then unlocks now.
 
-## A sibling's cancelled flush (the aux join's audit round 1, 2026-11-05)
+## A take that its Dev refuses for the writes before it (2026-11-05, 2026-12-30)
 
-The join made a waiting take interruptible on the native side too, and taught
-`dev9p_lock` to answer EINTR when a caught note cancelled its own descriptor's flush.
-Round 1 (Fable 5.1, F1, P3) found the other descriptors left out: `file_lock_once`
-discarded the release sync's result, and `lock_sync_table` reported failures only for
-an acquire. So a flush of another open of the file, cancelled by a caught note, was
-dropped; the Tlock went out with the mark set and, answered before its Tflush, was
-granted while those bytes sat unlanded. Linux's NFS client gives up a set-lock whose
-sync fails (`do_setlk` after `nfs_sync_mapping`). Now `handle_lock_sync_file` stops at
-the cancelled flush and both arms return `-T_E_INTR`, so the restart lands every run.
-Only a take stops early. An unlock goes on, since nothing may refuse it; the
-re-check of a Proc take whose descriptor closed mid-call sends one inside a take's
-call, where a note can cancel a flush. The close paths go on as well (`DEV_LOCK_SYNC_RELEASE`).
-A take is refused with `-T_E_NOLCK` too, where the server has no room for a run, which stays held.
+A set-lock lands the file's staged writes before it is sent, and two ends of that flush
+refuse a take: a caught note cancelled it (`-T_E_INTR`, the call's mark still set, so
+the restart lands the run), or the server has no room for the run and the wait for some gave up
+(`-T_E_NOLCK`). `file_lock_once` hands the Dev's answer on and puts a Proc owner's entry
+back unspent; the Dev call is the last one of the attempt, so no RPC behind it clears the mark
+(`client_run`). An unlock is refused by neither: the re-check of a Proc take whose
+descriptor closed mid-call sends one inside a take's call, with `note_interruptible` cleared.
 
-Leg `filelock.cancelled_flush_ends_call` drives both owners through three opens of one
-file with the fake Dev's release sync failing on the middle one. It checks the EINTR,
-the mark kept, no take sent and no slot spent, and the flushes stopping at that open.
-Its controls are one variable away each: the same EINTR with no mark goes ahead, as
-does the mark with another failure, and a close goes on to the last open and unlocks.
-Two legs hold the unlock: an open-file unlock past a cancelled flush, and the
-re-check's unlock after a mid-call close, whose flush the fake cancels.
+The rule was once this layer's: it walked the Proc's table for a release, and first
+dropped the result of a sibling's cancelled flush (the aux join's round 1, F1). Linux's NFS
+client gives up a set-lock whose sync fails (`do_setlk` after `nfs_sync_mapping`).
+
+Leg `filelock.cancelled_flush_ends_call` has the fake Dev refuse a take of either owner in
+both ways, and checks the answer, the mark, that nothing is held and that no slot is
+spent, with the same take, not refused, as its control. dev9p's half is
+`dev9p.wb_flush_wait_ends_for_a_caught_note` and `p9_closer.lock_passes_no_held_run`.
 
 Round 2 (Fable 5.1, F1, P2) found that the re-check's unlock could still be
 cancelled. The take's wait can leave a claim held after its reply beat its
@@ -397,10 +384,10 @@ Tflush. Every later wait of the call then unwinds at once, the Tflush follows, a
 pool that has the Tlock(UNLCK) still queued cancels it. The re-check discarded that
 EINTR and kept the granted entry, so the lock stayed on the server for the Proc's
 life. Now everything after the wait loop runs with `note_interruptible` cleared,
-as a close does: the re-check's unlock, its walk, and the open-file twin's
-`fd_close`. Those waits are killable only, so the sibling runs land and the unlock
+as a close does: the re-check's unlock and the open-file twin's
+`fd_close`. Those waits are killable only, so the file's run lands and the unlock
 applies. The mark stays as the loop left it, for the restart. The fake records
-`note_interruptible` at each take, unlock, release sync and `fd_close`, and the
+`note_interruptible` at each take, unlock and `fd_close`, and the
 legs check the take ran interruptible and the close work did not.
 `dev9p.lock_cancelled_flush_says_eintr` now also fsyncs after each leg (round 1 F3).
 The cancelled run is resent with nothing latched, while the server's own EINTR has

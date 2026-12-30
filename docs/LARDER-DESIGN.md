@@ -1139,18 +1139,23 @@ that is not there yet ends with `snare:bus`, as for any page that cannot be read
 In that state the kernel has no memory for a closer's thread, and a page to fill
 is refused as readily.
 
-An unlock and a last close cannot be refused: an unlock that is not sent keeps
-everybody out, and nobody asks a closed descriptor again. Past a run that stays
-held the lock's next holder, on another session, would find older bytes land over
-its own. So for these two the try behind the wait is the last one: the run lands,
-or it is lost as any refused run is, with the error on the open, and a close
-answers it. A take can be refused, so it answers `ENOLCK` and the run stays held.
+An unlock cannot be refused, nor can a close that gives a lock up: an unlock that
+is not sent keeps everybody out, and nobody asks a closed descriptor again. Past a
+run that stays held the lock's next holder, on another session, would find older
+bytes land over its own. So for these two the try behind the wait is the last one:
+the run lands, or it is lost as any refused run is, with the error on the open that
+held it, and a close answers its own. A take can be refused, so it answers `ENOLCK`
+and the run stays held. A last close with no lock to give up keeps the run as well,
+and leaves it to the session's closer, behind the close that makes the room.
 
-**A run that a closer has.** A thread that dies in a last close leaves its run
-with the session's closer. An unlock, a take and a close that gives a lock up wait
-for such a run of their file as a leg does, though no descriptor of theirs names
-it: until 2026-12-30 a program whose thread was ended by a sibling's exec could
-unlock ahead of the bytes that thread had written.
+**A lock and the file's run.** An unlock, a take and a close that gives a lock up
+run the leg like any other operation: they land the file's run whichever open has
+it, and wait for one that a closer has. Until 2026-12-30 they landed the runs of the
+opens in the Proc's own descriptor table. An unlock could go out ahead of bytes that
+the Proc had written under the lock, when the writer's descriptor had passed to a
+child or into an offer, when its last close was still under way on another thread, or
+when the thread that closed it had died. A dying thread runs no leg: it has the
+closer land the file's runs ahead of its own release.
 
 **A stat by name asks again.** The walk-fused getattr (POUNCE) learns which
 file it reached only from the walk. When the leaf is a held file, the leg

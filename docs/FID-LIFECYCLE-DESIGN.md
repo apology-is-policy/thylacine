@@ -586,8 +586,8 @@ session (operator vote 2026-09-29).
   that died meanwhile takes the run with it, as it takes its fids.
 - A job may also be queued alone, with no fid (`P9_NOFID`; B-3h, ARCH
   9.6.11): writes that must reach the server before an entry queued after
-  them. A die-pending lock holder's release queues the flush of an open file
-  another Proc still shares, then the lock fid's Tclunk, which its death
+  them. A die-pending lock holder's release queues the flush of the file's run,
+  whichever open has it, then the lock fid's Tclunk, which its death
   refuses too. The closer runs the job and sends no Tclunk for it; a failed
   flush drops the run and latches on the open file. Only a death keeps a run.
   Past the file's last close nobody reads that latch, so such a job reports its
