@@ -36,7 +36,8 @@
 #             power; with somebody to answer it presses the guest's button when it is told to, and says it again;
 #   off       a guest that powers off closes the app;
 #   line      no machine and no window, the line to the Mac alone: SIGTERM ends it as any program;
-#   snarf     the same line with a guest's end that a script plays: the clipboard's two processes (snarf.py).
+#   snarf     the same line with a guest's end that a script plays: the clipboard's two processes (snarf.py);
+#   keymap    the same for the keyboard's layout, with some of macOS's own and the guest's parser (keymap.py).
 # And with a guest in the bundle (bundle.sh --guest), on a person's own system in a directory of the test's:
 #   first     the first run makes the system and boots it, with a disk and a key of its own; the app hears that the
 #             guest asks for a name; a second app is told that it is running; the next run boots the same one;
@@ -70,7 +71,7 @@
 #             a Quit has it go on and shut down;
 #   noroom    a disk it does not fit on: the app says so and ends with 1, and leaves nothing of it. SIGTERM
 #             ends the one that says it to a person, in an alert.
-# A window opens for each but `line` and `snarf` and does not take focus. One guest at a time, but for `twice`.
+# A window opens for each but `line`, `snarf` and `keymap` and does not take focus. One guest at a time, but for `twice`.
 # `boot`, `hidden`, the two of `gl`, `restart`, `full`, `first`, `update`, `back`, `change`, `unchanged`, `cut` and those that close the window wait for a guest to have booted, which takes one that runs its tests
 # at each boot a minute or two, and `lost` for one that writes.
 #
@@ -84,7 +85,7 @@ bundle=${THYLACINE_MAC_BUNDLE:-$repo/build/macrunner/Thylacine.app}
 app=$bundle/Contents/MacOS/Thylacine
 helper=$bundle/Contents/XPCServices/thylacine-vmm.xpc/Contents/MacOS/thylacine-vmm
 build=${1:?usage: boot.sh <build directory> [<leg>...]}; shift
-legs=${*:-boot hidden gl gl-memory restart stopped orphan twice refused full lost deaf stuck off line snarf}
+legs=${*:-boot hidden gl gl-memory restart stopped orphan twice refused full lost deaf stuck off line snarf keymap}
 packed=$bundle/Contents/Resources/guest/data
 unrun=
 if [ $# = 0 ]; then
@@ -923,6 +924,9 @@ leg_line() { # nobody is at the socket: the app tries again until it is ended
 }
 leg_snarf() {
     TMPDIR=$d/tmp python3 -I "$here/snarf.py" "$app" > "$d/a.err" 2>&1 || bad "$(tail -4 "$d/a.err" | tr '\n' ' ')"
+}
+leg_keymap() {
+    TMPDIR=$d/tmp python3 -I "$here/keymap.py" "$app" > "$d/a.err" 2>&1 || bad "$(tail -4 "$d/a.err" | tr '\n' ' ')"
 }
 
 for leg in $legs; do

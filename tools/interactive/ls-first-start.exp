@@ -77,11 +77,15 @@ proc answer {prompt text what} {
 }
 
 proc name_and_passphrase {phase} {
-    answer "name: " $::NAME "a name ($phase)"
-    answer "passphrase (not shown): " $::PASS "a passphrase ($phase)"
-    answer "the same once more: " $::PASS "the passphrase again ($phase)"
-    answer "or Enter for none: " $::KEY "a second key ($phase)"
-    if {$::KEY ne ""} { answer "the same once more: " $::KEY "the second key again ($phase)" }
+    foreach {question text} [list name $::NAME passphrase $::PASS "same passphrase" $::PASS key $::KEY] { lc_answer $question $text $phase }
+    if {$::KEY ne ""} { lc_answer "same key" $::KEY $phase }
+    asked_on $phase
+}
+
+# A screen has pages, a machine without one is asked line after line.
+proc asked_on {phase} {
+    set want [expr {[info exists ::env(THYLACINE_DISPLAY)] && $::env(THYLACINE_DISPLAY) eq "console" ? "a line" : "a page"}]
+    if {$::lc_form ne $want} { lc_fail "the questions stand on $::lc_form, not on $want ($phase)" }
 }
 
 # What the second key is for: a shell that may change what is not the owner's.
@@ -105,37 +109,39 @@ proc act_on_the_system {phase} {
 # ---------- boot 1 ----------
 lc_boot
 must_ask "boot 1" "empty"
-lc_questions_stand "boot 1"
-lc_console_theme "boot 1"
-answer "name: " "ada lovelace" "a name"
-lc_expect "no blanks and no accents" "a name with a blank is refused"
-answer "name: " "system" "a name again"
-lc_expect "the system's own" "the system's name is refused"
-answer "name: " "${NAME}s" "a name for the third time"
-lc_expect "at most 24 characters" "a name that is too long is refused"
-answer "name: " $NAME "a name for the fourth time"
-answer "passphrase (not shown): " "seven77" "a passphrase"
-lc_expect "at least 8 characters" "a short passphrase is refused"
-answer "passphrase (not shown): " $PASS "a passphrase again"
-answer "the same once more: " "a first passphrasf" "the passphrase again"
-lc_expect "The two are not the same." "two that differ are refused"
-answer "passphrase (not shown): " $PASS "a passphrase for the third time"
-answer "the same once more: " $PASS "the passphrase again"
-answer "or Enter for none: " $PASS "a second key"
-lc_expect "has to be another one" "the passphrase is refused as the second key"
-answer "or Enter for none: " "seven77" "a second key again"
-lc_expect "at least 8 characters" "a short second key is refused"
-answer "or Enter for none: " "" "a second key for the third time"
+# Without a display the questions are lines, and the console has no panel to change a setting in.
+set display [expr {![info exists ::env(THYLACINE_DISPLAY)] || $::env(THYLACINE_DISPLAY) ne "console"}]
+if {$display} {
+    lc_questions_stand "boot 1"
+    lc_console_theme "boot 1"
+}
+foreach {question text why} [list \
+    name              "ada lovelace"       "" \
+    name              "system"             "no blanks and no accents" \
+    name              "${NAME}s"           "the system's own" \
+    name              $NAME                "at most 24 characters" \
+    passphrase        "seven77"            "" \
+    passphrase        $PASS                "it needs at least 8 characters" \
+    "same passphrase" "a first passphrasf" "" \
+    passphrase        $PASS                "The two are not the same." \
+    "same passphrase" $PASS                "" \
+    key               $PASS                "" \
+    key               "seven77"            "has to be another one" \
+    key               ""                   "it needs at least 8 characters" \
+] { lc_answer $question $text "boot 1" $why }
+asked_on "boot 1"
 set first [lc_read_phrase "boot 1"]
 lc_cut_power "boot 1"
 lc_pass "ls-first-start: a system without an owner asks for one, and says why an answer will not do"
 
 # ---------- boot 1, again ----------
 set left [file rootname [lc_pool]].left
-lc_disk "the setting that was changed" "read /lib/aurora/config $left"
-set f [open $left r]; set config [read $f]; close $f
-if {![regexp -line {^theme parchment$} $config]} { lc_fail "the console's setting is not on the disk: $config" }
-lc_pass "ls-first-start: a setting of the console is saved in a pool that had no file for it"
+if {$display} {
+    lc_disk "the setting that was changed" "read /lib/aurora/config $left"
+    set f [open $left r]; set config [read $f]; close $f
+    if {![regexp -line {^theme parchment$} $config]} { lc_fail "the console's setting is not on the disk: $config" }
+    lc_pass "ls-first-start: a setting of the console is saved in a pool that had no file for it"
+}
 close [open $left w]
 # joey fills the pool before corvus has ever run, so nothing of corvus's is there either: cap-smoke is what each
 # of its starts looks for. With anything of corvus's there joey gives the system to nobody.
@@ -173,11 +179,11 @@ if {$first eq $second} { lc_fail "a second founding shows the first one's phrase
 lc_send ""
 lc_asked_word "boot 2"
 lc_send "thylacine"
-set again [lc_read_phrase "boot 2, after a wrong word"]
+set again [lc_read_phrase "boot 2, after a wrong word" "That is another word than the one you were shown. Here they are again."]
 if {$again ne $second} { lc_fail "a wrong word changes the phrase" }
 lc_send ""
 lc_give_words $second "boot 2"
-lc_expect "Saving." "the founding is being written"
+lc_expect "Saving" "the founding is being written"
 after $cut
 lc_cut_power "boot 2"
 lc_pass "ls-first-start: a wrong word saves nothing and shows the phrase again"
@@ -207,9 +213,7 @@ lc_run_expect "cat /home/$NAME/first" $KEPT
 # the answers come from a file.
 lc_send "echo eve > answers; echo '$PASS' >> answers; echo '$PASS' >> answers; echo '' >> answers"
 lc_send "founding < answers"
-lc_expect "passphrase (not shown): " "a user's founding takes the name"
-lc_expect "the same once more: " "and the passphrase"
-lc_expect "or Enter for none: " "and no second key"
+foreach question {name passphrase "same passphrase" key} { lc_asks $question "a founding by a user" }
 lc_expect "Your keys could not be made." "a founding by a user is refused"
 lc_expect "Press Enter to go on." "the program says so and ends with its input"
 lc_run_expect "pwd" "/home/$NAME"
@@ -237,16 +241,15 @@ answer "new passphrase: " $NEW "a new passphrase, for the second time"
 answer "the same once more: " $NEW "the new passphrase again"
 # Another Enter while corvus is at work, and then a wrong word: neither may take the new phrase away.
 lc_send ""
-lc_expect "Until then nothing is changed." "the phrase that was shown opens the account"
-set new [lc_read_phrase "boot 4"]
+set new [lc_read_phrase "boot 4: the phrase that was shown opens the account" "Until then nothing is changed."]
 if {$new eq $phrase} { lc_fail "the recovery gives the old phrase again" }
 lc_asked_word "boot 4"
 lc_send "thylacine"
 if {[lc_read_phrase "boot 4, after a wrong word"] ne $new} { lc_fail "a wrong word changes the new phrase" }
 lc_send ""
 lc_give_words $new "boot 4"
-lc_expect "Passphrase reset." "the new phrase is saved, and off the screen"
-lc_expect "Log in with your new passphrase." "the recovery is done"
+lc_expect_words "Passphrase reset." "the new phrase is saved, and off the screen"
+lc_expect_words "Log in with your new passphrase." "the recovery is done"
 lc_expect "Thylacine login: " "the login after the recovery"
 lc_send $NAME
 answer "password: " $PASS "the passphrase"

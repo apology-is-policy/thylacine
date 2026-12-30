@@ -276,8 +276,8 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
 
 ## Create admission by session end (2026-10-19, B-3e M7)
 
-`dev9p_create_admits(c, principal)` answers whether `principal` may create
-through the 9P session `c` belongs to
+`dev9p_create_admits(c, principal, caps)` answers whether a Proc of `principal`
+that holds `caps` may create through the 9P session `c` belongs to
 ([[dec-2026-10-18-create-speaks-for-a-session-end]], IDENTITY-DESIGN 9.7 M7):
 true only for one of the session's two recorded ends (`client->client_end`,
 `client->server_end`, [[sub-kernel-ninep-client]]) and never for
@@ -292,6 +292,19 @@ callers ask it, `spoor_create_install` ([[sub-kernel-syscall-dispatch]]) and
 Loom's directory-mutation gate for `MKDIR`, `MKNOD` and `SYMLINK`
 ([[sub-kernel-loom]]), and each refuses before the wire: a refused create sends
 no Tlcreate, Tmkdir, Tmknod or Tsymlink.
+
+**An authority over every file is admitted where BOTH ends are `PRINCIPAL_SYSTEM`**
+(2026-12-29, operator votes M151 and M158): there the server names the system as the
+creator whoever asks, which is the right owner for a file made with it. The rule asks
+for one of the two rights that `perm_check` lets past every mode: `CAP_DAC_OVERRIDE`,
+which is what `imperium` confers over files (it never confers `CAP_HOSTOWNER`), and
+`CAP_HOSTOWNER`. One system end is not enough: login attaches every home as system,
+and the home's proxy, the server end, would record the file as its user's. A
+caller-supplied transport has no server end and is refused. A session that is a
+relay (`cape`, `remote`) is refused too, whatever its ends: the server behind it is
+another machine's and names whom it likes.
+Witnesses: `dev9p.create_admits_authority_on_system` (either right's create, and the
+refusals, each one variable away) and leg 4b of `9p_client.loom_create_session_ends`.
 
 The mode a create carries is taken as before, `perm & 0777` into Tlcreate or
 Tmkdir, but since M8 ([[dec-2026-10-19-create-mode-bound-and-umask]]) those

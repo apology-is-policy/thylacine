@@ -16,8 +16,8 @@
 #   (2) THE CAP WORKS: michael cannot write SYSTEM-owned /thylacine-version (arm 0
 #       shows the plain shell DENIED), but under imperium CAP_DAC_OVERRIDE bypasses
 #       the write check, so a `touch` of it succeeds. One variable away: imperium
-#       on/off. A create on system's mount stays DENIED even then: elevation
-#       overrides rwx and is not a session end (IDENTITY-DESIGN 9.7 M7).
+#       on/off. So does a create on system's mount, and what it makes there is
+#       system's, not michael's (IDENTITY-DESIGN 9.7).
 #   (3) A BACKGROUND JOB, then ABDICATE: `sleep 314159 &` (its pid captured from
 #       ut's `[N] pid` line), then `abdicate` -> `imperium: relinquished` -> in
 #       the plain shell the fasces is gone (`imperium --list` -> not elevated),
@@ -142,9 +142,11 @@ lc_send "touch /thylacine-version && echo DACWORKS"
 lc_expect_re {\nDACWORKS\r?\r?\n} "CAP_DAC_OVERRIDE lets the elevated shell write SYSTEM-owned /thylacine-version (2)"
 lc_send "ipconfig renew && echo NETWORKS"
 lc_expect_re {\nNETWORKS\r?\r?\n} "the elevated shell asks for the machine's lease again (2)"
-lc_send "mkdir /home/im-e2e-elevated"
-lc_expect "im-e2e-elevated: permission denied" "a create on system's mount stays DENIED under imperium, M7 (2)"
-lc_pass "IM-5(2): an op DENIED to the plain shell SUCCEEDS under imperium, and a create does not"
+lc_send "mkdir /home/im-e2e-elevated; stat /home/im-e2e-elevated | tr a-z A-Z"
+lc_expect "UID: SYSTEM" "what the elevated shell makes on system's mount is system's (2)"
+lc_send "rmdir /home/im-e2e-elevated && echo GONEAGAIN"
+lc_expect_re {\nGONEAGAIN\r?\r?\n} "and the elevated shell removes it (2)"
+lc_pass "IM-5(2): a write and a create DENIED to the plain shell SUCCEED under imperium"
 
 # ---- (3) a background job, then ABDICATE + the scope teardown --------------
 set jobpid ""
