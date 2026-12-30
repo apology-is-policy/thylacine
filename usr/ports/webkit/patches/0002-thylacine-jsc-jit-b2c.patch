@@ -1,8 +1,8 @@
-From a4fe7ddcc6a267375a7399dd47db5aecd7da3ace Mon Sep 17 00:00:00 2001
+From 3d7742919a3b53446cf662cc64fddc407bce646a Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
 Date: Thu, 8 Oct 2026 18:51:30 +0200
-Subject: [PATCH] thylacine: B-2c the Baseline JIT on one SYS_JIT_CREATE code
- region (WIP, local only)
+Subject: [PATCH 2/8] thylacine: B-2c the Baseline JIT on one SYS_JIT_CREATE
+ code region (WIP, local only)
 
 OS(THYLACINE) && ENABLE(JIT): the separated-WX heap with no jump islands and a
 64 MiB pool (one code region, within one near branch, so the pool-size
@@ -113,10 +113,10 @@ index c9e3589bac..f51d253144 100644
              // First page of our JIT allocation is reserved.
              ASSERT(reservation.size >= executablePageSize() * 2);
 diff --git a/Source/JavaScriptCore/jsc.cpp b/Source/JavaScriptCore/jsc.cpp
-index 7a26bf7e0d..647ba659ed 100644
+index cf78648914..38002a7787 100644
 --- a/Source/JavaScriptCore/jsc.cpp
 +++ b/Source/JavaScriptCore/jsc.cpp
-@@ -93,6 +93,10 @@
+@@ -95,6 +95,10 @@
  #include <sys/types.h>
  #include <type_traits>
  #include <wtf/CPUTime.h>
@@ -127,7 +127,7 @@ index 7a26bf7e0d..647ba659ed 100644
  #include <wtf/CommaPrinter.h>
  #include <wtf/FastMalloc.h>
  #include <wtf/FileHandle.h>
-@@ -4584,6 +4588,22 @@ int jscmain(int argc, char** argv)
+@@ -4602,6 +4606,22 @@ int jscmain(int argc, char** argv)
  
      WTF::initializeMainThread();
  
@@ -150,7 +150,7 @@ index 7a26bf7e0d..647ba659ed 100644
      // Note that the options parsing can affect VM creation, and thus
      // comes first.
      mainCommandLine.construct(argc, argv);
-@@ -4599,6 +4619,18 @@ int jscmain(int argc, char** argv)
+@@ -4617,6 +4637,18 @@ int jscmain(int argc, char** argv)
          processConfigFile(Options::configFile(), "jsc");
      }
  
