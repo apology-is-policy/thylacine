@@ -276,7 +276,7 @@ static u64 own_limit(const struct MemoryAccount *a, unsigned cls) {
 // with no limit has nothing to judge.
 static void judge(struct MemoryAccount *a, unsigned cls) {
     if (a->limit[cls] == ACCOUNT_LIMIT_NONE) return;
-    pressure_judge(&a->pressure[cls], a->limit[cls] >> PAGE_SHIFT, a->reserved[cls], &a->used[cls], NULL);
+    pressure_judge(&a->pressure[cls], a->limit[cls] >> PAGE_SHIFT, a->reserved[cls], &a->used[cls], false);
 }
 
 // The nearest limit on `a` or above it, or the root. The caller holds the tree lock.
@@ -426,13 +426,10 @@ static u64 look(struct MemoryAccount *a, struct tightest *t) {
         judge(up, cls);
         reads |= read_at(up, cls);
         heard += changes(&up->pressure[cls]);       // after the judgement, which can raise it
-        u64 limit = own_limit(up, cls), pages = account_used(up, cls) + up->reserved[cls];
-        // With no limit it is the pool that bounds. A driver's DMA is on the ledger and not in the pool, and
-        // what a cache gives back is in the pool and in nobody's way.
-        if (cls == CLASS_ALLOC && reaches_pool(up, cls)) {
-            const u64 off = account_unpooled() + capacity_pool_spare();
-            pages = pages > off ? pages - off : 0u;
-        }
+        // With no limit it is the pool that bounds ALLOC, below, and it alone. What the ledger has besides, a
+        // driver's DMA and what a cache gives back, is in nobody's way, and it moves a step apart from the pool.
+        const bool the_pools = cls == CLASS_ALLOC && reaches_pool(up, cls);
+        u64 limit = own_limit(up, cls), pages = the_pools ? 0u : account_used(up, cls) + up->reserved[cls];
         u64 used = pages << PAGE_SHIFT, room = limit > used ? limit - used : 0u;
         u32 level = up->pressure[cls].level;
         t->each[cls] = room;

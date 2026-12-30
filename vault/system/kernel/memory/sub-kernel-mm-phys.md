@@ -6,7 +6,7 @@ title: "The page allocator — phys bootstrap, buddy, per-CPU magazines"
 code: ["mm/phys.c", "mm/phys.h", "mm/rammap.c", "mm/rammap.h", "mm/ramtree.c", "mm/ramtree.h", "mm/buddy.c", "mm/buddy.h", "mm/magazines.c", "mm/magazines.h", "kernel/include/thylacine/page.h", "kernel/test/test_phys.c", "tools/test-ram-map.py", "tools/host-tests/ram-map.c", "tools/test-board-ram.py", "tools/test-ram-trees.py", "tools/host-tests/board-ram.c"]
 audit: hard
 guarded-by: [inv-i32]
-validated-by: [gate-smp, spec-capacity, gate-magazines-tsan]
+validated-by: [gate-smp, spec-capacity, spec-pool-counts, gate-magazines-tsan]
 locks: [lock-buddy-zone, lock-magazine-set]
 created: 2026-08-01
 updated: 2026-12-30
@@ -39,9 +39,12 @@ table lists it as a trigger surface in its own right.
   order > `MAX_ORDER` = 18). Magazine first (a single page, order 0, only),
   buddy fallback, and before a refusal one last try with every CPU's
   magazines back in the buddy, unless the caller said `KP_NOWAIT`: it can
-  do without. `KP_ZERO` zeroes via the direct map and then
+  do without. `KP_ZERO` zeroes via the direct map what is not clean
+  (`PG_CLEAN`, below) and then
   `dsb ish` (F5) so a second CPU mapping the same PA through a
-  different VA sees zeroes. No flag asks for memory that a device can reach:
+  different VA sees zeroes. `KP_ZERO_LATER` is for a caller that zeroes the
+  block itself, in pieces, by `pages_zero`, and writes to none of it before
+  that (`burrow_create_anon`): the pages go on saying what they are. No flag asks for memory that a device can reach:
   `KP_DMA` promised it, nobody read it, and it is gone (2026-12-28). Pages come
   from anywhere below 16 GiB behind the first bank. Where a board's devices do
   not reach all of it, a driver's buffers do not come from here at all, but
@@ -64,6 +67,8 @@ table lists it as a trigger surface in its own right.
   page returns its user-pool charge here first (B-1a'; below).
 - `free_pages_in_turns(p, order)` — the same for a large block and a caller that holds no
   spin lock: 256 pages at a time, the CPU offered in between ([[sub-kernel-sched]]).
+- `free_device_pages(p, order)` — the same for a block whose address a device was told: wiped, and it does
+  not say that it is clean. A KObj_DMA that `kobj_dma_tell` has marked, the kernel's own virtqueues and its RNG's page.
 - `free_pages_unwritten(p, order)` — without the wipe, for a block that has had nothing but
   zeros written to it since it was allocated. Three callers: an eager Burrow whose maker is
   to die half way, a kernel stack that could not be made whole, and a Larder table that is
@@ -96,8 +101,8 @@ table lists it as a trigger surface in its own right.
 - `alloc_user_cache_page(sponsor)` — one such page that the cache gives back when the pool asks. It is
   counted as spare from its first moment to its free ("What a cache gives back" below). There is none while anybody
   searches for room.
-- `capacity_pool_spare()`, `capacity_pool_taken()` (charged less spare), `capacity_judge()` (the pool's level
-  afresh, under the account tree's lock) and `capacity_spare_moved(was, now)`, for pages that become spare, or
+- `capacity_pool_taken()` (charged less spare), `capacity_pool_counts(&charged, &spare)` (both of one moment;
+  `capacity_pool_spare()` alone is for tests), `capacity_judge()` (the pool's level afresh, under the account tree's lock) and `capacity_spare_moved(was, now)`, for pages that become spare, or
   stop being so, with nothing allocated or freed ([[sub-kernel-burrow]]). The last may tell of the pressure, so
   any lock may be held but a run queue's and the tree's.
 - `capacity_charge(npages, exempt)` / `capacity_uncharge(npages)` -- the
@@ -286,18 +291,27 @@ Not bounded is how often. A block of up to 2 MiB that cannot be made costs other
 the caller nothing that it keeps: on a host with the kernel's files one call every 10 ms, 1 % of a CPU, kept a reader of
 a file from ever finding a page of it (review RRRR). It takes a machine that has no free block of that size.
 
-**What a cache gives back** (S29-747, 2026-12-28). `g_user_pool_charged` has every user page, those too that the
-reclaim steps would return. `g_user_pool_spare` counts these: a Larder's pages by `PG_SPARE` on the page, an idle
-image's by `Burrow.spare`. The pool's level, its thresholds and the room that a query answers go by the
-difference, `pool_taken`; what the pool admits still goes by the charged pages, after a reclaim.
+**What a cache gives back** (S29-747, 2026-12-28; one word since 2026-12-30). `g_user_pool` is two counts of 32 bits in one word. The low
+half has every user page, those too that the reclaim steps would return. The high half counts these: a Larder's pages
+by `PG_SPARE` on the page, an idle image's by `Burrow.spare`. The pool's level, its thresholds and the room that a query answers go by the
+difference (`pressure_less_spare`, `capacity_pool_taken`); what the pool admits still goes by the charged pages, after a reclaim.
 
-Both counts are sequentially consistent, and whoever moves one reads the other after it. So the later of
-two movers sees what both have done. `alloc_user_cache_page` counts the page as spare and then charges it, and
-`free_pages` counts it off the spare ones before the charge goes: in either the look at the thresholds
-comes last, and finds the pool as it was. A page that the pool refuses is taken off the spare count again
-with a look of its own, because in between it hid one page from everybody else's.
+A cache's page comes and goes in both halves with one compare-and-swap (`pool_take` and `pool_uncharge` with `spare`), so the
+difference never moves for it. An image's first or last user moves the high half alone (`capacity_spare_moved`), by a sum that
+wraps around within it. Whoever moves the word compares with the thresholds what his own step left. The steps
+have one order, so the later of two that cross a threshold together meets it.
 
-Witnesses: `pressure.what_a_cache_holds_is_not_taken` (48 pages, 24 short of a WARNING, with a program's 48
+They were two words at first, each moved after the other, and a page was between them for a moment. A look answered then a page too many or
+too few: of 487 million looks beside three CPUs whose cached pages came and went, with this file on a host, 23.6 million found
+too much taken and 35.3 million too little, and with the one word none of 696 million. And a request could be refused with a page on its way back
+([[spec-pool-counts]]).
+
+Witnesses: `phys.a_caches_page_is_never_taken` (what each step of the thread's own adds to what is taken, with a program's page as the
+control, and with a machine that has no page), `phys.a_look_is_of_one_moment` (a cache's page that comes behind a look's first read),
+`phys.a_charge_past_32_bits_is_refused` (it would carry from the one half into the other),
+`phys.a_return_too_many_takes_none_of_the_other` (nor is anything borrowed: asked of `pool_word_less` alone),
+`pressure.a_judgement_is_of_one_moment` (the same of the judge's look, beside either threshold),
+`pressure.what_a_cache_holds_is_not_taken` (48 pages, 24 short of a WARNING, with a program's 48
 as the control), `pressure.a_caches_page_tells_nobody` (to the page beside both thresholds, and the refusal),
 `pressure.pages_that_become_spare_are_told`, and `account.blocks_that_exist_are_the_ledger`, which walks every
 frame and every idle image and compares their number with the count.
@@ -319,18 +333,39 @@ Witnesses: `phys.what_comes_back_is_wiped` (every way back, by a mark in each wo
 `phys.a_wipe_is_exact` (both means, and nothing beside the pages asked for),
 `long_loops.a_block_is_wiped` (the CPU is offered). `phys_wipes_watch_for_test` counts, for one thread, the
 pages that its frees wiped and the most spin locks it held at one: none for a refused attach of 256 MiB
-(`long_loops.a_refused_attach_is_wiped_unlocked`), one for a reclaim. The allocation still zeroes for `KP_ZERO`: a block
-that was never given out is as the board left it, and no mark says which one that is.
+(`long_loops.a_refused_attach_is_wiped_unlocked`), one for a reclaim.
 
-**Kernel data that a user pays for.** `alloc_user_bytes(sponsor, bytes, flags, spare, exempt)`
+**A clean page is not cleared again** (`PG_CLEAN`; the third point of the same vote, for when the cost is felt). At first the allocation cleared for
+`KP_ZERO` whatever it gave, so memory that comes and goes was cleared twice. On a Raspberry Pi with 25 pictures of 1 MB a second that
+was 6.4 GB in 30 s, 3.65 s of processor time, and with the wipe 18 to 20 % fewer pictures (S29-827).
+The bit is a page's own and not its block's. It says: this page holds nothing but zeros. `pages_leave` sets it on every page
+behind its wipe, and that is the one place. The buddy and the magazines change a page's state by `page_becomes`,
+which leaves the bit as it is, so a split and a merge decide nothing and a clean page keeps its word beside one that is not.
+A buffer whose address a device was told does not say it (`free_device_pages`): the kernel stops a device when its driver dies, and
+not when the driver lets one buffer go, so a write that comes late can land in a page that is free. Before the bit the clearing at the next
+allocation hid every such write that came before it. It still does, for those pages.
+It goes before anybody writes: `alloc_pages` takes it off every page that it gives out, or for `KP_ZERO_LATER` `pages_zero` does.
+A frame of the board has never been wiped, so none says it at the start (`buddy_zone_init`), and `free_pages_unwritten` sets nothing, for its
+caller may have had the block without asking for zeros. With the bit wrong one program reads another's memory. So while the kernel's suite
+runs each page that says it is clean is read through before that is believed, and a lie stops the machine (`phys_doubt_clean_for_test`). Behind
+the suite the reading would cost what the bit saves, and there the drivers and the programs begin: `THYLACINE_DOUBT_CLEAN=1` with
+`tools/run-vm.sh` keeps it on for the whole run, for a gate that asks whether anybody writes to memory that is free. In every kernel a page
+that comes back and still says that it is clean stops the machine: it is free already, or whoever took it for `KP_ZERO_LATER` left it out.
+Witnesses: `phys.a_page_keeps_its_word_through_blocks` (a zone of its own, 16 pages, any order of splits and merges),
+`phys.a_clean_page_is_not_cleared_again` (each way back, and the block that somebody had without zeros),
+`phys.a_block_in_pieces_is_not_cleared_again` (and a program's memory, which is taken so), `phys.what_a_device_knows_is_never_clean`,
+`phys.whoever_says_it_is_clean_is` (near the end of the suite every such page of the machine is read), `phys.a_doubt_sees_the_last_word`; that a CPU's
+magazine keeps it, `tools/test-magazines.py`; that no frame of a board says it, `tools/test-ram-trees.py`.
+
+**Kernel data that a user pays for.** `alloc_user_bytes(sponsor, bytes, flags, at_hand, exempt)`
 and `free_user_bytes` give a block of the pool by its size in bytes and its address in the direct
-map, on the account named: a Larder's tables and pages on the system cache account
-([[sub-kernel-larder]], `spare`), and a 9P session's tables on the account of whoever makes them grow
+map, on the account named: a Larder's tables on the system cache account
+([[sub-kernel-larder]], `at_hand`; they do not count as spare, its pages come by `alloc_user_cache_page`), and a 9P session's tables on the account of whoever makes them grow
 ([[sub-kernel-ninep-session]], which may reclaim first, and for the TCB's
 requests are charged and never refused, `exempt`). Both callers hold a spinlock, under which no limit can
 be asked, so where one is set, on the account or above it, they get nothing
 (`account_admit_unlimited`). `alloc_user_bytes_asking` asks it, for a caller that has let its lock go. Until
-2026-12-26 such a block was counted on the account and could take it past its limit (S29-546). A `spare`
+2026-12-26 such a block was counted on the account and could take it past its limit (S29-546). An `at_hand`
 request that is refused counts as no refusal on its account: its caller does without, or asks again.
 
 `alloc_user_pages` with `KP_NOWAIT` is the third way: it asks the limits, but takes only what is
@@ -349,7 +384,7 @@ the banks' ([[sub-kernel-fwscreen]]).
 the array scales with RAM — 24 MiB at 2 GiB — so silent growth is a
 BSS tax): `next`/`prev` (free-list), `order`, `flags`
 (`PG_FREE`/`PG_RESERVED`/`PG_KERNEL`/`PG_SLAB`/`PG_USER` — the last on
-a user allocation's HEAD page, B-1a'), `refcount`,
+a user allocation's HEAD page, B-1a'; `PG_CLEAN` alone is of every page of a block), `refcount`,
 **`cow_share`**, plus the two SLUB fields (`slab_freelist`,
 `slab_cache` — valid only under `PG_SLAB`).
 
@@ -399,7 +434,7 @@ Burrow slot. The distinction matters because a field the allocator
 `refcount` became the trap above — **"a field whose name states a
 contract nothing keeps."**
 
-Magazine pages in the stack carry `flags = 0` — deliberately NOT
+Magazine pages in the stack carry no flag but `PG_CLEAN` — deliberately NOT
 `PG_FREE` (magazine ownership is not free-list membership).
 
 ## Concurrency
@@ -412,7 +447,7 @@ those two (SLUB slab ops), `as->lock` → zone (demand paging), larder leaf
 full mask and writes the zone bounds once, so `phys_pa_is_ram` reads them
 without a lock.
 
-The user pool's counter (`g_user_pool_charged`, B-1a') is under no lock
+The user pool's word (`g_user_pool`, B-1a'; its low half is what is charged) is under no lock
 at all: `pool_charge` is a CAS that re-decides on failure (a non-exempt
 charge that would pass the pool, or any charge that would overflow the
 u32, is refused with nothing changed) and `pool_uncharge` a CAS that
@@ -422,8 +457,9 @@ address space's lock, a Loom close under another's, a reap under none),
 which is why the charge rides the PAGE (`PG_USER`) and not a caller's
 counter. Since MM-3a both CASes are sequentially consistent, and what each leaves is compared with a
 threshold of the pool's level (`capacity_pressure`), which [[sub-kernel-accounts]] judges and tells of.
-`capacity_judge` gives the judgement both counters, the charged and the spare pages, and it reads them as it reads an
-account's. So they are u64, although `pool_charge` never lets the first past what a u32 holds.
+`capacity_judge` gives the judgement the word, and it reads both counts of it in one load, as it reads an
+account's one. `pool_take` never lets what is charged past what a u32 holds, and the spare pages are among those, so neither
+half runs into the other.
 
 ## Invariants enforced
 
@@ -457,7 +493,7 @@ panics on OOM), order > MAX_ORDER at alloc.
 
 Hot path is a masked stack pop (~a dozen instructions); miss cost is
 8 buddy-lock round-trips (the seam); `KP_ZERO` is the dominant cost
-of a zeroed alloc (page-sized store loop + one `dsb ish`).
+of a zeroed alloc whose pages are not clean (page-sized store loop + one `dsb ish`).
 
 The wipe of what comes back costs a small Go build 0.9 % (216 ms without, 218 ms with it; 95 % of
 resamples 0.0 to +1.6), and ten builds in a row 1.5 % (+0.1 to +3.0): eight runs in turn of two kernels
@@ -591,9 +627,9 @@ then only an image that a program lets go of.
 
 *It ends by what is taken.* `give_back_helps` asks whether `n` more would fit without all that is spare
 (`capacity_pool_taken`), and before the first look too: a request that no give-back can help costs no cache a page. A
-page on its way out is no longer spare a moment before it has left the pool, so a no is asked for again behind the steps
-under way. (Two pages, each between its two counts at one of the two moments, can still make a no of it. That order was
-played by hand and not met in 193 million questions; both counts in one word would end it.) In the first form a search ended when nothing was spare. Then a program could be told no with three pages
+page on its way out is spare until it has left the pool, so it is asked once. While the counts were two words it was asked again
+behind the steps under way, and even then two pages, each between its two counts at one of the two moments, could make a no of
+it: played by hand, and not met in 193 million questions. In the first form a search ended when nothing was spare. Then a program could be told no with three pages
 free: they went from spare to free, off by somebody who wanted more and got none, between its question and that count.
 Where something is spare in each count and in no look, as an image that programs take up and let go of can be, eight
 looks in vain in a row (`SEARCH_LOOKS`) are the end, for the caller may hold `as->lock`.
@@ -621,7 +657,7 @@ from files and sessions that end: none refused. Without the count of who searche
 5.6 million; with either of the two left out alone none was seen.
 Witnesses: `phys.whoever_is_refused_asks_once_more`, `phys.a_search_looks_again` (how often, that no cache has a page
 in a look, and that one has afterwards), `phys.who_waits_for_a_turn_keeps_no_cache_off`,
-`phys.a_page_between_its_two_counts_is_had`, `larder.what_cannot_be_had_takes_nothing`,
+`phys.a_page_on_its_way_out_is_had`, `larder.what_cannot_be_had_takes_nothing`,
 `larder.a_table_that_does_not_fit_is_not_begun`, `larder.a_fill_leaves_a_search_alone`,
 `phys.a_block_that_came_back_is_had`, `phys.who_finds_nothing_waits`, `phys.a_long_search_offers_the_cpu`.
 
@@ -753,6 +789,11 @@ it charged -- the loosening one); that no path splits or coalesces a
 `PG_USER` block while allocated; that `alloc_pages` hands over a clear
 `PG_USER` (a stale tag on a recycled page would return a charge nobody
 made); and that the exempt path only ever ADDS to the count.
+
+`PG_CLEAN`'s questions: that nothing but `pages_leave` sets it, behind the wipe and for the pages wiped; that a new way out of the
+allocator takes it off all pages of the block and not off its head; that whoever says `KP_ZERO_LATER` writes nothing before `pages_zero`
+has been over it, on its way out too; that no path writes to memory that is free (a device behind its buffer's end, which the clearing at the
+next allocation used to hide); and that a flag set with `=` on a page that is free is `page_becomes`; and that whoever gives a device an address has its pages freed by `free_device_pages`.
 
 ## Seams
 

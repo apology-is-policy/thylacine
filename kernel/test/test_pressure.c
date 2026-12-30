@@ -79,7 +79,7 @@ void test_pressure_thresholds_are_where_the_level_changes(void) {
             for (u64 reserved = 0; reserved <= lim; reserved += 1u + lim / 5u) {
                 for (u64 used = 0; used + reserved <= lim + 3u; used++) {
                     struct pressure p = { .level = was };
-                    pressure_judge(&p, lim, reserved, &used, NULL);
+                    pressure_judge(&p, lim, reserved, &used, false);
                     TEST_EXPECT_EQ(p.level, pressure_level(lim, used + reserved, was), "judged by the rule");
                     TEST_EXPECT_EQ(p.gen, (u64)(p.level != was), "and counted when it changed");
                     for (u64 to = 0; to + reserved <= lim + 3u; to++) {
@@ -717,9 +717,20 @@ static u32 judged_beside(struct MemoryAccount *a, bool leaves) {
     return ask(a).level;
 }
 
+// `once` counts the pool to the page. When somebody else has moved it meanwhile that says nothing, and it is done again.
+static const char *with_the_pool_alone(const char *(*once)(void)) {
+    const char *error;
+    u32 tries = 0;
+    do {
+        test_pool_leave(~0u);       // all of it: `once` parks what it wants
+        error = once();
+    } while (!test_pool_back() && ++tries < TEST_POOL_TRIES);
+    return error || tries < TEST_POOL_TRIES ? error : "premise: a pool that nobody else moves";
+}
+
 // A page that a cache gives back when asked is charged and in nobody's way: with 48 of them more, or
 // fewer, half as many pages short of a WARNING, no level, room or threshold moves.
-void test_pressure_what_a_cache_holds_is_not_taken(void) {
+static const char *a_cache_holds_48(void) {
     enum { N = 48 };
     static struct page *got[N];
     struct press o;
@@ -753,13 +764,16 @@ void test_pressure_what_a_cache_holds_is_not_taken(void) {
 done:
     for (u32 i = 0; i < N; i++) if (got[i]) free_pages(got[i], 0);
     if (parked) capacity_pool_unpark_for_test(parked);
-    error = press_end(&o, error);
+    return press_end(&o, error);
+}
+void test_pressure_what_a_cache_holds_is_not_taken(void) {
+    const char *const error = with_the_pool_alone(a_cache_holds_48);
     TEST_ASSERT(error == NULL, error);
 }
 
-// A cache's page moves two counts, one after the other. To the page beside a threshold nobody hears
-// of it, coming or going, and a program's page is heard of though a cache has some.
-void test_pressure_a_caches_page_tells_nobody(void) {
+// A cache's page comes and goes in both counts of the pool. One page short of a threshold nobody hears
+// of it, and a program's page is heard of though a cache has some.
+static const char *a_cache_has_two(void) {
     struct press o;
     const char *error = NULL;
     struct page *cache[2] = { NULL, NULL }, *own = NULL;
@@ -807,13 +821,16 @@ done:
     for (u32 i = 0; i < 2; i++) if (cache[i]) free_pages(cache[i], 0);
     if (own) free_pages(own, 0);
     if (parked) capacity_pool_unpark_for_test(parked);
-    error = press_end(&o, error);
+    return press_end(&o, error);
+}
+void test_pressure_a_caches_page_tells_nobody(void) {
+    const char *const error = with_the_pool_alone(a_cache_has_two);
     TEST_ASSERT(error == NULL, error);
 }
 
 // The pages of an image become spare when its last user goes and are taken again when one comes,
 // with nothing allocated or freed. Whoever waits for a level hears of either.
-void test_pressure_pages_that_become_spare_are_told(void) {
+static const char *an_images_users_go_and_come(void) {
     struct press o;
     const char *error = NULL;
     u32 parked = 0;
@@ -835,7 +852,10 @@ void test_pressure_pages_that_become_spare_are_told(void) {
     PC(again && used == ACCOUNT_CRITICAL, "they are taken again: told, and it is back");
 done:
     if (parked) capacity_pool_unpark_for_test(parked);
-    error = press_end(&o, error);
+    return press_end(&o, error);
+}
+void test_pressure_pages_that_become_spare_are_told(void) {
+    const char *const error = with_the_pool_alone(an_images_users_go_and_come);
     TEST_ASSERT(error == NULL, error);
 }
 
@@ -868,4 +888,33 @@ done:
     if (o.a) account_refund(o.a, CLASS_ALLOC, account_used(o.a, CLASS_ALLOC));
     error = press_end(&o, error);
     TEST_ASSERT(error == NULL, error);
+}
+
+// A judgement of the pool goes by both counts of one moment. A cache's page that comes, or goes, behind its read of
+// the word is in neither of them; read one after the other they would be a page apart, and at a threshold that is
+// another level. The word is this test's own, so nobody else moves it.
+static u64 g_both;
+static void a_caches_page_comes(void) { (void)__atomic_fetch_add(&g_both, 1ull << 32 | 1u, __ATOMIC_SEQ_CST); }
+static void a_caches_page_goes(void)  { (void)__atomic_fetch_sub(&g_both, 1ull << 32 | 1u, __ATOMIC_SEQ_CST); }
+static u32 judged_as(u32 taken, u32 level, void (*beside)(void)) {
+    static struct pressure p;
+    pressure_clear(&p);
+    p.level = level;
+    g_both = 9ull << 32 | (taken + 9u);
+    irq_state_t s = account_tree_lock();
+    pressure_judge_hook_for_test(&p, beside);
+    pressure_judge(&p, LIM, 0u, &g_both, true);
+    pressure_judge_hook_for_test(NULL, NULL);
+    account_tree_unlock(s);
+    return p.level;
+}
+void test_pressure_a_judgement_is_of_one_moment(void) {
+    void (*const beside[2])(void) = { a_caches_page_comes, a_caches_page_goes };
+    TEST_EXPECT_EQ(judged_as(TO_WARNING, ACCOUNT_NORMAL, NULL), (u32)ACCOUNT_WARNING, "control: a page more is a WARNING");
+    TEST_EXPECT_EQ(judged_as(FROM_WARNING, ACCOUNT_WARNING, NULL), (u32)ACCOUNT_NORMAL, "control: and a page fewer the end of one");
+    for (u32 i = 0; i < 2u; i++) {
+        TEST_EXPECT_EQ(judged_as(TO_WARNING - 1u, ACCOUNT_NORMAL, beside[i]), (u32)ACCOUNT_NORMAL, "a page too many was counted");
+        TEST_ASSERT(g_both == ((u64)(i ? 8u : 10u) << 32 | (TO_WARNING - 1u + (i ? 8u : 10u))), "premise: the page moved beside it");
+        TEST_EXPECT_EQ(judged_as(FROM_WARNING + 1u, ACCOUNT_WARNING, beside[i]), (u32)ACCOUNT_WARNING, "a page too few was counted");
+    }
 }
