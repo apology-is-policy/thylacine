@@ -20,6 +20,7 @@ pub use textnav::Pos;
 
 use cartoon::{Canvas, Op};
 
+use crate::aside::{self, Room};
 use crate::extent;
 use crate::find::{Scan, Step};
 use crate::input::{Act, Keys, MOD_ALT};
@@ -374,11 +375,17 @@ impl Lines for View<'_> {
 pub struct Rows(Vec<Row>);
 
 impl Rows {
-    /// Room for those of `t` and `more` behind them, or none: from what the heap has free or the
-    /// account has left, and never from the ballast (`aside`). So the place that one reader has
-    /// left is the next one's, also when there is something behind it that keeps it in the heap.
-    pub fn spare(t: &Transcript, more: usize) -> Rows {
-        Rows(crate::spare::vec(rows_of(t) + more).unwrap_or_default())
+    /// Room for a reader's copy of `t`, which takes `cost` bytes with the list of its rows and of `more`
+    /// behind them (`aside::for_reader`). Without room for all of it, for the rest beside a list
+    /// that the heap has free: the last reader's, when something behind it kept that in the heap. Only
+    /// then, and it is the heap's already, so a no costs nobody anything.
+    pub fn for_reader(t: &Transcript, more: usize, cost: usize) -> Option<(Rows, Room)> {
+        if let Some(room) = aside::for_reader(cost) {
+            return Some((Rows::default(), room));
+        }
+        let rows = Rows(aside::at_hand(rows_of(t) + more)?);
+        let room = aside::for_reader(cost - rows.bytes())?;
+        Some((rows, room))
     }
 
     pub fn bytes(&self) -> usize {

@@ -4,6 +4,7 @@
 //! the ballast is made larger for as long as it takes, if what is there is not enough. Nobody else has
 //! what is in it, and the heap finds it there when the kernel refuses it more.
 
+use alloc::vec::Vec;
 #[cfg(not(test))]
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -37,7 +38,7 @@ impl Parts {
     }
 
     /// The ballast is enough for a block of `size`, after what the heap has free went into it if need be.
-    /// The account is looked at first, for the kernel empties the machine's caches before it says no.
+    /// The account is looked at first, for each no of the kernel's wakes whoever watches it.
     fn has(&self, heap: &impl Heap, size: usize) -> bool {
         let ask = || match heap.lacks(size) {
             0 => true,
@@ -142,6 +143,23 @@ pub fn for_row(n: usize) -> Option<Room> {
     parts().for_row(&Own, n).then(Room::new)
 }
 
+/// An empty list with room for `n`, of what the heap has free already, or None: nobody is asked for it.
+#[cfg(feature = "guest")]
+pub fn at_hand<T>(n: usize) -> Option<Vec<T>> {
+    // SAFETY: main.rs has ThylaAlloc for its global allocator.
+    unsafe { libthyla_rs::alloc::at_hand_vec(n) }
+}
+
+/// A host's program does not know what its heap has free.
+#[cfg(not(feature = "guest"))]
+pub fn at_hand<T>(_n: usize) -> Option<Vec<T>> {
+    #[cfg(test)]
+    if crate::short::has_hole() {
+        return Some(Vec::with_capacity(_n));
+    }
+    None
+}
+
 impl Room {
     fn new() -> Room {
         #[cfg(test)]
@@ -204,8 +222,13 @@ impl Heap for Own {
         crate::short::size(_size);
     }
     fn trim(&self) {}
+    #[cfg(not(test))]
     fn room(&self) -> u64 {
         u64::MAX
+    }
+    #[cfg(test)]
+    fn room(&self) -> u64 {
+        crate::short::room()
     }
 }
 
@@ -342,6 +365,25 @@ mod tests {
             assert_eq!(heap.is(), then, "{n} of {there}, {free} and {left}");
             let want = if had { (50 + n).max(120) } else { 120 };
             assert_eq!(heap.want.get(), want, "{n} of {there}, {free} and {left}");
+        }
+    }
+
+    /// What the heap has free is the ballast's at once: from the account it could be another's by then.
+    #[test]
+    fn what_the_heap_has_free_does_not_go_by_the_account() {
+        for (n, there, free, then) in [
+            (75, 120, 9, (125, 0, 4)),
+            (75, 120, 5, (125, 0, 0)),
+            (20, 60, 90, (120, 0, 30)),
+        ] {
+            let heap = fake(there, free, 0);
+            heap.above.set(0);
+            assert!(PARTS.for_reader(&heap, n), "{n} of {there} and {free}");
+            assert_eq!(
+                (heap.is(), heap.refused.get()),
+                (then, 0),
+                "{n} of {there} and {free}"
+            );
         }
     }
 

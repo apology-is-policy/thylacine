@@ -88,7 +88,13 @@ for that. A second bound inside the history needs no moving.
 another. A trim in between made it larger than its size for good, and then the loop's two questions, is it whole and does some of it lack, both had the answer yes, and it
 turned without a pause. The cause was older than that: the ballast is asked for in steps of 256 KiB, which I had made to keep the lock short. The kernel's own commit
 looks for all of a call before anybody pays, so that a refusal costs nobody anything, and my steps had thrown that away (S29-823, on main too). With one call there
-is no race, no rollback, and no guess at what the account has. Three smaller ones were of the same kind, cures that stopped one step early (S29-822 among them, on main too).
+is no race and no rollback. Three smaller ones were of the same kind, cures that stopped one step early (S29-822 among them, on main too).
+
+**What the third round found.** Nothing that had to be cured before this could land, and four small things that were right. The list of a history's rows was taken before it was known
+whether its reader may begin, so one who was refused had had memory of the account for a moment: the fault that the round before had ended, in a smaller form and by my cure of another. And from
+21,846 rows on, the list is a block of its own, for which the place that the last reader left was never looked at. Both came from one wrong order. Now all of it is asked for
+first, and on a no the list is taken of what the heap has free already, by a call that asks nobody. One planted fault of 25 had passed in the same hour, and the review had found the same line by calculation: a test's heap in which
+nobody else wants the memory cannot tell whether it went by the account. The reason I had given for a look at the account, that a refusal empties the machine's caches, is no longer true since the pool knows what is spare in it.
 
 **What it costs.** 4 MiB more committed for each session at 1280x800, 5 at 1920x1080, 14 at 3840x2160. The part was sized twice: 1 MiB beyond a
 frame's was enough for `seq`, by three in a hundred, and not for `yes`.

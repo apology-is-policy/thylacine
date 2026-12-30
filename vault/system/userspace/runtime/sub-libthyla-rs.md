@@ -330,8 +330,8 @@ detach.
 This module supplies the four kernel calls the policy is built from —
 `SYS_BURROW_RESERVE` at read-write, `SYS_BURROW_COMMIT`, `SYS_BURROW_DECOMMIT` and the range form of
 `SYS_BURROW_DETACH` — and exposes the heap's `footprint()`, `trim()`,
-`reservations()`, `lay_ballast()`, `ballast()`, `ballast_used()`, `ballast_lacks()`, `fill_ballast()`, `more_ballast()`, `size_ballast()` and `spare_vec()`, a list for what the program can do without, which is never
-had from the ballast (unsafe: the program's global allocator has to be `ThylaAlloc`). Since 2026-12-26 the heap commits what it hands out, so at a
+`reservations()`, `lay_ballast()`, `ballast()`, `ballast_used()`, `ballast_lacks()`, `fill_ballast()`, `more_ballast()`, `size_ballast()`, `spare_vec()`, a list for what the program can do without, which is never
+had from the ballast, and `at_hand_vec()`, one of what the heap has free already (both unsafe: the program's global allocator has to be `ThylaAlloc`). Since 2026-12-26 the heap commits what it hands out, so at a
 limit an allocation is refused and no store to it is. dlmalloc runs under a spinlock, so peer threads' small
 allocations serialize; a large block's reserve and detach run outside it, taking
 the lock only to count the block.

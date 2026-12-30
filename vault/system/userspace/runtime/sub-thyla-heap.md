@@ -58,7 +58,8 @@ and the fixed 16 to 192 MiB variants six programs declared (B-1c, 2026-09-24;
 - A block that is refused a reservation of its own comes from dlmalloc, if that has the room, unless its
   alignment is 256 KiB or more. Its free and its realloc find that out by its address (`Reservations::holds`).
 - `alloc_spare(layout)` is `alloc` for what the program can do without: a refusal is the answer, and the
-  ballast stays.
+  ballast stays. `alloc_at_hand(layout)` asks nobody, neither the system nor the ballast: it is a block of any size that dlmalloc has free, such as a hole between
+  blocks that live, which no trim gives back, or null. `Asks` in the table says who may be asked while dlmalloc looks.
 - A refusal returns null. There is no fixed size and no initialization: the heap
   is a constant static, and nothing is reserved before the first allocation.
 - `footprint()` is every byte the heap holds from the system: what dlmalloc has

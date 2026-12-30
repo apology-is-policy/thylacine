@@ -349,13 +349,13 @@ state, without a clock or a system call of its own:
 - The user is told once of a shortage that comes and goes: not of a ballast that had been back for under ten seconds.
 
 Who may have how much of it `aside` decides, for the session's loop too (`aside::lay`, `aside::is_whole`): whole or else a frame's part, and nothing asked for that
-the account says it has not; before a refusal the heap puts what it has free into it, for a reader who has just left had some of it. The decisions are
+the account says it has not, since each refusal wakes whoever watches it; before a refusal the heap puts what it has free into it, for a reader who has just left had some of it. The decisions are
 methods of `Parts` over a trait, `Heap`, and tested against a heap that is four numbers.
 
 Its second part is for one reader of a history (S29-819, 2026-12-30). `Tile::freeze` asks `aside::for_reader` for `reader_cost`, at least twice what the
 still copy takes. The answer is an `aside::Room` when the ballast holds that beyond a frame's part, or was given what it lacks; it is held until the
-copy is made and then gives the ballast its size again, so no other program has the bytes in between. The list of the rows, the longest of the copy, comes first and not from
-the ballast (`inspect::Rows::spare`). Without a room the tile stays in INS with
+copy is made and then gives the ballast its size again, so no other program has the bytes in between. Without room for all of
+that `inspect::Rows::for_reader` takes the list of the rows, the longest of the copy, of what the heap has free (`aside::at_hand`), a hole that the last reader left, and asks for the rest. Without a room the tile stays in INS with
 `NO MEMORY TO READ THE HISTORY`. The console's reader (`conview::Reader::new`) asks in the same way, and a late row whose block a reader shares
 with `aside::for_row`, which leaves the whole ballast alone and gives nothing up. Text, what `ls` colours and a history at its cap of rows with one letter each fit (`a_reader_of_a_whole_display_fits_beyond_the_frame`);
 a colour for each letter does not, nor a second reader when the first has taken too much.

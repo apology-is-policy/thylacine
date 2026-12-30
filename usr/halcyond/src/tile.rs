@@ -572,8 +572,7 @@ impl Tile {
     /// The view as it is, with a caret in it where the program's is. None when
     /// there is no memory for that but what a frame needs (`ballast`).
     fn freeze(&self, spots: usize) -> Option<Box<Reader>> {
-        let rows = Rows::spare(&self.scrollback, self.grid.dims().1);
-        let _room = crate::aside::for_reader(self.reader_cost(spots) - rows.bytes())?;
+        let (rows, _room) = Rows::for_reader(&self.scrollback, self.grid.dims().1, self.reader_cost(spots))?;
         Some(self.copied(rows))
     }
 
@@ -3783,14 +3782,22 @@ mod tests {
         let sheet = daylight_sheet(100);
         let d = Desk::new(&sheet, 20, 6, (400, 300), "abc def\r\n".repeat(50).as_bytes());
         let (all, bare) = (crate::short::bare(|| d.t.copied(Rows::default())).1, crate::short::bare(|| d.t.freeze(0).unwrap()).1);
-        assert!(all > 5 && bare == 2, "{all} blocks, {bare} of them before there was room: the rows' list, and one asks for it");
-        // What is asked for is beyond a frame's part, and without what the list has already.
+        assert!(all > 5 && bare == 1, "{all} blocks, {bare} of them before there was room: one asks for it");
+        // What is asked for is beyond a frame's part.
         let parts = crate::aside::Parts { frame: 1 << 20, reader: 1 << 20 };
         crate::aside::ballast_is(parts);
         let (r, cost) = (d.t.freeze(0).unwrap(), d.t.reader_cost(0));
-        let list = Rows::spare(&d.t.scrollback, d.t.grid.dims().1).bytes();
+        assert_eq!(crate::short::laid(), (parts.frame + cost, parts.whole()));
+        // With too little for all, a list for the rows that the heap has free is taken off that.
+        let rows = d.t.grid.dims().1;
+        let list = Inspection::cost_of(&d.t.scrollback, rows) - d.t.scrollback.still_bytes();
         assert!(list > 50 * 12 && r.i.row_count() * 12 <= list, "premise: {list}");
-        assert_eq!(crate::short::laid(), (parts.frame + cost - list, parts.whole()));
+        let least = parts.frame + cost - list;
+        let freeze = |room, hole| crate::short::with_room(room, hole, || d.t.freeze(0)).is_some();
+        assert_eq!([freeze(least, true), freeze(least - 1, true), freeze(parts.frame + cost - 1, false), freeze(parts.frame + cost, false)],
+            [true, false, false, true]);
+        let bare = crate::short::bare(|| assert!(freeze(least, true))).1;
+        assert_eq!((crate::short::laid(), bare), ((least, parts.whole()), 2), "the list, and one asks for the rest");
     }
 
     /// What is asked for before a reader begins is twice what that takes, or more, whatever

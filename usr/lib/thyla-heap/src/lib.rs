@@ -142,8 +142,18 @@ struct Table {
     ahead: usize,
     /// How many of them there are to be; `ahead` is never more.
     want: usize,
-    /// The block that dlmalloc is making room for is one its asker can do without.
-    spare: bool,
+    /// Who may be asked for the block that dlmalloc is making room for.
+    asks: Asks,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asks {
+    /// The system, and the ballast when that refuses.
+    Both,
+    /// The system: whoever wants the block can do without.
+    System,
+    /// Nobody: dlmalloc has it free, or there is none.
+    Nobody,
 }
 
 impl Table {
@@ -226,7 +236,7 @@ impl<B> Reservations<B> {
                 peak: 0,
                 ahead: 0,
                 want: 0,
-                spare: false,
+                asks: Asks::Both,
             }),
         }
     }
@@ -285,12 +295,12 @@ impl<B: Backend> Reservations<B> {
             return None;
         }
         let t = &mut *self.table.borrow_mut();
-        if !t.counts(size) {
+        if t.asks == Asks::Nobody || !t.counts(size) {
             return None;
         }
         let had = if t.fits(size) { self.backend.commit(t.end(), size) } else { self.open(t, size) };
         if !had {
-            if t.spare || t.ahead == 0 {
+            if t.asks != Asks::Both || t.ahead == 0 {
                 return None;
             }
             if t.ahead < size {
@@ -332,7 +342,7 @@ impl<B: Backend> Reservations<B> {
         let has = |len| len == 0 || self.backend.commit(base, len);
         let mut ahead = t.ahead;
         if !has(size + ahead) {
-            if t.spare || ahead == 0 || ahead >= size || !has(size) {
+            if t.asks != Asks::Both || ahead == 0 || ahead >= size || !has(size) {
                 self.backend.detach(base, len);
                 return false;
             }
@@ -577,11 +587,25 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
         if is_direct(layout.size(), layout.align()) {
             return self.direct_alloc(layout.size(), layout.align());
         }
+        self.alloc_asking(layout, Asks::System)
+    }
+
+    /// As `GlobalAlloc::alloc`, of what the heap has free already, a block of any size: null when it
+    /// has none, and nobody is asked for more. A hole between blocks that live is had that way, which
+    /// no trim gives back.
+    pub fn alloc_at_hand(&self, layout: Layout) -> *mut u8 {
+        if layout.align() >= DIRECT_MIN {
+            return ptr::null_mut();
+        }
+        self.alloc_asking(layout, Asks::Nobody)
+    }
+
+    fn alloc_asking(&self, layout: Layout, asks: Asks) -> *mut u8 {
         let mut small = self.small.lock();
-        small.allocator().table.borrow_mut().spare = true;
+        small.allocator().table.borrow_mut().asks = asks;
         // SAFETY: dlmalloc's own lock is held, and any size has an answer.
         let p = unsafe { small.malloc(layout.size(), layout.align()) };
-        small.allocator().table.borrow_mut().spare = false;
+        small.allocator().table.borrow_mut().asks = Asks::Both;
         p
     }
 

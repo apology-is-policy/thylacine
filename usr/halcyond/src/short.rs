@@ -9,6 +9,9 @@ std::thread_local! {
     // What this thread holds, and the most it has held.
     static HELD: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
     static SPARE: Cell<bool> = const { Cell::new(true) };
+    // What the account has left, and whether the heap has a block free for whoever asks nobody.
+    static ROOM: Cell<u64> = const { Cell::new(u64::MAX) };
+    static HOLE: Cell<bool> = const { Cell::new(false) };
     // Whether room is held for a copy, and the blocks that were given while none was.
     static BARE: Cell<(bool, usize)> = const { Cell::new((false, 0)) };
     // What was last asked for this thread's ballast, and the size that it is to have.
@@ -104,6 +107,24 @@ pub fn size(n: usize) {
 
 pub fn laid() -> (usize, usize) {
     LAID.with(|l| l.get())
+}
+
+pub fn room() -> u64 {
+    ROOM.with(|r| r.get())
+}
+
+pub fn has_hole() -> bool {
+    HOLE.with(|h| h.get())
+}
+
+/// What `f` gives when the account has `room` bytes left, and the heap a block free or not.
+pub fn with_room<R>(room: usize, hole: bool, f: impl FnOnce() -> R) -> R {
+    ROOM.with(|r| r.set(room as u64));
+    HOLE.with(|h| h.set(hole));
+    let r = f();
+    HOLE.with(|h| h.set(false));
+    ROOM.with(|r| r.set(u64::MAX));
+    r
 }
 
 /// Whether this thread has memory for what can be done without.

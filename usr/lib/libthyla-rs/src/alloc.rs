@@ -144,11 +144,28 @@ pub fn lay_ballast(bytes: usize) -> bool {
 /// # Safety
 /// The program's `#[global_allocator]` is [`ThylaAlloc`]: the list gives its block back to it.
 pub unsafe fn spare_vec<T>(n: usize) -> Option<Vec<T>> {
+    // SAFETY: the caller's word, and the heap's own block.
+    unsafe { vec_of(n, |l| HEAP.alloc_spare(l)) }
+}
+
+/// An empty list with room for `n`, of what the heap has free already: None when it has no such
+/// block, and nobody is asked for more.
+///
+/// # Safety
+/// As for [`spare_vec`].
+pub unsafe fn at_hand_vec<T>(n: usize) -> Option<Vec<T>> {
+    // SAFETY: the caller's word, and the heap's own block.
+    unsafe { vec_of(n, |l| HEAP.alloc_at_hand(l)) }
+}
+
+/// # Safety
+/// `block` gives one of the global allocator's, or null.
+unsafe fn vec_of<T>(n: usize, block: impl FnOnce(Layout) -> *mut u8) -> Option<Vec<T>> {
     let layout = Layout::array::<T>(n).ok()?;
     if layout.size() == 0 {
         return Some(Vec::new());
     }
-    let p = HEAP.alloc_spare(layout);
+    let p = block(layout);
     // SAFETY: a block of the global allocator's, of a list's layout with room for `n`.
     (!p.is_null()).then(|| unsafe { Vec::from_raw_parts(p.cast(), 0, n) })
 }

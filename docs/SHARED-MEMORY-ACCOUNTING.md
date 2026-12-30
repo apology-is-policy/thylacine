@@ -1661,6 +1661,7 @@ ballast is whole, and if not it gives up what it can and asks for what is missin
     alloc::ballast_used() -> bool         // some of it lacks
     alloc::ballast() -> usize             // the bytes of it that are there
     alloc::spare_vec(n) -> Option<Vec<T>> // for what the program can do without: never from the ballast
+    alloc::at_hand_vec(n) -> Option<Vec<T>> // of what the heap has free already: nobody is asked for it
     alloc::ballast_lacks(bytes) -> usize  // what it lacks to be enough for a block of `bytes`
     alloc::fill_ballast(bytes) -> bool    // it gets what it lacks for that, or nothing
     alloc::more_ballast(bytes) -> bool    // so many more for it than are there, or none
@@ -1680,7 +1681,8 @@ The session lays in a byte and a half for each pixel of the display at the start
 tiles fits with a colour for every letter, however narrow the letters are, and as much again and 2 MiB for a reader (below). When there is no room for all of it, a frame's part is laid. What
 it lacks is one commit, so the kernel looks for all of it before anybody pays (above) and a no costs nobody anything. Until 2026-12-30 it came in steps, to keep
 the heap's lock short, and those before the one that was refused were, for that moment, what another program of the account was about to touch
-(S29-823). The session reads what the account has left before it asks all the same, for the kernel gives up what its caches hold before it says no. When
+(S29-823). The session reads what the account has left before it asks all the same: whoever watches the account, or the limit that refused, is told of each no and
+wakes for it. (The machine's caches lose nothing by one. They are only asked for what would help.) When
 that is not enough, what the heap has free goes into the ballast first, and it looks once more.
 
 It looks at the ballast once in each turn of its loop. When some of it is used:
@@ -1741,8 +1743,9 @@ they were anybody's in the account: had a program taken them in between, the cop
 Now they are in the ballast from the answer on until the copy is made, where nobody else has them. A row that lands in a block which a reader has too copies
 that block's lists, and asks in the same way (`aside::for_row`), but beyond the whole ballast, and nothing is given up for it: it can go into the next block instead.
 
-The longest list of the copy, an entry for each row, is asked for before the rest and not of the ballast. So it finds the place that the last reader's had, also when
-rows have come behind that and keep it from going back into the ballast.
+Without room for all of it the session looks whether the heap has the longest list of the copy free already, an entry for each row (`at_hand_vec`), and asks for the
+rest. That is the place that the last reader's had, when rows have come behind it and keep it from going back into the ballast. Nobody is asked for that list,
+so a reader who is refused all the same has taken nothing from anybody, not for a moment either.
 
 What is asked for is at least twice what the copy takes. Measured, for a display with one tile of text and for one that `ls` has coloured:
 

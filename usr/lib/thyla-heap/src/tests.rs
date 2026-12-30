@@ -894,6 +894,55 @@ fn what_can_be_done_without_takes_none_of_the_ballast() {
     }
 }
 
+#[test]
+fn what_the_heap_has_free_is_had_and_nobody_is_asked_for_it() {
+    for size in [10 * KIB, 300 * KIB, MIB] {
+        let (m, h) = heap(RESERVATION_LEN);
+        let l = Layout::from_size_align(size, 8).unwrap();
+        assert!(h.lay_ballast(BALLAST));
+        assert!(h.alloc_at_hand(l).is_null(), "{size} bytes of a heap that has none free");
+        assert_eq!((h.ballast(), h.footprint(), m.cost()), (WHOLE, WHOLE, WHOLE));
+        // At the limit a block of any size is dlmalloc's, and one behind it keeps its place in the heap.
+        m.leave(0);
+        let small = Layout::from_size_align(KIB, 8).unwrap();
+        let (first, behind) = unsafe { (h.alloc(l), h.alloc(small)) };
+        assert!(!first.is_null() && !behind.is_null());
+        unsafe { fill(behind, KIB, 99) };
+        unsafe { h.dealloc(first, l) };
+        assert!(size < DIRECT_MIN || h.alloc_spare(l).is_null(), "control: the system has none");
+        let (had, commits) = ((h.ballast(), h.footprint()), m.commits.load(Ordering::SeqCst));
+        m.leave(4 * MIB);
+        let mut held = Vec::new();
+        loop {
+            let p = h.alloc_at_hand(l);
+            if p.is_null() {
+                break;
+            }
+            unsafe { fill(p, size, held.len()) };
+            held.push(p);
+        }
+        assert!(!held.is_empty() && held.contains(&first), "{} blocks of {size} bytes", held.len());
+        assert_eq!((h.ballast(), h.footprint()), had);
+        assert_eq!(m.commits.load(Ordering::SeqCst), commits, "nobody was asked");
+        unsafe { check(behind, KIB, 99) };
+        // The next one that is needed has all there is.
+        m.leave(0);
+        let p = unsafe { h.alloc(l) };
+        assert!(!p.is_null() && h.ballast() < had.0, "of the ballast");
+        unsafe { h.dealloc(p, l) };
+        for (k, &p) in held.iter().enumerate() {
+            unsafe {
+                check(p, size, k);
+                h.dealloc(p, l);
+            }
+        }
+        assert_eq!(h.footprint(), m.cost());
+        assert!(h.alloc_at_hand(Layout::from_size_align(KIB, DIRECT_MIN).unwrap()).is_null());
+        m.assert_dead_untouched();
+        m.assert_uncommitted_untouched();
+    }
+}
+
 /// `bytes` in blocks of several sizes, as a copy of a history is made of.
 fn copied(h: &Heap<&'static Mock>, bytes: usize) -> Vec<(*mut u8, Layout)> {
     let (mut held, mut n) = (Vec::new(), 0);
