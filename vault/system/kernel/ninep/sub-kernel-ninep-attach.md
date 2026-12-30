@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-07-31
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## The closer's queue and the reclaim (FT-3a3, 2026-12-15; ARCH 21.12 part 7)
 
@@ -51,7 +51,9 @@ The entry may stand behind closers that all wait on servers which never answer, 
 spare refused for want of memory. Without a new close or a closer that finishes nobody would
 try again, so the waiter looks itself, in naps from 1 ms doubling to 100 ms, and spawns a
 closer where one is wanted (`closer_wanted_locked`, the hand-off's own test). After
-`CLOSER_RETRIES` refusals in a row it gives up with `-T_E_NOSPC`, and what the server refused
+`CLOSER_RETRIES` refusals in a row it gives up with `-T_E_NOSPC` (a held write run is held still then, so a
+leg of another open stops there: round 62 F1, [[sub-kernel-ninep-dev9p]]; whoever waits in naps for a
+run that a closer has looks for a spare too, `p9_closers_look`), and what the server refused
 stays refused (B-3k audit K-F4). The test is the pool's and not the session's, so a refusal
 counts only while this session itself waits for a closer (`closer_queued`): one that is being
 served gets its room when its server answers, whatever other session finds no closer (R2K-4).
@@ -200,7 +202,9 @@ Tclunk is sent.
   closer runs first -- `run(job, client, fid)`, which may wait, then the
   Tclunk, then `release(job)` -- so the rest of a last close that may not
   wait for its server (dev9p's staged write-behind run) is finished by a
-  closer. On `-1` the caller still owns the job. `p9_attached_defer_clunk` is
+  closer. On `-1` the caller still owns the job. `queued`, stored under the closer lock
+  as the entry joins its session's queue, tells who may still find the job elsewhere (dev9p's
+  holder registry) that what it queues now comes behind it. `p9_attached_defer_clunk` is
   the job-less form. A job whose run fails with `-P9_E_IO`, or `-P9_E_NOMEM` (a walk
   of its own that found no memory), while the fid is
   still bound is run again after a wait (`closer_run_job`: 10
@@ -575,13 +579,14 @@ reported: Stratum answers ESTALE for a file unlinked under the lock, whose recor
 with it (round 2 F2, 2026-11-09). The flush-quiet test
 knob silences the line, not the count.
 
-`p9_close_job_lost` prints the flush-failed line and counts a job error for a job alone,
-which `closer_serve` cannot tell: its entry names no fid. Such a job runs once, because the
-flush it runs drops the run on a failure. The job of a last close reports whichever flush
-left the latch, an earlier job's included, since nobody reads it after that close. A last
-close no program hears reports a loss it finds itself, with no job, so `job_errors` counts
-losses and can pass `jobs`. Legs: `p9_closer.job_loses_a_run_loudly`,
-`.job_reports_a_first_jobs_loss`, `.dying_close_reports_a_retired_flush`.
+`p9_close_job_lost` prints the flush-failed line and counts a job error for a run lost
+behind a job alone, which `closer_serve` cannot tell: its entry names no fid. Such a job runs
+once, because the flush it runs drops the run on a failure. Past an open's last close dev9p
+calls it where the run is lost, in a job or in another open's operation, since nobody reads
+the latch from there. A last close no program hears reports a loss it finds itself, with no
+job, so `job_errors` counts losses and can pass `jobs`. Legs: `p9_closer.job_loses_a_run_loudly`,
+`.job_reports_a_first_jobs_loss`, `.dying_close_reports_a_retired_flush`,
+`.a_loss_past_the_last_close_is_told`, `.a_killed_close_tells_no_loss`.
 
 ## Concurrency
 

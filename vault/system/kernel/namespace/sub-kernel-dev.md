@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9.2"]
 created: 2026-08-03
-updated: 2026-12-26
+updated: 2026-12-30
 ---
 ## The handover slot (FT-3a3, 2026-12-15)
 
@@ -38,11 +38,12 @@ Five slots serve [[sub-kernel-filelock]] (ARCH 9.6.11):
   through its own fid: the Proc owner.
 - `lock_same_file(a, b)` is non-blocking. It is asked only of two Spoors of
   the same Dev.
-- `lock_sync(c, DEV_LOCK_SYNC_RELEASE)` lands `c`'s staged writes, for any open
-  of the file in the Proc, before a
-  release. A flush a caught note cancelled answers `-T_E_INTR` with the thread's
-  `note_call_unwound` still set and the run staged, and a lock call then answers
-  EINTR ([[sub-kernel-filelock]]).
+- `lock_sync(c)`: from now on `c` reads what the server holds. Asked before a take, of
+  every open of the file in the Proc; a failure refuses the take. (Until 2026-12-30 it
+  had a mode that landed `c`'s staged writes before a release. That is `lock`'s own duty
+  now: a set-lock lands the file's staged writes, whichever open has them, and a flush that a
+  caught note cancelled answers `-T_E_INTR` with the thread's `note_call_unwound` still
+  set, [[sub-kernel-filelock]].)
 - `lock_ident(c)` learns once which file `c` names, and can answer ESTALE.
 - `wstat_bind(c)` readies `c` before SYS_WSTAT reads the stat its policy judges,
   so that stat is the file's own rather than its state at open. A failure refuses
@@ -50,9 +51,8 @@ Five slots serve [[sub-kernel-filelock]] (ARCH 9.6.11):
 
 `fd_close(c, heard)` runs on the closing thread when the last handle slot naming `c` goes,
 and may wait. It must be idempotent, because a take that lost the race with that
-close runs it again. `lock_held(c)` is non-blocking and says whether a lock was
-granted through `c`. `close(c)` runs at the last reference, which can fall on any
-thread, and must not wait. `fd_close` and `lock_held` are NULL-permitted (B-3h
+close runs it again. `close(c)` runs at the last reference, which can fall on any
+thread, and must not wait. `fd_close` is NULL-permitted (B-3h
 audit round 3, 2026-11-02; ARCH 7.9.1).
 
 `held(c)` is what a Proc pays for while a slot or an offer of its own names `c` (I-32,
@@ -154,13 +154,13 @@ bestiary, a `.wstat_native` slot on a Dev that does not set
 are structural gates rather than hygiene checks, and the first of them
 is the most interesting line in the file (Mechanism).
 
-**Sixteen of the 49 slots are mandatory; thirty-three are NULL-permitted.**
-The optional set is `stat_native`, `wstat_native`, `walk_attrs`,
+**Sixteen of the 52 slots are mandatory; thirty-six are NULL-permitted.**
+The optional set is `stat_native`, `stat_landed` (`stat_native` for fstat, by a Dev that holds writes back), `wstat_native`, `walk_attrs`,
 `open_cached`, `fsync`, `fsync_report`, `readdir`, `rename`, `unlink`,
 `readlink`, `remote`, `poll`, the remote-readiness triple `poll_snapshot` /
 `poll_snapshot_release` / `poll_arm`, and the slots their own sections give:
-the five lock slots, `wstat_bind`, `fd_close`, `lock_held`, `held`,
-`offer_kind`, `offers`, `read_now`, `write_now`, `content_versioned`, `stored`, `lends`, `handover` and `unheld` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
+the five lock slots, `wstat_bind`, `fd_close`, `held`,
+`offer_kind`, `offers`, `read_now`, `write_now`, `content_versioned`, `stored`, `lends`, `again`, `family`, `newest`, `handover` and `unheld` (`dev.vtable_slot_coverage` asserts the sixteen). A NULL slot has a defined meaning per slot, and the
 meanings are not uniform: a NULL `poll` (with no triple) means ALWAYS
 READY (the POSIX-correct answer for a regular file), while a NULL
 `fsync` or `readdir` makes its syscall answer -T_E_OPNOTSUPP, a NULL
@@ -439,8 +439,8 @@ Two disciplines, split by who is at fault:
   can still do; the resolver's own clones say `ENOMEM` themselves. A value the Dev
   passes is bounded by `stalk_err_code`: `-1` and anything outside `[-4095,-2]` read
   `T_E_IO`. ERRORS.md ER-2. `open_cached` uses the same slot: a NULL after
-  `dev_walk_failed` fails the open with that errno, a NULL without it takes the normal
-  path ([[sub-kernel-stalk]]).
+  `dev_walk_failed` with EINTR fails the open, with another reason the resolver goes on name by
+  name, and a NULL without one takes the normal path ([[sub-kernel-stalk]]).
 
 `dev_simple_attach` propagates a `spoor_alloc` NULL. The helpers are
 NULL-safe in their Spoor argument.
