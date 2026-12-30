@@ -2595,10 +2595,11 @@ static bool loom_op_creates(u8 opcode) {
 //
 // M7: the server stamps a create with its session's credential, never the
 // submitter's, so a create is admitted only to a principal at one of the
-// session's two ends -- decided before the stat, whether or not the Dev
-// enforces rwx, and whatever the creator's DAC override, as the sync create
-// decides it. M8: *mode_out is MKDIR's or MKNOD's rwx, less the creator's umask
-// and bounded by the parent where the Dev enforces rwx.
+// session's two ends, or to one whose authority overrides every mode where both
+// are the system's (dev9p_create_admits) -- decided before the stat, whether or
+// not the Dev enforces rwx, as the sync create decides it. M8: *mode_out is
+// MKDIR's or MKNOD's rwx, less the creator's umask and bounded by the parent
+// where the Dev enforces rwx.
 static s32 loom_dir_mutation_gate(const struct Loom *l, const struct loom_sqe *sqe,
                                   struct p9_client *cl,
                                   struct Spoor *dir, struct Spoor *dir2, rights_t rights2,
@@ -2610,7 +2611,8 @@ static s32 loom_dir_mutation_gate(const struct Loom *l, const struct loom_sqe *s
         return -(s32)T_E_ACCES;
     bool creates = loom_op_creates(sqe->opcode);
     if (creates && !dev9p_create_admits(dir, __atomic_load_n(&who->principal_id,
-                                                             __ATOMIC_ACQUIRE)))
+                                                             __ATOMIC_ACQUIRE),
+                                        __atomic_load_n(&who->caps, __ATOMIC_ACQUIRE)))
         return -(s32)T_E_ACCES;
     struct t_stat st, st2;
     const struct t_stat *bound_by = NULL;

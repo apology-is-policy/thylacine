@@ -25,12 +25,13 @@ lc_start_says {/srv/tapestry absent} {aurora: [^\r\n]*console up} "console-mode:
 # regardless of the display mode.
 lc_start_says {Thylacine boot OK} {aurora: [^\r\n]*console up} "console-mode: boot banner reaches serial"
 
-# Serial is the PRIMARY console: what login writes to it reaches us, the prompt and the
-# answer to an empty name. verify-gpu-headless-1b.exp looks for the same two and must not
-# find them.
+# Serial is the PRIMARY console: what login writes to it reaches us, its two prompts and
+# why it refused. verify-gpu-headless-1b.exp looks for the same three and must not find them.
 lc_start_says {Thylacine login: } {aurora: [^\r\n]*console up} "console-mode: the prompt reaches serial"
-lc_raw_send "\r" "an empty name"
-lc_expect "login: no username" "console-mode: the answer to an empty name reaches serial"
+lc_raw_send "not-a-user\r" "a name"
+lc_expect "password: " "console-mode: the second prompt reaches serial"
+lc_raw_send "\r" "an empty passphrase"
+lc_expect "login incorrect" "console-mode: why login refused reaches serial"
 lc_login michael correct-horse-battery-staple-v1
 
 # The serial posture: no renderer set a winsize, so /dev/winsize is 0 0 -- ut's
