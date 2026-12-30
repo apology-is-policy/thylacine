@@ -107,18 +107,22 @@ static void ring_by_hand(void) {
 static void texts(void) {
     static const struct { const char *in, *out; } t[] = {
         { "abc ~", "abc ~" }, { "a\nb\r\tc\bd", "aNbRTcBd" }, { "\x01\x7f\x05", "###" },
-        { "\x1b[31mred\x1b[0m.", "red." }, { "\x1b[1;2;3Hx", "x" }, { "\x1b(Bx", "x" }, { "\x1b" "cx", "x" }, { "\x1b[?25lx", "x" },
+        { "\x1b[31mred\x1b[0m.", "red." }, { "\x1b[1;2;3Hx", "x" }, { "\x1b(Bx", "x" }, { "\x1b" "cx", "Cx" }, { "\x1b[?25lx", "x" },
         { "\x1b]0;title\x07x", "x" }, { "\x1b]0;title\x1b\\x", "x" }, { "\x1bPq\x1b\x1b\\x", "x" }, { "\x1b]a\x1b" "bc\x07x", "x" },
         { "\x1b[31\nx", "Nx" }, { "\x1b]never\nx", "Nx" }, { "\x1b\nx", "Nx" }, { "\x1b[3\x1b[1mx", "x" },
         { "\xc3\xa9x", "#x" }, { "\xe2\x82\xacx", "#x" }, { "\xf0\x9f\x98\x80x", "#x" }, { "\xe2x\x82", "#x#" }, { "\x82x", "#x" }, { "\xc3\xc3\xa9", "##" }, { "\xc3\xa9\xa9", "##" }, { "\xe2\x82\xac\xac", "##" },
         { "\xe2\x1b[m\x82", "##" }, { "\x9b" "31mx", "#31mx" },
+        // What takes all of the screen away, and what only looks like it.
+        { "a\x1b[H\x1b[2J\x1b[3Jb", "aCCb" }, { "\x1b[02Jx", "Cx" }, { "\x1b[Jx", "x" }, { "\x1b[0Jx", "x" }, { "\x1b[1Jx", "x" }, { "\x1b[4Jx", "x" },
+        { "\x1b[2Kx", "x" }, { "\x1b[?2Jx", "x" }, { "\x1b[2;3Jx", "x" }, { "\x1b[22Jx", "x" }, { "\x1b[258Jx", "x" }, { "\x1b[2582Jx", "x" }, { "\x1b[2 Jx", "x" },
+        { "\x1b[9\x1b[2Jx", "Cx" }, { "\x1b\x1b[2Jx", "Cx" }, { "\x1b(cx", "x" }, { "\x1b(\x1b" "cx", "Cx" }, { "\x1b[9\x1b" "cx", "Cx" }, { "\x1b[2\nJ", "NJ" }, { "\x1b]\x1b[2J\x07x", "x" },
     };
     for (u32 i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
         struct logtext s = { 0 };
         char out[64]; u32 n = 0;
         for (const char *p = t[i].in; *p; p++) {
             const u8 is = logtext_take(&s, *p);
-            if (is) out[n++] = is == 0x7f ? '#' : is < 0x20 ? "?NRTB"[is] : (char)is;
+            if (is) out[n++] = is == 0x7f ? '#' : is < 0x20 ? "?NRTBC"[is] : (char)is;
         }
         out[n] = 0;
         WANT(!strcmp(out, t[i].out), "text %u gives \"%s\", not \"%s\"", i, out, t[i].out);
@@ -202,17 +206,17 @@ static void pictures(void) {
 
     say("Hello\n  world\ttab\rW\bX\n");
     for (char c = ' '; c < 0x7f; c++) print(c);
-    logscreen_turn(&g_s, g_ring, g_written, 0);
+    logscreen_turn(&g_s, g_ring, g_written, 0, false);
     picture_is(g_want, "text"); part("letters, lines, tabs");
 
     // Nothing new: nothing is painted. One letter: its cell alone.
     static u32 before[sizeof(g_all) / 4u];
     memcpy(before, g_all, sizeof(g_all));
     for (u32 i = 0; i < PITCH * H / 4u; i++) PIC.px[i] ^= 0xffffffffu;
-    logscreen_turn(&g_s, g_ring, g_written, 0);
+    logscreen_turn(&g_s, g_ring, g_written, 0, false);
     for (u32 i = 0; i < PITCH * H / 4u; i++) WANT(PIC.px[i] == (before[EDGE / 4u + i] ^ 0xffffffffu), "painted with nothing new");
     print('q');
-    logscreen_turn(&g_s, g_ring, g_written, 0);
+    logscreen_turn(&g_s, g_ring, g_written, 0, false);
     u32 changed = 0;
     for (u32 i = 0; i < PITCH * H / 4u; i++) changed += PIC.px[i] != (before[EDGE / 4u + i] ^ 0xffffffffu);
     WANT(changed <= 64u && changed > 40u, "%u words are painted for a letter", changed);
@@ -225,7 +229,7 @@ static void pictures(void) {
             if (k < 8) print('\n'); else if (k < 10) print('\t'); else if (k < 11) print('\r'); else if (k < 14) print('\b');
             else print((char)(' ' + rnd(95)));
         }
-        logscreen_turn(&g_s, g_ring, g_written, 0);
+        logscreen_turn(&g_s, g_ring, g_written, 0, false);
         picture_is(g_want, "any text");
         if (g_why[0]) break;
     }
@@ -234,32 +238,32 @@ static void pictures(void) {
     // More than the ring has between two turns.
     fresh();
     say("before");
-    logscreen_turn(&g_s, g_ring, g_written, 0);
+    logscreen_turn(&g_s, g_ring, g_written, 0, false);
     for (u32 i = 0; i < 9000; i++) logring_put(g_ring, g_written++, i % 100u == 99u ? '\n' : (char)('a' + i % 26u));
     for (const char *p = "<808 bytes are missing>"; *p; p++) type(*p);
     for (u32 i = 808; i < 9000; i++) type(i % 100u == 99u ? '\n' : (char)('a' + i % 26u));
-    WANT(!logscreen_turn(&g_s, g_ring, g_written, 0), "it waits for what is gone");
+    WANT(!logscreen_turn(&g_s, g_ring, g_written, 0, false), "it waits for what is gone");
     picture_is(g_want, "overrun"); part("more than the ring has, line by line");
 
     // The same, and the word on it is on the picture still.
     fresh();
     say("before");
-    logscreen_turn(&g_s, g_ring, g_written, 0);
+    logscreen_turn(&g_s, g_ring, g_written, 0, false);
     for (u32 i = 0; i < 9000; i++) logring_put(g_ring, g_written++, i == 808 ? '\n' : i == 8999 ? 'z' : '\r');
     for (const char *p = "<808 bytes are missing>\nz"; *p; p++) type(*p);
-    logscreen_turn(&g_s, g_ring, g_written, 0);
+    logscreen_turn(&g_s, g_ring, g_written, 0, false);
     picture_is(g_want, "the count"); part("how much is missing");
 
     // The last byte never comes, and nothing behind it either: told all the same. What comes later stands behind that.
     fresh();
     say("end");
     g_written++;
-    logscreen_turn(&g_s, g_ring, g_written, SEC);
-    WANT(!logscreen_turn(&g_s, g_ring, g_written, 2 * SEC), "it is still waited for");
+    logscreen_turn(&g_s, g_ring, g_written, SEC, false);
+    WANT(!logscreen_turn(&g_s, g_ring, g_written, 2 * SEC, false), "it is still waited for");
     for (const char *p = "<1 bytes are missing>"; *p; p++) type(*p);
     picture_is(g_want, "the last one never comes");
     print('x');
-    logscreen_turn(&g_s, g_ring, g_written, 2 * SEC);
+    logscreen_turn(&g_s, g_ring, g_written, 2 * SEC, false);
     picture_is(g_want, "and one behind it"); part("a last byte that never comes");
 
     // A place that nobody fills: seen without a new byte, a second later, and the text goes on.
@@ -267,22 +271,22 @@ static void pictures(void) {
     say("one ");
     g_written += 3;
     logring_put(g_ring, g_written++, 't'); logring_put(g_ring, g_written++, '\n');
-    WANT(logscreen_turn(&g_s, g_ring, g_written, SEC), "a hole and nobody is told");
+    WANT(logscreen_turn(&g_s, g_ring, g_written, SEC, false), "a hole and nobody is told");
     picture_is(g_want, "a hole");
-    WANT(logscreen_turn(&g_s, g_ring, g_written, SEC + SEC / 2), "half a second is enough");
+    WANT(logscreen_turn(&g_s, g_ring, g_written, SEC + SEC / 2, false), "half a second is enough");
     picture_is(g_want, "a hole for half a second");
     for (const char *p = "<3 bytes are missing>t\n"; *p; p++) type(*p);
-    WANT(!logscreen_turn(&g_s, g_ring, g_written, 2 * SEC), "it is still waited for");
+    WANT(!logscreen_turn(&g_s, g_ring, g_written, 2 * SEC, false), "it is still waited for");
     picture_is(g_want, "a hole for a second"); part("a place that nobody fills");
 
     // The last byte is not there yet, and comes with nothing behind it.
     fresh();
     say("the last wor");
     g_written++;
-    WANT(logscreen_turn(&g_s, g_ring, g_written, SEC), "the last one is missing and nobody is told");
+    WANT(logscreen_turn(&g_s, g_ring, g_written, SEC, false), "the last one is missing and nobody is told");
     picture_is(g_want, "without the last");
     logring_put(g_ring, g_written - 1, 'd'); type('d');
-    WANT(!logscreen_turn(&g_s, g_ring, g_written, SEC + SEC / 10), "it was there");
+    WANT(!logscreen_turn(&g_s, g_ring, g_written, SEC + SEC / 10, false), "it was there");
     picture_is(g_want, "with the last"); part("a last word that comes late, and nothing after it");
 
     // A sequence that was cut by a gap does not eat the text behind the gap.
@@ -292,8 +296,51 @@ static void pictures(void) {
     g_written++;
     for (const char *p = "<1 bytes are missing>b"; *p; p++) type(*p);
     logring_put(g_ring, g_written++, 'b');
-    logscreen_turn(&g_s, g_ring, g_written, 0); logscreen_turn(&g_s, g_ring, g_written, SEC);
+    logscreen_turn(&g_s, g_ring, g_written, 0, false); logscreen_turn(&g_s, g_ring, g_written, SEC, false);
     picture_is(g_want, "a cut sequence"); part("a gap ends a sequence");
+}
+
+// usr/founding shows 24 words, and takes them from the screen when they are written down. What is asked behind that must not
+// stand below them.
+static void phrase(void) {
+    static const char wipe[] = "\x1b[H\x1b[2J\x1b[3J";
+    fresh();
+    say("  the kernel's own lines\n");
+    logscreen_turn(&g_s, g_ring, g_written, 0, false);
+    for (u32 round = 0; round < 2; round++) {           // with the painter between, and all in one of its turns
+        for (const char *p = wipe; *p; p++) logring_put(g_ring, g_written++, *p);
+        for (u32 i = 0; i < 24; i++) { char w[32]; snprintf(w, sizeof(w), "%4u. secret%c", i + 1, i % 4 == 3 ? '\n' : ' '); for (char *p = w; *p; p++) logring_put(g_ring, g_written++, *p); }
+        if (round == 0) {
+            logscreen_turn(&g_s, g_ring, g_written, 0, false);
+            u32 there = 0;
+            for (u32 y = 0; y < LOGSCREEN_LOG; y++) for (u32 x = 0; x + 6 < LOGSCREEN_COLS; x++) there += !memcmp(&g_s.shown[y][x], "secret", 6);
+            WANT(there == 24, "premise: %u of the words are shown", there);
+        }
+        for (const char *p = wipe; *p; p++) logring_put(g_ring, g_written++, *p);
+        blank();
+        say("\n  Two of the words, to see that they are written down.\nThylacine login: ");
+        logscreen_turn(&g_s, g_ring, g_written, 0, false);
+        picture_is(g_want, round ? "a phrase between two turns" : "a phrase that was shown");
+    }
+    // In the middle of a text that had begun to move up.
+    for (u32 i = 0; i < 50; i++) say("up\n");
+    logscreen_turn(&g_s, g_ring, g_written, 0, false);
+    for (const char *p = "left over\x1b" "c"; *p; p++) logring_put(g_ring, g_written++, *p);
+    blank();
+    for (u32 i = 0; i < 40; i++) { say("after "); print((char)('0' + i % 10u)); print('\n'); }
+    logscreen_turn(&g_s, g_ring, g_written, 0, false);
+    picture_is(g_want, "a reset"); part("what a program takes from the screen is gone");
+}
+
+// The CPU that dies looks once, and nobody comes behind it.
+static void hurry(void) {
+    fresh();
+    say("before ");
+    g_written += 2;
+    for (const char *p = "<2 bytes are missing>"; *p; p++) type(*p);
+    say("right before the end\n");
+    WANT(!logscreen_turn(&g_s, g_ring, g_written, SEC, true), "somebody has to look again");
+    picture_is(g_want, "in a hurry"); part("in a hurry a hole hides nothing");
 }
 
 static const struct logspan ALL_OF_IT = { 0, 0 };
@@ -302,7 +349,7 @@ static void last(u64 from, struct logspan without) { logscreen_last(PIC, g_ring,
 static void last_words(void) {
     fresh();
     say("the log\n");
-    logscreen_turn(&g_s, g_ring, g_written, 0);
+    logscreen_turn(&g_s, g_ring, g_written, 0, false);
     const struct logscreen kept = g_s;
     const u64 from = g_written;
     for (u32 y = 33; y < 45; y++) g_want[y][160] = 1;
@@ -316,7 +363,7 @@ static void last_words(void) {
 
     // The painter is in the middle of a turn, and goes on: it does not come into the last lines.
     for (u32 i = 0; i < 60; i++) say("late\n");
-    logscreen_turn(&g_s, g_ring, g_written, 0);
+    logscreen_turn(&g_s, g_ring, g_written, 0, false);
     // What was printed as last words is in the log, too.
     blank(); for (u32 y = 33; y < 45; y++) g_want[y][160] = 1;
     memcpy(g_want[33], "LAST WORDS: why", 15); memcpy(g_want[34] + 8, "x0 2 x1", 7); memcpy(g_want[35], "Xb", 2);
@@ -382,6 +429,8 @@ int main(void) {
     part("up to the last number, and past it");
     texts(); part("escape sequences and characters of more than one byte");
     pictures();
+    phrase();
+    hurry();
     last_words();
     return g_bad;
 }

@@ -114,7 +114,7 @@ Some boards have a serial console that cannot be reached from outside, the Clock
 
 The monitor shows what the console prints, from the kernel's first line. The top line is a label that stays in place. If the kernel stops with an error, the reason appears in red at the bottom.
 
-Everything that a program prints to the console is visible on the monitor, and a program can print text that looks like a question. Do not enter a passphrase because the monitor asks for one.
+Everything that a program prints to the console is visible on the monitor, and a program can print text that looks like a question. Do not enter a passphrase because the monitor asks for one. A recovery phrase that the console displays is on the monitor too, until the program clears the screen.
 
 The board's own screen stays dark in such a start. To use it again, remove the word from `cmdline.txt` and restart the board.
 
@@ -184,7 +184,8 @@ same way.
 A phrase that is typed at `!recover` appears in the same places. If the reset
 fails, it still opens the account, and the phrase of the first start opens the
 system's own identity even after a successful reset. A record that a terminal has
-kept of a phrase should therefore be deleted in every case.
+kept of a phrase should therefore be deleted in every case. This includes a video or a
+photo of a monitor that shows the console.
 
 The first user's keys and the system identity are separate after this step, although
 the same passphrase and phrase were used to make them. Resetting the user's

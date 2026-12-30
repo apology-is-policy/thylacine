@@ -428,6 +428,12 @@ static void provoke_recursive_kernel_fault(void) {
 // ---------------------------------------------------------------------------
 
 #ifdef THYLACINE_FAULT_TEST_el1_sync_runaway
+void fault_test_behind_the_banner(void) {
+    volatile u64 *q = (volatile u64 *)0xffff999911000000ULL;
+    __asm__ __volatile__("" : "+r"(q));
+    *q = 0xdeadu;
+}
+
 __attribute__((noinline))
 __attribute__((no_stack_protector))
 static void provoke_el1_sync_runaway(void) {
@@ -544,6 +550,8 @@ void fault_test_unaligned_load(void) {
 // with nothing; and it names the picture by the CPU's address, not by the bus'. They are made a board's before anybody
 // judges them. The setting `thylacine.test-firmware=` has it answer nothing at all (`lost`), nothing to the fourth
 // question, which is the one for the picture (`unknown`), or give a picture of another depth (`refused`).
+// Or the kernel faults later, with the picture there (`fault`), once more behind the banner (`fault-again`), or both times
+// inside a handler (`runaway`): the three other ends that have last words.
 static struct fwp_mail g_qemu;
 static u32 g_asked;
 
@@ -570,6 +578,24 @@ static void board_taken_back(void) {
         if (w[at] == 0x00040001u) w[at + 3u] |= 0xc0000000u;
         if (w[at] == 0x00048005u && told("refused")) w[at + 3u] = 32u;
     }
+}
+
+static bool g_once_more;
+
+void fault_test_behind_the_banner(void) {
+    volatile u64 *const nowhere = (volatile u64 *)0xffff999911000000ull;
+    if (g_once_more) *nowhere = 0xdeadu;
+}
+
+__attribute__((noinline))
+__attribute__((no_stack_protector))
+static void provoke_an_end(void) {
+    const bool runaway = told("runaway");
+    g_once_more = runaway || told("fault-again");
+    if (!g_once_more && !told("fault")) return;
+    volatile u64 *const nowhere = (volatile u64 *)0xffff999900000000ull;
+    if (runaway) __asm__ __volatile__("msr tpidr_el1, %0" :: "r"(0xdead000000000000ull));       // as el1_sync_runaway above
+    *nowhere = 0xbadu;
 }
 
 void fault_test_screen_of_qemu(struct fwp_mail *m) {
@@ -630,6 +656,8 @@ void fault_test_run(void) {
     uart_puts("  fault-test: invoking el1_sync_runaway...\n");
     provoke_el1_sync_runaway();
     uart_puts("FAIL: provoke_el1_sync_runaway returned (no fault fired)\n");
+#elif defined(THYLACINE_FAULT_TEST_screen_of_qemu)
+    provoke_an_end();
 #elif defined(THYLACINE_FAULT_TEST_screen_gone)
     // The last words are painted behind all that goes over the wire: a picture that is not there must not cost a line of it.
     struct page *const block = alloc_pages(9, KP_ZERO);

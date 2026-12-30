@@ -9,6 +9,7 @@
 
 #include <thylacine/cons.h>
 #include <thylacine/extinction.h>
+#include <thylacine/fault_test.h>
 #include <thylacine/smp.h>
 #include <thylacine/sched.h>
 #include <thylacine/spinlock.h>
@@ -358,7 +359,7 @@ void extinction_with_addr(const char *msg, uintptr_t addr) {
     uart_puts(" ");          // uart_puthex64 emits its own "0x" prefix
     uart_puthex64((uint64_t)addr);
     uart_puts("\n");
-#ifdef THYLACINE_FAULT_TEST_el1_sync_runaway
+#if defined(THYLACINE_FAULT_TEST_screen_of_qemu) || defined(THYLACINE_FAULT_TEST_el1_sync_runaway)
     // #246: the ONLY reachable route to el1_sync_runaway -- take EL1-sync depth
     // from 2 (where the #806 guard called us) to EL1_SYNC_DEPTH_MAX. Placed
     // HERE, after the ring claim and the ABI line and BEFORE halls_dump,
@@ -367,13 +368,9 @@ void extinction_with_addr(const char *msg, uintptr_t addr) {
     // varies with the dump's contents. It also puts the runaway's claim-or-own
     // and cons_tx_claim_for_dump on their ALREADY-OWNED-BY-THIS-CPU arms, which
     // no other test constructs. Absent from every build that does not define
-    // this variant -- verify the production ELF is byte-identical, do not
+    // one of these variants -- verify the production ELF is byte-identical, do not
     // assume it.
-    {
-        volatile uint64_t *q = (volatile uint64_t *)0xffff999911000000ULL;
-        __asm__ __volatile__("" : "+r"(q));
-        *q = 0xdeadu;
-    }
+    fault_test_behind_the_banner();
 #endif
     halls_dump((void *)0);
     extinction_report_suppressed();

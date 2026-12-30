@@ -2765,6 +2765,7 @@ struct test_case g_tests[] = {
     { "directmap.vmalloc_mmio_smoke",  test_directmap_vmalloc_mmio_smoke,  false, NULL },
     { "fwscreen.map_for_a_picture",    test_fwscreen_map_for_a_picture,    false, NULL },
     { "fwscreen.what_is_printed",      test_fwscreen_what_is_printed,      false, NULL },
+    { "fwscreen.nobody_has_the_display", test_fwscreen_nobody_has_the_display, false, NULL },
     { "directmap.two_cpus_map_at_once", test_directmap_two_cpus_map_at_once, false, NULL },
     { "directmap.registers_inside_a_page", test_directmap_registers_inside_a_page, false, NULL },
     { "directmap.is_the_map",     test_directmap_is_the_map,     false, NULL },

@@ -136,7 +136,7 @@ class Case:
     def __init__(self, change=None, *, says: list[str | re.Pattern], silent=False, reserve=(), entry=IMAGE, tree=TREE,
                  x0: int | None = None, cut: int | None = None, stop=0, pi=False, wire="serial", words=(), el2=False,
                  gic=3, never: list[str] | tuple = (), stay=(), screen=False, shows=""):
-        self.screen, self.shows = screen, shows # for --screen; what the log on the monitor has: `before` the last words, or `all` where a painter can go on behind them
+        self.screen, self.shows = screen, shows # for --screen; what the log on the monitor has: `before` the last words, `first` of two banners, or `all` where a painter can go on behind them
         self.el2 = el2                          # QEMU's own board entered at EL2, with the tree of the one that is not
         self.gic = 0 if pi else gic             # which interrupt controller QEMU's own board has
         self.never, self.stay = never, stay     # how no line begins; which of the words are there at the end
@@ -413,6 +413,13 @@ CASES = {
     "pi4_screen": screen(says=[SHOWN, "  kobj_mmio: reserved kernel range the monitor's picture PA=0x000000003c100000 ",
                                re.compile(r"  kobj_mmio: reserved the display's registers, ranges: 37$"), SPUN, WENT], shows="all"),
     "pi4_screen_stops_early": screen(more=cpu(2, enable_method=b"by-hand\0"), says=[SHOWN, UNSTARTED], shows="before"),
+    # The other ends: a fault, with the registers left out of its last words; one more behind its banner, which stands below it;
+    # and one too many, told by whoever comes last.
+    "pi4_screen_fault": screen(b"firmware thylacine.test-firmware=fault", says=[SHOWN, "EXTINCTION: unhandled kernel translation fault 0xffff999900000000", "HALLS:  x0 "], shows="before"),
+    "pi4_screen_fault_again": screen(b"firmware thylacine.test-firmware=fault-again",
+                                     says=[SHOWN, "EXTINCTION: unhandled kernel translation fault 0xffff999900000000", "EXTINCTION: (recursive on cpu 0; halls dump suppressed) "], shows="first"),
+    "pi4_screen_runaway": screen(b"firmware thylacine.test-firmware=runaway",
+                                 says=[SHOWN, "EXTINCTION: recursive kernel fault (handler re-entered) 0xdead000000000000", "EXTINCTION: el1-sync recursion, cpu 0 "], shows="before"),
     "pi4_screen_lost": screen(b"firmware thylacine.test-firmware=lost",
                               says=["  screen: no picture: the firmware does not answer", "  screen: the firmware may still answer, so nobody asks it again: this start has no card",
                                     "  kobj_mmio: reserved kernel range the firmware's mailbox PA=0x00000000fe00b880 ", SPUN, WENT]),
@@ -556,7 +563,7 @@ def monitor_shows(work: pathlib.Path, text: str, shows: str) -> list[str]:
     """What is wrong with the picture on the monitor, for all that was printed."""
     got = logpicture.read((work / "picture.ppm").read_bytes())
     (work / "picture.txt").write_text("\n".join(got) + "\n")
-    before, banner, behind = text.rpartition("\nEXTINCTION: ")
+    before, banner, behind = (text.partition if shows == "first" else text.rpartition)("\nEXTINCTION: ")
     if not banner:
         return ["there are no last words to look for on the monitor"]
     log = logpicture.log(before)

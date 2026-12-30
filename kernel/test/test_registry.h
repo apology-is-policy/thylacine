@@ -1206,6 +1206,7 @@ void test_directmap_vmalloc_mmio_smoke(void);
 void test_directmap_two_cpus_map_at_once(void);
 void test_fwscreen_map_for_a_picture(void);
 void test_fwscreen_what_is_printed(void);
+void test_fwscreen_nobody_has_the_display(void);
 void test_directmap_registers_inside_a_page(void);
 void test_directmap_is_the_map(void);
 void test_directmap_image_is_alike_in_both(void);

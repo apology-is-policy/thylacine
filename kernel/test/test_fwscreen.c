@@ -9,17 +9,24 @@
 //     Printed text comes on the picture by a turn, below the label. The last words come in the lines at the bottom, which
 //     no turn touches, with the same letters, and leave the log as it was. What was printed before them and behind the last
 //     turn comes into the log with them.
+//
+//   fwscreen.nobody_has_the_display
+//     While there is a picture, its memory and every register of the display are the kernel's; behind a question that was
+//     lost, the mailbox is.
 
 #include "test.h"
 
 #include "../../arch/arm64/fwscreen.h"
+#include "../../arch/arm64/fwscreen_tree.h"
 #include "../../arch/arm64/kaslr.h"
 #include "../../arch/arm64/mmu.h"
 #include "../../arch/arm64/uart.h"
 #include "../../mm/phys.h"
 
+#include <thylacine/dtb.h>
 #include <thylacine/fwpicture.h>
 #include <thylacine/logscreen.h>
+#include <thylacine/mmio_handle.h>
 #include <thylacine/page.h>
 #include <thylacine/types.h>
 
@@ -80,13 +87,11 @@ static u64 sum(const u32 *px, u32 line, u32 n) {
 }
 
 void test_fwscreen_what_is_printed(void) {
-    if (fwscreen_on()) {
-        uart_puts("  fwscreen: this machine has a picture of its own, which is in use\n");
-        return;
-    }
-    u64 pa, size;
+    if (!test_requires(!fwscreen_on(), "a machine whose monitor the kernel does not use", 0, false, "none")) return;
+    u64 pa, size, was_pa = 0, was_size = 0;
     const char *what;
-    TEST_ASSERT(!fwscreen_held(0, &pa, &size, &what), "something is held without a picture");
+    // The mailbox, where a question was lost. It has to be held still behind this.
+    const bool was = fwscreen_held(0, &was_pa, &was_size, &what);
     struct page *const block = alloc_pages(ORDER, KP_ZERO);
     TEST_ASSERT(block != NULL, "2 MiB for the picture");
     u32 *const px = pa_to_kva(page_to_pa(block));
@@ -117,6 +122,7 @@ void test_fwscreen_what_is_printed(void) {
     const u32 twice = in_the_log(px);
     const u64 all = sum(px, 0, LINES);
     fwscreen_show_for_test(NULL, 0);
+    const bool still = fwscreen_held(0, &pa, &size, &what) == was && (!was || (pa == was_pa && size == was_size));
     uart_puts(late);
     fwscreen_turn();
     fwscreen_last(from);
@@ -133,4 +139,23 @@ void test_fwscreen_what_is_printed(void) {
     TEST_ASSERT(once == 1u, "what was printed before the last words is not in the log, or they are too");
     TEST_ASSERT(twice == 2u, "a turn does not go on behind the last words");
     TEST_ASSERT(off, "it paints without a picture");
+    TEST_ASSERT(still, "what was held before is not, or the picture is still");
+}
+
+static bool taken(u64 pa, u64 size) { return size != 0 && kobj_mmio_pa_claimed(pa, 1) && kobj_mmio_pa_claimed(pa + size - 1u, 1); }
+
+void test_fwscreen_nobody_has_the_display(void) {
+    u64 pa, size;
+    const char *what;
+    if (!test_requires(fwscreen_held(0, &pa, &size, &what), "thylacine.log-screen", 0, false, "nothing is held")) return;
+    for (u32 i = 0; fwscreen_held(i, &pa, &size, &what); i++) TEST_ASSERT(taken(pa, size), "a program could have the picture, or the mailbox");
+    if (!fwscreen_on()) return;
+    u32 tried = 0;
+    for (u32 i = 0; fwscreen_display(i); i++)
+        for (u32 node = DTB_NODE_NONE; dtb_next_compat(fwscreen_display(i), &node); )
+            for (int at = 0; at < dtb_node_regs(node); at++) {
+                TEST_ASSERT(dtb_node_reg(node, (u32)at, &pa, &size) == DTB_REG_OK && taken(pa, size), "a program could have a register of the display");
+                tried++;
+            }
+    TEST_ASSERT(tried != 0, "premise: a display that is in the tree");
 }

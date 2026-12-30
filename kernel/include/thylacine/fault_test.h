@@ -23,4 +23,9 @@ struct fwp_mail;
 void fault_test_screen_of_qemu(struct fwp_mail *m);
 #endif
 
+#if defined(THYLACINE_FAULT_TEST_screen_of_qemu) || defined(THYLACINE_FAULT_TEST_el1_sync_runaway)
+// A fault behind the banner of an extinction_with_addr. The first only where the card asks for it.
+void fault_test_behind_the_banner(void);
+#endif
+
 #endif // THYLACINE_FAULT_TEST_H

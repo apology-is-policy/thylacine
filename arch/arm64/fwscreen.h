@@ -8,8 +8,8 @@
 #include <thylacine/types.h>
 
 // Asks the firmware, once, and paints what was printed so far. On the boot CPU with the MMU on and interrupts off, before
-// phys_init: nobody else talks to the firmware then, and nobody has a secret in memory yet. It ends the boot when nobody can
-// say what the monitor shows.
+// phys_init: nobody else talks to the firmware then, and no program has a secret in memory yet. The kernel has some (the
+// stack's guard, the slide, the tree's seeds). So it ends the boot when nobody can say what the monitor shows.
 void fwscreen_init(void);
 
 // Whether there is a picture. All of the below is nothing without one.
@@ -30,7 +30,7 @@ void fwscreen_last(u64 from);
 bool fwscreen_held(u32 i, u64 *pa, u64 *size, const char **what);
 
 #if defined(KERNEL_TESTS) || defined(THYLACINE_FAULT_TEST_screen_gone)
-// Memory of ours as the picture, painted anew; without one, none again.
+// Memory of ours as the picture, painted anew, on a machine without one; without one, what was before.
 void fwscreen_show_for_test(u32 *px, u32 pitch);
 // The picture's address leads nowhere from now on.
 void fwscreen_lose_for_test(void);

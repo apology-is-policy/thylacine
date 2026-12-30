@@ -4,6 +4,7 @@
 #include "fwscreen.h"
 
 #include "cache.h"
+#include "exception.h"
 #include "fwscreen_tree.h"
 #include "halls.h"
 #include "kaslr.h"
@@ -37,7 +38,7 @@ static volatile u8 *g_mailbox;
 static struct fwscreen_regs g_regs;
 static u64 g_hz;
 
-static enum { NO_SCREEN, SCREEN, MAILBOX_GONE } g_state;
+static enum screen_state { NO_SCREEN, SCREEN, MAILBOX_GONE } g_state;
 static struct fwp_picture g_picture;
 static struct logpicture g_to;
 static const u32 *g_ring;
@@ -119,7 +120,10 @@ void fwscreen_init(void) {
     struct fwp_mail m;
     enum fwp_end end = FWP_NONE;
     const char *why = find(&m);
-    if (!why) end = fwp_ask(&m, &g_picture, &why);
+    if (!why) {
+        end = fwp_ask(&m, &g_picture, &why);
+        exception_bus_error_look("the firmware's mailbox");
+    }
     void *at = 0;
     if (end == FWP_PICTURE) {
         at = mmu_map_shown(g_picture.pa, (size_t)g_picture.pitch * FWP_HEIGHT, LEAVE_PAGES);
@@ -148,22 +152,23 @@ void fwscreen_init(void) {
     logscreen_begin(&g_screen, g_to);
     g_state = SCREEN;
     fwscreen_turn();
+    exception_bus_error_look("the monitor's picture");
 }
 
 bool fwscreen_on(void) { return g_state == SCREEN; }
 
-static void paint(u64 upto) {
+static void paint(u64 upto, bool hurry) {
     if (__atomic_exchange_n(&g_painting, true, __ATOMIC_ACQUIRE)) return;
     if (upto != g_seen || g_open) {
         g_seen = upto;
-        g_open = logscreen_turn(&g_screen, g_ring, upto, now());
+        g_open = logscreen_turn(&g_screen, g_ring, upto, now(), hurry);
         dsb_sy();
     }
     __atomic_store_n(&g_painting, false, __ATOMIC_RELEASE);
 }
 
 void fwscreen_turn(void) {
-    if (fwscreen_on()) paint(uart_written());
+    if (fwscreen_on()) paint(uart_written(), false);
 }
 
 static int never(void *arg) { (void)arg; return 0; }
@@ -190,8 +195,8 @@ void fwscreen_last(u64 from) {
     logscreen_last(g_to, g_ring, (struct logspan){ from, uart_written() }, registers);
     dsb_sy();
     // What was printed before them and behind the last turn. The painter may never come again: before it is a thread it is this
-    // CPU, and a thread's alarm is the clock's of one CPU, which may be this one.
-    paint(from);
+    // CPU, and a thread's alarm is the clock's of one CPU, which may be this one. So it waits for no byte either.
+    paint(from, true);
 }
 
 bool fwscreen_held(u32 i, u64 *pa, u64 *size, const char **what) {
@@ -205,8 +210,13 @@ bool fwscreen_held(u32 i, u64 *pa, u64 *size, const char **what) {
 
 #if defined(KERNEL_TESTS) || defined(THYLACINE_FAULT_TEST_screen_gone)
 void fwscreen_show_for_test(u32 *px, u32 pitch) {
-    g_state = NO_SCREEN;
-    if (!px || !clock_moves()) return;
+    static enum screen_state before;                    // never SCREEN
+    if (!px) {
+        g_state = before;
+        return;
+    }
+    before = g_state;
+    if (!clock_moves()) return;
     g_picture = (struct fwp_picture){ .pa = kva_to_pa(px), .pitch = pitch, .size = pitch * FWP_HEIGHT };
     g_ring = uart_mirror();
     g_to = (struct logpicture){ .px = px, .pitch = pitch };

@@ -31,6 +31,7 @@ NO_FIRMWARE, TWO, NO_DISPLAY = "this board has no such firmware", "the device tr
 NO_MAILBOX = "the device tree does not say which mailbox is the firmware's"
 NO_REGISTERS, OVER = "the mailbox's registers cannot be used", "the mailbox's registers lie over memory"
 NO_WAY = "the device tree does not say where the firmware has our memory"
+NO_PLACE = "the device tree does not place all of the display's registers"
 
 FAULTS: dict[str, tuple[str, ...]] = {
     "two_firmwares": ('        if (dtb_node_enabled(node)) return "the device tree has two such firmwares";\n', "        (void)node;\n"),
@@ -38,6 +39,11 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "no_display_needed": ("if (!dtb_next_compat(fwscreen_display(0), &other) || dtb_node_reg(other, 0, &pa, &size) != DTB_REG_OK) return", "if (0) return"),
     "a_display_without_a_place": (" || dtb_node_reg(other, 0, &pa, &size) != DTB_REG_OK) return", ") return"),
     "a_display_that_is_on": ("!dtb_next_compat(fwscreen_display(0), &other)", "!dtb_first_enabled(fwscreen_display(0), &other)"),
+    "some_are_nowhere": ('    if (!all_placed()) return "the device tree does not place all of the display\'s registers";\n', "    (void)all_placed;\n"),
+    "the_first_kind_alone": ("for (u32 i = 0; fwscreen_display(i); i++)", "for (u32 i = 0; i < 1; i++)"),
+    "registers_that_cannot_be_read": ("            if (regs < 0) return false;\n", ""),
+    "a_register_that_is_nowhere": ("if (dtb_node_reg(node, (u32)at, &pa, &size) == DTB_REG_BAD) return false;", "(void)dtb_node_reg(node, (u32)at, &pa, &size);"),
+    "the_first_register_alone": ("for (int at = 0; at < regs; at++)", "for (int at = 0; at < regs && at < 1; at++)"),
     "no_mailbox_named": ("if (!dtb_node_mailbox(firmware, &mailbox) || ", "if (!dtb_first_enabled(MAILBOX, &mailbox) || "),
     "a_mailbox_that_is_off": ("!dtb_node_enabled(mailbox) || ", ""),
     "a_mailbox_of_any_kind": (" || !dtb_node_compat(mailbox, MAILBOX))", ")"),
@@ -103,6 +109,11 @@ def cases() -> dict[str, tuple[bytes, int, int, str]]:
     case("two-firmwares-one-off-behind", FOUND, ("\t\tcprman@7e101000 {\n", second + ' status = "disabled"; };\n\t\tcprman@7e101000 {\n'))
     case("no-display", NO_DISPLAY, (hvs, hvs.replace("2711-hvs", "2712-hvs")))
     case("a-display-without-registers", NO_DISPLAY, ("\t\t\treg = <0x7e400000 0x8000>;\n", ""))
+    # A part of the display that no address of ours reaches, or whose registers are half a number: nobody could hold it.
+    case("a-valve-that-is-nowhere", NO_PLACE, ("reg = <0x7ec12000 0x100>;", "reg = <0x5ec12000 0x100>;"))
+    case("a-valve-with-half-a-register", NO_PLACE, ("reg = <0x7e207000 0x100>;", "reg = <0x7e207000 0x100 0x7e207100>;"))
+    case("a-second-register-that-is-nowhere", NO_PLACE, ("reg = <0x7ef04500 0x100>,", "reg = <0x7ef04500 0x100>, <0x5ef04500 0x100>,"))
+    case("a-valve-without-registers", FOUND, ("\t\t\treg = <0x7e216000 0x100>;\n", ""))
     case("no-mailbox-named", NO_MAILBOX, ("\t\t\tmboxes = <0x31>;\n", ""))
     case("mailbox-of-nobody", NO_MAILBOX, ("mboxes = <0x31>;", "mboxes = <0x99>;"))
     case("mailbox-off", NO_MAILBOX, (mailbox, mailbox + '\t\t\tstatus = "disabled";\n'))

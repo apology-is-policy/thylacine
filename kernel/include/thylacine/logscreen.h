@@ -44,10 +44,12 @@ enum logring_step logring_next(struct logring_reader *r, const u32 ring[LOGRING_
 extern const u32 logfont[LOGFONT_GLYPHS][LOGSCREEN_CELL_H];
 
 // Where a stream of bytes is in an escape sequence or in a character of more than one byte. All 0: in none.
-struct logtext { u8 state, more; u16 length; };
+struct logtext { u8 state, more, number; u16 length; };
 
 // What a byte is to a line of text: a cell's content from ' ' to 0x7f, which is the box, or one of these.
-enum { LOGTEXT_NOTHING = 0, LOGTEXT_LINE, LOGTEXT_RETURN, LOGTEXT_TAB, LOGTEXT_BACK };
+// CLEAR is all of the screen or what scrolled off it (`ESC [ 2 J`, `ESC [ 3 J`), or the terminal's reset (`ESC c`): so a
+// program takes away what nobody may read behind it. Another erasure goes by the cursor's place, which is not kept here.
+enum { LOGTEXT_NOTHING = 0, LOGTEXT_LINE, LOGTEXT_RETURN, LOGTEXT_TAB, LOGTEXT_BACK, LOGTEXT_CLEAR };
 u8 logtext_take(struct logtext *t, char c);
 
 // ---- the picture
@@ -67,8 +69,8 @@ struct logscreen {
 void logscreen_begin(struct logscreen *s, struct logpicture to);
 
 // Reads up to `written` and draws what changed. Whether a place is not there yet: then somebody has to look again,
-// though nothing is printed.
-bool logscreen_turn(struct logscreen *s, const u32 ring[LOGRING_PLACES], u64 written, u64 now_ns);
+// though nothing is printed. `hurry`: nobody is waited for, and what is not there is told as missing.
+bool logscreen_turn(struct logscreen *s, const u32 ring[LOGRING_PLACES], u64 written, u64 now_ns, bool hurry);
 
 // Bytes by their number, `to` not among them.
 struct logspan { u64 from, to; };

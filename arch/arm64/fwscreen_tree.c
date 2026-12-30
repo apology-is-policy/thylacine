@@ -28,6 +28,18 @@ static bool window(u32 bus, paddr_t page, struct fwscreen_regs *r) {
     return found;
 }
 
+// The kernel holds what has a place (mmio_handle.c). A program could have the rest of the display while it draws.
+static bool all_placed(void) {
+    u64 pa, size;
+    for (u32 i = 0; fwscreen_display(i); i++)
+        for (u32 node = DTB_NODE_NONE; dtb_next_compat(fwscreen_display(i), &node); ) {
+            const int regs = dtb_node_regs(node);
+            if (regs < 0) return false;
+            for (int at = 0; at < regs; at++) if (dtb_node_reg(node, (u32)at, &pa, &size) == DTB_REG_BAD) return false;
+        }
+    return true;
+}
+
 const char *fwscreen_from_tree(const struct ram_map *m, paddr_t reach, paddr_t page, struct fwscreen_regs *r) {
     u32 firmware, mailbox, bus, other = DTB_NODE_NONE;
     u64 pa, size;
@@ -35,6 +47,7 @@ const char *fwscreen_from_tree(const struct ram_map *m, paddr_t reach, paddr_t p
     for (u32 node = firmware; dtb_next_compat(FIRMWARE, &node); )
         if (dtb_node_enabled(node)) return "the device tree has two such firmwares";
     if (!dtb_next_compat(fwscreen_display(0), &other) || dtb_node_reg(other, 0, &pa, &size) != DTB_REG_OK) return "no display that we know";
+    if (!all_placed()) return "the device tree does not place all of the display's registers";
 
     if (!dtb_node_mailbox(firmware, &mailbox) || !dtb_node_enabled(mailbox) || !dtb_node_compat(mailbox, MAILBOX))
         return "the device tree does not say which mailbox is the firmware's";

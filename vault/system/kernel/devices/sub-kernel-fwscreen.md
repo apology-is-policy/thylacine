@@ -13,6 +13,7 @@ code:
   - lib/logfont.c
   - kernel/include/thylacine/fwpicture.h
   - kernel/include/thylacine/logscreen.h
+  - tools/test-fwscreen.py
   - tools/test-fwscreen-tree.py
   - tools/test-fwpicture.py
   - tools/test-logscreen.py
@@ -52,7 +53,7 @@ Nothing happens unless the card's boot settings have the word `thylacine.log-scr
 **Where the firmware is asked** (`fwscreen_from_tree`). One firmware node that is on, its one mailbox (`dtb_node_mailbox`) with 0x40 bytes of
 registers in one page that shares nothing with memory, both on one bus, and the only window of that bus' `dma-ranges` that has the page of the
 questions. That window is how the firmware's addresses of our memory are translated, both ways. A tree without the BCM2711's HVS
-gets no picture, for the list of what has to be held would not fit it.
+gets no picture, for the list of what has to be held would not fit it; nor does one with a part of the display that it does not place, for nobody could hold that.
 
 **What is asked and what an answer has to pass** is `lib/fwpicture.c`: three questions that change nothing, each by itself, and then one for 1280 x 720 at 16
 bits. It has four ends:
@@ -65,14 +66,18 @@ bits. It has four ends:
 | `FWP_UNKNOWN` | the question for the picture has none, or a refused one was not surely given back | extinction |
 
 The page of the questions is one of the image with nothing else in it. The image is held, so an answer that comes after all lies in a page that nobody is
-ever given. It is cleaned and invalidated around each question, for the firmware does not see the caches.
+ever given. It is cleaned and invalidated around each question, for the firmware does not see the caches. Behind the questions, and behind the first painting, the boot CPU looks for an SError
+(`exception_bus_error_look`): so a mailbox or a picture that does not answer is named, and not what came after it.
 
 **The map** is `mmu_map_shown` ([[sub-kernel-mmu]]): past the caches, never executed, and refused when fewer than 256 pages of the range would be left. A
 picture that finds no room is given back.
 
 **The text** goes through a ring of its own (`uart_mirror`, [[sub-kernel-uart]]), where each place says itself which byte it is. `lib/logscreen.c`
 reads it, makes lines of it and draws the cells that changed. A byte that was given out and is not there is waited for one second, and then counted
-as missing on the screen. At an extinction nobody is waited for.
+as missing on the screen. At an extinction nobody is waited for, in the last words and in the log.
+
+**What a program takes from its terminal goes from the log too:** all of the screen, what scrolled off it, or a reset (`LOGTEXT_CLEAR`). `founding` and `login` print a recovery phrase and erase the screen when it is
+written down; without this it stood beside the next login's prompt. An erasure by the cursor's place is not obeyed, for no place is kept.
 
 **The last words** are what was printed from the banner on, in two columns of the twelve lines, 81 and 78 wide with a gap, and without the values of x0 to x28, whose
 place in the text [[sub-kernel-halls]] notes (`halls_registers`). Of a dump of 47 lines the first twelve end before the backtrace; so it is there. The dying CPU brings the log up to the banner as well, unless somebody is painting
@@ -116,15 +121,18 @@ of 64 stores.
 - **Every value of an answer** decides which memory the kernel writes to. `tools/test-fwpicture.py` changes each.
 - **Two ends must not be taken for a milder one:** a lost question for `FWP_NONE` gives the page's mailbox to an owner while the firmware may still
   write; `FWP_UNKNOWN` for `FWP_NONE` leaves memory of ours on a monitor.
-- **A block of the display that is not in `fwscreen_display`** can be granted to a driver while the kernel draws.
+- **A block of the display that is not in `fwscreen_display`** can be granted to a driver while the kernel draws. `fwscreen.nobody_has_the_display` tries every register of those that are, on a machine with a picture.
+- **The mailbox is not held while there is a picture.** Its owner could have the firmware take the picture back. What forbids it is outside the kernel: the owner's one fixed question ([[sub-board-owner]]) and the Warden's grant.
+- **An erasure among bytes that went missing** is not obeyed: a phrase could stay until 32 new lines have come. Bytes go missing when more than 8192 are printed between two turns, or a CPU stands still for a second in the middle of printing.
 - **Whoever touches `g_screen`** without `g_painting` is a race, and whoever waits for it hangs a CPU that dies: a painter that was switched out has it.
 - **A mapping of the picture's memory with the caches on** would be a second one of another kind.
 
 ## Seams
 
 - QEMU's `raspi4b` does not know the question for the display's id and names the picture by the CPU's address. A kernel built with `THYLACINE_FAULT_TEST=screen_of_qemu`
-  makes a board's answers of these two (`fault_test_screen_of_qemu`), and can fall silent at the first question or at the picture's. With it `tools/board-boots.py --screen` starts five such boards
-  and reads the picture back as text by the kernel's own letters (`tools/logpicture.py`): the log, the last words of a stop before and behind the thread's start, a lost question, an unknown end, a picture given back.
+  makes a board's answers of these two (`fault_test_screen_of_qemu`), and can fall silent at the first question or at the picture's. With it `tools/board-boots.py --screen` starts eight such boards
+  and reads the picture back as text by the kernel's own letters (`tools/logpicture.py`): the log, the last words of a stop before and behind the thread's start, of a fault, of one more behind its banner and of a runaway, a lost question, an unknown end, a picture given back.
+- What QEMU has not is a cache that a device does not see. `tools/test-fwscreen.py` runs `fwscreen.c` on the host against a page that lies in both, and compares all that it does, for each end, as a text (20 cases, 49 planted faults).
   No other rule is changed for it, and none in a kernel for a board.
 - A handover of the display to a driver is not designed (BOARD-SCREEN-DESIGN 6).
 

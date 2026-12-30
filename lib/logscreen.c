@@ -6,6 +6,7 @@
 #define TAB             8u
 #define BOX             0x7fu
 #define SEQUENCE        256u            // longer is none: what follows is text again
+#define NO_NUMBER       255u            // more than one, or another sign
 
 enum logring_step logring_next(struct logring_reader *r, const u32 ring[LOGRING_PLACES], u64 written, u64 now_ns, bool hurry, char *c, u64 *lost) {
     if (written > LOGRING_END) written = LOGRING_END;
@@ -42,13 +43,25 @@ u8 logtext_take(struct logtext *t, char ch) {
     if (t->state != PLAIN && (c == '\n' || ++t->length > SEQUENCE)) t->state = PLAIN;
     switch (t->state) {
     case ESCAPE:
-        if (c == '[') t->state = CONTROL;
+        if (c == 0x1bu) t->number = 0;
+        else if (c == '[') t->state = CONTROL;
         else if (c == ']' || c == 'P' || c == 'X' || c == '^' || c == '_') t->state = STRING;
-        else if (c < 0x20u || c > 0x2fu) t->state = PLAIN;
+        else if (c >= 0x20u && c <= 0x2fu) t->number = NO_NUMBER;
+        else {
+            t->state = PLAIN;
+            if (c == 'c' && t->number == 0) return LOGTEXT_CLEAR;
+        }
         return LOGTEXT_NOTHING;
     case CONTROL:
-        if (c == 0x1bu) t->state = ESCAPE;
-        else if (c < 0x20u || c > 0x3fu) t->state = PLAIN;
+        if (c == 0x1bu) {
+            t->state = ESCAPE;
+            t->number = 0;
+        } else if (c >= 0x20u && c <= 0x3fu) {
+            t->number = c >= '0' && c <= '9' && t->number < 25u ? (u8)(t->number * 10u + (c - '0')) : NO_NUMBER;
+        } else {
+            t->state = PLAIN;
+            if (c == 'J' && (t->number == 2u || t->number == 3u)) return LOGTEXT_CLEAR;
+        }
         return LOGTEXT_NOTHING;
     case STRING:
         if (c == 0x07u) t->state = PLAIN;
@@ -71,6 +84,7 @@ u8 logtext_take(struct logtext *t, char ch) {
     case '\b':  return LOGTEXT_BACK;
     case 0x1bu:
         t->state = ESCAPE;
+        t->number = 0;
         t->length = 0;
         return LOGTEXT_NOTHING;
     default:    return c >= 0x20u && c < 0x7fu ? c : BOX;
@@ -102,6 +116,12 @@ static void draw(struct logpicture to, u32 line, u32 col, u8 c, enum ink ink) {
     }
 }
 
+static void clear(struct logscreen *s) {
+    s->top = s->row = s->col = 0;
+    for (u32 y = 0; y < LOGSCREEN_LOG; y++)
+        for (u32 x = 0; x < LOGSCREEN_COLS; x++) s->cell[y][x] = ' ';
+}
+
 void logscreen_begin(struct logscreen *s, struct logpicture to) {
     // What no output reaches. So whoever stands before it knows what it is.
     static const char label[] = " Thylacine: a copy of the console. Nothing here may ask you for a password.";
@@ -109,10 +129,10 @@ void logscreen_begin(struct logscreen *s, struct logpicture to) {
     s->to = to;
     s->at = (struct logring_reader){ 0 };
     s->text = (struct logtext){ 0 };
-    s->top = s->row = s->col = 0;
     s->missing = 0;
+    clear(s);
     for (u32 y = 0; y < LOGSCREEN_LOG; y++)
-        for (u32 x = 0; x < LOGSCREEN_COLS; x++) s->cell[y][x] = s->shown[y][x] = ' ';
+        for (u32 x = 0; x < LOGSCREEN_COLS; x++) s->shown[y][x] = ' ';
     for (u32 x = 0; x < LOGSCREEN_COLS; x++) draw(to, 0, x, x < sizeof(label) - 1u ? (u8)label[x] : ' ', OF_LABEL);
     for (u32 y = 1; y < LINES; y++)
         for (u32 x = 0; x < LOGSCREEN_COLS; x++) draw(to, y, x, ' ', OF_LOG);
@@ -136,6 +156,7 @@ static void cell(struct logscreen *s, u8 what) {
     case LOGTEXT_RETURN:  s->col = 0; break;
     case LOGTEXT_TAB:     s->col = (s->col / TAB + 1u) * TAB; break;
     case LOGTEXT_BACK:    s->col -= s->col != 0; break;
+    case LOGTEXT_CLEAR:   clear(s); break;
     default:
         if (s->col >= LOGSCREEN_COLS) line(s);
         s->cell[(s->top + s->row) % LOGSCREEN_LOG][s->col++] = what;
@@ -161,12 +182,12 @@ static void tell_missing(struct logscreen *s) {
     s->missing = 0;
 }
 
-bool logscreen_turn(struct logscreen *s, const u32 ring[LOGRING_PLACES], u64 written, u64 now_ns) {
+bool logscreen_turn(struct logscreen *s, const u32 ring[LOGRING_PLACES], u64 written, u64 now_ns, bool hurry) {
     enum logring_step is;
     for (;;) {
         char c;
         u64 lost;
-        is = logring_next(&s->at, ring, written, now_ns, false, &c, &lost);
+        is = logring_next(&s->at, ring, written, now_ns, hurry, &c, &lost);
         if (is == LOGRING_BYTE) {
             tell_missing(s);
             cell(s, logtext_take(&s->text, c));

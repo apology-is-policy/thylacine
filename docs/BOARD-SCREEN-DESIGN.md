@@ -146,7 +146,9 @@ than a screen of 7200 cells, and `keep()` writes into both:
 
 - **I-27.** The screen shows programs' text, so a program can draw a prompt on it. Nobody may ever be asked for a secret there, and the
   first line, which no output reaches, says for good that it is a copy of the console.
-  Passphrases are not echoed, so they are not in the record.
+  Passphrases are not echoed, so they are not in the record. **A recovery phrase is:** `founding` and `login` print it, and a phrase typed at `!recover` is echoed.
+  They take it from the screen when it is written down, by erasing all of it (`ESC [ 2 J`, `ESC [ 3 J`), and the log on the monitor obeys that, and a terminal's reset. Until then
+  the phrase is there to read, as on a terminal at the wire. An erasure that is among bytes that went missing is not obeyed.
 - **It shows what programs print** to who stands before it, as the wire does. On a machine with people's data that has to be a choice
   (9, point 2).
 - **Nobody else, until the machine is reset** (Astra, Yap 1826). While the kernel may draw, it holds every display block that the tree has: the
@@ -158,16 +160,21 @@ than a screen of 7200 cells, and `keep()` writes into both:
   For then: the panel is expected on DSI1 (0xfe700000) behind PV1 (0xfe207000), HDMI0 on PV2 (0xfe20a000) and output 4 of the same HVS, so
   other pixel valves do not make them independent; PV1 and PV4 share an interrupt. No grant is decided.
 - **The kernel's question sets nothing beside the picture:** no tag that changes a clock, a power domain or the monitor's mode.
+- **A display that the tree does not place whole gets no picture,** for what has no place cannot be held.
+- **The mailbox itself is not held while there is a picture:** its owner asks for the card's slot over it, and the firmware would take a picture back from whoever asks. Two things
+  outside the kernel keep that away: the Warden gives the page to nobody but the owner, and the owner has one fixed question, with none of the display's tags (a test of its own says so).
 
 ## 7. How it is tested before a board sees it
 
 - **On the host:** the question and the checks of the answer with a mailbox of our own (each tag refused, short, wrong, late; spans that
   touch RAM, wrap, or are too small; the HVS's address, which cut would be RAM; one that crosses into the registers; the giving back, in its order and with each of
   its ends, and that nothing goes on behind a picture nobody can vouch for), the cells against a picture in memory, planted faults.
+  `arch/arm64/fwscreen.c` itself with a page that is once in a cache and once in memory, of which the firmware sees the second (`tools/test-fwscreen.py`): no emulator has that difference.
 - **QEMU's `raspi4b`** has a graphic console: the picture is dumped and read back as text. It has not all the tags: 10.0.11 counts one display,
   does not know the display's id, calls an unknown tag answered, with length 0, and gives nothing back when it is told to. Its picture's memory lies elsewhere than the unit's. What
   it needs beside the rules above is in a kernel for tests alone; no rule for the board is made weaker for it. That is `THYLACINE_FAULT_TEST=screen_of_qemu`, two answers changed behind QEMU's back, and
-  `tools/board-boots.py --screen` reads the picture of five such boards back, letter by letter.
+  `tools/board-boots.py --screen` starts eight such boards and reads the picture back, letter by letter: a start that ends by itself, early or late, by a fault, by one more fault behind the banner and by one too many; and a question that
+  is lost, a picture nobody can vouch for, and one given back.
 - **The setting, on the host and in the suite:** the word once; absent; another value; the word twice alike; the word and another value in both orders; the name inside another word's value; longer and shorter by a
   character; cut by the end of the read. Only the first draws.
 - **The kernel's suite:** the painter behind a ring that runs away, places never
