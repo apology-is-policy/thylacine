@@ -14,6 +14,7 @@ extern crate alloc;
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use corvus::founding::VERB_FOUND;
+use founding::page::{self, Size};
 use founding::{read_line, run, Line, Machine, Secret, Terminal, FOUNDING_ASKS};
 use libthyla_rs::fs::{File, OpenOptions};
 use libthyla_rs::io::{Read, Write};
@@ -30,6 +31,8 @@ const HIDDEN: &[u8] = b"+icanon -echo +isig +icrnl +onlcr";
 const PLAIN: &[u8] = b"-icanon -echo +isig -icrnl +onlcr";
 
 struct Console {
+    /// The five seconds that a screen may take to come are over.
+    waited: bool,
     consctl: Option<i64>,
     corvus: Option<File>,
 }
@@ -76,6 +79,13 @@ fn connect() -> Option<File> {
 impl Terminal for Console {
     fn say(&mut self, text: &[u8]) {
         let _ = io::stdout().write_all(text);
+    }
+
+    fn screen(&mut self) -> Option<Size> {
+        let read = |path: &str, into: &mut [u8]| File::open(path).and_then(|mut f| f.read(into)).unwrap_or(0);
+        page::screen(&mut self.waited, read, |rest| {
+            let _ = sleep(rest);
+        })
     }
 
     fn ask(&mut self, prompt: &[u8], shown: bool, into: &mut Secret) -> Line {
@@ -125,12 +135,15 @@ pub extern "C" fn rs_main() -> i64 {
         let _ = t_set_traceable(0);
     }
     let mut console = Console {
+        waited: false,
         consctl: consctl(),
         corvus: None,
     };
     // Nobody has set the console's mode yet, and without it a line does not begin at the left edge
     // of the screen. The serial line does not show that.
     console.mode(SHOWN);
+    // Whoever reads that line may type at once: the wait for a screen is over by then.
+    let _ = console.screen();
     t_putstr(FOUNDING_ASKS);
     let founded = run(&mut console);
     console.mode(PLAIN);
