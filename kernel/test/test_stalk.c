@@ -3754,6 +3754,61 @@ void test_stalk_union_covered_create(void) {
     ocp_teardown(p);
 }
 
+// A directory mounted on itself MREPL|MCREATE (ARCH 9.5): [own umpt3, um2]. A
+// create lands in umpt3 itself, in front of um2, on both routes, though um2 is
+// MCREATE as well; um2's names resolve behind it. Alone, before and after um2,
+// the own entry changes nothing: umpt3 opens as itself and takes its creates.
+void test_stalk_union_own_create(void) {
+    fixmade_reset();
+    struct Proc *p = ocp_proc("/");
+    TEST_ASSERT(p != NULL, "proc + territory");
+
+    struct Spoor *root = p->territory->root_spoor;
+    struct Spoor *um2 = stalk(p, root, "um2",   3, STALK_WALK,  0);
+    struct Spoor *own = stalk(p, root, "umpt3", 5, STALK_WALK,  0);
+    struct Spoor *pt  = stalk(p, root, "umpt3", 5, STALK_MOUNT, 0);
+    TEST_ASSERT(um2 && own && pt, "resolve um2 + umpt3 twice");
+
+    int n0 = territory_nmounts(p->territory);
+    TEST_EXPECT_EQ(mount(p->territory, own, pt, MREPL | MCREATE), 0, "umpt3 on itself");
+    for (int leg = 0; leg < 3; leg++) {
+        if (leg == 1)
+            TEST_EXPECT_EQ(mount(p->territory, um2, pt, MAFTER | MCREATE), 0, "um2 behind it");
+        if (leg == 2)
+            TEST_EXPECT_EQ(unmount(p->territory, pt), 0, "um2 unmounted");
+        TEST_EXPECT_EQ(territory_nmounts(p->territory), n0 + (leg == 1 ? 2 : 1), "entries");
+
+        struct Spoor *q = stalk(p, root, "umpt3", 5, STALK_OPEN, 0);
+        TEST_ASSERT(q != NULL && (u64)q->qid.path == (u64)34, "umpt3 opens as itself (34)");
+        TEST_EXPECT_EQ(q->union_snap != NULL, leg == 1, "a union only while um2 is there");
+        spoor_clunk(q);
+        q = stalk(p, root, "umpt3/own", 9, STALK_OPEN, 0);
+        TEST_ASSERT(q != NULL && (u64)q->qid.path == (u64)35, "its own name (35)");
+        spoor_clunk(q);
+        q = stalk(p, root, "umpt3/shared", 12, STALK_OPEN, 0);
+        TEST_ASSERT(q != NULL && (u64)q->qid.path == (u64)36, "its shared before um2's (36)");
+        spoor_clunk(q);
+        q = stalk(p, root, "umpt3/only2", 11, STALK_OPEN, 0);
+        TEST_EXPECT_EQ(q ? (u64)q->qid.path : 0, leg == 1 ? (u64)27 : 0, "um2's name behind it (27)");
+        if (q) spoor_clunk(q);
+
+        fixmade_reset();
+        s64 fd = sys_open_create_kpath_for_proc(p, SYS_WALK_OPEN_FROM_ROOT,
+                                                "/umpt3/newfile", 14, 1 /*OWRITE*/, 0644);
+        TEST_ASSERT(fd >= 0, "a create at umpt3");
+        TEST_EXPECT_EQ(g_fix_create_last_parent, (u64)34, "it landed in umpt3 itself (34)");
+        int e = 0;
+        struct Spoor *cm = stalk_union_create_member(p, pt, &e);
+        TEST_ASSERT(cm != NULL && (u64)cm->qid.path == (u64)34, "the dirfd route agrees (34)");
+        spoor_clunk(cm);
+    }
+    TEST_EXPECT_EQ(unmount(p->territory, pt), 0, "the own entry, alone, is unmounted");
+    TEST_EXPECT_EQ(territory_nmounts(p->territory), n0, "as at the start");
+
+    spoor_clunk(um2); spoor_clunk(own); spoor_clunk(pt);
+    ocp_teardown(p);
+}
+
 // Unmounting a union's members never unmounts the covered directory by itself:
 // [um1, covered, um2] loses um1 and is still a union of umpt3 and um2; losing
 // um2 takes the covered entry with it, and umpt3 is a plain directory again --

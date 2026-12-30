@@ -34,11 +34,58 @@ pub fn follow_frame(hold: &mut vt::FrameHold, seen: &mut u32, frames: u32, open:
     }
 }
 
+/// HALCYON-SCALE 6: the cell advance that the console draws with. `font` is
+/// the setting, the size on a display of 100%; one of `pct` percent gets the
+/// product, or the largest baked size under it. A larger letter is worth no
+/// line that breaks, so it has to leave 80 columns and 24 rows. `font` itself
+/// is returned whether it fits or not.
+pub fn advance_at(font: u8, pct: u16, w: usize, h: usize) -> u8 {
+    let want = (usize::from(font) * usize::from(pct) + 50) / 100;
+    let baked = cornucopia::SCALE_ADVANCES.iter().chain(cornucopia::ADVANCES.iter()).copied();
+    let fits = |a: u8| {
+        let at = cornucopia::Atlas::scaled(a);
+        w / at.cell_w() >= 80 && h / at.cell_h() >= 24
+    };
+    baked.filter(|&a| usize::from(a) <= want && a > font).find(|&a| fits(a)).unwrap_or(font)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const T: u64 = 5_000_000_000;
+
+    // At 100% a cell is what the setting says, in any window. A display of
+    // twice the pixels gets twice the cell, as long as 80 x 24 stay.
+    #[test]
+    fn the_cells_follow_the_displays_scale_as_long_as_80_by_24_stay() {
+        for f in cornucopia::ADVANCES {
+            for (w, h) in [(320, 200), (1280, 800), (2560, 1600), (3840, 2160)] {
+                assert_eq!(advance_at(f, 100, w, h), f, "{f} on {w}x{h}");
+            }
+        }
+        let on = |pct| advance_at(10, pct, 2560, 1600);
+        assert_eq!([on(100), on(125), on(150), on(175), on(200)], [10, 13, 15, 18, 20]);
+        assert_eq!(cornucopia::ADVANCES.map(|f| advance_at(f, 200, 2560, 1600)), [20, 18, 15, 13, 12]);
+        for f in cornucopia::ADVANCES {
+            for pct in [100, 125, 150, 175, 200] {
+                for (w, h) in (0..=400).flat_map(|i| [(i * 7, 1600), (2560, i * 5)]) {
+                    let a = advance_at(f, pct, w, h);
+                    let cell = render::Metrics::of(a);
+                    assert!(cornucopia::Atlas::is_baked(a) && cell.cell_w == usize::from(a));
+                    assert!(a >= f && u32::from(a) * 100 <= u32::from(f) * u32::from(pct) + 50, "{f} at {pct}%: {a}");
+                    let left = (w / cell.cell_w, h / cell.cell_h);
+                    assert!(a == f || (left.0 >= 80 && left.1 >= 24), "{f} at {pct}% on {w}x{h}: {a} leaves {left:?}");
+                }
+            }
+        }
+        // A window a pixel short of 80 columns of 20 gets the next size down.
+        assert_eq!(advance_at(10, 200, 1600, 1600), 20);
+        assert_eq!(advance_at(10, 200, 1599, 1600), 18);
+        assert_eq!(advance_at(10, 200, 2560, 24 * 44), 20);
+        assert_eq!(advance_at(10, 200, 2560, 24 * 44 - 1), 18);
+        assert_eq!(advance_at(10, 200, 799, 1600), 10);
+    }
 
     // A frame that opened and closed between two passes is whole: no hold.
     #[test]

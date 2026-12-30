@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::string::{String, ToString};
 use std::vec::Vec;
 use std::{format, vec};
+use vt::Vt;
 
 const PHRASE24: &str = "abandon ability able about above absent absorb abstract absurd abuse access accident \
                         account accuse achieve acid acoustic acquire across act action actor actress actual";
@@ -30,6 +31,9 @@ struct Fake {
     commit: Option<u8>,
     reply: Vec<u8>,
     dice: VecDeque<Vec<u8>>,
+    /// The screen that has pages, and how each stood when an answer was asked for.
+    glass: Option<Vt>,
+    pages: Vec<Vec<String>>,
 }
 
 fn fake(keys: &[Key]) -> Fake {
@@ -45,6 +49,8 @@ fn fake(keys: &[Key]) -> Fake {
         commit: Some(STATUS_OK),
         reply,
         dice: (0..8).map(|i| vec![2 + i, 16]).collect(),
+        glass: None,
+        pages: vec![],
     }
 }
 
@@ -57,6 +63,14 @@ impl Terminal for Fake {
         if let Some(at) = self.screen.rfind(wipe) {
             self.screen = self.screen[at + wipe.len()..].to_string();
         }
+        if let Some(vt) = &mut self.glass {
+            // The console's line discipline ends a line at the left edge.
+            vt.feed(text.replace('\n', "\r\n").as_bytes());
+        }
+    }
+
+    fn screen(&mut self) -> Option<Size> {
+        self.glass.as_ref().map(|vt| (vt.cols, vt.rows))
     }
 
     fn ask(&mut self, prompt: &[u8], shown: bool, into: &mut Secret) -> Line {
@@ -64,6 +78,9 @@ impl Terminal for Fake {
         let prompt = std::str::from_utf8(prompt).unwrap();
         if !shown {
             self.hidden.push(prompt.to_string());
+        }
+        if let Some(vt) = &self.glass {
+            self.pages.push(rows(vt));
         }
         into.clear();
         match self.keys.pop_front() {
@@ -74,8 +91,8 @@ impl Terminal for Fake {
             }
             Some(Text(t)) => assert!(into.push(t.as_bytes())),
             Some(Right) => {
-                if let Some(n) = prompt.strip_prefix("word") {
-                    let n: usize = n.trim().trim_end_matches(':').parse().unwrap();
+                if let Some((_, n)) = prompt.split_once("word ") {
+                    let n: usize = n.split_once(':').unwrap().0.trim().parse().unwrap();
                     assert!(into.push(PHRASE24.split(' ').nth(n - 1).unwrap().as_bytes()));
                 }
             }
@@ -511,5 +528,325 @@ fn the_app_knows_when_a_person_is_asked() {
     for line in [LOGIN_ASKS, FOUNDING_ASKS] {
         let words = line.strip_suffix('\n').expect("a line of its own");
         assert!(app.contains(&format!("\"{words}\"")), "{words}");
+    }
+}
+
+fn rows(vt: &Vt) -> Vec<String> {
+    vt.cells.chunks(vt.cols).map(|row| row.iter().map(|c| c.ch).collect::<String>().trim_end().to_string()).collect()
+}
+
+fn on(size: Size, keys: &[Key]) -> Fake {
+    let mut m = fake(keys);
+    m.glass = Some(Vt::new(size.0, size.1));
+    m
+}
+
+const SIZES: [Size; 6] = [(80, 24), (81, 25), (100, 24), (128, 36), (256, 72), (80, 200)];
+
+/// Every way through the questions that shows another page.
+fn ways() -> Vec<Vec<Key>> {
+    let mut ways = vec![GOOD.to_vec()];
+    for bad in [Text(""), Text("a b"), Text("system"), Long, Text("aaaaaaaaaabbbbbbbbbbccccccccccddd")] {
+        ways.push(with(0, &[bad, Text("ada")]));
+    }
+    for bad in [Text("seven77"), Text("up\u{1b}[A is no key"), Long] {
+        ways.push(with(1, &[bad, Text("a pass phrase")]));
+        ways.push(with(KEY, &[bad, Text("")]));
+    }
+    ways.push(with(KEY, &[Text("a pass phrase"), Text("")]));
+    ways.push(with(KEY, &[Text("a key of its own"), Text("another"), Text("")]));
+    ways.push(with(2, &[Text("another"), Text("a pass phrase"), Text("a pass phrase")]));
+    ways.push(with(SHOWN, &[Text("zoo"), Text(""), Right]));
+    ways.push(with(SHOWN, &[Text(""), Text(""), Right]));
+    ways
+}
+
+/// The first row that has the band, and the column it begins in.
+fn band(page: &[String]) -> Option<(usize, usize)> {
+    page.iter().enumerate().find_map(|(row, line)| Some((row, line.chars().position(|c| c == '█' || c == '▌')?)))
+}
+
+#[test]
+fn a_page_for_each_question() {
+    for size in SIZES {
+        for keys in ways() {
+            let mut m = on(size, &keys);
+            assert!(run(&mut m), "{size:?} {}", m.said);
+            assert_eq!(m.requests.len(), 2);
+            assert_eq!(m.pages.len(), keys.len(), "a page for each answer");
+            let left = (size.0 - page::WIDTH) / 2;
+            let mut first = None;
+            for page in &m.pages {
+                let (row, col) = band(page).expect("no band: what was over it has scrolled away");
+                assert_eq!(col, left);
+                for line in page.iter().filter(|l| !l.is_empty()) {
+                    let begins = line.chars().take_while(|c| *c == ' ').count();
+                    assert!(begins >= left && line.chars().count() <= left + page::WIDTH, "{size:?} {line:?}");
+                }
+                // It stands still, but over the words, whose page is the longest.
+                let words = page.iter().any(|l| l.contains('╭'));
+                assert!(words || *first.get_or_insert(row) == row, "{size:?} the band jumps:\n{}", page.join("\n"));
+                let asks = |l: &&String| l.trim_start() == ">" || l.contains("word ") || l.contains("Press Enter when");
+                assert!(page.iter().any(|l| asks(&l)), "nothing is asked for");
+            }
+            assert!(!m.said.contains("a pass phrase"), "what was typed unseen is shown");
+            assert!([WELCOME, PASSPHRASE, ADMIN_KEY, PHRASE].iter().all(|l| !m.said.contains(l)), "a page has a line's words too");
+            // Both words that are asked for stand there, each with its answer beside it.
+            let two = m.pages.last().unwrap().iter().filter(|l| l.contains("word ")).count();
+            assert_eq!(two, 2);
+        }
+    }
+}
+
+#[test]
+fn the_least_screen_has_room_for_the_words_and_what_is_said_before() {
+    let mut keys = vec![Text(""), Text("zoo")];
+    keys.extend([Text(""), Right, Right]);
+    let mut m = on((80, 24), &keys);
+    let reply = m.reply.clone();
+    let before = "\n  The phrase is right. The one below takes its place once you have written it\n  down. Until then nothing is changed.\n";
+    assert_eq!(confirmed(&mut m, before, &reply), Some(true));
+    let (first, again) = (&m.pages[0], &m.pages[2]);
+    for page in [first, again] {
+        assert_eq!(band(page), Some((0, 8)));
+        assert!(page[23].trim_start().starts_with("Press Enter when you have written them down."));
+        for (i, w) in PHRASE24.split(' ').enumerate() {
+            assert!(page.iter().any(|l| l.contains(&format!("{:>2}  {w} ", i + 1))), "{w}");
+        }
+    }
+    assert!(first[4].trim_start().starts_with("The phrase is right.") && !again.join("\n").contains("The phrase is right."));
+    assert!(again[4].trim_start().starts_with("That is another word than the one you were shown."));
+    // Nothing of it stays, on the screen or over it, once words are asked for.
+    for page in [&m.pages[1], &m.pages[3]] {
+        assert!(!page.iter().any(|l| l.contains("abandon")) && page.join("").contains("word "));
+    }
+    let shown = m.said.rfind("abandon").unwrap();
+    assert!(m.said[shown..].contains("\x1b[3J"));
+}
+
+/// What stands on the screen, without the empty rows around it and the room on its left.
+fn picture(page: &[String]) -> String {
+    let (top, left) = band(page).unwrap();
+    let last = page.iter().rposition(|l| !l.is_empty()).unwrap();
+    page[top..=last].iter().map(|l| l.chars().skip(left).collect::<String>() + "\n").collect()
+}
+
+#[test]
+fn how_the_pages_look() {
+    let m = {
+        let mut m = on((80, 24), &with(1, &[Text("seven77"), Text("a pass phrase")]));
+        assert!(run(&mut m));
+        m
+    };
+    assert_eq!(
+        picture(&m.pages[0]),
+        "█████▊███▊███▊███▋███▋██▋██▋██▋██▌██▌█▌█▌█▌█▌█▌█▌█▌█▍█▍█▍▌▌▌▍▍▍▎\n\
+         \n\
+         Welcome to Thylacine                                      1 of 4\n\
+         \n\
+         This system has no owner yet. Answer four questions and it is\n\
+         yours. Nothing you type here leaves this machine.\n\
+         \n\
+         If you were asked before and wrote down a recovery phrase, throw\n\
+         it away: you get a new one now.\n\
+         \n\
+         What name do you want to log in with?\n\
+         Letters, digits and . _ -\n\
+         \n\
+         >\n"
+    );
+    let second = picture(&m.pages[2]);
+    let (_, second) = second.split_once("Your passphrase                                           2 of 4\n").unwrap();
+    assert_eq!(
+        second,
+        "\n\
+         It locks your files: without it, or the recovery phrase that\n\
+         comes later, nobody can read them, you included.\n\
+         \n\
+         At least 8 characters. What you type is not shown.\n\
+         \n\
+         >\n\
+         \n\
+         That is too short: it needs at least 8 characters.\n"
+    );
+}
+
+/// Which stripes are lit says how far it is.
+#[test]
+fn the_band_fills_with_the_steps() {
+    let mut m = on((128, 36), &GOOD);
+    let lit = |vt: &Vt| {
+        let row = vt.cells.chunks(vt.cols).find(|row| row[32].ch == '█').unwrap();
+        let tan = row[32].fg;
+        row[32..96].iter().filter(|c| c.fg == tan).count()
+    };
+    for (n, want) in [(1, 16), (2, 32), (3, 32), (4, 48), (5, 64), (6, 64), (7, 64)] {
+        let mut short = on((128, 36), &GOOD[..n - 1]);
+        short.keys.clear();
+        short.keys.extend(&GOOD[..n - 1]);
+        let mut seen = 0;
+        // The page that waits for the answer n: the input ends there, and with it the page goes.
+        let mut stop = Stopped { m: &mut short, at: n, seen: &mut seen, lit: &lit };
+        assert!(!run(&mut stop));
+        assert_eq!(seen, want, "at answer {n}");
+    }
+    assert!(run(&mut m));
+}
+struct Stopped<'a> {
+    m: &'a mut Fake,
+    at: usize,
+    seen: &'a mut usize,
+    lit: &'a dyn Fn(&Vt) -> usize,
+}
+impl Terminal for Stopped<'_> {
+    fn say(&mut self, text: &[u8]) {
+        self.m.say(text);
+    }
+    fn screen(&mut self) -> Option<Size> {
+        self.m.screen()
+    }
+    fn ask(&mut self, prompt: &[u8], shown: bool, into: &mut Secret) -> Line {
+        let line = self.m.ask(prompt, shown, into);
+        if self.m.pages.len() == self.at {
+            *self.seen = (self.lit)(self.m.glass.as_ref().unwrap());
+        }
+        line
+    }
+    fn random(&mut self, into: &mut [u8]) -> bool {
+        self.m.random(into)
+    }
+}
+impl Machine for Stopped<'_> {
+    fn found(&mut self, request: &[u8], reply: &mut Secret) -> Option<u8> {
+        self.m.found(request, reply)
+    }
+}
+
+#[test]
+fn the_login_leaves_what_was_said_before_it() {
+    for size in SIZES {
+        let mut m = on(size, &GOOD);
+        assert!(run(&mut m));
+        let vt = m.glass.as_mut().unwrap();
+        assert!(rows(vt).iter().all(|l| l.is_empty() || l.contains("This system is yours, ada. Log in with your passphrase.")));
+        // Where the page before was, an older text stands: it goes.
+        vt.feed(b"\x1b[1;1Hold\x1b[2;70Hold");
+        let page = page::login(size);
+        vt.feed(page.text());
+        vt.feed(&page.prompt(0, Ink::Bright, "Thylacine login: "));
+        vt.feed(b"ada\r\n");
+        vt.feed(&page.prompt(1, Ink::Plain, "password: "));
+        let left = (size.0 - page::WIDTH) / 2;
+        assert_eq!((vt.cx, rows(vt)[vt.cy].trim_start()), (left + 10, "password:"));
+        assert_eq!(
+            picture(&rows(vt)),
+            "█████▊███▊███▊███▋███▋██▋██▋██▋██▌██▌█▌█▌█▌█▌█▌█▌█▌█▍█▍█▍▌▌▌▍▍▍▎\n\
+             \n\
+             Thylacine login: ada\n\
+             \n\
+             password:\n\
+             \n\
+             This system is yours, ada. Log in with your passphrase.\n",
+            "{size:?}"
+        );
+        assert!(!rows(vt).join("").contains("old"));
+        // The next one finds the reason, and nothing of the one before.
+        vt.feed(page::under_the_login(size, Ink::Wrong, "login incorrect\n\nlogin: an arrow key, a function key or Alt was pressed in what you typed").text());
+        vt.feed(page::login(size).text());
+        let now = rows(vt).join("\n");
+        assert!(now.contains("login incorrect") && now.contains("login: an arrow key, a function key or Alt was pressed in what"));
+        assert!(!now.contains("This system") && !now.contains("password") && band(&rows(vt)).is_some());
+        vt.feed(page::under_the_login(size, Ink::Plain, "").text());
+        assert!(!rows(vt).join("").contains("login") && band(&rows(vt)).is_some());
+        // Whoever reads the serial line keeps the lines of the start; only a page with a secret takes them.
+        let forgets = |text: &[u8]| text.windows(4).any(|w| w == b"\x1b[3J");
+        assert!(!forgets(page::login(size).text()) && !forgets(page::AWAY));
+        assert!(!forgets(page::under_the_login(size, Ink::Wrong, "login incorrect").text()));
+        assert!(forgets(page::CLEAR) && forgets(page::recovery(size, "The words", "", 1, "").text()));
+    }
+}
+
+#[test]
+fn the_words_run_down_the_columns() {
+    let mut m = on((80, 24), &GOOD);
+    assert!(run(&mut m));
+    let page = m.pages.iter().find(|p| p.iter().any(|l| l.contains('╭'))).unwrap();
+    let row = |n: &str| page.iter().find(|l| l.contains(n)).unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(row(" abandon "), "│ 1 abandon 7 absorb 13 account 19 across │");
+    assert_eq!(row(" absent "), "│ 6 absent 12 accident 18 acquire 24 actual │");
+}
+
+#[test]
+fn what_fails_has_a_page() {
+    for (change, why) in [
+        ((|m| m.begin = Some(6)) as fn(&mut Fake), "Your keys could not be made. Nothing was saved."),
+        (|m| m.commit = None, "This system did not say that it was saved."),
+    ] {
+        let mut m = on((80, 24), &GOOD);
+        change(&mut m);
+        assert!(!run(&mut m));
+        let page = m.pages.last().unwrap().join("\n");
+        assert!(page.contains(why) && page.contains("Press Enter to go on.") && !page.contains("abandon"), "{page}");
+    }
+}
+
+#[test]
+fn a_page_wants_a_screen_with_room() {
+    let ask = |answers: &[(&str, &str)]| {
+        let (mut n, mut pauses) = (0, 0);
+        let size = page::screen(
+            |path, into| {
+                let (winsize, beacon) = answers[(n / 2).min(answers.len() - 1)];
+                n += 1;
+                let text = if path == "/dev/winsize" { winsize } else { beacon };
+                into[..text.len()].copy_from_slice(text.as_bytes());
+                text.len()
+            },
+            |_| pauses += 1,
+        );
+        (size, pauses)
+    };
+    assert_eq!(ask(&[("winsize 128 36\n", "beacon cells\n")]), (Some((128, 36)), 0));
+    for least in ["winsize 80 24\n", "winsize 79 24\n", "winsize 80 23\n", "winsize 65535 24\n"] {
+        let wanted = match least { "winsize 80 24\n" => Some((80, 24)), "winsize 65535 24\n" => Some((65535, 24)), _ => None };
+        assert_eq!(ask(&[(least, "beacon cells\n")]), (wanted, 0), "{least}");
+    }
+    // The renderer is there, its picture comes later, or never.
+    let late = [("winsize 0 0\n", "beacon cells\n"), ("winsize 0 0\n", "beacon rich\n"), ("winsize 90 30\n", "beacon cells\n")];
+    assert_eq!(ask(&late), (Some((90, 30)), 2));
+    assert_eq!(ask(&late[..1]), (None, 250));
+    for line in ["beacon none\n", "", "beac"] {
+        assert_eq!(ask(&[("winsize 0 0\n", line)]), (None, 0), "{line:?}");
+    }
+    for no in ["", "winsize 80\n", "winsize x 24\n", "80 128 36\n", "winsize 80 70000\n"] {
+        assert_eq!(ask(&[(no, "beacon none\n")]), (None, 0), "{no:?}");
+    }
+}
+
+/// The recovery's pages at the login, and the word that another program has the keyboard.
+#[test]
+fn a_page_of_the_recovery() {
+    for size in SIZES {
+        let mut vt = Vt::new(size.0, size.1);
+        let page = page::recovery(size, "A text.", "A hint.", 2, "The two are not the same.");
+        vt.feed(page.text());
+        vt.feed(&page.prompt(0, Ink::Plain, "new passphrase: "));
+        let last = page.prompt(1, Ink::Plain, "the same once more: ");
+        // What was typed in a place before goes with the next prompt there.
+        vt.feed(&page.prompt(1, Ink::Plain, "word 13 and on: "));
+        vt.feed(b"these words were typed before");
+        vt.feed(&last);
+        let (stood, at) = (rows(&vt), (vt.cx, vt.cy));
+        vt.feed(&page::over(&last, Ink::Wrong, "Another program is reading the keyboard. Nothing is changed yet."));
+        assert_eq!((vt.cx, vt.cy), at, "the answer still follows its prompt");
+        let now = rows(&vt);
+        let other: Vec<_> = (0..size.1).filter(|&r| now[r] != stood[r]).collect();
+        assert_eq!(other, [at.1 - 1], "{size:?}");
+        assert_eq!(
+            picture(&now).split_once("\n\n").unwrap().1,
+            "A new passphrase, by your recovery phrase\n\nA text.\nA hint.\n\nnew passphrase:\n\
+             Another program is reading the keyboard. Nothing is changed yet.\nthe same once more:\n\n\
+             The two are not the same.\n"
+        );
     }
 }

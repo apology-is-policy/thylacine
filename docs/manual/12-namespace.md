@@ -65,6 +65,48 @@ removes the first in search order; repeat it to remove the others. The original
 directory is never removed by `unmount`, and files created in a layer are not
 deleted when the layer is unbound.
 
+### Use a file of your own in place of one of the system's
+
+The files that come with the system are on a disk that nothing can write to. In
+`/lib`, `/etc`, `/manual` and `/deck`, and in the system's directories below
+`/lib` and `/etc`, that disk is joined with the machine's own storage, which is
+searched first: a file of yours there is found in place of the system's file of
+the same name, by every user and every program. Creating one takes the `dac`
+capability, described in Imperium and secure attention.
+
+Such a file can make other users run a command. The layout
+`/lib/halcyon/layouts/default` opens the session of every user who has no
+`~/lib/halcyon.rc`, and the commands in it run as that user, whose home is open
+by then. `/lib/beacon/verbs` holds the commands that menus offer to every user.
+Read a file of another origin before you put it in front.
+
+This replaces the commands offered on objects, which are listed in
+`/lib/beacon/verbs`. Make a copy in your home and edit it:
+
+```sh
+cp /lib/beacon/verbs ~/verbs
+nora ~/verbs
+```
+
+Then open an elevated shell, copy the file beside the system's under a new name,
+and rename it:
+
+```sh
+imperium dac
+cp ~/verbs /lib/beacon/verbs.new
+mv /lib/beacon/verbs.new /lib/beacon/verbs
+exit
+```
+
+The rename is what puts the file in front. Writing to `/lib/beacon/verbs` itself
+opens the system's file and fails with `read-only file system`. A program that
+reads the file only when it starts uses the new one from its next start. The
+file belongs to `system` and stays across restarts and updates of the system.
+
+To return to the system's file, remove yours from an elevated shell with
+`rm /lib/beacon/verbs`. A second `rm` fails with `read-only file system`,
+because the name then stands for the system's file.
+
 ### See what is bound
 
 `ns` lists the shell's mounts and binds, one entry each, with the name that was
@@ -96,6 +138,14 @@ Both take the same options:
 
 `-b` and `-a` cannot be combined. `-c` can be used alone or with either of them,
 as `-bc` or `-ac`. Options precede the operands, and `--` ends them.
+
+`bind -c dir dir` binds a directory on itself, so that it takes the creates of a
+union that is made there afterwards: after `bind -a other dir` a new file in
+`dir` is made in `dir` itself and hides a file of the same name in `other`.
+Removing it brings the other one back. Any other bind of a directory on itself
+is refused. This holds for a directory on which nothing is mounted. Where
+something is, `dir` as the source means the first of what is mounted there, and
+`bind -c` leaves only that; `ns` shows what is mounted.
 
 Both names must already exist; `bind` never creates `old`. A relative name is
 resolved against the shell's current directory, where `..` removes the
@@ -182,18 +232,21 @@ that opened the connection, or its own identity when it relays requests for
 others. The kernel therefore admits a create through a connection only from one
 of the connection's two ends, the identity that opened it and the service that
 posted it, and refuses any other identity's create with `EACCES`. The refusal
-holds even in a directory whose mode would allow the create, and for a shell
-holding elevated capabilities from Imperium as well: those capabilities
-override the permission checks on existing files and leave this rule
-unchanged.
+holds even in a directory whose mode would allow the create.
+
+A shell that holds `dac` from `imperium` may also create through a connection
+that the system both opened and posted, unless it leads to another machine. The
+new file then belongs to `system`. In another user's home the create is refused
+to such a shell as well, because the home's service would record the file as
+that user's.
 
 A new file or directory belongs to the group of the directory it is created
 in, not to the creating user's primary group, as on Plan 9 and BSD. Files that
 any member creates in a directory that belongs to a shared group therefore
 belong to that group. Through a remote mount the host assigns the group instead.
 
-The system's disk is one connection, opened and posted by the system, so every
-user's create there is refused. A user's home is served by a per-user service
+The system's disk is one connection, opened and posted by the system, so a
+user's create there is refused without that authority. A user's home is served by a per-user service
 that runs as that user and posts the home; login opens the connection as the
 system, so the home's two ends are the system and the user, and the user's
 creates there are admitted and recorded as the user's. The `/tmp` that the shell

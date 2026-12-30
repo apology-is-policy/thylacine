@@ -713,14 +713,15 @@ fn read_layout_file(home: &str, name: &str) -> Option<(String, String)> {
 
 /// The placeholder: a surface minted on the tool's session and created at
 /// focus, so the compositor's own placement (host(): split the focused
-/// leaf) hands the tool a leaf it owns. Destroyed once the skeleton stands.
+/// leaf) hands the tool a leaf it owns. It reads no keys: a `quiet` one leaves
+/// them where they are. Destroyed once the skeleton stands.
 struct Placeholder {
     ctl: i64,
     surface: u32,
 }
 
 impl Placeholder {
-    fn create(tap: &Tap) -> Option<Placeholder> {
+    fn create(tap: &Tap, quiet: &str) -> Option<Placeholder> {
         let ctl = tap.open_rel("surface/new", T_ORDWR);
         if ctl < 0 {
             eprintln!("halcyon: surface/new: {}", ctl);
@@ -743,7 +744,7 @@ impl Placeholder {
                 return None;
             }
         };
-        let mut cmd = format!("create {} {}", PLACEHOLDER_W, PLACEHOLDER_H);
+        let mut cmd = format!("create {} {}{}", PLACEHOLDER_W, PLACEHOLDER_H, quiet);
         let rc = tapestry::send_funded(ctl, PLACEHOLDER_W, PLACEHOLDER_H, &mut cmd);
         if rc < 0 {
             eprintln!("halcyon: placeholder create refused ({})", rc);
@@ -819,10 +820,13 @@ fn layout_restore(name: &str) -> i64 {
     // -- the environment's own (the console, or the session's shell), whose
     // saved position the built part is arranged around.
     let anchor_tile = tap.dump().and_then(|d| d.focused);
+    // A layout that was saved with the focus on the environment's tile (the welcome's shell) leaves it there the
+    // whole time: who types while it is built types into the shell, and not into a pane that nothing reads yet.
+    let quiet = if layout::active_is_env(&saved) { " nofocus" } else { "" };
 
     // 1. The placeholder lands beside the focused tile (the console): its
     //    leaf is the one tile this session may split.
-    let ph = match Placeholder::create(&tap) {
+    let ph = match Placeholder::create(&tap, quiet) {
         Some(p) => p,
         None => return 1,
     };
@@ -846,7 +850,7 @@ fn layout_restore(name: &str) -> i64 {
     //    where the tree grows (and the placeholder's later removal leaves
     //    exactly the tree -- skeleton::anchor_split picks the direction).
     let m0 = skeleton::anchor_split(&tree, outer);
-    let rc = tap.verb(&format!("split {} {}", l1, m0.verb()));
+    let rc = tap.verb(&format!("split {} {}{}", l1, m0.verb(), quiet));
     if rc < 0 {
         eprintln!("halcyon: split of the placeholder's pane refused ({})", rc);
         return 1;
@@ -871,7 +875,11 @@ fn layout_restore(name: &str) -> i64 {
 
     // 3. The skeleton, verb by verb, each result checked against the dump.
     let plan = skeleton::plan(&tree, Some(m0.mode()));
-    let leaf_ids = match build(&plan, anchor, prev, |cmd| tap.verb(cmd), || tap.dump()) {
+    let verb = |cmd: &str| match cmd.starts_with("split ") {
+        true => tap.verb(&format!("{}{}", cmd, quiet)),
+        false => tap.verb(cmd),
+    };
+    let leaf_ids = match build(&plan, anchor, prev, verb, || tap.dump()) {
         Ok(ids) => ids,
         Err(e) => {
             match e {
@@ -902,7 +910,7 @@ fn layout_restore(name: &str) -> i64 {
     //     past what was built (the welcome's tour-left, shell-right shape).
     if layout::anchor_last(&saved) {
         if let Some(f) = anchor_tile {
-            place_anchor_last(&tap, f);
+            place_anchor_last(&tap, f, !quiet.is_empty());
         }
     }
 
@@ -980,6 +988,10 @@ fn layout_restore(name: &str) -> i64 {
     //    child's first open), then replay the saved focus over the tiles
     //    that arrived -- a leaf that stayed empty is nobody's to focus.
     let landed = wait_landed(&tap, &spawned);
+    // The saved focus on the environment's tile is no focus to replay: that tile
+    // had the keys all along, or the person went to another meanwhile. Whichever
+    // has them now keeps them.
+    let keeps = tap.dump().and_then(|d| d.focused).filter(|_| !quiet.is_empty());
     let mut last_focus: Option<u32> = None;
     for f in &plan.focus {
         let id = match leaf_ids[*f] {
@@ -994,13 +1006,9 @@ fn layout_restore(name: &str) -> i64 {
             last_focus = Some(id);
         }
     }
-    // The saved focus on the environment's tile: hand it back to the anchor
-    // (the welcome leaves the user at the shell prompt, not on the tour).
-    if layout::active_is_env(&saved) {
-        if let Some(f) = anchor_tile {
-            if tap.verb(&format!("focus {}", f)) >= 0 {
-                last_focus = Some(f);
-            }
+    if let Some(f) = keeps {
+        if last_focus.is_none() || tap.verb(&format!("focus {}", f)) >= 0 {
+            last_focus = Some(f);
         }
     }
     if let Some(id) = last_focus {
@@ -1039,8 +1047,9 @@ fn layout_restore(name: &str) -> i64 {
 /// H-4d: move the anchor tile `f` past every sibling the build put after
 /// it, one `move` per step, each verified against the dump. The environment's
 /// tile on the console path is not ours to move (E_PERM): said once, the
-/// built part then stays after it, as before.
-fn place_anchor_last(tap: &Tap, f: u32) {
+/// built part then stays after it, as before. A move takes the focus along; with
+/// `quiet` it goes back to the tile that had it, if a person went to another one.
+fn place_anchor_last(tap: &Tap, f: u32, quiet: bool) {
     for _ in 0..layout::MAX_NODES {
         let dump = match tap.dump() {
             Some(d) => d,
@@ -1069,6 +1078,9 @@ fn place_anchor_last(tap: &Tap, f: u32) {
                 rc
             );
             return;
+        }
+        if let Some(had) = dump.focused.filter(|&had| quiet && had != f) {
+            tap.verb(&format!("focus {}", had));
         }
         let after = tap
             .dump()

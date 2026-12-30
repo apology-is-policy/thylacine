@@ -680,6 +680,7 @@ dependencies = [
  "corvus",
  "corvus-crypto",
  "libthyla-rs",
+ "vt",
 ]
 
 [[package]]

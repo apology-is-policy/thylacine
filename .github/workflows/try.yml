@@ -1,0 +1,59 @@
+# THROWAWAY: not to land. The Mac app's tests, and keymap.py: macOS's own layouts, and a change of layout.
+name: aux-app
+on:
+  push:
+    branches: ['try/aux-app**']
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: 1.97.1
+  CARGO_INCREMENTAL: 0
+  HOMEBREW_NO_AUTO_UPDATE: 1
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: the app type-checks, with and without its tests
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal -t aarch64-apple-darwin > "$RUNNER_TEMP/rust" 2>&1 || { tail -n 5 "$RUNNER_TEMP/rust"; exit 1; }
+          python3 -B tools/patch-crates.py
+          cd macrunner/app
+          cargo check --locked --target aarch64-apple-darwin 2>&1 | grep -v Compiling | tail -n 60; r=${PIPESTATUS[0]}
+          cargo check --locked --tests --target aarch64-apple-darwin 2>&1 | grep -v Compiling | tail -n 60; q=${PIPESTATUS[0]}
+          echo "check: $r $q"; [ "$r$q" = 00 ]
+  mac:
+    name: ${{ matrix.g.name }}
+    runs-on: ${{ matrix.g.on }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        g:
+          - {name: app-15, on: macos-15}
+          - {name: app-26, on: macos-26}
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal -t aarch64-unknown-none > "$RUNNER_TEMP/rust" 2>&1 || { tail -n 5 "$RUNNER_TEMP/rust"; exit 1; }
+          rustc --version; sw_vers -productVersion; xcrun --show-sdk-version; uname -m
+          python3 -B tools/patch-crates.py
+          brew install qemu > "$RUNNER_TEMP/brew" 2>&1 || { tail -n 20 "$RUNNER_TEMP/brew"; exit 1; }
+          qemu-system-aarch64 --version | head -n 1; qemu-system-aarch64 -display help
+      - name: the app's tests
+        run: |
+          cd macrunner/app; cargo test --release --locked > "$RUNNER_TEMP/tests" 2>&1 || { tail -n 40 "$RUNNER_TEMP/tests"; exit 1; }; grep 'test result' "$RUNNER_TEMP/tests"; cargo build --release --locked 2>&1 | tail -n 2
+      - name: the layouts of macOS through the app, and the guest's own parser
+        run: |
+          python3 -I macrunner/app/test/keymap.py macrunner/app/target/release/thylacine-mac
+      - name: the clipboard's outside test still runs
+        if: always()
+        run: |
+          python3 -I macrunner/app/test/snarf.py macrunner/app/target/release/thylacine-mac 2>&1 | tail -n 5; exit ${PIPESTATUS[0]}
+      - name: the person goes to another layout
+        if: always()
+        run: |
+          bash macrunner/app/test/headless.sh layout
