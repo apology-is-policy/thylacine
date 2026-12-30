@@ -1485,6 +1485,7 @@ void test_cons_poll_deferred_wake(void); // LS-8a
 void test_cons_mgr_hold_defers_consumption(void); // #187
 void test_cons_termios_default(void);            // LS-8b
 void test_cons_cook_canonical_line(void);        // LS-8b
+void test_cons_erase_takes_a_letter(void);
 void test_cons_cook_echo_off_no_output(void);    // LS-8b
 void test_cons_cook_isig_toggle(void);           // LS-8b
 void test_cons_cook_icrnl(void);                 // LS-8b

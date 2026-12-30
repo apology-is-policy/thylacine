@@ -22,10 +22,10 @@ fixture = fixture.replace('../../usr/', str(ROOT/'usr')+'/')
 source = (ROOT/'usr/tapestryd/src/interaction.rs').read_text()
 results = []
 unstated = []     # faults that no assertion of their test names
-def run(name, body, selected=None, negative=False):
+def run(name, body, selected=None, negative=False, beside=()):
     src = out/(name+'.rs'); src.write_text(body)
     binary = out/(name+'-test')
-    r = subprocess.run(['rustc','--edition=2021','--test',str(src),'-o',str(binary)], capture_output=True, text=True)
+    r = subprocess.run(['rustc','--edition=2021','--test',str(src),'-o',str(binary),*beside], capture_output=True, text=True)
     (out/(name+'-compile.log')).write_text(r.stdout+r.stderr)
     assert r.returncode == 0, f'{name}: compilation failed'
     r = subprocess.run([str(binary)]+([selected,'--exact'] if selected else []), capture_output=True, text=True)
@@ -51,7 +51,7 @@ given = method_of(server, '    fn push_key(')+method_of(server, '    fn push_btn
 assert server.count('self.interaction_touched(') == 2 and given.count('self.interaction_touched(') == 2, 'something else counts as a press'
 assert server.count('self.push_key(') == server.count('self.push_key(n, code, value, rune, mods);') == 2, 'a key is handed on as another event'
 PRESS = '''#![allow(dead_code)]
-mod tapestryd { #[path = "KEYMAP"] pub mod keymap; }
+mod tapestryd { pub use lictor::keymap; }
 const TEV_KEY: u16 = 1;
 const TEV_PTR_BTN: u16 = 2;
 struct Tevent { kind: u16, code: u16, value: u32, rune: u32, mods: u16, flags: u16, tick: u64 }
@@ -80,16 +80,23 @@ fn a_press_of_a_key_or_a_button_counts_and_nothing_else() {
         assert_eq!((c.touched.len(), c.given), (pressed as usize, 1), "a button, {pressed}");
     }
 }
-'''.replace('KEYMAP', str(ROOT/'usr/lictor/src/keymap.rs'))
+'''
+# The keymap reads the layouts, and the layouts the keymap: the two as the crate that they are of.
+keys = out/'keys.rs'
+keys.write_text('#![allow(dead_code)]\nextern crate alloc;\n'+''.join(f'#[path = "{ROOT}/usr/lictor/src/{m}.rs"] pub mod {m};\n' for m in ('keymap', 'layout')))
+r = subprocess.run(['rustc','--edition=2021','--crate-type=rlib','--crate-name=lictor',str(keys),'-o',str(out/'liblictor.rlib')], capture_output=True, text=True)
+(out/'keys-compile.log').write_text(r.stdout+r.stderr)
+assert r.returncode == 0, 'the keymap and the layouts: compilation failed'
+KEYS = ('--extern', f'lictor={out}/liblictor.rlib')
 counts = 'a_press_of_a_key_or_a_button_counts_and_nothing_else'
-run('press', PRESS.replace('GIVEN', given))
+run('press', PRESS.replace('GIVEN', given), beside=KEYS)
 for name, old, new in (
  ('press-chord', ' && !tapestryd::keymap::is_modifier(code)', ''),
  ('press-repeat', 'if value == 1 &&', 'if value != 0 &&'),
  ('press-release', 'if pressed {', 'if true {'),
 ):
     assert given.count(old) == 1, (name, given.count(old))
-    run(name, PRESS.replace('GIVEN', given.replace(old, new)), counts, True)
+    run(name, PRESS.replace('GIVEN', given.replace(old, new)), counts, True, KEYS)
 main = (ROOT/'usr/tapestryd/src/main.rs').read_text()
 seat = main[main.index('    fn seat_read('):]; seat = seat[:seat.index('\n    }\n')]
 assert seat.count('self.comp.interaction_on_seat(seat.0);') == 2, 'a key can come before its seat is known'

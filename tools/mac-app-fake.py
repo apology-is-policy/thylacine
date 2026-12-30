@@ -3,7 +3,7 @@
 
 It connects to the QEMU chardev socket behind the port `org.thylacine.mac`, speaks the channel
 framing `mac1`, and runs one 9P2000.L session per channel over the tree version 1: `snarf` and an
-empty `folders/`. It is written from 4.4, not from usr/lib/macline, so the guest's driver and this
+empty `folders/`, and beside them `keymap`, whose layout never changes. It is written from 4.4, not from usr/lib/macline, so the guest's driver and this
 file are two readings of the framing and a witness fails where they differ.
 
 Every event it sees goes to --log as one line (`attach n_uname=1001 aname=''`, `snarf set 3 bytes
@@ -34,12 +34,15 @@ O_ACCMODE, O_WRONLY, O_RDWR = 3, 1, 2
 
 QTDIR, QTFILE = 0x80, 0x00
 S_IFDIR, S_IFREG = 0o040000, 0o100000
-ROOT, SNARF, FOLDERS = 1, 2, 3
+ROOT, SNARF, FOLDERS, KEYMAP = 1, 2, 3, 4
 NODES = {
-    ROOT: (QTDIR, S_IFDIR | 0o700, {b"snarf": SNARF, b"folders": FOLDERS}),
+    ROOT: (QTDIR, S_IFDIR | 0o700, {b"snarf": SNARF, b"folders": FOLDERS, b"keymap": KEYMAP}),
     SNARF: (QTFILE, S_IFREG | 0o600, None),
     FOLDERS: (QTDIR, S_IFDIR | 0o700, {}),
+    KEYMAP: (QTFILE, S_IFREG | 0o400, None),
 }
+# The layout of the Mac's keys, which is the system's own for a US keyboard.
+LAYOUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "usr", "lib", "keymap", "us")
 
 
 class Malformed(Exception):
@@ -113,6 +116,7 @@ class Session:
         self.msize = 8192
         self.uid = None
         self.fids = {}  # fid -> {"node", "mode" (None until opened), "snap", "wbuf"}
+        self.waiting = {}  # tag -> the fid whose read of `keymap` waits for another layout
 
     def clunked(self, f, how):
         """A fid's clunk: a write to snarf sets it. `how` heads the record of the hangup's or a
@@ -148,6 +152,10 @@ class Session:
             msg, self.buf = self.buf[:size], self.buf[size:]
             t, tag = msg[4], struct.unpack("<H", msg[5:7])[0]
             try:
+                if self.waits(t, tag, Reader(msg[7:])):
+                    continue
+                for old in self.over(t, Reader(msg[7:])):
+                    out += struct.pack("<IBHI", 11, 7, old, EBADF)
                 rtype, body = self.handle(t, Reader(msg[7:]))
             except ValueError:
                 rtype, body = 7, struct.pack("<I", EPROTO)
@@ -155,6 +163,34 @@ class Session:
                 rtype, body = 7, struct.pack("<I", e.errno)
             out += struct.pack("<IBH", 7 + len(body), rtype, tag) + body
         return out
+
+    def waits(self, t, tag, r):
+        """Whether it is a read of `keymap` from its beginning by a fid that has read it: that one waits
+        for another layout, and here there is none."""
+        if t != 116:
+            return False
+        fid, off = r.u32(), r.u64()
+        f = self.fids.get(fid, {})
+        if f.get("node") != KEYMAP or off != 0 or "snap" not in f:
+            return False
+        self.waiting[tag] = fid
+        self.log("chan %d keymap read waits" % self.chan)
+        return True
+
+    def over(self, t, r):
+        """The tags of the waiting reads that a clunk ends, with an errno. A Tflush ends one without a
+        word, and so does a Tversion."""
+        if t == 108:
+            self.waiting.pop(r.u16(), None)
+        elif t == 100:
+            self.waiting.clear()
+        elif t == 120:
+            fid = r.u32()
+            ends = [tag for tag, of in self.waiting.items() if of == fid]
+            for tag in ends:
+                del self.waiting[tag]
+            return ends
+        return []
 
     def walk(self, fid, newfid, names):
         """The qids of a walk from `fid`; newfid made when every name walked."""
@@ -227,8 +263,8 @@ class Session:
             node = f["node"]
             if NODES[node][0] == QTDIR and acc != 0:
                 raise OSError(EISDIR, "dir")
-            if node == SNARF and acc == O_RDWR:
-                raise OSError(EACCES, "snarf O_RDWR")
+            if node == SNARF and acc == O_RDWR or node == KEYMAP and acc != 0:
+                raise OSError(EACCES, "not both at once, and a layout is read only")
             f["mode"] = acc
             if node == SNARF and acc == O_WRONLY:
                 f["wbuf"] = b""
@@ -239,9 +275,13 @@ class Session:
             f = self.fid(fid)
             if f["mode"] is None or f["mode"] == O_WRONLY:
                 raise OSError(EBADF, "not open for reading")
-            if f["node"] != SNARF:
+            if f["node"] not in (SNARF, KEYMAP):
                 raise OSError(EISDIR, "dir")
-            if off == 0:
+            if f["node"] == KEYMAP and off == 0:
+                with open(LAYOUT, "rb") as layout:
+                    f["snap"] = layout.read()
+                self.log("chan %d keymap read %d bytes" % (self.chan, len(f["snap"])))
+            elif off == 0:
                 f["snap"] = self.state["snarf"]
                 self.log("chan %d snarf read %d bytes" % (self.chan, len(f["snap"])))
             snap = f.get("snap", b"")
@@ -307,7 +347,7 @@ class Session:
         raise OSError(EOPNOTSUPP, "op")
 
     def name(self, node):
-        return {ROOT: "/", SNARF: "snarf", FOLDERS: "folders"}[node]
+        return {ROOT: "/", SNARF: "snarf", FOLDERS: "folders", KEYMAP: "keymap"}[node]
 
 
 class Line:

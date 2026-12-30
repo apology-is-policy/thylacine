@@ -124,6 +124,10 @@ proc probe {cmd final phase} {
     }
 }
 
+# An attach of the person's. The system has two of its own, by which the keys' owners read `keymap`; its
+# principal is this number.
+set ::persons {attach n_uname=(?!4294967294 )([0-9]+) uname='' aname=''}
+
 fake_start
 lc_boot
 # Every boot-time login ran before the prompt, so an attach logged past this mark is the session's.
@@ -143,7 +147,7 @@ lc_within $lc_cmd_timeout {
     eof                   { lc_fail "unexpected EOF at id" }
 }
 lc_step "michael is principal $me"
-set att [fake_wait $login_mark {attach n_uname=([0-9]+) uname='' aname=''} 10 "the attach newns made at login"]
+set att [fake_wait $login_mark $::persons 10 "the attach newns made at login"]
 regexp {n_uname=([0-9]+)} $att - sess
 if {$sess != $me} {
     lc_fail "the session's attach carried principal $sess; id says michael is $me"
@@ -182,15 +186,15 @@ if {![string match "*snarf read [string length $::mac_text] bytes: $::mac_text*"
 if {![regexp {snarf owner uid=([0-9]+) gid=([0-9]+)} $out - ouid ogid]} {
     lc_fail "the probe printed no owner: $out"
 }
-set att [fake_wait $mark {attach n_uname=([0-9]+) uname='' aname=''} 10 "the session's attach"]
+set att [fake_wait $mark $::persons 10 "the session's attach"]
 regexp {n_uname=([0-9]+)} $att - nuname
 if {$ouid != $me || $ogid != $me || $nuname != $me} {
     lc_fail "ownership: id says $me, the stat says $ouid:$ogid, the attach carried $nuname -- all three must agree"
 }
 lc_pass "ls-mac-line: the attach carried michael's principal ($me) and every file shows it as owner"
 # `chan N snarf set` is a clunk's commit; a hangup's reads `chan N hangup: snarf set`.
-fake_wait $mark {chan [0-9]+ snarf set 14 bytes 'from-the-guest'} 10 "the guest's write reached the Mac, set at its clunk"
-fake_wait $mark {close chan [0-9]+} 10 "the probe's connection closed its channel"
+set wrote [fake_wait $mark {chan [0-9]+ snarf set 14 bytes 'from-the-guest'} 10 "the guest's write reached the Mac, set at its clunk"]
+fake_wait $mark "close chan [lindex $wrote 1]\$" 10 "the probe's connection closed its channel"
 lc_pass "ls-mac-line: snarf read the Mac's text and a write set it; O_RDWR refused; folders/ empty"
 # As the Operator's Manual has it: the shell's own redirection, which asks for a file to be made or emptied.
 set mark [fake_count]

@@ -138,6 +138,7 @@ pub mod territory;
 pub mod thread;
 pub mod time;
 pub mod torpor;
+pub mod utf8;
 pub mod weft;
 
 // =============================================================================
