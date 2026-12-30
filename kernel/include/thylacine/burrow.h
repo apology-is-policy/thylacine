@@ -215,8 +215,8 @@ struct Burrow {
     // against concurrent ref/unref/{acquire,release}_mapping from sibling
     // threads of a multi-threaded Proc. Plain spin_lock (process-context only,
     // never from IRQ -- matches p->as->lock). KP_ZERO at create inits it
-    // unlocked (SPIN_LOCK_INIT == {0}). A leaf lock: burrow_free_internal runs
-    // OUTSIDE it. Lock order (with #844): handle-table lock -> v->lock (a
+    // unlocked (SPIN_LOCK_INIT == {0}). burrow_free_internal runs OUTSIDE it, and
+    // nothing is taken under it but what a wakeup takes (capacity_spare_moved). Lock order (with #844): handle-table lock -> v->lock (a
     // handle_get/dup acquire is under the table lock); never the reverse.
     spin_lock_t    lock;
     int            handle_count;   // open handles to this BURROW (under lock)
@@ -269,6 +269,9 @@ struct Burrow {
     // FILE: an entry of the image cache names this Burrow (image.c, with the entry). Its
     // handle reference is the cache's, so a free meanwhile is another's drop too many.
     bool              cached;
+    // FILE: the pages counted as spare in the pool (capacity_spare_moved): all that are resident
+    // while nobody but the cache holds this Burrow, else none. Under v->lock.
+    u32               spare;
     u64               file_offset;  // FILE: segment base byte offset in the backing file
     // #194 (I-32): bytes in the backing file, sampled ONCE when the Burrow is
     // created (image_lookup_or_create stamps it from the caller's stat; the

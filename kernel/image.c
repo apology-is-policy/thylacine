@@ -400,6 +400,15 @@ int image_cache_live_count_for_test(void) {
     return n;
 }
 
+u32 image_cache_idle_pages_for_test(void) {
+    u32 n = 0;
+    spin_lock(&g_image_lock);
+    for (int i = 0; i < IMAGE_CACHE_MAX; i++)
+        if (g_image[i].used && burrow_idle(g_image[i].burrow)) n += burrow_image_resident_count(g_image[i].burrow);
+    spin_unlock(&g_image_lock);
+    return n;
+}
+
 int image_cache_evict_idle_for_test(void) {
     struct Burrow *victims[IMAGE_CACHE_MAX];
     int nv = 0;

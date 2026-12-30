@@ -117,7 +117,17 @@ u32  capacity_pool_charged(void);   // user pages allocated and not yet freed, e
 u64  capacity_pool_aside(void);     // of those, what pages_set_aside took off its account for good
 struct pressure;
 struct pressure *capacity_pressure(void);   // the pool's level; judged under the account tree's lock
-const u64 *capacity_pool_count(void);       // what capacity_pool_charged reads, for that judgement
+
+// Of the charged pages, those that a cache holds and gives back when the pool asks
+// (capacity_set_reclaim): what users' 9P sessions have cached, and the images that no program
+// maps. They are charged, and in nobody's way. What a program may still have, and how near the
+// pool is to its end, goes by the others: capacity_pool_taken.
+u32  capacity_pool_spare(void);
+u32  capacity_pool_taken(void);
+void capacity_judge(void);                  // the pool's level afresh, under the account tree's lock
+// Some that were `was` are `now`, with no page allocated or freed. Any lock may be held but a run
+// queue's and the account tree's.
+void capacity_spare_moved(u32 was, u32 now);
 u32  capacity_reserve_pages(void);  // the TCB reserve
 
 // A user allocation: charged to the pool (refused past it unless `exempt`),
@@ -133,7 +143,10 @@ struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
 // The same from what is free now, for a cache: never exempt, and a refusal reclaims
 // nothing and counts as none on `sponsor`. A caller may hold a spinlock, so no limit is
 // asked: where one is set, on `sponsor` or above it, there is nothing to have.
-struct page *alloc_user_pages_spare(struct MemoryAccount *sponsor, unsigned order, unsigned flags);
+struct page *alloc_user_pages_at_hand(struct MemoryAccount *sponsor, unsigned order, unsigned flags);
+// One page of those, for a cache that gives it back when the pool asks: spare from its first
+// moment to its free.
+struct page *alloc_user_cache_page(struct MemoryAccount *sponsor);
 
 // Single pages for a caller that must have all of them or none: `n` are asked of the
 // sponsor's limits and of the pool in one step, and then taken one by one. Refused, nobody
@@ -178,11 +191,11 @@ static inline void user_stock_put(struct user_stock *s, struct page *pg, bool ow
 // Kernel data that a user pays for: `bytes` rounded up to 2^n pages of the pool, on
 // `sponsor`. The first for a caller that may hold a spinlock: NULL where a limit is set, as
 // above. The second asks the limits, and its caller holds no lock that account_admit's may
-// not. `spare`: from what is free now, as above; else a refusal reclaims first, and `exempt`
+// not. `at_hand`: from what is free now, as above; else a refusal reclaims first, and `exempt`
 // is never refused by the pool. None sleeps. free_user_bytes takes the same `bytes`; NULL is
 // nothing.
 void *alloc_user_bytes(struct MemoryAccount *sponsor, size_t bytes, unsigned flags,
-                       bool spare, bool exempt);
+                       bool at_hand, bool exempt);
 void *alloc_user_bytes_asking(struct MemoryAccount *sponsor, size_t bytes, unsigned flags, bool exempt);
 void free_user_bytes(void *at, size_t bytes);
 

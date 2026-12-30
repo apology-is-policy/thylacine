@@ -84,9 +84,15 @@ table lists it as a trigger surface in its own right.
   `capacity_within_size` offer the CPU after each step of the reclaim, which may give one page, and stop there for a thread
   that is to die (`capacity_reclaim_in_turn`, S29-710; `weft.reclaim_stops_for_a_death`). `capacity_charge_now(npages)` is one try
   that reclaims nothing, for a caller that holds the account tree's lock, whose release tells of the pressure.
-- `alloc_user_pages_spare(order, flags)` — the same for a cache that can do
+- `alloc_user_pages_at_hand(order, flags)` (until 2026-12-28 `_spare`, a word that means something else now) — the same for a cache that can do
   without: never exempt, and a refusal reclaims nothing, so the caller may hold a
   spinlock ([[sub-kernel-larder]], a user's session).
+- `alloc_user_cache_page(sponsor)` — one such page that the cache gives back when the pool asks. It is
+  counted as spare from its first moment to its free ("What a cache gives back" below).
+- `capacity_pool_spare()`, `capacity_pool_taken()` (charged less spare), `capacity_judge()` (the pool's level
+  afresh, under the account tree's lock) and `capacity_spare_moved(was, now)`, for pages that become spare, or
+  stop being so, with nothing allocated or freed ([[sub-kernel-burrow]]). The last may tell of the pressure, so
+  any lock may be held but a run queue's and the tree's.
 - `capacity_charge(npages, exempt)` / `capacity_uncharge(npages)` -- the
   pool's charge alone, for user-owned kernel memory that is not a user page
   (thread-model C6: a non-kproc thread's stack block and slot,
@@ -265,6 +271,22 @@ refused, its block can be. Witnesses: `phys.idle_memory_goes_for_a_block`, for a
 device memory, and that a cache's page, `KP_NOWAIT` and an impossible order ask for nothing;
 `phys.a_block_that_cannot_be_made_is_given_up` for both bounds.
 
+**What a cache gives back** (S29-747, 2026-12-28). `g_user_pool_charged` has every user page, those too that the
+reclaim steps would return. `g_user_pool_spare` counts these: a Larder's pages by `PG_SPARE` on the page, an idle
+image's by `Burrow.spare`. The pool's level, its thresholds and the room that a query answers go by the
+difference, `pool_taken`; what the pool admits still goes by the charged pages, after a reclaim.
+
+Both counts are sequentially consistent, and whoever moves one reads the other after it. So the later of
+two movers sees what both have done. `alloc_user_cache_page` counts the page as spare and then charges it, and
+`free_pages` counts it off the spare ones before the charge goes: in either the look at the thresholds
+comes last, and finds the pool as it was. A page that the pool refuses is taken off the spare count again
+with a look of its own, because in between it hid one page from everybody else's.
+
+Witnesses: `pressure.what_a_cache_holds_is_not_taken` (48 pages, 24 short of a WARNING, with a program's 48
+as the control), `pressure.a_caches_page_tells_nobody` (to the page beside both thresholds, and the refusal),
+`pressure.pages_that_become_spare_are_told`, and `account.blocks_that_exist_are_the_ledger`, which walks every
+frame and every idle image and compares their number with the count.
+
 **Kernel data that a user pays for.** `alloc_user_bytes(sponsor, bytes, flags, spare, exempt)`
 and `free_user_bytes` give a block of the pool by its size in bytes and its address in the direct
 map, on the account named: a Larder's tables and pages on the system cache account
@@ -362,8 +384,8 @@ address space's lock, a Loom close under another's, a reap under none),
 which is why the charge rides the PAGE (`PG_USER`) and not a caller's
 counter. Since MM-3a both CASes are sequentially consistent, and what each leaves is compared with a
 threshold of the pool's level (`capacity_pressure`), which [[sub-kernel-accounts]] judges and tells of.
-The judgement reads the counter through `capacity_pool_count`, as it reads an account's, and so the counter is a
-u64, although `pool_charge` never lets it past what a u32 holds.
+`capacity_judge` gives the judgement both counters, the charged and the spare pages, and it reads them as it reads an
+account's. So they are u64, although `pool_charge` never lets the first past what a u32 holds.
 
 ## Invariants enforced
 
