@@ -341,6 +341,9 @@ void test_territory_mount_covered_reposition(void);   // Plan 9 unions
 void test_territory_mount_covered_leaves_with_last(void);   // Plan 9 unions
 void test_territory_mount_covered_needs_two_slots(void);   // Plan 9 unions
 void test_territory_mount_covered_self_mount_refused(void);   // Plan 9 unions
+void test_territory_mount_own_entry(void);   // Plan 9 unions
+void test_territory_mount_own_entry_stays(void);   // Plan 9 unions
+void test_territory_mount_own_entry_format_ns(void);   // Plan 9 unions
 void test_territory_mount_covered_clone(void);   // Plan 9 unions
 void test_territory_mount_covered_noexec_scoped(void);   // Plan 9 unions
 void test_territory_mount_covered_format_ns(void);   // Plan 9 unions
@@ -1882,6 +1885,7 @@ void test_stalk_union_covered_walk(void);
 void test_stalk_union_covered_after(void);
 void test_stalk_union_covered_readdir(void);
 void test_stalk_union_covered_create(void);
+void test_stalk_union_own_create(void);
 void test_stalk_union_covered_unmount(void);
 void test_stalk_union_covered_dissolved(void);
 void test_stalk_union_covered_holder(void);
@@ -3453,6 +3457,7 @@ void test_dev9p_wstat_times_permission(void);
 void test_dev9p_wstat_spoor_private(void);
 void test_dev9p_wstat_errnos(void);
 void test_dev9p_create_admits_session_ends(void);
+void test_dev9p_create_admits_authority_on_system(void);
 void test_dev9p_create_into_a_file_is_enotdir(void);
 void test_dev9p_create_refuses_invalid_principal(void);
 void test_dev9p_create_refusal_keeps_eexist(void);
