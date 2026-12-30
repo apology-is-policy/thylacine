@@ -6,7 +6,7 @@ title: "The page allocator — phys bootstrap, buddy, per-CPU magazines"
 code: ["mm/phys.c", "mm/phys.h", "mm/rammap.c", "mm/rammap.h", "mm/ramtree.c", "mm/ramtree.h", "mm/buddy.c", "mm/buddy.h", "mm/magazines.c", "mm/magazines.h", "kernel/include/thylacine/page.h", "kernel/test/test_phys.c", "tools/test-ram-map.py", "tools/host-tests/ram-map.c", "tools/test-board-ram.py", "tools/test-ram-trees.py", "tools/host-tests/board-ram.c"]
 audit: hard
 guarded-by: [inv-i32]
-validated-by: [gate-smp, spec-capacity, gate-magazines-tsan]
+validated-by: [gate-smp, spec-capacity, spec-pool-counts, gate-magazines-tsan]
 locks: [lock-buddy-zone, lock-magazine-set]
 created: 2026-08-01
 updated: 2026-12-30
@@ -286,18 +286,24 @@ Not bounded is how often. A block of up to 2 MiB that cannot be made costs other
 the caller nothing that it keeps: on a host with the kernel's files one call every 10 ms, 1 % of a CPU, kept a reader of
 a file from ever finding a page of it (review RRRR). It takes a machine that has no free block of that size.
 
-**What a cache gives back** (S29-747, 2026-12-28). `g_user_pool_charged` has every user page, those too that the
-reclaim steps would return. `g_user_pool_spare` counts these: a Larder's pages by `PG_SPARE` on the page, an idle
-image's by `Burrow.spare`. The pool's level, its thresholds and the room that a query answers go by the
-difference, `pool_taken`; what the pool admits still goes by the charged pages, after a reclaim.
+**What a cache gives back** (S29-747, 2026-12-28; one word since 2026-12-30). `g_user_pool` is two counts of 32 bits in one word. The low
+half has every user page, those too that the reclaim steps would return. The high half counts these: a Larder's pages
+by `PG_SPARE` on the page, an idle image's by `Burrow.spare`. The pool's level, its thresholds and the room that a query answers go by the
+difference (`pressure_less_spare`, `capacity_pool_taken`); what the pool admits still goes by the charged pages, after a reclaim.
 
-Both counts are sequentially consistent, and whoever moves one reads the other after it. So the later of
-two movers sees what both have done. `alloc_user_cache_page` counts the page as spare and then charges it, and
-`free_pages` counts it off the spare ones before the charge goes: in either the look at the thresholds
-comes last, and finds the pool as it was. A page that the pool refuses is taken off the spare count again
-with a look of its own, because in between it hid one page from everybody else's.
+A cache's page comes and goes in both halves with one compare-and-swap (`pool_take` and `pool_uncharge` with `spare`), so the
+difference never moves for it. An image's first or last user moves the high half alone (`capacity_spare_moved`), by a sum that
+wraps around within it. Whoever moves the word compares with the thresholds what his own step left. The steps
+have one order, so the later of two that cross a threshold together meets it.
 
-Witnesses: `pressure.what_a_cache_holds_is_not_taken` (48 pages, 24 short of a WARNING, with a program's 48
+They were two words at first, each moved after the other, and a page was between them for a moment. A look answered then a page too many or
+too few: of 487 million looks beside three CPUs whose cached pages came and went, with this file on a host, 23.6 million found
+too much taken and 35.3 million too little, and with the one word none of 696 million. And a request could be refused with a page on its way back
+([[spec-pool-counts]]).
+
+Witnesses: `phys.a_caches_page_is_never_taken` (what each step of the thread's own adds to what is taken, with a program's page as the
+control, and with a machine that has no page), `phys.a_look_is_of_one_moment` (a cache's page that comes behind a look's first read),
+`pressure.what_a_cache_holds_is_not_taken` (48 pages, 24 short of a WARNING, with a program's 48
 as the control), `pressure.a_caches_page_tells_nobody` (to the page beside both thresholds, and the refusal),
 `pressure.pages_that_become_spare_are_told`, and `account.blocks_that_exist_are_the_ledger`, which walks every
 frame and every idle image and compares their number with the count.
@@ -322,15 +328,15 @@ pages that its frees wiped and the most spin locks it held at one: none for a re
 (`long_loops.a_refused_attach_is_wiped_unlocked`), one for a reclaim. The allocation still zeroes for `KP_ZERO`: a block
 that was never given out is as the board left it, and no mark says which one that is.
 
-**Kernel data that a user pays for.** `alloc_user_bytes(sponsor, bytes, flags, spare, exempt)`
+**Kernel data that a user pays for.** `alloc_user_bytes(sponsor, bytes, flags, at_hand, exempt)`
 and `free_user_bytes` give a block of the pool by its size in bytes and its address in the direct
-map, on the account named: a Larder's tables and pages on the system cache account
-([[sub-kernel-larder]], `spare`), and a 9P session's tables on the account of whoever makes them grow
+map, on the account named: a Larder's tables on the system cache account
+([[sub-kernel-larder]], `at_hand`; they do not count as spare, its pages come by `alloc_user_cache_page`), and a 9P session's tables on the account of whoever makes them grow
 ([[sub-kernel-ninep-session]], which may reclaim first, and for the TCB's
 requests are charged and never refused, `exempt`). Both callers hold a spinlock, under which no limit can
 be asked, so where one is set, on the account or above it, they get nothing
 (`account_admit_unlimited`). `alloc_user_bytes_asking` asks it, for a caller that has let its lock go. Until
-2026-12-26 such a block was counted on the account and could take it past its limit (S29-546). A `spare`
+2026-12-26 such a block was counted on the account and could take it past its limit (S29-546). An `at_hand`
 request that is refused counts as no refusal on its account: its caller does without, or asks again.
 
 `alloc_user_pages` with `KP_NOWAIT` is the third way: it asks the limits, but takes only what is
@@ -409,7 +415,7 @@ those two (SLUB slab ops), `as->lock` → zone (demand paging), larder leaf
 full mask and writes the zone bounds once, so `phys_pa_is_ram` reads them
 without a lock.
 
-The user pool's counter (`g_user_pool_charged`, B-1a') is under no lock
+The user pool's word (`g_user_pool`, B-1a'; its low half is what is charged) is under no lock
 at all: `pool_charge` is a CAS that re-decides on failure (a non-exempt
 charge that would pass the pool, or any charge that would overflow the
 u32, is refused with nothing changed) and `pool_uncharge` a CAS that
@@ -419,8 +425,9 @@ address space's lock, a Loom close under another's, a reap under none),
 which is why the charge rides the PAGE (`PG_USER`) and not a caller's
 counter. Since MM-3a both CASes are sequentially consistent, and what each leaves is compared with a
 threshold of the pool's level (`capacity_pressure`), which [[sub-kernel-accounts]] judges and tells of.
-`capacity_judge` gives the judgement both counters, the charged and the spare pages, and it reads them as it reads an
-account's. So they are u64, although `pool_charge` never lets the first past what a u32 holds.
+`capacity_judge` gives the judgement the word, and it reads both counts of it in one load, as it reads an
+account's one. `pool_take` never lets what is charged past what a u32 holds, and the spare pages are among those, so neither
+half runs into the other.
 
 ## Invariants enforced
 
@@ -588,9 +595,9 @@ then only an image that a program lets go of.
 
 *It ends by what is taken.* `give_back_helps` asks whether `n` more would fit without all that is spare
 (`capacity_pool_taken`), and before the first look too: a request that no give-back can help costs no cache a page. A
-page on its way out is no longer spare a moment before it has left the pool, so a no is asked for again behind the steps
-under way. (Two pages, each between its two counts at one of the two moments, can still make a no of it. That order was
-played by hand and not met in 193 million questions; both counts in one word would end it.) In the first form a search ended when nothing was spare. Then a program could be told no with three pages
+page on its way out is spare until it has left the pool, so it is asked once. While the counts were two words it was asked again
+behind the steps under way, and even then two pages, each between its two counts at one of the two moments, could make a no of
+it: played by hand, and not met in 193 million questions. In the first form a search ended when nothing was spare. Then a program could be told no with three pages
 free: they went from spare to free, off by somebody who wanted more and got none, between its question and that count.
 Where something is spare in each count and in no look, as an image that programs take up and let go of can be, eight
 looks in vain in a row (`SEARCH_LOOKS`) are the end, for the caller may hold `as->lock`.
@@ -618,7 +625,7 @@ from files and sessions that end: none refused. Without the count of who searche
 5.6 million; with either of the two left out alone none was seen.
 Witnesses: `phys.whoever_is_refused_asks_once_more`, `phys.a_search_looks_again` (how often, that no cache has a page
 in a look, and that one has afterwards), `phys.who_waits_for_a_turn_keeps_no_cache_off`,
-`phys.a_page_between_its_two_counts_is_had`, `larder.what_cannot_be_had_takes_nothing`,
+`phys.a_page_on_its_way_out_is_had`, `larder.what_cannot_be_had_takes_nothing`,
 `larder.a_table_that_does_not_fit_is_not_begun`, `larder.a_fill_leaves_a_search_alone`,
 `phys.a_block_that_came_back_is_had`, `phys.who_finds_nothing_waits`, `phys.a_long_search_offers_the_cpu`.
 

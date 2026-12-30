@@ -131,7 +131,7 @@ each pass of a poll.
 they move the limit or what is reserved. `pressure_judge` sets the level by section 8's fractions and leaves
 two thresholds, `rise` and `fall`, in terms of `used` alone, and then reads `used` once more against them.
 The pool's level is judged by `capacity_judge` ([[sub-kernel-mm-phys]]), for its charged pages less those that a
-cache gives back, and `look` answers the pool's room and `reclaim_target` by the same difference (S29-747,
+cache gives back, both of which are in one word (`pressure_less_spare`), and `look` answers the pool's room and `reclaim_target` by the same difference (S29-747,
 2026-12-28). The spare pages are on the root's ledger too, which bounds an account without limits, so `look` takes them off
 there as it does a driver's DMA (S29-757; `account.room_is_not_less_by_what_a_cache_holds`). A program is told of no shortage that its next request would end.
 `charge`, `account_refund` and the two retention halves compare what they leave with one threshold a level.
@@ -176,7 +176,8 @@ A charge on a chain where nobody set a limit takes no lock. The walk up needs no
 `incarnation`, `parent` and `depth` are immutable once the account can be reached, and depth bounds it. `refused` is
 counted with no lock and before it is told; `generation`, `heard` and `reads` change under the tree lock alone. `used` is sequentially consistent since MM-3a, as are the thresholds: a charge writes `used` and
 reads a threshold, a judgement writes the threshold and reads `used`, and one of the two has to see the other. That
-second look is the last line of `pressure_judge`, which reads the count itself, so no judgement can be without it
+second look is the last line of `pressure_judge`, which reads the count itself, so no judgement can be without it.
+Whoever moves a count compares what his own step left, never what he read before it
 ([[spec-pressure]], `pressure.a_charge_beside_a_judgement_is_not_missed`).
 
 `level` is under the tree lock, which stays a leaf: what is told under it is delivered by
