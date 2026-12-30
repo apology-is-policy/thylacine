@@ -1,7 +1,7 @@
 ---
 id: sub-mac-app-line
 type: sub
-title: "The Mac app's end of the line -- the mac1 line and the 9P2000.L server over snarf and the shared folders"
+title: "The Mac app's end of the line -- the mac1 line and the 9P2000.L server over snarf, keymap and the shared folders"
 parent: moc-substrate
 code:
   - macrunner/app/src/interop/mod.rs
@@ -17,6 +17,8 @@ code:
   - macrunner/app/src/interop/apart.rs
   - macrunner/app/src/interop/board.rs
   - macrunner/app/src/interop/snarf.rs
+  - macrunner/app/src/interop/keys.rs
+  - macrunner/app/src/layout.rs
   - macrunner/app/src/interop/log.rs
 audit: hard
 guarded-by: []
@@ -26,7 +28,7 @@ hazards: []
 abis: []
 design: ["docs/MAC-RUNNER.md"]
 created: 2026-11-14
-updated: 2026-12-27
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -36,14 +38,15 @@ virtio-serial driver relays each connection to `/srv/mac` as a channel of the po
 every channel it serves one 9P2000.L session over the tree version 1:
 
 ```
-/            snarf, folders
+/            folders, keymap, snarf
+keymap       what the keys type in the Mac's keyboard layout
 snarf        the Mac pasteboard's text
 folders/     one directory per folder the person shares, each that host folder's tree
 ```
 
 Here the guest is the untrusted party. The server decides what a guest program can reach on the
-Mac. The answer is the pasteboard's text and the shared folders, beneath their roots, as the Mac
-user, and nothing else.
+Mac. The answer is the pasteboard's text, the keyboard layout in force and the shared folders, beneath
+their roots, as the Mac user, and nothing else.
 
 ## Contract
 
@@ -152,6 +155,15 @@ user, and nothing else.
   - O_RDWR is EACCES.
   - Past 16 MiB, a write answers EFBIG, and so does a read of a larger text.
   - Its stat is mode 0100600, size 0.
+  - Its qid version is the pasteboard's change count, the low 32 bits (`Session::text_qid`), in Rwalk,
+    Rlopen and Rgetattr; a Treaddir's entry has 0, like every other. The process that sets says it (`c`),
+    so a text that stands does not hold it up, and it costs a round trip to that process, which the first
+    one starts. One that does not answer in 10 s ends, and the version is 0 until there is another: not
+    known. `keymap`'s version is always 0.
+  - The process that reads may see a copy some milliseconds after the one that counts. A question carries
+    the higher one of the last count that was told and of the last set, and waits up to 2 s for the
+    pasteboard to reach it. Without that a guest that had seen a new version could get the text from before,
+    and would never look again.
   - A Tversion or the session's end sets the pasteboard from an unclunked write, as its clunk
     would, recorded `chan N version: snarf set ...` or `chan N hangup: snarf set ...`.
   - A set waits for the sets before it and for no question. Its clunk is answered when the text is set.
@@ -205,6 +217,13 @@ user, and nothing else.
   - The kernel takes a process's own locks through a clone of the descriptor's fid, so a walk of no names
     from an open fid is admitted, to another number. The new fid keeps which file that was (`Fid::of`): its
     name may be another file's by then.
+- **keymap** (vote M154). The layout in force on the Mac in the form that the guest's owners of the keys parse
+  (`docs/TAPESTRY.md` 18.4, [[sub-lictor]]); what it says and leaves out is MAC-RUNNER 4.4's.
+  - A read at offset 0 has the text in force; the next one of the same fid waits for another text. It is
+    never empty: with no layout read yet the first read waits as well.
+  - Mode 0400, and any open but for reading is EACCES.
+  - The 16 questions that a session may have open are counted for each of the two texts, so that a guest that
+    waits for layouts is not kept from the pasteboard.
 - **Errors** are Linux errno values (errno.rs):
   - EPERM to ERANGE pass through, except that EDEADLK's 11 becomes 35. Other values are
     translated: ENOTEMPTY's 66 becomes 39, and so on.
@@ -215,18 +234,20 @@ user, and nothing else.
 - **The record** (`--line-log`): one line per event, the first with the names of the folders that are
   shared (`start pid=P socket=S folders=a,b`), the rest in tools/mac-app-fake.py's words
   (`hello maxframe=N`, `chan N attach n_uname=U uname='' aname=''`,
-  `chan N snarf set N bytes '...'`, the session end's `chan N hangup: snarf set N bytes '...'`
+  `chan N snarf set N bytes '...'`, `chan N keymap read N bytes`, the session end's `chan N hangup: snarf set N bytes '...'`
   and its last line `chan N hangup: K fid(s)`, `close chan N` and so on). `ls-mac-line` reads the app's
   record as it reads the fake's. Each walk is one line naming the node it began at, its names
   and its outcome: `chan N walk 'folders/work/d' ['secret.txt'] -> errno 40`, `-> 1 of 1`, or
   `walk no fid [] -> errno 9`. `ls-mac-folders` reads it to show a walk from a held directory
   began there.
 - **Running it.**
-  `thylacine-mac --mac-line <socket> [--share <name>=<path>[:ro]]... [--line-log <path>] [--snarf-memory <text> | --snarf-board <name>] [--line-once]`.
+  `thylacine-mac --mac-line <socket> [--share <name>=<path>[:ro]]... [--line-log <path>] [--snarf-memory <text> | --snarf-board <name>] [--keymap <input source>] [--line-once]`.
   - With `--attach`, the line runs beside the window, on its own thread. Without it, the line
     runs alone.
   - `--snarf-memory` gives a test a pasteboard in memory, `--snarf-board` the Mac's pasteboard of that
     name in the place of the general one.
+  - `--keymap com.apple.keylayout.Czech` says that layout of macOS's in the place of the one in force, which is
+    neither asked for nor changed. A name that macOS has not ends the program with 2.
   - `thylacine-mac --pasteboard <digest> [<name>]` is one of the pasteboard's processes. Its standard
     input is a socket to the app. The digest is over the two source files that both ends are made of. The
     process ends with 2 where that is not its own: the app was replaced while it ran by one that speaks
@@ -243,17 +264,38 @@ the line's rules (`macline::Line`, behind the `wire` lock) and hands DATA to its
 - At a connection's end, `live` is cleared and the queues are dropped. A session still in a host
   call finds its writes refused, and its descriptors and locks go when it ends.
 
-`tree.rs`'s `Session` holds the fid table and answers requests in order, but for a read of `snarf` that
-waits for the pasteboard. The session's thread is told three things over its queue: bytes of the channel, an
-answer of the pasteboard, and the channel's end. The end is a word of its own (`Channel`'s drop), because
-the session holds a sender too, for the answers.
-- A fid names a node: `Root`, `Snarf`, `Folders`, or `Host { share, rel }`. `rel` is the path
+`tree.rs`'s `Session` holds the fid table and answers requests in order, but for a read of `snarf` or
+`keymap` that waits for its text. The session's thread is told three things over its queue: bytes of the
+channel, an answer to a question of its own, and the channel's end. The end is a word of its own
+(`Channel`'s drop), because the session holds a sender too, for the answers.
+- A fid names a node: `Root`, `Text(Snarf | Keymap)`, `Folders`, or `Host { share, rel }`. `rel` is the path
   below the share's root, each element checked by `folder::name_ok`.
-- An opened fid holds a descriptor (a file or a directory), or snarf's snapshot or write buffer.
+- An opened fid holds a descriptor (a file or a directory), a text's snapshot, or snarf's write buffer.
 - A directory's listing is taken at the read from offset 0, and its cookies are indices into that
   listing. They stay true however the directory changes meanwhile.
 - A rename in the session rewrites the paths of the session's fids below the old name.
 - An open fid's getattr goes through its descriptor, so a rename since does not lose it.
+
+`keys.rs` (`Keymap`) keeps the layout's text and who waits for the next one. `ask` takes what the asker has
+and answers at once where the text in force is another, compared by its bytes; otherwise the asker stays until
+`put` brings one that is. No thread waits for it: `put` runs on the app's main thread and hands each answer to
+a session's queue. A fid keeps its snapshot while its question stands, because the snapshot is what the next
+text is compared with, also after a Tflush. A clunk answers a read that waits with EBADF (`close`), as the
+next layout may be days away; a Tversion and the session's end forget it.
+
+`layout.rs` makes the text, on the main thread, where macOS's input sources belong (0.3 to 2 ms a layout; the
+first call of a process took 40 to 140 ms, measured 2026-12-30). It asks `UCKeyTranslate` for each key that may
+have a line in each of the four levels, and behind each accent for each letter.
+- The state that UCKeyTranslate leaves is macOS's own affair: after an accent was used it is not 0 again, but
+  a value whose low half is. So whether an accent waits is asked with the space bar (`rests`), which gives a
+  blank when none does.
+- Of a layout with input methods (Japanese, Chinese) it is the keyboard layout beneath that counts
+  (`TISCopyCurrentKeyboardLayoutInputSource`): the methods compose on the Mac and do not reach the guest.
+- `main.rs` looks again at `com.apple.Carbon.TISNotifySelectedKeyboardInputSourceChanged`, told at once also
+  while the app is behind another, and when the window gets the keys; `view.rs` at a key from another kind of
+  keyboard (`typed`), since the exchange of two keys on an ISO one is the kind's.
+- An app without a window (`--mac-line` alone) has no run loop for the notice, so it says the layout of its
+  start for good.
 
 `shares.rs` has the list. A share is known by its place in it, a list only grows, and one that is
 stopped keeps its place: so a fid can never come to name a folder shared later. `Session::fid` is the
@@ -427,6 +469,10 @@ Host tests (`cargo test interop` in macrunner/app), 128 of them (2026-12-27):
     taken back in a loop, what ends the wait after them (a text of the app's, another program's copy, and what is
     asked meanwhile), an answer without a text beside a set, a pasteboard
     that never rests, and the memory of both after 200 texts of 1 MiB;
+  - snarf's version in a walk, an open and a stat: after a copy, before and after the clunk of a set, of a
+    count that is not known or is longer than 32 bits; the count of the pasteboard itself beside 100 sets,
+    another program's copy, a text that stands, a process that ended and one that does not answer; what a
+    question carries after a count, after a set, and when the counts begin again;
   - a session's end: every fid clunked, lowest first, an unclunked write set and recorded as the
     hangup's, the count recorded last, nothing left for a second end but its count of none (red
     with `hangup` emptied, and with the count line gone, 2026-12-01);
@@ -457,6 +503,19 @@ Host tests (`cargo test interop` in macrunner/app), 128 of them (2026-12-27):
   - readdir cookies;
   - locks across owners.
 
+- the layout: a text that is put is had at once, a second read waits, is answered by another text and not by the
+  same one, ends with its file, is kept over a flush, is forgotten at a Tversion and at the end, and leaves the
+  pasteboard's questions room; the open, the mode and the listing (`tree_tests.rs`, `keys.rs`). `layout.rs` has
+  five tests over a made-up keyboard.
+
+`macrunner/app/test/keymap.py` serves eight of macOS's layouts by name from the app's program and types with each
+through the guest's own parser (`keymap.rs` beside it, which compiles Lictor's sources); boot.sh runs it as its leg
+`keymap`. `headless.sh layout` goes to another layout while the app runs, and only on a Mac that is nobody's
+([[gate-macrunner-headless]]). Once, by hand (2026-12-30, macOS 27.2): all 262 layouts of macOS were taken by the
+guest's parser, and 260 said the same, key by key and pair by pair, as a second translation made apart from this
+one; the others are Unicode Hex Input, which is no layout, and Tibetan - Wylie, where four accents give by
+themselves what the space bar gives and are read as no accents.
+
 Mutants (aux-gate resid/ic-mut.py, `IC-MUT DONE bad=0`): 17 of the server's rules each turn a
 test red. They cover the read-only checks, ownership, snarf's three rules, partial walks, the
 rename's fid rewrite, unlink's EISDIR, the clunk's lock release, the errno map, the no-follow
@@ -467,7 +526,7 @@ test red, 15 leave one that does not end, and one does not build. `test/snarf.py
 
 The pasteboard's tests use the Mac's own pasteboards of names of their own, never the person's, and the
 real processes: the test program starts itself as one. `macrunner/app/test/snarf.py` plays QEMU and a guest
-to the app's own program: the text comes back, the two processes are replaced when they are killed, are no
+to the app's own program: the text comes back, a set raises the file's version by one, the two processes are replaced when they are killed, are no
 apps to macOS, and end with the app, also when that is killed. With the program deleted a set, an open for
 writing and a read are EIO. boot.sh runs it as its leg `snarf`.
 

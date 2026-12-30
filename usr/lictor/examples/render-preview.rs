@@ -28,7 +28,7 @@ fn main() {
                     caps: 1 << 13, term_ns: 0, request_deadline_ns: 1, propagating: true,
                     user: b"operator".to_vec(), level: b"imperium".to_vec(), notice: Vec::new() };
             }
-            render::render(&mut pixels, w as u32, h as u32, k, None, &model, 0).unwrap();
+            render::render(&mut pixels, w as u32, h as u32, k, None, &model, 0, "US").unwrap();
             if card { render::card_strip(&mut pixels, w as u32, h as u32, k).unwrap(); }
             let kind = if card { "card" } else { "empty" };
             write(out.join(format!("{kind}-{w}x{h}@{k}.ppm")), w, h, pixels);
@@ -51,7 +51,7 @@ fn main() {
         for k in 1..=render::MAX_SCALE {
             let (w, h) = (w * k, h * k);
             let mut pixels = vec![0; w * h];
-            render::render(&mut pixels, w as u32, h as u32, k, None, &m, 0).unwrap();
+            render::render(&mut pixels, w as u32, h as u32, k, None, &m, 0, "US").unwrap();
             let at = if k == 1 { String::new() } else { format!("@{k}x") };
             write(out.join(format!("{name}{at}.ppm")), w, h, pixels);
         }
