@@ -1314,6 +1314,11 @@ impl Surface {
         self.surface_ctl(if on { "frame on" } else { "frame off" })
     }
 
+    /// The display's scale in percent (`EventRing::display_scale`).
+    pub fn display_scale(&self) -> Option<u16> {
+        self.ring.display_scale()
+    }
+
     /// cfg-3: write one global-ctl command on THIS connection. The
     /// apply-authority gate checks the CONN's kernel-stamped peer, so an
     /// authority verb (`mode ...`) must ride the caller's own conn --
@@ -1908,21 +1913,20 @@ impl EventRing {
 
     /// HALCYON-SCALE 4: the display scale in percent off this session's
     /// global ctl (`scale <pct>`; 100 on a compositor that predates the
-    /// line, so a follower never misreads an absent value as zero).
-    pub fn display_scale(&self) -> u16 {
+    /// line, so a follower never misreads an absent value as zero). None when
+    /// the ctl gives no answer: that says nothing about the scale, and the one
+    /// that was known stands.
+    pub fn display_scale(&self) -> Option<u16> {
         let root = self.root();
         let gctl = unsafe { t_open(root, b"ctl".as_ptr(), 3, T_OREAD) };
         if gctl < 0 {
-            return 100;
+            return None;
         }
         let mut buf = [0u8; 256];
         let n = read_all(gctl, &mut buf);
         unsafe { t_close(gctl) };
-        core::str::from_utf8(&buf[..n])
-            .ok()
-            .and_then(|t| parse_one(t, "scale "))
-            .map(|v| v as u16)
-            .unwrap_or(100)
+        let text = core::str::from_utf8(&buf[..n]).ok().filter(|t| !t.is_empty())?;
+        Some(parse_one(text, "scale ").and_then(|v| u16::try_from(v).ok()).unwrap_or(100))
     }
 
     /// How many surfaces are on the ring (a retiring slot counts until its
