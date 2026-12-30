@@ -83,7 +83,14 @@ system's disk was then opened as a pool, to be written to. Now joey says this, a
     joey: the system's disk: it is the pool, so the two disks may have each other's place FAILED
 
 The line is joey's (`pool_says`). It writes it into a person's pool, and `tools/build.sh` reads it there for a developer's. A pool that was made before has no
-such line, but its text is an older build's (only a developer who keeps an old pair with `THYLACINE_MKFS_PRESERVE=1` has two alike).
+such line, but its text is an older build's. Only a developer can have two alike still: a pair of disks from before that day, kept by
+`THYLACINE_MKFS_PRESERVE=1`, or by a target that builds programs and the ramfs and no disk, until the next bake of both.
+
+**The two keys have to differ.** The line says that a pool is no system disk. It cannot say that what is in the pool's place is no copy of the
+system's disk, with that disk's key beside it, for the pool's server has written before anybody can read there. So joey compares the two keys before it starts
+either server, and leaves nothing of them in its memory:
+
+    joey: the system's disk: the pool has the same key, so it may be the same disk FAILED
 
 The system's server is started first, and the pool's when the two texts have been compared: a server writes to its pool as soon as it
 has it, and beside a wrong system disk the pool may be somebody else's.

@@ -65,7 +65,14 @@ static long give(struct tree *t, const char *path, int file) {
 }
 static long t_open(long at, const char *name, size_t len, unsigned flags) {
     char path[MAXPATH], kind;
-    if (at == T_WALK_OPEN_FROM_ROOT) return give(&initrd, "version", find(&initrd, "version", &kind));
+    if (at == T_WALK_OPEN_FROM_ROOT) {
+        static const char *const of[][2] = { { "/bin/system-disk.version", "version" }, { "/bin/system-disk.key", "its-key" }, { "/bin/system.key", "pools-key" } };
+        for (size_t i = 0; i < sizeof(of) / sizeof(of[0]); i++) if (strlen(of[i][0]) == len && !memcmp(name, of[i][0], len)) {
+            int file = find(&initrd, of[i][1], &kind);
+            return file < 0 ? -2 : give(&initrd, of[i][1], file);
+        }
+        fprintf(stderr, "%.*s is not asked for here\n", (int)len, name); bad = 1; return -2;
+    }
     if (len == 1 && name[0] == '.') return marked(handle[at].t, handle[at].path, '!') ? -13 : give(handle[at].t, handle[at].path, -1);
     for (size_t i = 0, part = 0; i < len; i++) if ((part = name[i] == '/' ? 0 : part + 1) > 255) return -22;
     snprintf(path, sizeof(path), "%s%s%.*s", handle[at].path, *handle[at].path ? "/" : "", (int)len, name);
@@ -179,6 +186,14 @@ static void started(const char *name, int want_rc, const char *want) {
 }
 static void run(const char *name, const char *s, const char *p, int want_rc, const char *want) {
     fill(&sys, s); fill(&pool, p); started(name, want_rc, want);
+}
+/* The two keys, as the ramfs has them. */
+static void keys(const char *name, const char *has, int want_rc, const char *want) {
+    fill(&initrd, has); memset(handle, 0, sizeof(handle)); said[0] = 0;
+    int rc = disks_have_two_keys(), left = 0;
+    for (int i = 1; i < HANDLES; i++) left += handle[i].used;
+    for (size_t i = 0; i < sizeof(g_disk_key); i++) left += ((const char *)g_disk_key)[i] != 0;
+    if (rc != want_rc || strcmp(said, want) || left) { bad = 1; fprintf(stderr, "FAIL %s: %d, %d handles or bytes of a key are left, and it says\n%s---- meant:\n%s", name, rc, left, said, want); }
 }
 static int by_name(const void *a, const void *b) { return strcmp(a, b); }
 static void holds(const char *name, const char *want) {   /* what the pool has, by name */
@@ -337,6 +352,13 @@ int main(void) {
     its[0] = 't'; started("another build's pool", -1, ENDS("it is of another build than this kernel's files")); its[0] = 'o';
     its[3] = 't'; started("a line that is not a pool's", -1, ENDS("it is of another build than this kernel's files")); its[3] = 'T';
     its[strlen(its) - 1] = 0; started("a pool's line cut short", -1, ENDS("it is of another build than this kernel's files"));
+    keys("a key for each", "its-key=one-of-many pools-key=one-of-mine", 0, "");
+    keys("a key that begins like the other", "its-key=one pools-key=one-of-mine", 0, "");
+    keys("and the other way", "its-key=one-of-many pools-key=one", 0, "");
+    keys("one key for both", "its-key=one-of-many pools-key=one-of-many", -1, ENDS("the pool has the same key, so it may be the same disk"));
+    keys("no key for the pool", "its-key=one", -1, ENDS("its key or the pool's cannot be read"));
+    keys("none for the system's", "pools-key=one", -1, ENDS("its key or the pool's cannot be read"));
+    keys("an empty one", "its-key=one pools-key=", -1, ENDS("its key or the pool's cannot be read"));
     run("no text", "thylacine-version= lib/", POOL, -1, ENDS("it does not say what it is"));
     run("no version", "lib/", POOL, -1, ENDS("it does not say what it is"));
     if (!bad) printf("joey-sysdisk: every case holds\n");

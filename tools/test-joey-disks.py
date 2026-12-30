@@ -47,6 +47,7 @@ MUTANTS = [
     ("a-disk-is-a-whole-word", "(name[nlen - 1] == '=' || bootarg_blank(", "(bootarg_blank(", "two slots:"),
     ("the-pool-comes-first", "    if (two) {\n        long rd = -1;\n", "    if (sd_start(&pool, \"stratumd\", sd_tail, sizeof(sd_tail) - 1, 12, &up->pool_rd) <= 0) return -1;\n    if (two) {\n        long rd = -1;\n", "two slots:"),
     ("any-build-will-do", "        if ((up->text_len = sysdisk_is_ours(up->sys_root, up->text)) < 0) return -1;\n", "        up->text_len = sysdisk_is_ours(up->sys_root, up->text);\n", "a system disk of another build:"),
+    ("one-key-will-do", "        if (disks_have_two_keys() != 0) return -1;\n", "        (void)disks_have_two_keys();\n", "one key for both disks:"),
     ("a-refusal-goes-on", "    if (two < 0) return -1;\n", "", "no slot for the system's:"),
     ("a-system-disk-without-a-root", "|| (up->sys_root = sysdisk_attach(rd)) < 0) return -1;", ") return -1;\n        up->sys_root = sysdisk_attach(rd);", "a system disk that nobody serves:"),
     ("a-word-of-the-pools-too-few", "tail, n, 14, &up->pool_rd", "tail, n, 13, &up->pool_rd", "two slots:"),

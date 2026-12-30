@@ -8069,6 +8069,21 @@ static long sysdisk_is_ours(long root, char its[SYSDISK_TEXT]) {
     return sysdisk_no(pools ? "it is the pool, so the two disks may have each other's place" : "it is of another build than this kernel's files", "");
 }
 
+// With one key for both disks the pool's place may hold the system's disk, or a copy of it, and a server would write to it.
+// The system's key is public besides. joey reads the two for this alone and leaves nothing of them.
+#define DISK_KEY 8192u        // more than a key's file has
+static char g_disk_key[2][DISK_KEY];
+static int disks_have_two_keys(void) {
+    static const char of_system[] = "/bin/system-disk.key", of_pool[] = "/bin/system.key";
+    long n = sysdisk_text(T_WALK_OPEN_FROM_ROOT, of_system, sizeof(of_system) - 1, g_disk_key[0], DISK_KEY);
+    long m = sysdisk_text(T_WALK_OPEN_FROM_ROOT, of_pool, sizeof(of_pool) - 1, g_disk_key[1], DISK_KEY);
+    int one = n == m;
+    for (long i = 0; one && i < n; i++) one = g_disk_key[0][i] == g_disk_key[1][i];
+    for (unsigned int i = 0; i < DISK_KEY; i++) ((volatile char *)g_disk_key[0])[i] = ((volatile char *)g_disk_key[1])[i] = 0;
+    if (n <= 0 || m <= 0) return sysdisk_no("its key or the pool's cannot be read", "");
+    return one ? sysdisk_no("the pool has the same key, so it may be the same disk", "") : 0;
+}
+
 // What both servers have once they are started.
 struct disks_up {
     long pool_rd;                 // the pool's says there what it says
@@ -8122,6 +8137,7 @@ static int disks_start(struct disks_up *up) {
     up->pool_rd = up->sys_root = up->text_len = -1;
     if (two) {
         long rd = -1;
+        if (disks_have_two_keys() != 0) return -1;
         if (sysdisk_start(&sys, &rd) != 0 || (up->sys_root = sysdisk_attach(rd)) < 0) return -1;
         if ((up->text_len = sysdisk_is_ours(up->sys_root, up->text)) < 0) return -1;
     }

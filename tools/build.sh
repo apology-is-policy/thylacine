@@ -4543,11 +4543,9 @@ populate_stratum_pool() {
 
     # The populate set. v1.0 16c minimum: one sentinel file at
     # /thylacine-version (ROOT-level, single component). joey's
-    # pre/post-pivot probes walk + read + content-check this so a
+    # pre/post-pivot probes walk + read this and count its bytes, so a
     # regression in SYS_PIVOT_ROOT or SYS_ATTACH_9P_SRV surfaces
-    # immediately. The content string is distinct from /version in
-    # devramfs (which contains "Thylacine v0.1-dev") so a content-check
-    # cannot pass against the WRONG root_spoor.
+    # immediately. devramfs has no file of this name.
     #
     # Path constraint: SYS_WALK_OPEN is single-component-only at v1.0,
     # so the sentinel MUST be at the root (no /etc/ prefix). Multi-
@@ -4564,7 +4562,7 @@ populate_stratum_pool() {
     # on_disk <stratum-fs command> <its arguments>: on the disk that the path belongs to (disk_of). A directory that is
     # on both is made on both, and what is asked for is synced on both. Of a `put` and a `chmod` the path is the second
     # argument. What is written is read anew for each disk, from where pool_write keeps it. The pool's /thylacine-version
-    # has a line more, the one that joey writes into a person's (pool_says), so that neither disk is taken for the other.
+    # has a line more, the one that joey writes into a person's (pool_says), so that the pool is not taken for the system's disk.
     on_disk() {
         local path="${2:-}" disks d more
         case "$1" in put|chmod) path="$3" ;; esac

@@ -413,7 +413,8 @@ the pivot `sysdisk_bind` mounts them, parents first, and the initrd's `lib/` goe
 The mount is LOOSE, which is right for a disk that takes no writes. Its first check is the text of
 `/thylacine-version` on it against the initrd's: both have a number that was drawn for the bake. The pool's has a line
 more (`pool_says`), so the pool in that disk's place, with that disk's key, is refused by a line of its own, before
-anything is opened to be written. A step that
+the pool's server is started. Before either server joey holds the two keys against each other (`disks_have_two_keys`) and
+wipes what it read: with one key for both, a copy of the system's disk could stand in the pool's place. A step that
 fails for the system's own disk ends the start with one line, `joey: the system's disk: <what> FAILED`.
 
 **A pool with nothing in it is filled at the first start** (`pool_fill`, `docs/SYSTEM-DISK-DESIGN.md` 7.2). An image for people has

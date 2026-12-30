@@ -11,7 +11,7 @@
 # None of them writes to the pool, which may then be somebody else's: its server is started when the system's disk
 # has been compared. The last start is a good one, and writes to it: the look at the file's time can see that.
 #
-# Any image will do that has a system disk: nobody logs in.
+# Any image will do that has a system disk: nobody logs in. One for people asks for its owner where another offers a login.
 
 set ::env(THYLACINE_ACCEL) hvf
 
@@ -61,7 +61,7 @@ refused "empty" {its server ended before it served}
 
 file delete $made
 if {[catch {exec cp -c $system $made}]} { exec cp $system $made }
-set said [file join $dir system-disk.version]
+set said [file join $dir system-disk.said]      ;# by hand $dir is build/fixtures, which has a system-disk.version
 proc says {text} {
     global said made
     set f [open $said w]; puts $f $text; close $f
@@ -84,8 +84,9 @@ lc_boot
 set timeout $lc_boot_timeout
 expect {
     -re {joey: the system's disk: [^\r\n]* FAILED[\r\n]} { lc_fail "a good disk is refused: [string trim $expect_out(0,string)]" }
-    -ex "Thylacine login: " { lc_step "the good disk starts" }
-    timeout                 { lc_fail "no login within ${lc_boot_timeout}s with the good disk" }
+    -ex "Thylacine login: "             { lc_step "the good disk starts, and a login is offered" }
+    -ex "This system has no owner yet." { lc_step "the good disk starts, and an owner is asked for" }
+    timeout                 { lc_fail "neither a login nor the questions within ${lc_boot_timeout}s with the good disk" }
     eof                     { lc_fail "qemu exited before the login with the good disk" }
 }
 lc_cut_power "good"
