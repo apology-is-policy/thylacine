@@ -31,7 +31,7 @@ set qmp [lc_qmp_sock]
 
 # What the programs have said, whoever read the line: a wait that looks for its own line only has none of the others
 # (S29-787). Whether the session has a ballast; how often it has told the user that memory is short; the rows of each
-# terminal in Normal mode, read last; the program of each terminal's pane, and the terminals that have ended; and the
+# terminal's history, said last; the program of each terminal's pane, and the terminals that have ended; and the
 # programs that began without all their memory, which end if they are refused more. Any other terminal has had all it
 # will ever need, so none of those ends at the limit.
 set there 1
@@ -47,8 +47,8 @@ proc heard {where line} {
         "halcyond: the ballast is used*" { set there 0; lc_step "$where: $line" }
         "halcyond: the ballast is back*" { set there 1; incr backs; lc_step "$where: $line" }
         "halcyond: status notice \"Memory is short; history stops growing until some is free\"*" { incr told }
-        "halcyond: session tile leaf=* normal mode (* rows)*" {
-            regexp {leaf=(\d+) normal mode \((\d+) rows} $line -> leaf rows_now
+        "halcyond: session tile leaf=* history * rows over a *" {
+            regexp {leaf=(\d+) history (\d+) rows} $line -> leaf rows_now
             set rows($leaf) $rows_now
         }
         "halcyond: session tile leaf=* spawned pid=*" {
@@ -160,7 +160,9 @@ proc used {where tile} {
     return $tile
 }
 
-# How many rows `tile` has in Normal mode: a tile of the stack in front, which is gone through until it says so.
+# How many rows the history of `tile` has, which it says as Normal mode begins: a tile of the stack in front, which is
+# gone through until it says so. Normal mode has the screen's rows too, but how many moves by a whole screen from one
+# reading to the next: those that a program has scrolled off are the history's at once and the screen's until its repaint.
 proc rows_of {where tile} {
     global rows
     for {set i 0} {$i < 4} {incr i} {
@@ -180,9 +182,9 @@ proc rows_of {where tile} {
     }
     lc_fail "$where: terminal $tile does not say its rows"
 }
-# Whether a history of `now` rows has grown since it had `then`. One that is full has 7,400 on these displays, and a
-# few hundred more or less as the lines fall.
-proc more {then now} { return [expr {10 * $now > 12 * $then}] }
+# Whether a history of `now` rows has grown since it had `then`. One that stands still lets go of an eighth of itself
+# at a time, so two readings may differ by a quarter; one that grows here has thousands more within seconds.
+proc more {then now} { return [expr {$now > 2 * $then}] }
 
 # The limit goes, and there is a ballast within ten seconds, if there is none yet.
 proc free {where} {
