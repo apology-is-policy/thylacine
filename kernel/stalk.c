@@ -1732,7 +1732,7 @@ restart:
             // falls back to the normal walk, whose split/cross machinery owns
             // the crossing. A NULL return reveals nothing: the observable
             // outcome is the normal path's -- unless the Dev recorded a reason
-            // (dev_walk_failed), which ends the open with it.
+            // (dev_walk_failed): EINTR ends the open, any other goes name by name.
             // ================================================================
             if (amode == STALK_OPEN && omode == 0 && final_run &&
                 parent->dev->open_cached) {
@@ -1741,11 +1741,11 @@ restart:
                         parent, (const char *const *)names, lens, nrun, sts);
                 if (!co && current_thread()->walk_errno != 0) {
                     // The Dev ended the operation (a write-behind leg's, LARDER-DESIGN
-                    // 12.6). As for a fused walk's failure below: with more than one
-                    // name the reason may be about a file past a directory that this
-                    // caller cannot search.
+                    // 12.6). As for a fused walk's failure below: the reason may be
+                    // about a file past a directory that this caller cannot search, or
+                    // one that a mount covers.
                     int cwhy = current_thread()->walk_errno;
-                    if (cwhy != T_E_INTR && nrun > 1) {
+                    if (cwhy != T_E_INTR) {
                         i           = ends[0];
                         pounce_past = ends[nrun - 1];
                         goto per_component;
@@ -1847,13 +1847,14 @@ restart:
                 // with the sentinel above, and another Dev's errnos may be at any
                 // component. Only the base was X-checked, so with more than one name
                 // a reason could answer past a directory this caller cannot search,
-                // and tell it that a name exists. Take the run one component at a
+                // and tell it that a name exists; with one, it could be about a file
+                // that a mount covers, or that this walk does not open. Take the run one component at a
                 // time, whose X-checks come first, and all of it: a fused walk of
                 // what is left would ask for the same failure again, and a Dev may
                 // have waited for it. A caught note's EINTR names no
                 // component, and a step would walk again with the note claimed.
                 if (nc) { nc->aux = NULL; spoor_unref(nc); }
-                if (why && why != T_E_NOENT && why != T_E_INTR && nrun > 1) {
+                if (why && why != T_E_NOENT && why != T_E_INTR) {
                     i           = ends[0];
                     pounce_past = ends[nrun - 1];
                     goto per_component;
@@ -2000,7 +2001,8 @@ restart:
                     // name that is refused gives its reason.
                     mc->aux = NULL;
                     spoor_unref(mc);
-                    i = ends[0];
+                    i           = ends[0];
+                    pounce_past = ends[split_at];
                     goto per_component;
                 }
                 if (!rw || rw->nqid != split_at + 1 || rw->spoor != mc) {
@@ -2080,7 +2082,8 @@ restart:
                         // static -- never walkqid_free it.
                         lc->aux = NULL;
                         spoor_unref(lc);
-                        i = ends[0];
+                        i           = ends[0];
+                        pounce_past = ends[link_at - 1];
                         goto per_component;
                     }
                     if (!rw || rw->nqid != link_at || rw->spoor != lc) {

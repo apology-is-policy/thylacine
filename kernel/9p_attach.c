@@ -1082,6 +1082,13 @@ int p9_attached_closes_wait(struct p9_attached *a, u64 upto) {
     }
 }
 
+void p9_closers_look(void) {
+    spin_lock(&g_closer_lock);
+    bool spawn = closer_wanted_locked();
+    spin_unlock(&g_closer_lock);
+    if (spawn) (void)closer_spawn();
+}
+
 // A reference for a caller that holds none, a holder's as p9_attached_ref's is: fails
 // once the count reached 0, when the session is being torn down and its fids die with it.
 static bool attached_tryref(struct p9_attached *a) {

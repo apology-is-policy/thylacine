@@ -331,6 +331,16 @@ static int         g_fix_readdir_calls;     // readdirs of an opened directory
 static void      (*g_fix_readdir_hook)(void);   // != NULL: run by the next one, once
 static u64         g_fix_stat_size;         // the size that every stat answers
 
+// The leaf of a fused walk or a cached open with this name is refused as dev9p's
+// write-behind leg refuses it, which a plain walk does not run (LARDER-DESIGN 12.6).
+static const char *g_fix_leg_name;
+
+static bool fix_leg_refused(const char *name) {
+    if (!g_fix_leg_name || !fix_streq(name, g_fix_leg_name)) return false;
+    dev_walk_failed(-T_E_NOSPC);
+    return true;
+}
+
 static bool fix_walk_refused(u64 parent, const char *name) {
     if (!g_fix_walk_err_name || !fix_streq(name, g_fix_walk_err_name)) return false;
     if (g_fix_walk_err2_parent && g_fix_walk_err2_parent == parent) {
@@ -465,7 +475,7 @@ static struct Walkqid *fix_walk_attrs(struct Spoor *c, struct Spoor *nc,
         if (l == 0 || l > SYS_WALK_OPEN_NAME_MAX) break;
         for (size_t k = 0; k < l; k++) nb[k] = names[i][k];
         nb[l] = '\0';
-        if (fix_walk_refused(cur, nb)) { walkqid_free(wq); return NULL; }
+        if (fix_walk_refused(cur, nb) || fix_leg_refused(nb)) { walkqid_free(wq); return NULL; }
         struct Qid next;
         if (!fix_walk_one(cur, nb, &next)) break;
         if (fix_stat_qid(next.path, &sts[n]) != 0) break;
@@ -647,7 +657,7 @@ static struct Spoor *fix_open_cached(struct Spoor *c, const char *const *names,
         if (l == 0 || l > SYS_WALK_OPEN_NAME_MAX) return NULL;
         for (size_t k = 0; k < l; k++) nb[k] = names[i][k];
         nb[l] = '\0';
-        if (fix_walk_refused(cur, nb)) return NULL;
+        if (fix_walk_refused(cur, nb) || fix_leg_refused(nb)) return NULL;
         struct Qid next;
         if (!fix_walk_one(cur, nb, &next)) return NULL;
         if (fix_stat_qid(next.path, &sts[i]) != 0) return NULL;
@@ -6714,8 +6724,35 @@ void test_stalk_a_failed_run_is_not_asked_again(void) {
     calls = g_fix_walkattrs_calls;
     struct Spoor *o = stalk_err(&p, root, "a/deep/leaf", 11, STALK_OPEN, 0, &e_open);
     int cached = g_fix_co_calls, behind = g_fix_walkattrs_calls - calls;
-    g_fix_co_enable = false;
     walk_reason_clear();
+    // Refused by the leg alone, the leaf is reached name by name, from one name as from three.
+    struct Spoor *deep = stalk(&p, root, "a/deep", 6, STALK_WALK, 0);
+    struct Spoor *by[4] = { NULL, NULL, NULL, NULL };
+    int e_by[4] = { 0, 0, 0, 0 }, by_fused[4];
+    g_fix_leg_name = "leaf";
+    for (u32 i = 0; i < 4u; i++) {
+        int amode = i < 2u ? STALK_WALK : STALK_OPEN;
+        calls = g_fix_walkattrs_calls;
+        if (deep) by[i] = (i & 1u) ? stalk_err(&p, deep, "leaf", 4, amode, 0, &e_by[i])
+                                   : stalk_err(&p, root, "a/deep/leaf", 11, amode, 0, &e_by[i]);
+        by_fused[i] = g_fix_walkattrs_calls - calls;
+    }
+    g_fix_leg_name = NULL;
+    g_fix_co_enable = false;
+    bool all = true;
+    for (u32 i = 0; i < 4u; i++) {
+        all = all && by[i] && by[i]->qid.path == 4u && by_fused[i] == (i < 2u ? 1 : 0);
+        if (by[i]) spoor_clunk(by[i]);
+    }
+    if (deep) spoor_clunk(deep);
+    // A server that cannot name what failed: one fused walk of the run too.
+    g_fix_wa_unknown = true;
+    calls = g_fix_walkattrs_calls;
+    int e_unknown = 0;
+    struct Spoor *u = stalk_err(&p, root, "a/deep/leaf", 11, STALK_WALK, 0, &e_unknown);
+    int unknown = g_fix_walkattrs_calls - calls;
+    g_fix_wa_unknown = false;
+    if (u) spoor_clunk(u);
     calls = g_fix_walkattrs_calls;
     struct Spoor *g = stalk_err(&p, root, "a/deep/leaf", 11, STALK_WALK, 0, &e_good);
     int fused = g_fix_walkattrs_calls - calls;
@@ -6730,6 +6767,8 @@ void test_stalk_a_failed_run_is_not_asked_again(void) {
     TEST_EXPECT_EQ(e_open, T_E_NOSPC, "the cached open's");
     TEST_EXPECT_EQ(cached, 1, "asked once");
     TEST_EXPECT_EQ(behind, 0, "with no fused walk behind it");
+    TEST_ASSERT(all, "a leg's reason stops neither one name nor three, and is asked once");
+    TEST_ASSERT(u != NULL && unknown == 1, "nor does the server's, and the run is fused once");
     TEST_EXPECT_EQ(e_good, 0, "control: with no reason it resolves");
     TEST_EXPECT_EQ(qid, (u64)4, "to the leaf");
     TEST_EXPECT_EQ(fused, 1, "in one fused walk");

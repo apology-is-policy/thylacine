@@ -50,6 +50,7 @@ struct offer_box;   // <thylacine/mycelium.h>; what waits at the ends of a conne
 // Dev.lock_sync's `how`.
 #define DEV_LOCK_SYNC_RELEASE 1u
 #define DEV_LOCK_SYNC_ACQUIRE 2u
+#define DEV_LOCK_SYNC_TAKE    3u
 
 // Per-call component cap for Dev.walk_attrs (POUNCE). Vtable-level so
 // non-9P Devs and the resolver need no wire header; dev9p _Static_asserts
@@ -341,9 +342,9 @@ struct Dev {
     //     normal walk + open path, whose outcome is the observable one.
     //   - NULL after dev_walk_failed(-errno): the open must not go on (dev9p:
     //     a write-behind leg ended by a caught note or a death, or that could
-    //     not land its run, LARDER-DESIGN 12.6). The caller fails it with that
-    //     errno, or, for a run of more than one name, whose directories it has
-    //     not checked yet, asks again one name at a time (EINTR names none). The
+    //     not land its run, LARDER-DESIGN 12.6). The caller fails it with EINTR
+    //     at once, and with any other asks again one name at a time, for it has
+    //     checked no directory of the run yet and no mount. The
     //     caller zeroes the thread's walk_errno before the call.
     // `c` may be lent (spoor_lend). This is the one hook whose result may hold on to its
     // base, and what it holds is then the lender, never `c`.
@@ -543,8 +544,9 @@ struct Dev {
     //     sent once, and what it owes goes to a closer while another reference
     //     holds the open, and otherwise with the fid's clunk. A
     //     granted take leaves c reading what the server holds (lock-to-unlock
-    //     consistency); every set-lock sends only after c's staged writes land,
-    //     since an unlock and a conversion each give something up.
+    //     consistency); every set-lock sends only after c's staged writes have
+    //     landed or are lost, since an unlock and a conversion each give
+    //     something up.
     //   lock_owner(c, err) -- mint an UNOPENED Spoor naming c's file with its
     //     own server-side owner (dev9p: a zero-name clone of c's fid). It is
     //     never published as a descriptor; only the Proc owner table holds
@@ -553,10 +555,12 @@ struct Dev {
     //     under the handle-table spinlock: it must not block. It may answer by
     //     what the two Spoors already know of their files.
     //   lock_sync(c, how) -- DEV_LOCK_SYNC_RELEASE: land c's staged writes
-    //     before a set-lock on its file, by any open of it in the Proc;
-    //     -T_E_INTR, the thread's note_call_unwound still set, when a caught
-    //     note cancelled the flush (the run stays staged; a lock call then
-    //     answers EINTR). DEV_LOCK_SYNC_ACQUIRE: from now
+    //     before an unlock of its file, by any open of it in the Proc, or lose
+    //     them, with the error on c. DEV_LOCK_SYNC_TAKE: the same before a take
+    //     or a conversion, which can be refused: -T_E_NOLCK when the server has
+    //     no room for them, and -T_E_INTR, the thread's note_call_unwound still
+    //     set, when a caught note cancelled the flush; they stay staged, and the
+    //     lock call answers that. DEV_LOCK_SYNC_ACQUIRE: from now
     //     on c reads what the server holds (dev9p: a cached open leaves its
     //     snapshot); asked before a take on c's file, and a failure refuses
     //     the take.

@@ -181,7 +181,8 @@ struct Walkqid *(*walk_attrs)(struct Spoor *c, struct Spoor *nc,
   A walk of several names that fails with anything but ENOENT cannot say at
   which name, so `dev9p_walk_attrs` answers the sentinel for that too, unlatched:
   this one resolution walks name by name, its X gates and mount split in order
-  (2026-11-02, B-3h audit round 3). It does so to the end of that run: until
+  (2026-11-02, B-3h audit round 3). It does so to the end of that run, or of the
+  prefix that a mount's or a link's split walks again: until
   2026-12-30 the resolver batched what was left after each step, so a failure at
   the last of N names was asked for N times.
   KNOWN COST on the latched fallback (P-5 audit F1, P3, tracked as #372):

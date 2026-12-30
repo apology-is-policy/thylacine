@@ -439,8 +439,9 @@ Two disciplines, split by who is at fault:
   can still do; the resolver's own clones say `ENOMEM` themselves. A value the Dev
   passes is bounded by `stalk_err_code`: `-1` and anything outside `[-4095,-2]` read
   `T_E_IO`. ERRORS.md ER-2. `open_cached` uses the same slot: a NULL after
-  `dev_walk_failed` fails the open with that errno, a NULL without it takes the normal
-  path ([[sub-kernel-stalk]]).
+  `dev_walk_failed` with EINTR fails the open, with another reason the resolver goes on name by
+  name, and a NULL without one takes the normal path ([[sub-kernel-stalk]]). `lock_sync` has three
+  ways: RELEASE for an unlock and a close, TAKE, which may be refused, and ACQUIRE.
 
 `dev_simple_attach` propagates a `spoor_alloc` NULL. The helpers are
 NULL-safe in their Spoor argument.

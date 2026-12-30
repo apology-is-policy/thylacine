@@ -204,9 +204,10 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
   else holds the Spoor, a reference or the image cache's keep (`spoor_others_hold`;
   `dev9p_lock_flush_queue` with `release_locks`), and
   otherwise leaves them to the last reference, which follows at once and hands the
-  run to a closer with its clunk. So does a close whose run is held still because the server has
-  no room (`p9_closer.close_unlocks_behind_a_held_run`): no unlock goes ahead of a run. An
-  unlock the server never applied (`-P9_E_INTR` with the
+  run to a closer with its clunk. Before its unlock a close waits for the runs of the file that dying
+  threads' closes left to a closer (`wb_closed_runs_wait`; `wb_closed` marks an open whose last
+  descriptor has gone), as every set-lock does: no table names those opens any more
+  (`p9_closer.an_unlock_waits_for_a_closed_run`; round 62C F1). An unlock the server never applied (`-P9_E_INTR` with the
   call's mark, `wb_note_cancelled`: flushed) on a
   fid the session still holds stays owed the same way, as does one a death cut short, sent or
   not;
@@ -222,7 +223,7 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
   with nothing staged as its controls; an fsync after each leg resends the
   cancelled run with nothing latched). A flush that fails otherwise still sends
   the request, and the error latches for the next write or fsync; a run that finds no room
-  is lost that way too, so nothing is held past the Tlock. The same
+  is lost that way too at an unlock, and refuses a take with `-T_E_NOLCK`. The same
   `-T_E_INTR` from `dev9p_lock_sync` stops a lock call's flush of the file's other
   opens ([[sub-kernel-filelock]]); `P9_E_INTR == T_E_INTR` is asserted where the
   value crosses.
@@ -241,7 +242,7 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
   file a fid names, and reuses inode numbers. On a session that stages, a
   plain file's identity is learned where its fid is made (vote M33: **A file's
   name**), so a lock call asks nothing more; elsewhere the first asks once.
-- `dev9p_lock_sync(c, RELEASE)` flushes `c`'s run when the thread may wait.
+- `dev9p_lock_sync(c, RELEASE or TAKE)` flushes `c`'s run when the thread may wait.
   A thread that may not (a death is pending) queues `dev9p_lock_flush_job`,
   which holds `c`, on the session closer as a job alone (`P9_NOFID`, see
   [[sub-kernel-ninep-attach]]). It is queued ahead of the owner's deferred
@@ -938,9 +939,9 @@ note cancelled the flush or ended the wait: `wb_note_cancelled`,
 `p9_attached_closes_wait` gave up: the run is held still and nothing is latched, so another open's
 change must not pass it; round 62 F1, `p9_closer.refused_leg_keeps_the_run`. Behind that wait the run
 has one more try, for it may have landed meanwhile or room have come from elsewhere:
-`p9_closer.a_wait_given_up_looks_again`. A lock call has no such
-answer: for `wb_flush_for_lock_locked` that try is the last, and lands the run or latches its error,
-`p9_closer.lock_passes_no_held_run`). On a negative return
+`p9_closer.a_wait_given_up_looks_again`. An unlock and a last close cannot be refused: for them that
+try is the last, `keep` false, and lands the run or latches its error,
+`p9_closer.lock_passes_no_held_run`, `.a_last_close_is_the_last_try`). On a negative return
 the operation does not happen, its pin is released, and a run it flushed
 stays held. A server's own Rlerror(EINTR), with no caught note behind it, is
 a refusal like any other (R5b-F6). A refusal is latched, put in `*refused`
@@ -965,8 +966,8 @@ reports one to every descriptor's next fsync; the holder keeps its latch for
 its own next write, fsync or last close. A third open's fsync, which flushes
 nothing, is told of the refusal once, by its record (below). A cached open whose leg failed fails the open:
 `dev9p_open_cached` records the errno with `dev_walk_failed` and returns
-NULL, and the resolver fails the open with it rather than take the normal
-path with the run still held (M15 round 5, R5b-F3; [[sub-kernel-stalk]]). A
+NULL, and the resolver fails the open with an EINTR at once and goes name by name with
+any other, where the normal open's leg answers (M15 round 5, R5b-F3; [[sub-kernel-stalk]]). A
 leg that landed a run returns NULL with no errno, and the normal path opens
 the file after the flush.
 

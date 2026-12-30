@@ -273,6 +273,7 @@ struct dev9p_priv {
     spin_lock_t               wb_lock;
     bool                      wb_eligible;  // create/OTRUNC-born + loose+cacheable plain file
     bool                      wb_known;     // wb_base is the file's true current end
+    bool                      wb_closed;    // its last descriptor has closed
     u32                       wb_flushers;  // in-flight flush count (freezes the run)
     int                       wb_err;       // latched flush errno (0 = none)
     u8                       *wb_buf;       // staged bytes (budget-charged wb_cap)

@@ -1118,8 +1118,10 @@ a caught note on the leg's own thread: flush(5) never applied the Twrite, the
 run stays held, and the operation returns `EINTR`. It did not happen, so no
 stat or read answers as if the bytes were not there. A death on the leg's
 thread: the run stays held for the next flusher. Either way the operation
-ends there: the fidless cached open fails the open with the leg's error and
-does not fall back to the normal open, whose leg would wait again.
+ends there. A caught note's `EINTR` fails the fidless cached open at once. Any
+other reason of a leg on a walk or a cached open is about a file that the caller
+may not be allowed to know of, or that a mount covers, so the resolver goes on
+name by name, and the leg of the file it reaches so, if it asks one, answers.
 
 **A leg that cannot land the run.** The server may refuse a run for want of
 room while closes that would make some are owed; the flush waits for them
@@ -1137,13 +1139,18 @@ that is not there yet ends with `snare:bus`, as for any page that cannot be read
 In that state the kernel has no memory for a closer's thread, and a page to fill
 is refused as readily.
 
-A lock cannot be held back so: a lock call goes to the server past a flush that
-failed (ARCH 9.6.11), and an unlock that is not sent keeps everybody out. The
-bytes would then land behind those of the lock's next holder, on another session.
-So for a lock call the try behind the wait is the last one: the run lands, or
-it is lost as a refused run is, with the error on the open. A last close sends no
-unlock ahead of a run it leaves held: the closer that lands the run gives the lock
-up behind it, as for a thread a death has reached.
+An unlock and a last close cannot be refused: an unlock that is not sent keeps
+everybody out, and nobody asks a closed descriptor again. Past a run that stays
+held the lock's next holder, on another session, would find older bytes land over
+its own. So for these two the try behind the wait is the last one: the run lands,
+or it is lost as any refused run is, with the error on the open, and a close
+answers it. A take can be refused, so it answers `ENOLCK` and the run stays held.
+
+**A run that a closer has.** A thread that dies in a last close leaves its run
+with the session's closer. An unlock, a take and a close that gives a lock up wait
+for such a run of their file as a leg does, though no descriptor of theirs names
+it: until 2026-12-30 a program whose thread was ended by a sibling's exec could
+unlock ahead of the bytes that thread had written.
 
 **A stat by name asks again.** The walk-fused getattr (POUNCE) learns which
 file it reached only from the walk. When the leaf is a held file, the leg

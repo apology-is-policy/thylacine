@@ -3422,7 +3422,11 @@ writes, as with NFS and Linux's v9fs, so:
   read what the holder wrote (Linux's NFS client flushes before any `setlk`, for
   this reason). A test changes nothing and flushes nothing. A flush that fails
   still sends the request: the error latches on the open, for its next write,
-  `fsync` or close. A thread a death has reached can send neither, so its flush goes to
+  `fsync` or close. Where the server has no room for the run and the wait for some
+  gave up (LARDER-DESIGN 12.6), a take answers `ENOLCK` and the run stays held; an
+  unlock and a close cannot be refused, so the run is lost then, as by any failure.
+  A run of the file that a dying thread's last close left to the closer is waited
+  for as well, by every set-lock and by the close that drops a lock. A thread a death has reached can send neither, so its flush goes to
   the session's closer as a job of its own and its release follows it there;
   the closer serves a session in order (FID-LIFECYCLE section 9). This covers
   an open another Proc still shares, whose run no close of this Proc hands
