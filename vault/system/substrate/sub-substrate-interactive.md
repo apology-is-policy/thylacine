@@ -29,6 +29,7 @@ code:
   - tools/interactive/ls-halcyon-field.exp
   - tools/interactive/ls-halcyon-both-ways.exp
   - tools/interactive/ls-gfx-direct-pointer.exp
+  - tools/interactive/ls-gfx-held-input.exp
   - tools/interactive/gfx_differ.py
   - tools/interactive/ls-halcyon-clipboard-restart.exp
   - tools/interactive/ls-halcyon-clipboard-uploads.exp
@@ -167,6 +168,12 @@ surface. It wants the pointer over the console alone, then zooms the battery's `
 until the display is that program's own, and takes each of the five shapes from the cursor's
 plane while the scanned picture stays one colour in every pixel. A `scanout composed` line
 before the program ends is a failure, so no leg can pass over a composed screen.
+
+`ls-gfx-held-input` boots the gate image and holds Enter over a program that does not read,
+until the console refuses input and aurora has to hold it. F10 has to raise the settings panel
+and Escape to drop it all the same. A Ctrl-C from the serial line then ends the program, and a
+command typed on the graphical keyboard runs behind every key that was held; `/ctl/cons` has
+to have counted refusals, or the ring never filled and the panel leg proved nothing.
 
 `ls-halcyon-clipboard-restart` boots that bake too, with the compositor's lever of
 `ls-halcyon-session-restart` armed. It copies a line, lets the compositor die, and wants the

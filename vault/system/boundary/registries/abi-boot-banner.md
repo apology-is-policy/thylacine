@@ -28,6 +28,7 @@ mirrors:
   - "tools/interactive/ls-halcyon-field.exp"
   - "tools/interactive/ls-halcyon-both-ways.exp"
   - "tools/interactive/ls-gfx-direct-pointer.exp"
+  - "tools/interactive/ls-gfx-held-input.exp"
   - "tools/interactive/ls-halcyon-clipboard-restart.exp"
   - "tools/interactive/ls-halcyon-clipboard-uploads.exp"
   - "tools/interactive/ls-halcyon-paste-latency.exp"
@@ -206,7 +207,7 @@ literal-mentions:
   - "tools/interactive/go8d.exp (a prose note)"
   - "tools/check-console-lines.py (exempts the base line by its text; a reword only drops the exemption, and the check then fails)"
 created: 2026-08-01
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## The surface
 
@@ -659,10 +660,11 @@ The opt-in `ls-halcyon-clipboard-restart`, `ls-halcyon-clipboard-uploads`, `ls-h
 `ls-halcyon-field` and `ls-halcyon-both-ways` scenarios fail on `EXTINCTION:` at every wait of
 their sessions. They are new mirrors of the unchanged prefix.
 
-### Pointer over a direct scanout (December 29)
+### Pointer over a direct scanout, held keys (December 29 and 30)
 
-The `ls-gfx-direct-pointer` scenario fails on `EXTINCTION:` at every wait of its session. It is
-a new mirror of the unchanged prefix.
+The `ls-gfx-direct-pointer` scenario fails on `EXTINCTION:` at every wait of its session, and
+`ls-gfx-held-input` at the wait of its own for the console's counters. They are new mirrors of
+the unchanged prefix.
 
 ### Paste-latency consumer (November 17)
 
