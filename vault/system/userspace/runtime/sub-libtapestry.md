@@ -21,7 +21,7 @@ hazards: []
 abis: []
 design: ["docs/TAPESTRY.md"]
 created: 2026-08-04
-updated: 2026-12-26
+updated: 2026-12-30
 ---
 ## The re-attach's pace (December 15, M86 d)
 
@@ -89,6 +89,13 @@ Host tests: `relief::tests`, `offers::tests`, `window::tests`. `Window` itself r
 under a limit, once there is room.
 
 ## Compositor gone, and the re-attach (December 15, vote M98)
+
+What a follower needs of the global `ctl` it reads in one go (`EventRing::ctl`, 512 bytes:
+the display's lines and the keyboard's come first, and the longest title of a layout leaves
+them room). `display_info` and `display_scale` take the display's; `display_and_keymap` also
+gives the rest of the `keymap` line, or nothing where that line is not there to its end. A
+buffer that ends inside a character counts as far as its last whole one (`characters`), so a
+title can never cost the display.
 
 `TapError::Gone` says the compositor is gone; `Closed` keeps saying that the
 compositor retired one surface (COMPOSITOR-SUPERVISION sections 6 and 10).
