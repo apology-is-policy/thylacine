@@ -594,8 +594,9 @@ session (operator vote 2026-09-29).
   Past the open's last close nobody reads that latch, so whoever loses the run
   then, this job or another open's operation, reports it (`p9_close_job_lost`);
   the job drops the file's cached pages.
-- A live close that gives a lock up, and finds a run of the file queued here,
-  queues its unlock behind it and waits until the closer is done with both
+- The last close of an open that took a lock, and every close of an exit, that find
+  a run of the file queued here queue their unlock behind it and wait until the closer
+  is done with both
   (`p9_attached_closes_wait`, which gives up as described below).
 - A die-pending thread's last close of a descriptor whose Spoor another
   reference still holds (a map, a Loom op) queues the same kind of job with

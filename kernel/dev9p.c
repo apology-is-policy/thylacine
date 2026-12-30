@@ -3905,9 +3905,11 @@ int dev9p_wb_queue_for_test(struct Spoor *c) {
 
 static u64 g_wb_queue_waits;           // looks again for a run on its way to a closer
 
+#ifdef KERNEL_TESTS
 u64 dev9p_wb_queue_waits(void) {
     return __atomic_load_n(&g_wb_queue_waits, __ATOMIC_RELAXED);
 }
+#endif // KERNEL_TESTS
 
 // For a thread that a death has reached and that is about to leave a closer the release
 // of a lock on self's file: the closer lands the file's held runs first, whichever open
@@ -3920,8 +3922,10 @@ u64 dev9p_wb_queue_waits(void) {
 // open with a run shares its file's name with no other holder, so it never waits here.
 //
 // A run there is no memory to queue is lost and told, as one the server refuses: a release
-// cannot be refused, and must not pass it. A flight in the air is its flusher's to answer
-// for. The reference may be the last by now, whose close ends there for the same reason.
+// cannot be refused, and must not pass it. (The ager may have queued a flush of it already,
+// or be about to: its mark does not say which.) One in the air is out of reach: this thread
+// may not wait for it, and what its flusher has not sent yet can land behind the release.
+// The reference may be the last by now, whose close ends there for the same reason.
 static void wb_holders_queue(struct dev9p_priv *self, u64 path) {
     struct p9_client *cl = self->client;
     if (!cl->loose) return;
@@ -4259,16 +4263,17 @@ static int dev9p_fd_close(struct Spoor *c, bool heard) {
     if (p->wb_eligible) {
         spin_lock(&p->wb_lock);
         if (close_may_wait())
-            rc = wb_flush_run_locked(p, c->qid.path, WB_ANY_RUN,       // or the latched failure
-                                     /*keep=*/!__atomic_load_n(&p->lock_granted, __ATOMIC_SEQ_CST));
-        else if (!p->wb_len && p->wb_err)
-            rc = -(p->wb_err);
+            (void)wb_flush_run_locked(p, c->qid.path, WB_ANY_RUN,
+                                      /*keep=*/!__atomic_load_n(&p->lock_granted, __ATOMIC_SEQ_CST));
         p->wb_known  = false;
         staged       = p->wb_len || p->wb_flushers;
+        // A loss is what the latch says, not what ended this thread's wait: a kill may, with
+        // the run landed by somebody else's flush meanwhile. While one stands there is none
+        // yet, and whoever loses it reports (wb_unlock).
+        if (!staged) rc = -(p->wb_err);
         p->wb_closed = true;
         wb_release_dead_locked(p);
         wb_unlock(p);
-        if (staged) rc = 0;                // no loss yet: whoever loses it reports (wb_unlock)
         // Nothing is held and nothing stages after this: another open may hold
         // the file now (12.6).
         if (!staged) wb_unregister(p);

@@ -2758,6 +2758,7 @@ void test_p9_closer_a_dying_close_leaves_the_files_runs_first(void);
 void test_p9_closer_a_close_leaves_its_unlock_behind_the_run(void);
 void test_p9_closer_a_dying_close_waits_for_a_run_on_its_way(void);
 void test_p9_closer_a_dying_close_loses_what_it_cannot_queue(void);
+void test_p9_closer_a_killed_close_tells_no_loss(void);
 void test_p9_closer_a_loss_past_the_last_close_is_told(void);
 void test_p9_closer_refused_op_gets_itself_a_closer(void);
 void test_p9_closer_refused_op_outlasts_another_sessions_refusals(void);

@@ -3428,14 +3428,16 @@ writes, as with NFS and Linux's v9fs, so:
   wait for some gave up (LARDER-DESIGN 12.6), a take answers `ENOLCK` and the run stays
   held; an unlock, and a close that gives a lock up, cannot be refused, so the run is
   lost then, as by any failure, whichever Proc wrote it. An unlock whose owner took no
-  lock gives nothing up: it is sent, and the run stays held. A close that finds a run
-  with the session's closer leaves its unlock there, behind the run, and waits until
-  both are done. It gives that wait up where the closer's queue cannot move for want of
-  memory: the lock then goes when the run has landed, and an exit goes on to give its
-  own memory back. A thread a death has reached can send neither: it leaves the
-  session's closer the flush of the file's runs and its release behind them, and the
-  closer serves a session in order (FID-LIFECYCLE section 9). A run there is no memory
-  to queue is lost, and told as any other.
+  lock gives nothing up: it is answered, and the run stays held. The last close of an
+  open that took a lock, and every close of an exit, that find a run with the session's
+  closer leave their unlock there, behind the run, and wait until both are done. They
+  give that wait up where the closer's queue cannot move for want of memory: the lock
+  then goes when the run has landed, and an exit goes on to give its own memory back. An
+  unlock call, and a close that drops the locks of a Proc which goes on, wait. A thread a
+  death has reached can send neither: it leaves the session's closer the flush of the
+  file's runs and its release behind them, and the closer serves a session in order
+  (FID-LIFECYCLE section 9). LARDER-DESIGN 12.6 says what is left where there is no
+  memory even for those jobs.
 
 **Pouch.**
 - `fcntl` `F_SETLK`, `F_SETLKW` and `F_GETLK` use the Proc owner.

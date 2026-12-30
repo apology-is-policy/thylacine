@@ -1147,7 +1147,7 @@ the run lands, or it is lost as any refused run is, with the error on the open t
 held it, and a close answers its own. In that state one program's unlock can so cost
 another program its run, and a read lock, which a program that may only read the file
 can take, is enough for it. An unlock whose owner took no lock gives nothing up, and
-needs no right on the file at all: it is sent, and the run stays held. A take can be
+needs no right on the file at all: it is answered, and the run stays held. A take can be
 refused, so it answers `ENOLCK` and the run stays held. A last close with no lock to
 give up keeps the run as well, and leaves it to the session's closer, behind the
 close that makes the room.
@@ -1165,17 +1165,23 @@ child, when its last close was still under way on another thread, or when the th
 that closed it had died.
 
 A run that a closer has is waited for by an unlock and a take, as by every other
-operation. A close leaves its unlock to the closer, behind that run, and waits until
-the closer is done with both. The queue can stand behind closers that all wait on
-silent servers, with no memory for another; the close gives its wait up then, as the
-wait for room does. An exit is made of such closes, and what it holds may be the
-memory that the closer needs. The lock is given up when the run has landed.
+operation, and by a close that drops the locks of a Proc which goes on. The last close
+of an open that took a lock, and every close of an exit, leave their unlock to the
+closer, behind that run, and wait until the closer is done with both. The queue can
+stand behind closers that all wait on silent servers, with no memory for another; such
+a close gives its wait up then, as the wait for room does, and the lock is given up
+when the run has landed. What an exit holds may be the memory that the closer needs.
+With no memory even for the small job that carries the unlock, the close waits until
+there is some, for its clunk must not pass the run.
 
 A dying thread runs no leg: it has the closer land the file's runs ahead of its own
 release. A run whose open is at its last reference on another thread is on its way to
 the closer's queue, and the release waits for it to stand there, which takes no
-server. A run there is no memory to queue is lost, as by a refusal: the release must
-not pass it, and cannot be refused.
+server. A run there is no memory to queue is lost, as by a refusal, though a flush of it
+may stand in the queue already: the release must not pass it, and cannot be refused. One
+case is left. Where there is no memory for that job and another thread has the run in the
+air, the dying thread can neither wait for it nor lose it, and what that flush has not
+sent yet can land behind the release.
 
 **A stat by name asks again.** The walk-fused getattr (POUNCE) learns which
 file it reached only from the walk. When the leaf is a held file, the leg

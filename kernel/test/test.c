@@ -4840,6 +4840,8 @@ struct test_case g_tests[] = {
                                        test_p9_closer_a_dying_close_waits_for_a_run_on_its_way, false, NULL },
     { "p9_closer.a_dying_close_loses_what_it_cannot_queue",
                                        test_p9_closer_a_dying_close_loses_what_it_cannot_queue, false, NULL },
+    { "p9_closer.a_killed_close_tells_no_loss",
+                                       test_p9_closer_a_killed_close_tells_no_loss, false, NULL },
     { "p9_closer.a_loss_past_the_last_close_is_told",
                                        test_p9_closer_a_loss_past_the_last_close_is_told, false, NULL },
     { "p9_closer.refused_op_gets_itself_a_closer",

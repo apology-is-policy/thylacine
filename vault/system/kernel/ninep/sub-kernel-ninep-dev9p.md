@@ -241,6 +241,9 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
 - A run lost past its open's last close (`wb_closed`) has no latch reader left: `wb_run_lost_locked`
   leaves the loss in `wb_untold`, and `wb_unlock` prints it once the lock is gone, whoever lost
   it (`p9_closer.a_loss_past_the_last_close_is_told`).
+  The last close itself answers what the latch says once nothing is held, not what ended its
+  own wait: a kill may end it with the run landed by another open's flush
+  (`p9_closer.a_killed_close_tells_no_loss`).
 - A thread that a death has reached sends nothing. Where it leaves a closer the release of a
   lock, by `dev9p_unlock_queue` or by the clunk of a fid that may hold one (`dev9p_close`),
   `wb_holders_queue` first queues a flush of each run of the file as a job alone

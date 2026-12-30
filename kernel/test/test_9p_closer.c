@@ -4669,6 +4669,57 @@ void test_p9_closer_a_dying_close_loses_what_it_cannot_queue(void) {
     TEST_EXPECT_EQ((u64)(s64)crc, (u64)(s64)-T_E_IO, "its writer's close tells");
 }
 
+// A last close waits for room, its run lands through another open's flush meanwhile, and a kill
+// ends the wait: nothing is lost, and the console is told of nothing.
+void test_p9_closer_a_killed_close_tells_no_loss(void) {
+    TEST_ASSERT(closer_quiet(), "the pool is quiet at entry");
+    struct wbc w = {0};
+    struct rl_stuck k = {0};
+    u64  told = 1;
+    int  sync = 1;
+    g_rl_peer = NULL;
+    bool opened = wbc_open(&w), waits = false, killed = false;
+    if (opened) g_rl_peer = pw_open_peer(&w);
+    bool held = g_rl_peer && ((struct dev9p_priv *)w.f->aux)->wb_len == WBC_LEN;
+    if (held) rl_stick(&k, w.a);
+    if (k.owed) {
+        u64 errors = closer_now().job_errors, naps = closer_now().room_waits;
+        g_rec_a.room_refusals = 1;
+        g_t1_spoor = w.f;
+        g_rr.rc    = 1;
+        p9_close_flush_quiet_for_test(true);
+        if (test_dying_start(&g_rr_thread, rl_entry, (void *)(u64)RL_CLOSE, /*dead_now=*/false)) {
+            TEST_YIELD_UNTIL_SOFT(closer_now().room_waits != naps || test_dying_done(&g_rr_thread));
+            waits = !test_dying_done(&g_rr_thread);
+            sync  = dev9p.fsync(g_rl_peer, 0);
+            if (!test_dying_done(&g_rr_thread)) { test_dying_kill(&g_rr_thread); killed = true; }
+            TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_rr_thread));
+            if (test_dying_done(&g_rr_thread)) test_dying_reap(&g_rr_thread);
+        }
+        p9_close_flush_quiet_for_test(false);
+        told = closer_now().job_errors - errors;
+    }
+    struct srv_rec rec = {0};
+    rec_take(&rec);
+    rl_unstick(&k);
+    if (!g_rr_thread.proc && closer_quiet()) {
+        if (g_rl_peer) (void)wbc_fd_close(g_rl_peer);
+        if (w.f) spoor_clunk(w.f);
+        TEST_YIELD_UNTIL_SOFT(closer_quiet());
+        wbc_end(&w);
+        rl_end(&k);
+    }
+
+    TEST_ASSERT(opened && held && k.owed, "a held run, and a close behind the only closer, which is stuck");
+    TEST_ASSERT(waits && killed, "the last close waits for room, and is killed there");
+    TEST_EXPECT_EQ((u64)rec.nroom_refused, 1ull, "its run was refused");
+    TEST_EXPECT_EQ((u64)(s64)sync, 0ull, "a peer's fsync");
+    TEST_EXPECT_EQ((u64)rec.nwrite, 1ull, "lands it");
+    TEST_EXPECT_EQ((u64)rec.write_sum, (u64)wbc_sum(), "byte for byte");
+    TEST_EXPECT_EQ((u64)g_rr.rc, 0ull, "the close tells of no loss");
+    TEST_EXPECT_EQ(told, 0ull, "nor does the console");
+}
+
 // A last close with no lock kept its run, answered well, and found no memory to queue it; a
 // map holds the open. Whoever loses the run then has no write, fsync or close of that open
 // left to tell it by: the console is told, once.

@@ -585,7 +585,8 @@ once, because the flush it runs drops the run on a failure. Past an open's last 
 calls it where the run is lost, in a job or in another open's operation, since nobody reads
 the latch from there. A last close no program hears reports a loss it finds itself, with no
 job, so `job_errors` counts losses and can pass `jobs`. Legs: `p9_closer.job_loses_a_run_loudly`,
-`.job_reports_a_first_jobs_loss`, `.dying_close_reports_a_retired_flush`.
+`.job_reports_a_first_jobs_loss`, `.dying_close_reports_a_retired_flush`,
+`.a_loss_past_the_last_close_is_told`, `.a_killed_close_tells_no_loss`.
 
 ## Concurrency
 
