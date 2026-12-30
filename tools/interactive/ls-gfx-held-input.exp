@@ -78,9 +78,17 @@ if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp "pwd\n"} err]} {
 }
 lc_expect_re {\n/home/michael\r} "the command typed behind the held Enters"
 lc_send "cat /ctl/cons"
-lc_expect_re {rx_bp_raw: *([0-9]+)\r\nrx_bp_flush: *([0-9]+)\r} "the console's counters"
-set raw $expect_out(1,string)
-set flush $expect_out(2,string)
+# lc_expect_re keeps what it matched to itself.
+set timeout $lc_cmd_timeout
+expect {
+    -re {rx_bp_raw: *([0-9]+)\r\nrx_bp_flush: *([0-9]+)\r} {
+        set raw $expect_out(1,string)
+        set flush $expect_out(2,string)
+    }
+    -re {EXTINCTION:} { lc_extinction_fail "kernel extinction before the console's counters" }
+    timeout { lc_fail "the console's counters did not come" }
+    eof { lc_fail "unexpected EOF before the console's counters" }
+}
 if {$raw + $flush == 0} { lc_fail "the console refused nothing (raw $raw, line $flush): the ring never filled" }
 lc_pass "held-input: the console had refused input (raw $raw, line $flush), and what was held reached the shell in order"
 
