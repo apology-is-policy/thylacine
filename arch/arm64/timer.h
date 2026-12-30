@@ -111,6 +111,8 @@ u64 timer_longest_gap_ms_for_test(void);
 // ticks). Useful for fine-grained delta measurements; coarse ticks come
 // from timer_get_ticks. Same timebase as the virtual timer + tsleep.
 u64 timer_get_counter(void);
+// How often it counts in a second, as CNTFRQ_EL0 has it: also before timer_init, and 0 where nobody wrote it.
+u64 timer_read_hz(void);
 
 // Read CNTFRQ_EL0 (counter frequency in Hz). Cached after timer_init.
 u32 timer_get_freq(void);

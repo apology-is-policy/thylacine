@@ -84,6 +84,9 @@ than silently arming an interrupt nobody handles.
 a program's access to the virtual timer, which is this kernel's tick: a program that turned that off and went on
 computing had its CPU for good ([[inv-i8]]). `hardening.nothing_inherited` sets the bits and wants them gone.
 
+**Before `timer_init`** the boot has two reads that need no state: `timer_get_counter`, and `timer_read_hz`, which is CNTFRQ_EL0 as the register
+has it and may be 0. The questions to a board's firmware come then ([[sub-kernel-fwscreen]]) and bound their waits with these; `timer_now_ns` is still 0.
+
 ## Mechanism
 
 **Bring-up.** Read the counter frequency; ending the world if firmware left it
