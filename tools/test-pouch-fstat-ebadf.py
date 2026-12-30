@@ -105,7 +105,9 @@ assert len(disp) == 7, disp
 stat = re.sub(r'\b__unused\b', '__unused_pad', bits('stat.h'))
 modes = re.findall(r'(?m)^#define S_IS?F?(?:MT|SOCK)\b.*$', read('include/sys/stat.h'))
 assert len(modes) == 3, modes
-(a.output/'linux-stat.h').write_text('#ifndef LINUX_STAT_H\n#define LINUX_STAT_H\n'+stat+'\n'.join(modes)+'\n#endif\n')
+# glibc's <fcntl.h> defines a struct stat and two of the modes of its own: musl's go by another name.
+undef = ''.join('#undef %s\n' % re.match(r'#define (\w+)', m)[1] for m in modes)
+(a.output/'linux-stat.h').write_text('#ifndef LINUX_STAT_H\n#define LINUX_STAT_H\n#define stat pouch_stat\n'+stat+undef+'\n'.join(modes)+'\n#endif\n')
 termios = read('include/termios.h')
 types = re.findall(r'(?m)^typedef unsigned (?:char|int) (?:cc_t|speed_t|tcflag_t);$|^#define NCCS \d+$', termios)
 assert len(types) == 4, types
@@ -124,7 +126,7 @@ for rel in ('src/internal/_pouch_fd.h', 'src/internal/_pouch_net.h', 'src/intern
     (a.output/Path(rel).name).write_text(read(rel))
 
 (a.output/'inputs.json').write_text(json.dumps({str(x): hashlib.sha256(x.read_bytes()).hexdigest() for x in inputs}, indent=2)+'\n')
-sdk = ['-isysroot', subprocess.check_output(['xcrun', '--show-sdk-path'], text=True).strip()] if platform.system() == 'Darwin' else []
+sdk = ['-isysroot', subprocess.check_output(['xcrun', '--show-sdk-path'], text=True).strip()] if platform.system() == 'Darwin' else ['-D_DEFAULT_SOURCE']
 for opt in ('0', '2'):
     exe = a.output.resolve()/('test-O'+opt)
     cmd = [a.cc, *sdk, '-std=c11', '-O'+opt, '-g', '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-Wall', '-Wextra', '-Werror',

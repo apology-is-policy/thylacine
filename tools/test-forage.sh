@@ -79,6 +79,18 @@ for pin in "source.webkit commit" "cache.icu4c sha256" "cache.icu4c file"; do
     fi
 done
 assert_grep "$(manifest_sections source.)" "source.webkit" "A10 enum: source. includes webkit"
+# The cone holds every path of the series that is in the tree: a patch that brings a directory
+# of its own is refused by every forage otherwise, and by nothing before that.
+wk_cone="$(manifest_get source.webkit sparse)"
+wk_out="$(outside_cone "$wk_cone" "$REPO_ROOT"/usr/ports/webkit/patches/*.patch)"
+if [[ -n "$wk_cone" && -z "$wk_out" ]]; then ok "A10 cone: holds the whole WebKit series"; else bad "A10 cone: ${wk_out:-no cone}"; fi
+wk_out="$(outside_cone "${wk_cone% *}" "$REPO_ROOT"/usr/ports/webkit/patches/*.patch)"
+if [[ -n "$wk_out" ]]; then ok "A10 cone: one directory fewer is seen ($wk_out)"; else bad "A10 cone: one directory fewer goes unseen"; fi
+# `engine` gathers all that build_webkit asks for.
+engine=" $(target_sections engine) "
+for sec in $(target_sections webkit) $(target_sections codecs) $(target_sections libxml2) $(target_sections fonts) $(target_sections sqlite) $(target_sections openssl) $(target_sections curl); do
+    if [[ "$engine" == *" $sec "* ]]; then ok "A10 engine gathers $sec"; else bad "A10 engine does not gather $sec"; fi
+done
 
 # A11: every pin feeding the library tests (CHUNK_LIBTESTS) is the same shape:
 # build.sh refuses a tarball by its own literal file name and sha256. Derived
@@ -227,7 +239,7 @@ echo two-b > "$TMP/mk/keep/a.txt" && $G -C "$TMP/mk" commit -qam stack && $G -C 
 # series/o: one patch that edits a file OUTSIDE the cone (skip/)
 mkdir -p "$SER/o" && $G clone -q "$UP" "$TMP/mko" && echo y > "$TMP/mko/skip/b.txt"
 $G -C "$TMP/mko" commit -qam outside && $G -C "$TMP/mko" format-patch -q -1 -o "$SER/o"
-sparse_fix() {   # COMMIT [PATH] -> a manifest with one clone-sparse section
+sparse_fix() {   # COMMIT [PATH [SERIES [CONE]]] -> a manifest with one clone-sparse section
     cat > "$TMP/sparse.toml" <<EOF2
 [meta]
 schema = "1"
@@ -239,7 +251,8 @@ repo = "file://$UP"
 tag = "v1"
 commit = "$1"
 branch = "port"
-sparse = "keep"
+sparse = "${4:-keep}"
+whole = "skip"
 patches = "${3:-series/p}"
 feeds = "thing feed"
 forageable = "clone-sparse"
@@ -319,6 +332,22 @@ out="$(runs source.thing 2>&1)"; rc=$?
 if [[ $rc -ne 0 ]]; then ok "C11 a patch outside the cone exits nonzero"; else bad "C11 a patch outside the cone was accepted"; fi
 assert_grep "$out" "touches skip/b.txt, outside the sparse cone" "C11 names the path and the cone"
 if [[ "$(git -C "$TMP/co11" rev-parse HEAD 2>/dev/null)" == "$PINSHA" ]]; then ok "C11 nothing applied"; else bad "C11 the checkout moved"; fi
+
+# C12: a cone that names a directory below keep/ holds keep's own files too, so a
+# patch to one of them is inside; one to a file beside the directories above it is not.
+sparse_fix "$PINSHA" "$TMP/co12" series/p keep/deep
+out="$(runs source.thing 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$(cat "$TMP/co12/keep/a.txt" 2>/dev/null)" == "two" ]]; then ok "C12 a file above a cone directory is inside the cone"; else bad "C12 refused or not applied: $out"; fi
+if [[ -e "$TMP/co12/skip/b.txt" ]]; then bad "C12 skip/ is checked out"; else ok "C12 the rest stays out"; fi
+sparse_fix "$PINSHA" "$TMP/co12b" series/o keep/deep
+out="$(runs source.thing 2>&1)"; rc=$?
+if [[ $rc -ne 0 ]]; then ok "C12 a file of another directory is outside"; else bad "C12 a file of another directory was accepted"; fi
+
+# C13: what the section calls whole is added to the checkout, and moves no commit.
+sparse_fix "$PINSHA" "$TMP/co12" series/p keep/deep
+at="$(git -C "$TMP/co12" rev-parse HEAD)"
+out="$( (REPO_ROOT="$TMP"; MANIFEST="$TMP/sparse.toml"; DRY=0; widen_whole source.thing) 2>&1)"; rc=$?
+if [[ $rc -eq 0 && -e "$TMP/co12/skip/b.txt" && "$(git -C "$TMP/co12" rev-parse HEAD)" == "$at" ]]; then ok "C13 the whole source is there"; else bad "C13 not widened: $out"; fi
 
 # C8: a checkout at the pin plus a PREFIX of the series gets only the rest
 sparse_fix "$PINSHA" "$TMP/cp" series/p

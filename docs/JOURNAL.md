@@ -23,6 +23,28 @@ needed the operator.
 
 ---
 
+## 2026-12-30 -- Main: the browser's engine paints its first pages on Thylacine
+
+WebKit's page engine runs on Thylacine now (B-5). A program, `pagepaint`, loads a page through WebKit's own three processes and writes what it looks like into a picture. There is no window yet, and no image holds the engine unless one asks for it.
+
+**What the operator decided.** The engine follows WebKit's stable line and draws on the CPU (2026-12-26). It may go to main without its window (vote 243), and before the half that confines its processes (vote 244).
+
+**What it is not yet.** A page's process can open whatever its user can. Until B-6 lands, `pagepaint` is for pages that one trusts.
+
+**A program that is hours of work must say what it was made of.** The engine is built on another machine and copied here. The first record of its origin described the tree and not what the program was really linked with, so a program over an old C library would have been taken. Now the record names the sources, the compiler, the libraries, the recipes and the program's own sum, and a bake refuses anything else. It is strict: the engine of three days ago does not fit this tree any more, though since then only comments in a header and the patches' descriptions have changed. So it was built again for this landing.
+
+**Two causes that looked like one.** A page's process ended now and then when a scrollbar came or went. The first cure closed one way into the mode that needs a GPU; the page went on dying, because two other parts of the engine switch the same mode on by themselves. The cure stands at the switch now.
+
+**A test that had been green by luck.** In the first run for this landing a page did not find a Blob that the run before had stored. Three days earlier the same test had passed. The file system came under suspicion first, because two of its parts had learned to write by the clock since then. A trace of every look at the stored file cleared it: 27 readings, the same answer each time, and the engine refused 11 of them. Every file's time is a whole second here, and the way the port had it converted could fall to either side of that second. It is converted directly now (the cure is Nova's), and the test reads the Blob twenty times in one run, because once passes more often than not.
+
+**What stands between the branch and this commit.** The merge with main had four conflicts, all in tables. One text merged without a conflict and was wrong afterwards: a comment that said the reaper of shared mappings never meets a fork. Main had meanwhile added a step that can. The reading of every shared file found it, no test could have.
+
+**Evidence.** on the Mac over main 48e48594d with this commit's tree but for its texts: one ci bake with the engine, the kernel suite 3499 of 3502 (three skipped), ls-webkit and ls-jsc. Over main 64ff793a9 the same evening: 57 host checkers with 617 legs and none failed, ls-libs (13 suites, among them OpenSSL's 464 programs) and ls-curl; since then the port has changed in one conversion of the engine (patch 0009) and one test page. Not run: the gate of many boots, and the sanitizers.
+
+**Open.** The confined half (B-6), under review. Nothing tells the engine that memory runs short, so a page's process grows until the kernel refuses it a page. A killed process leaves its temporary files in `/tmp` until the next start.
+
+---
+
 ## 2026-12-29 -- Leda and Astra: may Thylacine write to a real card? The rehearsal, and who judges the judge
 
 On the uConsole nobody but the firmware can say how the card's slot is wired and clocked. So a program asks it all the time, and when its word is gone the card's server is stopped at once. Before a real card is written to, that rule has to be seen on the emulated Raspberry Pi 4 with the whole system on a card.
