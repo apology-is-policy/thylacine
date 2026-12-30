@@ -42,8 +42,8 @@
 #      tile) asks; Close tile closes the tile, its terminal ends at once
 #      although the command has it open, and no live sleep remains
 #      (`ps | grep sleep | grep ALIVE` exits 1; the ended command stays a ZOMBIE
-#      row until joey reaps it after the session). The header's x refuses a
-#      pane's only tile. A job started in the background outlives its tile's
+#      row until joey reaps it after the session). The header's x closes a
+#      pane's only tile while another pane has one. A job started in the background outlives its tile's
 #      close (the same check exits 0, before the close too: the control, and the
 #      positive twin of 8a's negative), and a shell with only a background job
 #      closes without asking.
@@ -72,7 +72,8 @@
 #      that limit's key changes nothing.
 #  16. [Layouts] on a fresh workspace: `halcyon layout save / restore / list /
 #      delete`.
-#  17. [Profiles, halcyon.rc, the theme, log out] closing every tile logs out;
+#  17. [Profiles, halcyon.rc, the theme, log out] the x of the session's last
+#      tile is refused, and closing it by Super+Shift+Q logs out;
 #      with an empty ~/lib/halcyon.rc and `legacy` in ~/lib/halcyon/profile the
 #      next session starts one tile under the legacy profile, with the theme
 #      the picker saved, where the reference, the picker and Super+K are dropped
@@ -753,12 +754,13 @@ cmd "ps | grep sleep | grep ALIVE"
 want {halcyond: status bar \d+ painted [^\r\n]*exit 1 notice "[^"]*" running false} "no live sleep outlives its closed tile" 15
 lc_pass "manual(8a): Super+Shift+Q over a running command asks first; Close tile closes the tile, its terminal ends at once although the command has it open, and the command has ended"
 
-# With the stacked tile closed the tour's pane holds one tile again: its x is refused.
+# With the stacked tile closed the tour's pane holds one tile again. Its x
+# closes it, and the pane with it, while the session has other tiles. The
+# last one's x is refused (17c).
 set th [header_of $T]
 click [expr {[lindex $th 0] + [lindex $th 2] - 9}] [expr {[lindex $th 1] + [lindex $th 3] / 2}]
-want "halcyond: final tile is protected \\(pane $T\\)" "the x on a stack's last tile"
-want {halcyond: status notice "FINAL TILE IS PROTECTED" \(refusal\)} "the refusal on the bottom rail" 10
-lc_pass "manual(8b): the header's x refuses a stack's last tile, reported as FINAL TILE IS PROTECTED"
+want "halcyond: tile $T hung up" "the x on a pane's only tile closes it"
+lc_pass "manual(8b): the header's x closes a pane's only tile while another pane has one"
 
 # A job started in the background is no part of the close: it outlives its
 # tile. The control is the same check finding the job before the close.
@@ -1140,6 +1142,20 @@ key "meta_l+shift+2"
 want {tapestryd: workspace move keeps the empty pane [0-9]+} "Super+Shift+2 moves workspace 1's only tile and keeps its pane"
 key "meta_l+2"
 want {halcyond: status bar \d+ painted [^\r\n]*workspaces 1,2 active0 1} "to workspace 2, holding both tiles"
+# One of the two closes; the other is the session's last, although the display
+# still lists workspace 1 (its kept pane, the console's behind it). Its x is
+# refused, and its shell goes on; the control is 8b's x, which closed a tile.
+key "meta_l+shift+q"
+set m [want "halcyond: tile ($X|$Y) hung up" "Super+Shift+Q closes one of the two tiles" 15]
+set left [expr {[string match "*tile $X hung up" $m] ? $Y : $X}]
+after 1500
+set lh [header_of $left]
+click [expr {[lindex $lh 0] + [lindex $lh 2] - 9}] [expr {[lindex $lh 1] + [lindex $lh 3] / 2}]
+want "halcyond: final tile is protected \\(pane $left\\)" "the x of the session's last tile is refused"
+drain
+cmd "echo still here"
+want $bar_ok "the last tile's shell goes on after its x"
+lc_step "the x of leaf $left, the session's last tile, was refused"
 set closes 0
 set out 0
 while {!$out && $closes < 10} {
@@ -1168,7 +1184,7 @@ expect {
     timeout { lc_fail "the login prompt did not take the name typed on the display's keyboard" }
     eof { lc_fail "EOF at the second login" }
 }
-lc_pass "manual(17c): closing every tile of workspace 2 ($closes closes) logs out; the display returns to workspace 1 and its login prompt takes the keys"
+lc_pass "manual(17c): the x of the session's last tile is refused; closing it with Super+Shift+Q ($closes closes) logs out; the display returns to workspace 1 and its login prompt takes the keys"
 type "correct-horse-battery-staple-v1\n"
 set m [want {halcyond: theme ([^(\r\n]+) \([^\r\n]*; profile legacy \(} "the second session reads ~/lib/halcyon/profile" 60]
 regexp {theme ([^(\r\n]+) \(} $m -> theme2

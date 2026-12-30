@@ -47,7 +47,6 @@ use aurora::{config, osd, render};
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use cornucopia::Atlas;
 use libthyla_rs::time::{monotonic_ns, sleep, Duration};
 use libthyla_rs::{
     t_close, t_open, t_poll, t_read, t_write, TPollFd, T_OREAD, T_OWRITE, T_POLLIN,
@@ -493,42 +492,32 @@ pub extern "C" fn rs_main() -> i64 {
     // rather than failing the console -- a persisted font can never brick.
     // (Realistically inert: the default advance 10 fits every sane mode, even
     // 320x200; this is defense for the absurd, exactly like the mode heal.)
-    let mut adv = settings.font;
-    if !cornucopia::ADVANCES.contains(&adv) {
-        // Normalize a bogus saved value to BOTH the local `adv` and settings
-        // (unreachable today -- parse + the OSD only yield ADVANCES members --
+    if !cornucopia::ADVANCES.contains(&settings.font) {
+        // Unreachable today -- parse + the OSD only yield ADVANCES members --
         // but a stray settings.font must never round-trip to disk via a later
-        // config::save).
-        adv = cornucopia::DEFAULT_ADVANCE;
-        settings.font = adv;
+        // config::save.
+        settings.font = cornucopia::DEFAULT_ADVANCE;
     }
-    let mut atlas = Atlas::for_advance(adv);
-    if w / atlas.cell_w() < 20 || h / atlas.cell_h() < 5 {
+    let mut scale = surf.display_scale().unwrap_or(100);
+    let mut m = Metrics::of(aurora::advance_at(settings.font, scale, w, h));
+    if w / m.cell_w < 20 || h / m.cell_h < 5 {
         for &a in cornucopia::ADVANCES.iter() {
-            if a >= adv {
+            if a >= settings.font {
                 continue; // only sizes strictly smaller than the failing one
             }
-            let at = Atlas::for_advance(a);
-            if w / at.cell_w() >= 20 && h / at.cell_h() >= 5 {
-                adv = a;
-                atlas = at;
+            let at = Metrics::of(a);
+            if w / at.cell_w >= 20 && h / at.cell_h >= 5 {
+                say!("aurora: font-size {} too large for {}x{}; using {}",
+                     settings.font, w, h, a);
+                settings.font = a; // runtime fit; NOT persisted (preference survives)
+                m = at;
                 break;
             }
         }
-        if adv != settings.font {
-            say!("aurora: font-size {} too large for {}x{}; using {}",
-                 settings.font, w, h, adv);
-            settings.font = adv; // runtime fit; NOT persisted (preference survives)
-        }
     }
-    let mut m = Metrics {
-        cell_w: atlas.cell_w(),
-        cell_h: atlas.cell_h(),
-        baseline: atlas.baseline(),
-        off_x: 0,
-        off_y: 0,
-        atlas,
-    };
+    // The setting that the grid is drawn by, for a size that the OSD offers
+    // and the display refuses.
+    let mut font = settings.font;
     let mut cols = w / m.cell_w;
     let mut rows = h / m.cell_h;
     if cols < 20 || rows < 5 {
@@ -757,23 +746,16 @@ pub extern "C" fn rs_main() -> i64 {
                                 // the UNCHANGED surface, resize the Vt, rewrite
                                 // the winsize (the proven cfg-3 reweave tail),
                                 // and persist. A size too LARGE for this display
-                                // is REFUSED (revert to the current advance ==
-                                // cell_w) so a cycle can never strand the fbcon.
-                                let na = Atlas::for_advance(settings.font);
-                                let (ncols, nrows) = (w / na.cell_w(), h / na.cell_h());
+                                // is REFUSED (revert to the size in force) so a cycle can never strand the fbcon.
+                                let to = Metrics::of(aurora::advance_at(settings.font, scale, w, h));
+                                let (ncols, nrows) = (w / to.cell_w, h / to.cell_h);
                                 if ncols < 20 || nrows < 5 {
                                     say!("aurora: font-size {} too large for {}x{}; keeping {}",
-                                         settings.font, w, h, m.cell_w);
-                                    settings.font = m.cell_w as u8;
+                                         settings.font, w, h, font);
+                                    settings.font = font;
                                 } else {
-                                    m = Metrics {
-                                        cell_w: na.cell_w(),
-                                        cell_h: na.cell_h(),
-                                        baseline: na.baseline(),
-                                        off_x: 0,
-                                        off_y: 0,
-                                        atlas: na,
-                                    };
+                                    font = settings.font;
+                                    m = to;
                                     cols = ncols;
                                     rows = nrows;
                                     term.resize(cols, rows);
@@ -841,8 +823,13 @@ pub extern "C" fn rs_main() -> i64 {
                     hold.cut();
                     let ow = (e.value >> 16) as usize;
                     let oh = (e.value & 0xffff) as usize;
+                    // A changed scale comes as a CONFIGURE to every surface
+                    // (HALCYON-SCALE 4), and a new size can leave room for
+                    // larger cells, or no longer.
+                    scale = surf.display_scale().unwrap_or(scale);
+                    let to = Metrics::of(aurora::advance_at(font, scale, ow, oh));
                     let sub_floor =
-                        ow / m.cell_w < 20 || oh / m.cell_h < 5;
+                        ow / to.cell_w < 20 || oh / to.cell_h < 5;
                     if sub_floor && !(ow == w && oh == h) {
                         // This arm declines the offer and keeps the current
                         // generation, so it never reaches handle_configure --
@@ -860,15 +847,16 @@ pub extern "C" fn rs_main() -> i64 {
                         }
                     } else {
                         match surf.handle_configure(&e) {
-                            Ok(false) => {
+                            Ok(false) if to.cell_w == m.cell_w => {
                                 // Same-size: the redraw request.
                                 for d in term.dirty.iter_mut() {
                                     *d = true;
                                 }
                             }
-                            Ok(true) => {
-                                // Reweaved onto the new generation: the
-                                // old pixel view is gone. Re-derive the
+                            Ok(_) => {
+                                // Reweaved onto the new generation, whose
+                                // old pixel view is gone, or cells of another
+                                // size on the old one. Re-derive the
                                 // grid, resize the Vt (cursor-anchored),
                                 // and hand the damage pass a FULL frame
                                 // (BG-fill + all rows + present(None) --
@@ -886,6 +874,7 @@ pub extern "C" fn rs_main() -> i64 {
                                 // grid past the guard -- memory-safe (.max(1)
                                 // + Vt::resize handle cols/rows >= 1), only a
                                 // cosmetically-small fbcon, never a panic.
+                                m = to;
                                 cols = (w / m.cell_w).max(1);
                                 rows = (h / m.cell_h).max(1);
                                 term.resize(cols, rows);
@@ -1052,6 +1041,8 @@ pub extern "C" fn rs_main() -> i64 {
                         Ok(s) => {
                             w = s.w as usize;
                             h = s.h as usize;
+                            scale = s.display_scale().unwrap_or(scale);
+                            m = Metrics::of(aurora::advance_at(font, scale, w, h));
                             cols = (w / m.cell_w).max(1);
                             rows = (h / m.cell_h).max(1);
                             term.resize(cols, rows);

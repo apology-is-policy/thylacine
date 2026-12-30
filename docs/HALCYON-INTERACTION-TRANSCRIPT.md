@@ -234,7 +234,9 @@ As built (`usr/halcyond/src/mouse.rs`, `Tile::{pointer, press, drag, release}`):
   the screen, so a drag held at its edge does not go on there unseen.
 - A press waits while a program holds its frame (a synchronized update), as a key or the
   `inspect` action that begins an inspection does, and so does what follows it on that
-  tile. The view it freezes is a whole one.
+  tile. The view it freezes is a whole one. At a tile that has yet to show its first
+  picture, or the first at a new size, a press is dropped and a key waits for the picture
+  (TAPESTRY-STORAGE.md).
 - No program is told of the mouse yet: the terminal knows no mouse reports. In a
   full-screen program's screen a drag does nothing.
 

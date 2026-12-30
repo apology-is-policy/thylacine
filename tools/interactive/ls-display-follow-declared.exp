@@ -33,8 +33,12 @@
 #   a follow:    the host becomes 5120x2880 and the mode half of it: 100. This
 #                leg knows that the following did resume.
 #
-# NOT asserted: the console's cells and its redraw (ls-display-follow's); the
-# `scale auto` verb (ls-halcyon-scale-session's); a follow whose EDID is not
+# The legs with no panel open read the console's size in cells too: its text
+# follows the scale (HALCYON-SCALE.md section 6). At 200 a cell is twice as
+# wide and high, or the largest that leaves 80 columns and 24 rows.
+#
+# NOT asserted: the console's redraw (ls-display-follow's); the `scale auto`
+# verb (ls-halcyon-scale-session's); a follow whose EDID is not
 # answered (ls-display-follow-edid's), and a read under a pin whose EDID is
 # not; a host that shows a mode smaller than its rect a pixel to a pixel and
 # still reports the rect.
@@ -210,6 +214,7 @@ if {$said ne "100 (declared)"} {
 set what "the login"
 lc_login michael correct-horse-battery-staple-v1
 wait_dims "1728 1080" "the boot's fitted mode"
+wait_cells 172 49 "cells of 10 by 22 at 100"
 lc_pass "declared: half a display of 3456x2160 boots at 100, half the 200 declared"
 
 # ---------- a follow to a size that can be the mode ----------
@@ -220,6 +225,7 @@ set err [scale_went 100 200 mode "after the host became 2000x1280"]
 if {$err ne ""} { lc_fail "$err: a follow carries the declaration by the display it has now" }
 follow_expect {tapestryd: display event \d+: followed, 2000x1280 at 200%} "the event is followed, at 200"
 wait_dims "2000 1280" "followed to 2000x1280"
+wait_cells 100 29 "cells of 20 by 44 at 200"
 lc_pass "declared: a display that is its own mode has the scale declared (200 at 2000x1280)"
 
 # ---------- a mode asked for by size is carried too ----------
@@ -284,6 +290,7 @@ if {$pool ne ""} {
 if {$err ne ""} { lc_fail "$err; the pool was put back to auto" }
 set pin_expected 0
 wait_dims "1600 1000" "mode auto"
+wait_cells 88 25 "cells of 18 by 40 at 200: 20 by 44 would leave 22 rows, and 24 have to stay"
 lc_pass "declared: mode auto takes the display's size again, at 200, and says it follows the host"
 
 # ---------- and it does follow: a size that is halved ----------
@@ -294,6 +301,7 @@ set err [scale_went 200 100 mode "after the host became 5120x2880"]
 if {$err ne ""} { lc_fail "$err: half a display has half the declaration" }
 follow_expect {tapestryd: display event \d+: followed, 2560x1440 at 100%} "the event is followed, at 100"
 wait_dims "2560 1440" "followed to half of 5120x2880"
+wait_cells 256 65 "cells of 10 by 22 again at 100"
 lc_pass "declared: half a display of 5120x2880 is followed at 100"
 
 file delete -force $ppm

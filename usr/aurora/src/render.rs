@@ -20,6 +20,15 @@ pub struct Metrics {
     pub atlas: Atlas,
 }
 
+impl Metrics {
+    /// The cells of a baked advance, from the corner on.
+    pub fn of(advance: u8) -> Metrics {
+        let atlas = Atlas::scaled(advance);
+        let (cell_w, cell_h, baseline) = (atlas.cell_w(), atlas.cell_h(), atlas.baseline());
+        Metrics { cell_w, cell_h, baseline, off_x: 0, off_y: 0, atlas }
+    }
+}
+
 #[inline]
 fn blend(bg: u32, fg: u32, a: u8) -> u32 {
     if a == 0 {
@@ -163,12 +172,9 @@ fn draw_cell(
         }
     }
     if cell.attrs & ATTR_UNDERLINE != 0 {
-        let uy = y0 + m.baseline + 1;
-        if uy < y0 + m.cell_h {
-            for x in 0..m.cell_w {
-                px[uy * w + x0 + x] = fg;
-            }
-        }
+        let y = m.baseline + 1;
+        let t = strokes(m).0.min(m.cell_h.saturating_sub(y));
+        fill_rect(px, w, x0, y0 + y, m.cell_w, t, fg);
     }
 }
 
@@ -248,18 +254,26 @@ fn box_arms(cp: u32) -> u8 {
     }
 }
 
+/// How thick a line is, 1 px in a cell of 10, and where a cell's middle
+/// strokes begin: (thickness, x of the upright one, y of the level one).
 #[inline]
-fn hseg(px: &mut [u32], w: usize, x0: usize, y0: usize, y: usize, xa: usize, xb: usize, fg: u32) {
-    fill_rect(px, w, x0 + xa, y0 + y, xb.saturating_sub(xa), 1, fg);
+fn strokes(m: &Metrics) -> (usize, usize, usize) {
+    let t = ((m.cell_w + 5) / 10).max(1);
+    (t, m.cell_w / 2 - t / 2, m.cell_h / 2 - t / 2)
 }
 
 #[inline]
-fn vseg(px: &mut [u32], w: usize, x0: usize, y0: usize, x: usize, ya: usize, yb: usize, fg: u32) {
-    fill_rect(px, w, x0 + x, y0 + ya, 1, yb.saturating_sub(ya), fg);
+fn hseg(px: &mut [u32], w: usize, t: usize, x0: usize, y0: usize, y: usize, xa: usize, xb: usize, fg: u32) {
+    fill_rect(px, w, x0 + xa, y0 + y, xb.saturating_sub(xa), t, fg);
+}
+
+#[inline]
+fn vseg(px: &mut [u32], w: usize, t: usize, x0: usize, y0: usize, x: usize, ya: usize, yb: usize, fg: u32) {
+    fill_rect(px, w, x0 + x, y0 + ya, t, yb.saturating_sub(ya), fg);
 }
 
 // True double-line rendering (the OSD's Turbo-Vision frame; any TUI drawing
-// doubles): two parallel 1px rails at center±1, with the classic corner
+// doubles): two parallel rails, a line's thickness each and apart, with the classic corner
 // construction -- the OUTER rails meet at the outer corner, the INNER at the
 // inner (e.g. ╔: top rail starts at the left rail, the lower rail at the
 // right rail). Junctions to a single line (╟╢╤╧) keep both rails full and
@@ -271,114 +285,114 @@ fn draw_double(cp: u32, m: &Metrics, px: &mut [u32], w: usize, x0: usize, y0: us
     if cw < 6 || ch < 6 {
         return false;
     }
-    let (mx, my) = (cw / 2, ch / 2);
-    let (xl, xr) = (mx - 1, mx + 1); // the vertical rails
-    let (yt, yb) = (my - 1, my + 1); // the horizontal rails
+    let (t, mx, my) = strokes(m);
+    let (xl, xr) = (mx - t, mx + t); // the vertical rails
+    let (yt, yb) = (my - t, my + t); // the horizontal rails
     match cp {
         0x2550 => {
             // ═
-            hseg(px, w, x0, y0, yt, 0, cw, fg);
-            hseg(px, w, x0, y0, yb, 0, cw, fg);
+            hseg(px, w, t, x0, y0, yt, 0, cw, fg);
+            hseg(px, w, t, x0, y0, yb, 0, cw, fg);
         }
         0x2551 => {
             // ║
-            vseg(px, w, x0, y0, xl, 0, ch, fg);
-            vseg(px, w, x0, y0, xr, 0, ch, fg);
+            vseg(px, w, t, x0, y0, xl, 0, ch, fg);
+            vseg(px, w, t, x0, y0, xr, 0, ch, fg);
         }
         0x2554 => {
             // ╔ down+right
-            hseg(px, w, x0, y0, yt, xl, cw, fg);
-            hseg(px, w, x0, y0, yb, xr, cw, fg);
-            vseg(px, w, x0, y0, xl, yt, ch, fg);
-            vseg(px, w, x0, y0, xr, yb, ch, fg);
+            hseg(px, w, t, x0, y0, yt, xl, cw, fg);
+            hseg(px, w, t, x0, y0, yb, xr, cw, fg);
+            vseg(px, w, t, x0, y0, xl, yt, ch, fg);
+            vseg(px, w, t, x0, y0, xr, yb, ch, fg);
         }
         0x2557 => {
             // ╗ down+left
-            hseg(px, w, x0, y0, yt, 0, xr + 1, fg);
-            hseg(px, w, x0, y0, yb, 0, xl + 1, fg);
-            vseg(px, w, x0, y0, xr, yt, ch, fg);
-            vseg(px, w, x0, y0, xl, yb, ch, fg);
+            hseg(px, w, t, x0, y0, yt, 0, xr + t, fg);
+            hseg(px, w, t, x0, y0, yb, 0, xl + t, fg);
+            vseg(px, w, t, x0, y0, xr, yt, ch, fg);
+            vseg(px, w, t, x0, y0, xl, yb, ch, fg);
         }
         0x255A => {
             // ╚ up+right
-            hseg(px, w, x0, y0, yb, xl, cw, fg);
-            hseg(px, w, x0, y0, yt, xr, cw, fg);
-            vseg(px, w, x0, y0, xl, 0, yb + 1, fg);
-            vseg(px, w, x0, y0, xr, 0, yt + 1, fg);
+            hseg(px, w, t, x0, y0, yb, xl, cw, fg);
+            hseg(px, w, t, x0, y0, yt, xr, cw, fg);
+            vseg(px, w, t, x0, y0, xl, 0, yb + t, fg);
+            vseg(px, w, t, x0, y0, xr, 0, yt + t, fg);
         }
         0x255D => {
             // ╝ up+left
-            hseg(px, w, x0, y0, yb, 0, xr + 1, fg);
-            hseg(px, w, x0, y0, yt, 0, xl + 1, fg);
-            vseg(px, w, x0, y0, xr, 0, yb + 1, fg);
-            vseg(px, w, x0, y0, xl, 0, yt + 1, fg);
+            hseg(px, w, t, x0, y0, yb, 0, xr + t, fg);
+            hseg(px, w, t, x0, y0, yt, 0, xl + t, fg);
+            vseg(px, w, t, x0, y0, xr, 0, yb + t, fg);
+            vseg(px, w, t, x0, y0, xl, 0, yt + t, fg);
         }
         0x2560 => {
             // ╠ up+down+right
-            vseg(px, w, x0, y0, xl, 0, ch, fg);
-            vseg(px, w, x0, y0, xr, 0, yt + 1, fg);
-            vseg(px, w, x0, y0, xr, yb, ch, fg);
-            hseg(px, w, x0, y0, yt, xr, cw, fg);
-            hseg(px, w, x0, y0, yb, xr, cw, fg);
+            vseg(px, w, t, x0, y0, xl, 0, ch, fg);
+            vseg(px, w, t, x0, y0, xr, 0, yt + t, fg);
+            vseg(px, w, t, x0, y0, xr, yb, ch, fg);
+            hseg(px, w, t, x0, y0, yt, xr, cw, fg);
+            hseg(px, w, t, x0, y0, yb, xr, cw, fg);
         }
         0x2563 => {
             // ╣ up+down+left
-            vseg(px, w, x0, y0, xr, 0, ch, fg);
-            vseg(px, w, x0, y0, xl, 0, yt + 1, fg);
-            vseg(px, w, x0, y0, xl, yb, ch, fg);
-            hseg(px, w, x0, y0, yt, 0, xl + 1, fg);
-            hseg(px, w, x0, y0, yb, 0, xl + 1, fg);
+            vseg(px, w, t, x0, y0, xr, 0, ch, fg);
+            vseg(px, w, t, x0, y0, xl, 0, yt + t, fg);
+            vseg(px, w, t, x0, y0, xl, yb, ch, fg);
+            hseg(px, w, t, x0, y0, yt, 0, xl + t, fg);
+            hseg(px, w, t, x0, y0, yb, 0, xl + t, fg);
         }
         0x2566 => {
             // ╦ down+left+right
-            hseg(px, w, x0, y0, yt, 0, cw, fg);
-            hseg(px, w, x0, y0, yb, 0, xl + 1, fg);
-            hseg(px, w, x0, y0, yb, xr, cw, fg);
-            vseg(px, w, x0, y0, xl, yb, ch, fg);
-            vseg(px, w, x0, y0, xr, yb, ch, fg);
+            hseg(px, w, t, x0, y0, yt, 0, cw, fg);
+            hseg(px, w, t, x0, y0, yb, 0, xl + t, fg);
+            hseg(px, w, t, x0, y0, yb, xr, cw, fg);
+            vseg(px, w, t, x0, y0, xl, yb, ch, fg);
+            vseg(px, w, t, x0, y0, xr, yb, ch, fg);
         }
         0x2569 => {
             // ╩ up+left+right
-            hseg(px, w, x0, y0, yb, 0, cw, fg);
-            hseg(px, w, x0, y0, yt, 0, xl + 1, fg);
-            hseg(px, w, x0, y0, yt, xr, cw, fg);
-            vseg(px, w, x0, y0, xl, 0, yt + 1, fg);
-            vseg(px, w, x0, y0, xr, 0, yt + 1, fg);
+            hseg(px, w, t, x0, y0, yb, 0, cw, fg);
+            hseg(px, w, t, x0, y0, yt, 0, xl + t, fg);
+            hseg(px, w, t, x0, y0, yt, xr, cw, fg);
+            vseg(px, w, t, x0, y0, xl, 0, yt + t, fg);
+            vseg(px, w, t, x0, y0, xr, 0, yt + t, fg);
         }
         0x256C => {
             // ╬
-            vseg(px, w, x0, y0, xl, 0, yt + 1, fg);
-            vseg(px, w, x0, y0, xl, yb, ch, fg);
-            vseg(px, w, x0, y0, xr, 0, yt + 1, fg);
-            vseg(px, w, x0, y0, xr, yb, ch, fg);
-            hseg(px, w, x0, y0, yt, 0, xl + 1, fg);
-            hseg(px, w, x0, y0, yt, xr, cw, fg);
-            hseg(px, w, x0, y0, yb, 0, xl + 1, fg);
-            hseg(px, w, x0, y0, yb, xr, cw, fg);
+            vseg(px, w, t, x0, y0, xl, 0, yt + t, fg);
+            vseg(px, w, t, x0, y0, xl, yb, ch, fg);
+            vseg(px, w, t, x0, y0, xr, 0, yt + t, fg);
+            vseg(px, w, t, x0, y0, xr, yb, ch, fg);
+            hseg(px, w, t, x0, y0, yt, 0, xl + t, fg);
+            hseg(px, w, t, x0, y0, yt, xr, cw, fg);
+            hseg(px, w, t, x0, y0, yb, 0, xl + t, fg);
+            hseg(px, w, t, x0, y0, yb, xr, cw, fg);
         }
         0x255F => {
             // ╟ double vertical, single right arm
-            vseg(px, w, x0, y0, xl, 0, ch, fg);
-            vseg(px, w, x0, y0, xr, 0, ch, fg);
-            hseg(px, w, x0, y0, my, xr, cw, fg);
+            vseg(px, w, t, x0, y0, xl, 0, ch, fg);
+            vseg(px, w, t, x0, y0, xr, 0, ch, fg);
+            hseg(px, w, t, x0, y0, my, xr, cw, fg);
         }
         0x2562 => {
             // ╢ double vertical, single left arm
-            vseg(px, w, x0, y0, xl, 0, ch, fg);
-            vseg(px, w, x0, y0, xr, 0, ch, fg);
-            hseg(px, w, x0, y0, my, 0, xl + 1, fg);
+            vseg(px, w, t, x0, y0, xl, 0, ch, fg);
+            vseg(px, w, t, x0, y0, xr, 0, ch, fg);
+            hseg(px, w, t, x0, y0, my, 0, xl + t, fg);
         }
         0x2564 => {
             // ╤ double horizontal, single down arm
-            hseg(px, w, x0, y0, yt, 0, cw, fg);
-            hseg(px, w, x0, y0, yb, 0, cw, fg);
-            vseg(px, w, x0, y0, mx, yb, ch, fg);
+            hseg(px, w, t, x0, y0, yt, 0, cw, fg);
+            hseg(px, w, t, x0, y0, yb, 0, cw, fg);
+            vseg(px, w, t, x0, y0, mx, yb, ch, fg);
         }
         0x2567 => {
             // ╧ double horizontal, single up arm
-            hseg(px, w, x0, y0, yt, 0, cw, fg);
-            hseg(px, w, x0, y0, yb, 0, cw, fg);
-            vseg(px, w, x0, y0, mx, 0, yt + 1, fg);
+            hseg(px, w, t, x0, y0, yt, 0, cw, fg);
+            hseg(px, w, t, x0, y0, yb, 0, cw, fg);
+            vseg(px, w, t, x0, y0, mx, 0, yt + t, fg);
         }
         _ => return false,
     }
@@ -448,20 +462,20 @@ fn draw_boxchar(cp: u32, m: &Metrics, px: &mut [u32], w: usize, x0: usize, y0: u
     if arms == 0 {
         return;
     }
-    // Line thickness 1px at cell_w 10; the center lines sit at the cell
-    // midpoint so adjacent cells' arms join exactly.
-    let (mx, my) = (cw / 2, ch / 2);
+    // The center lines sit at the cell midpoint so adjacent cells' arms join
+    // exactly.
+    let (t, mx, my) = strokes(m);
     if arms & ARM_L != 0 {
-        fill_rect(px, w, x0, y0 + my, mx + 1, 1, fg);
+        hseg(px, w, t, x0, y0, my, 0, mx + t, fg);
     }
     if arms & ARM_R != 0 {
-        fill_rect(px, w, x0 + mx, y0 + my, cw - mx, 1, fg);
+        hseg(px, w, t, x0, y0, my, mx, cw, fg);
     }
     if arms & ARM_U != 0 {
-        fill_rect(px, w, x0 + mx, y0, 1, my + 1, fg);
+        vseg(px, w, t, x0, y0, mx, 0, my + t, fg);
     }
     if arms & ARM_D != 0 {
-        fill_rect(px, w, x0 + mx, y0 + my, 1, ch - my, fg);
+        vseg(px, w, t, x0, y0, mx, my, ch, fg);
     }
 }
 
@@ -474,7 +488,43 @@ fn shade(px: &mut [u32], w: usize, x0: usize, y0: usize, cw: usize, ch: usize, b
 // before aurora could build for a host).
 #[cfg(test)]
 mod tests {
-    use super::blend;
+    use super::{blend, draw_boxchar, Metrics};
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    // A frame has no gap: what a box character shows at an edge of its cell is
+    // nothing, or what a straight line shows there. A line is 1 px thick in a
+    // cell of 10 and 2 px in one of 20.
+    #[test]
+    fn box_characters_join_at_every_size() {
+        for a in cornucopia::SCALE_ADVANCES.into_iter().chain(cornucopia::ADVANCES) {
+            let m = Metrics::of(a);
+            let (w, h) = (m.cell_w, m.cell_h);
+            // The left and right edges, then the upper and lower ones.
+            let edges = |c: u32| {
+                let mut px = vec![0u32; w * h];
+                draw_boxchar(c, &m, &mut px, w, 0, 0, 1, 0);
+                let col = |x: usize| (0..h).map(|y| px[y * w + x]).collect::<Vec<_>>();
+                [col(0), col(w - 1), px[..w].to_vec(), px[(h - 1) * w..].to_vec()]
+            };
+            let straight = ['─', '═', '│', '║'].map(|c| edges(c as u32));
+            let t = if a >= 15 { 2 } else { 1 };
+            // One line in the middle of the cell, and two with a line's room between.
+            let ink = |e: &Vec<u32>| (0..e.len()).filter(|&i| e[i] != 0).collect::<Vec<_>>();
+            for (e, i, at) in [(0, 0, h / 2 - t / 2), (2, 2, w / 2 - t / 2)] {
+                assert_eq!(ink(&straight[i][e]), (at..at + t).collect::<Vec<_>>(), "one line, cell {a}");
+                let two = (at - t..at).chain(at + t..at + 2 * t).collect::<Vec<_>>();
+                assert_eq!(ink(&straight[i + 1][e]), two, "two lines, cell {a}");
+            }
+            for c in 0x2500..=0x256C {
+                for (e, edge) in edges(c).iter().enumerate() {
+                    let lines = &straight[e / 2 * 2..][..2];
+                    let joins = edge.iter().all(|p| *p == 0) || lines.iter().any(|l| l[e] == *edge);
+                    assert!(joins, "U+{c:04X} at edge {e} of a cell of {a}: {edge:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn blend_lanes_do_not_cross() {
