@@ -23,7 +23,7 @@ needed the operator.
 
 ---
 
-## 2026-12-30 -- corona: two rows that said "there"
+## 2026-12-30 -- corona: three rows that said "there"
 
 Branch corona/clipboard-behind, on top of corona/picture-waits. Tests only. Opus 5.6.
 
@@ -41,7 +41,13 @@ Branch corona/clipboard-behind, on top of corona/picture-waits. Tests only. Opus
 
 **A clock that flattered.** The first run said a median of 1 ms. It counted from the end of the sending tool, by which time the guest had long answered. A number that is too good is a fault of the clock until shown otherwise; it counts from the start of the tool now, and says the most that the guest can have taken.
 
-**Still open.** Neither leg has run on the Mac. The other rows of the matrix that say "there" are not read leg by leg yet.
+**The third row: the codec** (S29-818, on main). Section 12 asks for every split and every malformed length. The splits are there, and a request is asked field by field. A reply was only cut short, and of the compositor's seven kinds of record only the loss of the focus was asked about its unused words. Of 47 faults planted in the five files of the codec 41 passed its old tests, among them one that takes a reply of any length and one that hands on a chunk of any size. The code had none of them. With the new tests 46 are red, each at an assertion about the field it touches. The last one takes a check away behind which a second one refuses the same labels.
+
+**One that the list found and I had not.** I had read the receiver of split writes and called its row complete: every split is tried, and a byte too many is refused. The byte too many had always come with the header. The planted fault that lets it come later was green with the old tests and with my first new ones.
+
+**The rows that were what they said.** History that expires under a selection, a clipboard that is empty after a logout and held a value right before it, many lines in the shell that wait for Enter, and the mode of a program that reports none: each is asserted, and each beside its opposite. "Damage" of a cursor has no code to test. The pointer is the graphics card's own cursor plane, and the software cursor has no caller; a display that is a plain framebuffer will need it.
+
+**Still open.** Neither guest leg has run on the Mac.
 
 ## 2026-12-30 -- Leda: a pool says that it is one
 
