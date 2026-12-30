@@ -406,6 +406,14 @@ try {
 
 `catch` runs if any command in the `try` block exits non-zero. The `$errstr` shell variable is set to the last error message produced by the failing command (rc-style; see §8 below).
 
+The block ends there (operator vote, 2026-12-29): the commands behind the one that failed do not run, and `catch` starts with its `$status` and its `$errstr`. That holds in a script and at the prompt.
+
+- **What fails** is what ends a function (§8.3): a command, a pipeline or a whole `&&` / `||` list whose exit is not 0, a `(( ))` that is zero, and an error of the shell's own, such as a division by zero. The condition of an `if` or a `while` is a question and no failure.
+- **A function that is called in the block**, and a loop in it, end at their own first failure too, also at the prompt, where a function goes on otherwise (§8.9).
+- **`return`, `break`, `continue` and `exit` are no failures**, whatever `$status` they carry. They leave the block and do what they do anywhere else, and `catch` does not run. Ctrl-C is none either: it ends the whole line.
+- **A `catch` with nothing in it succeeds**, so `try { cmd } catch { }` lets `cmd` fail in a script.
+- **The handler of a note** (§10.7) that runs meanwhile is no part of the block: its failure ends nothing.
+
 ### 7.8 Trace block
 
 ```
@@ -688,7 +696,7 @@ on note 'snare:int' {
 
 Registers a handler that fires when a note of the named class arrives in the shell's notes fd. The handler runs in the main loop, not in a signal context. There are no async-signal-safe constraints; `printf`, `malloc`, `read` are all safe.
 
-Multiple handlers for the same note class accumulate (in registration order). Handlers fire synchronously when poll returns the note.
+Multiple handlers for the same note class accumulate (in registration order). Handlers fire synchronously when poll returns the note. `$status` is behind a handler what it was before it.
 
 ### 10.8 The `mask note` block
 

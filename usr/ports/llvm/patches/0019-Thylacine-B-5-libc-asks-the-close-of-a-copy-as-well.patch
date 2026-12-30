@@ -1,0 +1,38 @@
+From 868084e906c9c5557e2250503732372da8e24394 Mon Sep 17 00:00:00 2001
+From: Michal Frdlik <noreply@example.invalid>
+Date: Sat, 26 Dec 2026 13:45:52 +0100
+Subject: [PATCH] Thylacine B-5: libc++ asks the close of a copy as well
+
+A file system may take every write and say only at the close that it had no
+room for them: on Thylacine a mount that writes behind does. copy_file left the
+close to a destructor, which looks at no result, and said "copied" of a file
+that was cut off.
+
+The descriptor is closed behind the last write and its error is the copy's.
+Closed once: the caller's FileDescriptor finds -1 there.
+---
+ libcxx/src/filesystem/operations.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/libcxx/src/filesystem/operations.cpp b/libcxx/src/filesystem/operations.cpp
+index b3675471d..958d96f23 100644
+--- a/libcxx/src/filesystem/operations.cpp
++++ b/libcxx/src/filesystem/operations.cpp
+@@ -399,6 +399,14 @@ bool copy_file_impl(FileDescriptor& read_fd, FileDescriptor& write_fd, error_cod
+     }
+   }
+ 
++  // A file system may keep what it was given and say only at the close that it had no room.
++  int closed  = ::close(write_fd.fd);
++  write_fd.fd = -1;
++  if (closed < 0) {
++    ec = capture_errno();
++    return false;
++  }
++
+   ec.clear();
+   return true;
+ }
+-- 
+2.43.0
+

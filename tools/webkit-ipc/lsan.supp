@@ -1,0 +1,4 @@
+# WebKit enters each high-priority thread in its list before the thread has its own identity (Thread::entryPoint).
+# In a build with assertions the list asks who the current thread is and so makes it a second identity that
+# nobody frees: 186 bytes for each such thread. Without assertions the list does not ask.
+leak:WTF::HighPriorityThreads::

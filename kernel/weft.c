@@ -685,11 +685,10 @@ void weft_reap_unregister(struct weft_binding *wb) {
 }
 
 // The cross-Proc target FIND-AND-PIN callback (the G-3-audit F1 fix): the
-// per-page TLBI unmap loop must NOT run inside proc_for_each's
-// irqsave-gptl region (a fullscreen weave is thousands of pages; each
-// uninstall waits a dsb ish -- a multi-ms IRQs-off + global-lock window).
+// unmap must NOT run inside proc_for_each's irqsave-gptl region (a fullscreen
+// weave is thousands of pages, each invalidated on every CPU).
 // Nor may the callback take the space's lock there: an RFMEM sharer or the
-// Proc itself can hold it for a whole clone or insert walk, and the find would
+// Proc itself can hold it for a walk over all its mappings, and the find would
 // wait that long with the global lock held and IRQs off. So the callback only
 // MATCHES the pid, gates ALIVE, and pins the space: a Proc on the table owns
 // the space it names (exec swaps q->as under gptl, and an exit clears it),
@@ -697,6 +696,12 @@ void weft_reap_unregister(struct weft_binding *wb) {
 // page table alive once gptl drops. The sweep then takes the space's lock
 // IRQs-on and unmaps under that lock only -- the same envelope as the normal
 // clunk-unmap path.
+//
+// A batch holds the registry's lock, so it could not wait for a fork's copy of the
+// space (addrspace_lock_change), and it has none to wait for: whatever it takes or
+// refills is lent memory that is still mapped, and as long as a space counts any
+// (shared_map_pages) no copy of it begins (copy_begin). What is taken down ahead of
+// the batches (weft_reap_leaves_ahead) goes without that lock and holds copies off.
 //
 // The sweep uses only the space it pinned, never q->as again: once gptl drops
 // q->as may name another space (an exec's swap; vmaguard audit F1).

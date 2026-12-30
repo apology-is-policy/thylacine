@@ -11,6 +11,8 @@
 //
 // Connections are served one at a time (the netd listener backlog is 1). HTTP/1.0
 // semantics: one request per connection, Connection: close. GET + HEAD only.
+// A file goes out with its date, and a client that names that date
+// (If-Modified-Since) is told that it has the file already.
 // netd owns the NIC (I-5); httpd touches no hardware and serves only files its
 // territory grants + its identity may read (I-1/I-22/I-23/I-28) -- the namespace
 // IS the sandbox, and `..` traversal is rejected on top of that.
@@ -27,10 +29,12 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 
 use coreutils::color::{self, ColorMode};
 use coreutils::palette;
+use coreutils::stamp::http_date;
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs::{self, OpenOptions};
 use libthyla_rs::io::Read;
 use libthyla_rs::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+use libthyla_rs::time::SystemTime;
 use libthyla_rs::{eprintln, println};
 
 #[no_mangle]
@@ -138,7 +142,7 @@ fn handle(stream: &mut TcpStream, dir: &str, peer: &str, on: bool) {
     let mut buf = [0u8; REQ_CAP];
     let mut got = 0usize;
     let line_end = loop {
-        if let Some(p) = find_crlf(&buf[..got]) {
+        if let Some(p) = find(&buf[..got], b"\r\n") {
             break p;
         }
         if got == buf.len() {
@@ -153,14 +157,30 @@ fn handle(stream: &mut TcpStream, dir: &str, peer: &str, on: bool) {
         }
     };
 
+    // The fields behind the line, of a client that says it sends some. A head
+    // that is longer than the cap is no error: it asked for the whole file.
+    let mut end = find(&buf[..got], b"\r\n\r\n");
+    let version = buf[..line_end].split(|&c| c == b' ').nth(2);
+    if version.is_some_and(|v| v.starts_with(b"HTTP/")) {
+        while end.is_none() && got < buf.len() {
+            match stream.read(&mut buf[got..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got += n,
+            }
+            end = find(&buf[..got], b"\r\n\r\n");
+        }
+    }
+
     let line = core::str::from_utf8(&buf[..line_end]).unwrap_or("");
     let mut parts = line.split(' ');
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("/");
 
+    let since = end.and_then(|end| field(&buf[line_end..end], b"if-modified-since"));
+
     let (code, sent) = match method {
-        "GET" => serve(stream, dir, path, false),
-        "HEAD" => serve(stream, dir, path, true),
+        "GET" => serve(stream, dir, path, false, since),
+        "HEAD" => serve(stream, dir, path, true, since),
         _ => {
             respond_error(stream, 405, "Method Not Allowed");
             (405, 0)
@@ -173,7 +193,9 @@ fn handle(stream: &mut TcpStream, dir: &str, peer: &str, on: bool) {
 /// Streams the body in CHUNK-sized reads so an arbitrarily large file never has
 /// to be resident. The status line is committed before the body, so a mid-stream
 /// error cannot change the status (best-effort, like any HTTP/1.0 server).
-fn serve(stream: &mut TcpStream, dir: &str, path: &str, head_only: bool) -> (u16, u64) {
+/// `since` is the date of the copy that the client has: the file's own date is
+/// answered with 304 and no body, any other with the file.
+fn serve(stream: &mut TcpStream, dir: &str, path: &str, head_only: bool, since: Option<&[u8]>) -> (u16, u64) {
     let full = match sanitize(dir, path) {
         Some(f) => f,
         None => {
@@ -195,11 +217,26 @@ fn serve(stream: &mut TcpStream, dir: &str, path: &str, head_only: bool) -> (u16
         return (404, 0);
     }
 
-    let len = md.len();
+    // Dates have whole seconds: a file of this very second may change once more
+    // without another date, so it has none yet, and neither has one of a Dev
+    // that keeps no times (0) or from a clock that was ahead.
+    let now = SystemTime::now().since_epoch().as_secs();
+    let mut dates = String::new();
+    if let Some(d) = http_date(now) {
+        dates.push_str(&format!("Date: {}\r\n", text(&d)));
+    }
+    if let Some(d) = http_date(md.mtime_sec()).filter(|_| (1..now).contains(&md.mtime_sec())) {
+        dates.push_str(&format!("Last-Modified: {}\r\n", text(&d)));
+        if since == Some(&d[..]) {
+            let _ = stream.write_all(format!("HTTP/1.0 304 Not Modified\r\n{}Connection: close\r\n\r\n", dates).as_bytes());
+            return (304, 0);
+        }
+    }
     let hdr = format!(
-        "HTTP/1.0 200 OK\r\nContent-Length: {}\r\nContent-Type: {}\r\nConnection: close\r\n\r\n",
-        len,
-        content_type(&full)
+        "HTTP/1.0 200 OK\r\nContent-Length: {}\r\nContent-Type: {}\r\n{}Connection: close\r\n\r\n",
+        md.len(),
+        content_type(&full),
+        dates
     );
     if stream.write_all(hdr.as_bytes()).is_err() {
         return (200, 0);
@@ -289,16 +326,23 @@ fn peer_str(peer: SocketAddrV4) -> String {
     format!("{}", peer)
 }
 
-/// Find the first `\r\n` in `b`, returning the index of the `\r`.
-fn find_crlf(b: &[u8]) -> Option<usize> {
-    let mut i = 0;
-    while i + 1 < b.len() {
-        if b[i] == b'\r' && b[i + 1] == b'\n' {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+/// Where `what` begins in `b`.
+fn find(b: &[u8], what: &[u8]) -> Option<usize> {
+    b.windows(what.len()).position(|w| w == what)
+}
+
+/// The value of the field `name` (lower case) in `head`, the lines between the
+/// request line and the empty one.
+fn field<'a>(head: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    head.split(|&c| c == b'\n').find_map(|line| {
+        let colon = line.iter().position(|&c| c == b':')?;
+        line[..colon].eq_ignore_ascii_case(name).then(|| line[colon + 1..].trim_ascii())
+    })
+}
+
+/// A date that this program wrote is ASCII.
+fn text(date: &[u8]) -> &str {
+    core::str::from_utf8(date).unwrap_or("")
 }
 
 /// Build the colored access-log line for one request.
@@ -307,7 +351,7 @@ fn stream_log(method: &str, path: &str, code: u16, sent: u64, peer: &str, on: bo
     let rst = color::reset(on);
     let fg = color::col(palette::FG, on);
     let gold = color::col(palette::GOLD, on);
-    let code_color = if code == 200 {
+    let code_color = if code == 200 || code == 304 {
         color::col(palette::GREEN, on)
     } else {
         color::col(palette::EMBER, on)

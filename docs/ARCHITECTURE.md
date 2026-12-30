@@ -3284,8 +3284,8 @@ end of the file, as in `struct flock`; a range whose end would reach 2^64 answer
 for reading (`EBADF`), as POSIX asks. TEST asks for neither. A navigation-only
 (`O_PATH`) descriptor answers `EBADF`, as Linux's `fcntl` does. The answer is 0
 or `-EAGAIN` (held by another owner), `-ENOLCK`, `-EBADF`, `-EINVAL`, `-EINTR`,
-`-EFAULT` (TEST's `out` cannot be written; one outside the user half answers before the server is asked) or `-ESTALE` (the file has died: an
-unlinked file's fid). A server's `EBADF` is a verdict on its own fid and
+`-EFAULT` (TEST's `out` cannot be written; one outside the user half answers before the server is asked) or `-ESTALE` (the file has died
+under its fid, as a rollback leaves it). A server's `EBADF` is a verdict on its own fid and
 crosses as `EIO`. A file whose Dev serves no locks answers `ENOLCK`, as Linux's
 NFS does without its lock daemon. In v1.0 only dev9p serves them.
 

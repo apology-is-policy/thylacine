@@ -193,16 +193,16 @@ if {[lib_leg icux /var/icu_tests/bin/intltest /tmp/icu-cxx.log "all tests passed
     lc_pass "ls-libs(icu-cxx): intltest exit 0, all tests passed"
 }
 # The muster lists: each manifest's count as the build wrote it.
-# A count the build wrote beside the stage (build/pouch/lib-tests/<name>).
+# A count the build wrote beside a stage (build/pouch/<name>).
 proc lib_build_count {name} {
-    set cf [file join $::lc_repo build pouch lib-tests $name]
+    set cf [file join $::lc_repo build pouch {*}[split $name /]]
     if {[catch {set fh [open $cf r]; set n [string trim [read $fh]]; close $fh}] || ![string is integer -strict $n] || $n < 1} {
         lc_fail "no count at $cf (the bake and this tree disagree; rebake)"
     }
     return $n
 }
 foreach lib {libpng libjpeg-turbo libwebp libxml2 freetype harfbuzz fontconfig sqlite openssl libpsl curl} tag {png jpg webp xml ft hb fc sql ssl psl curl} {
-    set n [lib_build_count $lib.count]
+    set n [lib_build_count lib-tests/$lib.count]
     # fontconfig's tests get a home of their own. test_crbug1004254 reloads
     # the fonts from 3,000 threads at once; a load that cannot open a face
     # leaves the face out, and one that cannot use ~/.cache writes its short
@@ -262,8 +262,8 @@ proc lib_fc_list {tag log} {
         eof                                 { lc_fail "unexpected EOF during fc-list ($tag)" }
     }
 }
-set fcfaces [lib_build_count fonts.count]
-set fcconfd [lib_build_count confd.count]
+set fcfaces [lib_build_count fonts/fonts.count]
+set fcconfd [lib_build_count fonts/confd.count]
 # ut joins a variable to the text after it only through ^ (UTOPIA-SHELL-DESIGN
 # 6.7): `$home/.cache` is two words, and `rm -rf` would take the whole home.
 set fccache "\$home^/.cache/fontconfig"
