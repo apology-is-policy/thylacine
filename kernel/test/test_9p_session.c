@@ -2341,17 +2341,21 @@ void test_9p_session_tables_in_a_full_pool(void) {
                p9_session_tag_room(&t, P9_GROW_EXEMPT) && p9_session_fid_room(&t, true) == P9_SLOT_FREE;
     capacity_pool_unpark_for_test(park);
     p9_session_destroy(&t);
+    const u32 before = capacity_pool_spare();
     for (u64 i = 0; i < 16; i++)
         larder_page_install(&cache, larder_gen_snapshot(&cache), 7, i, 1, bytes, LARDER_PAGE_SIZE);
-    u32 cached = cache.page_bufs;
+    u32 cached = cache.page_bufs, spare = capacity_pool_spare() - before;
     park = capacity_pool_pages() - capacity_pool_charged();
     capacity_pool_park_for_test(park);
     enum p9_slot_room room = p9_session_fid_room(&s, false);
     bool tag  = p9_session_has_free_tag(&s);
     u32  kept = cache.page_bufs;
     capacity_pool_unpark_for_test(park);
+    const u32 rest = capacity_pool_spare() - before;
     larder_destroy(&cache);
+    const u32 gone = capacity_pool_spare() - before;
     p9_session_destroy(&s);
+    TEST_ASSERT(spare == cached && rest == kept && gone == 0u, "its pages are spare, those it still has, and no table");
     TEST_ASSERT(ops == P9_TAG_CHUNK && tops == P9_TAG_CHUNK / 2u && fids == 2u * P9_FID_CHUNK,
                 "ops hold their half, and the fids are taken");
     TEST_ASSERT(no_tag, "with nothing in the pool there is no tag more");

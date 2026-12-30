@@ -907,6 +907,64 @@ The second reading found a fault of the branch at once. `tools/test-host-checker
 
 **And one stall.** I put seven lanes of checkers on a Mac with 8 GB, beside its own services that had just woken up, and a list of processes took two minutes. I stopped my lanes and ran two or three. Four checkers were cut off by that; GitHub had them green.
 
+## 2026-12-28 (corona, 06:20Z-07:39Z): a shortage that was none
+
+Branch corona/spare-pages, on top of corona/mm4-ceiling. Opus 5.6. S29-747, 755 to 765.
+
+A measuring program had shown it by accident (S29-746, S29-747): with 696 KiB "left on the machine" a session's heap grew by 6 MiB. The
+pool counts every page that is charged to it. Among those are pages that the kernel keeps only in case somebody wants them again, the file pages
+of the 9P sessions and the images of programs that nobody runs. It takes them back before it refuses anybody. The level of memory pressure went by the
+same count, so after a boot and a login, with 85 MiB in such caches, a program could be told of a shortage that its next request would have ended.
+Halcyon answers such a message by giving up caches of its own.
+
+**Two ways, and why the longer one.** The kernel could empty its caches before it tells anybody. That is a few lines, and it would keep
+every cache out of the last eighth of the machine's memory, which is where a cache does no harm. The way taken counts these pages a second time, as
+spare, and lets the level, its thresholds and the room that a program is told go by the difference. What is refused has not changed.
+
+**A second counter is a second chance to miss a wakeup.** With one counter whoever crosses a threshold sees that he does. With two, each of
+two CPUs can move one of them, and neither sees the crossing that they make together. The rule is that whoever moves one reads the other after
+it. `specs/pressure.tla` has the second count now, and three new ways to get it wrong. Two of them showed
+nothing when they first ran. One read and moved in a single step, which is the right algorithm, and the model said so by finding no fault in
+its whole space. The other stopped because a count of the model's own went below zero. Both are misses of a change now; the clean model has
+13,487,500 states, and the old configurations have as many as before.
+
+**What writing the reference found.** I was describing for the dossier how an idle image gives its pages up, and the sentence came out as
+"for as long as the strip runs the count is too high". That was the false alarm again, made by the cure: the last drop of an idle image had all its
+pages taken in one step, before the first was freed, and a large program's image is many megabytes. Now a page of such an image is
+spare until it is free, one by one, and a test evicts an image one page beside either threshold and asks that nobody is told.
+
+**A planted fault that went by.** Of the first faults for the image fixture one was not caught: a user comes to an idle image and its pages stay
+spare. The fixture compared the counts between two calls, and by then the map that follows the lookup had put it right. It asks once in between now.
+
+**Who shows these figures.** `prowl`'s meter filled up with the caches, and a Linux program's `MemAvailable` was `MemFree`, which counts the
+kernel's reserve, that no program gets, and leaves the caches out. Both go by the new line of `/ctl/memory`.
+
+**What the review found: the figure was still wrong.** Its first finding was the worst of the day. The room that a query answers is the
+smaller of two, the pool's and that of the root's ledger, and I had taken the caches off the first alone. An account without a limit, which is every
+account today, would have been told of about 80 MiB less than there was, and my tests had filled the pool and never the ledger (S29-757).
+It had found the model's two empty mistakes as well, by writing the model out in Python before TLC had said a word about them.
+
+### What ran
+
+Measured on the Pi 400: the kernel suite, 3422 of 3422 with corona/mm4-ceiling b321e4a1c in it, and the host checkers that run there; the fixtures of the ranges, the file-backed Burrows (23 planted faults), the user tables and the 9P
+client; 19 faults planted in the kernel, each red with the words its test was written for, and the control green. In a guest there: `prowl`'s scenario with the new meter, and Halcyon's ballast, relief and footprint and its session with
+the machine full. On the Mac: all fifteen configurations of `specs/pressure.tla`, whole and as claimed.
+
+Two tests were red at their own premise when the whole suite first ran them (S29-765): an earlier test had left the level at WARNING, and a level is kept until it
+has eased by a margin. They ask once before they fill the pool now.
+
+The measuring program had been taught that morning to have the caches given back before it fills the machine (S29-746), since the figure it went by
+counted them as taken. It goes by the same figure without that step now, and the scenario that had been red for it passes.
+
+Not covered: the Mac, and so a whole boot. `diorama-probe`, which holds a Linux program's `MemAvailable` against the pool at boot, has been compiled
+and not run.
+
+What it leaves to the operator: the line `spare:` in `/ctl/memory`, and the room in a query, tell every reader when a program whose image is cached
+starts or ends, by the number of its pages (S29-764).
+
+---
+
+
 ## 2026-12-25 (corona, 21:30Z-2026-12-28 07:28Z): MM-4 meets its reviews, and the 128 MiB constant held two more things up
 
 Branch corona/mm4-ceiling, tip e617a558c. Opus 5.6. S29-701 to 715, 717 to 722, 738 to 744, 748 to 754.

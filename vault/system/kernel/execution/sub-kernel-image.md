@@ -385,7 +385,9 @@ rest on the next pick. The entry STAYS cached, empty once every page has
 gone: the next lookup hits it and its next fault pages the same bytes in
 again from the pinned Spoor -- the Image outlives its pages.
 Diagnostics: `g_image_reclaims` (calls that freed a page) and
-`g_image_reclaimed_pages`.
+`g_image_reclaimed_pages`. The pages it could take are in the pool's `spare` count, which the Burrow keeps
+as its last user goes and a new one comes ([[sub-kernel-burrow]]), so nobody is told of a shortage on
+their account. `image_cache_idle_pages_for_test` adds them up by walking the cache.
 
 **Why the strip is safe is the eviction proof, reused.** Idle is stable under
 `g_image_lock`: to take a reference or add a mapping a Proc must first come
