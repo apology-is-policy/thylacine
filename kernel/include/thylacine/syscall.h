@@ -1077,7 +1077,7 @@ enum {
     //                   fully mapped + writable; alignment NOT required — the
     //                   kernel stores byte-by-byte for alignment tolerance)
     //
-    // The kernel dispatches to dev->stat_native. Every Dev a namespace fd can
+    // The kernel dispatches to dev->stat_landed or stat_native. Every Dev a namespace fd can
     // carry implements it except devcap (/cap); a slotless Dev answers -T_E_IO.
     //
     // Rights: none (kind-gate only, the SYS_LSEEK precedent) — #46. fstat
@@ -2759,7 +2759,9 @@ enum {
     //   waits are note-interruptible (ARCH 8.8.3). _TEST changes nothing and
     //   writes a struct t_file_lock to out_va (-T_E_FAULT if it cannot); a
     //   test of _UN is -T_E_INVAL. -T_E_NOLCK when the file's Dev serves no
-    //   locks, the server refuses, or the Proc's owner table is full.
+    //   locks, the server refuses, the Proc's owner table is full, or the server
+    //   has no room for staged writes that must land before a take and the wait
+    //   for some gave up.
     SYS_FILE_LOCK = 137,
 
     // SYS_POSTNOTE_TID(tid, name_va, name_len): post a note at ONE thread of the
