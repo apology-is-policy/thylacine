@@ -14,7 +14,7 @@ hazards: []
 abis: []
 design: ["docs/AURORA.md"]
 created: 2026-08-04
-updated: 2026-09-18
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -37,8 +37,14 @@ renderer. Trusted Lex curiata uses only the baked atlases, never filesystem font
 
 
 `Atlas::for_advance(n)` returns a view over the blob baked at cell advance
-`n`; an unknown advance falls back to the default face rather than
-failing. `verify()` checks one blob's integrity, `verify_all()` checks
+`n`, for the five sizes a person chooses from (6 to 10); an unknown advance
+falls back to the default face rather than failing. `Atlas::scaled(n)` (feature
+`scale`) knows the six display-scale sizes (11, 12, 13, 15, 18, 20) as well and
+leaves any other to `for_advance`. The two are apart because the programs of one
+workspace build share their features: only a program that calls `scaled` or
+`verify_all` carries the ~650 KB of larger bakes, and that is aurora, whose text
+follows the display's scale (HALCYON-SCALE 6; [[sub-aurora]]). Halcyon draws
+with the outline and Lictor with the five. `verify()` checks one blob's integrity, `verify_all()` checks
 every baked size. `cell_w()`, `cell_h()` and `baseline()` give the
 geometry; `glyph(ch)` returns that character's alpha coverage, or nothing
 if it is not baked.
@@ -53,7 +59,7 @@ The renderer draws them procedurally instead, and gets pixel-exact joins.
 
 ## Mechanism
 
-**Five sizes, largest first, from the same outline.** The advance list is
+**Five sizes to choose from, largest first, and six for a scaled display, from the same outline.** The advance list is
 ordered so the settings overlay walks a clean progression and the renderer
 can step *down* to the largest size that fits a small display — which is
 what makes a persisted font size unable to strand the console.

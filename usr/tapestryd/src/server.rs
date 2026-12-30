@@ -228,7 +228,7 @@ fn principal_is_session(p: u32) -> bool {
 /// syntax gate rather than re-checked downstream.
 #[derive(Clone, Copy)]
 enum Host {
-    Content { claim: Option<u128> },
+    Content { claim: Option<u128>, takes_focus: bool },
     Chrome { bind: u32 },
     Menu,
     Status,
@@ -5824,8 +5824,9 @@ impl Comp {
     /// `create W H`: the spec's WeaveFirst -- allocate + zero the weave,
     /// create the 2D resource, attach the whole weave as its backing.
     fn create(&mut self, n: usize, w: u32, h: u32, host: Host, fund: Funding) -> Result<(), u32> {
+        let takes_focus = !matches!(host, Host::Content { takes_focus: false, .. });
         let (chrome_bind, is_menu, is_status, is_rail, claim) = match host {
-            Host::Content { claim } => (None, false, false, false, claim),
+            Host::Content { claim, .. } => (None, false, false, false, claim),
             Host::Chrome { bind } => (Some(bind), false, false, false, None),
             Host::Menu => (None, true, false, false, None),
             Host::Status => (None, false, true, false, None),
@@ -6014,8 +6015,8 @@ impl Comp {
             Some(slot) => self
                 .layout
                 .host_into(n, slot)
-                .or_else(|| self.layout.host_for(n, conn, peer)),
-            None => self.layout.host_for(n, conn, peer),
+                .or_else(|| self.layout.host_with(n, conn, peer, takes_focus)),
+            None => self.layout.host_with(n, conn, peer, takes_focus),
         };
         if hosted.is_none() {
             say!("tapestryd: surface {} unhosted (pane table full)", n);
@@ -9549,7 +9550,7 @@ impl Comp {
     }
 
     /// The `layout` file grammar (G-6): `<verb> <pane-id> [args]` --
-    /// `split <id> h|v|stacked|tabbed`, `close <id>`, `focus <id>`, `mode <id> <mode>`,
+    /// `split <id> h|v|stacked|tabbed [nofocus]`, `close <id>`, `focus <id>`, `mode <id> <mode>`,
     /// `move <id> <dir>`, `zoom <id>`, `weight <id> <1..65535>` (I-2) --
     /// plus the id-less verbs acting on the focused leaf (G-6c):
     /// `focusdir <dir>`, `tab next|prev`.
@@ -9830,6 +9831,11 @@ impl Comp {
         // subtree mutation needs the subtree; taking focus (focus, zoom)
         // needs the tile itself.
         if let Some(rest) = cmd.strip_prefix("split ") {
+            // `split <mode> nofocus`: the new leaf is there, and the focus stays where it is.
+            let (rest, takes_focus) = match rest.trim().strip_suffix(" nofocus") {
+                Some(rest) => (rest, false),
+                None => (rest, true),
+            };
             let mode = Mode::of_split_arg(rest.trim()).ok_or(p9::E_INVAL)?;
             if !self.layout.is_leaf(slot) {
                 return Err(p9::E_INVAL);
@@ -9850,7 +9856,7 @@ impl Comp {
                 return Err(p9::E_NOMEM);
             }
             self.layout.unzoom();
-            let new_leaf = self.layout.split(slot, mode).ok_or(p9::E_NOMEM)?;
+            let new_leaf = self.layout.split_for(slot, mode, takes_focus).ok_or(p9::E_NOMEM)?;
             // H-4b-2: the new empty leaf records its creator's principal, so
             // the creator (and only it, or the renderer) may later mint a
             // placement claim on it -- "placement is a capability".
@@ -11711,9 +11717,10 @@ impl Comp {
                 // closes it here: under the legacy profile, which has none,
                 // and with no session declared. A declared session's rail that
                 // went is waited for (`RAIL_BACK_NS`), and the chord refused
-                // meanwhile. After that it closes: the chord is the only way
-                // to remove a pane that holds an ended program, and what it
-                // frees may be the memory that the rail has none of.
+                // meanwhile. After that it closes: with no rail, and no header
+                // that anyone answers, the chord is the only way to remove a
+                // pane, and what it frees may be the memory that the rail has
+                // none of.
                 // 9.5 as amended 2026-11-13: never a pane that hosts a system
                 // surface (the console renderer's, where the login prompt is),
                 // with or without a session: closed with no rail, the renderer
@@ -21154,6 +21161,7 @@ impl Conn {
             let mut role = Role::Content;
             let mut bind: Option<u32> = None;
             let mut claim: Option<u128> = None;
+            let mut takes_focus = true;
             let mut fund: Option<Funding> = None;
             for tok in it {
                 if let Some(r) = tok.strip_prefix("role=") {
@@ -21175,6 +21183,9 @@ impl Conn {
                         return Err(p9::E_INVAL);
                     }
                     claim = Some(u128::from_str_radix(c, 16).map_err(|_| p9::E_INVAL)?);
+                } else if tok == "nofocus" {
+                    // A tool's own surface, put up while a person types: the focused tile keeps the keys.
+                    takes_focus = false;
                 } else if let Some(id) = libhalcyon::fund::parse(tok) {
                     // Who asks pays, whatever the role (TAPESTRY.md 18.3a). One line, one voucher.
                     if fund.is_some() { return Err(p9::E_INVAL); }
@@ -21188,11 +21199,11 @@ impl Conn {
             // any other role is a malformed line: E_INVAL for every peer,
             // judged BEFORE the renderer gate below (syntax before
             // authority); past here the Host type cannot carry one.
-            if claim.is_some() && !matches!(role, Role::Content) {
+            if (claim.is_some() || !takes_focus) && !matches!(role, Role::Content) {
                 return Err(p9::E_INVAL);
             }
             let host = match (role, bind) {
-                (Role::Content, None) => Host::Content { claim },
+                (Role::Content, None) => Host::Content { claim, takes_focus },
                 // The DECLARED session compositor (HALCYON.md 14.12, the
                 // user's rio) decorates ITS OWN tiles: a chrome bind is
                 // admitted from it only for a pane the session's principal

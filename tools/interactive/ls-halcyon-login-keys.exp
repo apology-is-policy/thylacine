@@ -1,0 +1,101 @@
+#!/usr/bin/expect -f
+# What a person types while the welcome is still being built goes to the shell, all of it (HALCYON.md 13.7, `nofocus`).
+#
+# The session starts the shell's tile, and a tool then builds the tour's pane beside it. Until 2026-12-29 each step of
+# that took the focus, so the keys of the first second went to panes that no program read yet. And each step gives the
+# shell's tile a new size: until 2026-12-30 a key that came before the picture at that size was dropped.
+#
+# One long command is typed from the line on that says that the shell's tile is there, until after the tool has ended; a
+# file then has the words that arrived. When each key was sent is written down, and the keys between the tool's start
+# and its end are counted: a run in which there were none says nothing, and fails. The tour alone is built in 50 ms, so
+# the layout that the tool restores gets ten panes beside the shell's, and what types waits for its cue, connected.
+# They stand in two columns: a pane is 88 pixels high at the least, so eight in one do not fit on a display of 800.
+#
+# Needs the default image (tools/build.sh kernel): a gate image has no graphical session.
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+source [file join [file dirname [info script]] lib.exp]
+set qmp [lc_qmp_sock]
+
+proc type {text} {
+    if {[catch {exec $::lc_repo/tools/qmp-sendtext.sh -s $::qmp $text} e]} { lc_fail $e }
+}
+proc want {re what secs} {
+    expect {
+        -timeout $secs
+        -re $re { return $expect_out(0,string) }
+        -re {EXTINCTION:} { lc_extinction_fail $what }
+        timeout { lc_fail "$what: no `$re` within ${secs}s" }
+        eof { lc_fail "EOF: $what" }
+    }
+}
+
+lc_require_image {SESSION}
+
+set layout [open $qmp.layout w]
+puts $layout "halcyon-layout v1\nsplith n=3 active=2"
+foreach column {1 2} {
+    puts $layout "  splitv n=5 active=0"
+    for {set i 1} {$i <= 5} {incr i} { puts $layout "    leaf tag=\"echo pane $column.$i\"" }
+}
+puts $layout "  leaf env"
+close $layout
+lc_disk "a welcome of ten panes" "write /lib/halcyon/layouts/default $qmp.layout"
+
+lc_boot
+want {Thylacine login: } "the login prompt" $lc_boot_timeout
+
+# By a program of its own, so that the keys go on while the console is read; at 10 ms a key, for ten panes are there in 100 ms.
+set words {}
+for {set i 1} {$i <= 60} {incr i} { lappend words w$i }
+set text "echo $words"
+set times $qmp.times
+file delete $times $qmp.go
+set typing [open "|[list env THYLACINE_QMP_PACE_MS=10 THYLACINE_QMP_TIMES=$times THYLACINE_QMP_GO=$qmp.go $lc_repo/tools/qmp-sendtext.sh -s $qmp $text 2>@1]" r]
+proc sent {} {
+    if {[catch {open $::times r} f]} { return {} }
+    set all [split [string trimright [read $f]] "\n"]
+    close $f
+    return $all
+}
+for {set i 0} {$i < 100 && ![file exists $times]} {incr i} { after 100 }
+if {![file exists $times]} { lc_fail "what types is not there" }
+
+lc_raw_send "michael\r" "login user"
+want {password: } "the password prompt" 60
+lc_raw_send "correct-horse-battery-staple-v1\r" "login password"
+expect {
+    -timeout 60
+    -ex "login: session compositor (halcyond) spawned" {}
+    -ex "Thylacine textual shell" { puts "\nLS-CI SKIP: this image starts ut at login. Bake with: tools/build.sh kernel"; lc_quit; exit 77 }
+    timeout { lc_fail "no graphical session" }
+    eof { lc_fail "EOF at session start" }
+}
+want {halcyond: session tile leaf=[0-9]+ spawned pid=} "the shell's tile" 60
+close [open $qmp.go w]
+want {halcyond: session init: [^\r\n]*\(pid [0-9]+\)} "the welcome's tool" 60
+set began [clock milliseconds]
+set end [want {halcyond: session init exited [^\r\n]*[\r\n]} "the welcome's tool ends" 60]
+set ended [clock milliseconds]
+if {![string match "*(code 0)*" $end]} { lc_fail "the welcome was not built (what `halcyon: ` says before this line tells why)" }
+for {set i 0} {$i < 60 && [llength [sent]] < [string length $text]} {incr i} {
+    expect {
+        -timeout 1
+        -re {EXTINCTION:} { lc_extinction_fail "typing during the welcome" }
+        timeout {}
+        eof { lc_fail "EOF while typing" }
+    }
+}
+set said [read $typing]
+if {[catch {close $typing} e]} { lc_fail "the keys: $said $e" }
+set during 0
+foreach t [sent] { if {$t > $began && $t < $ended} { incr during } }
+if {$during < 3} { lc_fail "only $during keys were sent in the [expr {$ended - $began}] ms in which the welcome was built: that says nothing" }
+type " > typed\n"
+after 1500
+type "grep '[join $words { }]' typed && echo all-there > there\n"
+after 1500
+type "grep all-there there\n"
+want {halcyond: status bar \d+ painted [^\r\n]*context "[^"]*grep all-there there"[^\r\n]*exit 0 } "the words that were typed ([join $words { }]) are in the shell's command" 20
+lc_quit
+lc_pass "LS-CI ls-halcyon-login-keys: [llength $words] words all went to the shell, $during of their keys sent while the welcome was built"
+exit 0

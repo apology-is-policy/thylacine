@@ -2237,7 +2237,7 @@ the leaf and the first token is stale.
 **Spend = `create W H claim=<32 hex>`** (the surface ctl's create arm).
 Syntax first: exactly 32 hex digits, and `claim=` beside any role but
 content is E_INVAL for every peer -- judged BEFORE the renderer gate; past
-the gate the typed `Host` enum (`Content { claim } | Chrome { bind } | Menu
+the gate the typed `Host` enum (`Content { claim, takes_focus } | Chrome { bind } | Menu
 | Status`, which replaced the three loose create parameters) cannot carry a
 claim on a never-hosted class. At the host step, after the weave allocation
 (a failed alloc spends nothing), `Layout::consume_claim` finds the EMPTY
@@ -3922,6 +3922,16 @@ one-variable control):
   h|v|stacked|tabbed`, vote M111; `Mode::of_split_arg`) and answers `E_INVAL`
   where there is no target; the last two are how a restore grows a stack at a
   size where its tiles' row does not fit.
+- **`nofocus`** (`split <id> <mode> nofocus`, `create W H nofocus`; operator,
+  2026-12-29) places the new leaf and moves no focus: `split_for` and `host_with`
+  with `takes_focus` false. Each container stays open on the child it was open on,
+  also when the new leaf comes before that one. An EMPTY leaf that has the focus
+  still takes the surface, as `create` alone would, and keeps the focus. Beside any
+  role but content the word is E_INVAL, as `claim=` is. A client can only leave the
+  keys where they are with it. Witnesses:
+  `a_quiet_surface_and_a_quiet_split_leave_the_keys_where_they_are`,
+  `a_quiet_split_before_the_open_child_leaves_it_open`,
+  `a_quiet_surface_takes_an_empty_leaf_that_has_the_focus`.
 - **`host_for`** joins a stacked tile's stack (`stack_parent_mode`) before it
   considers an aspect split, and refuses the host like a full pane table when
   the join does not fit the minima.

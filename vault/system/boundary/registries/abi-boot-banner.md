@@ -53,6 +53,7 @@ mirrors:
   - "tools/interactive/ls-halcyon-scale-session.exp (EXTINCTION: only)"
   - "tools/interactive/ls-halcyon-scale-fitted.exp (EXTINCTION: only)"
   - "tools/interactive/ls-halcyon-login-close.exp (EXTINCTION: only)"
+  - "tools/interactive/ls-halcyon-login-keys.exp (EXTINCTION: only -- what is typed while the welcome is built)"
   - "tools/interactive/ls-gfx-console-close.exp (EXTINCTION: only)"
   - "tools/interactive/ls-gpu-dead.exp (EXTINCTION: only -- the dead-engine witness)"
   - "tools/interactive/ls-graphical-sak-dead.exp (EXTINCTION: only -- the dead-engine seat witness)"
@@ -665,6 +666,11 @@ session. It is a new mirror of the unchanged prefix.
 
 The opt-in `ls-ut-paste` scenario fails on `EXTINCTION:` during its probe's run. It is a
 new mirror of the unchanged prefix.
+
+### Login-keys consumer (December 29)
+
+The `ls-halcyon-login-keys` scenario fails on `EXTINCTION:` at every wait of its
+session. It is a new mirror of the unchanged prefix.
 
 ### Session-account consumer (November 4)
 
