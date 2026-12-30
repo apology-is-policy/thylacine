@@ -1378,7 +1378,11 @@ fn welcome() -> i64 {
         s.em(Em::Code, "w");
         s.text("/");
         s.em(Em::Code, "b");
-        s.text(" jump between objects, ");
+        s.text(" by word and ");
+        s.em(Em::Code, "[o");
+        s.text("/");
+        s.em(Em::Code, "]o");
+        s.text(" by object; ");
         s.em(Em::Code, "i");
         s.text(" returns to the prompt.\n");
         s.text("Press ");
