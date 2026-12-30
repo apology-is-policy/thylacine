@@ -1,5 +1,5 @@
 # THROWAWAY: not to land.
-name: again-183
+name: ahead
 on:
   push:
     branches: ['try/**']
@@ -11,28 +11,33 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6]
+        include:
+          - { n: 1, lanes: 4, trace: 1 }
+          - { n: 2, lanes: 4, trace: 0 }
+          - { n: 3, lanes: 8, trace: 1 }
+          - { n: 4, lanes: 8, trace: 0 }
+          - { n: 5, lanes: 6, trace: 1 }
+          - { n: 6, lanes: 12, trace: 1 }
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 180
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: tools
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq libegl-dev libgles-dev zlib1g-dev libharfbuzz-dev libicu-dev libjpeg-dev libpng-dev libwebp-dev libxml2-dev libsqlite3-dev libfreetype-dev libfontconfig-dev libcurl4-openssl-dev libpsl-dev libssl-dev fonts-dejavu-core fonts-liberation > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          sudo apt-get update -qq && sudo apt-get install -y -qq libegl-dev libgles-dev zlib1g-dev libharfbuzz-dev libicu-dev libjpeg-dev libpng-dev libwebp-dev libxml2-dev libsqlite3-dev libfreetype-dev libfontconfig-dev libcurl4-openssl-dev libpsl-dev libssl-dev bpftrace fonts-dejavu-core fonts-liberation > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
       - name: the programs of round 183
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh run download 52813860814 -R "$GITHUB_REPOSITORY" -n native-planted -D "$RUNNER_TEMP/prog" && ls -la "$RUNNER_TEMP/prog"
       - name: again
-        env:
-          RUNS: 60
-        run: bash .w/again.sh 2>&1 | tee "$RUNNER_TEMP/again.out"
+        run: bash .w/ahead.sh ${{ matrix.lanes }} ${{ matrix.trace }} 600 2>&1 | tee "$RUNNER_TEMP/ahead.out"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: again-${{ matrix.n }}
+          name: ahead-${{ matrix.n }}
           path: |
-            ${{ runner.temp }}/again.out
-            ${{ runner.temp }}/spread.txt
-            ${{ runner.temp }}/plantedtest.out
-            ${{ runner.temp }}/raw.out
+            ${{ runner.temp }}/ahead.out
+            ${{ runner.temp }}/trace.txt
+            ${{ runner.temp }}/trace.err
+            ${{ runner.temp }}/reds
+            ${{ runner.temp }}/r/planted/ahead.log
