@@ -33,7 +33,7 @@ Branch corona/clipboard-behind, on top of corona/picture-waits. Tests only. Opus
 
 **What asks now.** Six assertions at the epoch that holds, one thing wrong at a time. Without the group's comparison the suite is red at "HI1 background job refused", without the session's at "HI1 other session refused". In a guest `kaua-term-probe --clipboard jobs` registers, has a second process try with its numbers, is stopped by Ctrl-Z and goes on by `bg`, comes back by `fg`, and at the end starts a process that leaves the session. The focus is in the same terminal all the while, so it is never the focus that refuses, and each refusal has the same process accepted one step away.
 
-**What a guest said** (the Pi). The scenario is green in 128 s. Over a kernel without the group's comparison, whose own suite passes, the same programs are red with "a job behind the shell registered". So it was a real hole that nothing would have shown, and not only a line without a test.
+**What a guest said** (the Pi). The scenario is green in 128 s. Over a kernel without the group's comparison, whose own suite passes, the same programs are red with "a job behind the shell registered". The kernel's code was right all along. The fault, had anybody made it, would have been a real hole, and nothing would have shown it.
 
 **A wrong guess of mine.** The first run was red: behind the shell the old connection answered with an input/output error, and I had written "gone". The service closes a connection whose registration is over, on purpose. The probe asks the better question since: the same process, on a new connection, with the numbers it had.
 
