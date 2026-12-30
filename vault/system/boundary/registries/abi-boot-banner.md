@@ -50,6 +50,7 @@ mirrors:
   - "tools/interactive/ls-halcyon-scale-fitted.exp (EXTINCTION: only)"
   - "tools/interactive/ls-halcyon-login-close.exp (EXTINCTION: only)"
   - "tools/interactive/ls-halcyon-login-keys.exp (EXTINCTION: only -- what is typed while the welcome is built)"
+  - "tools/interactive/ls-halcyon-keymap.exp (EXTINCTION: only -- a guest with another keyboard layout)"
   - "tools/interactive/ls-gfx-console-close.exp (EXTINCTION: only)"
   - "tools/interactive/ls-gpu-dead.exp (EXTINCTION: only -- the dead-engine witness)"
   - "tools/interactive/ls-graphical-sak-dead.exp (EXTINCTION: only -- the dead-engine seat witness)"
@@ -656,6 +657,11 @@ new mirror of the unchanged prefix.
 
 The `ls-halcyon-login-keys` scenario fails on `EXTINCTION:` at every wait of its
 session. It is a new mirror of the unchanged prefix.
+
+### Keyboard-layout consumer (December 30)
+
+The `ls-halcyon-keymap` scenario fails on `EXTINCTION:` at every wait of its session. It
+is a new mirror of the unchanged prefix.
 
 ### Session-account consumer (November 4)
 

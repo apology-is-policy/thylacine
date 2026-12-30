@@ -37,6 +37,7 @@ mod inks;
 pub mod inlineaccum;
 pub mod inlinecache;
 pub mod input;
+pub mod keymap;
 #[cfg(any(test, feature = "test-mode"))]
 pub mod latency;
 pub mod layout;

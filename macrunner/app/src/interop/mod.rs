@@ -1,10 +1,12 @@
 // The Mac's end of the line to the Mac (docs/MAC-RUNNER.md 4.4): the channel framing `mac1` on
 // QEMU's socket, and on each channel one 9P2000.L session over the tree version 1 -- `snarf`, the
-// Mac pasteboard's text, and `folders/<name>/`, each folder the person shares.
+// Mac pasteboard's text, `keymap`, what the Mac's keys type, and `folders/<name>/`, each folder the
+// person shares.
 mod apart;
 mod board;
 mod errno;
 mod folder;
+mod keys;
 mod line;
 mod locks;
 mod log;
@@ -20,6 +22,7 @@ use std::sync::Arc;
 
 pub use apart::{process as pasteboard_process, SystemPasteboard, ARGUMENT as PASTEBOARD};
 pub use folder::{chosen, Volume};
+pub use keys::Keymap;
 pub use line::serve;
 pub use log::Log;
 pub use shares::Shares;
@@ -92,6 +95,7 @@ pub struct Config {
     /// QEMU's socket behind the port `org.thylacine.mac`.
     pub socket: PathBuf,
     pub shares: Arc<Shares>,
+    pub keymap: Arc<Keymap>,
     /// Serve one connection and return when it ends (a test's); otherwise connect again, as QEMU
     /// takes a new client after a disconnect.
     pub once: bool,

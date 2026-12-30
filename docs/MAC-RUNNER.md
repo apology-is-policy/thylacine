@@ -1028,6 +1028,7 @@ for later trees. A file added later is not a format break; a name or format chan
 
 ```
 /mnt/mac/
+  keymap             what the keys type in the Mac's keyboard layout
   snarf              the Mac pasteboard's text
   folders/<name>/    each folder the person shares in the app
 ```
@@ -1059,6 +1060,30 @@ for later trees. A file added later is not a format break; a name or format chan
   - It cannot be created, removed or renamed.
   - When to read it and when to write it is the guest's clipboard broker's business (corona's
     policy). The file is an offer, never a second clipboard.
+- **`keymap`** (an addition, vote M154, 2026-12-29) is the layout in force on the Mac, as a text in the form
+  of `docs/TAPESTRY.md` 18.4. The guest gets the places of the keys, which are the same whatever is printed
+  on them; this says what each of them types alone, with Shift, with Option and with both, and what an accent
+  makes of the letter after it. The compositor and Lictor read it, each for itself.
+  - It is what macOS itself says of its layout (`UCKeyTranslate`), for the kind of keyboard that was typed
+    on last. `name` is the first language that the layout is for, two or three letters in capitals and `MAC`
+    where it names none, and `title` its name in macOS's menu.
+  - A key that gives more than one character has `none`. An accent is called by what it gives with the space
+    bar. A letter that waits for its tone, as Vietnamese vowels do, is typed without one. Past 1,024 pairs the rest is left out, those of the letters typed with Option first.
+  - A read at offset 0 takes the text in force, and reads at later offsets continue it. The next read at
+    offset 0 of the same open file waits until the text is another than the one that it had, so whoever
+    follows the layout asks once for each change. (A second read of rio's `wctl` waits in the same way.)
+    There and back again before anybody read is no change. The file never reads as empty: until the app
+    knows the layout, the first read waits too.
+  - A read that waits ends with EBADF when its file is closed. After a flushed one the file is as it was,
+    and the next read waits for the same change. A session has at most 16 questions about the layout, and
+    past them a read is ENOMEM.
+  - Any open but for reading answers EACCES. Its stat shows size 0 and mode 0400. It cannot be created,
+    removed or renamed.
+  - The guest asks for it where its command line has `thylacine.keymap=mac`, which the app and
+    `tools/run-vm.sh` write for a machine with this line.
+  - The app looks at the layout as it starts, when macOS says that the person went to another one, when its
+    window gets the keys, and at the first key from another kind of keyboard.
+  - It says which layout the person uses. It says nothing of what they type.
 - **`folders/`** lists one directory per folder the app shares, named as the app names it
   (non-empty, no `/` or NUL, not `.` or `..`): the folder's own name, with a number behind it
   when another has that name (`work-2`). The list is empty when nothing is shared.
@@ -1989,7 +2014,7 @@ overturn any of them.
 | F15 scripture | this document, plus the I-45, GPU-DESIGN and TOOLING amendments of section 7, each before the code it governs | recommended | folding it into GPU-DESIGN and TOOLING |
 | F16 the pointer's path | QMP `input-send-event` on the monitor the app attached through; the launcher binds the tablet to `gpu0` (4.2) | aux, 2026-11-12, under the 2026-09-01 authorization | the display connection's `SetAbsPosition` and `RelMotion` (a console has one mode); binding the tablet and nothing else; HMP `mouse_set` at each capture (UTM) |
 | F18 the sessions' way to the one port | channels: the virtio-serial driver frames the port into one channel per connection and posts `/srv/mac`; login mounts it at `/mnt/mac` in each session; each is its own 9P2000.L session, attached as that user, at `/srv`'s message size (4.4) | vote M10 (2026-11-13) | one pipe-pair mount for the graphical session, haul's model (4 KiB messages, one session); a 9P multiplexer inside the driver (a 9P parser and fid/tag rewriting in a driver) |
-| F19 the tree's version 1 | `snarf` and `folders/<name>/`; `display/` dropped (virtio-gpu carries the size and the scale); `power`, `time` and `open` later, as additions (4.4) | vote M11 (2026-11-13) | all of the 2026-11-10 draft at once; drawterm's `/mnt/term` shape (`dev/snarf`) |
+| F19 the tree's version 1 | `snarf` and `folders/<name>/`; `display/` dropped (virtio-gpu carries the size and the scale); `power`, `time` and `open` later, as additions (4.4). `keymap` came as one (vote M154, 2026-12-29) | vote M11 (2026-11-13) | all of the 2026-11-10 draft at once; drawterm's `/mnt/term` shape (`dev/snarf`) |
 | F20 Quit's request | the `virt` machine's power button: QMP `system_powerdown`, the device tree's gpio-keys `KEY_POWER` on the PL061, a new guest power-key driver, an orderly shutdown (4.4) | vote M12 (2026-11-13) | a verb on the interop line (power control in the interop ABI); a `session` file in `/mnt/mac` (a system action on a per-session tree) |
 | F21 the session's mount | login starts every session program through newns, spawned as the user; newns opens `/srv/mac`, so the attach carries the user, mounts it at `/mnt/mac`, then execs the session program in place (4.4). It replaces F18's "login mounts it" | vote M13 (2026-11-14) | ut and halcyond each mounting it first; a kernel attach flag letting a CAP_SET_IDENTITY holder stamp a chosen principal |
 | F22 a read-only folder's refusal | the app answers EROFS and reports the folder's modes without write; the guest's kernel, which checks modes, refuses an ordinary user's change with EACCES before the app sees it; EROFS answers what the kernel passes on (4.4) | vote M14 (2026-11-14) | the app keeping the write bits, so every change reaches it and answers EROFS; a read-only mount flag in the guest |

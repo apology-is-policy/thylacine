@@ -814,8 +814,8 @@ _Static_assert(__builtin_offsetof(struct Thread, magic) == 0,
 // rather than trust. Linux carries the same instrument for the same reason
 // (CONFIG_DEBUG_STACK_USAGE).
 //
-// The usable region is filled with THREAD_KSTACK_POISON at thread_create, a
-// cached stack's as well as a fresh one's, and scanned upward from the guard
+// The usable region is filled with THREAD_KSTACK_POISON when a stack is made and
+// again when a dead thread's comes back, and scanned upward from the guard
 // for the first word that is not poison. That word is the deepest the stack
 // has EVER reached, not the depth right now.
 //

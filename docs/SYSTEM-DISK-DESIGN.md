@@ -87,14 +87,16 @@ pool go on, and how this can land in steps.
 The pool stays the root, as voted. After the pivot joey binds, in this order:
 
 1. `/srv` and `/bin`, as today;
-2. each top directory of the system's disk: if the pool does not have it, or has an empty one, joey binds the system's
-   directory there whole, and makes the mount point first. If the pool has files in it, the two become a union, the pool's first;
+2. each top directory of the system's disk. `/lib`, `/etc`, `/manual` and `/deck` become unions with the pool's own, which is made where the pool has
+   none: the pool's is first and takes the creates, the system's is behind it (7.6). Any other, which is `/goroot`, is mounted whole, unless the pool has files
+   in its own; then the two are a union as well;
 3. the rest of what it binds today: the initrd's `/lib` in front of the two, `/proc`, `/ctl`, `/dev`, `/hw`, `/env`.
 
 A union of ours is one level deep (ARCHITECTURE 9): a pool that has `/lib/halcyon` would hide all of the system's
-`/lib/halcyon`. So where both have a directory of one name, joey binds a union there too, and goes on below it. It goes only
-where the POOL has directories, so the work is bounded by what the host owner has put there and not by the system's tree. In a fresh
-pool that is `/lib` alone: `/lib/aurora` is below it, and the system's disk has none.
+`/lib/halcyon`. So where both have a directory of one name, joey binds a union there too, and goes on below it. Below `/lib` and `/etc` it goes by the
+SYSTEM's directories, and makes in the pool each one that the pool has none of, so that a file can go in front of any of the system's there: a dozen of them,
+which `tools/test-joey-sysdisk.py` counts, with as many again to spare. Everywhere else it goes only where the POOL has directories, so the work is bounded by
+what the host owner has put there and not by the system's tree.
 
 The result is the vote's rule: the host owner's own `/lib/halcyon/session` is found before the system's, file by file, and taking it
 away brings the system's back.
@@ -103,13 +105,16 @@ away brings the system's back.
 
 **What the pool has in the way stays in front, and the start goes on.** A file, a link or a FIFO with the name of a directory of the system's, a
 directory that cannot be opened, too long a path (160 bytes), more than 47 below the top: each has one line, and the
-system's is not seen there. A directory that does not say what is in it, one that joey may look for no name in, or one that is too deep (8), goes in front of the
+system's is not seen there. Where the pool has nothing and can be given nothing (it is full, or there are 47 already), the system's is seen, and the line says that
+no file can go in front of it. A directory that does not say what is in it, one that joey may look for no name in, or one that is too deep (8), goes in front of the
 system's all the same, and its line says that a directory in it hides the system's of that name. The system's files are found there by name, also by
 somebody whom the pool's directory keeps out; a list of the two is asked of the first, so `ls` is refused to them. No pool out of a bake has such a line, and the gates take one for a failure. To end the start for it would leave nobody a way to mend it from inside. What is wrong with the system's own disk
 does end the start.
 
 A directory that is in the pool only because an older system put it there would hide newer files. That is why the pool gets no
-system file at all from the first beta on: there is no old copy to tell from one that somebody changed.
+system file at all from the first beta on: there is no old copy to tell from one that somebody changed. The directories that joey makes there are
+empty, and an empty one hides no file of the system's. It would hide a FILE of its own name, so a name that was a directory of the system's below `/lib` or `/etc`
+does not become a file's in a later version.
 
 ## 6. What it means for authority
 
@@ -237,20 +242,25 @@ pool that this version's Stratum does not open. No such pool was given out: from
 
 ### 7.6 A file of the host owner's in front of the system's
 
-`imperium` gives a session CAP_HOSTOWNER. Three things keep it from putting a file into `/lib` today, and none of them is the file server:
+`imperium` gives a session `CAP_DAC_OVERRIDE`, which no file's mode stops (`imperium dac`, or all of it). Three things kept it from putting a file into `/lib`, and none of them was the file server
+(operator votes M151 of 2026-12-26 and M158 of 2026-12-29):
 
 - **The kernel** refuses a create through a 9P session to anybody who is at neither of its two ends (IDENTITY-DESIGN M7), whatever their authority, since the server
-  stamps the new file with the session's credential and not with the caller's. For somebody with CAP_HOSTOWNER the file being the system's is right, as a
-  file that root makes is root's. So M7 lets them create through a session that the system attached, and the file belongs to `system`. In somebody else's home, whose
-  server would give the file that person's name, it stays refused. Nobody else gains a create.
-- **The union** has no member that takes a create. The pool's directory is in it as the covered one, since it is the place that the system's is mounted on, and a covered
-  one never takes a create (ARCHITECTURE 9.6.1). In Plan 9 `bind -c d d` says that it does. The kernel refuses that today as a mount of a directory on itself
-  (I-3), although the covered member is the same edge. OPEN, for the operator, with the change to M7 above: such a mount with `MREPL|MCREATE` makes the directory's own
-  place the member that takes creates. No flag and no call is new. Until the two are decided nothing of this section (7.6) is built.
+  stamps the new file with the session's credential and not with the caller's. For somebody with that authority the file being the system's is right, as a
+  file that root makes is root's. So M7 lets them create through a session whose two ends are both the system, and the file belongs to `system`. That the system
+  attached the session is not enough: login attaches every home so, and the home's server would give the file that person's name. There it stays refused, and so
+  it does through a relay to another machine's server. Nobody else gains a create.
+- **The union** had no member that takes a create. The pool's directory is in it as the covered one, since it is the place that the system's is mounted on, and a covered
+  one takes no create. `mount(d, d, MREPL|MCREATE)`, Plan 9's `bind -c d d`, says that it does (ARCHITECTURE 9.5, "A directory mounted on itself"). joey makes that
+  mount at each directory that the two disks share, and puts the system's behind it. No flag and no call is new.
 - **A directory that only the system's disk has** has no place in the pool. joey makes the same directories in the pool, for `/lib` and `/etc` (a dozen) and for `/manual` and `/deck`
   at the top, and binds the two as a union even when the pool's is empty. `/goroot` stays the system's alone, whole.
 
 The system's own file stays as it is under the host owner's, and is there again when theirs is removed. A remove or a rename of a system's file is refused, as its disk takes no writes.
+
+**A name that the system has is replaced by a rename, not by a write.** To open `/lib/beacon/verbs` finds the system's file, also with a create, and to write it is refused as read-only. A
+new name is made in the pool's directory, and a rename stays in the member that holds its source, so `cp` to a name of one's own and `mv` over the system's name puts the file in front. An
+editor that writes in place, as nora does, says that the file is read-only.
 
 ### 7.7 What an older version wrote
 

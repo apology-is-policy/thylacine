@@ -1265,6 +1265,10 @@ Left to right, padding 10 / 8:
   (the split chords' pointer twins — new distinct tile in the new pane,
   §9.5), `■ <theme name> ⌄` (the picker, §9.4), `↺ RESET` (§9.5),
   `?` (help, icon-only, min-width 28).
+- **Keyboard** (operator vote, 2026-12-29): the short name of the layout in force,
+  `CZ`, in mono 10 between `?` and the clock, a button like the others. Its menu
+  (§14.2) hangs under it. There is none where the compositor has no session's choice
+  to take, as on the console.
 - **Clock**: `HH:MM`, mono 11/500, `text`, padding 10 / 5; UTC as today
   (the RTC's zone; no zone database yet).
 
@@ -1293,6 +1297,17 @@ AVAILABLE`, `HELP NOT AVAILABLE`) until I-7. The theme's name is the
 resolved bundle's (`built-in` when none was loaded). The minute now WAKES
 both owners' polls (`statusset::clock_timeout_ms`); before I-4 the clock
 lagged until an unrelated event.
+
+**The keyboard's item, as built (2026-12-30).** Without a name the rail is the golden's,
+box for box; with one everything left of the clock moves by the item's width and a gap
+(`rail_list`; the narrow rail keeps it). The menu is `keymap::menu`: `As on the Mac` where
+there is a Mac, `Both Option keys type letters` (`Both Alt keys` where there is none), then
+the system's layouts by their titles, with a rule between the three and a check at what is
+in force; it opens with the selection there. A choice is the compositor's `keymap` verb
+(TAPESTRY 18.4). What it takes is written to `~/lib/halcyon/keymap` and said in the footer
+(`KEYBOARD · CZECH`); what it refuses changes neither. The next session of the same person
+sends the file's word before its first key, and a session whose compositor came back sends
+its last choice again.
 
 ### 8.2 The bottom rail (25)
 
@@ -1358,7 +1373,8 @@ At 821 the wide layout returns.
 **As built at I-4.** Both lists take the narrow form at a surface width ≤
 820 logical (`rail::NARROW_W`): the cluster is 54 wide with the mark and
 the active number, the context and the button labels hide (icon-only
-buttons of 28; the theme control keeps its swatch and chevron), the
+buttons of 28; the theme control keeps its swatch and chevron, the
+keyboard's item its name), the
 footer's hints hide and its type is 9 (the free-running mono serves 10
 and 9 since I-5a; the island floor served both until then). Host-tested at
 800 and 821. The workspace root's 840
@@ -2579,6 +2595,12 @@ title row is Sans 500 and the items Sans 400 (the sheet's `face_medium` /
 `face_body`). Not yet: the anchoring rules (the placement clamps to the
 display as H-3c's did), the shadow (§10), the scroll indicator (§7.7), the
 hint column (no `MenuItem` carries a hint yet).
+
+**The check (2026-12-30).** `MenuItem::checked` puts the theme picker's `✓` (mono 12,
+`amber`) at the right end of its row, and a menu with one keeps a column of 16 and a gap
+of 10 for it. A label that is wider than its row ends in an ellipsis. A list that scrolls
+counts the rules between its rows (`menu::items_from`): until then the last row of a long
+list with rules was cut at the surface's end.
 
 **The pointer (2026-12-28).** Hover selects an enabled item and a primary
 press chooses the one under the pointer, in this menu, the header's (§14.9)

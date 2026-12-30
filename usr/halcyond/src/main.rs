@@ -1240,7 +1240,8 @@ pub extern "C" fn rs_main() -> i64 {
                     // as-is. The console does not act on it -- it renders one
                     // workspace.
                     railset::RailAction::Workspace(n) => say!("halcyond: workspace {} is active", n as u32),
-                    railset::RailAction::ChipsScroll(_) => {}
+                    // The console's rail has no layout's name: the choice is a session's to make.
+                    railset::RailAction::ChipsScroll(_) | railset::RailAction::Keymap { .. } => {}
                 }
             }
         }

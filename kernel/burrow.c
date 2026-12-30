@@ -193,7 +193,7 @@ struct Burrow *burrow_create_anon(size_t size, bool exempt) {
         size_t n = whole - at < SCHED_LOOP_STRIDE ? whole - at : SCHED_LOOP_STRIDE;
         pages_zero(pages + at, n);
         if (sched_loop_pause(at + n - 1)) {
-            free_pages(pages, order);
+            free_pages_unwritten(pages, order);
             kmem_cache_free(g_vmo_cache, v);
             return NULL;
         }
@@ -1042,7 +1042,7 @@ static void burrow_free_counted(struct Burrow *v, size_t *put) {
     case BURROW_TYPE_ANON:
         if (!v->pages)
             extinction("burrow_free_internal(ANON) with pages already NULL (double-free)");
-        free_pages(v->pages, v->order);
+        free_pages_in_turns(v->pages, v->order);
         v->pages = NULL;
         break;
     case BURROW_TYPE_MMIO:
@@ -2407,33 +2407,38 @@ u32 burrow_image_resident_count(struct Burrow *v) {
 }
 
 // The strip walks by RESIDENT slot (pagemap_take_next), so an image mostly
-// unread costs what was read, and stops at `want` pages -- the lowest slots
+// unread costs what was read, and stops at `want` pages, the nodes among them, or
+// with the nodes over the last one: each is wiped -- the lowest slots
 // go first and a later strip of the same image continues from what is left --
 // so a refused allocation costs the cache its own size, never a whole image
-// (B-1a' audit F14). The take runs under v->lock and every free outside it
-// (leaf order: the buddy sits below v->lock). No address space is refunded:
+// (B-1a' audit F14). The take runs under v->lock, and nothing is freed here: the
+// caller holds the cache's lock (burrow.h). No address space is refunded:
 // a FILE page's holders were refunded when their leaves went, and an idle
 // image has none; a cached image's nodes were never charged to a space (only
 // a private image's are, vote 124, and a private image is never cached).
-u32 burrow_image_strip(struct Burrow *v, u32 want) {
+static void leaves(struct page **leaving, struct page *pg) {
+    pg->next = *leaving;
+    *leaving = pg;
+}
+u32 burrow_image_strip(struct Burrow *v, u32 want, struct page **leaving) {
     if (!v || v->magic != VMO_MAGIC)        return 0;
     if (v->type != BURROW_TYPE_FILE)        return 0;
-    u32 freed = 0;
+    u32 taken = 0;
     size_t slot = 0;
     const size_t hi = v->page_count;
-    while (slot < hi && freed < want) {
+    while (slot < hi && taken < want) {
         struct page *pg = NULL;
         struct page *nodes[PAGEMAP_MAX_DEPTH];
         u32 nnodes = 0;
         size_t took = pagemap_take_next(&v->pm, &v->lock, slot, hi, NULL,
                                         &pg, nodes, &nnodes);
-        for (u32 k = 0; k < nnodes; k++) free_pages(nodes[k], 0);
+        for (u32 k = 0; k < nnodes; k++) leaves(leaving, nodes[k]);
         if (!pg) break;
-        free_pages(pg, 0);
-        freed++;
+        leaves(leaving, pg);
+        taken += nnodes + 1u;
         slot = took + 1;
     }
-    return freed;
+    return taken;
 }
 
 // =============================================================================

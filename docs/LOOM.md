@@ -452,6 +452,8 @@ rule below closes it.
   decided before the parent's stat and whether or not the Dev enforces rwx:
   the server stamps a create with its session's credential, never the
   submitter's, so a creator at neither end would make entries owned by an end.
+  A creator with `CAP_DAC_OVERRIDE` or `CAP_HOSTOWNER` is admitted where both
+  ends are the system's, as on the sync path (2026-12-29).
   A refusal answers `-EACCES` inline, and nothing goes on the wire. `MKDIR`'s
   and `MKNOD`'s rwx bits are then reduced by the creator's umask and bounded
   by the parent's mode (`perm_create_mode`, the bound only where the Dev

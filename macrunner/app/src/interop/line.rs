@@ -36,7 +36,7 @@ const CUT_WAIT: Duration = Duration::from_secs(5);
 /// Serve the line until the process ends (or, with `once`, until the first connection ends).
 pub fn serve(cfg: Config, pasteboard: Arc<dyn Pasteboard>, log: Arc<Log>) -> Result<(), String> {
     let names: Vec<String> = cfg.shares.list().into_iter().map(|s| s.name).collect();
-    let shared = Arc::new(Shared::new(cfg.shares, pasteboard, log.clone()));
+    let shared = Arc::new(Shared::new(cfg.shares, pasteboard, cfg.keymap, log.clone()));
     log.line(&format!(
         "start pid={} socket={} folders={}",
         std::process::id(),
@@ -119,7 +119,7 @@ impl Ends {
 /// What a session is told.
 enum In {
     Bytes(Vec<u8>, Taken),
-    /// The pasteboard's answer to one of its questions.
+    /// The answer to one of its questions.
     Text(Answer),
     /// Nothing more of the channel comes.
     End,
@@ -318,7 +318,7 @@ mod tests {
     fn nothing_shared() -> Shared {
         let pb = Arc::new(MemoryPasteboard::new(""));
         let shares = Arc::new(Shares::new(Vec::new(), None).unwrap());
-        Shared::new(shares, pb, Arc::new(Log::open(None).unwrap()))
+        Shared::new(shares, pb, Arc::default(), Arc::new(Log::open(None).unwrap()))
     }
 
     /// The app's end of a connection over one half of a socket pair; the other half is QEMU's.
@@ -362,6 +362,7 @@ mod tests {
         let cfg = Config {
             socket: socket.clone(),
             shares: Arc::new(Shares::new(Vec::new(), None).unwrap()),
+            keymap: Arc::default(),
             once: true,
             from: Some(from),
         };
@@ -518,7 +519,7 @@ mod tests {
         let (hold, held) = mpsc::channel();
         let shares = Arc::new(Shares::new(Vec::new(), None).unwrap());
         let log = Arc::new(Log::open(None).unwrap());
-        let shared = Shared::new(shares, Arc::new(Slow(Mutex::new(held))), log);
+        let shared = Shared::new(shares, Arc::new(Slow(Mutex::new(held))), Arc::default(), log);
         let (mut qemu, done) = app_end_of(shared, Duration::from_secs(5));
         qemu.write_all(&driver_hello()).unwrap();
         qemu.write_all(&frame(Kind::Open, 1, &[])).unwrap();
