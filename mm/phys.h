@@ -121,7 +121,8 @@ struct pressure *capacity_pressure(void);   // the pool's level; judged under th
 // Of the charged pages, those that a cache holds and gives back when the pool asks
 // (capacity_set_reclaim): what users' 9P sessions have cached, and the images that no program
 // maps. They are charged, and in nobody's way. What a program may still have, and how near the
-// pool is to its end, goes by the others: capacity_pool_taken.
+// pool is to its end, goes by the others: capacity_pool_taken. Both counts are one word, and a
+// cache's page comes and goes in both at once: at no moment is it taken.
 u32  capacity_pool_spare(void);
 u32  capacity_pool_taken(void);
 void capacity_judge(void);                  // the pool's level afresh, under the account tree's lock
@@ -281,6 +282,8 @@ void capacity_reclaim_spare_asked_for_test(void (*fn)(void));
 void capacity_pool_alone_for_test(bool on);
 u32  capacity_pool_beside_for_test(void);
 bool capacity_pool_had_in_search_for_test(void);
+// The least and the most that was taken meanwhile, at first and behind each move of its own.
+void capacity_pool_taken_span_for_test(u32 *least, u32 *most);
 void capacity_reclaim_restore_for_test(void);
 // The runner releases whatever a test left parked, after every test, and
 // reddens a test that passed while leaking it; answers the pages released.

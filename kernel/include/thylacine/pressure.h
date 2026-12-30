@@ -31,13 +31,18 @@ u32 pressure_level(u64 limit, u64 taken, u32 was);
 // The pages that would have to go for `taken` to be back at NORMAL from any level.
 u64 pressure_excess(u64 limit, u64 taken);
 
-// `*count` less `*spare`, where there is one.
-u64 pressure_counted(const u64 *count, const u64 *spare);
+// Where a cache gives back some of what is counted when asked, the count is two in one word: all of
+// it in the low half, and in the high one the spare ones among them, which are in nobody's way. So
+// nobody ever reads the one without the other.
+static inline u64 pressure_less_spare(u64 word) {
+    const u32 all = (u32)word, spare = (u32)(word >> 32);
+    return all > spare ? all - spare : 0u;
+}
 
-// Judges `p` afresh, under the tree lock, for the pages that `*count` says, less `*spare` where
-// there is one, and `reserved` set aside, and puts the thresholds up. It reads the counts once more
-// after that: a charge that landed in between has either met the new thresholds or is seen there.
-void pressure_judge(struct pressure *p, u64 limit, u64 reserved, const u64 *count, const u64 *spare);
+// Judges `p` afresh, under the tree lock, for the pages that `*count` says and `reserved` set aside,
+// and puts the thresholds up. It reads the count once more after that: a charge that landed in
+// between has either met the new thresholds or is seen there. `with_spare`: `*count` is such a word.
+void pressure_judge(struct pressure *p, u64 limit, u64 reserved, const u64 *count, bool with_spare);
 // No limit any more: NORMAL, and nothing to tell. Under the tree lock.
 void pressure_clear(struct pressure *p);
 
@@ -48,7 +53,8 @@ void pressure_tell(void);
 void pressure_bump(struct pressure *p);
 
 void pressure_cross(u64 *threshold, u64 seen);
-// After a charge or a refund that left `used` pages counted. Both the count and these loads are
+// After a charge or a refund that left `used` pages counted, which its own step has to say: what is
+// read before that has not what others did meanwhile. Both the count and these loads are
 // sequentially consistent, as the judgement's stores and its second look are.
 static inline void pressure_rose(struct pressure *p, u64 used) {
     u64 at = __atomic_load_n(&p->rise, __ATOMIC_SEQ_CST);

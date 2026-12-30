@@ -79,7 +79,7 @@ void test_pressure_thresholds_are_where_the_level_changes(void) {
             for (u64 reserved = 0; reserved <= lim; reserved += 1u + lim / 5u) {
                 for (u64 used = 0; used + reserved <= lim + 3u; used++) {
                     struct pressure p = { .level = was };
-                    pressure_judge(&p, lim, reserved, &used, NULL);
+                    pressure_judge(&p, lim, reserved, &used, false);
                     TEST_EXPECT_EQ(p.level, pressure_level(lim, used + reserved, was), "judged by the rule");
                     TEST_EXPECT_EQ(p.gen, (u64)(p.level != was), "and counted when it changed");
                     for (u64 to = 0; to + reserved <= lim + 3u; to++) {
@@ -757,8 +757,8 @@ done:
     TEST_ASSERT(error == NULL, error);
 }
 
-// A cache's page moves two counts, one after the other. To the page beside a threshold nobody hears
-// of it, coming or going, and a program's page is heard of though a cache has some.
+// A cache's page comes and goes in both counts of the pool. One page short of a threshold nobody hears
+// of it, and a program's page is heard of though a cache has some.
 void test_pressure_a_caches_page_tells_nobody(void) {
     struct press o;
     const char *error = NULL;

@@ -276,7 +276,7 @@ static u64 own_limit(const struct MemoryAccount *a, unsigned cls) {
 // with no limit has nothing to judge.
 static void judge(struct MemoryAccount *a, unsigned cls) {
     if (a->limit[cls] == ACCOUNT_LIMIT_NONE) return;
-    pressure_judge(&a->pressure[cls], a->limit[cls] >> PAGE_SHIFT, a->reserved[cls], &a->used[cls], NULL);
+    pressure_judge(&a->pressure[cls], a->limit[cls] >> PAGE_SHIFT, a->reserved[cls], &a->used[cls], false);
 }
 
 // The nearest limit on `a` or above it, or the root. The caller holds the tree lock.
