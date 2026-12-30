@@ -1,4 +1,4 @@
-From 7775de5f2334b883a8222787951481199a98964f Mon Sep 17 00:00:00 2001
+From 7ab544fe275b3e67045f210c1c5a183db22e299a Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
 Date: Mon, 28 Dec 2026 08:07:05 +0100
 Subject: [PATCH] thylacine: B-6 what a browser's window needs of the engine
@@ -23,6 +23,11 @@ the target. It speaks to the engine through the C interface.
 - On opening a window and on a main frame commit, the browser names an HTTP or
   HTTPS maker only for a site it has sent the reporting process to. A local
   page can be named only if the process has a local place.
+- Only a blank address the browser loaded without a main frame opener
+  throughout the load can have no maker on the line. Reload and history
+  need that same record on the entry that came back.
+- A link opened behind carries its source on the request. The browser owns the
+  request at the first policy check. The link never counts as a typed address.
 - A page that a script opened painted once and never again: the browser took a picture that
   came while it waited for the page's size, and did not say so when the size was the same.
   Every picture is answered now.
@@ -48,30 +53,35 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  Source/WebCore/loader/FrameLoader.h           |   4 +
  Source/WebCore/page/EventHandler.cpp          |  10 +-
  .../thylacine/SystemFontDatabaseThylacine.cpp |  45 +++
- .../thylacine/DragAndDropThylacine.cpp        | 154 ++++++++++
+ .../thylacine/DragAndDropThylacine.cpp        | 154 +++++++++
  Source/WebKit/PlatformThylacine.cmake         |   4 +-
+ Source/WebKit/Shared/API/APIURLRequest.h      |  17 +
+ Source/WebKit/Shared/WebBackForwardListItem.h |   4 +
+ Source/WebKit/UIProcess/API/APINavigation.cpp |   4 +
+ Source/WebKit/UIProcess/API/APINavigation.h   |  13 +
  .../UIProcess/API/APINavigationAction.h       |   7 +
- .../API/C/thylacine/WKPageKeyThylacine.cpp    | 276 ++++++++++++++++++
- .../API/C/thylacine/WKPagePrivateThylacine.h  |  88 ++++++
+ .../API/C/thylacine/WKPageKeyThylacine.cpp    | 307 ++++++++++++++++++
+ .../API/C/thylacine/WKPagePrivateThylacine.h  |  92 ++++++
  .../DrawingAreaProxyCoordinatedGraphics.cpp   |   6 +
  .../WebKit/UIProcess/ProvisionalPageProxy.cpp |  12 +
  .../WebKit/UIProcess/WebBackForwardList.cpp   |  16 +
  Source/WebKit/UIProcess/WebBackForwardList.h  |   4 +
- Source/WebKit/UIProcess/WebPageProxy.cpp      | 239 ++++++++++++++-
- Source/WebKit/UIProcess/WebPageProxy.h        |  33 +++
+ Source/WebKit/UIProcess/WebFrameProxy.cpp     |   9 +
+ Source/WebKit/UIProcess/WebPageProxy.cpp      | 295 ++++++++++++++++-
+ Source/WebKit/UIProcess/WebPageProxy.h        |  47 +++
  .../WebKit/UIProcess/WebPageProxy.messages.in |   3 +
  .../UIProcess/playstation/PageClientImpl.cpp  |  21 +-
  .../UIProcess/playstation/PageClientImpl.h    |   4 +
- .../UIProcess/thylacine/NewTabRequest.h       |  52 ++++
+ .../UIProcess/thylacine/NewTabRequest.h       |  52 +++
  .../WebCoreSupport/WebDragClient.cpp          |   5 +
  .../WebLocalFrameLoaderClient.cpp             |   3 +
  Source/WebKit/WebProcess/WebPage/WebPage.cpp  |  59 ++++
  Source/WebKit/WebProcess/WebPage/WebPage.h    |   9 +
- .../WebPage/thylacine/WebPageThylacine.cpp    | 197 +++++++++++++
+ .../WebPage/thylacine/WebPageThylacine.cpp    | 197 +++++++++++
  Source/cmake/OptionsThylacine.cmake           |   1 +
  Tools/Boosty/CMakeLists.txt                   |  75 +++++
  Tools/PlatformThylacine.cmake                 |   3 +
- 29 files changed, 1340 insertions(+), 8 deletions(-)
+ 34 files changed, 1490 insertions(+), 10 deletions(-)
  create mode 100644 Source/WebCore/platform/graphics/thylacine/SystemFontDatabaseThylacine.cpp
  create mode 100644 Source/WebCore/platform/thylacine/DragAndDropThylacine.cpp
  create mode 100644 Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
@@ -438,6 +448,124 @@ index 437e9be00d..66548e5edc 100644
      UIProcess/API/C/playstation/WKViewClient.h
 +    UIProcess/API/C/thylacine/WKPagePrivateThylacine.h
  )
+diff --git a/Source/WebKit/Shared/API/APIURLRequest.h b/Source/WebKit/Shared/API/APIURLRequest.h
+index 69151c6e76..41f889c07c 100644
+--- a/Source/WebKit/Shared/API/APIURLRequest.h
++++ b/Source/WebKit/Shared/API/APIURLRequest.h
+@@ -26,6 +26,10 @@
+ #pragma once
+ 
+ #include "APIObject.h"
++#if PLATFORM(THYLACINE)
++#include <WebCore/NavigationRequester.h>
++#include <wtf/FastMalloc.h>
++#endif
+ #include <WebCore/ResourceRequest.h>
+ #include <wtf/Forward.h>
+ 
+@@ -40,6 +44,16 @@ public:
+ 
+     const WebCore::ResourceRequest& resourceRequest() const LIFETIME_BOUND { return m_request; }
+ 
++#if PLATFORM(THYLACINE)
++    // A separate tab keeps only the source needed for its load, never the opening action.
++    struct LinkSource {
++        WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(LinkSource);
++        std::optional<WebCore::NavigationRequester> requester;
++    };
++    void setLinkSource(LinkSource&& source) { m_linkSource = makeUnique<LinkSource>(WTF::move(source)); }
++    const LinkSource* linkSource() const LIFETIME_BOUND { return m_linkSource.get(); }
++#endif
++
+     static double defaultTimeoutInterval(); // May return 0 when using platform default.
+     static void setDefaultTimeoutInterval(double);
+ 
+@@ -47,6 +61,9 @@ private:
+     explicit URLRequest(const WebCore::ResourceRequest&);
+ 
+     WebCore::ResourceRequest m_request;
++#if PLATFORM(THYLACINE)
++    std::unique_ptr<LinkSource> m_linkSource;
++#endif
+ };
+ 
+ } // namespace API
+diff --git a/Source/WebKit/Shared/WebBackForwardListItem.h b/Source/WebKit/Shared/WebBackForwardListItem.h
+index 064ac3d6f1..7689ad566c 100644
+--- a/Source/WebKit/Shared/WebBackForwardListItem.h
++++ b/Source/WebKit/Shared/WebBackForwardListItem.h
+@@ -89,6 +89,9 @@ public:
+     bool isGivenTo(const WebProcessProxy&) const;
+     // What stands in it is of the page before, until the process that it was given to has written it.
+     bool holdsAnotherPage() const { return m_holdsAnotherPage; }
++    // Set only by a main frame commit in the browser. The process's copy of the history does not carry this.
++    bool wasBlankWithoutOpener() const { return m_wasBlankWithoutOpener; }
++    void setWasBlankWithoutOpener(bool value) { m_wasBlankWithoutOpener = value; }
+     // Every state of an item that is sent to a process goes through here.
+     Ref<FrameState> stateFor(const WebProcessProxy&, Ref<FrameState>&&) const;
+ #endif
+@@ -162,6 +165,7 @@ private:
+     std::optional<WebCore::ProcessIdentifier> m_process;
+     std::optional<WebCore::ProcessIdentifier> m_writer;
+     bool m_isOfLocalPage;
++    bool m_wasBlankWithoutOpener { false };
+     // From the moment that another process gets the item until its page has come there.
+     struct Before {
+         std::optional<WebCore::ProcessIdentifier> process;
+diff --git a/Source/WebKit/UIProcess/API/APINavigation.cpp b/Source/WebKit/UIProcess/API/APINavigation.cpp
+index 886c4f5c14..d31a2ca5e6 100644
+--- a/Source/WebKit/UIProcess/API/APINavigation.cpp
++++ b/Source/WebKit/UIProcess/API/APINavigation.cpp
+@@ -144,6 +144,10 @@ WebKit::WebBackForwardListItem* Navigation::targetItem() const
+ 
+ bool Navigation::isRequestFromClientOrUserInput() const
+ {
++#if PLATFORM(THYLACINE)
++    if (m_linkSource)
++        return false;
++#endif
+     if (m_requestIsFromClientInput)
+         return true;
+     return m_lastNavigationAction && m_lastNavigationAction->isRequestFromClientOrUserInput;
+diff --git a/Source/WebKit/UIProcess/API/APINavigation.h b/Source/WebKit/UIProcess/API/APINavigation.h
+index a47079f0a8..e101813cbb 100644
+--- a/Source/WebKit/UIProcess/API/APINavigation.h
++++ b/Source/WebKit/UIProcess/API/APINavigation.h
+@@ -26,6 +26,9 @@
+ #pragma once
+ 
+ #include "APIObject.h"
++#if PLATFORM(THYLACINE)
++#include "APIURLRequest.h"
++#endif
+ #include "APIWebsitePolicies.h"
+ #include "FrameInfoData.h"
+ #include "NavigationActionData.h"
+@@ -132,7 +135,14 @@ public:
+ 
+     bool wasUserInitiated() const { return m_lastNavigationAction && !!m_lastNavigationAction->userGestureTokenIdentifier; }
+     bool NODELETE isRequestFromClientOrUserInput() const;
++#if PLATFORM(THYLACINE)
++    // The browser owns a link's request too, but the page supplied the link.
++    void setLinkSource(const URLRequest::LinkSource& source) { m_linkSource = makeUnique<URLRequest::LinkSource>(source); }
++    const URLRequest::LinkSource* linkSource() const LIFETIME_BOUND { return m_linkSource.get(); }
++    bool isFromAPIClientRequest() const { return m_requestIsFromClientInput || m_linkSource; }
++#else
+     bool isFromAPIClientRequest() const { return m_requestIsFromClientInput; }
++#endif
+     void NODELETE markRequestAsFromClientInput();
+     void markAsFromLoadData() { m_isFromLoadData = true; }
+     bool isFromLoadData() const { return m_isFromLoadData; }
+@@ -251,6 +261,9 @@ private:
+     std::optional<WebCore::FrameLoadType> m_backForwardFrameLoadType;
+     std::unique_ptr<SubstituteData> m_substituteData;
+     std::optional<WebKit::NavigationActionData> m_lastNavigationAction;
++#if PLATFORM(THYLACINE)
++    std::unique_ptr<URLRequest::LinkSource> m_linkSource;
++#endif
+     std::optional<WebKit::FrameInfoData> m_originatingFrameInfo;
+     WebCore::SecurityOriginData m_destinationFrameSecurityOrigin;
+     WebKit::WebContentMode m_effectiveContentMode { WebKit::WebContentMode::Recommended };
 diff --git a/Source/WebKit/UIProcess/API/APINavigationAction.h b/Source/WebKit/UIProcess/API/APINavigationAction.h
 index c8005dc349..0d6bbd9469 100644
 --- a/Source/WebKit/UIProcess/API/APINavigationAction.h
@@ -465,10 +593,10 @@ index c8005dc349..0d6bbd9469 100644
  
 diff --git a/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
 new file mode 100644
-index 0000000000..5a09136ab5
+index 0000000000..f429ee6c04
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,307 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -509,6 +637,7 @@ index 0000000000..5a09136ab5
 +#include "WebFrameProxy.h"
 +#include "WebPageProxy.h"
 +#include <WebCore/WindowsKeyboardCodes.h>
++#include <WebCore/FrameLoaderTypes.h>
 +#include <array>
 +#include <wtf/ASCIICType.h>
 +#include <wtf/HexNumber.h>
@@ -644,7 +773,14 @@ index 0000000000..5a09136ab5
 +WKNavigationRef WKPageBeginLoad(WKPageRef pageRef, WKURLRequestRef request)
 +{
 +    Ref page = *toImpl(pageRef);
-+    return begun(page, page->loadRequest(WebCore::ResourceRequest { toImpl(request)->resourceRequest() }));
++    Ref copy = *toImpl(request);
++    if (!copy->linkSource())
++        return begun(page, page->loadRequest(WebCore::ResourceRequest { copy->resourceRequest() }));
++    auto& url = copy->resourceRequest().url();
++    if (url.protocolIsFile())
++        return begun(page, page->loadFile(url.string(), url.truncatedForUseAsBase().string(), true, nullptr, copy.ptr()));
++    return begun(page, page->loadRequest(WebCore::ResourceRequest { copy->resourceRequest() }, WebCore::ShouldOpenExternalURLsPolicy::ShouldAllowExternalSchemesButNotAppLinks,
++        WebCore::NavigationUpgradeToHTTPSBehavior::BasedOnPolicy, nullptr, nullptr, false, copy.ptr()));
 +}
 +
 +WKNavigationRef WKPageBeginLoadOfFile(WKPageRef pageRef, WKURLRef file, WKURLRef directory)
@@ -698,6 +834,11 @@ index 0000000000..5a09136ab5
 +    return toCopiedAPI(toImpl(page)->originOfPage());
 +}
 +
++bool WKPageIsBlankWithoutOpener(WKPageRef page)
++{
++    return toImpl(page)->isBlankWithoutOpener();
++}
++
 +WKStringRef WKNavigationActionCopyOriginOfSource(WKNavigationActionRef action)
 +{
 +    return toCopiedAPI(toImpl(action)->sourceOriginForDisplay());
@@ -743,14 +884,32 @@ index 0000000000..5a09136ab5
 +    auto request = requestForNewTab(toImpl(page)->pageLoadState().url(), toImpl(action)->request());
 +    if (!request)
 +        return nullptr;
-+    return toAPILeakingRef(API::URLRequest::create(*request));
++    Ref copy = API::URLRequest::create(*request);
++    API::URLRequest::LinkSource link;
++    RefPtr source = toImpl(action)->sourceFrame();
++    RefPtr frame = source ? WebFrameProxy::webFrame(source->frameInfoData().frameID) : nullptr;
++    auto& asker = toImpl(action)->data().requester;
++    if (frame && frame->page() == toImpl(page) && asker && asker->frameID == frame->frameID() && request->url().protocolIsInHTTPFamily()) {
++        auto origin = frame->documentSecurityOriginData();
++        auto url = origin.toURL();
++        // Only a website the browser knows for this frame can identify it. Never send a local path, policy or gesture to the new tab.
++        if (url.protocolIsInHTTPFamily() && origin == asker->securityOrigin->data() && origin == source->securityOrigin()) {
++            link.requester = WebCore::NavigationRequester {
++                WTF::move(url), origin.securityOrigin(), WebCore::SecurityOrigin::createOpaque(), { },
++                frame->frameID(), std::nullopt, std::nullopt, asker->documentIdentifier, { }, { },
++                false, false, false, false, std::nullopt
++            };
++        }
++    }
++    copy->setLinkSource(WTF::move(link));
++    return toAPILeakingRef(WTF::move(copy));
 +}
 diff --git a/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h b/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h
 new file mode 100644
-index 0000000000..0747eb000c
+index 0000000000..ca427f6153
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,92 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -819,6 +978,9 @@ index 0000000000..0747eb000c
 +WK_EXPORT WKStringRef WKPageCopyOriginOfPage(WKPageRef);
 +WK_EXPORT WKStringRef WKNavigationActionCopyOriginOfSource(WKNavigationActionRef);
 +
++// True only at the commit of a requested blank address whose main frame had no opener throughout the load.
++WK_EXPORT bool WKPageIsBlankWithoutOpener(WKPageRef);
++
 +// The process has not answered for some seconds (WKPageStateClient tells of each change); it is the one of a page that is there, and what was begun last
 +// still waits for it. Nobody would notice that without a question: WKPageAskForAnswer, again and again for as long as something is awaited.
 +WK_EXPORT bool WKPageDoesNotAnswer(WKPageRef);
@@ -833,6 +995,7 @@ index 0000000000..0747eb000c
 +WK_EXPORT bool WKNavigationActionIsForPageOfItsOwn(WKNavigationActionRef);
 +
 +// Copy a link from the committed page for a separate tab. Only a GET without a body to HTTP, HTTPS or a file qualifies.
++// WKPageBeginLoad keeps the source with this request on every attempt. A link is never a typed address.
 +// A different or missing site marks the copy cross-site. The caller releases the result, which is null for an ineligible request.
 +WK_EXPORT WKURLRequestRef WKNavigationActionCopyRequestForNewTab(WKNavigationActionRef, WKPageRef);
 +
@@ -938,8 +1101,35 @@ index ad09973b6b..3764b2ab04 100644
  #endif
  
      void replaceFrameStateForChild(WebBackForwardListItem&, WebCore::FrameIdentifier, Ref<FrameState>&& newFrameState);
+diff --git a/Source/WebKit/UIProcess/WebFrameProxy.cpp b/Source/WebKit/UIProcess/WebFrameProxy.cpp
+index 6544209abd..9c5448f423 100644
+--- a/Source/WebKit/UIProcess/WebFrameProxy.cpp
++++ b/Source/WebKit/UIProcess/WebFrameProxy.cpp
+@@ -153,6 +153,11 @@ WebFrameProxy::WebFrameProxy(WebPageProxy& page, FrameProcess& process, FrameIde
+ 
+     m_parentFrame = parent;
+ 
++#if PLATFORM(THYLACINE)
++    if (isMainFrame == IsMainFrame::Yes && opener)
++        page.didHaveMainFrameOpener();
++#endif
++
+     if (previousURL)
+         frameLoadState().setURL(WTF::move(*previousURL));
+ 
+@@ -1053,6 +1058,10 @@ void WebFrameProxy::updateOpener(std::optional<WebCore::FrameIdentifier> newOpen
+     m_opener = WebFrameProxy::webFrame(newOpener);
+ 
+     RefPtr webPage = page();
++#if PLATFORM(THYLACINE)
++    if (webPage && isMainFrame() && (previousOpener || newOpener))
++        webPage->didHaveMainFrameOpener();
++#endif
+     if (!m_opener && webPage && !protect(webPage->preferences())->siteIsolationEnabled())
+         m_disownedOpener = previousOpener.get();
+ }
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index fdb5d7e024..10ecf7fd11 100644
+index fdb5d7e024..e9b5978bbf 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
 @@ -110,6 +110,9 @@
@@ -952,7 +1142,108 @@ index fdb5d7e024..10ecf7fd11 100644
  #include "NetworkProcessMessages.h"
  #include "NetworkProcessProxy.h"
  #include "NodeHitTestResult.h"
-@@ -2791,6 +2794,15 @@ void WebPageProxy::stopLoading()
+@@ -1800,6 +1803,9 @@ RefPtr<API::Navigation> WebPageProxy::launchProcessForReload()
+ #endif
+ 
+     Ref navigation = m_navigationState->createReloadNavigation(legacyMainFrameProcess().coreProcessIdentifier(), protect(backForwardList().currentItem()));
++#if PLATFORM(THYLACINE)
++    willRevisitItem(navigation);
++#endif
+ 
+     String url = currentURL();
+     if (!url.isEmpty()) {
+@@ -2251,6 +2257,14 @@ static void keepBackLocalPage(LoadParameters& parameters, const WebProcessProxy&
+         parameters.originatingFrame->request = ResourceRequest { URL { aboutBlankURL() } };
+ }
+ 
++// A history step can bring back the document itself. Its address alone cannot say who made it.
++void WebPageProxy::willRevisitItem(const API::Navigation& navigation)
++{
++    RefPtr item = navigation.reloadItem() ? navigation.reloadItem() : navigation.targetItem();
++    if (item && item->wasBlankWithoutOpener() && URL { item->url() }.isAboutBlank() && m_mainFrame && !m_mainFrame->opener())
++        m_blankWithoutOpener = navigation.navigationID();
++}
++
+ void WebPageProxy::giveLeave(const API::Navigation& navigation, const URL& url)
+ {
+     if (url.protocolIsFile())
+@@ -2315,7 +2329,11 @@ WebProcessProxy& WebPageProxy::ensureRunningProcess()
+     return m_legacyMainFrameProcess;
+ }
+ 
++#if PLATFORM(THYLACINE)
++RefPtr<API::Navigation> WebPageProxy::loadRequest(WebCore::ResourceRequest&& request, ShouldOpenExternalURLsPolicy shouldOpenExternalURLsPolicy, NavigationUpgradeToHTTPSBehavior navigationUpgradeToHTTPSBehavior, std::unique_ptr<NavigationActionData>&& lastNavigationAction, API::Object* userData, bool isRequestFromClientOrUserInput, const API::URLRequest* link)
++#else
+ RefPtr<API::Navigation> WebPageProxy::loadRequest(WebCore::ResourceRequest&& request, ShouldOpenExternalURLsPolicy shouldOpenExternalURLsPolicy, NavigationUpgradeToHTTPSBehavior navigationUpgradeToHTTPSBehavior, std::unique_ptr<NavigationActionData>&& lastNavigationAction, API::Object* userData, bool isRequestFromClientOrUserInput)
++#endif
+ {
+     if (m_isClosed)
+         return nullptr;
+@@ -2338,6 +2356,11 @@ RefPtr<API::Navigation> WebPageProxy::loadRequest(WebCore::ResourceRequest&& req
+ 
+ #if PLATFORM(THYLACINE)
+     giveLeave(navigation, request.url());
++    // Remember the exact load before sending it. A main frame that acquires an opener cannot undo that by dropping it.
++    if (!link && !lastNavigationAction && isRequestFromClientOrUserInput && request.url().isAboutBlank() && m_mainFrame && !m_mainFrame->opener())
++        m_blankWithoutOpener = navigation->navigationID();
++    if (link && link->linkSource())
++        navigation->setLinkSource(*link->linkSource());
+ #endif
+ 
+     if (lastNavigationAction)
+@@ -2429,6 +2452,11 @@ void WebPageProxy::loadRequestWithNavigationShared(Ref<WebProcessProxy>&& proces
+     }
+     if (shouldTreatAsContinuingLoad == ShouldTreatAsContinuingLoad::YesAfterNavigationPolicyDecision || shouldTreatAsContinuingLoad == ShouldTreatAsContinuingLoad::YesAfterProvisionalLoadStarted)
+         loadParameters.originalRequest = navigation.originalRequest();
++#if PLATFORM(THYLACINE)
++    // Keep the initiator separate so the first policy question still restores the browser's own request.
++    if (auto* source = navigation.linkSource())
++        loadParameters.requester = source->requester;
++#endif
+ 
+     loadParameters.shouldConsiderEnhancedSecurityForInsecureResponse = shouldUseEnhancedSecurityHeuristics(protect(preferences()))
+         && internals().enhancedSecurityTracker.shouldEnableForInsecureResponse(navigation, hasOpenedPage());
+@@ -2465,7 +2493,11 @@ void WebPageProxy::loadRequestWithNavigationShared(Ref<WebProcessProxy>&& proces
+     });
+ }
+ 
++#if PLATFORM(THYLACINE)
++RefPtr<API::Navigation> WebPageProxy::loadFile(const String& fileURLString, const String& resourceDirectoryURLString, bool isAppInitiated, API::Object* userData, const API::URLRequest* link)
++#else
+ RefPtr<API::Navigation> WebPageProxy::loadFile(const String& fileURLString, const String& resourceDirectoryURLString, bool isAppInitiated, API::Object* userData)
++#endif
+ {
+     WEBPAGEPROXY_RELEASE_LOG(Loading, "loadFile:");
+ 
+@@ -2510,9 +2542,13 @@ RefPtr<API::Navigation> WebPageProxy::loadFile(const String& fileURLString, cons
+ 
+ #if PLATFORM(THYLACINE)
+     giveLeave(navigation, fileURL);
+-#endif
+-
++    if (link && link->linkSource())
++        navigation->setLinkSource(*link->linkSource());
++    else
++        navigation->markRequestAsFromClientInput();
++#else
+     navigation->markRequestAsFromClientInput();
++#endif
+ 
+     if (shouldForceForegroundPriorityForClientNavigation())
+         setClientNavigationActivity(navigation);
+@@ -2533,7 +2569,11 @@ RefPtr<API::Navigation> WebPageProxy::loadFile(const String& fileURLString, cons
+     loadParameters.shouldOpenExternalURLsPolicy = ShouldOpenExternalURLsPolicy::ShouldNotAllow;
+     loadParameters.userData = UserData(legacyMainFrameProcess().transformObjectsToHandles(userData).get());
+     loadParameters.publicSuffix = WebCore::PublicSuffixStore::singleton().publicSuffix(loadParameters.request.url());
++#if PLATFORM(THYLACINE)
++    loadParameters.isRequestFromClientOrUserInput = isAppInitiated && !navigation->linkSource();
++#else
+     loadParameters.isRequestFromClientOrUserInput = isAppInitiated;
++#endif
+     Ref process = m_legacyMainFrameProcess;
+     maybeInitializeSandboxExtensionHandle(process, fileURL, resourceDirectoryURL, true, [weakThis = WeakPtr { *this }, weakProcess = WeakPtr { process }, loadParameters = WTF::move(loadParameters), resourceDirectoryURL] (std::optional<SandboxExtension::Handle>&& sandboxExtension) mutable {
+         const bool checkAssumedReadAccessToResourceURL = false;
+@@ -2791,6 +2831,15 @@ void WebPageProxy::stopLoading()
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "stopLoading:");
  
@@ -968,15 +1259,35 @@ index fdb5d7e024..10ecf7fd11 100644
      if (!hasRunningProcess()) {
          WEBPAGEPROXY_RELEASE_LOG(Loading, "stopLoading: page is not valid");
          return;
-@@ -8424,8 +8436,151 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
+@@ -2835,6 +2884,9 @@ RefPtr<API::Navigation> WebPageProxy::reload(OptionSet<WebCore::ReloadOption> op
+         return launchProcessForReload();
+ 
+     Ref navigation = m_navigationState->createReloadNavigation(legacyMainFrameProcess().coreProcessIdentifier(), protect(backForwardList().currentItem()));
++#if PLATFORM(THYLACINE)
++    willRevisitItem(navigation);
++#endif
+ 
+     String url = currentURL();
+     if (!url.isEmpty()) {
+@@ -3010,6 +3062,9 @@ RefPtr<API::Navigation> WebPageProxy::goToBackForwardItem(WebBackForwardListFram
+ #endif
+ 
+     Ref navigation = m_navigationState->createBackForwardNavigation(process->coreProcessIdentifier(), frameItem, itemToLeave(*this), frameLoadType);
++#if PLATFORM(THYLACINE)
++    willRevisitItem(navigation);
++#endif
+     Ref pageLoadState = internals().pageLoadState;
+     auto transaction = pageLoadState->transaction();
+     pageLoadState->setPendingAPIRequest(transaction, { navigation->navigationID(), URL { item->url() } });
+@@ -8424,8 +8479,151 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
      RefPtr protectedPageClient { pageClient() };
  
      m_navigationState->didDestroyNavigation(process->coreProcessIdentifier(), navigationID);
 +#if PLATFORM(THYLACINE)
 +    lookAfterAwaitedNavigation();
 +#endif
-+}
-+
+ }
+ 
 +#if PLATFORM(THYLACINE)
 +void WebPageProxy::awaitNavigation(API::Navigation& navigation)
 +{
@@ -1070,8 +1381,8 @@ index fdb5d7e024..10ecf7fd11 100644
 +bool WebPageProxy::doesNotAnswer() const
 +{
 +    return hasRunningProcess() && m_unresponsiveProcesses.contains(m_legacyMainFrameProcess.get());
- }
- 
++}
++
 +// A process that has shown nothing yet is the one that is to bring the page, and it may need long to begin.
 +bool WebPageProxy::needsAnswer() const
 +{
@@ -1120,7 +1431,7 @@ index fdb5d7e024..10ecf7fd11 100644
  #if PLATFORM(THYLACINE)
  // A process has its place before it hears of the page, so an honest one names no other.
  static bool mayBeAddressOf(const WebProcessProxy& process, const URL& url)
-@@ -8443,6 +8598,17 @@ static bool mayBeThereAt(const WebProcessProxy& process, const URL& url)
+@@ -8443,6 +8641,17 @@ static bool mayBeThereAt(const WebProcessProxy& process, const URL& url)
      return mayBeAddressOf(process, url) && (!isOfWebsite || process.hasGoneTo(url));
  }
  
@@ -1138,7 +1449,7 @@ index fdb5d7e024..10ecf7fd11 100644
  // A local page's address says where its user's files lie, and a Blob's name is what opens it. So another process hears neither.
  static bool mayHearOfOpener(const WebProcessProxy& process, const WebFrameProxy& opener)
  {
-@@ -8782,6 +8948,26 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
+@@ -8782,6 +8991,26 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
      if (frame.isMainFrame() && navigationID)
          navigation = m_navigationState->takeNavigation(*navigationID);
  
@@ -1165,7 +1476,7 @@ index fdb5d7e024..10ecf7fd11 100644
  #if PLATFORM(THYLACINE)
      if (frame.isMainFrame() && (process.ptr() != m_legacyMainFrameProcess.ptr() || (navigation && navigation->targetItem() && navigation->targetItem() == backForwardList().currentItem())))
          backForwardList().standAtPage();
-@@ -8832,7 +9018,7 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
+@@ -8832,7 +9061,7 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
  #endif
  
      if (willInternallyHandleFailure == WillInternallyHandleFailure::No) {
@@ -1174,24 +1485,29 @@ index fdb5d7e024..10ecf7fd11 100644
              if (m_loaderClient)
                  m_loaderClient->didFailProvisionalLoadWithErrorForFrame(*this, frame, navigation.get(), error, process->transformHandlesToObjects(protectedObject.get()).get());
              else {
-@@ -9034,6 +9220,16 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -9031,6 +9260,21 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+             backForwardList().goToItem(*target);
+         RefPtr item = navigation ? (navigation->reloadItem() ? navigation->reloadItem() : navigation->targetItem()) : nullptr;
+         backForwardList().pageCame(item.get(), process);
++
++        // The list may already point at the user's next step. Record only the entry that actually came.
++        RefPtr shown = backForwardList().itemOfPage();
++        m_originOfPage = makerForDisplay(process, frameInfo.securityOrigin);
++        m_isBlankWithoutOpener = navigation && navigation == m_awaitedNavigation && m_blankWithoutOpener == navigation->navigationID()
++            && request.url().isAboutBlank() && frame == m_mainFrame && !frame->opener()
++            && (!item || (item == shown && item->wasBlankWithoutOpener()));
++        if (shown)
++            shown->setWasBlankWithoutOpener(m_isBlankWithoutOpener && m_originOfPage.isEmpty());
++        if (navigation && navigation == m_awaitedNavigation) {
++            m_blankWithoutOpener = std::nullopt;
++            m_awaitedNavigation = nullptr;
++        }
++        // Another page came first, and maybe in another process than the one that was asked.
++        lookAfterAwaitedNavigation();
      }
  #endif
  
-+#if PLATFORM(THYLACINE)
-+    if (frame->isMainFrame()) {
-+        m_originOfPage = makerForDisplay(process, frameInfo.securityOrigin);
-+        if (navigation && navigation == m_awaitedNavigation)
-+            m_awaitedNavigation = nullptr;
-+        // Another page came first, and maybe in another process than the one that was asked.
-+        lookAfterAwaitedNavigation();
-+    }
-+#endif
-+
-     m_hasCommittedAnyProvisionalLoads = true;
- 
-     process->didCommitProvisionalLoad();
-@@ -9599,6 +9795,13 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
+@@ -9599,6 +9843,13 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "didSameDocumentNavigationForFrame: frameID=%" PRIu64 ", isMainFrame=%d, type=%u", frameID.toUInt64(), frame->isMainFrame(), std::to_underlying(navigationType));
  
@@ -1205,7 +1521,7 @@ index fdb5d7e024..10ecf7fd11 100644
      // Same-document main-frame traversals advance the index without a load commit, so settle here too.
      if (frame->isMainFrame())
          m_sessionHistoryTraversalQueue->traversalDidSettle();
-@@ -9786,6 +9989,9 @@ void WebPageProxy::viewIsBecomingInvisible()
+@@ -9786,6 +10037,9 @@ void WebPageProxy::viewIsBecomingInvisible()
  void WebPageProxy::processIsNoLongerAssociatedWithPage(WebProcessProxy& process)
  {
      m_navigationState->clearNavigationsFromProcess(process.coreProcessIdentifier());
@@ -1215,10 +1531,14 @@ index fdb5d7e024..10ecf7fd11 100644
  }
  
  void WebPageProxy::isNoLongerAssociatedWithRemotePage(RemotePageProxy&)
-@@ -10013,6 +10219,13 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -10013,6 +10267,17 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
              navigationActionData.navigationID = std::nullopt;
              asked = nullptr;
          }
++        if (asked && asked->linkSource()) {
++            navigationActionData.isRequestFromClientOrUserInput = false;
++            navigationActionData.requester = asked->linkSource()->requester;
++        }
 +        // Only where the history has a form's words can a way back or an address lead to the answer of a form.
 +        if (asked && asked == m_awaitedNavigation && !asked->reloadItem() && navigationActionData.navigationType == NavigationType::FormResubmitted) {
 +            if (RefPtr target = asked->targetItem(); !target)
@@ -1229,7 +1549,7 @@ index fdb5d7e024..10ecf7fd11 100644
          auto& number = navigationActionData.targetBackForwardItemIdentifier;
          RefPtr item = asked ? asked->targetItem() : number ? backForwardList().itemForID(*number) : nullptr;
          if (item && !item->isToldTo(process)) {
-@@ -10136,6 +10349,9 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -10136,6 +10401,9 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
      }
  
      navigationID = navigation->navigationID();
@@ -1239,7 +1559,7 @@ index fdb5d7e024..10ecf7fd11 100644
  
      // Make sure the provisional page always has the latest navigationID.
      if (auto* provisionalPage = m_provisionalPage.get(); provisionalPage && &provisionalPage->process() == process.ptr())
-@@ -11255,6 +11471,9 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+@@ -11255,6 +11523,9 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
  
      bool shouldOpenAppLinks = originatingFrameInfo->request().url().host() != request.url().host();
      Ref navigationAction = API::NavigationAction::create(WTF::move(navigationActionData), originatingFrameInfo.ptr(), nullptr, String(), WTF::move(request), URL(), shouldOpenAppLinks, WTF::move(userInitiatedActivity));
@@ -1249,7 +1569,7 @@ index fdb5d7e024..10ecf7fd11 100644
  
      Ref configuration = this->configuration().copy();
      configuration->setInitialSandboxFlags(effectiveSandboxFlags);
-@@ -14198,6 +14417,9 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
+@@ -14198,6 +14469,9 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
          // If it does *during* process swapping, and the client triggers a reload, that causes bizarre WebKit re-entry.
          // FIXME: This might have to change
          m_navigationState->clearAllNavigations();
@@ -1259,7 +1579,7 @@ index fdb5d7e024..10ecf7fd11 100644
  
          if (m_controlledByAutomation) {
              if (RefPtr automationSession = configuration().processPool().automationSession())
-@@ -14209,7 +14431,22 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
+@@ -14209,7 +14483,22 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
  void WebPageProxy::provisionalProcessDidTerminate()
  {
      ASSERT(m_provisionalPage);
@@ -1283,10 +1603,28 @@ index fdb5d7e024..10ecf7fd11 100644
  
  static bool NODELETE shouldReloadAfterProcessTermination(ProcessTerminationReason reason)
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.h b/Source/WebKit/UIProcess/WebPageProxy.h
-index 253af5b2e9..aac382dedd 100644
+index 253af5b2e9..c8b740838c 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.h
 +++ b/Source/WebKit/UIProcess/WebPageProxy.h
-@@ -1821,6 +1821,27 @@ public:
+@@ -981,9 +981,17 @@ public:
+     RefPtr<API::Navigation> loadRequest(WebCore::ResourceRequest&&);
+     RefPtr<API::Navigation> loadRequest(WebCore::ResourceRequest&&, WebCore::ShouldOpenExternalURLsPolicy);
+     RefPtr<API::Navigation> loadRequest(WebCore::ResourceRequest&&, WebCore::ShouldOpenExternalURLsPolicy, WebCore::NavigationUpgradeToHTTPSBehavior);
++#if PLATFORM(THYLACINE)
++    RefPtr<API::Navigation> loadRequest(WebCore::ResourceRequest&&, WebCore::ShouldOpenExternalURLsPolicy, WebCore::NavigationUpgradeToHTTPSBehavior, std::unique_ptr<NavigationActionData>&&, API::Object* userData = nullptr, bool isRequestFromClientOrUserInput = true, const API::URLRequest* link = nullptr);
++#else
+     RefPtr<API::Navigation> loadRequest(WebCore::ResourceRequest&&, WebCore::ShouldOpenExternalURLsPolicy, WebCore::NavigationUpgradeToHTTPSBehavior, std::unique_ptr<NavigationActionData>&&, API::Object* userData = nullptr, bool isRequestFromClientOrUserInput = true);
++#endif
+ 
++#if PLATFORM(THYLACINE)
++    RefPtr<API::Navigation> loadFile(const String& fileURL, const String& resourceDirectoryURL, bool isAppInitiated = true, API::Object* userData = nullptr, const API::URLRequest* link = nullptr);
++#else
+     RefPtr<API::Navigation> loadFile(const String& fileURL, const String& resourceDirectoryURL, bool isAppInitiated = true, API::Object* userData = nullptr);
++#endif
+     RefPtr<API::Navigation> loadData(Ref<WebCore::SharedBuffer>&&, const String& MIMEType, const String& encoding, const String& baseURL, API::Object* userData = nullptr);
+     RefPtr<API::Navigation> loadData(Ref<WebCore::SharedBuffer>&&, const String& MIMEType, const String& encoding, const String& baseURL, API::Object* userData, WebCore::ShouldOpenExternalURLsPolicy);
+     RefPtr<API::Navigation> loadSimulatedRequest(WebCore::ResourceRequest&&, WebCore::ResourceResponse&&, Ref<WebCore::SharedBuffer>&&);
+@@ -1821,6 +1829,29 @@ public:
      void processDidBecomeResponsive(WebProcessProxy&);
      void resetStateAfterProcessTermination(ProcessTerminationReason);
      void provisionalProcessDidTerminate();
@@ -1305,16 +1643,26 @@ index 253af5b2e9..aac382dedd 100644
 +    bool doesNotAnswer() const;
 +    bool needsAnswer() const;
 +    bool standsInTheWay() const { return doesNotAnswer() && needsAnswer(); }
++    void didHaveMainFrameOpener() { m_blankWithoutOpener = std::nullopt; }
++    bool isBlankWithoutOpener() const { return m_isBlankWithoutOpener; }
 +    void askForAnswer();
 +    void hasAnswered(API::Navigation&);
 +    void putOtherLoadAside();
-+    // The origin that the page writes with which is there: "null" when it shares it with nobody.
++    // The committed page's origin. Empty for an opaque origin or one the browser cannot confirm.
 +    const String& originOfPage() const { return m_originOfPage; }
 +#endif
      void dispatchProcessDidTerminate(WebProcessProxy&, ProcessTerminationReason);
      void willChangeProcessIsResponsive();
      void didChangeProcessIsResponsive();
-@@ -4350,6 +4371,18 @@ private:
+@@ -3535,6 +3566,7 @@ private:
+     bool checkURLReceivedFromCurrentOrPreviousWebProcess(WebProcessProxy&, const URL&);
+ #if PLATFORM(THYLACINE)
+     void giveLeave(const API::Navigation&, const URL&);
++    void willRevisitItem(const API::Navigation&);
+     bool mayGoToLocalPage(const WebProcessProxy&, const API::Navigation&, const URL&);
+     std::optional<WebCore::NavigationIdentifier> ownNavigation(const WebProcessProxy&, const WebFrameProxy&, std::optional<WebCore::NavigationIdentifier>) const;
+ #endif
+@@ -4350,6 +4382,21 @@ private:
      bool m_hasNetworkRequestsInProgress { false };
  
      HashSet<CheckedRef<WebProcessProxy>> m_unresponsiveProcesses;
@@ -1329,6 +1677,9 @@ index 253af5b2e9..aac382dedd 100644
 +    // What the page is being asked about; its answer has not come yet.
 +    RefPtr<API::Navigation> m_askedFor;
 +    String m_originOfPage;
++    // Only the pending address can lose this distinction. Keep the answer for the committed page separately.
++    std::optional<WebCore::NavigationIdentifier> m_blankWithoutOpener;
++    bool m_isBlankWithoutOpener { false };
 +#endif
  } SWIFT_SHARED_REFERENCE(refWebPageProxy, derefWebPageProxy) SWIFT_RETURNED_AS_UNRETAINED_BY_DEFAULT;
  

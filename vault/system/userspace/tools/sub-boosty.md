@@ -28,6 +28,8 @@ code:
   - usr/ports/webkit/tests/linux/windowserve.py
   - usr/ports/webkit/tests/linux/windowplant.py
   - usr/ports/webkit/tests/linux/windowplanted.sh
+  - tools/interactive/ls-halcyon-boosty.exp
+  - tools/interactive/tile-look.py
 audit: hard
 guarded-by: []
 validated-by: [prose]
@@ -36,7 +38,7 @@ hazards: []
 abis: []
 design: [docs/BROWSER-CHROME-DESIGN.md]
 created: 2026-12-26
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 
 ## Purpose
@@ -88,8 +90,11 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
   (`Tab::isAsked`) takes precedence even after a load error. It is wholly dimmed and has no connection mark.
   For `about:blank`, `Tab::setMaker` takes the engine's answer at opening (`WKNavigationActionCopyOriginOfSource`) and again at commit
   (`WKPageCopyOriginOfPage`). Both name a website only if the browser sent the reporting process there. A file gives `a local page` only if
-  the browser gave that process a local place. An opened tab with no known maker says `another page` even if no commit follows.
-  A blank page with neither an opener nor a known maker has no label.
+  the browser gave that process a local place. For a website the line takes the registered site from `shownAddress` and prefixes
+  `http://` for HTTP. An opened tab with no known maker says `another page` even if no commit follows.
+  At commit only the tab's own request for a blank address without an opener throughout the load (`WKPageIsBlankWithoutOpener`)
+  can omit the label. Every other unknown maker reads `another page`. The tab's original opener still guides selection on close.
+  Reload and Back or Forward preserve the omission only for an entry that earned it at commit, with the same opener check on each return.
   After commit the old picture stays up to 300 ms, then the ground is shown until the new page paints (`m_awaitsPicture`, `m_isCovered`). When the display wants that place painted
   in the meantime, it gets the ground (`pictureWasDamaged`).
 - `tabAsksToClose` preserves an edit or a pending user destination in the replacement tab. A tab opened by a page
@@ -121,6 +126,8 @@ after earlier links opened from it (`linkedFrom`, `WKNavigationActionIsForPageOf
 The frame must be allowed to open pages without passing on its sandbox.
 Before answering the policy listener, the tab asks `WKNavigationActionCopyRequestForNewTab` for a copy. Only a GET without a body for HTTP, HTTPS or a file
 can open behind. A different or missing site on either side marks the copy cross-site. A link already marked cross-site stays so.
+The request in `Tab::Wanted` carries the link's source through retries and `takeRequestFrom`, including for a file.
+The pending address stays on the line. WebKit distinguishes the link from an address entered by the user.
 A failed copy or the 20-tab limit can give the current tab a notice. A background link without an opening
 press returns silently. `window.open` and `target=_blank` can come to the front only when the opener is current,
 takes input and the user is outside the address field.
@@ -150,6 +157,11 @@ engine's word too (`WKPageIsLoading`).
 steps (keys, clicks, a size; a step of the mouse waits until the page's own picture is there) and copies to its paper only the rectangles that it was told of, so a change that was not told of is seen. Its steps `line`,
 `notice`, `trouble` and `because` read what the window painted last (`ScreenClient::State`). `TileTest.cpp` plays the display itself, so that `TileScreen.cpp` runs on
 Linux too: a display that refuses, dies, hangs or closes the window.
+
+On the device `ls-halcyon-boosty` types into a Halcyon session and reads the tile's title, which is the page's own and which the status bar says on the serial
+line. Its pages are those of the Linux tests, served by `curl-peer.py`. It takes the page's place in the tile from two answers of the page to the pointer, cuts
+that part out of a picture of the screen (`tile-look.py`) and asks that every point is the one that `pagepaint` gives for a page of that size. That a
+certificate is refused is read from the peer: the browser's alert came and no request did.
 
 ## Data structures
 

@@ -47,7 +47,7 @@ hazards: []
 abis: []
 design: [docs/BROWSER-DESIGN.md, docs/BROWSER-IPC-DESIGN.md]
 created: 2026-09-21
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -698,6 +698,12 @@ under `thylacine/`.
   Typed addresses leave the disposition unset for the receiving loader. In patch 0014, `WKNavigationActionCopyRequestForNewTab` accepts only a GET
   without a body for HTTP, HTTPS or a file. `requestForNewTab` in `NewTabRequest.h` compares `pageLoadState().url()` with the destination
   through `sameRequestSite<RegistrableDomain>`. Different sites, a local file or a page without a website force the copy to cross-site. Matching sites preserve the original disposition, including cross-site and unset.
+  The copy carries a `LinkSource` even when its origin is unknown. A website requester uses the browser's frame origin when the frame belongs
+  to the tab and the source and requester agree with it. Its URL contains only the origin. No file path, gesture or policy goes with it.
+  `WKPageBeginLoad` passes that source separately to the navigation. `isFromAPIClientRequest()` still covers the link for request restoration and
+  identifier checks. `isRequestFromClientOrUserInput()` is false. The first policy question sees no previous action. The requester travels in
+  `LoadParameters` and the browser restores it on the policy action. This gives WebCore the initiating origin for Fetch Metadata.
+  File links use the same directory and `giveLeave` as before, with the direct input flag clear.
   Before deciding whether to replace a request, `restoreBrowserRequest` clears the download attribute, owner permissions policy, client redirect history source and
   private click measurement for a named navigation with no prior action or redirect. This includes history and reload, which lack the API mark.
   A page's first question precedes creation of its navigation. A window opened by a page already carries the opening action.
@@ -817,6 +823,13 @@ under `thylacine/`.
   the browser sent it to (`hasGoneTo`). A file origin needs a local place (`localPlace().isGiven()`).
   `WebPageProxy::createNewPage` saves the result on the navigation action before it reaches the window. `WKNavigationActionCopyOriginOfSource` copies only that result.
   At a main frame commit, the same check supplies `m_originOfPage`. A failed check or any other scheme leaves the maker unnamed.
+  `WKPageIsBlankWithoutOpener` records a separate fact at that commit. A direct request for a blank address can qualify.
+  After `pageCame`, the browser records the result for an unnamed blank on `itemOfPage()`, even if the current index has moved on.
+  The bit starts false and stays out of the process's frame state. A reload (including `launchProcessForReload`) or a history step
+  can qualify only if that exact entry still carries the bit at the start (`willRevisitItem`) and at commit. A failed load leaves this bit alone.
+  `WebPageProxy` remembers its navigation identifier before sending the load if the main frame has no opener. Main frame creation with
+  an opener or an opener acquired during the load clears that identifier, even if the opener later goes away. The commit must still
+  match the awaited navigation and the page's main frame, whose `WebFrameProxy::opener()` must still be empty.
 - *Service workers.* `mayRunWorkersOfSite` lets a living process have a site's workers when it has no `LocalPlace` and `isOnlyFor` the site; the page number in the request is not looked at
   (`establishRemoteWorkerContextConnectionToNetworkProcess`), and `enableRemoteWorkers` asserts that there is no place. In the network's process `scheduleJobInServer` refuses a job that names a service worker's page, another connection or another process's client, and
   every top origin that is no website's. `WebSWServerConnection::{isOfThis, registrationForThis, workerForThis}` and `SWServerToContextConnection::workerOfThisSite` stand wherever a registration, a worker or a job is looked up by its number, for the

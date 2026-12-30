@@ -12,7 +12,7 @@
 #   /does?NAME  a page that does what DOES says for NAME
 #   /framed?U   a page with http://U in a frame
 #   /cookies    says which cookies came with the question, and gives one that no other site's page may use
-#   /links      links to open beside the page             /find?q=WORDS   says WORDS
+#   /links      links to open beside the page             /find?q=WORDS   says WORDS      /told   says what the browser told of who leads there
 #   /page?TITLE,CODE   a page that runs CODE at once      /to?URL    sends whoever asks there      /frame?N   says "frame N" in the page around it; a click goes to the next
 #   /again?HOW,NAME    a page whose click goes to second.html. Who asks for it once more gets no answer (gone; it comes again after that), or waits for ever (never)
 import collections, html, http.server, sys, time, urllib.parse
@@ -81,13 +81,15 @@ class Site(http.server.SimpleHTTPRequestHandler):
         elif path == '/framed': self.say(PAGE % 'news' + f'<iframe style="border:0;width:800px;height:500px" src="http://{urllib.parse.unquote(query)}"></iframe>')
         elif path == '/closes': self.say(PAGE % 'closes' + '<script>setTimeout(() => window.close(), Number(location.search.slice(1)))</script>')
         elif path == '/cookies': self.say(PAGE % ('cookies: ' + (self.headers.get('Cookie') or 'none')), ('Set-Cookie', 'strict=1; SameSite=Strict; Path=/'))
+        elif path == '/told': self.say(PAGE % ('told: ' + (self.headers.get('Sec-Fetch-Site') or 'nothing')))
         elif path == '/find': self.say(PAGE % ('found: ' + urllib.parse.parse_qs(query.replace('+', '%2B')).get('q', ['nothing'])[0].replace('&', '&amp;')))
         elif path == '/links':
             port = self.server.server_address[1]; style = 'style="position:absolute;left:20px;top:%dpx;width:300px;height:30px"'
             self.say(PAGE % 'links' + f'<a {style % 0} href="data:text/html,<title>bad</title>">data</a><a {style % 40} href="http://bank.localhost:{port}/cookies">bank</a>'
                 f'<iframe {style % 80} sandbox="allow-top-navigation" srcdoc=\'<body style="margin:0"><a style="display:block;height:30px" target="_top" href="/window.html">out of the box</a>\'></iframe>'
                 f'<iframe {style % 120} sandbox="allow-popups" srcdoc=\'<body style="margin:0"><a style="display:block;height:30px" href="/window.html">free of the box</a>\'></iframe>'
-                f'<iframe {style % 160} sandbox="allow-popups allow-popups-to-escape-sandbox" srcdoc=\'<body style="margin:0"><a style="display:block;height:30px" href="/window.html">free as the page</a>\'></iframe>')
+                f'<iframe {style % 160} sandbox="allow-popups allow-popups-to-escape-sandbox" srcdoc=\'<body style="margin:0"><a style="display:block;height:30px" href="/window.html">free as the page</a>\'></iframe>'
+                f'<a {style % 200} href="http://bank.localhost:{port}/told">told</a><a {style % 240} href="/told">told at home</a>')
         else: super().do_GET()
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True

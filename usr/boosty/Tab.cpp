@@ -397,8 +397,7 @@ void Tab::load(const URL& url)
 void Tab::load(WKURLRequestRef request)
 {
     URL url { toString(adoptWK(WKURLRequestCopyURL(request))) };
-    if (url.protocolIsFile())
-        return load(url);
+    // A link carries its source on the request. Keep it even for a file and through a retry in a replacement tab.
     want({ Wanted::Kind::Address, url, WKRetainPtr { request } });
 }
 
@@ -510,7 +509,8 @@ void Tab::pageCame(WKNavigationRef navigation)
 {
     // The page that is there may go on by itself while the user's is on its way, or when that one did not load. What the user asked for stays what the
     // line says, until it is here or they do something else.
-    if (isOwn(navigation) || isReloading()) {
+    bool ownRequest = isOwn(navigation);
+    if (ownRequest || isReloading()) {
         m_wanted = { };
         m_navigation = nullptr;
     }
@@ -519,7 +519,7 @@ void Tab::pageCame(WKNavigationRef navigation)
     m_mayOpen = false;
 
     m_lastAddress = toString(adoptWK(WKPageCopyCommittedURL(page())));
-    setMaker(adoptWK(WKPageCopyOriginOfPage(page())), m_opener);
+    setMaker(adoptWK(WKPageCopyOriginOfPage(page())), !ownRequest || !WKPageIsBlankWithoutOpener(page()));
 
     static constexpr Seconds longest = 300_ms;
     if (!std::exchange(m_hasPage, true) || m_isCovered || !m_trouble.heading.isNull())
@@ -533,15 +533,16 @@ void Tab::pageCame(WKNavigationRef navigation)
 }
 
 // Only the engine knows it: a page without a site of its own writes with the origin of whoever made it, and that need not be the page before it.
-void Tab::setMaker(WKRetainPtr<WKStringRef>&& origin, bool isOpened)
+void Tab::setMaker(WKRetainPtr<WKStringRef>&& origin, bool mayHaveMaker)
 {
     URL url { toString(origin.get(), longestShown) };
-    if (url.isValid() && !url.host().isEmpty())
-        m_maker = Boosty::shownAddress(url.string()).site;
-    else if (url.isValid() && url.protocolIsFile())
+    if (url.isValid() && !url.host().isEmpty()) {
+        auto site = Boosty::shownAddress(url.string()).site;
+        m_maker = url.protocolIs("http"_s) ? makeString("http://"_s, site) : WTF::move(site);
+    } else if (url.isValid() && url.protocolIsFile())
         m_maker = "a local page"_s;
     else
-        m_maker = isOpened ? "another page"_s : String { };
+        m_maker = mayHaveMaker ? "another page"_s : String { };
 }
 
 void Tab::failed(WKNavigationRef navigation, WKErrorRef error)

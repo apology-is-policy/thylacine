@@ -119,7 +119,8 @@ page's process: as an address, as a number that makes two pages one document, or
   A typed address leaves the site relationship for the receiving loader to determine.
   A link opened in a background tab must be a GET without a body, for HTTP, HTTPS or a file. The browser compares the destination with the tab's
   committed page, even while a new page is loading. If either address lacks a website or the two sites differ, the copy is cross-site.
-  A match keeps the original disposition.
+  A match keeps the original disposition. For Fetch Metadata the browser identifies a background link by its source frame's
+  confirmed website origin. A retry or a replacement tab keeps that source. Only direct input gets the typed address treatment.
   At the first question for any browser-initiated load, the browser clears the download attribute, owner permissions policy, client redirect history source and private click measurement.
   This includes history, reload, local files and supplied content. Their requests still follow their own rules.
   Later HTTP and HTTPS questions keep the number within the same registrable domain. A server redirect can take it across sites after the initial question.
@@ -331,7 +332,10 @@ Boosty uses C++ over Pouch to link the UI half of the engine. It draws text and 
   request. A reload can leave the current page interactive. After a commit, clicks wait for the new picture.
 - For a loaded website the registered part of its name is in full ink and the rest dimmed. The engine's rule selects
   Punycode where letters could be mistaken for others. For `about:blank` the engine can supply the maker's site.
-  Other labels are `a local page` and `another page`. The line can also give no maker.
+  The line keeps `http://` before an HTTP maker's name.
+  A local maker reads `a local page`. If the maker is unknown, the line says `another page` unless the user's own blank address
+  arrived without a main frame opener at any time from the start of the load through commit.
+  Reload, Back and Forward keep that exception only for the same history entry and only if the return load also had no opener.
 - A lost address or history request has bounded retries. Repeated losses or a page that stops responding while blocking the request
   can cause Boosty to end that page's process. A cancelled reload is dropped. An unresponsive page with no request to leave can stay
   with a notice. A page closing itself leaves the last tab open. The window preserves an edit and carries a pending

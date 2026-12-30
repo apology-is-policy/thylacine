@@ -1207,7 +1207,7 @@ title ready
 click 600 300
 title the second page
 title Halcyon:sign-in
-line |about:blank|  made by evil.localhost|none|here
+line |about:blank|  made by http://evil.localhost|none|here
 STEPS
 run blank-frame "$bank/framed?evil.localhost:$port/act?w=window.open('');w.document.title='sign-in'" <<STEPS
 title news
@@ -1239,13 +1239,89 @@ run blank-waits "$evil/act?w=window.open('/never');w.document.title='sign-in'" <
 title ready
 click 600 300
 title sign-in
-line |about:blank|  made by evil.localhost|none|here
+line |about:blank|  made by http://evil.localhost|none|here
 STEPS
 run blank "$evil/act?w=window.open('');w.document.title='Halcyon:sign-in'" <<STEPS
 title ready
 click 600 300
 title Halcyon:sign-in
-line |about:blank|  made by evil.localhost|none|here
+line |about:blank|  made by http://evil.localhost|none|here
+STEPS
+# The page of the user's own tab goes to an empty one: the tab was opened by nobody, and yet somebody is behind this page.
+run blank-goes "$evil/act?location='about:blank'" <<STEPS
+title ready
+click 600 300
+title about:blank
+line |about:blank|  made by another page|none|here
+key 38 12 2
+type bank.localhost:$port/second.html
+key 28 13 0
+title the second page
+line http://|bank.localhost|:$port/second.html|open|here
+key 105 0 4
+title about:blank
+line |about:blank|  made by another page|none|here
+STEPS
+# And one that the user has asked for is nobody's, although a page had opened the tab.
+run blank-asked "$evil/act?window.open('$bank/second.html','_blank','noopener')" <<STEPS
+title ready
+click 600 300
+title the second page
+tabs 2
+key 38 12 2
+type about:blank
+key 28 13 0
+title about:blank
+line |about:blank||none|here
+STEPS
+# Nor does somebody get behind it when it is loaded once more, or when its user comes back to it.
+run blank-again "$bank/second.html" <<STEPS
+title the second page
+key 38 12 2
+type about:blank
+key 28 13 0
+title about:blank
+line |about:blank||none|here
+key 19 18 2
+sleep 1000
+loading 0
+line |about:blank||none|here
+key 38 12 2
+type evil.localhost:$port/second.html
+key 28 13 0
+title the second page
+line http://|evil.localhost|:$port/second.html|open|here
+key 105 0 4
+title about:blank
+line |about:blank||none|here
+STEPS
+# A tab that a page opened with a hold on it keeps that for as long as the browser knows of it, also in another process.
+run blank-asked-far "$evil/act?w=window.open('$evil/second.html')" <<STEPS
+title ready
+click 600 300
+title the second page
+tabs 2
+key 38 12 2
+type bank.localhost:$port/second.html
+key 28 13 0
+line http://|bank.localhost|:$port/second.html|open|here
+key 38 12 2
+type about:blank
+key 28 13 0
+title about:blank
+line |about:blank|  made by another page|none|here
+STEPS
+# Not so while the page that opened it can still write there.
+run blank-asked-held "$evil/act?w=window.open('$evil/second.html')" <<STEPS
+title ready
+click 600 300
+title the second page
+tabs 2
+key 38 12 2
+type about:blank
+key 28 13 0
+title about:blank
+line |about:blank|  made by http://evil.localhost|none|here
 STEPS
 long=$(printf 'a%.0s' {1..400})/https://www.bank.example/login
 run edits "http://user:secret@evil.localhost:$port/window.html?$long" <<STEPS
@@ -1464,6 +1540,25 @@ key 38 12 2
 type bank.localhost:$port/cookies
 key 28 13 0
 title cookies: strict=1
+STEPS
+# A website is told who leads to it: nobody when the user has typed the address, and the page when its link was opened behind.
+run behind-said "$bank/told" <<STEPS
+title told: none
+key 38 12 2
+type evil.localhost:$port/links
+key 28 13 0
+title links
+still
+middle 100 277
+still
+tabs 2
+middle 100 317
+still
+tabs 3
+key 3 50 2
+title told: cross-site
+key 4 51 2
+title told: same-origin
 STEPS
 
 run table "$page" <<'STEPS'

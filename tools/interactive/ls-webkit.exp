@@ -174,7 +174,7 @@ lc_pass "the page's scripts are compiled ($compiled ms, interpreted $plain ms)"
 
 # A name in a directory of the shell's search list. A wrong option ends the browser before it looks for a display.
 leg named "which boosty" 0 "the browser is on the search list" "" "/webkit/bin/boosty"
-leg bare "boosty --nosuch" 2 "a bare name starts the browser" "" "usage: boosty"
+leg bare "boosty --nosuch" 2 "the shell starts the browser by its name" "" "usage: boosty"
 
 # What the engine's processes can name and do, asked from inside: a refused attempt is the only witness.
 leg asks "/bin/mycelium-probe asks" 0 "an ordinary program reaches all that is there" "" "mycelium-probe: plain PASS"

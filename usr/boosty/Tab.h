@@ -135,7 +135,7 @@ private:
     bool isSilent() const;
     void endProcess(const String& words);
     void processIsSilent();
-    void setMaker(WKRetainPtr<WKStringRef>&& origin, bool isOpened);
+    void setMaker(WKRetainPtr<WKStringRef>&& origin, bool mayHaveMaker);
     void leaveRequest();
     void processEnded(const String& words);
     void pageCame(WKNavigationRef);
