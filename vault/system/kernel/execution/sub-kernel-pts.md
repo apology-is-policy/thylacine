@@ -12,7 +12,7 @@ hazards: []
 abis: [abi-pty-interaction]
 design: ["docs/PTY-DESIGN.md section 3"]
 created: 2026-08-03
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -440,6 +440,13 @@ dev9p and devsrv fixtures exercise master/slave and observer provenance, includi
 handle-table exhaustion and successful WATCH retry. A kernel worker retires bindings
 while the test unregisters the last poll hook, closes the watcher and rebinds, for
 256 iterations; it joins before fixture reclamation, including on failure.
+
+The membership check of ACK/CHECK is three conditions, and `pts_test_interaction_ownership`
+asks each at the epoch that holds, with one thing wrong at a time: the principal, the
+foreground group, the session. The epoch refuses first wherever a real call moved the group,
+so a leg that goes by `setpgid` never reaches them: until 2026-12-30 only the principal was
+asked, and a kernel without the other two passed the whole suite (S29-817). In a guest it is
+`ls-halcyon-clipboard`'s job leg that shows them ([[sub-substrate-interactive]]).
 
 KERNEL_TESTS-only helpers seed epoch/revision boundaries on a live binding and
 exchange the next binding ID only when the entire pool, including retired borrowers,

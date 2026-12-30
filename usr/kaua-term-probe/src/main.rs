@@ -25,6 +25,7 @@ mod servicepool;
 mod clipboard_async;
 mod clipboard_client;
 mod own_tile;
+mod jobs;
 mod field_tile;
 mod stopped_nora;
 mod nora_tile;

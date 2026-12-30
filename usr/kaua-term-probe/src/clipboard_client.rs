@@ -465,6 +465,8 @@ pub fn run() -> i64 {
         crate::clipboard_async::test(mode)
     } else if mode.starts_with("own") {
         crate::own_tile::test(mode)
+    } else if mode.starts_with("jobs") {
+        crate::jobs::test(mode)
     } else {
         test(mode)
     };

@@ -1359,8 +1359,13 @@ parts of a `pre` or an aside are of it. A caption whose picture is kept has the
 picture's role (`Shapes`), so a deck or an island ends before it on whichever
 side of an edge it lies. `Tile::sync_heights` keeps a `Stand` per
 block (`from`, `lead`, `to`, `rev`, the badge, the height) and lays a block again
-only when one of them has changed; an eviction at the front keeps the first
-survivor's `from`, so it lays nothing. `Block::rev` is raised at every change of
+only when one of them has changed, or when a picture in it has come or
+gone (`stale`; `lead` is asked for again when that is so of the first block behind
+that shows anything); an eviction at the front keeps the first
+survivor's `from`, so it lays nothing. Under the fractional flow a change of height
+moves all that follows by a part of a pixel, too. No block is laid for that:
+`layout::moved` works out where it ends, for a line, a picture and a margin take as
+much of the flow wherever they begin. `Block::rev` is raised at every change of
 a block's look, also where today something else that is compared changes with it
 (a late exit is in the badge; a badge settles with a row that lands, or with a
 page that begins). `max_blocks` counts zones and not their
@@ -2332,7 +2337,13 @@ each raster to the tile it came from. `paneplace.rs` (the syscall shell) +
   -- a static bound, no cross-connection byte sum, `inlineaccum` untouched. The
   per-pane stored budget is split equally between transcript and raster cache.
   The cache holds at most 64 images and evicts FIFO under byte pressure. Missing
-  rasters render the original caption. Cache changes invalidate layout heights;
+  rasters render the original caption. The cache says which images came and went
+  (`insert`, `set_limit`), and `Tile::pictures_changed` has the blocks with their
+  captions (`captioned`) laid anew, a reader's too. Until 2026-12-30 every picture dropped every height, so
+  each frame behind one laid the whole history (S29-824). Until the next frame
+  such a block cannot be laid as it was painted: a click on the live tile finds no object
+  in it (`lay_painted`), and a selection that begins in it takes its line from the block as
+  it is now (`lay_want`, S29-826);
   ID zero is reserved for console direct insertion.
 - **Finished images wait for the UI, and the next image for them.** The mailbox keeps
   two of them (`completed`), which the UI empties once a pass. A pass can take long: a

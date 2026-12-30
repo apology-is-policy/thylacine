@@ -208,6 +208,16 @@ mod tests {
         };
         assert_eq!(Reply::decode(&reply.encode(), p), Some(reply));
         assert!(Reply::decode(&reply.encode(), Request { request: 2, ..p }).is_none());
+        let mut long = reply.encode().to_vec();
+        long.push(0);
+        for n in (0..REPLY_BYTES).chain([REPLY_BYTES + 1]) {
+            assert!(Reply::decode(&long[..n], p).is_none(), "{n} bytes");
+        }
+        for at in 0..16 {
+            let mut b = reply.encode();
+            b[at] ^= 1;
+            assert!(Reply::decode(&b, p).is_none(), "byte {at}");
+        }
     }
     #[test]
     fn an_owner_s_records_have_one_form_and_no_terminal_s() {

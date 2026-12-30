@@ -237,6 +237,8 @@ struct Stand {
     next: [Option<(u64, u32)>; 2],
     height: i32,
     to: Edge,
+    /// A picture that it has the caption of has come or gone since.
+    stale: bool,
 }
 
 pub struct Tile {
@@ -295,8 +297,8 @@ pub struct Tile {
     screen_pending: bool,
     /// Where every block of the scrollback stands, the open one last, laid at
     /// `heights_width` (block ids are strictly increasing along it). A block's
-    /// layout depends on its content, the width, what the block before it left
-    /// (`from`) and what comes behind it (`lead`), so a few bytes per block are
+    /// layout depends on its content, the width, the pictures in it, what the
+    /// block before it left (`from`) and what comes behind it (`lead`), so a few bytes per block are
     /// enough to position every block without laying it out -- a render then
     /// lays out ONLY the blocks that intersect the view. The old whole-history
     /// layout was a transient of ~1.8x the retained bytes, outside every
@@ -816,11 +818,12 @@ impl Tile {
     }
 
     /// The block at `index`, laid as the last render laid it: of it what `view`
-    /// says, and the source row `row` (`layout::lay`).
+    /// says, and the source row `row` (`layout::lay`). None when a picture in it has
+    /// come or gone since.
     pub fn lay_painted(&self, index: usize, sheet: &Sheet, gs: &mut GlyphSource, view: View,
         row: Option<(usize, usize)>) -> Option<LaidBlock> {
         let b = self.block_at(index)?;
-        let at = self.heights.iter().find(|s| s.id == b.id)?;
+        let at = self.heights.iter().find(|s| s.id == b.id && !s.stale)?;
         Some(self.lay_at(b, at, self.painted.width, sheet, gs, view, row))
     }
 
@@ -993,7 +996,8 @@ impl Tile {
     fn share_out(&mut self) {
         let half = self.allowance / 2;
         self.scrollback.set_max_cost(half);
-        if self.media.set_limit(half.min(self.stopped.unwrap_or(half))) { self.lay_anew(); }
+        let gone = self.media.set_limit(half.min(self.stopped.unwrap_or(half)));
+        self.pictures_changed(&gone);
     }
 
     /// Every block is laid anew for its height, those of a view too.
@@ -1001,6 +1005,33 @@ impl Tile {
         self.heights.clear();
         if let Some(r) = self.view_mut() {
             r.still.heights.clear();
+        }
+    }
+
+    /// The pictures `ids` have come or gone: the blocks with their captions are laid anew for the
+    /// height, those of a view too. The rest of the history is not, or a program that shows one
+    /// picture after another would have every frame lay all of it.
+    fn pictures_changed(&mut self, ids: &[u128]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.mark_stale(ids);
+        if let Some(r) = self.view_mut() {
+            r.still.mark_stale(ids);
+        }
+    }
+
+    fn mark_stale(&mut self, ids: &[u128]) {
+        let one = |id: Option<u128>| id.is_some_and(|id| ids.contains(&id));
+        // Text that only names a picture is no caption. Few blocks name one: the rest is not read.
+        let shows = |b: &&Block| {
+            b.objs.iter().any(|o| one(crate::inlinecache::image_id(&o.ty, &o.refv)))
+                && b.items.iter().any(|item| one(crate::inlinecache::captioned(b, item)))
+        };
+        let blocks = self.scrollback.frozen_blocks().iter().chain([self.scrollback.open_block()]);
+        let of: Vec<u64> = blocks.filter(shows).map(|b| b.id).collect();
+        for at in self.heights.iter_mut().filter(|at| of.contains(&at.id)) {
+            at.stale = true;
         }
     }
 
@@ -1047,8 +1078,8 @@ impl Tile {
     }
 
     pub fn place_image(&mut self, id: u128, w: u32, h: u32, argb: Vec<u32>) -> bool {
-        if !self.media.insert(id, w, h, argb) { return false; }
-        self.lay_anew();
+        let Some(changed) = self.media.insert(id, w, h, argb) else { return false };
+        self.pictures_changed(&changed);
         self.scrollback.seq = self.scrollback.seq.wrapping_add(1);
         true
     }
@@ -1848,7 +1879,8 @@ impl Tile {
     /// `live` behind it: a width change invalidates everything; blocks evicted
     /// at the front drop off, and what is left stays as it was laid; a block is
     /// laid ONCE for its height and dropped, and again only when something it
-    /// depends on has changed. Returns the number of blocks laid out.
+    /// depends on has changed, a picture in it too. Returns the number
+    /// of blocks laid out.
     fn sync_heights(&mut self, width: i32, live: &Block, sheet: &Sheet, gs: &mut GlyphSource) -> usize {
         if self.heights_width != width {
             self.heights.clear();
@@ -1890,11 +1922,17 @@ impl Tile {
             let b = block(i);
             let (shows, says) = behind[i];
             let was = self.heights.get(i).filter(|at| at.id == b.id);
-            let same = was.is_some_and(|at| at.rev == b.rev && at.badge == badge(b) && at.from == from);
+            // Where it ends, when nothing that it was laid from has changed but the part of a
+            // pixel that it begins at: a picture above it moves it by one.
+            let ends = was
+                .filter(|at| !at.stale && at.rev == b.rev && at.badge == badge(b))
+                .and_then(|at| crate::layout::moved(&from, &at.from, at.height, &at.to));
             let next = [shows, says].map(|j| (j < n).then(|| (block(j).id, block(j).rev)));
+            // Whether a picture comes next, for `lead` asks that of the first row behind.
+            let as_it_was = |j: usize| self.heights.get(j).is_some_and(|at| at.id == block(j).id && !at.stale);
             let lead = match was {
                 _ if badge(b).is_some() => Lead::default(),
-                Some(at) if same && at.next == next && says < n => at.lead.clone(),
+                Some(at) if ends.is_some() && at.next == next && says < n && as_it_was(shows) => at.lead.clone(),
                 _ => {
                     let empty = (shows < says).then(|| Lead::rows(block(shows)).next()).flatten();
                     let said = if says < n { Some(block(says)) } else { Some(live).filter(|_| !self.pinned) };
@@ -1902,14 +1940,16 @@ impl Tile {
                     Lead::of(b, rows.inspect(|_| walked += 1), sheet, gs, media)
                 }
             };
-            if same && was.is_some_and(|at| at.lead == lead) {
-                self.heights[i].next = next;
+            let ends = ends.filter(|_| was.is_some_and(|at| at.lead == lead));
+            if let Some((height, to)) = ends {
+                let at = &mut self.heights[i];
+                (at.next, at.from, at.height, at.to) = (next, from, height, to);
             } else {
                 let empty = b.items.iter().all(blank_line);
                 let (lb, to) = lay(b, width, sheet, gs, media, &from, &lead, badge(b), View::NONE, None);
                 laid += usize::from(!b.items.is_empty());
                 items += b.items.len();
-                let at = Stand { id: b.id, rev: b.rev, items: b.items.len() as u32, badge: badge(b), empty, from, lead, next, height: lb.height, to };
+                let at = Stand { id: b.id, rev: b.rev, items: b.items.len() as u32, badge: badge(b), empty, from, lead, next, height: lb.height, to, stale: false };
                 match self.heights.get_mut(i) {
                     Some(old) => *old = at,
                     None => self.heights.push_back(at),
@@ -6028,6 +6068,135 @@ mod tests {
         }
     }
 
+    /// What a picture costs behind a very long output: the blocks that it is in, and those of the
+    /// one that went for it, not the output. All stands as if it had been laid anew, also where
+    /// a block ends before a picture or with one, and for a reader.
+    #[test]
+    fn a_picture_behind_a_long_output_lays_little() {
+        const SIDE: u32 = 400;
+        const TWO: usize = 2 * 4 * (SIDE * SIDE) as usize;
+        let z = |b: &str| alloc::format!("\x1b]1936;v1;{b}\x1b\\");
+        let lines = |n: usize| (0..n).map(|i| alloc::format!("line {i}\r\n")).collect::<String>();
+        let caption = |i: u128| z(&alloc::format!("obj;type=inline-image;ref={i:032x}")) + "caption" + &z("/obj") + "\r\n";
+        for (n, sheet) in both_profiles().iter().enumerate() {
+            let mut gs = GlyphSource::new_vendored(1024);
+            let mut cart = Cartoon::new();
+            let mut v = vt::Vt::with_palette(40, 8, libhalcyon::theme::daylight_palette());
+            v.set_capture_events(true);
+            let mut p = kaua_term::Producer::new(&v);
+            let mut t = daylight_tile(40, 8);
+            t.set_content_budget(2 * TWO);
+            // A picture is the last of each block of 256 lines, and one the first of the next.
+            let said = (0..12u128).map(|i| lines(if i == 0 { 255 } else { 254 }) + &caption(2 * i + 1) + &caption(2 * i + 2));
+            seam_step(&mut t, &mut p, &mut v, (z("zone;k=prompt") + "$ " + &seam_command("view", &said.collect::<String>())).as_bytes());
+            // And one in the block of a command that has not ended.
+            let goes_on = seam_command("view", &(lines(20) + &caption(25) + &lines(20) + "END"));
+            seam_step(&mut t, &mut p, &mut v, goes_on[..goes_on.rfind("END").unwrap()].as_bytes());
+            let mut as_anew = |t: &mut Tile, at: &str| {
+                let mut draw = |t: &mut Tile| {
+                    t.render(&mut cart, 264, 200, &mut gs, sheet, &mut 0);
+                    let t = t.reader.as_ref().map_or(&*t, |r| &r.still);
+                    let stands = t.heights.iter().map(|at| (at.id, at.height, at.from.clone(), at.lead.clone(), at.to.clone())).collect::<Vec<_>>();
+                    (stands, t.laid_items_last)
+                };
+                let (was, laid) = draw(t);
+                // Under a reader the tile's own heights stay as they are, for when that ends.
+                match t.reader.as_mut() {
+                    Some(r) => r.still.heights.clear(),
+                    None => t.heights.clear(),
+                }
+                let (anew, all) = draw(t);
+                assert!(was == anew, "{at}: the heights are {:?}, laid anew {:?}",
+                    was.iter().map(|s| s.1).collect::<Vec<_>>(), anew.iter().map(|s| s.1).collect::<Vec<_>>());
+                assert!(all > 12 * 256, "premise: {at}: {all} lines in all");
+                laid
+            };
+            for reads in [false, true] {
+                as_anew(&mut t, "to begin with");
+                if reads {
+                    assert!(t.inspect());
+                    as_anew(&mut t, "a reader");
+                }
+                for i in 1..=25u128 {
+                    let at = alloc::format!("profile {n}, reads {reads}, picture {i}");
+                    assert!(t.place_image(i, SIDE, SIDE, vec![0xFF33_6699; (SIDE * SIDE) as usize]), "premise: {at} is taken");
+                    let laid = as_anew(&mut t, &at);
+                    assert!(laid <= 6 * 256, "{at}: {laid} lines laid for it");
+                }
+                // One of the two goes when there is room for less.
+                t.set_content_budget(2 * TWO - 2);
+                assert!(t.media.bytes() == TWO / 2, "premise: one is left");
+                let laid = as_anew(&mut t, "less room");
+                assert!(laid <= 6 * 256, "profile {n}, reads {reads}: {laid} lines laid for less room");
+                t.set_content_budget(2 * TWO);
+            }
+            // It ends with another picture than it began with, or the tile's own heights would be right unmarked.
+            assert!(t.place_image(1, SIDE, SIDE, vec![0xFF33_6699; (SIDE * SIDE) as usize]));
+            t.leave_inspection();
+            as_anew(&mut t, "after the reader");
+            assert_eq!(t.scrollback.blocks_dropped(), 0, "premise: all the history is there");
+            assert!(t.scrollback.frozen_blocks().len() > 12, "premise: in blocks");
+            assert!(t.scrollback.open_block().objs.len() == 1, "premise: a picture in the open one");
+        }
+    }
+
+    /// The dim lines behind a title are its deck, those of the next command too. A dim caption is
+    /// one of them till its picture comes: then the block BEFORE it ends in another way.
+    #[test]
+    fn a_picture_ends_the_deck_in_the_block_before_it() {
+        let z = |b: &str| alloc::format!("\x1b]1936;v1;{b}\x1b\\");
+        let dim = |s: &str| z("em;class=dim") + s + &z("/em") + "\r\n";
+        let caption = z(&alloc::format!("obj;type=inline-image;ref={:032x}", 1)) + "caption" + &z("/obj");
+        let title = z("hdr;level=1;class=title") + "Title" + &z("/hdr") + "\r\n";
+        for (n, sheet) in both_profiles().iter().enumerate() {
+            let mut gs = GlyphSource::new_vendored(1024);
+            let mut cart = Cartoon::new();
+            let mut v = vt::Vt::with_palette(40, 8, libhalcyon::theme::daylight_palette());
+            v.set_capture_events(true);
+            let mut p = kaua_term::Producer::new(&v);
+            let mut t = daylight_tile(40, 8);
+            let zones = [title.clone() + &dim("a deck"), dim(&caption), "line\r\n".repeat(20)];
+            let said = zones.map(|s| z("zone;k=output") + &s + &z("/zone")).concat();
+            seam_step(&mut t, &mut p, &mut v, said.as_bytes());
+            let mut stands = |t: &mut Tile| {
+                t.render(&mut cart, 264, 200, &mut gs, sheet, &mut 0);
+                t.heights.iter().map(|at| (at.id, at.height, at.lead.clone(), at.to.clone())).collect::<Vec<_>>()
+            };
+            let before = stands(&mut t);
+            assert!(t.place_image(1, 64, 60, vec![0xFF33_6699; 64 * 60]));
+            let was = stands(&mut t);
+            t.lay_anew();
+            let anew = stands(&mut t);
+            assert!(was == anew, "profile {n}: the heights are {:?}, laid anew {:?}",
+                was.iter().map(|s| s.1).collect::<Vec<_>>(), anew.iter().map(|s| s.1).collect::<Vec<_>>());
+            let other = before.iter().zip(&anew).filter(|(b, a)| b.2 != a.2).count();
+            assert_eq!(other, 1, "premise: profile {n}: one block ends in another way");
+        }
+    }
+
+    /// Between a picture that comes or goes and the next frame a click is on what was painted. The
+    /// block that it is in cannot be laid as it was any more, every other one can.
+    #[test]
+    fn a_click_before_a_picture_is_painted_is_not_on_it() {
+        for (n, sheet) in both_profiles().iter().enumerate() {
+            let mut gs = GlyphSource::new_vendored(1024);
+            let mut cart = Cartoon::new();
+            let mut t = tall_things(sheet, true);
+            t.render(&mut cart, 264, 200, &mut gs, sheet, &mut 0);
+            let all = t.media.bytes();
+            t.set_content_budget(2 * all - 2);
+            assert!(t.media.bytes() < all && t.media.contains(2) && !t.media.contains(1), "premise: the first is gone");
+            let mut not_laid = 0;
+            for &(key, _, tall) in t.frame.iter().filter(|f| f.0 != GRID_KEY) {
+                match t.lay_painted(t.block_painted(key).unwrap(), sheet, &mut gs, View::NONE, None) {
+                    Some(laid) => assert_eq!(laid.height, tall, "profile {n}, block {key}"),
+                    None => not_laid += 1,
+                }
+            }
+            assert!(t.frame.len() > 7 && not_laid == 1, "profile {n}: {not_laid} of {} blocks", t.frame.len());
+        }
+    }
+
     /// A click is on what was painted: every block is laid again as it was,
     /// at the width inside the indicator's lane, and the open block in one
     /// flow with the tail.
@@ -9879,14 +10048,20 @@ mod tests {
         assert!(copied > 100 && dropped > 100, "premise: {copied} {dropped}");
     }
 
-    /// A view that nobody has seen lets go of what the budget drops, and is laid anew when a
-    /// picture has come.
+    /// A view that nobody has seen lets go of what the budget drops, and of a picture that has
+    /// come it lays the block with the caption anew, not one that names it in other text.
     #[test]
     fn a_view_under_a_button_goes_on_with_the_history() {
         let sheet = &inst_sheet();
         let mut d = Desk::new(sheet, 40, 4, (400, 300), b"");
+        let picture = alloc::format!("\x1b]1936;v1;obj;type=inline-image;ref={:032x}\x1b\\caption\x1b]1936;v1;/obj\x1b\\", 1);
         for i in 0..40 {
-            d.print(alloc::format!("\x1b]1936;v1;zone;k=output\x1b\\output {i}\r\n\x1b]1936;v1;/zone\x1b\\").as_bytes());
+            let said = match i {
+                33 => picture.clone(),
+                34 => alloc::format!("see {picture} there"),
+                _ => alloc::format!("output {i}"),
+            };
+            d.print(alloc::format!("\x1b]1936;v1;zone;k=output\x1b\\{said}\r\n\x1b]1936;v1;/zone\x1b\\").as_bytes());
         }
         d.t.scrollback.set_max_cost(d.t.scrollback.stored_cost());
         d.t.pointer((60, 280));
@@ -9897,9 +10072,19 @@ mod tests {
         let dropped = d.t.scrollback.blocks_dropped();
         let its = &d.t.mouse.unseen().expect("premise").still;
         assert!(dropped > 10 && its.scrollback.blocks_dropped() == dropped, "{dropped}");
-        assert!(!its.heights.is_empty(), "premise");
+        let marked = |t: &Tile| {
+            let its = &t.mouse.unseen().unwrap().still;
+            let text = |b: &Block| -> String {
+                let lines = b.items.iter().filter_map(|i| if let Item::Line(l) = i { Some(l) } else { None });
+                lines.flat_map(|l| l.cells.iter().map(|c| c.ch)).collect()
+            };
+            let of = its.heights.iter().filter(|at| at.stale).map(|at| text(its.scrollback.block_by_id(at.id).unwrap()));
+            (its.heights.len(), of.collect::<Vec<_>>())
+        };
+        let (all, none) = marked(&d.t);
+        assert!(all > 10 && none.is_empty(), "premise: {all} blocks, marked {none:?}");
         assert!(d.t.place_image(1, 8, 8, vec![0xFF33_6699; 64]));
-        assert!(d.t.mouse.unseen().unwrap().still.heights.is_empty());
+        assert_eq!(marked(&d.t), (all, alloc::vec![String::from("caption")]));
     }
 
     /// What a reader holds is there already when the history is told to stop growing.
