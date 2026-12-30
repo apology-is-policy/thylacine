@@ -26,6 +26,10 @@ boot ends where the first program is missing. For the whole suite on one of the 
 THYLACINE_FAULT_TEST=machine_off or machine_reboot asks for the end of the machine: --ends
 guest-shutdown or guest-reset is what QEMU has to say of it then. One built with el2_trap ends
 at EL2 on a board that is entered there: --stop 5.
+
+A Raspberry Pi 4 can show what it prints on a monitor. QEMU's firmware does not answer all
+that a board's does, so those cases want a kernel built with THYLACINE_FAULT_TEST=
+screen_of_qemu, which makes a board's answers of them, and --screen. Their picture is read back as text.
 """
 from __future__ import annotations
 
@@ -45,6 +49,7 @@ import time
 
 import fdt
 import hostc
+import logpicture
 
 ROOT = hostc.ROOT
 RAM = 0x40000000
@@ -130,7 +135,8 @@ class Case:
 
     def __init__(self, change=None, *, says: list[str | re.Pattern], silent=False, reserve=(), entry=IMAGE, tree=TREE,
                  x0: int | None = None, cut: int | None = None, stop=0, pi=False, wire="serial", words=(), el2=False,
-                 gic=3, never: list[str] | tuple = (), stay=()):
+                 gic=3, never: list[str] | tuple = (), stay=(), screen=False, shows=""):
+        self.screen, self.shows = screen, shows # for --screen; what the log on the monitor has: `before` the last words, or `all` where a painter can go on behind them
         self.el2 = el2                          # QEMU's own board entered at EL2, with the tree of the one that is not
         self.gic = 0 if pi else gic             # which interrupt controller QEMU's own board has
         self.never, self.stay = never, stay     # how no line begins; which of the words are there at the end
@@ -244,11 +250,11 @@ def lines_of_messages(first: int, count: int, at: int = 0x8020000):
 RNG = "soc/rng@7e104000"
 
 
-def pi4(console: bytes | None = None):
+def pi4(console: bytes | None = None, words: bytes = b"", more=None):
     def change(t: list[tuple]) -> None:
         """The second bank ends where QEMU's memory does, there is no file system, and the words that
         tools/run-vm.sh gives a machine with more than one CPU are there."""
-        prop(t, "chosen", "bootargs", b"thylacine.smp\0")
+        prop(t, "chosen", "bootargs", b"thylacine.smp" + words + b"\0")
         prop(t, "memory@0", "reg", struct.pack(">6I", 0, 0, 0x3B400000, 0, 0x40000000, 0x40000000))
         prop(t, "chosen", "linux,initrd-start", None)
         prop(t, "chosen", "linux,initrd-end", None)
@@ -256,6 +262,8 @@ def pi4(console: bytes | None = None):
         prop(t, "chosen", "kaslr-seed", os.urandom(8))
         if console:
             prop(t, "chosen", "stdout-path", console + b"\0")
+        if more:
+            more(t)
     return change
 
 
@@ -291,6 +299,15 @@ SPUN = "  smp:  4/4 cpus online (boot + 3 secondaries via spin tables)"
 WATCHDOG = "  power: no PSCI; the BCM2835's watchdog ends this machine"
 UNSTARTED = "EXTINCTION: smp: the device tree's CPUs cannot all be started"
 UNSEEDED = "EXTINCTION: CSPRNG unseeded"
+SHOWN = "  screen: what is printed is on the monitor too: a picture at 0x000000003c100000, 2560 bytes a line; "
+
+
+def screen(word: bytes = b"firmware", more=None, screen: bool = True, **case) -> Case:
+    """A Raspberry Pi 4 whose card says this behind thylacine.log-screen=."""
+    return Case(pi4(b"/soc/serial@7e201000", b" thylacine.log-screen=" + word, more), pi=True, entry=PI_IMAGE, tree=PI_TREE, screen=screen,
+                never=() if "shows" in case else ("  screen: what", "  kobj_mmio: reserved the display"), **case)
+
+
 NO_CONSOLE = "  uart: none: {}; what is printed stays in memory"
 CASES = {
     "as_it_is": Case(says=["  uart: 0xffff8", "  uart: as firmware left it: PL011 control ", "  dtb:  0x00000000bfc00000 (parsed)",
@@ -389,7 +406,20 @@ CASES = {
     "pi4": Case(pi4(b"/soc/serial@7e201000"), pi=True, entry=PI_IMAGE, tree=PI_TREE,
                 says=["  el-entry: EL2 -> EL1", "  bank: 0x0000000040000000 to 0x0000000080000000", "  uart: 0xffff8",
                       "  uart: as firmware left it: PL011 control ", "  kobj_mmio: reserved kernel range brcm,bcm2836-l1-intc PA=0x00000000ff800000 ",
-                      "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, SPUN, WATCHDOG, WENT]),
+                      "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, SPUN, WATCHDOG, WENT], never=("  screen:",)),
+    "pi4_screen_misspelt": screen(b"hdmi", says=["  screen: off: thylacine.log-screen is there more than once, or is not firmware", WENT], screen=False),
+    "pi4_screen_of_no_board": screen(says=["  screen: no picture: the firmware does not know a question", WENT], screen=False),
+    # A kernel for these alone.
+    "pi4_screen": screen(says=[SHOWN, "  kobj_mmio: reserved kernel range the monitor's picture PA=0x000000003c100000 ",
+                               re.compile(r"  kobj_mmio: reserved the display's registers, ranges: 37$"), SPUN, WENT], shows="all"),
+    "pi4_screen_stops_early": screen(more=cpu(2, enable_method=b"by-hand\0"), says=[SHOWN, UNSTARTED], shows="before"),
+    "pi4_screen_lost": screen(b"firmware thylacine.test-firmware=lost",
+                              says=["  screen: no picture: the firmware does not answer", "  screen: the firmware may still answer, so nobody asks it again: this start has no card",
+                                    "  kobj_mmio: reserved kernel range the firmware's mailbox PA=0x00000000fe00b880 ", SPUN, WENT]),
+    "pi4_screen_unknown": screen(b"firmware thylacine.test-firmware=unknown",
+                                 says=["  screen: no picture: no good answer to the question for a picture",
+                                       "EXTINCTION: the monitor may be showing memory of ours: the firmware does not say what became of a picture"]),
+    "pi4_screen_refused": screen(b"firmware thylacine.test-firmware=refused", says=["  screen: no picture: another form", SPUN, WENT]),
     "pi4_as_the_uconsole": Case(pi4(), pi=True, entry=PI_IMAGE, tree=PI_TREE, wire="aux",
                                 says=["  uart: 0xffff8", re.compile(r"  uart: as firmware left it: AUX UART control 0x[0-9a-f]{16}, line 0x[0-9a-f]{16}, divisor \d+$"),
                                       "  gic:  v2 dist PA=0x00000000ff841000", GENERATOR, SPUN, WATCHDOG,
@@ -522,6 +552,21 @@ class Kept:
         return self.raw.decode(errors="replace").replace("\r", "")
 
 
+def monitor_shows(work: pathlib.Path, text: str, shows: str) -> list[str]:
+    """What is wrong with the picture on the monitor, for all that was printed."""
+    got = logpicture.read((work / "picture.ppm").read_bytes())
+    (work / "picture.txt").write_text("\n".join(got) + "\n")
+    before, banner, behind = text.rpartition("\nEXTINCTION: ")
+    if not banner:
+        return ["there are no last words to look for on the monitor"]
+    log = logpicture.log(before)
+    if shows == "all" and got[1:33] != log:         # its painter lives, on a CPU that does not lie still
+        log = logpicture.log(text)
+    want = log + logpicture.last_words(banner + behind)
+    bad = [] if got[0].startswith(" Thylacine: a copy of the console. ") else [f"the monitor's label is {got[0]!r}"]
+    return bad + [f"line {n} of the monitor is {g!r}, not {w!r}" for n, (g, w) in enumerate(zip(got[1:], want), 1) if g != w][:3]
+
+
 def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds: int, went: str,
          generator: bool, ends_as: str, stops: int) -> tuple[list[str], str]:
     """What is wrong with this boot, and the last line it printed."""
@@ -560,6 +605,8 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
             said.add(record, last=True)
             wrong = said.wrong
             lost = [hex(where) for where, value in case.words if where in case.stay and monitor.memory(where, 8, work / "word") != struct.pack("<Q", value)]
+            if case.shows:
+                monitor.ask("screendump", filename=str(work / "picture.ppm"))
             ended = [m.decode() for m in re.findall(rb'"event": "SHUTDOWN", "data": \{[^}]*"reason": "([a-z-]+)"', monitor.all)]
         except (OSError, ValueError) as e:
             wrong = f"{e}: {(work / 'qemu').read_text(errors='replace')[-300:]}"
@@ -579,7 +626,7 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
     bad += [f"it says {line!r}" for line in lines if line.startswith(tuple(case.never))]
     says = case.says
     if case.pi and not generator:       # what comes before that stop, and it
-        went, says = UNSEEDED, ["  random: virtio-rng reseed FAILED: no-device", *(want for want in says if want not in (SPUN, GENERATOR, WATCHDOG) and not getattr(want, "pattern", want).startswith(("  cons:", "  kobj_mmio:")))]
+        went, says = UNSEEDED, ["  random: virtio-rng reseed FAILED: no-device", *(want for want in says if want not in (SPUN, GENERATOR, WATCHDOG) and not getattr(want, "pattern", want).startswith(("  cons:", "  kobj_mmio:", "EXTINCTION: ")))]
         if GENERATOR in text:
             bad.append("it has a generator that is not there")
     for want in says:
@@ -602,6 +649,8 @@ def boot(name: str, base: bytes, at: dict[str, int], work: pathlib.Path, seconds
             kept = kept.partition("\n")[2]
         if not kept or not serial.endswith(kept):
             bad.append(f"its memory has another end than its console: {kept[-80:]!r}")
+    if case.shows and not wrong:
+        bad += monitor_shows(work, text, case.shows)
     end = ends.search(text)
     return bad, f"{time.time() - began:.0f} s, " + (end[0][:100] if end else f"stop {stop}" if stop else "no end")
 
@@ -612,6 +661,7 @@ def main() -> int:
     ap.add_argument("--jobs", type=int, default=1, help="guests at a time (default 1)")
     ap.add_argument("--only", nargs="+", choices=CASES, metavar="NAME", help="these cases alone")
     ap.add_argument("--pi", action="store_true", help="those of the Raspberry Pi 4 as well")
+    ap.add_argument("--screen", action="store_true", help="those with a monitor alone, for a kernel built with THYLACINE_FAULT_TEST=screen_of_qemu")
     ap.add_argument("--no-generator", action="store_true", help="the Raspberry Pi 4 is without its random number generator, as QEMU's is before 11.2")
     ap.add_argument("--seconds", type=int, default=120, help="for one boot (default 120)")
     ap.add_argument("--went", default=WENT, metavar="REGEX", help="the line that ends a good boot")
@@ -626,7 +676,7 @@ def main() -> int:
         ap.error("--logs is wanted")
     logs = args.logs.absolute()
     logs.mkdir(parents=True, exist_ok=False)
-    names = args.only or [n for n, case in CASES.items() if args.pi or not case.pi]
+    names = args.only or [n for n, case in CASES.items() if case.screen == args.screen and (args.pi or args.screen or not case.pi)]
     at = symbols()
     base = {gic: dumped(logs / f"base-{gic}", gic) if gic else scanned() for gic in {CASES[n].gic for n in names}}
     failed = 0

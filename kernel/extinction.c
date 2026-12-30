@@ -17,6 +17,7 @@
 #include "../arch/arm64/halls.h"
 #include "../arch/arm64/timer.h"
 #include "../arch/arm64/exception.h"   // _torpor
+#include "../arch/arm64/fwscreen.h"
 #include "../arch/arm64/uart.h"
 
 // #214: extinction re-entrancy guard. If the dump path itself faults
@@ -258,6 +259,11 @@ static void extinction_report_suppressed(void) {
     uart_puts(" (banners suppressed to keep the line above intact)\n");
 }
 
+// Where the banner begins in all that was printed: from there on it is shown on a monitor,
+// for a board that has one (fwscreen.h), as the last thing that a dying CPU does. Whatever
+// goes wrong in there finds the message on the wire already.
+static u64 g_extinction_from;
+
 // Returns only at depth 1 (the normal path). Depth >= 2 parks.
 static void extinction_reentry_guard(const char *msg) {
     unsigned cpu = smp_cpu_idx_self();
@@ -266,11 +272,14 @@ static void extinction_reentry_guard(const char *msg) {
     g_extinction_depth[cpu] = depth;
     if (depth < 2u) return;
     if (depth == 2u && g_extinction_owner[cpu]) {
+        // None yet when the first one died before its banner.
+        const u64 from = g_extinction_from ? g_extinction_from : uart_written();
         uart_puts("\nEXTINCTION: (recursive on cpu ");
         uart_putdec((u64)cpu);
         uart_puts("; halls dump suppressed) ");
         uart_puts(msg);
         uart_puts("\n");
+        fwscreen_last(from);
     }
     _torpor();
 }
@@ -320,6 +329,7 @@ void extinction(const char *msg) {
     extinction_reentry_guard(msg);
     if (!extinction_claim_console()) extinction_park_suppressed();
     extinction_claim_ring();
+    g_extinction_from = uart_written();
     uart_puts("\n");
     uart_puts("EXTINCTION: ");
     uart_puts(msg);
@@ -332,6 +342,7 @@ void extinction(const char *msg) {
     extinction_report_suppressed();
     extinction_report_ring();
     extinction_report_claim();
+    fwscreen_last(g_extinction_from);
     _torpor();
 }
 
@@ -340,6 +351,7 @@ void extinction_with_addr(const char *msg, uintptr_t addr) {
     extinction_reentry_guard(msg);
     if (!extinction_claim_console()) extinction_park_suppressed();
     extinction_claim_ring();
+    g_extinction_from = uart_written();
     uart_puts("\n");
     uart_puts("EXTINCTION: ");
     uart_puts(msg);
@@ -367,5 +379,6 @@ void extinction_with_addr(const char *msg, uintptr_t addr) {
     extinction_report_suppressed();
     extinction_report_ring();
     extinction_report_claim();
+    fwscreen_last(g_extinction_from);
     _torpor();
 }
