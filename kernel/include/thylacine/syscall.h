@@ -644,7 +644,9 @@ enum {
     // subsequent SYS_CHROOT replaces it (spoor_clunk on the displaced
     // root) OR until Territory destruction (proc_free → territory_unref
     // → spoor_clunk on root_spoor). Idempotent: SYS_CHROOT to the same
-    // Spoor returns 0 without bumping refcount.
+    // Spoor returns 0 without bumping refcount. A directory that is open for
+    // reading serves as well as one opened to walk from (O_PATH): the root is
+    // then the same directory, not opened.
     //
     // A real swap also REMOVES mount entries: every entry whose mount point
     // lies in a device instance unreachable from the new root is dropped under
@@ -655,6 +657,7 @@ enum {
     // Returns 0 on success, -1 (flat; no errno) on:
     //   - spoor_fd not KOBJ_SPOOR / out-of-range / missing RIGHT_READ
     //   - spoor_fd is not a DIRECTORY (QTDIR)
+    //   - spoor_fd is open, and its server refuses a copy of it
     //   - the caller has no Territory (kernel invariant; structurally
     //     impossible for a userspace Proc, defense-in-depth)
     //
@@ -1077,7 +1080,7 @@ enum {
     //                   fully mapped + writable; alignment NOT required — the
     //                   kernel stores byte-by-byte for alignment tolerance)
     //
-    // The kernel dispatches to dev->stat_native. Every Dev a namespace fd can
+    // The kernel dispatches to dev->stat_landed or stat_native. Every Dev a namespace fd can
     // carry implements it except devcap (/cap); a slotless Dev answers -T_E_IO.
     //
     // Rights: none (kind-gate only, the SYS_LSEEK precedent) — #46. fstat
@@ -1269,6 +1272,8 @@ enum {
     // Returns: 0 on success, -1 (flat; no errno) on:
     //   - new_root_fd not KOBJ_SPOOR / out-of-range / missing RIGHT_READ
     //   - new_root_fd is not a DIRECTORY (QTDIR)
+    //   - new_root_fd is open, and its server refuses a copy of it (an open
+    //     directory serves as SYS_CHROOT's does)
     //   - the caller has NO CURRENT ROOT (pivot exchanges a root; the initial
     //     root is SYS_CHROOT's to install)
     //   - caller has no Territory (kernel invariant -- structurally
@@ -2759,7 +2764,9 @@ enum {
     //   waits are note-interruptible (ARCH 8.8.3). _TEST changes nothing and
     //   writes a struct t_file_lock to out_va (-T_E_FAULT if it cannot); a
     //   test of _UN is -T_E_INVAL. -T_E_NOLCK when the file's Dev serves no
-    //   locks, the server refuses, or the Proc's owner table is full.
+    //   locks, the server refuses, the Proc's owner table is full, or the server
+    //   has no room for staged writes that must land before a take and the wait
+    //   for some gave up.
     SYS_FILE_LOCK = 137,
 
     // SYS_POSTNOTE_TID(tid, name_va, name_len): post a note at ONE thread of the
@@ -4933,6 +4940,7 @@ s64 sys_mmap_fixed_anon_for_proc(struct Proc *p, u64 addr, u64 length_raw,
                                  u32 pr);
 s64 sys_mmap_fixed_file_for_proc(struct Proc *p, u64 addr, u64 fd_raw,
                                  u64 length_raw, u32 pr, u64 offset);
+int sys_new_root_for_proc(struct Proc *p, u64 fd_raw, bool pivot);
 int sys_mount_for_proc(struct Proc *p, hidx_t source_fd,
                        struct Spoor *mountpoint, u32 flags);
 s64 sys_munmap_range_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);

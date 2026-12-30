@@ -10,11 +10,13 @@
 #   /over/NAME                sent on to /NAME of the other name that this server has          /NAME.js   a worker's script that does nothing but keep what it hears
 #   /waits.js                 a worker that is installed when it is told so, and takes the pages that are there
 #   /forget-cache?clear=...   four of them are answered at once     /v.html?after-worker=N  N ms after /counter-corp.js?N (1, 15, 40)
+#   /signal?NAME  /wait-signal?NAME   the second one is answered when the first one has come, with "heard", or with "nothing" after ten seconds
+#   /cached.js                a worker that answers /cached from its cache      /reader.html   a frame that reads from its cache when it is told to
 #   /breaks.js                a classic worker script that does not parse (a same-origin worker whose parse error the maker's own process reports)
 #   everything else is one letter
 import http.server, os, socketserver, sys, threading, time
 visits = 0; counted = 0; batched = 0; pages = 0; asked = set(); four = threading.Barrier(4); scripts = {str(n): threading.Event() for n in (1, 15, 40)}
-starting = threading.Event(); proceed = threading.Event(); reads = threading.Event()
+starting = threading.Event(); proceed = threading.Event(); signals = {}
 class Answer(http.server.BaseHTTPRequestHandler):
     def do_POST(self): self.send_response(204); self.end_headers()
     def do_GET(self):
@@ -63,10 +65,30 @@ onmessage = event => event.waitUntil((async () => {
             body = b"// startup complete" if proceed.wait(12) else b"throw Error('startup timed out')"
         elif path == '/startup-observed':
             body = b'starting' if starting.wait(8) else b'no startup'
-        elif path == '/start-reads':
-            reads.set()
-        elif path == '/wait-for-reads':
-            body = b'reading' if reads.wait(8) else b'no reads'
+        elif path in ('/signal', '/wait-signal'):
+            signal = signals.setdefault(self.path.partition('?')[2], threading.Event())
+            if path == '/signal': signal.set()
+            body = b'heard' if signal.wait(10) else b'nothing'
+        elif path == '/cached.js':
+            body = b"""oninstall = event => event.waitUntil(skipWaiting());
+onactivate = event => event.waitUntil((async () => {
+    await (await caches.open('answers')).put('/cached', new Response('cached'));
+    await clients.claim();
+})());
+onfetch = event => {
+    if (new URL(event.request.url).pathname === '/cached') event.respondWith(caches.open('answers').then(cache => cache.match('/cached')).then(answer => answer ?? new Response('gone')));
+};"""
+        elif path == '/reader.html':
+            body = b"""<!doctype html><title>reader</title><script>
+let kept;
+const say = word => parent.postMessage(word, '*'), read = async () => (await kept.match('/part?slow=900')).text();
+onmessage = async () => {
+    const first = read();
+    say('begun');
+    try { await first; for (let i = 0; i < 3; ++i) await read(); say('read'); } catch (error) { say(error.name); }
+};
+caches.open('frame').then(async cache => { kept = cache; await cache.put('/part?slow=900', new Response('frame')); say('ready'); }).catch(error => say(error.name));
+</script>"""
         elif path == '/startup-go':
             proceed.set()
         elif path == '/first.js': body = b"onactivate = event => event.waitUntil(clients.claim());"

@@ -220,8 +220,10 @@ Since that bind, a loose cached open of a file that moved since its open answers
 `sys_fstat_for_proc(p, hraw, out_k)` is the core that `sys_fstat_handler` (50)
 and the phenotype's fstat share. It answers -T_E_BADF when
 `sys_lookup_rw_handle` finds no Spoor at the index, which covers an empty,
-closed or out-of-range slot and a handle of another kind. A failure from
-`spoor_stat_native` is mapped as stalk's `err_code` maps it, so `fstat` and
+closed or out-of-range slot and a handle of another kind. It asks by
+`spoor_stat_landed`: the Dev's `stat_landed`, or `stat_native` where it has none, so a file's held writes land before
+its times are told ([[sub-kernel-ninep-dev9p]]); SEEK_END, a mapping's probe and the slow-file question ask `spoor_stat_native`, which lands nothing of the open's own.
+A failure of either is mapped as stalk's `err_code` maps it, so `fstat` and
 `stat` answer one object's failure alike: a -errno in [-4095,-2] crosses as
 itself, and anything else (a NULL `stat_native`, a Dev's flat -1, a server
 EPERM arriving as -1) reads -T_E_IO. The one exception is a Dev's -T_E_BADF,
@@ -2771,6 +2773,11 @@ or need hardware or a service: the hardware handles (irq_wait, mmio_map,
 dma_map, dma_segments, pci_info, burrow_from_hostmem), weft_map, mount,
 attach_9p and attach_9p_srv, srv_accept and srv_peer, the tty pair,
 walk_create and the create form of open. Those rest on the static check.
+
+**The two root calls.** `SYS_CHROOT` and `SYS_PIVOT_ROOT` are one body,
+`sys_new_root_for_proc(p, fd, pivot)`, over `sys_lookup_root_source`: the read
+right, a directory, and for one that is open its unopened form
+([[sub-kernel-territory]]).
 
 **Width audit round 1 append (2026-10-14).** `sys_lookup_root_source` (chroot,
 pivot_root) and `sys_resolve_dir_wr` (unlink, both rename directories) cast a

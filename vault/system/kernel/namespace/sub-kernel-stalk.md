@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/POUNCE-DESIGN.md", "docs/FID-LIFECYCLE-DESIGN.md", "docs/DISTRO.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-26
 ---
 ## Purpose
 
@@ -476,7 +476,9 @@ obligations:
 `clone_walk_zero` of the handle's walkable form, and for a union handle a point-only
 `union_snap`, so the whole union stays reachable from it. It resolves nothing, so it asks for no
 search permission and crosses no mount. SYS_SPAWN_FULL_ARGV makes a child's root with it
-([[sub-kernel-syscall-dispatch]]). It once was a lookup of ".", which did both: it refused a
+([[sub-kernel-syscall-dispatch]]), and SYS_CHROOT and SYS_PIVOT_ROOT the caller's own when they are
+given a directory that is open ([[sub-kernel-territory]]): resolution walks from the root itself,
+where a mount's opened source is copied at each crossing. It once was a lookup of ".", which did both: it refused a
 directory the spawner may not search, and dropped the `noexec` mark of a mount on it, because the
 child's root was then the mounted one (audit round 2, B2-2). Witnesses: `spawn_root.a_union`,
 `spawn_root.the_directory_itself`.
@@ -734,12 +736,15 @@ returning each walked component's full attributes. Then:
   cross-on-descent does the rest. A full BIND walk's leaf is exempt (the
   quarry/descent machinery owns it). A prefix re-walk that no longer matches (racing
   unlink/rename) fails `T_E_NOENT`, as a sequential racer would.
-- **A failed run**: NULL with a reason other than a miss or a caught note's `EINTR`,
-  on a run of more than one name, is taken one component at a time, whose X-checks come first. A server may
+- **A failed run**: NULL with a reason other than a miss or a caught note's `EINTR`
+  is taken one component at a time, whose X-checks come first. A run of one name too: the reason may be a
+  write-behind leg's, about a file that a mount covers or that this walk does not open. A server may
   answer a failure past its first name with an Rlerror for the whole op, as Stratum
   does for a mid-run EIO, and only the base was checked, so the reason would otherwise
   tell a caller with no search on `secret` that `secret/x` exists
-  (`stalk.fused_failure_keeps_the_x_gate`). A miss with a run of one is reported as it
+  (`stalk.fused_failure_keeps_the_x_gate`, for the cached open's reason too). The whole run goes that
+  way (`pounce_past`): a fused walk of what is left would ask for the same failure once for each name,
+  and a write-behind leg waits before it gives one (`stalk.a_failed_run_is_not_asked_again`). A miss with a run of one is reported as it
   stands. A caught note's `EINTR` names no component, and a step would walk again with
   the note claimed, so the resolution fails with it at once (M15 round 6 F4;
   `dev9p.m23_stalk_eintr_names_no_component`).
@@ -797,8 +802,9 @@ asynchronously) and falls back to the normal walk, whose split/cross machinery
 owns the crossing. A NULL return reveals nothing — the observable outcome
 is the normal path's — unless the Dev recorded why with `dev_walk_failed`:
 the resolver clears `walk_errno` before the call, and a NULL with it set fails
-the open with that errno (dev9p's holder leg, interrupted by a caught note or
-ended by a death, with the file's run still held; M15 round 5, R5b-F3).
+the open with that errno (dev9p's holder leg, interrupted by a caught note,
+ended by a death or left without room for the run, which is held still; M15 round 5, R5b-F3), but
+only EINTR does so at once: any other reason goes name by name first, as **A failed run** above.
 
 ### The final hop
 

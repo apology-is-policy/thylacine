@@ -180,8 +180,8 @@ fn read_file(path: &str, buf: &mut [u8]) -> Option<(u64, u64)> {
 ///   w4k    = 4 KiB next  -> INLINE->EXTENT transition = DIRECT bdev write
 ///   w64    = 64 B next   -> buffered insert (dirty-buffer cap test)
 ///   fsync  = drain-all retry (the failing op itself)
-///   readver= read of /thylacine-version (69 B inline -- no bdev; fails only
-///            on a wedge/session death)
+///   readver= the first 64 B of /thylacine-version. More than 100 bytes long it
+///            is an extent and not inline: a bdev read unless it is cached
 fn fingerprint(dir: &str) {
     let p = format!("{}/fsbench-fp.dat", dir);
     let mut line = String::from("fsbench: FP");

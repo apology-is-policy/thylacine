@@ -15,6 +15,8 @@ code:
   - tools/host-tests/joey-sysdisk.c
   - tools/test-joey-warden.py
   - tools/host-tests/joey-warden.c
+  - tools/test-joey-reaped.py
+  - tools/host-tests/joey-reaped.c
 audit: hard
 guarded-by: [inv-i28, inv-i45]
 validated-by: [prose, gate-smp, gate-interactive]
@@ -22,7 +24,7 @@ locks: []
 abis: []
 design: ["docs/reference/86-pouch-stratumd-boot.md (the 16c design section)"]
 created: 2026-08-02
-updated: 2026-12-28
+updated: 2026-12-29
 ---
 ## Session factory handoff
 
@@ -409,12 +411,15 @@ one that joey may look for no name in are a union all the same, and a directory 
 the pivot `sysdisk_bind` mounts them, parents first, and the initrd's `lib/` goes in front of `/lib` then.
 
 The mount is LOOSE, which is right for a disk that takes no writes. Its first check is the text of
-`/thylacine-version` on it against the initrd's: both have a number that was drawn for the bake. A step that
+`/thylacine-version` on it against the initrd's: both have a number that was drawn for the bake. The pool's has a line
+more (`pool_says`), so the pool in that disk's place, with that disk's key, is refused by a line of its own, before
+the pool's server is started. Before either server joey holds the two keys against each other (`disk_keys_check`) and
+wipes what it read: with one key for both, a copy of the system's disk could stand in the pool's place. A step that
 fails for the system's own disk ends the start with one line, `joey: the system's disk: <what> FAILED`.
 
 **A pool with nothing in it is filled at the first start** (`pool_fill`, `docs/SYSTEM-DISK-DESIGN.md` 7.2). An image for people has
 such a pool, and the Mac app makes one for each person ([[sub-mac-app-machine]]). joey does it between the two attaches and the plan above, on the bare
-tree, and only where there is a disk with the system's files: `/tmp`, `/lib/aurora`, `/thylacine-version` with the text of that disk, and
+tree, and only where there is a disk with the system's files: `/tmp`, `/lib/aurora`, `/thylacine-version` with the text of that disk and the pool's line, and
 `/var/lib/corvus/unfounded`, by which the first start asks for an owner. `/being-made` is made before all of it and taken away
 last, and a pool that has it is filled again: Stratum commits the whole pool up to one moment, so a cut leaves a pool that is empty, one with that
 name, or a whole one. The mark goes only into a directory of corvus's that has nothing else in it. A pool whose top cannot be read is taken for no new
@@ -742,7 +747,10 @@ login waited for the home's server, and joey for login. A server's end is said w
 happens. An orphan's line would fall into the middle of what somebody works on, so the first 32
 are kept and said at the session's end, and the rest are counted.
 
-Each reap prints one line. A pid
+Each reap prints one line, in one console write: whoever watched the same server says so in
+the same moment. While it came in pieces, the emulated Pi's log had the Warden's words inside
+("DAEMON EXITED: warden: lost cardfs", 2026-12-29), which reads as if the Warden had ended.
+`tools/test-joey-reaped.py` runs the three functions over a made-up wait, with 16 planted faults. A pid
 in the daemon registry is labelled `DAEMON EXITED`, a registry that overflowed
 is labelled UNKNOWN, and anything else is an adopted orphan; the kernel's
 adoption line (`proc: orphan pid=... name=...`) names which Proc it was. The

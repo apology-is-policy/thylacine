@@ -117,7 +117,8 @@ Pouch's 0065. Pouch's host checker parses the same values from this header.
 
 ## SYS_FSTAT answers an errno (2026-10-20, ERRORS.md ER-2)
 
-`SYS_FSTAT` (50; handle, stat_va) answers 0 or a -errno, where it answered a
+The times it tells of a file are those behind every byte that the open's writes took (S29-806): it asks the
+Dev's `stat_landed` where there is one. `SYS_FSTAT` (50; handle, stat_va) answers 0 or a -errno, where it answered a
 bare -1 for every refusal. A handle that names no Spoor (empty, closed, out of
 range, or another kind) is -EBADF, the answer `docs/ERRORS.md`'s table already
 gave it. A stat_va that is not user memory, or that faults during the copy-out,
@@ -1244,7 +1245,10 @@ directory fd opened before the swap can. Both refuse a non-directory with the
 flat -1 -- `SYS_CHROOT` newly (a bad pivot used to wedge resolution until the
 caller pivoted back; with the shed it would strip the table for good) -- and
 `SYS_PIVOT_ROOT` also refuses a caller with no current root, which is
-`SYS_CHROOT`'s to install. The `SYS_PWRITE` O_APPEND note changed with pouch
+`SYS_CHROOT`'s to install. Since 2026-12-26 both take a directory that is open
+for reading as well as an `O_PATH` one: the root is the same directory, not
+opened. Before, the call answered 0 and a 9P server refused every lookup from
+that root. The `SYS_PWRITE` O_APPEND note changed with pouch
 0040: ports pass the kernel's `OAPPEND` omode bit instead of emulating append
 with one seek at open.
 

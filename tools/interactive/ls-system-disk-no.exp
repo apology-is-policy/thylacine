@@ -6,11 +6,13 @@
 #   no pool  the machine has no pool. Its server would find the system's disk, and take it from its own.
 #   empty    the system's disk is nothing but zeros.
 #   other    it is a good disk of another build: the same one, with another /thylacine-version.
+#   pool     it says of itself what this build's pool does. So a pool in its place, with its key, is refused too.
+#   copy     the right one is there, and a copy of it is in the pool's place, with its key: a server would write to it.
 #
 # None of them writes to the pool, which may then be somebody else's: its server is started when the system's disk
 # has been compared. The last start is a good one, and writes to it: the look at the file's time can see that.
 #
-# Any image will do that has a system disk: nobody logs in.
+# Any image will do that has a system disk: nobody logs in. One for people asks for its owner where another offers a login.
 
 set ::env(THYLACINE_ACCEL) hvf
 
@@ -60,23 +62,59 @@ refused "empty" {its server ended before it served}
 
 file delete $made
 if {[catch {exec cp -c $system $made}]} { exec cp $system $made }
-set said [file join $dir system-disk.version]
-set f [open $said w]; puts $f "Thylacine of another day"; close $f
-set ::env(THYLACINE_POOL_KEY) [file join $::lc_repo build fixtures system-disk.key]
-if {[catch {exec -ignorestderr [file join $::lc_repo tools pool-edit.sh] $made "write /thylacine-version $said" 2>@1} out]} { lc_fail "the copy could not be changed: $out" }
-unset ::env(THYLACINE_POOL_KEY)
+set said [file join $dir system-disk.said]      ;# by hand $dir is build/fixtures, which has a system-disk.version
+proc says {text} {
+    global said made
+    set f [open $said w]; puts $f $text; close $f
+    set ::env(THYLACINE_POOL_KEY) [file join $::lc_repo build fixtures system-disk.key]
+    if {[catch {exec -ignorestderr [file join $::lc_repo tools pool-edit.sh] $made "write /thylacine-version $said" 2>@1} out]} { lc_fail "the copy could not be changed: $out" }
+    unset ::env(THYLACINE_POOL_KEY)
+}
+says "Thylacine of another day"
 refused "other" {it is of another build than this kernel's files}
+
+set f [open [file join $::lc_repo build fixtures system-disk.version]]; set its [read -nonewline $f]; close $f
+says "$its\nThis is the pool of that build."
+refused "pool" {it is the pool, so the two disks may have each other's place}
 
 file delete $made $said
 
+# The archive is the build's, with the one key written over the other: both have one length. Of the copy the look at the
+# file's time is asked, as of the pool.
+set copy [file join $dir system-disk.copy.img]
+set ramfs [file join $dir system-disk.copy.cpio]
+foreach {from to} [list $system $copy [file join $::lc_repo build ramfs.cpio] $ramfs] {
+    file delete $to
+    if {[catch {exec cp -c $from $to}]} { exec cp $from $to }
+    file attributes $to -permissions 0600
+}
+set over {import sys
+old, new = (open(f, "rb").read() for f in sys.argv[2:])
+with open(sys.argv[1], "r+b") as archive:
+    has = archive.read()
+    assert len(old) == len(new) and old != new and has.count(old) == 1, "the pool's key is not in the archive once"
+    archive.seek(has.index(old)); archive.write(new)}
+set keys [file join $::lc_repo build fixtures]
+if {[catch {exec python3 -B -c $over $ramfs $keys/system.key $keys/system-disk.key 2>@1} out]} { lc_fail "no archive with one key for both: $out" }
+set own $pool
+set pool $copy
 set ::env(THYLACINE_SYSTEM_IMG) $system
+set ::env(THYLACINE_POOL_IMG) $copy
+set ::env(THYLACINE_RAMFS_CPIO) $ramfs
+refused "copy" {the pool has the same key, so it may be the same disk}
+unset ::env(THYLACINE_RAMFS_CPIO)
+set pool $own
+set ::env(THYLACINE_POOL_IMG) $pool
+file delete $copy $ramfs
+
 set written [file mtime $pool]
 lc_boot
 set timeout $lc_boot_timeout
 expect {
     -re {joey: the system's disk: [^\r\n]* FAILED[\r\n]} { lc_fail "a good disk is refused: [string trim $expect_out(0,string)]" }
-    -ex "Thylacine login: " { lc_step "the good disk starts" }
-    timeout                 { lc_fail "no login within ${lc_boot_timeout}s with the good disk" }
+    -ex "Thylacine login: "             { lc_step "the good disk starts, and a login is offered" }
+    -ex "This system has no owner yet." { lc_step "the good disk starts, and an owner is asked for" }
+    timeout                 { lc_fail "neither a login nor the questions within ${lc_boot_timeout}s with the good disk" }
     eof                     { lc_fail "qemu exited before the login with the good disk" }
 }
 lc_cut_power "good"

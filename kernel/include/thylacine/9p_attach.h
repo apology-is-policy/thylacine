@@ -298,6 +298,9 @@ int p9_attached_defer_clunk(struct p9_attached *a, u32 fid);
 struct p9_close_job {
     int  (*run)(struct p9_close_job *job, struct p9_client *c, u32 fid);
     void (*release)(struct p9_close_job *job);
+    // It stands in its session's queue: stored under the closer lock, so what is queued by
+    // whoever has seen it is behind it. Its maker clears it.
+    bool   queued;
 };
 
 // p9_attached_defer_clunk with a job that runs before the Tclunk. On -1 the
@@ -321,6 +324,10 @@ u64 p9_attached_closes_owed(struct p9_attached *a);
 // nothing a closer waits for.
 int p9_attached_closes_wait(struct p9_attached *a, u64 upto);
 
+// For who waits, in naps, for what a closer carries: a spare whose thread found no memory is
+// tried again. No close that comes and no closer that finishes may be there to do it.
+void p9_closers_look(void);
+
 // Print `9p: close: clunk of fid N refused rc R` and count it. Only for a fid
 // that stays live on a live session: tools/test.sh fails on the line.
 void p9_clunk_refused(u32 fid, int rc);
@@ -334,8 +341,9 @@ void p9_clunk_refused_quiet_for_test(bool quiet);
 // run never reached a live server, so bytes write() reported written are lost.
 void p9_close_flush_failed(u32 fid, int rc);
 
-// A job alone lost a run past the file's last close: print that line and count
-// it as a job error, since closer_serve cannot tell. Holds no lock.
+// A run was lost past its open's last close, by a job alone or by another open's
+// operation: print that line and count it as a job error, since closer_serve cannot
+// tell. Holds no lock.
 void p9_close_job_lost(u32 fid, int rc);
 
 // Print `9p: close: unlock of fid N failed rc R` and count it: a close's unlock

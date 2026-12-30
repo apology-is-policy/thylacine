@@ -566,7 +566,8 @@ fullscreen (UTM toggles `presentationOptions` around its fullscreen space,
 kCGHIDEventTap, ...)` (`qemu-10.1:ui/cocoa.m:744`) and needs Input Monitoring/Accessibility
 -- the tree records "macOS asks once for Accessibility permission for QEMU"
 (`tree:tools/run-vm.sh:417-428`). Spotlight (Cmd-Space) and screenshot chords stay with the
-system unless the user grants that permission (optional "full grab" setting).
+system unless the user grants that permission (optional "full grab" setting). (As built the app asks
+for no permission: a switch in the View menu has macOS leave them alone, M-9.)
 
 ### 3.8 The HVF-only user-facing bugs in the tree
 
@@ -1881,12 +1882,25 @@ keyboard's are). Command-H, Command-` and Shift-Command-Q reach the machine, eac
 once, and macOS shows nothing. With the app's part taken out Command-` and Shift-Command-Q never
 arrive, and Shift-Command-Q brings the question to log out. No permission is asked for and no
 presentation option is set. Command-Tab, Command-Space and Shift-Command-3 to 5 are taken by macOS
-before any app has them.
+before any app has them, unless the person has them sent to the guest (below).
 **Ran 2026-12-28, with a menu of the app's open** (the same Macs, the menu opened by macOS's own keys
 for it). Command-J does not reach the machine. Shift-Command-Q does not either: it closes the menu and
 macOS asks whether to log out, as over any app. The keys after it are the guest's again. A chord held
 for four repeats is one press. Not in this: a repeat from a keyboard that is held by hand, and full
 screen.
+**Ran 2026-12-29, View > Send Mac Shortcuts to Thylacine** (the same Macs and hand; vote M156). The
+switch rests on `CGSSetGlobalHotKeyOperatingMode`, a call that is not in macOS's headers and that SDL
+makes too. With it off Command-Space opens Spotlight. With it on Command-Tab, Command-Space,
+Shift-Command-4 and Control-Up reach the machine, each key once, and nothing of macOS's shows. What
+the call sets holds for the whole Mac: in a program that never takes it back, Command-Space does
+nothing even with Finder in front (measured 2026-12-27). So the app has it in force only while its
+window has the keys, and with Finder in front Spotlight opens again. An app whose main thread hangs
+does not hear that another has come to the front; a thread beside it gives macOS its shortcuts back
+after 3 s, and when the app answers again they are the guest's again. An app that is killed (SIGKILL)
+leaves nothing: Spotlight opens. The mode is the one that leaves macOS the shortcuts for
+accessibility; the one that takes those as well does the same for these keys. Not in this: an app
+that is stopped whole (a debugger, SIGSTOP), which leaves the Mac without its shortcuts until it goes
+on or is ended, and whether Option-Command-Escape opens its window while the switch is on.
 
 M-10 **Suspend/resume and sleep.** `migrate "exec:cat > state"` under the in-kernel GIC
 (vGIC vmstate), `-incoming` restore; the guest's monotonic and wall clocks before/after a

@@ -141,9 +141,11 @@ def maps(b, out, option="-ffile-prefix-map="):
 
 
 def writers(sh):
-    """[(how the path of a write into the pool begins, what the build asks before it)], by the script's indentation."""
+    """[(how the path of a write into the pool begins, what the build asks before it)], by the script's indentation. Where
+    a loop's variable stands behind the first of it, one for each of the loop's words."""
     asked, found = [], []
-    for line in re.sub(r"(?m)\s*\\\n\s*|\s+#.*$", " ", cut(sh, "\npopulate_stratum_pool() {", "\n}\n")).splitlines():
+    lines = re.sub(r"(?m)\s*\\\n\s*|\s+#.*$", " ", cut(sh, "\npopulate_stratum_pool() {", "\n}\n")).splitlines()
+    for at, line in enumerate(lines):
         if m := re.match(r" *if (.*); then *$", line):
             asked.append(m.group(1))
         elif re.match(r" *else *$", line):
@@ -152,8 +154,12 @@ def writers(sh):
             raise SystemExit(f"test-builder-paths.py: not known: {line.strip()}")
         elif re.match(r" *fi *$", line):
             asked.pop()
-        elif m := re.search(r'\bpool_(?:write|put "[^"]*") "?(/[^" $]*)', line):
-            found.append((m.group(1), list(asked)))
+        elif m := re.search(r'\bpool_(?:write|put "[^"]*") "?(/[^" $]*)(?:\$(\w+))?', line):
+            words = words_of(m.group(2), lines, at, None) if m.group(2) else [""]
+            if words is None or "x" in words:
+                words = [""]
+            # A bare "/", which every path begins with, says nothing about any of them.
+            found.extend((m.group(1) + word, list(asked)) for word in words if m.group(1) + word != "/")
     return found
 
 
@@ -417,6 +423,9 @@ def cases(files):
         ("a program that people are to have and that is not there", sorted_out("ON", ["bin/probe"], 1, [])),
         ("a file that people are to have and that is not there", single("ON", "echo a | pool_write /thylacine-version", 1, theirs[1:], "", "people are to have")),
         ("the same, for a developer's pool", single("OFF", "echo a | pool_write /thylacine-version", 0, [both[0], both[2]], "")),
+        ("a developer's pool says that it is one, and the system's disk does not",
+         single("OFF", 'echo word | pool_write /thylacine-version; for d in pool system; do sed "s/^/$d: /" "$DISKS/$d/thylacine-version"; done; echo ALL', 0, [both[0], both[2]], "",
+                "pool: word\npool: This is the pool of that build.\nsystem: word\nALL\n")),
         ("a developer keeps it", sorted_out("OFF", ["bin/cat", "bin/probe"], 0, ["bin/cat", "bin/probe"])),
         ("a program nobody has decided on", sorted_out("OFF", ["bin/cat", "bin/new", "bin/probe"], 1, ["bin/cat", "bin/new", "bin/probe"])),
         ("a developer's pool says nothing of it", single("OFF", gone, 0, both, "")),
@@ -526,6 +535,9 @@ MUTANTS = [  # (name, which file, from, to, the case that is meant)
     ("the notes of the build before are still there", "sh", '    : > "$BUILD_DIR/people-met"', '    printf "/lib/\\n/version\\n" > "$BUILD_DIR/people-met"', "a file that people are to have and that is not there"),
     ("what is new passes in the pool", "people", "    if new:\n        return unknown(new)\n    if people and out:", "    if people and out:", "a file nobody has decided on"),
     ("and in the ramfs", "people", "    if new:\n        return unknown(new)\n    if people:", "    if people:", "a program nobody has decided on"),
+    ("a developer's pool does not say that it is one", "sh", '== "write /thylacine-version pool" ]]', '== "write /thylacine-version none" ]]', "a developer's pool says that it is one, and the system's disk does not"),
+    ("the system's disk says it too", "sh", '[[ "$1 $path $d" == "write /thylacine-version pool" ]]', '[[ "$1 $path" == "write /thylacine-version" ]]', "a developer's pool says that it is one, and the system's disk does not"),
+    ("joey's line has another name", "usr/joey/joey.c", 'pool_says[] = "', 'pool_said[] = "', "a developer's pool says that it is one, and the system's disk does not"),
     ("the kernel is not looked at", "sh", '    no_builder_paths "the kernel" "$KERNEL_BUILD/thylacine.bin" || exit 1\n', "", "the kernel is looked at, and next said whom it is for"),
     ("the ramfs is not looked at", "sh", LOOK_AT_THE_RAMFS, "", "the ramfs is sorted, looked at, and next packed"),
     ("the record names the disk of the bake before", "sh", '< "$fixtures/system-disk.version.new" | cut', '< "$fixtures/system-disk.version" | cut', "the record names the disk that it is about"),

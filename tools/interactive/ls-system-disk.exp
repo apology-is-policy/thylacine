@@ -86,6 +86,7 @@ log_in
 set its [profile "boot 1"]
 if {$its ni {LEGACY INSTRUMENT}} { lc_fail "the system's $F is one of two words, and not $its" }
 lc_run_expect "ls /manual" "02-first-start"
+lc_run_expect "tail -n 1 /thylacine-version | tr a-z A-Z" "THIS IS THE POOL OF THAT BUILD."
 foreach dir {/lib/halcyon /manual} {
     lc_run_expect "echo mine > $dir/mine; echo word-\$status | tr a-z A-Z" "WORD- 1"
 }

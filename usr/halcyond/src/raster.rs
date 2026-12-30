@@ -2311,7 +2311,7 @@ mod tests {
             .chain(cornucopia::SCALE_ADVANCES.iter())
         {
             assert!(cornucopia::Atlas::is_baked(*a), "adv {a} is a bake");
-            let atlas = cornucopia::Atlas::for_advance(*a);
+            let atlas = cornucopia::Atlas::scaled(*a);
             let (h, base, em) = f.mono_cell(*a).expect("a cell at every baked advance");
             assert_eq!(atlas.cell_w() as i32, *a as i32, "adv {a}: cell_w IS the advance");
             assert_eq!(h, atlas.cell_h() as i32, "adv {a}: cell_h");
