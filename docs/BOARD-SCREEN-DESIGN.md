@@ -1,7 +1,7 @@
 # The board's text on a monitor
 
-2026-12-30, Leda; reviewer Astra (Yap 1822 to 1833, in the text). **A proposal: nothing is built, and the operator has not voted.** The look at the unit
-with an ordinary Linux card is done (8).
+2026-12-30, Leda; reviewer Astra (Yap 1822 to 1833 and 1892, in the text). **Voted by the operator on 2026-12-30 (votes 55 to 57, section 9); nothing is built yet.** The look at
+the unit with an ordinary Linux card is done (8).
 
 ## 1. What it is for
 
@@ -32,7 +32,7 @@ Output only. It is the console's mirror, not a second console: nothing is typed 
 | B. a program over the span | what programs print, and what they are given | user space | a call that hands out the kernel's record, and the span |
 | C. Aurora over the span | a session | user space | the scanout half of a display server; Astra's panel driver gives the same later |
 
-**A is what I propose.** A first start fails before user space, or by ending it, and B and C are dark exactly then. C is the way for a
+**A it is (vote 55).** A first start fails before user space, or by ending it, and B and C are dark exactly then. C is the way for a
 session on a monitor and not in the way of A: it takes the display over (6).
 
 ## 4. What the kernel does
@@ -194,13 +194,15 @@ to make the count of displays come out right. Nothing shows that the line is nee
 **Not in the first `config.txt`** (Astra): `display_default_lcd=0`, which is for a Raspberry Pi touch display that was detected, and `hdmi_force_hotplug=1`, which makes up a monitor, so that a count of displays
 says nothing. The monitor is attached before the start. `hdmi_force_hotplug:0=1` only in a separate diagnostic, asked for, once the detection has been seen to fail.
 
-## 9. What the operator decides
+## 9. What the operator decided
 
-1. **Who draws:** the kernel, from its own record of what was printed (A in 3). Once it has a picture it keeps the display hardware until the machine is reset, so **in such a start the unit's own panel stays dark**: its driver
+On 2026-12-30, each as recommended. Refused: a program draws; the text whenever a monitor is connected; a start that always goes on, without the card.
+
+1. **Who draws (vote 55):** the kernel, from its own record of what was printed (A in 3). Once it has a picture it keeps the display hardware until the machine is reset, so **in such a start the unit's own panel stays dark**: its driver
    gets nothing (6).
-2. **When:** only when the card's boot settings ask for it, off by default. Whoever sees the monitor, or has a capture stick on the socket, sees all of it: what was printed before the picture was there, what programs print, and
+2. **When (vote 56):** only when the card's boot settings ask for it, off by default. Whoever sees the monitor, or has a capture stick on the socket, sees all of it: what was printed before the picture was there, what programs print, and
    the last words of a crash. No question for a secret on it may be believed (6). To be rid of it: take the word out of `cmdline.txt` and start again.
-3. **What a silent firmware costs, with that setting on.** A lost preflight question: that start goes on without the card, and this can happen with nothing on the monitor. A lost question for the picture, or a refused picture
+3. **What a silent firmware costs, with that setting on (vote 57).** A lost preflight question: that start goes on without the card, and this can happen with nothing on the monitor. A lost question for the picture, or a refused picture
    that was not surely given back: that start ends, because the monitor may then be showing memory of ours. A refused picture can take the firmware's own one away.
 
 ## Sources read
