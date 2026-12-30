@@ -187,6 +187,9 @@ for {set i 1} {$i <= 6} {incr i} {
     key "meta_l+n"
     new_shell "terminal $i of workspace 2's stack"
 }
+# The last shell left the bar on Ok, and it says nothing of a second one.
+type "false\n"
+bar_ended Err "workspace 2: the last terminal runs no command"
 type "halcyon layout save before2; grep 'stacked n=6' [saved before2]\n"
 bar_ended Ok "workspace 2 is not one stack of six, or did not save"
 lc_step "workspace 2: six terminals stacked over $rebuild_res, saved"

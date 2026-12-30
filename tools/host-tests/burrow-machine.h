@@ -237,8 +237,11 @@ struct page *alloc_user_pages_for(struct MemoryAccount *a, unsigned order, unsig
 #ifdef REAL_TABLES
 static void table_page_freed(const struct page *pg);
 #endif
+static void spare_page_goes(void);      // each fixture's own
 void free_pages(struct page *p, unsigned order) {
     const u32 at = (u32)(p - _g_struct_pages), n = 1u << order;
+    if (p->flags & PG_SPARE) spare_page_goes();
+    p->flags &= ~PG_SPARE;
 #ifdef REAL_TABLES
     if (!g_data[at]) table_page_freed(p);
 #endif

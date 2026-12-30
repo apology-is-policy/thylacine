@@ -18,7 +18,11 @@
 //   - a mapped image is an entry of the cache, or has somebody who pays for its pages;
 //   - at the end every file is closed, no image is cached, and no struct or page is left.
 //
-// One thread, no page tables, and no page of a file is ever read. Usage: SEED CALLS
+// The pages of the images that nobody uses are the ones counted as spare (capacity_spare_moved), all
+// of them and no other's, whoever comes, goes, reads a page or has the cache give some back.
+//
+// One thread and no page tables. A page is read into an image in the cache alone, whose pages no
+// space pays for. Usage: SEED CALLS
 
 #include "burrow-machine.h"
 #include <thylacine/dev.h>
@@ -113,7 +117,15 @@ u64  mmu_leaves_end(struct AddrSpace *as, u64 lo, u64 hi, struct leaf_budget *le
 long mmu_clear_user_range(struct AddrSpace *as, u64 lo, u64 hi, struct user_clear *c) { (void)c; return mmu_uninstall_user_range(as, lo, hi); }
 void mmu_clear_end(struct user_clear *c) { (void)c; }
 u64  mmu_reclaim_tables(struct AddrSpace *as, u64 lo, u64 hi, u32 steps) { FAIL("no table was kept"); }
-void capacity_set_reclaim(u32 (*fn)(u32)) { (void)fn; }
+static u32 (*g_pool_asks)(u32);
+static long long g_spare;
+static u64 g_read, g_given;
+void capacity_set_reclaim(u32 (*fn)(u32)) { g_pool_asks = fn; }
+void capacity_spare_moved(u32 was, u32 now) {
+    g_spare += (long long)now - was;
+    if (g_spare < 0) FAIL("less than nothing is spare");
+}
+static void spare_page_goes(void) { capacity_spare_moved(1, 0); }
 
 // ---- The calls ------------------------------------------------------------------------
 
@@ -173,6 +185,11 @@ static void dropped(const struct Burrow *v, enum burrow_hold at) {
     siblings(3, any_call);
 }
 
+static void spare_adds_up(void) {
+    const u32 idle = image_cache_idle_pages_for_test();
+    if (g_spare != idle) FAIL("%lld pages are counted as spare, and %u are", g_spare, idle);
+}
+
 static bool map(int space, struct Burrow *b, u64 length, u32 prot) {
     struct AddrSpace *as = g_proc[space]->as;
     u64 va = 0;
@@ -199,6 +216,7 @@ static void map_file(int space) {
     spoor_ref(fd);                      // the image takes this one
     struct Burrow *b = image_lookup_or_create(fd, 0, length, false, 1u << 20, as, false);
     if (!b) spoor_clunk(fd);
+    if (g_depth == 1) spare_adds_up();  // held and not mapped yet; deeper, another call is half done
     if (rnd(3)) {
         spoor_clunk(fd);
         fd = NULL;
@@ -296,6 +314,11 @@ static void pin(int space) {
         if (!v->burrow || v->burrow->type != BURROW_TYPE_FILE || rnd(9)) continue;
         burrow_ref(v->burrow);
         g_pin[q] = v->burrow;
+        const size_t at = rnd((u32)v->burrow->page_count);
+        if (v->burrow->cached && !burrow_file_slot_for_test(v->burrow, at)) {
+            burrow_file_install_page_for_test(v->burrow, at);
+            g_read++;
+        }
         break;
     }
     leave();
@@ -304,7 +327,7 @@ static void pin(int space) {
 static void any_call(void) {
     const int space = (int)rnd(SPACES);
     g_calls++;
-    switch (rnd(26)) {
+    switch (rnd(27)) {
     case 0: case 1:                 session_begin(); break;
     case 2:                         session_end((int)rnd(SESSIONS)); break;
     case 3: case 4: case 5: case 6: map_file(space); break;
@@ -313,6 +336,7 @@ static void any_call(void) {
     case 12: case 13:               fork_(space); break;
     case 14:                        if (rnd(4) == 0) exit_(space); break;
     case 22: case 23: case 24: case 25: name_gone(); break;
+    case 26:                        g_given += g_pool_asks(1 + rnd(6)); break;
     default:                        unmap(space); break;
     }
 }
@@ -330,6 +354,7 @@ static bool on_a_space(const struct Spoor *c) {
 
 // Between two calls. Forgets the files that are closed.
 static void look(void) {
+    spare_adds_up();
     for (int p = 0; p < SPACES; p++)
         for (const struct Vma *v = g_proc[p]->as->vmas; v; v = v->next)
             if (v->burrow && v->burrow->type == BURROW_TYPE_FILE && !v->burrow->cached && !v->burrow->payer_record)
@@ -398,7 +423,7 @@ int main(int argc, char **argv) {
     if (g_nused != pages)     FAIL("%u pages are left", g_nused - pages);
     const struct { const char *what; u64 n; } seen[] = {
         { "calls", g_calls }, { "gaps", g_gaps }, { "pauses of a copy", g_copies }, { "turns after a drop", g_after_drops }, { "waits for a copy", g_copy_waits }, { "deaths", g_died }, { "refusals", g_refused },
-        { "sessions", g_sessions }, { "images found", image_cache_hits_for_test() },
+        { "sessions", g_sessions }, { "pages read", g_read }, { "given back", g_given }, { "images found", image_cache_hits_for_test() },
         { "closed by a map", g_closed[MAP] }, { "by an unmap", g_closed[UNMAP] },
         { "by an exit", g_closed[EXIT] },
         { "by a fork that helped", g_closed[FORK] },    // what it took of another call's unmap

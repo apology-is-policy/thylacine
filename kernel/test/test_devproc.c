@@ -26,6 +26,7 @@
 #include "../../arch/arm64/halls.h"
 #include "../../arch/arm64/halls_symtab.h"
 #include "../../arch/arm64/kaslr.h"
+#include "../../arch/arm64/uart.h"
 #include "../../mm/phys.h"               // alloc_pages / free_pages
 #include "../../mm/slub.h"               // kmalloc -- the ns windows test's buffers
 
@@ -452,25 +453,65 @@ static struct cpu_run_reading cpu_run_read(struct Thread *t) {
     return r;
 }
 
+// What came of a window. Whatever breaks one ends in a switch and a new slice, so the
+// times tell the causes apart; `hole` is the longest this thread went without a look at
+// the clock. Nothing of its own band takes the CPU from it before its slice is spent, and
+// three ticks are half a slice: a window of the usual 3 ms was broken by a thread of a
+// higher band. In a longer one the slice was spent: by a host that had the CPU stopped if
+// the hole is long, by interrupts if it is short.
+struct cpu_run_window { u64 took_ns, hole_ns; u32 ticks, switches; bool new_slice; };
+static void cpu_run_say(u32 n, const struct cpu_run_window *w) {
+    uart_puts("\n    window ");        uart_putdec(n);
+    uart_puts(": ");                   uart_putdec(w->ticks);
+    uart_puts(" ticks in ");           uart_putdec(w->took_ns / 1000u);
+    uart_puts(" us, longest hole ");   uart_putdec(w->hole_ns / 1000u);
+    uart_puts(" us, switches ");       uart_putdec(w->switches);
+    uart_puts(w->new_slice ? ", a new slice" : ", the same slice");
+}
+
 void test_proc_cpu_ns_running_thread(void) {
     struct Thread *t = current_thread();
     TEST_ASSERT(t != NULL, "current thread present");
     _Static_assert(THREAD_SLICE_NS > 3 * SCHED_TICK_NS, "three ticks fit inside one slice");
     struct cpu_run_reading a = { 0 }, b = { 0 };
+    struct cpu_run_window seen[8];
     bool judged = false;
     // A wake that displaces this thread mid-window would charge it at the
     // switch and prove nothing, so only a window with no switch in it counts, nor
-    // a new slice, which this thread alone here gets without one.
-    for (int attempt = 0; attempt < 8 && !judged; attempt++) {
+    // a new slice. How many it takes is not this test's matter: a host that stops the
+    // CPU every few ms breaks any number in a row, so there is a limit, which leaves
+    // such stops out, and no count. What was broken is said, or something of ours that
+    // takes the CPU all the time would pass unseen.
+    struct test_limit limit = test_limit(1000ull * 1000ull * 1000ull);
+    u32 windows = 0;
+    while (!judged && test_limit_left(&limit)) {
         sched();                              // a fresh slice and a fresh stamp
         a = cpu_run_read(t);
         u64 cap = a.now + 500ull * 1000ull * 1000ull;
-        u64 first = timer_get_ticks();
-        while (timer_get_ticks() - first < 3 && timer_now_ns() < cap) { }   // keep the CPU
+        u64 first = timer_get_ticks(), look = a.now, hole = 0;
+        while (timer_get_ticks() - first < 3 && look < cap) {   // keep the CPU
+            const u64 now = timer_now_ns();
+            if (now - look > hole) hole = now - look;
+            look = now;
+        }
         b = cpu_run_read(t);
-        judged = timer_get_ticks() - first >= 3 && b.nsched == a.nsched && b.key == a.key;
+        struct cpu_run_window *w = &seen[windows++ % 8u];
+        w->took_ns   = b.now - a.now;
+        w->hole_ns   = hole;
+        w->ticks     = (u32)(timer_get_ticks() - first);
+        w->switches  = (u32)(b.nsched - a.nsched);
+        w->new_slice = b.key != a.key;
+        judged = w->ticks >= 3 && w->switches == 0 && !w->new_slice;
     }
-    TEST_ASSERT(judged, "one window in eight took three ticks without a switch");
+    const u32 broken = windows - (judged ? 1u : 0u);
+    if (broken >= 2u) {
+        uart_puts("BROKEN-WINDOWS(");
+        uart_putdec(broken);
+        uart_puts(")");
+        for (u32 i = broken > 7u ? broken - 7u : 0u; i < broken; i++) cpu_run_say(i, &seen[i % 8u]);
+        uart_puts("\n    ");
+    }
+    TEST_ASSERT(judged, "a window of three ticks went by without a switch");
     u64 gained = b.run_ns - a.run_ns;
     TEST_ASSERT(gained > 0, "a thread that kept its CPU across three ticks was charged");
     TEST_ASSERT(gained == b.stamp - a.stamp,

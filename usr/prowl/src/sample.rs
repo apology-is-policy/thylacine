@@ -153,14 +153,16 @@ fn field_u64_padded(s: &str, key: &str) -> Option<u64> {
 // Every number is a kernel counter; the only arithmetic here is none.
 // ============================================================================
 
-/// The three /ctl/memory lines the meter shows (kernel/devctl.c format_memory
+/// The /ctl/memory lines the meter shows (kernel/devctl.c format_memory
 /// also prints total, reserved and reserve), all in pages: `pool` is what user
-/// address spaces may hold together, `charged` what they hold now, `free` the
-/// physical allocator's count. The meter is charged over pool.
+/// address spaces may hold together, `charged` what they hold now, `spare` the
+/// part of it that a cache gives back when a program asks, `free` the
+/// physical allocator's count. The meter is charged less spare, over pool.
 pub struct MemRow {
     pub free: u64,
     pub pool: u64,
     pub charged: u64,
+    pub spare: u64,
 }
 
 /// Parse /ctl/memory. None when the `pool:` line is absent (an empty read).
@@ -169,6 +171,7 @@ pub fn parse_memory(text: &str) -> Option<MemRow> {
         free: field_u64_padded(text, "free:").unwrap_or(0),
         pool: field_u64_padded(text, "pool:")?,
         charged: field_u64_padded(text, "charged:").unwrap_or(0),
+        spare: field_u64_padded(text, "spare:").unwrap_or(0),
     })
 }
 

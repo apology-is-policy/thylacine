@@ -17,7 +17,8 @@ STAMP="$TMP/stamp"; : > "$STAMP"
 # clean: cfg, expected distinct states ("-" = do not pin)
 CLEAN="pressure:3393219
 pressure_beside:2154388
-pressure_levels:3798612"
+pressure_levels:3798612
+pressure_spare:13487500"
 
 # red: cfg, invariant that must be the one reported ("~Name" = a temporal
 # property, which TLC reports in its own words)
@@ -28,7 +29,10 @@ pressure_looks_first_buggy:NothingMissed
 pressure_quiet_judge_buggy:NothingMissed
 pressure_blind_clear_buggy:NothingMissed
 pressure_tells_first_buggy:NothingMissed
-pressure_no_due_buggy:NothingMissed"
+pressure_no_due_buggy:NothingMissed
+pressure_spare_quiet_buggy:NothingMissed
+pressure_reads_first_buggy:NothingMissed
+pressure_quiet_last_buggy:NothingMissed"
 
 run() {  # $1 = cfg basename -> sets RC, LOG and GOT (distinct states)
     LOG="$TMP/$1.log"
