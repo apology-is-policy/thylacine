@@ -256,6 +256,14 @@ void free_pages(struct page *p, unsigned order) {
     if (g_data[at]) cost(FREED);
     g_data[at] = false;
 }
+void free_pages_in_turns(struct page *p, unsigned order) { free_pages(p, order); }
+// Not wiped by the kernel, so it holds what it was handed out with: zeros, or here what no caller may count on.
+void free_pages_unwritten(struct page *p, unsigned order) {
+    for (u32 k = 0; k < 1u << order; k++)
+        for (u32 i = 0; i < PAGE_SIZE / sizeof(u64); i++)
+            if (words(p + k)[i] != 0 && words(p + k)[i] != 0xAAAAAAAAAAAAAAAAull) FAIL("page %u goes back unwiped and was written to", (u32)(p + k - _g_struct_pages));
+    free_pages(p, order);
+}
 // What a commit pays for ahead: `n` pages in one step, and then each as it is fetched.
 static u64 g_paid;                      // paid for, and not fetched yet
 static u64 g_payments, g_fetched;

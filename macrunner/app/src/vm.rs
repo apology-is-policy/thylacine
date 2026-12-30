@@ -191,6 +191,8 @@ impl Machine {
                 .iter()
                 .map(|_| format!("thylacine.system-disk={SYSTEM_SLOT}")),
         );
+        // The guest asks nobody for a Mac's keyboard layout without this word.
+        words.extend(self.line.iter().map(|_| "thylacine.keymap=mac".into()));
         // Apple's interrupt controller has no ITS, so QEMU gives the machine a v2m frame.
         words.push("thylacine.msi".into());
         words.extend(self.words.iter().cloned());
@@ -282,6 +284,29 @@ mod tests {
         assert_eq!(count("thylacine.virtio-pci-gpu"), 1);
         assert_eq!(count("thylacine.virtio-pci-serial"), 1);
         assert_eq!(declared("virtserialport,chardev=mac"), None);
+    }
+
+    #[test]
+    fn a_machine_with_a_line_to_the_mac_says_so_and_no_other_does() {
+        let mut m = machine();
+        let told = |m: &Machine| {
+            let args = m.argv();
+            let words = of(&args, "-append")[0].split(' ');
+            words
+                .filter(|w| w.starts_with("thylacine.keymap="))
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        assert!(m.line.is_some());
+        assert_eq!(told(&m), ["thylacine.keymap=mac"]);
+        m.words.push("thylacine.keymap=cz".into());
+        assert_eq!(
+            told(&m),
+            ["thylacine.keymap=mac", "thylacine.keymap=cz"],
+            "a test's word is the last"
+        );
+        (m.line, m.words) = (None, vec![]);
+        assert!(told(&m).is_empty());
     }
 
     #[test]

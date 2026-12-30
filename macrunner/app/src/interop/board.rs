@@ -1,9 +1,12 @@
-// The one thread that waits for the pasteboard's text.
+// The two threads that wait for the pasteboard: one for its text and one for its change count.
 //
 // A text may be long in coming, since macOS may ask the person before it gives one, and a Mac program
 // may not bring what it promised. No session waits for that, and what several ask for is asked once.
+// A count needs nobody and takes some microseconds, so a session waits for it, but not for long: when
+// the process that says it stands, the folders of the session must not stand with it.
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use std::{mem, thread};
 
 use ninep::{E_FBIG, E_IO};
@@ -132,12 +135,101 @@ fn serve(pasteboard: Arc<dyn Pasteboard>, max: usize, shared: &Shared) {
     }
 }
 
+/// How long a session waits for a count.
+const SOON: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct Counting {
+    begun: bool,
+    closed: bool,
+    /// How many have asked, and how many of them the last count is for.
+    asked: u64,
+    answered: u64,
+    count: i64,
+    /// Since when the pasteboard is being asked.
+    stands: Option<Instant>,
+}
+
+/// The pasteboard's change count, for the sessions.
+pub struct Counts {
+    pasteboard: Arc<dyn Pasteboard>,
+    soon: Duration,
+    counting: Arc<(Mutex<Counting>, Condvar)>,
+}
+
+impl Drop for Counts {
+    fn drop(&mut self) {
+        lock(&self.counting.0).closed = true;
+        self.counting.1.notify_all();
+    }
+}
+
+fn lock(counting: &Mutex<Counting>) -> MutexGuard<'_, Counting> {
+    counting.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Counts {
+    pub fn new(pasteboard: Arc<dyn Pasteboard>) -> Counts {
+        Counts {
+            pasteboard,
+            soon: SOON,
+            counting: Arc::default(),
+        }
+    }
+
+    /// The pasteboard's change count as it is after this call. 0 when it is not known or does not come soon,
+    /// and at once while a question has stood for so long.
+    pub fn count(&self) -> i64 {
+        let begun = Instant::now();
+        let mut c = lock(&self.counting.0);
+        if !c.begun {
+            let (pasteboard, counting) = (self.pasteboard.clone(), self.counting.clone());
+            let thread = thread::Builder::new()
+                .name("mac line count".into())
+                .spawn(move || count(&*pasteboard, &counting));
+            if thread.is_err() {
+                return 0;
+            }
+            c.begun = true;
+        }
+        c.asked += 1;
+        let mine = c.asked;
+        self.counting.1.notify_all();
+        while c.answered < mine {
+            let since = c.stands.map_or(begun, |stands| stands.min(begun));
+            let left = self.soon.saturating_sub(since.elapsed());
+            if left.is_zero() {
+                return 0;
+            }
+            let wait = self.counting.1.wait_timeout(c, left);
+            c = wait.unwrap_or_else(|e| e.into_inner()).0;
+        }
+        c.count
+    }
+}
+
+fn count(pasteboard: &dyn Pasteboard, (counting, more): &(Mutex<Counting>, Condvar)) {
+    let mut c = lock(counting);
+    while !c.closed {
+        if c.answered == c.asked {
+            c = more.wait(c).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        let asked = c.asked;
+        c.stands = Some(Instant::now());
+        drop(c);
+        let count = catch_unwind(AssertUnwindSafe(|| pasteboard.count())).unwrap_or(0);
+        c = lock(counting);
+        (c.answered, c.count, c.stands) = (asked, count, None);
+        more.notify_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::snarf::MemoryPasteboard;
     use super::*;
     use std::sync::mpsc::{channel, Receiver, Sender};
-    use std::time::{Duration, Instant};
 
     #[test]
     fn the_thread_ends_with_its_board() {
@@ -279,5 +371,98 @@ mod tests {
         assert!(!board.forget(2, 3), "it was answered");
         assert_eq!(*pb.given_up.lock().unwrap(), [1]);
         assert_eq!(*pb.put.lock().unwrap(), [1, 2]);
+    }
+
+    /// A pasteboard whose count comes when a test says it, and how often it was asked for.
+    struct Counted {
+        asked: Mutex<u64>,
+        says: Mutex<Receiver<i64>>,
+    }
+
+    impl Pasteboard for Counted {
+        fn text(&self, _: usize, _: u64) -> Result<Vec<u8>, u32> {
+            Err(E_IO)
+        }
+        fn count(&self) -> i64 {
+            *self.asked.lock().unwrap() += 1;
+            let says = self.says.lock().unwrap();
+            says.recv_timeout(LONG).unwrap()
+        }
+        fn set_text(&self, _: &[u8]) -> bool {
+            true
+        }
+    }
+
+    const LONG: Duration = Duration::from_secs(60);
+
+    fn counted(soon: Duration) -> (Arc<Counted>, Counts, Sender<i64>) {
+        let (say, says) = channel();
+        let (asked, says) = (Mutex::new(0), Mutex::new(says));
+        let pb = Arc::new(Counted { asked, says });
+        let mut counts = Counts::new(pb.clone());
+        counts.soon = soon;
+        (pb, counts, say)
+    }
+
+    #[test]
+    fn a_count_is_from_after_the_question_and_those_who_wait_have_one() {
+        let (pb, mut counts, say) = counted(LONG);
+        let asked = |n| until("it is asked", || lock(&counts.counting.0).asked == n);
+        thread::scope(|s| {
+            let first = s.spawn(|| counts.count());
+            until("the first is put", || *pb.asked.lock().unwrap() == 1);
+            let later = [(); 5].map(|()| s.spawn(|| counts.count()));
+            asked(6);
+            say.send(5).unwrap();
+            assert_eq!(first.join().unwrap(), 5);
+            say.send(6).unwrap();
+            assert_eq!(later.map(|t| t.join().unwrap()), [6; 5]);
+        });
+        assert_eq!(*pb.asked.lock().unwrap(), 2);
+        // What a question ends in is nobody else's: it is 0, and the next one is put.
+        drop(say);
+        counts.soon = Duration::from_secs(5);
+        assert_eq!([counts.count(), counts.count()], [0, 0]);
+        assert_eq!(*pb.asked.lock().unwrap(), 4);
+        let have = Arc::strong_count(&pb);
+        assert_eq!(have, 3, "the test, the counts and their thread");
+        drop(counts);
+        until("the thread ends", || Arc::strong_count(&pb) == 1);
+    }
+
+    #[test]
+    fn a_count_that_stands_is_waited_for_once() {
+        let soon = Duration::from_secs(1);
+        let (pb, counts, say) = counted(soon);
+        let begun = Instant::now();
+        assert_eq!(counts.count(), 0);
+        assert!(begun.elapsed() >= soon);
+        // Those who come while it stands do not wait, however many they are.
+        let begun = Instant::now();
+        assert_eq!([(); 50].map(|()| counts.count()), [0; 50]);
+        assert!(begun.elapsed() < soon, "{:?}", begun.elapsed());
+        assert_eq!(*pb.asked.lock().unwrap(), 1);
+        // One that came late is nobody's, and one more is put for all of them.
+        say.send(7).unwrap();
+        until("the next is put", || *pb.asked.lock().unwrap() == 2);
+        say.send(8).unwrap();
+        until("all are answered", || {
+            let c = lock(&counts.counting.0);
+            c.answered == c.asked && c.stands.is_none()
+        });
+        say.send(9).unwrap();
+        assert_eq!(counts.count(), 9);
+        // Whoever comes when it has stood for a while waits for the rest of that time.
+        let begun = Instant::now();
+        thread::scope(|s| {
+            let first = s.spawn(|| counts.count());
+            until("it is put", || *pb.asked.lock().unwrap() == 4);
+            thread::sleep(soon * 3 / 4);
+            assert_eq!(counts.count(), 0);
+            assert!(begun.elapsed() < soon * 7 / 4, "{:?}", begun.elapsed());
+            assert_eq!(first.join().unwrap(), 0);
+        });
+        say.send(0).unwrap();
+        say.send(0).unwrap();
     }
 }
