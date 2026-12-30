@@ -1627,6 +1627,7 @@ ballast is whole, and if not it gives up what it can and asks for what is missin
     alloc::ballast_used() -> bool         // some of it lacks
     alloc::ballast() -> usize             // the bytes of it that are there
     alloc::spare_vec(n) -> Option<Vec<T>> // for what the program can do without: never from the ballast
+    alloc::ballast_holds(bytes) -> bool   // whether what is there of it is enough for a block of `bytes`
 
 ### Halcyon
 
@@ -1639,17 +1640,17 @@ them. A page that a running program maps is not taken back. The stack of its ser
 when the thread is made, as that of any `service_worker` is: 128 KiB, or no thread.
 
 The session lays in a byte and a half for each pixel of the display at the start, at least 2 MiB, so that a frame of all its
-tiles fits with a colour for every letter, however narrow the letters are, and looks at the ballast once in each turn of its loop. When some of it is used:
+tiles fits with a colour for every letter, however narrow the letters are, and as much again for a reader (below). It looks at the ballast once in each turn of its loop. When some of it is used:
 
 1. The caches go, as for a warning (section 19).
 2. What it lacks is asked for, after 10 ms, 20 ms and so on up to every two seconds, and at once when the account's
    level falls, as soon as there is room for it: another program of the account may have that room next. The shortage
-   is over only when there is room for it twice, what is there of it included: with less, the caches that fill again would have
+   is over only when there is room for it and for a frame's part more, what is there of it included: with less, the caches that fill again would have
    it used at once. That holds for one that a trim has filled again too.
 3. Until then histories and images do not grow: each takes the size it has as its bound, at least 64 KiB for a history, and its
    oldest rows go as new ones come. Nothing that is on the screen is lost, and no history is cut to make room. A
    program that sends an image hears `ENOMEM`, also in the middle of one. With a ballast the limit an image is held to leaves
-   the account room for a ballast twice, and an image that is refused memory all the same is refused, and no more.
+   the account as much room as the ballast takes, and an image that is refused memory all the same is refused, and no more.
    That limit is for the header of an image. Its own bytes lower the room while they come, so one that is finished is held only to
    what the panes keep.
 4. The user is told, and not again of a ballast that had been back for less than ten seconds.
@@ -1684,6 +1685,29 @@ forgotten the session has it give back all it can, as with the caches only while
 
 What can be done without is not worth the ballast. The rows of a picture, a picture on its way to a tile and a text on its way to
 the clipboard are asked for with `spare_vec`, which is refused as if there were none, and the ballast stays for the next frame.
+
+**Reading a history is not one of them** (S29-819, 2026-12-30). Normal mode opens over a still copy of the tile
+(HALCYON-INTERACTION-TRANSCRIPT, "The frozen view"), and that was asked for like a picture. So at the limit nobody could read what a program had said last,
+which is when one wants to. The second half of the ballast is for that copy (`aside::for_reader`): it may be made when the ballast holds what it asks for
+beyond a frame's part. If it does not, the ballast is made larger for as long as the copy takes, with what the account has, and without that the answer is no.
+
+The copy is many blocks that cannot fail. Its bytes used to be asked for as one block that was given back before the first of them, and then
+they were anybody's in the account: had a program taken them in between, the copy would have lived on what the next frame needs, or ended the session.
+Now they are in the ballast from the answer on until the copy is made, where nobody else has them. A row that lands in a block which a reader has too copies
+that block's lists, and asks in the same way (`aside::for_row`), but beyond the whole ballast: it can go into the next block instead.
+
+What is asked for is at least twice what the copy takes. Measured, for a display with one tile of text and for one that `ls` has coloured:
+
+| display | asked for | the reader's part |
+|---|---|---|
+| 1280x800 | 0.5 to 1.5 MiB | 2.0 MiB |
+| 1920x1080 | 0.9 to 2.1 MiB | 3.0 MiB |
+| 3840x2160 | 3.3 to 7.3 MiB | 11.9 MiB |
+
+A view with a colour for each letter asks for 5.5 to 30 MiB. At the limit it is refused as before, and so is a second reader for whom
+the first has left too little: the tile stays as it is and its status bar says `NO MEMORY TO READ THE HISTORY`. While a reader is on the ballast some of
+it lacks, so the caches stay away, the histories do not grow and no picture is taken, until the reader leaves. The price is the
+second half itself, committed for as long as the session runs, and pictures that are held to that much less.
 
 ### A window's pixels
 

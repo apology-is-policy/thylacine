@@ -890,51 +890,62 @@ fn what_can_be_done_without_takes_none_of_the_ballast() {
     }
 }
 
-#[test]
-fn what_the_ballast_has_beyond_a_block_is_for_who_asks_for_that() {
-    // From a carve, and one that would be mapped on its own.
-    for size in [10 * KIB, 300 * KIB] {
+/// `bytes` in blocks of several sizes, as a copy of a history is made of.
+fn copied(h: &Heap<&'static Mock>, bytes: usize) -> Vec<(*mut u8, Layout)> {
+    let (mut held, mut n) = (Vec::new(), 0);
+    for size in [40, 3 * KIB, 90 * KIB, 300 * KIB].into_iter().cycle() {
+        if n + size > bytes {
+            break;
+        }
         let l = Layout::from_size_align(size, 8).unwrap();
-        let (m, h) = heap(RESERVATION_LEN);
-        let (frame, whole) = (MIB, 2 * MIB + BESIDE);
-        m.limit.store(whole / PAGE, Ordering::SeqCst);
-        assert!(h.lay_ballast(2 * MIB) && h.alloc_spare(l).is_null() && h.ballast() == whole);
-        let mut held = Vec::new();
-        loop {
-            let p = h.alloc_beyond(l, frame);
-            if p.is_null() {
-                break;
-            }
-            unsafe { fill(p, size, held.len()) };
-            held.push(p);
-        }
-        let left = h.ballast();
-        assert!(left >= frame + BESIDE, "{size} bytes each: {left} left of the frame's");
-        assert!(left < frame + BESIDE + size + 2 * GRANULE, "{size} bytes each: {left} left, and one more was refused");
-        assert_eq!((h.footprint(), m.live_maps()), (m.cost(), 1));
-        // The block that the rest is for fits, and only that finds the ballast.
-        let frame = Layout::from_size_align(frame, 8).unwrap();
-        assert!(h.alloc_beyond(frame, frame.size()).is_null() && h.ballast() == left);
-        let p = unsafe { h.alloc(frame) };
-        assert!(!p.is_null(), "{size} bytes each: the frame is refused");
-        unsafe { h.dealloc(p, frame) };
-        for (k, &p) in held.iter().enumerate() {
-            unsafe {
-                check(p, size, k);
-                h.dealloc(p, l);
-            }
-        }
-        // What the system has it takes first, and leaves the ballast alone. dlmalloc keeps a
-        // piece for itself, so the limit from before has no room for all of that any more.
-        m.leave(2 * MIB);
-        assert!(h.lay_ballast(2 * MIB) && !h.ballast_used());
-        m.leave(MIB);
-        let p = h.alloc_beyond(l, frame.size());
-        assert!(!p.is_null() && !h.ballast_used(), "{size} bytes each: there was room beside it");
-        unsafe { h.dealloc(p, l) };
-        m.assert_dead_untouched();
-        m.assert_uncommitted_untouched();
+        let p = unsafe { h.alloc(l) };
+        assert!(!p.is_null(), "{size} bytes after {n}");
+        unsafe { fill(p, size, held.len()) };
+        held.push((p, l));
+        n += size;
     }
+    held
+}
+
+#[test]
+fn a_ballast_made_larger_for_a_copy_keeps_what_it_was_for() {
+    let (frame, whole, copy) = (MIB, 2 * MIB, 3 * MIB);
+    // Control: bytes that were asked for and given back are not there for the copy.
+    let (m, h) = heap(RESERVATION_LEN);
+    assert!(h.lay_ballast(whole));
+    let l = Layout::from_size_align(copy, 8).unwrap();
+    let p = h.alloc_spare(l);
+    assert!(!p.is_null());
+    unsafe { h.dealloc(p, l) };
+    m.leave(0);
+    copied(&h, copy / 2);
+    assert!(!h.ballast_holds(frame), "{} left", h.ballast());
+
+    let (m, h) = heap(RESERVATION_LEN);
+    assert!(!h.ballast_holds(1) && h.lay_ballast(whole));
+    assert!(h.ballast_holds(whole) && !h.ballast_holds(whole + PAGE));
+    assert!(h.lay_ballast(frame + copy));
+    // Somebody else has the rest of the account, and the copy takes half of what was asked for.
+    m.leave(0);
+    let held = copied(&h, copy / 2);
+    assert!(h.ballast_used() && h.ballast_holds(frame + copy / 4), "{} left", h.ballast());
+    // It goes back to its size, and what it had more to the account.
+    assert!(h.lay_ballast(whole) && h.ballast() == whole + BESIDE && !h.ballast_used());
+    assert_eq!(h.footprint(), m.cost());
+    m.leave(0);
+    // Refused, it is as it was.
+    assert!(!h.lay_ballast(frame + copy) && h.ballast() == whole + BESIDE);
+    assert!(h.lay_ballast(whole) && !h.ballast_used());
+    assert!(h.lay_ballast(0) && h.ballast() == 0 && !h.ballast_used() && !h.ballast_holds(1));
+    for (k, &(p, l)) in held.iter().enumerate() {
+        unsafe {
+            check(p, l.size(), k);
+            h.dealloc(p, l);
+        }
+    }
+    assert_eq!(h.footprint(), m.cost());
+    m.assert_dead_untouched();
+    m.assert_uncommitted_untouched();
 }
 
 #[test]

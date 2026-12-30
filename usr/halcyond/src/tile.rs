@@ -575,7 +575,8 @@ impl Tile {
     /// The view as it is, with a caret in it where the program's is. None when
     /// there is no memory for that but what a frame needs (`ballast`).
     fn freeze(&self, spots: usize) -> Option<Box<Reader>> {
-        crate::spare::for_reader(self.reader_cost(spots)).then(|| self.copied())
+        let _room = crate::aside::for_reader(self.reader_cost(spots))?;
+        Some(self.copied())
     }
 
     fn copied(&self) -> Box<Reader> {
@@ -3781,6 +3782,15 @@ mod tests {
         assert_eq!(drag(&mut d), Release::Selected);
         d.t.leave_inspection();
         assert!(d.t.inspect() && d.t.insp().is_some());
+    }
+
+    /// Else the bytes that were asked for are somebody else's before the copy has them.
+    #[test]
+    fn a_still_copy_is_made_while_its_room_is_held() {
+        let sheet = daylight_sheet(100);
+        let d = Desk::new(&sheet, 20, 6, (400, 300), "abc def\r\n".repeat(50).as_bytes());
+        let (all, bare) = (crate::short::bare(|| d.t.copied()).1, crate::short::bare(|| d.t.freeze(0).unwrap()).1);
+        assert!(all > 5 && bare == 1, "{all} blocks, {bare} of them before there was room: one asks for it");
     }
 
     /// What is asked for before a reader begins is twice what that takes, or more, whatever

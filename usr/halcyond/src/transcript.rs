@@ -3019,13 +3019,21 @@ impl Transcript {
     /// rows with a tag, and empty ones, no more of them than a screen has. A
     /// zone-less block that was dropped at its freeze leaves its rows to the
     /// next one, and so does a block that a reader has too, when there is no memory
-    /// to copy its lists for them (`spare`): that many bytes at once are not to be
+    /// to copy its lists for them (`aside`): that many bytes at once are not to be
     /// had else, and the session would end for them.
-    fn landing(&self, owner: Option<u64>, text: bool) -> usize {
-        self.place_for(owner, text, |at| match self.frozen.to_copy(at) {
+    /// With it the room for that copy, to be held until it is made.
+    fn landing(&self, owner: Option<u64>, text: bool) -> (usize, Option<crate::aside::Room>) {
+        let room = core::cell::Cell::new(None);
+        let at = self.place_for(owner, text, |at| match self.frozen.to_copy(at) {
             0 => true,
-            bytes => crate::spare::vec::<u8>(bytes).is_some(),
-        })
+            bytes => {
+                let had = crate::aside::for_row(bytes);
+                let is = had.is_some();
+                room.set(had);
+                is
+            }
+        });
+        (at, room.into_inner())
     }
 
     /// `landing`, for what a block takes if `has_room`.
@@ -3116,7 +3124,7 @@ impl Transcript {
         // and annotates nothing. Decided BEFORE this row's styles are interned.
         let owner = raw.iter().find_map(|c| spans.get(c.span).map(|t| t.block));
         self.above = owner.unwrap_or(self.above);
-        let at = self.landing(owner, !raw.is_empty());
+        let (at, _room) = self.landing(owner, !raw.is_empty());
         self.settle_badges(self.above, at);
         let own = owner.is_some_and(|id| self.same_zone(at, id));
         // An owner that resolves to no block, and a row that no zone wrote,
@@ -6617,6 +6625,29 @@ mod tests {
                 assert_eq!(line_classes(c.t.open_block()), [LineClass::Doc], "with its own zone's class");
             }
         }
+    }
+
+    /// Else the bytes that were asked for are somebody else's before the copy has them.
+    #[test]
+    fn a_row_takes_its_copy_while_the_room_for_it_is_held() {
+        let make = || {
+            let mut c = Tc1b::new();
+            let z = c.zone();
+            let em = c.frame(&|b| wire::open(b, Op::Em, &[("class", "strong")]));
+            c.frame(&|b| wire::close(b, Op::Em));
+            for i in 0..200 {
+                c.row(&alloc::format!("row {i}"), z);
+            }
+            c.close();
+            let still = c.t.still();
+            (c, still, em)
+        };
+        let (mut c, _still, _) = make();
+        let copy = crate::short::bare(|| _ = c.t.block_for_a_row(0)).1;
+        let (mut c, still, em) = make();
+        let ((), bare) = crate::short::bare(|| c.row("late", em));
+        assert_eq!((c.t.frozen_blocks()[0].late, still.frozen_blocks()[0].late), (1, 0), "premise");
+        assert!(copy > 200 && bare < copy / 4, "a copy is {copy} blocks, and {bare} came without room");
     }
 
     /// A program can erase its screen as often as it likes. Under a view that reads no block

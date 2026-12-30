@@ -23,6 +23,35 @@ needed the operator.
 
 ---
 
+## 2026-12-30 -- Corona: a history that can be read when memory is short
+
+**What came out.** Normal mode opens again when the account of a session is at its limit. Text selection
+(ff0b4c873) had given it a still copy of the tile, and that was refused there, like a picture. The session's
+ballast has a second half now, for one reader. S29-819, and S29-820 found on the way.
+
+**How it was found.** `ls-halcyon-ballast` was red over another branch of mine, and then over main alike: "terminal 4
+does not say its rows". The scenario counts rows by reading the history. I had landed text selection without running it.
+From now on relief, under-pressure, footprint and ballast run before anything that touches halcyond lands.
+
+**Meant, and wrong all the same.** The refusal was in the code with a test that asserts it, and SHARED-MEMORY-ACCOUNTING 21 says that what
+can be done without is not worth the ballast. But neither says that reading is such a thing, and at the
+limit it is what somebody wants to do: see what the program said last. So the section was changed and not the scenario.
+
+**The first cure was the larger one.** It gave the heap a call for memory that may use the ballast down to a mark
+(`alloc_beyond`), 24 of 24 heap tests and the scenario green on the Pi. Writing it down needed the sentence "the block is
+given back before the copy is made, and nobody else can have it in between", and that was not true: a block of 256 KiB or
+more goes back to the account. It had not been true before either, in all three places that ask like that. The second form lays the
+ballast larger for as long as the copy takes. That closes the gap, and the heap needs no new way to allocate, only the
+question whether the ballast is enough. A control in `a_ballast_made_larger_for_a_copy_keeps_what_it_was_for` shows the old way losing the frame's part.
+
+**What it costs.** 2 MiB more committed for each session at 1280x800, 3 at 1920x1080, 12 at 3840x2160, and pictures are held to that
+much less room.
+
+**Still open.** A view with a colour for each letter asks for 5.5 to 30 MiB and is refused at the limit, and so is a second reader when the
+first has left too little. S29-820 was read in the code and not seen in a run.
+
+---
+
 ## 2026-12-30 -- Leda: a pool says that it is one
 
 **What came out.** A machine with the system's disk and the pool in each other's place is refused at the start also when the two keys were changed over with them, and so is one with one key for both. Before, the pool passed for the system's disk, and the system's disk was opened as a pool, to be written to.

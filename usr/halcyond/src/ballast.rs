@@ -16,7 +16,8 @@ pub fn bytes_for(w: u32, h: u32) -> usize {
 }
 
 /// All that is laid: a frame's part, and as much again for one reader of a history
-/// (`spare::for_reader`), which a screen full of colours takes half of.
+/// (`aside::for_reader`). A display of text, or of what `ls` colours, asks for up to three quarters of
+/// that; one with a colour for each letter for more than there is, and is refused.
 pub fn whole_for(w: u32, h: u32) -> usize {
     2 * bytes_for(w, h)
 }

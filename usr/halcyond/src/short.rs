@@ -9,6 +9,10 @@ std::thread_local! {
     // What this thread holds, and the most it has held.
     static HELD: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
     static SPARE: Cell<bool> = const { Cell::new(true) };
+    // Whether room is held for a copy, and the blocks that were given while none was.
+    static BARE: Cell<(bool, usize)> = const { Cell::new((false, 0)) };
+    // The size that this thread's ballast is to have.
+    static LAID: Cell<usize> = const { Cell::new(0) };
 }
 
 /// What a block of `size` takes of a guest's heap (`thyla_heap`): dlmalloc's chunk of it, or whole pages.
@@ -26,6 +30,10 @@ fn held(more: isize) {
 }
 
 fn had(size: usize) -> bool {
+    let _ = BARE.try_with(|b| {
+        let (aside, n) = b.get();
+        b.set((aside, n + usize::from(!aside)));
+    });
     size < LARGE
         || LEFT.with(|left| match left.get() {
             usize::MAX => true,
@@ -72,6 +80,26 @@ pub fn peak<R>(f: impl FnOnce() -> R) -> (R, isize, isize) {
     let r = f();
     let (after, most) = HELD.with(|h| h.get());
     (r, most - before, after - before)
+}
+
+/// This thread's `aside::Room` is there from now on, or gone.
+pub fn set_aside(is: bool) {
+    BARE.with(|b| b.set((is, b.get().1)));
+}
+
+/// What `f` gives, and how many blocks it was given while no `aside::Room` was held.
+pub fn bare<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    let before = BARE.with(|b| b.get().1);
+    let r = f();
+    (r, BARE.with(|b| b.get().1) - before)
+}
+
+pub fn lay(n: usize) {
+    LAID.with(|l| l.set(n));
+}
+
+pub fn laid() -> usize {
+    LAID.with(|l| l.get())
 }
 
 /// Whether this thread has memory for what can be done without.

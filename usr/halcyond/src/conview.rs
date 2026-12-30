@@ -44,7 +44,7 @@ impl Reader {
     pub fn new(t: &Transcript, query: &str, width: i32) -> Option<Reader> {
         let tail = pending_block(t.pending_line(), &t.open_block().styles);
         let takes = core::mem::size_of::<Reader>() + Inspection::cost_of(t, 1) + tail.footprint();
-        crate::spare::vec::<u8>(2 * takes + t.marks_bytes())?;
+        let _room = crate::aside::for_reader(2 * takes + t.marks_bytes())?;
         let still = t.still();
         let mut i = Inspection::new(&still, tail, (0, 0, t.pending_col()));
         i.query = query.into();
@@ -264,6 +264,10 @@ mod tests {
         keep_up(None, &mut m, &mut live);
         assert_eq!(live.counted(), live.stored_cost());
         assert!(crate::short::without_spare(|| Reader::new(&live, "", W)).is_none());
+        // It is copied while the room for it is held; the line that has not ended is before that.
+        let line = crate::short::bare(|| pending_block(live.pending_line(), &live.open_block().styles)).1;
+        let (r, bare) = crate::short::bare(|| Reader::new(&live, "abc", W));
+        assert!(r.is_some() && bare == line + 1, "{bare} blocks, {line} of them the line's");
     }
 
     #[test]

@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**895 owned · 33 unowned · 928 files (96% owned) · ~5768 unswept lines.**
+**897 owned · 32 unowned · 929 files (96% owned) · ~5546 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **110 files, ~57945 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -75,7 +75,6 @@ Excluded as harness and counted here rather than dropped: **110 files, ~57945 li
 | usr/pouch-hello | 32 | 12 | 1640 |
 | kernel | 214 | 10 | 1244 |
 | usr/gl-sdl-prove | 0 | 1 | 333 |
-| usr/halcyond | 56 | 1 | 222 |
 | usr/libthyla-rs | 40 | 1 | 196 |
 | usr/corvus | 9 | 1 | 134 |
 | usr/lib | 149 | 1 | 72 |
@@ -95,6 +94,7 @@ Excluded as harness and counted here rather than dropped: **110 files, ~57945 li
 | usr/fshalt | 4 | 0 | 0 |
 | usr/gallery | 2 | 0 | 0 |
 | usr/halcyon | 2 | 0 | 0 |
+| usr/halcyond | 58 | 0 | 0 |
 | usr/haul | 6 | 0 | 0 |
 | usr/httpd | 1 | 0 | 0 |
 | usr/https | 1 | 0 | 0 |
@@ -148,7 +148,6 @@ Excluded as harness and counted here rather than dropped: **110 files, ~57945 li
 | kernel/include/thylacine/spinlock.h | 287 |
 | kernel/include/thylacine/smp.h | 275 |
 | usr/ports/rust/r1-hello/src/main.rs | 233 |
-| usr/halcyond/src/ballast.rs | 222 |
 | usr/lib/libthyla-rs/src/sync.rs | 196 |
 | usr/pouch-hello/pouch-hello-sodium.c | 196 |
 | usr/ports/gnumake/generated/glob.h | 163 |

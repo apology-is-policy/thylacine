@@ -2150,7 +2150,7 @@ pub fn run(home: Option<String>) -> i64 {
     }
     // What the heap lives on when it is refused (SHARED-MEMORY-ACCOUNTING 21).
     let bytes = ballast::whole_for(display.w, display.h);
-    halcyond::spare::frame_needs(ballast::bytes_for(display.w, display.h));
+    halcyond::aside::ballast_is(ballast::bytes_for(display.w, display.h), bytes);
     let laid = libthyla_rs::alloc::lay_ballast(bytes);
     let mut ballast = Ballast::new(bytes, laid, libthyla_rs::time::monotonic_ns());
     // Whether the memory no allocation asks for is had, and whether to ask for it.
@@ -2231,7 +2231,7 @@ pub fn run(home: Option<String>) -> i64 {
             let _ = libthyla_rs::alloc::trim();
         }
         if core::mem::take(&mut own_due) {
-            own = memory::have_own(STACK_AHEAD, ballast.room());
+            own = memory::have_own(STACK_AHEAD, ballast.bytes as u64);
             #[cfg(feature = "test-mode")]
             say!("halcyond: stack and program {}, {} KiB left", if own { "had" } else { "wait" }, ring.figures().room >> 10);
         }
@@ -2937,7 +2937,7 @@ pub fn run(home: Option<String>) -> i64 {
                         display.h = di.h;
                         gs.set_display(di.w, di.h);
                         ballast.bytes = ballast::whole_for(di.w, di.h);
-                        halcyond::spare::frame_needs(ballast::bytes_for(di.w, di.h));
+                        halcyond::aside::ballast_is(ballast::bytes_for(di.w, di.h), ballast.bytes);
                         if !ballast.used() {
                             let _ = libthyla_rs::alloc::lay_ballast(ballast.bytes);
                         }
@@ -3737,7 +3737,7 @@ pub fn run(home: Option<String>) -> i64 {
         if let Some(p) = places.as_mut() {
             let stored_cap = tiles.values().map(|t| t.tile.media.max_pixels())
                 .min().unwrap_or(0);
-            let room = (!ballast.used()).then(|| ring.figures().room.saturating_sub(ballast.room()));
+            let room = (!ballast.used()).then(|| ring.figures().room.saturating_sub(ballast.bytes as u64));
             p.set_budget(place_limits(&gs, stored_cap, room), place_residual(&gs));
             if let Err(error) = p.service() {
                 say!("halcyond: media readiness failed: {:?}; ending session", error);

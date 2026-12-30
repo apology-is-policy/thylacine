@@ -18,7 +18,7 @@ abis: []
 design:
   - "docs/ARCHITECTURE.md section 6.5"
 created: 2026-09-24
-updated: 2026-12-27
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -49,7 +49,9 @@ and the fixed 16 to 192 MiB variants six programs declared (B-1c, 2026-09-24;
   `dec-2026-12-26-heap-commit`; SHARED-MEMORY-ACCOUNTING 21).
 - `lay_ballast(bytes)` commits memory behind the end of the heap that nobody gets, enough for a block of that size, and
   brings a ballast that is there to another size. What the kernel refuses the heap comes from it, without a call.
-  `ballast()` is what is there of it, `ballast_used()` whether some lacks.
+  `ballast()` is what is there of it, `ballast_used()` whether some lacks, `ballast_holds(bytes)` whether what is there is
+  enough for a block of that size. A size of 0 is no ballast. A program that is about to make many blocks which cannot fail lays a larger one
+  first and gives it its size again after them: then nobody else has the memory in between (S29-819).
 - A block that is refused a reservation of its own comes from dlmalloc, if that has the room, unless its
   alignment is 256 KiB or more. Its free and its realloc find that out by its address (`Reservations::holds`).
 - `alloc_spare(layout)` is `alloc` for what the program can do without: a refusal is the answer, and the
