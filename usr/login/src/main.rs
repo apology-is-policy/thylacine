@@ -36,8 +36,11 @@ extern crate alloc;
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use founding::page::{self, Glass, Ink, Page, Size};
 use founding::recover::{OF_A_USER, STEP_BEGIN, STEP_COMMIT, VERB_RECOVER};
 use founding::{Line, Secret, Terminal};
 use libthyla_rs::account::ACCOUNT_SELF;
@@ -211,10 +214,50 @@ fn write_out(buf: &[u8]) {
     }
 }
 
+/// Login's page on the screen that shows the console, and what is told on it.
+static GLASS: Glass = Glass::new();
+/// The console's control file, or -1: this login is not on the console.
+static CONSCTL: AtomicI64 = AtomicI64::new(-1);
+/// The five seconds that a screen may take to come are over.
+static WAITED: AtomicBool = AtomicBool::new(false);
+
+fn the_console() -> Console {
+    Console { consctl_fd: CONSCTL.load(Ordering::Relaxed) }
+}
+
+/// The screen that shows the console, if this login is on the console and a page has room there.
+fn screen(consctl_fd: i64) -> Option<Size> {
+    if consctl_fd < 0 {
+        return None;
+    }
+    let read = |path: &str, into: &mut [u8]| File::open(path).and_then(|mut f| f.read(into)).unwrap_or(0);
+    let mut waited = WAITED.load(Ordering::Relaxed);
+    let size = page::screen(&mut waited, read, |rest| {
+        let _ = sleep(rest);
+    });
+    WAITED.store(waited, Ordering::Relaxed);
+    size
+}
+
+fn tell(ink: Ink, lines: &[&str]) {
+    GLASS.tell(&mut the_console(), ink, lines);
+}
+
+fn keep(ink: Ink, text: &str) {
+    GLASS.keep(&mut the_console(), ink, text);
+}
+
+/// After a session, unless the machine is closing: what stands on the screen then is the shutdown's.
+fn clear_after_a_session() {
+    if !machine_is_closing() {
+        GLASS.clear(&mut the_console());
+    }
+}
+
 /// Why a login came to nothing: to the log, and to the person that it did.
 fn no_session(why: &str) {
     t_putstr(why);
-    write_out(b"login: your session could not be started; the system's log says why\n");
+    tell(Ink::Wrong, &["login: your session could not be started; the system's log says why"]);
 }
 
 // Decimal-format a u32 into `out` (no_std, no alloc churn beyond the Vec push).
@@ -386,6 +429,10 @@ impl Terminal for Console {
         write_out(text);
     }
 
+    fn screen(&mut self) -> Option<Size> {
+        screen(self.consctl_fd)
+    }
+
     fn ask(&mut self, prompt: &[u8], shown: bool, into: &mut Secret) -> Line {
         let mode = if shown {
             MODE_COOKED_ECHO
@@ -400,8 +447,15 @@ impl Terminal for Console {
             // Three seconds of it: that program is not about to let go.
             if refused == 30 && !told {
                 told = true;
-                write_out(TAKEN);
-                write_out(prompt);
+                match screen(self.consctl_fd) {
+                    Some(size) if prompt.starts_with(b"\x1b[") => {
+                        write_out(&page::meanwhile(prompt, size, Ink::Wrong, TAKEN, TAKEN_IN_A_ROW));
+                    }
+                    _ => {
+                        write_out(TAKEN.as_bytes());
+                        write_out(prompt);
+                    }
+                }
             }
             let _ = sleep(Duration::from_millis(100));
         };
@@ -420,39 +474,62 @@ const NOT_YET: &str = "
   down. Until then nothing is changed.
 ";
 
-const RESET: &[u8] = b"\n\
+const RESET: &str = "\n\
   \x20 Passphrase reset. The old recovery phrase does not open this account any\n\
   \x20 more, the new one does. If you set this machine up, keep the phrase of its\n\
   \x20 first start as well: it still opens the system's own keys.\n\
-  \x20 Log in with your new passphrase.\n";
+  \x20 Log in with your new passphrase.";
 
 // Shown while the phrase is, or two of its words are asked for: corvus has saved nothing by then.
-const TAKEN: &[u8] =
-    b"\n  Another program is reading the keyboard. Nothing is changed yet: you can\n\
+const TAKEN: &str =
+    "\n  Another program is reading the keyboard. Nothing is changed yet: you can\n\
   \x20 switch the machine off, and the recovery phrase that you had still works.\n";
 
+const TAKEN_IN_A_ROW: &str = "Another program has the keyboard. Switching off changes nothing.";
+
 // Of the two files the first may be new, or both: the old one of each pair or the new one is right.
-const EITHER: &[u8] =
-    b"Keep both recovery phrases, the old one and the new one: one of them opens\n\
-    the account. Try the new passphrase first, then the one that you had.\n";
+const EITHER: &str = "Keep both recovery phrases, the old one and the new one: one of them opens\n\
+    the account. Try the new passphrase first, then the one that you had.";
+
+const PHRASE_WANTED: &str = "Type the 24 words of the recovery phrase, in as many lines as you like.";
+const TO_A_LINE: &str = "Six words fit in a line. Enter ends it.";
+
+// What is done while the person waits.
+fn meanwhile(consctl_fd: i64, before: &str, text: &str) {
+    match screen(consctl_fd) {
+        Some(size) => write_out(page::recovery(size, text, "", 0, "").text()),
+        None => {
+            for part in [before, text, "\n"] {
+                write_out(part.as_bytes());
+            }
+        }
+    }
+}
 
 const WIPE_SCREEN: &[u8] = b"\x1b[H\x1b[2J\x1b[3J";
 const PHRASE_WORDS: u32 = 24;
 
 // The words of the phrase, over as many lines as the person likes: what is typed in one line can be
 // taken back only as far as the edge of the screen. False: an empty line, or the input ended.
-fn read_phrase(phrase: &mut Vec<u8>) -> bool {
+fn read_phrase(consctl_fd: i64, phrase: &mut Vec<u8>) -> bool {
+    let page = screen(consctl_fd).map(|size| page::recovery(size, PHRASE_WANTED, TO_A_LINE, 1, ""));
+    match &page {
+        Some(page) => write_out(page.text()),
+        None => {
+            write_out(PHRASE_WANTED.as_bytes());
+            write_out(b"\n");
+        }
+    }
     let mut line: Vec<u8> = Vec::with_capacity(MAX_LINE);
     let mut words = 0;
     let whole = loop {
-        if words == 0 {
-            write_out(b"recovery phrase: ");
+        let prompt = if words == 0 {
+            String::from("recovery phrase: ")
         } else {
-            let mut prompt: Vec<u8> = Vec::from(&b"word "[..]);
-            put_u32(&mut prompt, words + 1);
-            prompt.extend_from_slice(b" and on: ");
-            write_out(&prompt);
-        }
+            format!("word {} and on: ", words + 1)
+        };
+        // On a page each line takes the place of the one before.
+        ask_at(page.as_ref(), 0, &prompt);
         if !read_line(FD_IN, &mut line) || line.is_empty() {
             break false;
         }
@@ -474,11 +551,20 @@ fn read_phrase(phrase: &mut Vec<u8>) -> bool {
     whole
 }
 
+fn ask_at(page: Option<&Page>, place: usize, prompt: &str) {
+    match page {
+        Some(page) => write_out(&page.prompt(place, Ink::Plain, prompt)),
+        None => write_out(prompt.as_bytes()),
+    }
+}
+
 // A line that is not displayed, and neither is its end.
-fn read_unseen(prompt: &[u8], into: &mut Vec<u8>) -> bool {
-    write_out(prompt);
+fn read_unseen(page: Option<&Page>, place: usize, prompt: &str, into: &mut Vec<u8>) -> bool {
+    ask_at(page, place, prompt);
     let read = read_line(FD_IN, into);
-    write_out(b"\n");
+    if page.is_none() {
+        write_out(b"\n");
+    }
     read
 }
 
@@ -486,17 +572,29 @@ fn read_unseen(prompt: &[u8], into: &mut Vec<u8>) -> bool {
 fn read_new_passphrase(consctl_fd: i64, newpass: &mut Vec<u8>) -> bool {
     let mut again: Vec<u8> = Vec::with_capacity(MAX_LINE);
     set_console_mode(consctl_fd, MODE_COOKED_NOECHO);
+    let mut wrong = "";
     let given = loop {
-        if !read_unseen(b"new passphrase: ", newpass) || newpass.is_empty() {
+        let page = screen(consctl_fd).map(|size| {
+            page::recovery(size, "The passphrase that you will log in with.", "What you type is not shown.", 2, wrong)
+        });
+        match &page {
+            Some(page) => write_out(page.text()),
+            None if wrong.is_empty() => {}
+            None => {
+                write_out(wrong.as_bytes());
+                write_out(b"\n");
+            }
+        }
+        if !read_unseen(page.as_ref(), 0, "new passphrase: ", newpass) || newpass.is_empty() {
             break false;
         }
-        if !read_unseen(b"the same once more: ", &mut again) {
+        if !read_unseen(page.as_ref(), 1, "the same once more: ", &mut again) {
             break false;
         }
         if again == *newpass {
             break true;
         }
-        write_out(b"The two are not the same.\n");
+        wrong = "The two are not the same.";
     };
     unsafe {
         let _ = t_explicit_bzero(again.as_mut_ptr(), again.capacity());
@@ -512,37 +610,40 @@ fn read_new_passphrase(consctl_fd: i64, newpass: &mut Vec<u8>) -> bool {
 // it is read.
 unsafe fn recover_dialogue(consctl_fd: i64) -> i64 {
     set_console_mode(consctl_fd, MODE_COOKED_ECHO);
-    write_out(b"recover user: ");
+    let page = screen(consctl_fd).map(|size| page::recovery(size, "Whose passphrase is forgotten?", "", 1, ""));
+    if let Some(page) = &page {
+        write_out(page.text());
+    }
+    ask_at(page.as_ref(), 0, "recover user: ");
     let mut ruser: Vec<u8> = Vec::new();
     if !read_line(FD_IN, &mut ruser) || ruser.is_empty() {
-        write_out(b"recovery aborted (no user)\n");
+        tell(Ink::Wrong, &["recovery aborted (no user)"]);
         return 1;
     }
     // The length of a name is one byte on the wire.
     if ruser.len() > 255 {
-        write_out(b"recovery aborted (the name is too long)\n");
+        tell(Ink::Wrong, &["recovery aborted (the name is too long)"]);
         return 1;
     }
-    write_out(b"Type the 24 words of the recovery phrase, in as many lines as you like.\n");
     let mut phrase: Vec<u8> = Vec::with_capacity(MAX_LINE);
-    let got = read_phrase(&mut phrase);
+    let got = read_phrase(consctl_fd, &mut phrase);
     if consctl_fd >= 0 {
         write_out(WIPE_SCREEN);
     }
     if !got {
         let _ = t_explicit_bzero(phrase.as_mut_ptr(), phrase.capacity());
-        write_out(b"recovery aborted (no phrase)\n");
+        tell(Ink::Wrong, &["recovery aborted (no phrase)"]);
         return 1;
     }
     let mut newpass: Vec<u8> = Vec::with_capacity(MAX_LINE);
     if !read_new_passphrase(consctl_fd, &mut newpass) {
         let _ = t_explicit_bzero(phrase.as_mut_ptr(), phrase.capacity());
-        write_out(b"recovery aborted (no passphrase)\n");
+        done_with(&["recovery aborted (no passphrase)"]);
         return 1;
     }
 
     let conn = connect_corvus();
-    write_out(b"Making your new keys. This takes a few seconds.\n");
+    meanwhile(consctl_fd, "", "Making your new keys. This takes a few seconds.");
     let begun = if conn >= 0 {
         recover_begin(conn, &ruser, &phrase, &newpass)
     } else {
@@ -565,6 +666,12 @@ unsafe fn recover_dialogue(consctl_fd: i64) -> i64 {
     done.is_err() as i64
 }
 
+// Why a recovery came to nothing.
+fn done_with(why: &[&str]) {
+    GLASS.wipe(&mut the_console());
+    tell(Ink::Wrong, why);
+}
+
 // What follows corvus's first answer. The error is the line for the log; the person has been told.
 unsafe fn recover_finish(
     conn: i64,
@@ -574,56 +681,55 @@ unsafe fn recover_finish(
     let phrase = match begun {
         Some((STATUS_OK, phrase)) => phrase,
         Some((STATUS_INTERNAL_ERROR, _)) => {
-            write_out(b"recovery failed: the new keys could not be made. Nothing was changed.\n");
+            done_with(&["recovery failed: the new keys could not be made. Nothing was changed."]);
             return Err("login: recovery FAILED (corvus could not make the new keys)\n");
         }
         Some(_) => {
-            write_out(b"recovery failed (bad phrase, unknown user, or rate-limited)\n");
+            done_with(&["recovery failed (bad phrase, unknown user, or rate-limited)"]);
             return Err("login: recovery FAILED (corvus rejected)\n");
         }
         None => {
-            write_out(b"recovery failed: corvus gave no whole answer. Nothing was changed.\n");
+            done_with(&["recovery failed: corvus gave no whole answer. Nothing was changed."]);
             return Err("login: recovery FAILED (transport)\n");
         }
     };
     match founding::confirmed(&mut Console { consctl_fd }, NOT_YET, &phrase) {
         Some(true) => {}
         Some(false) => {
-            write_out(b"recovery aborted. Nothing was changed.\n");
+            done_with(&["recovery aborted. Nothing was changed."]);
             return Err(
                 "login: recovery FAILED (the input ended before the phrase was confirmed)\n",
             );
         }
         None => {
-            write_out(b"recovery failed: corvus gave no recovery phrase. Nothing was changed.\n");
+            done_with(&["recovery failed: corvus gave no recovery phrase. Nothing was changed."]);
             return Err("login: recovery FAILED (malformed response)\n");
         }
     }
     drop(phrase);
-    write_out(b"\nSaving.\n");
+    meanwhile(consctl_fd, "\n", "Saving.");
     match exchange(conn, VERB_RECOVER, &[STEP_COMMIT]) {
         Some((STATUS_OK, _)) => {
-            write_out(RESET);
+            GLASS.wipe(&mut the_console());
+            keep(Ink::Plain, RESET);
             Ok(())
         }
         Some((STATUS_INTERNAL_ERROR, _)) => {
-            write_out(b"recovery not finished: the new keys could not be saved.\n");
-            write_out(EITHER);
-            Err("login: recovery FAILED (corvus could not save the new keys)\n")
+            done_with(&["recovery not finished: the new keys could not be saved."]);
+            keep(Ink::Wrong, EITHER);
+            Err("login: recovery FAILED (corvus could not save the new keys: keep both phrases)\n")
         }
         // Another recovery has replaced the phrase that this one began with.
         Some(_) => {
-            write_out(
-                b"recovery failed: the phrase that you began with has been used elsewhere.\n\
-                Nothing was changed, and the phrase that you have just written down opens\n\
-                nothing.\n",
-            );
+            done_with(&["recovery failed: the phrase that you began with has been used elsewhere."]);
+            keep(Ink::Wrong, "Nothing was changed, and the phrase that you have just written down opens\n\
+                nothing.");
             Err("login: recovery FAILED (another recovery came first)\n")
         }
         None => {
-            write_out(b"recovery not confirmed: corvus gave no whole answer.\n");
-            write_out(EITHER);
-            Err("login: recovery FAILED (no answer to the commit)\n")
+            done_with(&["recovery not confirmed: corvus gave no whole answer."]);
+            keep(Ink::Wrong, EITHER);
+            Err("login: recovery FAILED (no answer to the commit: keep both phrases)\n")
         }
     }
 }
@@ -1390,6 +1496,8 @@ pub extern "C" fn rs_main() -> i64 {
         let _ = t_set_dumpable(0);
         let _ = t_set_traceable(0);
     }
+    let consctl_fd = parse_consctl_fd();
+    CONSCTL.store(consctl_fd, Ordering::Relaxed);
     // KT-1.5d-1a (HALCYON 14.12): the per-user session compositor. When the
     // device selects the Halcyon session (the /lib/halcyon/session lever),
     // login spawns /bin/halcyond --session AS the user instead of ut on
@@ -1422,7 +1530,6 @@ pub extern "C" fn rs_main() -> i64 {
     // typing). The first mode-set doubles as the boot-log witness that a
     // non-attached login can drive the INHERITED consctl fd (the #94-B gate drop);
     // the hard regression for the gate is the kernel devdev.cons_gate test.
-    let consctl_fd = parse_consctl_fd();
     if consctl_fd >= 0 {
         if set_console_mode(consctl_fd, MODE_COOKED_ECHO) {
             t_putstr("login: consctl ok (line discipline via inherited fd)\n");
@@ -1431,11 +1538,25 @@ pub extern "C" fn rs_main() -> i64 {
         }
     }
 
+    let mut console = Console { consctl_fd };
+    // Whoever reads that line may type at once: the wait for a screen is over by then.
+    let _ = console.screen();
     t_putstr(founding::LOGIN_ASKS);
-    write_out(b"\nThylacine login: ");
-    if !read_line(FD_IN, &mut user) || user.is_empty() {
+    let page = GLASS.login(&mut console);
+    let named = loop {
+        match &page {
+            Some(page) => write_out(&page.prompt(0, Ink::Bright, "Thylacine login: ")),
+            None => write_out(b"\nThylacine login: "),
+        }
+        let read = read_line(FD_IN, &mut user);
+        // An Enter alone takes nothing away of what the person is still reading on the page.
+        if !read || !user.is_empty() || !GLASS.stands(&mut console) {
+            break read && !user.is_empty();
+        }
+    };
+    if !named {
         set_console_mode(consctl_fd, MODE_DEFAULT); // restore before exit
-        write_out(b"login: no username\n");
+        tell(Ink::Wrong, &["login: no username"]);
         return 1;
     }
     // A-5c-c: the `!recover` sentinel enters the passphrase-recovery UX instead
@@ -1454,11 +1575,15 @@ pub extern "C" fn rs_main() -> i64 {
     // failure. Ordering closes both by construction -- there is no window.
     // The username prompt above already had it right; this one did not.
     set_console_mode(consctl_fd, MODE_COOKED_NOECHO); // mask the passphrase (HARD no-echo)
-    write_out(b"password: ");
+    ask_at(page.as_ref(), 1, "password: ");
     let pw_ok = read_line(FD_IN, &mut pass);
     set_console_mode(consctl_fd, MODE_DEFAULT); // restore for auth + the shell's raw editor
+    if page.is_some() {
+        // Why the login before was refused is no news any more.
+        tell(Ink::Plain, &[]);
+    }
     if !pw_ok {
-        write_out(b"login: no passphrase\n");
+        tell(Ink::Wrong, &["login: no passphrase"]);
         // read_line may have partially filled pass before failing; scrub (RW-6 R4-F1).
         unsafe {
             let _ = t_explicit_bzero(pass.as_mut_ptr(), pass.len());
@@ -1468,7 +1593,7 @@ pub extern "C" fn rs_main() -> i64 {
 
     let conn = connect_corvus();
     if conn < 0 {
-        write_out(b"login: corvus unavailable\n");
+        tell(Ink::Wrong, &["login: corvus unavailable"]);
         // This leg never reaches the post-auth scrub below; scrub the cleartext
         // passphrase here too (RW-6 R4-F1 -- the #828 A-F1 "every path" hole).
         unsafe {
@@ -1487,13 +1612,15 @@ pub extern "C" fn rs_main() -> i64 {
     let mut token = match auth_res {
         Ok(t) => t,
         Err(why) => {
-            write_out(match why {
-                Some(STATUS_UNFOUNDED) => b"login: this system has no owner yet, so nobody can log in\n",
-                _ => b"login incorrect\n",
-            });
-            if odd && why != Some(STATUS_UNFOUNDED) {
-                write_out(b"login: an arrow key, a function key or Alt was pressed in what you typed\n");
-            }
+            let lines: &[&str] = match why {
+                Some(STATUS_UNFOUNDED) => &["login: this system has no owner yet, so nobody can log in"],
+                _ if odd => &[
+                    "login incorrect",
+                    "login: an arrow key, a function key or Alt was pressed in what you typed",
+                ],
+                _ => &["login incorrect"],
+            };
+            tell(Ink::Wrong, lines);
             let _ = unsafe { t_close(conn) };
             return 1;
         }
@@ -1502,7 +1629,7 @@ pub extern "C" fn rs_main() -> i64 {
     let (pid, gid) = match unsafe { resolve_name(conn, &user) } {
         Some(x) => x,
         None => {
-            write_out(b"login: identity resolve failed\n");
+            tell(Ink::Wrong, &["login: identity resolve failed"]);
             unsafe { session_close(conn, &token) };
             let _ = unsafe { t_close(conn) };
             return 1;
@@ -1703,6 +1830,9 @@ pub extern "C" fn rs_main() -> i64 {
             .arg("--consctl-fd")
             .arg("3");
     }
+    // Nothing of a page stands beside what a session shows, nor under it: the prompts would look
+    // alive when it goes.
+    GLASS.clear(&mut the_console());
     let mut child = if session_halcyon {
         // The per-user compositor: identity ONLY -- no CONSOLE_OWNER (the
         // Ctrl-C axis is each tile's pts fg pgrp, not the /dev/cons owner), no
@@ -1755,7 +1885,7 @@ pub extern "C" fn rs_main() -> i64 {
                 c
             }
             Err(_) => {
-                write_out(b"login: session halcyond spawn failed\n");
+                tell(Ink::Wrong, &["login: session halcyond spawn failed"]);
                 unsafe { unbind_home(home) };
                 let _ = unsafe { evict_dek(ctl, dsid) };
                 let _ = unsafe { t_close(ctl) };
@@ -1768,7 +1898,7 @@ pub extern "C" fn rs_main() -> i64 {
         match shell_cmd.spawn() {
             Ok(c) => c,
             Err(_) => {
-                write_out(b"login: shell spawn failed\n");
+                tell(Ink::Wrong, &["login: shell spawn failed"]);
                 unsafe { unbind_home(home) };
                 let _ = unsafe { evict_dek(ctl, dsid) };
                 let _ = unsafe { t_close(ctl) };
@@ -1786,6 +1916,7 @@ pub extern "C" fn rs_main() -> i64 {
     // died mid-session returns non-zero (halcyond session::run: connect-fail /
     // compositor-gone -> 1; clean last-tile logout -> 0).
     let session_status = child.wait();
+    clear_after_a_session();
     // The logout's steps SAY themselves: a stall between here and the
     // getty's next prompt has no other witness (the console shows nothing
     // until login exits), and the home proxy's reap below can take HOME_LET_GO.
@@ -1817,6 +1948,7 @@ pub extern "C" fn rs_main() -> i64 {
         Ok(st) => !st.success(),
         Err(_) => true,
     };
+    let mut told = false;
     // A shutdown ends the session too. Nobody is to be told of a text session then: none can start.
     if session_halcyon && session_failed && !machine_is_closing() {
         t_putstr("login: session compositor unavailable -- console shell fallback\n");
@@ -1824,10 +1956,12 @@ pub extern "C" fn rs_main() -> i64 {
         match shell_cmd.spawn() {
             Ok(mut sh) => {
                 let _ = sh.wait();
+                clear_after_a_session();
             }
             Err(_) => {
                 t_putstr("login: fallback console shell spawn failed\n");
-                write_out(b"login: the text session could not be started; log in again\n");
+                told = true;
+                tell(Ink::Wrong, &["login: the text session could not be started; log in again"]);
             }
         }
     }
@@ -1838,6 +1972,11 @@ pub extern "C" fn rs_main() -> i64 {
     // auto-evict, but explicit eviction zeroes promptly), drop the /ctl attach,
     // close the corvus session (zeroes the keypair) + drop the conn.
     unsafe { unbind_home(home) };
+    // The kernel ends the session's other programs behind their leader. Now that nothing holds the
+    // home they are gone, and what the last of them may still have written goes from the screen too.
+    if !told {
+        clear_after_a_session();
+    }
     let evicted = unsafe { evict_dek(ctl, dsid) };
     if !evicted {
         unsafe { dump_ctl_events(ctl) };

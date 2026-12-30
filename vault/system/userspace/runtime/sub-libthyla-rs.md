@@ -894,6 +894,9 @@ shared page nor the fallback. It orders no DMA or device accesses.
   `Error::NoSpace` (28) for a full table; `territory::unmount` maps the value
   too (`InvalidArgument` when nothing is mounted) instead of answering
   `NotFound` for every failure. A bare -1 still reads as `InvalidArgument`.
+  Since 2026-12-29 one mount of a directory on itself is no `SymlinkLoop`:
+  with exactly `REPL | CREATE` it makes the directory's own entry, which takes
+  the creates of the union that later mounts make there (ARCH 9.5).
 
 - **`Stdio::Null` is `/dev/null`, opened by the spawn** (2026-12-25), for reading at the
   input and for writing at the outputs, in the caller's namespace; where that has no such

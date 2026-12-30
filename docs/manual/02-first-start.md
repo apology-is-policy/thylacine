@@ -18,7 +18,9 @@ both are lost, the files in the home directory cannot be read again.
 ### Answer the questions
 
 Have paper and a pen ready before the first start, because the recovery phrase
-is shown once and has to be written down. The questions come in this order:
+is shown once and has to be written down. On a screen each question has a page of
+its own, and the band of stripes above it fills with every step. On a serial line
+the questions follow one another. They come in this order:
 
 1. The name to log in with. It consists of letters, digits, `.`, `_` and `-`, and
    is at most 24 characters long. The names `system`, `.` and `..` are refused.
@@ -34,12 +36,13 @@ is shown once and has to be written down. The questions come in this order:
 5. Two of the words, asked for by their numbers. An empty line or a wrong answer
    shows the same phrase again, and two other words are asked for after it.
 
-An answer that cannot be used is asked for again, with the reason. When both
+An answer that cannot be used is asked for again, with the reason; on a screen the
+reason stands under the line that is typed. When both
 words are right, the user is created and the login prompt follows. Log in with
 the name and the passphrase.
 
 Making the keys takes a few seconds, during which the program displays `Making
-your keys.` and accepts no input.
+your keys` and accepts no input.
 
 ### Continue after an interruption
 
@@ -66,18 +69,20 @@ recover user: ada
 recovery phrase: 
 ```
 
-Type the 24 words in the order of their numbers, separated by blanks. They can be
-typed in several lines, for example six words at a time: after each Enter the
-prompt gives the number of the next word. The words are displayed while they are
-typed, so that a mistake in the current line can be corrected with Backspace, and
-the screen is cleared after the last one. An empty line ends the dialogue. The new
-passphrase is then asked for twice and is not displayed. When the phrase is right, a
-new recovery phrase is displayed, as a table of 24 numbered words. Write it down, then
-press Enter. Two of its words are asked for, as at the first start; an empty line or a
-wrong answer shows the table again. When both are right, the new passphrase and the new
-phrase are saved, `Passphrase reset.` is displayed, and the login prompt follows. The old
-phrase no longer opens the account from then on. The person who set the machine up keeps
-the phrase of the first start as well, because it still opens the system's own identity.
+Type the 24 words in the order of their numbers, separated by blanks. They can
+be typed in several lines, for example six words at a time: after each Enter the
+prompt gives the number of the next word. On a screen each line takes the place
+of the one before. The words are displayed while they are typed, so that a
+mistake in the current line can be corrected with Backspace, and the screen is
+cleared after the last one. An empty line ends the dialogue. The new passphrase
+is then asked for twice and is not displayed. When the phrase is right, a new
+recovery phrase is displayed, as a table of 24 numbered words. Write it down,
+then press Enter. Two of its words are asked for, as at the first start; an
+empty line or a wrong answer shows the table again. When both are right, the new
+passphrase and the new phrase are saved, `Passphrase reset.` is displayed, and
+the login prompt follows. The old phrase no longer opens the account from then
+on. The person who set the machine up keeps the phrase of the first start as
+well, because it still opens the system's own identity.
 
 Until both words are right nothing is changed. If the machine is switched off before
 that, the old phrase still works: throw the new one away and begin again.
@@ -95,6 +100,10 @@ that, the old phrase still works: throw the new one away and begin again.
 | `Another program is reading the keyboard.` | A program of an earlier session still reads the console. Nothing is changed yet. Switch the machine off and begin again with the old recovery phrase. |
 
 ### When a login does not lead to a session
+
+On a screen the login prompt stands in the middle, and a message about the login
+before it stands under the prompt until the next passphrase has been typed or
+`!recover` begins. Enter on an empty line leaves it there.
 
 | Message | Cause and response |
 | --- | --- |
@@ -156,9 +165,11 @@ a serial line, it is sent over that line, and a terminal or an emulator at the
 other end may keep a record of it. On a machine started with its screen as the
 console, as the Mac app starts it, the output of programs is no longer copied to
 the serial line once the screen is in use, and the phrase appears on the screen
-alone. The screen and its scrollback are cleared when Enter is pressed and again
-when the program ends. A new phrase after `!recover` is displayed and cleared in the
-same way.
+alone. On a machine that uses both, the serial line receives the same page as the
+screen, so a terminal smaller than the screen displays it incompletely. The
+screen and its scrollback are cleared when Enter is pressed and again when the
+program ends. A new phrase after `!recover` is displayed and cleared in the same
+way.
 
 A phrase that is typed at `!recover` appears in the same places. If the reset
 fails, it still opens the account, and the phrase of the first start opens the

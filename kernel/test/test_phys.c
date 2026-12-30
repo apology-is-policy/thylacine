@@ -10,7 +10,9 @@
 #include "../../mm/phys.h"
 #include "../../mm/magazines.h"
 #include "../../arch/arm64/gic.h"    // drain_meets_live_owners: wake each owner's CPU
+#include "../../arch/arm64/hwfeat.h"  // hw_zva_block
 #include "../../arch/arm64/uart.h"
+#include <thylacine/burrow.h>
 #include <thylacine/memaccount.h>
 #include <thylacine/dma_handle.h>
 #include <thylacine/page.h>
@@ -518,4 +520,281 @@ void test_phys_idle_memory_goes_for_a_block(void) {
     TEST_ASSERT(more_charged == 1u << STOCKED, "a refusal left its charge");
     TEST_ASSERT(tcb != NULL && tcb_given, "the TCB is refused while idle memory holds the block");
     TEST_ASSERT(k != NULL && given, "device memory is refused while idle memory holds the block");
+}
+
+// A block of 2 to the `order` pages with a mark of its own in each word, and how many of them
+// are there. In a block that was given back there is none, whoever has it by then.
+static u64 mark_of(size_t i) { return 0x4D41524B00000000ull | (u64)i; }
+static void mark(struct page *p, unsigned order) {
+    volatile u64 *w = pa_to_kva(page_to_pa(p));
+    for (size_t i = 0; i < ((size_t)PAGE_SIZE << order) / 8u; i++) w[i] = mark_of(i);
+}
+static size_t marks(struct page *p, unsigned order) {
+    const volatile u64 *w = pa_to_kva(page_to_pa(p));
+    size_t n = 0;
+    for (size_t i = 0; i < ((size_t)PAGE_SIZE << order) / 8u; i++) n += w[i] == mark_of(i);
+    return n;
+}
+
+// A page that is free holds nothing of whoever had it, by every way back there is.
+void test_phys_what_comes_back_is_wiped(void) {
+    static const struct { unsigned order; bool turns; } way[] = {
+        { 0, false }, { 1, false }, { 5, false }, { 0, true }, { 3, true }, { STOCKED, true },
+    };
+    const char *bad = NULL;
+    for (u32 i = 0; i < sizeof way / sizeof way[0] && !bad; i++) {
+        struct page *p = alloc_pages(way[i].order, 0);
+        if (!p) { bad = "fixture: a block"; break; }
+        mark(p, way[i].order);
+        const bool there = marks(p, way[i].order) == ((size_t)PAGE_SIZE << way[i].order) / 8u;
+        if (way[i].turns) free_pages_in_turns(p, way[i].order);
+        else              free_pages(p, way[i].order);
+        bad = !there ? "control: the marks are there while it is held" : marks(p, way[i].order) ? "a block keeps its marks" : NULL;
+    }
+    struct Burrow *v = burrow_create_anon(3u * PAGE_SIZE, true);
+    struct page *of_v = v ? v->pages : NULL;
+    // Each is looked at before the next is made, which may be of the same pages.
+    if (of_v) { mark(of_v, 1); burrow_unref(v); }
+    const size_t in_v = of_v ? marks(of_v, 1) : 0;
+    int err = 0;
+    struct KObj_DMA *k = kobj_dma_create(4u * PAGE_SIZE, &err);
+    struct page *of_k = k ? k->blk[0].pages : NULL;
+    if (of_k) { mark(of_k, 2); kobj_dma_unref(k); }
+    const size_t in_k = of_k ? marks(of_k, 2) : 0;
+    TEST_ASSERT(bad == NULL, bad);
+    TEST_ASSERT(of_v && of_k, "fixture: a program's memory, and a device's");
+    TEST_EXPECT_EQ(in_v, 0u, "a program's memory keeps its marks");
+    TEST_EXPECT_EQ(in_k, 0u, "a device's memory keeps its marks");
+}
+
+// By the CPU's own means, in steps of a part of its block, as for another CPU with a smaller one,
+// and by words: the pages asked for, whole, and none beside them.
+void test_phys_a_wipe_is_exact(void) {
+    const size_t page = PAGE_SIZE / 8u;
+    const u32 own = hw_zva_block(), step[3] = { own, own ? 16u : 0u, 0u };
+    bool ok[3] = { false, false, false };
+    for (u32 k = 0; k < 3; k++) {
+        struct page *p = alloc_pages(2, 0);
+        if (!p) break;
+        mark(p, 2);
+        pages_wipe_for_test(p + 1, 2, step[k]);
+        const u64 *w = pa_to_kva(page_to_pa(p));
+        size_t zero = 0;
+        for (size_t i = page; i < 3u * page; i++) zero += w[i] == 0;
+        ok[k] = marks(p, 2) == 2u * page && zero == 2u * page;
+        free_pages(p, 2);
+    }
+    TEST_ASSERT(ok[0], "two pages of four, by the CPU's own means");
+    TEST_ASSERT(ok[1], "two pages of four, in steps of 16 bytes");
+    TEST_ASSERT(ok[2], "two pages of four, by words");
+}
+
+// phys.the_block_of_every_cpu: what DC ZVA clears at a time is asked of each CPU as it comes up,
+// and the smallest holds for all. One that forbids it does so for all, whoever comes after.
+void test_phys_the_block_of_every_cpu(void) {
+    const u32 first = hw_zva_meet(0xFFFFFFFFu, 4);
+    TEST_EXPECT_EQ(first, 64u, "four is 16 words");
+    TEST_EXPECT_EQ(hw_zva_meet(first, 5), 64u, "a larger one changes nothing");
+    TEST_EXPECT_EQ(hw_zva_meet(first, 3), 32u, "a smaller one holds");
+    TEST_EXPECT_EQ(hw_zva_meet(first, 4u | (1u << 4)), 0u, "and so does one that forbids it");
+    TEST_EXPECT_EQ(hw_zva_meet(0, 4), 0u, "for good");
+    u64 id;
+    __asm__ __volatile__("mrs %0, dczid_el0" : "=r"(id));
+    const u32 here = hw_zva_meet(0xFFFFFFFFu, id), all = hw_zva_block();
+    TEST_ASSERT(all <= here, "no more than this CPU's own");
+    TEST_ASSERT(here == 0 || all != 0 || smp_cpu_online_count() > 1u, "control: it has been asked");
+}
+
+// The pool is full, and nothing is left to give. `room`: but while the step looked, what another
+// CPU's had taken off came back.
+static u32 g_came_back;
+static u32 only_what_came_back(u32 want) {
+    (void)want;
+    if (g_came_back) capacity_pool_unpark_for_test(g_came_back);
+    g_came_back = 0;
+    return 0;
+}
+static bool asks_a_charge(void) {
+    const bool had = capacity_charge(1, false);
+    if (had) capacity_uncharge(1);
+    return had;
+}
+static bool asks_in_turns(void) {
+    const bool had = capacity_charge_in_turns(1);
+    if (had) capacity_uncharge(1);
+    return had;
+}
+static bool asks_to_pay(void) {
+    const bool had = user_pages_pay(account_root(), 1, false) == 0;
+    if (had) user_pages_unpay(account_root(), 1);
+    return had;
+}
+static bool asks_for_a_page(void) {
+    struct page *p = alloc_user_pages(0, 0, false);
+    if (p) free_pages(p, 0);
+    return p != NULL;
+}
+static bool asks_whether_it_fits(void) {
+    capacity_pool_park_for_test(1);             // one past its size
+    return capacity_within_size();
+}
+
+// phys.whoever_is_refused_asks_once_more: each way of asking the pool, with room that came after
+// the first refusal and with none.
+void test_phys_whoever_is_refused_asks_once_more(void) {
+    static const struct { bool (*asks)(void); const char *none, *room; } way[] = {
+        { asks_a_charge,        "control: a charge is refused",        "a charge is refused with room" },
+        { asks_in_turns,        "control: a charge in turns is",       "a charge in turns is refused with room" },
+        { asks_to_pay,          "control: a payment is refused",       "a payment is refused with room" },
+        { asks_for_a_page,      "control: a page is refused",          "a page is refused with room" },
+        { asks_whether_it_fits, "control: a pool past its size is",    "a pool that has come back to its size is not" },
+    };
+    const char *bad = NULL;
+    capacity_reclaim_step_for_test(only_what_came_back);
+    for (u32 i = 0; i < sizeof way / sizeof way[0] && !bad; i++) {
+        for (u32 room = 0; room < 2 && !bad; room++) {
+            capacity_pool_park_for_test(capacity_pool_pages() - capacity_pool_charged());
+            g_came_back = room;
+            if (way[i].asks() != (room != 0)) bad = room ? way[i].room : way[i].none;
+            (void)capacity_pool_unpark_all_for_test();
+        }
+    }
+    capacity_reclaim_restore_for_test();
+    TEST_ASSERT(bad == NULL, bad);
+}
+
+// The same for a block that the buddy has not: it came back while the step looked.
+static u32 only_a_block_came_back(u32 want) {
+    (void)idle_gives(want);
+    return 0;
+}
+void test_phys_a_block_that_came_back_is_had(void) {
+    capacity_reclaim_step_for_test(only_a_block_came_back);
+    struct page *held = alloc_pages(STOCKED, 0);
+    struct page *all = hoard(STOCKED);
+    struct page *none = alloc_pages_reclaiming(STOCKED, 0);
+    g_idle_block = held;
+    struct page *p = alloc_pages_reclaiming(STOCKED, 0);
+    const bool given = g_idle_block == NULL;
+    if (none) free_pages(none, STOCKED);
+    if (p) free_pages(p, STOCKED);
+    if (g_idle_block) free_pages(g_idle_block, STOCKED);
+    g_idle_block = NULL;
+    hoard_back(all);
+    capacity_reclaim_restore_for_test();
+    TEST_ASSERT(held && all, "fixture: every block there is");
+    TEST_ASSERT(!none, "control: a block out of nothing");
+    TEST_ASSERT(given && p, "it is had");
+}
+
+// phys.a_long_search_offers_the_cpu: who looks for room, or for a block, wipes what each step
+// takes off, and lets another thread run between two of them.
+static struct { u32 steps; bool started, ran; } g_search;
+static u32 gives_a_little(u32 want) {
+    (void)want;
+    if (++g_search.steps == 1u) g_search.started = test_beside_start();
+    if (g_search.steps == 2u) g_search.ran = test_beside_ran();
+    return g_search.steps < 4u ? 1u : 0u;
+}
+static void searches(void *arg) {
+    capacity_reclaim_only_for_test(gives_a_little);
+    if (arg) {
+        struct page *all = hoard(STOCKED), *p = alloc_pages_reclaiming(STOCKED, 0);
+        if (p) free_pages(p, STOCKED);
+        hoard_back(all);
+    } else {
+        capacity_pool_park_for_test(capacity_pool_pages() - capacity_pool_charged());
+        if (capacity_charge(1, false)) capacity_uncharge(1);
+        (void)capacity_pool_unpark_all_for_test();
+    }
+    capacity_reclaim_restore_for_test();
+    exits("ok");
+}
+void test_phys_a_long_search_offers_the_cpu(void) {
+    for (u32 block = 0; block < 2; block++) {
+        g_search.steps = 0;
+        g_search.started = g_search.ran = false;
+        int st = -1, pid = rfork(RFPROC, searches, block ? &g_search : NULL);
+        const int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
+        const bool ended = test_beside_end();
+        TEST_ASSERT(pid > 0 && got == pid && st == 0 && ended && g_search.started,
+                    "fixture: a child, and a thread beside it");
+        TEST_EXPECT_EQ(g_search.steps, 4u, "it looks as long as something is given");
+        TEST_ASSERT(g_search.ran, block ? "not in the search for a block" : "not in the search for room");
+    }
+}
+
+// phys.who_finds_nothing_waits: a CPU that finds the pool full while another's step has taken pages
+// off is told so only when they are back, and has one of them. Its own step runs beside the other
+// and gives nothing.
+static struct { u32 in, most, calls; bool go, asks, had, told, early, exited; } g_one;
+static u32 a_step_that_takes_long(u32 want) {
+    (void)want;
+    const u32 in = __atomic_add_fetch(&g_one.in, 1u, __ATOMIC_SEQ_CST);
+    if (in > __atomic_load_n(&g_one.most, __ATOMIC_SEQ_CST)) __atomic_store_n(&g_one.most, in, __ATOMIC_SEQ_CST);
+    const bool first = __atomic_fetch_add(&g_one.calls, 1u, __ATOMIC_SEQ_CST) == 0u;
+    if (first) {
+        __atomic_store_n(&g_one.go, true, __ATOMIC_RELEASE);
+        struct test_limit far = test_limit(TEST_YIELD_BUDGET_NS);   // until the other's has come and gone
+        while ((__atomic_load_n(&g_one.calls, __ATOMIC_SEQ_CST) < 2u ||
+                __atomic_load_n(&g_one.in, __ATOMIC_SEQ_CST) > 1u) && test_limit_left(&far)) {}
+        struct test_limit on = test_limit(20ull * 1000000ull);      // long, for what comes next there
+        while (!__atomic_load_n(&g_one.told, __ATOMIC_ACQUIRE) && test_limit_left(&on)) {}
+        g_one.early = __atomic_load_n(&g_one.told, __ATOMIC_ACQUIRE);
+        capacity_pool_unpark_for_test(2);
+    }
+    (void)__atomic_sub_fetch(&g_one.in, 1u, __ATOMIC_SEQ_CST);
+    return first ? 2u : 0u;
+}
+static void asks_beside(void *arg) {
+    (void)arg;
+    struct test_limit far = test_limit(TEST_YIELD_BUDGET_NS);
+    while (!__atomic_load_n(&g_one.go, __ATOMIC_ACQUIRE) && test_limit_left(&far)) {}
+    __atomic_store_n(&g_one.asks, true, __ATOMIC_RELEASE);
+    g_one.had = capacity_charge(1, false);
+    __atomic_store_n(&g_one.told, true, __ATOMIC_RELEASE);
+    test_kthread_park_terminal(&g_one.exited);
+}
+void test_phys_who_finds_nothing_waits(void) {
+    if (smp_cpu_online_count() < 2u) return;
+    g_one.in = g_one.most = g_one.calls = 0;
+    g_one.go = g_one.asks = g_one.had = g_one.told = g_one.early = g_one.exited = false;
+    struct Thread *t = test_kthread_create_with_arg(asks_beside, NULL);
+    TEST_ASSERT(t, "no thread to ask beside");
+    capacity_reclaim_step_for_test(a_step_that_takes_long);
+    capacity_pool_park_for_test(capacity_pool_pages() - capacity_pool_charged());
+    const unsigned cpu = (smp_cpu_idx_self() + 1u) % smp_cpu_count();
+    ready_on(cpu, t);
+    (void)gic_send_ipi(cpu, IPI_RESCHED);
+    const bool own = capacity_charge(1, false);
+    const bool ended = test_kthread_join_free(t, &g_one.exited);
+    if (own) capacity_uncharge(1);
+    if (g_one.had) capacity_uncharge(1);
+    (void)capacity_pool_unpark_all_for_test();
+    capacity_reclaim_restore_for_test();
+    TEST_ASSERT(ended && g_one.asks, "fixture: a thread that asks on another CPU");
+    TEST_ASSERT(own, "control: whose step it is has its page");
+    TEST_EXPECT_EQ(g_one.most, 2u, "control: steps run side by side");
+    TEST_ASSERT(!g_one.early && g_one.had, "refused while two pages were on their way back");
+}
+
+// phys.a_wrong_order_wipes_nothing: a free by an order that no block has ends before the wipe, which
+// would go over all that lies behind the block.
+void test_phys_a_wrong_order_wipes_nothing(void) {
+    struct page *p = alloc_pages(0, KP_ZERO);
+    TEST_ASSERT(p, "a page");
+    u64 *const at = pa_to_kva(page_to_pa(p));
+    *at = 0x5AFE5AFE5AFE5AFEull;
+    phys_wipes_watch_for_test(true);
+    free_pages(p, MAX_ORDER + 1u);
+    const u32 one = phys_wipes_refused_for_test();
+    free_pages_in_turns(p, MAX_ORDER + 1u);
+    const u32 both = phys_wipes_refused_for_test(), wiped = phys_wipes_pages_for_test();
+    phys_wipes_watch_for_test(false);
+    const u64 has = *at;
+    free_pages(p, 0);
+    TEST_EXPECT_EQ(one, 1u, "a free is refused");
+    TEST_EXPECT_EQ(both, 2u, "and one in turns");
+    TEST_EXPECT_EQ(wiped, 0u, "and nothing was to be wiped by then");
+    TEST_EXPECT_EQ(has, 0x5AFE5AFE5AFE5AFEull, "the block has what it had");
 }

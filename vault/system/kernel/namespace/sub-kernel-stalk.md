@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/POUNCE-DESIGN.md", "docs/FID-LIFECYCLE-DESIGN.md", "docs/DISTRO.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -356,6 +356,10 @@ per member in declared order, and returns the **first hit**:
   Pinned by the seven `stalk.union_covered_*` tests (MBEFORE and MAFTER order,
   the readdir dedup, create `EACCES` with no `MCREATE` member, unmount back to a
   plain directory, a dissolve whose member[0] is covered, the remove holder).
+  A point's own entry (`MCOVERED|MCREATE`, [[sub-kernel-territory]]) is the one
+  covered member that a create may choose, and it is resolved by the same rule, so
+  the create lands in the point's own directory (`stalk.union_own_create`: alone,
+  with a second `MCREATE` member behind it, and alone again).
 
 Two amodes exist because create and remove must pick *different* members:
 

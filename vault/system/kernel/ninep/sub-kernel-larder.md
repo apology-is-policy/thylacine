@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: [docs/LARDER-DESIGN.md, docs/FID-LIFECYCLE-DESIGN.md]
 created: 2026-07-31
-updated: 2026-12-24
+updated: 2026-12-29
 ---
 ## Purpose
 
@@ -361,7 +361,9 @@ that make the shared-client exposure sound:
    RPC-shaped populate window (above).
 
 `larder_destroy` runs from `p9_client_destroy` — no op in flight (the
-last attached ref dropped), the lock is defensive. Memory ordering: none
+last attached ref dropped), the lock is defensive. It takes the tables and the buffers off under it and
+frees them behind it: each is wiped as it is freed ([[sub-kernel-mm-phys]]), up to 128 MiB, and the CPU is offered
+on the way (`long_loops.a_cache_is_wiped`). The buffers wait in a list strung through their own first bytes. Memory ordering: none
 beyond the lock — the `p9_client.cacheable` gate that admits callers is
 the policy side's RELAXED flag (sound because the lock orders the cache
 content; the flag only gates whether a caller tries).
@@ -411,7 +413,7 @@ fault), so what it does is bounded. It compares the sessions on the list, which 
 their first page and so have each paid for a page table, some 2.6 MiB. It takes 32 pages at
 least, so that a run of single-page demands does not compare them each time (from the
 fullest, and where that one has fewer, from the others that hold any, as they come), and 128 at most; the pool asks again while it is short, and the locks are let go
-between. In a session it passes over 1,024 pages that were read, then takes read ones too. The first
+between. What it takes is wiped and freed behind both locks (`larder.one_step_is_bounded` counts it). In a session it passes over 1,024 pages that were read, then takes read ones too. The first
 version walked the table by index: a session read while the pool was full had used every slot
 and held no page, and one page taken back cost up to 65,536 looks (audit round 10, F1).
 `page_bufs` counts the buffers, written under `l->lock` and compared without it.

@@ -15,7 +15,7 @@ locks: []
 abis: []
 design: ["docs/IDENTITY-DESIGN.md section 9.9", "docs/CORVUS-DESIGN.md"]
 created: 2026-08-02
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## Route to the console renderer's place channel
 
@@ -223,6 +223,18 @@ That last part is why ordering rather than narrowing is the fix. The symptom is
 so the defect has no diagnostic signature of its own and could not be found from
 a report.
 
+**On a screen the login is a page** (`founding::page`, [[sub-founding]]): the band, the two prompts with the words that they have on a
+line, and under them what login had to say last. `tell` puts it there: a login that is refused ends, and the next
+one draws its page over everything but that. It goes when a passphrase has been typed or a recovery begins; an Enter alone
+asks for the name again in the same login and leaves it. What a recovery leaves for the logins behind it (which phrase opens
+the account, or that both are to be kept) goes under that by `keep`, and stands until a session, whatever is refused before. All of it is one `Glass` (`GLASS`), a static, because it is
+needed wherever login has something to say. `screen` is asked only where login has the console's control descriptor
+(`CONSCTL`), so a login on a terminal of its own or on a pipe has lines. The page goes before any session begins, a graphical
+one too. After the end of the session's leader the screen is cleared, and once more when its home is detached, because a
+program that outlived the leader may have written until then: not when the machine is closing, whose own words stand there, nor
+when login has just told something. The scrollback stays (`page::AWAY`): it has the start's lines for whoever reads the
+serial port. Every page of `!recover` takes it along (`page::WIPE`), since a phrase is on one of them.
+
 **The log says when login asks.** `login: asks for a name` goes to the log (`t_putstr`, not the console) just before the username
 prompt, each time. The Mac app reads it ([[sub-founding]], [[sub-mac-app-machine]]).
 
@@ -352,7 +364,7 @@ What login says when it breaks off depends on the place. Before the commit nothi
 went wrong: a refusal names the phrase, the user and the rate limit in one line, so that a guess learns
 nothing, and status 6 says that the keys could not be made. After the commit was sent, status 6 or no whole answer leave
 the file of the passphrase new or old, and that of the phrase too, in that order: the person keeps both phrases, one of
-which opens the account, and tries the new passphrase before the old one. Any other status says that another
+which opens the account, and tries the new passphrase before the old one; the log's line says to keep both as well. Any other status says that another
 recovery with the same phrase came first. After a success login says that the old phrase does not open this account
 any more, and that whoever set the machine up keeps the phrase of its first start: the system's own identity was
 wrapped with it, and a user's recovery leaves that wrap alone.
@@ -441,7 +453,7 @@ box where the compositor cannot come up (console-mode, headless, a GPU that
 never binds).
 
 **A login that comes to nothing after the passphrase says so on fd 1** (`no_session`): one sentence for every
-cause, with the cause in the log. The log is not on a graphical console
+cause, with the cause in the log; on a screen it stands under the next login's prompts. The log is not on a graphical console
 ([[dec-2026-12-25-the-log-off-the-screen]]), and before that sentence the person would have been back at the
 prompt without a word. In the seeded CI login fd 1 is the read end of a pipe and the sentence goes nowhere.
 
