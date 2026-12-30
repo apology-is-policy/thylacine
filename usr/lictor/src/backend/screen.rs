@@ -279,14 +279,14 @@ impl Screen {
         self.strip_due = self.active;
     }
     pub fn strip_due(&self) -> bool { self.strip_due }
-    pub fn paint(&mut self, gpu: &mut Gpu, model: &Model, masked: usize,
+    pub fn paint(&mut self, gpu: &mut Gpu, model: &Model, masked: usize, keymap: &str,
                  backdrop: Option<&[u32]>) -> Result<(), Error> {
         #[cfg(feature = "test-mode")]
         if core::mem::take(&mut self.test_refuse_frame) { return Err(Error::Hardware); }
         // Rasterize away from scanout. Invalid content leaves the last complete
         // trusted image intact. CPU writes finish before the GPU upload begins.
         let next = self.raster.pixels(self.pixels);
-        render::render(next, self.width, self.height, self.scale, backdrop, model, masked)
+        render::render(next, self.width, self.height, self.scale, backdrop, model, masked, keymap)
             .map_err(|_| Error::BadField)?;
         if self.card_lost {
             render::card_strip(next, self.width, self.height, self.scale).map_err(|_| Error::BadField)?;
