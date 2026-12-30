@@ -3034,6 +3034,7 @@ struct test_case g_tests[] = {
     { "cons.mgr_hold_defers_consumption", test_cons_mgr_hold_defers_consumption, false, NULL },
     { "cons.termios_default",          test_cons_termios_default,          false, NULL },
     { "cons.cook_canonical_line",      test_cons_cook_canonical_line,      false, NULL },
+    { "cons.erase_takes_a_letter",     test_cons_erase_takes_a_letter,     false, NULL },
     { "cons.cook_echo_off_no_output",  test_cons_cook_echo_off_no_output,  false, NULL },
     { "cons.cook_isig_toggle",         test_cons_cook_isig_toggle,         false, NULL },
     { "cons.cook_icrnl",               test_cons_cook_icrnl,               false, NULL },

@@ -2327,6 +2327,45 @@ void test_cons_cook_canonical_line(void) {
     cons_settle_mgr();
 }
 
+// An erase takes a whole letter of UTF-8 and one column, and never what is not that
+// letter's: a line that is no UTF-8 goes a byte at a time.
+void test_cons_erase_takes_a_letter(void) {
+    static const struct { const char *typed; u8 len, left; const char *what; } rows[] = {
+        { "a\xc4\x9b", 3, 1, "a letter of two bytes" },
+        { "a\xe2\x82\xac", 4, 1, "of three" },
+        { "a\xf0\x9f\x98\x80", 5, 1, "of four" },
+        { "\xc4\x9b", 2, 0, "alone in its line" },
+        { "\xc4\x9b" "a", 3, 2, "an ASCII letter behind one" },
+        { "a\xc4", 2, 1, "one that is not whole" },
+        { "a\xe2\x82", 3, 1, "nor this one" },
+        { "a\x9b", 2, 1, "a byte that follows nothing" },
+        { "\xc4\x9b\x9b", 3, 2, "one too many" },
+        { "\x80\x80\x80\x80\x80", 5, 4, "five that follow nothing" },
+        { "\xc1\x80", 2, 1, "a first byte that is none" },
+        { "\xf5\x80", 2, 1, "nor is this" },
+    };
+    static u8 echo[16], line[16];
+    for (u32 i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        cons_test_reset();
+        sched();
+        cons_test_set_termios(CONS_ICANON | CONS_ECHO);
+        for (u32 at = 0; at < rows[i].len; at++) (void)cons_rx_input((u8)rows[i].typed[at], false);
+        cons_test_echo_capture(true);
+        (void)cons_rx_input(0x7fu, false);
+        u32 echoed = cons_test_echo_captured(echo, sizeof(echo));
+        cons_test_echo_capture(false);
+        (void)cons_rx_input((u8)'\n', false);
+        long got = cons_drain(line, (long)sizeof(line));
+        cons_settle_mgr();
+
+        TEST_EXPECT_EQ((long)echoed, 3L, rows[i].what);
+        TEST_ASSERT(echo[0] == '\b' && echo[1] == ' ' && echo[2] == '\b', "one column goes: back, space, back");
+        TEST_EXPECT_EQ(got, (long)rows[i].left + 1L, rows[i].what);
+        for (u32 at = 0; at < rows[i].left; at++)
+            TEST_EXPECT_EQ((long)line[at], (long)(u8)rows[i].typed[at], "what is left is what was typed");
+    }
+}
+
 // LS-8b: the ECHO-off HARD guarantee -- with ECHO clear, NO input byte reaches
 // console output (the password mask). The line still assembles + delivers; only
 // the echo is suppressed.

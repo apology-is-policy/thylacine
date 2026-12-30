@@ -46,6 +46,20 @@ Each write replaces the whole clipboard, and takes effect when the program close
 
 macOS can ask on the Mac whether Thylacine may read the clipboard. The read waits for the answer, and the shared folders stay usable meanwhile. When the answer is no, the read fails with `permission denied`, and so does every later read until something is copied again or macOS is set to allow it.
 
+A script can see whether something else has been copied without reading the clipboard. `qid` prints a number for it that every copy raises, the `v3121` in this example:
+
+```sh
+qid /mnt/mac/snarf
+```
+
+```
+f:v3121:0x8000000000000002  /mnt/mac/snarf
+```
+
+Ask for the number first and read the text after that. While `qid` prints the same number, the clipboard still holds that text.
+
+`v0` says nothing about the text: read the clipboard again when you need it. You see `v0` when the Mac does not say its number, and after a read that brought no text, since the text can still arrive without a new number.
+
 Whoever can run a program in the session can read the Mac's clipboard this way, including anything a password manager has placed on it.
 
 ### Move files into and out of a shared folder
@@ -60,7 +74,7 @@ The app does not connect the guest to servers that listen only on the Mac's own 
 
 In the app the Mac's Command key is Super, and its Option key is Alt. Super+H, which opens a shell in a new pane of Halcyon, is Command-H, and Super+Shift+Q, which closes a tile, is Shift-Command-Q. While the app is in front and shows the guest, that shortcut does not log you out of the Mac, not even when a question of the app's has the keyboard. While one of the app's menus is open the keyboard is the Mac's, and the shortcut asks whether to log out. A chord counts once, however long its key is held.
 
-The guest reads the keyboard as one with the US layout, whatever layout the Mac uses. The number pad always types numbers. Caps Lock is the Mac's: it turns letters into capitals in the guest while it is on, also at the login and at the trusted screen.
+The guest uses the keyboard layout of the Mac and follows it when you change it. Another one can be chosen on the top rail of Halcyon; see Halcyon. The right Option key types the characters that the layout has on it, such as `@` on a German keyboard, and the left one is Alt. A few layouts have a key that types several characters at once; such a key types nothing in the guest. The number pad always types numbers. Caps Lock is the Mac's: it turns letters into capitals in the guest while it is on, also at the login and at the trusted screen.
 
 The app keeps three commands of its menus: Command-Q quits, Control-Command-F or Globe-F enters and leaves full screen, and Control-Command-G captures the pointer. A shortcut that you give one of its menu items in **System Settings** is the app's too. Command together with Control or Option goes to the Mac first, as in every app; Option-Command-Escape opens the window to force an app to quit, unless the Mac's shortcuts are sent to Thylacine.
 
