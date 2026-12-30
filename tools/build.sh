@@ -17,7 +17,8 @@
 #   all          full bootable image. ALIAS for `kernel` (same chain). USE THIS.
 #   kernel       kernel ELF (CMake) + the entire userspace/ramfs/disk chain.
 #   kernel-image the kernel ELF alone, with all of its checks, in the folder that
-#                --build-dir names. build/ keeps its image and its record.
+#                --build-dir names and that is not there yet. build/ keeps its
+#                image and its record.
 #   userspace    native libt C binaries (usr/*, incl. joey) + the Rust workspace
 #                (usr/Cargo.toml: corvus, libthyla-rs, ut, ...). NOT the kernel.
 #   sysroot      the pouch POSIX libc: copies pristine third_party/musl, applies
@@ -290,10 +291,13 @@ record="$BUILD_DIR/.config"
 if [[ "$target" == kernel-image ]]; then
     # In build/kernel it would be a kernel that the image and the record beside it do not have.
     [[ -n "$build_dir_override" ]] || { echo "kernel-image wants a folder of its own: --build-dir=DIR" >&2; exit 1; }
+    # A new one: what another build left there, its settings above all, would be in this kernel.
+    [[ ! -e "$build_dir_override" && ! -L "$build_dir_override" ]] || { echo "kernel-image wants a new folder, and $build_dir_override is there" >&2; exit 1; }
     mkdir -p "$build_dir_override"; build_dir_override="$(cd "$build_dir_override" && pwd -P)"
-    case "$build_dir_override" in
-        "$(cd "$REPO_ROOT" && pwd -P)"|"$(cd "$REPO_ROOT" && pwd -P)"/build|"$(cd "$REPO_ROOT" && pwd -P)"/build/kernel) echo "kernel-image: $build_dir_override is not a folder of its own" >&2; exit 1 ;;
-    esac
+    # And none of those that the other targets keep a kernel in.
+    if [[ "$build_dir_override" == "$(cd "$REPO_ROOT" && pwd -P)"/build/kernel* ]]; then
+        rmdir "$build_dir_override"; echo "kernel-image: $build_dir_override is another target's" >&2; exit 1
+    fi
     record="$build_dir_override/.config"
 fi
 mkdir -p "$BUILD_DIR" "$(dirname "$record")"

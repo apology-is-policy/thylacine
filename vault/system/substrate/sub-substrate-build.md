@@ -64,8 +64,8 @@ updated: 2026-12-30
 ## The kernel by itself (2026-12-30)
 
 `tools/build.sh kernel-image --build-dir=DIR` compiles the kernel and runs all the checks that `kernel` runs on it, and stops there: no program, no
-ramfs, no disk. `build_kernel` begins with the same function, so there is one list of checks. It wants a folder of its own and refuses the tree, `build/` and
-`build/kernel`: a kernel there would not be the one of the image and the record beside it. Its record is `DIR/.config`, and `build/.config` stays. It is for the
+ramfs, no disk. `build_kernel` begins with the same function, so there is one list of checks. It wants a new folder, for the settings that another build
+left in one would be in this kernel, and refuses `build/kernel*`, where the other targets keep theirs: a kernel there would not be the one of the image and the record beside it. Its record is `DIR/.config`, and `build/.config` stays. It is for the
 kernel of a board's card, which is `--release --production` and goes with an archive of its own. Without `--build-dir` nothing is built.
 
 ## CM4 firmware diagnostic from RAM (2026-12-29)
