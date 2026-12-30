@@ -90,8 +90,9 @@ The table has one form, agreed with Astra for the test images:
 | 4 | empty | all 16 bytes zero | |
 
 In this order on the card too, without overlap, all within the card. Anything else is refused as a whole. The place says which is which. **What is in the partitions has to say it as well.** Each of the two has a key
-of its own in the ramfs, so two disks that are swapped do not open. The build gives each a seed of its own too, and with it an identity. What nobody notices yet is both disks and both keys swapped, since a developer's image
-puts the same version text on both: joey is to compare an identity for each place, once Stratum says it to whoever is attached.
+of its own in the ramfs, so two disks that are swapped do not open. The build gives each a seed of its own too, and with it an identity. Both disks **and** both keys swapped would open. That is
+noticed by what they say of themselves: the pool's `/thylacine-version` has a line more than the system's disk's, and joey compares the text of whatever is in the system's
+place before it starts the pool's server. One key for both places is refused too (SYSTEM-DISK-DESIGN 4).
 
 ## 5. When a write is on the card
 

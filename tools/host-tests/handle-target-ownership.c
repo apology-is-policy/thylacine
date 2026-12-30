@@ -62,7 +62,7 @@ struct offer {int unused;};static struct offer ended;static atomic_int g_ended;
 struct held_out {u32 pages;struct offer *ended;};
 __attribute__((unused)) static void mycelium_release(struct offer *o){assert(!locked && o==&ended && step==2);step=3;atomic_fetch_add(&g_ended,1);}
 static void lock_owners_on_close(struct HandleTable *t,enum kobj_kind k,void *o){assert(!locked && t==&proc.table && k==KOBJ_PROCESS);assert(atomic_load(&((struct Object*)o)->refs)>0);atomic_fetch_add(&g_lock_hook_calls,1);step=1;} /* outside the lock, before the release */
-static int handle_fd_drop(struct HandleTable *t,enum kobj_kind k,void *o,bool heard){assert(!locked && t==&proc.table && k==KOBJ_PROCESS && o && !heard && step==1);step=2;return 0;} /* a replace hands the answer to no program */
+static int handle_fd_drop(enum kobj_kind k,void *o,bool heard){assert(!locked && k==KOBJ_PROCESS && o && !heard && step==1);step=2;return 0;} /* a replace hands the answer to no program */
 /* Every file here costs one page, taken as its slot goes and given back only after the release. */
 static _Thread_local int released,given;
 /* The claim on what the object keeps in memory: named while the slot still holds the object, settled once, after its pages are back. */
