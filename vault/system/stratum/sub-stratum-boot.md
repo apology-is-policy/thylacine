@@ -411,12 +411,14 @@ one that joey may look for no name in are a union all the same, and a directory 
 the pivot `sysdisk_bind` mounts them, parents first, and the initrd's `lib/` goes in front of `/lib` then.
 
 The mount is LOOSE, which is right for a disk that takes no writes. Its first check is the text of
-`/thylacine-version` on it against the initrd's: both have a number that was drawn for the bake. A step that
+`/thylacine-version` on it against the initrd's: both have a number that was drawn for the bake. The pool's has a line
+more (`pool_says`), so the pool in that disk's place, with that disk's key, is refused by a line of its own, before
+anything is opened to be written. A step that
 fails for the system's own disk ends the start with one line, `joey: the system's disk: <what> FAILED`.
 
 **A pool with nothing in it is filled at the first start** (`pool_fill`, `docs/SYSTEM-DISK-DESIGN.md` 7.2). An image for people has
 such a pool, and the Mac app makes one for each person ([[sub-mac-app-machine]]). joey does it between the two attaches and the plan above, on the bare
-tree, and only where there is a disk with the system's files: `/tmp`, `/lib/aurora`, `/thylacine-version` with the text of that disk, and
+tree, and only where there is a disk with the system's files: `/tmp`, `/lib/aurora`, `/thylacine-version` with the text of that disk and the pool's line, and
 `/var/lib/corvus/unfounded`, by which the first start asks for an owner. `/being-made` is made before all of it and taken away
 last, and a pool that has it is filled again: Stratum commits the whole pool up to one moment, so a cut leaves a pool that is empty, one with that
 name, or a whole one. The mark goes only into a directory of corvus's that has nothing else in it. A pool whose top cannot be read is taken for no new

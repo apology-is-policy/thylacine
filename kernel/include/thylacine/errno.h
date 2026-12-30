@@ -385,8 +385,10 @@
 //
 // No lock can be had for a reason that is not another owner's lock:
 // SYS_FILE_LOCK on a file whose Dev serves no locks, a Proc whose lock
-// table is full (I-32), or a server that answered its lock with
-// ERROR/GRACE or at its own bound. POSIX: ENOLCK.
+// table is full (I-32), a server that answered its lock with
+// ERROR/GRACE or at its own bound, or a take when the server has no room for
+// writes to the file that must land before it and the wait for some gave up
+// (LARDER-DESIGN 12.6). POSIX: ENOLCK.
 #define T_E_NOLCK      37
 
 // Stale file handle: the file a descriptor names can no longer be reached

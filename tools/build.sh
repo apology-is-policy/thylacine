@@ -4563,9 +4563,10 @@ populate_stratum_pool() {
     # the corpus populate lands.
     # on_disk <stratum-fs command> <its arguments>: on the disk that the path belongs to (disk_of). A directory that is
     # on both is made on both, and what is asked for is synced on both. Of a `put` and a `chmod` the path is the second
-    # argument. What is written is read anew for each disk, from where pool_write keeps it.
+    # argument. What is written is read anew for each disk, from where pool_write keeps it. The pool's /thylacine-version
+    # has a line more, the one that joey writes into a person's (pool_says), so that neither disk is taken for the other.
     on_disk() {
-        local path="${2:-}" disks d
+        local path="${2:-}" disks d more
         case "$1" in put|chmod) path="$3" ;; esac
         if [[ "$1" == sync ]]; then disks="system pool"; else disks="$(disk_of "$path")" || return 1; fi
         if [[ "$first_start" == ON ]]; then
@@ -4573,8 +4574,14 @@ populate_stratum_pool() {
             disks=system
         fi
         for d in $disks; do
+            more=""
+            if [[ "$1 $path $d" == "write /thylacine-version pool" ]]; then
+                more="$(sed -n 's/^static const char pool_says\[\] = "\(.*\)\\n";$/\1/p' "$REPO_ROOT/usr/joey/joey.c")"
+                [[ -n "$more" ]] || { echo "==> usr/joey/joey.c does not say what a pool says of itself (pool_says)" >&2; return 1; }
+                more+=$'\n'
+            fi
             if [[ "$d" == system ]]; then d="$system_sock"; else d="$sock_path"; fi
-            if [[ "$1" == write ]]; then "$stratum_fs_bin" -s "$d" "$@" < "$pool_files$path"
+            if [[ "$1" == write ]]; then { cat "$pool_files$path" && printf %s "$more"; } | "$stratum_fs_bin" -s "$d" "$@"
             else "$stratum_fs_bin" -s "$d" "$@"; fi || return 1
         done
     }
