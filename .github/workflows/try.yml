@@ -1,0 +1,134 @@
+# THROWAWAY: not to land.
+name: leda-kernel
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+jobs:
+  kernel:
+    name: ${{ matrix.g.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        g:
+          - {name: control-4, ref: '49f1647ce5c8fe6689a9e2fef12d901749ce138a', cpus: 4, tests: 'ON', san: ''}
+          - {name: suite-4, ref: '', cpus: 4, tests: 'ON', san: ''}
+          - {name: suite-1, ref: '', cpus: 1, tests: 'ON', san: ''}
+          - {name: suite-8, ref: '', cpus: 8, tests: 'ON', san: ''}
+          - {name: lean, ref: '', cpus: 4, tests: 'OFF', san: ''}
+          - {name: ubsan-control, ref: '49f1647ce5c8fe6689a9e2fef12d901749ce138a', cpus: 4, tests: 'ON', san: undefined}
+          - {name: ubsan, ref: '', cpus: 4, tests: 'ON', san: undefined}
+          - {name: faults-0, ref: '', tests: 'ON', san: '', part: '0 10'}
+          - {name: faults-1, ref: '', tests: 'ON', san: '', part: '1 10'}
+          - {name: faults-2, ref: '', tests: 'ON', san: '', part: '2 10'}
+          - {name: faults-3, ref: '', tests: 'ON', san: '', part: '3 10'}
+          - {name: faults-4, ref: '', tests: 'ON', san: '', part: '4 10'}
+          - {name: faults-5, ref: '', tests: 'ON', san: '', part: '5 10'}
+          - {name: faults-6, ref: '', tests: 'ON', san: '', part: '6 10'}
+          - {name: faults-7, ref: '', tests: 'ON', san: '', part: '7 10'}
+          - {name: faults-8, ref: '', tests: 'ON', san: '', part: '8 10'}
+          - {name: faults-9, ref: '', tests: 'ON', san: '', part: '9 10'}
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: '${{ matrix.g.ref }}'}
+      - name: tools
+        run: |
+          for i in 1 2 3 4 5 6 7 8; do wget -qO key.asc --timeout=20 https://apt.llvm.org/llvm-snapshot.gpg.key || true; grep -q 'BEGIN PGP PUBLIC KEY' key.asc && break; echo "no key at try $i, $(wc -c < key.asc) bytes"; sleep 15; done; sudo cp key.asc /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang-22 lld-22 llvm-22 qemu-system-arm > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+      - name: build
+        run: |
+          L=/usr/lib/llvm-22; K=build/kernel; mkdir -p build
+          cmake -S . -B $K -DCMAKE_TOOLCHAIN_FILE=$PWD/cmake/Toolchain-aarch64-thylacine.cmake -DLLVM_PREFIX=$L -DLLD_PREFIX=$L -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTHYLACINE_SANITIZE=${{ matrix.g.san }} -DKERNEL_TESTS=${{ matrix.g.tests }} -DTHYLACINE_NO_TICKLESS=OFF > build/cfg 2>&1 || { tail -n 20 build/cfg; exit 1; }
+          cmake --build $K -j4 > build/make 2>&1 || { grep -E 'error|undefined' build/make | head -n 20; tail -n 5 build/make; exit 1; }
+          LLVM_PREFIX=$L tools/regen-halls-symtab.sh $K > build/sym 2>&1 || { tail -n 12 build/sym; echo "THE LINK WITH THE SYMBOL TABLE FAILED"; exit 1; }; tail -n 2 build/sym
+          $L/bin/llvm-nm $K/thylacine.elf | awk '$3=="_kernel_start"||$3=="_kernel_end"{print "SYM", $1, $3}'; ls -la $K/thylacine.bin || true
+          [ -n "${{ matrix.g.san }}" ] || LLVM_PREFIX=$L python3 tools/check-kernel-stack.py --elf $K/thylacine.elf --show > build/stack 2>&1 || touch build/stack.bad
+          [ ! -e build/stack ] || { head -n 2 build/stack; tail -n 3 build/stack; }
+      - name: boot
+        if: matrix.g.part == ''
+        run: |
+          (THYLACINE_ACCEL=tcg THYLACINE_NO_SHARE=1 QEMU=qemu-system-aarch64 tools/run-vm.sh --cpus ${{ matrix.g.cpus }} < /dev/null > build/boot.log 2>&1 &)
+          t0=$(date +%s); while [ $(( $(date +%s) - t0 )) -lt 2400 ]; do
+            sleep 5; grep -aqE 'EXTINCTION:|^  phase:|run-vm:.*(rror|not )' build/boot.log && { sleep 3; break; }; pgrep qemu-system > /dev/null || { echo "qemu is gone"; break; }; done
+          echo "waited $(( $(date +%s) - t0 )) s"; pkill qemu-system || true
+          echo "::group::boot"; cat -v build/boot.log; echo "::endgroup::"
+          echo "SUMMARY $(grep -aoE 'tests: [0-9]+/[0-9]+' build/boot.log | tail -1) $(grep -ac '^FAIL\|FAIL:' build/boot.log) FAIL lines $(grep -a 'EXTINCTION' build/boot.log | head -n 1)"
+          [ "${{ matrix.g.tests }}" = OFF ] || grep -aqE 'tests: [0-9]+/[0-9]+' build/boot.log
+      - name: faults
+        if: matrix.g.part != ''
+        run: python3 .try/faults.py . logs ${{ matrix.g.part }}
+      - name: the kernel stack check
+        if: always()
+        run: '[ ! -e build/stack.bad ] || { echo "MISS the kernel stack check FAILED:"; grep -E "^FAIL" build/stack; exit 1; }'
+  variants:
+    name: ${{ matrix.g.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        g:
+          - {name: v-screen_gone, ref: '', cpus: 4, tests: 'ON', san: '', fault: screen_gone, early: 'yes'}
+          - {name: v-el1_sync_runaway, ref: '', cpus: 4, tests: 'ON', san: '', fault: el1_sync_runaway, early: 'yes'}
+          - {name: v-recursive_kernel_fault, ref: '', cpus: 4, tests: 'ON', san: '', fault: recursive_kernel_fault, early: 'yes'}
+          - {name: v-extinction_peer_chatter, ref: '', cpus: 4, tests: 'ON', san: '', fault: extinction_peer_chatter, early: 'yes'}
+          - {name: v-kstack_overflow, ref: '', cpus: 4, tests: 'ON', san: '', fault: kstack_overflow, early: 'yes'}
+          - {name: v-canary_smash, ref: '', cpus: 4, tests: 'ON', san: '', fault: canary_smash, early: 'yes'}
+          - {name: v-extinction_mmu_off, ref: '', cpus: 4, tests: 'ON', san: '', fault: extinction_mmu_off}
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: '${{ matrix.g.ref }}'}
+      - name: tools
+        run: |
+          for i in 1 2 3 4 5 6 7 8; do wget -qO key.asc --timeout=20 https://apt.llvm.org/llvm-snapshot.gpg.key || true; grep -q 'BEGIN PGP PUBLIC KEY' key.asc && break; echo "no key at try $i, $(wc -c < key.asc) bytes"; sleep 15; done; sudo cp key.asc /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang-22 lld-22 llvm-22 qemu-system-arm > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          printf 'FROM ubuntu:26.04\nRUN apt-get update -qq && apt-get install -y -qq qemu-system-arm\n' | docker build -q -t newqemu - > "$RUNNER_TEMP/q" 2>&1 || { tail -n 20 "$RUNNER_TEMP/q"; exit 1; }
+          printf '#!/bin/bash\nexec docker run --rm -i -v "$PWD:$PWD" -w "$PWD" newqemu qemu-system-aarch64 "$@"\n' > "$RUNNER_TEMP/qemu-system-aarch64"; chmod +x "$RUNNER_TEMP/qemu-system-aarch64"; "$RUNNER_TEMP/qemu-system-aarch64" --version | head -n 1
+      - name: build
+        run: |
+          L=/usr/lib/llvm-22; K=build/kernel; mkdir -p build
+          if [ -n "${{ matrix.g.unasked }}" ]; then grep -c 'if (!dtb_wipe_seeds())' kernel/main.c; sed -i 's/if (!dtb_wipe_seeds())/if (!dtb_wipe_seeds() \&\& 0)/' kernel/main.c; git diff --stat; fi
+          if [ -n "${{ matrix.g.early }}" ]; then sed -i 's/^    uart_puts("  tests:\\n");$/    fault_test_run();\n&/' kernel/main.c; git diff --stat; [ "$(grep -c '^    fault_test_run();' kernel/main.c)" = 2 ]; fi
+          cmake -S . -B $K -DCMAKE_TOOLCHAIN_FILE=$PWD/cmake/Toolchain-aarch64-thylacine.cmake -DLLVM_PREFIX=$L -DLLD_PREFIX=$L -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTHYLACINE_SANITIZE=${{ matrix.g.san }} -DKERNEL_TESTS=${{ matrix.g.tests }} -DTHYLACINE_NO_TICKLESS=OFF -DTHYLACINE_FAULT_TEST=${{ matrix.g.fault }} > build/cfg 2>&1 || { tail -n 20 build/cfg; exit 1; }
+          cmake --build $K -j4 > build/make 2>&1 || { grep -E 'error|undefined' build/make | head -n 20; tail -n 5 build/make; exit 1; }
+          LLVM_PREFIX=$L tools/regen-halls-symtab.sh $K > build/sym 2>&1 || { tail -n 12 build/sym; echo "THE LINK WITH THE SYMBOL TABLE FAILED"; exit 1; }; tail -n 2 build/sym
+          $L/bin/llvm-nm $K/thylacine.elf | awk '$3=="_kernel_start"||$3=="_kernel_end"{print "SYM", $1, $3}'; ls -la $K/thylacine.bin || true
+          [ -n "${{ matrix.g.san }}" ] || LLVM_PREFIX=$L python3 tools/check-kernel-stack.py --elf $K/thylacine.elf 2>&1 | tail -n 4
+      - name: boot
+        if: matrix.g.part == ''
+        run: |
+          (THYLACINE_MEM_MIB=${{ matrix.g.mem || 2048 }} THYLACINE_GIC=${{ matrix.g.gic || 3 }} THYLACINE_ACCEL=tcg THYLACINE_NO_SHARE=1 THYLACINE_QEMU=$RUNNER_TEMP/qemu-system-aarch64 tools/run-vm.sh --cpus ${{ matrix.g.cpus }} < /dev/null > build/boot.log 2>&1 &)
+          t0=$(date +%s); while [ $(( $(date +%s) - t0 )) -lt 900 ]; do
+            sleep 5; grep -aqE 'EXTINCTION:|^  phase:|run-vm:.*(rror|not )' build/boot.log && { sleep 3; break; }; pgrep qemu-system > /dev/null || { echo "qemu is gone"; break; }; done
+          echo "waited $(( $(date +%s) - t0 )) s"; sudo pkill qemu-system || true
+          echo "::group::boot"; cat -v build/boot.log; echo "::endgroup::"
+          echo "SUMMARY $(grep -aoE 'tests: [0-9]+/[0-9]+' build/boot.log | tail -1) $(grep -ac '^FAIL\|FAIL:' build/boot.log) FAIL lines $(grep -a 'EXTINCTION' build/boot.log | head -n 1)"
+          if [ -n "${{ matrix.g.fault }}" ]; then
+            want=$(bash -c "$(sed -n '/^expected_for() {/,/^}/p' tools/test-fault.sh); expected_for ${{ matrix.g.fault }}"); echo "want: $want"; [ -n "$want" ] || exit 1
+            no=$(REPO_ROOT=$PWD bash -c "$(grep -m1 '^BANNER_TAIL=' tools/test-fault.sh); $(sed -n '/^forbid_for() {/,/^}/p' tools/test-fault.sh); forbid_for ${{ matrix.g.fault }}"); echo "forbidden: $no"
+            if grep -aqF "$want" build/boot.log && { [ -z "$no" ] || ! grep -aqF "$no" build/boot.log; }; then v=stopped; else v='went on'; fi
+            REPO_ROOT=$PWD bash -c "$(grep -m1 '^BANNER_TAIL=' tools/test-fault.sh); $(sed -n '/^require_for() {/,/^}/p' tools/test-fault.sh); require_for ${{ matrix.g.fault }}" > build/require || true
+            while IFS= read -r l; do [ -z "$l" ] || grep -aqF -- "$l" build/boot.log || { echo "FAIL it does not say: $l"; v='said too little'; }; done < build/require; echo "required: $(grep -c . build/require)"
+            echo "SUMMARY ${{ matrix.g.name }}: the boot $v"; [ "$v" = "${{ matrix.g.unasked && 'went on' || 'stopped' }}" ]; exit
+          fi
+          [ "${{ matrix.g.tests }}" = OFF ] || grep -aqE 'tests: [0-9]+/[0-9]+' build/boot.log
+      - name: faults
+        if: matrix.g.part != ''
+        run: python3 .try/faults.py . logs ${{ matrix.g.part }}
+  hosts:
+    name: hosts-${{ matrix.i }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy: {fail-fast: false, matrix: {i: [0, 1, 2, 3]}}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          for i in 1 2 3 4 5 6 7 8; do wget -qO key.asc --timeout=20 https://apt.llvm.org/llvm-snapshot.gpg.key || true; grep -q 'BEGIN PGP PUBLIC KEY' key.asc && break; echo "no key at try $i, $(wc -c < key.asc) bytes"; sleep 15; done; sudo cp key.asc /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang-22 lld-22 llvm-22 libclang-rt-22-dev device-tree-compiler > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true; python3 .try/hosts.py . logs ${{ matrix.i }} 4

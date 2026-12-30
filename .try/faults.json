@@ -1,0 +1,132 @@
+{
+"fs_ring_not_filled": [
+"arch/arm64/uart.c",
+[
+[
+"        for (uint32_t i = 0; i < n; i++) logring_put(g_mirror, at + i, b[i]);\n",
+"        (void)0;\n"
+]
+],
+"fwscreen.what_is_printed"
+],
+"fs_last_words_in_the_log_too": [
+"arch/arm64/fwscreen.c",
+[
+[
+"(void)logscreen_turn(&g_screen, g_ring, from, now());",
+"(void)logscreen_turn(&g_screen, g_ring, uart_written(), now());"
+]
+],
+"fwscreen.what_is_printed"
+],
+"fs_log_not_brought_up": [
+"arch/arm64/fwscreen.c",
+[
+[
+"    (void)logscreen_turn(&g_screen, g_ring, from, now());\n",
+""
+]
+],
+"fwscreen.what_is_printed"
+],
+"fs_last_words_from_the_end": [
+"arch/arm64/fwscreen.c",
+[
+[
+"(struct logspan){ from, uart_written() }",
+"(struct logspan){ uart_written(), uart_written() }"
+]
+],
+"fwscreen.what_is_printed"
+],
+"fs_turn_paints_nothing": [
+"arch/arm64/fwscreen.c",
+[
+[
+"    if (written == g_seen && !g_open) return;\n",
+"    if (written != g_seen || !g_open) return;\n"
+]
+],
+"fwscreen.what_is_printed"
+],
+"fs_paints_without_a_picture": [
+"arch/arm64/fwscreen.c",
+[
+[
+"    if (extinction_mmu_off() || !fwscreen_on()) return;\n    struct logspan",
+"    if (extinction_mmu_off()) return;\n    struct logspan"
+]
+],
+"fwscreen.what_is_printed"
+],
+"fs_picture_not_held": [
+"arch/arm64/fwscreen.c",
+[
+[
+"    if (i != 0 || g_state == NO_SCREEN) return false;\n",
+"    if (i != 0 || g_state != MAILBOX_GONE) return false;\n"
+]
+],
+"fwscreen.what_is_printed"
+],
+"fs_picture_held_in_part": [
+"arch/arm64/fwscreen.c",
+[
+[
+"FWSCREEN_MAILBOX : g_picture.size;",
+"FWSCREEN_MAILBOX : g_picture.pitch;"
+]
+],
+"fwscreen.what_is_printed"
+],
+"fs_held_for_ever": [
+"arch/arm64/fwscreen.c",
+[
+[
+"    if (i != 0 || g_state == NO_SCREEN) return false;\n",
+"    if (g_state == NO_SCREEN) return false;\n"
+]
+],
+"fwscreen.what_is_printed"
+],
+"fs_no_room_asked_for": [
+"arch/arm64/mmu.c",
+[
+[
+"n_pages > room || room - n_pages < leave",
+"n_pages > room"
+]
+],
+"fwscreen.map_for_a_picture"
+],
+"fs_through_the_caches": [
+"arch/arm64/mmu.c",
+[
+[
+"PAGE_SHIFT), PTE_KERN_RW_NC, leave);",
+"PAGE_SHIFT), PTE_KERN_RW, leave);"
+]
+],
+"fwscreen.map_for_a_picture"
+],
+"fs_half_a_page": [
+"arch/arm64/mmu.c",
+[
+[
+"    if (size == 0 || (pa & (PAGE_SIZE - 1)) != 0 || size > (size_t)VMALLOC",
+"    if (size == 0 || size > (size_t)VMALLOC"
+]
+],
+"fwscreen.map_for_a_picture"
+],
+"fs_out_of_reach": [
+"arch/arm64/mmu.c",
+[
+[
+"    if (pa + size < pa || (pa + size - 1) >> mmu_pa_bits()) return NULL;\n    return map_window(",
+"    return map_window("
+]
+],
+"fwscreen.map_for_a_picture"
+]
+}
