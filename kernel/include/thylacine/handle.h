@@ -837,13 +837,10 @@ void handle_lock_owner_put(struct Proc *p, struct Spoor *owner, bool granted);
 // get and its put.
 void handle_lock_owner_retire(struct Proc *p, struct Spoor *owner);
 
-// Run Dev.lock_sync(how) on every Spoor in p's table that names owner's file.
-// May sleep; takes no lock across a sync. A release runs on every one and
-// answers 0. A take's stops at an open whose run stays staged and answers why:
-// -T_E_INTR, the mark still set, for a flush that a caught note cancelled, and
-// -T_E_NOLCK where the server has no room. An acquire stops at the first
-// failure and answers it.
-int handle_lock_sync_file(struct Proc *p, struct Spoor *owner, u32 how);
+// Before a take: Dev.lock_sync on every Spoor in p's table that names owner's file.
+// May sleep; takes no lock across a sync. Stops at the first failure and answers it;
+// an open that answers -T_E_STALE can no longer reach the file and fails nothing.
+int handle_lock_sync_file(struct Proc *p, struct Spoor *owner);
 
 // Diagnostics: p's live lock-owner entries.
 u32  handle_lock_owner_count(struct Proc *p);

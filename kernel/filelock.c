@@ -56,9 +56,9 @@ static int file_lock_acquire_sync(struct Proc *p, struct Spoor *c,
         int ir = d->lock_ident(c);
         if (ir != 0) return ir;
     }
-    int rc = d->lock_sync(c, DEV_LOCK_SYNC_ACQUIRE);
+    int rc = d->lock_sync(c);
     if (rc != 0) return rc;
-    return handle_lock_sync_file(p, owner, DEV_LOCK_SYNC_ACQUIRE);
+    return handle_lock_sync_file(p, owner);
 }
 
 // One attempt, as the owner the op names. Never waits.
@@ -66,18 +66,7 @@ static int file_lock_once(struct Proc *p, struct Spoor *c, u32 type,
                           bool proc_owner, u64 start, u64 len,
                           struct t_file_lock *test) {
     bool take = !test && type != SYS_FILE_LOCK_UN;
-    u32  how  = take ? DEV_LOCK_SYNC_TAKE : DEV_LOCK_SYNC_RELEASE;
     if (!proc_owner) {
-        // A set-lock gives up what it replaces, and every open's staged writes
-        // land first, as Linux's NFS client syncs the whole mapping. c's own land
-        // in its lock call: its descriptor may have left the table. A flush a
-        // caught note cancelled cancels a take, as in that lock call, and so does a
-        // run that the server has no room for; an unlock, the re-check's among them,
-        // goes ahead. Any other failure is latched for its open to report.
-        if (!test) {
-            int rr = handle_lock_sync_file(p, c, how);
-            if (rr != 0) return rr;
-        }
         if (take) {
             int sr = file_lock_acquire_sync(p, c, c);
             if (sr != 0) return sr;
@@ -101,16 +90,6 @@ static int file_lock_once(struct Proc *p, struct Spoor *c, u32 type,
             rc = tmp->dev->lock(tmp, type, start, len, test);
             spoor_clunk(tmp);
             return rc;
-        }
-        // A set-lock gives up what it replaces: an unlock its range, a
-        // conversion its old type. Every open's staged writes land first, and
-        // a flush a caught note cancelled cancels a take.
-        if (!test) {
-            int rr = handle_lock_sync_file(p, owner, how);
-            if (rr != 0) {
-                handle_lock_owner_put(p, owner, false);
-                return rr;
-            }
         }
         if (take) {
             int sr = file_lock_acquire_sync(p, c, owner);
