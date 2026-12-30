@@ -537,8 +537,9 @@ static bool dma_widths(u32 ac, u32 sc) {
 // Where the CPU has the bytes [*at, *at + *size) of `bus`, whose widths are `ac` and `sc`: up
 // through every bus above it. The tree is no deeper than DTB_MAX_DEPTH. With `dma` it is a
 // device of that bus that goes there, `dma-ranges` say where it comes out, and what of it gets
-// through every bus is the answer: NONE when that is nothing.
-static enum dtb_reg seen_by_cpu(u32 bus, u32 ac, u32 sc, bool dma, u64 *size, u64 *at) {
+// through every bus is the answer: NONE when that is nothing. `*cut` grows by what did not
+// before it.
+static enum dtb_reg seen_by_cpu(u32 bus, u32 ac, u32 sc, bool dma, u64 *size, u64 *at, u64 *cut) {
     u64 addr = *at, bytes = *size;
     if (!range_holds(addr, bytes)) return DTB_REG_BAD;
     while (bus != DTB_NODE_ROOT) {
@@ -569,6 +570,7 @@ static enum dtb_reg seen_by_cpu(u32 bus, u32 ac, u32 sc, bool dma, u64 *size, u6
                 part = bytes - before < span - from ? bytes - before : span - from;
                 if (part != bytes && !dma) return DTB_REG_BAD;
                 found = true;
+                *cut += before;
                 host = there + from;
             }
             if (!found) return dma ? DTB_REG_NONE : DTB_REG_BAD;
@@ -590,10 +592,10 @@ static enum dtb_reg reg_on(u32 node, u32 bus, u32 idx, u64 *pa, u64 *size) {
     if (tuples < 0) return DTB_REG_BAD;
     if (idx >= (u32)tuples) return DTB_REG_NONE;
     p += (size_t)idx * (ac + sc) * 4;
-    u64 addr = prop_cells(p, ac);
+    u64 addr = prop_cells(p, ac), cut = 0;
     u64 bytes = prop_cells(p + ac * 4, sc);
     if (bytes == 0) return DTB_REG_NONE;
-    if (seen_by_cpu(bus, ac, sc, false, &bytes, &addr) != DTB_REG_OK) return DTB_REG_BAD;
+    if (seen_by_cpu(bus, ac, sc, false, &bytes, &addr, &cut) != DTB_REG_OK) return DTB_REG_BAD;
     *pa = addr;
     *size = bytes;
     return DTB_REG_OK;
@@ -680,8 +682,8 @@ bool dtb_next_dma_bus(u32 *bus) {
     return false;
 }
 
-enum dtb_reg dtb_dma_window(u32 bus, u32 idx, u64 *pa, u64 *size) {
-    if (!pa || !size) return DTB_REG_BAD;
+enum dtb_reg dtb_dma_window(u32 bus, u32 idx, u64 *dev, u64 *pa, u64 *size) {
+    if (!dev || !pa || !size) return DTB_REG_BAD;
     u32 parent, own[2], up[2], len; const u8 *p; bool usable;
     if (!dtb_node_parent(bus, &parent) || !bus_widths(bus, &own[0], &own[1], &usable) || !dma_widths(own[0], own[1])
         || !bus_widths(parent, &up[0], &up[1], &usable) || !dma_widths(up[0], up[1])
@@ -690,11 +692,15 @@ enum dtb_reg dtb_dma_window(u32 bus, u32 idx, u64 *pa, u64 *size) {
     const u32 stride = (own[0] + up[0] + own[1]) * 4;
     if (len % stride) return DTB_REG_BAD;
     if (idx >= len / stride) return DTB_REG_NONE;
-    p += (size_t)idx * stride + own[0] * 4;
+    p += (size_t)idx * stride;
+    u64 from = bus_address(p, own[0]), cut = 0;
+    p += own[0] * 4;
     u64 at = bus_address(p, up[0]), span = prop_cells(p + up[0] * 4, own[1]);
-    const enum dtb_reg r = span != 0 ? seen_by_cpu(parent, up[0], up[1], true, &span, &at) : DTB_REG_NONE;
+    if (!range_holds(from, span)) return DTB_REG_BAD;
+    const enum dtb_reg r = span != 0 ? seen_by_cpu(parent, up[0], up[1], true, &span, &at, &cut) : DTB_REG_NONE;
     if (r == DTB_REG_BAD) return r;
     if (r == DTB_REG_NONE) span = 0;
+    *dev = from + cut;
     *pa = at;
     *size = span;
     return DTB_REG_OK;
@@ -893,17 +899,27 @@ static bool node_by_phandle(u32 phandle, u32 *out) {
     return found == 1;
 }
 
-bool dtb_node_clock(u32 node, u32 *provider, u32 *which) {
-    const u8 *p; u32 len, from, cells;
-    if (!g_dtb.ready || !provider || !which) return false;
-    // One entry of a provider that counts with one cell; nothing here reads any other.
-    if (node_prop(node, "clocks", &p, &len) != 1 || len != 8) return false;
-    const u32 number = prop_be32(p + 4);
+// The one entry of `prop`: a provider, which counts what it has with `cells` cells, and these.
+static bool provided(u32 node, const char *prop, const char *counts, u32 cells, u32 *provider, const u8 **which) {
+    const u8 *p; u32 len, from, own;
+    if (node_prop(node, prop, &p, &len) != 1 || len != 4u + cells * 4u) return false;
     if (!node_by_phandle(prop_be32(p), &from)) return false;
-    if (!node_u32(from, "#clock-cells", &cells) || cells != 1) return false;
+    if (!node_u32(from, counts, &own) || own != cells) return false;
     *provider = from;
-    *which = number;
+    *which = p + 4;
     return true;
+}
+
+bool dtb_node_clock(u32 node, u32 *provider, u32 *which) {
+    const u8 *number;
+    if (!g_dtb.ready || !provider || !which || !provided(node, "clocks", "#clock-cells", 1, provider, &number)) return false;
+    *which = prop_be32(number);
+    return true;
+}
+
+bool dtb_node_mailbox(u32 node, u32 *mailbox) {
+    const u8 *nothing;
+    return g_dtb.ready && mailbox && provided(node, "mboxes", "#mbox-cells", 0, mailbox, &nothing);
 }
 
 static bool is_gic(u32 node) {
@@ -1168,9 +1184,9 @@ static bool pci_window(u32 space, u64 *out_base, u64 *out_size) {
     for (const u8 *const end = p + len; p != end; p += (size_t)(3 + ac + 2) * 4) {
         if (((prop_be32(p) >> 24) & 3u) != space) continue;
         const u64 there = prop_cells(p + 4, 2);
-        u64 base = prop_cells(p + 12, ac), size = prop_cells(p + (size_t)(3 + ac) * 4, 2);
+        u64 base = prop_cells(p + 12, ac), size = prop_cells(p + (size_t)(3 + ac) * 4, 2), cut = 0;
         // A BAR gets the address that the CPU uses, so the two have to be one.
-        if (size == 0 || seen_by_cpu(bus, ac, sc, false, &size, &base) != DTB_REG_OK || base != there) return false;
+        if (size == 0 || seen_by_cpu(bus, ac, sc, false, &size, &base, &cut) != DTB_REG_OK || base != there) return false;
         *out_base = base;
         *out_size = size;
         return true;
@@ -1593,20 +1609,38 @@ bool dtb_bootargs_scan(const u8 *args, u32 len, const char *token) {
 // joey reads no more of the line than this (g_bootargs in usr/joey/joey.c).
 #define BOOTARGS_READ 4095u
 
-VISIBLE_IF_KERNEL_TESTS
-bool dtb_bootargs_scan_number(const u8 *args, u32 len, const char *name, u32 limit, u32 *out) {
-    if (!args || !name || !out) return false;
+// How many words of the first `len` bytes begin with `name`, and where the last one goes on behind it.
+static u32 bootargs_named(const u8 *args, u32 len, const char *name, u32 *at) {
     size_t namelen = k_strlen(name);
-    if (namelen == 0) return false;
-    if (len > BOOTARGS_READ) len = BOOTARGS_READ;
-    u32 words = 0, at = 0;
-    for (u32 i = 0; i + namelen <= len; i++) {
+    u32 words = 0;
+    for (u32 i = 0; namelen != 0 && i + namelen <= len; i++) {
         if (i > 0 && !bootargs_blank(args[i - 1])) continue;
         size_t j = 0;
         while (j < namelen && args[i + j] == (u8)name[j]) j++;
-        if (j == namelen) { words++; at = i + (u32)namelen; }
+        if (j == namelen) { words++; *at = i + (u32)namelen; }
     }
-    if (words != 1) return false;          // of two that differ neither is the right one
+    return words;
+}
+
+VISIBLE_IF_KERNEL_TESTS
+enum dtb_word dtb_bootargs_scan_word(const u8 *args, u32 len, const char *name, const char *value) {
+    if (!args || !name || !value) return DTB_WORD_NONE;
+    if (len > BOOTARGS_READ) len = BOOTARGS_READ;
+    u32 at = 0, words = bootargs_named(args, len, name, &at);
+    if (words == 0) return DTB_WORD_NONE;
+    if (words != 1) return DTB_WORD_OTHER;
+    for (; *value; value++, at++)
+        if (at >= len || args[at] != (u8)*value) return DTB_WORD_OTHER;
+    if (at == BOOTARGS_READ) return DTB_WORD_OTHER;        // the end of the read may have cut the word
+    return at == len || bootargs_blank(args[at]) ? DTB_WORD_IS : DTB_WORD_OTHER;
+}
+
+VISIBLE_IF_KERNEL_TESTS
+bool dtb_bootargs_scan_number(const u8 *args, u32 len, const char *name, u32 limit, u32 *out) {
+    if (!args || !name || !out) return false;
+    if (len > BOOTARGS_READ) len = BOOTARGS_READ;
+    u32 at = 0;
+    if (bootargs_named(args, len, name, &at) != 1) return false;   // of two that differ neither is the right one
     u64 v = 0;
     u32 digits = 0;
     for (; at < len && args[at] >= '0' && args[at] <= '9'; at++, digits++) {
@@ -1647,6 +1681,12 @@ u32 dtb_bootargs_count(const char *token) {
 
 bool dtb_bootargs_has_token(const char *token) {
     return dtb_bootargs_count(token) > 0;
+}
+
+enum dtb_word dtb_bootargs_word(const char *name, const char *value) {
+    const u8 *args;
+    u32 len;
+    return dtb_bootargs(&args, &len) ? dtb_bootargs_scan_word(args, len, name, value) : DTB_WORD_NONE;
 }
 
 bool dtb_bootargs_number(const char *name, u32 limit, u32 *out) {

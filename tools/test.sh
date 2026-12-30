@@ -600,8 +600,9 @@ case "$result" in
                         esac
                         return 0 ;;
                     # What a board has and QEMU's virt never: a bus whose devices reach a part of
-                    # the memory, the BCM2711's generator of random numbers.
-                    thylacine.devmem|thylacine.rng200) return 0 ;;
+                    # the memory, the BCM2711's generator of random numbers, a firmware that gives a
+                    # picture to a kernel whose card asks for one.
+                    thylacine.devmem|thylacine.rng200|thylacine.log-screen) return 0 ;;
                     /lib/libc.so) [[ ! -f "$REPO_ROOT/build/sysroot/lib/libc.so" ]] ;;
                     *) return 1 ;;
                 esac
