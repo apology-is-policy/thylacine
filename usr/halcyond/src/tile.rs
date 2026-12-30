@@ -6089,6 +6089,8 @@ mod tests {
                 assert!(laid <= 6 * 256, "profile {n}, reads {reads}: {laid} lines laid for less room");
                 t.set_content_budget(2 * TWO);
             }
+            // It ends with another picture than it began with, or the tile's own heights would be right unmarked.
+            assert!(t.place_image(1, SIDE, SIDE, vec![0xFF33_6699; (SIDE * SIDE) as usize]));
             t.leave_inspection();
             as_anew(&mut t, "after the reader");
             assert_eq!(t.scrollback.blocks_dropped(), 0, "premise: all the history is there");
