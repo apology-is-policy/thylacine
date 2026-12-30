@@ -29,6 +29,7 @@ def source():
     fail_start = seat.index("    fn fail(")
     fail = seat[fail_start:seat.index("\n    }", fail_start) + len("\n    }")]
     active = next(line for line in seat.splitlines() if line.startswith("    fn active("))
+    layout = seat[seat.index("    fn layout_name("):seat.index("    fn deliver(")]
     paint = screen[screen.index("    pub fn card_lost("):screen.index("    pub fn activate(")]
     paint = replace_once(paint,
         "unsafe { core::ptr::copy_nonoverlapping(next.as_ptr(), BASE as *mut u32, self.pixels); }",
@@ -41,28 +42,43 @@ impl Seat {
             _ => panic!("expected exclusive episode"),
         }
     }
-""" + active + "\n" + fail + """
+""" + active + "\n" + layout + fail + """
 }
 impl Screen {
 """ + paint + "}\n"
 
 
 MUTANTS = [
-    ("ignore-stall", "screen.strip_due() && !device.gpu.stall_pending()", "screen.strip_due()",
+    ("ignore-stall", "(screen.strip_due() || self.next_layout.is_some()) && !device.gpu.stall_pending()",
+     "screen.strip_due() || self.next_layout.is_some()",
      "pending_stall_defers_paint"),
     ("forget-retry", "gpu.transfer(image,", "self.strip_due = false; gpu.transfer(image,",
      "stall_during_upload_retries_once"),
     ("retire-before-flush", "if self.active { gpu.flush", "self.strip_due = false; if self.active { gpu.flush",
      "stall_during_upload_retries_once"),
-    ("fail-on-stall", "&& !device.gpu.stall_pending() {\n                        self.fail",
-     "{\n                        self.fail", "stall_during_upload_retries_once"),
+    ("fail-on-stall", "} else if !device.gpu.stall_pending() {\n                        self.fail",
+     "} else {\n                        self.fail", "stall_during_upload_retries_once"),
     ("ignore-refusal", 'self.fail("private frame repaint");', "return;", "refusal_fails_episode"),
-    ("repeat-visible", "else if screen.strip_due() && !device.gpu.stall_pending() {",
-     "else if screen.strip_due() && !device.gpu.stall_pending() { let _ = ep::call(ep::VISIBLE, &mut m);",
+    ("repeat-visible", "|| self.next_layout.is_some()) && !device.gpu.stall_pending() {",
+     "|| self.next_layout.is_some()) && !device.gpu.stall_pending() { let _ = ep::call(ep::VISIBLE, &mut m);",
      "pending_stall_defers_paint"),
-    ("wrong-mask", "&self.model, self.masked as usize, None", "&self.model, 0, None",
+    ("wrong-mask", "&self.model, self.masked as usize, self", "&self.model, 0, self",
      "pending_stall_defers_paint"),
     ("omit-strip", "if self.card_lost {", "if false {", "new_frame_takes_priority"),
+    ("choice-waits-for-a-frame", "(screen.strip_due() || self.next_layout.is_some())", "screen.strip_due()",
+     "a_chosen_layout_is_shown_and_then_the_keys_go_by_it"),
+    ("choice-is-not-taken", ".is_ok() {\n                        self.layout_is_shown();", ".is_ok() {",
+     "a_chosen_layout_is_shown_and_then_the_keys_go_by_it"),
+    ("choice-is-taken-unseen", "|| self.next_layout.is_some()) && !device.gpu.stall_pending() {",
+     "|| self.next_layout.is_some()) && !device.gpu.stall_pending() { self.layout_is_shown();",
+     "a_layout_whose_name_is_not_seen_is_not_typed_by"),
+    ("old-name-is-painted", ", |next| next.layout.name())", ", |_| self.mods.layout().name())",
+     "a_chosen_layout_is_shown_and_then_the_keys_go_by_it"),
+    ("option-key-stays", "self.mods.both = now.both;", "", "a_chosen_layout_is_shown_and_then_the_keys_go_by_it"),
+    ("frame-takes-no-choice", "self.mods.at(m.sequence);\n                    self.layout_is_shown();",
+     "self.mods.at(m.sequence);", "a_new_frame_has_the_chosen_layouts_name"),
+    ("frame-takes-it-before-the-paint", "let painted = screen.paint(", "self.layout_is_shown(); let painted = screen.paint(",
+     "a_new_frame_has_the_chosen_layouts_name"),
 ]
 
 

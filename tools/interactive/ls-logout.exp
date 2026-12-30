@@ -31,12 +31,12 @@ proc leavers {when want} {
 }
 
 # A line of the login's dialogue. TOOK first: it says who else was reading. Then what login may
-# not say: that a key was pressed which was not.
+# not say: that a key was pressed which was not. On the login's page a sentence may be broken.
 proc login_says {pat what {never "was pressed in what you typed"}} {
     lc_within 30 {
         -re {TOOK ([^\r\n]*)[\r\n]} { lc_fail "a program of the session before was given what was typed at the login: $expect_out(1,string) ($what)" }
-        -ex $never        { lc_fail "login said '$never' ($what)" }
-        -ex $pat          { }
+        -re [lc_words $never] { lc_fail "login said '$never' ($what)" }
+        -re [lc_words $pat] { }
         -re {EXTINCTION:} { lc_extinction_fail "extinction at the login ($what)" }
         timeout           { lc_fail "the login did not say '$pat' ($what)" }
         eof               { lc_fail "qemu exited at the login ($what)" }

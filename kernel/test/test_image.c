@@ -388,6 +388,33 @@ void test_image_eviction_bounds_cache(void) {
     TEST_EXPECT_EQ(image_cache_live_count_for_test(), 0, "cleaned");
 }
 
+// The image that makes room for another goes with its pages, which are spare until each is free.
+void test_image_what_makes_room_goes_in_a_step(void) {
+    (void)image_cache_evict_idle_for_test();
+    const u32 base = capacity_pool_spare();
+    const u64 ev0 = image_cache_evictions_for_test();
+    u32 made = 0, spare = 0;
+    for (u32 i = 0; i <= IMAGE_CACHE_MAX; i++) {
+        if (i == IMAGE_CACHE_MAX) {
+            spare = capacity_pool_spare() - base;
+            phys_wipes_watch_for_test(true);
+        }
+        struct Burrow *b = image_lookup_or_create(mk_spoor(0x50000 + (u64)i, 1), 0, 3 * PAGE_SIZE, false, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+        if (!b) break;
+        made++;
+        for (size_t k = 0; i == 0 && k < 3; k++) burrow_file_install_page_for_test(b, k);
+        burrow_unref(b);
+    }
+    phys_wipes_watch_for_test(false);
+    const u64 evicted = image_cache_evictions_for_test() - ev0;
+    const u32 left = capacity_pool_spare() - base;
+    (void)image_cache_evict_idle_for_test();
+    TEST_ASSERT(made == IMAGE_CACHE_MAX + 1u && evicted == 1u, "fixture: a full cache, and one image more");
+    TEST_ASSERT(spare == 3u && left == 0u, "the oldest had the three pages");
+    TEST_EXPECT_EQ(phys_wipes_spare_for_test(), 3u, "control: they were spare when they went");
+    TEST_EXPECT_EQ(phys_wipes_loose_for_test(), 0u, "in a step, and under no lock");
+}
+
 // Round 34 F2: a cache full of LIVE images bypasses -- the image is never
 // registered and never idle-reclaimable, so it takes a payer like a private one.
 void test_image_bypass_takes_a_payer(void) {
@@ -550,11 +577,28 @@ void test_image_handover_when_only_the_cache_is_left(void) {
     TEST_EXPECT_EQ(image_cache_live_count_for_test(), 0, "cleaned");
 }
 
+// What a strip takes is spare until it is free, and the caller frees it: `between` is the pool's count of
+// spare pages before that.
+static u32 strip_and_free(struct Burrow *b, u32 want, u32 *between) {
+    struct page *leaving = NULL;
+    capacity_step_begin();
+    const u32 taken = burrow_image_strip(b, want, &leaving);
+    *between = capacity_pool_spare();
+    while (leaving) {
+        struct page *pg = leaving;
+        leaving  = pg->next;
+        pg->next = NULL;
+        free_pages(pg, 0);
+    }
+    capacity_step_end();
+    return taken;
+}
+
 // An idle image that gives pages up, or goes, was in nobody's way before and is not for a moment in
 // between: with the pool a page short of a WARNING, and a page above leaving one, nobody is told.
 void test_image_an_idle_one_goes_quietly(void) {
     u64 some[2], all[2];
-    u32 freed = 0, spare = 0, level[2];
+    u32 freed = 0, spare = 0, under_way = 0, level[2];
     (void)image_cache_evict_idle_for_test();
     for (u32 high = 0; high < 2; high++) {
         struct Burrow *b = image_lookup_or_create(mk_spoor(0x5A02, 1), 0, 8 * PAGE_SIZE, false, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
@@ -576,17 +620,54 @@ void test_image_an_idle_one_goes_quietly(void) {
         }
         level[high] = q.level;
         const u64 told = pressure_told_for_test();
-        freed += burrow_image_strip(b, 2);
+        u32 between = 0;
+        freed += strip_and_free(b, 2, &between);
+        under_way += between - before;
         some[high] = pressure_told_for_test() - told;
         (void)image_cache_evict_idle_for_test();
         all[high] = pressure_told_for_test() - told;
         capacity_pool_unpark_for_test(parked);
         account_query_fill(account_root(), &q);
     }
-    TEST_ASSERT(level[0] == ACCOUNT_NORMAL && level[1] == ACCOUNT_WARNING && spare == 12u && freed == 4u,
-                "premise: beside either threshold, with six spare pages");
+    TEST_ASSERT(level[0] == ACCOUNT_NORMAL && level[1] == ACCOUNT_WARNING && spare == 12u && freed == 4u && under_way == 12u,
+                "premise: beside either threshold, with six spare pages, also while two are on their way");
     TEST_ASSERT(some[0] == 0u && some[1] == 0u, "it gives two up and nobody is told");
     TEST_ASSERT(all[0] == 0u && all[1] == 0u, "nor when it goes");
+}
+
+// So are the nodes over them, which go with the last page below each: who is short by these alone has them.
+#define NODES_FAR 600u              // under another leaf than the first pages
+void test_image_the_nodes_over_idle_pages_are_spare(void) {
+    u32 nodes, idle, between, freed, rest, left, spare, tries = 0;
+    bool had;
+    do {
+        (void)image_cache_evict_idle_for_test();
+        const u32 base = capacity_pool_spare();
+        struct Burrow *b = image_lookup_or_create(mk_spoor(0x5A03, 1), 0, 2u * NODES_FAR * PAGE_SIZE, false, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
+        TEST_ASSERT(b != NULL, "an image");
+        burrow_file_install_page_for_test(b, 0);
+        burrow_file_install_page_for_test(b, 1);
+        burrow_file_install_page_for_test(b, NODES_FAR);
+        nodes = burrow_image_pages_for_test(b) - burrow_image_resident_count(b);
+        burrow_unref(b);
+        idle  = capacity_pool_spare() - base;
+        freed = strip_and_free(b, 2, &between);
+        between -= base;
+        rest = capacity_pool_spare() - base;
+        test_pool_leave(0);
+        had = capacity_charge(rest, false);
+        if (had) capacity_uncharge(rest);
+        left  = burrow_image_pages_for_test(b);
+        spare = capacity_pool_spare() - base;
+        (void)image_cache_evict_idle_for_test();
+    } while (test_pool_back_moves() != 0u && ++tries < TEST_POOL_TRIES);
+    TEST_ASSERT(tries < TEST_POOL_TRIES, "premise: a pool that nobody else moves");
+    TEST_EXPECT_EQ(nodes, 3u, "premise: a root, and two leaves");
+    TEST_EXPECT_EQ(idle, 6u, "they are spare with the three pages");
+    TEST_ASSERT(freed == 3u && between == 6u, "a leaf goes with its last page, and is spare until it is free");
+    TEST_EXPECT_EQ(rest, 3u, "a page is left, a leaf and the root");
+    TEST_ASSERT(had, "a program has all three");
+    TEST_ASSERT(left == 0u && spare == 0u, "and nothing is left or counted");
 }
 
 // The pages of an image are spare in the pool while the cache alone holds it, and what it no longer
@@ -608,7 +689,8 @@ void test_image_idle_pages_are_spare(void) {
     const u32 found = capacity_pool_spare() - base;
     burrow_unref(hit);
     const u32 again = capacity_pool_spare() - base, charged = capacity_pool_charged();
-    const u32 freed = burrow_image_strip(b, 2);
+    u32 between = 0;
+    const u32 freed = strip_and_free(b, 2, &between);
     const u32 stripped = capacity_pool_spare() - base, fewer = charged - capacity_pool_charged();
     const u32 walked = image_cache_idle_pages_for_test();
     (void)image_cache_evict_idle_for_test();
@@ -620,6 +702,7 @@ void test_image_idle_pages_are_spare(void) {
     TEST_EXPECT_EQ(found, 0u, "and they are not");
     TEST_EXPECT_EQ(again, 3u, "until that one goes");
     TEST_ASSERT(freed == 2u && fewer >= 2u, "the pool has two of them back");
+    TEST_EXPECT_EQ(between - base, 3u, "which are spare until they are free");
     TEST_ASSERT(stripped == 1u && walked == 1u, "one is left");
     TEST_EXPECT_EQ(left, 0u, "and goes with the image");
 }

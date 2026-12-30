@@ -230,12 +230,15 @@ kernel's own lines are not the log: they go to both media, or to the UART direct
 - **Console-mode boot** (`tools/display-modes/verify-console-mode.exp`,
   `THYLACINE_DISPLAY=console`): asserts no aurora (`joey: /srv/tapestry absent`),
   `/dev/winsize` == `winsize 0 0`, and a clean serial login. This is ALSO the
-  positive control for the silence test: the login prompt reaches serial here.
+  positive control for the silence test: login's two prompts and why it refused
+  reach serial here.
 - **GPU-mode 1b boot** (`tools/display-modes/verify-gpu-headless-1b.exp`,
   `THYLACINE_DISPLAY=gpu-headless` -- the gpu DEPLOYMENT on a `-nographic`
   backend, so it is headless-testable): asserts the boot banner survives on
   serial (direct uart), and that of a login which begins and ends after the
-  silence the log line is on the serial line and the prompt is not.
+  silence the log's lines are on the serial line, and its prompts and why it
+  refused are not. A name and an empty passphrase end that login: on a page an
+  Enter alone does not.
 - **The log** -- `cons.log_off_the_screen`, `cons.log_of_the_keeper` and
   `cons.sys_puts_is_the_log` (kernel/test/test_cons.c): each posture's two media,
   the line ends, the words that are refused, the end of the renderer, the lines of

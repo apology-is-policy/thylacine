@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/EXEC-LOAD-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-12-28
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -373,14 +373,16 @@ to the toucher. Both halves are built.
 allocator (`capacity_set_reclaim`); `alloc_user_pages` calls it with the pages
 it needs whenever `pool_charge` refuses a NON-exempt charge, and asks the pool
 again if it freed anything. Under `g_image_lock` the function picks, repeatedly,
+an image that is leaving the cache (below), and when none of these holds a page
 the least recently used IDLE entry that still holds pages -- `handle_count ==
 1`, `mapping_count == 0`, `burrow_image_resident_count > 0` -- and strips it
-(`burrow_image_strip(b, want - freed)`, [[sub-kernel-burrow]]: resident
-pages taken out of the map lowest slot first and freed, the nodes they empty
+(`burrow_image_strip(b, want - taken, &leaving)`, [[sub-kernel-burrow]]: resident
+pages taken out of the map lowest slot first, the nodes they empty
 too, no COW put since FILE never shares, stopping at the pages still wanted
--- round 3's F14), until `want` pages are freed, or 512 (`IMAGE_RECLAIM_STEP`: the
-lock is held through it, and who wants more asks again), or no idle image holds a
-page; an image stripped in part stays the least recently used and yields the
+-- round 3's F14), until `want` pages are taken, or 256 (`IMAGE_STEP`, one piece of
+a wipe; who wants more asks again), or no idle image holds a
+page. They are freed behind the lock, for each is wiped as it is freed and every start of a
+program needs the lock ([[sub-kernel-mm-phys]]; until 2026-12-29 up to 512 were freed under it); an image stripped in part stays the least recently used and yields the
 rest on the next pick. The entry STAYS cached, empty once every page has
 gone: the next lookup hits it and its next fault pages the same bytes in
 again from the pinned Spoor -- the Image outlives its pages.
@@ -388,6 +390,25 @@ Diagnostics: `g_image_reclaims` (calls that freed a page) and
 `g_image_reclaimed_pages`. The pages it could take are in the pool's `spare` count, which the Burrow keeps
 as its last user goes and a new one comes ([[sub-kernel-burrow]]), so nobody is told of a shortage on
 their account. `image_cache_idle_pages_for_test` adds them up by walking the cache.
+
+**An image that leaves gives its pages back first** (2026-12-30, review OOOO). An idle image leaves the table when its
+session ends, its file loses a name or another image needs its place. Its pages are spare, as room that a program can
+have, until each is free, and to free them takes as long as wiping them does. In the first form the image was out of
+the table and dropped whole: a program that asked for memory meanwhile found nothing in any cache and was refused,
+while the pool said that it had that much room. Now `entry_leave` puts the image on `g_image_leaving`, where the
+reclaim finds it like an entry (and before the entries, for nobody will map it again), and whoever took it out empties
+it with `leaver_empty`: at most 256 pages in one hold of the lock, each round a step that a reclaim which finds nothing
+waits for ([[sub-kernel-mm-phys]]), the CPU offered between two. The image is off the list and has no page left when
+its reference is dropped; `burrow_free_internal` stops the machine at one that has. Lookups do not see the list, so
+what a session's end or a lost name means has not changed.
+Witnesses: `long_loops.an_image_is_wiped` (a thread beside asks for all that counts as spare in the middle of it, and
+has it), `image.what_makes_room_goes_in_a_step`, and `tools/test-burrow-files.py`, where somebody asks wherever the CPU
+is offered; six of its planted faults.
+
+`b->cached` says that the cache holds a reference: from the entry until the image is empty, on `g_image_leaving` too, for
+its pages count as spare that long. The tests' release of an entry in use (`image_cache_test_release`) takes the mark
+away in one hold of `v->lock` with the count (`burrow_uncached_for_test`): between the two a last user could go, and the
+Burrow would leave with spare pages, which stops the machine.
 
 **Why the strip is safe is the eviction proof, reused.** Idle is stable under
 `g_image_lock`: to take a reference or add a mapping a Proc must first come

@@ -143,8 +143,7 @@ proc begin_recovery {name phrase pass phase} {
         lc_expect $prompt "the recovery asks ($phase)"
         lc_send $text
     }
-    lc_expect "Until then nothing is changed." "the phrase opens the keys of $name ($phase)"
-    return [lc_read_phrase $phase]
+    return [lc_read_phrase $phase "Until then nothing is changed."]
 }
 
 # The same, and two words of the new phrase go back, which is what saves it.
@@ -152,8 +151,8 @@ proc recover {name phrase pass phase} {
     set new [begin_recovery $name $phrase $pass $phase]
     lc_send ""
     lc_give_words $new $phase
-    lc_expect "Passphrase reset." "$name has a new passphrase ($phase)"
-    lc_expect "Log in with your new passphrase." "the recovery is done ($phase)"
+    lc_expect_words "Passphrase reset." "$name has a new passphrase ($phase)"
+    lc_expect_words "Log in with your new passphrase." "the recovery is done ($phase)"
     return $new
 }
 

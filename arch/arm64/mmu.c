@@ -1154,34 +1154,13 @@ bool mmu_directmap_is_pagemapped(paddr_t pa) {
 // (There is no per-Proc asid_free in the rolling model -- the old F4
 // asid_free-before-destroy ordering is moot; see proc.c::proc_free.)
 
-// F4 (audit-r-memory-model, P2): before each table page goes back to
-// the buddy, zero its contents. L3 entries are LEAF page descriptors
-// holding PAs of user pages (owned by the VMA layer; we do NOT free
-// those PAs here — only the table page itself). Were we to free the
-// L3 page with the leaf PTE bit-pattern intact, the recycled page
-// would carry PA_user values; if buddy hands the page out as a slab
-// or a non-zeroed user mapping, those PAs become an info-leak vector
-// (Spectre-class speculative reads through the freed slot's bytes).
-// Same logic at L2/L1 for table-pointer bytes. Zeroing PAGE_SIZE
-// bytes per freed table page is microseconds; the bound is the number
-// of installed tables (a few hundred for typical Procs).
-static inline void clear_page_then_free(paddr_t pa) {
-    u64 *p = (u64 *)pa_to_kva(pa);
-    for (u32 i = 0; i < ENTRIES_PER_TABLE; i++) p[i] = 0;
-    // F5-style barrier: drain the clearing stores into the inner-
-    // shareable domain before the page goes back to the buddy
-    // free-list (so the next allocator sees zeroes regardless of CPU).
-    __asm__ __volatile__("dsb ish" ::: "memory");
-    free_pages(pa_to_page(pa), 0);
-}
-
 // `n` counts the L3 tables that went. A space has as many as its budget allows, one for
 // each page of a program that touches one page in 2 MiB, so they offer the CPU.
 static void l3_walk_and_free(paddr_t l3_pa, size_t *n) {
     // L3 entries are LEAF page descriptors. We do NOT free the pages
     // they point at — those belong to the VMA layer (BURROW refcount).
     // We zero + free only the L3 table page itself (F4 hardening).
-    clear_page_then_free(l3_pa);
+    free_pages(pa_to_page(l3_pa), 0);
     sched_loop_offer((*n)++);
 }
 
@@ -1197,7 +1176,7 @@ static void l2_walk_and_free(paddr_t l2_pa, size_t *n) {
         paddr_t l3_pa = e & ~0xFFFull;
         l3_walk_and_free(l3_pa, n);
     }
-    clear_page_then_free(l2_pa);
+    free_pages(pa_to_page(l2_pa), 0);
 }
 
 static void l1_walk_and_free(paddr_t l1_pa, size_t *n) {
@@ -1209,7 +1188,7 @@ static void l1_walk_and_free(paddr_t l1_pa, size_t *n) {
         paddr_t l2_pa = e & ~0xFFFull;
         l2_walk_and_free(l2_pa, n);
     }
-    clear_page_then_free(l1_pa);
+    free_pages(pa_to_page(l1_pa), 0);
 }
 
 paddr_t proc_pgtable_create(void) {
@@ -2204,5 +2183,5 @@ void proc_pgtable_destroy(paddr_t root) {
     // walkers — the bytes are PAs of L1 sub-tables we've just freed;
     // letting them leak through a buddy hand-off is a Spectre-class
     // info-leak vector.
-    clear_page_then_free(root);
+    free_pages(pa_to_page(root), 0);
 }

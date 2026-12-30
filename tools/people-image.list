@@ -36,6 +36,39 @@ in bin/fshalt
 in bin/ut
 in lib/libc.so
 
+# The keyboard layouts, and the licence of the tables that they were made of.
+in lib/keymap/COPYING
+in lib/keymap/at
+in lib/keymap/be
+in lib/keymap/br
+in lib/keymap/ch
+in lib/keymap/ch-fr
+in lib/keymap/cz
+in lib/keymap/de
+in lib/keymap/dk
+in lib/keymap/ee
+in lib/keymap/es
+in lib/keymap/fi
+in lib/keymap/fr
+in lib/keymap/gb
+in lib/keymap/hr
+in lib/keymap/hu
+in lib/keymap/is
+in lib/keymap/it
+in lib/keymap/lt
+in lib/keymap/lv
+in lib/keymap/nl
+in lib/keymap/no
+in lib/keymap/pl
+in lib/keymap/pt
+in lib/keymap/ro
+in lib/keymap/se
+in lib/keymap/si
+in lib/keymap/sk
+in lib/keymap/tr
+in lib/keymap/us
+in lib/keymap/us-intl
+
 # Halcyon, and what one works with in it.
 in bin/halcyon
 in bin/halcyond
