@@ -17,7 +17,9 @@
 //!
 //! The seam contract (HALCYON 14.3): the record ORDER is load-bearing -- it
 //! delimits Beacon zones -- so the producer emits in VT-stream order: before every
-//! Control/Mode and at end-of-chunk the rows that left, and one CellDiff behind them.
+//! Control/Mode and at end-of-chunk the rows that left, and one CellDiff behind them. Only
+//! the frames of a table's rows and cells, of an object and of an emphasis go out behind
+//! the rows alone, and the CellDiff follows with the next record that waits for it.
 
 #![no_std]
 
@@ -428,7 +430,12 @@ impl Producer {
                     self.flush(vt, write);
                 }
                 Boundary::Osc { serial, body } => {
-                    self.flush(vt, write);
+                    if says_what_follows(&body) {
+                        self.end_rows();
+                        self.ship(SHIP_BYTES, write);
+                    } else {
+                        self.flush(vt, write);
+                    }
                     if let Some(c) = classify_osc(serial, &body) {
                         self.control(c);
                     }
@@ -613,6 +620,16 @@ pub fn records(frames: &[u8]) -> Vec<Record> {
     dec.push(frames);
     let read = |f: Result<(u8, Vec<u8>), wire::WireError>| f.and_then(|(tag, payload)| wire::parse_record(tag, &payload));
     core::iter::from_fn(|| dec.next_frame()).map(|f| read(f).expect("a producer's own frame")).collect()
+}
+
+/// Whether a Beacon frame only says what the cells behind it are: a cell or a row of a table, an object, an
+/// emphasis. Each cell names the frame that it was written behind (`Cell::span`), so the cells before such
+/// a frame may go out after it; the rows that left the screen go before it, as they do before every record.
+/// The frames that begin or end a block, and the points, stand between the cells on their two sides.
+fn says_what_follows(payload: &[u8]) -> bool {
+    let Some(frame) = payload.strip_prefix(b"1936;v1;") else { return false };
+    let op = frame.split(|&b| b == b';').next().unwrap_or(frame);
+    matches!(op.strip_prefix(b"/").unwrap_or(op), b"row" | b"cell" | b"obj" | b"em")
 }
 
 /// Route a raw OSC payload (the bytes between the introducer and the terminator)
@@ -1398,6 +1415,23 @@ mod tests {
                 frame: b"\x1b]1936;v1;zone;k=prompt\x1b\\".to_vec()
             })]
         );
+    }
+
+    /// The frames of a line do not send the screen, those between two blocks and the points do; the rows that
+    /// left the screen are always before the frame that they were written before.
+    #[test]
+    fn only_a_frame_that_stands_between_cells_sends_the_screen_before_it() {
+        let z = |b: &str| alloc::format!("\x1b]1936;v1;{b}\x1b\\");
+        for op in ["row", "/row", "cell", "/cell", "obj;type=path;ref=/a", "/obj", "em;class=dim", "/em"] {
+            let out = produce(4, 2, (String::from("a") + &z(op) + "b\r\nc\r\nd" + &z(op) + "e").as_bytes());
+            assert_eq!(kinds(&out), ["other", "scroll", "other", "cells"], "{op}");
+        }
+        for op in ["zone;k=output", "/zone", "table;cols=l", "/table", "hdr;level=1", "/hdr", "pre", "/pre", "aside", "/aside", "rule",
+            "mark;k=exit;code=0", "rows", "objects;x=1", ""] {
+            let out = produce(4, 2, (String::from("a") + &z(op) + "b").as_bytes());
+            assert_eq!(kinds(&out), ["cells", "other", "cells"], "{op}");
+        }
+        assert_eq!(kinds(&produce(4, 2, b"a\x1b]1936;v2;em\x1b\\b")), ["cells", "other", "cells"]);
     }
 
     #[test]

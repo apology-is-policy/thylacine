@@ -651,6 +651,11 @@ place, for which the scenario writes that disk's key over the pool's in a copy o
 `tools/check-production.sh --all` bakes one, runs it, and takes only its PASS for a pass: a default
 account whose wrap is gone must not keep the others from the login.
 
+`ls-login-page` reads where a text stands off the serial line, from the sequence before it, and counts from the login's
+first prompt, so it needs no size in cells. It changes the window while a passphrase is asked for. Nothing on that line says
+when the console has taken the new size: a page that still has the old place is asked for again, and a size that came between
+the reason and the next page is undone and told once more.
+
 A pool baked with `FIRST_START=y` (`owner=none` in the record) has no account, so `lc_require_image`
 refuses it for every scenario that does not name the need `noowner`, and refuses any other pool for
 one that does. `ls-first-start` cuts the power, and saves a file before it, as `ls-corvus-kept` does. It starts with a pool that has

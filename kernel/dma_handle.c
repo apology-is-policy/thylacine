@@ -116,7 +116,7 @@ static unsigned order_for_pages(size_t page_count) {
 static void dma_free_blocks(struct KObj_DMA *k, u32 n) {
     for (u32 i = 0; i < n; i++) {
         if (k->blk[i].pages) {
-            free_pages(k->blk[i].pages, k->blk[i].order);
+            free_pages_in_turns(k->blk[i].pages, k->blk[i].order);
             k->blk[i].pages = NULL;
             k->blk[i].pa    = 0;
         }
@@ -452,11 +452,12 @@ static bool dma_pooled(struct KObj_DMA *k, u32 pages) {
 
 bool kobj_dma_enter_pool(struct KObj_DMA *k) {
     const u32 pages = (u32)kobj_dma_plan_pages(k->size);
-    while (!dma_pooled(k, pages)) {
-        // With nothing left to reclaim, another claim can have taken it in meanwhile.
-        if (!capacity_reclaim_in_turn(pages)) return dma_pooled(k, pages);
-    }
-    return true;
+    struct capacity_search s = { 0 };
+    bool in;
+    while (!(in = dma_pooled(k, pages)) && capacity_search_on(&s, pages)) {}
+    capacity_search_end(&s);
+    // Another claim may have taken it in since, with the last room there was.
+    return in || dma_pooled(k, pages);
 }
 
 // dma_create_body's blocks: full ones, and a last one of its own order.

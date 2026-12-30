@@ -1,0 +1,303 @@
+# The keys as xkeyboard-config's symbols/si has them; its licence is in COPYING here.
+keymap 1
+name SI
+title Slovenian
+key 2 1 ! dead:~ ~
+key 3 2 " dead:ˇ ˇ
+key 4 3 # dead:^ ^
+key 5 4 $ dead:˘ ˘
+key 6 5 % dead:° °
+key 7 6 & dead:˛ ˛
+key 8 7 / dead:` `
+key 9 8 ( dead:˙ ˙
+key 10 9 ) dead:´ '
+key 11 0 = dead:˝ ˝
+key 12 ' ? dead:¨ ¨
+key 13 + * dead:¸ ¸
+key 16 q Q \ Ω
+key 17 w W | Ł
+key 18 e E € €
+key 19 r R ¶ ®
+key 20 t T ŧ Ŧ
+key 21 z Z ← ¥
+key 22 u U ↓ ↑
+key 23 i I → ı
+key 24 o O ø Ø
+key 25 p P þ Þ
+key 26 š Š ÷ dead:°
+key 27 đ Đ × dead:¯
+key 30 a A æ Æ
+key 31 s S „ »
+key 32 d D “ «
+key 33 f F [ ª
+key 34 g G ] Ŋ
+key 35 h H ħ Ħ
+key 37 k K ł &
+key 38 l L ł Ł
+key 39 č Č dead:´ dead:˝
+key 40 ć Ć ß dead:ˇ
+key 41 ¸ ¨ ¬ ¬
+key 43 ž Ž ¤ dead:˘
+key 44 y Y ‘ »
+key 45 x X ’ «
+key 46 c C ¢ ©
+key 47 v V @ `
+key 48 b B { '
+key 49 n N } ´
+key 50 m M § º
+key 51 , ; < ×
+key 52 . : > ÷
+key 53 - _ — –
+key 83 ,
+key 86 < > | ¦
+pair ˙ A Ȧ
+pair ˙ B Ḃ
+pair ˙ C Ċ
+pair ˙ D Ḋ
+pair ˙ E Ė
+pair ˙ F Ḟ
+pair ˙ G Ġ
+pair ˙ H Ḣ
+pair ˙ I İ
+pair ˙ M Ṁ
+pair ˙ N Ṅ
+pair ˙ O Ȯ
+pair ˙ P Ṗ
+pair ˙ R Ṙ
+pair ˙ S Ṡ
+pair ˙ T Ṫ
+pair ˙ W Ẇ
+pair ˙ X Ẋ
+pair ˙ Y Ẏ
+pair ˙ Z Ż
+pair ˙ a ȧ
+pair ˙ b ḃ
+pair ˙ c ċ
+pair ˙ d ḋ
+pair ˙ e ė
+pair ˙ f ḟ
+pair ˙ g ġ
+pair ˙ h ḣ
+pair ˙ m ṁ
+pair ˙ n ṅ
+pair ˙ o ȯ
+pair ˙ p ṗ
+pair ˙ r ṙ
+pair ˙ s ṡ
+pair ˙ t ṫ
+pair ˙ w ẇ
+pair ˙ x ẋ
+pair ˙ y ẏ
+pair ˙ z ż
+pair ° A Å
+pair ° U Ů
+pair ° a å
+pair ° u ů
+pair ° w ẘ
+pair ° y ẙ
+pair ´ A Á
+pair ´ C Ć
+pair ´ E É
+pair ´ G Ǵ
+pair ´ I Í
+pair ´ K Ḱ
+pair ´ L Ĺ
+pair ´ M Ḿ
+pair ´ N Ń
+pair ´ O Ó
+pair ´ P Ṕ
+pair ´ R Ŕ
+pair ´ S Ś
+pair ´ U Ú
+pair ´ W Ẃ
+pair ´ Y Ý
+pair ´ Z Ź
+pair ´ a á
+pair ´ c ć
+pair ´ e é
+pair ´ g ǵ
+pair ´ i í
+pair ´ k ḱ
+pair ´ l ĺ
+pair ´ m ḿ
+pair ´ n ń
+pair ´ o ó
+pair ´ p ṕ
+pair ´ r ŕ
+pair ´ s ś
+pair ´ u ú
+pair ´ w ẃ
+pair ´ y ý
+pair ´ z ź
+pair ˘ A Ă
+pair ˘ E Ĕ
+pair ˘ G Ğ
+pair ˘ I Ĭ
+pair ˘ O Ŏ
+pair ˘ U Ŭ
+pair ˘ a ă
+pair ˘ e ĕ
+pair ˘ g ğ
+pair ˘ i ĭ
+pair ˘ o ŏ
+pair ˘ u ŭ
+pair ˇ A Ǎ
+pair ˇ C Č
+pair ˇ D Ď
+pair ˇ E Ě
+pair ˇ G Ǧ
+pair ˇ H Ȟ
+pair ˇ I Ǐ
+pair ˇ K Ǩ
+pair ˇ L Ľ
+pair ˇ N Ň
+pair ˇ O Ǒ
+pair ˇ R Ř
+pair ˇ S Š
+pair ˇ T Ť
+pair ˇ U Ǔ
+pair ˇ Z Ž
+pair ˇ a ǎ
+pair ˇ c č
+pair ˇ d ď
+pair ˇ e ě
+pair ˇ g ǧ
+pair ˇ h ȟ
+pair ˇ i ǐ
+pair ˇ j ǰ
+pair ˇ k ǩ
+pair ˇ l ľ
+pair ˇ n ň
+pair ˇ o ǒ
+pair ˇ r ř
+pair ˇ s š
+pair ˇ t ť
+pair ˇ u ǔ
+pair ˇ z ž
+pair ¸ C Ç
+pair ¸ D Ḑ
+pair ¸ E Ȩ
+pair ¸ G Ģ
+pair ¸ H Ḩ
+pair ¸ K Ķ
+pair ¸ L Ļ
+pair ¸ N Ņ
+pair ¸ R Ŗ
+pair ¸ S Ş
+pair ¸ T Ţ
+pair ¸ c ç
+pair ¸ d ḑ
+pair ¸ e ȩ
+pair ¸ g ģ
+pair ¸ h ḩ
+pair ¸ k ķ
+pair ¸ l ļ
+pair ¸ n ņ
+pair ¸ r ŗ
+pair ¸ s ş
+pair ¸ t ţ
+pair ^ A Â
+pair ^ C Ĉ
+pair ^ E Ê
+pair ^ G Ĝ
+pair ^ H Ĥ
+pair ^ I Î
+pair ^ J Ĵ
+pair ^ O Ô
+pair ^ S Ŝ
+pair ^ U Û
+pair ^ W Ŵ
+pair ^ Y Ŷ
+pair ^ Z Ẑ
+pair ^ a â
+pair ^ c ĉ
+pair ^ e ê
+pair ^ g ĝ
+pair ^ h ĥ
+pair ^ i î
+pair ^ j ĵ
+pair ^ o ô
+pair ^ s ŝ
+pair ^ u û
+pair ^ w ŵ
+pair ^ y ŷ
+pair ^ z ẑ
+pair ¨ A Ä
+pair ¨ E Ë
+pair ¨ H Ḧ
+pair ¨ I Ï
+pair ¨ O Ö
+pair ¨ U Ü
+pair ¨ W Ẅ
+pair ¨ X Ẍ
+pair ¨ Y Ÿ
+pair ¨ a ä
+pair ¨ e ë
+pair ¨ h ḧ
+pair ¨ i ï
+pair ¨ o ö
+pair ¨ t ẗ
+pair ¨ u ü
+pair ¨ w ẅ
+pair ¨ x ẍ
+pair ¨ y ÿ
+pair ˝ O Ő
+pair ˝ U Ű
+pair ˝ o ő
+pair ˝ u ű
+pair ` A À
+pair ` E È
+pair ` I Ì
+pair ` N Ǹ
+pair ` O Ò
+pair ` U Ù
+pair ` W Ẁ
+pair ` Y Ỳ
+pair ` a à
+pair ` e è
+pair ` i ì
+pair ` n ǹ
+pair ` o ò
+pair ` u ù
+pair ` w ẁ
+pair ` y ỳ
+pair ¯ A Ā
+pair ¯ E Ē
+pair ¯ G Ḡ
+pair ¯ I Ī
+pair ¯ O Ō
+pair ¯ U Ū
+pair ¯ Y Ȳ
+pair ¯ a ā
+pair ¯ e ē
+pair ¯ g ḡ
+pair ¯ i ī
+pair ¯ o ō
+pair ¯ u ū
+pair ¯ y ȳ
+pair ˛ A Ą
+pair ˛ E Ę
+pair ˛ I Į
+pair ˛ O Ǫ
+pair ˛ U Ų
+pair ˛ a ą
+pair ˛ e ę
+pair ˛ i į
+pair ˛ o ǫ
+pair ˛ u ų
+pair ~ A Ã
+pair ~ E Ẽ
+pair ~ I Ĩ
+pair ~ N Ñ
+pair ~ O Õ
+pair ~ U Ũ
+pair ~ V Ṽ
+pair ~ Y Ỹ
+pair ~ a ã
+pair ~ e ẽ
+pair ~ i ĩ
+pair ~ n ñ
+pair ~ o õ
+pair ~ u ũ
+pair ~ v ṽ
+pair ~ y ỹ

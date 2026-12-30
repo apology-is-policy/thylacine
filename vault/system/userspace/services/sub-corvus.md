@@ -23,7 +23,7 @@ hazards: []
 abis: []
 design: ["docs/CORVUS-DESIGN.md", "docs/IDENTITY-DESIGN.md", "docs/USER-AUTHORITY-DESIGN.md", "docs/FIRST-START.md"]
 created: 2026-08-04
-updated: 2026-12-26
+updated: 2026-12-30
 ---
 
 ## Administrative authority specification
@@ -97,7 +97,10 @@ state, eligibility and rate limits remain corvus-owned. See [[sub-imperium]]
 and `docs/IMPERIUM-DESIGN.md §11` for the integrated contract. The request's
 60-s window runs from the request to the SAK; a SAK past it answers TIMEOUT
 without a prompt, and the key prompt then has its own 60 s from the SAK, so a
-requester cannot time a verdict into the person's typing. Every trusted panel
+requester cannot time a verdict into the person's typing. The key may hold letters
+outside ASCII, since a keyboard layout may type them: Backspace takes the whole last
+letter, and the panel shows one mark a letter (`libthyla_rs::utf8`,
+[[sub-libthyla-rs]]); the bound (`MAX_PASS_LEN`) counts bytes. Every trusted panel
 closes only on Enter or Esc, or its bound, and swallows every other byte
 (`console_wait_dismiss`), so the rest of a key typed into a panel never reaches
 the surface the episode returns to ([[dec-2026-11-05-panels-enter-or-esc]]). A

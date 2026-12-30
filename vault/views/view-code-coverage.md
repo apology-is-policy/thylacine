@@ -65,9 +65,9 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**895 owned · 33 unowned · 928 files (96% owned) · ~5761 unswept lines.**
+**901 owned · 33 unowned · 934 files (96% owned) · ~5761 unswept lines.**
 
-Excluded as harness and counted here rather than dropped: **111 files, ~58120 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
+Excluded as harness and counted here rather than dropped: **111 files, ~58129 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
 | area | owned | unowned | unswept lines |
 |---|---:|---:|---:|
@@ -75,8 +75,8 @@ Excluded as harness and counted here rather than dropped: **111 files, ~58120 li
 | usr/pouch-hello | 32 | 12 | 1640 |
 | kernel | 214 | 10 | 1244 |
 | usr/gl-sdl-prove | 0 | 1 | 333 |
-| usr/halcyond | 56 | 1 | 215 |
-| usr/libthyla-rs | 40 | 1 | 196 |
+| usr/halcyond | 57 | 1 | 215 |
+| usr/libthyla-rs | 41 | 1 | 196 |
 | usr/corvus | 9 | 1 | 134 |
 | usr/lib | 149 | 1 | 72 |
 | usr/bus-probe-child | 0 | 1 | 63 |
@@ -91,7 +91,7 @@ Excluded as harness and counted here rather than dropped: **111 files, ~58120 li
 | usr/coreutils | 69 | 0 | 0 |
 | usr/curl | 3 | 0 | 0 |
 | usr/diorama | 2 | 0 | 0 |
-| usr/founding | 2 | 0 | 0 |
+| usr/founding | 3 | 0 | 0 |
 | usr/fshalt | 4 | 0 | 0 |
 | usr/gallery | 2 | 0 | 0 |
 | usr/halcyon | 2 | 0 | 0 |
@@ -102,7 +102,7 @@ Excluded as harness and counted here rather than dropped: **111 files, ~58120 li
 | usr/joey | 1 | 0 | 0 |
 | usr/kaua-term | 5 | 0 | 0 |
 | usr/lantern | 4 | 0 | 0 |
-| usr/lictor | 42 | 0 | 0 |
+| usr/lictor | 45 | 0 | 0 |
 | usr/login | 1 | 0 | 0 |
 | usr/loom-fixture | 1 | 0 | 0 |
 | usr/loom-stress | 1 | 0 | 0 |

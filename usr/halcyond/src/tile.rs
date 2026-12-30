@@ -15,7 +15,8 @@
 // `apply` is the record -> model dispatch (14.11.2). Record order is load-bearing
 // and guaranteed by the producer (the rows that left, then one CellDiff, before every
 // Control/Mode), so a zone frame lands at the exact point between the
-// cells it separates. This module runs NO VT parser and cuts NO zones itself:
+// cells it separates. The frames of a line (a table's row or cell, an object, an
+// emphasis) come before the cells around them: each cell names its own. This module runs NO VT parser and cuts NO zones itself:
 // the kaua-term pre-digested the VT, and the Beacon cut rides the SAME
 // `Transcript::feed` the console path uses (14.11.4), so the format-fuzz surface
 // (parsing an untrusted per-tile stream) is one parser, audited once.
@@ -1160,11 +1161,12 @@ impl Tile {
     /// have left the screen before any repaint showed it.
     /// The same for an open block without a zone (transcript::unwritten_since).
     fn note_written<'c>(&mut self, cells: impl Iterator<Item = &'c vt::Cell> + Clone) {
-        let since = |serial: u32| cells.clone().any(|c| c.span >= serial && c.span != 0 && c.ch != ' ');
-        if self.scrollback.rule_open().is_some_and(since) {
+        let first = |serial: u32| cells.clone().filter(|c| c.span >= serial && c.span != 0 && c.ch != ' ').map(|c| c.span).min();
+        if let Some(at) = self.scrollback.rule_open().and_then(first) {
             self.scrollback.end_rule();
+            self.spans.end_rule(at, self.scrollback.last_serial());
         }
-        if self.scrollback.unwritten_since().is_some_and(since) {
+        if self.scrollback.unwritten_since().and_then(first).is_some() {
             self.scrollback.note_text();
         }
     }
@@ -4360,9 +4362,9 @@ mod tests {
         for sheet in &both_profiles() {
             let mut gs = GlyphSource::new_vendored(1024);
             let mut r = Seat::new(40, 8, sheet);
-            r.hears(&(z("zone;k=output") + "old\r\n\x1b[2J\x1b[H" + &(0..7).map(file).collect::<String>()));
+            r.hears(&(z("zone;k=output") + "old\r\n\x1b[2J\x1b[H" + (0..8).map(file).collect::<String>().trim_end()));
             let mut out = Vec::new();
-            r.p.feed(&mut r.v, (file(7) + &file(8)).as_bytes(), &mut out);
+            r.p.feed(&mut r.v, (String::from("\r\n") + &file(8)).as_bytes(), &mut out);
             let left = out.iter().position(|rec| matches!(rec, Record::ScrollOff { .. })).expect("premise: rows leave");
             out.drain(..=left).for_each(|rec| r.t.apply(rec));
             let over = r.t.over();
@@ -5543,6 +5545,82 @@ mod tests {
             let left: u64 = [1, 2, 130].map(|seed| one_flow(&sheet, seed, [8, 3000], (3, 2, 700), 6000, &[]).0).iter().sum();
             assert!(left > 1000, "premise: {left}");
         }
+    }
+
+    /// All that a tile keeps and shows, as text: each cell with its look and its object.
+    fn all_of(t: &Tile) -> Vec<String> {
+        let cells = |b: &Block, cells: &[crate::transcript::TCell]| -> String {
+            let cell = |c: &crate::transcript::TCell| {
+                let s = b.styles[c.style as usize];
+                let o = (s.obj as usize).checked_sub(1).map(|i| &b.objs[i]);
+                alloc::format!("{}{:x}.{:x}.{}.{}.{}{} ", c.ch, s.fg, s.bg, s.attrs, s.em, s.hdr, o.map_or(String::new(), |o| alloc::format!("<{} {}>", o.ty, o.refv)))
+            };
+            cells.iter().map(cell).collect()
+        };
+        let live = t.live_block();
+        let mut out = Vec::new();
+        for b in t.scrollback.frozen_blocks().iter().chain([t.scrollback.open_block(), &live.0]) {
+            out.push(alloc::format!("{} {:?} {:?} {:?} {:?} {} {:?}", b.id, b.kind, b.exit, b.cmd, b.class(), b.late, b.badges));
+            out.extend(b.items.iter().map(|i| match i {
+                Item::Line(l) => alloc::format!("line {:?} {} {}", l.class, l.episode, cells(b, &l.cells)),
+                Item::Table(t) => {
+                    let rows: Vec<String> = t.rows.iter().map(|r| r.iter().map(|c| cells(b, c)).collect::<Vec<_>>().join("|")).collect();
+                    alloc::format!("table {} {:?} {} {:?} {}", t.src, t.cols, t.hdr, t.starts, rows.join(" / "))
+                }
+                Item::Rule => String::from("rule"),
+                Item::Pre(ls) => ls.iter().map(|l| alloc::format!("pre {} {}", l.episode, cells(b, &l.cells))).collect(),
+                Item::Image { .. } => panic!("no program sends one so"),
+            }));
+        }
+        out.push(alloc::format!("{:?}", live.1));
+        out
+    }
+
+    /// The producer sends the frames of a line and then its cells. One tile has it so, and one has the
+    /// screen sent before each frame, for its producer never has two in one chunk: both keep the same.
+    #[test]
+    fn a_lines_frames_may_come_before_its_cells() {
+        let mut left = 0;
+        for seed in 1..=24u32 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9);
+            let mut next = |k: u32| {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                (rng >> 7) % k
+            };
+            let rows = 3 + seed as usize % 9;
+            let mut both = [(); 2].map(|_| {
+                let mut v = vt::Vt::with_palette(40, rows, libhalcyon::theme::daylight_palette());
+                v.set_capture_events(true);
+                (daylight_tile(40, rows), kaua_term::Producer::new(&v), v)
+            });
+            let mut said = String::from("\x1b]1936;v1;zone;k=prompt\x1b\\$ ");
+            for c in 0..6 {
+                let pieces = next(14);
+                said += &seam_command(&alloc::format!("cmd {c}"), &random_output(&mut next, 1 + 2 * (seed % 2), pieces));
+            }
+            let mut from = 0;
+            while from < said.len() {
+                let to = (from + 1 + next(600) as usize).min(said.len());
+                let chunk = &said.as_bytes()[from..to];
+                let [(t, p, v), (t2, p2, v2)] = &mut both;
+                seam_step(t, p, v, chunk);
+                let mut at = 0;
+                while at < chunk.len() {
+                    let end = chunk[at + 1..].windows(2).position(|w| w == b"\x1b]").map_or(chunk.len(), |i| at + 1 + i);
+                    seam_step(t2, p2, v2, &chunk[at..end]);
+                    at = end;
+                }
+                let (a, b) = (all_of(t), all_of(t2));
+                if let Some(i) = (0..a.len().max(b.len())).find(|&i| a.get(i) != b.get(i)) {
+                    panic!("seed {seed}, {i}: {:#?}\nwanted {:#?}\nafter {:?}", a.get(i), b.get(i), &said[..to]);
+                }
+                from = to;
+            }
+            left += both[0].0.scrollback.rows_left();
+        }
+        assert!(left > 1000, "premise: much has left the screens: {left}");
     }
 
     /// The lines of a tile's whole flow, as text; a badge is its own line.
