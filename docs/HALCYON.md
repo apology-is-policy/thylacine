@@ -1679,7 +1679,9 @@ panes: any Proc of that user can read a pane's `/env` through
 `/proc/<pid>/environ`, and that user's panes are one authority domain (corrected
 2026-09-29: this paragraph first called the token an authority axis, isolated
 from every other pane; `dec-2026-09-29-inline-media-one-principal`). The DoS
-floor: `MAX_CONNS = 2` bounds concurrent transfers; the per-image cap is the heap
+floor: `MAX_CONNS = 2` bounds concurrent transfers, and the finished images that
+the compositor has yet to take (while two of these lie there the next transfer waits
+for the compositor's next pass; it is not refused, S29-809); the per-image cap is the heap
 residual divided by `MAX_CONNS` (so the aggregate in-flight fits the residual);
 the per-pane **stored** quota (live placements + raster bytes) is the tile
 transcript's own content budget (`inject_image` → `enforce_budget` evicts frozen

@@ -78,7 +78,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md", "docs/HALCYON-INTERACTION-TRANSCRIPT.md"]
 created: 2026-09-05
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -2229,7 +2229,7 @@ each raster to the tile it came from. `paneplace.rs` (the syscall shell) +
   (the pane is gone), never misrouted. `unregister_leaf` drops a closed tile's
   route at every reap site (the surface-event reap, the ingest reap).
 - **The DoS floor.** `MAX_CONNS` = 2 bounds concurrent transfers (a third
-  `view` WAITS); the per-image cap is `place_limits(..).new`: the same heap residual
+  connection is refused at once, since 2026-10-04); the per-image cap is `place_limits(..).new`: the same heap residual
   as the console DIVIDED by `MAX_CONNS`, or less when the account has not the room, so the aggregate in-flight
   (`MAX_CONNS x per-image-peak`) stays within the residual at every display scale
   -- a static bound, no cross-connection byte sum, `inlineaccum` untouched. The
@@ -2237,6 +2237,20 @@ each raster to the tile it came from. `paneplace.rs` (the syscall shell) +
   The cache holds at most 64 images and evicts FIFO under byte pressure. Missing
   rasters render the original caption. Cache changes invalidate layout heights;
   ID zero is reserved for console direct insertion.
+- **Finished images wait for the UI, and the next image for them.** The mailbox keeps
+  two of them (`completed`), which the UI empties once a pass. A pass can take long: a
+  tile that is being built holds it up. Until 2026-12-30 every write was answered E_BUSY
+  meanwhile, and `view` said that the channel had refused its picture, with memory to
+  spare (S29-809). Now `Room::of` (`inlineaccum`, pure) tells three cases apart. `Now`.
+  `No` (E_NOMEM): the transfers beside this one leave no room for it. `Later`: only
+  finished images are in the way. The write then stays unread at the head of its stream
+  (`Dispatch::Wait`, [[sub-halcyond-service-wire]]).
+  A transfer never waits for another transfer, or two that are half here would wait for
+  good. `Mailbox.turn` moves with whatever that judgement rests on (an image taken or
+  dropped, the limits, the routes), and each of these wakes the owner; a connection that
+  waits is served again when `turn` is another than the one it was judged by
+  (`Conn.judged`, read under the same lock as the rest), and asks its descriptor for
+  nothing before. A peer that hangs up meanwhile loses its connection.
 
 ## Data structures
 
