@@ -3911,6 +3911,55 @@ u64 dev9p_wb_queue_waits(void) {
 }
 #endif // KERNEL_TESTS
 
+// The newest of the file's other holders registered before *lim whose run no closer has,
+// with a reference for the caller, and *lim behind it. NULL at the end; or with *soon, at
+// a run on its way to the queue, where the next look begins.
+static __attribute__((noinline)) struct Spoor *
+wb_holder_due(struct dev9p_priv *self, u64 path, u64 *lim, bool *soon) {
+    struct p9_client *cl = self->client;
+    struct dev9p_fkey k = wb_key_of(self, path);
+    struct wb_reg_bucket *b = wb_reg_bucket_of(cl, path);
+    struct Spoor *due = NULL;
+    *soon = false;
+    spin_lock(&b->lock);
+    for (struct dev9p_wb_reg *e = b->head; e; e = e->next) {
+        if (e->seq >= *lim || e->cl != cl || !wb_same(k, e->path, e->has_gen, e->gen))
+            continue;
+        struct dev9p_priv *h = e->holder;
+        if (h == self) continue;
+        if (h) {
+            spin_lock(&h->wb_lock);
+            bool held = h->wb_len || h->wb_flushers;
+            wb_unlock(h);
+            if (!held) continue;
+            if (spoor_tryref(h->wb_spoor)) {
+                due  = h->wb_spoor;
+                *lim = e->seq;
+                break;
+            }
+        } else if (!e->job || wb_job_queued(e)) {
+            continue;
+        }
+        *soon = true;
+        *lim  = e->seq + 1u;
+        break;
+    }
+    spin_unlock(&b->lock);
+    return due;
+}
+
+// c's held run goes to the session's closer, and the caller's reference with it. False
+// where there is no memory for that: the run is lost and told, and the reference is still
+// the caller's.
+static __attribute__((noinline)) bool wb_holder_give(struct Spoor *c, u64 path) {
+    struct dev9p_priv *h = priv_of(c);
+    if (lock_flush_give(h, c, /*release_locks=*/false, /*staged=*/true) == 0) return true;
+    spin_lock(&h->wb_lock);
+    if (h->wb_len && !h->wb_flushers) wb_run_lost_locked(h, path, -T_E_IO);
+    wb_unlock(h);
+    return false;
+}
+
 // For a thread that a death has reached and that is about to leave a closer the release
 // of a lock on self's file: the closer lands the file's held runs first, whichever open
 // has them, since it serves a session in order (FID-LIFECYCLE section 9). It has self's
@@ -3926,56 +3975,22 @@ u64 dev9p_wb_queue_waits(void) {
 // or be about to: its mark does not say which.) One in the air is out of reach: this thread
 // may not wait for it, and what its flusher has not sent yet can land behind the release.
 // The reference may be the last by now, whose close ends there for the same reason.
-static void wb_holders_queue(struct dev9p_priv *self, u64 path) {
-    struct p9_client *cl = self->client;
-    if (!cl->loose) return;
-    struct dev9p_fkey k = wb_key_of(self, path);
-    struct wb_reg_bucket *b = wb_reg_bucket_of(cl, path);
-    u64 lim = ~0ull;
-    for (bool more = true; more;) {
-        struct Spoor *due[WB_LEG_VISIT_MAX];
-        u32  n    = 0;
-        bool soon = false;      // a run on its way to the queue
-        more = false;
-        spin_lock(&b->lock);
-        for (struct dev9p_wb_reg *e = b->head; e; e = e->next) {
-            if (e->seq >= lim || e->cl != cl || !wb_same(k, e->path, e->has_gen, e->gen))
-                continue;
-            struct dev9p_priv *h = e->holder;
-            if (h == self) continue;
-            if (h) {
-                spin_lock(&h->wb_lock);
-                bool held = h->wb_len || h->wb_flushers;
-                wb_unlock(h);
-                if (!held) continue;
-                if (n < WB_LEG_VISIT_MAX) {
-                    if (spoor_tryref(h->wb_spoor)) {
-                        due[n++] = h->wb_spoor;
-                        continue;
-                    }
-                    soon = true;
-                }
-            } else {
-                if (!e->job || wb_job_queued(e)) continue;
-                soon = true;
-            }
-            more = true;
-            lim  = e->seq + 1u;
-            break;
-        }
-        spin_unlock(&b->lock);
-        for (u32 i = 0; i < n; i++) {
-            struct dev9p_priv *h = priv_of(due[i]);
-            if (lock_flush_give(h, due[i], /*release_locks=*/false, /*staged=*/true) == 0)
-                continue;
-            spin_lock(&h->wb_lock);
-            if (h->wb_len && !h->wb_flushers) wb_run_lost_locked(h, path, -T_E_IO);
-            wb_unlock(h);
-            spoor_clunk(due[i]);
-        }
-        if (soon) {
+//
+// One holder at a time, and nothing of the look or of the queueing on the stack when its
+// reference goes: that close is a second one below the caller's.
+static __attribute__((noinline)) void wb_holders_queue(struct dev9p_priv *self, u64 path) {
+    if (!self->client->loose) return;
+    u64  lim  = ~0ull;      // the entries not yet passed registered before this
+    bool soon = false;      // a run on its way to the queue
+    for (;;) {
+        struct Spoor *c = wb_holder_due(self, path, &lim, &soon);
+        if (c) {
+            if (!wb_holder_give(c, path)) spoor_clunk(c);
+        } else if (soon) {
             __atomic_fetch_add(&g_wb_queue_waits, 1u, __ATOMIC_RELAXED);
             if (!sched_yield_hint()) __asm__ __volatile__("yield" ::: "memory");
+        } else {
+            return;
         }
     }
 }

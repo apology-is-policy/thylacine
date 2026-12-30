@@ -254,7 +254,10 @@ dev9p serves the five lock slots of [[sub-kernel-dev]] for
   (`p9_close_job.queued`, stored under the closer lock), which waits on no server, and never on
   this thread, for an open with a run shares its file's name with no other holder
   (`.a_dying_close_waits_for_a_run_on_its_way`). A run with no memory to queue it is lost and
-  latched (`.a_dying_close_loses_what_it_cannot_queue`).
+  latched (`.a_dying_close_loses_what_it_cannot_queue`). The reference dropped then may be that
+  open's last, and its close runs below the first one, on the kernel's deepest call path
+  (`tools/check-kernel-stack.py`): `wb_holders_queue` takes one holder at a time and keeps the
+  look (`wb_holder_due`) and the hand-over (`wb_holder_give`) out of its own frame.
 - `dev9p_lock_owner(c)` mints a second owner on `c`'s file: a zero-name
   Twalk clone of `c`'s fid into a fresh fid (Stratum admits the clone of an
   open fid). A clone that fails answers ESTALE or EINTR as they are and otherwise
