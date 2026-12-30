@@ -51,23 +51,17 @@ static u32            g_lk_last_type;
 static u64            g_lk_last_start, g_lk_last_len;
 static bool           g_lk_last_test;
 static u32            g_lk_un_seq;         // seq of the last unlock
-static u32            g_lk_sync_n;         // .lock_sync(RELEASE) calls
-static u32            g_lk_sync_last_seq;
-static struct Spoor  *g_lk_synced[8];
-static void         (*g_lk_sync_do)(void); // runs once, inside the next .lock_sync(RELEASE)
-static u32            g_lk_acq_n;          // .lock_sync(ACQUIRE) calls
+static u32            g_lk_acq_n;          // .lock_sync calls
+static void         (*g_lk_acq_do)(void);  // runs once, inside the next one
 static u32            g_lk_acq_last_seq;
 static struct Spoor  *g_lk_acquired[8];
-static struct Spoor  *g_lk_acq_fail;       // .lock_sync(ACQUIRE) on this Spoor fails
+static struct Spoor  *g_lk_acq_fail;       // .lock_sync on this Spoor fails
 static int            g_lk_acq_fail_rc;
-static struct Spoor  *g_lk_rel_fail;       // .lock_sync(RELEASE) on this Spoor fails
-static int            g_lk_rel_fail_rc;
-static bool           g_lk_rel_fail_mark;  // and leaves the caller's call unwound
-static struct Spoor  *g_lk_rel_fail_armed; // becomes g_lk_rel_fail at the mid-call close
-static u32            g_lk_rel_fail_hits;  // release syncs that failed as the knobs said
-// The caller's note_interruptible at the last take, unlock, release sync and
-// fd_close the fake served: which of its waits a caught note could unwind.
-static bool           g_lk_take_intr, g_lk_un_intr, g_lk_sync_intr, g_lk_fd_close_intr;
+static int            g_lk_refuse_rc;      // != 0: a take's .lock answers this, and takes nothing
+static bool           g_lk_refuse_mark;    // and leaves the caller's call unwound
+// The caller's note_interruptible at the last take, unlock and fd_close the fake
+// served: which of its waits a caught note could unwind.
+static bool           g_lk_take_intr, g_lk_un_intr, g_lk_fd_close_intr;
 static u32            g_lk_take_seq;       // seq of the last take that reached .lock
 static hidx_t         g_lk_close_fd = -1;  // close this fd inside the next .lock
 static u8             g_lk_owner_tag;      // aux of a minted owner
@@ -77,7 +71,6 @@ static struct Spoor  *g_lk_dead;           // .lock_ident on this Spoor answers 
 static int            g_lk_ident_fail;     // != 0: and answers this instead
 static u32            g_lk_idents;         // .lock_ident calls that asked the "server"
 static u32            g_lk_fd_closes;      // .fd_close calls
-static u32            g_lk_held_close_seq; // seq of the last .fd_close that held a lock
 static struct Spoor  *g_lk_fd_close_last;  // the Spoor it last ran on
 static bool           g_lk_fd_close_heard; // what its caller said of the answer
 static u32            g_lk_closes;         // .close calls: last references
@@ -95,18 +88,15 @@ static void lk_reset(void) {
     g_lk_last_type = 0;
     g_lk_last_start = g_lk_last_len = 0;
     g_lk_last_test = false;
-    g_lk_un_seq = g_lk_sync_n = g_lk_sync_last_seq = 0;
-    for (u32 i = 0; i < 8; i++) g_lk_synced[i] = NULL;
+    g_lk_un_seq = 0;
+    g_lk_acq_do = NULL;
     g_lk_acq_n = g_lk_acq_last_seq = g_lk_take_seq = 0;
     for (u32 i = 0; i < 8; i++) g_lk_acquired[i] = NULL;
     g_lk_acq_fail = NULL;
     g_lk_acq_fail_rc = 0;
-    g_lk_rel_fail = NULL;
-    g_lk_rel_fail_rc = 0;
-    g_lk_rel_fail_mark = false;
-    g_lk_rel_fail_armed = NULL;
-    g_lk_rel_fail_hits = 0;
-    g_lk_take_intr = g_lk_un_intr = g_lk_sync_intr = g_lk_fd_close_intr = false;
+    g_lk_refuse_rc = 0;
+    g_lk_refuse_mark = false;
+    g_lk_take_intr = g_lk_un_intr = g_lk_fd_close_intr = false;
     g_lk_close_fd = -1;
     g_lk_stale = NULL;
     g_lk_stale_path = 0;
@@ -163,10 +153,10 @@ static int lk_lock(struct Spoor *c, u32 type, u64 start, u64 len,
         hidx_t fd = g_lk_close_fd;
         g_lk_close_fd = -1;
         handle_close(current_thread()->proc, fd);
-        if (g_lk_rel_fail_armed) {
-            g_lk_rel_fail = g_lk_rel_fail_armed;
-            g_lk_rel_fail_armed = NULL;
-        }
+    }
+    if (g_lk_refuse_rc && !test && type != SYS_FILE_LOCK_UN) {
+        if (g_lk_refuse_mark) current_thread()->note_call_unwound = true;
+        return g_lk_refuse_rc;
     }
     // A fid of a file that has died (the server answers ESTALE; its records
     // went with the file).
@@ -246,32 +236,15 @@ static int lk_ident(struct Spoor *c) {
     return 0;
 }
 
-static int lk_sync(struct Spoor *c, u32 how) {
+static int lk_sync(struct Spoor *c) {
     g_lk_seq++;
-    if (how == DEV_LOCK_SYNC_ACQUIRE) {
-        if (g_lk_acq_n < 8) g_lk_acquired[g_lk_acq_n] = c;
-        g_lk_acq_n++;
-        g_lk_acq_last_seq = g_lk_seq;
-        return c == g_lk_acq_fail ? g_lk_acq_fail_rc : 0;
-    }
-    if (g_lk_sync_n < 8) g_lk_synced[g_lk_sync_n] = c;
-    g_lk_sync_n++;
-    g_lk_sync_last_seq = g_lk_seq;
-    g_lk_sync_intr = current_thread()->note_interruptible;
-    void (*once)(void) = g_lk_sync_do;
-    g_lk_sync_do = NULL;
+    if (g_lk_acq_n < 8) g_lk_acquired[g_lk_acq_n] = c;
+    g_lk_acq_n++;
+    g_lk_acq_last_seq = g_lk_seq;
+    void (*once)(void) = g_lk_acq_do;
+    g_lk_acq_do = NULL;
     if (once) once();
-    if (c != g_lk_rel_fail) return 0;
-    g_lk_rel_fail_hits++;
-    // dev9p's cancelled flush: a caught note unwound the Twrite's wait.
-    if (g_lk_rel_fail_mark) current_thread()->note_call_unwound = true;
-    return g_lk_rel_fail_rc;
-}
-
-static bool lk_held(struct Spoor *c) {
-    for (u32 i = 0; i < LK_MAXREC; i++)
-        if (lk_recs()[i].live && lk_recs()[i].owner == c) return true;
-    return false;
+    return c == g_lk_acq_fail ? g_lk_acq_fail_rc : 0;
 }
 
 // A last close releases what this Spoor holds, as dev9p's whole-file unlock does.
@@ -281,7 +254,6 @@ static int lk_fd_close(struct Spoor *c, bool heard) {
     g_lk_fd_close_last = c;
     g_lk_fd_close_heard = heard;
     g_lk_fd_close_intr = current_thread()->note_interruptible;
-    if (lk_held(c)) g_lk_held_close_seq = g_lk_seq;
     for (u32 i = 0; i < LK_MAXREC; i++)
         if (lk_recs()[i].live && lk_recs()[i].owner == c) lk_recs()[i].live = false;
     return 0;
@@ -305,7 +277,6 @@ static struct Dev g_lk_dev = {
     .name           = "locktest",
     .close          = lk_close,
     .fd_close       = lk_fd_close,
-    .lock_held      = lk_held,
     .lock           = lk_lock,
     .lock_owner     = lk_lock_owner,
     .lock_same_file = lk_same_file,
@@ -318,21 +289,10 @@ static struct Dev g_lk_nolock_dev = {
     .name = "locktest-none",
 };
 
-static bool lk_synced(struct Spoor *c) {
-    for (u32 i = 0; i < 8 && i < g_lk_sync_n; i++)
-        if (g_lk_synced[i] == c) return true;
-    return false;
-}
-
 static bool lk_acquired(struct Spoor *c) {
     for (u32 i = 0; i < 8 && i < g_lk_acq_n; i++)
         if (g_lk_acquired[i] == c) return true;
     return false;
-}
-
-static void lk_sync_reset(void) {
-    g_lk_sync_n = g_lk_sync_last_seq = 0;
-    for (u32 i = 0; i < 8; i++) g_lk_synced[i] = NULL;
 }
 
 static void lk_acq_reset(void) {
@@ -508,22 +468,13 @@ void test_filelock_refusals(void) {
 
 static void file_owner_body(struct lk_fix *f, int a, int b, int c) {
     const u64 W = SYS_FILE_LOCK_WR, R = SYS_FILE_LOCK_RD, U = SYS_FILE_LOCK_UN;
-    lk_sync_reset();
     TEST_EXPECT_EQ(lk_call(f, a, W, 0, 10), (s64)0, "open file A takes a write lock");
     TEST_EXPECT_EQ(g_lk_last_spoor, f->sp[a], "as itself");
-    TEST_ASSERT(lk_synced(f->sp[a]) && lk_synced(f->sp[b]) && !lk_synced(f->sp[c]),
-                "after landing the writes of every open of file 1, and only file 1");
-    TEST_ASSERT(g_lk_sync_last_seq < g_lk_take_seq, "before the take was sent");
-    lk_sync_reset();
     TEST_EXPECT_EQ(lk_call(f, b, R | SYS_FILE_LOCK_TEST, 0, 10), -(s64)T_E_FAULT,
                    "a test runs (its answer faults on kproc)");
-    TEST_EXPECT_EQ(g_lk_sync_n, 0u, "and lands nothing");
     TEST_EXPECT_EQ(lk_call(f, b, R, 5, 10), -(s64)T_E_AGAIN,
                    "open file B of the same file conflicts");
-    lk_sync_reset();
     TEST_EXPECT_EQ(lk_call(f, a, U, 0, 0), (s64)0, "A unlocks");
-    TEST_ASSERT(lk_synced(f->sp[a]) && lk_synced(f->sp[b]),
-                "after landing the writes of every open of the file");
     TEST_EXPECT_EQ(lk_call(f, b, R, 5, 10), (s64)0, "and B's read lock is granted");
     TEST_EXPECT_EQ(g_lk_mints, 0u, "the open-file owner mints nothing");
     TEST_EXPECT_EQ(handle_lock_owner_count(f->p), 0u, "and keeps no entry");
@@ -553,27 +504,18 @@ static void proc_owner_body(struct lk_fix *f, int a, int b, int c) {
     TEST_ASSERT(owner != f->sp[a] && owner != f->sp[b], "the lock is the owner's, not A's");
     TEST_EXPECT_EQ(lk_call(f, b, R, 0, 10), -(s64)T_E_AGAIN,
                    "an open-file lock conflicts with the Proc's own lock");
-    lk_sync_reset();
     TEST_EXPECT_EQ(lk_call(f, b, R | P, 0, 10), (s64)0,
                    "the Proc's read lock through B replaces its write lock");
-    TEST_ASSERT(lk_synced(f->sp[a]) && lk_synced(f->sp[b]) && !lk_synced(f->sp[c]),
-                "after landing the writes of every open of file 1, and only file 1");
-    TEST_ASSERT(g_lk_sync_last_seq < g_lk_take_seq, "before the conversion was sent");
     TEST_EXPECT_EQ(g_lk_last_spoor, owner, "on the same owner");
     TEST_EXPECT_EQ(g_lk_mints, 1u, "adopted, not minted");
     TEST_EXPECT_EQ(lk_call(f, b, R, 0, 10), (s64)0, "and now admits B's read lock");
     TEST_EXPECT_EQ(lk_call(f, c, W | P, 0, 0), (s64)0, "a second file");
     TEST_EXPECT_EQ(g_lk_mints, 2u, "mints a second owner");
     TEST_EXPECT_EQ(handle_lock_owner_count(f->p), 2u, "two entries");
-    lk_sync_reset();
     TEST_EXPECT_EQ(lk_call(f, a, R | SYS_FILE_LOCK_TEST | P, 0, 10), -(s64)T_E_FAULT,
                    "a test runs (its answer faults on kproc)");
-    TEST_EXPECT_EQ(g_lk_sync_n, 0u, "and lands nothing");
     TEST_EXPECT_EQ(lk_call(f, a, SYS_FILE_LOCK_UN | P, 0, 0), (s64)0,
                    "the Proc unlocks file 1 through A");
-    TEST_ASSERT(lk_synced(f->sp[a]) && lk_synced(f->sp[b]) && !lk_synced(f->sp[c]),
-                "after landing the writes of every open of file 1, and only file 1");
-    TEST_ASSERT(g_lk_sync_last_seq < g_lk_un_seq, "before the unlock was sent");
     TEST_EXPECT_EQ(handle_lock_owner_count(f->p), 2u, "the entry stays");
 }
 
@@ -590,8 +532,7 @@ void test_filelock_proc_owner(void) {
 }
 
 // -----------------------------------------------------------------------------
-// Any close of a descriptor of the file drops the Proc's locks on it, after
-// landing every staged write the Proc can reach.
+// Any close of a descriptor of the file drops the Proc's locks on it.
 // -----------------------------------------------------------------------------
 
 static void close_drops_body(struct lk_fix *f, int a, int b, int d, int op) {
@@ -608,7 +549,6 @@ static void close_drops_body(struct lk_fix *f, int a, int b, int d, int op) {
     TEST_EXPECT_EQ(handle_lock_owner_count(f->p), 1u, "closing an O_PATH fd of file 1 keeps the entry");
     TEST_EXPECT_EQ(g_lk_un_seq, un0, "and sends no unlock");
     TEST_EXPECT_EQ(lk_held_on(1), 1u, "and the lock is held");
-    lk_sync_reset();                 // the take already landed A's and B's writes
     lk_close_fd(f, b);
     TEST_EXPECT_EQ(handle_lock_owner_count(f->p), 0u, "closing B (file 1) drops the entry");
     TEST_EXPECT_EQ(g_lk_owner_closes, 1u, "and clunks the owner");
@@ -616,9 +556,6 @@ static void close_drops_body(struct lk_fix *f, int a, int b, int d, int op) {
     TEST_EXPECT_EQ(g_lk_last_spoor, owner, "through the owner");
     TEST_EXPECT_EQ(g_lk_last_start, (u64)0, "from byte 0");
     TEST_EXPECT_EQ(g_lk_last_len, (u64)0, "to the end");
-    TEST_ASSERT(lk_synced(f->sp[b]), "the closed open file's writes landed");
-    TEST_ASSERT(lk_synced(f->sp[a]), "and A's, which stays open");
-    TEST_ASSERT(g_lk_sync_last_seq < g_lk_un_seq, "before the unlock was sent");
     TEST_EXPECT_EQ(lk_held_on(1), 0u, "nothing is held on file 1");
 }
 
@@ -993,7 +930,7 @@ void test_filelock_reused_number(void) {
 // -----------------------------------------------------------------------------
 
 // Before every take, for either owner, the call has each open of the file the
-// Proc holds read what the server holds (Dev.lock_sync ACQUIRE: dev9p's cached
+// Proc holds read what the server holds (Dev.lock_sync: dev9p's cached
 // opens leave their snapshots), so the lock covers what any of them reads. A
 // test and an unlock never ask. An open that cannot comply refuses the take
 // with its errno: no lock reaches the server, and a Proc take spends no slot.
@@ -1068,131 +1005,52 @@ void test_filelock_acquire_syncs(void) {
 }
 
 // -----------------------------------------------------------------------------
-// A set-lock's flush of the file's other opens, cancelled by a caught note.
+// A take that its Dev refuses for the writes that must land before it.
 // -----------------------------------------------------------------------------
 
-struct lk_cancel_seen {
-    s64  rc;
-    u32  calls, acqs;
-    bool synced_e, mark;
-    u32  entries;
-};
-
-// One set-lock through a, with b's release sync failing as the knobs say. The
-// mark is read and cleared here, before anything asserts.
-static struct lk_cancel_seen lk_cancel_call(struct lk_fix *f, int a, int b, int e,
-                                            u64 op, int rc, bool mark) {
-    struct lk_cancel_seen w;
+// A set-lock lands the file's staged writes first (ARCH 9.6.11), and that is the Dev's
+// to do. A take that it refuses for them answers what the Dev did: EINTR when a caught
+// note cancelled the flush, the mark still set for the restart, and ENOLCK when the
+// server has no room. No lock is held, and a Proc take spends no slot.
+static void refused_take_body(struct lk_fix *f, int a, int e) {
+    const u64 W = SYS_FILE_LOCK_WR, P = SYS_FILE_LOCK_PROC;
     struct Thread *t = current_thread();
-    lk_sync_reset();
-    lk_acq_reset();
-    u32 calls0 = g_lk_calls;
-    g_lk_rel_fail      = f->sp[b];
-    g_lk_rel_fail_rc   = rc;
-    g_lk_rel_fail_mark = mark;
-    w.rc       = lk_call(f, a, op, 0, 4);
-    w.mark     = t->note_call_unwound;
-    t->note_call_unwound = false;
-    g_lk_rel_fail = NULL;
-    g_lk_rel_fail_mark = false;
-    w.calls    = g_lk_calls - calls0;
-    w.acqs     = g_lk_acq_n;
-    w.synced_e = lk_synced(f->sp[e]);
-    w.entries  = handle_lock_owner_count(f->p);
-    return w;
-}
-
-// A set-lock lands every open's staged writes first (ARCH 9.6.11). When a caught
-// note cancels one of those flushes the call answers EINTR before the server is
-// asked anything, the mark still set for the restart, and a Proc take spends no
-// slot. One variable away each: the same EINTR with no mark is a failure the open
-// latches, and the lock goes ahead; the mark with another failure goes ahead too;
-// a close, which cannot be refused, goes on to every open and gives the lock up.
-static void cancelled_release_body(struct lk_fix *f, int a, int b, int e) {
-    const u64 W = SYS_FILE_LOCK_WR, U = SYS_FILE_LOCK_UN, P = SYS_FILE_LOCK_PROC;
-    TEST_ASSERT(f->fd[a] < f->fd[b] && f->fd[b] < f->fd[e],
-                "fixture: a, b, e sit in that order in the table");
-    struct lk_cancel_seen w;
-
-    w = lk_cancel_call(f, a, b, e, W, -T_E_INTR, true);
-    TEST_EXPECT_EQ(w.rc, -(s64)T_E_INTR, "an open-file take whose flush of b a note cancelled is EINTR");
-    TEST_ASSERT(w.mark, "with the mark still set: nothing after the flush cleared it");
-    TEST_EXPECT_EQ(w.calls, 0u, "and no lock reached the server");
-    TEST_EXPECT_EQ(w.acqs, 0u, "nor did the take ask any open to read the server");
-    TEST_ASSERT(!w.synced_e, "the flushes stopped at b");
-
     u32 entries = handle_lock_owner_count(f->p);
-    w = lk_cancel_call(f, a, b, e, W | P, -T_E_INTR, true);
-    TEST_EXPECT_EQ(w.rc, -(s64)T_E_INTR, "a Proc take whose flush of b a note cancelled is EINTR");
-    TEST_ASSERT(w.mark, "with the mark still set");
-    TEST_EXPECT_EQ(w.calls, 0u, "and no lock reached the server");
-    TEST_EXPECT_EQ(w.entries, entries, "and it spent no slot");
-
-    w = lk_cancel_call(f, a, b, e, W, -T_E_INTR, false);
-    TEST_EXPECT_EQ(w.rc, (s64)0, "CONTROL: the same EINTR with no mark is no cancellation");
-    TEST_EXPECT_EQ(w.calls, 1u, "CONTROL: the take reached the server");
-    TEST_ASSERT(w.synced_e, "CONTROL: after every open's flush");
-    TEST_EXPECT_EQ(lk_call(f, a, U, 0, 4), (s64)0, "its unlock");
-
-    w = lk_cancel_call(f, a, b, e, W, -T_E_IO, true);
-    TEST_EXPECT_EQ(w.rc, (s64)0, "CONTROL: the mark with another failure refuses nothing");
-    TEST_EXPECT_EQ(w.calls, 1u, "CONTROL: the take reached the server");
-    TEST_ASSERT(w.synced_e, "CONTROL: after every open's flush");
-    TEST_EXPECT_EQ(lk_call(f, a, U, 0, 4), (s64)0, "its unlock");
-
-    // The close: the Proc's lock on the file drops at b's close, after every
-    // open's flush, a's cancelled one included.
-    TEST_EXPECT_EQ(lk_call(f, a, W | P, 0, 4), (s64)0, "the Proc locks the file through a");
-    struct Thread *t = current_thread();
-    lk_sync_reset();
-    u32 un0 = g_lk_un_seq;
-    g_lk_rel_fail      = f->sp[a];
-    g_lk_rel_fail_rc   = -T_E_INTR;
-    g_lk_rel_fail_mark = true;
-    lk_close_fd(f, b);
-    t->note_call_unwound = false;
-    g_lk_rel_fail = NULL;
-    g_lk_rel_fail_mark = false;
-    TEST_ASSERT(lk_synced(f->sp[a]), "CONTROL: a close flushes a, whose flush a note cancels");
-    TEST_ASSERT(lk_synced(f->sp[e]), "CONTROL: and goes on to e");
-    TEST_ASSERT(g_lk_un_seq != un0 && g_lk_sync_last_seq < g_lk_un_seq,
-                "CONTROL: then unlocks the file");
-    TEST_EXPECT_EQ(handle_lock_owner_count(f->p), entries, "CONTROL: and drops the entry");
-
-    // An unlock is never refused: it goes on past a flush a note cancelled.
-    TEST_EXPECT_EQ(lk_call(f, a, W, 0, 4), (s64)0, "an open-file take through a");
-    w = lk_cancel_call(f, a, e, e, U, -T_E_INTR, true);
-    TEST_EXPECT_EQ(w.rc, (s64)0, "its unlock goes ahead past a flush a note cancelled");
-    TEST_ASSERT(w.mark, "fixture: that flush was cancelled");
-    TEST_EXPECT_EQ(w.calls, 1u, "the unlock reached the server");
-    TEST_EXPECT_EQ(lk_held_on(9), 0u, "and nothing is held");
+    for (u32 i = 0; i < 4u; i++) {
+        bool noted = i < 2u;
+        u32  calls = g_lk_calls;
+        g_lk_refuse_rc   = noted ? -T_E_INTR : -T_E_NOLCK;
+        g_lk_refuse_mark = noted;
+        s64  rc   = lk_call(f, a, i & 1u ? W | P : W, 0, 4);
+        bool mark = t->note_call_unwound;
+        t->note_call_unwound = false;
+        g_lk_refuse_rc   = 0;
+        g_lk_refuse_mark = false;
+        TEST_EXPECT_EQ(rc, noted ? -(s64)T_E_INTR : -(s64)T_E_NOLCK, "a refused take answers what its Dev did");
+        TEST_EXPECT_EQ((int)mark, (int)noted, "a note's mark is still set: nothing after the refusal cleared it");
+        TEST_EXPECT_EQ(g_lk_calls, calls + 1u, "after one attempt");
+        TEST_EXPECT_EQ(lk_held_on(9), 0u, "nothing is held");
+        TEST_EXPECT_EQ(handle_lock_owner_count(f->p), entries, "and no slot is spent");
+        TEST_EXPECT_EQ(lk_call(f, a, i & 1u ? W | P : W, 0, 4), (s64)0, "CONTROL: the same take, not refused");
+        TEST_EXPECT_EQ(lk_held_on(9), 1u, "CONTROL: holds");
+        TEST_EXPECT_EQ(lk_call(f, a, SYS_FILE_LOCK_UN | (i & 1u ? P : 0), 0, 4), (s64)0, "its unlock");
+        entries = handle_lock_owner_count(f->p);
+    }
 
     // A Proc take whose descriptor closed mid-call unlocks its range before the
-    // EBADF. That unlock is no take: a flush a note cancels on its way does not
-    // stop it. And it is a close's work, so it runs uninterruptible: a claim the
+    // EBADF. That unlock is a close's work, so it runs uninterruptible: a claim the
     // take left held must not unwind its waits, or the Tflush can cancel the
     // unlock on the server. note_interruptible is what native_note_class sets
     // for a waiting take; the call itself is dispatched here without it.
-    lk_sync_reset();
-    g_lk_rel_fail_hits  = 0;
-    g_lk_close_fd       = f->fd[a];
-    g_lk_rel_fail_armed = f->sp[e];
-    g_lk_rel_fail_rc    = -T_E_INTR;
-    g_lk_rel_fail_mark  = true;
+    g_lk_close_fd = f->fd[a];
     t->note_interruptible = true;
     s64 rr = lk_call(f, a, W | P, 0, 4);
     f->fd[a] = -1;   // the fake closed it
-    bool cancelled = g_lk_rel_fail_hits == 1u && t->note_call_unwound;
-    t->note_call_unwound = false;
     t->note_interruptible = false;
-    g_lk_rel_fail = g_lk_rel_fail_armed = NULL;
-    g_lk_rel_fail_mark = false;
     TEST_EXPECT_EQ(rr, -(s64)T_E_BADF, "a Proc take whose descriptor closed mid-call is EBADF");
-    TEST_ASSERT(cancelled, "fixture: the re-check's flush of e, the one sync after the close, was cancelled");
-    TEST_EXPECT_EQ(lk_held_on(9), 0u, "and its unlock went out past the cancelled flush");
+    TEST_EXPECT_EQ(lk_held_on(9), 0u, "and its unlock went out");
     TEST_ASSERT(g_lk_take_intr, "CONTROL: the take itself ran interruptible");
     TEST_ASSERT(!g_lk_un_intr, "the re-check's unlock runs as a close: no wait in it can unwind");
-    TEST_ASSERT(!g_lk_sync_intr, "nor can its flush of the file's opens");
 
     // The open-file twin: the take's last descriptor closed mid-call, and the
     // call runs that close again for the grant it missed, as a close.
@@ -1217,12 +1075,11 @@ void test_filelock_cancelled_flush_ends_call(void) {
     struct Thread *t = current_thread();
     TEST_ASSERT(!t->note_call_unwound, "a test thread's call has no mark");
     int a = lk_open(&f, &g_lk_dev, 9, RW);
-    int b = lk_open(&f, &g_lk_dev, 9, RW);
     int e = lk_open(&f, &g_lk_dev, 9, RW);
-    if (a >= 0 && b >= 0 && e >= 0) cancelled_release_body(&f, a, b, e);
+    if (a >= 0 && e >= 0) refused_take_body(&f, a, e);
     else test_fail("filelock: fixture allocation failed");
-    g_lk_rel_fail = g_lk_rel_fail_armed = NULL;
-    g_lk_rel_fail_mark = false;
+    g_lk_refuse_rc = 0;
+    g_lk_refuse_mark = false;
     g_lk_close_fd = -1;
     t->note_call_unwound = false;
     t->note_interruptible = false;
@@ -1307,7 +1164,7 @@ static void endowment_body(struct Proc *parent, struct Proc **child, struct Spoo
 
 void test_filelock_endowment_is_a_descriptor(void) {
     lk_reset();
-    g_lk_fd_closes = g_lk_closes = g_lk_held_close_seq = 0;
+    g_lk_fd_closes = g_lk_closes = 0;
     g_lk_fd_close_last = NULL;
     struct Proc *parent = proc_alloc();
     struct Proc *child  = proc_alloc();
@@ -1328,7 +1185,7 @@ void test_filelock_endowment_is_a_descriptor(void) {
 // The fixture hands the caller's reference on to the first slot.
 void test_filelock_last_descriptor_closes(void) {
     lk_reset();
-    g_lk_fd_closes = g_lk_closes = g_lk_held_close_seq = 0;
+    g_lk_fd_closes = g_lk_closes = 0;
     g_lk_fd_close_last = NULL;
     struct Proc *parent = proc_alloc();
     struct Proc *child  = proc_alloc();
@@ -1353,7 +1210,7 @@ void test_filelock_last_descriptor_closes(void) {
 
     struct lk_fix f;
     lk_fix_init(&f);
-    g_lk_fd_closes = g_lk_closes = g_lk_held_close_seq = 0;
+    g_lk_fd_closes = g_lk_closes = 0;
 
     // A holder, as a read-only map's pin: the close drops the lock regardless.
     int a = lk_open(&f, &g_lk_dev, 3, RW);
@@ -1391,27 +1248,19 @@ void test_filelock_last_descriptor_closes(void) {
     handle_put(&h);
     TEST_EXPECT_EQ(g_lk_fd_closes, fc0 + 1, "and its release is no second one");
 
-    // The close that drops a lock lands every open's writes first. One that
-    // leaves a descriptor open drops nothing and lands nothing.
+    // A close that leaves a descriptor open drops nothing.
     a = lk_open(&f, &g_lk_dev, 4, RW);
-    int b = lk_open(&f, &g_lk_dev, 4, RW);
     int c = lk_open(&f, &g_lk_dev, 4, RW);
-    TEST_ASSERT(a >= 0 && b >= 0 && c >= 0, "fixture: three opens of a file");
+    TEST_ASSERT(a >= 0 && c >= 0, "fixture: two opens of a file");
     TEST_EXPECT_EQ(lk_call(&f, a, SYS_FILE_LOCK_WR, 0, 0), (s64)0, "a holds an open-file lock");
     hidx_t da = handle_dup(f.p, f.fd[a], RW);
     TEST_ASSERT(da >= 0, "fixture: a dup of a");
-    lk_sync_reset();
     TEST_EXPECT_EQ(handle_close(f.p, da), 0, "the dup's close");
-    TEST_EXPECT_EQ(g_lk_sync_n, 0u, "lands nothing: a's descriptor remains");
-    TEST_EXPECT_EQ(lk_held_on(4), 1u, "and the lock stands");
+    TEST_EXPECT_EQ(lk_held_on(4), 1u, "a's descriptor remains: the lock stands");
     lk_close_fd(&f, c);
-    TEST_EXPECT_EQ(g_lk_sync_n, 0u, "a close holding no lock lands nothing (control)");
-    lk_sync_reset();
+    TEST_EXPECT_EQ(lk_held_on(4), 1u, "and past the close of another open of the file");
     lk_close_fd(&f, a);
-    TEST_ASSERT(lk_synced(f.sp[b]), "the last close lands b's writes");
-    TEST_ASSERT(g_lk_sync_last_seq < g_lk_held_close_seq, "before it gives the lock up");
-    TEST_EXPECT_EQ(lk_held_on(4), 0u, "which it does");
-    lk_close_fd(&f, b);
+    TEST_EXPECT_EQ(lk_held_on(4), 0u, "the last close gives it up");
 
     // A take that fails with its outcome unknown may hold a grant too: the close
     // runs again, and the failure stands.
@@ -1447,30 +1296,10 @@ void test_filelock_last_descriptor_closes(void) {
     TEST_EXPECT_EQ(handle_close(f.p, kept), 0, "its close");
     TEST_EXPECT_EQ(lk_held_on(5), 0u, "drops it");
 
-    // An exit lands the writes of a slot above the lock's before it gives the lock
-    // up, whatever the slots' order.
-    lk_reset();
-    g_lk_fd_closes = g_lk_held_close_seq = 0;
-    struct Proc *ex = proc_alloc();
-    struct Spoor *la = spoor_alloc(&g_lk_dev);
-    struct Spoor *lb = spoor_alloc(&g_lk_dev);
-    if (ex && la && lb) {
-        la->qid.path = lb->qid.path = 6;
-        TEST_ASSERT(handle_alloc(ex, KOBJ_SPOOR, RW, la) >= 0, "fixture: a");
-        TEST_ASSERT(handle_alloc(ex, KOBJ_SPOOR, RW, lb) >= 0, "fixture: b, above it");
-        TEST_EXPECT_EQ(la->dev->lock(la, SYS_FILE_LOCK_WR, 0, 0, NULL), 0, "a's lock");
-        ex->state = PROC_STATE_ZOMBIE;
-        proc_free(ex);
-        TEST_ASSERT(lk_synced(lb), "the exit lands b's writes");
-        TEST_ASSERT(g_lk_sync_last_seq < g_lk_held_close_seq, "before a gives the lock up");
-        TEST_EXPECT_EQ(lk_held_on(6), 0u, "which it does");
-    } else {
-        test_fail("filelock: fixture allocation failed");
-    }
     lk_teardown(&f, 5);
 }
 
-// An unlock flushes every open of the file. Another thread gives one of them
+// A take has every open of the file read the server. Another thread gives one of them
 // another number while the walk is at work: from a slot ahead of the walk to one
 // behind it, by a move, or by a dup and a close of the old number (K-F5).
 #define WM_FAR ((hidx_t)1000)
@@ -1498,22 +1327,22 @@ static void walk_meets_body(struct lk_fix *f, int a, int c) {
     TEST_EXPECT_EQ(handle_move_to(f->p, f->fd[a], WM_AT, false), (int)WM_AT, "one in the middle");
     TEST_EXPECT_EQ(handle_move_to(f->p, f->fd[c], WM_FAR, false), (int)WM_FAR, "one near the end");
     f->fd[a] = WM_AT;
-    lk_sync_reset();
-    g_wm_proc    = f->p;
-    g_lk_sync_do = wm_hop;
-    int rc = handle_lock_sync_file(f->p, f->sp[a], DEV_LOCK_SYNC_RELEASE, false);
+    lk_acq_reset();
+    g_wm_proc   = f->p;
+    g_lk_acq_do = wm_hop;
+    int rc = handle_lock_sync_file(f->p, f->sp[a]);
     f->fd[c] = g_wm_got;
     TEST_EXPECT_EQ(rc, 0, "the walk");
     TEST_ASSERT(g_wm_got >= 5 && g_wm_got <= 7, "the far one hopped behind it");
-    TEST_ASSERT(lk_synced(f->sp[a]), "the open the walk met first is flushed");
-    TEST_EXPECT_EQ((int)lk_synced(f->sp[c]), (int)same, "and the one that hopped, if it is of the file");
-    TEST_EXPECT_EQ((int)(g_lk_sync_n > 1u), (int)same, "another file's hop costs nothing");
+    TEST_ASSERT(lk_acquired(f->sp[a]), "the open the walk met first is asked");
+    TEST_EXPECT_EQ((int)lk_acquired(f->sp[c]), (int)same, "and the one that hopped, if it is of the file");
+    TEST_EXPECT_EQ((int)(g_lk_acq_n > 1u), (int)same, "another file's hop costs nothing");
     TEST_ASSERT(f->p->handles->walks == NULL, "no walk stays listed");
 }
 
-// An open whose number the walk has passed was flushed there. One more number for it
+// An open whose number the walk has passed was asked there. One more number for it
 // sends no walk back, or a thread that goes on duplicating would keep it at work for
-// good (R2K-5). Under the walk's own flush of WM_AT that number is passed.
+// good (R2K-5). Under the walk's own question to WM_AT that number is passed.
 static void wm_dup_passed(void) {
     g_wm_got = handle_dup_to_checked(g_wm_proc, WM_AT, 7, false);
 }
@@ -1541,22 +1370,22 @@ void test_filelock_walk_goes_back_for_what_it_missed(void) {
         if (at) {
             f.fd[a] = WM_AT;
             f.fd[c] = WM_FAR;
-            lk_sync_reset();
-            g_wm_proc    = f.p;
-            g_lk_sync_do = leg == 0 ? wm_dup_passed : wm_hop_twice;
-            rc = handle_lock_sync_file(f.p, f.sp[a], DEV_LOCK_SYNC_RELEASE, false);
+            lk_acq_reset();
+            g_wm_proc   = f.p;
+            g_lk_acq_do = leg == 0 ? wm_dup_passed : wm_hop_twice;
+            rc = handle_lock_sync_file(f.p, f.sp[a]);
             if (leg == 1 && g_wm_got == 7) f.fd[c] = 7;
         }
-        u32  syncs = g_lk_sync_n;
-        bool sa = at && lk_synced(f.sp[a]), sc = at && lk_synced(f.sp[c]);
-        g_lk_sync_do = NULL;
+        u32  syncs = g_lk_acq_n;
+        bool sa = at && lk_acquired(f.sp[a]), sc = at && lk_acquired(f.sp[c]);
+        g_lk_acq_do = NULL;
         if (leg == 0 && g_wm_got >= 0) (void)handle_close(f.p, g_wm_got);
         lk_teardown(&f, 2);
 
         TEST_ASSERT(at, "two opens, one in the middle and one near the end");
         TEST_EXPECT_EQ(rc, 0, "the walk");
         TEST_EXPECT_EQ(g_wm_got, 7, "during which a number below it was given");
-        TEST_ASSERT(sa, "the open the walk met first is flushed");
+        TEST_ASSERT(sa, "the open the walk met first is asked");
         if (leg == 0) TEST_EXPECT_EQ(syncs, 1u, "once: a dup of it brings no second time");
         else          TEST_ASSERT(sc, "the one that hopped twice is found where it went");
     }
@@ -1572,7 +1401,7 @@ void test_filelock_walk_meets_an_open_that_moves(void) {
             int a = lk_open(&f, &g_lk_dev, 1, RW);
             int c = lk_open(&f, &g_lk_dev, path, RW);
             walk_meets_body(&f, a, c);
-            g_lk_sync_do = NULL;
+            g_lk_acq_do = NULL;
             lk_teardown(&f, 2);
         }
 }
