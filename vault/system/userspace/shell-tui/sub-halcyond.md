@@ -1534,6 +1534,12 @@ command's output has to outlive that to stand above the prompt. The rows of a
 ScrollOff are looked at as well as a repaint's cells (`Tile::note_written`): the
 line may have left the screen before any repaint, and until 2026-12-28 the next
 frame's line then got a second rule.
+The frames of a line come before the line's cells (operator, 2026-12-29;
+[[sub-kaua-term]]), so more of them may have been noted by then, each as one that
+still stands under the open rule. `note_written` therefore takes the LEAST serial
+of the text that came, and `SpanMap::end_rule` takes the rule off every frame
+noted behind that one, up to the last. Else the second object of a line that a
+rule stands over would have a rule of its own.
 
 `layout_block_media` opens an aside's frame with a `pre`'s top margin, collapsed
 with the pending bottom (after a prompt, the prompt's own gap), then the hairline
