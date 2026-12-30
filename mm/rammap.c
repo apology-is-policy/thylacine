@@ -153,6 +153,7 @@ static bool meets(const struct ram_list *l, u64 start, u64 size) {
     return false;
 }
 
+bool ram_meets_ram(const struct ram_map *m, u64 start, u64 size)   { return meets(&m->ram, start, size); }
 bool ram_meets_held(const struct ram_map *m, u64 start, u64 size)  { return meets(&m->held, start, size); }
 bool ram_meets_nomap(const struct ram_map *m, u64 start, u64 size) { return meets(&m->nomap, start, size); }
 

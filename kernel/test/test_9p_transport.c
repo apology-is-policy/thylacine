@@ -306,31 +306,32 @@ void test_9p_transport_exchange_drives_session_handshake(void) {
     p9_transport_init(&t, p9_loopback_ops_for(&lb),
                        g_recv_buf, sizeof(g_recv_buf));
 
-    static struct p9_session s;
-    p9_session_init(&s, /*root_fid=*/0, 8192);
+    struct p9_session *const s = test_scratch(sizeof *s);
+    if (!s) return;
+    p9_session_init(s, /*root_fid=*/0, 8192);
 
     // Phase 1: Tversion → Rversion via exchange.
-    int len = p9_session_send_version(&s, g_send_buf, sizeof(g_send_buf), NULL, 0);
+    int len = p9_session_send_version(s, g_send_buf, sizeof(g_send_buf), NULL, 0);
     TEST_ASSERT(len > 0, "send_version ok");
     struct p9_dispatch_result r1;
-    int rc = p9_transport_exchange(&t, &s, g_send_buf, (size_t)len, &r1);
+    int rc = p9_transport_exchange(&t, s, g_send_buf, (size_t)len, &r1);
     TEST_EXPECT_EQ(rc, 0,                       "exchange Rversion ok");
-    TEST_EXPECT_EQ((u64)s.state, (u64)P9_SESS_VERSIONED, "state = VERSIONED");
+    TEST_EXPECT_EQ((u64)s->state, (u64)P9_SESS_VERSIONED, "state = VERSIONED");
     TEST_EXPECT_EQ((u64)r1.kind, (u64)P9_TVERSION, "result kind = TVERSION");
-    TEST_EXPECT_EQ((u64)s.negotiated_msize, (u64)8192, "msize negotiated");
+    TEST_EXPECT_EQ((u64)s->negotiated_msize, (u64)8192, "msize negotiated");
 
     // Phase 2: Tattach → Rattach via exchange.
     const u8 uname[] = {'r', 'o', 'o', 't'};
     const u8 aname[] = {'/'};
-    len = p9_session_send_attach(&s, g_send_buf, sizeof(g_send_buf),
+    len = p9_session_send_attach(s, g_send_buf, sizeof(g_send_buf),
                                   uname, sizeof(uname),
                                   aname, sizeof(aname), 0);
     TEST_ASSERT(len > 0, "send_attach ok");
     struct p9_dispatch_result r2;
-    rc = p9_transport_exchange(&t, &s, g_send_buf, (size_t)len, &r2);
+    rc = p9_transport_exchange(&t, s, g_send_buf, (size_t)len, &r2);
     TEST_EXPECT_EQ(rc, 0,                       "exchange Rattach ok");
-    TEST_EXPECT_EQ((u64)s.state, (u64)P9_SESS_OPEN, "state = OPEN");
-    TEST_ASSERT(p9_session_fid_bound(&s, 0),    "root_fid bound after Rattach");
+    TEST_EXPECT_EQ((u64)s->state, (u64)P9_SESS_OPEN, "state = OPEN");
+    TEST_ASSERT(p9_session_fid_bound(s, 0),    "root_fid bound after Rattach");
     TEST_EXPECT_EQ(r2.attach_qid.path, (u64)42, "Rattach qid.path round-trip");
 
     p9_transport_destroy(&t);
@@ -344,33 +345,34 @@ void test_9p_transport_exchange_drives_session_walk(void) {
     p9_transport_init(&t, p9_loopback_ops_for(&lb),
                        g_recv_buf, sizeof(g_recv_buf));
 
-    static struct p9_session s;
-    p9_session_init(&s, /*root_fid=*/0, 8192);
+    struct p9_session *const s = test_scratch(sizeof *s);
+    if (!s) return;
+    p9_session_init(s, /*root_fid=*/0, 8192);
 
     // Drive handshake.
-    int len = p9_session_send_version(&s, g_send_buf, sizeof(g_send_buf), NULL, 0);
+    int len = p9_session_send_version(s, g_send_buf, sizeof(g_send_buf), NULL, 0);
     struct p9_dispatch_result r;
-    p9_transport_exchange(&t, &s, g_send_buf, (size_t)len, &r);
+    p9_transport_exchange(&t, s, g_send_buf, (size_t)len, &r);
     const u8 uname[] = {'r', 'o', 'o', 't'};
     const u8 aname[] = {'/'};
-    len = p9_session_send_attach(&s, g_send_buf, sizeof(g_send_buf),
+    len = p9_session_send_attach(s, g_send_buf, sizeof(g_send_buf),
                                   uname, sizeof(uname),
                                   aname, sizeof(aname), 0);
-    p9_transport_exchange(&t, &s, g_send_buf, (size_t)len, &r);
+    p9_transport_exchange(&t, s, g_send_buf, (size_t)len, &r);
 
     // Now walk root -> a new fid.
     const u8 wname[1] = { 'a' };
     const u8 *const wnames[1] = { wname };
     const size_t wlens[1] = { 1 };
     u32 nf = P9_NOFID;
-    len = p9_session_send_walk(&s, g_send_buf, sizeof(g_send_buf),
+    len = p9_session_send_walk(s, g_send_buf, sizeof(g_send_buf),
                                 /*src=*/0, true, &nf,
                                 /*nwname=*/1, wnames, wlens);
     TEST_ASSERT(len > 0, "send_walk ok");
     struct p9_dispatch_result rw;
-    int rc = p9_transport_exchange(&t, &s, g_send_buf, (size_t)len, &rw);
+    int rc = p9_transport_exchange(&t, s, g_send_buf, (size_t)len, &rw);
     TEST_EXPECT_EQ(rc, 0,                          "exchange Rwalk ok");
-    TEST_ASSERT(p9_session_fid_bound(&s, nf),      "new_fid bound after Rwalk");
+    TEST_ASSERT(p9_session_fid_bound(s, nf),      "new_fid bound after Rwalk");
     TEST_EXPECT_EQ((u64)rw.kind, (u64)P9_TWALK,    "result kind = TWALK");
     TEST_EXPECT_EQ((u64)rw.nwqid, (u64)1,          "nwqid = 1");
     TEST_EXPECT_EQ(rw.body.qids[0].path, (u64)99,       "walked qid.path = 99");

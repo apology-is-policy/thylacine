@@ -270,7 +270,7 @@ FAULTS: dict[str, tuple[str, ...]] = {
     "initrd_not_held": ("        if (!ram_hold(m, l[i].at.start,", "        if (i != 2 && !ram_hold(m, l[i].at.start,"),
     "devices_contradiction_is_no_reach": ("        if (r == DTB_REG_BAD) return r;\n", "        if (r == DTB_REG_BAD) break;\n"),
     "devices_contradiction_is_no_room": ("return r == DTB_REG_BAD ? RAM_DEVICES_CONTRADICTS : RAM_DEVICES_NO_ROOM;", "return RAM_DEVICES_NO_ROOM;"),
-    "devices_first_window_alone": ("(r = dtb_dma_window(bus, i, &pa, &size)) != DTB_REG_NONE; i++)", "i == 0 && (r = dtb_dma_window(bus, i, &pa, &size)) != DTB_REG_NONE; i++)"),
+    "devices_first_window_alone": ("(r = dtb_dma_window(bus, i, &dev, &pa, &size)) != DTB_REG_NONE; i++)", "i == 0 && (r = dtb_dma_window(bus, i, &dev, &pa, &size)) != DTB_REG_NONE; i++)"),
     "devices_last_window_that_will_do": ("if (any == DTB_REG_NONE || first < best) best = first;", "best = first;"),
     "devices_before_the_window": ("const u64 from = pa > *at ? pa : *at;", "const u64 from = *at;"),
     "devices_back_to_the_windows_start": ("const u64 from = pa > *at ? pa : *at;", "const u64 from = pa;"),

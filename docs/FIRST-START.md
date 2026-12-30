@@ -136,6 +136,8 @@ worth nothing.
 owner may keep that in a file. The renderer of the screen turns that copy off when the machine is
 started with `thylacine.display=gpu` (DISPLAY-MODES.md 1b), which the Mac app does. On a machine
 whose console is the serial line the phrase is shown on it, because there is no other place.
+A board whose card has the kernel's text on a monitor (BOARD-SCREEN-DESIGN.md) shows it there too,
+until the program erases the screen, which that text obeys.
 
 A serial line beside a screen gets the page that the screen has, with the escape sequences that place it. A terminal
 there which is smaller than the screen shows it cut or broken. `login` and its `!recover` have the same pages

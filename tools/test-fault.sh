@@ -100,6 +100,10 @@
 #                     nothing and says so; the boot must refuse userspace before the suite (I-16) →
 #                     "EXTINCTION: the device tree's seeds could not be wiped; ..."
 #                     with "  tests:" absent
+#   screen_gone     — an extinction whose last words go to a picture that is not
+#                     mapped; all of the dump is on the wire before that fault →
+#                     "EXTINCTION: a picture that is not there" with
+#                     "HALLS: --- end ---" and "(recursive on cpu" behind it
 #
 # This list is the one place a reader learns what exists, so keep it equal to
 # ALL_VARIANTS below. It was short by two (bootcpu_idle_guard,
@@ -141,7 +145,7 @@ fi
 
 # variant → expected extinction substring (case-sensitive prefix match
 # against the EXTINCTION: line). Keep the case below in sync with this.
-ALL_VARIANTS="canary_smash wxe_violation wxe_install_kernel wxe_install_block wxe_install_gib wxe_install_user bti_fault kstack_overflow kstack_overflow_frame kstack_overflow_irq kstack_overflow_peer kstack_dump_at_top secondary_stack_guard bootcpu_idle_guard overflow_stack_guard recursive_kernel_fault el1_sync_runaway extinction_peer_chatter extinction_mmu_off vbar_pre_reloc vbar_pre_mmu vbar_boot_main no_entropy seeds_left bus_error"
+ALL_VARIANTS="canary_smash wxe_violation wxe_install_kernel wxe_install_block wxe_install_gib wxe_install_user bti_fault kstack_overflow kstack_overflow_frame kstack_overflow_irq kstack_overflow_peer kstack_dump_at_top secondary_stack_guard bootcpu_idle_guard overflow_stack_guard recursive_kernel_fault el1_sync_runaway extinction_peer_chatter extinction_mmu_off vbar_pre_reloc vbar_pre_mmu vbar_boot_main no_entropy seeds_left bus_error screen_gone"
 
 # Launcher settings a variant boots under, word-split into run-vm.sh's
 # environment. Empty = the caller's own.
@@ -212,6 +216,8 @@ require_for() {
         kstack_dump_at_top) printf '%s\n' "(current-thread kstack guard)" \
                                            "(16 bytes, ascending)" "HALLS: --- end ---" ;;
         overflow_stack_guard) echo "(overflow-stack guard)" ;;
+        # All of the dump, and then the fault in the painting.
+        screen_gone)        printf '%s\n' "HALLS: --- end ---" "console-ring: held by the dumping cpu" "(recursive on cpu" ;;
         # The first one that asks, and not a later one.
         bus_error)          echo "what came last is: the memory, the console and the GIC" ;;
         *)                  echo "" ;;
@@ -263,6 +269,7 @@ expected_for() {
         no_entropy)      echo "EXTINCTION: CSPRNG unseeded: no source gave the boot reseed entropy; refusing to start userspace" ;;
         seeds_left)      echo "EXTINCTION: the device tree's seeds could not be wiped; refusing to start userspace" ;;
         bus_error)       echo "EXTINCTION: a device did not answer the kernel" ;;
+        screen_gone)     echo "EXTINCTION: a picture that is not there" ;;
         # ROUND F6: the variant REACHES cons_tx_claim_for_dump's
         # already-ours arm but could not FAIL if it were wrong -- delete that
         # arm and the re-entrant claim burns its bound, returns false, and the
