@@ -1491,7 +1491,7 @@ void test_notes_caught_note_stop_dequeue_drains(void) {
 // treats a non-EBADF fstat failure on a standard fd as FATAL (clang does)
 // dies on a Proc that put its notes fd on 0/1/2.
 //
-// Drives spoor_stat_native -- the exact function SYS_FSTAT calls -- not the
+// Drives spoor_stat_native -- what SYS_FSTAT comes to on a Dev without stat_landed -- not the
 // vtable slot, so a refactor that reintroduces the NULL slot fails here.
 void test_notes_fstat_reports_chr(void) {
     struct Spoor *c = devnotes.attach(NULL);
