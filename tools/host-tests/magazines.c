@@ -15,6 +15,7 @@
 #define NCPUS 4
 #define MAX_ORDER 18
 #define PG_KERNEL 0x4u
+#define PG_CLEAN 0x80u
 /* MAGAZINE_DEFINES */
 typedef uint32_t u32;
 typedef uint64_t u64;
@@ -29,6 +30,7 @@ static inline void spin_unlock(spin_lock_t *l) {pthread_mutex_unlock(&l->m);}
 static inline irq_state_t spin_lock_irqsave(spin_lock_t *l) {if(l)spin_lock(l);return 0;}
 static inline void spin_unlock_irqrestore(spin_lock_t *l,irq_state_t s) {(void)s;if(l)spin_unlock(l);}
 struct page { struct page *next,*prev; unsigned order,flags,refcount; int id; };
+static inline void page_becomes(struct page *p,u32 flags) {p->flags=flags|(p->flags&PG_CLEAN);}
 /* MAGAZINE_STRUCTS */
 struct percpu_data g_percpu[NCPUS];
 // The #807 count guard extincts in the kernel; here it counts.

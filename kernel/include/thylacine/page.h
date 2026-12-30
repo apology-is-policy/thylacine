@@ -114,17 +114,28 @@ _Static_assert(sizeof(struct page) == 48,
 #define PG_SPARE      (1u << 6) // a cache's, in the user pool and counted as spare there
                                 // (alloc_user_cache_page, or an idle image's on its way
                                 // out); free_pages counts it off again.
+#define PG_CLEAN      (1u << 7) // this page holds nothing but zeros. Of each page and not of its
+                                // block, so that a split and a merge have nothing to decide. Set
+                                // where a page is wiped as it comes back, and off again before
+                                // anybody writes to it: alloc_pages takes it off what it gives
+                                // out, and under KP_ZERO_LATER pages_zero does.
+
+// How the buddy and the magazines change what a page is to them: what it says of its contents stays.
+static inline void page_becomes(struct page *p, u32 flags) { p->flags = flags | (p->flags & PG_CLEAN); }
 
 // Allocation flags (caller-passed to alloc_pages / kpage_alloc).
 //
 // Per ARCHITECTURE.md §6.3. KP_NOWAIT: the caller can do without, so a
 // refusal comes at once, with pages still parked in the CPUs' magazines.
+// KP_ZERO_LATER: the caller zeroes the block itself, in pieces, with pages_zero, and
+// writes to no page of it before that.
 //
 // Nothing here can ask for memory that a device reaches. Pages come from
 // anywhere below 16 GiB behind the first bank, and a device of a real board
 // may reach the first of them alone.
 #define KP_ZERO       (1u << 0)
 #define KP_NOWAIT     (1u << 2)
+#define KP_ZERO_LATER (1u << 3)
 
 // PFN <-> struct page conversion. Backed by globals set during
 // buddy_zone_init. Inline so hot allocator paths don't pay function-

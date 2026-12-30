@@ -121,8 +121,9 @@ struct pressure *capacity_pressure(void);   // the pool's level; judged under th
 // Of the charged pages, those that a cache holds and gives back when the pool asks
 // (capacity_set_reclaim): what users' 9P sessions have cached, and the images that no program
 // maps. They are charged, and in nobody's way. What a program may still have, and how near the
-// pool is to its end, goes by the others: capacity_pool_taken.
-u32  capacity_pool_spare(void);
+// pool is to its end, goes by the others: capacity_pool_taken. Both counts are one word, and a
+// cache's page comes and goes in both at once: at no moment is it taken.
+void capacity_pool_counts(u32 *charged, u32 *spare);      // both as they are at one moment
 u32  capacity_pool_taken(void);
 void capacity_judge(void);                  // the pool's level afresh, under the account tree's lock
 // Some that were `was` are `now`, with no page allocated or freed. Any lock may be held but a run
@@ -266,6 +267,7 @@ void capacity_spare_taken(void);        // says so of spare pages: extinct outsi
 // never refused), and give them back.
 void capacity_pool_park_for_test(u32 npages);
 void capacity_pool_unpark_for_test(u32 npages);
+u32  capacity_pool_spare(void);
 // `fn` alone, or nothing at all, in place of every registered step, until the restore.
 void capacity_reclaim_only_for_test(capacity_reclaim_fn fn);
 // The same, but as a registered one is: in a step, and in it whatever a step may do.
@@ -281,6 +283,14 @@ void capacity_reclaim_spare_asked_for_test(void (*fn)(void));
 void capacity_pool_alone_for_test(bool on);
 u32  capacity_pool_beside_for_test(void);
 bool capacity_pool_had_in_search_for_test(void);
+// Behind the calling thread's next look at the counts `then` runs, once: what another CPU may do there.
+void capacity_pool_behind_a_look_for_test(void (*then)(void));
+// What that thread's own steps have added to each of the counts, and the least and the most so far of what
+// they added to what is taken.
+struct pool_steps { s32 charged, spare, least, most; };
+struct pool_steps capacity_pool_own_steps_for_test(void);
+// What the word of the two counts is once `npages` have come back, and were spare if it says so.
+u64 pool_word_less(u64 word, u32 npages, bool spare);
 void capacity_reclaim_restore_for_test(void);
 // The runner releases whatever a test left parked, after every test, and
 // reddens a test that passed while leaking it; answers the pages released.
@@ -304,7 +314,8 @@ struct page *alloc_pages_reclaiming(unsigned order, unsigned flags);
 void free_pages(struct page *p, unsigned order);
 // The same for a large block and a caller that holds no spinlock: the CPU is offered in between.
 void free_pages_in_turns(struct page *p, unsigned order);
-// For a block that has had nothing but zeros written to it since it was allocated.
+// For a block that has had nothing but zeros written to it since it was allocated. It need not be
+// clean for that: who asked for no zeros may have it from the board's own start.
 void free_pages_unwritten(struct page *p, unsigned order);
 #ifdef KERNEL_TESTS
 // In steps of `block` bytes, which is no more than a CPU's own; 0 as where there is no DC ZVA.
@@ -324,13 +335,20 @@ u32 phys_wipes_spare_for_test(void);
 u32 phys_wipes_loose_for_test(void);
 // All that it freed, wiped or not.
 u32 phys_wipes_freed_for_test(void);
+// Of the pages that were zeroed for it: those that were cleared, and those that were clean.
+u32 phys_wipes_cleared_for_test(void);
+u32 phys_wipes_clean_for_test(void);
+// From here on each page that says it is clean is read before that is believed, and a lie is the end.
+void phys_doubt_clean_for_test(bool on);
+bool phys_page_is_zero_for_test(const struct page *p);
 #endif
 // For pages of alloc_pages that nobody may have again, since a device could still write there: whoever
 // paid for them pays no longer, and they stay taken. Pages of the pool stay in its count, for it has
 // no room for others in their place.
 void pages_set_aside(struct page *p, unsigned order);
-// Zero the `n` pages from `p` on; every CPU reads zeroes when it returns. For a
-// caller that allocates without KP_ZERO to zero a large block in pieces.
+// Zero the `n` pages from `p` on; every CPU reads zeroes when it returns. A page that
+// is clean is left as it is. For a caller that allocates with KP_ZERO_LATER, to zero
+// a large block in pieces.
 void pages_zero(struct page *p, size_t n);
 
 void *kpage_alloc(unsigned flags);   // single 4 KiB page; returns PA-as-void*

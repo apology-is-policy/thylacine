@@ -1273,9 +1273,17 @@ struct test_case g_tests[] = {
     { "phys.a_long_search_offers_the_cpu", test_phys_a_long_search_offers_the_cpu, false, NULL },
     { "phys.who_finds_nothing_waits", test_phys_who_finds_nothing_waits, false, NULL },
     { "phys.a_search_looks_again", test_phys_a_search_looks_again, false, NULL },
-    { "phys.a_page_between_its_two_counts_is_had", test_phys_a_page_between_its_two_counts_is_had, false, NULL },
+    { "phys.a_caches_page_is_never_taken", test_phys_a_caches_page_is_never_taken, false, NULL },
+    { "phys.a_look_is_of_one_moment", test_phys_a_look_is_of_one_moment, false, NULL },
+    { "phys.a_charge_past_32_bits_is_refused", test_phys_a_charge_past_32_bits_is_refused, false, NULL },
+    { "phys.a_return_too_many_takes_none_of_the_other", test_phys_a_return_too_many_takes_none_of_the_other, false, NULL },
+    { "phys.a_page_on_its_way_out_is_had", test_phys_a_page_on_its_way_out_is_had, false, NULL },
     { "phys.who_waits_for_a_turn_keeps_no_cache_off", test_phys_who_waits_for_a_turn_keeps_no_cache_off, false, NULL },
     { "phys.a_wrong_order_wipes_nothing", test_phys_a_wrong_order_wipes_nothing, false, NULL },
+    { "phys.a_page_keeps_its_word_through_blocks", test_phys_a_page_keeps_its_word_through_blocks, false, NULL },
+    { "phys.a_clean_page_is_not_cleared_again", test_phys_a_clean_page_is_not_cleared_again, false, NULL },
+    { "phys.a_block_in_pieces_is_not_cleared_again", test_phys_a_block_in_pieces_is_not_cleared_again, false, NULL },
+    { "phys.a_doubt_sees_the_last_word", test_phys_a_doubt_sees_the_last_word, false, NULL },
     { "slub.kmem_smoke",               test_slub_kmem_smoke,               false, NULL },
     { "slub.leak_10k",                 test_slub_leak_10k,                 false, NULL },
     { "slub.kmalloc_overflow_guard",   test_slub_kmalloc_overflow_guard,   false, NULL },
@@ -2470,6 +2478,7 @@ struct test_case g_tests[] = {
     { "pressure.a_caches_page_tells_nobody", test_pressure_a_caches_page_tells_nobody, false, NULL },
     { "pressure.pages_that_become_spare_are_told", test_pressure_pages_that_become_spare_are_told, false, NULL },
     { "pressure.a_charge_beside_a_judgement_is_not_missed", test_pressure_a_charge_beside_a_judgement_is_not_missed, false, NULL },
+    { "pressure.a_judgement_is_of_one_moment", test_pressure_a_judgement_is_of_one_moment, false, NULL },
     { "retain.an_alias_costs_nothing", test_retain_an_alias_costs_nothing, false, NULL },
     { "retain.a_parent_pays_for_the_union", test_retain_a_parent_pays_for_the_union, false, NULL },
     { "retain.settles_after_the_object_is_gone", test_retain_settles_after_the_object_is_gone, false, NULL },
@@ -6888,6 +6897,7 @@ void test_run_all(void) {
     g_test_irqs = spin_lock_irqsave(NULL);
     spin_unlock_irqrestore(NULL, g_test_irqs);
     clock_test_note();
+    phys_doubt_clean_for_test(true);
 
     bool own_thread_awake = false;
     (void)test_own_threads_rest();
@@ -7279,6 +7289,8 @@ void test_run_all(void) {
             passed_count++;
         }
     }
+
+    phys_doubt_clean_for_test(false);
 
     // The waits' positive control (test.h). "spun" counts guards that actually
     // had to wait; a zero there means every one of them is inert on this
