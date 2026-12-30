@@ -8049,6 +8049,11 @@ static long sysdisk_text(long at, const char *path, unsigned long len, char *buf
     return got < 0 || n == cap ? -1 : n;
 }
 
+// What a pool has behind the text of the system's disk that made it: a person's from pool_fill, a developer's from
+// tools/build.sh, which reads it here. With the two disks and their keys changed over the pool is so not taken for the
+// system's disk, and nobody writes to that one as to a pool.
+static const char pool_says[] = "This is the pool of that build.\n";
+
 // Whether it is the disk that this kernel's files were made with. Both texts have the bake's own number in them.
 // Its length in `its`, or -1.
 static long sysdisk_is_ours(long root, char its[SYSDISK_TEXT]) {
@@ -8058,7 +8063,25 @@ static long sysdisk_is_ours(long root, char its[SYSDISK_TEXT]) {
     if (n <= 0 || m <= 0) return sysdisk_no("it does not say what it is", "");
     int same = n == m;
     for (long i = 0; same && i < n; i++) same = ours[i] == its[i];
-    return same ? m : sysdisk_no("it is of another build than this kernel's files", "");
+    if (same) return m;
+    int pools = m == n + (long)sizeof(pool_says) - 1;
+    for (long i = 0; pools && i < m; i++) pools = its[i] == (i < n ? ours[i] : pool_says[i - n]);
+    return sysdisk_no(pools ? "it is the pool, so the two disks may have each other's place" : "it is of another build than this kernel's files", "");
+}
+
+// With one key for both disks the pool's place may hold the system's disk, or a copy of it, and a server would write to it.
+// The system's key is public besides. joey reads the two for this alone and leaves nothing of them. 0 when they differ.
+#define DISK_KEY 8192u        // a key's file has 3656 bytes
+static char g_disk_key[2][DISK_KEY];
+static int disk_keys_check(void) {
+    static const char of_system[] = "/bin/system-disk.key", of_pool[] = "/bin/system.key";
+    long n = sysdisk_text(T_WALK_OPEN_FROM_ROOT, of_system, sizeof(of_system) - 1, g_disk_key[0], DISK_KEY);
+    long m = sysdisk_text(T_WALK_OPEN_FROM_ROOT, of_pool, sizeof(of_pool) - 1, g_disk_key[1], DISK_KEY);
+    int one = n == m;
+    for (long i = 0; one && i < n; i++) one = g_disk_key[0][i] == g_disk_key[1][i];
+    for (unsigned int i = 0; i < DISK_KEY; i++) ((volatile char *)g_disk_key[0])[i] = ((volatile char *)g_disk_key[1])[i] = 0;
+    if (n <= 0 || m <= 0) return sysdisk_no("its key or the pool's cannot be read", "");
+    return one ? sysdisk_no("the pool has the same key, so it may be the same disk", "") : 0;
 }
 
 // What both servers have once they are started.
@@ -8114,6 +8137,7 @@ static int disks_start(struct disks_up *up) {
     up->pool_rd = up->sys_root = up->text_len = -1;
     if (two) {
         long rd = -1;
+        if (disk_keys_check() != 0) return -1;
         if (sysdisk_start(&sys, &rd) != 0 || (up->sys_root = sysdisk_attach(rd)) < 0) return -1;
         if ((up->text_len = sysdisk_is_ours(up->sys_root, up->text)) < 0) return -1;
     }
@@ -8300,7 +8324,7 @@ static int pool_file(long at, const char *name, const char *text, long n) {
     return put == n && closed == 0 ? 0 : pool_no("it does not take what is written to ", name);
 }
 
-// What a pool has to have, when it is new. `version` says which build made it.
+// What a pool has to have, when it is new. `version` says which build made it: what sysdisk_text read, so it fits.
 static int pool_fill(long pool, const char *version, long n) {
     long making = t_open(pool, pool_making, sizeof(pool_making) - 1, T_OPATH | T_ONOFOLLOW);
     if (making >= 0) (void)t_close(making);
@@ -8319,7 +8343,11 @@ static int pool_fill(long pool, const char *version, long n) {
     (void)t_close(dir);
     if ((dir = pool_dir(pool, aurora, 2)) < 0) return -1;
     (void)t_close(dir);
-    if (pool_file(pool, "thylacine-version", version, n) != 0) return -1;
+    char text[SYSDISK_TEXT + sizeof(pool_says)];
+    long to = 0;
+    for (; to < n && to < (long)SYSDISK_TEXT; to++) text[to] = version[to];
+    for (unsigned int i = 0; i + 1 < sizeof(pool_says); i++) text[to++] = pool_says[i];
+    if (pool_file(pool, "thylacine-version", text, to) != 0) return -1;
     if ((dir = pool_dir(pool, corvus, 3)) < 0) return -1;
     // A system that has an owner has more there, and is not given away again, whoever made the mark.
     static const char nobodys[] = "unfounded";

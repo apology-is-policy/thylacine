@@ -87,6 +87,13 @@ static int t_stat_path(const char *path, size_t len, struct t_stat *st) {
 /* The system disk's server and its text are tools/test-joey-sysdisk.py's: here it says what was asked of them, and when. */
 #define SYSDISK_TEXT 256u
 static void t_putstr(const char *s) { say("%s", s); }
+static int keys_asked;
+static int disk_keys_check(void) {
+    keys_asked++;
+    if (!fails || strcmp(fails, "keys")) return 0;
+    say("one key for both\n");
+    return -1;
+}
 static long sysdisk_attach(long rd) {
     say("  serves what is behind %s\n", rd >= 0 && handle[rd] ? handle[rd] : "nothing");
     return give("system's root");
@@ -192,8 +199,9 @@ static void every_line(void) {
 /* The start up to the pool's stratumd; what it holds at the end stands behind it. */
 static void run(const char *name, int image, const char *words, const char *refused, const char *want) {
     struct disks_up up;
-    memset(handle, 0, sizeof(handle)); said[0] = 0; line = words; wanted = image; fails = refused; pipes = 9;
+    memset(handle, 0, sizeof(handle)); said[0] = 0; line = words; wanted = image; fails = refused; pipes = 9; keys_asked = 0;
     int is = disks_start(&up);
+    if (keys_asked > image || (is == 0 && keys_asked != image)) say("the two keys were compared %d times\n", keys_asked);
     if (is == 0) {
         if (up.pool_rd < 0 || (up.sys_root >= 0) != image || (image && (up.text_len != 13 || memcmp(up.text, "of this build", 13)))) say("handed on wrongly\n");
     }
@@ -323,6 +331,8 @@ int main(void) {
     /* The pool has no server then, and was not written to. */
     run("a system disk of another build", 1, "thylacine.pool-disk=31 thylacine.system-disk=23", "compare",
         "spawn stratumd /dev/virtio-blk/23" SYSTEM_TAIL "  has in in in, random, hardware\n" SYSTEM_IS "holds out system's root\n");
+    /* Then neither disk gets a server. */
+    run("one key for both disks", 1, "thylacine.pool-disk=31 thylacine.system-disk=23", "keys", "one key for both\n");
     run("a system disk that nobody serves", 1, "thylacine.pool-disk=31 thylacine.system-disk=23", "system's root",
         "spawn stratumd /dev/virtio-blk/23" SYSTEM_TAIL "  has in in in, random, hardware\n  is stratumd-system\n  serves what is behind out\n");
     run("one disk, and its stratumd does not start", 0, "thylacine.pool-disk=7", "spawn", "spawn stratumd /dev/virtio-blk/7" POOL_TAIL
