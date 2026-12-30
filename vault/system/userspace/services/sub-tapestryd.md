@@ -12,7 +12,7 @@ hazards: [haz-driver-panic-dos]
 abis: []
 design: ["docs/TAPESTRY.md", "docs/AURORA-CONFIG.md"]
 created: 2026-08-02
-updated: 2026-12-29
+updated: 2026-12-30
 ---
 ## The serve loop asks Lictor only on news (November 18, operator vote 147)
 
@@ -2360,6 +2360,36 @@ at v1.0 (one session; trusted system daemons; a hostile same-user program is
 degradation, no crash. The fix (block a subtree containing a FOREIGN-owned
 empty leaf) refines the ratified 13.6 rule and lands with the multi-seat seam.
 
+## The keyboard's layout (2026-12-30; TAPESTRY.md 18.4)
+
+`main.rs` keeps the keys' state (`Mods`, [[sub-lictor]]'s `keymap.rs`) and with it the
+layout in force. Which one that is comes from `lictor::follow`, a copy of which each
+owner of the keys has in its own process: the layouts of `/lib/keymap` are read out of
+the boot image where they are asked for, and the Mac's has a thread that waits at
+`/srv/mac`. The loop hears of a change by a pipe in its poll (`layouts`) and sets the
+layout before it drains the keyboard, so a batch of keys goes by one layout.
+
+`keymap <word>[ both]` in `ctl` chooses (`Comp::choose_keymap`). It is gated and budgeted as
+`theme` and `scale` are: the console's renderer, or the declared session that hosts. The
+compositor reads the text first and then gives Lictor the same word (`Request::Keymap`).
+If either refuses, the former choice stands in both, and the writer gets `E_INVAL` for a
+word that leads to no layout and `E_IO` for a Lictor that did not take it. `retire_conn`
+goes back to `system` when the connection that chose ends, and a compositor that starts
+says `system` first, for Lictor may still have the choice of one that is gone.
+
+What a KEY event carries: the raw code as the keyboard sent it, the rune by the layout,
+and a mask in which the right Option key is no Alt where the layout has a third level.
+A chord goes by `Mods::chord`, the US key that has the letter printed on this one. An
+accent sends a KEY with the rune 0, and the letter after it has the rune of both.
+
+What is in force stands in `ctl` (`keymap_line`, made by `choice::InForce::line`), and
+what may be chosen in the file `keymaps` (`follow::known`: the Mac's, then the boot
+image's, read once). A change of either the layout or the Option keys' part goes to the
+declared session as a LAYOUT event (`keymap_is`), and it reads `ctl` again.
+
+Only a layout that somebody chose is said on the console (`tapestryd: keymap CZ`). One
+that came by itself is not: it can come while login prints its prompt. A refusal always is.
+
 ## The `motion` verb -- a preference the compositor cannot read for itself (2026-09-16, I-8c-3a)
 
 `Comp.motion` decides whether tapestryd's OWN transitions run
@@ -2367,7 +2397,7 @@ empty leaf) refines the ratified 13.6 rule and lands with the multi-seat seam.
 apply-authority gate's seat set, beside `menu`, `tag ... status`, `scale` and
 `theme`, and it is there for the reason `theme` is: the preference lives in
 `/env/HALCYON_MOTION`, in the USER's environment, which this process is not
-entitled to read. **tapestryd reads no file of any kind** -- that is what
+entitled to read. **tapestryd reads no file of a person's** -- that is what
 9.5's "the compositor following" resolves to here, and it is why the channel
 is a verb rather than a second reader of the same lever.
 
