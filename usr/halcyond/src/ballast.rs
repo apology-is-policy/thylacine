@@ -15,6 +15,12 @@ pub fn bytes_for(w: u32, h: u32) -> usize {
     fund::frame_bytes(w, h) as usize
 }
 
+/// All that is laid: a frame's part, and as much again for one reader of a history
+/// (`spare::for_reader`), which a screen full of colours takes half of.
+pub fn whole_for(w: u32, h: u32) -> usize {
+    2 * bytes_for(w, h)
+}
+
 /// The pause between the first two looks; each after it is twice as long as the last, up to
 /// `SLOW_PAUSE_NS`.
 pub const FIRST_PAUSE_NS: u64 = 10_000_000;
@@ -48,16 +54,16 @@ impl Ballast {
         Ballast { bytes, look: None, since: laid.then_some(now) }
     }
 
-    /// It is whole again when the account has room for it twice, what is there of it included. With
-    /// less, the caches that fill again would have it used at once.
+    /// It is whole again when the account has room for it and a frame's part more, what is there of
+    /// it included. With less, the caches that fill again would have it used at once.
     pub fn room(&self) -> u64 {
-        2 * self.bytes as u64
+        self.bytes as u64 / 2 * 3
     }
 
     /// `there`: whether it is whole, which it can be again by itself, from what the heap gives up.
     /// `lay` asks for what it lacks of so many bytes, as soon as `room`, the bytes the account has left and
     /// what is there of it, is enough: another program may have them next. The shortage is over only with
-    /// twice that.
+    /// `Ballast::room`.
     pub fn turn(&mut self, there: bool, now: u64, room: impl FnOnce() -> u64, lay: impl FnOnce(usize) -> bool) -> Turn {
         let Some((at, pause)) = self.look else {
             if there {
@@ -108,7 +114,7 @@ mod tests {
     use super::*;
 
     const S: u64 = 1_000_000_000;
-    const ROOM: u64 = 2 * LEAST as u64;
+    const ROOM: u64 = 3 * LEAST as u64 / 2;
 
     fn never() -> u64 {
         panic!("the account was asked")
@@ -185,11 +191,12 @@ mod tests {
     #[test]
     fn a_large_display_has_a_larger_one() {
         assert_eq!([bytes_for(1280, 800), bytes_for(1920, 1080), bytes_for(3840, 2160)], [LEAST, 3_110_400, 12_441_600]);
-        let mut b = Ballast::new(bytes_for(3840, 2160), true, 0);
+        assert_eq!(whole_for(3840, 2160), 24_883_200);
+        let mut b = Ballast::new(whole_for(3840, 2160), true, 0);
         assert_eq!(b.turn(false, 60 * S, never, |_| panic!("laid")), Turn::Used { tell: true });
-        assert_eq!(b.turn(false, 60 * S, || 12_441_599, |_| panic!("laid without room")), Turn::Same);
+        assert_eq!(b.turn(false, 60 * S, || 24_883_199, |_| panic!("laid without room")), Turn::Same);
         let next = b.deadline(false, 60 * S).unwrap();
-        assert_eq!(b.turn(false, next, || 24_883_200, |n| n == 12_441_600), Turn::Back);
+        assert_eq!(b.turn(false, next, || 37_324_800, |n| n == 24_883_200), Turn::Back);
     }
 
     /// Whatever window was granted, a ballast that is used after that is whole again from what the window
@@ -199,7 +206,7 @@ mod tests {
         for (w, h) in [(1280, 800), (1920, 1080), (2560, 1440), (3840, 2160), (7680, 4320)] {
             let keep = fund::Keep::on(w, h, 100);
             let left = fund::Leaves::Most.of(keep, w, h) - fund::table_bytes(w, h);
-            let mut b = Ballast::new(bytes_for(w, h), true, 0);
+            let mut b = Ballast::new(whole_for(w, h), true, 0);
             let room = left + b.bytes as u64;
             assert_eq!(b.turn(false, 60 * S, never, |_| panic!("laid")), Turn::Used { tell: true });
             assert_eq!(b.turn(false, 60 * S, || room, |_| true), Turn::Back, "{w}x{h}");

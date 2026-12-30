@@ -61,6 +61,11 @@ const GRANULE: usize = 64 * 1024;
 /// a step more, and what it keeps at its end after a trim is up to another.
 const BESIDE: usize = 2 * GRANULE;
 
+/// The bytes of a ballast that is enough for a block of `size`.
+fn ballast_for(size: usize) -> Option<usize> {
+    page_round(size)?.checked_add(BESIDE)
+}
+
 /// So much of a ballast is committed in one hold of the heap's lock.
 const LAY_STEP: usize = 4 * GRANULE;
 
@@ -137,8 +142,9 @@ struct Table {
     ahead: usize,
     /// How many of them there are to be; `ahead` is never more.
     want: usize,
-    /// The block that dlmalloc is making room for is one its asker can do without.
-    spare: bool,
+    /// So much of the ballast is not for the block that dlmalloc is making room for: all of it
+    /// when its asker can do without, none of it when that cannot.
+    keep: usize,
 }
 
 impl Table {
@@ -221,7 +227,7 @@ impl<B> Reservations<B> {
                 peak: 0,
                 ahead: 0,
                 want: 0,
-                spare: false,
+                keep: 0,
             }),
         }
     }
@@ -273,8 +279,8 @@ impl<B> Reservations<B> {
 
 impl<B: Backend> Reservations<B> {
     /// The next `size` bytes of the latest reservation, or the first of a new one. Those
-    /// that the system refuses come from the ballast, unless their asker can do without; what
-    /// the ballast lacks for them, from the system.
+    /// that the system refuses come from the ballast; what the ballast lacks for them, from
+    /// the system. For an asker that can do without, `keep` bytes of the ballast are not there.
     fn carve(&self, size: usize) -> Option<usize> {
         if size == 0 || !size.is_multiple_of(PAGE) {
             return None;
@@ -285,7 +291,7 @@ impl<B: Backend> Reservations<B> {
         }
         let had = if t.fits(size) { self.backend.commit(t.end(), size) } else { self.open(t, size) };
         if !had {
-            if t.spare || t.ahead == 0 {
+            if t.ahead <= t.keep || t.keep != 0 && t.ahead - t.keep < size {
                 return None;
             }
             if t.ahead < size {
@@ -327,7 +333,7 @@ impl<B: Backend> Reservations<B> {
         let has = |len| len == 0 || self.backend.commit(base, len);
         let mut ahead = t.ahead;
         if !has(size + ahead) {
-            if t.spare || ahead == 0 || ahead >= size || !has(size) {
+            if t.keep != 0 || ahead == 0 || ahead >= size || !has(size) {
                 self.backend.detach(base, len);
                 return false;
             }
@@ -515,7 +521,7 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
     /// trimmed fills it again; so does this call, when there is room. False when there is
     /// not: then nothing has changed but the size it is to have.
     pub fn lay_ballast(&self, size: usize) -> bool {
-        let Some(want) = page_round(size).and_then(|s| s.checked_add(BESIDE)) else {
+        let Some(want) = ballast_for(size) else {
             return false;
         };
         let before = self.small.lock().allocator().aim(want);
@@ -551,11 +557,27 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
         if is_direct(layout.size(), layout.align()) {
             return self.direct_alloc(layout.size(), layout.align());
         }
+        self.malloc_keeping(layout, usize::MAX)
+    }
+
+    /// As [`Heap::alloc_spare`], but what the ballast has beyond a block of `size` bytes is
+    /// for this too: null when the rest would not be enough for that block any more.
+    pub fn alloc_beyond(&self, layout: Layout, size: usize) -> *mut u8 {
+        if is_direct(layout.size(), layout.align()) {
+            let p = self.direct_alloc(layout.size(), layout.align());
+            if !p.is_null() || layout.align() >= DIRECT_MIN {
+                return p;
+            }
+        }
+        self.malloc_keeping(layout, ballast_for(size).unwrap_or(usize::MAX))
+    }
+
+    fn malloc_keeping(&self, layout: Layout, keep: usize) -> *mut u8 {
         let mut small = self.small.lock();
-        small.allocator().table.borrow_mut().spare = true;
+        small.allocator().table.borrow_mut().keep = keep;
         // SAFETY: dlmalloc's own lock is held, and any size has an answer.
         let p = unsafe { small.malloc(layout.size(), layout.align()) };
-        small.allocator().table.borrow_mut().spare = false;
+        small.allocator().table.borrow_mut().keep = 0;
         p
     }
 

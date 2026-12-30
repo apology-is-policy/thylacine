@@ -144,11 +144,27 @@ pub fn lay_ballast(bytes: usize) -> bool {
 /// # Safety
 /// The program's `#[global_allocator]` is [`ThylaAlloc`]: the list gives its block back to it.
 pub unsafe fn spare_vec<T>(n: usize) -> Option<Vec<T>> {
+    // SAFETY: the caller's promise.
+    unsafe { list(n, |l| HEAP.alloc_spare(l)) }
+}
+
+/// As [`spare_vec`], but what the ballast has beyond a block of `size` bytes is for this too.
+///
+/// # Safety
+/// As for [`spare_vec`].
+pub unsafe fn spare_vec_beyond<T>(n: usize, size: usize) -> Option<Vec<T>> {
+    // SAFETY: the caller's promise.
+    unsafe { list(n, |l| HEAP.alloc_beyond(l, size)) }
+}
+
+/// # Safety
+/// As for [`spare_vec`]; `ask` is a call of `HEAP`'s for a block, or null.
+unsafe fn list<T>(n: usize, ask: impl FnOnce(Layout) -> *mut u8) -> Option<Vec<T>> {
     let layout = Layout::array::<T>(n).ok()?;
     if layout.size() == 0 {
         return Some(Vec::new());
     }
-    let p = HEAP.alloc_spare(layout);
+    let p = ask(layout);
     // SAFETY: a block of the global allocator's, of a list's layout with room for `n`.
     (!p.is_null()).then(|| unsafe { Vec::from_raw_parts(p.cast(), 0, n) })
 }

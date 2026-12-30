@@ -2149,7 +2149,8 @@ pub fn run(home: Option<String>) -> i64 {
         say!("halcyond: no watch on the memory account");
     }
     // What the heap lives on when it is refused (SHARED-MEMORY-ACCOUNTING 21).
-    let bytes = ballast::bytes_for(display.w, display.h);
+    let bytes = ballast::whole_for(display.w, display.h);
+    halcyond::spare::frame_needs(ballast::bytes_for(display.w, display.h));
     let laid = libthyla_rs::alloc::lay_ballast(bytes);
     let mut ballast = Ballast::new(bytes, laid, libthyla_rs::time::monotonic_ns());
     // Whether the memory no allocation asks for is had, and whether to ask for it.
@@ -2935,7 +2936,8 @@ pub fn run(home: Option<String>) -> i64 {
                         display.w = di.w;
                         display.h = di.h;
                         gs.set_display(di.w, di.h);
-                        ballast.bytes = ballast::bytes_for(di.w, di.h);
+                        ballast.bytes = ballast::whole_for(di.w, di.h);
+                        halcyond::spare::frame_needs(ballast::bytes_for(di.w, di.h));
                         if !ballast.used() {
                             let _ = libthyla_rs::alloc::lay_ballast(ballast.bytes);
                         }

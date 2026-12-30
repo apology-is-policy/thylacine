@@ -575,8 +575,7 @@ impl Tile {
     /// The view as it is, with a caret in it where the program's is. None when
     /// there is no memory for that but what a frame needs (`ballast`).
     fn freeze(&self, spots: usize) -> Option<Box<Reader>> {
-        crate::spare::vec::<u8>(self.reader_cost(spots))?;
-        Some(self.copied())
+        crate::spare::for_reader(self.reader_cost(spots)).then(|| self.copied())
     }
 
     fn copied(&self) -> Box<Reader> {
@@ -3814,6 +3813,24 @@ mod tests {
                 let (_, frame, _) = crate::short::peak(|| d.draw());
                 let (_, most, _) = crate::short::peak(|| d.keys("kkgg"));
                 assert!(frame > 0 && most <= frame.max(asked / 2) + asked / 2, "{what}, {cols}x{rows}: keys took {most}, a frame {frame}, of {asked}");
+            }
+        }
+    }
+
+    /// The part of the ballast that is a reader's is enough for a whole display of text, the
+    /// history behind it, and the colours that `ls` gives it.
+    #[test]
+    fn a_reader_of_a_whole_display_fits_beyond_the_frame() {
+        let sheet = daylight_sheet(100);
+        let name = |i| alloc::format!("\x1b[34mdirectory{i:02}\x1b[0m  \x1b[32mprogram{i:02}\x1b[0m  file{i:02}.txt  ");
+        let ls = (0..60).map(name).collect::<String>() + "\r\n";
+        for (cols, rows, w, h) in [(160, 45, 1280, 800), (240, 62, 1920, 1080), (480, 126, 3840, 2160)] {
+            for (what, bytes) in [("text", "0123456789 ".repeat(43 * 126) + "\r\n" + &"a line\r\n".repeat(3000)), ("ls", ls.repeat(130))] {
+                let d = Desk::new(&sheet, cols, rows, (w, h - 20), bytes.as_bytes());
+                let asked = d.t.reader_cost(d.t.frame.len());
+                let (_, takes, _) = crate::short::peak(|| d.t.copied());
+                let part = crate::ballast::whole_for(w as u32, h as u32) - crate::ballast::bytes_for(w as u32, h as u32);
+                assert!(takes > 0 && 2 * takes <= asked as isize && asked <= part, "{what} at {w}x{h}: {asked} asked, {takes} taken, of {part}");
             }
         }
     }
