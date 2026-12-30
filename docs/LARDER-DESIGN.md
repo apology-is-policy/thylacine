@@ -784,8 +784,8 @@ Fuchsia minfs writeback) all buffer client-side under close-to-open.
   took, and they stay until the next write. The holder goes on staging. A run
   that the server refuses there is told to the holder's next write, fsync or
   close, not to the fstat. Linux's NFS client does both (`nfs_getattr` writes a
-  file's dirty pages back before it answers a time). Until S29-806 the holder's
-  fstat patched the size and answered the server's times from before the run:
+  file's dirty pages back before it answers a time). Until 2026-12-30 (S29-806;
+  operator vote 53) the holder's fstat patched the size and answered the server's times from before the run:
   they moved when it landed, with no write in between.
 - **Who asks for the size alone lands nothing**: `SEEK_END` through the holder
   answers `max(server_size, stage_off + stage_len)`, or a program that seeks to
@@ -1139,7 +1139,8 @@ that is not there yet ends with `snare:bus`, as for any page that cannot be read
 In that state the kernel has no memory for a closer's thread, and a page to fill
 is refused as readily.
 
-An unlock cannot be refused, nor can a close that gives a lock up: an unlock that
+An unlock cannot be refused, nor can a close that gives a lock up (operator vote 54,
+2026-12-30: the bytes first, always): an unlock that
 is not sent keeps everybody out, and nobody asks a closed descriptor again. Past a
 run that stays held the lock's next holder, on another session, would find older
 bytes land over its own. So for these two the try behind the wait is the last one:

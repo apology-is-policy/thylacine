@@ -3414,7 +3414,7 @@ writes, as with NFS and Linux's v9fs, so:
   `ENOLCK`, since nothing says the file moved. FID-LIFECYCLE section 3.3 has the rest,
   including `wstat`, which binds the same way.
 - **Setting a lock** lands the file's write-behind run first, for either owner and
-  whichever open of the session holds it. The bytes a Proc wrote under its lock need
+  whichever open of the session holds it (operator vote 54, 2026-12-30). The bytes a Proc wrote under its lock need
   not be with a descriptor of its own any more: a child may have the writer's
   descriptor, or its last close may be under way on another thread, or have left the
   run to the session's closer. Linux's NFS client syncs the file's whole
