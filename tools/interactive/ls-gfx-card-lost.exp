@@ -13,8 +13,8 @@
 #   zoomed and when it is not any more;
 #   the trusted screen has its own, under its own rail (row 48), and the way back
 #   brings the session's again;
-#   it stays over a logout and stands in a session of the Legacy profile, which
-#   has no rail: at row 0;
+#   it stays over a logout, at row 0, for the session's rail and its rows went
+#   with it, and there too in a session of the Legacy profile, which has none;
 #   it went up once.
 #
 # Requires a session image of the Instrument profile (the default one, or
@@ -73,8 +73,8 @@ for {set i 0} {!$out && $i < 10} {incr i} {
     }
 }
 if {!$out} { lc_fail "closing the tiles did not log out" }
-# The console's own renderer is back, under the image's profile or what the session left.
-strip_at logged-out {34 0} 0
+# The console's own renderer is back, and nothing of the session's look: no row is left out for its rail.
+strip_at logged-out 0 0
 login 60 legacy
 strip_at legacy 0 0
 key "meta_l+h"

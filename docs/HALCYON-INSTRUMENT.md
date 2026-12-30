@@ -318,8 +318,8 @@ table by the PROFILE through one free function,
 `instrument::metrics_base(profile, &theme)` — the theme's own
 `[geometry]` under `legacy`, the compiled `INSTRUMENT_BASE` under
 `instrument`, whatever the projected table says — and both painters read
-it: `Comp.metrics` is `bundle.at(scale).metrics` in `new`, `apply_theme`
-and `apply_scale`; halcyond's `Sheet` carries the `profile` beside its
+it: `Comp.metrics` is `bundle.at(scale).metrics` in `new`, `wear` (a theme
+that is pushed, or goes with its session) and `apply_scale`; halcyond's `Sheet` carries the `profile` beside its
 `theme` and builds its metrics through the same function
 (`sheet_for(&theme, profile, scale)`), so a profile flip moves both
 painters together or neither. (The sheet keeps the pieces it needs rather
@@ -2843,6 +2843,15 @@ palette and authority: no Carbon login, no user theme before
 authentication, no new authority for a session theme file; logout returns
 the console to its own theme. "Carbon default" is the Halcyon USER SESSION
 (§4.1's scope), not the boot or authentication environment.
+
+**As built (2026-12-30).** The compositor keeps the bundle of a display that no
+session has, the system's or the one the console's renderer pushed last, and
+goes back to it when a session has the seat no longer: at `session off`, at a
+takeover and when its connection goes. It once kept the session's. §5.1 leaves
+the rows of both rails out always, so the console never filled the display
+again, and since no rectangle had moved, nothing painted over the two bars of
+the session that was gone: they stood around the login's page. A rail or a bar
+that goes makes the next pass a structural one now, which paints its strip.
 
 ### 14.9 Header commands: the tile verb menu (no hamburger, no command pills)
 
