@@ -83,10 +83,34 @@ pub fn when_none_is_left(runs: bool, waits: bool, seen: Seen) -> Next {
     }
 }
 
+/// Whether `id` is the last tile of all, which `x` and the menu's Close leave
+/// (HALCYON-INSTRUMENT 6.5): the session's one terminal, on whatever workspace,
+/// so that closing it would end the session. `have`: the session's terminals, each
+/// with whether its close was accepted already. Such a one is still there until its
+/// surface says so, and two presses may be worked off before that. The layout cannot
+/// say it: the console's pane keeps its workspace alive without a tile, and a
+/// program's own pane beside the last terminal goes with the session.
+pub fn ends_the_session(have: impl Iterator<Item = (u32, bool)>, id: u32) -> bool {
+    let mut stay = have.filter(|&(_, goes)| !goes).map(|(id, _)| id);
+    stay.next() == Some(id) && stay.next().is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn only_the_sessions_one_terminal_is_protected() {
+        let ends = |have: &[(u32, bool)], id| ends_the_session(have.iter().copied(), id);
+        assert!(ends(&[(3, false)], 3));
+        assert!(!ends(&[(3, false), (7, false)], 3) && !ends(&[(3, false), (7, false)], 7));
+        assert!(!ends(&[(3, false)], 7), "a program's own pane");
+        assert!(!ends(&[], 3));
+        assert!(ends(&[(3, true), (7, false)], 7) && ends(&[(3, false), (7, true)], 3), "the other one goes already");
+        assert!(!ends(&[(3, true), (7, false)], 3), "asked to go once more");
+        assert!(!ends(&[(3, true), (7, false), (9, false)], 7));
+    }
 
     #[test]
     fn the_layout_is_read_once_before_the_session_ends() {

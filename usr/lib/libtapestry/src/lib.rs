@@ -54,6 +54,8 @@ extern crate alloc;
 
 #[cfg(feature = "guest")]
 use alloc::rc::Rc;
+#[cfg(feature = "guest")]
+use alloc::string::String;
 use alloc::vec::Vec;
 #[cfg(feature = "guest")]
 use core::cell::RefCell;
@@ -538,7 +540,7 @@ fn read_all(fd: i64, buf: &mut [u8]) -> usize {
     }
 }
 
-#[cfg(feature = "guest")]
+#[cfg(any(feature = "guest", test))]
 fn parse_two(text: &str, key: &str) -> Option<(u32, u32)> {
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix(key) {
@@ -561,6 +563,7 @@ pub struct DisplayInfo {
 }
 
 /// One integer off the ctl line that starts with `key` (`scale 150`).
+#[cfg(any(feature = "guest", test))]
 fn parse_one(text: &str, key: &str) -> Option<u32> {
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix(key) {
@@ -568,6 +571,28 @@ fn parse_one(text: &str, key: &str) -> Option<u32> {
         }
     }
     None
+}
+
+/// The `display` and `scale` lines of the global ctl. No `display` is no answer; no `scale` is 100, as
+/// a compositor that predates the line has it.
+#[cfg(any(feature = "guest", test))]
+fn parse_display(text: &str) -> Option<DisplayInfo> {
+    let (w, h) = parse_two(text, "display ")?;
+    let scale = parse_one(text, "scale ").and_then(|v| u16::try_from(v).ok()).unwrap_or(100);
+    Some(DisplayInfo { w, h, scale })
+}
+
+/// What follows `key` on its line, when the line is there to its end.
+#[cfg(any(feature = "guest", test))]
+fn parse_rest<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.split_inclusive('\n').find_map(|line| line.strip_prefix(key)?.strip_suffix('\n'))
+}
+
+/// The text as far as it is whole characters: a buffer that is full may end inside one.
+#[cfg(any(feature = "guest", test))]
+fn characters(bytes: &[u8]) -> &str {
+    let whole = core::str::from_utf8(bytes).map_or_else(|e| e.valid_up_to(), str::len);
+    core::str::from_utf8(&bytes[..whole]).unwrap_or("")
 }
 
 /// What `create` mints: a hosted content surface, a Role::Chrome surface
@@ -819,7 +844,7 @@ impl Surface {
             None => return fail(&[ctl], TapError::Protocol),
         };
 
-        // create W H [role=chrome bind=<pane-id> | role=menu | role=status | role=rail | claim=<tok>]
+        // create W H [role=chrome bind=<pane-id> | role=menu | role=status | role=rail | claim=<tok>], and by hand: [nofocus]
         let mut cmd = alloc::string::String::new();
         let _ = core::fmt::write(&mut cmd, format_args!("create {} {}", w, h));
         match mint {
@@ -1312,6 +1337,11 @@ impl Surface {
     /// arms it; a re-created surface must arm again.
     pub fn frame(&self, on: bool) -> Result<(), TapError> {
         self.surface_ctl(if on { "frame on" } else { "frame off" })
+    }
+
+    /// The display's scale in percent (`EventRing::display_scale`).
+    pub fn display_scale(&self) -> Option<u16> {
+        self.ring.display_scale()
     }
 
     /// cfg-3: write one global-ctl command on THIS connection. The
@@ -1871,18 +1901,21 @@ impl EventRing {
         self.core.borrow().ring.raw_fd()
     }
 
-    /// The display geometry off this session's global ctl.
-    pub fn display_dims(&self) -> Option<(u32, u32)> {
-        let root = self.root();
-        let gctl = unsafe { t_open(root, b"ctl".as_ptr(), 3, T_OREAD) };
+    /// This session's global ctl, or its beginning: the display's lines and the keyboard's come first,
+    /// and the longest title of a layout leaves them room.
+    fn ctl<'a>(&self, buf: &'a mut [u8; 512]) -> Option<&'a str> {
+        let gctl = unsafe { t_open(self.root(), b"ctl".as_ptr(), 3, T_OREAD) };
         if gctl < 0 {
             return None;
         }
-        let mut buf = [0u8; 256];
-        let n = read_all(gctl, &mut buf);
+        let n = read_all(gctl, buf);
         unsafe { t_close(gctl) };
-        let text = core::str::from_utf8(&buf[..n]).ok()?;
-        parse_two(text, "display ")
+        Some(characters(&buf[..n]))
+    }
+
+    /// The display geometry off this session's global ctl.
+    pub fn display_dims(&self) -> Option<(u32, u32)> {
+        parse_two(self.ctl(&mut [0; 512])?, "display ")
     }
 
     /// The display geometry AND scale off ONE read of this session's global
@@ -1890,39 +1923,27 @@ impl EventRing {
     /// so one RPC serves both). None when the ctl is unreadable or carries
     /// no `display` line; the scale is 100 when its line is absent.
     pub fn display_info(&self) -> Option<DisplayInfo> {
-        let root = self.root();
-        let gctl = unsafe { t_open(root, b"ctl".as_ptr(), 3, T_OREAD) };
-        if gctl < 0 {
-            return None;
-        }
-        let mut buf = [0u8; 256];
-        let n = read_all(gctl, &mut buf);
-        unsafe { t_close(gctl) };
-        let text = core::str::from_utf8(&buf[..n]).ok()?;
-        let (w, h) = parse_two(text, "display ")?;
-        let scale = parse_one(text, "scale ")
-            .and_then(|v| u16::try_from(v).ok())
-            .unwrap_or(100);
-        Some(DisplayInfo { w, h, scale })
+        parse_display(self.ctl(&mut [0; 512])?)
+    }
+
+    /// `display_info`, and what the same read says of the keyboard's layout (TAPESTRY 18.4): whose it
+    /// is, which Option keys type, its short name and its title; empty where the compositor has no
+    /// such line.
+    pub fn display_and_keymap(&self) -> Option<(DisplayInfo, String)> {
+        let mut buf = [0; 512];
+        let text = self.ctl(&mut buf)?;
+        Some((parse_display(text)?, parse_rest(text, "keymap ").unwrap_or("").into()))
     }
 
     /// HALCYON-SCALE 4: the display scale in percent off this session's
     /// global ctl (`scale <pct>`; 100 on a compositor that predates the
-    /// line, so a follower never misreads an absent value as zero).
-    pub fn display_scale(&self) -> u16 {
-        let root = self.root();
-        let gctl = unsafe { t_open(root, b"ctl".as_ptr(), 3, T_OREAD) };
-        if gctl < 0 {
-            return 100;
-        }
-        let mut buf = [0u8; 256];
-        let n = read_all(gctl, &mut buf);
-        unsafe { t_close(gctl) };
-        core::str::from_utf8(&buf[..n])
-            .ok()
-            .and_then(|t| parse_one(t, "scale "))
-            .map(|v| v as u16)
-            .unwrap_or(100)
+    /// line, so a follower never misreads an absent value as zero). None when
+    /// the ctl gives no answer: that says nothing about the scale, and the one
+    /// that was known stands.
+    pub fn display_scale(&self) -> Option<u16> {
+        let mut buf = [0; 512];
+        let text = self.ctl(&mut buf).filter(|t| !t.is_empty())?;
+        Some(parse_one(text, "scale ").and_then(|v| u16::try_from(v).ok()).unwrap_or(100))
     }
 
     /// How many surfaces are on the ring (a retiring slot counts until its
@@ -2144,6 +2165,34 @@ impl<T> PopFirst<T> for Vec<T> {
         } else {
             Some(self.remove(0))
         }
+    }
+}
+
+#[cfg(test)]
+mod ctl_tests {
+    use super::*;
+
+    #[test]
+    fn the_keyboard_is_read_with_the_display_and_never_instead_of_it() {
+        let text = "display 1280 800\nscale 150\nkeymap cz right CZ Czech\nsurfaces 3\n";
+        let display = DisplayInfo { w: 1280, h: 800, scale: 150 };
+        assert_eq!(parse_display(text), Some(display));
+        assert_eq!(parse_rest(text, "keymap "), Some("cz right CZ Czech"));
+        // A compositor without the line, and one whose text ends inside it.
+        assert_eq!(parse_rest("display 1 2\nscale 100\n", "keymap "), None);
+        assert_eq!(parse_rest("display 1 2\nkeymap cz right CZ Cze", "keymap "), None);
+        // A title of four bytes a sign, cut by the buffer at each of them: the display stands.
+        let long = alloc::format!("display 1280 800\nscale 150\nkeymap mac both MAC {}", "\u{1d11e}".repeat(64));
+        for cut in 0..8 {
+            let some = characters(&long.as_bytes()[..long.len() - cut]);
+            assert_eq!(some.chars().count(), long.chars().count() - cut.div_ceil(4));
+            assert_eq!(parse_display(some), Some(display));
+            assert_eq!(parse_rest(some, "keymap "), None);
+        }
+        // The longest there is leaves the buffer room.
+        let most = alloc::format!("display 16384 16384\nscale 300\nkeymap {} right ABC {}\n", "x".repeat(16), "\u{1d11e}".repeat(64));
+        assert!(most.len() <= 512, "{}", most.len());
+        assert_eq!(characters(&[0xff, b'x']), "");
     }
 }
 

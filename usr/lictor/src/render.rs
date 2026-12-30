@@ -259,18 +259,19 @@ pub fn card_strip(pixels: &mut [u32], width: u32, height: u32, k: usize) -> Resu
 /// frame. No ordinary-client memory is sampled here.
 /// `width` and `height` are the raster's, and `k` its pixels to a layout
 /// pixel (`fits_at`). What is drawn is the same layout at every `k`.
-pub fn render(pixels: &mut [u32], width: u32, height: u32, k: usize, backdrop: Option<&[u32]>, model: &Model, masked: usize) -> Result<(), RenderError> {
-    draw(pixels, width, height, k, #[cfg(test)] false, backdrop, model, masked)
+#[allow(clippy::too_many_arguments)]
+pub fn render(pixels: &mut [u32], width: u32, height: u32, k: usize, backdrop: Option<&[u32]>, model: &Model, masked: usize, keymap: &str) -> Result<(), RenderError> {
+    draw(pixels, width, height, k, #[cfg(test)] false, backdrop, model, masked, keymap)
 }
 #[allow(clippy::too_many_arguments)]
-fn draw(pixels: &mut [u32], width: u32, height: u32, k: usize, #[cfg(test)] coarse: bool, backdrop: Option<&[u32]>, model: &Model, masked: usize) -> Result<(), RenderError> {
+fn draw(pixels: &mut [u32], width: u32, height: u32, k: usize, #[cfg(test)] coarse: bool, backdrop: Option<&[u32]>, model: &Model, masked: usize, keymap: &str) -> Result<(), RenderError> {
     let n = (width as usize).checked_mul(height as usize).ok_or(RenderError::Geometry)?;
     if !fits_at(width, height, k) || pixels.len() != n { return Err(RenderError::Geometry); }
     // From here `w` and `h` are in layout pixels. A device row or column
     // left over at the far edge is the background's.
     let (w, h) = (width as usize / k, height as usize / k);
     model.encode().map_err(|_| RenderError::Content)?;
-    if masked > 256 { return Err(RenderError::Content); }
+    if masked > 256 || keymap.len() > crate::layout::NAME_MAX { return Err(RenderError::Content); }
     if backdrop.is_some_and(|b| b.len() != n) { return Err(RenderError::Geometry); }
     let mut layout = Layout::new(model, false);
     if layout.ph > h - 80 { layout = Layout::new(model, true); }
@@ -349,6 +350,9 @@ fn draw(pixels: &mut [u32], width: u32, height: u32, k: usize, #[cfg(test)] coar
     let action_y = y + layout.ph - if dense { 54 } else { 76 };
     if model.state == State::Pending {
         c.text(tx, cy, "Imperium key", Font::Label, LABEL, 0);
+        // By which layout the key is typed: no letter of it is shown.
+        let keys = format!("Keyboard  {}", ascii(keymap.as_bytes()));
+        c.text(tx + 596 - typography::width(Font::Label, &keys, 0), cy, &keys, Font::Label, LABEL, 0);
         let field_y = cy + 22;
         let field_h = if dense { 33 } else { 43 };
         c.rect(tx, field_y, 596, field_h, 0xff0b1010); c.outline(tx, field_y, 596, field_h, 0xff56635b);
@@ -397,9 +401,9 @@ mod tests {
         // And render refuses what fits refuses, given a raster of exactly
         // that many pixels (a raster of another length it refuses anyway).
         let mut small = alloc::vec![0u32; 640 * 400];
-        assert_eq!(render(&mut small, 640, 400, 1, None, &model(), 0), Err(RenderError::Geometry));
+        assert_eq!(render(&mut small, 640, 400, 1, None, &model(), 0, "CZ"), Err(RenderError::Geometry));
         let mut large = alloc::vec![0u32; 4096 * 2161];
-        assert_eq!(render(&mut large, 4096, 2161, 1, None, &model(), 0), Err(RenderError::Geometry));
+        assert_eq!(render(&mut large, 4096, 2161, 1, None, &model(), 0, "CZ"), Err(RenderError::Geometry));
     }
     #[test]
     fn maximum_authority_fits_without_elision() {
@@ -409,7 +413,26 @@ mod tests {
         assert_eq!(layout.rows.len(), 7);
         assert_eq!(layout.identity.concat(), ascii(&model.user));
         let mut pixels = alloc::vec![0; 800 * 720];
-        assert_eq!(render(&mut pixels, 800, 720, 1, None, &model, 256), Ok(()));
+        assert_eq!(render(&mut pixels, 800, 720, 1, None, &model, 256, "CZ"), Ok(()));
+    }
+    #[test]
+    fn the_card_names_the_layout_while_a_key_is_typed_and_at_no_other_time() {
+        let paint = |state, keymap| {
+            let mut pixels = alloc::vec![0; 800 * 720];
+            render(&mut pixels, 800, 720, 1, None, &Model { state, ..model() }, 3, keymap).map(|()| pixels)
+        };
+        let (cz, us) = (paint(State::Pending, "CZ").unwrap(), paint(State::Pending, "US").unwrap());
+        let other: alloc::vec::Vec<usize> = (0..cz.len()).filter(|&i| cz[i] != us[i]).collect();
+        // The end of the line over the field, as far as that line goes, and nothing else.
+        let line = |name| typography::width(Font::Label, &format!("Keyboard  {name}"), 0);
+        let (end, widest) = (70 + 32 + 596, line("CZ").max(line("US")));
+        let (xs, ys) = (other.iter().map(|i| i % 800), other.iter().map(|i| i / 800));
+        let (left, right) = (xs.clone().min().unwrap(), xs.max().unwrap());
+        let (top, bottom) = (ys.clone().min().unwrap(), ys.max().unwrap());
+        assert!(left + widest + 2 >= end && (end - 8..end).contains(&right), "{left} to {right}");
+        assert!(bottom - top < 14, "{top} to {bottom}");
+        assert_eq!(paint(State::Verifying, "CZ"), paint(State::Verifying, "US"));
+        assert_eq!(paint(State::Pending, "FOUR").err(), Some(RenderError::Content), "no name of a layout");
     }
     /// Every set a grant can hold (kernel/include/thylacine/devcap.h): of the clearances, or of what
     /// an imperium passes on, where CAP_POWER is.
@@ -454,7 +477,7 @@ mod tests {
         for (width, height, k) in [(800, 720, 1), (1280, 720, 1), (1601, 1441, 2), (2560, 1440, 2)] {
             let w = width as usize;
             let mut p = alloc::vec![0; w * height as usize];
-            render(&mut p, width, height, k, None, &model(), 5).unwrap();
+            render(&mut p, width, height, k, None, &model(), 5, "CZ").unwrap();
             let original = p.clone();
             card_strip(&mut p, width, height, k).unwrap();
             let (top, bottom) = (48 * k * w, 68 * k * w);
@@ -471,11 +494,11 @@ mod tests {
     #[test]
     fn invalid_frame_never_partially_paints() {
         let mut pixels = alloc::vec![0x12345678; 800 * 600];
-        assert_eq!(render(&mut pixels, 800, 600, 1, None, &Model::default(), 0), Err(RenderError::Geometry));
+        assert_eq!(render(&mut pixels, 800, 600, 1, None, &Model::default(), 0, "CZ"), Err(RenderError::Geometry));
         assert!(pixels.iter().all(|p| *p == 0x12345678));
         let mut pixels = alloc::vec![0x12345678; 800 * 720];
         let m = Model { caps: 1 << 63, ..Model::default() };
-        assert_eq!(render(&mut pixels, 800, 720, 1, None, &m, 0), Err(RenderError::Content));
+        assert_eq!(render(&mut pixels, 800, 720, 1, None, &m, 0, "CZ"), Err(RenderError::Content));
         assert!(pixels.iter().all(|p| *p == 0x12345678));
     }
     #[test]
@@ -571,7 +594,7 @@ mod tests {
     }
     fn drawn(w: usize, h: usize, k: usize, m: &Model, masked: usize) -> Vec<u32> {
         let mut pixels = alloc::vec![0; w * h];
-        assert_eq!(render(&mut pixels, w as u32, h as u32, k, None, m, masked), Ok(()));
+        assert_eq!(render(&mut pixels, w as u32, h as u32, k, None, m, masked, "CZ"), Ok(()));
         pixels
     }
     #[test]
@@ -585,7 +608,7 @@ mod tests {
             // The layout: at two, with the type and the emblem as coarse as
             // at one, every pixel of the screen at one is four of its own.
             let mut coarse = alloc::vec![0; 4 * w * h];
-            assert_eq!(draw(&mut coarse, 2 * w as u32, 2 * h as u32, 2, true, None, &m, masked), Ok(()));
+            assert_eq!(draw(&mut coarse, 2 * w as u32, 2 * h as u32, 2, true, None, &m, masked, "CZ"), Ok(()));
             for y in 0..2 * h {
                 for x in 0..2 * w {
                     assert_eq!(coarse[y * 2 * w + x], one[(y / 2) * w + x / 2], "{name}: device pixel {x},{y}");
@@ -694,7 +717,7 @@ mod tests {
     fn a_scale_it_does_not_have_paints_nothing() {
         for (w, h, k) in [(1600, 1440, 0), (1600, 1440, 3), (1599, 1440, 2), (1280, 800, 2), (800, 720, usize::MAX)] {
             let mut pixels = alloc::vec![0x12345678; w * h];
-            assert_eq!(render(&mut pixels, w as u32, h as u32, k, None, &model(), 0), Err(RenderError::Geometry), "{w}x{h} at {k}");
+            assert_eq!(render(&mut pixels, w as u32, h as u32, k, None, &model(), 0, "CZ"), Err(RenderError::Geometry), "{w}x{h} at {k}");
             assert!(pixels.iter().all(|p| *p == 0x12345678));
         }
     }

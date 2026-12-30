@@ -347,10 +347,6 @@ impl Osd {
                 (String::from("Zoom policy"), String::from("letterbox"), false),
             ]
         } else {
-            // cfg-5: the Font row shows the resulting cell dims (self-
-            // describing -- the config value is the advance, but the user
-            // reads the cell it produces).
-            let fa = cornucopia::Atlas::for_advance(s.font);
             vec![
                 (
                     String::from("Theme"),
@@ -364,7 +360,7 @@ impl Osd {
                 ),
                 (
                     String::from("Font"),
-                    format!("< {} x {} >", fa.cell_w(), fa.cell_h()),
+                    font_value(s.font, (m.cell_w, m.cell_h)),
                     true,
                 ),
             ]
@@ -410,6 +406,15 @@ impl Osd {
             );
         }
     }
+}
+
+/// What the Font row says: the cell of the size chosen, which is what a display of
+/// 100% gets, and the one that is drawn where the display's scale makes it another.
+fn font_value(font: u8, drawn: (usize, usize)) -> String {
+    let at = cornucopia::Atlas::for_advance(font);
+    let chosen = (at.cell_w(), at.cell_h());
+    let here = if drawn == chosen { String::new() } else { format!(" here {} x {}", drawn.0, drawn.1) };
+    format!("< {} x {} >{}", chosen.0, chosen.1, here)
 }
 
 // The state machine is pure logic, tested here on the host; the draw path is
@@ -467,6 +472,13 @@ mod tests {
         // Nav stays in bounds for the now-3-row Appearance section.
         o.handle_key(KEY_DOWN, 1, &mut s);
         assert!(o.sel < SEC_LEN[o.sec]);
+    }
+
+    #[test]
+    fn the_font_row_names_the_cell_that_is_drawn() {
+        assert_eq!(font_value(10, (10, 22)), "< 10 x 22 >");
+        assert_eq!(font_value(10, (20, 44)), "< 10 x 22 > here 20 x 44");
+        assert_eq!(font_value(9, (18, 40)), "< 9 x 20 > here 18 x 40");
     }
 
     #[test]

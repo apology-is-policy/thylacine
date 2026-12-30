@@ -304,8 +304,15 @@ LOGICAL pixels, scaled at the carve like the rest.
 - **The bakes**: `usr/lib/cornucopia/src/atlas-{11,12,13,15,18,20}.bin`
   via `tools/bake-cornucopia.py --advance N` (about 660 KB in all: the
   advance-20 bake is ~190 KB), `cornucopia::ADVANCES` extended,
-  `for_advance` serving them; the kernel trusted sink and Aurora keep
-  their advance-10 default. Advance 9 exists already (150% island).
+  `for_advance` serving the five sizes that a person chooses from and
+  `scaled` all of them; the kernel trusted sink keeps its advance-10
+  default. Advance 9 exists already (150% island).
+- **Aurora's cell** follows the scale (operator, 2026-12-29; until then it
+  kept advance 10 at every scale): `font-size` is the size at 100%, and the
+  console draws with the largest baked advance that is not over
+  `round_half_up(font-size x s)` and leaves 80 columns and 24 rows, or with
+  `font-size` itself (`aurora::advance_at`). It reads the scale at its start
+  and at each CONFIGURE. At 100% nothing is another than before.
 - **A scale change at runtime**: halcyond reads `scale` from the ctl on
   every CONFIGURE / LAYOUT it already handles (it re-reads the layout
   there); when it differs: rebuild the Sheet (`gen` bumps, so every

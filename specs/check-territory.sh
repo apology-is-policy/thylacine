@@ -11,8 +11,9 @@
 # reaches its first violation in the same order every run, so the invariant
 # reported is a property of the model, not of which worker won a race.
 #
-# usage: check-territory.sh [clean|buggy] -- the two halves do not depend on each
-# other, so they can run side by side; without an argument both run.
+# usage: check-territory.sh [clean|buggy [<cfg>]] -- the two halves do not depend on
+# each other, nor does one cfg on the next, so they can run side by side; without an
+# argument all run.
 #
 # territory.cfg is the long run: 31 minutes on 16 workers of a 32-core
 # host (2026-09-25); hours on the 8-core Mac.
@@ -28,6 +29,8 @@ STAMP="$TMP/stamp"; : > "$STAMP"
 CLEAN="territory_cov_alias:202800
 territory_file_point:1372428
 territory_file_point_kernel:4380876
+territory_own:691536
+territory_own_fork:154296
 territory:8052876"
 
 # buggy: cfg, invariant that must be the one reported
@@ -49,7 +52,11 @@ territory_buggy_unmount_orphans_covered:NoOrphanCovered
 territory_buggy_self_mount:NoSelfMount
 territory_buggy_cover_file:NoCoveredFile
 territory_buggy_emount:NoMemberAtFile
-territory_buggy_drop_keeps_mounts:DropShedsAll"
+territory_buggy_drop_keeps_mounts:DropShedsAll
+territory_buggy_own_lost:OwnStays
+territory_buggy_own_adds:CoveredIsItsPoint
+territory_buggy_own_plain:CoveredIsItsPoint
+territory_buggy_own_file:NoCoveredFile"
 
 # Every cfg on disk must be judged here: one added without a line would
 # otherwise pass by never running.
@@ -66,8 +73,13 @@ case "${1:-all}" in
     all) ;;
     clean) BUGGY="" ;;
     buggy) CLEAN="" ;;
-    *) echo "usage: $0 [clean|buggy]" >&2; exit 2 ;;
+    *) echo "usage: $0 [clean|buggy [<cfg>]]" >&2; exit 2 ;;
 esac
+if [ -n "${2:-}" ]; then
+    CLEAN=$(printf '%s\n' "$CLEAN" | grep "^$2:")
+    BUGGY=$(printf '%s\n' "$BUGGY" | grep "^$2:")
+    [ -n "$CLEAN$BUGGY" ] || { echo "no such $1 cfg: $2" >&2; exit 2; }
+fi
 
 run() {  # $1 = cfg basename, $2 = workers -> sets RC and LOG
     LOG="$TMP/$1.log"

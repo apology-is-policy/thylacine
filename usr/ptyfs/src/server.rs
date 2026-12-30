@@ -52,6 +52,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};   // #95: the drop-report gate + latch
 
 use libthyla_rs::ninep as p9;
+use libthyla_rs::utf8;
 use libthyla_rs::{
     t_close, t_open, t_pty_register, t_putstr, t_tty_signal, t_walk_create, T_GID_SYSTEM, T_OPATH, T_OREAD,
     T_PRINCIPAL_SYSTEM, T_PTY_REG_FREE, T_PTY_REG_MINT, T_PTY_REG_SLAVE, T_TTY_SIG_HUP,
@@ -742,10 +743,10 @@ impl Ptys {
             if p.tio & TIO_ICANON != 0 {
                 // 3. ICANON line assembly.
                 if b == CH_DEL || b == CH_BS {
-                    // Erase: drop the last unflushed byte; echo "\b \b" per
-                    // column it took.
+                    // Erase: drop the last unflushed letter, all its bytes; echo
+                    // "\b \b" per column it took.
                     if p.line_len > 0 {
-                        p.line_len -= 1;
+                        p.line_len -= utf8::last_letter(&p.line[..p.line_len]);
                         let erase: &[u8] = if Ptys::echoes_as_caret(p.line[p.line_len]) {
                             b"\x08 \x08\x08 \x08"
                         } else {
@@ -2916,6 +2917,33 @@ pub fn selftest() -> Result<(), &'static str> {
     match ptys.master_read(n, &mut buf) {
         RecvOutcome::Data(3) if &buf[..3] == b"c\r\n" => {}
         _ => return Err("erase-refill-echo"),
+    }
+
+    // (3b) A letter of two bytes and one of three go with one erase each, by one column.
+    if ptys.master_write(n, "a\u{11b}\u{20ac}".as_bytes()) != 6 {
+        return Err("letter-write");
+    }
+    match ptys.master_read(n, &mut buf) {
+        RecvOutcome::Data(6) if &buf[..6] == "a\u{11b}\u{20ac}".as_bytes() => {}
+        _ => return Err("letter-echo"),
+    }
+    if ptys.master_write(n, &[CH_DEL, CH_BS]) != 2 {
+        return Err("letter-erase-write");
+    }
+    match ptys.master_read(n, &mut buf) {
+        RecvOutcome::Data(6) if &buf[..6] == b"\x08 \x08\x08 \x08" => {}
+        _ => return Err("letter-erase-echo"),
+    }
+    if ptys.master_write(n, b"\n") != 1 {
+        return Err("letter-flush-write");
+    }
+    match ptys.slave_read(n, &mut buf) {
+        RecvOutcome::Data(2) if &buf[..2] == b"a\n" => {}
+        _ => return Err("letter-erase-flush"),
+    }
+    match ptys.master_read(n, &mut buf) {
+        RecvOutcome::Data(2) if &buf[..2] == b"\r\n" => {}
+        _ => return Err("letter-flush-echo"),
     }
 
     // (4) Erase on an empty line: a no-op, NOT echoed.

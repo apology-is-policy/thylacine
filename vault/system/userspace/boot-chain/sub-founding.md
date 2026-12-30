@@ -5,6 +5,7 @@ parent: moc-userspace-boot-chain
 title: "The first start — /bin/founding gives a copied system its owner"
 code:
   - usr/founding/src/lib.rs
+  - usr/founding/src/page.rs
   - usr/founding/src/main.rs
   - usr/founding/src/tests.rs
   - usr/founding/Cargo.toml
@@ -16,7 +17,7 @@ hazards: []
 abis: []
 design: ["docs/FIRST-START.md"]
 created: 2026-12-24
-updated: 2026-12-26
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -37,8 +38,8 @@ the passphrase's length, makes the keys, and decides what "founded" means.
 
 ## Mechanism
 
-`founding::run` is the whole conversation, over a trait `Terminal` with three calls (say, ask
-for a line, draw random bytes) and a trait `Machine` with one more (exchange one request of
+`founding::run` is the whole conversation, over a trait `Terminal` with four calls (say, the size
+of the screen if there is one, ask for a line, draw random bytes) and a trait `Machine` with one more (exchange one request of
 `FOUND`). `main.rs` is both on the console, `/dev/random` and `/srv/corvus/ctl`; the tests are
 them on a script.
 
@@ -53,6 +54,25 @@ them on a script.
    for. A wrong one shows the phrase again; the next two are drawn anew. Without random
    numbers they are the first and the last, for which words are asked is no secret.
 6. *Commit*. The screen is wiped and the person is told to log in.
+
+**Pages.** Each question is a `Question`: what a line says of it, once, and its page. `Terminal::screen` decides at
+each try which it is, so a screen that comes or changes its size has the next one right; without a screen every
+byte is what it was before there were pages. `founding::page` places a page (`docs/FIRST-START.md` section 4): `Page::new` runs what
+draws it twice, first to measure, then to write into a `Secret`, wipes the screen first, and gives the place of the
+answer, which `Page::prompt` writes last, so that whoever answers the prompt finds the whole page there. Each page begins with
+the modes that its places rest on (`MODES`): a program that was ended may have left the second screen, a region or another
+count of the rows. `page::screen` asks `/dev/beacon` first, since the size in `/dev/winsize` stays when its renderer has gone.
+That size is `0 0` until the renderer has its first picture, so it is asked again, for five seconds at most and once in a
+process (`waited`). `founding` looks for the screen before it writes that it asks: whoever reads that line may type at once.
+`page::meanwhile` says something while a prompt waits: whole under it, or a short form in the row over it where the screen
+ends before.
+
+**`Glass`** is login's page from its beginning to its end; it stands here, where a host test reaches it, and not in login. It
+remembers the screen that the page was made for. The page and what stands under it (`login`, `under_the_login`) are two
+pieces: login ends with each session and each refusal, and the sentence has to outlive it, so the next login wipes only
+down to there. `tell` looks at the size anew, and a page that was made for another screen goes first, for it would stand
+beside the sentence. `stands` is true while the page's places are on the screen, so that an Enter alone asks for the name
+again in its place. `clear` takes the page away and `wipe` the scrollback too ([[sub-stratum-session]]).
 
 Before the first question it writes `founding: asks for an owner` to the log (`FOUNDING_ASKS`), and login writes `login: asks for a name`
 (`LOGIN_ASKS`, [[sub-stratum-session]]) before its own. The Mac app reads the log and takes a new version of the system for a good one at either
@@ -97,6 +117,10 @@ Four Argon2id derivations, five with a second key, a few seconds. The program sa
   it, the way through `Stop::End` too.
 - **Unseen means before the prompt.** The console's mode is set first, then the prompt is
   written.
+- **A page is a copy of the phrase.** It is built in a `Secret` with room for the longest one, since a vector that
+  grows leaves its old bytes behind, and a page that did not fit would lose its end.
+- **What a person must read is on the page before the prompt is.** A reason that came after it would stand in
+  the answer, and a scenario that waits for the prompt would not see it.
 - **The mode comes before the first word too.** Until somebody sets it a line end does not return to
   the left edge of the screen, and the serial line, which returns by itself, does not show that.
 
@@ -113,6 +137,12 @@ Four Argon2id derivations, five with a second key, a few seconds. The program sa
   there a closed input unless it knows it by name ([[sub-utopia-eval]]). With its answers in a file it
   goes on, and corvus refuses it, which is how `ls-first-start` asks.
 - On a machine whose console is a serial line the phrase goes out on that line.
+- A serial line beside a screen gets the screen's page: on a smaller terminal it is cut. A size that `/dev/winsize` gives is the
+  renderer's word alone.
+- A window that changes its size under a question leaves the page where it was until the next one. One made smaller while
+  login waits, with an Enter alone after it, loses the sentence under the page.
+- On a machine with a screen that was started without `thylacine.display=gpu` the log goes to the screen too, and a line of
+  it may stand in the row that is typed in.
 - Without the console's control descriptor there is no line editing: a backspace is a
   control character then, and a passphrase that holds one is refused.
 

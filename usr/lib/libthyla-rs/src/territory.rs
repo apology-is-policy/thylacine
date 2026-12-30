@@ -75,7 +75,9 @@ impl MountFlags {
 
     /// A create in the union lands in the first member mounted with this flag
     /// (Plan 9's `MCREATE`); at a point with one member it lands there either
-    /// way.
+    /// way. A directory mounted on itself with exactly `REPL` and `CREATE`
+    /// (Plan 9's `bind -c d d`) takes the creates of the union that later
+    /// mounts make there; any other mount of a point on itself is refused.
     pub const CREATE: MountFlags = MountFlags(T_MCREATE);
 
     /// #217: nothing reached through this mount may become executable --
