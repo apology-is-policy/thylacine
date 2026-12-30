@@ -675,9 +675,9 @@ ancestor's, which is what bounds it. A class that meets none reads section 4's d
 pool for a RAM class, and all ones for device storage, which has no budget yet. `headroom` is the
 least of each class's room at its nearest limit, or at the root when it meets none, and the
 pool's own room when a RAM class met none, floored at zero. The pool's room is its size less what is
-taken of it, and a page that a kernel cache would give back is not taken (section 18). At the root the blocks of drivers' DMA
-that no pool paid for are left out: they are on the ledger, and they come out of the kernel's
-reserve. `limiting` names the class of the
+taken of it, and a page that a kernel cache would give back is not taken (section 18). For `CLASS_ALLOC` that
+room is all there is to ask at the root. Each page of it on the ledger is in the pool too, or no pool paid for it:
+drivers' DMA, which comes out of the kernel's reserve. `limiting` names the class of the
 tightest of those rooms, and `CLASS_ALLOC` when that is the pool. `generation`, `level` and
 `reclaim_target` are section 18's; `retained_after_exit` and `awaiting_device` are still zero.
 The header is read once and the whole record then written, so a peer thread
@@ -1251,8 +1251,8 @@ shortage that the next request would have ended, and Halcyon answered it by givi
 - *What is refused has not changed.* The pool still admits by what is charged, and reclaims first.
 - *An account's own limit knows nothing of it.* The system cache account pays for these pages, so none of them
   counts against a program's limit.
-- *Neither does the root's ledger lessen the room by it.* These pages are on it, and it bounds an account that
-  has no limit as the pool does.
+- *Neither does the root's ledger lessen the room by it.* These pages are on it, and an account that has no limit is
+  bounded by the pool alone.
 - *A cache's tables are not spare.* They stay as long as their session.
 - *What leaves a cache is spare until it is freed,* and the reclaim finds it until then. An image that has left the
   table and a session that ends give their pages back in steps, and a program that is refused waits for a step
@@ -1290,14 +1290,15 @@ a judgement has met the new thresholds or is seen by that second look. A judgeme
 level changed tells too, since it may have been made by a program that only asked, while another
 sleeps on the change. A refusal is counted before it is told.
 
-The pool has two counts, and whoever moves one of them reads the other after it. Of two that move at once the
-later therefore sees what both have done, and meets the threshold that they cross together. A page that a cache
-takes is counted as spare first and charged then, and one that it frees is counted off the spare ones first and
-off the charged ones then. In between, the difference is off by that page for whoever reads it just then,
-and the look at the thresholds comes with the second step, when it is right again. A judgement reads the spare count
-before and after the other one and begins again when it has moved, so that one which is held up between the two
-does not take pages that have gone for a shortage. `specs/pressure.tla` has all
-of this, with a configuration for each of ten ways to get it wrong.
+The pool has two counts, and they are the halves of one word: what is charged, and what of it is spare. A page that a
+cache takes or frees moves both in one step, so at no moment does anybody find it in one count and not in the other: the
+pool's level and its room are never a page off, and no request is refused for a page that is on its way back. A program with
+no limit of its own is told that room. Until 2026-12-30 it was the smaller of that and of what the ledger left, and the ledger is
+moved a step apart from the pool: on a host, beside three CPUs whose cached pages came and went, 287,248 of 33 million answers
+were too small, by up to 85 pages, and of 68 million since then none.
+Whoever moves the word compares with the thresholds what it is behind his own step. The steps have one order, so of two
+that cross a threshold together the later one meets it. `specs/pressure.tla` has all of this, with a configuration for
+each of nine ways to get it wrong, and `specs/pool_counts.tla` what two words in place of the one get wrong.
 
 **`generation` says that there is something unread.** It is the account's own count of the looks that
 found something changed: a level that it reads, a refusal that it hears of, or a limit that came or

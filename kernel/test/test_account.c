@@ -433,28 +433,30 @@ void test_account_query_reports_bytes_up_the_chain(void) {
     account_refund(child, CLASS_META, 2);
     account_refund(child, CLASS_ALLOC, 3);
 
-    // A sibling's use reaches the child only through their ancestors, so these need the
-    // walk: the root's class comes to five pages short of the pool, and the pool itself
-    // has more room than that because the charge never touched it.
-    u64 fake = pool_pages - pooled() - 5u;
-    account_charge(sibling, CLASS_ALLOC, fake);
+    // With no limit on the way up the pool alone bounds ALLOC. A park reaches the pool and not the
+    // ledger, and the runner releases it should anything below go wrong.
+    u32 nearly = (u32)pool_pages - capacity_pool_taken() - 5u;
+    capacity_pool_park_for_test(nearly);
     account_query_fill(child, &by_alloc);
-    account_refund(sibling, CLASS_ALLOC, fake);
+    capacity_pool_unpark_for_test(nearly);
 
-    fake = pool_pages - meta_of(account_root()) - 5u;
+    // A sibling's use reaches the child only through their ancestors, so this needs the walk: the
+    // root's class comes to five pages short of the pool, which has more room, for the charge
+    // never touched it.
+    u64 fake = pool_pages - meta_of(account_root()) - 5u;
     account_charge(sibling, CLASS_META, fake);
     account_query_fill(child, &by_meta);
     account_refund(sibling, CLASS_META, fake);
 
-    // The pool's own room is the other bound. A park reaches the pool and not the ledger,
-    // and the runner releases it should anything below go wrong.
-    u64 ledger = pooled();
-    u64 charged = capacity_pool_charged();
-    u32 extra = (u32)(ledger > charged ? ledger - charged : 0u) + 16u;
-    capacity_pool_park_for_test(extra);
-    u64 pool_room = (pool_pages - capacity_pool_charged()) << PAGE_SHIFT;
+    // Of ALLOC the ledger is not asked, which can be behind the pool or before it: here it has no more
+    // than a page left.
+    capacity_pool_park_for_test(16);
+    fake = pool_pages - pooled() - 1u;
+    account_charge(sibling, CLASS_ALLOC, fake);
+    u64 pool_room = (pool_pages - capacity_pool_taken()) << PAGE_SHIFT;
     account_query_fill(child, &by_pool);
-    capacity_pool_unpark_for_test(extra);
+    account_refund(sibling, CLASS_ALLOC, fake);
+    capacity_pool_unpark_for_test(16);
 
     account_unref(sibling);
     account_unref(child);
@@ -474,11 +476,11 @@ void test_account_query_reports_bytes_up_the_chain(void) {
     TEST_EXPECT_EQ(plain.level, (u32)ACCOUNT_NORMAL, "with room, and no limit, the level is NORMAL");
     TEST_ASSERT(plain.generation != 0u, "and a generation is never 0, which a handle starts from");
 
-    TEST_EXPECT_EQ(by_alloc.headroom, five_pages, "the tightest ancestor bounds the child");
+    TEST_EXPECT_EQ(by_alloc.headroom, five_pages, "the pool's room bounds every account");
     TEST_EXPECT_EQ(by_alloc.limiting, (u32)CLASS_ALLOC, "and the class it is tight in is named");
-    TEST_EXPECT_EQ(by_meta.headroom, five_pages, "META's room bounds it now");
+    TEST_EXPECT_EQ(by_meta.headroom, five_pages, "the tightest ancestor bounds the child, META's room now");
     TEST_EXPECT_EQ(by_meta.limiting, (u32)CLASS_META, "and META is named");
-    TEST_EXPECT_EQ(by_pool.headroom, pool_room, "the pool's room bounds every account");
+    TEST_EXPECT_EQ(by_pool.headroom, pool_room, "and what the ledger has of ALLOC does not");
 }
 
 static s64 account_call(u64 handle, u64 op, u64 va, u64 size) {
@@ -761,21 +763,19 @@ void test_account_query_stops_at_the_nearest_limit(void) {
     int rc_small = account_set_limits(limited, lim);
     account_charge(limited, CLASS_ALLOC, 3);
 
-    u64 fake = pool_pages - pooled() - 1u;
-    account_charge(sibling, CLASS_ALLOC, fake);
-    account_query_fill(limited, &lim_full);
-    account_query_fill(open, &open_full);
-    account_refund(sibling, CLASS_ALLOC, fake);
-
     // A park reaches the pool and not the ledger, and the runner releases it should a line
     // below go wrong.
+    u32 nearly = (u32)pool_pages - capacity_pool_taken() - 1u;
+    capacity_pool_park_for_test(nearly);
+    account_query_fill(limited, &lim_full);
+    account_query_fill(open, &open_full);
+    capacity_pool_unpark_for_test(nearly);
+
     limits_ram(lim, ceiling);
     int rc_high = account_set_limits(limited, lim);
-    u64 ledger = pooled();
-    u64 charged = capacity_pool_charged();
-    u32 extra = (u32)(ledger > charged ? ledger - charged : 0u) + 16u;
+    const u32 extra = 16u;
     capacity_pool_park_for_test(extra);
-    u64 pool_room = (pool_pages - capacity_pool_charged()) << PAGE_SHIFT;
+    u64 pool_room = (pool_pages - capacity_pool_taken()) << PAGE_SHIFT;
     account_query_fill(limited, &lim_pool);
     account_query_fill(open, &open_pool);
 
@@ -786,23 +786,20 @@ void test_account_query_stops_at_the_nearest_limit(void) {
     capacity_pool_unpark_for_test(extra);
 
     // Nor on the ledger: the classes left open still read up to the root.
-    fake = pool_pages - meta_of(account_root()) - 1u;
+    const u64 fake = pool_pages - meta_of(account_root()) - 1u;
     account_charge(uncle, CLASS_META, fake);
     account_query_fill(limited, &other_class);
     account_refund(uncle, CLASS_META, fake);
 
-    // The nearest limit can be an ancestor's, with the pool nearly gone and the root nearly
-    // full above it, and neither shows below that limit.
+    // The nearest limit can be an ancestor's, with the pool nearly gone above it, which does not
+    // show below that limit.
     limits_ram(lim, 64u * page);
     int rc_parent = account_set_limits(parent, lim);
-    u32 nearly = (u32)(pool_pages - capacity_pool_charged()) - 1u;
+    nearly = (u32)pool_pages - capacity_pool_taken() - 1u;
     capacity_pool_park_for_test(nearly);
     account_query_fill(open, &at_parent);
-    capacity_pool_unpark_for_test(nearly);
-    fake = pool_pages - pooled() - 1u;
-    account_charge(uncle, CLASS_ALLOC, fake);
     account_query_fill(uncle, &at_root);
-    account_refund(uncle, CLASS_ALLOC, fake);
+    capacity_pool_unpark_for_test(nearly);
     u64 parent_alloc = alloc_of(parent);
     u64 parent_meta = meta_of(parent);
 
@@ -818,9 +815,9 @@ void test_account_query_stops_at_the_nearest_limit(void) {
     TEST_EXPECT_EQ(rc_one, 0, "one class only");
     TEST_EXPECT_EQ(rc_parent, 0, "the parent's");
 
-    TEST_EXPECT_EQ(lim_full.headroom, 5u * page, "a sibling filling the root does not reach it");
+    TEST_EXPECT_EQ(lim_full.headroom, 5u * page, "a pool with one page left does not reach it");
     TEST_EXPECT_EQ(lim_full.limiting, (u32)CLASS_ALLOC, "and its own class is named");
-    TEST_EXPECT_EQ(open_full.headroom, page, "with no limit of its own, the same sibling does");
+    TEST_EXPECT_EQ(open_full.headroom, page, "with no limit of its own, it does");
 
     TEST_ASSERT(pool_room < ceiling - 3u * page, "the pool is the tighter figure here");
     TEST_EXPECT_EQ(lim_pool.headroom, ceiling - 3u * page, "the pool does not reach it");
@@ -833,7 +830,7 @@ void test_account_query_stops_at_the_nearest_limit(void) {
     TEST_EXPECT_EQ(at_parent.headroom, (64u - most) * page, "it stops at an ancestor's limit");
     TEST_EXPECT_EQ(at_parent.c[CLASS_ALLOC].limit, 64u * page, "a class with no limit reads the nearest one");
     TEST_EXPECT_EQ(lim_full.c[CLASS_ALLOC].limit, 8u * page, "and its own when it has one");
-    TEST_EXPECT_EQ(at_root.headroom, page, "and the root above that limit was nearly full");
+    TEST_EXPECT_EQ(at_root.headroom, page, "and above that limit it was the pool");
     TEST_EXPECT_EQ(at_root.c[CLASS_ALLOC].limit, pool_pages << PAGE_SHIFT, "with none on the way, the pool");
 }
 
@@ -1084,11 +1081,11 @@ void test_account_query_v1_writes_no_byte_past_168(void) {
 // Version 3 has the room of each class: under its nearest limit, wherever on the way up that is,
 // and for a RAM class that meets none in the pool. The tightest class alone, which `headroom`
 // gives, says nothing of the others.
-// What an account with no limit on its way up may have of a RAM class: what the pool has free, and no more than
-// the pool less what the class holds of it.
+// What an account with no limit on its way up may have of a RAM class: what the pool has that is not taken, and
+// but for ALLOC no more than the pool less what the class holds.
 static u64 unlimited_room(unsigned cls) {
-    const u64 pool = capacity_pool_pages(), unused = pool - capacity_pool_charged();
-    const u64 used = cls == CLASS_ALLOC ? pooled() : account_used(account_root(), cls), left = pool > used ? pool - used : 0u;
+    const u64 pool = capacity_pool_pages(), unused = pool - capacity_pool_taken();
+    const u64 used = cls == CLASS_ALLOC ? 0u : account_used(account_root(), cls), left = pool > used ? pool - used : 0u;
     return (left < unused ? left : unused) << PAGE_SHIFT;
 }
 
@@ -1141,28 +1138,30 @@ void test_account_room_is_not_less_by_what_no_pool_pays(void) {
     account_unpool_for_test((s64)most);
     account_query3_fill(a, &with);
     account_unpool_for_test(-(s64)most);
-    account_query3_fill(a, &paid);
     account_refund(driver, CLASS_ALLOC, most);
+    const u32 nearly = capacity_pool_pages() - capacity_pool_taken() - 5u;
+    capacity_pool_park_for_test(nearly);
+    account_query3_fill(a, &paid);
+    capacity_pool_unpark_for_test(nearly);
     account_unref(driver);
     account_unref(a);
 
     TEST_ASSERT(before.room[CLASS_ALLOC] > 5ull << PAGE_SHIFT, "there is more than five pages");
     TEST_EXPECT_EQ(with.room[CLASS_ALLOC], before.room[CLASS_ALLOC], "the room is what it was");
     TEST_EXPECT_EQ(with.q.q.headroom, before.q.q.headroom, "and the headroom");
-    TEST_EXPECT_EQ(paid.room[CLASS_ALLOC], (5ull + capacity_pool_spare()) << PAGE_SHIFT, "control: pages of the pool's do lessen it");
+    TEST_EXPECT_EQ(paid.room[CLASS_ALLOC], 5ull << PAGE_SHIFT, "control: pages of the pool's do lessen it");
 }
 
-// Nor by the pages that a cache would give back. They are on the root's ledger too, which bounds an
-// account without limits as the pool does: here it is the nearer of the two.
+// Nor by the pages that a cache would give back, in a pool with little left.
 void test_account_room_is_not_less_by_what_a_cache_holds(void) {
     enum { N = 48 };
     static struct page *got[N];
-    struct MemoryAccount *a = account_child(account_root()), *other = a ? account_child(account_root()) : NULL;
-    TEST_ASSERT(other != NULL, "a program's account and another");
+    struct MemoryAccount *a = account_child(account_root());
+    TEST_ASSERT(a != NULL, "a program's account");
     struct account_query3 before, with, paid;
     bool all = true;
-    const u64 most = capacity_pool_pages() - pooled() - 2u * N;
-    account_charge(other, CLASS_ALLOC, most);
+    const u32 most = capacity_pool_pages() - capacity_pool_taken() - 2u * N;
+    capacity_pool_park_for_test(most);
     account_query3_fill(a, &before);
     for (u32 i = 0; i < N; i++) all = (got[i] = alloc_user_cache_page(account_system_cache())) != NULL && all;
     account_query3_fill(a, &with);
@@ -1170,11 +1169,10 @@ void test_account_room_is_not_less_by_what_a_cache_holds(void) {
     for (u32 i = 0; i < N; i++) all = (got[i] = alloc_user_pages_for(a, 0, 0, false)) != NULL && all;
     account_query3_fill(a, &paid);
     for (u32 i = 0; i < N; i++) if (got[i]) free_pages(got[i], 0);
-    account_refund(other, CLASS_ALLOC, most);
-    account_unref(other);
+    capacity_pool_unpark_for_test(most);
     account_unref(a);
 
-    TEST_ASSERT(all && before.room[CLASS_ALLOC] == before.q.q.headroom, "premise: every page, and the ledger is what is short");
+    TEST_ASSERT(all && before.room[CLASS_ALLOC] == 2ull * N << PAGE_SHIFT, "premise: every page, and the pool is what is short");
     TEST_EXPECT_EQ(with.room[CLASS_ALLOC], before.room[CLASS_ALLOC], "the room is what it was");
     TEST_EXPECT_EQ(with.q.q.headroom, before.q.q.headroom, "and the headroom");
     TEST_EXPECT_EQ(paid.room[CLASS_ALLOC] + ((u64)N << PAGE_SHIFT), before.room[CLASS_ALLOC], "control: a program's own do lessen it");
