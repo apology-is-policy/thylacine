@@ -171,4 +171,4 @@ unix/LanguageUnix.cpp
 unix/LoggingUnix.cpp
 unix/UniStdExtrasUnix.cpp
 linux/CurrentProcessMemoryStatus.cpp
-linux/RealTimeThreads.cpp
+linux/HighPriorityThreads.cpp

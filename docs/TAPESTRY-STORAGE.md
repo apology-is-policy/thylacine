@@ -171,7 +171,10 @@ hidden-buffer suspension and must not recycle tokens or reopen retired handles.
 Halcyon keeps processing terminal output and job lifecycle while dormant, keeps
 its paint dirty bit, and never calls pixels/present on absent mappings. Dormant
 or failed-reveal tiles must not forward blind text input to a program before its
-first repaint; compositor global navigation remains usable. Paint a bounded
+first repaint; compositor global navigation remains usable. A tile that has new
+pixels and has not painted them yet (a new tile, a new size, a reveal that
+succeeded) keeps what is typed, in order and 128 events at the most, and reads it
+behind that repaint. A tile without pixels drops it. Paint a bounded
 compositor-owned placeholder for an awaiting image and a visible session notice
 on allocation/mapping refusal. A failed reveal leaves the job alive and can be
 retried by switching away and back. New-tab allocation refusal also needs a

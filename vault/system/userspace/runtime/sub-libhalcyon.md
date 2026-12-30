@@ -40,7 +40,7 @@ hazards: []
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md section 13", "docs/HALCYON-VISUAL.md", "docs/HALCYON-INSTRUMENT.md", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-12-27
+updated: 2026-12-29
 ---
 ## `fund` -- who pays for a surface's pixels (2026-12-24)
 
@@ -82,10 +82,16 @@ same messages, so the session compositor's rebuild after a compositor restart
 ## Ordered ownership codec and journal
 
 `interaction_events` defines the strict 80-byte HIO1 notification/decision record,
-a 64-record journal and contiguous-sequence receiver. Sequence gaps, malformed
+a journal and a contiguous-sequence receiver. Sequence gaps, malformed
 records or journal overflow poison the history. Initial normal seat generation
-zero is valid; it is not absence of seat membership. Inline journal storage is
-bounded to 8 KiB. See HALCYON-INTERACTION-ORDERED for the field table and limits.
+zero is valid; it is not absence of seat membership. `Journal::push` merges what is
+unread (the first loss of the focus, the last foreground job, the end), never across a
+decision, and `CAPACITY` (334 records, reserved whole by `new`) is what that can leave
+at most, so no program can fill it. That a merged journal tells a reader no less
+is shown by `a_merged_journal_tells_a_reader_no_less` in halcyond's interaction owner,
+which hears the same happenings merged and one by one, its terminals' hosts
+(`hostbindings`) beside it. `merged` counts what was spared. See
+HALCYON-INTERACTION-ORDERED for the field table and limits.
 
 ## Seat control core (October 2)
 
@@ -1060,6 +1066,18 @@ skipped and its tier's label returned (so `resolve_bundle` still writes the
 same REFUSED notes), and nothing at all is legacy from the built-in tier. A
 profile tier that exists but cannot be read fails the restore (`read_theme`
 says why) rather than guessing a profile and building the wrong tree.
+
+**It builds beside a person who types.** When the layout was saved with the focus on the
+environment's own tile (`layout::active_is_env`; the welcome's shell), the tool's placeholder
+is created and every split made with `nofocus` ([[sub-tapestryd]]), so the shell has the keys
+from the login on. Otherwise the focus went to each new leaf in turn, and what was typed in
+the first second went to panes that no program read yet. Nor does such a restore set a focus
+at its end: whichever tile has it keeps it, for a person may have gone to another one
+meanwhile. Two verbs do take it. The `move` of the environment's tile past the built part gives
+it back at once, and keys that come between the two go to the shell. Where the tool starts the
+programs itself (the console, not a session) the replay of the inner containers' open leaves
+goes from one to the next and gives it back behind the last: what is typed in that moment goes
+to the programs that have just started.
 
 ## The tool's help named a path ut does not expand (2026-09-29)
 

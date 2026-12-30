@@ -23,6 +23,96 @@ needed the operator.
 
 ---
 
+## 2026-12-30 -- aux: five things a person ran into, and the hour that was green
+
+**What the walk brought up.** The operator walked through the Mac app's test version on 28 December and wrote down what was in the way. Three of the five changes come from that list: the x of a tile said "final tile is protected" while other panes were open, macOS took keys that were meant for the guest, and the first start's letters were tiny, for the console drew them at half the size of everything else on a display of 200 %. The other two were found beside it: keys typed into a session that had just begun went nowhere, and login said "dek evicted" whatever the file server had answered. What changes the system's behaviour was voted on first.
+
+**The Mac's shortcuts.** macOS has a call that makes it leave its shortcuts alone. It is private, and what it sets holds for the whole Mac, which its name does not say: measured on GitHub's Macs, a program that never takes it back leaves Command-Space dead with Finder in front. So the app has it in force only while its window has the keys, and gives it back from a second thread when its main one hangs.
+
+**The last tile.** Which tile ends the session looked like a question for the layout file, and that would have logged a person out from workspace 2. The session's own map of terminals ends the session, so that is what is asked.
+
+**Keys that nobody saw go.** The first cure left the keys with the shell's tile, and its scenario was green, for the welcome is built in 50 ms and hardly a key fell into that time. With ten panes to build, `echo w1 w2` arrived as `chow2`. What sends the keys was looked at first and was right. The keys had all been sent to the right tile, and Halcyon dropped them: a tile with a new size counts as not ready until it has painted, and a key that comes in between went into a branch that does nothing. Nothing said so, and the figure for dropped keys read 0. It had been so since hidden tiles give their pixels back, at every split beside a shell. The rule that nothing typed blindly may reach a program stands: the keys wait for the picture. Review GGGG read this part before it landed (P3 4, all cured): a step of the wheel could be read before a key that was there first, and a key that finds no room was lost without a word.
+
+**Review BBBB** (P0 0, P1 0, P2 2, P3 8) read all five before they landed. The two that mattered: two presses on the x in one pass ended the session, and an app that hangs would have kept the whole Mac without its shortcuts. All ten are cured. Two of the ten were scenarios or tests of mine that could be red on a right system or green on a wrong one.
+
+**A check that could not fail.** The landing's host tests stopped at one that main had already lost: `test-builder-paths.py --mutants`. Since the browser engine's port one write into the pool is named by a loop's variable alone, was read as a write of `/`, and stood for every name that people are to have. The build runs the test without its planted faults, so nothing said it. It reads the loop's words now.
+
+**The hour.** The alpha is to stand an hour of use. Three hours before this one were red, and each red was looked into: the app's memory while the display is off, one answer of 4.3 s, the file server's cache filling. This one had 53 rounds with the display on, 799 answers and none over 0.312 s. What made the 4.3 s is still not known, and the file server's low points rise by 0.1 MB a round; both are open.
+
+**Tried:** in guests on the Mac, over one image of main 2115a7c2f with the six: ls-display-follow, ls-display-follow-declared, ls-gfx-font, ls-gfx-mode, ls-gfx-panes and ls-logout; with a graphical session ls-halcyon-manual, ls-halcyon-login-close, ls-halcyon-session-instrument, ls-halcyon-scale-fitted, ls-halcyon-scale-session, ls-graphical-sak-scale, and ls-gfx-session under the older look; ls-halcyon-instrument on the console. ls-halcyon-login-keys with Halcyon built anew: 60 of 60 words at 30 and at 10 ms a key, and on the programs of main before this it is red for lost words. On GitHub: the app with its shortcuts on macOS 15 and 26, the device build, the host tests (halcyond 759, tapestryd 183, lictor 215, aurora 14), 32 planted faults, all red. Not tried: a person's own Mac with the switch for the shortcuts on.
+
+## 2026-12-30 -- Main: the browser's engine paints its first pages on Thylacine
+
+WebKit's page engine runs on Thylacine now (B-5). A program, `pagepaint`, loads a page through WebKit's own three processes and writes what it looks like into a picture. There is no window yet, and no image holds the engine unless one asks for it.
+
+**What the operator decided.** The engine follows WebKit's stable line and draws on the CPU (2026-12-26). It may go to main without its window (vote 243), and before the half that confines its processes (vote 244).
+
+**What it is not yet.** A page's process can open whatever its user can. Until B-6 lands, `pagepaint` is for pages that one trusts.
+
+**A program that is hours of work must say what it was made of.** The engine is built on another machine and copied here. The first record of its origin described the tree and not what the program was really linked with, so a program over an old C library would have been taken. Now the record names the sources, the compiler, the libraries, the recipes and the program's own sum, and a bake refuses anything else. It is strict: the engine of three days ago does not fit this tree any more, though since then only comments in a header and the patches' descriptions have changed. So it was built again for this landing.
+
+**Two causes that looked like one.** A page's process ended now and then when a scrollbar came or went. The first cure closed one way into the mode that needs a GPU; the page went on dying, because two other parts of the engine switch the same mode on by themselves. The cure stands at the switch now.
+
+**A test that had been green by luck.** In the first run for this landing a page did not find a Blob that the run before had stored. Three days earlier the same test had passed. The file system came under suspicion first, because two of its parts had learned to write by the clock since then. A trace of every look at the stored file cleared it: 27 readings, the same answer each time, and the engine refused 11 of them. Every file's time is a whole second here, and the way the port had it converted could fall to either side of that second. It is converted directly now (the cure is Nova's), and the test reads the Blob twenty times in one run, because once passes more often than not.
+
+**What stands between the branch and this commit.** The merge with main had four conflicts, all in tables. One text merged without a conflict and was wrong afterwards: a comment that said the reaper of shared mappings never meets a fork. Main had meanwhile added a step that can. The reading of every shared file found it, no test could have.
+
+**Evidence.** on the Mac over main 48e48594d with this commit's tree but for its texts: one ci bake with the engine, the kernel suite 3499 of 3502 (three skipped), ls-webkit and ls-jsc. Over main 64ff793a9 the same evening: 57 host checkers with 617 legs and none failed, ls-libs (13 suites, among them OpenSSL's 464 programs) and ls-curl; since then the port has changed in one conversion of the engine (patch 0009) and one test page. Not run: the gate of many boots, and the sanitizers.
+
+**Open.** The confined half (B-6), under review. Nothing tells the engine that memory runs short, so a page's process grows until the kernel refuses it a page. A killed process leaves its temporary files in `/tmp` until the next start.
+
+---
+
+## 2026-12-29 -- Leda and Astra: may Thylacine write to a real card? The rehearsal, and who judges the judge
+
+On the uConsole nobody but the firmware can say how the card's slot is wired and clocked. So a program asks it all the time, and when its word is gone the card's server is stopped at once. Before a real card is written to, that rule has to be seen on the emulated Raspberry Pi 4 with the whole system on a card.
+
+**Who made what.** Astra: the Warden that joins the owner and the card's server, and their stop. Leda: the made-up owner, the starts and the program that judges them, the pool's check.
+
+**What the operator decided.** In `ut` a `try` stops at the first command that fails (vote 51). Astra's uConsole work may go to public test branches of ours (vote 52).
+
+**What was found.**
+
+- *`try` looked at the last command alone.* Seen when the rehearsal's own writer went on past a failure. It stops at once now; a real shell on the emulated Pi did what each of ten lines wants.
+- *A Warden that gave no reason.* Astra's says why its look at the slot ended, once, and behind the server's end.
+- *The judge was too kind.* Round 61B (Opus xhigh) found nothing in the Warden and three ways past my program: nobody spoke under the open panel, no start lost the slot under one, and "at once" was a word without a number. A server that wrote on for 80 seconds would have passed.
+- *And the cure that the round proposed was not enough.* The kernel keeps the first 8 KiB of the log while a panel is open and lets the writer go on. A Warden that speaks before it acts is not held by an open panel at all. The rehearsal fills these 8 KiB first and has to see that they were full.
+
+**The wrong turns.**
+
+- *All 132 planted faults were seen at the first try.* That was too good. One case remembered the run before it and was red over any program, a sound one too. With that cured nine faults were seen by nobody, and each of them showed a case that was missing. Unspoilt copies run along now and have to stay green.
+- *A control that found nothing.* Three blocks of a pool spoilt by hand, and the check said that it was good. It was right: two were holes and the third was not in use. The control picks blocks that hold something now, and six of eight are found.
+- *A chain over an archive that was not there.* Two empty sums are equal. The start refuses a missing file now.
+- *A pattern for a prompt from memory.* The real one ends in a movement of the cursor. The test has the real bytes now.
+- *A build in somebody else's quiet hour.* 87 small compilations of a host test on the Mac while aux took a measurement. A test that compiles is a build.
+- *The new case failed at its first real start, and the judge was wrong.* It wanted a last word from the owner. Under a full log the Warden ends the owner before that word is out. The Warden's reason stands for it now.
+- *Counted from the wrong moment.* "At once" ran from the owner's own word, so an owner that saw the switch a minute late would have been in time. The made-up firmware says what goes wrong at the moment it does, and the time runs from there.
+- *A second try looked like a first.* A start that failed left no trace in the chain. It stays there as FAILED now, and each verdict behind it says so.
+- *A key before the loss.* A writer that stopped by itself made the card quiet early, the key was typed, the panel closed, and only then the slot was lost: a PASS that had shown nothing of a loss under a panel.
+- *"Each file to its end" was too much.* The pool's check counted 1123 files behind every start, though each start writes new ones. The homes are datasets with keys of their own and look empty from the host. I corrected the sentence and it was still wrong: "their blocks are checked" stood in it, and Stratum's scrub counts what it has no key for as verified. An entry of 2026-11-05 in our list of open bugs said so. Of the homes the check says nothing; the next guest reads them.
+- *Reckoned where it could have been known.* Under the open panel the judge worked out from the rate of the answers when the slot was lost, up to five seconds off. A Warden that waits eight seconds for the console before it stops the server passed (round 61C). The made-up firmware goes wrong at a second of the guest's own clock now, one that the judge has chosen.
+- *It never asked who was left.* The disk saves five seconds apart, so a server that lives on for a while has nothing to write and leaves no trace on the card. It asks now.
+- *And asked in a way that cannot work.* I had seen that `echo` runs behind a loss and took it for granted that `ps` does. It starts, since the programs are on the RAM disk too, and ends with "ps: /proc: I/O error": no name is found from a root that is gone. The first whole chain with that question stopped at its second start, and the system was right. A shell that has stood in `/ctl` since before the loss reads the same list with `cat procs`.
+- *A test machine that was better than the real one.* It wrote at every line. The real one's slowness hid what the judge could not see, and the test could not show it.
+- *A clock test in which three answers came in three seconds.* The planted fault that counts answers for seconds was not seen, on GitHub, at the first run.
+- *A pattern for bad lines that met a good one.* "No program of the Warden's may end" was a cure of round 61B. joey's boot tests have a program that crashes on purpose, so the start `first` could not pass any more, on a system without a fault. Nobody had started it since. The recording of the good one lay there, and round 61D read it. The judge's two patterns went over the texts of all 20 recorded starts then: no false line, and a planted one found in each.
+- *Five seconds that I did not say.* The design named the image that only reads as the witness for "at once". That image gives the server five seconds to end. I had named the witness and not read what it allows.
+- *Two and a half seconds that nobody would have seen.* A Warden that waits for the console, but not for long, passed: the clock was read in whole seconds and the disk saves five seconds apart (round 61D). The clock is read at six places in a second now, a small program has the card written twice a second under the panel, and each start says itself how long a server would have to write on to be seen. On the emulated Pi that is 3.1 seconds.
+- *A helper that did the work of what was to be seen.* The program that has the card written all the time ran in both starts under a panel, and each of its saves is one of the whole disk. Whether the disk saves by its own clock while a panel is open was shown by no start any more, and I had written that `late` shows it. `late` ends with a shutdown, which saves everything (round 61E). The program runs in one of the two starts now.
+- *A line that has to begin a line.* The chain R12 stopped at `panel-stuck`: the judge did not find the Warden's reason, and it stood there, in the middle of `imperium: conferred -- `, which `imperium` writes in three pieces. The recording of an earlier start had shown the same line torn, by another program's words. What the log's programs say is counted now wherever it stands. The reviewer of round 61F found the cause from the judge's code and that recording alone, before I had told them.
+
+**The reviews.** Six rounds, all by Opus xhigh: another family than Astra's half, the same as mine. In the system they found one thing of the third severity and four small ones: the Warden read the clock without its barrier, and one tick backwards counted as the loss of the owner, which takes both disks (round 61; Astra cured it in ae966b6ac). The rounds 61B to 61F found nothing in the Warden and eleven of that severity in my judge: 3, 5, 2, 1 and none. The last one closed clean with two small ones.
+
+**What was run.** The chain R13 on the emulated Pi: eight starts over one card, eight PASS, none FAILED, each pool GOOD (the times are in `docs/BOARD-STORAGE-DESIGN.md` 12). A start from an empty disk with joey's boot tests passed alone afterwards.
+
+Its own test, without a guest: 290 cases with a made-up machine, and all 218 faults planted in the judge are found (GitHub, 8402d7026). Over the join with main 42ca7201c (31712de3a) all 109 host programs went to GitHub's machines: 75 green, 20 skipped for want of the C library, 14 red that are red over main as well, for want of a Mac or of a tool there. On the Mac, 8402d7026 with a ci image: the suite 3499 of 3502 with three skipped, `ls-ci`, `ls-5`, `ut-errors` and `ls-gfx-console-card-lost`; with a session image `ls-gfx-card-lost` and `ls-graphical-sak-card-lost`, their screens compared with the baked picture. Of the 34 host programs that GitHub cannot run 33 are green there; `netd-faults` was not run, for it plants faults in the network server and nothing of that changed.
+
+**Found beside it.** A program that asks for a file's times through the descriptor it has just written to gets the new size and the old time, until the kernel's held bytes go to the file server. That is a flaw of the kernel's own on main (S29-806), it is not cured here, and it is Leda's next piece.
+
+**Open.** The slow requests of the entry below (3 to 27 seconds, in two starts of 28 and 29 December): one start across the Pi's daily job is still owed. One came in this chain: a write of 124 KiB took 2 seconds in its first start, which followed a copy of 440 MB to the same microSD. That fits a busy card of the host and does not show it.
+
+**What is not covered.** The kernel of the rehearsal is built to do without a random number generator, which this QEMU does not have, and its firmware is made up: neither ever goes on a real card. What the unit's own firmware says while its card is written nobody has seen. A server that writes on for less than some three seconds behind a loss under a panel is not seen, only that it is gone. The encrypted homes are read by the next start's guest, not by the check from the host. A loss with a session on the screen is shown on the Mac's guest with a loss that is made up there.
+
 ## 2026-12-29 -- corona: a kernel test that could lose to its host eight times in a row
 
 One boot of 162 on the Mac ended in the suite: `proc.cpu_ns_running_thread` found no window of
@@ -94,6 +184,32 @@ The Mac runner arc, station 11 (audit and gates), on main 7eec6ca07. Opus 5.6.
 - The first red of a new step over the older programs was no witness: the whole session had ended. The step's own loop, one short command after the other at a prompt, filled the queue of notices between compositor and session in two seconds. That is a defect of its own on main (S29-768; the cure is Corona's and is not in this landing). The step runs a script now, which is one job, and each new step was tried in a run of its own.
 
 **What is not covered.** Under a scroll region over a status line the rows below it are left out for a frame, and while a new size is on its way to the program a line can stand twice. The older console renderer slides in Normal mode as before, and a pane of the lowest height shows no line of text over its margin (OPEN-BUGS, both).
+
+## 2026-12-29 -- corona: one tile could end the session
+
+Branch corona/journal-room, on main 7eec6ca07. Opus 5.6.
+
+**What happened.** aux saw the graphical session end without a word while a tile ran `while (1) { cat open }`, and measured it: one tile, two seconds, `journal holds 64`, `overflows at 64`, `the lane ends`, `login: session ended (code 1)` (S29-768). The compositor tells Halcyon of every change of a tile's foreground job, 64 such records fit, and Halcyon reads one a round trip. A full queue is poisoned on purpose, for a lost record could hide that somebody has lost the focus, and Halcyon's owner thread then ends the process on purpose, for only its end answers for what it owes the seat. Both are right. That a program could fill the queue was not.
+
+**What I had got wrong.** I found this on December 28 by reading, measured it on the Pi with the clipboard switched on, cured it on the clipboard's branch, and wrote "not live on main: without the switch no terminal is bound". That was an inference from the switch's name. The binding is in every build; only the clipboard's half is behind the switch, and my own logs of ordinary sessions said `service-owner terminal bindings=2`. The operator had been told the same. It stood a day longer on main for it.
+
+**The cure.** Records that nobody has read yet are merged where a reader ends the same, never across a decision, and the queue's room is what that can leave at most. A test has two readers hear 5,000 random runs, merged and one by one; they end the same. It is the clipboard branch's code without that branch's programs with a tile of their own.
+
+**In a guest, on the Pi (KVM), an ordinary session image without the clipboard's switch.** A tile runs fifty short commands and a mark, again and again, for 90 seconds, while the focus moves.
+
+| Programs | Tiles | Outcome |
+|---|---|---|
+| this branch | 4 | the session goes on: 274,500 commands, 244,160 records merged |
+| this branch | 1 | the session goes on: 145,800 commands, 9,344 records merged |
+| main 7eec6ca07 | 1 | `login: session ended (code 1)` after 18.7 s and 30,950 commands |
+
+**Two wrong turns in the tests.** My first version of the test that a storm never fills the queue ended terminals so often that an end always cleared what piled up, and a planted fault (states without a bound) went through it. Ends are rare in it now. And two tests of the admission checker stated the old contract, that 65 unread losses poison the queue; they were red, rightly, and say the new one now: a thousand do not, and the first is told.
+
+**Read and run by somebody else.** aux read the merge rule against both ends and found no case where a reader ends wrong, and ran the commit on the Mac (HVF, `while (1) { cat x }`): one tile and three tiles outlive 90 seconds with 8,192 and 211,904 records merged; the old programs end after 14.2 seconds with one tile, and at once with three. Two small things came of it: the number of terminals was a literal 33 and is the number of panes and one now, and a sentence about what a loss cancels left out a copy that the reader begins between two losses. aux also said that my equivalence test had one terminal only. It has two, with a program in each.
+
+**Checkers, on the Pi:** test-ordered-interaction, test-interaction-owner and test-interaction-admission are green, each with its planted faults red. Not run: the kernel suite and the boot gates, for nothing under kernel/ is touched.
+
+**Not done.** The queue is still poisoned if it ever fills, and the session then still ends; no program can bring that about any more. This landing is not the clipboard: that stays off, on its own branch.
 
 ## 2026-12-29 -- Leda and Astra: a card's slot that nobody vouches for any more
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Actual ordered wire/journal/channel tests and named counterexamples."""
 from pathlib import Path
-import subprocess,tempfile
+import re,subprocess,tempfile
 root=Path(__file__).resolve().parent.parent
 modules={
  'interaction_control':'usr/lib/libhalcyon/src/interaction_control.rs',
@@ -10,11 +10,15 @@ modules={
  'ordered':'usr/lib/libtapestry/src/ordered.rs',
 }
 sources={k:(root/v).read_text() for k,v in modules.items()}
+limit=re.search(r'^pub const MAX_PANES: usize = .*?;',(root/'usr/lib/libhalcyon/src/layout.rs').read_text(),re.M).group()
 cases=[
  ('lost-local-rearm','ordered','self.selected && self.read.is_none() && self.record.is_none()','false','ordered::tests::local_rearm_and_retained_records_do_not_need_an_unrelated_wakeup'),
  ('blocked-decision-spins','ordered','!matches!(r.body, Body::Decision { .. })','true','ordered::tests::local_rearm_and_retained_records_do_not_need_an_unrelated_wakeup'),
  ('reject-initial-seat','interaction_events','|| w[2] == u64::MAX','|| w[2] == u64::MAX || w[3] == 0','interaction_events::tests::initial_normal_seat_generation_zero_is_valid'),
- ('overflow-overwrite','interaction_events','self.len == CAPACITY','false','interaction_events::tests::overflow_discards_history_and_never_recovers_in_place'),
+ ('overflow-overwrite','interaction_events','self.entries.len() == CAPACITY','false','interaction_events::tests::overflow_discards_history_and_never_recovers_in_place'),
+ ('last-loss','interaction_events','.any(|b| its(b) &&','.any(|b| false && its(b) &&','interaction_events::tests::no_storm_fills_the_journal'),
+ ('merged-across','interaction_events','.map_or(0, |i| i + 1);','.map_or(0, |_| 0);','interaction_events::tests::nothing_merges_across_a_decision'),
+ ('states-unbounded','interaction_events','if states.nth(STATES - 1).is_some() {','if false && states.nth(STATES - 1).is_some() {','interaction_events::tests::no_storm_fills_the_journal'),
  ('sequence-gap','interaction_events','r.sequence != self.next','false','interaction_events::tests::duplicate_gap_wrong_ready_and_exhaustion_poison'),
  ('receiver-recovers','interaction_events','if self.failed\n            || r.is_none_or','if false\n            || r.is_none_or','interaction_events::tests::duplicate_gap_wrong_ready_and_exhaustion_poison'),
  ('reserved-data','interaction_events','|| b[28..32] != [0; 4]','','interaction_events::tests::independent_little_endian_fixture_and_malformed_records'),
@@ -25,7 +29,7 @@ cases=[
 with tempfile.TemporaryDirectory(prefix='hi-ordered-') as tmp:
  out=Path(tmp)
  def run(name,mutation=None,test=None):
-  wrapper='extern crate self as libhalcyon;\n'
+  wrapper='extern crate alloc;\nextern crate self as libhalcyon;\npub mod layout {'+limit+'}\n'
   for module,path in modules.items():
    if mutation and module==mutation[0]:
     before,after=mutation[1:];assert sources[module].count(before)==1,(name,'ambiguous source match')

@@ -1,5 +1,5 @@
 // stamp -- the time operands `touch` takes (POSIX -t and -d), as seconds and
-// nanoseconds since the Unix epoch.
+// nanoseconds since the Unix epoch, and the form that HTTP gives a time.
 //
 // There is no timezone database, so the "local time" POSIX names is UTC, the
 // zone date(1) prints. A time before the epoch is refused, as is one past the
@@ -24,8 +24,8 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146097 + doe - 719468
 }
 
-/// The UTC calendar year containing `secs` (civil_from_days, year only).
-pub fn year_of(secs: u64) -> i64 {
+/// The UTC calendar date containing `secs`: year, month, day (civil_from_days).
+pub fn date_of(secs: u64) -> (i64, u32, u32) {
     let z = (secs / 86400) as i64 + 719468;
     let era = z / 146097; // z >= 0 for any u64 seconds that fit
     let doe = z - era * 146097;
@@ -33,7 +33,39 @@ pub fn year_of(secs: u64) -> i64 {
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    yoe + era * 400 + if m <= 2 { 1 } else { 0 }
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m as u32, d as u32)
+}
+
+/// The UTC calendar year containing `secs`.
+pub fn year_of(secs: u64) -> i64 {
+    date_of(secs).0
+}
+
+/// `secs` as HTTP writes a time (RFC 9110 5.6.7): "Sun, 06 Nov 1994 08:49:37 GMT".
+/// None past the year 9999, which the form has no room for.
+pub fn http_date(secs: u64) -> Option<[u8; 29]> {
+    const DAYS: &[u8; 21] = b"ThuFriSatSunMonTueWed"; // 1970-01-01 was a Thursday
+    const MONTHS: &[u8; 36] = b"JanFebMarAprMayJunJulAugSepOctNovDec";
+    if secs / 86400 > 2_932_896 {
+        return None;
+    }
+    let (y, m, d) = date_of(secs);
+    let (weekday, month, rest) = ((secs / 86400 % 7) as usize * 3, (m as usize - 1) * 3, secs % 86400);
+    let mut out = *b"Thu, 01 Jan 1970 00:00:00 GMT";
+    let mut two = |at: usize, n: u64| {
+        out[at] = b'0' + (n / 10 % 10) as u8;
+        out[at + 1] = b'0' + (n % 10) as u8;
+    };
+    two(5, u64::from(d));
+    two(12, y as u64 / 100);
+    two(14, y as u64 % 100);
+    two(17, rest / 3600);
+    two(20, rest / 60 % 60);
+    two(23, rest % 60);
+    out[..3].copy_from_slice(&DAYS[weekday..weekday + 3]);
+    out[8..11].copy_from_slice(&MONTHS[month..month + 3]);
+    Some(out)
 }
 
 fn is_leap(y: i64) -> bool {
@@ -182,6 +214,26 @@ mod tests {
             let secs = (days_from_civil(y, m, d) * 86400) as u64;
             assert_eq!(year_of(secs), y);
             assert_eq!(year_of(secs + 86399), y);
+        }
+    }
+
+    #[test]
+    fn dates_as_http_writes_them() {
+        for &(secs, want) in &[
+            (784_111_777, "Sun, 06 Nov 1994 08:49:37 GMT"), // RFC 9110's own example
+            (0, "Thu, 01 Jan 1970 00:00:00 GMT"),
+            (951_868_799, "Tue, 29 Feb 2000 23:59:59 GMT"),
+            (4_107_542_400, "Mon, 01 Mar 2100 00:00:00 GMT"),
+            (253_402_300_799, "Fri, 31 Dec 9999 23:59:59 GMT"),
+        ] {
+            assert_eq!(http_date(secs).as_ref().map(|d| core::str::from_utf8(d).unwrap()), Some(want));
+        }
+        assert_eq!(http_date(253_402_300_800), None);
+        assert_eq!(http_date(u64::MAX / 2), None);
+        // Every day of 800 years is the one that days_from_civil counts.
+        for day in 0..292_194u64 {
+            let (y, m, d) = date_of(day * 86400);
+            assert_eq!(days_from_civil(y, m, d), day as i64);
         }
     }
 
