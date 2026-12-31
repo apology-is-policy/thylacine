@@ -211,6 +211,8 @@ impl Hand for Made {
             Some((n, answer, does)) if n == k => (answer, does),
             _ => (bytes.len() as i64, if (self.lost)(k) { 0 } else { ALL }),
         };
+        // The card gets whole sectors from its server, also where a write ends within one.
+        let does = if does < bytes.len() { ((at + does as u64) / S * S).saturating_sub(at) as usize } else { does };
         if does > 0 {
             each_sector(at, &mut bytes[..does.min(bytes.len())].to_vec(), |s, from, part| {
                 let s = (self.maps)(s);
@@ -612,8 +614,8 @@ fn the_cards_of_the_maker_are_written() {
         let (answer, does) = match &stop[name.len()..] {
             "+" => (-5, ALL),
             "~" => (-5, 50_000),
-            "=" => (50_000, 70_000),
-            "-" => (50_000, 30_000),
+            "=" => (49_152, 70_000),
+            "-" => (49_152, 30_000),
             _ => (-5, 0),
         };
         let fails = name.parse().ok().map(|n| (n, answer, does));

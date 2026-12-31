@@ -7,7 +7,9 @@ judge BEFORE AFTER WRITTEN [--far K DONE OUT]   two images of one card, from bef
 `make` puts the old bytes into every sector that will be written and into the eight on both sides. `judge` compares every byte: what the list of
 writes leaves where it writes, and the same as before everywhere else. Of a start that ended early it says which writes are there. With the three
 numbers of the program's last word on it, K writes answered, then DONE bytes of the next one, and OUT more asked for, the card is held to these:
-all that was answered is there, of the OUT bytes there may be any, and nothing behind them.
+all that was answered is there, of the OUT bytes there may be any whole sectors, and nothing behind them. The machine's server hands the card nothing but whole
+sectors, so one that is new in its first part and old in the rest is the card's own doing, and no start leaves a good card with that.
+BEFORE has to be the card as it was made: the old bytes in each sector of the list.
 The list is made here anew and not taken from the program: usr/board-read/src/write.rs has its own. This never opens a device.
 """
 import argparse
@@ -106,14 +108,17 @@ def make(card: pathlib.Path, written: pathlib.Path, salt: int, new: int, mib: in
     return reads.make(card, written, salt, mib, boot, first_mib, system_mib, ours)
 
 
-def fits(got: bytes, row: list[tuple[int, bytes]], new: int, sector: int, at: int, far: tuple[int, int, int]) -> int | None:
-    """The last write that was answered whole and got to this sector, where it holds what `far` allows. None where it does not. `at` is the place of the next write."""
+def may(row: list[tuple[int, bytes]], new: int, sector: int, at: int, far: tuple[int, int, int]) -> tuple[int, bytes, bytes]:
+    """The last write that was answered whole and got to this sector, what it holds if nothing more than was answered is there, and what if all is that was asked for. `at` is the place of the next write."""
     whole, done, out = far
     k, base = next((k, b) for k, b in reversed(row) if k < whole)
-    least, most = laid(base, new, sector, whole, at, done), laid(base, new, sector, whole, at, done + out)
-    # A request is cut on its way to the card, also within a sector, and then the first part of it may be there alone.
-    cut = next((i for i, (x, y) in enumerate(zip(got, most)) if x != y), SECTOR)
-    return k if got[cut:] == least[cut:] else None
+    return k, laid(base, new, sector, whole, at, done), laid(base, new, sector, whole, at, done + out)
+
+
+def torn(got: bytes, least: bytes, most: bytes) -> int:
+    """How many bytes of a sector are new, where only its first part is. 0 where it is something else."""
+    cut = next((i for i, (x, y) in enumerate(zip(got, most)) if x != y), 0)
+    return cut if got[:cut] != least[:cut] and got[cut:] == least[cut:] else 0
 
 
 def judge(read, size: int, pool_at: int, line: bytes, same, far: tuple[int, int, int] | None = None) -> tuple[bool, list[str]]:
@@ -126,6 +131,10 @@ def judge(read, size: int, pool_at: int, line: bytes, same, far: tuple[int, int,
         next_at, length = [*listed, (0, 0)][far[0]] if 0 <= far[0] <= len(listed) else (0, -1)
         if min(far) < 0 or far[1] + far[2] > length or 0 < length == far[1]:
             raise ValueError("no start ends so far")
+    # A picture that was taken behind the start says of itself that nothing has changed.
+    for s, row in rows.items():
+        if not same(pool_at + s * SECTOR, SECTOR, row[0][1]):
+            raise ValueError(f"what lay there before is not what this card was made with: partition 3, sector {s}")
     # Everything that no write touches, and the rest of the pieces that some do. The last sector that is written is the card's last.
     touched = sorted(pool_at + s * SECTOR for s in rows)
     at = 0
@@ -141,21 +150,30 @@ def judge(read, size: int, pool_at: int, line: bytes, same, far: tuple[int, int,
     if len(foreign) > 8:
         said.append(f"and {len(foreign) - 8} more such places")
     # What is there of each write: a sector is as behind the last one that got to it.
-    have, wrong = {}, []
+    have, wrong, parts, there = {}, [], {}, 0
+    under_way = covered(next_at + far[1], far[2], 0, n) if far and far[2] else range(0)
     for s, row in rows.items():
         got = read(pool_at + s * SECTOR, SECTOR)
         have[s] = next((k for k, b in reversed(row) if b == got), None)
-        if far and (k := fits(got, row, new, s, next_at, far)) is None:
-            wrong.append(s)
-        elif far and have[s] is None:
-            have[s] = k
+        if far:
+            k, least, most = may(row, new, s, next_at, far)
+            there += s in under_way and got == most
+            if got not in (least, most):
+                wrong.append(s)
+                parts[s] = torn(got, least, most)
+            elif have[s] is None:
+                have[s] = k
     strange = [s for s, k in have.items() if k is None]
     for s in strange[:8]:
-        said.append(f"partition 3, sector {s}: neither old nor new")
+        said.append(f"partition 3, sector {s}: " + (f"in two parts, the first {parts[s]} bytes as they were asked for and the rest as before" if parts.get(s) else "neither old nor new"))
     if len(strange) > 8:
         said.append(f"and {len(strange) - 8} more such sectors")
     if foreign or strange:
         return False, said
+    if far and not wrong:
+        whole, done, out = far
+        said.append(f"what was answered is there: {whole} writes, as far as no later one covers them, and {done} bytes of the next one. Nothing else has changed")
+        return True, [*said, f"of the {out} bytes more that were asked for there are {there} of {len(under_way)} sectors, each of them whole"]
     for s in wrong[:8]:
         said.append(f"partition 3, sector {s}: as behind write {have[s] + 1}, and that is less than was answered or more than was asked for")
     if len(wrong) > 8:
@@ -171,7 +189,7 @@ def judge(read, size: int, pool_at: int, line: bytes, same, far: tuple[int, int,
     said.append(f"of write {first + 1} there are {part} of {len(covered(*listed[first], 0, n))} sectors")
     if late:
         said.append(f"AND OF LATER ONES: {[k + 1 for k in late]}")
-    return bool(far) and not wrong, said
+    return False, said
 
 
 def verdict(good: bool, far) -> str:
