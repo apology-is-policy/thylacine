@@ -279,6 +279,33 @@ impl<B> Reservations<B> {
         self.table.borrow_mut().direct -= len;
     }
 
+    /// What of the segments no block has. dlmalloc says nothing about it, but each of its chunks begins with
+    /// two words, of which the second is its size with two flags; the next chunk is behind it, and the last
+    /// one ends where the segment does.
+    fn unused(&self) -> usize {
+        const WORD: usize = core::mem::size_of::<usize>();
+        const IN_USE: usize = 1 << 1;
+        const FLAGS: usize = 7;
+        let t = self.table.borrow();
+        let mut unused = 0;
+        for r in &t.live[..t.n] {
+            let mut chunk = r.base;
+            while chunk + 2 * WORD <= r.bump {
+                // SAFETY: a segment is committed whole, and dlmalloc's lock is held.
+                let head = unsafe { *((chunk + WORD) as *const usize) };
+                let size = head & !FLAGS;
+                if size == 0 || size > r.bump - chunk {
+                    break;
+                }
+                if head & IN_USE == 0 {
+                    unused += size;
+                }
+                chunk += size;
+            }
+        }
+        unused
+    }
+
     /// Whether `va` is in a segment of dlmalloc's.
     fn holds(&self, va: usize) -> bool {
         let t = self.table.borrow();
@@ -517,6 +544,13 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
     /// Start [`Heap::peak`] again from the footprint now.
     pub fn reset_peak(&self) {
         self.small.lock().allocator().reset_peak()
+    }
+
+    /// The bytes of dlmalloc's segments that no block has: free room between blocks that live, which a
+    /// trim cannot give back and the next blocks get first, and what a trim leaves at the end. For a
+    /// measurement: it looks at every block, under the lock.
+    pub fn unused(&self) -> usize {
+        self.small.lock().allocator().unused()
     }
 
     /// How many reservations dlmalloc's segments occupy.

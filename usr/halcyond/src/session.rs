@@ -2174,6 +2174,9 @@ pub fn run(home: Option<String>) -> i64 {
     // Whether much was freed since the heap last gave back what it has free: a history, or a tile
     // of those there were.
     let mut freed = false;
+    // When to say what the heap has, a while after it gave back what it could.
+    #[cfg(feature = "test-mode")]
+    let mut rests: Option<u64> = None;
     let mut tiles_were: Vec<u32> = Vec::new();
     let mut dying: Vec<Dying> = Vec::new();
     // The session init child (H-4c: rio's `-i` idiom), spawned once after the
@@ -2245,6 +2248,16 @@ pub fn run(home: Option<String>) -> i64 {
         if freed && ring.has_left(Leaves::Most) {
             freed = false;
             let _ = libthyla_rs::alloc::trim();
+            #[cfg(feature = "test-mode")]
+            {
+                rests = Some(libthyla_rs::time::monotonic_ns() + 500_000_000);
+            }
+        }
+        #[cfg(feature = "test-mode")]
+        if rests.is_some_and(|at| libthyla_rs::time::monotonic_ns() >= at) {
+            rests = None;
+            let (has, unused) = (libthyla_rs::alloc::footprint() >> 10, libthyla_rs::alloc::unused() >> 10);
+            say!("halcyond: heap at rest with {} tiles: {} KiB, {} of them unused", tiles.len(), has, unused);
         }
         if core::mem::take(&mut own_due) {
             own = memory::have_own(STACK_AHEAD, ballast.beside as u64);

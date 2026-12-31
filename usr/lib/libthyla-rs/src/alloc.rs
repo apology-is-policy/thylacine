@@ -202,6 +202,12 @@ pub fn ballast_used() -> bool {
     HEAP.ballast_used()
 }
 
+/// Bytes of the footprint that no block has and [`trim`] cannot give back, for a block that lives
+/// lies behind them. For a measurement: it looks at every block.
+pub fn unused() -> usize {
+    HEAP.unused()
+}
+
 /// How many reservations dlmalloc's segments occupy.
 pub fn reservations() -> usize {
     HEAP.reservations()

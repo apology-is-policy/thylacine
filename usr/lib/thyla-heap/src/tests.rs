@@ -384,6 +384,54 @@ fn reservations_switch_and_the_emptied_ones_are_detached() {
     m.assert_dead_untouched();
 }
 
+// What no block has is what is left of the segments beside the blocks, each with its header
+// and rounded: to the byte, wherever the free ones lie, but for the record and the fences that
+// dlmalloc leaves in a segment when it opens the next. A block that lives at the end holds
+// the room below it, and no trim gives that back.
+#[test]
+fn what_no_block_has_is_counted() {
+    let chunk = |size: usize| (size + 8 + 15 & !15).max(32);
+    let (_, h) = heap(MIB);
+    assert_eq!(h.unused(), 0, "a heap that nobody has used");
+    let mut rng = Rng(7);
+    let mut live: Vec<(*mut u8, Layout)> = Vec::new();
+    let mut crossed = 0;
+    for step in 0..6000 {
+        if rng.next() % 5 < 3 || live.is_empty() {
+            let l = Layout::from_size_align(1 + rng.next() % 9000, 8).unwrap();
+            live.push((unsafe { h.alloc(l) }, l));
+        } else {
+            let (p, l) = live.swap_remove(rng.next() % live.len());
+            unsafe { h.dealloc(p, l) };
+        }
+        if step % 50 == 0 {
+            let has: usize = live.iter().map(|&(_, l)| chunk(l.size())).sum();
+            let records = 256 * (h.reservations() - 1);
+            let unused = h.footprint() - has;
+            assert!((unused - records..=unused).contains(&h.unused()), "{} of {} at step {}", h.unused(), unused, step);
+            crossed = crossed.max(h.reservations());
+        }
+    }
+    assert!(crossed >= 3, "only {} segments", crossed);
+
+    let (_, h) = heap(RESERVATION_LEN);
+    let l = Layout::from_size_align(100 * KIB, 8).unwrap();
+    let below: Vec<*mut u8> = (0..8).map(|_| unsafe { h.alloc(l) }).collect();
+    let small = Layout::from_size_align(24, 8).unwrap();
+    let above = unsafe { h.alloc(small) };
+    h.trim();
+    let (held, unused) = (h.footprint(), h.unused());
+    for p in below {
+        unsafe { h.dealloc(p, l) };
+    }
+    h.trim();
+    assert_eq!(h.footprint(), held, "a trim went past a block that lives");
+    assert_eq!(h.unused(), unused + 8 * chunk(l.size()), "the room below it");
+    unsafe { h.dealloc(above, small) };
+    h.trim();
+    assert!(h.footprint() <= TRIMMED && h.unused() == h.footprint());
+}
+
 // The defect the reservations exist to prevent: under a fresh-attach-per-call
 // platform with decommit as free_part, every cycle below would leave one more
 // mapping behind.

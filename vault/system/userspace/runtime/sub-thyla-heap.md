@@ -18,7 +18,7 @@ abis: []
 design:
   - "docs/ARCHITECTURE.md section 6.5"
 created: 2026-09-24
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -69,6 +69,10 @@ and the fixed 16 to 192 MiB variants six programs declared (B-1c, 2026-09-24;
   the page tables and pagemap nodes that map them, about one page in 256. `peak()` is the most the footprint has been
   since `reset_peak()`, counted where it grows. `trim()` gives back what dlmalloc
   can now; `reservations()` counts dlmalloc's segments.
+- `unused()` is what of dlmalloc's segments no block has: the room between blocks that live, which no
+  trim gives back while one lives behind it, and what a trim leaves at the end. It walks every chunk
+  by its header under the lock, so it is for a measurement and no program asks in ordinary use. It is how
+  `ls-halcyon-footprint` tells a loss from a block that keeps the heap's end where it is (S29-842).
 - `alloc_zeroed` of a direct block is a fresh reservation and is not written; a
   small one is dlmalloc's `calloc`, which clears it (no chunk here is mmapped, so
   dlmalloc never trusts the platform's zeroes).
@@ -219,7 +223,7 @@ bump rollback against dlmalloc's own trim arithmetic), segment merging (a carve
 that fills its reservation or a reservation landing against a segment),
 accounting drift between the footprint and the kernel's census, the realloc
 paths across the threshold, alignment past a page, and overflow in the length
-arithmetic. Host tests (sixteen, `cargo test -p thyla-heap --target
+arithmetic. Host tests (twenty-seven, `cargo test -p thyla-heap --target
 aarch64-apple-darwin`) run the real dlmalloc over the real `Reservations` with a
 first-fit model of the kernel that poisons every page it takes back, counts what is committed against a limit
 and finds a store to a page that is not; thirteen

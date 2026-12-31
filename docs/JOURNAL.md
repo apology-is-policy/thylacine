@@ -23,6 +23,32 @@ needed the operator.
 
 ---
 
+## 2026-12-31 -- corona: 136 KiB at rest that nobody had lost (S29-842)
+
+**What was red.** `ls-halcyon-footprint` on the Mac, over the two terminal branches joined with main
+46904bb62: "30 rounds left 136 KiB more on the session's account at rest". The bound is 64.
+
+**What it was not.** Growth. Each round came to rest at one of two levels, 26,900 or 27,036 KiB,
+and the very first warm-up was at the upper one. The first five rounds that count were all at the lower and the
+last five all at the upper. Nor had the new main brought it: the runs on the Pi of the
+night before had the same steps, of 64, 72, 136 and 200 KiB, where no bound was passed by luck.
+
+**How it was found.** By a build that said, each round, the pages of every program and what
+halcyond's heap held. Between a round at the lower level and one at the upper every program had the
+same pages, to the page, but for halcyond: 34 more. Those were 32 pages of its heap, one page
+table and one node of the map that came with them where the heap crosses 2 MiB. And the free room inside that heap had grown by the
+same 128 KiB. A small block, a text of the status bar or a node of a table, had been put
+behind a terminal's 64 KiB buffer while that lived, and lived on. A trim gives back only what is
+behind the last block.
+
+**What changed.** The scenario, not the bound. `thyla-heap` can say how much of it no block has
+(`unused`, a walk over the chunks, for measurements), halcyond says it at rest in the test build, and the
+scenario holds what the session has without that. The 35 readings lie within 23 KiB of one another
+then, so the check sees less than before go by: 3 KiB lost each round is red, in a rehearsal over
+the run's own transcript. The free room has a bound of its own.
+
+**Not changed:** that about 1 MiB of halcyond's 2 MiB of small blocks is free room at rest, and paid for.
+
 ## 2026-12-31 -- Leda: the card is asked at which voltage it is
 
 **What came out.** An SD card that somebody has switched to 1.8 V stays there until its power goes, a restart does not take that away, and our slot drives 3.3 V. The driver now asks the card itself, by the list of its bus modes, right behind its selection, with the slow clock and before a sector is read. A card that names a mode of 1.8 V, or does not answer as a card at 3.3 V does, is not taken, keeps no clock, and is not started a second time (0c0b31032, b510c83a0, f970a16dc, 8858a32f2).

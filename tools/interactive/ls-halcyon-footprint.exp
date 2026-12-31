@@ -3,6 +3,11 @@
 # after the last rounds of use than after the first, at its most no more either, and the machine,
 # the compositor and the kernel with it, has no less left. Nor does a session that is left alone grow.
 #
+# What it takes at rest is held without what halcyond's heap has free then. A small block that lives on
+# at the heap's end keeps all the room below it, and whether one lies there changes from round to round:
+# 128 KiB of the heap and the two pages that map them came and went so, in steps, with nothing lost
+# (S29-842). That room is what the next round uses. It has a bound of its own.
+#
 #   round: a terminal is opened over the one of workspace 2, prints 2000 lines, shows a picture over
 #          itself, is hidden and shown, loses its history, ends and is closed. Then the session's
 #          account is read, which `capacity-probe under` has watched each tenth of a second.
@@ -45,12 +50,15 @@ proc footprint {where} {
     send_user "\nLS-CI FOOTPRINT $where: [lindex $all 0] KiB taken, [lindex $all 1] at most, [lindex $all 2] free, [lindex $all 3] of the kernel's\n"
     return $all
 }
-# Waits `secs` for the one line that `pattern` is, with an end of the session or a refusal before it a
-# failure. The time is the whole wait's: the session says something every 5 seconds.
-proc comes {where pattern secs} {
-    set line ""
+# Waits `secs` for one line that each of `patterns` is, in any order, with an end of the session or a
+# refusal before the last a failure: those lines. The time is the whole wait's: the session says something
+# every 5 seconds.
+proc all_come {where patterns secs} {
+    set lines {}
+    foreach p $patterns { lappend lines "" }
     set until [expr {[clock seconds] + $secs}]
-    while {$line eq ""} {
+    while {[set i [lsearch -exact $lines ""]] >= 0} {
+        set pattern [lindex $patterns $i]
         set rest [expr {$until - [clock seconds]}]
         if {$rest <= 0} { lc_fail "$where: much was said, and nothing like \"$pattern\"" }
         lc_within $rest {
@@ -62,14 +70,17 @@ proc comes {where pattern secs} {
                         lc_fail "$where: $said"
                     }
                 }
-                if {[string match $pattern $said]} { set line $said }
+                for {set k 0} {$k < [llength $patterns]} {incr k} {
+                    if {[string match [lindex $patterns $k] $said]} { lset lines $k $said }
+                }
             }
             timeout { lc_fail "$where: nothing like \"$pattern\"" }
             eof { lc_fail "EOF: $where" }
         }
     }
-    return $line
+    return $lines
 }
+proc comes {where pattern secs} { return [lindex [all_come $where [list $pattern] $secs] 0] }
 proc a_round {where} {
     global one two account refused after
     key "meta_l+n"
@@ -92,11 +103,19 @@ proc a_round {where} {
     typed "exit\n"
     comes "$where: the terminal's end" "halcyond: session tile leaf=$new ended (exit 0) -- retained" 20
     key "meta_l+shift+q"
-    lit "$where: the terminal beneath" $two
-    after 1000
-    return [footprint $where]
+    # Two tiles are left. What is said of three was the heap behind the forgotten history.
+    set said [all_come "$where: the terminal beneath" \
+        [list "halcyond: tile $two pixels resident" "halcyond: heap at rest with 2 tiles: *"] 20]
+    if {![regexp {: (\d+) KiB, (\d+) of them unused} [lindex $said 1] -> has unused]} {
+        lc_fail "$where: not said what the heap has: [lindex $said 1]"
+    }
+    after 500
+    set all [footprint $where]
+    send_user "LS-CI HEAP $where: $has KiB, $unused unused, [expr {[lindex $all 0] - $unused}] KiB of the session's live\n"
+    return [concat $all $unused [expr {[lindex $all 0] - $unused}]]
 }
-# The most of column `i` in the rounds from `a` to `b`, or the least.
+# The most of column `i` in the rounds from `a` to `b`, or the least: 0 what is taken, 1 at most, 2 the
+# machine's free, 3 the kernel's, 4 what halcyond's heap has free, 5 what is taken without that.
 proc most {i a b {least 0}} {
     global seen
     set all {}
@@ -123,16 +142,19 @@ if {[llength $refused]} { lc_fail "tiles {$refused} were refused memory in a ses
 # The probe looks ten times a second and misses the highest moment of about every other round, so the
 # first rounds' most counts the warm-ups in: five that all missed it would make a red of nothing.
 set five [expr {$warm + 4}]
-set rest [expr {[most 0 end-4 end] - [most 0 $warm $five]}]
+set rest [expr {[most 5 end-4 end] - [most 5 $warm $five]}]
+set room [expr {[most 4 end-4 end] - [most 4 $warm $five]}]
 set peak [expr {[most 1 end-4 end] - [most 1 0 $five]}]
 set lost [expr {[most 2 $warm $five 1] - [most 2 end-4 end 1]}]
 set held [expr {[most 3 end-4 end] - [most 3 $warm $five]}]
 if {$rest > 64} { lc_fail "$rounds rounds left $rest KiB more on the session's account at rest" }
+# A round takes the heap 448 KiB above what it has at rest: so much a block at the end can hold.
+if {$room > 512} { lc_fail "$rounds rounds left $room KiB more room that halcyond's heap cannot give back" }
 if {$peak > 512} { lc_fail "$rounds rounds took the session's most $peak KiB higher" }
 if {$lost > 256} { lc_fail "$rounds rounds left the machine $lost KiB less" }
 if {$held > 64} { lc_fail "$rounds rounds left $held KiB more of the kernel's and retained on the session's account" }
 if {[most 1 $warm end] < [most 0 $warm end 1] + 2048} { lc_fail "the session's most is what it takes at rest, so nobody watched it" }
-lc_pass "$rounds rounds of use: at rest $rest KiB more, at most $peak KiB more, and the machine has $lost KiB less"
+lc_pass "$rounds rounds of use: at rest $rest KiB more and $room KiB more room in the heap, at most $peak KiB more, and the machine has $lost KiB less"
 
 set from [footprint "before the rest"]
 lc_within $idle {
