@@ -663,6 +663,12 @@ place, for which the scenario writes that disk's key over the pool's in a copy o
 `tools/check-production.sh --all` bakes one, runs it, and takes only its PASS for a pass: a default
 account whose wrap is gone must not keep the others from the login.
 
+`ls-renderer-gone` ends the program that draws the console and goes on at the serial line (docs/DISPLAY-MODES.md 3.3):
+the same shell, `/dev/beacon` without a screen, and a next login that is lines. The panel for `CAP_KILL` has made the
+line loud before that, so the shell's answers there are no witness of the renderer's end, and the scenario says so. That
+the login draws no page is one: a login that asks for the size alone, which outlives the renderer, places its words by row
+and column and is red. The one clear at the end of the session is no page (`founding::page::Glass::look`).
+
 `ls-login-page` reads where a text stands off the serial line, from the sequence before it, and counts from the login's
 first prompt, so it needs no size in cells. It changes the window while a passphrase is asked for. Nothing on that line says
 when the console has taken the new size: a page that still has the old place is asked for again, and a size that came between
