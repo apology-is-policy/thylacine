@@ -3,10 +3,10 @@
 // It stands behind the registers of the mailbox, so the channel (usr/lib/vcmail) and all of the owner above it are the real ones.
 
 use board_owner::{Event, World};
-use emc1::{QUERY, SIZE};
+use emc1::{POOL_QUERY, QUERY, SIZE};
 use vcmail::Mail;
 
-const WORDS: usize = QUERY.len();
+const WORDS: usize = POOL_QUERY.len();
 /// Where the page would be for the firmware, if there were one.
 pub const PAGE: u32 = 0xc3f0_0000;
 const FROM: u32 = 0x00;
@@ -21,7 +21,7 @@ const LEVEL: usize = 24;
 
 /// The four answers of a slot at 3.3 V whose controller gets 100 MHz.
 #[rustfmt::skip]
-const GOOD: [u32; WORDS] = [
+const GOOD: [u32; QUERY.len()] = [
     104, DONE,
     0x30001, 8, DONE | 8, 12, 1,
     0x30047, 8, DONE | 8, 12, 100_000_000,
@@ -203,10 +203,16 @@ impl<T: Time> Mail for MadeUp<T> {
     }
     fn set(&mut self, at: u32, value: u32) {
         // What is not this question gets no answer.
-        if at != TO || value & !0xf != PAGE || self.page != QUERY {
+        let pool = self.page == POOL_QUERY;
+        if at != TO || value & !0xf != PAGE || (!pool && self.page[..QUERY.len()] != QUERY) {
             return;
         }
-        self.page = GOOD;
+        let question = self.page;
+        self.page[..QUERY.len()].copy_from_slice(&GOOD);
+        if pool {
+            self.page[0] = 124;
+            self.page[25..].copy_from_slice(&[0x30004, 8, DONE | 8, 12, 500_000_000, 0]);
+        }
         let then = self.then();
         let what = match then {
             Some(Then::High | Then::Slow) => Some("the slot is switched"),
@@ -222,7 +228,7 @@ impl<T: Time> Mail for MadeUp<T> {
         match then {
             Some(Then::High | Then::Unsaid | Then::Slow) => self.page[LEVEL] = 1,
             Some(Then::Refused) => {
-                self.page = QUERY;
+                self.page = question;
                 self.page[1] = REFUSED;
             }
             Some(Then::Silent) => return,
@@ -341,6 +347,18 @@ mod tests {
         assert_eq!(Scenario::read(b"good\xff\0"), None);
     }
 
+    #[test]
+    fn a_pool_slot_can_also_be_withdrawn() {
+        let mut w = Warden { asks: 4, ..Warden::default() };
+        assert!(board_owner::own_pool(&mut channel(Scenario(None)), &mut w));
+        assert_eq!(w.wrote, ["record", "READY", "SAME", "SAME", "SAME", "SAME"]);
+        for then in [Then::High, Then::Refused, Then::Silent] {
+            let mut w = Warden { asks: 4, ..Warden::default() };
+            assert!(!board_owner::own_pool(&mut channel(Scenario(Some((When::After(3), then)))), &mut w));
+            assert_eq!(w.wrote, ["record", "READY", "SAME", "back"]);
+        }
+    }
+
     /// Over the owner that a board gets.
     #[test]
     fn a_good_slot_is_vouched_for_until_it_is_not() {
@@ -384,7 +402,7 @@ mod tests {
         let mut firmware = MadeUp::new(Scenario(Some((When::After(0), Then::Late))), Made(0, vec![], 0));
         let mut took = vec![];
         for stands in [0, 0, 226_000_000, 0, 0, 9 * SECOND, 0] {
-            firmware.page = QUERY;
+            firmware.page[..QUERY.len()].copy_from_slice(&QUERY);
             firmware.set(TO, PAGE | 8);
             let asked = firmware.time.0;
             firmware.time.2 = stands;
@@ -405,7 +423,7 @@ mod tests {
             let mut firmware = MadeUp::new(Scenario(Some((When::At(3), then))), Made(0, vec![], 0));
             for (now, wrong) in [(0, false), (1, false), (SECOND, false), (2 * SECOND, false), (3 * SECOND - 1, false), (3 * SECOND, true), (4 * SECOND, true)] {
                 firmware.time.0 = now;
-                firmware.page = QUERY;
+                firmware.page[..QUERY.len()].copy_from_slice(&QUERY);
                 firmware.set(TO, PAGE | 8);
                 assert_eq!((firmware.page[LEVEL], firmware.asked), (if wrong { level } else { 0 }, (wrong && then == Then::Late).then_some(now)), "{then:?} at {now}");
                 firmware.get(FROM);
@@ -472,7 +490,7 @@ mod tests {
             let mut firmware = MadeUp::new(Scenario(Some((When::After(2), then))), Made(0, vec![], 0));
             let mut told = vec![];
             for _ in 0..4 {
-                firmware.page = QUERY;
+                firmware.page[..QUERY.len()].copy_from_slice(&QUERY);
                 let _ = catch_unwind(AssertUnwindSafe(|| firmware.set(TO, PAGE | 8)));
                 told.push(firmware.time.1.len());
             }
@@ -480,7 +498,7 @@ mod tests {
         }
         for then in [Then::Unsaid, Then::Still, Then::Late] {
             let mut firmware = MadeUp::new(Scenario(Some((When::After(0), then))), Made(0, vec![], 0));
-            firmware.page = QUERY;
+            firmware.page[..QUERY.len()].copy_from_slice(&QUERY);
             let _ = catch_unwind(AssertUnwindSafe(|| firmware.set(TO, PAGE | 8)));
             assert!(firmware.time.1.is_empty());
         }
