@@ -1,0 +1,27 @@
+# THROWAWAY: not to land. The three programs of the rehearsal over a written card, by the packer's own flags, and the compiler's warnings beside those of an older revision.
+name: leda-kernel
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+jobs:
+  bins:
+    name: bins-${{ matrix.t.name }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    strategy: {fail-fast: false, matrix: {t: [{name: new, ref: ''}, {name: old, ref: '46904bb62e5e8bbc1f4d110dc326b073519816fe'}]}}
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: '${{ matrix.t.ref }}'}
+      - run: |
+          rustup toolchain install 1.97.1 --profile minimal -t aarch64-unknown-none > "$RUNNER_TEMP/r" 2>&1 || { tail -n 5 "$RUNNER_TEMP/r"; exit 1; }; export RUSTUP_TOOLCHAIN=1.97.1; mkdir out
+          python3 -B - > out/build.log 2>&1 <<'PY' || { tail -n 30 out/build.log; exit 1; }
+          import sys, pathlib, shutil; sys.path.insert(0, "tools"); import board_ramfs as b, subprocess
+          subprocess.run([sys.executable, "-B", "tools/patch-crates.py"], check=True); subprocess.run(["cargo", "fetch", "--locked"], cwd="usr", check=True)
+          d = b.build(pathlib.Path("t").resolve(), [["-p", "warden", "--example", "qemu-owner-card"], ["-p", "board-owner", "--example", "qemu-owner"], ["-p", "cardfs"]])
+          for f in ("examples/qemu-owner-card", "examples/qemu-owner", "cardfs"): shutil.copy(d / f, "out")
+          PY
+          grep -A6 '^warning' out/build.log | sed 's/^/W /' | cut -c1-200; sha256sum out/qemu-owner-card out/qemu-owner out/cardfs | sed 's/^/SUMMARY /'; echo "SUMMARY $(grep -c '^warning' out/build.log) lines of warnings"
+      - uses: actions/upload-artifact@v4
+        with: {name: 'bins-${{ matrix.t.name }}', path: out, retention-days: 7}
