@@ -23,7 +23,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-03
-updated: 2026-12-29
+updated: 2026-12-31
 area: userspace
 ---
 ## Graphical elevation banner
@@ -70,6 +70,14 @@ when the session should end. Rendering goes to the injected sink; evaluation
 *output* does not — a builtin's or a child's stdout goes to fd 1 directly. On a
 real terminal `out` *is* fd 1, so the two interleave correctly; in a test the sink
 captures only the shell's own painting.
+
+**A read is drawn as it was typed, however many bytes it has.** A session on a
+terminal of its own reads one byte at a time, but the console session takes what
+is there, and that can be a whole command with its Enter, or two. `Repl::feed`
+gives the editor one byte at a time, draws what is typed so far before a control
+byte (every byte that can take the line away is one, or begins with one), and
+draws once more at the read's end. So the screen is that of as many single reads,
+and a long read without a control byte costs one draw.
 
 **`ut` owns the descriptors** and the startup order. It decides whether this is a
 session (a live fd 1) or the bare-spawn boot check, opens the note queue, runs the
@@ -313,6 +321,22 @@ the REPL moves the cursor on its own -- an accepted line's `\r\n`, a
 notification. `reset_render_position` and `reset` forget it, because after the
 caller has moved the cursor its recorded place names nothing. The REPL's
 `menu_shown` flag is gone; the editor is the one owner.
+
+**An edit is left from its last row.** Until 2026-12-31 an Enter, a Ctrl-C and a
+notice wrote their `\r\n` from the cursor's row. With the cursor above the last row
+of a wrapped or many-lined command (Home, then Enter) the output began on the
+command's own next row and wrote over it. Every render records how many rows stand
+`below` the cursor's, and `leave_block()` gives the bytes that go down there, the
+strip erased. The REPL has one way out, `leave_edit`, and writes no `\r\n` of its
+own from inside an edit.
+
+**The reverse search is laid out as the edit is.** It used to clear the cursor's row
+and write its line, so once that was wider than the screen each key left the rows
+before it standing: a match of some 57 characters at 80 columns. `lay` is the one
+function that puts a block on wrapped rows, for the edit and for the search, and
+both record where it left the cursor, so going into a search from a wrapped edit and
+back takes the whole of the other's block away. Without a known width the search
+stays on one row and shows a match's first line.
 
 `libutopia` takes `vt` as a dev-dependency, and eight tests drive it: the
 bottom-row scroll and its control with room below, a paste that ends in the menu,
@@ -631,8 +655,8 @@ not.
 - **Does every path that moves the cursor itself erase the strip first?** The
   editor knows where the strip is only relative to where its last render left
   the cursor. The REPL erases it before any action that leaves the menu and
-  before a notification; a new path that writes `\r\n` without `clear_menu()`
-  strands a strip on screen.
+  before a notification; a new path that writes `\r\n` without `leave_edit`
+  strands a strip on screen, and writes over the rest of a wrapped command.
 - **Does every source supply its own extension?** The engine takes no prefix
   from the candidates -- it cannot, since they are spelled -- so a source that
   leaves `extension` empty simply never extends, and one that computes it from
@@ -725,7 +749,7 @@ and zle draw control characters as `^X`, two columns wide. Owed as its own fix.
 **A multi-line render that shrinks leaves stale lines on screen -- when the width
 is unknown.** `render`'s doc comment still says the next chunk will track the
 previous render's rows and erase to the end of the screen. For a KNOWN width that
-landed: `render_wrapped` moves up `prev_cursor_row` rows to the block's top and
+landed: `lay` moves up `prev_cursor_row` rows to the block's top and
 erases below it. The width-unknown fallback (`render_unwrapped`, a dumb pipe or an
 unanswered probe) still rewrites only the rows it draws and starts from the
 cursor's row, so a shrinking multi-line buffer leaves rows behind and a cursor on
