@@ -289,6 +289,15 @@ void capacity_pool_behind_a_look_for_test(void (*then)(void));
 // they added to what is taken.
 struct pool_steps { s32 charged, spare, least, most; };
 struct pool_steps capacity_pool_own_steps_for_test(void);
+// Whether the calling thread works for that one, from here on if it asks to; and what those that do have
+// charged. Theirs are neither its own steps nor another's.
+bool capacity_pool_helps_for_test(bool from_here_on);
+s32  capacity_pool_helped_for_test(void);
+// The calling thread has taken t's pages. And, with IRQs masked: what it gives back from here until it says
+// NULL are those of t, which has ended. That is the step of who took them, not the calling thread's.
+struct Thread;
+void capacity_pool_thread_made_for_test(const struct Thread *t);
+void capacity_pool_thread_freed_for_test(const struct Thread *t);
 // What the word of the two counts is once `npages` have come back, and were spare if it says so.
 u64 pool_word_less(u64 word, u32 npages, bool spare);
 void capacity_reclaim_restore_for_test(void);
