@@ -106,6 +106,8 @@ pub struct Model {
     pub broken_line: bool,
     /// Its data is wrong, and its checksums are not: with four lines, and at High Speed.
     pub lies: (bool, bool),
+    /// What it says of its bus modes in place of the truth, one for each CMD6.
+    pub names: Vec<u16>,
     /// It says that it has High Speed, and then does not change to it.
     pub switch_fails: bool,
     /// So many times it chooses the address of nobody.
@@ -197,6 +199,7 @@ impl Model {
             program_ns: 700_000,
             broken_line: false,
             lies: (false, false),
+            names: Vec::new(),
             switch_fails: false,
             zero_address: 0,
             version: 2,
@@ -571,6 +574,9 @@ impl Model {
             (6, false, Transfer) => {
                 let mut s = std::vec![0u8; 64];
                 (s[12], s[13]) = (0x80, 0x01 | (self.high_speed as u8) << 1);
+                if !self.names.is_empty() {
+                    [s[12], s[13]] = self.names.remove(0).to_be_bytes();
+                }
                 if argument & 0xf == 1 && self.high_speed && !(argument >> 31 == 1 && self.switch_fails) {
                     s[16] = 1;
                     if argument >> 31 == 1 {
