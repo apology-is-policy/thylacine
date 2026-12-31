@@ -89,7 +89,7 @@ design:
   - "docs/LOOM.md"
   - "docs/reference/107-loom.md"
 created: 2026-08-02
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 ## The walk's number and class (FT-3a1, 2026-12-15; ARCH 21.12 parts 4 and 6)
 
@@ -1442,15 +1442,23 @@ pops and destroys unconditionally, and the destroy releases the guard LAST, afte
 the uncharge, with the retired counter bumped after that so a waiter's acquire
 orders the frees. Every path that takes the guard releases it exactly once.
 
+**A ring is handed to the retirer once.** `loom_unref` does it when it takes the count to zero, so the count may never
+leave zero again. Each user of a ring holds a reference but one: a private ring's executor, which the retirer joins before
+it frees anything. Its visit needs a reference all the same, for the operations it consumes drop theirs. It takes one with
+`loom_ref_live`, which gives none when the count is zero, and ends then. Until 2026-12-31 it took one from zero when the
+last had gone between its look at `service_closing` and the visit: 0, 1, 0, a second place in the retire queue, and the
+retirer read the freed ring (seen once, one CPU, in `loom.private_native_stages`). `loom_ref` stops the kernel on such a
+ring now, since what would follow is the freed memory. `loom.private_last_ref_before_a_visit` holds the executor at that
+point until the last reference is gone. In the normal image only the kernel's tests make private rings.
+
 What that argument is blind to is the residue worth carrying. It shows the code
 CONTAINS a release on every path and says nothing about one having EXECUTED. A
 ring whose refcount never reaches zero never enqueues, so a reference leak would
 strand the guard with this pairing fully intact -- and that reduces to ONE named
-dependency rather than an open worry: the private path adds no ref-taker of its
-own, `loom_ref` having exactly one production call site, inside
-`handle_acquire_obj`, paired with `handle_release_obj`'s drop. Guard release
-therefore inherits the handle layer's get/put balance, a separately owned
-invariant, and nothing more. The consumer side is narrower still than it reads:
+dependency rather than an open worry: each reference is given back by whoever took
+it, the handle layer's (`handle_acquire_obj`, `handle_release_obj`) and the private
+path's own, which its operations, protocols, targets and fixed borrows hold until
+they settle. The consumer side is narrower still than it reads:
 the retirer thread is created UNCONDITIONALLY at boot (the braces around it are a
 bare scope, not a condition) and an allocation failure extincts, after
 `loom_retire_init` and before the suite runs -- so "no consumer" is unreachable

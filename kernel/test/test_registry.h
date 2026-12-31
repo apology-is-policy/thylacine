@@ -945,6 +945,7 @@ void test_loom_private_engine(void);
 void test_loom_private_close(void);
 void test_loom_private_control(void);
 void test_loom_private_executor(void);
+void test_loom_private_last_ref_before_a_visit(void);
 void test_loom_private_operation_storage(void);
 void test_loom_private_frontend(void);
 void test_loom_private_native_operations(void);
