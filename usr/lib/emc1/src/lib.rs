@@ -59,13 +59,28 @@ pub struct Observation {
     io_mv: u32,
 }
 
-/// A guarantee from the board owner for the entire access lifetime.
-/// The property reply alone cannot supply either bound.
+/// An input interval in Hz. EMC1 requires it throughout access.
+/// EMC2 requires it through identification and checks each sample
+/// against it. Neither guarantee follows from a property answer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClockBounds {
     pub min_hz: u32,
     pub max_hz: u32,
 }
+
+/// EMC2 commitments, independent of any mailbox reading. The narrow
+/// interval holds until the first request to leave the slow clock.
+/// The ceiling holds for the whole access, including clock changes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PoolClock {
+    pub identification: ClockBounds,
+    pub never_above: u32,
+}
+
+pub const POOL_CLOCK: PoolClock = PoolClock {
+    identification: PROFILE,
+    never_above: TRANSFER,
+};
 
 impl ClockBounds {
     fn admits(self, measured: u32) -> bool {
@@ -75,8 +90,6 @@ impl ClockBounds {
             return false;
         }
         // Mirror the host's identification divider in sdhci::Input.
-        // Later speed limits only reduce the divider. Card::put bases
-        // its slow-clock delay on the lower endpoint at each step.
         let div = if self.max_hz <= 400_000 {
             1
         } else {
@@ -124,20 +137,29 @@ impl Observation {
         self.io_mv
     }
 
+    // Only the sample and slot checks are common. The two contracts
+    // require different commitments between samples.
+    fn check_sample(self, controller_pa: u64, state: SlotState) -> Option<()> {
+        if controller_pa != u64::from(CONTROLLER)
+            || state != SlotState::ResetAndSettled3v3
+            || self.io_mv != MV
+            || !PROFILE.admits(self.measured_hz)
+        {
+            return None;
+        }
+        Some(())
+    }
+
     /// The private pipe identifies the provider. The caller must
-    /// establish slot state and maintained bounds outside the reply.
+    /// establish slot state and maintain both bounds throughout access.
     pub fn record(
         self,
         controller_pa: u64,
         state: SlotState,
         held: Option<ClockBounds>,
     ) -> Option<[u8; SIZE]> {
-        if controller_pa != u64::from(CONTROLLER)
-            || state != SlotState::ResetAndSettled3v3
-            || self.io_mv != MV
-            || held != Some(PROFILE)
-            || !PROFILE.admits(self.measured_hz)
-        {
+        self.check_sample(controller_pa, state)?;
+        if held != Some(PROFILE) {
             return None;
         }
         Some(record_bytes())
@@ -150,8 +172,11 @@ pub fn pool_record(
     words: &[u32],
     controller_pa: u64,
     state: SlotState,
-    held: Option<ClockBounds>,
+    held: Option<PoolClock>,
 ) -> Option<[u8; SIZE]> {
+    if held != Some(POOL_CLOCK) {
+        return None;
+    }
     let [124, rest @ .., MAX_HZ, 8, R8, EMMC2, maximum, 0] = words else {
         return None;
     };
@@ -160,7 +185,7 @@ pub fn pool_record(
     prefix[0] = 104;
     prefix[1..25].copy_from_slice(<&[u32; 24]>::try_from(rest).ok()?);
     let sample = Observation::from_reply(&prefix)?;
-    sample.record(controller_pa, state, held)?;
+    sample.check_sample(controller_pa, state)?;
     if !(sample.measured_hz()..=TRANSFER).contains(maximum) {
         return None;
     }
@@ -288,16 +313,31 @@ mod tests {
         answer[1..25].copy_from_slice(&response(99_997_560)[1..25]);
         answer[27] = 0x80000008;
         answer[29] = 500_000_000;
-        let check = |words: &[u32]| pool_record(words, BASE, SETTLED, Some(PROFILE));
+        let check = |words: &[u32]| pool_record(words, BASE, SETTLED, Some(POOL_CLOCK));
         assert_eq!(
             check(&answer).unwrap(),
             *b"EMC2\0\0\x34\xfe\0\x08\xaf\x2f\0\x65\xcd\x1d"
         );
         assert!(Observation::from_reply(&answer).is_none());
         assert!(check(&response(99_997_560)).is_none());
-        assert!(pool_record(&answer, BASE + (1 << 32), SETTLED, Some(PROFILE)).is_none());
-        assert!(pool_record(&answer, BASE, SlotState::Unknown, Some(PROFILE)).is_none());
+        assert!(pool_record(&answer, BASE + (1 << 32), SETTLED, Some(POOL_CLOCK)).is_none());
+        assert!(pool_record(&answer, BASE, SlotState::Unknown, Some(POOL_CLOCK)).is_none());
         assert!(pool_record(&answer, BASE, SETTLED, None).is_none());
+        for clock in [
+            PoolClock { never_above: 140_000_000, ..POOL_CLOCK },
+            PoolClock { never_above: 500_000_000, ..POOL_CLOCK },
+            PoolClock { never_above: 800_000_001, ..POOL_CLOCK },
+            PoolClock {
+                identification: ClockBounds { min_hz: 70_000_000, ..PROFILE },
+                ..POOL_CLOCK
+            },
+            PoolClock {
+                identification: ClockBounds { max_hz: 800_000_000, ..PROFILE },
+                ..POOL_CLOCK
+            },
+        ] {
+            assert!(pool_record(&answer, BASE, SETTLED, Some(clock)).is_none());
+        }
         for len in 0..31 {
             assert!(check(&answer[..len]).is_none());
         }

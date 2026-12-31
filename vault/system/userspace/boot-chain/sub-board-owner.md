@@ -49,7 +49,8 @@ The read rehearsal bypasses it. A physical comparison still needs independent sl
 - `ask-only`: it says the answers of a minute, those that are not good too, and vouches for nothing. This is meant for the first start of the unit.
 
 Only the QEMU example accepts `pool-record=3`. It has no hardware allowance.
-`own_pool` adds the supported maximum on clock 12, checks all five tags
+`own_pool` supplies the separate `PoolClock` commitment for identification
+and the lifetime ceiling, adds the supported maximum on clock 12, checks all five tags
 through [[sub-emc1]] and keeps the same settlement and renewal loop.
 The maximum must cover the measurement, stay within 800 MHz and remain
 identical across both initial observations and every later answer.

@@ -1832,6 +1832,23 @@ The boot checker cases use synthetic logs. The 15 guest starts exercise
 the read path. Neither demonstrates a writable EMC2 start or certifies
 the uConsole clock, voltage or card contents.
 
+### Review 67 follow-up, 31 December 2026
+
+The original mixed-record fault also rejected valid EMC2 and could
+fail before the test ever supplied EMC1. The revised tests give each
+direction a dedicated launch. Each faulty decoder accepts the other
+version as well as its own. Both positive controls must still pass.
+The negative test must fail at the attempted cardfs spawn.
+
+The original pool decoder reused the read contract's lifetime pair.
+The shared check now covers only the controller, slot and current
+measurement. The simulated owner supplies `PoolClock` with a separate
+identification interval and lifetime ceiling. The decoder rejects a
+missing commitment, either changed endpoint, and any other ceiling
+even when the supported maximum would fit. The record and cardfs
+arguments are unchanged. The earlier broker guide and discovery
+comment were corrected at `93c544283`.
+
 ### Earlier verification
 
 * Review 57A on 29 December used Leda's `7b882e335` with the Warden

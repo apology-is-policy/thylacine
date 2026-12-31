@@ -81,7 +81,10 @@ arguments from [[sub-emc1]], with `notice=3` attached on a distinct pipe.
 `owner_pool` requires both QEMU markers and a scenario before requesting
 EMC2. The scenario reader runs before the first simulated answer.
 EMC1 always yields all three read-only arguments. Neither record can
-choose the contract. Watch the owner during
+choose the contract. The two mixed-version tests each submit one wrong
+record. Each planted fault accepts both versions and must reach the
+server launch with the wrong record. Refusing a valid record fails
+the positive controls. Watch the owner during
 the probe and demand a fresh SAME with the keeper and server still live.
 
 Before publication, move the only server stop writer and both owner

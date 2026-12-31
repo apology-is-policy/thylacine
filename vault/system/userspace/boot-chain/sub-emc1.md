@@ -31,8 +31,11 @@ A high selector means 1.8 V and is reportable. Only a low selector,
 an independently reset and settled 3.3 V slot, and a clock held within
 the exact 71 to 140 MHz profile admit an EMC1 record. The caller must
 establish those guarantees for the lifetime of the card. For EMC2 the
-same interval applies at identification and at each measurement. The
-transfer ceiling has its own field. Neither a sample nor a successful
+same interval applies until the first request to leave the slow clock.
+The owner also checks every later measurement against that interval.
+`PoolClock` binds this identification interval and a separate ceiling
+for the whole access, including clock changes. The QEMU provider
+supplies `POOL_CLOCK` explicitly. Neither a sample nor a successful
 decode can establish the physical bounds.
 
 The four ASCII bytes EMC1 precede the little-endian 32-bit physical
@@ -66,7 +69,10 @@ identification divider works at both ends of that interval.
 
 `POOL_QUERY` adds GET_MAX_CLOCK_RATE on 12. `pool_record` checks
 the fifth tag and exact length, then validates the four answers through
-the same decoder. The reported maximum never determines a divider.
+the same decoder. Both contracts share `check_sample` for slot state,
+controller identity and the measured interval. Only EMC1 requires the
+narrow interval to hold continuously. The reported maximum never
+determines a divider.
 A supported setting supplies no guarantee about individual periods.
 
 ## Data structures
@@ -123,7 +129,7 @@ the slot remains within the supported profile.
 
 `python3 -B tools/test-board-guards.py --mutants` challenges both GPIO
 response statuses, clock identity and state, reset, voltage, bounds,
-the two address checks and the exact record. Each change must compile
+the two address checks, the pool commitment and the exact record. Each change must compile
 and fail its designated test. This also runs the pure driver clock suite.
 
 Before EMC2, all nine standalone tests passed on ARM64 Linux with Rust 1.98.1.

@@ -195,7 +195,7 @@ pub fn own<M: Mail, W: World>(task: Task, mail: &mut Channel<M>, w: &mut W) -> b
 pub fn own_pool<M: Mail, W: World>(mail: &mut Channel<M>, w: &mut W) -> bool {
     let Some(text) = first(Task::Record, mail, w, POOL_QUERY) else { return false };
     hold(text, mail, w, POOL_QUERY, |answer| {
-        emc1::pool_record(answer, CONTROLLER as u64, SlotState::ResetAndSettled3v3, Some(PROFILE))
+        emc1::pool_record(answer, CONTROLLER as u64, SlotState::ResetAndSettled3v3, Some(emc1::POOL_CLOCK))
     })
 }
 

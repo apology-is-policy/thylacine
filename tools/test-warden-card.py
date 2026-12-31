@@ -41,9 +41,6 @@ MUTANTS = [
     ('pool-old-clock', 'let words = [String::from(hz), String::from(mv)];',
      'let words = [String::from("emmc2-hz=71000000-140000000"), String::from(mv)];',
      'owner::pool_startup_unwinds_in_reverse'),
-    ('pool-accepts-read', 'record_bytes.finish_pool(*base).ok_or("invalid EMC2")?',
-     'record_bytes.finish(*base).map(|[h, v, _]| [h, v]).ok_or("invalid EMC2")?',
-     'owner::pool_startup_unwinds_in_reverse'),
     ('pool-unordered-clock', 'use libthyla_rs::time::ordered_monotonic_ns;',
      'use libthyla_rs::time::monotonic_ns as ordered_monotonic_ns;',
      'owner::pool_checks_adjacent_counter_samples'),
@@ -308,6 +305,17 @@ MUTANTS = [
 ]
 
 
+# Accept the wrong version as well as the right one. Change only the
+# copied library in the test directory. Both the original length and
+# controller checks still run, and the fault must reach the server spawn.
+VERSION_FAULTS = [
+    ('pool-accepts-read', 'finish_pool', 'record_bytes()', 'pool_bytes(500_000_000)',
+     'owner::pool_refuses_a_read_record'),
+    ('read-accepts-pool', 'finish', 'pool_bytes(500_000_000)', 'record_bytes()',
+     'owner::reader_refuses_a_pool_record'),
+]
+
+
 def main(work, mutants):
     def compile_rust(*args):
         subprocess.run([os.environ.get('RUSTC', 'rustc'), '--edition=2021', '-Cdebug-assertions=on',
@@ -386,15 +394,36 @@ def main(work, mutants):
     build(sources)
     subprocess.run([work / 'check'], cwd=work, check=True, timeout=30)
     if mutants:
+        def caught(name, test, marker=''):
+            run = subprocess.run([work / 'check', '--exact', test], cwd=work, timeout=30,
+                                 capture_output=True, text=True)
+            if (run.returncode != 101 or f'test {test} ... FAILED' not in run.stdout
+                    or marker not in run.stdout):
+                raise RuntimeError(f'{name}: expected {test} to fail\n{run.stdout}{run.stderr}')
+            print(f'caught {name} in {test}', flush=True)
+
         for name, old, new, test in MUTANTS:
             if sum(code.count(old) for code in sources.values()) != 1:
                 raise RuntimeError(f'{name}: expected exactly one injection point')
             build({path: code.replace(old, new) for path, code in sources.items()})
-            run = subprocess.run([work / 'check', '--exact', test], cwd=work, timeout=30,
-                                 capture_output=True, text=True)
-            if run.returncode != 101 or f'test {test} ... FAILED' not in run.stdout:
-                raise RuntimeError(f'{name}: expected {test} to fail\n{run.stdout}{run.stderr}')
-            print(f'caught {name} in {test}', flush=True)
+            caught(name, test)
+
+        wire = (USR / 'lib/emc1/src/lib.rs').read_text()
+        for name, method, before, after, test in VERSION_FAULTS:
+            head = f'pub fn {method}(self, expected_pa: u64)'
+            if wire.count(head) != 1:
+                raise RuntimeError(f'{name}: expected exactly one receiver')
+            start = wire.index(head)
+            body = wire.index('{', start) + 1
+            fault = f' if self.bytes == {before} {{ self.bytes = {after}; }}'
+            code = wire[:start] + wire[start:body].replace('(self,', '(mut self,') + fault + wire[body:]
+            (work / 'wire.rs').write_text(code)
+            compile_rust('--crate-type=rlib', '--crate-name', 'emc1', 'wire.rs')
+            build(sources)
+            # Both good versions must still reach a server with this fault.
+            subprocess.run([work / 'check', '--exact', 'owner::two_pipes_both_orders',
+                            'owner::pool_startup_unwinds_in_reverse'], cwd=work, check=True, timeout=30)
+            caught(name, test, 'mixed owner record reached cardfs')
 
 
 if __name__ == '__main__':

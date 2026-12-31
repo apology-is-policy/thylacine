@@ -25,6 +25,10 @@ CLOCK = [
     ('strict-tick', 'if waited ||', 'if true ||', 'only_a_timeout_requires_immediate_progress'),
 ]
 EMC1 = [
+    ('pool-no-commitment', 'held != Some(POOL_CLOCK)', 'held.is_none()',
+     'pool_checks_the_fifth_answer_and_the_original_four'),
+    ('pool-missing-commitment', 'held != Some(POOL_CLOCK)', 'held.is_some_and(|p| p != POOL_CLOCK)',
+     'pool_checks_the_fifth_answer_and_the_original_four'),
     ('pool-wrong-id', 'MAX_HZ, 8, R8, EMMC2, maximum', 'MAX_HZ, 8, R8, _, maximum',
      'pool_checks_the_fifth_answer_and_the_original_four'),
     ('pool-over-ceiling', 'sample.measured_hz()..=TRANSFER', 'sample.measured_hz()..=u32::MAX',

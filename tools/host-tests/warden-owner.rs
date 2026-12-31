@@ -390,6 +390,8 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
             }
             child.stdout = Some(File(vec![6]));
         } else {
+            assert!(!matches!(mode(), "board-read-pool" | "board-pool-legacy"),
+                    "mixed owner record reached cardfs");
             let rate = if mode().starts_with("board-sim") {
                 assert_eq!(r.launches, [KEY]);
                 assert!(!r.writer_closed && !r.eof && !r.pipes.contains_key(&6));
@@ -645,6 +647,14 @@ fn two_pipes_both_orders() {
 }
 
 #[test]
+fn reader_refuses_a_pool_record() {
+    let (rc, r) = start(&ram(), "board-read-pool", 10, 3, false);
+    assert_eq!(rc, 1);
+    assert_eq!(r.launches, [KEY, OWNER]);
+    assert!(r.eof && r.writer_closed && !r.published);
+}
+
+#[test]
 fn require_exact_record_and_live_owner() {
     let t = ram();
     for case in [
@@ -652,7 +662,6 @@ fn require_exact_record_and_live_owner() {
         "board-extra",
         "board-junk",
         "board-bad-ceiling",
-        "board-read-pool",
         "board-short",
         "board-stale",
         "board-early-same",
@@ -1502,6 +1511,14 @@ fn pool_is_an_explicit_example() {
 }
 
 #[test]
+fn pool_refuses_a_read_record() {
+    let r = run_pool("board-pool-legacy");
+    assert_eq!(r.launches, [KEY, OWNER]);
+    assert_eq!(r.stops, [OWNER, KEY]);
+    assert!(r.eof && r.writer_closed && !r.published);
+}
+
+#[test]
 fn pool_startup_unwinds_in_reverse() {
     for (case, stopped) in [
         ("board-pool-lost-owner", [SERVER, KEY]),
@@ -1513,12 +1530,10 @@ fn pool_startup_unwinds_in_reverse() {
         assert!(!r.published && r.requests == 0, "{case}");
         assert_eq!(r.stops, stopped, "{case}");
     }
-    for case in ["board-pool-record", "board-pool-legacy"] {
-        let r = run_pool(case);
-        assert_eq!(r.launches, [KEY, OWNER]);
-        assert_eq!(r.stops, [OWNER, KEY]);
-        assert!(!r.published);
-    }
+    let r = run_pool("board-pool-record");
+    assert_eq!(r.launches, [KEY, OWNER]);
+    assert_eq!(r.stops, [OWNER, KEY]);
+    assert!(!r.published);
     for case in ["board-pool-probe", "board-pool-before", "board-pool-worker",
                  "board-pool-check", "board-pool-expired", "board-pool-publish", "board-pool-close"] {
         let r = run_pool(case);
