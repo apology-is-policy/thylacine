@@ -94,6 +94,11 @@ disk digest before and after the run, and again at `3476b4ca3`, with an input cl
   writer, and closes it right behind its readiness line. The word does not go together with `read-only`. `/bin/card-notice` is what joey starts at the pipe's other end for the text console ([[sub-stratum-boot]]): it waits for a hang-up without anything to
   read, asks once more by a read that has to give 0, writes the voted sentence in one call and ends. A byte, an error or a descriptor that is no pipe is a line in the log and never the sentence. The sentence is `card_notice::WORDS`.
 - **It ends when the card is gone** (`End::Gone`): the answer to whoever asked, why, the last line, and an exit with an error.
+- **It ends in order when the client closes** (`End::Closed`), also behind an answer that nobody hears. The kernel sends the Tclunk of a file that is closed without waiting for the
+  Rclunk, and may take the line down at once. On the first real board that read its card (2026-12-31) the line was faster than the server, which called it a fault, and the comparison was void.
+  So a clunk of the kernel's length that was done, and whose answer cannot be written because the line is hung up (`Line::over`, a poll: the write has one error for all), is no fault. From there on only more of
+  them may come, then the end on the border of a message. Anything else that nobody hears stays `End::Broken`: a read, a write, a refused clunk, a line that is there and takes nothing. What is asked behind the close is not done.
+  A broken end says why, in a line that has its own place, and then the last line, how the card fared, as every end does.
 
 ## Mechanism
 
