@@ -581,16 +581,24 @@ void test_spawn_root_no_server_of_its_own(void) {
 }
 
 // A session by its name: the open of a 9P service, which the kernel answers with a handshake.
-static volatile s64 g_sr_dial[2];
+// And a service of bytes, which starts none.
+static volatile s64 g_sr_dial[2], g_sr_bytes[2];
+static volatile u64 g_sr_made[2];
 static void sr_dial(void *arg) {
     bool confined = (uintptr_t)arg != 0;
     struct Proc *self = current_thread()->proc;
     struct Spoor *srv = devsrv_attach_registry(srv_boot_registry());
     if (!srv) exits("fixture");
+    self->caps |= CAP_TCB_DIAL;      // the service of bytes asks for it
     if (confined) proc_confine(self);
     int e = 0;
+    const u64 made = srvconn_total_created();
     struct Spoor *q = stalk_err(self, srv, "sr-9p", 5, STALK_OPEN, 0, &e);
     g_sr_dial[confined] = q ? 0 : -(s64)e;
+    g_sr_made[confined] = srvconn_total_created() - made;
+    if (q) spoor_clunk(q);
+    q = stalk_err(self, srv, "sr-bytes", 8, STALK_OPEN, 0, &e);
+    g_sr_bytes[confined] = q ? 0 : -(s64)e;
     if (q) spoor_clunk(q);
     spoor_clunk(srv);
     exits("ok");
@@ -601,11 +609,13 @@ void test_spawn_root_no_session_by_name(void) {
     struct Spoor *srv = devsrv_attach_registry(srv_boot_registry());
     if (poster) proc_mark_may_post_service(poster);
     int  h = poster && srv ? devsrv_post_listener(poster, srv, "sr-9p", 5, SRV_MODE_9P, false, false, false) : -1;
-    struct SrvService *svc = h >= 0 ? srv_lookup_in(srv_boot_registry(), "sr-9p", 5) : NULL;
+    int  hb = h >= 0 ? devsrv_post_listener(poster, srv, "sr-bytes", 8, SRV_MODE_BYTE, false, false, false) : -1;
+    struct SrvService *svc = hb >= 0 ? srv_lookup_in(srv_boot_registry(), "sr-9p", 5) : NULL;
+    const u64 conns = srvconn_total_created() - srvconn_total_freed();
     bool ran[2] = { false, false };
     int  seen[2] = { -1, -1 };
     for (u32 i = 0; i < 2 && svc; i++) {
-        g_sr_dial[i] = -7777;
+        g_sr_dial[i] = g_sr_bytes[i] = -7777;
         int st = -1, pid = rfork(RFPROC, sr_dial, (void *)(uintptr_t)i);
         // Its server hangs up on whoever comes, or the caller would wait for an answer.
         struct test_limit end = test_limit(SR_BUDGET_NS);
@@ -629,11 +639,16 @@ void test_spawn_root_no_session_by_name(void) {
         proc_free(poster);
     }
     srv_registry_reset();
+    const u64 left = srvconn_total_created() - srvconn_total_freed();
     TEST_ASSERT(svc && ran[0] && ran[1], "both ran");
     TEST_EXPECT_EQ(seen[0], 1, "control: a plain one comes to the server");
+    TEST_EXPECT_EQ(g_sr_made[0], 1ull, "control: over a connection made for it");
     TEST_ASSERT(g_sr_dial[0] < 0 && g_sr_dial[0] != -T_E_ACCES, "control: which hangs up on it");
     TEST_EXPECT_EQ(g_sr_dial[1], (s64)-T_E_ACCES, "a confined one is refused");
     TEST_EXPECT_EQ(seen[1], 0, "and its server never hears of it");
+    TEST_EXPECT_EQ(g_sr_made[1], 0ull, "nor is a connection made");
+    TEST_ASSERT(g_sr_bytes[0] == 0 && g_sr_bytes[1] == 0, "each opens a service of bytes");
+    TEST_EXPECT_EQ(left, conns, "and no connection is left");
 }
 
 static volatile bool g_sr_go;

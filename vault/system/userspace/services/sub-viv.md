@@ -132,8 +132,11 @@ it. The rule by device does not see that: a user's `/tmp` and home are a session
 
 **`/env` and `/net` have to be one directory each.** A union is mounted with all its members
 ([[sub-kernel-territory]], vote 247), and `mounted_apart` sees the first alone: a directory of the pool behind it would come
-along under `MNOEXEC` and take exec from the rootfs. So viv counts the mounts at the two names in its own `/proc/<pid>/ns`
-(`mounts_at`) before it enters the container, and refuses more than one in words. The other sources are files or its own
+along under `MNOEXEC` and take exec from the rootfs. So viv counts how many mounts there are before and after its own
+mount of each (`mounts`, the lines of its `/proc/<pid>/ns`, held open from before the chroot, since no path leads there
+afterwards), and refuses more than one in words, before the entrypoint starts. It does not go by the names in the listing: a
+directory joined under another name of the same place (`bind / /tmp/world; bind -a x /tmp/world/env`) is a member too, and stands
+there under that name. The other sources are files or its own
 diorama's, and `/tmp` goes in without `MNOEXEC`, so a union there takes nothing away.
 
 **The phenotype declaration lands at exactly one call.** The diorama is a

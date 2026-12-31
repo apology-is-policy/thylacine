@@ -23,6 +23,38 @@ needed the operator.
 
 ---
 
+## 2026-12-31 -- main: a union goes whole, and a confined child is born in its root
+
+**What asked for it.** The browser starts a page's process so that it can name nothing but the fonts. On the device such a page found no font. `/lib/font` is two directories joined into one, the pool's in front and the system disk's behind it, and a mount of that name took the first alone. The network's process lost the certificates in the same way. Both directories could be listed, so the probe that only listed them had been green.
+
+**The vote (247).** Two changes in the kernel. A mount whose source is a union takes all its members, in their order, as Plan 9's `cmount` does. And a child can be born confined and with a root in one step (`SPAWN_ROOT_CONFINED`), so that the browser hands over no directory and the child has nothing to assemble.
+
+**The directory under a union.** A union's own directory is a member of it, and a copy of that member at another name would lead a walk back into the union it came from. The copy is marked, and what stands on it finds nothing mounted there. The first shape held for a walk and not for what comes after one. leda read it and named the cases: a handle on such a place, `..` out of a directory in it, a loan, a mount on it. The mark is on whatever stands there now, and each case has a test that is red without its line.
+
+**What the model said.** The mount table's model has the live graph now, so a cycle is looked for among the edges that are there and not among all that ever were. It has 41 configurations, and in 31 of them a planted fault breaks the rule it was planted against.
+
+**A container that deleted files.** `viv` took the names out of `/env` before it filled it for the container. Whoever had bound a directory of their own there lost the files in it. It was found on paper, while a test for a joined `/env` was being planned. `viv` gives the container its environment with the start now and changes nothing at `/env`. It also takes only the environment there: a directory under that name is somebody's, and no manifest granted it. And it takes no union for `/env` or `/net`, for all members would go into the container and only the first was ever looked at.
+
+**A witness that could not have been red.** The first test for those files joined the directory behind `/env`, and the old code deleted only from the first member: the file would have been there with the fault as well. The test binds it at the name itself now, and looks after every refusal. On the Mac both faults were planted. With the old deletion viv-run is red at that file, after the container with an environment of its own (KEPT-BY-OWN-ENV), and with the members counted by the names in the list of mounts it is red at a directory joined to `/env` under another name. Every leg before those is green.
+
+**The runs.** On GitHub, on b9c91919a (um-k10): the kernel's suite with four CPUs 3544 pass, with one 3519, and what fails is by name the 22 tests that fail on those machines for main too; all 64 planted faults seen, by 26 tests; the stack gate passes on main, on the branch and on the branch with its tests. The model on GitHub: ten clean configurations with the counts written down, 8,052,876 states in the largest, and 31 faults that each break the rule they were planted against. On the Mac, on a795ceff5: one boot with every probe, 3589 of 3593 pass and four are skipped, and a child that is born confined with a root and one whose root is a joined directory start a real program there; then the scenarios viv-run, ls-system-disk, ls-ci and r5f9-ash. The host checks ran on b9c91919a, 633 of 634 legs, and the one that was red ran again on a795ceff5 with all its faults.
+
+**Two host checks that the change broke.** The first session on the Mac ended after a few minutes, before any image was built. The check of a service's admission is a C file with its own idea of a process, and that process could not be confined; it can now, and two more planted faults ask whether anybody looks. The check of the serial port gave a driver eight seconds of the clock on the wall for sixteen million reads. It counts the time of the CPU now, which says something about the driver and nothing about what else the machine does.
+
+**A suite that had almost filled the kernel's window.** The kernel with its tests ends where the linker says stop, and the follow-up branch, with a few tests more, did not link. The suite's files are compiled for size now, in every kernel (`-fno-inline-functions -fno-unroll-loops -moutline`): 387 KiB less text, and the code under test is compiled as it was. Two things followed. The stack gate met pieces of code that the compiler shares between functions (`OUTLINED_FUNCTION_n`) and asked the source for names it does not have; it follows them now, and three cases of its own test say so.
+
+**A host check whose own kernel crashed.** `pouch-spawn-order` plants faults into the C library's start of a child and answers with a made-up kernel. One old fault leaves a pointer unset, and in the new cases with a confined root the made-up kernel read through it. It answers EFAULT now, as a kernel does, and all 68 faults of that check are seen.
+
+**Review.** Three rounds, holotype-reviewer on Opus 5.6 over Opus 5.6, and leda's reading before them. Round 1 (P0/P1/P2/P3): 1/0/2/3. The P0: a union that is copied lost the Linux mark of its members, so a program found through it would have started as a native one. Round 2: 0/0/2/7, both P2 in cures of round 1 that covered one of two places. Round 3: 0/0/0/5, clean. Each round compared the resolver with an oracle on the host, and from the second on with another thread that changes the table wherever the walker holds no lock.
+
+What is left open, and tracked: a step through a union reads the table twice, so a peer's change in between can make a name vanish for one look that is there before and after it. That is older than this work. Its cure is written, one lookup under one hold, and has its own branch and its own review to come.
+
+**The wrong turns.**
+
+- *Cures that covered one of two places,* twice. A handle on a union was cured and a base was not; a walk was cured and what comes after a walk was not.
+- *The first cure for the base left a walk under the mount* when a peer took the union apart at the wrong moment. Reading it did not show that. 213 wrong answers in 97,000 moments on the host did.
+- *A step of a new test in front of the control that needed the mounts before it.* One red, and the test's own.
+
 ## 2026-12-31 -- Main and Nova: a save that keeps its own request, and a worker that sees its update
 
 The confined engine waits for a kernel decision, and it will be rebuilt after it. So two of its three open small faults were taken now
@@ -119,6 +151,35 @@ On the Mac, on 90c1ba12e (main 6d5aba3b8 merged in), 13:07Z to 13:40Z: the kerne
 
 **One reader written twice.** The tool that bakes the font reads the keyboard layouts, and a test in another language reads them again, so that a new layout cannot type a hollow box unseen. Both were mine and both passed over the signs that a layout gives by number. Review XXXX compared them with the real parser and with what macOS says its own layouts type: a narrow space was missing, and the fourteen signs of a Mac's Option key.
 
+## 2026-12-31 -- Main and Nova: words that were lost on the way back, and a page that stayed blank
+
+Two faults of Boosty's window, found on Linux while its tests were read once more. Nova wrote the cures (patch 0014), Main measured, reviewed and tested.
+
+**The words.** What a user had typed into a page was gone on Back when the page put aside for it was no longer there: dropped for others of its own site
+(6 of 6), or lost with its process (6 of 6). It was right when the page was still kept, and when the next page was of another site. The question came from
+a test that could not fail: `count-form` was to count 3000 typed letters in the history entry, and the entry was as large as before. The page was put aside
+before its words were saved, and then there was nothing to save them from. Now they are saved first, before the page hears that it is left, also while it is
+still loading (703bd2bb0, 778e6547b). A password, and a field that asks not to be remembered, stay out.
+
+**The blank page.** Trying that with a page whose picture never comes, nothing that was typed arrived. A small page was not shown at all while a picture was
+awaited, and took no clicks; with 500 letters more on it, it was. Nobody asked again whether there was something to show once the page had been read. Now
+it is asked then, and when the last style sheet or font has come.
+
+**Measured.** Window, round 193 (run 52888821880): 138 right, no red. Tabs, round 195 (run 52902024900): 261 right, no red. Six planted faults, 247 to 252,
+each turn their own runs red.
+
+**The wrong turns worth keeping.**
+- Fault 248 takes back the guard against a second save. Two tests in a row did not notice it. The first page was kept after all, for the engine stops an
+  awaited picture before it puts a page aside. The second was kept as well, and the run passed because the window shows the old title for a moment when a
+  kept page comes back. What helped was to let the page say itself that it had been loaded again. An expected state has to differ from the one before it.
+- A new test page had the name of an old one and hid it: two search tests were red for a whole round. The test server does not start with two pages of
+  one name now.
+- A fault could be tried only in a full round of 80 to 100 minutes. A round keeps its planted program now, and the last answer took six.
+
+**What is still open.** The window has not run on Thylacine with these cures. It lands after the engine, and the engine waits for the operator's decision on
+what a confined process gets as its root.
+
+---
 ## 2026-12-31 -- Leda: a second answer, and a card that is written sector by sector
 
 **What came out.** The board's owner gives its word for the card's slot only when two answers of the firmware, 5 ms apart, are good and the same (05cbed4cb, a1956e52c). Fourteen starts on GitHub's emulated Pi 4 (run 52867795234, tree 93f823c89) were as they have to be: the good one, twelve with a firmware that turns bad, late, silent or stuck before, between and behind the two answers, and a Warden that dies. No card had another byte afterwards. 

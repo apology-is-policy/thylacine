@@ -3639,7 +3639,7 @@ the manifest does not name:
 | `/proc`, `/sys` | binds of the **per-container diorama**'s world (the §6.16 one-server-two-trees-by-bind composition, proven at V-4c-1) | §7.1's resolution, below |
 | `/dev` | assembled **by bind** per §6's finding (the trivial devdev leaves; `/dev/tty` = a bind of the pts slave `viv`'s session controls, per its §6 row; omitted when `viv` has none) | binding is the answer for `/dev`; no server interposed |
 | `/env` | a bind of the kernel env device (as-built completion, V-7) | zero-authority substrate: devenv resolves the **calling** Proc's own `Env` at op time, so one bind serves every container Proc its own environment (native binaries read env through `/env`); carries nothing across the boundary. The entrypoint is born with the manifest's set (the spawn's environment tail, since 2026-12-31): `viv` changes nothing in the invoker's `/env`, and refuses to start when `/env` is anything but that device: a directory bound there is somebody's, and no manifest granted it |
-| `/net` | only if the manifest grants it | I-1: the namespace firewall is the grant. A union at `/net` or `/env` is refused before the container starts: all its members would come along under `MNOEXEC` (ARCH 9.5), and the rule goes by device |
+| `/net` | only if the manifest grants it | I-1: the namespace firewall is the grant. A union at `/net` or `/env` is refused before the entrypoint starts: all its members would come along under `MNOEXEC` (ARCH 9.5), and the rule goes by device |
 | `/tmp` | a bind of the **invoker's own** `/tmp/.viv/<rootfs path>/tmp`, made on first use and kept across runs as the rootfs's own `/tmp` was; only when the rootfs has a `/tmp` anchor (added 2026-10-18) | a create through a 9P session is admitted only to its two ends (`IDENTITY-DESIGN.md` 9.7 M7), so the rootfs's `/tmp` on the system pool takes creates from system alone, and the invoker's storage takes them as the invoker. The one recipe mount without `MNOEXEC`: the verdict follows the session, and a system invoker's `/tmp` is on the rootfs's own |
 
 Native `/proc` and `/ctl` are **not mounted** into the container — a
@@ -4241,7 +4241,9 @@ no coarseness footgun, and `git` ships as a plain pool file.
 2. **The resolver reports the crossing.** `mount_lookup` hands back the matched entry's
    flags under the `ns_lock`; `stalk_cross_mounts` sets a SET-ONLY `crossed_pheno`
    accumulator when it crosses a pheno-mount (covering a mount-over-mount chain, at ANY
-   hop); `stalk_core` threads it through the three cross sites (base / trail / quarry);
+   hop), and a `..` that leaves the mount, or a link that leads elsewhere, takes the mark
+   back to what is left on the trail, for a binary is a Linux one by where it lies;
+   `stalk_core` threads it through the three cross sites (base / trail / quarry);
    the thin `stalk_exec` wrapper exposes it, and `exec_resolve_from_namespace_ex` writes
    it out on a successful resolve. The exec path is the ONLY consumer — `stalk_err`'s
    other callers are untouched.

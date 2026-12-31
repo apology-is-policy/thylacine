@@ -4494,6 +4494,7 @@ bool proc_service_identity_snapshot(const struct Proc *p,
     out->stripes = proc_stripes(p);
     out->pid = p->pid;
     out->console_attached = proc_is_console_attached(p);
+    out->confined = proc_confined(p);
     return true;
 }
 

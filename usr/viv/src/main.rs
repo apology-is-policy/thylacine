@@ -54,8 +54,8 @@ mod json;
 
 use libthyla_rs::{
     eprintln, fd_devclass, t_attach_9p, t_chdir, t_chroot, t_close, t_fstat, t_getpid, t_mount, t_note_mask,
-    t_open, t_pipe, t_putstr, t_read, t_spawn_full_argv, t_wait_pid_for, t_walk_create, t_walk_open,
-    t_write, TSpawnArgs, TSpawnExtEnv, T_CAP_CSPRNG_READ, T_MNOEXEC, T_MREPL, T_NOTE_BIT_INTERRUPT,
+    t_open, t_pipe, t_pread, t_putstr, t_read, t_spawn_full_argv, t_unmount, t_wait_pid_for, t_walk_create,
+    t_walk_open, t_write, TSpawnArgs, TSpawnExtEnv, T_CAP_CSPRNG_READ, T_MNOEXEC, T_MREPL, T_NOTE_BIT_INTERRUPT,
     T_NOTE_BIT_PIPE, T_OPATH, T_OREAD, T_OWRITE, T_SPAWN_EXT_ENV, T_SPAWN_PHENO_LINUX,
     T_SYS_SPAWN_ENV_DATA_MAX, T_S_IFDIR, T_S_IFMT, T_WAIT_WNOHANG, T_WALK_CREATE_DMDIR,
     T_WALK_OPEN_FROM_ROOT,
@@ -66,7 +66,6 @@ use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 // Manifest bounds (fail closed past any of them; the kernel's own spawn/env
 // bounds sit behind these, so nothing here relies on downstream rejection).
 const CONFIG_MAX: usize = 64 * 1024;
-const NS_MAX: usize = 1024 * 1024;
 const ARGS_MAX: usize = 64;
 const ENV_MAX: usize = 64;
 const PATH_MAX: usize = 512;
@@ -119,13 +118,19 @@ fn mounted_apart(net: i64, beside: &[i64]) -> bool {
     device_of(net).is_some_and(|net| beside.iter().all(|&fd| device_of(fd).is_some_and(|d| d != net)))
 }
 
-/// How many mounts there are at `point`, from this namespace's own listing (`ns`): more than
-/// one, and the directory is a union. None when it cannot be read.
-fn mounts_at(point: &str) -> Option<usize> {
-    let ns = read_file_bounded(&format!("/proc/{}/ns", unsafe { t_getpid() }), NS_MAX)?;
-    let text = String::from_utf8_lossy(&ns);
-    let at = |line: &str| line.strip_prefix("mount ").and_then(|l| l.strip_prefix(point)).is_some_and(|l| l.starts_with(' '));
-    Some(text.split('\n').filter(|&line| at(line)).count())
+/// How many mounts this namespace has: the lines of its own listing, `ns`, which stays open while
+/// they change, since after the chroot no path leads to it. None when it cannot be read.
+fn mounts(ns: i64) -> Option<usize> {
+    let (mut buf, mut off, mut lines) = ([0u8; 4096], 0i64, 0);
+    loop {
+        let n = unsafe { t_pread(ns, buf.as_mut_ptr(), buf.len(), off) };
+        match usize::try_from(n) {
+            Ok(0) => return Some(lines),
+            Ok(n) => lines += buf[..n].iter().filter(|&&b| b == b'\n').count(),
+            Err(_) => return None,
+        }
+        off += n;
+    }
 }
 
 /// Read a whole file, bounded. None on open failure, over-bound, or any read
@@ -711,18 +716,9 @@ fn run(bundle: &str, stdio_born: bool, notes: Option<&Notes>) -> Result<i64, Str
     if let Some((path, _)) = noexec.iter().find(|(_, fd)| !mounted_apart(*fd, &[rootfs])) {
         fail!(format!("{path} here lies on the container's own disk, and is no tree of its own"));
     }
-    // A union is mounted with all its members, and of those only the first was looked at above.
-    for path in ["/env", "/net"] {
-        if path == "/net" && net_root < 0 {
-            continue;
-        }
-        match mounts_at(path) {
-            Some(0 | 1) => {}
-            Some(_) => fail!(format!(
-                "{path} here is several directories joined into one, and a container takes only one; \
-                 `ns` lists them, and unmount {path} takes the first one off")),
-            None => fail!("read this namespace's list of mounts in /proc"),
-        }
+    let ns = open_from_root(&format!("/proc/{}/ns", unsafe { t_getpid() }), T_OREAD);
+    if ns < 0 {
+        fail!("open this namespace's list of mounts in /proc");
     }
 
     // --- enter the container world -----------------------------------------
@@ -740,6 +736,13 @@ fn run(bundle: &str, stdio_born: bool, notes: Option<&Notes>) -> Result<i64, Str
         binds.push(("/tmp", t, T_MREPL));
     }
     for (path, fd, flags) in &binds {
+        // A union is mounted with all its members, and of those only the first was looked at above. How
+        // many came along is what the mount added, with nothing there before it (T_MREPL would take that
+        // away in any case). The names in the listing do not tell: a member can have been joined under
+        // another name of the same directory.
+        let counted = matches!(*path, "/env" | "/net");
+        while counted && unsafe { t_unmount(path.as_ptr(), path.len()) } == 0 {}
+        let before = if counted { mounts(ns) } else { None };
         let rc = unsafe { t_mount(path.as_ptr(), path.len(), *fd, *flags) };
         if rc != 0 {
             reap_diorama(dio_pid, dio_ctl);
@@ -757,7 +760,17 @@ fn run(bundle: &str, stdio_born: bool, notes: Option<&Notes>) -> Result<i64, Str
                 _ => format!("recipe mount {} failed", path),
             });
         }
+        if counted {
+            match before.zip(mounts(ns)) {
+                Some((b, a)) if a <= b + 1 => {}
+                Some(_) => fail!(format!(
+                    "{path} here is several directories joined into one, and a container takes only one; \
+                     `ns` lists them, and unmount {path} takes the first one off")),
+                None => fail!("read this namespace's list of mounts"),
+            }
+        }
     }
+    let _ = unsafe { t_close(ns) };
     for (_, fd, _) in &binds {
         let _ = unsafe { t_close(*fd) };
     }

@@ -115,6 +115,7 @@ struct ProcServiceIdentity {
     u64 stripes;
     int pid;
     bool console_attached;
+    bool confined;
 };
 
 // Direct capture requires an already lifetime-safe caller Proc (ordinary open).

@@ -17,6 +17,7 @@
 #   blank     a page with nothing on it, judged by the same rules: the judge has to refuse it
 #   world     a page over TLS from a public host, with the machine's own certificates; one from a peer on this host whose CA nobody knows is refused
 #   missing   a file that is not there: the program says so and ends with 1
+#   named     the shell finds the browser by its bare name, and what it finds is the browser
 #   after     none of the engine's processes is left
 #
 # The picture stays beside the transcript as build/ls-ci-webkit-page.png.
@@ -172,6 +173,10 @@ set compiled [loop compiled "" $sum]
 set plain [loop interpreted "env JSC_useJIT=0 " $sum]
 if {$plain < 2 * $compiled} { lc_fail "with its compilers off the page's loop took $plain ms, and $compiled ms with them: they do not run" }
 lc_pass "the page's scripts are compiled ($compiled ms, interpreted $plain ms)"
+
+# A name in a directory of the shell's search list. A wrong option ends the browser before it looks for a display.
+leg named "which boosty" 0 "the browser is on the search list" "" "/webkit/bin/boosty"
+leg bare "boosty --nosuch" 2 "the shell starts the browser by its name" "" "usage: boosty"
 
 # What the engine's processes can name and do, asked from inside: a refused attempt is the only witness. Each says what it could read of the fonts and
 # the certificates too, and that has to be as much as an ordinary program reads: both directories are several joined into one, and a process that sees

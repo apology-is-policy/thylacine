@@ -365,10 +365,11 @@ report a symlink as a plain file even where the mode string shows `l`.
 ## Caveats
 
 - **`which` answers from a mirror, and its own header says drift is a bug.**
-  The shell resolves a bare command against `/bin/`, `/goroot/bin/`,
-  `/clade/bin/`, `/viv/bin/`, `/viv/abin/`; the environment variable `which`
-  reads is seeded with the same five, and the shell's completion index scans
-  them too. The lists drifted twice. The `/viv/bin` instance — `git` ran while
+  The shell resolves a bare command against its own list (`PROG_DIRS`,
+  [[sub-utopia-eval]]); `which` reads the environment variable that login seeds
+  with the same directories. A host test of libhalcyon's compares the seed of
+  login and of joey and the help of `which` with that list
+  (`a_sessions_path_is_the_shells_search`). Before it the lists drifted twice. The `/viv/bin` instance — `git` ran while
   `which git` failed because the shell list carried `/viv/bin` and the login
   seed did not — was closed at X-2 (W1-b) by seeding both surfaces, and
   `/clade/bin` was added to both at once. The shell's list also carried the

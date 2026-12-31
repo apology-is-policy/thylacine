@@ -123,8 +123,8 @@ static long mock_syscall1(long number, long arg) {
     }
     assert((sa->ext_flags & ~(1u | 1u << 3 | 1u << 4 | 1u << 5)) == 4u);
     struct pouch_spawn_ext_env e; memcpy(&e, tail, sizeof e); tail += sizeof e;
-    /* Another tail's words read as an address. */
-    if (e.env_len && e.env_va <= 1ull << 32) return -EFAULT;
+    /* Another tail's words read as an address: a number or a handle below, and flags above. */
+    if (e.env_len && (e.env_va <= 1ull << 32 || (unsigned)e.env_va < 256)) return -EFAULT;
     if (e.env_len && e.env_len < sizeof got_env) memcpy(got_env, (const char *)(uintptr_t)e.env_va, e.env_len);
     got_caps = sa->cap_mask;
     if (sa->ext_flags & 1u << 3) {

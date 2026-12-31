@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""curl-peer.py DIR -- the host's side of ls-curl.exp: one server for http and one for https.
+"""curl-peer.py DIR -- the host's side of ls-curl.exp and ls-halcyon-boosty.exp: one server for http and one for https.
 
 Makes a CA, a certificate it signs for 10.0.2.2 and peer.test, and a second CA that signs nothing, in DIR (new
 each run, with the openssl tool), and prints "ports HTTP HTTPS" when both servers listen. It ends with
@@ -11,6 +11,7 @@ the process that started it.
   GET /slow                 1000 bytes of a million, then nothing until the client goes
   GET /cookies              sets one cookie for the domain asked for in ?domain=, and one for the host
   GET /echo                 the request's Cookie line
+  GET /pages/NAME           window.html or second.html of the browser's tests on Linux
   POST /same/N              "same N" when the body is what /bytes/N answers, else where it first differs
 """
 import gzip
@@ -43,6 +44,9 @@ def pattern(n):
     return (unit * (n // 251 + 1))[:n]
 
 
+PAGES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../usr/ports/webkit/tests/linux")
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -73,6 +77,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif word[0] == "cookies":
             domain = urllib.parse.parse_qs(url.query)["domain"][0]
             self.answer(b"set\n", ("Set-Cookie", f"wide=1; Domain={domain}; Path=/"), ("Set-Cookie", "own=1; Path=/"))
+        elif word[0] == "pages" and word[1] in ("window.html", "second.html"):
+            self.answer(open(f"{PAGES}/{word[1]}", "rb").read(), ("Content-Type", "text/html"))
         elif word[0] == "echo":
             self.answer(f"cookies: {self.headers.get('Cookie', 'none')}\n".encode())
         else:

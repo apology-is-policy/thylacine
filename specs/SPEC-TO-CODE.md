@@ -466,7 +466,7 @@ can lead to each other, and the live cycle check now refuses the second (202,800
 | `territory_union.cfg` | `UNION_MOUNTS`, `COV_MOUNTABLE`, `OWN_MOUNTS`, `Procs = {p1}`, `Spoors = {s1}` | clean | 78,400 |
 | `territory_union_two.cfg` | `UNION_MOUNTS`, `Procs = {p1}` | clean | 1,524,188 |
 | `territory_union_fork.cfg` | `UNION_MOUNTS`, `OWN_MOUNTS`, `Spoors = {s1}` | clean | 251,720 |
-| `territory_union_again.cfg` | `UNION_MOUNTS`, `Procs = {p1}`, `Paths = {a, b, c}`, `Spoors = {s1}` | clean | @AGAIN@ |
+| `territory_union_again.cfg` | `UNION_MOUNTS`, `Procs = {p1}`, `Paths = {a, b, c}`, `Spoors = {s1}` | clean | 1,548,128 |
 | `territory_buggy_mount_cycle.cfg` | `BUGGY_MOUNT_CYCLE` | `NoMountCycle` violated | (fast) |
 | `territory_buggy_union_first_only.cfg` | `BUGGY_UNION_FIRST_ONLY`: the kernel before the vote | `UnionGoesWhole` violated | (fast) |
 | `territory_buggy_union_reversed.cfg` | `BUGGY_UNION_REVERSED` | `UnionGoesWhole` violated | (fast) |
@@ -474,7 +474,7 @@ can lead to each other, and the live cycle check now refuses the second (202,800
 | `territory_buggy_union_covered_crossed.cfg` | `BUGGY_UNION_COVERED_CROSSED` | `UnionGoesWhole` violated | (fast) |
 | `territory_buggy_union_mark_lost.cfg` | `BUGGY_UNION_MARK_LOST` | `UnionGoesWhole` violated | (fast) |
 | `territory_buggy_union_keeps_mcreate.cfg` | `BUGGY_UNION_KEEPS_MCREATE` | `UnionCreateIsTheCalls` violated | (fast) |
-| `territory_buggy_union_cycle_first.cfg` | `BUGGY_UNION_CYCLE_FIRST` | `NoMountCycle` violated | (fast) |
+| `territory_buggy_union_cycle_first.cfg` | `BUGGY_UNION_CYCLE_FIRST` (without `NoSelfMount`, which is this rule's shortest case and was at times the one reported) | `NoMountCycle` violated | (fast) |
 
 Run 2026-12-31 on GitHub's Linux runners, one job for each cfg (four workers for a clean one, one for a buggy one). Runtime:
 `territory_mount.a_union_goes_whole`, `a_copy_of_a_copy`, `a_union_is_all_or_nothing`, `a_union_on_its_own_point`,

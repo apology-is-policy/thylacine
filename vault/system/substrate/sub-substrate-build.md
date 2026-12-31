@@ -59,7 +59,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md", "docs/BOARD-CARD-WARDEN.md"]
 created: 2026-08-01
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 ## The kernel by itself (2026-12-30)
 
@@ -137,7 +137,9 @@ source line (`llvm-symbolizer`), and what it reaches by every value the C puts i
 variable or parameter, or into any element of a `static` array whose every mention is one element by
 value. What cannot be followed fails, and is not left out: an origin of another form,
 a function neither the C nor the assembly shows, unless it calls nobody (the atomic helpers, which a
-macro writes), a frame set from a register, a function the vectors call that the lists do not name. Values that only `kernel/test/` sets add nothing.
+macro writes) or is a piece that
+`-moutline` took out of several functions of the suite (`OUTLINED_FUNCTION_n`: read like any
+other, by its instructions), a frame set from a register, a function the vectors call that the lists do not name. Values that only `kernel/test/` sets add nothing.
 A function counts once in a chain, but for the ones in `AGAIN`, each with how often: a relative
 path is resolved again once it is joined, and the end of a session ends the one that took its
 place, whose cached images then go in the same chain. `ONCE` takes that back below a function that
@@ -1026,7 +1028,8 @@ device gate is `tools/interactive/ls-jsc.exp` (SKIPs with 77 when nothing is
 staged).
 
 **The engine: `tools/build.sh webkit`.** `build_webkit` makes WebCore, WebKit2 and
-`pagepaint` (`PORT=Thylacine`, [[sub-webkit]]) out of the same checkout as `jsc`.
+`boosty` (`PORT=Thylacine`, [[sub-webkit]], [[sub-boosty]]) out of the same checkout as `jsc`. `pagepaint` in the stage is a link to it, and so is
+`bin/boosty`: `/webkit/bin` is on the shell's search list ([[sub-utopia-eval]]).
 No kernel build calls it: it is hours of work on a small machine, so a kernel build with
 `CHUNK_WEBKIT` makes `jsc` and bakes the engine only if it finds it staged.
 
@@ -1044,11 +1047,11 @@ No kernel build calls it: it is hours of work on a small machine, so a kernel bu
   With `--host` alone autoconf starts the first program that it links to find out whether
   it crosses. macOS cannot start one of Thylacine's; an ARM Linux can, and it never ends.
 - *The program.* `webkit_program_ok NAME OUT` asks a linked program for the shape and the
-  fences described above, for `jsc` and `pagepaint` alike;
+  fences described above, for `jsc` and `boosty` alike;
   `tools/test-webkit-program.py` runs it over programs made to break each rule.
-- *A program from another machine.* The stage carries `pagepaint.made-of` and `jsc.made-of`,
-  one line each (`webkit_made_of PROGRAM`): the pin; a sum over the port's series and the JIT
-  thunk's headers; one over the C library, which is musl, the compiler runtime, Pouch's series
+- *A program from another machine.* The stage carries `boosty.made-of` and `jsc.made-of`,
+  one line each (`webkit_made_of PROGRAM`): the pin; a sum over the port's series, the JIT
+  thunk's headers and, for the browser, `usr/boosty` with the display's C client; one over the C library, which is musl, the compiler runtime, Pouch's series
   with its order, and the system call headers; one over the compiler's base, its series, the
   cross files and the C compiler's wrappers; one over the pinned sums, the series and the
   vendored sources of every library that is linked in; one over the recipes that make them

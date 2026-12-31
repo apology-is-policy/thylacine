@@ -87,13 +87,15 @@ lc_run_expect "umask 027 && echo m8-set | tr a-z A-Z" "M8-SET"
 
 # What a container is handed without the right to execute has to be a tree of its own: that rule goes by
 # device, and a file or directory of the pool under such a name would take the right from the container's own
-# programs. At /env it takes nothing but the environment: a directory there is somebody's. For the same reason it takes no union there: all of its members would come along. In a script
+# programs. At /env it takes nothing but the environment: a directory there is somebody's. For the same
+# reason it takes no union there, since all of its members would come along, and one that was joined under
+# another name of the same directory is one too. In a script
 # each: a mount is the shell's own and its children's, and a program that the console's shell starts, a
 # second shell too, gets an input that has ended.
 #
 # What lies at /env can be somebody's directory: the file in it has to be there after each of them. viv once took
 # every name out of /env, and own-env is the leg that lost it: behind a union's first member nothing was deleted.
-lc_run_expect "mkdir /tmp/joined && echo joined-there | tr a-z A-Z" "JOINED-THERE"
+lc_run_expect "mkdir /tmp/joined /tmp/world && echo joined-there | tr a-z A-Z" "JOINED-THERE"
 foreach {word does said} {
     without-net "unmount /net" "manifest grants /net but no network is mounted there"
     without-env "unmount /env" "/env here is a directory and not the environment"
@@ -101,6 +103,7 @@ foreach {word does said} {
     own-null "bind /vivarium/pheno/config.json /dev/null" "/dev/null here lies on the container's own disk"
     joined-net "bind -a /tmp/joined /net" "/net here is several directories joined into one"
     joined-env "bind -a /tmp/joined /env" "/env here is several directories joined into one"
+    other-name "bind / /tmp/world && bind -a /tmp/joined /tmp/world/env" "/env here is several directories joined into one"
 } {
     lc_run_expect "echo kept-by-$word > /tmp/joined/kept && echo '$does && viv run /vivarium/pheno' > /tmp/$word.ut && echo $word-there | tr a-z A-Z" \
         "[string toupper $word]-THERE"
@@ -109,7 +112,7 @@ foreach {word does said} {
     lc_expect_re "[string toupper $word]-RAN +1\[\r\n\]" "the refusal is the script's status after $does"
     lc_run_expect "rm /tmp/$word.ut; cat /tmp/joined/kept | tr a-z A-Z" "KEPT-BY-[string toupper $word]"
 }
-lc_run_expect "rm -r /tmp/joined && echo viv-back | tr a-z A-Z" "VIV-BACK"
+lc_run_expect "rm -r /tmp/joined /tmp/world && echo viv-back | tr a-z A-Z" "VIV-BACK"
 lc_pass "VIV-RUN: a container is refused in words where /net or /env is missing, somebody's own or joined, and no file goes"
 
 # The Linux probe as a machine without a network runs it: no grant, no socket legs, and
