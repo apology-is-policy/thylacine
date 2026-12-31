@@ -382,6 +382,8 @@ FAULTS = dict(
     a_refused_clunk_behind_the_close_is_no_fault=(BOOT, "            if closed && !done {\n                return UNHEARD;\n            }\n", ""),
     a_clunk_may_be_longer=(BOOT, "let farewell = size == CLUNK && asked", "let farewell = asked"),
     what_is_asked_behind_the_close_is_done=(BOOT, "            if closed && !farewell {\n                return UNHEARD;\n            }\n", ""),
+    nothing_is_said_behind_the_close=(BOOT, "            after(server.disks());\n", "            if !closed {\n                after(server.disks());\n            }\n"),
+    it_is_sent_again_behind_the_close=(BOOT, "while !left.is_empty() && !closed {", "while !left.is_empty() {", "=> closed = true,", "=> {\n                        closed = true;\n                        break;\n                    }"),
     a_broken_end_says_nothing_of_the_card=(BOOT, "again\"));\n            disks.at_the_end(|what| pen.end(what))\n", "again\"))\n"),
     a_broken_end_has_no_reason=(BOOT, "            pen.put(format_args!(\"{why}; both disks are gone until the machine starts again\"));\n", "            let _ = (why, &mut pen);\n"),
     it_is_said_twice=(FILES, "self.wrong.take()", "self.wrong"),

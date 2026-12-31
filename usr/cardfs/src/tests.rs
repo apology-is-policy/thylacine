@@ -991,6 +991,68 @@ fn a_line_that_closes_behind_the_clunks_is_an_orderly_end() {
     assert_eq!(crate::boot::talk(&mut server, &mut line, (&mut asked[..]).try_into().unwrap(), (&mut answer[..]).try_into().unwrap(), |_| ()), unheard());
 }
 
+/// Both files are open, their two Tclunks come in any two pieces, and the line closes behind any number of bytes of the
+/// two answers. Nothing is sent behind that, and that the pool was let go is seen all the same.
+#[test]
+fn the_two_clunks_at_each_byte_of_the_close() {
+    use crate::boot::{talk, End, Line};
+    struct Cut<'a> {
+        input: &'a [u8],
+        first: usize,
+        left: usize,
+        output: Vec<u8>,
+        failed: bool,
+        polls: u32,
+    }
+    impl Line for Cut<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+            let n = self.input.len().min(buf.len()).min(self.first);
+            self.first = usize::MAX;
+            buf[..n].copy_from_slice(&self.input[..n]);
+            self.input = &self.input[n..];
+            Ok(n)
+        }
+        fn write(&mut self, buf: &[u8]) -> Result<usize, ()> {
+            assert!(!self.failed, "a second send after hangup");
+            if self.left == 0 {
+                self.failed = true;
+                return Err(());
+            }
+            let n = self.left.min(buf.len());
+            self.left -= n;
+            self.output.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn over(&mut self) -> bool {
+            self.polls += 1;
+            self.failed
+        }
+    }
+    let input = [message(P9_TCLUNK, 71, &[&2u32.to_le_bytes()]), message(P9_TCLUNK, 72, &[&3u32.to_le_bytes()])].concat();
+    let reply = [message(P9_RCLUNK, 71, &[]), message(P9_RCLUNK, 72, &[])].concat();
+    let (mut asked, mut answer) = (vec![0; MOST], vec![0; MOST]);
+    for split in 1..=input.len() {
+        for keep in 0..=reply.len() {
+            let mut m = Model::new(SECTORS);
+            m.data.insert(0, table());
+            let mut c = Client::open(&mut m);
+            let mut wire = Cut { input: &input, first: split, left: keep, output: vec![], failed: false, polls: 0 };
+            let mut observed = vec![];
+            let end = talk(&mut c.server, &mut wire, (&mut asked[..]).try_into().unwrap(), (&mut answer[..]).try_into().unwrap(), |d| {
+                let mut released = false;
+                d.without_the_pool(|_| released = true);
+                observed.push(released);
+            });
+            assert_eq!(end, End::Closed, "split {split} keep {keep}");
+            assert!(wire.input.is_empty());
+            assert_eq!(wire.output.as_slice(), &reply[..keep]);
+            assert_eq!(wire.polls, u32::from(keep < reply.len()));
+            assert_eq!(observed, [false, true], "split {split} keep {keep}");
+            assert!(c.server.fid(2).is_err() && c.server.fid(3).is_err());
+        }
+    }
+}
+
 /// Neither disk comes back after that, so it does not go on as if they could: the answer, why, the last line, and the end.
 #[test]
 fn a_card_that_is_gone_ends_the_server() {
