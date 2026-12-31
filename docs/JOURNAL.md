@@ -41,6 +41,26 @@ needed the operator.
 
 **A second session, and what stood around it.** The scenario for the image for people ended with one login. It was to close every tile, ask that the login's page is back as it was, and log in again with a German keyboard; and at its first run it was red. The page was back, with the bars of the session that was gone still around it. The log said `the display returns`, and it did not. The session gives the compositor its look and nothing took it back, and that look leaves the rows of the two bars out of the layout with bars or without. So when the bars went nothing had moved, nobody painted over them, and the console never had the whole display again. Two documents had said for months that a logout returns the console to its own look. The one scenario that asks the compositor what it shows after a logout runs with the older profile, in which the strip goes with its bar; all the others read the prompt on the serial line, where nothing was wrong. The look goes with the session now, as the keyboard's layout did already.
 
+## 2026-12-30 -- Leda: the first start on a real board
+
+**What came out.** At 23:17Z on 30 December 2026 the kernel of 76955c6b7 started on the operator's uConsole (Raspberry Pi CM4), at the first try, from a card that this project wrote. Its text stood on an HDMI capture stick. Four CPUs, the programs from memory, the Warden, the one driver that asks: the firmware answered 60 times in 59 s that the clock of the card's slot is on, that it runs at 99997560 to 100010744 Hz, and that the slot's selector stands at 3.3 V. Then the last line came, and nothing after it. Nothing was opened and nothing written; the eight files on the card are byte for byte the ones that went there.
+
+**What stood in front of it.** The kernel was built twice on the Mac, and on GitHub too, to the same bytes. The six starts of the rehearsal ran on GitHub's emulated Pi 4 with the card's own files (run 52847835443), under a judge that knows 285 cases and 18 planted faults. Astra read the image file without a tool of mine and named the digest that they agree to. The operator allowed the card, the Mac's two dialogs and the start. The tool that writes the card (68 cases, 44 faults) met a real card for the first time and wrote it at the first try.
+
+**What nobody could know before, and the film says.**
+
+- This firmware gives a picture to a kernel that asks for one. It scales 1280 x 720 by 1.366 on full HD, leaves a black border, and takes the colours in the order that we write.
+- The kernel's own count says 537.3 ms where VISION wants less than 500. The text in front of that line would take about 334 ms on the serial wire at 115200 baud, and the kernel waits for each byte. That is reckoned from the rehearsal's log, and not measured on the unit.
+- About six seconds on the ON/OFF button (the operator's estimate) cut the power without any program of ours, and the unit stays off: the film is dark from 23:22:17Z, and was for 72 seconds more when it ended.
+
+**The wrong turns.**
+
+- *A question on wrong facts.* The operator was asked whether a board's own memory for its devices is to be wiped as it comes back, too. My example was a USB controller's old keyboard reports, and the answer was yes. A few minutes in the code showed that it cannot happen, and they belonged before the question: a buffer that no driver was told of holds nothing, every other one is set aside because its device may go on, and on this family of boards the kernel can stop no device at all. The operator was told so and asked again, and it stays out until there is such a device. My draft had a fault besides: it took a program without an allowance of its own for one whose device can be stopped.
+- *A page that promised too much.* It said that the firmware's colours would be in the picture first. The capture stick gave its first picture when 31 lines of our text stood there. The beginning of a start is not on such a film.
+- *A card that is ours and is not taken for ours.* The Mac mounts it when it comes back and leaves two hidden folders on it. The writing tool compares the card's beginning with what it wrote, so it would refuse it. That is the safe side, and it has to learn this before the next start.
+
+**What is not covered.** One start, once, on one unit. No serial line was read. The answers say what the firmware believes of the slot; no voltage was measured, and no card was asked anything. A crash, a silent firmware and a lost question are still shown by the emulator alone. The kernel's own suite has not run there.
+
 ## 2026-12-30 -- Leda: what the kernel prints, on a monitor
 
 **What came out.** A Raspberry Pi whose serial wire nobody can reach shows the text of our start on an HDMI monitor, when its card asks for that with `thylacine.log-screen=firmware`. The kernel asks the firmware for a picture, once, and paints what it prints. At a crash the reason, the place and the backtrace stand on red lines of their own. It works on QEMU's Raspberry Pi 4, where a program reads the picture back letter by letter. **No board has run it.**
