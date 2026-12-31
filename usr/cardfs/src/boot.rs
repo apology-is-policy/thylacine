@@ -8,6 +8,7 @@ use sdhci::{Input, Regs};
 
 use crate::card::OnCard;
 use crate::{Disks, Hangup, Server, MOST};
+use ninep::P9_TCLUNK;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Told {
@@ -44,6 +45,8 @@ pub trait Line {
     /// Waits for some. 0 when there will be no more.
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()>;
     fn write(&mut self, buf: &[u8]) -> Result<usize, ()>;
+    /// Whether the client has closed it. What it sent before may still have to be read.
+    fn over(&mut self) -> bool;
 }
 
 /// Why there is nobody to serve any more.
@@ -58,8 +61,14 @@ pub enum End {
 
 /// Answers the client until it goes, one request after the other. `after` is called when an answer is out, for what
 /// is to be said about it.
+///
+/// The kernel sends the Tclunk of a file that is closed without waiting for the answer, and may take the line down behind
+/// it. What it sent before still comes, and then the end. So behind a line that is closed the good answer to a clunk is
+/// one that nobody waits for, and nothing but more of these may follow. All else that nobody hears is a fault.
 pub fn talk<D: Disks>(server: &mut Server<D>, line: &mut impl Line, asked: &mut [u8; MOST], answer: &mut [u8; MOST], mut after: impl FnMut(&mut D)) -> End {
-    let mut have = 0;
+    const CLUNK: usize = 11;
+    const UNHEARD: End = End::Broken("the client does not take its answer");
+    let (mut have, mut closed) = (0, false);
     loop {
         // There is room: a message that is not whole is shorter than the longest.
         match line.read(&mut asked[have..]) {
@@ -75,15 +84,25 @@ pub fn talk<D: Disks>(server: &mut Server<D>, line: &mut impl Line, asked: &mut 
                 Ok(_) => break,
                 Err(Hangup(why)) => return End::Broken(why),
             };
+            // As the kernel makes it: the parser takes a byte more.
+            let farewell = size == CLUNK && asked[at + 4] == P9_TCLUNK;
+            if closed && !farewell {
+                return UNHEARD;
+            }
             let mut left = match server.answer(&asked[at..at + size], answer) {
                 Ok(n) => &answer[..n],
                 Err(Hangup(why)) => return End::Broken(why),
             };
-            while !left.is_empty() {
+            let done = farewell && left[4] == P9_TCLUNK + 1;
+            while !left.is_empty() && !closed {
                 match line.write(left) {
                     Ok(n) if n > 0 => left = &left[n.min(left.len())..],
-                    _ => return End::Broken("the client does not take its answer"),
+                    _ if done && line.over() => closed = true,
+                    _ => return UNHEARD,
                 }
+            }
+            if closed && !done {
+                return UNHEARD;
             }
             after(server.disks());
             if server.disks().gone() {
@@ -135,9 +154,9 @@ pub const SENTENCES: usize = 32;
 
 /// What there is to say once both disks hang on this program. The console may take no line for as long as somebody
 /// has a trusted panel open, and the disks must not wait for that. So the server leaves its sentences here, and a
-/// thread that serves nobody says them. Each has a place of its own, and there is one more for the pool's end and one for the end.
+/// thread that serves nobody says them. Each has a place of its own, and there is one more for the pool's end, one for a fault that ends the serving, and one for the end.
 pub struct Said {
-    texts: [UnsafeCell<Text>; SENTENCES + 2],
+    texts: [UnsafeCell<Text>; SENTENCES + 3],
     left: AtomicUsize,
 }
 
@@ -146,7 +165,7 @@ unsafe impl Sync for Said {}
 
 impl Said {
     pub const fn new() -> Said {
-        Said { texts: [const { UnsafeCell::new(Text::EMPTY) }; SENTENCES + 2], left: AtomicUsize::new(0) }
+        Said { texts: [const { UnsafeCell::new(Text::EMPTY) }; SENTENCES + 3], left: AtomicUsize::new(0) }
     }
 
     pub fn split(&mut self) -> (Pen<'_>, Reader<'_>) {
@@ -208,12 +227,15 @@ pub fn behind<R: Regs>(disks: &mut OnCard<R>, pen: &mut Pen) -> bool {
     any
 }
 
-/// The last line, by why nobody is served any more, and whether that was in order. The error is what the kernel said when it was
+/// The last line, behind the fault if one ended it, by why nobody is served any more, and whether that was in order. The error is what the kernel said when it was
 /// asked for the client.
-pub fn last<R: Regs>(served: Result<End, i64>, disks: &OnCard<R>, pen: Pen) -> bool {
+pub fn last<R: Regs>(served: Result<End, i64>, disks: &OnCard<R>, mut pen: Pen) -> bool {
     match &served {
         Ok(End::Closed | End::Gone) => disks.at_the_end(|what| pen.end(what)),
-        Ok(End::Broken(why)) => pen.end(format_args!("{why}; both disks are gone until the machine starts again")),
+        Ok(End::Broken(why)) => {
+            pen.put(format_args!("{why}; both disks are gone until the machine starts again"));
+            disks.at_the_end(|what| pen.end(what))
+        }
         Err(h) => pen.end(format_args!("nobody can be waited for: {h}")),
     }
     served == Ok(End::Closed)
