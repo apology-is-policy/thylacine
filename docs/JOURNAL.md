@@ -23,6 +23,24 @@ needed the operator.
 
 ---
 
+## 2026-12-31 -- corona: the kernel's four waiting changes on one line
+
+**Why.** Four changes to the kernel waited, each green on its own: a long write that is
+staged once, the room for the tests, a CPU at rest that runs what it wakes, an idle CPU that
+looks again less often. Two of them change what an idle CPU does, and nothing had run them together.
+They stand on one line now, over main 1e9dd67b1.
+
+**What could have gone wrong** was written down before the run: a thread that stays on the
+CPU that woke it takes one step of that CPU's sleep back, so the first idle change could
+have kept the second from ever sleeping long. It does not. An idle guest on the Pi ends
+2,497 to 2,548 parks in ten seconds, of 11,165 to 11,221 before both, and each change's own
+count is what it was alone.
+
+**Checked,** on the Pi: the suite, 3,574 of 3,578 with four skips; the wake counts, three
+starts; and the same kernel under the programs of the branches of Halcyon that wait:
+relief, footprint, ballast, clipboard-uploads, session-short, modes, wheel, all green.
+Not run: the SMP gate and the sanitizers, a board.
+
 ## 2026-12-31 -- corona: an idle CPU looks again less often
 
 **What was wrong.** An idle CPU slept for at most 4 ms, looked for work and slept again.

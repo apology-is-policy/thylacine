@@ -685,6 +685,20 @@ did not fall by anything that four starts can show (5.8 to 6.0 % of a core befor
 to 6.7 % after): the re-poll is most of it (9.10). The gain is that
 the thread runs where its deadline fell, with no other CPU to be woken for it.
 
+**With 9.10 the two add up.** One kernel with both, three starts on the Pi, ten seconds each:
+
+| in 10 s, all four CPUs | neither | both |
+|---|---|---|
+| parks in all | 11,165 to 11,221 | 2,497 to 2,548 |
+| ended by the re-poll | 9,237 to 9,276 | 1,064 to 1,123 |
+| ended by an IPI | 1,444 to 1,467 | 939 to 946 |
+| ended by a deadline | 484 to 489 | 486 to 489 |
+| wakes kept by the CPU that woke | 0 | 513 to 514 |
+| of a host core | 5.8 to 6.0 % | 3.1 to 3.8 % |
+
+A kept thread takes one step of its own CPU's depth back, which could have held the idle
+CPUs at short sleeps; the re-poll's count says that it does not.
+
 Spec: `scheduler.tla`'s `NotifyWFIPeer` no longer wakes a peer for the one thread of
 an awake CPU that runs none (`TakesItself`); `LatencyBound` holds through `Resume`.
 With one thread that action is never enabled any more, so `scheduler_liveness_busy.cfg`
