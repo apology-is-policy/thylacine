@@ -94,6 +94,11 @@ impl<D: Disks> Server<D> {
         &mut self.disks
     }
 
+    /// Whether the client has a file open, for whatever.
+    pub fn in_use(&self) -> bool {
+        self.fids.iter().flatten().any(|f| f.open.is_some())
+    }
+
     /// How long a message is, once its first bytes are there. No longer than what both have agreed on.
     pub fn frame(&self, buf: &[u8]) -> Result<Option<usize>, Hangup> {
         let Some(size) = buf.first_chunk::<4>() else { return Ok(None) };
