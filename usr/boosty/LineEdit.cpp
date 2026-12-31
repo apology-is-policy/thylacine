@@ -68,9 +68,11 @@ void LineEdit::insert(StringView text)
         if (type != U_CONTROL_CHAR && type != U_FORMAT_CHAR && type != U_LINE_SEPARATOR && type != U_PARAGRAPH_SEPARATOR && type != U_SURROGATE)
             kept.append(character);
     }
-    eraseSelection();
-    if (m_text.length() + kept.length() > longest)
+    // Preserve the text and both ends of the selection if nothing can be inserted.
+    unsigned remaining = m_text.length() - (selectionEnd() - selectionStart());
+    if (!kept.length() || kept.length() > longest - remaining)
         return;
+    eraseSelection();
     m_text = makeString(StringView { m_text }.left(m_caret), kept.toString(), StringView { m_text }.substring(m_caret));
     m_caret = m_anchor = m_caret + kept.length();
 }

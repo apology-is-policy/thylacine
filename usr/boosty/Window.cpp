@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <utility>
 #include <wtf/RunLoop.h>
+#include <wtf/Scope.h>
 #include <wtf/text/MakeString.h>
 
 namespace Boosty {
@@ -177,19 +178,20 @@ void Window::fileComes(Tab& tab, WKDownloadRef download)
                 closeTab(index, asker);
         });
     }
-    auto taken = m_files.take(download, asker, page, [this](uint64_t owner, bool ofPage, const String& address, Question&& question) {
+    auto taken = m_files.take(download, asker, page, [this](uint64_t owner, bool samePage, const String& address, Question&& question) {
         auto index = indexOf(owner);
         if (index == notFound)
             return question.answer({ });
         // A website that sends a file is known by the way it came. One that a page has made says in its address who made it, and that is the page's word.
         auto site = siteOf(address);
         auto maker = address.startsWith("blob:"_s) ? address.substring(5) : String { };
-        auto sender = !site.isEmpty() ? site : ofPage ? m_tabs[index]->nameOf(maker, false).begins() : "An earlier page"_str;
+        auto sender = !site.isEmpty() ? site : samePage ? m_tabs[index]->nameOf(maker, false).begins() : "An earlier page"_str;
         question.who = makeString(sender, question.who);
         question.outlivesPage = true;
-        if (ofPage && m_tabs[index]->isPageSilenced())
+        // The sender's name belongs to its own page. Every new question counts where it is asked.
+        if (m_tabs[index]->isPageSilenced())
             tell(*m_tabs[index], "You wanted no more questions from this page, so its file is not saved."_s);
-        m_tabs[index]->askAboutPage(WTF::move(question), ofPage);
+        m_tabs[index]->askAboutPage(WTF::move(question));
     });
     if (taken != Downloads::Taken::Yes) {
         // The tab that is asked may come to the front first.
@@ -200,6 +202,14 @@ void Window::fileComes(Tab& tab, WKDownloadRef download)
                     : "64 files are waiting in this window, so Boosty has refused one more."_s);
         });
     }
+}
+
+static constexpr auto serverLeftBehind = "The page has gone, and its file with it: its server had not answered yet."_s;
+
+void Window::pageChanged(Tab& tab)
+{
+    if (m_files.pageChanged(tab.number(), tab.pagesSoFar()))
+        tell(tab, serverLeftBehind);
 }
 
 void Window::filesChanged()
@@ -229,7 +239,7 @@ void Window::bringToFront(size_t index)
     setNotice({ });
     m_current = index;
     if (auto* sheet = m_tabs[index]->sheet())
-        sheet->isShownAnew();
+        sheet->awaitPaint();
     // All of it, and with a little of the one beside it.
     static constexpr int margin = 24;
     auto place = tabRect(index);
@@ -329,7 +339,13 @@ void Window::tabAsksToClose(Tab& tab)
             return closeTab(index);
         // Only the user may discard the last tab or its file questions. An opener
         // without room for them leaves them in the replacement tab instead.
-        m_files.pageChanged(number, std::nullopt);
+        bool displaced = m_files.pageChanged(number, std::nullopt);
+        // Closing the tab brings another one forward and clears the previous notice.
+        bool wasInFront = index == m_current;
+        auto notify = makeScopeExit([&] {
+            if (wasInFront && displaced)
+                setNotice(serverLeftBehind);
+        });
         auto waiting = m_files.waitingFor(number);
         Tab::Number returnTo = 0;
         auto from = indexOf(closing.opener() ? closing.opener() : closing.linkedFrom());
@@ -1099,6 +1115,8 @@ auto Window::pointerTarget(const Event& event) const -> PasteTarget
 void Window::deliver(Waiting&& waiting)
 {
     auto& event = waiting.event;
+    lookAfterMenu();
+    lookAfterDrag();
     auto before = keyTarget();
     // Releases go back to whoever saw the press. Focus and AllUp still retire holds.
     bool key = event.kind == Event::Kind::Key && event.isDown;
@@ -1236,9 +1254,7 @@ void Window::handleKey(const Event& event)
     m_held[event.place].page = tab->pagesSoFar();
     m_listAllowed = Awaited { tab->number(), tab->pagesSoFar(), { }, event.when };
     tab->giveLeaveToOpen();
-    bool undoOrRedo = (event.modifiers & ~Modifier::Shift) == Modifier::Control && (letterOf(event) == 'z' || letterOf(event) == 'y');
-    if (event.place == Backspace || event.place == Delete || event.place == Enter || event.place == KeypadEnter || undoOrRedo
-        || (event.character >= ' ' && !(event.modifiers & (Modifier::Control | Modifier::Alt))) || !event.text.isEmpty() || isCut(event))
+    if (mayEditPage(event))
         tab->wasWrittenIn();
     sendKey(*tab, event, event.character, true, false);
 }
@@ -1472,7 +1488,7 @@ void Window::handleButton(const Event& event)
     case Place::Sheet: {
         endEditing(true);
         auto rect = sheetRect();
-        sheetDid(tab->sheet()->handleClick(event.position - toIntSize(rect.location()), rect.location(), event.modifiers & Modifier::Shift, event.when));
+        sheetDid(tab->sheet()->handleClick(event.position - toIntSize(rect.location()), rect, event.modifiers & Modifier::Shift, event.when));
         break;
     }
     case Place::Finder:
@@ -1481,7 +1497,7 @@ void Window::handleButton(const Event& event)
         updateStates();
         break;
     case Place::Files:
-        m_files.handlePress(event.position);
+        m_files.handlePress(event.position, event.when);
         break;
     case Place::Menu:
     case Place::Page:
@@ -1806,7 +1822,7 @@ void Window::paint()
     if (rects.size() > most)
         rects = Vector<IntRect> { m_damage.bounds() };
     m_damage = { };
-    bool isSheetShown = false, isMenuShown = false;
+    bool isSheetShown = false, isMenuShown = false, areFilesShown = false;
 
     for (auto& rect : rects) {
         Ink ink { m_picture, rect };
@@ -1820,8 +1836,10 @@ void Window::paint()
             Ink inPage { m_picture, intersection(rect, pageRect()) };
             paintDrag(inPage);
         }
-        if (rect.intersects(m_files.placeIn(pageRect())))
+        if (rect.intersects(m_files.placeIn(pageRect()))) {
             m_files.paint(ink, m_colors);
+            areFilesShown = true;
+        }
         if (auto box = sheetRect(); rect.intersects(box)) {
             current()->sheet()->paint(ink, box, m_colors, m_isActive && !m_isEditing);
             isSheetShown = true;
@@ -1839,8 +1857,10 @@ void Window::paint()
         m_paintedDrag = emptyString();
     m_picture = { };
     m_screen->show(rects);
+    if (areFilesShown)
+        m_files.wasShown();
     if (isSheetShown)
-        current()->sheet()->wasShown(sheetRect().location());
+        current()->sheet()->wasShown(sheetRect());
     if (isMenuShown && m_menu)
         m_menu->wasShown();
 }

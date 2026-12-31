@@ -53,7 +53,7 @@ hazards: []
 abis: []
 design: [docs/BROWSER-CHROME-DESIGN.md]
 created: 2026-12-26
-updated: 2026-12-31
+updated: 2027-01-01
 ---
 
 ## Purpose
@@ -137,7 +137,10 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
   it is shown, with the words in its forms and the place in the page (`Window::makeRoom`, `Tab::fallAsleep`, `Tab::wake`). While memory stays short one more goes each second.
   Never one that is in front, plays sound, has a question open, that its user has written or dropped something into, that holds a file its user chose, that was the answer to a form,
   shares its process with another tab, or has no address of `http`, `https` or `file` (`Tab::maySleep`, `Window::nextToSleep`): nobody could bring back all of it.
-  Backspace, Delete, Enter, undo, redo and a selection from a page's list count as edits. Canceling a list leaves that record alone.
+  Selecting from a page list counts as an edit. So do keys sent to the page, including Up, Down, Tab and Space.
+  Exceptions are Page Up, Page Down, Home, End, Left, Right, Escape, function and modifier keys, copy and select all.
+  The port reports an editable hit for a context menu but gives the window no such result on an ordinary
+  left press. That press alone does not protect a tab from sleep. Canceling a list leaves the record alone.
   A page that is being loaded is spared for 30 s after it came or was last seen, so one whose server never comes to an end has no better place than others. When nobody can sleep it is asked again every 5 s,
   6 more processes are allowed (`spareProcesses`), and then no other tab.
   Workers that cannot run beside a page of their site have processes that no tab stands for: the engine makes four at most, each with a quarter of a page's memory
@@ -150,7 +153,8 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
   Returning to an empty tab used to start an address edit even with a file question showing, so Enter could not answer it.
   `showTab` and `tabAsksToClose` leave the keys with a waiting sheet. A new empty tab starts its edit in `showTab` alone.
   Answering a question starts no edit. An explicit address edit still takes the keys and a later question leaves that edit alone.
-  A press at a changed position waits for the sheet to be painted there and restarts the pause.
+  Returning to the front clears the paint time. Only the next paint starts the pause. A change to any
+  part of the sheet rectangle also requires a paint and another half second before a click can answer.
   Headings and warnings wrap. Long names keep both ends. Buttons continue on another row where needed.
   `Sheet::layoutFor` retains the layout for the question, width and room. Removing the silence option invalidates it.
   `Ink::linesOf` adds word widths and stops when the sheet has enough lines to decide where to show an ellipsis.
@@ -169,7 +173,7 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
   and one page list within five seconds of a key or button sent to that page. It clips control coordinates before adding the page offset.
   A list that cannot show one row closes with no choice. A press outside ends it and reaches the browser controls, but stops over the page.
   A browser menu waits 500 ms after display or movement. A page list waits 300 ms. A press during the pause restarts it. Only a later press
-  can choose on release, except when the user holds the opening press and releases elsewhere after the pause. "Open in a tab behind" sends the
+  can choose on release, except when the opening press ends over four points away on either axis after the pause. "Open in a tab behind" sends the
   page the middle click again at that place, so the new tab gets the link's request and not one that seems to be the user's own.
 - The finder (`Finder`) asks the page for words and shows two numbers that the page answers. An answer to words that have changed since is passed over. The words are kept when it closes,
   and no other page is asked for them before the user says so.
@@ -178,10 +182,12 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
   browser, and only the browser moves it. Four files per page and 64 in all may wait for a server or the user. At either limit `Downloads::take` calls
   `WKDownloadEnd` immediately and the window gives notice. Both download callbacks follow `DidStart`. The network process finishes registering
   the download before its run loop handles cancellation. A user close ends its waiting downloads (`tabHasGone`). There is no time limit for a server.
-  `pageChanged` retires server waits without a click. A clicked file or a question already shown keeps its place
-  outside the incoming page's count and silence control. A lost file drops the callback with the download. Its
-  failure line survives a tab close. Refusing a file cancels the download in both processes through `WKDownloadEnd`.
-  On a page's own close, `pageChanged` ends server waits without a click before counting. The opener needs room
+  `pageChanged` keeps up to four waits for earlier pages of that tab, including open questions.
+  Four more may wait for its current page. An overflow cancels the oldest earlier server waits in both processes
+  with one notice only for the tab in front. A pending server reply prevents sleep. The sender's address belongs to the original page,
+  but a new question counts toward silence where it is asked. A lost file drops the callback with the download.
+  Its failure line survives a tab close. Refusing a file cancels it in both processes through `WKDownloadEnd`.
+  On a page's own close the same limits apply, regardless of clicks. The opener needs room
   for its questions, its own server waits and the transfer. `moveWaiting` changes the tab number before the opener
   takes the questions. A foreground close returns there even for a link opened behind. Without room, an empty
   replacement tab takes the questions and waits. A file question's answer belongs
@@ -193,6 +199,16 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
   helper completes chooser copies before giving their names to a page. A failed transfer removes its partial
   output and the window cleans up the private source. If removing a visible target fails too, its line gives
   the actual name and asks the user to check the directory.
+  The serial copy queue holds an exclusive lock on its hidden file through publication. It shares the pending
+  name and identity with the destructor. After two seconds it asks a separate thread to remove the copy
+  and waits at most half a second longer. The threads share the copy record until both finish. If a
+  concurrent cleanup wins the lock just after creation, try one more name. On a failed stat or lock
+  of a newly created copy, unlink its empty name immediately while preserving the original error.
+  On the first copy of a run
+  the browser follows the downloads directory like the writer and checks the entries without following
+  links. It removes only old `.boosty-<decimal>` files, requiring the same owner, regular file, matching
+  inode and a nonblocking exclusive lock. A server may refuse removal. A download cross takes a press only
+  after the same file and cross position have been painted there for half a second (`Downloads::wasShown`).
 - A tab opened only for a file closes and the tab with the link gets the question if it is still there and awake.
   In round 188 (`saves-link`) the network could announce the file before the page ended the load. The question then stayed in the empty tab behind.
   `Window::fileComes` now allows the first request from `loadBehind` in either order. It still counts as `isAsked()` for the address, title, errors and input.
@@ -209,13 +225,17 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
   A form that is sent takes the file to the website that it goes to, also when that is another one (`sends-other`, `sends-on`, `sends-tab`), and there once more after "Send again", whichever process asks
   (`sends-killed`, `sends-back`). Each copy has a directory of its own named with 128 random bits. Only a
   browser request for that entry can renew permission for the main frame's saved file. A restored child
-  frame without permission skips the submission. The parent can finish loading.
+  frame without permission skips the submission. The parent can finish loading. Boosty tells the user
+  about a refused submission in the current tab and clears the callback before releasing the tab.
+  A redirect without a body after "Send again" proceeds without another question.
 - **A page reads only what its user pastes into it, and what it copies counts only within 5 s after its user's own key or press** ([[sub-webkit]] holds both rules). The window asks the
   clipboard first and sends the key that pastes after it (`Window::paste`); every event in between waits, so the order stays.
   If the page, address edit, finder or field of a question that had the keys at the press has lost them when the text comes, the window drops the paste and says so after the waiting keys (`Window::pasteTarget`;
   runs `clip-moves`, `clip-closes`, `clip-asks`). Each waiting event records who has the keys and what lies under the pointer.
   `Window::deliver` drops stale input. A user action earlier in the queue can redirect the following keys, as when changing tabs.
   Releases still retire holds. `TileScreen` timestamps the batch on the reader thread, before dispatch. Paper steps take their own time.
+  Before checking a queued target the window retires stale menus and drags. A line edit keeps its
+  selection if the filtered insertion is empty or would exceed its limit.
   The recorded time decides the pauses on boxes and lists. Leaving the address edit restarts the box pause except for a click in that box.
   What is copied is plain text of at most 1 MiB without control characters but TAB and LF (`Clipboard::clean`): a page could
   hide a command for a terminal among them. A field with a password copies nothing, and a copy that has nothing left after that is refused, so that no page empties the clipboard. On a tile the clipboard is the browser's own (`OwnClipboard`) until the desktop gives a program with a tile the address of its clipboard.
@@ -344,8 +364,8 @@ a browser notice. Position inside the page rectangle alone cannot identify the a
   A process swap (`kWKProcessTerminationReasonRequestedByClient`) is no trouble.
 - A provisional failure of the user's navigation can replace the page with `Tab::Trouble`. A failure of another navigation
   can leave the page in place and give the current tab a notice (`Tab::failed`).
-- A crash reads as a shortage only for critical pressure at exit (`kWKProcessTerminationReasonExceededMemoryLimit`).
-  An earlier shortage can go unreported. The account generation includes machine-wide changes. See [[sub-webkit]].
+- A crash reads as a shortage during observed critical pressure or for one second after leaving it (`kWKProcessTerminationReasonExceededMemoryLimit`).
+  A change between observations can go unreported. The account generation includes machine-wide changes. See [[sub-webkit]].
 - A sleeping page that does not come back has a trouble like any other load that failed.
 - A file that breaks off, finds no room, or meets 1000 files of its name: its line says "Not saved" and why. A download that needs a name and password is refused.
 - The clipboard does not answer within two seconds, refuses, or the text is too large: a notice; what was copied before is still there, and the keys that waited go on without the text.

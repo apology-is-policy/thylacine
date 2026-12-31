@@ -85,7 +85,7 @@ bool Sheet::takesClicks(MonotonicTime when) const
     return takesAnswers(when) && when - m_movedAt >= pause;
 }
 
-void Sheet::wasShown(const IntPoint& place)
+void Sheet::wasShown(const IntRect& place)
 {
     if (m_shownAt && place == m_place)
         return;
@@ -199,7 +199,7 @@ Sheet::Did Sheet::handleKey(const Event& event)
     }
 }
 
-Sheet::Did Sheet::handleClick(const IntPoint& point, const IntPoint& place, bool extends, MonotonicTime when)
+Sheet::Did Sheet::handleClick(const IntPoint& point, const IntRect& place, bool extends, MonotonicTime when)
 {
     // A notice can change the hit test before the next paint. No press answers at an unseen place.
     if (place != m_place || !takesClicks(when)) {

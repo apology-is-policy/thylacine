@@ -51,7 +51,7 @@ public:
     enum class Did : uint8_t { Nothing, Changed, Answered };
     Did handleKey(const Event&);
     // A button that goes down at a point of the box.
-    Did handleClick(const IntPoint& point, const IntPoint& place, bool extends, MonotonicTime when);
+    Did handleClick(const IntPoint& point, const IntRect& place, bool extends, MonotonicTime when);
 
     uint64_t number() const { return m_number; }
     size_t field() const { return m_field; }
@@ -63,7 +63,8 @@ public:
     int heightFor(int width, int room) const;
     void paint(Ink&, const IntRect&, const Colors&, bool isActive);
     // The user has it before their eyes there from now on, or once more.
-    void wasShown(const IntPoint&);
+    void awaitPaint() { m_shownAt = std::nullopt; }
+    void wasShown(const IntRect&);
     void isShownAnew(MonotonicTime when = MonotonicTime::now());
     // What the user does now is meant for it.
     bool takesAnswers(MonotonicTime when = MonotonicTime::now()) const;
@@ -123,7 +124,7 @@ private:
     std::optional<Answer> m_answer;
     std::optional<MonotonicTime> m_shownAt;
     MonotonicTime m_movedAt;
-    IntPoint m_place;
+    IntRect m_place;
     mutable std::optional<Layout> m_layout;
     int m_width { 0 }; // as it was painted
     int m_height { 0 };

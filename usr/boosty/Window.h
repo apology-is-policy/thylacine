@@ -75,7 +75,8 @@ private:
     void openBehind(Tab& opener, WKURLRequestRef) final;
     void tabAsksToClose(Tab&) final;
     void fileComes(Tab&, WKDownloadRef) final;
-    void pageChanged(Tab& tab) final { m_files.pageChanged(tab.number(), tab.pagesSoFar()); }
+    void pageChanged(Tab&) final;
+    bool awaitsFile(uint64_t tab) const final { return m_files.awaitingServer(tab); }
     void filesChanged();
     void tell(Tab&, const String&, Until = Until::UserActs) final;
 

@@ -342,8 +342,13 @@ The process count is separate. A process can serve multiple tabs, and WebKit can
 - On Thylacine the launcher creates a memory account for each page process. The budget is 512 MiB or a quarter
   of the user's allowance, whichever is less (section 8). The browser and network process remain outside the page account.
   WTF reads the footprint and limit from the account. The pressure handler watches kernel events and the engine
-  can release cached data. A crash is attributed to memory only if the page account reads critical at exit.
-  Undo, redo, Backspace, Delete, Enter and choices from page lists protect the tab from sleep like typing.
+  can release cached data. The launcher watches the account while the page lives. A crash is attributed
+  to memory during observed critical pressure and for one second afterwards, since a dying page can
+  release memory before its connection closes. A page list choice and keys sent to the page
+  protect the tab from sleep except Page Up, Page Down, Home, End, Left, Right, Escape, function keys,
+  modifiers, copy and select all. Ordinary clicks alone have no editable hit result and do not count.
+- All tabs share a network process. Its default curl pool allows 128 connections in all and six per host.
+  This leaves room for page loads alongside 64 waiting downloads. No connections are reserved.
 - The window bounds questions, pending downloads and titles separately. A common allowance for what the browser retains for a tab,
   charged where the objects are kept, remains a plan. The paper screen can measure history and outstanding loads on request.
 
@@ -395,12 +400,14 @@ Boosty uses C++ over Pouch to link the UI half of the engine. It draws text and 
   The pause starts again on leaving the address line unless the user clicked inside the box. A key or click counts
   at the time the display reader received it. A clipboard wait cannot turn an earlier press into an answer.
   The heading, warnings and buttons take space before the page's words. Buttons wrap onto another row.
-  When a notice moves the box, a click at the new location must wait for paint and a fresh pause.
+  A box returning to the front waits for paint before the pause begins. A change in its position or size
+  requires another paint and a fresh click pause.
   Page-initiated form resubmissions and logins count toward the option to silence questions. While a
   user navigation is pending the old page's silence cannot suppress a login for the new page. A file question
   gets a notice when the queue is full. If the destination process dies during a leave question, the browser
   selects a replacement using the same decision.
   A browser menu waits half a second and a page list waits 300 ms. An early press restarts the pause.
+  Choosing with the opening press requires movement of more than four points along at least one axis.
   A click beside a list can still operate the browser's controls. Over the page it only closes the list.
 - Only one browser can hold the persistent store. A second ordinary launch reports the conflict on the terminal and keeps
   website data for the session only. An explicitly private launch skips the lock.
@@ -417,17 +424,31 @@ takes Escape to stop a load when `Tab::canStop` holds. Otherwise the page can re
 
 - The clipboard serves one browser window. A paste supplies the text for the user's action. A page process can copy for
   five seconds after a user action. The editor and scripts apply the same origin check to pasted and
-  dropped HTML. For a different or unknown origin they clean the markup and remove subresource
-  addresses outside HTTP, HTTPS and data. The window accepts up to 1 MiB of cleaned text. Halcyon clipboard integration remains planned.
+  dropped HTML. An empty or oversized paste leaves selected text in browser fields intact.
+  For a different or unknown origin only approved HTML elements and attributes survive. Forms, dialogs
+  and summaries keep their text in plain blocks so adjoining words stay separate. Labels and buttons
+  keep their words without the controls. Embedded pages and media are removed.
+  Web, mail and phone links, pictures, text formatting and table borders and padding can stay.
+  List markers must be keywords. Pasted content loses fixed positioning and decoration thickness. The window accepts up to 1 MiB of cleaned text. Halcyon clipboard integration remains planned.
 - The browser asks before saving a download. The network process writes in a shared directory and the browser moves
-  the finished file to a free name in `$HOME/downloads`. Up to four files per page and 64 in total can await a server or
-  an answer. A new page ends earlier server waits unless the user requested the file. A server has no time limit.
-  Closing a tab by hand ends its pending requests. If a page closes itself, its questions and user-requested files move to
+  the finished file to a free name in `$HOME/downloads`. Four files can wait for the current page and
+  four for earlier pages of the tab, with 64 in all. A server has no time limit. A pending reply keeps the
+  tab awake. When earlier waits overflow, the oldest still waiting for a server end with one notice.
+  A new question counts toward silence in the tab where it appears. A press on a download's cross requires
+  that file to have been shown there for half a second.
+  Closing a tab by hand ends its pending requests. If a page closes itself, its questions and waits move to
   the opening tab. When that tab is gone, asleep, closing or full, the original tab keeps them without its page.
 - The chooser copies a positive reported length exactly, even if a log grows during the copy. A file
   served with a reported size of zero is read until it ends.
+- When a load becomes a download, the network process supplies the save question's address and answer.
+  A service worker's answer uses the address requested of the worker. Encoded files, transfers with
+  Transfer-Encoding and worker answers show no promised length. All four writers finish their writes
+  and check close before handing the file over. Disk sync runs on the browser's file queue.
 - Boosty reports a file as saved after checking its length, flushing and closing it. When a copy is needed,
-  the browser writes under a hidden name in the destination directory and gives it a free final name once complete.
+  the browser locks a hidden file in the destination directory and gives it a free final name once complete.
+  After two seconds shutdown allows a separate cleanup thread another half second. The first copy
+  of the next run follows the downloads directory and checks its entries without following links for
+  unlocked, regular temporary files owned by the user that match Boosty's numeric naming pattern.
   Files given to a page also wait for the copy to finish.
 - If a link opens a tab just for a file, the original tab gets the question if it is still awake. The empty tab closes
   only while the original tab is still there. Boosty checks again before closing it. A page that has arrived, an address
@@ -435,6 +456,8 @@ takes Escape to stop a load when `Tab::canStop` holds. Otherwise the page can re
   when it closes, Boosty returns to the tab with the question. Closing it in the background leaves the current tab in front.
 - The file chooser copies a selected file into the shared directory. The page receives the copy's name. Saved form state
   can restore only files chosen in that process. The engine passes the form's file permissions to the process receiving the load.
+  A redirect to a different address takes only its own body. When it sends no form, "Send again" is not repeated.
+  If saved file permission has been lost, the current tab tells its user why it skipped the submission.
 - Dragging stays inside the page. The window handles the pointer and the picture of the drag. Page data stays in the page process.
 
 ## 7. Proof

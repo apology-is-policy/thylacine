@@ -39,6 +39,7 @@ public:
     // What the page's network sends is a file and no page.
     virtual void fileComes(Tab&, WKDownloadRef) = 0;
     virtual void pageChanged(Tab&) = 0;
+    virtual bool awaitsFile(uint64_t tab) const = 0;
     // What the page's <select> at a place of the page offers, in the page's words. To be answered by WKPageAnswerList.
     virtual void pageOffers(Tab&, Vector<MenuItem>&&, int chosen, const IntRect&) = 0;
     virtual void pageTakesBack(Tab&) = 0;

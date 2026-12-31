@@ -29,7 +29,7 @@
 #   /slowly?MS,NAME   a file after MS      /apart   says what a shared worker told it that has to run in a process of its own      /goes?U   gives a file, and goes to U then
 #   /secret?N   for "cat" with the password "right"   /secrets   six frames of it        /leaves     a page that wants its user to stay
 # "tls N" is a port where the same is served with a certificate that nobody vouches for.
-import base64, collections, html, http.server, json, re, ssl, subprocess, sys, tempfile, threading, time, urllib.parse, zlib
+import gzip, base64, collections, html, http.server, json, re, ssl, subprocess, sys, tempfile, threading, time, urllib.parse, zlib
 # Each page has a name of its own: another one of the same name would never be asked for.
 NAMES = [name for places in re.findall(r"^        (?:el)?if path (?:==|in) (\(.*?\)|'.*?')", open(__file__, encoding='utf-8').read(), re.M) for name in re.findall(r"'(/.*?)'", places)]
 assert len(NAMES) == len(set(NAMES)) > 20, sorted(name for name in NAMES if NAMES.count(name) > 1)
@@ -70,7 +70,10 @@ class Site(http.server.SimpleHTTPRequestHandler):
         path, _, query = self.path.partition('?')
         if path == '/never': time.sleep(300)
         elif path == '/gone': pass
-        elif path == '/waits':
+        elif path in ('/waits', '/holds'): # /holds?NAME: a file of 100,000 bytes that stops after the first thousand
+            if path == '/holds':
+                self.send_response(200); self.send_header('Content-Type', 'text/plain'); self.send_header('Content-Length', '100000'); self.send_header('Content-Disposition', f'attachment; filename="{query}"'); self.end_headers()
+                self.wfile.write(b'h' * 1000); self.wfile.flush()
             waiting.append(self)
             try:
                 while self.connection.recv(1000): pass # until whoever asked hangs up
@@ -81,7 +84,7 @@ class Site(http.server.SimpleHTTPRequestHandler):
             self.say(PAGE % 'hoards' + '<select style="position:absolute;left:20px;top:530px;width:300px;height:30px">' + ''.join(f'<option>number {n}' for n in range(1, 201)) + '''</select><script>
 addEventListener(location.search ? 'load' : 'mousedown', () => {
     for (let i = 1; i < 6; ++i)
-        setTimeout(() => { const a = document.createElement('a'); a.href = `/waits?${i}`; a.download = 'x'; a.click(); if (i === 5) document.title = 'asked'; }, 200 + i * 100);
+        setTimeout(() => { const a = document.createElement('a'); a.href = `/waits?${i}`; a.download = 'x'; a.click(); if (i === 5) document.title = 'asked' + location.search.replace(/[^0-9]+/, ' ').trimEnd(); }, 200 + i * 100);
 }, { once: true });
 if (location.search === '?shuts') setTimeout(() => close(), 6000);
 </script>''')
@@ -96,11 +99,44 @@ if (location.search === '?shuts') setTimeout(() => close(), 6000);
         elif path == '/offers': # /offers?Y: a list at the place Y that the page opens by itself, from a click on, again and again
             self.say(PAGE % 'offers' + f'<select id="s" style="position:absolute;left:20px;top:{int(query)}px;width:300px;height:30px">' + ''.join(f'<option>number {n}' for n in range(1, 101)) + '</select>'
                 '<script>onclick = () => { const offer = () => { try { s.showPicker(); } catch { } }; offer(); setInterval(offer, 300); }</script>')
+        elif path == '/gives': # /gives?U: asks for the file U as soon as it is there, and closes itself two seconds later
+            self.say(PAGE % 'gives' + f'<script>onload = () => {{ const a = document.createElement("a"); a.href = {json.dumps(urllib.parse.unquote(query))}; a.download = ""; a.click(); setTimeout(() => close(), 2000); }}</script>')
+        elif path == '/chunked': # /chunked?NAME[,cut|,N]: 17,000 bytes in chunks; without the mark at their end; or with a length of N beside them that is not true
+            name, _, how = query.partition(','); self.protocol_version = 'HTTP/1.1'; self.close_connection = True
+            self.send_response(200); self.send_header('Content-Type', 'text/plain'); self.send_header('Transfer-Encoding', 'chunked'); self.send_header('Connection', 'close')
+            if how.isdigit(): self.send_header('Content-Length', how)
+            self.send_header('Content-Disposition', f'attachment; filename="{name}"'); self.end_headers()
+            for part in (b'0123456789abcde\n' * 1000, b'0123456789abcde\n' * 62 + b'01234567'): self.wfile.write(b'%x\r\n%s\r\n' % (len(part), part)); self.wfile.flush(); time.sleep(.2)
+            if how != 'cut': self.wfile.write(b'0\r\n\r\n')
+        elif path == '/packed': # the same 17,000 bytes, packed for the way
+            body = gzip.compress((b'0123456789abcde\n' * 1063)[:17000]); self.send_response(200); self.send_header('Content-Type', 'text/plain'); self.send_header('Content-Encoding', 'gzip')
+            self.send_header('Content-Length', str(len(body))); self.send_header('Content-Disposition', f'attachment; filename="{query}"'); self.end_headers(); self.wfile.write(body)
+        elif path == '/keeps': # /keeps?NAME[,fresh]: a file that may be kept, and asked about before each use; or used as it is for ten minutes
+            name, _, how = query.partition(','); known = self.headers.get('If-None-Match') == '"one"'; self.send_response(304 if known else 200); self.send_header('ETag', '"one"')
+            self.send_header('Cache-Control', 'max-age=600' if how else 'no-cache'); self.send_header('Access-Control-Allow-Origin', '*')
+            if not known: self.send_header('Content-Type', 'text/plain'); self.send_header('Content-Length', '17000'); self.send_header('Content-Disposition', f'attachment; filename="{name}"')
+            self.end_headers()
+            if not known: self.wfile.write((b'0123456789abcde\n' * 1063)[:17000])
+        elif path == '/led': # /led?NAME: leads to /keeps?NAME for good, and gives another file to whoever asks once more
+            ASKED[self.path] += 1; again = ASKED[self.path] > 1; self.send_response(200 if again else 301); self.send_header('Cache-Control', 'max-age=600'); self.send_header('Content-Length', '4' if again else '0')
+            self.send_header(*(('Content-Disposition', 'attachment; filename="again.txt"') if again else ('Location', f'/keeps?{query},fresh'))); self.end_headers(); self.wfile.write(b'none' if again else b'')
+        elif path == '/makes': # /makes?N[,SIZE[,U]]: its worker answers for /made with a file of SIZE (17,000) bytes, and says a length of N; or with what it gets from U
+            self.say(PAGE % 'makes' + f'<script>navigator.serviceWorker.register({json.dumps("/makes.js?" + urllib.parse.unquote(query))}).then(() => navigator.serviceWorker.ready).then(() => document.title = "makes files", error => document.title = error.name); onclick = () => location = "/made";</script>')
+        elif path == '/makes.js':
+            body = b'''onactivate = event => event.waitUntil(clients.claim());
+const [told, size, lends] = location.search.slice(1).split(',');
+const makes = () => { let left = +(size || 17000); const part = left > 1e6 ? 1 << 20 : 1000; return new Response(new ReadableStream({ pull(stream) { const now = Math.min(left, part); stream.enqueue(new Uint8Array(now).fill(119)); left -= now; if (!left) stream.close(); } }),
+    { headers: { 'Content-Type': 'text/plain', 'Content-Disposition': 'attachment; filename="made.txt"', 'Content-Length': told } }); };
+onfetch = event => { if (new URL(event.request.url).pathname === '/made') event.respondWith(lends ? fetch(lends) : makes()); };'''
+            self.send_response(200); self.send_header('Content-Type', 'text/javascript'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+        elif path == '/twice': # a press opens a list; when the button comes up the page takes that one away and asks for another
+            self.say(PAGE % 'twice' + ''.join(f'<select id="{name}" style="position:absolute;left:20px;top:100px;width:300px;height:30px"><option>{name}<option>one<option>two</select>' for name in ('second', 'first'))
+                + '<script>onmousedown = () => (document.getElementById("first") ?? second).showPicker();\nonmouseup = () => { const old = document.getElementById("first"); if (!old) return; old.remove(); try { second.showPicker(); document.title = "asked twice"; } catch (error) { document.title = error.name; } };</script>')
         elif path == '/large': # /large?N: a file of N bytes
             self.send_response(200); self.send_header('Content-Type', 'text/plain'); self.send_header('Content-Length', query); self.send_header('Content-Disposition', 'attachment; filename="large.bin"'); self.end_headers()
             for at in range(0, int(query), 1 << 20): self.wfile.write(b'l' * min(1 << 20, int(query) - at))
-        elif path == '/sends-frame': # as /sends, and the answer comes into a frame below
-            self.say(PAGE % 'sends' + f'<form method="post" target="up" enctype="multipart/form-data" action="{html.escape(urllib.parse.unquote(query))}"><input name="file" type="file" onchange="document.title = `has ${{this.files[0].name}}`" '
+        elif path in ('/sends-frame', '/sends-frames'): # as /sends, and the answer comes into a frame below; with another one before it that goes when the file is chosen
+            self.say(PAGE % 'sends' + ('<iframe id="first" srcdoc="here" style="position:absolute;left:0;top:560px;width:640px;height:40px"></iframe><script>addEventListener("change", () => first.remove())</script>' if path == '/sends-frames' else '') + f'<form method="post" target="up" enctype="multipart/form-data" action="{html.escape(urllib.parse.unquote(query))}"><input name="file" type="file" onchange="document.title = `has ${{this.files[0].name}}`" '
                 'style="position:absolute;left:0;top:0;width:400px;height:30px;font:16px sans-serif"><input type="submit" style="position:absolute;left:0;top:100px;width:640px;height:300px"></form><iframe name="up" style="position:absolute;left:0;top:450px;width:640px;height:100px"></iframe>')
         elif path == '/goes': self.say(PAGE % 'goes' + f'<script>onclick = () => {{ location = "/file?left.txt"; setTimeout(() => location = "{urllib.parse.unquote(query)}", 700); }}</script>')
         elif path == '/half':
@@ -118,11 +154,38 @@ if (location.search === '?shuts') setTimeout(() => close(), 6000);
             if ASKED[query] > 1 and query.startswith('never'): time.sleep(300)
             elif ASKED[query] != 2: self.say(PAGE % 'again' + '<script>onclick = () => location = "/second.html"</script>')
         elif path == '/clip': # /clip?KIND: five places to write in, and below them one to click on
-            self.say(PAGE % 'clip' + '<style>input, div { position: absolute; left: 0; width: 900px; height: 40px; font: 30px sans-serif; border: 0; padding: 0; margin: 0 }</style>'
+            self.say(PAGE % 'clip' + '<style>input, body > div { position: absolute; left: 0; width: 900px; height: 40px; font: 30px sans-serif; border: 0; padding: 0; margin: 0 }</style>'
                 '<input id="a" style="top:0"><div id="b" contenteditable style="top:60px"><b>bold</b> word</div>' + ''.join(f'<div id="{name}" contenteditable style="top:130px;left:{left}px;width:280px;background:#ddeedd"></div>' for name, left in (('c', 0), ('d', 300), ('e', 600))) + '''<script>
     const kind = location.search.slice(1).split('='), a = document.getElementById('a');
     const isRich = place => [...place.querySelectorAll('*')].some(part => getComputedStyle(part).fontWeight > 500);
-    oninput = ({ target }) => { document.title = target === a ? `a[${a.value}]` : `${target.id}[${target.textContent.replaceAll('\\u00a0', ' ')}] ${isRich(target) ? 'rich' : 'plain'}${target.querySelector('[href]') ? ' and links' : ''}`; };
+    oninput = ({ target }) => { const how = `${isRich(target) ? 'rich' : 'plain'}${target.querySelector('[href]') ? ' and links' : ''}`; document.title = target === a ? `a[${a.value}]` : kind[0] === 'sees' ? `${target.id}: ${tells(target)}` : marked ? `${target.id}: ${target.textContent.includes('bold') ? 'bold' : 'nothing'} ${how}${foreign(target)}` : `${target.id}[${target.textContent.replaceAll('\\u00a0', ' ')}] ${how}`; };
+    // What another website's markup may not bring along: a frame, a form, a box over the page, and names.
+    const marked = kind[0] === 'marks' || kind[0] === 'strict';
+    const foreign = place => { const found = new Set; for (const part of place.querySelectorAll('*')) { if (['fixed', 'absolute'].includes(getComputedStyle(part).position)) found.add('box'); if (part.matches('label, dialog, button, input, select, textarea, svg')) found.add('control'); if (part.matches('iframe')) found.add('frame'); if (part.matches('form')) found.add('form'); if (part.id || Object.keys(part.dataset).length) found.add('name'); } return [...found].sort().map(word => ` ${word}`).join(''); };
+    // /clip?all has some of everything, and /clip?sees tells what of it was lost on the way and what came along beyond the lists of elements, attributes and style.
+    const list = words => new Set(words.split(' '));
+    const elements = list('a abbr address article aside b bdi bdo big blockquote br caption center cite code col colgroup dd del dfn div dl dt em figcaption figure font footer h1 h2 h3 h4 h5 h6 header hgroup hr i img ins kbd li main mark nav ol p pre q rp rt ruby s samp section small span strike strong sub sup table tbody td tfoot th thead time tr tt u ul var wbr');
+    const attributes = list('title width height dir lang align valign bgcolor color face size border cellpadding cellspacing colspan rowspan span start reversed datetime scope nowrap style');
+    const attributesOf = { a: list('href'), img: list('src srcset sizes alt'), li: list('value type'), ol: list('type'), ul: list('type') };
+    const styles = list('color background-color font-family font-size font-weight font-style text-decoration-color text-decoration-line text-decoration-style text-align vertical-align list-style-position list-style-type white-space-collapse text-wrap-mode');
+    const tells = place => {
+        const lost = new Set, beyond = new Set;
+        for (const [name, want] of Object.entries({ head: 'h3', em: 'p > em, p em', code: 'code', quote: 'blockquote', list: 'ul > li', start: 'ol[start="3"][type=a] > li', caption: 'table[border="1"] caption', scope: 'th[scope=col]', cell: 'td[colspan="2"]', picture: 'img[alt=dot][src^="data:image/"]', link: 'a[href^=http]' }))
+            if (!place.querySelector(want)) lost.add(name);
+        if (place.querySelector('td')?.style.paddingTop !== '3px') lost.add('padding');
+        if (!place.querySelector('em')?.style.color) lost.add('colour');
+        for (const word of ['bold', 'Title', 'within', 'Legend', 'Street', 'press', 'custom', 'end']) if (!place.textContent.includes(word)) lost.add(word);
+        if (/Titlewithin|LegendStreet/.test(place.innerText)) lost.add('line');
+        if (place.textContent.includes('choice')) beyond.add('choice');
+        for (const part of place.querySelectorAll('*')) {
+            if (!elements.has(part.localName)) beyond.add(`<${part.localName}>`);
+            for (const { name } of part.attributes) if (!attributes.has(name) && !attributesOf[part.localName]?.has(name)) beyond.add(name);
+            const isTable = part.matches('table, thead, tbody, tfoot, tr, td, th, caption, col, colgroup');
+            for (const name of part.style) if (!styles.has(name) && !(isTable && /^(border-(collapse|(top|right|bottom|left)-(width|style|color))|padding-(top|right|bottom|left))$/.test(name))) beyond.add(name);
+            if (/["']/.test(part.style.listStyleType)) beyond.add('sign');
+        }
+        return [lost.size ? `lost ${[...lost].join(' ')}` : '', beyond.size ? `beyond ${[...beyond].sort().join(' ')}` : ''].filter(Boolean).join(' ') || 'as it should be';
+    };
     const copies = text => { const t = document.createElement('textarea'); t.value = text; document.body.append(t); t.select(); const did = document.execCommand('copy'); t.remove(); document.title = `copied ${did}`; };
     const does = { much: () => copies('x'.repeat(kind[1] << 20)), control: () => copies('words'), behind: () => copies('words'), own: () => copies('words'), empty: () => copies('\\x01'), late: () => setTimeout(() => { copies('late'); document.title = 'late'; }, 6500), reads: async () => {
         a.focus(); document.execCommand('paste'); let read = 'refused'; try { read = await navigator.clipboard.readText(); } catch { } document.title = `${read} [${a.value}]`; } };
@@ -134,7 +197,8 @@ if (location.search === '?shuts') setTimeout(() => close(), 6000);
     does.opens = () => { open('/clip?closes'); a.focus(); };
     onclick = ({ clientY }) => { if (clientY > 200) does[kind[0]]?.(); };
     const writes = pairs => oncopy = event => { for (const [type, data] of pairs) event.clipboardData.setData(type, data); event.preventDefault(); };
-    if (kind[0] === 'marks') document.getElementById('b').innerHTML = '<a href=mailto:cat@bank.localhost><b>bold</b></a> word';
+    if (kind[0] === 'marks') document.getElementById('b').innerHTML = '<a href=mailto:cat@bank.localhost id=own><b>bold</b></a> <span style="position:fixed;left:0;top:500px;z-index:9">word</span><form action=/none><i data-own=1>more</i></form><iframe srcdoc=here style="position:fixed;left:0;top:560px;width:60px;height:20px"></iframe><label for=a>less</label><dialog open style="font-size:9px;padding:0">said</dialog>';
+    if (kind[0] === 'all') document.getElementById('b').innerHTML = `<b>bold</b> word<h3 class=own>head</h3><p tabindex=0 accesskey=x role=note aria-label=own>with <em style="color:#aa0000;opacity:.5;position:relative;margin-left:3px;text-decoration:underline 9px">weight</em> and <code data-own=1>code</code></p><blockquote draggable=true>said</blockquote><ul style="list-style-type:'own '"><li>one</li></ul><ol start=3 type=a><li>three</li></ol><table border=1><caption>cap</caption><tr><th scope=col>th</th><td colspan=2 style="padding:3px;border:2px solid #00aa00;letter-spacing:2px">td</td></tr></table><p><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt=dot width=4 usemap="#own"> <a href="http://bank.localhost/" target=own rel=own>link</a></p><details open><summary>Title</summary>within</details><fieldset><legend>Legend</legend><label>Street</label> <button>press</button></fieldset><own-part>custom</own-part><select><option>choice</option></select><p>end</p>`;
     if (kind[0] === 'slow') oncopy = () => { const end = performance.now() + 500; while (performance.now() < end); };
     if (kind[0] === 'behind') writes([['text/plain', 'words'], ['text/html', '<i>' + 'x'.repeat(kind[1] << 20)]]);
     if (kind[0] === 'control') writes([['text/plain', 'a\\x1b[31mb\\r\\nc\\td\\x9b']]);
@@ -251,6 +315,10 @@ field.onchange = async () => {
         if self.path.partition('?')[0] == '/got': # /got?CODE: how often it came, the file's name and its words; the page runs CODE
             got = re.search(rb'filename="([^"]*)"\r\n.*?\r\n\r\n(.*?)\r\n--', self.rfile.read(int(self.headers.get('Content-Length') or 0)), re.S); counted[self.path] = counted.get(self.path, 0) + 1
             return self.say(PAGE % ('got %d %s' % (counted[self.path], html.escape(b' '.join(got.groups()).decode('latin-1')[:60]) if got and got[1] else 'nothing')) + '<script>eval(decodeURIComponent(location.search.slice(1)))</script>')
+        if self.path.startswith('/leads?'): # the first time an answer, and from then on somewhere else
+            counted[self.path] = counted.get(self.path, 0) + 1
+            if counted[self.path] == 1: self.rfile.read(int(self.headers.get('Content-Length') or 0)); return self.say(PAGE % 'accepted')
+            self.rfile.read(int(self.headers.get('Content-Length') or 0)); self.send_response(302); self.send_header('Location', urllib.parse.unquote(self.path[7:])); self.send_header('Content-Length', '0'); return self.end_headers()
         if self.path.startswith('/field?'): self.rfile.read(int(self.headers.get('Content-Length') or 0)); return self.field('sent', 'slow')
         self.rfile.read(int(self.headers.get('Content-Length') or 0)); counted[self.path] = counted.get(self.path, 0) + 1; self.say(PAGE % ('answer %d' % counted[self.path] if '?' in self.path else 'answer'))
 counted = { }

@@ -3,6 +3,7 @@
 
 #include "Ink.h"
 #include "Keys.h"
+#include <cstdlib>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringBuilder.h>
 
@@ -196,8 +197,12 @@ Menu::Did Menu::handleRelease(const Event& event)
         return Did::Nothing;
     m_button = Event::Button::None;
     // The press that opened the list may end in a drag to a different place.
-    if (auto opening = std::exchange(m_openingPress, std::nullopt); opening && *opening == event.position)
-        return Did::Nothing;
+    if (auto opening = std::exchange(m_openingPress, std::nullopt)) {
+        static constexpr int farthest = 4;
+        if (std::abs(static_cast<int64_t>(event.position.x()) - opening->x()) <= farthest
+            && std::abs(static_cast<int64_t>(event.position.y()) - opening->y()) <= farthest)
+            return Did::Nothing;
+    }
     auto index = itemAt(event.position);
     return index ? choose(*index, event.when) : Did::Nothing;
 }

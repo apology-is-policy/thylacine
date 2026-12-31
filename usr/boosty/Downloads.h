@@ -40,12 +40,13 @@ public:
     ~Downloads();
 
     // Look up the current owner when the server answers. The sending page may be gone by then.
-    using Ask = Function<void(uint64_t tab, bool ofPage, const String& address, Question&&)>;
+    using Ask = Function<void(uint64_t tab, bool samePage, const String& address, Question&&)>;
     enum class Taken : uint8_t { Yes, PageFull, WindowFull };
     Taken take(WKDownloadRef, uint64_t tab, unsigned page, Ask&&);
     size_t waitingFor(uint64_t tab) const;
     size_t awaitingServer(uint64_t tab) const;
-    void pageChanged(uint64_t tab, std::optional<unsigned> page);
+    // True if an older server wait was displaced. Questions already put to the user keep their place.
+    bool pageChanged(uint64_t tab, std::optional<unsigned> page);
     void moveWaiting(uint64_t from, uint64_t to);
     void tabHasGone(uint64_t);
     size_t onTheirWay() const;
@@ -54,7 +55,8 @@ public:
     IntRect rect() const { return m_rect; }
     void paint(Ink&, const Colors&);
     uint64_t fileAt(const IntPoint&) const;
-    void handlePress(const IntPoint&);
+    void wasShown();
+    void handlePress(const IntPoint&, MonotonicTime);
 
     // For a test, as it was painted: "NAME|WHAT BECAME OF IT", a slash between two.
     const String& state() const { return m_painted; }
@@ -83,7 +85,8 @@ private:
     static constexpr size_t mostShown = 4, mostOfOnePage = 4;
     static constexpr int rowHeight = 28, widest = 560;
 
-    static Moved move(const String& path, const String& name, uint64_t length, const std::atomic<bool>& isOver);
+    struct Copies;
+    static Moved move(const String& path, const String& name, uint64_t length, Copies&);
     static String wordsFor(const File&);
     Vector<File*> shown() const;
     File* find(uint64_t number) const;
@@ -103,7 +106,13 @@ private:
     uint64_t m_lastNumber { 0 };
     // A file that has to be copied from one file system to another takes its time.
     const Ref<WorkQueue> m_queue;
-    const Box<std::atomic<bool>> m_isOver { Box<std::atomic<bool>>::create(false) };
+    const Box<Copies> m_copies;
+    struct PaintedSign {
+        uint64_t number;
+        IntRect rect;
+        MonotonicTime since;
+    };
+    Vector<PaintedSign> m_signs;
     String m_painted { emptyString() };
     IntRect m_rect;
 };

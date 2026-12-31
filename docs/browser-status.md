@@ -693,6 +693,74 @@ for critical pressure at exit. Self-review included the chooser follow-up for gr
 An earlier shortage can go unreported. Other memory class limits need device measurements.
 Main has the browser and device runs.
 
+**Earlier downloads (T15, 2027-01-01).** Review found that using a click to retain a server wait
+lost genuine exports and let earlier pages occupy every place. The tab now keeps four earlier waits and
+four for the current page. A late question counts toward silence. Server waits prevent sleep. Each
+download cross waits for its own painted place. A locked temporary file is tracked through shutdown
+and the next run checks for abandoned copies. Self-review covered transfer, the oldest eligible wait,
+event timestamps, file identity and shutdown during a copy. Main has the browser and device tests.
+
+**File completion and save questions (T16, 2027-01-01).** A broken chunked transfer could look
+complete, the converting page supplied the save question, two writers missed write or close errors
+and network sync could block other loads. Patch 0015 uses the network loader's facts, restricts the
+connection-close rule to unframed HTTP/1.x, suppresses unreliable lengths and checks all four writers.
+Self-review covered redirected worker requests, queue ownership, first-error retention and completion
+after close. Full series replay, focused host checks and build inputs here. Main owns browser and device
+runs. The process boundary on conversion has source review only.
+
+**Restored forms and redirects (T17, 2027-01-01).** A change in the order of frames could
+end a page on reload. Saved files could follow an entry to a different address and a bodyless redirect
+could repeat "Send again". Check one matching frame anywhere in the entry known to the process for
+a refusal only. Limit saved paths to the entry address and report lost file permission in the current tab.
+Self-review covered sender and destination checks, deferred swaps and callback teardown. Series replay,
+focused host checks and build inputs here. Main owns browser and device runs.
+
+**Pasted and dropped markup (T18, 2027-01-01).** Cleaning left embedded pages, forms and
+positioned boxes in HTML from another site. Patch 0015 removes embedding elements and form wrappers
+before layout and restricts inline style after WebKit has merged the document rules. Both readers keep
+the origin check. Self-review covered traversal during mutation, nested forms, responsive picture URLs,
+mail and phone links and the last serialization step. Host checks and patch replay here. Main owns
+the runs with the real DOM, layout and clipboard.
+
+**Keys, boxes, files and memory (T19, 2027-01-01).** A small pointer movement could choose
+a menu item. A returning or resized box could accept a press before paint. Empty or oversized paste
+could erase a selection and queued input could see stale menus. Fix those cases and broaden the key
+check for sleep. Ordinary left clicks lack an editable hit result. A background download notice could
+disturb the foreground tab. Scope the notice, follow a linked downloads directory, bound shutdown cleanup
+and retry a name lost to concurrent cleaning. Restart stored downloads at the last cache lookup address
+even after validation. Observe memory pressure on the control descriptor while the process lives.
+Self-review covered event time, partial files, cleanup lifetimes, cache handoff and monitor lifetime.
+Host checks and series replay here. Main owns browser and device tests. An unobserved pressure change
+can still be missed.
+
+**Connections across tabs (T20, 2027-01-01).** Seventeen long-lived transfers could fill
+the shared curl pool and block loads from unrelated sites. Patch 0015 raises the Thylacine default
+to 128, keeping six per host and the launcher's existing overrides. Self-review traced the scheduler
+through `curl_multi_poll` and the growing poll array. A native process has 4096 handles and the Pouch
+and kernel poll limit is 1024 entries. More than 64 entries can require allocation. Linux inherits
+its descriptor limit from the runner. Series replay, host checks and build inputs here. Main owns
+the concurrent browser runs and device verification.
+
+**Allowed HTML on paste and drop (T21, 2027-01-01).** Removing known unwanted elements still
+left dialogs, labels and other controls. Patch 0015 now allows only specified HTML elements and attributes
+in both passes. Discard whole embedded or active subtrees, unwrap other unknown elements and keep
+their text. Limit markers to CSS keywords and exclude decoration thickness. Self-review covered foreign
+namespaces, tag-specific attributes, nested wrappers and the visual serializer. Host checks and series
+replay here. Main owns real DOM, layout and browser runs.
+
+**Exit pressure and copy setup (T19 follow-up, 2027-01-01).** A memory recovery notification
+could arrive before the process close. Remember the transition out of critical pressure for one second
+without a timer. This is a heuristic. A failure to inspect or lock an exclusively created copy could also
+leave an empty file that later cleanup could never lock. Try to unlink it immediately and preserve the
+first error. Self-review covered notification order, repeated samples and the bounded lock retry.
+Host checks and series replay here. Main owns browser and device runs.
+
+**Line breaks in pasted blocks (T21 follow-up, 2027-01-01).** Removing every wrapper could
+join a summary to the next sentence or a legend to a field label. In both passes a listed HTML block
+wrapper becomes a fresh div containing its children in order, without attributes. Other wrappers
+still unwrap in place. Self-review covered nested wrappers, discarded subtrees and failed insertion.
+Host checks and series replay here. Main owns the real DOM and browser runs.
+
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 
 | Phase | What | Exit |

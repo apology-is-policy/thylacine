@@ -234,6 +234,10 @@ Tab::Tab(TabClient& client, Number number, WKPageConfigurationRef configuration,
             : "Its process came to an end. The other pages are not touched by that."_s));
     };
     WKPageSetPageNavigationClient(page(), &navigationClient.base);
+    WKPageSetFormRefusedCallback(page(), [](const void* info) {
+        auto& tab = from(info);
+        tab.m_client.tell(tab, "Boosty did not send the form again: this page may not have its files any more."_s);
+    }, this);
 
     WKPageStateClientV0 stateClient { };
     stateClient.base.clientInfo = this;
@@ -575,6 +579,7 @@ bool Tab::mayClose()
 Tab::~Tab()
 {
     dropQuestions(true);
+    WKPageSetFormRefusedCallback(page(), nullptr, nullptr);
     WKPageSetFoundWordsCallback(page(), nullptr, nullptr);
     WKPageSetListClient(page(), nullptr);
     WKPageSetDragClient(page(), nullptr);
@@ -732,7 +737,7 @@ int Tab::processIdentifier() const
 
 bool Tab::maySleep() const
 {
-    if (m_isVisible || m_sheet || !m_hasPage || m_isAsleep || isAsked() || isAwaited() || !m_trouble.heading.isNull())
+    if (m_isVisible || m_sheet || !m_hasPage || m_isAsleep || isAsked() || isAwaited() || !m_trouble.heading.isNull() || m_client.awaitsFile(number()))
         return false;
     // One that is still loading is about to show what its user waits for. One that never comes to an end is not.
     static constexpr Seconds longestLoad = 30_s;

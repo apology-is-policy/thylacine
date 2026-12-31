@@ -8,9 +8,14 @@
 #include <WebKit/WKURL.h>
 #include <WebKit/WKURLRequest.h>
 #include <algorithm>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mutex>
 #include <stdlib.h>
+#include <string>
+#include <string_view>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unicode/uchar.h>
 #include <unistd.h>
@@ -18,6 +23,7 @@
 #include <wtf/CryptographicallyRandomNumber.h>
 #include <wtf/FileSystem.h>
 #include <wtf/Scope.h>
+#include <wtf/Threading.h>
 #include <wtf/RunLoop.h>
 #include <wtf/SafeStrerror.h>
 #include <wtf/text/CString.h>
@@ -90,9 +96,75 @@ static String sizeFor(uint64_t bytes)
     return makeString(tenths / 10, '.', tenths % 10, isLarge ? " GB"_s : " MB"_s);
 }
 
+// Only names generated below. A user's other dotfiles do not belong to the browser.
+static bool isCopyName(std::string_view name)
+{
+    static constexpr std::string_view prefix = ".boosty-";
+    if (!name.starts_with(prefix))
+        return false;
+    name.remove_prefix(prefix.size());
+    return !name.empty() && name.size() <= 20 && name.find_first_not_of("0123456789") == std::string_view::npos;
+}
+
+static bool sameFile(const char* path, const struct stat& file)
+{
+    struct stat now;
+    return !lstat(path, &now) && S_ISREG(now.st_mode) && now.st_uid == getuid()
+        && now.st_dev == file.st_dev && now.st_ino == file.st_ino;
+}
+
+static void clearOldCopies(const CString& directory)
+{
+    UnixFileDescriptor fd { open(directory.data(), O_RDONLY | O_DIRECTORY | O_CLOEXEC), UnixFileDescriptor::Adopt };
+    if (!fd)
+        return;
+    auto* stream = fdopendir(fd.value());
+    if (!stream)
+        return;
+    (void)fd.release(); // closedir now owns it
+    auto done = makeScopeExit([&] { closedir(stream); });
+    while (auto* entry = readdir(stream)) {
+        if (!isCopyName(entry->d_name))
+            continue;
+        auto path = std::string(directory.data()) + '/' + entry->d_name;
+        struct stat before;
+        if (lstat(path.c_str(), &before) || !S_ISREG(before.st_mode) || before.st_uid != getuid())
+            continue;
+        UnixFileDescriptor file { open(path.c_str(), O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC), UnixFileDescriptor::Adopt };
+        struct stat locked;
+        if (file && !flock(file.value(), LOCK_EX | LOCK_NB) && !fstat(file.value(), &locked)
+            && locked.st_dev == before.st_dev && locked.st_ino == before.st_ino && sameFile(path.c_str(), locked))
+            unlink(path.c_str());
+    }
+}
+
+// One serial queue, at most one copy. Never hold the lock over a call to a file server.
+// The queue and cleanup thread can outlive Downloads. Each holds this record until it is done.
+struct Downloads::Copies {
+    std::atomic<bool> isOver { false };
+    bool cleaned { false }; // queue only
+    std::mutex lock;
+    std::string path;
+    struct stat identity { };
+
+    void discard()
+    {
+        std::string name;
+        struct stat file;
+        {
+            std::lock_guard locker { lock };
+            name = std::exchange(path, { });
+            file = identity;
+        }
+        if (!name.empty() && sameFile(name.c_str(), file))
+            unlink(name.c_str());
+    }
+};
+
 Downloads::Downloads(Function<void()>&& changed)
     : m_changed(WTF::move(changed))
     , m_queue(WorkQueue::create("Boosty: files that are complete"_s))
+    , m_copies(Box<Copies>::create())
 {
 }
 
@@ -104,14 +176,24 @@ Downloads::~Downloads()
         WKDownloadSetTaker(file->download.get(), nullptr);
         WKDownloadEnd(file->download.get());
     }
-    // One that is being moved gets its place; one that is being copied is given up, and nothing of it stays. A file server may never answer, and nobody waits for that.
+    // Give the queue time to finish a move or discard a partial copy.
     static constexpr Seconds longest = 2_s;
-    *m_isOver = true;
+    m_copies->isOver = true;
     auto isDone = Box<BinarySemaphore>::create();
     m_queue->dispatch([isDone] {
         isDone->signal();
     });
-    isDone->waitFor(longest);
+    if (isDone->waitFor(longest))
+        return;
+
+    // Looking up the file or removing it may block on the same server.
+    // The next run can still collect it if neither thread gets an answer.
+    auto cleaned = Box<BinarySemaphore>::create();
+    Thread::create("Boosty: discard copy"_s, [copies = m_copies, cleaned] {
+        copies->discard();
+        cleaned->signal();
+    })->detach();
+    cleaned->waitFor(500_ms);
 }
 
 size_t Downloads::lines() const
@@ -198,20 +280,29 @@ size_t Downloads::awaitingServer(uint64_t tab) const
     return std::ranges::count_if(m_files, [&](auto& file) { return file->tab == tab && file->stage == Stage::Asked && file->ask; });
 }
 
-void Downloads::pageChanged(uint64_t tab, std::optional<unsigned> page)
+bool Downloads::pageChanged(uint64_t tab, std::optional<unsigned> page)
 {
-    // A click or a question already put to the user outlives the page that sent it.
-    for (;;) {
-        auto place = m_files.findIf([&](auto& file) {
-            return file->tab == tab && file->stage == Stage::Asked && file->page && file->page != page;
-        });
-        if (place == notFound)
-            return;
-        auto& file = *m_files[place];
-        file.page = std::nullopt;
-        if (file.ask && file.download && !WKDownloadGetWasUserInitiated(file.download.get()))
-            cancel(file);
+    size_t older = 0;
+    for (auto& file : m_files) {
+        if (file->tab != tab || file->stage != Stage::Asked || (file->page && file->page == page))
+            continue;
+        file->page = std::nullopt;
+        ++older;
     }
+    // A server can keep a place indefinitely. Limit those of earlier pages together, with
+    // no reliance on a report of a click. At most four questions can already be in the tab.
+    bool displaced = false;
+    while (older > mostOfOnePage) {
+        auto first = m_files.findIf([&](auto& file) {
+            return file->tab == tab && file->stage == Stage::Asked && !file->page && file->ask;
+        });
+        if (first == notFound)
+            break;
+        cancel(*m_files[first]);
+        --older;
+        displaced = true;
+    }
+    return displaced;
 }
 
 void Downloads::moveWaiting(uint64_t from, uint64_t to)
@@ -298,8 +389,8 @@ void Downloads::isComplete(File& file, const String& path)
     file.stage = Stage::Moves;
     WKDownloadSetTaker(std::exchange(file.download, nullptr).get(), nullptr);
     m_changed();
-    m_queue->dispatch([isOver = m_isOver, weak = WeakPtr { *this }, number = file.number, path = path.isolatedCopy(), name = file.name.isolatedCopy(), length = file.length.value_or(file.written)]() mutable {
-        auto moved = move(path, name, length, *isOver);
+    m_queue->dispatch([copies = m_copies, weak = WeakPtr { *this }, number = file.number, path = path.isolatedCopy(), name = file.name.isolatedCopy(), length = file.length.value_or(file.written)]() mutable {
+        auto moved = move(path, name, length, *copies);
         if (!moved.trouble.isNull())
             unlink(path.utf8().data());
         RunLoop::mainSingleton().dispatch([weak = WTF::move(weak), number, name = WTF::move(moved.name).isolatedCopy(), trouble = WTF::move(moved.trouble).isolatedCopy()] {
@@ -374,7 +465,7 @@ bool copyAndClose(int from, int to, uint64_t length, const std::atomic<bool>& is
 }
 
 // Not on the main thread. The process that wrote the file reads what strangers send, so nothing is taken for granted of what lies there.
-auto Downloads::move(const String& path, const String& name, uint64_t length, const std::atomic<bool>& isOver) -> Moved
+auto Downloads::move(const String& path, const String& name, uint64_t length, Copies& copies) -> Moved
 {
     auto sentence = [](int error) -> String {
         if (error == ENOSPC || error == EDQUOT)
@@ -404,23 +495,68 @@ auto Downloads::move(const String& path, const String& name, uint64_t length, co
         return { name, sentence(errno) };
     bool mustCopy = is.st_dev != homeDirectory.st_dev;
     CString hidden;
+    UnixFileDescriptor guard;
     auto removeCopy = makeScopeExit([&] {
         if (!hidden.isNull())
-            unlink(hidden.data());
+            copies.discard();
     });
     auto [stem, kind] = partsOf(name);
     static constexpr unsigned mostOfOneName = 1000;
     for (unsigned number = 1; number <= mostOfOneName; ++number) {
         if (mustCopy && hidden.isNull()) {
-            // Reserve the visible name only once a complete copy is beside it.
-            auto path = makeString(directory, "/.boosty-"_s, cryptographicallyRandomNumber<uint64_t>()).utf8();
-            UnixFileDescriptor copy { open(path.data(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), UnixFileDescriptor::Adopt };
-            if (!copy)
+            if (!std::exchange(copies.cleaned, true))
+                clearOldCopies(directory.utf8());
+            if (copies.isOver)
+                return { name, sentence(ECANCELED) };
+
+            // Hold the lock through publication on a separate open file. The writer must
+            // complete its own close before the visible name is reserved.
+            // Another browser starting at this instant can lock and remove the
+            // fresh name between create and flock. Try one more name in that case.
+            for (unsigned attempt = 0; attempt < 2; ++attempt) {
+                auto path = makeString(directory, "/.boosty-"_s, cryptographicallyRandomNumber<uint64_t>()).utf8();
+                guard = UnixFileDescriptor { open(path.data(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), UnixFileDescriptor::Adopt };
+                if (!guard)
+                    return { name, sentence(errno) };
+                // This exclusive create succeeded. On a server that refuses
+                // locks, later cleanup cannot acquire one either.
+                if (fstat(guard.value(), &is)) {
+                    int error = errno;
+                    unlink(path.data());
+                    return { name, sentence(error) };
+                }
+                if (flock(guard.value(), LOCK_EX | LOCK_NB)) {
+                    int error = errno;
+                    unlink(path.data());
+                    if (!attempt && (error == EWOULDBLOCK || error == EAGAIN))
+                        continue;
+                    return { name, sentence(error) };
+                }
+                if (sameFile(path.data(), is)) {
+                    hidden = WTF::move(path);
+                    break;
+                }
+            }
+            if (hidden.isNull())
+                return { name, sentence(EIO) };
+            {
+                std::lock_guard locker { copies.lock };
+                copies.identity = is;
+                copies.path = hidden.data();
+            }
+            if (copies.isOver)
+                return { name, sentence(ECANCELED) };
+            UnixFileDescriptor copy { open(hidden.data(), O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC), UnixFileDescriptor::Adopt };
+            struct stat writer;
+            if (!copy || fstat(copy.value(), &writer))
                 return { name, sentence(errno) };
-            hidden = WTF::move(path);
-            if (fstat(copy.value(), &is) || !copyAndClose(file.value(), copy.release(), length, isOver))
+            if (writer.st_dev != is.st_dev || writer.st_ino != is.st_ino)
+                return { name, sentence(EIO) };
+            if (!copyAndClose(file.value(), copy.release(), length, copies.isOver))
                 return { name, sentence(errno) };
         }
+        if (mustCopy && (copies.isOver || !sameFile(hidden.data(), is)))
+            return { name, sentence(EIO) };
         auto free = number == 1 ? name : makeString(stem, " ("_s, number, ')', kind);
         auto target = makeString(directory, '/', free).utf8();
         UnixFileDescriptor place { open(target.data(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), UnixFileDescriptor::Adopt };
@@ -446,16 +582,21 @@ auto Downloads::move(const String& path, const String& name, uint64_t length, co
             --number;
             continue;
         }
-        if (mustCopy)
+        if (mustCopy) {
+            std::lock_guard locker { copies.lock };
+            copies.path.clear();
             hidden = { };
+        }
         struct stat there;
         if (lstat(target.data(), &there) || there.st_dev != is.st_dev || there.st_ino != is.st_ino
             || there.st_size < 0 || static_cast<uint64_t>(there.st_size) != length) {
             return removeTarget("Not saved: the engine handed over no file"_s);
         }
-        if (mustCopy)
+        if (mustCopy) {
+            if (close(guard.release()))
+                return removeTarget(sentence(errno));
             unlink(source.data());
-        else {
+        } else {
             // What comes from outside is no program before its user says so.
             fchmod(file.value(), 0644);
             if (close(file.release()))
@@ -499,6 +640,7 @@ IntRect Downloads::placeIn(const IntRect& room)
     int rows = shown().size() + (lines() > mostShown);
     if (!rows) {
         m_painted = emptyString();
+        m_signs.clear();
         return m_rect = { };
     }
     int height = std::min(rows * rowHeight + 2, std::max(room.height(), 0)), width = std::clamp(room.width() - 16, 0, widest);
@@ -526,14 +668,32 @@ uint64_t Downloads::fileAt(const IntPoint& point) const
     return 0;
 }
 
-void Downloads::handlePress(const IntPoint& point)
+void Downloads::wasShown()
+{
+    auto files = shown();
+    Vector<PaintedSign> signs;
+    auto now = MonotonicTime::now();
+    for (size_t row = 0; row < files.size(); ++row) {
+        if (files[row]->stage == Stage::Moves)
+            continue;
+        auto number = files[row]->number;
+        auto rect = signRect(row);
+        auto before = m_signs.findIf([&](auto& sign) { return sign.number == number && sign.rect == rect; });
+        signs.append({ number, rect, before == notFound ? now : m_signs[before].since });
+    }
+    m_signs = WTF::move(signs);
+}
+
+void Downloads::handlePress(const IntPoint& point, MonotonicTime when)
 {
     auto files = shown();
     for (size_t row = 0; row < files.size(); ++row) {
         if (!signRect(row).contains(point))
             continue;
         auto& file = *files[row];
-        if (file.stage == Stage::Moves)
+        // Layout can run ahead of paint, and a queued press can be older than either.
+        auto before = m_signs.findIf([&](auto& sign) { return sign.number == file.number && sign.rect == signRect(row); });
+        if (file.stage == Stage::Moves || before == notFound || when - m_signs[before].since < 500_ms)
             return;
         if (file.stage == Stage::Comes)
             return cancel(file);
