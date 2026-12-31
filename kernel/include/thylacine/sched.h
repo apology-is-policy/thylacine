@@ -411,8 +411,10 @@ bool sched_need_resched_pending(unsigned cpu);
 void sched_clear_need_resched_for_test(unsigned cpu);
 bool sched_cpu_has_queued_work_for_test(unsigned cpu);
 bool sched_cpu_has_surplus_for_test(unsigned cpu, bool *contended_out);
-bool sched_peer_is_late_for_test(void);     // what the tick of the calling CPU would find
-void sched_say_idle_for_test(void);         // the calling CPU counts as idle until its next switch
+bool sched_peer_is_late_for_test(u64 now);  // what the tick of the calling CPU would find then
+void sched_help_late_peers_for_test(u64 now, unsigned held);  // and do; `held`'s run lock taken, if a CPU
+void sched_told_last_for_test(unsigned cpu);      // the calling CPU's next search for an idle peer begins behind it
+void sched_say_idle_for_test(unsigned cpu, bool idle);  // it counts as idle, or not, until its next switch
 void sched_set_need_resched_for_test(unsigned cpu);   // #360 gate test
 void sched_capacity_override_for_test(const u32 *caps, unsigned n);
 bool sched_notify_enabled_for_test(void);

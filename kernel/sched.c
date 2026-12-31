@@ -108,10 +108,16 @@ struct CpuSched {
     // looks idle). Read by PEER CPUs in `sched_notify_idle_peer()` to identify a
     // wake target.
     //
+    // One other writer: a peer that empties the queue of a CPU so marked clears it
+    // (steal_from), for that CPU was told and has not come. It holds that CPU's run-queue
+    // lock and has sent it an interrupt first; and the last write before the WFI is under
+    // the same lock. So a CPU that sleeps unmarked has an interrupt on its way
+    // (specs/sched_mark.tla).
+    //
     // Race semantics: peer's read can stall behind this CPU's wfi-exit clear,
     // causing a spurious IPI to a CPU that just woke up. The IPI handler is a
-    // no-op + count, so the spurious IPI is harmless. `volatile` is sufficient --
-    // single-store/single-load with no derived data; relaxed atomic semantics.
+    // no-op + count, so the spurious IPI is harmless. For the readers `volatile` is
+    // sufficient -- single-load with no derived data; relaxed atomic semantics.
     //
     // SMP redesign: cpu0 now has a real in-tree idle (bootcpu_idle) running the
     // same idle loop as the secondaries, so cpu0's flag toggles like any other
@@ -156,18 +162,22 @@ struct CpuSched {
 
     // This CPU's last look at its deadlines found one long past: its host had not run it
     // (timerwait_tick). Until the next look it gives away what it wakes, and takes nothing
-    // back from an idle peer. Only this CPU reads or writes it, with IRQs masked.
+    // back from those that it gave something, a bit each. Written by this CPU with IRQs
+    // masked, but that a thread which asks for a place may have moved on before it adds
+    // its bit: that one is atomic, and a wrong one costs a look.
     bool           came_late;
+    u32            gave;
 
     // The peer that this CPU told last that there is work: the next search for one
     // begins behind it. A hint: any value will do.
     u32            told;
 
-    // The peers whose queues this CPU's last tick saw work in, a bit each, and for how many
-    // ticks in a row it has told others of a thread that waits on an idle one. Only this
-    // CPU's tick reads or writes them.
+    // When this CPU's tick last looked at its peers, those whose queues it saw work in, and
+    // those that it has told, since a thread waits on one that is marked idle; a bit each.
+    // Only this CPU's tick reads or writes them.
+    u64            looked;
     u32            late;
-    u32            unheard;
+    u32            asked;
 };
 
 static struct CpuSched g_cpu_sched[DTB_MAX_CPUS];
@@ -535,20 +545,29 @@ static bool cpu_rests(struct CpuSched *cs) {
 // register-then-observe (idle_in_wfi set BEFORE the peer's arm + WFI); safety
 // under an arbitrary target is sched_alpha.tla's non-deterministic Place.
 static unsigned select_idle_target(unsigned prev_cpu) {
-    if (prev_cpu < DTB_MAX_CPUS && cpu_rests(&g_cpu_sched[prev_cpu]))
-        return prev_cpu;
+    if (prev_cpu >= DTB_MAX_CPUS) return DTB_MAX_CPUS;
+    struct CpuSched *me = &g_cpu_sched[prev_cpu];
+    if (cpu_rests(me)) return prev_cpu;
     if (smp_cpu_online_count() <= 1) return DTB_MAX_CPUS;
+    bool late = me->came_late;
+    unsigned found = DTB_MAX_CPUS;
     u32 base = t_atomic_fetch_add_relaxed_u32((u32 *)&g_idle_place_rotate, 1u);
     for (unsigned k = 0; k < DTB_MAX_CPUS; k++) {
         unsigned i = (unsigned)((base + k) % DTB_MAX_CPUS);
         if (i == prev_cpu) continue;
         struct CpuSched *peer = &g_cpu_sched[i];
-        if (!peer->initialized) continue;
-        // One that has not come yet for the thread in its queue gets no second.
-        if (!peer->idle_in_wfi || cpu_has_queued_work(peer)) continue;
-        return i;
+        if (!peer->initialized || !peer->idle_in_wfi) continue;
+        if (!cpu_has_queued_work(peer)) {
+            found = i;
+            break;
+        }
+        // One that has not come yet for the thread in its queue gets no second, but from a
+        // CPU that is late with more sleepers than there are idle ones: here each of them
+        // would be late again at every wake, there it waits behind another once.
+        if (late && found == DTB_MAX_CPUS) found = i;
     }
-    return DTB_MAX_CPUS;
+    if (late && found < DTB_MAX_CPUS) __atomic_fetch_or(&me->gave, 1u << found, __ATOMIC_RELAXED);
+    return found;
 }
 
 // Affinity-ready predicate (the priority/affinity pluggable seam, user-ratified
@@ -712,8 +731,8 @@ bool sched_idle_in_wfi(unsigned cpu_idx) {
     return g_cpu_sched[cpu_idx].idle_in_wfi;
 }
 
-void sched_say_idle_for_test(void) {
-    sched_set_idle_in_wfi(true);
+void sched_say_idle_for_test(unsigned cpu, bool idle) {
+    if (cpu < DTB_MAX_CPUS && g_cpu_sched[cpu].initialized) g_cpu_sched[cpu].idle_in_wfi = idle;
 }
 #endif // KERNEL_TESTS
 
@@ -1469,9 +1488,13 @@ static struct Thread *steal_from(struct CpuSched *peer, unsigned self, bool *con
         __atomic_store_n(&stolen->on_cpu, true, __ATOMIC_RELAXED);
         // An idle CPU was told when this was placed on it, and has not come. It counts as
         // idle again when it says so itself, as it does before each park, under this lock:
-        // until then nothing more is placed on it. In the test phase nobody told it.
-        if (g_sched_notify_enabled && peer->idle_in_wfi && !cpu_has_queued_work(peer))
+        // until then nothing more is placed on it. It has to come by for that, and whoever
+        // placed the thread tells it only behind this lock, perhaps not yet: so it is told
+        // here, before it loses the mark. In the test phase nobody tells it.
+        if (g_sched_notify_enabled && peer->idle_in_wfi && !cpu_has_queued_work(peer)) {
+            (void)gic_send_ipi((unsigned)(peer - g_cpu_sched), IPI_RESCHED);
             peer->idle_in_wfi = false;
+        }
     }
 
     spin_unlock(&peer->lock);
@@ -1517,10 +1540,11 @@ static struct Thread *try_steal(struct CpuSched *cs, bool *contended_out) {
         struct CpuSched *peer = &g_cpu_sched[i];
         if (!peer->initialized) continue;
         // A CPU that came late has given its sleeper to an idle peer and is back here
-        // before that one has come: the thread would sleep here again. If the peer does not
-        // come either, the park is one over a peer's backlog, so this CPU looks again in
-        // 4 ms, in time by then. A busy peer's work is nothing it gave away.
-        if (cs->came_late && peer->idle_in_wfi) continue;
+        // before that one has come, or while it is about to: the thread would sleep here
+        // again. If the peer does not come either, the park is one over a peer's backlog, so
+        // this CPU looks again in 4 ms, in time by then. Any other peer's work is nothing it
+        // gave away.
+        if (cs->came_late && (cs->gave >> i & 1u)) continue;
         struct Thread *stolen = steal_from(peer, self, contended_out);
         if (stolen) return stolen;
     }
@@ -2865,6 +2889,7 @@ static void timerwait_tick(void) {
     struct CpuSched *cs = this_cpu_sched();
     u64 now = timer_get_counter();
     cs->came_late = false;
+    __atomic_store_n(&cs->gave, 0u, __ATOMIC_RELAXED);
 
     for (;;) {
         u64 earliest = __atomic_load_n(&b->earliest, __ATOMIC_RELAXED);
@@ -3043,7 +3068,9 @@ void sched_idle_park(bool tickless) {
     }
     // A peer that took a thread out of this queue has called this CPU not idle (steal_from).
     // Under the queue's lock, which that peer holds from the one to the other: else its word
-    // could follow this one, and this CPU sleep where nobody looks for it. Before the last
+    // could follow this one, and this CPU sleep where nobody looks for it. A peer that
+    // takes what was placed here behind this line has sent an interrupt first, which ends the
+    // WFI below. Before the last
     // look at the peers' queues, as above before the first.
     spin_lock(&cs->lock);
     sched_set_idle_in_wfi(true);
@@ -3182,58 +3209,81 @@ static bool cpu_has_surplus_for_kick(struct CpuSched *cs, bool *contended_out) {
     return found;
 }
 
-// The peers whose queues hold work that another CPU could take, and held some at this
-// CPU's tick before too, a bit each; and those that are marked idle.
+// What this CPU's tick finds at its peers, a bit each.
+struct peer_look {
+    u32 idle;       // marked idle
+    u32 late;       // the queue holds work that another CPU could take, and held some before
+    u32 unsure;     // it may: another CPU held its lock
+};
+
 // The CPU that has the queue comes for a thread placed on it, or tells an idle one with
 // its own tick, within a millisecond. A virtual CPU that its host does not run does
 // neither, and nobody else knows. Two looks, for one meets work that is just being
-// fetched. A peer's lock is taken, if it is free, only when both saw its queue. With no
-// peer idle there is nobody to tell, and each CPU's queue gets its turn there.
-static u32 late_peers(struct CpuSched *cs, unsigned self, u32 *idle_out) {
-    u32 late = 0, idle = 0, found = 0;
+// fetched; and none that is older than SCHED_LATE_NS counts, for this CPU has slept or was
+// not run since, and what it saw is another matter. A peer's lock is taken, if it is free,
+// only when both saw its queue. With no peer idle there is nobody to tell.
+static struct peer_look look_at_peers(struct CpuSched *cs, unsigned self, u64 now) {
+    struct peer_look l = {0};
+    u32 seen = 0;
+    if (now - cs->looked > SCHED_LATE_NS) cs->late = cs->asked = 0;
+    cs->looked = now;
     for (unsigned i = 0; i < DTB_MAX_CPUS; i++) {
         struct CpuSched *peer = &g_cpu_sched[i];
         if (i == self || !peer->initialized) continue;
-        if (peer->idle_in_wfi) idle |= 1u << i;
-        if (cpu_has_queued_work(peer)) late |= 1u << i;
+        if (peer->idle_in_wfi) l.idle |= 1u << i;
+        if (cpu_has_queued_work(peer)) seen |= 1u << i;
     }
-    u32 again = idle ? late & cs->late : 0u;
-    cs->late = late;
-    for (unsigned i = 0; again >> i; i++)
-        if ((again >> i & 1u) && cpu_has_surplus_for_kick(&g_cpu_sched[i], NULL)) found |= 1u << i;
-    *idle_out = idle;
-    return found;
+    u32 again = l.idle ? seen & cs->late : 0u;
+    cs->late = seen;
+    for (unsigned i = 0; again >> i; i++) {
+        bool contended;
+        if (!(again >> i & 1u)) continue;
+        if (cpu_has_surplus_for_kick(&g_cpu_sched[i], &contended)) l.late |= 1u << i;
+        else if (contended) l.unsure |= 1u << i;
+    }
+    return l;
 }
 
 // All that waits on `peer` and may run here, into this CPU's own queue, where it gets its
 // turn. In the tree before on_cpu clears: out of both it would look free to thread_free.
-static void take_over(struct CpuSched *cs, unsigned self, struct CpuSched *peer) {
+// False if another CPU held that queue's lock.
+static bool take_over(struct CpuSched *cs, unsigned self, struct CpuSched *peer) {
+    bool contended = false;
     spin_lock(&cs->lock);
     struct Thread *t;
-    while ((t = steal_from(peer, self, NULL)) != NULL) {
+    while ((t = steal_from(peer, self, &contended)) != NULL) {
         insert_sorted(cs, t);
         __atomic_store_n(&t->on_cpu, false, __ATOMIC_RELEASE);
         if (sched_should_preempt_on_wake(cs, t)) need_resched_set(self);
     }
     spin_unlock(&cs->lock);
+    return !contended;
 }
 
 // From the tick of a CPU that runs a thread: work that waits on a peer which does not come.
 // An idle peer is told, another one each tick. When each has been and none came, and the
 // late one counts as idle, so that its queue moves by no tick of its own, this CPU takes
 // the work itself, busy as it is. True if it did either.
-static bool help_late_peers(struct CpuSched *cs, unsigned self) {
-    u32 idle, late = late_peers(cs, self, &idle), others = 0;
-    for (u32 left = idle & ~late; left; left &= left - 1u) others++;
-    if (!(late & idle)) cs->unheard = 0;
-    else if (cs->unheard++ >= others) {
-        cs->unheard = 0;
+//
+// Who was told is remembered by name: one of them may get a thread itself and be late in
+// its turn, and a number would then stand for another that was not told. One that has been
+// by since is told again. More than one late queue is taken by as many ticks in a row. A
+// look that a held lock spoiled is no answer, and changes nothing.
+static bool help_late_peers(struct CpuSched *cs, unsigned self, u64 now) {
+    struct peer_look l = look_at_peers(cs, self, now);
+    u32 stuck = l.late & l.idle, held = l.unsure & l.idle;
+    cs->asked &= l.idle;
+    if (stuck && !(l.idle & ~(stuck | held | cs->asked))) {
         unsigned i = 0;
-        while (!((late & idle) >> i & 1u)) i++;
-        take_over(cs, self, &g_cpu_sched[i]);
+        while (!(stuck >> i & 1u)) i++;
+        if (take_over(cs, self, &g_cpu_sched[i])) stuck &= ~(1u << i);
+        if (!(stuck | held)) cs->asked = 0;
         return true;
     }
-    return late && sched_notify_idle_peer(late);
+    if (!(stuck | held)) cs->asked = 0;
+    if (!l.late || !sched_notify_idle_peer(l.late | l.unsure | (stuck ? cs->asked : 0u))) return false;
+    if (stuck) cs->asked |= 1u << cs->told;
+    return true;
 }
 
 #ifdef KERNEL_TESTS
@@ -3255,13 +3305,27 @@ bool sched_cpu_has_surplus_for_test(unsigned cpu, bool *contended_out) {
     return surplus;
 }
 
-bool sched_peer_is_late_for_test(void) {
+bool sched_peer_is_late_for_test(u64 now) {
     irq_state_t s = spin_lock_irqsave(NULL);
     unsigned self = smp_cpu_idx_self();
-    u32 idle;
-    bool late = late_peers(&g_cpu_sched[self], self, &idle) != 0u;
+    bool late = look_at_peers(&g_cpu_sched[self], self, now).late != 0u;
     spin_unlock_irqrestore(NULL, s);
     return late;
+}
+
+void sched_told_last_for_test(unsigned cpu) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    g_cpu_sched[smp_cpu_idx_self()].told = cpu;
+    spin_unlock_irqrestore(NULL, s);
+}
+
+void sched_help_late_peers_for_test(u64 now, unsigned held) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    unsigned self = smp_cpu_idx_self();
+    if (held < DTB_MAX_CPUS) spin_lock(&g_cpu_sched[held].lock);
+    (void)help_late_peers(&g_cpu_sched[self], self, now);
+    if (held < DTB_MAX_CPUS) spin_unlock(&g_cpu_sched[held].lock);
+    spin_unlock_irqrestore(NULL, s);
 }
 #endif /* KERNEL_TESTS */
 
@@ -3353,7 +3417,8 @@ void sched_tick(void) {
     // uncharged for as long as it runs: one looping inside a syscall body or
     // under a plain lock, which preempt_check_irq will not preempt. A reader
     // diffing cpu_ns would see that loop as idle, and nothing would end its slice.
-    charge(t, timer_now_ns());
+    u64 now = timer_now_ns();
+    charge(t, now);
 
     // The flag is per-CPU — each CPU's IRQ writes its own slot.
     if (sched_slice_spent(t->slice_remaining)) need_resched_set(cpu);
@@ -3375,7 +3440,7 @@ void sched_tick(void) {
     // in-kernel test phase stays UP-quiescent.
     struct CpuSched *cs = &g_cpu_sched[cpu];
     if (g_sched_notify_enabled && t != cs->idle &&
-        !help_late_peers(cs, cpu) && cpu_has_surplus_for_kick(cs, NULL))
+        !help_late_peers(cs, cpu, now) && cpu_has_surplus_for_kick(cs, NULL))
         (void)sched_notify_idle_peer(0u);
 }
 
