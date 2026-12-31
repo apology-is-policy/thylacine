@@ -146,6 +146,7 @@ unsigned timer_base_walk_for_test(struct Thread **out, unsigned cap,
 // That base's lock, IRQs masked, for a test that must show a path does not take it.
 irq_state_t timer_base_lock_for_test(void);
 void timer_base_unlock_for_test(irq_state_t s);
+bool timer_base_is_free_for_test(void);
 #endif // KERNEL_TESTS
 
 // Tickless idle re-poll backstop (NO_HZ_IDLE; docs/TICKLESS-IDLE.md TI-4e, #299).
@@ -419,6 +420,9 @@ bool sched_cpu_has_surplus_for_test(unsigned cpu, bool *contended_out);
 bool sched_peer_is_late_for_test(u64 now);  // what the tick of the calling CPU would find then
 void sched_help_late_peers_for_test(u64 now, unsigned held);  // and do; `held`'s run lock taken, if a CPU
 void sched_serve_late_for_test(u64 now);  // what a CPU that is awake does for the others' deadlines at that counter value
+void sched_look_at_deadlines_for_test(u64 now);  // and for all of them, its own too
+void sched_hold_queue_for_test(unsigned cpu, bool hold);  // its run lock, taken and let go; IRQs masked
+bool sched_parked_for_test(unsigned cpu);  // its idle sleeps, or is about to and looks at nothing more
 void sched_say_idle_for_test(unsigned cpu, bool idle);  // it counts as idle, or not, until its next switch
 void sched_seen_for_test(unsigned cpu, u64 called, u64 ran);  // when it was called, 0 for not, and last ran
 u64  sched_called_for_test(unsigned cpu);

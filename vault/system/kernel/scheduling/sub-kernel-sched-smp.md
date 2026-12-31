@@ -193,8 +193,7 @@ and each secondary's `per_cpu_main` tail) is one IRQ-masked region:
     mask -> idle_in_wfi = true -> sched() -> [#363 re-check + newidle pull loop]
          -> sample starved -> arm one-shot -> WFI
          -> idle_in_wfi = false -> classify wake source
-         -> re-arm periodic tick -> timerwait_tick() -> serve_late_deadlines()
-         -> charge -> unmask
+         -> re-arm periodic tick -> timerwait_tick() -> charge -> unmask
 
 Four parts of that are load-bearing rather than incidental:
 
@@ -304,17 +303,22 @@ no idle CPU hears; and what lies behind a lock that such a CPU holds.
 
 **Its deadlines are served by whoever is awake** (S29-845). `serve_late_deadlines` reads one word
 of each other CPU's timer base, `earliest`, and where that is more than `SCHED_LATE_NS` (2 ms) past
-expires the base in that CPU's place. It runs at the tick of a CPU that runs a thread, and in the
-idle park behind the CPU's own deadlines, so it wakes nobody for itself. First it notes the late CPU
+expires the base in that CPU's place. It runs in `timerwait_tick`, at every tick and at the end of an
+idle CPU's sleep, so it wakes nobody for itself. First it notes every late CPU
 as called, dated back by those 2 ms so that it counts as staying away at once, and sends the
-interrupt; with the note behind the wake the sleeper would be placed on that same idle CPU. The locks
-of the base and of the Rendez are tried, never waited for. Until then a sleeper with every other CPU
+interrupt. One that somebody called since is dated back all the same (`note_called_before`): its timer
+had called it before. With the notes behind the wakes a sleeper would be placed on that same idle CPU,
+or on another that is as late. The locks of the base and of the Rendez are tried, never waited for.
+From C8b (2026-11-03, one base for each CPU) until then a sleeper with every other CPU
 computing was a hostage: its CPU served it 130 to 190 ms late, came, was the only idle one, and got
 it back. `scheduler.a_long_past_deadline_is_anybodys`, `a_busy_cpu_serves_a_long_past_deadline`,
-`an_idle_cpu_serves_a_long_past_deadline`.
+`an_idle_cpu_serves_a_long_past_deadline`, `no_sleeper_goes_to_a_cpu_that_is_late`.
 
-A CPU that serves a deadline of its own so late gives the sleeper away. `came_late`
-is set when `timerwait_tick` meets a deadline that is more than `SCHED_LATE_NS` past, and
+A CPU that comes late itself gives away what it wakes. `came_late` is set at the head of
+`timerwait_tick`, before anything is woken: by a deadline on its own base that is more than
+`SCHED_LATE_NS` past, or, at the end of a sleep, by a call that old. The second is how it knows of a
+deadline that another CPU has served meanwhile; without it, it took that sleeper back from the peer
+that was just being woken for it (`scheduler.a_cpu_whose_deadline_was_served_came_late`). It
 holds until the next look at the deadlines: `cpu_rests` is false meanwhile, so the woken
 thread goes to an idle peer, and `try_steal` passes over a peer that was called just now. It does
 not ask for that one's mark: one that has come and not looked yet has none

@@ -228,9 +228,10 @@ rendez under all three locks ([[dec-2026-11-03-c8b-timer-bases]]).
 `sched_tick` calls `timerwait_tick` on every fire. That (`timer_base_expire`) reads the base's
 `earliest` with no lock and is usually done. Past that it wakes expired
 sleepers **one at a time**: each iteration takes the base's lock, finds
-one expired entry, takes its `r->lock`, unlinks, wakes on a hit, and drops
-both before the next, so a burst of simultaneous timeouts cannot stall a
-sleeper leaving that base behind one long hold (the P5-tsleep F6 fix).
+one expired entry, takes its `r->lock`, unlinks, drops the base's lock, and
+wakes on a hit under `r->lock` alone, so a burst of simultaneous timeouts
+cannot stall a sleeper leaving that base behind one long hold (the P5-tsleep
+F6 fix), nor a wake that takes long the CPU whose base it is.
 `now` is sampled once so the set this pass wakes is fixed and the loop
 terminates.
 

@@ -986,9 +986,9 @@ Spec action ↔ impl mapping:
 | `Commit` | `kernel/sched.c::tsleep_common()` loop body | The cond-first-then-deadline evaluation + the enqueue (`timer_base_link` + `r->waiter` + `SLEEPING`). Both first entry and every resume. Under `r->lock`, so not while the tick holds it. |
 | `Wakeup` | `kernel/sched.c::wakeup()` → `wake_rendez_waiter(…, false)` | `r->lock` alone. The entry stays; `pc` goes to `woken`. |
 | `TickPick` | `kernel/sched.c::timer_base_expire()` | Under the base's lock: the first expired entry not `on_cpu`, and its `rendez_blocked_on`. The model has no `on_cpu`: it may pick any expired entry, a superset. |
-| `TickLock` | `kernel/sched.c::timer_base_expire()` | Takes `r->lock`, then `timer_base_unlink`. |
-| `TickLetGo` | `kernel/sched.c::timer_base_expire()`, `mine` NULL | Another CPU than the base's own finds `r->lock` held: the entry stays, for a later look. |
-| `TickFire` | `kernel/sched.c::timer_base_expire()` → `wake_rendez_waiter(…, true)` | The `state==SLEEPING && r->waiter==t` re-check, the wake on a hit, both locks dropped. On a stale entry, nothing. |
+| `TickLock` | `kernel/sched.c::timer_base_expire()` | Takes `r->lock`, then `timer_base_unlink`, and drops the base's lock. In `"rlock"` the model holds nothing of the base either: with the mark clear, `OwnerLeave` runs. |
+| `TickLetGo` | `kernel/sched.c::timer_base_expire()`, not its `own` base | Another CPU than the base's own finds `r->lock` held: the entry stays, for a later look. |
+| `TickFire` | `kernel/sched.c::timer_base_expire()` → `wake_rendez_waiter(…, true)` | The `state==SLEEPING && r->waiter==t` re-check, the wake on a hit, under `r->lock` alone, which is dropped then. On a stale entry, nothing. |
 | `OwnerLeave` | `kernel/sched.c::tsleep_common()` resume path | `timer_base_leave`, then the clear of `rendez_blocked_on`. A set mark takes the base's lock, so a tick holding it blocks this; a clear mark takes no lock. |
 | `SetCond` / `AdvanceTime` | the producer's cond mutation / the monotonic counter | Environment actions — not kernel code. |
 | `BUGGY_OWNER_KEEPS` | (none — every way out of `tsleep_common` is off the base, and an extinction at the exit says so) | |
@@ -2969,7 +2969,7 @@ A sibling of `sched_rebalance.tla`, whose fairness on `Dispatch` says that a kic
 virtual CPU that its host does not run does not. `docs/TICKLESS-IDLE.md` 9.12.
 
 - `where[t]` ↔ the run tree that holds waiting thread `t`; `N` while it runs; `N + 1 + p` while it lies on
-  CPU `p`'s timer base with its deadline long past. Two threads.
+  CPU `p`'s timer base with its deadline long past, whether `p` never comes or is late. Two threads.
 - `marked` ↔ the peers' `idle_in_wfi`. `called[p]` ↔ `CpuSched.called` as an age: 0 is 0; 3 is over
   `SCHED_CALL_NS`; 1 and 2 are less, and 2 will be over it at the next tick.
 - `Tick` ↔ `sched_tick`'s tail, `!help_late_peers(cs, cpu, now) && cpu_has_surplus_for_kick(cs, NULL)`,
@@ -2981,25 +2981,31 @@ virtual CPU that its host does not run does not. `docs/TICKLESS-IDLE.md` 9.12.
   marks itself again (`mark_idle`) and parks (`sched_idle_park` looks at every queue first).
 - `Turn` ↔ the busy CPU's slice ends (`sched_slice.tla`). `Wake` ↔ `select_idle_target`: one that nobody
   called, or, from a late waker, one that was called just now.
-- `Serve` ↔ `serve_late_deadlines`: `first_call` of the CPU that let the deadline pass, dated back by
-  `SCHED_LATE_NS` and so `3` at once, then `timer_base_expire` and `select_idle_target`.
+- `Serve` ↔ `serve_late_deadlines`: `first_call` of the CPU that let the deadline pass, or
+  `note_called_before` if somebody called it already. Dated back by `SCHED_LATE_NS`, that is `3` at
+  once. Then `timer_base_expire` and `select_idle_target`.
 - `Deaf` ↔ the virtual CPUs that the host does not run; `Held` ↔ those of them whose current is a
   thread, which are not marked idle, have an old `CpuSched.ran` and are not taken from.
 - `owing` and `ticks` are the model's own: who was called and has not been by since, and how long it took.
 
 Not modelled: a look that meets a held lock, which finds nothing there and changes nothing, since
 nothing is remembered of it (`scheduler.a_held_lock_costs_a_look_alone`); a called CPU that finds
-every lock held and rests over a waiting thread, which is called again; and a called CPU that came
-late itself and passes over one that was called just now (`try_steal`), which looks again in 4 ms.
+every lock held and rests over a waiting thread, which is called again; a called CPU that came
+late itself and passes over one that was called just now (`try_steal`), which looks again in 4 ms;
+and a CPU that has served its deadlines and rests again between the look at its base and the note.
+It counts as one that does not come until its interrupt, which is on its way, and then looks
+at every queue.
 
 Bug classes: `buggy_calls_again` (a deaf neighbour is called for ever, `SoonTold`) and
 `buggy_own_only` (a tick asks about its own queue alone, `Fetched`), both the kernel until 2026-12-31;
 `buggy_nobody_takes` (`Fetched`), `buggy_takes_first`, `buggy_hasty` (`LastResort`) and `buggy_places`
 (`LeftAlone`), each one rule left out; `buggy_keeps` (`LastResort`), a call that outlives the marking;
-`buggy_own_deadlines` (`Fetched`), the kernel until 2026-12-31: a sleeper waits for the CPU it lies on.
+`buggy_own_deadlines` (`Fetched`), the kernel from 2026-11-03 (C8b, a timer base for each CPU) to
+2026-12-31: a sleeper waits for the CPU it lies on.
 
-TLC (2026-12-31): the three clean cfgs hold, 3,154, 770 and 1,879 distinct states (`sched_deaf`,
-`_held`, `_all`); each of the seven buggy ones violates what its first lines say.
+TLC (2026-12-31) over the form without `Serve`: the three clean cfgs hold, 3,154, 770 and 1,879
+distinct states (`sched_deaf`, `_held`, `_all`); each of the seven buggy ones violates what its first
+lines say. NOT RUN YET over the form with it, nor over `tsleep.tla` with `TickLetGo`.
 
 ## sched_call.tla — who may be passed over because it was called (S29-841, 2026-12-31)
 

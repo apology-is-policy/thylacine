@@ -126,7 +126,7 @@ dispatched -- does two things:
 
 ```
 timer_arm_this_cpu()    // restore the 1 kHz periodic tick
-timerwait_tick()        // service any passed deadline explicitly
+timerwait_tick(..)      // service any passed deadline explicitly, another CPU's too (9.12)
 ```
 
 Both are load-bearing, and the TI-2 impl surfaced *why* the naive "just let the
@@ -160,7 +160,8 @@ unmask -- a placed thread never runs un-ticked.
 Each CPU independently goes tickless when *its* idle thread is selected, and
 covers its own timer base only (ARCHITECTURE.md 8.8). A sleeper links on the CPU
 it runs on, which then goes on to idle with that deadline in its base, so no
-other CPU owes it a wake. The exception is a secondary with no armed tick, which
+other CPU arms its timer for it. One that is awake wakes the sleeper all the same
+when that CPU is over 2 ms late for it (`serve_late_deadlines`, 9.12). The exception is a secondary with no armed tick, which
 links on cpu0's base and kicks cpu0, whose next park reads the new head.
 
 ---
@@ -190,8 +191,8 @@ wfi
 sched_set_idle_in_wfi(false)
 // --- wake-to-running restore (new; section 3.3) ---
 timer_arm_this_cpu()               // periodic, before any placed work runs (I-17)
-timerwait_tick()                   // service the deadline (the deassert covers it)
-serve_late_deadlines()             // and what another CPU has long let pass (9.12)
+timerwait_tick(..)                 // service the deadline (the deassert covers it), and before
+                                   // it what another CPU has long let pass (9.12)
 // --------------------------------------------------
 spin_unlock_irqrestore(NULL, s)
 ```
@@ -722,8 +723,8 @@ CPU's queue alone, so that a thread placed on a deaf CPU, or queued behind the o
 runs, was known to nobody who could act.
 
 **What is known of a CPU is kept with that CPU** (S29-841). It is two times. `called` is when
-another CPU first called it since it marked itself idle, and `ran` is its last tick or the
-end of its last sleep. Whoever calls an idle CPU, because it placed a thread there or has
+another CPU first called it since it marked itself idle (or its own timer did, for a deadline:
+below), and `ran` is its last tick or the end of its last sleep. Whoever calls an idle CPU, because it placed a thread there or has
 work of its own, writes `called` and then sends the interrupt. Only the marking clears it,
 and that comes before the CPU looks at the queues. So a CPU that sleeps and was called has
 an interrupt on its way (`specs/sched_call.tla`), and two things follow. Nobody has to call
@@ -764,27 +765,35 @@ memory outlives what it is about (S29-838, S29-840, S29-841).
 
 **Its deadlines** (S29-845). A sleeper lies on the timer base of the CPU that it fell asleep on,
 and that CPU's timer serves it. A CPU that its host does not run serves it when the host lets it,
-130 to 190 ms late on the Pi with one CPU held. Until 2026-12-31 nobody else could, and the sleeper
-stayed there: with every other CPU computing, a round of a thousand sleeps had about fifty such
-wakes. Moving the sleeper to a busy CPU at each late wake halved the rounds that had any, and no
+130 to 190 ms late on the Pi with one CPU held. Nobody else could, and the sleeper stayed there: with
+every other CPU computing, a round of a thousand sleeps had about fifty such wakes. That came with
+the timer base of each CPU (C8b, 2026-11-03). Before it one list held all the sleepers, every CPU's
+tick walked it, and every idle CPU set its timer for the nearest deadline of all, at the price of one
+lock for everybody. Moving the sleeper to a busy CPU at each late wake halved the rounds that had any, and no
 more. The late CPU has come when it does that. It marks itself idle, is the only idle one, and gets
 the sleeper back at its next wake, until the host stops it again.
 
 So a deadline is no CPU's alone (`serve_late_deadlines`). When the earliest one of a CPU is more
 than two ticks past (`SCHED_LATE_NS`), whoever is awake wakes everybody there whose time has
-come: a CPU that runs a thread at its tick, and one whose sleep has ended before it goes on. That
-costs a look at one word of each other CPU, and no wake of its own. While any CPU runs a thread,
-a sleeper is 3 ms late at most because of its CPU. In a guest at rest it is late until any
-other CPU wakes next.
+come, at its tick or at the end of its sleep. That costs a look at one word of each other CPU, and no
+wake of its own. While any CPU runs a thread, a sleeper is woken 3 ms late at most because of its CPU.
+Then it waits for its turn as any thread does: where every CPU that is run computes, for up to what is
+left of a slice. In a guest at rest it is late until any other CPU wakes next.
 
-The CPU that let the deadline pass was called by its own timer then. That is noted as any call is,
-and an interrupt is sent with it, so that nothing is placed there until it has come: the note comes
-first, or the sleeper would go straight back. The two locks on the way, of the other CPU's base and
-of the sleeper's Rendez, are only tried. The CPU that holds one may be the very one that is not run,
-and what is left is found at the next look.
+The CPU that let the deadline pass was called by its own timer then. That is noted as a call that is
+2 ms old, over any later one, and an interrupt is sent with the first, so that nothing is placed there
+until it has come. The two locks on the way, of the other CPU's base and of the sleeper's Rendez, are
+only tried. The CPU that holds one may be the very one that is not run, and what is left is found at
+the next look. The lock of the base is let go before the wake, which sends an interrupt: a host may
+stop the server there, and the late CPU, come at last, would wait for that.
 
-A CPU that comes late for a deadline all the same gives the sleeper away: it has `came_late` until
-its next look at its deadlines. It does not count as at rest, so the thread goes to an idle peer.
+Each look has one order. First the CPU finds out whether it is late itself. Then it notes every other
+one that is, then it wakes their sleepers, and at last its own. So no sleeper of a late CPU, this one's
+included, goes to another that is as late.
+
+A CPU that comes late all the same gives the sleeper away: it has `came_late` until its next look. One
+of its own deadlines is long past then, or another CPU has served that one and called this one 2 ms ago
+or more, by the note. It does not count as at rest, so what it wakes goes to an idle peer.
 And until that look it takes nothing from a CPU that was called just now. Before, it gave the thread
 to an idle peer, went idle itself, and its own look for work took the thread back before the peer
 had come: 235 of 248 late wakes on the Pi with one CPU held ended so, 12 on the peer. It does not ask
@@ -807,7 +816,8 @@ stops that CPU again, a busy one serves the next deadline.
   busy CPU takes from those alone: the queue moves by its own CPU's ticks when the host runs
   that CPU.
 - A sleeper whose CPU was stopped while it held the lock of its timer base, or whoever holds that
-  of its Rendez.
+  of its Rendez: also a CPU that was serving it. And one whose CPU was stopped before it had
+  switched away from it (`on_cpu`): nobody else has its registers.
 - A CPU that was called, while the host stops the one that called it between the note and the
   interrupt. Others pass it over, and it sleeps on until that one runs again or its own next
   look. (The kernel itself does not switch there: IRQs are masked from the one to the other.)

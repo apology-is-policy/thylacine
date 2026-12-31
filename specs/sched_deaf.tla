@@ -17,10 +17,11 @@
 (* called, a while ago, and a thread still waits on one of them, Busy takes   *)
 (* that queue into its own, where each thread gets its turn.                  *)
 (*                                                                         *)
-(* A few may also have fallen asleep on a peer that does not come since, with *)
-(* deadlines that are long past. Busy's tick serves those (Serve), and counts *)
-(* that peer as called since then, by its own timer. A deadline that its own  *)
-(* CPU serves is a Wake like any other.                                      *)
+(* A few may also have fallen asleep on a peer, with deadlines that are long  *)
+(* past: it does not come since, or comes late. Busy's tick serves those      *)
+(* (Serve), and counts that peer as called since then, by its own timer,      *)
+(* whoever called it later. A deadline that its own CPU serves is a Wake like *)
+(* any other, and one that hears serves its own in the end.                   *)
 (*                                                                         *)
 (* No step depends on when Busy's tick came before, but SoonTold, which       *)
 (* counts them: a host that stops Busy between any two ticks changes nothing. *)
@@ -86,7 +87,7 @@ Queue(p) == {t \in Threads : where[t] = p}
 First(S) == CHOOSE p \in S : \A q \in S : p <= q
 
 Init ==
-    /\ where \in [Threads -> CPUs \cup {N + 1 + p : p \in Deaf}]
+    /\ where \in [Threads -> CPUs \cup {N + 1 + p : p \in Peers}]
     /\ marked = Peers \ Held
     \* The CPU of a thread was called when that was placed, or has queued it itself: one that
     \* its host stopped there has a thread that nobody called it for.
@@ -158,10 +159,12 @@ Turn(t) ==
     /\ ticks' = [ticks EXCEPT ![t] = 0]
     /\ UNCHANGED <<marked, called, coming, owing>>
 
+Overdue(t) == where[t] > N /\ where[t] - N - 1 \notin Deaf
+
 \* On the waker's own CPU, or on an idle peer that nobody called. A waker that is late with
 \* more sleepers than there are such takes one that was called just now.
 Wake(t) ==
-    /\ where[t] = N
+    /\ where[t] = N \/ Overdue(t)
     /\ \/ /\ where' = [where EXCEPT ![t] = Busy]
           /\ UNCHANGED <<called, coming, owing>>
        \/ \E p \in marked :
@@ -172,22 +175,24 @@ Wake(t) ==
             /\ owing' = owing \cup {p}
     /\ UNCHANGED <<marked, ticks>>
 
-\* A sleeper of a peer that let its deadline pass, served by Busy. The note comes first: that
-\* peer does not get it.
+\* A sleeper of a peer that let its deadline pass, served by Busy. The note comes first, and
+\* over whatever was noted since: that peer does not get it. One that hears comes, and is by
+\* then taken for one that does not.
 Serve(t) ==
     /\ where[t] > N /\ ~BUGGY_OWN_DEADLINES
     /\ LET p == where[t] - N - 1
-           c == IF p \in marked /\ called[p] = 0 THEN [called EXCEPT ![p] = 3] ELSE called
+           c == IF p \in marked \/ called[p] # 0 THEN [called EXCEPT ![p] = 3] ELSE called
            o == owing \cup ({p} \cap marked)
+           h == coming \cup (({p} \cap marked) \ Deaf)
        IN \/ /\ where' = [where EXCEPT ![t] = Busy]
              /\ called' = c
              /\ owing' = o
-             /\ UNCHANGED coming
+             /\ coming' = h
           \/ \E q \in marked :
                /\ c[q] # 3
                /\ where' = [where EXCEPT ![t] = q]
                /\ called' = [c EXCEPT ![q] = IF c[q] = 0 THEN 1 ELSE c[q]]
-               /\ coming' = coming \cup ({q} \ Deaf)
+               /\ coming' = h \cup ({q} \ Deaf)
                /\ owing' = o \cup {q}
     /\ UNCHANGED <<marked, ticks>>
 
@@ -198,7 +203,7 @@ Next == \/ Tick
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(Tick)
-    /\ \A t \in Threads : WF_vars(Turn(t)) /\ WF_vars(Serve(t))
+    /\ \A t \in Threads : WF_vars(Turn(t)) /\ WF_vars(Serve(t)) /\ WF_vars(Overdue(t) /\ Wake(t))
     /\ \A p \in Peers : WF_vars(Rest(p))
     /\ \A p \in Peers : \A t \in Threads : WF_vars(Come(p, t))
 

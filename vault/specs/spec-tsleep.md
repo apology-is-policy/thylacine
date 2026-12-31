@@ -65,7 +65,7 @@ tick's section is not atomic against it. `OwnerLeave` is the resume path.
 Two impl properties sit *beneath* the abstraction and are prose-argued:
 
 - `timer_base_expire` wakes **one at a time**, releasing the base's lock
-  between wakes, so a burst of simultaneous timeouts cannot stall a
+  before each wake, so a burst of simultaneous timeouts cannot stall a
   sleeper leaving that base behind one long hold. The batching is a
   scheduling concern the model does not see.
 - The `on_cpu` filter — an expired entry whose owner runs elsewhere or is

@@ -114,6 +114,14 @@ waits for the host again. All the cures before this one looked at where a thread
 a late wake. The wake itself was late because one CPU alone could serve it. Now whoever is
 awake serves a deadline that is long past, and the first cure is gone again.
 
+It is a regression, and mine to have said otherwise at first: until C8b gave each CPU its own
+timer base (2026-11-03) every CPU's tick walked one list of all the sleepers. The fifth review found
+that, and in the cure one thing that had to change and some smaller ones. The server held the late CPU's own
+lock while it sent an interrupt. A CPU that was late itself could swap sleepers with another that was
+as late. And a CPU whose deadline was served for it did not know that it had been late, and took the
+sleeper back from the peer that was just being woken. Now each look finds out first who is late, this
+CPU included, and wakes behind that.
+
 **Checked:** the suite on the Pi, 3,591 of 3,595 with four skips, and twenty-five planted faults, each
 red in its own test, over the form that the fourth review saw; every state of both models by TLC. What
 ran over its cures is in the commits that follow.

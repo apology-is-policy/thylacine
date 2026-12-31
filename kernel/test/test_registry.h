@@ -146,6 +146,8 @@ void test_sched_a_cpu_that_comes_is_seen_to(void);
 void test_sched_a_long_past_deadline_is_anybodys(void);
 void test_sched_a_busy_cpu_serves_a_long_past_deadline(void);
 void test_sched_an_idle_cpu_serves_a_long_past_deadline(void);
+void test_sched_no_sleeper_goes_to_a_cpu_that_is_late(void);
+void test_sched_a_cpu_whose_deadline_was_served_came_late(void);
 void test_sched_capacity_normalize_synthetic_dtb(void);
 void test_sched_place_by_capacity_synthetic_dtb(void);
 void test_sched_select_target_cpu_homogeneous_is_prev(void);

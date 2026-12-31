@@ -30,7 +30,7 @@ peers in `Deaf`.
 
 One CPU runs a thread that never stops. Two more wait, in its queue or in a peer's,
 run, sleep, and are placed again on it or on a peer that is marked idle. Each may also have
-fallen asleep on a deaf peer, with its deadline long past now. That a peer was
+fallen asleep on a peer, a deaf one or one that is late, with its deadline long past now. That a peer was
 called is noted with the peer, by whoever called it: the one that placed a thread, the
 tick, or any other CPU. The note goes when the peer marks itself again. The re-poll is
 left out, as in the siblings: what holds here holds however long an idle CPU sleeps.
@@ -53,8 +53,8 @@ two ticks is one of the behaviours already.
 - **`LeftAlone`** -- in the end no thread is placed on a deaf peer any more. Without it each
   wake goes there and waits its ticks again.
 
-`calls_again`, `own_only` and `own_deadlines` are the kernel as it was until 2026-12-31. The form between
-that and this one kept who was told with the CPU that told, and had four buggy cfgs of its
+`calls_again` and `own_only` are the kernel as it was until 2026-12-31, and `own_deadlines` as it was from
+2026-11-03 (C8b, a timer base for each CPU) until then. The form between that and this one kept who was told with the CPU that told, and had four buggy cfgs of its
 own; what they said cannot be said of a note that is the peer's.
 
 ## Impl correspondence
@@ -63,7 +63,7 @@ own; what they said cannot be said of a note that is the peer's.
 CPU's own queue. `called` is `CpuSched.called`, as an age in three steps. `Takes` is
 `take_over`. `Come` is the called CPU's `sched()` with its `try_steal`, which asks every
 queue, and `Rest` its next park with `mark_idle`. `Wake` is `select_idle_target` with any choice
-it could make. `Serve` is `serve_late_deadlines`. `Turn` is the busy CPU's own slice ([[spec-sched-slice]]). That a call never
+it could make. `Serve` is `serve_late_deadlines`, whose note goes over any call of later than that. `Turn` is the busy CPU's own slice ([[spec-sched-slice]]). That a call never
 outlives its interrupt is [[spec-sched-call]]'s.
 
 A thread that a deaf CPU runs, as its current, is in no queue and is not modelled: no

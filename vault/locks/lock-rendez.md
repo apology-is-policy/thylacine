@@ -6,7 +6,7 @@ kind: spin-irqsave (irqsave at the wakeup entry; nested under wait_lock on the s
 guards: "r->waiter, and the atomicity of {evaluate cond, register the sleeper, transition to SLEEPING} against {make cond true, clear the waiter, transition to RUNNABLE}"
 orders-before: [lock-runq]
 created: 2026-08-01
-updated: 2026-08-01
+updated: 2026-12-31
 ---
 ## Discipline
 
@@ -29,10 +29,13 @@ consumer's `cond`, and the lock cannot help it.
 
 ## Held across
 
-- The `on_cpu` spin in `wake_rendez_waiter` and the `ready()` that
-  follows. `wakeup` holds this lock alone; only the tick's wake runs
-  under [[lock-timerwait]] too, and it filters `on_cpu` first, so no spin
-  stalls a tick.
+- The `on_cpu` spin in `wake_rendez_waiter`, not the `ready()` that
+  follows: it lets go of this lock in between. `ready()` may send an IPI,
+  where a host may stop the waker's CPU, and the thread, run by the CPU
+  that was called, needs this lock to leave its sleep. Between the two it is
+  RUNNABLE and in no queue, and no other waker finds it. The tick filters
+  `on_cpu` first, so no spin stalls it, and wakes without
+  [[lock-timerwait]].
 - Never across `sched()`. The sleeper drops it (and `wait_lock`) before
   yielding.
 
