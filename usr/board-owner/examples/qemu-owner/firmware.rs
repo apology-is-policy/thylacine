@@ -374,6 +374,12 @@ mod tests {
             assert!(!board_owner::own_pool(&mut channel(Scenario(Some((When::After(3), then)))), &mut w));
             assert_eq!(w.wrote, ["record", "READY", "SAME", "back"]);
         }
+        // The highest rate and nothing else.
+        let mut c = channel(Scenario(Some((When::After(1), Then::Faster))));
+        let (mut a, mut b) = (POOL_QUERY, POOL_QUERY);
+        assert_eq!((c.ask(&mut a), c.ask(&mut b)), (Ok(()), Ok(())));
+        let unlike: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+        assert_eq!((unlike, a[25], a[29], b[29]), (vec![29], 0x30004, 500_000_000, 600_000_000));
     }
 
     /// Over the owner that a board gets.
