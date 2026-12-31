@@ -224,9 +224,10 @@ and **this is a prerequisite that is not met yet**. What there is:
   where this driver's floor comes from; the floor is needed at 500 MHz already. For the first starts the core stays at 500 besides: no `hdmi_enable_4kp60`,
   which makes it 550, and no `core_freq` or `gpu_freq` above it.
 - **Where the rate most likely comes from** (2026-12-31). The unit's Linux said 100,000,003 Hz, which is 750,000,023 / 7.5 to the hertz, and 750,000,023 is what `plld_per` has on
-  a published Pi 4 (Saenz Julienne, linux-kernel, 2021-02-25, `2102.3/01380`). That board divides the same tap by 5.00390625 and has 149,882,908 Hz at its slot. The core's clock hangs at another PLL there
-  (`pllc_core0` / 2). So the rate would be a tap of PLLD with a divider of the slot's own, which the firmware sets. This is read off another board and under Linux, and not at the handoff. The
-  unit's `clk_parent` would say more, and it is what Linux has noted as the parent.
+  a published Pi 4 (Saenz Julienne, linux-kernel, 2021-02-25, `2102.3/01380`, and `01381` for 100 MHz as the firmware's own rate). For an experiment that board divides the same tap by
+  5.00390625, and its slot has 149,882,908 Hz. The core's clock hangs at another PLL there (`pllc_core0` / 2). So the rate would be a tap of PLLD with a divider of the slot's own, which the firmware sets. At
+  7.5 single periods may be 7 or 8 of the tap's, 93.75 to 107.14 MHz (Astra). This is read off another board and under Linux, and not at the handoff. The unit's `clk_parent` would say more, though it is only what Linux has
+  noted as the parent, and so would the lowest and the highest rate that the firmware says it supports for this clock (Astra's `uconsole-emmc2.py --limits`, 118f69cd9). Both are still to be asked.
 
 **None of that is a bound** (Astra, 2135). The divider alone can be set anew, and the parent stays as it is: 1281/256 in the place of 1920/256 makes 149,882,908 Hz of the unit's own tap, and when that lasts 10 ms between two
 answers, both say 100,000,003. A wider pair is no way out, for L = 71 MHz takes no even d above 354, and that rate needs 376. Nothing says that the firmware does such a
