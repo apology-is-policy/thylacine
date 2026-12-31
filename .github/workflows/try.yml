@@ -1,0 +1,43 @@
+# THROWAWAY: not to land. Start 1 as it lies on the card, with what the monitor shows. .try/archive.cpio is the archive; .try/thylacine.bin the kernel of the card, where it is built already.
+name: leda-kernel
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  start:
+    name: start1-${{ matrix.g.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        g:
+          - {name: word, fault: ''}
+          - {name: plain, fault: ''}
+          - {name: none, fault: ''}
+          - {name: screen, fault: screen_of_qemu}
+          - {name: refused, fault: screen_of_qemu}
+          - {name: lost, fault: screen_of_qemu}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: q112, path: '${{ runner.temp }}', run-id: 52213717796, github-token: '${{ github.token }}'}
+      - run: |
+          for i in 1 2 3 4 5 6 7 8; do wget -qO key.asc --timeout=20 https://apt.llvm.org/llvm-snapshot.gpg.key || true; grep -q 'BEGIN PGP PUBLIC KEY' key.asc && break; echo "no key at try $i, $(wc -c < key.asc) bytes"; sleep 15; done; sudo cp key.asc /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang-22 lld-22 llvm-22 device-tree-compiler libpixman-1-0 libfdt1 libglib2.0-0t64 > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          tar xzf "$RUNNER_TEMP/q112.tgz" -C "$RUNNER_TEMP"; export THYLACINE_QEMU="$RUNNER_TEMP/q112/bin/qemu-system-aarch64"; $THYLACINE_QEMU --version | head -n 1 | sed 's/^/SUMMARY /'
+          L=/usr/lib/llvm-22; export LLVM_PREFIX=$L; mkdir build; K=.try/thylacine.bin
+          if [ -n '${{ matrix.g.fault }}' ] || [ ! -e $K ]; then K=build/kernel/thylacine.bin
+            cmake -S . -B build/kernel -DCMAKE_TOOLCHAIN_FILE=$PWD/cmake/Toolchain-aarch64-thylacine.cmake -DLLVM_PREFIX=$L -DLLD_PREFIX=$L -DCMAKE_BUILD_TYPE=Release -DTHYLACINE_SANITIZE= -DKERNEL_TESTS=OFF -DTHYLACINE_NO_TICKLESS=OFF -DTHYLACINE_FAULT_TEST=${{ matrix.g.fault }} > build/cfg 2>&1 || { tail -n 20 build/cfg; exit 1; }
+            cmake --build build/kernel -j4 > build/make 2>&1 || { grep -E 'error|undefined' build/make | head -n 20; exit 1; }
+            tools/regen-halls-symtab.sh build/kernel > build/sym 2>&1 || { tail -n 12 build/sym; exit 1; }; fi
+          sha256sum $K .try/archive.cpio | sed 's/^/SUMMARY /'
+          rc=0; m=${{ matrix.g.name }}; python3 .try/rehearse-start1.py . $K .try/archive.cpio out $m > said 2>&1 || rc=$?
+          tail -n 2 said | sed 's/^/SUMMARY /'; echo "::group::$m"; cat -v said; echo "-- serial"; cat -v out/timed; tail -n 5 out/qemu; if [ -s out/picture.txt ]; then echo "PICTURE $m"; cat out/picture.txt; echo "PICTURE END"; fi; echo "::endgroup::"; exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'start1-${{ matrix.g.name }}', path: out, retention-days: 7, if-no-files-found: ignore}
