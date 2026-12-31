@@ -1482,7 +1482,10 @@ hold under *arbitrary* placement — so any `select_target_cpu` / `balance()` po
   prosecutors found independently: a CPU that left the idle-loop body but is now
   *running stolen work* looked idle to `sched_notify_idle_peer`, so peers
   mis-routed wake-IPIs to it and skipped a genuinely-idle peer (an I-8 / I-17
-  latency/fairness leak).
+  latency/fairness leak). It is for PEERS. Whether the CPU that wakes a thread is
+  itself at rest, and so runs it, is asked of its current thread and its queue
+  (`cpu_rests`): the flag is cleared when the WFI ends, ahead of the deadline or the
+  interrupt that ended it.
 - **The steal/pick invariant is loud.** `try_steal` / `pick_next` ASSERT
   `state==RUNNABLE && !on_cpu` on every victim, making the load-bearing "a run tree
   only ever holds `on_cpu==false` threads" invariant fail-stop instead of

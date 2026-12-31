@@ -31,12 +31,14 @@ Liveness: TLC-clean at `Threads = {t1, t2}, CPUs = {c1}, MaxIPIs = 1` — 23 dis
 | `scheduler.cfg`              | safety-only             | `Invariants`          | clean (3T × 2C) | 15840 |
 | `scheduler_liveness.cfg`     | Spec_Live + SF          | `Invariants` + `LatencyBound` | clean (2T × 1C) | 23 |
 | `scheduler_liveness_wfi.cfg` (P3-G; P4-Ic6-cfg) | Spec_Live_Wfi + SF on WFI path | `Invariants` + `LatencyBound` | clean (1T × 2C) | 1008 |
+| `scheduler_liveness_busy.cfg` (S29-831) | Spec_Live_Busy, one CPU busy for good | `Invariants` + `LatencyBound` | clean (2T × 2C) | 102 |
 | `scheduler_liveness_hwake.cfg` (P4-Ic6-spec) | Spec_Live_Hwake + SF on Wake | `Invariants` + `LatencyBound` + `HardwareWakeProgress` | clean (2T × 1C) | 23 |
 | `scheduler_buggy.cfg`        | `BUGGY = TRUE`          | `NoMissedWakeup`     | violation (depth 6) | 101 |
 | `scheduler_buggy_steal.cfg`  | `BUGGY_STEAL = TRUE`    | `NoDoubleEnqueue`    | violation (depth 4) | 40 |
 | `scheduler_buggy_ipi.cfg`    | `BUGGY_IPI_ORDER = TRUE`| `IPIOrdering`        | violation (depth 6) | 442 |
 | `scheduler_buggy_starve.cfg` | Spec (no fairness)      | `LatencyBound`       | stuttering (depth 3) | 23 |
 | `scheduler_buggy_wfi.cfg` (P3-G) | Spec_Live (no WFI fairness) | `LatencyBound` | stuttering (depth ~16) | 3888 |
+| `scheduler_buggy_busy.cfg` (S29-831) | Spec_Live_Busy_Untold (no peer is told) | `LatencyBound` | violation | 14 |
 | `scheduler_buggy_hwake.cfg` (P4-Ic6-spec) | Spec_Live (no SF on Wake) | `HardwareWakeProgress` | stuttering (depth 4) | 23 |
 
 | Spec action | Source location | Notes |
