@@ -38,6 +38,8 @@ on test branches until the checks below have passed.
 | --- | --- | --- |
 | Joey to Warden, both card disks | `card-notice=3,4` | 3 reads, 4 writes |
 | Private board-read to comparison Warden | `card-notice=none` | None |
+| Private board-write to write Warden | `card-notice=3,4` | 3 reads, 4 writes |
+| Write Warden to cardfs | `notice=3` after the two EMC2 words | 3 writes |
 | Query or other storage | None | None |
 | Warden to installed cardfs | `notice=3` after the two slot words | 3 writes |
 | Warden to Lictor, initial and restart | `notice=3` after the restart marker if present | 3 reads |
@@ -92,8 +94,15 @@ restart. The compositor spawn starts tapestryd, which gets neither end.
 Only cardfs receives a writer at spawn. Keep its extra descriptor separate
 from stdin, stdout, stderr and the owner's record pipe. Reserve it for
 the entire process lifetime. Cardfs never operates on it. No writable
-publication if required setup fails. No physical query, comparison
-or other disk profile arms the notice.
+publication if required setup fails. The physical query and read comparison leave it unarmed.
+
+For the section 13 RAM write comparison PID 1 keeps the reader and
+drops its writer at spawn. There is no Lictor. Require two other,
+distinct pipes on Warden stdin and stdout. Drop the Warden notice
+writer immediately after the STAYING attempt. The report pipe stays
+open for WRITE. See [the write comparison](BOARD-CARD-WARDEN.md).
+The notice can end normally when cardfs closes at the end of the run.
+An early end during use disqualifies the comparison.
 
 The additional cardfs word and `read-only` exclude each other.
 Cardfs checks that a reader exists before its first register access.
