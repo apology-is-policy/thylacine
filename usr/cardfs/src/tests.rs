@@ -828,7 +828,9 @@ fn it_is_told_the_rate_and_the_voltage() {
         "emmc2-hz=200000-+300000", "emmc2-hz= 200000-300000", "emmc2-hz=200000-300000 ", "emmc2-hz=200000--300000", "emmc2-hz=200000-300000-", "emmc2-hz=200000-300000-400000", "emmc2-hz=200_000-300_000",
         "emmc2-hz=200000-4294967296", "emmc2-hz=4295167296-4295167297", "emmc2-hz=200000-18446744073709751616", "emmc2-hz=0x30d400-0x30d401", "emmc2-hz=emmc2-hz=200000-300000", "EMMC2-HZ=200000-300000", "200000-300000", volts]
     {
-        assert!(told(&[rate, volts]).is_err(), "{rate}");
+        // As one that only reads: two different rates are refused to a writer, whatever else is wrong with them.
+        assert_eq!(told(&[rate, volts, "read-only"]), Err("the rate of the controller's clock is not one"), "{rate}");
+        assert!(told(&[rate, volts]).is_err() && told(&[rate, volts, "notice=3"]).is_err(), "{rate}");
     }
     let rate = "emmc2-hz=100000000-100000000";
     for word in ["", "read-write", "read-only ", "Read-only", "notice", "notice=", "notice=4", "notice=3 ", "notice=03", "notice=3,4", volts, rate] {
