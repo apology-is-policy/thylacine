@@ -2340,7 +2340,7 @@ mod tests {
         let f = Face::parse(cornucopia::SUBSET_TTF).expect("the subset parses");
         let atlas = cornucopia::Atlas::for_advance(cornucopia::DEFAULT_ADVANCE);
         let mut n = 0;
-        for cp in 0u32..0x2600 {
+        for cp in 0u32..0x20000 {
             let Some(ch) = char::from_u32(cp) else { continue };
             if atlas.glyph(ch).is_none() {
                 continue;
@@ -2348,7 +2348,7 @@ mod tests {
             assert!(f.has(ch), "U+{cp:04X} is baked but not in the subset");
             n += 1;
         }
-        assert_eq!(n, 208, "the bake's glyph count");
+        assert_eq!(n, 473, "the bake's glyph count");
         // The box glyphs stay OUT of the bake (the procedural path owns
         // them on the cell; a font's box glyphs are metrics-bound to its
         // own line box). Since I-5 the SUBSET carries U+2500-257F for the
@@ -2369,9 +2369,13 @@ mod tests {
     fn the_subset_carries_the_instrument_glyphs_beyond_the_bake() {
         let f = Face::parse(cornucopia::SUBSET_TTF).expect("the subset parses");
         let atlas = cornucopia::Atlas::for_advance(cornucopia::DEFAULT_ADVANCE);
-        for ch in ['\u{03BB}', '\u{2713}', '\u{2039}', '\u{203A}', '\u{2212}', '\u{2318}'] {
+        for ch in ['\u{03BB}', '\u{2713}', '\u{2212}', '\u{2318}'] {
             assert!(f.has(ch), "{ch:?} in the subset");
             assert!(atlas.glyph(ch).is_none(), "{ch:?} not baked (the control)");
+        }
+        // The angle quotes are the Instrument's too, and keys of some layouts, so they are baked.
+        for ch in ['\u{2039}', '\u{203A}'] {
+            assert!(f.has(ch) && atlas.glyph(ch).is_some(), "{ch:?} in both");
         }
         let mut n = 0;
         for cp in 0x2500u32..=0x257F {
@@ -2449,7 +2453,7 @@ mod tests {
     #[test]
     fn the_text_mono_falls_back_to_the_sans_for_a_missing_codepoint() {
         let mut gs = GlyphSource::new_vendored(512);
-        for ch in ['\u{0416}', '\u{03A9}'] {
+        for ch in ['\u{0416}', '\u{0394}'] {
             assert!(!gs.mono_has(ch), "{ch:?} outside the subset (the premise)");
             let via_mono = gs.glyph(FACE_MONO_TEXT, 10.0, ch).unwrap();
             let via_sans = gs.glyph(FACE_SANS, 10.0, ch).unwrap();
@@ -2643,11 +2647,12 @@ mod tests {
             (12, 2, 26, 1, 3),
             (20, 4, 26, 1, 3),
         ];
-        for (advance, want_top, want_top_n, want_bot, want_bot_n) in table {
+        let (mut got, mut outside) = (Vec::new(), Vec::new());
+        for (advance, ..) in table {
             let cell = MonoCell::derive(&f, advance).expect("a cell");
             let (mut top_n, mut top_d) = (0u32, 0i32);
             let (mut bot_n, mut bot_d) = (0u32, 0i32);
-            for cp in 0u32..0x2600 {
+            for cp in 0u32..0x20000 {
                 let Some(ch) = char::from_u32(cp) else { continue };
                 if atlas.glyph(ch).is_none() {
                     continue;
@@ -2675,17 +2680,14 @@ mod tests {
                     bot_d = bot_d.max(below);
                 }
                 // Nothing escapes horizontally without the stroke, at any cell.
-                assert!(r.left >= 0, "adv {advance} {ch:?}: ink left of the cell");
-                assert!(
-                    r.left + r.w as i32 <= cell.w,
-                    "adv {advance} {ch:?}: ink right of the cell"
-                );
+                if r.left < 0 || r.left + r.w as i32 > cell.w {
+                    outside.push((advance, ch, r.left, r.left + r.w as i32));
+                }
             }
-            assert_eq!(top_n, want_top_n, "adv {advance}: glyphs clipped at the top");
-            assert_eq!(top_d, want_top, "adv {advance}: rows lost at the top");
-            assert_eq!(bot_n, want_bot_n, "adv {advance}: glyphs clipped at the bottom");
-            assert_eq!(bot_d, want_bot, "adv {advance}: rows lost at the bottom");
+            got.push((advance, top_d, top_n, bot_d, bot_n));
         }
+        assert_eq!(got, table, "(advance, rows lost at the top, glyphs, rows lost at the bottom, glyphs)");
+        assert!(outside.is_empty(), "ink beside the cell: {outside:?}");
     }
 
     // `set_scale` selects the bakes `mono_advances` names, the cells follow
