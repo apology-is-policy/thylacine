@@ -1077,7 +1077,9 @@ void test_srv_again_the_entry_takes_the_new_source(void) {
         p1->qid.path = 0x5a11u; p2->qid.path = 0x5a12u;
     }
     bool m = made && mount(t, old, p1, MNOEXEC) == 0 && mount(t, old, p2, 0) == 0;
+    const u32 edits = m ? territory_edits(t) : 0;
     int  rc = m ? mount_source_replace(t, old, now) : 7;
+    const bool counted = m && territory_edits(t) != edits;
     bool both = m && !mount_noexec_covers(t, '-', 31) && mount_noexec_covers(t, '-', 32);
     u32  fl = 0;
     struct Spoor *l1 = m ? mount_lookup(t, p1, &fl) : NULL, *l2 = m ? mount_lookup(t, p2, &fl) : NULL;
@@ -1100,6 +1102,7 @@ void test_srv_again_the_entry_takes_the_new_source(void) {
     TEST_ASSERT(m, "premise: one source at two points");
     TEST_EXPECT_EQ(rc, 0, "the source is replaced");
     TEST_ASSERT(swapped, "at both of its points");
+    TEST_ASSERT(counted, "which is an edit of the table");
     TEST_ASSERT(both, "and what the entry says of its device goes with it");
     TEST_ASSERT(ring, "premise: a mount that leads from the third tree back to the first point");
     TEST_EXPECT_EQ(rc2, MOUNT_REPLACE_RING, "a source that would close a ring of mounts is refused (I-3)");

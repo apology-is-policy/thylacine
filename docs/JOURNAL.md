@@ -23,6 +23,32 @@ needed the operator.
 
 ---
 
+## 2026-12-31 -- Main and Nova: a save that keeps its own request, and a worker that sees its update
+
+The confined engine waits for a kernel decision, and it will be rebuilt after it. So two of its three open small faults were taken now
+instead of after the landing (Nova wrote the cures, Main reviewed them and wrote the tests).
+
+- **A save over a Cache Storage entry** put the new answer beside the old request. When the new answer varied by a header that the old
+  request did not have, the page could not find what it had just saved. The new request goes in whole now: headers, credentials, referrer
+  and address (f86a4eb9a). The entry keeps its place and its key. A save that fails puts the old entry back with its own request.
+- **A worker that asks for its own update** could have the answer before its registration knew the new worker: the answer and the state come
+  over two connections. The answer brings the worker along now, if it is newer than any the registration was ever given (e9e16e7ac).
+
+**What the tests taught.** The order of two connections is chance: the old fault had shown in two of six runs. So the planted engine holds
+the new worker's state back by 0.7 seconds. With the cure the walk is right all the same; without it, it was red (once, in this round).
+The four new walks were first tried in Firefox 161, in a minute instead of a round of over an hour. One hung there: all of them shared one
+profile, and the worker of the walk before still held the page. The walks themselves begin in a home of their own each.
+
+**Main's first warning to Nova was too wide.** It said an answer may be older than a failed install. The server starts the install only when
+the asker has its answer, so only a clearing of the site's data can come between. That case ends the asking worker as well; no walk shows
+it, only the reading and Nova's stand-ins do.
+
+**Evidence:** engine round 196 (GitHub run 52918236712, tests ee72dfd39): 216 walks right, 0 red; all 181 planted faults seen, 187 to 189
+by what their red runs read. Not run on Thylacine yet.
+
+**Left open:** deleting a whole cache on a full disk needs room for a second list of names. Its cure depends on what a rename and an unlink
+cost on Stratum, and that is measured on the device first.
+
 ## 2026-12-31 -- leda: the long read of the card that never was one
 
 **What was looked for.** The design asks for a check of every deadline at the card's slowest clock before a start may write (BOARD-STORAGE-DESIGN 11). For that one has to know how much of the card a whole start reads. Nobody had counted.

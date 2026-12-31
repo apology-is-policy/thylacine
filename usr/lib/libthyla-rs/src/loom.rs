@@ -218,6 +218,10 @@ impl Sqe {
     /// the directory's group (IDENTITY-DESIGN 3.5 F-5); any other value must be
     /// a group the creator is in (`EACCES` otherwise). LOOM.md 8.5.1.
     ///
+    /// The link lands in what is mounted on the directory, as by a path, and all
+    /// of this is asked there: `EOPNOTSUPP` where that is no 9P tree, `ENODEV`
+    /// where its server went.
+    ///
     /// Both strings live in ONE registered-buffer span: `name` occupies
     /// `[buf_off, buf_off + name_len)` and `target` the rest, up to
     /// `buf_off + total_len`. The kernel splits at `name_len` and validates

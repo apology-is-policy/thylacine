@@ -3,10 +3,10 @@ id: lock-territory-ns-lock
 type: lock
 title: "Territory.ns_lock — the namespace-table guard"
 kind: spin
-orders-before: []
-guards: "one Territory's mount table (points, entries, counts, visit marks), binds[]/nbinds, and root_spoor"
+orders-before: [lock-territory-dot-lock]
+guards: "one Territory's mount table (points, entries, counts, visit marks), binds[]/nbinds, root_spoor, and the count of edits"
 created: 2026-08-01
-updated: 2026-10-19
+updated: 2026-12-31
 ---
 ## Discipline
 
@@ -56,4 +56,8 @@ went with the dynamic table, and nothing taken under `ns_lock` ever
 reaches back for it. Process-context only.
 
 Deliberately separate from [[lock-territory-dot-lock]]: the cwd is
-touched on a different, much hotter path and shares no field.
+touched on a different, much hotter path and shares no field. They nest in one
+place, `territory_setdot`, which takes the cwd's lock inside this one: the new
+string and the count of edits (`edits`, which this lock guards) are one change
+to whoever reads the string first and the count afterwards. Nothing is taken
+under the cwd's lock but the allocator's, so the edge has no way back.

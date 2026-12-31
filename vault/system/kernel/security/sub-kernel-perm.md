@@ -14,7 +14,7 @@ locks: []
 abis: []
 design: ["docs/IDENTITY-DESIGN.md section 3.7.1", "docs/IDENTITY-DESIGN.md section 9.6"]
 created: 2026-08-02
-updated: 2026-10-27
+updated: 2026-12-31
 ---
 ## perm_create_mode: the umask, then the directory's bound (2026-10-19, B-3e M8)
 
@@ -124,11 +124,12 @@ other, in step. The `rights_for_omode` envelope in full:
 
 Two rights this map deliberately does **not** set are *caller policy*, not
 `omode`-derived, and the code says so explicitly: `RIGHT_TRANSFER` (a
-normally-opened handle gets it at the syscall walk-open site) and the
+normally-opened handle gets it where the open's core gives out its rights) and the
 `T_OPATH` navigation handle's born-`R|W` base with **no** `RIGHT_TRANSFER`
 (the A-1.7/F5 confined storage-capability navigation base). `rights_for_omode`
 is the pure `omode -> RIGHT_*` half; the transfer bit and the `T_OPATH`
-exception live in `sys_walk_open_handler` ([[sub-kernel-syscall-dispatch]]).
+exception live in `sys_resolve_from`, the core of `SYS_OPEN` and `SYS_WALK_OPEN`, and the
+transfer bit of a created file in the two creates ([[sub-kernel-syscall-dispatch]]).
 
 **The wstat policy is four different authorities, not one.**
 
