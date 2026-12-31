@@ -4,7 +4,8 @@
 # kaua-term-probe makes a tile as Halcyon does, a kaua-term with ut in it, starts nora by typing
 # its name and resizes the tile twice: to more rows than the console has, and to fewer. The
 # console's size comes from its renderer, so this needs a machine with a display. Then nora ends,
-# and the shell behind it has to go on where it was and at the width the tile has now. What the probe
+# and the shell behind it has to go on where it was and at the width the tile has now, and to find
+# its own line again when the tile changes under it. What the probe
 # looks at is said in usr/kaua-term-probe/src/nora_tile.rs.
 
 set ::env(THYLACINE_ACCEL) hvf

@@ -23,7 +23,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-03
-updated: 2026-12-29
+updated: 2026-12-31
 area: userspace
 ---
 ## Graphical elevation banner
@@ -70,6 +70,18 @@ when the session should end. Rendering goes to the injected sink; evaluation
 *output* does not — a builtin's or a child's stdout goes to fd 1 directly. On a
 real terminal `out` *is* fd 1, so the two interleave correctly; in a test the sink
 captures only the shell's own painting.
+
+**A read is drawn as it was typed, however many bytes it has.** A session on a
+terminal of its own reads one byte at a time, but the console session takes what
+is there, and that can be a whole command with its Enter, or two. `Repl::feed`
+gives the editor one byte at a time, draws what is typed so far before a control
+byte (every byte that can take the line away is one, or begins with one), and
+draws once more at the read's end. So an edit stands on the screen as after as many
+single reads, and a long read without a control byte costs one draw. Two things differ.
+A search whose first letters find a match of more rows than all its letters do is drawn
+once, so at the bottom of the screen it does not scroll for the longer one. And a read with many
+control bytes costs more than the one draw that it had before 2026-12-31, though never more
+than its bytes read one by one: the console's read has at most 256.
 
 **`ut` owns the descriptors** and the startup order. It decides whether this is a
 session (a live fd 1) or the bare-spawn boot check, opens the note queue, runs the
@@ -123,7 +135,9 @@ after it. So `learn_width` reads the file before each prompt, and beside a job's
 width drew a wrapped line again below itself or erased output above it. `nora-tile.exp` is the
 witness: it resizes a tile under nora and types a line that wraps once nora has gone. On a serial console the
 file has no size, and the answer from the start stands. F3 with a modifier has the shape of that answer
-and is not taken for one ([[sub-kaua]]).
+and is not taken for one ([[sub-kaua]]). A cursor report is taken for the size only
+when the shell has asked for one (`asks_size`), each question for one report, and none once a file
+has given the size: the answer to a program that asked and has ended comes to the shell as well.
 
 **A prompt begins on a row of its own (2026-12-28).** The prompt erases the row it begins on, so the last
 line of a command that ended without a line break was gone as soon as it was written: `cat` of a file of one
@@ -306,6 +320,8 @@ block's last row, `\r\n` (scrolling if it must), the strip, then back up by a
 relative count and across to the cursor's column -- relative moves are unaffected
 by the scroll. The strip is clipped to one row short of the known width
 (`clip_visible` measures as `ansi::visible_width` does), so it is always one row.
+A key that leaves the menu always redraws, also one that changes nothing (Right at the
+line's end), for the strip has to go.
 The editor records where it drew it (`strip: Option<StripAt>`) and erases it
 itself: the width-known render's erase-below takes it, the width-unknown render
 erases it first, and `clear_menu()` gives the REPL the bytes to erase it before
@@ -314,7 +330,71 @@ notification. `reset_render_position` and `reset` forget it, because after the
 caller has moved the cursor its recorded place names nothing. The REPL's
 `menu_shown` flag is gone; the editor is the one owner.
 
-`libutopia` takes `vt` as a dev-dependency, and eight tests drive it: the
+**An edit is left from its last row.** Until 2026-12-31 an Enter, a Ctrl-C and a
+notice wrote their `\r\n` from the cursor's row. With the cursor above the last row
+of a wrapped or many-lined command (Home, then Enter) the output began on the
+command's own next row and wrote over it. Every render records how many rows stand
+`below` the cursor's, and `leave_block()` gives the bytes that go down there, the
+strip erased. The REPL has one way out, `leave_edit`, and writes no `\r\n` of its
+own from inside an edit. On a screen that got lower the strip may have no row any more: its
+erase goes to the block's last row and makes one with a line feed, for a move down would stop
+at the edge and take the edit's own last row.
+
+**The reverse search is laid out as the edit is.** It used to clear the cursor's row
+and write its line, so once that was wider than the screen each key left the rows
+before it standing: a match of some 57 characters at 80 columns. `lay` is the one
+function that puts a block on wrapped rows, for the edit and for the search, and
+both record where it left the cursor, so going into a search from a wrapped edit and
+back takes the whole of the other's block away.
+
+**A search shows as much of its match as has room, and says what is missing.** Enter runs
+the whole match. `search_shows` counts the rows below the search's own line, and where the
+match has more it stops at the last line that fits and writes ` [+3 lines]` behind it; a line
+that has no room even alone is cut between two letters and goes on with `...`. Until
+2026-12-31 a match higher than the screen pushed the search itself off it, so nobody saw what
+they were typing. Without a known width the search stays on one row: a match's first line and
+the same mark. The rows come from where the width comes (`set_rows`): the pts's ctl,
+`/dev/winsize`, or the terminal's report.
+
+**Without a known width a row is a line of the text.** `render_unwrapped` goes up to
+the row where the block on screen begins and erases the rows that it had more. Until
+2026-12-31 it began at the cursor's row, so an edit of several lines came again one
+row lower with each key. A line that is wider than the screen is still taken for one
+row there: nothing better can be known. An edit of one line is written with the bytes
+that it always had. The erase that takes the rows below with it goes out before the last
+row's text: behind a text that ends in the last column the cursor still stands on its last
+letter, and the erase would take that.
+
+**A letter has the width that the terminal gives it.** `ansi::letters` takes it from
+`vt::char_width`, the table of every display of ours, so a mark that joins the letter before it
+has no column and a double-width letter has two. `Pen` puts one letter behind another as the
+terminal does: a wide one that has no room left goes to the next row whole. Until 2026-12-31 each
+`char` counted as one column. A name with its accents as characters of their own, as a program on
+a Mac can write it into a shared folder, put the cursor too far right by their number, and in a
+narrow window the edit was drawn over the line above it. A key goes over a letter with its marks,
+and Backspace and Delete take both.
+
+**A window that changes its size under an edit.** The terminal cuts the block's rows anew
+at once ([[sub-lib-vt]], `reflow`); the shell hears of it by `tty:winch`. Until 2026-12-31 it
+went on counting the rows of the old width: a wrapped command in a window made wider was
+drawn over the last line of the output above it, and in one made narrower its first row stood
+there twice. Every render now records what it drew by its lines and not by its rows
+(`Drawn`: the cells of each letter, the blanks at its end, the line and the letter of the cursor), and
+`set_size` counts the rows again from that (`recut`), by the rules of `reflow`: the cursor
+keeps its cell, and the blanks at the end of a line's last row are gone (a mark over one goes
+with it), except on a terminal that is sent Beacon frames, where a blank behind a frame is text
+(`set_keeps_blanks`). Another height alone cuts the rows anew too: a last row that held nothing
+but blanks is gone, and an edit that still counted it erased a row of the output above. The
+shell follows its own tier there. One that is not rich, in a tile that another program has sent
+frames, does not know that the blanks stay, and its first row can stand there twice. The
+same count serves a width that comes to be known only after a block was drawn. The note's
+path learns the width before it leaves the edit. A terminal that does not cut its rows anew
+(xterm) is not served by this: no display of ours is one. Two changes that the shell hears of
+as one are counted as one, which differs where a run of blanks went over a row's end.
+`nora-tile.exp` is the witness in a guest: a wrapped line stands in a tile that gets wider and
+narrower, and after each step a key shows it whole, once, below what stood above it.
+
+`libutopia` depends on `vt` for the width of a letter, and its tests draw on it: the
 bottom-row scroll and its control with room below, a paste that ends in the menu,
 the strip below the block, a narrow tile, the erase before a notification, and a
 render that leaves the menu erasing it unaided assert on the screen; an eighth
@@ -566,6 +646,14 @@ The one property this layer owes on its own is not an invariant with a number: t
 console must end up cooked, with the cursor shown and the alternate screen left,
 on every path out — clean exit, error, or a child that died mid-edit.
 
+**No text that is not the shell's own drives the terminal from one of its lines.** The working directory in the
+prompt, the words of a job or of a trace, an error's text and the name of a command that was not run go through
+`ansi::shown`, which makes a `?` of each control character. A typed line and a script have one function for the text of
+an error (`error_line`). The edit itself is drawn as it is, so it cannot hold
+one: typing inserts none, `paste_text` refuses it, completion does not write it, and `push_history` leaves out a
+line of `~/.ut_history` that has one, which only another program can have written. What a built-in prints as its
+result (`pwd`) keeps its bytes, as a file's text does.
+
 ## Error paths
 
 There is essentially one policy: absent, not fatal.
@@ -631,8 +719,8 @@ not.
 - **Does every path that moves the cursor itself erase the strip first?** The
   editor knows where the strip is only relative to where its last render left
   the cursor. The REPL erases it before any action that leaves the menu and
-  before a notification; a new path that writes `\r\n` without `clear_menu()`
-  strands a strip on screen.
+  before a notification; a new path that writes `\r\n` without `leave_edit`
+  strands a strip on screen, and writes over the rest of a wrapped command.
 - **Does every source supply its own extension?** The engine takes no prefix
   from the candidates -- it cannot, since they are spelled -- so a source that
   leaves `extension` empty simply never extends, and one that computes it from
@@ -657,9 +745,6 @@ not.
 - **Multi-line vertical navigation.** Up and Down are history-only; column-
   preserving cursor motion across a multi-line buffer is unbuilt (`desired_col`
   exists for it). This matches bash; zsh and fish do the other thing.
-- **Display width is one column per `char`.** Combining marks and double-width
-  glyphs render inconsistently. The buffer stays valid UTF-8 either way — this is a
-  cursor-position defect, not a corruption one.
 - **Non-CSI escapes are unrecognized by `visible_width`** — OSC and DCS would be
   over-counted. Currently safe only because nothing measured contains them.
 - **The user's `prompt` function is not called.** `ut` emits a built-in default
@@ -715,25 +800,6 @@ to nothing: in ut `$home/fo` is two words, and `~/fo` is one word whose leading
 `~` only eval expands. Variable-name completion after `$` (scripture 11.5) is
 unbuilt. The reader also does not track heredoc bodies, so Tab on a body line
 completes shell words there, as bash's does.
-
-**A line from the history file is drawn raw.** Completion no longer puts a
-control character into the buffer, but `install_history` loads `.ut_history`
-unfiltered and the editor still draws its buffer verbatim, so a line another
-program wrote with an ESC in it reaches the terminal on Up or Ctrl-R. Readline
-and zle draw control characters as `^X`, two columns wide. Owed as its own fix.
-
-**A multi-line render that shrinks leaves stale lines on screen -- when the width
-is unknown.** `render`'s doc comment still says the next chunk will track the
-previous render's rows and erase to the end of the screen. For a KNOWN width that
-landed: `render_wrapped` moves up `prev_cursor_row` rows to the block's top and
-erases below it. The width-unknown fallback (`render_unwrapped`, a dumb pipe or an
-unanswered probe) still rewrites only the rows it draws and starts from the
-cursor's row, so a shrinking multi-line buffer leaves rows behind and a cursor on
-a later row redraws the block one row low. The comment is stale for the one path
-and true for the other. Its stated reason is the part worth keeping: "the boot
-probe only checks emitted bytes (not screen state) so this is invisible".
-Invisible to the probe, visible to the user -- and on 2026-09-23 the menu strip
-proved the same point, until tests began asserting on `vt`'s screen.
 
 **Construction snapshots again, now outside the eval modules.** `lib.rs` lists
 `line_editor` under "modules deferred to later U-* chunks" four lines above the
