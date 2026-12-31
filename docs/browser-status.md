@@ -591,6 +591,16 @@ the committed page before the tab answers the policy listener. Only a GET withou
 Self-review traced the retained copy through `Window::openBehind` to `Tab::load` and the separate local file path.
 Patch replay passed. Linux and device checks are pending.
 
+**Tabs integration.** Replayed patch 0014 over U11 and regenerated 0015 on the resulting window tree.
+The dedicated worker count stays in 0013. Patch 0015 supplies the account size and excludes dedicated workers
+from the page count. Source review checked the link copy before the policy reply, opening and closing tabs,
+notices and the program path. Build, device behaviour and the combined tabs tests remain to be verified.
+
+**History measurement.** Patch 0016 adds a read-only estimate for the paper screen's `count` step.
+It compares the entries taken together with their separate sum and reports what outstanding loads add.
+Self-review traced child ownership, saved trees, shared strings and the extra navigation references.
+Patch replay passed. Actual measurements and the choice of a memory target are pending.
+
 **Confined roots (vote 247, 2026-12-31).** On the device a child born without a root saw only the first member of a joined directory
 after taking the directory as its root. Pages lost system fonts and the network process lost the certificate bundle.
 Patch 0013 now requests confinement together with the selected root. The browser prepares the network tree first and reserves it from local page reads.
@@ -622,8 +632,12 @@ checks the frame in its source page and saves the decision before handing a new 
 stays direct within its registrable domain. A link's Fetch Metadata site takes the scheme into account separately.
 The committed request can still restrict cookies. Self-review and C++ checks with stand-ins covered both opener paths,
 a disappearing opener, identity mismatches, changes of host, port and scheme, and an intervening unrelated site.
-The window series replayed. A scratch replay with the tabs changes also passed. After the merge, 0015 needs the new
-opening call and 0016 needs to count the destination origin strings. Browser and device checks remain with Main.
+Main reviewed the corrections at `7f4faac6d` with no further findings. Patch 0015 keeps the opening decision
+when transferring a form's files to the new page. Patch 0016 counts the
+destination origin strings retained by visits in both history entries and pending navigations. Self-review checked
+the order of the file handoff and string ownership. All 16 patches replayed. Nineteen C++ counter checks with
+stand-ins covered shared storage, distinct strings with equal text and loads that outlive a history entry.
+Browser and device checks remain with Main.
 
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 
