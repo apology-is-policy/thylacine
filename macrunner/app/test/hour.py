@@ -124,7 +124,8 @@ class Hour:
         self.err = self.out / f"err{self.runs}"
         self.proc = subprocess.Popen(
             [self.app, "--home", self.out / "home", "--state-keys", self.out / "keys", "--logs", self.logs, "--silent",
-             "--no-activate", "--snarf-memory", COPIED, "--share", f"hour={self.shared}", "--script", fifo],
+             "--no-activate", "--snarf-memory", COPIED, "--share", f"hour={self.shared}", "--script", fifo,
+             "--keymap", "com.apple.keylayout.US"],  # KEYS are places on that layout, and the guest types by the Mac's
             stderr=open(self.err, "wb"), stdin=subprocess.DEVNULL, env=dict(os.environ, TMPDIR=self.tmp))
         # The app opens its end when its window is there.
         until = time.monotonic() + BOOT

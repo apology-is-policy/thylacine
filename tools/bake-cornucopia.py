@@ -14,8 +14,13 @@
 #       --ttf ~/projects/cornucopia-font/cornucopia-Regular.ttf \
 #       --out usr/lib/cornucopia/src/atlas.bin
 #
-# The bake set: printable ASCII + Latin-1 supplement + a small extras list
-# (the ut prompt glyphs). Box-drawing/block-element glyphs are DELIBERATELY
+# The bake set: printable ASCII + Latin-1 supplement + Latin Extended-A +
+# whatever a key or an accent of the system's own keyboard layouts types
+# (read out of usr/lib/keymap, so that a new layout cannot type a hollow
+# box unseen: the crate's test asks for the same), its capitals included +
+# Mac OS Roman, whose signs the Option key types on most of a Mac's Latin
+# layouts, for the guest types by the Mac's + a small extras list (the ut
+# prompt glyphs). Box-drawing/block-element glyphs are DELIBERATELY
 # NOT baked -- Aurora draws U+2500-259F procedurally for pixel-perfect cell
 # joins (the kitty/alacritty approach; a font's box glyphs are metrics-bound
 # to ITS line box, not our cell).
@@ -39,6 +44,8 @@
 
 import argparse
 import math
+import pathlib
+import re
 import struct
 import sys
 
@@ -46,6 +53,35 @@ from fontTools.ttLib import TTFont
 from fontTools.pens.basePen import BasePen
 
 SS = 4  # supersample factor
+LAYOUTS = pathlib.Path(__file__).resolve().parent.parent / "usr/lib/keymap"
+
+
+def one(word):
+    """The character that a sign of a layout stands for, itself or as U+XXXX (usr/lictor/src/layout.rs, one_char)."""
+    if len(word) == 1:
+        return word
+    code = re.fullmatch(r"U\+([0-9A-Fa-f]{2,6})", word)
+    return chr(int(code[1], 16)) if code else None
+
+
+def typed():
+    """What the layouts of the system can type: each sign of a `key` line, dead or not, all of a `pair`, and with
+    Caps Lock the capital of each, which the micro sign has not (usr/lictor/src/keymap.rs, capital)."""
+    found = set()
+    for path in sorted(LAYOUTS.iterdir()):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            word, *rest = line.split() or [""]
+            signs = rest[1:] if word == "key" else rest if word == "pair" else []
+            found |= {c for c in (one(sign.removeprefix("dead:")) for sign in signs) if c}
+    found |= {c.upper() for c in found if c != "\u00b5" and len(c.upper()) == 1}
+    if len(found) < 300:
+        raise SystemExit(f"{LAYOUTS}: {len(found)} characters are typed there, which is too few to be all")
+    return {ord(c) for c in found}
+
+
+def mac_roman():
+    """The Mac's old character set but for the Apple logo, which is Apple's and no character of Unicode."""
+    return {ord(c) for c in bytes(range(0x80, 0x100)).decode("mac_roman")} - {0xF8FF}
 
 
 class FlattenPen(BasePen):
@@ -185,7 +221,12 @@ def main():
     cell_h = math.ceil((os2.usWinAscent + os2.usWinDescent) * scale)
     baseline = math.ceil(os2.usWinAscent * scale)
 
-    codepoints = list(range(0x20, 0x7F)) + list(range(0xA0, 0x100)) + [
+    needed = typed() | mac_roman()
+    lacks = sorted(c for c in needed if c not in cmap or hmtx[cmap[c]][0] != adv_units)
+    if lacks:
+        raise SystemExit("a keyboard types what the font has not in the cell's width: "
+                         + ", ".join("U+%04X" % c for c in lacks))
+    codepoints = list(range(0x20, 0x7F)) + list(range(0xA0, 0x180)) + sorted(needed) + [
         0x22A2,  # RIGHT TACK (the ut prompt glyph)
         0x22EE,  # VERTICAL ELLIPSIS (the ut continuation glyph)
         0x2026,  # HORIZONTAL ELLIPSIS

@@ -8,6 +8,7 @@
 #include "test.h"
 
 #include "../../mm/phys.h"
+#include "../../mm/buddy.h"
 #include "../../mm/magazines.h"
 #include "../../arch/arm64/gic.h"    // drain_meets_live_owners: wake each owner's CPU
 #include "../../arch/arm64/hwfeat.h"  // hw_zva_block
@@ -20,6 +21,7 @@
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
 #include <thylacine/smp.h>
+#include <thylacine/spinlock.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
 
@@ -1053,4 +1055,255 @@ void test_phys_a_wrong_order_wipes_nothing(void) {
     TEST_EXPECT_EQ(both, 2u, "and one in turns");
     TEST_EXPECT_EQ(wiped, 0u, "and nothing was to be wiped by then");
     TEST_EXPECT_EQ(has, 0x5AFE5AFE5AFE5AFEull, "the block has what it had");
+}
+
+// ---- a page that is known to be clean ----
+
+static bool says_clean(const struct page *p) { return (p->flags & PG_CLEAN) != 0u; }
+
+// phys.a_page_keeps_its_word_through_blocks: in a zone of its own over 16 pages that the test holds,
+// the right half of a block, so that the machine's zone takes none of them for the free one beside
+// what somebody gives back. Blocks are taken and given back by any order, so that they split and merge all the time. Each page
+// says of itself at the end what it said at the start, whichever block it was in.
+void test_phys_a_page_keeps_its_word_through_blocks(void) {
+    enum { ORDER = 4, PAGES = 1 << ORDER };
+    static struct buddy_zone z;
+    struct page *both = alloc_pages(ORDER + 1u, 0), *all = both ? both + PAGES : NULL;
+    TEST_ASSERT(all, "a block");
+    z.base_pa   = page_to_pa(all);
+    z.end_pa    = z.base_pa + ((u64)PAGE_SIZE << ORDER);
+    z.num_pages = PAGES;
+    spin_lock_init(&z.lock);
+    for (unsigned o = 0; o <= MAX_ORDER; o++) {
+        z.free_lists[o].next = z.free_lists[o].prev = &z.free_lists[o];
+        z.free_pages_per_order[o] = 0;
+    }
+    z.total_free_pages = 0;
+
+    u32 lost = 0, invented = 0, splits = 0;
+    bool whole = true;
+    u64 dice = 0x9E3779B97F4A7C15ull;
+    for (u32 round = 0; round < 64u && whole; round++) {
+        const u32 said = round == 0 ? 0u : round == 1 ? 0xFFFFu : (u32)(dice >> 40) & 0xFFFFu;
+        for (u32 i = 0; i < PAGES; i++) all[i].flags = said >> i & 1u ? PG_CLEAN : 0u;
+        buddy_free(&z, all, ORDER);
+        struct page *held[PAGES];
+        unsigned of[PAGES];
+        u32 n = 0;
+        for (u32 step = 0; step < 48u; step++) {
+            dice = dice * 6364136223846793005ull + 1442695040888963407ull;
+            const u32 k = (u32)(dice >> 33);
+            if (k & 1u) {
+                const unsigned order = (k >> 1) % (ORDER + 1u);
+                struct page *p = buddy_alloc(&z, order);
+                if (p) { held[n] = p; of[n++] = order; splits += order < ORDER; }
+            } else if (n) {
+                const u32 at = (k >> 1) % n;
+                buddy_free(&z, held[at], of[at]);
+                n--;
+                held[at] = held[n];
+                of[at]   = of[n];
+            }
+        }
+        while (n) { n--; buddy_free(&z, held[n], of[n]); }
+        whole = buddy_alloc(&z, ORDER) == all;
+        for (u32 i = 0; i < PAGES; i++) {
+            lost     += (said >> i & 1u) && !says_clean(&all[i]);
+            invented += !(said >> i & 1u) && says_clean(&all[i]);
+        }
+    }
+    for (u32 i = 0; i < PAGES; i++) all[i].flags = 0;
+    if (whole) free_pages(all, ORDER);
+    free_pages(both, ORDER);
+    TEST_ASSERT(whole, "the pages are no block again");
+    TEST_ASSERT(splits > 64u, "control: blocks were split");
+    TEST_EXPECT_EQ(invented, 0u, "a page came to say that it is clean");
+    TEST_EXPECT_EQ(lost, 0u, "a page no longer says that it is clean");
+}
+
+// The left half of a block that the test holds, whose right half keeps it from merging: given back
+// by `back`, and asked for again by `again`. Whoever is quicker may have it in between, and may have
+// given it back, so the caller goes on until all is as it should be, and is red if it never is.
+enum way_back  { BACK_FREE, BACK_TURNS, BACK_UNWRITTEN };
+struct had_again { bool same; u32 cleared, clean, dirty; };
+static struct had_again had_again(struct page *half, unsigned order, enum way_back back, unsigned again) {
+    struct had_again h = { false, 0, 0, 0 };
+    if (back == BACK_FREE)       free_pages(half, order);
+    else if (back == BACK_TURNS) free_pages_in_turns(half, order);
+    else                         free_pages_unwritten(half, order);
+    phys_wipes_watch_for_test(true);
+    struct page *p = alloc_pages(order, again);
+    h.cleared = phys_wipes_cleared_for_test();
+    h.clean   = phys_wipes_clean_for_test();
+    phys_wipes_watch_for_test(false);
+    h.same = p == half;
+    if (h.same) for (u32 i = 0; i < 1u << order; i++) h.dirty += !phys_page_is_zero_for_test(p + i);
+    else if (p) {
+        if (again & KP_ZERO_LATER) pages_zero(p, (size_t)1 << order);
+        free_pages(p, order);
+    }
+    return h;
+}
+#define CLEAN_TRIES 64u
+
+// phys.a_clean_page_is_not_cleared_again: by each way back that wipes, a block that is asked for
+// again with zeros has them, and nobody cleared it a second time. One that somebody had without
+// asking for zeros, and that came back as unwritten, is cleared.
+void test_phys_a_clean_page_is_not_cleared_again(void) {
+    static const struct { unsigned order; enum way_back back; } way[] = {
+        { 0, BACK_FREE }, { 1, BACK_FREE }, { 5, BACK_FREE }, { 0, BACK_TURNS }, { 3, BACK_TURNS }, { STOCKED, BACK_TURNS },
+    };
+    const char *bad = NULL;
+    for (u32 i = 0; i < sizeof way / sizeof way[0] && !bad; i++) {
+        const unsigned order = way[i].order;
+        const u32 n = 1u << order;
+        bool held = true;
+        for (u32 tries = 0; tries < CLEAN_TRIES && (tries == 0 || bad) && held; tries++) {
+            struct had_again wiped = { false, 0, 0, 0 }, unsaid = { false, 0, 0, 0 };
+            struct page *both = alloc_pages(order + 1u, 0);
+            if (!both) { bad = "fixture: a block"; held = false; break; }
+            mark(both, order + 1u);
+            wiped = had_again(both, order, way[i].back, KP_ZERO);
+            if (wiped.same) {
+                // Handed out without a promise, written to, and back by the way that wipes nothing.
+                free_pages(both, order);
+                struct page *p = alloc_pages(order, 0);
+                const bool ours = p == both;
+                if (ours) {
+                    mark(p, order);
+                    unsaid = had_again(p, order, BACK_UNWRITTEN, KP_ZERO);
+                } else if (p) free_pages(p, order);
+                if (ours && unsaid.same) free_pages(both, order);
+            }
+            free_pages(both + n, order);
+            bad = !unsaid.same          ? "fixture: the same block again"
+                : wiped.dirty           ? "a block that came back wiped is not zero"
+                : wiped.cleared         ? "a clean page is cleared once more"
+                : wiped.clean != n      ? "a page of the block did not say that it is clean"
+                : unsaid.dirty          ? "zeros were promised, and the block has what was in it"
+                : unsaid.cleared != n   ? "a page still says that it is clean, and somebody had it" : NULL;
+        }
+    }
+    TEST_ASSERT(bad == NULL, bad);
+}
+
+// phys.a_block_in_pieces_is_not_cleared_again: who zeroes a block in pieces finds what is clean, and
+// what it left alone still says so. A program's memory is taken in this way.
+void test_phys_a_block_in_pieces_is_not_cleared_again(void) {
+    enum { ORDER = 3, PAGES = 1 << ORDER, HALF = PAGES / 2 };
+    u32 in_clean = 0, in_cleared = 0, word_kept = 0;
+    bool taken = false;
+    // The first half, and then the second, so that a clean page has one behind it that is not.
+    for (u32 from = 0; from < PAGES; from += HALF) {
+        const char *bad = NULL;
+        for (u32 tries = 0; tries < CLEAN_TRIES && (tries == 0 || bad); tries++) {
+            struct had_again later = { false, 0, 0, 0 }, rest = { false, 0, 0, 0 };
+            struct page *both = alloc_pages(ORDER + 1u, 0);
+            TEST_ASSERT(both, "fixture: a block");
+            mark(both, ORDER + 1u);
+            later = had_again(both, ORDER, BACK_FREE, KP_ZERO_LATER);
+            if (later.same) {
+                phys_wipes_watch_for_test(true);
+                pages_zero(both + from, HALF);
+                in_clean   = phys_wipes_clean_for_test();
+                in_cleared = phys_wipes_cleared_for_test();
+                phys_wipes_watch_for_test(false);
+                word_kept = 0;
+                for (u32 i = 0; i < PAGES; i++) word_kept += says_clean(&both[i]) == (i < from || i >= from + HALF);
+                rest = had_again(both, ORDER, BACK_UNWRITTEN, KP_ZERO);
+                if (rest.same) free_pages(both, ORDER);
+            }
+            free_pages(both + PAGES, ORDER);
+            bad = !rest.same                                  ? "fixture: the same block again"
+                : later.cleared || later.clean                ? "zeroed for who said later"
+                : later.dirty                                 ? "a block that came back wiped is not zero"
+                : in_clean != HALF || in_cleared              ? "a piece that is clean is cleared once more"
+                : word_kept != PAGES                          ? "a piece that is done still says something, or another no longer does"
+                : rest.clean != HALF || rest.cleared != HALF || rest.dirty ? "a block that was given up half way" : NULL;
+        }
+        TEST_ASSERT(bad == NULL, bad);
+    }
+
+    const char *bad = NULL;
+    for (u32 tries = 0; tries < CLEAN_TRIES && (tries == 0 || bad); tries++) {
+        struct Burrow *v = burrow_create_anon((size_t)PAGES * PAGE_SIZE, true);
+        TEST_ASSERT(v, "fixture: a program's memory");
+        struct page *of_v = v->pages;
+        mark(of_v, ORDER);
+        burrow_unref(v);
+        phys_wipes_watch_for_test(true);
+        v = burrow_create_anon((size_t)PAGES * PAGE_SIZE, true);
+        in_clean   = phys_wipes_clean_for_test();
+        in_cleared = phys_wipes_cleared_for_test();
+        phys_wipes_watch_for_test(false);
+        taken = v && v->pages == of_v;
+        word_kept = 0;
+        if (taken) for (u32 i = 0; i < PAGES; i++) word_kept += phys_page_is_zero_for_test(&of_v[i]) && !says_clean(&of_v[i]);
+        if (v) burrow_unref(v);
+        bad = !taken                              ? "fixture: the same memory again"
+            : word_kept != PAGES                  ? "a program's memory is not zero, or a page of it says that it is clean"
+            : in_clean != PAGES || in_cleared     ? "a program's memory is cleared once more" : NULL;
+    }
+    TEST_ASSERT(bad == NULL, bad);
+}
+
+// phys.what_a_device_knows_is_never_clean: a buffer that goes back says that it is clean, and one
+// whose address somebody was told for a device does not, though it is wiped as well.
+void test_phys_what_a_device_knows_is_never_clean(void) {
+    enum { PAGES = 4 };
+    u32 wiped[2] = { 0, 0 }, said[2] = { 0, 0 };
+    bool refused = false;
+    for (u32 told = 0; told < 2u; told++) {
+        int err = 0;
+        struct KObj_DMA *k = kobj_dma_create_weave((size_t)PAGES * PAGE_SIZE, &err);
+        TEST_ASSERT(k, "fixture: a buffer");
+        if (told) refused = !kobj_dma_tell(k, NULL);
+        phys_wipes_watch_for_test(true);
+        kobj_dma_unref(k);
+        wiped[told] = phys_wipes_pages_for_test();
+        said[told]  = phys_wipes_said_for_test();
+        phys_wipes_watch_for_test(false);
+    }
+    TEST_ASSERT(!refused, "fixture: it may be told");
+    // Where the object that names the buffer was the last of its page, that page goes back too, and says so.
+    TEST_ASSERT(wiped[0] >= PAGES && wiped[1] >= PAGES, "both are wiped");
+    TEST_EXPECT_EQ(said[0], wiped[0], "control: what no device was told of says that it is clean");
+    TEST_EXPECT_EQ(said[1], wiped[1] - PAGES, "a page says that it is clean, and a device can still write there");
+}
+
+// phys.whoever_says_it_is_clean_is: every page of the machine that says so, free or parked, is read.
+// One that is taken meanwhile says it no longer; for the case that it was taken, written to and
+// given back between two looks, a page is a liar only if it is one three times.
+void test_phys_whoever_says_it_is_clean_is(void) {
+    u32 say = 0, lie = 0;
+    struct page *some = alloc_pages(5, 0);      // for the control, so that some say it whatever ran before
+    TEST_ASSERT(some, "fixture: a block");
+    free_pages(some, 5);
+    for (u64 i = 0; i < g_zone0.num_pages; i++) {
+        const struct page *p = &_g_struct_pages[i];
+        sched_loop_offer(i);
+        if (!says_clean(p)) continue;
+        say++;
+        u32 k = 0;
+        while (k < 3u && says_clean(p) && !phys_page_is_zero_for_test(p) && says_clean(p)) k++;
+        lie += k == 3u;
+    }
+    TEST_ASSERT(say != 0u, "control: there are pages that say so");
+    TEST_EXPECT_EQ(lie, 0u, "a page says that it is clean and is not");
+}
+
+// phys.a_doubt_sees_the_last_word: what the suite reads a clean page with, while it runs.
+void test_phys_a_doubt_sees_the_last_word(void) {
+    struct page *p = alloc_pages(0, KP_ZERO);
+    TEST_ASSERT(p, "a page");
+    u64 *const w = pa_to_kva(page_to_pa(p));
+    const bool zero = phys_page_is_zero_for_test(p);
+    w[PAGE_SIZE / 8u - 1u] = 1u;
+    const bool last = phys_page_is_zero_for_test(p);
+    w[PAGE_SIZE / 8u - 1u] = 0;
+    w[0] = 1ull << 63;
+    const bool first = phys_page_is_zero_for_test(p);
+    free_pages(p, 0);
+    TEST_ASSERT(zero, "a page of zeros");
+    TEST_ASSERT(!last && !first, "a word that is not");
 }
