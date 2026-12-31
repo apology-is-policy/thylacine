@@ -118,9 +118,9 @@ struct CpuSched {
     // CPU's (the old "boot CPU stays FALSE forever" no longer holds). And since
     // #868 cpu0 ATTACHES IPI_RESCHED (smp_boot_cpu_ipi_init), so a peer's notify
     // wakes cpu0's idle immediately like any secondary -- cpu0 is a full SGI peer
-    // (TI-2: cpu0's idle now arms a 100 ms ONE-SHOT backstop, not the 1 kHz
-    // periodic; #868's reliable IPI is the primary wake, the one-shot self-heals
-    // a hypothetical dropped IPI). Modeled in `scheduler.tla` by `EnterWFI` +
+    // (TI-2: cpu0's idle arms a ONE-SHOT, not the 1 kHz periodic; #868's reliable
+    // IPI is the wake, and the one-shot's re-poll would heal a dropped one within
+    // 4 to 128 ms, struct idle_sleep). Modeled in `scheduler.tla` by `EnterWFI` +
     // `IPI_Deliver`-clears-`wfi[dst]`.
     volatile bool  idle_in_wfi;
 
@@ -134,13 +134,12 @@ struct CpuSched {
 
     // prowl-3a (docs/PROWL-DESIGN.md section 3.4; I-8/I-17 untouched): cumulative
     // ns THIS CPU spent parked in the idle loop -- the per-CPU meter denominator
-    // for /ctl/cpu (utilization = 1 - d(idle_ns)/d(wall) across polls). The
-    // GLOBAL g_wc_idle_ns already sums this; the per-CPU split is a small
-    // extension since the idle park runs per-CPU on a cpu_pinned idle thread that
-    // never migrates. Single-writer per CPU (only this CPU's idle charges its own
-    // slot, cs stable across the park); a cross-CPU reader (devctl) __atomic_loads
-    // it. RELAXED -- a monotonic counter the reader diffs across polls.
-    u64            idle_ns;
+    // for /ctl/cpu (utilization = 1 - d(idle_ns)/d(wall) across polls). One word, so
+    // that a reader on another CPU sees a park that is under way and never one that
+    // counts twice or not at all as it ends: twice the ns, and while the CPU is parked
+    // twice (the ns less the clock at the park's start), plus 1 (idle_clock_at). Only
+    // this CPU's idle writes it, and never migrates.
+    u64            idle_clock;
 
     // V-4c-2b (docs/VIVARIUM.md section 6.17): context switches performed ON
     // this CPU -- the kernel source for the diorama's /proc/stat `ctxt`. Stamped
@@ -148,16 +147,12 @@ struct CpuSched {
     // the `cs` already in hand, so it costs one store to a line this CPU is
     // already writing. Single-writer per CPU (the switching CPU owns its own
     // slot); a cross-CPU reader (devctl) __atomic_loads it, RELAXED, exactly as
-    // for idle_ns. READ-ONLY telemetry: no scheduling decision reads it, so
+    // for idle_clock. READ-ONLY telemetry: no scheduling decision reads it, so
     // I-8 / I-17 / the EEVDF math are untouched (the prowl-3a discipline).
     u64            nctxt;
 
-    // The idle park's own: how many times its re-poll is doubled, nctxt at the
-    // last park, and whether that one lasted until its re-poll. Only this CPU's
-    // idle reads or writes them, with IRQs masked.
-    u64            idle_nctxt;
-    u8             idle_depth;
-    bool           idle_slept_out;
+    // Only this CPU's idle reads or writes it, with IRQs masked.
+    struct idle_sleep sleep;
 };
 
 static struct CpuSched g_cpu_sched[DTB_MAX_CPUS];
@@ -1921,7 +1916,6 @@ static bool sched_has_runnable_work(void) {
 // pure statistics, no ordering dependency on other state. The tickless_* subset
 // counts only parks that went tickless (production); the regression lives there.
 static u64 g_wc_park_events;
-static u64 g_wc_idle_ns;
 static u64 g_wc_starved_events;
 static u64 g_wc_starved_ns;
 static u64 g_wc_max_starved_ns;
@@ -1950,7 +1944,8 @@ static void wc_max_update(u64 *slot, u64 dt) {
 void sched_wc_stats(struct sched_wc_stats *out) {
     if (!out) return;
     out->park_events    = __atomic_load_n(&g_wc_park_events, __ATOMIC_RELAXED);
-    out->idle_ns        = __atomic_load_n(&g_wc_idle_ns, __ATOMIC_RELAXED);
+    out->idle_ns        = 0;
+    for (unsigned i = 0; i < DTB_MAX_CPUS; i++) out->idle_ns += sched_cpu_idle_ns(i);
     out->starved_events = __atomic_load_n(&g_wc_starved_events, __ATOMIC_RELAXED);
     out->starved_ns     = __atomic_load_n(&g_wc_starved_ns, __ATOMIC_RELAXED);
     out->max_starved_ns = __atomic_load_n(&g_wc_max_starved_ns, __ATOMIC_RELAXED);
@@ -1969,14 +1964,32 @@ void sched_wc_stats(struct sched_wc_stats *out) {
 }
 
 // prowl-3a (PROWL-DESIGN.md section 3.4): cumulative ns `cpu` spent idle-parked
-// -- the /ctl/cpu per-CPU meter denominator. Coherent __atomic snapshot of the
-// per-CPU slot the idle park charges. 0 for an out-of-range or uninitialized
+// -- the /ctl/cpu per-CPU meter denominator. 0 for an out-of-range or uninitialized
 // CPU (a never-brought-up secondary reads a clean 0, not garbage).
+//
+// A park ends with the clock of its own CPU, read a moment before the word says so, and a
+// reader in that moment is told a little more than the word says behind it. What was told
+// stands: a reader takes differences.
+static u64 g_idle_told[DTB_MAX_CPUS];
+
+VISIBLE_IF_KERNEL_TESTS
+u64 idle_clock_at(u64 word, u64 now_ns) {
+    return ((word & 1u) ? word - 1u + 2u * now_ns : word) >> 1;
+}
+
 u64 sched_cpu_idle_ns(unsigned cpu) {
     if (cpu >= DTB_MAX_CPUS) return 0;
     if (!g_cpu_sched[cpu].initialized) return 0;
-    return __atomic_load_n(&g_cpu_sched[cpu].idle_ns, __ATOMIC_RELAXED);
+    u64 word = __atomic_load_n(&g_cpu_sched[cpu].idle_clock, __ATOMIC_ACQUIRE);
+    wc_max_update(&g_idle_told[cpu], idle_clock_at(word, timer_now_ns()));
+    return __atomic_load_n(&g_idle_told[cpu], __ATOMIC_RELAXED);
 }
+
+#ifdef KERNEL_TESTS
+unsigned sched_test_idle_depth(unsigned cpu) {
+    return cpu < DTB_MAX_CPUS ? __atomic_load_n(&g_cpu_sched[cpu].sleep.depth, __ATOMIC_RELAXED) : 0;
+}
+#endif
 
 // V-4c-2b (VIVARIUM section 6.17): cumulative context switches performed on
 // `cpu` -- the /proc/stat `ctxt` source, summed across CPUs by the diorama.
@@ -2842,12 +2855,18 @@ static void timerwait_tick(void) {
 // CPU with work is back at the short re-poll after a few of them, one that a
 // thread visits now and then sleeps about as long as that stays away, and one
 // with nothing to do goes to the longest. A park that an IPI or a deadline
-// ended without a thread for this CPU changes nothing.
+// ended without a thread for this CPU changes nothing. Over a peer's backlog the
+// look at it comes again as soon as ever.
 VISIBLE_IF_KERNEL_TESTS
-unsigned tickless_idle_depth(unsigned depth, bool ran, bool slept_out) {
-    if (ran)
-        return depth ? depth - 1 : 0;
-    return slept_out && depth < TICKLESS_IDLE_DEEPEST ? depth + 1 : depth;
+u64 idle_sleep_next_ns(struct idle_sleep *s, u64 nctxt, bool starved) {
+    if (nctxt != s->nctxt) {
+        if (s->depth) s->depth--;
+    } else if (s->slept_out && s->depth < TICKLESS_IDLE_DEEPEST) {
+        s->depth++;
+    }
+    s->nctxt     = nctxt;
+    s->slept_out = false;
+    return TICKLESS_IDLE_BACKSTOP_NS << (starved ? 0 : s->depth);
 }
 
 VISIBLE_IF_KERNEL_TESTS
@@ -2970,11 +2989,13 @@ void sched_idle_park(bool tickless) {
     // or work that arrived after its look and was announced to another idle
     // peer; in the test phase any. Charge the whole park as starved if so. In
     // the periodic path the next <=1ms tick re-polls and ends a starved park
-    // fast; in tickless it can run to the backstop -- so a large starved_ns/max
+    // fast; in tickless it can run to the re-poll -- so a large starved_ns/max
     // is exactly the steal-gap regression's signature.
     bool starved = sched_has_runnable_work();
     u64 park_start = timer_now_ns();
+    __atomic_store_n(&cs->idle_clock, cs->idle_clock - 2u * park_start + 1u, __ATOMIC_RELEASE);
     u64 armed_target = 0;  // TI-4e: one-shot target, kept for the wake-source classify below
+    u64 repoll_at    = 0;
     if (go_tickless) {
         // Arm a one-shot to the nearest deadline (or the backstop) instead of
         // leaving the 1 kHz periodic tick armed -- a genuinely-idle CPU then
@@ -2983,17 +3004,12 @@ void sched_idle_park(bool tickless) {
         // observe: a peer placing work sends IPI_RESCHED which the WFI sees
         // pending, so the work-arrival wake is never lost across the arm
         // (I-9; specs/sched_tickless.tla Register-before-Park).
-        u64 nctxt = __atomic_load_n(&cs->nctxt, __ATOMIC_RELAXED);
-        cs->idle_depth = (u8)tickless_idle_depth(cs->idle_depth, nctxt != cs->idle_nctxt,
-                                                 cs->idle_slept_out);
-        cs->idle_nctxt = nctxt;
-        // Over a peer's backlog the look at it comes again as soon as ever.
-        u64 repoll = TICKLESS_IDLE_BACKSTOP_NS << (starved ? 0 : cs->idle_depth);
+        u64 repoll = timer_ns_to_counter(idle_sleep_next_ns(
+            &cs->sleep, __atomic_load_n(&cs->nctxt, __ATOMIC_RELAXED), starved));
         u64 now    = timer_get_counter();
-        u64 last   = now + timer_ns_to_counter(repoll);
-        armed_target = tickless_target_cnt(now, timerwait_earliest_deadline(), last - now);
+        repoll_at    = now + repoll;
+        armed_target = tickless_target_cnt(now, timerwait_earliest_deadline(), repoll);
         timer_arm_oneshot_cnt(armed_target);
-        cs->idle_slept_out = armed_target == last;
     }
     __asm__ __volatile__("wfi" ::: "memory");
     sched_set_idle_in_wfi(false);
@@ -3006,9 +3022,10 @@ void sched_idle_park(bool tickless) {
         // LATENCY, not a stranding gap), which the 4 ms re-poll then mitigates.
         if (timer_get_counter() >= armed_target) {
             __atomic_fetch_add(&g_wc_tickless_oneshot_wakes, 1, __ATOMIC_RELAXED);
+            // A sleep over a peer's backlog says nothing about how quiet it is.
+            cs->sleep.slept_out = armed_target == repoll_at && !starved;
         } else {
             __atomic_fetch_add(&g_wc_tickless_ipi_wakes, 1, __ATOMIC_RELAXED);
-            cs->idle_slept_out = false;
         }
         // Wake-to-running restore, under the same IRQ-masked region so it runs
         // BEFORE any placed work is dispatched. Two jobs:
@@ -3029,17 +3046,13 @@ void sched_idle_park(bool tickless) {
     // TI-4d: charge the park. timer_now_ns() is monotonic CNTVCT-derived (a
     // register read, no vmexit), so bracketing the WFI is cheap. The tickless
     // subset is the load-bearing diagnostic (a tickless starved park can run to
-    // the 100ms backstop = the regression); the periodic remainder ends at the
+    // the re-poll = the regression); the periodic remainder ends at the
     // next <=1ms tick (the correct pre-tickless baseline). idle_ns/park_events
     // are the denominators.
-    u64 dt = timer_now_ns() - park_start;
+    u64 park_end = timer_now_ns();
+    u64 dt = park_end - park_start;
+    __atomic_store_n(&cs->idle_clock, cs->idle_clock - 1u + 2u * park_end, __ATOMIC_RELEASE);
     __atomic_fetch_add(&g_wc_park_events, 1, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&g_wc_idle_ns, dt, __ATOMIC_RELAXED);
-    // prowl-3a: the per-CPU split of the same idle time (the /ctl/cpu meter
-    // denominator). cs is this CPU's slot, stable across the park (the idle
-    // thread is cpu_pinned -- it never migrates), so this is the sole writer of
-    // cs->idle_ns; a cross-CPU reader __atomic_loads it (sched_cpu_idle_ns).
-    __atomic_fetch_add(&cs->idle_ns, dt, __ATOMIC_RELAXED);
     if (go_tickless)
         __atomic_fetch_add(&g_wc_tickless_parks, 1, __ATOMIC_RELAXED);
     if (starved) {

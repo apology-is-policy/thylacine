@@ -216,6 +216,8 @@ void test_timerbase_secondary_links_on_cpu0(void);
 void test_timerbase_ender_wakes_a_stranded_consumer(void);
 void test_tickless_target_cnt(void);
 void test_tickless_idle_depth(void);
+void test_tickless_idle_cpu_sleeps_longer(void);
+void test_tickless_idle_time_of_a_park(void);
 void test_smp_bringup_smoke(void);
 void test_smp_exception_stack_smoke(void);
 void test_smp_per_cpu_idle_smoke(void);

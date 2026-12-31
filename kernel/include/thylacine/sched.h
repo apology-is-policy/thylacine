@@ -150,7 +150,8 @@ void timer_base_unlock_for_test(irq_state_t s);
 
 // Tickless idle re-poll backstop (NO_HZ_IDLE; docs/TICKLESS-IDLE.md TI-4e, #299).
 // An idle CPU arms its one-shot to min(nearest deadline, now + this), so it
-// re-polls (sched() -> try_steal) at ~250 Hz. 4 ms (TI-4e, user-voted).
+// re-polls (sched() -> try_steal) at ~250 Hz while threads visit it, and less often
+// where none does (TICKLESS_IDLE_DEEPEST). 4 ms (TI-4e, user-voted).
 //
 // WHY 4 ms not the prior 100 ms: TI-4e root-caused the tickless boot slowdown to
 // the wake LATENCY, not a guest bug -- the wake path is IPI-prompt (measured:
@@ -162,18 +163,28 @@ void timer_base_unlock_for_test(irq_state_t s);
 // ~0% idle. The 4 ms re-poll keeps the dev-loop vCPUs warm enough for a fast HVF
 // boot (~7 s vs the ~17-35 s the 100 ms deep-park took) at ~5% HVF idle; on bare
 // metal the re-poll is ~free. The 100 ms deep-park (0.3% HVF idle, the #299
-// number) is the alternative -- 4 ms trades HVF idle for HVF dev-boot speed. A
-// v1.x adaptive (warm-while-active / deep-when-idle) or accel-gated backstop is
-// the recorded path to reclaim 0.3% HVF idle without the dev-boot cost.
+// number) is the alternative -- 4 ms trades HVF idle for HVF dev-boot speed. So
+// the length follows what the CPU meets: warm while active, deep when idle.
 #define TICKLESS_IDLE_BACKSTOP_NS  4000000ull
 // A CPU that finds nothing to run sleeps longer each time, twice as long as the
 // last, up to 4 ms << this = 128 ms.
 #define TICKLESS_IDLE_DEEPEST      5u
 
+// What an idle CPU knows of its last sleep: its count of switches then, how many times
+// the re-poll is doubled, and whether that sleep lasted until its re-poll.
+struct idle_sleep {
+    u64  nctxt;
+    u8   depth;
+    bool slept_out;
+};
+
 #ifdef KERNEL_TESTS
-// Pure: how many times the re-poll is doubled at the next park. `ran`: a thread
-// ran here since the last one; `slept_out`: that one lasted until its re-poll.
-unsigned tickless_idle_depth(unsigned depth, bool ran, bool slept_out);
+// Pure: how long the next sleep may last, in ns. `nctxt`: the CPU's switches so far, which
+// tell whether a thread ran since the last one; `starved`: a peer has work queued.
+u64 idle_sleep_next_ns(struct idle_sleep *s, u64 nctxt, bool starved);
+// Pure: the ns that a CPU's idle word says at `now_ns` (struct CpuSched.idle_clock).
+u64 idle_clock_at(u64 word, u64 now_ns);
+unsigned sched_test_idle_depth(unsigned cpu);
 
 // Tickless idle (NO_HZ_IDLE; docs/TICKLESS-IDLE.md TI-2). Pure: the absolute
 // CNTVCT value an idle CPU arms its one-shot to, given the current counter, the
@@ -434,11 +445,13 @@ bool sched_at_rest_as_cpu_takes_for_test(unsigned cpu); // the same, asked while
 // i.e. production -- g_sched_notify_enabled on). The split is load-bearing for
 // the TI-4 question: a starved PERIODIC park ends at the next <=1ms tick (the
 // pre-tickless baseline, correct), so most boot-time starvation is periodic
-// test-phase re-poll; a starved TICKLESS park can run to the 100ms backstop, so
-// the TICKLESS starved_ns / max is the regression's clean signal.
+// test-phase re-poll; a starved TICKLESS park can run to the re-poll, which stays at
+// TICKLESS_IDLE_BACKSTOP_NS for one, so the TICKLESS starved_ns / max is the
+// regression's clean signal. Work that comes DURING a park is not in it: that park
+// began with nothing queued, and what ends it is the work's own IPI.
 struct sched_wc_stats {
     u64 park_events;     // total idle parks (periodic + tickless)
-    u64 idle_ns;         // total ns spent parked (the denominator)
+    u64 idle_ns;         // total ns spent parked (the denominator), parks under way included
     u64 starved_events;  // total parks committed while work was queued elsewhere
     u64 starved_ns;      // total ns parked while work was queued
     u64 max_starved_ns;  // the single longest starved park (any regime)
@@ -453,7 +466,8 @@ void sched_wc_stats(struct sched_wc_stats *out);
 
 // prowl-3a (PROWL-DESIGN.md section 3.4): cumulative ns `cpu` spent idle-parked
 // -- the per-CPU meter denominator for /ctl/cpu (utilization = 1 - the idle_ns
-// fraction, diffed across polls). Coherent __atomic snapshot; 0 for an
+// fraction, diffed across polls), a park that is under way included, so a reader is
+// never behind by the length of one. Never less than what was told before; 0 for an
 // out-of-range or not-yet-initialized CPU. READ-ONLY telemetry.
 u64 sched_cpu_idle_ns(unsigned cpu);
 
