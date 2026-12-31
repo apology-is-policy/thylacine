@@ -1,0 +1,1 @@
+board-write board-write-ramfs board-read-ramfs warden-card
