@@ -171,3 +171,54 @@ fn no_line_draws_a_name_as_it_is() {
     assert!(read > 60 && coloured > 25 && complaints > 145 && written > 70, "{read} files: {coloured} coloured lines, {complaints} complaints, {written} written");
     assert_eq!(found, std::vec::Vec::<String>::new());
 }
+
+/// halcyon, newns and viv do not have `complain!`: what guards a name stands in each of them once, and
+/// a line that prints an operand is one of these, which somebody has looked at. A new one is not.
+#[test]
+fn what_other_programs_print_was_looked_at() {
+    let usr = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let guards = [
+        ("halcyon", "eprintln!(\"{}\", shown(&format!($($what)*), true))"),
+        ("halcyon", "shown(name, libthyla_rs::stdout_is_terminal())"),
+        ("newns", "let name: String = String::from_utf8_lossy(args[1]).chars().map(|c| if c.is_control() { '?' } else { c })"),
+        ("viv", "let msg: String = msg.chars().map(|c| if c.is_control() { '?' } else { c })"),
+    ];
+    // Numbers, words of their own, and names that `is_safe_name` or a guard above has seen.
+    let looked_at = [
+        ("halcyon", "shown(&format!($($what)*), true)"),
+        ("halcyon", "id"),
+        ("halcyon", "id, child.pid()"),
+        ("halcyon", "tagged"),
+        ("halcyon", "n_landed, spawned.len() + failed"),
+        ("halcyon", "rc"),
+        ("halcyon", "r.name, r.tier.as_str(), shadowed"),
+        ("newns", "point, error(root)"),
+        ("newns", "point, error(rc)"),
+        ("newns", "name, err"),
+        ("viv", "msg"),
+    ];
+    let (mut found, mut printed) = (std::vec::Vec::new(), 0);
+    for program in ["halcyon", "newns", "viv"] {
+        let text = std::fs::read_to_string(usr.join(program).join("src/main.rs")).unwrap();
+        for (_, guard) in guards.iter().filter(|(p, _)| *p == program) {
+            if text.matches(guard).count() != 1 {
+                found.push(std::format!("{program}: not once: {guard}"));
+            }
+        }
+        for (at, word) in ["println!(", "print!(", "writeln!(", " write!("].iter().flat_map(|w| text.match_indices(w)) {
+            let call = operands_of(&text[at + word.len()..]);
+            let Some((line, operands)) = call.split_once('"').and_then(|(_, rest)| rest.split_once("\",")) else {
+                continue;
+            };
+            printed += 1;
+            let bare: std::vec::Vec<&str> = operands.split(',').map(str::trim).filter(|o| !o.is_empty() && !o.starts_with("named(")).collect();
+            let bare = bare.join(", ");
+            let inside = line.split('{').skip(1).any(|part| part.starts_with(|c: char| c.is_ascii_lowercase() || c == '_'));
+            if inside || !(bare.is_empty() || looked_at.contains(&(program, bare.as_str()))) {
+                found.push(std::format!("{program}: {bare} in {line}"));
+            }
+        }
+    }
+    assert!(printed > 14, "only {printed} lines read");
+    assert_eq!(found, std::vec::Vec::<std::string::String>::new());
+}
