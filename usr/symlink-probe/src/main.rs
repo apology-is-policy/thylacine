@@ -762,8 +762,8 @@ pub extern "C" fn rs_main() -> i64 {
     );
     c.errs("J link is gone", open_err(&simple), Error::NotFound);
 
-    // --- M: the SINGLE-HOP TWIN refuses a symlink (audit F2, the P1).
-    //     `t_walk_open` does not enter stalk and cannot expand -- but it must
+    // --- M: `t_walk_open` refuses a symlink (audit F2, the P1).
+    //     It takes one component and never follows a link there -- and it must
     //     not hand the link to Dev.open either. Two reasons the audit made
     //     concrete: the DAC check there reads the LINK's mode, which is 0777
     //     by POSIX convention and so passes for everyone; and what the server
@@ -809,8 +809,7 @@ pub extern "C" fn rs_main() -> i64 {
     //     handle, so that is the only shape that can see the store happen.
     //
     //     The vehicle is SYS_OPEN with an explicit dirfd -- NOT t_walk_open,
-    //     which is a single-hop twin that bypasses stalk entirely and does not
-    //     expand at all (task #184; a first draft of this leg used it and
+    //     which never follows a link at its name (task #184; a first draft of this leg used it and
     //     passed against a kernel with the re-anchor deleted, because opening
     //     the LINK also returns a handle).
     //
