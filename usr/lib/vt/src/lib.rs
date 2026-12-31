@@ -310,6 +310,12 @@ pub fn no_text(line: &[Cell], i: usize) -> bool {
     line[i].left_over() || line[i].ch == ' ' && i > 0 && wide(&line[i - 1])
 }
 
+/// The one character that is `letter` with `mark` over it, where there is one. A cell
+/// holds one character, so a mark without is lost.
+pub fn composed(letter: char, mark: char) -> Option<char> {
+    compose::compose(letter, mark)
+}
+
 pub fn char_width(c: char) -> usize {
     let cp = c as u32;
     if cp == 0 || is_combining(c) {
@@ -319,6 +325,11 @@ pub fn char_width(c: char) -> usize {
         return 2;
     }
     1
+}
+
+/// The cells that `s` takes, for whoever puts something behind it in a column.
+pub fn str_width(s: &str) -> usize {
+    s.chars().map(char_width).sum()
 }
 
 // Sorted, non-overlapping inclusive nonspacing-mark ranges (Kuhn's combining
@@ -3266,6 +3277,16 @@ mod tests {
                 assert!(a > pv, "range {:#x} not strictly after {:#x}", a, pv);
             }
             prev = Some(b);
+        }
+    }
+
+    #[test]
+    fn a_text_is_as_wide_as_the_cells_that_it_is_drawn_in() {
+        for (s, w) in [("", 0), ("abc", 3), ("e\u{301}te\u{301}", 3), ("\u{e9}t\u{e9}", 3), ("\u{65e5}\u{672c}.txt", 8), ("\u{ac00}\u{1112}\u{1161}\u{11ab}", 4)] {
+            assert_eq!(str_width(s), w, "{s:?}");
+            let mut v = Vt::new(20, 2);
+            v.feed(s.as_bytes());
+            assert_eq!((v.cx, v.cy), (w, 0), "{s:?}");
         }
     }
 

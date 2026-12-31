@@ -91,13 +91,14 @@ impl Widget for Paragraph<'_> {
             if self.wrap && !logical.is_empty() {
                 let mut count = 0usize;
                 let mut start = 0usize;
-                for (bi, _) in logical.char_indices() {
-                    if count == w {
+                for (bi, ch) in logical.char_indices() {
+                    let cells = vt::char_width(ch).min(w);
+                    if count + cells > w {
                         slices.push(&logical[start..bi]);
                         start = bi;
                         count = 0;
                     }
-                    count += 1;
+                    count += cells;
                 }
                 slices.push(&logical[start..]);
             } else {
@@ -111,7 +112,7 @@ impl Widget for Paragraph<'_> {
                 if row >= area.height {
                     return;
                 }
-                buf.set_str(area.x, area.y + row, s, self.style);
+                buf.set_run(area.x, area.y + row, area.right(), s, self.style);
                 row += 1;
                 produced += 1;
             }
@@ -211,16 +212,7 @@ impl Widget for Block<'_> {
             let inset = if self.drawn(area) { 1 } else { 0 };
             let tx = area.x + inset;
             let max = area.width.saturating_sub(2 * inset);
-            let mut cx = tx;
-            let mut left = max;
-            for ch in t.chars() {
-                if left == 0 {
-                    break;
-                }
-                buf.set_cell(cx, area.y, Cell::new(ch, self.title_style));
-                cx = cx.saturating_add(1);
-                left -= 1;
-            }
+            buf.set_run(tx, area.y, tx.saturating_add(max), t, self.title_style);
         }
     }
 }
@@ -292,7 +284,7 @@ impl Widget for List<'_> {
                     buf.set_cell(x, y, Cell::new(' ', style));
                 }
             }
-            buf.set_str(area.x, y, self.items[idx], style);
+            buf.set_run(area.x, y, area.right(), self.items[idx], style);
         }
     }
 }
@@ -354,8 +346,8 @@ impl Widget for StatusLine<'_> {
         for x in area.x..area.right() {
             buf.set_cell(x, y, Cell::new(' ', self.fill));
         }
-        let right_w = self.right.text.chars().count() as u16;
-        let center_w = self.center.text.chars().count() as u16;
+        let right_w = vt::str_width(self.right.text) as u16;
+        let center_w = vt::str_width(self.center.text) as u16;
         let rx = area.right().saturating_sub(right_w).max(area.x);
         let cx = area.x + area.width.saturating_sub(center_w) / 2;
         place_span(buf, area.x, y, area.right(), self.left, self.fill);
@@ -367,24 +359,17 @@ impl Widget for StatusLine<'_> {
 /// Write `span` from `(x, y)` up to `max_x`, painting its fg/attr over the bar
 /// `fill` background (a span may override the bg explicitly).
 fn place_span(buf: &mut Buffer, x: u16, y: u16, max_x: u16, span: Span<'_>, fill: Style) {
-    let mut cx = x;
-    for ch in span.text.chars() {
-        if cx >= max_x {
-            break;
-        }
-        let bg = if matches!(span.style.bg, Color::Reset) {
-            fill.bg
-        } else {
-            span.style.bg
-        };
-        let st = Style {
-            fg: span.style.fg,
-            bg,
-            attr: span.style.attr,
-        };
-        buf.set_cell(cx, y, Cell::new(ch, st));
-        cx = cx.saturating_add(1);
-    }
+    let bg = if matches!(span.style.bg, Color::Reset) {
+        fill.bg
+    } else {
+        span.style.bg
+    };
+    let st = Style {
+        fg: span.style.fg,
+        bg,
+        attr: span.style.attr,
+    };
+    buf.set_run(x, y, max_x, span.text, st);
 }
 
 /// A node in a `Tree`: a label + style, a collapsed/expanded flag, and children.
@@ -604,24 +589,9 @@ impl Widget for Tree<'_> {
             let lx = mx.saturating_add(2); // marker + a one-cell gap
             // Clip to the widget's right edge (like Table/Tabs); `set_str` would
             // clip only to the whole buffer, overflowing a sub-rect tile.
-            write_clip(buf, lx, y, tr.label, style, area.right());
+            buf.set_run(lx, y, area.right(), tr.label, style);
         }
     }
-}
-
-/// Write `s` at `(x, y)`, one cell per char, clipped at `max_x` (the widget's
-/// right edge -- `Buffer::set_str` clips to the whole buffer, which would
-/// overflow a sub-rect widget). Returns the x just past the last written cell.
-fn write_clip(buf: &mut Buffer, x: u16, y: u16, s: &str, style: Style, max_x: u16) -> u16 {
-    let mut cx = x;
-    for ch in s.chars() {
-        if cx >= max_x {
-            break;
-        }
-        buf.set_cell(cx, y, Cell::new(ch, style));
-        cx = cx.saturating_add(1);
-    }
-    cx
 }
 
 /// A `Table` row: either a data row (one string per column) or a full-width
@@ -749,7 +719,7 @@ fn render_row_cells(
         }
         if let Some(cell) = cells.get(i) {
             let colend = cx.saturating_add(w).min(area.right());
-            write_clip(buf, cx, y, cell, style, colend);
+            buf.set_run(cx, y, colend, cell, style);
         }
         cx = cx.saturating_add(w).saturating_add(1); // + a one-cell gap
     }
@@ -767,7 +737,7 @@ fn render_divider(buf: &mut Buffer, area: Rect, y: u16, label: &str, style: Styl
     let mut x = start;
     buf.set_cell(x, y, Cell::new(' ', style));
     x = x.saturating_add(1);
-    x = write_clip(buf, x, y, label, style, area.right());
+    x = buf.set_run(x, y, area.right(), label, style);
     if x < area.right() {
         buf.set_cell(x, y, Cell::new(' ', style));
     }
@@ -876,7 +846,7 @@ impl Widget for Tabs<'_> {
                 break;
             }
             if i > 0 {
-                x = write_clip(buf, x, y, self.divider, self.style, max);
+                x = buf.set_run(x, y, max, self.divider, self.style);
                 if x >= max {
                     break;
                 }
@@ -886,7 +856,7 @@ impl Widget for Tabs<'_> {
             } else {
                 self.style
             };
-            x = write_clip(buf, x, y, title, st, max);
+            x = buf.set_run(x, y, max, title, st);
         }
     }
 }
@@ -1024,6 +994,24 @@ mod tests {
         // 1-wide area: no border drawn, inner == area (no negative shrink).
         let b = Block::new();
         assert_eq!(b.inner(Rect::new(0, 0, 1, 3)), Rect::new(0, 0, 1, 3));
+    }
+
+    fn row(b: &Buffer, y: u16) -> alloc::string::String {
+        (0..b.area.width).map(|x| b.get(x, y).unwrap()).filter(|c| !c.is_rest()).map(|c| c.symbol).collect()
+    }
+
+    #[test]
+    fn a_wrap_counts_cells() {
+        let mut b = Buffer::empty(Rect::new(0, 0, 5, 3));
+        Paragraph::new("ae\u{301}\u{65e5}\u{672c}\u{8a9e}b").wrap(true).render(Rect::new(0, 0, 5, 3), &mut b);
+        assert_eq!([row(&b, 0), row(&b, 1), row(&b, 2)], ["a\u{e9}\u{65e5} ", "\u{672c}\u{8a9e}b", "     "]);
+    }
+
+    #[test]
+    fn a_bar_places_its_texts_by_cells() {
+        let mut b = Buffer::empty(Rect::new(0, 0, 12, 1));
+        StatusLine::new().center(Span::raw("\u{65e5}\u{672c}")).right(Span::raw("\u{8a9e}\u{8a9e}")).render(Rect::new(0, 0, 12, 1), &mut b);
+        assert_eq!(row(&b, 0), "    \u{65e5}\u{672c}\u{8a9e}\u{8a9e}");
     }
 
     #[test]
@@ -1222,7 +1210,7 @@ mod tests {
     #[test]
     fn tree_label_clips_to_the_tile_right_edge() {
         // A label longer than the tile must not spill past area.right() into a
-        // neighbouring pane. Table/Tabs clip with write_clip; Tree must too
+        // neighbouring pane. Table/Tabs clip at their own edge; Tree must too
         // (`set_str` would clip only to the whole buffer). The tile occupies
         // cols [0,5) of a 10-wide buffer; the leaf label starts at col 2.
         let roots = vec![TreeItem::leaf("abcdefghij")];

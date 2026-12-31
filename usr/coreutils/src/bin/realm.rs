@@ -24,7 +24,7 @@ use alloc::format;
 use core::fmt::Write as _;
 use coreutils::color::{self, ColorMode};
 use coreutils::nsmount::MountRealms;
-use coreutils::{meta, palette, usage};
+use coreutils::{boxd, meta, palette, usage};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs;
 use libthyla_rs::{eprintln, io};
@@ -153,7 +153,7 @@ fn run(args: Args) -> i64 {
             realm,
             color::reset(on),
             color::col(color, on),
-            path,
+            boxd::shown(path, on),
             color::reset(on),
             rw = rw
         );

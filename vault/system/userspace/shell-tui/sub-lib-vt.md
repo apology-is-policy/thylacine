@@ -15,7 +15,7 @@ hazards: []
 abis: []
 design: ["docs/AURORA.md", "docs/HALCYON.md section 13.4", "docs/HALCYON.md section 14.3", "docs/KAUA-TERM.md", "docs/UTOPIA-VISUAL.md section 1", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -83,6 +83,9 @@ frames that tear).
 
 `char_width(c)` is the cells a character takes: 0 for a combining mark, 2 for a
 wide one. [[sub-textnav]] reads it to keep a mark with the letter it is drawn over.
+`str_width(s)` is their sum: whoever puts something behind a text in a column asks it,
+because a count of characters is wrong for a joined accent and for a wide letter
+([[sub-beacon]]'s `boxd`, and through it the listings of [[sub-coreutils-presenters]]).
 
 **A mark is folded into the character before it** where Unicode has one character for the two
 (`compose`, Normalization Form C): `e` and U+0301 are `é`, a kana takes its voicing mark, and a Hangul

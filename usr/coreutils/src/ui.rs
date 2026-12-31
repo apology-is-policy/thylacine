@@ -31,14 +31,14 @@ impl Row {
 /// label) around `rows`. Borders match `ls -l`'s furniture; the row content
 /// carries its own color.
 pub fn card(out: &mut OutSink, title: &str, right: &str, rows: &[Row], on: bool) {
-    let content_w = rows.iter().map(|r| r.plain.chars().count()).max().unwrap_or(0);
+    let content_w = rows.iter().map(|r| boxd::width(&r.plain)).max().unwrap_or(0);
     let total = boxd::fit(content_w, title, right, "");
     let dim = color::col(palette::DIM, on);
     let rst = color::reset(on);
 
     let _ = writeln!(out, "{}{}{}", dim, boxd::top(total, title, right), rst);
     for r in rows {
-        let pad = boxd::pad(total, r.plain.chars().count());
+        let pad = boxd::pad(total, boxd::width(&r.plain));
         let spaces: String = core::iter::repeat_n(' ', pad).collect();
         // │ {colored}{pad} │  -- the borders DIM, the content's own color intact.
         let _ = writeln!(out, "{}{}{} {}{} {}{}{}", dim, boxd::V, rst, r.colored, spaces, dim, boxd::V, rst);

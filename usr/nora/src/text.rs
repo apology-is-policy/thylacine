@@ -26,6 +26,8 @@ use alloc::collections::TryReserveError;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::cells;
+
 /// A buffer position: `(row, col)`, both 0-based, `col` a CHARACTER index in
 /// `[0, char_len(row)]`.
 pub use textnav::Pos;
@@ -159,49 +161,61 @@ impl TextBuffer {
     }
 
     /// Set the cursor, clamping `row` to a valid line and `col` to that line's
-    /// `[0, char_len]`.
+    /// `[0, char_len]`. It stands on a letter, so a mark's column is its letter's.
     pub fn set_cursor(&mut self, row: usize, col: usize) {
         let last = self.lines.len().saturating_sub(1);
         self.row = row.min(last);
         self.col = col.min(self.char_len(self.row));
+        (_, self.col) = textnav::group_start(self, self.cursor());
+    }
+
+    /// `[a, b]` in order, with all of the letters at its ends.
+    pub fn whole(&self, a: Pos, b: Pos) -> (Pos, Pos) {
+        let (lo, hi) = order(a, b);
+        (textnav::group_start(self, lo), textnav::group_end(self, hi))
     }
 
     // -- navigation (cursor moves; no mutation) ---------------------------
 
-    /// Left one char; at column 0 wraps to the end of the previous line
+    /// Left one letter with its marks; at column 0 wraps to the end of the previous line
     /// (tui-textarea `Back` semantics, shared by `h` and Left).
     pub fn move_left(&mut self) {
         if self.col > 0 {
-            self.col -= 1;
+            self.set_cursor(self.row, self.col - 1);
         } else if self.row > 0 {
             self.row -= 1;
             self.col = self.char_len(self.row);
         }
     }
 
-    /// Right one char; at end-of-line wraps to the start of the next line.
+    /// Right one letter with its marks; at end-of-line wraps to the start of the next line.
     pub fn move_right(&mut self) {
         if self.col < self.char_len(self.row) {
-            self.col += 1;
+            self.col = textnav::group_end(self, self.cursor()).1 + 1;
         } else if self.row + 1 < self.lines.len() {
             self.row += 1;
             self.col = 0;
         }
     }
 
+    /// To line `row`, straight up or down on the screen (clamped to its length).
+    fn move_to_row(&mut self, row: usize) {
+        let cell = cells::before(self.line(self.row), self.col);
+        self.col = cells::at(self.line(row), cell);
+        self.row = row;
+    }
+
     /// Up one line, preserving the column (clamped to the new line's length).
     pub fn move_up(&mut self) {
         if self.row > 0 {
-            self.row -= 1;
-            self.col = self.col.min(self.char_len(self.row));
+            self.move_to_row(self.row - 1);
         }
     }
 
     /// Down one line, preserving the column (clamped).
     pub fn move_down(&mut self) {
         if self.row + 1 < self.lines.len() {
-            self.row += 1;
-            self.col = self.col.min(self.char_len(self.row));
+            self.move_to_row(self.row + 1);
         }
     }
 
@@ -217,14 +231,12 @@ impl TextBuffer {
 
     /// To the first line (column clamped).
     pub fn move_top(&mut self) {
-        self.row = 0;
-        self.col = self.col.min(self.char_len(self.row));
+        self.move_to_row(0);
     }
 
     /// To the last line (column clamped).
     pub fn move_bottom(&mut self) {
-        self.row = self.lines.len().saturating_sub(1);
-        self.col = self.col.min(self.char_len(self.row));
+        self.move_to_row(self.lines.len().saturating_sub(1));
     }
 
     /// Forward to the start of the next small-word (`w`): past the current run
@@ -241,7 +253,8 @@ impl TextBuffer {
 
     /// Forward to the END of the next small-word (`e`): the last char of the run.
     pub fn move_word_end(&mut self) {
-        (self.row, self.col) = textnav::word_end(self, self.cursor());
+        let (row, col) = textnav::word_end(self, self.cursor());
+        self.set_cursor(row, col);
     }
 
     /// Backward to the start of the current-or-previous small-word (`b`); stops
@@ -370,30 +383,38 @@ impl TextBuffer {
         })
     }
 
-    /// Delete the character before the cursor (Backspace); at column 0 joins
-    /// the current line onto the end of the previous one.
-    pub fn backspace(&mut self) {
+    /// Delete the letter before the cursor with its marks (Backspace); at column 0
+    /// joins the current line onto the end of the previous one. Returns how many
+    /// characters of the cursor's line are gone.
+    pub fn backspace(&mut self) -> usize {
         self.rev += 1;
         if self.col > 0 {
-            let bi = byte_of(&self.lines[self.row], self.col - 1);
-            self.lines[self.row].remove(bi);
-            self.col -= 1;
+            let from = textnav::group_start(self, (self.row, self.col - 1)).1;
+            let line = &mut self.lines[self.row];
+            let (a, b) = (byte_of(line, from), byte_of(line, self.col));
+            line.replace_range(a..b, "");
+            let gone = self.col - from;
+            self.col = from;
+            return gone;
         } else if self.row > 0 {
             let cur = self.lines.remove(self.row);
             self.row -= 1;
             self.col = self.char_len(self.row);
             self.lines[self.row].push_str(&cur);
         }
+        0
     }
 
-    /// Delete the character at the cursor (`x` / Delete); at end-of-line joins
+    /// Delete the letter at the cursor with its marks (`x` / Delete); at end-of-line joins
     /// the next line up (deletes the line break).
     pub fn delete_char(&mut self) {
         self.rev += 1;
         let len = self.char_len(self.row);
         if self.col < len {
-            let bi = byte_of(&self.lines[self.row], self.col);
-            self.lines[self.row].remove(bi);
+            let to = textnav::group_end(self, self.cursor()).1 + 1;
+            let line = &mut self.lines[self.row];
+            let (a, b) = (byte_of(line, self.col), byte_of(line, to));
+            line.replace_range(a..b, "");
         } else if self.row + 1 < self.lines.len() {
             let next = self.lines.remove(self.row + 1);
             self.lines[self.row].push_str(&next);
@@ -416,10 +437,10 @@ impl TextBuffer {
         self.col = self.col.min(self.char_len(self.row));
     }
 
-    /// The text spanning `[a, b]` inclusive (positions normalized internally),
+    /// The text spanning `[a, b]` inclusive (`whole` letters at both ends),
     /// with `'\n'` between lines -- the visual-mode yank/cut payload.
     pub fn range_text(&self, a: Pos, b: Pos) -> String {
-        let (lo, hi) = order(a, b);
+        let (lo, hi) = self.whole(a, b);
         let mut out = String::new();
         if lo.0 == hi.0 {
             // hi.1 is inclusive -> +1 for the exclusive char-slice end.
@@ -440,7 +461,7 @@ impl TextBuffer {
     /// Delete the inclusive span `[a, b]`; the cursor lands at the span start.
     pub fn delete_range(&mut self, a: Pos, b: Pos) {
         self.rev += 1;
-        let (lo, hi) = order(a, b);
+        let (lo, hi) = self.whole(a, b);
         let prefix = char_slice(self.line(lo.0), 0, lo.1).to_string();
         let suffix = char_slice(self.line(hi.0), hi.1 + 1, self.char_len(hi.0)).to_string();
         let mut merged = prefix;
@@ -567,8 +588,9 @@ impl textnav::Lines for TextBuffer {
     fn len(&self, row: usize) -> usize {
         self.char_len(row)
     }
+    /// A NUL of the text is a character with a cell of its own, and not `REST`.
     fn at(&self, row: usize, col: usize) -> Option<char> {
-        self.char_at(row, col)
+        self.char_at(row, col).map(|ch| if ch == textnav::REST { '\u{1}' } else { ch })
     }
 }
 
@@ -609,6 +631,56 @@ mod tests {
     /// costs the LSP client a document sync (fail-soft, but wrong), and this
     /// is the thing that catches it.
     #[test]
+    fn the_cursor_and_the_edits_take_a_letter_with_its_marks() {
+        let mut t = TextBuffer::new("ae\u{301}\u{323}b");
+        let mut cols = alloc::vec::Vec::new();
+        for _ in 0..3 {
+            t.move_right();
+            cols.push(t.cursor().1);
+        }
+        assert_eq!(cols, [1, 4, 5]);
+        t.move_left();
+        t.move_left();
+        assert_eq!(t.cursor(), (0, 1));
+        // A mark's column is its letter's.
+        t.set_cursor(0, 3);
+        assert_eq!(t.cursor(), (0, 1));
+        assert_eq!(t.range_text((0, 1), (0, 1)), "e\u{301}\u{323}");
+        let mut cut = t.clone();
+        cut.delete_char();
+        assert_eq!((cut.content().trim_end(), cut.cursor()), ("ab", (0, 1)));
+        let mut cut = t.clone();
+        cut.delete_range((0, 0), (0, 1));
+        assert_eq!((cut.content().trim_end(), cut.cursor()), ("b", (0, 0)));
+        t.set_cursor(0, 4);
+        assert_eq!((t.backspace(), t.content().trim_end(), t.cursor()), (3, "ab", (0, 1)));
+        // A NUL is a character of its own.
+        let mut t = TextBuffer::new("a\0b");
+        t.move_right();
+        assert_eq!(t.cursor(), (0, 1));
+        t.delete_char();
+        assert_eq!(t.content().trim_end(), "ab");
+    }
+
+    #[test]
+    fn up_and_down_are_straight_on_the_screen() {
+        let mut t = TextBuffer::new("\u{65e5}\u{65e5}ab\nabcdef\ne\u{301}\u{65e5}xyz");
+        t.set_cursor(0, 2);
+        t.move_down();
+        assert_eq!(t.cursor(), (1, 4));
+        t.move_down();
+        assert_eq!(t.cursor(), (2, 4));
+        t.set_cursor(1, 2);
+        t.move_down();
+        assert_eq!(t.cursor(), (2, 2)); // over the second half of the wide letter
+        t.move_top();
+        assert_eq!(t.cursor(), (0, 0));
+        t.set_cursor(0, 3);
+        t.move_bottom();
+        assert_eq!(t.cursor(), (2, 5));
+    }
+
+    #[test]
     fn rev_bumps_on_every_content_mutation_only() {
         // Movement never bumps.
         let mut t = TextBuffer::new("alpha\nbeta\ngamma");
@@ -632,7 +704,7 @@ mod tests {
         bump("insert_char", &|t| t.insert_char('x'));
         bump("insert_newline", &|t| t.insert_newline());
         bump("insert_str", &|t| t.insert_str("xy"));
-        bump("backspace", &|t| t.backspace());
+        bump("backspace", &|t| { t.backspace(); });
         bump("delete_char", &|t| t.delete_char());
         bump("delete_line", &|t| t.delete_line());
         bump("delete_range", &|t| t.delete_range((0, 0), (1, 1)));
