@@ -4308,6 +4308,9 @@ static void loom_private_executor_loop(struct Loom *l) {
         bool closing=l->service_closing;
         spin_unlock(&l->lock);
         if (closing || __atomic_load_n(&l->sqpoll_stopping,__ATOMIC_ACQUIRE)) return;
+#ifdef KERNEL_TESTS
+        loom_private_close_boundary_for_test(l,8); // open at the look, before the visit
+#endif
         // Same bounded primitive as explicit progress. No legacy SQ drain or
         // blocking client pump is reachable from this internal private branch.
         if (loom_engine_ready_visit(l,timer_now_ns())>0) continue;
