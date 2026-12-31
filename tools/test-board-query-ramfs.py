@@ -125,6 +125,11 @@ class Diagnostic(unittest.TestCase):
             with self.assertRaises(ValueError):
                 query.archive(self.release)
 
+    def test_no_owner_of_the_start_that_writes(self):
+        self.owner.write_bytes(elf(b"board-owner: ask-only pool-record=3"))
+        with self.assertRaisesRegex(ValueError, "start that writes"):
+            query.archive(self.release)
+
     def test_no_fallback_or_links(self):
         moved = self.release / "warden"
         self.warden.rename(moved)
