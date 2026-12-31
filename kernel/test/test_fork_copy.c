@@ -521,7 +521,7 @@ static const char *fc_paid(struct Proc *p) {
     if (!g_fc.peer || sys_burrow_decommit_for_proc(p, g_fc.va + FC_LEN - PAGE_SIZE, PAGE_SIZE) != 0)
         return "fixture: a second thread, and a page to pay for";
     g_fc_paying = FC_COUNTS;
-    g_fc_parked = capacity_pool_pages() - capacity_pool_charged();
+    g_fc_parked = capacity_pool_pages() - noisy_pool_charged();
     capacity_pool_park_for_test(g_fc_parked);
     capacity_reclaim_only_for_test(fc_finds_room);
     ready(g_fc.peer);
@@ -547,10 +547,10 @@ static const char *fc_paid(struct Proc *p) {
 }
 void test_fork_copy_a_commit_that_has_paid(void) {
     static const struct fc_case c = { "a commit that has paid", NULL, fc_commit_all, FC_PAGES };
-    const u32 pool = capacity_pool_charged();
+    const u32 pool = noisy_pool_charged();
     const char *err = fc_run(&c, fc_paid);
     TEST_ASSERT(err == NULL, err);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool, "nothing is left of it");
+    TEST_EXPECT_EQ(noisy_pool_charged(), pool, "nothing is left of it");
 }
 
 // A commit of a page that nobody has touched, and there is none to be had until the first pause of
@@ -565,7 +565,7 @@ static bool fc_commit_fresh(struct Proc *p) {
 }
 static u32 fc_finds_none(u32 want) { (void)want; return 0; }
 static void fc_gap_without_a_page(struct AddrSpace *as) {
-    const u32 parked = g_fc.gaps == 0 ? capacity_pool_pages() - capacity_pool_charged() : 0u;
+    const u32 parked = g_fc.gaps == 0 ? capacity_pool_pages() - noisy_pool_charged() : 0u;
     if (parked) {
         capacity_reclaim_only_for_test(fc_finds_none);
         capacity_pool_park_for_test(parked);
@@ -583,10 +583,10 @@ static const char *fc_waits_without_a_page(struct Proc *p) {
 }
 void test_fork_copy_a_commit_in_the_middle(void) {
     static const struct fc_case c = { "a commit in the middle", fc_a_fresh_page, fc_commit_fresh, FC_PAGES };
-    const u32 pool = capacity_pool_charged();
+    const u32 pool = noisy_pool_charged();
     const char *err = fc_run(&c, fc_waits_without_a_page);
     TEST_ASSERT(err == NULL, err);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool, "nothing is left of it");
+    TEST_EXPECT_EQ(noisy_pool_charged(), pool, "nothing is left of it");
 }
 
 // ---------------------------------------------------------------------------
