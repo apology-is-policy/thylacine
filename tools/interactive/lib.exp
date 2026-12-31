@@ -862,10 +862,21 @@ proc lc_console_login {} {
     }
 }
 
+# A text for `-ex`. With a character beyond ASCII in it expect 5.45 (macOS's) takes more
+# off its buffer than it matched, so the next wait misses what stood there, or it dies of
+# SIGBUS.
+proc lc_exact {text} {
+    if {[regexp {[^\x00-\x7f]} $text]} {
+        lc_fail "\[$text\] is no text for -ex: it has a character beyond ASCII; wait for it with -re (lc_expect_re)"
+    }
+    return $text
+}
+
 # Wait for an EXACT string, with extinction / timeout / eof as hard failures.
 # `phase` is a label for the failure message. Uses the command timeout.
 proc lc_expect {pat phase} {
     global lc_cmd_timeout timeout
+    lc_exact $pat
     set timeout $lc_cmd_timeout
     expect {
         -ex $pat        { lc_step "saw: $phase" }
@@ -1260,6 +1271,8 @@ proc lc_before {buffer wanted} {
 # wider form of the wanted line, or a line that a good run prints behind it.)
 proc lc_run_expect_hardfail {cmd expected failpat} {
     global lc_cmd_timeout timeout
+    lc_exact $expected
+    lc_exact $failpat
     lc_send $cmd
     set timeout $lc_cmd_timeout
     expect {
@@ -1283,6 +1296,7 @@ proc lc_run_expect_hardfail {cmd expected failpat} {
 # matched text is reported, since the pattern alone no longer says which line.
 proc lc_run_expect_hardfail_re {cmd expected failre} {
     global lc_cmd_timeout timeout
+    lc_exact $expected
     lc_send $cmd
     set timeout $lc_cmd_timeout
     expect {

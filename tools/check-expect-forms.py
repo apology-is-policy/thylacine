@@ -24,6 +24,10 @@ preference of its first quantifier, so one behind `\\d+` or `x*` is as greedy as
 when two of the guest's lines come in one read the match spans both. Say what the text may
 not hold: `[^\\r\\n]+`.
 
+An `-ex` text may hold only ASCII. With a character beyond it expect 5.45 takes more off its
+buffer than it matched, so the next wait misses what stood there, or it dies of SIGBUS.
+`-re` with the text's own signs escaped does neither.
+
 A scenario may not name a proc after one of expect's own commands. The library's helpers
 would call it: with a `proc send` of the scenario's, lc_raw_send typed the login's name into
 that, and not at the guest. (`exit` may be wrapped, by one that keeps the real one.)
@@ -43,6 +47,8 @@ INDIRECT = re.compile(r"(?:^|[;{\[])[ \t]*(?:uplevel[ \t]+#?\d+|eval)[ \t]+(?:ex
 NOT_A_FLAG = {"-re", "-ex", "-gl", "-brace"}
 LAZY = re.compile(r"(?:\.|\]|\)|\\[dwsDWS])[*+]\?")
 OWN = re.compile(r"^[ \t]*proc[ \t]+(send(?:_error|_log|_tty|_user)?|expect(?:_after|_background|_before|_tty|_user)?|exp_\w+|spawn|sleep|wait|close|interact|system|trap|stty|match_max|log_file|log_user)[ \t]", re.M)
+EXACT = re.compile(r'(?:^|[ \t{])-ex[ \t]+("(?:\\.|[^"\\\n])*"|\{[^}\n]*\}|[^ \t\n]+)', re.M)
+BEYOND = re.compile(r"[^\x00-\x7f]|\\x[89a-fA-F][0-9a-fA-F]|\\u(?:00[89a-fA-F]|0[1-9a-fA-F]|[1-9a-fA-F])|\\[23][0-7][0-7]")
 ARM_WORDS = {"timeout", "eof", "default", "full_buffer", "null"}
 
 
@@ -145,6 +151,12 @@ def lazy(text):
     return [n for n, line in lines if LAZY.search(line) and not line.lstrip().startswith("#")]
 
 
+def beyond(text):
+    found = [m for m in EXACT.finditer(text) if BEYOND.search(m.group(1))]
+    lines = text.split("\n")
+    return [n for n in (line_of(text, m.start(1)) for m in found) if not lines[n - 1].lstrip().startswith("#")]
+
+
 def taken(text):
     return [line_of(text, m.start(1)) for m in OWN.finditer(text)]
 
@@ -226,6 +238,15 @@ def self_test():
         if lazy(t):
             print("check-expect-forms: self-test FALSE HIT:", repr(t))
             ok = False
+    for t in ('    -ex "\u017elu\u0165" {}\n', '    -ex "a \\u00e9" {}\n', '    -ex "\\xe2\\x8a" {}\n', '    -ex {\u22a2} {}\n', 'expect -ex \u00b5\n',
+              '    -ex "\\u22a2" {}\n', '    -ex "\\342" {}\n', '    -ex "a \\" \u00e9" {}\n'):
+        if beyond("#\n" + t) != [2]:
+            print("check-expect-forms: self-test MISSED:", repr(t))
+            ok = False
+    for t in ('    -ex "a" { puts "\u00e9" }\n', '    -re {\u00e9} {}\n', '    # -ex "\u00e9"\n', '    -ex "\\x1b\\[33m> \\u001b" {}\n', '    -ex "\\033\\177" {}\n', '    -ex $pat {}\n'):
+        if beyond(t):
+            print("check-expect-forms: self-test FALSE HIT:", repr(t))
+            ok = False
     for t in ("proc send {args} {\n}\n", "    proc expect_user {} {}\n", "proc wait {n} {\n}\n"):
         if taken("#\n" + t) != [2]:
             print("check-expect-forms: self-test MISSED:", repr(t))
@@ -257,6 +278,9 @@ def main():
             bad += 1
         for line in lazy(f.read_text(errors="replace")):
             print(f"{f}:{line}: Tcl takes a lazy quantifier for a greedy one behind any other; say what the text may not hold")
+            bad += 1
+        for line in beyond(f.read_text(errors="replace")):
+            print(f"{f}:{line}: behind an -ex match of a character beyond ASCII expect 5.45 loses what follows, or dies; use -re with the text escaped")
             bad += 1
         for line in taken(f.read_text(errors="replace")):
             print(f"{f}:{line}: this proc takes the name of one of expect's commands, which lib.exp calls; name it something else")

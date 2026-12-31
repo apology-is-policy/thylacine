@@ -76,7 +76,7 @@ locks: []
 abis: []
 design: ["docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -193,6 +193,10 @@ for, and every wait of the scenario fails at that line.
 A bounded wait with a braced block goes through `lc_within`. `expect -timeout N {arms}`
 reads the block as one pattern and arms nothing, so it waits out its time and returns,
 whatever arrived. `tools/check-expect-forms.py` refuses that form on every build.
+It refuses an `-ex` text with a character beyond ASCII too: expect 5.45 takes more
+off its buffer than such a text has, or dies of SIGBUS without a word. The library's
+waits (`lc_expect`, `lc_run_expect_hardfail`) say so when they are given one, and
+`lc_expect_re` with the text escaped is the form that works.
 
 An unbound chord does nothing and says nothing, so a scenario that presses one blames the
 system for what cannot come. `tools/check-scenario-chords.py` reads the bound chords from
