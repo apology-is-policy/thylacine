@@ -26,7 +26,8 @@ SOURCE, TOOLS = hostc.ROOT / "usr/board-read/src", hostc.ROOT / "tools"
 MAKER, READS = TOOLS / "board-write-card.py", TOOLS / "board-read-card.py"
 TESTS = 11
 # Where a start on an image ends: the number of the call that fails, with a + when the card has its bytes all the same.
-STOPS = ("right", "1", "1+", "7", "7+", "40", "60+")
+# 13 is behind the parts of sectors 0 and 1, and before these are written whole again.
+STOPS = ("right", "1", "1+", "7", "7+", "13", "40", "60+")
 FAULTS = dict(
     not_the_first=("            (0, 4096),\n            (end - 4096", "            (end - 4096"),
     not_the_last=("            (end - 100, 100),\n", ""),
@@ -95,7 +96,7 @@ JUDGE = dict(
     more_than_a_table_has_for_the_mac=(" or system + pool >= 1 << 32", ""),
     the_line_is_opened_anew=("        return line\n    return reads.make(card, written, salt, mib, boot, first_mib, system_mib, ours)\n", "        return line\n    line = reads.make(card, written, salt, mib, boot, first_mib, system_mib, ours)\n    written.write_text(line)\n    return line\n"),
     another_list=("(511, 2), (7 * SECTOR", "(511, 3), (7 * SECTOR"),
-    nothing_beside=("BESIDE, PIECE = 8,", "BESIDE, PIECE = 7,"),
+    nothing_beside_for_the_mac=("BESIDE, PIECE = 8,", "BESIDE, PIECE = 7,"),
 )
 
 
@@ -254,6 +255,9 @@ def judged(tool, cards: pathlib.Path) -> str:
 def main() -> int:
     logs, mutants = hostc.arguments(__doc__, "rustc")
     text, tool = (SOURCE / "write.rs").read_text(), MAKER.read_text()
+    if twice := FAULTS.keys() & JUDGE.keys():
+        print(f"FAIL: these names stand for two faults: {twice}")
+        return 1
     for source, faults in ((text, FAULTS), (tool, JUDGE)):
         if lost := [n for n, f in faults.items() if any(source.count(old) != 1 for old in f[::2])]:
             print(f"FAIL: these faults do not find their text once: {lost}")
