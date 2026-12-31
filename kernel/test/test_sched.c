@@ -1068,9 +1068,11 @@ static struct deaf_looks deaf_count_looks(struct deaf_case c) {
     bool deaf = deafen(deaf_all_peers(), deaf_all_peers());
     u64 kicks = g_ipi_resched_count[1];
     irq_state_t s = spin_lock_irqsave(NULL);
+    // A look at empty queues first: what the test before this one saw is over.
+    u64 at = timer_now_ns();
+    sched_help_late_peers_for_test(at, DTB_MAX_CPUS);
     ready_on(1, t);
     sched_told_last_for_test(1);
-    u64 at = timer_now_ns();
     unsigned looks = 0, last = 0;
     while (!last && looks < 40u) {
         looks++;
