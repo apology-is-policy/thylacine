@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -63,7 +63,7 @@ composes its own namespace with no privilege at all.
 
 Return codes (the C API). `SYS_MOUNT` and `SYS_UNMOUNT` answer an errno
 per refusal (operator vote 2026-10-19; ERRORS.md "Mount and unmount"):
-`mount`'s `-2`, `-3` and `-4` reach EL0 as `ENOSPC`, `ELOOP` and `ENOMEM`,
+`mount`'s `-2`, `-3`, `-4` and `-5` reach EL0 as `ENOSPC`, `ELOOP`, `ENOMEM` and `EINVAL`,
 `unmount`'s `-1` as `EINVAL`, and `sys_mount_for_proc` answers its own
 gates (`EINVAL` for flags, `EBADF` for the source, `ENOTDIR` for Plan 9's
 `Emount`) before the table op. Only the NULL guards EL0 cannot reach stay
@@ -73,8 +73,9 @@ a bare `-1` ([[sub-kernel-syscall-dispatch]]).
 - `mount` — `0` (added OR idempotent no-op) / `-1` bad arg / `-2` the
   table holds `PGRP_MOUNT_CAP` entries, or would pass it (a union's first
   mount adds two) / `-3` would create a mount cycle / `-4` the entries
-  could not be allocated (refused before `ns_lock`, so nothing changed).
-- `unmount` — `0` / `-1` no entry at that identity.
+  could not be allocated (refused before any edit) / `-5` the mount point is a
+  copied covered directory (`CITSELF`), where no mount would show.
+- `unmount` — `0` / `-1` no entry at that identity, or a point with `CITSELF`.
 - `territory_chroot` — `0` (stamped or idempotent) / `-1` NULL source.
 - `territory_pivot_root` — `0` / `-1` NULL source **or no current root**
   (the precondition that distinguishes it from chroot).
@@ -112,13 +113,12 @@ its source by `spoor_clunk`, **after** the lock is dropped; a fresh
 degenerate shared `Path` object survives the swap). `MBEFORE`/`MAFTER`/`MCREATE` are no longer inert — see the union-mount
 section below.
 
-**Two cycle checks, one modeled.** `would_create_cycle` guards the bind
+**Two cycle checks.** `would_create_cycle` guards the bind
 graph (fixed-point reachability over `binds[]`) — it is what
 `specs/territory.tla::NoCycle` proves. No production code binds: `bind`,
 `unbind` and this check are compiled only with the in-kernel tests (since
-2026-10-27), so the model covers the graph the production kernel does not
-have, and the check production runs is the unmodeled one
-([[seam-mount-graph-unmodeled]]). `would_create_mount_cycle` guards
+2026-10-27). The check production runs is `would_create_mount_cycle`, and since 2026-12-31
+the model has it as well (`NoMountCycle`; [[seam-mount-graph-unmodeled]], closed). It guards
 the MOUNT identity graph — the same reachability question over `(dc, devno,
 qid.path)` keys — rejecting a self-mount or a cross-tree oscillation with
 `-3`. It answers it with a pass over the points: from the source's key, each
@@ -126,9 +126,8 @@ point reached is looked up by key, marked, and queued on its own `work` link,
 and every member's source key is checked against the mount point's, so the
 check needs no array (the dynamic table, below). It exists because
 [[fnd-stalk2-r1-f1]] falsified the claim that I-3 held "by construction" on
-the mount table. Its cross-tree half is
-**not modeled** — see [[spec-territory]] and [[seam-mount-graph-unmodeled]]
-— and its self-mount half is, since B-1d-u (`NoSelfMount`). The covered
+the mount table. For a union as the source the pass starts at the point that hosts it, once for
+all its members (below). The covered
 member a union's first mount installs is a self-edge by construction (its
 source IS its point): it leads back to a point the pass has already
 reached, and the resolver never crosses it (below).
@@ -345,7 +344,7 @@ stated in:
 `struct Territory` is pinned at **656 bytes** — a 32-byte header
 (`magic`, `ref`, `nbinds`, `nmounts`, `flags`, then `root_spoor` at 24),
 `binds[8]` at 32, the mount table at 96 (`mhash[64]`, `mfirst`, `mlast`,
-`npoints`, `mvisit`), then `dot_lock` / `dot_path` (LS-4) and `ns_lock`
+`npoints`, `mvisit`), then `dot_lock`, `medits` and `dot_path` (LS-4) and `ns_lock`
 (RW-4). **The assertion is
 written as an expression over the bounds (`PGRP_MAX_BINDS`,
 `PGRP_MOUNT_HASH`) rather than as a literal**, so resizing a table updates
@@ -635,7 +634,7 @@ create/remove that consume it.
 
 [[inv-i33]] — `mp_path` is the territory-side mirror of the Spoor Path,
 and it is introspection-ONLY. Every keying decision (`mhead_find`, under
-`mount_lookup`, `mount_member_at`, `mount_members_snapshot`,
+`mount_first`, `mount_members_snapshot`,
 `mount_is_point_id`, `would_create_mount_cycle` and `mount` itself) reads
 a point's `(dc, devno, qid_path)` key; `territory_format_ns` is the only
 reader of `mp_path` anywhere. A wrong, stale, or NULL `mp_path`
@@ -658,12 +657,11 @@ corrupted-magic Spoor arguments return `-1`. `spoor_ref` extincts on a
 corrupted source, which is why the bump precedes every swap — the
 extinct leaves state unchanged.
 
-The refusals (`-2` full, `-3` cycle, `-4` allocation) take no ref, so a
-rejected mount cannot leak one, and `-4` is answered before `ns_lock` is
-taken, so it cannot have edited anything. A refusal that follows an
-unlink cannot strand it: only an edit at the mount's own point unlinks
-anything, and that edit has already freed at least the one entry the
-mount adds (`starts_union` is false at a point that hosted a member).
+The refusals (`-2` full, `-3` cycle, `-4` allocation, `-5` the point) take no ref and
+come before the first edit, so a rejected mount leaks nothing and leaves the table as it
+was. The room is therefore reckoned with what is about to leave: MREPL's group, or the
+pairs that are there already. Since 2026-12-31; before that an unlink could precede the cap's
+refusal, which was harmless only because a mount added one entry at most.
 Linking is infallible after the `spoor_ref`s, so no rollback exists or is
 needed; `mount`'s exit extincts if a hashed point is left with no member,
 the one state its paths are built never to leave. `territory_clone`'s
@@ -683,7 +681,9 @@ The bind cycle check is fixed-point reachability: O(N²) worst case at
 N = 8 binds (~64 inner iterations). The mount cycle check visits each
 point reachable from the source's key once and looks up each of its
 members' source keys by hash, so it costs the reachable members, at most
-the table. Both run once per `mount` (and per the tests' `bind`). On the resolution path the
+the table. Both run once per `mount` (and per the tests' `bind`), a union's members together.
+A union as the source also compares its members with those of the mount point, for the ones that are
+there already: a quarter of a million steps at the cap, under `ns_lock`. On the resolution path the
 mount cycle check runs only where a dead source is replaced, once per entry replaced.
 
 The shed finds a device instance's points by scanning every point (the
@@ -699,14 +699,14 @@ share an instance cannot make it linear: a source instance with no points,
 hashed into a large instance's chain, still costs that whole chain per
 member. The fix is to group the points by instance.
 
-`mount_lookup` runs at EVERY component descent in `stalk` — it is the
-hottest thing in this file. It hashes the probe's key to one of 64 chains
+`mount_first` runs at EVERY component descent in `stalk` — it is the
+hottest thing in this file (`mount_lookup` is it without the count). It hashes the probe's key to one of 64 chains
 and takes the point's first member, so it costs one chain. Measured use
 (19 entries in a login shell) is under one point per chain, and at the cap
 the average is 16. The hash is not keyed, though, and a user's own 9P
 server picks the qid.paths it serves, so it can put every point of its
 Territory in one chain: the worst case is the table's points (OPEN-BUGS,
-P3, with the shed). `mount_member_at` adds a walk to its index, and
+P3, with the shed).
 `mount_noexec_covers` and `mount_noexec_covers_file` scan every entry (a source's instance is
 not a key), bounded by the cap. So does `mount_source_replace`.
 
@@ -740,8 +740,10 @@ On any change to this file, prosecute:
 - **`mount_lookup` / `territory_root_ref` keep returning OWNED refs**
   and every caller clunks. A borrow-shaped refactor reopens
   [[seam-848-pivot-walk-race]].
-- **Both cycle checks survive** — the bind one is spec-pinned, the mount
-  one is not, so only the tests and this row protect it.
+- **Both cycle checks survive**, and a union's members are all asked: `NoCycle`, `NoMountCycle`.
+- **A union is mounted whole or not at all.** Room, cycle and nodes are settled before the first edit; a
+  new refusal belongs before it too. A lookup by a Spoor's identity asks `CITSELF` first, or a copied
+  covered directory leads back to the union it was copied from.
 - **The pinned offsets** — any new field goes at the TAIL, and the
   `_Static_assert` set grows with it.
 - **`mp_path` gains no reader that makes a decision** ([[inv-i33]] is a
@@ -781,7 +783,7 @@ On any change to this file, prosecute:
 - **Nothing is allocated or freed under `ns_lock`.** A node allocated under
   it would add a slab edge and a failure path inside an edit; a node freed
   or a source clunked under it can sleep in a Dev close hook. `mount()`
-  allocates first, every removal goes through a `struct mount_dead`, and
+  allocates first (and goes round when a peer thread grew the source's union meanwhile), every removal goes through a `struct mount_dead`, and
   `territory_clone` allocates outside the parent's lock.
 - **A point's members appear in the table in their search order.**
   `/proc/<pid>/ns` prints table order as the union's order, and
@@ -819,7 +821,7 @@ On any change to this file, prosecute:
   Fuchsia-shaped fix is a clean spawn-time Territory.
 - [[seam-handle-based-dot]] — the cwd is a string, not a Spoor; symlinks
   force the upgrade.
-- [[seam-mount-graph-unmodeled]] — the live cycle check has no model.
+- [[seam-mount-graph-unmodeled]] — CLOSED 2026-12-31: `NoMountCycle`.
 - The bind table itself (see Caveats) — dead scaffolding whose removal
   or revival is an open call.
 
@@ -831,10 +833,8 @@ the kernel tests; and neither `kernel/stalk.c` nor `kernel/syscall.c`
 so much as names `binds`, `PgrpBind`, or `path_id_t`. What the boot
 chain calls "binding `/bin`" is a `mount(..., MREPL)`. So `binds[]` is
 allocated, cloned, cycle-checked, size-asserted, and rendered as a count
-in `/proc/<pid>/ns` — while being unreachable and unread. This matters
-beyond tidiness: it means `specs/territory.tla::NoCycle`, the only cycle
-invariant the model proves, is about the DEAD table, while the live
-mount graph's check is unmodeled ([[seam-mount-graph-unmodeled]]).
+in `/proc/<pid>/ns` — while being unreachable and unread. `specs/territory.tla::NoCycle` is
+about this table; the live mount graph's property is `NoMountCycle`.
 
 **`path_id_t` is an abstract `u32` that nothing mints.** The header's
 "the fd-syscall surface (deferred) populates these with real path
@@ -848,7 +848,7 @@ noted as such by the LS-4 round; the name overpromises.
 
 **`unmount` removes ONE entry per call** — the first match. Plan 9's
 `unmount(name)` can clear everything at a name; to clear a union here,
-call until `-1`.
+call until `-1`. What one mount of a union brought is taken away by as many unmounts.
 
 **Superseded doc claims.** `docs/reference/18-territory.md` was
 materially stale when absorbed, and self-contradictory in places. It
@@ -1046,8 +1046,8 @@ refused. The operator voted Plan 9's shape under a DoS cap (ARCH 9.1).
   (`PROC_VMA_MAX`, 4 MiB of Vma slab). A mount past it answers `ENOSPC`.
   4096 was weighed and refused: 512 KiB per Territory, and a shed of about
   16 million steps.
-- **Allocation and release.** `mount()` allocates two entries and a point —
-  the most a union's start needs — before taking `ns_lock`. A failure is
+- **Allocation and release.** `mount()` allocates before taking `ns_lock` what it may need: an
+  entry for each member of its source, one for the covered directory, and a point. A failure is
   `-4` (`ENOMEM`) with nothing changed, and whatever goes unused is freed
   after the unlock. What an edit unlinks (a reposition, MREPL's group,
   `unmount`'s member and covered entry, the shed's dropped entries) is
@@ -1062,20 +1062,24 @@ refused. The operator voted Plan 9's shape under a DoS cap (ARCH 9.1).
   and a root swap cannot fail. A heap-allocated reach set was the other
   candidate; it would have given `chroot` and `pivot_root` an allocation
   failure they do not have.
-- **Readers.** `mount_lookup` (the point's first member),
-  `mount_member_at` (a walk to the index), `mount_members_snapshot` (the
+- **Readers.** `mount_first` (the point's first member and how many there are, in one hold;
+  `mount_lookup` is the same without the number), `mount_members_snapshot` (the
   count; all members or none), `mount_is_point_id` (a hash lookup),
   `mount_noexec_covers` (a scan of the table list) and `territory_format_ns`
-  (the table list) all hold `ns_lock`. `territory_nmounts` and
+  (the table list) all hold `ns_lock`. `mount_member_at` is for the tests alone, and so is
+  `mount_look_hook_for_test`, which calls a test after each look at one Territory's table.
+  `territory_mount_edits` reads `medits`, which every link, unlink and replaced source raises: two
+  readings that differ enclose an edit. `stalk_landed` walks its name again then, and a rename resolves both its names again
+  ([[sub-kernel-syscall-dispatch]]). `territory_nmounts` and
   `territory_npoints` read a count without it, for diagnostics only.
 - **Diagnostics.** `territory_mount_check` walks the table under `ns_lock`
-  and returns the number of the first of nine rules it finds broken: the
+  and returns the number of the first of ten rules it finds broken: the
   table list, the counts, hash placement, the member lists and their
-  heads, the member sum, search order against table order, and the covered
-  entry's form. `territory_mount_entries_live` / `_points_live` read the
+  heads, the member sum, search order against table order, the covered
+  entry's form, and that no copy of a covered directory stands at that directory. `territory_mount_entries_live` / `_points_live` read the
   node caches' live counts. `territory_mount_fail_nodes_for_test(n)` fails
-  the next `n` node allocations, after the `p9_closer_fail_nodes_for_test`
-  precedent.
+  the `n`-th node allocation from now, and that one alone, so a test can put the failure at each of a
+  mount's allocations in turn.
 - **Tests.** `territory_mount.nodes_follow_every_edit` makes nine edits and
   checks after each the return, the rule check, the point count and the
   exact `/proc/<pid>/ns` text; then the snapshot's short and full legs, a
@@ -1091,6 +1095,43 @@ refused. The operator voted Plan 9's shape under a DoS cap (ARCH 9.1).
 - **Specs.** `territory.tla` and `territory_shed.tla` model each point's
   member sequence and the shed's closure, not the storage, so neither
   changes; both re-run with their buggy configs before the merge.
+
+## A union goes whole (2026-12-31, vote 247) — Plan 9's `cmount` with a union as the source
+
+Until then `mount()` took the one Spoor it was handed: a handle on a union stands on its first member, so a union
+mounted elsewhere, or given to a child as its root, was that member alone, and what the others held was gone without
+a word ([[dec-2026-12-31-confined-root-and-union-mount]], ARCH 9.5).
+
+- **Which members.** A handle on a union names the point the members are mounted at (`union_snap->point`). While that
+  point hosts any in this Territory, all of them are the source, as a walk from the handle finds them (ARCH
+  9.6.10). When it hosts none any more, the handle is a plain one on the member it was opened on, taken from its
+  unopened twin (`union_snap->self`), because a 9P server does not walk from an opened file. The sources that are
+  linked are the table's own Spoors, never the caller's.
+- **Order.** MBEFORE puts the members ahead of the point's, last one first, so they keep their order; everything
+  else appends them. A pair that is there already is moved by an ordering flag and converged by any other.
+- **Flags** (`mount_copy_flags`). `MCREATE` is the call's and goes to the first member alone: the source's own choice
+  of where creates go is not taken over. `MNOEXEC` and `MPHENO_LINUX` hold for all members when the call gives
+  them, and each member keeps its own.
+- **The covered directory comes along as itself.** At another point than its own it is no covered entry; its copy
+  is marked `MSELF` (0x80, kernel-internal). A walk that stands on it, crossed or at the end of a chain, gets
+  `CITSELF` on its Spoor, and `mount_first` and `mount_members_snapshot` find nothing for such a
+  Spoor ([[sub-kernel-stalk]]). Without that, P's directory in a copy of P's union would lead to the
+  first member again and its own names would be lost. A copy of the copy is marked too, also when it is a sole
+  one and the handle on it has no `union_snap`: then the Spoor's mark says it. A plain mount of the very Spoor in the entry
+  clears it, which a program cannot say: each of its opens is a Spoor of its own, and the directory becomes
+  a second member. In every other way it is a mounted entry: `unmount` takes it, a dead server's source is replaced, it is an edge for the
+  cycle check. `/proc/<pid>/ns` prints ` itself`.
+- **On its own point** a union is refused, `-3`: its covered member would be the point mounted on itself. The one form
+  taken is the own entry (`MREPL|MCREATE`), which is then recognised by the union being the one at this very point, whichever
+  member is first. A foreign union that has the point's directory among its members is refused by the cycle check, also
+  when that directory is its first member: it is not cut down to it.
+- **All or nothing.** See Error paths. A peer thread that grows the source's union between the count and the lock sends
+  the allocation round for the difference.
+- **What it is not:** a link. The members are those of the moment of the mount.
+
+Spec: `MountUnion` with `UnionGoesWhole`, `UnionCreateIsTheCalls` and `NoMountCycle`, eight buggy configs
+([[spec-territory]]). Tests: `territory_mount.a_union_goes_whole`, `a_copy_of_a_copy`, `a_union_is_all_or_nothing`,
+`a_union_on_its_own_point`, `a_marked_point`, `a_union_that_is_no_more`, and four `stalk.union_elsewhere*`.
 
 ## VIVARIUM Design D + the pheno-mount (2026-09-05) — the phenotype declaration
 

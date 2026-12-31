@@ -448,6 +448,9 @@ static inline long t_torpor_wake(unsigned int *addr_va, unsigned int count) {
 // No root: the child finds nothing by path, and no file can become code in it or in what
 // descends from it.
 #define T_SPAWN_ROOT_NONE              (1u << 0)
+// A root, and confined as a child without one is. It is given no other directory: from one on
+// the same device it could cross mounts that its own root does not lead to.
+#define T_SPAWN_ROOT_CONFINED          (1u << 1)
 // t_sys_spawn_ext_job.job_flags. MINT_IF_GONE: when the group to join has no live member
 // left, the child leads a new one instead of the spawn failing. FOREGROUND: the child's
 // group becomes the foreground group of the terminal tty_fd names.
@@ -613,7 +616,7 @@ _Static_assert(sizeof(struct t_sys_spawn_ext_account) == 16,
 // tools/check-spawn-args-mirrors.py compares them).
 struct t_sys_spawn_ext_root {
     unsigned int root_fd;        // 0 -- the spawner's directory; 0 with T_SPAWN_ROOT_NONE
-    unsigned int root_flags;     // 4 -- T_SPAWN_ROOT_NONE or 0
+    unsigned int root_flags;     // 4 -- T_SPAWN_ROOT_NONE, T_SPAWN_ROOT_CONFINED or 0
 };
 _Static_assert(sizeof(struct t_sys_spawn_ext_root) == 8,
                "t_sys_spawn_ext_root ABI: 8 bytes");
@@ -2160,14 +2163,13 @@ static inline long t_cap_grant(unsigned long cap_mask,
     return x0;
 }
 
-// t_walk_open — walk a single path component from `spoor_fd` and open
-// the result, returning a new opened KOBJ_SPOOR fd. The minimum walk-
-// through-mount primitive at v1.0; composes with t_attach_9p to read a
-// file served by a 9P server (P5-stratumd-stub-bringup-e1).
+// t_walk_open — resolve a single path component from `spoor_fd` and open
+// the result, returning a new opened KOBJ_SPOOR fd. What is mounted on
+// `spoor_fd`'s directory and on the entry is met, as t_open meets it.
 //
 // Single component only — `name` must not contain '/' or '\0', and must
-// not be "." or "..". Multi-component path resolution lands with the
-// production open() syscall. Pass omode = T_OREAD / T_OWRITE / T_ORDWR
+// not be "." or "..". A symbolic link is not followed: ELOOP, or with
+// T_OPATH the link itself. Pass omode = T_OREAD / T_OWRITE / T_ORDWR
 // (optionally OR'd with T_OTRUNC); other bits are rejected.
 //
 // The caller must hold RIGHT_READ on spoor_fd. The returned fd has
@@ -2283,7 +2285,9 @@ static inline long t_open(long start_fd, const char *path,
 // for the Territory root). Returns a new opened KOBJ_SPOOR fd referring to the
 // created object (file, or directory when perm carries T_WALK_CREATE_DMDIR).
 // perm's low 9 bits are the rwxrwxrwx mode; the created object's group is the
-// directory's (IDENTITY-DESIGN 3.5 F-5). omode is the Plan 9 open mode for the
+// directory's (IDENTITY-DESIGN 3.5 F-5). What is mounted on the directory is met, as
+// in a path: the entry is made in the mounted tree, of a union in the member that
+// takes creates. omode is the Plan 9 open mode for the
 // returned fd (T_OREAD / T_OWRITE / T_ORDWR [+ T_OTRUNC]); a directory is
 // opened OREAD.
 // Returns the new fd (>=0), -1 on any error (see SYS_WALK_CREATE). FS-mutation
@@ -2350,7 +2354,10 @@ static inline long t_readdir(long fd, void *buf, size_t buf_len) {
 // `olddir_fd` to `newname` in `newdir_fd` (both KOBJ_SPOOR directories with
 // RIGHT_WRITE, or T_WALK_OPEN_FROM_ROOT). POSIX rename / 9P Trenameat: an
 // existing destination is atomically replaced. olddir_fd and newdir_fd must be
-// on the same Dev/session. Returns 0 / -1. FS-gamma (IDENTITY-DESIGN.md §9.3).
+// on the same Dev/session. What is mounted on either directory is met, as in a path;
+// of a union, the member that holds `oldname`, and for the new name the same one
+// when both are that union, else the one that takes creates.
+// Returns 0 / -1. FS-gamma (IDENTITY-DESIGN.md §9.3).
 __attribute__((always_inline))
 static inline long t_rename(long olddir_fd, const char *oldname, size_t oldname_len,
                             long newdir_fd, const char *newname, size_t newname_len) {
@@ -2372,8 +2379,9 @@ static inline long t_rename(long olddir_fd, const char *oldname, size_t oldname_
 
 // t_unlink — remove the single component `name` from directory `parent_fd`
 // (KOBJ_SPOOR, RIGHT_WRITE, or T_WALK_OPEN_FROM_ROOT). flags 0 = unlink a
-// non-directory; T_UNLINK_REMOVEDIR = rmdir an empty directory. Returns 0 / -1.
-// FS-gamma (IDENTITY-DESIGN.md §9.3).
+// non-directory; T_UNLINK_REMOVEDIR = rmdir an empty directory. What is mounted on the
+// directory is met, as in a path; of a union, the first member that holds `name`.
+// Returns 0 / -1. FS-gamma (IDENTITY-DESIGN.md §9.3).
 __attribute__((always_inline))
 static inline long t_unlink(long parent_fd, const char *name, size_t name_len,
                             unsigned long flags) {

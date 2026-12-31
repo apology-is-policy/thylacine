@@ -9,6 +9,12 @@ cfgs:
   - "territory_file_point.cfg -- clean, FilePaths = {b}: every mount at the file point b is refused (SYS_MOUNT's Emount)"
   - "territory_file_point_kernel.cfg -- clean, FilePaths = {b}, KERNEL_MOUNTS: mount()'s kernel callers reach b, and an ordered mount there stays plain"
   - "territory_cov_alias.cfg -- clean, COV_MOUNTABLE: a covered directory also mounted at another point"
+  - "territory_own.cfg -- clean, OWN_MOUNTS, one Proc, two Spoors: a directory mounted on itself takes the creates"
+  - "territory_own_fork.cfg -- clean, OWN_MOUNTS, two Procs, one Spoor"
+  - "territory_union.cfg -- clean, UNION_MOUNTS, COV_MOUNTABLE, OWN_MOUNTS: a union as the source, one Proc, one Spoor"
+  - "territory_union_two.cfg -- clean, UNION_MOUNTS, one Proc, two Spoors: order among several mounted members"
+  - "territory_union_fork.cfg -- clean, UNION_MOUNTS, two Procs"
+  - "territory_union_again.cfg -- clean, UNION_MOUNTS, three points: a copy of a copy"
   - "territory_buggy.cfg -- BUGGY_CYCLE: bind without the cycle check; two binds compose into a loop (NoCycle)"
   - "territory_buggy_mount_no_refbump.cfg -- mount adds the entry, skips the ref bump (MountRefcountConsistency)"
   - "territory_buggy_unmount_no_refdrop.cfg -- unmount removes the entry, skips the ref drop (leak)"
@@ -28,9 +34,21 @@ cfgs:
   - "territory_buggy_cover_file.cfg -- KERNEL_MOUNTS: an ordered kernel mount at a file point grows a covered member (NoCoveredFile)"
   - "territory_buggy_emount.cfg -- SYS_MOUNT's type check is missing, so a mount reaches the file point (NoMemberAtFile)"
   - "territory_buggy_drop_keeps_mounts.cfg -- the root goes and the mounts stay (DropShedsAll, a property of the step)"
-gate: "specs/check-territory.sh -- runs all twenty-three, pins the four clean distinct-state counts, and asserts WHICH invariant each buggy cfg violates (one worker, so the attribution is deterministic). Re-run it for ANY change to a mount-table / root_spoor mutation site (mount, unmount, the reposition arm, chroot, pivot_root, clone, final release) or to the union walk, listing, create or remove selection."
+  - "territory_buggy_own_lost.cfg -- an own entry goes with the last other member (OwnStays, a property of the step)"
+  - "territory_buggy_own_adds.cfg -- the own entry joins the group it is to replace (CoveredIsItsPoint)"
+  - "territory_buggy_own_plain.cfg -- the own entry is installed without MCREATE (CoveredIsItsPoint)"
+  - "territory_buggy_own_file.cfg -- an own entry at a file point (NoCoveredFile)"
+  - "territory_buggy_mount_cycle.cfg -- a mount asks only whether the source is the point itself (NoMountCycle)"
+  - "territory_buggy_union_first_only.cfg -- of a union the first member goes alone, as before vote 247 (UnionGoesWhole, a property of the step)"
+  - "territory_buggy_union_reversed.cfg -- MBEFORE puts the members in one by one, so their order turns round (UnionGoesWhole)"
+  - "territory_buggy_union_covered_along.cfg -- the covered mark comes along (CoveredIsItsPoint)"
+  - "territory_buggy_union_covered_crossed.cfg -- the copy of a covered member is a plain one, and a walk goes on from it (UnionGoesWhole)"
+  - "territory_buggy_union_mark_lost.cfg -- the same for the copy of a copy (UnionGoesWhole)"
+  - "territory_buggy_union_keeps_mcreate.cfg -- a member's MCREATE comes along (UnionCreateIsTheCalls, a property of the step)"
+  - "territory_buggy_union_cycle_first.cfg -- the way back to the point is looked for from the first member alone (NoMountCycle)"
+gate: "specs/check-territory.sh -- runs all forty-one, pins the ten clean distinct-state counts, and asserts WHICH invariant each buggy cfg violates (one worker, so the attribution is deterministic). Re-run it for ANY change to a mount-table / root_spoor mutation site (mount, unmount, the reposition arm, chroot, pivot_root, clone, final release) or to the union walk, listing, create or remove selection."
 created: 2026-08-01
-updated: 2026-12-22
+updated: 2026-12-31
 ---
 ## Abstraction
 
@@ -40,7 +58,7 @@ mount POINT is (the model keys on an abstract `path`; the impl keys on the
 Plan 9 `(dc, devno, qid.path)` triple since stalk-2), the `mp_path` names,
 the cwd, and both locks.
 
-Three layers:
+Four layers:
 
 - **Bookkeeping.** `refcount` is a SEPARATE variable from the mount table,
   and that separation is the point: keeping the counter independent of the
@@ -65,6 +83,10 @@ Three layers:
   `unioned` is a history variable: it separates a union that lost its covered
   member from an MREPL group that never had one, which look alike in `morder`
   alone. `COV_MOUNTABLE` lets a covered directory also be mounted elsewhere.
+- **A union as the source (vote 247, 2026-12-31).** `MountUnion` takes every member of one point to another; `sf` marks the copy of a
+  covered member (MSELF). `Stand` is the directory a member leads to: through the mounts on it, or, for a covered member and an
+  `sf` copy, itself. So a selection answers with a directory and not with a member, and what a copy without the mark would do shows.
+  Room is not modeled: a mount that finds none changes nothing.
 
 `SYMMETRY Symm` (Procs, Spoors) reduces the three large clean cfgs
 (`territory`, `territory_file_point`, `territory_file_point_kernel`); the comment
@@ -80,6 +102,9 @@ unreduced, so their traces read directly.
 | `Bind` / `Unbind` | `bind` / `unbind` — the DEAD table (see below) |
 | `MountBefore` / `MountAfter` | `mount`'s MBEFORE link-at-the-point's-front / append arms (`mount_link`); `starts_union` plus the two `mount_link` calls place the covered entry, MCOVERED alone; their `EmountOK` guard (and `MountRepl`'s) is `sys_mount_for_proc`'s type check (`-T_E_NOTDIR`), and `CovGuard` is `starts_union`'s `QTDIR` conjunct |
 | `MountRepl` | `mount`'s MREPL arm (replace the whole group, covered entry included) |
+| `MountUnion` | `mount` with a handle on a union (`group`): `mount_copy_flags` gives each copy its marks, `mount_put` places it, the last member first for MBEFORE |
+| `MountOwn` | `mount`'s own entry (`own`): a directory on itself with `MREPL\|MCREATE` |
+| `MountOK` | `would_create_mount_cycle`, once for all members of a union |
 | `Reposition` | `mount`'s #219 / F6 reposition arm: an existing member moves, and no covered entry is added |
 | `Unmount` | `unmount`'s unlink + the deferred release (`mount_dead_release`: `path_unref`, `spoor_clunk`, the frees); the covered entry is never removed by name and leaves with the last mounted member |
 | `Chroot` | `territory_chroot` AND `territory_pivot_root` — the same state transition under two preconditions |
@@ -89,22 +114,17 @@ unreduced, so their traces read directly.
 | `BuggyDestroyLeak` | the counterexample to `territory_unref`'s final-release loop |
 
 The covered member itself is crossed by `stalk_cross_src`, which clones it
-without crossing into its own mount; that walk mechanics is beneath the model,
-and the `stalk.union_covered_*` tests carry it.
+without crossing into its own mount. `Stand` says so for the selections; that the mark stays with whoever stands there
+(`CITSELF`: a handle, a root, a `..`) is beneath the model, and the `stalk.union_covered_*` and `stalk.union_elsewhere*` tests carry it.
 
 ## Known gaps
 
-**`NoCycle` models the dead table.** The spec's general cycle invariant ranges
+**`NoCycle` models the dead table.** It ranges
 over `bindings`, and at v1.0 nothing populates `binds[]` — no `SYS_BIND`
 exists and `bind()` has no production caller (see [[sub-kernel-territory]]
-Caveats). The LIVE cycle risk is on the mount identity graph, guarded by
-`would_create_mount_cycle`, added because [[fnd-stalk2-r1-f1]] showed I-3 did
-NOT hold there "by construction". Since B-1d-u, `NoSelfMount` models that
-check's shortest case, a point's own directory mounted at itself, which the
-covered member made reachable; longer cycles still have no model. Tracked as
-[[seam-mount-graph-unmodeled]]; the impl-side protection is the
-`territory_mount.rejects_cycle` and `covered_self_mount_refused` tests and the
-dossier's Prosecution list.
+Caveats). The live graph's property is `NoMountCycle`, since 2026-12-31 ([[seam-mount-graph-unmodeled]], closed), with
+`NoSelfMount` as its shortest case. A mount point below a member's root, and a member that is a directory below another
+point's, are beneath the model: its directories are roots.
 
 **Isolation is structural, not a state invariant.** [[inv-i1]] is encoded by
 the data model — every action touches one Proc's slot — so a buggy variant

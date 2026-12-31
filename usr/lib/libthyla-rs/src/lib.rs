@@ -655,6 +655,9 @@ pub const T_SPAWN_EXT_FLAGS_ALL: u32 = T_SPAWN_EXT_CWD | T_SPAWN_EXT_THREADS | T
 // No root: the child finds nothing by path, and no file can become code in it or in what
 // descends from it.
 pub const T_SPAWN_ROOT_NONE: u32 = 1 << 0;
+// A root, and confined as a child without one is. It is given no other directory: from one on
+// the same device it could cross mounts that its own root does not lead to.
+pub const T_SPAWN_ROOT_CONFINED: u32 = 1 << 1;
 // TSpawnExtJob.job_flags. MINT_IF_GONE: when the group to join has no live member left, the
 // child leads a new one instead of the spawn failing. FOREGROUND: the child's group becomes
 // the foreground group of the terminal tty_fd names.
@@ -712,7 +715,7 @@ const _: () = assert!(core::mem::offset_of!(TSpawnExtAccount, incarnation) == 8)
 #[repr(C)]
 pub struct TSpawnExtRoot {
     pub root_fd: u32,       // 0 with T_SPAWN_ROOT_NONE
-    pub root_flags: u32,    // T_SPAWN_ROOT_NONE or 0
+    pub root_flags: u32,    // T_SPAWN_ROOT_NONE, T_SPAWN_ROOT_CONFINED or 0
 }
 const _: () = assert!(core::mem::size_of::<TSpawnExtRoot>() == 8);
 const _: () = assert!(core::mem::offset_of!(TSpawnExtRoot, root_flags) == 4);
@@ -3270,9 +3273,9 @@ pub unsafe fn t_loom_enter(loom_fd: u64, to_submit: u64, min_complete: u64, flag
 
 // t_walk_open — walk one path component from `spoor_fd` (or from the
 // caller's Territory root if `spoor_fd == T_WALK_OPEN_FROM_ROOT`) and
-// open the resulting Spoor with `omode`. The single-step walk reflects
-// the kernel surface: multi-component paths are walked per-component
-// in userspace (t::fs::File does this internally).
+// open the resulting Spoor with `omode`. What is mounted on the directory
+// and on the entry is met, as t_open meets it; a symbolic link is not
+// followed (ELOOP, or with T_OPATH the link itself).
 //
 // Returns:
 //   >= 0  — opened KOBJ_SPOOR fd, rights = READ | WRITE | TRANSFER.
@@ -3664,8 +3667,9 @@ pub unsafe fn t_weft_map(data_fd: u64, hint_va: u64) -> i64 {
 // directory `parent_fd` (KOBJ_SPOOR with RIGHT_WRITE, or T_WALK_OPEN_FROM_ROOT
 // for the Territory root) and return a new opened KOBJ_SPOOR fd. `perm`'s low 9
 // bits are the POSIX mode; T_WALK_CREATE_DMDIR selects a directory. The created
-// object's group is the caller's primary_gid. `omode` is the open mode for the
-// returned fd (a directory is opened OREAD). FS-mutation foundation
+// object's group is the directory's. What is mounted on the directory is met, as in a
+// path: the entry is made in the mounted tree, of a union in the member that takes
+// creates. `omode` is the open mode for the returned fd (a directory is opened OREAD). FS-mutation foundation
 // (IDENTITY-DESIGN.md section 9.2). Returns the new fd (>= 0) or -1.
 #[inline(always)]
 pub unsafe fn t_walk_create(parent_fd: i64, name: *const u8, name_len: usize,
@@ -3781,8 +3785,10 @@ pub unsafe fn t_readdir(fd: i64, buf: *mut u8, buf_len: usize) -> i64 {
 // t_rename — atomically rename/move the single component `oldname` in directory
 // `olddir_fd` to `newname` in `newdir_fd` (both KOBJ_SPOOR dirs, RIGHT_WRITE, or
 // T_WALK_OPEN_FROM_ROOT). POSIX rename / 9P Trenameat: an existing destination is
-// atomically replaced. olddir_fd + newdir_fd must be on the same Dev/session.
-// Returns 0 / -1. FS-gamma (IDENTITY-DESIGN.md section 9.3).
+// atomically replaced. olddir_fd + newdir_fd must be on the same Dev/session. What is
+// mounted on either is met, as in a path; of a union, the member that holds `oldname`,
+// and for the new name the same one when both are that union, else the one that takes
+// creates. Returns 0 / -1. FS-gamma (IDENTITY-DESIGN.md section 9.3).
 #[inline(always)]
 pub unsafe fn t_rename(olddir_fd: i64, oldname: *const u8, oldname_len: usize,
                        newdir_fd: i64, newname: *const u8, newname_len: usize) -> i64 {
@@ -3803,8 +3809,9 @@ pub unsafe fn t_rename(olddir_fd: i64, oldname: *const u8, oldname_len: usize,
 
 // t_unlink — remove the single component `name` from directory `parent_fd`
 // (KOBJ_SPOOR, RIGHT_WRITE, or T_WALK_OPEN_FROM_ROOT). flags 0 = unlink a
-// non-directory; T_UNLINK_REMOVEDIR = rmdir an empty directory. Returns 0 / -1.
-// FS-gamma (IDENTITY-DESIGN.md section 9.3).
+// non-directory; T_UNLINK_REMOVEDIR = rmdir an empty directory. What is mounted on the
+// directory is met, as in a path; of a union, the first member that holds `name`.
+// Returns 0 / -1. FS-gamma (IDENTITY-DESIGN.md section 9.3).
 #[inline(always)]
 pub unsafe fn t_unlink(parent_fd: i64, name: *const u8, name_len: usize, flags: u32) -> i64 {
     let mut x0: i64 = parent_fd;

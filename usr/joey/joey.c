@@ -8436,8 +8436,8 @@ static int sysdisk_bind(long sys) {
 }
 
 // /bin/sh, for whoever asks for one: its directory goes behind the programs of /bin (UM-6). With a system disk it is
-// taken from there: in the tree /lib/shcompat is the pool's own directory, which sysdisk_bind has put in front, and a
-// mount takes that one alone. So a shell of somebody's own is found in /lib/shcompat, and does not change /bin.
+// taken from there: in the tree /lib/shcompat is a union with the pool's own directory in front, and a mount would take
+// that one along. So a shell of somebody's own is found in /lib/shcompat, and does not change /bin.
 static void bin_shim(long sys) {
     static const char at[] = "/lib/shcompat";
     const char *line = "joey: UM-6 /bin/sh shim SKIPPED (no /lib/shcompat)\n";
@@ -14549,7 +14549,8 @@ static int joey_main(void) {
                     // residue otherwise, but tidy and it exercises the teardown.
                     // (The product /viv/bin git mount is a different point and
                     // untouched.)
-                    (void)t_unmount("/viv/probe-bin", 14);
+                    // /bin is a union, and an unmount takes one member.
+                    while (t_unmount("/viv/probe-bin", 14) == 0) { }
                     t_putstr("joey: V-1b-loc /viv/probe-bin"
                              " resolver-subtree-scope PASS\n");
                 }
