@@ -2069,6 +2069,15 @@ key 19 18 2
 title told: same-origin 3
 trouble
 STEPS
+# Without a way back to its opener the tab has a process of its own, and the browser sends its first request.
+run behind-reload-own-alone "$evil/page?own,onclick=()=>open('/told?times-alone','','noopener')" <<STEPS
+title own
+click 600 300
+title told: same-origin 1
+still
+key 19 18 2
+title told: same-origin 2
+STEPS
 run behind-reload-own-keeps "$evil/page?own,onclick=()=>open('/cookies')" <<STEPS
 title own
 click 600 300
