@@ -25,9 +25,9 @@ LOOM=['with_ops','loom_free','loom_ref','loom_unref','loom_drive_moved_locked','
  'loom_cq_ready','loom_cq_has','loom_cq_reserved','loom_admitted','loom_note_reaps','loom_reap_terminal','loom_rearm_pending',
  'chain_entry_done','chain_entry_failed','chain_pass','loom_chain_drain_admits','loom_reclaim_chain','loom_admit_chain',
  'loom_cqw_cond','loom_fanin_init','loom_fanin_has','loom_fanin_collect','loom_fanin_pump','loom_fanin_hook',
- 'loom_sqpoll_held','loom_fanin_flagged','loom_fanin_release','loom_fanin_sleep','loom_fanin_cond','loom_wait_for_completions','loom_sq_release',
+ 'loom_sqpoll_held','loom_fanin_flagged','loom_fanin_release','loom_fanin_sleep','loom_fanin_cond','loom_fanin_turn','loom_wait_for_completions','loom_sq_release',
  'loom_drain_sq','loom_enter','loom_sqpoll_exited_cond','loom_sqpoll_main','loom_sqpoll_park_cond','loom_sqpoll_fanin_cond',
- 'loom_sqpoll_fanin_park','loom_poll']
+ 'loom_sqpoll_fanin_park','loom_sqpoll_turn','loom_poll']
 POLL=['poll_waiter_init','poll_waiter_list_init','poll_list_push','poll_register_check','poll_waiter_list_register','poll_list_unlink','poll_waiter_list_unregister',
  'poll_walk','poll_waiter_list_wake','poll_list_push_mark','poll_await_pause','poll_list_await_no_mark','poll_deferred_init',
  'poll_defer_enter','poll_defer_exit','poll_wake_deferred','poll_deferred_await']
@@ -39,7 +39,7 @@ DEFINES=['LOOM_REAP_BATCH','LOOM_FANIN_MAX','LOOM_FANIN_RESCAN_NS']
 # flag whose reader looks at it under a lock its writer does not hold.
 READY='__atomic_load_n(&%s, __ATOMIC_ACQUIRE)'
 ADAPT=[
- ('int s = do_sleep ?','t_owed = owed; int s = do_sleep ?'),
+ ('int turn = loom_fanin_turn(','t_owed = owed; int turn = loom_fanin_turn('),
  ('__atomic_fetch_sub(&l->refcount, 1, __ATOMIC_RELEASE)','__atomic_fetch_sub(&l->refcount, 1, __ATOMIC_ACQ_REL)'),
  ('        __atomic_thread_fence(__ATOMIC_ACQUIRE);\n',''),
  ('pw->ready = true;','__atomic_store_n(&pw->ready, true, __ATOMIC_RELEASE);'),

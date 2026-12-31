@@ -136,6 +136,15 @@ Pouch's `_pouch_fs.h` (0082). An older kernel answers `EINVAL` or `EBADF`. No
 number, record or layout changes. SYS_OPEN_CREATE answers `ENOENT` for an empty
 path and `ENAMETOOLONG` for one too long, where it said `EINVAL`.
 
+The calls that take a directory by a descriptor (34, and 54, 57 and 58 without a whole
+path) meet what is mounted on that directory as a path from there does: 34 finds what
+SYS_OPEN finds for the same name, a union included, and the others change the mounted
+root, or the union's member that holds the name, for a create the one that takes creates
+(`EACCES` without one). Before, 34 saw the first member of a union alone, and the others
+changed the directory under a mount made after their descriptor was opened. 34 answers
+`ELOOP` for a link without `T_OPATH`. No number, record or layout changes
+([[sub-kernel-syscall-dispatch]]).
+
 A 9P server's EBADF reads -EIO on every call that reaches a server (operator
 vote 2026-10-21 #16; `docs/ERRORS.md`: only the kernel's handle gate answers
 EBADF). The 9P client folds it where an Rlerror ecode becomes an errno, so

@@ -4,15 +4,15 @@ type: moc
 title: "Kernel namespace / pathname resolution"
 parent: moc-kernel
 created: 2026-08-01
-updated: 2026-08-03
+updated: 2026-12-31
 ---
 Pathname resolution — the Plan 9 `namec` heritage: one per-Proc resolver
 (`stalk`) turns a `/`-separated path into a Spoor under I-28 containment,
 crossing the per-Territory mount table on descent and batching component
 runs through the POUNCE fused walk. Every absolute path in the OS resolves
 here: `SYS_OPEN`/`SYS_STAT`, exec-from-namespace, `SYS_CHDIR`,
-`SYS_MOUNT`/`UNMOUNT`, and the single-hop walk syscalls that share its
-crossing primitive.
+`SYS_MOUNT`/`UNMOUNT`, and the calls that take a
+directory's descriptor and one name in it.
 
 The area splits into the SUBSTRATE, the STATE, and the ALGORITHM over
 them: Spoors are the positions and Devs are the interface that produces
