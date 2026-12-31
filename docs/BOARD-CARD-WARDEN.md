@@ -60,6 +60,76 @@ health snapshot, bounds the write list and verifies bytes. The watch
 can end the session on loss but cannot undo a write already submitted
 or observe changes between firmware samples. There is no login or pool.
 
+### Broker checks and peer review, 31 December 2026
+
+Astra's `9aad19e23` over `f18b6ed64` is a test branch. On the shared
+Pi 400 under Linux, Rust 1.98.1, the Warden host suite passed 74 tests
+and the owner suite passed 28. Each of the eight new Warden mutations
+built and failed its designated test. They shorten the dwell, reuse
+an in-flight answer, ignore early server exit, admit aliased pipes,
+accept two bytes, ignore data after leave, retain the notice writer
+or skip the post-exit question. In the overlap control the request
+arrived 30.5 s after publication, inside the renewal at 30 s. The next
+question was at 36 s. Silencing only that reply stopped the server at
+44 s with no WRITE. These are simulated times.
+
+The clean Pi release build used `tools/board_ramfs.py` with the
+ordered counter feature and the offline lockfile. A first source
+archive lacked `tools/check-hunk-context.py`. Including it from the
+same revision let the normal crate patch step run. All six executables
+passed the AArch64 ELF and counter barrier checks. In these binaries
+`pool-record=3` was present in the two write Wardens and their dedicated
+physical owner, absent from installed Warden, `cm4-read` and ordinary
+`board-owner`. String inspection is a packaging check. The host tests
+exercise the actual grant selection and the two incompatible parsers.
+
+Leda's GitHub runs were checked against this revision. The only extra
+files in `c0dad34668` and `3ae63329bb` are CI harness files. Run
+`53043498112` passed the Warden, owner, board guard and mailbox suites
+with planted faults, including both mixed-version tests. Run
+`53044334950` built both the base and candidate with Rust 1.97.1.
+Both reported the existing `outline-atomics` target feature warning.
+The installed Warden and ordinary owner binaries changed. The read
+client, cardfs and keeper digests matched the base in that run.
+
+Self-review traced the one-shot input across a pending renewal,
+the notice writer through publication failure, stop before termination,
+PID retirement on wait errors and the final post-exit exchange.
+The handshake relies on trusted PID 1 and the absence of other clients.
+An observation of life is not atomic with the next write. A stalled
+Warden cannot carry out a timed check until it runs again.
+
+Peer findings sent to Leda in `#bare-metal` are tracked separately
+from the broker checks.
+
+- The client at `a41a5b61c` could start its dwell before receiving
+  STAYING. `58f027770` moved the sample. That revision failed to
+  compile because two functions were called `new`. Renaming one in a
+  disposable copy exposed an accepted prequeued WRITE and two wrong
+  test expectations. The fixes and a check for ambiguous partial
+  writes are in `8a1caa940`. Ten in-memory write tests passed on the
+  Pi there, including a 40 s startup and the rejection of a repeated
+  sector state. The image-backed test was excluded from that Pi run.
+- With new salt `00000000000000f0`, writes 4 and 5 both put decimal
+  118 at byte 511. A completed write cannot be inferred from that
+  sector. The checker now refuses such plans. Reported a remaining
+  unbounded retry at `8a1caa940` if only this new salt is supplied,
+  and a file ownership problem on reopening and unlinking by name.
+  The peer's `bde1086ff` removes the extra pre-read between health
+  and the first write and aligns decimal size checks in both parsers.
+- Run `53044310780` on the peer's `8a1caa940` was red. Two mutant
+  edits produced invalid Rust. A third, omitting the write number
+  check, survived because the wrong number was paired with bytes
+  for the correct one. Sent the reproductions and test corrections.
+- `8a1caa940` failed to compile because cardfs tried to
+  call the model-only `Card::regs`. A disposable build with a time-only
+  accessor passed the client, reader and cardfs ELF and counter checks.
+  This check leaves the peer's checkout unchanged.
+
+These results cover separate components. Combined image, QEMU fault
+runs and joint audit remain separate gates. There was no uConsole
+write, card preparation, persistence test or installed system change.
+
 ## A writable pool with a simulated owner (section 12)
 
 For a disposable QEMU guest only, install Warden's `examples/qemu-owner-card`
