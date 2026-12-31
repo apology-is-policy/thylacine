@@ -1,4 +1,5 @@
 #include "config.h"
+#include "Clipboard.h"
 #include "Screen.h"
 
 #include <errno.h>
@@ -178,9 +179,9 @@ private:
                     continue;
                 if (count <= 0)
                     break;
-                RunLoop::mainSingleton().dispatch([protectedThis, list = Vector<ThylaEvent> { std::span { events }.first(count) }] {
+                RunLoop::mainSingleton().dispatch([protectedThis, when = MonotonicTime::now(), list = Vector<ThylaEvent> { std::span { events }.first(count) }] {
                     for (auto& event : list)
-                        protectedThis->handle(event);
+                        protectedThis->handle(event, when);
                 });
             }
             RunLoop::mainSingleton().dispatch([protectedThis, isEnded = !count] {
@@ -244,11 +245,12 @@ private:
         return { static_cast<int>(event.value >> 16), static_cast<int>(event.value & 0xFFFF) };
     }
 
-    void handle(const ThylaEvent& record)
+    void handle(const ThylaEvent& record, MonotonicTime when)
     {
         if (!m_client)
             return;
         Event event;
+        event.when = when;
         event.modifiers = modifiers(record);
         event.position = m_position;
         switch (record.kind) {
@@ -345,6 +347,10 @@ public:
 private:
     void show(const Vector<IntRect>& changed) final { m_tile->show(changed); }
     void setTitle(const String& title) final { m_tile->setTitle(title); }
+    // The desktop's needs a way there that a program with a tile of its own does not get yet.
+    Clipboard& clipboard() final { return m_clipboard; }
+
+    OwnClipboard m_clipboard;
 
     const Ref<Tile> m_tile;
 };
