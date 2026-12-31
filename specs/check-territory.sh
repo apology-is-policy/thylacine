@@ -26,11 +26,15 @@ trap 'rm -rf "$TMP"' EXIT
 STAMP="$TMP/stamp"; : > "$STAMP"
 
 # clean: cfg, expected distinct states ("-" = do not pin)
-CLEAN="territory_cov_alias:202800
+CLEAN="territory_cov_alias:52272
 territory_file_point:1372428
 territory_file_point_kernel:4380876
 territory_own:691536
 territory_own_fork:154296
+territory_union:78400
+territory_union_two:1524188
+territory_union_fork:251720
+territory_union_again:-
 territory:8052876"
 
 # buggy: cfg, invariant that must be the one reported
@@ -56,7 +60,15 @@ territory_buggy_drop_keeps_mounts:DropShedsAll
 territory_buggy_own_lost:OwnStays
 territory_buggy_own_adds:CoveredIsItsPoint
 territory_buggy_own_plain:CoveredIsItsPoint
-territory_buggy_own_file:NoCoveredFile"
+territory_buggy_own_file:NoCoveredFile
+territory_buggy_mount_cycle:NoMountCycle
+territory_buggy_union_first_only:UnionGoesWhole
+territory_buggy_union_reversed:UnionGoesWhole
+territory_buggy_union_covered_along:CoveredIsItsPoint
+territory_buggy_union_covered_crossed:UnionGoesWhole
+territory_buggy_union_mark_lost:UnionGoesWhole
+territory_buggy_union_keeps_mcreate:UnionCreateIsTheCalls
+territory_buggy_union_cycle_first:NoMountCycle"
 
 # Every cfg on disk must be judged here: one added without a line would
 # otherwise pass by never running.

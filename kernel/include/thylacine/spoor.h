@@ -145,6 +145,13 @@ static inline u8 qid_type_to_dtype(u8 qtype) {
                                // when FULLY would-block) -- distinct from CNBFRAME's
                                // frame-atomic 9P-tx mode above. Per-Spoor (=
                                // per-open-file-description), copied on the Spoor clone.
+#define CITSELF   (1u << 10)   // stands on its directory itself, for a mount showed that
+                               // directory without what is mounted on it (MSELF): its
+                               // identity is looked up as no mount point (mount_lookup and
+                               // its kin), and it is no place to mount on. Set by the
+                               // resolver before anybody else can see it. A clone of no
+                               // steps and a loan keep it; spoor_clone, which every step
+                               // starts from, does not.
 #define CSLOWKNOWN (1u << 8)   // ARCH 8.8.3: CSLOW below has been learned for this open
                                // file, from its Dev's stat type on its first Linux read
                                // or write. Set with spoor_flag_set (runtime, and fork

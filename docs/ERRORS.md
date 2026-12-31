@@ -868,7 +868,9 @@ closed handle in range answers the resolver's errno, not -T_E_BADF.
 | a source handle that is not live (an index at or above the table size, judged at full width, included), or lacks RIGHT_READ | -T_E_BADF |
 | a source whose type differs from the point's, or an ordered mount at a file | -T_E_NOTDIR, as before |
 | a mount that would close a cycle in the mount graph (I-3), a mount point on itself included, unless it is a directory and the flags are exactly MREPL and MCREATE (ARCH 9.5; operator vote 2026-12-29) | -T_E_LOOP |
-| a mount table holding `PGRP_MOUNT_CAP` (1024) entries, or a union's first mount, which adds two, at one below it (ARCH 9.1) | -T_E_NOSPC |
+| a union as the source that has the mount point's own directory among its members, or that is mounted at this very point, with the same exception (ARCH 9.5; operator vote 2026-12-31) | -T_E_LOOP |
+| a mount table that has not the room for all entries of the mount: `PGRP_MOUNT_CAP` (1024) less what the mount takes away; a union's first mount adds one for the covered directory, and a union as the source one for each member (ARCH 9.1, 9.5) | -T_E_NOSPC |
+| a mount point whose name leads to a covered directory that a mounted union took along (ARCH 9.5); SYS_UNMOUNT the same | -T_E_INVAL |
 | no memory for the mount's entries; they are allocated before the table is touched, so nothing changed (ARCH 9.1) | -T_E_NOMEM |
 
 SYS_UNMOUNT answers -T_E_INVAL when nothing is mounted at the point, as
