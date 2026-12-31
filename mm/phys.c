@@ -21,6 +21,7 @@
 #include <thylacine/spinlock.h>
 #include <thylacine/thread.h>
 #include <thylacine/types.h>
+#include <thylacine/visibility.h>
 
 static struct ram_map g_ram;             // written by phys_discover and phys_init alone
 static enum ram_devices g_devices;
@@ -115,33 +116,68 @@ paddr_t phys_ram_end(void) {
 
 static u32 g_user_pool_pages;
 static u32 g_user_reserve_pages;
-static u64 g_user_pool_charged;      // never more than 32 bits can say (pool_charge)
-static u64 g_user_pool_spare;        // of those, what a cache gives back when asked (phys.h)
+// Two counts in one word (pressure_less_spare): what is charged, never more than 32 bits can say
+// (pool_take), and above it what of that a cache gives back when asked (phys.h).
+static u64 g_user_pool;
 static u64 g_user_pool_aside;        // of the charged ones, what was set aside: on no account
 // The pool's own level (thylacine/pressure.h), judged by account.c for whoever reads the pool.
 static struct pressure g_user_pool_pressure;
 static u32 g_searches;               // how many have looked for room and not asked again yet
 
+static u64 pool_word(u32 charged, u32 spare) { return (u64)spare << 32 | charged; }
+
 #ifdef KERNEL_TESTS
-// While one thread has the pool to itself: how often another moved one of its counts, and whether
-// somebody searched when the last charge of its own landed.
-static struct { struct Thread *who; u32 beside; bool searching; } g_alone;
+// What happens on another CPU behind one thread's next look at the word: played on its own.
+static struct Thread *g_looks;
+static void (*g_behind_a_look)(void);
+void capacity_pool_behind_a_look_for_test(void (*then)(void)) {
+    g_behind_a_look = then;
+    __atomic_store_n(&g_looks, then ? current_thread() : NULL, __ATOMIC_RELEASE);
+}
+static void pool_looked_at(void) {
+    const struct Thread *who = __atomic_load_n(&g_looks, __ATOMIC_ACQUIRE);
+    if (!who || who != current_thread()) return;
+    __atomic_store_n(&g_looks, NULL, __ATOMIC_RELEASE);
+    g_behind_a_look();
+}
+// While one thread has the pool to itself: how often another moved one of its counts, whether
+// somebody searched when the last charge of its own landed, and what its own steps add to the counts.
+static struct { struct Thread *who; u32 beside; struct pool_steps own; bool searching; } g_alone;
 void capacity_pool_alone_for_test(bool on) {
     g_alone.beside = 0;
     g_alone.searching = false;
+    g_alone.own.charged = g_alone.own.spare = g_alone.own.least = g_alone.own.most = 0;
     __atomic_store_n(&g_alone.who, on ? current_thread() : NULL, __ATOMIC_RELEASE);
 }
 u32 capacity_pool_beside_for_test(void) { return __atomic_load_n(&g_alone.beside, __ATOMIC_ACQUIRE); }
 bool capacity_pool_had_in_search_for_test(void) { return g_alone.searching; }
-static void pool_moved(bool charged) {
+struct pool_steps capacity_pool_own_steps_for_test(void) { return g_alone.own; }
+static void pool_moved(u64 was, u64 now, bool charged) {
     const struct Thread *who = __atomic_load_n(&g_alone.who, __ATOMIC_ACQUIRE);
     if (!who) return;
-    if (who != current_thread()) __atomic_fetch_add(&g_alone.beside, 1u, __ATOMIC_ACQ_REL);
-    else if (charged)            g_alone.searching = __atomic_load_n(&g_searches, __ATOMIC_SEQ_CST) != 0u;
+    if (who != current_thread()) {
+        __atomic_fetch_add(&g_alone.beside, 1u, __ATOMIC_ACQ_REL);
+        return;
+    }
+    // By this step alone: what the whole pool has is moved by others too, seen in `beside` only later.
+    // And each half as it moves: what is taken stops at 0, where a page that stays spare would not show.
+    struct pool_steps *const own = &g_alone.own;
+    own->charged += (s32)((u32)now - (u32)was);
+    own->spare   += (s32)((u32)(now >> 32) - (u32)(was >> 32));
+    const s32 taken = own->charged - own->spare;
+    if (taken < own->least) own->least = taken;
+    if (taken > own->most)  own->most = taken;
+    if (charged) g_alone.searching = __atomic_load_n(&g_searches, __ATOMIC_SEQ_CST) != 0u;
 }
 #else
-static inline void pool_moved(bool charged) { (void)charged; }
+static inline void pool_looked_at(void) {}
+static inline void pool_moved(u64 was, u64 now, bool charged) { (void)was; (void)now; (void)charged; }
 #endif
+static u64 pool_now(void) {
+    const u64 word = __atomic_load_n(&g_user_pool, __ATOMIC_SEQ_CST);
+    pool_looked_at();
+    return word;
+}
 
 void capacity_init(void) {
     if (g_user_pool_pages) extinction("capacity_init called twice");
@@ -160,74 +196,81 @@ void capacity_init(void) {
 
 u32 capacity_pool_pages(void)    { return g_user_pool_pages; }
 u32 capacity_reserve_pages(void) { return g_user_reserve_pages; }
-u32 capacity_pool_charged(void)  {
-    return (u32)__atomic_load_n(&g_user_pool_charged, __ATOMIC_SEQ_CST);
+u32 capacity_pool_charged(void)  { return (u32)pool_now(); }
+u32 capacity_pool_taken(void)    { return (u32)pressure_less_spare(pool_now()); }
+void capacity_pool_counts(u32 *charged, u32 *spare) {
+    const u64 word = pool_now();
+    *charged = (u32)word;
+    *spare = (u32)(word >> 32);
 }
 u64 capacity_pool_aside(void) { return __atomic_load_n(&g_user_pool_aside, __ATOMIC_RELAXED); }
 struct pressure *capacity_pressure(void) { return &g_user_pool_pressure; }
-u32 capacity_pool_spare(void) {
-    return (u32)__atomic_load_n(&g_user_pool_spare, __ATOMIC_SEQ_CST);
-}
-
-// What is charged and not spare. Whoever moves one of the two counts reads both after it, and all
-// of that is sequentially consistent, so the later of two movers sees what both have done and meets
-// the threshold that they cross together. Between a page's two counts it can be off by that page.
-static u64 pool_taken(u64 charged) {
-    const u64 spare = __atomic_load_n(&g_user_pool_spare, __ATOMIC_SEQ_CST);
-    return charged > spare ? charged - spare : 0u;
-}
-u32 capacity_pool_taken(void) { return (u32)pressure_counted(&g_user_pool_charged, &g_user_pool_spare); }
+#ifdef KERNEL_TESTS
+u32 capacity_pool_spare(void) { return (u32)(pool_now() >> 32); }
+#endif
 
 void capacity_judge(void) {
-    pressure_judge(&g_user_pool_pressure, g_user_pool_pages, 0u, &g_user_pool_charged, &g_user_pool_spare);
+    pressure_judge(&g_user_pool_pressure, g_user_pool_pages, 0u, &g_user_pool, true);
 }
 
+// Whoever moves the word looks at the thresholds by what it is behind his own step. The steps have one
+// order, so of those that cross a threshold together the last sees what all of them did.
 void capacity_spare_moved(u32 was, u32 now) {
-    __atomic_fetch_add(&g_user_pool_spare, (u64)now - was, __ATOMIC_SEQ_CST);
-    pool_moved(false);
-    pressure_moved(&g_user_pool_pressure, pool_taken(capacity_pool_charged()));
+    // Fewer is a sum that wraps around within the upper half.
+    const u64 step = pool_word(0u, now - was);
+    const u64 word = __atomic_add_fetch(&g_user_pool, step, __ATOMIC_SEQ_CST);
+    pool_moved(word - step, word, false);
+    pressure_moved(&g_user_pool_pressure, pressure_less_spare(word));
     pressure_deliver();
 }
 
 // Refuses a non-exempt charge that would take the pool past its size, counts
 // every charge that proceeds. Returns false having changed nothing.
-static bool pool_take(u32 npages, bool exempt) {
+// `spare`: for a cache, which gives the pages back when asked.
+static bool pool_take(u32 npages, bool spare, bool exempt) {
     u32 pool = g_user_pool_pages;
-    u64 cur  = __atomic_load_n(&g_user_pool_charged, __ATOMIC_RELAXED);
+    u64 cur  = __atomic_load_n(&g_user_pool, __ATOMIC_RELAXED);
     for (;;) {
-        if (npages > 0xFFFFFFFFu - cur)      return false;   // counter overflow (refuse)
-        if (!exempt && cur + npages > pool)  return false;   // the machine-wide bound
-        if (__atomic_compare_exchange_n(&g_user_pool_charged, &cur, cur + npages,
+        const u32 charged = (u32)cur;
+        if (npages > 0xFFFFFFFFu - charged)            return false;   // counter overflow (refuse)
+        if (!exempt && (u64)charged + npages > pool)   return false;   // the machine-wide bound
+        const u64 now = cur + pool_word(npages, spare ? npages : 0u);
+        if (__atomic_compare_exchange_n(&g_user_pool, &cur, now,
                                         true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-            pool_moved(true);
-            pressure_rose(&g_user_pool_pressure, pool_taken(cur + npages));
+            pool_moved(cur, now, true);
+            pressure_rose(&g_user_pool_pressure, pressure_less_spare(now));
             return true;
         }
     }
 }
-static bool pool_charge(u32 npages, bool exempt) {
-    const bool room = pool_take(npages, exempt);
+static bool pool_charge(u32 npages, bool spare, bool exempt) {
+    const bool room = pool_take(npages, spare, exempt);
     if (room) pressure_deliver();
     return room;
 }
 
 // Whether that would succeed now.
 static bool pool_has_room(u32 npages, bool exempt) {
-    const u64 count = __atomic_load_n(&g_user_pool_charged, __ATOMIC_RELAXED) + npages;
+    const u64 count = (u64)(u32)__atomic_load_n(&g_user_pool, __ATOMIC_RELAXED) + npages;
     return count <= (exempt ? 0xFFFFFFFFu : g_user_pool_pages);
 }
 
 // Clamps at 0 rather than wrapping: every return pairs with a charge, so a
 // wrap would mean the pairing is already broken, and a four-billion-page
 // counter would hide it behind a pool that refuses everyone.
-static void pool_uncharge(u32 npages) {
-    u64 cur = __atomic_load_n(&g_user_pool_charged, __ATOMIC_RELAXED);
+static u32 less(u32 count, u32 n) { return count > n ? count - n : 0u; }
+// Each half by itself, so what is too much for the one is not taken from the other.
+VISIBLE_IF_KERNEL_TESTS u64 pool_word_less(u64 word, u32 npages, bool spare) {
+    return pool_word(less((u32)word, npages), less((u32)(word >> 32), spare ? npages : 0u));
+}
+static void pool_uncharge(u32 npages, bool spare) {
+    u64 cur = __atomic_load_n(&g_user_pool, __ATOMIC_RELAXED);
     for (;;) {
-        u64 nv = (cur >= npages) ? cur - npages : 0;
-        if (__atomic_compare_exchange_n(&g_user_pool_charged, &cur, nv,
+        const u64 now = pool_word_less(cur, npages, spare);
+        if (__atomic_compare_exchange_n(&g_user_pool, &cur, now,
                                         true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-            pool_moved(false);
-            pressure_fell(&g_user_pool_pressure, pool_taken(nv));
+            pool_moved(cur, now, false);
+            pressure_fell(&g_user_pool_pressure, pressure_less_spare(now));
             pressure_deliver();
             return;
         }
@@ -250,7 +293,7 @@ u64 phys_block_pages_for_test(u32 flag) {
 }
 
 void capacity_pool_park_for_test(u32 npages) {
-    if (pool_charge(npages, true))
+    if (pool_charge(npages, false, true))
         __atomic_add_fetch(&g_pool_parked, npages, __ATOMIC_RELAXED);
 }
 void capacity_pool_unpark_for_test(u32 npages) {
@@ -261,12 +304,12 @@ void capacity_pool_unpark_for_test(u32 npages) {
                                         true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
             break;
     }
-    pool_uncharge(npages);
+    pool_uncharge(npages, false);
 }
 u32 capacity_pool_unpark_all_for_test(void) {
     u32 n = __atomic_exchange_n(&g_pool_parked, 0u, __ATOMIC_RELAXED);
     if (n != 0)
-        pool_uncharge(n);
+        pool_uncharge(n, false);
     return n;
 }
 #endif // KERNEL_TESTS
@@ -371,7 +414,7 @@ static u32 capacity_reclaim(u32 want) {
 // wanted; the read can race a return that already made room, in which case the
 // retry simply lands.
 static u32 pool_shortfall(u32 n) {
-    u64 cur  = __atomic_load_n(&g_user_pool_charged, __ATOMIC_RELAXED);
+    u64 cur  = (u32)__atomic_load_n(&g_user_pool, __ATOMIC_RELAXED);
     u64 pool = g_user_pool_pages;
     u64 over = cur + n > pool ? cur + n - pool : 1;
     return over > 0xFFFFFFFFull ? 0xFFFFFFFFu : (u32)over;
@@ -389,9 +432,8 @@ static u32 pool_shortfall(u32 n) {
 // as->lock.
 #define SEARCH_LOOKS 8u
 
-// Whether `n` more would fit without all that is spare. A page on its way out is no longer spare a
-// moment before it has left the pool, so a no is asked for again behind the steps under way.
-static bool would_fit(u32 n) { return (u64)capacity_pool_taken() + n <= g_user_pool_pages; }
+// Whether `n` more would fit without all that is spare. A page that a cache lets go is spare until it
+// has left the pool, so a no is one.
 static bool give_back_helps(const struct capacity_search *s, u32 n) {
 #ifdef KERNEL_TESTS
     if (__atomic_load_n(&g_reclaim_replaced, __ATOMIC_ACQUIRE) != AS_REGISTERED) {
@@ -402,9 +444,7 @@ static bool give_back_helps(const struct capacity_search *s, u32 n) {
     }
 #endif
     (void)s;
-    if (would_fit(n)) return true;
-    steps_under_way_end();
-    return would_fit(n);
+    return (u64)capacity_pool_taken() + n <= g_user_pool_pages;
 }
 
 void capacity_search_end(struct capacity_search *s) {
@@ -525,23 +565,23 @@ struct page *alloc_pages(unsigned order, unsigned flags) {
 bool capacity_charge(u32 npages, bool exempt) {
     struct capacity_search s = { 0 };
     bool in;
-    while (!(in = pool_charge(npages, exempt)) && search_goes_on(&s, npages, false)) {}
+    while (!(in = pool_charge(npages, false, exempt)) && search_goes_on(&s, npages, false)) {}
     capacity_search_end(&s);
     return in;
 }
 
 void capacity_uncharge(u32 npages) {
-    pool_uncharge(npages);
+    pool_uncharge(npages, false);
 }
 
 bool capacity_charge_now(u32 npages) {
-    return pool_take(npages, false);
+    return pool_take(npages, false, false);
 }
 
 bool capacity_charge_in_turns(u32 npages) {
     struct capacity_search s = { 0 };
     bool in;
-    while (!(in = pool_charge(npages, false)) && capacity_search_on(&s, npages)) {}
+    while (!(in = pool_charge(npages, false, false)) && capacity_search_on(&s, npages)) {}
     capacity_search_end(&s);
     return in;
 }
@@ -576,9 +616,9 @@ struct page *alloc_pages_reclaiming(unsigned order, unsigned flags) {
 // `ask`: a limit is asked, and before the pool, which reclaims before it refuses. That takes
 // the accounts' lock, so a caller that may hold a spinlock has a block only where no limit is.
 // Without `reclaim` the caller takes only what is free, and does without or asks again: nobody
-// is told of its refusal.
+// is told of its refusal. `spare`: such a caller, a cache that gives the block back when asked.
 static struct page *user_block(struct MemoryAccount *sponsor, unsigned order, unsigned flags,
-                               bool exempt, bool reclaim, bool ask) {
+                               bool exempt, bool reclaim, bool ask, bool spare) {
     if (order > MAX_ORDER) return NULL;
     u32 n = 1u << order;
     if (!(!ask    ? account_admit_unlimited(sponsor, CLASS_ALLOC, n)
@@ -589,9 +629,9 @@ static struct page *user_block(struct MemoryAccount *sponsor, unsigned order, un
     // Nothing that is given back makes a block above that size, so where there is none nobody
     // gives anything for it.
     const bool there = !reclaim || order <= BLOCK_RECLAIM_ORDER || mag_finds_last(order);
-    if (there && (reclaim ? capacity_charge(n, exempt) : pool_charge(n, exempt))) {
+    if (there && (reclaim ? capacity_charge(n, exempt) : pool_charge(n, spare, exempt))) {
         p = alloc_pages_reclaiming(order, flags);
-        if (!p) pool_uncharge(n);
+        if (!p) pool_uncharge(n, spare);
     }
     if (!p) {
         account_refund(sponsor, CLASS_ALLOC, n);
@@ -600,14 +640,14 @@ static struct page *user_block(struct MemoryAccount *sponsor, unsigned order, un
     }
     // The tag rides the block's HEAD page: the descriptor the buddy keys
     // everything on (flags, order, refcount) and the one free_pages is given.
-    p->flags |= PG_USER;
+    p->flags |= PG_USER | (spare ? PG_SPARE : 0u);
     account_sponsor_admitted(p, sponsor);
     return p;
 }
 
 struct page *alloc_user_pages_for(struct MemoryAccount *sponsor, unsigned order,
                                   unsigned flags, bool exempt) {
-    return user_block(sponsor, order, flags, exempt, !(flags & KP_NOWAIT), true);
+    return user_block(sponsor, order, flags, exempt, !(flags & KP_NOWAIT), true, false);
 }
 
 struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt) {
@@ -615,19 +655,13 @@ struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt) {
 }
 
 struct page *alloc_user_pages_at_hand(struct MemoryAccount *sponsor, unsigned order, unsigned flags) {
-    return user_block(sponsor, order, flags | KP_NOWAIT, false, false, false);
+    return user_block(sponsor, order, flags | KP_NOWAIT, false, false, false, false);
 }
 
-// None between somebody's look for room and their next question. Counted as spare first and charged
-// then, and the other way round in free_pages: the pool's look at its level comes last in both, and finds what it was.
-// Without the page it is one more taken.
+// None between somebody's look for room and their next question.
 struct page *alloc_user_cache_page(struct MemoryAccount *sponsor) {
     if (__atomic_load_n(&g_searches, __ATOMIC_SEQ_CST) != 0u) return NULL;
-    __atomic_fetch_add(&g_user_pool_spare, 1u, __ATOMIC_SEQ_CST);
-    struct page *p = alloc_user_pages_at_hand(sponsor, 0, 0);
-    if (p) p->flags |= PG_SPARE;
-    else   capacity_spare_moved(1u, 0u);
-    return p;
+    return user_block(sponsor, 0, KP_NOWAIT, false, false, false, true);
 }
 
 // Charged when both have room, and not while the pool looks for it: until then the pages are
@@ -644,7 +678,7 @@ static int pages_pay(struct MemoryAccount *sponsor, u32 n, bool exempt, struct c
             }
         }
         if (!account_admit(sponsor, CLASS_ALLOC, n)) return -(int)T_E_NOMEM;
-        if (pool_charge(n, exempt)) return 0;
+        if (pool_charge(n, false, exempt)) return 0;
         account_refund(sponsor, CLASS_ALLOC, n);
     }
 }
@@ -657,7 +691,7 @@ int user_pages_pay(struct MemoryAccount *sponsor, u32 n, bool exempt) {
 
 void user_pages_unpay(struct MemoryAccount *sponsor, u32 n) {
     if (n == 0) return;
-    pool_uncharge(n);
+    pool_uncharge(n, false);
     account_refund(sponsor, CLASS_ALLOC, n);
 }
 
@@ -691,12 +725,12 @@ void *alloc_user_bytes(struct MemoryAccount *sponsor, size_t bytes, unsigned fla
                        bool at_hand, bool exempt) {
     unsigned order = bytes_order(bytes);
     struct page *pg = at_hand ? alloc_user_pages_at_hand(sponsor, order, flags)
-                            : user_block(sponsor, order, flags, exempt, true, false);
+                            : user_block(sponsor, order, flags, exempt, true, false, false);
     return pg ? pa_to_kva(page_to_pa(pg)) : NULL;
 }
 
 void *alloc_user_bytes_asking(struct MemoryAccount *sponsor, size_t bytes, unsigned flags, bool exempt) {
-    struct page *pg = user_block(sponsor, bytes_order(bytes), flags, exempt, true, true);
+    struct page *pg = user_block(sponsor, bytes_order(bytes), flags, exempt, true, true, false);
     return pg ? pa_to_kva(page_to_pa(pg)) : NULL;
 }
 
@@ -750,12 +784,10 @@ void free_pages_unwritten(struct page *p, unsigned order) {
     // The ledger first: it reads PG_USER to tell pool pages from raw ones.
     if (p->flags & PG_SPONSORED) account_release_block(p, order);
     if (p->flags & PG_USER) {
-        if (p->flags & PG_SPARE) {
-            spare_seen(1u << order);
-            __atomic_fetch_sub(&g_user_pool_spare, 1ull << order, __ATOMIC_SEQ_CST);
-        }
+        const bool spare = p->flags & PG_SPARE;
+        if (spare) spare_seen(1u << order);
         p->flags &= ~(PG_USER | PG_SPARE);
-        pool_uncharge(1u << order);
+        pool_uncharge(1u << order, spare);
     }
     if (mag_free(p, order)) return;
     buddy_free(&g_zone0, p, order);
