@@ -115,8 +115,8 @@ Loom reap -- ignores it, as POSIX's do.
 
 **`spoor_open_errno` (U, 2026-09-23).** A `Dev.open` returns a `Spoor *` with no
 room for an errno, so a Dev that wants to report a specific cause for a FAILED
-open stashes it on the Spoor and the two open call sites -- stalk's resolver
-tail and the single-hop `SYS_WALK_OPEN` -- read it back through this one
+open stashes it on the Spoor and the one open call site, stalk's resolver
+tail, reads it back through this
 dispatcher. It switches on the Spoor's Dev char: `dev9p` carries the server's
 bounded `Rlerror` ecode, `devsrv` carries a refused connect (`T_E_ACCES`, the
 connect gate -- [[sub-kernel-devsrv]]), and `devctl` answers `T_E_ACCES` for `/ctl/power`,
@@ -460,14 +460,14 @@ table once to print the names.
   "NULL-permitted" comments trustworthy: exactly the nine documented
   slots may be absent.
 - **A Dev's `walk` must honor the reuse-`nc` contract** if its Spoors
-  are ever user-walkable. `sys_walk_open_handler` rejects a Dev whose
-  walk returns a Spoor other than the `nc` it was handed, because the
-  handler opens `nc` and installs `nc` in the handle table — a
+  are ever user-walkable. stalk's `dev_walk` callers reject a Dev whose
+  walk returns a Spoor other than the `nc` it was handed, because it is
+  `nc` that is opened and installed in the handle table — a
   self-cloning walk would open the unwalked Spoor and leak the walked
   one. Every mounted Dev learned this the same way (#57a): a walk that
   ignores `nc` is unreachable through the resolver.
 - **A Dev holding refcounted state in `aux` must not return a partial
-  Walkqid without normalizing it.** `sys_walk_open_handler`'s
+  Walkqid without normalizing it.** The resolver's
   partial-walk exit clunks the clone with `aux` still shallow-shared
   from the source, which runs the close hook against the SOURCE's
   state. Every Dev that can reach that exit today is safe — six use

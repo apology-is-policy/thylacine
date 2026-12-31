@@ -7,8 +7,9 @@
 #           beside the system's file, renamed to its name, is found in place of it by everybody. A directory is
 #           made too, and the system's own file cannot be written to. The ordinary user cannot remove the new one.
 #   boot 2  after a power cut the same places are shared, the owner's file is still the one that is found, and the
-#           rest of /lib/halcyon is still the system's. It is removed, and the system's is back at once; that one
-#           cannot be removed. The same shell writes to one of the pool's own files.
+#           rest of /lib/halcyon is still the system's. That directory is a union, and a bind of it to another name
+#           takes both of its members, in their order (ARCH 9.5). The file is removed, and the system's is back at
+#           once; that one cannot be removed. The same shell writes to one of the pool's own files.
 #
 # The disk has the same bytes after the two as before them.
 
@@ -105,6 +106,31 @@ if {[profile "boot 2"] ne "THE-OWNERS"} { lc_fail "the owner's own file is gone 
 lc_run_expect "ls /lib/halcyon | tr a-z A-Z" "THEMES"
 ends "cat /lib/halcyon/themes/nightjar.toml > /dev/null" 0
 lc_run_expect "cat /lib/halcyon/mine | tr a-z A-Z" "ANOTHER"
+
+# The union at another name: the owner's files, the system's behind them, and what comes first. The pool's own
+# directory is there as itself, or its files would lead back into the union. One unmount takes one member.
+ends "mkdir /tmp/both /tmp/layer" 0
+ends "bind /lib/halcyon /tmp/both" 0
+lc_run_expect "cat /tmp/both/mine | tr a-z A-Z" "ANOTHER"
+lc_run_expect "cat /tmp/both/profile | tr a-z A-Z" "THE-OWNERS"
+ends "cat /tmp/both/themes/nightjar.toml > /dev/null" 0
+lc_run_expect "ls /tmp/both | tr a-z A-Z" "THEMES"
+lc_run_expect "ns | grep itself | tr a-z A-Z" "/TMP/BOTH"
+ends "unmount /tmp/both" 0
+ends "cat /tmp/both/mine" 1
+ends "cat /tmp/both/themes/nightjar.toml > /dev/null" 0
+ends "unmount /tmp/both" 0
+ends "unmount /tmp/both" 1
+# Who may create in it is said by the bind, and not by what is bound.
+ends "bind -bc /tmp/layer /var" 0
+ends "bind /var /tmp/both" 0
+ends "touch /tmp/both/refused" 1
+ends "unmount /tmp/both && unmount /tmp/both" 0
+ends "bind -c /var /tmp/both" 0
+ends "touch /tmp/both/made-there" 0
+lc_run_expect "ls /tmp/layer | tr a-z A-Z" "MADE-THERE"
+ends "unmount /tmp/both && unmount /tmp/both && unmount /var" 0
+ends "rm -r /tmp/both /tmp/layer" 0
 
 lc_elevate dac CAP_DAC_OVERRIDE
 ends "rm $F" 0

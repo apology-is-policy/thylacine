@@ -467,7 +467,7 @@ rule below closes it.
   with the user's authority.
 - **Names are checked like the sync twins', on the copy the wire carries.**
   Each child name must be 1 to 255 bytes, hold no `/` or NUL, and not be `.`
-  or `..` (`sys_copy_component`'s rule); a bad one answers `-EINVAL` before
+  or `..` (`sys_copy_name`'s rule); a bad one answers `-EINVAL` before
   any stat. `SYMLINK`'s target is a path and is not a name. The names are
   copied out of the registered buffer into the op at submit, and the build
   sends that copy, so userspace cannot change a name after it was checked.

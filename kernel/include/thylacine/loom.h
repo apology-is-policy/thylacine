@@ -156,7 +156,7 @@ _Static_assert(__builtin_offsetof(struct loom_sqe, user_data) == 24, "user_data 
 //     -EACCES otherwise, -EINVAL above u32. The wire carries the resolved gid;
 //   - a create's mode crosses as its rwx bits only (MKNOD keeps its type), as
 //     the sync create's `perm & 0777`;
-//   - each child name follows sys_copy_component's rule (1..255 bytes, no '/'
+//   - each child name follows sys_copy_name's rule (1..255 bytes, no '/'
 //     or NUL, not "." or ".."; SYMLINK's target is a path), -EINVAL before any
 //     stat, checked on a kernel copy the build then sends.
 // LCREATE joins them when it is dispatched (it creates a child too).

@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -135,6 +135,15 @@ Mirrors: `T_NAME_IS_PATH` in libt and libthyla-rs, `POUCH_NAME_IS_PATH` in
 Pouch's `_pouch_fs.h` (0082). An older kernel answers `EINVAL` or `EBADF`. No
 number, record or layout changes. SYS_OPEN_CREATE answers `ENOENT` for an empty
 path and `ENAMETOOLONG` for one too long, where it said `EINVAL`.
+
+The calls that take a directory by a descriptor (34, and 54, 57 and 58 without a whole
+path) meet what is mounted on that directory as a path from there does: 34 finds what
+SYS_OPEN finds for the same name, a union included, and the others change the mounted
+root, or the union's member that holds the name, for a create the one that takes creates
+(`EACCES` without one). Before, 34 saw the first member of a union alone, and the others
+changed the directory under a mount made after their descriptor was opened. 34 answers
+`ELOOP` for a link without `T_OPATH`. No number, record or layout changes
+([[sub-kernel-syscall-dispatch]]).
 
 A 9P server's EBADF reads -EIO on every call that reaches a server (operator
 vote 2026-10-21 #16; `docs/ERRORS.md`: only the kernel's handle gate answers
@@ -352,10 +361,12 @@ t_sys_spawn_ext_account`, libthyla-rs `T_SPAWN_EXT_ACCOUNT` + `TSpawnExtAccount`
 
 `SPAWN_EXT_ROOT` (bit 4, B-4 vote 7, `docs/BROWSER-IPC-DESIGN.md` 10.3) announces a `struct
 sys_spawn_ext_root` after every lower tail whose bit is set: `root_fd` and `root_flags` (u32
-each; `SPAWN_ROOT_NONE` is bit 0), 8 bytes. Mirrors: libt `T_SPAWN_EXT_ROOT`,
-`T_SPAWN_ROOT_NONE` + `struct t_sys_spawn_ext_root`, libthyla-rs the same two constants +
-`TSpawnExtRoot`, sent by `Command::root` and `Command::no_root`. The go fork and pouch do not
-send it.
+each; `SPAWN_ROOT_NONE` is bit 0, `SPAWN_ROOT_CONFINED` bit 1 since 2026-12-31, vote 247, and both together are
+`-T_E_INVAL`), 8 bytes. Mirrors: libt `T_SPAWN_EXT_ROOT` and the two `T_SPAWN_ROOT_*` +
+`struct t_sys_spawn_ext_root`, libthyla-rs the same constants +
+`TSpawnExtRoot`, sent by `Command::root`, `confined_root` and `no_root`, and Pouch's (0090,
+[[sub-pouch-process]]). The go fork does not send it. `tools/check-spawn-args-mirrors.py` holds the flags and
+their mask to the kernel's in each.
 
 `SPAWN_EXT_JOB` (bit 5, operator vote 101, [[dec-2026-11-13-spawn-job]]) announces a `struct
 sys_spawn_ext_job` after every lower tail whose bit is set: `pgid`, `job_flags`
@@ -368,7 +379,7 @@ word, and `tools/check-spawn-args-mirrors.py` the bit, the size and the offsets.
 **Behaviour changes on existing numbers (B-4, 2026-12-22, votes 14, 15 and 17;
 [[dec-2026-12-22-b4-confinement]]).** No number and no record changed.
 
-- A Proc started with `SPAWN_ROOT_NONE` gets `-T_E_ACCES` from `SYS_RFORK` and `SYS_PUTS`, and
+- A Proc started confined (`SPAWN_ROOT_NONE`, and `SPAWN_ROOT_CONFINED` since 2026-12-31) gets `-T_E_ACCES` from `SYS_RFORK` and `SYS_PUTS`, and
   from a spawn whose program it can look up at all. `SYS_RFORK`'s other failures are `-T_E_AGAIN` as before.
 - The same Proc gets `-T_E_ACCES` from `SYS_ATTACH_9P` (13) and `SYS_ATTACH_9P_SRV` (52), and
   `SYS_LOOM_REGISTER` (67) answers `-T_E_INVAL` for a file that is not a 9P server's, to every

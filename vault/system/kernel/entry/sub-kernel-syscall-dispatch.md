@@ -25,7 +25,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -122,14 +122,28 @@ B-4 saw it: the kernel tests call `sys_pipe_for_proc` and cannot. A new errno ne
 makes the system call: `sys_pipe.a_program_reads_the_errno` goes through the dispatcher, and
 `pipe-probe` (through libt) and `pouch-hello-fd` (leg `pipe-full`) fill a real program's table.
 
-## SYS_WALK_OPEN's crossings answer the Dev's reason (FT-2, 2026-11-30)
+## The calls by descriptor resolve as a path does
 
-`sys_walk_open_handler` crosses a mount at its source and at the Spoor it reaches with
-`stalk_cross_mounts(..., &cw)` ([[sub-kernel-stalk]]), and a failed cross returns `-cw`:
-the Dev's recorded walk refusal (`ENFILE` for a full fid table, ARCH 21.12), else
-`T_E_IO`, where it returned `-T_E_IO` for every refusal.
-`kernel/test/test_exec_namespace.c`, which tests `exec_resolve_from_namespace`, passes NULL
-for the reason.
+A handle on a directory and one name in it say the same as a path from there. So these calls have no walk of
+their own and no rule about mounts of their own:
+
+- `SYS_WALK_OPEN` is `sys_resolve_from`, SYS_OPEN's core, over one component with `SYS_WALK_OPEN_NOFOLLOW`
+  (`sys_walk_open_kname_for_proc`). `sys_copy_name` refuses what is no component (`kname_is_component`: empty, too
+  long, a `/`, a NUL, `.`, `..`). Its own are also the right it asks (`RIGHT_READ`) and that FROM_ROOT is the root and
+  never the working directory.
+- `SYS_WALK_CREATE`, `SYS_UNLINK` and `SYS_RENAME` ask `sys_dir_to_change` for the directory they act on: `RIGHT_WRITE`
+  on the handle, then stalk's answer to `/` from it when something is mounted there or the handle is a union's. A
+  create gets the mounted root or the union's member that takes creates; a removal and a rename get the root, or a
+  union uncrossed, and `entry_dir` picks the member that holds the name, as for a path.
+- A directory with nothing on it is used as it is, without a clone: a 9P server refuses a walk from an opened fid,
+  and neither a removal nor a rename needs one.
+
+Until this change `SYS_WALK_OPEN` saw the first member of a union alone, and the three others changed the
+directory under a mount that was made after their handle was taken. Tests:
+`stalk.by_descriptor_through_mounts` (nothing, a union with and without a member that takes creates, one mount, and
+nothing again; by a handle taken before the mounts, by one taken after them, by the root),
+`stalk.walk_open_is_one_component`, `stalk.union_dissolved_at_the_share`. The unlink and rename forms with kernel
+names (`sys_unlink_kname_for_proc`, `sys_rename_kname_for_proc`) are the tests'.
 
 ## Unlink, rename and mkdir by a whole path (2026-12-22, vote 216)
 
@@ -448,9 +462,7 @@ dossier's.
 ## Contract
 
 **The single-hop open's failure cause is per-Dev (U, 2026-09-23).**
-`sys_walk_open_handler`'s open-failure arm read the cause through
-`dev9p_open_errno`, which is gated on the dev9p Dev char and so yielded the
-generic EIO for every other Dev. It now reads `spoor_open_errno`
+An open's failure is read by the resolver, for every call that opens, through `spoor_open_errno`
 ([[sub-kernel-dev]]), which dispatches by Dev char, so a `/srv` connect refused
 by the (U) capability gate ([[sub-kernel-devsrv]]) surfaces as EACCES. dev9p's
 behaviour and the `-1 -> T_E_IO` fallback are unchanged. The read stays BEFORE
@@ -994,16 +1006,19 @@ carries the account and no authority beyond naming one the caller already contro
 
 **The spawn's root tail (`SPAWN_EXT_ROOT`; `docs/BROWSER-IPC-DESIGN.md` 10).** The handler reads it
 after every lower tail and resolves the directory last, holding it across the entry: `T_E_BADF`
-for no handle or no read right, `T_E_NOTDIR` for a file, `T_E_INVAL` for a `root_fd` beside
-`SPAWN_ROOT_NONE`. The entry refuses it together with a cwd (`T_E_INVAL`), because a cwd is
+for no handle or no read right, `T_E_NOTDIR` for a file, `T_E_INVAL` for a `root_fd` or
+`SPAWN_ROOT_CONFINED` beside `SPAWN_ROOT_NONE`, so each of the three states has one form. The entry refuses it together with a cwd (`T_E_INVAL`), because a cwd is
 resolved in the spawner's namespace. The program is resolved there too, before the child
 exists. The directory becomes an UNOPENED Spoor first (`stalk_unopened`, [[sub-kernel-stalk]]),
 because a 9P server refuses a walk from an open file (`spawn_root.an_open_directory`). That is no
 lookup: it asks the spawner for no search permission and does not cross a mount on the
 directory, which goes to the child with its `noexec` mark (`spawn_root.the_directory_itself`).
 `rfork_internal` then sets the child's own clone before it publishes the child: `territory_chroot`
-and "/" as the cwd for a directory, `proc_confine` for none ([[sub-kernel-proc]]). An interpreter
-is so looked up in the child's namespace.
+and "/" as the cwd for a directory, the confined mark beside it with `SPAWN_ROOT_CONFINED`, and `proc_confine` for none
+([[sub-kernel-proc]]). An interpreter
+is so looked up in the child's namespace. Tests of the confined child with a root:
+`spawn_root.confined_with_a_root` (what it reaches and every refusal below, each beside a child with the same root and
+without the flag, which gets code and starts a program), `a_joined_root` (a union as the root: every member, both ways), `ends_with_its_parent`, `the_tail`.
 
 **The spawn's job tail (`SPAWN_EXT_JOB`; `docs/PTY-DESIGN.md` 4.1).** The handler reads it after
 every lower tail: `T_E_FAULT` for a tail that is not there, -1 for an unknown flag or a nonzero
@@ -2061,10 +2076,8 @@ Endpoint handle arguments are bounded before narrowing. WAIT's output copy
 cannot consume an event: only COMPLETE spends a ticket, allowing replay after
 EFAULT. INFO copies a fully initialized record. [[abi-pci-irq]].
 
-The single-hop `SYS_WALK_OPEN` failure path reads `dev9p_open_errno` before
-clunking the unpublished walked Spoor, then returns the bounded server errno
-or EIO for an unspecified/non-9P failure. The multi-component SYS_OPEN twin
-receives the same disposition from stalk. No syscall number or argument
+`SYS_WALK_OPEN` and `SYS_OPEN` answer a failed open with the server's bounded
+errno, or EIO for an unspecified or non-9P failure, both from stalk. No syscall number or argument
 record changes; see [[sub-kernel-ninep-dev9p]].
 
 ## B-1a: the ceiling syscalls, the mprotect arm, the exact anon mints, the lazy-piece refund (2026-09-23)
