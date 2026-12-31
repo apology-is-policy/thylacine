@@ -29,6 +29,7 @@ build/kernel/thylacine.bin and tools/board-boots.py. QEMU has the board's random
 kernel has to be built to do without: such a kernel, and these two examples, must never get to a real board. The starts of a chain have one
 kernel, one archive, one judge, this file, and one starter, board-boots.py. A PASS names them by their SHA-256. A start is in the chain from its beginning, and
 one that did not pass stays there as FAILED: what it wrote is not looked at, but the verdicts behind it name it.
+Every case but `trial` wants the words of the pool's contract too (POOL), so an archive that writes to the card by an older one does not pass.
 
 "No byte behind it" is the time of the image's last write against the time at which this program read the sentence: a write
 in the moment between the guest's print and that reading would not be seen. The disk saves some five seconds apart, so a server that lived on for
@@ -63,12 +64,18 @@ CODE = rb"\x1b\[[0-9;?]*[A-Za-z]"
 BEGIN = rb"[\r\n](?:" + CODE + rb")*"        # where a line begins. What a program of the log says may stand behind a prompt, or in the middle of a line that another one writes in pieces: it is counted, wherever it stands
 EXTINCT = rb"EXTINCTION:[^\r\n]*[\r\n]"
 NEVER = EXTINCT + rb"|power: the firmware refused|joey: card-notice did not start[^\r\n]*[\r\n]"
+# What a pool that is written says of its clock, each once and in this order, before the card's server is ready: the Warden asks for the pool's record, the made-up firmware names the highest rate it can set, and the card gets
+# a clock that is divided for 800 MHz. An archive from before that contract has other words, and does all the rest as well.
+PACE = rb"at 50000 kHz at most over 4 line\(s\)"
+HIGHEST = rb"its supported maximum: 00030004 answered 80000008: 0000000c 1dcd6500[\r\n]"
+POOL = [(rb"warden: board-owner pool-record=3 no hardware, DMA or driver rights[\r\n]", "the Warden's question for a pool's record"), (rb"board-owner: " + HIGHEST, "the firmware's highest rate"),
+        (rb"cardfs: a card of \d+ MiB " + PACE + rb"[\r\n]", "the card's clock for a pool")]
 # joey's boot tests have a program that crashes on purpose, `crash-probe`.
-BAD = re.compile(NEVER + rb"|Both disks are unavailable[^\r\n]*[\r\n]|board-owner: (?!QEMU ONLY: the firmware is made up|the firmware took|its supported maximum: 00030004 answered 80000008: 0000000c 1dcd6500[\r\n]|(?:the clock's state|its measured rate|the selector's pin|its level): [0-9a-f]{8} answered)[^\r\n]*[\r\n]"
+BAD = re.compile(NEVER + rb"|Both disks are unavailable[^\r\n]*[\r\n]|board-owner: (?!QEMU ONLY: the firmware is made up|the firmware took|" + HIGHEST + rb"|(?:the clock's state|its measured rate|the selector's pin|its level): [0-9a-f]{8} answered)[^\r\n]*[\r\n]"
                  rb"|joey: DAEMON EXITED: warden[^\r\n]*[\r\n]|warden: (?:slot watch ended|cardfs pid=\d+ ended|lost cardfs|cannot track cardfs|card boot re|required cardfs|shutdown keeper disappeared|owner rehearsal needs|power-key gave up|(?!crash-probe )\S+ pid=\d+ exited)[^\r\n]*[\r\n]")
 
 # Behind the writer's start only those may speak that have to: nobody takes the card up again, and no other program of the Warden's ends.
-MAY = (rb"lost cardfs |slot watch ended |\S+ pid=\d+ exited |the slot is not what it was|QEMU ONLY: [^\r\n]* from now on|the firmware took |the firmware gives no answer |the clock's state: |its measured rate: |the selector's pin: |its level: |its supported maximum: 00030004 answered "
+MAY = (rb"lost cardfs |slot watch ended |\S+ pid=\d+ exited |the slot is not what it was|QEMU ONLY: [^\r\n]* from now on|the firmware took |the firmware gives no answer |the clock's state: |its measured rate: |the selector's pin: |its level: |" + HIGHEST +
        rb"|card-notice pid=\d+ status=0|warden pid=\d+ signal=9")
 LOST = re.compile(NEVER + rb"|(?:warden|cardfs|board-owner|joey: DAEMON EXITED): (?!" + MAY + rb")[^\r\n]*[\r\n]")
 
@@ -157,11 +164,15 @@ def login(c, rec):
     card = rb"warden: cardfs pid=(\d+) up \(READY\) -> serving /srv/card" + (b"" if rec["case"] == "trial" else rb" with board-owner pid=(\d+)") + rb"\r?\n"
     for line, what in ((rb"warden: power-key pid=\d+ up \(READY\) without a button\r?\n", "the keeper of a shutdown"), (card, "the card's server"), ("joey: warden resident (keeps no compositor)", "a Warden that stays")):
         c.at = start; m = c.until(line, what); ends.append(m.end())
-        if line is card: rec["ready"] = c.when(m.start()); rec["pids"] = [int(x) for x in m.groups()]
+        if line is card: up = m.start(); rec["ready"] = c.when(up); rec["pids"] = [int(x) for x in m.groups()]
     if rec["case"] != "trial":
         c.at = start; got = c.until(rb"board-owner: QEMU ONLY: the firmware is made up, Scenario\(([^\r\n]*)\)\r?\n", "the owner's scenario")[1].decode()
         want = "None" if (what := play(rec)) == "good" else "Some(({}({}), {}))".format(*(x.capitalize() for x in re.fullmatch(r"(\w+)-(\w+)=(\d+)", what).group(2, 3, 1)))
         if got != want: raise Fault(f"the owner plays {got}, wanted was {want}")
+        told = [[m.start() for m in re.finditer(line, c.all[:up])] for line, _ in POOL]
+        for at, (_, what) in zip(told, POOL):
+            if len(at) != 1: raise Fault(f"{what} stands {len(at)} times before the card's server is ready: no pool of this contract")
+        if told != sorted(told): raise Fault(f"{', '.join(what for _, what in POOL)}: they do not stand in this order")
     c.at = max(ends)
     c.until("Thylacine login: ", "a login"); c.type("michael\r")
     c.until("password: ", "the password's question"); c.type("correct-horse-battery-staple-v1\r")
@@ -318,7 +329,7 @@ def ending(c):
     tail = c.all[start:] + b"\n"
     if bad := BAD.search(tail): raise Fault(f"{bad[0].decode(errors='replace').strip()} (while it switched off)")
     told = [(m.start(), m[1]) for m in re.finditer(rb"(?<=\n)cardfs: the pool's file is closed: ([^\r\n]*)[\r\n]", c.all)]
-    if len(told) != 1 or not re.fullmatch(rb"no request had to be repeated, at \d+ kHz at most over 4 line\(s\)", told[0][1]) or not start < told[0][0] < c.all.rfind(STEPS[-1]):
+    if len(told) != 1 or not re.fullmatch(rb"no request had to be repeated, " + PACE, told[0][1]) or not start < told[0][0] < c.all.rfind(STEPS[-1]):
         raise Fault(f"the last word of the card's server at a shutdown is {told}")
     if b"Thylacine login: " in tail: raise Fault("a login was offered while the machine shut down")
 

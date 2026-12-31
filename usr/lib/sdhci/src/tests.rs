@@ -123,7 +123,7 @@ fn bounds_that_no_divider_fits_leave_the_controller_alone() {
     assert!(Card::start(&mut m, Input { never_above: 800_000_000, ..Input::exactly(6_400_000) }, Slot::Mute, Pace::Best).is_ok());
 }
 
-/// Nobody can promise that the firmware leaves the input clock alone. Behind the identification it does not matter: whenever it jumps, and to whatever rate up to the highest, the card has a clock that it bears.
+/// Nobody can promise that the firmware leaves the input clock alone. Behind the identification it does not matter: whenever it jumps, and to whatever rate between the two ends, the card has a clock that it bears. The upper end is the highest that it was told, and the lower one where the card's clock would be under 200 kHz: this controller can hang there.
 #[test]
 fn a_clock_that_jumps_later_is_none_that_the_card_does_not_bear() {
     // Up to the highest rate that the firmware of the uConsole names, to the one of its source, and to the highest that the two dividers bear.
@@ -143,7 +143,8 @@ fn a_clock_that_jumps_later_is_none_that_the_card_does_not_bear() {
         assert_eq!(r, Ok((true, want)));
         let level = seen.iter().position(|c| *c == 6).unwrap() + 1;
         for n in level + 1..=seen.len() {
-            for hz in [20_000_000, 71_000_000, 200_000_000, 500_000_015, 750_000_023, 800_000_000] {
+            // At the first two the card's clock is so slow that the writes to the controller have to keep the distance of the identification (round 67, F5).
+            for hz in [6_400_000, 12_000_000, 20_000_000, 71_000_000, 200_000_000, 500_000_015, 750_000_023, 800_000_000] {
                 assert_eq!(run(wide, high_speed, pace, Some((n, hz))).0, Ok((true, want)), "{hz} from CMD{}, the command {n}", seen[n - 1]);
             }
         }

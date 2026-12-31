@@ -226,12 +226,13 @@ pub enum Pace {
     Best,
 }
 
-/// What the controller's input clock lies between, in Hz, for as long as the card is used.
+/// What the controller's input clock lies between, in Hz: for as long as the card is used, or until the slow clock is left where `never_above` is over `most`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Input {
     pub least: u32,
     pub most: u32,
-    /// If it ever leaves the two, it stays at this or below. A card that is known bears any slower clock, so all that comes behind the identification is divided for this rate.
+    /// If it leaves the two later on, it stays at this or below. A card that is known bears any slower clock, so all that comes behind the identification is divided for this
+    /// rate. How far it may fall the controller says, not the card: it can hang when the card's clock is under `SLOWEST`.
     pub never_above: u32,
 }
 
@@ -280,9 +281,9 @@ pub enum Slot {
 pub struct Card<R: Regs> {
     r: R,
     input: Input,
-    /// What the card's clock lies between. 0 when it is off.
+    /// What the card's clock lies between. 0 when it is off, and at the least where the input may fall.
     hz: (u32, u32),
-    /// The card has been told apart, and has had a clock that only `never_above` bounds.
+    /// The slow clock has been left, or was about to be: from there on only `never_above` bounds what the card may have had.
     known: bool,
     control: u32,
     address: u32,
@@ -315,8 +316,8 @@ pub struct Card<R: Regs> {
 }
 
 impl<R: Regs> Card<R> {
-    /// Takes the controller over from whoever had it, and the card as well. A clock above `input.most` drives the card
-    /// faster than it bears, and one below `input.least` may hang the controller: whoever calls this answers for both.
+    /// Takes the controller over from whoever had it, and the card as well. While nobody knows the card a clock above `input.most` drives it faster than it
+    /// bears, behind that one above `input.never_above`, and one below `input.least` may hang the controller: whoever calls this answers for all of it.
     pub fn start(r: R, input: Input, slot: Slot, pace: Pace) -> Result<Card<R>, Error> {
         if !input.is_fit() {
             return Err(Error::Unfit("no divider fits all that the controller's input clock may be"));
@@ -719,7 +720,9 @@ impl<R: Regs> Card<R> {
         self.wait(CLOCK, CLOCK_STABLE, CLOCK_STABLE, 150 * MS).map_err(|_| Error::Controller("its clock does not settle"))?;
         self.put(CLOCK, bits | CLOCK_RUNS | CLOCK_TO_CARD);
         let divider = (2 * half).max(1);
-        self.hz = (self.input.least / divider, self.input.most_for(hz).div_ceil(divider));
+        // Nobody says so when the input falls, and the writes have to be far enough apart then as well.
+        let least = if self.input.never_above > self.input.most { 0 } else { self.input.least / divider };
+        self.hz = (least, self.input.most_for(hz).div_ceil(divider));
         Ok(())
     }
 

@@ -158,7 +158,7 @@ The CM4's `brcm,bcm2711-emmc2` is an SDHCI controller of version 3 with peculiar
   without power. The board's service reads the voltage line too. If it says 1.8 V, or its state cannot be known, the server does not start, and the machine says that it needs a cold start. A rate below 200 kHz or above what the divider can bring down is refused before anything is written to the controller.
 - The card is asked as well (2026-12-31, reviewed with Astra). Its answer to CMD6 lists its bus modes in function group 1 (bits 415 to 400; SD Physical Layer Simplified 9.00, 4.3.10). SDR50, SDR104 and DDR50 stand there while its signals are at 1.8 V and not at 3.3 V; Linux finds a card
   that kept its 1.8 V over a restart in the same way (`mmc_sd_card_using_v18`). So the driver asks right behind CMD7, with the slow clock, over one line and before a sector is read, in each of its two tries. Only 0x8001 and 0x8003 are good, and always the same one. Anything else, or no answer, ends
-  the start without another try, and the sentence says to take the card out, for a restart does not cut its power. The price: one spoiled answer at this place costs a good card its start, where one at any other place is made good by the second try. Whatever a start fails with, the card has no clock behind it, also when it never came to the question. (A controller that is not driven here, or hangs in its reset, is left as it is.) What it is worth: a card that names none of these modes is not at 1.8 V now, by its own word, so nobody has switched it since its power came. It is no measurement. And it comes behind the identification, which a card in the wrong state gets at 3.3 V and at 200 to 400 kHz:
+  the start without another try, and the sentence says to take the card out, for a restart does not cut its power. The price: one spoiled answer at this place costs a good card its start, where one at any other place is made good by the second try. (That is so with one interval for all, as in start 2. With the pool's word of section 11 a start has no second try behind the slow clock, so there one spoiled answer at any of its thirteen commands behind it costs the start: the look at the card's registers and its switch. Only the last look at the first sector is repeated in place. No disk then, and nothing is written. It is kept so: the way back would wake the card at a clock that nobody bounds.) Whatever a start fails with once it drives the controller, the card has no clock behind it, also when it never came to the question. (A controller that is not driven here, or hangs in its reset, is left as it is, and so is one whose input no divider fits: that is refused before a register is written, and a clock of the firmware's stays.) What it is worth: a card that names none of these modes is not at 1.8 V now, by its own word, so nobody has switched it since its power came. It is no measurement. And it comes behind the identification, which a card in the wrong state gets at 3.3 V and at 200 to 400 kHz:
   that it bears those commands stays an assumption. They are ten or so, and two that are repeated: whether it is up, every 10 ms for 2 s at most, and behind CMD7 whether it is ready, without a pause for 5 s at most. A usual card says so within its first three answers, and one that takes all the time gets some ten thousand commands. All of it comes twice if an answer is spoiled on the way.
 - Four data lines if the card has them (it says so in its SCR), and High Speed at 50 MHz if CMD6 offers it. If a start with them fails on the way, or the first sector then reads
   otherwise, all is started once more with one line at 25 MHz, and the server says what went wrong. Slow is better than no disk. Where the input clock may leave its two bounds (step 3, section 11) that holds only for a start that has not left the slow clock yet.
@@ -274,13 +274,17 @@ Neither side converts an EMC1 record to write permission.
 
 The pool server requires the exact suffix
 `emmc2-pool-hz=71000000-140000000-800000000 emmc2-io-mv=3300 notice=3`.
-One rate word prevents loss of the ceiling from leaving a valid old argument.
+One rate word prevents loss of the ceiling from leaving a valid old argument, and the old
+word with two different rates is taken for reading alone (`read-only`): with it the server does
+not write. One rate at both ends, the fixed clock of the QEMU fixture, may still write.
 Identification divides by 350. That trusts the 71 to 140 MHz until the driver leaves
 this slow clock for the first time, and it does not go back to it: a start that fails
 behind it ends with its error, for a second try would wake the card anew. With one
 interval for all, as in Start 2, the careful second try stays. Transfers divide by 32, or by 16 after High Speed
 selection, even if the firmware reports 500 MHz. The highest supported setting
-does not bound each physical period. A change between observations, a transient
+does not bound each physical period. A slower input is no harm to a card that is known, and the driver keeps
+its writes to the controller 20 us apart for it, but under 6.4 MHz (3.2 with High Speed) the card's clock is below
+200 kHz, where this controller can hang. A change between observations, a transient
 short pulse and a stopped clock remain outside this check. Physical writes remain
 disabled. Before enabling them, establish slot and clock behaviour through
 identification and transfers, check deadlines at the slowest rate and repeat
@@ -377,7 +381,7 @@ installed, no boot flag and no board's profile selects it, and that stays so unt
    a place of its own, however much was told before, and whoever carries the shutdown through leaves it a twentieth of a second before the power goes. Nobody waits for it: one that is missing says nothing, as ever.
 
 **How it is seen.** In a guest: QEMU's Raspberry Pi 4 with the whole system on its card, over a card that is written to, `usr/warden/examples/qemu-owner-card` as the Warden and `usr/board-owner/examples/qemu-owner` as the owner.
-`tools/board-owner-boots.py` makes one start of it, and the starts follow each other over one card, with one kernel, one archive, one judge and one program that starts the machine (`tools/board-boots.py`). Each PASS names the four.
+`tools/board-owner-boots.py` makes one start of it, and the starts follow each other over one card, with one kernel, one archive, one judge and one program that starts the machine (`tools/board-boots.py`). Each PASS names the four. Every case but `trial` also wants the words of the pool's contract before the server is ready: the question for `pool-record=3`, the highest rate of the made-up firmware (500 MHz) and the card at 50000 kHz (800 MHz / 16), and the same rate in the last word at a shutdown. An archive from before that contract writes to the card as well, at 35000 kHz, and does not pass (round 67).
 A start that did not pass stays in the chain, and the verdicts behind it say FAILED of it: the rule is shown by a chain without that word.
 
 | Start | What is done | What has to be |

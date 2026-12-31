@@ -814,11 +814,15 @@ fn it_is_told_the_rate_and_the_voltage() {
     use crate::boot::Told;
     let told = |words: &[&str]| crate::boot::told(&words.iter().map(|w| Some(*w)).collect::<Vec<_>>());
     let volts = "emmc2-io-mv=3300";
-    for (rate, least, most) in [("emmc2-hz=200000-200000", 200_000, 200_000), ("emmc2-hz=71000000-140000000", 71_000_000, 140_000_000), ("emmc2-hz=1-4294967295", 1, u32::MAX)] {
+    for (rate, least, most) in [("emmc2-hz=200000-200000", 200_000, 200_000), ("emmc2-hz=71000000-140000000", 71_000_000, 140_000_000), ("emmc2-hz=100000000-100000001", 100_000_000, 100_000_001),
+        ("emmc2-hz=1-4294967295", 1, u32::MAX)]
+    {
         let input = Input::between(least, most);
-        assert_eq!(told(&[rate, volts]), Ok(Told { input, read_only: false, notice: false }));
         assert_eq!(told(&[rate, volts, "read-only"]), Ok(Told { input, read_only: true, notice: false }));
-        assert_eq!(told(&[rate, volts, "notice=3"]), Ok(Told { input, read_only: false, notice: true }));
+        // Who writes has a clock that is one rate, or the word with the ceiling: the pool's arguments of before that word are none any more (round 67, F3).
+        let writes = |notice| if least == most { Ok(Told { input, read_only: false, notice }) } else { Err("a clock that is only known to lie between two rates is for reading alone: who writes needs the word with its ceiling") };
+        assert_eq!(told(&[rate, volts]), writes(false));
+        assert_eq!(told(&[rate, volts, "notice=3"]), writes(true));
     }
     for rate in ["", "emmc2-hz=", "emmc2-hz=-", "emmc2-hz=200000", "emmc2-hz=200000-", "emmc2-hz=-200000", "emmc2-hz=0-200000", "emmc2-hz=0200000-300000", "emmc2-hz=200000-0300000", "emmc2-hz=+200000-300000",
         "emmc2-hz=200000-+300000", "emmc2-hz= 200000-300000", "emmc2-hz=200000-300000 ", "emmc2-hz=200000--300000", "emmc2-hz=200000-300000-", "emmc2-hz=200000-300000-400000", "emmc2-hz=200_000-300_000",

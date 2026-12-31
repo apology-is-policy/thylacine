@@ -46,7 +46,12 @@ pub fn told(words: &[Option<&str>]) -> Result<Told, &'static str> {
         false => digits.parse::<u32>().map_err(|_| bad),
     };
     let (least, most) = rate.strip_prefix("emmc2-hz=").and_then(|both| both.split_once('-')).ok_or(bad)?;
-    Ok(Told { input: Input::between(hz(least)?, hz(most)?), read_only, notice })
+    let input = Input::between(hz(least)?, hz(most)?);
+    // Two ends hold only for as long as nobody changes the clock. A read that goes wrong for that is told and does no harm, and a write is not taken back.
+    if input.least != input.most && !read_only {
+        return Err("a clock that is only known to lie between two rates is for reading alone: who writes needs the word with its ceiling");
+    }
+    Ok(Told { input, read_only, notice })
 }
 
 /// The client's end: bytes both ways, as many at a time as it likes.
