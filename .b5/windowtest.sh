@@ -1295,7 +1295,7 @@ key 105 0 4
 title about:blank
 line |about:blank||none|here
 STEPS
-# A tab that a page opened with a hold on it keeps that for as long as the browser knows of it, also in another process.
+# In another process the tab is out of the hands of the page that opened it, and an empty page there is nobody's too. The engine hears of it from the page that is closed, a moment later.
 run blank-asked-far "$evil/act?w=window.open('$evil/second.html')" <<STEPS
 title ready
 click 600 300
@@ -1305,13 +1305,26 @@ key 38 12 2
 type bank.localhost:$port/second.html
 key 28 13 0
 line http://|bank.localhost|:$port/second.html|open|here
+sleep 1000
+key 38 12 2
+type about:blank
+key 28 13 0
+title about:blank
+line |about:blank||none|here
+STEPS
+# The page that opened it can write there, and it has no name to be shown by: its server has put it into a box.
+run blank-asked-box "$evil/boxed?w=window.open('/second.html')" <<STEPS
+title ready
+click 600 300
+title the second page
+tabs 2
 key 38 12 2
 type about:blank
 key 28 13 0
 title about:blank
 line |about:blank|  made by another page|none|here
 STEPS
-# Not so while the page that opened it can still write there.
+# And one that has a name is named.
 run blank-asked-held "$evil/act?w=window.open('$evil/second.html')" <<STEPS
 title ready
 click 600 300
