@@ -184,6 +184,7 @@ static struct Spoor *clone_walk_zero(struct Spoor *src, int *why) {
         return NULL;
     }
     walkqid_free(w);              // a clone-walk has nqid == 0 (no path steps)
+    q->flag |= spoor_flag_get(src) & CITSELF;
     if (why) *why = 0;
     return q;
 }
@@ -254,7 +255,10 @@ static struct Spoor *stalk_stand_on_source(struct Territory *t, struct Spoor *sr
 // `src_flags` are the entry's: a covered member (MCOVERED) IS its mount point's
 // own directory, so it is cloned and never crossed -- crossing it would re-enter
 // the union it belongs to -- and a chain that reaches a point whose primary
-// member is covered stops there, on that directory.
+// member is covered stops there, on that directory. What stands on
+// the copy of a covered member at another point (MSELF), first or on the chain, gets
+// CITSELF, and the lookups find nothing mounted on it: neither here, nor at a later
+// step of the walk, nor from a handle on it.
 static struct Spoor *stalk_cross_src(struct Proc *p, struct Spoor *src, u32 src_flags,
                                      bool lend, bool *crossed_pheno, int *why) {
     if (why) *why = T_E_IO;
@@ -264,6 +268,7 @@ static struct Spoor *stalk_cross_src(struct Proc *p, struct Spoor *src, u32 src_
                                                : stalk_stand_on_source(p->territory, src, lend, why);
     if (!cur) return NULL;
     if (src_flags & MCOVERED) return cur;
+    if (src_flags & MSELF) cur->flag |= CITSELF;   // and nothing is found mounted on it
     struct Spoor *id = cur;                        // identity to re-test each round
     for (int hops = 1; hops < PGRP_MOUNT_CAP; hops++) {
         u32 mflags = 0;
@@ -276,6 +281,7 @@ static struct Spoor *stalk_cross_src(struct Proc *p, struct Spoor *src, u32 src_
         if (!crossed) { spoor_clunk(cur); return NULL; }
         spoor_clunk(cur);                          // keep only the latest link
         cur = crossed; id = cur;                   // mount-over-mount: re-test
+        if (mflags & MSELF) cur->flag |= CITSELF;
     }
     return cur;
 }
@@ -1464,7 +1470,8 @@ restart:
     wbase = stalk_union_handle_walkable(base);
 
     // UM-8c F5: a union DIRFD used as a resolution base holds member[0] + the
-    // union_snap (member 0's identity is not a mount point, so the base cross
+    // union_snap (member 0's identity is not a mount point, or the handle says that
+    // it is not to be taken for one (CITSELF), so the base cross
     // above did NOT cross it). Route the FIRST component through the union: set
     // union_base to the retained point so the per-component branch searches
     // every member (stalk_union_child), exactly as a descent-detected union. It

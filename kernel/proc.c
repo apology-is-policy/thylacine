@@ -1808,6 +1808,11 @@ static inline void rfork_link_test_hook(struct Proc *parent) {
 static inline void rfork_link_test_hook(struct Proc *parent) { (void)parent; }
 #endif
 
+// For a Proc nobody else can reach yet.
+static void proc_mark_confined(struct Proc *p) {
+    __atomic_or_fetch(&p->proc_flags, PROC_FLAG_CONFINED, __ATOMIC_RELEASE);
+}
+
 static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
                           caps_t caps_mask, const struct fork_context *fc,
                           const struct proc_birth *birth, bool init) {
@@ -2188,6 +2193,9 @@ static int rfork_internal(unsigned flags, void (*entry)(void *), void *arg,
         (void)territory_chroot(child_pgrp, birth->root);    // refuses only NULL
         // The inherited cwd is a name in the parent's tree and means nothing in another.
         (void)territory_setdot(child_pgrp, "/");
+        // The mark alone. proc_confine takes the mounts away, and a root that is a union is
+        // found through them.
+        if (birth->confined) proc_mark_confined(child);
     } else if (birth->root_set) {
         proc_confine(child);
     }
@@ -2540,7 +2548,7 @@ int rfork_spawn_under(unsigned flags, void (*entry)(void *), void *arg,
 
 void proc_confine(struct Proc *p) {
     if (!p || p->magic != PROC_MAGIC) extinction("proc_confine: not a Proc");
-    __atomic_or_fetch(&p->proc_flags, PROC_FLAG_CONFINED, __ATOMIC_RELEASE);
+    proc_mark_confined(p);
     territory_drop_root(p->territory);
 }
 

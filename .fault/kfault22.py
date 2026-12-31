@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""kfault22.py -- as kfault21.py: a union mounted whole, a covered directory as itself, a confined child with a root."""
+import re, subprocess, sys
+
+T, M, S, O, R = "kernel/test/test.c", "kernel/territory.c", "kernel/stalk.c", "kernel/spoor.c", "kernel/proc.c"
+WHOLE, COPY, ALL, OWN, MARK, GONE = ("territory_mount." + n for n in ("a_union_goes_whole", "a_copy_of_a_copy",
+    "a_union_is_all_or_nothing", "a_union_on_its_own_point", "a_marked_point", "a_union_that_is_no_more"))
+ELSE, ITSELF, BACK, CREATE = ("stalk.union_elsewhere" + n for n in ("", "_itself", "_and_back", "_create"))
+LIFE = "spawn_root.ends_with_its_parent"
+ASIDE = []
+FAULTS = [   # file, test, name, old, new (# stands for the switch being on)
+    (M, WHOLE, "the first member alone is mounted", "        group = from ? mhead_of(territory, from) : NULL;", "        group = from && !# ? mhead_of(territory, from) : NULL;"),
+    (M, WHOLE, "every member takes creates", "    if (first) f |= call & MCREATE;", "    if (first || #) f |= call & MCREATE;"),
+    (M, WHOLE, "a restriction stays behind", "(of->flags & (MNOEXEC | MPHENO_LINUX));", "(of->flags & (# ? 0u : (MNOEXEC | MPHENO_LINUX)));"),
+    (M, WHOLE, "the covered directory comes along as a mount point", "    if (of->flags & (MCOVERED", "    if (!# && of->flags & (MCOVERED"),
+    (M, WHOLE, "MBEFORE turns their order round", "        for (struct PgrpMount *m = before ? group->last : group->first; m; m = before ? m->prev : m->next)", "        const bool rev = before && !#;\n        for (struct PgrpMount *m = rev ? group->last : group->first; m; m = rev ? m->prev : m->next)"),
+    (M, WHOLE, "a member that is there comes twice", "    struct PgrpMount *m = mount_pair(h, source);", "    struct PgrpMount *m = # ? NULL : mount_pair(h, source);"),
+    (M, COPY, "a copy of the copy is a mount point again", " | MSELF)) f |= MSELF;", " | (# ? 0u : MSELF))) f |= MSELF;"),
+    (M, COPY, "a handle on the copy is a plain source", "((spoor_flag_get(source) & CITSELF) ? MSELF : 0u);", "((spoor_flag_get(source) & (# ? 0u : CITSELF)) ? MSELF : 0u);"),
+    (M, COPY, "the listing does not say it", '        if (m->flags & MSELF) ns_emit_str(&w, " itself");', '        if ((m->flags & MSELF) && !#) ns_emit_str(&w, " itself");'),
+    (M, ALL, "room for one is enough", "    if (territory->nmounts - leave + (group ?", "    if (territory->nmounts - leave + (group && !# ?"),
+    (M, ALL, "what moves is counted twice", "                                   leave += mount_pair(h, m->source) != NULL;", "                                   leave += !# && mount_pair(h, m->source) != NULL;"),
+    (M, ALL, "a way back is looked for from the first member alone", "    struct PgrpMhead *work = group ? group :", "    struct PgrpMhead *work = group && !# ? group :"),
+    (M, ALL, "a member that is the mount point is not seen", "            if (mkey_eq(k, dst)) return true;", "            if (!(# && h == group) && mkey_eq(k, dst)) return true;"),
+    (M, OWN, "the own entry goes by the first member", "               (group ? group == h :", "               (group && !# ? group == h :"),
+    (M, OWN, "a union is mounted on its own point", "    if (group && group == h && !own) {", "    if (group && group == h && !own && !(# && flags == 0)) {"),
+    (M, MARK, "a mount on a marked name", "    if (spoor_flag_get(mountpoint) & CITSELF) return -5;", "    if (!# && (spoor_flag_get(mountpoint) & CITSELF)) return -5;"),
+    (M, MARK, "an unmount of one", "    if (spoor_flag_get(mountpoint) & CITSELF) return -1; ", "    if (!# && (spoor_flag_get(mountpoint) & CITSELF)) return -1; "),
+    (M, MARK, "the first member is found from it", "    if (spoor_flag_get(probe) & CITSELF) return NULL;\n\n", "    if (!# && (spoor_flag_get(probe) & CITSELF)) return NULL;\n\n"),
+    (M, MARK, "any member is", "    if (spoor_flag_get(probe) & CITSELF) return NULL;\n    if (index", "    if (!# && (spoor_flag_get(probe) & CITSELF)) return NULL;\n    if (index"),
+    (M, MARK, "all of them are", "    if (spoor_flag_get(probe) & CITSELF) return 0;", "    if (!# && (spoor_flag_get(probe) & CITSELF)) return 0;"),
+    (M, GONE, "the opened handle is mounted", "    if (!group && snap && snap->self) source", "    if (!# && !group && snap && snap->self) source"),
+    (M, ELSE, "the covered directory's copy is left out", "            mount_put(territory, h, m->source, mountpoint,\n                      mount_copy_flags(", "            if (!(# && (m->flags & MCOVERED))) mount_put(territory, h, m->source, mountpoint,\n                      mount_copy_flags("),
+    (M, CREATE, "creates go where the source union sent them", "mount_copy_flags(m, flags, m == group->first), &nodes", "mount_copy_flags(m, flags, # ? (m->flags & MCREATE) != 0 : m == group->first), &nodes"),
+    (S, ITSELF, "the walk that steps on it does not mark it", "    if (src_flags & MSELF) cur->flag |= CITSELF; ", "    if ((src_flags & MSELF) && !#) cur->flag |= CITSELF; "),
+    (S, ITSELF, "nor does the end of a chain", "        if (mflags & MSELF) cur->flag |= CITSELF;", "        if ((mflags & MSELF) && !#) cur->flag |= CITSELF;"),
+    (S, ITSELF, "a clone loses the mark", "    q->flag |= spoor_flag_get(src) & CITSELF;", "    if (!#) q->flag |= spoor_flag_get(src) & CITSELF;"),
+    (O, ITSELF, "a loan loses it", "    nc->flag  |= spoor_flag_get(c) & CITSELF;", "    if (!#) nc->flag  |= spoor_flag_get(c) & CITSELF;"),
+    (O, BACK, "what is below it has it too", "CSLOWKNOWN | CSLOW | CITSELF);", "CSLOWKNOWN | CSLOW | (# ? 0u : CITSELF));"),
+    (R, LIFE, "a child with a root is not confined", "        if (birth->confined) proc_mark_confined(child);", "        if (birth->confined && !#) proc_mark_confined(child);"),
+]
+SWEEP = """extern int kf_on;
+__attribute__((weak)) int kf_on;
+static void kf_sweep(void) {
+    static const struct { const char *test, *name; } k[] = {
+%s    };
+    for (u32 pass = 0; pass < 3; pass++)
+        for (u32 i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+            bool on = pass == 1, first = true;
+            for (u32 j = 0; j < i; j++) first &= k[j].test != k[i].test;
+            if (!on && !first) continue;
+            for (int t = 0; g_tests[t].fn != NULL; t++) {
+                const char *a = g_tests[t].name, *b = k[i].test;
+                while (*a && *a == *b) { a++; b++; }
+                if (*a != *b) continue;
+                current_test = &g_tests[t];
+                current_test->failed = false;
+                kf_on = on ? (int)i + 1 : 0;
+                current_test->fn();
+                kf_on = 0;
+                uart_puts(current_test->failed ? "\\nKF red   " : "\\nKF GREEN ");
+                uart_puts(on ? k[i].name : pass ? "(afterwards)" : "(nothing planted)");
+                uart_puts(" | "); uart_puts(k[i].test); uart_puts(" | ");
+                uart_puts(current_test->failed ? current_test->fail_msg : "-");
+                uart_puts("\\n");
+                current_test->failed = false;
+            }
+        }
+    extinction("KF sweep done");
+}
+"""
+SW = re.compile(r"#(?![0-9])")         # "#100" is a comment's
+tree, what = sys.argv[1], sys.argv[2]
+FILES = sorted({f for f, *_ in FAULTS} | {f for f, *_ in ASIDE} | {T})
+if what == "tests":
+    print(len({f[1] for f in FAULTS}), len(FAULTS))
+    sys.exit(0)
+if what == "restore":
+    sys.exit(subprocess.call(["git", "-C", tree, "checkout", "-q", "--", *FILES]))
+src = {f: open(f"{tree}/{f}").read() for f in FILES}
+bad = 0
+for i, (f, test, name, old, new) in enumerate(FAULTS):
+    if src[f].count(old) != 1 or f'"{test}"' not in src[T] or len(SW.findall(new)) != 1:
+        bad = 1
+        print(f"{i + 1} {name}: text found {src[f].count(old)} times in {f}")
+for f, old, new in ASIDE:
+    if src[f].count(old) != 1:
+        bad = 1
+        print(f"aside: found {src[f].count(old)} times in {f}: {old[:50]!r}")
+if bad or what == "check":
+    print("NOT READY" if bad else f"all {len(FAULTS)} found once")
+    sys.exit(bad)
+for i, (f, _, name, old, new) in enumerate(FAULTS):
+    if src[f].count(old) != 1:
+        sys.exit(f"{name}: found {src[f].count(old)} times once the others stand")
+    src[f] = src[f].replace(old, SW.sub(f"kf({i + 1})", new))
+for f in FILES:
+    if f != T:
+        src[f] = "extern int kf_on;\n__attribute__((weak)) int kf_on;\n#define kf(n) (kf_on == (n))\n#line 1\n" + src[f]
+for f, old, new in ASIDE:
+    if src[f].count(old) != 1:
+        sys.exit(f"aside: found {src[f].count(old)} times: {old[:50]!r}")
+    src[f] = src[f].replace(old, new)
+order = list(dict.fromkeys(f[1] for f in FAULTS))
+decl = "".join(f'static const char kf_t{j}[] = "{n}";\n' for j, n in enumerate(order))
+rows = "".join(f'        {{ kf_t{order.index(t)}, "{n}" }},\n' for _, t, n, *_ in FAULTS)
+at = "void test_run_all(void) {\n"
+assert src[T].count(at) == 1
+src[T] = src[T].replace(at, decl + SWEEP % rows + at + "    kf_sweep();\n")
+for f in FILES:
+    open(f"{tree}/{f}", "w").write(src[f])
+print(len(FAULTS), "planted")
