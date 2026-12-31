@@ -12,9 +12,10 @@
 #   /thrice?NAME   one that says that it was clicked, and clicked again. The second time nobody answers and the third time for ever
 #   /does?NAME  a page that does what DOES says for NAME
 #   /framed?U   a page with http://U in a frame
-#   /words?NAME a long page with a field. Its title says whether it was kept or is new, where it stands and what is written there. NAME,slow has words to read and a picture that never comes, NAME,stuck the picture alone, NAME,sheet a style sheet as well that comes after three seconds and changes nothing; NAME,swap and
-#               NAME,hide empty the field when their user leaves, NAME,slowswap does both; NAME,goes goes on to second.html when it is clicked beside its field; NAME,off does not want it remembered, and NAME,password asks for a password
-#   /around?NAME   a page with /words?NAME in a frame, whose title says the frame's
+#   /field?NAME a long page with a field. Its title says whether it was kept or is new, where it stands and what is written there. NAME,slow has words to read and a picture that never comes, NAME,stuck the picture alone, NAME,sheet a style sheet as well that comes after three seconds and changes nothing; NAME,swap and
+#               NAME,hide empty the field when their user leaves, NAME,slowswap does both; NAME,dark
+#               writes into its field itself the first time, waits for a style sheet that never comes, so that it is not shown, and empties the field when its user leaves; NAME,goes goes on to second.html when it is clicked beside its field; NAME,off does not want it remembered, and NAME,password asks for a password
+#   /around?NAME   a page with /field?NAME in a frame, whose title says the frame's
 #   /cookies    says which cookies came with the question, and gives one that no other site's page may use
 #   /sleeper?N  a long page with a field, whose title says where it stands and what is written there     /once?N   a page the first time, and then nothing
 #   /form       a form, and its answer       /links      links to open beside the page             /find?q=WORDS   says WORDS
@@ -28,6 +29,9 @@
 #   /secret?N   for "cat" with the password "right"   /secrets   six frames of it        /leaves     a page that wants its user to stay
 # "tls N" is a port where the same is served with a certificate that nobody vouches for.
 import base64, collections, html, http.server, re, ssl, subprocess, sys, tempfile, threading, time, urllib.parse, zlib
+# Each page has a name of its own: another one of the same name would never be asked for.
+NAMES = [name for places in re.findall(r"^        (?:el)?if path (?:==|in) (\(.*?\)|'.*?')", open(__file__, encoding='utf-8').read(), re.M) for name in re.findall(r"'(/.*?)'", places)]
+assert len(NAMES) == len(set(NAMES)) > 20, sorted(name for name in NAMES if NAMES.count(name) > 1)
 ASKED = collections.Counter()
 PAGE = '<!doctype html><meta charset="utf-8"><title>%s</title><body style="margin:0;background:#eef4ee">'
 MARKS = """<style>a { position: fixed; inset: 0; background-color: #3b5fa0; } a:visited { background-color: #7f3c0a; }</style><a href="%s"></a>
@@ -133,15 +137,16 @@ addEventListener('mousedown', () => {
     taker.ondrop = event => { event.preventDefault(); say(`takes ${event.dataTransfer.getData('text/plain')} ${event.dataTransfer.getData('application/x-own')} ${event.dataTransfer.files.length}`); };
     onclick = ({ clientY }) => { if (clientY > 300) say(`click ${++clicks}`); };
 </script>''')
-        elif path == '/words':
+        elif path == '/field':
             name, _, how = query.partition(','); self.say(PAGE % 'words' + '<input name="field"' + {'off': ' autocomplete="off"', 'password': ' type="password"'}.get(how, '') + ' style="position:absolute;left:0;top:0;width:200px;height:30px"><div style="height:4000px"></div>'
                 '<script>let how = "new"; onpageshow = event => { if (event.persisted) how = "kept"; };'
                 'setInterval(() => { document.title = `%s ${how} at ${Math.round(scrollY)} says ${document.querySelector("input").value || "-"}`; }, 100);' % name
                 + (f'addEventListener("page{how[-4:]}", () => {{ document.querySelector("input").value = ""; }});' if how in ('swap', 'hide', 'slowswap') else '')
-                + ('onclick = event => { if (event.target.name !== "field") location = "/second.html"; };' if how == 'goes' else '') + '</script>' + ('<p style="position:absolute;top:300px">' + 'some words to read ' * 30 + '</p>' if how.startswith('slow') else '') + ('<img src="/never">' if how.startswith(('slow', 'stuck', 'sheet')) else '') + ('<link rel="stylesheet" href="/sheet?3000">' if how == 'sheet' else ''))
+                + ('if (!sessionStorage.been) { sessionStorage.been = 1; document.querySelector("input").value = "abc"; } onpageswap = () => { document.querySelector("input").value = ""; };' if how == 'dark' else '')
+                + ('onclick = event => { if (event.target.name !== "field") location = "/second.html"; };' if how == 'goes' else '') + '</script>' + ('<p style="position:absolute;top:300px">' + 'some words to read ' * 30 + '</p>' if how.startswith('slow') else '') + ('<img src="/never">' if how.startswith(('slow', 'stuck', 'sheet')) else '') + ('<link rel="stylesheet" href="/sheet?3000">' if how == 'sheet' else '<link rel="stylesheet" href="/never">' if how == 'dark' else ''))
         elif path == '/sheet':
             time.sleep(float(query) / 1000); self.send_response(200); self.send_header('Content-Type', 'text/css'); self.send_header('Content-Length', '18'); self.end_headers(); self.wfile.write(b'q { color: #000 }\n')
-        elif path == '/around': self.say(PAGE % 'around' + f'<iframe style="border:0;width:800px;height:500px" src="/words?{query}"></iframe><script>setInterval(() => {{ document.title = `around ${{frames[0].document.title}}`; }}, 100)</script>')
+        elif path == '/around': self.say(PAGE % 'around' + f'<iframe style="border:0;width:800px;height:500px" src="/field?{query}"></iframe><script>setInterval(() => {{ document.title = `around ${{frames[0].document.title}}`; }}, 100)</script>')
         elif path == '/nothing': self.send_response(204); self.end_headers()
         elif path == '/busy': self.say(PAGE % 'busy' + '<a href="/nothing">more</a><script>const a = document.querySelector("a"), c = new MessageChannel; let n = 0; c.port1.onmessage = () => { if (!(++n % 20)) a.click(); c.port2.postMessage(0) }; onload = () => c.port2.postMessage(0)</script>')
         elif path == '/restless': self.say(PAGE % 'restless' + '<script>setTimeout(() => location.reload(), 1)</script>')

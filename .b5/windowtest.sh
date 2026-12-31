@@ -1094,7 +1094,7 @@ line http://|bank.localhost|:$port/late?6500|open|here
 losses! 0
 STEPS
 # A page with next to nothing on it is shown, and takes clicks, while its picture is still awaited.
-run shows-stuck "$evil/words?one,stuck" <<STEPS
+run shows-stuck "$evil/field?one,stuck" <<STEPS
 title one new at 0 says -
 color 600 500 eef4ee
 click 100 77
@@ -1103,7 +1103,7 @@ title one new at 0 says abc
 loading! 1
 STEPS
 # It waits for a style sheet, and not longer than that: this one comes after three seconds and changes nothing.
-run shows-sheet "$evil/words?one,sheet" <<STEPS
+run shows-sheet "$evil/field?one,sheet" <<STEPS
 title one new at 0 says -
 color! 600 500 0b0d0e
 color 600 500 eef4ee
@@ -1114,7 +1114,7 @@ loading! 1
 STEPS
 # What was typed into a page and how far it was scrolled come back with it, whether the page itself was kept or has to be loaded anew: the engine keeps two for Back,
 # and one that was kept is gone when others of its site took its place or when its process has ended.
-run words-kept "$evil/words?one" <<STEPS
+run words-kept "$evil/field?one" <<STEPS
 title one new at 0 says -
 click 100 77
 type abc
@@ -1130,7 +1130,7 @@ still
 key 105 0 4
 title one kept at 180 says abc
 STEPS
-run words-dropped "$evil/words?one" <<STEPS
+run words-dropped "$evil/field?one" <<STEPS
 title one new at 0 says -
 click 100 77
 type abc
@@ -1139,17 +1139,17 @@ wheel 600 500 -3
 title one new at 180 says abc
 still
 key 38 12 2
-type $evil/words?two
+type $evil/field?two
 key 28 13 0
 title two new at 0 says -
 still
 key 38 12 2
-type $evil/words?three
+type $evil/field?three
 key 28 13 0
 title three new at 0 says -
 still
 key 38 12 2
-type $evil/words?four
+type $evil/field?four
 key 28 13 0
 title four new at 0 says -
 still
@@ -1162,7 +1162,7 @@ still
 key 105 0 4
 title one new at 180 says abc
 STEPS
-run words-ended "$evil/words?one" <<STEPS
+run words-ended "$evil/field?one" <<STEPS
 title one new at 0 says -
 click 100 77
 type abc
@@ -1180,7 +1180,7 @@ trouble This page has ended
 key 105 0 4
 title one new at 180 says abc
 STEPS
-run words-far "$evil/words?one" <<STEPS
+run words-far "$evil/field?one" <<STEPS
 title one new at 0 says -
 click 100 77
 type abc
@@ -1201,7 +1201,7 @@ STEPS
 run words-ahead "$evil/second.html" <<STEPS
 title the second page
 key 38 12 2
-type $evil/words?one
+type $evil/field?one
 key 28 13 0
 title one new at 0 says -
 click 100 77
@@ -1219,7 +1219,7 @@ key 106 0 4
 title one new at 180 says abc
 STEPS
 # What counts is what stood there when its user left, not what the page made of it on the way out. The page that was kept shows that it did.
-run words-swap "$evil/words?one,swap" <<STEPS
+run words-swap "$evil/field?one,swap" <<STEPS
 title one new at 0 says -
 click 100 77
 type abc
@@ -1237,7 +1237,7 @@ trouble This page has ended
 key 105 0 4
 title one new at 180 says abc
 STEPS
-run words-swap-kept "$evil/words?one,swap" <<STEPS
+run words-swap-kept "$evil/field?one,swap" <<STEPS
 title one new at 0 says -
 click 100 77
 type abc
@@ -1253,7 +1253,7 @@ still
 key 105 0 4
 title one kept at 180 says -
 STEPS
-run words-hide "$evil/words?one,hide" <<STEPS
+run words-hide "$evil/field?one,hide" <<STEPS
 title one new at 0 says -
 click 100 77
 type abc
@@ -1271,7 +1271,7 @@ trouble This page has ended
 key 105 0 4
 title one new at 180 says abc
 STEPS
-run words-hide-kept "$evil/words?one,hide" <<STEPS
+run words-hide-kept "$evil/field?one,hide" <<STEPS
 title one new at 0 says -
 click 100 77
 type abc
@@ -1286,9 +1286,21 @@ title the second page
 still
 key 105 0 4
 title one kept at 180 says -
+STEPS
+# The same of a page that cannot be kept: it was never shown. That it is new says so.
+run words-dark "$evil/field?one,dark" <<STEPS
+title one new at 0 says abc
+color! 600 500 0b0d0e
+key 38 12 2
+type $evil/second.html
+key 28 13 0
+title the second page
+still
+key 105 0 4
+title one new at 0 says abc
 STEPS
 # What a page does not want remembered is not.
-run words-off "$evil/words?one,off" <<STEPS
+run words-off "$evil/field?one,off" <<STEPS
 title one new at 0 says -
 click 100 77
 type abc
@@ -1306,7 +1318,7 @@ trouble This page has ended
 key 105 0 4
 title one new at 180 says -
 STEPS
-run words-password "$evil/words?one,password" <<STEPS
+run words-password "$evil/field?one,password" <<STEPS
 title one new at 0 says -
 click 100 77
 type abc
@@ -1325,7 +1337,7 @@ key 105 0 4
 title one new at 180 says -
 STEPS
 # A page that goes on by itself.
-run words-goes "$evil/words?one,goes" <<STEPS
+run words-goes "$evil/field?one,goes" <<STEPS
 title one new at 0 says -
 click 100 77
 type abc
@@ -1342,7 +1354,7 @@ key 105 0 4
 title one new at 180 says abc
 STEPS
 # A page that is still loading when its user leaves: one of its pictures never comes.
-run words-early "$evil/words?one,slow" <<STEPS
+run words-early "$evil/field?one,slow" <<STEPS
 title one new at 0 says -
 click 100 77
 type abc
@@ -1360,7 +1372,7 @@ trouble This page has ended
 key 105 0 4
 title one new at 180 says abc
 STEPS
-run words-early-far "$evil/words?one,slow" <<STEPS
+run words-early-far "$evil/field?one,slow" <<STEPS
 title one new at 0 says -
 click 100 77
 type abc
@@ -1378,7 +1390,7 @@ sleep 500
 key 105 0 4
 title one new at 180 says abc
 STEPS
-run words-early-swap "$evil/words?one,slowswap" <<STEPS
+run words-early-swap "$evil/field?one,slowswap" <<STEPS
 title one new at 0 says -
 click 100 77
 type abc
@@ -3422,14 +3434,14 @@ run count-sites "$evil/second.html" < <(printf '%s\n' "title the second page" st
     printf '%s\n' "sleep 1000" still count "# holds entries == 21 and navigations <= 3 and loads.used <= at[1].loads.used + 10000" "# holds history.used <= at[2].history.used + 21 * 200")
 
 # What a page's process that somebody else has taken over can put before the user, or take from them.
-# FORGED=1: those whose messages the browser still has. "all": also the two that have to be written anew, for what they send is no message any more.
+# FORGED=1: those whose messages the browser still has. "all": also the three that have to be written anew, for what they send is no message any more.
 if [ -n "${FORGED:-}" ]; then
 [ "$FORGED" != all ] || run forged-picture "$evil/forged.html?picture" < <(printf '%s\n' "title picture: ready" "press 600 300" "title picture: sent" "drags nothing|refused" "release 600 300" "drags" "sleep 300" "tabs 1")
 run forged-name "$evil/forged.html?name" < <(printf '%s\n' "title name: ready" "click 600 300" "asks evil.localhost says|Honest|||0|Go on" "sleep 600" "key 28 13 0" "title name: both written over"
     printf '%s\n' "asks evil.localhost says|Honest|||0|Go on/No more of these")
 run forged-menu "$evil/forged.html?menu" < <(printf '%s\n' "title menu: ready" "right 600 300" "list 1|0|(Back)/(Forward)/Reload" "key 1 27 0" "list" "title menu: sent" "sleep 700" "list")
 [ "$FORGED" != all ] || run forged-reads "$evil/forged.html?reads" < <(printf '%s\n' "title reads: ready" "clip mine" "click 200 77" "key 47 22 2" "title reads: refused")
-run forged-writes "$evil/forged.html?writes" < <(printf '%s\n' "title writes: ready" "click 200 77" "type words" "key 30 1 2" "key 46 3 2" "clip? words" "clip other" "title writes: sent" "sleep 500" "clip! other")
+[ "$FORGED" != all ] || run forged-writes "$evil/forged.html?writes" < <(printf '%s\n' "title writes: ready" "click 200 77" "type words" "key 30 1 2" "key 46 3 2" "clip? words" "clip other" "title writes: sent" "sleep 500" "clip! other")
 fi
 
 tile() {
