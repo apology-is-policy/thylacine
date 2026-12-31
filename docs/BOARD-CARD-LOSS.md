@@ -275,8 +275,8 @@ image of the Instrument profile, the third the gate image.
 
 * `ls-gfx-card-lost`, at 100 per cent: the loss in a running session. The
   strip at row 34, over a zoomed tile too, Lictor's at row 48, the
-  session's again behind it, over a logout, and at row 0 in a session of
-  the Legacy profile. The line of the loss and that of the strip come once.
+  session's again behind it, and at row 0 after a logout and in a session
+  of the Legacy profile. The line of the loss and that of the strip come once.
 * `ls-graphical-sak-card-lost`, at 200 per cent: the loss while a prompt
   has half of a key. Lictor's strip at row 96, not a byte of the picture
   under it another than before, the key taken whole and the imperium

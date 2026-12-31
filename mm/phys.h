@@ -121,8 +121,9 @@ struct pressure *capacity_pressure(void);   // the pool's level; judged under th
 // Of the charged pages, those that a cache holds and gives back when the pool asks
 // (capacity_set_reclaim): what users' 9P sessions have cached, and the images that no program
 // maps. They are charged, and in nobody's way. What a program may still have, and how near the
-// pool is to its end, goes by the others: capacity_pool_taken.
-u32  capacity_pool_spare(void);
+// pool is to its end, goes by the others: capacity_pool_taken. Both counts are one word, and a
+// cache's page comes and goes in both at once: at no moment is it taken.
+void capacity_pool_counts(u32 *charged, u32 *spare);      // both as they are at one moment
 u32  capacity_pool_taken(void);
 void capacity_judge(void);                  // the pool's level afresh, under the account tree's lock
 // Some that were `was` are `now`, with no page allocated or freed. Any lock may be held but a run
@@ -266,6 +267,7 @@ void capacity_spare_taken(void);        // says so of spare pages: extinct outsi
 // never refused), and give them back.
 void capacity_pool_park_for_test(u32 npages);
 void capacity_pool_unpark_for_test(u32 npages);
+u32  capacity_pool_spare(void);
 // `fn` alone, or nothing at all, in place of every registered step, until the restore.
 void capacity_reclaim_only_for_test(capacity_reclaim_fn fn);
 // The same, but as a registered one is: in a step, and in it whatever a step may do.
@@ -281,6 +283,14 @@ void capacity_reclaim_spare_asked_for_test(void (*fn)(void));
 void capacity_pool_alone_for_test(bool on);
 u32  capacity_pool_beside_for_test(void);
 bool capacity_pool_had_in_search_for_test(void);
+// Behind the calling thread's next look at the counts `then` runs, once: what another CPU may do there.
+void capacity_pool_behind_a_look_for_test(void (*then)(void));
+// What that thread's own steps have added to each of the counts, and the least and the most so far of what
+// they added to what is taken.
+struct pool_steps { s32 charged, spare, least, most; };
+struct pool_steps capacity_pool_own_steps_for_test(void);
+// What the word of the two counts is once `npages` have come back, and were spare if it says so.
+u64 pool_word_less(u64 word, u32 npages, bool spare);
 void capacity_reclaim_restore_for_test(void);
 // The runner releases whatever a test left parked, after every test, and
 // reddens a test that passed while leaking it; answers the pages released.

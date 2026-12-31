@@ -316,7 +316,12 @@ fn layout_root_id(layout: &str) -> Option<u32> {
 /// unreadable -- callers treat that as the backgrounded ZERO rect, so a
 /// parse failure fails closed.
 fn pane_wh(root: i64, id: u32) -> (u32, u32) {
-    let g = read_file(root, &alloc::format!("pane/{}/geometry", id)).unwrap_or_default();
+    size_in(root, id, "geometry")
+}
+
+/// The size in a pane's `geometry` or `frame`; the latter has a container's too.
+fn size_in(root: i64, id: u32, file: &str) -> (u32, u32) {
+    let g = read_file(root, &alloc::format!("pane/{}/{}", id, file)).unwrap_or_default();
     let mut it = g.split_ascii_whitespace().skip(2);
     let w: u32 = it.next().and_then(|t| t.parse().ok()).unwrap_or(0);
     let h: u32 = it.next().and_then(|t| t.parse().ok()).unwrap_or(0);
@@ -2389,6 +2394,51 @@ pub extern "C" fn rs_main() -> i64 {
             say!("tapestry-battery: FAIL declare control: console leaf not tiled beforehand");
             return 1;
         }
+        // A session's look goes with it. The Instrument bundle leaves the rows of its two
+        // rails out of the panes' area, so the root container says which one is in force.
+        // First a session that keeps its connection and hosts nothing any more: it is taken
+        // over below.
+        let instrument = alloc::format!(
+            "theme {}",
+            libhalcyon::theme::to_wire(&libhalcyon::instrument::Bundle::builtin(
+                libhalcyon::instrument::Profile::Instrument
+            ))
+        );
+        let area = || {
+            read_file(root, "layout")
+                .and_then(|l| layout_root_id(&l))
+                .map_or((0, 0), |id| size_in(root, id, "frame"))
+        };
+        let whole = area();
+        let idle = {
+            let made = EventRing::connect().and_then(|r| {
+                let s = Surface::open_on(&r, disp.0 / 2, disp.1 / 2)?;
+                r.global_ctl("session on")?;
+                r.global_ctl(&instrument)?;
+                Ok((r, s))
+            });
+            match made {
+                Ok((r, s)) => {
+                    let worn = area();
+                    drop(s);
+                    let left = area();
+                    if whole.1 == 0 || worn.1 == 0 || worn.1 >= whole.1 || left != worn {
+                        say!(
+                            "tapestry-battery: FAIL look control: the area is {:?}, {:?} with a session's look, {:?} with the session idle",
+                            whole,
+                            worn,
+                            left
+                        );
+                        return 1;
+                    }
+                    r
+                }
+                Err(e) => {
+                    say!("tapestry-battery: FAIL look control: no session with a look {:?}", e);
+                    return 1;
+                }
+            }
+        };
         if let Err(e) = a.global_ctl("session on") {
             say!(
                 "tapestry-battery: FAIL declare control: session on refused {:?}",
@@ -2406,6 +2456,26 @@ pub extern "C" fn rs_main() -> i64 {
             return 1;
         }
         say!("battery: console leaf backgrounded by the declaration");
+        let taken = area();
+        if taken != whole {
+            say!(
+                "tapestry-battery: FAIL look control: the area is {:?} after a takeover, want {:?}",
+                taken,
+                whole
+            );
+            return 1;
+        }
+        drop(idle);
+        if let Err(e) = a.global_ctl(&instrument) {
+            say!("tapestry-battery: FAIL look control: the push refused {:?}", e);
+            return 1;
+        }
+        let worn = area();
+        if worn.1 == 0 || worn.1 >= whole.1 {
+            say!("tapestry-battery: FAIL look control: the area is {:?} with this session's look", worn);
+            return 1;
+        }
+        say!("battery: a takeover takes the look back");
         // The round-1 C-F2 regression: a DECLARED session's `close` on the
         // container holding the (transparent, backgrounded) console leaf is
         // refused -- the destructive verb sees the whole subtree, not the
@@ -2439,7 +2509,7 @@ pub extern "C" fn rs_main() -> i64 {
             return 1;
         }
         let (w2, h2) = pane_wh(root, cid);
-        if (w2, h2) != (w0, h0) {
+        if (w2, h2) != (w0, h0) || area() != whole {
             say!(
                 "tapestry-battery: FAIL declare control: console leaf {} {} after session off, want {} {}",
                 w2,
