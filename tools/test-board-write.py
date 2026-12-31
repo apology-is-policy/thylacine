@@ -225,7 +225,8 @@ def judged(tool, cards: pathlib.Path) -> str:
         if not told or tuple(map(int, told.groups())) != (k, done, out):
             bad.append(f"{stop}: the program and the tool do not count alike")
         good, said = look(stop)
-        if stop.endswith("~"):
+        # A sector that has a part of a write is neither old nor new for a judge who is not told how far it was.
+        if stop.endswith("~") or not stop.endswith("+") and (listed[k][0] + done) % tool.SECTOR:
             if good or not all("neither old nor new" in s for s in said) or len(said) != 1:
                 bad.append(f"{stop}: {said}")
         elif stop.endswith("+") and k + 1 == len(listed):
