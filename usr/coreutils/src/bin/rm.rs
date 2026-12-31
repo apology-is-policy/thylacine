@@ -26,6 +26,7 @@ use core::cell::RefCell;
 use coreutils::copy::split;
 use coreutils::rmtree::{self, Rm};
 use libthyla_rs::env::{self, Args};
+use coreutils::complain;
 use libthyla_rs::eprintln;
 use libthyla_rs::io::OutSink;
 use libthyla_rs::err::{Error, Result};
@@ -71,7 +72,7 @@ fn run(args: Args) -> i64 {
                     'f' => force = true,
                     'v' => verbose = true,
                     _ => {
-                        eprintln!("rm: invalid option -- '{}'", ch);
+                        complain!("rm: invalid option -- '{}'", ch);
                         return 1;
                     }
                 }
@@ -98,12 +99,12 @@ fn run(args: Args) -> i64 {
             }
         };
         if !recursive && lstat(path).is_ok_and(|m| m.is_dir()) {
-            eprintln!("rm: cannot remove '{}': Is a directory", path);
+            complain!("rm: cannot remove '{}': Is a directory", path);
             status = 1;
             continue;
         }
         let Some((dir, name)) = split(path) else {
-            eprintln!("rm: refusing to remove '{}'", path);
+            complain!("rm: refusing to remove '{}'", path);
             status = 1;
             continue;
         };
@@ -124,7 +125,7 @@ fn run(args: Args) -> i64 {
             // -f: a missing target is success, not an error.
             Err(Error::NotFound) if force => {}
             Err(e) => {
-                eprintln!("rm: cannot remove '{}': {}", path, e);
+                complain!("rm: cannot remove '{}': {}", path, e);
                 status = 1;
             }
         }

@@ -23,6 +23,7 @@ use libthyla_rs::env::{self, Args};
 use libthyla_rs::err::Error;
 use libthyla_rs::fs::File;
 use libthyla_rs::io::{self, Read, Write};
+use coreutils::complain;
 use libthyla_rs::eprintln;
 
 #[no_mangle]
@@ -85,7 +86,7 @@ fn run(args: Args) -> i64 {
                     }
                     'u' => {} // unbuffered: already effectively so
                     _ => {
-                        eprintln!("cat: invalid option -- '{}'", ch);
+                        complain!("cat: invalid option -- '{}'", ch);
                         return 1;
                     }
                 }
@@ -141,14 +142,14 @@ fn settle(name: &str, r: Result<(), Failed>, status: &mut i64) -> bool {
     match r {
         Ok(()) => true,
         Err(Failed::Input(e)) => {
-            eprintln!("cat: {}: {}", name, e);
+            complain!("cat: {}: {}", name, e);
             *status = 1;
             true
         }
         // A reader that went away had what it wanted.
         Err(Failed::Output(Error::BrokenPipe)) => false,
         Err(Failed::Output(e)) => {
-            eprintln!("cat: write error: {}", e);
+            complain!("cat: write error: {}", e);
             *status = 1;
             false
         }

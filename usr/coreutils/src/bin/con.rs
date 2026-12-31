@@ -25,7 +25,7 @@ use alloc::string::String;
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use coreutils::color::{self, ColorMode};
-use coreutils::{netpump, palette};
+use coreutils::{boxd, netpump, palette};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::err::Error;
 use libthyla_rs::net::TcpStream;
@@ -100,7 +100,7 @@ fn run(args: Args) -> i64 {
     let addr = match netpump::cs_resolve(&dialstr) {
         Ok(a) => a,
         Err(_) => {
-            eprintln!("{}con:{} cannot resolve '{}' (via /net/cs)", emb, rst, dialstr);
+            eprintln!("{}con:{} cannot resolve '{}' (via /net/cs)", emb, rst, boxd::shown(&dialstr, true));
             return 1;
         }
     };

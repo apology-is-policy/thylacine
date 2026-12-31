@@ -29,7 +29,7 @@ use alloc::format;
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use coreutils::color::{self, ColorMode};
-use coreutils::{palette, ui};
+use coreutils::{boxd, palette, ui};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::net::{self, Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use libthyla_rs::time::{Duration, Instant};
@@ -183,7 +183,7 @@ fn source(host: &str, port: u16, mb: u64, on: bool) -> i64 {
     let addr = match net::resolve(host, port) {
         Ok(a) => a,
         Err(_) => {
-            eprintln!("{}nettest:{} cannot resolve '{}'", emb, rst, host);
+            eprintln!("{}nettest:{} cannot resolve '{}'", emb, rst, boxd::shown(host, true));
             return 1;
         }
     };

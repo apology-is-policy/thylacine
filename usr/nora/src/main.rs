@@ -44,6 +44,7 @@ use kaua::term::Terminal;
 
 use parley::transport::{Mux, Ready, Tag};
 
+use nora::cells;
 use nora::editor::{DapRequest, Editor, Mode, Request};
 use nora::save::{self, Failed, Here, Kept, Saved, Stamp};
 use nora::theme;
@@ -98,7 +99,7 @@ pub extern "C" fn rs_main() -> i64 {
     let there = match filename.as_deref().map(load) {
         Some(Ok(c)) => c,
         Some(Err(e)) => {
-            eprintln!("nora: {}: {}", filename.as_deref().unwrap_or(""), e);
+            eprintln!("nora: {}: {}", cells::printable(filename.as_deref().unwrap_or("")), e);
             return 1;
         }
         None => None,
@@ -182,7 +183,7 @@ pub extern "C" fn rs_main() -> i64 {
                 Kept::Taken(to) => format!("in {}, but on no disk", to),
                 Kept::Lost => String::from("lost"),
             };
-            kept.push(format!("nora: the unsaved text of {} is {}\n", of, end));
+            kept.push(cells::printable(&format!("nora: the unsaved text of {} is {}", of, end)) + "\n");
         }
     }
     // Neither child may outlive the editor: an orphaned gopls holds the

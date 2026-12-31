@@ -16,6 +16,7 @@
 
 extern crate alloc;
 
+pub mod cells;
 pub mod debug;
 pub mod diag;
 pub mod editor;

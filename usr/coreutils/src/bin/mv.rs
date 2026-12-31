@@ -40,6 +40,7 @@ use libthyla_rs::env::{self, Args};
 use libthyla_rs::err::Error;
 use libthyla_rs::fs::{self, File, Metadata, ReadDir};
 use libthyla_rs::io::OutSink;
+use coreutils::{complain, ui};
 use libthyla_rs::{eprintln, T_ONOFOLLOW, T_OPATH, T_OREAD};
 
 #[no_mangle]
@@ -112,7 +113,7 @@ fn run(args: Args) -> i64 {
     let sources = &ops[..ops.len() - 1];
     let dest_is_dir = fs::is_dir(dest);
     if sources.len() > 1 && !dest_is_dir {
-        eprintln!("mv: target '{}' is not a directory", dest);
+        complain!("mv: target '{}' is not a directory", dest);
         return 1;
     }
 
@@ -130,14 +131,14 @@ fn run(args: Args) -> i64 {
                 Ok(_) => {
                     // Nothing is moved, but a source that is not there is wrong all the same.
                     if let Err(e) = File::open_link(src) {
-                        eprintln!("mv: cannot stat '{}': {}", src, e);
+                        complain!("mv: cannot stat '{}': {}", src, e);
                         status = 1;
                     }
                     continue;
                 }
                 Err(Error::NotFound) => {}
                 Err(e) => {
-                    eprintln!("mv: cannot stat '{}': {}", target, e);
+                    complain!("mv: cannot stat '{}': {}", target, e);
                     status = 1;
                     continue;
                 }
@@ -146,18 +147,18 @@ fn run(args: Args) -> i64 {
         match fs::rename(src, target.as_str()) {
             Ok(()) => {
                 if verbose {
-                    let _ = writeln!(out, "'{}' -> '{}'", src, target);
+                    let _ = writeln!(out, "'{}' -> '{}'", ui::named(src), ui::named(&target));
                 }
             }
             Err(Error::CrossesDevices) => {
                 if !move_across(src, target.as_str()) {
                     status = 1;
                 } else if verbose {
-                    let _ = writeln!(out, "'{}' -> '{}'", src, target);
+                    let _ = writeln!(out, "'{}' -> '{}'", ui::named(src), ui::named(&target));
                 }
             }
             Err(e) => {
-                eprintln!("mv: {} -> {}: {}", src, target, e);
+                complain!("mv: {} -> {}: {}", src, target, e);
                 status = 1;
             }
         }
@@ -184,7 +185,7 @@ fn is_empty_dir(dir: &File, name: &str) -> Result<bool, Error> {
 
 fn move_across(src: &str, dst: &str) -> bool {
     let (Some((sdir, sname)), Some((ddir, dname))) = (split(src), split(dst)) else {
-        eprintln!(
+        complain!(
             "mv: cannot move '{}' to '{}': {}",
             src,
             dst,
@@ -195,26 +196,26 @@ fn move_across(src: &str, dst: &str) -> bool {
     let sparent = match File::open_with_opath(sdir) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("mv: cannot stat '{}': {}", src, e);
+            complain!("mv: cannot stat '{}': {}", src, e);
             return false;
         }
     };
     let dparent = match File::open_with_opath(ddir) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("mv: cannot move '{}' to '{}': {}", src, dst, e);
+            complain!("mv: cannot move '{}' to '{}': {}", src, dst, e);
             return false;
         }
     };
     let sm = match stat_at(&sparent, sname) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("mv: cannot stat '{}': {}", src, e);
+            complain!("mv: cannot stat '{}': {}", src, e);
             return false;
         }
     };
     if sm.is_symlink() {
-        eprintln!("mv: cannot move symbolic link '{}' to another device: creating a link is not supported", src);
+        complain!("mv: cannot move symbolic link '{}' to another device: creating a link is not supported", src);
         return false;
     }
     let sid = id_of(&sm);
@@ -223,18 +224,18 @@ fn move_across(src: &str, dst: &str) -> bool {
     match stat_at(&dparent, dname) {
         Ok(dm) => {
             if id_of(&dm) == sid {
-                eprintln!("mv: '{}' and '{}' are the same file", src, dst);
+                complain!("mv: '{}' and '{}' are the same file", src, dst);
                 return false;
             }
             if sm.is_dir() && !dm.is_dir() {
-                eprintln!(
+                complain!(
                     "mv: cannot overwrite non-directory '{}' with directory '{}'",
                     dst, src
                 );
                 return false;
             }
             if !sm.is_dir() && dm.is_dir() {
-                eprintln!(
+                complain!(
                     "mv: cannot overwrite directory '{}' with non-directory '{}'",
                     dst, src
                 );
@@ -242,7 +243,7 @@ fn move_across(src: &str, dst: &str) -> bool {
             }
             // The rename would refuse it; asked first, it costs no copy.
             if dm.is_dir() && matches!(is_empty_dir(&dparent, dname), Ok(false)) {
-                eprintln!(
+                complain!(
                     "mv: cannot move '{}' to '{}': {}",
                     src,
                     dst,
@@ -253,14 +254,14 @@ fn move_across(src: &str, dst: &str) -> bool {
         }
         Err(Error::NotFound) => {}
         Err(e) => {
-            eprintln!("mv: cannot stat '{}': {}", dst, e);
+            complain!("mv: cannot stat '{}': {}", dst, e);
             return false;
         }
     }
     let tname = match temp_name(&dparent) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("mv: cannot move '{}' to '{}': {}", src, dst, e);
+            complain!("mv: cannot move '{}' to '{}': {}", src, dst, e);
             return false;
         }
     };
@@ -280,7 +281,7 @@ fn move_across(src: &str, dst: &str) -> bool {
     let mut done = Done::default();
     let copied = copy::copy_tracked(src, &tpath, &o, &mut done);
     if copied && done.src_top != Some(sid) {
-        eprintln!("mv: '{}' changed during the copy; not moved", src);
+        complain!("mv: '{}' changed during the copy; not moved", src);
     }
     if !copied || done.src_top != Some(sid) {
         undo(&dparent, &tname, &tpath, done.dst_top, src);
@@ -291,25 +292,25 @@ fn move_across(src: &str, dst: &str) -> bool {
     match stat_at(&dparent, &tname) {
         Ok(tm) if Some(id_of(&tm)) == done.dst_top => {}
         Ok(_) | Err(Error::NotFound) => {
-            eprintln!(
+            complain!(
                 "mv: '{}' is no longer the copy mv made; '{}' is kept",
                 tpath, src
             );
             return false;
         }
         Err(e) => {
-            eprintln!("mv: cannot stat '{}': {}; '{}' is kept", tpath, e, src);
+            complain!("mv: cannot stat '{}': {}; '{}' is kept", tpath, e, src);
             return false;
         }
     }
     if let Err(e) = dparent.rename_at(&tname, &dparent, dname) {
-        eprintln!("mv: cannot move '{}' to '{}': {}", src, dst, e);
+        complain!("mv: cannot move '{}' to '{}': {}", src, dst, e);
         undo(&dparent, &tname, &tpath, done.dst_top, src);
         return false;
     }
     // The new name, durable before the source goes.
     if let Err(e) = dparent.open_at(".", T_OREAD).and_then(|d| d.sync_all()) {
-        eprintln!("mv: cannot sync '{}': {}; '{}' is kept", ddir, e, src);
+        complain!("mv: cannot sync '{}': {}; '{}' is kept", ddir, e, src);
         return false;
     }
     let r = Rm {
@@ -352,6 +353,6 @@ fn undo(dparent: &File, tname: &str, tpath: &str, made: Option<Id>, src: &str) {
         only: None,
     };
     if !rmtree::remove_at(dparent, tname, tpath, false, Some(id), &r) {
-        eprintln!("mv: the copy '{}' is left; '{}' is whole", tpath, src);
+        complain!("mv: the copy '{}' is left; '{}' is whole", tpath, src);
     }
 }

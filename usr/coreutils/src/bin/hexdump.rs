@@ -14,6 +14,7 @@ use libthyla_rs::env::{self, Args};
 use libthyla_rs::err::Result;
 use libthyla_rs::fs::File;
 use libthyla_rs::io::{self, Read};
+use coreutils::complain;
 use libthyla_rs::eprintln;
 
 #[no_mangle]
@@ -102,7 +103,7 @@ fn run(args: Args) -> i64 {
         };
         if path == "-" {
             if let Err(e) = dump(&mut out, &mut io::stdin()) {
-                eprintln!("hexdump: -: {}", e);
+                complain!("hexdump: -: {}", e);
                 status = 1;
             }
             continue;
@@ -110,19 +111,19 @@ fn run(args: Args) -> i64 {
         match File::open(path) {
             Ok(mut f) => {
                 if let Err(e) = dump(&mut out, &mut f) {
-                    eprintln!("hexdump: {}: {}", path, e);
+                    complain!("hexdump: {}: {}", path, e);
                     status = 1;
                 }
             }
             Err(e) => {
-                eprintln!("hexdump: {}: {}", path, e);
+                complain!("hexdump: {}: {}", path, e);
                 status = 1;
             }
         }
     }
     if !had {
         if let Err(e) = dump(&mut out, &mut io::stdin()) {
-            eprintln!("hexdump: stdin: {}", e);
+            complain!("hexdump: stdin: {}", e);
             status = 1;
         }
     }
