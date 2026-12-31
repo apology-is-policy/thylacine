@@ -22,6 +22,8 @@ MUTANTS=[
  ('refusal-keeps-the-admission','        p9_session_refund(charge);\n        devsrv_connect_release(a);\n        return rc;\n','        p9_session_refund(charge);\n        return rc;\n','a refused payer holds nothing'),
  ('paid-and-nobody-woken','    devsrv_connect_wake(a);\n    return 0;\n','    return 0;\n','and its payer charged once'),
  ('poster-principal-uncaptured','.poster_principal = svc->poster_principal, ','',"both ends' principals stamped"),
+ ('confined-one-served','if (post.mode != SRV_MODE_BYTE && id->confined) return -T_E_ACCES;','','a confined Proc starts no session'),
+ ('confined-one-uncaptured','    out->confined = proc_confined(p);\n','    out->confined = proc_confined(p) && 0;\n','a confined creator says so'),
  ('principal-crossed','post.poster_principal, post.msize','id->access.principal_id, post.msize',"both ends' principals stamped"),
 ]
 def main():

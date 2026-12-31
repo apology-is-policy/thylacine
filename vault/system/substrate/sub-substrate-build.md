@@ -59,7 +59,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md", "docs/BOARD-CARD-WARDEN.md"]
 created: 2026-08-01
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 ## The kernel by itself (2026-12-30)
 
@@ -137,7 +137,9 @@ source line (`llvm-symbolizer`), and what it reaches by every value the C puts i
 variable or parameter, or into any element of a `static` array whose every mention is one element by
 value. What cannot be followed fails, and is not left out: an origin of another form,
 a function neither the C nor the assembly shows, unless it calls nobody (the atomic helpers, which a
-macro writes), a frame set from a register, a function the vectors call that the lists do not name. Values that only `kernel/test/` sets add nothing.
+macro writes) or is a piece that
+`-moutline` took out of several functions of the suite (`OUTLINED_FUNCTION_n`: read like any
+other, by its instructions), a frame set from a register, a function the vectors call that the lists do not name. Values that only `kernel/test/` sets add nothing.
 A function counts once in a chain, but for the ones in `AGAIN`, each with how often: a relative
 path is resolved again once it is joined, and the end of a session ends the one that took its
 place, whose cached images then go in the same chain. `ONCE` takes that back below a function that

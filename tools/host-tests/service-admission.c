@@ -32,10 +32,11 @@ typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64, caps_t;
 #define QTDIR 128
 struct AddrSpace { int identity; };
 /* ACTUAL_IDENTITY_DECL */
-struct Proc { struct AddrSpace *as; u64 stripes; caps_t caps; u32 principal_id,primary_gid,supp_gids[15]; u8 supp_gid_count; int state,pid; bool console; };
+struct Proc { struct AddrSpace *as; u64 stripes; caps_t caps; u32 principal_id,primary_gid,supp_gids[15]; u8 supp_gid_count; int state,pid; bool console,confined; };
 struct t_stat { u32 uid,gid,mode; };
 static u64 proc_stripes(const struct Proc *p) { return p ? p->stripes : 0; }
 static bool proc_is_console_attached(const struct Proc *p) { return p->console; }
+static bool proc_confined(const struct Proc *p) { return p->confined; }
 static struct Proc *table[4];
 static pthread_mutex_t proc_lock=PTHREAD_MUTEX_INITIALIZER;
 static void proc_for_each(int (*cb)(struct Proc *,void *), void *arg) {
@@ -113,7 +114,9 @@ static void identity_cases(void) {
     struct Proc p={.as=&old,.stripes=55,.pid=123,.state=PROC_STATE_ALIVE,.principal_id=42,.primary_gid=9,.supp_gid_count=1,.supp_gids={8},.console=true};table[0]=&p;
     struct ProcServiceIdentity id;
     CHECK(proc_service_snapshot_by_stripes(55,&old,&id),"live exact creator found");
-    CHECK(id.stripes==55&&id.pid==123&&id.console_attached,"creator provenance");
+    CHECK(id.stripes==55&&id.pid==123&&id.console_attached&&!id.confined,"creator provenance");
+    p.confined=true;CHECK(proc_service_snapshot_by_stripes(55,&old,&id)&&id.confined,"a confined creator says so");p.confined=false;
+    CHECK(proc_service_snapshot_by_stripes(55,&old,&id),"and it is taken again");
     struct t_stat st={.uid=41,.gid=8,.mode=0040};
     CHECK(!perm_check_identity(&id.access,&st,PERM_R),"supplementary group retained");
     p.supp_gids[0]=7;p.caps=CAP_DAC_OVERRIDE;
@@ -141,6 +144,8 @@ static void payment_cases(void) {
     struct MemoryAccount poor={0},payer={.room=1};
     const unsigned woken=wakes;
     CHECK(!devsrv_service_target_init(&root,"own",3,&t),"target of a paid open");
+    struct ProcServiceIdentity shut=id;shut.confined=true;const unsigned held=allocations;
+    CHECK(devsrv_service_prepare(&t,&shut,&a)==-T_E_ACCES&&allocations==held,"a confined Proc starts no session");
     CHECK(!devsrv_service_prepare(&t,&id,&a),"prepare with no room to pay");
     CHECK(srv_publish_paid(&a,&poor,false,&c)==-T_E_NOMEM&&!own->backlog_count&&wakes==woken,"nobody queues unpaid");
     CHECK(!a.conn&&!c.pages,"a refused payer holds nothing");
