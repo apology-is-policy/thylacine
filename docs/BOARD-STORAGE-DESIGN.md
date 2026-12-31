@@ -57,7 +57,7 @@ It costs two more switches for each request. Section 8 says how that is measured
   stays as well, but nothing rests on it. The server refuses writes to that partition too, and on both files every change of size, every creation and every truncation.
 - Each file is open once at a time. A write that would reach past its end is refused whole.
 - A stratumd on a board gets no `CAP_HW_CREATE` and names no device. That is less than it has on QEMU today.
-- The server knows two names, `2` and `3`, and does not list them. The firmware's partition has none, so nothing here can write what the board starts from. Updating it is a design of its own.
+- The server knows the names of two disks, `2` and `3`, and one more, `health`, that can only be read (section 13; vote 66, not built yet). It lists none of them. The firmware's partition has none, so nothing here can write what the board starts from. Updating it is a design of its own.
 - A card that takes no writes (it can say so of itself, and worn cards do) has a pool that nobody can open for writing: EROFS at the open, and a sentence at the start.
 - The server is trusted. It sees the whole card, the firmware's partition with it, and as long as the pool's key lies in the boot files there, it could read the pool. What it cannot do is change
   a block of a pool without Stratum noticing (I-14). A key that does not lie beside its pool is INSTALLER section 7's matter.
@@ -357,7 +357,7 @@ is told that there is a card (the server posts `/srv/card` before its own READY,
    The second start had the mended server (f18b6ed64), a new salt and the same card, put in while the unit was off. As many places and bytes were right, though not the same ones: the 128 scattered places come from the salt (Astra). **No request had to be repeated**, the server and the owner ended in order, and the
    verdict was that the card reads right. The slot's clock was at 99,997,560 Hz, the card named 0x8003 again. Three pictures of the film, 0.3 s from the first to the last, have both partitions between them. What neither start shows: the card's own
    clock and its voltage, which nobody measured, the rest of the two partitions, a card that was not put in cold, and anything about a write.
-3. Only then a pool on a card that may be lost (section 13 proposes a start before it that writes without one), and later the cuts of the power (section 9, step 6). What the owner's end means there is section 12. The save by the clock that this step
+3. Only then a pool on a card that may be lost (behind a start that writes without one, section 13), and later the cuts of the power (section 9, step 6). What the owner's end means there is section 12. The save by the clock that this step
    waited for is there (vote 45, main 7321b7d21): what was written more than about six seconds before a cut is on the card.
 
 **A card that cannot be at 1.8 V** would take one unknown out of step 2: an SDHC card of the older kind (SD 2.0, 4 to 32 GB, without the UHS mark), for 1.8 V came
@@ -461,7 +461,7 @@ the text console and beside an open secure attention screen say three scenarios 
 | Say so and go on until somebody switches off | Nothing is lost at that moment, but the card is written for hours with nobody who knows its clock, against vote 44 |
 | Start the owner again | It would ask over a page that the firmware may still write to |
 
-## 13. Writing alone, from RAM (PROPOSED 2026-12-31, nothing of it is built or voted; with Astra, #bare-metal 2425 to 2433)
+## 13. Writing alone, from RAM (voted 2026-12-31, dec-2026-12-31-a-write-without-a-pool-first; not built yet; with Astra, #bare-metal 2425 to 2435)
 
 A step between 2 and 3 of section 11: a program that starts from RAM writes known bytes to known places of a card that may be lost, reads them back, and stays. Then the power goes, and the Mac reads the whole card.
 
@@ -486,18 +486,18 @@ Before the start the Mac lays *old* bytes, from a salt of their own, into every 
 **The course on the unit**
 
 1. The owner is asked with the pool's five questions, and the server gets the pool's contract: divided by 32, or by 16 in High Speed, for any input up to the 800 MHz of section 11. An answer that does not fit ends the start before the card is touched.
-2. All old bytes are read and compared, those beside the places too. That shows a card with this plan on it, and not that it is one certain card. One wrong byte, and nothing is written.
+2. All old bytes are read and compared, those beside the places too. With the partitions' sizes that shows a card with this plan on it, and not that it is one certain card. One wrong byte, and nothing is written.
 3. The reading goes on until 30 s have passed. The firmware on this card has never been asked the fifth question.
 4. **Leave to write.** Neither the time nor a Warden that is silent is enough: a firmware that falls silent at the 29th second is noticed up to eight seconds later. So behind the last comparison and the 30 s the program asks the Warden, the Warden asks the owner anew, and the five answers to *that* question, good and the same as ever,
-   are the leave. The server has to say by then that no request had to be repeated. Whatever is missing, late or different: nothing is written, and the start says why.
-5. The writes, one after the other. The console has the number of each before it goes out and behind its answer. The first one that fails for good is the last. All of them go through one function, which has the list and refuses what is not in it; it is asked for a wrong place first. A place that is written a second time is read before that, for else nobody would see that
+   are the leave. `health`, opened anew behind the last access of the comparison, has to say that no request was repeated or failed and that the card is not held back. Whatever is missing, late or different: nothing is written, and the start says why.
+5. The writes, one after the other. The console has the number of each before it goes out and behind its answer. The first one that fails for good is the last. All of them go through one function. It alone has the file that can be written, and it checks number, place, length and content together against the list, each once and in its order. Before a real write is possible it is asked for a wrong place, over a sink that only notes. A place that is written a second time is read before that, for else nobody would see that
    the first time did nothing. Behind them one flush, which has to be good.
 6. All of it is read again and compared with what it has to be by now, the old bytes too. Nobody on the way keeps a copy: not the kernel, which caches no server that refuses Twalkgetattr, nor the server, nor the card, whose own cache has to be off (section 5).
 7. The session is closed, the server says its last line, the owner is asked once more, and nobody may be left, as in step 2. The verdict says *THE CARD GIVES BACK WHAT WAS WRITTEN. Whether it stays without power is for the Mac to say.* No second try, no login.
 
 The server is not told the list. It holds the program to partition 3, as it will hold a pool: one that knew the list would be another program than the one that this is for. A write that goes astray below it is for the Mac to find.
 
-**What is new in the server** (and stays, with a pool as well): a third name, `health`, that can only be read. It has the numbers that the last line is made of: requests that were repeated, requests that failed for good, whether the card is held back. The console's text is for people, and no program decides by it. In an installed system joey alone has the
+**What is new in the server** (and stays, with a pool as well): a third name, `health`, that can only be read. It has the numbers that the last line is made of, as they were when it was opened: requests that were repeated, requests that failed for good, whether the card is held back. To read it touches no register and sets nothing back, and it takes no flush. The console's text is for people, and no program decides by it. In an installed system joey alone has the
 session's root, and lets it go before anybody else runs. And a line of its own behind the one that names the card, *card start N ms*, for the 1.5 s of section 11; the Warden says its own time, from before the spawn to READY.
 
 **What the Mac does**
