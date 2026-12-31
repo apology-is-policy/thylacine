@@ -1,0 +1,104 @@
+{
+"uwm_new": [
+"arch/arm64/uart.c",
+[
+[
+"struct uart_waits uart_selftest_waits(void) {",
+"static struct uart_waits one_round(void) {"
+],
+[
+"    w.at_least = UART_TX_SPIN_MAX_NS;\n    return w;\n}\n",
+"    w.at_least = UART_TX_SPIN_MAX_NS;\n    return w;\n}\nstruct uart_waits uart_selftest_waits(void) {\n    struct uart_waits w = {0};\n    const uint64_t need = UART_TX_SPIN_MAX_NS / 1000u * timer_freq_hz() / 1000000u;\n    uint64_t lacks = 0, none = 0, worst = 0, most = 0, over = 0;\n    for (uint32_t i = 0; i < 500u; i++) {\n        w = one_round();\n        if (!w.standing) none++;\n        else if (w.standing < need) { lacks++; if (need - w.standing > worst) worst = need - w.standing; }\n        else if (w.standing - need > most) most = w.standing - need;\n        if (w.standing > w.went_by) over++;\n    }\n    uart_puts(\"\\n[measure] of 500 waits: \"); uart_putdec(lacks); uart_puts(\" short, by at most \"); uart_putdec(worst);\n    uart_puts(\" counts; \"); uart_putdec(none); uart_puts(\" not counted; \"); uart_putdec(over); uart_puts(\" over; longest by \"); uart_putdec(most); uart_puts(\" counts\\n\");\n    return w;\n}\n"
+]
+],
+"uart.waits_counted"
+],
+"uwm_old": [
+"arch/arm64/uart.c",
+[
+[
+"struct uart_waits uart_selftest_waits(void) {",
+"static struct uart_waits one_round(void) {"
+],
+[
+"    w.at_least = UART_TX_SPIN_MAX_NS;\n    return w;\n}\n",
+"    w.at_least = UART_TX_SPIN_MAX_NS;\n    return w;\n}\nstruct uart_waits uart_selftest_waits(void) {\n    struct uart_waits w = {0};\n    const uint64_t need = UART_TX_SPIN_MAX_NS / 1000u * timer_freq_hz() / 1000000u;\n    uint64_t lacks = 0, none = 0, worst = 0, most = 0, over = 0;\n    for (uint32_t i = 0; i < 500u; i++) {\n        w = one_round();\n        if (!w.standing) none++;\n        else if (w.standing < need) { lacks++; if (need - w.standing > worst) worst = need - w.standing; }\n        else if (w.standing - need > most) most = w.standing - need;\n        if (w.standing > w.went_by) over++;\n    }\n    uart_puts(\"\\n[measure] of 500 waits: \"); uart_putdec(lacks); uart_puts(\" short, by at most \"); uart_putdec(worst);\n    uart_puts(\" counts; \"); uart_putdec(none); uart_puts(\" not counted; \"); uart_putdec(over); uart_puts(\" over; longest by \"); uart_putdec(most); uart_puts(\" counts\\n\");\n    return w;\n}\n"
+],
+[
+"        if (!waits) *w = wait_begins();                  // before the clock that the deadline goes by\n",
+""
+],
+[
+"            from = now;\n",
+"            from = now;\n            *w = wait_begins();\n"
+]
+],
+"uart.waits_counted"
+],
+"uwm_new2": [
+"arch/arm64/uart.c",
+[
+[
+"struct uart_waits uart_selftest_waits(void) {",
+"static struct uart_waits one_round(void) {"
+],
+[
+"    w.at_least = UART_TX_SPIN_MAX_NS;\n    return w;\n}\n",
+"    w.at_least = UART_TX_SPIN_MAX_NS;\n    return w;\n}\nstruct uart_waits uart_selftest_waits(void) {\n    struct uart_waits w = {0};\n    const uint64_t need = UART_TX_SPIN_MAX_NS / 1000u * timer_freq_hz() / 1000000u;\n    uint64_t lacks = 0, none = 0, worst = 0, most = 0, over = 0;\n    for (uint32_t i = 0; i < 500u; i++) {\n        w = one_round();\n        if (!w.standing) none++;\n        else if (w.standing < need) { lacks++; if (need - w.standing > worst) worst = need - w.standing; }\n        else if (w.standing - need > most) most = w.standing - need;\n        if (w.standing > w.went_by) over++;\n    }\n    uart_puts(\"\\n[measure] of 500 waits: \"); uart_putdec(lacks); uart_puts(\" short, by at most \"); uart_putdec(worst);\n    uart_puts(\" counts; \"); uart_putdec(none); uart_puts(\" not counted; \"); uart_putdec(over); uart_puts(\" over; longest by \"); uart_putdec(most); uart_puts(\" counts\\n\");\n    return w;\n}\n"
+]
+],
+"uart.waits_counted"
+],
+"uwm_old2": [
+"arch/arm64/uart.c",
+[
+[
+"struct uart_waits uart_selftest_waits(void) {",
+"static struct uart_waits one_round(void) {"
+],
+[
+"    w.at_least = UART_TX_SPIN_MAX_NS;\n    return w;\n}\n",
+"    w.at_least = UART_TX_SPIN_MAX_NS;\n    return w;\n}\nstruct uart_waits uart_selftest_waits(void) {\n    struct uart_waits w = {0};\n    const uint64_t need = UART_TX_SPIN_MAX_NS / 1000u * timer_freq_hz() / 1000000u;\n    uint64_t lacks = 0, none = 0, worst = 0, most = 0, over = 0;\n    for (uint32_t i = 0; i < 500u; i++) {\n        w = one_round();\n        if (!w.standing) none++;\n        else if (w.standing < need) { lacks++; if (need - w.standing > worst) worst = need - w.standing; }\n        else if (w.standing - need > most) most = w.standing - need;\n        if (w.standing > w.went_by) over++;\n    }\n    uart_puts(\"\\n[measure] of 500 waits: \"); uart_putdec(lacks); uart_puts(\" short, by at most \"); uart_putdec(worst);\n    uart_puts(\" counts; \"); uart_putdec(none); uart_puts(\" not counted; \"); uart_putdec(over); uart_puts(\" over; longest by \"); uart_putdec(most); uart_puts(\" counts\\n\");\n    return w;\n}\n"
+],
+[
+"        if (!waits) *w = wait_begins();                  // before the clock that the deadline goes by\n",
+""
+],
+[
+"            from = now;\n",
+"            from = now;\n            *w = wait_begins();\n"
+]
+],
+"uart.waits_counted"
+],
+"uw_not_counted": [
+"arch/arm64/uart.c",
+[
+[
+"if (w.began && smp_cpu_idx_self() == 0u)",
+"if (0)"
+]
+],
+"uart.waits_counted"
+],
+"uw_twice": [
+"arch/arm64/uart.c",
+[
+[
+"w.before + (timer_get_counter() - w.began)",
+"w.before + 2u * (timer_get_counter() - w.began)"
+]
+],
+"uart.waits_counted"
+],
+"uw_each_look": [
+"arch/arm64/uart.c",
+[
+[
+"    struct uart_wait w = {0};\n",
+"    struct uart_wait w = wait_begins();\n"
+]
+],
+"uart.waits_counted"
+]
+}
