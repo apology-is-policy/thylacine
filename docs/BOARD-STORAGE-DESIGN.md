@@ -461,7 +461,7 @@ the text console and beside an open secure attention screen say three scenarios 
 | Say so and go on until somebody switches off | Nothing is lost at that moment, but the card is written for hours with nobody who knows its clock, against vote 44 |
 | Start the owner again | It would ask over a page that the firmware may still write to |
 
-## 13. Writing alone, from RAM (voted 2026-12-31, dec-2026-12-31-a-write-without-a-pool-first; not built yet; with Astra, #bare-metal 2425 to 2435)
+## 13. Writing alone, from RAM (voted 2026-12-31, dec-2026-12-31-a-write-without-a-pool-first; with Astra, #bare-metal from 2425 on; written, not reviewed and on no card yet)
 
 A step between 2 and 3 of section 11: a program that starts from RAM writes known bytes to known places of a card that may be lost, reads them back, and stays. Then the power goes, and the Mac reads the whole card.
 
@@ -470,7 +470,7 @@ and in its own words, that a sector went to the wrong place, and it would write 
 
 **Four things that no reading start can show:** the bytes get to the card; they get to the right place and nothing else changes; what was answered is there when the power has gone; and whether the card needed help for it.
 
-**One list of writes, in one order.** The plan has it, byte for byte: number, offset, length. The program and the Mac make it from the same few numbers, each with its own code. Many of these overlap (the sectors 1, 2 and 4 are among the first eight), and that is what the order is for.
+**One list of writes, in one order**, 104 on the card of the unit. The plan has it, byte for byte: number, offset, length. The program and the Mac make it from the same few numbers, each with its own code. Many of these overlap (the sectors 1, 2 and 4 are among the first eight), and that is what the order is for.
 
 | Written in partition 3 | Why |
 |---|---|
@@ -480,17 +480,18 @@ and in its own words, that a sector went to the wrong place, and it would write 
 | each sector whose number has one bit alone, and 64 scattered ones | a lost bit of the address |
 | four places a second time | the later one stays |
 
-The bytes of a write follow from the plan's salt, the partition, the sector and the write's number, so no two are alike. What a sector has to hold after write *k* is what was there before with the new bytes laid over it: for a sector that is written in part, and for one that is written twice.
+The bytes of a write follow from the plan's salt, the partition, the sector and the write's number. A write that has a single byte of a sector may still put there what was there before, in one plan of 64, and then neither the program nor the Mac could tell whether it had been done (Astra). Such a plan is none: the Mac draws another one, and the program and the judge refuse it. What a sector has to hold after write *k* is what was there before with the new bytes laid over it: for a sector that is written in part, and for one that is written twice.
 Before the start the Mac lays *old* bytes, from a salt of their own, into every sector that the list touches and into the eight on both sides, as far as the partition goes; where two of these meet they are one. Partition 2 is never written. The server refuses it (section 3), and the program asks for that once.
 
 **The course on the unit**
 
 1. The owner is asked with the pool's five questions, and the server gets the pool's contract: divided by 32, or by 16 in High Speed, for any input up to the 800 MHz of section 11. An answer that does not fit ends the start before the card is touched.
 2. All old bytes are read and compared, those beside the places too. With the partitions' sizes that shows a card with this plan on it, and not that it is one certain card. One wrong byte, and nothing is written.
-3. The reading goes on until 30 s have passed. The firmware on this card has never been asked the fifth question.
+3. The reading goes on until 30 s have passed, counted from the moment at which the Warden's word came that the card is there. The firmware on this card has never been asked the fifth question.
 4. **Leave to write.** Neither the time nor a Warden that is silent is enough: a firmware that falls silent at the 29th second is noticed up to eight seconds later. So behind the last comparison and the 30 s the program asks the Warden, the Warden asks the owner anew, and the five answers to *that* question, good and the same as ever,
-   are the leave. `health`, opened anew behind the last access of the comparison, has to say that no request was repeated or failed and that the card is not held back. Whatever is missing, late or different: nothing is written, and the start says why.
-5. The writes, one after the other. The console has the number of each before it goes out and behind its answer. The first one that fails for good is the last. All of them go through one function. It alone has the file that can be written, and it checks number, place, length and content together against the list, each once and in its order. Before a real write is possible it is asked for a wrong place, over a sink that only notes. A place that is written a second time is read before that, for else nobody would see that
+   are the leave. It has to come within 18 s: a look at the slot may be under way, of 8 s at the most, then comes this one's own with as many, and two for the pipes. What the Warden said before it was asked is no leave. `health`, opened anew behind the last access of the comparison, has to say that no request was repeated or failed,
+   that the card is not held back, and that it has four lines at 25 or 50 MHz at the most, as the pool's contract has it. Whatever is missing, late or different: nothing is written, and the start says why. Behind `health` nothing is read any more before the first write, for of a repeat there nobody would hear (Astra).
+5. The writes, one after the other. The console has number, place and length of each before it goes out, and in the end how many were answered. The first one that fails for good is the last. All of them go through one function. It alone has the file that can be written, and it checks number, place, length and content together against the list, each once and in its order. Before a real write is possible it is asked for a wrong place, over a sink that only notes. Each place but the first one is read and compared before it is written, for some are written more than once, and else nobody would see that
    the first time did nothing. Behind them one flush, which has to be good.
 6. All of it is read again and compared with what it has to be by now, the old bytes too. Nobody on the way keeps a copy: not the kernel, which caches no server that refuses Twalkgetattr, nor the server, nor the card, whose own cache has to be off (section 5).
 7. The session is closed, the server says its last line, the owner is asked once more, and nobody may be left, as in step 2. The verdict says *THE CARD GIVES BACK WHAT WAS WRITTEN. Whether it stays without power is for the Mac to say.* No second try, no login.
@@ -504,7 +505,8 @@ session's root, and lets it go before anybody else runs. And a line of its own b
 
 - *Before.* The plan is written and read back as today. Then, with the card still open for writing, for so long the Mac mounts none of it, every byte of the card is read once and a digest kept for each 64 KiB; the pieces that the list touches are kept whole. Only then is it ejected.
 - *After.* The Mac must not mount the card when it comes back, for it would write to the first partition. A small program refuses the mount from before the card goes in until it is ejected again. Whether that works is tried beforehand with a made-up disk, on this very path. Every byte is read. Each piece without a place has to have its digest, each other one is compared
-  byte by byte, with the list where it writes and with what was kept everywhere else.
+  byte by byte, with the list where it writes and with what was kept everywhere else. What it can say is that the card has the *final* bytes of the list. That a write which a later one covers was there, only the program can say.
+- Built so far: the judge over two images of a card. What it needs for the card itself, the digests and the refused mount, is still to come.
 - If it was mounted all the same, or the first partition is not what it was, there is no verdict that the rest is untouched. Then its files are compared, and that is called a part.
 
 **What an outcome means**
