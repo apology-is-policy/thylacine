@@ -161,7 +161,7 @@ Each CPU independently goes tickless when *its* idle thread is selected, and
 covers its own timer base only (ARCHITECTURE.md 8.8). A sleeper links on the CPU
 it runs on, which then goes on to idle with that deadline in its base, so no
 other CPU arms its timer for it. One that is awake wakes the sleeper all the same
-when that CPU is over 2 ms late for it (`serve_late_deadlines`, 9.12). The exception is a secondary with no armed tick, which
+when that CPU is over 2 ms late for it (`serve_late_peers`, 9.12). The exception is a secondary with no armed tick, which
 links on cpu0's base and kicks cpu0, whose next park reads the new head.
 
 ---
@@ -487,7 +487,8 @@ NO scheduling decision; relaxed stat atomics; two `timer_now_ns()` reads (a
 CNTVCT register read, no vmexit) bracket the WFI.
 
 **`/bin/cpubench`** (`usr/cpubench`, native libthyla-rs). Five modes mapping the
-real load characters, each bracketing the `/ctl/sched` `wc-tickless` delta:
+real load characters, each bracketing the `/ctl/sched` `wc-tickless` delta (`echo`, a byte to
+another thread and back over a futex and over two pipes, came with 9.12):
 `single` (1-thread ops/sec baseline), `scale` (N long-running CPU threads ->
 will-it-scale efficiency T1/Tn), `yield` (long-running threads that periodically
 sleep -> stresses the idle/wake path), `storm` (thread spawn/join churn ->
@@ -773,7 +774,7 @@ lock for everybody. Moving the sleeper to a busy CPU at each late wake halved th
 more. The late CPU has come when it does that. It marks itself idle, is the only idle one, and gets
 the sleeper back at its next wake, until the host stops it again.
 
-So a deadline is no CPU's alone (`serve_late_deadlines`). When the earliest one of a CPU is more
+So a deadline is no CPU's alone (`note_late_peers`, `serve_late_peers`). When the earliest one of a CPU is more
 than two ticks past (`SCHED_LATE_NS`), whoever is awake wakes everybody there whose time has
 come, at its tick or at the end of its sleep. That costs a look at one word of each other CPU, and no
 wake of its own. While any CPU runs a thread, a sleeper is woken 3 ms late at most because of its CPU.
@@ -788,17 +789,47 @@ the next look. The lock of the base is let go before the wake: the late CPU, com
 for as long as that takes.
 
 Each look has one order. First the CPU finds out whether it is late itself. Then it notes every other
-one that is, then it wakes their sleepers, and at last its own. So no sleeper of a late CPU, this one's
-included, goes to another that is as late.
+one that is, then it wakes its own sleepers and theirs, and the interrupts go out last. So no sleeper of
+a late CPU, this one's included, goes to another that is as late, and none waits for the interrupt of
+another one's wake.
 
-**A wake holds nothing that its sleeper needs.** `ready()` may send an interrupt. In a guest that is a
-way out to the host, and a busy one lets another program run then: the CPU that woke somebody stops
-there for 4 to 22 ms on the Pi beside four busy loops. Until 2026-12-31 it held the lock of the Rendez
-meanwhile. The CPU that it had called ran the sleeper within 20 us, and the sleeper waited for that lock
-to leave its sleep. So `wake_rendez_waiter` lets go of it before `ready()`. In between the thread is
-RUNNABLE, in no queue, and the waker's alone, which has IRQs masked. In a journal of the late wakes
-there 88 of 130 had waited so, and none of 101 since. Of 15,000 sleeps beside each of one, two and three
-computing threads 58, 58 and 56 were over 6 ms late, and then none, 6 and 26.
+**A CPU calls another when it holds no lock** (S29-845, S29-847). In a guest the interrupt to another
+CPU is a way out to the host, and a busy one lets another program run then: on the Pi beside four
+busy loops the CPU that sends it stops there for 4 to 22 ms. Until 2026-12-31 it held the lock of the
+Rendez meanwhile. The CPU that it had called ran the sleeper within 20 us, and the sleeper waited for
+that lock to leave its sleep. `wake_rendez_waiter` lets go of it before `ready()` now. In between the
+thread is RUNNABLE, in no queue, and the waker's alone, which has IRQs masked. In a journal of the late
+wakes there 88 of 130 had waited so, and none of 101 since. Of 15,000 sleeps beside each of one, two and
+three computing threads 58, 58 and 56 were over 6 ms late, and then none, 6 and 26.
+
+That lock is one of many. A thread that is woken from a poll list takes the list's lock on its way out, a
+futex waiter waits until the waker is done with its record, and what a 9P client or a dying group wakes
+wants a lock that the waker has. So no caller has to think of it. `sched_call_cpus` sends the interrupt at
+once only for a thread that holds no lock. Else the thread owes it (`Thread.calls_owed`, a bit for each
+CPU), and sends it when it lets go of the last one (`spin_preempt_dec`). It is not switched out in
+between, so no call waits for a thread that does not run. Three things go with that:
+
+- Whoever waits for another CPU with a lock held sends first (`spin_waits`): in `spin_lock`, where a wake
+  waits for its sleeper's switch, and where the page pool waits for what is under way. The CPU that is
+  waited for may wait for the one that is owed the call.
+- An interrupt handler counts from what the code held that it interrupted (`Thread.irq_locks`), and
+  leaves nothing behind. That code may hold its lock for long, and would call late for the handler. A
+  tick, which takes a lock of its own each time, also sends what that code owes: so a hold with IRQs on
+  delays a call by a tick at most.
+- What is owed to several CPUs goes out as one interrupt to all of them (`gic_send_ipis`). Each was
+  noted as called when the call was made. With an interrupt for each, a host that stops the caller at the
+  first would leave the others asleep, and passed over by everybody.
+
+The CPU that is called comes later by what is left of the caller's hold, and two calls to it in one
+hold are one. A byte to another thread and back beside four busy loops on the Pi
+(`cpubench echo`): how many of 45,000 trips took over 6 ms, beside none, one and two computing threads.
+Each figure is the mean of two runs, of four in the second row.
+
+| kernel | over a futex word | over two pipes |
+|---|---|---|
+| main (46904bb62) | 58 / 76 / 105 | 468 / 230 / 101 |
+| with all but this rule (c84a68fb3) | 83 / 67 / 86 | 136 / 114 / 56 |
+| with it (2c3f3d14d) | 5 / 3 / 10 | 11 / 13 / 20 |
 
 A CPU that comes late all the same gives the sleeper away: it has `came_late` until its next look. One
 of its own deadlines is long past then, or another CPU has served that one and called this one 2 ms ago
@@ -827,11 +858,16 @@ stops that CPU again, a busy one serves the next deadline.
 - A sleeper whose CPU was stopped while it held the lock of its timer base, or whoever holds that
   of its Rendez. One whose waker was stopped before it had put it into a queue. And one whose CPU was
   stopped before it had switched away from it (`on_cpu`): nobody else has its registers.
-- A thread that is woken under a lock of a higher layer which it takes on its way out: that of a poll
-  list, of a 9P client, or its own `wait_lock` in the walk of a group's death (S29-847).
+- Whoever wants a lock whose holder was stopped. No call does that any more, but a host may stop a CPU
+  anywhere, at its own timer too. And a handler's call may, under a lock of the code that it
+  interrupted.
+- A CPU whose oldest deadline is one of a sleeper that something else has woken and that has not left
+  its sleep yet, for one of these reasons. It counts as late until then and gets nothing placed on it,
+  though it comes.
 - A CPU that was called, while the host stops the one that called it between the note and the
   interrupt. Others pass it over, and it sleeps on until that one runs again or its own next
-  look. (The kernel itself does not switch there: IRQs are masked from the one to the other.)
+  look. (The kernel itself does not switch there: from the one to the other IRQs are masked, or a lock
+  is held.)
 - The queue of a CPU that was stopped while it held the lock of that queue. Nobody can look into
   it, and whoever places a thread there waits for the lock.
 
@@ -854,6 +890,18 @@ The held CPU does not show in medians, for the sleeper has to meet it first. Rou
 which ten or more of the thousand wakes were over 20 ms late: main 12 of 120, with 9.10
 and 9.11 alone 12 of 60, with the first half of this section 14 of 60, with both none of
 90. Rounds with any such wake: 46 of 120, 15 of 60, 18 of 60, 10 of 90.
+
+The rules on deadlines and on calls came later. `main` is 46904bb62 here, 15 rounds of each, and "with
+all" c84a68fb3 and 2c3f3d14d together, which differ in the last rule and are alike in this. The 99th
+percentile and the worst wake of a round, medians, in ms, and the highest wake of all rounds behind them.
+Where two are given the two runs differ.
+
+| the host | kernel | rounds | beside one | two | three |
+|---|---|---|---|---|---|
+| four busy loops | main | 15 | | 14.0 / 18.0 (22) | 0.3 / 11.0 (21) |
+| | with all | 90 to 180 | 0.04 / 3.4 (6.7) | 0.06 / 3.8 (8.3) | 0.8 / 7.9 (10.4) |
+| one guest CPU held | main | 15 | | 0.04 / 2.3 (182) | 129 / 163 (190) |
+| | with all | 15 to 45 | 0.03 / 0.1 (2.7) | 0.03 / 0.7 (3.7) | 0.04 and 5.5 / 1.0 and 7.2 (7.7) |
 
 On the busy host the gain is 9.11's: a thread that stays on the CPU that woke it does not
 wait until the host runs another one. With 9.11 alone the 99th percentile beside one and
@@ -888,4 +936,6 @@ own, so that no host has a say in them. How many looks it takes:
 `a_called_cpu_gets_nothing_more`, `a_late_cpu_takes_nothing_back`.
 When another CPU serves a deadline, what it does not wait for, and what it holds while it wakes:
 `a_long_past_deadline_is_anybodys`. Where the sleeper goes then: `no_sleeper_goes_to_a_cpu_that_is_late`,
-`a_cpu_whose_deadline_was_served_came_late`.
+`a_cpu_whose_deadline_was_served_came_late`. When a CPU calls another:
+`a_waker_stopped_at_its_call_holds_up_nobody`, `torpor.a_waker_stopped_at_its_call`,
+`a_handler_calls_under_an_interrupted_lock`, `who_waits_calls_first`, `calls_owed_together_are_one`.

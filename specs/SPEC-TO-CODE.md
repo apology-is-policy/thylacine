@@ -1018,7 +1018,7 @@ lumps **two** impl mechanisms that `Commit` consults: `t->sleep_timedout`
 so `TimeoutSound` covers both.
 
 The tick is any CPU's: `timerwait_tick` for the base of its own CPU, and
-`serve_late_deadlines` for one whose CPU let a deadline pass by over 2 ms.
+`serve_late_peers` for one whose CPU let a deadline pass by over 2 ms.
 Which one it is changes no step but `TickLetGo`.
 
 Below the model's resolution, and argued in the code: `timer_base_expire` wakes
@@ -1397,7 +1397,7 @@ Replaces the `futex.tla` the 2026-05-23 suspension dropped; the overhaul's plan 
 | `Stop`, `Resume` | `proc_stop_wake_sleepers_locked`'s rendez wake and the stop detour: on no rendez, still linked |
 | `Unlink`, `Leave` | the bucket lock's second hold in WAIT, then the wait for `wake_held` |
 | `WakeMark` | `sys_torpor_wake_for_proc`'s walk with `torpor_mark_awoken` |
-| `WakeUnlock`, `WakeDeliver` | the lock's release, then `wakeup` and the clear of `wake_held` |
+| `WakeUnlock`, `WakeDeliver` | the lock's release, then `wakeup` and the clear of `wake_held`; the interrupts of the batch go out behind the last clear |
 | `NoUseAfterFree` | `wake_held`; a record's frame outlives the batch |
 | `CountHonest` | `torpor_mark_awoken`'s answer is the count; tsleep's cond-first order |
 | `OldestFirst` | the tail append and the walk from the head |
@@ -2981,9 +2981,9 @@ virtual CPU that its host does not run does not. `docs/TICKLESS-IDLE.md` 9.12.
   marks itself again (`mark_idle`) and parks (`sched_idle_park` looks at every queue first).
 - `Turn` ↔ the busy CPU's slice ends (`sched_slice.tla`). `Wake` ↔ `select_idle_target`: one that nobody
   called, or, from a late waker, one that was called just now.
-- `Serve` ↔ `serve_late_deadlines`: `first_call` of the CPU that let the deadline pass, or
+- `Serve` ↔ `note_late_peers`: `first_call` of the CPU that let the deadline pass, or
   `note_called_before` if somebody called it already. Dated back by `SCHED_LATE_NS`, that is `3` at
-  once. Then `timer_base_expire` and `select_idle_target`.
+  once. Then `serve_late_peers`: `timer_base_expire` and `select_idle_target`.
 - `Deaf` ↔ the virtual CPUs that the host does not run; `Held` ↔ those of them whose current is a
   thread, which are not marked idle, have an old `CpuSched.ran` and are not taken from.
 - `owing` and `ticks` are the model's own: who was called and has not been by since, and how long it took.
@@ -2992,9 +2992,10 @@ Not modelled: a look that meets a held lock, which finds nothing there and chang
 nothing is remembered of it (`scheduler.a_held_lock_costs_a_look_alone`); a called CPU that finds
 every lock held and rests over a waiting thread, which is called again; a called CPU that came
 late itself and passes over one that was called just now (`try_steal`), which looks again in 4 ms;
-and a CPU that has served its deadlines and rests again between the look at its base and the note.
+a CPU that has served its deadlines and rests again between the look at its base and the note.
 It counts as one that does not come until its interrupt, which is on its way, and then looks
-at every queue.
+at every queue; and that only the late CPU itself, or whoever serves it, gives a sleeper of its
+base away: the model lets any waker do that, which is more.
 
 Bug classes: `buggy_calls_again` (a deaf neighbour is called for ever, `SoonTold`) and
 `buggy_own_only` (a tick asks about its own queue alone, `Fetched`), both the kernel until 2026-12-31;
@@ -3017,8 +3018,9 @@ One CPU that goes to sleep, and peers that have work for it.
 - `Mark1`, `Mark2` ↔ `mark_idle`, at the head of the park and in `sched()` where the idle is
   picked; the thread that `Mark1` may queue is one whose slice ended (#363).
 - `Place` ↔ `ready_on`'s insert and `note_call` in one hold of the lock; the IPI behind the unlock is
-  sent whatever `note_call` said, and IRQs stay masked until it is. `Queue`, `Call`, `Send` ↔ `ready_on` on the caller's own CPU or the
-  tick, `sched_notify_idle_peer`'s `first_call`, and its `gic_send_ipi`.
+  sent whatever `note_call` said. Until it is, IRQs stay masked, or the caller holds a lock and owes it (`sched_call_cpus`). `Queue`, `Call`, `Send` ↔ `ready_on` on the caller's own CPU or the
+  tick, `sched_notify_idle_peer`'s `first_call`, and its `send_call`. `Send` is the interrupt itself: at
+  once, or when the caller lets go of its last lock. The model has any delay there.
 - `Interrupt` ↔ the IPI's handler while the CPU runs a thread, or its idle between two parks: the note
   of that call stays until the next marking, and nobody has to act on it.
 - `Take` ↔ `steal_from` by any other CPU, which writes nothing of the sleeper's.

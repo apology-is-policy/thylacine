@@ -199,6 +199,24 @@ the once-set cross-CPU placement kick, so consuming it would lose the
 placement; the deferred preempt fires at the first IRQ-return after the
 hold drops, within a tick.
 
+**The count also holds back this thread's calls to other CPUs** (S29-847). The IPI is a way out to the
+host, and a busy host may run something else then: a lock that the caller holds is held for as long, and
+the thread that it has woken wants it. `sched_call_cpus` is the one way to send `IPI_RESCHED`. With a
+lock held it sets the CPUs' bits in `Thread.calls_owed`, and the `spin_preempt_dec` of the last one sends
+what is owed, behind the release and before the count drops: a thread that owes a call is never switched
+out. It is one write to the interrupt controller for all of them ([[sub-kernel-gic]]), for each was noted
+as called when the call was made: at the first of several a host could stop the caller, with the others
+asleep and passed over. `spin_waits()` sends it ahead of a wait for another CPU, which may be waiting for the one that is
+owed the call: in the contended path of `spin_lock`, before a wake's wait for `on_cpu`, in the page
+pool's wait for the steps under way, and in the tests' `timer_busy_wait_ticks`. Whoever adds another such wait under a lock calls it too. `sched_irq_enter` and
+`sched_irq_leave`, around `gic_dispatch`, keep in `Thread.irq_locks` what the interrupted code held: a
+handler counts from there and leaves nothing owed. With its last lock it sends what that code owes as
+well, a little early; the tick always takes one, so a hold with IRQs on delays a call by a tick at most.
+No call is made under the raw `cs->lock` of `sched()`.
+`scheduler.a_waker_stopped_at_its_call_holds_up_nobody`, `a_handler_calls_under_an_interrupted_lock`,
+`who_waits_calls_first`, `calls_owed_together_are_one`, `torpor.a_waker_stopped_at_its_call`: a hook stops the calling CPU at the IPI
+(`sched_call_hook_for_test`, `test_stop_at_calls`), as a host may.
+
 **The leaf depth** is the count's companion for lock ORDER
 (`spin_leaf_enter`/`spin_leaf_exit`/`spin_leaf_refuse`, declared in
 `spinlock.h`, bodies beside the count's). A lock declared a leaf marks each
@@ -235,7 +253,7 @@ decision** until syscall bodies ran interrupts-on.
 
 They now do (ARCH 8.12, [[sub-kernel-syscall-abi]]): the body is unmasked from
 the marker's set to the re-mask before the EL0-return tail, so there is no
-window to open and nothing for a point to consume. The count therefore has ONE
+window to open and nothing for a point to consume. For preemption the count therefore has ONE
 consumer again -- `preempt_check_irq` -- and the second gate beside it is the
 per-thread in-syscall marker, which is a DIFFERENT field for a reason: three
 live assertions (the lock-across-sleep guard, and #361's leaked-count check at
@@ -389,7 +407,7 @@ address of a thread's *outermost* spinlock acquire, read only by the two
 
 The Thread fields this layer owns: `vd_t`, `band`, `weight`,
 `slice_remaining`, `runnable_next`/`runnable_prev`, `util`,
-`preempt_count`, `cpu_pinned`, `run_tree_owner`. `in_run_tree(cs, t)` asks
+`preempt_count` with `irq_locks` and `calls_owed`, `cpu_pinned`, `run_tree_owner`. `in_run_tree(cs, t)` asks
 `run_tree_owner == cs`: the owner is the CpuSched whose tree links the thread,
 set by `insert_sorted` and cleared by `unlink`, both under that CPU's lock, so
 the match is exact under it. The links cannot answer it: a thread with a

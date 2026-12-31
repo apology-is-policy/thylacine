@@ -33,9 +33,9 @@ consumer's `cond`, and the lock cannot help it.
 ## Held across
 
 - The `on_cpu` spin in `wake_rendez_waiter`, not the `ready()` that
-  follows: it lets go of this lock in between. `ready()` may send an IPI,
-  where a host may stop the waker's CPU, and the thread, run by the CPU
-  that was called, needs this lock to leave its sleep. Between the two it is
+  follows: it lets go of this lock in between. The thread, run by another
+  CPU at once, needs this lock to leave its sleep. (The IPI that calls that
+  CPU goes out when the waker holds no lock, [[sub-kernel-sched]].) Between the two it is
   RUNNABLE and in no queue, and no other waker finds it. The tick filters
   `on_cpu` first, so no spin stalls it, and wakes without
   [[lock-timerwait]].

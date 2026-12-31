@@ -241,7 +241,7 @@ tick, so the wake never spins inside the timer IRQ handler.
 
 **A deadline is no CPU's alone** (S29-845). When the earliest one of a base is over
 2 ms past, its CPU is not run, and any other that is awake expires that base too
-(`serve_late_deadlines`, [[sub-kernel-sched-smp]]). It tries the base's lock and
+(`serve_late_peers`, [[sub-kernel-sched-smp]]). It tries the base's lock and
 `r->lock` and leaves for a later look what it cannot have: the holder may be the
 CPU that is not run.
 
@@ -258,10 +258,11 @@ wakes nothing, since it re-checks SLEEPING and `r->waiter` there.
 
 **A wake holds nothing of its sleeper's over `ready()`** (S29-845).
 `wake_rendez_waiter` clears the waiter, makes the thread RUNNABLE, lets go of
-`r->lock` and then readies it. `ready()` may send an IPI, and in a guest a host
-may stop the CPU there. The thread, run by the CPU that was called, takes
-`r->lock` to leave its sleep: beside four busy loops on the Pi it waited 4 to
-22 ms for it. From the release to `ready()` the thread is in no queue, `r` has no
+`r->lock` and then readies it. The thread, run by the CPU that is called for it, takes
+`r->lock` to leave its sleep. While the waker held it over the IPI, where a host may stop a
+guest's CPU, that took 4 to 22 ms beside four busy loops on the Pi. What else the waker holds
+is no matter: the IPI goes out behind its last lock ([[sub-kernel-sched]]). Where a wake waits for
+its sleeper's switch (`on_cpu`), it sends first what it owes (`spin_waits`). From the release to `ready()` the thread is in no queue, `r` has no
 waiter, IRQs are masked, and the waker touches `r` no more.
 `scheduler.a_long_past_deadline_is_anybodys` holds a run queue and finds the
 Rendez free.

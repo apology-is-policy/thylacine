@@ -132,9 +132,28 @@ by a CPU that computes, more of them ended so. It is as old as the kernel, and o
 go before the interrupt now: 88 of 130 journals had that wait in them, and of 101 since, none. What is
 left waits for a CPU that the host does not run.
 
-**Checked:** the suite on the Pi, 3,591 of 3,595 with four skips, and twenty-five planted faults, each
-red in its own test, over the form that the fourth review saw; every state of both models by TLC. What
-ran over its cures is in the commits that follow.
+**The same wait in every wake** (S29-847, on main too). I had written down that a futex avoids this. It
+does not: the waker keeps the waiter's record until the wake has returned, and the waiter, already
+running, spins for that. The sixth review found it (0 P0, 0 P1, one P2, four P3), and a poll list, a
+pipe, a terminal and a 9P client have it in locks of their own. To let go of each of them before each
+wake would be one more rule for every caller to know. Now a thread that holds a lock owes its
+interrupts, and its last unlock sends them. Of 45,000 bytes sent to another thread and back over two
+pipes beside four busy loops, 468 took over 6 ms on main and 11 do now. The futex, my control at first,
+went from 58 to 5. The first run of the new tests ended the suite, by a fault of the test: it joined a
+thread of a user Proc as if it were one of the kernel's.
+
+The seventh review read that rule (0 P0, 0 P1, one P2, five P3). What was owed to several CPUs went out
+one interrupt after another, and each of them had been noted as called long before: stopped at the first,
+the caller left the others asleep and passed over by everybody, which is the very thing that this section
+is about. One write to the interrupt controller calls all of them. Two of the small ones were in my
+tests. One was green with its rule taken out, for the tick sent what was owed; the other would have hung
+the suite instead of failing.
+
+**Checked:** over the last form of the rule on calls (2a0ca7360) the suite on the Pi, 3,601 of 3,605
+with four skips. Before
+a deadline could be served by another CPU (520578495) twenty-seven planted faults were each red in its
+own test, and TLC held both models in every state. The faults of the rules that came since, and the models as
+they are now, have not run yet. Nor has anything of this section on the Mac or on a board.
 
 ## 2026-12-31 -- corona: the kernel's four waiting changes on one line
 

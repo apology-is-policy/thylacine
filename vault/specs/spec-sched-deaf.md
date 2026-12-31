@@ -63,7 +63,7 @@ own; what they said cannot be said of a note that is the peer's.
 CPU's own queue. `called` is `CpuSched.called`, as an age in three steps. `Takes` is
 `take_over`. `Come` is the called CPU's `sched()` with its `try_steal`, which asks every
 queue, and `Rest` its next park with `mark_idle`. `Wake` is `select_idle_target` with any choice
-it could make. `Serve` is `serve_late_deadlines`, whose note goes over any call of later than that. `Turn` is the busy CPU's own slice ([[spec-sched-slice]]). That a call never
+it could make. `Serve` is `note_late_peers`, whose note goes over any call of later than that, and `serve_late_peers`. `Turn` is the busy CPU's own slice ([[spec-sched-slice]]). That a call never
 outlives its interrupt is [[spec-sched-call]]'s.
 
 A thread that a deaf CPU runs, as its current, is in no queue and is not modelled: no

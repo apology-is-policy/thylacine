@@ -1588,7 +1588,7 @@ These are familiar to anyone who's read Plan 9 kernel source. Underneath, they m
 
 `tsleep` is `sleep` with a deadline: the waiter wakes on `wakeup`, on its condition becoming true, or when the deadline passes — the return value distinguishes a timeout from a condition wake. It is the primitive behind every bounded kernel wait: a `/srv` client blocked on a possibly-hung 9P server (CORVUS-DESIGN.md §6.2), `poll` / `select` timeouts, `futex` with a timeout. Plain `sleep` is `tsleep` with no deadline. Lands at P5-tsleep.
 
-**Timer bases.** Every thread inside a deadlined `tsleep` is linked on one CPU's `struct TimerBase`, sorted by deadline, and that CPU's tick expires the base's head (the shape of Plan 9's `portclock.c` and Linux's hrtimer bases). A deadline that is more than 2 ms past was let pass by a CPU that its host does not run, and any other that is awake serves it then, at its tick or at the end of its sleep (`serve_late_deadlines`; `docs/TICKLESS-IDLE.md` 9.12). It tries that base's lock and the Rendez's, and waits for neither. The base's lock is let go before the wake, on a CPU's own base too: `Rendez.lock` alone keeps the sleeper in `tsleep` then. Every wake lets go of that one too before it readies the thread, for `ready` may send an interrupt, where a host may stop the waker's CPU, and the thread needs the lock to leave its sleep. In between it is RUNNABLE, in no queue, and the waker's alone, which has IRQs masked. **A wake takes no timer lock:** `wakeup` and the death and note wakers take `Rendez.lock` alone, so a wake leaves its sleeper's entry on the base, and the sleeper takes the entry off on its way out of `tsleep`, before it clears `rendez_blocked_on`. That is what keeps an entry's Rendez valid under the base's lock: the owner cannot leave `tsleep`, and so cannot end the Rendez's life, without passing through that lock or `Rendez.lock`. A stale entry is harmless: the tick unlinks it under `Rendez.lock` and re-checks SLEEPING there, so it wakes nothing. A sleeper links on the CPU it runs on, with IRQs masked until it has switched out, so its own base's tick cannot find it mid-switch, and another CPU passes it over by its `on_cpu`; a secondary whose tick is not armed yet links on cpu0's and kicks cpu0. At most one base's lock is held at a time. `specs/tsleep.tla`.
+**Timer bases.** Every thread inside a deadlined `tsleep` is linked on one CPU's `struct TimerBase`, sorted by deadline, and that CPU's tick expires the base's head (the shape of Plan 9's `portclock.c` and Linux's hrtimer bases). A deadline that is more than 2 ms past was let pass by a CPU that its host does not run, and any other that is awake serves it then, at its tick or at the end of its sleep (`serve_late_peers`; `docs/TICKLESS-IDLE.md` 9.12). It tries that base's lock and the Rendez's, and waits for neither. The base's lock is let go before the wake, on a CPU's own base too: `Rendez.lock` alone keeps the sleeper in `tsleep` then. Every wake lets go of that one too before it readies the thread, which needs the lock to leave its sleep; the interrupt to the CPU that is to run it goes out when the waker holds no lock at all (section 8.11). In between it is RUNNABLE, in no queue, and the waker's alone, which has IRQs masked. **A wake takes no timer lock:** `wakeup` and the death and note wakers take `Rendez.lock` alone, so a wake leaves its sleeper's entry on the base, and the sleeper takes the entry off on its way out of `tsleep`, before it clears `rendez_blocked_on`. That is what keeps an entry's Rendez valid under the base's lock: the owner cannot leave `tsleep`, and so cannot end the Rendez's life, without passing through that lock or `Rendez.lock`. A stale entry is harmless: the tick unlinks it under `Rendez.lock` and re-checks SLEEPING there, so it wakes nothing. A sleeper links on the CPU it runs on, with IRQs masked until it has switched out, so its own base's tick cannot find it mid-switch, and another CPU passes it over by its `on_cpu`; a secondary whose tick is not armed yet links on cpu0's and kicks cpu0. At most one base's lock is held at a time. `specs/tsleep.tla`.
 
 #### 8.8.1 Death-interruptible sleep (universal Eintr) — task #811
 
@@ -2323,6 +2323,21 @@ exposed by the parallel on-device `go build` on the shared dev9p client's
 `c->lock`; latent on every lock shared between a preemptible context and
 syscall paths). The authoritative statement is the comment at
 `kernel/include/thylacine/spinlock.h`, beside the code it justifies.
+
+The count also says when a CPU may call another (2026-12-31). In a guest the
+interrupt that does it is a way out to the host, which may run something else
+then, and every lock that the caller holds is held for as long, while the thread
+that it has just woken wants one of them. So the scheduler's calls all go through
+`sched_call_cpus`: a thread that holds a lock owes the call (`Thread.calls_owed`),
+and its last `spin_unlock` sends it, behind the release and before the count
+drops, so nothing switches it out while it owes one. What it owes to several CPUs
+is one interrupt. A caller that waits for
+another CPU with a lock held sends first (`spin_waits`, in `spin_lock`'s own wait
+too), for the CPU that it waits for may need the one that is owed the call. An
+interrupt handler counts from what the interrupted code held
+(`Thread.irq_locks`) and leaves nothing owed; a tick sends what that code owes too,
+which bounds a long hold. No call is made under `sched()`'s
+raw lock, which the count does not see. `docs/TICKLESS-IDLE.md` 9.12.
 
 The count is per-THREAD, not per-CPU: it must travel with the thread across a
 migration (a per-CPU slot has an unfixable mid-increment preempt+migrate tear

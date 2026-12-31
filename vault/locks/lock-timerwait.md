@@ -18,7 +18,7 @@ Position: below [[lock-wait]], above [[lock-rendez]].
     lock-proc-table -> lock-wait -> lock-timerwait -> lock-rendez -> lock-runq
 
 The tick enters the chain here, and so does another CPU that serves what this
-one has let pass by over 2 ms (`serve_late_deadlines`). That one **tries** this
+one has let pass by over 2 ms (`serve_late_peers`). That one **tries** this
 lock and the Rendez's and waits for neither: the holder may be the CPU that its
 host does not run. **A wake does not take this lock at
 all**: `wakeup` and the death and note wakers take [[lock-rendez]] alone,
@@ -52,8 +52,7 @@ cpu0 at its 4 ms backstop.
   the wake**, so a burst of simultaneous timeouts cannot stall a sleeper
   leaving this base behind one long hold (the P5-tsleep F6 fix). The wake
   has the Rendez's lock alone, and lets go of that too before `ready()`,
-  which takes a run-queue lock and sends an IPI, where a host may stop the
-  CPU. Under this lock the base's own CPU, come at last, would wait for that
+  which takes a run-queue lock. Under this lock the base's own CPU, come at last, would wait for that
   when another one serves it (S29-845,
   `scheduler.a_long_past_deadline_is_anybodys`).
 - The full registration in `tsleep`, with [[lock-wait]] above and

@@ -263,8 +263,8 @@ kept in its own record, as two times. `called` is when another CPU first called 
 marking, and `ran` its last tick or the end of its last sleep. `note_call` writes the one, for
 whoever is about to send the IPI: `ready_on` with a thread for it, in the hold of its queue's
 lock, or `sched_notify_idle_peer` with work elsewhere (`first_call`: only for one that is marked).
-IRQs are masked from the note to the IPI (`send_call`), whoever calls: else a switch in between
-would leave that CPU asleep and passed over until the caller runs again.
+From the note to the IPI IRQs are masked, or the caller holds a lock and owes it (`send_call`): else a
+switch in between would leave that CPU asleep and passed over until the caller runs again.
 Only `mark_idle` clears it, in the same step as it sets `idle_in_wfi`, and the looks at the
 queues come behind that. So a CPU that sleeps and was called has an IPI on its way
 ([[spec-sched-call]]), and it is not called again: a deaf one costs one IPI, and the word goes to
@@ -301,15 +301,16 @@ reviews found a memory there that outlived what it was about.
 is queued behind that, or on a CPU stopped between the end of its sleep and its look, while
 no idle CPU hears; and what lies behind a lock that such a CPU holds.
 
-**Its deadlines are served by whoever is awake** (S29-845). `serve_late_deadlines` reads one word
+**Its deadlines are served by whoever is awake** (S29-845). `note_late_peers` reads one word
 of each other CPU's timer base, `earliest`, and where that is more than `SCHED_LATE_NS` (2 ms) past
-expires the base in that CPU's place. It runs in `timerwait_tick`, at every tick and at the end of an
+`serve_late_peers` expires the base in that CPU's place. They run in `timerwait_tick`, at every tick and at the end of an
 idle CPU's sleep, so it wakes nobody for itself. First it notes every late CPU
 as called, dated back by those 2 ms so that it counts as staying away at once, and sends the
 interrupt. One that somebody called since is dated back all the same (`note_called_before`): its timer
 had called it before. With the notes behind the wakes a sleeper would be placed on that same idle CPU,
-or on another that is as late. The locks of the base and of the Rendez are tried, never waited for,
-and neither is held over the `ready()`, which may stop at its interrupt ([[sub-kernel-rendez]]).
+or on another that is as late. Then it wakes its own sleepers and theirs, and the interrupts go out
+last, for the whole look counts as a lock held (`spin_preempt_inc`). The locks of the base and of the
+Rendez are tried, never waited for, and neither is held over the `ready()` ([[sub-kernel-rendez]]).
 From C8b (2026-11-03, one base for each CPU) until then a sleeper with every other CPU
 computing was a hostage: its CPU served it 130 to 190 ms late, came, was the only idle one, and got
 it back. `scheduler.a_long_past_deadline_is_anybodys`, `a_busy_cpu_serves_a_long_past_deadline`,
