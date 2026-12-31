@@ -1406,9 +1406,13 @@ both directions (`struct rw_run`):
   a write of 64 KiB over a session of 8 KiB messages is nine steps. Until 2026-12-31 each
   of them staged all that was left again: 4.5 times the bytes, copied in and, since freed
   pages are wiped ([[sub-kernel-mm-phys]]), wiped again behind each step. A pipe and a
-  conversation's file loop inside their Dev and never had it. A stop ends the use of the
-  stage early: the block goes back before the call parks, and what is left is staged again
-  behind it (`sys_prw.a_long_write_is_staged_once`).
+  conversation's file loop inside their Dev and never had it. A stop between two steps ends
+  the use of the stage early: the block goes back before the call parks, and what is left is
+  staged again behind it (`sys_prw.a_long_write_is_staged_once`). A call of more than a stage
+  asks its Dev no oftener than before: the end of a stage that is less than the Dev took last
+  goes with what is behind it, or each stage would end in a small message of its own, which
+  with messages of nearly 128 KiB is every second one (`vivarium.a_vector_is_one_transfer`
+  counts them).
 - A stage holds `SYS_RW_MAX` (128 KiB) at most, and to or from a conversation
   `SYS_RW_CONV`: its largest datagram behind the header, and a byte more for netd to
   refuse. A long stream write to netd therefore goes in steps of 32 KiB, every one

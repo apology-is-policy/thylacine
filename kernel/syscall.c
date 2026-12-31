@@ -2257,14 +2257,18 @@ static bool rw_run_on(struct rw_run *r, u64 n, u64 asked) {
 // server with a small message takes little at a time, and staging the rest for each would
 // copy a long write many times over. The caller judged the range or the vector.
 //
-// `*on`: whether the call goes on behind this. A stop ends it early with the call going
-// on: a stopped Proc is to hold no stage.
+// `left` is all that the call has yet to write. An end of the stage that is less than the
+// Dev took last is staged again with what is behind it: it would be a message by itself,
+// one more for each stage, and a round trip costs more than the copy.
+//
+// `*on`: whether the call goes on behind this. A stop between two steps ends it early
+// with the call going on, for the caller parks for that and is to hold no stage then.
 //
 // With no room for a stage the transfer goes on with what the frame holds, as a
 // file's may end early; that is a short step, and with O_NONBLOCK the answer. A
 // message's may not (spoor_keeps_messages), so that one is refused.
 static s64 spoor_write_staged(struct Proc *p, struct rw_run *r, const struct sys_user *u,
-                              u64 len, bool *on) {
+                              u64 len, u64 left, bool *on) {
     struct Thread *t = current_thread();
     const u64 asked = len;
     u8 frame[SYS_RW_STACK];
@@ -2288,7 +2292,8 @@ static s64 spoor_write_staged(struct Proc *p, struct rw_run *r, const struct sys
             *on = n > 0 && rw_run_on(r, (u64)n, asked - done);
             if (n > 0) done += (u64)n;
             sched_yield_if_asked();
-        } while (*on && done < len && !thread_stop_requested(t) && !thread_die_pending(t));
+        } while (*on && done < len && (len == left || len - done >= (u64)n) &&
+                 !thread_stop_requested(t) && !thread_die_pending(t));
     }
     sys_stage_drop(p, &st);
     return done > 0 ? (s64)done : n;
@@ -2361,7 +2366,7 @@ static s64 spoor_rw_user(struct Proc *p, struct rw_file f, struct sys_user u, u6
     do {
         u64  step = (total - done < most) ? total - done : most;
         bool on;
-        n = write ? spoor_write_staged(p, &r, &u, step, &on)
+        n = write ? spoor_write_staged(p, &r, &u, step, total - done, &on)
                   : spoor_read_staged(p, f, &u, step, r.positioned, r.off);
         if (n <= 0) break;
         done   += (u64)n;
