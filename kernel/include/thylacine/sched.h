@@ -171,9 +171,10 @@ void timer_base_unlock_for_test(irq_state_t s);
 // run. A CPU that has a tick is one late at most, and one that sleeps is woken for it.
 #define SCHED_LATE_NS (2ull * 1000ull * 1000ull)
 
-// An idle CPU that was called comes within microseconds. One that has not after this long
-// stays away. Less than a tick, so that a tick knows about those that the one before called.
-#define SCHED_CALL_NS (750ull * 1000ull)
+// An idle CPU that was called comes within microseconds, under HVF after a deep sleep within
+// 0.85 ms. One that has not after this long stays away. Less than a tick, and two of those are
+// never closer, so that a tick knows about those that the one before called.
+#define SCHED_CALL_NS (900ull * 1000ull)
 
 // A CPU that finds nothing to run sleeps longer each time, twice as long as the
 // last, up to 4 ms << this = 128 ms.
@@ -426,6 +427,8 @@ struct Thread *sched_steal_for_test(bool late);  // what it would take from a pe
 void sched_set_need_resched_for_test(unsigned cpu);   // #360 gate test
 void sched_capacity_override_for_test(const u32 *caps, unsigned n);
 bool sched_notify_enabled_for_test(void);
+bool sched_queued_on_for_test(unsigned cpu, struct Thread *t);  // in that CPU's tree; may be over at once
+u32  sched_calls_open_for_test(void);       // calls so far whose IPI went out with IRQs unmasked
 #endif /* KERNEL_TESTS */
 
 // #361 (audit-360 F2): extinction tail of the EL0-return preempt-count leak

@@ -519,13 +519,29 @@ static bool marked_idle(const struct CpuSched *cs) {
     return __atomic_load_n(&cs->idle_in_wfi, __ATOMIC_ACQUIRE);
 }
 
-// Whoever is about to send an idle CPU an interrupt notes that there first. True if nobody
-// had called it since it marked itself idle.
-static bool first_call(struct CpuSched *cs, u64 now) {
+// Whoever is about to send a CPU an interrupt notes that there first, and masks IRQs until
+// it is sent (send_call): a switch in between would leave that CPU asleep and passed over
+// until the caller runs again. True if nobody had called it since it marked itself idle.
+static bool note_call(struct CpuSched *cs, u64 now) {
     u64 none = 0;
-    return marked_idle(cs) &&
-           __atomic_compare_exchange_n(&cs->called, &none, now, false,
+    return __atomic_compare_exchange_n(&cs->called, &none, now, false,
                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+
+static bool first_call(struct CpuSched *cs, u64 now) {
+    return marked_idle(cs) && note_call(cs, now);
+}
+
+#ifdef KERNEL_TESTS
+static u32 g_calls_open;
+u32 sched_calls_open_for_test(void) { return __atomic_load_n(&g_calls_open, __ATOMIC_RELAXED); }
+#endif
+
+static void send_call(unsigned cpu) {
+#ifdef KERNEL_TESTS
+    if (!irqs_masked()) __atomic_fetch_add(&g_calls_open, 1u, __ATOMIC_RELAXED);
+#endif
+    (void)gic_send_ipi(cpu, IPI_RESCHED);
 }
 
 // It was called, and that is a while ago. Another CPU may have written the time behind `now`.
@@ -826,6 +842,10 @@ void bootcpu_idle_main(void) {
 static bool in_run_tree(struct CpuSched *cs, struct Thread *t) {
     return __atomic_load_n(&t->run_tree_owner, __ATOMIC_RELAXED) == cs;
 }
+
+bool sched_queued_on_for_test(unsigned cpu, struct Thread *t) {
+    return cpu < DTB_MAX_CPUS && in_run_tree(&g_cpu_sched[cpu], t);
+}
 #endif
 
 // Bring `t`'s time up to `now`: what it ran since it was last stamped goes to
@@ -979,10 +999,10 @@ bool sched_notify_enabled_for_test(void) {
 #endif
 
 // P3-G: pick an idle peer CPU (one currently halted in WFI, identified by
-// cs->idle_in_wfi) and send it IPI_RESCHED to wake it. Returns true if an
-// IPI was sent, false if no peer was in WFI.
+// cs->idle_in_wfi) that nobody has called yet, and send it IPI_RESCHED to wake
+// it. Returns true if an IPI was sent, false if there is no such peer.
 //
-// Walks `g_cpu_sched[i]` for i ≠ self; first peer with `idle_in_wfi==true`
+// Walks `g_cpu_sched[i]` for i ≠ self; the first such peer
 // wins. Stops on first send — only one peer needs to wake to run try_steal.
 // Multiple-peer wakes would be a thundering herd (all wake, all try_steal,
 // only one gets the work).
@@ -1023,16 +1043,15 @@ static bool sched_notify_idle_peer(u64 now) {
         // IPI's handler runs there as a no-op, and its next marking forgets the call.
         // gic_send_ipi returns false on an out-of-range CPU idx, which can't happen here.
         told = first_call(&g_cpu_sched[i], now);
-        if (told) (void)gic_send_ipi(i, IPI_RESCHED);
+        if (told) send_call(i);
     }
     spin_unlock_irqrestore(NULL, s);
     return told;
 }
 
-// HMP foundation (#864, ARCH §8.4.3): targeted cross-CPU placement notify --
-// the PROMPTNESS half. The CORRECTNESS half is ready_on's `need_resched_set`
-// (#866 F1): that is what makes the target actually reschedule + consider the
-// just-placed thread at its next preempt_check_irq. This IPI just makes it
+// An IPI for one CPU that is to act on what it runs: sched_kick_thread and tsleep.
+// A thread placed on another CPU is announced by ready_on itself, which notes the call
+// first (send_call). This IPI just makes it
 // PROMPT: it traps a target running in EL1/EL0 into the kernel immediately
 // (Linux's kick_process) rather than waiting up to a slice for the next timer
 // tick; for an idle target it exits WFI. The sibling sched_notify_idle_peer
@@ -1122,10 +1141,8 @@ void ready_on(unsigned target_cpu, struct Thread *t) {
     // CPU identity, exactly the sched() #104 bug class: a migration between this
     // read and the run-tree-lock acquire would enqueue `t` onto -- and poke -- the
     // WRONG CPU's slot. Mask-only form (spin_lock_irqsave(NULL)); `s` restored at
-    // the unlock below. (Sound even pre-fix because every live caller already masks
-    // -- wakeup holds r->lock irqsave, the SVC spawners are hardware-
-    // masked -- but a future IRQ-enabled kthread caller would reintroduce it;
-    // mask-first closes the class rather than rely on an unstated precondition.)
+    // the end. (Not every caller masks: wakeup holds r->lock irqsave, but a syscall
+    // body and a kernel thread such as 9p_attach.c's closer run with IRQs on.)
     irq_state_t s = spin_lock_irqsave(NULL);
     unsigned self = smp_cpu_idx_self();
     // #866 F4: a clean extinction (not an OOB g_cpu_sched[] access) if THIS CPU's
@@ -1160,10 +1177,12 @@ void ready_on(unsigned target_cpu, struct Thread *t) {
     insert_sorted(cs, t);
 
     // Another CPU is called in the same hold, so that whoever finds the thread there knows
-    // since when it waits. A pinned thread can run nowhere else, and a parked secondary has
-    // no tick in the test phase, so for one the IPI is correctness and is not gated.
+    // since when it waits. Also when its sleep has just ended by itself, and it has not looked
+    // yet: this CPU may be late, and leaves the thread there (try_steal). A pinned thread can
+    // run nowhere else, and a parked secondary has no tick in the test phase, so for one the
+    // IPI is correctness and is not gated.
     bool calls = target_cpu != self && (pinned || g_sched_notify_enabled);
-    if (calls) (void)first_call(cs, timer_now_ns());
+    if (calls) (void)note_call(cs, timer_now_ns());
 
     // Wake-preemption (RW-11 SA-1b): if the just-enqueued thread outranks the
     // thread currently on THIS CPU, request a reschedule so it is served at the
@@ -1179,10 +1198,10 @@ void ready_on(unsigned target_cpu, struct Thread *t) {
                         sched_should_preempt_on_wake(cs, t);
     if (preempt_self) need_resched_set(self);
 
-    spin_unlock_irqrestore(&cs->lock, s);
+    spin_unlock(&cs->lock);
 
     // Wake the right CPU, AFTER releasing the lock so its IPI handler doesn't
-    // contend on it. Local placement -> wake an idle peer to steal (the pre-
+    // contend on it, and with IRQs masked still. Local placement -> wake an idle peer to steal (the pre-
     // #864 path; maps to scheduler.tla NotifyWFIPeer), unless this CPU was at
     // rest and takes the thread itself. Cross-CPU placement ->
     // make the target reschedule + consider the placed thread.
@@ -1198,8 +1217,9 @@ void ready_on(unsigned target_cpu, struct Thread *t) {
         // suppressed during tests). The IPI is the PROMPTNESS half: it traps the target
         // in NOW rather than at the next tick.
         need_resched_set(target_cpu);
-        if (calls) (void)gic_send_ipi(target_cpu, IPI_RESCHED);
+        if (calls) send_call(target_cpu);
     }
+    spin_unlock_irqrestore(NULL, s);
 }
 
 void ready(struct Thread *t) {
@@ -3063,11 +3083,12 @@ void sched_idle_park(bool tickless) {
     // (the #33 yield predicate); loop until our own non-idle bands are
     // empty. A peer's concurrent insert into our tree is NOT this race --
     // a peer that places ONTO us IPIs unconditionally (ready_on's
-    // cross-CPU tail: need_resched_set + sched_notify_cpu -- NOT gated on
+    // cross-CPU tail: need_resched_set + send_call -- NOT gated on
     // idle_in_wfi; do not "optimize" that gate in), and a peer that
     // places locally reads idle_in_wfi (set above, register-then-observe)
-    // and kicks us via sched_notify_idle_peer -- either way the WFI takes
-    // the IPI pended (I-9).
+    // and kicks us via sched_notify_idle_peer, unless somebody has called us
+    // since we set it, whose IPI is on its way -- in each case the WFI takes
+    // an IPI pended (I-9; specs/sched_call.tla).
     // The deferred park is a stutter on sched_tickless.tla's Park action;
     // NoLostWake / ParkedImpliesRegistered are untouched.
     // Newidle pull: nor over a PEER's stealable backlog. A CPU whose real
@@ -3258,7 +3279,7 @@ static struct peer_look look_at_peers(unsigned self, u64 now) {
         if (idle) l.idle |= 1u << i;
         if (idle && away) l.away |= 1u << i;
         if (queued && away) waits |= 1u << i;
-        if (queued && idle && first_call(peer, now)) (void)gic_send_ipi(i, IPI_RESCHED);
+        if (queued && idle && first_call(peer, now)) send_call(i);
     }
     if (!l.idle) waits = 0;
     for (unsigned i = 0; waits >> i; i++)

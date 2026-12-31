@@ -145,14 +145,16 @@ iteration and the stays-idle no-switch case), and **`sched()` sets it to
 away to stolen work no longer advertises itself as idle — the bug both
 review prosecutors found independently).
 
-**Two notify paths, deliberately different.** `sched_notify_idle_peer`
-picks *any* peer announcing idle and stops on the first send — one peer
-waking to steal is enough, and waking several is a thundering herd where
-only one gets the work. `sched_notify_cpu` targets a *specific* CPU, and
-is the promptness half of a cross-CPU placement. Both are gated by
-`g_sched_notify_enabled` so the test phase stays UP-like; the
-`need_resched_set` that accompanies the targeted one is **not** gated,
-because it is the correctness half.
+**Three notify paths, deliberately different.** `sched_notify_idle_peer`
+picks *any* peer announcing idle that nobody has called yet and stops on
+the first send — one peer waking to steal is enough, and waking several
+is a thundering herd where only one gets the work. `ready_on` calls the
+CPU that it placed a thread on; its IPI is the promptness half of the
+placement, and the `need_resched_set` beside it, which no gate holds back,
+the correctness half. `sched_notify_cpu` is for a CPU that is to act on the
+thread it runs (`sched_kick_thread`, `tsleep`). All three are gated by
+`g_sched_notify_enabled` so the test phase stays UP-like, a pinned thread's
+placement apart.
 
 **Push-complete placement (TI-4b).** In production, `select_target_cpu`
 prefers an *idle* peer for a waking thread — `select_idle_target` rotates
@@ -258,9 +260,11 @@ on a CPU is work only that CPU can run.
 **A CPU that does not come** (S29-834, S29-841). A virtual CPU that its host does not run takes
 no IPI, stays marked idle if it was, and has no tick of its own. What the others know of it is
 kept in its own record, as two times. `called` is when another CPU first called it since its
-marking, and `ran` its last tick or the end of its last sleep. `first_call` writes the one, for
+marking, and `ran` its last tick or the end of its last sleep. `note_call` writes the one, for
 whoever is about to send the IPI: `ready_on` with a thread for it, in the hold of its queue's
-lock, or `sched_notify_idle_peer` with work elsewhere, with IRQs masked from the note to the IPI.
+lock, or `sched_notify_idle_peer` with work elsewhere (`first_call`: only for one that is marked).
+IRQs are masked from the note to the IPI (`send_call`), whoever calls: else a switch in between
+would leave that CPU asleep and passed over until the caller runs again.
 Only `mark_idle` clears it, in the same step as it sets `idle_in_wfi`, and the looks at the
 queues come behind that. So a CPU that sleeps and was called has an IPI on its way
 ([[spec-sched-call]]), and it is not called again: a deaf one costs one IPI, and the word goes to
@@ -268,7 +272,7 @@ another. A note that is made while the CPU goes to work is stale until its next 
 read as an age alone, where that does no harm.
 
 A tick asks about more than its own queue. `look_at_peers` names the peers that hold work
-another could take and were called over `SCHED_CALL_NS` (0.75 ms) ago, or are busy and have had
+another could take and were called over `SCHED_CALL_NS` (0.9 ms) ago, or are busy and have had
 no tick for `SCHED_LATE_NS` (2 ms). Then an idle CPU is called, whose `try_steal` asks every
 queue. That covers a thread placed on the deaf CPU, and one queued behind the thread that it
 runs. While any CPU runs a thread, the re-poll of a sleeping one finds nothing that a tick does

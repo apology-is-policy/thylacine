@@ -44,12 +44,16 @@ which sees the mark reads no call from before it and passes nobody over for that
 ## Impl correspondence
 
 `Mark1` and `Mark2` are `mark_idle`, `LookOwn` to `Wake` are `sched_idle_park`. `Place` is `ready_on` on
-another CPU: the insert and `first_call` in one hold ([[lock-runq]]), the interrupt behind it.
+another CPU: the insert and `note_call` in one hold ([[lock-runq]]), the interrupt behind it.
 `Queue`, `Call` and `Send` are `ready_on` on its own CPU, or a tick, and
 `sched_notify_idle_peer`. `Take` is `steal_from`.
 
 "About to send" lasts as long as the host stops that CPU there; the kernel's own switches
-cannot come between, for IRQs are masked.
+cannot come between, for IRQs are masked from the note to the interrupt, also where the caller
+has them on. The model could not tell: it asks for no progress of the caller.
+
+A look that misses is left out: another CPU holds that queue's lock, or a late CPU passes over one
+that was called just now. The next tick of the CPU that has the queue mends that.
 
 ## Gate
 

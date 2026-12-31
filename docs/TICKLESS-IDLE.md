@@ -726,9 +726,10 @@ end of its last sleep. Whoever calls an idle CPU, because it placed a thread the
 work of its own, writes `called` and then sends the interrupt. Only the marking clears it,
 and that comes before the CPU looks at the queues. So a CPU that sleeps and was called has
 an interrupt on its way (`specs/sched_call.tla`), and two things follow. Nobody has to call
-it again, so the next one who has work calls another. And once the call is three quarters of
-a millisecond old (`SCHED_CALL_NS`) that CPU does not come, for one that its host runs is
-there within microseconds.
+it again, so the next one who has work calls another. And once the call is 0.9 ms old
+(`SCHED_CALL_NS`) that CPU does not come, for one that its host runs is there within
+microseconds, and under HVF within 0.85 ms when it slept long (9.8). Ticks are at least 1 ms
+apart, so each one can tell for those that the last one called.
 
 The tick of every CPU that runs a thread asks this of its peers. An idle one that was called
 a while ago, or a busy one that has had no tick for 2 ms (`SCHED_LATE_NS`), is late if its
@@ -746,7 +747,9 @@ thread there. Two rules end that:
   `take_over`). There it gets its turn. With several such queues it takes one at each tick, so
   that others which are busy get their share.
 
-With N CPUs the word reaches one that hears by tick N - 1. With none that hears the thread
+With N CPUs the word reaches one that hears by tick N - 1, and by tick N if the thread waits
+behind another that its CPU was running: that one counts as late only when it has had no tick
+for 2 ms. With none that hears the thread
 is in the busy CPU's queue by tick N, and one tick later for each other thread that waits so
 (`specs/sched_deaf.tla`). Those ticks need not follow one another: a busy CPU that its own
 host stops now and then goes on where it was. On one that is run, with four CPUs, they are
@@ -788,7 +791,9 @@ more there.
   it then stays on the CPU that comes late.
 - A CPU that was called, while the host stops the one that called it between the note and the
   interrupt. Others pass it over, and it sleeps on until that one runs again or its own next
-  look.
+  look. (The kernel itself does not switch there: IRQs are masked from the one to the other.)
+- The queue of a CPU that was stopped while it held the lock of that queue. Nobody can look into
+  it, and whoever places a thread there waits for the lock.
 
 Measured on the Pi (KVM, four CPUs of four cores): a thread that sleeps 1 ms a thousand
 times beside one and beside two computing threads (`cpubench latency`), and how late it

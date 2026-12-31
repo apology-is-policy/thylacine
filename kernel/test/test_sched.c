@@ -907,10 +907,11 @@ static u32 deaf_other_kicks(void) {
 }
 
 // CPU 1 deaf, the others parked, and a thread queued on `on`: does an idle CPU come for it
-// while this one is busy? A `pinned` one it could not take, and must not be woken for.
-static void with_a_deaf_peer(bool says_idle, unsigned on, bool pinned, const char *lost) {
-    if (!test_requires(smp_cpu_count() >= 3, "thylacine.smp", 0, true, "fewer than three CPUs are online"))
-        return;
+// while this one is busy? A `pinned` one it could not take, and must not be woken for. When
+// the host stops the others too, this CPU takes the thread and cannot run it: that asks
+// nothing, and there is another try, unless it was the `last`.
+static bool g_df_again;
+static void deaf_peer_try(bool says_idle, unsigned on, bool pinned, const char *lost, bool last) {
     g_df_ran = g_df_while_deaf = 0;
     g_df_cpu = DTB_MAX_CPUS;
     struct Thread *t = pinned ? sched_test_kthread(deaf_waiter_thread) : test_kthread_create(deaf_waiter_thread);
@@ -932,7 +933,11 @@ static void with_a_deaf_peer(bool says_idle, unsigned on, bool pinned, const cha
     sched_set_notify_enabled(true);
     spin_unlock_irqrestore(NULL, s);
     int ticks = pinned ? 20 : 1000;     // the second is spent only on a miss
-    for (int i = 0; i < ticks && !__atomic_load_n(&g_df_ran, __ATOMIC_ACQUIRE); i++) timer_busy_wait_ticks(1);
+    bool here = false;
+    for (int i = 0; i < ticks && !here && !__atomic_load_n(&g_df_ran, __ATOMIC_ACQUIRE); i++) {
+        timer_busy_wait_ticks(1);
+        here = on != 0u && sched_queued_on_for_test(0, t);
+    }
     sched_set_notify_enabled(false);
     kicks = deaf_other_kicks() - kicks;
     bool ran = __atomic_load_n(&g_df_ran, __ATOMIC_ACQUIRE);
@@ -941,6 +946,8 @@ static void with_a_deaf_peer(bool says_idle, unsigned on, bool pinned, const cha
 
     bool t_done = np_wait_terminal(t, &g_df_ran);
     if (t_done) thread_free(t);
+    g_df_again = here && t_done && d_done && !last;
+    if (g_df_again) return;
     TEST_ASSERT(deaf, "premise: CPU 1 was deaf, and counted as idle if it said so");
     TEST_ASSERT(d_done && t_done, "control: both threads ended once CPU 1 was let go");
     TEST_ASSERT(!before, "control: a deaf peer with nothing queued is not late");
@@ -953,6 +960,16 @@ static void with_a_deaf_peer(bool says_idle, unsigned on, bool pinned, const cha
     }
     TEST_ASSERT(ran && g_df_while_deaf, lost);
     TEST_ASSERT(g_df_cpu >= 2u, "and it was an idle peer that came for it");
+}
+
+static void with_a_deaf_peer(bool says_idle, unsigned on, bool pinned, const char *lost) {
+    if (!test_requires(smp_cpu_count() >= 3, "thylacine.smp", 0, true, "fewer than three CPUs are online"))
+        return;
+    int tries = 0;
+    do {
+        g_df_again = false;
+        deaf_peer_try(says_idle, on, pinned, lost, ++tries == 3);
+    } while (g_df_again);
 }
 
 // scheduler.a_deaf_peer_keeps_no_kick -- a thread queued behind the one that runs here.
@@ -1219,8 +1236,12 @@ void test_sched_a_late_cpu_takes_nothing_back(void) {
     spin_preempt_inc();
     bool deaf = deafen(1u << 1, 1u << 1);
     irq_state_t s = spin_lock_irqsave(NULL);
-    ready_on(1, t);
     sched_say_idle_for_test(1, false);
+    sched_seen_for_test(1, 0, timer_now_ns());
+    sched_set_notify_enabled(true);
+    ready_on(1, t);
+    sched_set_notify_enabled(false);
+    bool noted = sched_called_for_test(1) != 0u;
     sched_seen_for_test(1, timer_now_ns() + 10ull * 1000 * 1000 * 1000, timer_now_ns());
     struct Thread *soon = sched_steal_for_test(true);
     sched_seen_for_test(1, 1, timer_now_ns());
@@ -1231,13 +1252,16 @@ void test_sched_a_late_cpu_takes_nothing_back(void) {
     bool t_done = np_wait_terminal(t, &g_df_ran);
     if (t_done) thread_free(t);
     TEST_ASSERT(deaf && d_done && t_done, "control: CPU 1 was deaf, and both threads ended");
+    TEST_ASSERT(noted, "a thread is placed on a CPU whose sleep has just ended, and no call is noted");
     TEST_ASSERT(soon == NULL, "a CPU that came late takes its sleeper back from one that is about to run it");
     TEST_ASSERT(later == t, "a CPU that came late leaves its sleeper with one that stays away");
 }
 
 // scheduler.a_cpu_that_comes_is_seen_to -- a thread placed on an idle CPU ends its sleep, and
 // it is seen to run before it runs that thread, which a tick would tell only later. When it
-// rests again nobody has called it. This CPU is seen by its ticks.
+// rests again nobody has called it. This CPU is seen by its ticks. It has IRQs on when it
+// readies the thread, and they are masked all the same from the note of the call to its IPI.
+// A round in which the host stopped the others, and this CPU took the thread, does not count.
 #define DS_ROUNDS 8u
 static volatile u64 g_ds_ran;
 static void ds_thread(void) {
@@ -1252,9 +1276,10 @@ static void ds_thread(void) {
 void test_sched_a_cpu_that_comes_is_seen_to(void) {
     if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
         return;
-    unsigned seen = 0, forgot = 0, rounds = 0;
-    bool ended = true;
-    for (; rounds < DS_ROUNDS && ended; rounds++) {
+    unsigned came = 0, seen = 0, forgot = 0;
+    bool ended = true, open = !irqs_masked();
+    u32 calls = sched_calls_open_for_test();
+    for (unsigned r = 0; r < DS_ROUNDS && ended; r++) {
         for (int i = 0; i < 100; i++)
             if (np_secondaries_in_wfi()) break;
         struct Thread *t = test_kthread_create(ds_thread);
@@ -1263,27 +1288,29 @@ void test_sched_a_cpu_that_comes_is_seen_to(void) {
             break;
         }
         g_df_ran = 0;
-        spin_preempt_inc();
         sched_set_notify_enabled(true);
         u64 at = timer_now_ns();
         ready(t);
         ended = np_wait_terminal(t, &g_df_ran);
         unsigned c = g_df_cpu;
-        for (int i = 0; ended && i < 200 && !(sched_idle_in_wfi(c) && !sched_called_for_test(c)); i++)
+        bool comes = ended && c != 0u;
+        for (int i = 0; comes && i < 200 && !(sched_idle_in_wfi(c) && !sched_called_for_test(c)); i++)
             timer_busy_wait_ticks(1);
-        forgot += ended && c != 0u && sched_idle_in_wfi(c) && !sched_called_for_test(c);
+        forgot += comes && sched_idle_in_wfi(c) && !sched_called_for_test(c);
         sched_set_notify_enabled(false);
-        spin_preempt_dec();
         if (!ended) break;
         thread_free(t);
-        seen += c != 0u && g_ds_ran >= at;
+        came += comes;
+        seen += comes && g_ds_ran >= at;
     }
     u64 before = timer_now_ns();
     timer_busy_wait_ticks(3);
     bool ticks = sched_ran_for_test(0) > before;
     TEST_ASSERT(ended, "control: every thread ran and ended");
-    TEST_EXPECT_EQ(forgot, rounds, "a CPU that came and rests again still counts as called");
-    TEST_ASSERT(seen > rounds / 2u, "a CPU whose sleep ended is not seen to run");
+    TEST_ASSERT(open && came != 0u, "premise: a CPU that was called with IRQs on ran a thread");
+    TEST_EXPECT_EQ(sched_calls_open_for_test(), calls, "IRQs were on between the note of a call and its IPI");
+    TEST_EXPECT_EQ(forgot, came, "a CPU that came and rests again still counts as called");
+    TEST_ASSERT(seen > came / 2u, "a CPU whose sleep ended is not seen to run");
     TEST_ASSERT(ticks, "a CPU that has ticks is not seen to run");
 }
 

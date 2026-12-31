@@ -91,12 +91,12 @@ Interrupt ==
     /\ pending' = FALSE
     /\ UNCHANGED <<pc, queue, others, marked, called, looking, sending>>
 
-\* In one hold of the sleeper's queue: the thread, and the note. The interrupt is sent in
-\* any case.
+\* In one hold of the sleeper's queue: the thread, and the note, marked or not. The interrupt
+\* is sent in any case.
 Place ==
     /\ queue < Most /\ sending < Most
     /\ queue' = queue + 1 /\ sending' = sending + 1
-    /\ called' = (called \/ (marked /\ ~BUGGY_NOTES_LATE))
+    /\ called' = (called \/ ~BUGGY_NOTES_LATE)
     /\ UNCHANGED <<pc, others, marked, pending, looking>>
 
 Queue ==

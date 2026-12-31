@@ -3001,17 +3001,22 @@ One CPU that goes to sleep, and peers that have work for it.
   looked, `"asleep"` is the WFI. IRQs are masked from `"half"` to `"asleep"`, so `pending` stays.
 - `Mark1`, `Mark2` ↔ `mark_idle`, at the head of the park and in `sched()` where the idle is
   picked; the thread that `Mark1` may queue is one whose slice ended (#363).
-- `Place` ↔ `ready_on`'s insert and `first_call` in one hold of the lock; the IPI behind the unlock is
-  sent whatever `first_call` said. `Queue`, `Call`, `Send` ↔ `ready_on` on the caller's own CPU or the
+- `Place` ↔ `ready_on`'s insert and `note_call` in one hold of the lock; the IPI behind the unlock is
+  sent whatever `note_call` said, and IRQs stay masked until it is. `Queue`, `Call`, `Send` ↔ `ready_on` on the caller's own CPU or the
   tick, `sched_notify_idle_peer`'s `first_call`, and its `gic_send_ipi`.
 - `Interrupt` ↔ the IPI's handler while the CPU runs a thread, or its idle between two parks: the note
   of that call stays until the next marking, and nobody has to act on it.
 - `Take` ↔ `steal_from` by any other CPU, which writes nothing of the sleeper's.
 
-Bug classes: `buggy_keeps` (the marking does not clear the note, `OnItsWay`), `buggy_clears_late` (it is
-cleared behind the looks, `NoLostWake`), `buggy_notes_late` (`first_call` behind the IPI, `OnItsWay`).
+Not modelled: a look that misses, because another CPU holds the lock of that queue or because a
+late CPU passes over one that was called just now (`try_steal`). `NoLostWake` does not hold for
+that sleep: the next tick of the CPU that has the queue calls again, or the re-poll finds it. And
+`sending` may last: the model asks for no progress of the caller, which its host may stop there.
 
-TLC (2026-12-31): `sched_call.cfg` holds, 1,287 distinct states.
+Bug classes: `buggy_keeps` (the marking does not clear the note, `OnItsWay`), `buggy_clears_late` (it is
+cleared behind the looks, `NoLostWake`), `buggy_notes_late` (the note behind the IPI, `OnItsWay`).
+
+TLC (2026-12-31): `sched_call.cfg` holds, 1,368 distinct states.
 
 ## sched_rebalance.tla — TI-4a (#304) spec; impl LANDED at TI-4c (#307)
 

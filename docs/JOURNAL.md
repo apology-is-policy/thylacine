@@ -96,9 +96,18 @@ writer of the idle mark, an interrupt sent under a lock and a model, with every 
 forgetting. The question that is left is small: a note of a call must not outlive its
 interrupt (`sched_call.tla`).
 
-**Checked:** the suite on the Pi, 3,579 of 3,583 with four skips, and eleven planted faults, each
-red in its own test, all over the first cure. What came behind the review is in the
-commits that follow.
+**A fourth review, of that form** (0 P0, 0 P1, one P2, six P3). The P2 was in the small question
+that was left: where a thread is placed, the note was made under the queue's lock, and the
+interrupts came on again before the call was sent. A kernel thread that readies another has them on,
+so a tick could switch it out just there, and the CPU it had called slept on, passed over by all.
+The comment beside it said that every caller masks. They are masked to the end now, and a counter in the
+test build finds any call that is sent otherwise. The note is also made for a CPU whose sleep has just
+ended by itself, so that a late one leaves the thread there. An idle CPU gets 0.9 ms to come,
+not 0.75: under HVF a long sleep takes 0.85 ms to end.
+
+**Checked:** the suite on the Pi, 3,591 of 3,595 with four skips, and twenty-five planted faults, each
+red in its own test, over the form that the fourth review saw; every state of both models by TLC. What
+ran over its cures is in the commits that follow.
 
 ## 2026-12-31 -- corona: the kernel's four waiting changes on one line
 
