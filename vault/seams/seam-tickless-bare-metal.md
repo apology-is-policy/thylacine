@@ -7,7 +7,7 @@ surface: [sub-kernel-sched-smp]
 opened-by: chg-2026-06-22-ti4-work-conservation
 tracker: "owed at Lazarus / RPi"
 created: 2026-08-01
-updated: 2026-08-01
+updated: 2026-12-31
 ---
 ## Owed
 
@@ -34,6 +34,10 @@ dev-boot cost. If it does *not* — if deep-park resume is slow on real
 hardware too — then the wake path needs re-examining rather than the
 backstop retuning, and the whole "the design is correct for the
 production target" conclusion has to be revisited.
+
+Since S29-454 the re-poll is adaptive in that way: 4 ms on a CPU that threads
+visit, up to 128 ms on one that nothing does (docs/TICKLESS-IDLE.md 9.10). The
+question to the hardware stays, for the latency of a deep park is what it costs.
 
 ## Why the finding is trusted meanwhile
 

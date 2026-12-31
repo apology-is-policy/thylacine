@@ -9,7 +9,7 @@ guarded-by: [inv-i8, inv-i17, inv-i21, inv-i44, inv-i48]
 validated-by: [spec-scheduler, spec-sched-slice, spec-sched-alpha, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -375,7 +375,8 @@ by `smp_cpu_idx_self()` (MPIDR.Aff0).
 | `prev_to_clear_on_cpu` | the `on_cpu` clear handoff — same |
 | `idle_in_wfi` | "this CPU's current is its idle"; read by peers |
 | `capacity` | normalized DTB capacity, `[0, 1024]`; write-once at boot |
-| `idle_ns`, `nctxt` | read-only telemetry (prowl, VIVARIUM) |
+| `idle_clock`, `nctxt` | read-only telemetry (prowl, VIVARIUM) |
+| `sleep` | how long the next idle park may last — [[sub-kernel-sched-smp]] |
 
 `g_cpu_space[]` (B-2e2) holds each CPU's last-installed address space, for
 `sched_sync_space`; written only by its own CPU with IRQs masked.
@@ -553,7 +554,7 @@ secondary mis-init. It is kept as a loud failure rather than deleted.
   kthread-shaped path; `proc.exit_tail_runs_to_its_end` fails without it.
 - **The park-commit re-check (#363).** `sched_idle_park` loops
   `while (cpu_has_queued_work(cs)) sched();` before arming and
-  parking. Deleting it re-opens a park of up to the tickless backstop
+  parking. Deleting it re-opens a park of up to the tickless re-poll
   over the CPU's *own* just-requeued thread — there is no IPI for a local
   self-requeue. The loop must stay deref-free and must not consume
   `need_resched`.
@@ -584,7 +585,7 @@ secondary mis-init. It is kept as a loud failure rather than deleted.
   runaway *does* reach, and the guard would stop discriminating — the
   reset's whole value is that a genuine runaway cannot reach the site.
 - Deliberately **not** prosecuted here: the telemetry counters
-  (`run_ns`, `nsched`, `nmigrations`, `last_cpu`, `idle_ns`, `nctxt`).
+  (`run_ns`, `nsched`, `nmigrations`, `last_cpu`, `idle_clock`, `nctxt`).
   `run_ns` is also folded by `sched_tick` for the thread running on that
   CPU -- a second write site, in IRQ context, on the thread's own CPU with
   IRQs masked -- so a thread that is never switched out (a loop inside a

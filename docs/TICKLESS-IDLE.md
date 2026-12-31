@@ -537,7 +537,7 @@ re-measure.
 
 - **The busy-tick overload kick (TI-4c, BUILT).** `kernel/sched.c::sched_tick`, at the tail of a running CPU's 1 kHz tick: `if (g_sched_notify_enabled && t != cs->idle && cpu_has_surplus_for_kick(cs, NULL)) sched_notify_idle_peer();`. `cpu_has_surplus_for_kick` is `try_steal`'s own predicate (since 2026-12-14, operator vote M82): a lock-free relaxed read of the INTERACTIVE+NORMAL run-tree heads (the running current is unlinked), then, when one is queued, a walk past `cpu_pinned` threads under `spin_trylock` of the run-tree lock (a held lock: no kick this tick). A pinned head alone is not surplus: no peer could take it. The head read alone, `cpu_has_queued_work`, stays the #363 park-guard's and `sched_yield_hint`'s predicate, where a pinned thread must count. The kick reuses `sched_notify_idle_peer` (find a registered-idle peer, IPI_RESCHED, stop-on-first-send); the migration is pull-realized (the kicked peer's `try_steal`). Modeled by `specs/sched_rebalance.tla::Overload` (clean + `buggy_nokick` [the TI-3 regression] + `buggy_nolift` [the lost-wake], TLC-green; re-ran GREEN). This is the Linux `NO_HZ_IDLE` shape: idle CPUs deep-park, a still-ticking busy CPU drives rebalancing.
 - **The affinity-ready seam.** `thread_may_run_on(t, cpu)` (always-true today) is the single future plug point for a `SYS_SCHED_SETATTR` per-thread affinity mask, consulted at `select_target_cpu` (placement) + `try_steal` (steal). User-directed "build it pluggable"; inert today, so affinity is not foreclosed.
-- **The 4 ms re-poll backstop (TI-4e, user-voted).** `TICKLESS_IDLE_BACKSTOP_NS` 100 ms -> 4 ms.
+- **The 4 ms re-poll backstop (TI-4e, user-voted).** `TICKLESS_IDLE_BACKSTOP_NS` 100 ms -> 4 ms. (It is the shortest since 9.10, not the only one.)
 
 **THE ROOT CAUSE (the reason there is no further guest fix).** The boot "regression" is **HVF deep-park vCPU resume latency, NOT a guest bug.** Wake-source telemetry (`sched_wc_stats.tickless_{ipi,oneshot}_wakes`, in the `boot-wc:` banner) measured **99.85% of tickless parks woken by an IPI** (not the backstop) -- the wake path is push-complete. But resuming a DEEP-parked vCPU via SGI costs **~0.85 ms under HVF vs ~7 us hot** -- an emulation artifact (HVF GICv2-MMIO vmexits + the host vCPU-thread resume; #299/#890), not a scheduler defect. On bare metal an SGI to a WFI'd core is hardware-fast (~ns), so the tickless+kick design gives fast boot + ~0% idle THERE = the ideal. The 4 ms re-poll keeps the dev-loop vCPUs warm -> ~0.09 ms IPI resumes -> **HVF boot ~7 s (= tickful gold) vs ~17-35 s at 100 ms**, at ~5% HVF idle (vs 0.3%). The kick earns its place as the fast (~1 ms) parallel-surplus catch (cpubench starvation -34..-60% across parallel modes); the SEQUENTIAL boot is dominated by the per-wake latency the re-poll mitigates. v1.x: an adaptive (warm-while-active / deep-when-idle) or accel-gated backstop reclaims 0.3% HVF idle without the dev-boot cost. **Bare-metal confirmation owed at Lazarus/RPi.**
 
@@ -576,6 +576,76 @@ it only clears a busy peer's surplus and makes an unparked idle CPU run, so
 rebalance), and a steal by an idle CPU inside `sched_alpha.tla`'s Steal
 envelope; `sched_tickless.tla`'s Park is unchanged. Witness:
 `scheduler.idle_park_steals_before_parking`.
+
+### 9.10 A park that lasts doubles the next (S29-454, 2026-12-31)
+
+The 4 ms re-poll has a price where nothing happens: a guest at its console wakes
+each idle CPU 250 times a second to look at nothing. On the Pi (KVM, four CPUs)
+that is 9,200 of 11,100 wakes in 10 s, and 7 % of a host core.
+
+The length follows what the CPU meets now (`struct idle_sleep`,
+`idle_sleep_next_ns`). A park that lasted until its re-poll doubles the next one,
+from 4 ms up to 128 (`TICKLESS_IDLE_DEEPEST` doublings); each park before which a
+thread ran here halves it; one that an IPI or a deadline ended without a thread
+leaves it. A park over a peer's queued work looks again after 4 ms whatever the
+depth, and says nothing about how quiet it is. So a CPU with regular work is back
+at the short re-poll after at most five threads, and one that nothing visits looks
+eight times a second.
+
+What this rests on is 9.2: placed work announces itself by `IPI_RESCHED`, and a
+backlog that arises later is announced by the CPU that runs, each millisecond. The
+re-poll finds what neither did. One such case is known: a thread placed on an idle
+CPU whose virtual CPU the HOST has stalled. Another idle CPU found it within 4 ms
+when it looked, and now within 128, or when the stall ends. Bare metal has no such
+stall, and the newidle pull (9.9) finds the thread when any CPU runs dry.
+
+**A park that long is told while it lasts.** A CPU's idle time was charged at the
+end of a park. At 4 ms nobody saw that; at 128 a reader that takes differences
+(`prowl`, `/proc/stat`) would show up to 8.5 % of load on a CPU that does nothing.
+`CpuSched.idle_clock` is one word that says a park under way too: twice the ns, and
+while the CPU is parked twice (the ns less the clock at the start), plus 1. One
+word, because with two a reader between them counts the park twice or not at all.
+What was told is never taken back (`g_idle_told`).
+
+Measured over ten seconds of a guest idle at its console, from 12 s behind the start,
+all four CPUs together: main 742973275 before, this change over it after. Four starts of
+each kernel on the Pi (KVM), three on the Mac (HVF):
+
+| the Pi | before | after |
+|---|---|---|
+| wakes by the re-poll | 9,237 to 9,276 | 1,122 to 1,156 |
+| wakes by an IPI | 1,444 to 1,467 | 1,425 to 1,468 |
+| wakes by a deadline | 484 to 489 | 480 to 489 |
+| of a host core | 5.8 to 6.0 % | 3.4 to 4.0 % |
+| ms from power-on to the shell, with the suite, the disk on the Pi's card | 82,373 to 83,304 | 83,039 to 85,469 |
+| the same without the suite, the disk in memory | 6,452 to 6,541 | 6,439 to 6,513 |
+
+| the Mac | before | after |
+|---|---|---|
+| wakes by the re-poll | 6,381 to 6,507 | 842 to 957 |
+| wakes by an IPI | 1,101 to 1,139 | 1,171 to 1,237 |
+| wakes by a deadline | 322 to 373 | 328 to 406 |
+| of a host core | 5.1 to 9.1 % | 3.1 to 3.5 % |
+| ms from power-on to the shell, with the suite | 118,647 to 124,416 | 118,467 to 123,381 |
+
+The counts are the figure to go by. What share of a core an idle guest costs on the Mac
+depends on the host as well: three starts of one kernel gave 5.1, 8.8 and 9.1 % with the
+same wakes. HVF's slow resume of a CPU that sleeps deeply is why the re-poll is 4 ms and not
+100 (9.8), and the start is what it lengthened; at the start the CPUs have work, so the
+re-poll stays short there, and the start takes as long as before. 9.8 names this very form
+as what would win back the idle cost. The 4 ms were the operator's vote, and so is this.
+
+A start on the Pi's own card is no measure of this. The guest's flushes wait for the card,
+and one of them can wait for seconds: a start of the kernel BEFORE the change took 3.33 s
+longer in one step, in which one fdatasync of QEMU's lasted 3.27 s. Such starts came with
+both kernels. With the disk's image in the Pi's memory none is left: the table's last row
+is of twenty starts of each kernel in turn, the one before being main be508a455's.
+
+`specs/sched_tickless.tla` leaves the re-poll out on purpose, for no wake may
+depend on it; its length is no part of any proof. Tests: `tickless.idle_depth`
+(the rule), `tickless.idle_cpu_sleeps_longer` (a CPU's own idle goes down with
+nothing to do and comes back up with a thread each millisecond),
+`tickless.idle_time_of_a_park`.
 
 ### 9.11 A CPU at rest runs what it wakes (2026-12-31)
 

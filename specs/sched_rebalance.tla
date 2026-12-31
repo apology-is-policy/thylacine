@@ -43,7 +43,7 @@
 (*                         neither the kick nor the pull counts -- the kick's  *)
 (*                         predicate is try_steal's, not the band head.        *)
 (*                                                                         *)
-(* The 100 ms backstop (defense-in-depth vs a dropped kick) is, as in         *)
+(* The re-poll backstop (defense-in-depth vs a dropped kick) is, as in        *)
 (* sched_tickless, deliberately NOT modeled -- so BUGGY_NO_KICK is a clean     *)
 (* stranded-work counterexample (the regression in model form) rather than a  *)
 (* masked latency hiccup that a modeled backstop would eventually heal.       *)

@@ -925,6 +925,81 @@ void test_tickless_target_cnt(void) {
         "past deadline -> selected as-is (the one-shot clamp fires it ASAP)");
 }
 
+// How long an idle CPU sleeps before it looks again: longer while nothing comes,
+// shorter with each thread that does.
+void test_tickless_idle_depth(void) {
+    const u64 shortest = TICKLESS_IDLE_BACKSTOP_NS;
+    struct idle_sleep s = {0};
+    TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 0, false), shortest, "it begins with the shortest");
+    for (unsigned i = 1; i <= TICKLESS_IDLE_DEEPEST; i++) {
+        s.slept_out = true;
+        TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 0, false), shortest << i, "a sleep that lasted doubles the next");
+        TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 0, false), shortest << i, "one that was ended early changes nothing");
+    }
+    s.slept_out = true;
+    TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 0, false), shortest << TICKLESS_IDLE_DEEPEST, "and not past the longest");
+    TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 0, true), shortest, "over a peer's work it is the shortest");
+    TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 0, false), shortest << TICKLESS_IDLE_DEEPEST, "and only there");
+    for (unsigned i = 1; i <= TICKLESS_IDLE_DEEPEST; i++) {
+        s.slept_out = (i & 1u) != 0;
+        TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 2u * i, false), shortest << (TICKLESS_IDLE_DEEPEST - i),
+                       "a thread that ran halves it, whether the last one lasted or not");
+    }
+    TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 99u, false), shortest, "and not below the shortest");
+    s.slept_out = true;
+    TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 99u, false), shortest << 1, "a thread is counted once");
+}
+
+// This CPU's own idle, while its one thread sleeps: 4, 8 and 16 ms fit into 40, so it goes
+// three steps down. Another thread that runs here in between takes one back, and then the
+// next round has it. With a thread each millisecond it comes back up.
+void test_tickless_idle_cpu_sleeps_longer(void) {
+    struct Rendez r = RENDEZ_INIT;
+    struct Thread *me = current_thread();
+    const bool pinned = me->cpu_pinned;
+    const unsigned cpu = smp_cpu_idx_self();
+    me->cpu_pinned = true;              // with the gate up a wake may go to another CPU
+    unsigned deepest = 0;
+    sched_set_notify_enabled(true);     // the test phase parks with the tick on
+    for (u64 t0 = timer_now_ns(); deepest < 3u && timer_now_ns() - t0 < 2000000000ull; ) {
+        (void)tsleep(&r, tsl_cond_false, NULL, timer_now_ns() + 40000000ull);
+        const unsigned d = sched_test_idle_depth(cpu);
+        if (d > deepest) deepest = d;
+    }
+    unsigned visits = 0;
+    for (; sched_test_idle_depth(cpu) != 0 && visits < 64u; visits++)
+        (void)tsleep(&r, tsl_cond_false, NULL, timer_now_ns() + 1000000ull);
+    const unsigned at_last = sched_test_idle_depth(cpu);
+    sched_set_notify_enabled(false);
+    me->cpu_pinned = pinned;
+    TEST_EXPECT_EQ(smp_cpu_idx_self(), cpu, "premise: the thread stayed");
+    TEST_ASSERT(deepest >= 3u, "an idle CPU sleeps longer each time");
+    TEST_EXPECT_EQ(at_last, 0u, "and one that threads visit is back at the shortest");
+}
+
+// A reader on another CPU sees the park that is under way: in the test phase a secondary
+// has no tick and lies in one for as long as nobody wakes it.
+void test_tickless_idle_time_of_a_park(void) {
+    const u64 at_start = 2ull * 70u - 2ull * 1000u + 1u;   // 70 ns so far, parked at 1000
+    TEST_EXPECT_EQ(idle_clock_at(2u * 70u, 5000u), 70u, "awake, the clock does not count");
+    TEST_EXPECT_EQ(idle_clock_at(at_start, 1000u), 70u, "a park begins with what there was");
+    TEST_EXPECT_EQ(idle_clock_at(at_start, 1030u), 100u, "and goes on with the clock");
+    TEST_EXPECT_EQ(idle_clock_at(at_start - 1u + 2u * 1030u, 9000u), 100u, "until its end");
+    if (smp_cpu_count() < 2u) return;
+
+    unsigned good = 0;
+    for (unsigned i = 0; i < 400u && good < 8u; i++) {
+        const u64 switches = sched_cpu_ctxt(1), a = sched_cpu_idle_ns(1), t0 = timer_now_ns();
+        const bool parked = sched_idle_in_wfi(1);
+        while (timer_now_ns() - t0 < 2000000ull) { }
+        const u64 b = sched_cpu_idle_ns(1);
+        TEST_ASSERT(b >= a, "what was told is never taken back");
+        if (parked && sched_idle_in_wfi(1) && sched_cpu_ctxt(1) == switches)
+            good = b - a >= 1000000ull ? good + 1u : 0u;
+    }
+    TEST_EXPECT_EQ(good, 8u, "the time of a CPU that lies in a park goes on");
+}
+
 // The runner's claim on this suite's slot: a consumer a failed test left is
 // killed and reaped by its sweep, which leaves its rendez empty for the next
 // test's init. Nothing else of it outlives the test, so there is no release.

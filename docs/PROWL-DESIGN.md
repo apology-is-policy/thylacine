@@ -308,8 +308,9 @@ nothing on the kernel's behalf (the kernel gates the reads).
   into three sub-chunks:
   - **prowl-3a (the counter accounting): LANDED.** Four per-thread scheduler
     counters (`Thread.nsched`/`nsleeps`/`nmigrations`/`last_cpu`) stamped at the
-    same single switch chokepoint as `run_ns`, plus per-CPU `CpuSched.idle_ns`
-    (the `/ctl/cpu` meter denominator, read via `sched_cpu_idle_ns`). READ-ONLY
+    same single switch chokepoint as `run_ns`, plus per-CPU `CpuSched.idle_clock`
+    (the `/ctl/cpu` meter denominator, read via `sched_cpu_idle_ns`, a park that is
+    under way included). READ-ONLY
     telemetry (no decision reads them); `scheduler.prowl_counters` + the SMP gate.
     As-built: `docs/reference/15-scheduler.md` (§ per-thread scheduler counters).
   - **prowl-3b (the FS surfaces): LANDED.** `/proc/<pid>/sched` (`devproc.c`

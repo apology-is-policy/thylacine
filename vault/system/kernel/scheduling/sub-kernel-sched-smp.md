@@ -482,6 +482,20 @@ a half-initialized CPU that reaches the idle loop is worse than no CPU.
   metal an SGI to a WFI'd core is nanoseconds, so deep-park already gives
   both fast boot and ~0% idle there. The 4 ms re-poll keeps dev-loop
   vCPUs warm (HVF boot ~7 s vs ~17–35 s at 100 ms) at ~5% HVF idle.
+- **4 ms is the shortest re-poll, not the only one** (S29-454;
+  `idle_sleep_next_ns` over `struct idle_sleep`). A park that lasted until its
+  re-poll doubles the next, up to 128 ms; a thread that ran here since halves
+  it; a wake for nothing leaves it; over a peer's queued work it is 4 ms
+  whatever the depth. An idle guest's re-polls go from about 9,250 to 1,140 in
+  10 s on the Pi and from 6,450 to 900 on the Mac, with about as many IPIs as
+  before and no longer start,
+  so the re-poll had found nothing that nobody announced
+  (docs/TICKLESS-IDLE.md 9.10). It would find late what an IPI to a vCPU that
+  the host has stalled leaves lying: within 128 ms now, formerly 4.
+- **A CPU's idle time counts a park that is under way.** `idle_clock` is one
+  word for the sum and the start, so a reader on another CPU meets no moment
+  between two; `sched_cpu_idle_ns` never tells less than it told before, for the
+  end of a park is read off the clock a moment before the word says it.
 - The work-conservation counters split total vs tickless deliberately: a
   starved *periodic* park ends at the next ≤1 ms tick and is the correct
   pre-tickless baseline, so only the *tickless* starved figures are a
