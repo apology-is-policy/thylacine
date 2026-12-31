@@ -23,6 +23,45 @@ needed the operator.
 
 ---
 
+## 2026-12-31 -- corona: a CPU at rest runs what it wakes
+
+**What was wrong.** The placement of a woken thread meant to leave it on a CPU that is
+idle itself. Counted on the Pi, it never did: of about 1,630 wakes in ten seconds of a
+guest idle at its console not one stayed, and 510 to 513 came from an idle CPU. The question was
+put to `idle_in_wfi`, which is cleared when the WFI ends, and what wakes a thread on an
+idle CPU is the deadline or the interrupt that ended it. So each such thread went to
+another CPU, by an interrupt that ended a second park.
+
+**The cure** (S29-831) asks the current thread and the queue (`cpu_rests`). 511 to 514
+wakes stay, and of about 1,450 parks that an IPI ended in ten seconds some 950 are left.
+
+**What did not come.** The prediction was written down before the first start: the wakes
+would move as they did, and the processor time of the idle guest would fall. It did not,
+by anything that four starts of each kernel can show: the re-poll is most of it (S29-454).
+
+**The wrong turns.**
+
+- *A test that an idle CPU could pass.* The second of two threads that wake at one time has
+  to go to a peer. With the first one done at once, an idle CPU steals the second, and the
+  test was green whatever the placement said. The first keeps its CPU busy now.
+- *A model that no longer asked.* `scheduler_liveness_wfi.cfg` has one thread, and a CPU
+  takes that itself now, so the step in which a peer is told was never enabled in the only
+  clean run that is about it. The review found that. `scheduler_liveness_busy.cfg` keeps
+  one CPU busy for good, and its companion, in which nobody is told, is violated.
+- *One answer for two states.* "This CPU, it rests" and "no CPU is idle" were the same
+  number, so on a board with CPUs of two sizes a small CPU at rest would have given a
+  heavy thread to a big one that was busy. No target of today has two sizes; a test
+  fakes one (also the review's).
+- *A kernel that did not fit.* The kernel that counts was too big to link: the window
+  that holds the kernel is nearly full when the suite is in it (S29-832, its own branch).
+
+**Checked:** the suite on the Pi, 3,564 of 3,568 with four skips; five of five planted
+faults red, each by the test written for it. `scheduler.tla`: five clean configurations
+hold, `scheduler_buggy_busy.cfg` and `scheduler_buggy_wfi.cfg` are violated; the other five
+companions were violated before the review's additions, which do not touch them, and have not
+run since. With "a busy CPU takes its thread itself" planted in the model, the new clean
+configuration is violated and the one with a single thread is not. Review: 0/0/0/3, cured.
+
 ## 2026-12-31 -- corona: room in the kernel's window
 
 **What happened.** Two of three kernels that were to count an idle guest's wakes did not

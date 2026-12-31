@@ -31,12 +31,14 @@ Liveness: TLC-clean at `Threads = {t1, t2}, CPUs = {c1}, MaxIPIs = 1` — 23 dis
 | `scheduler.cfg`              | safety-only             | `Invariants`          | clean (3T × 2C) | 15840 |
 | `scheduler_liveness.cfg`     | Spec_Live + SF          | `Invariants` + `LatencyBound` | clean (2T × 1C) | 23 |
 | `scheduler_liveness_wfi.cfg` (P3-G; P4-Ic6-cfg) | Spec_Live_Wfi + SF on WFI path | `Invariants` + `LatencyBound` | clean (1T × 2C) | 1008 |
+| `scheduler_liveness_busy.cfg` (S29-831) | Spec_Live_Busy, one CPU busy for good | `Invariants` + `LatencyBound` | clean (2T × 2C) | 102 |
 | `scheduler_liveness_hwake.cfg` (P4-Ic6-spec) | Spec_Live_Hwake + SF on Wake | `Invariants` + `LatencyBound` + `HardwareWakeProgress` | clean (2T × 1C) | 23 |
 | `scheduler_buggy.cfg`        | `BUGGY = TRUE`          | `NoMissedWakeup`     | violation (depth 6) | 101 |
 | `scheduler_buggy_steal.cfg`  | `BUGGY_STEAL = TRUE`    | `NoDoubleEnqueue`    | violation (depth 4) | 40 |
 | `scheduler_buggy_ipi.cfg`    | `BUGGY_IPI_ORDER = TRUE`| `IPIOrdering`        | violation (depth 6) | 442 |
 | `scheduler_buggy_starve.cfg` | Spec (no fairness)      | `LatencyBound`       | stuttering (depth 3) | 23 |
 | `scheduler_buggy_wfi.cfg` (P3-G) | Spec_Live (no WFI fairness) | `LatencyBound` | stuttering (depth ~16) | 3888 |
+| `scheduler_buggy_busy.cfg` (S29-831) | Spec_Live_Busy_Untold (no peer is told) | `LatencyBound` | violation | 14 |
 | `scheduler_buggy_hwake.cfg` (P4-Ic6-spec) | Spec_Live (no SF on Wake) | `HardwareWakeProgress` | stuttering (depth 4) | 23 |
 
 | Spec action | Source location | Notes |
@@ -103,7 +105,7 @@ Liveness: TLC-clean at `Threads = {t1, t2}, CPUs = {c1}, MaxIPIs = 1` — 23 dis
 
 - **`wfi: [CPUs -> BOOLEAN]`** variable added: TRUE while CPU is halted in WFI awaiting IPI. Maps to `kernel/sched.c::struct CpuSched::idle_in_wfi`.
 - **`EnterWFI(cpu)`** action: pre `current[cpu]=NULL ∧ runq[cpu]={} ∧ ~wfi[cpu] ∧ Cardinality(CPUs)>1`. Effect: `wfi[cpu]=TRUE`. Maps to `kernel/smp.c::per_cpu_main`'s set-and-WFI sequence in the idle loop.
-- **`NotifyWFIPeer(src, dst)`** action: pre `wfi[dst] ∧ ∃c: runq[c]≠{}`. Sends IPI; structurally identical to `IPI_Send` with stronger precondition. Maps to `kernel/sched.c::sched_notify_idle_peer` called from `ready()`.
+- **`NotifyWFIPeer(src, dst)`** action: pre `wfi[dst] ∧ ∃c: runq[c]≠{} ∧ ¬TakesItself(c)` (2026-12-31, S29-831: no peer is told of the one thread of an awake CPU that runs none; `kernel/sched.c::cpu_rests`). In `scheduler_liveness_wfi.cfg`, with one thread, it is never enabled since then; `scheduler_liveness_busy.cfg` (2T × 2C, the waking CPU busy for good) is the clean run that needs it, and `scheduler_buggy_busy.cfg`, where nobody is told, violates LatencyBound. Sends IPI; structurally identical to `IPI_Send` with stronger precondition. Maps to `kernel/sched.c::sched_notify_idle_peer` called from `ready()`.
 - **`Resume(cpu)`** + **`Steal(stealer, victim)`** preconditions extended with `~wfi`. The impl-side analogue: a CPU in WFI is halted; can't run `sched()` and can't `try_steal` until IPI wakes it.
 - **`IPI_Deliver(src, dst)`** + **`BuggyIPI_Deliver`**: also clear `wfi[dst]=FALSE`. Models the GIC SGI delivery exiting WFI on the dst CPU.
 - **`Liveness_Wfi`**: extends `Liveness` with `\A pair : SF_vars(NotifyWFIPeer(pair[1],pair[2])) ∧ \A pair : SF_vars(IPI_Deliver(pair[1],pair[2]))`. Strong fairness on both clauses ensures a WFI'd CPU never indefinitely starves a runnable thread.

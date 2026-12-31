@@ -576,3 +576,50 @@ it only clears a busy peer's surplus and makes an unparked idle CPU run, so
 rebalance), and a steal by an idle CPU inside `sched_alpha.tla`'s Steal
 envelope; `sched_tickless.tla`'s Park is unchanged. Witness:
 `scheduler.idle_park_steals_before_parking`.
+
+### 9.11 A CPU at rest runs what it wakes (2026-12-31)
+
+9.3's placement meant to keep a thread on a waker that is itself idle ("it runs
+the work on its own IRQ-return"). It asked `idle_in_wfi`, which `sched_idle_park`
+clears when the WFI ends: before `timerwait_tick` serves the deadline that ended
+it, and before the interrupt that ended it is taken. So no wake was ever kept: of
+1,627 to 1,632 wakes in 10 s of a guest idle at its console (four starts on the Pi) all went to
+another CPU, 510 to 513 of them from an idle one, each with an IPI and the end of
+that CPU's own park.
+
+`cpu_rests` asks what decides it: the current thread is this CPU's idle, and its
+queue is empty. Then `select_idle_target` answers this CPU, and `ready_on` does not
+wake a peer to steal what is about to run here. The thread cannot be slept over:
+from an interrupt `need_resched` is set and the return from it switches; from the
+park the loop comes round to `sched()`. The second thread of one deadline finds the
+queue taken and is placed on an idle peer, as before. This is Linux's
+`available_idle_cpu(this_cpu)` in `wake_affine_idle`, which asks the runqueue and not
+the idle loop's polling flag.
+
+Measured on the Pi (KVM, the console image, four starts of each kernel, ten seconds
+from 12 s behind the start; `main` 742973275 with the terminal branches beside this
+change over the same `main`):
+
+| in 10 s, all four CPUs | before | after |
+|---|---|---|
+| wakes in all | 1,627 to 1,632 | 1,629 to 1,637 |
+| of them kept by the CPU that woke | 0 | 511 to 514 |
+| parks ended by an IPI | 1,444 to 1,467 | 926 to 962 |
+| parks ended by a deadline | 484 to 489 | 485 to 488 |
+| parks ended by the re-poll | 9,237 to 9,276 | 9,400 to 9,441 |
+| ms from power-on to the shell | 82,373 to 83,304 | 82,815 to 83,417 |
+
+Every wake that an idle CPU makes is kept but the second of two at one time, and a third
+of the interrupts between CPUs is gone. What the guest costs the host while it idles
+did not fall by anything that four starts can show (5.8 to 6.0 % of a core before, 5.5
+to 6.7 % after): the re-poll is most of it (9.10). The gain is that
+the thread runs where its deadline fell, with no other CPU to be woken for it.
+
+Spec: `scheduler.tla`'s `NotifyWFIPeer` no longer wakes a peer for the one thread of
+an awake CPU that runs none (`TakesItself`); `LatencyBound` holds through `Resume`.
+With one thread that action is never enabled any more, so `scheduler_liveness_busy.cfg`
+keeps one CPU busy for good: a thread woken onto it runs only if a peer is told, and
+`scheduler_buggy_busy.cfg`, where nobody is, violates `LatencyBound`.
+Witnesses: `timerbase.a_cpu_at_rest_runs_what_it_wakes`,
+`timerbase.a_small_cpu_at_rest_runs_it_too`,
+`timerbase.two_that_wake_at_once_run_at_once`.

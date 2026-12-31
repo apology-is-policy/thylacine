@@ -9,7 +9,7 @@ guarded-by: [inv-i21, inv-i18, inv-i8, inv-i9, inv-i48]
 validated-by: [spec-sched-alpha, spec-sched-oncpu, spec-sched-tickless, spec-sched-rebalance, spec-sched-ctxsw, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -158,9 +158,20 @@ because it is the correctness half.
 prefers an *idle* peer for a waking thread — `select_idle_target` rotates
 across distinct idle CPUs — so a burst from one busy producer spreads
 instead of piling onto the waker's tree behind a single best-effort kick.
-When the waker is itself idle it keeps the thread (no needless
-migration); when no peer is idle it keeps it local (the saturated regime,
-where the busy-side kick rebalances instead).
+When no peer is idle it keeps it local (the saturated regime, where the
+busy-side kick rebalances instead).
+
+**A CPU at rest runs what it wakes.** `cpu_rests`: the current thread is
+this CPU's idle and nothing is queued behind it. A deadline or a device's
+interrupt ended its WFI and readied a thread; it takes that thread itself, at
+the end of the interrupt or of the park, so `select_idle_target` answers this
+CPU and `ready_on` sends no peer to look. The second thread of a burst finds
+the queue taken and goes to an idle peer. This holds for a CPU of any size:
+`select_idle_target` says `DTB_MAX_CPUS` when no CPU is idle, and only then does a
+machine with CPUs of two sizes place by capacity. `idle_in_wfi` cannot say this: it is
+FALSE from the end of the WFI on, before the timers and before the interrupt's
+handler run, and until S29-831 it was the flag that was asked, so every such
+thread went to another CPU by an IPI.
 
 **The test phase places nothing elsewhere.** With `g_sched_notify_enabled`
 off, `select_target_cpu` returns `prev_cpu` before the capacity placement as
