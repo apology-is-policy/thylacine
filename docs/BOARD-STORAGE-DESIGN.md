@@ -228,6 +228,9 @@ and **this is a prerequisite that is not met yet**. What there is:
   5.00390625, and its slot has 149,882,908 Hz. The core's clock hangs at another PLL there (`pllc_core0` / 2). So the rate would be a tap of PLLD with a divider of the slot's own, which the firmware sets. If the
   fractional divider alternates between 7 and 8 at 7.5, single periods are those of 93.75 and 107.14 MHz (Astra). This is read off another board and under Linux, and not at the handoff. The unit's `clk_parent` would say more, though it is only what Linux has
   noted as the parent, and so would the lowest and the highest rate that the firmware says it supports for this clock (Astra's `uconsole-emmc2.py --limits`, 118f69cd9). Both are still to be asked.
+- **Linux rests on the same assumption, for writing too** (read 2026-12-31 in raspberrypi/linux, rpi-6.12.y; facts, no code). Its driver for this controller takes the clock's rate once, in
+  `sdhci_setup_host`, and enables the clock without setting it (`sdhci-iproc.c`, `sdhci_iproc_probe`). Every later divider comes from that number (`max_clk` in `sdhci.c`, written nowhere else), at a change of speed and
+  after a resume as well, and there is no notifier. So a firmware that moved this clock under a card would meet each Pi 4 that runs from one. That is a practice and no promise: it makes the assumption a common one, and gives no bound.
 
 **None of that is a bound** (Astra, 2135). The divider alone can be set anew, and the parent stays as it is: 1281/256 in the place of 1920/256 makes 149,882,908 Hz of the assumed tap of 750,000,023, and when that lasts 10 ms between two
 answers, both say 100,000,003. A wider pair is no way out, for L = 71 MHz takes no even d above 354, and that rate needs 376. Nothing says that the firmware does such a
