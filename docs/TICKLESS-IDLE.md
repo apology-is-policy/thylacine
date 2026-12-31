@@ -191,6 +191,7 @@ sched_set_idle_in_wfi(false)
 // --- wake-to-running restore (new; section 3.3) ---
 timer_arm_this_cpu()               // periodic, before any placed work runs (I-17)
 timerwait_tick()                   // service the deadline (the deassert covers it)
+serve_late_deadlines()             // and what another CPU has long let pass (9.12)
 // --------------------------------------------------
 spin_unlock_irqrestore(NULL, s)
 ```
@@ -761,15 +762,32 @@ had seen, whom it had given something. And a CPU that emptied the queue of an id
 away that one's mark. Three reviews and a model each found another way in which such a
 memory outlives what it is about (S29-838, S29-840, S29-841).
 
-**Its deadlines.** A sleeper's deadline is served by the CPU that it fell asleep on, and by
-no other. A deaf CPU serves it late, and that sleeper stayed with it, before 9.11 as well
-as after. Before, the CPU gave the thread to an idle peer, went idle itself, and its own
-look for work took the thread back before the peer had come: 235 of 248 late wakes on the
-Pi with one CPU held ended so, 12 on the peer. After, it kept the thread at once, 389 of
-390. Either way the thread slept there again and was late again. Now a CPU that serves a
-deadline more than two ticks after it passed (`SCHED_LATE_NS`) has `came_late` until its
-next look at its deadlines. It does not count as at rest, so the thread goes to an idle peer.
-And until that look it takes nothing from a CPU that was called just now. It does not ask
+**Its deadlines** (S29-845). A sleeper lies on the timer base of the CPU that it fell asleep on,
+and that CPU's timer serves it. A CPU that its host does not run serves it when the host lets it,
+130 to 190 ms late on the Pi with one CPU held. Until 2026-12-31 nobody else could, and the sleeper
+stayed there: with every other CPU computing, a round of a thousand sleeps had about fifty such
+wakes. Moving the sleeper to a busy CPU at each late wake halved the rounds that had any, and no
+more. The late CPU has come when it does that. It marks itself idle, is the only idle one, and gets
+the sleeper back at its next wake, until the host stops it again.
+
+So a deadline is no CPU's alone (`serve_late_deadlines`). When the earliest one of a CPU is more
+than two ticks past (`SCHED_LATE_NS`), whoever is awake wakes everybody there whose time has
+come: a CPU that runs a thread at its tick, and one whose sleep has ended before it goes on. That
+costs a look at one word of each other CPU, and no wake of its own. While any CPU runs a thread,
+a sleeper is 3 ms late at most because of its CPU. In a guest at rest it is late until any
+other CPU wakes next.
+
+The CPU that let the deadline pass was called by its own timer then. That is noted as any call is,
+and an interrupt is sent with it, so that nothing is placed there until it has come: the note comes
+first, or the sleeper would go straight back. The two locks on the way, of the other CPU's base and
+of the sleeper's Rendez, are only tried. The CPU that holds one may be the very one that is not run,
+and what is left is found at the next look.
+
+A CPU that comes late for a deadline all the same gives the sleeper away: it has `came_late` until
+its next look at its deadlines. It does not count as at rest, so the thread goes to an idle peer.
+And until that look it takes nothing from a CPU that was called just now. Before, it gave the thread
+to an idle peer, went idle itself, and its own look for work took the thread back before the peer
+had come: 235 of 248 late wakes on the Pi with one CPU held ended so, 12 on the peer. It does not ask
 whether that one is marked idle: one that has come, and has not looked at its queue yet, no
 longer is. What waits on any other peer it takes, for that is nothing it gave away (S29-836).
 
@@ -778,12 +796,8 @@ behind another. Here they would be late at every wake, there they wait once. Tha
 sleepers alone, and not for what this CPU wakes otherwise. If the peer does not come either,
 the park is one over a peer's backlog, and after 4 ms this CPU looks again. By then the peer
 counts as one that does not come. So this CPU takes back what waits there, and puts nothing
-more there.
-
-With no CPU idle at all, the others compute, the sleeper goes to one of those (S29-845,
-`select_running_target`), and only to one that had a tick within 2 ms: its host runs it. There
-the thread waits for its turn, and sleeps on a CPU that keeps its deadlines. Until then it
-stayed with the late CPU for as long as the others were busy.
+more there. With no CPU idle the sleeper stays with the late one, which runs it now. If the host
+stops that CPU again, a busy one serves the next deadline.
 
 **What stays,** and waits for the host:
 
@@ -792,9 +806,8 @@ stayed with the late CPU for as long as the others were busy.
   and the look at its queue, for as long as no idle CPU hears. Neither is marked idle, and a
   busy CPU takes from those alone: the queue moves by its own CPU's ticks when the host runs
   that CPU.
-- The first late wake of a sleeper, and each further one while no other CPU is idle or seen
-  to run: it then stays on the CPU that comes late. A CPU that has just come and marked itself
-  idle can be given it again.
+- A sleeper whose CPU was stopped while it held the lock of its timer base, or whoever holds that
+  of its Rendez.
 - A CPU that was called, while the host stops the one that called it between the note and the
   interrupt. Others pass it over, and it sleeps on until that one runs again or its own next
   look. (The kernel itself does not switch there: IRQs are masked from the one to the other.)
@@ -844,11 +857,12 @@ idle while the threads ran: CPUs that slept and CPUs that were slow look alike w
 Tests: `scheduler.a_deaf_peer_keeps_no_kick`, `a_deaf_peers_thread_is_fetched`,
 `a_deaf_peers_backlog_is_fetched`, `nobody_comes_for_a_deaf_peers_own`,
 `a_busy_cpu_takes_a_deaf_peers_thread`, `a_busy_cpu_takes_it_when_nobody_comes`,
-`a_late_cpu_takes_a_busy_peers_backlog`, `a_late_cpu_gives_to_one_that_runs`,
-`a_cpu_that_comes_is_seen_to`,
+`a_late_cpu_takes_a_busy_peers_backlog`, `a_cpu_that_comes_is_seen_to`,
+`a_busy_cpu_serves_a_long_past_deadline`, `an_idle_cpu_serves_a_long_past_deadline`,
 `timerbase.a_cpu_that_comes_late_gives_its_thread_away`. The others go by a clock of the test's
 own, so that no host has a say in them. How many looks it takes:
 `the_idle_are_told_before_a_queue_is_taken`, `a_second_late_queue_costs_one_look_more`,
 `one_that_has_been_by_is_told_again`, `a_held_lock_costs_a_look_alone`, `a_pause_costs_no_look`,
 `one_that_was_called_just_now_is_waited_for`. Where a thread goes:
 `a_called_cpu_gets_nothing_more`, `a_late_cpu_takes_nothing_back`.
+When another CPU serves a deadline, and what it does not wait for: `a_long_past_deadline_is_anybodys`.

@@ -169,8 +169,8 @@ interrupt ended its WFI and readied a thread; it takes that thread itself, at
 the end of the interrupt or of the park, so `select_idle_target` answers this
 CPU and `ready_on` sends no peer to look. The second thread of a burst finds
 the queue taken and goes to an idle peer. This holds for a CPU of any size:
-`select_idle_target` says `DTB_MAX_CPUS` when no CPU is idle, and only then, and not for the
-sleeper of a CPU that is late, does a machine with CPUs of two sizes place by capacity. `idle_in_wfi` cannot say this: it is
+`select_idle_target` says `DTB_MAX_CPUS` when no CPU is idle, and only then does a
+machine with CPUs of two sizes place by capacity. `idle_in_wfi` cannot say this: it is
 FALSE from the end of the WFI on, before the timers and before the interrupt's
 handler run, and until S29-831 it was the flag that was asked, so every such
 thread went to another CPU by an IPI.
@@ -193,7 +193,8 @@ and each secondary's `per_cpu_main` tail) is one IRQ-masked region:
     mask -> idle_in_wfi = true -> sched() -> [#363 re-check + newidle pull loop]
          -> sample starved -> arm one-shot -> WFI
          -> idle_in_wfi = false -> classify wake source
-         -> re-arm periodic tick -> timerwait_tick() -> charge -> unmask
+         -> re-arm periodic tick -> timerwait_tick() -> serve_late_deadlines()
+         -> charge -> unmask
 
 Four parts of that are load-bearing rather than incidental:
 
@@ -299,11 +300,21 @@ reviews found a memory there that outlived what it was about.
 
 **What waits for the host all the same:** the thread that a deaf CPU has as its current; what
 is queued behind that, or on a CPU stopped between the end of its sleep and its look, while
-no idle CPU hears; and a sleeper on a CPU that comes late while no other is marked idle or
-had a tick within 2 ms.
+no idle CPU hears; and what lies behind a lock that such a CPU holds.
 
-Such a CPU serves its sleepers' deadlines late, and nobody else serves them. `came_late`
-is set when `timerwait_tick` meets a deadline more than `SCHED_LATE_NS` (2 ms) past, and
+**Its deadlines are served by whoever is awake** (S29-845). `serve_late_deadlines` reads one word
+of each other CPU's timer base, `earliest`, and where that is more than `SCHED_LATE_NS` (2 ms) past
+expires the base in that CPU's place. It runs at the tick of a CPU that runs a thread, and in the
+idle park behind the CPU's own deadlines, so it wakes nobody for itself. First it notes the late CPU
+as called, dated back by those 2 ms so that it counts as staying away at once, and sends the
+interrupt; with the note behind the wake the sleeper would be placed on that same idle CPU. The locks
+of the base and of the Rendez are tried, never waited for. Until then a sleeper with every other CPU
+computing was a hostage: its CPU served it 130 to 190 ms late, came, was the only idle one, and got
+it back. `scheduler.a_long_past_deadline_is_anybodys`, `a_busy_cpu_serves_a_long_past_deadline`,
+`an_idle_cpu_serves_a_long_past_deadline`.
+
+A CPU that serves a deadline of its own so late gives the sleeper away. `came_late`
+is set when `timerwait_tick` meets a deadline that is more than `SCHED_LATE_NS` past, and
 holds until the next look at the deadlines: `cpu_rests` is false meanwhile, so the woken
 thread goes to an idle peer, and `try_steal` passes over a peer that was called just now. It does
 not ask for that one's mark: one that has come and not looked yet has none
@@ -316,12 +327,6 @@ is what every kernel before did: a sleeper on a starved CPU stayed there and was
 each wake. If the peer does not come, the park is a starved one and ends after 4 ms. Its call is
 old by then, so the sleepers are taken back and no other is put there.
 `timerbase.a_cpu_that_comes_late_gives_its_thread_away`.
-
-With no CPU idle, the late one's sleeper goes to one that runs a thread and was seen within
-2 ms (`select_running_target`, `ran_lately`): there it waits for its turn, and here for the
-host. Not what this CPU wakes otherwise, and nothing that it wakes in time. Before, such a
-sleeper stayed for as long as the others computed (S29-845;
-`scheduler.a_late_cpu_gives_to_one_that_runs`).
 
 **The plan comes before the first start** (2026-12-28). `smp_init` is called once, with
 a PSCI or without one, and first asks of every CPU that is on in the device tree
@@ -482,7 +487,7 @@ re-entrancy guard is recorded here and nowhere in a Mechanism section
   no tree and fails, and `thread_free` then refuses the thread (M87).
 - **The RELEASE/ACQUIRE pair on `on_cpu`** is the only inter-CPU edge
   guarding context reuse. Set is RELAXED; clear is RELEASE; every waiter
-  (`wake_rendez_waiter`'s spin, `thread_free`'s gate, `timerwait_tick`'s
+  (`wake_rendez_waiter`'s spin, `thread_free`'s gate, `timer_base_expire`'s
   filter, the two run-tree asserts) ACQUIRE-loads.
 - **The capacity publish** (#866-F3) uses `g_sched_hetero` as its
   release/acquire point: capacities are stored plain, then the flag is

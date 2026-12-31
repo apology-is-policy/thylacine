@@ -105,6 +105,15 @@ test build finds any call that is sent otherwise. The note is also made for a CP
 ended by itself, so that a late one leaves the thread there. An idle CPU gets 0.9 ms to come,
 not 0.75: under HVF a long sleep takes 0.85 ms to end.
 
+**A measurement that asked for more** (S29-845, on main too). The runs over that form got a
+third computing thread, so that no CPU was idle but the held one, and the sleeper was late in
+most rounds, on main as well. The first cure sent it from the late CPU to a busy one. That
+halved the rounds and no more, and a trace said why: a late wake is over when the CPU has
+come, and then that CPU is the only idle one, so the sleeper goes back at its next wake and
+waits for the host again. All the cures before this one looked at where a thread goes after
+a late wake. The wake itself was late because one CPU alone could serve it. Now whoever is
+awake serves a deadline that is long past, and the first cure is gone again.
+
 **Checked:** the suite on the Pi, 3,591 of 3,595 with four skips, and twenty-five planted faults, each
 red in its own test, over the form that the fourth review saw; every state of both models by TLC. What
 ran over its cures is in the commits that follow.

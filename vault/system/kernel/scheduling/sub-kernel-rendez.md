@@ -9,7 +9,7 @@ guarded-by: [inv-i9, inv-i8]
 validated-by: [spec-scheduler, spec-tsleep, spec-death-wake, gate-smp]
 locks: [lock-wait, lock-timerwait, lock-rendez]
 created: 2026-08-01
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -225,7 +225,7 @@ the backref stays valid until it resumes.
 **`tsleep`'s third wake source.** A deadlined sleeper is also linked on
 one CPU's timer base, sorted by deadline, registered atomically with the
 rendez under all three locks ([[dec-2026-11-03-c8b-timer-bases]]).
-`sched_tick` calls `timerwait_tick` on every fire. It reads the base's
+`sched_tick` calls `timerwait_tick` on every fire. That (`timer_base_expire`) reads the base's
 `earliest` with no lock and is usually done. Past that it wakes expired
 sleepers **one at a time**: each iteration takes the base's lock, finds
 one expired entry, takes its `r->lock`, unlinks, wakes on a hit, and drops
@@ -234,10 +234,15 @@ sleeper leaving that base behind one long hold (the P5-tsleep F6 fix).
 `now` is sampled once so the set this pass wakes is fixed and the loop
 terminates.
 
-`timerwait_tick` **filters on `on_cpu`**: an expired entry whose owner
-runs elsewhere, or a secondary's sleeper still switching out on cpu0's
-base, is skipped and met by a later tick, so the wake never spins inside
-the timer IRQ handler.
+It **filters on `on_cpu`**: an expired entry whose owner runs elsewhere, or,
+seen from another CPU, one still switching out, is skipped and met by a later
+tick, so the wake never spins inside the timer IRQ handler.
+
+**A deadline is no CPU's alone** (S29-845). When the earliest one of a base is over
+2 ms past, its CPU is not run, and any other that is awake expires that base too
+(`serve_late_deadlines`, [[sub-kernel-sched-smp]]). It tries the base's lock and
+`r->lock` and leaves for a later look what it cannot have: the holder may be the
+CPU that is not run.
 
 **A wake takes no timer lock.** `wakeup` and the death and note wakers
 take `r->lock` alone, so a wake leaves its sleeper's entry on the base,
@@ -252,7 +257,7 @@ wakes nothing, since it re-checks SLEEPING and `r->waiter` there.
 
 **Which base.** A sleeper links on the CPU it runs on, with IRQs masked
 until it has switched out, so its own base's tick cannot find it
-mid-switch. A secondary whose tick is not armed yet (`tick_armed`, the
+mid-switch, and another CPU skips it by its `on_cpu`. A secondary whose tick is not armed yet (`tick_armed`, the
 deterministic test phase and the moment after it) links on cpu0's and
 kicks cpu0; the kick orders the store before the IPI, and with the kick gated
 off in the test phase cpu0 reads it at its next tick, or an idle cpu0 at its
@@ -314,7 +319,7 @@ head costs one early wake.
 | current already blocked on a rendez | the registration guard |
 | already on a timer base | `tsleep` only |
 | leaving with a timer entry | `tsleep`'s exit |
-| a timer entry with no rendez | `timerwait_tick` |
+| a timer entry with no rendez | `timer_base_expire` |
 | waker sees a corrupted waiter, a non-SLEEPING waiter, or a backref mismatch | `wakeup` |
 
 The three `wakeup` checks are worth reading as a set: they assert the
@@ -359,7 +364,7 @@ state has been corrupted by someone else.
   may unwind at any byte because the client keeps the partial frame
   ([[spec-reader-frame]]); a guard put back on one path is the superseded
   block-through, and `rendez.reader_recv_unwinds_*` turn RED on it.
-- **`timerwait_tick`'s `on_cpu` filter stays.** Removing it puts an
+- **`timer_base_expire`'s `on_cpu` filter stays.** Removing it puts an
   unbounded spin inside a timer IRQ handler.
 - **`timer_base_leave` precedes the clear of `rendez_blocked_on`, and the
   tick's unlink stays under `r->lock`.** Each order is what a

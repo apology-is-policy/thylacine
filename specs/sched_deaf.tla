@@ -17,6 +17,11 @@
 (* called, a while ago, and a thread still waits on one of them, Busy takes   *)
 (* that queue into its own, where each thread gets its turn.                  *)
 (*                                                                         *)
+(* A few may also have fallen asleep on a peer that does not come since, with *)
+(* deadlines that are long past. Busy's tick serves those (Serve), and counts *)
+(* that peer as called since then, by its own timer. A deadline that its own  *)
+(* CPU serves is a Wake like any other.                                      *)
+(*                                                                         *)
 (* No step depends on when Busy's tick came before, but SoonTold, which       *)
 (* counts them: a host that stops Busy between any two ticks changes nothing. *)
 (*                                                                         *)
@@ -38,8 +43,11 @@
 (*                         has not come.                                      *)
 (*   BUGGY_KEEPS        -- a peer that marks itself idle still counts as      *)
 (*                         called.                                            *)
+(*   BUGGY_OWN_DEADLINES -- a deadline is served by the CPU that its sleeper   *)
+(*                         fell asleep on, and by no other.                   *)
 (*                                                                         *)
-(*   Fetched            -- whenever a thread waits, it runs in the end.       *)
+(*   Fetched            -- whenever a thread waits, or sleeps past its        *)
+(*                         deadline, it runs in the end.                     *)
 (*   SoonTold           -- a peer that hears is called by tick N - 1; with    *)
 (*                         none that hears the thread is taken by tick N, and *)
 (*                         one later for each other thread.                   *)
@@ -51,7 +59,7 @@ EXTENDS Naturals, FiniteSets
 
 CONSTANTS N, Threads, Deaf, Held, BUGGY_CALLS_AGAIN, BUGGY_OWN_ONLY,
           BUGGY_NOBODY_TAKES, BUGGY_TAKES_FIRST, BUGGY_HASTY, BUGGY_PLACES,
-          BUGGY_KEEPS
+          BUGGY_KEEPS, BUGGY_OWN_DEADLINES
 
 CPUs  == 0 .. N - 1
 Busy  == 0
@@ -61,7 +69,8 @@ ASSUME /\ Deaf \subseteq Peers /\ Held \subseteq Deaf
        /\ Held = {} \/ Deaf # Peers
 
 VARIABLES
-    where,     \* for each thread the CPU whose queue holds it, or N while it runs
+    where,     \* for each thread the CPU whose queue holds it, N while it runs, or N + 1 + p
+               \* while it sleeps past its deadline on CPU p
     marked,    \* the peers that are marked idle
     called,    \* for each peer: 0 not called since it marked itself; 1 called since Busy's
                \* last tick, or a little before; 2 called by then, a while ago at the next
@@ -77,7 +86,7 @@ Queue(p) == {t \in Threads : where[t] = p}
 First(S) == CHOOSE p \in S : \A q \in S : p <= q
 
 Init ==
-    /\ where \in [Threads -> CPUs]
+    /\ where \in [Threads -> CPUs \cup {N + 1 + p : p \in Deaf}]
     /\ marked = Peers \ Held
     \* The CPU of a thread was called when that was placed, or has queued it itself: one that
     \* its host stopped there has a thread that nobody called it for.
@@ -112,7 +121,7 @@ Tick ==
       /\ coming' = coming \cup (Now \ Deaf)
       /\ owing' = owing \cup Now
       /\ ticks' = [t \in Threads |->
-                     IF /\ coming = {} /\ where[t] # N /\ ticks[t] < 2 * N
+                     IF /\ coming = {} /\ where[t] \in CPUs /\ ticks[t] < 2 * N
                         /\ where[t] \in Peers \/ marked \ Deaf # {}
                      THEN ticks[t] + 1 ELSE ticks[t]]
       /\ UNCHANGED marked
@@ -127,7 +136,7 @@ Kick(p) ==
 
 \* A peer that was called takes a thread wherever that waits, and looks again behind it.
 Come(p, t) ==
-    /\ p \in coming /\ where[t] # N
+    /\ p \in coming /\ where[t] \in CPUs
     /\ where' = [where EXCEPT ![t] = N]
     /\ marked' = marked \ {p}
     /\ ticks' = [ticks EXCEPT ![t] = 0]
@@ -135,7 +144,7 @@ Come(p, t) ==
 
 \* With nothing left it marks itself idle and sleeps.
 Rest(p) ==
-    /\ p \in coming /\ \A t \in Threads : where[t] = N
+    /\ p \in coming /\ \A t \in Threads : where[t] \notin CPUs
     /\ coming' = coming \ {p}
     /\ marked' = marked \cup {p}
     /\ called' = IF BUGGY_KEEPS THEN called ELSE [called EXCEPT ![p] = 0]
@@ -163,19 +172,38 @@ Wake(t) ==
             /\ owing' = owing \cup {p}
     /\ UNCHANGED <<marked, ticks>>
 
+\* A sleeper of a peer that let its deadline pass, served by Busy. The note comes first: that
+\* peer does not get it.
+Serve(t) ==
+    /\ where[t] > N /\ ~BUGGY_OWN_DEADLINES
+    /\ LET p == where[t] - N - 1
+           c == IF p \in marked /\ called[p] = 0 THEN [called EXCEPT ![p] = 3] ELSE called
+           o == owing \cup ({p} \cap marked)
+       IN \/ /\ where' = [where EXCEPT ![t] = Busy]
+             /\ called' = c
+             /\ owing' = o
+             /\ UNCHANGED coming
+          \/ \E q \in marked :
+               /\ c[q] # 3
+               /\ where' = [where EXCEPT ![t] = q]
+               /\ called' = [c EXCEPT ![q] = IF c[q] = 0 THEN 1 ELSE c[q]]
+               /\ coming' = coming \cup ({q} \ Deaf)
+               /\ owing' = o \cup {q}
+    /\ UNCHANGED <<marked, ticks>>
+
 Next == \/ Tick
-        \/ \E t \in Threads : Turn(t) \/ Wake(t)
+        \/ \E t \in Threads : Turn(t) \/ Wake(t) \/ Serve(t)
         \/ \E p \in Peers : Kick(p) \/ Rest(p) \/ \E t \in Threads : Come(p, t)
 
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(Tick)
-    /\ \A t \in Threads : WF_vars(Turn(t))
+    /\ \A t \in Threads : WF_vars(Turn(t)) /\ WF_vars(Serve(t))
     /\ \A p \in Peers : WF_vars(Rest(p))
     /\ \A p \in Peers : \A t \in Threads : WF_vars(Come(p, t))
 
 TypeOK ==
-    /\ where \in [Threads -> 0 .. N]
+    /\ where \in [Threads -> 0 .. 2 * N]
     /\ marked \subseteq Peers
     /\ called \in [Peers -> 0 .. 3]
     /\ coming \subseteq Peers \ Deaf
