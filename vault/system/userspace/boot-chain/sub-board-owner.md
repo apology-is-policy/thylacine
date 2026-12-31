@@ -31,7 +31,7 @@ hazards: []
 abis: []
 design: ["docs/BOARD-STORAGE-DESIGN.md section 11"]
 created: 2026-12-28
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -168,7 +168,11 @@ firmware that changes the clock between two questions is found late.
 
 `usr/board-read` starts its Warden with `card-notice=none`, in so many words: it has nobody to tell of the card's end, and a Warden that is told nothing is to refuse a card (`docs/BOARD-CARD-LOSS.md`).
 
-`tools/test-board-owner.py --mutants`: 26 tests over the real channel and the real record, nine of them of the made-up firmware, 120 planted faults. The second answer in front of the word (2026-12-31) has not run in a guest yet; what follows is from before it. On the emulated Pi 4 fifteen starts of b331ab159 (2026-12-29, 11:56Z to 12:00Z), with the archives that `tools/board-read-ramfs.py` made, were as they have to be, and the thirteen over a card left its bytes as they were. `late-after=2`: answers of 2.5 s are good, the comparison is right, and the thread names the one that was longer than any before (2501 ms). `silent-after=3`: the server is stopped at 6.1 s of the start.
+`tools/test-board-owner.py --mutants`: 26 tests over the real channel and the real record, nine of them of the made-up firmware, 120 planted faults.
+
+The second answer in front of the word ran in guests on 2026-12-31: fourteen starts of 93f823c89 on GitHub's machines (QEMU 11.2, `raspi4b`, archives of `tools/board-read-ramfs.py`) were as they have to be, and none changed a byte of its card. With N=0 and N=1 no server for the card was started; with N=2 it was, and the reader got no card; with N=3 the fault came while a partition was read. The card is slowed to 450 KB/s there, for that machine reads all of it in one second. The whole system over a card that is written to has not run with the second answer yet; what follows is from before it.
+
+On the emulated Pi 4 fifteen starts of b331ab159 (2026-12-29, 11:56Z to 12:00Z), with the archives that `tools/board-read-ramfs.py` made, were as they have to be, and the thirteen over a card left its bytes as they were. `late-after=2`: answers of 2.5 s are good, the comparison is right, and the thread names the one that was longer than any before (2501 ms). `silent-after=3`: the server is stopped at 6.1 s of the start.
 A rehearsal is of the packer's files. A plain `cargo build` of these programs reads the counter without ISB outside the device clock, so it makes other programs than the unit would run.
 `tools/board-owner-boots.py`: the whole system on the emulated Pi 4 over a card that is written to, this example as the owner and `qemu-owner-card` as the Warden ([[sub-warden]]), one start a call and a chain of them over one card. `late` and `last` have to
 run on; in `high`, `silent`, `stuck`, `panel`, `panel-stuck` and `killed` the word ends while a program writes. The sentence has to come within a bound from what the example says of the cause (1 s, 5 s, 11 s), from the panel's end (5 s) and from the Warden's end (2 s), and the image is not written behind it.
