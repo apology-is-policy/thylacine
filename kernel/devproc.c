@@ -996,12 +996,11 @@ static struct Spoor *devproc_attach(const char *spec) {
 // are returned with the partial Walkqid and the caller decides what
 // to do.
 //
-// Reuse-nc contract (stalk / sys_walk_open_handler + clone_walk_zero's
-// mount-cross): a non-NULL nc is the caller's pre-clone and MUST be returned as
+// Reuse-nc contract (stalk's steps + clone_walk_zero's mount-cross): a non-NULL nc is the caller's pre-clone and MUST be returned as
 // wq->spoor -- a 0-element walk then returns nc unchanged with nqid == 0, the
 // shape clone_walk_zero needs to cross the /proc mount (#57). nc == NULL is the
 // legacy direct-call shape (the kernel-internal devproc tests). Same dual mode
-// devramfs_walk adopted at 16b-gamma; without it a mounted devproc is
+// as devramfs_walk; without it a mounted devproc is
 // unreachable through stalk (wq->spoor != nc -> reject).
 static struct Walkqid *devproc_walk(struct Spoor *c, struct Spoor *nc,
                                     const char **name, int nname) {
