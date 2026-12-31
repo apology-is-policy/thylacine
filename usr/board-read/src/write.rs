@@ -38,13 +38,15 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// `new=<16 hex digits> ` and the line that a reader gets.
+    /// `new=<16 hex digits> ` and the line that a reader gets, with numbers as a partition table has them and the tool writes them.
     pub fn read(text: &[u8]) -> Option<Plan> {
         let (new, card) = text.strip_prefix(b"new=")?.split_at_checked(16)?;
         let plain = new.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         let new = u64::from_str_radix(core::str::from_utf8(new).ok()?, 16).ok()?;
-        let card = Card::read(card.strip_prefix(b" ")?)?;
-        (plain && new != card.salt).then_some(Plan { card, new })
+        let text = card.strip_prefix(b" ")?;
+        let card = Card::read(text)?;
+        let numbers = !text.windows(4).any(|w| matches!(w, b" 2=0" | b" 3=0")) && card.sectors.iter().all(|n| n >> 32 == 0) && card.sectors.iter().sum::<u64>() >> 32 == 0;
+        (plain && numbers && new != card.salt).then_some(Plan { card, new })
     }
 }
 
@@ -463,8 +465,11 @@ fn writes(list: &List, read: &mut [u8], out: &mut [u8], far: &mut Far, until: &m
         let k = way.write;
         if way.done == 0 {
             let p = list.all()[k];
-            // What is there now: a write before this one that did nothing would be covered by it.
-            compare(list, p, k, read, until, w)?;
+            // What is there now: a write before this one that did nothing would be covered by it. Not before the first one: everything was
+            // read, and behind `health` and the leave nothing may ask the card for more before something is written.
+            if k > 0 {
+                compare(list, p, k, read, until, w)?;
+            }
             w.say(format_args!("write {} of {}: byte {}, {} bytes.", k + 1, list.n, p.at, p.len));
         }
         let bytes = &mut out[..next.len as usize];

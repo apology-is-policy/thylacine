@@ -83,7 +83,7 @@ def told(line: bytes) -> tuple[int, int, int, int]:
     if not m:
         raise ValueError("this is no line of a card that is written")
     new, salt, system, pool = int(m[1], 16), int(m[2], 16), int(m[3]), int(m[4])
-    if new == salt or min(system, pool) < reads.LEAST:
+    if new == salt or min(system, pool) < reads.LEAST or system + pool >= 1 << 32:
         raise ValueError("no card has this line")
     return new, salt, system, pool
 

@@ -65,7 +65,8 @@ FAULTS = dict(
     the_end_is_wanted_at_once=("hears(&THERE, false, &mut until, w)?;", "hears(&THERE, true, &mut until, w)?;"),
     the_system_is_not_tried=("    if e != READ_ONLY {\n", "    if false {\n"),
     any_size=("if has != Some(wanted) {", "if has.is_none() {"),
-    not_read_before=("            compare(list, p, k, read, until, w)?;\n", ""),
+    not_read_before=("                compare(list, p, k, read, until, w)?;\n", ""),
+    read_once_more_behind_the_leave=("            if k > 0 {\n                compare", "            if true {\n                compare"),
     read_before_as_if_it_were_old=("compare(list, p, k, read, until, w)?;", "compare(list, p, k.min(2), read, until, w)?;"),
     not_read_behind=("        everything(list, list.n, read, &mut until, w)?;\n", ""),
     no_flush=("        let n = w.settle();\n", "        let n = 0;\n"),
@@ -77,8 +78,10 @@ FAULTS = dict(
     nothing_was_written_it_says=("            *far = Far::Under(k);\n", ""),
     one_more_was_answered=("*far = Far::Answered(k + 1);", "*far = Far::Answered(k + 2);"),
     the_last_was_not_answered=("        if way.write > k {\n            *far = Far::Answered(k + 1);\n        }\n", ""),
-    the_same_salt_twice=("(plain && new != card.salt)", "plain"),
-    any_digits=("(plain && new != card.salt)", "(new != card.salt)"),
+    the_same_salt_twice=("(plain && numbers && new != card.salt)", "plain && numbers"),
+    a_number_with_a_nought_before_it=("matches!(w, b\" 2=0\" | b\" 3=0\")", "matches!(w, b\" 9=0\")"),
+    more_than_a_table_has=(".sum::<u64>() >> 32 == 0", ".sum::<u64>() >> 40 == 0"),
+    any_digits=("(plain && numbers && new != card.salt)", "(numbers && new != card.salt)"),
 )
 # Of the tool: what the judge has to find, and what the maker has to lay.
 JUDGE = dict(
@@ -88,6 +91,7 @@ JUDGE = dict(
     the_last_state_only=("next((k for k, b in reversed(row) if b == got), None)", "row[-1][0]"),
     later_ones_are_not_told=("    if late:\n", "    if False:\n"),
     two_writes_alike_for_the_mac=("            if any(now == b for _, b in row):\n", "            if False:\n"),
+    more_than_a_table_has_for_the_mac=(" or system + pool >= 1 << 32", ""),
     another_list=("(511, 2), (7 * SECTOR", "(511, 3), (7 * SECTOR"),
     nothing_beside=("BESIDE, PIECE = 8,", "BESIDE, PIECE = 7,"),
 )
@@ -194,6 +198,12 @@ def judged(tool, cards: pathlib.Path) -> str:
             if (cards / name).exists():
                 bad.append("a card that is none is left")
                 (cards / name).unlink()
+    for wrong in (b"2=0" + b"%d" % 16381, b"2=4294967295"):
+        try:
+            tool.told(re.sub(rb"2=\d+", wrong, line))
+            bad.append(f"a line that no card has: {wrong}")
+        except ValueError:
+            pass
     good, said = look("right", [(pool(2060), old(2060))])
     if not any("AND OF LATER ONES" in s for s in said):
         bad.append(f"a hole among the writes: {said}")

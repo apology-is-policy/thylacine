@@ -247,7 +247,7 @@ fn a_right_card_is_written_and_read_back() {
     let (good, w) = run(made());
     assert!(good, "{:?}", w.said);
     let list = List::new(PLAN);
-    // Each write is one of the list, whole and in its order, and before each one its place is read.
+    // Each write is one of the list, whole and in its order, and before each one but the first its place is read.
     let mut at = 0;
     for p in list.all() {
         let mut far = 0;
@@ -259,7 +259,8 @@ fn a_right_card_is_written_and_read_back() {
     }
     assert_eq!(at, w.writes.len());
     let mut log = vec!["start", "attach", "write 2", "open 2", "open 3", "read", "health", "ask"];
-    log.extend(list.all().iter().flat_map(|_| ["read", "write"]));
+    log.push("write");
+    log.extend(list.all()[1..].iter().flat_map(|_| ["read", "write"]));
     log.extend(["flush", "read", "close"]);
     assert_eq!(w.log, log);
     // What the card has is what the whole list leaves, and the sectors beside it are as they were.
@@ -512,6 +513,12 @@ fn the_line_of_the_card() {
         text.replace("0 salt", "0  salt"),
         text.replace("0 salt", "0salt"),
         text.replace("3=3145728", "3=8191"),
+        text.replace("3=3145728", "3=03145728"),
+        text.replace("2=8197", "2=08197"),
+        text.replace("3=3145728", "3=4294967296"),
+        text.replace("2=8197", "2=4294967296"),
+        // One table has them both.
+        text.replace("3=3145728", "3=4294959099"),
         format!("{text} "),
         String::new(),
         "new=".into(),
@@ -519,6 +526,8 @@ fn the_line_of_the_card() {
     ] {
         assert_eq!(Plan::read(bad.as_bytes()), None, "{bad}");
     }
+    let most = text.replace("3=3145728", "3=4294959098");
+    assert_eq!(List::new(Plan::read(most.as_bytes()).unwrap()).n, 9 + 32 + 64 + 4);
     let mut w = made();
     assert!(!once(None, &mut vec![0; 2 * CHUNK], &mut w));
     assert_eq!(w.log, [""; 0]);
