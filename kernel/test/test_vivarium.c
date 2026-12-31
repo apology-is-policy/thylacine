@@ -7496,7 +7496,7 @@ void test_vivarium_poll_translated_long_and_short(void) {
         spoor_ref(rd[2]);                          // the table's
         made = viv_socktab_ready_install(p->socktab, (s32)fd[2], e.epoch, rd[2]);
         (void)image_cache_evict_idle_for_test();
-        pool0 = capacity_pool_charged();
+        pool0 = test_pool_own();
         for (u32 k = 0; k < 2; k++) {
             const u32 n = lengths[k];
             vpt_fill(n, fd[0], fd[1], fd[2]);
@@ -7510,8 +7510,8 @@ void test_vivarium_poll_translated_long_and_short(void) {
             }
         }
         refs  = viv_ready_refs(rd[2]);
-        pool1 = capacity_pool_charged();
-        const u32 room = capacity_pool_pages() - pool0;
+        pool1 = test_pool_own();
+        const u32 room = test_pool_room();
         capacity_pool_park_for_test(room);
         vpt_fill(VPT_MAX, fd[0], fd[1], fd[2]);
         refused = viv_poll_translated(p, g_vpt, VPT_MAX, 0);
