@@ -156,16 +156,18 @@ struct CpuSched {
 
     // This CPU's last look at its deadlines found one long past: its host had not run it
     // (timerwait_tick). Until the next look it gives away what it wakes, and takes nothing
-    // from a peer. Only this CPU reads or writes it, with IRQs masked.
+    // back from an idle peer. Only this CPU reads or writes it, with IRQs masked.
     bool           came_late;
 
     // The peer that this CPU told last that there is work: the next search for one
     // begins behind it. A hint: any value will do.
     u32            told;
 
-    // The peers whose queues this CPU's last tick saw work in, a bit each. Only this CPU's
-    // tick reads or writes it.
+    // The peers whose queues this CPU's last tick saw work in, a bit each, and for how many
+    // ticks in a row it has told others of a thread that waits on an idle one. Only this
+    // CPU's tick reads or writes them.
     u32            late;
+    u32            unheard;
 };
 
 static struct CpuSched g_cpu_sched[DTB_MAX_CPUS];
@@ -541,7 +543,8 @@ static unsigned select_idle_target(unsigned prev_cpu) {
         if (i == prev_cpu) continue;
         struct CpuSched *peer = &g_cpu_sched[i];
         if (!peer->initialized) continue;
-        if (!peer->idle_in_wfi) continue;
+        // One that has not come yet for the thread in its queue gets no second.
+        if (!peer->idle_in_wfi || cpu_has_queued_work(peer)) continue;
         return i;
     }
     return DTB_MAX_CPUS;
@@ -927,7 +930,7 @@ bool sched_notify_enabled_for_test(void) {
 //
 // The walk begins behind the peer that was told last. A virtual CPU that its host does
 // not run stays marked idle, and an IPI does nothing for it: told again each tick, it
-// would keep the word from every other peer.
+// would keep the word from every other peer. Those in `skip` are not told, a bit each.
 //
 // Closes R5-H F78. Without this, ready/wakeup placing work on this CPU's
 // tree leaves an idle peer waiting in WFI for its next 1 ms tick (or, during
@@ -944,7 +947,7 @@ bool sched_notify_enabled_for_test(void) {
 //
 // Gated by g_sched_notify_enabled — disabled during in-kernel tests,
 // enabled before /init runs.
-static bool sched_notify_idle_peer(void) {
+static bool sched_notify_idle_peer(u32 skip) {
     if (!g_sched_notify_enabled) return false;
 
     unsigned self = smp_cpu_idx_self();
@@ -961,7 +964,7 @@ static bool sched_notify_idle_peer(void) {
         // Relaxed read — the racy outcome (peer woke between read and IPI)
         // is benign: the IPI fires, peer's already-running IPI handler
         // runs as a no-op, control returns to peer's loop.
-        if (!peer->idle_in_wfi) continue;
+        if (!peer->idle_in_wfi || (skip >> i & 1u)) continue;
         __atomic_store_n(&g_cpu_sched[self].told, i, __ATOMIC_RELAXED);
         // Found an idle peer. Send IPI; ignore failure (gic_send_ipi
         // returns false on out-of-range CPU idx, which can't happen here).
@@ -1123,7 +1126,7 @@ void ready_on(unsigned target_cpu, struct Thread *t) {
     // rest and takes the thread itself. Cross-CPU placement ->
     // make the target reschedule + consider the placed thread.
     if (target_cpu == self) {
-        if (!takes_it) (void)sched_notify_idle_peer();
+        if (!takes_it) (void)sched_notify_idle_peer(0u);
     } else {
         // #866 F1: set the target's need_resched so its next preempt_check_irq
         // (timer tick OR the IPI below) actually reschedules and considers the
@@ -1399,6 +1402,81 @@ void sched_finish_task_switch(void) {
     sched_resume_tail(this_cpu_sched());
 }
 
+// The thread that `self` may run first out of `peer`'s queue, claimed by its on_cpu, or NULL.
+static struct Thread *steal_from(struct CpuSched *peer, unsigned self, bool *contended_out) {
+    if (!spin_trylock(&peer->lock)) {
+        // Peer is mid-mutation (insert/remove/pick). We couldn't see
+        // its tree. Mark contended so the caller can distinguish
+        // "saw nothing" from "couldn't see anything".
+        if (contended_out) *contended_out = true;
+        return NULL;
+    }
+
+    // Pick the highest-priority STEALABLE thread from peer.
+    //
+    // SMP redesign (ARCH 8.4.2, invariant I-21): never migrate a CPU-pinned
+    // thread (cpu_pinned). Pinned == every per-CPU idle (cpu0's bootcpu_idle
+    // + each secondary's) + kthread -- all run on a static boot/idle stack
+    // that belongs to one specific CPU. Under the uniform-EL1h model
+    // exception frames build on the running thread's stack; migrating a
+    // boot-stack thread to another CPU would build its frames on a stack its
+    // origin CPU still owns -> cross-CPU stack corruption. cpu_pinned is the
+    // single clean predicate REPLACING the prior (kstack_base != NULL &&
+    // cand != g_bootcpu_idle) gate: the g_bootcpu_idle special case (a real
+    // kstack the kstack_base gate did NOT exclude) was the #860 root cause;
+    // a pinned in-tree idle is now skipped here by construction.
+    struct Thread *stolen = NULL;
+    for (unsigned b = 0; b < SCHED_BAND_COUNT && !stolen; b++) {
+        // #866 F2: walk PAST pinned threads within the band -- a non-pinned
+        // thread queued BEHIND a pinned one (behind kthread, or behind a
+        // CPU's in-tree idle in BAND_IDLE) is still stealable. The prior
+        // head-only check skipped the WHOLE band when its head was pinned,
+        // diverging from sched_alpha.tla's StealCand (ANY non-pinned runq
+        // member), and would strand what waits behind a pinned thread with an
+        // older key. The vd_t sort is preserved: the FIRST non-pinned
+        // thread in the band is the lowest-vd_t one.
+        for (struct Thread *cand = peer->run_tree[b]; cand;
+             cand = cand->runnable_next) {
+            if (cand->cpu_pinned || !thread_may_run_on(cand, self)) continue;
+            // ARCH 8.4.5 steal-invariant: we hold peer->lock, so peer is not
+            // mid-switch (its spin_trylock would have failed) and its tree
+            // holds only RUNNABLE, !on_cpu threads (RunqOnCpuSafe). Fail loud
+            // if that ever breaks rather than steal a half-saved ctx.
+            ASSERT_OR_DIE(cand->state == THREAD_RUNNABLE &&
+                          !__atomic_load_n(&cand->on_cpu, __ATOMIC_ACQUIRE),
+                          "try_steal: victim not RUNNABLE-and-off-cpu (run-tree invariant)");
+            stolen = cand;
+            unlink(peer, stolen);
+            break;
+        }
+    }
+
+    // #801/F1: claim the victim under peer->lock BEFORE releasing it.
+    // Otherwise `stolen` sits out-of-tree + RUNNABLE + on_cpu==false in an
+    // unlocked limbo between here and the picker's on_cpu set (~line 670),
+    // so a concurrent thread_free could observe it free-able and reclaim it
+    // mid-steal (a UAF on its ctx/kstack -- the F1 window the SMP prosecutor
+    // found; production-unreachable today since only tests free a RUNNABLE
+    // in-tree thread, but closed here for any future caller). Setting on_cpu
+    // under peer->lock means a racing test claim, which also takes
+    // peer->lock, either unlinked `stolen` FIRST (we won't find it) or finds
+    // it gone and fails, and thread_free then refuses the readied thread
+    // that has not exited. RELAXED matches the
+    // picker's set; the peer->lock release/acquire is the inter-CPU publish
+    // edge. on_cpu is later cleared normally when `stolen` is switched out.
+    if (stolen) {
+        __atomic_store_n(&stolen->on_cpu, true, __ATOMIC_RELAXED);
+        // An idle CPU was told when this was placed on it, and has not come. It counts as
+        // idle again when it says so itself, as it does before each park: until then
+        // nothing more is placed on it. In the test phase nobody told it.
+        if (g_sched_notify_enabled && peer->idle_in_wfi && !cpu_has_queued_work(peer))
+            peer->idle_in_wfi = false;
+    }
+
+    spin_unlock(&peer->lock);
+    return stolen;
+}
+
 // P2-Ce: try to steal a runnable thread from a peer CPU's run tree.
 // Returns NULL if no peer has work or all peers' locks are held by
 // other ops. The stolen thread is REMOVED from the peer's tree;
@@ -1437,72 +1515,12 @@ static struct Thread *try_steal(struct CpuSched *cs, bool *contended_out) {
         if (i == self) continue;
         struct CpuSched *peer = &g_cpu_sched[i];
         if (!peer->initialized) continue;
-
-        if (!spin_trylock(&peer->lock)) {
-            // Peer is mid-mutation (insert/remove/pick). We couldn't see
-            // its tree. Mark contended so the caller can distinguish
-            // "saw nothing" from "couldn't see anything".
-            if (contended_out) *contended_out = true;
-            continue;
-        }
-
-        // Pick the highest-priority STEALABLE thread from peer.
-        //
-        // SMP redesign (ARCH 8.4.2, invariant I-21): never migrate a CPU-pinned
-        // thread (cpu_pinned). Pinned == every per-CPU idle (cpu0's bootcpu_idle
-        // + each secondary's) + kthread -- all run on a static boot/idle stack
-        // that belongs to one specific CPU. Under the uniform-EL1h model
-        // exception frames build on the running thread's stack; migrating a
-        // boot-stack thread to another CPU would build its frames on a stack its
-        // origin CPU still owns -> cross-CPU stack corruption. cpu_pinned is the
-        // single clean predicate REPLACING the prior (kstack_base != NULL &&
-        // cand != g_bootcpu_idle) gate: the g_bootcpu_idle special case (a real
-        // kstack the kstack_base gate did NOT exclude) was the #860 root cause;
-        // a pinned in-tree idle is now skipped here by construction.
-        struct Thread *stolen = NULL;
-        for (unsigned b = 0; b < SCHED_BAND_COUNT && !stolen; b++) {
-            // #866 F2: walk PAST pinned threads within the band -- a non-pinned
-            // thread queued BEHIND a pinned one (behind kthread, or behind a
-            // CPU's in-tree idle in BAND_IDLE) is still stealable. The prior
-            // head-only check skipped the WHOLE band when its head was pinned,
-            // diverging from sched_alpha.tla's StealCand (ANY non-pinned runq
-            // member), and would strand what waits behind a pinned thread with an
-            // older key. The vd_t sort is preserved: the FIRST non-pinned
-            // thread in the band is the lowest-vd_t one.
-            for (struct Thread *cand = peer->run_tree[b]; cand;
-                 cand = cand->runnable_next) {
-                if (cand->cpu_pinned || !thread_may_run_on(cand, self)) continue;
-                // ARCH 8.4.5 steal-invariant: we hold peer->lock, so peer is not
-                // mid-switch (its spin_trylock would have failed) and its tree
-                // holds only RUNNABLE, !on_cpu threads (RunqOnCpuSafe). Fail loud
-                // if that ever breaks rather than steal a half-saved ctx.
-                ASSERT_OR_DIE(cand->state == THREAD_RUNNABLE &&
-                              !__atomic_load_n(&cand->on_cpu, __ATOMIC_ACQUIRE),
-                              "try_steal: victim not RUNNABLE-and-off-cpu (run-tree invariant)");
-                stolen = cand;
-                unlink(peer, stolen);
-                break;
-            }
-        }
-
-        // #801/F1: claim the victim under peer->lock BEFORE releasing it.
-        // Otherwise `stolen` sits out-of-tree + RUNNABLE + on_cpu==false in an
-        // unlocked limbo between here and the picker's on_cpu set (~line 670),
-        // so a concurrent thread_free could observe it free-able and reclaim it
-        // mid-steal (a UAF on its ctx/kstack -- the F1 window the SMP prosecutor
-        // found; production-unreachable today since only tests free a RUNNABLE
-        // in-tree thread, but closed here for any future caller). Setting on_cpu
-        // under peer->lock means a racing test claim, which also takes
-        // peer->lock, either unlinked `stolen` FIRST (we won't find it) or finds
-        // it gone and fails, and thread_free then refuses the readied thread
-        // that has not exited. RELAXED matches the
-        // picker's set; the peer->lock release/acquire is the inter-CPU publish
-        // edge. on_cpu is later cleared normally when `stolen` is switched out.
-        if (stolen)
-            __atomic_store_n(&stolen->on_cpu, true, __ATOMIC_RELAXED);
-
-        spin_unlock(&peer->lock);
-
+        // A CPU that came late has given its sleeper to an idle peer and is back here
+        // before that one has come: the thread would sleep here again. If the peer does not
+        // come either, the park is one over a peer's backlog, so this CPU looks again in
+        // 4 ms, in time by then. A busy peer's work is nothing it gave away.
+        if (cs->came_late && peer->idle_in_wfi) continue;
+        struct Thread *stolen = steal_from(peer, self, contended_out);
         if (stolen) return stolen;
     }
     return NULL;
@@ -1521,16 +1539,7 @@ static struct Thread *try_steal(struct CpuSched *cs, bool *contended_out) {
 // redesign pins (user-directed). Push is deferred to real heterogeneous HW
 // (the empirical-EAS verification boundary, §8.4.4); v1.0 is pull-only. Same
 // signature + contract as try_steal (the implementation it currently wraps).
-//
-// A CPU that came late has given its sleeper to an idle peer and goes idle itself: without
-// the check it would be back for the thread before the peer has come. If the peer does not
-// come either, the park is one over a peer's backlog, so this CPU looks again in 4 ms, and
-// takes it then.
 static struct Thread *balance_pull(struct CpuSched *cs, bool *contended_out) {
-    if (cs->came_late) {
-        if (contended_out) *contended_out = false;
-        return NULL;
-    }
     return try_steal(cs, contended_out);
 }
 
@@ -3031,6 +3040,9 @@ void sched_idle_park(bool tickless) {
         sched();
         if (__atomic_load_n(&cs->nctxt, __ATOMIC_RELAXED) == nctxt0) break;
     }
+    // A peer that took a thread out of this queue has called this CPU not idle (steal_from).
+    // Before the last look at the peers' queues, as above before the first.
+    sched_set_idle_in_wfi(true);
     // TI-4d work-conservation sample: we are committed to parking THIS CPU.
     // Our OWN non-idle tree is empty, so a positive sched_has_runnable_work()
     // here is a PEER's queued backlog this CPU is about to sleep through: in
@@ -3165,25 +3177,58 @@ static bool cpu_has_surplus_for_kick(struct CpuSched *cs, bool *contended_out) {
     return found;
 }
 
-// Does a peer's queue hold work that an idle CPU could take, and did it a tick ago too?
+// The peers whose queues hold work that another CPU could take, and held some at this
+// CPU's tick before too, a bit each; and those that are marked idle.
 // The CPU that has the queue comes for a thread placed on it, or tells an idle one with
 // its own tick, within a millisecond. A virtual CPU that its host does not run does
 // neither, and nobody else knows. Two looks, for one meets work that is just being
-// fetched. A peer's lock is taken, if it is free, only when both saw its queue.
-static bool peer_is_late(struct CpuSched *cs, unsigned self) {
-    u32 late = 0;
-    bool idle = false;
+// fetched. A peer's lock is taken, if it is free, only when both saw its queue. With no
+// peer idle there is nobody to tell, and each CPU's queue gets its turn there.
+static u32 late_peers(struct CpuSched *cs, unsigned self, u32 *idle_out) {
+    u32 late = 0, idle = 0, found = 0;
     for (unsigned i = 0; i < DTB_MAX_CPUS; i++) {
         struct CpuSched *peer = &g_cpu_sched[i];
         if (i == self || !peer->initialized) continue;
-        if (peer->idle_in_wfi) idle = true;
+        if (peer->idle_in_wfi) idle |= 1u << i;
         if (cpu_has_queued_work(peer)) late |= 1u << i;
     }
     u32 again = idle ? late & cs->late : 0u;
     cs->late = late;
-    for (unsigned i = 0; again; i++, again >>= 1)
-        if ((again & 1u) && cpu_has_surplus_for_kick(&g_cpu_sched[i], NULL)) return true;
-    return false;
+    for (unsigned i = 0; again >> i; i++)
+        if ((again >> i & 1u) && cpu_has_surplus_for_kick(&g_cpu_sched[i], NULL)) found |= 1u << i;
+    *idle_out = idle;
+    return found;
+}
+
+// All that waits on `peer` and may run here, into this CPU's own queue, where it gets its
+// turn. In the tree before on_cpu clears: out of both it would look free to thread_free.
+static void take_over(struct CpuSched *cs, unsigned self, struct CpuSched *peer) {
+    spin_lock(&cs->lock);
+    struct Thread *t;
+    while ((t = steal_from(peer, self, NULL)) != NULL) {
+        insert_sorted(cs, t);
+        __atomic_store_n(&t->on_cpu, false, __ATOMIC_RELEASE);
+        if (sched_should_preempt_on_wake(cs, t)) need_resched_set(self);
+    }
+    spin_unlock(&cs->lock);
+}
+
+// From the tick of a CPU that runs a thread: work that waits on a peer which does not come.
+// An idle peer is told, another one each tick. When each has been and none came, and the
+// late one counts as idle, so that its queue moves by no tick of its own, this CPU takes
+// the work itself, busy as it is. True if it did either.
+static bool help_late_peers(struct CpuSched *cs, unsigned self) {
+    u32 idle, late = late_peers(cs, self, &idle), others = 0;
+    for (u32 left = idle & ~late; left; left &= left - 1u) others++;
+    if (!(late & idle)) cs->unheard = 0;
+    else if (cs->unheard++ >= others) {
+        cs->unheard = 0;
+        unsigned i = 0;
+        while (!((late & idle) >> i & 1u)) i++;
+        take_over(cs, self, &g_cpu_sched[i]);
+        return true;
+    }
+    return late && sched_notify_idle_peer(late);
 }
 
 #ifdef KERNEL_TESTS
@@ -3208,7 +3253,8 @@ bool sched_cpu_has_surplus_for_test(unsigned cpu, bool *contended_out) {
 bool sched_peer_is_late_for_test(void) {
     irq_state_t s = spin_lock_irqsave(NULL);
     unsigned self = smp_cpu_idx_self();
-    bool late = peer_is_late(&g_cpu_sched[self], self);
+    u32 idle;
+    bool late = late_peers(&g_cpu_sched[self], self, &idle) != 0u;
     spin_unlock_irqrestore(NULL, s);
     return late;
 }
@@ -3324,8 +3370,8 @@ void sched_tick(void) {
     // in-kernel test phase stays UP-quiescent.
     struct CpuSched *cs = &g_cpu_sched[cpu];
     if (g_sched_notify_enabled && t != cs->idle &&
-        (peer_is_late(cs, cpu) || cpu_has_surplus_for_kick(cs, NULL)))
-        (void)sched_notify_idle_peer();
+        !help_late_peers(cs, cpu) && cpu_has_surplus_for_kick(cs, NULL))
+        (void)sched_notify_idle_peer(0u);
 }
 
 // Not inlined: tools/check-kernel-stack.py names it, for a system call that goes no further.
