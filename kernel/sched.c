@@ -2253,7 +2253,8 @@ void sched_dump_runnable(const char *tag) {
 // nothing, since wake_rendez_waiter's caller re-checks SLEEPING on r under r->lock.
 //
 // Order: wait_lock -> a base's lock -> r->lock -> CpuSched.lock. The tick enters at the
-// base's lock. At most one base's lock is held, and a holder has IRQs masked: the
+// base's lock, and a wake has let go of the two in the middle before it takes the last.
+// At most one base's lock is held, and a holder has IRQs masked: the
 // tick's IRQ takes it. A CPU waits for the lock of its own base and tries another's.
 //
 // A sleeper links on the CPU it runs on, with IRQs masked until it has switched out,

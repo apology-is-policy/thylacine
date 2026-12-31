@@ -126,6 +126,8 @@
 (*   takes the Rendez lock and unlinks; TickFire, which re-checks, wakes   *)
 (*   and releases. Lock order, wait_lock -> base -> rendez -> CpuSched,    *)
 (*   excludes AB-BA at the impl level (audit + code review).               *)
+(*   A wake readies the thread behind its last step, with no lock of these *)
+(*   held. That is no step here: "woken" lasts as long as it likes.        *)
 (*                                                                         *)
 (*   The tick is that of any CPU: no step says whose. The base's own CPU   *)
 (*   waits for the Rendez lock, another one does not, and lets go of the   *)

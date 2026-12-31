@@ -122,6 +122,16 @@ as late. And a CPU whose deadline was served for it did not know that it had bee
 sleeper back from the peer that was just being woken. Now each look finds out first who is late, this
 CPU included, and wakes behind that.
 
+**The cure made the worst wake later.** Beside four busy loops, which hold no CPU for good, a round's
+99th percentile was what it had been and its worst wake 15 to 17 ms, for 7 to 11 before. I had
+argued that it could not be: whoever serves a deadline is awake. A journal of the late wakes said
+otherwise. The CPU that woke the sleeper held the lock of its Rendez while it sent the interrupt. The
+interrupt is a way out to the host, and the host, busy, ran something else there. The CPU that was
+called had the sleeper running within 20 us, and the sleeper waited for the lock. With more wakes made
+by a CPU that computes, more of them ended so. It is as old as the kernel, and on main. The lock is let
+go before the interrupt now: 88 of 130 journals had that wait in them, and of 101 since, none. What is
+left waits for a CPU that the host does not run.
+
 **Checked:** the suite on the Pi, 3,591 of 3,595 with four skips, and twenty-five planted faults, each
 red in its own test, over the form that the fourth review saw; every state of both models by TLC. What
 ran over its cures is in the commits that follow.

@@ -784,12 +784,21 @@ The CPU that let the deadline pass was called by its own timer then. That is not
 2 ms old, over any later one, and an interrupt is sent with the first, so that nothing is placed there
 until it has come. The two locks on the way, of the other CPU's base and of the sleeper's Rendez, are
 only tried. The CPU that holds one may be the very one that is not run, and what is left is found at
-the next look. The lock of the base is let go before the wake, which sends an interrupt: a host may
-stop the server there, and the late CPU, come at last, would wait for that.
+the next look. The lock of the base is let go before the wake: the late CPU, come at last, would wait
+for as long as that takes.
 
 Each look has one order. First the CPU finds out whether it is late itself. Then it notes every other
 one that is, then it wakes their sleepers, and at last its own. So no sleeper of a late CPU, this one's
 included, goes to another that is as late.
+
+**A wake holds nothing that its sleeper needs.** `ready()` may send an interrupt. In a guest that is a
+way out to the host, and a busy one lets another program run then: the CPU that woke somebody stops
+there for 4 to 22 ms on the Pi beside four busy loops. Until 2026-12-31 it held the lock of the Rendez
+meanwhile. The CPU that it had called ran the sleeper within 20 us, and the sleeper waited for that lock
+to leave its sleep. So `wake_rendez_waiter` lets go of it before `ready()`. In between the thread is
+RUNNABLE, in no queue, and the waker's alone, which has IRQs masked. In a journal of the late wakes
+there 88 of 130 had waited so, and none of 101 since. Of 15,000 sleeps beside each of one, two and three
+computing threads 58, 58 and 56 were over 6 ms late, and then none, 6 and 26.
 
 A CPU that comes late all the same gives the sleeper away: it has `came_late` until its next look. One
 of its own deadlines is long past then, or another CPU has served that one and called this one 2 ms ago
@@ -816,8 +825,10 @@ stops that CPU again, a busy one serves the next deadline.
   busy CPU takes from those alone: the queue moves by its own CPU's ticks when the host runs
   that CPU.
 - A sleeper whose CPU was stopped while it held the lock of its timer base, or whoever holds that
-  of its Rendez: also a CPU that was serving it. And one whose CPU was stopped before it had
-  switched away from it (`on_cpu`): nobody else has its registers.
+  of its Rendez. One whose waker was stopped before it had put it into a queue. And one whose CPU was
+  stopped before it had switched away from it (`on_cpu`): nobody else has its registers.
+- A thread that is woken under a lock of a higher layer which it takes on its way out: that of a poll
+  list, of a 9P client, or its own `wait_lock` in the walk of a group's death (S29-847).
 - A CPU that was called, while the host stops the one that called it between the note and the
   interrupt. Others pass it over, and it sleeps on until that one runs again or its own next
   look. (The kernel itself does not switch there: IRQs are masked from the one to the other.)
@@ -875,4 +886,6 @@ own, so that no host has a say in them. How many looks it takes:
 `one_that_has_been_by_is_told_again`, `a_held_lock_costs_a_look_alone`, `a_pause_costs_no_look`,
 `one_that_was_called_just_now_is_waited_for`. Where a thread goes:
 `a_called_cpu_gets_nothing_more`, `a_late_cpu_takes_nothing_back`.
-When another CPU serves a deadline, and what it does not wait for: `a_long_past_deadline_is_anybodys`.
+When another CPU serves a deadline, what it does not wait for, and what it holds while it wakes:
+`a_long_past_deadline_is_anybodys`. Where the sleeper goes then: `no_sleeper_goes_to_a_cpu_that_is_late`,
+`a_cpu_whose_deadline_was_served_came_late`.

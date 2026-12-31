@@ -308,7 +308,8 @@ idle CPU's sleep, so it wakes nobody for itself. First it notes every late CPU
 as called, dated back by those 2 ms so that it counts as staying away at once, and sends the
 interrupt. One that somebody called since is dated back all the same (`note_called_before`): its timer
 had called it before. With the notes behind the wakes a sleeper would be placed on that same idle CPU,
-or on another that is as late. The locks of the base and of the Rendez are tried, never waited for.
+or on another that is as late. The locks of the base and of the Rendez are tried, never waited for,
+and neither is held over the `ready()`, which may stop at its interrupt ([[sub-kernel-rendez]]).
 From C8b (2026-11-03, one base for each CPU) until then a sleeper with every other CPU
 computing was a hostage: its CPU served it 130 to 190 ms late, came, was the only idle one, and got
 it back. `scheduler.a_long_past_deadline_is_anybodys`, `a_busy_cpu_serves_a_long_past_deadline`,

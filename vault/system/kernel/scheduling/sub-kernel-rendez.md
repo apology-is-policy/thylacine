@@ -229,7 +229,7 @@ rendez under all three locks ([[dec-2026-11-03-c8b-timer-bases]]).
 `earliest` with no lock and is usually done. Past that it wakes expired
 sleepers **one at a time**: each iteration takes the base's lock, finds
 one expired entry, takes its `r->lock`, unlinks, drops the base's lock, and
-wakes on a hit under `r->lock` alone, so a burst of simultaneous timeouts
+wakes on a hit with `r->lock` alone, so a burst of simultaneous timeouts
 cannot stall a sleeper leaving that base behind one long hold (the P5-tsleep
 F6 fix), nor a wake that takes long the CPU whose base it is.
 `now` is sampled once so the set this pass wakes is fixed and the loop
@@ -255,6 +255,16 @@ or `r->lock`. An owner that reads its mark clear skips the base's lock
 and takes `r->lock` next, which is why the tick unlinks under `r->lock`
 and not before it. A stale entry is harmless: the tick takes it off and
 wakes nothing, since it re-checks SLEEPING and `r->waiter` there.
+
+**A wake holds nothing of its sleeper's over `ready()`** (S29-845).
+`wake_rendez_waiter` clears the waiter, makes the thread RUNNABLE, lets go of
+`r->lock` and then readies it. `ready()` may send an IPI, and in a guest a host
+may stop the CPU there. The thread, run by the CPU that was called, takes
+`r->lock` to leave its sleep: beside four busy loops on the Pi it waited 4 to
+22 ms for it. From the release to `ready()` the thread is in no queue, `r` has no
+waiter, IRQs are masked, and the waker touches `r` no more.
+`scheduler.a_long_past_deadline_is_anybodys` holds a run queue and finds the
+Rendez free.
 
 **Which base.** A sleeper links on the CPU it runs on, with IRQs masked
 until it has switched out, so its own base's tick cannot find it
@@ -290,8 +300,8 @@ The full chain, outermost first:
     lock-proc-table -> wait_lock -> a timer base's lock -> r->lock -> cs->lock
 
 Every one of those edges is taken in that order at every site. The tick
-enters at the base's lock and a wake at `r->lock`; at most one base's lock
-is held at a time.
+enters at the base's lock and a wake at `r->lock`, and either has let go of
+both before it takes `cs->lock`; at most one base's lock is held at a time.
 
 `timerwait_earliest_deadline` — read by the tickless idle path — is one
 load of this CPU's `earliest`, with no lock. It covers this CPU's base

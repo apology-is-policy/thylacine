@@ -21,6 +21,9 @@ Position in the chain: below [[lock-timerwait]], above [[lock-runq]].
 
     lock-proc-table -> lock-wait -> lock-timerwait -> lock-rendez -> lock-runq
 
+Nothing takes a run queue's lock under this one since 2026-12-31: a wake lets go of it
+first (below). The order stays, for whatever would.
+
 **The producer's obligation is part of the lock's contract.** `cond`
 reads the producer's state, so the producer must either hold `r->lock`
 while making the condition true, or call `wakeup(r)` — which takes it —

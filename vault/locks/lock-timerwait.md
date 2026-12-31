@@ -51,9 +51,10 @@ cpu0 at its 4 ms backstop.
 - One find and unlink, in `timer_base_expire`, and then **released before
   the wake**, so a burst of simultaneous timeouts cannot stall a sleeper
   leaving this base behind one long hold (the P5-tsleep F6 fix). The wake
-  runs under the Rendez's lock alone. It takes a run-queue lock and sends an
-  IPI, where a host may stop the CPU, and with another CPU serving this base
-  its own CPU would come and wait here (S29-845,
+  has the Rendez's lock alone, and lets go of that too before `ready()`,
+  which takes a run-queue lock and sends an IPI, where a host may stop the
+  CPU. Under this lock the base's own CPU, come at last, would wait for that
+  when another one serves it (S29-845,
   `scheduler.a_long_past_deadline_is_anybodys`).
 - The full registration in `tsleep`, with [[lock-wait]] above and
   [[lock-rendez]] below.
