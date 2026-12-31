@@ -10,6 +10,7 @@ Needs rustc. With all faults some minutes.
 from __future__ import annotations
 
 import concurrent.futures
+import functools
 import importlib.util
 import os
 import pathlib
@@ -198,6 +199,7 @@ def judged(tool, cards: pathlib.Path) -> str:
     new, salt, _, n = tool.told(line)
     begin, listed = size - n * tool.SECTOR, tool.writes(new, n)
     pieces, bad = calls(tool, line), []
+    tool.states, tool.fresh = functools.cache(tool.states), functools.cache(tool.fresh)          # the same for each look
 
     def look(name: str, spoil=(), far=None):
         with (cards / "before").open("rb") as a, (cards / name).open("rb") as b:
@@ -226,7 +228,7 @@ def judged(tool, cards: pathlib.Path) -> str:
             bad.append(f"{stop}: the program and the tool do not count alike")
         good, said = look(stop)
         # A sector that has a part of a write is neither old nor new for a judge who is not told how far it was.
-        if stop.endswith("~") or not stop.endswith("+") and (listed[k][0] + done) % tool.SECTOR:
+        if stop.endswith("~") or not stop.endswith("+") and done and (listed[k][0] + done) % tool.SECTOR:
             if good or not all("neither old nor new" in s for s in said) or len(said) != 1:
                 bad.append(f"{stop}: {said}")
         elif stop.endswith("+") and k + 1 == len(listed):
@@ -244,14 +246,20 @@ def judged(tool, cards: pathlib.Path) -> str:
             if good != right or not said:
                 bad.append(f"{stop}, held to {far}: {good}, {said}")
     # The seventh call is within the long write, at the place of its sector 1024. One sector of what was answered is missing, one is there that
-    # nobody asked for, both, or one of what was asked for.
+    # nobody asked for, both, one of what was asked for, and such a one in two parts: the first alone may be new.
+    def of_the_long_one(s: int) -> tuple[bytes, bytes]:
+        return tool.reads.sector(salt, 3, 2051 + s), tool.fresh(new, 2, 2051 + s)
+    (gone, _), (_, more), (before, asked) = map(of_the_long_one, (3, 1500, 1100))
     for name, spoil, right in (
-            ("less than was answered", [(3, False)], False),
-            ("more than was asked for", [(1500, True)], False),
-            ("both", [(3, False), (1500, True)], False),
-            ("a sector of the call", [(1100, True)], True)):
-        good, said = look("7", [(begin + (2051 + s) * tool.SECTOR, tool.fresh(new, 2, 2051 + s) if there else tool.reads.sector(salt, 3, 2051 + s)) for s, there in spoil], pieces[6])
-        if good != right or (not right and not any("less than was answered or more than was asked for" in s for s in said)):
+            ("less than was answered", {3: gone}, "less than was answered or more than was asked for"),
+            ("more than was asked for", {1500: more}, "less than was answered or more than was asked for"),
+            ("both", {3: gone, 1500: more}, "less than was answered or more than was asked for"),
+            ("a sector of the call", {1100: asked}, None),
+            ("its first part", {1100: asked[:100] + before[100:]}, None),
+            ("its first part, and something else behind it", {1100: asked[:100] + bytes(412)}, "neither old nor new"),
+            ("its second part", {1100: before[:100] + asked[100:]}, "neither old nor new")):
+        good, said = look("7", [(begin + (2051 + s) * tool.SECTOR, b) for s, b in spoil.items()], pieces[6])
+        if good != (right is None) or right and not any(right in s for s in said):
             bad.append(f"{name}: {good}, {said}")
     good, said = look("7", [(begin + 2051 * tool.SECTOR - 9000, b"x")], pieces[6])
     if good:
