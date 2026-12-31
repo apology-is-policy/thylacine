@@ -344,9 +344,9 @@ void virtio_virtqueue_destroy(struct virtio_virtqueue *vq) {
         (void)virtio_mmio_read32(vq->dev, VIRTIO_MMIO_QUEUE_READY);
     }
 
-    if (vq->desc_pages)  free_pages(vq->desc_pages, 0);
-    if (vq->avail_pages) free_pages(vq->avail_pages, 0);
-    if (vq->used_pages)  free_pages(vq->used_pages, 0);
+    if (vq->desc_pages)  free_device_pages(vq->desc_pages, 0);
+    if (vq->avail_pages) free_device_pages(vq->avail_pages, 0);
+    if (vq->used_pages)  free_device_pages(vq->used_pages, 0);
 
     kfree(vq);
 }

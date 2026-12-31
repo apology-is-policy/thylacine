@@ -41,6 +41,7 @@
 # Exit 0 = PASS (both properties), 1 = FAIL.
 
 import atexit
+import errno
 import os
 import re
 import select
@@ -205,7 +206,7 @@ LISTEN = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 # before qemu's serial write blocks and the whole VM suspends (#125).
 # {SERIALFD} is substituted by serial-listen.py -- keep this a plain string.
 _WRITER_PROG = (
-    "import socket,sys\n"
+    "import errno,socket,sys\n"
     "s=socket.socket(fileno={SERIALFD})\n"
     "c,_=s.accept()\n"
     "c.setblocking(False)\n"
@@ -214,12 +215,35 @@ _WRITER_PROG = (
     "while True:\n"
     "    try: t+=c.send(b)\n"
     "    except BlockingIOError: break\n"
+    "    except OSError as e:\n"
+    "        if e.errno==errno.ENOBUFS: sys.exit(errno.ENOBUFS)\n"
+    "        raise\n"
     "sys.stdout.write(str(t))\n"
 )
+# macOS can be short of network memory for a moment, for the whole machine
+# (`netstat -m`, "requests for memory denied"). A send then fails with ENOBUFS,
+# which says nothing of the buffer that is measured: it is measured again.
+_NO_MEMORY_TRIES = 5
+_NO_MEMORY_REST_S = 2.0
 
 
 def measure_capacity(sndbuf: int) -> int:
     """Bytes a non-reading peer can absorb, with the listener at `sndbuf`."""
+    for n in range(1, _NO_MEMORY_TRIES + 1):
+        got = _measure_capacity_once(sndbuf)
+        if got is not None:
+            return got
+        print(f"[4] sndbuf {sndbuf}: the host had no network memory (ENOBUFS), "
+              f"measurement {n} of {_NO_MEMORY_TRIES}")
+        if n < _NO_MEMORY_TRIES:
+            time.sleep(_NO_MEMORY_REST_S)
+    print(f"[4] sndbuf {sndbuf}: NO READING -- ENOBUFS each time")
+    return -1
+
+
+def _measure_capacity_once(sndbuf: int):
+    """The same, once: -1 for no reading, None where the host was out of
+    network memory."""
     # /tmp, not tempfile.gettempdir(): AF_UNIX paths cap at 104 bytes and
     # macOS's per-user temp dir is long enough to blow that on its own.
     path = f"/tmp/lsci-cap-{os.getpid()}-{sndbuf}.sock"
@@ -254,6 +278,8 @@ def measure_capacity(sndbuf: int) -> int:
         text = out.decode(errors="replace").strip()
         if proc.returncode == 0 and text.isdigit():
             return int(text)
+        if proc.returncode == errno.ENOBUFS:
+            return None
         # A writer that died before its count measured nothing; reading its
         # empty output as 0 bytes would blame the buffer for the crash.
         why = err.decode(errors="replace").strip().splitlines()

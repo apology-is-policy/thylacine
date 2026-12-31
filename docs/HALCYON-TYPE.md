@@ -347,7 +347,8 @@ halcyond today serves the bake for its islands and grid (`raster.rs`
 set. The design follows the scripture: halcyond rasterizes Cornucopia
 **live from a subset TTF** (the 207 baked codepoints subset with fontTools:
 ~100 KB against the 10.8 MB full font — 20 KB as cut at TY-4; 342
-codepoints and 26 KB since HALCYON-INSTRUMENT I-5a, plus a 28 KB Italic)
+codepoints and 26 KB since HALCYON-INSTRUMENT I-5a, plus a 28 KB Italic;
+622 and 42 KB, the Italic 44 KB, since 2026-12-31)
 at the bake's cell geometry table
 (`cell_w`, `cell_h`, `baseline` per advance stay the contract the cells
 tier shares), with the same stroke rule and the same box-glyph procedural
@@ -507,6 +508,36 @@ and §4.2–4.4 are properties of the pages, not of who samples them.
   box glyphs BEFORE the face, so a font box glyph never enters a cell.
   `the_subset_carries_every_baked_codepoint` still holds (207 baked, all
   present); `the_derived_cell_table_is_the_baked_one` unchanged.
+
+  **Amended 2026-12-31: what a Latin keyboard types has a picture.** The face
+  carried ASCII and Latin-1. Since the guest types by one of the system's
+  keyboard layouts or by the Mac's, a Czech, Polish or Turkish keyboard typed
+  letters that the console drew as hollow boxes and Halcyon in the body face,
+  squeezed into the cell. The bake now takes Latin Extended-A; whatever a key
+  or an accent of a layout in `usr/lib/keymap` types, with Caps Lock too, read
+  out of those files; and Mac OS Roman, whose signs (∂ ∑ ƒ ◊ and ten more) the
+  Option key types on macOS's US, British, German and many other layouts:
+  489 glyphs. The subset follows it (622 codepoints, 42 KB, the
+  Italic 44). Five letters are not in the Italic (ď, Ĵ, Ḩ, ḩ, √): their ink
+  leaves the cell by more than an eighth of it, and a slanted ď without its
+  caron reads as a d. The Regular's stands in for them, upright
+  (`a_letter_that_the_italic_cannot_show_is_the_regulars`).
+
+  Not baked, and so hollow on the console and the body face's in Halcyon:
+  Cyrillic, Greek but for the letters that the system's own layouts have (Ω on
+  most of them, Π Σ μ π σ ω on some), and the Latin letters that only some of
+  macOS's layouts type, those with Vietnamese tones and of the African and
+  phonetic alphabets among them. Witness: the crate's
+  `every_letter_that_a_layout_types_is_baked`, at every size.
+
+  The clip described above is these letters' too, and wider than its old
+  numbers. Their ink reaches from -246 to 985. At advance 6, 117 glyphs lose
+  rows at the top, small ones among them (ĥ ĺ ḧ); at 150%, 82 lose up to two
+  rows at the bottom, where a cedilla keeps 59% of its ink and a comma below
+  69%. In a cell of 6×14, Halcyon's at 100%, letters of one alphabet come close
+  to each other: the pixel in which they differ most differs by 48 of 255
+  between Â and Ă, 80 between Ú and Ů, 80 between Á and Å, 96 between Ź
+  and Ż. From 8×18 up it is 127 or more in each of these pairs.
 
   **Amended at HALCYON-INSTRUMENT I-5b (2026-09-14).** Two rules for the
   Instrument document that the legacy path does not take: a mono ROW in

@@ -85,6 +85,14 @@ stops being repeated 32 times by a harness that is not testing it. This removes
 the mismatch rather than detecting it: one pool now serves both gates.
 `THYLACINE_NOSTORM=0` (or unset) runs the storm.
 
+**`THYLACINE_DOUBT_CLEAN=1` looks for whoever writes to memory that is free.** A page that was
+wiped when it came back says that it is clean, and the next allocation that promises zeros
+believes it (`PG_CLEAN`, ARCHITECTURE 6.3). A kernel with tests reads each such page before it
+believes it, but only while its suite runs. With this knob (the token `thylacine.doubt-clean`)
+it does so for the whole run, drivers and programs included, and a page that is not clean stops
+the machine: "a page that says it is clean is not". Any gate takes it. Do not measure a time
+with it.
+
 The token array **composes** — `append_tokens+=(...)`, never `append_flags=(...)`.
 A plain assignment would silently drop `nowatchpoint` the moment a second token
 was added, re-wedging #70 under TCG. Membership is tested against `"1"`, not with

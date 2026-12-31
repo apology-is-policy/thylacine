@@ -81,7 +81,7 @@ hazards: [haz-budget-stored-not-derived]
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md", "docs/BEACON.md", "docs/KAUA-TERM.md", "docs/HALCYON-INSTRUMENT.md", "docs/HALCYON-INTERACTION-TRANSCRIPT.md"]
 created: 2026-09-05
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 ## The session re-attaches after a compositor restart (December 15, votes M99 and M100, M86 d2)
 
@@ -2179,6 +2179,14 @@ come through here too (`mono_cell` gives the grid the bake computes and
 `raster.rs` clips the glyph into it), so there is ONE rasterizer and therefore
 one stroke rule for every tier; the bakes remain only for consumers that must
 carry no rasterizer at all.
+
+What draws a character in a cell is asked in this order: the box table, the cut
+of Cornucopia that was asked for, its Regular, the body face fitted to the cell.
+The third is for the Italic: its cut leaves out the letters whose ink leaves the
+cell by more than an eighth of it (`tools/subset-cornucopia.py`), because the
+cell clips, and a slanted d-caron without its caron reads as a d. They are
+served upright from the same font. Everything the system's keyboard layouts type
+is in the Regular; Greek and Cyrillic are the body face's.
 
 **The orientation is written down because it bit once.** Font space is y-UP,
 zeno's default TopLeft origin wants y-DOWN rows, and a BottomLeft mask is stored

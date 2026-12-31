@@ -764,6 +764,11 @@ fi
 if [[ "${THYLACINE_NOSTORM:-0}" == "1" ]]; then
     append_tokens+=("thylacine.nostorm")
 fi
+# Every page that says it is clean is read before the kernel believes it, for the whole run and not
+# for the suite alone (a kernel with tests; mm/phys.h). The time a gate takes is another with it.
+if [[ "${THYLACINE_DOUBT_CLEAN:-0}" == "1" ]]; then
+    append_tokens+=("thylacine.doubt-clean")
+fi
 # How many seconds a change waits at most before the pool is saved (docs/POWER-DESIGN.md 10);
 # 0 is never by the clock. Emitted only when set, so the guest has its own 5 else.
 if [[ -n "${THYLACINE_COMMIT_INTERVAL:-}" ]]; then

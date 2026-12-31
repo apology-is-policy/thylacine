@@ -112,7 +112,7 @@ struct page *mag_alloc(unsigned order) {
     // p is out of the magazine now -- private to this caller; init outside
     // the critical section.
     p->order    = 0;
-    p->flags    = PG_KERNEL;
+    page_becomes(p, PG_KERNEL);
     p->refcount = 1;
     p->next     = NULL;
     p->prev     = NULL;
@@ -126,7 +126,7 @@ bool mag_free(struct page *p, unsigned order) {
     // it outside the critical section.
     p->next  = NULL;
     p->prev  = NULL;
-    p->flags = 0;       // not PG_FREE — magazine ownership, not free list
+    page_becomes(p, 0); // not PG_FREE — magazine ownership, not free list
 
     // IRQ-masked across my_cpu() + the push (+ any drain), then the lock:
     // same rationale as mag_alloc.

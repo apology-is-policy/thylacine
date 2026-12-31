@@ -26,7 +26,7 @@ design:
   - "docs/ARCHITECTURE.md section 9.7"
   - "docs/PORTABILITY.md section 6"
 created: 2026-08-02
-updated: 2026-12-28
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -342,7 +342,8 @@ spinning at native speed, so a fixed spin count can expire before a perfectly
 healthy answer arrives — the bound must be **real time**. But a real-time bound
 assumes the clock advances, so an unconditional iteration ceiling sits underneath
 it for the case where it does not. Neither alone terminates correctly in both
-worlds.
+worlds. On each way out behind DRIVER_OK the device is reset first and the queue freed after it (until 2026-12-31 the way out without a
+page for the answer had it the other way round), and the page and the rings go back by `free_device_pages`.
 
 **A pull that returns nothing but zeroes is rejected as a failure.** All-zero is
 what a dead device or an incoherent transfer produces, and treating it as entropy
