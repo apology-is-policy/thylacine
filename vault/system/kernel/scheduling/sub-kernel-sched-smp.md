@@ -270,6 +270,15 @@ everybody's reach. [[spec-sched-deaf]]; `scheduler.a_deaf_peer_keeps_no_kick`,
 `a_deaf_peers_thread_is_fetched`, `a_deaf_peers_backlog_is_fetched`,
 `nobody_comes_for_a_deaf_peers_own`.
 
+Such a CPU serves its sleepers' deadlines late, and nobody else serves them. `came_late`
+is set when `timerwait_tick` meets a deadline more than `SCHED_LATE_NS` (2 ms) past, and
+holds until the next look at the deadlines: `cpu_rests` is false meanwhile, so the woken
+thread goes to an idle peer, and `balance_pull` takes nothing. Both are needed. With the
+first alone the CPU goes idle and steals the thread back before the peer has come, which
+is what every kernel before did: a sleeper on a starved CPU stayed there and was late at
+each wake. If the peer does not come, the park is a starved one and ends after 4 ms, with
+`came_late` cleared. `timerbase.a_cpu_that_comes_late_gives_its_thread_away`.
+
 **The plan comes before the first start** (2026-12-28). `smp_init` is called once, with
 a PSCI or without one, and first asks of every CPU that is on in the device tree
 whether it can be started: the numbers are 0 to N-1 with this CPU as 0, since a

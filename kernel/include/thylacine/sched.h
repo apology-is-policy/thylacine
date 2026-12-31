@@ -166,6 +166,11 @@ void timer_base_unlock_for_test(irq_state_t s);
 // number) is the alternative -- 4 ms trades HVF idle for HVF dev-boot speed. So
 // the length follows what the CPU meets: warm while active, deep when idle.
 #define TICKLESS_IDLE_BACKSTOP_NS  4000000ull
+
+// A CPU that serves a deadline this long after it passed has missed two ticks: it was not
+// run. A CPU that has a tick is one late at most, and one that sleeps is woken for it.
+#define SCHED_LATE_NS (2ull * 1000ull * 1000ull)
+
 // A CPU that finds nothing to run sleeps longer each time, twice as long as the
 // last, up to 4 ms << this = 128 ms.
 #define TICKLESS_IDLE_DEEPEST      5u

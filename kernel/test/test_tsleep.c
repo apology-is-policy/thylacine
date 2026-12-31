@@ -772,8 +772,10 @@ static void tr_sleeper(void *arg) {
             continue;
         }
         g_tr_cpu[r] = cpu;
-        // cpu0 has switched to its idle since and to nothing else: that woke this one.
-        if (here && cpu != 0 && sched_cpu_ctxt(0) - before == 1u)
+        // cpu0 has switched to its idle since and to nothing else: that woke this one. A
+        // cpu0 that its host held gives it away.
+        bool late = timer_now_ns() - (g_tr_start + (r + 1u) * 10u * TB_MS) > TB_MS;
+        if (here && cpu != 0 && !late && sched_cpu_ctxt(0) - before == 1u)
             __atomic_fetch_add(&g_tr_strayed, 1u, __ATOMIC_RELAXED);
     }
     __atomic_fetch_add(&g_tr_ended, 1u, __ATOMIC_RELEASE);
@@ -791,19 +793,23 @@ static u64 tr_peer_kicks(void) {
     return sum;
 }
 
+static bool tr_a_peer_is_idle(void) {
+    for (int k = 0; k < 200; k++) {
+        for (unsigned p = 1; p < DTB_MAX_CPUS; p++)
+            if (sched_idle_in_wfi(p)) return true;
+        timer_busy_wait_ticks(1);
+    }
+    return false;
+}
+
 // `n` sleepers through their rounds, from cpu0 on, which is `small` or as big as its
 // peers; how many interrupts those got.
 static void tr_run(unsigned n, bool small, u64 *kicks) {
     struct Thread *c[2];
     u32 caps[DTB_MAX_CPUS];
     for (unsigned p = 0; p < DTB_MAX_CPUS; p++) caps[p] = p == 0 ? SCHED_CAPACITY_SCALE / 2u : SCHED_CAPACITY_SCALE;
-    bool parked = false;
     g_tr_ran = false;
-    for (int k = 0; k < 200 && !parked; k++) {
-        for (unsigned p = 1; p < DTB_MAX_CPUS; p++) parked = parked || sched_idle_in_wfi(p);
-        if (!parked) timer_busy_wait_ticks(1);
-    }
-    TEST_ASSERT(parked, "premise: a peer is idle");
+    TEST_ASSERT(tr_a_peer_is_idle(), "premise: a peer is idle");
     rendez_init(&g_tr_end);
     g_tr_ended = g_tr_strayed = 0;
     g_tr_awake[0] = g_tr_awake[1] = 0;
@@ -839,6 +845,65 @@ static void tr_one_stays(bool small) {
     TEST_EXPECT_EQ(g_tr_strayed, 0u, "a thread that an idle CPU wakes runs on that CPU");
     TEST_ASSERT(kept > TR_ROUNDS / 2u, "and did so in most rounds");
     TEST_ASSERT(kicks < TR_ROUNDS / 2u, "no peer is interrupted for it");
+}
+
+// timerbase.a_cpu_that_comes_late_gives_its_thread_away
+//   cpu0 keeps its interrupts masked over a sleeper's deadline, as a CPU that its host does
+//   not run, and goes to sleep. Its idle serves the deadline then, at rest and late: the
+//   sleeper runs on a peer, although cpu0 looks for work before that one comes. A sleeper
+//   that it wakes in time stays, behind the late ones too.
+static u64           g_tl_at;
+static volatile int  g_tl_from, g_tl_cpu;
+static volatile bool g_tl_late;
+
+static void tl_sleeper(void) {
+    g_tl_from = (int)smp_cpu_idx_self();
+    (void)tsleep(&g_tr_rendez[0], tsl_cond_false, NULL, g_tl_at);
+    g_tl_cpu = (int)smp_cpu_idx_self();
+    g_tl_late = timer_now_ns() - g_tl_at > SCHED_LATE_NS;
+    __atomic_fetch_add(&g_tr_ended, 1u, __ATOMIC_RELEASE);
+    (void)wakeup(&g_tr_end);
+    test_kthread_park_terminal(&g_tr_exited[0]);
+}
+
+// One sleeper of cpu0's, counted where it ran if cpu0 was as late as it should be.
+static void tl_round(bool held, unsigned *away, unsigned *stayed) {
+    g_tr_ran = false;
+    TEST_ASSERT(tr_a_peer_is_idle(), "premise: a peer is idle");
+    rendez_init(&g_tr_end);
+    rendez_init(&g_tr_rendez[0]);
+    g_tr_ended = 0;
+    g_tr_exited[0] = false;
+    struct Thread *c = test_kthread_create(tl_sleeper);
+    TEST_ASSERT(c != NULL, "thread_create(sleeper) failed");
+    g_tl_at = timer_now_ns() + 10u * TB_MS;
+    ready(c);
+    TEST_YIELD_UNTIL(__atomic_load_n(&c->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING);
+    sched_set_notify_enabled(true);
+    irq_state_t s = spin_lock_irqsave(NULL);
+    while (held && timer_now_ns() < g_tl_at + 2u * SCHED_LATE_NS) { }
+    (void)tsleep(&g_tr_end, tr_all_ended, (void *)1ul, timer_now_ns() + 10u * TB_S);
+    spin_unlock_irqrestore(NULL, s);
+    sched_set_notify_enabled(false);
+    TEST_ASSERT(tr_all_ended((void *)1ul), "the sleeper ran again");
+    TEST_KTHREAD_JOIN(c, &g_tr_exited[0]);
+    if (g_tl_from == 0 && g_tl_late == held) ++*(g_tl_cpu ? away : stayed);
+    g_tr_ran = true;
+}
+
+void test_timerbase_a_cpu_that_comes_late_gives_its_thread_away(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    for (unsigned held = 2u; held-- > 0;) {
+        unsigned away = 0, stayed = 0;
+        for (unsigned r = 0; r < TR_ROUNDS; r++) {
+            tl_round(held, &away, &stayed);
+            if (!g_tr_ran) return;
+        }
+        TEST_ASSERT(away + stayed > TR_ROUNDS / 2u, "premise: cpu0 woke it, late or in time as it should");
+        if (held) TEST_ASSERT(away > stayed, "a thread that a CPU wakes late goes to another");
+        else TEST_ASSERT(stayed > away, "one that it wakes in time stays, after late ones too");
+    }
 }
 
 void test_timerbase_a_cpu_at_rest_runs_what_it_wakes(void) { tr_one_stays(false); }

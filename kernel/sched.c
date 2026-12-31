@@ -154,6 +154,11 @@ struct CpuSched {
     // Only this CPU's idle reads or writes it, with IRQs masked.
     struct idle_sleep sleep;
 
+    // This CPU's last look at its deadlines found one long past: its host had not run it
+    // (timerwait_tick). Until the next look it gives away what it wakes, and takes nothing
+    // from a peer. Only this CPU reads or writes it, with IRQs masked.
+    bool           came_late;
+
     // The peer that this CPU told last that there is work: the next search for one
     // begins behind it. A hint: any value will do.
     u32            told;
@@ -505,9 +510,13 @@ static volatile u32 g_idle_place_rotate;
 // FALSE from the end of the WFI on, that is for every deadline and every interrupt
 // that ended it. Only the CPU that asks can be at rest: for any other's `cs` the answer
 // is no, for an idle never moves and so is current on its own CPU alone.
+//
+// One that comes late for a deadline does not take the sleeper. Its deadlines are its own
+// to serve, so a thread that stayed would sleep here again and be late again, for as long
+// as the host is slow to run this CPU. On another it is late once.
 static bool cpu_rests(struct CpuSched *cs) {
     struct Thread *cur = current_thread();
-    return cur && cur == cs->idle && !cpu_has_queued_work(cs);
+    return cur && cur == cs->idle && !cs->came_late && !cpu_has_queued_work(cs);
 }
 
 // Pick an IDLE peer (one that announced idle_in_wfi) to PLACE a waking thread on,
@@ -1512,7 +1521,16 @@ static struct Thread *try_steal(struct CpuSched *cs, bool *contended_out) {
 // redesign pins (user-directed). Push is deferred to real heterogeneous HW
 // (the empirical-EAS verification boundary, §8.4.4); v1.0 is pull-only. Same
 // signature + contract as try_steal (the implementation it currently wraps).
+//
+// A CPU that came late has given its sleeper to an idle peer and goes idle itself: without
+// the check it would be back for the thread before the peer has come. If the peer does not
+// come either, the park is one over a peer's backlog, so this CPU looks again in 4 ms, and
+// takes it then.
 static struct Thread *balance_pull(struct CpuSched *cs, bool *contended_out) {
+    if (cs->came_late) {
+        if (contended_out) *contended_out = false;
+        return NULL;
+    }
     return try_steal(cs, contended_out);
 }
 
@@ -2834,7 +2852,9 @@ int tsleep_noteintr(struct Rendez *r, int (*cond)(void *arg), void *arg,
 // is not selected, so a wake never spins in the timer IRQ handler.
 static void timerwait_tick(void) {
     struct TimerBase *b = timer_base_of_this_cpu();
+    struct CpuSched *cs = this_cpu_sched();
     u64 now = timer_get_counter();
+    cs->came_late = false;
 
     for (;;) {
         u64 earliest = __atomic_load_n(&b->earliest, __ATOMIC_RELAXED);
@@ -2864,6 +2884,7 @@ static void timerwait_tick(void) {
         spin_lock(&r->lock);
         timer_base_unlink(b, t);
         if (t->state == THREAD_SLEEPING && r->waiter == t) {
+            if (now - t->sleep_deadline > timer_ns_to_counter(SCHED_LATE_NS)) cs->came_late = true;
             wake_rendez_waiter(r, t, true);
         }
         spin_unlock(&r->lock);

@@ -227,6 +227,7 @@ void test_timerbase_ender_wakes_a_stranded_consumer(void);
 void test_timerbase_a_cpu_at_rest_runs_what_it_wakes(void);
 void test_timerbase_a_small_cpu_at_rest_runs_it_too(void);
 void test_timerbase_two_that_wake_at_once_run_at_once(void);
+void test_timerbase_a_cpu_that_comes_late_gives_its_thread_away(void);
 void test_tickless_target_cnt(void);
 void test_tickless_idle_depth(void);
 void test_tickless_idle_cpu_sleeps_longer(void);

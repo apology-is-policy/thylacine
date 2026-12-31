@@ -726,9 +726,19 @@ each thread that is just being fetched. With N CPUs the word reaches one that he
 N-th tick (`specs/sched_deaf.tla`). So a sleeping CPU's own look finds nothing any more
 that a tick does not find sooner, whatever its length.
 
+**Its deadlines.** A sleeper's deadline is served by the CPU that it fell asleep on, and by
+no other. A deaf CPU serves it late, and that sleeper stayed with it, before 9.11 as well
+as after. Before, the CPU gave the thread to an idle peer, went idle itself, and its own
+look for work took the thread back before the peer had come: 235 of 248 late wakes on the
+Pi with one CPU held ended so, 12 on the peer. After, it kept the thread at once, 389 of
+390. Either way the thread slept there again and was late again. Now a CPU that serves a
+deadline more than two ticks after it passed (`SCHED_LATE_NS`) has `came_late` until its
+next look at its deadlines. It does not count as at rest, so the thread goes to an idle
+peer, and it takes nothing from a peer's queue. If that peer does not come either, the
+park is one over a peer's backlog: after 4 ms this CPU looks again, and takes the thread.
+
 **What stays.** A thread that a deaf CPU has as its current is in no queue: no other CPU can
-take it, and it waits for the host. A sleeper's deadline is served by the CPU that it fell
-asleep on and by no other, so one that slept on a deaf CPU wakes late.
+take it, and it waits for the host. The first late wake stays too.
 
 How it was found: `cpubench`'s four computing threads took 146 ms in one start on the
 Mac and 38 to 43 in sixteen others. That itself was the host. The kernel before both changes
@@ -739,4 +749,5 @@ little as 15 % of the guest's time on fast cores, where the median has 49 to 65,
 programs were being compiled beside it.
 
 Tests: `scheduler.a_deaf_peer_keeps_no_kick`, `a_deaf_peers_thread_is_fetched`,
-`a_deaf_peers_backlog_is_fetched`, `nobody_comes_for_a_deaf_peers_own`.
+`a_deaf_peers_backlog_is_fetched`, `nobody_comes_for_a_deaf_peers_own`,
+`timerbase.a_cpu_that_comes_late_gives_its_thread_away`.
