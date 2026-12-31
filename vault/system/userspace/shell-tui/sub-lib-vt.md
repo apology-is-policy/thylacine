@@ -15,7 +15,7 @@ hazards: []
 abis: []
 design: ["docs/AURORA.md", "docs/HALCYON.md section 13.4", "docs/HALCYON.md section 14.3", "docs/KAUA-TERM.md", "docs/UTOPIA-VISUAL.md section 1", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -207,7 +207,12 @@ the next smaller size pushed the shell's lines into the history to keep the wron
 The empty slot is a choice of ours: xterm keeps what an earlier program saved on its alt screen, and
 here a restore on a fresh one goes home.
 
-**A resize cuts the main screen anew.** `reflow` is one function for two callers, `Vt::resize`
+**`CSI n E` and `CSI n F`** go to the first column of the n-th next and previous line, and stop at
+the screen's edge as `CSI n B` and `CSI n A` do. Until 2026-12-31 they were ignored.
+
+**A resize cuts the main screen anew.** `ut`'s line editor counts by the same rules
+([[sub-utopia-interactive]], `recut`): a change of them is a change there, and its tests say so.
+`reflow` is one function for two callers, `Vt::resize`
 and halcyond's mirror of the grid, which must agree cell for cell. The rows that autowrap joined
 (`wrapped`) are one logical line again, each line is laid at the new width, and the cursor keeps
 its cell. When the result is higher than the screen, the window slides down just far enough to

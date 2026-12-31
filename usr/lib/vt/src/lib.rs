@@ -2015,6 +2015,9 @@ impl Vt {
             b'B' => self.cy = (self.cy + self.p(0, 1) as usize).min(self.rows - 1),
             b'C' => self.cx = (self.cx + self.p(0, 1) as usize).min(self.cols - 1),
             b'D' => self.cx = self.cx.saturating_sub(self.p(0, 1) as usize),
+            // The next and the previous line, from their first column.
+            b'E' => (self.cx, self.cy) = (0, (self.cy + self.p(0, 1) as usize).min(self.rows - 1)),
+            b'F' => (self.cx, self.cy) = (0, self.cy.saturating_sub(self.p(0, 1) as usize)),
             b'G' => self.cx = (self.p(0, 1) as usize - 1).min(self.cols - 1),
             b'd' => self.cy = self.origin_row(self.p(0, 1) as usize - 1),
             b'H' | b'f' => {
@@ -2819,6 +2822,23 @@ mod tests {
 
     fn feed(vt: &mut Vt, s: &[u8]) {
         vt.feed(s);
+    }
+
+    #[test]
+    fn the_next_and_the_previous_line_begin_at_the_first_column() {
+        let mut vt = Vt::new(10, 6);
+        for (seq, at) in [
+            (&b"\x1b[4;6H"[..], (5, 3)),
+            (b"\x1b[F", (0, 2)),
+            (b"\x1b[3C\x1b[2E", (0, 4)),
+            (b"\x1b[3C\x1b[E", (0, 5)),
+            (b"\x1b[3C\x1b[9E", (0, 5)),
+            (b"\x1b[3C\x1b[3F", (0, 2)),
+            (b"\x1b[3C\x1b[9F", (0, 0)),
+        ] {
+            feed(&mut vt, seq);
+            assert_eq!((vt.cx, vt.cy), at, "{:?}", core::str::from_utf8(seq));
+        }
     }
 
     // The seam format the compositor uses to TELL a producer its theme
