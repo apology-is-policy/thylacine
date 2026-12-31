@@ -170,8 +170,10 @@ pub fn is_modifier(code: u16) -> bool {
 }
 
 /// The capital of a small letter: the one that its key has with Shift, for a Turkish i has another,
-/// else the one of one character. Any other sign as it is.
+/// else the one of one character. Any other sign as it is, and so is the micro sign, whose capital is a Greek letter
+/// that looks like an M.
 fn capital(c: char, shifted: Sign) -> char {
+    if c == '\u{b5}' { return c; }
     if let Sign::Char(up) = shifted {
         if up.is_uppercase() && up.to_lowercase().next() == Some(c) { return up; }
     }
@@ -357,6 +359,14 @@ mod tests {
         }
         assert_eq!(turned, 26);
         assert!(!Mods::default().update(KEY_CAPSLOCK, true), "it is not held as a modifier is");
+    }
+
+    #[test]
+    fn caps_lock_leaves_the_micro_sign() {
+        for shifted in [Sign::None, Sign::Char('\u{b5}'), Sign::Char('\u{ba}')] {
+            assert_eq!(capital('\u{b5}', shifted), '\u{b5}');
+            assert_eq!(capital('\u{e9}', shifted), '\u{c9}');
+        }
     }
 
     #[test]
