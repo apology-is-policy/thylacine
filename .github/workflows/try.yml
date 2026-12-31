@@ -1,0 +1,51 @@
+# THROWAWAY: not to land. Start 2 as it lies on the card. .try/thylacine.bin, .try/diagnostic.cpio, .try/board-read.card and .try/plan.json are the card's own.
+# right, last: its kernel and the places of its plan, with an owner that is made up. unit: its kernel and its archive, over QEMU's firmware, which does not know the slot.
+name: leda-kernel
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    name: start2-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang lld llvm device-tree-compiler > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          rustup toolchain install 1.97.1 --profile minimal -t aarch64-unknown-none > "$RUNNER_TEMP/r" 2>&1 || { tail -n 5 "$RUNNER_TEMP/r"; exit 1; }; export RUSTUP_TOOLCHAIN=1.97.1
+          mkdir -p out; python3 -B tools/board-read-ramfs.py --qemu-owner .try/board-read.card out/read.cpio > pack 2>&1 || { tail -n 20 pack; exit 1; }; tail -n 1 pack | sed 's/^/SUMMARY /'
+      - uses: actions/upload-artifact@v4
+        with: {name: start2-files, path: out, retention-days: 7}
+  start:
+    needs: build
+    name: start2-${{ matrix.s }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        s: [right, last, unit]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: q112, path: '${{ runner.temp }}', run-id: 52213717796, github-token: '${{ github.token }}'}
+      - uses: actions/download-artifact@v4
+        with: {name: start2-files, path: files}
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq device-tree-compiler libpixman-1-0 libfdt1 libglib2.0-0t64 clang llvm > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          tar xzf "$RUNNER_TEMP/q112.tgz" -C "$RUNNER_TEMP"; export THYLACINE_QEMU="$RUNNER_TEMP/q112/bin/qemu-system-aarch64"; $THYLACINE_QEMU --version | head -n 1 | sed 's/^/SUMMARY /'
+          w='${{ matrix.s }}'; a=files/read.cpio; s=good; if [ "$w" = unit ]; then a=.try/diagnostic.cpio; s=unit; fi
+          mkdir -p build/kernel; cp .try/thylacine.bin build/kernel/; sha256sum build/kernel/thylacine.bin $a .try/plan.json | sed 's/^/SUMMARY /'
+          l=${w#right}; THYLA_TREE=$PWD python3 -B .try/plan-card.py card.img .try/diagnostic.cpio ${l#unit} | tee card.txt | sed 's/^/SUMMARY /'; ls -ls card.img; grep -qF "$(cat .try/board-read.card)" card.txt
+          if [ "$w" != last ]; then python3 -B .try/plan-holds.py card.img .try/plan.json | sed 's/^/SUMMARY /'; [ "${PIPESTATUS[0]}" = 0 ]; else ! python3 -B .try/plan-holds.py card.img .try/plan.json; fi
+          rc=0; python3 .try/rehearse-start2.py . $a card.img out 400 $s > said 2>&1 || rc=$?
+          tail -n 2 said | sed 's/^/SUMMARY /'; echo "::group::said"; cat -v said; echo "-- serial"; cat -v out/timed; tail -n 5 out/qemu; echo "::endgroup::"
+          if [ "$w" != last ]; then exit $rc; fi
+          at=$(sed -n 's/^wrong at //p' card.txt); [ "$rc" = 1 ] && grep -aF "board-read: partition 3, byte $at: it is not what was written there." out/timed | sed 's/^/SUMMARY /' | grep . && echo "SUMMARY the reader found it"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: 'start2-${{ matrix.s }}', path: out, retention-days: 7, if-no-files-found: ignore}
