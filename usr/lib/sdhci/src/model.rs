@@ -106,6 +106,10 @@ pub struct Model {
     pub broken_line: bool,
     /// Its data is wrong, and its checksums are not: with four lines, and at High Speed.
     pub lies: (bool, bool),
+    /// What it says of its bus modes in place of the truth, one for each CMD6.
+    pub names: Vec<u16>,
+    /// It has been asked for them since its last CMD0.
+    asked_modes: bool,
     /// It says that it has High Speed, and then does not change to it.
     pub switch_fails: bool,
     /// So many times it chooses the address of nobody.
@@ -197,6 +201,8 @@ impl Model {
             program_ns: 700_000,
             broken_line: false,
             lies: (false, false),
+            names: Vec::new(),
+            asked_modes: false,
             switch_fails: false,
             zero_address: 0,
             version: 2,
@@ -484,8 +490,10 @@ impl Model {
         if self.state == Transfer && !matches!(index, 0 | 12 | 13) {
             assert!(self.t >= self.ready_from, "CMD{index} to a card that is not ready");
         }
+        assert!(self.asked_modes || !matches!((index, application), (17 | 18 | 24 | 25 | 48, _) | (6 | 42 | 51, true)), "CMD{index} before the card has said at which voltage it is");
         match (index, application, self.state) {
             (0, _, _) => {
+                self.asked_modes = false;
                 self.pulled_up = true;
                 // Linux gives it that long. The standard asks for less.
                 self.quiet_until = self.t + 1_000_000;
@@ -569,8 +577,15 @@ impl Model {
                 self.special(SECTOR, extension(function, on).into_iter().skip(at).take(n).chain(std::iter::repeat(0xff)).take(SECTOR).collect())
             }
             (6, false, Transfer) => {
+                if !core::mem::replace(&mut self.asked_modes, true) {
+                    assert!(argument >> 31 == 0, "a switch before the card has said at which voltage it is");
+                    assert!(hz <= 400_000 && *self.reg(0x28) & 2 == 0, "the question for the voltage at {hz} Hz, or over four lines");
+                }
                 let mut s = std::vec![0u8; 64];
                 (s[12], s[13]) = (0x80, 0x01 | (self.high_speed as u8) << 1);
+                if !self.names.is_empty() {
+                    [s[12], s[13]] = self.names.remove(0).to_be_bytes();
+                }
                 if argument & 0xf == 1 && self.high_speed && !(argument >> 31 == 1 && self.switch_fails) {
                     s[16] = 1;
                     if argument >> 31 == 1 {
