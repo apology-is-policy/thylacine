@@ -31,7 +31,7 @@ run() {
     local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
     cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
     # Their server gives a page once.
-    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores | reopens-cache) kinds="kept stored";; fills-frame | remembers | counted-local | stores-vary | clears-together | saves-before-leaving | fills-disk-index | repairs-cache | repairs-header | reads-during-save | saves-inline | reads-beside | reads-beside-frames | reads-after-crash | clears-in-turn | clears-removed | saves-varying | keeps-damaged | keeps-shut | counts-failed | breaks-off | keeps-list | forgets-removed | begins-late | measures-beside | clears-while-reading | fails-write | forgets-body | answers-while-busy) kinds=stored;; saves-together | many-caches | saves-forty | reuses-cache-name | deletes-while-opening) kinds="kept stored";; idle-shared | leaves-shared | restarts-shared | idle-install) kinds=fresh;; esac
+    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores | reopens-cache) kinds="kept stored";; fills-frame | remembers | counted-local | stores-vary | clears-together | saves-before-leaving | fills-disk-index | repairs-cache | repairs-header | reads-during-save | saves-inline | reads-beside | reads-beside-frames | reads-after-crash | clears-in-turn | clears-removed | saves-varying | keeps-request | keeps-damaged | keeps-shut | counts-failed | breaks-off | keeps-list | forgets-removed | begins-late | measures-beside | clears-while-reading | fails-write | forgets-body | answers-while-busy) kinds=stored;; saves-together | saves-request | many-caches | saves-forty | reuses-cache-name | deletes-while-opening) kinds="kept stored";; idle-shared | leaves-shared | restarts-shared | idle-install) kinds=fresh;; esac
     for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
 }
 # First start in this walk's new home, which keeps one body. Then the body gets shorter (repairs-cache), its record goes (forgets-body), or the list of the caches loses
@@ -629,6 +629,17 @@ later=25000 => ~v - - \| $o/v\.html \| - \| 2/2
 open=$web/w.html => w - - | web/w.html | - | 3/3
 js=document.title='...'; fetch('/which-update').then(r => r.text()).then(t => { document.title=t; }) => second active | web/w.html | - | 3/3
 STEPS
+# The worker that has asked for its own update holds the new one as soon as it is answered, and that one goes on to waiting. The engine that plant.py has been over
+# brings the new worker's states 0.7 seconds late.
+run updates-at-once <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const s=navigator.serviceWorker, claimed=new Promise(done => { s.oncontrollerchange=done; }); s.onmessage=e => { document.title=e.data; }; await s.register('/answers.js?late-' + Date.now()); await claimed; s.controller.postMessage('update'); })().catch(e => { document.title=e.name; }) => installing at once, then waiting | web/w.html | - | 1/1
+STEPS
+# A page that asks for the same.
+run updates-from-page <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const s=navigator.serviceWorker, claimed=new Promise(done => { s.oncontrollerchange=done; }), name='page-' + Date.now(), r=await s.register('/answers.js?' + name); await claimed; await fetch('/start-update?' + name); const w=(await r.update()).installing; for (let i=0; i<200 && (r.installing || !r.waiting); ++i) await new Promise(done => setTimeout(done, 20)); document.title=(w ? 'installing at once' : 'nothing yet')+', then '+(r.waiting && r.waiting === w ? 'waiting' : 'other'); })().catch(e => { document.title=e.name; }) => installing at once, then waiting | web/w.html | - | 1/1
+STEPS
 # The response is delivered after the worker has sent its message. The new page must be able to answer over the port.
 run greeted <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
@@ -1107,7 +1118,7 @@ STEPS
 # anew. The next save is in its place.
 run fails-write <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
-js=document.title='...'; (async () => { const say=x=>fetch('/signal?fails-write-'+x), hear=async x=>{ if(await (await fetch('/wait-signal?fails-write-'+x)).text()!=='heard') throw Error(); }; const c=await caches.open('refused'), save=x=>c.put('/body',new Response(x.repeat(100000))), is=async () => { const r=await c.match('/body'); return r ? ({Q:'old',R:'new'})[(await r.text())[0]] : 'absent'; }; await save('Q'); await say('saved'); await hear('shut'); const answer=await save('R').then(()=>'saved',e=>e.name), left=await is(); await say('tried'); await hear('ready'); document.title=answer+', '+left+', still '+await is(); })().catch(e=>{document.title=e.name;}) => TypeError, old, still old | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const say=x=>fetch('/signal?fails-write-'+x), hear=async x=>{ if(await (await fetch('/wait-signal?fails-write-'+x)).text()!=='heard') throw Error(); }; const c=await caches.open('refused'), save=x=>c.put(new Request('/body',{headers:{'X-Mark':x}}),new Response(x.repeat(100000),x==='R' ? {headers:{Vary:'X-Mark'}} : {})), is=async () => { const r=await c.match('/body'), all=await c.keys(); return (r ? ({Q:'old',R:'new'})[(await r.text())[0]] : 'absent')+' of '+(all.length ? all[0].headers.get('X-Mark') : 'nothing'); }; await save('Q'); await say('saved'); await hear('shut'); const answer=await save('R').then(()=>'saved',e=>e.name), left=await is(); await say('tried'); await hear('ready'); document.title=answer+', '+left+', still '+await is(); })().catch(e=>{document.title=e.name;}) => TypeError, old of Q, still old of Q | web/w.html | - | 1/1
 reload => w - - | web/w.html | - | 1/1
 js=document.title='...'; (async () => { window.c=await caches.open('refused'); window.is=async () => { const r=await c.match('/body'); return r ? ({Q:'old',R:'new'})[(await r.text())[0]] : 'absent'; }; const was=await is(); await c.put('/body',new Response('R'.repeat(100000))); document.title=was+', then '+await is(); })().catch(e=>{document.title=e.name;}) => old, then new | web/w.html | - | 1/1
 reload => w - - | web/w.html | - | 1/1
@@ -1191,6 +1202,21 @@ STEPS
 run saves-varying <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
 js=document.title='...'; (async () => { const c=await caches.open('varying'), ask=kind => new Request('/varies', { headers: { 'X-Kind': kind } }); await c.put('/varies', new Response('plain')); await c.addAll([ask('a'), ask('b')]); document.title=(await c.keys()).length+' listed'; })().catch(e => { document.title=e.name; }) => 2 listed | web/w.html | - | 1/1
+STEPS
+# A save over an entry puts all of its own request there: its headers, by which the new answer varies, and what else the page has said of it.
+look="window.look=async c => { const ask=kind => new Request('/varies', { headers: { 'X-Kind': kind }, credentials: 'omit', referrer: '' }), found=async q => { const r=await c.match(q); return r ? await r.text() : 'nothing'; }, all=await c.keys(), q=all[0]; document.title=all.length+' of '+q.headers.get('X-Kind')+' '+q.credentials+' '+(q.referrer || 'unnamed')+': a '+await found(ask('a'))+', b '+await found(ask('b'))+', plain '+await found('/varies'); }"
+over="await c.put('/varies', new Response('first')); await c.put(new Request('/varies', { headers: { 'X-Kind': 'a' }, credentials: 'omit', referrer: '' }), new Response('second', { headers: { Vary: 'X-Kind' } }))"
+run saves-request <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; $look; (async () => { const c=await caches.open('request'); $over; await look(c); })().catch(e => { document.title=e.name; }) => 1 of a omit unnamed: a second, b nothing, plain nothing | web/w.html | - | 1/1
+STEPS
+# And so it lies on the disk, for a network's process that was not there.
+run keeps-request <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const c=await caches.open('request'); $over; document.title='saved'; })().catch(e => { document.title=e.name; }) => saved | web/w.html | - | 1/1
+network => saved | web/w.html | - | 1/1
+reload => w - - | web/w.html | - | 1/1
+js=document.title='...'; $look; caches.open('request').then(look).catch(e => { document.title=e.name; }) => 1 of a omit unnamed: a second, b nothing, plain nothing | web/w.html | - | 1/1
 STEPS
 # Overlapping saves to one existing address all complete. The last response is one of the eight.
 run saves-together <<STEPS

@@ -762,6 +762,107 @@ index 5e18fdbb33..3835cd1c88 100644
  
      bool isShared() const { return !m_impl->hasOneRef(); }
  
+diff --git a/Source/WebCore/workers/service/ServiceWorkerContainer.cpp b/Source/WebCore/workers/service/ServiceWorkerContainer.cpp
+index ba18df2c7b..ff78925b7a 100644
+--- a/Source/WebCore/workers/service/ServiceWorkerContainer.cpp
++++ b/Source/WebCore/workers/service/ServiceWorkerContainer.cpp
+@@ -463,6 +463,12 @@ void ServiceWorkerContainer::jobResolvedWithRegistration(ServiceWorkerJob& job,
+     queueTaskKeepingObjectAlive(*this, TaskSource::DOMManipulation, [promise = job.takePromise(), jobIdentifier = job.identifier(), data = WTF::move(data), shouldNotifyWhenResolved, notifyIfExitEarly = WTF::move(notifyIfExitEarly)](ServiceWorkerContainer& container) mutable {
+         notifyIfExitEarly.release();
+ 
++#if PLATFORM(THYLACINE)
++        // The reply on the client connection can beat the state change on the worker's context connection.
++        std::optional<ServiceWorkerData> installingWorker;
++        if (RefPtr scope = dynamicDowncast<ServiceWorkerGlobalScope>(container.scriptExecutionContext()); scope && scope->registration().identifier() == data.identifier)
++            installingWorker = data.installingWorker;
++#endif
+         Ref registration = ServiceWorkerRegistration::getOrCreate(*protect(container.scriptExecutionContext()), container, WTF::move(data));
+ 
+         CONTAINER_RELEASE_LOG_WITH_THIS(&container, "jobResolvedWithRegistration: Resolving promise for job %" PRIu64 ". registrationID=%" PRIu64, jobIdentifier.toUInt64(), registration->identifier().toUInt64());
+@@ -478,6 +484,10 @@ void ServiceWorkerContainer::jobResolvedWithRegistration(ServiceWorkerJob& job,
+             });
+             if (promise->needsAbort()) [[unlikely]]
+                 return;
++#if PLATFORM(THYLACINE)
++            if (installingWorker)
++                registration->applyInstallingWorkerFromUpdate(WTF::move(*installingWorker));
++#endif
+         }
+ 
+         promise->resolve<IDLInterface<ServiceWorkerRegistration>>(WTF::move(registration));
+diff --git a/Source/WebCore/workers/service/ServiceWorkerRegistration.cpp b/Source/WebCore/workers/service/ServiceWorkerRegistration.cpp
+index 8a60436e4b..0220a6a9fb 100644
+--- a/Source/WebCore/workers/service/ServiceWorkerRegistration.cpp
++++ b/Source/WebCore/workers/service/ServiceWorkerRegistration.cpp
+@@ -87,6 +87,14 @@ ServiceWorkerRegistration::ServiceWorkerRegistration(ScriptExecutionContext& con
+     if (m_registrationData.activeWorker)
+         m_activeWorker = ServiceWorker::getOrCreate(context, WTF::move(*m_registrationData.activeWorker));
+ 
++#if PLATFORM(THYLACINE)
++    // Identifiers increase within the network process. Service worker scopes end with it, but pages can survive it.
++    if (context.isServiceWorkerGlobalScope()) {
++        RefPtr newest = getNewestWorker();
++        m_newestWorkerIdentifier = newest ? newest->identifier().toRawValue() : 0;
++    }
++#endif
++
+     REGISTRATION_RELEASE_LOG("ServiceWorkerRegistration: ID %" PRIu64 ", installing=%" PRIu64 ", waiting=%" PRIu64 ", active=%" PRIu64, identifier().toUInt64(), m_installingWorker ? m_installingWorker->identifier().toUInt64() : 0, m_waitingWorker ? m_waitingWorker->identifier().toUInt64() : 0, m_activeWorker ? m_activeWorker->identifier().toUInt64() : 0);
+ 
+     m_container->addRegistration(*this);
+@@ -222,8 +230,29 @@ void ServiceWorkerRegistration::getPushPermissionState(DOMPromiseDeferred<IDLEnu
+     m_container->getPushPermissionState(identifier(), WTF::move(promise));
+ }
+ 
++#if PLATFORM(THYLACINE)
++void ServiceWorkerRegistration::applyInstallingWorkerFromUpdate(ServiceWorkerData&& data)
++{
++    if (!m_newestWorkerIdentifier || data.registrationIdentifier != identifier() || data.identifier.toRawValue() <= *m_newestWorkerIdentifier)
++        return;
++
++    RefPtr context = scriptExecutionContext();
++    if (!context || isContextStopped())
++        return;
++
++    RefPtr<ServiceWorker> worker = ServiceWorker::getOrCreate(*context, WTF::move(data));
++    if (worker->state() == ServiceWorkerState::Installing)
++        updateStateFromServer(ServiceWorkerRegistrationState::Installing, WTF::move(worker));
++}
++#endif
++
+ void ServiceWorkerRegistration::updateStateFromServer(ServiceWorkerRegistrationState state, RefPtr<ServiceWorker>&& serviceWorker)
+ {
++#if PLATFORM(THYLACINE)
++    // Remember even a cleared worker so a late reply cannot put it back in the installing slot.
++    if (m_newestWorkerIdentifier && serviceWorker)
++        m_newestWorkerIdentifier = std::max(*m_newestWorkerIdentifier, serviceWorker->identifier().toRawValue());
++#endif
+     switch (state) {
+     case ServiceWorkerRegistrationState::Installing:
+         REGISTRATION_RELEASE_LOG("updateStateFromServer: Setting registration %" PRIu64 " installing worker to %" PRIu64, identifier().toUInt64(), serviceWorker ? serviceWorker->identifier().toUInt64() : 0);
+diff --git a/Source/WebCore/workers/service/ServiceWorkerRegistration.h b/Source/WebCore/workers/service/ServiceWorkerRegistration.h
+index b7cb92dede..7af8ef38d2 100644
+--- a/Source/WebCore/workers/service/ServiceWorkerRegistration.h
++++ b/Source/WebCore/workers/service/ServiceWorkerRegistration.h
+@@ -96,6 +96,9 @@ public:
+     const ServiceWorkerRegistrationData& data() const LIFETIME_BOUND { return m_registrationData; }
+ 
+     void updateStateFromServer(ServiceWorkerRegistrationState, RefPtr<ServiceWorker>&&);
++#if PLATFORM(THYLACINE)
++    void applyInstallingWorkerFromUpdate(ServiceWorkerData&&);
++#endif
+     void queueTaskToFireUpdateFoundEvent();
+ 
+     NavigationPreloadManager& navigationPreload();
+@@ -133,6 +136,9 @@ private:
+     RefPtr<ServiceWorker> m_installingWorker;
+     RefPtr<ServiceWorker> m_waitingWorker;
+     RefPtr<ServiceWorker> m_activeWorker;
++#if PLATFORM(THYLACINE)
++    std::optional<uint64_t> m_newestWorkerIdentifier;
++#endif
+ 
+     std::unique_ptr<NavigationPreloadManager> m_navigationPreload;
+ 
 diff --git a/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp b/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp
 index 0c8fc55652..872170d0ab 100644
 --- a/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp
@@ -3323,7 +3424,7 @@ index bfb2e3d8e8..b15df2dbed 100644
  {
      m_ioQueue->dispatch([directoryPath = m_path.isolatedCopy()]() mutable {
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
-index 59c894b316..45d806bc7c 100644
+index 59c894b316..e184435a53 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageCache.cpp
 @@ -26,8 +26,13 @@
@@ -3516,7 +3617,7 @@ index 59c894b316..45d806bc7c 100644
 +    else
 +        m_store->readRecordHeaders(targetRecordInfos, WTF::move(received));
 +#else
-     });
++    });
 +#endif
 +}
 +
@@ -3526,8 +3627,8 @@ index 59c894b316..45d806bc7c 100644
 +{
 +    if (RefPtr manager = m_manager.get())
 +        manager->closeIfUnused(identifier());
- }
- 
++}
++
 +void CacheStorageCache::enqueueChange(uint64_t connection, Change&& change)
 +{
 +    assertIsOnCorrectQueue();
@@ -3587,9 +3688,9 @@ index 59c894b316..45d806bc7c 100644
 +        if (!cache || !cache->m_isInitialized || cache->m_activeChange != cache->m_generation)
 +            return done(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal));
 +        perform(*cache, WTF::move(done));
-+    });
-+}
-+
+     });
+ }
+ 
 +void CacheStorageCache::cancelWaitingChanges()
 +{
 +    m_isInitialized = false;
@@ -3733,7 +3834,7 @@ index 59c894b316..45d806bc7c 100644
              record.info.setIdentifier(existingRecord->identifier());
              targetRecordInfos.append(*existingRecord);
          }
-@@ -365,16 +641,114 @@ void CacheStorageCache::putRecordsAfterQuotaCheck(Vector<CacheStorageRecord>&& r
+@@ -365,16 +641,100 @@ void CacheStorageCache::putRecordsAfterQuotaCheck(Vector<CacheStorageRecord>&& r
          if (!protectedThis)
              return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal));
  
@@ -3769,30 +3870,16 @@ index 59c894b316..45d806bc7c 100644
 +                return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal));
 +            auto& previous = existingRecords[oldIndex++];
 +            if (!previous && !manager->isMemoryStore()) {
-+                // A missing header leaves only the live index for identity
-+                // and credit. The incoming request supplies all its own fields.
++                // A missing header still needs an index snapshot for the credit check after the grant.
 +                previous.emplace();
 +                previous->info = *current;
-+                previous->requestHeadersGuard = record.requestHeadersGuard;
-+                previous->request = record.request;
-+                previous->options = record.options;
-+                previous->referrer = record.referrer;
 +            }
 +            if (!previous || previous->info.identifier() != identifier || current->size() != previous->info.size())
 +                return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::Internal));
-+            auto& old = *previous;
++            // Only the entry's identity and order survive a put. putRecords already checked
++            // Vary and priced the incoming request and response together.
 +            record.info.setKey(current->key());
 +            record.info.setInsertionTime(current->insertionTime());
-+            record.info.setURL(old.request.url());
-+            record.requestHeadersGuard = old.requestHeadersGuard;
-+            record.request = old.request;
-+            record.options = old.options;
-+            record.referrer = old.referrer;
-+            record.info.updateVaryHeaders(record.request, record.responseData);
-+            if (record.info.hasTooManyVaryHeaders())
-+                return callback(makeUnexpected(WebCore::DOMCacheEngine::Error::QuotaExceeded));
-+            // Keep the larger charge, including the actual request retained by a replacement.
-+            priceRecord(record);
 +            if (!manager->isMemoryStore())
 +                credit = current->size();
 +        }
@@ -3848,7 +3935,7 @@ index 59c894b316..45d806bc7c 100644
      Vector<uint64_t> targetIdentifiers;
      uint64_t sizeIncreased = 0, sizeDecreased = 0;
      for (auto& record : records) {
-@@ -402,6 +776,7 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
+@@ -402,6 +762,7 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
                  continue;
              }
  
@@ -3856,7 +3943,7 @@ index 59c894b316..45d806bc7c 100644
              record.info.setKey(existingRecordInfo->key());
              record.info.setInsertionTime(existingRecordInfo->insertionTime());
              record.info.setURL(existingRecordInfo->url());
-@@ -410,9 +785,26 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
+@@ -410,9 +771,26 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
              record.options = WTF::move(existingRecord->options);
              record.referrer = WTF::move(existingRecord->referrer);
              record.info.updateVaryHeaders(record.request, record.responseData);
@@ -3883,7 +3970,7 @@ index 59c894b316..45d806bc7c 100644
          }
  
          targetIdentifiers.append(record.info.identifier());
-@@ -429,18 +821,80 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
+@@ -429,18 +807,80 @@ void CacheStorageCache::putRecordsInStore(Vector<CacheStorageRecord>&& records,
              manager->sizeDecreased(sizeDecreased - sizeIncreased);
      }
  
@@ -3964,7 +4051,7 @@ index 59c894b316..45d806bc7c 100644
      uint64_t sizeDecreased = 0;
      Vector<CacheStorageRecordInformation> targetRecordInfos;
      for (auto& urlRecords : m_records.values()) {
-@@ -449,17 +903,50 @@ void CacheStorageCache::removeAllRecords()
+@@ -449,17 +889,50 @@ void CacheStorageCache::removeAllRecords()
              sizeDecreased += record.size();
          }
      }
@@ -5415,7 +5502,7 @@ index fdd6f0193e..ae414f2fd1 100644
      HashMap<uint64_t, std::unique_ptr<CacheStorageRecord>> m_records;
  };
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageRecord.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageRecord.cpp
-index 06aa353283..518ed8407f 100644
+index 06aa353283..cb864666b1 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageRecord.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageRecord.cpp
 @@ -49,12 +49,26 @@ void CacheStorageRecordInformation::updateVaryHeaders(const WebCore::ResourceReq
@@ -5423,7 +5510,7 @@ index 06aa353283..518ed8407f 100644
      }
  
 +#if PLATFORM(THYLACINE)
-+    // A replacement derives a fresh list from the request that stays.
++    // Derive a fresh list from this response and the request saved with it.
 +    m_hasVaryStar = false;
 +    m_varyHeaders.clear();
 +#endif
