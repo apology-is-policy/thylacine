@@ -55,6 +55,29 @@ What is left open, and tracked: a step through a union reads the table twice, so
 - *The first cure for the base left a walk under the mount* when a peer took the union apart at the wrong moment. Reading it did not show that. 213 wrong answers in 97,000 moments on the host did.
 - *A step of a new test in front of the control that needed the mounts before it.* One red, and the test's own.
 
+---
+
+## 2026-12-31 -- Leda: the real board reads its card, and our server spoils the verdict
+
+**What the unit showed.** At about 14:54Z the operator switched the uConsole on with our own card in it, cold, once, and filmed over HDMI. The kernel, the two programs that vouch for the slot and the card's server ran from memory. The card named no bus mode of 1.8 V (0x8003), ran over four lines at 35 MHz at most (by the measured input clock about 25), and 242 places of its two partitions were compared, 2,246,972 bytes, without a wrong one. It is the first time that this system read a real card.
+
+**And the verdict was VOID.** The last line of the card's server was not its account of the card. It was "the client does not take its answer". It ended with an error, the Warden discarded the comparison, and the reader said so. The rule is ours and it is right: a start counts whole or not at all. So the bytes stand in the record, the verdict stays void, and whether the card needed a second try is not known.
+
+**The cause.** The kernel closes a file by a message whose answer it does not wait for, and may take the line down right behind it. The server then cannot write that answer, and called every write that fails a fault. No emulated start had ever ended like that, and nobody had asked what happens when the close is faster.
+
+**The cure** (S29-845L; c7760964d, 9144b1852, ca6c8cac6, 36d8fc60f). The good answer to such a closing message, on a line that says that it is hung up, is one that nobody waits for. Only more of the same may follow it, what else comes is refused before it is done, and whoever goes with a file still open has not ended in order. A server that does end with a fault now says how the card fared as well, for that was the line that we missed.
+
+**How it was seen.** On the host: a line that closes at every byte of the last two answers (Astra's test), one that closes at each whole answer with everything that may follow, 377 of 377 planted faults noticed. In a guest: a server that waits for the hang-up before its first closing answer, and so loses the race every time. The server of that afternoon then ends with the unit's sentences, the mended one in order with the card's account. Judged as each other, both fail, and so does a server without the hook. That shows the mechanism. That the unit lost this very race is what its sentences and the kernel's code say, and no more.
+
+**Round 68** (0/0/0/4, an independent reviewer; Astra read every step). The rule held. Three of its points were worth more than their grade. The one comparison that decides on a real machine stood in the one file that no host test reaches, so it moved to where all 64 answers of a poll are tried. The kernel hangs up in the same way on a session that it has given up, so the end now asks whether the client has let go of its files. And "all else that nobody hears is a fault" was false: an answer that the line took counts as given, and nobody knows whether it was read.
+
+**The wrong turns.**
+
+- *A line that would have been cut.* The fault and the card's account in one line had up to 554 bytes, and 512 is all there is. I had told Astra that it fits. Astra counted. They are two lines now, each with a place of its own.
+- *A red run explained before it was read.* The message of 9144b1852 gives a reason for a red test that was not the reason. An older planted fault had lost its place in the changed loop, and no test had run at all. ca6c8cac6 says so.
+
+---
+
 ## 2026-12-31 -- Leda: the card is asked at which voltage it is
 
 **What came out.** An SD card that somebody has switched to 1.8 V stays there until its power goes, a restart does not take that away, and our slot drives 3.3 V. The driver now asks the card itself, by the list of its bus modes, right behind its selection, with the slow clock and before a sector is read. A card that names a mode of 1.8 V, or does not answer as a card at 3.3 V does, is not taken, keeps no clock, and is not started a second time (0c0b31032, b510c83a0, f970a16dc, 8858a32f2).

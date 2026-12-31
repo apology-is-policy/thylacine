@@ -157,6 +157,8 @@ const MS: u64 = 1_000_000;
 /// The clock for a card that nobody knows yet. The BCM2711's controller can hang at 100 kHz.
 const SLOWEST: u32 = 200_000;
 const SLOW: u32 = 400_000;
+/// What a card bears before it is switched to High Speed, and for good if it has none.
+const USUAL: u32 = 25_000_000;
 /// Half of the largest divider there is.
 const MOST_HALVES: u32 = 1023;
 /// Between two writes to the controller's registers while the card's clock is slow, or off: four of its rounds, as Linux
@@ -224,28 +226,46 @@ pub enum Pace {
     Best,
 }
 
-/// What the controller's input clock lies between, in Hz, for as long as the card is used.
+/// What the controller's input clock lies between, in Hz: for as long as the card is used, or until the slow clock is left where `never_above` is over `most`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Input {
     pub least: u32,
     pub most: u32,
+    /// If it leaves the two later on, it stays at this or below. A card that is known bears any slower clock, so all that comes behind the identification is divided for this
+    /// rate. How far it may fall the controller says, not the card: it can hang when the card's clock is under `SLOWEST`.
+    pub never_above: u32,
 }
 
 impl Input {
     pub const fn exactly(hz: u32) -> Input {
-        Input { least: hz, most: hz }
+        Input::between(hz, hz)
+    }
+
+    /// Whoever says this vouches for the two for as long as the card is used.
+    pub const fn between(least: u32, most: u32) -> Input {
+        Input { least, most, never_above: most }
     }
 
     /// Half of the smallest divider that keeps the card's clock at `hz` or below. 0 leaves the input as it is.
     fn halves(self, hz: u32) -> u32 {
-        if self.most <= hz { 0 } else { self.most.div_ceil(2 * hz) }
+        let most = self.most_for(hz);
+        if most <= hz { 0 } else { most.div_ceil(2 * hz) }
+    }
+
+    /// A card that nobody knows yet wants its clock between two bounds as well, and only the pair is narrow enough for one divider.
+    fn most_for(self, hz: u32) -> u32 {
+        if hz == SLOW { self.most } else { self.never_above }
+    }
+
+    /// Whether the divider for `hz` leaves the card a clock at which this controller is known not to hang.
+    fn is_quick_enough(self, hz: u32) -> bool {
+        self.least as u64 >= SLOWEST as u64 * (2 * self.halves(hz) as u64).max(1)
     }
 
     /// Whether one divider makes a clock for a card that nobody knows yet out of every rate between the two. A larger one than
     /// the smallest only makes the lower end worse.
     fn is_fit(self) -> bool {
-        let halves = self.halves(SLOW);
-        self.least <= self.most && halves <= MOST_HALVES && self.least as u64 >= SLOWEST as u64 * (2 * halves as u64).max(1)
+        self.least <= self.most && self.most <= self.never_above && self.halves(SLOW) <= MOST_HALVES && self.is_quick_enough(SLOW) && self.is_quick_enough(USUAL)
     }
 }
 
@@ -261,8 +281,10 @@ pub enum Slot {
 pub struct Card<R: Regs> {
     r: R,
     input: Input,
-    /// What the card's clock lies between. 0 when it is off.
+    /// What the card's clock lies between. 0 when it is off, and at the least where the input may fall.
     hz: (u32, u32),
+    /// The slow clock has been left, or was about to be: from there on only `never_above` bounds what the card may have had.
+    known: bool,
     control: u32,
     address: u32,
     sectors: u64,
@@ -294,8 +316,8 @@ pub struct Card<R: Regs> {
 }
 
 impl<R: Regs> Card<R> {
-    /// Takes the controller over from whoever had it, and the card as well. A clock above `input.most` drives the card
-    /// faster than it bears, and one below `input.least` may hang the controller: whoever calls this answers for both.
+    /// Takes the controller over from whoever had it, and the card as well. While nobody knows the card a clock above `input.most` drives it faster than it
+    /// bears, behind that one above `input.never_above`, and one below `input.least` may hang the controller: whoever calls this answers for all of it.
     pub fn start(r: R, input: Input, slot: Slot, pace: Pace) -> Result<Card<R>, Error> {
         if !input.is_fit() {
             return Err(Error::Unfit("no divider fits all that the controller's input clock may be"));
@@ -304,6 +326,7 @@ impl<R: Regs> Card<R> {
             r,
             input,
             hz: (0, 0),
+            known: false,
             control: 0,
             address: 0,
             sectors: 0,
@@ -326,7 +349,7 @@ impl<R: Regs> Card<R> {
         (c.over, c.back, c.until) = (end, end, end);
         match c.begin(slot, pace) {
             Ok(()) => {}
-            Err(e @ (Error::Command { .. } | Error::Card { .. } | Error::Controller(_))) if pace == Pace::Best => {
+            Err(e @ (Error::Command { .. } | Error::Card { .. } | Error::Controller(_))) if pace == Pace::Best && c.may_wake_it_anew() => {
                 // That no time was left for this one says nothing about the card, and the other error does.
                 c.begin(slot, Pace::Careful).map_err(|second| if c.r.now() >= end { e } else { second })?;
                 c.held_back = Some(e);
@@ -345,6 +368,12 @@ impl<R: Regs> Card<R> {
         Ok(c)
     }
 
+    /// A second try begins with a card that nobody knows, and for that the input has to be between the two again. If it may leave them, they count until the slow clock is
+    /// left for the first time, and nobody goes back to it.
+    fn may_wake_it_anew(&self) -> bool {
+        !self.known || self.input.never_above == self.input.most
+    }
+
     /// One try. If it fails the card has no clock behind it: before the card has said at which voltage it is, nobody knows what that does to it. Only a controller that is
     /// not driven here, or hangs in its reset, is left as it is.
     fn begin(&mut self, slot: Slot, pace: Pace) -> Result<(), Error> {
@@ -359,7 +388,7 @@ impl<R: Regs> Card<R> {
     fn take(&mut self, pace: Pace) -> Result<(), Error> {
         self.identify()?;
         self.level()?;
-        self.clock(25_000_000)?;
+        self.clock(USUAL)?;
         let mut scr = [0u8; 8];
         self.next_is_its_own(self.address)?;
         self.command(51, 0, Answer::Status, Data::In(&mut scr, 8))?;
@@ -683,6 +712,7 @@ impl<R: Regs> Card<R> {
 
     /// Sets the card's clock to at most `hz`. Not while a command is on its way.
     fn clock(&mut self, hz: u32) -> Result<(), Error> {
+        self.known |= hz != SLOW;
         let half = self.input.halves(hz);
         let bits = TIMEOUT_LONGEST | (half & 0xff) << 8 | (half >> 8) << 6;
         self.no_clock();
@@ -690,7 +720,9 @@ impl<R: Regs> Card<R> {
         self.wait(CLOCK, CLOCK_STABLE, CLOCK_STABLE, 150 * MS).map_err(|_| Error::Controller("its clock does not settle"))?;
         self.put(CLOCK, bits | CLOCK_RUNS | CLOCK_TO_CARD);
         let divider = (2 * half).max(1);
-        self.hz = (self.input.least / divider, self.input.most.div_ceil(divider));
+        // Nobody says so when the input falls, and the writes have to be far enough apart then as well.
+        let least = if self.input.never_above > self.input.most { 0 } else { self.input.least / divider };
+        self.hz = (least, self.input.most_for(hz).div_ceil(divider));
         Ok(())
     }
 

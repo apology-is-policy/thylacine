@@ -118,7 +118,11 @@ pub struct Model {
     pub reset_hangs: bool,
     /// Its clock never settles.
     pub clock_hangs: bool,
+    /// It never settles when the card would get more Hz than this.
+    pub clock_hangs_above: Option<u32>,
     pub input_hz: u32,
+    /// From this command on it is another one.
+    pub jump: Option<(usize, u32)>,
     /// The controller sees whether there is a card.
     pub tells: bool,
     /// Its line for that goes up and down for no reason.
@@ -208,7 +212,9 @@ impl Model {
             version: 2,
             reset_hangs: false,
             clock_hangs: false,
+            clock_hangs_above: None,
             input_hz: HOST_HZ,
+            jump: None,
             tells: false,
             noisy: false,
             out_at_reset: false,
@@ -265,6 +271,10 @@ impl Model {
         if c & 5 != 5 {
             return 0;
         }
+        self.divided(c)
+    }
+
+    fn divided(&self, c: u32) -> u32 {
         let n = c >> 8 & 0xff | (c >> 6 & 3) << 8;
         if n == 0 { self.input_hz } else { self.input_hz.div_ceil(2 * n) }
     }
@@ -372,6 +382,9 @@ impl Model {
     }
 
     fn command(&mut self, word: u32) {
+        if let Some((_, hz)) = self.jump.filter(|(n, _)| self.commands + 1 >= *n) {
+            self.input_hz = hz;
+        }
         let hz = self.card_hz();
         assert!(hz != 0, "a command without a clock");
         assert!(*self.reg(0x28) >> 8 & 0xf == 0xf, "a command without power");
@@ -876,7 +889,7 @@ impl Regs for Model {
                 }
                 let stable = if value & 1 != 0 { 2 } else { 0 };
                 if value & 1 == 1 && (before & 1 == 0 || before & divider != value & divider) {
-                    self.stable_at = if self.clock_hangs { u64::MAX } else { self.t + 50_000 };
+                    self.stable_at = if self.clock_hangs || self.clock_hangs_above.is_some_and(|hz| self.divided(value) > hz) { u64::MAX } else { self.t + 50_000 };
                 }
                 assert!(value & 4 == 0 || self.t >= self.stable_at, "the card gets a clock that has not settled");
                 *self.reg(0x2c) = value & 0x00ff_fffd | stable;
