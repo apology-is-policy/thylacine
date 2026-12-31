@@ -579,9 +579,10 @@ void test_torpor_a_waker_stopped_at_its_call(void) {
     s64 woken = sys_torpor_wake_for_proc(p, g_tq_va, 1);
     test_stop_at_calls(NULL);
     bool finished = tq_finished(0);
-    TEST_ASSERT(finished, "control: the waiter ended");
-    TEST_KTHREAD_JOIN(g_tq_t[0], &g_tq_exited[0]);
+    (void)sys_torpor_wake_for_proc(p, g_tq_va, (u32)~0u);
+    test_thread_join_last(p, &g_tq_exited[0]);
     test_proc_free_drained(p);
+    TEST_ASSERT(finished, "control: the waiter ended");
     TEST_ASSERT(slept && woken == 1 && test_stops(false) != 0u, "premise: the waiter slept, and its CPU was called");
     TEST_ASSERT(test_stops(true) == 0u, "a waiter that could run waits for the CPU that woke it");
 }
