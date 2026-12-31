@@ -45,7 +45,7 @@ lc_pass "LS-3c(b): realpath collapses .. lexically"
 
 # yes | head: the unbounded-producer + BrokenPipe-exit path the capture harness
 # cannot smoke. head closes the pipe after 2 lines; yes must then exit cleanly.
-lc_run_expect "yes z9q7 | head -2" "z9q7"
+lc_run_expect "yes z9q7 | head -2 | tr a-z A-Z" "Z9Q7"
 lc_pass "LS-3c(c): yes | head composes (producer exits on BrokenPipe)"
 
 # hexdump as a stdin filter through a pipe ('H'=0x48 'i'=0x69).

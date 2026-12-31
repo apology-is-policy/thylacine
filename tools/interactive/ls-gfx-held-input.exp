@@ -81,7 +81,7 @@ lc_send "cat /ctl/cons"
 # lc_expect_re keeps what it matched to itself.
 set timeout $lc_cmd_timeout
 expect {
-    -re {rx_bp_raw: *([0-9]+)\r\nrx_bp_flush: *([0-9]+)\r} {
+    -re {rx_bp_raw: *([0-9]+)\r(?:.|\n)*rx_bp_flush: *([0-9]+)\r} {
         set raw $expect_out(1,string)
         set flush $expect_out(2,string)
     }

@@ -305,19 +305,19 @@ void test_hypha_create_unwinds(void) {
 // all but the system's own processes, whose reserve it protects.
 void test_hypha_queues_come_out_of_the_pool(void) {
     (void)image_cache_evict_idle_for_test();
-    u32  was  = capacity_pool_charged();
+    u32  was  = test_pool_own();
     bool mk   = hypha_create(HYPHA_QUEUE_MIN, false, &g_end[0], &g_end[1]) == 0;
-    u32  two  = capacity_pool_charged() - was;
+    u32  two  = test_pool_own() - was;
     (void)devhypha.fd_close(g_end[0], false);
-    u32  one  = capacity_pool_charged() - was;
+    u32  one  = test_pool_own() - was;
     hy_close(0);
     hy_close(1);
-    u32  none = capacity_pool_charged() - was;
+    u32  none = test_pool_own() - was;
 
-    u32  park = capacity_pool_pages() - was - 1u;
+    u32  park = test_pool_room() - 1u;
     capacity_pool_park_for_test(park);
     int  full = hypha_create(HYPHA_QUEUE_MIN, false, &g_end[0], &g_end[1]);
-    bool kept = !g_end[0] && !g_end[1] && capacity_pool_charged() == was + park;
+    bool kept = !g_end[0] && !g_end[1] && test_pool_own() == was + park;
     int  tcb  = hypha_create(HYPHA_QUEUE_MIN, true, &g_end[0], &g_end[1]);
     hy_close(0);
     hy_close(1);

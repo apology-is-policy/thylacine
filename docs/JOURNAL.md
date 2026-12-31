@@ -23,6 +23,143 @@ needed the operator.
 
 ---
 
+## 2026-12-31 -- leda: the long read of the card that never was one
+
+**What was looked for.** The design asks for a check of every deadline at the card's slowest clock before a start may write (BOARD-STORAGE-DESIGN 11). For that one has to know how much of the card a whole start reads. Nobody had counted.
+
+**Three meters, two of them blind.** QEMU's `query-blockstats` said 0 for a start that had logged somebody in: its SD card does not feed those counters. The kernel's count of what the process reads (`/proc/PID/io`) had numbers, and most of the writes in it were QEMU waking itself. What showed that was a control, a step that reads 40,000,000 bytes: the meter had 2 MB. The third meter, QEMU's log of each block that the card gives (`-trace sdcard_read_block`), had 0.02 MB for that step, and 0.28 MB for the 216,154 bytes of `/manual`. So the meter was right and the control was wrong.
+
+**What had been wrong since 2026-12-28.** The "long read" of the cases `first` and `last` was `cat /bin/*`, and `/bin` lies in memory since joey took it over from the archive. No start of the whole system had shown a long read through the card's server, and "124 pages before and after" was the size of a server that had nothing to do. The files that a later start reads back, the shutdowns, the losses and the reading start on the unit do not rest on it.
+
+**The cure.** The two cases read `/goroot/bin`, from the system's disk, whose server checks every block. The judge counts what the card has given meanwhile and refuses less than was read. Another path alone would have been as blind on the day that `/goroot` moves. Astra then showed two holes in it (2372): another server with as many pages passed for the first one, and a missing one ended in a Python error. Now each look wants the one that the Warden named. 316 cases, and with the spoilt programs 565 on GitHub, none unseen (run longread3). Twice a planted fault had lost its place because the line under it was changed behind it. The first time GitHub said so, the second time a check of the places before the push.
+
+**Seen on the Pi** (R75, the judge of 712de4a72, the kernel and archive of round 68's chain): `late` and `last` pass. In `last` the programs got their 40,000,000 bytes, the card gave 44,473,856, its server had 174 pages before and behind, no request was repeated, and the pool is whole (47,090 blocks). It took 102 s, a good half of that in handing over the words, 0.7 ms a block. The 20 us that the driver leaves behind each write to the controller are 20 of these 699. The rest is a processor that is emulated, and says nothing of the unit.
+
+**The deadlines.** 14 MB until the login asks and 0.4 at a shutdown: some 13 s and less than one of the wire at the slowest rate that the bounds allow. No wait above the driver goes by the clock there. Read, not tried: no guest has had a slow card.
+
+**Open.** The speed on the unit. The 1.5 s that are left of the Warden's ten behind a start of the driver that takes all its time (Astra). The memory of the card's server *while* it reads: two looks do not show it.
+
+---
+
+## 2026-12-31 -- aux: a kernel test counts its own pages, and a search in vain rests
+
+**Three red tests that nobody had broken.** The kernel's suite on GitHub showed three new reds over a branch that had changed tests only. Each said that the pool was not as it had been. The list of bugs had a name for it, "somebody else moves the pool", and that was no cause. The kernel was made to print who moved it: whoever runs next on a CPU on which a thread of a program has ended gives that thread's five pages back, and in these three tests that was the thread that tells of memory pressure, every time.
+
+**A test's own count.** `test_pool_own()` follows the steps of the test's thread, of the threads that say they work for it, and the pages of the threads that one of these made, whoever frees them. 81 tests ask it now.
+
+**What the first conversion got wrong.** Some of these tests fill the pool, and computed what is free in it from their own count. It took a version that leaves a page behind at each look to see it: every test that compares has to be red there, and six were green. What is free is the whole machine's figure, and has a function of its own.
+
+**What the reading of the results got wrong.** An artificial noise of one page had left ten tests red, and all ten were filed as red by design. Three of them were not. The pool and the ledger are returned a moment apart, so a test that reads the two once can catch them between. And the tool that lists new reds took a test for red whose first line was not its verdict; one of the three was hidden by that. The tool reads whole tests now, all runs were judged again, and a version in which five pages come and go at every fourth look turns the old tests red and none of the new ones. One that keeps a page back is still seen.
+
+**A bound in each call is none on how often it comes.** For a block of up to 2 MiB the kernel takes idle memory from everybody, 32 MiB a call at most. Where no such block can be made, a program that asked every 10 ms kept another one's file out of the cache for good, for 1 % of a CPU. The operator voted a rest behind each search in vain, from 100 ms to a minute, that a find ends.
+
+**The room before the block.** The search was not the only place that took others' cache. The pool makes room before the block is looked for, and that was found twice: for a program's block while this was built, for a GPU buffer by round EEEEE. Both ask first whether the block is there.
+
+**A cure that was tried and not taken.** The round found that a program with two threads can end the rest by giving back a block of its own, and proposed to keep the count. With real threads that changed nothing (1.88 million pages read again in four seconds, 1.73 without it), since every search finds that block. Ordinary memory within the program's limit does more (3.03 million). So the rule stayed as voted, and the limit is written down.
+
+**Names, and grep.** halcyon, newns and viv were the last programs that said a name of the command line as it came. Round CCCCC found two texts of halcyon's that the reading had missed, and that no test would have noticed the loss of a guard. `grep -q` came out of our own scenarios: they had been written with it, and our grep did not know it.
+
+## 2026-12-31 -- main: a union goes whole, and a confined child is born in its root
+
+**What asked for it.** The browser starts a page's process so that it can name nothing but the fonts. On the device such a page found no font. `/lib/font` is two directories joined into one, the pool's in front and the system disk's behind it, and a mount of that name took the first alone. The network's process lost the certificates in the same way. Both directories could be listed, so the probe that only listed them had been green.
+
+**The vote (247).** Two changes in the kernel. A mount whose source is a union takes all its members, in their order, as Plan 9's `cmount` does. And a child can be born confined and with a root in one step (`SPAWN_ROOT_CONFINED`), so that the browser hands over no directory and the child has nothing to assemble.
+
+**The directory under a union.** A union's own directory is a member of it, and a copy of that member at another name would lead a walk back into the union it came from. The copy is marked, and what stands on it finds nothing mounted there. The first shape held for a walk and not for what comes after one. leda read it and named the cases: a handle on such a place, `..` out of a directory in it, a loan, a mount on it. The mark is on whatever stands there now, and each case has a test that is red without its line.
+
+**What the model said.** The mount table's model has the live graph now, so a cycle is looked for among the edges that are there and not among all that ever were. It has 41 configurations, and in 31 of them a planted fault breaks the rule it was planted against.
+
+**A container that deleted files.** `viv` took the names out of `/env` before it filled it for the container. Whoever had bound a directory of their own there lost the files in it. It was found on paper, while a test for a joined `/env` was being planned. `viv` gives the container its environment with the start now and changes nothing at `/env`. It also takes only the environment there: a directory under that name is somebody's, and no manifest granted it. And it takes no union for `/env` or `/net`, for all members would go into the container and only the first was ever looked at.
+
+**A witness that could not have been red.** The first test for those files joined the directory behind `/env`, and the old code deleted only from the first member: the file would have been there with the fault as well. The test binds it at the name itself now, and looks after every refusal. On the Mac both faults were planted. With the old deletion viv-run is red at that file, after the container with an environment of its own (KEPT-BY-OWN-ENV), and with the members counted by the names in the list of mounts it is red at a directory joined to `/env` under another name. Every leg before those is green.
+
+**The runs.** On GitHub, on b9c91919a (um-k10): the kernel's suite with four CPUs 3544 pass, with one 3519, and what fails is by name the 22 tests that fail on those machines for main too; all 64 planted faults seen, by 26 tests; the stack gate passes on main, on the branch and on the branch with its tests. The model on GitHub: ten clean configurations with the counts written down, 8,052,876 states in the largest, and 31 faults that each break the rule they were planted against. On the Mac, on a795ceff5: one boot with every probe, 3589 of 3593 pass and four are skipped, and a child that is born confined with a root and one whose root is a joined directory start a real program there; then the scenarios viv-run, ls-system-disk, ls-ci and r5f9-ash. The host checks ran on b9c91919a, 633 of 634 legs, and the one that was red ran again on a795ceff5 with all its faults.
+
+**Two host checks that the change broke.** The first session on the Mac ended after a few minutes, before any image was built. The check of a service's admission is a C file with its own idea of a process, and that process could not be confined; it can now, and two more planted faults ask whether anybody looks. The check of the serial port gave a driver eight seconds of the clock on the wall for sixteen million reads. It counts the time of the CPU now, which says something about the driver and nothing about what else the machine does.
+
+**A suite that had almost filled the kernel's window.** The kernel with its tests ends where the linker says stop, and the follow-up branch, with a few tests more, did not link. The suite's files are compiled for size now, in every kernel (`-fno-inline-functions -fno-unroll-loops -moutline`): 387 KiB less text, and the code under test is compiled as it was. Two things followed. The stack gate met pieces of code that the compiler shares between functions (`OUTLINED_FUNCTION_n`) and asked the source for names it does not have; it follows them now, and three cases of its own test say so.
+
+**A host check whose own kernel crashed.** `pouch-spawn-order` plants faults into the C library's start of a child and answers with a made-up kernel. One old fault leaves a pointer unset, and in the new cases with a confined root the made-up kernel read through it. It answers EFAULT now, as a kernel does, and all 68 faults of that check are seen.
+
+**Review.** Three rounds, holotype-reviewer on Opus 5.6 over Opus 5.6, and leda's reading before them. Round 1 (P0/P1/P2/P3): 1/0/2/3. The P0: a union that is copied lost the Linux mark of its members, so a program found through it would have started as a native one. Round 2: 0/0/2/7, both P2 in cures of round 1 that covered one of two places. Round 3: 0/0/0/5, clean. Each round compared the resolver with an oracle on the host, and from the second on with another thread that changes the table wherever the walker holds no lock.
+
+What is left open, and tracked: a step through a union reads the table twice, so a peer's change in between can make a name vanish for one look that is there before and after it. That is older than this work. Its cure is written, one lookup under one hold, and has its own branch and its own review to come.
+
+**The wrong turns.**
+
+- *Cures that covered one of two places,* twice. A handle on a union was cured and a base was not; a walk was cured and what comes after a walk was not.
+- *The first cure for the base left a walk under the mount* when a peer took the union apart at the wrong moment. Reading it did not show that. 213 wrong answers in 97,000 moments on the host did.
+- *A step of a new test in front of the control that needed the mounts before it.* One red, and the test's own.
+
+---
+
+## 2026-12-31 -- Leda: the real board reads its card, and our server spoils the verdict
+
+**What the unit showed.** At about 14:54Z the operator switched the uConsole on with our own card in it, cold, once, and filmed over HDMI. The kernel, the two programs that vouch for the slot and the card's server ran from memory. The card named no bus mode of 1.8 V (0x8003), ran over four lines at 35 MHz at most (by the measured input clock about 25), and 242 places of its two partitions were compared, 2,246,972 bytes, without a wrong one. It is the first time that this system read a real card.
+
+**And the verdict was VOID.** The last line of the card's server was not its account of the card. It was "the client does not take its answer". It ended with an error, the Warden discarded the comparison, and the reader said so. The rule is ours and it is right: a start counts whole or not at all. So the bytes stand in the record, the verdict stays void, and whether the card needed a second try is not known.
+
+**The cause.** The kernel closes a file by a message whose answer it does not wait for, and may take the line down right behind it. The server then cannot write that answer, and called every write that fails a fault. No emulated start had ever ended like that, and nobody had asked what happens when the close is faster.
+
+**The cure** (S29-845L; c7760964d, 9144b1852, ca6c8cac6, 36d8fc60f). The good answer to such a closing message, on a line that says that it is hung up, is one that nobody waits for. Only more of the same may follow it, what else comes is refused before it is done, and whoever goes with a file still open has not ended in order. A server that does end with a fault now says how the card fared as well, for that was the line that we missed.
+
+**How it was seen.** On the host: a line that closes at every byte of the last two answers (Astra's test), one that closes at each whole answer with everything that may follow, 377 of 377 planted faults noticed. In a guest: a server that waits for the hang-up before its first closing answer, and so loses the race every time. The server of that afternoon then ends with the unit's sentences, the mended one in order with the card's account. Judged as each other, both fail, and so does a server without the hook. That shows the mechanism. That the unit lost this very race is what its sentences and the kernel's code say, and no more.
+
+**Round 68** (0/0/0/4, an independent reviewer; Astra read every step). The rule held. Three of its points were worth more than their grade. The one comparison that decides on a real machine stood in the one file that no host test reaches, so it moved to where all 64 answers of a poll are tried. The kernel hangs up in the same way on a session that it has given up, so the end now asks whether the client has let go of its files. And "all else that nobody hears is a fault" was false: an answer that the line took counts as given, and nobody knows whether it was read.
+
+**The wrong turns.**
+
+- *A line that would have been cut.* The fault and the card's account in one line had up to 554 bytes, and 512 is all there is. I had told Astra that it fits. Astra counted. They are two lines now, each with a place of its own.
+- *A red run explained before it was read.* The message of 9144b1852 gives a reason for a red test that was not the reason. An older planted fault had lost its place in the changed loop, and no test had run at all. ca6c8cac6 says so.
+
+---
+
+## 2026-12-31 -- Leda: the card is asked at which voltage it is
+
+**What came out.** An SD card that somebody has switched to 1.8 V stays there until its power goes, a restart does not take that away, and our slot drives 3.3 V. The driver now asks the card itself, by the list of its bus modes, right behind its selection, with the slow clock and before a sector is read. A card that names a mode of 1.8 V, or does not answer as a card at 3.3 V does, is not taken, keeps no clock, and is not started a second time (0c0b31032, b510c83a0, f970a16dc, 8858a32f2).
+
+On GitHub, on c67abe4c2: 77 tests of the driver and the server, and all 360 planted faults seen (start2-hosts5; no new red among 117 other host programs); fifteen starts of the emulated Pi 4 as they have to be (start2-v4), one of them with a driver that reads 0x8007 out of the card's answer: one sentence, nothing started again, nothing read.
+
+On thyla-pi, 12:39Z to 12:50Z: four starts of the whole system in one chain over a card that is written to (`tools/board-owner-boots.py`, QEMU 10.0.11, kernel d3fbaec4fa68, archive fd58a0141229 with this driver in it): `late`, `high`, `killed` and `last` pass. Each says once "the card names no bus mode of 1.8 V (8003)", each finds what the ones before had written, and each pool is GOOD behind it (43,368 to 43,852 blocks, none failed). The sentence came at once behind the switched slot and behind the Warden's end, and no byte reached the card behind it.
+
+On the Mac, on 90c1ba12e (main 6d5aba3b8 merged in), 13:07Z to 13:40Z: the kernel's suite 3567 of 3571, with the same four skipped as the last time and, by name, only the six new tests of the page pool more; `ls-ci`, `ls-5`, `git-shell` and `ls-power-cut` pass, `spawn-mount-probe` with its server; 34 of 34 host programs that only a Mac runs. On GitHub, on the same revision: the 77 tests and 360 planted faults again, no new red among 117 other host programs (start2-hosts6), and the fifteen starts (start2-v5). Behind 90c1ba12e came only a lock file, main's removal of its October drafts and documents. No kernel source of mine changed. **Nothing of this has run on the real board yet.**
+
+**Why it was asked for.** The second start on the unit waited for two readings. Both came today over ssh, from the unit's own Linux. The log of its firmware names no switch to 1.8 V, but that is the firmware of July, and our card carries December's. Astra held that this leaves the slot's history open, and was right. So the question went to the one who knows: Linux finds such a card in the same way.
+
+**Rounds 66 and 66B** (0/0/1/6 and 0/0/0/4). The P2: a start that failed before it came to the question left the clock running into the card until the power went. The guard stood at the gate, and nobody had asked what those leave behind who turn back in front of it. Astra then found the one exit that my cure had missed, the read of the first sector, because my sentence said "a start that fails" and the code meant one function of it.
+
+**The wrong turns.**
+
+- *The clock taken away together with its divider.* The made-up controller refused it. It is a write of its own now.
+- *A test that could hide a success.* `if let Some(e)` over a start that must fail says nothing when it goes well (Astra).
+- *One planted fault that nobody saw:* the question behind the 25 MHz clock. The driver had it right and no test held it. The made-up card refuses the question at any other clock now, and a sector or a switch before it.
+- *Two sentences about the slot's clock that were too strong,* one in each direction: "nothing shows the firmware changing it", then "the firmware does set it". What is known are two rates in two phases, 200 MHz while it loads and 100 MHz afterwards.
+- *A sentence that named the wrong cause:* a card that says 0x8003 and then 0x8007 was told as one that somebody had left at 1.8 V.
+
+**What runs before us.** I wanted to tell the operator that the worst case harms the new card and nothing else. Astra did not sign it: nothing that we have bounds the current of an output that drives into a card at another voltage. So the question became whether the card can be at 1.8 V at all when we come. The code of the two programs that use the slot before our kernel was read, the bootloader's and start4.elf's: neither asks a card for 1.8 V, and a card that was not asked refuses to switch. My first answer to that was wrong. I had found the four bytes of the right constant in both files and posted it, and three minutes later saw that they lie across two instructions. The second one follows the argument from the place where the command is sent, and Astra followed it on to the controller's registers. It is a well-supported assumption for a card that goes in cold, and no measurement (BOARD-STORAGE-DESIGN, section 11).
+
+**What it does not do.** It is the card's word and no measurement. The commands that wake a card come before it, at 3.3 V, on trust. The files that were made for the second start this morning are void, for they carry the driver that does not ask.
+
+---
+
+## 2026-12-31 -- aux: what is typed is drawn, and what is drawn is counted in cells
+
+**One missing line of text.** A scenario for the Mac app's console waited for a command that it had typed, and the command never stood on the screen. The first readings were about the test. The console's read brings everything that was typed while a program ran, the Enter with it, and the shell drew once a read: after the line was gone. Whoever types ahead at our prompt had met it.
+
+**A bench on our own terminal's code.** The shell's editor was put before the terminal's parser on a host, with every edit, width and key of a small alphabet, and the two screens compared. That bench found the rest: output written over a command that wraps, a window made wider that lost the line above, a search that pushed itself off the screen. Each is a few keys away.
+
+**Letters, cells and characters.** The same comparison showed that the shell, the listings, kaua and nora all counted one column for each character. Each now asks the terminal's own table. In nora the text goes on counting characters, and one file turns them into cells.
+
+**What the tests had been waiting for.** 30 waits in 20 of our scenarios were answered by the typed line itself, which the console shows before the command has run: they would have passed with the command broken. Two more waited for a text over two lines of the console, between which a service may write its own. build.sh refuses both forms now, and each of the changed scenarios was run in a guest, except quarry-wedge, which needs a host with GL, and ls-webkit, which needs an image with WebKit.
+
+**Four reviews.** YYYY and ZZZZ read the shell and the scenarios, AAAAA the shell, the listings and nora. AAAAA found that a cure had made something worse: Backspace takes a whole letter now, and a completion used Backspace to take back what was typed. It also measured what we had not: a wrapped line of 1 MB took 1.6 seconds a frame. A row costs its own letters now, and a test counts the letters.
+
+**A name is somebody else's text.** `ls` wrote an escape sequence in a file's name to the terminal. The cure for the listings was written first, and then the prompt, the jobs, the errors of the shell and of the tools turned out to do the same. An error is the likeliest place of all, for a name that somebody made up is one that a tool cannot open.
+
+**A rule needs its test to have no exceptions.** The fourth review, BBBBB, ran nora's rows and edits against models of its own, over a million cases, and found them right. The names were not: the function for usage errors still drew them, and the test that reads every tool's source had been told to pass over that very file. The test has no such list any more. A count of the error lines in all other programs then found httpd, which logged the path of a request as the client had sent it: whoever could connect could drive the terminal of whoever served.
+
+**A comment that says "rare" is an open bug.** One finding was about two cursors at one place in nora. Its cure led to the lines above it, where a comment said that a Backspace at the start of a line does not move the other cursors, "rare in a multi-insert". It sent the next letter into the wrong line. The arithmetic for each kind of edit is gone, and one displacement is carried from cursor to cursor.
+
 ## 2026-12-31 -- corona: a CPU that does not come
 
 **Why.** In one start of the joined kernel on the Mac four computing threads took 146 ms;
@@ -302,7 +439,7 @@ Mac.
 **What came out.** The board's owner gives its word for the card's slot only when two answers of the firmware, 5 ms apart, are good and the same (05cbed4cb, a1956e52c). Fourteen starts on GitHub's emulated Pi 4 (run 52867795234, tree 93f823c89) were as they have to be: the good one, twelve with a firmware that turns bad, late, silent or stuck before, between and behind the two answers, and a Warden that dies. No card had another byte afterwards. 
 
 Then the whole system over a card that is written to, four starts one behind the other on the emulated Pi 4: with slow answers, with a slot that is switched, with an owner that stands still, and once with nothing wrong. All passed, each found what the ones before had
-written, and the pool was whole behind each (`scrub`, 41,141 to 41,790 blocks, none failed). With slow answers the card came up at 3.3 s of the start and not at 1.2, so the second question is really asked. The four other cases of that chain, two of them under an open panel, were not run again.
+written, and the pool was whole behind each (`scrub`, 41,141 to 41,790 blocks, none failed). With slow answers the card came up at 3.3 s of the start and not at 1.2, so the second question is really asked. The four other cases of that chain, two of them under an open panel, had not run when this landed. They ran three hours later over the same card, and a clean start behind all seven (04:39Z to 04:58Z): all passed, and the pool was whole behind each.
 
 On the Mac, on 240c63469 with a ci image: the suite 3561 of 3565 with four skipped (they ask for parts of the board that this machine does not have), `ls-ci`, `ls-5`, `git-shell`, `ls-power-cut`, 34 of the 34 host programs that only run there, and `spawn-mount-probe`, for the first time (see below). `test-netd-faults` is run by hand and was not. No kernel source changed. **Nothing of this has run on the real board yet.**
 

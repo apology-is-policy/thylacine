@@ -33,7 +33,7 @@ hazards: []
 abis: []
 design: ["docs/BOARD-STORAGE-DESIGN.md", "docs/BOARD-CARD-LOSS.md"]
 created: 2026-12-28
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -55,16 +55,22 @@ It is three layers, and only the outermost makes a system call:
 So the same code runs over a made-up controller on the host, over QEMU's and over
 the board's. The host model and the emulated Pi have both run.
 The 4096 MiB QEMU comparison at `2377f7151` passed with a matching
-disk digest before and after the run, and again at `3476b4ca3`, with an input clock that it knew only the bounds of too. The physical board is untested.
+disk digest before and after the run, and again at `3476b4ca3`, with an input clock that it knew only the bounds of too. On the real board (2026-12-31, 46904bb62, read-only) it read 242 places, 2,246,972 bytes, without a wrong one, and ended with the fault that is told below (**It ends in order**), so that start does not count.
 
 ## Contract
 
 - **Started by the warden** for `brcm,bcm2711-emmc2`, with the register window, no
   interrupt and no memory for devices. `argv` has four words, or five: the name, libdriver's descriptor,
-  `emmc2-hz=<least>-<most>`, `emmc2-io-mv=3300`, and `read-only` where nothing may be written. The controller's
+  `emmc2-hz=<least>-<most>`, `emmc2-io-mv=3300`, and `read-only` where nothing may be written. Two different rates are taken for reading alone, so without that word they end the program; a server that writes has one rate at both ends (the QEMU fixture) or the pool's word below. The controller's
   input clock lies between the two rates as long as the server lives: above `most` the card is driven faster than it bears, and below `least` the controller may hang.
   Anything else ends the program before it maps a register (`boot::told`), and so do bounds for which no divider makes 200 to 400 kHz out of every
   rate between them, before the controller is touched (`Input::is_fit`; 71 to 140 MHz has one, 350; a sample over and times the root of two has none).
+- The writable owner rehearsal has exactly three arguments after the grant,
+  `emmc2-pool-hz=71000000-140000000-800000000 emmc2-io-mv=3300 notice=3`.
+  This one word binds both identification bounds and the transfer ceiling.
+  Dropping the ceiling or notice, changing the voltage or substituting
+  `read-only` fails in `boot::told` before MMIO. The caller must supply
+  the notice pipe. No physical launch selects this form.
 - **With `read-only`** no command that writes goes to the card (`Card::only_read`): the pool opens for reading alone, as on a card that takes no writes, and joey, which opens it
   for writing, does not start from it.
 - **`/srv/card` is a byte service** (`DMSRVBYTE`): joey attaches to it with `SYS_ATTACH_9P_SRV`, and a read here waits.
@@ -94,11 +100,19 @@ disk digest before and after the run, and again at `3476b4ca3`, with an input cl
   writer, and closes it right behind its readiness line. The word does not go together with `read-only`. `/bin/card-notice` is what joey starts at the pipe's other end for the text console ([[sub-stratum-boot]]): it waits for a hang-up without anything to
   read, asks once more by a read that has to give 0, writes the voted sentence in one call and ends. A byte, an error or a descriptor that is no pipe is a line in the log and never the sentence. The sentence is `card_notice::WORDS`.
 - **It ends when the card is gone** (`End::Gone`): the answer to whoever asked, why, the last line, and an exit with an error.
+- **It ends in order when the client has let go of its files and closes** (`End::Closed`), also behind an answer that cannot be written any more. The kernel sends the Tclunk of a file that is closed without waiting for the
+  Rclunk, and may take the line down at once. The first real board that read its card (2026-12-31) ended behind its last comparison with "the client does not take its answer", and the comparison was void: consistent with a line that was down before the last answers, which the server called a fault. The film does not show which answer it was.
+  So a clunk of the kernel's length that was done, and whose answer cannot be written because the line is down (`Line::says`: a poll with the hang-up and the error, for a write that fails has no error of its own for this), is no fault. From there on only more of
+  them may come, then the end on the border of a message. Any other answer that cannot be written is `End::Broken`: a read's, a write's, a refused clunk's, or any on a line that is there and takes nothing. What is asked behind the close is not done. An answer that the line took counts as given, also if nobody read it.
+  A client that goes with a file open ends the server with a fault (`Server::in_use`): the kernel hangs up in the same way on a session that it has given up, and builds no Tclunk for it.
+  A broken end says why, in a line that has its own place, and then the last line, how the card fared, as an orderly end does.
+  In a guest (QEMU's Raspberry Pi 4, 2026-12-31) a server that waits before its first Rclunk behind the data until the line is hung up loses that race every time: the one of 46904bb62 ends with the board's sentences, this one in order.
+  No guest of ours has ended like that without such a hook. Whether each of them was faster than the close, or only never failed a send, was not measured.
 
 ## Mechanism
 
 `Card::start` resets the controller, raises 3.3 V, and identifies the card at 200 to
-400 kHz (this chip can hang at 100), whatever the input is between its bounds. Between two writes to a register there are 20 us then, four rounds of the slowest clock, for the true rate is not known. It refuses what it does not drive with a sentence: a card of the first version, one of
+400 kHz (this chip can hang at 100), whatever the input is between its bounds. Between two writes to a register there are 20 us then, four rounds of the slowest clock, for the true rate is not known. With an input that may leave its pair they stay that far apart for good, for it may fall and nobody says so; under 200 kHz at the card the controller can hang all the same. It refuses what it does not drive with a sentence: a card of the first version, one of
 standard capacity, a locked one, one that does not run at 3.3 V. Then 25 MHz, and
 with `Pace::Best` four lines and High Speed, each only if the first sector then reads as before.
 A start at its best that fails on the way is done once more from the reset on, with one line at 25 MHz, and
@@ -108,7 +122,8 @@ partitions), for the Warden waits 10 s for READY and then ends the server withou
 made-up card, which needs 1.9 s to get up there, no start takes longer than 8.6 s, with one kind of fault anywhere and with three at once.
 What comes behind a CMD55 is sent only when the card's answer says that it took that (`next_is_its_own`), as Linux does: without it CMD42 is the card's lock and CMD6 another switch.
 There is no way to 1.8 V in it: a card that is switched stays there until its power goes, and the slot's
-power cannot be cut on this board. For the same reason a card with extensions (CMD48) is asked whether somebody has left its
+power cannot be cut on this board. So the card is asked which bus modes it has (`level`: CMD6, which switches nothing), behind CMD7, with the slow clock and before any sector: one at 1.8 V names SDR50, SDR104 or DDR50. Only 0x8001 and 0x8003 are taken, and the same one each time it is said.
+Another answer or none is `Error::Level`: it ends the start without the careful second try and says to take the card out, for a restart does not cut its power. A question that never went out, for the controller's lines were taken, is asked in the second try. With an input that may leave its pair (`never_above` over `most`) there is no second try once the slow clock has been left (`may_wake_it_anew`): it would wake the card at a clock that only the pair makes a slow one. A start that fails takes the clock from the card, wherever it fails once it drives the controller (`begin`, and `start` for the first sector), so also one that never came to the question; only a controller that is not driven here, or hangs in its reset, or whose input no divider fits (`Input::is_fit`, before any register), is left as it is. The console gets the word ("the card names no bus mode of 1.8 V (8003)"). It is the card's word and no measurement, and it comes behind the identification. What comes behind the identification is divided for `Input::never_above`, the highest rate that the input clock may ever have, for nobody can promise that the firmware leaves it alone; the identification needs the narrow pair. The ordinary rate word uses the pair's upper end (`Input::between`). The owner pool word sets 800 MHz independently, giving divisors 16 for High Speed and 32 otherwise. Both retain 350 for identification with the CM4 pair. For the same reason a card with extensions (CMD48) is asked whether somebody has left its
 cache on (`is_cached`), and 1.2 s are given to each of the two looks, for the standard allows the card a second. One that has the registers and does not give them may
 have it on, and is not taken either, as Linux does not.
 
@@ -149,7 +164,7 @@ The two looks at the cache end with a CMD13 as well (54C, F2).
 
 **The disks do not wait for the console.** Who writes to it can be held for as long as a trusted panel is open.
 So an answer goes out before anything is said about it, and from READY on the server only leaves its sentences
-(`Said`: 32 places, one for the pool's end and one for the end), which a second thread puts on the console. When the server ends,
+(`Said`: 32 places, one for the pool's end, one for a fault that ends the serving and one for the end), which a second thread puts on the console. When the server ends,
 that thread has five seconds for what is left.
 
 **A card that is gone stays gone.** Taken out, silent for three tries, or in a state
@@ -212,7 +227,7 @@ withdrawal. Such an exit voids the RAM comparison.
 | nobody holds the other end of its stdin | nobody at `/srv/card` | a sentence, and no `READY` |
 | `notice=3`, and descriptor 3 is no pipe that somebody reads | nobody at `/srv/card` | a sentence, and no `READY` |
 | the pool's file is closed | nothing | the last line's words, behind `the pool's file is closed: ` |
-| the client breaks the protocol | the connection ends, both disks with it | why, and that a restart is what helps |
+| the client breaks the protocol, or goes with a file open | the connection ends, both disks with it | why, and that a restart is what helps, then the last line |
 
 ## Performance
 
@@ -249,7 +264,7 @@ beside a virtio disk is to be measured on QEMU (design, section 8).
 
 `tools/test-card.py` runs both crates' tests on the host: a controller and a card that
 are made up (`model.rs`), with each fault of the design's section 6 at each step.
-`--mutants` plants 338 faults in the driver and the server. That every page is there before `READY` has no test on the host, and neither has the thread that waits for the Warden: a guest has to show both. The second was seen on the emulated Pi 4 with the packer's archives of b331ab159 ([[sub-board-owner]]), with a server that has no such thread as the control. A guest is also what told that a build did not start at all, for a call that the kernel refuses (101e9af86).
+`--mutants` plants 394 faults in the driver and the server. The close of a line has two tests: at each whole answer with what may follow, and at each byte of the last two (`the_two_clunks_at_each_byte_of_the_close`). (A new refusal can answer an older test for it: when two different rates were refused to a writer, the test of the malformed ones passed for that reason alone, and three planted faults went by unseen. It asks as a reader and wants the very error.) That every page is there before `READY` has no test on the host, and neither have the thread that waits for the Warden and the poll of a line that is down (what is made of its bits has one): a guest has to show them. The thread was seen on the emulated Pi 4 with the packer's archives of b331ab159 ([[sub-board-owner]]), with a server that has no such thread as the control. A guest is also what told that a build did not start at all, for a call that the kernel refuses (101e9af86).
 
 `tools/test-card-notice.py`: nine tests and 28 planted faults, over a pipe that is made up and a strip in memory. It also holds `tools/interactive/gfx_notice.py`, with which two scenarios read a guest's screen, against the painter. In a guest (QEMU's Raspberry Pi 4, 2026-12-29, 82820d8ef): with descriptor 3 held through two starts, a long read and `fshalt` the sentence never came, with this program killed it came 0.2 s later, once, and with the card pulled out 1.7 s later, once: that is this program's own way out, behind the last request that failed for good. The Warden of those runs kept a writer; with the one that lets go behind its readiness line the kill gave the same (b26863f80).
 

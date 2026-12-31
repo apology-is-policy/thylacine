@@ -1110,10 +1110,12 @@ void thread_switch(struct Thread *next);
 extern volatile u64 g_thread_switch_test_window_ns;
 
 // Tests only (thread.kernel_memory_charged_to_the_pool): the pool's charge as
-// thread_reap_dead found it and at its unlink, for threads of the watched pid.
+// thread_reap_dead found it and at its unlink, for threads of the watched pid;
+// and who freed the last of them.
 extern volatile int g_thread_reap_watch_pid;
 extern volatile u32 g_thread_reap_pool_found;
 extern volatile u32 g_thread_reap_pool_at_unlink;
+extern struct Thread *volatile g_thread_reap_by;
 
 // Diagnostic.
 u64 thread_total_created(void);

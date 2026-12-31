@@ -138,20 +138,20 @@ void test_sys_pipe_ring_comes_out_of_the_pool(void) {
     hidx_t rd = -1, wr = -1;
     bool warm = sys_pipe_for_proc(p, &rd, &wr) == 0 && handle_close(p, rd) == 0 &&
                 handle_close(p, wr) == 0;           // the handle table is there now
-    u32  was  = capacity_pool_charged();
+    u32  was  = test_pool_own();
     int  mk   = sys_pipe_for_proc(p, &rd, &wr);
-    u32  two  = capacity_pool_charged() - was;
+    u32  two  = test_pool_own() - was;
     if (mk == 0) (void)handle_close(p, rd);
-    u32  one  = capacity_pool_charged() - was;
+    u32  one  = test_pool_own() - was;
     if (mk == 0) (void)handle_close(p, wr);
-    u32  none = capacity_pool_charged() - was;
+    u32  none = test_pool_own() - was;
 
-    u32  park = capacity_pool_pages() - was - 1u;
+    u32  park = test_pool_room() - 1u;
     capacity_pool_park_for_test(park);
     u64  made = pipe_total_allocated();
     hidx_t a = -1, b = -1;
     int  full = sys_pipe_for_proc(p, &a, &b);
-    bool kept = pipe_total_allocated() == made && capacity_pool_charged() == was + park &&
+    bool kept = pipe_total_allocated() == made && test_pool_own() == was + park &&
                 !handle_is_reserved(p, 0) && !handle_is_reserved(p, 1);
     p->principal_id = PRINCIPAL_SYSTEM;
     int  tcb  = sys_pipe_for_proc(p, &a, &b);
@@ -447,12 +447,12 @@ static struct pa_seen pipe_attach_ex(u64 flags, u64 n_uname, u64 aname_len,
             if (h < 0) { if (dn) spoor_unref(dn); drop_test_proc(p); return r; }
             tx = (u64)h;
         }
-        u32 was = capacity_pool_charged(), park = g_pa_pool_full ? capacity_pool_pages() - was : 0;
+        const u32 was = test_pool_own(), park = g_pa_pool_full ? test_pool_room() : 0;
         if (park) capacity_pool_park_for_test(park);
         r.ret = sys_attach_9p_for_proc(p, tx, rx, null_aname ? NULL : g_pa_aname,
                                        aname_len, n_uname, flags);
         if (park) capacity_pool_unpark_for_test(park);
-        r.cost = capacity_pool_charged() - was;
+        r.cost = test_pool_own() - was;
         struct Handle h;
         if (r.ret >= 0 && handle_get(p, (hidx_t)r.ret, &h) == 0) {
             struct dev9p_priv *rp = h.kind == KOBJ_SPOOR
@@ -475,7 +475,7 @@ static struct pa_seen pipe_attach_ex(u64 flags, u64 n_uname, u64 aname_len,
         // than waiting on a reply nobody will send.
         handle_close(p, s2c_wr);
         if (r.ret >= 0) handle_close(p, (hidx_t)r.ret);
-        r.left = capacity_pool_charged() - was;
+        r.left = test_pool_own() - was;
     }
     drop_test_proc(p);
     return r;
@@ -762,7 +762,7 @@ static long nr_io(void *buf, long n, s64 off, bool fill) {
     g_nr_len     = n;
     if (n > g_nr_most) g_nr_most = n;
     g_nr_off     = off;
-    g_nr_charged = capacity_pool_charged();
+    g_nr_charged = test_pool_own();
     g_nr_pages   = __atomic_load_n(&g_nr.p->call_pages, __ATOMIC_RELAXED);
     if (fill) ((u8 *)buf)[n - 1] = 0x5A;
     return n;
@@ -791,7 +791,7 @@ static long nr_legs(void *arg) {
     g_nr.there = test_user_pages_in(g_nr.va, NR_LEN);
     g_nr.past = g_nr.last = g_nr.on = true;
     (void)image_cache_evict_idle_for_test();
-    const u32 pool0 = capacity_pool_charged();
+    const u32 pool0 = test_pool_own();
     const u32 block = 8u;                // the largest datagram and its header: 32 KiB
     _Static_assert(NR_LEN > 4u * PAGE_SIZE && NR_LEN <= 8u * PAGE_SIZE, "that block");
     // One page short of that block: a write goes on by the frame until what is left
@@ -812,13 +812,13 @@ static long nr_legs(void *arg) {
             g_nr.pooled[i][k] = nr_call(g_nr.fd[i], k);
             g_nr.pool_held += g_nr_charged == pool0 + block;
             g_nr.counted   += g_nr_pages == block && p->call_pages == 0;
-            g_nr.pool_back += capacity_pool_charged() == pool0;
+            g_nr.pool_back += test_pool_own() == pool0;
             g_nr.whole     += (u64)g_nr_len == NR_LEN;
             g_nr.past      &= g_nr_off == ((k & 1u) ? 7 : g_nr_off);
             g_nr.there     &= uaccess_copy_in(&z, end, 1) == 0;
             g_nr.last      &= k >= 2 || z == 0x5A;
         }
-    const u32 room = capacity_pool_pages() - pool0 - (block - 1u);
+    const u32 room = test_pool_room() - (block - 1u);
     capacity_pool_park_for_test(room);
     for (u32 i = 0; i < 2; i++)
         for (u32 k = 0; k < 4; k++) {

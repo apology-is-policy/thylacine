@@ -1485,7 +1485,8 @@ void test_territory_mount_nodes_follow_every_edit(void) {
 
 // ARCH 9.1: mount() allocates before ns_lock, so a failed allocation answers
 // -4 and changes nothing -- no entry, no point, no ref -- whichever of its
-// three allocations fails, at a point that hosts a member or a new one. A
+// three allocations fails, at a point that hosts a member or a new one, and what the
+// ones before it got is given back. A
 // clone that cannot allocate its copy fails whole. Each refusal is followed by
 // the same call with the knob off, which succeeds: the -4 came from the
 // allocation.
@@ -1547,4 +1548,329 @@ void test_territory_mount_refuses_enomem(void) {
     TEST_EXPECT_EQ(control_plain, 0, "control: the same mount with the knob off installs");
     TEST_EXPECT_EQ(control_union, 0, "control: so does the union's start");
     TEST_ASSERT(control_clone, "control: and the clone copies all four entries");
+}
+
+// =============================================================================
+// A union as the source of a mount (ARCH 9.5; territory.tla MountUnion). A handle on one
+// names the point its members are mounted at.
+// =============================================================================
+
+// Such a handle, opened on a directory that has `qid`; `self` is its unopened twin, or NULL.
+// The test takes the snapshot out again before it lets go of it.
+static struct Spoor *mkunion(struct union_snap *snap, u64 qid, struct Spoor *point, struct Spoor *self) {
+    struct Spoor *h = mkmp(qid);
+    *snap = (struct union_snap){ .point = point, .self = self };
+    if (h) h->union_snap = snap;
+    return h;
+}
+
+// What is mounted at `point`, in its search order, against what a step expects.
+struct member { struct Spoor *of; u32 flags; };
+#define MEMBERS 4
+static bool members_are(struct Territory *t, struct Spoor *point, const struct member *want, int n) {
+    struct Spoor *out[MEMBERS];
+    u32 fl[MEMBERS];
+    int got = mount_members_snapshot(t, point, out, fl, MEMBERS);
+    bool same = got == n;
+    for (int i = 0; i < got && got <= MEMBERS; i++) {
+        same = same && out[i] == want[i].of && fl[i] == want[i].flags;
+        spoor_clunk(out[i]);
+    }
+    return same;
+}
+
+// [X, the covered P, Y noexec, taking creates] to other points, with every way of placing it.
+// Each member gets the flags of the call, MCREATE the first alone; a restriction comes along,
+// and the covered directory as itself.
+void test_territory_mount_a_union_goes_whole(void) {
+    struct Territory *t = territory_alloc();
+    struct Spoor *x = mkmp(101u), *y = mkmp(102u), *a = mkmp(103u), *p = mkmp(110u);
+    struct Spoor *q = mkmp(111u), *r = mkmp(112u), *s = mkmp(113u), *f = mkmp(114u), *u = mkmp(115u);
+    struct union_snap snap;
+    struct Spoor *h = mkunion(&snap, 101u, p, NULL);
+    TEST_ASSERT(t && x && y && a && p && q && r && s && f && u && h, "alloc");
+    const struct member at_p[3] = { { x, MBEFORE }, { p, MCOVERED }, { y, MAFTER | MNOEXEC | MCREATE } };
+    int made = mount(t, x, p, MBEFORE) | mount(t, y, p, MAFTER | MNOEXEC | MCREATE) |
+               mount(t, a, r, 0) | mount(t, a, u, 0);
+
+    const struct { struct Spoor *at; u32 flags; int n; struct member want[MEMBERS]; const char *what; } step[] = {
+        { q, MREPL | MCREATE, 3, { { x, MREPL | MCREATE }, { p, MREPL | MSELF }, { y, MREPL | MNOEXEC } },
+          "MREPL|MCREATE: the first takes the creates" },
+        { r, MBEFORE, 4, { { x, MBEFORE }, { p, MBEFORE | MSELF }, { y, MBEFORE | MNOEXEC }, { a, 0 } },
+          "MBEFORE: ahead of what is there, in their order" },
+        { s, MAFTER, 4, { { s, MCOVERED }, { x, MAFTER }, { p, MAFTER | MSELF }, { y, MAFTER | MNOEXEC } },
+          "MAFTER starts a union: behind the covered directory" },
+        { f, MBEFORE, 4, { { x, MBEFORE }, { p, MBEFORE | MSELF }, { y, MBEFORE | MNOEXEC }, { f, MCOVERED } },
+          "MBEFORE starts one: before it" },
+        { u, 0, 4, { { a, 0 }, { x, 0 }, { p, MSELF }, { y, MNOEXEC } }, "no flags: at the end" },
+        { u, MBEFORE, 4, { { x, MBEFORE }, { p, MBEFORE | MSELF }, { y, MBEFORE | MNOEXEC }, { a, 0 } },
+          "once more: all of them move, and none twice" },
+        { u, MNOEXEC, 4, { { x, MNOEXEC }, { p, MNOEXEC | MSELF }, { y, MNOEXEC }, { a, 0 } },
+          "and where they are they all take the call's flags" },
+    };
+    enum { STEPS = sizeof(step) / sizeof(step[0]) };
+    int rc[STEPS], check[STEPS];
+    bool as_wanted[STEPS];
+    for (int i = 0; i < STEPS; i++) {
+        rc[i]        = mount(t, h, step[i].at, step[i].flags);
+        as_wanted[i] = members_are(t, step[i].at, step[i].want, step[i].n);
+        check[i]     = territory_mount_check(t);
+    }
+    bool source_stays = members_are(t, p, at_p, 3);
+    int  entries = territory_nmounts(t), refs_x = x->ref, refs_p = p->ref, refs_y = y->ref, refs_h = h->ref;
+
+    // From then on each point has its own: one unmount takes one member of one of them.
+    int  un = unmount(t, q);
+    bool one_less = members_are(t, q, &step[0].want[1], 2) && members_are(t, p, at_p, 3);
+    un |= unmount(t, p) | unmount(t, p);
+    bool stays = members_are(t, q, &step[0].want[1], 2) && members_are(t, p, NULL, 0);
+
+    territory_unref(t);
+    int refs = x->ref + y->ref + a->ref + p->ref + s->ref + f->ref;
+    h->union_snap = NULL;
+    spoor_unref(h); spoor_unref(x); spoor_unref(y); spoor_unref(a); spoor_unref(p);
+    spoor_unref(q); spoor_unref(r); spoor_unref(s); spoor_unref(f); spoor_unref(u);
+
+    TEST_EXPECT_EQ(made, 0, "premise: the union, and two points that host A");
+    for (int i = 0; i < STEPS; i++) {
+        TEST_EXPECT_EQ(rc[i], 0, step[i].what);
+        TEST_ASSERT(as_wanted[i], step[i].what);
+        TEST_EXPECT_EQ(check[i], 0, step[i].what);
+    }
+    TEST_ASSERT(source_stays, "the union it was made from is as it was");
+    TEST_EXPECT_EQ(entries, 3 + 3 + 4 * 4, "an entry for each member at each point");
+    TEST_ASSERT(refs_x == 7 && refs_p == 7 && refs_y == 7, "and each holds its directory");
+    TEST_EXPECT_EQ(refs_h, 1, "nobody holds the handle");
+    TEST_ASSERT(un == 0 && one_less, "one unmount takes the first member there");
+    TEST_ASSERT(stays, "and the source's end leaves the copy");
+    TEST_EXPECT_EQ(refs, 6, "every entry let go");
+}
+
+// The covered directory's copy stays the directory itself when it is copied again, on the way of
+// a union or alone, and the listing says so.
+void test_territory_mount_a_copy_of_a_copy(void) {
+    struct Territory *t = territory_alloc();
+    struct Spoor *x = mkmp(121u), *p = mkmp(122u), *q = mkmp(123u), *r = mkmp(124u), *s = mkmp(125u);
+    struct Spoor *itself = mkmp(122u), *plain = mkmp(122u);
+    struct union_snap sp, sq;
+    struct Spoor *hp = mkunion(&sp, 121u, p, NULL), *hq = mkunion(&sq, 121u, q, NULL);
+    TEST_ASSERT(t && x && p && q && r && s && itself && plain && hp && hq, "alloc");
+    itself->flag |= CITSELF;
+    x->path = mkname("x"); p->path = mkname("p"); q->path = mkname("q"); r->path = mkname("r");
+    s->path = mkname("s"); itself->path = mkname("p"); plain->path = mkname("p");
+    int rc[5] = { mount(t, x, p, MBEFORE), mount(t, hp, q, MREPL), mount(t, hq, r, MREPL),
+                  mount(t, itself, s, MREPL), 0 };
+    bool listed = ns_is(t, "mount /p /x\nmount /p /p covered\nmount /q /x\nmount /q /p itself\n"
+                           "mount /r /x\nmount /r /p itself\nmount /s /p itself\nbinds: 0\n");
+    int check = territory_mount_check(t);
+    rc[4] = mount(t, plain, s, MREPL);
+    const struct member crossed = { plain, MREPL };
+    bool control = members_are(t, s, &crossed, 1);
+    struct Territory *child = territory_clone(t);
+    const struct member copy[2] = { { x, MREPL }, { p, MREPL | MSELF } };
+    bool cloned = child && members_are(child, r, copy, 2);
+
+    territory_unref(child);
+    territory_unref(t);
+    hp->union_snap = hq->union_snap = NULL;
+    spoor_unref(hp); spoor_unref(hq); spoor_unref(x); spoor_unref(p); spoor_unref(q); spoor_unref(r);
+    spoor_unref(s); spoor_unref(itself); spoor_unref(plain);
+    for (int i = 0; i < 5; i++) TEST_EXPECT_EQ(rc[i], 0, "each mount is made");
+    TEST_ASSERT(listed, "a copy of the copy, and a handle on it alone, are the directory itself");
+    TEST_EXPECT_EQ(check, 0, "the table is sound");
+    TEST_ASSERT(control, "control: another handle on that directory is not");
+    TEST_ASSERT(cloned, "a child's table has the marks too");
+}
+
+// All of its members or none: a member too many for the table, a member that leads to the
+// mount point, whichever it is, and no memory for the last one.
+void test_territory_mount_a_union_is_all_or_nothing(void) {
+    enum { N = PGRP_MOUNT_CAP - 6 };
+    u64 entries0 = territory_mount_entries_live(), points0 = territory_mount_points_live();
+    struct Territory *t = territory_alloc();
+    struct Spoor **fill = kcalloc(N, sizeof(*fill), 0);
+    struct Spoor *x = mkmp(131u), *y = mkmp(132u), *p = mkmp(133u), *q = mkmp(134u), *o = mkmp(135u);
+    struct Spoor *src = mkmp(136u), *far = mkmp(137u);
+    struct union_snap snap;
+    struct Spoor *h = mkunion(&snap, 131u, p, NULL);
+    TEST_ASSERT(t && fill && x && y && p && q && o && src && far && h, "alloc");
+    int made = mount(t, x, p, MBEFORE) | mount(t, y, p, MAFTER);        // [X, covered, Y]
+
+    // No memory: the point, two entries, and two more once the members are counted.
+    int refused[6], left[6];
+    bool nothing[6];
+    u64 live = territory_mount_entries_live();
+    for (u32 k = 1; k <= 6; k++) {
+        territory_mount_fail_nodes_for_test(k);
+        refused[k - 1] = mount(t, h, q, MAFTER);
+        left[k - 1]    = (int)territory_mount_fail_nodes_for_test(0);
+        nothing[k - 1] = territory_nmounts(t) == 3 && territory_npoints(t) == 1 && x->ref == 2 &&
+                         p->ref == 2 && y->ref == 2 && q->ref == 1 && territory_mount_entries_live() == live;
+    }
+    int took = territory_nmounts(t);
+    while (territory_nmounts(t) > 3 && unmount(t, q) == 0) { }
+
+    // A way back: Q itself is a member, or stands at one, the last of them.
+    made |= mount(t, q, y, 0);
+    int far_back = mount(t, h, q, 0), n_far = territory_nmounts(t);
+    made |= unmount(t, y) | mount(t, q, p, MAFTER);
+    int member_back = mount(t, h, q, MREPL), n_member = territory_nmounts(t);
+    int into_member = mount(t, h, x, 0);
+    made |= mount(t, y, p, MREPL) | mount(t, x, p, MBEFORE) | mount(t, far, p, MAFTER);     // [X, Y, far]
+    int fits = mount(t, h, q, MREPL);                                   // control: no way back now
+
+    // Six entries, and all of the table but three places.
+    int filled = 0;
+    for (int i = 0; i < N; i++) {
+        fill[i] = mkmp((u64)(4000u + i));
+        if (fill[i] && i < N - 3 && mount(t, src, fill[i], 0) == 0) filled++;
+    }
+    int start = mount(t, h, o, MAFTER);                                 // four
+    int three = mount(t, h, o, 0);
+    int gone  = unmount(t, o) | mount(t, src, fill[N - 1], 0);          // full, O has two of three
+    int again = mount(t, h, o, MBEFORE), n_again = territory_nmounts(t);
+    const struct member two[2] = { { y, 0 }, { far, 0 } };
+    bool kept = members_are(t, o, two, 2);
+    int moved = mount(t, h, q, MBEFORE), replaced = mount(t, h, q, MREPL);
+    int check = territory_mount_check(t), n_full = territory_nmounts(t);
+
+    territory_unref(t);
+    int refs = x->ref + y->ref + p->ref + q->ref + o->ref + src->ref + far->ref + h->ref;
+    h->union_snap = NULL;
+    for (int i = 0; i < N; i++) if (fill[i]) spoor_unref(fill[i]);
+    kfree(fill);
+    spoor_unref(h); spoor_unref(x); spoor_unref(y); spoor_unref(p); spoor_unref(q); spoor_unref(o);
+    spoor_unref(src); spoor_unref(far);
+    u64 entries1 = territory_mount_entries_live(), points1 = territory_mount_points_live();
+
+    TEST_EXPECT_EQ(made, 0, "premise: the unions of each part");
+    for (int k = 0; k < 5; k++) {
+        TEST_ASSERT(refused[k] == -4 && left[k] == 0, "each of its five nodes is asked for, and refuses it");
+        TEST_ASSERT(nothing[k], "and nothing has changed");
+    }
+    TEST_ASSERT(refused[5] == 0 && left[5] == 1 && took == 3 + 4, "control: a sixth is not asked for");
+    TEST_ASSERT(far_back == -3 && n_far == 4, "the last member leads to the mount point");
+    TEST_ASSERT(member_back == -3 && n_member == 4, "the last member is the mount point");
+    TEST_EXPECT_EQ(into_member, -3, "or the first is");
+    TEST_EXPECT_EQ(fits, 0, "control: a union without a way back is mounted");
+    TEST_EXPECT_EQ(filled, N - 3, "the table has three free places");
+    TEST_EXPECT_EQ(start, -2, "four do not fit");
+    TEST_EXPECT_EQ(three, 0, "control: three do");
+    TEST_EXPECT_EQ(gone, 0, "one goes, and another takes the last place");
+    TEST_ASSERT(again == -2 && n_again == PGRP_MOUNT_CAP && kept, "a full table has no place for the one that is missing");
+    TEST_ASSERT(moved == 0 && replaced == 0, "control: what leaves makes room");
+    TEST_ASSERT(check == 0 && n_full == PGRP_MOUNT_CAP, "the full table is sound");
+    TEST_EXPECT_EQ(refs, 8, "every entry let go");
+    TEST_ASSERT(entries1 == entries0 && points1 == points0, "and freed");
+}
+
+// On its own mount point a union would lead back to it, through the directory it covers if it
+// has that member, and it would be read while it is replaced. One mount is no edge:
+// MREPL|MCREATE makes the point's own entry, whichever member is first. A union of another
+// point that begins with this point's directory is not cut down to it.
+void test_territory_mount_a_union_on_its_own_point(void) {
+    struct Territory *t = territory_alloc();
+    struct Spoor *x = mkmp(141u), *p = mkmp(142u), *v = mkmp(143u), *y = mkmp(144u), *pdir = mkmp(142u);
+    struct union_snap sp, sv;
+    struct Spoor *first_x = mkunion(&sp, 141u, p, NULL), *first_p = mkunion(&sp, 142u, p, NULL);
+    struct Spoor *foreign = mkunion(&sv, 142u, v, NULL);
+    TEST_ASSERT(t && x && p && v && y && pdir && first_x && first_p && foreign, "alloc");
+    const u32 no[] = { 0, MREPL, MCREATE, MBEFORE, MAFTER, MBEFORE | MCREATE, MREPL | MCREATE | MNOEXEC };
+    enum { NO = sizeof(no) / sizeof(no[0]) };
+    const struct member before[2] = { { x, MBEFORE }, { p, MCOVERED } };
+    const struct member after[2]  = { { p, MCOVERED }, { x, MAFTER } };
+    const struct member bare[2]   = { { pdir, 0 }, { y, MAFTER } };
+    const struct member own[2]    = { { p, MCOVERED | MCREATE }, { v, MCOVERED | MCREATE } };
+    int made = 0, refused[3] = { 0, 0, 0 }, rc[3];
+    bool kept[3], alone[3];
+    for (int k = 0; k < 2; k++) {
+        struct Spoor *h = k ? first_p : first_x;
+        made |= mount(t, x, p, k ? MAFTER : MBEFORE);
+        for (u32 i = 0; i < NO; i++) refused[k] += mount(t, h, p, no[i]) == -3;
+        kept[k]  = members_are(t, p, k ? after : before, 2);
+        rc[k]    = mount(t, h, p, MREPL | MCREATE);
+        alone[k] = members_are(t, p, &own[0], 1);
+        made |= unmount(t, p);
+    }
+    made |= mount(t, pdir, v, 0) | mount(t, y, v, MAFTER);              // without V's own directory
+    int cut = mount(t, foreign, p, MREPL | MCREATE), n = territory_nmounts(t), check = territory_mount_check(t);
+    for (u32 i = 0; i < NO; i++) refused[2] += mount(t, foreign, v, no[i]) == -3;
+    kept[2]  = members_are(t, v, bare, 2);
+    rc[2]    = mount(t, foreign, v, MREPL | MCREATE);
+    alone[2] = members_are(t, v, &own[1], 1);
+
+    territory_unref(t);
+    first_x->union_snap = first_p->union_snap = foreign->union_snap = NULL;
+    spoor_unref(first_x); spoor_unref(first_p); spoor_unref(foreign);
+    spoor_unref(x); spoor_unref(p); spoor_unref(v); spoor_unref(y); spoor_unref(pdir);
+    TEST_EXPECT_EQ(made, 0, "premise: each union, and its end");
+    for (int k = 0; k < 3; k++) {
+        TEST_ASSERT(refused[k] == NO && kept[k], "every other mount on its own point is a cycle");
+        TEST_ASSERT(rc[k] == 0 && alone[k], "MREPL|MCREATE makes the point's own entry");
+    }
+    TEST_ASSERT(cut == -3 && n == 2 && check == 0, "a union of another point is refused, and not taken for the directory");
+}
+
+// A name that shows its directory without what is mounted on it. A mount there would not be
+// seen by that name, and nothing is mounted there as far as it can see.
+void test_territory_mount_a_marked_point(void) {
+    struct Territory *t = territory_alloc();
+    struct Spoor *x = mkmp(151u), *y = mkmp(152u), *p = mkmp(153u), *k = mkmp(153u), *fresh = mkmp(154u);
+    TEST_ASSERT(t && x && y && p && k && fresh, "alloc");
+    k->flag     |= CITSELF;
+    fresh->flag |= CITSELF;
+    int made = mount(t, x, p, MBEFORE);
+    int on[4] = { mount(t, y, k, 0), mount(t, y, k, MREPL), mount(t, y, fresh, MAFTER), unmount(t, k) };
+    const struct member want[2] = { { x, MBEFORE }, { p, MCOVERED } };
+    bool kept = members_are(t, p, want, 2), none = members_are(t, k, NULL, 0);
+    struct Spoor *a = mount_lookup(t, k, NULL), *b = mount_member_at(t, k, 0, NULL);
+    bool unseen = !a && !b;
+    if (a) spoor_clunk(a);
+    if (b) spoor_clunk(b);
+    k->flag     &= ~CITSELF;
+    fresh->flag &= ~CITSELF;
+    bool seen = members_are(t, k, want, 2);
+    int  now[3] = { mount(t, y, k, 0), mount(t, y, fresh, MAFTER), unmount(t, k) };
+
+    territory_unref(t);
+    spoor_unref(x); spoor_unref(y); spoor_unref(p); spoor_unref(k); spoor_unref(fresh);
+    TEST_EXPECT_EQ(made, 0, "premise: a union");
+    for (int i = 0; i < 3; i++) TEST_EXPECT_EQ(on[i], -5, "nothing is mounted on it");
+    TEST_EXPECT_EQ(on[3], -1, "nor unmounted");
+    TEST_ASSERT(kept, "the union is as it was");
+    TEST_ASSERT(none && unseen, "and that name does not lead to it");
+    TEST_ASSERT(seen && now[0] == 0 && now[1] == 0 && now[2] == 0, "control: without the mark all of it goes");
+}
+
+// The point of its handle hosts nothing any more: the source is the one directory the handle was
+// opened on, in its unopened form where it has one.
+void test_territory_mount_a_union_that_is_no_more(void) {
+    struct Territory *t = territory_alloc();
+    struct Spoor *x = mkmp(161u), *p = mkmp(162u), *q = mkmp(163u), *twin = mkmp(161u), *copy = mkmp(162u);
+    struct union_snap with, without, of_copy;
+    struct Spoor *h = mkunion(&with, 161u, p, twin), *bare = mkunion(&without, 161u, p, NULL);
+    struct Spoor *hc = mkunion(&of_copy, 162u, p, copy);
+    TEST_ASSERT(t && x && p && q && twin && copy && h && bare && hc, "alloc");
+    copy->flag |= CITSELF;
+    int rc[4] = { mount(t, x, p, MBEFORE), mount(t, h, q, MREPL), unmount(t, p), 0 };
+    const struct member live[2] = { { x, MREPL }, { p, MREPL | MSELF } };
+    bool control = members_are(t, q, live, 2);
+    struct Spoor *of[3] = { h, bare, hc };
+    const struct member want[3] = { { twin, MREPL }, { bare, MREPL }, { copy, MREPL | MSELF } };
+    bool one[3];
+    for (int i = 0; i < 3; i++) {
+        rc[3] |= mount(t, of[i], q, MREPL);
+        one[i] = members_are(t, q, &want[i], 1);
+    }
+    int refs = h->ref;
+
+    territory_unref(t);
+    h->union_snap = bare->union_snap = hc->union_snap = NULL;
+    spoor_unref(h); spoor_unref(bare); spoor_unref(hc); spoor_unref(x); spoor_unref(p); spoor_unref(q);
+    spoor_unref(twin); spoor_unref(copy);
+    TEST_ASSERT(rc[0] == 0 && rc[1] == 0 && rc[2] == 0 && rc[3] == 0, "each mount is made");
+    TEST_ASSERT(control, "control: while it lives, all its members");
+    TEST_ASSERT(one[0] && refs == 1, "then the unopened directory, and not the handle");
+    TEST_ASSERT(one[1], "the handle, when it has no other form");
+    TEST_ASSERT(one[2], "and the copy of a covered directory stays that directory itself");
 }

@@ -40,7 +40,7 @@ hazards: []
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md section 13", "docs/HALCYON-VISUAL.md", "docs/HALCYON-INSTRUMENT.md", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 ## `fund` -- who pays for a surface's pixels (2026-12-24)
 
@@ -1091,6 +1091,13 @@ it back at once, and keys that come between the two go to the shell. Where the t
 programs itself (the console, not a session) the replay of the inner containers' open leaves
 goes from one to the next and gives it back behind the last: what is typed in that moment goes
 to the programs that have just started.
+
+## No line of the tool drives the terminal (2026-12-31)
+
+A layout's name comes from the command line, a tag from a pane's program or a
+saved file, a path from both. `halcyon` writes its error lines by `complain!`,
+and such a name on stdout by `beacon::boxd::shown`: each control character is
+shown as `?`. The bytes sent to the compositor and to a file are the name's own.
 
 ## The tool's help named a path ut does not expand (2026-09-29)
 

@@ -115,6 +115,7 @@ struct ProcServiceIdentity {
     u64 stripes;
     int pid;
     bool console_attached;
+    bool confined;
 };
 
 // Direct capture requires an already lifetime-safe caller Proc (ordinary open).
@@ -1472,12 +1473,14 @@ bool proc_may_create_srv_registry(const struct Proc *p);
 // explicitly, because proc_flags otherwise never do. Bit 25: SEAT_CLIENT took 24
 // first, and PROC_FLAGS_ALL's disjointness assert caught the join.
 #define PROC_FLAG_NOTE_TABLE         (1u << 25)
-// Born without a root (SPAWN_ROOT_NONE; docs/BROWSER-IPC-DESIGN.md section 10). Such a Proc
+// Born confined: without a root (SPAWN_ROOT_NONE), or with one and SPAWN_ROOT_CONFINED
+// (docs/BROWSER-IPC-DESIGN.md section 10). Such a Proc
 // runs no code from a file (exec_map_vouched), makes no child (rfork_internal), prints
 // nothing on the system console (SYS_PUTS), changes no file it was given for reading
 // (SYS_WSTAT) and is killed when its parent ends (proc_launcher_rule_locked), its final close
-// forced (group_terminate). Set only by proc_confine, before the Proc is published, and
-// never cleared: a root that it takes later from a directory it holds changes nothing here.
+// forced (group_terminate). Set only at the birth (rfork_internal), before the Proc is
+// published, and never cleared: a root that it takes later from a directory it holds
+// changes nothing here.
 #define PROC_FLAG_CONFINED           (1u << 26)
 
 // The server of a user's home: a login's child that took a user's identity with the right to
@@ -2140,6 +2143,7 @@ struct proc_birth {
     bool          root_set;                 // it does not keep the parent's root and mounts:
     struct Spoor *root;                     // it has this one (the caller's reference), or,
                                             // when NULL, none, and is confined (proc_confine)
+    bool          confined;                 // ... and so with `root`, whose mounts it keeps
     const struct proc_birth_job *job;       // NULL: the parent's group
 };
 

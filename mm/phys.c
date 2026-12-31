@@ -10,6 +10,7 @@
 
 #include "../arch/arm64/hwfeat.h"    // hw_zva_block
 #include "../arch/arm64/mmu.h"
+#include "../arch/arm64/timer.h"    // timer_now_ns: until when a search for a block rests
 
 #include <thylacine/dtb.h>
 #include <thylacine/errno.h>
@@ -142,21 +143,97 @@ static void pool_looked_at(void) {
 }
 // While one thread has the pool to itself: how often another moved one of its counts, whether
 // somebody searched when the last charge of its own landed, and what its own steps add to the counts.
-static struct { struct Thread *who; u32 beside; struct pool_steps own; bool searching; } g_alone;
+// A thread's pages come back where it last ran, by whoever runs there next: `paid` has the threads whose
+// pages that thread or a helper took, `frees` who gives back an ended thread's just now. `lost`: one more
+// than these have room for, so the count may be wrong.
+#define POOL_HELPERS 4u
+#define POOL_PAID    64u
+#define POOL_FREES   16u
+static struct {
+    struct Thread *who, *with[POOL_HELPERS];
+    const struct Thread *paid[POOL_PAID];
+    struct { const struct Thread *by; bool paid; } frees[POOL_FREES];
+    u32 beside, nwith;
+    s32 helped;
+    struct pool_steps own;
+    bool searching, lost;
+} g_alone;
 void capacity_pool_alone_for_test(bool on) {
+    __atomic_store_n(&g_alone.nwith, 0u, __ATOMIC_RELEASE);
+    for (u32 i = 0; i < POOL_HELPERS; i++) __atomic_store_n(&g_alone.with[i], NULL, __ATOMIC_RELEASE);
+    for (u32 i = 0; i < POOL_PAID; i++) __atomic_store_n(&g_alone.paid[i], NULL, __ATOMIC_RELEASE);
+    g_alone.helped = 0;
     g_alone.beside = 0;
-    g_alone.searching = false;
+    g_alone.searching = g_alone.lost = false;
     g_alone.own.charged = g_alone.own.spare = g_alone.own.least = g_alone.own.most = 0;
     __atomic_store_n(&g_alone.who, on ? current_thread() : NULL, __ATOMIC_RELEASE);
 }
 u32 capacity_pool_beside_for_test(void) { return __atomic_load_n(&g_alone.beside, __ATOMIC_ACQUIRE); }
 bool capacity_pool_had_in_search_for_test(void) { return g_alone.searching; }
 struct pool_steps capacity_pool_own_steps_for_test(void) { return g_alone.own; }
+s32 capacity_pool_helped_for_test(void) { return __atomic_load_n(&g_alone.helped, __ATOMIC_ACQUIRE); }
+bool capacity_pool_counted_for_test(bool here) {
+    const struct Thread *who = __atomic_load_n(&g_alone.who, __ATOMIC_ACQUIRE);
+    return here ? who == current_thread() : who != NULL;
+}
+bool capacity_pool_lost_for_test(void) { return __atomic_load_n(&g_alone.lost, __ATOMIC_ACQUIRE); }
+bool capacity_pool_helps_for_test(bool from_here_on) {
+    for (u32 i = 0; i < POOL_HELPERS; i++)
+        if (__atomic_load_n(&g_alone.with[i], __ATOMIC_ACQUIRE) == current_thread()) return true;
+    if (!from_here_on || !__atomic_load_n(&g_alone.who, __ATOMIC_ACQUIRE)) return false;
+    const u32 i = __atomic_fetch_add(&g_alone.nwith, 1u, __ATOMIC_ACQ_REL);
+    if (i < POOL_HELPERS) __atomic_store_n(&g_alone.with[i], current_thread(), __ATOMIC_RELEASE);
+    return i < POOL_HELPERS;
+}
+static bool pool_forget_paid(const struct Thread *t) {
+    bool had = false;
+    for (u32 i = 0; i < POOL_PAID; i++) {
+        const struct Thread *is = t;
+        had |= __atomic_compare_exchange_n(&g_alone.paid[i], &is, NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }
+    return had;
+}
+static void pool_forget(struct Thread **at, const struct Thread *t) {
+    struct Thread *is = (struct Thread *)(uintptr_t)t;
+    (void)__atomic_compare_exchange_n(at, &is, NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+void capacity_pool_thread_made_for_test(const struct Thread *t) {
+    (void)pool_forget_paid(t);              // one that ended had this address before
+    pool_forget(&g_alone.who, t);
+    for (u32 i = 0; i < POOL_HELPERS; i++) pool_forget(&g_alone.with[i], t);
+    const struct Thread *who = __atomic_load_n(&g_alone.who, __ATOMIC_ACQUIRE);
+    if (!who || (who != current_thread() && !capacity_pool_helps_for_test(false))) return;
+    for (u32 i = 0; i < POOL_PAID; i++) {
+        const struct Thread *is = NULL;
+        if (__atomic_compare_exchange_n(&g_alone.paid[i], &is, t, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    }
+    __atomic_store_n(&g_alone.lost, true, __ATOMIC_RELEASE);
+}
+void capacity_pool_thread_freed_for_test(const struct Thread *t) {
+    const struct Thread *const me = current_thread();
+    for (u32 i = 0; i < POOL_FREES; i++) {
+        const struct Thread *is = t ? NULL : me;
+        if (!__atomic_compare_exchange_n(&g_alone.frees[i].by, &is, t ? me : NULL, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+        if (t) g_alone.frees[i].paid = pool_forget_paid(t);     // which nobody else reads
+        return;
+    }
+    if (t) __atomic_store_n(&g_alone.lost, true, __ATOMIC_RELEASE);
+}
 static void pool_moved(u64 was, u64 now, bool charged) {
     const struct Thread *who = __atomic_load_n(&g_alone.who, __ATOMIC_ACQUIRE);
     if (!who) return;
-    if (who != current_thread()) {
-        __atomic_fetch_add(&g_alone.beside, 1u, __ATOMIC_ACQ_REL);
+    bool frees = false, paid = false;
+    for (u32 i = 0; i < POOL_FREES; i++)
+        if (__atomic_load_n(&g_alone.frees[i].by, __ATOMIC_ACQUIRE) == current_thread()) {
+            frees = true;
+            paid = g_alone.frees[i].paid;
+        }
+    if (frees || who != current_thread()) {
+        if (frees ? paid : capacity_pool_helps_for_test(false))
+            __atomic_fetch_add(&g_alone.helped, (s32)((u32)now - (u32)was), __ATOMIC_ACQ_REL);
+        else
+            __atomic_fetch_add(&g_alone.beside, 1u, __ATOMIC_ACQ_REL);
         return;
     }
     // By this step alone: what the whole pool has is moved by others too, seen in `beside` only later.
@@ -647,16 +724,78 @@ bool capacity_within_size(void) {
 #define BLOCK_RECLAIM_ORDER 9u
 #define BLOCK_RECLAIM_TURNS 32u
 
+// A search in vain has taken others' cache for nothing, and whoever asks again and again would keep
+// it empty. So behind one there is none for that size for a while, twice as long behind each further
+// one, until one finds a block. Meanwhile who asks has a block that is free, or none. A word an
+// order: until when, and in its low bits how many were in vain, so that of CPUs that search side by
+// side the first alone counts. A single page never rests: whatever is given back is one.
+#define BLOCK_REST_FIRST_NS 100000000ull
+#define BLOCK_REST_MOST_NS  60000000000ull
+#define BLOCK_REST_VAIN     15ull
+_Static_assert((BLOCK_REST_FIRST_NS << BLOCK_REST_VAIN) >= BLOCK_REST_MOST_NS,
+               "the longest rest comes before the count runs out of its bits");
+static u64 g_block_rest[BLOCK_RECLAIM_ORDER + 1u];
+
+#ifdef KERNEL_TESTS
+static u64 g_block_clock;               // what the clock says, or 0: the timer's own
+void block_search_clock_for_test(u64 now_ns) { __atomic_store_n(&g_block_clock, now_ns, __ATOMIC_RELAXED); }
+void block_search_anew_for_test(void) {
+    for (unsigned o = 0; o <= BLOCK_RECLAIM_ORDER; o++) __atomic_store_n(&g_block_rest[o], 0ull, __ATOMIC_RELAXED);
+    block_search_clock_for_test(0);
+}
+#endif
+static u64 block_clock(void) {
+#ifdef KERNEL_TESTS
+    const u64 now = __atomic_load_n(&g_block_clock, __ATOMIC_RELAXED);
+    if (now) return now;
+#endif
+    return timer_now_ns();
+}
+
+static bool block_search_rests(unsigned order) {
+    const u64 rest = __atomic_load_n(&g_block_rest[order], __ATOMIC_RELAXED);
+    return rest && block_clock() < (rest & ~BLOCK_REST_VAIN);
+}
+
+static void block_search_in_vain(unsigned order, u64 was) {
+    u64 vain = was & BLOCK_REST_VAIN, ns = BLOCK_REST_FIRST_NS << vain;
+    if (ns < BLOCK_REST_MOST_NS) vain++;
+    else                         ns = BLOCK_REST_MOST_NS;
+    (void)__atomic_compare_exchange_n(&g_block_rest[order], &was, ((block_clock() + ns) & ~BLOCK_REST_VAIN) | vain,
+                                      false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+
 struct page *alloc_pages_reclaiming(unsigned order, unsigned flags) {
     struct page *p = alloc_pages(order, flags);
-    if (order > BLOCK_RECLAIM_ORDER || (flags & KP_NOWAIT)) return p;
+    if (p || order > BLOCK_RECLAIM_ORDER || (flags & KP_NOWAIT)) return p;
+    const u64 was = __atomic_load_n(&g_block_rest[order], __ATOMIC_RELAXED);
+    if (block_search_rests(order)) return NULL;
     bool gave = true;
     for (unsigned turn = 0; !p && gave && turn < BLOCK_RECLAIM_TURNS; turn++) {
         if (turn) sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
         gave = capacity_reclaim(1u << BLOCK_RECLAIM_ORDER) != 0u;
         p = alloc_pages(order, flags);
     }
+    // Found: a rest that is over from now on, and not the 0 of none so far, or a search beside this one
+    // that read 0 and ends in vain would count.
+    if (p) __atomic_store_n(&g_block_rest[order], block_clock() & ~BLOCK_REST_VAIN, __ATOMIC_RELAXED);
+    else if (order) block_search_in_vain(order, was);
     return p;
+}
+
+bool blocks_to_be_had(const u32 pages[MAX_ORDER + 1]) {
+    u32 free_ones[MAX_ORDER + 1], some = 0;
+    for (unsigned o = 0; o <= MAX_ORDER; o++) {
+        free_ones[o] = o <= BLOCK_RECLAIM_ORDER && !block_search_rests(o) ? 0u : pages[o];
+        some |= free_ones[o];
+    }
+    return !some || mag_finds_last(free_ones);
+}
+
+static bool block_to_be_had(unsigned order) {
+    u32 one[MAX_ORDER + 1];
+    for (unsigned o = 0; o <= MAX_ORDER; o++) one[o] = o == order ? 1u << order : 0u;
+    return blocks_to_be_had(one);
 }
 
 // `ask`: a limit is asked, and before the pool, which reclaims before it refuses. That takes
@@ -672,9 +811,7 @@ static struct page *user_block(struct MemoryAccount *sponsor, unsigned order, un
                     : account_admit_quiet(sponsor, CLASS_ALLOC, n)))
         return NULL;
     struct page *p = NULL;
-    // Nothing that is given back makes a block above that size, so where there is none nobody
-    // gives anything for it.
-    const bool there = !reclaim || order <= BLOCK_RECLAIM_ORDER || mag_finds_last(order);
+    const bool there = !reclaim || !order || block_to_be_had(order);
     if (there && (reclaim ? capacity_charge(n, exempt) : pool_charge(n, spare, exempt))) {
         p = alloc_pages_reclaiming(order, flags);
         if (!p) pool_uncharge(n, spare);

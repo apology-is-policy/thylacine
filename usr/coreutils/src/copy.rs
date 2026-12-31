@@ -52,7 +52,8 @@ use libthyla_rs::env;
 use libthyla_rs::err::Error;
 use libthyla_rs::fs::{self, File, FileTimes, Metadata, OpenOptions, Path, ReadDir};
 use libthyla_rs::io::OutSink;
-use libthyla_rs::{eprintln, io, T_ONOFOLLOW, T_OPATH, T_OREAD};
+use crate::{complain, ui::named};
+use libthyla_rs::{io, T_ONOFOLLOW, T_OPATH, T_OREAD};
 
 /// How a copy behaves, and the tool its diagnostics name.
 pub struct Opts<'a> {
@@ -172,7 +173,7 @@ fn copy_one(src: &str, dst: &str, at: At, o: &Opts, w: &mut Walk) -> bool {
     };
     match examined {
         Ok((m, _)) if m.is_symlink() => {
-            eprintln!(
+            complain!(
                 "{}: cannot copy symbolic link '{}': creating a link is not supported",
                 o.tool, src
             );
@@ -181,7 +182,7 @@ fn copy_one(src: &str, dst: &str, at: At, o: &Opts, w: &mut Walk) -> bool {
         Ok((m, nav)) if m.is_dir() => copy_dir(src, dst, &m, at, nav.as_ref(), o, w),
         Ok((m, _)) => copy_file(src, dst, &m, at, o, w),
         Err(e) => {
-            eprintln!("{}: cannot stat '{}': {}", o.tool, src, e);
+            complain!("{}: cannot stat '{}': {}", o.tool, src, e);
             false
         }
     }
@@ -201,14 +202,14 @@ fn copy_dir(
         w.done.src_top = Some(id);
     }
     if w.ancestors.contains(&id) {
-        eprintln!(
+        complain!(
             "{}: '{}': a directory that contains itself (a symlink cycle); not copied",
             o.tool, src
         );
         return false;
     }
     if w.dest_root == Some(id) {
-        eprintln!(
+        complain!(
             "{}: cannot copy a directory, '{}', into itself, '{}'",
             o.tool, src, dst
         );
@@ -223,26 +224,26 @@ fn copy_dir(
         Ok(d) => (true, d.metadata()),
         Err(Error::Exists) if !o.excl => (false, fs::metadata(dst)),
         Err(e) => {
-            eprintln!("{}: cannot create directory '{}': {}", o.tool, dst, e);
+            complain!("{}: cannot create directory '{}': {}", o.tool, dst, e);
             return false;
         }
     };
     let dm = match stat {
         Ok(dm) => dm,
         Err(e) => {
-            eprintln!("{}: cannot stat '{}': {}", o.tool, dst, e);
+            complain!("{}: cannot stat '{}': {}", o.tool, dst, e);
             return false;
         }
     };
     if !dm.is_dir() {
-        eprintln!(
+        complain!(
             "{}: cannot overwrite non-directory '{}' with directory '{}'",
             o.tool, dst, src
         );
         return false;
     }
     if id_of(&dm) == id {
-        eprintln!("{}: '{}' and '{}' are the same file", o.tool, src, dst);
+        complain!("{}: '{}' and '{}' are the same file", o.tool, src, dst);
         return false;
     }
     if w.ancestors.is_empty() {
@@ -252,7 +253,7 @@ fn copy_dir(
         }
     }
     if let Some(told) = o.told.filter(|_| created) {
-        let _ = writeln!(told.borrow_mut(), "'{}' -> '{}'", src, dst);
+        let _ = writeln!(told.borrow_mut(), "'{}' -> '{}'", named(src), named(dst));
     }
     w.done.copied.push(ver_of(m));
 
@@ -276,7 +277,7 @@ fn copy_dir(
                         }
                     }
                     Err(e) => {
-                        eprintln!("{}: reading directory '{}': {}", o.tool, src, e);
+                        complain!("{}: reading directory '{}': {}", o.tool, src, e);
                         ok = false;
                         break;
                     }
@@ -311,7 +312,7 @@ fn list(src: &str, at: At, nav: Option<&File>, id: Id, o: &Opts) -> Option<ReadD
             match opened.and_then(|f| Ok((f.metadata()?, f))) {
                 Ok((lm, f)) if id_of(&lm) == id => Ok(ReadDir::from_file(f)),
                 Ok(_) => {
-                    eprintln!(
+                    complain!(
                         "{}: '{}' was replaced during the copy; not copied",
                         o.tool, src
                     );
@@ -325,7 +326,7 @@ fn list(src: &str, at: At, nav: Option<&File>, id: Id, o: &Opts) -> Option<ReadD
     match listed {
         Ok(entries) => Some(entries),
         Err(e) => {
-            eprintln!("{}: cannot read directory '{}': {}", o.tool, src, e);
+            complain!("{}: cannot read directory '{}': {}", o.tool, src, e);
             None
         }
     }
@@ -337,12 +338,12 @@ fn copy_file(src: &str, dst: &str, m: &Metadata, at: At, o: &Opts, w: &mut Walk)
             // -n: never overwrite an existing destination (skip silently).
             Ok(_) if o.no_clobber => return true,
             Ok(dm) if id_of(&dm) == id_of(m) => {
-                eprintln!("{}: '{}' and '{}' are the same file", o.tool, src, dst);
+                complain!("{}: '{}' and '{}' are the same file", o.tool, src, dst);
                 return false;
             }
             // A name that cannot be looked at may be taken.
             Err(e) if o.no_clobber && !matches!(e, Error::NotFound) => {
-                eprintln!("{}: cannot stat '{}': {}", o.tool, dst, e);
+                complain!("{}: cannot stat '{}': {}", o.tool, dst, e);
                 return false;
             }
             _ => {}
@@ -356,27 +357,27 @@ fn copy_file(src: &str, dst: &str, m: &Metadata, at: At, o: &Opts, w: &mut Walk)
     let mut r = match opened {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("{}: cannot open '{}' for reading: {}", o.tool, src, e);
+            complain!("{}: cannot open '{}' for reading: {}", o.tool, src, e);
             return false;
         }
     };
     let sm = match r.metadata() {
         Ok(sm) => sm,
         Err(e) if o.refuse_special => {
-            eprintln!("{}: cannot stat '{}': {}", o.tool, src, e);
+            complain!("{}: cannot stat '{}': {}", o.tool, src, e);
             return false;
         }
         Err(_) => *m,
     };
     if o.refuse_special && !sm.is_file() {
-        eprintln!("{}: cannot copy special file '{}'", o.tool, src);
+        complain!("{}: cannot copy special file '{}'", o.tool, src);
         return false;
     }
     // Not following links, the file opened must be the one the stat found: a
     // link swapped in is refused by the open, another entry here. (A service's
     // stream has its own identity; it is refused above when that is asked.)
     if o.no_deref && (sm.is_file() || sm.is_dir()) && id_of(&sm) != id_of(m) {
-        eprintln!("{}: '{}' changed during the copy; not copied", o.tool, src);
+        complain!("{}: '{}' changed during the copy; not copied", o.tool, src);
         return false;
     }
     if w.ancestors.is_empty() {
@@ -394,7 +395,7 @@ fn copy_file(src: &str, dst: &str, m: &Metadata, at: At, o: &Opts, w: &mut Walk)
     {
         Ok(wr) => wr,
         Err(e) => {
-            eprintln!("{}: cannot create regular file '{}': {}", o.tool, dst, e);
+            complain!("{}: cannot create regular file '{}': {}", o.tool, dst, e);
             return false;
         }
     };
@@ -402,13 +403,13 @@ fn copy_file(src: &str, dst: &str, m: &Metadata, at: At, o: &Opts, w: &mut Walk)
         match wr.metadata() {
             Ok(dm) => w.done.dst_top = Some(id_of(&dm)),
             Err(e) => {
-                eprintln!("{}: cannot stat '{}': {}", o.tool, dst, e);
+                complain!("{}: cannot stat '{}': {}", o.tool, dst, e);
                 return false;
             }
         }
     }
     if let Err(e) = io::copy(&mut r, &mut wr) {
-        eprintln!("{}: error copying '{}' to '{}': {}", o.tool, src, dst, e);
+        complain!("{}: error copying '{}' to '{}': {}", o.tool, src, dst, e);
         return false;
     }
     if o.preserve && !preserve(&wr, dst, &sm, o) {
@@ -416,17 +417,17 @@ fn copy_file(src: &str, dst: &str, m: &Metadata, at: At, o: &Opts, w: &mut Walk)
     }
     if o.sync {
         if let Err(e) = wr.sync_all() {
-            eprintln!("{}: cannot sync '{}': {}", o.tool, dst, e);
+            complain!("{}: cannot sync '{}': {}", o.tool, dst, e);
             return false;
         }
     }
     if let Err(e) = wr.close() {
-        eprintln!("{}: error writing '{}': {}", o.tool, dst, e);
+        complain!("{}: error writing '{}': {}", o.tool, dst, e);
         return false;
     }
     w.done.copied.push(ver_of(&sm));
     if let Some(told) = o.told {
-        let _ = writeln!(told.borrow_mut(), "'{}' -> '{}'", src, dst);
+        let _ = writeln!(told.borrow_mut(), "'{}' -> '{}'", named(src), named(dst));
     }
     true
 }
@@ -445,7 +446,7 @@ fn finish(made: &[Made], whole: bool, o: &Opts) -> bool {
         let nav = match File::open_link(d.path.as_str()) {
             Ok(f) => f,
             Err(e) => {
-                eprintln!("{}: cannot open '{}': {}", o.tool, d.path, e);
+                complain!("{}: cannot open '{}': {}", o.tool, d.path, e);
                 ok &= !o.sync && soft(o, &e);
                 continue;
             }
@@ -453,7 +454,7 @@ fn finish(made: &[Made], whole: bool, o: &Opts) -> bool {
         match nav.metadata() {
             Ok(cur) if id_of(&cur) == d.id => {}
             Ok(_) => {
-                eprintln!(
+                complain!(
                     "{}: '{}' was replaced during the copy; not finished",
                     o.tool, d.path
                 );
@@ -461,7 +462,7 @@ fn finish(made: &[Made], whole: bool, o: &Opts) -> bool {
                 continue;
             }
             Err(e) => {
-                eprintln!("{}: cannot stat '{}': {}", o.tool, d.path, e);
+                complain!("{}: cannot stat '{}': {}", o.tool, d.path, e);
                 ok = false;
                 continue;
             }
@@ -470,7 +471,7 @@ fn finish(made: &[Made], whole: bool, o: &Opts) -> bool {
             match nav.open_at(".", T_OREAD) {
                 Ok(f) => Some(f),
                 Err(e) => {
-                    eprintln!("{}: cannot open '{}' to sync it: {}", o.tool, d.path, e);
+                    complain!("{}: cannot open '{}' to sync it: {}", o.tool, d.path, e);
                     ok = false;
                     None
                 }
@@ -483,7 +484,7 @@ fn finish(made: &[Made], whole: bool, o: &Opts) -> bool {
         }
         if let Some(rd) = rd {
             if let Err(e) = rd.sync_all() {
-                eprintln!("{}: cannot sync '{}': {}", o.tool, d.path, e);
+                complain!("{}: cannot sync '{}': {}", o.tool, d.path, e);
                 ok = false;
             }
         }
@@ -501,7 +502,7 @@ fn preserve(f: &File, dst: &str, m: &Metadata, o: &Opts) -> bool {
         .set_accessed(libthyla_rs::time::SystemTime::from_unix(m.atime_sec(), 0))
         .set_modified(libthyla_rs::time::SystemTime::from_unix(m.mtime_sec(), 0));
     if let Err(e) = f.set_times(times) {
-        eprintln!("{}: preserving times for '{}': {}", o.tool, dst, e);
+        complain!("{}: preserving times for '{}': {}", o.tool, dst, e);
         if !soft(o, &e) {
             return false;
         }
@@ -517,7 +518,7 @@ fn preserve(f: &File, dst: &str, m: &Metadata, o: &Opts) -> bool {
         }
     }
     if let Err(e) = f.chmod(m.permissions()) {
-        eprintln!("{}: preserving permissions for '{}': {}", o.tool, dst, e);
+        complain!("{}: preserving permissions for '{}': {}", o.tool, dst, e);
         return soft(o, &e);
     }
     true

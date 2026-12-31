@@ -184,10 +184,10 @@ fn parse_theme<'a>(rest: &[&'a str]) -> Result<Cmd<'a>, CmdError> {
 /// path, so `/` is fine and no traversal check applies -- the file is read as
 /// the user, who may read any file they own. Refused: empty; option-shaped
 /// (`halcyon theme lint --help` is a mistyped help request, and reading a file
-/// literally called `--help` is never what was meant); and any control byte,
+/// literally called `--help` is never what was meant); and any control character,
 /// which could only ever mangle the report's own lines.
 pub fn path_is_usable(p: &str) -> bool {
-    !p.is_empty() && !p.starts_with('-') && !p.bytes().any(|b| b < 0x20 || b == 0x7F)
+    !p.is_empty() && !p.starts_with('-') && !p.contains(char::is_control)
 }
 
 /// A layout name is a single safe path component: non-empty, <= MAX_NAME_LEN,
@@ -1063,6 +1063,7 @@ mod tests {
         // A path is a PATH: slashes and dots are fine, unlike a layout name.
         assert!(path_is_usable("./theme.toml"));
         assert!(path_is_usable("/a/b/../c.toml"));
+        assert!(path_is_usable("/a/\u{17e}lu\u{165}.toml") && !path_is_usable("/a/\u{9b}2J.toml"));
     }
 
     #[test]

@@ -1820,17 +1820,17 @@ static void tkc_entry(void *arg) {
     struct Proc *A = proc_alloc();
     g_tkc_made = A && !proc_resource_exempt(A) && proc_resource_exempt(S);
     if (!g_tkc_made) exits("setup");
-    const u32 c0 = capacity_pool_charged();
+    const u32 c0 = test_pool_own();
     struct Thread *a = thread_create_with_arg(A, c0_never_entry, NULL);
-    g_tkc_user = capacity_pool_charged() - c0;
+    g_tkc_user = test_pool_own() - c0;
     struct Thread *b = thread_alloc_user(A, C0_USER_ENTRY, C0_USER_SP, 0, 0);
-    g_tkc_alloc_user = capacity_pool_charged() - c0;
+    g_tkc_alloc_user = test_pool_own() - c0;
     struct Thread *k = test_kthread_create_with_arg(c0_never_entry, NULL);
-    g_tkc_kproc = capacity_pool_charged() - c0;
+    g_tkc_kproc = test_pool_own() - c0;
     struct Thread *x = thread_create_with_arg(S, c0_never_entry, NULL);
-    g_tkc_exempt = capacity_pool_charged() - c0;
+    g_tkc_exempt = test_pool_own() - c0;
     struct Thread *f = test_kthread_create_for(A, c0_never_entry, NULL);
-    g_tkc_for = capacity_pool_charged() - c0;
+    g_tkc_for = test_pool_own() - c0;
     g_tkc_pages_user   = a ? a->pool_pages : 0xFFu;
     g_tkc_pages_kproc  = k ? k->pool_pages : 0xFFu;
     g_tkc_pages_for    = f ? f->pool_pages : 0xFFu;
@@ -1840,7 +1840,7 @@ static void tkc_entry(void *arg) {
     if (k) thread_free(k);
     if (x) thread_free(x);
     if (f) thread_free(f);
-    g_tkc_back = capacity_pool_charged() - c0;
+    g_tkc_back = test_pool_own() - c0;
     A->state = PROC_STATE_ZOMBIE;
     proc_free(A);
     exits("ok");
@@ -1877,20 +1877,62 @@ void test_thread_kernel_memory_charged_to_the_pool(void) {
                    "the reaper returned the thread's charge before its unlink");
 }
 
+// A thread's pages come back by whoever runs next where it ended (ARCH 7.3.2), and count for who took them.
+// Here the thread that counts is the next: with a thread made before the count began, whose pages it gives
+// back are not its own steps; with one made in it they are the ones that it took.
+static volatile bool g_wpb_ran[2];
+static volatile u32  g_wpb_left[2];
+static void wpb_ends(void *arg) { (void)arg; thread_exit_self(); }
+static void wpb_entry(void *arg) {
+    (void)arg;
+    struct Thread *const me = current_thread();
+    __atomic_store_n(&g_thread_reap_watch_pid, me->proc->pid, __ATOMIC_RELEASE);
+    me->cpu_pinned = true;
+    for (u32 in = 0; in < 2u; in++)
+        for (u32 tries = 0; tries < 50u && !g_wpb_ran[in]; tries++) {
+            test_pool_leave(~0u);
+            struct Thread *t = in ? NULL : thread_create_with_arg(me->proc, wpb_ends, NULL);
+            if (!in) test_pool_leave(~0u);
+            const u32 c0 = test_pool_own();
+            if (in) t = thread_create_with_arg(me->proc, wpb_ends, NULL);
+            if (!t) exits("a thread");
+            g_thread_reap_by = NULL;
+            t->cpu_pinned = true;
+            ready_on(smp_cpu_idx_self(), t);
+            struct test_limit from = test_limit(TEST_YIELD_BUDGET_NS);
+            while (__atomic_load_n(&me->proc->thread_count, __ATOMIC_ACQUIRE) != 1 && test_limit_left(&from)) sched();
+            g_wpb_left[in] = test_pool_own() - c0;
+            g_wpb_ran[in]  = g_thread_reap_by == me;        // another kernel thread may have been the next
+        }
+    me->cpu_pinned = false;
+    exits("ok");
+}
+void test_thread_whose_pages_come_back(void) {
+    for (u32 i = 0; i < 2u; i++) { g_wpb_ran[i] = false; g_wpb_left[i] = 0xDEADu; }
+    int pid = rfork(RFPROC, wpb_entry, NULL), status = -1;
+    TEST_ASSERT(pid > 0 && wait_pid(&status) == pid, "a child, and its end");
+    __atomic_store_n(&g_thread_reap_watch_pid, 0, __ATOMIC_RELEASE);
+    TEST_EXPECT_EQ(status, 0, "it had its threads");
+    TEST_ASSERT(g_wpb_ran[0] && g_wpb_ran[1], "premise: the thread that counts frees them");
+    TEST_EXPECT_EQ(g_wpb_left[0], 0u, "the pages of a thread made before the count are taken for its own");
+    TEST_EXPECT_EQ(g_wpb_left[1], 0u, "those of a thread made in it do not come back to it");
+}
+
 static volatile u64  g_tpr_told;
-static volatile u32  g_tpr_edge, g_tpr_after_refusals, g_tpr_exempt, g_tpr_kproc, g_tpr_at_edge;
+static volatile u32  g_tpr_full, g_tpr_edge, g_tpr_after_refusals, g_tpr_exempt, g_tpr_kproc, g_tpr_at_edge;
 static volatile bool g_tpr_made, g_tpr_user_refused, g_tpr_alloc_refused, g_tpr_for_refused;
 static volatile bool g_tpr_exempt_made, g_tpr_kproc_made, g_tpr_edge_made, g_tpr_full_refused;
 
 static void tpr_entry(void *arg) {
     (void)arg;
+    pool_own_helps();
     struct Proc *S = current_thread()->proc;
     struct Proc *A = proc_alloc();
     g_tpr_made = A && !proc_resource_exempt(A);
     if (!g_tpr_made) exits("setup");
     const u32 T    = THREAD_POOL_PAGES;
-    const u32 pool = capacity_pool_pages();
-    const u32 room = pool - capacity_pool_charged();
+    const u32 room = test_pool_room();
+    g_tpr_full = test_pool_own() + room;
     if (room <= T) {
         A->state = PROC_STATE_ZOMBIE;
         proc_free(A);
@@ -1899,7 +1941,7 @@ static void tpr_entry(void *arg) {
     // One page short of a thread machine-wide.
     const u32 park = room - (T - 1u);
     capacity_pool_park_for_test(park);
-    g_tpr_edge = capacity_pool_charged();
+    g_tpr_edge = test_pool_own();
     const u64 told = A->account->refused;
     struct Thread *a = thread_create_with_arg(A, c0_never_entry, NULL);
     struct Thread *b = thread_alloc_user(A, C0_USER_ENTRY, C0_USER_SP, 0, 0);
@@ -1907,22 +1949,22 @@ static void tpr_entry(void *arg) {
     g_tpr_user_refused  = a == NULL;
     g_tpr_alloc_refused = b == NULL;
     g_tpr_for_refused   = f == NULL;
-    g_tpr_after_refusals = capacity_pool_charged();
+    g_tpr_after_refusals = test_pool_own();
     g_tpr_told = A->account->refused - told;
     struct Thread *x = thread_create_with_arg(S, c0_never_entry, NULL);
     g_tpr_exempt_made = x != NULL;
-    g_tpr_exempt = capacity_pool_charged();
+    g_tpr_exempt = test_pool_own();
     if (x) thread_free(x);
     struct Thread *k = test_kthread_create_with_arg(c0_never_entry, NULL);
     g_tpr_kproc_made = k != NULL;
-    g_tpr_kproc = capacity_pool_charged();
+    g_tpr_kproc = test_pool_own();
     if (k) thread_free(k);
     // The control one page away: with exactly a thread's room, A is served,
     // so the refusals above were the pool's edge and nothing else.
     capacity_pool_unpark_for_test(1u);
     struct Thread *e = thread_create_with_arg(A, c0_never_entry, NULL);
     g_tpr_edge_made = e != NULL;
-    g_tpr_at_edge   = capacity_pool_charged();
+    g_tpr_at_edge   = test_pool_own();
     struct Thread *g = thread_create_with_arg(A, c0_never_entry, NULL);
     g_tpr_full_refused = g == NULL;
     if (g) thread_free(g);
@@ -1941,10 +1983,10 @@ void test_thread_pool_refuses_users_keeps_tcb(void) {
     // tests left cached and move the refusal point.
     (void)image_cache_evict_idle_for_test();
     g_tpr_told = 0;
-    g_tpr_edge = g_tpr_after_refusals = g_tpr_exempt = g_tpr_kproc = g_tpr_at_edge = 0;
+    g_tpr_full = g_tpr_edge = g_tpr_after_refusals = g_tpr_exempt = g_tpr_kproc = g_tpr_at_edge = 0;
     g_tpr_made = g_tpr_user_refused = g_tpr_alloc_refused = g_tpr_for_refused = false;
     g_tpr_exempt_made = g_tpr_kproc_made = g_tpr_edge_made = g_tpr_full_refused = false;
-    const u32 c0 = capacity_pool_charged();
+    const u32 c0 = test_pool_own();
     int child_pid = rfork(RFPROC, tpr_entry, NULL);
     TEST_ASSERT(child_pid > 0, "rfork failed");
     int status = -1;
@@ -1952,21 +1994,21 @@ void test_thread_pool_refuses_users_keeps_tcb(void) {
     TEST_ASSERT(g_tpr_made, "a user Proc");
     TEST_EXPECT_EQ(status, 0, "child exited cleanly (else the pool had no room for the test)");
     const u32 T    = THREAD_POOL_PAGES;
-    const u32 pool = capacity_pool_pages();
-    TEST_EXPECT_EQ(g_tpr_edge, pool - (T - 1u), "parked one page short of a thread");
+    const u32 full = g_tpr_full;
+    TEST_EXPECT_EQ(g_tpr_edge, full - (T - 1u), "parked one page short of a thread");
     TEST_ASSERT(g_tpr_user_refused, "a user Proc's kernel-entry thread is refused at the edge");
     TEST_ASSERT(g_tpr_alloc_refused, "so is its user thread");
     TEST_ASSERT(g_tpr_for_refused, "and a kthread that would work for it");
     TEST_EXPECT_EQ(g_tpr_after_refusals, g_tpr_edge, "the refusals charged nothing");
     TEST_EXPECT_EQ(g_tpr_told, 3ull, "and each is the payer's to hear of");
     TEST_ASSERT(g_tpr_exempt_made, "the TCB's thread is made past the edge");
-    TEST_EXPECT_EQ(g_tpr_exempt, pool + 1u, "counted, not refused");
+    TEST_EXPECT_EQ(g_tpr_exempt, full + 1u, "counted, not refused");
     TEST_ASSERT(g_tpr_kproc_made, "a kproc thread is made");
     TEST_EXPECT_EQ(g_tpr_kproc, g_tpr_edge, "charging nothing");
     TEST_ASSERT(g_tpr_edge_made, "with a thread's room, the user Proc is served");
-    TEST_EXPECT_EQ(g_tpr_at_edge, pool, "taking the pool to full");
+    TEST_EXPECT_EQ(g_tpr_at_edge, full, "taking the pool to full");
     TEST_ASSERT(g_tpr_full_refused, "and the next one is refused");
-    TEST_EXPECT_EQ(capacity_pool_charged(), c0, "everything returned, the park included");
+    TEST_EXPECT_EQ(test_pool_own(), c0, "everything returned, the park included");
 }
 
 // ---------------------------------------------------------------------------

@@ -464,8 +464,31 @@ void test_hoard_back(struct page *all) {
     }
 }
 
+// Whose steps are counted apart, and what the pool had when they began if somebody asked for it.
+static struct { bool based; u32 base; } g_pool_own;
+static void pool_alone(bool on) {
+    capacity_pool_alone_for_test(on);
+    g_pool_own.based = false;
+}
+u32 test_pool_own(void) {
+    if (!capacity_pool_counted_for_test(true) && !capacity_pool_helps_for_test(false)) pool_alone(true);
+    if (capacity_pool_lost_for_test()) test_fail("more threads than a test's own count of the pool can follow");
+    const u32 steps = (u32)(capacity_pool_own_steps_for_test().charged + capacity_pool_helped_for_test());
+    if (!g_pool_own.based) g_pool_own.base = capacity_pool_charged() - steps;
+    g_pool_own.based = true;
+    return g_pool_own.base + steps;
+}
+u32 test_pool_room(void) { return capacity_pool_pages() - capacity_pool_charged(); }
+void pool_own_helps(void) {
+    if (!capacity_pool_helps_for_test(true)) test_fail("a thread that works for a test nobody counts, or one too many");
+}
+
+void pool_own_helps_who_counts(void) {
+    if (capacity_pool_counted_for_test(false)) pool_own_helps();
+}
+
 void test_pool_leave(u32 pages) {
-    capacity_pool_alone_for_test(true);
+    pool_alone(true);
     g_pool_was = capacity_pool_charged();
     const u32 room = capacity_pool_pages() - g_pool_was;
     if (room > pages) capacity_pool_park_for_test(room - pages);
@@ -473,7 +496,7 @@ void test_pool_leave(u32 pages) {
 u32 test_pool_back_moves(void) {
     (void)capacity_pool_unpark_all_for_test();
     const u32 moves = capacity_pool_beside_for_test();
-    capacity_pool_alone_for_test(false);
+    pool_alone(false);
     return moves;
 }
 bool test_pool_back(void) {
@@ -1295,6 +1318,12 @@ struct test_case g_tests[] = {
     { "phys.the_block_of_every_cpu", test_phys_the_block_of_every_cpu, false, NULL },
     { "phys.whoever_is_refused_asks_once_more", test_phys_whoever_is_refused_asks_once_more, false, NULL },
     { "phys.a_block_that_came_back_is_had", test_phys_a_block_that_came_back_is_had, false, NULL },
+    { "phys.a_search_in_vain_rests", test_phys_a_search_in_vain_rests, false, NULL },
+    { "phys.a_block_that_is_found_ends_the_rest", test_phys_a_block_that_is_found_ends_the_rest, false, NULL },
+    { "phys.a_rest_is_for_one_size", test_phys_a_rest_is_for_one_size, false, NULL },
+    { "phys.who_search_side_by_side_count_once", test_phys_who_search_side_by_side_count_once, false, NULL },
+    { "phys.a_rest_holds_for_a_gpu_buffer", test_phys_a_rest_holds_for_a_gpu_buffer, false, NULL },
+    { "phys.a_rest_ends_by_the_timer", test_phys_a_rest_ends_by_the_timer, false, NULL },
     { "phys.a_long_search_offers_the_cpu", test_phys_a_long_search_offers_the_cpu, false, NULL },
     { "phys.who_finds_nothing_waits", test_phys_who_finds_nothing_waits, false, NULL },
     { "phys.a_search_looks_again", test_phys_a_search_looks_again, false, NULL },
@@ -1825,6 +1854,12 @@ struct test_case g_tests[] = {
     { "territory_mount.covered_format_ns",                test_territory_mount_covered_format_ns,                false, NULL },
     { "territory_mount.nodes_follow_every_edit",          test_territory_mount_nodes_follow_every_edit,          false, NULL },
     { "territory_mount.refuses_enomem",                   test_territory_mount_refuses_enomem,                   false, NULL },
+    { "territory_mount.a_union_goes_whole",               test_territory_mount_a_union_goes_whole,               false, NULL },
+    { "territory_mount.a_copy_of_a_copy",                 test_territory_mount_a_copy_of_a_copy,                 false, NULL },
+    { "territory_mount.a_union_is_all_or_nothing",        test_territory_mount_a_union_is_all_or_nothing,        false, NULL },
+    { "territory_mount.a_union_on_its_own_point",         test_territory_mount_a_union_on_its_own_point,         false, NULL },
+    { "territory_mount.a_marked_point",                   test_territory_mount_a_marked_point,                   false, NULL },
+    { "territory_mount.a_union_that_is_no_more",          test_territory_mount_a_union_that_is_no_more,          false, NULL },
     { "territory_mount.root_ref_survives_pivot",          test_territory_root_ref_survives_pivot,                false, NULL },
     { "territory.chroot_smoke",                           test_territory_chroot_smoke,                           false, NULL },
     { "territory.chroot_idempotent_same_spoor",           test_territory_chroot_idempotent_same_spoor,           false, NULL },
@@ -2488,6 +2523,8 @@ struct test_case g_tests[] = {
                                                test_capacity_window_sized_reservation_releases_in_bounded_steps, false, NULL },
     { "capacity.replace_window_releases_orphans", test_capacity_replace_window_releases_orphans, false, NULL },
     { "capacity.pagemap_nodes_charged_and_reclaimed", test_capacity_pagemap_nodes_charged_and_reclaimed, false, NULL },
+    { "capacity.a_threads_own_steps",           test_capacity_a_threads_own_steps, false, NULL },
+    { "capacity.an_ended_threads_pages",        test_capacity_an_ended_threads_pages, false, NULL },
     { "capacity.default_is_free_ram_minus_reserve", test_capacity_default_is_free_ram_minus_reserve, false, NULL },
     { "capacity.pool_refuses_users_keeps_tcb", test_capacity_pool_refuses_users_keeps_tcb, false, NULL },
     { "capacity.death_returns_charges_to_pool", test_capacity_death_returns_charges_to_pool, false, NULL },
@@ -2754,6 +2791,7 @@ struct test_case g_tests[] = {
     { "thread.id_space_keeps_a_tcb_tail",      test_thread_id_space_keeps_a_tcb_tail,      false, NULL },
     { "proc.exec_from_a_peer_takes_the_pid",   test_proc_exec_from_a_peer_takes_the_pid,   false, NULL },
     { "thread.kernel_memory_charged_to_the_pool", test_thread_kernel_memory_charged_to_the_pool, false, NULL },
+    { "thread.whose_pages_come_back",          test_thread_whose_pages_come_back, false, NULL },
     { "thread.pool_refuses_users_keeps_tcb",   test_thread_pool_refuses_users_keeps_tcb,   false, NULL },
     { "proc.exec_claim_dooms_every_other_thread", test_proc_exec_claim_dooms_every_other_thread, false, NULL },
     { "proc.exec_claim_kills_sleeping_and_running_peers", test_proc_exec_claim_kills_sleeping_and_running_peers, false, NULL },
@@ -5470,6 +5508,7 @@ struct test_case g_tests[] = {
     { "sys_attach_9p.claims_no_share",                 test_sys_attach_9p_claims_no_share,                 false, NULL },
     { "sys_attach_9p.declarations",                    test_sys_attach_9p_declarations,                    false, NULL },
     { "sys_mount.happy_path_grafts_pipe_spoor",        test_sys_mount_happy_path_grafts_pipe_spoor,        false, NULL },
+    { "sys_mount.a_marked_point",                test_sys_mount_a_marked_point,              false, NULL },
     { "sys_mount.idempotent_on_duplicate",             test_sys_mount_idempotent_on_duplicate,             false, NULL },
     { "sys_mount.rejects_bad_fd",                      test_sys_mount_rejects_bad_fd,                      false, NULL },
     { "sys_mount.rejects_missing_right_read",          test_sys_mount_rejects_missing_right_read,          false, NULL },
@@ -5583,11 +5622,14 @@ struct test_case g_tests[] = {
     { "spawn_root.ends_with_its_parent",       test_spawn_root_ends_with_its_parent,       false, NULL },
     { "spawn_root.goes_when_ended",            test_spawn_root_goes_when_ended,            false, NULL },
     { "spawn_root.no_server_of_its_own",       test_spawn_root_no_server_of_its_own,       false, NULL },
+    { "spawn_root.no_session_by_name",           test_spawn_root_no_session_by_name,         false, NULL },
     { "spawn_root.confined_from_birth",        test_spawn_root_confined_from_birth,        false, NULL },
     { "spawn_root.the_tail",                   test_spawn_root_the_tail,                   false, NULL },
     { "spawn_root.an_open_directory",          test_spawn_root_an_open_directory,          false, NULL },
     { "spawn_root.the_directory_itself",       test_spawn_root_the_directory_itself,       false, NULL },
     { "spawn_root.a_union",                    test_spawn_root_a_union,                    false, NULL },
+    { "spawn_root.confined_with_a_root",       test_spawn_root_confined_with_a_root,       false, NULL },
+    { "spawn_root.a_joined_root",              test_spawn_root_a_joined_root,              false, NULL },
     { "spawn_root.a_service_file_stays",       test_spawn_root_a_service_file_stays,       false, NULL },
     { "spawn_job.a_group",                     test_spawn_job_a_group,                     false, NULL },
     { "spawn_job.a_terminal",                  test_spawn_job_a_terminal,                  false, NULL },
@@ -5863,7 +5905,7 @@ struct test_case g_tests[] = {
     { "stalk.union_dissolved_point_unreachable", test_stalk_union_dissolved_point_unreachable, false, NULL },
     { "stalk.remove_parent_reports_union_point", test_stalk_remove_parent_reports_union_point, false, NULL },
     { "stalk.mount_names_crossed_base", test_stalk_mount_names_crossed_base, false, NULL },
-    { "stalk.mount_names_crossed_union_base", test_stalk_mount_names_crossed_union_base, false, NULL },
+    { "stalk.mount_names_the_handles_union", test_stalk_mount_names_the_handles_union, false, NULL },
     { "stalk.union_dissolved_helper", test_stalk_union_dissolved_helper, false, NULL },
     { "stalk.union_covered_walk",        test_stalk_union_covered_walk,     false, NULL },
     { "stalk.union_covered_after",       test_stalk_union_covered_after,    false, NULL },
@@ -5873,6 +5915,17 @@ struct test_case g_tests[] = {
     { "stalk.union_covered_unmount",     test_stalk_union_covered_unmount,  false, NULL },
     { "stalk.union_covered_dissolved",   test_stalk_union_covered_dissolved, false, NULL },
     { "stalk.union_covered_holder",      test_stalk_union_covered_holder,   false, NULL },
+    { "stalk.union_elsewhere",             test_stalk_union_elsewhere,        false, NULL },
+    { "stalk.union_elsewhere_itself",      test_stalk_union_elsewhere_itself, false, NULL },
+    { "stalk.union_elsewhere_and_back",    test_stalk_union_elsewhere_and_back, false, NULL },
+    { "stalk.union_elsewhere_create",      test_stalk_union_elsewhere_create, false, NULL },
+    { "stalk.union_marks",                       test_stalk_union_marks,                     false, NULL },
+    { "stalk.union_on_the_base",                 test_stalk_union_on_the_base,               false, NULL },
+    { "stalk.union_on_an_opened_base",           test_stalk_union_on_an_opened_base,         false, NULL },
+    { "stalk.union_seen_one_way",                test_stalk_union_seen_one_way,              false, NULL },
+    { "stalk.union_taken_apart",                 test_stalk_union_taken_apart,               false, NULL },
+    { "stalk.union_listed_for_nothing",          test_stalk_union_listed_for_nothing,        false, NULL },
+    { "stalk.pheno_after_dotdot",                test_stalk_pheno_after_dotdot,              false, NULL },
     { "stalk.pheno_symlink_reanchor",  test_stalk_pheno_symlink_reanchor,  false, NULL },
     { "stalk.path_accumulate",         test_stalk_path_accumulate,         false, NULL },
     { "stalk.path_dotdot",             test_stalk_path_dotdot,             false, NULL },
@@ -5907,6 +5960,7 @@ struct test_case g_tests[] = {
     { "stalk.served_pheno",            test_stalk_served_pheno,            false, NULL },
     { "stalk.served_lifetime",         test_stalk_served_lifetime,         false, NULL },
     { "stalk.served_handle_base",      test_stalk_served_handle_base,      false, NULL },
+    { "stalk.served_covered_member",             test_stalk_served_covered_member,           false, NULL },
     { "stalk.served_handle_popped",    test_stalk_served_handle_popped,    false, NULL },
     { "stalk.served_same_session",     test_stalk_served_same_session,     false, NULL },
     { "stalk.open_create_cwd_parity",  test_stalk_open_create_cwd_parity,  false, NULL },
@@ -6991,6 +7045,7 @@ void test_run_all(void) {
     spin_unlock_irqrestore(NULL, g_test_irqs);
     clock_test_note();
     phys_doubt_clean_for_test(true);
+    block_search_anew_for_test();
 
     bool own_thread_awake = false;
     (void)test_own_threads_rest();
@@ -7103,7 +7158,8 @@ void test_run_all(void) {
         // seventy under the nowantstrip and noshortfall sabotages. Same
         // discipline: release it, name it, redden a test that passed leaking it.
         u32 parked = capacity_pool_unpark_all_for_test();
-        capacity_pool_alone_for_test(false);
+        pool_alone(false);
+        block_search_anew_for_test();   // a search in vain is no fault, and the next test's is not to rest for it
         if (parked != 0) {
             uart_puts("POOL-PARKED(");
             uart_putdec(parked);

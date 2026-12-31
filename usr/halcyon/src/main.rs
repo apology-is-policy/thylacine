@@ -46,6 +46,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::fmt::Write as _;
 
+use beacon::boxd::shown;
 use halcyon::{
     argv_of, device_layout_path, lint_active_lines, lint_files, list_rows, name_is_valid,
     owner_is_env, parse_cmd, session_dir_chain, session_layout_path,
@@ -66,6 +67,18 @@ use libthyla_rs::{
     env, eprintln, identity, println, t_close, t_open, t_read, t_write, T_ORDWR, T_OREAD,
     T_OWRITE, T_WALK_OPEN_FROM_ROOT,
 };
+
+/// An error line. A name in it (a file's, a layout's, the tag of a pane) can hold anything, and
+/// drives no terminal from there.
+macro_rules! complain {
+    ($($what:tt)*) => { eprintln!("{}", shown(&format!($($what)*), true)) };
+}
+
+/// A name in a line on stdout: a person sees no control character of it, and another program
+/// that reads the line has it as it is.
+fn named(name: &str) -> alloc::borrow::Cow<'_, str> {
+    shown(name, libthyla_rs::stdout_is_terminal())
+}
 
 const TAPESTRY_SRV: &str = "/srv/tapestry";
 /// The compositor tree dump is a few KB, and a tag is what one write to it carried; cap generously
@@ -144,7 +157,7 @@ fn run() -> i64 {
         match args.get_str(i) {
             Some(s) => toks.push(s),
             None => {
-                eprintln!("halcyon: argument {} is not UTF-8", i);
+                complain!("halcyon: argument {} is not UTF-8", i);
                 return 2;
             }
         }
@@ -182,7 +195,7 @@ fn workspace(n: u32) -> i64 {
     };
     let rc = tap.verb(&format!("workspace {}", n));
     if rc < 0 {
-        eprintln!("halcyon: workspace {}: refused (rc {})", n, rc);
+        complain!("halcyon: workspace {}: refused (rc {})", n, rc);
         return 1;
     }
     0
@@ -248,7 +261,7 @@ fn theme_lint_one(path: &str) -> i64 {
         // this file, so not finding it IS the answer, and a lint that said
         // nothing would read as approval.
         Ok(None) => {
-            eprintln!("halcyon: {}: no such file", path);
+            complain!("halcyon: {}: no such file", path);
             return 1;
         }
         Err(()) => return 1,
@@ -349,7 +362,7 @@ fn theme_lint_tiers() -> i64 {
             text: pick_file.as_deref(),
         });
     } else if let Some(w) = pick.as_deref() {
-        let _ = writeln!(out, "pick {}: REFUSED -- not a gallery id", pick_path.as_deref().unwrap_or(""));
+        let _ = writeln!(out, "pick {}: REFUSED -- not a gallery id", named(pick_path.as_deref().unwrap_or("")));
         let _ = w;
     }
     files.push(ThemeFile {
@@ -379,7 +392,7 @@ fn theme_lint_tiers() -> i64 {
             user_file: user.as_deref(),
             system_file: sys.as_deref(),
         });
-        let _ = writeln!(out, "{}\n{}", active, profile);
+        let _ = writeln!(out, "{}\n{}", named(&active), named(&profile));
     } else {
         out.put(b"active: not determined -- $HOME is unset, so the user tier was not read\n");
     }
@@ -388,7 +401,7 @@ fn theme_lint_tiers() -> i64 {
 
 fn print_lint(out: &mut io::OutSink, r: &LintReport) -> i64 {
     for l in &r.lines {
-        let _ = writeln!(out, "{}", l);
+        let _ = writeln!(out, "{}", named(l));
     }
     if r.refused {
         1
@@ -419,18 +432,18 @@ fn read_theme(path: &str) -> core::result::Result<Option<String>, ()> {
     // like one that just fits -- TH-4a's truncation hole, reopened here.
     let opened = match File::open(path) {
         Err(Error::NotFound) => return Ok(None),
-        opened => opened.map_err(|e| eprintln!("halcyon: {}: {}", path, e)),
+        opened => opened.map_err(|e| complain!("halcyon: {}: {}", path, e)),
     };
     match io::slurp_capped(&mut opened?, theme::THEME_MAX + 1) {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(s) => Ok(Some(s)),
             Err(_) => {
-                eprintln!("halcyon: {}: not valid UTF-8", path);
+                complain!("halcyon: {}: not valid UTF-8", path);
                 Err(())
             }
         },
         Err(Error::NoMemory) => {
-            eprintln!(
+            complain!(
                 "halcyon: {}: larger than the {}-byte theme cap",
                 path,
                 theme::THEME_MAX
@@ -438,7 +451,7 @@ fn read_theme(path: &str) -> core::result::Result<Option<String>, ()> {
             Err(())
         }
         Err(e) => {
-            eprintln!("halcyon: {}: {}", path, e);
+            complain!("halcyon: {}: {}", path, e);
             Err(())
         }
     }
@@ -455,7 +468,7 @@ fn layout_save(name: &str) -> i64 {
     };
 
     let Some(tap) = Tap::open() else {
-        eprintln!("halcyon: no compositor at {}", TAPESTRY_SRV);
+        complain!("halcyon: no compositor at {}", TAPESTRY_SRV);
         return 1;
     };
     // The compositor tree dump. The offset-0 read snaps a consistent tree
@@ -464,12 +477,12 @@ fn layout_save(name: &str) -> i64 {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(s) => s,
             Err(_) => {
-                eprintln!("halcyon: {}/layout: not valid UTF-8", TAPESTRY_SRV);
+                complain!("halcyon: {}/layout: not valid UTF-8", TAPESTRY_SRV);
                 return 1;
             }
         },
         Err(e) => {
-            eprintln!("halcyon: {}/layout: {}", TAPESTRY_SRV, e);
+            complain!("halcyon: {}/layout: {}", TAPESTRY_SRV, e);
             return 1;
         }
     };
@@ -491,7 +504,7 @@ fn layout_save(name: &str) -> i64 {
         let tag = said(read_pane(&tap, id, "tag"));
         let tag = tag.trim_end_matches(['\n', '\r']);
         if tag.len() > layout::MAX_TAG_LEN {
-            eprintln!(
+            complain!(
                 "halcyon: pane {}: its tag of {} bytes is not saved: a layout holds at most {}",
                 id,
                 tag.len(),
@@ -507,7 +520,7 @@ fn layout_save(name: &str) -> i64 {
     // Without its command a tile is lost to the next session, and the layout that is saved
     // already may have it.
     if let Some(why) = unread.into_inner() {
-        eprintln!("halcyon: {}: nothing is saved", why);
+        complain!("halcyon: {}: nothing is saved", why);
         return 1;
     }
     let tree = match tree {
@@ -521,12 +534,12 @@ fn layout_save(name: &str) -> i64 {
 
     // Durable write into the session tier ($HOME/lib/halcyon/layouts/<name>).
     if !mkdir_p(&home) {
-        eprintln!("halcyon: could not create {}/lib/halcyon/layouts", home);
+        complain!("halcyon: could not create {}/lib/halcyon/layouts", home);
         return 1;
     }
     let path = session_layout_path(&home, name);
     if !durable_write(&path, text.as_bytes()) {
-        eprintln!("halcyon: could not write {}", path);
+        complain!("halcyon: could not write {}", path);
         return 1;
     }
     0
@@ -693,18 +706,18 @@ fn read_layout_file(home: &str, name: &str) -> Option<(String, String)> {
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(s) => return Some((s, path)),
                 Err(_) => {
-                    eprintln!("halcyon: {}: not valid UTF-8", path);
+                    complain!("halcyon: {}: not valid UTF-8", path);
                     return None;
                 }
             },
             Err(Error::NotFound) => continue,
             Err(e) => {
-                eprintln!("halcyon: {}: {}", path, e);
+                complain!("halcyon: {}: {}", path, e);
                 return None;
             }
         }
     }
-    eprintln!(
+    complain!(
         "halcyon: no layout named `{}` (session or device tier)",
         name
     );
@@ -724,7 +737,7 @@ impl Placeholder {
     fn create(tap: &Tap, quiet: &str) -> Option<Placeholder> {
         let ctl = tap.open_rel("surface/new", T_ORDWR);
         if ctl < 0 {
-            eprintln!("halcyon: surface/new: {}", ctl);
+            complain!("halcyon: surface/new: {}", ctl);
             return None;
         }
         let mut idbuf = [0u8; 16];
@@ -747,7 +760,7 @@ impl Placeholder {
         let mut cmd = format!("create {} {}{}", PLACEHOLDER_W, PLACEHOLDER_H, quiet);
         let rc = tapestry::send_funded(ctl, PLACEHOLDER_W, PLACEHOLDER_H, &mut cmd);
         if rc < 0 {
-            eprintln!("halcyon: placeholder create refused ({})", rc);
+            complain!("halcyon: placeholder create refused ({})", rc);
             unsafe { t_close(ctl) };
             return None;
         }
@@ -774,7 +787,7 @@ fn layout_restore(name: &str) -> i64 {
     let saved = match layout::parse(&text) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("halcyon: {}: malformed layout ({:?})", path, e);
+            complain!("halcyon: {}: malformed layout ({:?})", path, e);
             return 1;
         }
     };
@@ -785,7 +798,7 @@ fn layout_restore(name: &str) -> i64 {
         None => {
             println!(
                 "halcyon: {}: every tile is the environment's; nothing to restore",
-                name
+                named(name)
             );
             return 0;
         }
@@ -803,7 +816,7 @@ fn layout_restore(name: &str) -> i64 {
     let tap = match Tap::open() {
         Some(t) => t,
         None => {
-            eprintln!(
+            complain!(
                 "halcyon: {} unreachable -- is the compositor up?",
                 TAPESTRY_SRV
             );
@@ -852,7 +865,7 @@ fn layout_restore(name: &str) -> i64 {
     let m0 = skeleton::anchor_split(&tree, outer);
     let rc = tap.verb(&format!("split {} {}{}", l1, m0.verb(), quiet));
     if rc < 0 {
-        eprintln!("halcyon: split of the placeholder's pane refused ({})", rc);
+        complain!("halcyon: split of the placeholder's pane refused ({})", rc);
         return 1;
     }
     let prev = match tap.dump() {
@@ -865,7 +878,7 @@ fn layout_restore(name: &str) -> i64 {
     let anchor = match new_ids(&dump.leaf_ids(), &prev.leaf_ids()).as_slice() {
         [one] => *one,
         other => {
-            eprintln!(
+            complain!(
                 "halcyon: layout build diverged at the anchor ({} new leaves)",
                 other.len()
             );
@@ -886,14 +899,14 @@ fn layout_restore(name: &str) -> i64 {
                 BuildError::UnbuiltLeaf => eprintln!("halcyon: plan names an unbuilt leaf"),
                 BuildError::UnbuiltCont => eprintln!("halcyon: plan names an unbuilt container"),
                 BuildError::UnbuiltNode => eprintln!("halcyon: plan weights an unbuilt node"),
-                BuildError::Refused { verb, rc } => eprintln!("halcyon: {} refused ({})", verb, rc),
+                BuildError::Refused { verb, rc } => complain!("halcyon: {} refused ({})", verb, rc),
                 BuildError::Unreadable => eprintln!("halcyon: could not read the compositor layout"),
                 BuildError::Diverged {
                     at,
                     leaves,
                     conts,
                     expect,
-                } => eprintln!(
+                } => complain!(
                     "halcyon: layout build diverged at pane {} ({} new leaves, {} new containers, expected 1 and {})",
                     at, leaves, conts, expect
                 ),
@@ -934,13 +947,13 @@ fn layout_restore(name: &str) -> i64 {
         };
         if session_hosts {
             if tap.write(&format!("pane/{}/tag", id), &pl.tag) < 0 {
-                eprintln!("halcyon: pane {}: tag write refused", id);
+                complain!("halcyon: pane {}: tag write refused", id);
                 failed += 1;
                 continue;
             }
             println!(
                 "halcyon: pane {}: {} (the session compositor hosts it)",
-                id, pl.tag
+                id, named(&pl.tag)
             );
             tagged += 1;
             continue;
@@ -949,22 +962,22 @@ fn layout_restore(name: &str) -> i64 {
             Some(s) if s.trim().len() == 32 => match u128::from_str_radix(s.trim(), 16) {
                 Ok(t) => t,
                 Err(_) => {
-                    eprintln!("halcyon: pane {}: claim mint unreadable", id);
+                    complain!("halcyon: pane {}: claim mint unreadable", id);
                     failed += 1;
                     continue;
                 }
             },
             _ => {
-                eprintln!("halcyon: pane {}: claim mint refused", id);
+                complain!("halcyon: pane {}: claim mint refused", id);
                 failed += 1;
                 continue;
             }
         };
         if tap.write(&format!("pane/{}/tag", id), &pl.tag) < 0 {
-            eprintln!("halcyon: pane {}: tag write refused", id);
+            complain!("halcyon: pane {}: tag write refused", id);
         }
         if !seed_claim(token) {
-            eprintln!("halcyon: pane {}: could not seed {}", id, CLAIM_ENV_PATH);
+            complain!("halcyon: pane {}: could not seed {}", id, CLAIM_ENV_PATH);
             failed += 1;
             continue;
         }
@@ -973,11 +986,11 @@ fn layout_restore(name: &str) -> i64 {
         cmd.args(argv[1..].iter().copied());
         match cmd.spawn() {
             Ok(child) => {
-                println!("halcyon: pane {}: {} (pid {})", id, pl.tag, child.pid());
+                println!("halcyon: pane {}: {} (pid {})", id, named(&pl.tag), child.pid());
                 spawned.push((id, child.pid(), pl.tag.clone()));
             }
             Err(e) => {
-                eprintln!("halcyon: pane {}: cannot spawn `{}`: {}", id, pl.tag, e);
+                complain!("halcyon: pane {}: cannot spawn `{}`: {}", id, pl.tag, e);
                 failed += 1;
             }
         }
@@ -1023,7 +1036,7 @@ fn layout_restore(name: &str) -> i64 {
     let n_landed = landed.iter().filter(|l| **l).count();
     for ((id, pid, tag), l) in spawned.iter().zip(landed.iter()) {
         if !*l {
-            eprintln!(
+            complain!(
                 "halcyon: pane {}: {} (pid {}) did not host a surface within {} s",
                 id,
                 tag,
@@ -1087,7 +1100,7 @@ fn place_anchor_last(tap: &Tap, f: u32, quiet: bool) {
             .and_then(|d| d.siblings_of(f))
             .and_then(|(_, k)| k.iter().position(|&x| x == f));
         if after != Some(at + 1) {
-            eprintln!("halcyon: anchor move diverged at pane {}", f);
+            complain!("halcyon: anchor move diverged at pane {}", f);
             return;
         }
     }
@@ -1375,7 +1388,7 @@ fn welcome() -> i64 {
         s.text(" holds the layouts this image ships.\n");
         if let Some(h) = &home {
             s.text("Your home is ");
-            s.obj(ObjType::Path, h, h);
+            s.obj(ObjType::Path, h, &named(h));
             s.text(".\n");
         }
         s.hdr(3, "Keys and clicks");
@@ -1436,7 +1449,7 @@ fn welcome() -> i64 {
     }
     // SAFETY: SVC wrapper over two owned buffers; returns only on failure.
     let rc = unsafe { libthyla_rs::t_execve(b"/bin/ut", &argv, argc) };
-    eprintln!("halcyon: welcome: exec /bin/ut failed ({})", rc);
+    complain!("halcyon: welcome: exec /bin/ut failed ({})", rc);
     1
 }
 
@@ -1453,22 +1466,22 @@ fn layout_delete(name: &str) -> i64 {
     let path = session_layout_path(&home, name);
     match fs::remove_file(&path) {
         Ok(()) => {
-            println!("halcyon: deleted {}", name);
+            println!("halcyon: deleted {}", named(name));
             0
         }
         Err(Error::NotFound) => {
             if fs::exists(device_layout_path(name)) {
-                eprintln!(
+                complain!(
                     "halcyon: {} is a device-tier layout ({}, read-only); nothing deleted",
                     name, DEVICE_LAYOUTS_DIR
                 );
             } else {
-                eprintln!("halcyon: no layout named {}", name);
+                complain!("halcyon: no layout named {}", name);
             }
             1
         }
         Err(e) => {
-            eprintln!("halcyon: could not delete {}: {}", path, e);
+            complain!("halcyon: could not delete {}: {}", path, e);
             1
         }
     }

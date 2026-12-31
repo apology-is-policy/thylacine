@@ -18,10 +18,9 @@ use core::fmt::Write as _;
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
-use curl::{fetch, selftest, split_response, status_line, url_basename};
+use curl::{fetch, say, selftest, split_response, status_line, url_basename};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs::File;
-use libthyla_rs::eprintln;
 use libthyla_rs::io::{OutSink, Write};
 
 const USAGE: &str = "\
@@ -45,7 +44,7 @@ pub extern "C" fn rs_main() -> i64 {
 }
 
 fn die(msg: &str) -> i64 {
-    eprintln!("wget: {}", msg);
+    say!("wget: {}", msg);
     1
 }
 
@@ -106,7 +105,7 @@ fn download(raw: &str, out: Option<&str>, quiet: bool) -> i64 {
             so.put(body);
             let taken = !so.failed();
             if taken && !quiet {
-                eprintln!(
+                say!(
                     "wget: {} ({} bytes, {})",
                     raw,
                     body.len(),
@@ -128,7 +127,7 @@ fn download(raw: &str, out: Option<&str>, quiet: bool) -> i64 {
         Err(_) => return die(&format!("cannot create {}", target)),
     }
     if !quiet {
-        eprintln!(
+        say!(
             "wget: {} -> {} ({} bytes, {})",
             raw,
             target,
@@ -151,7 +150,7 @@ fn run_selftest() -> i64 {
             out.finish("wget", 0)
         }
         Err(e) => {
-            eprintln!("wget: SELFTEST FAILED: {}", e);
+            say!("wget: SELFTEST FAILED: {}", e);
             1
         }
     }

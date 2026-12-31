@@ -213,7 +213,7 @@ lc_step "input: ENTER advanced the frame ($c1 -> $c2 colours, hash $h1 -> $h2)\
 # window during start-up) cannot satisfy the witness. Without a real quit the
 # second launch would stack two windows and the mouse leg would judge the
 # wrong one.
-lc_send "echo DX8-QUIT-FENCE"
+lc_send "echo dx8-quit-fence | tr a-z A-Z"
 set timeout 15
 expect {
     -re {DX8-QUIT-FENCE[\r\n]}          { }
