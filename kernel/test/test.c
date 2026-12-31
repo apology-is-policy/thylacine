@@ -439,8 +439,26 @@ void test_hoard_back(struct page *all) {
     }
 }
 
+// Whose steps are counted apart, and what the pool had when they began if somebody asked for it.
+static struct { struct Thread *who; bool based; u32 base; } g_pool_own;
+static void pool_alone(bool on) {
+    capacity_pool_alone_for_test(on);
+    g_pool_own.who = on ? current_thread() : NULL;
+    g_pool_own.based = false;
+}
+u32 test_pool_own(void) {
+    if (g_pool_own.who != current_thread() && !capacity_pool_helps_for_test(false)) pool_alone(true);
+    const u32 steps = (u32)(capacity_pool_own_steps_for_test().charged + capacity_pool_helped_for_test());
+    if (!g_pool_own.based) g_pool_own.base = capacity_pool_charged() - steps;
+    g_pool_own.based = true;
+    return g_pool_own.base + steps;
+}
+void test_pool_helps(void) {
+    if (!capacity_pool_helps_for_test(true)) test_fail("a thread that works for a test nobody counts, or one too many");
+}
+
 void test_pool_leave(u32 pages) {
-    capacity_pool_alone_for_test(true);
+    pool_alone(true);
     g_pool_was = capacity_pool_charged();
     const u32 room = capacity_pool_pages() - g_pool_was;
     if (room > pages) capacity_pool_park_for_test(room - pages);
@@ -448,7 +466,7 @@ void test_pool_leave(u32 pages) {
 u32 test_pool_back_moves(void) {
     (void)capacity_pool_unpark_all_for_test();
     const u32 moves = capacity_pool_beside_for_test();
-    capacity_pool_alone_for_test(false);
+    pool_alone(false);
     return moves;
 }
 bool test_pool_back(void) {
@@ -2399,6 +2417,8 @@ struct test_case g_tests[] = {
                                                test_capacity_window_sized_reservation_releases_in_bounded_steps, false, NULL },
     { "capacity.replace_window_releases_orphans", test_capacity_replace_window_releases_orphans, false, NULL },
     { "capacity.pagemap_nodes_charged_and_reclaimed", test_capacity_pagemap_nodes_charged_and_reclaimed, false, NULL },
+    { "capacity.a_threads_own_steps",           test_capacity_a_threads_own_steps, false, NULL },
+    { "capacity.an_ended_threads_pages",        test_capacity_an_ended_threads_pages, false, NULL },
     { "capacity.default_is_free_ram_minus_reserve", test_capacity_default_is_free_ram_minus_reserve, false, NULL },
     { "capacity.pool_refuses_users_keeps_tcb", test_capacity_pool_refuses_users_keeps_tcb, false, NULL },
     { "capacity.death_returns_charges_to_pool", test_capacity_death_returns_charges_to_pool, false, NULL },
@@ -7011,8 +7031,9 @@ void test_run_all(void) {
         // allocation after it refused: one red test became a hundred and
         // seventy under the nowantstrip and noshortfall sabotages. Same
         // discipline: release it, name it, redden a test that passed leaking it.
+        capacity_noise_end_for_test();
         u32 parked = capacity_pool_unpark_all_for_test();
-        capacity_pool_alone_for_test(false);
+        pool_alone(false);
         if (parked != 0) {
             uart_puts("POOL-PARKED(");
             uart_putdec(parked);

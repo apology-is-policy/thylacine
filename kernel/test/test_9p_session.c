@@ -2223,12 +2223,12 @@ void test_9p_session_tables_are_paid_for(void) {
     for (u32 k = 0; k < 2; k++) {
         TEST_EXPECT_EQ(drive_session_open(s, 0), 0, "open");
         if (k == 0) p9_session_use_pool(s, NULL, NULL, 0);
-        u32 was   = capacity_pool_charged();
+        u32 was   = test_pool_own();
         grown[k]  = p9_session_reserve_tags(s, TAGS) | p9_session_reserve_fids(s, FIDS);
         filled[k] = (u32)p9_session_fill_fids_for_test(s, FIDS);
-        paid[k]   = capacity_pool_charged() - was;
+        paid[k]   = test_pool_own() - was;
         p9_session_destroy(s);
-        left[k]   = capacity_pool_charged() - was;
+        left[k]   = test_pool_own() - was;
     }
     TEST_ASSERT(per_page > 1u && per_page < 8u, "premise: nine chunks take two pages");
     TEST_ASSERT(grown[0] == 0 && grown[1] == 0, "both grow");
@@ -2250,7 +2250,7 @@ void test_9p_session_shares_follow_the_table(void) {
     TEST_EXPECT_EQ(drive_session_open(s, 0), 0, "open");
     p9_session_use_pool(s, NULL, NULL, 0);
     (void)image_cache_evict_idle_for_test();
-    u32 park = capacity_pool_pages() - capacity_pool_charged();
+    u32 park = capacity_pool_pages() - noisy_pool_charged();
     capacity_pool_park_for_test(park);
     u32 ops = 0, async = 0, flushes = 0;
     for (u32 i = 0; i < P9_TAG_CHUNK; i++) {
@@ -2289,7 +2289,7 @@ void test_9p_session_own_chunks_need_no_memory(void) {
     TEST_EXPECT_EQ(drive_session_open(s, 0), 0, "open");
     p9_session_use_pool(s, NULL, own, OWN);
     (void)image_cache_evict_idle_for_test();
-    u32 was  = capacity_pool_charged(), park = capacity_pool_pages() - was;
+    u32 was  = test_pool_own(), park = capacity_pool_pages() - was;
     capacity_pool_park_for_test(park);
     u32 async = 0, ops = 0, flushes = 0;
     u16 first = P9_NOTAG;
@@ -2306,11 +2306,11 @@ void test_9p_session_own_chunks_need_no_memory(void) {
     u32 held = s->n_active, chunks = s->n_chunks;
     bool from_memory = s->tag_dir != NULL;
     capacity_pool_unpark_for_test(park);
-    u32 free_pages = capacity_pool_charged() - was;
+    u32 free_pages = test_pool_own() - was;
     bool grew = p9_session_has_free_tag(s) && s->n_chunks == OWN + 2u;
-    u32 paid = capacity_pool_charged() - was;
+    u32 paid = test_pool_own() - was;
     p9_session_destroy(s);
-    u32 left = capacity_pool_charged() - was;
+    u32 left = test_pool_own() - was;
     TEST_EXPECT_EQ(async, (u32)TAGS / 4u, "async ops have a quarter of the chunks it has");
     TEST_EXPECT_EQ(ops, (u32)TAGS / 2u, "and ops half");
     TEST_EXPECT_EQ(flushes, ops, "each op's Tflush finds a tag");
@@ -2342,7 +2342,7 @@ void test_9p_session_tables_in_a_full_pool(void) {
     u32 tops = fill_op_share(t, P9_TAG_CHUNK / 2u, &first);
     fids += p9_session_fill_fids_for_test(t, P9_FID_CHUNK);
     (void)image_cache_evict_idle_for_test();
-    u32 park = capacity_pool_pages() - capacity_pool_charged();
+    u32 park = capacity_pool_pages() - noisy_pool_charged();
     capacity_pool_park_for_test(park);
     bool no_tag = !p9_session_has_free_tag(s);
     enum p9_slot_room full = p9_session_fid_room(s, false);
@@ -2354,7 +2354,7 @@ void test_9p_session_tables_in_a_full_pool(void) {
     for (u64 i = 0; i < 16; i++)
         larder_page_install(cache, larder_gen_snapshot(cache), 7, i, 1, bytes, LARDER_PAGE_SIZE);
     u32 cached = cache->page_bufs, spare = capacity_pool_spare() - before;
-    park = capacity_pool_pages() - capacity_pool_charged();
+    park = capacity_pool_pages() - noisy_pool_charged();
     capacity_pool_park_for_test(park);
     enum p9_slot_room room = p9_session_fid_room(s, false);
     bool tag  = p9_session_has_free_tag(s);
