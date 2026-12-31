@@ -135,7 +135,7 @@ u32  capacity_reserve_pages(void);  // the TCB reserve
 // then allocated like alloc_pages, then tagged PG_USER so free_pages returns
 // the charge. NULL, with nothing charged, when the pool or the buddy refuses. A
 // buddy without such a block reclaims like a full pool (alloc_pages_reclaiming); for one
-// above 2 MiB, which that cannot make, neither does.
+// above 2 MiB, which that cannot make, neither does, nor while the search for its size rests.
 struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt);
 // The same with the account named: alloc_user_pages charges the caller's own.
 struct MemoryAccount;
@@ -305,6 +305,10 @@ void capacity_pool_thread_freed_for_test(const struct Thread *t);
 // What the word of the two counts is once `npages` have come back, and were spare if it says so.
 u64 pool_word_less(u64 word, u32 npages, bool spare);
 void capacity_reclaim_restore_for_test(void);
+// The clock by which a search for a block rests stands at `now_ns`, or is the timer again at 0. And: no
+// search rests, and the timer it is; the runner says so before each test.
+void block_search_clock_for_test(u64 now_ns);
+void block_search_anew_for_test(void);
 // The runner releases whatever a test left parked, after every test, and
 // reddens a test that passed while leaking it; answers the pages released.
 u32 capacity_pool_unpark_all_for_test(void);
@@ -316,9 +320,15 @@ u64 phys_block_pages_for_test(u32 flag);
 // Public allocation API per ARCHITECTURE.md §6.3.
 struct page *alloc_pages(unsigned order, unsigned flags);
 // The same, but for a block of up to 2 MiB idle memory is reclaimed, 1 MiB at a time
-// and 32 at most, until there is one or nothing idle is left. Charges nothing. Same
+// and 32 at most, until there is one or nothing idle is left. Behind such a search in vain it
+// is alloc_pages for that size (a single page's apart) for 100 ms, behind each further one for
+// twice as long, a minute at most, until a search finds a block. Charges nothing. Same
 // calling context as alloc_user_pages; with KP_NOWAIT it is alloc_pages.
 struct page *alloc_pages_reclaiming(unsigned order, unsigned flags);
+// Whether so many pages in blocks of each order are to be had. Nothing that is given back makes a block
+// above 2 MiB, or is asked for one whose search rests, so those have to be free. Whoever makes room in
+// the pool for a block asks this first: else others give their cache for one that is then refused.
+bool blocks_to_be_had(const u32 pages[MAX_ORDER + 1]);
 // What was in a block goes with it: a page that is free holds nothing, whoever had it, so that no
 // file, no message and no key outlives its owner in the memory of the machine. Wiping is most of
 // the cost of a free, and grows with the block: a caller that holds a spinlock takes its blocks

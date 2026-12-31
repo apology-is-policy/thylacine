@@ -1293,6 +1293,12 @@ struct test_case g_tests[] = {
     { "phys.the_block_of_every_cpu", test_phys_the_block_of_every_cpu, false, NULL },
     { "phys.whoever_is_refused_asks_once_more", test_phys_whoever_is_refused_asks_once_more, false, NULL },
     { "phys.a_block_that_came_back_is_had", test_phys_a_block_that_came_back_is_had, false, NULL },
+    { "phys.a_search_in_vain_rests", test_phys_a_search_in_vain_rests, false, NULL },
+    { "phys.a_block_that_is_found_ends_the_rest", test_phys_a_block_that_is_found_ends_the_rest, false, NULL },
+    { "phys.a_rest_is_for_one_size", test_phys_a_rest_is_for_one_size, false, NULL },
+    { "phys.who_search_side_by_side_count_once", test_phys_who_search_side_by_side_count_once, false, NULL },
+    { "phys.a_rest_holds_for_a_gpu_buffer", test_phys_a_rest_holds_for_a_gpu_buffer, false, NULL },
+    { "phys.a_rest_ends_by_the_timer", test_phys_a_rest_ends_by_the_timer, false, NULL },
     { "phys.a_long_search_offers_the_cpu", test_phys_a_long_search_offers_the_cpu, false, NULL },
     { "phys.who_finds_nothing_waits", test_phys_who_finds_nothing_waits, false, NULL },
     { "phys.a_search_looks_again", test_phys_a_search_looks_again, false, NULL },
@@ -6948,6 +6954,7 @@ void test_run_all(void) {
     spin_unlock_irqrestore(NULL, g_test_irqs);
     clock_test_note();
     phys_doubt_clean_for_test(true);
+    block_search_anew_for_test();
 
     bool own_thread_awake = false;
     (void)test_own_threads_rest();
@@ -7061,6 +7068,7 @@ void test_run_all(void) {
         // discipline: release it, name it, redden a test that passed leaking it.
         u32 parked = capacity_pool_unpark_all_for_test();
         pool_alone(false);
+        block_search_anew_for_test();   // a search in vain is no fault, and the next test's is not to rest for it
         if (parked != 0) {
             uart_puts("POOL-PARKED(");
             uart_putdec(parked);

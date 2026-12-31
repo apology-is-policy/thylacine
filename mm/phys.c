@@ -10,6 +10,7 @@
 
 #include "../arch/arm64/hwfeat.h"    // hw_zva_block
 #include "../arch/arm64/mmu.h"
+#include "../arch/arm64/timer.h"    // timer_now_ns: until when a search for a block rests
 
 #include <thylacine/dtb.h>
 #include <thylacine/errno.h>
@@ -722,16 +723,78 @@ bool capacity_within_size(void) {
 #define BLOCK_RECLAIM_ORDER 9u
 #define BLOCK_RECLAIM_TURNS 32u
 
+// A search in vain has taken others' cache for nothing, and whoever asks again and again would keep
+// it empty. So behind one there is none for that size for a while, twice as long behind each further
+// one, until one finds a block. Meanwhile who asks has a block that is free, or none. A word an
+// order: until when, and in its low bits how many were in vain, so that of CPUs that search side by
+// side the first alone counts. A single page never rests: whatever is given back is one.
+#define BLOCK_REST_FIRST_NS 100000000ull
+#define BLOCK_REST_MOST_NS  60000000000ull
+#define BLOCK_REST_VAIN     15ull
+_Static_assert((BLOCK_REST_FIRST_NS << BLOCK_REST_VAIN) >= BLOCK_REST_MOST_NS,
+               "the longest rest comes before the count runs out of its bits");
+static u64 g_block_rest[BLOCK_RECLAIM_ORDER + 1u];
+
+#ifdef KERNEL_TESTS
+static u64 g_block_clock;               // what the clock says, or 0: the timer's own
+void block_search_clock_for_test(u64 now_ns) { __atomic_store_n(&g_block_clock, now_ns, __ATOMIC_RELAXED); }
+void block_search_anew_for_test(void) {
+    for (unsigned o = 0; o <= BLOCK_RECLAIM_ORDER; o++) __atomic_store_n(&g_block_rest[o], 0ull, __ATOMIC_RELAXED);
+    block_search_clock_for_test(0);
+}
+#endif
+static u64 block_clock(void) {
+#ifdef KERNEL_TESTS
+    const u64 now = __atomic_load_n(&g_block_clock, __ATOMIC_RELAXED);
+    if (now) return now;
+#endif
+    return timer_now_ns();
+}
+
+static bool block_search_rests(unsigned order) {
+    const u64 rest = __atomic_load_n(&g_block_rest[order], __ATOMIC_RELAXED);
+    return rest && block_clock() < (rest & ~BLOCK_REST_VAIN);
+}
+
+static void block_search_in_vain(unsigned order, u64 was) {
+    u64 vain = was & BLOCK_REST_VAIN, ns = BLOCK_REST_FIRST_NS << vain;
+    if (ns < BLOCK_REST_MOST_NS) vain++;
+    else                         ns = BLOCK_REST_MOST_NS;
+    (void)__atomic_compare_exchange_n(&g_block_rest[order], &was, ((block_clock() + ns) & ~BLOCK_REST_VAIN) | vain,
+                                      false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+
 struct page *alloc_pages_reclaiming(unsigned order, unsigned flags) {
     struct page *p = alloc_pages(order, flags);
-    if (order > BLOCK_RECLAIM_ORDER || (flags & KP_NOWAIT)) return p;
+    if (p || order > BLOCK_RECLAIM_ORDER || (flags & KP_NOWAIT)) return p;
+    const u64 was = __atomic_load_n(&g_block_rest[order], __ATOMIC_RELAXED);
+    if (block_search_rests(order)) return NULL;
     bool gave = true;
     for (unsigned turn = 0; !p && gave && turn < BLOCK_RECLAIM_TURNS; turn++) {
         if (turn) sched_loop_offer(SCHED_LOOP_STRIDE - 1u);
         gave = capacity_reclaim(1u << BLOCK_RECLAIM_ORDER) != 0u;
         p = alloc_pages(order, flags);
     }
+    // Found: a rest that is over from now on, and not the 0 of none so far, or a search beside this one
+    // that read 0 and ends in vain would count.
+    if (p) __atomic_store_n(&g_block_rest[order], block_clock() & ~BLOCK_REST_VAIN, __ATOMIC_RELAXED);
+    else if (order) block_search_in_vain(order, was);
     return p;
+}
+
+bool blocks_to_be_had(const u32 pages[MAX_ORDER + 1]) {
+    u32 free_ones[MAX_ORDER + 1], some = 0;
+    for (unsigned o = 0; o <= MAX_ORDER; o++) {
+        free_ones[o] = o <= BLOCK_RECLAIM_ORDER && !block_search_rests(o) ? 0u : pages[o];
+        some |= free_ones[o];
+    }
+    return !some || mag_finds_last(free_ones);
+}
+
+static bool block_to_be_had(unsigned order) {
+    u32 one[MAX_ORDER + 1];
+    for (unsigned o = 0; o <= MAX_ORDER; o++) one[o] = o == order ? 1u << order : 0u;
+    return blocks_to_be_had(one);
 }
 
 // `ask`: a limit is asked, and before the pool, which reclaims before it refuses. That takes
@@ -747,9 +810,7 @@ static struct page *user_block(struct MemoryAccount *sponsor, unsigned order, un
                     : account_admit_quiet(sponsor, CLASS_ALLOC, n)))
         return NULL;
     struct page *p = NULL;
-    // Nothing that is given back makes a block above that size, so where there is none nobody
-    // gives anything for it.
-    const bool there = !reclaim || order <= BLOCK_RECLAIM_ORDER || mag_finds_last(order);
+    const bool there = !reclaim || !order || block_to_be_had(order);
     if (there && (reclaim ? capacity_charge(n, exempt) : pool_charge(n, spare, exempt))) {
         p = alloc_pages_reclaiming(order, flags);
         if (!p) pool_uncharge(n, spare);
