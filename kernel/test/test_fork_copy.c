@@ -112,6 +112,7 @@ static bool fc_settled(void) { return fc_waiting() || fc_done(); }
 static bool fc_asleep(void)  { return __atomic_load_n(&g_fc.peer->rendez_blocked_on, __ATOMIC_ACQUIRE) != NULL; }
 
 static void fc_peer(void *arg) {
+    (void)capacity_pool_helps_for_test(true);       // for the tests that count
     (void)arg;
     g_fc.ok = g_fc.c->call(g_fc.p);
     __atomic_store_n(&g_fc.done, true, __ATOMIC_RELEASE);
@@ -547,10 +548,10 @@ static const char *fc_paid(struct Proc *p) {
 }
 void test_fork_copy_a_commit_that_has_paid(void) {
     static const struct fc_case c = { "a commit that has paid", NULL, fc_commit_all, FC_PAGES };
-    const u32 pool = capacity_pool_charged();
+    const u32 pool = test_pool_own();
     const char *err = fc_run(&c, fc_paid);
     TEST_ASSERT(err == NULL, err);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool, "nothing is left of it");
+    TEST_EXPECT_EQ(test_pool_own(), pool, "nothing is left of it");
 }
 
 // A commit of a page that nobody has touched, and there is none to be had until the first pause of
@@ -583,10 +584,10 @@ static const char *fc_waits_without_a_page(struct Proc *p) {
 }
 void test_fork_copy_a_commit_in_the_middle(void) {
     static const struct fc_case c = { "a commit in the middle", fc_a_fresh_page, fc_commit_fresh, FC_PAGES };
-    const u32 pool = capacity_pool_charged();
+    const u32 pool = test_pool_own();
     const char *err = fc_run(&c, fc_waits_without_a_page);
     TEST_ASSERT(err == NULL, err);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool, "nothing is left of it");
+    TEST_EXPECT_EQ(test_pool_own(), pool, "nothing is left of it");
 }
 
 // ---------------------------------------------------------------------------

@@ -2124,14 +2124,14 @@ static const char *enters_the_pool_once(u32 *parked) {
     const u32 plan = (u32)kobj_dma_plan_pages(size);
     enum { ALONE, FOR_TWO, FOR_ONE, FOR_ONE_UNTOLD, VOUCHER, LEGS };
     for (u32 leg = 0; leg < LEGS; leg++) {
-        const u32 pool = capacity_pool_charged();
+        const u32 pool = test_pool_own();
         const u64 outside = account_unpooled();
         int err = 0;
         struct KObj_DMA *k = leg == VOUCHER ? kobj_dma_create_funded(size, false, &err) : kobj_dma_create_weave(size, &err);
         if (!k) return "two blocks";
         const u64 out = account_unpooled() - outside;
         const u32 room = leg == ALONE ? plan : 0u;
-        *parked = capacity_pool_pages() - capacity_pool_charged() - room;
+        *parked = capacity_pool_pages() - test_pool_own() - room;
         const u32 gives = leg == FOR_TWO ? 2u * plan : leg == FOR_ONE || leg == FOR_ONE_UNTOLD ? plan : 0u;
         capacity_pool_park_for_test(*parked);
         g_reserve_beside = gives ? k : NULL;
@@ -2139,23 +2139,23 @@ static const char *enters_the_pool_once(u32 *parked) {
         g_reserve_beside_tells = leg != FOR_ONE_UNTOLD;
         g_reserve_gives = gives;
         *parked -= gives;
-        const u32 before = capacity_pool_charged() - gives;
+        const u32 before = test_pool_own() - gives;
         const bool in = kobj_dma_enter_pool(k);
         const bool beside = g_reserve_beside_in;
         g_reserve_beside = NULL;
         g_reserve_gives = 0;
-        const u32 took = capacity_pool_charged() - before;
+        const u32 took = test_pool_own() - before;
         const u64 left = account_unpooled() - outside;
         kobj_dma_unref(k);
-        const bool back = capacity_pool_charged() == before && account_unpooled() == outside;
+        const bool back = test_pool_own() == before && account_unpooled() == outside;
         capacity_pool_unpark_for_test(*parked);
         *parked = 0;
         if (out != (leg == VOUCHER ? 0u : plan)) return "(premise) outside the pool, but for a voucher's";
         if (gives && !beside) return "(premise) another claim came first";
         if (!in) return "it is in the pool, whoever took it in";
         if (took != (leg == VOUCHER ? 0u : plan) || left != 0u) return "with all its blocks, and once";
-        if (leg != VOUCHER && (!back || capacity_pool_charged() != pool)) return "and all of it comes back";
-        if (leg == VOUCHER && (account_unpooled() != outside || capacity_pool_charged() != pool))
+        if (leg != VOUCHER && (!back || test_pool_own() != pool)) return "and all of it comes back";
+        if (leg == VOUCHER && (account_unpooled() != outside || test_pool_own() != pool))
             return "a voucher's block that no account holds is not charged again";
     }
     return NULL;
@@ -2259,7 +2259,7 @@ static const char *nothing_from_the_reserve(const struct share_pay *f, struct de
     if (warm <= 0) return "a page of the client's own";
     for (u32 ring = 0; ring < 2u; ring++) {
         for (u32 leg = 0; leg < LEGS; leg++) {
-            const u32 pool = capacity_pool_charged(), lent = c->as->shared_map_pages;
+            const u32 pool = test_pool_own(), lent = c->as->shared_map_pages;
             const u64 outside = account_unpooled();
             const s64 at = ring ? sys_burrow_attach_for_proc(s, size) : 0;
             const s64 id = !ring ? (s64)pay_share(s, false)
@@ -2267,18 +2267,18 @@ static const char *nothing_from_the_reserve(const struct share_pay *f, struct de
             if (id <= 0) return "a ring or a weave, shared";
             if (account_unpooled() != outside + (ring ? 0u : 2u)) return "(premise) only the weave is outside the pool";
             // The ring is counted already and the weave is not: each lacks one page, or has four.
-            const u32 had = capacity_pool_charged(), bound = capacity_pool_pages();
+            const u32 had = test_pool_own(), bound = capacity_pool_pages();
             const u32 full = bound - had - (ring ? 0u : 2u) + 1u;
             *parked = leg == ROOM ? full - 5u : full;
             capacity_pool_park_for_test(*parked);
             g_reserve_asked = 0;
             g_reserve_gives = leg == RECLAIMED ? 1u : 0u;
             if (leg == RECLAIMED) *parked -= 1u;
-            const u32 before = capacity_pool_charged();
+            const u32 before = test_pool_own();
             if (leg == EXEMPT) c->principal_id = PRINCIPAL_SYSTEM;
             const s64 va = weft_map_claimed(c, priv, (u64)id, ring ? 8 : 0, 0);
             c->principal_id = PRINCIPAL_INVALID;
-            const u32 after = capacity_pool_charged();
+            const u32 after = test_pool_own();
             const u32 asked = g_reserve_asked;
             capacity_pool_unpark_for_test(*parked);
             *parked = 0;
@@ -2296,16 +2296,16 @@ static const char *nothing_from_the_reserve(const struct share_pay *f, struct de
                 // Shared again it is there already, whoever maps it, and a full pool has nothing
                 // to say about it.
                 if (enters) {
-                    *parked = bound - capacity_pool_charged();
+                    *parked = bound - test_pool_own();
                     capacity_pool_park_for_test(*parked);
-                    const u32 now = capacity_pool_charged();
+                    const u32 now = test_pool_own();
                     const s64 more = sys_weft_share_for_proc(s, WEFT_TEST_VA, size);
                     struct weft_binding *first = priv->weft;
                     priv->weft = NULL;
                     const s64 again = more > 0 ? weft_map_claimed(c, priv, (u64)more, 0, 0) : -1;
                     if (again > 0) pay_close(priv, c);
                     priv->weft = first;
-                    const u32 then = capacity_pool_charged();
+                    const u32 then = test_pool_own();
                     capacity_pool_unpark_for_test(*parked);
                     *parked = 0;
                     if (again <= 0 || then != now) return "a second map asks for nothing more";
@@ -2314,7 +2314,7 @@ static const char *nothing_from_the_reserve(const struct share_pay *f, struct de
                 if (vma_lookup(c, (u64)va)) return "and it goes with its file";
             }
             if (sys_burrow_detach_for_proc(s, ring ? (u64)at : WEFT_TEST_VA, size) != 0) return "the server unmaps it";
-            if (capacity_pool_charged() != pool || account_unpooled() != outside) return "and all of it comes back";
+            if (test_pool_own() != pool || account_unpooled() != outside) return "and all of it comes back";
         }
     }
     return NULL;
