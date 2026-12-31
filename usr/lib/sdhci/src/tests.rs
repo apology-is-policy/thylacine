@@ -193,9 +193,9 @@ fn a_card_is_not_woken_anew_behind_a_clock_that_may_have_jumped() {
         }
     }
     assert!(anew > 0 && [51, 6, 17].iter().all(|c| ended.contains(c)), "{anew}, {ended:?}");
-    // The clock behind the slow one is asked for and does not settle: it may have been there.
+    // The clock behind the slow one is asked for and does not settle: the card may have had it. The slow one does each time, so a second try gets as far as to wake the card.
     for (input, tries) in [(pair, 2), (wide, 1)] {
-        let (r, all) = run(input, &|m| m.clock_hangs_after = Some(level));
+        let (r, all) = run(input, &|m| m.clock_hangs_above = Some(400_000));
         assert_eq!((r, all.iter().filter(|c| **c == 0).count()), (Err(Error::Controller("its clock does not settle")), tries));
     }
 }

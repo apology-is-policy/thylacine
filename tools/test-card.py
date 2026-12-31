@@ -119,6 +119,7 @@ FAULTS = dict(
     never_woken_anew_where_it_may_jump=(CARD, "!self.known || self.input", "self.input"),
     never_woken_anew_by_the_pair=(CARD, " || self.input.never_above == self.input.most\n", "\n"),
     known_with_high_speed_only=(CARD, "self.known |= hz != SLOW;", "self.known |= hz > USUAL;"),
+    known_when_the_clock_has_settled=(CARD, "        self.known |= hz != SLOW;\n", "", "        let divider = (2 * half).max(1);\n        self.hz =", "        self.known |= hz != SLOW;\n        let divider = (2 * half).max(1);\n        self.hz ="),
     known_when_it_is_woken=(CARD, "self.known |= hz != SLOW;", "self.known = true;"),
     writes_too_close_with_the_clock_off=(CARD, "        self.hz = (0, 0); // it is off now\n", ""),
     # One command.

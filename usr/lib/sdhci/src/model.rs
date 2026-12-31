@@ -118,8 +118,8 @@ pub struct Model {
     pub reset_hangs: bool,
     /// Its clock never settles.
     pub clock_hangs: bool,
-    /// It settles no more behind this many commands.
-    pub clock_hangs_after: Option<usize>,
+    /// It never settles when the card would get more Hz than this.
+    pub clock_hangs_above: Option<u32>,
     pub input_hz: u32,
     /// From this command on it is another one.
     pub jump: Option<(usize, u32)>,
@@ -212,7 +212,7 @@ impl Model {
             version: 2,
             reset_hangs: false,
             clock_hangs: false,
-            clock_hangs_after: None,
+            clock_hangs_above: None,
             input_hz: HOST_HZ,
             jump: None,
             tells: false,
@@ -271,6 +271,10 @@ impl Model {
         if c & 5 != 5 {
             return 0;
         }
+        self.divided(c)
+    }
+
+    fn divided(&self, c: u32) -> u32 {
         let n = c >> 8 & 0xff | (c >> 6 & 3) << 8;
         if n == 0 { self.input_hz } else { self.input_hz.div_ceil(2 * n) }
     }
@@ -885,7 +889,7 @@ impl Regs for Model {
                 }
                 let stable = if value & 1 != 0 { 2 } else { 0 };
                 if value & 1 == 1 && (before & 1 == 0 || before & divider != value & divider) {
-                    self.stable_at = if self.clock_hangs || self.clock_hangs_after.is_some_and(|n| self.commands >= n) { u64::MAX } else { self.t + 50_000 };
+                    self.stable_at = if self.clock_hangs || self.clock_hangs_above.is_some_and(|hz| self.divided(value) > hz) { u64::MAX } else { self.t + 50_000 };
                 }
                 assert!(value & 4 == 0 || self.t >= self.stable_at, "the card gets a clock that has not settled");
                 *self.reg(0x2c) = value & 0x00ff_fffd | stable;
