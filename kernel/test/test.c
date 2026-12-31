@@ -114,6 +114,31 @@ void test_thread_park_terminal(volatile bool *exited) {
     test_park_terminal(exited);
 }
 
+static const volatile u32 *volatile g_stop_until;
+static unsigned                     g_stop_cpu;
+static u32                          g_stops, g_stops_in_vain;
+
+static void stop_at_call(unsigned cpu, bool sent) {
+    (void)cpu;
+    const volatile u32 *until = g_stop_until;
+    if (!sent || !until || smp_cpu_idx_self() != g_stop_cpu) return;
+    g_stops++;
+    struct test_limit l = test_limit(2ull * 1000 * 1000 * 1000);
+    while (!__atomic_load_n(until, __ATOMIC_ACQUIRE) && test_limit_left(&l)) { }
+    g_stops_in_vain += !__atomic_load_n(until, __ATOMIC_ACQUIRE);
+}
+
+void test_stop_at_calls(const volatile u32 *until) {
+    if (until) {
+        g_stop_cpu = smp_cpu_idx_self();
+        g_stops = g_stops_in_vain = 0;
+    }
+    g_stop_until = until;
+    (void)sched_call_hook_for_test(until ? stop_at_call : NULL);
+}
+
+u32 test_stops(bool in_vain) { return in_vain ? g_stops_in_vain : g_stops; }
+
 bool test_proc_holds_tid(struct Proc *p, int tid) {
     bool held = false;
     irq_state_t s = proc_threads_lock(p);
@@ -1408,6 +1433,12 @@ struct test_case g_tests[] = {
                                        test_sched_no_sleeper_goes_to_a_cpu_that_is_late, false, NULL },
     { "scheduler.a_cpu_whose_deadline_was_served_came_late",
                                        test_sched_a_cpu_whose_deadline_was_served_came_late, false, NULL },
+    { "scheduler.a_waker_stopped_at_its_call_holds_up_nobody",
+                                       test_sched_a_waker_stopped_at_its_call_holds_up_nobody, false, NULL },
+    { "scheduler.a_handler_calls_under_an_interrupted_lock",
+                                       test_sched_a_handler_calls_under_an_interrupted_lock, false, NULL },
+    { "scheduler.who_waits_for_a_lock_calls_first",
+                                       test_sched_who_waits_for_a_lock_calls_first, false, NULL },
     { "scheduler.a_late_cpu_takes_a_busy_peers_backlog",
                                        test_sched_a_late_cpu_takes_a_busy_peers_backlog, false, NULL },
     { "scheduler.capacity_normalize_synthetic_dtb",
@@ -2586,6 +2617,7 @@ struct test_case g_tests[] = {
     { "torpor.key_is_the_address_space",       test_torpor_key_is_the_address_space,       false, NULL },
     { "torpor.wake_counts_only_a_sleeper",     test_torpor_wake_counts_only_a_sleeper,     false, NULL },
     { "torpor.record_outlives_the_wake",       test_torpor_record_outlives_the_wake,       false, NULL },
+    { "torpor.a_waker_stopped_at_its_call",    test_torpor_a_waker_stopped_at_its_call,    false, NULL },
     { "torpor.mark_takes_the_rendez_lock",     test_torpor_mark_takes_the_rendez_lock, false, NULL },
     { "torpor.word_replaced_under_the_wait",   test_torpor_word_replaced_under_the_wait,   false, NULL },
     { "torpor.key_is_the_shared_memory",                      test_torpor_key_is_the_shared_memory,              false, NULL },
@@ -7105,6 +7137,12 @@ void test_run_all(void) {
             uart_puts("DEVSRV-POLL-HOOK ");
             if (!current_test->failed)
                 test_fail("test left the devsrv poll hook set (see DEVSRV-POLL-HOOK)");
+        }
+
+        if (sched_call_hook_for_test(NULL)) {
+            uart_puts("CALL-HOOK ");
+            if (!current_test->failed)
+                test_fail("test left the hook of a CPU's calls set (see CALL-HOOK)");
         }
 
         if (torpor_test_release_hooks()) {

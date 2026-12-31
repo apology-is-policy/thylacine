@@ -355,7 +355,13 @@ struct Thread {
     // cs->lock pending-release, released by the NEXT thread -- bypasses the
     // count via spin_lock_raw/spin_unlock_raw (sound: sched runs fully
     // IRQ-masked, so that hold is non-preemptible by masking). KP_ZERO init.
-    u32                preempt_count;
+    u16                preempt_count;
+    // How many of those the code held that an interrupt handler has interrupted; 0 outside
+    // one (sched_irq_enter).
+    u8                 irq_locks;
+    // The CPUs that this thread has to interrupt when it has let go of its last lock, a bit
+    // each (sched_call_cpu). Its own, and its handlers', which leave nothing new behind.
+    u8                 calls_owed;
 
     // ARCH 8.12: true while this thread is inside a SYSCALL BODY, which under
     // that chunk runs with interrupts ON and must still never be preempted

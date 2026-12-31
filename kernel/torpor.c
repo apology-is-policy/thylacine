@@ -489,7 +489,8 @@ s64 sys_torpor_wake_for_proc(struct Proc *p, u64 addr_va, u32 count) {
     u32 woken = 0;
 
     // Non-preemptible from the first mark to the last clear of wake_held: a waiter
-    // spins on that clear, and it must be waiting for a running thread.
+    // spins on that clear, and it must be waiting for a running thread. The interrupts that
+    // the wakes send go out behind it (sched_call_cpu), where a host may stop this CPU.
     spin_preempt_inc();
     spin_lock(&b->lock);
 

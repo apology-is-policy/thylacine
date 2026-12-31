@@ -34,6 +34,7 @@
 #include <thylacine/notes.h>          // P6 #3a: NOTE_NAME_SNARE_* constants for proc_fault_terminate
 #include <thylacine/page.h>           // KERNEL_DIRECT_MAP_BASE, for the SP test's pins
 #include <thylacine/proc.h>           // R12-uaccess: struct Proc for demand-page synth; P6 #3a: proc_fault_terminate
+#include <thylacine/sched.h>          // sched_irq_enter
 #include <thylacine/smp.h>            // #214: smp_cpu_idx_self for the recursion guard
 #include <thylacine/syscall.h>        // P3-Ec: syscall_dispatch
 #include <thylacine/thread.h>         // R12-uaccess: current_thread()
@@ -493,7 +494,9 @@ static void exception_irq_curr_el_impl(struct exception_context *ctx) {
     if (intid >= GIC_NUM_INTIDS && intid <= GIC_INTID_SPURIOUS) {
         return;
     }
+    sched_irq_enter();
     gic_dispatch(intid);
+    sched_irq_leave();
     gic_eoi(intid);
 }
 

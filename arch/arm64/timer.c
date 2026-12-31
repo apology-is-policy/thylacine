@@ -436,6 +436,7 @@ void timer_busy_wait_ticks(u64 n) {
     // no tick of its own to end its WFI, so off cpu0 this waits for ever.
     if (smp_cpu_idx_self() != 0)
         extinction("timer_busy_wait_ticks off the boot CPU");
+    spin_waits();
     u64 target = g_ticks + n;
     while (g_ticks < target) {
         __asm__ __volatile__("wfi" ::: "memory");

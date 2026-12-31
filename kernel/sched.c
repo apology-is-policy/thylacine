@@ -161,7 +161,7 @@ struct CpuSched {
     // called a while ago does not come. It is not called again, and nothing more is placed on
     // it (specs/sched_call.tla). One that lets a deadline of its own pass was called before
     // any of them, by its timer, and whoever finds that writes a time as long ago as that
-    // (serve_late_deadlines).
+    // (note_late_peers).
     u64            called;
 
     // When this CPU last ran as far as another can tell: its last tick, or the end of its
@@ -247,6 +247,62 @@ static u8 g_need_resched[DTB_MAX_CPUS];
 // branch per unlock + one store per OUTERMOST acquire.
 static volatile u64 g_spin_outer_acquire[DTB_MAX_CPUS];
 
+#ifdef KERNEL_TESTS
+static void (*volatile g_call_hook)(unsigned cpu, bool sent);
+bool sched_call_hook_for_test(void (*hook)(unsigned cpu, bool sent)) {
+    bool had = g_call_hook != NULL;
+    g_call_hook = hook;
+    return had;
+}
+#endif
+
+static void interrupt_cpu(unsigned cpu) {
+#ifdef KERNEL_TESTS
+    void (*hook)(unsigned, bool) = g_call_hook;
+    if (hook) hook(cpu, false);
+#endif
+    (void)gic_send_ipi(cpu, IPI_RESCHED);
+#ifdef KERNEL_TESTS
+    if (hook) hook(cpu, true);
+#endif
+}
+
+// Behind a load that saw one owed. An interrupt handler in between may have sent the same.
+static void send_owed(struct Thread *t) {
+    u8 owed = t->calls_owed;
+    t->calls_owed = 0;
+    for (unsigned cpu = 0; owed >> cpu; cpu++)
+        if (owed >> cpu & 1u) interrupt_cpu(cpu);
+}
+
+// Have a CPU look at what there is for it. In a guest an interrupt is a way out to the host,
+// and a busy one runs something else then: a lock that this CPU holds is held for as long,
+// and the thread that was woken needs it to leave its wait. So the interrupt goes out when the
+// last lock is let go (spin_preempt_dec), or ahead of a wait for one (spin_waits). Until then
+// nothing switches this thread out, and a caller with IRQs masked and no lock sends at once: no
+// call waits for a thread that does not run.
+//
+// A handler counts from what it found (irq_locks), and has sent all of its own when it ends.
+// The code that it interrupted may hold its lock for long, or wait for a CPU that is not run.
+_Static_assert(DTB_MAX_CPUS <= 8, "struct Thread's calls_owed has a bit for each CPU");
+void sched_call_cpu(unsigned cpu) {
+    struct Thread *t = current_thread();
+    if (cpu < DTB_MAX_CPUS && t && t->magic == THREAD_MAGIC && t->preempt_count > t->irq_locks)
+        t->calls_owed |= (u8)(1u << cpu);
+    else
+        interrupt_cpu(cpu);
+}
+
+// Around what an interrupt has a handler do. Handlers do not nest.
+void sched_irq_enter(void) {
+    struct Thread *t = current_thread();
+    if (t && t->magic == THREAD_MAGIC) t->irq_locks = (u8)t->preempt_count;
+}
+void sched_irq_leave(void) {
+    struct Thread *t = current_thread();
+    if (t && t->magic == THREAD_MAGIC) t->irq_locks = 0;
+}
+
 void spin_preempt_inc(void) {
     struct Thread *t = current_thread();
     if (!t || t->magic != THREAD_MAGIC) return;
@@ -267,7 +323,13 @@ void spin_preempt_dec(void) {
         extinction_with_addr(
             "spin_unlock without a counted lock (preempt underflow)",
             (uintptr_t)__builtin_return_address(0));
+    if (t->calls_owed && t->preempt_count - 1u == t->irq_locks) send_owed(t);
     t->preempt_count--;
+}
+
+void spin_waits(void) {
+    struct Thread *t = current_thread();
+    if (t && t->magic == THREAD_MAGIC && t->calls_owed) send_owed(t);
 }
 
 // spinlock.h's leaf discipline. Written only by the holder, between its
@@ -523,7 +585,7 @@ static bool marked_idle(const struct CpuSched *cs) {
 }
 
 // Whoever is about to send a CPU an interrupt notes that there first, and masks IRQs until
-// it is sent (send_call): a switch in between would leave that CPU asleep and passed over
+// it is sent or owed (send_call): a switch in between would leave that CPU asleep and passed over
 // until the caller runs again. True if nobody had called it since it marked itself idle.
 static bool note_call(struct CpuSched *cs, u64 now) {
     u64 none = 0;
@@ -551,9 +613,10 @@ u32 sched_calls_open_for_test(void) { return __atomic_load_n(&g_calls_open, __AT
 
 static void send_call(unsigned cpu) {
 #ifdef KERNEL_TESTS
-    if (!irqs_masked()) __atomic_fetch_add(&g_calls_open, 1u, __ATOMIC_RELAXED);
+    const struct Thread *t = current_thread();
+    if (!irqs_masked() && !(t && t->preempt_count)) __atomic_fetch_add(&g_calls_open, 1u, __ATOMIC_RELAXED);
 #endif
-    (void)gic_send_ipi(cpu, IPI_RESCHED);
+    sched_call_cpu(cpu);
 }
 
 // It was called, and that is so long ago. Another CPU may have written the time behind `now`.
@@ -579,7 +642,7 @@ static bool called_just_now(const struct CpuSched *cs, u64 now) {
 //
 // One that comes late for a deadline does not take the sleeper: that would sleep here again
 // and be late again, for as long as the host is slow to run this CPU and nobody else is awake
-// to serve it (serve_late_deadlines). On another it is late once. With no other CPU idle it
+// to serve it (serve_late_peers). On another it is late once. With no other CPU idle it
 // stays all the same.
 static bool cpu_rests(struct CpuSched *cs) {
     struct Thread *cur = current_thread();
@@ -1090,7 +1153,7 @@ static void sched_notify_cpu(unsigned target) {
     if (target >= DTB_MAX_CPUS) return;
     if (target == smp_cpu_idx_self()) return;
     if (!g_cpu_sched[target].initialized) return;
-    (void)gic_send_ipi(target, IPI_RESCHED);
+    sched_call_cpu(target);
 }
 
 #ifdef KERNEL_TESTS
@@ -2220,8 +2283,8 @@ void sched_dump_runnable(const char *tag) {
 // Maps to scheduler.tla actions:
 //   sleep   ↔ WaitOnCond  (atomic cond-check + sleep transition + enqueue
 //                          under r->lock).
-//   wakeup  ↔ WakeAll     (atomic clear waiter + RUNNABLE transition +
-//                          ready under r->lock).
+//   wakeup  ↔ WakeAll     (atomic clear waiter + RUNNABLE transition
+//                          under r->lock, and ready behind it).
 //
 // The atomicity that defeats the missed-wakeup race comes from r->lock:
 // cond is checked under the lock; if cond is FALSE the thread enqueues
@@ -2243,7 +2306,7 @@ void sched_dump_runnable(const char *tag) {
 // P5-tsleep, C8b: the per-CPU timer bases. Every thread inside a deadlined tsleep()
 // is linked on one base, sorted by deadline, and that CPU's tick expires the base's
 // head (the shape of Plan 9's portclock.c and Linux's hrtimer bases). What that CPU has
-// let pass by more than SCHED_LATE_NS, any other expires (serve_late_deadlines).
+// let pass by more than SCHED_LATE_NS, any other expires (serve_late_peers).
 //
 // A WAKE TAKES NO TIMER LOCK. wakeup() and the death and note wakers take r->lock
 // alone, so a wake leaves its sleeper's entry on the base, and the SLEEPER unlinks it
@@ -2402,8 +2465,8 @@ bool timer_base_is_free_for_test(void) {
 // Caller holds r->lock, with IRQs masked, and has validated r->waiter == t with t SLEEPING on
 // r. Any timer entry of t's stays where it is: t takes it off when it runs.
 //
-// r->lock is let go here, ahead of ready(). That may send an interrupt, where a host may stop
-// this CPU, and t, already run by the CPU that was called, needs r->lock to leave its sleep.
+// r->lock is let go here, ahead of ready(). That takes the lock of a run queue, and may send an
+// interrupt, and t, already run by the CPU that was called, needs r->lock to leave its sleep.
 // Until ready() t is RUNNABLE and in no queue, and this CPU's alone: no other waker finds it
 // on r. r is not touched behind the release, for t could end its life then.
 //
@@ -2416,6 +2479,7 @@ static void wake_rendez_waiter(struct Rendez *r, struct Thread *t,
     // the previous CPU's resume path clears on_cpu. wakeup() can hit
     // this window; timer_base_expire() pre-filters on_cpu, so the spin is
     // a no-op when the caller is the timeout scan.
+    if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) spin_waits();
     while (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) {
         __asm__ __volatile__("yield" ::: "memory");
     }
@@ -3016,7 +3080,9 @@ static void timer_base_expire(struct TimerBase *b, u64 now, bool own) {
 }
 
 // The earliest deadline there has passed by so much that its CPU was not there for it: that
-// takes off what has passed, whether anybody still sleeps for it or not.
+// takes off what has passed, whether anybody still sleeps for it or not. Or its owner was
+// woken by something else, and has been on its way out ever since: a CPU that was stopped holds
+// what it needs. Then the CPU of this base counts as late for a while and is not.
 static bool long_past(const struct TimerBase *b, u64 now) {
     u64 earliest = __atomic_load_n(&b->earliest, __ATOMIC_RELAXED);
     return earliest && now > earliest && now - earliest > timer_ns_to_counter(SCHED_LATE_NS);
@@ -3029,11 +3095,10 @@ _Static_assert(SCHED_LATE_NS > SCHED_CALL_NS, "a CPU that lets a deadline pass b
 // awake serves what has passed there. IRQs masked, `now` a counter value.
 //
 // The CPU that let it pass counts as called since before then, by its timer, and so gets
-// nothing more until it has come (select_idle_target). First the notes, for all of them,
-// then the wakes: no such sleeper goes to another that is as late. The interrupt goes with
+// nothing more until it has come (select_idle_target). The interrupt goes with
 // the note all the same, for that CPU may have come, served what was due and marked itself
 // idle again behind the load here.
-static void serve_late_deadlines(unsigned self, u64 now) {
+static u32 note_late_peers(unsigned self, u64 now) {
     u32 late = 0;
     for (unsigned i = 0; i < DTB_MAX_CPUS; i++) {
         if (i == self || !long_past(&g_timer_base[i], now)) continue;
@@ -3042,6 +3107,10 @@ static void serve_late_deadlines(unsigned self, u64 now) {
         if (first_call(&g_cpu_sched[i], then)) send_call(i);
         else note_called_before(&g_cpu_sched[i], then);
     }
+    return late;
+}
+
+static void serve_late_peers(u32 late, u64 now) {
     for (unsigned i = 0; late >> i; i++)
         if (late >> i & 1u) timer_base_expire(&g_timer_base[i], now, false);
 }
@@ -3049,19 +3118,24 @@ static void serve_late_deadlines(unsigned self, u64 now) {
 // What a CPU does for the deadlines at every tick and at the end of an idle one's sleep, to
 // which it may have been called a while ago (`overslept`). IRQs masked, `now` a counter value.
 //
-// First whether it comes late itself: what it wakes now goes by that (cpu_rests). Then the
-// others' deadlines, and its own behind them: else it could give its own sleeper to a CPU that
-// is as late, and that CPU's to the same one, which by then was called just now.
+// First whether it comes late itself: what it wakes now goes by that (cpu_rests). Then which
+// others are late, all of them, so that no sleeper goes to one that is. Then the wakes, and the
+// interrupts last: a host may stop this CPU at the first.
 static void timerwait_tick(unsigned self, u64 now, bool overslept) {
+    spin_preempt_inc();
     g_cpu_sched[self].came_late = overslept || long_past(&g_timer_base[self], now);
-    if (g_sched_notify_enabled) serve_late_deadlines(self, now);
+    u32 late = g_sched_notify_enabled ? note_late_peers(self, now) : 0;
     timer_base_expire(&g_timer_base[self], now, true);
+    serve_late_peers(late, now);
+    spin_preempt_dec();
 }
 
 #ifdef KERNEL_TESTS
 void sched_serve_late_for_test(u64 now) {
     irq_state_t s = spin_lock_irqsave(NULL);
-    serve_late_deadlines(smp_cpu_idx_self(), now);
+    spin_preempt_inc();
+    serve_late_peers(note_late_peers(smp_cpu_idx_self(), now), now);
+    spin_preempt_dec();
     spin_unlock_irqrestore(NULL, s);
 }
 

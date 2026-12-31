@@ -216,6 +216,12 @@ u64 tickless_target_cnt(u64 now_cnt, u64 earliest_deadline, u64 backstop_cnt);
 // specs/sched_tickless.tla). See ARCH 8.6.
 // This secondary's tick is armed: its timed waits can use its own timer base.
 void sched_mark_tick_armed(void);
+
+// Another CPU is to look at what there is for it: an interrupt, sent when this CPU has let go
+// of its last lock.
+void sched_call_cpu(unsigned cpu);
+void sched_irq_enter(void);
+void sched_irq_leave(void);
 #ifdef KERNEL_TESTS
 // Undo it on this secondary (its timer base must be empty); read it for any CPU.
 void sched_test_clear_tick_armed(void);
@@ -419,6 +425,9 @@ bool sched_cpu_has_queued_work_for_test(unsigned cpu);
 bool sched_cpu_has_surplus_for_test(unsigned cpu, bool *contended_out);
 bool sched_peer_is_late_for_test(u64 now);  // what the tick of the calling CPU would find then
 void sched_help_late_peers_for_test(u64 now, unsigned held);  // and do; `held`'s run lock taken, if a CPU
+// Called for every interrupt that sched_call_cpu sends, ahead of it and behind it. NULL ends it.
+// True if there was one.
+bool sched_call_hook_for_test(void (*hook)(unsigned cpu, bool sent));
 void sched_serve_late_for_test(u64 now);  // what a CPU that is awake does for the others' deadlines at that counter value
 void sched_look_at_deadlines_for_test(u64 now);  // and for all of them, its own too
 void sched_hold_queue_for_test(unsigned cpu, bool hold);  // its run lock, taken and let go; IRQs masked

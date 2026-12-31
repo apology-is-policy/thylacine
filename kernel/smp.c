@@ -186,7 +186,7 @@ void smp_boot_cpu_ipi_init(void) {
 // IRQ-from-EL0 die-check (el0_return_die_check) without waiting for a timer
 // tick — Linux's kick_process. A CPU not running a peer of the terminating
 // Proc simply no-ops its die-check. Rare path (process group-exit / kill); at
-// most ncpus-1 SGI writes. gic_send_ipi bounds-checks the target, so an
+// most ncpus-1 SGI writes, behind the caller's locks. gic_send_ipi bounds-checks the target, so an
 // out-of-range / offline index is a quiet no-op (-smp 1 sends nothing).
 #ifdef KERNEL_TESTS
 static u32 g_resched_asked;
@@ -200,7 +200,7 @@ void smp_resched_others(void) {
     unsigned n    = smp_cpu_count();
     for (unsigned c = 0; c < n; c++) {
         if (c == self) continue;
-        (void)gic_send_ipi(c, IPI_RESCHED);
+        sched_call_cpu(c);
     }
 }
 
