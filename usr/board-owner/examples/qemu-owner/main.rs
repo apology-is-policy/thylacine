@@ -14,7 +14,7 @@
 mod firmware;
 
 use board_owner::machine::{property, say, Warden, DEEP};
-use board_owner::{own, task, Task};
+use board_owner::{own, own_pool, task, Task};
 use firmware::{Held, MadeUp, Scenario, Then, Time, PAGE};
 use libdriver::driver::{run, Clock, Driver};
 use libdriver::resource::BoundResources;
@@ -50,6 +50,7 @@ impl Time for Real<'_> {
 struct Rehearsal {
     clock: Clock,
     scenario: Scenario,
+    pool: bool,
 }
 
 impl Driver for Rehearsal {
@@ -59,8 +60,9 @@ impl Driver for Rehearsal {
             return Err(Error::BadField);
         }
         let args = env::args();
-        if args.len() != 3 || task(&[args.get_str(2)]) != Some(Task::Record) {
-            say(format_args!("QEMU ONLY: one word is wanted behind the grant, record=3"));
+        let pool = args.get_str(2) == Some("pool-record=3");
+        if args.len() != 3 || (!pool && task(&[args.get_str(2)]) != Some(Task::Record)) {
+            say(format_args!("QEMU ONLY: one word is wanted behind the grant, record=3 or pool-record=3"));
             return Err(Error::BadField);
         }
         let mut room = [0; 64];
@@ -68,11 +70,11 @@ impl Driver for Rehearsal {
             say(format_args!("QEMU ONLY: /chosen/thylacine,owner-scenario wants good, or one of high, unsaid, refused, silent, stuck, still, slow, late with -after=N or -at=N"));
             Error::BadField
         })?;
-        Ok(Rehearsal { clock: Clock::start()?, scenario })
+        Ok(Rehearsal { clock: Clock::start()?, scenario, pool })
     }
 
     fn serve(self, _res: &BoundResources) -> Result<(), Error> {
-        let Rehearsal { clock, scenario } = self;
+        let Rehearsal { clock, scenario, pool } = self;
         let warden = Warden::new(Task::Record, &clock).ok_or(Error::Hardware)?;
         if !memory::have_own(DEEP, 0) {
             say(format_args!("no room for the memory that this program needs"));
@@ -87,7 +89,8 @@ impl Driver for Rehearsal {
         };
         let slow = matches!(scenario.0, Some((_, Then::Slow)));
         let mut warden = Held { warden, wait: slow.then_some(wait), back: false };
-        if own(Task::Record, &mut mail, &mut warden) { Ok(()) } else { Err(Error::Hardware) }
+        let good = if pool { own_pool(&mut mail, &mut warden) } else { own(Task::Record, &mut mail, &mut warden) };
+        if good { Ok(()) } else { Err(Error::Hardware) }
     }
 }
 
