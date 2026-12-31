@@ -406,7 +406,7 @@ FAULTS = dict(
     an_answer_nobody_takes=(BOOT, "Ok(n) if n > 0 => left", "Ok(n) if n > 0 || { left = &[]; true } => left"),
     cut_off_and_content=(BOOT, "Ok(0) if have == 0 =>", "Ok(0) =>"),
     nothing_is_said=(BOOT, "            after(server.disks());\n", ""),
-    a_word_before_the_answer=(BOOT, "            after(server.disks());\n", "", "            while !left.is_empty() {", "            after(server.disks());\n            while !left.is_empty() {"),
+    a_word_before_the_answer=(BOOT, "            after(server.disks());\n", "", "            while !left.is_empty() && !closed {", "            after(server.disks());\n            while !left.is_empty() && !closed {"),
     a_sentence_that_nobody_counts=(BOOT, "        self.said.left.store(n + 1, Ordering::Release);\n", ""),
     sentences_without_end=(BOOT, "        if self.sentences == SENTENCES {\n            return false;\n        }\n", ""),
     the_last_places_are_taken=(BOOT, "        if self.sentences == SENTENCES {\n", "        if self.sentences == SENTENCES + 1 {\n"),
