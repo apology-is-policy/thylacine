@@ -91,6 +91,8 @@ impl Lang {
     /// renderer indexes this by char position. Gaps are `Text`.
     pub fn line_classes(self, line: &str) -> Vec<HlClass> {
         let n = line.chars().count();
+        #[cfg(test)]
+        crate::cells::WALKED.set(crate::cells::WALKED.get() + n);
         let mut classes = vec![HlClass::Text; n];
         for sp in self.highlight_line(line) {
             let end = sp.end.min(n);

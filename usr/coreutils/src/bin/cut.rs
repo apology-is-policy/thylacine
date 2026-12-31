@@ -16,6 +16,7 @@ use coreutils::stream;
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::err;
 use libthyla_rs::fs::File;
+use coreutils::complain;
 use libthyla_rs::{eprintln, io};
 
 #[no_mangle]
@@ -100,7 +101,7 @@ fn run(args: Args) -> i64 {
             });
             idx += 1;
         } else if a.starts_with('-') && a != "-" {
-            eprintln!("cut: invalid option {}", a);
+            complain!("cut: invalid option {}", a);
             return 1;
         } else {
             break;
@@ -118,7 +119,7 @@ fn run(args: Args) -> i64 {
     let ranges = match select::parse_list(list_str) {
         Some(r) => r,
         None => {
-            eprintln!("cut: invalid list '{}'", list_str);
+            complain!("cut: invalid list '{}'", list_str);
             return 1;
         }
     };
@@ -147,7 +148,7 @@ fn run(args: Args) -> i64 {
         {
             Ok(()) => {}
             Err(e) => {
-                eprintln!("cut: {}: {}", path, e);
+                complain!("cut: {}: {}", path, e);
                 status = 1;
             }
         }
@@ -156,7 +157,7 @@ fn run(args: Args) -> i64 {
         match process(&mut out, &mut io::stdin(), by_field, delim, &ranges) {
             Ok(()) => {}
             Err(e) => {
-                eprintln!("cut: stdin: {}", e);
+                complain!("cut: stdin: {}", e);
                 status = 1;
             }
         }

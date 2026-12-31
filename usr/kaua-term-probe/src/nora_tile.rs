@@ -6,7 +6,9 @@
 //! resize draws for the wrong terminal. A tile with more rows than the console shows that in
 //! the place of the status row. In one with fewer rows the surplus is cut off at the last row
 //! and looks right, so there the view has to follow the cursor. When nora has ended the shell
-//! goes on below the line that started it, and knows how wide the tile is now. (Where it goes
+//! goes on below the line that started it, and knows how wide the tile is now. A line that
+//! wraps stands in its editor while the tile gets wider and narrower: the terminal cuts its rows
+//! anew, and the shell has to find it again. (Where it goes
 //! on was wrong when nora saved the cursor on the alternate screen, over the shell's. It saves
 //! none in a tile any more, so vt's own tests are what holds the terminal to a slot per screen.)
 use ::alloc::{format, string::String, vec, vec::Vec};
@@ -164,6 +166,11 @@ impl Tile {
         })
     }
 
+    /// What stands in the tile, without the ends of its rows.
+    fn text(&self) -> String {
+        (0..self.rows).map(|r| self.row(r).chars().take(self.cols).collect::<String>()).collect()
+    }
+
     fn shows(&self, n: usize) -> bool {
         (0..self.rows - 1).any(|r| self.row(r).contains(&line(n)))
     }
@@ -286,9 +293,22 @@ fn edit(tile: &mut Tile, path: &str, rows: usize) -> Result {
         tile.listen()?;
     }
     tile.type_text("Z")?;
+    let count = |t: &Tile, x: char| t.cells.iter().filter(|c| **c == x).count();
     tile.until("the shell does not know the width of the tile it is back in", |t| {
-        t.cells.contains(&'Z') && t.cells.iter().filter(|c| **c == 'Q').count() == TYPED
-    })
+        t.cells.contains(&'Z') && count(t, 'Q') == TYPED
+    })?;
+
+    // The key comes behind the size, so with its letter there the shell has drawn the line again.
+    let prompts = count(&*tile, PROMPT);
+    for (cols, key) in [(100, 'Y'), (30, 'X'), (60, 'W')] {
+        tile.resize(cols, 12)?;
+        tile.type_text(&String::from(key))?;
+        tile.until("a line that wraps is not found again in a tile of another width", |t| {
+            let whole = count(t, 'Q') == TYPED && count(t, PROMPT) == prompts;
+            whole && t.cells.contains(&key) && t.text().contains(FILE)
+        })?;
+    }
+    Ok(())
 }
 
 pub fn run() -> i64 {

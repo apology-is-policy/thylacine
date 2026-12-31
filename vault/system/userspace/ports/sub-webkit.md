@@ -18,7 +18,6 @@ code:
   - usr/ports/webkit/patches/0011-thylacine-port-webkit-b5.patch
   - usr/ports/webkit/patches/0012-thylacine-pagepaint-b5.patch
   - usr/ports/webkit/patches/0013-thylacine-confined-pages-b6.patch
-  - usr/ports/webkit/patches/0014-thylacine-window-b6.patch
   - cmake/Toolchain-aarch64-pouch-cxx.cmake
   - cmake/Platform/Thylacine.cmake
   - usr/ports/webkit/sunspider-run.js
@@ -54,9 +53,8 @@ updated: 2026-12-31
 The WebKit port for Boosty, the Thylacine web browser
 ([[dec-2026-09-21-browser-engine-order]]: WebKit first, then Servo). It is
 two programs from one source: `jsc`, JavaScriptCore alone (`PORT=JSCOnly`), and
-`boosty`, WebCore and WebKit2 with the window from [[sub-boosty]] (`PORT=Thylacine`, patch 0014).
-The stage links `pagepaint` to `boosty`. Under that name the same program paints a page
-without a display. Both programs are static, built against Pouch, libc++ and a cross-built
+`pagepaint`, WebCore and WebKit2 (`PORT=Thylacine`, B-5), which paints a page
+without a display. Both are static, built against Pouch, libc++ and a cross-built
 ICU; the engine adds the browser's libraries. B-0 ran `jsc`
 with every JIT tier off to measure what a real engine asks of the platform
 before any kernel work was designed — the findings list in
@@ -149,12 +147,12 @@ series; `tools/forage.sh webkit` gathers the source and the ICU tarball, and
   role in `argv[0]`: `WebKitWebProcess` or `WebKitNetworkProcess`.
 - Only the page's process holds `CAP_JIT`. The browser has corvus make it out to that child by name
   (`thyla_capjit_for_child`, corvus verb 22), and the child takes it (`thyla_capjit_take`) before `InitializeWebKit2`.
-- Both children start with no root, an empty environment and one capability, `CAP_CSPRNG_READ`.
+- Both native children start confined, with an empty environment and one capability, `CAP_CSPRNG_READ`.
   The kernel intersects the mask passed to `posix_spawnattr_setcaps_np` with the browser's own capabilities.
-  What they find is said in `ProcessStart.h` and
-  nowhere else: the channel as descriptor 3, and words behind the arguments. A page's process has the pipe with the browser's word
-  on compiling as 4 and the fonts' directory as 5. The network's has five directories, of which it makes its root: an empty tree as 4,
-  `/net` as 5, the certificates as 6, one for temporary files as 7, and the stores as 8, which is absent when the browser keeps nothing.
+  The page starts in `/lib/font`, the network process in `/webkit/network`. Each has the channel as descriptor 3 and
+  words behind the arguments. Only the page has descriptor 4, the browser's answer about compiling.
+  The root descriptor belongs to the parent through the spawn. Neither child gets a directory handle, even later.
+  A directory on the same device could reach other mounts retained by the kernel's per-device rule.
 - The network's process has no name for a file of its user's. It refuses every `file:` address, and it reads a file for a form or a Blob only
   when the user chose it in a file dialog of that page.
 - Neither child holds the browser's terminal. Input is `/dev/null`, and output a pipe that the browser reads.
@@ -167,7 +165,7 @@ series; `tools/forage.sh webkit` gathers the source and the ICU tarball, and
 - A number of an item, of a frame in an item, and a name of a Blob are given once. A message that gives one a second time is passed over, or ends its process.
 - No message brings lists in lists more than 128 deep (`IPC::Decoder::Level`), and no item of the history a tree of frames deeper than 32 or with more than 1000 of them.
 - Nothing that the browser opens or deletes by name lies in a directory of the network's process, but for the one that is emptied (`lib/webkit/tmp`).
-- A client that is about to end calls `endEngine` (`EngineProgram.h`): a process without a root is killed with its parent at once, and the
+- A client that is about to end calls `endEngine` (`EngineProgram.h`): a confined process is killed with its parent at once, and the
   network's has to write first what websites stored. `keepNothing`, called before the first page, leaves no store on the disk.
 - The engine opens no display. It paints on the CPU, and `WKPagePaint` copies into the caller's pixels.
 
@@ -642,15 +640,21 @@ under `thylacine/`.
   `CAP_JIT` or switches the compilers off, then starts Skia and the engine. The browser asks corvus on the work queue
   "WebKit: clearances" (`sayWhetherToCompile`), over a connection for that one question, because the window must not wait for corvus.
 - *Random numbers.* JavaScriptCore calls `getentropy` through `RandomDevice` when creating its VM. A refusal still ends the process.
-  OpenSSL seeds through `getrandom` in the network process. Both paths use `SYS_GETRANDOM`, which requires `CAP_CSPRNG_READ` even before the child has a root.
+  OpenSSL seeds through `getrandom` in the network process. Both paths use `SYS_GETRANDOM`, which requires `CAP_CSPRNG_READ`.
 - *Its fonts.* `WebProcessPool::platformInitializeWebProcess` sends the text of the files that the browser's fontconfig reads, the outermost first;
-  `loadFonts` gives them to fontconfig from memory, takes the directory of descriptor 5 as its root (`SYS_CHROOT`, which leaves every refusal
-  of a birth without a root in place) and adds what is in there name by name: fontconfig shortens `/` to an empty name, so a root cannot be a
-  directory of fonts to it. The interval at which it looks for changed files is 0, for it would find none.
-- *The network's process* makes its root before anything is opened (`NetworkProcessStart::enterRoot`): `SYS_CHROOT` to the empty tree that a bake lays at
-  `/webkit/network`, and one `SYS_MOUNT` for each directory it was handed; then it closes them. The launcher opens all of them to walk from
-  (`O_PATH`), for a file server lets nobody walk from a directory that is open for reading. The browser shows `$HOME/lib/webkit/kept` at `/webkit/store` in its own
-  namespace too, so a path under it means the same to both.
+  `loadFonts` gives them to fontconfig from memory. It sorts the names in `/` and adds each separately, since fontconfig
+  shortens `/` to an empty name. The pool's fonts take precedence over the system disk's. Directory mode 0755 and
+  system ownership prevent the page from adding files. The interval for rescanning the original configuration is zero.
+- *Native launch.* The browser opens the selected root with `O_PATH | O_DIRECTORY | O_CLOEXEC`. A directory open for
+  listing cannot be walked on a file server. `posix_spawnattr_setconfinedroot_np` requires confinement in the spawn record.
+  Any error prevents launch, including a kernel refusing that flag. There is no second attempt with ordinary root privileges.
+- *The network's root.* The browser prepares the baked empty directories in `/webkit/network` on its main thread.
+  The child can uncover them by unmounting. `MREPL` copies all members of `/etc/ssl/certs` and also places `/net`,
+  the selected temporary directory at `/tmp` and, only when kept, the stores at `/webkit/store`.
+  The browser already shows `$HOME/lib/webkit/kept` at that last name. Its lock and its own databases remain outside.
+  The profile is fixed on first use. A restart reuses the complete tree. An incomplete setup leaves no child and no ready
+  marker, so the next attempt starts with the first mount. Only the Linux host uses directory descriptors and child-side setup.
+  `isInLibrary` excludes the entire native staging tree and both names of the library from local page reads, even before setup.
 - *Local files.* `LocalFileReader` is the browser's handler for the scheme `file`, put in place for each page by `WebPageProxy::platformInitialize`. A path has to be
   absolute, without a NUL and in its shortest form (`LocalPlace::plainPath`), and the process's `LocalPlace` has to hold it. It reads on the work queue "WebKit: local files",
   without waiting for a writer (`O_NONBLOCK`) and only what is a regular file. The questions of all pages wait in one queue: one file is read at a time, and none
@@ -695,15 +699,7 @@ under `thylacine/`.
   The current request supplies the method, body, headers and parsed URL. A same-host HTTP upgrade uses WebCore's port mapping and preserves the fragment.
   Before comparing HTTP and HTTPS requests, the browser marks the load as a main page and uses its final URL as the first party.
   A continuing load skips the usual main-frame setup. The comparison distinguishes all three site dispositions in both requests.
-  Typed addresses leave the disposition unset for the receiving loader. In patch 0014, `WKNavigationActionCopyRequestForNewTab` accepts only a GET
-  without a body for HTTP, HTTPS or a file. `requestForNewTab` in `NewTabRequest.h` compares `pageLoadState().url()` with the destination
-  through `sameRequestSite<RegistrableDomain>`. Different sites, a local file or a page without a website force the copy to cross-site. Matching sites preserve the original disposition, including cross-site and unset.
-  The copy carries a `LinkSource` even when its origin is unknown. A website requester uses the browser's frame origin when the frame belongs
-  to the tab and the source and requester agree with it. Its URL contains only the origin. No file path, gesture or policy goes with it.
-  `WKPageBeginLoad` passes that source separately to the navigation. `isFromAPIClientRequest()` still covers the link for request restoration and
-  identifier checks. `isRequestFromClientOrUserInput()` is false. The first policy question sees no previous action. The requester travels in
-  `LoadParameters` and the browser restores it on the policy action. This gives WebCore the initiating origin for Fetch Metadata.
-  File links use the same directory and `giveLeave` as before, with the direct input flag clear.
+  Typed addresses leave the disposition unset for the receiving loader. For a link opened in another tab, the window passes on the disposition reported by the page's process.
   Before deciding whether to replace a request, `restoreBrowserRequest` clears the download attribute, owner permissions policy, client redirect history source and
   private click measurement for a named navigation with no prior action or redirect. This includes history and reload, which lack the API mark.
   A page's first question precedes creation of its navigation. A window opened by a page already carries the opening action.
@@ -713,17 +709,6 @@ under `thylacine/`.
   `shouldDropNavigationID` then checks redirects for an earlier action and compares both registrable domains for HTTP and HTTPS.
   On refusal `decidePolicyForNavigationAction` clears the identifier and the reference to the navigation together, before consulting history.
   The cases in `placetest.cpp` use WebCore requests and stand-ins for the navigation and action. A switch to a new process after an answer (`triggerBrowsingContextGroupSwitchForNavigation`) is for the site that the load asks for, and never for a local page (no test).
-- *Navigation lifetime.* In round 188, twenty changes of website left all 21 loads in the map. A closed page can lose its message
-  receiver before its loaders detach. The process can remain associated with the tab, so process cleanup alone cannot retire those loads.
-  In patch 0014, `WebNavigationState::addNavigation` records the process's `WebCore::PageIdentifier` on each load. This identifies
-  the particular `WebPage` within a tab. On a process handoff `continueNavigationInNewProcess` clears the old page number before the
-  previous provisional page can close and records the new one on attachment. A commit records the page that received the document.
-  `willCloseWebPage` clears only the closing process and page's records. It runs on final eviction (`SuspendedPageProxy::close`),
-  direct close on a swap and disposal of a provisional page, including a failed return. `m_awaitedNavigation` retains its existing
-  completion path. `clearNavigationsForPage` holds the removed loads until the map is consistent because releasing history can close other pages.
-  Resuming a page skips close. On Back or Forward, `WebPage::updateCachedDocumentLoader` can replace a loader's number without a detach.
-  It sends `DidDestroyNavigation` for the superseded number only when the two differ. For the settled, single-document visits in
-  `count-sites`, the active page and at most two cached pages account for at most three such records. Pending loads are outside that bound.
 - *Request sites.* `sameRequestSite` in `RequestSite.h` compares full registrable domains for two hosts.
   The network task uses it for a redirect and for the request's relation to the top site. The data store uses it for a download.
   `NetworkDataTaskCurl::upgradeToHTTPS` also requires two hosts with equal registrable domains before consulting transport policy.
@@ -746,7 +731,10 @@ under `thylacine/`.
   Transient databases draw on the memory allowance even with a disk profile. An index build asks for space for each record's keys before adding them.
   `NetworkStorageManager` checks request URLs for retrieval, deletion and every record of a write. Retrieval accepts a null URL to list records.
   `CacheStorageManager::query` returns a miss if the store has no result for the selected index entry.
-  Cache Storage measures the incoming record and the retained request with the new response. The larger size goes to both the index and the store.
+  A Cache Storage replacement used to pair the old request with the new response. Adding `Vary: X-Kind` on a second put
+  could then miss the very request just saved. `toCacheStorageRecord` derives the URL and varying headers from the incoming pair.
+  `putRecords` checks the name limit and prices that pair before queueing it. Only the identifier, key and insertion time
+  carry over. The request, its guard, options and referrer all come from the new put.
   `CacheStorageCache::requestSpaceForRecords` checks the whole batch. In memory a replacement needs room alongside the previous record.
   A disk replacement credits the old size, checked again after the asynchronous grant. The storage queue checks the site's memory quota before publishing the index.
   `indexSizeInMemory` includes the disk store's retained URLs and each index copy of the varying header names and values. The memory store has another copy.
@@ -790,14 +778,15 @@ under `thylacine/`.
   An internal query takes its cache list only at the front. More than 1024 waiting internal queries yield a miss. A single answer can include all matching bodies.
   A closed peer loses its own waiting questions. An active reply releases its charge. A reset rejects queued reads and prevents old replies from advancing a new queue.
   `reads-beside` checks a second site's response within two seconds and the contents of 3200 answers across sixteen caches in the first site.
-  `readRecordHeaders` retains the previous request without loading the old blob. A normal read still validates the body.
+  `readRecordHeaders` checks the previous header without loading the old blob. A normal read still validates the body.
   `CacheStorageDiskStore::writeRecords` unlinks the previous external body before every write on its serial queue.
   An open mapping retains the old file. A new external body gets an exclusive create. Inline saves leave the name absent.
   The record follows a full body write. Every write failure runs the same cleanup for both names before the disk queue reports its position.
   A completed scan removes unmatched bodies only after confirming the record is absent. An inline record needs no adjacent body.
   A missing directory entry alone does not establish absence. An unreadable record and its body stay together until removal.
   `Scan::Remove` attempts every file even if the cache was open and its index omitted some records.
-  On a missing disk header the incoming request supplies the metadata. The index supplies key, identifier, insertion time and the maximum credit.
+  For a missing disk header, only `previous->info` is filled from the live index. The grant rechecks the identifier and size.
+  The separate rollback vector takes the old index entry intact at publication, including its URL and varying header values.
   Each old entry can supply one position in a batch. Further matches keep their fresh keys.
   While disk writes run, `memorySize()` includes the previous index entries. Each position with old size O and new size N
   adds max(N - O, 0) to disk usage, holding max(O, N). Completion releases max(O - N, 0) on success.
@@ -830,17 +819,6 @@ under `thylacine/`.
   so neither the page's address nor an entry's last process decides. `mayBeThereAt` at the commit ends a process that names such a website as its page's address. `addressToBelieve` puts `about:blank` in the place of
   such an address everywhere else (start, redirect, changed address, a part of the page, `document.open`), and an unreachable address counts only with the browser's own substitute data. `mayHearOfOpener` keeps the
   opener's address from a process that may not know it. The check for the browser's own request is described above. Walks `poses`, `says-part-site`, `says-open-site`; faults 109, 110.
-- *Who made a blank page.* In patch 0014, `makerForDisplay` checks the process that sent the message. An HTTP or HTTPS origin needs a site
-  the browser sent it to (`hasGoneTo`, which keeps registered domains: the scheme and the exact host stay the process's word). A file origin needs a local place (`localPlace().isGiven()`).
-  `WebPageProxy::createNewPage` saves the result on the navigation action before it reaches the window. `WKNavigationActionCopyOriginOfSource` copies only that result.
-  At a main frame commit, the same check supplies `m_originOfPage`. A failed check or any other scheme leaves the maker unnamed.
-  `WKPageIsBlankWithoutOpener` records a separate fact at that commit. A direct request for a blank address can qualify.
-  After `pageCame`, the browser records the result for an unnamed blank on `itemOfPage()`, even if the current index has moved on.
-  The bit starts false and stays out of the process's frame state. A reload (including `launchProcessForReload`) or a history step
-  can qualify only if that exact entry still carries the bit at the start (`willRevisitItem`) and at commit. A failed load leaves this bit alone.
-  `WebPageProxy` remembers its navigation identifier before sending the load if the main frame has no opener. Main frame creation with
-  an opener or an opener acquired during the load clears that identifier, even if the opener later goes away. The commit must still
-  match the awaited navigation and the page's main frame, whose `WebFrameProxy::opener()` must still be empty.
 - *Service workers.* `mayRunWorkersOfSite` lets a living process have a site's workers when it has no `LocalPlace` and `isOnlyFor` the site; the page number in the request is not looked at
   (`establishRemoteWorkerContextConnectionToNetworkProcess`), and `enableRemoteWorkers` asserts that there is no place. In the network's process `scheduleJobInServer` refuses a job that names a service worker's page, another connection or another process's client, and
   every top origin that is no website's. `WebSWServerConnection::{isOfThis, registrationForThis, workerForThis}` and `SWServerToContextConnection::workerOfThisSite` stand wherever a registration, a worker or a job is looked up by its number, for the
@@ -899,6 +877,12 @@ under `thylacine/`.
   `SWServerJobQueue::removeAllJobsMatching` keeps the head when its identifier belongs to the registration's starting or installing worker.
   A departure before startup finishes is remembered on the worker. After startup, departure continues installation once the queue is stable.
   Both paths use `beginInstallEvent`, so a late resolution cannot start a second event. Other matching jobs are removed as before.
+  A worker's `update()` reply on the client connection could arrive before the state change on the context connection.
+  For the worker's own registration, `jobResolvedWithRegistration` saves the installing worker from the reply before
+  `getOrCreate` and applies it before resolving the promise. State notifications still own the transitions and events.
+  The registration remembers the greatest worker identifier seen, even after a slot clears. Only a strictly newer
+  installer can enter through the reply. The network process allocates increasing identifiers, including on database import.
+  Its exit stops all service worker scopes. Pages can outlive it and do not use this ordering.
   `whenActivated` joins one pending run. If it gets no host, current waiters receive failure and the activation event remains due.
   The next waiter can start a fresh run until the event is sent. A message without a host is dropped.
 - *What a body names.* `NetworkConnectionToWebProcess::resolveBlobReferences` asks `namesOnlyAllowedFiles` before it puts a Blob's bytes into the request, and so does `NetworkResourceLoader::startWithServiceWorker`, whose
@@ -1013,7 +997,11 @@ first load leaves a word in a cookie, local storage, a database and a script's c
 much in files of their own, an answer in the disk's cache and a service worker whose script is larger than a page of memory; the second, a
 program with processes of its own, has to find all of it, the cookies' file has to lie in the home, and nothing where the program was started.
 `tests/hold.html` keeps the same stores open and is never done: a program beside it has to say that it keeps nothing, and after the first one was
-killed the next has to find everything. A page that is not there
+killed the next has to find everything. `/bin/mycelium-probe` in the engine's place says what a page's and the network's process can name, and
+how many files of the fonts' directory it could read to their end, and the length and a sum of one font and of the certificates; all of that has to be
+what the same program says from the shell. Over TLS
+a peer on the host whose CA nobody knows has to be refused, and `https://example.com` has to load with the machine's own certificates, when the host
+can reach it (with another name for the browser: a server that is not ours is not told this one's). A page that is not there
 is said not to have loaded and ends with 1, and no process of the engine is left.
 
 ## Data structures
@@ -1186,7 +1174,7 @@ gain needs a longer benchmark.
   monitor is stopped before its descriptor closes, that no wake is lost between the
   loop's lock and `poll`, and that a claimed end is made not to wait by the side that
   claimed it.
-- The birth of the two children (patch 0013): what else they hold than `ProcessStart.h` says (`mycelium-probe` in the engine's place lists it), and what the network's process reaches from the root it made;
+- The birth of the two children (patch 0013): what else they hold than `ProcessStart.h` says (`mycelium-probe` in the engine's place lists it), and what the network's process reaches from its prepared root;
   that nothing a child sends or writes reaches a terminal unfiltered; that no request of a page's process names a file without
   `namesOnlyAllowedFiles` being asked (a new message that carries a `ResourceRequest`, a path or a form's body is one more place); that the grant is asked for
   the number of a child that was not yet waited for; that a browser without corvus, without fonts or without descriptors still starts or says why;

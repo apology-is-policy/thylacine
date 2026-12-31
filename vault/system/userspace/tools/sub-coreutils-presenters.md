@@ -28,7 +28,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-04
-updated: 2026-12-26
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -104,7 +104,7 @@ host-tested in the library) is derived from the source's device character,
 except that a line ending in ` remote` reads `remote`; `#9` and `#|` read
 `9p` (`#9` once read `disk`). A FLAGS column shows
 the suffixes the boxed view used to drop (`noexec`, `pheno-linux`,
-`covered`, then any it does not know, as written), and the count cell says
+`covered`, `itself`, then any it does not know, as written), and the count cell says
 `mount list incomplete` instead of a bind count when the kernel cut the
 list. Names come unescaped from `nsmount` (vote 97), and a control character
 in one -- a tab or newline the kernel escaped, or an escape sequence -- shows
@@ -115,6 +115,20 @@ colour off it passes the kernel text through
 untouched, which is the right escape hatch for a tool whose subject is
 already text, and through the same failing-write path as the box, so a text
 it could not write is reported.
+
+**A name that is drawn holds no control character, and a column is counted in
+cells** (2026-12-31). A file's name can come from an archive or a shared folder and
+may hold any byte but `/` and NUL. With colour on or at the Rich tier `ls`, `pelt`,
+`ps`, `ns`, `stat`, `qid`, `realm` and `grep` (for its file names, not for the text
+it finds) pass it through `boxd::shown`; with neither they use `ui::listed`, which does so when
+stdout is a terminal (`--color=never`) and otherwise lets the bytes go out as they are,
+so `ls | ...` still names the file. Until then only `ns` did, and an escape sequence
+in a name moved the cursor or opened a Beacon frame of its own. Their error lines go through
+`complain!` like those of every other tool ([[sub-coreutils-lib]]). The object reference
+beside a name is percent-escaped and was never affected. The frames of `ls -l`, `ps`,
+`ns` and the cards count with `boxd::width` ([[sub-beacon]]); no host test sees a
+tool's own drawing, `ls-columns.exp` does, with joined accents, wide letters and an
+ESC in the names.
 
 **`pelt` walks the tree and stops at every graft.** That is its reason to
 exist: a general tree walker that descended into a live kernel namespace

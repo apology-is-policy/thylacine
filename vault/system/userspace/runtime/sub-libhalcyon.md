@@ -40,7 +40,7 @@ hazards: []
 abis: [abi-halcyon-palette]
 design: ["docs/HALCYON.md section 13", "docs/HALCYON-VISUAL.md", "docs/HALCYON-INSTRUMENT.md", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-12-30
+updated: 2026-12-29
 ---
 ## `fund` -- who pays for a surface's pixels (2026-12-24)
 
@@ -441,9 +441,9 @@ at and how many systems it listed. `ls-gfx-session` reads both and fails on
   one-shot `TAPESTRY_CLAIM` token into the tool's `/env`, and spawned as the user
   (`resolve_prog` mirrors the shell's search, since the kernel resolves a
   spawn name against CWD, not `$path`: `tag::PROG_DIRS` is the list of the shell's
-  `PROG_DIRS`, and a test reads its source to compare the two, and another one compares
-  the PATHs that login and joey seed and the help of `which`; it had stayed at two of
-  five directories, so a saved command from the clade or the vivarium was not found);
+  `resolve_command`, and a test reads that function's source to compare the two; it
+  had stayed at two of five directories, so a saved command from the clade or the
+  vivarium was not found);
   the child's libtapestry auto-consumes the
   token on its first `open`. Under a session compositor (H-4d-1) the tool instead
   tags each leaf for the compositor to host and replays focus, anchoring the built

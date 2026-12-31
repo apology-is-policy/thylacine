@@ -194,7 +194,7 @@ enum {
     //   - an unknown flags bit
     //   - kmalloc OOM for adapter / p9_attached_create handshake failure
     //   - handle table full
-    // -EACCES in a process started with no root, here and in SYS_ATTACH_9P_SRV.
+    // -EACCES in a process started confined, here and in SYS_ATTACH_9P_SRV.
     SYS_ATTACH_9P   = 13,   // arg: tx_fd, rx_fd, aname_va, aname_len, n_uname, flags
 
     // P5-mount-syscall: graft a Spoor's tree at a target path in the
@@ -3808,8 +3808,8 @@ _Static_assert(__builtin_popcount(SPAWN_PERM_ALL) ==
 // reached from there and with "/" as its cwd. The program is looked up in the spawner's
 // namespace, its interpreter, if it names one, in the child's. Refused before any child
 // exists: -T_E_BADF for no such handle, -T_E_NOTDIR, -T_E_INVAL together with
-// SPAWN_EXT_CWD or for a root_fd beside SPAWN_ROOT_NONE, and the errno of a server that
-// will not have that directory walked from. Ungated: the child can only end up with less
+// SPAWN_EXT_CWD, for a root_fd beside SPAWN_ROOT_NONE or for both root_flags at once, and
+// the errno of a server that will not have that directory walked from. Ungated: the child can only end up with less
 // than the spawner has. docs/BROWSER-IPC-DESIGN.md section 10.
 #define SPAWN_EXT_ROOT               (1u << 4)
 // SPAWN_EXT_JOB: a struct sys_spawn_ext_job names the child's process group, and whether that
@@ -3828,14 +3828,18 @@ _Static_assert(__builtin_popcount(SPAWN_PERM_ALL) ==
 #define SPAWN_JOB_FOREGROUND         (1u << 1)
 #define SPAWN_JOB_FLAGS_ALL          (SPAWN_JOB_MINT_IF_GONE | SPAWN_JOB_FOREGROUND)
 
-// sys_spawn_ext_root.root_flags: no root. Every lookup by path is ENOENT, and the child is
-// confined for its whole life: it cannot turn a file into code, whatever it opens later;
+// sys_spawn_ext_root.root_flags. NONE: no root. Every lookup by path is ENOENT, and the child
+// is confined. CONFINED: the child has the root that root_fd names, with the mounts that can
+// be reached from there, and is confined all the same. It is given no other directory: from
+// one on the same device it could cross mounts that its own root does not lead to.
+// Confined, for its whole life: it cannot turn a file into code, whatever it opens later;
 // SYS_RFORK and SYS_PUTS answer it -T_E_ACCES, and so does SYS_SPAWN_FULL_ARGV for a program
 // it can look up at all (the older spawn calls answer every refusal with -1); SYS_WSTAT asks
 // for the write right whatever it sets; and it is killed when its parent ends, its last close
 // waiting for no server. The threads inside it are its own affair.
 #define SPAWN_ROOT_NONE              (1u << 0)
-#define SPAWN_ROOT_FLAGS_ALL         (SPAWN_ROOT_NONE)
+#define SPAWN_ROOT_CONFINED          (1u << 1)
+#define SPAWN_ROOT_FLAGS_ALL         (SPAWN_ROOT_NONE | SPAWN_ROOT_CONFINED)
 
 // SYS_SPAWN_FULL_ARGV hardware-allowance descriptor (Menagerie build-arc step
 // 5). The warden fills this in user memory and points sys_spawn_args.
@@ -5007,7 +5011,7 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
         u32 req_budget, u32 pheno_flags, u32 debug_flags,
         const char *cwd, u32 cwd_len, u32 req_threads,
         bool env_set, const char *env_block, u32 env_len,
-        struct MemoryAccount *account, bool root_set, struct Spoor *root,
+        struct MemoryAccount *account, bool root_set, struct Spoor *root, bool root_confined,
         const struct proc_birth_job *job);
 int sys_spawn_full_argv_debug_for_proc(struct Proc *p,
         const char *name, size_t name_len,

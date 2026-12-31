@@ -20,7 +20,7 @@ use alloc::format;
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use coreutils::color::{self, ColorMode};
-use coreutils::{palette, ui};
+use coreutils::{boxd, palette, ui};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::eprintln;
 use libthyla_rs::io::OutSink;
@@ -90,6 +90,7 @@ fn run(args: Args) -> i64 {
     // resolved ip, so the port is immaterial.
     match net::resolve(host, 80) {
         Ok(addr) => {
+            let host = &*ui::named(host);
             let rows = [
                 ui::Row::new(
                     format!("Name:    {}", host),
@@ -105,7 +106,7 @@ fn run(args: Args) -> i64 {
             out.finish("nslookup", 0)
         }
         Err(_) => {
-            eprintln!("{}nslookup:{} can't resolve '{}'", emb, rst, host);
+            eprintln!("{}nslookup:{} can't resolve '{}'", emb, rst, boxd::shown(host, true));
             1
         }
     }

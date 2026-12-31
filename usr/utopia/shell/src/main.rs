@@ -171,7 +171,7 @@ fn run_script_file(path: &str, args: &[String], home: Option<String>) -> i64 {
     let src = match read_file(path) {
         Some(s) => s,
         None => {
-            repl.env().emit_err(&alloc::format!("ut: cannot open script: {}\n", path));
+            repl.env().emit_err(&alloc::format!("ut: cannot open script: {}\n", ansi::shown(path)));
             return 127;
         }
     };

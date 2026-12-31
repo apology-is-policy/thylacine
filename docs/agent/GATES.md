@@ -357,10 +357,6 @@ python3 DIR/webkit-ipc.py faults DIR
 # another tree's jsc again.
 tools/forage.sh engine && tools/build.sh webkit     # when anything that it is made of changed
 THYLACINE_BAKE_WEBKIT=1 tools/build.sh kernel --config ci && tools/test-interactive.sh ls-webkit
-# The browser in a tile, as its user has it: keys, the pointer, a link, a refused certificate, a page over
-# TLS, and its picture against the one without a window, point for point.
-THYLACINE_BAKE_WEBKIT=1 THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci \
-    && tools/test-interactive.sh ls-halcyon-boosty
 
 # Signal witness (#200): NAME the sender of the SIGKILL that makes a QEMU vanish
 # with a healthy guest. SIGKILL is uncatchable, so the victim can never report

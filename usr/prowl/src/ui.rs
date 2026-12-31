@@ -236,7 +236,7 @@ fn render_meter(buf: &mut Buffer, area: Rect, y: u16, app: &App) {
     // only the reader's own processes, so the meter says so at its head.
     let label = if Sampler::any_withheld(&app.rows) { "CPU (own) " } else { "CPU " };
     let trailing = format!(" {}%  total {}%", fmt_pct1(util_x10), fmt_pct1(total_x10));
-    let trailing_w = trailing.chars().count() as u16;
+    let trailing_w = kaua::str_width(&trailing) as u16;
 
     let x0 = buf.set_str(area.x, y, label, dim());
     // Reserve "[" + bar + "]" + trailing within the row.
@@ -272,7 +272,7 @@ fn render_membar(buf: &mut Buffer, area: Rect, y: u16, app: &App) {
         None => (0, 0, 0, 0),
     };
     let trailing = format!(" {}/{} pg  cache {}  free {}", taken, pool, spare, free);
-    let trailing_w = trailing.chars().count() as u16;
+    let trailing_w = kaua::str_width(&trailing) as u16;
 
     let x0 = buf.set_str(area.x, y, "MEM ", dim());
     let avail = area.right().saturating_sub(x0);
@@ -407,7 +407,7 @@ fn render_footer(buf: &mut Buffer, area: Rect, app: &App) {
         Some(s) => format!("[{}]  {} sort:{} ", s, mode, app.sort.label()),
         None => format!("{} sort:{} ", mode, app.sort.label()),
     };
-    let rx = area.right().saturating_sub(right.chars().count() as u16);
+    let rx = area.right().saturating_sub(kaua::str_width(&right) as u16);
     if rx > x {
         buf.set_str(rx, y, &right, dim());
     }

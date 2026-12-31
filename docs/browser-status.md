@@ -582,14 +582,15 @@ The launcher had cleared all capabilities. Its spawn mask now passes only `CAP_C
 Self-review traced the mask from login through Pouch to the kernel and checked that a failed `getentropy` still ends the process.
 Patch replay passed. The device probe for both children and the page rerun are pending.
 
-**Window integration.** Patch 0014 applies directly after 0013 on the U11 engine. Replaying the previous window patch with a three-way merge
-and regenerating it from the window sources produced identical trees across all 27 files. The sparse checkout includes the cache and window sources.
-Self-review checked the Boosty build inputs, the `pagepaint` link and the process and window contracts. The combined build and runtime tests are pending.
-
-**Background links.** The window used to pass the page's request straight to the new tab. Patch 0014 now copies an eligible link against
-the committed page before the tab answers the policy listener. Only a GET without a body qualifies. A different or missing site always marks the copy cross-site.
-Self-review traced the retained copy through `Window::openBehind` to `Tab::load` and the separate local file path.
-Patch replay passed. Linux and device checks are pending.
+**Confined roots (vote 247, 2026-12-31).** On the device a child born without a root saw only the first member of a joined directory
+after taking the directory as its root. Pages lost system fonts and the network process lost the certificate bundle.
+Patch 0013 now requests confinement together with the selected root. The browser prepares the network tree first and reserves it from local page reads.
+Self-review traced the parent descriptor through spawn, the fixed profile, temporary cleanup, network restarts and the child entry points.
+The 16-patch replay produced identical trees with the launcher changes applied first or last over the old engine. All 21 PagePaint input checks passed.
+C++ stand-ins checked refused roots, each failed mount, retries, private and persistent profiles, and the paths reserved from local reads.
+These checks do not run the native calls. Pouch 0090, kernel support, audit, Linux runs and device evidence are with Main.
+The native probe must compare actual font and certificate bytes with the shell's view and check each role's descriptors.
+The earlier Linux engine round 196 covered E1 and E2 before this change.
 
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 

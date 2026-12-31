@@ -217,7 +217,7 @@ static struct page *alloc_locked(struct buddy_zone *zone, unsigned order) {
         paddr_t bpfn  = pfn | (1ull << src_order);    // right buddy
         struct page *bp = pfn_to_page(bpfn);
         bp->order    = src_order;
-        bp->flags    = PG_FREE;
+        page_becomes(bp, PG_FREE);
         bp->refcount = 0;
         list_push_front(&zone->free_lists[src_order], bp);
         zone->free_pages_per_order[src_order]++;
@@ -225,7 +225,7 @@ static struct page *alloc_locked(struct buddy_zone *zone, unsigned order) {
     }
 
     p->order    = order;
-    p->flags    = PG_KERNEL;
+    page_becomes(p, PG_KERNEL);
     p->refcount = 1;
     p->next     = NULL;
     p->prev     = NULL;
@@ -256,7 +256,7 @@ static void free_locked(struct buddy_zone *zone, struct page *p, unsigned order)
         list_remove(bp);
         zone->free_pages_per_order[order]--;
         zone->total_free_pages -= (1ull << order);
-        bp->flags = 0;
+        page_becomes(bp, 0);
         bp->order = 0;
 
         // Anchor on the left (lower-PFN) buddy.
@@ -268,7 +268,7 @@ static void free_locked(struct buddy_zone *zone, struct page *p, unsigned order)
     }
 
     p->order    = order;
-    p->flags    = PG_FREE;
+    page_becomes(p, PG_FREE);
     p->refcount = 0;
     list_push_front(&zone->free_lists[order], p);
     zone->free_pages_per_order[order]++;

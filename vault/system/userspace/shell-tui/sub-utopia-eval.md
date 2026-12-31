@@ -28,7 +28,7 @@ abis: []
 design:
   - "docs/UTOPIA-SHELL-DESIGN.md sections 5-10"
 created: 2026-08-03
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 ## October 1 spawn and foreground recheck
 
@@ -162,8 +162,8 @@ tests. The live shell replaces it with the kernel's cwd at startup
 **function → builtin → external**. A function runs in a pushed scope; a builtin
 runs in-process because it mutates shell state; anything else is spawned, with
 `$path` handled shell-side (a bare name is searched over `/bin`,
-`/goroot/bin`, `/clade/bin`, `/webkit/bin`, `/viv/bin`, `/viv/abin` in order
-(`PROG_DIRS`) — first existing hit wins, a miss falls back to `/bin/<name>` for a clean spawn error; the
+`/goroot/bin`, `/clade/bin`, `/viv/bin`, `/viv/abin` in order — first existing
+hit wins, a miss falls back to `/bin/<name>` for a clean spawn error; the
 toolchain and phenotype dirs come last so `/bin` stays authoritative, and the
 two `/viv` dirs are `MPHENO_LINUX` mounts so a Linux binary there runs
 seamlessly; a `/`-bearing name is used as-is) and the actual resolution done by
@@ -176,7 +176,8 @@ twenty-one names (`source` / `.` and `type` / `whence` are pairs; `cd --` ends
 option processing — the one way to enter a directory whose name begins with
 `-`), and `BUILTIN_NAMES` — the list
 `is_builtin` tests and `type` answers from — agrees exactly with `try_builtin`'s
-dispatch arms. `mount`, `bind` and `unmount` are builtins for a structural reason their
+dispatch arms. What `type` says is a sentence for a person, so a name or an alias
+in it goes through `ansi::shown`. `mount`, `bind` and `unmount` are builtins for a structural reason their
 module states: Thylacine clones the namespace at every fork, so a mount made by
 a spawned command would land in the child's namespace and vanish with it. They
 landed at `5c22f90d`, whose title says they compile but do not yet work in the

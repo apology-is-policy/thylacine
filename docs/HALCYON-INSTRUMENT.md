@@ -318,8 +318,8 @@ table by the PROFILE through one free function,
 `instrument::metrics_base(profile, &theme)` — the theme's own
 `[geometry]` under `legacy`, the compiled `INSTRUMENT_BASE` under
 `instrument`, whatever the projected table says — and both painters read
-it: `Comp.metrics` is `bundle.at(scale).metrics` in `new`, `apply_theme`
-and `apply_scale`; halcyond's `Sheet` carries the `profile` beside its
+it: `Comp.metrics` is `bundle.at(scale).metrics` in `new`, `wear` (a theme
+that is pushed, or goes with its session) and `apply_scale`; halcyond's `Sheet` carries the `profile` beside its
 `theme` and builds its metrics through the same function
 (`sheet_for(&theme, profile, scale)`), so a profile flip moves both
 painters together or neither. (The sheet keeps the pieces it needs rather
@@ -835,8 +835,8 @@ silently discards children.
 | Header names, H1/H2, footer strong, picker titles, keywords' weight | IBM Plex Sans | 500 Medium | **yes** (`d3958d68`) — `IBMPlexSans-Medium.ttf`; **embedded at I-5a** (`FACE_SANS_MEDIUM`) |
 | Brand (`WORKSPACE`) | IBM Plex Sans | 600 SemiBold | **yes** (`d3958d68`) — `IBMPlexSans-SemiBold.ttf`; **embedded at I-5a** (`FACE_SANS_SEMIBOLD`) |
 | Emphasis (rich text) | IBM Plex Sans | 400 Italic | yes (embedded) |
-| Every mono role, incl. the mockup's "500" ones (index, doc path, clock, footer — ruling 11) | Cornucopia | Regular | yes — the embedded subset, **342 codepoints since I-5a** (`usr/lib/cornucopia/src/cornucopia-subset.ttf`, 26 KB: the bake's 207 read out of the atlas plus λ, ✓, ‹ ›, −, ⌘ and U+2500–257F through the tool's `--extra`; 208 and 20 KB before). Served TWO ways: in the CELL (`FACE_MONO`: the alt screen, `pre` islands, raw output) and FREE-RUNNING at any px (`FACE_MONO_TEXT`: the chrome's 10 / 11 px roles) — §7.2's as-built note |
-| Mono italic (lifetimes, comments) | Cornucopia | Italic — the true face (ruling 11) | **yes since I-5a** — `cornucopia-subset-italic.ttf` (28 KB), the same 342 codepoints cut with `--match` against the Regular, which refuses a cut whose cell-bearing tables (upem, the OS/2 Windows pair, the advance of `x`) differ; `FACE_MONO_ITALIC`, a CELL face, and halcyond re-checks the shared cell at startup |
+| Every mono role, incl. the mockup's "500" ones (index, doc path, clock, footer — ruling 11) | Cornucopia | Regular | yes — the embedded subset, **622 codepoints since 2026-12-31** (HALCYON-TYPE 4.5; 342 since I-5a) (`usr/lib/cornucopia/src/cornucopia-subset.ttf`, 42 KB; 26 KB at I-5a: the bake's 207 read out of the atlas plus λ, ✓, ‹ ›, −, ⌘ and U+2500–257F through the tool's `--extra`; 208 and 20 KB before). Served TWO ways: in the CELL (`FACE_MONO`: the alt screen, `pre` islands, raw output) and FREE-RUNNING at any px (`FACE_MONO_TEXT`: the chrome's 10 / 11 px roles) — §7.2's as-built note |
+| Mono italic (lifetimes, comments) | Cornucopia | Italic — the true face (ruling 11) | **yes since I-5a** — `cornucopia-subset-italic.ttf` (44 KB), the same codepoints cut with `--match` against the Regular, but for five letters that do not fit the slanted cell and are served upright (HALCYON-TYPE 4.5); `--match` refuses a cut whose cell-bearing tables (upem, the OS/2 Windows pair, the advance of `x`) differ; `FACE_MONO_ITALIC`, a CELL face, and halcyond re-checks the shared cell at startup |
 
 The Cornucopia family on this machine is complete: `~/projects/cornucopia-font/`
 (the same bytes as `~/Library/Fonts/cornucopia-*.ttf`; MIT, © the operator),
@@ -2843,6 +2843,15 @@ palette and authority: no Carbon login, no user theme before
 authentication, no new authority for a session theme file; logout returns
 the console to its own theme. "Carbon default" is the Halcyon USER SESSION
 (§4.1's scope), not the boot or authentication environment.
+
+**As built (2026-12-30).** The compositor keeps the bundle of a display that no
+session has, the system's or the one the console's renderer pushed last, and
+goes back to it when a session has the seat no longer: at `session off`, at a
+takeover and when its connection goes. It once kept the session's. §5.1 leaves
+the rows of both rails out always, so the console never filled the display
+again, and since no rectangle had moved, nothing painted over the two bars of
+the session that was gone: they stood around the login's page. A rail or a bar
+that goes makes the next pass a structural one now, which paints its strip.
 
 ### 14.9 Header commands: the tile verb menu (no hamburger, no command pills)
 

@@ -12,7 +12,7 @@
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use libthyla_rs::env::{self, Args};
-use libthyla_rs::eprintln;
+use coreutils::complain;
 use libthyla_rs::io::OutSink;
 
 #[no_mangle]
@@ -63,7 +63,7 @@ fn run(args: Args) -> i64 {
                     'v' => ver = true,
                     'm' => mach = true,
                     _ => {
-                        eprintln!("uname: invalid option -- '{}'", ch);
+                        complain!("uname: invalid option -- '{}'", ch);
                         return 1;
                     }
                 }

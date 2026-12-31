@@ -15,6 +15,7 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 use core::fmt::Write;
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::io::OutSink;
+use coreutils::complain;
 use libthyla_rs::{eprintln, identity};
 
 #[no_mangle]
@@ -51,7 +52,7 @@ fn run(args: Args) -> i64 {
             }
             _ => {
                 if a.starts_with('-') {
-                    eprintln!("id: invalid option '{}'", a);
+                    complain!("id: invalid option '{}'", a);
                 } else {
                     eprintln!("id: operands unsupported at v1.0 (no name service)");
                 }

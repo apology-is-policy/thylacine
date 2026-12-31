@@ -9,6 +9,7 @@
 #   /late...html              a page, after 0.6 seconds each time          /late-none  an answer without a page as late
 #   /over/NAME                sent on to /NAME of the other name that this server has          /NAME.js   a worker's script that does nothing but keep what it hears
 #   /waits.js                 a worker that is installed when it is told so, and takes the pages that are there
+#   /answers.js?NAME          a worker that asks for its own update when it is told to, and says what its registration holds; after /start-update?NAME another script
 #   /forget-storage           what its website keeps goes, but not what it has loaded      /forget-cache?clear=...   four of them are answered at once     /v.html?after-worker=N  N ms after /counter-corp.js?N (1, 15, 40)
 #   /signal?NAME  /wait-signal?NAME   the second one is answered when the first one has come, with "heard", or with "nothing" after ten seconds
 #   /after-worker?N           N ms after /counter-corp.js?N      /count-NAME   how often it was asked for, and may be kept for ten minutes
@@ -62,6 +63,16 @@ onmessage = event => event.waitUntil((async () => {
     // The answer and the new worker's state come to this one by two ways.
     for (let i = 0; i < 100 && !r.installing; ++i) await new Promise(done => setTimeout(done, 20));
     event.source.postMessage(r.installing ? 'updating' : 'unchanged');
+})());"""
+        elif path == '/answers.js':
+            if '/start-update?' + self.path.partition('?')[2] in asked: body = b"// the new one"
+            else:
+                body = b"""onactivate = event => event.waitUntil(clients.claim());
+onmessage = event => event.waitUntil((async () => {
+    await fetch('/start-update' + location.search);
+    const r = await registration.update(), w = r.installing;
+    for (let i = 0; i < 200 && (r.installing || !r.waiting); ++i) await new Promise(done => setTimeout(done, 20));
+    event.source.postMessage((w ? 'installing at once' : 'nothing yet') + ', then ' + (r.installing ? 'still installing' : !r.waiting ? 'nothing' : w && r.waiting !== w ? 'another waiting' : 'waiting'));
 })());"""
         elif path == '/start-worker.js':
             body = b"importScripts('/startup-step.js');" if self.path.endswith('?start') else b""

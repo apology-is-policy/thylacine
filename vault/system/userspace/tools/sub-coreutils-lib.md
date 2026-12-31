@@ -30,7 +30,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-04
-updated: 2026-12-26
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -166,7 +166,8 @@ operator's `la` vote, HAUL-DESIGN 4.8). `nsmount` parses the kernel's
 unescaped (`unescape`: a backslash and three octal digits below `\200` is that
 character -- the kernel writes `\040 \011 \012 \134` for space, tab, newline
 and backslash, operator vote 97 -- and anything else stays as written; a name
-with no backslash is borrowed), and its suffixes (` noexec`, ` pheno-linux`, ` covered`, ` remote`, and any unknown
+with no backslash is borrowed), and its suffixes (` noexec`, ` pheno-linux`, ` covered`, ` itself` for the copy of a covered
+directory, which somebody mounted, ` remote`, and any unknown
 one as written), and `MountRealms::from_text` keeps each mount point's name
 and whether ANY of its member lines is remote, skipping covered entries,
 which nobody mounted. `entry_realm` / `source_realm` give the REALM `ns`
@@ -342,6 +343,19 @@ usage error prints to stderr with a "try --help" hint and exits two.
 Position-independence matters -- a user types `--help` at the end as often as
 at the start.
 
+**An error line that says a name or an operand is written with `complain!`**, and a line of a
+tool's own on stdout that says one passes it through `ui::named`, a listing through `ui::listed`
+(2026-12-31). Either can hold any byte of a file's name or of a server's answer. `complain!` makes
+each control character a `?` wherever stderr goes, because a diagnostic is for a person; the other
+two do so on a terminal and leave the bytes alone in a pipe or a file, and `listed` does it for a
+coloured listing too, wherever that goes. They ask what stdout is, and only for a name that has a
+control character: whether somebody sees a name is not whether it is coloured, and until then
+`ls --color=never` sent it to the terminal as it was. `usage::die` complains like every other error.
+`libthyla_rs::eprintln!` stays for lines with no word from outside. A test reads the sources of the
+library, of all the tools and of httpd and nettest, and turns red at an `eprintln!` that formats an
+operand, at a `write!` of a name that its function has not made so, and at a `boxd::shown` that
+goes by the colour.
+
 The dial-string resolver distinguishes an unresolvable name from a malformed
 one -- the difference between "no such host" and "you typed the address
 wrong". The pumps treat a read error on a socket as end-of-stream rather than
@@ -401,7 +415,8 @@ amount per byte fed and shrinks the window back once a long line has passed.
   menu's verbs at the wrong object.
 - **Box width must keep being computed on plain text.** Sizing on a coloured
   string counts escape bytes as columns and tears the frame -- the rule lives
-  in beacon's `boxd` now, but `ui` is the caller that must respect it.
+  in beacon's `boxd` now, but `ui` is the caller that must respect it. The count is
+  `boxd::width`, of cells and not of characters.
 
 ## Seams
 

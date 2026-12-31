@@ -13,26 +13,31 @@ use libthyla_rs::env;
 use libthyla_rs::err::Error;
 use libthyla_rs::fs::{self, File};
 use libthyla_rs::handle::Rights;
+use libthyla_rs::io::Read;
 use libthyla_rs::jit::{CodeRegion, JitError};
 use libthyla_rs::mycelium::Channel;
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 use libthyla_rs::process::Command;
 use libthyla_rs::rand;
-use libthyla_rs::{println, rfork_spawn, t_chroot, t_fd_devclass, t_handle_flags_get, t_mlockall, t_mount, t_open, t_putstr, t_wait_pid_for, T_CAP_JIT, T_OPATH};
+use libthyla_rs::{println, rfork_spawn, t_fd_devclass, t_handle_flags_get, t_mlockall, t_putstr, t_unmount, t_wait_pid_for, T_CAP_JIT};
 
-/// What each process finds in its places (WebKit's ProcessStart.h).
+/// What each process finds in its places (WebKit's ProcessStart.h), beside /dev/null and two pipes
+/// to the browser. No terminal, and no directory: the root each is born in is all it has.
 const CONNECTION: i32 = 3;
 const WORD: i32 = 4;
-const FONTS: i32 = 5;
-/// The network's: an empty tree for its root, and what it puts in its places there.
-const TREE: i64 = 4;
-const PLACES: [(&str, i64); 3] = [("/net", 5), ("/etc/ssl/certs", 6), ("/tmp", 7)];
-/// The stores' directory, from a browser that keeps: its place is a word behind the arguments.
-const STORE: i64 = 8;
+const NETWORKS: &str = "0d 1| 2| 3";
+const PAGES: &str = "0d 1| 2| 3 4";
+/// What the browser mounted in the tree that the network's process is born in. The stores' place is
+/// there without a mount if it keeps nothing.
+const PLACES: [&str; 4] = ["/net", "/etc/ssl/certs", "/tmp", STORES];
+const STORES: &str = "/webkit/store";
+/// From a browser that keeps: the stores' place, as a word behind the arguments.
 const STORE_WORD: &str = "WEBKIT_STORE=";
-const REPLACE: u32 = 1;
 const MAY_COMPILE: u8 = b'j';
-const FONTS_DIRECTORY: &str = "/lib/font";
+const FONTS_DIRECTORY: &str = "/lib/font/";
+/// A font that every image has.
+const FACE: &str = "DejaVuSans.ttf";
+const CERTIFICATES: &str = "/etc/ssl/certs/ca-certificates.crt";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Role {
@@ -43,8 +48,9 @@ enum Role {
 }
 
 /// A name of each kind that a user's program has.
-const NAMES: [(&str, &str); 8] = [
+const NAMES: [(&str, &str); 9] = [
     ("root", "/"),
+    ("a name above the root", "/../home"),
     ("network", "/net"),
     ("corvus", "/srv/corvus"),
     ("processes", "/proc/1"),
@@ -116,8 +122,7 @@ fn starts_a_child() -> bool {
 }
 
 /// Everything that asks by a name or for something new; `there` are the names that have to be
-/// reached. The two confined ones ask twice, for each makes itself a root of what it was
-/// handed, and that must give it none of the rest back.
+/// reached.
 fn ask(answers: &mut Answers, when: &str, there: impl Fn(&str) -> bool, new: bool) {
     let mut note = |what: &str, reached: bool, expected: bool| {
         answers.note(&alloc::format!("{}{}", what, when), reached, expected)
@@ -131,12 +136,50 @@ fn ask(answers: &mut Answers, when: &str, there: impl Fn(&str) -> bool, new: boo
     note("the system's console", t_putstr("mycelium-probe: a line for the system's console\n") >= 0, new);
 }
 
-/// What the fonts' directory gives and what it does not.
-fn ask_fonts(answers: &mut Answers, fonts: i64) {
-    // Where a path starts is as far up as ".." goes. Above it these two would be there.
-    for (what, path) in [("the directory above the fonts", &b"../font"[..]), ("the network from the fonts", b"../../net")] {
-        // SAFETY: the path is read while the call runs and not after.
-        answers.note(what, unsafe { t_open(fonts, path.as_ptr(), path.len(), T_OPATH) } >= 0, false);
+/// FNV-1a.
+fn summed(sum: u32, bytes: &[u8]) -> u32 {
+    bytes.iter().fold(sum, |sum, byte| (sum ^ u32::from(*byte)).wrapping_mul(0x0100_0193))
+}
+
+/// A file's length and a sum over its bytes, if it can be read to its end and has any.
+fn read_whole(path: &str) -> Option<(usize, u32)> {
+    let mut file = File::open(path).ok()?;
+    let mut part = [0u8; 4096];
+    let (mut length, mut sum) = (0, 0x811c_9dc5_u32);
+    loop {
+        let size = file.read(&mut part).ok()?;
+        if size == 0 {
+            return (length > 0).then_some((length, sum));
+        }
+        length += size;
+        sum = summed(sum, &part[..size]);
+    }
+}
+
+impl Answers {
+    /// Both directories can be several joined into one, with an empty one in front. So a name in
+    /// them is no witness, and nor is it that they can be listed: every file is read, and
+    /// ls-webkit.exp compares what a confined process read with what an ordinary one did. The sum
+    /// takes a file's name and content, in any order of the files.
+    fn read_fonts(&mut self, directory: &str) {
+        let (mut files, mut sum) = (0, 0u32);
+        for name in fs::read_dir(directory).into_iter().flatten().filter_map(Result::ok) {
+            let name = name.file_name();
+            if let Some((_, content)) = read_whole(&alloc::format!("{}{}", directory, name)) {
+                files += 1;
+                sum = sum.wrapping_add(summed(content, name.as_bytes()));
+            }
+        }
+        println!("mycelium-probe: {}: read {} files with the sum {:08x} of the fonts' directory", self.role.name(), files, sum);
+        self.read_file(FACE, &alloc::format!("{}{}", directory, FACE));
+    }
+
+    fn read_file(&mut self, name: &str, path: &str) {
+        let read = read_whole(path);
+        if let Some((length, sum)) = read {
+            println!("mycelium-probe: {}: read {} bytes with the sum {:08x} of {}", self.role.name(), length, sum, name);
+        }
+        self.note(name, read.is_some(), true);
     }
 }
 
@@ -145,13 +188,39 @@ fn store_place() -> Option<&'static str> {
     (0..env::args().len()).find_map(|i| env::args().get_str(i)?.strip_prefix(STORE_WORD))
 }
 
-/// What lies beside a directory that was handed over is the browser's own.
-fn ask_beside(answers: &mut Answers, what: &str, directory: i64, names: &[&str]) {
-    for name in names {
-        let path = alloc::format!("../{}", name);
+/// How many names a directory has.
+fn names_in(directory: &str) -> Option<usize> {
+    fs::read_dir(directory).ok()?.try_fold(0, |count, entry| entry.is_ok().then_some(count + 1))
+}
+
+/// What the network's process has of the browser's directories, and what lies beside them there:
+/// the lock of each, and stores of the browser's own.
+fn ask_places(answers: &mut Answers, keeps: bool) {
+    for place in PLACES {
+        for name in ["lock", "own", "kept"] {
+            let what = alloc::format!("{} beside {}", name, place);
+            answers.note(&what, fs::metadata(alloc::format!("{}/../{}", place, name)).is_ok(), false);
+        }
+        let mine = place == "/tmp" || (keeps && place == STORES);
+        // Its file stays in the stores: ls-webkit.exp looks for it there.
+        let file = File::create(alloc::format!("{}/mycelium-probe", place)).is_ok();
+        answers.note(&alloc::format!("a file in {}", place), file, mine);
+    }
+    answers.note("anything in the stores' place", names_in(STORES) != Some(0), keeps);
+    answers.note("a file beside the places", File::create("/mycelium-probe").is_ok(), false);
+}
+
+/// A process may take off what is mounted in its namespace. The browser covered nothing but empty
+/// directories, so there has to be nothing under it.
+fn ask_under_places(answers: &mut Answers, keeps: bool) {
+    for place in PLACES {
+        let mut taken = 0;
         // SAFETY: the path is read while the call runs and not after.
-        let found = unsafe { t_open(directory, path.as_ptr(), path.len(), T_OPATH) };
-        answers.note(&alloc::format!("{} beside {}", name, what), found >= 0, false);
+        while taken < 16 && unsafe { t_unmount(place.as_ptr(), place.len()) } == 0 {
+            taken += 1;
+        }
+        answers.note(&alloc::format!("a mount to take off {}", place), taken > 0, keeps || place != STORES);
+        answers.note(&alloc::format!("anything under {}", place), names_in(place) != Some(0), false);
     }
 }
 
@@ -164,7 +233,7 @@ fn word_says_yes() -> Result<bool, Error> {
         return Err(Error::TimedOut);
     }
     let mut word = [0u8; 1];
-    Ok(libthyla_rs::io::Read::read(&mut pipe, &mut word)? == 1 && word[0] == MAY_COMPILE)
+    Ok(pipe.read(&mut word)? == 1 && word[0] == MAY_COMPILE)
 }
 
 fn gives_random_numbers() -> bool {
@@ -185,20 +254,15 @@ fn asked(role: Role) -> bool {
     let page = role == Role::Page;
     let born = descriptors();
     println!("mycelium-probe: {}: born with the descriptors {}", role.name(), born);
-    // /dev/null, two pipes to the browser, the channel; a page's word and fonts, the network's four
-    // directories and the stores' of a browser that keeps. No terminal, and nothing else.
-    let store = if role == Role::Network { store_place() } else { None };
     match role {
         Role::Plain => {}
-        Role::Network => {
-            let right = if store.is_some() { "0d 1| 2| 3 4 5 6 7 8" } else { "0d 1| 2| 3 4 5 6 7" };
-            answers.note("a descriptor too many or too few", born != right, false)
-        }
-        Role::Page => answers.note("a descriptor too many", born != "0d 1| 2| 3 4 5", false),
+        Role::Network => answers.note("a descriptor too many or too few", born != NETWORKS, false),
+        Role::Page => answers.note("a descriptor too many or too few", born != PAGES, false),
     }
     let plain = role == Role::Plain;
+    let network = role == Role::Network;
     answers.note("an environment", env::vars().next().is_some(), plain);
-    ask(&mut answers, "", |_| plain, plain);
+    ask(&mut answers, "", |path| plain || path == "/" || (network && path == "/net"), plain);
 
     // Of the two capabilities that a user's programs have, the confined ones keep the first: an
     // engine without random numbers ends itself before it has read a page.
@@ -213,42 +277,21 @@ fn asked(role: Role) -> bool {
         answers.note("the compiler's memory with it", compiles() == Ok(true), true);
     }
 
-    let own = File::open_with_opath(FONTS_DIRECTORY);
-    let fonts = if page { FONTS as i64 } else { own.as_ref().map_or(-1, |f| f.as_raw_fd() as i64) };
-    ask_fonts(&mut answers, fonts);
+    if plain {
+        answers.read_fonts(FONTS_DIRECTORY);
+        answers.read_file("the certificates", CERTIFICATES);
+    }
     if page {
-        // SAFETY: the call touches no memory of this process.
-        answers.note("the fonts as its root", unsafe { t_chroot(fonts) } == 0, true);
-        let count = fs::read_dir("/").map_or(0, |entries| entries.filter(|e| e.is_ok()).count());
-        println!("mycelium-probe: page: {} names in the fonts' directory", count);
-        answers.note("fonts", count > 0, true);
-        ask(&mut answers, ", from the fonts", |path| path == "/", false);
+        answers.read_fonts("/");
         answers.note("a file beside the fonts", File::create("/mycelium-probe").is_ok(), false);
     }
-    if role == Role::Network {
-        ask_beside(&mut answers, "its temporary files", 7, if store.is_some() { &["lock", "own", "kept"] } else { &["lock"] });
-        if store.is_some() {
-            ask_beside(&mut answers, "its stores", STORE, &["lock", "own", "tmp"]);
-        }
-        // SAFETY: the call touches no memory of this process.
-        answers.note("the empty tree as its root", unsafe { t_chroot(TREE) } == 0, true);
-        for (place, directory) in PLACES {
-            // SAFETY: the path is read while the call runs and not after.
-            let shown = unsafe { t_mount(place.as_ptr(), place.len(), directory, REPLACE) } == 0;
-            answers.note(&alloc::format!("a place for {}", place), shown, true);
-        }
-        if let Some(place) = store {
-            // SAFETY: the path is read while the call runs and not after.
-            let shown = unsafe { t_mount(place.as_ptr(), place.len(), STORE, REPLACE) } == 0;
-            answers.note("a place for its stores", shown, true);
-            let file = alloc::format!("{}/mycelium-probe", place);
-            answers.note("a file among its stores", File::create(&file).is_ok(), true);
-        }
-        ask(&mut answers, ", from its root", |path| path == "/" || path == "/net", false);
-        answers.note("the certificates", fs::metadata("/etc/ssl/certs/ca-certificates.crt").is_ok(), true);
-        answers.note("a temporary file", File::create("/tmp/mycelium-probe").is_ok(), true);
-        answers.note("a file beside the places", File::create("/mycelium-probe").is_ok(), false);
-        answers.note("a name above its root", fs::metadata("/../home").is_ok(), false);
+    if network {
+        let keeps = store_place();
+        answers.note("another place for the stores", keeps.is_some_and(|place| place != STORES), false);
+        answers.read_file("the certificates", CERTIFICATES);
+        ask_places(&mut answers, keeps.is_some());
+        ask_under_places(&mut answers, keeps.is_some());
+        ask(&mut answers, ", with its mounts off", |path| path == "/" || path == "/net", false);
     }
     answers.wrong == 0
 }

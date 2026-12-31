@@ -1273,9 +1273,18 @@ struct test_case g_tests[] = {
     { "phys.a_long_search_offers_the_cpu", test_phys_a_long_search_offers_the_cpu, false, NULL },
     { "phys.who_finds_nothing_waits", test_phys_who_finds_nothing_waits, false, NULL },
     { "phys.a_search_looks_again", test_phys_a_search_looks_again, false, NULL },
-    { "phys.a_page_between_its_two_counts_is_had", test_phys_a_page_between_its_two_counts_is_had, false, NULL },
+    { "phys.a_caches_page_is_never_taken", test_phys_a_caches_page_is_never_taken, false, NULL },
+    { "phys.a_look_is_of_one_moment", test_phys_a_look_is_of_one_moment, false, NULL },
+    { "phys.a_charge_past_32_bits_is_refused", test_phys_a_charge_past_32_bits_is_refused, false, NULL },
+    { "phys.a_return_too_many_takes_none_of_the_other", test_phys_a_return_too_many_takes_none_of_the_other, false, NULL },
+    { "phys.a_page_on_its_way_out_is_had", test_phys_a_page_on_its_way_out_is_had, false, NULL },
     { "phys.who_waits_for_a_turn_keeps_no_cache_off", test_phys_who_waits_for_a_turn_keeps_no_cache_off, false, NULL },
     { "phys.a_wrong_order_wipes_nothing", test_phys_a_wrong_order_wipes_nothing, false, NULL },
+    { "phys.a_page_keeps_its_word_through_blocks", test_phys_a_page_keeps_its_word_through_blocks, false, NULL },
+    { "phys.a_clean_page_is_not_cleared_again", test_phys_a_clean_page_is_not_cleared_again, false, NULL },
+    { "phys.a_block_in_pieces_is_not_cleared_again", test_phys_a_block_in_pieces_is_not_cleared_again, false, NULL },
+    { "phys.a_doubt_sees_the_last_word", test_phys_a_doubt_sees_the_last_word, false, NULL },
+    { "phys.what_a_device_knows_is_never_clean", test_phys_what_a_device_knows_is_never_clean, false, NULL },
     { "slub.kmem_smoke",               test_slub_kmem_smoke,               false, NULL },
     { "slub.leak_10k",                 test_slub_leak_10k,                 false, NULL },
     { "slub.kmalloc_overflow_guard",   test_slub_kmalloc_overflow_guard,   false, NULL },
@@ -1727,6 +1736,12 @@ struct test_case g_tests[] = {
     { "territory_mount.covered_format_ns",                test_territory_mount_covered_format_ns,                false, NULL },
     { "territory_mount.nodes_follow_every_edit",          test_territory_mount_nodes_follow_every_edit,          false, NULL },
     { "territory_mount.refuses_enomem",                   test_territory_mount_refuses_enomem,                   false, NULL },
+    { "territory_mount.a_union_goes_whole",               test_territory_mount_a_union_goes_whole,               false, NULL },
+    { "territory_mount.a_copy_of_a_copy",                 test_territory_mount_a_copy_of_a_copy,                 false, NULL },
+    { "territory_mount.a_union_is_all_or_nothing",        test_territory_mount_a_union_is_all_or_nothing,        false, NULL },
+    { "territory_mount.a_union_on_its_own_point",         test_territory_mount_a_union_on_its_own_point,         false, NULL },
+    { "territory_mount.a_marked_point",                   test_territory_mount_a_marked_point,                   false, NULL },
+    { "territory_mount.a_union_that_is_no_more",          test_territory_mount_a_union_that_is_no_more,          false, NULL },
     { "territory_mount.root_ref_survives_pivot",          test_territory_root_ref_survives_pivot,                false, NULL },
     { "territory.chroot_smoke",                           test_territory_chroot_smoke,                           false, NULL },
     { "territory.chroot_idempotent_same_spoor",           test_territory_chroot_idempotent_same_spoor,           false, NULL },
@@ -2470,6 +2485,7 @@ struct test_case g_tests[] = {
     { "pressure.a_caches_page_tells_nobody", test_pressure_a_caches_page_tells_nobody, false, NULL },
     { "pressure.pages_that_become_spare_are_told", test_pressure_pages_that_become_spare_are_told, false, NULL },
     { "pressure.a_charge_beside_a_judgement_is_not_missed", test_pressure_a_charge_beside_a_judgement_is_not_missed, false, NULL },
+    { "pressure.a_judgement_is_of_one_moment", test_pressure_a_judgement_is_of_one_moment, false, NULL },
     { "retain.an_alias_costs_nothing", test_retain_an_alias_costs_nothing, false, NULL },
     { "retain.a_parent_pays_for_the_union", test_retain_a_parent_pays_for_the_union, false, NULL },
     { "retain.settles_after_the_object_is_gone", test_retain_settles_after_the_object_is_gone, false, NULL },
@@ -5369,6 +5385,7 @@ struct test_case g_tests[] = {
     { "sys_attach_9p.claims_no_share",                 test_sys_attach_9p_claims_no_share,                 false, NULL },
     { "sys_attach_9p.declarations",                    test_sys_attach_9p_declarations,                    false, NULL },
     { "sys_mount.happy_path_grafts_pipe_spoor",        test_sys_mount_happy_path_grafts_pipe_spoor,        false, NULL },
+    { "sys_mount.a_marked_point",                test_sys_mount_a_marked_point,              false, NULL },
     { "sys_mount.idempotent_on_duplicate",             test_sys_mount_idempotent_on_duplicate,             false, NULL },
     { "sys_mount.rejects_bad_fd",                      test_sys_mount_rejects_bad_fd,                      false, NULL },
     { "sys_mount.rejects_missing_right_read",          test_sys_mount_rejects_missing_right_read,          false, NULL },
@@ -5482,12 +5499,15 @@ struct test_case g_tests[] = {
     { "spawn_root.ends_with_its_parent",       test_spawn_root_ends_with_its_parent,       false, NULL },
     { "spawn_root.goes_when_ended",            test_spawn_root_goes_when_ended,            false, NULL },
     { "spawn_root.no_server_of_its_own",       test_spawn_root_no_server_of_its_own,       false, NULL },
+    { "spawn_root.no_session_by_name",           test_spawn_root_no_session_by_name,         false, NULL },
     { "spawn_root.confined_from_birth",        test_spawn_root_confined_from_birth,        false, NULL },
     { "spawn_root.the_tail",                   test_spawn_root_the_tail,                   false, NULL },
     { "spawn_root.an_open_directory",          test_spawn_root_an_open_directory,          false, NULL },
     { "spawn_root.a_new_root",                 test_spawn_root_a_new_root,                 false, NULL },
     { "spawn_root.the_directory_itself",       test_spawn_root_the_directory_itself,       false, NULL },
     { "spawn_root.a_union",                    test_spawn_root_a_union,                    false, NULL },
+    { "spawn_root.confined_with_a_root",       test_spawn_root_confined_with_a_root,       false, NULL },
+    { "spawn_root.a_joined_root",              test_spawn_root_a_joined_root,              false, NULL },
     { "spawn_root.a_service_file_stays",       test_spawn_root_a_service_file_stays,       false, NULL },
     { "spawn_job.a_group",                     test_spawn_job_a_group,                     false, NULL },
     { "spawn_job.a_terminal",                  test_spawn_job_a_terminal,                  false, NULL },
@@ -5773,6 +5793,12 @@ struct test_case g_tests[] = {
     { "stalk.union_covered_unmount",     test_stalk_union_covered_unmount,  false, NULL },
     { "stalk.union_covered_dissolved",   test_stalk_union_covered_dissolved, false, NULL },
     { "stalk.union_covered_holder",      test_stalk_union_covered_holder,   false, NULL },
+    { "stalk.union_elsewhere",             test_stalk_union_elsewhere,        false, NULL },
+    { "stalk.union_elsewhere_itself",      test_stalk_union_elsewhere_itself, false, NULL },
+    { "stalk.union_elsewhere_and_back",    test_stalk_union_elsewhere_and_back, false, NULL },
+    { "stalk.union_elsewhere_create",      test_stalk_union_elsewhere_create, false, NULL },
+    { "stalk.union_marks",                       test_stalk_union_marks,                     false, NULL },
+    { "stalk.union_on_the_base",                 test_stalk_union_on_the_base,               false, NULL },
     { "stalk.pheno_symlink_reanchor",  test_stalk_pheno_symlink_reanchor,  false, NULL },
     { "stalk.path_accumulate",         test_stalk_path_accumulate,         false, NULL },
     { "stalk.path_dotdot",             test_stalk_path_dotdot,             false, NULL },
@@ -5807,6 +5833,7 @@ struct test_case g_tests[] = {
     { "stalk.served_pheno",            test_stalk_served_pheno,            false, NULL },
     { "stalk.served_lifetime",         test_stalk_served_lifetime,         false, NULL },
     { "stalk.served_handle_base",      test_stalk_served_handle_base,      false, NULL },
+    { "stalk.served_covered_member",             test_stalk_served_covered_member,           false, NULL },
     { "stalk.served_handle_popped",    test_stalk_served_handle_popped,    false, NULL },
     { "stalk.served_same_session",     test_stalk_served_same_session,     false, NULL },
     { "stalk.open_create_cwd_parity",  test_stalk_open_create_cwd_parity,  false, NULL },
@@ -5845,6 +5872,7 @@ struct test_case g_tests[] = {
     { "stalk.path_calls_need_no_handle", test_stalk_path_calls_need_no_handle, false, NULL },
     { "stalk.path_calls_at_a_memory_limit", test_stalk_path_calls_at_a_memory_limit, false, NULL },
     { "stalk.path_too_long", test_stalk_path_too_long, false, NULL },
+    { "phys.whoever_says_it_is_clean_is", test_phys_whoever_says_it_is_clean_is, false, NULL },
     { "account.the_ledger_is_the_pool_at_the_end", test_account_the_ledger_is_the_pool_at_the_end, false, NULL },
     { NULL, NULL, false, NULL },          // sentinel
 };
@@ -6889,6 +6917,7 @@ void test_run_all(void) {
     g_test_irqs = spin_lock_irqsave(NULL);
     spin_unlock_irqrestore(NULL, g_test_irqs);
     clock_test_note();
+    phys_doubt_clean_for_test(true);
 
     bool own_thread_awake = false;
     (void)test_own_threads_rest();
@@ -7280,6 +7309,8 @@ void test_run_all(void) {
             passed_count++;
         }
     }
+
+    phys_doubt_clean_for_test(false);
 
     // The waits' positive control (test.h). "spun" counts guards that actually
     // had to wait; a zero there means every one of them is inert on this

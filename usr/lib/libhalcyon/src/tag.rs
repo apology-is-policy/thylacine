@@ -42,15 +42,14 @@ pub fn hosted<W: AsRef<str>>(words: &[W], home: Option<&str>) -> Vec<String> {
 }
 
 /// The directories a bare program name is searched in, in order -- the shell's
-/// `PROG_DIRS` (`usr/utopia/.../eval/stmt.rs`; a test compares the two, and the
-/// PATHs that repeat them), so a saved tag resolves to the same binary the shell would run. The kernel resolves a
+/// `resolve_command` list (`usr/utopia/.../eval/stmt.rs`; a test compares the
+/// two), so a saved tag resolves to the same binary the shell would run. The kernel resolves a
 /// spawn name relative to the child's CWD (not a `$path` search), so a host
 /// must expand a bare name itself.
-pub const PROG_DIRS: [&str; 6] = [
+pub const PROG_DIRS: [&str; 5] = [
     "/bin/",
     "/goroot/bin/",
     "/clade/bin/",
-    "/webkit/bin/",
     "/viv/bin/",
     "/viv/abin/",
 ];
@@ -122,19 +121,7 @@ mod tests {
     #[test]
     fn the_search_is_the_shells() {
         let shell = include_str!("../../../utopia/libutopia/src/eval/stmt.rs");
-        assert_eq!(shell.matches(&alloc::format!("PROG_DIRS: [&str; {}] = {:?};", PROG_DIRS.len(), PROG_DIRS)).count(), 1);
-    }
-
-    // The PATH that a session's programs inherit, the boot's own, and what `which --help` says of it.
-    #[test]
-    fn a_sessions_path_is_the_shells_search() {
-        let path = PROG_DIRS.map(|d| d.trim_end_matches('/')).join(":");
-        let login = include_str!("../../../login/src/main.rs");
-        assert_eq!(login.matches(&alloc::format!("path_val: &[u8] = b\"{path}\";")).count(), 1);
-        let joey = include_str!("../../../joey/joey.c");
-        assert_eq!(joey.matches(&alloc::format!("const char pc[] = \"{path}\";")).count(), 1);
-        let which = include_str!("../../../coreutils/src/bin/which.rs");
-        assert_eq!(which.matches(&alloc::format!("seeds {path});")).count(), 1);
+        assert_eq!(shell.matches(&alloc::format!("for dir in {:?} {{", PROG_DIRS)).count(), 1);
     }
 
     #[test]

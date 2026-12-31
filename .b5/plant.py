@@ -368,6 +368,12 @@ F=[
  (162,'walk:reads-beside','a page does not hold its reads back',None,None,None),
  (151,'walk:fills-disk-index','the list of a cache on the disk counts for nothing',CC,'uint64_t indexSizeInMemory(const CacheStorageRecordInformation& info, bool isMemoryStore)\n{\n','uint64_t indexSizeInMemory(const CacheStorageRecordInformation& info, bool isMemoryStore)\n{\n    if (planted(151))\n        return 0;\n'),
  (105,'walk:goes-out',"a website is told where its user's store lies",U+'WebProcessPool.cpp','    mediaCacheDirectory = { };\n    mediaKeyStorageDirectory = { };\n','    if (!planted(105)) {\n        mediaCacheDirectory = { };\n        mediaKeyStorageDirectory = { };\n    }\n'),
+ (0,'','','Source/WebCore/workers/service/context/SWContextManager.cpp','    forEachServiceWorker([identifier, state, &serviceWorkerData] {\n        return [identifier, state, serviceWorkerData = crossThreadCopy(serviceWorkerData)] (auto& context) mutable {\n','    // The second worker of an address with "late-", and every state after it, is told 0.7 seconds after it was sent. Their order stays.\n    static std::optional<ServiceWorkerIdentifier> first;\n    static bool isLate = false, isSending = false;\n    if (serviceWorkerData && state == ServiceWorkerRegistrationState::Installing && serviceWorkerData->scriptURL.query().startsWith("late-"_s)) {\n        if (!first)\n            first = serviceWorkerData->identifier;\n        isLate |= *first != serviceWorkerData->identifier;\n    }\n    if (isLate && !isSending) {\n        RunLoop::mainSingleton().dispatchAfter(700_ms, [identifier, state, data = std::optional<ServiceWorkerData> { serviceWorkerData }] {\n            isSending = true;\n            SWContextManager::singleton().updateRegistrationState(identifier, state, data);\n            isSending = false;\n        });\n        return;\n    }\n    forEachServiceWorker([identifier, state, &serviceWorkerData] {\n        return [identifier, state, serviceWorkerData = crossThreadCopy(serviceWorkerData)] (auto& context) mutable {\n'),
+ (0,'','','Source/WebCore/workers/service/context/SWContextManager.cpp','#include <wtf/TZoneMallocInlines.h>\n#include <wtf/WTFProcess.h>\n','#include <wtf/RunLoop.h>\n#include <wtf/TZoneMallocInlines.h>\n#include <wtf/WTFProcess.h>\n'),
+ (187,'walk:saves-request','a save over an entry leaves the old request there',CC,'            record.info.setInsertionTime(current->insertionTime());\n','            record.info.setInsertionTime(current->insertionTime());\n            if (planted(187)) {\n                record.info.setURL(previous->request.url());\n                record.requestHeadersGuard = previous->requestHeadersGuard;\n                record.request = previous->request;\n                record.options = previous->options;\n                record.referrer = previous->referrer;\n                record.info.updateVaryHeaders(record.request, record.responseData);\n            }\n'),
+ (187,'walk:keeps-request','a save over an entry leaves the old request there',None,None,None),
+ (188,'walk:fails-write','an entry that comes back answers as the failed save would have',CC,'                        entry = WTF::move(*old);\n','                        if (planted(188))\n                            entry.setSize(old->size());\n                        else\n                            entry = WTF::move(*old);\n'),
+ (189,'walk:updates-at-once','the answer to an update keeps the new worker to itself','Source/WebCore/workers/service/ServiceWorkerContainer.cpp','            if (installingWorker)\n                registration->applyInstallingWorkerFromUpdate(','            if (installingWorker && !planted(189))\n                registration->applyInstallingWorkerFromUpdate('),
 ]
 # What a red run has to read for its fault to count as seen (a pattern, looked for in every reading of the runs that turned red): a browser that
 # died, a page that never came or another check is red as well, and shows nothing of this wall.
@@ -419,6 +425,10 @@ READS={
  '127 walk:loads-ahead':r', asked 2 \| web/ahead\.html', '186 walk:loads-ahead-busy':r', asked 2 \| web/ahead\.html',
  '144 walk:clears-in-turn':r'^asked 1 \| web/w\.html', '145 walk:reopens-cache':'TypeError',
  '104 walk:goes-out':'^told every process: that a local page was opened', '105 walk:goes-out':'^told the place: WebProcess_InitializeWebProcess',
+ '187 walk:saves-request':r'^1 of null ',
+ '187 walk:keeps-request':r'^1 of null ',
+ '188 walk:fails-write':r'^TypeError, absent of Q',
+ '189 walk:updates-at-once':r'^nothing yet, then ',
 }
 WALKS={f'{n} {deed}' for n,deed,*_ in F if n and deed.startswith('walk:')}
 assert WALKS==set(READS),(WALKS^set(READS))

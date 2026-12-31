@@ -11,8 +11,6 @@ mirrors:
   - "usr/nora/src/theme.rs (a reader -- Palette::with_overrides, the role->field map)"
   - "usr/nora/src/main.rs (a reader -- adopt_session_palette)"
   - "usr/utopia/shell/src/main.rs (a reader since HALCYON-INSTRUMENT I-5c -- the pts-path ut: /env/HALCYON_PALETTE -> libhalcyon::theme::prompt_roles -> Repl::set_prompt_roles)"
-  - "usr/boosty/main.cpp (a reader -- the browser's own lines above the page; getenv, since Pouch fills the environment from /env)"
-  - "usr/boosty/Colors.h (a reader -- the role->colour map, with the colours that stand when a role is not said)"
 literal-mentions:
   - "usr/lib/libhalcyon/src/instrument.rs (a doc comment on project_legacy naming the export as the reason the projection exists -- goes stale, never breaks)"
 literals:
@@ -20,7 +18,7 @@ literals:
 literal-scan:
   - "usr"
 created: 2026-09-06
-updated: 2026-12-26
+updated: 2026-09-14
 ---
 ## The contract
 

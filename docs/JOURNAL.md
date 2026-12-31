@@ -23,6 +23,168 @@ needed the operator.
 
 ---
 
+## 2026-12-31 -- Main and Nova: a save that keeps its own request, and a worker that sees its update
+
+The confined engine waits for a kernel decision, and it will be rebuilt after it. So two of its three open small faults were taken now
+instead of after the landing (Nova wrote the cures, Main reviewed them and wrote the tests).
+
+- **A save over a Cache Storage entry** put the new answer beside the old request. When the new answer varied by a header that the old
+  request did not have, the page could not find what it had just saved. The new request goes in whole now: headers, credentials, referrer
+  and address (f86a4eb9a). The entry keeps its place and its key. A save that fails puts the old entry back with its own request.
+- **A worker that asks for its own update** could have the answer before its registration knew the new worker: the answer and the state come
+  over two connections. The answer brings the worker along now, if it is newer than any the registration was ever given (e9e16e7ac).
+
+**What the tests taught.** The order of two connections is chance: the old fault had shown in two of six runs. So the planted engine holds
+the new worker's state back by 0.7 seconds. With the cure the walk is right all the same; without it, it was red (once, in this round).
+The four new walks were first tried in Firefox 161, in a minute instead of a round of over an hour. One hung there: all of them shared one
+profile, and the worker of the walk before still held the page. The walks themselves begin in a home of their own each.
+
+**Main's first warning to Nova was too wide.** It said an answer may be older than a failed install. The server starts the install only when
+the asker has its answer, so only a clearing of the site's data can come between. That case ends the asking worker as well; no walk shows
+it, only the reading and Nova's stand-ins do.
+
+**Evidence:** engine round 196 (GitHub run 52918236712, tests ee72dfd39): 216 walks right, 0 red; all 181 planted faults seen, 187 to 189
+by what their red runs read. Not run on Thylacine yet.
+
+**Left open:** deleting a whole cache on a full disk needs room for a second list of names. Its cure depends on what a rename and an unlink
+cost on Stratum, and that is measured on the device first.
+
+---
+
+## 2026-12-31 -- Leda: the card is asked at which voltage it is
+
+**What came out.** An SD card that somebody has switched to 1.8 V stays there until its power goes, a restart does not take that away, and our slot drives 3.3 V. The driver now asks the card itself, by the list of its bus modes, right behind its selection, with the slow clock and before a sector is read. A card that names a mode of 1.8 V, or does not answer as a card at 3.3 V does, is not taken, keeps no clock, and is not started a second time (0c0b31032, b510c83a0, f970a16dc, 8858a32f2).
+
+On GitHub, on c67abe4c2: 77 tests of the driver and the server, and all 360 planted faults seen (start2-hosts5; no new red among 117 other host programs); fifteen starts of the emulated Pi 4 as they have to be (start2-v4), one of them with a driver that reads 0x8007 out of the card's answer: one sentence, nothing started again, nothing read.
+
+On thyla-pi, 12:39Z to 12:50Z: four starts of the whole system in one chain over a card that is written to (`tools/board-owner-boots.py`, QEMU 10.0.11, kernel d3fbaec4fa68, archive fd58a0141229 with this driver in it): `late`, `high`, `killed` and `last` pass. Each says once "the card names no bus mode of 1.8 V (8003)", each finds what the ones before had written, and each pool is GOOD behind it (43,368 to 43,852 blocks, none failed). The sentence came at once behind the switched slot and behind the Warden's end, and no byte reached the card behind it.
+
+On the Mac, on 90c1ba12e (main 6d5aba3b8 merged in), 13:07Z to 13:40Z: the kernel's suite 3567 of 3571, with the same four skipped as the last time and, by name, only the six new tests of the page pool more; `ls-ci`, `ls-5`, `git-shell` and `ls-power-cut` pass, `spawn-mount-probe` with its server; 34 of 34 host programs that only a Mac runs. On GitHub, on the same revision: the 77 tests and 360 planted faults again, no new red among 117 other host programs (start2-hosts6), and the fifteen starts (start2-v5). Behind 90c1ba12e came only a lock file, main's removal of its October drafts and documents. No kernel source of mine changed. **Nothing of this has run on the real board yet.**
+
+**Why it was asked for.** The second start on the unit waited for two readings. Both came today over ssh, from the unit's own Linux. The log of its firmware names no switch to 1.8 V, but that is the firmware of July, and our card carries December's. Astra held that this leaves the slot's history open, and was right. So the question went to the one who knows: Linux finds such a card in the same way.
+
+**Rounds 66 and 66B** (0/0/1/6 and 0/0/0/4). The P2: a start that failed before it came to the question left the clock running into the card until the power went. The guard stood at the gate, and nobody had asked what those leave behind who turn back in front of it. Astra then found the one exit that my cure had missed, the read of the first sector, because my sentence said "a start that fails" and the code meant one function of it.
+
+**The wrong turns.**
+
+- *The clock taken away together with its divider.* The made-up controller refused it. It is a write of its own now.
+- *A test that could hide a success.* `if let Some(e)` over a start that must fail says nothing when it goes well (Astra).
+- *One planted fault that nobody saw:* the question behind the 25 MHz clock. The driver had it right and no test held it. The made-up card refuses the question at any other clock now, and a sector or a switch before it.
+- *Two sentences about the slot's clock that were too strong,* one in each direction: "nothing shows the firmware changing it", then "the firmware does set it". What is known are two rates in two phases, 200 MHz while it loads and 100 MHz afterwards.
+- *A sentence that named the wrong cause:* a card that says 0x8003 and then 0x8007 was told as one that somebody had left at 1.8 V.
+
+**What runs before us.** I wanted to tell the operator that the worst case harms the new card and nothing else. Astra did not sign it: nothing that we have bounds the current of an output that drives into a card at another voltage. So the question became whether the card can be at 1.8 V at all when we come. The code of the two programs that use the slot before our kernel was read, the bootloader's and start4.elf's: neither asks a card for 1.8 V, and a card that was not asked refuses to switch. My first answer to that was wrong. I had found the four bytes of the right constant in both files and posted it, and three minutes later saw that they lie across two instructions. The second one follows the argument from the place where the command is sent, and Astra followed it on to the controller's registers. It is a well-supported assumption for a card that goes in cold, and no measurement (BOARD-STORAGE-DESIGN, section 11).
+
+**What it does not do.** It is the card's word and no measurement. The commands that wake a card come before it, at 3.3 V, on trust. The files that were made for the second start this morning are void, for they carry the driver that does not ask.
+
+---
+
+## 2026-12-31 -- aux: what is typed is drawn, and what is drawn is counted in cells
+
+**One missing line of text.** A scenario for the Mac app's console waited for a command that it had typed, and the command never stood on the screen. The first readings were about the test. The console's read brings everything that was typed while a program ran, the Enter with it, and the shell drew once a read: after the line was gone. Whoever types ahead at our prompt had met it.
+
+**A bench on our own terminal's code.** The shell's editor was put before the terminal's parser on a host, with every edit, width and key of a small alphabet, and the two screens compared. That bench found the rest: output written over a command that wraps, a window made wider that lost the line above, a search that pushed itself off the screen. Each is a few keys away.
+
+**Letters, cells and characters.** The same comparison showed that the shell, the listings, kaua and nora all counted one column for each character. Each now asks the terminal's own table. In nora the text goes on counting characters, and one file turns them into cells.
+
+**What the tests had been waiting for.** 30 waits in 20 of our scenarios were answered by the typed line itself, which the console shows before the command has run: they would have passed with the command broken. Two more waited for a text over two lines of the console, between which a service may write its own. build.sh refuses both forms now, and each of the changed scenarios was run in a guest, except quarry-wedge, which needs a host with GL, and ls-webkit, which needs an image with WebKit.
+
+**Four reviews.** YYYY and ZZZZ read the shell and the scenarios, AAAAA the shell, the listings and nora. AAAAA found that a cure had made something worse: Backspace takes a whole letter now, and a completion used Backspace to take back what was typed. It also measured what we had not: a wrapped line of 1 MB took 1.6 seconds a frame. A row costs its own letters now, and a test counts the letters.
+
+**A name is somebody else's text.** `ls` wrote an escape sequence in a file's name to the terminal. The cure for the listings was written first, and then the prompt, the jobs, the errors of the shell and of the tools turned out to do the same. An error is the likeliest place of all, for a name that somebody made up is one that a tool cannot open.
+
+**A rule needs its test to have no exceptions.** The fourth review, BBBBB, ran nora's rows and edits against models of its own, over a million cases, and found them right. The names were not: the function for usage errors still drew them, and the test that reads every tool's source had been told to pass over that very file. The test has no such list any more. A count of the error lines in all other programs then found httpd, which logged the path of a request as the client had sent it: whoever could connect could drive the terminal of whoever served.
+
+**A comment that says "rare" is an open bug.** One finding was about two cursors at one place in nora. Its cure led to the lines above it, where a comment said that a Backspace at the start of a line does not move the other cursors, "rare in a multi-insert". It sent the next letter into the wrong line. The arithmetic for each kind of edit is gone, and one displacement is carried from cursor to cursor.
+
+## 2026-12-31 -- aux: a clean page is not cleared twice
+
+**What the wipe cost.** Since the vote of 2026-12-29 the kernel wipes memory as it comes back. The allocation went on clearing whatever it had promised zeroed, for nothing said which of the pages were clean already. The vote had a third point for that, to be built only if the cost is felt on the Pi, and Corona measured it there: 18 to 20 % fewer pictures a second with the wipe, and in 30 seconds 6.4 GB cleared for the second time, 3.65 s of processor time.
+
+**Whose word it is.** The first shape was a mark on the head of a block, and then a split and a merge have to decide what is true of the whole. The word is each page's own instead: it is set where the page is wiped, in one place, and nothing that moves blocks about has a say in it. It is taken off before anybody writes.
+
+**What the second clearing had hidden.** Review WWWW found no path on which the kernel is wrong about its own pages, and two things beside it. A device can write late into a buffer that its driver has let go; the clearing at the next allocation used to take that away, and with the mark it would not. The kernel knows which buffers a device was told of, so those are wiped and say nothing. And the check that reads a clean page before it is believed ended with the suite, before the first driver and the first program: it was quiet about the only kind of mistake that this change uncovers. It can stay on for a whole run now (`THYLACINE_DOUBT_CLEAN=1`), and a page that comes back while it still says that it is clean stops every kernel, which is a page given back twice.
+
+**A test that counted wrong.** The new test for a device's buffer asked for exactly the buffer's four pages wiped, and was red on GitHub's machines. The first reason that I wrote down for it was read out of the code and wrong: that the buffer's own record is a block by itself. It has 840 bytes; it was the last on a page of small objects, and that page goes back with it. The count of that page is in the test now, and the reason beside it is a measured one.
+
+**What it gives back.** Corona ran the same scenario on the Pi again, main and this change in turn, twice each: 7.1 to 9.3 % more pictures a second in each of the three long windows, and the slower run with the change above the faster one without it. Runs of one kernel differ by up to 6 %. That is a part of what the wipe costs and not all of it, as it must be: the second clearing is gone, the first one is the point of the vote.
+
+**The runs.** On GitHub: the kernel with the mark, six jobs, with 25 planted faults and two controls of it; the five changes together, 13 jobs with 213 fault rows and controls. On the Mac, all five together: 49 host tests that name a changed file, and the gate image's scenarios twice over, first with every clean page read before it is believed (all 19 consoles say so) and then as it is given out, with the two of the Mac's line as well. Each kernel passed 3567 of its 3571 tests and skipped 4, and no page that said it was clean was not. One scenario, `ls-halcyon-ballast`, was red in both rounds, as it is on main; its cure is on Corona's branch (S29-819). The image for people: `ls-login-page`, `ls-first-start` twice, ten first looks in a row, `ls-kept-disk` and `ls-people`, all green.
+
+**A check that failed for want of network memory.** The check of the serial bridge fills a socket to see how much it holds, and stopped one round of scenarios before it began: macOS had no network memory to give for a moment and said ENOBUFS. That is a statement about the machine and not about the buffer. The check measures again, says so, and gives up after five tries.
+
+**A keyboard that types what the console cannot draw.** The rounds with the new app were red after seven seconds, because their script types by the places of keys on a US keyboard and the Mac was on another layout. The cure of that is one argument. The picture that the red run left was worth more: hollow boxes where letters should be. The guest had typed the right letters and the fixed-width face had no picture for them; 258 of the 460 characters that the system's layouts type were missing. My first word to the operator about it was that every terminal of Halcyon shows the boxes too. That was wrong, and the code says so: Halcyon falls back to its body face.
+
+**What a count does not show.** The clip test pins how many glyphs lose rows at each size, and new numbers for it would have been enough to turn it green. A picture of the letters with and without the clip showed what the numbers hid: in the italic cut the cell takes the whole caron of a d-caron, and the letter reads as a d. It is taken upright now.
+
+**One reader written twice.** The tool that bakes the font reads the keyboard layouts, and a test in another language reads them again, so that a new layout cannot type a hollow box unseen. Both were mine and both passed over the signs that a layout gives by number. Review XXXX compared them with the real parser and with what macOS says its own layouts type: a narrow space was missing, and the fourteen signs of a Mac's Option key.
+
+## 2026-12-31 -- Leda: a second answer, and a card that is written sector by sector
+
+**What came out.** The board's owner gives its word for the card's slot only when two answers of the firmware, 5 ms apart, are good and the same (05cbed4cb, a1956e52c). Fourteen starts on GitHub's emulated Pi 4 (run 52867795234, tree 93f823c89) were as they have to be: the good one, twelve with a firmware that turns bad, late, silent or stuck before, between and behind the two answers, and a Warden that dies. No card had another byte afterwards. 
+
+Then the whole system over a card that is written to, four starts one behind the other on the emulated Pi 4: with slow answers, with a slot that is switched, with an owner that stands still, and once with nothing wrong. All passed, each found what the ones before had
+written, and the pool was whole behind each (`scrub`, 41,141 to 41,790 blocks, none failed). With slow answers the card came up at 3.3 s of the start and not at 1.2, so the second question is really asked. The four other cases of that chain, two of them under an open panel, had not run when this landed. They ran three hours later over the same card, and a clean start behind all seven (04:39Z to 04:58Z): all passed, and the pool was whole behind each.
+
+On the Mac, on 240c63469 with a ci image: the suite 3561 of 3565 with four skipped (they ask for parts of the board that this machine does not have), `ls-ci`, `ls-5`, `git-shell`, `ls-power-cut`, 34 of the 34 host programs that only run there, and `spawn-mount-probe`, for the first time (see below). `test-netd-faults` is run by hand and was not. No kernel source changed. **Nothing of this has run on the real board yet.**
+
+**Why it was asked for.** A switch that was thrown just before the first answer has not settled (Astra). The guard is for what happens while the owner asks. It says nothing of the time before, and the two things that the next start on the unit waits for are as open as they were: a reason for the bounds of the clock, and that the card is at 3.3 V since its reset.
+
+**Round 65** found nothing above P3 in four findings. One of them was that the time for two slow answers and the pause was compared with the Warden's patience by hand; it is a line now that does not compile when that is no longer so.
+
+**The wrong turns.**
+
+- *Three runs that were red for my own workflow.* The driver took the generator of random numbers out of the board's tree, which the Pi's older QEMU needs and this one does not; the card was 256 MiB, which is standard capacity, and the driver refuses that; and an answer was waited for at 2.5 s that comes at 2.2.
+- *A fault that came too late to be one.* GitHub's machine reads the whole card in a second, so a fault "while it is read" came when all was read, and the start was as red as it should be, for another reason. The card is slowed to 450 KB/s there, and a start whose reading was over before the fault is a failure of the test.
+- *A judge that asked too little* (Astra). It took any reason for which the reader gave up. Replayed over the recorded starts with the reader's sentence changed to an answer that cannot be, 513 bytes for 512, it was content. It asks for the reason now, of the reader, the Warden and the owner, and 32 recorded starts were read again with it.
+- *A planted fault without an end.* It took out the check that stops a chain which meets itself, and took the Mac's memory for two minutes. Planted faults run under a limit now.
+- *A check that comes later is another check* (Astra). The tool that writes the card empties the table first, so that a card in two halves does not start. Whether it was empty was looked at behind the other 540 MB.
+- *A flush that was none.* `fsync` on a raw disk returns 0 on macOS and does nothing. That was in the tool from the first day, and the order of its writes rested on it.
+- *A clean-up that went on behind the name* (Astra). The record of the card's old bytes gets its name and is then flushed. When that flush failed, the clean-up of what had no name yet ran into nothing, its error stood in the place of the
+  real one, and the next write took the record as it was. The clean-up ends with the name now, and a write flushes the record again before it opens the card.
+- *A test that took any error for a refusal.* For the cases above I let a refusal be any error of the system, and with that a planted fault of long ago went unseen. It was the run of all the faults that said so.
+- *A likely source is not a bound* (Astra). 750,000,023 Hz divided by 7.5 is the unit's rate to the hertz, and I took that for most of the reason that the bounds of the clock want. The divider alone can change between
+  two equal answers. Section 11 of BOARD-STORAGE-DESIGN says now what a start that reads assumes, and what it costs where that is wrong.
+- *A scenario that I recorded as run and that was skipped.* `spawn-mount-probe` wants a file server on the host. It was not there in my Mac turns of 2026-12-30, and the entry of that day names it among what was run. The tool says "PASS -- 0/1 scenario(s); 1 SKIPPED" and ends with 0, and my script read the 0. The script wants "all 1 scenario(s)" now. With the server the scenario ran on this tree: a child lists the folder that its parent has mounted, and reads a file beneath it.
+
+## 2026-12-31 -- aux: the pool's two counts in one word
+
+**A page between two counts.** A page that a cache of files holds is charged to the pool and counted as spare, since it is given back when a program asks. They were two words, moved one after the other, and what kept them together was a list of rules: the spare one moves first, on the way in and on the way out; a reader looks again until two looks agree; a request that is refused waits for the steps under way and asks once more. Review RRRR then played by hand what was left: two pages, each between its counts at one of the two moments, and a request is refused with a page on its way. Nobody had met it, in 193 million questions on a host. But rules that need one more rule have the wrong shape, so the two counts became the halves of one word, and the rules went away with the gap they were for.
+
+**The model first.** `specs/pressure.tla` lost five of its steps, the ones between the two words, and the three configurations that never had a second count kept their numbers of states to the last digit, which says that nothing else moved. What the old way got wrong is a model of its own, `specs/pool_counts.tla`, in which one switch brings the two words back.
+
+**A look seen from the outside.** The old code and the new one ran on the same host with the kernel's own files, beside three threads whose cached pages came and went: of 487 million looks 23.6 million were too high and 35.3 million too low, and with the one word none of 696 million.
+
+**What caught what.** A planted fault that counts a page off the charged ones first went by unseen, for the host's pool was empty and a difference below nothing reads as nothing; the test holds a page of a program's meanwhile. Review TTTT found nothing in the kernel's code, and that the new test itself could be red on a right kernel: it compared the level of the whole pool, which others move, and a mover who stands still between his step and the note of it is not seen as one. It adds up its own thread's steps now. And it found the witness of the new model to ask an empty pool: true, and about something else.
+
+**A figure that nobody needed.** The review also counted what a program is told of its room, and with no limit of its own it was told too few pages now and then: the smaller of the pool's room and the ledger's, which moves a step apart. The first cure in mind was a better order of the reads, and either order is wrong on one side. But each page of that ledger is in the pool, or no pool paid for it, so the pool's figure is always the tighter one, and the ledger is not asked any more. Five tests had made memory short by a charge to the ledger alone, which between two steps of one request is so for a moment and never stays.
+
+**A hook that the stack could not be counted through.** Two runs on GitHub's machines stopped before their first test: the checker of the kernel's stack follows every call through a pointer back to where the pointer was set, and it could not for a test's hook that was a member of a structure without a name. It is a plain static pointer now, and the quick check on this Mac asks the same resolver. No test of those two suites had run, so neither run counted.
+
+**The second review** (UUUU) read every place that charges the ledger or the pool, played the old answer and the new one against each other over the same random states, and found nothing wrong in the kernel's code. Its six findings were about who watches it: five account tests that a mover on another processor could turn red, a judge whose one look nobody witnessed, and a half that could be borrowed from unseen. A test that counts the pool to the page is done again now when somebody else moved it, and only then. It left a note of 39 older tests that compare the same total; none has been red.
+
+**A second session, and what stood around it.** The scenario for the image for people ended with one login. It was to close every tile, ask that the login's page is back as it was, and log in again with a German keyboard; and at its first run it was red. The page was back, with the bars of the session that was gone still around it. The log said `the display returns`, and it did not. The session gives the compositor its look and nothing took it back, and that look leaves the rows of the two bars out of the layout with bars or without. So when the bars went nothing had moved, nobody painted over them, and the console never had the whole display again. Two documents had said for months that a logout returns the console to its own look. The one scenario that asks the compositor what it shows after a logout runs with the older profile, in which the strip goes with its bar; all the others read the prompt on the serial line, where nothing was wrong. The look goes with the session now, as the keyboard's layout did already.
+
+## 2026-12-30 -- Leda: the first start on a real board
+
+**What came out.** At 23:17Z on 30 December 2026 the kernel of 76955c6b7 started on the operator's uConsole (Raspberry Pi CM4), at the first try, from a card that this project wrote. Its text stood on an HDMI capture stick. Four CPUs, the programs from memory, the Warden, the one driver that asks: the firmware answered 60 times in 59 s that the clock of the card's slot is on, that it runs at 99997560 to 100010744 Hz, and that the slot's selector stands at 3.3 V. Then the last line came, and nothing after it. Nothing was opened and nothing written; the eight files on the card are byte for byte the ones that went there.
+
+**What stood in front of it.** The kernel was built twice on the Mac, and on GitHub too, to the same bytes. The six starts of the rehearsal ran on GitHub's emulated Pi 4 with the card's own files (run 52847835443), under a judge that knows 285 cases and 18 planted faults. Astra read the image file without a tool of mine and named the digest that they agree to. The operator allowed the card, the Mac's two dialogs and the start. The tool that writes the card (68 cases, 44 faults) met a real card for the first time and wrote it at the first try.
+
+**What nobody could know before, and the film says.**
+
+- This firmware gives a picture to a kernel that asks for one. It scales 1280 x 720 by 1.366 on full HD, leaves a black border, and takes the colours in the order that we write.
+- The kernel's own count says 537.3 ms where VISION wants less than 500. The text in front of that line would take about 334 ms on the serial wire at 115200 baud, and the kernel waits for each byte. That is reckoned from the rehearsal's log, and not measured on the unit.
+- About six seconds on the ON/OFF button (the operator's estimate) cut the power without any program of ours, and the unit stays off: the film is dark from 23:22:17Z, and was for 72 seconds more when it ended.
+
+**The wrong turns.**
+
+- *A question on wrong facts.* The operator was asked whether a board's own memory for its devices is to be wiped as it comes back, too. My example was a USB controller's old keyboard reports, and the answer was yes. A few minutes in the code showed that it cannot happen, and they belonged before the question: a buffer that no driver was told of holds nothing, every other one is set aside because its device may go on, and on this family of boards the kernel can stop no device at all. The operator was told so and asked again, and it stays out until there is such a device. My draft had a fault besides: it took a program without an allowance of its own for one whose device can be stopped.
+- *A page that promised too much.* It said that the firmware's colours would be in the picture first. The capture stick gave its first picture when 31 lines of our text stood there. The beginning of a start is not on such a film.
+- *A card that is ours and is not taken for ours.* The Mac mounts it when it comes back and leaves two hidden folders on it. The writing tool compares the card's beginning with what it wrote, so it would refuse it. That is the safe side, and it has to learn this before the next start.
+
+**What is not covered.** One start, once, on one unit. No serial line was read. The answers say what the firmware believes of the slot; no voltage was measured, and no card was asked anything. A crash, a silent firmware and a lost question are still shown by the emulator alone. The kernel's own suite has not run there.
+
 ## 2026-12-30 -- Leda: what the kernel prints, on a monitor
 
 **What came out.** A Raspberry Pi whose serial wire nobody can reach shows the text of our start on an HDMI monitor, when its card asks for that with `thylacine.log-screen=firmware`. The kernel asks the firmware for a picture, once, and paints what it prints. At a crash the reason, the place and the backtrace stand on red lines of their own. It works on QEMU's Raspberry Pi 4, where a program reads the picture back letter by letter. **No board has run it.**
@@ -92,7 +254,7 @@ The image for people was refused, and then would have made no app. The list of w
 - *Three bakes that stopped at texts and stand-ins.* The first stopped at a host test whose stand-in for `handle_fd_drop` still had the old arguments (2363f8fff), the next two at a table cell of 468 characters in the manual, where 256 is the most (ca03ac818). Both can be asked in a second without a bake, and nobody had asked. The manual's checker is one of the light checks now.
 - *A list kept by hand.* "All 109 host programs" were not all: five had come with B-5 and stood in no list of mine. The list is made from the tree now (114). The first run of one of the five on Linux was red, and the fault was the test's: it gave `LC_ALL` a locale that there is not, and a younger bash warns of that by itself (18c10756e).
 
-**What was run.** Over the join with `main` d7677a58f. On the Mac, ca03ac818 with a ci image: the suite 3516 of 3519 with three skipped, `ls-ci`, `ls-5`, `git-shell`, `spawn-mount-probe`, `ls-power-cut` and `ls-system-disk`; with an image for people `ls-first-start`. `ls-system-disk-no` was red in both images there, by its own script: the start with a copy in the pool's place was given a disk that the scenario had deleted, so joey refused it for another reason. Cured (0ed032998) it is green in both, with a new ci image. On GitHub's machines, 18c10756e: all 114 host programs; red or skipped are 35 that want a Mac, a tool or a tree that is not there, and all but one of them were green on the Mac (2363f8fff; `test-netd-faults` is run by hand and was not). Between these four tips lie a table row of the manual, one value in a test and one line of that scenario.
+**What was run.** Over the join with `main` d7677a58f. On the Mac, ca03ac818 with a ci image: the suite 3516 of 3519 with three skipped, `ls-ci`, `ls-5`, `git-shell`, `ls-power-cut` and `ls-system-disk` (this line named `spawn-mount-probe` too; it was skipped, corrected 2026-12-31); with an image for people `ls-first-start`. `ls-system-disk-no` was red in both images there, by its own script: the start with a copy in the pool's place was given a disk that the scenario had deleted, so joey refused it for another reason. Cured (0ed032998) it is green in both, with a new ci image. On GitHub's machines, 18c10756e: all 114 host programs; red or skipped are 35 that want a Mac, a tool or a tree that is not there, and all but one of them were green on the Mac (2363f8fff; `test-netd-faults` is run by hand and was not). Between these four tips lie a table row of the manual, one value in a test and one line of that scenario.
 
 **What is not covered.** The system's disk of another build in the pool's place, with that disk's own key: it is written to and becomes the root. A rule that a pool has to have the line would end that, and it waits until no older pool is in use.
 

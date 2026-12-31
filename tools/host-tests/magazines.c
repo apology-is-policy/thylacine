@@ -1,5 +1,6 @@
 // Host model of the per-CPU magazines under ThreadSanitizer. The bodies and
-// structs are mm/magazines.{c,h}'s own, extracted by tools/test-magazines.py.
+// structs are mm/magazines.{c,h}'s own, extracted by tools/test-magazines.py, as are the page flags
+// and page_becomes of page.h.
 // Shims supply what the kernel would: a page, a mutex-backed zone (the real
 // buddy takes zone->lock), a thread-local CPU id (each thread IS a CPU) and
 // spinlocks. spin_lock_irqsave(NULL) is an IRQ mask, which excludes nothing
@@ -14,7 +15,7 @@
 #include <string.h>
 #define NCPUS 4
 #define MAX_ORDER 18
-#define PG_KERNEL 0x4u
+/* PAGE_FLAGS */
 /* MAGAZINE_DEFINES */
 typedef uint32_t u32;
 typedef uint64_t u64;
@@ -29,6 +30,7 @@ static inline void spin_unlock(spin_lock_t *l) {pthread_mutex_unlock(&l->m);}
 static inline irq_state_t spin_lock_irqsave(spin_lock_t *l) {if(l)spin_lock(l);return 0;}
 static inline void spin_unlock_irqrestore(spin_lock_t *l,irq_state_t s) {(void)s;if(l)spin_unlock(l);}
 struct page { struct page *next,*prev; unsigned order,flags,refcount; int id; };
+/* PAGE_BECOMES */
 /* MAGAZINE_STRUCTS */
 struct percpu_data g_percpu[NCPUS];
 // The #807 count guard extincts in the kernel; here it counts.
@@ -181,7 +183,8 @@ int main(int argc,char **argv) {
     g_short_zone=g_pool<POOL;g_permits=g_pool;
     memset(g_percpu,0,sizeof g_percpu);magazines_init();
     pthread_mutex_init(&g_zone0.lock,NULL);
-    for(int i=0;i<g_pool;i++){g_pages[i].id=i;g_zone0.free[g_zone0.nfree++]=&g_pages[i];}
+    // Every third page says that it is clean, and no CPU's set may change what a page says of itself.
+    for(int i=0;i<g_pool;i++){g_pages[i].id=i;g_pages[i].flags=i%3?0:PG_CLEAN;g_zone0.free[g_zone0.nfree++]=&g_pages[i];}
     if(g_short_zone&&!scenes()){puts("a scene did not play");return 5;}
     pthread_t t[NCPUS];
     for(long c=0;c<NCPUS-1;c++)pthread_create(&t[c],NULL,owner,(void *)c);
@@ -189,9 +192,10 @@ int main(int argc,char **argv) {
     for(int c=0;c<NCPUS;c++)pthread_join(t[c],NULL);
     // Conservation: after a final drain every page is in the zone exactly once.
     magazines_drain_all();
-    int seen[POOL]={0},dup=0,held=(int)held_pages();
+    int seen[POOL]={0},dup=0,held=(int)held_pages(),words=0;
+    for(int i=0;i<g_pool;i++)words+=!(g_pages[i].flags&PG_CLEAN)!=!(i%3==0);
     for(int i=0;i<g_zone0.nfree;i++)if(seen[g_zone0.free[i]->id]++)dup++;
-    printf("summary iters=%d alias=%d double_free=%d guard=%d zone=%d/%d dup=%d held=%d refused=%d scenes=%d\n",
-           g_iters,g_alias,g_double_free,g_guard,g_zone0.nfree,g_pool,dup,held,g_refused,g_scenes);
-    return g_alias||g_double_free||g_guard||dup||held||g_zone0.nfree!=g_pool ? 3 : g_refused||g_scenes ? 4 : 0;
+    printf("summary iters=%d alias=%d double_free=%d guard=%d zone=%d/%d dup=%d held=%d refused=%d scenes=%d words=%d\n",
+           g_iters,g_alias,g_double_free,g_guard,g_zone0.nfree,g_pool,dup,held,g_refused,g_scenes,words);
+    return g_alias||g_double_free||g_guard||dup||held||g_zone0.nfree!=g_pool ? 3 : g_refused||g_scenes ? 4 : words ? 6 : 0;
 }

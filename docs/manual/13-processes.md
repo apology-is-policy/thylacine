@@ -45,10 +45,10 @@ ut: nosuch: no such file or namespace entry
 
 `$status` is then 127 and `$errstr` holds the reason in the form a script can
 test. Check the spelling of the name: `ut` looks for a name without a `/` in
-`/bin`, `/goroot/bin`, `/clade/bin`, `/webkit/bin`, `/viv/bin` and `/viv/abin`,
-in that order, and for a name with a `/` only where it points. When the program
-was to read or write a file with `<` or `>` and that file cannot be opened, the
-line names the file and the reason, the program does not run, and `$status` is 1:
+`/bin`, `/goroot/bin`, `/clade/bin`, `/viv/bin` and `/viv/abin`, in that order,
+and for a name with a `/` only where it points. When the program was to
+read or write a file with `<` or `>` and that file cannot be opened, the line
+names the file and the reason, the program does not run, and `$status` is 1:
 
 ```text
 ut: > /lib/notes: open failed: permission denied

@@ -19,10 +19,12 @@ use kaua::widget::{
     Widget,
 };
 
+use crate::cells;
 use crate::debug::DebugView;
 use crate::diag::Severity as DiagSeverity;
 use crate::editor::{DashPane, Editor, Mode};
 use crate::syntax::HlClass;
+use crate::text::Pos;
 use crate::theme;
 use crate::wrap;
 
@@ -465,7 +467,7 @@ fn render_editor(ed: &Editor, area: Rect, buf: &mut Buffer) -> (u16, u16) {
 
     // The `s` select prompt owns the cursor on the status row (no block cursor).
     if let Some(pat) = ed.split_buf() {
-        let col = "select: ".chars().count() + pat.chars().count();
+        let col = "select: ".len() + cells::count(pat);
         let x = status_area
             .x
             .saturating_add(col as u16)
@@ -477,22 +479,21 @@ fn render_editor(ed: &Editor, area: Rect, buf: &mut Buffer) -> (u16, u16) {
     } else {
         cursor(ed, text_area, status_area, gutter_w)
     };
+    // At the end of a full row it is over the last letter, which may be a wide one.
+    let cur = match buf.get(cur.0, cur.1) {
+        Some(c) if c.is_rest() => (cur.0 - 1, cur.1),
+        _ => cur,
+    };
     // The mode-coloured block cursor. The binary hides the real terminal cursor
     // in text modes (`block_cursor`), so this painted block IS the cursor; on the
     // command line the real cursor shows instead and no block is drawn.
     if ed.block_cursor() {
         let accent = mode_color(&ed.mode);
-        let glyph = buf.get(cur.0, cur.1).map(|c| c.symbol).unwrap_or(' ');
-        buf.set_cell(cur.0, cur.1, Cell::new(glyph, theme::cursor_block(accent)));
+        restyle(buf, cur.0, cur.1, theme::cursor_block(accent));
         // Extra carets (multi-cursor): a block at each non-primary head (plain
         // mode; in wrap they show as highlighted ranges only at v1).
         if !ed.wrap {
-            for sel in ed.carets().iter().skip(1) {
-                if let Some((cx, cy)) = caret_screen(ed, text_area, gutter_w, sel.head) {
-                    let g = buf.get(cx, cy).map(|c| c.symbol).unwrap_or(' ');
-                    buf.set_cell(cx, cy, Cell::new(g, theme::cursor_block(accent)));
-                }
-            }
+            paint_carets(ed, text_area, gutter_w, theme::cursor_block(accent), buf);
         }
     }
     // Hover paints LAST, over the text and even over the block cursor -- it is
@@ -505,10 +506,10 @@ fn render_editor(ed: &Editor, area: Rect, buf: &mut Buffer) -> (u16, u16) {
     }
     // Words that the row has no room for: it shows their beginning, and this all of them.
     let row = status_area.width as usize;
-    if let Some(words) = ed.status.as_ref().filter(|w| w.chars().count() > row) {
+    if let Some(words) = ed.status.as_ref().filter(|w| cells::count(w) > row) {
         // What a save says ends in the name of the file that has the text: all of it, if there is room.
         let most = text_area.height.saturating_sub(2) as usize;
-        render_box(" message ", words, most, text_area, buf);
+        render_box(" message ", &cells::untabbed(words), most, text_area, buf);
     }
     cur
 }
@@ -527,13 +528,7 @@ fn render_tabs(ed: &Editor, area: Rect, buf: &mut Buffer) {
         } else {
             theme::tab_inactive()
         };
-        for ch in format!(" {} ", name).chars() {
-            if x >= area.right() {
-                return;
-            }
-            buf.set_cell(x, area.y, Cell::new(ch, style));
-            x = x.saturating_add(1);
-        }
+        x = draw_text(buf, x, area.y, area.right(), &format!(" {} ", name), style);
         // A one-cell slate gap separates adjacent tabs.
         if x < area.right() {
             buf.set_cell(x, area.y, Cell::new(' ', theme::tab_strip()));
@@ -593,17 +588,16 @@ fn render_plain(ed: &Editor, text_area: Rect, gutter_w: u16, tw: u16, th: usize,
             // The ▸ execution marker replaces the gutter's trailing space.
             buf.set_cell(text_area.x + num_w, y, Cell::new('\u{25B8}', theme::debug_gutter()));
         }
-        // Horizontal scroll: draw the window [left, left+tw) of the line.
+        // Horizontal scroll: draw the cells [left, left+tw) of the line.
         let line = ed.text.line(row);
         let classes = lang.line_classes(line);
-        draw_text_slice(buf, tx, y, tx + tw, line, ed.left, tw as usize, txt_style, &classes);
-        for &span in &ranges {
-            paint_selection(buf, tx, y, tx + tw, line, row, ed.left, span);
-        }
+        let part = Part::behind(line, ed.left, tx, y, tx + tw);
+        draw_part(buf, &part, txt_style, &classes);
+        paint_selections(buf, &part, row, &ranges);
     }
 }
 
-/// Soft-wrap: each logical line occupies ceil(len/tw) visual rows. The gutter
+/// Soft-wrap: each logical line occupies the visual rows of `cells::rows`. The gutter
 /// number shows on a line's first visual row, blank on continuations.
 fn render_wrapped(ed: &Editor, text_area: Rect, gutter_w: u16, tw: u16, th: usize, buf: &mut Buffer) {
     let total = ed.text.line_count();
@@ -613,16 +607,24 @@ fn render_wrapped(ed: &Editor, text_area: Rect, gutter_w: u16, tw: u16, th: usiz
     let cur_row = ed.text.cursor().0;
     let dbg_row = ed.debug_line_row();
     let lang = ed.lang();
-    let mut pos = Some((ed.top, ed.top_sub));
+    // A line is cut and coloured once, however many of its rows are in view.
+    let of = |row: usize| {
+        let line = if row < total { ed.text.line(row) } else { "" };
+        (cells::rows(line, tw as usize), lang.line_classes(line))
+    };
+    let (mut row, mut first) = (ed.top, ed.top_sub == 0);
+    let (mut rows, mut classes) = of(row);
+    let mut next = rows.nth(ed.top_sub);
     for r in 0..th {
         let y = text_area.y + r as u16;
-        let (row, sub) = match pos {
-            Some(p) if p.0 < total => p,
-            _ => {
-                buf.set_str(text_area.x, y, "~", theme::tilde());
-                pos = None;
-                continue;
-            }
+        if next.is_none() {
+            (row, first) = (row + 1, true);
+            (rows, classes) = of(row);
+            next = rows.next();
+        }
+        let Some(shown) = next.take().filter(|_| row < total) else {
+            buf.set_str(text_area.x, y, "~", theme::tilde());
+            continue;
         };
         let on_dbg = Some(row) == dbg_row;
         let on_cur = row == cur_row;
@@ -638,20 +640,17 @@ fn render_wrapped(ed: &Editor, text_area: Rect, gutter_w: u16, tw: u16, th: usiz
                 buf.set_cell(x, y, Cell::new(' ', lift_style));
             }
         }
-        if sub == 0 {
+        if first {
             let num = format!("{:>w$} ", row + 1, w = num_w as usize);
             buf.set_str(text_area.x, y, &num, gutter_style_for(ed, row, gut_style));
             if on_dbg {
                 buf.set_cell(text_area.x + num_w, y, Cell::new('\u{25B8}', theme::debug_gutter()));
             }
         }
-        let line = ed.text.line(row);
-        let classes = lang.line_classes(line);
-        draw_text_slice(buf, tx, y, tx + tw, line, sub * tw as usize, tw as usize, txt_style, &classes);
-        for &span in &ranges {
-            paint_selection_window(buf, tx, y, tx + tw, line, row, sub, tw, span);
-        }
-        pos = wrap::forward(&ed.text, (row, sub), tw);
+        let part = Part { text: shown.text, col: shown.col, cell: shown.cell, left: shown.cell, x: tx, y, max_x: tx + tw };
+        draw_part(buf, &part, txt_style, &classes);
+        paint_selections(buf, &part, row, &ranges);
+        (next, first) = (rows.next(), false);
     }
 }
 
@@ -664,142 +663,102 @@ fn fill(buf: &mut Buffer, area: Rect, style: kaua::style::Style) {
     }
 }
 
-/// Write `s` from `(x, y)` up to `max_x`, rendering any control char as a
-/// single space (keeping the 1-cell-per-char model; the buffer retains the
-/// real char, so it round-trips to disk).
-fn draw_text(buf: &mut Buffer, x: u16, y: u16, max_x: u16, s: &str, style: kaua::style::Style) {
+/// Write `s` from `(x, y)` up to `max_x`, each letter in its cells and a control
+/// char as a blank (the buffer retains the real char, so it round-trips to disk).
+/// Returns the x just past what was written.
+fn draw_text(buf: &mut Buffer, x: u16, y: u16, max_x: u16, s: &str, style: Style) -> u16 {
     let mut cx = x;
-    for ch in s.chars() {
+    for l in cells::letters(s) {
         if cx >= max_x {
             break;
         }
-        let glyph = if ch.is_control() { ' ' } else { ch };
-        buf.set_cell(cx, y, Cell::new(glyph, style));
-        cx = cx.saturating_add(1);
+        cx = buf.set_run(cx, y, max_x, l.text, style);
     }
+    cx
 }
 
-/// Re-paint the selected cells of line `row` (within `[lo, hi]` inclusive) with
-/// the selection style, keeping each cell's glyph.
-fn paint_selection(
-    buf: &mut Buffer,
-    tx: u16,
-    y: u16,
-    max_x: u16,
-    line: &str,
-    row: usize,
+/// What one screen row shows of a line: the letters of `text`, which begins at the line's
+/// column `col` and cell `cell`, with the line's cell `left` at `x`, up to `max_x`.
+struct Part<'a> {
+    text: &'a str,
+    col: usize,
+    cell: usize,
     left: usize,
-    span: ((usize, usize), (usize, usize)),
-) {
-    let (lo, hi) = span;
-    if row < lo.0 || row > hi.0 {
-        return;
-    }
-    let len = line.chars().count();
-    let start = if row == lo.0 { lo.1 } else { 0 };
-    // Inclusive of hi.1 on the last selected row; whole line otherwise.
-    let end = if row == hi.0 {
-        (hi.1 + 1).min(len)
-    } else {
-        len
-    };
-    for cc in start..end {
-        if cc < left {
-            continue; // scrolled off the left edge
-        }
-        let x = tx.saturating_add((cc - left) as u16);
-        if x >= max_x {
-            break;
-        }
-        let glyph = buf.get(x, y).map(|c| c.symbol).unwrap_or(' ');
-        buf.set_cell(x, y, Cell::new(glyph, theme::selection()));
-    }
-}
-
-/// Like `draw_text` but draws the visual window `[skip, skip+take)` characters
-/// of `s` (one soft-wrap sub-row), colouring each cell by its syntax class
-/// (`classes`, indexed by absolute char position) over the `base` style's
-/// background. `classes` shorter than the window paints the gap as `Text`.
-fn draw_text_slice(
-    buf: &mut Buffer,
     x: u16,
     y: u16,
     max_x: u16,
-    s: &str,
-    skip: usize,
-    take: usize,
-    base: kaua::style::Style,
-    classes: &[HlClass],
-) {
-    let mut cx = x;
-    for (j, ch) in s.chars().skip(skip).take(take).enumerate() {
-        if cx >= max_x {
-            break;
-        }
-        let glyph = if ch.is_control() { ' ' } else { ch };
-        let class = classes.get(skip + j).copied().unwrap_or(HlClass::Text);
-        buf.set_cell(cx, y, Cell::new(glyph, base.fg(theme::syntax(class))));
-        cx = cx.saturating_add(1);
+}
+
+impl<'a> Part<'a> {
+    /// `line` from its cell `left` on.
+    fn behind(line: &'a str, left: usize, x: u16, y: u16, max_x: u16) -> Part<'a> {
+        let (byte, col, cell) = if line.is_ascii() {
+            let at = left.min(line.len());
+            (at, at, at)
+        } else {
+            cells::letters(line)
+                .find(|l| l.cell + l.width > left)
+                .map_or((line.len(), 0, 0), |l| (l.byte, l.col, l.cell))
+        };
+        Part { text: &line[byte..], col, cell, left, x, y, max_x }
+    }
+
+    /// Each letter in view and where it is drawn. Of a wide one that the left edge
+    /// cuts only the second cell is, as a blank.
+    fn letters(&self) -> impl Iterator<Item = (u16, cells::Letter<'a>)> + '_ {
+        let room = self.max_x.saturating_sub(self.x) as usize;
+        cells::letters(self.text)
+            .map(|l| cells::Letter { col: l.col + self.col, end: l.end + self.col, cell: l.cell + self.cell, ..l })
+            .take_while(move |l| l.cell < self.left + room)
+            .map(|l| match l.cell.checked_sub(self.left) {
+                Some(cell) => (self.x + cell as u16, l),
+                None => (self.x, cells::Letter { text: " ", ..l }),
+            })
     }
 }
 
-/// Paint the selection within one wrapped sub-row's window `[sub*tw, sub*tw+tw)`
-/// of line `row`.
-fn paint_selection_window(
-    buf: &mut Buffer,
-    tx: u16,
-    y: u16,
-    max_x: u16,
-    line: &str,
-    row: usize,
-    sub: usize,
-    tw: u16,
-    span: ((usize, usize), (usize, usize)),
-) {
-    let (lo, hi) = span;
-    if row < lo.0 || row > hi.0 {
+/// Draw `part`, colouring each letter by its syntax class (`classes`, indexed by
+/// absolute char position) over the `base` style's background. `classes` shorter than
+/// the line paints the gap as `Text`.
+fn draw_part(buf: &mut Buffer, part: &Part, base: Style, classes: &[HlClass]) {
+    for (x, l) in part.letters() {
+        let class = classes.get(l.col).copied().unwrap_or(HlClass::Text);
+        buf.set_run(x, part.y, part.max_x, l.text, base.fg(theme::syntax(class)));
+    }
+}
+
+/// Re-paint what `part` shows of the selections `spans` (inclusive, in the text's order) on line
+/// `row`, keeping each letter.
+fn paint_selections(buf: &mut Buffer, part: &Part, row: usize, spans: &[(Pos, Pos)]) {
+    let first = spans.partition_point(|s| s.1 < (row, part.col));
+    let mut spans = spans[first..].iter().take_while(|s| s.0 .0 <= row).peekable();
+    if spans.peek().is_none() {
         return;
     }
-    let len = line.chars().count();
-    let sel_start = if row == lo.0 { lo.1 } else { 0 };
-    let sel_end = if row == hi.0 { (hi.1 + 1).min(len) } else { len };
-    let win_start = sub * tw as usize;
-    let win_end = win_start + tw as usize;
-    let a = sel_start.max(win_start);
-    let b = sel_end.min(win_end);
-    let mut cc = a;
-    while cc < b {
-        let x = tx.saturating_add((cc - win_start) as u16);
-        if x >= max_x {
-            break;
+    for (x, l) in part.letters() {
+        while spans.next_if(|s| s.1 < (row, l.col)).is_some() {}
+        if spans.peek().is_some_and(|s| s.0 < (row, l.end)) {
+            restyle(buf, x, part.y, theme::selection());
         }
-        let glyph = buf.get(x, y).map(|c| c.symbol).unwrap_or(' ');
-        buf.set_cell(x, y, Cell::new(glyph, theme::selection()));
-        cc += 1;
     }
 }
 
-/// The on-screen cursor in soft-wrap mode: walk visual rows from the scroll
-/// anchor to the cursor's visual position (bounded by the viewport height --
+/// Give the letter at `(x, y)` another style.
+fn restyle(buf: &mut Buffer, x: u16, y: u16, style: Style) {
+    if let Some(symbol) = buf.get(x, y).map(|c| c.symbol) {
+        buf.set_cell(x, y, Cell::new(symbol, style));
+    }
+}
+
+/// The on-screen cursor in soft-wrap mode: as many visual rows below the scroll anchor
+/// as there are to the cursor's visual position (bounded by the viewport height --
 /// `scroll_to` guarantees the cursor is within it).
 fn cursor_wrapped(ed: &Editor, text_area: Rect, gutter_w: u16, tw: u16, th: usize) -> (u16, u16) {
     let tx = text_area.x + gutter_w;
-    let cur = wrap::cursor_visual(&ed.text, tw);
-    let mut p = (ed.top, ed.top_sub);
-    let mut sy = 0usize;
-    let mut steps = 0;
-    while p != cur && steps < th {
-        match wrap::forward(&ed.text, p, tw) {
-            Some(q) => {
-                p = q;
-                sy += 1;
-                steps += 1;
-            }
-            None => break,
-        }
-    }
-    let (_, col) = ed.text.cursor();
-    let vcol = col.saturating_sub(cur.1 * tw as usize) as u16;
+    let (row, col) = ed.text.cursor();
+    let (sub, cell) = wrap::place(ed.text.line(row), col, tw);
+    let sy = wrap::between(&ed.text, (ed.top, ed.top_sub), (row, sub), th, tw);
+    let vcol = cell.min(u16::MAX as usize) as u16;
     let y = text_area
         .y
         .saturating_add(sy.min(th.saturating_sub(1)) as u16);
@@ -828,13 +787,13 @@ fn popup(text_area: Rect, title: &str, content_w: u16, content_h: u16, buf: &mut
     inner
 }
 
-/// Widest of the given rows' char counts and the title (for sizing a popup).
+/// The cells of the widest of the given rows and the title (for sizing a popup).
 fn widest(rows: &[&str], title: &str) -> u16 {
     rows.iter()
-        .map(|s| s.chars().count())
+        .map(|s| cells::count(s))
         .max()
         .unwrap_or(0)
-        .max(title.chars().count()) as u16
+        .max(cells::count(title)) as u16
 }
 
 /// The `[Space]` which-key menu: one `key  description` row per entry, no
@@ -883,7 +842,7 @@ fn render_file_picker(
     let refs: alloc::vec::Vec<&str> = matches.iter().map(|s| s.as_str()).collect();
     let title = " open file ";
     let prompt = format!("> {}", query);
-    let content_w = widest(&refs, title).max(prompt.chars().count() as u16).max(20);
+    let content_w = widest(&refs, title).max(cells::count(&prompt) as u16).max(20);
     let content_h = (refs.len() as u16).saturating_add(1); // query row + list
     let inner = popup(text_area, title, content_w, content_h, buf);
     buf.set_str(inner.x, inner.y, &prompt, theme::status_msg());
@@ -900,7 +859,7 @@ fn render_file_picker(
         .render(list_area, buf);
     let cx = inner
         .x
-        .saturating_add(prompt.chars().count() as u16)
+        .saturating_add(cells::count(&prompt) as u16)
         .min(inner.right().saturating_sub(1));
     (cx, inner.y)
 }
@@ -976,26 +935,16 @@ fn render_box(title: &str, text: &str, most: usize, text_area: Rect, buf: &mut B
         }
         // Hard-wrap rather than truncate: a signature is the most useful part
         // of a hover and it is exactly what overflows one line.
-        let mut rest = line;
-        while rows.len() <= most {
-            let take = rest
-                .char_indices()
-                .nth(content_w)
-                .map(|(i, _)| i)
-                .unwrap_or(rest.len());
-            rows.push(String::from(&rest[..take]));
-            rest = &rest[take..];
-            if rest.is_empty() {
-                break;
-            }
-        }
+        let room = (most + 1).saturating_sub(rows.len());
+        rows.extend(cells::rows(line, content_w).take(room).map(|r| String::from(r.text)));
     }
     if rows.len() > most {
         rows.truncate(most);
         let last = &mut rows[most - 1];
         let keep = content_w.saturating_sub(3);
-        if let Some((cut, _)) = last.char_indices().nth(keep) {
-            last.truncate(cut);
+        if cells::count(last) > keep {
+            let cut = cells::rows(last, keep.max(1)).next().map_or(0, |r| r.text.len());
+            last.truncate(if keep == 0 { 0 } else { cut });
         }
         last.push_str("...");
     }
@@ -1052,13 +1001,13 @@ fn render_status(ed: &Editor, area: Rect, buf: &mut Buffer) {
     //   3. the file name.
     let cur_diag = ed.diags.for_line(r);
     let (center, center_style) = match (&ed.status, cur_diag) {
-        (Some(m), _) => (m.clone(), theme::status_msg()),
+        (Some(m), _) => (cells::one_line(m), theme::status_msg()),
         (None, Some(d)) => {
             let style = match d.severity {
                 DiagSeverity::Error => theme::status_error(),
                 _ => theme::status_warn(),
             };
-            (d.message.clone(), style)
+            (cells::one_line(&d.message), style)
         }
         (None, None) => {
             let mut s = String::from(name);
@@ -1095,11 +1044,12 @@ fn cursor(ed: &Editor, text_area: Rect, status_area: Rect, gutter_w: u16) -> (u1
     if let Some(cmd) = ed.command_buf() {
         let x = status_area
             .x
-            .saturating_add(cmd.chars().count() as u16)
+            .saturating_add(cells::count(cmd) as u16)
             .min(status_area.right().saturating_sub(1));
         return (x, status_area.y);
     }
     let (row, col) = ed.text.cursor();
+    let cell = cells::before(ed.text.line(row), col);
     let y = text_area
         .y
         .saturating_add((row.saturating_sub(ed.top)) as u16)
@@ -1107,23 +1057,38 @@ fn cursor(ed: &Editor, text_area: Rect, status_area: Rect, gutter_w: u16) -> (u1
     let x = text_area
         .x
         .saturating_add(gutter_w)
-        .saturating_add(col.saturating_sub(ed.left) as u16)
+        .saturating_add(cell.saturating_sub(ed.left) as u16)
         .min(text_area.right().saturating_sub(1));
     (x, y)
 }
 
-/// Screen `(x, y)` for a buffer position `p` in plain (non-wrap) mode, or `None`
-/// if it is scrolled out of `text_area`.
-fn caret_screen(ed: &Editor, text_area: Rect, gutter_w: u16, p: (usize, usize)) -> Option<(u16, u16)> {
-    if p.0 < ed.top || p.1 < ed.left {
-        return None;
+/// Draw the carets behind the first one in plain (non-wrap) mode. They are in the text's order, and
+/// a line in view is walked once for all that stand on it.
+fn paint_carets(ed: &Editor, text_area: Rect, gutter_w: u16, style: Style, buf: &mut Buffer) {
+    let carets = ed.carets().get(1..).unwrap_or(&[]);
+    let (tx, max_x) = (text_area.x + gutter_w, text_area.right());
+    for (y, row) in (text_area.y..text_area.bottom()).zip(ed.top..ed.text.line_count()) {
+        let to = |row| carets.partition_point(|s| s.head < (row, 0));
+        let here = &carets[to(row)..to(row + 1)];
+        if here.is_empty() {
+            continue;
+        }
+        let line = ed.text.line(row);
+        let mut cols = here.iter().map(|s| s.head.1).peekable();
+        let part = Part::behind(line, ed.left, tx, y, max_x);
+        for (x, l) in part.letters() {
+            while cols.next_if(|c| *c < l.col).is_some() {}
+            if l.cell >= ed.left && cols.peek().is_some_and(|c| *c < l.end) {
+                restyle(buf, x, y, style);
+            }
+        }
+        // One may stand behind the line's last letter.
+        if here[here.len() - 1].head.1 >= ed.text.char_len(row) {
+            if let Some(cell) = cells::count(line).checked_sub(ed.left).filter(|c| *c < max_x.saturating_sub(tx) as usize) {
+                restyle(buf, tx + cell as u16, y, style);
+            }
+        }
     }
-    let y = text_area.y + (p.0 - ed.top) as u16;
-    let x = text_area.x + gutter_w + (p.1 - ed.left) as u16;
-    if y >= text_area.bottom() || x >= text_area.right() {
-        return None;
-    }
-    Some((x, y))
 }
 
 fn mode_color(mode: &Mode) -> Color {
@@ -1325,6 +1290,273 @@ ccc", false);
         }
     }
 
+    /// `line` as a terminal draws it on rows of `tw` cells, and the row, cell and width of
+    /// the letter at `col`. A control character is a blank, as in the editor.
+    fn on_a_terminal(line: &str, col: usize, tw: usize) -> (alloc::vec::Vec<char>, Option<(usize, usize, usize)>) {
+        let blank = |(i, c): (usize, char)| if c.is_control() || (i == 0 && c == '\u{301}') { ' ' } else { c };
+        let chars: alloc::vec::Vec<char> = line.chars().enumerate().map(blank).collect();
+        let mut from = col.min(chars.len());
+        while from > 0 && chars.get(from) == Some(&'\u{301}') {
+            from -= 1;
+        }
+        let mut v = vt::Vt::new(tw, 40);
+        for (i, c) in chars.iter().enumerate() {
+            if *c != '\u{301}' {
+                v.feed(if i == from { b"\x1b[7m" } else { b"\x1b[27m" });
+            }
+            v.feed(alloc::format!("{c}").as_bytes());
+        }
+        let marked = |c: &&vt::Cell| c.attrs & vt::ATTR_REVERSE != 0;
+        let at = v.cells.iter().position(|c| marked(&c));
+        let place = at.map(|i| (i / tw, i % tw, v.cells.iter().filter(marked).count()));
+        let rows = if chars.is_empty() { 1 } else { v.cy + 1 };
+        (v.cells[..rows * tw].iter().map(|c| c.ch).collect(), place)
+    }
+
+    #[test]
+    fn a_long_wrapped_line_is_walked_a_few_times_for_a_frame() {
+        for (unit, times) in [("a", 2), ("\u{e9}", 16), ("\u{65e5}", 16), ("e\u{301}", 16)] {
+            let line = unit.repeat(40_000);
+            let long = line.chars().count();
+            let mut ed = Editor::new(None, &line, false);
+            ed.toggle_wrap();
+            for end in [false, true] {
+                if end {
+                    ed.text.move_end();
+                }
+                let before = cells::WALKED.get();
+                ed.scroll_to(76, 38);
+                render(&ed, Rect::new(0, 0, 80, 40), &mut Buffer::empty(Rect::new(0, 0, 80, 40)));
+                ed.move_up(20);
+                ed.move_down(20);
+                let walked = cells::WALKED.get() - before;
+                assert!(walked < times * long, "{unit:?}: {walked} characters for a line of {long}, at its end: {end}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_cursor_stays_on_its_letter_when_the_rows_above_it_go() {
+        // The top of the screen is the last row of a long line, and then the line has fewer rows:
+        // the window is wider, or the line was cut from elsewhere.
+        for wider in [false, true] {
+            let mut ed = Editor::new(None, &alloc::format!("{}\nXY", "a".repeat(100)), false);
+            ed.toggle_wrap();
+            ed.text.set_cursor(1, 1);
+            let small = Rect::new(0, 0, 14, 3);
+            let frame = |ed: &mut Editor, a: Rect| {
+                let (_, tw, th) = text_metrics(a, ed.text.line_count(), false);
+                ed.scroll_to(tw, th);
+                let mut b = Buffer::empty(a);
+                let (x, y) = render(ed, a, &mut b);
+                sym(&b, x, y)
+            };
+            assert_eq!(frame(&mut ed, small), 'Y');
+            assert!(ed.top_sub > 0, "the screen does not begin inside the long line");
+            if wider {
+                assert_eq!(frame(&mut ed, Rect::new(0, 0, 40, 3)), 'Y');
+            } else {
+                ed.text.set_cursor(0, 0);
+                ed.text.delete_range((0, 0), (0, 90));
+                ed.text.set_cursor(1, 1);
+                assert_eq!(frame(&mut ed, small), 'Y');
+            }
+        }
+    }
+
+    #[test]
+    fn no_screen_is_too_small() {
+        for (w, h) in (0..9).flat_map(|w| (0..4).map(move |h| (w, h))) {
+            for wrap in [false, true] {
+                let mut ed = Editor::new(None, "\u{65e5}e\u{301}\tb\u{65e5}\n\u{301}x", false);
+                if wrap {
+                    ed.toggle_wrap();
+                }
+                for _ in 0..8 {
+                    let a = Rect::new(0, 0, w, h);
+                    let mut b = Buffer::empty(a);
+                    let (tw, th) = (w.saturating_sub(4).max(1), h.saturating_sub(1) as usize);
+                    ed.scroll_to(tw, th);
+                    render(&ed, a, &mut b);
+                    ed.text.move_right();
+                }
+            }
+        }
+    }
+
+    // The terminal's own parser says what a line looks like and where its rows end.
+    #[test]
+    fn a_line_and_its_cursor_are_where_a_terminal_puts_them() {
+        const PARTS: [&str; 9] = ["a", "b", " ", "\u{e9}", "e\u{301}", "\u{65e5}", "\u{ac00}", "\t", "\u{301}"];
+        let mut seed = 11u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let wide = |c: char| matches!(c, '\u{65e5}' | '\u{ac00}');
+        for round in 0..3000 {
+            let lines: alloc::vec::Vec<String> = (0..3).map(|_| (0..next(12)).map(|_| PARTS[next(9)]).collect()).collect();
+            let mut ed = Editor::new(Some("f".into()), &lines.join("\n"), false);
+            if round % 2 == 0 {
+                ed.toggle_wrap();
+            }
+            for _ in 0..3 {
+                // Another window for each frame: what the last one left has to fit it.
+                let (tw, th) = (2 + next(9), 1 + next(4));
+                let a = Rect::new(0, 0, 4 + tw as u16, 1 + th as u16);
+                ed.text.set_cursor(next(3), next(20));
+                ed.scroll_to(tw as u16, th);
+                let mut b = Buffer::empty(a);
+                let (x, y) = render(&ed, a, &mut b);
+                let (row, col) = ed.text.cursor();
+                // All the rows of the text, and the cursor's place among them.
+                let (mut rows, mut place, mut top) = (alloc::vec::Vec::new(), None, 0);
+                for (i, line) in lines.iter().enumerate() {
+                    let here = if i == row { col } else { usize::MAX };
+                    let (cells, at) = on_a_terminal(line, here, if ed.wrap { tw } else { 200 });
+                    // Behind the last letter: the cell after it, or it where the row is full.
+                    let end = line.chars().count();
+                    let at = at.or_else(|| {
+                        let last = on_a_terminal(line, end.checked_sub(1)?, if ed.wrap { tw } else { 200 }).1?;
+                        Some((last.0, if last.1 + last.2 < tw || !ed.wrap { last.1 + last.2 } else { last.1 }, 1))
+                    });
+                    if i == row {
+                        place = Some(at.map_or((rows.len(), 0, 1), |(r, c, w)| (rows.len() + r, c, w)));
+                    }
+                    if i == ed.top {
+                        top = rows.len() + ed.top_sub;
+                    }
+                    rows.extend(cells.chunks(if ed.wrap { tw } else { 200 }).map(|c| c.to_vec()));
+                }
+                let (r, c, w) = place.unwrap();
+                let what = alloc::format!("{lines:?} {tw}x{th} wrap {} cursor {row}:{col} left {}", ed.wrap, ed.left);
+                assert_eq!((x as usize, y as usize), (4 + c - ed.left, r - top), "{what}");
+                assert!(c + w <= ed.left + tw, "{what}: the letter is not all in view");
+                for line in 0..th {
+                    let Some(want) = rows.get(top + line) else { break };
+                    let mut want = want[ed.left..ed.left + tw].to_vec();
+                    if wide(want[tw - 1]) {
+                        want[tw - 1] = ' ';
+                    }
+                    let got: alloc::vec::Vec<char> = (0..tw as u16).map(|x| b.get(4 + x, line as u16).unwrap()).map(|c| if c.is_rest() { ' ' } else { c.symbol }).collect();
+                    assert_eq!(got, want, "{what}: row {line}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_selection_covers_its_letters_whole() {
+        for wrap in [false, true] {
+            let mut ed = Editor::new(Some("f".into()), "a\u{65e5}e\u{301}bc", false);
+            if wrap {
+                ed.toggle_wrap();
+            }
+            for k in ['l', 'v', 'l', 'l'] {
+                ed.handle_key(KeyEvent::char(k));
+            }
+            let mut b = Buffer::empty(area());
+            let cur = render(&ed, area(), &mut b);
+            let lit: alloc::vec::Vec<bool> = (4..10).map(|x| b.get(x, 0).unwrap().style == theme::selection()).collect();
+            // Both cells of the wide letter, the letter with its accent, and b under the cursor.
+            assert_eq!((cur, lit), ((8, 0), alloc::vec![false, true, true, true, true, false]), "wrap {wrap}");
+        }
+    }
+
+    #[test]
+    fn a_match_of_one_character_covers_its_letter() {
+        // A pattern can match the letter alone, or its mark.
+        let part = Part::behind("\u{65e5}e\u{301}b", 0, 0, 0, 9);
+        for (col, want) in [(0, [true, true, false, false]), (1, [false, false, true, false]), (2, [false, false, true, false]), (3, [false, false, false, true])] {
+            let mut b = Buffer::empty(Rect::new(0, 0, 9, 1));
+            draw_part(&mut b, &part, Style::new(), &[]);
+            paint_selections(&mut b, &part, 4, &[((3, 0), (3, 9)), ((4, col), (4, col)), ((4, 7), (5, 1))]);
+            let lit: alloc::vec::Vec<bool> = (0..4).map(|x| b.get(x, 0).unwrap().style == theme::selection()).collect();
+            assert_eq!(lit, want, "column {col}");
+        }
+    }
+
+    #[test]
+    fn another_caret_is_on_its_letter() {
+        let mut ed = Editor::new(Some("f".into()), "a\u{65e5}\u{65e5}bcdef\ne\u{301}x\n", false);
+        let lit = |ed: &mut Editor, heads: &[(usize, usize)]| {
+            ed.set_carets(heads);
+            let mut b = Buffer::empty(Rect::new(0, 0, 12, 4));
+            paint_carets(ed, Rect::new(0, 0, 12, 4), 4, theme::cursor_block(Color::Reset), &mut b);
+            let at = |x, y| b.get(x, y).unwrap().style == theme::cursor_block(Color::Reset);
+            (0..4).flat_map(|y| (0..12).map(move |x| (x, y))).filter(|p| at(p.0, p.1)).collect::<alloc::vec::Vec<_>>()
+        };
+        // The first is the cursor, and is drawn as that. One stands behind the last letter, one on an empty line.
+        assert_eq!(lit(&mut ed, &[(0, 0), (0, 1), (0, 3), (1, 2), (1, 3), (2, 0)]), [(5, 0), (9, 0), (5, 1), (6, 1), (4, 2)]);
+        ed.left = 3;
+        assert_eq!(lit(&mut ed, &[(0, 0), (0, 1), (0, 2), (0, 3)]), [(4, 0), (6, 0)]);
+        ed.left = 2;
+        assert_eq!(lit(&mut ed, &[(0, 0), (0, 1), (0, 2)]), [(5, 0)], "half a letter holds no caret");
+        ed.top = 1;
+        assert_eq!(lit(&mut ed, &[(0, 0), (0, 2), (1, 2)]), [], "behind the end of what is in view");
+    }
+
+    #[test]
+    fn a_frame_with_many_carets_walks_the_line_a_few_times() {
+        for (unit, wrap) in [("a", false), ("a", true), ("\u{e9}", false), ("\u{e9}", true)] {
+            let line = unit.repeat(20_000);
+            let mut ed = Editor::new(None, &line, false);
+            if wrap {
+                ed.toggle_wrap();
+            }
+            ed.set_carets(&(0..20_000).map(|col| (0, col)).collect::<alloc::vec::Vec<_>>());
+            let mut b = Buffer::empty(Rect::new(0, 0, 80, 40));
+            let before = cells::WALKED.get();
+            ed.scroll_to(76, 38);
+            render(&ed, Rect::new(0, 0, 80, 40), &mut b);
+            let walked = cells::WALKED.get() - before;
+            assert!(walked < 12 * 20_000, "{unit:?}, wrap {wrap}: {walked} characters");
+            assert!((10..60).all(|x| b.get(x, 0).unwrap().style != theme::text()), "{unit:?}, wrap {wrap}: nothing is lit");
+        }
+    }
+
+    #[test]
+    fn a_message_of_several_lines_is_one_row_and_a_box_of_lines() {
+        let words = "missing method Foo\n\t\thave Foo()\r\n\t\twant Foo(int)";
+        let mut ed = Editor::new(Some("f".into()), "x", false);
+        ed.set_status(String::from(words));
+        let row = |b: &Buffer, y: u16, w: u16| (0..w).map(|x| b.get(x, y).unwrap().symbol).collect::<String>();
+        let a = Rect::new(0, 0, 90, 8);
+        let mut b = Buffer::empty(a);
+        render(&ed, a, &mut b);
+        assert!(row(&b, 7, 90).contains("missing method Foo have Foo() want Foo(int)"), "{:?}", row(&b, 7, 90));
+        // A diagnostic of the cursor's line, in the same words.
+        ed.status = None;
+        ed.diags.set(alloc::vec![crate::diag::LineDiag { line: 0, col: 0, end_col: 1, severity: DiagSeverity::Error, message: String::from(words) }]);
+        render(&ed, a, &mut b);
+        assert!(row(&b, 7, 90).contains("missing method Foo have Foo() want Foo(int)"), "{:?}", row(&b, 7, 90));
+        // Where the row is too short for it the box has its lines.
+        ed.set_status(String::from(words));
+        let a = Rect::new(0, 0, 30, 10);
+        let mut b = Buffer::empty(a);
+        render(&ed, a, &mut b);
+        let all: alloc::vec::Vec<String> = (0..9).map(|y| row(&b, y, 30)).collect();
+        for want in ["  missing method Foo ", "          have Foo() ", "          want Foo(int) "] {
+            assert!(all.iter().any(|r| r.contains(want.trim_start()) && !r.contains('\t')), "{want:?} in {all:?}");
+        }
+    }
+
+    #[test]
+    fn a_box_is_straight_and_holds_every_letter() {
+        let a = Rect::new(0, 0, 14, 9);
+        let mut b = Buffer::empty(a);
+        render_box(" t ", "\u{65e5}\u{672c}\u{8a9e}abcde\u{301}f\u{65e5}g\nx", 6, a, &mut b);
+        let rows: alloc::vec::Vec<String> = (0..9).map(|y| (0..14).map(|x| b.get(x, y).unwrap()).filter(|c| !c.is_rest()).map(|c| c.symbol).collect::<String>()).collect();
+        assert!(rows[5].contains("\u{65e5}\u{672c}\u{8a9e}abcd"), "{rows:?}");
+        assert!(rows[6].contains("\u{e9}f\u{65e5}g"), "{rows:?}");
+        assert!((5..8).all(|y| sym(&b, 13, y) == '\u{2502}'), "{rows:?}");
+        // Cut to one row, it ends in the dots, inside the box.
+        let mut b = Buffer::empty(a);
+        render_box(" t ", "\u{65e5}\u{672c}\u{8a9e}\u{65e5}\u{672c}\u{8a9e}", 1, a, &mut b);
+        let row: String = (0..14).map(|x| b.get(x, 7).unwrap()).filter(|c| !c.is_rest()).map(|c| c.symbol).collect();
+        assert!(row.contains("\u{65e5}\u{672c}\u{8a9e}..."), "{row:?}");
+    }
+
     // Every cell of the command row differs from every status, so the scenarios wait for that row
     // before they send a command whose answer they want to read.
     #[test]
@@ -1373,6 +1605,9 @@ ccc", false);
         assert_eq!(sym(&b, 1, 4), 'w');
         // cursor sits just past ":w" on the command row.
         assert_eq!(cur, (2, 4));
+        // Behind a wide letter and a joined accent it is as many cells on.
+        " \u{65e5}\u{65e5}e\u{301}".chars().for_each(|c| ed.handle_key(KeyEvent::char(c)));
+        assert_eq!(render(&ed, area(), &mut b), (8, 4));
     }
 
     #[test]

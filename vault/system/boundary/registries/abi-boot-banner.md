@@ -79,6 +79,7 @@ mirrors:
   - "tools/interactive/gpu-stall.tcl (EXTINCTION: only -- a display device that answers nothing for seconds)"
   - "tools/interactive/ls-halcyon-session-stall.exp (EXTINCTION: only -- the same in a graphical session)"
   - "tools/interactive/ut-errors.exp (EXTINCTION: only -- ut's line for a command that is not started)"
+  - "tools/interactive/ls-columns.exp (EXTINCTION: only -- the frames of ls -l and ns, and an escape sequence in a name)"
   - "tools/interactive/ls-last-line.exp (EXTINCTION: only -- a command's last line without a line break)"
   - "tools/interactive/ls-halcyon-wheel.exp (EXTINCTION: only -- the wheel in a tile)"
   - "tools/interactive/ls-halcyon-menu-click.exp (EXTINCTION: only -- a click in an object's menu)"
@@ -103,7 +104,9 @@ mirrors:
   - "tools/interactive/ls-early-key.exp (EXTINCTION: only -- a key that is pressed before the console listens)"
   - "tools/interactive/ls-first-start.exp (EXTINCTION: only -- a system without an owner gets one, across power cuts)"
   - "tools/interactive/ls-login-page.exp (EXTINCTION: only -- what stands on the login's page after a refusal and a recovery)"
+  - "tools/interactive/ls-renderer-gone.exp (EXTINCTION: only -- the console goes on at the serial line once its renderer has ended)"
   - "tools/interactive/ls-kept-disk.exp (EXTINCTION: only -- a disk that an earlier version left behind, under this system)"
+  - "tools/interactive/ls-people.exp (EXTINCTION: only -- an image for people: a session, a logout and a second session)"
   - "tools/interactive/ls-system-disk.exp (EXTINCTION: only -- the system's files on a disk of their own, behind the host owner's)"
   - "tools/interactive/ls-system-disk-no.exp (joey exited non-zero -- a start with the wrong system disk)"
   - "tools/interactive/ls-power.exp (EXTINCTION: only -- the machine switching itself off, and a press during the start)"
@@ -145,8 +148,7 @@ mirrors:
   - "tools/interactive/ls-halcyon-manual.exp (EXTINCTION: only — the Operator's Manual's Halcyon tasks on the default image)"
   - "tools/interactive/ls-jsc.exp (EXTINCTION: only — the JIT write thunk's out-of-bounds legs)"
   - "tools/interactive/ls-curl.exp (EXTINCTION: only — curl on the device's network)"
-  - "tools/interactive/ls-webkit.exp (EXTINCTION: only — the browser engine paints a page)"
-  - "tools/interactive/ls-halcyon-boosty.exp (EXTINCTION: only — the browser in a Halcyon tile)"
+  - "tools/interactive/ls-webkit.exp (EXTINCTION: only — curl on the device's network)"
   - "tools/interactive/ls-libs.exp (EXTINCTION: only — the browser library tests' gate)"
   - "tools/interactive/ls-logout.exp (EXTINCTION: only — what a logout ends)"
   - "tools/interactive/ls-descriptors.exp (EXTINCTION: only — the native descriptor witnesses' gate)"
@@ -211,7 +213,7 @@ literal-mentions:
   - "tools/interactive/go8d.exp (a prose note)"
   - "tools/check-console-lines.py (exempts the base line by its text; a reword only drops the exemption, and the check then fails)"
 created: 2026-08-01
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 ## The surface
 
@@ -684,6 +686,11 @@ new mirror of the unchanged prefix.
 
 The `ls-login-page` scenario fails on `EXTINCTION:` at every wait from the boot to the
 session. It is a new mirror of the unchanged prefix.
+
+### People consumer (December 30)
+
+The `ls-people` scenario fails on `EXTINCTION:` before the first login and at the logout
+between its two sessions. It is a new mirror of the unchanged prefix.
 
 ### Login-keys consumer (December 29)
 

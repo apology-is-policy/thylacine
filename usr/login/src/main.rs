@@ -1359,11 +1359,11 @@ unsafe fn seed_session_env(user: &[u8]) {
     // Mirrors the shell's static $path (eval/stmt.rs resolve_command) so `which`
     // and POSIX/Go tools agree with what `ut` runs; drift is a bug. /clade/bin is
     // the Clade C/C++ toolchain (absent when that chunk is off -- a harmless miss).
-    // /webkit/bin is the browser. The two /viv entries are the phenotype-BY-LOCATION mounts (git, then the
+    // The two /viv entries are the phenotype-BY-LOCATION mounts (git, then the
     // busybox applets): they were the drift this comment warned about -- `git`
     // ran because ut's static list had /viv/bin while `which git` failed because
     // this one did not.
-    let path_val: &[u8] = b"/bin:/goroot/bin:/clade/bin:/webkit/bin:/viv/bin:/viv/abin";
+    let path_val: &[u8] = b"/bin:/goroot/bin:/clade/bin:/viv/bin:/viv/abin";
     // W1-a (AUX-ROADMAP Stream 0): the shipped Linux git lives at /viv/bin and
     // finds NOTHING without these -- its helpers (git-remote-https,
     // git-upload-pack: the exec closure Design D 13.10.8 requires to sit

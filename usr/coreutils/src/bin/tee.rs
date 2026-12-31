@@ -18,6 +18,7 @@ use libthyla_rs::env::{self, Args};
 use libthyla_rs::err::Error;
 use libthyla_rs::fs::{File, OpenOptions};
 use libthyla_rs::io::{self, Read, Write};
+use coreutils::complain;
 use libthyla_rs::eprintln;
 
 #[no_mangle]
@@ -53,7 +54,7 @@ fn run(args: Args) -> i64 {
                 match ch {
                     'a' => append = true,
                     _ => {
-                        eprintln!("tee: invalid option -- '{}'", ch);
+                        complain!("tee: invalid option -- '{}'", ch);
                         return 1;
                     }
                 }
@@ -85,7 +86,7 @@ fn run(args: Args) -> i64 {
         match opened {
             Ok(f) => sinks.push(f),
             Err(e) => {
-                eprintln!("tee: {}: {}", path, e);
+                complain!("tee: {}: {}", path, e);
                 status = 1;
             }
         }
@@ -100,7 +101,7 @@ fn run(args: Args) -> i64 {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) => {
-                eprintln!("tee: stdin: {}", e);
+                complain!("tee: stdin: {}", e);
                 status = 1;
                 break;
             }
@@ -142,7 +143,7 @@ fn run(args: Args) -> i64 {
     }
     for f in sinks {
         if let Err(e) = f.close() {
-            eprintln!("tee: write error: {}", e);
+            complain!("tee: write error: {}", e);
             status = 1;
         }
     }

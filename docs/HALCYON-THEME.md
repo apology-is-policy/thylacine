@@ -233,7 +233,11 @@ tapestryd by being read — it is pushed. The session's `declare` already
 carries per-display authority (`H-4b`), and `scale <pct>` is the precedent
 for a ctl verb that re-decides a display-wide visual: a declared session
 pushes its resolved theme the same way. A display with no declared session
-keeps the system file.
+keeps the system file. **As built (2026-12-30):** what a session has pushed goes
+with it, and the compositor's own bundle is in force again. That is still the
+built-in, for the compositor starts before the disk with the system file is
+there (the tapestryd dossier's caveat). A push by the console's renderer while
+a session has the display is kept for the console and not put on.
 
 ### 3.5 The existing export stays downstream
 

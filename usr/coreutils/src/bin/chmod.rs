@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use libthyla_rs::env::{self, Args};
+use coreutils::complain;
 use libthyla_rs::{eprintln, fs};
 
 #[no_mangle]
@@ -59,7 +60,7 @@ fn run(args: Args) -> i64 {
     let spec = ops[0];
     let numeric = parse_octal(spec);
     if numeric.is_none() && !is_symbolic(spec) {
-        eprintln!("chmod: invalid mode: '{}'", spec);
+        complain!("chmod: invalid mode: '{}'", spec);
         return 1;
     }
     let mut status = 0;
@@ -70,19 +71,19 @@ fn run(args: Args) -> i64 {
                 Ok(md) => match apply_symbolic(md.mode() & 0o777, spec) {
                     Some(m) => m,
                     None => {
-                        eprintln!("chmod: invalid mode: '{}'", spec);
+                        complain!("chmod: invalid mode: '{}'", spec);
                         return 1;
                     }
                 },
                 Err(e) => {
-                    eprintln!("chmod: {}: {}", path, e);
+                    complain!("chmod: {}: {}", path, e);
                     status = 1;
                     continue;
                 }
             },
         };
         if let Err(e) = fs::chmod(path, new_mode) {
-            eprintln!("chmod: {}: {}", path, e);
+            complain!("chmod: {}: {}", path, e);
             status = 1;
         }
     }

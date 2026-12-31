@@ -43,7 +43,7 @@ Generated — do not edit between the markers (`quaestor render`).
 | [[arc-vivarium]] | active | 2 |
 | [[arc-weft]] | active | 4 |
 
-## Open seams: 66
+## Open seams: 65
 
 - [[seam-242-selftest-nonfatal]] (sub-netd-nic)
 - [[seam-350-async-eagain]] (sub-kernel-ninep-client)
@@ -83,7 +83,6 @@ Generated — do not edit between the markers (`quaestor render`).
 - [[seam-legate-member-sweep-race]] (sub-kernel-proc)
 - [[seam-loom-rearm-needs-blocking-enter]] (sub-kernel-loom)
 - [[seam-loom-sqpoll-p3s]] (sub-kernel-loom, sub-kernel-poll)
-- [[seam-mount-graph-unmodeled]] (sub-kernel-territory)
 - [[seam-native-exec-drops-sig-ign]] (sub-kernel-notes, sub-pouch-signal)
 - [[seam-nuname-trust-stamp]] (sub-kernel-syscall-dispatch, sub-kernel-ninep-attach)
 - [[seam-pouch-dirfd]] (sub-pouch-fs)
@@ -114,12 +113,12 @@ Generated — do not edit between the markers (`quaestor render`).
 
 ## Recent changes
 
-- 2026-12-30 [[chg-2026-12-30-a-page-for-each-question-of-the-first-start]] — A page for each question of the first start and the login
-- 2026-12-30 [[chg-2026-12-30-a-restore-leaves-the-keys-with-the-shell]] — A layout that is restored leaves the keys with the shell
-- 2026-12-30 [[chg-2026-12-30-login-says-what-the-server-answered]] — login says what the file server answered at the logout
-- 2026-12-30 [[chg-2026-12-30-own-files-in-front-of-the-systems]] — A person's own files in front of the system's
-- 2026-12-30 [[chg-2026-12-30-the-console-follows-the-displays-scale]] — The console's text follows the display's scale
-- 2026-12-30 [[chg-2026-12-30-the-first-green-hour]] — The Mac app's first green hour
-- 2026-12-30 [[chg-2026-12-30-the-frames-of-a-line-go-before-its-cells]] — The frames of a line go before its cells
-- 2026-12-30 [[chg-2026-12-30-the-keys-type-in-the-persons-layout]] — The keys type in the layout of the person
+- 2026-12-31 [[chg-2026-12-31-a-clean-page-is-not-cleared-again]] — A page that is known to be clean is not cleared again
+- 2026-12-31 [[chg-2026-12-31-a-frame-counts-cells]] — A frame counts cells, and no drawn name drives a terminal
+- 2026-12-31 [[chg-2026-12-31-a-letter-has-its-cells-in-kaua-and-nora]] — A letter has the cells that the terminal gives it, in kaua and in nora
+- 2026-12-31 [[chg-2026-12-31-a-sessions-look-goes-with-it]] — A session's look goes with the session
+- 2026-12-31 [[chg-2026-12-31-an-error-says-no-control-character]] — An error line says no control character of a name
+- 2026-12-31 [[chg-2026-12-31-the-pools-counts-are-one-word]] — The pool's two counts are one word
+- 2026-12-31 [[chg-2026-12-31-the-pools-own-room-is-told]] — Without a limit it is the pool's room that is told
+- 2026-12-31 [[chg-2026-12-31-the-shells-line-on-the-screen]] — What is typed is drawn, and nothing is drawn over it
 <!-- generated:end -->
