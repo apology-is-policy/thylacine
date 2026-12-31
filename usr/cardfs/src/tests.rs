@@ -661,19 +661,31 @@ fn the_last_line_has_room_for_all_of_it() {
 /// The end of the program, by why there is nobody any more.
 #[test]
 fn the_last_line_is_there_whatever_ended_it() {
-    use crate::boot::{last, End, Said};
-    let mut m = model();
-    let mut c = Client::open(&mut m);
-    for (served, good, want) in [
-        (Ok(End::Closed), true, "cardfs: no request had to be repeated, at 50000 kHz at most over 4 line(s)\n"),
-        (Ok(End::Gone), false, "cardfs: no request had to be repeated, at 50000 kHz at most over 4 line(s)\n"),
-        (Ok(End::Broken("a reason")), false, "cardfs: a reason; both disks are gone until the machine starts again\n"),
-        (Err(-4), false, "cardfs: nobody can be waited for: -4\n"),
-    ] {
-        let mut said = Said::new();
-        let (pen, reader) = said.split();
-        assert_eq!(last(served, c.server.disks(), pen), good);
-        assert_eq!((reader.get(0), reader.get(1)), (Some(want), None));
+    use crate::boot::{behind, last, End, Said, SENTENCES};
+    const CARD: &str = "cardfs: no request had to be repeated, at 50000 kHz at most over 4 line(s)\n";
+    for full in [false, true] {
+        for (served, good, fault, want) in [
+            (Ok(End::Closed), true, None, CARD),
+            (Ok(End::Gone), false, None, CARD),
+            (Ok(End::Broken("a reason")), false, Some("cardfs: a reason; both disks are gone until the machine starts again\n"), CARD),
+            (Err(-4), false, None, "cardfs: nobody can be waited for: -4\n"),
+        ] {
+            let mut m = model();
+            let mut c = Client::open(&mut m);
+            let mut said = Said::new();
+            let (mut pen, reader) = said.split();
+            let mut told = 0;
+            if full {
+                // Every place is used: the sentences, and the one for the pool's end.
+                while pen.leave(format_args!("one more")) {}
+                c.server.disks().let_go();
+                assert!(behind(c.server.disks(), &mut pen));
+                told = SENTENCES + 1;
+            }
+            assert_eq!(last(served, c.server.disks(), pen), good);
+            let lines: Vec<_> = (told..).map_while(|i| reader.get(i)).collect();
+            assert_eq!(lines, fault.into_iter().chain([want]).collect::<Vec<_>>(), "{full}");
+        }
     }
 }
 
@@ -846,6 +858,9 @@ impl crate::boot::Line for Pieces<'_> {
         self.got.extend(&buf[..n]);
         Ok(n)
     }
+    fn says(&mut self) -> i16 {
+        0
+    }
 }
 
 fn run(m: &mut Model, line: &mut Pieces) -> (crate::boot::End, usize) {
@@ -898,6 +913,159 @@ fn the_bytes_come_in_any_pieces() {
     assert_eq!(end(&talk[1], 9, false), End::Broken("a request before the version"));
 }
 
+/// The first start on the real board that read its card ended here: the kernel closes the files and the line and waits for no Rclunk.
+#[test]
+fn a_line_that_closes_behind_the_clunks_is_an_orderly_end() {
+    use crate::boot::{End, Line, DOWN, UNREAD};
+    /// Takes so many whole answers, and then none. What was sent before still comes, `piece` bytes at a time. The last is what a poll says from then on.
+    struct Closes<'a>(Pieces<'a>, usize, bool, i16);
+    impl Line for Closes<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+            self.0.read(buf)
+        }
+        fn write(&mut self, buf: &[u8]) -> Result<usize, ()> {
+            match self.1 {
+                0 if self.2 => Err(()),
+                0 => Ok(0),
+                _ => {
+                    self.1 -= 1;
+                    self.0.write(buf)
+                }
+            }
+        }
+        fn says(&mut self) -> i16 {
+            if self.1 == 0 { self.3 } else { 0 }
+        }
+    }
+    let fid = |n: u32| n.to_le_bytes();
+    let clunk = |tag: u16, n: u32| message(P9_TCLUNK, tag, &[&fid(n)]);
+    let write = message(P9_TWRITE, 9, &[&fid(3), &0u64.to_le_bytes(), &512u32.to_le_bytes(), &[0x5a; 512]]);
+    let begun = [
+        message(P9_TVERSION, 0xffff, &[&8192u32.to_le_bytes(), &text("9P2000.L")]),
+        message(P9_TATTACH, 1, &[&fid(0), &P9_NOFID.to_le_bytes(), &text("system"), &text(""), &fid(0)]),
+        message(P9_TWALK, 2, &[&fid(0), &fid(3), &1u16.to_le_bytes(), &text("3")]),
+        message(P9_TLOPEN, 3, &[&fid(3), &fid(2)]),
+        message(P9_TREAD, 4, &[&fid(3), &0u64.to_le_bytes(), &512u32.to_le_bytes()]),
+    ];
+    let unheard = || End::Broken("the client does not take its answer");
+    let left = || End::Broken("the client went and left a file open");
+    // What follows the read, how many answers are taken in all, how it ends, and whether the write was done.
+    let cases = [
+        (vec![clunk(5, 3), clunk(6, 0)], 7, End::Closed, false),
+        (vec![clunk(5, 3), clunk(6, 0)], 6, End::Closed, false),
+        (vec![clunk(5, 3), clunk(6, 0)], 5, End::Closed, false),
+        (vec![clunk(5, 3), clunk(6, 0)], 4, unheard(), false),
+        (vec![clunk(5, 3), clunk(6, 0)], 3, unheard(), false),
+        (vec![clunk(5, 3), clunk(6, 0)], 2, unheard(), false),
+        (vec![clunk(5, 3), clunk(6, 0)], 1, unheard(), false),
+        (vec![clunk(5, 3), clunk(6, 0)], 0, unheard(), false),
+        (vec![], 4, unheard(), false),
+        // Whoever goes in order lets go of its files first, heard or not.
+        (vec![], 5, left(), false),
+        (vec![clunk(5, 0)], 6, left(), false),
+        (vec![clunk(5, 0)], 5, left(), false),
+        // A clunk that was refused is an answer that has to go out. Whether somebody hears what went out, nobody knows.
+        (vec![clunk(5, 7)], 5, unheard(), false),
+        (vec![clunk(5, 0), clunk(6, 7)], 5, unheard(), false),
+        (vec![clunk(5, 3), clunk(6, 7)], 6, unheard(), false),
+        (vec![clunk(5, 3), clunk(6, 7)], 7, End::Closed, false),
+        // So is one with a byte more than the kernel's.
+        (vec![message(P9_TCLUNK, 5, &[&fid(3), &[0]])], 5, unheard(), false),
+        (vec![clunk(5, 0), message(P9_TCLUNK, 6, &[&fid(3), &[0]])], 5, unheard(), false),
+        // Whoever has closed its line has nothing more to ask for.
+        (vec![clunk(5, 0), write.clone()], 5, unheard(), false),
+        (vec![write.clone(), clunk(6, 3)], 5, unheard(), true),
+        (vec![clunk(5, 0), write[..write.len() - 1].to_vec()], 5, End::Broken("the client went in the middle of a message"), false),
+    ];
+    for (n, (behind, takes, wanted, written)) in cases.iter().enumerate() {
+        let all = [begun.concat(), behind.concat()].concat();
+        for (piece, says) in [(usize::MAX, true), (usize::MAX, false), (5, true), (11, false)] {
+            let mut m = model();
+            let before = m.data.get(&POOL_AT.0).copied();
+            let end = {
+                let mut server = Server::new(OnCard::new(Card::start(&mut m, HOST, Slot::Mute, Pace::Best).unwrap()).unwrap());
+                let (mut asked, mut answer) = (vec![0; MOST].into_boxed_slice(), vec![0; MOST].into_boxed_slice());
+                let mut line = Closes(Pieces { brings: &all, piece, takes: usize::MAX, got: vec![], breaks: false }, *takes, says, DOWN);
+                crate::boot::talk(&mut server, &mut line, (&mut asked[..]).try_into().unwrap(), (&mut answer[..]).try_into().unwrap(), |_| ())
+            };
+            assert_eq!(end, *wanted, "case {n}, {piece}");
+            assert_eq!(m.data.get(&POOL_AT.0).copied() != before, *written, "case {n}, {piece}");
+        }
+    }
+    // A line that takes nothing and is not known to be down. A poll has a bit each for something to read, room, an error, a hang-up and no line at all.
+    let all = [begun.concat(), clunk(5, 3)].concat();
+    for says in 0..0x40 {
+        let mut m = model();
+        let mut server = Server::new(OnCard::new(Card::start(&mut m, HOST, Slot::Mute, Pace::Best).unwrap()).unwrap());
+        let (mut asked, mut answer) = (vec![0; MOST].into_boxed_slice(), vec![0; MOST].into_boxed_slice());
+        let mut line = Closes(Pieces { brings: &all, piece: 100, takes: usize::MAX, got: vec![], breaks: false }, 5, true, says);
+        let end = crate::boot::talk(&mut server, &mut line, (&mut asked[..]).try_into().unwrap(), (&mut answer[..]).try_into().unwrap(), |_| ());
+        assert_eq!(end, if says == DOWN || says == DOWN | UNREAD { End::Closed } else { unheard() }, "{says:#x}");
+    }
+}
+
+/// Both files are open, their two Tclunks come in any two pieces, and the line closes behind any number of bytes of the
+/// two answers. Nothing is sent behind that, and that the pool was let go is seen all the same.
+#[test]
+fn the_two_clunks_at_each_byte_of_the_close() {
+    use crate::boot::{talk, End, Line, DOWN};
+    struct Cut<'a> {
+        input: &'a [u8],
+        first: usize,
+        left: usize,
+        output: Vec<u8>,
+        failed: bool,
+        polls: u32,
+    }
+    impl Line for Cut<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+            let n = self.input.len().min(buf.len()).min(self.first);
+            self.first = usize::MAX;
+            buf[..n].copy_from_slice(&self.input[..n]);
+            self.input = &self.input[n..];
+            Ok(n)
+        }
+        fn write(&mut self, buf: &[u8]) -> Result<usize, ()> {
+            assert!(!self.failed, "a second send after hangup");
+            if self.left == 0 {
+                self.failed = true;
+                return Err(());
+            }
+            let n = self.left.min(buf.len());
+            self.left -= n;
+            self.output.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn says(&mut self) -> i16 {
+            self.polls += 1;
+            if self.failed { DOWN } else { 0 }
+        }
+    }
+    let input = [message(P9_TCLUNK, 71, &[&2u32.to_le_bytes()]), message(P9_TCLUNK, 72, &[&3u32.to_le_bytes()])].concat();
+    let reply = [message(P9_RCLUNK, 71, &[]), message(P9_RCLUNK, 72, &[])].concat();
+    let (mut asked, mut answer) = (vec![0; MOST], vec![0; MOST]);
+    for split in 1..=input.len() {
+        for keep in 0..=reply.len() {
+            let mut m = Model::new(SECTORS);
+            m.data.insert(0, table());
+            let mut c = Client::open(&mut m);
+            let mut wire = Cut { input: &input, first: split, left: keep, output: vec![], failed: false, polls: 0 };
+            let mut observed = vec![];
+            let end = talk(&mut c.server, &mut wire, (&mut asked[..]).try_into().unwrap(), (&mut answer[..]).try_into().unwrap(), |d| {
+                let mut released = false;
+                d.without_the_pool(|_| released = true);
+                observed.push(released);
+            });
+            assert_eq!(end, End::Closed, "split {split} keep {keep}");
+            assert!(wire.input.is_empty());
+            assert_eq!(wire.output.as_slice(), &reply[..keep]);
+            assert_eq!(wire.polls, u32::from(keep < reply.len()));
+            assert_eq!(observed, [false, true], "split {split} keep {keep}");
+            assert!(c.server.fid(2).is_err() && c.server.fid(3).is_err());
+        }
+    }
+}
+
 /// Neither disk comes back after that, so it does not go on as if they could: the answer, why, the last line, and the end.
 #[test]
 fn a_card_that_is_gone_ends_the_server() {
@@ -911,9 +1079,10 @@ fn a_card_that_is_gone_ends_the_server() {
         message(P9_TLOPEN, 3, &[&fid(2), &fid(0)]),
     ]
     .concat();
-    let run = |gone: bool, piece: usize| {
+    let clunk = message(P9_TCLUNK, 5, &[&fid(2)]);
+    let run = |gone: bool, last_of_all: &[u8], piece: usize| {
         let mut m = model();
-        let all = [&start[..], &read, &read, &read].concat();
+        let all = [&start[..], &read, &read, &read, last_of_all].concat();
         let mut line = Pieces { brings: &all, piece, takes: usize::MAX, got: vec![], breaks: false };
         let mut disks = OnCard::new(Card::start(&mut m, HOST, Slot::Mute, Pace::Best).unwrap()).unwrap();
         disks.card().regs().present = !gone;
@@ -936,13 +1105,17 @@ fn a_card_that_is_gone_ends_the_server() {
     };
     let begun = [P9_TVERSION + 1, P9_TATTACH + 1, P9_TWALK + 1, P9_TLOPEN + 1];
     for piece in [usize::MAX, 9] {
-        let (good, lines, kinds) = run(true, piece);
+        let (good, lines, kinds) = run(true, &clunk, piece);
         assert!(!good, "the Warden and whoever asks hear of it");
         assert_eq!(lines, ["cardfs: the card is gone\n", "cardfs: NOT CLEAN, at 50000 kHz at most over 4 line(s); 1 request(s) failed for good, the last one with this: the card is gone\n"]);
         assert_eq!(kinds, [&begun[..], &[P9_RLERROR]].concat(), "the one who asked has an answer, and nobody else gets one");
-        let (good, lines, kinds) = run(false, piece);
+        let (good, lines, kinds) = run(false, &clunk, piece);
         assert_eq!((good, lines.len()), (true, 1));
-        assert_eq!(kinds, [&begun[..], &[P9_TREAD + 1; 3]].concat());
+        assert_eq!(kinds, [&begun[..], &[P9_TREAD + 1; 3], &[P9_TCLUNK + 1]].concat());
+        // One that goes with its file open, also one that only reads, has not ended in order.
+        let (good, lines, _) = run(false, &[], piece);
+        assert!(!good);
+        assert_eq!(lines, ["cardfs: the client went and left a file open; both disks are gone until the machine starts again\n", "cardfs: no request had to be repeated, at 50000 kHz at most over 4 line(s)\n"]);
     }
     // It says so of itself, whoever serves it: a card that fails one request is still there.
     let mut m = model();
@@ -969,7 +1142,7 @@ fn what_went_wrong_is_told() {
         message(P9_TREAD, 5, &[&fid(2), &0u64.to_le_bytes(), &512u32.to_le_bytes()]),
     ];
     let mut told = |messages: &[Vec<u8>], plan: Vec<(usize, Fault)>| {
-        let (mut m, all) = (model(), messages.concat());
+        let (mut m, all) = (model(), [messages.concat(), message(P9_TCLUNK, 6, &[&fid(2)])].concat());
         m.plan = plan;
         let mut line = Pieces { brings: &all, piece: usize::MAX, takes: usize::MAX, got: vec![], breaks: false };
         let (end, told) = run(&mut m, &mut line);
@@ -1008,6 +1181,9 @@ fn an_answer_is_out_before_a_word_about_it() {
         fn write(&mut self, buf: &[u8]) -> Result<usize, ()> {
             self.1.borrow_mut().push("some of it");
             Ok(buf.len().min(16))
+        }
+        fn says(&mut self) -> i16 {
+            0
         }
     }
     let all = [message(P9_TVERSION, 0xffff, &[&u32::MAX.to_le_bytes(), &text("9P2000.L")]), message(P9_TCLUNK, 8, &[&9u32.to_le_bytes()])].concat();
