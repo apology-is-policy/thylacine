@@ -60,9 +60,13 @@ pub trait Line {
     /// Waits for some. 0 when there will be no more.
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()>;
     fn write(&mut self, buf: &[u8]) -> Result<usize, ()>;
-    /// Whether the client has closed it. What it sent before may still have to be read.
-    fn over(&mut self) -> bool;
+    /// What a poll says of it now, or 0 when that says nothing.
+    fn says(&mut self) -> i16;
 }
+
+/// A line that was taken down has both, the hang-up and the error. What was sent before may still have to be read.
+pub const DOWN: i16 = 0x18;
+pub const UNREAD: i16 = 0x01;
 
 /// Why there is nobody to serve any more.
 #[derive(Debug, PartialEq, Eq)]
@@ -79,7 +83,8 @@ pub enum End {
 ///
 /// The kernel sends the Tclunk of a file that is closed without waiting for the answer, and may take the line down behind
 /// it. What it sent before still comes, and then the end. So behind a line that is closed the good answer to a clunk is
-/// one that nobody waits for, and nothing but more of these may follow. All else that nobody hears is a fault.
+/// one that nobody waits for, and nothing but more of these may follow. Any other answer that cannot be written is a
+/// fault. So is an end with a file still open: the kernel hangs up on a session that it has given up, too.
 pub fn talk<D: Disks>(server: &mut Server<D>, line: &mut impl Line, asked: &mut [u8; MOST], answer: &mut [u8; MOST], mut after: impl FnMut(&mut D)) -> End {
     const CLUNK: usize = 11;
     const UNHEARD: End = End::Broken("the client does not take its answer");
@@ -87,6 +92,7 @@ pub fn talk<D: Disks>(server: &mut Server<D>, line: &mut impl Line, asked: &mut 
     loop {
         // There is room: a message that is not whole is shorter than the longest.
         match line.read(&mut asked[have..]) {
+            Ok(0) if have == 0 && server.in_use() => return End::Broken("the client went and left a file open"),
             Ok(0) if have == 0 => return End::Closed,
             Ok(0) => return End::Broken("the client went in the middle of a message"),
             Ok(n) => have += n,
@@ -112,7 +118,7 @@ pub fn talk<D: Disks>(server: &mut Server<D>, line: &mut impl Line, asked: &mut 
             while !left.is_empty() && !closed {
                 match line.write(left) {
                     Ok(n) if n > 0 => left = &left[n.min(left.len())..],
-                    _ if done && line.over() => closed = true,
+                    _ if done && line.says() & !UNREAD == DOWN => closed = true,
                     _ => return UNHEARD,
                 }
             }

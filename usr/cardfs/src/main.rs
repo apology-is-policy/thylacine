@@ -20,7 +20,7 @@
 
 use core::fmt;
 
-use cardfs::boot::{behind, last, talk, told, Line, Pen, Reader, Said, Text, Told};
+use cardfs::boot::{behind, last, talk, told, Line, Pen, Reader, Said, Text, Told, DOWN, UNREAD};
 use cardfs::card::OnCard;
 use cardfs::{Server, MOST};
 use libdriver::driver::{map_mmio, run, Clock, Driver, DriverVa, EXIT_SERVE};
@@ -144,13 +144,15 @@ impl Line for Client {
         // SAFETY: the pointer and the length are the buffer's.
         usize::try_from(unsafe { t_write(self.0, buf.as_ptr(), buf.len()) }).map_err(|_| ())
     }
-    /// The kernel has one error for every write that fails here, so the line itself is asked. One that was taken down has both.
-    fn over(&mut self) -> bool {
+    /// A write that fails because the line is down has the error that others have too, so the line itself is asked.
+    fn says(&mut self) -> i16 {
         let mut line = TPollFd { fd: self.0 as i32, events: 0, revents: 0 };
         // SAFETY: a record of its own.
-        unsafe { t_poll(&mut line, 1, 0) == 1 && line.revents == T_POLLHUP | T_POLLERR }
+        if unsafe { t_poll(&mut line, 1, 0) } == 1 { line.revents } else { 0 }
     }
 }
+
+const _: () = assert!(DOWN == T_POLLHUP | T_POLLERR && UNREAD == T_POLLIN);
 
 struct CardServer(OnCard<Window>);
 
