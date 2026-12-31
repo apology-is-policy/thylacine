@@ -23,6 +23,28 @@ needed the operator.
 
 ---
 
+## 2026-12-31 -- aux: a clean page is not cleared twice
+
+**What the wipe cost.** Since the vote of 2026-12-29 the kernel wipes memory as it comes back. The allocation went on clearing whatever it had promised zeroed, for nothing said which of the pages were clean already. The vote had a third point for that, to be built only if the cost is felt on the Pi, and Corona measured it there: 18 to 20 % fewer pictures a second with the wipe, and in 30 seconds 6.4 GB cleared for the second time, 3.65 s of processor time.
+
+**Whose word it is.** The first shape was a mark on the head of a block, and then a split and a merge have to decide what is true of the whole. The word is each page's own instead: it is set where the page is wiped, in one place, and nothing that moves blocks about has a say in it. It is taken off before anybody writes.
+
+**What the second clearing had hidden.** Review WWWW found no path on which the kernel is wrong about its own pages, and two things beside it. A device can write late into a buffer that its driver has let go; the clearing at the next allocation used to take that away, and with the mark it would not. The kernel knows which buffers a device was told of, so those are wiped and say nothing. And the check that reads a clean page before it is believed ended with the suite, before the first driver and the first program: it was quiet about the only kind of mistake that this change uncovers. It can stay on for a whole run now (`THYLACINE_DOUBT_CLEAN=1`), and a page that comes back while it still says that it is clean stops every kernel, which is a page given back twice.
+
+**A test that counted wrong.** The new test for a device's buffer asked for exactly the buffer's four pages wiped, and was red on GitHub's machines. The first reason that I wrote down for it was read out of the code and wrong: that the buffer's own record is a block by itself. It has 840 bytes; it was the last on a page of small objects, and that page goes back with it. The count of that page is in the test now, and the reason beside it is a measured one.
+
+**What it gives back.** Corona ran the same scenario on the Pi again, main and this change in turn, twice each: 7.1 to 9.3 % more pictures a second in each of the three long windows, and the slower run with the change above the faster one without it. Runs of one kernel differ by up to 6 %. That is a part of what the wipe costs and not all of it, as it must be: the second clearing is gone, the first one is the point of the vote.
+
+**The runs.** On GitHub: the kernel with the mark, six jobs, with 25 planted faults and two controls of it; the five changes together, 13 jobs with 213 fault rows and controls. On the Mac, all five together: 49 host tests that name a changed file, and the gate image's scenarios twice over, first with every clean page read before it is believed (all 19 consoles say so) and then as it is given out, with the two of the Mac's line as well. Each kernel passed 3567 of its 3571 tests and skipped 4, and no page that said it was clean was not. One scenario, `ls-halcyon-ballast`, was red in both rounds, as it is on main; its cure is on Corona's branch (S29-819). The image for people: `ls-login-page`, `ls-first-start` twice, ten first looks in a row, `ls-kept-disk` and `ls-people`, all green.
+
+**A check that failed for want of network memory.** The check of the serial bridge fills a socket to see how much it holds, and stopped one round of scenarios before it began: macOS had no network memory to give for a moment and said ENOBUFS. That is a statement about the machine and not about the buffer. The check measures again, says so, and gives up after five tries.
+
+**A keyboard that types what the console cannot draw.** The rounds with the new app were red after seven seconds, because their script types by the places of keys on a US keyboard and the Mac was on another layout. The cure of that is one argument. The picture that the red run left was worth more: hollow boxes where letters should be. The guest had typed the right letters and the fixed-width face had no picture for them; 258 of the 460 characters that the system's layouts type were missing. My first word to the operator about it was that every terminal of Halcyon shows the boxes too. That was wrong, and the code says so: Halcyon falls back to its body face.
+
+**What a count does not show.** The clip test pins how many glyphs lose rows at each size, and new numbers for it would have been enough to turn it green. A picture of the letters with and without the clip showed what the numbers hid: in the italic cut the cell takes the whole caron of a d-caron, and the letter reads as a d. It is taken upright now.
+
+**One reader written twice.** The tool that bakes the font reads the keyboard layouts, and a test in another language reads them again, so that a new layout cannot type a hollow box unseen. Both were mine and both passed over the signs that a layout gives by number. Review XXXX compared them with the real parser and with what macOS says its own layouts type: a narrow space was missing, and the fourteen signs of a Mac's Option key.
+
 ## 2026-12-31 -- Leda: a second answer, and a card that is written sector by sector
 
 **What came out.** The board's owner gives its word for the card's slot only when two answers of the firmware, 5 ms apart, are good and the same (05cbed4cb, a1956e52c). Fourteen starts on GitHub's emulated Pi 4 (run 52867795234, tree 93f823c89) were as they have to be: the good one, twelve with a firmware that turns bad, late, silent or stuck before, between and behind the two answers, and a Warden that dies. No card had another byte afterwards. 

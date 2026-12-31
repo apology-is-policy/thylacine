@@ -84,7 +84,7 @@ hazards: [haz-driver-panic-dos]
 abis: [abi-trusted-seat, abi-native-nonblock]
 design: ["docs/BOARD-CARD-LOSS.md", "docs/GRAPHICAL-SAK-OWNERSHIP.md", "docs/GRAPHICAL-SAK-PORTABILITY.md", "docs/HALCYON-TRUSTED-EPISODE.md", "docs/COMPOSITOR-SUPERVISION.md"]
 created: 2026-09-18
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 ## A gone compositor is retired, then the next admitted (2026-12-15; COMPOSITOR-SUPERVISION.md section 4)
 
@@ -1369,7 +1369,8 @@ a trusted screen too. `Mods::press` makes a small letter a capital by it, so tha
 a capital as well (Plan 9's rule, and the Mac's), and leaves a letter with Alt or Super
 alone: the lock is no bit of the mask and no part of a shortcut. The capital is the one that
 the letter's key has with Shift, where that is one of it (a Turkish i has its own), and
-otherwise Unicode's of one character. `Mods::release`, which the
+otherwise Unicode's of one character. The micro sign stays as it is: its capital
+is a Greek letter that looks like an M. `Mods::release`, which the
 seat's return and a loss of events call, lets go of the keys and not of the lock or the layout. The
 compositor folds the held keys itself and cannot fold this one, for the press may have been
 made at a trusted screen or its event lost. So `batch.rs` puts the lock's state, as the

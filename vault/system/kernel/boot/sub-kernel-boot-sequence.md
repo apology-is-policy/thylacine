@@ -20,7 +20,7 @@ abis: [abi-boot-banner]
 design:
   - "docs/TOOLING.md section 10"
 created: 2026-08-02
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -249,7 +249,9 @@ secondary between the two ran there with no tick until it blocked. This is a rea
 of what the suite can observe, taken knowingly, with the multi-boot gate as the
 compensating control. Placement is UP-like too: with notifications off a woken
 unpinned thread stays on the waking CPU, on a heterogeneous topology as well
-(2026-12-14).
+(2026-12-14). The suite also reads each page that says it is clean before the allocator believes it, and stops doing so at its end;
+the token `thylacine.doubt-clean` turns that on again right behind it, for the drivers and programs that start there
+(`tools/run-vm.sh`, `THYLACINE_DOUBT_CLEAN=1`; [[sub-kernel-mm-phys]]).
 
 
 The last thing `boot_mark_complete` does is `power_machine_up`: a shutdown that was asked for

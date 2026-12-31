@@ -14,7 +14,7 @@ hazards: []
 abis: []
 design: ["docs/AURORA.md"]
 created: 2026-08-04
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -31,9 +31,11 @@ screen has a font before any filesystem is mounted.
 ## Contract
 
 The baked advances are 6, 7, 8, 9, 10, 11, 12, 13, 15, 18 and 20. U+2016 is
-included at every size for the Imperium rods. The regular/italic outline subsets
-retain their existing coverage and include that glyph for Halcyon's outline
-renderer. Trusted Lex curiata uses only the baked atlases, never filesystem fonts.
+included at every size for the Imperium rods. Each size has 489 glyphs: ASCII, Latin-1, Latin Extended-A, whatever a key or an accent of a
+layout in `usr/lib/keymap` types, with Caps Lock too, Mac OS Roman, and the prompt's signs. `tools/bake-cornucopia.py` reads the layouts itself and refuses if the font lacks one of their
+letters. The regular and italic outline subsets have all of these, the Instrument's signs and the box-drawing block. The italic leaves out five letters whose ink leaves the cell by more than an eighth of it (U+010F, U+0134, U+1E28, U+1E29, U+221A), and Halcyon takes the regular's for them. A Mac's own layout may type Cyrillic, more Greek or
+the letters of Vietnamese tones: the console draws those as hollow boxes, Halcyon takes them from its body face.
+ Trusted Lex curiata uses only the baked atlases, never filesystem fonts.
 
 
 `Atlas::for_advance(n)` returns a view over the blob baked at cell advance
@@ -42,9 +44,9 @@ falls back to the default face rather than failing. `Atlas::scaled(n)` (feature
 `scale`) knows the six display-scale sizes (11, 12, 13, 15, 18, 20) as well and
 leaves any other to `for_advance`. The two are apart because the programs of one
 workspace build share their features: only a program that calls `scaled` or
-`verify_all` carries the ~650 KB of larger bakes, and that is aurora, whose text
+`verify_all` carries the ~1525 KB of larger bakes, and that is aurora, whose text
 follows the display's scale (HALCYON-SCALE 6; [[sub-aurora]]). Halcyon draws
-with the outline and Lictor with the five. `verify()` checks one blob's integrity, `verify_all()` checks
+with the outline, and Lictor with masks of its own that are baked from it (`tools/bake-lictor.py`). `verify()` checks one blob's integrity, `verify_all()` checks
 every baked size. `cell_w()`, `cell_h()` and `baseline()` give the
 geometry; `glyph(ch)` returns that character's alpha coverage, or nothing
 if it is not baked.
@@ -115,7 +117,7 @@ and a new binary tolerates one naming a dropped size. Neither panics.
 
 ## Performance
 
-A logarithmic lookup over roughly two hundred records per glyph, against a
+A logarithmic lookup over 489 records per glyph, against a
 compiled-in table. The renderer's cost is the alpha blend, not this.
 
 ## Prosecution
@@ -135,8 +137,9 @@ One typeface, one weight. No bold or italic bake — the renderer promotes
 bold to the bright colour tier instead, which is the classic terminal
 convention.
 
-The bake covers roughly two hundred glyphs: Latin, the punctuation and the
-symbols the tree's own output uses. Anything else renders as a hollow box.
+The bake covers 489 glyphs: Latin, what the system's keyboards and the Option key of most Latin Macs type, the
+punctuation and the symbols the tree's own output uses. Anything else renders as a hollow box: Cyrillic, most of Greek,
+Vietnamese tones.
 
 The header anticipates a second consumer — the kernel's crash-time and
 trusted-path renderers sharing the same bake through a C emission — which
@@ -158,6 +161,10 @@ does not exist yet.
   inside the cell, a staple glyph is present at the right size in every
   atlas, and an unknown advance falls back. That is the whole failure
   surface of a baked table.
+
+- **`every_letter_that_a_layout_types_is_baked`** reads every layout of `usr/lib/keymap` and asks each size for a picture with ink of each sign that a
+  key or an accent gives. Until 2026-12-31 the face ended at Latin-1, and a Czech keyboard typed hollow boxes on the console: `ls-halcyon-keymap` types in Czech and
+  compares text, which was right.
 
 - **Nothing checks the atlases against the outline they came from.** The
   tests prove the blobs are well-formed and mutually consistent; that they

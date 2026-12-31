@@ -361,8 +361,8 @@ static size_t random_virtio_pull(u8 *out, size_t want) {
     struct page *pg = alloc_pages(0, KP_ZERO);
     if (!pg) {
         g_rng_pull_reason = "alloc-failed";
+        virtio_reset(dev);      // first, as below
         virtio_virtqueue_destroy(vq);
-        virtio_reset(dev);
         spin_unlock(&g_rng_dev_lock);
         return 0;
     }
@@ -420,7 +420,7 @@ static size_t random_virtio_pull(u8 *out, size_t want) {
     virtio_reset(dev);
     virtio_virtqueue_destroy(vq);
     rng_secure_zero(kva, want);
-    free_pages(pg, 0);
+    free_device_pages(pg, 0);
 
     spin_unlock(&g_rng_dev_lock);
 

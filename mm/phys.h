@@ -314,7 +314,12 @@ struct page *alloc_pages_reclaiming(unsigned order, unsigned flags);
 void free_pages(struct page *p, unsigned order);
 // The same for a large block and a caller that holds no spinlock: the CPU is offered in between.
 void free_pages_in_turns(struct page *p, unsigned order);
-// For a block that has had nothing but zeros written to it since it was allocated.
+// The same for a block whose address a device was told. It is wiped and does not say that it is clean
+// (PG_CLEAN): a device that is late, or that its driver forgot to stop, can still write there, and
+// whoever asks for zeros next has them cleared.
+void free_device_pages(struct page *p, unsigned order);
+// For a block that has had nothing but zeros written to it since it was allocated. It need not be
+// clean for that: who asked for no zeros may have it from the board's own start.
 void free_pages_unwritten(struct page *p, unsigned order);
 #ifdef KERNEL_TESTS
 // In steps of `block` bytes, which is no more than a CPU's own; 0 as where there is no DC ZVA.
@@ -334,13 +339,22 @@ u32 phys_wipes_spare_for_test(void);
 u32 phys_wipes_loose_for_test(void);
 // All that it freed, wiped or not.
 u32 phys_wipes_freed_for_test(void);
+// Of the pages that were zeroed for it: those that were cleared, and those that were clean.
+u32 phys_wipes_cleared_for_test(void);
+u32 phys_wipes_clean_for_test(void);
+// Of the pages that it freed: those that say from there on that they are clean.
+u32 phys_wipes_said_for_test(void);
+// From here on each page that says it is clean is read before that is believed, and a lie is the end.
+void phys_doubt_clean_for_test(bool on);
+bool phys_page_is_zero_for_test(const struct page *p);
 #endif
 // For pages of alloc_pages that nobody may have again, since a device could still write there: whoever
 // paid for them pays no longer, and they stay taken. Pages of the pool stay in its count, for it has
 // no room for others in their place.
 void pages_set_aside(struct page *p, unsigned order);
-// Zero the `n` pages from `p` on; every CPU reads zeroes when it returns. For a
-// caller that allocates without KP_ZERO to zero a large block in pieces.
+// Zero the `n` pages from `p` on; every CPU reads zeroes when it returns. A page that
+// is clean is left as it is. For a caller that allocates with KP_ZERO_LATER, to zero
+// a large block in pieces.
 void pages_zero(struct page *p, size_t n);
 
 void *kpage_alloc(unsigned flags);   // single 4 KiB page; returns PA-as-void*
