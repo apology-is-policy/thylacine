@@ -1,6 +1,10 @@
 //! Private RAM and guest programs, never selected by Warden's installed entry.
-//! BOARD-STORAGE-DESIGN §§11–12. The comparison entries share a read-only
-//! server lifetime. The diagnostic cannot start cardfs.
+//! BOARD-STORAGE-DESIGN §§11–13. Only the dedicated write comparison
+//! and QEMU pool examples can start writable cardfs. The diagnostic cannot start it.
+
+#[path = "write.rs"]
+mod write;
+pub use write::{qemu_owner_write, write_comparison};
 
 #[path = "pool.rs"]
 mod pool;
@@ -369,12 +373,27 @@ fn confirm(owner: &mut Watch, output: &mut File, live: impl FnMut() -> Result<()
 fn confirm_time(
     owner: &mut Watch,
     output: &mut File,
+    live: impl FnMut() -> Result<()>,
+) -> Result<u64> {
+    challenge(&mut PollSet::with_capacity(1), 0, owner, output, live)
+}
+
+// The write comparison reuses one poll set and carries the last watch
+// sample across each new deadline. No allocation during supervision.
+fn challenge(
+    ps: &mut PollSet,
+    floor: u64,
+    owner: &mut Watch,
+    output: &mut File,
     mut live: impl FnMut() -> Result<()>,
 ) -> Result<u64> {
     let mut until = Deadline::new(SAME_WAIT_MS)?;
+    if until.last < floor {
+        return Err("challenge clock reversed");
+    }
     owner.live()?;
     live()?;
-    quiet(output)?;
+    watch_on(ps, output, PollTimeout::Zero)?;
     owner
         .child()?
         .stdin
@@ -382,11 +401,11 @@ fn confirm_time(
         .ok_or("owner input closed")?
         .write_all(b"?")
         .map_err(|_| "cannot ask owner")?;
-    exchange(&mut until, output, Reply::Same, None, None, || {
+    receive(ps, &mut until, output, Reply::Same, None, None, || {
         live()?;
         owner.live()
     })?;
-    quiet(output)?;
+    watch_on(ps, output, PollTimeout::Zero)?;
     live()?;
     owner.live()?;
     until.left()?;
@@ -402,6 +421,15 @@ fn launch_owner<const EMULATED_OWNER: bool>(
         Contract::Pool if EMULATED_OWNER => "pool-record=3",
         Contract::Pool => return Err("physical pool not enabled"),
     };
+    launch_task::<EMULATED_OWNER>(provider, task)
+}
+
+// The private write entry supplies its own fixed task. No caller passes
+// a word acquired from the environment, device tree or owner.
+fn launch_task<const EMULATED_OWNER: bool>(
+    provider: &board::Binding,
+    task: &'static str,
+) -> Result<(Child, File, Deadline)> {
     let (reader, writer) = libthyla_rs::process::pipe().map_err(|_| "cannot make owner pipe")?;
     let mut cmd = driver_command(
         &provider.driver,
@@ -418,7 +446,8 @@ fn launch_owner<const EMULATED_OWNER: bool>(
         say!("warden: board-owner {} no hardware, DMA or driver rights", task);
     } else {
         say!(
-            "warden: board-owner record=3 mmio={:#x}+{:#x} page=0xfe00b000 dma-max={}",
+            "warden: board-owner {} mmio={:#x}+{:#x} page=0xfe00b000 dma-max={}",
+            task,
             provider.grant.mmio[0].0,
             provider.grant.mmio[0].1,
             provider.grant.dma_max
