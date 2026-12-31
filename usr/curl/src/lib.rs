@@ -18,6 +18,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use libthyla_rs::eprintln;
 use libthyla_rs::fs::File;
 use libthyla_rs::io::{self, Read, Write};
 use libthyla_rs::net::{self, SocketAddrV4, TcpStream};
@@ -282,6 +283,20 @@ pub fn split_response(resp: &[u8]) -> (&[u8], &[u8]) {
     } else {
         (resp, &[])
     }
+}
+
+/// A line for a person on stderr, for `say!`. It holds an address and the server's own words,
+/// so a control character in it is a `?`: it would drive the terminal.
+pub fn say(what: core::fmt::Arguments<'_>) {
+    let line = alloc::fmt::format(what);
+    let shown: String = line.chars().map(|c| if c.is_control() { '?' } else { c }).collect();
+    eprintln!("{}", shown);
+}
+
+/// `eprintln!` without the control characters of what is said.
+#[macro_export]
+macro_rules! say {
+    ($($what:tt)*) => { $crate::say(core::format_args!($($what)*)) };
 }
 
 /// The status line (the first CRLF/LF-terminated line of the head).

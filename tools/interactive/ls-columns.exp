@@ -11,6 +11,8 @@
 #                   (ps draws one too, of names that the kernel keeps in ASCII)
 #   ls, ls -l, pelt, stat, qid, realm, grep -l
 #                   an ESC in a name shows as `?`; in a pipe the name keeps its bytes
+#   the errors of the tools, wc, the prompt
+#                   say such a name in the same way
 #
 # What a terminal does with the letters used here is counted by `cells` below, by itself.
 
@@ -56,6 +58,18 @@ proc framed {cmd held} {
     lc_step "saw: $cmd: [llength $lines] lines, $wide cells each"
 }
 
+# `cmd` says a name of the directory that begins with `bad`, an ESC and `tail`.
+proc drawn {cmd tail} {
+    lc_send $cmd
+    lc_within 30 {
+        -re "bad\x1b.?$tail" { lc_fail "\[$cmd\] sends the ESC of a name to the terminal" }
+        -ex "bad?$tail"    { lc_step "saw: $cmd shows bad?$tail" }
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during $cmd" }
+        timeout           { lc_fail "\[$cmd\] does not show the name" }
+        eof               { lc_fail "unexpected EOF during $cmd" }
+    }
+}
+
 lc_boot
 lc_login michael correct-horse-battery-staple-v1
 
@@ -73,17 +87,20 @@ lc_pass "ls-columns(b): ns does, with such a mount point"
 # An ESC in a name, made by tr, for the line that is typed cannot hold one.
 lc_run_expect "mkdir esc && cd esc && echo needle > \$(echo badEname | tr E '\\033') && echo made-\$status | tr a-z A-Z" "MADE- 0"
 lc_run_expect "ls | tr '\\033' '#'" "bad#name"
-foreach cmd {"ls" "ls -l" "pelt ." "stat bad*" "qid bad*" "realm bad*" "grep -l needle bad*"} {
-    lc_send $cmd
-    lc_within 30 {
-        -re "bad\x1b.?name" { lc_fail "\[$cmd\] sends the ESC of a name to the terminal" }
-        -ex "bad?name"    { lc_step "saw: $cmd shows bad?name" }
-        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during $cmd" }
-        timeout           { lc_fail "\[$cmd\] does not show the name" }
-        eof               { lc_fail "unexpected EOF during $cmd" }
-    }
+foreach cmd {"ls" "ls -l" "pelt ." "stat bad*" "qid bad*" "realm bad*" "grep -l needle bad*"
+             "ls --color=never" "pelt --color=never ." "stat --color=never bad*" "qid --color=never bad*"} {
+    drawn $cmd name
 }
 lc_pass "ls-columns(c): an escape sequence in a name reaches no terminal, and a pipe gets it whole"
+
+# The two errors come from tools that find the file where they want a directory or none.
+foreach cmd {"rmdir bad*name" "mkdir bad*name" "ps bad*name" "type bad*name" "wc -l bad*name"} {
+    drawn $cmd name
+}
+lc_run_expect "wc -l bad*name | tr '\\033' '#'" "bad#name"
+lc_run_expect "mkdir \$(echo badEdir | tr E '\\033') && echo made-\$status | tr a-z A-Z" "MADE- 0"
+drawn "cd bad*dir" dir
+lc_pass "ls-columns(d): nor does one in an error line, beside a count or in the prompt"
 
 lc_quit
 lc_pass "LS-CI ls-columns: every frame is straight and no name drives the terminal"

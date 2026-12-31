@@ -676,7 +676,8 @@ the reason and the next page is undone and told once more.
 
 `ls-columns` counts the cells of each line of a frame by itself, for names with joined accents and with wide letters, and has
 an ESC in a file name shown by each program that draws one. The byte is made by `tr`, for a typed line cannot hold it, and
-the same name is read through a pipe first, so the check that no ESC comes has a name that holds one before it.
+the same name is read through a pipe first, so the check that no ESC comes has a name that holds one before it. The same is
+asked of two error lines, of `wc` and of the shell's prompt in such a directory.
 
 A pool baked with `FIRST_START=y` (`owner=none` in the record) has no account, so `lc_require_image`
 refuses it for every scenario that does not name the need `noowner`, and refuses any other pool for

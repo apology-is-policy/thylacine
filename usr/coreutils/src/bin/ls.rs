@@ -38,10 +38,10 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 use core::fmt::Write as _;
 use coreutils::color::{self, ColorMode};
 use coreutils::meta::{self, Kind};
-use coreutils::{boxd, palette, size, usage};
+use coreutils::{boxd, palette, size, ui, usage};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::err::Result;
-use libthyla_rs::eprintln;
+use coreutils::complain;
 use libthyla_rs::fs::{self, Metadata};
 use libthyla_rs::io;
 
@@ -203,7 +203,7 @@ fn run(args: Args) -> i64 {
             if !first {
                 out.put(b"\n");
             }
-            let _ = write!(out, "{}:\n", boxd::shown(dir, on || rich));
+            let _ = write!(out, "{}:\n", ui::listed(dir, on || rich));
         }
         first = false;
         let r = if long {
@@ -212,7 +212,7 @@ fn run(args: Args) -> i64 {
             list_short_dir(&mut out, dir, all, on, classify_force, rich)
         };
         if let Err(e) = r {
-            eprintln!("ls: {}: {}", dir, e);
+            complain!("ls: {}: {}", dir, e);
             status = 1;
         }
     }
@@ -271,7 +271,7 @@ fn list_short_dir(
 /// but for a control character in the name, which nothing drawn may hold.
 fn emit_name(out: &mut io::OutSink, dir: &str, name: &str, rd_dir: bool, on: bool, classify_force: bool, rich: bool) {
     let path = join(dir, name);
-    let name = &*boxd::shown(name, on || rich);
+    let name = &*ui::listed(name, on || rich);
     if rich {
         {
             let mut sout = coreutils::beacon_gate::SinkOut(out);
@@ -374,7 +374,7 @@ fn render_long(
     classify_force: bool,
     rich: bool,
 ) {
-    let title = &*boxd::shown(title, on || rich);
+    let title = &*ui::listed(title, on || rich);
     // Cells per entry (and the widths they drive).
     let mut mode_s: Vec<String> = Vec::new();
     let mut owner_s: Vec<String> = Vec::new();
@@ -405,7 +405,7 @@ fn render_long(
             }
         }
         realm_s.push(meta::realm_of(&realms, &e.path, kind));
-        name_s.push(boxd::shown(&e.display, on || rich).into_owned());
+        name_s.push(ui::listed(&e.display, on || rich).into_owned());
         suffix_s.push(kind.suffix());
         color_s.push(kind.color());
     }

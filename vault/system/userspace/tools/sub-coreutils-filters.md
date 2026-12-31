@@ -50,7 +50,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-04
-updated: 2026-12-26
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -290,7 +290,11 @@ this file.
 
 Diagnostics go to stderr with the tool's name as prefix; usage errors exit
 two with a "try --help" hint, per the shared plumbing. Runtime failures
-exit one.
+exit one. A name in a diagnostic, and one that `wc`, `head`, `tail`, `cmp` or a `-v` writes
+beside its data on a terminal, is said without its control characters
+([[sub-coreutils-lib]]). A tool whose whole answer is a name (`pwd`, `which`, `realpath`,
+`basename`, `dirname`) writes its bytes as they are, as `cat` does with a file's: what it prints
+is for another program to take.
 
 A per-operand failure does not abort the run where continuing is right — a
 `cat` of three files reports the unreadable one and still emits the other

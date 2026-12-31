@@ -27,10 +27,11 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 
 use core::fmt::Write as _;
 use coreutils::color::{self, ColorMode};
-use coreutils::{boxd, find, palette, stream, usage};
+use coreutils::{find, palette, stream, ui, usage};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::err;
 use libthyla_rs::fs::{self, File};
+use coreutils::complain;
 use libthyla_rs::{eprintln, io};
 
 const USAGE: &str = "\
@@ -118,7 +119,7 @@ struct Flags {
 fn emit_prefix(out: &mut io::OutSink, prefix: Option<&str>, n: usize, f: &Flags) {
     let (on, rich) = (f.on, f.rich);
     if let Some(p) = prefix {
-        let name = &*boxd::shown(p, on || rich);
+        let name = &*ui::listed(p, on || rich);
         if rich {
             {
                 let mut sout = coreutils::beacon_gate::SinkOut(out);
@@ -219,13 +220,13 @@ fn grep_path(out: &mut io::OutSink, path: &str, pat: &[u8], f: &Flags, how: Oper
     match fs::metadata(path) {
         Ok(m) if m.is_dir() => {
             if !f.recursive {
-                eprintln!("grep: {}: Is a directory", path);
+                complain!("grep: {}: Is a directory", path);
                 return (false, true);
             }
             let entries = match fs::read_dir(path) {
                 Ok(e) => e,
                 Err(e) => {
-                    eprintln!("grep: {}: {}", path, e);
+                    complain!("grep: {}: {}", path, e);
                     return (false, true);
                 }
             };
@@ -237,7 +238,7 @@ fn grep_path(out: &mut io::OutSink, path: &str, pat: &[u8], f: &Flags, how: Oper
                 let ent = match ent {
                     Ok(e) => e,
                     Err(e) => {
-                        eprintln!("grep: {}: {}", path, e);
+                        complain!("grep: {}: {}", path, e);
                         err = true;
                         continue;
                     }
@@ -261,9 +262,9 @@ fn grep_path(out: &mut io::OutSink, path: &str, pat: &[u8], f: &Flags, how: Oper
             .and_then(|mut fh| grep_input(out, &mut fh, pat, f, show_prefix.then_some(path)))
         {
             Ok(m) => {
+                let name = &*ui::listed(path, f.on || f.rich);
                 if f.list {
                     if m > 0 {
-                        let name = &*boxd::shown(path, f.on || f.rich);
                         if f.rich {
                             {
                                 let mut sout = coreutils::beacon_gate::SinkOut(out);
@@ -280,7 +281,7 @@ fn grep_path(out: &mut io::OutSink, path: &str, pat: &[u8], f: &Flags, how: Oper
                     }
                 } else if f.count {
                     if show_prefix {
-                        let _ = writeln!(out, "{}:{}", path, m);
+                        let _ = writeln!(out, "{}:{}", name, m);
                     } else {
                         let _ = writeln!(out, "{}", m);
                     }
@@ -288,12 +289,12 @@ fn grep_path(out: &mut io::OutSink, path: &str, pat: &[u8], f: &Flags, how: Oper
                 (m > 0, false)
             }
             Err(e) => {
-                eprintln!("grep: {}: {}", path, e);
+                complain!("grep: {}: {}", path, e);
                 (false, true)
             }
         },
         Err(e) => {
-            eprintln!("grep: {}: {}", path, e);
+            complain!("grep: {}: {}", path, e);
             (false, true)
         }
     }
@@ -351,7 +352,7 @@ fn run(args: Args) -> i64 {
             match ColorMode::parse_when(when) {
                 Some(m) => mode = m,
                 None => {
-                    eprintln!("grep: invalid --color value -- '{}'", when);
+                    complain!("grep: invalid --color value -- '{}'", when);
                     usage::hint("grep");
                     return 2;
                 }
@@ -368,7 +369,7 @@ fn run(args: Args) -> i64 {
             match beacon::BeaconMode::parse_when(when) {
                 Some(m) => bmode = m,
                 None => {
-                    eprintln!("grep: invalid --beacon value -- '{}'", when);
+                    complain!("grep: invalid --beacon value -- '{}'", when);
                     usage::hint("grep");
                     return 2;
                 }
@@ -388,7 +389,7 @@ fn run(args: Args) -> i64 {
                     'l' => f.list = true,
                     'r' | 'R' => f.recursive = true,
                     _ => {
-                        eprintln!("grep: invalid option -- '{}'", ch);
+                        complain!("grep: invalid option -- '{}'", ch);
                         usage::hint("grep");
                         return 2;
                     }
@@ -444,7 +445,7 @@ fn run(args: Args) -> i64 {
                 any_match |= m > 0;
             }
             Err(e) => {
-                eprintln!("grep: stdin: {}", e);
+                complain!("grep: stdin: {}", e);
                 status_err = true;
             }
         }

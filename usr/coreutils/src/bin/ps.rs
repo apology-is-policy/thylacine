@@ -31,7 +31,8 @@ use coreutils::color::{self, ColorMode};
 use coreutils::{boxd, palette, usage};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::procs;
-use libthyla_rs::{eprintln, io};
+use coreutils::complain;
+use libthyla_rs::io;
 
 const USAGE: &str = "\
 usage: ps [--color[=WHEN]] [--beacon=WHEN]
@@ -265,7 +266,7 @@ fn run(args: Args) -> i64 {
     let rows = match procs::list() {
         Ok(rows) => rows,
         Err(e) => {
-            eprintln!("ps: /proc: {}", e);
+            complain!("ps: /proc: {}", e);
             return 1;
         }
     };

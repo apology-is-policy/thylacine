@@ -23,7 +23,7 @@ use alloc::format;
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use coreutils::color::{self, ColorMode};
-use coreutils::{palette, ui};
+use coreutils::{boxd, palette, ui};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::io::OutSink;
 use libthyla_rs::net::{self, IcmpSocket};
@@ -114,7 +114,7 @@ fn run(args: Args) -> i64 {
     let ip = match net::resolve(host, 80) {
         Ok(addr) => addr.ip(),
         Err(_) => {
-            eprintln!("{}ping:{} cannot resolve '{}'", emb, rst, host);
+            eprintln!("{}ping:{} cannot resolve '{}'", emb, rst, boxd::shown(host, true));
             return 1;
         }
     };
@@ -136,7 +136,7 @@ fn run(args: Args) -> i64 {
     let ready_raw = ready.as_raw_fd();
 
     let mut out = OutSink::new();
-    let _ = writeln!(out, "{}PING{} {}{} ({}){}: {} data bytes", dim, rst, gold, host, ip, rst, PAYLOAD_LEN);
+    let _ = writeln!(out, "{}PING{} {}{} ({}){}: {} data bytes", dim, rst, gold, boxd::shown(host, true), ip, rst, PAYLOAD_LEN);
 
     let mut payload = [0u8; PAYLOAD_LEN];
     for (k, b) in payload.iter_mut().enumerate() {
@@ -206,7 +206,7 @@ fn run(args: Args) -> i64 {
             gold, sent, rst, gold, received, rst, loss_color, loss, rst
         ),
     );
-    ui::card(&mut out, "ping statistics", host, &[row], on);
+    ui::card(&mut out, "ping statistics", &ui::named(host), &[row], on);
 
     // Exit 0 if any reply arrived (the host is reachable), 1 otherwise.
     out.finish("ping", if received > 0 { 0 } else { 1 })

@@ -36,7 +36,8 @@ use coreutils::nsmount::{self, Line, Mount};
 use coreutils::{boxd, meta, palette, usage};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs::File;
-use libthyla_rs::{eprintln, io};
+use coreutils::complain;
+use libthyla_rs::io;
 
 const USAGE: &str = "\
 usage: ns [--color[=WHEN]] [pid]
@@ -116,7 +117,7 @@ fn run(args: Args) -> i64 {
     let data = match File::open(&path).and_then(|mut f| io::slurp(&mut f)) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("ns: {}: {}", path, e);
+            complain!("ns: {}: {}", path, e);
             return 1;
         }
     };

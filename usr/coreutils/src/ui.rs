@@ -6,6 +6,7 @@
 //! framed result shares one look with `ls -l`.
 
 use crate::{boxd, color, palette};
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use core::fmt::Write;
@@ -44,6 +45,32 @@ pub fn card(out: &mut OutSink, title: &str, right: &str, rows: &[Row], on: bool)
         let _ = writeln!(out, "{}{}{} {}{} {}{}{}", dim, boxd::V, rst, r.colored, spaces, dim, boxd::V, rst);
     }
     let _ = writeln!(out, "{}{}{}", dim, boxd::bottom(total, ""), rst);
+}
+
+/// A name on stdout, in a listing that is `drawn` (coloured, or in frames) or is not: also where it
+/// is not a terminal gets it `shown`; a pipe and a file get its bytes.
+pub fn listed(name: &str, drawn: bool) -> Cow<'_, str> {
+    match boxd::shown(name, true) {
+        Cow::Owned(_) if !drawn && !libthyla_rs::stdout_is_terminal() => Cow::Borrowed(name),
+        name => name,
+    }
+}
+
+/// The same in a line of the tool's own.
+pub fn named(name: &str) -> Cow<'_, str> {
+    listed(name, false)
+}
+
+/// An error line, for `complain!`. A name in it can hold anything, and drives no terminal
+/// from there: a diagnostic is for a person wherever it goes.
+pub fn complain(what: core::fmt::Arguments<'_>) {
+    libthyla_rs::eprintln!("{}", boxd::shown(&alloc::fmt::format(what), true));
+}
+
+/// `eprintln!` for a line that says a name or an operand.
+#[macro_export]
+macro_rules! complain {
+    ($($what:tt)*) => { $crate::ui::complain(core::format_args!($($what)*)) };
 }
 
 /// Pass what is in `path` on to stdout's sink as it is. An error is one of the

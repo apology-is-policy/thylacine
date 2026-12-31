@@ -24,10 +24,11 @@ use alloc::format;
 use core::fmt::Write as _;
 use coreutils::color::{self, ColorMode};
 use coreutils::nsmount::MountRealms;
-use coreutils::{boxd, meta, palette, usage};
+use coreutils::{meta, palette, ui, usage};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs;
-use libthyla_rs::{eprintln, io};
+use coreutils::complain;
+use libthyla_rs::io;
 
 const USAGE: &str = "\
 usage: realm [--color[=WHEN]] PATH...
@@ -142,7 +143,7 @@ fn run(args: Args) -> i64 {
     let rw = found.iter().map(|(_, r, _)| r.len()).max().unwrap_or(0).max(5);
     for (path, realm, color) in found {
         if realm.is_empty() {
-            eprintln!("realm: {}: no such path", path);
+            complain!("realm: {}: no such path", path);
             status = 1;
             continue;
         }
@@ -153,7 +154,7 @@ fn run(args: Args) -> i64 {
             realm,
             color::reset(on),
             color::col(color, on),
-            boxd::shown(path, on),
+            ui::listed(path, on),
             color::reset(on),
             rw = rw
         );
