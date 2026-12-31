@@ -179,12 +179,15 @@ impl Driver for CardServer {
         }
         let clock = Clock::start()?;
         let mmio = map_mmio(res, 0, &mut DriverVa::new())?;
-        let window = Window { clock, mmio, at: (base & 0xfff) as usize };
-        let disks = OnCard::start(window, input, read_only).map_err(|why| {
+        let mut window = Window { clock, mmio, at: (base & 0xfff) as usize };
+        let began = window.now();
+        let mut disks = OnCard::start(window, input, read_only).map_err(|why| {
             say(format_args!("the controller at {base:#x}: {why}"));
             Error::Hardware
         })?;
+        let took = disks.card().regs().now().saturating_sub(began);
         disks.found(say);
+        say(format_args!("card start {} ms", took.div_ceil(1_000_000)));
         Ok(CardServer(disks))
     }
 
