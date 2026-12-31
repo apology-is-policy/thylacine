@@ -2,10 +2,12 @@
 """The card for the machine that writes to one (usr/board-read's board-write, docs/BOARD-STORAGE-DESIGN.md section 13), and what is on it afterwards.
 
 make CARD WRITTEN [--mib N] [--boot FILE] ...   a new image, and the one line that the RAM archive takes as /board-write.card
-judge BEFORE AFTER WRITTEN                      two images of one card, from before the start and from behind it
+judge BEFORE AFTER WRITTEN [--far K DONE OUT]   two images of one card, from before the start and from behind it
 
 `make` puts the old bytes into every sector that will be written and into the eight on both sides. `judge` compares every byte: what the list of
-writes leaves where it writes, and the same as before everywhere else. Of a start that ended early it says which writes are there.
+writes leaves where it writes, and the same as before everywhere else. Of a start that ended early it says which writes are there. With the three
+numbers of the program's last word on it, K writes answered, then DONE bytes of the next one, and OUT more asked for, the card is held to these:
+all that was answered is there, of the OUT bytes there may be any, and nothing behind them.
 The list is made here anew and not taken from the program: usr/board-read/src/write.rs has its own. This never opens a device.
 """
 import argparse
@@ -104,12 +106,26 @@ def make(card: pathlib.Path, written: pathlib.Path, salt: int, new: int, mib: in
     return reads.make(card, written, salt, mib, boot, first_mib, system_mib, ours)
 
 
-def judge(read, size: int, pool_at: int, line: bytes, same) -> tuple[bool, list[str]]:
-    """`read(at, n)` is the card behind the start, and `same(at, n)` what lay there before it. Whether all is as the whole list leaves it, and what there is to say."""
+def fits(got: bytes, row: list[tuple[int, bytes]], new: int, sector: int, at: int, far: tuple[int, int, int]) -> int | None:
+    """The last write that was answered whole and got to this sector, where it holds what `far` allows. None where it does not. `at` is the place of the next write."""
+    whole, done, out = far
+    k, base = next((k, b) for k, b in reversed(row) if k < whole)
+    least, most = laid(base, new, sector, whole, at, done), laid(base, new, sector, whole, at, done + out)
+    # A request is cut on its way to the card, also within a sector, and then the first part of it may be there alone.
+    cut = next((i for i, (x, y) in enumerate(zip(got, most)) if x != y), SECTOR)
+    return k if got[cut:] == least[cut:] else None
+
+
+def judge(read, size: int, pool_at: int, line: bytes, same, far: tuple[int, int, int] | None = None) -> tuple[bool, list[str]]:
+    """`read(at, n)` is the card behind the start, and `same(at, n, got)` whether that lay there before it. Whether all is as the whole list leaves it, or as `far` has it, and what there is to say."""
     new, salt, _, n = told(line)
-    rows, said, foreign = states(salt, new, n), [], []
+    rows, said, foreign, listed = states(salt, new, n), [], [], writes(new, n)
     if pool_at + n * SECTOR != size:
         raise ValueError("partition 3 does not end with this card")
+    if far:
+        next_at, length = [*listed, (0, 0)][far[0]] if 0 <= far[0] <= len(listed) else (0, -1)
+        if min(far) < 0 or far[1] + far[2] > length or 0 < length == far[1]:
+            raise ValueError("no start ends so far")
     # Everything that no write touches, and the rest of the pieces that some do. The last sector that is written is the card's last.
     touched = sorted(pool_at + s * SECTOR for s in rows)
     at = 0
@@ -125,10 +141,14 @@ def judge(read, size: int, pool_at: int, line: bytes, same) -> tuple[bool, list[
     if len(foreign) > 8:
         said.append(f"and {len(foreign) - 8} more such places")
     # What is there of each write: a sector is as behind the last one that got to it.
-    have = {}
+    have, wrong = {}, []
     for s, row in rows.items():
         got = read(pool_at + s * SECTOR, SECTOR)
         have[s] = next((k for k, b in reversed(row) if b == got), None)
+        if far and (k := fits(got, row, new, s, next_at, far)) is None:
+            wrong.append(s)
+        elif far and have[s] is None:
+            have[s] = k
     strange = [s for s, k in have.items() if k is None]
     for s in strange[:8]:
         said.append(f"partition 3, sector {s}: neither old nor new")
@@ -136,30 +156,40 @@ def judge(read, size: int, pool_at: int, line: bytes, same) -> tuple[bool, list[
         said.append(f"and {len(strange) - 8} more such sectors")
     if foreign or strange:
         return False, said
+    for s in wrong[:8]:
+        said.append(f"partition 3, sector {s}: as behind write {have[s] + 1}, and that is less than was answered or more than was asked for")
+    if len(wrong) > 8:
+        said.append(f"and {len(wrong) - 8} more such sectors")
     if all(have[s] == row[-1][0] for s, row in rows.items()):
-        return True, [f"each sector is as all {len(writes(new, n))} writes leave it in the end, and nothing else has changed. A write that a later one covers does not show here"]
+        return not wrong, [*said, f"each sector is as all {len(listed)} writes leave it in the end, and nothing else has changed. A write that a later one covers does not show here"]
     # The first write of which something is missing: all before it are there. Nothing behind it may be.
     missing = {s: next(k for k, _ in row if k > have[s]) for s, row in rows.items() if have[s] != row[-1][0]}
     first = min(missing.values())
     late = sorted({have[s] for s in rows if have[s] is not None and have[s] > first})
     part = sum(1 for s, row in rows.items() if have[s] == first)
     said.append(f"writes 1 to {first} are there, as far as no later one covers them" if first else "no write is there whole")
-    said.append(f"of write {first + 1} there are {part} of {len(covered(*writes(new, n)[first], 0, n))} sectors")
+    said.append(f"of write {first + 1} there are {part} of {len(covered(*listed[first], 0, n))} sectors")
     if late:
         said.append(f"AND OF LATER ONES: {[k + 1 for k in late]}")
-    return False, said
+    return bool(far) and not wrong, said
 
 
-def compare(before: pathlib.Path, after: pathlib.Path, written: pathlib.Path) -> bool:
+def verdict(good: bool, far) -> str:
+    if far:
+        return "THE CARD HAS WHAT WAS ANSWERED, AND NOTHING THAT WAS NOT ASKED FOR" if good else "THE CARD HAS LESS THAN WAS ANSWERED, OR SOMETHING THAT WAS NOT ASKED FOR"
+    return "THE CARD HAS THE FINAL BYTES OF THE WHOLE LIST" if good else "THE CARD HAS NOT WHAT THE WHOLE LIST LEAVES"
+
+
+def compare(before: pathlib.Path, after: pathlib.Path, written: pathlib.Path, far=None) -> bool:
     size = after.stat().st_size
     if before.stat().st_size != size:
         raise ValueError("the two images are of two cards")
     line = written.read_bytes()
     with before.open("rb") as f, after.open("rb") as g, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as a, mmap.mmap(g.fileno(), 0, access=mmap.ACCESS_READ) as b:
-        good, said = judge(lambda at, n: b[at:at + n], size, size - told(line)[3] * SECTOR, line, lambda at, n, got: a[at:at + n] == got)
+        good, said = judge(lambda at, n: b[at:at + n], size, size - told(line)[3] * SECTOR, line, lambda at, n, got: a[at:at + n] == got, far)
     for what in said:
         print(what)
-    print("THE CARD HAS THE FINAL BYTES OF THE WHOLE LIST" if good else "THE CARD HAS NOT WHAT THE WHOLE LIST LEAVES")
+    print(verdict(good, far))
     return good
 
 
@@ -177,10 +207,11 @@ def main() -> int:
     m.add_argument("--new", help="16 hex digits of the new bytes, else new ones")
     for name in ("before", "after", "written"):
         j.add_argument(name, type=pathlib.Path)
+    j.add_argument("--far", type=int, nargs=3, metavar=("K", "DONE", "OUT"))
     a = p.parse_args()
     try:
         if a.what == "judge":
-            return 0 if compare(a.before, a.after, a.written) else 1
+            return 0 if compare(a.before, a.after, a.written, a.far and tuple(a.far)) else 1
         for given in (a.salt, a.new):
             if given is not None and not re.fullmatch("[0-9a-f]{16}", given):
                 p.error("a salt has 16 hex digits")

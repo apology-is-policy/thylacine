@@ -4,6 +4,7 @@ use std::{collections::HashMap, collections::VecDeque, format, fs::File, os::uni
 
 const PLAN: Plan = Plan { card: Card { salt: 0x0123_4567_89ab_cdef, sectors: [LEAST + 5, 3 << 20] }, new: 0xfedc_ba98_7654_3210 };
 const GOOD: &[u8] = b"repeated=0 failed=0 held-back=0 khz=50000 lines=4\n";
+const ALL: usize = usize::MAX;
 const BOTH: Option<Others> = Some(Others { server: true, owner: true });
 
 /// A machine whose card is right, and one thing that is not.
@@ -31,11 +32,13 @@ struct Made {
     closed: Option<u64>,
     requests: usize,
     writes: Vec<(u64, usize)>,
+    /// Which requests these were.
+    asked_at: Vec<usize>,
     /// What the first read from this request on answers, and how much one reads at the most.
     misreads: Option<(usize, i64)>,
     most: usize,
-    /// What write call number so and so answers in place of its length, and whether the card has it all the same.
-    fails: Option<(usize, i64, bool)>,
+    /// What write call number so and so answers in place of its length, and how many of its bytes the card has all the same.
+    fails: Option<(usize, i64, usize)>,
     /// The sector that a written one goes to.
     maps: fn(u64) -> u64,
     /// Write calls that are answered and do nothing.
@@ -75,6 +78,7 @@ fn made() -> Made {
         closed: None,
         requests: 0,
         writes: vec![],
+        asked_at: vec![],
         misreads: None,
         most: usize::MAX,
         fails: None,
@@ -190,13 +194,14 @@ impl Hand for Made {
         self.now += self.takes;
         self.requests += 1;
         self.writes.push((at, bytes.len()));
+        self.asked_at.push(self.requests);
         let k = self.writes.len();
         let (answer, does) = match self.fails {
             Some((n, answer, does)) if n == k => (answer, does),
-            _ => (bytes.len() as i64, !(self.lost)(k)),
+            _ => (bytes.len() as i64, if (self.lost)(k) { 0 } else { ALL }),
         };
-        if does {
-            each_sector(at, &mut bytes.to_vec(), |s, from, part| {
+        if does > 0 {
+            each_sector(at, &mut bytes[..does.min(bytes.len())].to_vec(), |s, from, part| {
                 let s = (self.maps)(s);
                 let mut b = if self.zeroes { [0; SECTOR] } else { self.get(s) };
                 b[from..from + part.len()].copy_from_slice(part);
@@ -306,8 +311,8 @@ fn the_list_is_within_the_partition_and_in_its_order() {
             let a = list.around(*p);
             assert!(p.len > 0 && p.at + p.len <= n * S);
             assert!(a.at % S == 0 && a.len % S == 0 && a.at <= p.at && a.at + a.len >= p.at + p.len && a.at + a.len <= n * S);
-            assert_eq!(p.at / S - a.at / S, (p.at / S).min(BESIDE));
-            assert_eq!((a.at + a.len) / S - (p.at + p.len).div_ceil(S), (n - (p.at + p.len).div_ceil(S)).min(BESIDE));
+            assert_eq!(p.at / S - a.at / S, (p.at / S).min(8));
+            assert_eq!((a.at + a.len) / S - (p.at + p.len).div_ceil(S), (n - (p.at + p.len).div_ceil(S)).min(8));
         }
     }
 }
@@ -481,13 +486,13 @@ fn another_card_is_not_written() {
 fn what_goes_wrong_among_the_writes_is_the_end_of_them() {
     let list = List::new(PLAN);
     let n = list.n;
-    let answered = |k: usize, next: &str| format!("{EARLY}{k} write(s) were answered, and {next} was asked for. The Mac says what is there.");
+    let answered = |k: usize, done: usize, out: usize| format!("{EARLY}{k} write(s) were answered, then {done} bytes of the next one, and {out} more were asked for. The Mac says what is there.");
     // The first, one in the middle of the long one, one of a part of a sector, the last: an error, or fewer bytes.
-    for (k, call) in [(0, 1), (2, 5), (3, calls(3) + 1), (n - 1, calls(n))] {
-        for (answer, does) in [(-5, false), (-5, true), (0, false), (1, true), (1 << 20 | 1, true)] {
+    for (k, call, done, out) in [(0, 1, 0, 4096), (2, 5, 2 * CHUNK, CHUNK), (3, calls(3) + 1, 0, 1000), (n - 1, calls(n), CHUNK, 200_000 - CHUNK)] {
+        for (answer, does) in [(-5, 0), (-5, ALL), (0, 0), (1, ALL), (1 << 20 | 1, ALL)] {
             let (said, verdict, w) = not(Made { fails: Some((call, answer, does)), ..made() });
             assert!(said.starts_with(&format!("write {}, byte ", k + 1)) && said.ends_with(&format!("answer {answer}.")), "{said}");
-            assert_eq!((verdict, w.writes.len()), (answered(k, "the next one"), call));
+            assert_eq!((verdict, w.writes.len()), (answered(k, done, out), call));
             assert!(!w.log.contains(&"flush"));
         }
     }
@@ -499,14 +504,14 @@ fn what_goes_wrong_among_the_writes_is_the_end_of_them() {
             let (asked, got) = said.split_once(" bytes asked for, answer ").unwrap_or_else(|| panic!("{said}"));
             let asked: i64 = asked.rsplit(' ').next().unwrap().parse().unwrap();
             assert_eq!(got, format!("{}.", if answer > 0 { asked + answer } else { answer }));
-            assert!(if k == 0 { verdict == NOTHING } else if k == n { verdict == answered(n, "no other") } else { verdict.starts_with(EARLY) }, "{verdict}");
+            assert!(if k == 0 { verdict == NOTHING } else if k == n { verdict == answered(n, 0, 0) } else { verdict.starts_with(EARLY) }, "{verdict}");
         }
     }
     // One that is answered and does nothing is seen at the next write to that place, or in the end.
     let (said, verdict, _) = not(Made { lost: |k| k == 1, ..made() });
-    assert_eq!((said, verdict), ("partition 3, byte 100: it is not what has to be there behind 3 write(s).".into(), answered(3, "no other")));
+    assert_eq!((said, verdict), ("partition 3, byte 100: it is not what has to be there behind 3 write(s).".into(), answered(3, 0, 0)));
     let (said, verdict, _) = not(Made { lost: |k| k == calls(9) + 5, ..made() });
-    assert_eq!((said, verdict), (format!("partition 3, byte {}: it is not what has to be there behind {n} write(s).", 16 * S), answered(n, "no other")));
+    assert_eq!((said, verdict), (format!("partition 3, byte {}: it is not what has to be there behind {n} write(s).", 16 * S), answered(n, 0, 0)));
     let (said, _, _) = not(Made { lost: |_| true, ..made() });
     assert_eq!(said, "partition 3, byte 100: it is not what has to be there behind 3 write(s).");
     // The rest of a sector is not kept.
@@ -519,7 +524,7 @@ fn what_goes_wrong_among_the_writes_is_the_end_of_them() {
     }
     for settles in [-5, 1] {
         let (said, verdict, _) = not(Made { settles, ..made() });
-        assert_eq!((said, verdict), (format!("the flush behind the writes answers {settles}."), answered(n, "no other")));
+        assert_eq!((said, verdict), (format!("the flush behind the writes answers {settles}."), answered(n, 0, 0)));
     }
     // The Warden or the card's server ends: nothing goes out behind that.
     let before = whole.requests;
@@ -527,9 +532,15 @@ fn what_goes_wrong_among_the_writes_is_the_end_of_them() {
         let (said, verdict, w) = not(Made { dies, ends, ..made() });
         assert!(said == why && verdict.starts_with(EARLY) && w.requests == before - 200, "{said} {verdict}");
     }
+    // Behind an answer within the long one: what was answered of it is said, and that no more was asked for.
+    let first = whole.asked_at[4];
+    for (dies, ends) in [(first, usize::MAX), (usize::MAX, first)] {
+        let (_, verdict, w) = not(Made { dies, ends, ..made() });
+        assert_eq!((verdict, w.writes.len()), (answered(2, 3 * CHUNK, 0), 5));
+    }
     // All was right, and the Warden's end says that the slot was not.
     let (said, verdict, _) = not(Made { with: 1, ..made() });
-    assert_eq!((said.as_str(), verdict), ("the Warden has ended with 1.", answered(n, "no other")));
+    assert_eq!((said.as_str(), verdict), ("the Warden has ended with 1.", answered(n, 0, 0)));
 }
 
 #[test]
@@ -579,7 +590,8 @@ fn the_cards_of_the_maker_are_written() {
         let file = std::fs::OpenOptions::new().read(true).write(true).open(format!("{dir}/{stop}")).unwrap();
         let begin = file.metadata().unwrap().len() - plan.card.sectors[POOL] * S;
         let sizes = plan.card.sectors.map(|n| n * S);
-        let (name, does) = (stop.trim_end_matches('+'), stop.ends_with('+'));
+        let name = stop.trim_end_matches(['+', '~']);
+        let does = if name == stop { 0 } else if stop.ends_with('+') { ALL } else { 50_000 };
         let fails = name.parse().ok().map(|n| (n, -5, does));
         let mut w = Made { file: Some((file, begin)), sizes, fails, ..made() };
         assert_eq!(once(Some(plan), &mut vec![0; 2 * CHUNK], &mut w), fails.is_none(), "{stop}: {:?}", w.said);

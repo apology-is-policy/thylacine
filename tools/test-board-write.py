@@ -25,9 +25,11 @@ import hostc  # noqa: E402
 SOURCE, TOOLS = hostc.ROOT / "usr/board-read/src", hostc.ROOT / "tools"
 MAKER, READS = TOOLS / "board-write-card.py", TOOLS / "board-read-card.py"
 TESTS = 11
-# Where a start on an image ends: the number of the call that fails, with a + when the card has its bytes all the same.
-# 13 is behind the parts of sectors 0 and 1, and before these are written whole again.
-STOPS = ("right", "1", "1+", "7", "7+", "13", "40", "60+")
+# Where a start on an image ends: the number of the call that fails, with a + when the card has its bytes all the same, and with a ~ when it has
+# the first 50000. 13 is behind the parts of sectors 0 and 1, and before these are written whole again. The last call of all is there too: it
+# begins within a sector.
+STOPS = ("right", "1", "1+", "7", "7+", "7~", "13", "40", "60+")
+CALL = 128 * 1024
 FAULTS = dict(
     not_the_first=("            (0, 4096),\n            (end - 4096", "            (end - 4096"),
     not_the_last=("            (end - 100, 100),\n", ""),
@@ -78,9 +80,10 @@ FAULTS = dict(
     a_short_read_is_whole=("        far += n as u64;\n", "        far += want as u64;\n"),
     an_answer_of_nothing=("if n <= 0 || n as usize > want", "if n < -1 || n as usize > want"),
     it_goes_on_behind_an_error=("                No::Failed(n) => void!(w,", "                No::Failed(-5) => {}\n                No::Failed(n) => void!(w,"),
-    nothing_was_written_it_says=("            *far = Far::Under(k);\n", ""),
-    one_more_was_answered=("*far = Far::Answered(k + 1);", "*far = Far::Answered(k + 2);"),
-    the_last_was_not_answered=("        if way.write > k {\n            *far = Far::Answered(k + 1);\n        }\n", ""),
+    nothing_was_written_it_says=("            *far = Some(Far { way: before, out: b.len() });\n", ""),
+    the_one_under_way_was_answered=("Far { way: before, out: b.len() }", "Far { way: Way { write: k + 1, done: 0 }, out: 0 }"),
+    how_far_the_long_one_was_is_not_said=("Far { way: before, out: b.len() }", "Far { way: Way { write: k, done: 0 }, out: b.len() }"),
+    the_last_was_not_answered=("        *far = Some(Far { way, out: 0 });\n", ""),
     the_same_salt_twice=("(plain && numbers && new != card.salt)", "(plain && numbers)"),
     a_number_with_a_nought_before_it=("matches!(w, b\" 2=0\" | b\" 3=0\")", "matches!(w, b\" 9=0\")"),
     more_than_a_table_has=(".sum::<u64>() >> 32 == 0", ".sum::<u64>() >> 40 == 0"),
@@ -96,6 +99,13 @@ JUDGE = dict(
     more_than_a_table_has_for_the_mac=(" or system + pool >= 1 << 32", ""),
     the_line_is_opened_anew=("        return line\n    return reads.make(card, written, salt, mib, boot, first_mib, system_mib, ours)\n", "        return line\n    line = reads.make(card, written, salt, mib, boot, first_mib, system_mib, ours)\n    written.write_text(line)\n    return line\n"),
     another_list=("(511, 2), (7 * SECTOR", "(511, 3), (7 * SECTOR"),
+    less_than_was_answered=("laid(base, new, sector, whole, at, done), laid(", "base, laid("),
+    the_whole_next_one_may_be_there=("whole, at, done + out)", "whole, at, 1 << 40)"),
+    a_sector_in_two_parts_is_none=("return k if got[cut:] == least[cut:] else None", "return k if got in (least, most) else None"),
+    a_sector_in_any_parts=("return k if got[cut:] == least[cut:] else None", "return k if cut or got == least else None"),
+    one_write_less=("for k, b in reversed(row) if k < whole)", "for k, b in reversed(row) if k < max(0, whole - 1))"),
+    how_far_is_not_asked=("            wrong.append(s)\n", "            pass\n"),
+    it_ends_anywhere=(" or far[1] + far[2] > length or 0 < length == far[1]", ""),
     nothing_beside_for_the_mac=("BESIDE, PIECE = 8,", "BESIDE, PIECE = 7,"),
 )
 
@@ -124,13 +134,21 @@ def rustc(src: pathlib.Path, exe: pathlib.Path) -> str:
     return made.stderr[:3000] if made.returncode else ""
 
 
+def calls(tool, line: bytes) -> list[tuple[int, int, int]]:
+    """The program's own pieces: of which write, how many bytes of it went before, and how many it has."""
+    new, _, _, n = tool.told(line)
+    return [(k, done, min(CALL, length - done)) for k, (_, length) in enumerate(tool.writes(new, n)) for done in range(0, length, CALL)]
+
+
 def made(tool, cards: pathlib.Path) -> None:
     """One card, and a copy of it for each start. They are all holes but for some MB."""
     cards.mkdir()
-    tool.make(cards / "before", cards / "line", 0x0123456789ABCDEF, 0xFEDCBA9876543210, 1024, None, 8, 8)
-    for stop in STOPS:
+    tool.make(cards / "before", cards / "line", 0x0123456789ABCDEF, 0xFEDCBA9876543210, 64, None, 8, 8)
+    last = len(calls(tool, (cards / "line").read_bytes()))
+    stops = (*STOPS, f"{last}", f"{last}+", f"{last}~")
+    for stop in stops:
         subprocess.run(["cp", *(["-c"] if sys.platform == "darwin" else ["--sparse=always"]), str(cards / "before"), str(cards / stop)], check=True)
-    (cards / "stops").write_text(" ".join(STOPS))
+    (cards / "stops").write_text(" ".join(stops))
 
 
 def made_or_not(tool, there: pathlib.Path) -> list[str]:
@@ -179,11 +197,9 @@ def judged(tool, cards: pathlib.Path) -> str:
     line, size = (cards / "line").read_bytes(), (cards / "before").stat().st_size
     new, salt, _, n = tool.told(line)
     begin, listed = size - n * tool.SECTOR, tool.writes(new, n)
-    # What each call has to write: the program's own pieces.
-    calls = [k for k, (_, length) in enumerate(listed) for _ in range(0, length, 128 * 1024)]
-    bad = []
+    pieces, bad = calls(tool, line), []
 
-    def look(name: str, spoil=()):
+    def look(name: str, spoil=(), far=None):
         with (cards / "before").open("rb") as a, (cards / name).open("rb") as b:
             def read(at, length):
                 b.seek(at)
@@ -197,22 +213,57 @@ def judged(tool, cards: pathlib.Path) -> str:
             def same(at, length, got):
                 a.seek(at)
                 return a.read(length) == got
-            return tool.judge(read, size, begin, line, same)
+            return tool.judge(read, size, begin, line, same, far)
 
     good, said = look("right")
     if not good or len(said) != 1 or not said[0].startswith(f"each sector is as all {len(listed)} writes leave it in the end, and nothing else has changed. "):
         bad.append(f"right: {said}")
-    for stop in STOPS[1:]:
-        call, does = int(stop.strip("+")), stop.endswith("+")
-        k = calls[call - 1]
-        good, said = look(stop)
-        told = (cards / f"{stop}.said").read_text()
-        # A write of one call that failed and got there is there whole.
-        whole = k + 1 if does and calls.count(k) == 1 else k
-        if good or not said[0].startswith("no write is there whole" if whole == 0 else f"writes 1 to {whole} are there") or any("LATER" in s for s in said) or len(said) != 2:
-            bad.append(f"{stop}: {said}")
-        if f" {k} write(s) were answered, and the next one was asked for" not in told:
+    for stop in (cards / "stops").read_text().split()[1:]:
+        k, done, out = pieces[int(stop.rstrip("+~")) - 1]
+        rest = listed[k][1] - done - out
+        told = re.search(r" (\d+) write\(s\) were answered, then (\d+) bytes of the next one, and (\d+) more were asked for\.", (cards / f"{stop}.said").read_text())
+        if not told or tuple(map(int, told.groups())) != (k, done, out):
             bad.append(f"{stop}: the program and the tool do not count alike")
+        good, said = look(stop)
+        if stop.endswith("~"):
+            if good or not all("neither old nor new" in s for s in said) or len(said) != 1:
+                bad.append(f"{stop}: {said}")
+        elif stop.endswith("+") and k + 1 == len(listed):
+            if not good:
+                bad.append(f"{stop}: {said}")
+        else:
+            # A write whose last call failed and got there is there whole.
+            whole = k + 1 if stop.endswith("+") and not rest else k
+            if good or not said[0].startswith("no write is there whole" if whole == 0 else f"writes 1 to {whole} are there") or any("LATER" in s for s in said) or len(said) != 2:
+                bad.append(f"{stop}: {said}")
+        # Held to what the program says of itself, to one call more, and to one less.
+        behind = (k, done + out, 0) if rest else (k + 1, 0, 0)
+        for far, right in ((k, done, out), True), (behind, stop.endswith("+")), ((k, done, 0), stop[-1] not in "+~"):
+            good, said = look(stop, far=far)
+            if good != right or not said:
+                bad.append(f"{stop}, held to {far}: {good}, {said}")
+    # The seventh call is within the long write, at the place of its sector 1024. One sector of what was answered is missing, one is there that
+    # nobody asked for, both, or one of what was asked for.
+    for name, spoil, right in (
+            ("less than was answered", [(3, False)], False),
+            ("more than was asked for", [(1500, True)], False),
+            ("both", [(3, False), (1500, True)], False),
+            ("a sector of the call", [(1100, True)], True)):
+        good, said = look("7", [(begin + (2051 + s) * tool.SECTOR, tool.fresh(new, 2, 2051 + s) if there else tool.reads.sector(salt, 3, 2051 + s)) for s, there in spoil], pieces[6])
+        if good != right or (not right and not any("less than was answered or more than was asked for" in s for s in said)):
+            bad.append(f"{name}: {good}, {said}")
+    good, said = look("7", [(begin + 2051 * tool.SECTOR - 9000, b"x")], pieces[6])
+    if good:
+        bad.append("something else changed, and it is not said of a start that ended early")
+    for far in ((-1, 0, 0), (2, 1 << 20, 0), (0, 0, 4097), (2, CALL, 1 << 20), (len(listed), 0, 1), (len(listed) + 1, 0, 0)):
+        try:
+            look("7", far=far)
+            bad.append(f"no start ends at {far}, and it is taken")
+        except ValueError:
+            pass
+    asked = subprocess.run([sys.executable, "-B", tool.__file__, "judge", *(str(cards / name) for name in ("before", "7", "line")), "--far", *map(str, pieces[6])], text=True, capture_output=True, timeout=60)
+    if (asked.returncode, asked.stdout.splitlines()[-1:]) != (0, ["THE CARD HAS WHAT WAS ANSWERED, AND NOTHING THAT WAS NOT ASKED FOR"]):
+        bad.append(f"the tool by its name: rc {asked.returncode} {asked.stdout[-300:]} {asked.stderr[-200:]}")
     pool = lambda s: begin + s * tool.SECTOR                                   # noqa: E731
     old = lambda s: tool.reads.sector(salt, 3, s)                              # noqa: E731
     free = next(s for s in range(9000, n) if s not in set(tool.prepared(new, n)))

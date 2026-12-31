@@ -266,7 +266,7 @@ macro_rules! timely {
 /// `room` is for two pieces of a write: one that is read, and one that goes out.
 pub fn once(plan: Option<Plan>, room: &mut [u8], w: &mut impl Hand) -> bool {
     w.say(format_args!("this machine runs from memory. The Warden is started once. Partition 3 of the card is written, at the places of one list, and read back."));
-    let (mut seen, mut far) = (Watched { served: None, left: None }, Far::Nothing);
+    let (mut seen, mut far) = (Watched { served: None, left: None }, None);
     let good = match plan.map(List::new) {
         Some(list) => all(&list, room, w, &mut seen, &mut far),
         None => {
@@ -279,25 +279,26 @@ pub fn once(plan: Option<Plan>, room: &mut [u8], w: &mut impl Hand) -> bool {
             w.say(format_args!("whether the card needed help stands above, in the last line that begins with cardfs: and nowhere else. Without that line nobody knows."));
             w.say(format_args!("THE CARD GIVES BACK WHAT WAS WRITTEN. Whether it stays without power is for the Mac to say."))
         }
-        (None, Far::Nothing) => w.say(format_args!("NOTHING WAS WRITTEN. This says nothing of the card.")),
-        (None, Far::Under(k)) => w.say(format_args!("THE TEST ENDED EARLY, AND SOMETHING WAS WRITTEN: {k} write(s) were answered, and the next one was asked for. The Mac says what is there.")),
-        (None, Far::Answered(k)) => w.say(format_args!("THE TEST ENDED EARLY, AND SOMETHING WAS WRITTEN: {k} write(s) were answered, and no other was asked for. The Mac says what is there.")),
+        (None, None) => w.say(format_args!("NOTHING WAS WRITTEN. This says nothing of the card.")),
+        // The Mac's judge takes these three numbers.
+        (None, Some(Far { way, out })) => w.say(format_args!(
+            "THE TEST ENDED EARLY, AND SOMETHING WAS WRITTEN: {} write(s) were answered, then {} bytes of the next one, and {out} more were asked for. The Mac says what is there.",
+            way.write, way.done
+        )),
     }
     alone(seen, w);
     w.say(format_args!("RAM diagnostic only. Nothing was started from the card. No login or retry."));
     good.is_some()
 }
 
-/// What the card has been asked to write.
+/// What the card has been asked to write: all up to here was answered, and behind it so many bytes were asked for and not answered.
 #[derive(Clone, Copy)]
-enum Far {
-    Nothing,
-    /// So many were answered, and one more went out.
-    Under(usize),
-    Answered(usize),
+struct Far {
+    way: Way,
+    out: usize,
 }
 
-fn all(list: &List, room: &mut [u8], w: &mut impl Hand, seen: &mut Watched, far: &mut Far) -> Option<()> {
+fn all(list: &List, room: &mut [u8], w: &mut impl Hand, seen: &mut Watched, far: &mut Option<Far>) -> Option<()> {
     if !list.tells() {
         void!(w, "two writes of this image's plan leave the same bytes. It is no plan.");
     }
@@ -461,7 +462,7 @@ fn leave(until: &mut Until, w: &mut impl Hand) -> Option<()> {
     Some(())
 }
 
-fn writes(list: &List, read: &mut [u8], out: &mut [u8], far: &mut Far, until: &mut Until, w: &mut impl Hand) -> Option<()> {
+fn writes(list: &List, read: &mut [u8], out: &mut [u8], far: &mut Option<Far>, until: &mut Until, w: &mut impl Hand) -> Option<()> {
     let mut way = Way::default();
     while let Some(next) = way.next(list) {
         let k = way.write;
@@ -477,8 +478,9 @@ fn writes(list: &List, read: &mut [u8], out: &mut [u8], far: &mut Far, until: &m
         let bytes = &mut out[..next.len as usize];
         list.fill(k, next.at, bytes);
         stands(until, w)?;
+        let before = way;
         let r = way.put(list, k, next.at, bytes, |at, b| {
-            *far = Far::Under(k);
+            *far = Some(Far { way: before, out: b.len() });
             w.write(at, b)
         });
         if let Err(why) = r {
@@ -487,9 +489,7 @@ fn writes(list: &List, read: &mut [u8], out: &mut [u8], far: &mut Far, until: &m
                 No::Failed(n) => void!(w, "write {}, byte {}: {} bytes, answer {n}.", k + 1, next.at, next.len),
             }
         }
-        if way.write > k {
-            *far = Far::Answered(k + 1);
-        }
+        *far = Some(Far { way, out: 0 });
         stands(until, w)?;
     }
     Some(())
