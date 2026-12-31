@@ -516,7 +516,7 @@ fn a_card_that_takes_no_writes_has_no_pool() {
     }
     // The clock is said as what it is at the most, in whole kHz.
     let (mut m, mut all) = (model(), vec![]);
-    OnCard::start(&mut m, Input { least: 99_997_560, most: 100_000_003 }, false).unwrap().found(|what| all.push(format!("{what}")));
+    OnCard::start(&mut m, Input::between(99_997_560, 100_000_003), false).unwrap().found(|what| all.push(format!("{what}")));
     assert_eq!(all, ["a card of 32 MiB at 25001 kHz at most over 4 line(s)", "the card names no bus mode of 1.8 V (8003)"]);
     // And what it says when it is held back.
     let mut m = model();
@@ -661,19 +661,31 @@ fn the_last_line_has_room_for_all_of_it() {
 /// The end of the program, by why there is nobody any more.
 #[test]
 fn the_last_line_is_there_whatever_ended_it() {
-    use crate::boot::{last, End, Said};
-    let mut m = model();
-    let mut c = Client::open(&mut m);
-    for (served, good, want) in [
-        (Ok(End::Closed), true, "cardfs: no request had to be repeated, at 50000 kHz at most over 4 line(s)\n"),
-        (Ok(End::Gone), false, "cardfs: no request had to be repeated, at 50000 kHz at most over 4 line(s)\n"),
-        (Ok(End::Broken("a reason")), false, "cardfs: a reason; both disks are gone until the machine starts again\n"),
-        (Err(-4), false, "cardfs: nobody can be waited for: -4\n"),
-    ] {
-        let mut said = Said::new();
-        let (pen, reader) = said.split();
-        assert_eq!(last(served, c.server.disks(), pen), good);
-        assert_eq!((reader.get(0), reader.get(1)), (Some(want), None));
+    use crate::boot::{behind, last, End, Said, SENTENCES};
+    const CARD: &str = "cardfs: no request had to be repeated, at 50000 kHz at most over 4 line(s)\n";
+    for full in [false, true] {
+        for (served, good, fault, want) in [
+            (Ok(End::Closed), true, None, CARD),
+            (Ok(End::Gone), false, None, CARD),
+            (Ok(End::Broken("a reason")), false, Some("cardfs: a reason; both disks are gone until the machine starts again\n"), CARD),
+            (Err(-4), false, None, "cardfs: nobody can be waited for: -4\n"),
+        ] {
+            let mut m = model();
+            let mut c = Client::open(&mut m);
+            let mut said = Said::new();
+            let (mut pen, reader) = said.split();
+            let mut told = 0;
+            if full {
+                // Every place is used: the sentences, and the one for the pool's end.
+                while pen.leave(format_args!("one more")) {}
+                c.server.disks().let_go();
+                assert!(behind(c.server.disks(), &mut pen));
+                told = SENTENCES + 1;
+            }
+            assert_eq!(last(served, c.server.disks(), pen), good);
+            let lines: Vec<_> = (told..).map_while(|i| reader.get(i)).collect();
+            assert_eq!(lines, fault.into_iter().chain([want]).collect::<Vec<_>>(), "{full}");
+        }
     }
 }
 
@@ -790,21 +802,47 @@ fn a_card_without_our_table_has_no_disks() {
 }
 
 #[test]
+fn the_pool_clock_is_one_whole_word_and_needs_the_notice() {
+    use crate::boot::{told, Told};
+    let clock = "emmc2-pool-hz=71000000-140000000-800000000";
+    let args = [Some(clock), Some("emmc2-io-mv=3300"), Some("notice=3")];
+    let input = Input { least: 71_000_000, most: 140_000_000, never_above: 800_000_000 };
+    assert_eq!(told(&args), Ok(Told { input, read_only: false, notice: true }));
+    assert!(told(&args[..2]).is_err());
+    assert!(told(&[args[0], args[1], Some("read-only")]).is_err());
+    assert!(told(&[args[0], Some("emmc2-io-mv=1800"), args[2]]).is_err());
+    assert!(told(&[args[1], args[0], args[2]]).is_err());
+    assert!(told(&[args[0], args[1], args[2], args[2]]).is_err());
+    for i in 0..clock.len() {
+        assert!(told(&[Some(&clock[..i]), args[1], args[2]]).is_err());
+        let mut bad = clock.as_bytes().to_vec();
+        bad[i] ^= 1;
+        assert!(told(&[core::str::from_utf8(&bad).ok(), args[1], args[2]]).is_err());
+    }
+}
+
+#[test]
 fn it_is_told_the_rate_and_the_voltage() {
     use crate::boot::Told;
     let told = |words: &[&str]| crate::boot::told(&words.iter().map(|w| Some(*w)).collect::<Vec<_>>());
     let volts = "emmc2-io-mv=3300";
-    for (rate, least, most) in [("emmc2-hz=200000-200000", 200_000, 200_000), ("emmc2-hz=71000000-140000000", 71_000_000, 140_000_000), ("emmc2-hz=1-4294967295", 1, u32::MAX)] {
-        let input = Input { least, most };
-        assert_eq!(told(&[rate, volts]), Ok(Told { input, read_only: false, notice: false }));
+    for (rate, least, most) in [("emmc2-hz=200000-200000", 200_000, 200_000), ("emmc2-hz=71000000-140000000", 71_000_000, 140_000_000), ("emmc2-hz=100000000-100000001", 100_000_000, 100_000_001),
+        ("emmc2-hz=1-4294967295", 1, u32::MAX)]
+    {
+        let input = Input::between(least, most);
         assert_eq!(told(&[rate, volts, "read-only"]), Ok(Told { input, read_only: true, notice: false }));
-        assert_eq!(told(&[rate, volts, "notice=3"]), Ok(Told { input, read_only: false, notice: true }));
+        // Who writes has a clock that is one rate, or the word with the ceiling: the pool's arguments of before that word are none any more (round 67, F3).
+        let writes = |notice| if least == most { Ok(Told { input, read_only: false, notice }) } else { Err("a clock that is only known to lie between two rates is for reading alone: who writes needs the word with its ceiling") };
+        assert_eq!(told(&[rate, volts]), writes(false));
+        assert_eq!(told(&[rate, volts, "notice=3"]), writes(true));
     }
     for rate in ["", "emmc2-hz=", "emmc2-hz=-", "emmc2-hz=200000", "emmc2-hz=200000-", "emmc2-hz=-200000", "emmc2-hz=0-200000", "emmc2-hz=0200000-300000", "emmc2-hz=200000-0300000", "emmc2-hz=+200000-300000",
         "emmc2-hz=200000-+300000", "emmc2-hz= 200000-300000", "emmc2-hz=200000-300000 ", "emmc2-hz=200000--300000", "emmc2-hz=200000-300000-", "emmc2-hz=200000-300000-400000", "emmc2-hz=200_000-300_000",
         "emmc2-hz=200000-4294967296", "emmc2-hz=4295167296-4295167297", "emmc2-hz=200000-18446744073709751616", "emmc2-hz=0x30d400-0x30d401", "emmc2-hz=emmc2-hz=200000-300000", "EMMC2-HZ=200000-300000", "200000-300000", volts]
     {
-        assert!(told(&[rate, volts]).is_err(), "{rate}");
+        // As one that only reads: two different rates are refused to a writer, whatever else is wrong with them.
+        assert_eq!(told(&[rate, volts, "read-only"]), Err("the rate of the controller's clock is not one"), "{rate}");
+        assert!(told(&[rate, volts]).is_err() && told(&[rate, volts, "notice=3"]).is_err(), "{rate}");
     }
     let rate = "emmc2-hz=100000000-100000000";
     for word in ["", "read-write", "read-only ", "Read-only", "notice", "notice=", "notice=4", "notice=3 ", "notice=03", "notice=3,4", volts, rate] {
@@ -845,6 +883,9 @@ impl crate::boot::Line for Pieces<'_> {
         let n = self.takes.min(buf.len());
         self.got.extend(&buf[..n]);
         Ok(n)
+    }
+    fn over(&mut self) -> bool {
+        false
     }
 }
 
@@ -896,6 +937,146 @@ fn the_bytes_come_in_any_pieces() {
     assert_eq!(end(&all, 0, false), End::Broken("the client does not take its answer"));
     assert_eq!(end(&[&talk[0][..], &[0; 9]].concat(), 9, false), End::Broken("a message of a length that there is not"));
     assert_eq!(end(&talk[1], 9, false), End::Broken("a request before the version"));
+}
+
+/// The first start on the real board that read its card ended here: the kernel closes the files and the line and waits for no Rclunk.
+#[test]
+fn a_line_that_closes_behind_the_clunks_is_an_orderly_end() {
+    use crate::boot::{End, Line};
+    /// Takes so many whole answers, and then none. What was sent before still comes, `piece` bytes at a time.
+    struct Closes<'a>(Pieces<'a>, usize, bool, bool);
+    impl Line for Closes<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+            self.0.read(buf)
+        }
+        fn write(&mut self, buf: &[u8]) -> Result<usize, ()> {
+            match self.1 {
+                0 if self.2 => Err(()),
+                0 => Ok(0),
+                _ => {
+                    self.1 -= 1;
+                    self.0.write(buf)
+                }
+            }
+        }
+        fn over(&mut self) -> bool {
+            self.3 && self.1 == 0
+        }
+    }
+    let fid = |n: u32| n.to_le_bytes();
+    let clunk = |tag: u16, n: u32| message(P9_TCLUNK, tag, &[&fid(n)]);
+    let write = message(P9_TWRITE, 9, &[&fid(3), &0u64.to_le_bytes(), &512u32.to_le_bytes(), &[0x5a; 512]]);
+    let begun = [
+        message(P9_TVERSION, 0xffff, &[&8192u32.to_le_bytes(), &text("9P2000.L")]),
+        message(P9_TATTACH, 1, &[&fid(0), &P9_NOFID.to_le_bytes(), &text("system"), &text(""), &fid(0)]),
+        message(P9_TWALK, 2, &[&fid(0), &fid(3), &1u16.to_le_bytes(), &text("3")]),
+        message(P9_TLOPEN, 3, &[&fid(3), &fid(2)]),
+        message(P9_TREAD, 4, &[&fid(3), &0u64.to_le_bytes(), &512u32.to_le_bytes()]),
+    ];
+    let unheard = || End::Broken("the client does not take its answer");
+    // What follows the read, how many answers are taken in all, how it ends, and whether the write was done.
+    let cases = [
+        (vec![clunk(5, 3), clunk(6, 0)], 7, End::Closed, false),
+        (vec![clunk(5, 3), clunk(6, 0)], 6, End::Closed, false),
+        (vec![clunk(5, 3), clunk(6, 0)], 5, End::Closed, false),
+        (vec![clunk(5, 3), clunk(6, 0)], 4, unheard(), false),
+        (vec![clunk(5, 3), clunk(6, 0)], 0, unheard(), false),
+        (vec![], 4, unheard(), false),
+        // A clunk that was refused is an answer that somebody should have heard.
+        (vec![clunk(5, 7)], 5, unheard(), false),
+        (vec![clunk(5, 0), clunk(6, 7)], 5, unheard(), false),
+        // So is one with a byte more than the kernel's.
+        (vec![message(P9_TCLUNK, 5, &[&fid(3), &[0]])], 5, unheard(), false),
+        (vec![clunk(5, 0), message(P9_TCLUNK, 6, &[&fid(3), &[0]])], 5, unheard(), false),
+        // Whoever has closed its line has nothing more to ask for.
+        (vec![clunk(5, 0), write.clone()], 5, unheard(), false),
+        (vec![write.clone(), clunk(6, 3)], 5, unheard(), true),
+        (vec![clunk(5, 0), write[..write.len() - 1].to_vec()], 5, End::Broken("the client went in the middle of a message"), false),
+    ];
+    for (n, (behind, takes, wanted, written)) in cases.iter().enumerate() {
+        let all = [begun.concat(), behind.concat()].concat();
+        for (piece, says) in [(usize::MAX, true), (usize::MAX, false), (5, true), (11, false)] {
+            let mut m = model();
+            let before = m.data.get(&POOL_AT.0).copied();
+            let end = {
+                let mut server = Server::new(OnCard::new(Card::start(&mut m, HOST, Slot::Mute, Pace::Best).unwrap()).unwrap());
+                let (mut asked, mut answer) = (vec![0; MOST].into_boxed_slice(), vec![0; MOST].into_boxed_slice());
+                let mut line = Closes(Pieces { brings: &all, piece, takes: usize::MAX, got: vec![], breaks: false }, *takes, says, true);
+                crate::boot::talk(&mut server, &mut line, (&mut asked[..]).try_into().unwrap(), (&mut answer[..]).try_into().unwrap(), |_| ())
+            };
+            assert_eq!(end, *wanted, "case {n}, {piece}");
+            assert_eq!(m.data.get(&POOL_AT.0).copied() != before, *written, "case {n}, {piece}");
+        }
+    }
+    // A line that is still there and takes nothing.
+    let all = [begun.concat(), clunk(5, 3)].concat();
+    let mut m = model();
+    let mut server = Server::new(OnCard::new(Card::start(&mut m, HOST, Slot::Mute, Pace::Best).unwrap()).unwrap());
+    let (mut asked, mut answer) = (vec![0; MOST].into_boxed_slice(), vec![0; MOST].into_boxed_slice());
+    let mut line = Closes(Pieces { brings: &all, piece: 100, takes: usize::MAX, got: vec![], breaks: false }, 5, true, false);
+    assert_eq!(crate::boot::talk(&mut server, &mut line, (&mut asked[..]).try_into().unwrap(), (&mut answer[..]).try_into().unwrap(), |_| ()), unheard());
+}
+
+/// Both files are open, their two Tclunks come in any two pieces, and the line closes behind any number of bytes of the
+/// two answers. Nothing is sent behind that, and that the pool was let go is seen all the same.
+#[test]
+fn the_two_clunks_at_each_byte_of_the_close() {
+    use crate::boot::{talk, End, Line};
+    struct Cut<'a> {
+        input: &'a [u8],
+        first: usize,
+        left: usize,
+        output: Vec<u8>,
+        failed: bool,
+        polls: u32,
+    }
+    impl Line for Cut<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+            let n = self.input.len().min(buf.len()).min(self.first);
+            self.first = usize::MAX;
+            buf[..n].copy_from_slice(&self.input[..n]);
+            self.input = &self.input[n..];
+            Ok(n)
+        }
+        fn write(&mut self, buf: &[u8]) -> Result<usize, ()> {
+            assert!(!self.failed, "a second send after hangup");
+            if self.left == 0 {
+                self.failed = true;
+                return Err(());
+            }
+            let n = self.left.min(buf.len());
+            self.left -= n;
+            self.output.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn over(&mut self) -> bool {
+            self.polls += 1;
+            self.failed
+        }
+    }
+    let input = [message(P9_TCLUNK, 71, &[&2u32.to_le_bytes()]), message(P9_TCLUNK, 72, &[&3u32.to_le_bytes()])].concat();
+    let reply = [message(P9_RCLUNK, 71, &[]), message(P9_RCLUNK, 72, &[])].concat();
+    let (mut asked, mut answer) = (vec![0; MOST], vec![0; MOST]);
+    for split in 1..=input.len() {
+        for keep in 0..=reply.len() {
+            let mut m = Model::new(SECTORS);
+            m.data.insert(0, table());
+            let mut c = Client::open(&mut m);
+            let mut wire = Cut { input: &input, first: split, left: keep, output: vec![], failed: false, polls: 0 };
+            let mut observed = vec![];
+            let end = talk(&mut c.server, &mut wire, (&mut asked[..]).try_into().unwrap(), (&mut answer[..]).try_into().unwrap(), |d| {
+                let mut released = false;
+                d.without_the_pool(|_| released = true);
+                observed.push(released);
+            });
+            assert_eq!(end, End::Closed, "split {split} keep {keep}");
+            assert!(wire.input.is_empty());
+            assert_eq!(wire.output.as_slice(), &reply[..keep]);
+            assert_eq!(wire.polls, u32::from(keep < reply.len()));
+            assert_eq!(observed, [false, true], "split {split} keep {keep}");
+            assert!(c.server.fid(2).is_err() && c.server.fid(3).is_err());
+        }
+    }
 }
 
 /// Neither disk comes back after that, so it does not go on as if they could: the answer, why, the last line, and the end.
@@ -1008,6 +1189,9 @@ fn an_answer_is_out_before_a_word_about_it() {
         fn write(&mut self, buf: &[u8]) -> Result<usize, ()> {
             self.1.borrow_mut().push("some of it");
             Ok(buf.len().min(16))
+        }
+        fn over(&mut self) -> bool {
+            false
         }
     }
     let all = [message(P9_TVERSION, 0xffff, &[&u32::MAX.to_le_bytes(), &text("9P2000.L")]), message(P9_TCLUNK, 8, &[&9u32.to_le_bytes()])].concat();
