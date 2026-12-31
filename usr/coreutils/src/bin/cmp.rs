@@ -16,6 +16,7 @@ use coreutils::stream::{self, Diff};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs::File;
 use libthyla_rs::io::{OutSink, Read};
+use coreutils::{complain, ui};
 use libthyla_rs::eprintln;
 
 #[no_mangle]
@@ -49,14 +50,14 @@ fn run(args: Args) -> i64 {
     let mut f1 = match File::open(p1) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("cmp: {}: {}", p1, e);
+            complain!("cmp: {}: {}", p1, e);
             return 2;
         }
     };
     let mut f2 = match File::open(p2) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("cmp: {}: {}", p2, e);
+            complain!("cmp: {}: {}", p2, e);
             return 2;
         }
     };
@@ -66,18 +67,18 @@ fn run(args: Args) -> i64 {
         Ok(Diff::Same) => 0,
         Ok(Diff::At { byte, line }) => {
             let mut out = OutSink::new();
-            let _ = writeln!(out, "{} {} differ: byte {}, line {}", p1, p2, byte, line);
+            let _ = writeln!(out, "{} {} differ: byte {}, line {}", ui::named(p1), ui::named(p2), byte, line);
             match out.finish("cmp", 0) {
                 0 => 1,
                 _ => 2,
             }
         }
         Ok(Diff::Eof(side)) => {
-            eprintln!("cmp: EOF on {}", name(side));
+            complain!("cmp: EOF on {}", name(side));
             1
         }
         Err((side, e)) => {
-            eprintln!("cmp: {}: {}", name(side), e);
+            complain!("cmp: {}: {}", name(side), e);
             2
         }
     }

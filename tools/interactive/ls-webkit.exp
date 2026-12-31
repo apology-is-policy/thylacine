@@ -174,9 +174,9 @@ lc_pass "the page's scripts are compiled ($compiled ms, interpreted $plain ms)"
 lc_send "httpd -p 8731 /webkit/tests > httpd.log &"
 set serves 0
 for {set i 0} {$i < 20 && !$serves} {incr i} {
-    lc_send "sleep 1; grep -c serving httpd.log | tr 0-9 A-J; echo serves-end | tr a-z A-Z"
+    lc_send "sleep 1; echo serves \$(grep -c serving httpd.log) | tr a-z A-Z"
     expect {
-        -re {([A-J]+)\r?\nSERVES-END\r} { set serves [expr {$expect_out(1,string) ne "A"}] }
+        -re {SERVES ([0-9]+)\r} { set serves [expr {$expect_out(1,string) > 0}] }
         timeout { lc_fail "timeout: httpd's log" }
         eof     { lc_fail "unexpected EOF: httpd's log" }
     }
@@ -186,12 +186,12 @@ lc_send "rm -rf /home/michael/lswebkit; mkdir /home/michael/lswebkit"
 set keep "env HOME=/home/michael/lswebkit /webkit/pagepaint --keep http://127.0.0.1:8731/keep.html keep.png 640 480 90"
 leg kept1 $keep 0 "a page over HTTP that leaves something in every store" "keep: first"
 leg kept2 $keep 0 "the same page in the next run" "keep: again"
-lc_send "ls /home/michael/lswebkit/lib/webkit/data/cookies | grep -c cookies.db | tr 0-9 A-J; ls | grep -c cookie | tr 0-9 A-J; ls | grep -c httpd.log | tr 0-9 A-J; echo kept-end | tr a-z A-Z"
+lc_send "echo kept \$(ls /home/michael/lswebkit/lib/webkit/data/cookies | grep -c cookies.db) \$(ls | grep -c cookie) \$(ls | grep -c httpd.log) | tr a-z A-Z"
 expect {
-    -re {([A-J]+)\r?\n([A-J]+)\r?\n([A-J]+)\r?\nKEPT-END\r} {
-        if {$expect_out(1,string) eq "A"} { lc_fail "the page's cookies are not in the home's lib/webkit/data/cookies" }
-        if {$expect_out(3,string) ne "B"} { lc_fail "ls does not list the directory the program was started in" }
-        if {$expect_out(2,string) ne "A"} { lc_fail "cookies were left where the program was started" }
+    -re {KEPT ([0-9]+) ([0-9]+) ([0-9]+)\r} {
+        if {$expect_out(1,string) == 0} { lc_fail "the page's cookies are not in the home's lib/webkit/data/cookies" }
+        if {$expect_out(3,string) != 1} { lc_fail "ls does not list the directory the program was started in" }
+        if {$expect_out(2,string) != 0} { lc_fail "cookies were left where the program was started" }
     }
     timeout { lc_fail "timeout: where the page's data lies" }
     eof     { lc_fail "unexpected EOF: where the page's data lies" }
@@ -218,9 +218,9 @@ proc engine {} {
 lc_send "env HOME=/home/michael/lswebkit /webkit/pagepaint --keep http://127.0.0.1:8731/hold.html hold.png 320 240 600 > hold.log &"
 set holds 0
 for {set i 0} {$i < 60 && !$holds} {incr i} {
-    lc_send "sleep 1; grep -c 'it goes on' hold.log | tr 0-9 A-J; echo holds-end | tr a-z A-Z"
+    lc_send "sleep 1; echo holds \$(grep -c 'it goes on' hold.log) | tr a-z A-Z"
     expect {
-        -re {([A-J]+)\r?\nHOLDS-END\r} { set holds [expr {$expect_out(1,string) ne "A"}] }
+        -re {HOLDS ([0-9]+)\r} { set holds [expr {$expect_out(1,string) > 0}] }
         timeout { lc_fail "timeout: the log of the program that holds the stores" }
         eof     { lc_fail "unexpected EOF: the log of the program that holds the stores" }
     }
@@ -238,12 +238,12 @@ lc_pass "of two programs with one home the first one keeps what pages leave, and
 leg gone "/webkit/pagepaint file:///webkit/tests/not-there.html none.png 1024 768 90" 1 "a page that is not there" "" "pagepaint: the page did not load: "
 
 # ps names a process by its program. The shell's own row is the control: a listing that failed would count none of either.
-lc_send "sleep 1; ps > procs; grep -c pagepaint procs | tr 0-9 A-J; grep -c ut procs | tr 0-9 A-J; echo procs-end | tr a-z A-Z"
+lc_send "sleep 1; ps > procs; echo procs \$(grep -c pagepaint procs) \$(grep -c ut procs) | tr a-z A-Z"
 set timeout $lc_cmd_timeout
 expect {
-    -re {([A-J]+)\r?\n([A-J]+)\r?\nPROCS-END\r} {
-        if {$expect_out(2,string) eq "A"} { lc_fail "ps lists not even the shell" }
-        if {$expect_out(1,string) ne "A"} { lc_fail "processes of the engine are left over" }
+    -re {PROCS ([0-9]+) ([0-9]+)\r} {
+        if {$expect_out(2,string) == 0} { lc_fail "ps lists not even the shell" }
+        if {$expect_out(1,string) != 0} { lc_fail "processes of the engine are left over" }
         lc_step "saw: none of the engine's processes is left"
     }
     timeout { lc_fail "timeout: ps" }

@@ -57,9 +57,9 @@ lc_send "mkdir /home/michael/lib; mkdir /home/michael/lib/halcyon; mkdir /home/m
 lc_send "echo 'halcyon-layout v1' > $lay; echo 'splith n=2 active=0' >> $lay"
 lc_send {echo '  leaf tag="tapestry-demo"' >> /home/michael/lib/halcyon/layouts/e2e; echo '  leaf tag="tapestry-demo"' >> /home/michael/lib/halcyon/layouts/e2e}
 
-# Sync + integrity: the file exists and reads back the container row (a token
-# absent from the typed command, so no echo collision -- the #60 discipline).
-lc_run_expect "cat $lay" "splith n=2 active=0"
+# Sync + integrity: the file exists and reads back the container row, in capitals: the line that wrote it is
+# still on the wire.
+lc_run_expect "cat $lay | tr a-z A-Z" "SPLITH N=2 ACTIVE=0"
 lc_pass "restore: the saved layout landed in the session tier"
 
 # The restore. Generous timeout: the tool builds the skeleton, spawns two

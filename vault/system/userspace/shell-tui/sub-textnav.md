@@ -14,7 +14,7 @@ hazards: []
 abis: []
 design: ["docs/HALCYON-INTERACTION-TRANSCRIPT.md section 4"]
 created: 2026-12-24
-updated: 2026-12-24
+updated: 2026-12-31
 area: userspace
 ---
 ## Purpose
@@ -47,12 +47,17 @@ ends a word. `group_start` and `group_end` give the columns a caret and a select
 must stop at. Which characters those are is [[sub-lib-vt]]'s table, the one that
 decides what gets a cell. `joins` answers it for one character, for a caller that
 walks its own cells: the transcript begins an object's run at the first column with a
-character of its own. Nora's word motions follow this; its `h` and `l` still
-step over an accent as a character of its own.
+character of its own. Nora's motions, its `h` and `l` among them, and its edits follow this.
+
+`Lines::group_edge` is what the two ask: the first or the last column of a group. The trait's own
+form asks `at` for one column after the other. A text whose `at` walks the line gives its own, in
+one walk, because a group can be as long as the line: with the common form a letter with 100,000
+marks cost nora 376 ms a key.
 
 `REST` (NUL) is what a `Lines` says of a column that has no character, as the second
 column of a wide glyph in a terminal's row. It has no width, so by the same rule it is
-part of the character before it. No program's text holds a NUL: the terminal drops it.
+part of the character before it. No terminal's text holds a NUL, for the terminal drops it. A file
+can, and nora says another control character for it, so that it stays a character with a cell.
 
 A position outside the text is answered, not followed: it has no character and
 nothing after it.

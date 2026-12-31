@@ -1,0 +1,162 @@
+#!/usr/bin/expect -f
+# ls-renderer-gone -- the program that draws the console ends, and the serial line is the console again
+# (docs/DISPLAY-MODES.md 3.3; ARCHITECTURE.md 23.5.4).
+#
+# With thylacine.display=gpu the screen has the console, and the serial line has the log alone. Nobody starts a
+# renderer again that has ended, so from then on the serial line is the only place where a person can go on.
+#
+#   before   a login and a shell that the line says nothing of. What is typed is known to have arrived by what
+#            the log says of it: login names the user, and corvus the request for authority.
+#   the end  the shell holds CAP_KILL and ends the renderer by its number, which joey's log has given. The panel for
+#            that right has made the line loud before: what the end itself does to it is a test of the kernel's.
+#   after    the same shell answers on the line. There is no screen, and /dev/beacon says so.
+#   a login  the next one is lines and no page: a page is drawn for the places of a screen that is gone.
+#
+# The panel for the key is on the serial line all the time: the trusted path writes there whatever a renderer asked for.
+
+set ::env(THYLACINE_ACCEL) hvf
+set ::env(THYLACINE_DISPLAY) gpu-headless
+
+source [file join [file dirname [info script]] lib.exp]
+
+lc_require_image {shell}
+
+set NAME michael
+set PASS correct-horse-battery-staple-v1
+
+lc_boot
+lc_never {
+    -re {EXTINCTION:} { lc_extinction_fail "extinction" }
+}
+
+# ---------- the start: the line has the log alone ----------
+set pid ""
+set seen {}
+set timeout $lc_boot_timeout
+while {[llength $seen] < 3} {
+    expect {
+        -re {joey: aurora spawned pid=([0-9]+) } { set pid $expect_out(1,string); set k renderer }
+        -ex "the screen has the console, the serial line the log (1b)" { set k silent }
+        -ex "Thylacine boot OK" { set k banner }
+        timeout { lc_fail "the start stopped short: saw {$seen} of renderer, silent and banner" }
+        eof     { lc_fail "qemu exited during the start (saw {$seen})" }
+    }
+    if {$k ni $seen} { lappend seen $k }
+}
+lc_step "the renderer is pid $pid, and the line has the log alone"
+
+# ---------- a session that the line says nothing of ----------
+# Which of its two questions the login asks cannot be seen. An empty answer ends it at either, and the next one asks
+# for the name; the console keeps what is typed before it is asked for.
+set in 0
+for {set i 0} {$i < 6 && !$in} {incr i} {
+    foreach {answer what} [list "" "an empty answer" $NAME "the name" $PASS "the passphrase"] {
+        lc_raw_send "$answer\r" $what
+        after 1500
+    }
+    lc_within 15 {
+        -ex "login: $NAME uid=" { set in 1 }
+        timeout { }
+        eof     { lc_fail "qemu exited before the login" }
+    }
+}
+if {!$in} { lc_fail "the log names nobody who has logged in" }
+lc_expect "home provisioned + unlocked" "the home is open"
+# The shell does not say when it reads, so the request is typed until corvus has it.
+set asked ""
+set before ""
+for {set i 0} {$i < 6 && $asked eq ""} {incr i} {
+    lc_send "echo BEFORE-THE-END | tr A-Z a-z; imperium kill"
+    lc_within 10 {
+        -re "corvus: imperium: request from $NAME pid \[0-9\]+" { set asked $expect_out(0,string); append before $expect_out(buffer) }
+        timeout { }
+        eof     { lc_fail "qemu exited before the request" }
+    }
+}
+if {$asked eq ""} { lc_fail "no request for authority came from the shell" }
+if {[string match "*before-the-end*" $before]} { lc_fail "the shell's answer is on the serial line while the screen has the console" }
+lc_step "$asked, and nothing of the shell is on the line"
+
+lc_raw_send "\001b" "the SAK"
+lc_expect "cons: SAK (episode)" "the trusted path opens"
+lc_expect "CAP_KILL" "the panel names the right"
+lc_expect "imperium key: " "the key prompt"
+lc_raw_send "imperium-key-michael-v1\r" "the fixture key"
+lc_expect "Authority conferred to the requesting process." "the verdict"
+lc_raw_send "\r" "Enter closes the panel"
+lc_expect "corvus: imperium: CONFERRED to $NAME" "the log says that it is conferred"
+
+# ---------- the renderer's end ----------
+# The panel has made the serial line loud for good, so that the shell answers there from here on says nothing of the
+# renderer yet. `kill` reaches a shell's own children only; a holder of CAP_KILL writes to the process's ctl.
+# The row is looked for by one pattern before and after. grep colours what it finds on a console, so it writes to a pipe.
+set LIST "ps | grep aurora | cat"
+set ROW {\n *([0-9]+) +[0-9]+ +aurora +([A-Z]+)}
+lc_send "$LIST; echo STILL-THERE | tr A-Z a-z"
+set row ""
+lc_within 30 {
+    -re $ROW { set row "$expect_out(1,string) $expect_out(2,string)" }
+    -ex "\nstill-there" { }
+    timeout { lc_fail "the shell is not on the line behind the panel" }
+    eof     { lc_fail "qemu exited behind the panel" }
+}
+if {$row ne "$pid ALIVE"} { lc_fail "before its end the renderer is {$row}, not $pid ALIVE" }
+lc_expect "\nstill-there" "the renderer lives, and the shell is on the line since the panel"
+lc_send "echo kill > /proc/$pid/ctl; echo ended \$status"
+# The shell's word and joey's come in either order.
+set left {told collected}
+set timeout 30
+while {[llength $left]} {
+    expect {
+        -re {\nended ([0-9]+)\r} {
+            if {$expect_out(1,string) ne "0"} { lc_fail "the write to the renderer's ctl is refused" }
+            set k told
+        }
+        -ex "joey: DAEMON EXITED: aurora pid=$pid" { set k collected }
+        timeout { lc_fail "the renderer does not end: no word of $left" }
+        eof     { lc_fail "qemu exited at the renderer's end" }
+    }
+    set left [lsearch -all -inline -exact -not $left $k]
+}
+lc_step "the renderer is ended by its ctl, and joey has collected it"
+lc_send "$LIST; echo COUNTED | tr A-Z a-z"
+lc_within 30 {
+    -re $ROW { lc_fail "a renderer is there: the old one, or a new one" }
+    -ex "\ncounted" { }
+    timeout { lc_fail "the shell does not answer once the renderer has ended" }
+    eof     { lc_fail "qemu exited at the renderer's end" }
+}
+lc_pass "ls-renderer-gone: the renderer has ended, nobody starts another, and the shell answers on the serial line"
+
+lc_send "cat /dev/beacon; echo TIER | tr A-Z a-z"
+lc_expect_re {\nbeacon none[^\r\n]*\r?\r?\n(.|\n)*tier} "/dev/beacon says that there is no screen"
+
+# ---------- the next login ----------
+lc_send "abdicate"
+lc_expect "imperium: relinquished" "the authority is given back"
+lc_send "exit"
+# A page puts its words in their places, by row and column. One clear at the end of the session is none: the page that
+# this session began with was made for a screen, and login cannot know whether the line has carried it too.
+set PLACED {\x1b\[[0-9]+;[0-9]+H}
+lc_within 60 {
+    -re $PLACED { lc_fail "the login draws a page for the screen that is gone" }
+    -ex "Thylacine login: " { }
+    timeout { lc_fail "no login on the serial line within 60 s of the logout" }
+    eof     { lc_fail "qemu exited at the logout" }
+}
+lc_send $NAME
+lc_within 30 {
+    -re "$PLACED|\x1b\\\[2J" { lc_fail "the login goes on with a page for the screen that is gone" }
+    -ex "password: " { }
+    timeout { lc_fail "the login does not ask for the passphrase on the line" }
+    eof     { lc_fail "qemu exited at the login" }
+}
+lc_raw_send "$PASS\r" "the passphrase"
+lc_expect "Thylacine textual shell" "a session on the serial line"
+sleep 1
+lc_run_expect "echo A-NEW-SESSION | tr A-Z a-z" "a-new-session"
+lc_pass "ls-renderer-gone: the next login is lines, and its session is on the serial line"
+
+lc_quit
+lc_pass "ls-renderer-gone: a machine whose renderer has ended goes on at the serial line"
+exit 0

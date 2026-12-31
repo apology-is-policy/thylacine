@@ -8,16 +8,16 @@
 # why LS-1 (UART RX master-disabled) and LS-2 (external output dropped) both
 # shipped silently. This harness is the standing guard against that class.
 #
-# Echo discipline (the central gotcha, ground-truthed against the real console):
-# the ut line editor REDRAWS THE PROMPT on every keystroke (`ESC[K` + the colored
-# `/ ⊢ ` + a cursor-forward), and renders the typed text via terminal screen
-# state -- it does NOT emit the typed line as plain contiguous bytes. So the
-# typed command CANNOT be matched from the byte stream; only the command's
-# OUTPUT, which prints as clean plain text on its own line after Enter, is
-# matchable. Every matcher here therefore asserts on OUTPUT only. To stay robust
-# even if the editor ever changes to echo input verbatim, prefer an output token
-# that cannot appear in the typed line anyway -- a `tr a-z A-Z` upper-cased token,
-# or a `cat: ` stderr prefix.
+# Echo discipline (the central gotcha): ut DRAWS THE TYPED LINE, and before it runs
+# it: the prompt, the first word in its colour, and the rest of the line as plain
+# contiguous bytes. So whatever a line holds is on the wire before its command has
+# done anything, and a wait for that proves nothing; so do the digits and brackets
+# of the escape sequences around it. A wait also sees every line that was typed
+# since the wait before it (`echo x > f`, then `cat f` and a wait for `x`). Wait for
+# what the command COMPUTES: `echo x-done | tr a-z A-Z` and `X-DONE`, a number out
+# of `$status`, or the `cat: ` that only stderr says. lc_run_expect and its kin
+# refuse a text that their command holds; tools/check-expect-forms.py, which every
+# build runs, looks at the other waits.
 #
 # Persistent-state discipline (#85 -- read this before writing a scenario that
 # writes to the pool). Every scenario boots against build/fixtures/pool.img and
@@ -862,10 +862,21 @@ proc lc_console_login {} {
     }
 }
 
+# A text for `-ex`. With a character beyond ASCII in it expect 5.45 (macOS's) takes more
+# off its buffer than it matched, so the next wait misses what stood there, or it dies of
+# SIGBUS.
+proc lc_exact {text} {
+    if {[regexp {[^\x00-\x7f]} $text]} {
+        lc_fail "\[$text\] is no text for -ex: it has a character beyond ASCII; wait for it with -re (lc_expect_re)"
+    }
+    return $text
+}
+
 # Wait for an EXACT string, with extinction / timeout / eof as hard failures.
 # `phase` is a label for the failure message. Uses the command timeout.
 proc lc_expect {pat phase} {
     global lc_cmd_timeout timeout
+    lc_exact $pat
     set timeout $lc_cmd_timeout
     expect {
         -ex $pat        { lc_step "saw: $phase" }
@@ -927,11 +938,17 @@ proc lc_ctrlc {} {
     lc_raw_send "\x03" "Ctrl-C"
 }
 
-# Run `cmd` and assert its OUTPUT contains `expected` (exact). The editor does
-# not emit typed input as plain text (see "Echo discipline" above), so we match
-# the OUTPUT directly -- no echo-consume step. Choose `expected` so it cannot
-# appear in the typed line (e.g. a value the command computes, not echoes).
+# ut draws `cmd` before it runs it, so a wait for a text in it ends at once.
+proc lc_computed {cmd expected} {
+    if {[string first $expected "$cmd\r"] >= 0} {
+        lc_fail "\[$expected\] stands in the typed line itself, \[$cmd\]: wait for what the command computes"
+    }
+}
+
+# Run `cmd` and assert its OUTPUT contains `expected` (exact), which no line typed
+# since the last wait may hold: see "Echo discipline" above.
 proc lc_run_expect {cmd expected} {
+    lc_computed $cmd $expected
     lc_send $cmd
     lc_expect $expected "output-of: $cmd"
 }
@@ -1260,6 +1277,9 @@ proc lc_before {buffer wanted} {
 # wider form of the wanted line, or a line that a good run prints behind it.)
 proc lc_run_expect_hardfail {cmd expected failpat} {
     global lc_cmd_timeout timeout
+    lc_exact $expected
+    lc_exact $failpat
+    lc_computed $cmd $expected
     lc_send $cmd
     set timeout $lc_cmd_timeout
     expect {
@@ -1283,6 +1303,8 @@ proc lc_run_expect_hardfail {cmd expected failpat} {
 # matched text is reported, since the pattern alone no longer says which line.
 proc lc_run_expect_hardfail_re {cmd expected failre} {
     global lc_cmd_timeout timeout
+    lc_exact $expected
+    lc_computed $cmd $expected
     lc_send $cmd
     set timeout $lc_cmd_timeout
     expect {

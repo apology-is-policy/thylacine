@@ -17,6 +17,7 @@ use coreutils::stream;
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::err;
 use libthyla_rs::fs::File;
+use coreutils::{complain, ui};
 use libthyla_rs::{eprintln, io};
 
 #[no_mangle]
@@ -67,7 +68,7 @@ fn print_counts(out: &mut io::OutSink, c: &Counts, l: bool, w: bool, by: bool, n
         let _ = write!(out, "{:>7}", c.bytes);
     }
     if let Some(nm) = name {
-        let _ = write!(out, " {}", nm);
+        let _ = write!(out, " {}", ui::named(nm));
     }
     out.put(b"\n");
 }
@@ -100,7 +101,7 @@ fn run(args: Args) -> i64 {
                     'w' => want_w = true,
                     'c' | 'm' => want_c = true,
                     _ => {
-                        eprintln!("wc: invalid option -- '{}'", ch);
+                        complain!("wc: invalid option -- '{}'", ch);
                         return 1;
                     }
                 }
@@ -146,7 +147,7 @@ fn run(args: Args) -> i64 {
                 nfiles += 1;
             }
             Err(e) => {
-                eprintln!("wc: {}: {}", path, e);
+                complain!("wc: {}: {}", path, e);
                 status = 1;
             }
         }
@@ -158,7 +159,7 @@ fn run(args: Args) -> i64 {
                 print_counts(&mut out, &c, want_l, want_w, want_c, None);
             }
             Err(e) => {
-                eprintln!("wc: stdin: {}", e);
+                complain!("wc: stdin: {}", e);
                 status = 1;
             }
         }

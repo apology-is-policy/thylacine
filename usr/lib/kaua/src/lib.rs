@@ -34,6 +34,9 @@ pub mod rect;
 pub mod style;
 pub mod widget;
 
+/// The cells that a text takes on the screen, for whoever puts something behind it.
+pub use vt::str_width;
+
 #[cfg(feature = "source")]
 pub mod source;
 #[cfg(feature = "backend")]

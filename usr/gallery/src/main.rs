@@ -11,6 +11,7 @@
 
 extern crate alloc;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 #[global_allocator]
@@ -74,6 +75,11 @@ fn present_retrying(surf: &mut Surface) -> Result<(), TapError> {
     }
 }
 
+/// A name as it may be said on a terminal: a control character is a `?`.
+fn printable(name: &str) -> String {
+    name.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
     let path = match env::args().operands().next() {
@@ -93,27 +99,27 @@ pub extern "C" fn rs_main() -> i64 {
     let mut f = match File::open(path) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("gallery: {}: {:?}", path, e);
+            eprintln!("gallery: {}: {:?}", printable(path), e);
             return 1;
         }
     };
     let bytes: Vec<u8> = match io::slurp_capped(&mut f, READ_CAP) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("gallery: {}: read failed: {:?}", path, e);
+            eprintln!("gallery: {}: read failed: {:?}", printable(path), e);
             return 1;
         }
     };
 
     // Unlike view, a non-image is an error -- there is no fullscreen fallback.
     if sniff(&bytes) == Kind::Other {
-        eprintln!("gallery: {}: {}", path, NOT_A_PICTURE);
+        eprintln!("gallery: {}: {}", printable(path), NOT_A_PICTURE);
         return 1;
     }
     let raster = match decode(bytes, GALLERY_MAX_PIXELS) {
         Ok(r) => r,
         Err(why) => {
-            eprintln!("gallery: {}: {}", path, why);
+            eprintln!("gallery: {}: {}", printable(path), why);
             return 1;
         }
     };

@@ -92,7 +92,7 @@ if {[dump $post] eq ""} { lc_step "gallery: screendump saved ($post)" }
 after 300
 catch {exec $repo/tools/qmp-send-key.sh -s $qmp esc}
 set timeout 8
-lc_send "echo GALLERY_SHELL_BACK"
+lc_send "echo gallery_shell_back | tr a-z A-Z"
 expect {
     -ex "GALLERY_SHELL_BACK" { lc_step "gallery: Esc exited it; the shell is live again" }
     timeout { lc_step "gallery: shell not confirmed back within 8s (focus model in console mode; not gated)" }

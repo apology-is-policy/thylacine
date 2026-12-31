@@ -31,7 +31,7 @@ lc_boot
 lc_login michael correct-horse-battery-staple-v1
 
 # (a) exec_external stdout -- the headline LS-2 path.
-lc_run_expect "echo lsci-stdout-9421" "lsci-stdout-9421"
+lc_run_expect "true; echo lsci-stdout \$status 9421" "lsci-stdout 0 9421"
 lc_pass "LS-2(a): external stdout visible (exec_external)"
 
 # (b) pipeline stdout -- spawn_pipeline_elements. The upper-cased token cannot
@@ -43,10 +43,7 @@ lc_pass "LS-2(b): pipeline stdout visible (spawn_pipeline_elements + tr)"
 
 # (c) exec_external stderr -- `cat` of a missing file prints `cat: <path>: ...`
 # to stderr. Match only the `cat:` prefix: it is stderr-only (the typed line is
-# `cat /...`, no colon) and contiguous at the line start. We do NOT require the
-# whole `cat: <path>` contiguously -- the line editor's per-keystroke prompt
-# redraw interleaves the byte stream, so longer spans aren't guaranteed
-# contiguous. (Verified: the session survives a missing-file cat.)
+# `cat /...`, no colon). (Verified: the session survives a missing-file cat.)
 lc_send "cat /lsci-no-such-file"
 lc_expect "cat:" "stderr"
 lc_pass "LS-2(c): external stderr visible (cat error)"
