@@ -1689,11 +1689,9 @@ the Dev's `perm_enforced` flag (the dev9p deferral, §3.7.1: `devramfs` = true,
 `dev9p` = false). When the flag is false the chokepoint **skips the rwx check
 entirely** (status-quo handle-RIGHT gating) -- so at v1.0 only devramfs access is
 enforced; the A-3 dev9p activation is the one-line `dev9p.perm_enforced = true` flip.
-- `sys_walk_open_handler`: after `src` resolves + before `dev->walk`,
-  `perm_check(p, &src_stat, PERM_X)` on `src` (search the directory). After the
-  walk + before `dev->open`, `perm_check(p, &nc_stat, want(omode))` on the target
-  (skipped when `SYS_WALK_OPEN_OPATH` -- but the X-search above is NOT skipped).
-  Both stats via `spoor_stat_native`.
+- `SYS_WALK_OPEN`: `stalk`'s checks, for it is a resolution of one component:
+  `PERM_X` on the directory that is searched, and before the open `want(omode)` on
+  the target (skipped with `SYS_WALK_OPEN_OPATH`, the X-search is not).
 - `sys_walk_create_handler`: after `parent` resolves,
   `perm_check(p, &parent_stat, PERM_W|PERM_X)`.
 - `sys_wstat_handler`: the ownership-change policy (the §3.7.1 table). Reads the

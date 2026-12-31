@@ -153,7 +153,7 @@ struct loom_async_op {
     // LOOM.md 8.5.1: a child-mutation op's name bytes, copied out of the
     // registered buffer and validated at submit. Its build thunk sends THIS
     // copy, never the shared buffer, so the name on the wire is the one checked
-    // (the sync twins' sys_copy_component). The submitter's own, and gone when its
+    // (the sync twins' sys_copy_name). The submitter's own, and gone when its
     // submit returns: the frame is built by then, and these ops never re-arm.
     const u8              *names;
 };
@@ -730,6 +730,9 @@ void loom_handle_closed(struct Loom *l) {
 static void loom_private_enqueue(struct Loom *l) {
     // refcount is already zero. Do not call the root-taking handle-close path.
     loom_private_close_notify(l);
+#ifdef KERNEL_TESTS
+    loom_private_close_boundary_for_test(l,9); // no reference left, not in the queue yet
+#endif
     spin_lock(&service_retire_lock);
     l->service_retire_next = NULL;
     *service_retire_tail = l;
@@ -1321,7 +1324,17 @@ static void loom_free(struct Loom *l) {
 
 void loom_ref(struct Loom *l) {
     if (!l || l->magic != LOOM_MAGIC) return;
-    __atomic_fetch_add(&l->refcount, 1, __ATOMIC_ACQUIRE);
+    if (__atomic_fetch_add(&l->refcount, 1, __ATOMIC_ACQUIRE) <= 0)
+        extinction("loom_ref of a ring that has no reference left");
+}
+
+// A reference if there is one yet. For the one user that holds none, a private ring's executor.
+static bool loom_ref_live(struct Loom *l) {
+    int n = __atomic_load_n(&l->refcount, __ATOMIC_RELAXED);
+    while (n > 0)
+        if (__atomic_compare_exchange_n(&l->refcount, &n, n + 1, true,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return true;
+    return false;
 }
 
 void loom_unref(struct Loom *l) {
@@ -2509,7 +2522,7 @@ static bool loom_op_mutates_dir(u8 opcode) {
     }
 }
 
-// One child name, shaped as the sync twins' sys_copy_component shapes it:
+// One child name, shaped as the sync twins' sys_copy_name shapes it:
 // 1..SYS_WALK_OPEN_NAME_MAX bytes, no '/' or NUL, and not "." or "..".
 static bool loom_component_ok(const u8 *p, u32 n) {
     if (n == 0 || n > SYS_WALK_OPEN_NAME_MAX)        return false;
@@ -2647,6 +2660,35 @@ static s32 loom_dir_mutation_gate(const struct Loom *l, const struct loom_sqe *s
     }
     *gid_out = gid;
     *gid_set = true;
+    return 0;
+}
+
+// The directories that the op acts on, in place of the registered ones: what a path or a call by
+// descriptor would meet there. *dir2 is RENAMEAT's newdir; LINK's second handle is a file and
+// stays. Each replaced pin is given back. An op of a ring without a live creator is the gate's to
+// refuse. Submitter's context only, for the reason that the gate has.
+static s32 loom_dir_meet_mounts(const struct Loom *l, const struct loom_sqe *sqe, const u8 *names,
+                                u32 count, struct Spoor **dir, struct Spoor **dir2) {
+    if (!loom_ident_live(l))                         return 0;
+    struct Proc *who = l->ident;
+    const char *name = (const char *)names;
+    struct Spoor *od = NULL, *nd = NULL;
+    s64 rc;
+    if (sqe->opcode == LOOM_OP_RENAMEAT) {
+        const u32 split = (u32)sqe->_resv1[1];
+        rc = dirs_of_rename(who, *dir, name, split, *dir2, name + split, count - split, &od, &nd);
+    } else if (sqe->opcode == LOOM_OP_UNLINKAT) {
+        rc = dir_holding_entry(who, *dir, name, count, &od);
+    } else {
+        rc = dir_taking_entries(who, *dir, &od);
+    }
+    if (rc != 0)                                     return (s32)rc;
+    spoor_clunk(*dir);
+    *dir = od;
+    if (nd) {
+        spoor_clunk(*dir2);
+        *dir2 = nd;
+    }
     return 0;
 }
 
@@ -2841,13 +2883,33 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
             }
         }
     }
+    // LOOM.md 8.5.1. An SQPOLL ring refuses the ops that change a directory. Then the names are
+    // copied into the op and validated like the sync twins' (the wire carries that copy, so the
+    // shared buffer cannot change them after the check), and the directories are the ones that
+    // the twins would take.
+    if (loom_op_mutates_dir(sqe->opcode)) {
+        if (l->sqpoll)                                  { err = -(s32)T_E_OPNOTSUPP; goto fail; }
+        u32 nlen = loom_names_len(sqe, count);
+        if (nlen == 0)                                  { err = -(s32)T_E_INVAL;     goto fail; }
+        names = kmalloc(nlen, 0);
+        if (!names)                                     { err = -(s32)T_E_NOMEM;     goto fail; }
+        loom_bufcopy(names, buf_kva, nlen);
+        if (!loom_names_ok(sqe, names, count))          { err = -(s32)T_E_INVAL;     goto fail; }
+        err = loom_dir_meet_mounts(l, sqe, names, count, &sp, &sp2);
+        if (err != 0) goto fail;
+    }
     // Two handles on two devices are EXDEV, as the sync rename answers it
     // (spoor_rename_in_dirs, vote M15), whichever is not dev9p's: asked before
-    // the gate below, which would answer a first handle of another Dev EINVAL.
+    // the check below, which would answer a first handle of another Dev otherwise.
     if (has_second && (sp->dev != sp2->dev || sp->devno != sp2->devno)) {
         err = -(s32)T_E_XDEV; goto fail;
     }
-    if (dev9p_client_fid(sp, &cl, &fid) != 0) { err = -(s32)T_E_INVAL; goto fail; }   // not a dev9p Spoor
+    // Not a dev9p Spoor. A registered handle is one; what is mounted on it need not be, and a call
+    // by descriptor would do there.
+    if (dev9p_client_fid(sp, &cl, &fid) != 0) {
+        err = loom_op_mutates_dir(sqe->opcode) ? -(s32)T_E_OPNOTSUPP : -(s32)T_E_INVAL;
+        goto fail;
+    }
     if (has_second) {
         struct p9_client *cl2; u32 f2;
         // The device check above leaves only this session's handles here (a
@@ -2858,20 +2920,10 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
         if (cl2 != cl)                             { err = -(s32)T_E_XDEV;  goto fail; }
         fid2 = f2;
     }
-    // LOOM.md 8.5.1: the directory-mutation authority, after every rights and
-    // memory-safety gate above so those keep their answers, and before anything
-    // goes on the wire. An SQPOLL ring refuses first; then the names are copied
-    // into the op and validated like the sync twins' (the wire carries that copy,
-    // so the shared buffer cannot change them after the check); then the parent
-    // W|X and the create group.
+    // LOOM.md 8.5.1: the directory-mutation authority (the parent W|X and the create
+    // group), after every rights and memory-safety gate above so those keep their
+    // answers, and before anything goes on the wire.
     if (loom_op_mutates_dir(sqe->opcode)) {
-        if (l->sqpoll)                                  { err = -(s32)T_E_OPNOTSUPP; goto fail; }
-        u32 nlen = loom_names_len(sqe, count);
-        if (nlen == 0)                                  { err = -(s32)T_E_INVAL;     goto fail; }
-        names = kmalloc(nlen, 0);
-        if (!names)                                     { err = -(s32)T_E_NOMEM;     goto fail; }
-        loom_bufcopy(names, buf_kva, nlen);
-        if (!loom_names_ok(sqe, names, count))          { err = -(s32)T_E_INVAL;     goto fail; }
         err = loom_dir_mutation_gate(l, sqe, cl, sp, sp2, rt2, &cgid, &cgid_set, &cmode);
         if (err != 0) goto fail;
     }
@@ -4308,9 +4360,19 @@ static void loom_private_executor_loop(struct Loom *l) {
         bool closing=l->service_closing;
         spin_unlock(&l->lock);
         if (closing || __atomic_load_n(&l->sqpoll_stopping,__ATOMIC_ACQUIRE)) return;
+#ifdef KERNEL_TESTS
+        loom_private_close_boundary_for_test(l,8); // open at the look, before the visit
+#endif
+        // This thread holds no reference. The last one can have gone, whatever the look above
+        // said: the count falls before the closing is told. The ring is its retirer's then, which
+        // waits for this thread's end, and a reference taken from zero would hand it over a
+        // second time when it is dropped. So the count is asked and not the flag.
+        if (!loom_ref_live(l)) return;
         // Same bounded primitive as explicit progress. No legacy SQ drain or
         // blocking client pump is reachable from this internal private branch.
-        if (loom_engine_ready_visit(l,timer_now_ns())>0) continue;
+        int visit=loom_engine_ready_visit(l,timer_now_ns());
+        loom_unref(l);
+        if (visit>0) continue;
         __atomic_fetch_or(&h->flags,LOOM_RING_SQ_NEED_WAKEUP,__ATOMIC_RELEASE);
         u64 deadline=0;
         int armed=loom_engine_wait_arm(l,timer_now_ns(),&deadline);

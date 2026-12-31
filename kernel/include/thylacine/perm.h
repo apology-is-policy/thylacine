@@ -59,7 +59,7 @@ unsigned perm_want_for_omode(u32 omode);
 // capability-axis analog of perm_want_for_omode: the returned handle's rights must
 // not exceed the access perm_check validated. OEXEC -> RIGHT_READ (no RIGHT_EXEC;
 // the handle loads the binary via read). RIGHT_TRANSFER + the T_OPATH born-R|W
-// base are caller policy (sys_walk_open_handler), not derived here.
+// base are caller policy (sys_resolve_from), not derived here.
 rights_t rights_for_omode(u32 omode);
 
 // perm_wstat_check — the SYS_WSTAT metadata policy (chmod/chown/chgrp/times).

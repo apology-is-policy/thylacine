@@ -3720,7 +3720,19 @@ static u32  g_loom_ga_mode, g_loom_ga_uid, g_loom_ga_gid;
 static u64  g_loom_ga_valid_clear;   // valid bits the Rgetattr leaves out
 static u32  g_loom_ga_deny_fid = P9_NOFID;
 static u32  g_loom_wire_mut, g_loom_wire_gid, g_loom_wire_mode;
+// Which tree a fid stands in: the test names a fid's (loom_tree_is), and a clone is in its
+// source's. g_loom_wire_tree has the trees of the last mutation's one or two fids. The server
+// denies the tree g_loom_ga_deny_tree as it denies g_loom_ga_deny_fid, and in a tree of
+// g_loom_bare (a set, by bit) it has no name.
+#define LOOM_TREE_FIDS 256u
+static u8   g_loom_tree[LOOM_TREE_FIDS];
+static u32  g_loom_wire_tree[2];
+static u32  g_loom_ga_deny_tree, g_loom_bare;
+static u32 loom_tree_of(u32 fid) { return fid < LOOM_TREE_FIDS ? g_loom_tree[fid] : 0; }
 static void loom_ga_reset(void) {
+    for (u32 i = 0; i < LOOM_TREE_FIDS; i++) g_loom_tree[i] = 0;
+    g_loom_wire_tree[0] = g_loom_wire_tree[1] = 0;
+    g_loom_ga_deny_tree = g_loom_bare = 0;
     g_loom_ga_on = g_loom_ga_fail = false;
     g_loom_ga_mode = g_loom_ga_uid = g_loom_ga_gid = 0;
     g_loom_ga_valid_clear = 0;
@@ -3783,10 +3795,42 @@ static u32 loom_wire_create_mode(const u8 *req, size_t req_len) {
     return req_len >= off + 4 ? loom_rd_le32(req + off) : 0xDEADBEEFu;
 }
 
+// The trees of the fids that a mutation names: the directory comes first in each, and behind it
+// Trenameat's new directory after the old name, or Tlink's file.
+static void loom_wire_trees(u8 type, const u8 *req, size_t req_len) {
+    size_t at = (size_t)P9_HDR_LEN;
+    g_loom_wire_tree[0] = req_len >= at + 4 ? loom_tree_of(loom_rd_le32(req + at)) : 0;
+    at += 4;
+    if (type == P9_TRENAMEAT && req_len >= at + 2) at += 2 + loom_rd_le16(req + at);
+    g_loom_wire_tree[1] = (type == P9_TRENAMEAT || type == P9_TLINK) && req_len >= at + 4
+                              ? loom_tree_of(loom_rd_le32(req + at)) : 0;
+}
+
+// A walk of names in a bare tree finds nothing; a clone stands where its source does.
+static bool loom_walk_refused(u8 type, const u8 *req, size_t req_len) {
+    size_t at = (size_t)P9_HDR_LEN + (type == P9_TWALK ? 8 : 16);
+    if (req_len < at + 2) return false;
+    u32 from = loom_tree_of(loom_rd_le32(req + P9_HDR_LEN));
+    u32 to   = loom_rd_le32(req + P9_HDR_LEN + 4);
+    if (loom_rd_le16(req + at) != 0) return from != 0 && (g_loom_bare & (1u << from));
+    if (to < LOOM_TREE_FIDS) g_loom_tree[to] = (u8)from;
+    return false;
+}
+
 static int loom_mut_capture_responder(void *ctx, const u8 *req, size_t req_len,
                                       u8 *resp, size_t cap) {
     u32 size; u8 type; u16 tag;
     if (p9_peek_header(req, req_len, &size, &type, &tag) >= 0) {
+        if (type == P9_TMKDIR || type == P9_TMKNOD || type == P9_TSYMLINK ||
+            type == P9_TUNLINKAT || type == P9_TRENAMEAT || type == P9_TLINK)
+            loom_wire_trees(type, req, req_len);
+        if ((type == P9_TWALK || type == P9_TWALKGETATTR) && loom_walk_refused(type, req, req_len)) {
+            u32 was = g_rlerror_ecode;
+            g_rlerror_ecode = T_E_NOENT;
+            int n = rlerror_responder(ctx, req, req_len, resp, cap);
+            g_rlerror_ecode = was;
+            return n;
+        }
         if (type == P9_TMKDIR || type == P9_TMKNOD || type == P9_TSYMLINK ||
             type == P9_TUNLINKAT || type == P9_TRENAMEAT || type == P9_TLINK)
             g_loom_wire_mut++;
@@ -3799,7 +3843,9 @@ static int loom_mut_capture_responder(void *ctx, const u8 *req, size_t req_len,
         if (type == P9_TGETATTR && g_loom_ga_on && req_len >= (size_t)P9_HDR_LEN + 4) {
             int n = canonical_responder(ctx, req, req_len, resp, cap);
             if (n < (int)P9_HDR_LEN + 33) return n;
-            bool deny = loom_rd_le32(req + P9_HDR_LEN) == g_loom_ga_deny_fid;
+            u32 of = loom_rd_le32(req + P9_HDR_LEN);
+            bool deny = of == g_loom_ga_deny_fid ||
+                        (g_loom_ga_deny_tree && loom_tree_of(of) == g_loom_ga_deny_tree);
             resp[P9_HDR_LEN + 8] = P9_QTDIR;                        // qid.type
             loom_wr_le32(resp + P9_HDR_LEN + 21,                    // mode
                          T_S_IFDIR | (deny ? 0700u : g_loom_ga_mode));
@@ -4346,6 +4392,113 @@ void test_9p_client_loom_dirmut_dac(void) {
     spoor_clunk(sub);
     spoor_clunk(root);
     loom_test_ident_drop(who);
+    loom_ga_reset();
+    p9_client_destroy(fx_client());
+    p9_loopback_destroy(&g_loopback);
+}
+
+// A directory of the session's as a tree of its own for the mount table: `sub` by another qid.
+static struct Spoor *loom_tree(struct Spoor *root, u32 tree) {
+    u32 fid = P9_NOFID;
+    struct Spoor *c = loom_walk_sub(root, &fid);
+    if (!c) return NULL;
+    c->qid.type = QTDIR;
+    c->qid.path = 9000u + tree;
+    if (fid < LOOM_TREE_FIDS) g_loom_tree[fid] = (u8)tree;
+    return c;
+}
+
+// One op by the owner: its result, and the trees that it named on the wire (0 0 for nothing).
+static void loom_tree_leg(struct Loom *l, u8 opcode, u64 second, s32 want, u32 dir, u32 dir2,
+                          const char *what) {
+    const bool two = opcode == LOOM_OP_SYMLINK || opcode == LOOM_OP_RENAMEAT;
+    g_loom_wire_tree[0] = g_loom_wire_tree[1] = 0;
+    s32 got = loom_dm_submit(l, opcode, two ? 6 : 3, 0,
+                             two ? 3 : opcode == LOOM_OP_MKDIR ? 0755u
+                                     : opcode == LOOM_OP_MKNOD ? 0010644u : 0,
+                             0, second);
+    TEST_EXPECT_EQ((u64)(s64)got, (u64)(s64)want, what);
+    TEST_EXPECT_EQ((u64)g_loom_wire_tree[0] << 8 | g_loom_wire_tree[1], (u64)dir << 8 | dir2, what);
+}
+
+// The six ops meet what is mounted on their directory, as the calls by descriptor do (LOOM.md
+// 8.5.1). Trees: 1 the registered directory, 2 the second handle (RENAMEAT's newdir, LINK's
+// file), 3 and 4 what is mounted. Each leg's control is the same op with one mount less.
+void test_9p_client_loom_dirmut_meets_mounts(void) {
+    static const u8 ops[6] = { LOOM_OP_MKDIR, LOOM_OP_MKNOD, LOOM_OP_SYMLINK,
+                               LOOM_OP_UNLINKAT, LOOM_OP_RENAMEAT, LOOM_OP_LINK };
+    loom_ga_reset();
+    loom_ga_dir(0755u, 0x1234u, 0x5678u);
+    struct Spoor *root = loom_mut_open();
+    TEST_ASSERT(root != NULL, "capture client + root");
+    struct Spoor *t[5] = { NULL };
+    for (u32 i = 1; i < 5; i++) {
+        t[i] = loom_tree(root, i);
+        TEST_ASSERT(t[i] != NULL, "four directories of the session");
+    }
+    struct Spoor *rd = devramfs.attach("");
+    TEST_ASSERT(rd != NULL, "a directory of another Dev");
+    struct Loom *l = loom_create(8, 16, false);
+    TEST_ASSERT(l != NULL, "loom_create");
+    loom_install_test_handle(l, 0, t[1], RIGHT_READ | RIGHT_WRITE);
+    loom_install_test_handle(l, 1, t[2], RIGHT_READ | RIGHT_WRITE);
+    struct Burrow *b; u8 *bkva;
+    loom_install_test_buf(l, 0, PAGE_SIZE, &b, &bkva);
+    for (u32 i = 0; i < 6; i++) bkva[i] = (u8)("abcdef"[i]);
+    struct Proc *who = loom_test_ident(l, 0x1234u, 0x5678u, 0);
+    struct Territory *g = who ? territory_alloc() : NULL;
+    if (who) who->territory = g;
+    TEST_ASSERT(g != NULL, "the creator with a namespace");
+
+    for (u32 i = 0; i < 6; i++)
+        loom_tree_leg(l, ops[i], 1, 0, 1, i < 4 ? 0 : 2, "nothing mounted: the directory itself");
+
+    TEST_EXPECT_EQ(mount(g, t[3], t[1], MREPL), 0, "one tree on the directory");
+    for (u32 i = 0; i < 6; i++)
+        loom_tree_leg(l, ops[i], 1, 0, 3, i < 4 ? 0 : 2, "one mounted: the op goes into it");
+    TEST_EXPECT_EQ(mount(g, t[4], t[2], MREPL), 0, "and one on the second handle's");
+    loom_tree_leg(l, LOOM_OP_RENAMEAT, 1, 0, 3, 4, "a rename meets both");
+    loom_tree_leg(l, LOOM_OP_LINK, 1, 0, 3, 2, "a link's source is the file that is held");
+
+    // The permission is asked of the directory that the op goes into.
+    g_loom_ga_deny_tree = 3;
+    for (u32 i = 0; i < 6; i++)
+        loom_tree_leg(l, ops[i], 1, -(s32)T_E_ACCES, 0, 0, "no right in the mounted tree: refused");
+    g_loom_ga_deny_tree = 1;
+    for (u32 i = 0; i < 6; i++)
+        loom_tree_leg(l, ops[i], 1, 0, 3, i < 4 ? 0 : i == 4 ? 4 : 2, "none in the covered one: no matter");
+    g_loom_ga_deny_tree = 0;
+    TEST_EXPECT_EQ(unmount(g, t[2]), 0, "the second handle's is taken away");
+    TEST_EXPECT_EQ(unmount(g, t[1]), 0, "and the first's");
+    loom_tree_leg(l, LOOM_OP_MKDIR, 1, 0, 1, 0, "the directory itself again");
+
+    // A union of 3 and 4, where 4 takes creates.
+    TEST_EXPECT_EQ(mount(g, t[3], t[1], MREPL), 0, "a union's first member");
+    TEST_EXPECT_EQ(mount(g, t[4], t[1], MAFTER | MCREATE), 0, "and its second");
+    loom_tree_leg(l, LOOM_OP_MKDIR, 1, 0, 4, 0, "a new name goes where creates go");
+    loom_tree_leg(l, LOOM_OP_LINK, 1, 0, 4, 2, "a link too");
+    loom_tree_leg(l, LOOM_OP_UNLINKAT, 1, 0, 3, 0, "both have the name: the first loses it");
+    g_loom_bare = 1u << 3;
+    loom_tree_leg(l, LOOM_OP_UNLINKAT, 1, 0, 4, 0, "the second alone has it: the second loses it");
+    loom_tree_leg(l, LOOM_OP_RENAMEAT, 0, 0, 4, 4, "a rename in the union stays in the member that has it");
+    loom_tree_leg(l, LOOM_OP_RENAMEAT, 1, 0, 4, 2, "and one out of it takes it from there");
+    g_loom_bare = 1u << 3 | 1u << 4;
+    loom_tree_leg(l, LOOM_OP_UNLINKAT, 1, -(s32)T_E_NOENT, 0, 0, "neither has it: ENOENT");
+    g_loom_bare = 0;
+    TEST_EXPECT_EQ(unmount(g, t[1]), 0, "one member goes");
+    TEST_EXPECT_EQ(unmount(g, t[1]), 0, "and the other");
+
+    TEST_EXPECT_EQ(mount(g, rd, t[1], MREPL), 0, "another Dev's directory on it");
+    loom_tree_leg(l, LOOM_OP_MKDIR, 1, -(s32)T_E_OPNOTSUPP, 0, 0, "the ring cannot do it there");
+    loom_tree_leg(l, LOOM_OP_RENAMEAT, 1, -(s32)T_E_XDEV, 0, 0, "and a rename has two devices");
+
+    TEST_EXPECT_EQ((u64)l->async_inflight, 0ull, "every op reaped");
+    burrow_unref(b);
+    loom_unref(l);
+    loom_test_ident_drop(who);
+    spoor_clunk(rd);
+    for (u32 i = 1; i < 5; i++) spoor_clunk(t[i]);
+    spoor_clunk(root);
     loom_ga_reset();
     p9_client_destroy(fx_client());
     p9_loopback_destroy(&g_loopback);
@@ -10546,7 +10699,7 @@ void test_9p_client_async_share_leaves_sync_tags(void) {
 // devices: EXDEV, as the sync rename answers (vote M15), inline, with nothing on
 // the wire -- and so are the same ops with the FIRST handle on another Dev
 // (F8). The controls are the same ops with both handles on one session, and the
-// other Dev's directory paired with itself (one device, not dev9p: EINVAL).
+// other Dev's directory paired with itself (one device, not dev9p: EOPNOTSUPP).
 // SYS_LOOM_REGISTER takes no other Dev's file: those legs hold the backstop at submit.
 void test_9p_client_loom_two_sessions_exdev(void) {
     loom_ga_reset();
@@ -10599,8 +10752,8 @@ void test_9p_client_loom_two_sessions_exdev(void) {
                 "RENAMEAT from another Dev's directory into this session's -> -EXDEV");
     loom_dm_leg(l2, LOOM_OP_LINK, 3, 0, 0, 0, /*second handle=*/1, -(s32)T_E_XDEV,
                 "LINK in another Dev's directory naming this session's file -> -EXDEV");
-    loom_dm_leg(l2, LOOM_OP_RENAMEAT, 6, 0, 3, 0, /*second handle=*/2, -(s32)T_E_INVAL,
-                "RENAMEAT within the other Dev's directory -> -EINVAL (Loom drives dev9p)");
+    loom_dm_leg(l2, LOOM_OP_RENAMEAT, 6, 0, 3, 0, /*second handle=*/2, -(s32)T_E_OPNOTSUPP,
+                "RENAMEAT within the other Dev's directory -> -EOPNOTSUPP (Loom drives dev9p)");
     TEST_EXPECT_EQ((u64)l2->async_inflight, (u64)0, "nothing in flight on that ring");
     burrow_unref(b2);
     loom_unref(l2);

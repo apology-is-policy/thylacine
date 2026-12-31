@@ -122,14 +122,61 @@ B-4 saw it: the kernel tests call `sys_pipe_for_proc` and cannot. A new errno ne
 makes the system call: `sys_pipe.a_program_reads_the_errno` goes through the dispatcher, and
 `pipe-probe` (through libt) and `pouch-hello-fd` (leg `pipe-full`) fill a real program's table.
 
-## SYS_WALK_OPEN's crossings answer the Dev's reason (FT-2, 2026-11-30)
+## The calls by descriptor resolve as a path does
 
-`sys_walk_open_handler` crosses a mount at its source and at the Spoor it reaches with
-`stalk_cross_mounts(..., &cw)` ([[sub-kernel-stalk]]), and a failed cross returns `-cw`:
-the Dev's recorded walk refusal (`ENFILE` for a full fid table, ARCH 21.12), else
-`T_E_IO`, where it returned `-T_E_IO` for every refusal.
-`kernel/test/test_exec_namespace.c`, which tests `exec_resolve_from_namespace`, passes NULL
-for the reason.
+A handle on a directory and one name in it say the same as a path from there. So these calls have no walk of
+their own and no rule about mounts of their own:
+
+- `SYS_WALK_OPEN` is `sys_resolve_from`, SYS_OPEN's core, over one component with `SYS_WALK_OPEN_NOFOLLOW`
+  (`sys_walk_open_kname_for_proc`). `sys_copy_name` refuses what is no component (`kname_is_component`: empty, too
+  long, a `/`, a NUL, `.`, `..`). Its own are also the right it asks (`RIGHT_READ`) and that FROM_ROOT is the root and
+  never the working directory.
+- `SYS_WALK_CREATE`, `SYS_UNLINK` and `SYS_RENAME` ask `sys_dir_to_change` for the directory they act on: `RIGHT_WRITE`
+  on the handle, then stalk's answer to `/` from it when something is mounted there or the handle is a union's. A
+  create gets the mounted root or the union's member that takes creates; a removal and a rename get the root, or a
+  union uncrossed, and `entry_dir` picks the member that holds the name, as for a path.
+- A directory with nothing on it is used as it is, without a clone: a 9P server refuses a walk from an opened fid,
+  and neither a removal nor a rename needs one.
+
+Until this change `SYS_WALK_OPEN` saw the first member of a union alone, and the three others changed the
+directory under a mount that was made after their handle was taken. Tests:
+`stalk.by_descriptor_through_mounts` (nothing, a union with and without a member that takes creates, one mount, and
+nothing again; by a handle taken before the mounts, by one taken after them, by the root),
+`stalk.walk_open_is_one_component`, `stalk.union_dissolved_at_the_share`. An unlink or a rename finds its
+directories first and the member that has the name afterwards; when a peer thread has taken the union apart in
+between, `entry_dir` says `ENTRY_AGAIN` and the call resolves its names once more, by which the answer is what
+is there now and not `ENOENT` (`stalk.union_changes_under_a_change`, 2026-12-31). It does so 40 times at most
+(`ENTRY_TURNS`), then it answers `EBUSY`.
+
+**A rename's two directories are of one moment.** They are found one after the other. When a peer thread changes in
+between what a path means, the first is the old state's and the second the new one's, and the file would move
+between two directories that neither state names together, over what is there. A server says nothing to that when
+both are its own. So `rename_named` works in turns:
+
+- A turn resolves both names, chooses both directories and asks what an ending `/` says of the source
+  (`rename_dirs`). It comes to two directories or to a refusal, and moves nothing.
+- It is taken when nothing was changed in it: `territory_edits` counts each edit of the mount table, each new root
+  and each new working directory, and is read before the first name and after all of the turn. What a peer changes
+  after that, it changes after the rename.
+- It is also taken when it came to the same two directories, by their mount identity, or to the same refusal, as the turn before
+  (`rename_turn_alike`). The count is of the whole Territory, so without this a peer that binds something elsewhere without a rest
+  would hold every rename of its program. One change tears one turn and never two.
+- After 40 turns the answer is `EBUSY`. A death ends the turns (`stalk_call_ended`). A caught note does not: a rename
+  is not of a class that a note interrupts, and neither is an unlink.
+
+Two things it does not promise. A peer that undoes its change and makes it again in step with the call can tear two turns
+alike, and the file goes to such a mixture then. And a descriptor number is looked up when its name is resolved, so a
+peer that puts another file on the number between the two names is not seen.
+
+Before 2026-12-31 a rename took whatever the two names came to, by path as by descriptor (audit round 1 of this
+change, F1; round 2, G1 to G3, for the ending `/`, the root and the working directory, and the busy peer).
+`stalk.union_changes_under_a_change` has a peer that takes a union apart, joins a second directory, changes a mount of the
+other name, covers the directory of a name with an ending `/`, and changes the root (chroot and pivot) or the
+working directory. In `stalk.a_call_ends_beside_a_busy_peer` the peer never rests, elsewhere and in step with the call.
+
+`rename_named` and `unlink_named` are the loops of the calls and of the kernel's tests: an entry's name comes as
+`struct entry_name`, whose text is the caller's memory, or in a test kernel the test's own (`kname`;
+`sys_unlink_kname_for_proc`, `sys_rename_kname_for_proc`, `sys_rename_kpath_for_proc`).
 
 ## Unlink, rename and mkdir by a whole path (2026-12-22, vote 216)
 
@@ -138,7 +185,7 @@ says that the name beside it is a whole path (IDENTITY-DESIGN 9.3.1), so the cal
 fill one `struct dir_entry` (`dir_entry_at`): the directory, the name, whether the path ended in `/`, and whether the
 last component was the root, `.` or `..`. For a path that is `dir_entry_of_kpath`: the cwd join, the lexical split,
 `stalk_remove_parent` for the parent, and only then what is wrong with the last component. `entry_dir` picks the
-member in a union, for a path as for a directory handle; `rename_entry` and `unlink_entry` hold Linux's answers;
+member in a union, for a path as for a directory handle; `rename_dirs`, `rename_named` and `unlink_entry` hold Linux's answers;
 `entry_is_dir` settles an ending `/` by an lstat of the entry in its directory, which asks for search permission
 there first. mkdir (`sys_mkdir_path`) is SYS_OPEN_CREATE's exclusive arm with the Spoor kept and dropped instead of
 installed. The phenotype's unlinkat, renameat and mkdirat are the same functions, after their decide.
@@ -448,9 +495,7 @@ dossier's.
 ## Contract
 
 **The single-hop open's failure cause is per-Dev (U, 2026-09-23).**
-`sys_walk_open_handler`'s open-failure arm read the cause through
-`dev9p_open_errno`, which is gated on the dev9p Dev char and so yielded the
-generic EIO for every other Dev. It now reads `spoor_open_errno`
+An open's failure is read by the resolver, for every call that opens, through `spoor_open_errno`
 ([[sub-kernel-dev]]), which dispatches by Dev char, so a `/srv` connect refused
 by the (U) capability gate ([[sub-kernel-devsrv]]) surfaces as EACCES. dev9p's
 behaviour and the `-1 -> T_E_IO` fallback are unchanged. The read stays BEFORE
@@ -2064,10 +2109,8 @@ Endpoint handle arguments are bounded before narrowing. WAIT's output copy
 cannot consume an event: only COMPLETE spends a ticket, allowing replay after
 EFAULT. INFO copies a fully initialized record. [[abi-pci-irq]].
 
-The single-hop `SYS_WALK_OPEN` failure path reads `dev9p_open_errno` before
-clunking the unpublished walked Spoor, then returns the bounded server errno
-or EIO for an unspecified/non-9P failure. The multi-component SYS_OPEN twin
-receives the same disposition from stalk. No syscall number or argument
+`SYS_WALK_OPEN` and `SYS_OPEN` answer a failed open with the server's bounded
+errno, or EIO for an unspecified or non-9P failure, both from stalk. No syscall number or argument
 record changes; see [[sub-kernel-ninep-dev9p]].
 
 ## B-1a: the ceiling syscalls, the mprotect arm, the exact anon mints, the lazy-piece refund (2026-09-23)
