@@ -5,6 +5,9 @@ title: "The board's owner — who vouches for the SD card's slot"
 parent: moc-userspace-boot-chain
 code:
   - usr/board-owner/src/main.rs
+  - usr/board-owner/src/physical.rs
+  - usr/board-owner/examples/cm4-write-owner.rs
+  - usr/board-owner/Cargo.toml
   - usr/board-owner/src/lib.rs
   - usr/board-owner/src/machine.rs
   - usr/board-owner/src/tests.rs
@@ -56,14 +59,17 @@ The read rehearsal bypasses it. A physical comparison still needs independent sl
   that, and says `READY`. A switch that stands elsewhere at the second question shows there. One that moves behind it is found by the next question, up to a second later, and what was before the first answer, nothing here says. It asks again a second behind each answer, and at once for a `?` on stdin, which a good answer turns into `SAME`.
 - `ask-only`: it says the answers of a minute, those that are not good too, and vouches for nothing. This is meant for the first start of the unit.
 
-Only the QEMU example accepts `pool-record=3`. It has no hardware allowance.
+The QEMU example accepts `pool-record=3` with no hardware allowance.
+The separate `cm4-write-owner` RAM example accepts only that word.
+Both physical entries use the same mailbox page, one DMA page and
+no controller access. The executable fixes the parser and the query.
 `own_pool` supplies the separate `PoolClock` commitment for identification
 and the lifetime ceiling, adds the supported maximum on clock 12, checks all five tags
 through [[sub-emc1]] and keeps the same settlement and renewal loop.
 The maximum must cover the measurement, stay within 800 MHz and remain
 identical across both initial observations and every later answer.
 A change withdraws stdout before diagnosis, even on an idle check.
-The physical task parser still rejects the pool option.
+The ordinary physical task parser still rejects the pool option.
 
 **Its word holds as long as its stdout is open.** An answer that does not fit, or none, closes stdout before a sentence goes to the
 console, since the console can make who writes to it wait. Then it ends, and nothing starts it again. The end of its stdin
