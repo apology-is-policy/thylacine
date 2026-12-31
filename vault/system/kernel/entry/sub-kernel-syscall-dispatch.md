@@ -25,7 +25,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -994,16 +994,19 @@ carries the account and no authority beyond naming one the caller already contro
 
 **The spawn's root tail (`SPAWN_EXT_ROOT`; `docs/BROWSER-IPC-DESIGN.md` 10).** The handler reads it
 after every lower tail and resolves the directory last, holding it across the entry: `T_E_BADF`
-for no handle or no read right, `T_E_NOTDIR` for a file, `T_E_INVAL` for a `root_fd` beside
-`SPAWN_ROOT_NONE`. The entry refuses it together with a cwd (`T_E_INVAL`), because a cwd is
+for no handle or no read right, `T_E_NOTDIR` for a file, `T_E_INVAL` for a `root_fd` or
+`SPAWN_ROOT_CONFINED` beside `SPAWN_ROOT_NONE`, so each of the three states has one form. The entry refuses it together with a cwd (`T_E_INVAL`), because a cwd is
 resolved in the spawner's namespace. The program is resolved there too, before the child
 exists. The directory becomes an UNOPENED Spoor first (`stalk_unopened`, [[sub-kernel-stalk]]),
 because a 9P server refuses a walk from an open file (`spawn_root.an_open_directory`). That is no
 lookup: it asks the spawner for no search permission and does not cross a mount on the
 directory, which goes to the child with its `noexec` mark (`spawn_root.the_directory_itself`).
 `rfork_internal` then sets the child's own clone before it publishes the child: `territory_chroot`
-and "/" as the cwd for a directory, `proc_confine` for none ([[sub-kernel-proc]]). An interpreter
-is so looked up in the child's namespace.
+and "/" as the cwd for a directory, the confined mark beside it with `SPAWN_ROOT_CONFINED`, and `proc_confine` for none
+([[sub-kernel-proc]]). An interpreter
+is so looked up in the child's namespace. Tests of the confined child with a root:
+`spawn_root.confined_with_a_root` (what it reaches and every refusal below, each beside a child with the same root and
+without the flag), `a_joined_root` (a union as the root: every member, both ways), `ends_with_its_parent`, `the_tail`.
 
 **The spawn's job tail (`SPAWN_EXT_JOB`; `docs/PTY-DESIGN.md` 4.1).** The handler reads it after
 every lower tail: `T_E_FAULT` for a tail that is not there, -1 for an unknown flag or a nonzero

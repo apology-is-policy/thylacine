@@ -448,6 +448,31 @@ def ext_flag_errs(texts):
     return errs
 
 
+# What a root's own flags word may hold. Each source names every one of them, at the
+# kernel's bit; pouch writes the value and not the shift.
+ROOT_FLAG_FORMS = {
+    "kernel": r"^#define\s+SPAWN_ROOT_(\w+)\s+\(1u\s*<<\s*(\d+)\)",
+    "libt": r"^#define\s+T_SPAWN_ROOT_(\w+)\s+\(1u\s*<<\s*(\d+)\)",
+    "libthyla-rs": r"^pub const T_SPAWN_ROOT_(\w+): u32 = 1 << (\d+);",
+    "pouch-root": r"^\+#define\s+POUCH_SPAWN_ROOT_(\w+)\s+(\d+)u",
+}
+ROOT_FLAG_MASK = r"^#define\s+SPAWN_ROOT_FLAGS_ALL\s+\(([^)]*)\)"
+
+
+def root_flag_errs(texts):
+    of = {label: {m.group(1): int(m.group(2)) if label == "pouch-root" else 1 << int(m.group(2))
+                  for m in re.finditer(form, texts[label], re.M)}
+          for label, form in ROOT_FLAG_FORMS.items()}
+    kernel = of.pop("kernel")
+    m = re.search(ROOT_FLAG_MASK, texts["kernel"], re.M)
+    names = {n.strip() for n in m.group(1).split("|")} if m else set()
+    errs = [f"{label}: root flags {flags} != kernel {kernel}"
+            for label, flags in of.items() if flags != kernel]
+    if not kernel or names != {f"SPAWN_ROOT_{n}" for n in kernel}:
+        errs.append(f"kernel: root flag mask names {sorted(names)}, members are {sorted(kernel)}")
+    return errs
+
+
 def check(texts, go_text):
     """Every mismatch, as messages; raises CheckError on an unreadable source."""
     kernel = kernel_layout(texts["kernel"])
@@ -465,6 +490,7 @@ def check(texts, go_text):
                  f"not hold to the kernel -- list it beside its kernel tail"
                  for t in GO_TAIL.findall(go_text) if t not in listed]
     errs += ext_flag_errs(texts)
+    errs += root_flag_errs(texts)
     for m in POUCH_MIRROR_NAME.finditer(texts["pouch-series"]):
         errs.append(f"pouch series: a patch outside {sorted(POUCH_MIRROR_PATCHES)} edits "
                     f"a spawn mirror: {m.group(0).strip()[:80]}")
@@ -644,6 +670,14 @@ def self_test(texts, go_text):
                              r"\g<1>3", texts["pouch-root"], count=1, flags=re.M)
     if t["pouch-root"] == texts["pouch-root"] or not reported(t, go_text, "ext flag member ROOT"):
         missed.append("pouch's root flag at the wrong bit")
+    for label, old, new in (("libt", "T_SPAWN_ROOT_CONFINED          (1u << 1)", "T_SPAWN_ROOT_CONFINED          (1u << 2)"),
+                            ("libthyla-rs", "pub const T_SPAWN_ROOT_CONFINED: u32 = 1 << 1;", ""),
+                            ("pouch-root", "POUCH_SPAWN_ROOT_CONFINED 2u", "POUCH_SPAWN_ROOT_CONFINED 1u"),
+                            ("kernel", "(SPAWN_ROOT_NONE | SPAWN_ROOT_CONFINED)", "(SPAWN_ROOT_NONE)")):
+        t = dict(texts)
+        t[label] = texts[label].replace(old, new)
+        if t[label] == texts[label] or not reported(t, go_text, "root flag"):
+            missed.append(f"{label}: a root flag missing or at another bit")
     t = dict(texts)
     t["pouch-account"] = re.sub(r"^(\+#define\s+POUCH_SPAWN_EXT_ACCOUNT\s+\(1u\s*<<\s*)\d+",
                                 r"\g<1>1", texts["pouch-account"], count=1, flags=re.M)
