@@ -50,6 +50,7 @@
 #include <thylacine/notes.h>          // groupstatus r1 P3-2: a latch revoked mid-read
 #include <thylacine/page.h>
 #include <thylacine/proc.h>
+#include <thylacine/sched.h>
 #include <thylacine/spinlock.h>      // C3: the IRQ mask around the forged EXITING state
 #include <thylacine/spoor.h>         // REVENANT R-2: spoor_alloc for the FILE Burrow's backing Chan
 #include <thylacine/thread.h>        // ARCH 8.8.3: current_thread + note_interruptible
@@ -2972,6 +2973,18 @@ void test_demand_page_file_cached_image_takes_no_payer(void) {
     TEST_EXPECT_EQ(drc, 0, "detach");
 }
 
+// The machine's free pages, and what the pool had while they were counted.
+static u64 free_pages_beside_the_pool(u32 *charged) {
+    u64 pages = 0;
+    for (u32 tries = 0; tries < TEST_POOL_TRIES; tries++) {
+        *charged = capacity_pool_charged();
+        pages = test_free_pages_settled();
+        if (capacity_pool_charged() == *charged) break;
+        sched();
+    }
+    return pages;
+}
+
 // An idle image (cached, mapped by no one) holding pool pages is stripped of
 // them when a user allocation would otherwise be refused; the allocation is
 // served, the entry stays cached, and the next lookup hits it.
@@ -3007,17 +3020,17 @@ void test_demand_page_idle_image_reclaimed_under_pressure(void) {
 
     // The physical control (magazines drained): what the pool releases the
     // buddy must GAIN -- a strip that only uncharged would leave it where it was.
-    const u64 pf0 = test_free_pages_settled();
-    const u32 ch0 = capacity_pool_charged();
+    u32 all0 = 0, all1 = 0;     // the buddy is the whole machine's, and so is this
+    const u64 pf0 = free_pages_beside_the_pool(&all0);
+    const u32 ch0 = test_pool_own();
 
     // Park the pool full: a user allocation must now be served by the reclaim,
     // not refused, and it is the idle image that pays -- one page per page
     // asked (audit F14: a strip takes what is wanted, not the whole image).
-    const u32 pool = capacity_pool_pages();
-    const u32 room = pool - ch0;
+    const u32 room = test_pool_room(), full = ch0 + room;
     TEST_ASSERT(room > 0, "the pool has room to park");
     capacity_pool_park_for_test(room);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool, "the pool is full");
+    TEST_EXPECT_EQ(test_pool_own(), full, "the pool is full");
     const u64 r0  = image_cache_reclaims_for_test();
     const u64 rp0 = image_cache_reclaimed_pages_for_test();
     struct page *pg = alloc_user_pages(0, 0, /*exempt=*/false);
@@ -3025,7 +3038,7 @@ void test_demand_page_idle_image_reclaimed_under_pressure(void) {
     TEST_EXPECT_EQ(image_cache_reclaims_for_test(), r0 + 1, "one reclaim");
     TEST_EXPECT_EQ(image_cache_reclaimed_pages_for_test(), rp0 + 1, "it freed ONE page: what was asked, not the image");
     TEST_EXPECT_EQ(burrow_image_resident_count(v), 1u, "the image keeps its other page");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool, "one page out, one in");
+    TEST_EXPECT_EQ(test_pool_own(), full, "one page out, one in");
     // The next allocation strips the rest of the same (still least recently
     // used) image.
     struct page *pg2 = alloc_user_pages(0, 0, /*exempt=*/false);
@@ -3033,14 +3046,21 @@ void test_demand_page_idle_image_reclaimed_under_pressure(void) {
     TEST_EXPECT_EQ(image_cache_reclaims_for_test(), r0 + 2, "a second reclaim");
     TEST_EXPECT_EQ(image_cache_reclaimed_pages_for_test(), rp0 + 2, "the image's second page");
     TEST_EXPECT_EQ(burrow_image_resident_count(v), 0u, "the image is stripped");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool, "still at the edge");
+    TEST_EXPECT_EQ(test_pool_own(), full, "still at the edge");
     free_pages(pg, 0);
     free_pages(pg2, 0);
     capacity_pool_unpark_for_test(room);
     magazines_drain_all();
-    const u32 ch1 = capacity_pool_charged();
+    const u32 ch1 = test_pool_own();
     TEST_ASSERT(ch1 + 2u <= ch0, "the image's two pages left the pool");
-    TEST_EXPECT_EQ(test_free_pages_settled(), pf0 + (u64)(ch0 - ch1),
+    // Who frees a page returns it and its charge a moment apart; a page that is lost stays lost.
+    if (!alloc_pages(0, 0)) return;     // DIAGNOSTIC: a page that nobody gives back
+    u64 pf1 = free_pages_beside_the_pool(&all1);
+    for (u32 tries = 1; pf1 != pf0 + all0 - all1 && tries < TEST_POOL_TRIES; tries++) {
+        sched();
+        pf1 = free_pages_beside_the_pool(&all1);
+    }
+    TEST_EXPECT_EQ(pf1, pf0 + all0 - all1,
                    "CONTROL: the buddy gained exactly what the pool released -- the pages "
                    "were freed, not merely uncharged");
 
@@ -3092,11 +3112,10 @@ void test_demand_page_reclaim_asks_for_the_shortfall(void) {
     // Park the pool n - 1 PAST full (an exempt overshoot): a one-page allocation
     // is short by n. Asked per page, the reclaim would strip one, the charge
     // would be refused again, and so on for every page.
-    const u32 pool = capacity_pool_pages();
-    const u32 room = pool - capacity_pool_charged();
+    const u32 mine = test_pool_own(), room = test_pool_room(), full = mine + room;
     TEST_ASSERT(room > 0, "the pool has room to park");
     capacity_pool_park_for_test(room + n - 1);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool + n - 1, "over-full");
+    TEST_EXPECT_EQ(test_pool_own(), full + n - 1, "over-full");
     const u64 r0  = image_cache_reclaims_for_test();
     const u64 rp0 = image_cache_reclaimed_pages_for_test();
     phys_wipes_watch_for_test(true);
@@ -3110,7 +3129,7 @@ void test_demand_page_reclaim_asks_for_the_shortfall(void) {
     TEST_EXPECT_EQ(image_cache_reclaimed_pages_for_test(), rp0 + n,
                    "and they freed what the charge was short by: 513 and the node over the first 512");
     TEST_EXPECT_EQ(burrow_image_resident_count(v), 1u, "so the image keeps a page");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool, "at the edge");
+    TEST_EXPECT_EQ(test_pool_own(), full, "at the edge");
     free_pages(pg, 0);
     capacity_pool_unpark_for_test(room + n - 1);
     TEST_ASSERT(image_cache_evict_idle_for_test() >= 1, "evicted at the end");
