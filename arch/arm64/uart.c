@@ -524,10 +524,27 @@ bool uart_tx_fifo_empty(void) {
 #define UART_TX_SPIN_MAX_ITERS (1u << 24)                    // ~16.7M FR-read backstop
 
 static uint32_t g_uart_blind;   // looks at a wire that did not move, by a clock that did not either
+static uint64_t g_uart_waited;  // what the boot CPU waited for the wire, in counts of timer_get_counter
+
+uint64_t uart_waited(void) {
+    return __atomic_load_n(&g_uart_waited, __ATOMIC_RELAXED);
+}
+
+struct uart_wait { uint64_t before, began; };   // what had been waited until then, and when; 0 for no wait
+
+// An interrupt in here may wait and count as well: then both are read again.
+static struct uart_wait wait_begins(void) {
+    struct uart_wait w;
+    do {
+        w.before = uart_waited();
+        w.began = timer_get_counter();
+    } while (w.before != uart_waited());
+    return w;
+}
 
 // Until there is room for a character, or, with `all`, until all of them are out. False when the
-// wait ended first. `began` is the counter at the first look that found none, and stays where none did.
-static bool look_at_wire(uintptr_t base, bool all, uint64_t longest, uint64_t *began) {
+// wait ended first. `w` begins at the first look that found none, and is left alone where none did.
+static bool look_at_wire(uintptr_t base, bool all, uint64_t longest, struct uart_wait *w) {
     bool waits = false;
     uint64_t from = 0;
     const uint32_t put = __atomic_load_n(&g_uart_put, __ATOMIC_RELAXED);
@@ -537,7 +554,7 @@ static bool look_at_wire(uintptr_t base, bool all, uint64_t longest, uint64_t *b
         if (!waits) {
             waits = true;
             from = now;
-            *began = timer_get_counter();
+            *w = wait_begins();
         }
         if (now != from) {
             if (now - from < longest) continue;
@@ -553,20 +570,15 @@ static bool look_at_wire(uintptr_t base, bool all, uint64_t longest, uint64_t *b
     return true;
 }
 
-static uint64_t g_uart_waited;  // what the boot CPU waited for the wire, in counts of timer_get_counter
-
-uint64_t uart_waited(void) {
-    return __atomic_load_n(&g_uart_waited, __ATOMIC_RELAXED);
-}
-
 // Stored and not added: a wait in an interrupt lies inside the one that it came into, and is not
-// counted twice. So the sum is never more than the time that went by.
+// counted twice. So the sum is never more than the time that went by. It can be less: a wait in an
+// interrupt that comes right between the clock and the store is lost. No exchange here, for this runs
+// before the MMU is on as well.
 static bool wait_for_wire(uintptr_t base, bool all, uint64_t longest) {
-    const uint64_t before = uart_waited();
-    uint64_t began = 0;
-    const bool well = look_at_wire(base, all, longest, &began);
-    if (began && smp_cpu_idx_self() == 0u)
-        __atomic_store_n(&g_uart_waited, before + (timer_get_counter() - began), __ATOMIC_RELAXED);
+    struct uart_wait w = {0};
+    const bool well = look_at_wire(base, all, longest, &w);
+    if (w.began && smp_cpu_idx_self() == 0u)
+        __atomic_store_n(&g_uart_waited, w.before + (timer_get_counter() - w.began), __ATOMIC_RELAXED);
     return well;
 }
 

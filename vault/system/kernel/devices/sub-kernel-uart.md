@@ -96,7 +96,7 @@ let through (`uart_imsc_update`). A character is written to the first register o
 `tools/host-tests/uart.c`: off, held, dead, endless, the speed's registers open, the clock
 standing still. QEMU's models forgive what a board does not, sending to a full FIFO among
 it, and has no cache and no second CPU between two steps of the driver: both are in the model.
-`--mutants` plants 105 faults.
+`--mutants` plants 107 faults.
 
 ### The base is DTB-driven, with one argued fallback
 
@@ -308,8 +308,10 @@ loop masks or unmasks.
 UART's 8), so a kernel that prints 3.8 KB spends about a third of a second in `wait_for_wire`; under QEMU nobody
 ever waits. `uart_waited` says how much that was, in counts of the virtual counter, which goes before `timer_init` as
 well, and the boot prints it beside its own duration ([[sub-kernel-boot-sequence]]). Only the boot CPU's waits are in it. The
-sum is stored and not added: a wait inside an interrupt lies within the one that it came into. So it is never more
-than the time that went by; two threads of the boot CPU that wait in turn can make it less.
+sum is stored and not added: a wait inside an interrupt lies within the one that it came into. What was counted until
+then and the clock are read together, again if an interrupt counted in between (`wait_begins`; the first form read the
+sum before the first look, and lost such a wait). So the figure is never more than the time that went by. It can be less:
+by a wait in an interrupt right between the last clock and the store, or by two threads of the boot CPU that wait in turn.
 
 ## Prosecution
 

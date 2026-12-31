@@ -48,7 +48,8 @@ static struct {
     bool beside;                    // another CPU prints, and is there before us each time
     bool peer_has_it;               // the sender's lock, for good
     unsigned cpu;                   // on which this runs
-    const char *breaks_in;          // an interrupt prints this while a character waits for its place
+    const char *breaks_in;          // an interrupt prints this while there is no room,
+    int breaks_at;                  // behind so many looks that found none, or as the counter is read (-1)
     // The device: CR or CNTL, IMSC or IER, LCR, the PL011's latches, IBRD or BAUD, FBRD.
     u32 control, mask, line, raw, divisor, parts;
     u8 tx[16], shifter;
@@ -145,6 +146,14 @@ static bool calls(void) {
 
 // Which register: the offset, or POWER.
 #define POWER 0x1000u
+static void break_in(int here) {
+    const char *text = d.breaks_in;
+    if (!text || d.nlocks || d.ntx < places() || (d.breaks_at < 0) != (here < 0)) return;
+    if (d.breaks_at > 0) { d.breaks_at--; return; }
+    d.breaks_in = NULL;
+    uart_puts(text);
+}
+
 static u32 which(const volatile void *address) {
     u64 at = (u64)(uintptr_t)address;
     pass(ACCESS_NS);
@@ -153,11 +162,7 @@ static u32 which(const volatile void *address) {
         while (d.ntx < places()) if (!uart_tx_try_putc('o')) break;
         d.beside = true;
     }
-    if (d.breaks_in && d.ntx == places() && !d.nlocks) {
-        const char *text = d.breaks_in;
-        d.breaks_in = NULL;
-        uart_puts(text);
-    }
+    break_in(0);
     d.accesses++;
     if (d.mmu_on) {
         if (at < MAPPED_AT || at - MAPPED_AT + 4 > d.map_size) { wrong("it is not mapped there"); return 0xffff; }
@@ -231,7 +236,7 @@ void io_write32(volatile void *address, u32 value) {
 u64 timer_now_ns(void) { return d.clock_stands ? 0 : d.now; }
 
 // It counts before timer_init as well, here once in a nanosecond.
-u64 timer_get_counter(void) { return d.now; }
+u64 timer_get_counter(void) { break_in(-1); return d.now; }
 unsigned smp_cpu_idx_self(void) { return d.cpu; }
 
 // NULL is no lock, but the interrupts alone.
@@ -676,13 +681,13 @@ static const char *until_the_last_is_out(void) {
 // A line of 115200 baud: nearly all of the time is the wait, whatever comes in between.
 static const char *slow(const char *also) {
     const char *why = NULL;
-    const u64 from = d.now;
+    const u64 from = d.now, was = uart_waited();
     d.breaks_in = also;
     uart_puts(LONG);
     uart_puts(LONG);
     CHECK(!d.breaks_in, "nothing came in between");
-    CHECK(uart_waited() <= d.now - from, "more is counted than went by");
-    CHECK(uart_waited() >= (d.now - from) / 100 * 95, "it is not all counted");
+    CHECK(uart_waited() - was <= d.now - from, "more is counted than went by");
+    CHECK(uart_waited() - was >= (d.now - from) / 100 * 99, "it is not all counted");
     CHECK(d.now - from > 2 * (strlen(LONG) - places()) * CHARACTER_NS * 9 / 10, "the line is not slow");
     return why;
 }
@@ -706,7 +711,12 @@ static const char *what_it_takes_before_timer_init(void) {
 static const char *a_wait_inside_a_wait(void) {
     const char *why = NULL;
     CHECK(start(), "it was not taken");
-    return why ? why : slow("an interrupt, and it has to wait for its places too");
+    for (int at = -1; at < 4 && !why; at++) {
+        pass(1000 * MS);
+        d.breaks_at = at;
+        why = slow("an interrupt, and it has to wait for its places too");
+    }
+    return why;
 }
 
 static const char *another_cpu_waits(void) {
