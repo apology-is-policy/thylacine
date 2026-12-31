@@ -971,7 +971,16 @@ impl Repl {
         out: &mut dyn IoWrite,
         accepted: &mut dyn FnMut(),
     ) -> Option<i32> {
-        for action in self.editor.feed_bytes(input) {
+        // A console's read brings an Enter together with its line. What was typed
+        // is drawn before a byte that can take it away, and those are all control
+        // bytes or begin with one; between them one draw shows as much as many.
+        let mut owed = false;
+        for &byte in input {
+            if owed && byte.is_ascii_control() {
+                self.emit_prompt(out);
+                owed = false;
+            }
+            let action = self.editor.feed_byte(byte);
             // D4: the editor draws the completion-menu strip below its block
             // and knows where it is. Any action that leaves the menu erases it
             // first, before this loop moves the cursor itself (an accepted
@@ -987,9 +996,7 @@ impl Repl {
             }
             match action {
                 EditorAction::NoChange => {}
-                EditorAction::Redraw => {
-                    self.emit_prompt(out);
-                }
+                EditorAction::Redraw => owed = true,
                 EditorAction::PasteWanted => {
                     self.paste_wanted = true;
                     self.emit_prompt(out);
@@ -1122,6 +1129,9 @@ impl Repl {
                     self.emit_prompt(out);
                 }
             }
+        }
+        if owed {
+            self.emit_prompt(out);
         }
         None
     }
@@ -1501,6 +1511,82 @@ mod tests {
             })
             .collect();
         (rows, vt.cy, vt.wrapped().to_vec())
+    }
+
+    /// A session of `cols` columns (a screen of 80 where the shell knows none), fed
+    /// `reads` one after the other: the rows, the cursor, and what was written.
+    fn screen_after(reads: &[&[u8]], width: Option<usize>) -> (Vec<String>, (usize, usize), Vec<u8>) {
+        let mut repl = Repl::new();
+        if let Some(w) = width {
+            repl.editor.set_cols(w);
+        }
+        let mut sink: Vec<u8> = Vec::new();
+        repl.draw_prompt(&mut sink);
+        for r in reads {
+            if repl.feed(r, &mut sink).is_some() {
+                break;
+            }
+        }
+        let cols = width.unwrap_or(80);
+        let mut vt = vt::Vt::new(cols, 12);
+        vt.feed(&sink);
+        let row = |r: usize| -> String { vt.cells[r * cols..(r + 1) * cols].iter().map(|c| c.ch).collect() };
+        ((0..vt.rows).map(|r| String::from(row(r).trim_end())).collect(), (vt.cx, vt.cy), sink)
+    }
+
+    #[test]
+    fn a_line_that_comes_with_its_enter_is_on_the_screen() {
+        for width in [None, Some(40)] {
+            let prompt = screen_after(&[], width).0[0].clone();
+            let (rows, (_, cy), _) = screen_after(&[b"let x = 1\rlet y = 2\r"], width);
+            for (row, typed) in [(0, "let x = 1"), (1, "let y = 2")] {
+                assert!(rows[row].starts_with(&prompt) && rows[row].ends_with(typed), "{width:?}: {rows:?}");
+            }
+            assert_eq!((rows[2].as_str(), cy), (prompt.as_str(), 2), "{width:?}: {rows:?}");
+        }
+    }
+
+    #[test]
+    fn a_read_of_many_bytes_leaves_the_screen_of_as_many_reads() {
+        let typed: [&[u8]; 14] = [
+            b"let x = 1",
+            b"let x = 1\r",
+            b"let a = 1\nlet b = 2\rlet c",
+            "let p = \u{17e}lu\u{165}\u{fd}\r".as_bytes(),
+            b"let long = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\rlet d = 4",
+            b"let x = 1\r\x1b[A\r",
+            b"let x = 1\r\x1b[A\x1b[D2\r",
+            b"gone\x03let y = 2\r",
+            b"abcd\x7f\x7f\x01le\x05\x15let z = 3\r",
+            b"let x = 1\rabc\x0cdef",
+            b"abc\x1bpdef",
+            b"let x = 1\r\x12let\r",
+            b"let x = 1\r\x12le\x07t\x03",
+            b"let x = 1\rexit\r",
+        ];
+        for width in [None, Some(20), Some(40)] {
+            for t in typed {
+                let single: Vec<&[u8]> = t.chunks(1).collect();
+                let (one, many) = (screen_after(&[t], width), screen_after(&single, width));
+                let said = String::from_utf8_lossy(t);
+                assert_eq!((&one.0, one.1), (&many.0, many.1), "{width:?} {said:?}");
+                assert!(one.2.len() <= many.2.len(), "{width:?} {said:?}: it writes more");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_read_without_a_control_byte_is_drawn_once() {
+        let draws = |typed: &[u8]| {
+            let (idle, said) = (screen_after(&[], Some(40)), screen_after(&[typed], Some(40)));
+            let prompt = idle.0[0].as_bytes();
+            assert!(!prompt.is_empty() && said.2.starts_with(&idle.2));
+            said.2[idle.2.len()..].windows(prompt.len()).filter(|w| *w == prompt).count()
+        };
+        assert_eq!(draws(&[b'x'; 200]), 1);
+        assert_eq!(draws(b"xxxx\x05yyyy"), 2, "what stands before the key, and the whole");
+        assert_eq!(draws(b"let x = 1\r"), 2, "the line, and the next prompt");
+        assert_eq!(draws(b""), 0);
     }
 
     #[test]

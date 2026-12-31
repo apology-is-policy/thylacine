@@ -23,7 +23,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-03
-updated: 2026-12-29
+updated: 2026-12-31
 area: userspace
 ---
 ## Graphical elevation banner
@@ -70,6 +70,14 @@ when the session should end. Rendering goes to the injected sink; evaluation
 *output* does not — a builtin's or a child's stdout goes to fd 1 directly. On a
 real terminal `out` *is* fd 1, so the two interleave correctly; in a test the sink
 captures only the shell's own painting.
+
+**A read is drawn as it was typed, however many bytes it has.** A session on a
+terminal of its own reads one byte at a time, but the console session takes what
+is there, and that can be a whole command with its Enter, or two. `Repl::feed`
+gives the editor one byte at a time, draws what is typed so far before a control
+byte (every byte that can take the line away is one, or begins with one), and
+draws once more at the read's end. So the screen is that of as many single reads,
+and a long read without a control byte costs one draw.
 
 **`ut` owns the descriptors** and the startup order. It decides whether this is a
 session (a live fd 1) or the bare-spawn boot check, opens the note queue, runs the

@@ -989,9 +989,9 @@ impl LineEditor {
         self.apply(action)
     }
 
-    /// Process a slice of input bytes. Returns the sequence of
-    /// EditorActions in order. Useful for unit tests and for the
-    /// main loop when stdin returns more than one byte per read.
+    /// Process a slice of input bytes: the EditorActions in order. What each of
+    /// them would have drawn is gone by the time it is read, so a loop that draws
+    /// goes byte by byte.
     pub fn feed_bytes(&mut self, bytes: &[u8]) -> Vec<EditorAction> {
         let mut out = Vec::with_capacity(bytes.len());
         for &b in bytes {
