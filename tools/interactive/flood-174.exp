@@ -32,7 +32,7 @@ send -- $burst
 
 after 900
 lc_step "PROBE: echo Z174ALIVE (the shell must still respond -- no wedge, no loss)"
-send -- "echo Z174ALIVE\r"
+send -- "echo z174alive | tr a-z A-Z\r"
 set timeout 15
 expect {
     -ex "Z174ALIVE"   { send_user "\n#174 RESULT: ALIVE (flood absorbed)\n"; lc_quit; exit 0 }
