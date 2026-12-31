@@ -1,5 +1,5 @@
 // What both programs of this crate do with the machine: the Warden, the session with the card's server, the console.
-// `NAME` stands before each of their lines.
+// `NAME` stands before each of their lines, whole, for the packers know the programs by it.
 
 use alloc::boxed::Box;
 use core::fmt;
@@ -44,7 +44,7 @@ impl World for Machine {
     }
     fn say(&mut self, what: fmt::Arguments) {
         // In one call: between two, another program's line can land in the middle of this one.
-        let _ = t_putstr(&alloc::format!("{NAME}: {what}\n"));
+        let _ = t_putstr(&alloc::format!("{NAME}{what}\n"));
     }
     fn start(&mut self) -> bool {
         let Some((child, notice)) = warden() else { return false };

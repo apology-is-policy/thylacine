@@ -17,7 +17,7 @@ use machine::{line, stay, Machine};
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
-const NAME: &str = "board-read";
+const NAME: &str = "board-read: ";
 /// What tools/board-read-card.py wrote beside the card, in the image.
 const WRITTEN: &str = "/board-read.card";
 static mut ROOM: [u8; 64 * 1024] = [0; 64 * 1024];

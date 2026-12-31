@@ -28,6 +28,8 @@ code:
   - tools/board-read-card.py
   - tools/test-board-write.py
   - tools/board-write-card.py
+  - tools/board-write-ramfs.py
+  - tools/test-board-write-ramfs.py
   - tools/test-mailbox.py
 audit: hard
 guarded-by: [inv-i34, inv-i15]
@@ -122,6 +124,7 @@ card of the unit; `List::sector(s, k)` is what a sector holds behind the first k
 sink that counts, before the card is touched for more than reading. Before each write but the first its place is read and compared, so one before it that did nothing is seen; behind `health` and the leave nothing is read any more, for a repeat there would be one that nobody asks about (Astra). Every request is followed by three looks: the clock, the Warden, and the pipe that ends with the card's server.
 The leave to write: the old bytes read whole and for 30 s, counted from the moment at which the Warden's `STAYING` was received (what its start took is no time that the slot has stood; Astra), `health` ([[sub-cardfs]]) without a flaw on four lines at 25 or 50 MHz at most, then a pipe with nothing in it (a word that is there before the question is no answer to it; Astra), one `?` to the Warden and its `WRITE` with the end behind it within 18 s. The verdict has three forms: given back, nothing written, ended early with the number of writes that were answered.
 `tools/board-write-card.py` lays the old bytes and judges two images of a card, from before and behind the start, with a list of its own; `tools/test-board-write.py` has the program write to the tool's images and the tool judge what is left. The tool speaks of the list's final bytes: what a later write covers only the program sees, which reads each place before it writes there.
+`tools/board-write-ramfs.py` packs the archive for the unit (`--cm4`) or for the emulator (`--qemu-owner`): this program as joey, the Warden and the owner that have the leave to write in them, and the card's line as `/board-write.card`. It knows each program by words that it must have, so what `NAME` puts before each line stands there whole.
 
 Both programs write a line to the console in one call. They made one call for each piece of the format string once, and in the first start with a card that was taken out
 (`pulled`, 2026-12-29) the server's line landed in the middle of the reader's: `answer cardfs: the card is gone`, and `-5.` on a line of its own.

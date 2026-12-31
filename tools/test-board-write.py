@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import hostc  # noqa: E402
@@ -92,6 +93,7 @@ JUDGE = dict(
     later_ones_are_not_told=("    if late:\n", "    if False:\n"),
     two_writes_alike_for_the_mac=("            if any(now == b for _, b in row):\n", "            if False:\n"),
     more_than_a_table_has_for_the_mac=(" or system + pool >= 1 << 32", ""),
+    the_line_is_opened_anew=("        return line\n    return reads.make(card, written, salt, mib, boot, first_mib, system_mib, ours)\n", "        return line\n    line = reads.make(card, written, salt, mib, boot, first_mib, system_mib, ours)\n    written.write_text(line)\n    return line\n"),
     another_list=("(511, 2), (7 * SECTOR", "(511, 3), (7 * SECTOR"),
     nothing_beside=("BESIDE, PIECE = 8,", "BESIDE, PIECE = 7,"),
 )
@@ -128,6 +130,47 @@ def made(tool, cards: pathlib.Path) -> None:
     for stop in STOPS:
         subprocess.run(["cp", *(["-c"] if sys.platform == "darwin" else ["--sparse=always"]), str(cards / "before"), str(cards / stop)], check=True)
     (cards / "stops").write_text(" ".join(STOPS))
+
+
+def made_or_not(tool, there: pathlib.Path) -> list[str]:
+    """What the maker gets wrong of a plan that is none, and of files that somebody else puts in the places of its own."""
+    bad, names, sizes = [], (there / "card", there / "line"), (4 + 8 + 8, None, 4, 8)
+    # Writes 4 and 5 of this one have the same byte for the end of sector 0: no judge could name the last write there.
+    for asked in (lambda: tool.states(1, 0xF0, 8192), lambda: tool.make(*names, 1, 0xF0, *sizes)):
+        try:
+            asked()
+            bad.append("a plan with two writes alike is taken")
+        except ValueError as e:
+            if "leaves sector 0 as it was before" not in str(e):
+                bad.append(f"a plan with two writes alike: {e}")
+    # New bytes that are given and can be to blame alone: no other salt is drawn for ever.
+    asked = subprocess.run([sys.executable, "-B", tool.__file__, "make", *map(str, names), "--new", "00000000000000f0", "--mib", "20", "--first-mib", "4", "--system-mib", "8"], text=True, capture_output=True, timeout=60)
+    if asked.returncode != 1 or "leaves sector 0 as it was before" not in asked.stderr:
+        bad.append(f"new bytes that cannot be told apart, with a salt of the tool's: rc {asked.returncode} {asked.stderr[-200:]}")
+    if any(there.iterdir()):
+        return [*bad, "a card that is none is left"]
+    right = tool.prepared
+    for fails in (False, True):
+        def meanwhile(*of):
+            for path in names:
+                path.unlink()
+                path.write_text("another's")
+            if fails:
+                raise OSError("no room")
+            return right(*of)
+
+        tool.prepared = meanwhile
+        try:
+            tool.make(*names, 1, 2, *sizes)
+            failed = False
+        except OSError:
+            failed = True
+        tool.prepared = right
+        if failed != fails or [path.read_text() for path in names] != ["another's"] * 2:
+            bad.append("the maker writes to a file that is not its own, or removes one")
+        for path in names:
+            path.unlink(missing_ok=True)
+    return bad
 
 
 def judged(tool, cards: pathlib.Path) -> str:
@@ -186,22 +229,8 @@ def judged(tool, cards: pathlib.Path) -> str:
         good, said = look("right", [(where, value)])
         if good or not any(want in s for s in said):
             bad.append(f"{name}: {said}")
-    # Writes 4 and 5 of this one have the same byte for the end of sector 0: no judge could name the last write there.
-    for asked in (lambda: tool.states(1, 0xF0, 8192), lambda: tool.make(cards / "none", cards / "none.line", 1, 0xF0, 4 + 8 + 8, None, 4, 8)):
-        try:
-            asked()
-            bad.append("a plan with two writes alike is taken")
-        except ValueError as e:
-            if "leaves sector 0 as it was before" not in str(e):
-                bad.append(f"a plan with two writes alike: {e}")
-        for name in ("none", "none.line"):
-            if (cards / name).exists():
-                bad.append("a card that is none is left")
-                (cards / name).unlink()
-    # New bytes that are given and can be to blame alone: no other salt is drawn for ever.
-    asked = subprocess.run([sys.executable, "-B", tool.__file__, "make", str(cards / "none"), str(cards / "none.line"), "--new", "00000000000000f0", "--mib", "20", "--first-mib", "4", "--system-mib", "8"], text=True, capture_output=True, timeout=60)
-    if asked.returncode != 1 or "leaves sector 0 as it was before" not in asked.stderr or (cards / "none").exists():
-        bad.append(f"new bytes that cannot be told apart, with a salt of the tool's: rc {asked.returncode} {asked.stderr[-200:]}")
+    with tempfile.TemporaryDirectory(dir=cards) as d:
+        bad += made_or_not(tool, pathlib.Path(d))
     for wrong in (b"2=0" + b"%d" % 16381, b"2=4294967295"):
         try:
             tool.told(re.sub(rb"2=\d+", wrong, line))

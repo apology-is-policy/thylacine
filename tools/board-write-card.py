@@ -90,26 +90,18 @@ def told(line: bytes) -> tuple[int, int, int, int]:
 
 def make(card: pathlib.Path, written: pathlib.Path, salt: int, new: int, mib: int, boot: pathlib.Path | None, first_mib: int, system_mib: int) -> str:
     """The reader's card, its bytes in partition 2 with it, and our old bytes in partition 3 in place of the reader's."""
-    line = f"new={new:016x} " + reads.make(card, written, salt, mib, boot, first_mib, system_mib)
-    try:
-        _, _, system, pool = told(line.encode())
+    def ours(f, first: int, line: str) -> str:
+        line = f"new={new:016x} {line}"
+        pool = told(line.encode())[3]
         states(salt, new, pool)
-        first = mib * MIB // SECTOR - pool
-        with card.open("r+b") as f:
-            for number in reads.sectors(salt, 3, pool):
-                f.seek((first + number) * SECTOR)
-                f.write(bytes(SECTOR))
-            for number in prepared(new, pool):
-                f.seek((first + number) * SECTOR)
-                f.write(reads.sector(salt, 3, number))
-            f.flush()
-            os.fsync(f.fileno())
-        written.write_text(line, encoding="ascii")
-    except BaseException:
-        card.unlink()
-        written.unlink()
-        raise
-    return line
+        for number in reads.sectors(salt, 3, pool):
+            f.seek((first + number) * SECTOR)
+            f.write(bytes(SECTOR))
+        for number in prepared(new, pool):
+            f.seek((first + number) * SECTOR)
+            f.write(reads.sector(salt, 3, number))
+        return line
+    return reads.make(card, written, salt, mib, boot, first_mib, system_mib, ours)
 
 
 def judge(read, size: int, pool_at: int, line: bytes, same) -> tuple[bool, list[str]]:

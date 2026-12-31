@@ -21,7 +21,7 @@ use machine::{line, shut, stay, Machine};
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
-const NAME: &str = "board-write";
+const NAME: &str = "board-write: ";
 /// What tools/board-write-card.py wrote beside the card, in the image.
 const WRITTEN: &str = "/board-write.card";
 /// Where partition 3 is in the two of a session.
