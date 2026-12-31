@@ -40,6 +40,8 @@ fn warden() -> Option<(Child, Option<File>)> {
 
 impl Hand for Machine {
     fn open_both(&mut self) -> Option<u64> {
+        // The server gives each partition to one at a time.
+        shut(&mut self.parts[POOL]);
         self.take(POOL, T_ORDWR)
     }
     fn write(&mut self, at: u64, bytes: &[u8]) -> i64 {

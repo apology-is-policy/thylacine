@@ -14,8 +14,9 @@ mod tests;
 pub const STANDING: u64 = 30 * SECOND;
 /// Two answers of the owner, eight seconds each at the most: one may be under way when the Warden is asked. Two more for the pipes.
 pub const LEAVE: u64 = 18 * SECOND;
-/// One call of the kernel's takes no more.
-pub const CHUNK: usize = 128 * 1024;
+/// One message to the card's server takes no more (`MOST` of usr/cardfs/src/lib.rs). The kernel cuts a longer call there, and then its answer
+/// would be about two requests, of which the first may be good.
+pub const CHUNK: usize = 31 * 4096;
 /// Sectors on each side of a place that have to stay.
 pub const BESIDE: u64 = 8;
 const MAY: Word = Word {
@@ -209,7 +210,8 @@ impl Way {
         Some(Place { at: p.at + self.done, len: (p.len - self.done).min(CHUNK as u64) })
     }
 
-    /// Writes these bytes if they are the very next ones: the number of the write, the place, the length and every byte.
+    /// Writes these bytes if they are the very next ones: the number of the write, the place, the length and every byte. What a short answer
+    /// says was taken counts, and it is an end all the same.
     pub fn put(&mut self, list: &List, write: usize, at: u64, bytes: &mut [u8], sink: impl FnOnce(u64, &[u8]) -> i64) -> Result<(), No> {
         let next = self.next(list).ok_or(No::Refused)?;
         let mut same = (write, at, bytes.len() as u64) == (self.write, next.at, next.len);
@@ -221,7 +223,10 @@ impl Way {
         }
         match sink(at, bytes) {
             n if n == bytes.len() as i64 => {}
-            n => return Err(No::Failed(n)),
+            n => {
+                self.done += u64::try_from(n).ok().filter(|&n| n < next.len).unwrap_or(0);
+                return Err(No::Failed(n));
+            }
         }
         self.done += next.len;
         if self.done == list.all()[self.write].len {
@@ -233,7 +238,7 @@ impl Way {
 
 /// What this program can do beside reading.
 pub trait Hand: World {
-    /// Partition 3, for reading and writing: how many bytes it has. It is read with `read` from then on.
+    /// Partition 3 anew, for reading and writing in place of reading alone: how many bytes it has.
     fn open_both(&mut self) -> Option<u64>;
     /// How many bytes were taken, or an errno below 0.
     fn write(&mut self, at: u64, bytes: &[u8]) -> i64;
@@ -332,13 +337,14 @@ fn all(list: &List, room: &mut [u8], w: &mut impl Hand, seen: &mut Watched, far:
         clean(&mut until, w)?;
         leave(&mut until, w)?;
         timely!(w, until.next(w, READING));
+        // Only now is there a file that can be written. The card is not asked for that.
+        size(list, POOL, Hand::open_both, &mut until, w)?;
         writes(list, read, out, far, &mut until, w)?;
         let n = w.settle();
-        timely!(w, until.look(w));
+        timely!(w, until.next(w, READING));
         if n != 0 {
             void!(w, "the flush behind the writes answers {n}.");
         }
-        timely!(w, until.next(w, READING));
         everything(list, list.n, read, &mut until, w)?;
         w.say(format_args!("all {} writes were answered and are read back right, with what lies beside them.", list.n));
         Some(())
@@ -352,12 +358,17 @@ fn files(list: &List, until: &mut Until, w: &mut impl Hand) -> Option<()> {
     if e != READ_ONLY {
         void!(w, "partition 2 opened for writing has to answer {READ_ONLY}, and answers {e}.");
     }
-    for (which, part) in PARTS.iter().enumerate() {
-        let (has, wanted) = (if which == POOL { w.open_both() } else { w.open(which) }, list.plan.card.sectors[which] * S);
-        timely!(w, until.look(w));
-        if has != Some(wanted) {
-            void!(w, "partition {part} has {has:?} bytes, and should have {wanted}.");
-        }
+    for which in 0..PARTS.len() {
+        size(list, which, |w| w.open(which), until, w)?;
+    }
+    Some(())
+}
+
+fn size<W: Hand>(list: &List, which: usize, open: impl FnOnce(&mut W) -> Option<u64>, until: &mut Until, w: &mut W) -> Option<()> {
+    let (has, wanted) = (open(w), list.plan.card.sectors[which] * S);
+    timely!(w, until.look(w));
+    if has != Some(wanted) {
+        void!(w, "partition {} has {has:?} bytes, and should have {wanted}.", PARTS[which]);
     }
     Some(())
 }
@@ -479,17 +490,16 @@ fn writes(list: &List, read: &mut [u8], out: &mut [u8], far: &mut Option<Far>, u
         list.fill(k, next.at, bytes);
         stands(until, w)?;
         let before = way;
-        let r = way.put(list, k, next.at, bytes, |at, b| {
-            *far = Some(Far { way: before, out: b.len() });
-            w.write(at, b)
-        });
-        if let Err(why) = r {
-            match why {
-                No::Refused => void!(w, "write {}, byte {}: this program refuses it.", k + 1, next.at),
-                No::Failed(n) => void!(w, "write {}, byte {}: {} bytes, answer {n}.", k + 1, next.at, next.len),
-            }
+        let r = way.put(list, k, next.at, bytes, |at, b| w.write(at, b));
+        if r == Err(No::Refused) {
+            void!(w, "write {}, byte {}: this program refuses it.", k + 1, next.at);
         }
-        *far = Some(Far { way, out: 0 });
+        // What was not answered of this call was asked for.
+        let took = if way.write == k { way.done - before.done } else { next.len };
+        *far = Some(Far { way, out: (next.len - took) as usize });
+        if let Err(No::Failed(n)) = r {
+            void!(w, "write {}, byte {}: {} bytes, answer {n}.", k + 1, next.at, next.len);
+        }
         stands(until, w)?;
     }
     Some(())

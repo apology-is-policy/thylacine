@@ -27,10 +27,11 @@ SOURCE, TOOLS = hostc.ROOT / "usr/board-read/src", hostc.ROOT / "tools"
 MAKER, READS = TOOLS / "board-write-card.py", TOOLS / "board-read-card.py"
 TESTS = 11
 # Where a start on an image ends: the number of the call that fails, with a + when the card has its bytes all the same, and with a ~ when it has
-# the first 50000. 13 is behind the parts of sectors 0 and 1, and before these are written whole again. The last call of all is there too: it
+# the first 50000. Where 50000 are answered in place of the whole, it has 70000 with a =, and with a - no more than 30000: a card that has lost
+# what was answered. 14 is behind the parts of sectors 0 and 1, and before these are written whole again. The last call of all is there too: it
 # begins within a sector.
-STOPS = ("right", "1", "1+", "7", "7+", "7~", "13", "40", "60+")
-CALL = 128 * 1024
+STOPS = ("right", "1", "1+", "7", "7+", "7~", "7=", "7-", "14", "40", "60+")
+CALL, TAKEN = 31 * 4096, 50_000
 FAULTS = dict(
     not_the_first=("            (0, 4096),\n            (end - 4096", "            (end - 4096"),
     not_the_last=("            (end - 100, 100),\n", ""),
@@ -47,7 +48,15 @@ FAULTS = dict(
     any_length=("(write, at, bytes.len() as u64) == (self.write, next.at, next.len)", "(write, at) == (self.write, next.at)"),
     any_bytes=("same &= list.payload(sector, write)[from..from + part.len()] == *part", "{ let _ = (sector, from, part); }"),
     a_short_write_is_whole=("n if n == bytes.len() as i64 => {}", "n if n > 0 => {}"),
-    a_failed_write_is_done=("            n => return Err(No::Failed(n)),\n", "            _ => {}\n"),
+    a_failed_write_is_done=("                return Err(No::Failed(n));\n", "                if n == i64::MIN {\n                    return Err(No::Failed(n));\n                }\n"),
+    what_was_taken_of_it_does_not_count=(".ok().filter(|&n| n < next.len).unwrap_or(0)", ".ok().filter(|&n| n < next.len).map_or(0, |_| 0)"),
+    more_than_was_asked_for_counts=(".ok().filter(|&n| n < next.len).unwrap_or(0)", ".ok().unwrap_or(0).min(next.len)"),
+    what_was_taken_of_it_is_asked_for_as_well=("out: (next.len - took) as usize", "out: if r.is_ok() { 0 } else { next.len as usize }"),
+    a_call_that_the_kernel_cuts=("pub const CHUNK: usize = 31 * 4096;", "pub const CHUNK: usize = 32 * 4096;"),
+    it_can_be_written_from_the_start=("        size(list, which, |w| w.open(which), until, w)?;\n", "        size(list, which, |w| if which == POOL { w.open_both() } else { w.open(which) }, until, w)?;\n"),
+    it_is_not_opened_anew=("        size(list, POOL, Hand::open_both, &mut until, w)?;\n", ""),
+    nobody_looks_how_long_it_is_by_then=("        size(list, POOL, Hand::open_both, &mut until, w)?;\n", "        w.open_both();\n"),
+    the_clock_is_looked_at_twice=("        let n = w.settle();\n", "        let n = w.settle();\n        timely!(w, until.look(w));\n"),
     the_same_piece_for_ever=("        self.done += next.len;\n        if self.done ==", "        self.done += next.len;\n        if next.len ==", ),
     nobody_tries_a_wrong_one=(".then(|| refuses(list, out)).flatten()", ".then_some(0)"),
     no_room=("(out.len() >= CHUNK).then(", "true.then("),
@@ -80,11 +89,11 @@ FAULTS = dict(
     a_server_that_has_ended=("    if !w.quiet() {\n", "    if false {\n"),
     a_short_read_is_whole=("        far += n as u64;\n", "        far += want as u64;\n"),
     an_answer_of_nothing=("if n <= 0 || n as usize > want", "if n < -1 || n as usize > want"),
-    it_goes_on_behind_an_error=("                No::Failed(n) => void!(w,", "                No::Failed(-5) => {}\n                No::Failed(n) => void!(w,"),
-    nothing_was_written_it_says=("            *far = Some(Far { way: before, out: b.len() });\n", ""),
-    the_one_under_way_was_answered=("Far { way: before, out: b.len() }", "Far { way: Way { write: k + 1, done: 0 }, out: 0 }"),
-    how_far_the_long_one_was_is_not_said=("Far { way: before, out: b.len() }", "Far { way: Way { write: k, done: 0 }, out: b.len() }"),
-    the_last_was_not_answered=("        *far = Some(Far { way, out: 0 });\n", ""),
+    it_goes_on_behind_an_error=("        if let Err(No::Failed(n)) = r {\n", "        if let Err(No::Failed(n @ ..=-6 | n @ -4..)) = r {\n"),
+    nothing_was_written_it_says=("        *far = Some(Far { way, out:", "        let _ = Some(Far { way, out:"),
+    the_one_under_way_was_answered=("*far = Some(Far { way, out: (next.len - took) as usize });", "*far = Some(if r.is_ok() { Far { way, out: 0 } } else { Far { way: Way { write: k + 1, done: 0 }, out: 0 } });"),
+    how_far_the_long_one_was_is_not_said=("*far = Some(Far { way,", "*far = Some(Far { way: Way { done: 0, ..way },"),
+    what_was_answered_is_not_noted=("        *far = Some(Far { way, out: (next.len - took) as usize });\n", "        if r.is_err() {\n            *far = Some(Far { way, out: (next.len - took) as usize });\n        }\n"),
     the_same_salt_twice=("(plain && numbers && new != card.salt)", "(plain && numbers)"),
     a_number_with_a_nought_before_it=("matches!(w, b\" 2=0\" | b\" 3=0\")", "matches!(w, b\" 9=0\")"),
     more_than_a_table_has=(".sum::<u64>() >> 32 == 0", ".sum::<u64>() >> 40 == 0"),
@@ -146,7 +155,7 @@ def made(tool, cards: pathlib.Path) -> None:
     cards.mkdir()
     tool.make(cards / "before", cards / "line", 0x0123456789ABCDEF, 0xFEDCBA9876543210, 64, None, 8, 8)
     last = len(calls(tool, (cards / "line").read_bytes()))
-    stops = (*STOPS, f"{last}", f"{last}+", f"{last}~")
+    stops = (*STOPS, *(f"{last}{how}" for how in ("", "+", "~", "=", "-")))
     for stop in stops:
         subprocess.run(["cp", *(["-c"] if sys.platform == "darwin" else ["--sparse=always"]), str(cards / "before"), str(cards / stop)], check=True)
     (cards / "stops").write_text(" ".join(stops))
@@ -221,14 +230,16 @@ def judged(tool, cards: pathlib.Path) -> str:
     if not good or len(said) != 1 or not said[0].startswith(f"each sector is as all {len(listed)} writes leave it in the end, and nothing else has changed. "):
         bad.append(f"right: {said}")
     for stop in (cards / "stops").read_text().split()[1:]:
-        k, done, out = pieces[int(stop.rstrip("+~")) - 1]
+        k, done, out = pieces[int(stop.rstrip("+~=-")) - 1]
         rest = listed[k][1] - done - out
+        if stop[-1] in "=-":
+            done, out = done + TAKEN, out - TAKEN
         told = re.search(r" (\d+) write\(s\) were answered, then (\d+) bytes of the next one, and (\d+) more were asked for\.", (cards / f"{stop}.said").read_text())
         if not told or tuple(map(int, told.groups())) != (k, done, out):
             bad.append(f"{stop}: the program and the tool do not count alike")
         good, said = look(stop)
         # A sector that has a part of a write is neither old nor new for a judge who is not told how far it was.
-        if stop.endswith("~") or not stop.endswith("+") and done and (listed[k][0] + done) % tool.SECTOR:
+        if stop[-1] in "~=-" or not stop.endswith("+") and done and (listed[k][0] + done) % tool.SECTOR:
             if good or not all("neither old nor new" in s for s in said) or len(said) != 1:
                 bad.append(f"{stop}: {said}")
         elif stop.endswith("+") and k + 1 == len(listed):
@@ -239,13 +250,13 @@ def judged(tool, cards: pathlib.Path) -> str:
             whole = k + 1 if stop.endswith("+") and not rest else k
             if good or not said[0].startswith("no write is there whole" if whole == 0 else f"writes 1 to {whole} are there") or any("LATER" in s for s in said) or len(said) != 2:
                 bad.append(f"{stop}: {said}")
-        # Held to what the program says of itself, to one call more, and to one less.
+        # Held to what the program says of itself, to one call more, and to one less. The card that has lost something is none by any of them.
         behind = (k, done + out, 0) if rest else (k + 1, 0, 0)
-        for far, right in ((k, done, out), True), (behind, stop.endswith("+")), ((k, done, 0), stop[-1] not in "+~"):
+        for far, right in ((k, done, out), stop[-1] != "-"), (behind, stop.endswith("+")), ((k, done, 0), stop[-1] not in "+~=-"):
             good, said = look(stop, far=far)
             if good != right or not said:
                 bad.append(f"{stop}, held to {far}: {good}, {said}")
-    # The seventh call is within the long write, at the place of its sector 1024. One sector of what was answered is missing, one is there that
+    # The seventh call is within the long write, at the place of its sector 992. One sector of what was answered is missing, one is there that
     # nobody asked for, both, one of what was asked for, and such a one in two parts: the first alone may be new.
     def of_the_long_one(s: int) -> tuple[bytes, bytes]:
         return tool.reads.sector(salt, 3, 2051 + s), tool.fresh(new, 2, 2051 + s)

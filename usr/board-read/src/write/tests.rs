@@ -25,6 +25,9 @@ struct Made {
     asked: Option<u64>,
     health: Option<&'static [u8]>,
     to_write: i64,
+    /// Partition 3 can be written, and how many bytes it has by then if not the same.
+    both: bool,
+    again: Option<u64>,
     /// The Warden ends, and the card's server does, when so many requests were done.
     dies: usize,
     ends: usize,
@@ -72,6 +75,8 @@ fn made() -> Made {
         asked: None,
         health: Some(GOOD),
         to_write: 30,
+        both: false,
+        again: None,
         dies: usize::MAX,
         ends: usize::MAX,
         with: 0,
@@ -93,6 +98,7 @@ fn made() -> Made {
 
 impl Made {
     fn note(&mut self, what: &'static str) {
+        self.now += 1;
         if self.log.last() != Some(&what) {
             self.log.push(what);
         }
@@ -114,8 +120,8 @@ impl Made {
 }
 
 impl World for Made {
+    /// It moves in what enters the kernel, and to look at it does not.
     fn now(&mut self) -> u64 {
-        self.now += 1;
         self.now
     }
     fn pause(&mut self) {
@@ -123,6 +129,7 @@ impl World for Made {
         assert!(self.now < 9000 * SECOND, "it waits for ever");
     }
     fn say(&mut self, what: Arguments) {
+        self.now += 1;
         self.said.push(what.to_string());
     }
     fn start(&mut self) -> bool {
@@ -131,13 +138,16 @@ impl World for Made {
         true
     }
     fn look(&mut self) -> Seen {
+        self.now += 1;
         let over = self.requests >= self.dies || self.closed.is_some_and(|at| self.now > at + SECOND);
         if over { Seen::Ended(self.with) } else { Seen::Runs }
     }
     fn others(&mut self) -> Option<Others> {
+        self.now += 1;
         if self.closed.is_none() && self.requests < self.dies { BOTH } else { Some(Others { server: false, owner: false }) }
     }
     fn hear(&mut self, into: &mut [u8]) -> Heard {
+        self.now += 1;
         if self.says.is_empty() && self.asked.is_some_and(|at| self.now >= at + self.after) {
             self.says = core::mem::take(&mut self.leave).into();
         }
@@ -155,14 +165,13 @@ impl World for Made {
         true
     }
     fn open_to_write(&mut self, which: usize) -> i64 {
-        assert_eq!(which, 0, "the other one is open once in the whole start");
+        assert_eq!(which, 0, "the other one is not tried");
         self.note("write 2");
         self.to_write
     }
     fn open(&mut self, which: usize) -> Option<u64> {
-        assert_eq!(which, 0);
-        self.note("open 2");
-        Some(self.sizes[0])
+        self.note(["open 2", "open 3"][which]);
+        Some(self.sizes[which])
     }
     fn read(&mut self, which: usize, at: u64, into: &mut [u8]) -> i64 {
         assert_eq!(which, POOL);
@@ -185,11 +194,13 @@ impl World for Made {
 
 impl Hand for Made {
     fn open_both(&mut self) -> Option<u64> {
-        self.note("open 3");
-        Some(self.sizes[POOL])
+        assert!(self.asked.is_some_and(|asked| self.now >= asked + self.after), "nobody gave leave");
+        self.note("open 3 to write");
+        assert!(!core::mem::replace(&mut self.both, true), "once in the whole start");
+        self.again.or(Some(self.sizes[POOL]))
     }
     fn write(&mut self, at: u64, bytes: &[u8]) -> i64 {
-        assert!(self.asked.is_some_and(|asked| self.now >= asked + self.after), "nobody gave leave");
+        assert!(self.both, "the file is open for reading alone");
         self.note("write");
         self.now += self.takes;
         self.requests += 1;
@@ -226,6 +237,7 @@ impl Hand for Made {
         true
     }
     fn quiet(&mut self) -> bool {
+        self.now += 1;
         self.requests < self.ends
     }
 }
@@ -272,8 +284,7 @@ fn a_right_card_is_written_and_read_back() {
         }
     }
     assert_eq!(at, w.writes.len());
-    let mut log = vec!["start", "attach", "write 2", "open 2", "open 3", "read", "health", "ask"];
-    log.push("write");
+    let mut log = vec!["start", "attach", "write 2", "open 2", "open 3", "read", "health", "ask", "open 3 to write", "write"];
     log.extend(list.all()[1..].iter().flat_map(|_| ["read", "write"]));
     log.extend(["flush", "read", "close"]);
     assert_eq!(w.log, log);
@@ -386,9 +397,14 @@ fn nothing_but_the_next_piece_is_written() {
             out[i] ^= 0x10;
         }
         // One that fails is still the next one, but nobody asks for it again.
-        assert_eq!(way.put(&list, k, next.at, &mut out[..len], |_, _| -5), Err(No::Failed(-5)));
-        assert_eq!(way.put(&list, k, next.at, &mut out[..len], |_, b| b.len() as i64 - 1), Err(No::Failed(len as i64 - 1)));
-        assert_eq!(way, before);
+        for answer in [-5, 0, len as i64 + 1, i64::MIN, i64::MAX] {
+            assert_eq!(way.put(&list, k, next.at, &mut out[..len], |_, _| answer), Err(No::Failed(answer)));
+            assert_eq!(way, before);
+        }
+        // What was taken of it counts.
+        let mut short = way;
+        assert_eq!(short.put(&list, k, next.at, &mut out[..len], |_, b| b.len() as i64 - 1), Err(No::Failed(len as i64 - 1)));
+        assert_eq!(short, Way { write: k, done: way.done + len as u64 - 1 });
         assert_eq!(way.put(&list, k, next.at, &mut out[..len], |at, b| { noted.push((at, b.len())); b.len() as i64 }), Ok(()));
     }
     assert_eq!(noted.len(), calls(list.n));
@@ -430,6 +446,7 @@ fn nothing_is_written_when_something_is_wrong_before() {
         (leave(&[Some(b"WRITE\nW"), None]), "the Warden says something else than a leave to write."),
         (leave(&[Some(b"WRITE\n"), Some(b"W"), None]), "the Warden says something else than a leave to write."),
         (Made { after: 18 * SECOND + SECOND / 5, ..made() }, "it takes too long."),
+        (Made { again: Some(made().sizes[1] - S), ..made() }, "partition 3 has Some(1610612224) bytes, and should have 1610612736."),
     ] {
         // What it said before the question is none, and then nobody asks.
         let early = w.says.len() > 1;
@@ -489,10 +506,11 @@ fn what_goes_wrong_among_the_writes_is_the_end_of_them() {
     let answered = |k: usize, done: usize, out: usize| format!("{EARLY}{k} write(s) were answered, then {done} bytes of the next one, and {out} more were asked for. The Mac says what is there.");
     // The first, one in the middle of the long one, one of a part of a sector, the last: an error, or fewer bytes.
     for (k, call, done, out) in [(0, 1, 0, 4096), (2, 5, 2 * CHUNK, CHUNK), (3, calls(3) + 1, 0, 1000), (n - 1, calls(n), CHUNK, 200_000 - CHUNK)] {
-        for (answer, does) in [(-5, 0), (-5, ALL), (0, 0), (1, ALL), (1 << 20 | 1, ALL)] {
+        // The third number is what was answered of the call.
+        for (answer, does, took) in [(-5, 0, 0), (-5, ALL, 0), (0, 0, 0), (1, 1, 1), (512, ALL, 512), (out as i64 - 1, ALL, out - 1), (out as i64 + 1, ALL, 0), (1 << 20 | 1, ALL, 0)] {
             let (said, verdict, w) = not(Made { fails: Some((call, answer, does)), ..made() });
             assert!(said.starts_with(&format!("write {}, byte ", k + 1)) && said.ends_with(&format!("answer {answer}.")), "{said}");
-            assert_eq!((verdict, w.writes.len()), (answered(k, done, out), call));
+            assert_eq!((verdict, w.writes.len()), (answered(k, done + took, out - took), call));
             assert!(!w.log.contains(&"flush"));
         }
     }
@@ -590,9 +608,15 @@ fn the_cards_of_the_maker_are_written() {
         let file = std::fs::OpenOptions::new().read(true).write(true).open(format!("{dir}/{stop}")).unwrap();
         let begin = file.metadata().unwrap().len() - plan.card.sectors[POOL] * S;
         let sizes = plan.card.sectors.map(|n| n * S);
-        let name = stop.trim_end_matches(['+', '~']);
-        let does = if name == stop { 0 } else if stop.ends_with('+') { ALL } else { 50_000 };
-        let fails = name.parse().ok().map(|n| (n, -5, does));
+        let name = stop.trim_end_matches(['+', '~', '=', '-']);
+        let (answer, does) = match &stop[name.len()..] {
+            "+" => (-5, ALL),
+            "~" => (-5, 50_000),
+            "=" => (50_000, 70_000),
+            "-" => (50_000, 30_000),
+            _ => (-5, 0),
+        };
+        let fails = name.parse().ok().map(|n| (n, answer, does));
         let mut w = Made { file: Some((file, begin)), sizes, fails, ..made() };
         assert_eq!(once(Some(plan), &mut vec![0; 2 * CHUNK], &mut w), fails.is_none(), "{stop}: {:?}", w.said);
         std::fs::write(format!("{dir}/{stop}.said"), w.said.join("\n")).unwrap();
