@@ -16,7 +16,7 @@ pub mod machine;
 mod tests;
 
 use core::fmt;
-use emc1::{Observation, SlotState, CONTROLLER, PROFILE, QUERY, SIZE};
+use emc1::{Observation, SlotState, CONTROLLER, POOL_QUERY, PROFILE, QUERY, SIZE};
 use vcmail::{Channel, Mail};
 
 const SECOND: u64 = 1_000_000_000;
@@ -106,8 +106,9 @@ impl fmt::Display for Words<'_> {
 }
 
 /// The answer as it came, the parts that nobody can use too.
-fn tell(w: &mut impl World, text: &[u32; QUERY.len()]) {
-    for (what, at, n) in TAGS {
+fn tell(w: &mut impl World, text: &[u32]) {
+    let extra = (text.len() == POOL_QUERY.len()).then_some(("its supported maximum", 25, 2));
+    for (what, at, n) in TAGS.into_iter().chain(extra) {
         w.say(format_args!("{what}: {:08x} answered {:08x}:{}", text[at], text[at + 2], Words(&text[at + 3..at + 3 + n])));
     }
 }
@@ -117,23 +118,22 @@ const UNVERIFIED: &str = "SD signalling or card reset state unverified. Card boo
 
 /// Why there is no answer to go by, and the page if it came back all the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct NoAnswer {
+struct NoAnswer<const N: usize> {
     why: vcmail::Error,
-    text: Option<[u32; QUERY.len()]>,
+    text: Option<[u32; N]>,
 }
 
-impl fmt::Display for NoAnswer {
+impl<const N: usize> fmt::Display for NoAnswer<N> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self.why {
             vcmail::Error::Refused(code) => write!(f, "the firmware refuses the question with {code:#010x}"),
-            vcmail::Error::Length(bytes) => write!(f, "the firmware answers with {bytes} bytes, and was asked with {}", 4 * QUERY.len()),
+            vcmail::Error::Length(bytes) => write!(f, "the firmware answers with {bytes} bytes, and was asked with {}", 4 * N),
             why => write!(f, "the firmware gives no answer that can be read: {why:?}"),
         }
     }
 }
 
-fn ask<M: Mail>(mail: &mut Channel<M>) -> Result<[u32; QUERY.len()], NoAnswer> {
-    let mut text = QUERY;
+fn ask<M: Mail, const N: usize>(mail: &mut Channel<M>, mut text: [u32; N]) -> Result<[u32; N], NoAnswer<N>> {
     match mail.ask(&mut text) {
         Ok(()) => Ok(text),
         Err(why) => Err(NoAnswer { why, text: matches!(why, vcmail::Error::Refused(_) | vcmail::Error::Length(_)).then_some(text) }),
@@ -147,12 +147,12 @@ fn vouch(text: &[u32]) -> Option<[u8; SIZE]> {
 }
 
 /// The same but for the rate, which only has to stay between the bounds.
-fn unmoved(first: &[u32; QUERY.len()], text: &[u32; QUERY.len()]) -> bool {
+fn unmoved<const N: usize>(first: &[u32; N], text: &[u32; N]) -> bool {
     first.iter().zip(text).enumerate().all(|(at, (a, b))| at == RATE || a == b)
 }
 
 /// What came in place of the answer that was wanted.
-fn explain(answer: &Result<[u32; QUERY.len()], NoAnswer>, w: &mut impl World) {
+fn explain<const N: usize>(answer: &Result<[u32; N], NoAnswer<N>>, w: &mut impl World) {
     match answer {
         Ok(text) => tell(w, text),
         Err(e) => {
@@ -164,10 +164,9 @@ fn explain(answer: &Result<[u32; QUERY.len()], NoAnswer>, w: &mut impl World) {
     }
 }
 
-/// Runs to its end. False when something was wrong.
-pub fn own<M: Mail, W: World>(task: Task, mail: &mut Channel<M>, w: &mut W) -> bool {
-    let text = match ask(mail) {
-        Ok(text) => text,
+fn first<M: Mail, W: World, const N: usize>(task: Task, mail: &mut Channel<M>, w: &mut W, query: [u32; N]) -> Option<[u32; N]> {
+    match ask(mail, query) {
+        Ok(text) => Some(text),
         Err(e) => {
             if task == Task::Record {
                 w.take_back();
@@ -176,13 +175,28 @@ pub fn own<M: Mail, W: World>(task: Task, mail: &mut Channel<M>, w: &mut W) -> b
                 tell(w, text);
             }
             w.say(format_args!("{e}. {UNVERIFIED}"));
-            return false;
+            None
         }
-    };
+    }
+}
+
+/// Runs to its end. False when something was wrong.
+pub fn own<M: Mail, W: World>(task: Task, mail: &mut Channel<M>, w: &mut W) -> bool {
+    let Some(text) = first(task, mail, w, QUERY) else { return false };
     match task {
         Task::AskOnly => look(text, mail, w),
-        Task::Record => hold(text, mail, w),
+        Task::Record => hold(text, mail, w, QUERY, vouch),
     }
+}
+
+/// Only the simulated provider calls this. The physical task parser has
+/// no pool option. Each fresh answer must reproduce the whole record,
+/// including the maximum the firmware reported at startup.
+pub fn own_pool<M: Mail, W: World>(mail: &mut Channel<M>, w: &mut W) -> bool {
+    let Some(text) = first(Task::Record, mail, w, POOL_QUERY) else { return false };
+    hold(text, mail, w, POOL_QUERY, |answer| {
+        emc1::pool_record(answer, CONTROLLER as u64, SlotState::ResetAndSettled3v3, Some(PROFILE))
+    })
 }
 
 fn look<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: &mut W) -> bool {
@@ -200,7 +214,7 @@ fn look<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: 
         while w.now() < next {
             w.wait(next);
         }
-        let mut text = match ask(mail) {
+        let mut text = match ask(mail, QUERY) {
             Ok(text) => text,
             Err(e) => {
                 if let Some(text) = &e.text {
@@ -226,7 +240,9 @@ fn look<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: 
     true
 }
 
-fn hold<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: &mut W) -> bool {
+fn hold<M: Mail, W: World, const N: usize>(
+    first: [u32; N], mail: &mut Channel<M>, w: &mut W, query: [u32; N], vouch: fn(&[u32]) -> Option<[u8; SIZE]>,
+) -> bool {
     let Some(record) = vouch(&first) else {
         w.take_back();
         tell(w, &first);
@@ -243,7 +259,7 @@ fn hold<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: 
             return true;
         }
     }
-    let again = ask(mail);
+    let again = ask(mail, query);
     if !again.as_ref().is_ok_and(|text| unmoved(&first, text) && vouch(text) == Some(record)) {
         w.take_back();
         explain(&again, w);
@@ -276,7 +292,7 @@ fn hold<M: Mail, W: World>(first: [u32; QUERY.len()], mail: &mut Channel<M>, w: 
         if event == Event::Gone {
             return true;
         }
-        let answer = ask(mail);
+        let answer = ask(mail, query);
         if !answer.as_ref().is_ok_and(|text| vouch(text) == Some(record)) {
             w.take_back();
             explain(&answer, w);

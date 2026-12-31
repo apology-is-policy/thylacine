@@ -25,6 +25,18 @@ CLOCK = [
     ('strict-tick', 'if waited ||', 'if true ||', 'only_a_timeout_requires_immediate_progress'),
 ]
 EMC1 = [
+    ('pool-wrong-id', 'MAX_HZ, 8, R8, EMMC2, maximum', 'MAX_HZ, 8, R8, _, maximum',
+     'pool_checks_the_fifth_answer_and_the_original_four'),
+    ('pool-over-ceiling', 'sample.measured_hz()..=TRANSFER', 'sample.measured_hz()..=u32::MAX',
+     'pool_checks_the_fifth_answer_and_the_original_four'),
+    ('pool-under-sample', 'sample.measured_hz()..=TRANSFER', '1..=TRANSFER',
+     'pool_checks_the_fifth_answer_and_the_original_four'),
+    ('pool-stale', 'self.bytes != pool_bytes(maximum)', 'false',
+     'pool_eof_binds_the_version_controller_and_ceiling'),
+    ('pool-wrong-controller', 'u64::from(CONTROLLER) != expected_pa', 'false',
+     'pool_eof_binds_the_version_controller_and_ceiling'),
+    ('pool-unchecked-maximum', '!(PROFILE.min_hz..=TRANSFER).contains(&maximum)', 'false',
+     'pool_eof_binds_the_version_controller_and_ceiling'),
     ('config-refusal', 'GPIO_CONFIG, 20, R20, 0,', 'GPIO_CONFIG, 20, R20, _,',
      'strict_reply_shape_and_selector'),
     ('level-refusal', 'GPIO_STATE, 8, R8, 0,', 'GPIO_STATE, 8, R8, _,',
