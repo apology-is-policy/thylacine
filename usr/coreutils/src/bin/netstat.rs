@@ -25,7 +25,7 @@ use coreutils::{palette, ui};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs::{self, File};
 use libthyla_rs::io::{OutSink, Read};
-use libthyla_rs::eprintln;
+use coreutils::complain;
 
 const PROTOS: [&str; 3] = ["tcp", "udp", "icmp"];
 
@@ -107,7 +107,7 @@ fn cat(out: &mut OutSink, path: &str) -> i64 {
     match ui::pour(out, path) {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("netstat: {}: {}", path, e);
+            complain!("netstat: {}: {}", path, e);
             1
         }
     }

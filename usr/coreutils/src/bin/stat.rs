@@ -22,9 +22,9 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 
 use core::fmt::Write as _;
 use coreutils::color::{self, ColorMode};
-use coreutils::{meta, palette, usage};
+use coreutils::{boxd, meta, palette, usage};
 use libthyla_rs::env::{self, Args};
-use libthyla_rs::eprintln;
+use coreutils::complain;
 use libthyla_rs::fs::{self, Metadata};
 use libthyla_rs::io;
 
@@ -74,13 +74,13 @@ fn print_one(out: &mut io::OutSink, path: &str, m: &Metadata, realm: &str, on: b
             let mut sout = coreutils::beacon_gate::SinkOut(out);
             let mut s = beacon::sink::Sink::new(&mut sout, beacon::Tier::Rich);
             match coreutils::path::abs(path) {
-                Some(r) => s.obj(beacon::sink::ObjType::Path, &r, path),
-                None => s.text(path),
+                Some(r) => s.obj(beacon::sink::ObjType::Path, &r, &boxd::shown(path, true)),
+                None => s.text(&boxd::shown(path, true)),
             }
         }
         out.put(b"\n");
     } else {
-        let _ = write!(out, "{}  File:{} {}{}{}\n", dim, rst, color::col(kc, on), path, rst);
+        let _ = write!(out, "{}  File:{} {}{}{}\n", dim, rst, color::col(kc, on), boxd::shown(path, on), rst);
     }
     let _ = write!(
         out,
@@ -142,7 +142,7 @@ fn run(args: Args) -> i64 {
                 match ColorMode::parse_when(when) {
                     Some(m) => mode = m,
                     None => {
-                        eprintln!("stat: invalid --color value -- '{}'", when);
+                        complain!("stat: invalid --color value -- '{}'", when);
                         usage::hint("stat");
                         return 2;
                     }
@@ -157,7 +157,7 @@ fn run(args: Args) -> i64 {
                 match beacon::BeaconMode::parse_when(when) {
                     Some(m) => bmode = m,
                     None => {
-                        eprintln!("stat: invalid --beacon value -- '{}'", when);
+                        complain!("stat: invalid --beacon value -- '{}'", when);
                         usage::hint("stat");
                         return 2;
                     }
@@ -186,7 +186,7 @@ fn run(args: Args) -> i64 {
             Err(e) => {
                 // An unstattable path is very likely a graft (a live kernel
                 // namespace with no stat_native) -- name that, don't just errno.
-                eprintln!("stat: {}: {} (a graft has no introspectable metadata; try ls)", path, e);
+                complain!("stat: {}: {} (a graft has no introspectable metadata; try ls)", path, e);
                 status = 1;
             }
         }

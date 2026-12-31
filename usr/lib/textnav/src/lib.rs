@@ -21,6 +21,21 @@ pub trait Lines {
     /// The character at `(row, col)`, `None` at the line's end and beyond,
     /// `REST` where there is a column and no character for it.
     fn at(&self, row: usize, col: usize) -> Option<char>;
+    /// The first column of the group that `(row, col)` is in, and with `last` the last
+    /// one. A text whose `at` walks the line has a way of its own: a group can be as long
+    /// as the line.
+    fn group_edge(&self, row: usize, mut col: usize, last: bool) -> usize {
+        if last {
+            while self.at(row, col + 1).is_some_and(joins) {
+                col += 1;
+            }
+        } else {
+            while col > 0 && self.at(row, col).is_some_and(joins) {
+                col -= 1;
+            }
+        }
+        col
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,19 +46,13 @@ enum Class {
 }
 
 /// The first column of the group at `p`: where a caret in it stands.
-pub fn group_start<L: Lines + ?Sized>(l: &L, (r, mut c): Pos) -> Pos {
-    while c > 0 && l.at(r, c).is_some_and(joins) {
-        c -= 1;
-    }
-    (r, c)
+pub fn group_start<L: Lines + ?Sized>(l: &L, (r, c): Pos) -> Pos {
+    (r, l.group_edge(r, c, false))
 }
 
 /// The last column of the group at `p`: where a selection that holds it ends.
-pub fn group_end<L: Lines + ?Sized>(l: &L, (r, mut c): Pos) -> Pos {
-    while l.at(r, c + 1).is_some_and(joins) {
-        c += 1;
-    }
-    (r, c)
+pub fn group_end<L: Lines + ?Sized>(l: &L, (r, c): Pos) -> Pos {
+    (r, l.group_edge(r, c, true))
 }
 
 /// What `Lines::at` says of a column with no character of its own, as the

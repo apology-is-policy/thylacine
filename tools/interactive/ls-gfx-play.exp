@@ -105,8 +105,8 @@ lc_login michael correct-horse-battery-staple-v1
 # unable to satisfy the assertion; without it, the leg cannot tell "the
 # mechanism works" from "someone wrote this file once, long ago".
 lc_send "rm /home/michael/.tyrquake/id1/config.cfg"
-lc_send "echo play-preclean-done"
-lc_expect "play-preclean-done" "config.cfg pre-clean drained"
+lc_send "echo play-preclean-done | tr a-z A-Z"
+lc_expect "PLAY-PRECLEAN-DONE" "config.cfg pre-clean drained"
 
 # Launch INTO THE GAME (+map start skips the demo loop; a demo would route
 # most keys to the menu -- keys.c demoplayback special-case).

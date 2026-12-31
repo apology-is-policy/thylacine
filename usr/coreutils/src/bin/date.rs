@@ -17,6 +17,7 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 use core::fmt::Write;
 use core::time::Duration;
 use libthyla_rs::env::{self, Args};
+use coreutils::complain;
 use libthyla_rs::eprintln;
 use libthyla_rs::io::OutSink;
 use libthyla_rs::time::SystemTime;
@@ -49,7 +50,7 @@ fn run(args: Args) -> i64 {
         if a == "+%s" {
             want_epoch = true;
         } else if a.starts_with('+') {
-            eprintln!("date: unsupported format '{}' (v1.0: no operand or +%s)", a);
+            complain!("date: unsupported format '{}' (v1.0: no operand or +%s)", a);
             return 1;
         } else {
             eprintln!("date: setting the clock is unsupported at v1.0");

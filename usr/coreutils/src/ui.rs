@@ -6,6 +6,7 @@
 //! framed result shares one look with `ls -l`.
 
 use crate::{boxd, color, palette};
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use core::fmt::Write;
@@ -31,19 +32,37 @@ impl Row {
 /// label) around `rows`. Borders match `ls -l`'s furniture; the row content
 /// carries its own color.
 pub fn card(out: &mut OutSink, title: &str, right: &str, rows: &[Row], on: bool) {
-    let content_w = rows.iter().map(|r| r.plain.chars().count()).max().unwrap_or(0);
+    let content_w = rows.iter().map(|r| boxd::width(&r.plain)).max().unwrap_or(0);
     let total = boxd::fit(content_w, title, right, "");
     let dim = color::col(palette::DIM, on);
     let rst = color::reset(on);
 
     let _ = writeln!(out, "{}{}{}", dim, boxd::top(total, title, right), rst);
     for r in rows {
-        let pad = boxd::pad(total, r.plain.chars().count());
+        let pad = boxd::pad(total, boxd::width(&r.plain));
         let spaces: String = core::iter::repeat_n(' ', pad).collect();
         // │ {colored}{pad} │  -- the borders DIM, the content's own color intact.
         let _ = writeln!(out, "{}{}{} {}{} {}{}{}", dim, boxd::V, rst, r.colored, spaces, dim, boxd::V, rst);
     }
     let _ = writeln!(out, "{}{}{}", dim, boxd::bottom(total, ""), rst);
+}
+
+/// A name in a line of the tool's own on stdout: a terminal gets it `shown`, a pipe and a
+/// file get its bytes.
+pub fn named(name: &str) -> Cow<'_, str> {
+    boxd::shown(name, libthyla_rs::stdout_is_terminal())
+}
+
+/// An error line, for `complain!`. A name in it can hold anything, and drives no terminal
+/// from there: a diagnostic is for a person wherever it goes.
+pub fn complain(what: core::fmt::Arguments<'_>) {
+    libthyla_rs::eprintln!("{}", boxd::shown(&alloc::fmt::format(what), true));
+}
+
+/// `eprintln!` for a line that says a name or an operand.
+#[macro_export]
+macro_rules! complain {
+    ($($what:tt)*) => { $crate::ui::complain(core::format_args!($($what)*)) };
 }
 
 /// Pass what is in `path` on to stdout's sink as it is. An error is one of the

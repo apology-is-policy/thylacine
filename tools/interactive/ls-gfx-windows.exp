@@ -44,7 +44,7 @@ lc_within 30 {
     timeout { lc_fail "the small window does not open" }
 }
 send "\x03"
-lc_run_expect "echo closed-small" "closed-small"
+lc_run_expect "echo closed-small | tr a-z A-Z" "CLOSED-SMALL"
 memory
 set free0 $free
 for {set i 1} {$i <= 10} {incr i} {
@@ -58,7 +58,7 @@ for {set i 1} {$i <= 10} {incr i} {
         timeout { lc_fail "window $i of ten does not open" }
     }
     send "\x03"
-    lc_run_expect "echo closed-$i" "closed-$i"
+    lc_run_expect "echo closed-$i | tr a-z A-Z" "CLOSED-$i"
 }
 lc_pass "ls-gfx-windows(a): ten windows of the whole display open one after the other"
 

@@ -81,3 +81,44 @@ fn no_tool_prints_past_the_sink() {
     assert!(read > 60, "only {read} files read");
     assert_eq!(found, std::vec::Vec::<String>::new());
 }
+
+/// A name in an error line drives no terminal: such a line is a `complain!`, or a coloured
+/// one whose operands go through `shown`.
+#[test]
+fn no_error_line_draws_a_name_as_it_is() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    // Colours, addresses and numbers, and what the kernel answered.
+    let own = ["emb", "rst", "dim", "grn", "gold", "addr", "upaddr", "peer", "port", "seq", "e", "shown", "IPIFC_CTL"];
+    let (mut coloured, mut complaints, mut found) = (0, 0, std::vec::Vec::new());
+    for dir in [src.clone(), src.join("bin")] {
+        for file in std::fs::read_dir(dir).unwrap() {
+            let path = file.unwrap().path();
+            let said_by_the_library = ["ui.rs", "usage.rs", "counting.rs"].iter().any(|f| path.ends_with(f));
+            if path.extension().is_none_or(|x| x != "rs") || said_by_the_library {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            complaints += text.matches("complain!(").count();
+            for call in text.split("eprintln!(").skip(1) {
+                let call = call.split(");\n").next().unwrap();
+                // A name inside the braces is an operand that no list below would see.
+                let inside = |part: &str| part.starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
+                if call.trim_start().starts_with('"') && call.split('{').skip(1).any(inside) {
+                    found.push(std::format!("{}: {}", path.display(), call));
+                }
+                let Some((line, operands)) = call.trim_start().trim_start_matches('"').split_once("\",") else {
+                    continue;
+                };
+                coloured += 1;
+                let bare = operands.split(", ").map(str::trim).filter(|o| !o.is_empty()).any(|o| {
+                    !(own.contains(&o) || o == "true)" || o.starts_with("boxd::shown(") || o.ends_with("as_secs()"))
+                });
+                if bare || !line.starts_with("{}") {
+                    found.push(std::format!("{}: {}", path.display(), line));
+                }
+            }
+        }
+    }
+    assert!(coloured > 20 && complaints > 140, "{coloured} coloured lines, {complaints} complaints");
+    assert_eq!(found, std::vec::Vec::<std::string::String>::new());
+}

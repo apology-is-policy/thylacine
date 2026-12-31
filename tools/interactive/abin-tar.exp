@@ -22,7 +22,7 @@
 #
 # Honors the three LS-CI portability facts (lib.exp): run under script(1),
 # global spawn_id (lc_boot), match OUTPUT not typed input. Every asserted token
-# is output-only -- the typed lines never contain them.
+# is computed: ut draws a typed line before it runs it.
 
 # Shell + FS assertions only; no hardware-specific surface, so HVF is safe here
 # for the same reason ergo-1 gives (and this scenario is boot-dominated).
@@ -47,7 +47,7 @@ lc_pass "abin-tar(a): /viv/abin is mounted and on the session PATH (X-2)"
 lc_send "cd /tmp"
 lc_send "rm -rf abin-t && mkdir -p abin-t/sub"
 lc_send "echo tarpayload > abin-t/sub/payload.txt"
-lc_run_expect "cat abin-t/sub/payload.txt" "tarpayload"
+lc_run_expect "cat abin-t/sub/payload.txt | tr a-z A-Z" "TARPAYLOAD"
 lc_pass "abin-tar(b): the source tree exists before archiving"
 
 # UNCOMPRESSED deliberately. `-z` makes busybox spawn gzip, which needs vfork
@@ -58,19 +58,19 @@ lc_pass "abin-tar(b): the source tree exists before archiving"
 # openat(O_CREAT) path the S_IFMT mask fixed, and the compressed case gets its
 # own item rather than riding along here.
 lc_send "tar cf abin-t.tar abin-t"
-lc_run_expect "ls abin-t.tar" "abin-t.tar"
+lc_run_expect "test -s abin-t.tar && echo abin-t is made | tr a-z A-Z" "ABIN-T IS MADE"
 lc_pass "abin-tar(c): busybox tar created an archive"
 
 # --- X-1: extraction ---------------------------------------------------------
 # Remove the tree first: everything asserted below must come from the archive.
 lc_send "rm -rf abin-t"
-lc_run_expect_hardfail "tar xf abin-t.tar && echo ABIN-EXTRACT-RC0" \
+lc_run_expect_hardfail "tar xf abin-t.tar && echo abin-extract-rc0 | tr a-z A-Z" \
     "ABIN-EXTRACT-RC0" "Function not implemented"
 lc_pass "abin-tar(d): tar -x completed without ENOSYS (X-1)"
 
 # The directory member came back -- mkdirat(S_IFDIR|0755) was SERVED. This is
 # the leg that failed with "tar: can't make dir X: Function not implemented".
-lc_run_expect "test -d abin-t/sub && echo ABIN-DIR-OK" "ABIN-DIR-OK"
+lc_run_expect "test -d abin-t/sub && echo abin-dir-ok | tr a-z A-Z" "ABIN-DIR-OK"
 lc_pass "abin-tar(e): the directory member extracted (mkdirat S_IFMT masked)"
 
 # The file member came back WITH ITS CONTENT -- openat(O_CREAT, S_IFREG|0644)
@@ -89,11 +89,11 @@ lc_pass "abin-tar(f): the file member extracted with its content (openat S_IFMT 
 # pipeline works -- the pieces the census showed declining (pipe2/dup3/wait4)
 # are proven non-blocking BY THIS PASSING, since a real block would surface here.
 lc_send "tar czf abin-c.tar.gz abin-t"
-lc_run_expect "ls abin-c.tar.gz" "abin-c.tar.gz"
+lc_run_expect "test -s abin-c.tar.gz && echo abin-c is made | tr a-z A-Z" "ABIN-C IS MADE"
 lc_pass "abin-tar(g): busybox tar -z spawned gzip (vfork->fork, option B)"
 
 lc_send "rm -rf abin-t"
-lc_run_expect_hardfail "tar xzf abin-c.tar.gz && echo ABIN-GZ-RC0" \
+lc_run_expect_hardfail "tar xzf abin-c.tar.gz && echo abin-gz-rc0 | tr a-z A-Z" \
     "ABIN-GZ-RC0" "Function not implemented"
 lc_run_expect "cat abin-t/sub/payload.txt" "tarpayload"
 lc_pass "abin-tar(h): the .tar.gz round-trips through gzip (W2-a compressed)"

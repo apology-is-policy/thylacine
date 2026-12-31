@@ -27,7 +27,8 @@ use alloc::vec::Vec;
 use libthyla_rs::err::Error;
 use libthyla_rs::fs::{File, ReadDir};
 use libthyla_rs::io::OutSink;
-use libthyla_rs::{eprintln, T_ONOFOLLOW, T_OPATH, T_OREAD};
+use crate::{complain, ui::named};
+use libthyla_rs::{T_ONOFOLLOW, T_OPATH, T_OREAD};
 
 use crate::copy::{id_of, join, ver_of, Id, Ver};
 
@@ -53,13 +54,13 @@ impl Rm<'_> {
         if self.missing_ok && matches!(e, Error::NotFound) {
             return true;
         }
-        eprintln!("{}: cannot remove '{}': {}", self.tool, disp, e);
+        complain!("{}: cannot remove '{}': {}", self.tool, disp, e);
         false
     }
 
     fn tell(&self, what: &str, disp: &str) {
         if let Some(told) = self.told {
-            let _ = writeln!(told.borrow_mut(), "{} '{}'", what, disp);
+            let _ = writeln!(told.borrow_mut(), "{} '{}'", what, named(disp));
         }
     }
 }
@@ -92,7 +93,7 @@ pub fn remove_at(
     };
     let id = id_of(&m);
     if expect.is_some_and(|x| x != id) {
-        eprintln!(
+        complain!(
             "{}: '{}' is no longer the file it was; not removed",
             r.tool, disp
         );
@@ -100,7 +101,7 @@ pub fn remove_at(
     }
     let ver = ver_of(&m);
     if r.only.is_some_and(|set| set.binary_search(&ver).is_err()) {
-        eprintln!(
+        complain!(
             "{}: '{}' changed or appeared after the copy; left in place",
             r.tool, disp
         );
@@ -144,7 +145,7 @@ pub fn remove_at(
     match listing.metadata() {
         Ok(lm) if id_of(&lm) == id => {}
         Ok(_) => {
-            eprintln!(
+            complain!(
                 "{}: '{}' is no longer the file it was; not removed",
                 r.tool, disp
             );

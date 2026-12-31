@@ -89,7 +89,7 @@ lc_pass "push: login's aurora-push hook applies at session start"
 # system default purely via the reset-first contract (aurora's live state
 # still wears spinifex until then -- a boot-long process).
 lc_send "rm lib/aurora"
-lc_run_expect "echo rm-done" "rm-done"
+lc_run_expect "echo rm-done | tr a-z A-Z" "RM-DONE"
 lc_send "exit"
 after 1500
 lc_login michael correct-horse-battery-staple-v1
