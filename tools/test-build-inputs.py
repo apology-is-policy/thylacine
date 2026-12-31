@@ -323,6 +323,16 @@ def compiler(d):
     return out
 
 
+def engine_places():
+    """The root of the network's process under /webkit, and the directories in it that the engine names (its patches say them)."""
+    folder = os.path.join(ROOT, "usr/ports/webkit/patches")
+    text = "".join(open(os.path.join(folder, name)).read() for name in sorted(os.listdir(folder)))
+    said = dict(re.findall(r'(?m)^\+static constexpr auto (root|network|certificates|temporary)Directory = "/([^"]+)"_s;$', text))
+    stores = set(re.findall(r'"/(webkit/store)"_s;', text))
+    assert len(said) == 4 and len(stores) == 1, (said, stores)
+    return said.pop("root").removeprefix("webkit/"), sorted([*said.values(), *stores])
+
+
 def engine(d, program, build, bdir):
     """build_jsc or build_webkit with stand-ins: what they build over, in which directory, and what they say of it."""
     out = []
@@ -356,9 +366,15 @@ def engine(d, program, build, bdir):
     own = hashlib.sha256(open(f"{t.at}/{stamp}", "rb").read()).hexdigest()
     say("its record ends with its own sum", t.read(record).splitlines()[-1] == f"program {own}" and fits(), t.read(record))
     if program == "pagepaint":
+        t.write("build/webkit/stage/network/tmp/left", "by an older bake\n")
         r = t.run("webkit_stage_fits", ENGINE, stubs)
         pages = f"{t.build}/webkit/stage/tests"
         say("a bake takes it, with this tree's pages and none of the tests for a Linux host", r.returncode == 0 and os.path.isdir(pages) and os.listdir(pages) == ["page.html"], r)
+        root, places = engine_places()
+        found = [os.path.relpath(at, f"{t.build}/webkit/stage/{root}") for at, below, files in os.walk(f"{t.build}/webkit/stage/{root}") if files or not below]
+        say("the network's root holds an empty place for all that the engine puts there, and nothing else",
+            sorted(found) == sorted(places) and not any(os.listdir(f"{t.build}/webkit/stage/{root}/{p}") for p in places), (found, places))
+        say("and the browser has the stores' place too", os.path.isdir(f"{t.build}/webkit/stage/store") and "webkit/store" in places, places)
     t.write(f"build/pouch/{bdir}/kept", "x\n")
     go(WEBKIT_FORCE="1")
     say("the same compiler goes on in its directory", os.path.exists(f"{t.build}/pouch/{bdir}/kept"), "")

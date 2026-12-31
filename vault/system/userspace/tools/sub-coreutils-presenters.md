@@ -104,7 +104,7 @@ host-tested in the library) is derived from the source's device character,
 except that a line ending in ` remote` reads `remote`; `#9` and `#|` read
 `9p` (`#9` once read `disk`). A FLAGS column shows
 the suffixes the boxed view used to drop (`noexec`, `pheno-linux`,
-`covered`, then any it does not know, as written), and the count cell says
+`covered`, `itself`, then any it does not know, as written), and the count cell says
 `mount list incomplete` instead of a bind count when the kernel cut the
 list. Names come unescaped from `nsmount` (vote 97), and a control character
 in one -- a tab or newline the kernel escaped, or an escape sequence -- shows

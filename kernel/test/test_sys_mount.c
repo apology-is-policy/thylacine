@@ -67,6 +67,9 @@
 //     carrying QTAPPEND over a plain directory, are accepted; a directory over
 //     a symlink point (the point is the link, DISTRO D-1) -> -T_E_NOTDIR.
 //
+//   sys_mount.a_marked_point
+//     A point that shows no mount on itself (CITSELF): -T_E_INVAL, no entry.
+//
 //   sys_mount.accepts_an_ordered_mount_at_a_directory
 //     The refusals' positive control through the inner: MBEFORE and MAFTER of
 //     a directory over a directory each start a union (the new member and the
@@ -154,6 +157,25 @@ void test_sys_mount_happy_path_grafts_pipe_spoor(void) {
 
     spoor_unref(mp);
     drop_test_proc(p);
+}
+
+// A point that shows no mount on itself: mount() says so, and the call says EINVAL.
+void test_sys_mount_a_marked_point(void) {
+    struct Proc *p = make_test_proc_with_territory();
+    TEST_ASSERT(p != NULL, "proc + territory alloc");
+    struct Spoor *dsrc = NULL, *mp = mkdirmp(42u);
+    hidx_t dfd = install_typed_source(p, QTDIR, 101u, &dsrc);
+    int rc[2] = { -9999, -9999 }, n[2] = { -1, -1 };
+    for (int k = 0; k < 2 && mp && dfd >= 0; k++) {
+        if (k == 0) mp->flag |= CITSELF; else mp->flag &= ~CITSELF;
+        rc[k] = sys_mount_for_proc(p, dfd, mp, MREPL);
+        n[k]  = territory_nmounts(p->territory);
+    }
+    if (mp) spoor_unref(mp);
+    drop_test_proc(p);
+    TEST_EXPECT_EQ(rc[0], -T_E_INVAL, "nothing is mounted on it");
+    TEST_EXPECT_EQ(n[0], 0, "and there is no entry");
+    TEST_ASSERT(rc[1] == 0 && n[1] == 1, "control: without the mark there is one");
 }
 
 void test_sys_mount_idempotent_on_duplicate(void) {
