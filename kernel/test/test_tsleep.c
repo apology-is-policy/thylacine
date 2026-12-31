@@ -810,11 +810,10 @@ void test_tickless_idle_depth(void) {
     for (unsigned i = 1; i <= TICKLESS_IDLE_DEEPEST; i++) {
         s.slept_out = true;
         TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 0, false), shortest << i, "a sleep that lasted doubles the next");
+        TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 0, false), shortest << i, "one that was ended early changes nothing");
     }
     s.slept_out = true;
     TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 0, false), shortest << TICKLESS_IDLE_DEEPEST, "and not past the longest");
-    TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 0, false), shortest << TICKLESS_IDLE_DEEPEST,
-                   "one that was ended early changes nothing");
     TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 0, true), shortest, "over a peer's work it is the shortest");
     TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 0, false), shortest << TICKLESS_IDLE_DEEPEST, "and only there");
     for (unsigned i = 1; i <= TICKLESS_IDLE_DEEPEST; i++) {
