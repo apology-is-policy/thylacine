@@ -181,7 +181,7 @@ The driver is a library without any system call: it is given registers, a clock 
    It has no HVF: a start takes about 11 minutes to the login on a Raspberry Pi 400. Seen there on 2026-12-28 with two starts from one card: the login, an
    orderly end with the power off 1.8 s after the request, and in the second start a line that the first had written and never synced.
    (Until 2026-12-31 this said 40,000,000 bytes read too. They were those of `/bin`, which lies in memory: QEMU's log has 0.02 MB from the card meanwhile. So `last` reads `/goroot/bin`
-   now, and counts what the card gives.)
+   now, and counts what the card gives. The first such start, the same day: 40,000,000 bytes in 102 s on the emulated processor, 44.5 MB from the card, the server with 174 pages before and behind.)
 3. **QEMU's `virt`** takes `-device sdhci-pci -device sd-card`: the same registers behind PCI, and fast on the Mac. The Warden sees only virtio functions
    today, so this asks for a second kind of PCI function in `/hw/pci`. It is worth it if step 2 proves too slow to work with.
 4. **Measured there**: a login and a build with the pool on a virtio disk directly, and on a file of the server. That is the price of the two switches.

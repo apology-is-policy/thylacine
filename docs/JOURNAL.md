@@ -23,6 +23,24 @@ needed the operator.
 
 ---
 
+## 2026-12-31 -- leda: the long read of the card that never was one
+
+**What was looked for.** The design asks for a check of every deadline at the card's slowest clock before a start may write (BOARD-STORAGE-DESIGN 11). For that one has to know how much of the card a whole start reads. Nobody had counted.
+
+**Three meters, two of them blind.** QEMU's `query-blockstats` said 0 for a start that had logged somebody in: its SD card does not feed those counters. The kernel's count of what the process reads (`/proc/PID/io`) had numbers, and most of the writes in it were QEMU waking itself. What showed that was a control, a step that reads 40,000,000 bytes: the meter had 2 MB. The third meter, QEMU's log of each block that the card gives (`-trace sdcard_read_block`), had 0.02 MB for that step, and 0.28 MB for the 216,154 bytes of `/manual`. So the meter was right and the control was wrong.
+
+**What had been wrong since 2026-12-28.** The "long read" of the cases `first` and `last` was `cat /bin/*`, and `/bin` lies in memory since joey took it over from the archive. No start of the whole system had shown a long read through the card's server, and "124 pages before and after" was the size of a server that had nothing to do. The files that a later start reads back, the shutdowns, the losses and the reading start on the unit do not rest on it.
+
+**The cure.** The two cases read `/goroot/bin`, from the system's disk, whose server checks every block. The judge counts what the card has given meanwhile and refuses less than was read. Another path alone would have been as blind on the day that `/goroot` moves. Astra then showed two holes in it (2372): another server with as many pages passed for the first one, and a missing one ended in a Python error. Now each look wants the one that the Warden named. 316 cases, and with the spoilt programs 565 on GitHub, none unseen (run longread3). Twice a planted fault had lost its place because the line under it was changed behind it. The first time GitHub said so, the second time a check of the places before the push.
+
+**Seen on the Pi** (R75, the judge of 712de4a72, the kernel and archive of round 68's chain): `late` and `last` pass. In `last` the programs got their 40,000,000 bytes, the card gave 44,473,856, its server had 174 pages before and behind, no request was repeated, and the pool is whole (47,090 blocks). It took 102 s, a good half of that in handing over the words, 0.7 ms a block. The 20 us that the driver leaves behind each write to the controller are 20 of these 699. The rest is a processor that is emulated, and says nothing of the unit.
+
+**The deadlines.** 14 MB until the login asks and 0.4 at a shutdown: some 13 s and less than one of the wire at the slowest rate that the bounds allow. No wait above the driver goes by the clock there. Read, not tried: no guest has had a slow card.
+
+**Open.** The speed on the unit. The 1.5 s that are left of the Warden's ten behind a start of the driver that takes all its time (Astra). The memory of the card's server *while* it reads: two looks do not show it.
+
+---
+
 ## 2026-12-31 -- main: a union goes whole, and a confined child is born in its root
 
 **What asked for it.** The browser starts a page's process so that it can name nothing but the fonts. On the device such a page found no font. `/lib/font` is two directories joined into one, the pool's in front and the system disk's behind it, and a mount of that name took the first alone. The network's process lost the certificates in the same way. Both directories could be listed, so the probe that only listed them had been green.
