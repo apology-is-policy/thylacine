@@ -64,18 +64,18 @@ CODE = rb"\x1b\[[0-9;?]*[A-Za-z]"
 BEGIN = rb"[\r\n](?:" + CODE + rb")*"        # where a line begins. What a program of the log says may stand behind a prompt, or in the middle of a line that another one writes in pieces: it is counted, wherever it stands
 EXTINCT = rb"EXTINCTION:[^\r\n]*[\r\n]"
 NEVER = EXTINCT + rb"|power: the firmware refused|joey: card-notice did not start[^\r\n]*[\r\n]"
-# What a pool that is written says of its clock, each once and in this order, before the card's server is ready: the Warden asks for the pool's record, the made-up firmware names the highest rate it can set, and the card gets
-# a clock that is divided for 800 MHz. An archive from before that contract has other words, and does all the rest as well.
+# What a pool that is written says of its clock, in this order before the card's server is ready: the Warden asks for the pool's record, the made-up firmware names the highest rate it can set, and the card gets
+# a clock that is divided for 800 MHz. An archive from before that contract has other words, and does all the rest as well. How each line begins, how it has to go on, what it is: a line that begins so stands there once.
 PACE = rb"at 50000 kHz at most over 4 line\(s\)"
-HIGHEST = rb"its supported maximum: 00030004 answered 80000008: 0000000c 1dcd6500[\r\n]"
-POOL = [(rb"warden: board-owner pool-record=3 no hardware, DMA or driver rights[\r\n]", "the Warden's question for a pool's record"), (rb"board-owner: " + HIGHEST, "the firmware's highest rate"),
-        (rb"cardfs: a card of \d+ MiB " + PACE + rb"[\r\n]", "the card's clock for a pool")]
+HIGHEST = rb"00030004 answered 80000008: 0000000c 1dcd6500[\r\n]"
+POOL = [(b"warden: board-owner ", rb"pool-record=3 no hardware, DMA or driver rights[\r\n]", "what the Warden asks its owner for"), (b"board-owner: its supported maximum: ", HIGHEST, "the firmware's highest rate"),
+        (b"cardfs: a card of ", rb"\d+ MiB " + PACE + rb"[\r\n]", "the card and its clock")]
 # joey's boot tests have a program that crashes on purpose, `crash-probe`.
-BAD = re.compile(NEVER + rb"|Both disks are unavailable[^\r\n]*[\r\n]|board-owner: (?!QEMU ONLY: the firmware is made up|the firmware took|" + HIGHEST + rb"|(?:the clock's state|its measured rate|the selector's pin|its level): [0-9a-f]{8} answered)[^\r\n]*[\r\n]"
+BAD = re.compile(NEVER + rb"|Both disks are unavailable[^\r\n]*[\r\n]|board-owner: (?!QEMU ONLY: the firmware is made up|the firmware took|its supported maximum: " + HIGHEST + rb"|(?:the clock's state|its measured rate|the selector's pin|its level): [0-9a-f]{8} answered)[^\r\n]*[\r\n]"
                  rb"|joey: DAEMON EXITED: warden[^\r\n]*[\r\n]|warden: (?:slot watch ended|cardfs pid=\d+ ended|lost cardfs|cannot track cardfs|card boot re|required cardfs|shutdown keeper disappeared|owner rehearsal needs|power-key gave up|(?!crash-probe )\S+ pid=\d+ exited)[^\r\n]*[\r\n]")
 
 # Behind the writer's start only those may speak that have to: nobody takes the card up again, and no other program of the Warden's ends.
-MAY = (rb"lost cardfs |slot watch ended |\S+ pid=\d+ exited |the slot is not what it was|QEMU ONLY: [^\r\n]* from now on|the firmware took |the firmware gives no answer |the clock's state: |its measured rate: |the selector's pin: |its level: |" + HIGHEST +
+MAY = (rb"lost cardfs |slot watch ended |\S+ pid=\d+ exited |the slot is not what it was|QEMU ONLY: [^\r\n]* from now on|the firmware took |the firmware gives no answer |the clock's state: |its measured rate: |the selector's pin: |its level: |its supported maximum: " + HIGHEST +
        rb"|card-notice pid=\d+ status=0|warden pid=\d+ signal=9")
 LOST = re.compile(NEVER + rb"|(?:warden|cardfs|board-owner|joey: DAEMON EXITED): (?!" + MAY + rb")[^\r\n]*[\r\n]")
 
@@ -169,10 +169,10 @@ def login(c, rec):
         c.at = start; got = c.until(rb"board-owner: QEMU ONLY: the firmware is made up, Scenario\(([^\r\n]*)\)\r?\n", "the owner's scenario")[1].decode()
         want = "None" if (what := play(rec)) == "good" else "Some(({}({}), {}))".format(*(x.capitalize() for x in re.fullmatch(r"(\w+)-(\w+)=(\d+)", what).group(2, 3, 1)))
         if got != want: raise Fault(f"the owner plays {got}, wanted was {want}")
-        told = [[m.start() for m in re.finditer(line, c.all[:up])] for line, _ in POOL]
-        for at, (_, what) in zip(told, POOL):
-            if len(at) != 1: raise Fault(f"{what} stands {len(at)} times before the card's server is ready: no pool of this contract")
-        if told != sorted(told): raise Fault(f"{', '.join(what for _, what in POOL)}: they do not stand in this order")
+        told = [list(re.finditer(re.escape(head) + rb"[^\r\n]*[\r\n]", c.all[:up])) for head, _, _ in POOL]
+        for lines, (head, rest, what) in zip(told, POOL):
+            if len(lines) != 1 or not re.fullmatch(re.escape(head) + rest, lines[0][0]): raise Fault(f"{what}, before the server is ready: {[m[0].decode(errors='replace').strip() for m in lines]}: this is no pool of this contract")
+        if (order := [lines[0].start() for lines in told]) != sorted(order): raise Fault(f"{', '.join(what for _, _, what in POOL)}: they do not stand in this order")
     c.at = max(ends)
     c.until("Thylacine login: ", "a login"); c.type("michael\r")
     c.until("password: ", "the password's question"); c.type("correct-horse-battery-staple-v1\r")
