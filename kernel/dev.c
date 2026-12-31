@@ -246,12 +246,11 @@ void dev_simple_close(struct Spoor *c) {
 // spoor_open_errno -- the cause a FAILED Dev.open left behind, dispatched by Dev.
 //
 // A Dev.open returns a Spoor* with no room for an errno, so a Dev that wants to
-// report a specific cause stashes it on the Spoor and the two open call sites
-// (stalk's resolver tail + the single-hop SYS_WALK_OPEN) read it back through
-// here. dev9p carries the server's bounded Rlerror ecode; devsrv carries a
+// report a specific cause stashes it on the Spoor and stalk, at its end, reads it
+// back through here. dev9p carries the server's bounded Rlerror ecode; devsrv carries a
 // refused connect (T_E_ACCES -- the (U) connect gate, STALK-DESIGN section 5.2 /
 // D8); devctl names the refusal of /ctl/power. Every other Dev has no channel and
-// reads -1, which the call sites render as the generic EIO -- the pre-existing
+// reads -1, which stalk renders as the generic EIO -- the pre-existing
 // behaviour, unchanged.
 //
 // Dispatch on `dc` rather than probing each Dev's aux: each channel is gated on

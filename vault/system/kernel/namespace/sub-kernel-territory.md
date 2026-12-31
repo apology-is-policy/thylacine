@@ -344,7 +344,7 @@ stated in:
 `struct Territory` is pinned at **656 bytes** — a 32-byte header
 (`magic`, `ref`, `nbinds`, `nmounts`, `flags`, then `root_spoor` at 24),
 `binds[8]` at 32, the mount table at 96 (`mhash[64]`, `mfirst`, `mlast`,
-`npoints`, `mvisit`), then `dot_lock` / `dot_path` (LS-4) and `ns_lock`
+`npoints`, `mvisit`), then `dot_lock`, `medits` and `dot_path` (LS-4) and `ns_lock`
 (RW-4). **The assertion is
 written as an expression over the bounds (`PGRP_MAX_BINDS`,
 `PGRP_MOUNT_HASH`) rather than as a literal**, so resizing a table updates
@@ -634,7 +634,7 @@ create/remove that consume it.
 
 [[inv-i33]] — `mp_path` is the territory-side mirror of the Spoor Path,
 and it is introspection-ONLY. Every keying decision (`mhead_find`, under
-`mount_lookup`, `mount_member_at`, `mount_members_snapshot`,
+`mount_first`, `mount_members_snapshot`,
 `mount_is_point_id`, `would_create_mount_cycle` and `mount` itself) reads
 a point's `(dc, devno, qid_path)` key; `territory_format_ns` is the only
 reader of `mp_path` anywhere. A wrong, stale, or NULL `mp_path`
@@ -699,14 +699,14 @@ share an instance cannot make it linear: a source instance with no points,
 hashed into a large instance's chain, still costs that whole chain per
 member. The fix is to group the points by instance.
 
-`mount_lookup` runs at EVERY component descent in `stalk` — it is the
-hottest thing in this file. It hashes the probe's key to one of 64 chains
+`mount_first` runs at EVERY component descent in `stalk` — it is the
+hottest thing in this file (`mount_lookup` is it without the count). It hashes the probe's key to one of 64 chains
 and takes the point's first member, so it costs one chain. Measured use
 (19 entries in a login shell) is under one point per chain, and at the cap
 the average is 16. The hash is not keyed, though, and a user's own 9P
 server picks the qid.paths it serves, so it can put every point of its
 Territory in one chain: the worst case is the table's points (OPEN-BUGS,
-P3, with the shed). `mount_member_at` adds a walk to its index, and
+P3, with the shed).
 `mount_noexec_covers` and `mount_noexec_covers_file` scan every entry (a source's instance is
 not a key), bounded by the cap. So does `mount_source_replace`.
 
@@ -1062,11 +1062,15 @@ refused. The operator voted Plan 9's shape under a DoS cap (ARCH 9.1).
   and a root swap cannot fail. A heap-allocated reach set was the other
   candidate; it would have given `chroot` and `pivot_root` an allocation
   failure they do not have.
-- **Readers.** `mount_lookup` (the point's first member),
-  `mount_member_at` (a walk to the index), `mount_members_snapshot` (the
+- **Readers.** `mount_first` (the point's first member and how many there are, in one hold;
+  `mount_lookup` is the same without the number), `mount_members_snapshot` (the
   count; all members or none), `mount_is_point_id` (a hash lookup),
   `mount_noexec_covers` (a scan of the table list) and `territory_format_ns`
-  (the table list) all hold `ns_lock`. `territory_nmounts` and
+  (the table list) all hold `ns_lock`. `mount_member_at` is for the tests alone, and so is
+  `mount_look_hook_for_test`, which calls a test after each look at one Territory's table.
+  `territory_mount_edits` reads `medits`, which every link, unlink and replaced source raises: two
+  readings that differ enclose an edit. `stalk_landed` walks its name again then, and a rename resolves both its names again
+  ([[sub-kernel-syscall-dispatch]]). `territory_nmounts` and
   `territory_npoints` read a count without it, for diagnostics only.
 - **Diagnostics.** `territory_mount_check` walks the table under `ns_lock`
   and returns the number of the first of ten rules it finds broken: the
@@ -1110,7 +1114,7 @@ a word ([[dec-2026-12-31-confined-root-and-union-mount]], ARCH 9.5).
   them, and each member keeps its own.
 - **The covered directory comes along as itself.** At another point than its own it is no covered entry; its copy
   is marked `MSELF` (0x80, kernel-internal). A walk that stands on it, crossed or at the end of a chain, gets
-  `CITSELF` on its Spoor, and `mount_lookup`, `mount_member_at` and `mount_members_snapshot` find nothing for such a
+  `CITSELF` on its Spoor, and `mount_first` and `mount_members_snapshot` find nothing for such a
   Spoor ([[sub-kernel-stalk]]). Without that, P's directory in a copy of P's union would lead to the
   first member again and its own names would be lost. A copy of the copy is marked too, also when it is a sole
   one and the handle on it has no `union_snap`: then the Spoor's mark says it. A plain mount of the very Spoor in the entry

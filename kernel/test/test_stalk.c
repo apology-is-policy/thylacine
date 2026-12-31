@@ -210,6 +210,17 @@ static const struct fixnode g_fix[] = {
     { 70, 48, "here",   QTSYMLINK, 0777u, "." },
     { 71, 51, "top",    QTSYMLINK, 0777u, ".." },
     { 72, 48, "slash",  QTSYMLINK, 0777u, "/" },
+    // srv has the names of uR's links as well, and in its tree they lead elsewhere.
+    { 73, 37, "ln",     QTSYMLINK, 0777u, "xfile" },
+    { 74, 37, "sub",    QTDIR,     0755u, NULL },
+    { 75, 74, "ln2",    QTSYMLINK, 0777u, "../xfile" },
+    // Two mount sources that disagree about `t`; `g` is the first's alone.
+    { 76,  0, "tdir",   QTDIR,     0755u, NULL },
+    { 77, 76, "g",      QTDIR,     0755u, NULL },
+    { 78, 76, "t",      QTDIR,     0755u, NULL },
+    { 79,  0, "tfile",  QTDIR,     0755u, NULL },
+    { 80, 79, "t",      QTFILE,    0644u, NULL },
+    { 81, 77, "f",      QTFILE,    0644u, NULL },
 };
 #define FIX_SRV_LO 37u
 #define FIX_SRV_HI 53u
@@ -217,7 +228,7 @@ static const struct fixnode g_fix[] = {
 #define FIX_SRV2_LO 64u
 #define FIX_SRV2_HI 65u
 #define FIX_SRV3_LO 70u
-#define FIX_SRV3_HI 72u
+#define FIX_SRV3_HI 75u
 #define FIX_LOOP_PATH 7u
 // The first symlink qid -- the boundary the fixture walk uses to answer
 // readlink and that the tests reference by name.
@@ -2947,7 +2958,7 @@ void test_stalk_union_past_the_inline_snapshot(void) {
     struct Spoor *cm = stalk_union_create_member(&p, pt, &ce);
     u64 create_target = cm ? cm->qid.path : 0;
     if (cm) spoor_clunk(cm);
-    struct Spoor *hm = stalk_union_member_holding(&p, pt, "only2", &he);
+    struct Spoor *hm = stalk_union_member_holding(&p, pt, "only2", NULL, &he);
     u64 holder = hm ? hm->qid.path : 0;
     if (hm) spoor_clunk(hm);
     struct Spoor *d = stalk(&p, root, "umpt", 4, STALK_OPEN, 0);
@@ -3002,7 +3013,7 @@ void test_stalk_union_member_holding(void) {
     // "only1" is held by um1 (member 0, NOT MCREATE). The holder is um1, NOT the
     // MCREATE member -- the exact F3 mis-selection (STALK_CREATE would give 25).
     int e = 0;
-    struct Spoor *m = stalk_union_member_holding(&p, pt, "only1", &e);
+    struct Spoor *m = stalk_union_member_holding(&p, pt, "only1", NULL, &e);
     TEST_ASSERT(m != NULL, "only1 has a holder");
     TEST_EXPECT_EQ((u64)m->qid.path, (u64)22,
                    "holder of only1 = um1 (member 0), NOT the MCREATE member um2 (25)");
@@ -3010,14 +3021,14 @@ void test_stalk_union_member_holding(void) {
 
     // "only2" is held only by um2 (which is also the MCREATE member) -> um2.
     e = 0;
-    m = stalk_union_member_holding(&p, pt, "only2", &e);
+    m = stalk_union_member_holding(&p, pt, "only2", NULL, &e);
     TEST_ASSERT(m != NULL, "only2 has a holder");
     TEST_EXPECT_EQ((u64)m->qid.path, (u64)25, "holder of only2 = um2 (25)");
     spoor_clunk(m);
 
     // "shared" is held by BOTH -> the FIRST member (um1), matching walk first-hit.
     e = 0;
-    m = stalk_union_member_holding(&p, pt, "shared", &e);
+    m = stalk_union_member_holding(&p, pt, "shared", NULL, &e);
     TEST_ASSERT(m != NULL, "shared has a holder");
     TEST_EXPECT_EQ((u64)m->qid.path, (u64)22, "holder of shared = first member um1 (22)");
     spoor_clunk(m);
@@ -3025,7 +3036,7 @@ void test_stalk_union_member_holding(void) {
     // No member holds "nosuch" -> NULL, and NOT an error (the caller answers
     // ENOENT; *errp stays 0, distinguishing a miss from a clone OOM).
     e = 0;
-    m = stalk_union_member_holding(&p, pt, "nosuch", &e);
+    m = stalk_union_member_holding(&p, pt, "nosuch", NULL, &e);
     TEST_ASSERT(m == NULL, "nosuch has no holder");
     TEST_EXPECT_EQ(e, 0, "a no-holder miss is not an error");
 
@@ -3455,7 +3466,7 @@ void test_stalk_remove_parent_reports_union_point(void) {
     TEST_EXPECT_EQ(unmount(p.territory, pt), 0, "a peer dissolves it: member 0");
     TEST_EXPECT_EQ(unmount(p.territory, pt), 0, "a peer dissolves it: member 1");
     e = 0;
-    struct Spoor *m = stalk_union_member_holding(&p, par, "shared", &e);
+    struct Spoor *m = stalk_union_member_holding(&p, par, "shared", NULL, &e);
     TEST_ASSERT(m == NULL, "no member holds the leaf -- the point is never the target");
     if (m) spoor_clunk(m);
     spoor_clunk(par);
@@ -3571,49 +3582,6 @@ void test_stalk_mount_names_the_handles_union(void) {
     TEST_ASSERT(named[0] == 28 && gone[0] == 0, "`.` names the union's point (28)");
     TEST_ASSERT(named[1] == 22 && gone[1] == 0, "with the union gone, the first member's directory (22)");
     TEST_ASSERT(why == NULL, why);
-}
-
-// Shed audit round 3, F5: the syscall consumers of a union dirfd (fd-relative
-// unlink / rename / create, SYS_WALK_CREATE) ask this helper, so a dissolved union
-// is member[0] for them exactly as it is for openat -- in a FRESH, unopened clone.
-void test_stalk_union_dissolved_helper(void) {
-    struct Proc p;
-    struct Spoor *root = cross_setup(&p);
-    TEST_ASSERT(root != NULL && p.territory != NULL, "cross_setup");
-    struct Spoor *um1 = stalk(&p, root, "um1",  3, STALK_WALK,  0);
-    struct Spoor *um2 = stalk(&p, root, "um2",  3, STALK_WALK,  0);
-    struct Spoor *pt  = stalk(&p, root, "umpt", 4, STALK_MOUNT, 0);
-    TEST_ASSERT(um1 && um2 && pt, "resolve um1 + um2 + umpt");
-    TEST_EXPECT_EQ(mount(p.territory, um1, pt, MBEFORE), 0, "um1 MBEFORE");
-    TEST_EXPECT_EQ(mount(p.territory, um2, pt, MAFTER),  0, "um2 MAFTER");
-    struct Spoor *ufd = stalk(&p, root, "umpt", 4, STALK_OPEN, 0);
-    TEST_ASSERT(ufd && ufd->union_snap, "union fd");
-
-    struct Spoor *m0 = NULL;
-    int why = -1;
-    TEST_ASSERT(!stalk_union_dissolved(&p, ufd, &m0, &why), "a live union is not dissolved");
-    TEST_ASSERT(m0 == NULL, "and hands out nothing");
-    TEST_ASSERT(!stalk_union_dissolved(&p, root, &m0, &why), "a plain handle is not a union");
-
-    TEST_EXPECT_EQ(unmount(p.territory, pt), 0, "unmount member 0");
-    TEST_EXPECT_EQ(unmount(p.territory, pt), 0, "unmount member 1");
-    g_fix_walk0_fail_qid = 22;
-    g_fix_walk0_fail_rc  = -T_E_MFILE;
-    bool short_of = stalk_union_dissolved(&p, ufd, &m0, &why);
-    g_fix_walk0_fail_qid = 0;
-    g_fix_walk0_fail_rc  = 0;
-    TEST_ASSERT(short_of && m0 == NULL, "dissolved, and no fid for its member[0]");
-    TEST_EXPECT_EQ(why, T_E_MFILE, "which it says");
-    TEST_ASSERT(stalk_union_dissolved(&p, ufd, &m0, &why), "dissolved");
-    TEST_ASSERT(m0 != NULL && why == 0, "member[0] handed out");
-    TEST_EXPECT_EQ((u64)m0->qid.path, (u64)22, "it is member[0] (22)");
-    TEST_ASSERT(m0 != ufd && (m0->flag & COPEN) == 0, "a fresh, UNOPENED clone");
-    spoor_clunk(m0);
-
-    spoor_clunk(ufd);
-    territory_unref(p.territory);
-    spoor_clunk(um1); spoor_clunk(um2); spoor_clunk(pt);
-    spoor_unref(root);
 }
 
 // =============================================================================
@@ -3953,11 +3921,10 @@ void test_stalk_union_covered_dissolved(void) {
     u64 live_after = spoor_total_allocated() - spoor_total_freed();
     TEST_EXPECT_EQ(live_after, live_before, "no Spoor leak across the dissolved resolves");
 
-    struct Spoor *m0 = NULL;
-    int why = 0;
-    TEST_ASSERT(stalk_union_dissolved(&p, ufd, &m0, &why), "the helper agrees: dissolved");
-    TEST_ASSERT(m0 != NULL && (u64)m0->qid.path == (u64)34, "and hands out member[0] (34)");
-    if (m0) spoor_clunk(m0);
+    q = stalk(&p, ufd, "/", 1, STALK_CREATE, 0);
+    TEST_ASSERT(q != NULL && (u64)q->qid.path == (u64)34 && !(q->flag & COPEN),
+                "dissolved: what a create changes is member[0] (34), unopened");
+    if (q) spoor_clunk(q);
 
     spoor_clunk(ufd);
     territory_unref(p.territory);
@@ -3979,11 +3946,11 @@ void test_stalk_union_covered_holder(void) {
 
     u64 live_before = spoor_total_allocated() - spoor_total_freed();
     int e = 0;
-    struct Spoor *m = stalk_union_member_holding(&p, pt, "own", &e);
+    struct Spoor *m = stalk_union_member_holding(&p, pt, "own", NULL, &e);
     TEST_ASSERT(m != NULL, "own has a holder");
     TEST_EXPECT_EQ((u64)m->qid.path, (u64)34, "the covered umpt3 holds own (34)");
     spoor_clunk(m);
-    m = stalk_union_member_holding(&p, pt, "shared", &e);
+    m = stalk_union_member_holding(&p, pt, "shared", NULL, &e);
     TEST_ASSERT(m != NULL, "shared has a holder");
     TEST_EXPECT_EQ((u64)m->qid.path, (u64)22, "um1 holds shared first (22)");
     spoor_clunk(m);
@@ -4524,6 +4491,122 @@ void test_stalk_union_taken_apart(void) {
         for (int j = 0; j < 6; j++) if (all[j]) spoor_clunk(all[j]);
         if (p.territory) territory_unref(p.territory);
         if (root) spoor_unref(root);
+    }
+    TEST_ASSERT(why == NULL, why);
+    TEST_EXPECT_EQ(spoor_total_allocated() - spoor_total_freed(), live, "no Spoor is left");
+}
+
+// A peer thread changes what is mounted at umpt3 while a path goes through it: after the first look at the
+// table, after the second, and so on to the last. What the path comes to is what it came to before the
+// change or what it comes to after it, and never a third thing: not "no such file" for a name that is
+// there both times, and no handle on a union that is none any more.
+static struct { struct Territory *t; struct Spoor *pt, *on; int off, at, seen; u32 how; } g_peer;
+static void peer_acts(void) {
+    for (int i = 0; i < g_peer.off; i++) (void)unmount(g_peer.t, g_peer.pt);
+    if (g_peer.on) (void)mount(g_peer.t, g_peer.on, g_peer.pt, g_peer.how);
+}
+static void peer_looks(struct Territory *t) {
+    (void)t;
+    if (g_peer.seen++ == g_peer.at) peer_acts();
+}
+#define ON_UNION   0x1000       // a handle on a union
+#define OTHER_LIST 0x2000       // whose listing begins in another member than it stands in
+#define LANDED     100          // for an amode: what a chdir asks (stalk_landed)
+static s64 comes_to(struct Proc *p, struct Spoor *base, const char *path, int amode) {
+    int e = 0;
+    char name[32];
+    u32 n = 0;
+    struct Spoor *q = amode == LANDED ? stalk_landed(p, base, path, cross_len(path), &e, name, sizeof(name), &n)
+                                      : stalk_err(p, base, path, cross_len(path), amode, 0, &e);
+    if (!q) return -(s64)e;
+    s64 at = (s64)q->qid.path;
+    if (q->union_snap) at |= ON_UNION;
+    if (q->union_snap && q->union_snap->list && q->union_snap->list->n &&
+        q->union_snap->list->m[0].opened->qid.path != q->qid.path) at |= OTHER_LIST;
+    spoor_clunk(q);
+    return at;
+}
+void test_stalk_union_changes_on_the_way(void) {
+    enum { UM1, UM2, A, UMA, UMB, UR, SRV, NSRC, NONE = NSRC };
+    static const char *const src_name[NSRC] = { "um1", "um2", "a", "uma", "umb", "uR", "srv" };
+    enum { ROOT, POINT, HANDLE };       // HANDLE: on [first, second], and the first has been unmounted since
+    // `amid`: what a path of several steps can come to besides, when the change is in its middle.
+    static const struct { int from; const char *path; int amode, first, second, off, on; s64 was, is, amid; } leg[] = {
+        { ROOT,   "umpt3/only1",  STALK_WALK,   UM1, NONE, 0, UM2,  24, 24, 0 },
+        { POINT,  "only1",        STALK_WALK,   UM1, NONE, 0, UM2,  24, 24, 0 },
+        { ROOT,   "umpt3/shared", STALK_WALK,   UM1, UM2,  2, NONE, 23, 36, 0 },
+        { POINT,  "shared",       STALK_WALK,   UM1, UM2,  2, NONE, 23, 36, 0 },
+        { HANDLE, "shared",       STALK_WALK,   UM1, UM2,  1, NONE, 26, 23, 0 },
+        { HANDLE, ".",            STALK_OPEN,   UM1, UM2,  1, NONE, 25, 22, 0 },
+        { ROOT,   "umpt3/tgt",    STALK_WALK,   UMB, UMA,  1, NONE, 32, -T_E_ACCES, 0 },
+        { ROOT,   "umpt3",        STALK_WALK,   UM1, UM2,  1, NONE, 22 | ON_UNION, 25, 0 },
+        { ROOT,   "umpt3",        STALK_OPEN,   UM1, UM2,  1, NONE, 22 | ON_UNION, 25, 0 },
+        { ROOT,   "umpt3",        STALK_OPEN,   UM1, NONE, 0, UM2,  22, 25 | ON_UNION, 0 },
+        { ROOT,   "umpt3",        STALK_OPEN,   UM1, UM2,  0, A,    22 | ON_UNION, 1 | ON_UNION, 0 },
+        { ROOT,   "umpt3",        STALK_CREATE, UM1, UM2,  2, NONE, 25, 34, 0 },
+        // A new first member that takes no create, where one took it or the directory itself did.
+        { ROOT,   "umpt3",        STALK_CREATE, UM1, NONE, 0, UM2,  22, -T_E_ACCES, 0 },
+        { ROOT,   "umpt3",        STALK_CREATE, NONE, NONE, 0, UM2, 34, -T_E_ACCES, 0 },
+        // A served link is read in the tree of the member it was found in, or of the one that is there now.
+        { ROOT,   "umpt3/ln",      STALK_WALK,  UR, SRV,   1, NONE, 49, 38, 0 },
+        { ROOT,   "umpt3/sub/ln2", STALK_WALK,  UR, SRV,   1, NONE, 49, 38, 0 },
+        { POINT,  "sub/ln2",       STALK_WALK,  UR, SRV,   1, NONE, 49, 38, 0 },
+        // `d` is srv's alone. After the `..` one member is left, and its tree begins at `sub`.
+        { POINT,  "d/../sub/ln2",  STALK_WALK,  SRV, UR,   1, NONE, 38, -T_E_NOENT, 49 },
+        // The name is walked twice, and each walk may meet another table.
+        { ROOT,   "umpt3/shared",  LANDED,      UM1, UM2,  1, NONE, 23, 26, 0 },
+        { ROOT,   "umpt3/shared",  LANDED,      UM1, NONE, 0, UM2,  23, 26, 0 },
+    };
+    const u64 live = spoor_total_allocated() - spoor_total_freed();
+    const char *why = NULL;
+    for (u32 i = 0; i < 2 * sizeof(leg) / sizeof(leg[0]) && !why; i++) {
+        const u32 l = i / 2;
+        bool amid = leg[l].amid == 0;
+        // at == -1: no peer, and then the change by itself: the two answers there are.
+        for (int at = -1; !why; at++) {
+            struct Proc p;
+            mkproc_system(&p);
+            p.territory = territory_alloc();
+            struct Spoor *root = i & 1 ? fix_root_nowa() : fix_root();
+            struct Spoor *s[NSRC + 1] = { NULL }, *h = NULL;
+            struct Spoor *pt = root && p.territory ? stalk(&p, root, "umpt3", 5, STALK_MOUNT, 0) : NULL;
+            for (int k = 0; pt && k < NSRC; k++)
+                if (!(s[k] = stalk(&p, root, src_name[k], cross_len(src_name[k]), STALK_WALK, 0))) why = "a source";
+            if (!pt || why || (s[leg[l].first] && mount(p.territory, s[leg[l].first], pt, MREPL) != 0) ||
+                (s[leg[l].second] && mount(p.territory, s[leg[l].second], pt, MAFTER | MCREATE) != 0)) why = "the mounts";
+            if (!why && leg[l].from == HANDLE &&
+                (!(h = stalk(&p, root, "umpt3", 5, STALK_WALK, 0)) || unmount(p.territory, pt) != 0)) why = "the handle";
+            struct Spoor *base = leg[l].from == ROOT ? root : leg[l].from == POINT ? pt : h;
+            g_peer.t = p.territory; g_peer.pt = pt; g_peer.on = s[leg[l].on]; g_peer.off = leg[l].off; g_peer.at = at; g_peer.seen = 0; g_peer.how = MBEFORE;
+            bool acted = true;
+            g_fix_remote_on = true;
+            if (!why && at < 0) {
+                if (comes_to(&p, base, leg[l].path, leg[l].amode) != leg[l].was) why = "before the change";
+                peer_acts();
+                if (!why && comes_to(&p, base, leg[l].path, leg[l].amode) != leg[l].is) why = "after the change";
+            } else if (!why) {
+                mount_look_hook_for_test(p.territory, peer_looks);
+                s64 got = comes_to(&p, base, leg[l].path, leg[l].amode);
+                mount_look_hook_for_test(NULL, NULL);
+                acted = g_peer.seen > at;
+                if (leg[l].amid && got == leg[l].amid) amid = true;
+                else if (got != leg[l].was && got != leg[l].is) {
+                    uart_puts("    leg "); uart_putdec(l); uart_puts(" look "); uart_putdec((u64)at);
+                    uart_puts(": "); uart_puthex64((u64)got); uart_puts("\n");
+                    why = leg[l].path;
+                }
+                if (at == 0 && !acted) why = "the peer never came";
+                if (at > 40) why = "looks without an end";
+                if (!acted && !amid && !why) why = "the answer of the middle";
+            }
+            g_fix_remote_on = false;
+            for (int k = 0; k < NSRC; k++) if (s[k]) spoor_clunk(s[k]);
+            if (h) spoor_clunk(h);
+            if (pt) spoor_clunk(pt);
+            if (p.territory) territory_unref(p.territory);
+            if (root) spoor_unref(root);
+            if (!acted) break;
+        }
     }
     TEST_ASSERT(why == NULL, why);
     TEST_EXPECT_EQ(spoor_total_allocated() - spoor_total_freed(), live, "no Spoor is left");
@@ -6091,10 +6174,25 @@ static void served_fail_walk0(struct Spoor *c) {
 // own member is uR, which holds the links. While the union stands the step goes through it, and
 // the link's tree is the member that holds it. When it is gone the handle is uR alone, with no
 // crossing on the trail: the link anchors at the BASE, in its walkable form. Either way
-// `lnout -> /uonly` finds nothing, for only the LOCAL member holds that name. The same step then
-// meets a failed anchor clone (the session died after the readlink), which must read as the
-// failure it is.
-struct popped { u64 out_q[2], held_q, clone_q; int out_e[2], out_rl[2], clone_e; bool clone_hit; };
+// `lnout -> /uonly` finds nothing, for only the LOCAL member holds that name. A session that dies
+// after the readlink then fails the clone that an anchor is made with, which must read as the
+// failure it is. Only the base makes one: a member is held since the step, or lent when it is
+// looked for again (`sub/ln2`).
+struct popped {
+    u64 out_q[2], held_q, below_q, clone_q, none_q;
+    int out_e[2], out_rl[2], clone_e;
+    bool clone_hit, none_hit;
+};
+static u64 popped_clone_fails(struct Proc *p, struct Spoor *h, const char *path, int *e, bool *hit) {
+    g_fix_readlink_hook = served_fail_walk0;
+    struct Spoor *q = stalk_err(p, h, path, served_len(path), STALK_WALK, 0, e);
+    g_fix_readlink_hook = NULL;
+    *hit = g_fix_walk0_fail;
+    g_fix_walk0_fail = false;
+    u64 at = q ? (u64)q->qid.path : (u64)-1;
+    if (q) spoor_clunk(q);
+    return at;
+}
 static struct popped served_popped(struct Proc *p, struct Spoor *h) {
     struct popped r = { 0 };
     struct Spoor *q;
@@ -6110,13 +6208,12 @@ static struct popped served_popped(struct Proc *p, struct Spoor *h) {
     q = stalk(p, h, "sub/../ln", 9, STALK_OPEN, 0);
     r.held_q = q ? (u64)q->qid.path : (u64)-1;
     if (q) spoor_clunk(q);
-    g_fix_readlink_hook = served_fail_walk0;
-    q = stalk_err(p, h, "sub/../ln", 9, STALK_OPEN, 0, &r.clone_e);
-    g_fix_readlink_hook = NULL;
-    r.clone_hit = g_fix_walk0_fail;
-    g_fix_walk0_fail = false;
-    r.clone_q = q ? (u64)q->qid.path : (u64)-1;
+    q = stalk(p, h, "sub/../sub/ln2", 14, STALK_WALK, 0);
+    r.below_q = q ? (u64)q->qid.path : (u64)-1;
     if (q) spoor_clunk(q);
+    int e = 0;
+    r.clone_q = popped_clone_fails(p, h, "sub/../sub/ln2", &r.clone_e, &r.clone_hit);
+    r.none_q  = popped_clone_fails(p, h, "sub/../ln", &e, &r.none_hit);
     g_fix_remote_on = false;
     return r;
 }
@@ -6163,22 +6260,28 @@ void test_stalk_served_handle_popped(void) {
         TEST_EXPECT_EQ(r[k].out_e[1], T_E_NOENT, "served: the miss is ENOENT");
         TEST_EXPECT_EQ(r[k].out_rl[1], 1, "served: the link was followed");
         TEST_EXPECT_EQ(r[k].held_q, (u64)49, "served: the anchor resolves a name its member holds (uR's secret)");
-        TEST_ASSERT(r[k].clone_hit, "the hook armed the clone failure");
-        TEST_ASSERT(r[k].clone_q == (u64)-1, "a failed anchor clone fails the walk");
-        TEST_EXPECT_EQ(r[k].clone_e, T_E_IO, "a failed anchor clone is T_E_IO, never the T_E_ACCES of a refusal");
+        TEST_EXPECT_EQ(r[k].below_q, (u64)49, "control: the link below sub resolves while clones are made");
+        TEST_ASSERT(r[k].clone_hit && r[k].none_hit, "the hook armed the clone failure");
     }
+    TEST_EXPECT_EQ(r[0].none_q, (u64)49, "a link found through the union needs no clone: its member is held");
+    TEST_EXPECT_EQ(r[0].clone_q, (u64)49, "nor does one below a directory of the union: the member is lent");
+    TEST_ASSERT(r[1].clone_q == (u64)-1 && r[1].none_q == (u64)-1,
+                "with the union gone both need the base's: a failed anchor clone fails the walk");
+    TEST_EXPECT_EQ(r[1].clone_e, T_E_IO, "a failed anchor clone is T_E_IO, never the T_E_ACCES of a refusal");
     TEST_EXPECT_EQ(live_after, live_before, "a served expansion off a union handle leaks no Spoor");
 }
 
-// The member a union child's served link anchors at is found again at the
-// expansion, AFTER the readlink -- where a peer can change the namespace. A
-// member found again must be on the link's own session (its Dev and devno),
-// or the link is refused. [uL, uR] at supt; during ln's readlink the hook
-// replaces the members with [uL, X]. X is the same uR (the control), or a uR
-// that holds the same names and answers remote but is another session, one
-// axis from the control: the nowa twin's (another Dev, the same devno) or a
-// second attach of the same Dev with a devno of its own -- the only axis on
-// which two dev9p sessions differ, since they share one Dev.
+// A served link is resolved in the tree it was read from, and a peer can change
+// the namespace while it is read. [uL, uR] at supt; during the readlink the hook
+// replaces the members with [uL, X]. X is the same uR (the control), or a uR that
+// holds the same names and answers remote but is another session, one axis from the
+// control: the nowa twin's (another Dev, the same devno) or a second attach of the
+// same Dev with a devno of its own -- the only axis on which two dev9p sessions
+// differ, since they share one Dev. `supt/ln` was found through the union, and its
+// member is kept: the link's own session answers. `supt/sub/ln2` stands below a
+// directory that was, and the member that holds that very directory is gone: the path
+// is asked again, and X's session answers with X's link. Never one session's link
+// with the other's file.
 static struct Territory *g_swap_t;
 static struct Spoor     *g_swap_pt, *g_swap_ul, *g_swap_x;
 static int               g_swap_rc;
@@ -6188,8 +6291,9 @@ static void served_unmount_all(struct Territory *t, struct Spoor *pt) {
     for (int k = 0; k < 4 && unmount(t, pt) == 0; k++) { }
 }
 
+static u64               g_swap_at;      // the link whose reading the change falls into
 static void served_swap_members(struct Spoor *c) {
-    if (g_swap_done || !c || c->qid.path != 50) return;
+    if (g_swap_done || !c || c->qid.path != g_swap_at) return;
     g_swap_done = true;
     served_unmount_all(g_swap_t, g_swap_pt);
     g_swap_rc = mount(g_swap_t, g_swap_ul, g_swap_pt, MBEFORE) |
@@ -6211,26 +6315,30 @@ void test_stalk_served_same_session(void) {
     bool dc_only    = ok && nur->dc != ur->dc && nur->devno == ur->devno;
     bool devno_only = ok && sur->dc == ur->dc && sur->devno != ur->devno;
     struct Spoor *xs[3] = { ur, nur, sur };
-    u64 qv[3] = { (u64)-1, (u64)-1, (u64)-1 };
-    int ev[3] = { 0, 0, 0 }, mrc[3] = { -1, -1, -1 }, src[3] = { -1, -1, -1 };
-    bool swapped[3] = { false, false, false };
+    static const char *const path[2] = { "supt/ln", "supt/sub/ln2" };
+    static const u64 link_at[2] = { 50, 52 };
+    bool right[2][3] = { { false } }, swapped[2][3] = { { false } };
+    int mrc[2][3], src[2][3];
     u64 live_before = spoor_total_allocated() - spoor_total_freed();
     g_fix_remote_on = true;
-    for (int leg = 0; ok && leg < 3; leg++) {
-        mrc[leg] = mount(p.territory, ul, pt, MBEFORE) |
-                   mount(p.territory, ur, pt, MAFTER);
+    for (int leg = 0; ok && leg < 6; leg++) {
+        const int w = leg / 3, x = leg % 3;
+        mrc[w][x] = mount(p.territory, ul, pt, MBEFORE) |
+                    mount(p.territory, ur, pt, MAFTER);
         g_swap_t    = p.territory;
         g_swap_pt   = pt;
         g_swap_ul   = ul;
-        g_swap_x    = xs[leg];
+        g_swap_x    = xs[x];
+        g_swap_at   = link_at[w];
         g_swap_rc   = -1;
         g_swap_done = false;
         g_fix_readlink_hook = served_swap_members;
-        struct Spoor *q = stalk_err(&p, root, "supt/ln", 7, STALK_OPEN, 0, &ev[leg]);
+        struct Spoor *q = stalk(&p, root, path[w], cross_len(path[w]), STALK_OPEN, 0);
         g_fix_readlink_hook = NULL;
-        swapped[leg] = g_swap_done;
-        src[leg]     = g_swap_rc;
-        qv[leg] = q ? (u64)q->qid.path : (u64)-1;
+        swapped[w][x] = g_swap_done;
+        src[w][x]     = g_swap_rc;
+        const struct Spoor *of = w == 0 ? ur : xs[x];
+        right[w][x] = q && q->qid.path == 49 && q->dc == of->dc && q->devno == of->devno;
         if (q) spoor_clunk(q);
         served_unmount_all(p.territory, pt);
     }
@@ -6250,23 +6358,54 @@ void test_stalk_served_same_session(void) {
     TEST_ASSERT(dc_only && devno_only,
         "premise: the twin's uR differs from uR in its Dev alone, the second "
         "attach's in its devno alone");
-    TEST_ASSERT(mrc[0] == 0 && mrc[1] == 0 && mrc[2] == 0,
-                "union [uL, uR] at supt, each leg");
-    TEST_ASSERT(swapped[0] && swapped[1] && swapped[2] &&
-                src[0] == 0 && src[1] == 0 && src[2] == 0,
-                "the hook replaced the members during every readlink");
-    TEST_EXPECT_EQ(qv[0], (u64)49,
-        "control: the member found again is on the link's session -- the link "
-        "resolves beneath it (uR's secret)");
-    TEST_ASSERT(qv[1] == (u64)-1,
-        "another Dev's member -- remote, holding the name -- is no anchor");
-    TEST_EXPECT_EQ(ev[1], T_E_ACCES, "the refusal is T_E_ACCES");
-    TEST_ASSERT(qv[2] == (u64)-1,
-        "the same Dev's member from another attach -- its own devno, as two "
-        "dev9p sessions differ -- is no anchor");
-    TEST_EXPECT_EQ(ev[2], T_E_ACCES, "the devno refusal is T_E_ACCES");
+    for (int w = 0; w < 2; w++)
+        for (int x = 0; x < 3; x++) {
+            TEST_ASSERT(mrc[w][x] == 0, "union [uL, uR] at supt, each leg");
+            TEST_ASSERT(swapped[w][x] && src[w][x] == 0, "the members were replaced while the link was read");
+        }
+    TEST_ASSERT(right[0][0] && right[1][0], "control: the same member again");
+    TEST_ASSERT(right[0][1] && right[0][2], "a link found through the union: the session it was found in");
+    TEST_ASSERT(right[1][1], "below a directory that is gone: another Dev's member answers, link and file");
+    TEST_ASSERT(right[1][2], "below a directory that is gone: another attach's member answers, link and file");
     TEST_EXPECT_EQ(live_after, live_before,
-                   "the refused and the resolved expansions leak no Spoor");
+                   "no expansion leaks a Spoor");
+}
+
+// A path that starts in a served tree has no crossing before its first link, and the link's
+// anchor is the start itself, which the caller goes on using. A peer that mounts there while
+// the link is read must not leave it marked as a union's own directory: what is mounted there
+// would be hidden from everybody who holds it.
+static void served_mount_on_start(struct Spoor *c) {
+    (void)c;
+    if (g_swap_done) return;
+    g_swap_done = true;
+    g_swap_rc = mount(g_swap_t, g_swap_x, g_swap_pt, MBEFORE);
+}
+void test_stalk_served_start_keeps_its_mounts(void) {
+    struct Proc p;
+    struct Spoor *root = served_setup(&p, false);
+    struct Spoor *srv  = root ? stalk(&p, root, "srv", 3, STALK_WALK, 0) : NULL;
+    struct Spoor *um1  = root ? stalk(&p, root, "um1", 3, STALK_WALK, 0) : NULL;
+    s64 link = 0, later = 0, before = 0;
+    g_swap_done = false; g_swap_rc = -1;
+    if (srv && um1) {
+        g_fix_remote_on = true;
+        before = comes_to(&p, srv, "only1", STALK_WALK);
+        g_swap_t = p.territory; g_swap_pt = srv; g_swap_x = um1;
+        g_fix_readlink_hook = served_mount_on_start;
+        link = comes_to(&p, srv, "ln", STALK_WALK);
+        g_fix_readlink_hook = NULL;
+        later = comes_to(&p, srv, "only1", STALK_WALK);
+        g_fix_remote_on = false;
+    }
+    if (p.territory) territory_unref(p.territory);
+    if (srv)  spoor_clunk(srv);
+    if (um1)  spoor_clunk(um1);
+    if (root) spoor_unref(root);
+    TEST_ASSERT(g_swap_done && g_swap_rc == 0, "um1 was mounted on the start while the link was read");
+    TEST_EXPECT_EQ(before, -(s64)T_E_NOENT, "control: srv has no only1");
+    TEST_EXPECT_EQ(link, 38, "the link leads to srv's own file");
+    TEST_EXPECT_EQ(later, 24, "and what is mounted on the start is found from it");
 }
 
 // =============================================================================
@@ -6600,6 +6739,382 @@ void test_stalk_path_names_in_unions_and_mounts(void) {
     TEST_EXPECT_EQ(x, -(s64)T_E_XDEV, "another device");
     TEST_EXPECT_EQ(xs, -(s64)T_E_XDEV, "another device, before the slash");
     TEST_EXPECT_EQ(x_calls, 0, "and no server was asked");
+}
+
+// What the calls by descriptor answer in a directory, for the names of umpt3, um1 and um2:
+// the qid that is found, the directory that is changed, or a negated errno.
+struct dir_calls { s64 open[4], made, gone[3], kept[2], into; };
+static const char *const g_dir_names[4] = { "only1", "own", "only2", "nosuch" };
+
+static s64 dir_walk(struct Proc *p, u64 dir, const char *name, u64 omode) {
+    s64 fd = sys_walk_open_kname_for_proc(p, dir, name, mut_len(name), omode);
+    struct Handle got = { 0 };
+    if (fd < 0 || handle_get(p, (hidx_t)fd, &got) != 0) return fd < 0 ? fd : -1;
+    s64 at = (s64)((struct Spoor *)got.obj)->qid.path;
+    handle_put(&got);
+    return handle_close(p, (hidx_t)fd) == 0 ? at : -1;
+}
+
+static struct dir_calls dir_ask(struct Proc *p, u64 dir, u64 from) {
+    struct dir_calls r;
+    for (int i = 0; i < 4; i++) r.open[i] = dir_walk(p, dir, g_dir_names[i], SYS_WALK_OPEN_OPATH);
+    fixmade_reset();
+    s64 fd = sys_walk_create_kname_for_proc(p, dir, "newfile", 7, 1 /*OWRITE*/, 0644);
+    r.made = fd < 0 ? fd : (s64)g_fix_create_last_parent;
+    if (fd >= 0) (void)handle_close(p, (hidx_t)fd);
+    fixmade_reset();
+    for (int i = 0; i < 3; i++) {
+        fix_mut_clear();
+        s64 rc = sys_unlink_kname_for_proc(p, dir, g_dir_names[i], mut_len(g_dir_names[i]), 0);
+        r.gone[i] = rc < 0 ? rc : (s64)g_fix_mut.dir;
+    }
+    fix_mut_clear();
+    s64 rc = sys_rename_kname_for_proc(p, dir, "own", 3, dir, "z", 1);
+    r.kept[0] = rc < 0 ? rc : (s64)g_fix_mut.dir;
+    r.kept[1] = rc < 0 ? rc : (s64)g_fix_mut.dir2;
+    fix_mut_clear();
+    rc = sys_rename_kname_for_proc(p, from, "b", 1, dir, "z", 1);
+    r.into = rc < 0 ? rc : (s64)g_fix_mut.dir2;
+    return r;
+}
+
+static bool dir_same(const struct dir_calls *a, const struct dir_calls *b) {
+    const s64 *x = (const s64 *)a, *y = (const s64 *)b;
+    for (u32 i = 0; i < sizeof(*a) / sizeof(*x); i++) if (x[i] != y[i]) return false;
+    return true;
+}
+
+// The calls that take a directory by a descriptor and one name in it meet what is mounted on that
+// directory, as a path from there does: whether the handle was taken before the mount or
+// after it, and for the caller's root as well.
+void test_stalk_by_descriptor_through_mounts(void) {
+    enum { NO = -(int)T_E_NOENT, NOT = -(int)T_E_ACCES };
+    static const struct { const char *why; struct dir_calls want; } state[] = {
+        { "nothing mounted",             { { NO, 35, NO, NO }, 34,  { NO, 34, NO }, { 34, 34 }, 34 } },
+        { "a union, um1 takes creates",  { { 24, 35, 27, NO }, 22,  { 22, 34, 25 }, { 34, 34 }, 22 } },
+        { "a union that takes none",     { { 24, 35, 27, NO }, NOT, { 22, 34, 25 }, { 34, 34 }, NOT } },
+        { "one directory in its place",  { { 24, NO, NO, NO }, 22,  { 22, NO, NO }, { NO, NO }, 22 } },
+        { "all of them gone",            { { NO, 35, NO, NO }, 34,  { NO, 34, NO }, { 34, 34 }, 34 } },
+    };
+    enum { STATES = sizeof(state) / sizeof(state[0]) };
+    const u64 live = spoor_total_allocated() - spoor_total_freed();
+    const char *why = NULL;
+    for (int asroot = 0; asroot < 2 && !why; asroot++) {
+        struct Proc *p = ocp_proc("/");
+        struct Spoor *root = p ? p->territory->root_spoor : NULL;
+        struct Spoor *um1 = p ? stalk(p, root, "um1", 3, STALK_WALK, 0) : NULL;
+        struct Spoor *um2 = p ? stalk(p, root, "um2", 3, STALK_WALK, 0) : NULL;
+        struct Spoor *pt = p ? stalk(p, root, "umpt3", 5, STALK_MOUNT, 0) : NULL;
+        struct Spoor *a = p ? stalk(p, root, "a", 1, STALK_WALK, 0) : NULL;
+        struct Spoor *held = p ? stalk(p, root, "umpt3", 5, STALK_WALK, 0) : NULL;
+        struct Spoor *top = root ? spoor_clone(root) : NULL;
+        if (!um1 || !um2 || !pt || !a || !held || !top) why = "the directories";
+        hidx_t from = why ? -1 : handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, a);
+        if (from >= 0) a = NULL;
+        hidx_t dir = why ? -1 : handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, held);
+        if (dir >= 0) held = NULL;
+        if (!why && (from < 0 || dir < 0)) why = "the handles";
+        if (!why && asroot && territory_chroot(p->territory, pt) != 0) why = "the root";
+        for (int s = 0; s < STATES && !why; s++) {
+            struct Territory *t = p->territory;
+            while (unmount(t, pt) == 0) { }
+            bool ok = true;
+            if (s == 1 || s == 2)
+                ok = mount(t, um1, pt, MBEFORE | (s == 1 ? MCREATE : 0)) == 0 && mount(t, um2, pt, MAFTER) == 0;
+            if (s == 3) ok = mount(t, um1, pt, MREPL) == 0;
+            struct Spoor *now = ok ? stalk(p, top, "umpt3", 5, STALK_WALK, 0) : NULL;
+            hidx_t after = now ? handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, now) : -1;
+            if (now && after < 0) spoor_clunk(now);
+            if (after < 0) { why = "the mounts"; break; }
+            struct dir_calls first = dir_ask(p, asroot ? SYS_WALK_OPEN_FROM_ROOT : (u64)dir, (u64)from);
+            struct dir_calls then  = dir_ask(p, (u64)after, (u64)from);
+            (void)handle_close(p, after);
+            if (!dir_same(&first, &state[s].want) || !dir_same(&then, &state[s].want)) why = state[s].why;
+        }
+        struct Spoor *all[] = { um1, um2, pt, a, held, top };
+        for (int i = 0; i < 6; i++) if (all[i]) spoor_clunk(all[i]);
+        if (p) ocp_teardown(p);
+    }
+    TEST_ASSERT(why == NULL, why);
+    TEST_EXPECT_EQ(spoor_total_allocated() - spoor_total_freed(), live, "no Spoor is left");
+}
+
+// And a remove and a rename, whose directory is found first and the member that has the name afterwards.
+// After each look at the table in turn the peer thread takes the whole union at umpt3 apart, makes one of
+// the mount there with a new first member that takes creates, or mounts another directory in its place.
+// The two directories of a rename are of one moment: a file never goes from the one table's into the
+// other's, and no refusal is the one's for a name that the other does not have.
+static s64 mut_asks(struct Proc *p, u64 dir, u64 from, int what) {
+    s64 rc;
+    fix_mut_clear();
+    switch (what) {
+    case 0:  rc = sys_unlink_kpath_for_proc(p, "/umpt3/shared", 13, 0); break;
+    case 1:  rc = sys_unlink_kname_for_proc(p, dir, "shared", 6, 0); break;
+    case 2:  rc = sys_rename_kpath_for_proc(p, "/umpt3/shared", 13, "/umpt3/z", 8); break;
+    case 3:  rc = sys_rename_kpath_for_proc(p, "/a/b", 4, "/umpt3/z", 8); break;
+    case 4:  rc = sys_rename_kname_for_proc(p, from, "b", 1, dir, "z", 1); break;
+    case 5:  rc = sys_rename_kpath_for_proc(p, "/umpt3/only1", 12, "/umpt3/z", 8); break;
+    case 6:  rc = sys_rename_kname_for_proc(p, dir, "only1", 5, dir, "z", 1); break;
+    default: rc = sys_rename_kpath_for_proc(p, "/umpt3/g/f", 10, "/umpt3/t/z", 10); break;
+    }
+    return rc != 0 ? rc : (s64)(g_fix_mut.dir2 << 8 | g_fix_mut.dir);
+}
+void test_stalk_union_changes_under_a_change(void) {
+    enum { APART, JOINED, OTHER };
+    static const struct { const char *why; s64 was, is; int change; } leg[] = {
+        { "unlink by a path",                  22,            34,            APART },
+        { "unlink by a handle",                22,            34,            APART },
+        { "rename in the union",               22 << 8 | 22,  34 << 8 | 34,  APART },
+        { "rename into it",                    22 << 8 | 1,   34 << 8 | 1,   APART },
+        { "rename into it, by handles",        22 << 8 | 1,   34 << 8 | 1,   APART },
+        { "rename where a union comes",        22 << 8 | 22,  22 << 8 | 22,  JOINED },
+        { "rename where one comes, by handle", 22 << 8 | 22,  22 << 8 | 22,  JOINED },
+        { "rename to where a file comes",      78 << 8 | 77,  -T_E_NOENT,    OTHER },
+    };
+    const u64 live = spoor_total_allocated() - spoor_total_freed();
+    const char *why = NULL;
+    struct Proc *p = ocp_proc("/");
+    struct Spoor *root = p ? p->territory->root_spoor : NULL;
+    struct Spoor *um1 = p ? stalk(p, root, "um1", 3, STALK_WALK, 0) : NULL;
+    struct Spoor *um2 = p ? stalk(p, root, "um2", 3, STALK_WALK, 0) : NULL;
+    struct Spoor *tdir = p ? stalk(p, root, "tdir", 4, STALK_WALK, 0) : NULL;
+    struct Spoor *tfile = p ? stalk(p, root, "tfile", 5, STALK_WALK, 0) : NULL;
+    struct Spoor *pt = p ? stalk(p, root, "umpt3", 5, STALK_MOUNT, 0) : NULL;
+    const char *const taken[2] = { "umpt3", "a" };
+    hidx_t h[2] = { -1, -1 };
+    for (int i = 0; p && i < 2; i++) {
+        struct Spoor *c = stalk(p, root, taken[i], mut_len(taken[i]), STALK_WALK, 0);
+        h[i] = c ? handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, c) : -1;
+        if (c && h[i] < 0) spoor_clunk(c);
+    }
+    if (!um1 || !um2 || !tdir || !tfile || !pt || h[0] < 0 || h[1] < 0) why = "the directories";
+    for (int l = 0; l < (int)(sizeof(leg) / sizeof(leg[0])) && !why; l++) {
+        bool acted = true;
+        for (int at = -1; acted && !why; at++) {
+            struct Territory *t = p->territory;
+            const int change = leg[l].change;
+            while (unmount(t, pt) == 0) { }
+            if (mount(t, change == OTHER ? tdir : um1, pt, MREPL | MCREATE) != 0 ||
+                (change == APART && mount(t, um2, pt, MAFTER) != 0)) { why = "the mounts"; break; }
+            g_peer.t = t; g_peer.pt = pt; g_peer.at = at; g_peer.seen = 0;
+            g_peer.on = change == APART ? NULL : change == JOINED ? um2 : tfile;
+            g_peer.how = change == OTHER ? MREPL : MBEFORE | MCREATE;
+            g_peer.off = change == APART ? 2 : 0;
+            if (at < 0) {
+                if (mut_asks(p, (u64)h[0], (u64)h[1], l) != leg[l].was) why = leg[l].why;
+                peer_acts();
+                if (mut_asks(p, (u64)h[0], (u64)h[1], l) != leg[l].is)  why = leg[l].why;
+                continue;
+            }
+            mount_look_hook_for_test(t, peer_looks);
+            s64 got = mut_asks(p, (u64)h[0], (u64)h[1], l);
+            mount_look_hook_for_test(NULL, NULL);
+            acted = g_peer.seen > at;
+            if (got != leg[l].was && got != leg[l].is) {
+                uart_puts("    leg "); uart_putdec((u64)l); uart_puts(" look "); uart_putdec((u64)at);
+                uart_puts(": "); uart_puthex64((u64)got); uart_puts("\n");
+                why = leg[l].why;
+            }
+            if (at == 0 && !acted) why = "the peer never came";
+            if (at > 60) why = "looks without an end";
+        }
+    }
+    for (int i = 0; i < 2; i++) if (h[i] >= 0) (void)handle_close(p, h[i]);
+    struct Spoor *all[] = { um1, um2, tdir, tfile, pt };
+    for (int i = 0; i < 5; i++) if (all[i]) spoor_clunk(all[i]);
+    if (p) ocp_teardown(p);
+    TEST_ASSERT(why == NULL, why);
+    TEST_EXPECT_EQ(spoor_total_allocated() - spoor_total_freed(), live, "no Spoor is left");
+}
+
+// A directory whose server gives no fid to stand on it, but answers for the names in it (a
+// session that is gone, for the point of a union, whose members are asked and not it). A change by
+// a handle on a union asks nothing of the point. And it acts on the entry that the walk finds: a
+// member that holds the name and gives no fid is the call's failure, never a later member's turn.
+void test_stalk_a_change_takes_what_the_walk_finds(void) {
+    enum { NO = -(int)T_E_NOENT, IO = -(int)T_E_IO };
+    static const struct dir_calls point = { { 24, 35, 27, NO }, 22, { 22, IO, 25 }, { IO, IO }, 22 };
+    static const struct dir_calls first = { { 24, 35, 27, NO }, IO, { IO, 34, 25 }, { 34, 34 }, IO };
+    struct Proc *p = ocp_proc("/");
+    struct Spoor *root = p ? p->territory->root_spoor : NULL;
+    static const char *const names[] = { "um1", "um2", "a", "umpt3", "uR", "srv" };
+    enum { UM1, UM2, A, BEFORE, UR, SRV, NNAMES };
+    struct Spoor *s[NNAMES] = { NULL };
+    bool ok = p != NULL;
+    for (int i = 0; ok && i < NNAMES; i++) ok = (s[i] = stalk(p, root, names[i], mut_len(names[i]), STALK_WALK, 0)) != NULL;
+    struct Spoor *pt = ok ? stalk(p, root, "umpt3", 5, STALK_MOUNT, 0) : NULL;
+    ok = pt && mount(p->territory, s[UM1], pt, MBEFORE | MCREATE) == 0 && mount(p->territory, s[UM2], pt, MAFTER) == 0;
+    struct Spoor *h = ok ? stalk(p, root, "umpt3", 5, STALK_WALK, 0) : NULL;
+    hidx_t on = h ? handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, h) : -1;
+    hidx_t before = ok ? handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, s[BEFORE]) : -1;
+    hidx_t from = ok ? handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, s[A]) : -1;
+    if (h && on < 0) spoor_clunk(h);
+    if (before >= 0) s[BEFORE] = NULL;
+    if (from >= 0) s[A] = NULL;
+    ok = on >= 0 && before >= 0 && from >= 0;
+    struct dir_calls got[4];
+    s64 found = 0, gone = 0, link = 0;
+    int asked = -1;
+    for (int k = 0; ok && k < 4; k++) {
+        g_fix_walk0_fail_qid = k < 2 ? 34 : 22; g_fix_walk0_fail_skip = 0;
+        got[k] = dir_ask(p, (u64)(k & 1 ? on : before), (u64)from);
+    }
+    if (ok) {
+        found = dir_walk(p, (u64)on, "shared", SYS_WALK_OPEN_OPATH);
+        fix_mut_clear();
+        gone  = sys_unlink_kname_for_proc(p, (u64)on, "shared", 6, 0);
+        asked = g_fix_mut.calls;
+        while (unmount(p->territory, pt) == 0) { }
+        ok = mount(p->territory, s[UR], pt, MREPL) == 0 && mount(p->territory, s[SRV], pt, MAFTER) == 0;
+        g_fix_walk0_fail_qid = 48; g_fix_walk0_fail_skip = 0;
+        g_fix_remote_on = true;
+        link = comes_to(p, root, "umpt3/sub/ln2", STALK_WALK);
+        g_fix_remote_on = false;
+    }
+    g_fix_walk0_fail_qid = 0; g_fix_walk0_fail_skip = 0;
+    if (on >= 0) (void)handle_close(p, on);
+    if (before >= 0) (void)handle_close(p, before);
+    if (from >= 0) (void)handle_close(p, from);
+    for (int i = 0; i < NNAMES; i++) if (s[i]) spoor_clunk(s[i]);
+    if (pt) spoor_clunk(pt);
+    if (p) ocp_teardown(p);
+    TEST_ASSERT(ok, "the union at umpt3, a handle on it and one from before");
+    TEST_ASSERT(dir_same(&got[0], &point), "the directory under the union gives no fid: a handle from before it");
+    TEST_ASSERT(dir_same(&got[1], &point), "and a handle on the union");
+    TEST_ASSERT(dir_same(&got[2], &first), "the first member gives none: a handle from before");
+    TEST_ASSERT(dir_same(&got[3], &first), "and a handle on the union");
+    TEST_EXPECT_EQ(found, (s64)23, "the walk finds the first member's `shared`");
+    TEST_EXPECT_EQ(gone, (s64)IO, "and its removal fails with that member");
+    TEST_EXPECT_EQ(asked, 0, "no server was asked to remove another's");
+    TEST_EXPECT_EQ(link, (s64)49, "a served link below such a member is read in its tree");
+}
+
+// A link with something mounted on it is not followed: the mount is what the path leads to. A peer
+// thread unmounts it after each look at the table in turn, and then the path leads through the
+// link: never to the link itself, and never to a refusal because it is no directory.
+void test_stalk_a_link_under_a_mount(void) {
+    enum { NO = -(int)T_E_NOENT, STAT = 101 };
+    static const struct { const char *on, *src, *path; int amode; s64 was, is; } leg[] = {
+        { "lnb",            "xfile", "lnb",            STALK_WALK,                   9,  2 },
+        { "lnb",            "xfile", "lnb",            STALK_OPEN,                   9,  2 },
+        { "lnb",            "xfile", "lnb",            STAT,                         9,  2 },
+        { "lnb",            "xfile", "lnb",            STALK_WALK | STALK_NOFOLLOW,  9,  10 },
+        { "a/deep/lnleaf",  "xfile", "a/deep/lnleaf",  STALK_WALK,                   9,  4 },
+        { "a/deep/lnleaf",  "xfile", "a/deep/lnleaf",  STAT,                         9,  4 },
+        { "lndir",          "um1",   "lndir/leaf",     STALK_WALK,                   NO, 4 },
+        { "lndir",          "um1",   "lndir/only1",    STAT,                         24, NO },
+        // The link is met behind another: with nothing walked before it, and with a prefix.
+        { "lnb",            "xfile", "lnchain",        STALK_WALK,                   9,  2 },
+        { "uR/sub/ln2",     "xfile", "uR/lnsub/ln2",   STALK_WALK,                   9,  49 },
+        // What is mounted there is a link itself. That is the answer, and no reason to begin again.
+        { "lndead",         "lnb",   "lndead",         STALK_WALK,                   10, NO },
+    };
+    const u64 live = spoor_total_allocated() - spoor_total_freed();
+    const char *why = NULL;
+    for (u32 i = 0; i < 2 * sizeof(leg) / sizeof(leg[0]) && !why; i++) {
+        const u32 l = i / 2;
+        bool acted = true;
+        for (int at = -1; acted && !why; at++) {
+            struct Proc p;
+            mkproc_system(&p);
+            p.territory = territory_alloc();
+            struct Spoor *root = i & 1 ? fix_root_nowa() : fix_root();
+            bool ok = root && p.territory;
+            struct Spoor *pt  = ok ? stalk(&p, root, leg[l].on, cross_len(leg[l].on), STALK_MOUNT, 0) : NULL;
+            struct Spoor *src = ok ? stalk(&p, root, leg[l].src, cross_len(leg[l].src), STALK_WALK | STALK_NOFOLLOW, 0) : NULL;
+            if (!pt || !src || mount(p.territory, src, pt, MREPL) != 0) why = "the mount";
+            g_peer.t = p.territory; g_peer.pt = pt; g_peer.on = NULL; g_peer.off = 1; g_peer.at = at; g_peer.seen = 0;
+            for (int turn = 0; turn < (at < 0 ? 2 : 1) && !why; turn++) {
+                if (turn == 1) peer_acts();
+                if (at >= 0) mount_look_hook_for_test(p.territory, peer_looks);
+                s64 got;
+                if (leg[l].amode == STAT) {
+                    struct t_stat st = { 0 };
+                    int e = 0;
+                    got = stalk_stat(&p, root, leg[l].path, cross_len(leg[l].path), 0, &st, &e) == 0 ? (s64)st.qid_path : -(s64)e;
+                } else {
+                    got = comes_to(&p, root, leg[l].path, leg[l].amode);
+                }
+                mount_look_hook_for_test(NULL, NULL);
+                const bool right = at >= 0 ? got == leg[l].was || got == leg[l].is
+                                           : got == (turn ? leg[l].is : leg[l].was);
+                if (!right) {
+                    uart_puts("    leg "); uart_putdec(l); uart_puts(" look "); uart_puthex64((u64)(s64)at);
+                    uart_puts(": "); uart_puthex64((u64)got); uart_puts("\n");
+                    why = leg[l].path;
+                }
+            }
+            if (at >= 0) acted = g_peer.seen > at;
+            if (at == 0 && !acted && !why) why = "the peer never came";
+            if (at > 40) why = "looks without an end";
+            if (pt) spoor_clunk(pt);
+            if (src) spoor_clunk(src);
+            if (p.territory) territory_unref(p.territory);
+            if (root) spoor_unref(root);
+        }
+    }
+    TEST_ASSERT(why == NULL, why);
+    TEST_EXPECT_EQ(spoor_total_allocated() - spoor_total_freed(), live, "no Spoor is left");
+}
+
+// SYS_WALK_OPEN takes one component: no path, no `.` or `..`, no link followed, and its root is
+// the root and not the working directory. It asks its handle for the right to read, a change
+// for the right to write.
+void test_stalk_walk_open_is_one_component(void) {
+    struct Proc *p = ocp_proc("/a");
+    TEST_ASSERT(p != NULL, "proc + cwd=/a");
+    struct Spoor *root = p->territory->root_spoor;
+    static const struct { const char *path; rights_t rights; } take[] = {
+        { ".", RIGHT_READ }, { ".", RIGHT_WRITE }, { "xfile", RIGHT_READ | RIGHT_WRITE }, { "nox", RIGHT_READ },
+    };
+    u64 h[4] = { 0 };
+    bool ok = true;
+    for (int i = 0; i < 4; i++) {
+        struct Spoor *c = stalk(p, root, take[i].path, mut_len(take[i].path), STALK_WALK, 0);
+        hidx_t fd = c ? handle_alloc(p, KOBJ_SPOOR, take[i].rights, c) : -1;
+        if (c && fd < 0) spoor_clunk(c);
+        ok = ok && fd >= 0;
+        h[i] = (u64)fd;
+    }
+    const u64 top = SYS_WALK_OPEN_FROM_ROOT, o = SYS_WALK_OPEN_OPATH;
+    struct { u64 dir; const char *name; u64 omode; s64 want; const char *why; } rows[] = {
+        { top,  "a",      o, 1,  "a name in the root" },
+        { h[0], "a",      o, 1,  "and from a handle on it" },
+        { h[0], "a",      0, 1,  "opened" },
+        { top,  "b",      o, -(s64)T_E_NOENT,  "a name of the working directory is none of the root's" },
+        { top,  "a/b",    o, -(s64)T_E_INVAL,  "a path" },
+        { top,  "/a",     o, -(s64)T_E_INVAL,  "an absolute path" },
+        { top,  ".",      o, -(s64)T_E_INVAL,  "." },
+        { top,  "..",     o, -(s64)T_E_INVAL,  ".." },
+        { top,  "",       o, -(s64)T_E_INVAL,  "no name" },
+        { top,  "lnb",    o, 10, "a link with O_PATH is the link" },
+        { top,  "lnb",    0, -(s64)T_E_LOOP,   "and is not followed without" },
+        { h[1], "a",      o, -(s64)T_E_BADF,   "a handle without the right to read" },
+        { h[2], "a",      o, -(s64)T_E_NOTDIR, "a file as the directory" },
+        { h[3], "sekret", o, -(s64)T_E_ACCES,  "a directory the caller cannot search" },
+        { 9999, "a",      o, -(s64)T_E_BADF,   "no handle" },
+    };
+    enum { ROWS = sizeof(rows) / sizeof(rows[0]) };
+    s64 got[ROWS];
+    for (u32 i = 0; i < ROWS; i++) got[i] = ok ? dir_walk(p, rows[i].dir, rows[i].name, rows[i].omode) : -1;
+    s64 made = ok ? sys_walk_create_kname_for_proc(p, h[0], "newfile", 7, 1, 0644) : -1;
+    s64 un = ok ? sys_unlink_kname_for_proc(p, h[0], "xfile", 5, 0) : -1;
+    s64 rn = ok ? sys_rename_kname_for_proc(p, h[1], "xfile", 5, h[0], "z", 1) : -1;
+    s64 dot = ok ? sys_unlink_kname_for_proc(p, h[1], "..", 2, 0) : -1;
+    fix_mut_clear();
+    s64 file = ok ? sys_unlink_kname_for_proc(p, h[2], "a", 1, 0) : -1;
+    int asked = g_fix_mut.calls;
+    s64 can = ok ? sys_unlink_kname_for_proc(p, h[1], "xfile", 5, 0) : -1;
+    ocp_teardown(p);
+    TEST_ASSERT(ok, "the handles");
+    for (u32 i = 0; i < ROWS; i++) TEST_EXPECT_EQ(got[i], rows[i].want, rows[i].why);
+    TEST_EXPECT_EQ(made, -(s64)T_E_BADF, "a create without the right to write");
+    TEST_EXPECT_EQ(un, -(s64)T_E_BADF, "an unlink");
+    TEST_EXPECT_EQ(rn, -(s64)T_E_BADF, "a rename into such a directory");
+    TEST_EXPECT_EQ(dot, -(s64)T_E_INVAL, "`..` is no entry to remove");
+    TEST_EXPECT_EQ(file, -(s64)T_E_NOTDIR, "nothing is removed from a file");
+    TEST_EXPECT_EQ(asked, 0, "nor is its server asked");
+    TEST_EXPECT_EQ(can, (s64)0, "control: with the right to write it is removed");
 }
 
 // What a path costs the kernel goes back at the end of its call and is no memory of the
@@ -7020,7 +7535,9 @@ void test_stalk_landed_roots(void) {
 // goes on from the crossing it holds and lands on uR's secret (49). The name,
 // /supt/secret, then walks into the replacement: the same uR again (the
 // control), uR on another Dev, or uR from another attach (its own devno) --
-// each with secret at qid path 49.
+// each with secret at qid path 49. The two files differ and the mounts were
+// changed on the way, so the whole path is walked again: what is answered is
+// the replacement's secret, with the name that leads there.
 static struct Spoor *g_lid_x;
 static int  g_lid_rc;
 static bool g_lid_done;
@@ -7047,7 +7564,7 @@ void test_stalk_landed_identity(void) {
     bool dc_only    = ok && nur->dc != ur->dc && nur->devno == ur->devno;
     bool devno_only = ok && sur->dc == ur->dc && sur->devno != ur->devno;
     struct Spoor *xs[3] = { ur, nur, sur };
-    bool named[3] = { false, false, false }, refused[3] = { false, false, false };
+    bool named[3] = { false, false, false }, there[3] = { false, false, false };
     bool swapped[3] = { false, false, false };
     int mrc[3] = { -1, -1, -1 }, src[3] = { -1, -1, -1 };
     g_fix_remote_on = true;
@@ -7066,7 +7583,7 @@ void test_stalk_landed_identity(void) {
         swapped[leg] = g_lid_done;
         src[leg]     = g_lid_rc;
         named[leg]   = q && q->qid.path == 49 && landed_eq(name, nl, "/supt/secret");
-        refused[leg] = !q && e == T_E_INVAL;
+        there[leg]   = q && q->dc == xs[leg]->dc && q->devno == xs[leg]->devno;
         if (q) spoor_clunk(q);
         served_unmount_all(p.territory, pt);
     }
@@ -7090,8 +7607,9 @@ void test_stalk_landed_identity(void) {
                 src[0] == 0 && src[1] == 0 && src[2] == 0,
                 "the hook replaced the mount during every readlink");
     TEST_ASSERT(named[0], "control: the same uR again -- the name walks back to secret");
-    TEST_ASSERT(refused[1], "the name walks into another Dev's secret (same qid path): refused");
-    TEST_ASSERT(refused[2], "the name walks into another attach's secret (same Dev, qid path): refused");
+    TEST_ASSERT(named[1] && named[2] && there[0], "so it does after each of the others");
+    TEST_ASSERT(there[1], "the answer is the other Dev's secret, not uR's (same qid path)");
+    TEST_ASSERT(there[2], "the answer is the other attach's secret, not uR's (same Dev, qid path)");
 }
 
 // The open and create cores on a full table answer EMFILE (operator vote M75;
@@ -7381,35 +7899,35 @@ void test_stalk_union_walk_failure(void) {
     u64 skip_qid = skip ? skip->qid.path : 0u;
     if (skip) spoor_clunk(skip);
     int h_skip = 0;
-    struct Spoor *m0 = stalk_union_member_holding(&p, pt, "shared", &h_skip);
+    struct Spoor *m0 = stalk_union_member_holding(&p, pt, "shared", NULL, &h_skip);
     u64 m0_qid = m0 ? m0->qid.path : 0u;
     if (m0) spoor_clunk(m0);
 
     walk_reason_set("only1", 22, -T_E_IO, 0);
     struct Spoor *q1 = stalk_err(&p, root, "umpt/only1", 10, STALK_OPEN, 0, &e_first);
-    struct Spoor *m1 = stalk_union_member_holding(&p, pt, "only1", &h_fail);
+    struct Spoor *m1 = stalk_union_member_holding(&p, pt, "only1", NULL, &h_fail);
 
     walk_reason_set("nosuch", 25, -T_E_IO, 0);
     struct Spoor *q2 = stalk_err(&p, root, "umpt/nosuch", 11, STALK_OPEN, 0, &e_second);
 
     walk_reason_set("nosuch", 22, -T_E_NOENT, 0);
     struct Spoor *q3 = stalk_err(&p, root, "umpt/nosuch", 11, STALK_OPEN, 0, &e_named);
-    struct Spoor *m4 = stalk_union_member_holding(&p, pt, "nosuch", &h_named);
+    struct Spoor *m4 = stalk_union_member_holding(&p, pt, "nosuch", NULL, &h_named);
 
     g_fix_walk_err2_parent = 25;
     g_fix_walk_err2_rc     = -T_E_IO;
     struct Spoor *q5 = stalk_err(&p, root, "umpt/nosuch", 11, STALK_OPEN, 0, &e_mixed);
-    struct Spoor *m5 = stalk_union_member_holding(&p, pt, "nosuch", &h_mixed);
+    struct Spoor *m5 = stalk_union_member_holding(&p, pt, "nosuch", NULL, &h_mixed);
 
     walk_reason_clear();
     g_fix_walk0_fail = true;
     struct Spoor *q6 = stalk_err(&p, root, "umpt/nosuch", 11, STALK_OPEN, 0, &e_dead);
-    struct Spoor *m6 = stalk_union_member_holding(&p, pt, "nosuch", &h_dead);
+    struct Spoor *m6 = stalk_union_member_holding(&p, pt, "nosuch", NULL, &h_dead);
     g_fix_walk0_fail = false;
 
     g_fix_stat_err_qid = 22;
     struct Spoor *q7 = stalk_err(&p, root, "umpt/nosuch", 11, STALK_OPEN, 0, &e_nostat);
-    struct Spoor *m7 = stalk_union_member_holding(&p, pt, "nosuch", &h_nostat);
+    struct Spoor *m7 = stalk_union_member_holding(&p, pt, "nosuch", NULL, &h_nostat);
     struct Spoor *held_past = stalk_err(&p, root, "umpt/shared", 11, STALK_OPEN, 0, &e_stat_held);
     u64 past_qid = held_past ? held_past->qid.path : 0u;
     if (held_past) spoor_clunk(held_past);
@@ -7422,8 +7940,8 @@ void test_stalk_union_walk_failure(void) {
     bool dedup_missed = stalk_union_has_child(&p, um1, "nosuch", 6);
 
     struct Spoor *q4 = stalk_err(&p, root, "umpt/nosuch", 11, STALK_OPEN, 0, &e_plain);
-    struct Spoor *m2 = stalk_union_member_holding(&p, pt, "nosuch", &h_plain);
-    struct Spoor *m3 = stalk_union_member_holding(&p, pt, "only1", &h_held);
+    struct Spoor *m2 = stalk_union_member_holding(&p, pt, "nosuch", NULL, &h_plain);
+    struct Spoor *m3 = stalk_union_member_holding(&p, pt, "only1", NULL, &h_held);
     bool held = m3 != NULL;
     if (m3) spoor_clunk(m3);
 
@@ -7450,7 +7968,7 @@ void test_stalk_union_walk_failure(void) {
     TEST_EXPECT_EQ(e_mixed, T_E_IO, "a member's ENOENT does not hide the next one's EIO");
     TEST_EXPECT_EQ(h_mixed, T_E_IO, "the member holding a leaf: the same");
     TEST_EXPECT_EQ(e_dead, T_E_NOENT, "a member's root is searched without a clone of it: absent");
-    TEST_EXPECT_EQ(h_dead, T_E_IO, "the member holding a leaf is handed out, so it is cloned: EIO");
+    TEST_EXPECT_EQ(h_dead, 0, "the member holding a leaf: the same, and nothing to report");
     TEST_EXPECT_EQ(e_nostat, T_E_IO, "a member whose stat failed, no other holds it: EIO");
     TEST_EXPECT_EQ(h_nostat, T_E_IO, "the member holding a leaf: the same");
     TEST_EXPECT_EQ(past_qid, (u64)26, "and a later member holding it still answers");
@@ -7655,7 +8173,7 @@ static struct test_dying g_un_thread;
 static void un_dying_holding(void *arg) {
     (void)arg;
     g_fix_walk_calls = 0;
-    g_un_hit   = stalk_union_member_holding(g_un_p, g_un_pt, "shared", &g_un_err);
+    g_un_hit   = stalk_union_member_holding(g_un_p, g_un_pt, "shared", NULL, &g_un_err);
     g_un_walks = g_fix_walk_calls;
 }
 
@@ -7692,7 +8210,7 @@ void test_stalk_union_note_ends_the_search(void) {
 
         g_fix_walk_calls = 0;
         int eh = 0;
-        struct Spoor *h = stalk_union_member_holding(&p, pt, "shared", &eh);
+        struct Spoor *h = stalk_union_member_holding(&p, pt, "shared", NULL, &eh);
         int hw = g_fix_walk_calls;
         t->note_call_unwound = false;                  // what the EL0-return tail clears
         u64 hq = h ? h->qid.path : 0;
@@ -7744,7 +8262,7 @@ void test_stalk_union_note_ends_the_search(void) {
         t->note_call_unwound = false;
         if (x) spoor_clunk(x);
         int e2 = 0;
-        struct Spoor *h2 = stalk_union_member_holding(&p, pt, "only2", &e2);
+        struct Spoor *h2 = stalk_union_member_holding(&p, pt, "only2", NULL, &e2);
         t->note_call_unwound = false;
         if (h2) spoor_clunk(h2);
         // The path walk only searches a member's root, so it stands on the source's own fid
@@ -7781,8 +8299,8 @@ void test_stalk_union_note_ends_the_search(void) {
             TEST_EXPECT_EQ(eo, T_E_INTR, "with EINTR");
             TEST_ASSERT(x == NULL, "the create target's cross failed");
             TEST_EXPECT_EQ(ex, T_E_INTR, "a caught note in the create target's cross answers EINTR");
-            TEST_ASSERT(h2 == NULL && c2 == NULL, "um2 holds only2 but could not be crossed");
-            TEST_EXPECT_EQ(e2, T_E_INTR, "the last member's cross ends the holder search: EINTR");
+            TEST_ASSERT(h2 == NULL && c2 == NULL, "um2 holds only2 but gives no fid");
+            TEST_EXPECT_EQ(e2, T_E_INTR, "um2 holds it, and a caught note ends the clone that is handed out: EINTR");
             TEST_EXPECT_EQ(c2e, T_E_INTR, "and the path walk, where um2 is an opened file: EINTR");
         } else {
             TEST_EXPECT_EQ(hq, (u64)25, "CONTROL: um1 refused on its own: um2 holds shared");
@@ -7810,7 +8328,7 @@ void test_stalk_union_note_ends_the_search(void) {
     walk_reason_set("shared", 22, -T_E_IO, 0);
     int ek = 0;
     g_fix_walk_calls = 0;
-    struct Spoor *hk = stalk_union_member_holding(&p, pt, "shared", &ek);
+    struct Spoor *hk = stalk_union_member_holding(&p, pt, "shared", NULL, &ek);
     int kw = g_fix_walk_calls;
     u64 kq = hk ? hk->qid.path : 0;
     if (hk) spoor_clunk(hk);
@@ -7844,8 +8362,9 @@ void test_stalk_union_note_ends_the_search(void) {
 // union: the member it could not ask may hold the name, and the next member's entry is
 // another file. Each search, the open and the listing end with the reason. The control,
 // one variable away, is a member that is broken (EIO): skipped, and um2 answers. The path
-// walk stands on a member's own fid and asks for no clone, unless the member is an opened
-// file, as um1 is for that row; what it can still be refused there is the Spoor.
+// walk and the search for the member that holds a name stand on a member's own fid and ask for no
+// clone, unless the member is an opened file, as um1 is for that row; what they can still be
+// refused there is the Spoor.
 #define UNS_N 4
 void test_stalk_union_shortage_is_no_hole(void) {
     static const int rcs[UNS_N] = { -T_E_MFILE, -T_E_NFILE, -T_E_NOMEM, -T_E_IO };
@@ -7870,10 +8389,10 @@ void test_stalk_union_shortage_is_no_hole(void) {
     s64 live = -(s64)(spoor_total_allocated() - spoor_total_freed());
     int none_e[4] = { 0 };
     for (u32 k = 0; q && k < 4; k++) {                 // no fixture's word: the Walkqid itself
-        g_walkqid_fail_in   = k == 1 ? 2 : 1;          // the cross's, then the name's
+        g_walkqid_fail_in   = k == 1 ? 2 : 1;          // the name's, then the member's own fid's
         g_walkqid_fail_more = k == 2;                  // a path's name is walked once more
         struct Spoor *c = k < 2
-            ? stalk_union_member_holding(&p, pt, "shared", &none_e[k])
+            ? stalk_union_member_holding(&p, pt, "shared", NULL, &none_e[k])
             : stalk_err(&p, root, "umpt", 4, STALK_OPEN, 0, &none_e[k]);
         g_walkqid_fail_in = g_walkqid_fail_more = 0;
         if (c) { none_e[k] = -1; spoor_clunk(c); }
@@ -7885,7 +8404,7 @@ void test_stalk_union_shortage_is_no_hole(void) {
             g_spoor_fail_in = i;
             struct Spoor *c = k == 0
                 ? stalk_err(&p, root, "umpt/shared", 11, STALK_WALK, 0, &e)
-                : stalk_union_member_holding(&p, pt, "shared", &e);
+                : stalk_union_member_holding(&p, pt, "shared", NULL, &e);
             left = g_spoor_fail_in;                    // not reached: they take fewer
             g_spoor_fail_in = 0;
             const u64 at = c ? c->qid.path : 0;
@@ -7901,10 +8420,10 @@ void test_stalk_union_shortage_is_no_hole(void) {
             walk_e[r][w] = hold_e[r][w] = open_e[r][w] = 0;
             if (w == 0) um1->flag |= COPEN;
             struct Spoor *c = stalk_err(&p, root, "umpt/shared", 11, STALK_WALK, 0, &walk_e[r][w]);
-            um1->flag &= ~COPEN;
             walk_q[r][w] = c ? c->qid.path : 0;
             if (c) spoor_clunk(c);
-            struct Spoor *h = stalk_union_member_holding(&p, pt, "shared", &hold_e[r][w]);
+            struct Spoor *h = stalk_union_member_holding(&p, pt, "shared", NULL, &hold_e[r][w]);
+            um1->flag &= ~COPEN;
             hold_q[r][w] = h ? h->qid.path : 0;
             if (h) spoor_clunk(h);
             walk_reason_clear();
@@ -8122,8 +8641,8 @@ void test_stalk_an_open_union_is_counted(void) {
     p->page_budget  = budget;
     int gone = 0, why = 0;
     while (pt && gone < MEMBERS && unmount(p->territory, pt) == 0) gone++;
-    struct Spoor *m0 = NULL;
-    const bool dissolved = c && stalk_union_dissolved(p, c, &m0, &why);
+    struct Spoor *m0 = c ? stalk_err(p, c, "/", 1, STALK_CREATE, 0, &why) : NULL;
+    const bool dissolved = m0 && !m0->union_snap;
     const u64 at = m0 ? m0->qid.path : 0;
     if (m0) spoor_clunk(m0);
     if (c) spoor_clunk(c);

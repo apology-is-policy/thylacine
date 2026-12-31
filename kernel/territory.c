@@ -244,6 +244,7 @@ static void mount_link(struct Territory *t, struct PgrpMhead *h,
     }
     h->nmembers++;
     t->nmounts++;
+    t->medits++;
 }
 
 // Unlink `m` from the table and from its point. The point stays hashed even
@@ -263,6 +264,7 @@ static void mount_unlink(struct Territory *t, struct PgrpMount *m) {
     m->head  = NULL;
     h->nmembers--;
     t->nmounts--;
+    t->medits++;
 }
 
 // Open a pass over the points: a point is reached in it once its `visit` mark
@@ -355,6 +357,7 @@ static void territory_init_fields(struct Territory *p) {
     p->mfirst     = NULL;
     p->mlast      = NULL;
     p->mvisit     = 0;
+    p->medits     = 0;
     p->root_spoor = NULL;
     spin_lock_init(&p->dot_lock);
     spin_lock_init(&p->ns_lock);   // RW-4 SA-F1: the mount table/binds[]/root_spoor guard
@@ -1508,6 +1511,23 @@ int unmount(struct Territory *territory, struct Spoor *mountpoint) {
     return rc;
 }
 
+#ifdef KERNEL_TESTS
+static void (*g_look_hook)(struct Territory *t);
+static struct Territory *g_look_hook_t;
+void mount_look_hook_for_test(struct Territory *t, void (*fn)(struct Territory *t)) {
+    __atomic_store_n(&g_look_hook, fn, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_look_hook_t, fn ? t : NULL, __ATOMIC_RELEASE);
+}
+// After a look at t's table, with no lock held: where a peer Thread's change comes in between.
+static void mount_looked(struct Territory *t) {
+    if (!t || __atomic_load_n(&g_look_hook_t, __ATOMIC_ACQUIRE) != t) return;
+    void (*fn)(struct Territory *) = __atomic_load_n(&g_look_hook, __ATOMIC_RELAXED);
+    fn(t);
+}
+#else
+static inline void mount_looked(const struct Territory *t) { (void)t; }
+#endif
+
 // mount_lookup -- the `stalk` cross-mount probe (Plan 9 domount). Returns a
 // REF-HELD source of the FIRST member (search order) of the point whose identity
 // matches `probe`'s (dc, devno, qid.path), or NULL. RW-4 SA-F1: the lookup +
@@ -1517,7 +1537,15 @@ int unmount(struct Territory *territory, struct Spoor *mountpoint) {
 // a clone or a loan, which holds the source by a reference of its own).
 struct Spoor *mount_lookup(struct Territory *territory, struct Spoor *probe,
                            u32 *flags_out) {
-    if (flags_out) *flags_out = 0;
+    return mount_first(territory, probe, flags_out, NULL);
+}
+
+// The same, with how many members the point has, told under the same hold: a peer Thread's
+// mount or unmount between two looks would make the first of one set and the number of another.
+struct Spoor *mount_first(struct Territory *territory, struct Spoor *probe,
+                          u32 *flags_out, u32 *members_out) {
+    if (flags_out)   *flags_out = 0;
+    if (members_out) *members_out = 0;
     if (!territory)                    return NULL;
     if (territory->magic != PGRP_MAGIC) extinction("mount_lookup on corrupted Territory");
     if (!probe)                        return NULL;
@@ -1533,18 +1561,16 @@ struct Spoor *mount_lookup(struct Territory *territory, struct Spoor *probe,
         // VIVARIUM section 13: hand back the entry's flags under the same
         // lock, so the resolver can see MPHENO_LINUX on the mount it crosses
         // without a second lookup (and without racing an unmount).
-        if (flags_out) *flags_out = h->first->flags;
+        if (flags_out)   *flags_out = h->first->flags;
+        if (members_out) *members_out = h->nmembers;
     }
     spin_unlock(&territory->ns_lock);
+    mount_looked(territory);
     return src;
 }
 
-// mount_member_at (UM) -- the ordered union iterator. Returns a REF-HELD source
-// of the `index`-th member of the point whose identity matches `probe`, in its
-// declared search order, or NULL when `index` is past the last member. Same
-// atomic ns_lock discipline as mount_lookup. The resolver iterates index
-// 0,1,2,... trying the next component in each member and stopping at the first
-// that resolves it. THE CALLER MUST spoor_clunk the returned Spoor.
+#ifdef KERNEL_TESTS
+// The `index`-th member of the point, in search order, for a test to look at.
 struct Spoor *mount_member_at(struct Territory *territory, struct Spoor *probe,
                               int index, u32 *flags_out) {
     if (flags_out) *flags_out = 0;
@@ -1568,19 +1594,15 @@ struct Spoor *mount_member_at(struct Territory *territory, struct Spoor *probe,
     spin_unlock(&territory->ns_lock);
     return src;
 }
+#endif
 
 // mount_members_snapshot (UM, union mounts): capture EVERY member of the union
 // at `probe` in ONE ns_lock hold -- each source ref-held, its flags recorded,
 // in declared search order -- when they fit in `max`; otherwise capture nothing
 // and return the count, so the caller can retry with room for it. Returns the
 // member count (0 if `probe` is not a mount point). THE CALLER MUST spoor_clunk
-// every returned Spoor. This is the atomic form of iterating
-// mount_member_at(0),(1),...: those take the lock once PER index, so a
-// concurrent unmount can shift the member set between calls (UM-7 F4 -- an
-// index-based re-derivation then crosses a DIFFERENT member than it
-// inspected). A single-hold snapshot closes that window for any operation over
-// the WHOLE union (the readdir member snapshot at open; the resolver's union
-// walk).
+// every returned Spoor. One hold, since a concurrent unmount shifts the set between two
+// (UM-7 F4 -- an index then names a DIFFERENT member than the one inspected).
 int mount_members_snapshot(struct Territory *territory, struct Spoor *probe,
                            struct Spoor **out, u32 *flags_out, int max) {
     if (!territory)                    return 0;
@@ -1604,6 +1626,7 @@ int mount_members_snapshot(struct Territory *territory, struct Spoor *probe,
         }
     }
     spin_unlock(&territory->ns_lock);
+    mount_looked(territory);
     return n;
 }
 
@@ -1617,7 +1640,17 @@ bool mount_is_point_id(struct Territory *territory, int dc, u64 devno,
     spin_lock(&territory->ns_lock);
     bool hit = mhead_find(territory, dc, devno, qid_path) != NULL;
     spin_unlock(&territory->ns_lock);
+    mount_looked(territory);
     return hit;
+}
+
+u32 territory_mount_edits(struct Territory *territory) {
+    if (!territory)                    return 0;
+    if (territory->magic != PGRP_MAGIC) extinction("territory_mount_edits on corrupted Territory");
+    spin_lock(&territory->ns_lock);
+    u32 n = territory->medits;
+    spin_unlock(&territory->ns_lock);
+    return n;
 }
 
 int mount_source_replace(struct Territory *territory, struct Spoor *old, struct Spoor *now) {
@@ -1647,6 +1680,7 @@ int mount_source_replace(struct Territory *territory, struct Spoor *old, struct 
         m->source = now;
         swapped++;
     }
+    if (swapped) territory->medits++;
     spin_unlock(&territory->ns_lock);
     while (swapped--) spoor_clunk(old);         // never the last: the caller holds one
     return rc;

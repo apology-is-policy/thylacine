@@ -606,7 +606,7 @@ on loose+cacheable plain files.
 
 `dev9p_open` resets and records `open_errno` on the unpublished walked
 Spoor. `dev9p_open_errno` returns a server errno in [-4095,-2], otherwise the
-unspecified sentinel. Both `SYS_WALK_OPEN` and stalk read it before failure
+unspecified sentinel. stalk reads it before failure
 cleanup clunks the private state; netd's ENOMEM admission refusal therefore
 reaches callers as ENOMEM. Success clears the previous failure. Non-9P devices
 keep their generic EIO fallback. The pointer-returning `Dev.open` interface
