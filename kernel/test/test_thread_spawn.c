@@ -1820,17 +1820,17 @@ static void tkc_entry(void *arg) {
     struct Proc *A = proc_alloc();
     g_tkc_made = A && !proc_resource_exempt(A) && proc_resource_exempt(S);
     if (!g_tkc_made) exits("setup");
-    const u32 c0 = capacity_pool_charged();
+    const u32 c0 = noisy_pool_charged();
     struct Thread *a = thread_create_with_arg(A, c0_never_entry, NULL);
-    g_tkc_user = capacity_pool_charged() - c0;
+    g_tkc_user = noisy_pool_charged() - c0;
     struct Thread *b = thread_alloc_user(A, C0_USER_ENTRY, C0_USER_SP, 0, 0);
-    g_tkc_alloc_user = capacity_pool_charged() - c0;
+    g_tkc_alloc_user = noisy_pool_charged() - c0;
     struct Thread *k = test_kthread_create_with_arg(c0_never_entry, NULL);
-    g_tkc_kproc = capacity_pool_charged() - c0;
+    g_tkc_kproc = noisy_pool_charged() - c0;
     struct Thread *x = thread_create_with_arg(S, c0_never_entry, NULL);
-    g_tkc_exempt = capacity_pool_charged() - c0;
+    g_tkc_exempt = noisy_pool_charged() - c0;
     struct Thread *f = test_kthread_create_for(A, c0_never_entry, NULL);
-    g_tkc_for = capacity_pool_charged() - c0;
+    g_tkc_for = noisy_pool_charged() - c0;
     g_tkc_pages_user   = a ? a->pool_pages : 0xFFu;
     g_tkc_pages_kproc  = k ? k->pool_pages : 0xFFu;
     g_tkc_pages_for    = f ? f->pool_pages : 0xFFu;
@@ -1840,7 +1840,7 @@ static void tkc_entry(void *arg) {
     if (k) thread_free(k);
     if (x) thread_free(x);
     if (f) thread_free(f);
-    g_tkc_back = capacity_pool_charged() - c0;
+    g_tkc_back = noisy_pool_charged() - c0;
     A->state = PROC_STATE_ZOMBIE;
     proc_free(A);
     exits("ok");
@@ -1890,7 +1890,7 @@ static void tpr_entry(void *arg) {
     if (!g_tpr_made) exits("setup");
     const u32 T    = THREAD_POOL_PAGES;
     const u32 pool = capacity_pool_pages();
-    const u32 room = pool - capacity_pool_charged();
+    const u32 room = pool - noisy_pool_charged();
     if (room <= T) {
         A->state = PROC_STATE_ZOMBIE;
         proc_free(A);
@@ -1899,7 +1899,7 @@ static void tpr_entry(void *arg) {
     // One page short of a thread machine-wide.
     const u32 park = room - (T - 1u);
     capacity_pool_park_for_test(park);
-    g_tpr_edge = capacity_pool_charged();
+    g_tpr_edge = noisy_pool_charged();
     const u64 told = A->account->refused;
     struct Thread *a = thread_create_with_arg(A, c0_never_entry, NULL);
     struct Thread *b = thread_alloc_user(A, C0_USER_ENTRY, C0_USER_SP, 0, 0);
@@ -1907,22 +1907,22 @@ static void tpr_entry(void *arg) {
     g_tpr_user_refused  = a == NULL;
     g_tpr_alloc_refused = b == NULL;
     g_tpr_for_refused   = f == NULL;
-    g_tpr_after_refusals = capacity_pool_charged();
+    g_tpr_after_refusals = noisy_pool_charged();
     g_tpr_told = A->account->refused - told;
     struct Thread *x = thread_create_with_arg(S, c0_never_entry, NULL);
     g_tpr_exempt_made = x != NULL;
-    g_tpr_exempt = capacity_pool_charged();
+    g_tpr_exempt = noisy_pool_charged();
     if (x) thread_free(x);
     struct Thread *k = test_kthread_create_with_arg(c0_never_entry, NULL);
     g_tpr_kproc_made = k != NULL;
-    g_tpr_kproc = capacity_pool_charged();
+    g_tpr_kproc = noisy_pool_charged();
     if (k) thread_free(k);
     // The control one page away: with exactly a thread's room, A is served,
     // so the refusals above were the pool's edge and nothing else.
     capacity_pool_unpark_for_test(1u);
     struct Thread *e = thread_create_with_arg(A, c0_never_entry, NULL);
     g_tpr_edge_made = e != NULL;
-    g_tpr_at_edge   = capacity_pool_charged();
+    g_tpr_at_edge   = noisy_pool_charged();
     struct Thread *g = thread_create_with_arg(A, c0_never_entry, NULL);
     g_tpr_full_refused = g == NULL;
     if (g) thread_free(g);
@@ -1944,7 +1944,7 @@ void test_thread_pool_refuses_users_keeps_tcb(void) {
     g_tpr_edge = g_tpr_after_refusals = g_tpr_exempt = g_tpr_kproc = g_tpr_at_edge = 0;
     g_tpr_made = g_tpr_user_refused = g_tpr_alloc_refused = g_tpr_for_refused = false;
     g_tpr_exempt_made = g_tpr_kproc_made = g_tpr_edge_made = g_tpr_full_refused = false;
-    const u32 c0 = capacity_pool_charged();
+    const u32 c0 = noisy_pool_charged();
     int child_pid = rfork(RFPROC, tpr_entry, NULL);
     TEST_ASSERT(child_pid > 0, "rfork failed");
     int status = -1;
@@ -1966,7 +1966,7 @@ void test_thread_pool_refuses_users_keeps_tcb(void) {
     TEST_ASSERT(g_tpr_edge_made, "with a thread's room, the user Proc is served");
     TEST_EXPECT_EQ(g_tpr_at_edge, pool, "taking the pool to full");
     TEST_ASSERT(g_tpr_full_refused, "and the next one is refused");
-    TEST_EXPECT_EQ(capacity_pool_charged(), c0, "everything returned, the park included");
+    TEST_EXPECT_EQ(noisy_pool_charged(), c0, "everything returned, the park included");
 }
 
 // ---------------------------------------------------------------------------

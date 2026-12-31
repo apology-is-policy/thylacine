@@ -36,14 +36,14 @@ void test_account_rounded_block_charges_its_whole_order(void) {
     struct MemoryAccount *leaf = account_child(parent);
     TEST_ASSERT(leaf != NULL, "a child of that");
     u64 root0 = alloc_of(root);
-    u32 pool0 = capacity_pool_charged();
+    u32 pool0 = test_pool_own();
 
     struct page *p = alloc_user_pages_for(leaf, 3, KP_ZERO, false);
     TEST_ASSERT(p != NULL, "an order 3 block");
     TEST_EXPECT_EQ(alloc_of(leaf), 8u, "the sponsor pays for the whole block");
     TEST_EXPECT_EQ(alloc_of(parent), 8u, "so does its parent");
     TEST_EXPECT_EQ(alloc_of(root), root0 + 8u, "and the root");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + 8u, "the pool moves by the same pages");
+    TEST_EXPECT_EQ(test_pool_own(), pool0 + 8u, "the pool moves by the same pages");
     TEST_ASSERT(p->flags & PG_SPONSORED, "the head page names its sponsor");
     TEST_ASSERT(p->holder.sponsor == leaf, "and it is the one asked for");
 
@@ -51,7 +51,7 @@ void test_account_rounded_block_charges_its_whole_order(void) {
     TEST_EXPECT_EQ(alloc_of(leaf), 0u, "the free refunds the sponsor");
     TEST_EXPECT_EQ(alloc_of(parent), 0u, "and its parent");
     TEST_EXPECT_EQ(alloc_of(root), root0, "and the root");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "and the pool");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "and the pool");
     account_unref(leaf);
     account_unref(parent);
 }
@@ -106,7 +106,7 @@ void test_account_refused_allocation_leaves_the_ledger(void) {
     TEST_ASSERT(a != NULL, "an account");
     // A full pool reclaims idle images before it refuses, which would move this point.
     (void)image_cache_evict_idle_for_test();
-    u32 pool0 = capacity_pool_charged();
+    u32 pool0 = noisy_pool_charged();
 
     struct page *p = alloc_user_pages_for(a, MAX_ORDER + 1u, KP_ZERO, false);
     TEST_ASSERT(p == NULL, "past the largest block");
@@ -243,12 +243,12 @@ void test_account_fork_keeps_the_account(void) {
 void test_account_dma_charges_whole_blocks_outside_the_pool(void) {
     struct MemoryAccount *root = account_root();
     u64 root0 = alloc_of(root);
-    u32 pool0 = capacity_pool_charged();
+    u32 pool0 = test_pool_own();
     struct KObj_DMA *k = test_paid_buffer(3 * PAGE_SIZE);
     TEST_ASSERT(k != NULL, "three pages of DMA");
     TEST_EXPECT_EQ(k->blk[0].order, 2u, "rounded up to a block of four");
     TEST_EXPECT_EQ(alloc_of(root), root0 + 4u, "the ledger pays for four");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "and the pool still sees none");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "and the pool still sees none");
     TEST_ASSERT(k->blk[0].pages->holder.sponsor == root, "the caller's account sponsors it");
     kobj_dma_unref(k);
     TEST_EXPECT_EQ(alloc_of(root), root0, "the free refunds the four");
@@ -288,9 +288,9 @@ void test_account_thread_charges_meta_to_its_payer(void) {
 // counts only when the pool held still across it.
 static bool ledger_settled(u64 *ledger, u32 *pool) {
     for (u32 tries = 0; tries < 1000u; tries++) {
-        *pool = capacity_pool_charged();
+        *pool = noisy_pool_charged();
         *ledger = account_pool_share();
-        if (*ledger == *pool && capacity_pool_charged() == *pool) return true;
+        if (*ledger == *pool && noisy_pool_charged() == *pool) return true;
         sched();
     }
     return false;
@@ -344,13 +344,13 @@ void test_account_blocks_that_exist_are_the_ledger(void) {
     for (u32 tries = 0; b && k && !steady && tries < 64u; tries++) {
         alloc = alloc_of(account_root());
         meta = meta_of(account_root());
-        charged = capacity_pool_charged();
+        charged = noisy_pool_charged();
         sponsored = phys_block_pages_for_test(PG_SPONSORED);
         pooled = phys_block_pages_for_test(PG_USER);
         spare = capacity_pool_spare();
         cached = phys_block_pages_for_test(PG_SPARE) + image_cache_idle_pages_for_test();
         steady = alloc == alloc_of(account_root()) && meta == meta_of(account_root()) &&
-                 charged == capacity_pool_charged() && spare == capacity_pool_spare();
+                 charged == noisy_pool_charged() && spare == capacity_pool_spare();
         if (!steady) sched();
     }
     if (k) kobj_dma_unref(k);
@@ -549,13 +549,13 @@ void test_account_child_costs_its_parent_meta(void) {
     struct MemoryAccount *parent = account_child(account_root());
     TEST_ASSERT(parent != NULL, "a parent");
     u64 root0 = meta_of(account_root());
-    u32 pool0 = capacity_pool_charged();
+    u32 pool0 = test_pool_own();
 
     struct MemoryAccount *c = account_child(parent);
     TEST_ASSERT(c != NULL, "a child");
     TEST_EXPECT_EQ(meta_of(parent), 1u, "the child costs its parent a page");
     TEST_EXPECT_EQ(meta_of(account_root()), root0 + 1u, "and the chain above it");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + 1u, "and the pool that page");
+    TEST_EXPECT_EQ(test_pool_own(), pool0 + 1u, "and the pool that page");
     TEST_EXPECT_EQ(meta_of(c), 0u, "and itself nothing");
 
     struct MemoryAccount *g = account_child(c);
@@ -568,11 +568,11 @@ void test_account_child_costs_its_parent_meta(void) {
     account_unref(c);
     TEST_EXPECT_EQ(meta_of(parent), 0u, "the child's last reference too");
     TEST_EXPECT_EQ(meta_of(account_root()), root0, "the root is back");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "and so is the pool");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "and so is the pool");
 
     // The bound on breadth is the pool's, so a full pool refuses and charges nothing.
     (void)image_cache_evict_idle_for_test();
-    u32 room = capacity_pool_pages() - capacity_pool_charged();
+    u32 room = capacity_pool_pages() - test_pool_own();
     capacity_pool_park_for_test(room);
     u64 told = parent->refused;
     struct MemoryAccount *refused = account_child_as(parent, false);
@@ -811,7 +811,7 @@ void test_account_query_stops_at_the_nearest_limit(void) {
         // show below that limit.
         limits_ram(lim, 64u * page);
         if (rc_parent == 0) rc_parent = account_set_limits(parent, lim);
-        capacity_pool_park_for_test((u32)pool_pages - capacity_pool_charged() - 1u);
+        capacity_pool_park_for_test((u32)pool_pages - noisy_pool_charged() - 1u);
         account_query_fill(open, &at_parent);
         account_query_fill(uncle, &at_root);
     } while (!test_pool_back() && ++tries < TEST_POOL_TRIES);

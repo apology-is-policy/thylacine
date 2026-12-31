@@ -10008,7 +10008,7 @@ static struct mw_seen mw_wait(struct mw_leg leg) {
     r.ran = test_dying_start(&g_dy, mw_run, NULL, /*dead_now=*/false);
     TEST_YIELD_UNTIL_SOFT(!r.ran || __atomic_load_n(&g_mw.there, __ATOMIC_ACQUIRE));
     (void)image_cache_evict_idle_for_test();
-    u32 park = leg.limited ? 0u : capacity_pool_pages() - capacity_pool_charged();
+    u32 park = leg.limited ? 0u : capacity_pool_pages() - noisy_pool_charged();
     capacity_pool_park_for_test(park);
     if (leg.fids) {
         spin_lock(&fx_client()->lock);
@@ -10266,7 +10266,7 @@ void test_9p_client_slot_waiters_pass_once(void) {
     bool ran1 = ran0 && test_dying_start(&g_dyx, crowd_walk, (void *)1ul, /*dead_now=*/false);
     TEST_YIELD_UNTIL_SOFT(!ran1 || __atomic_load_n(&g_cw_there, __ATOMIC_ACQUIRE) == 2u);
     (void)image_cache_evict_idle_for_test();
-    u32 park = capacity_pool_pages() - capacity_pool_charged();
+    u32 park = capacity_pool_pages() - noisy_pool_charged();
     capacity_pool_park_for_test(park);
     spin_lock(&c->lock);
     u32 held = (u32)p9_session_fill_fids_for_test(&c->session, P9_FID_CHUNK);
@@ -10303,7 +10303,7 @@ void test_9p_client_refused_submit_reads_first(void) {
     TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
     p9_session_use_pool(&fx_client()->session, NULL, NULL, 0);
     (void)image_cache_evict_idle_for_test();
-    u32 park = capacity_pool_pages() - capacity_pool_charged();
+    u32 park = capacity_pool_pages() - noisy_pool_charged();
     capacity_pool_park_for_test(park);
     u32 root = 0, sent = 0, answered = 0;
     int rc[2] = { 1, 1 };
@@ -10347,7 +10347,7 @@ void test_9p_client_parked_ops_in_a_full_pool(void) {
     TEST_EXPECT_EQ(dy_client_open(), 0, "client over mq");
     p9_client_use_pool(fx_client(), NULL);
     (void)image_cache_evict_idle_for_test();
-    u32 park = capacity_pool_pages() - capacity_pool_charged();
+    u32 park = capacity_pool_pages() - noisy_pool_charged();
     capacity_pool_park_for_test(park);
     g_rec_hold = P9_TGETATTR;                  // the server defers every Tgetattr
     u32 root = 0, sent = 0, fid = P9_NOFID;
@@ -10397,7 +10397,7 @@ void test_9p_client_async_growth_under_a_lock(void) {
     for (u64 i = 0; i < 16; i++)
         larder_page_install(&cache, larder_gen_snapshot(&cache), 7, i, 1, bytes, LARDER_PAGE_SIZE);
     (void)image_cache_evict_idle_for_test();
-    u32 cached = cache.page_bufs, park = capacity_pool_pages() - capacity_pool_charged();
+    u32 cached = cache.page_bufs, park = capacity_pool_pages() - noisy_pool_charged();
     capacity_pool_park_for_test(park);
     g_rec_hold = P9_TGETATTR;                  // the server defers every Tgetattr
     u32 fid = 0, sent = 0;
@@ -10468,7 +10468,7 @@ void test_9p_client_a_late_piece_under_a_limit(void) {
         g_lp.calls = 0u;
         g_lp.gave  = false;
         g_lp.lack  = brought[leg];
-        g_lp.park  = capacity_pool_pages() - capacity_pool_charged();
+        g_lp.park  = capacity_pool_pages() - noisy_pool_charged();
         capacity_reclaim_only_for_test(late_piece_peer);
         capacity_pool_park_for_test(g_lp.park);
         int walk = p9_client_walk_one(fx_client(), 0, &fid, (const u8 *)"w", 1, NULL);

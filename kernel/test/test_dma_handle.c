@@ -507,7 +507,7 @@ void test_dma_plan_is_what_an_object_takes(void) {
     TEST_ASSERT(a && m, "an account and a program");
     struct voucher_list l = { 0 };
     const char *error = NULL;
-    const u32 pool = capacity_pool_charged();
+    const u32 pool = test_pool_own();
     for (u32 i = 0; !error && i < 2u * sizeof(sizes) / sizeof(sizes[0]); i++) {
         u64 size = sizes[i / 2u], id = 0, left = 0, pages = kobj_dma_plan_pages(size);
         struct funding f = { 0 };
@@ -524,14 +524,14 @@ void test_dma_plan_is_what_an_object_takes(void) {
             if (!error && (f.pages != 0u || account_used(a, CLASS_ALLOC) != pages)) error = "all of it spent";
             for (u32 b = 0; !error && b < k->nblk; b++)
                 if (!(k->blk[b].pages->flags & PG_USER))                 error = "on blocks that are the pool's now";
-            if (!error && capacity_pool_charged() != pool + pages)       error = "which counts each page once";
+            if (!error && test_pool_own() != pool + pages)       error = "which counts each page once";
         }
         funding_end(&f, &l);
         (void)voucher_close(&l, id, a);
         if (k) kobj_dma_unref(k);
         if (!error && (account_used(a, CLASS_ALLOC) != 0u || account_reserved_for_test(a, CLASS_ALLOC) != 0u))
             error = "and it goes back with the object";
-        if (!error && capacity_pool_charged() != pool) error = "to the pool as well";
+        if (!error && test_pool_own() != pool) error = "to the pool as well";
     }
     voucher_list_close(&l);
     voucher_maker_unref(m);
@@ -847,20 +847,20 @@ static u32 skein_no_reclaim(u32 npages) { (void)npages; return 0; }
 static const char *gpu_buffer_asks(u32 *parked) {
     const u64 size = SKEIN_BLOCK + PAGE_SIZE;            // two blocks
     const u32 plan = (u32)kobj_dma_plan_pages(size);
-    const u32 pool = capacity_pool_charged();
+    const u32 pool = noisy_pool_charged();
     const u64 outside = account_unpooled();
     int err = 0;
     for (u32 leg = 0; leg < 4u; leg++) {                 // short by a page; its second block fails; it fits; pixels
         *parked = capacity_pool_pages() - pool - plan + (leg == 0 || leg == 3u);
         capacity_pool_park_for_test(*parked);
-        const u32 before = capacity_pool_charged();
+        const u32 before = noisy_pool_charged();
         if (leg == 1u) (void)hw_create_fault_arm_for_test(HW_FAULT_OOM_LATER, current_thread()->proc);
         struct KObj_DMA *k = leg == 3u ? kobj_dma_create_weave(size, &err) : kobj_dma_create_gpu_bo(size, &err);
         const bool spent = leg == 1u && !hw_create_fault_arm_for_test(HW_FAULT_OOM_LATER, NULL);
-        const u32 took = capacity_pool_charged() - before;
+        const u32 took = noisy_pool_charged() - before;
         const u64 out  = account_unpooled() - outside;
         if (k) kobj_dma_unref(k);
-        const bool back = capacity_pool_charged() == before && account_unpooled() == outside;
+        const bool back = noisy_pool_charged() == before && account_unpooled() == outside;
         capacity_pool_unpark_for_test(*parked);
         *parked = 0;
         if (leg < 2u) {
@@ -873,7 +873,7 @@ static const char *gpu_buffer_asks(u32 *parked) {
         if (out != (leg == 3u ? plan : 0u)) return "outside the pool are the pixels alone";
         if (!back) return "and all of it goes back";
     }
-    return capacity_pool_charged() == pool ? NULL : "the pool is as it was";
+    return noisy_pool_charged() == pool ? NULL : "the pool is as it was";
 }
 void test_skein_gpu_buffer_asks_the_pool(void) {
     u32 parked = 0;

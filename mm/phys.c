@@ -197,6 +197,17 @@ void capacity_init(void) {
 u32 capacity_pool_pages(void)    { return g_user_pool_pages; }
 u32 capacity_reserve_pages(void) { return g_user_reserve_pages; }
 u32 capacity_pool_charged(void)  { return (u32)pool_now(); }
+#ifdef KERNEL_TESTS
+static bool g_noise_up;
+void capacity_noise_end_for_test(void) { if (g_noise_up) (void)__atomic_fetch_sub(&g_user_pool, 1u, __ATOMIC_ACQ_REL); g_noise_up = false; }
+u32 noisy_pool_charged(void) {
+    if (g_noise_up) (void)__atomic_fetch_sub(&g_user_pool, 1u, __ATOMIC_ACQ_REL);
+    else            (void)__atomic_fetch_add(&g_user_pool, 1u, __ATOMIC_ACQ_REL);
+    g_noise_up = !g_noise_up;
+    (void)__atomic_fetch_add(&g_alone.beside, 1u, __ATOMIC_ACQ_REL);
+    return (u32)pool_now();
+}
+#endif
 u32 capacity_pool_taken(void)    { return (u32)pressure_less_spare(pool_now()); }
 void capacity_pool_counts(u32 *charged, u32 *spare) {
     const u64 word = pool_now();

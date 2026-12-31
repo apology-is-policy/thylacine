@@ -55,7 +55,7 @@ static u32 jit_pages(struct Proc *p) {
 
 // The user pool's charge, less this space's page tables (the same reason).
 static u32 jit_pool(struct Proc *p) {
-    return capacity_pool_charged() - p->as->pgtable_pages;
+    return noisy_pool_charged() - p->as->pgtable_pages;
 }
 
 // The page a code region's slot holds, or NULL while it is uncommitted.

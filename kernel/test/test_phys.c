@@ -476,7 +476,7 @@ void test_phys_idle_memory_goes_for_a_block(void) {
     capacity_reclaim_only_for_test(idle_gives);
     struct page *held = alloc_pages(STOCKED, 0);
     struct page *all = test_hoard(STOCKED);
-    u32 charged = capacity_pool_charged();
+    u32 charged = noisy_pool_charged();
 
     g_idle_block = held;
     g_idle_asked = 0;
@@ -486,10 +486,10 @@ void test_phys_idle_memory_goes_for_a_block(void) {
     unsigned without = g_idle_asked;
     struct page *user = alloc_user_pages(STOCKED, 0, false);
     unsigned user_asked = g_idle_asked;
-    u32 user_charged = capacity_pool_charged() - charged;
+    u32 user_charged = noisy_pool_charged() - charged;
     struct page *more = alloc_user_pages(STOCKED, 0, false);
     unsigned more_asked = g_idle_asked;
-    u32 more_charged = capacity_pool_charged() - charged;
+    u32 more_charged = noisy_pool_charged() - charged;
 
     g_idle_block = user;
     struct page *tcb = alloc_user_pages(STOCKED, 0, true);
@@ -813,7 +813,7 @@ static void searches(void *arg) {
         if (p) free_pages(p, STOCKED);
         test_hoard_back(all);
     } else {
-        capacity_pool_park_for_test(capacity_pool_pages() - capacity_pool_charged());
+        capacity_pool_park_for_test(capacity_pool_pages() - noisy_pool_charged());
         if (capacity_charge(1, false)) capacity_uncharge(1);
         (void)capacity_pool_unpark_all_for_test();
     }
@@ -872,7 +872,7 @@ void test_phys_who_finds_nothing_waits(void) {
     struct Thread *t = test_kthread_create_with_arg(asks_beside, NULL);
     TEST_ASSERT(t, "no thread to ask beside");
     capacity_reclaim_step_for_test(a_step_that_takes_long);
-    capacity_pool_park_for_test(capacity_pool_pages() - capacity_pool_charged());
+    capacity_pool_park_for_test(capacity_pool_pages() - noisy_pool_charged());
     const unsigned cpu = (smp_cpu_idx_self() + 1u) % smp_cpu_count();
     ready_on(cpu, t);
     (void)gic_send_ipi(cpu, IPI_RESCHED);

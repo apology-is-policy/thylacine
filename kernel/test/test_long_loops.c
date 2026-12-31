@@ -2538,7 +2538,7 @@ void test_long_loops_dying_file_map(void) {
 static u32  g_ll_spare;
 static bool g_ll_had;
 static void ll_asks_for_the_spare(void) {
-    const u32 full = capacity_pool_pages() - capacity_pool_charged();
+    const u32 full = capacity_pool_pages() - noisy_pool_charged();
     capacity_pool_park_for_test(full);
     g_ll_spare = capacity_pool_spare();
     g_ll_had   = capacity_charge(g_ll_spare, false);

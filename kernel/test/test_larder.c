@@ -1006,21 +1006,21 @@ static struct one_each fill_one_each(void) {
 void test_larder_a_users_is_user_memory(void) {
     larder_reset();
     larder_use_pool(&g_larder);
-    u32 was = capacity_pool_charged();
+    u32 was = noisy_pool_charged();
     struct one_each user = fill_one_each();
-    u32 took = capacity_pool_charged() - was;
+    u32 took = noisy_pool_charged() - was;
     larder_destroy(&g_larder);
-    u32 left = capacity_pool_charged() - was;
+    u32 left = noisy_pool_charged() - was;
 
     larder_init(&g_larder);
     larder_use_pool(&g_larder);
     u32 park = capacity_pool_pages() - was;
     capacity_pool_park_for_test(park);
     struct one_each full = fill_one_each();
-    u32 over = capacity_pool_charged() - was - park;
+    u32 over = noisy_pool_charged() - was - park;
     larder_reset();
     struct one_each system = fill_one_each();
-    u32 pool = capacity_pool_charged() - was - park;
+    u32 pool = noisy_pool_charged() - was - park;
     capacity_pool_unpark_for_test(park);
     larder_reset();
 
@@ -1054,7 +1054,7 @@ static u64 pages_there(u64 first, u64 n) {
 // Fills the pool with somebody else's pages. Idle images are given back before any cached page.
 static u32 pool_filled(void) {
     (void)image_cache_evict_idle_for_test();
-    u32 park = capacity_pool_pages() - capacity_pool_charged();
+    u32 park = capacity_pool_pages() - noisy_pool_charged();
     capacity_pool_park_for_test(park);
     return park;
 }
@@ -1095,7 +1095,7 @@ void test_larder_gives_way(void) {
     took += press_out();
     u32  none   = g_larder.page_bufs;
     u64  there  = pages_there(0, GW_N);
-    u32  over   = capacity_pool_charged() - capacity_pool_pages();
+    u32  over   = noisy_pool_charged() - capacity_pool_pages();
     capacity_uncharge(took);
 
     put_pages(0, GW_N);                              // room again
