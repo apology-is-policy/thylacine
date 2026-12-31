@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/POUNCE-DESIGN.md", "docs/FID-LIFECYCLE-DESIGN.md", "docs/DISTRO.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -360,6 +360,15 @@ per member in declared order, and returns the **first hit**:
   covered member that a create may choose, and it is resolved by the same rule, so
   the create lands in the point's own directory (`stalk.union_own_create`: alone,
   with a second `MCREATE` member behind it, and alone again).
+- **A covered directory that a mounted union took along is stood on as itself** (`MSELF`, vote 247;
+  [[sub-kernel-territory]]). `stalk_cross_src` crosses such an entry like any mounted one, a dead server's source
+  replaced, and marks the Spoor it then stands on with `CITSELF`: its own identity is the point the union was copied from, and
+  crossing that would lead to the first member there. The mark is asked in the table's lookups and not here, so the
+  crossing, the union test, a `..` that comes back to it, a handle on it used as a base or a root, and a
+  mount of that handle all get the same answer. `clone_walk_zero` and `spoor_lend` hand it on, and a step to a child
+  does not. Pinned by `stalk.union_elsewhere` (walk and listing, two Devs), `union_elsewhere_itself` (the
+  handle, `.`, `..`, a loan, a chain, a sole copy as a source), `union_elsewhere_and_back` and
+  `union_elsewhere_create`.
 
 Two amodes exist because create and remove must pick *different* members:
 

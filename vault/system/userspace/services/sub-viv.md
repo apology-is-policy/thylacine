@@ -10,7 +10,7 @@ validated-by: [prose]
 locks: []
 design: ["docs/VIVARIUM.md"]
 created: 2026-08-06
-updated: 2026-12-25
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -52,7 +52,7 @@ usage. The manifest subset read from `config.json`:
 | `root.path` | the rootfs, absolute or bundle-relative |
 | `root.readonly` | **parsed for shape, not acted on** — see Caveats |
 | `process.args` | argv; `args[0]` is the entrypoint |
-| `process.env` | becomes the container's entire environment |
+| `process.env` | becomes the container's entire environment: at most 64 entries and 32 KiB, a name of up to 63 letters, digits and `_` |
 | `process.cwd` | must be absolute |
 | `annotations["org.thylacine.net"]` | `"granted"` binds `/net`, and refuses the run where no network is mounted there |
 | `annotations["org.thylacine.phenotype"]` | `"linux"` sets `SPAWN_PHENO_LINUX` |
@@ -74,21 +74,23 @@ worth reading twice:
    diorama and two containers cannot collide. The attach passes flags 0: the
    identity cape is for a server whose ids mean nothing in the guest, and the
    diorama's are the guest's own.
-2. Set our own `/env` to exactly the manifest's set — the child's
-   environment is the kernel Env clone taken at spawn, so "inherits
-   nothing the manifest does not name" is achieved by making the *parent*
-   hold only that.
-3. **Pre-open every capability the container world needs as an fd**: the
+2. **Pre-open every capability the container world needs as an fd**: the
    rootfs, the `/dio/proc` and `/dio/sys` subtrees, the trivial `/dev`
    leaves, `/env`, `/net` when granted, the container's `/tmp` source (below)
    and the diorama's `/proc/<pid>/ctl` kill channel. **fds survive chroot;
    paths do not.**
-4. `chroot` to the rootfs — viv itself enters the container world, because
+3. `chroot` to the rootfs — viv itself enters the container world, because
    nothing it still needs is path-reachable — then mount the held fds over
-   the rootfs's anchor paths, `chdir`, and spawn the entrypoint.
-5. Wait by pid, then kill the diorama through the held ctl fd and reap it.
+   the rootfs's anchor paths, `chdir`, and spawn the entrypoint with the manifest's set as its whole
+   environment (the `T_SPAWN_EXT_ENV` tail), so it "inherits nothing the manifest does not name".
+4. Wait by pid, then kill the diorama through the held ctl fd and reap it.
 
-Step 3 is the whole design. Once chrooted, viv cannot name anything
+**viv's own `/env` is left alone (since 2026-12-31).** Until then viv made its own environment the manifest's: it listed
+`/env`, removed every name in it and wrote the new ones. That is a path, and what a person has bound there is that person's:
+after `bind ~/x /env`, or with a directory joined in front of `/env`, their files were removed. A leg of `viv-run` binds a
+directory with a file there and looks for the file afterwards.
+
+Step 2 is the whole design. Once chrooted, viv cannot name anything
 outside the container, so every out-of-container resource must already be
 in hand as a descriptor. The diorama's kill channel is the sharpest case:
 its `/proc` path is unreachable post-chroot **and the container's own
@@ -121,9 +123,18 @@ into the rootfs's `/tmp` is now hidden.
 **`/net` has to be a network.** The verdict above goes by device, so any other bind from the container's own disk would take
 exec from that whole disk. `/net` can be one: a start with a network makes the directory in the pool, and it stays there when a later start has
 none (no device, or a netd that never came up). viv compares the device of `/net` with those of `/` and of the rootfs (`mounted_apart`)
-and refuses the run in words. Each other MNOEXEC source is held against the rootfs's device as well: after an `unmount /env` that name is a bare
-directory of the pool too. Before that every program of a container with the grant was refused with EACCES. Seen on 2026-12-28 on
+and refuses the run in words. Each other MNOEXEC source is held against the rootfs's device as well, a file bound over `/dev/null` too. Before that every program of a container with the grant was refused with EACCES. Seen on 2026-12-28 on
 QEMU's Raspberry Pi, with a pool that had been started on `virt`.
+
+**`/env` has to be the environment.** viv asks the kernel for the device behind it (`fd_devclass`, `E`) and refuses anything else.
+A directory there is somebody's, bound over the name or uncovered by an `unmount /env`, and the container would be given what is in
+it. The rule by device does not see that: a user's `/tmp` and home are a session of their own, and not the rootfs's.
+
+**`/env` and `/net` have to be one directory each.** A union is mounted with all its members
+([[sub-kernel-territory]], vote 247), and `mounted_apart` sees the first alone: a directory of the pool behind it would come
+along under `MNOEXEC` and take exec from the rootfs. So viv counts the mounts at the two names in its own `/proc/<pid>/ns`
+(`mounts_at`) before it enters the container, and refuses more than one in words. The other sources are files or its own
+diorama's, and `/tmp` goes in without `MNOEXEC`, so a union there takes nothing away.
 
 **The phenotype declaration lands at exactly one call.** The diorama is a
 native Thylacine server that happens to serve a Linux-shaped world, so it
@@ -319,11 +330,6 @@ What a change must re-establish:
 - **A `/dev/tty` bind is omitted, not faked, when viv has no pts.** The
   container then has no `/dev/tty`, which is correct and can surprise a
   program that assumes one exists.
-- **An unenumerable `/env` fails the run**, deliberately: carrying the
-  invoker's environment into the container would break the manifest's
-  "inherits nothing it does not name". The names are collected before any
-  unlink, because unlinking while enumerating would race the readdir
-  cursor.
 
 ## Provenance
 (generated -- incoming `touched` backlinks, newest first; never hand-written)

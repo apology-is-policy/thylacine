@@ -24,7 +24,7 @@ locks: []
 abis: []
 design: ["docs/reference/86-pouch-stratumd-boot.md (the 16c design section)"]
 created: 2026-08-02
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 ## Session factory handoff
 
@@ -697,8 +697,9 @@ view ([[dec-2026-09-24-union-covered-directory]], [[sub-kernel-territory]]).
 Without a disk of the system's no member is `MCREATE`, so a create directly in `/lib`
 is refused. With one, the pool's own `/lib` is the member that takes a create
 (`sysdisk_mine`, above). The UM-6 shim mount comes after it: `bin_shim` puts
-`/lib/shcompat` behind the initrd's `/bin`. A mount whose source is a union takes that
-union's first member alone, and the first there is the pool's, which is empty; so with a
+`/lib/shcompat` behind the initrd's `/bin`. A mount whose source is a union takes all of its
+members ([[sub-kernel-territory]]), and the first there is the pool's own, where a host owner's file would become a program
+of `/bin` for everybody; so with a
 disk of the system's `bin_shim` opens the directory on that disk and not through `/lib`.
 It then looks for `/bin/sh`, and says OK only when that is there. An image without the
 directory says SKIPPED, and `/bin` stays as it was.

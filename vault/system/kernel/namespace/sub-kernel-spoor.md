@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/ARCHITECTURE.md section 9", "docs/STALK-DESIGN.md"]
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -184,7 +184,7 @@ struct Spoor {
     int          ref;      // atomic in practice; plain `int` in the type
     int          kept;     // keeps, plus one for all of `ref` together; born 1
     int          fd_refs;  // descriptors among the references
-    u32          flag;     // COPEN | CMSG | CSRVCLIENT | CWALKONLY | CDEBUGOWNER | CCONSWINSZONLY
+    u32          flag;     // COPEN | CMSG | CSRVCLIENT | CWALKONLY | CDEBUGOWNER | CCONSWINSZONLY | CITSELF
     int          mode;     // omode after open
     s64          offset;   // byte cursor
     void        *aux;      // dev-private, opaque here
@@ -223,7 +223,10 @@ directory the union was mounted OVER, so a dissolved union degrades to
 member[0], never to it ([[sub-kernel-stalk]]). A POINT-ONLY snap
 (no list) tags an `O_PATH` (STALK_WALK) open of a union; a STALK_OPEN
 carries the full one — the header comment said "opened (STALK_OPEN)" alone
-until 2026-09-21. The snap is set once before
+until 2026-09-21. `CITSELF` says the opposite of a
+point: the Spoor stands on a directory that a mounted union took along, and its identity, though it is one, is
+looked up as no mount point ([[sub-kernel-stalk]], since 2026-12-31). The resolver sets it before anybody else can
+see the Spoor; a clone of no steps and a loan keep it, `spoor_clone` drops it. The snap is set once before
 the Spoor is published, never inherited by `spoor_clone` (a clone is a
 walk position, not a union open), and freed at `spoor_free_internal`,
 which is why the point needs no lock beyond a ref on the Spoor. Its list
