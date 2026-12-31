@@ -37,7 +37,7 @@ struct press {
     u32 pool;
 };
 static bool press_begin(struct press *o) {
-    *o = (struct press){ .unpaired = account_unpaired(), .pool = capacity_pool_charged() };
+    *o = (struct press){ .unpaired = account_unpaired(), .pool = test_pool_own() };
     o->up = account_child(account_root());
     o->a  = o->up ? account_child(o->up) : NULL;
     o->b  = o->a ? account_child(o->up) : NULL;
@@ -53,7 +53,7 @@ static const char *press_end(struct press *o, const char *error) {
     if (o->a) account_unref(o->a);
     if (o->up) account_unref(o->up);
     if (!error && account_unpaired() != o->unpaired) error = "a refund had no charge";
-    if (!error && capacity_pool_charged() != o->pool) error = "a page is left on the pool";
+    if (!error && test_pool_own() != o->pool) error = "a page is left on the pool";
     return error;
 }
 static bool limit(struct MemoryAccount *a, unsigned cls, u64 pages) {

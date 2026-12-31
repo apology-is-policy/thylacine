@@ -10,6 +10,7 @@
 
 #include "../arch/arm64/hwfeat.h"    // hw_zva_block
 #include "../arch/arm64/mmu.h"
+#include "../arch/arm64/uart.h"
 
 #include <thylacine/dtb.h>
 #include <thylacine/errno.h>
@@ -142,8 +143,18 @@ static void pool_looked_at(void) {
 }
 // While one thread has the pool to itself: how often another moved one of its counts, whether
 // somebody searched when the last charge of its own landed, and what its own steps add to the counts.
-static struct { struct Thread *who; u32 beside; struct pool_steps own; bool searching; } g_alone;
+#define POOL_HELPERS 4u
+static struct {
+    struct Thread *who, *with[POOL_HELPERS];
+    u32 beside, nwith;
+    s32 helped;
+    struct pool_steps own;
+    bool searching;
+} g_alone;
 void capacity_pool_alone_for_test(bool on) {
+    __atomic_store_n(&g_alone.nwith, 0u, __ATOMIC_RELEASE);
+    for (u32 i = 0; i < POOL_HELPERS; i++) __atomic_store_n(&g_alone.with[i], NULL, __ATOMIC_RELEASE);
+    g_alone.helped = 0;
     g_alone.beside = 0;
     g_alone.searching = false;
     g_alone.own.charged = g_alone.own.spare = g_alone.own.least = g_alone.own.most = 0;
@@ -152,11 +163,50 @@ void capacity_pool_alone_for_test(bool on) {
 u32 capacity_pool_beside_for_test(void) { return __atomic_load_n(&g_alone.beside, __ATOMIC_ACQUIRE); }
 bool capacity_pool_had_in_search_for_test(void) { return g_alone.searching; }
 struct pool_steps capacity_pool_own_steps_for_test(void) { return g_alone.own; }
+s32 capacity_pool_helped_for_test(void) { return __atomic_load_n(&g_alone.helped, __ATOMIC_ACQUIRE); }
+bool capacity_pool_helps_for_test(bool from_here_on) {
+    for (u32 i = 0; i < POOL_HELPERS; i++)
+        if (__atomic_load_n(&g_alone.with[i], __ATOMIC_ACQUIRE) == current_thread()) return true;
+    if (!from_here_on || !__atomic_load_n(&g_alone.who, __ATOMIC_ACQUIRE)) return false;
+    const u32 i = __atomic_fetch_add(&g_alone.nwith, 1u, __ATOMIC_ACQ_REL);
+    if (i < POOL_HELPERS) __atomic_store_n(&g_alone.with[i], current_thread(), __ATOMIC_RELEASE);
+    return i < POOL_HELPERS;
+}
+extern char _kernel_start[];
+static struct { u64 at[7]; s32 d; char tag; } g_plog[256];
+static u32 g_plogs;
+static void plog(const struct Thread *who, s32 d) {
+    const u32 i = __atomic_fetch_add(&g_plogs, 1u, __ATOMIC_ACQ_REL);
+    if (i >= 256u) return;
+    g_plog[i].d = d;
+    g_plog[i].tag = who == current_thread() ? 'O' : capacity_pool_helps_for_test(false) ? 'H' : 'B';
+    const u64 *fp = __builtin_frame_address(0);
+    for (u32 k = 0; k < 7u; k++) {
+        g_plog[i].at[k] = 0;
+        if (!fp || ((u64)(uintptr_t)fp & 7u) || (u64)(uintptr_t)fp < 0xffff000000000000ull) continue;
+        g_plog[i].at[k] = fp[1] - (u64)(uintptr_t)_kernel_start;
+        fp = (const u64 *)(uintptr_t)fp[0];
+    }
+}
+void plog_begin(void) { g_plogs = 0; }
+void plog_say(void) {
+    for (u32 i = 0; i < g_plogs && i < 256u; i++) {
+        const char tag[2] = { g_plog[i].tag, 0 };
+        uart_puts("\nPOOLLOG "); uart_puts(tag); uart_puts(g_plog[i].d < 0 ? " -" : " +");
+        uart_putdec((u64)(g_plog[i].d < 0 ? -g_plog[i].d : g_plog[i].d));
+        for (u32 k = 0; k < 7u; k++) { uart_puts(" "); uart_puthex64(g_plog[i].at[k]); }
+    }
+    uart_puts("\n");
+}
 static void pool_moved(u64 was, u64 now, bool charged) {
     const struct Thread *who = __atomic_load_n(&g_alone.who, __ATOMIC_ACQUIRE);
     if (!who) return;
+    plog(who, (s32)((u32)now - (u32)was));
     if (who != current_thread()) {
-        __atomic_fetch_add(&g_alone.beside, 1u, __ATOMIC_ACQ_REL);
+        if (capacity_pool_helps_for_test(false))
+            __atomic_fetch_add(&g_alone.helped, (s32)((u32)now - (u32)was), __ATOMIC_ACQ_REL);
+        else
+            __atomic_fetch_add(&g_alone.beside, 1u, __ATOMIC_ACQ_REL);
         return;
     }
     // By this step alone: what the whole pool has is moved by others too, seen in `beside` only later.

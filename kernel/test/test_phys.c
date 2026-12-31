@@ -476,7 +476,7 @@ void test_phys_idle_memory_goes_for_a_block(void) {
     capacity_reclaim_only_for_test(idle_gives);
     struct page *held = alloc_pages(STOCKED, 0);
     struct page *all = test_hoard(STOCKED);
-    u32 charged = capacity_pool_charged();
+    u32 charged = test_pool_own();
 
     g_idle_block = held;
     g_idle_asked = 0;
@@ -486,10 +486,10 @@ void test_phys_idle_memory_goes_for_a_block(void) {
     unsigned without = g_idle_asked;
     struct page *user = alloc_user_pages(STOCKED, 0, false);
     unsigned user_asked = g_idle_asked;
-    u32 user_charged = capacity_pool_charged() - charged;
+    u32 user_charged = test_pool_own() - charged;
     struct page *more = alloc_user_pages(STOCKED, 0, false);
     unsigned more_asked = g_idle_asked;
-    u32 more_charged = capacity_pool_charged() - charged;
+    u32 more_charged = test_pool_own() - charged;
 
     g_idle_block = user;
     struct page *tcb = alloc_user_pages(STOCKED, 0, true);
