@@ -171,7 +171,7 @@ Tab::Tab(TabClient& client, Number number, WKPageConfigurationRef configuration,
         }
         auto type = WKNavigationActionGetNavigationType(action);
         if (type == kWKFrameNavigationTypeFormResubmitted) {
-            return tab.ask({ "This page was the answer to a form."_s, { }, "To see it again, the form has to be sent again, and what it did may happen a second time."_s, { }, "Send again"_s, "Not now"_s, false,
+            return tab.askAboutPage({ "This page was the answer to a form."_s, { }, "To see it again, the form has to be sent again, and what it did may happen a second time."_s, { }, "Send again"_s, "Not now"_s, false,
                 [listener = WKRetainPtr { listener }, action = WKRetainPtr { action }, &tab](Answer&& answer) {
                     if (answer.isYes)
                         return WKFramePolicyListenerUse(listener.get());
@@ -179,7 +179,7 @@ Tab::Tab(TabClient& client, Number number, WKPageConfigurationRef configuration,
                     // The user's way back ends here, and no page has put an end to it. When a page itself went back, its user may want something else.
                     if (WKNavigationActionIsOf(action.get(), tab.m_navigation.get()))
                         tab.leaveRequest();
-                } });
+                } }, !WKNavigationActionIsOf(action, tab.m_navigation.get()));
         }
         if (type == kWKFrameNavigationTypeLinkClicked && WKNavigationActionIsForPageOfItsOwn(action)) {
             auto request = adoptWK(WKNavigationActionCopyRequestForNewTab(action, pageRef));
@@ -356,8 +356,11 @@ void Tab::ask(Question&& question)
 {
     static constexpr size_t most = mostQuestions;
     if (m_sheet) {
-        if (m_questions.size() + 1 >= most)
+        if (m_questions.size() + 1 >= most) {
+            if (question.outlivesPage || question.files)
+                m_client.tell(*this, "Four questions are waiting already, so Boosty has refused this file."_s);
             return question.answer({ });
+        }
         m_questions.append(WTF::move(question));
         return;
     }
@@ -454,14 +457,15 @@ void Tab::askForLogin(WKAuthenticationChallengeRef challenge)
     bool isSecure = WKProtectionSpaceGetReceivesCredentialSecurely(space), isProxy = WKProtectionSpaceGetIsProxy(space);
     auto host = Boosty::shownAddress(makeString(isSecure ? "https://"_s : "http://"_s, toString(adoptWK(WKProtectionSpaceCopyHost(space)).get(), longestShown), ':', WKProtectionSpaceGetPort(space))).site;
     auto realm = toString(adoptWK(WKProtectionSpaceCopyRealm(space)).get(), 200);
-    ask({ makeString(isProxy ? "The proxy "_s : ""_s, host, " wants to know who you are"_s), realm.isEmpty() ? String { } : makeString(u"It calls this place \u201C"_str, realm, u"\u201D."_str),
+    // A login has no navigation ID. Keep the requested page's login even if an old page can also ask in that interval.
+    askAboutPage({ makeString(isProxy ? "The proxy "_s : ""_s, host, " wants to know who you are"_s), realm.isEmpty() ? String { } : makeString(u"It calls this place \u201C"_str, realm, u"\u201D."_str),
         times ? "It did not take that name and password."_s : isSecure ? String { } : String { "Name and password travel unencrypted: others may read them on the way."_s },
         { { "Name"_s, { }, false }, { "Password"_s, { }, true } }, "Send"_s, "Send nothing"_s, false, [listener = WKRetainPtr { listener }](Answer&& answer) {
             if (!answer.isYes)
                 return WKAuthenticationDecisionListenerRejectProtectionSpaceAndContinue(listener.get());
             auto credential = adoptWK(WKCredentialCreate(toWK(answer.fields[0]).get(), toWK(answer.fields[1]).get(), kWKCredentialPersistenceForSession));
             WKAuthenticationDecisionListenerUseCredential(listener.get(), credential.get());
-        } });
+        } }, !isAwaited());
 }
 
 void Tab::giveFiles(const Wish& wish)

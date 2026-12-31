@@ -51,7 +51,7 @@ public:
     enum class Did : uint8_t { Nothing, Changed, Answered };
     Did handleKey(const Event&);
     // A button that goes down at a point of the box.
-    Did handleClick(const IntPoint& point, bool extends, MonotonicTime when);
+    Did handleClick(const IntPoint& point, const IntPoint& place, bool extends, MonotonicTime when);
 
     uint64_t number() const { return m_number; }
     size_t field() const { return m_field; }
@@ -70,11 +70,12 @@ public:
     bool takesClicks(MonotonicTime when = MonotonicTime::now()) const;
     const Question& question() const { return m_question; }
     bool silencesPage() const { return m_question.isOfPage && m_answer && m_answer->isLast; }
-    void pageEnded() { m_question.pageEnded(); }
+    void pageEnded() { m_question.pageEnded(); m_layout = std::nullopt; }
     Question takeFileQuestion();
 
     // For a test, empty before the user has seen it: "WHO|THE PAGE'S LINES, a slash between two|THE WARNING|FIELDS, a comma between two, a secret one as its length|the field that is written in,
     // from 1|the buttons", and for one about a file "|what lies there, a comma between two, > before the one that is chosen".
+    // A clipped name or warning ends in " (cut)", a clipped button in " (out of sight)".
     String state() const;
 
 private:
@@ -86,6 +87,13 @@ private:
         IntRect rect;
     };
     struct Layout {
+        int width { 0 };
+        int room { 0 };
+        String who;
+        Vector<String> names;
+        Vector<String> warnings;
+        bool nameCut { false };
+        bool warningCut { false };
         Vector<String> lines;
         int linesTop { 0 };
         int warningTop { 0 };
@@ -95,7 +103,8 @@ private:
         int height { 0 };
     };
 
-    Layout layoutFor(int width, int room) const;
+    const Layout& layoutFor(int width, int room) const;
+    Layout makeLayout(int width, int room) const;
     size_t offersInSight(const Layout&) const;
     void lookAfterOffers();
     Did answer(Part);
@@ -115,6 +124,7 @@ private:
     std::optional<MonotonicTime> m_shownAt;
     MonotonicTime m_movedAt;
     IntPoint m_place;
+    mutable std::optional<Layout> m_layout;
     int m_width { 0 }; // as it was painted
     int m_height { 0 };
 };

@@ -13,27 +13,33 @@ static constexpr int side = 14, lineHeight = 20, fieldHeight = 26, nameWidth = 9
 static constexpr unsigned longestWords = 2000;
 static constexpr size_t mostLines = 10;
 
-static Vector<String> linesOf(const String& words, int width)
+static Vector<String> linesOf(const String& words, int width, size_t room)
 {
     Vector<String> lines;
+    if (!room || words.isEmpty())
+        return lines;
+    size_t limit = std::min(room, mostLines);
     bool isCut = words.length() > longestWords;
     for (auto part : StringView { words }.left(longestWords).splitAllowingEmptyEntries('\n')) {
-        auto wrapped = Ink::linesOf(oneLine(part.toString()), Type::Words, width);
+        auto wrapped = Ink::linesOf(oneLine(part.toString()), Type::Words, width, limit + 1 - lines.size());
         if (wrapped.isEmpty())
             wrapped.append(emptyString());
         lines.appendVector(WTF::move(wrapped));
         // No page fills the window with its words, nor with nothing.
-        if (lines.size() > mostLines)
+        if (lines.size() > limit)
             break;
     }
     while (!lines.isEmpty() && lines.last().isEmpty())
         lines.removeLast();
-    if (lines.size() > mostLines) {
-        lines.shrink(mostLines);
+    if (lines.size() > limit) {
+        lines.shrink(limit);
         isCut = true;
     }
-    if (isCut)
+    if (isCut) {
+        if (lines.size() == room)
+            lines.removeLast();
         lines.append(u"\u2026"_str);
+    }
     return lines;
 }
 
@@ -193,13 +199,14 @@ Sheet::Did Sheet::handleKey(const Event& event)
     }
 }
 
-Sheet::Did Sheet::handleClick(const IntPoint& point, bool extends, MonotonicTime when)
+Sheet::Did Sheet::handleClick(const IntPoint& point, const IntPoint& place, bool extends, MonotonicTime when)
 {
-    if (!takesClicks(when)) {
+    // A notice can change the hit test before the next paint. No press answers at an unseen place.
+    if (place != m_place || !takesClicks(when)) {
         isShownAnew(when);
         return Did::Nothing;
     }
-    auto layout = layoutFor(m_width, m_height);
+    auto& layout = layoutFor(m_width, m_height);
     for (auto& chip : layout.chips) {
         if (chip.rect.contains(point))
             return answer(chip.part);
@@ -224,31 +231,71 @@ Sheet::Did Sheet::handleClick(const IntPoint& point, bool extends, MonotonicTime
     return Did::Nothing;
 }
 
-Sheet::Layout Sheet::layoutFor(int width, int room) const
+const Sheet::Layout& Sheet::layoutFor(int width, int room) const
+{
+    // heightFor gets all the available room. Paint, hit testing and state see the height it used.
+    if (!m_layout || m_layout->width != width || (m_layout->room != room && (m_layout->height != room || room > m_layout->room)))
+        m_layout = makeLayout(width, room);
+    return *m_layout;
+}
+
+Sheet::Layout Sheet::makeLayout(int width, int room) const
 {
     Layout layout;
-    int inner = std::max(width - 2 * side, 1), y = gap + lineHeight;
-    // What the browser says, and what the user can do, has its place before the page's words have theirs.
-    int fixed = y + (m_question.warning.isEmpty() ? 0 : 4 + lineHeight) + static_cast<int>(m_edits.size()) * (6 + fieldHeight) + gap + chipHeight + gap;
-    int offers = m_question.files && !m_edits.isEmpty() ? Chooser::mostOffers + 1 : 0;
-    if (offers)
-        fixed += 4;
-    layout.lines = linesOf(m_question.words, inner);
-    int most = std::max((room - fixed - offers * lineHeight - 4) / lineHeight, 0);
-    if (layout.lines.size() > static_cast<size_t>(most)) {
-        layout.lines.shrink(most);
-        if (most)
-            layout.lines.last() = u"\u2026"_str;
+    layout.width = width;
+    layout.room = room;
+    int inner = std::max(width - 2 * side, 1);
+    // Keep the words around a site name, and both ends of a name too long for a line.
+    StringBuilder who;
+    for (auto word : StringView { m_question.who }.split(' ')) {
+        if (!who.isEmpty())
+            who.append(' ');
+        who.append(Ink::width(word, Type::Site) > inner ? Ink::shortenedInMiddle(word.toString(), Type::Site, inner) : word.toString());
     }
-    if (!most)
+    layout.who = who.toString();
+    layout.names = Ink::linesOf(layout.who, Type::Site, inner);
+    layout.warnings = Ink::linesOf(m_question.warning, Type::Tab, inner);
+    for (auto& line : layout.names)
+        layout.nameCut |= Ink::width(line, Type::Site) > inner;
+    for (auto& line : layout.warnings)
+        layout.warningCut |= Ink::width(line, Type::Tab) > inner;
+    int y = gap + static_cast<int>(layout.names.size()) * lineHeight;
+    layout.nameCut |= y > room || (!m_question.who.isEmpty() && layout.who.isEmpty());
+
+    // Lay out the buttons relative to their first row before giving the page any space.
+    int x = side, row = 0;
+    auto add = [&](Part part, ASCIILiteral key, const String& label) {
+        int chipWidth = 24 + std::ceil(Ink::width(String { key }, Type::Tab) + Ink::width(label, Type::OpenTab));
+        if (x != side && x + chipWidth > width - side) {
+            x = side;
+            row += chipHeight + gap;
+        }
+        layout.chips.append({ part, key, label, { x, row, chipWidth, chipHeight } });
+        x += chipWidth + gap;
+    };
+    add(Part::Yes, "Enter"_s, m_question.yes);
+    if (!m_question.no.isNull())
+        add(Part::No, "Esc"_s, m_question.no);
+    if (m_question.maySilence)
+        add(Part::Silence, "Ctrl+Enter"_s, "No more of these"_s);
+
+    int warningHeight = layout.warnings.isEmpty() ? 0 : 4 + static_cast<int>(layout.warnings.size()) * lineHeight;
+    int fixed = y + warningHeight + static_cast<int>(m_edits.size()) * (6 + fieldHeight) + gap + row + chipHeight + gap;
+    int offers = m_question.files && !m_edits.isEmpty() ? Chooser::mostOffers + 1 : 0;
+    if (offers) {
+        fixed += 4;
         offers = std::clamp((room - fixed) / lineHeight, 0, offers);
+    }
+    int most = std::max((room - fixed - offers * lineHeight - 4) / lineHeight, 0);
+    layout.lines = linesOf(m_question.words, inner, most);
     if (!layout.lines.isEmpty()) {
         layout.linesTop = y += 4;
         y += static_cast<int>(layout.lines.size()) * lineHeight;
     }
-    if (!m_question.warning.isEmpty()) {
-        layout.warningTop = y += 4;
-        y += lineHeight;
+    if (warningHeight) {
+        layout.warningTop = y + 4;
+        y += warningHeight;
+        layout.warningCut |= y > room;
     }
     for (size_t i = 0; i < m_edits.size(); ++i) {
         int left = side + (m_question.fields[i].name.isEmpty() ? 0 : nameWidth);
@@ -263,18 +310,9 @@ Sheet::Layout Sheet::layoutFor(int width, int room) const
             layout.offers.append({ field.x(), y, field.width(), lineHeight });
     }
     y += gap;
-    int x = side;
-    auto add = [&](Part part, ASCIILiteral key, const String& label) {
-        int chipWidth = 24 + std::ceil(Ink::width(String { key }, Type::Tab) + Ink::width(label, Type::OpenTab));
-        layout.chips.append({ part, key, label, { x, y, chipWidth, chipHeight } });
-        x += chipWidth + gap;
-    };
-    add(Part::Yes, "Enter"_s, m_question.yes);
-    if (!m_question.no.isNull())
-        add(Part::No, "Esc"_s, m_question.no);
-    if (m_question.maySilence)
-        add(Part::Silence, "Ctrl+Enter"_s, "No more of these"_s);
-    layout.height = y + chipHeight + gap;
+    for (auto& chip : layout.chips)
+        chip.rect.move(0, y);
+    layout.height = y + row + chipHeight + gap;
     return layout;
 }
 
@@ -306,7 +344,7 @@ void Sheet::paint(Ink& ink, const IntRect& box, const Colors& colors, bool isAct
     m_width = box.width();
     m_height = box.height();
     lookAfterOffers();
-    auto layout = layoutFor(m_width, m_height);
+    auto& layout = layoutFor(m_width, m_height);
     auto placed = [&](IntRect rect) {
         rect.move(box.x(), box.y());
         return rect;
@@ -314,14 +352,21 @@ void Sheet::paint(Ink& ink, const IntRect& box, const Colors& colors, bool isAct
     int inner = std::max(m_width - 2 * side, 1);
     ink.fill(box, colors.lifted);
     ink.frame(box, colors.accent);
-    ink.text(m_question.who, placed({ side, gap, inner, lineHeight }), Type::Site, colors.ink);
-    int y = layout.linesTop;
+    int y = gap;
+    for (auto& line : layout.names) {
+        ink.text(line, placed({ side, y, inner, lineHeight }), Type::Site, colors.ink);
+        y += lineHeight;
+    }
+    y = layout.linesTop;
     for (auto& line : layout.lines) {
         ink.text(line, placed({ side, y, inner, lineHeight }), Type::Words, colors.quiet);
         y += lineHeight;
     }
-    if (!m_question.warning.isEmpty())
-        ink.text(m_question.warning, placed({ side, layout.warningTop, inner, lineHeight }), Type::Tab, colors.warning);
+    y = layout.warningTop;
+    for (auto& line : layout.warnings) {
+        ink.text(line, placed({ side, y, inner, lineHeight }), Type::Tab, colors.warning);
+        y += lineHeight;
+    }
 
     for (size_t i = 0; i < layout.fields.size(); ++i) {
         auto rect = placed(layout.fields[i]);
@@ -375,15 +420,15 @@ String Sheet::state() const
     if (!m_shownAt)
         return { };
     StringBuilder words;
-    words.append(m_question.who, '|');
+    auto& layout = layoutFor(m_width, m_height);
+    words.append(layout.who, layout.nameCut ? " (cut)"_s : ""_s, '|');
     bool isFirst = true;
-    auto layout = layoutFor(m_width, m_height);
     for (auto& line : layout.lines) {
         if (!std::exchange(isFirst, false))
             words.append('/');
         words.append(line);
     }
-    words.append('|', m_question.warning, '|');
+    words.append('|', m_question.warning, layout.warningCut ? " (cut)"_s : ""_s, '|');
     for (size_t i = 0; i < m_edits.size(); ++i) {
         if (i)
             words.append(',');
@@ -394,7 +439,7 @@ String Sheet::state() const
     }
     words.append('|', m_edits.isEmpty() ? 0 : m_field + 1, '|');
     for (auto& chip : layout.chips)
-        words.append(chip.part == Part::Yes ? ""_s : "/"_s, chip.label, chip.rect.maxY() < m_height ? ""_s : " (out of sight)"_s);
+        words.append(chip.part == Part::Yes ? ""_s : "/"_s, chip.label, chip.rect.maxY() < m_height && chip.rect.maxX() < m_width ? ""_s : " (out of sight)"_s);
     if (m_question.files) {
         auto& offers = m_question.files->offers();
         words.append('|');

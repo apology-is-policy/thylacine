@@ -693,8 +693,11 @@ void Window::pageOffers(Tab& tab, Vector<MenuItem>&& items, int chosen, const In
     IntRect anchor { left, top + pageTop, std::max(0, edge(control.x(), control.width(), room.width()) - left),
         std::max(0, edge(control.y(), control.height(), room.height()) - top) };
     openMenu(tab, WTF::move(items), chosen, anchor, true, [this, number = tab.number(), page = tab.pagesSoFar()](int index) {
-        if (auto at = indexOf(number); at != notFound && m_tabs[at]->pagesSoFar() == page)
+        if (auto at = indexOf(number); at != notFound && m_tabs[at]->pagesSoFar() == page) {
+            if (index >= 0)
+                m_tabs[at]->wasWrittenIn();
             WKPageAnswerList(m_tabs[at]->page(), index);
+        }
     });
 }
 
@@ -1233,7 +1236,9 @@ void Window::handleKey(const Event& event)
     m_held[event.place].page = tab->pagesSoFar();
     m_listAllowed = Awaited { tab->number(), tab->pagesSoFar(), { }, event.when };
     tab->giveLeaveToOpen();
-    if ((event.character >= ' ' && !(event.modifiers & (Modifier::Control | Modifier::Alt))) || !event.text.isEmpty() || isCut(event))
+    bool undoOrRedo = (event.modifiers & ~Modifier::Shift) == Modifier::Control && (letterOf(event) == 'z' || letterOf(event) == 'y');
+    if (event.place == Backspace || event.place == Delete || event.place == Enter || event.place == KeypadEnter || undoOrRedo
+        || (event.character >= ' ' && !(event.modifiers & (Modifier::Control | Modifier::Alt))) || !event.text.isEmpty() || isCut(event))
         tab->wasWrittenIn();
     sendKey(*tab, event, event.character, true, false);
 }
@@ -1467,7 +1472,7 @@ void Window::handleButton(const Event& event)
     case Place::Sheet: {
         endEditing(true);
         auto rect = sheetRect();
-        sheetDid(tab->sheet()->handleClick(event.position - toIntSize(rect.location()), event.modifiers & Modifier::Shift, event.when));
+        sheetDid(tab->sheet()->handleClick(event.position - toIntSize(rect.location()), rect.location(), event.modifiers & Modifier::Shift, event.when));
         break;
     }
     case Place::Finder:

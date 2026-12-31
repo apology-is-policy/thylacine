@@ -12,7 +12,7 @@ run() { # NAME ARGUMENT...: the steps come on stdin
     names="$names $1"; cat > "$1.steps"; printf '%s\n' "${@:2}" > "$1.arguments"
 }
 one() { # each run is a browser of its own, with a home of its own
-    local name=$1 r=0; case $name in forged-*) export BOOSTY_TAKEN=1;; saves-short) trap '' XFSZ; ulimit -f 65537;; saves-late*) export LD_PRELOAD=$PWD/late.so;; esac; mkdir -p "home-$name"; mapfile -t arguments < "$name.arguments"; [ -n "${arguments[0]}" ] || arguments=()
+    local name=$1 r=0; case $name in forged-*) export BOOSTY_TAKEN=1;; saves-short) trap '' XFSZ; ulimit -f 65537;; saves-late) export LD_PRELOAD=$PWD/late.so LATE=/file-;; saves-late-far) export LD_PRELOAD=$PWD/late.so LATE=/.boosty-;; esac; mkdir -p "home-$name"; mapfile -t arguments < "$name.arguments"; [ -n "${arguments[0]}" ] || arguments=()
     HOME=$PWD/home-$name timeout 150 "$boosty" "${arguments[@]}" < "$name.steps" > "$name.out" 2> "$name.err" || r=$?; echo "$r" > "$name.rc"
 }
 export -f one; export boosty
@@ -1875,6 +1875,11 @@ run sleeps-written "$evil/sleeper?0" < <(printf '%s\n' "title 0 at 0 says -" "cl
 # What the user has dropped into a text is theirs too.
 run sleeps-dropped "$evil/drag" < <(printf '%s\n' "title drag" "click 20 122 2" "sleep 700" "press 20 122" "move 60 124" "drags a picture|refused" "move 450 122" "drags a picture|taken" "release 450 122" "title ends move a[] b[words]" "process written"
     others 1 2; printf '%s\n' "short 3" "asleep 1" "sleep 2500" "asleep 1" "key 2 49 2" "title ends move a[] b[words]" "same written")
+# A key that takes something away is the user's writing too, and so is what they choose in a page's list.
+run sleeps-erased "$evil/sleeper?0" < <(printf '%s\n' "title 0 at 0 says -" "click 100 77" "key 14 8 0" "sleep 300" "process erased"
+    others 1 2; printf '%s\n' "short 3" "asleep 1" "sleep 2500" "asleep 1" "key 2 49 2" "title 0 at 0 says -" "same erased")
+run sleeps-chosen "$evil/lists" < <(printf '%s\n' "title lists" "click 100 117" "list 1|1|one/(two)/more:/three/four/-/five" "key 108 0 0" "list 1|4|one/(two)/more:/three/four/-/five" "still" "sleep 300" "key 28 13 0" "title took three" "process chosen"
+    others 1 2; printf '%s\n' "short 3" "asleep 1" "sleep 2500" "asleep 1" "key 2 49 2" "title took three" "same chosen")
 # A page that is loading is not put aside, but one whose server never comes to an end is no better than others.
 run sleeps-loading "$evil/stream" < <(printf '%s\n' "title stream" "process loading"; others 1 1; printf '%s\n' "short 40" "sleep 3000" "asleep 0" "sleep 20000" "asleep 1" "key 2 49 2" "line http://|evil.localhost|:$port/stream|open|here" "title stream" "other loading")
 # What nobody could bring back stays: the answer to a form, a page that another one has written, and the two that know each other.
@@ -2648,6 +2653,104 @@ run asks-frame "$bank/framed?evil.localhost:$port/secret" <<'STEPS'
 title news
 asks evil.localhost wants to know who you are...
 STEPS
+# A narrow window: the buttons go on in a second row, where a click finds them too, and nothing is cut.
+run asks-narrow "$evil/act?alert('One');alert('Two');alert('Three');document.title='done'" <<'STEPS'
+size 300 500
+title ready
+click 150 300
+asks evil.localhost says|One|||0|Go on
+sleep 600
+key 28 13 0
+asks evil.localhost says|Two|||0|Go on/No more of these
+shot asks-narrow.png
+sleep 600
+click 60 168
+asks
+title done
+STEPS
+# So do who asks and what the browser warns of.
+run asks-narrow-login "$evil/secret" <<'STEPS'
+size 240 560
+asks evil.localhost wants to know who you are|It calls this place “Your bank”.|Name and password travel unencrypted: others may read them on the way.|,0|1|Send/Send nothing
+shot asks-narrow-login.png
+sleep 600
+type cat
+key 28 13 0
+type right
+key 28 13 0
+title secret cat
+asks
+STEPS
+# A website that asks for names again and again is asked to be quiet as well. A file whose question finds no place is refused, and the user hears of it.
+run asks-room "$evil/secrets?file" <<'STEPS'
+title secrets
+asks evil.localhost wants to know who you are|It calls this place “Your bank”.|Name and password travel unencrypted: others may read them on the way.|,0|1|Send/Send nothing
+notice Four questions are waiting already, so Boosty has refused this file.
+sleep 700
+key 1 27 0
+asks evil.localhost wants to know who you are|It calls this place “Your bank”.|Name and password travel unencrypted: others may read them on the way.|,0|1|Send/Send nothing/No more of these
+sleep 700
+key 28 13 2
+asks
+sleep 500
+asks
+saves
+STEPS
+# A page that sends its form again by itself, over and over.
+run asks-own-again "$evil/sends?/got?setInterval(()=>location.reload(),2500)" <<'STEPS'
+title sends
+click 600 300
+title got 1 nothing
+asks This page was the answer to a form.||To see it again, the form has to be sent again, and what it did may happen a second time.||0|Send again/Not now
+sleep 600
+key 1 27 0
+asks
+asks This page was the answer to a form.||To see it again, the form has to be sent again, and what it did may happen a second time.||0|Send again/Not now/No more of these
+sleep 600
+key 28 13 2
+asks
+sleep 3500
+asks
+title got 1 nothing
+STEPS
+# The process that was to show the next page ends while the user is asked: another one is taken, and nobody is asked again.
+run asks-leave-dies "$evil/leaves" <<STEPS
+title leaves
+click 600 300
+key 38 12 2
+type bank.localhost:$port/window.html
+key 28 13 0
+asks This page may hold something that you have not saved.||||0|Leave it/Stay
+sh n=0; for p in \$(pgrep -P \$BROWSER -f '^WebKitWebProcess '); do [ \$p = \$PAGE ] || { kill -9 \$p && n=1; }; done; [ \$n = 1 ]
+sleep 700
+asks This page may hold something that you have not saved.||||0|Leave it/Stay
+key 28 13 0
+title the window's page
+asks
+trouble
+line http://|bank.localhost|:$port/window.html|open|here
+STEPS
+# A notice goes and the box moves up. A click where a button is now, before that has been painted, answers nothing.
+run asks-unpainted "$evil/act?document.title='got:'+prompt('Name?','Cat')" <<'STEPS'
+title ready
+clipboard dead
+click 600 300
+asks evil.localhost says|Name?||Cat|1|Send/Send nothing
+key 47 22 2
+notice The clipboard does not answer.
+still
+sleep 700
+picture 0
+click! 400 72
+notice!
+click! 40 166
+picture 1
+sleep 100
+asks! evil.localhost says|Name?||Cat|1|Send/Send nothing
+sleep 700
+click 40 166
+title got:Cat
+STEPS
 run asks-most "$evil/secrets" < <(echo "title secrets"; for i in 1 2 3 4; do printf '%s\n' "asks evil.localhost wants to know who you are..." "sleep 700" "key 1 27 0"; done; printf '%s\n' "sleep 300" "asks")
 run asks-proof "$tls/window.html" <<'STEPS'
 trouble This page did not load
@@ -3212,6 +3315,19 @@ saves
 still
 whole
 STEPS
+# The process that writes a file ends in the middle of it: the browser says so and clears away what lies there.
+run saves-dead "$evil/files" <<'STEPS'
+title files
+click 100 195
+asks evil.localhost gives you a file of 10.0 MB|||slow.bin|1|Save/Do not save
+sleep 600
+key 28 13 0
+saves slow.bin|2.0 MB of 10.0 MB
+sh [ -n "$(find "$HOME" -name 'file-*')" ]
+sh pkill -KILL -P $BROWSER -f '^WebKitNetworkProcess '
+saves slow.bin|Not saved: it broke off
+sh [ -z "$(find "$HOME" -name 'file-*')" ]
+STEPS
 # Closing the window ends it too, and that is said once.
 run saves-close "$evil/files" <<'STEPS'
 title files
@@ -3253,13 +3369,14 @@ run saves-short "$evil/large?67109889" <<'STEPS'
 asks evil.localhost gives you a file of 67.1 MB|||large.bin|1|Save/Do not save
 sleep 600
 key 28 13 0
-saves large.bin|Not saved: ...
+saves large.bin|Not saved: it broke off
 STEPS
-# A server's No that comes with the flush counts as well, whether the file is renamed or copied: late.so says it for the browser's process.
+# A server's No that comes with the flush counts as well, whether the file is renamed or copied: late.so says it for the browser's process, once for the file as it came and once for the copy under its hidden name.
 cat > late.c <<'C'
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -3267,7 +3384,7 @@ int fsync(int file)
 {
     char name[64], path[4096] = "";
     snprintf(name, sizeof(name), "/proc/self/fd/%d", file);
-    if (readlink(name, path, sizeof(path) - 1) > 0 && (strstr(path, "/file-") || strstr(path, "/downloads/") || strstr(path, "/late."))) {
+    if (readlink(name, path, sizeof(path) - 1) > 0 && getenv("LATE") && strstr(path, getenv("LATE"))) {
         errno = ENOSPC;
         return -1;
     }
@@ -3279,7 +3396,7 @@ for how in saves-late saves-late-far; do run $how "$evil/file?flush.txt" <<'STEP
 asks evil.localhost gives you a file of 17 kB|||flush.txt|1|Save/Do not save
 sleep 600
 key 28 13 0
-saves flush.txt|Not saved: ...
+saves flush.txt|Not saved: there was no room for it
 STEPS
 done
 late=$(mktemp -d /dev/shm/late.XXXXXX); mkdir -p home-saves-late-far; ln -s "$late" home-saves-late-far/downloads
@@ -3375,6 +3492,19 @@ key 17 23 2
 title New page
 sleep 500
 sh [ "\$(ls \$HOME/lib/webkit/tmp | grep -c '^give-')" = 0 ]
+STEPS
+# A file whose server says no size, because it makes what is in it while it is read.
+run gives-served "$evil/wants" <<STEPS
+title wants
+still
+click 100 77
+asks evil.localhost wants a file of yours|$here_all||~/|1|Give it/Give nothing...
+key 30 1 2
+type /proc/version
+sleep 600
+key 28 13 0
+asks
+title version $(wc -c < /proc/version | tr -d ' ') $(head -c 20 /proc/version)
 STEPS
 run gives-not "$evil/wants" <<STEPS
 title wants
@@ -3472,6 +3602,19 @@ title makes
 click 600 300
 title got 1 made.txt words made here
 line http://|bank.localhost|:$port/got?27|open|here
+STEPS
+# The same in a frame of the page: when its process has ended and the page is loaded again, the page is there and stays, and its server gets nothing a second time.
+sent sends-frame "$evil/sends-frame?/got?parent.document.title=document.title%3B28" <<STEPS
+title got 1 notes.txt words of mine
+sh kill -9 \$PAGE
+trouble This page has ended
+key 19 18 2
+trouble
+title sends
+sleep 1500
+trouble
+title sends
+loading 0
 STEPS
 sent sends-killed "$evil/sends?/got?25" <<STEPS
 title got 1 notes.txt words of mine
@@ -3600,6 +3743,26 @@ key 47 22 3
 title e[bold word] plain
 key 47 22 2
 title e[bold wordbold word] rich
+STEPS
+# What is copied on one website and pasted on another brings its words and how they look. An address that is neither the web's nor the data itself comes along on the same website alone.
+run clip-clean "$evil/clip?marks" <<STEPS
+title clip
+still
+click 200 142
+key 30 1 2
+key 46 3 2
+clip? bold word
+click 200 212
+key 47 22 2
+title c[bold word] rich and links
+key 38 12 2
+type bank.localhost:$port/clip
+key 28 13 0
+title clip
+still
+click 200 212
+key 47 22 2
+title c[bold word] rich
 STEPS
 # What the user does while the clipboard is asked comes after what it holds.
 run clip-order "$evil/clip" <<STEPS
@@ -4056,6 +4219,7 @@ saved saves "report.txt 17000" "report (2).txt 17000" "made.txt 18"
 saved saves-names "odd 700"
 saved saves-link "beside.txt 17000" "report.txt 17000"
 saved saves-behind; saved saves-typed; saved saves-seen; saved saves-back "back.txt 17000"; saved saves-cut; saved saves-close; saved saves-near; saved saves-shut
+saved saves-dead
 saved saves-most "f1 1" "f2 1" "f3 1" "f4 1" "f1 (2) 1"
 saved saves-far "far.txt 17000"
 saved saves-goes "left.txt 17000"

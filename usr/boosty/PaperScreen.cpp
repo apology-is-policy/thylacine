@@ -28,6 +28,7 @@ namespace Boosty {
 //   size W H | key PLACE CHARACTER MODIFIERS | type TEXT | press X Y | release X Y (release! without a way there) | click X Y [TIMES] | move X Y | wheel X Y NOTCHES | focus 0|1 | close
 //   down PLACE CHARACTER MODIFIERS | again PLACE CHARACTER MODIFIERS | up PLACE MODIFIERS: the parts of a key that is held. As on the display, what goes
 //                 up has no character.
+//   picture 0|1   take the picture back and keep it while input continues, or give it to the window again
 //   lost          the display has died: no key and no button that is held will be told to go up
 //   title TEXT    waits until the window has this title
 //   together X Y X2 Y2  from now on: the picture in which the first place changes is one in which the second has changed too
@@ -133,8 +134,13 @@ private:
         m_paper = m_pixels;
     }
 
-    void returnPicture(bool isNew)
+    void returnPicture(bool isNew = false)
     {
+        if (auto size = std::exchange(m_newSize, { }); !size.isEmpty()) {
+            resize(size);
+            isNew = true;
+        }
+        isNew |= std::exchange(m_isStale, false);
         m_isPictureOut = true;
         m_client.pictureIsHere({ m_pixels.data(), m_size }, isNew);
     }
@@ -163,12 +169,10 @@ private:
                 printf("paper: wrong: a picture was shown in which only one of two places had changed\n");
             m_together = { };
         }
-        later(4, [this] {
-            if (auto size = std::exchange(m_newSize, { }); !size.isEmpty()) {
-                resize(size);
-                return returnPicture(true);
-            }
-            returnPicture(std::exchange(m_isStale, false));
+        later(4, [this, shown = m_shown] {
+            // A picture step may already have returned this one, even if another has since been shown.
+            if (!m_keepsPicture && !m_isPictureOut && shown == m_shown)
+                returnPicture();
         });
     }
 
@@ -343,6 +347,13 @@ private:
                 resize(std::exchange(m_newSize, { }));
                 returnPicture(true);
             }
+        } else if (step == "picture" && (rest == "0" || rest == "1")) {
+            if (rest == "0") {
+                m_keepsPicture = true;
+                if (std::exchange(m_isPictureOut, false))
+                    m_client.pictureIsHere({ }, false);
+            } else if (std::exchange(m_keepsPicture, false))
+                returnPicture();
         } else if (step == "key") {
             unsigned place = 0, character = 0, modifiers = 0;
             words >> place >> character >> modifiers;
@@ -559,6 +570,7 @@ private:
     Clock::time_point m_stepBegan;
     unsigned m_shown { 0 };
     bool m_isPictureOut { false };
+    bool m_keepsPicture { false };
     bool m_isStale { false };
 };
 

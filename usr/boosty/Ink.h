@@ -38,7 +38,8 @@ public:
     void points(std::span<const uint32_t>, const IntSize&, const IntPoint&);
 
     static float width(StringView, Type);
-    static Vector<String> linesOf(const String&, Type, int width);
+    static String shortenedInMiddle(const String&, Type, int width);
+    static Vector<String> linesOf(const String&, Type, int width, size_t limit = notFound);
     // The place in the text that is nearest to a point.
     static unsigned offsetAt(const String&, Type, float x);
 

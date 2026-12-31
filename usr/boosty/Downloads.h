@@ -23,8 +23,12 @@ namespace Boosty {
 // What a file is called whatever its sender calls it: no place in the file system, nothing that is hidden and nothing that a reader cannot see.
 String fileNameFor(const String&);
 
-// All that is there, or errno says why not. Not for the main thread.
-bool copy(int from, int to, const std::atomic<bool>& isOver);
+// A download must end at the stated length. A chosen file may grow during the copy, or
+// report zero when its server produces the contents only as they are read.
+enum class CopyOf : uint8_t { Download, ChosenFile };
+
+// Borrows the source, consumes the destination. Success includes its flush and close.
+bool copyAndClose(int from, int to, uint64_t length, const std::atomic<bool>& isOver, CopyOf kind = CopyOf::Download);
 
 class Downloads final : public CanMakeWeakPtr<Downloads>, public CanMakeCheckedPtr<Downloads> {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(Downloads);
@@ -79,7 +83,7 @@ private:
     static constexpr size_t mostShown = 4, mostOfOnePage = 4;
     static constexpr int rowHeight = 28, widest = 560;
 
-    static Moved move(const String& path, const String& name, const std::atomic<bool>& isOver);
+    static Moved move(const String& path, const String& name, uint64_t length, const std::atomic<bool>& isOver);
     static String wordsFor(const File&);
     Vector<File*> shown() const;
     File* find(uint64_t number) const;

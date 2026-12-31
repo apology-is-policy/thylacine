@@ -77,6 +77,21 @@ index 3a1b4ad56f..5df5c8d3da 100644
      constexpr double memoryPressureThreshold = 0.75;
      return percentAvailableMemoryInUse() > memoryPressureThreshold;
  #else
+diff --git a/Source/WTF/wtf/FileHandle.h b/Source/WTF/wtf/FileHandle.h
+index b3675206db..e7919fc21b 100644
+--- a/Source/WTF/wtf/FileHandle.h
++++ b/Source/WTF/wtf/FileHandle.h
+@@ -96,6 +96,10 @@ public:
+     WTF_EXPORT_PRIVATE std::optional<uint64_t> seek(int64_t offset, FileSeekOrigin);
+ 
+     WTF_EXPORT_PRIVATE bool flush();
++#if PLATFORM(THYLACINE)
++    WTF_EXPORT_PRIVATE bool writeAll(std::span<const uint8_t>);
++    WTF_EXPORT_PRIVATE bool flushAndClose();
++#endif
+     WTF_EXPORT_PRIVATE std::optional<PlatformFileID> id();
+ 
+     // Appends the contents of the file found at 'path' to the FileHandle.
 diff --git a/Source/WTF/wtf/PlatformJSCOnly.cmake b/Source/WTF/wtf/PlatformJSCOnly.cmake
 index 3e87ef2f1e..20192778ba 100644
 --- a/Source/WTF/wtf/PlatformJSCOnly.cmake
@@ -152,6 +167,53 @@ index 73d0e8244e..22a69076d0 100644
  #define USE_MEMORY_FOOTPRINT_API 1
  #endif
  
+diff --git a/Source/WTF/wtf/posix/FileHandlePOSIX.cpp b/Source/WTF/wtf/posix/FileHandlePOSIX.cpp
+index ae947fe280..4fbe683aa9 100644
+--- a/Source/WTF/wtf/posix/FileHandlePOSIX.cpp
++++ b/Source/WTF/wtf/posix/FileHandlePOSIX.cpp
+@@ -113,6 +113,42 @@ std::optional<PlatformFileID> FileHandle::id()
+     return fileInfo.st_ino;
+ }
+ 
++#if PLATFORM(THYLACINE)
++bool FileHandle::writeAll(std::span<const uint8_t> bytes)
++{
++    while (!bytes.empty()) {
++        auto written = write(bytes);
++        if (!written)
++            return false;
++        if (!*written) {
++            errno = EIO;
++            return false;
++        }
++        bytes = bytes.subspan(*written);
++    }
++    return true;
++}
++
++bool FileHandle::flushAndClose()
++{
++    // A successful write may still be waiting for the file server. Consume
++    // the descriptor only once, even if the server refuses its final write.
++    if (!m_handle) {
++        errno = EBADF;
++        return false;
++    }
++    while (!flush()) {
++        if (errno == EINTR)
++            continue;
++        int error = errno;
++        close();
++        errno = error;
++        return false;
++    }
++    return !::close(*std::exchange(m_handle, std::nullopt));
++}
++#endif
++
+ void FileHandle::close()
+ {
+     if (auto handle = std::exchange(m_handle, std::nullopt))
 diff --git a/Source/WTF/wtf/thylacine/MemoryAccount.cpp b/Source/WTF/wtf/thylacine/MemoryAccount.cpp
 new file mode 100644
 index 0000000000..2c61f99476
@@ -712,7 +774,7 @@ index 9417e52ee3..7692ef3878 100644
  #include "ContainerNodeInlines.h"
  #include "DocumentFragment.h"
 diff --git a/Source/WebCore/editing/glib/WebContentReaderGLib.cpp b/Source/WebCore/editing/glib/WebContentReaderGLib.cpp
-index c2ca3443f2..bd29e1c3a9 100644
+index c2ca3443f2..e6b7bc0ef6 100644
 --- a/Source/WebCore/editing/glib/WebContentReaderGLib.cpp
 +++ b/Source/WebCore/editing/glib/WebContentReaderGLib.cpp
 @@ -26,7 +26,7 @@
@@ -724,6 +786,65 @@ index c2ca3443f2..bd29e1c3a9 100644
  #include "Blob.h"
  #include "BlobURL.h"
  #include "DOMURL.h"
+@@ -53,12 +53,34 @@ bool WebContentReader::readFilePath(const String& path, PresentationSize, const
+     return true;
+ }
+ 
++static bool shouldReplaceSubresourceURL(const URL& url)
++{
++    return !(url.protocolIsInHTTPFamily() || url.protocolIsData());
++}
++
++static String sanitizedMarkupForPaste(const String& string, Document* document)
++{
++    return sanitizeMarkup(string, document, MSOListQuirks::Disabled, Function<void(DocumentFragment&)> { [](DocumentFragment& fragment) {
++        removeSubresourceURLAttributes(fragment, [](const URL& url) {
++            return shouldReplaceSubresourceURL(url);
++        });
++    } });
++}
++
+ bool WebContentReader::readHTML(const String& string)
+ {
+     if (frame().settings().preferMIMETypeForImages() || !frame().document())
+         return false;
+ 
++#if PLATFORM(THYLACINE)
++    // The editor takes both pastes and drops here. Apply the same origin and URL rules as the script reader.
++    auto markup = shouldSanitize() ? sanitizedMarkupForPaste(string, frame().document()) : string;
++    if (markup.isEmpty())
++        return false;
++    addFragment(createFragmentFromMarkup(*protect(frame().document()), markup, emptyString(), { }));
++#else
+     addFragment(createFragmentFromMarkup(*protect(frame().document()), string, emptyString(), { }));
++#endif
+     return true;
+ }
+ 
+@@ -87,22 +109,13 @@ bool WebContentReader::readURL(const URL&, const String&)
+     return false;
+ }
+ 
+-static bool shouldReplaceSubresourceURL(const URL& url)
+-{
+-    return !(url.protocolIsInHTTPFamily() || url.protocolIsData());
+-}
+-
+ bool WebContentMarkupReader::readHTML(const String& string)
+ {
+     if (!frame().document())
+         return false;
+ 
+     if (shouldSanitize()) {
+-        m_markup = sanitizeMarkup(string, frame().document(), MSOListQuirks::Disabled, Function<void(DocumentFragment&)> { [](DocumentFragment& fragment) {
+-            removeSubresourceURLAttributes(fragment, [](const URL& url) {
+-                return shouldReplaceSubresourceURL(url);
+-            });
+-        } });
++        m_markup = sanitizedMarkupForPaste(string, frame().document());
+     } else
+         m_markup = string;
+ 
 diff --git a/Source/WebCore/html/FileInputType.cpp b/Source/WebCore/html/FileInputType.cpp
 index 4542979d9d..58908ad537 100644
 --- a/Source/WebCore/html/FileInputType.cpp
@@ -1338,6 +1459,137 @@ index 0000000000..337b5fcf1e
 +}
 +
 +} // namespace WebCore
+diff --git a/Source/WebKit/NetworkProcess/NetworkDataTask.h b/Source/WebKit/NetworkProcess/NetworkDataTask.h
+index 9fa57fece5..653d296efe 100644
+--- a/Source/WebKit/NetworkProcess/NetworkDataTask.h
++++ b/Source/WebKit/NetworkProcess/NetworkDataTask.h
+@@ -158,6 +158,9 @@ public:
+     size_t bytesTransferredOverNetwork() const { return m_bytesTransferredOverNetwork; }
+ 
+ protected:
++#if PLATFORM(THYLACINE)
++    static WebCore::ResourceError downloadWriteError(const URL&, int);
++#endif
+     NetworkDataTask(NetworkSession&, NetworkDataTaskClient&, const WebCore::ResourceRequest&, WebCore::StoredCredentialsPolicy, bool shouldClearReferrerOnHTTPSToHTTPRedirect, bool dataTaskIsForMainFrameNavigation, bool isInitiatedByDedicatedWorker);
+ 
+     enum class FailureType : uint8_t {
+diff --git a/Source/WebKit/NetworkProcess/NetworkDataTaskBlob.cpp b/Source/WebKit/NetworkProcess/NetworkDataTaskBlob.cpp
+index 896d2589d0..4121cd163d 100644
+--- a/Source/WebKit/NetworkProcess/NetworkDataTaskBlob.cpp
++++ b/Source/WebKit/NetworkProcess/NetworkDataTaskBlob.cpp
+@@ -47,6 +47,9 @@
+ #include <WebCore/ResourceError.h>
+ #include <WebCore/ResourceResponse.h>
+ #include <WebCore/SharedBuffer.h>
++#if PLATFORM(THYLACINE)
++#include <errno.h>
++#endif
+ #include <wtf/Borrow.h>
+ #include <wtf/RunLoop.h>
+ 
+@@ -222,6 +225,13 @@ void NetworkDataTaskBlob::download()
+ bool NetworkDataTaskBlob::writeDownload(std::span<const uint8_t> data)
+ {
+     ASSERT(isDownload());
++#if PLATFORM(THYLACINE)
++    if (!m_downloadFile.writeAll(data)) {
++        didFailDownload(downloadWriteError(m_firstRequest.url(), errno));
++        return false;
++    }
++    m_downloadBytesWritten += data.size();
++#else
+     auto bytesWritten = m_downloadFile.write(data);
+     if (bytesWritten != data.size()) {
+         didFailDownload(cancelledError(m_firstRequest));
+@@ -229,9 +239,10 @@ bool NetworkDataTaskBlob::writeDownload(std::span<const uint8_t> data)
+     }
+ 
+     m_downloadBytesWritten += *bytesWritten;
++#endif
+     RefPtr download = protect(m_networkProcess->downloadManager())->download(*m_pendingDownloadID);
+     ASSERT(download);
+-    download->didReceiveData(*bytesWritten, m_downloadBytesWritten, totalSize());
++    download->didReceiveData(data.size(), m_downloadBytesWritten, totalSize());
+     return true;
+ }
+ 
+@@ -265,7 +276,12 @@ void NetworkDataTaskBlob::didFinishDownload()
+     LOG(NetworkSession, "%p - NetworkDataTaskBlob::didFinishDownload", this);
+ 
+     ASSERT(isDownload());
++#if PLATFORM(THYLACINE)
++    if (!m_downloadFile.flushAndClose())
++        return didFailDownload(downloadWriteError(m_firstRequest.url(), errno));
++#else
+     m_downloadFile = { };
++#endif
+ 
+ #if !HAVE(MODERN_DOWNLOADPROGRESS)
+     if (RefPtr extension = std::exchange(m_sandboxExtension, nullptr))
+diff --git a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
+index 9d933566c1..07abaa9bcd 100644
+--- a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
++++ b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
+@@ -52,6 +52,9 @@
+ #include <WebCore/TimingAllowOrigin.h>
+ #include <pal/text/TextEncoding.h>
+ #include <wtf/FileSystem.h>
++#if PLATFORM(THYLACINE)
++#include <errno.h>
++#endif
+ 
+ namespace WebKit {
+ 
+@@ -254,6 +257,16 @@ void NetworkDataTaskCurl::curlDidReceiveResponse(CurlRequest& request, CurlRespo
+     invokeDidReceiveResponse();
+ }
+ 
++#if PLATFORM(THYLACINE)
++ResourceError NetworkDataTask::downloadWriteError(const URL& url, int error)
++{
++    if (error == ENOSPC || error == EDQUOT)
++        return ResourceError(CURLE_WRITE_ERROR, url);
++    return ResourceError(errorDomainWebKitInternal, 0, url, "The file could not be written"_s);
++}
++
++#endif
++
+ void NetworkDataTaskCurl::curlDidReceiveData(CurlRequest&, Ref<SharedBuffer>&& buffer)
+ {
+     Ref protectedThis { *this };
+@@ -265,8 +278,13 @@ void NetworkDataTaskCurl::curlDidReceiveData(CurlRequest&, Ref<SharedBuffer>&& b
+         RELEASE_ASSERT(download);
+         uint64_t bytesWritten = 0;
+         for (auto& segment : buffer.get()) {
++#if PLATFORM(THYLACINE)
++            if (!m_downloadDestinationFile.writeAll(segment.segment->span())) {
++                download->didFail(downloadWriteError(m_response.url(), errno), { });
++#else
+             if (!m_downloadDestinationFile.write(segment.segment->span())) {
+                 download->didFail(ResourceError(CURLE_WRITE_ERROR, m_response.url()), { });
++#endif
+                 invalidateAndCancel();
+                 return;
+             }
+@@ -288,7 +306,18 @@ void NetworkDataTaskCurl::curlDidComplete(CurlRequest&, NetworkLoadMetrics&& net
+     if (isDownload()) {
+         auto* download = m_session->networkProcess().downloadManager().download(*m_pendingDownloadID);
+         RELEASE_ASSERT(download);
++#if PLATFORM(THYLACINE)
++        Ref protectedThis { *this };
++        if (!m_downloadDestinationFile.flushAndClose()) {
++            int error = errno;
++            FileSystem::deleteFile(m_pendingDownloadLocation);
++            download->didFail(downloadWriteError(m_response.url(), error), { });
++            invalidateAndCancel();
++            return;
++        }
++#else
+         m_downloadDestinationFile = { };
++#endif
+         download->didFinish();
+         return;
+     }
 diff --git a/Source/WebKit/PlatformThylacine.cmake b/Source/WebKit/PlatformThylacine.cmake
 index 66548e5edc..79442d54ec 100644
 --- a/Source/WebKit/PlatformThylacine.cmake
@@ -1789,10 +2041,10 @@ index 0000000000..77c8ce001a
 +#endif
 diff --git a/Source/WebKit/UIProcess/API/C/thylacine/WKDownloadThylacine.cpp b/Source/WebKit/UIProcess/API/C/thylacine/WKDownloadThylacine.cpp
 new file mode 100644
-index 0000000000..744957d2b8
+index 0000000000..ea3b17f069
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/API/C/thylacine/WKDownloadThylacine.cpp
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,164 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1830,6 +2082,7 @@ index 0000000000..744957d2b8
 +#include "EngineProgram.h"
 +#include "ProcessStart.h"
 +#include "WKAPICast.h"
++#include <WebCore/HTTPHeaderNames.h>
 +#include <WebCore/ResourceError.h>
 +#include <WebCore/ResourceRequest.h>
 +#include <WebCore/ResourceResponse.h>
@@ -1883,8 +2136,13 @@ index 0000000000..744957d2b8
 +        m_answer = WTF::move(answer);
 +        if (!m_client.comes)
 +            return this->answer(false);
++        // Content-Length counts the encoded bytes. Curl may have decoded the file.
++        auto encoding = response.httpHeaderField(WebCore::HTTPHeaderName::ContentEncoding);
 +        auto length = response.expectedContentLength();
-+        m_client.comes(toAPI(&download), toURLRef(response.url().string().impl()), toAPI(name.impl()), length > 0 ? length : -1, m_client.info);
++        if ((!encoding.isEmpty() && !equalIgnoringASCIICase(encoding, "identity"_s))
++            || (!length && response.httpHeaderField(WebCore::HTTPHeaderName::ContentLength).isEmpty()))
++            length = -1;
++        m_client.comes(toAPI(&download), toURLRef(response.url().string().impl()), toAPI(name.impl()), length, m_client.info);
 +    }
 +
 +    void didReceiveData(DownloadProxy& download, uint64_t bytes, uint64_t, uint64_t) final
@@ -2500,7 +2758,7 @@ index eeaba36856..3883597a4d 100644
  
  void DefaultUndoController::clearAllEditCommands()
 diff --git a/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h b/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h
-index ae33a6b575..e97b109ecb 100644
+index ae33a6b575..a74b5ad84f 100644
 --- a/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h
 +++ b/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h
 @@ -43,6 +43,10 @@
@@ -2519,30 +2777,29 @@ index ae33a6b575..e97b109ecb 100644
      void invalidate();
  
 +#if PLATFORM(THYLACINE)
-+    // Whether the process came near what it may use, or was refused more. Also after it has ended.
++    // Whether its account reports critical pressure at the time of this look.
 +    bool wasShortOfMemory() const;
 +#endif
 +
  #if USE(EXTENSIONKIT)
      const std::optional<ExtensionProcess>& extensionProcess() const LIFETIME_BOUND { return m_process; }
      void setIsRetryingLaunch() { m_isRetryingLaunch = true; }
-@@ -194,6 +203,11 @@ private:
+@@ -194,6 +203,10 @@ private:
      WTF::Win32Handle m_hProcess;
  #endif
  
 +#if OS(THYLACINE)
 +    MemoryAccount::Account m_memory;
-+    uint64_t m_memoryGeneration { 0 };
 +#endif
 +
      const LaunchOptions m_launchOptions;
      bool m_isLaunching { true };
      ProcessID m_processID { 0 };
 diff --git a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
-index 9f69a71c29..c3d85fc84e 100644
+index 9f69a71c29..51d3394f34 100644
 --- a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 +++ b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
-@@ -274,6 +274,28 @@ void endEngine()
+@@ -274,6 +274,29 @@ void endEngine()
          emptyTemporaryDirectory();
  }
  
@@ -2562,7 +2819,8 @@ index 9f69a71c29..c3d85fc84e 100644
 +    if (!m_memory.control)
 +        return false;
 +    auto state = MemoryAccount::stateOf(m_memory.control);
-+    return state && state->generation != m_memoryGeneration;
++    // A generation change alone can be a change of pressure anywhere on the machine.
++    return state && state->level == MemoryAccount::Level::Critical;
 +#else
 +    return false;
 +#endif
@@ -2571,7 +2829,7 @@ index 9f69a71c29..c3d85fc84e 100644
  void ProcessLauncher::launchProcess()
  {
      bool isPage = m_launchOptions.processType == ProcessType::Web;
-@@ -350,6 +372,15 @@ void ProcessLauncher::launchProcess()
+@@ -350,6 +373,13 @@ void ProcessLauncher::launchProcess()
      posix_spawnattr_t attributes;
      RELEASE_ASSERT(!posix_spawnattr_init(&attributes));
  #if OS(THYLACINE)
@@ -2579,8 +2837,6 @@ index 9f69a71c29..c3d85fc84e 100644
 +        m_memory = MemoryAccount::create(memoryForPage() / (m_launchOptions.extraInitializationData.contains<HashTranslatorASCIILiteral>("for-workers"_s) ? WebProcessPool::mostProcessesForWorkers : 1));
 +        if (m_memory.control) {
 +            RELEASE_ASSERT(!posix_spawnattr_setaccount_np(&attributes, m_memory.control.value(), m_memory.incarnation));
-+            if (auto state = MemoryAccount::stateOf(m_memory.control))
-+                m_memoryGeneration = state->generation;
 +        } else
 +            error = errno;
 +    }
@@ -2588,7 +2844,7 @@ index 9f69a71c29..c3d85fc84e 100644
      static constexpr auto capCSPRNGRead = 1ULL << 2;
      RELEASE_ASSERT(!posix_spawnattr_setcaps_np(&attributes, capCSPRNGRead));
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index 1cfb964043..23249dca98 100644
+index e37e0ce006..bc667ba195 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
 @@ -122,6 +122,9 @@
@@ -2656,7 +2912,7 @@ index 1cfb964043..23249dca98 100644
  bool WebPageProxy::tryClose()
  {
      if (!hasRunningProcess())
-@@ -6206,7 +6243,13 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
+@@ -6215,7 +6252,13 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
  
      Site site { navigation.currentRequest().url() };
      Site mainFrameSite = frame.isMainFrame() ? site : Site { pageLoadState().activeURL() };
@@ -2670,12 +2926,13 @@ index 1cfb964043..23249dca98 100644
          this,
          protectedThis = Ref { *this },
          policyAction,
-@@ -6240,6 +6283,13 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
+@@ -6249,6 +6292,14 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
              return;
          }
  
 +#if PLATFORM(THYLACINE)
-+        if (!*mayLeave) {
++        auto filesForDestination = filesToGive(navigation, processNavigatingTo);
++        if (!*mayLeave || processNavigatingTo->wasTerminated() || !filesForDestination) {
 +            receivedPolicyDecision(processInitiatingNavigation, PolicyAction::Ignore, navigation.ptr(), std::nullopt, WTF::move(navigationAction), WillContinueLoadInNewProcess::No, std::nullopt, WTF::move(message), WTF::move(completionHandler));
 +            return;
 +        }
@@ -2684,13 +2941,13 @@ index 1cfb964043..23249dca98 100644
          RefPtr pageClientProtector = pageClient();
          Ref processNavigatingFrom = [&] {
              RefPtr provisionalPage = m_provisionalPage;
-@@ -6326,6 +6376,24 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
+@@ -6335,6 +6386,24 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
              processNavigatingTo->send(Messages::WebPage::LoadRequest(WTF::move(loadParameters)), webPageIDInProcess(processNavigatingTo));
          }
  
 +#if PLATFORM(THYLACINE)
-+        if (policyAction == PolicyAction::Use && navigation->currentRequest().httpBody()) {
-+            letNameFilesOf(navigation, processNavigatingTo, [
++        if (policyAction == PolicyAction::Use && !filesForDestination->isEmpty()) {
++            letNameFilesOf(navigation, processNavigatingTo, *filesForDestination, [
 +                protectedThis = Ref { *this },
 +                navigation,
 +                navigationAction = WTF::move(navigationAction),
@@ -2709,17 +2966,41 @@ index 1cfb964043..23249dca98 100644
          RefPtr item = navigation->reloadItem() ? navigation->reloadItem() : navigation->targetItem();
          std::optional<SandboxExtension::Handle> optionalHandle;
          if (policyAction == PolicyAction::Use && item) {
-@@ -6353,6 +6421,17 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
+@@ -6362,6 +6431,41 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
          receivedPolicyDecision(processInitiatingNavigation, policyAction, navigation.ptr(), websitePoliciesAndProcess(navigation->websitePolicies(), processNavigatingTo), WTF::move(navigationAction), WillContinueLoadInNewProcess::No, WTF::move(optionalHandle), WTF::move(message), WTF::move(completionHandler));
      };
  
 +#if PLATFORM(THYLACINE)
-+    auto continueWhenPageMayBeLeft = [this, protectedThis = Ref { *this }, frame = protect(frame), mayLeave, next = WTF::move(continueWithProcessForNavigation)](Ref<WebProcessProxy>&& process, SuspendedPageProxy* suspendedPage, ASCIILiteral reason) mutable {
++    // A shutdown scope keeps an idle process alive, but the destination can still die while the
++    // question is up. Keep the original selection inputs and the one policy completion. The
++    // pool prepares a fresh choice with its usual bounded retries, without a second question.
++    auto chooseAgain = [
++        this, protectedThis = Ref { *this }, frame = protect(frame), navigation = protect(navigation),
++        chosenFor = navigation.currentRequest().url(), sourceURL, browsingContextGroup = browsingContextGroup.copyRef(),
++        mainFrameSite, processSwapRequestedByClient, lockdownMode, enhancedSecurity, loadedWebArchive,
++        frameInfo = FrameInfoData { frameInfo }, websiteDataStore = websiteDataStore.copyRef()
++    ](Ref<WebProcessProxy>&& oldProcess, ASCIILiteral reason, auto&& next) mutable {
++        if (isClosed() || frame->page() != this || navigation->currentRequest().url() != chosenFor || !m_navigationState->hasNavigation(navigation->navigationID()))
++            return next(WTF::move(oldProcess), nullptr, reason);
++        protect(m_configuration->processPool())->processForNavigation(*this, frame, navigation, sourceURL, browsingContextGroup,
++            WebProcessProxy::IsolatedProcessType::MainFrame, mainFrameSite, processSwapRequestedByClient, lockdownMode,
++            enhancedSecurity, loadedWebArchive, frameInfo, WTF::move(websiteDataStore), WTF::move(next));
++    };
++    auto continueWhenPageMayBeLeft = [
++        this, protectedThis = Ref { *this }, frame = protect(frame), mayLeave,
++        chooseAgain = WTF::move(chooseAgain), next = WTF::move(continueWithProcessForNavigation)
++    ](Ref<WebProcessProxy>&& process, SuspendedPageProxy* suspendedPage, ASCIILiteral reason) mutable {
 +        if (!frame->isMainFrame() || process->coreProcessIdentifier() == frame->process().coreProcessIdentifier())
 +            return next(WTF::move(process), suspendedPage, reason);
 +        auto shutdownPreventingScope = process->shutdownPreventingScope();
-+        askPageBeforeItIsLeft([process = WTF::move(process), shutdownPreventingScope = WTF::move(shutdownPreventingScope), suspendedPage = WeakPtr { suspendedPage }, reason, mayLeave, next = WTF::move(next)](bool isAllowed) mutable {
++        askPageBeforeItIsLeft([
++            process = WTF::move(process), shutdownPreventingScope = WTF::move(shutdownPreventingScope),
++            suspendedPage = WeakPtr { suspendedPage }, reason, mayLeave,
++            chooseAgain = WTF::move(chooseAgain), next = WTF::move(next)
++        ](bool isAllowed) mutable {
 +            *mayLeave = isAllowed;
++            if (isAllowed && process->wasTerminated())
++                return chooseAgain(WTF::move(process), reason, WTF::move(next));
 +            next(WTF::move(process), suspendedPage.get(), reason);
 +        });
 +    };
@@ -2727,7 +3008,7 @@ index 1cfb964043..23249dca98 100644
      browsingContextGroup->sharedProcessForSite(websiteDataStore, policies.get(), preferences, site, mainFrameSite, lockdownMode, enhancedSecurity, protect(m_configuration), frame.isMainFrame() ? IsMainFrame::Yes : IsMainFrame::No, [
          this,
          protectedThis = Ref { *this },
-@@ -6368,7 +6447,11 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
+@@ -6377,7 +6481,11 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
          loadedWebArchive,
          frameInfo = FrameInfoData { frameInfo },
          websiteDataStore = websiteDataStore.copyRef(),
@@ -2739,7 +3020,7 @@ index 1cfb964043..23249dca98 100644
      ](FrameProcess* sharedProcess) mutable {
          if (sharedProcess) {
              navigation->setPendingSharedProcess(*sharedProcess);
-@@ -6848,6 +6931,23 @@ void WebPageProxy::continueNavigationInNewProcess(API::Navigation& navigation, W
+@@ -6857,6 +6965,32 @@ void WebPageProxy::continueNavigationInNewProcess(API::Navigation& navigation, W
          };
      }
  
@@ -2752,7 +3033,16 @@ index 1cfb964043..23249dca98 100644
 +        preventProcessShutdownScope = process->shutdownPreventingScope(),
 +        continuation = WTF::move(continuation)
 +    ] () mutable {
-+        protectedThis->letNameFilesOf(navigation, process, [protectedThis = protectedThis.copyRef(), provisional = WTF::move(provisional), continuation = WTF::move(continuation)] () mutable {
++        if (protectedThis->m_provisionalPage != provisional.ptr())
++            return;
++        auto files = protectedThis->filesToGive(navigation, process);
++        if (!files) {
++            provisional->cancel();
++            if (protectedThis->m_provisionalPage == provisional.ptr())
++                protectedThis->m_provisionalPage = nullptr;
++            return;
++        }
++        protectedThis->letNameFilesOf(navigation, process, *files, [protectedThis = protectedThis.copyRef(), provisional = WTF::move(provisional), continuation = WTF::move(continuation)] () mutable {
 +            // It may have been given up meanwhile.
 +            if (protectedThis->m_provisionalPage == provisional.ptr())
 +                continuation();
@@ -2763,48 +3053,150 @@ index 1cfb964043..23249dca98 100644
      if (m_inspectorController->shouldPauseLoadingForPage(provisionalPage))
          m_inspectorController->setContinueLoadingCallbackForPage(provisionalPage, WTF::move(continuation));
      else
-@@ -8595,6 +8695,53 @@ void WebPageProxy::putOtherLoadAside()
+@@ -8604,6 +8738,155 @@ void WebPageProxy::putOtherLoadAside()
      }
  }
  
-+static Vector<String> filesOf(const FormData* body)
++// Count even a name repeated many times. Keep the exact strings the network process will compare.
++static constexpr unsigned maxFormFiles = 1000;
++
++static std::optional<HashSet<String>> filesOf(const FormData* body)
 +{
-+    Vector<String> paths;
-+    if (!body)
-+        return paths;
-+    for (auto& element : body->elements()) {
-+        if (auto* file = std::get_if<FormDataElement::EncodedFileData>(&element.data))
-+            paths.appendIfNotContains(file->filename);
++    HashSet<String> paths;
++    unsigned count = 0;
++    if (body) {
++        for (auto& element : body->elements()) {
++            if (auto* file = std::get_if<FormDataElement::EncodedFileData>(&element.data)) {
++                if (++count > maxFormFiles || file->filename.isEmpty())
++                    return std::nullopt;
++                paths.add(file->filename);
++            }
++        }
 +    }
 +    return paths;
 +}
 +
-+// The history brings a form's words back, to a process that the user gave no file. The same file may go to the same site once more, and only when the browser
-+// itself loads that entry: its user has been asked then.
-+bool WebPageProxy::mayNameAgain(const API::Navigation& navigation, const URL& url, const String& path) const
++static std::optional<HashSet<String>> savedFiles(const FrameState& state)
 +{
-+    return (navigation.reloadItem() || navigation.targetItem()) && m_filesOfForms.contains(std::pair { Site { url }.toString(), path });
++    HashSet<String> paths;
++    unsigned count = 0;
++    if (state.httpBody) {
++        for (auto& element : state.httpBody->elements) {
++            if (auto* file = std::get_if<HTTPBody::Element::FileData>(&element.data)) {
++                if (++count > maxFormFiles || file->filePath.isEmpty())
++                    return std::nullopt;
++                paths.add(file->filePath);
++            }
++        }
++    }
++    return paths;
 +}
 +
-+// Whoever gets a load may name the files that come with it: a form goes to other sites too, and their pages have processes of their own. Each of these files
-+// was the asking process's to name (decidePolicyForNavigationAction), or went to that site before.
-+void WebPageProxy::letNameFilesOf(API::Navigation& navigation, WebProcessProxy& process, CompletionHandler<void()>&& completionHandler)
++static bool holdsAll(const HashSet<String>& saved, const HashSet<String>& paths)
 +{
-+    auto site = Site { navigation.currentRequest().url() }.toString();
-+    auto paths = filesOf(protect(navigation.currentRequest().httpBody()).get());
 +    for (auto& path : paths) {
-+        std::pair entry { site, path };
-+        m_filesOfForms.removeFirst(entry);
-+        if (m_filesOfForms.size() == 1000)
-+            m_filesOfForms.removeAt(0);
-+        m_filesOfForms.append(WTF::move(entry));
++        if (!saved.contains(path))
++            return false;
 +    }
-+    // A new process is given the entry, whose words are the word of an earlier one.
-+    if (RefPtr item = navigation.reloadItem() ? navigation.reloadItem() : navigation.targetItem(); item && item->mainFrameState().httpBody) {
-+        for (auto& element : item->mainFrameState().httpBody->elements) {
-+            if (auto* file = std::get_if<HTTPBody::Element::FileData>(&element.data); file && mayNameAgain(navigation, navigation.currentRequest().url(), file->filePath))
-+                paths.appendIfNotContains(file->filePath);
++    return true;
++}
++
++// The process can have been replaced along with every frame identifier. Follow the restored frame's
++// place among its siblings in that case. This test can excuse a refusal, never give a file.
++static bool wasInFrame(WebBackForwardListItem& item, WebFrameProxy& frame, const WebProcessProxy& process, const URL& url, const HashSet<String>& paths)
++{
++    if (!item.isToldTo(process))
++        return false;
++    RefPtr saved = item.mainFrameItem().childItemForFrameID(frame.frameID());
++    if (!saved) {
++        Vector<uint64_t> places;
++        for (RefPtr child = &frame; !child->isMainFrame(); child = child->parentFrame()) {
++            auto index = child->indexInFrameTreeSiblings();
++            if (!index || !child->parentFrame())
++                return false;
++            places.append(*index);
 +        }
++        saved = &item.mainFrameItem();
++        while (!places.isEmpty()) {
++            saved = saved->childItemAtIndex(places.takeLast());
++            if (!saved)
++                return false;
++        }
++    }
++    if (url != URL { saved->frameState().urlString })
++        return false;
++    auto files = savedFiles(saved->frameState());
++    return files && holdsAll(*files, paths);
++}
++
++// A page can name an item too. Only the main frame of the browser's own outstanding navigation
++// may get a fresh grant, and only for files in that very entry which already went to this site.
++bool WebPageProxy::mayNameAgain(const API::Navigation& navigation, const URL& url, const HashSet<String>& paths) const
++{
++    if (&navigation != m_awaitedNavigation.get())
++        return false;
++    RefPtr item = navigation.reloadItem() ? navigation.reloadItem() : navigation.targetItem();
++    if (!item || url != URL { item->url() })
++        return false;
++    auto saved = savedFiles(item->mainFrameState());
++    if (!saved || !holdsAll(*saved, paths))
++        return false;
++    auto site = Site { url }.toString();
++    HashSet<String> sent;
++    for (auto& entry : m_filesOfForms) {
++        if (entry.first == site)
++            sent.add(entry.second);
++    }
++    return holdsAll(sent, paths);
++}
++
++static bool processForForm(const WebProcessProxy& process, const URL& url)
++{
++    Site destination { url };
++    if (destination.domain().isEmpty() || process.localPlace().isGiven() || !process.isOnlyFor(destination.domain()))
++        return false;
++    for (auto& previous : process.allowedFirstPartiesForCookiesData().second) {
++        if (!previous.domain().isEmpty() && previous != destination)
++            return false;
++    }
++    // A newly chosen process may not have started its first provisional load yet.
++    auto& site = process.site();
++    if (site)
++        return *site == destination;
++    return site.error() == WebProcessProxy::SiteState::NotYetSpecified && !process.hasCommittedAnyProvisionalLoads();
++}
++
++// Check the receiver after process selection and again when a deferred provisional page starts.
++// It can be different from the process that asked. A history load can bring the body with the
++// item instead of the request. Refuse the whole load if any grant would be missing.
++std::optional<HashSet<String>> WebPageProxy::filesToGive(const API::Navigation& navigation, const WebProcessProxy& process) const
++{
++    auto& request = navigation.currentRequest();
++    auto files = filesOf(protect(request.httpBody()).get());
++    RefPtr item = navigation.reloadItem() ? navigation.reloadItem() : navigation.targetItem();
++    if (!files || !item)
++        return files;
++    auto saved = savedFiles(item->mainFrameState());
++    if (!saved)
++        return std::nullopt;
++    files->addAll(*saved);
++    files->removeIf([&](auto& path) { return process.pathsForNetworkProcess().contains(path); });
++    if (!files->isEmpty() && (!mayNameAgain(navigation, request.url(), *files) || !processForForm(process, request.url())))
++        return std::nullopt;
++    return files;
++}
++
++void WebPageProxy::letNameFilesOf(API::Navigation& navigation, WebProcessProxy& process, const HashSet<String>& files, CompletionHandler<void()>&& completionHandler)
++{
++    auto paths = copyToVector(files);
++    if (!paths.isEmpty()) {
++        auto site = Site { navigation.currentRequest().url() }.toString();
++        m_filesOfForms.removeAllMatching([&](auto& entry) { return entry.first == site && files.contains(entry.second); });
++        auto total = m_filesOfForms.size() + paths.size();
++        if (total > maxFormFiles)
++            m_filesOfForms.removeAt(0, total - maxFormFiles);
++        for (auto& path : paths)
++            m_filesOfForms.append(std::pair { site, path });
 +    }
 +    if (paths.isEmpty())
 +        return completionHandler();
@@ -2817,30 +3209,88 @@ index 1cfb964043..23249dca98 100644
  void WebPageProxy::pageGoesTo(BackForwardItemIdentifier identifier, const WebProcessProxy& process)
  {
      RefPtr item = m_awaitedNavigation ? m_awaitedNavigation->targetItem() : nullptr;
-@@ -10506,7 +10653,11 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -10365,6 +10648,10 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+     }
+ 
+ #if PLATFORM(THYLACINE)
++    // Check the message itself even when the browser is about to replace the request.
++    RefPtr messageBody = navigationActionData.request.httpBody();
++    auto namesInMessage = filesOf(messageBody.get());
++    MESSAGE_CHECK_COMPLETION(process, namesInMessage, originalCompletionHandler(PolicyDecision { isNavigatingToAppBoundDomain() }));
+     // What a question asks for is written into the navigation that it names, and the browser believes that one from then on.
+     if (navigationActionData.navigationID) {
+         RefPtr named = m_navigationState->navigation(*navigationActionData.navigationID);
+@@ -10512,12 +10799,32 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+     MESSAGE_CHECK_URL_COMPLETION(process, navigationActionData.invalidURLString, completionHandler(PolicyDecision { isNavigatingToAppBoundDomain() }));
+     MESSAGE_CHECK_COMPLETION(process, navigationActionData.invalidURLString.isNull() || !URL(navigationActionData.invalidURLString).isValid(), completionHandler(PolicyDecision { isNavigatingToAppBoundDomain() }));
+ 
++#if PLATFORM(THYLACINE)
++    if (request.httpBody() != messageBody.get()) {
++        MESSAGE_CHECK_COMPLETION(process, holdsAll(process->pathsForNetworkProcess(), *namesInMessage), completionHandler(PolicyDecision { isNavigatingToAppBoundDomain() }));
++        namesInMessage = filesOf(protect(request.httpBody()).get());
++    }
++    auto missing = WTF::move(namesInMessage);
++    MESSAGE_CHECK_COMPLETION(process, missing, completionHandler(PolicyDecision { isNavigatingToAppBoundDomain() }));
++    missing->removeIf([&](auto& path) { return process->pathsForNetworkProcess().contains(path); });
++    if (!missing->isEmpty()) {
++        RefPtr item = navigation->reloadItem() ? navigation->reloadItem() : navigation->targetItem();
++        if (!item)
++            item = backForwardList().currentItem();
++        // An honest process can have received the body of this frame from the browser. Account
++        // for every missing name before refusing, so an unrelated file remains a bad message.
++        MESSAGE_CHECK_COMPLETION(process, item && wasInFrame(*item, frame, process, request.url(), *missing), completionHandler(PolicyDecision { isNavigatingToAppBoundDomain() }));
++        if (!frame.isMainFrame() || !mayNameAgain(*navigation, request.url(), *missing))
++            return completionHandler(PolicyDecision { isNavigatingToAppBoundDomain() });
++    }
++#else
      if (RefPtr body = request.httpBody()) {
          for (auto& element : body->elements()) {
              if (auto* fileData = std::get_if<WebCore::FormDataElement::EncodedFileData>(&element.data))
-+#if PLATFORM(THYLACINE)
-+                MESSAGE_CHECK_COMPLETION(process, process->hasGrantedSandboxExtensionForFile(URL::fileURLWithFileSystemPath(fileData->filename)) || mayNameAgain(*navigation, request.url(), fileData->filename), completionHandler(PolicyDecision { isNavigatingToAppBoundDomain() }));
-+#else
                  MESSAGE_CHECK_COMPLETION(process, process->hasGrantedSandboxExtensionForFile(URL::fileURLWithFileSystemPath(fileData->filename)), completionHandler(PolicyDecision { isNavigatingToAppBoundDomain() }));
-+#endif
          }
      }
++#endif
  
-@@ -11628,7 +11779,10 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+     navigationID = navigation->navigationID();
+ #if PLATFORM(THYLACINE)
+@@ -11536,12 +11843,17 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+     MESSAGE_CHECK_COMPLETION(process, originatingFrame->page() == this, reply(std::nullopt, std::nullopt));
+     MESSAGE_CHECK_COMPLETION(process, !originatingFrameInfoData.webPageProxyID || *originatingFrameInfoData.webPageProxyID == m_identifier, reply(std::nullopt, std::nullopt));
  
++#if PLATFORM(THYLACINE)
++    auto names = filesOf(protect(request.httpBody()).get());
++    MESSAGE_CHECK_COMPLETION(process, names && holdsAll(process->pathsForNetworkProcess(), *names), reply(std::nullopt, std::nullopt));
++#else
+     if (RefPtr body = request.httpBody()) {
+         for (auto& element : body->elements()) {
+             if (auto* fileData = std::get_if<WebCore::FormDataElement::EncodedFileData>(&element.data))
+                 MESSAGE_CHECK_COMPLETION(process, process->hasGrantedSandboxExtensionForFile(URL::fileURLWithFileSystemPath(fileData->filename)), reply(std::nullopt, std::nullopt));
+         }
+     }
++#endif
+ 
+     MESSAGE_CHECK_COMPLETION(process, (!navigationActionData.frameInfo.webPageProxyID || process->isAssociatedWithPage(*navigationActionData.frameInfo.webPageProxyID)), reply(std::nullopt, std::nullopt));
+     MESSAGE_CHECK_COMPLETION(process, (!originatingFrameInfoData.webPageProxyID || process->isAssociatedWithPage(*originatingFrameInfoData.webPageProxyID)), reply(std::nullopt, std::nullopt));
+@@ -11577,6 +11889,7 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+         navigationDataForNewProcess = WTF::move(navigationDataForNewProcess),
+ #if PLATFORM(THYLACINE)
+         openingVisit = WTF::move(openingVisit),
++        files = copyToVector(*names),
+ #endif
+         shouldOpenExternalURLsPolicy = navigationActionData.shouldOpenExternalURLsPolicy,
+         openedBlobURL,
+@@ -11638,6 +11951,10 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
              reply(std::nullopt, std::nullopt);
  #if PLATFORM(THYLACINE)
-+            auto files = filesOf(protect(request.httpBody()).get());
              newPage->loadRequest(WTF::move(request), shouldOpenExternalURLsPolicy, NavigationUpgradeToHTTPSBehavior::BasedOnPolicy, WTF::move(navigationDataForNewProcess), nullptr, isRequestFromClientOrUserInput, nullptr, &openingVisit);
++            Ref receivingProcess = newPage->legacyMainFrameProcess();
++            receivingProcess->addPathsForNetworkProcess(files);
 +            for (auto& path : files)
-+                protect(newPage->legacyMainFrameProcess())->addPreviouslyApprovedFileURL(URL::fileURLWithFileSystemPath(path));
++                receivingProcess->addPreviouslyApprovedFileURL(URL::fileURLWithFileSystemPath(path));
  #else
              newPage->loadRequest(WTF::move(request), shouldOpenExternalURLsPolicy, NavigationUpgradeToHTTPSBehavior::BasedOnPolicy, WTF::move(navigationDataForNewProcess), nullptr, isRequestFromClientOrUserInput);
  #endif
-@@ -12198,9 +12352,20 @@ void WebPageProxy::runBeforeUnloadConfirmPanel(IPC::Connection& connection, Fram
+@@ -12207,9 +12524,20 @@ void WebPageProxy::runBeforeUnloadConfirmPanel(IPC::Connection& connection, Fram
      webProcess->stopResponsivenessTimer();
      bool shouldResumeTimerAfterPrompt = internals().tryCloseTimeoutTimer.isActive();
      internals().tryCloseTimeoutTimer.stop();
@@ -2862,7 +3312,7 @@ index 1cfb964043..23249dca98 100644
                  protectedThis->internals().tryCloseTimeoutTimer.startOneShot(tryCloseTimeoutDelay);
              completionHandler(shouldClose);
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.h b/Source/WebKit/UIProcess/WebPageProxy.h
-index c01c4f65fa..9d97bf0986 100644
+index c01c4f65fa..e63b2d680e 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.h
 +++ b/Source/WebKit/UIProcess/WebPageProxy.h
 @@ -526,6 +526,7 @@ class NativeWebTouchEvent;
@@ -2884,18 +3334,19 @@ index c01c4f65fa..9d97bf0986 100644
  #if PLATFORM(GTK) || PLATFORM(WPE)
      void startDrag(WebCore::SelectionData&&, OptionSet<WebCore::DragOperation>, std::optional<WebCore::ShareableBitmapHandle>&& dragImage, WebCore::IntPoint&& dragImageHotspot);
  #endif
-@@ -1853,6 +1858,10 @@ public:
+@@ -1853,6 +1858,11 @@ public:
      void askForAnswer();
      void hasAnswered(API::Navigation&);
      void putOtherLoadAside();
-+    bool mayNameAgain(const API::Navigation&, const URL&, const String& path) const;
-+    void letNameFilesOf(API::Navigation&, WebProcessProxy&, CompletionHandler<void()>&&);
++    bool mayNameAgain(const API::Navigation&, const URL&, const HashSet<String>&) const;
++    std::optional<HashSet<String>> filesToGive(const API::Navigation&, const WebProcessProxy&) const;
++    void letNameFilesOf(API::Navigation&, WebProcessProxy&, const HashSet<String>&, CompletionHandler<void()>&&);
 +    // Answers true when the page that is there may be left. Only its user holds it back.
 +    void askPageBeforeItIsLeft(CompletionHandler<void(bool)>&&);
      // The committed page's origin. Empty for an opaque origin or one the browser cannot confirm.
      const String& originOfPage() const { return m_originOfPage; }
  #endif
-@@ -4388,7 +4397,14 @@ private:
+@@ -4388,7 +4398,14 @@ private:
      HashSet<CheckedRef<WebProcessProxy>> m_unresponsiveProcesses;
  #if PLATFORM(THYLACINE)
      RefPtr<API::Navigation> m_awaitedNavigation;
@@ -3267,10 +3718,10 @@ index 0000000000..739adae577
 +} // namespace WebKit
 diff --git a/Source/WebKit/UIProcess/thylacine/PageDrag.cpp b/Source/WebKit/UIProcess/thylacine/PageDrag.cpp
 new file mode 100644
-index 0000000000..7f97d29391
+index 0000000000..56db1aa3ae
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/thylacine/PageDrag.cpp
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,155 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -3306,6 +3757,7 @@ index 0000000000..7f97d29391
 +#include "WebPageProxy.h"
 +#include "WebProcessProxy.h"
 +#include <WebCore/DragActions.h>
++#include <algorithm>
 +
 +namespace WebKit {
 +using namespace WebCore;
@@ -3348,6 +3800,10 @@ index 0000000000..7f97d29391
 +            picture = nullptr;
 +    }
 +    auto size = picture ? picture->size() : IntSize { };
++    if (size.isEmpty())
++        hotspot = { };
++    else
++        hotspot = { std::clamp(hotspot.x(), 0, size.width() - 1), std::clamp(hotspot.y(), 0, size.height() - 1) };
 +    m_client.begins(toAPI(protect(m_page.get()).ptr()), picture ? picture->span().data() : nullptr, picture ? picture->bytesPerRow() : 0, toAPI(size), toAPI(hotspot), m_client.info);
 +}
 +

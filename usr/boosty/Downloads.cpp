@@ -15,7 +15,9 @@
 #include <unicode/uchar.h>
 #include <unistd.h>
 #include <utility>
+#include <wtf/CryptographicallyRandomNumber.h>
 #include <wtf/FileSystem.h>
+#include <wtf/Scope.h>
 #include <wtf/RunLoop.h>
 #include <wtf/SafeStrerror.h>
 #include <wtf/text/CString.h>
@@ -296,8 +298,8 @@ void Downloads::isComplete(File& file, const String& path)
     file.stage = Stage::Moves;
     WKDownloadSetTaker(std::exchange(file.download, nullptr).get(), nullptr);
     m_changed();
-    m_queue->dispatch([isOver = m_isOver, weak = WeakPtr { *this }, number = file.number, path = path.isolatedCopy(), name = file.name.isolatedCopy()]() mutable {
-        auto moved = move(path, name, *isOver);
+    m_queue->dispatch([isOver = m_isOver, weak = WeakPtr { *this }, number = file.number, path = path.isolatedCopy(), name = file.name.isolatedCopy(), length = file.length.value_or(file.written)]() mutable {
+        auto moved = move(path, name, length, *isOver);
         if (!moved.trouble.isNull())
             unlink(path.utf8().data());
         RunLoop::mainSingleton().dispatch([weak = WTF::move(weak), number, name = WTF::move(moved.name).isolatedCopy(), trouble = WTF::move(moved.trouble).isolatedCopy()] {
@@ -305,27 +307,43 @@ void Downloads::isComplete(File& file, const String& path)
             if (!file)
                 return;
             file->stage = trouble.isNull() ? Stage::Here : Stage::Lost;
-            if (trouble.isNull())
-                file->name = name;
+            file->name = name;
             file->trouble = trouble;
             weak->m_changed();
         });
     });
 }
 
-bool copy(int from, int to, const std::atomic<bool>& isOver)
+static bool copyBytes(int from, int to, uint64_t length, const std::atomic<bool>& isOver, CopyOf kind)
 {
+    bool untilEnd = kind == CopyOf::ChosenFile && !length;
     Vector<uint8_t> buffer(256 * 1024);
     while (!isOver) {
-        auto got = read(from, buffer.mutableSpan().data(), buffer.size());
+        size_t count = buffer.size();
+        if (kind == CopyOf::ChosenFile && !untilEnd) {
+            if (!length)
+                return true;
+            count = std::min<uint64_t>(length, count);
+        }
+        auto got = read(from, buffer.mutableSpan().data(), count);
         if (got < 0 && errno == EINTR)
             continue;
-        if (got <= 0)
-            return !got;
+        if (got < 0)
+            return false;
+        if (!untilEnd && ((!got && length) || static_cast<uint64_t>(got) > length)) {
+            errno = EIO;
+            return false;
+        }
+        if (!got)
+            return true;
+        if (!untilEnd)
+            length -= got;
         for (auto left = buffer.span().first(got); !left.empty();) {
             auto put = write(to, left.data(), left.size());
             if (put < 0 && errno == EINTR)
                 continue;
+            if (!put)
+                errno = EIO;
             if (put <= 0)
                 return false;
             left = left.subspan(put);
@@ -335,10 +353,32 @@ bool copy(int from, int to, const std::atomic<bool>& isOver)
     return false;
 }
 
-// Not on the main thread. The process that wrote the file reads what strangers send, so nothing is taken for granted of what lies there.
-auto Downloads::move(const String& path, const String& name, const std::atomic<bool>& isOver) -> Moved
+static bool syncWrites(int fd)
 {
-    auto sentence = [](int error) {
+    while (fsync(fd)) {
+        if (errno != EINTR)
+            return false;
+    }
+    return true;
+}
+
+bool copyAndClose(int from, int to, uint64_t length, const std::atomic<bool>& isOver, CopyOf kind)
+{
+    int error = copyBytes(from, to, length, isOver, kind) && syncWrites(to) ? 0 : errno;
+    // The descriptor may already have been reused after a failed close.
+    if (close(to) && !error)
+        error = errno;
+    if (error)
+        errno = error;
+    return !error;
+}
+
+// Not on the main thread. The process that wrote the file reads what strangers send, so nothing is taken for granted of what lies there.
+auto Downloads::move(const String& path, const String& name, uint64_t length, const std::atomic<bool>& isOver) -> Moved
+{
+    auto sentence = [](int error) -> String {
+        if (error == ENOSPC || error == EDQUOT)
+            return "Not saved: there was no room for it"_s;
         return makeString("Not saved: "_s, String::fromUTF8(safeStrerror(error).data()));
     };
     auto* home = getenv("HOME");
@@ -349,14 +389,38 @@ auto Downloads::move(const String& path, const String& name, const std::atomic<b
         return { name, sentence(errno) };
 
     auto source = path.utf8();
-    UnixFileDescriptor file { open(source.data(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), UnixFileDescriptor::Adopt };
+    // Thylacine requires write authority for fsync, including before a rename.
+    UnixFileDescriptor file { open(source.data(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), UnixFileDescriptor::Adopt };
     struct stat is;
     if (!file || fstat(file.value(), &is) || !S_ISREG(is.st_mode))
         return { name, "Not saved: the engine handed over no file"_s };
+    if (is.st_size < 0 || static_cast<uint64_t>(is.st_size) != length)
+        return { name, "Not saved: it broke off"_s };
+    if (!syncWrites(file.value()))
+        return { name, sentence(errno) };
 
+    struct stat homeDirectory;
+    if (stat(directory.utf8().data(), &homeDirectory))
+        return { name, sentence(errno) };
+    bool mustCopy = is.st_dev != homeDirectory.st_dev;
+    CString hidden;
+    auto removeCopy = makeScopeExit([&] {
+        if (!hidden.isNull())
+            unlink(hidden.data());
+    });
     auto [stem, kind] = partsOf(name);
     static constexpr unsigned mostOfOneName = 1000;
     for (unsigned number = 1; number <= mostOfOneName; ++number) {
+        if (mustCopy && hidden.isNull()) {
+            // Reserve the visible name only once a complete copy is beside it.
+            auto path = makeString(directory, "/.boosty-"_s, cryptographicallyRandomNumber<uint64_t>()).utf8();
+            UnixFileDescriptor copy { open(path.data(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), UnixFileDescriptor::Adopt };
+            if (!copy)
+                return { name, sentence(errno) };
+            hidden = WTF::move(path);
+            if (fstat(copy.value(), &is) || !copyAndClose(file.value(), copy.release(), length, isOver))
+                return { name, sentence(errno) };
+        }
         auto free = number == 1 ? name : makeString(stem, " ("_s, number, ')', kind);
         auto target = makeString(directory, '/', free).utf8();
         UnixFileDescriptor place { open(target.data(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), UnixFileDescriptor::Adopt };
@@ -364,24 +428,40 @@ auto Downloads::move(const String& path, const String& name, const std::atomic<b
             continue;
         if (!place)
             return { name, sentence(errno) };
-        // From here on the name is this file's.
-        if (!rename(source.data(), target.data())) {
-            struct stat there;
-            if (lstat(target.data(), &there) || there.st_dev != is.st_dev || there.st_ino != is.st_ino) {
-                unlink(target.data());
-                return { name, "Not saved: the engine handed over no file"_s };
-            }
+        auto removeTarget = [&](const String& trouble) -> Moved {
+            if (unlink(target.data()) && errno != ENOENT)
+                return { free, "Check ~/downloads: Boosty could not remove this file after an error"_s };
+            return { name, trouble };
+        };
+        if (close(place.release()))
+            return removeTarget(sentence(errno));
+        if (rename(mustCopy ? hidden.data() : source.data(), target.data())) {
+            int error = errno;
+            if (mustCopy)
+                return removeTarget(sentence(error));
+            if (unlink(target.data()) && errno != ENOENT)
+                return { free, "Check ~/downloads: Boosty could not remove this file after an error"_s };
+            // Different mounts can have the same device number. Retry this name with a local copy.
+            mustCopy = true;
+            --number;
+            continue;
+        }
+        if (mustCopy)
+            hidden = { };
+        struct stat there;
+        if (lstat(target.data(), &there) || there.st_dev != is.st_dev || there.st_ino != is.st_ino
+            || there.st_size < 0 || static_cast<uint64_t>(there.st_size) != length) {
+            return removeTarget("Not saved: the engine handed over no file"_s);
+        }
+        if (mustCopy)
+            unlink(source.data());
+        else {
             // What comes from outside is no program before its user says so.
             fchmod(file.value(), 0644);
-            return { free, { } };
+            if (close(file.release()))
+                return removeTarget(sentence(errno));
         }
-        bool isCopied = copy(file.value(), place.value(), isOver);
-        auto error = errno;
-        unlink(source.data());
-        if (isCopied)
-            return { free, { } };
-        unlink(target.data());
-        return { name, sentence(error) };
+        return { free, { } };
     }
     return { name, "Not saved: too many files have this name"_s };
 }

@@ -99,6 +99,9 @@ if (location.search === '?shuts') setTimeout(() => close(), 6000);
         elif path == '/large': # /large?N: a file of N bytes
             self.send_response(200); self.send_header('Content-Type', 'text/plain'); self.send_header('Content-Length', query); self.send_header('Content-Disposition', 'attachment; filename="large.bin"'); self.end_headers()
             for at in range(0, int(query), 1 << 20): self.wfile.write(b'l' * min(1 << 20, int(query) - at))
+        elif path == '/sends-frame': # as /sends, and the answer comes into a frame below
+            self.say(PAGE % 'sends' + f'<form method="post" target="up" enctype="multipart/form-data" action="{html.escape(urllib.parse.unquote(query))}"><input name="file" type="file" onchange="document.title = `has ${{this.files[0].name}}`" '
+                'style="position:absolute;left:0;top:0;width:400px;height:30px;font:16px sans-serif"><input type="submit" style="position:absolute;left:0;top:100px;width:640px;height:300px"></form><iframe name="up" style="position:absolute;left:0;top:450px;width:640px;height:100px"></iframe>')
         elif path == '/goes': self.say(PAGE % 'goes' + f'<script>onclick = () => {{ location = "/file?left.txt"; setTimeout(() => location = "{urllib.parse.unquote(query)}", 700); }}</script>')
         elif path == '/half':
             query, _, before = query.partition(','); time.sleep(float(before or 0) / 1000)
@@ -119,7 +122,7 @@ if (location.search === '?shuts') setTimeout(() => close(), 6000);
                 '<input id="a" style="top:0"><div id="b" contenteditable style="top:60px"><b>bold</b> word</div>' + ''.join(f'<div id="{name}" contenteditable style="top:130px;left:{left}px;width:280px;background:#ddeedd"></div>' for name, left in (('c', 0), ('d', 300), ('e', 600))) + '''<script>
     const kind = location.search.slice(1).split('='), a = document.getElementById('a');
     const isRich = place => [...place.querySelectorAll('*')].some(part => getComputedStyle(part).fontWeight > 500);
-    oninput = ({ target }) => { document.title = target === a ? `a[${a.value}]` : `${target.id}[${target.textContent.replaceAll('\\u00a0', ' ')}] ${isRich(target) ? 'rich' : 'plain'}`; };
+    oninput = ({ target }) => { document.title = target === a ? `a[${a.value}]` : `${target.id}[${target.textContent.replaceAll('\\u00a0', ' ')}] ${isRich(target) ? 'rich' : 'plain'}${target.querySelector('[href]') ? ' and links' : ''}`; };
     const copies = text => { const t = document.createElement('textarea'); t.value = text; document.body.append(t); t.select(); const did = document.execCommand('copy'); t.remove(); document.title = `copied ${did}`; };
     const does = { much: () => copies('x'.repeat(kind[1] << 20)), control: () => copies('words'), behind: () => copies('words'), own: () => copies('words'), empty: () => copies('\\x01'), late: () => setTimeout(() => { copies('late'); document.title = 'late'; }, 6500), reads: async () => {
         a.focus(); document.execCommand('paste'); let read = 'refused'; try { read = await navigator.clipboard.readText(); } catch { } document.title = `${read} [${a.value}]`; } };
@@ -131,6 +134,7 @@ if (location.search === '?shuts') setTimeout(() => close(), 6000);
     does.opens = () => { open('/clip?closes'); a.focus(); };
     onclick = ({ clientY }) => { if (clientY > 200) does[kind[0]]?.(); };
     const writes = pairs => oncopy = event => { for (const [type, data] of pairs) event.clipboardData.setData(type, data); event.preventDefault(); };
+    if (kind[0] === 'marks') document.getElementById('b').innerHTML = '<a href=mailto:cat@bank.localhost><b>bold</b></a> word';
     if (kind[0] === 'slow') oncopy = () => { const end = performance.now() + 500; while (performance.now() < end); };
     if (kind[0] === 'behind') writes([['text/plain', 'words'], ['text/html', '<i>' + 'x'.repeat(kind[1] << 20)]]);
     if (kind[0] === 'control') writes([['text/plain', 'a\\x1b[31mb\\r\\nc\\td\\x9b']]);
@@ -195,7 +199,7 @@ if (location.search === '?shuts') setTimeout(() => close(), 6000);
             else:
                 body = (PAGE % ('refused ' + (words or 'nobody'))).encode(); self.send_response(401); self.send_header('WWW-Authenticate', 'Basic realm="Your bank%s"' % query)
                 self.send_header('Content-Type', 'text/html'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
-        elif path == '/secrets': self.say(PAGE % 'secrets' + ''.join(f'<iframe src="/secret?{i}"></iframe>' for i in range(6)))
+        elif path == '/secrets': self.say(PAGE % 'secrets' + ''.join(f'<iframe src="/secret?{i}"></iframe>' for i in range(6)) + ('<script>setTimeout(() => { const a = document.createElement("a"); a.href = "/file?own.txt"; a.download = ""; a.click(); }, 2500)</script>' if query == 'file' else ''))
         elif path == '/stuck': self.say(PAGE % 'stuck' + '<script>onbeforeunload = () => { while (true); }</script>')
         elif path == '/leaves': self.say(PAGE % 'leaves' + '<script>onbeforeunload = event => { event.preventDefault(); return "Your bank says: stay"; }</script>')
         elif path == '/words': # "needle" at five places, two in sight and the last in a frame; the page says where it stands and which keys it got

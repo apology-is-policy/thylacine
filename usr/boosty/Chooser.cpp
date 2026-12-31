@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <wtf/CryptographicallyRandomNumber.h>
 #include <wtf/RunLoop.h>
 #include <wtf/SafeStrerror.h>
 #include <wtf/text/StringView.h>
@@ -124,9 +125,8 @@ static String wordsOf(int error)
 
 void Chooser::give(const String& words, Function<void(Given&&)>&& done)
 {
-    static unsigned number;
     ++m_copies;
-    auto place = makeString(toString(adoptWK(WKFilesCopyDirectory()).get()), "/give-"_s, ++number);
+    auto place = makeString(toString(adoptWK(WKFilesCopyDirectory()).get()), "/give-"_s, cryptographicallyRandomNumber<uint64_t>(), '-', cryptographicallyRandomNumber<uint64_t>());
     m_gives->dispatch([weakThis = WeakPtr { *this }, shared = m_shared, path = pathOf(words).isolatedCopy(), place = place.isolatedCopy(), done = WTF::move(done)]() mutable {
         auto copyIt = [&]() -> Given {
             if (path.isNull())
@@ -144,10 +144,18 @@ void Chooser::give(const String& words, Function<void(Given&&)>&& done)
             auto target = makeString(place, '/', name).utf8();
             if (mkdir(place.utf8().data(), 0700))
                 return { { }, wordsOf(errno) };
-            shared->copies.append(target);
             UnixFileDescriptor there { open(target.data(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600), UnixFileDescriptor::Adopt };
-            if (!there || !copy(file.value(), there.value(), shared->isOver))
-                return { { }, makeString("Boosty cannot make a copy for the page: "_s, String::fromUTF8(safeStrerror(errno).data()), '.') };
+            bool created = !!there;
+            if (!created || is.st_size < 0 || !copyAndClose(file.value(), there.release(), is.st_size, shared->isOver, CopyOf::ChosenFile)) {
+                int error = is.st_size < 0 ? EIO : errno;
+                if (created)
+                    unlink(target.data());
+                rmdir(place.utf8().data());
+                if (error == ENOSPC || error == EDQUOT)
+                    return { { }, "Boosty cannot make a copy for the page: there was no room for it."_s };
+                return { { }, makeString("Boosty cannot make a copy for the page: "_s, String::fromUTF8(safeStrerror(error).data()), '.') };
+            }
+            shared->copies.append(target);
             return { makeString(place.substring(place.reverseFind('/')), '/', name), { } };
         };
         auto given = copyIt();
