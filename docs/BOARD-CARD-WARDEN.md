@@ -1,12 +1,134 @@
 # Warden and the CM4 card server
 
 31 December 2026. This is the broker part of
-[the board storage design](BOARD-STORAGE-DESIGN.md), sections 4, 6–8 and 11–12.
+[the board storage design](BOARD-STORAGE-DESIGN.md), sections 4, 6–8 and 11–13.
 The first broker changes build on Leda's card server at `37143511f`.
 The first QEMU boot through both disk services used `9047268ea`
 and reached a disk-backed root. It needs the byte service fix, bounded
 card probe, buttonless `power-key`, shutdown checks and the shared
 keeper identity. An older driver cannot satisfy the new handshake.
+
+## One RAM write comparison (section 13, 31 December 2026)
+
+This is the broker half of a private test. The section 13 decision
+and client are on Leda's companion branch. No installed entry selects
+the test. Preparing media and a physical boot need separate decisions.
+
+| Warden example | Program at `/bin/board-owner` | Required tree |
+| --- | --- | --- |
+| `cm4-write` | `cm4-write-owner` | Same validated mailbox and EMMC2 as `cm4-read`, no simulation markers |
+| `qemu-owner-write` | `qemu-owner` | RAM, empty `thylacine,qemu-owner`, one scenario, no Warden death, card disk or read marker |
+
+Never combine a simulated archive with physical media. Tree markers
+guard against packaging mistakes. They cannot authenticate the machine.
+The simulated owner has no hardware or driver rights. The physical
+owner gets the property mailbox and one DMA page. It accepts only
+`pool-record=3`. The ordinary physical executable still rejects that word.
+
+1. PID 1 supplies `card-notice=3,4` plus separate stdin and stdout
+   pipes. Verify directions and three distinct FIFO identities.
+   Start only the shutdown keeper, owner and cardfs. Require the exact
+   EMC2 record through EOF, READY and continued owner life. Give cardfs
+   the two fixed words and `notice=3`. Keep the sole stop writer.
+2. Time cardfs from before spawn through READY, excluding the next
+   owner check. Require a fresh SAME before writing `STAYING\n`.
+   Withdraw Warden's notice writer immediately, even on failure.
+   Keep stdout open. Report `warden: cardfs ready after N ms` only
+   after the watch ends so a slow console cannot delay withdrawal.
+3. PID 1 compares the plan and old bytes, waits at least 30 seconds
+   from STAYING, reads fresh health, then sends one `?`. Warden also
+   checks 30 seconds from just before publishing STAYING. Withhold
+   leave on an early observation, a second byte or early EOF. The
+   pipe carries no send timestamp. The trusted sender enforces its
+   own interval and keeps the writer until the complete reply and EOF.
+4. Keep asking the owner every two seconds from the previous success.
+   A request arriving mid-renewal is pending until that exchange
+   finishes. Ask again specifically for it. Each exchange gets eight
+   seconds total, including fragments. The client's 18 seconds allow
+   both exchanges and two seconds for scheduling and pipes. Only with
+   a fresh SAME and all children live does Warden write `WRITE\n`
+   and close stdout. EOF on stdin is then harmless. Extra data fails.
+5. Keep watching through writes and readback. On loss drop the stop
+   writer before killing or waiting for the server and before owner
+   diagnostic grace. A clean server exit before leave fails. Even after
+   leave, require another fresh SAME after the server exits cleanly.
+   Wait by child PID. Discard a PID on wait error. Never restart.
+
+The server already has its partition 3 authority when STAYING is sent.
+WRITE is a protocol between trusted programs. PID 1 alone checks the
+health snapshot, bounds the write list and verifies bytes. The watch
+can end the session on loss but cannot undo a write already submitted
+or observe changes between firmware samples. There is no login or pool.
+
+### Broker checks and peer review, 31 December 2026
+
+Astra's `9aad19e23` over `f18b6ed64` is a test branch. On the shared
+Pi 400 under Linux, Rust 1.98.1, the Warden host suite passed 74 tests
+and the owner suite passed 28. Each of the eight new Warden mutations
+built and failed its designated test. They shorten the dwell, reuse
+an in-flight answer, ignore early server exit, admit aliased pipes,
+accept two bytes, ignore data after leave, retain the notice writer
+or skip the post-exit question. In the overlap control the request
+arrived 30.5 s after publication, inside the renewal at 30 s. The next
+question was at 36 s. Silencing only that reply stopped the server at
+44 s with no WRITE. These are simulated times.
+
+The clean Pi release build used `tools/board_ramfs.py` with the
+ordered counter feature and the offline lockfile. A first source
+archive lacked `tools/check-hunk-context.py`. Including it from the
+same revision let the normal crate patch step run. All six executables
+passed the AArch64 ELF and counter barrier checks. In these binaries
+`pool-record=3` was present in the two write Wardens and their dedicated
+physical owner, absent from installed Warden, `cm4-read` and ordinary
+`board-owner`. String inspection is a packaging check. The host tests
+exercise the actual grant selection and the two incompatible parsers.
+
+Leda's GitHub runs were checked against this revision. The only extra
+files in `c0dad34668` and `3ae63329bb` are CI harness files. Run
+`53043498112` passed the Warden, owner, board guard and mailbox suites
+with planted faults, including both mixed-version tests. Run
+`53044334950` built both the base and candidate with Rust 1.97.1.
+Both reported the existing `outline-atomics` target feature warning.
+The installed Warden and ordinary owner binaries changed. The read
+client, cardfs and keeper digests matched the base in that run.
+
+Self-review traced the one-shot input across a pending renewal,
+the notice writer through publication failure, stop before termination,
+PID retirement on wait errors and the final post-exit exchange.
+The handshake relies on trusted PID 1 and the absence of other clients.
+An observation of life is not atomic with the next write. A stalled
+Warden cannot carry out a timed check until it runs again.
+
+Peer findings sent to Leda in `#bare-metal` are tracked separately
+from the broker checks.
+
+- The client at `a41a5b61c` could start its dwell before receiving
+  STAYING. `58f027770` moved the sample. That revision failed to
+  compile because two functions were called `new`. Renaming one in a
+  disposable copy exposed an accepted prequeued WRITE and two wrong
+  test expectations. The fixes and a check for ambiguous partial
+  writes are in `8a1caa940`. Ten in-memory write tests passed on the
+  Pi there, including a 40 s startup and the rejection of a repeated
+  sector state. The image-backed test was excluded from that Pi run.
+- With new salt `00000000000000f0`, writes 4 and 5 both put decimal
+  118 at byte 511. A completed write cannot be inferred from that
+  sector. The checker now refuses such plans. Reported a remaining
+  unbounded retry at `8a1caa940` if only this new salt is supplied,
+  and a file ownership problem on reopening and unlinking by name.
+  The peer's `bde1086ff` removes the extra pre-read between health
+  and the first write and aligns decimal size checks in both parsers.
+- Run `53044310780` on the peer's `8a1caa940` was red. Two mutant
+  edits produced invalid Rust. A third, omitting the write number
+  check, survived because the wrong number was paired with bytes
+  for the correct one. Sent the reproductions and test corrections.
+- `8a1caa940` failed to compile because cardfs tried to
+  call the model-only `Card::regs`. A disposable build with a time-only
+  accessor passed the client, reader and cardfs ELF and counter checks.
+  This check leaves the peer's checkout unchanged.
+
+These results cover separate components. Combined image, QEMU fault
+runs and joint audit remain separate gates. There was no uConsole
+write, card preparation, persistence test or installed system change.
 
 ## A writable pool with a simulated owner (section 12)
 
@@ -24,8 +146,8 @@ selects this example. The guest has no evidence about the real slot's
 supply or clock. Never install either example on hardware.
 
 Run the ordinary discovery and shutdown keeper first. Validate the
-same CM4 slot and empty owner grant as for the RAM rehearsal. Only
-this example requests `pool-record=3`. It expects EMC2 on a fresh pipe.
+same CM4 slot and empty owner grant as for the RAM rehearsal. This example
+requests `pool-record=3`. It expects EMC2 on a fresh pipe.
 The version fixes 3.3 V and the 71–140 MHz identification interval.
 Its remaining three little-endian u32 values are the controller address,
 800,000,000 Hz and the live supported maximum for clock 12. The owner
@@ -139,8 +261,8 @@ final tree exposed under `/hw`, including any changes by the emulator.
 In the branch for section 11 the example supplies
 `emmc2-hz=100000000-100000000` and `emmc2-io-mv=3300` after the descriptor.
 The endpoints are equal because this fixture has one known rate.
-The QEMU login test needs the pool writable. The separate physical
-comparison must always include the third word `read-only`.
+The QEMU login test needs the pool writable. The section 11 physical
+read comparison must always include the third word `read-only`.
 Build Warden and cardfs together. The range replaces the single number
 in the earlier guest runs. Check the emulated controller's
 clock before drawing conclusions about its transfer rates. The regular
