@@ -693,13 +693,20 @@ expect {
     -ex "tapestry-battery: FAIL" { lc_fail_detail "the declare control failed" }
     timeout { lc_fail "the declare control never backgrounded the console leaf" }
 }
+# The declaration took the seat over from a session that had pushed a look and hosted nothing any more; the look went
+# with it. The battery's own push behind that goes at its `session off`, or the console's leaf has not its size again.
+expect {
+    -ex "battery: a takeover takes the look back" { lc_pass "panes: a session's look goes with it at a takeover" }
+    -ex "tapestry-battery: FAIL" { lc_fail_detail "the look control failed" }
+    timeout { lc_fail "the look control never reported" }
+}
 expect {
     -ex "battery: declared session cannot close the console's container" { lc_pass "panes: the destructive close sees the transparent console leaf (E_PERM)" }
     -ex "tapestry-battery: FAIL" { lc_fail_detail "the declared-close control failed" }
     timeout { lc_fail "the declared-close control never reported" }
 }
 expect {
-    -ex "battery: console leaf restored" { lc_pass "panes: session off restores the console leaf's column" }
+    -ex "battery: console leaf restored" { lc_pass "panes: session off restores the console leaf's column, and takes the session's look back" }
     -ex "tapestry-battery: FAIL" { lc_fail_detail "the undeclare control failed" }
     timeout { lc_fail "session off never restored the console leaf" }
 }

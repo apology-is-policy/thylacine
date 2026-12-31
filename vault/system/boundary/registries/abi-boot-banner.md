@@ -104,6 +104,7 @@ mirrors:
   - "tools/interactive/ls-first-start.exp (EXTINCTION: only -- a system without an owner gets one, across power cuts)"
   - "tools/interactive/ls-login-page.exp (EXTINCTION: only -- what stands on the login's page after a refusal and a recovery)"
   - "tools/interactive/ls-kept-disk.exp (EXTINCTION: only -- a disk that an earlier version left behind, under this system)"
+  - "tools/interactive/ls-people.exp (EXTINCTION: only -- an image for people: a session, a logout and a second session)"
   - "tools/interactive/ls-system-disk.exp (EXTINCTION: only -- the system's files on a disk of their own, behind the host owner's)"
   - "tools/interactive/ls-system-disk-no.exp (joey exited non-zero -- a start with the wrong system disk)"
   - "tools/interactive/ls-power.exp (EXTINCTION: only -- the machine switching itself off, and a press during the start)"
@@ -683,6 +684,11 @@ new mirror of the unchanged prefix.
 
 The `ls-login-page` scenario fails on `EXTINCTION:` at every wait from the boot to the
 session. It is a new mirror of the unchanged prefix.
+
+### People consumer (December 30)
+
+The `ls-people` scenario fails on `EXTINCTION:` before the first login and at the logout
+between its two sessions. It is a new mirror of the unchanged prefix.
 
 ### Login-keys consumer (December 29)
 
