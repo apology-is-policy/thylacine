@@ -59,14 +59,18 @@
 #include <WebKit/WKView.h>
 #include <WebKit/WKWebsiteDataStoreRef.h>
 #include "WKAPICast.h"
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <malloc.h>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <sys/resource.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
 #include <vector>
 #include <wtf/FileSystem.h>
 #include <wtf/MonotonicTime.h>
@@ -184,6 +188,30 @@ void limitNetworkWrites(const std::string& most)
     if (!(ignored >> (SIGXFSZ - 1) & 1))
         return happened("the network's process would end");
     happened(most.empty() ? "writes are free" : "writes are limited");
+}
+
+// Takes all the room that is left where this walk keeps its things, or gives it back. Only on a small disk of its own, never on the machine's.
+void fillDisk(const std::string& what)
+{
+    std::string home = getenv("HOME"), ballast = home + "/ballast";
+    if (what == "off")
+        return happened(::unlink(ballast.c_str()) ? "nothing to give back" : "the disk has room");
+    struct statvfs disk;
+    if (statvfs(home.c_str(), &disk) || static_cast<uint64_t>(disk.f_blocks) * disk.f_frsize > 64 << 20)
+        return happened("no small disk");
+    int file = ::open(ballast.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (file < 0)
+        return happened("the disk is not filled");
+    static const std::string block(65536, 'b');
+    bool isFull = false;
+    for (size_t most = block.size(); most;) {
+        if (::write(file, block.data(), most) > 0)
+            continue;
+        isFull = errno == ENOSPC;
+        most = isFull ? most / 2 : 0;
+    }
+    ::close(file);
+    happened(isFull ? "the disk is full" : "the disk is not filled");
 }
 
 // What this process holds, in MB, and no file stands behind.
@@ -362,6 +390,8 @@ void takeStep()
         checkNetworkThreads();
     else if (word == "writes")
         limitNetworkWrites(what);
+    else if (word == "fill")
+        fillDisk(what);
     else if (word == "slow-start")
         what.empty() ? unsetenv(slowStart) : setenv(slowStart, what.c_str(), 1);
     else if (word == "runs")
