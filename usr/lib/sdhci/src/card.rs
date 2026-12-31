@@ -157,6 +157,8 @@ const MS: u64 = 1_000_000;
 /// The clock for a card that nobody knows yet. The BCM2711's controller can hang at 100 kHz.
 const SLOWEST: u32 = 200_000;
 const SLOW: u32 = 400_000;
+/// What a card bears before it is switched to High Speed, and for good if it has none.
+const USUAL: u32 = 25_000_000;
 /// Half of the largest divider there is.
 const MOST_HALVES: u32 = 1023;
 /// Between two writes to the controller's registers while the card's clock is slow, or off: four of its rounds, as Linux
@@ -245,16 +247,24 @@ impl Input {
 
     /// Half of the smallest divider that keeps the card's clock at `hz` or below. 0 leaves the input as it is.
     fn halves(self, hz: u32) -> u32 {
-        // A card that nobody knows yet wants its clock between two bounds as well, and only the pair is narrow enough for one divider.
-        let most = if hz == SLOW { self.most } else { self.never_above };
+        let most = self.most_for(hz);
         if most <= hz { 0 } else { most.div_ceil(2 * hz) }
+    }
+
+    /// A card that nobody knows yet wants its clock between two bounds as well, and only the pair is narrow enough for one divider.
+    fn most_for(self, hz: u32) -> u32 {
+        if hz == SLOW { self.most } else { self.never_above }
+    }
+
+    /// Whether the divider for `hz` leaves the card a clock at which this controller is known not to hang.
+    fn is_quick_enough(self, hz: u32) -> bool {
+        self.least as u64 >= SLOWEST as u64 * (2 * self.halves(hz) as u64).max(1)
     }
 
     /// Whether one divider makes a clock for a card that nobody knows yet out of every rate between the two. A larger one than
     /// the smallest only makes the lower end worse.
     fn is_fit(self) -> bool {
-        let halves = self.halves(SLOW);
-        self.least <= self.most && self.most <= self.never_above && halves <= MOST_HALVES && self.least as u64 >= SLOWEST as u64 * (2 * halves as u64).max(1)
+        self.least <= self.most && self.most <= self.never_above && self.halves(SLOW) <= MOST_HALVES && self.is_quick_enough(SLOW) && self.is_quick_enough(USUAL)
     }
 }
 
@@ -368,7 +378,7 @@ impl<R: Regs> Card<R> {
     fn take(&mut self, pace: Pace) -> Result<(), Error> {
         self.identify()?;
         self.level()?;
-        self.clock(25_000_000)?;
+        self.clock(USUAL)?;
         let mut scr = [0u8; 8];
         self.next_is_its_own(self.address)?;
         self.command(51, 0, Answer::Status, Data::In(&mut scr, 8))?;
@@ -699,7 +709,7 @@ impl<R: Regs> Card<R> {
         self.wait(CLOCK, CLOCK_STABLE, CLOCK_STABLE, 150 * MS).map_err(|_| Error::Controller("its clock does not settle"))?;
         self.put(CLOCK, bits | CLOCK_RUNS | CLOCK_TO_CARD);
         let divider = (2 * half).max(1);
-        self.hz = (self.input.least / divider, self.input.most.div_ceil(divider));
+        self.hz = (self.input.least / divider, self.input.most_for(hz).div_ceil(divider));
         Ok(())
     }
 

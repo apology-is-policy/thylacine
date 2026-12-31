@@ -111,9 +111,16 @@ fn bounds_that_no_divider_fits_leave_the_controller_alone() {
         assert!(matches!(Card::start(&mut m, Input::between(least, most), Slot::Mute, Pace::Best), Err(Error::Unfit(_))), "{least} to {most}");
         assert_eq!(m.writes, 0, "{least} to {most}");
     }
+    // The third one is below the pair, or so high that its divider makes less than 200 kHz out of the least (Astra, 2236).
+    for (least, most, never_above) in [(71_000_000, 140_000_000, 139_999_999), (200_000, 200_000, 800_000_000), (6_399_999, 6_400_000, 800_000_000)] {
+        let mut m = model();
+        m.input_hz = most;
+        assert!(matches!(Card::start(&mut m, Input { least, most, never_above }, Slot::Mute, Pace::Best), Err(Error::Unfit(_))), "{least} to {most}, never above {never_above}");
+        assert_eq!(m.writes, 0);
+    }
     let mut m = model();
-    assert!(matches!(Card::start(&mut m, Input { least: 71_000_000, most: 140_000_000, never_above: 139_999_999 }, Slot::Mute, Pace::Best), Err(Error::Unfit(_))));
-    assert_eq!(m.writes, 0);
+    m.input_hz = 6_400_000;
+    assert!(Card::start(&mut m, Input { never_above: 800_000_000, ..Input::exactly(6_400_000) }, Slot::Mute, Pace::Best).is_ok());
 }
 
 /// Nobody can promise that the firmware leaves the input clock alone. Behind the identification it does not matter: whenever it jumps, and to whatever rate up to the highest, the card has a clock that it bears.
@@ -131,7 +138,7 @@ fn a_clock_that_jumps_later_is_none_that_the_card_does_not_bear() {
         });
         (r, m.seen)
     };
-    for (high_speed, pace, want) in [(true, Pace::Best, (8_750_000, 4)), (false, Pace::Best, (4_375_000, 4)), (true, Pace::Careful, (4_375_000, 1))] {
+    for (high_speed, pace, want) in [(true, Pace::Best, (50_000_000, 4)), (false, Pace::Best, (25_000_000, 4)), (true, Pace::Careful, (25_000_000, 1))] {
         let (r, seen) = run(wide, high_speed, pace, None);
         assert_eq!(r, Ok((true, want)));
         let level = seen.iter().position(|c| *c == 6).unwrap() + 1;
