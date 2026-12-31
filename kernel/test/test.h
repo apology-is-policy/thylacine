@@ -218,6 +218,14 @@ __attribute__((warn_unused_result))
 bool test_pool_back(void);
 // The same for a test that has others move them: how often they did.
 u32 test_pool_back_moves(void);
+// The pool's charges by a test's own steps: what is charged at its first call, and after that only what
+// the thread that made it adds and takes, a park included, and each that said test_pool_helps. What
+// others do to the pool meanwhile is not in it, so a test compares with this and not with
+// capacity_pool_charged(). The pages of a thread made meanwhile come back with it, whoever frees it.
+// test_pool_leave and test_pool_back start it anew.
+u32 test_pool_own(void);
+// The calling thread works for the test, from here on.
+void test_pool_helps(void);
 // Every block of 2 to the `least` pages and more there is, outside the pool, and all of them back.
 struct page;
 struct page *test_hoard(unsigned least);
