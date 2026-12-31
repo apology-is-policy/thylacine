@@ -492,8 +492,9 @@ fn a_card_that_takes_no_writes_has_no_pool() {
         let mut all = vec![];
         c.server.disks().found(|what| all.push(format!("{what}")));
         assert_eq!(all[0], "a card of 32 MiB at 50000 kHz at most over 4 line(s)");
-        assert_eq!(all[1..].len(), (how != 0) as usize);
-        assert!(all[1..].iter().all(|s| s.starts_with("nothing is written to the card")));
+        assert_eq!(all[1], "the card names no bus mode of 1.8 V (8003)");
+        assert_eq!(all[2..].len(), (how != 0) as usize);
+        assert!(all[2..].iter().all(|s| s.starts_with("nothing is written to the card")));
         c.walk(0, 3, &["3"]).unwrap();
         // With another mode the kernel would refuse the open itself, with EACCES, and nobody would hear why.
         assert_eq!(c.attr(3).unwrap().0, 0o100600);
@@ -515,14 +516,14 @@ fn a_card_that_takes_no_writes_has_no_pool() {
     }
     // The clock is said as what it is at the most, in whole kHz.
     let (mut m, mut all) = (model(), vec![]);
-    OnCard::start(&mut m, Input { least: 99_997_560, most: 100_000_003 }, false).unwrap().found(|what| all.push(format!("{what}")));
-    assert_eq!(all, ["a card of 32 MiB at 25001 kHz at most over 4 line(s)"]);
+    OnCard::start(&mut m, Input::between(99_997_560, 100_000_003), false).unwrap().found(|what| all.push(format!("{what}")));
+    assert_eq!(all, ["a card of 32 MiB at 25001 kHz at most over 4 line(s)", "the card names no bus mode of 1.8 V (8003)"]);
     // And what it says when it is held back.
     let mut m = model();
     m.broken_line = true;
     let mut all = vec![];
     OnCard::new(Card::start(&mut m, HOST, Slot::Mute, Pace::Best).unwrap()).unwrap().found(|what| all.push(format!("{what}")));
-    assert_eq!(all, ["a card of 32 MiB at 25000 kHz at most over 1 line(s)", "it is held back for what went wrong with it at its best: CMD17 failed, the controller's status is 0x00208000"]);
+    assert_eq!(all, ["a card of 32 MiB at 25000 kHz at most over 1 line(s)", "the card names no bus mode of 1.8 V (8003)", "it is held back for what went wrong with it at its best: CMD17 failed, the controller's status is 0x00208000"]);
 }
 
 /// A card that is slow is told of, and not at each request.
@@ -789,21 +790,47 @@ fn a_card_without_our_table_has_no_disks() {
 }
 
 #[test]
+fn the_pool_clock_is_one_whole_word_and_needs_the_notice() {
+    use crate::boot::{told, Told};
+    let clock = "emmc2-pool-hz=71000000-140000000-800000000";
+    let args = [Some(clock), Some("emmc2-io-mv=3300"), Some("notice=3")];
+    let input = Input { least: 71_000_000, most: 140_000_000, never_above: 800_000_000 };
+    assert_eq!(told(&args), Ok(Told { input, read_only: false, notice: true }));
+    assert!(told(&args[..2]).is_err());
+    assert!(told(&[args[0], args[1], Some("read-only")]).is_err());
+    assert!(told(&[args[0], Some("emmc2-io-mv=1800"), args[2]]).is_err());
+    assert!(told(&[args[1], args[0], args[2]]).is_err());
+    assert!(told(&[args[0], args[1], args[2], args[2]]).is_err());
+    for i in 0..clock.len() {
+        assert!(told(&[Some(&clock[..i]), args[1], args[2]]).is_err());
+        let mut bad = clock.as_bytes().to_vec();
+        bad[i] ^= 1;
+        assert!(told(&[core::str::from_utf8(&bad).ok(), args[1], args[2]]).is_err());
+    }
+}
+
+#[test]
 fn it_is_told_the_rate_and_the_voltage() {
     use crate::boot::Told;
     let told = |words: &[&str]| crate::boot::told(&words.iter().map(|w| Some(*w)).collect::<Vec<_>>());
     let volts = "emmc2-io-mv=3300";
-    for (rate, least, most) in [("emmc2-hz=200000-200000", 200_000, 200_000), ("emmc2-hz=71000000-140000000", 71_000_000, 140_000_000), ("emmc2-hz=1-4294967295", 1, u32::MAX)] {
-        let input = Input { least, most };
-        assert_eq!(told(&[rate, volts]), Ok(Told { input, read_only: false, notice: false }));
+    for (rate, least, most) in [("emmc2-hz=200000-200000", 200_000, 200_000), ("emmc2-hz=71000000-140000000", 71_000_000, 140_000_000), ("emmc2-hz=100000000-100000001", 100_000_000, 100_000_001),
+        ("emmc2-hz=1-4294967295", 1, u32::MAX)]
+    {
+        let input = Input::between(least, most);
         assert_eq!(told(&[rate, volts, "read-only"]), Ok(Told { input, read_only: true, notice: false }));
-        assert_eq!(told(&[rate, volts, "notice=3"]), Ok(Told { input, read_only: false, notice: true }));
+        // Who writes has a clock that is one rate, or the word with the ceiling: the pool's arguments of before that word are none any more (round 67, F3).
+        let writes = |notice| if least == most { Ok(Told { input, read_only: false, notice }) } else { Err("a clock that is only known to lie between two rates is for reading alone: who writes needs the word with its ceiling") };
+        assert_eq!(told(&[rate, volts]), writes(false));
+        assert_eq!(told(&[rate, volts, "notice=3"]), writes(true));
     }
     for rate in ["", "emmc2-hz=", "emmc2-hz=-", "emmc2-hz=200000", "emmc2-hz=200000-", "emmc2-hz=-200000", "emmc2-hz=0-200000", "emmc2-hz=0200000-300000", "emmc2-hz=200000-0300000", "emmc2-hz=+200000-300000",
         "emmc2-hz=200000-+300000", "emmc2-hz= 200000-300000", "emmc2-hz=200000-300000 ", "emmc2-hz=200000--300000", "emmc2-hz=200000-300000-", "emmc2-hz=200000-300000-400000", "emmc2-hz=200_000-300_000",
         "emmc2-hz=200000-4294967296", "emmc2-hz=4295167296-4295167297", "emmc2-hz=200000-18446744073709751616", "emmc2-hz=0x30d400-0x30d401", "emmc2-hz=emmc2-hz=200000-300000", "EMMC2-HZ=200000-300000", "200000-300000", volts]
     {
-        assert!(told(&[rate, volts]).is_err(), "{rate}");
+        // As one that only reads: two different rates are refused to a writer, whatever else is wrong with them.
+        assert_eq!(told(&[rate, volts, "read-only"]), Err("the rate of the controller's clock is not one"), "{rate}");
+        assert!(told(&[rate, volts]).is_err() && told(&[rate, volts, "notice=3"]).is_err(), "{rate}");
     }
     let rate = "emmc2-hz=100000000-100000000";
     for word in ["", "read-write", "read-only ", "Read-only", "notice", "notice=", "notice=4", "notice=3 ", "notice=03", "notice=3,4", volts, rate] {
