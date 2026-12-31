@@ -259,6 +259,20 @@ bool boot_mark_complete(void) {
     return true;
 }
 
+// Since the kernel's first instructions, by the counter that start.S read there.
+static u64 counts_since_start(void) {
+    u64 now;
+    __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(now));
+    return now - _boot_start_cntpct;
+}
+
+static void put_ms(u64 counts) {
+    const u64 tenths = counts * 10000u / timer_freq_hz();
+    uart_putdec(tenths / 10u);
+    uart_puts(".");
+    uart_putdec(tenths % 10u);
+}
+
 // The banner's word on memory: all there is, from the first bank on, and with more than
 // one each by itself.
 static void print_banks(void) {
@@ -353,6 +367,7 @@ void boot_main(void) {
 
     // Banner. Format is kernel ABI per TOOLING.md §10; do not change.
     uart_puts("Thylacine v" THYLACINE_VERSION_STRING "-dev booting...\n");
+    const u64 banner = counts_since_start();
 
     uart_puts("  arch: arm64\n");
 
@@ -1072,22 +1087,16 @@ void boot_main(void) {
         }
     }
 
-    // Boot-time banner (P1-I; ROADMAP §4.2 < 500 ms exit criterion).
-    // Read CNTPCT now and subtract the start-of-_real_start capture to
-    // get elapsed counter ticks; convert to microseconds via CNTFRQ.
-    // Includes the 5-tick busy-wait above (~5 ms), which is part of
-    // the boot path's normal cost.
+    // The target is the banner's (VISION 4.5, ROADMAP 4.2). What came before the kernel is in none of the three.
     {
-        u64 now;
-        __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(now));
-        u64 elapsed_ticks = now - _boot_start_cntpct;
-        u64 freq = (u64)timer_get_freq();         // CNTFRQ_EL0
-        u64 us = (elapsed_ticks * 1000000UL) / freq;
+        const u64 here = counts_since_start(), waited = uart_waited();
         uart_puts("  boot-time: ");
-        uart_putdec(us / 1000);
-        uart_puts(".");
-        uart_putdec((us % 1000) / 100);
-        uart_puts(" ms (target < 500 ms per VISION §4)\n");
+        put_ms(here);
+        uart_puts(" ms to here, ");
+        put_ms(banner);
+        uart_puts(" ms to the banner (target < 500 ms), ");
+        put_ms(waited);
+        uart_puts(" ms of waiting for the serial line\n");
     }
 
     uart_puts("  phase: " THYLACINE_PHASE_STRING "\n");

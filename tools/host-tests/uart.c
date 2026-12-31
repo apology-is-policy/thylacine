@@ -47,6 +47,8 @@ static struct {
     u32 thieves;                    // looks behind which others take each place, unless a lock is held
     bool beside;                    // another CPU prints, and is there before us each time
     bool peer_has_it;               // the sender's lock, for good
+    unsigned cpu;                   // on which this runs
+    const char *breaks_in;          // an interrupt prints this while a character waits for its place
     // The device: CR or CNTL, IMSC or IER, LCR, the PL011's latches, IBRD or BAUD, FBRD.
     u32 control, mask, line, raw, divisor, parts;
     u8 tx[16], shifter;
@@ -151,6 +153,11 @@ static u32 which(const volatile void *address) {
         while (d.ntx < places()) if (!uart_tx_try_putc('o')) break;
         d.beside = true;
     }
+    if (d.breaks_in && d.ntx == places() && !d.nlocks) {
+        const char *text = d.breaks_in;
+        d.breaks_in = NULL;
+        uart_puts(text);
+    }
     d.accesses++;
     if (d.mmu_on) {
         if (at < MAPPED_AT || at - MAPPED_AT + 4 > d.map_size) { wrong("it is not mapped there"); return 0xffff; }
@@ -222,6 +229,10 @@ void io_write32(volatile void *address, u32 value) {
 }
 
 u64 timer_now_ns(void) { return d.clock_stands ? 0 : d.now; }
+
+// It counts before timer_init as well, here once in a nanosecond.
+u64 timer_get_counter(void) { return d.now; }
+unsigned smp_cpu_idx_self(void) { return d.cpu; }
 
 // NULL is no lock, but the interrupts alone.
 irq_state_t spin_lock_irqsave(spin_lock_t *lock) {
@@ -662,6 +673,67 @@ static const char *until_the_last_is_out(void) {
     return why;
 }
 
+// A line of 115200 baud: nearly all of the time is the wait, whatever comes in between.
+static const char *slow(const char *also) {
+    const char *why = NULL;
+    const u64 from = d.now;
+    d.breaks_in = also;
+    uart_puts(LONG);
+    uart_puts(LONG);
+    CHECK(!d.breaks_in, "nothing came in between");
+    CHECK(uart_waited() <= d.now - from, "more is counted than went by");
+    CHECK(uart_waited() >= (d.now - from) / 100 * 95, "it is not all counted");
+    CHECK(d.now - from > 2 * (strlen(LONG) - places()) * CHARACTER_NS * 9 / 10, "the line is not slow");
+    return why;
+}
+
+static const char *what_the_wire_takes(void) {
+    const char *why = NULL;
+    CHECK(start(), "it was not taken");
+    uart_puts("short");
+    CHECK(uart_waited() == 0, "a character that finds room is a wait");
+    pass(1000 * MS);
+    return why ? why : slow(NULL);
+}
+
+static const char *what_it_takes_before_timer_init(void) {
+    const char *why = NULL;
+    CHECK(start(), "it was not taken");
+    d.clock_stands = true;
+    return why ? why : slow(NULL);
+}
+
+static const char *a_wait_inside_a_wait(void) {
+    const char *why = NULL;
+    CHECK(start(), "it was not taken");
+    return why ? why : slow("an interrupt, and it has to wait for its places too");
+}
+
+static const char *another_cpu_waits(void) {
+    const char *why = NULL;
+    CHECK(start(), "it was not taken");
+    d.cpu = 1;
+    uart_puts(LONG);
+    CHECK(uart_waited() == 0, "another CPU's wait is counted");
+    return why;
+}
+
+static const char *what_a_standing_wire_takes(void) {
+    const char *why = NULL;
+    CHECK(start(), "it was not taken");
+    hold(true);
+    while (d.ntx < places()) uart_putc('x');
+    CHECK(uart_waited() == 0, "a character that finds room is a wait");
+    uart_putc('x');
+    const u64 one = uart_waited();
+    CHECK(one >= 20 * MS && one < 21 * MS, "the wait for room is not counted, or not once");
+    uart_puts("many more");
+    CHECK(uart_waited() == one, "a look at a wire that was given up is a wait");
+    CHECK(!uart_tx_drain_sync(), "it says that all is out");
+    CHECK(uart_waited() - one >= 50 * MS && uart_waited() - one < 51 * MS, "the wait for the end is not counted, or not once");
+    return why;
+}
+
 static const char *another_cpu_is_dying(void) {
     const char *why = NULL;
     CHECK(start(), "it was not taken");
@@ -842,6 +914,11 @@ static const struct { const char *name; const char *(*it)(void); int only; } cas
     { "pressed_before", pressed_before, BOTH },
     { "receives", receives, BOTH },
     { "a_break", a_break, BOTH },
+    { "what_the_wire_takes", what_the_wire_takes, BOTH },
+    { "what_it_takes_before_timer_init", what_it_takes_before_timer_init, BOTH },
+    { "a_wait_inside_a_wait", a_wait_inside_a_wait, BOTH },
+    { "another_cpu_waits", another_cpu_waits, BOTH },
+    { "what_a_standing_wire_takes", what_a_standing_wire_takes, BOTH },
     { "one_more_at_the_end", one_more_at_the_end, BOTH },
     { "it_never_ends", it_never_ends, BOTH },
     { "not_asked_for", not_asked_for, BOTH },
