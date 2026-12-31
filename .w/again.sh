@@ -1,8 +1,8 @@
 #!/bin/bash
-# again.sh: the whole suite of the planted faults once more, with a round's own programs
-set -uo pipefail
-here=$PWD/.w T=$RUNNER_TEMP; cd "$T" || exit 1; mkdir -p t; cp "$here"/* t/; for x in walktest pagepaint; do zstd -q -d prog/$x.zst -o $x; chmod +x $x; done
-sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0; s=$(date +%s)
-bash t/plantedtest.sh "$T/pagepaint" "$T/planted" "$T/walktest" > plantedtest.out 2>&1; echo "$(tail -n 1 plantedtest.out), $(grep -c '^PLANTED ok' plantedtest.out) ok, $(( $(date +%s) - s ))s"
-grep -A9 'PLANTED RED' plantedtest.out | cut -c1-260 | head -n 60; grep -h 'does not answer' planted/*/*.out | head
-for f in planted/*/*.out; do echo "== $f"; tail -n 12 "$f" | cut -c1-300; done > raw.out; true
+# again.sh win|tabs: the runs words-*, four times each, with a round's own program
+set -uo pipefail; k=$1 here=$PWD/.w/$1 T=$RUNNER_TEMP; cd "$T" || exit 1; mkdir -p t r; cp "$here"/* t/; zstd -q -d prog/boosty.zst -o boosty; chmod +x boosty
+sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0 kernel.yama.ptrace_scope=0
+export T ONLY="words-swap words-swap-kept words-hide words-hide-kept words-off words-password words-early words-early-kept words-early-far"; [ "$k" = win ] || ONLY="$ONLY count-form"
+for i in 1 2 3; do bash "$T/t/windowtest.sh" "$T/boosty" /bin/false "$T/r/$i" > "$T/r-$i.out" 2>&1; echo "== $k $i: $(tail -n 1 "$T/r-$i.out")"; grep -E '^(WINDOW|COUNT)' "$T/r-$i.out" | grep -E 'words|count|COUNT'
+for n in $ONLY; do echo "-- $n rc $(cat "$T/r/$i/$n.rc")"; cat "$T/r/$i/$n.out" "$T/r/$i/$n.err" | grep -E '^paper: waited|1 paper' | cut -c1-300; done; done
+mkdir up; for i in 1 2 3; do mkdir "up/$i"; cp r/$i/*.out r/$i/*.err r/$i/*.rc "up/$i/"; done; cp r-*.out up/; true
