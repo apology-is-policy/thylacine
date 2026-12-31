@@ -4914,7 +4914,7 @@ VISIBLE_IF_KERNEL_TESTS struct Dev dev9p = {
     // the connecting principal (the pouch shim), so dev9p_stat_native's
     // server-reported uid/gid is a Thylacine principal and perm_check is coherent
     // -- the boot chain (PRINCIPAL_SYSTEM = owner) is not denied. The A-2d audit
-    // F1 (sys_walk_open_handler now derives handle rights from omode via
+    // F1 (the open derives handle rights from omode via
     // rights_for_omode) + F2 (sys_rename_handler / sys_unlink_handler now
     // perm_check(parent, PERM_W|PERM_X)) were closed in lockstep with this flip.
     .perm_enforced = true,

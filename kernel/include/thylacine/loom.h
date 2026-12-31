@@ -156,9 +156,17 @@ _Static_assert(__builtin_offsetof(struct loom_sqe, user_data) == 24, "user_data 
 //     -EACCES otherwise, -EINVAL above u32. The wire carries the resolved gid;
 //   - a create's mode crosses as its rwx bits only (MKNOD keeps its type), as
 //     the sync create's `perm & 0777`;
-//   - each child name follows sys_copy_component's rule (1..255 bytes, no '/'
+//   - each child name follows sys_copy_name's rule (1..255 bytes, no '/'
 //     or NUL, not "." or ".."; SYMLINK's target is a path), -EINVAL before any
-//     stat, checked on a kernel copy the build then sends.
+//     stat, checked on a kernel copy the build then sends;
+//   - the directory is the one that SYS_WALK_CREATE, SYS_UNLINK and SYS_RENAME
+//     would take: what is mounted on the handle's, and in a union the member that
+//     takes creates or holds the name. All that is asked here is asked of it. A
+//     mounted directory of another Dev than 9P answers -EOPNOTSUPP, a mounted
+//     server that went -ENODEV, and a RENAMEAT or UNLINKAT beside a thread that
+//     never stops changing the mounts -EBUSY. An op on a mounted directory holds
+//     one fid of the program's share (a RENAMEAT up to two) until it is reaped;
+//     with none left it answers -EMFILE.
 // LCREATE joins them when it is dispatched (it creates a child too).
 //
 //   LOOM_OP_SETATTR:  handle_idx = file fid (RIGHT_WRITE); the pinned region is
@@ -177,10 +185,12 @@ _Static_assert(__builtin_offsetof(struct loom_sqe, user_data) == 24, "user_data 
 //   LOOM_OP_RENAMEAT: handle_idx = olddir fid (RIGHT_WRITE); _resv1[3] = newdir
 //                  fid (RIGHT_WRITE); region = oldname ++ newname (len = span);
 //                  _resv1[1] = oldname_len (<= len); newname = region[oldname_len
-//                  .. len). Both fids MUST be in the same 9P session.
+//                  .. len). The two directories that the op takes must be in one
+//                  9P session, -EXDEV otherwise, whichever sessions the handles are of.
 //   LOOM_OP_LINK:     handle_idx = dir fid (RIGHT_WRITE, where the link lands);
 //                  _resv1[3] = source fid (RIGHT_READ); region = the link name
-//                  (len = name_len). Both fids in the same 9P session.
+//                  (len = name_len). The directory that the op takes and the file
+//                  must be in one 9P session, -EXDEV otherwise.
 //
 // NOT YET DISPATCHED (post-6b): the fid-lifecycle / direct-descriptor ops
 // (LOOM_OP_WALK / LOPEN / LCREATE / CLUNK) mint, open, or release a fid. Our

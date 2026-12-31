@@ -1,0 +1,22 @@
+# THROWAWAY: not to land.
+name: host-tests
+on:
+  push:
+    branches: ['try/**']
+jobs:
+  t:
+    name: job-${{ matrix.i }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{"i": 1, "c": "python3 -I tools/test-loom-threads.py --logs $LOGS --seconds 60 --mutants"}, {"i": 2, "c": "python3 -I tools/test-loom-ops.py --logs $LOGS --mutants"}, {"i": 3, "c": "python3 -I tools/test-loom-receipts.py --logs $LOGS --mutants"}]
+    steps:
+      - uses: actions/checkout@v4
+      - name: run
+        env:
+          CMD: ${{ matrix.c }}
+        run: |
+          sudo sysctl -q vm.mmap_rnd_bits=28; export CC=clang CFLAGS=-D_GNU_SOURCE LOGS="$RUNNER_TEMP/logs"; clang --version | head -n 1; nproc; date -u
+          echo "== $CMD"; bash -c "$CMD"; r=$?; date -u; echo "JOB rc $r"; exit $r

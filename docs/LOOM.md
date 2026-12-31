@@ -400,6 +400,28 @@ pattern `SYS_WALK_CREATE` uses too). Its RIGHT_WRITE is therefore hollow. The
 sync twins treat it that way: `SYS_WALK_CREATE`, `SYS_UNLINK` and `SYS_RENAME`
 each run `perm_check(parent, W|X)` at the operation.
 
+They are twins in the directory too. The three calls meet what is mounted on
+the handle's directory, as a path does, and of a union the member that holds
+the name or takes creates. The six ops ask the same code at submit
+(`dir_taking_entries`, `dir_holding_entry`, `dirs_of_rename`), before the
+permission, and what comes back is what the op holds and names on the wire.
+`LINK`'s second handle is its source, a file that is held, and stays as it is.
+What is mounted there need not be a 9P tree: the answer is `-EOPNOTSUPP` then,
+for a ring drives 9P alone, and `-EXDEV` when the two sides are two devices. A
+peer thread that never stops changing the mounts ends a removal or a rename
+with `-EBUSY`, as it does the call. A mounted server that went is `-ENODEV`,
+where the call answers `-EIO`. The resolution may ask a server, so it has
+the check's own rule: it runs in the submitter's call and on no SQPOLL ring.
+
+A directory that comes back in place of the handle's has a fid of its own, one
+of the program's share (ARCHITECTURE 21.12 part 5), and a rename can have two.
+The op holds it until it is reaped, for a completion runs under its client's lock
+and can give nothing back. So each of these ops reaps the finished ones before
+it asks for its directory: a batch of any length holds the fids of what is in
+flight, and `-EMFILE` says that so many really are. The ops that finish last
+keep theirs, and with them the mounted tree's session, until the next `ENTER` or
+the ring's close.
+
 Loom-6b-2 shipped these ops on the rights gate alone, on the premise that "the
 identity axis stays the dev9p server's". A-3b made that false. The kernel is
 the only rwx enforcer (IDENTITY-DESIGN 3.7), and Stratum checks only dataset
@@ -467,7 +489,7 @@ rule below closes it.
   with the user's authority.
 - **Names are checked like the sync twins', on the copy the wire carries.**
   Each child name must be 1 to 255 bytes, hold no `/` or NUL, and not be `.`
-  or `..` (`sys_copy_component`'s rule); a bad one answers `-EINVAL` before
+  or `..` (`sys_copy_name`'s rule); a bad one answers `-EINVAL` before
   any stat. `SYMLINK`'s target is a path and is not a name. The names are
   copied out of the registered buffer into the op at submit, and the build
   sends that copy, so userspace cannot change a name after it was checked.

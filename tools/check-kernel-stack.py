@@ -114,6 +114,8 @@ NEVER = [
     ("p9_attached_unhold", ["=attached_destroy_inner"], "the file that is handed over holds its session"),
     ("attached_let_go", ["=attached_destroy_inner", "=p9_attached_unhold"],
      "the caller's reference keeps the session, and the cache's files of it are no holders"),
+    ("loom_sqpoll_main", ["=loom_dir_meet_mounts", "=loom_dir_mutation_gate"], "a poll thread refuses an op that changes a directory before either"),
+    ("loom_dir_meet_mounts", ["=dir_entry_of_path"], "a ring gives a component of its own, never a path"),
     ("weft_binding_clunk_unmap", ["=image_cache_reclaim_dev", "=image_cache_reclaim_unnamed", "=burrow_free_counted"], "the binding holds the ring's memory"),
     ("weft_binding_release", ["=image_cache_reclaim_dev", "=image_cache_reclaim_unnamed", "=spoor_unkeep", "=spoor_clunk"], "a ring's memory is no file's"),
 ]
