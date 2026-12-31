@@ -1,4 +1,4 @@
-//! CM4 board owner and Warden's private EMC1 protocol.
+//! CM4 board owner and Warden's private EMC1 and EMC2 protocols.
 //! No I/O. See BOARD-STORAGE-DESIGN section 11. Only a fresh pipe
 //! from the trusted owner establishes the origin of these bytes.
 #![no_std]
@@ -24,6 +24,24 @@ pub const QUERY: [u32; 26] = [
     GPIO_STATE, 8, 0, SELECT, 0,
     0,
 ];
+
+// The pool asks for the supported maximum too. It is an observation,
+// never a promise about short periods or a reason to use a faster divider.
+const MAX_HZ: u32 = 0x30004;
+const TRANSFER: u32 = 800_000_000;
+pub const POOL_QUERY: [u32; 31] = {
+    let mut q = [0; 31];
+    q[0] = 124;
+    let mut i = 1;
+    while i < QUERY.len() - 1 {
+        q[i] = QUERY[i];
+        i += 1;
+    }
+    q[25] = MAX_HZ;
+    q[26] = 8;
+    q[28] = EMMC2;
+    q
+};
 
 const MV: u32 = 3300;
 pub const CONTROLLER: u32 = 0xfe34_0000;
@@ -126,6 +144,41 @@ impl Observation {
     }
 }
 
+/// Only the QEMU pool rehearsal currently supplies the independent slot
+/// and clock commitments. As for EMC1, no GET establishes either one.
+pub fn pool_record(
+    words: &[u32],
+    controller_pa: u64,
+    state: SlotState,
+    held: Option<ClockBounds>,
+) -> Option<[u8; SIZE]> {
+    let [124, rest @ .., MAX_HZ, 8, R8, EMMC2, maximum, 0] = words else {
+        return None;
+    };
+    // Reuse the exact four-tag validator, including the overall status.
+    let mut prefix = [0; QUERY.len()];
+    prefix[0] = 104;
+    prefix[1..25].copy_from_slice(<&[u32; 24]>::try_from(rest).ok()?);
+    let sample = Observation::from_reply(&prefix)?;
+    sample.record(controller_pa, state, held)?;
+    if !(sample.measured_hz()..=TRANSFER).contains(maximum) {
+        return None;
+    }
+    Some(pool_bytes(*maximum))
+}
+
+// EMC2 fixes 3.3 V and the identification interval by version. Keeping
+// the actual maximum in the record makes a changed reply on renewal
+// unequal even when both answers fit under the same transfer ceiling.
+fn pool_bytes(maximum: u32) -> [u8; SIZE] {
+    let mut bytes = [0; SIZE];
+    bytes[..4].copy_from_slice(b"EMC2");
+    bytes[4..8].copy_from_slice(&CONTROLLER.to_le_bytes());
+    bytes[8..12].copy_from_slice(&TRANSFER.to_le_bytes());
+    bytes[12..].copy_from_slice(&maximum.to_le_bytes());
+    bytes
+}
+
 // EMC1 names the ceiling. Exactly one agreed interval may have that
 // ceiling. A second floor for the same ceiling needs a new contract.
 fn record_bytes() -> [u8; SIZE] {
@@ -158,10 +211,24 @@ impl Receiver {
         true
     }
 
+    /// Only the pool rehearsal may consume EMC2. Warden attaches notice=3
+    /// when it supplies the pipe. Never strip a read-only suffix to do this.
+    pub fn finish_pool(self, expected_pa: u64) -> Option<[&'static str; 2]> {
+        let maximum = u32::from_le_bytes(self.bytes[12..].try_into().ok()?);
+        if self.used != SIZE
+            || u64::from(CONTROLLER) != expected_pa
+            || !(PROFILE.min_hz..=TRANSFER).contains(&maximum)
+            || self.bytes != pool_bytes(maximum)
+        {
+            return None;
+        }
+        Some([
+            "emmc2-pool-hz=71000000-140000000-800000000",
+            "emmc2-io-mv=3300",
+        ])
+    }
+
     /// Always return the complete read-only suffix after the grant.
-    /// All RAM comparisons must pass it intact. Only the separate
-    /// qemu-owner-card rehearsal explicitly selects the two writable
-    /// arguments after checking this record and the login profile.
     pub fn finish(self, expected_pa: u64) -> Option<[&'static str; 3]> {
         if self.used != SIZE || expected_pa != u64::from(CONTROLLER) || self.bytes != record_bytes()
         {
@@ -208,6 +275,85 @@ mod tests {
 
     fn low(measured: u32) -> Observation {
         Observation::from_reply(&response(measured)).unwrap()
+    }
+
+    #[test]
+    fn pool_checks_the_fifth_answer_and_the_original_four() {
+        let mut query = [0; 31];
+        query[..25].copy_from_slice(&QUERY[..25]);
+        query[0] = 124;
+        query[25..].copy_from_slice(&[0x30004, 8, 0, 12, 0, 0]);
+        assert_eq!(POOL_QUERY, query);
+        let mut answer = query;
+        answer[1..25].copy_from_slice(&response(99_997_560)[1..25]);
+        answer[27] = 0x80000008;
+        answer[29] = 500_000_000;
+        let check = |words: &[u32]| pool_record(words, BASE, SETTLED, Some(PROFILE));
+        assert_eq!(
+            check(&answer).unwrap(),
+            *b"EMC2\0\0\x34\xfe\0\x08\xaf\x2f\0\x65\xcd\x1d"
+        );
+        assert!(Observation::from_reply(&answer).is_none());
+        assert!(check(&response(99_997_560)).is_none());
+        assert!(pool_record(&answer, BASE + (1 << 32), SETTLED, Some(PROFILE)).is_none());
+        assert!(pool_record(&answer, BASE, SlotState::Unknown, Some(PROFILE)).is_none());
+        assert!(pool_record(&answer, BASE, SETTLED, None).is_none());
+        for len in 0..31 {
+            assert!(check(&answer[..len]).is_none());
+        }
+        let mut long = answer.to_vec();
+        long.push(0);
+        assert!(check(&long).is_none());
+        for i in [0, 1, 6, 10, 15, 24, 25, 26, 27, 28, 30] {
+            let mut bad = answer;
+            bad[i] ^= 1;
+            assert!(check(&bad).is_none(), "{i}");
+        }
+        for hz in [70_999_999, 140_000_001] {
+            let mut bad = answer;
+            bad[11] = hz;
+            assert!(check(&bad).is_none());
+        }
+        for max in [0, 99_997_559, 99_997_560, 500_000_000, 800_000_000, 800_000_001, u32::MAX] {
+            answer[29] = max;
+            assert_eq!(check(&answer).is_some(), (99_997_560..=800_000_000).contains(&max));
+        }
+    }
+
+    #[test]
+    fn pool_eof_binds_the_version_controller_and_ceiling() {
+        let feed = |data: &[u8]| {
+            let mut r = Receiver::default();
+            r.feed(data);
+            r
+        };
+        let pool = pool_bytes(500_000_000);
+        assert!(receive(&pool).is_none());
+        assert!(feed(&record_bytes()).finish_pool(BASE).is_none());
+        assert!(feed(&pool).finish_pool(BASE + (1 << 32)).is_none());
+        for maximum in [70_999_999, 71_000_000, 500_000_000, 800_000_000, 800_000_001] {
+            let b = pool_bytes(maximum);
+            for i in 0..=SIZE {
+                let mut r = feed(&b[..i]);
+                assert!(r.feed(&b[i..]));
+                let words = ["emmc2-pool-hz=71000000-140000000-800000000", "emmc2-io-mv=3300"];
+                assert_eq!(
+                    r.finish_pool(BASE),
+                    (71_000_000..=800_000_000).contains(&maximum).then_some(words)
+                );
+            }
+        }
+        for i in 0..SIZE {
+            assert!(feed(&pool[..i]).finish_pool(BASE).is_none());
+            if i < 12 {
+                let mut bad = pool;
+                bad[i] ^= 1;
+                assert!(feed(&bad).finish_pool(BASE).is_none(), "{i}");
+            }
+        }
+        let mut r = feed(&pool);
+        assert!(!r.feed(&[0]));
+        assert!(r.finish_pool(BASE).is_none());
     }
 
     #[test]

@@ -790,6 +790,26 @@ fn a_card_without_our_table_has_no_disks() {
 }
 
 #[test]
+fn the_pool_clock_is_one_whole_word_and_needs_the_notice() {
+    use crate::boot::{told, Told};
+    let clock = "emmc2-pool-hz=71000000-140000000-800000000";
+    let args = [Some(clock), Some("emmc2-io-mv=3300"), Some("notice=3")];
+    let input = Input { least: 71_000_000, most: 140_000_000, never_above: 800_000_000 };
+    assert_eq!(told(&args), Ok(Told { input, read_only: false, notice: true }));
+    assert!(told(&args[..2]).is_err());
+    assert!(told(&[args[0], args[1], Some("read-only")]).is_err());
+    assert!(told(&[args[0], Some("emmc2-io-mv=1800"), args[2]]).is_err());
+    assert!(told(&[args[1], args[0], args[2]]).is_err());
+    assert!(told(&[args[0], args[1], args[2], args[2]]).is_err());
+    for i in 0..clock.len() {
+        assert!(told(&[Some(&clock[..i]), args[1], args[2]]).is_err());
+        let mut bad = clock.as_bytes().to_vec();
+        bad[i] ^= 1;
+        assert!(told(&[core::str::from_utf8(&bad).ok(), args[1], args[2]]).is_err());
+    }
+}
+
+#[test]
 fn it_is_told_the_rate_and_the_voltage() {
     use crate::boot::Told;
     let told = |words: &[&str]| crate::boot::told(&words.iter().map(|w| Some(*w)).collect::<Vec<_>>());

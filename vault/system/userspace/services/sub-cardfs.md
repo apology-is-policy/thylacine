@@ -33,7 +33,7 @@ hazards: []
 abis: []
 design: ["docs/BOARD-STORAGE-DESIGN.md", "docs/BOARD-CARD-LOSS.md"]
 created: 2026-12-28
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -65,6 +65,12 @@ disk digest before and after the run, and again at `3476b4ca3`, with an input cl
   input clock lies between the two rates as long as the server lives: above `most` the card is driven faster than it bears, and below `least` the controller may hang.
   Anything else ends the program before it maps a register (`boot::told`), and so do bounds for which no divider makes 200 to 400 kHz out of every
   rate between them, before the controller is touched (`Input::is_fit`; 71 to 140 MHz has one, 350; a sample over and times the root of two has none).
+- The writable owner rehearsal has exactly three arguments after the grant,
+  `emmc2-pool-hz=71000000-140000000-800000000 emmc2-io-mv=3300 notice=3`.
+  This one word binds both identification bounds and the transfer ceiling.
+  Dropping the ceiling or notice, changing the voltage or substituting
+  `read-only` fails in `boot::told` before MMIO. The caller must supply
+  the notice pipe. No physical launch selects this form.
 - **With `read-only`** no command that writes goes to the card (`Card::only_read`): the pool opens for reading alone, as on a card that takes no writes, and joey, which opens it
   for writing, does not start from it.
 - **`/srv/card` is a byte service** (`DMSRVBYTE`): joey attaches to it with `SYS_ATTACH_9P_SRV`, and a read here waits.
@@ -109,7 +115,7 @@ made-up card, which needs 1.9 s to get up there, no start takes longer than 8.6 
 What comes behind a CMD55 is sent only when the card's answer says that it took that (`next_is_its_own`), as Linux does: without it CMD42 is the card's lock and CMD6 another switch.
 There is no way to 1.8 V in it: a card that is switched stays there until its power goes, and the slot's
 power cannot be cut on this board. So the card is asked which bus modes it has (`level`: CMD6, which switches nothing), behind CMD7, with the slow clock and before any sector: one at 1.8 V names SDR50, SDR104 or DDR50. Only 0x8001 and 0x8003 are taken, and the same one each time it is said.
-Another answer or none is `Error::Level`: it ends the start without the careful second try and says to take the card out, for a restart does not cut its power. A question that never went out, for the controller's lines were taken, is asked in the second try. A start that fails takes the clock from the card, wherever it fails (`begin`, and `start` for the first sector), so also one that never came to the question; only a controller that is not driven here, or hangs in its reset, is left as it is. The console gets the word ("the card names no bus mode of 1.8 V (8003)"). It is the card's word and no measurement, and it comes behind the identification. What comes behind the identification is divided for `Input::never_above`, the highest rate that the input clock may ever have, for nobody can promise that the firmware leaves it alone; the identification needs the narrow pair. `boot::told` has no word for that number yet, so it is the pair's upper end (`Input::between`) and the dividers are what they were. For the same reason a card with extensions (CMD48) is asked whether somebody has left its
+Another answer or none is `Error::Level`: it ends the start without the careful second try and says to take the card out, for a restart does not cut its power. A question that never went out, for the controller's lines were taken, is asked in the second try. A start that fails takes the clock from the card, wherever it fails (`begin`, and `start` for the first sector), so also one that never came to the question; only a controller that is not driven here, or hangs in its reset, is left as it is. The console gets the word ("the card names no bus mode of 1.8 V (8003)"). It is the card's word and no measurement, and it comes behind the identification. What comes behind the identification is divided for `Input::never_above`, the highest rate that the input clock may ever have, for nobody can promise that the firmware leaves it alone; the identification needs the narrow pair. The ordinary rate word uses the pair's upper end (`Input::between`). The owner pool word sets 800 MHz independently, giving divisors 16 for High Speed and 32 otherwise. Both retain 350 for identification with the CM4 pair. For the same reason a card with extensions (CMD48) is asked whether somebody has left its
 cache on (`is_cached`), and 1.2 s are given to each of the two looks, for the standard allows the card a second. One that has the registers and does not give them may
 have it on, and is not taken either, as Linux does not.
 

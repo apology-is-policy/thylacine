@@ -48,6 +48,14 @@ The read rehearsal bypasses it. A physical comparison still needs independent sl
   that, and says `READY`. A switch that stands elsewhere at the second question shows there. One that moves behind it is found by the next question, up to a second later, and what was before the first answer, nothing here says. It asks again a second behind each answer, and at once for a `?` on stdin, which a good answer turns into `SAME`.
 - `ask-only`: it says the answers of a minute, those that are not good too, and vouches for nothing. This is meant for the first start of the unit.
 
+Only the QEMU example accepts `pool-record=3`. It has no hardware allowance.
+`own_pool` adds the supported maximum on clock 12, checks all five tags
+through [[sub-emc1]] and keeps the same settlement and renewal loop.
+The maximum must cover the measurement, stay within 800 MHz and remain
+identical across both initial observations and every later answer.
+A change withdraws stdout before diagnosis, even on an idle check.
+The physical task parser still rejects the pool option.
+
 **Its word holds as long as its stdout is open.** An answer that does not fit, or none, closes stdout before a sentence goes to the
 console, since the console can make who writes to it wait. Then it ends, and nothing starts it again. The end of its stdin
 means that the Warden is gone, and it goes too.
@@ -169,7 +177,7 @@ the section says what is known of the rate's source and what a jump would do.
 
 `usr/board-read` starts its Warden with `card-notice=none`, in so many words: it has nobody to tell of the card's end, and a Warden that is told nothing is to refuse a card (`docs/BOARD-CARD-LOSS.md`).
 
-`tools/test-board-owner.py --mutants`: 26 tests over the real channel and the real record, nine of them of the made-up firmware, 120 planted faults.
+Before EMC2, `tools/test-board-owner.py --mutants` ran 26 tests over the real channel and the real record, nine of them of the made-up firmware, 120 planted faults.
 
 The second answer in front of the word ran in guests on 2026-12-31: fourteen starts of 93f823c89 on GitHub's machines (QEMU 11.2, `raspi4b`, archives of `tools/board-read-ramfs.py`) were as they have to be, and none changed a byte of its card. With N=0 and N=1 no server for the card was started; with N=2 it was, and the reader got no card; with N=3 the fault came while a partition was read. The card is slowed to 450 KB/s there, for that machine reads all of it in one second.
 The whole system over a card that is written to ran with it the same night, four starts in one chain (`tools/board-owner-boots.py`, QEMU 10.0.11 on a Pi, kernel d3fbaec4fa68, the archive of the chain before with this owner in it, 483e4c4098ca): `late`, `high`, `stuck` and `last` pass, each finds what the ones before had written, and each pool is GOOD behind it (`scrub`: 41,141 to 41,790 blocks, none failed). In `late` the first two answers are quick and every later one takes 2.2 s; the card's server was READY at 3.33 s, and with the owner that asked once at 1.23 s, so one answer more stands in front of it. The sentence came 0.0 s behind the slot that is switched and 9.0 s behind the owner that stands still. `panel`, `panel-stuck`, `silent` and `killed` followed over the same card with the same four sums (04:39Z to 04:58Z), and `last` once more behind all seven: each PASS, each pool GOOD (42,068 to 42,991 blocks, none failed). Under the panel the last write to the card came within 1 s of the switched slot, and within 10 s of the owner that stands still (1 s and 11 s are the bounds). The sentence came 3.0 s behind the silence and 0.0 s behind the Warden's end. So the chain's rule has been seen with the second answer. What follows is from before it.

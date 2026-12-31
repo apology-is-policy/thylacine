@@ -253,7 +253,36 @@ before the card is written for that step. For step 3, which writes, it is not en
 
 What it changes in the driver: `Card::start` takes both bounds; the time between two writes in the slow phase comes from the 200 kHz floor, 20 us, since a
 rate computed from U would make it too short (Astra, 1215). The server is told both, `emmc2-hz=71000000-140000000`, and prints the card's rate with "at most",
-rounded up to the next kHz. A clock that is known, as QEMU's, is both bounds: there is no second form. A last word, `read-only`, keeps every command that writes from the card.
+rounded up to the next kHz. The fixed-clock QEMU fixture supplies the same rate at both ends. A last word, `read-only`, keeps every command that writes from the card.
+
+**Step 3 clock rehearsal, 2026-12-31.** Only the writable QEMU owner example asks for
+`pool-record=3`. Its query retains the four tags and adds GET_MAX_CLOCK_RATE
+(`0x30004`, clock 12) before the terminator, for 124 bytes. Each sample
+must satisfy the original checks, including 71–140 MHz measured and the low selector.
+The supported maximum must cover that measurement and be at most 800 MHz.
+A different maximum in the second answer or any renewal ends the owner's word,
+even if the new value passes those checks. The two samples remain at least 5 ms
+apart. The owner withdraws before it reports a refusal.
+
+The 16 bytes are `EMC2` followed by three little-endian u32 values, the controller
+address, the 800,000,000 Hz design ceiling and the reported maximum. This version
+fixes the 3.3 V slot and the identification interval. Warden checks the entire
+address, the version and ceiling, and that the maximum lies between 71 and
+800 MHz. The owner alone sees the contemporaneous measurement. Both versions
+require their own fresh pipe, complete record, EOF, READY and continued watch.
+Neither side converts an EMC1 record to write permission.
+
+The pool server requires the exact suffix
+`emmc2-pool-hz=71000000-140000000-800000000 emmc2-io-mv=3300 notice=3`.
+One rate word prevents loss of the ceiling from leaving a valid old argument.
+Identification divides by 350. Transfers divide by 32, or by 16 after High Speed
+selection, even if the firmware reports 500 MHz. The highest supported setting
+does not bound each physical period. A change between observations, a transient
+short pulse and a stopped clock remain outside this check. Physical writes remain
+disabled. Before enabling them, establish slot and clock behaviour through
+identification and transfers, check deadlines at the slowest rate and repeat
+the withdrawal and recovery trials in section 12. This change leaves both
+Start 2 paths on the four-tag query and EMC1.
 
 **The voltage.** Anything but a selector that is an output, not inverted, and low is refused, and so is every answer that is not whole. A low selector says
 where the switch stands now and nothing about the card. That the firmware has just read the kernel from it speaks for 3.3 V, and is written down as an

@@ -386,6 +386,8 @@ FAULTS = dict(
     a_rate_with_a_sign=(BOOT, "digits.starts_with('0') || !digits.bytes().all(|c| c.is_ascii_digit())", "digits.starts_with('0')"),
     a_rate_with_a_nought_before_it=(BOOT, "digits.starts_with('0') || ", ""),
     the_bounds_change_places=(BOOT, "Input::between(hz(least)?, hz(most)?)", "Input::between(hz(most)?, hz(least)?)"),
+    pool_uses_the_old_upper_rate=(BOOT, "never_above: 800_000_000", "never_above: 140_000_000"),
+    pool_without_a_listener=(BOOT, 'Some("emmc2-io-mv=3300"), Some("notice=3")]', 'Some("emmc2-io-mv=3300"), _]'),
     a_word_that_is_no_rate=(BOOT, 'rate.strip_prefix("emmc2-hz=").and_then(', 'Some(rate.trim_start_matches("emmc2-hz=")).and_then('),
     any_third_word=(BOOT, 'Some(volts), Some("read-only")]', "Some(volts), Some(_)]"),
     read_only_is_not_heard=(BOOT, "(rate, volts, true, false)", "(rate, volts, false, false)"),
