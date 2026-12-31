@@ -130,6 +130,41 @@ These results cover separate components. Combined image, QEMU fault
 runs and joint audit remain separate gates. There was no uConsole
 write, card preparation, persistence test or installed system change.
 
+### Round 69, write watch clock checks (1 January 2027)
+
+**F5.** Removing only `|| at - checked >= CHECK_NS` before `WRITE`
+in a temporary copy of `e788f307a` left all 74 Warden tests green.
+The existing clock faults for the pool never reached this watch.
+No change to the running broker was needed.
+
+The host transcript now splits the final `SAME` from the check before
+each report. After reading the last fragment, Warden checks the receive
+deadline and timestamps the answer. Move only the following clock
+sample. The request time is relative to successful publication so a
+delayed `STAYING` cannot accidentally trigger the early request check.
+
+| Simulated clock event | Required result |
+|---|---|
+| At publication or leave, 1 ns before the answer timestamp | Refuse that report |
+| At either report, 1,999,999,999 ns after the answer | Allow that report and finish |
+| At either report, 2,000,000,000 ns after the answer | Refuse that report |
+| Clock moves back between idle observations | Report a reversed watch clock |
+| Clock stands still or moves back during an idle wait | Report a stalled watch clock |
+
+The refusal cases check the specific diagnostic, report bytes, pipe
+closure, time of the first server stop and child cleanup. The failed
+idle wait happens once so bypassing the guard lets the test proceed
+instead of hanging it. The rollback during a wait occurs after one
+ordinary wait, keeping the resulting timestamp above the previous
+answer even in the faulty build.
+
+On the shared Pi under Linux with Rust 1.98.1, 77 Warden tests and
+11 private record tests passed. The seven new clock faults, eight
+existing write faults and two record-version faults each built and
+failed the designated test. The changes to `emc1` clarify who may
+use EMC2. No wire format, clock policy or device code changed. These
+are host tests with simulated time, independent of the guest suite.
+
 ## A writable pool with a simulated owner (section 12)
 
 For a disposable QEMU guest only, install Warden's `examples/qemu-owner-card`

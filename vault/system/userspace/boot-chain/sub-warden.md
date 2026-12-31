@@ -41,7 +41,7 @@ design:
   - docs/COMPOSITOR-SUPERVISION.md section 3
   - docs/NET-SUPERVISION-DESIGN.md section 3
 created: 2026-08-04
-updated: 2026-12-31
+updated: 2027-01-01
 ---
 ## The two writers for the card (2026-12-29)
 
@@ -85,6 +85,14 @@ stdout. Early EOF, more data, death or lost observation ends the run.
 Drop the stop writer before attempting termination or any diagnostic.
 Check SAME again after a clean server exit. PID 1 checks health and
 enforces the permitted writes. See BOARD-CARD-WARDEN section 13.
+
+Check the age of the answer again immediately before STAYING and
+WRITE. The age must be nonnegative and strictly below two seconds.
+The ordinary watch accepts equal adjacent timestamps but an idle wait
+must advance the clock. The host transcript moves the clock after
+the answer timestamp, between watch samples and across one idle wait.
+Each refusal checks the diagnostic, the server stop and the absence of
+an unauthorized report. See the round 69 checks in BOARD-CARD-WARDEN.
 
 ## Writable QEMU rehearsal with an owner (2026-12-29)
 
