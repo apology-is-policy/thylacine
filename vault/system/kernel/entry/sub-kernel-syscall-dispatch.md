@@ -1412,7 +1412,10 @@ both directions (`struct rw_run`):
   asks its Dev no oftener than before: the end of a stage that is less than the Dev took last
   goes with what is behind it, or each stage would end in a small message of its own, which
   with messages of nearly 128 KiB is every second one (`vivarium.a_vector_is_one_transfer`
-  counts them).
+  counts them). So does an end of 32 KiB or less (`rw_stage_serves`): an append that short
+  is held back on a session that holds writes ([[sub-kernel-ninep-dev9p]]), and would count as
+  written while the steps before and behind it went to the server. At least half of a full
+  stage is used so, and no byte is copied more than twice.
 - A stage holds `SYS_RW_MAX` (128 KiB) at most, and to or from a conversation
   `SYS_RW_CONV`: its largest datagram behind the header, and a byte more for netd to
   refuse. A long stream write to netd therefore goes in steps of 32 KiB, every one

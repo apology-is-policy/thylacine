@@ -29,10 +29,11 @@ needed the operator.
 
 **What it does now.** One stage serves as many steps as the device makes of it. A stop between two steps gives the stage back before the call parks, for a stopped program is to hold no kernel memory for that; a stop that comes while the device sleeps finds the stage held, as it always was.
 
-**Two mistakes of mine.**
+**Three mistakes of mine.**
 
 - *Short of what.* When no stage can be had the call goes on with 4 KiB of its own stack. I measured "the device took less than it was asked" against those 4 KiB, so a write with O_NONBLOCK counted the first piece as a full step and went on to a device that may hold the next one. Read, not measured; the test for a write without a stage has a leg for it.
 - *A small message at the end of each stage.* The device's messages do not divide 128 KiB, so each stage ended in a remainder that travelled by itself. `vivarium.a_vector_is_one_transfer` was red: four steps where three are needed. With messages of nearly 128 KiB it would have been twice the round trips, which costs more than the copy it saved. A remainder smaller than what the device took last is staged again with what is behind it.
+- *An end that is held back.* The review found it (OS-1). A session that holds writes keeps an append of 32 KiB or less and sends it later. Asked for the rest of a stage and not for the rest of the call, it took the end of a stage for such an append: the write counted 29 KiB that its server did not have, in the middle of a call whose other steps went there, and a full server would have said so only at the next step. With messages of 32 KiB, our own, the smallest end is 69 bytes too long for that. An end of 32 KiB or less is staged again too.
 
 **What it brings.** Pictures a second on the Pi, two runs on each kernel in the order main, one stage, one stage, main, three windows of 30 seconds:
 

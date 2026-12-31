@@ -2252,14 +2252,23 @@ static bool rw_run_on(struct rw_run *r, u64 n, u64 asked) {
                                                      (spoor_flag_get(r->f.c) & CNONBLOCK))));
 }
 
+// Whether the `rest` of a stage serves the next step, behind one that took `took`, while
+// the call has `behind` more than the stage. If not, it is staged again with what is
+// behind it. An end that is less than the Dev took last would be a message by itself, one
+// more for each stage, and a round trip costs more than the copy. One that 9P may hold
+// back would count as written, in the middle of a call, before its server has it. Of a
+// full stage at least half is used so, and no byte is copied more than twice.
+static bool rw_stage_serves(u64 rest, u64 took, u64 behind) {
+    return rest > 0 && (behind == 0 || (rest >= took && rest > DEV9P_WB_STAGE_MAX));
+}
+_Static_assert(DEV9P_WB_STAGE_MAX <= SYS_RW_MAX / 2u, "of a full stage at least half is used");
+
 // Up to a stage of a user write: the user bytes in kernel memory, once, and written from
 // there to the file, which the caller holds, in as many steps as its Dev makes of them. A
 // server with a small message takes little at a time, and staging the rest for each would
 // copy a long write many times over. The caller judged the range or the vector.
 //
-// `left` is all that the call has yet to write. An end of the stage that is less than the
-// Dev took last is staged again with what is behind it: it would be a message by itself,
-// one more for each stage, and a round trip costs more than the copy.
+// `left` is all that the call has yet to write.
 //
 // `*on`: whether the call goes on behind this. A stop between two steps ends it early
 // with the call going on, for the caller parks for that and is to hold no stage then.
@@ -2287,13 +2296,14 @@ static s64 spoor_write_staged(struct Proc *p, struct rw_run *r, const struct sys
     s64 n    = -T_E_FAULT;
     u64 done = 0;
     if (sys_user_move(u, scratch, len, /*in=*/true) == len) {
-        do {
+        for (;;) {
             n   = rw_file_write(r->f, scratch + done, len - done, r->positioned, r->off);
             *on = n > 0 && rw_run_on(r, (u64)n, asked - done);
             if (n > 0) done += (u64)n;
+            if (!*on || done >= len || !rw_stage_serves(len - done, (u64)n, left - len)) break;
             sched_yield_if_asked();
-        } while (*on && done < len && (len == left || len - done >= (u64)n) &&
-                 !thread_stop_requested(t) && !thread_die_pending(t));
+            if (thread_stop_requested(t) || thread_die_pending(t)) break;
+        }
     }
     sys_stage_drop(p, &st);
     return done > 0 ? (s64)done : n;
