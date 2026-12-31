@@ -663,12 +663,12 @@ impl<R: Regs> Card<R> {
         Err(Error::Gone)
     }
 
-    /// The reset leaves nothing of what the one before had set, interrupts included.
+    /// The reset leaves nothing of what the one before had set, interrupts included. `hz` is 0 when this begins, in
+    /// a second try as well, so its writes keep their distance.
     fn controller(&mut self, slot: Slot) -> Result<(), Error> {
         if self.r.get(VERSION) >> 16 & 0xff < 2 {
             return Err(Error::Unfit("the controller is older than version 3 of the standard"));
         }
-        self.hz = (0, 0); // and off from here
         self.put(CLOCK, RESET_ALL);
         self.wait(CLOCK, RESET_ALL, 0, 100 * MS).map_err(|_| Error::Controller("it does not end its reset"))?;
         self.put(CONTROL, POWER_3V3);
