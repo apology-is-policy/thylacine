@@ -1,5 +1,5 @@
 diff --git a/Source/WTF/wtf/RandomDevice.cpp b/Source/WTF/wtf/RandomDevice.cpp
-index 95921fd376..a20adfd3a9 100644
+index 95921fd376..424fe5dbe9 100644
 --- a/Source/WTF/wtf/RandomDevice.cpp
 +++ b/Source/WTF/wtf/RandomDevice.cpp
 @@ -35,6 +35,11 @@
@@ -46,7 +46,7 @@ index 95921fd376..a20adfd3a9 100644
  #elif OS(FUCHSIA)
      zx_cprng_draw(buffer.data(), buffer.size());
 +#elif OS(THYLACINE) || PLATFORM(THYLACINE)
-+    // The kernel is asked by a call: a page's process is born without a root, and could open no device.
++    // The kernel is asked by a call: a page's root has no random device.
 +    static constexpr size_t mostAtOnce = 256;
 +    while (!buffer.empty()) {
 +        auto part = buffer.first(std::min(buffer.size(), mostAtOnce));
@@ -3372,7 +3372,7 @@ index 11a21b9e8e..2ec0487161 100644
  
  void NetworkDataTaskCurl::updateNetworkLoadMetrics(WebCore::NetworkLoadMetrics& networkLoadMetrics)
 diff --git a/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp
-index d01bd56a66..bea6bda6e5 100644
+index d01bd56a66..ca7089b195 100644
 --- a/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp
 +++ b/Source/WebKit/NetworkProcess/curl/NetworkProcessMainCurl.cpp
 @@ -30,6 +30,10 @@
@@ -3386,13 +3386,15 @@ index d01bd56a66..bea6bda6e5 100644
  namespace WebKit {
  
  class NetworkProcessMainCurl final: public AuxiliaryProcessMainBaseNoSingleton<NetworkProcess> {
-@@ -47,6 +51,10 @@ public:
+@@ -47,6 +51,12 @@ public:
  
  int NetworkProcessMain(int argc, char** argv)
  {
 +#if PLATFORM(THYLACINE)
 +    ProcessStart::takeWords(argc, argv);
++#if OS(LINUX)
 +    NetworkProcessStart::enterRoot();
++#endif
 +#endif
      return AuxiliaryProcessMain<NetworkProcessMainCurl>(argc, argv);
  }
@@ -7182,10 +7184,10 @@ index c85c399b31..16f2798d89 100644
      UnixFileDescriptor hostClientFileDescriptor;
 diff --git a/Source/WebKit/Shared/thylacine/KernelCall.h b/Source/WebKit/Shared/thylacine/KernelCall.h
 new file mode 100644
-index 0000000000..af1e09f1cb
+index 0000000000..0f6ade8de4
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/KernelCall.h
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,77 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -7219,7 +7221,6 @@ index 0000000000..af1e09f1cb
 +
 +// The calls that libc has no function for. They answer 0, or an error's number as a negative one.
 +static constexpr long mountCall = 14; // path, its length, directory, how
-+static constexpr long chrootCall = 35; // directory
 +static constexpr long unlinkCall = 58; // directory, name, its length, how
 +static constexpr long openCall = 65; // directory, path, its length, how
 +
@@ -7232,11 +7233,6 @@ index 0000000000..af1e09f1cb
 +    register long x8 __asm__("x8") = number;
 +    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory", "cc");
 +    return x0;
-+}
-+
-+static inline long enterDirectory(int directory)
-+{
-+    return make(chrootCall, directory);
 +}
 +
 +// The name shows this directory from now on, to this process and to those it starts with its own names.
@@ -7271,10 +7267,10 @@ index 0000000000..af1e09f1cb
 +#endif
 diff --git a/Source/WebKit/Shared/thylacine/LinuxStandIns.cpp b/Source/WebKit/Shared/thylacine/LinuxStandIns.cpp
 new file mode 100644
-index 0000000000..1ed3dfde4b
+index 0000000000..2b401f2229
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/LinuxStandIns.cpp
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,148 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -7322,8 +7318,7 @@ index 0000000000..1ed3dfde4b
 +#include <wtf/text/CString.h>
 +#include <wtf/text/MakeString.h>
 +
-+// Thylacine starts the two processes without a root. The nearest that a Linux host has is a user namespace and a root of their own making: what the
-+// engine still opens by a name fails there as well, and the tests see it.
++// A Linux test child builds its own root in a user namespace so that the tests see what the engine still opens by name.
 +namespace WebKit::LinuxStandIns {
 +
 +static bool isDone(bool isDone, const char* what)
@@ -7359,7 +7354,7 @@ index 0000000000..1ed3dfde4b
 +{
 +    auto directory = emptyDirectory().utf8();
 +    if (isDone(!unshare(CLONE_NEWUSER), "unshare") && isDone(!chroot(directory.data()) && !chdir("/"), directory.data())) {
-+        // It has yet to enter the directory of its fonts, which a process without a root may do on Thylacine.
++        // It still has to enter the fonts directory when the rules arrive.
 +        givesUpRightsBut(CAP_TO_MASK(CAP_SYS_CHROOT));
 +    }
 +    // The new user namespace took this away, and with it the core files.
@@ -7495,10 +7490,10 @@ index 0000000000..a85ebbaf12
 +} // namespace WebKit
 diff --git a/Source/WebKit/Shared/thylacine/ProcessStart.cpp b/Source/WebKit/Shared/thylacine/ProcessStart.cpp
 new file mode 100644
-index 0000000000..23206bd50b
+index 0000000000..ba0f7ff8a7
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/ProcessStart.cpp
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,64 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -7527,13 +7522,11 @@ index 0000000000..23206bd50b
 +#include "config.h"
 +#include "ProcessStart.h"
 +
-+#include "KernelCall.h"
 +#include <fcntl.h>
 +#include <stdlib.h>
 +#include <string.h>
 +#include <unistd.h>
 +#include <wtf/Assertions.h>
-+#include <wtf/SafeStrerror.h>
 +#include <wtf/StdLibExtras.h>
 +#include <wtf/text/CString.h>
 +
@@ -7548,59 +7541,29 @@ index 0000000000..23206bd50b
 +    }
 +}
 +
++#if OS(LINUX)
 +bool PageProcessStart::hasFonts()
 +{
 +    static bool isHandedOver = fcntl(fontsDescriptor, F_GETFD) != -1;
 +    return isHandedOver;
 +}
 +
-+namespace NetworkProcessStart {
-+
-+#if OS(THYLACINE)
-+static bool putInPlace(const char* place, int directory)
++void NetworkProcessStart::enterRoot()
 +{
-+    long result = KernelCall::showAt(place, strlen(place), directory);
-+    if (result)
-+        WTFLogAlways("WebKitNetworkProcess: %s stays empty: %s", place, safeStrerror(-result).data());
-+    return !result;
-+}
-+
-+static bool enter()
-+{
-+    if (KernelCall::enterDirectory(rootDescriptor))
-+        return false;
-+    bool isComplete = putInPlace(networkDirectory.characters(), networkDescriptor);
-+    isComplete &= putInPlace(certificatesDirectory.characters(), certificatesDescriptor);
-+    isComplete &= putInPlace(temporaryDirectory.characters(), temporaryDescriptor);
-+    if (auto* store = getenv(storeWord.characters()))
-+        isComplete &= putInPlace(store, storeDescriptor);
-+    return isComplete;
-+}
-+#else
-+static bool enter()
-+{
-+    return LinuxStandIns::networkProcessEntersRoot();
-+}
-+#endif
-+
-+void enterRoot()
-+{
-+    // It goes on without: every load fails then, and says so.
-+    if (!enter())
++    if (!LinuxStandIns::networkProcessEntersRoot())
 +        WTFLogAlways("WebKitNetworkProcess: its root is not as it should be");
 +    for (int descriptor : { rootDescriptor, networkDescriptor, certificatesDescriptor, temporaryDescriptor, storeDescriptor })
 +        close(descriptor);
 +}
-+
-+} // namespace NetworkProcessStart
++#endif
 +
 +} // namespace WebKit
 diff --git a/Source/WebKit/Shared/thylacine/ProcessStart.h b/Source/WebKit/Shared/thylacine/ProcessStart.h
 new file mode 100644
-index 0000000000..da19b6475f
+index 0000000000..f4106c6122
 --- /dev/null
 +++ b/Source/WebKit/Shared/thylacine/ProcessStart.h
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,98 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -7634,9 +7597,8 @@ index 0000000000..da19b6475f
 +#error "With this a page can send its process's messages by itself. It is for the tests on a Linux host."
 +#endif
 +
-+// How the browser starts the engine's two other processes. Both are born without a root, so they can name no file, no server and no other process,
-+// and without an environment. What they need the browser gives them: these descriptors, and behind their arguments the words (NAME=VALUE) that the
-+// engine reads of its user's environment.
++// On Thylacine both children start confined in their own roots. Only the browser holds the directory descriptors.
++// Behind the arguments are the words (NAME=VALUE) from which each child makes its environment.
 +namespace WebKit::ProcessStart {
 +
 +// The channel to the browser.
@@ -7657,40 +7619,38 @@ index 0000000000..da19b6475f
 +static constexpr char mayCompile = 'j';
 +static constexpr char mayNotCompile = 'n';
 +
-+// The directory of the fonts, which becomes the process's root. Not there when the browser has none.
-+static constexpr int fontsDescriptor = 5;
-+
-+// Asked first of all when the process starts, for later the number may be one of its own. The answer stays the same.
-+bool hasFonts();
-+
 +#if OS(THYLACINE)
 +static constexpr auto fontsDirectory = "/lib/font"_s;
 +#else
 +static constexpr auto fontsDirectory = "/usr/share/fonts"_s;
++static constexpr int fontsDescriptor = 5;
++
++// Ask at startup, before this number can be reused.
++bool hasFonts();
 +#endif
 +
 +} // namespace WebKit::PageProcessStart
 +
 +namespace WebKit::NetworkProcessStart {
 +
-+// A tree of empty directories, which becomes the process's root, and the directories that it puts in their places there. It has no name for
-+// anything else of its user's. A Linux host has no such tree and makes one (LinuxStandIns.cpp); there the network needs no name.
++#if OS(THYLACINE)
++static constexpr auto rootDirectory = "/webkit/network"_s;
++static constexpr auto networkDirectory = "/net"_s;
++#else
++// The Linux stand-in builds its root from descriptors. Slots 4 and 5 are reserved.
 +static constexpr int rootDescriptor = 4;
 +static constexpr int networkDescriptor = 5;
 +static constexpr int certificatesDescriptor = 6;
 +static constexpr int temporaryDescriptor = 7;
-+// Where the stores lie. Not there when the browser keeps nothing.
-+static constexpr int storeDescriptor = 8;
++static constexpr int storeDescriptor = 8; // Absent when the browser keeps nothing.
 +
-+static constexpr auto rootDirectory = "/webkit/network"_s;
-+static constexpr auto networkDirectory = "/net"_s;
++void enterRoot();
++#endif
++
 +static constexpr auto certificatesDirectory = "/etc/ssl/certs"_s;
 +static constexpr auto temporaryDirectory = "/tmp"_s;
 +// The word that names the stores' directory. A path under it means the same to the browser and to the network's process.
 +static constexpr auto storeWord = "WEBKIT_STORE"_s;
-+
-+// Main thread, before anything is opened.
-+void enterRoot();
 +
 +} // namespace WebKit::NetworkProcessStart
 +
@@ -8011,10 +7971,10 @@ index cdfc8a9141..a47079f0a8 100644
      RefPtr<WebKit::WebBackForwardListItem> m_reloadItem;
      std::optional<WebCore::FrameLoadType> m_backForwardFrameLoadType;
 diff --git a/Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h b/Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h
-index a774a75dce..e38ed2329b 100644
+index a774a75dce..d8fc3a20cb 100644
 --- a/Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h
 +++ b/Source/WebKit/UIProcess/Launcher/thylacine/EngineProgram.h
-@@ -25,11 +25,27 @@
+@@ -25,11 +25,32 @@
  
  #pragma once
  
@@ -8029,13 +7989,18 @@ index a774a75dce..e38ed2329b 100644
 +// For a program that keeps nothing of what websites leave. Before the engine starts a process; otherwise the user's store is made ready and held.
 +void keepNothing();
 +
-+// Before the program ends: the network's process writes what it still has and ends, for one without a root is killed when its parent ends.
++// Before the program ends: the network's process writes what it still has and ends, since a confined child dies with its parent.
 +void endEngine();
 +
 +// The directory of what websites leave, one name for this process and for the network's; empty when nothing is kept.
 +String storeDirectory();
 +
-+// Whether a file lies where this program keeps what websites leave. No page may have one read, whatever lies beside it.
++#if OS(THYLACINE)
++// Main thread. No network process may start until all its mounts are in place.
++int prepareNetworkRoot();
++#endif
++
++// The library and the tree prepared for the network process are off limits to local pages.
 +bool isInLibrary(const String& plainPath);
 +
 +// The network's process has it as /tmp. Its last user empties it, when no such process lives any more.
@@ -8044,7 +8009,7 @@ index a774a75dce..e38ed2329b 100644
 +
  } // namespace WebKit
 diff --git a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
-index 9542d43d2c..9f69a71c29 100644
+index 9542d43d2c..9533a9941c 100644
 --- a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 +++ b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 @@ -28,6 +28,10 @@
@@ -8128,7 +8093,7 @@ index 9542d43d2c..9f69a71c29 100644
              if (MonotonicTime::now() >= nextKill) {
                  kill(child, SIGKILL);
                  nextKill += betweenKills;
-@@ -99,32 +127,251 @@ static void endChild(pid_t child, Seconds grace)
+@@ -99,32 +127,268 @@ static void endChild(pid_t child, Seconds grace)
      })->detach();
  }
  
@@ -8173,7 +8138,11 @@ index 9542d43d2c..9f69a71c29 100644
 +// A child's descriptors are put in their places one after the other, so none may come from a place that is filled before its turn.
 +static UnixFileDescriptor outOfTheWay(UnixFileDescriptor&& descriptor)
 +{
++#if OS(THYLACINE)
++    static constexpr int firstFree = PageProcessStart::wordDescriptor + 1;
++#else
 +    static constexpr int firstFree = std::max(PageProcessStart::fontsDescriptor, NetworkProcessStart::storeDescriptor) + 1;
++#endif
 +    if (!descriptor || descriptor.value() >= firstFree)
 +        return WTF::move(descriptor);
 +    return { fcntl(descriptor.value(), F_DUPFD_CLOEXEC, firstFree), UnixFileDescriptor::Adopt };
@@ -8329,6 +8298,12 @@ index 9542d43d2c..9f69a71c29 100644
 -            RELEASE_ASSERT(!posix_spawn_file_actions_addopen(&actions, output, "/dev/null", O_WRONLY, 0));
 +    auto itsWords = makePipe();
 +    give(itsWords.to, { STDOUT_FILENO, STDERR_FILENO });
++    Pipe mayCompile;
++    if (isPage) {
++        mayCompile = makePipe();
++        give(mayCompile.from, { PageProcessStart::wordDescriptor });
++    }
++#if OS(LINUX)
 +    Vector<UnixFileDescriptor> directories;
 +    // Each becomes a root or a part of one, and a file server lets nobody walk from a directory that is open for reading.
 +    auto giveDirectory = [&](const String& path, int place) {
@@ -8340,24 +8315,19 @@ index 9542d43d2c..9f69a71c29 100644
 +        WTFLogAlways("%s: %s: %s", role.characters(), path.utf8().data(), safeStrerror(errno).data());
 +        return false;
 +    };
-+    Pipe mayCompile;
 +    if (isPage) {
-+        mayCompile = makePipe();
-+        give(mayCompile.from, { PageProcessStart::wordDescriptor });
 +        if (!giveDirectory(PageProcessStart::fontsDirectory, PageProcessStart::fontsDescriptor))
 +            WTFLogAlways("Pages have no fonts");
 +    } else {
 +        using namespace NetworkProcessStart;
 +        // Without one of these it would fail later, and less plainly.
 +        bool isComplete = giveDirectory(certificatesDirectory, certificatesDescriptor) && giveDirectory(WebKit::temporaryDirectory(), temporaryDescriptor);
-+#if OS(THYLACINE)
-+        isComplete = isComplete && giveDirectory(NetworkProcessStart::rootDirectory, rootDescriptor) && giveDirectory(networkDirectory, networkDescriptor);
-+#endif
 +        if (auto store = storeDirectory(); !store.isEmpty())
 +            isComplete = isComplete && giveDirectory(store, storeDescriptor);
 +        if (!isComplete && !error)
 +            error = ENOENT;
-     }
++    }
++#endif
 +
 +    posix_spawnattr_t attributes;
 +    RELEASE_ASSERT(!posix_spawnattr_init(&attributes));
@@ -8365,7 +8335,19 @@ index 9542d43d2c..9f69a71c29 100644
 +    // CAP_CSPRNG_READ (kernel caps.h) lets JSC create its VM and OpenSSL seed its generator through SYS_GETRANDOM.
 +    static constexpr auto capCSPRNGRead = 1ULL << 2;
 +    RELEASE_ASSERT(!posix_spawnattr_setcaps_np(&attributes, capCSPRNGRead));
-+    RELEASE_ASSERT(!posix_spawnattr_setroot_np(&attributes, -1));
++    // The root belongs to the spawn record only. Keep it open until posix_spawn returns.
++    UnixFileDescriptor root;
++    if (!error && !isPage)
++        error = prepareNetworkRoot();
++    if (!error) {
++        auto rootPath = isPage ? PageProcessStart::fontsDirectory : NetworkProcessStart::rootDirectory;
++        root = { open(rootPath.characters(), O_PATH | O_DIRECTORY | O_CLOEXEC), UnixFileDescriptor::Adopt };
++        if (!root) {
++            error = errno;
++            WTFLogAlways("%s: cannot open root %s: %s", role.characters(), rootPath.characters(), safeStrerror(error).data());
++        } else
++            error = posix_spawnattr_setconfinedroot_np(&attributes, root.value());
+     }
 +#endif
 +    char* nothing = nullptr;
      pid_t child = 0;
@@ -10381,15 +10363,16 @@ index b7d5524fcd..08f784b8fe 100644
          if (!updatedRequest.hasHTTPHeaderField(WebCore::HTTPHeaderName::UserAgent))
              updatedRequest.setHTTPUserAgent(initiatingPage->userAgentForURL(downloadProxy.request().url()));
 diff --git a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
-index ea32e368e7..3d62e796ff 100644
+index ea32e368e7..d6b10420d2 100644
 --- a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
 +++ b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
-@@ -26,6 +26,12 @@
+@@ -26,6 +26,13 @@
  #include "config.h"
  #include "WebsiteDataStore.h"
  
 +#include "EngineProgram.h"
 +#include "KernelCall.h"
++#include "ProcessStart.h"
 +#include <algorithm>
 +#include <array>
 +#include <atomic>
@@ -10397,7 +10380,7 @@ index ea32e368e7..3d62e796ff 100644
  #include <errno.h>
  #include <fcntl.h>
  #include <mutex>
-@@ -35,7 +41,13 @@
+@@ -35,7 +42,13 @@
  #include <unistd.h>
  #include <wtf/Assertions.h>
  #include <wtf/FileSystem.h>
@@ -10411,7 +10394,7 @@ index ea32e368e7..3d62e796ff 100644
  
  namespace WebKit {
  
-@@ -55,28 +67,291 @@ static bool isOursToKeep(const String& directory)
+@@ -55,28 +68,327 @@ static bool isOursToKeep(const String& directory)
      return false;
  }
  
@@ -10426,15 +10409,14 @@ index ea32e368e7..3d62e796ff 100644
 +#if OS(THYLACINE)
 +// The network's process has the stores in one place, whoever its user is, and gets the paths of its files from this process. So they have to be there
 +// in this process's namespace too.
-+static bool showAt(ASCIILiteral place, const String& directory)
++static int showAt(const String& place, const String& directory)
 +{
++    auto target = place.utf8();
 +    UnixFileDescriptor source { open(FileSystem::fileSystemRepresentation(directory).data(), O_PATH | O_DIRECTORY | O_CLOEXEC), UnixFileDescriptor::Adopt };
-+    long result = source ? KernelCall::showAt(place.characters(), place.length(), source.value()) : -errno;
-+    if (result) {
-+        WTFLogAlways("Nothing that websites leave is kept: %s: %s", place.characters(), safeStrerror(-result).data());
-+        return false;
-+    }
-+    return true;
++    int error = source ? static_cast<int>(-KernelCall::showAt(target.data(), target.length(), source.value())) : errno;
++    if (error)
++        WTFLogAlways("WebKit: cannot mount at %s: %s", target.data(), safeStrerror(error).data());
++    return error;
 +}
 +#endif
 +
@@ -10477,8 +10459,10 @@ index ea32e368e7..3d62e796ff 100644
 +    Library library { FileSystem::pathByAppendingComponent(directory, "own"_s), FileSystem::pathByAppendingComponent(directory, "kept"_s), FileSystem::pathByAppendingComponent(directory, "tmp"_s) };
 +    mkdir(FileSystem::fileSystemRepresentation(library.kept).data(), S_IRWXU);
 +#if OS(THYLACINE)
-+    if (!showAt(storePlace, library.kept))
++    if (showAt(storePlace, library.kept)) {
++        WTFLogAlways("Nothing that websites leave is kept");
 +        return { };
++    }
 +    library.kept = storePlace;
 +#endif
 +    return library;
@@ -10497,8 +10481,7 @@ index ea32e368e7..3d62e796ff 100644
 +    std::call_once(onceFlag, [] {
 +        auto [own, kept, temporary] = prepareLibrary();
 +        library.get() = { WTF::move(own).isolatedCopy(), WTF::move(kept).isolatedCopy(), WTF::move(temporary).isolatedCopy() };
-     });
--    if (!isKept)
++    });
 +    return library;
 +}
 +
@@ -10510,7 +10493,8 @@ index ea32e368e7..3d62e796ff 100644
 +bool isInLibrary(const String& path)
 +{
 +#if OS(THYLACINE)
-+    if (FileSystem::pathIsSameOrDescendantOf(path, storePlace))
++    // Reserve the entire tree even before its first mount and when there is no store.
++    if (FileSystem::pathIsSameOrDescendantOf(path, storePlace) || FileSystem::pathIsSameOrDescendantOf(path, NetworkProcessStart::rootDirectory))
 +        return true;
 +#endif
 +    auto directory = libraryDirectory();
@@ -10522,6 +10506,9 @@ index ea32e368e7..3d62e796ff 100644
 +    String whole;
 +    // What the network's process gets.
 +    String given;
++#if OS(THYLACINE)
++    bool networkRootReady { false };
++#endif
 +};
 +
 +static TemporaryDirectory& currentTemporaryDirectory()
@@ -10691,6 +10678,37 @@ index ea32e368e7..3d62e796ff 100644
 +    return directory.given;
 +}
 +
++#if OS(THYLACINE)
++int prepareNetworkRoot()
++{
++    auto& directory = currentTemporaryDirectory();
++    if (directory.networkRootReady)
++        return 0;
++
++    // The profile is fixed on first use. Start over after a partial setup. Each MREPL covers an empty
++    // directory in the baked tree and copies the whole source, including both members of the certificates.
++    auto temporary = temporaryDirectory();
++    if (temporary.isEmpty())
++        return ENOENT;
++    auto mount = [](const String& place, const String& source) {
++        return showAt(makeString(NetworkProcessStart::rootDirectory, place), source);
++    };
++    if (int error = mount(NetworkProcessStart::networkDirectory, NetworkProcessStart::networkDirectory))
++        return error;
++    if (int error = mount(NetworkProcessStart::certificatesDirectory, NetworkProcessStart::certificatesDirectory))
++        return error;
++    if (int error = mount(NetworkProcessStart::temporaryDirectory, temporary))
++        return error;
++    if (auto store = storeDirectory(); !store.isEmpty()) {
++        if (int error = mount(store, store))
++            return error;
++    }
++
++    directory.networkRootReady = true;
++    return 0;
++}
++#endif
++
 +void emptyTemporaryDirectory()
 +{
 +    if (auto directory = std::exchange(currentTemporaryDirectory(), { }); !directory.whole.isNull())
@@ -10703,7 +10721,8 @@ index ea32e368e7..3d62e796ff 100644
 +    static constexpr std::array names { "AlternativeServices"_s, "CacheStorage"_s, "HSTS"_s, "WebKitCache"_s, "cookies"_s, "indexeddb"_s, "itp"_s, "local"_s, "resourcemonitorthrottler"_s, "serviceworkers"_s, "storage"_s };
 +    return std::ranges::any_of(names, [&](auto known) {
 +        return name == known;
-+    });
+     });
+-    if (!isKept)
 +}
 +
 +static String inStore(const String& base, ASCIILiteral place, const String& name)
@@ -10718,7 +10737,7 @@ index ea32e368e7..3d62e796ff 100644
  }
  
  void WebsiteDataStore::platformInitialize()
-@@ -89,12 +364,12 @@ void WebsiteDataStore::platformDestroy()
+@@ -89,12 +401,12 @@ void WebsiteDataStore::platformDestroy()
  
  String WebsiteDataStore::cacheDirectoryFileSystemRepresentation(const String& directoryName, const String& baseCacheDirectory, ShouldCreateDirectory)
  {
@@ -11752,7 +11771,7 @@ index a2e5585db6..828a7d1861 100644
      // In this particular case, the network process can be terminated by the UI process while the
      // Web process is still initializing, so we always want to exit instead of crashing. This can
 diff --git a/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp b/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
-index 79a242877e..e6f86b0307 100644
+index 79a242877e..76dc001550 100644
 --- a/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
 +++ b/Source/WebKit/WebProcess/thylacine/WebProcessMainThylacine.cpp
 @@ -27,27 +27,57 @@
@@ -11817,11 +11836,13 @@ index 79a242877e..e6f86b0307 100644
          // No display and no GL behind the port: WebCore takes it for granted that a buffer may be on the GPU until it is told otherwise.
          WebCore::ProcessCapabilities::setCanUseAcceleratedBuffers(false);
          SkGraphics::Init();
-@@ -57,6 +87,14 @@ public:
+@@ -57,6 +87,16 @@ public:
  
  int WebProcessMain(int argc, char** argv)
  {
++#if OS(LINUX)
 +    PageProcessStart::hasFonts();
++#endif
 +    ProcessStart::takeWords(argc, argv);
 +#if OS(LINUX)
 +    LinuxStandIns::pageProcessGivesUpRoot();
@@ -11834,10 +11855,10 @@ index 79a242877e..e6f86b0307 100644
  
 diff --git a/Source/WebKit/WebProcess/thylacine/WebProcessThylacine.cpp b/Source/WebKit/WebProcess/thylacine/WebProcessThylacine.cpp
 new file mode 100644
-index 0000000000..1f665ecf90
+index 0000000000..98d9931f0d
 --- /dev/null
 +++ b/Source/WebKit/WebProcess/thylacine/WebProcessThylacine.cpp
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,109 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -11866,7 +11887,6 @@ index 0000000000..1f665ecf90
 +#include "config.h"
 +#include "WebProcess.h"
 +
-+#include "KernelCall.h"
 +#include "ProcessStart.h"
 +#include "WebProcessCreationParameters.h"
 +#include <errno.h>
@@ -11880,23 +11900,23 @@ index 0000000000..1f665ecf90
 +
 +namespace WebKit {
 +
-+// The one directory that this process was handed becomes its root, so that fontconfig and FreeType find by its name what is in it, and nothing else.
-+static bool enterFonts()
++static void addFontsTo(FcConfig* config)
 +{
++#if OS(LINUX)
 +    if (!PageProcessStart::hasFonts())
-+        return false;
-+#if OS(THYLACINE)
-+    long result = KernelCall::enterDirectory(PageProcessStart::fontsDescriptor);
-+    bool isEntered = !result;
-+    if (!isEntered)
-+        errno = -result;
-+#else
++        return;
 +    bool isEntered = !fchdir(PageProcessStart::fontsDescriptor) && !chroot(".") && !chdir("/");
-+#endif
 +    if (!isEntered)
 +        WTFLogAlways("WebKitWebProcess: it has no fonts: %s", safeStrerror(errno).data());
 +    close(PageProcessStart::fontsDescriptor);
-+    return isEntered;
++    if (!isEntered)
++        return;
++#endif
++    // fontconfig makes "" of "/", so a root can be no directory of fonts to it. What is in there it takes name by name.
++    auto names = FileSystem::listDirectory("/"_s);
++    std::ranges::sort(names, codePointCompareLessThan);
++    for (auto& name : names)
++        FcConfigAppFontAddFile(config, byteCast<FcChar8>(makeString('/', name).utf8().data()));
 +}
 +
 +static void loadFonts(const Vector<CString>& rules)
@@ -11905,13 +11925,7 @@ index 0000000000..1f665ecf90
 +    RELEASE_ASSERT(config);
 +    for (auto& text : rules)
 +        FcConfigParseAndLoadFromMemory(config, byteCast<FcChar8>(text.data()), FcTrue);
-+    if (enterFonts()) {
-+        // fontconfig makes "" of "/", so a root can be no directory of fonts to it. What is in there it takes name by name.
-+        auto names = FileSystem::listDirectory("/"_s);
-+        std::ranges::sort(names, codePointCompareLessThan);
-+        for (auto& name : names)
-+            FcConfigAppFontAddFile(config, byteCast<FcChar8>(makeString('/', name).utf8().data()));
-+    }
++    addFontsTo(config);
 +    // fontconfig looks from time to time whether its files have changed. From here they are gone, and it would start again with nothing.
 +    FcConfigSetRescanInterval(config, 0);
 +    if (!FcConfigSetCurrent(config))
