@@ -383,9 +383,10 @@ executed on every allocation and every clone.
 - **The clunk/unref choice must match the state of `aux`.** A clone
   whose `dev->walk` failed still aliases the source's `aux`; releasing
   it with `spoor_clunk` runs the Dev close hook against the SOURCE's
-  state. `sys_walk_open_handler` gets this right on two of its three
-  post-clone failure exits and wrong-but-currently-harmless on the
-  third — see [[sub-kernel-dev]]'s Prosecution and the tracked item.
+  state. So a clone that was not walked, or whose Dev answered with another
+  Spoor, gets `aux = NULL` and a `spoor_unref`; one that was walked is
+  clunked. The resolver and the create by descriptor do that at each of
+  their failure exits.
 - **Flag inheritance is a policy, not a copy.** `spoor_clone` masks
   exactly one bit. Any new flag must be classified as state (inherit)
   or provenance (must not), and the classification must be written at

@@ -1497,7 +1497,7 @@ struct Spoor *devsrv_open_connect(struct Proc *p, struct Spoor *c, int omode) {
 static struct Spoor *devsrv_open(struct Spoor *c, int omode) {
     // #957: opening the registry ROOT (a directory) is a plain dir open -- the
     // navigation / readdir / metadata base -- NOT a connect. Crossing into /srv
-    // (stalk OR the single-hop SYS_WALK_OPEN domount) lands here on the root, so
+    // lands here on the root, so
     // `cd /srv`, `ls /srv`, and `fs::is_dir("/srv")` need it to open as a dir
     // (paired with devsrv_stat_native reporting QTDIR). Only a /srv/<name>
     // service leaf (DEVSRV_SVC_MAGIC) connects (devsrv_open_connect). The clone-

@@ -47,6 +47,7 @@
 #include <thylacine/spoor.h>
 #include <thylacine/spinlock.h>
 #include <thylacine/syscall.h>    // T_WSTAT_GID (the create-gid rule)
+#include <thylacine/territory.h>  // what is mounted on an op's directory
 #include <thylacine/thread.h>     // thread_create_with_arg / thread_free / THREAD_EXITING
 #include <thylacine/types.h>
 #include <thylacine/visibility.h>
@@ -153,7 +154,7 @@ struct loom_async_op {
     // LOOM.md 8.5.1: a child-mutation op's name bytes, copied out of the
     // registered buffer and validated at submit. Its build thunk sends THIS
     // copy, never the shared buffer, so the name on the wire is the one checked
-    // (the sync twins' sys_copy_component). The submitter's own, and gone when its
+    // (the sync twins' sys_copy_name). The submitter's own, and gone when its
     // submit returns: the frame is built by then, and these ops never re-arm.
     const u8              *names;
 };
@@ -730,6 +731,9 @@ void loom_handle_closed(struct Loom *l) {
 static void loom_private_enqueue(struct Loom *l) {
     // refcount is already zero. Do not call the root-taking handle-close path.
     loom_private_close_notify(l);
+#ifdef KERNEL_TESTS
+    loom_private_close_boundary_for_test(l,9); // no reference left, not in the queue yet
+#endif
     spin_lock(&service_retire_lock);
     l->service_retire_next = NULL;
     *service_retire_tail = l;
@@ -1321,7 +1325,17 @@ static void loom_free(struct Loom *l) {
 
 void loom_ref(struct Loom *l) {
     if (!l || l->magic != LOOM_MAGIC) return;
-    __atomic_fetch_add(&l->refcount, 1, __ATOMIC_ACQUIRE);
+    if (__atomic_fetch_add(&l->refcount, 1, __ATOMIC_ACQUIRE) <= 0)
+        extinction("loom_ref of a ring that has no reference left");
+}
+
+// A reference if there is one yet. For the one user that holds none, a private ring's executor.
+static bool loom_ref_live(struct Loom *l) {
+    int n = __atomic_load_n(&l->refcount, __ATOMIC_RELAXED);
+    while (n > 0)
+        if (__atomic_compare_exchange_n(&l->refcount, &n, n + 1, true,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return true;
+    return false;
 }
 
 void loom_unref(struct Loom *l) {
@@ -2509,7 +2523,7 @@ static bool loom_op_mutates_dir(u8 opcode) {
     }
 }
 
-// One child name, shaped as the sync twins' sys_copy_component shapes it:
+// One child name, shaped as the sync twins' sys_copy_name shapes it:
 // 1..SYS_WALK_OPEN_NAME_MAX bytes, no '/' or NUL, and not "." or "..".
 static bool loom_component_ok(const u8 *p, u32 n) {
     if (n == 0 || n > SYS_WALK_OPEN_NAME_MAX)        return false;
@@ -2647,6 +2661,83 @@ static s32 loom_dir_mutation_gate(const struct Loom *l, const struct loom_sqe *s
     }
     *gid_out = gid;
     *gid_set = true;
+    return 0;
+}
+
+static bool loom_reap_terminal(struct Loom *l);
+
+// What an op on c's session answers for `rc`: the reason of its death, once it is dead.
+static s32 loom_session_error(struct Spoor *c, s32 rc) {
+    struct p9_client *cl;
+    return dev9p_client_fid(c, &cl, NULL) == 0 ? p9_client_async_error(cl, rc) : rc;
+}
+
+// Why an op's directory could not be had, as a ring says it: a walk answers EIO on a session whose
+// server went, an op the reason (votes M107, M112). Asked are the directory's own session and those
+// of what is mounted on it: of each member, and of what is mounted on the first in its turn. A
+// union past LOOM_ASK_MEMBERS is asked for its first alone.
+#define LOOM_ASK_MEMBERS 16
+__attribute__((noinline))
+static s32 loom_mounts_error(struct Proc *who, struct Spoor *dir, s32 rc) {
+    struct Spoor *m[LOOM_ASK_MEMBERS];
+    u32 flags[LOOM_ASK_MEMBERS];
+    struct Spoor *at = dir->union_snap && dir->union_snap->point ? dir->union_snap->point : dir;
+    s32 e = loom_session_error(dir, rc);
+    spoor_ref(at);
+    for (u32 deep = 0; at && e == rc && deep < PGRP_MOUNT_CAP; deep++) {
+        int n = mount_members_snapshot(who->territory, at, m, flags, LOOM_ASK_MEMBERS);
+        if (n > LOOM_ASK_MEMBERS) {
+            m[0] = mount_lookup(who->territory, at, &flags[0]);
+            n = m[0] ? 1 : 0;
+        }
+        spoor_clunk(at);
+        for (int i = 0; i < n; i++) {
+            if (e == rc) e = loom_session_error(m[i], rc);
+            if (i > 0) spoor_clunk(m[i]);
+        }
+        at = n > 0 ? m[0] : NULL;
+        if (at && (flags[0] & (MCOVERED | MSELF))) break;   // a point itself: the walk ends there
+    }
+    if (at) spoor_clunk(at);
+    return e;
+}
+
+// The directories that the op acts on, in place of the registered ones: what a path or a call by
+// descriptor would meet there. *dir2 is RENAMEAT's newdir; LINK's second handle is a file and
+// stays. Each replaced pin is given back. An op of a ring without a live creator is the gate's to
+// refuse. Submitter's context only, for the reason that the gate has.
+//
+// A directory that comes back in place of a registered one has a fid of its own, which the op holds
+// until it is reaped. So the finished ops are reaped first: a call gives its fid back before it
+// returns, and a long batch must not take the program's share with what is done.
+static s32 loom_dir_meet_mounts(struct Loom *l, const struct loom_sqe *sqe, const u8 *names,
+                                u32 count, struct Spoor **dir, struct Spoor **dir2) {
+    if (!loom_ident_live(l))                         return 0;
+    (void)loom_reap_terminal(l);
+    struct Proc *who = l->ident;
+    const char *name = (const char *)names;
+    struct Spoor *od = NULL, *nd = NULL;
+    s64 rc;
+    if (sqe->opcode == LOOM_OP_RENAMEAT) {
+        const u32 split = (u32)sqe->_resv1[1];
+        rc = dirs_of_rename(who, *dir, name, split, *dir2, name + split, count - split, &od, &nd);
+    } else if (sqe->opcode == LOOM_OP_UNLINKAT) {
+        rc = dir_holding_entry(who, *dir, name, count, &od);
+    } else {
+        rc = dir_taking_entries(who, *dir, &od);
+    }
+    if (rc == -(s64)T_E_IO) {
+        rc = loom_mounts_error(who, *dir, -(s32)T_E_IO);
+        if (rc == -(s64)T_E_IO && sqe->opcode == LOOM_OP_RENAMEAT)
+            rc = loom_mounts_error(who, *dir2, -(s32)T_E_IO);
+    }
+    if (rc != 0)                                     return (s32)rc;
+    spoor_clunk(*dir);
+    *dir = od;
+    if (nd) {
+        spoor_clunk(*dir2);
+        *dir2 = nd;
+    }
     return 0;
 }
 
@@ -2841,13 +2932,33 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
             }
         }
     }
+    // LOOM.md 8.5.1. An SQPOLL ring refuses the ops that change a directory. Then the names are
+    // copied into the op and validated like the sync twins' (the wire carries that copy, so the
+    // shared buffer cannot change them after the check), and the directories are the ones that
+    // the twins would take.
+    if (loom_op_mutates_dir(sqe->opcode)) {
+        if (l->sqpoll)                                  { err = -(s32)T_E_OPNOTSUPP; goto fail; }
+        u32 nlen = loom_names_len(sqe, count);
+        if (nlen == 0)                                  { err = -(s32)T_E_INVAL;     goto fail; }
+        names = kmalloc(nlen, 0);
+        if (!names)                                     { err = -(s32)T_E_NOMEM;     goto fail; }
+        loom_bufcopy(names, buf_kva, nlen);
+        if (!loom_names_ok(sqe, names, count))          { err = -(s32)T_E_INVAL;     goto fail; }
+        err = loom_dir_meet_mounts(l, sqe, names, count, &sp, &sp2);
+        if (err != 0) goto fail;
+    }
     // Two handles on two devices are EXDEV, as the sync rename answers it
     // (spoor_rename_in_dirs, vote M15), whichever is not dev9p's: asked before
-    // the gate below, which would answer a first handle of another Dev EINVAL.
+    // the check below, which would answer a first handle of another Dev otherwise.
     if (has_second && (sp->dev != sp2->dev || sp->devno != sp2->devno)) {
         err = -(s32)T_E_XDEV; goto fail;
     }
-    if (dev9p_client_fid(sp, &cl, &fid) != 0) { err = -(s32)T_E_INVAL; goto fail; }   // not a dev9p Spoor
+    // Not a dev9p Spoor. A registered handle is one; what is mounted on it need not be, and a call
+    // by descriptor would do there.
+    if (dev9p_client_fid(sp, &cl, &fid) != 0) {
+        err = loom_op_mutates_dir(sqe->opcode) ? -(s32)T_E_OPNOTSUPP : -(s32)T_E_INVAL;
+        goto fail;
+    }
     if (has_second) {
         struct p9_client *cl2; u32 f2;
         // The device check above leaves only this session's handles here (a
@@ -2858,20 +2969,10 @@ static void loom_submit_payload(struct Loom *l, const struct loom_sqe *sqe,
         if (cl2 != cl)                             { err = -(s32)T_E_XDEV;  goto fail; }
         fid2 = f2;
     }
-    // LOOM.md 8.5.1: the directory-mutation authority, after every rights and
-    // memory-safety gate above so those keep their answers, and before anything
-    // goes on the wire. An SQPOLL ring refuses first; then the names are copied
-    // into the op and validated like the sync twins' (the wire carries that copy,
-    // so the shared buffer cannot change them after the check); then the parent
-    // W|X and the create group.
+    // LOOM.md 8.5.1: the directory-mutation authority (the parent W|X and the create
+    // group), after every rights and memory-safety gate above so those keep their
+    // answers, and before anything goes on the wire.
     if (loom_op_mutates_dir(sqe->opcode)) {
-        if (l->sqpoll)                                  { err = -(s32)T_E_OPNOTSUPP; goto fail; }
-        u32 nlen = loom_names_len(sqe, count);
-        if (nlen == 0)                                  { err = -(s32)T_E_INVAL;     goto fail; }
-        names = kmalloc(nlen, 0);
-        if (!names)                                     { err = -(s32)T_E_NOMEM;     goto fail; }
-        loom_bufcopy(names, buf_kva, nlen);
-        if (!loom_names_ok(sqe, names, count))          { err = -(s32)T_E_INVAL;     goto fail; }
         err = loom_dir_mutation_gate(l, sqe, cl, sp, sp2, rt2, &cgid, &cgid_set, &cmode);
         if (err != 0) goto fail;
     }
@@ -3596,7 +3697,9 @@ static int loom_cqw_cond(void *arg) {
 // clients from a rotating op cursor and rescans every LOOM_FANIN_RESCAN_NS
 // instead of sleeping until woken, since a client left out has no hook to wake
 // it. The set is ~3.5 KiB on the stack, the sys_poll precedent (poll.c's
-// few_waiters[]).
+// few_waiters[]), so it stands in functions of its own (loom_fanin_turn and
+// loom_sqpoll_turn): an op is submitted beside it and never below it, for a
+// submission can resolve a path (LOOM.md 8.5.1).
 #define LOOM_FANIN_MAX        LOOM_MAX_REG_HANDLES
 #define LOOM_FANIN_RESCAN_NS  (10ull * 1000ull * 1000ull)   // 10 ms
 
@@ -3620,21 +3723,17 @@ struct loom_fanin_ent {
 };
 
 struct loom_fanin {
-    struct loom_fanin_ent ent[LOOM_FANIN_MAX];
+    struct loom_fanin_ent ent[LOOM_FANIN_MAX];   // the first n are set
+    struct Rendez        *r;        // where every hook of the set wakes
     u32                   n;
     u32                   cursor;   // the op position a partial collect starts at
     bool                  partial;  // more clients in flight than the set holds
 };
 
-static void loom_fanin_init(struct loom_fanin *fs, struct Rendez *r) {
-    for (u32 i = 0; i < LOOM_FANIN_MAX; i++) {
-        fs->ent[i].cl  = NULL;
-        fs->ent[i].pin = NULL;
-        poll_waiter_init(&fs->ent[i].hook.pw, r);
-        fs->ent[i].hook.place = P9_HOOK_NONE;
-    }
+static void loom_fanin_init(struct loom_fanin *fs, struct Rendez *r, u32 cursor) {
+    fs->r       = r;
     fs->n       = 0;
-    fs->cursor  = 0;
+    fs->cursor  = cursor;
     fs->partial = false;
 }
 
@@ -3674,9 +3773,11 @@ static void loom_fanin_collect(struct Loom *l, struct loom_fanin *fs) {
                 break;
             }
             spoor_ref(op->pinned);
-            fs->ent[fs->n].cl  = op->client;
-            fs->ent[fs->n].pin = op->pinned;
-            fs->n++;
+            struct loom_fanin_ent *e = &fs->ent[fs->n++];
+            e->cl  = op->client;
+            e->pin = op->pinned;
+            poll_waiter_init(&e->hook.pw, fs->r);
+            e->hook.place = P9_HOOK_NONE;
         }
     }
     spin_unlock(&l->lock);
@@ -3717,6 +3818,7 @@ static void loom_fanin_release(struct loom_fanin *fs) {
         spoor_clunk(fs->ent[i].pin);
         fs->ent[i].cl  = NULL;
         fs->ent[i].pin = NULL;
+        fs->ent[i].hook.pw.magic = 0;   // before the frame pops (poll.c idiom)
     }
     fs->n = 0;
 }
@@ -3741,6 +3843,57 @@ static int loom_fanin_cond(void *arg) {
 }
 
 static u32 loom_drain_sq(struct Loom *l, u32 *budget);
+
+// One turn of the wait below: read for every client with an op in flight, or, with nothing to
+// read, sleep. How many frames were read, 0 for a look from the top again, or -1 when the
+// caller's Proc is ending. Out of line, for the set must be off the stack when an op is submitted.
+__attribute__((noinline))
+static int loom_fanin_turn(struct Loom *l, struct Rendez *r, struct poll_waiter *pw,
+                           u32 min_complete, u32 inflight, u32 gen0, u32 *cursor) {
+    struct loom_fanin fs;
+    loom_fanin_init(&fs, r, *cursor);
+    struct loom_fanin_wait both = { pw, &fs };
+
+    // Read for every client with an op in flight, over a ready stream only.
+    // Nothing in flight means a sibling is mid-submit: there is no reply to
+    // read, so sleep for its disposition below instead of spinning.
+    if (inflight) {
+        loom_fanin_collect(l, &fs);
+        *cursor = fs.cursor;
+        if (fs.n == 0) return 0;           // raced: the ops completed -> re-check
+        u32 frames = loom_fanin_pump(&fs);
+        if (frames > 0 || !loom_fanin_hook(&fs)) {   // read, or a frame waits on a free role
+            loom_fanin_release(&fs);
+            return (int)frames;
+        }
+    }
+    loom_fanin_test_stall_point();
+
+    // Sleep on the CQ wait-list and every client hook until a CQE posts, a
+    // client can be pumped, or a reservation is released. CqWaitRegister:
+    // install the hook AND re-sample under l->lock, so an edge just before
+    // the hook went live is caught (register-then-observe -- the live edge
+    // before register is the sample, the edge after register is the
+    // wake-flag the cond reads). Either sleep holds only while its state is
+    // STILL the state (an op that went in flight meanwhile needs this thread
+    // to pump, not to sleep) and nothing this one was refused for came back.
+    pw->ready = false;   // safe: pw is off all lists here (never/last-unregistered)
+    bool do_sleep;
+    spin_lock(&l->lock);
+    poll_waiter_list_register(&l->cq_waiters, pw);
+    if (!inflight)
+        do_sleep = l->async_inflight == 0 && l->admitting > 0;
+    else
+        do_sleep = l->async_inflight > 0;
+    if (loom_cq_ready(l) >= min_complete || l->drive_gen != gen0) do_sleep = false;
+    spin_unlock(&l->lock);
+    int s = do_sleep ? loom_fanin_sleep(r, loom_fanin_cond, &both,
+                                        inflight && fs.partial)
+                     : SLEEP_OK;
+    poll_waiter_list_unregister(pw);
+    loom_fanin_release(&fs);
+    return s == SLEEP_INTR ? -1 : 0;       // #811: Proc group-terminating -> unwind
+}
 
 // Loom-4 wait/reap phase. Block until min_complete CQEs are available, no async
 // op remains in flight, or the caller's Proc is dying. The caller either DRIVES
@@ -3788,9 +3941,7 @@ static void loom_wait_for_completions(struct Loom *l, u32 min_complete,
     rendez_init(&r);
     struct poll_waiter pw;
     poll_waiter_init(&pw, &r);
-    struct loom_fanin fs;
-    loom_fanin_init(&fs, &r);
-    struct loom_fanin_wait both = { &pw, &fs };
+    u32 cursor = 0;
     bool woken = false;
 
     for (;;) {
@@ -3884,61 +4035,20 @@ static void loom_wait_for_completions(struct Loom *l, u32 min_complete,
         if (ready >= min_complete)     break;
         if (inflight + admitting == 0) break;
 
-        // Read for every client with an op in flight, over a ready stream only.
-        // Nothing in flight means a sibling is mid-submit: there is no reply to
-        // read, so sleep for its disposition below instead of spinning.
-        if (inflight) {
-            loom_fanin_collect(l, &fs);
-            if (fs.n == 0) continue;           // raced: the ops completed -> re-check
-            u32 frames = loom_fanin_pump(&fs);
-            if (frames > 0) {
-                loom_fanin_release(&fs);
-                pumps += frames;
-                if (pumps >= pump_budget) {
-                    // Flood budget hit: return what is posted (io_uring-style
-                    // degradation under a Byzantine server). Trusted servers
-                    // never reach here. A sleeping sibling has hooked the clients
-                    // too, and hears of a role given back without this wake.
-                    poll_wake_deferred(&l->cq_owed);
-                    break;
-                }
-                continue;
-            }
-            if (!loom_fanin_hook(&fs)) {       // a frame waits on a free role
-                loom_fanin_release(&fs);
-                continue;
-            }
+        int turn = loom_fanin_turn(l, &r, &pw, min_complete, inflight, gen0, &cursor);
+        if (turn < 0) break;
+        pumps += (u32)turn;
+        if (turn > 0 && pumps >= pump_budget) {
+            // Flood budget hit: return what is posted (io_uring-style
+            // degradation under a Byzantine server). Trusted servers
+            // never reach here. A sleeping sibling has hooked the clients
+            // too, and hears of a role given back without this wake.
+            poll_wake_deferred(&l->cq_owed);
+            break;
         }
-        loom_fanin_test_stall_point();
-
-        // Sleep on the CQ wait-list and every client hook until a CQE posts, a
-        // client can be pumped, or a reservation is released. CqWaitRegister:
-        // install the hook AND re-sample under l->lock, so an edge just before
-        // the hook went live is caught (register-then-observe -- the live edge
-        // before register is the sample, the edge after register is the
-        // wake-flag the cond reads). Either sleep holds only while its state is
-        // STILL the state (an op that went in flight meanwhile needs this thread
-        // to pump, not to sleep) and nothing this one was refused for came back.
-        pw.ready = false;   // safe: pw is off all lists here (never/last-unregistered)
-        bool do_sleep;
-        spin_lock(&l->lock);
-        poll_waiter_list_register(&l->cq_waiters, &pw);
-        if (!inflight)
-            do_sleep = l->async_inflight == 0 && l->admitting > 0;
-        else
-            do_sleep = l->async_inflight > 0;
-        if (loom_cq_ready(l) >= min_complete || l->drive_gen != gen0) do_sleep = false;
-        spin_unlock(&l->lock);
-        int s = do_sleep ? loom_fanin_sleep(&r, loom_fanin_cond, &both,
-                                            inflight && fs.partial)
-                         : SLEEP_OK;
-        poll_waiter_list_unregister(&pw);
-        loom_fanin_release(&fs);
-        if (s == SLEEP_INTR) break;            // #811: Proc group-terminating -> unwind
-        // woken by a posted CQE, a pumpable client or the rescan -> re-sample.
+        // read, woken by a posted CQE, a pumpable client or the rescan -> re-sample.
     }
     pw.magic = 0;   // defense-in-depth before the stack frame pops (poll.c idiom)
-    for (u32 i = 0; i < LOOM_FANIN_MAX; i++) fs.ent[i].hook.pw.magic = 0;
 }
 
 #ifdef KERNEL_TESTS
@@ -4291,6 +4401,23 @@ static void loom_sqpoll_fanin_park(struct loom_sqpoll_wait *w, u32 gen0) {
     poll_waiter_list_unregister(w->cq);
 }
 
+// One turn of the kthread with ops in flight: read for every client with one, over a ready
+// stream only; each frame read posts its CQE and wakes the CQ wait-list (a min_complete ENTER
+// caller). With nothing to read, park on hooks on every client. An empty set has raced: the ops
+// completed. Out of line, as loom_fanin_turn.
+__attribute__((noinline))
+static void loom_sqpoll_turn(struct loom_sqpoll_wait *w, u32 gen0, u32 *cursor) {
+    struct loom_fanin fs;
+    loom_fanin_init(&fs, &w->l->sqpoll_park, *cursor);
+    w->fs = &fs;
+    loom_fanin_collect(w->l, &fs);
+    *cursor = fs.cursor;
+    if (fs.n > 0 && loom_fanin_pump(&fs) == 0 && loom_fanin_hook(&fs))
+        loom_sqpoll_fanin_park(w, gen0);
+    loom_fanin_release(&fs);
+    w->fs = NULL;
+}
+
 // Tests: hold every SQPOLL kthread before its terminal, so a joiner is caught
 // inside loom_free's join.
 static u32 g_loom_sqpoll_exit_hold;
@@ -4308,9 +4435,19 @@ static void loom_private_executor_loop(struct Loom *l) {
         bool closing=l->service_closing;
         spin_unlock(&l->lock);
         if (closing || __atomic_load_n(&l->sqpoll_stopping,__ATOMIC_ACQUIRE)) return;
+#ifdef KERNEL_TESTS
+        loom_private_close_boundary_for_test(l,8); // open at the look, before the visit
+#endif
+        // This thread holds no reference. The last one can have gone, whatever the look above
+        // said: the count falls before the closing is told. The ring is its retirer's then, which
+        // waits for this thread's end, and a reference taken from zero would hand it over a
+        // second time when it is dropped. So the count is asked and not the flag.
+        if (!loom_ref_live(l)) return;
         // Same bounded primitive as explicit progress. No legacy SQ drain or
         // blocking client pump is reachable from this internal private branch.
-        if (loom_engine_ready_visit(l,timer_now_ns())>0) continue;
+        int visit=loom_engine_ready_visit(l,timer_now_ns());
+        loom_unref(l);
+        if (visit>0) continue;
         __atomic_fetch_or(&h->flags,LOOM_RING_SQ_NEED_WAKEUP,__ATOMIC_RELEASE);
         u64 deadline=0;
         int armed=loom_engine_wait_arm(l,timer_now_ns(),&deadline);
@@ -4327,13 +4464,12 @@ static void loom_private_executor_loop(struct Loom *l) {
 static void loom_sqpoll_main(void *arg) {
     struct Loom *l = (struct Loom *)arg;
     struct loom_ring_hdr *h = (struct loom_ring_hdr *)(l->ring_kva + l->hdr_off);
-    // The fan-in set and the CQ hook live on this stack, filed on the park
-    // Rendez, whose only sleeper is this kthread.
-    struct loom_fanin fs;
-    loom_fanin_init(&fs, &l->sqpoll_park);
+    // The CQ hook and, for a turn, the fan-in set live on this stack, filed on the
+    // park Rendez, whose only sleeper is this kthread.
     struct poll_waiter pw_cq;
     poll_waiter_init(&pw_cq, &l->sqpoll_park);
-    struct loom_sqpoll_wait w = { .l = l, .cq = &pw_cq, .fs = &fs };
+    struct loom_sqpoll_wait w = { .l = l, .cq = &pw_cq };
+    u32 cursor = 0;
     if (loom_is_private(l)) {
         loom_private_executor_loop(l);
         goto executor_exiting;
@@ -4371,15 +4507,7 @@ static void loom_sqpoll_main(void *arg) {
         spin_unlock(&l->lock);
 
         if (inflight) {
-            // Read for every client with an op in flight, over a ready stream
-            // only; each frame read posts its CQE and wakes the CQ wait-list (a
-            // min_complete ENTER caller). With nothing to read, park on hooks
-            // on every client.
-            loom_fanin_collect(l, &fs);
-            if (fs.n > 0 && loom_fanin_pump(&fs) == 0 && loom_fanin_hook(&fs))
-                loom_sqpoll_fanin_park(&w, gen0);
-            loom_fanin_release(&fs);
-            // fs.n == 0: raced (the ops completed) -> loop, re-sample.
+            loom_sqpoll_turn(&w, gen0, &cursor);
         } else {
             // No work: announce NEED_WAKEUP so userspace knows to ENTER-wake us,
             // then park. The cond re-samples the SQ under the park Rendez lock
