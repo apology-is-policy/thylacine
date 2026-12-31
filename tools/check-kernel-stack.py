@@ -93,7 +93,7 @@ ONLY = [
 _FILES = ["close -dev9p_ devramfs_ devpipe_", "fd_close"]
 _DIRS = ["close -dev9p_ devramfs_ devpipe_ devproc_ devctl_ devsrv_ dev_ devenv_ devhw_ devpci_", "fd_close"]
 NEVER = [
-    ("stalk_core", _DIRS, "a walk holds directories, mount sources and session roots"),
+    ("stalk_resolve", _DIRS, "a walk holds directories, mount sources and session roots"),
     ("stalk_cross_src", _DIRS, "a mount's source is a directory"),
     ("union_list_unref", _DIRS, "a union is made of directories"),
     ("p9_attached_unref", _DIRS, "a session holds its root"),

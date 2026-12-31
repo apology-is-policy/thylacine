@@ -449,6 +449,38 @@ are therefore the same as they were, which is the check that nothing else moved.
 | `territory_buggy_own_plain.cfg` | `BUGGY_OWN_PLAIN` | `CoveredIsItsPoint` violated | (fast) |
 | `territory_buggy_own_file.cfg` | `BUGGY_OWN_FILE` | `NoCoveredFile` violated | (fast) |
 
+**A union as the source, and the live mount graph (operator vote 247, 2026-12-31, ARCH 9.5).** Two things came
+together. (1) The mount graph: its edges go from a point's own directory to each directory mounted there (`MStep`), every
+mount asks `MountOK` before it (`would_create_mount_cycle`), and `NoMountCycle` says that no walk that crosses mounts comes
+back to where it was. That closes `seam-mount-graph-unmodeled`; `NoCycle` ranges over the bind table, which production does
+not have. The selections now answer with the directory a walk stands on (`Stand`) and no longer with the member, or a wrong
+crossing could not be seen. (2) `MountUnion(p, q, pt, how, mc)` is `kernel/territory.c::mount` with a handle on what `q`
+hosts: `UnionCopy` -> `mount_copy_flags` and `mount_put`, `Beside` -> what the point keeps, `sf` -> `MSELF`. `UnionGoesWhole` and
+`UnionCreateIsTheCalls` are properties of the step. `UNION_MOUNTS` is FALSE in the cfgs of before. Their distinct-state counts are
+the same as they were but for one: in `territory_cov_alias` a covered directory is mounted at another point, two such mounts
+can lead to each other, and the live cycle check now refuses the second (202,800 before).
+
+| Config | Flags | Expected | Distinct states |
+|---|---|---|---|
+| `territory_cov_alias.cfg` | as before | clean | 52,272 |
+| `territory_union.cfg` | `UNION_MOUNTS`, `COV_MOUNTABLE`, `OWN_MOUNTS`, `Procs = {p1}`, `Spoors = {s1}` | clean | 78,400 |
+| `territory_union_two.cfg` | `UNION_MOUNTS`, `Procs = {p1}` | clean | 1,524,188 |
+| `territory_union_fork.cfg` | `UNION_MOUNTS`, `OWN_MOUNTS`, `Spoors = {s1}` | clean | 251,720 |
+| `territory_union_again.cfg` | `UNION_MOUNTS`, `Procs = {p1}`, `Paths = {a, b, c}`, `Spoors = {s1}` | clean | 1,548,128 |
+| `territory_buggy_mount_cycle.cfg` | `BUGGY_MOUNT_CYCLE` | `NoMountCycle` violated | (fast) |
+| `territory_buggy_union_first_only.cfg` | `BUGGY_UNION_FIRST_ONLY`: the kernel before the vote | `UnionGoesWhole` violated | (fast) |
+| `territory_buggy_union_reversed.cfg` | `BUGGY_UNION_REVERSED` | `UnionGoesWhole` violated | (fast) |
+| `territory_buggy_union_covered_along.cfg` | `BUGGY_UNION_COVERED_ALONG` | `CoveredIsItsPoint` violated | (fast) |
+| `territory_buggy_union_covered_crossed.cfg` | `BUGGY_UNION_COVERED_CROSSED` | `UnionGoesWhole` violated | (fast) |
+| `territory_buggy_union_mark_lost.cfg` | `BUGGY_UNION_MARK_LOST` | `UnionGoesWhole` violated | (fast) |
+| `territory_buggy_union_keeps_mcreate.cfg` | `BUGGY_UNION_KEEPS_MCREATE` | `UnionCreateIsTheCalls` violated | (fast) |
+| `territory_buggy_union_cycle_first.cfg` | `BUGGY_UNION_CYCLE_FIRST` (without `NoSelfMount`, which is this rule's shortest case and was at times the one reported) | `NoMountCycle` violated | (fast) |
+
+Run 2026-12-31 on GitHub's Linux runners, one job for each cfg (four workers for a clean one, one for a buggy one). Runtime:
+`territory_mount.a_union_goes_whole`, `a_copy_of_a_copy`, `a_union_is_all_or_nothing`, `a_union_on_its_own_point`,
+`a_marked_point`, `a_union_that_is_no_more`, `stalk.union_elsewhere*`. A birth with a union as its root is
+`territory_shed.tla`'s (the union seed); that the child is confined besides is no mount and is not modeled.
+
 Impl mapping: `EmountOK` -> `sys_mount_for_proc`'s check (`source_dir !=
 point_dir || (!point_dir && !(flags & MREPL))`, `-T_E_NOTDIR`, the lookup's
 reference released); `CovGuard` -> `starts_union`'s QTDIR conjunct in

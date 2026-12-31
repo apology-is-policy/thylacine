@@ -2,12 +2,12 @@
 id: seam-mount-graph-unmodeled
 type: seam
 title: "The live mount-cycle check has no model; NoCycle proves the dead bind table"
-status: open
+status: closed
 surface: [sub-kernel-territory]
 opened-by: fnd-stalk2-r1-f1
 tracker: "unfiled"
 created: 2026-08-01
-updated: 2026-08-01
+updated: 2026-12-31
 ---
 ## Owed
 
@@ -22,6 +22,15 @@ because [[fnd-stalk2-r1-f1]] falsified the standing claim that [[inv-i3]]
 held "by construction" on the mount table — the exact class of
 assumption a model exists to break. The check that replaced the false
 claim is now protected by one unit test and a prosecution row.
+
+## Closed 2026-12-31
+
+`territory.tla` has the live graph. Its edges are the mounts of `morder`, from a point's own directory to each member that is
+not that directory; every mount asks `MountOK`, as `would_create_mount_cycle` does, and `NoMountCycle` says that no walk that
+crosses mounts comes back to where it was. `territory_buggy_mount_cycle` (only the trivial case is asked) and
+`territory_buggy_union_cycle_first` (of a union, only the first member is asked) fail it. It came with the union as a
+mount's source ([[dec-2026-12-31-confined-root-and-union-mount]]), which gives one mount many edges. `NoCycle` stays, about the
+bind table.
 
 ## What closes it
 
