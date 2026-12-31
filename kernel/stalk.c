@@ -254,7 +254,10 @@ static struct Spoor *stalk_stand_on_source(struct Territory *t, struct Spoor *sr
 // `src_flags` are the entry's: a covered member (MCOVERED) IS its mount point's
 // own directory, so it is cloned and never crossed -- crossing it would re-enter
 // the union it belongs to -- and a chain that reaches a point whose primary
-// member is covered stops there, on that directory.
+// member is covered stops there, on that directory. The copy of a covered member at
+// another point (MSELF) is not crossed either; a chain that reaches a point whose
+// primary member is one steps onto it, for it is not that point's directory, and
+// stops.
 static struct Spoor *stalk_cross_src(struct Proc *p, struct Spoor *src, u32 src_flags,
                                      bool lend, bool *crossed_pheno, int *why) {
     if (why) *why = T_E_IO;
@@ -263,7 +266,7 @@ static struct Spoor *stalk_cross_src(struct Proc *p, struct Spoor *src, u32 src_
     struct Spoor *cur = (src_flags & MCOVERED) ? stalk_stand_on(src, lend, why)
                                                : stalk_stand_on_source(p->territory, src, lend, why);
     if (!cur) return NULL;
-    if (src_flags & MCOVERED) return cur;
+    if (src_flags & (MCOVERED | MSELF)) return cur;
     struct Spoor *id = cur;                        // identity to re-test each round
     for (int hops = 1; hops < PGRP_MOUNT_CAP; hops++) {
         u32 mflags = 0;
@@ -276,6 +279,7 @@ static struct Spoor *stalk_cross_src(struct Proc *p, struct Spoor *src, u32 src_
         if (!crossed) { spoor_clunk(cur); return NULL; }
         spoor_clunk(cur);                          // keep only the latest link
         cur = crossed; id = cur;                   // mount-over-mount: re-test
+        if (mflags & MSELF) break;
     }
     return cur;
 }

@@ -213,6 +213,16 @@ struct PgrpMhead;
 // kinds at most.
 #define MCOVERED  0x0040
 
+// MSELF -- KERNEL-INTERNAL like MCOVERED. Marks the copy that a mounted union takes
+// along of a covered member (ARCH 9.5, vote 247), and the copy of such a copy: the
+// directory itself, at another point than its own. No walk crosses what is mounted
+// on that directory, which would lead back to the union it was copied from and hide
+// the directory's own names behind the first member there. A member that
+// somebody mounted in every other respect: it carries the call's flags, unmount takes it,
+// a plain mount of the same source at the point replaces the mark, and it counts as
+// an edge of the mount graph (I-3).
+#define MSELF     0x0080
+
 // Design D (VIVARIUM 13.10.3): the NAMESPACE-LEVEL phenotype declaration, a bit
 // in Territory.flags. Set => every image load (any spawn variant, execve) whose
 // resolution starts from this Territory decides PHENO_LINUX: stalk_core seeds
@@ -432,6 +442,13 @@ int unbind(struct Territory *territory, path_id_t src, path_id_t dst);
 // own entry below are the only cases in which mount() keeps the Spoor rather
 // than copying its key.
 //
+// A `source` that is a handle on a union (its union_snap names the point) stands for
+// every member that point hosts in `territory` now, as in Plan 9's cmount: all are
+// mounted, in their order, or none (ARCH 9.5). MCREATE goes to the first alone;
+// MNOEXEC and MPHENO_LINUX come along with each member and, given in `flags`, hold for
+// all; a covered member comes as MSELF. A point that hosts none any more makes the
+// handle a plain one. On its own point a union is refused (-3), but for the own entry:
+//
 // A directory on itself with exactly MREPL|MCREATE (source identity ==
 // mountpoint identity) installs the point's own entry, MCOVERED|MCREATE, in
 // place of what the point hosted: a create in a union made there afterwards
@@ -458,13 +475,14 @@ int unbind(struct Territory *territory, path_id_t src, path_id_t dst);
 //    0   success (entry added, or the existing entry's flags converged).
 //   -1   source or mountpoint is NULL / has corrupted magic.
 //   -2   the table holds PGRP_MOUNT_CAP entries, or would past it (a mount
-//        that starts a union adds two, one for the covered directory).
+//        that starts a union adds one more, for the covered directory).
 //   -3   would create a mount cycle (I-3) -- a self-mount (source identity ==
 //        mountpoint identity) other than the one above, or a cross-tree
-//        oscillation.
+//        oscillation, by any member of a union; or a union on its own point.
 //   -4   the entries could not be allocated. Allocation precedes ns_lock, so
 //        the table is unchanged.
-// SYS_MOUNT answers ENOSPC, ELOOP and ENOMEM for -2, -3 and -4.
+// A refusal leaves the table as it was. SYS_MOUNT answers ENOSPC, ELOOP and ENOMEM for
+// -2, -3 and -4.
 int mount(struct Territory *territory, struct Spoor *source,
           struct Spoor *mountpoint, u32 flags);
 
