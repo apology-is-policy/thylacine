@@ -1,0 +1,248 @@
+# ls-halcyon-session-boosty.exp -- Boosty B-6: the browser in a tile of the real Halcyon session, driven by the keyboard and the mouse of the machine.
+#
+# The page under test (usr/ports/webkit/tests/linux/window.html) says in its title what reached it, and the session's status line prints the title of
+# the tile in front: that is how the page answers here. What the display shows is asked of the display.
+#
+#   opens     the browser gets a tile of its own and shows a local page
+#   zoom      a new size of the tile reaches the page, and the page fills the tile below the browser's two lines
+#   keys      a click puts the cursor into a field of the page, and what is typed arrives there
+#   link      a click follows a link, and the picture changes to the other page's
+#   back      Alt+Left goes back
+#   address   Ctrl+L, an address of the machine's own server, Enter: a page over HTTP
+#   refused   the same for a port where nobody listens: the browser says so, and lives
+#   eats      a page that takes more and more memory is ended at what a page may have, and the browser lives
+#   stranger  a page over TLS from this host (boosty-peer.py), whose authority the guest does not know: the browser refuses it and asks for nothing
+#   ends      Ctrl+W closes the last tab and with it the window; the shell goes on with status 0
+#   trusted   the same page, once the user's shell has put a directory with that authority in the place of /etc/ssl/certs: it is there
+#   same      the second page as the engine paints it without a window is what the tile has shown, pixel for pixel
+#   nobody    none of the engine's processes is left
+#
+# How long the first page takes stands in the steps. The pictures stay in build/ as session-boosty-*.png.
+set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
+source [file join [file dirname [info script]] lib.exp]
+set repo $lc_repo
+set qmp [lc_qmp_sock]
+if {![lc_pool_has WINDOWPAGE]} {
+    puts "LS-CI SKIP: this pool holds no browser (build/pool-contents has no WINDOWPAGE payload -- THYLACINE_BAKE_WEBKIT unset, or build/webkit/stage had no boosty)"
+    exit 77
+}
+
+# (Not `send`: that is expect's own, and lib.exp logs in with it.)
+proc machine {args} {
+    global repo qmp
+    if {[catch {exec $repo/tools/qmp-sendtext.sh -s $qmp {*}$args} e]} { lc_fail "input '$args': $e" }
+}
+proc key {chord} { machine -k $chord; after 500 }
+proc type {text} { machine $text }
+# The point of the page that is asked for, from where the picture showed the page.
+proc click {x y} {
+    global page
+    lassign $page left top - - width height
+    machine -p "abs [expr {((2 * ($left + $x) + 1) * 32767) / (2 * ($width - 1))}] [expr {((2 * ($top + $y) + 1) * 32767) / (2 * ($height - 1))}]"
+    after 300
+    machine -p "btn left down"
+    after 150
+    machine -p "btn left up"
+}
+# The page in the picture, by the colour of its ground: {x y w h, and the picture's own w h}.
+proc look {name colour share} {
+    global repo
+    set out $repo/build/session-boosty-$name.png
+    if {[catch {exec $repo/tools/screendump.sh -s $::qmp $out} e]} { lc_fail $e }
+    if {[catch {exec python3 $repo/tools/interactive/boosty-look.py $out $colour $share} box]} { lc_fail "picture $name: $box" }
+    lc_step "picture $name: $box"
+    return $box
+}
+# And that it is not there.
+proc absent {name colour} {
+    global repo
+    set out $repo/build/session-boosty-$name.png
+    if {[catch {exec $repo/tools/screendump.sh -s $::qmp $out} e]} { lc_fail $e }
+    if {![catch {exec python3 $repo/tools/interactive/boosty-look.py $out $colour 1} box]} { lc_fail "picture $name: $colour at $box" }
+    if {![string match "$colour is not in the picture*" $box] && ![string match "only *" $box]} { lc_fail "picture $name: $box" }
+    lc_step "picture $name: [lindex [split $box \n] 0]"
+}
+# What the host's server has seen of the browser.
+proc peer {words what} {
+    for {set i 0} {$i < 400} {incr i} {
+        if {[regexp -line "^$words.*\$" [lc_text $::peerdir/out] line]} { lc_pass "boosty: $what ($line)"; return }
+        after 100
+    }
+    lc_fail "$what: the host's server says: [string map {\n { / }} [lc_text $::peerdir/out]]"
+}
+proc lc_text {path} {
+    if {[catch {set f [open $path r]}]} { return "" }
+    set t [read $f]
+    close $f
+    return $t
+}
+# The title of the tile in front, as the status line says it; the words are a pattern.
+proc title {words what {rest {}}} {
+    set ::said ""
+    expect {
+        -re "halcyond: status bar \[^\r\n\]*context \"($words)\[^\"\r\n\]*\"\[^\r\n\]*$rest\[^\r\n\]*\[\r\n\]" { set ::said $expect_out(1,string) }
+        -re {EXTINCTION:} { lc_extinction_fail $what }
+        timeout { lc_fail "$what: no title like \"$words\"" }
+        eof { lc_fail "$what: the guest is gone" }
+    }
+    lc_pass "boosty: $what ($::said)"
+}
+# The shell's own word for how the last command ended.
+proc ended {status panes what} {
+    expect {
+        -re "halcyond: status bar \[^\r\n\]*exit $status \[^\r\n\]*running false panes $panes" {}
+        -re {EXTINCTION:} { lc_extinction_fail $what }
+        timeout { lc_fail "$what: the shell did not say $status with $panes tiles" }
+        eof { lc_fail "$what: the guest is gone" }
+    }
+    lc_pass "boosty: $what"
+}
+
+set peerdir [string trim [exec mktemp -d /tmp/ls-boosty.XXXXXX]]
+exec python3 $repo/tools/interactive/boosty-peer.py $peerdir > $peerdir/out 2> $peerdir/err &
+for {set i 0} {$i < 200 && ![regexp -line {^ports ([0-9]+) ([0-9]+) ([0-9]+)$} [lc_text $peerdir/out] -> authority tls taker]} {incr i} { after 100 }
+if {![info exists tls]} { lc_fail "the host's server did not start: [lc_text $peerdir/err]" }
+
+lc_boot
+set timeout $lc_boot_timeout
+expect {
+    -ex "Thylacine login: " {}
+    -re {EXTINCTION:} { lc_extinction_fail "boot" }
+    timeout { lc_fail "no login" }
+    eof { lc_fail "EOF before login" }
+}
+lc_raw_send "michael\r" "login user"
+expect {
+    -ex "password: " {}
+    timeout { lc_fail "no password prompt" }
+    eof { lc_fail "EOF before password" }
+}
+lc_raw_send "correct-horse-battery-staple-v1\r" "login password"
+expect {
+    -ex "login: session compositor (halcyond) spawned" {}
+    -ex "Thylacine textual shell" {
+        puts "\nLS-CI SKIP: default (ut) image -- this scenario drives the session compositor. Bake with: THYLACINE_BAKE_WEBKIT=1 THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci"
+        lc_quit
+        exit 77
+    }
+    timeout { lc_fail "no graphical session" }
+    eof { lc_fail "EOF at session start" }
+}
+set timeout 60
+expect {
+    -re {halcyond: theme [^\r\n]*inherited\); profile (instrument|legacy) } {
+        if {$expect_out(1,string) ne "instrument"} {
+            puts "\nLS-CI SKIP: legacy status bar -- the page answers through the title that only the Instrument bar's log line holds. Bake with: THYLACINE_BAKE_WEBKIT=1 THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci"
+            lc_quit
+            exit 77
+        }
+    }
+    -re {EXTINCTION:} { lc_extinction_fail "session" }
+    timeout { lc_fail "session did not report its graphics profile" }
+    eof { lc_fail "EOF before profile" }
+}
+expect {
+    -re {halcyond: status bar [^\r\n]*running false panes 2} {}
+    -re {EXTINCTION:} { lc_extinction_fail "session" }
+    timeout { lc_fail "welcome and shell did not become ready" }
+}
+after 1500
+type "httpd -p 8731 /webkit/tests > /tmp/httpd.log &\n"
+after 2000
+
+set timeout 120
+set begun [clock milliseconds]
+type "/webkit/boosty file:///webkit/tests/window.html\n"
+title "the window.s page|size \[0-9\]+ x \[0-9\]+" "opens" "panes 3"
+lc_step "from the command to the page's title: [expr {[clock milliseconds] - $begun}] ms, of which typing is a part"
+set timeout 40
+after 1500
+
+key "meta_l+f"
+title "size \[0-9\]+ x \[0-9\]+" "the tile's new size reaches the page"
+scan $said "size %d x %d" width height
+after 1500
+set page [look zoomed eef4ee 80]
+lassign $page x y w h
+# The width without the bar that shows where the page stands.
+if {$h != $height || $w > $width || $w < $width - 20} { lc_fail "the page says $width x $height, the picture shows it at $w x $h" }
+
+click 100 35
+after 500
+type "hello tile"
+title "one: hello tile" "what is typed arrives in the field that was clicked"
+click 100 170
+title "the second page" "a click follows a link"
+# The pointer leaves the page, for it is no part of it.
+machine -p "abs 32767 32767"
+after 1500
+look second 0a7f3c 80
+key "alt+left"
+title "one: hello tile|the window.s page" "Alt+Left goes back"
+key "ctrl+l"
+type "127.0.0.1:8731/second.html\n"
+title "the second page" "a page over HTTP"
+after 1500
+look http 0a7f3c 80
+key "ctrl+l"
+type "127.0.0.1:9/\n"
+title "127.0.0.1" "nobody listens there, and the browser says so"
+after 1500
+key "ctrl+l"
+type "127.0.0.1:8731/second.html\n"
+title "the second page" "and lives"
+
+key "ctrl+l"
+type "file:///webkit/tests/eats.html\n"
+title "\[0-9\]+ MB" "a page takes memory"
+# A tab without a page goes by its address again.
+expect {
+    -re {halcyond: status bar [^\r\n]*context "/webkit/tests/eats.html"[^\r\n]*[\r\n]} {}
+    -re {context "(was refused at [^"\r\n]*|has all that it wanted)"} { lc_fail "a page that eats: it $expect_out(1,string)" }
+    -re {EXTINCTION:} { lc_extinction_fail "a page that eats" }
+    timeout { lc_fail "the page that eats goes on: the last words are [lindex [regexp -all -inline {[0-9]+ MB} $expect_out(buffer)] end]" }
+    eof { lc_fail "a page that eats: the guest is gone" }
+}
+set had [lindex [regexp -all -inline {context "([0-9]+) MB} $expect_out(buffer)] end]
+if {$had eq "" || $had < 64 || $had > 512} { lc_fail "the page ended when it had \"$had\" MB; it may have 64 to 512" }
+lc_pass "boosty: the page is ended at what it may have (it had said $had MB)"
+after 1500
+absent eaten eef4ee
+key "ctrl+l"
+type "127.0.0.1:8731/second.html\n"
+title "the second page" "and the browser lives"
+
+key "ctrl+l"
+type "https://10.0.2.2:$tls/\n"
+peer "refused TLSV1_ALERT_UNKNOWN_CA" "a server that nobody known vouches for is refused"
+after 1500
+absent stranger 5a2ca0
+if {[string match "*asked*" [lc_text $peerdir/out]]} { lc_fail "the browser has asked a server that it does not trust: [lc_text $peerdir/out]" }
+
+key "ctrl+w"
+ended 0 2 "the last tab ends the browser with status 0"
+after 1500
+type "mkdir -p /tmp/ca && nc 10.0.2.2 $authority > /tmp/ca/ca-certificates.crt < /dev/null && bind /tmp/ca /etc/ssl/certs\n"
+peer "handed" "the shell fetches the authority's certificate"
+after 2000
+type "/webkit/boosty https://10.0.2.2:$tls/\n"
+title "the page over TLS" "the same page, with its authority known" "panes 3"
+peer "asked TLSv1.3 GET / " "it came over TLS"
+after 1500
+look trusted 5a2ca0 80
+key "ctrl+w"
+ended 0 2 "the browser ends again"
+after 1500
+type "/webkit/pagepaint file:///webkit/tests/second.html /tmp/second.png $width $height && nc 10.0.2.2 $taker < /tmp/second.png\n"
+peer "taken \[1-9\]" "the same page painted without a window"
+after 500
+if {[catch {exec python3 $repo/tools/interactive/boosty-same.py $repo/build/session-boosty-second.png $peerdir/taken $x $y} same]} { lc_fail "the tile and the page's picture: $same" }
+lc_pass "boosty: the tile shows the page pixel for pixel ($same)"
+type "ps --color=never > /tmp/after\n"
+ended 0 2 "the list of processes"
+type "grep --color=never boosty /tmp/after > /tmp/left\n"
+ended 1 2 "none of the engine's processes is left"
+type "grep --color=never httpd /tmp/after > /tmp/left\n"
+ended 0 2 "the list holds what runs"
+lc_pass "Boosty in Halcyon: tile, size, keys, mouse, history, HTTP, refusal, memory, TLS, picture, end"
+lc_quit
