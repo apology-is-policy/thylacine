@@ -194,7 +194,7 @@ enum {
     //   - an unknown flags bit
     //   - kmalloc OOM for adapter / p9_attached_create handshake failure
     //   - handle table full
-    // -EACCES in a process started with no root, here and in SYS_ATTACH_9P_SRV.
+    // -EACCES in a process started confined, here and in SYS_ATTACH_9P_SRV.
     SYS_ATTACH_9P   = 13,   // arg: tx_fd, rx_fd, aname_va, aname_len, n_uname, flags
 
     // P5-mount-syscall: graft a Spoor's tree at a target path in the
@@ -592,6 +592,9 @@ enum {
     // multi-component walker lands with the production open() syscall.
     //
     // SYS_WALK_OPEN(spoor_fd, name_va, name_len, omode) → opened_fd / -1
+    //   A resolution of one component (SYS_OPEN's, from spoor_fd): mounts and
+    //   unions on the directory and on what is found are met as in a path. A link
+    //   there is not followed: -T_E_LOOP, or with OPATH the link itself.
     //   x0 = spoor_fd   (hidx_t; must be KOBJ_SPOOR with RIGHT_READ — OR
     //                    the SYS_WALK_OPEN_FROM_ROOT sentinel == (u64)-1,
     //                    in which case the kernel uses the caller's
@@ -602,17 +605,14 @@ enum {
     //   x3 = omode      (u32; Plan 9 OREAD=0 / OWRITE=1 / ORDWR=2 / OEXEC=3
     //                    in the low 2 bits, optionally OTRUNC=0x10. Bits
     //                    outside SYS_WALK_OPEN_OMODE_VALID are rejected.)
-    // Returns: x0 = opened KOBJ_SPOOR fd (>=0) on success, or -1 on:
-    //   - spoor_fd not KOBJ_SPOOR / out-of-range / missing RIGHT_READ
-    //     (excluding the FROM_ROOT sentinel)
-    //   - FROM_ROOT sentinel used but the caller has no pivoted root_spoor
-    //   - the backing Dev has no walk or no open vtable op
-    //   - name_va outside user-VA / name_len == 0 / > 64
-    //   - name contains '/' or '\0'
-    //   - omode has bits outside the SYS_WALK_OPEN_OMODE_VALID mask
-    //   - dev->walk fails (file not found / 9P Rlerror / OOM)
-    //   - dev->open fails (Rlerror / permission)
-    //   - handle table full
+    // Returns: x0 = opened KOBJ_SPOOR fd (>=0) on success, or -T_E_*:
+    //   - EBADF: spoor_fd is no KOBJ_SPOOR or lacks RIGHT_READ
+    //   - ENOTDIR: it is no directory
+    //   - ENOENT: no such name; FROM_ROOT without a root
+    //   - EINVAL: the name is empty, too long, holds '/' or '\0', or is "." or
+    //     ".."; omode has bits outside SYS_WALK_OPEN_OMODE_VALID
+    //   - EFAULT: name_va is no user memory
+    //   - what SYS_OPEN answers for the rest of a resolution and of an open
     //
     // The returned handle's rights are DERIVED FROM omode (A-3b F1,
     // rights_for_omode: OREAD→RIGHT_READ, OWRITE→RIGHT_WRITE, ORDWR→R|W,
@@ -1284,6 +1284,8 @@ enum {
     //   The create-then-open sibling of SYS_WALK_OPEN. Creates the single
     //   component `name` inside the directory `parent_fd` and returns a NEW
     //   opened KOBJ_SPOOR fd referring to the created object (file OR dir).
+    //   What is mounted on the directory is met: the create lands in the mounted
+    //   root, in a union in its member that takes creates (EACCES without one).
     //   x0 = parent_fd  (hidx_t; KOBJ_SPOOR with RIGHT_WRITE -- create mutates
     //                    the directory -- OR the SYS_WALK_OPEN_FROM_ROOT
     //                    sentinel (u64)-1 for the caller's Territory root --
@@ -1384,7 +1386,8 @@ enum {
     // SYS_UNLINK(parent_fd, name_va, name_len, flags) -> 0 / -1 (FS-gamma; §9.3).
     //   Remove the single component `name` from directory `parent_fd` -- a
     //   non-directory, or (with SYS_UNLINK_REMOVEDIR) an EMPTY directory. 9P
-    //   Tunlinkat.
+    //   Tunlinkat. What is mounted on the directory is met, as in SYS_RENAME: a
+    //   union loses the name in the member that holds it.
     //   x0 = parent_fd  (hidx_t; KOBJ_SPOOR directory with RIGHT_WRITE -- OR
     //                    FROM_ROOT -- OR SYS_NAME_IS_PATH: x1 and x2 are a
     //                    whole path.)
@@ -3803,8 +3806,8 @@ _Static_assert(__builtin_popcount(SPAWN_PERM_ALL) ==
 // reached from there and with "/" as its cwd. The program is looked up in the spawner's
 // namespace, its interpreter, if it names one, in the child's. Refused before any child
 // exists: -T_E_BADF for no such handle, -T_E_NOTDIR, -T_E_INVAL together with
-// SPAWN_EXT_CWD or for a root_fd beside SPAWN_ROOT_NONE, and the errno of a server that
-// will not have that directory walked from. Ungated: the child can only end up with less
+// SPAWN_EXT_CWD, for a root_fd beside SPAWN_ROOT_NONE or for both root_flags at once, and
+// the errno of a server that will not have that directory walked from. Ungated: the child can only end up with less
 // than the spawner has. docs/BROWSER-IPC-DESIGN.md section 10.
 #define SPAWN_EXT_ROOT               (1u << 4)
 // SPAWN_EXT_JOB: a struct sys_spawn_ext_job names the child's process group, and whether that
@@ -3823,14 +3826,18 @@ _Static_assert(__builtin_popcount(SPAWN_PERM_ALL) ==
 #define SPAWN_JOB_FOREGROUND         (1u << 1)
 #define SPAWN_JOB_FLAGS_ALL          (SPAWN_JOB_MINT_IF_GONE | SPAWN_JOB_FOREGROUND)
 
-// sys_spawn_ext_root.root_flags: no root. Every lookup by path is ENOENT, and the child is
-// confined for its whole life: it cannot turn a file into code, whatever it opens later;
+// sys_spawn_ext_root.root_flags. NONE: no root. Every lookup by path is ENOENT, and the child
+// is confined. CONFINED: the child has the root that root_fd names, with the mounts that can
+// be reached from there, and is confined all the same. It is given no other directory: from
+// one on the same device it could cross mounts that its own root does not lead to.
+// Confined, for its whole life: it cannot turn a file into code, whatever it opens later;
 // SYS_RFORK and SYS_PUTS answer it -T_E_ACCES, and so does SYS_SPAWN_FULL_ARGV for a program
 // it can look up at all (the older spawn calls answer every refusal with -1); SYS_WSTAT asks
 // for the write right whatever it sets; and it is killed when its parent ends, its last close
 // waiting for no server. The threads inside it are its own affair.
 #define SPAWN_ROOT_NONE              (1u << 0)
-#define SPAWN_ROOT_FLAGS_ALL         (SPAWN_ROOT_NONE)
+#define SPAWN_ROOT_CONFINED          (1u << 1)
+#define SPAWN_ROOT_FLAGS_ALL         (SPAWN_ROOT_NONE | SPAWN_ROOT_CONFINED)
 
 // SYS_SPAWN_FULL_ARGV hardware-allowance descriptor (Menagerie build-arc step
 // 5). The warden fills this in user memory and points sys_spawn_args.
@@ -4881,6 +4888,9 @@ int spoor_devclass(struct Spoor *c);
 s64 sys_unlink_kpath_for_proc(struct Proc *p, const char *kpath, u64 klen, u32 flags);
 s64 sys_rename_kpath_for_proc(struct Proc *p, const char *old, u64 old_len,
                               const char *new, u64 new_len);
+s64 sys_unlink_kname_for_proc(struct Proc *p, u64 dir_raw, const char *name, u64 len, u32 flags);
+s64 sys_rename_kname_for_proc(struct Proc *p, u64 olddir_raw, const char *old, u64 old_len,
+                              u64 newdir_raw, const char *new, u64 new_len);
 s64 sys_mkdir_kpath_for_proc(struct Proc *p, const char *kpath, u64 klen, u64 perm_raw);
 s64 spoor_rename_in_dirs(struct Proc *p, struct Spoor *od, struct Spoor *nd,
                          const char *old_name, const char *new_name);
@@ -5001,7 +5011,7 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
         u32 req_budget, u32 pheno_flags, u32 debug_flags,
         const char *cwd, u32 cwd_len, u32 req_threads,
         bool env_set, const char *env_block, u32 env_len,
-        struct MemoryAccount *account, bool root_set, struct Spoor *root,
+        struct MemoryAccount *account, bool root_set, struct Spoor *root, bool root_confined,
         const struct proc_birth_job *job);
 int sys_spawn_full_argv_debug_for_proc(struct Proc *p,
         const char *name, size_t name_len,
@@ -5062,6 +5072,7 @@ s64 sys_tty_fd_op_for_proc(struct Proc *p, u64 fd_raw, u64 op_num, u64 arg);
 bool sys_tty_groups_word(u64 word, u32 *pgid, u32 *expected);
 s64 sys_tty_signal_for_proc(struct Proc *p, u64 pts_id, u64 sig_class);
 int sys_unmount_for_proc(struct Proc *p, struct Spoor *mountpoint);
+s64 sys_walk_open_kname_for_proc(struct Proc *p, u64 fd_raw, const char *name, u64 len, u64 omode_raw);
 s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
                                    const char *kname, u64 klen,
                                    u64 omode_raw, u64 perm_raw);

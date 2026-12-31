@@ -213,6 +213,17 @@ struct PgrpMhead;
 // kinds at most.
 #define MCOVERED  0x0040
 
+// MSELF -- KERNEL-INTERNAL like MCOVERED. Marks the copy that a mounted union takes
+// along of a covered member (ARCH 9.5, vote 247), and the copy of such a copy: the
+// directory itself, at another point than its own. No walk crosses what is mounted
+// on that directory, which would lead back to the union it was copied from and hide
+// the directory's own names behind the first member there. A member that
+// somebody mounted in every other respect: it carries the call's flags, unmount takes it,
+// and it counts as an edge of the mount graph (I-3). A plain mount of the very Spoor
+// that the entry holds takes the mark off. From EL0 that cannot be said: each open is a
+// Spoor of its own, so there the directory becomes a second member.
+#define MSELF     0x0080
+
 // Design D (VIVARIUM 13.10.3): the NAMESPACE-LEVEL phenotype declaration, a bit
 // in Territory.flags. Set => every image load (any spawn variant, execve) whose
 // resolution starts from this Territory decides PHENO_LINUX: stalk_core seeds
@@ -432,6 +443,13 @@ int unbind(struct Territory *territory, path_id_t src, path_id_t dst);
 // own entry below are the only cases in which mount() keeps the Spoor rather
 // than copying its key.
 //
+// A `source` that is a handle on a union (its union_snap names the point) stands for
+// every member that point hosts in `territory` now, as in Plan 9's cmount: all are
+// mounted, in their order, or none (ARCH 9.5). MCREATE goes to the first alone;
+// MNOEXEC and MPHENO_LINUX come along with each member and, given in `flags`, hold for
+// all; a covered member comes as MSELF. A point that hosts none any more makes the
+// handle a plain one. On its own point a union is refused (-3), but for the own entry:
+//
 // A directory on itself with exactly MREPL|MCREATE (source identity ==
 // mountpoint identity) installs the point's own entry, MCOVERED|MCREATE, in
 // place of what the point hosted: a create in a union made there afterwards
@@ -458,13 +476,16 @@ int unbind(struct Territory *territory, path_id_t src, path_id_t dst);
 //    0   success (entry added, or the existing entry's flags converged).
 //   -1   source or mountpoint is NULL / has corrupted magic.
 //   -2   the table holds PGRP_MOUNT_CAP entries, or would past it (a mount
-//        that starts a union adds two, one for the covered directory).
+//        that starts a union adds one more, for the covered directory).
 //   -3   would create a mount cycle (I-3) -- a self-mount (source identity ==
 //        mountpoint identity) other than the one above, or a cross-tree
-//        oscillation.
+//        oscillation, by any member of a union; or a union on its own point.
 //   -4   the entries could not be allocated. Allocation precedes ns_lock, so
 //        the table is unchanged.
-// SYS_MOUNT answers ENOSPC, ELOOP and ENOMEM for -2, -3 and -4.
+//   -5   `mountpoint` has CITSELF: the name leads to a directory that a mounted union took
+//        along, where nothing mounted on that directory is seen.
+// A refusal leaves the table as it was. SYS_MOUNT answers ENOSPC, ELOOP, ENOMEM and
+// EINVAL for -2, -3, -4 and -5.
 int mount(struct Territory *territory, struct Spoor *source,
           struct Spoor *mountpoint, u32 flags);
 
@@ -495,20 +516,19 @@ int unmount(struct Territory *territory, struct Spoor *mountpoint);
 struct Spoor *mount_lookup(struct Territory *territory, struct Spoor *probe,
                            u32 *flags_out);
 
-// mount_member_at (UM, union mounts): the ordered union iterator for the
-// resolver. Returns a REF-HELD source Spoor of the `index`-th mount entry
-// whose mount-point identity matches `probe`'s (dc, devno, qid.path), in
-// DECLARED SEARCH ORDER (MBEFORE members first, MAFTER last -- the point's
-// member list maintained by mount()), or NULL when `index` is past the last
-// member. `*flags_out` (if non-NULL) gets that member's flags. Same atomic
-// ns_lock discipline as mount_lookup (lookup + spoor_ref atomic vs a
-// concurrent unmount). THE CALLER MUST spoor_clunk the returned Spoor.
-// mount_lookup is exactly mount_member_at(..., 0, ...) -- the union walk
-// iterates index 0,1,2,... trying the next component in each member and
-// stopping at the first that resolves it (ARCH 9.5 "check each in declared
-// order until one succeeds").
+// mount_first: mount_lookup, which also tells in *members_out (if non-NULL) how many
+// members are mounted there, under the same hold: 0 with NULL returned, 1 for a plain
+// mount, more for a union. A step that has to know both asks here, never twice.
+struct Spoor *mount_first(struct Territory *territory, struct Spoor *probe,
+                          u32 *flags_out, u32 *members_out);
+
+#ifdef KERNEL_TESTS
+// The `index`-th member of the point `probe` is, ref-held, in search order; NULL past the last.
 struct Spoor *mount_member_at(struct Territory *territory, struct Spoor *probe,
                               int index, u32 *flags_out);
+// `fn` is called after every look at t's table, its lock let go; NULL ends that.
+void mount_look_hook_for_test(struct Territory *t, void (*fn)(struct Territory *t));
+#endif
 
 // mount_members_snapshot (UM, union mounts): the ATOMIC whole-union snapshot.
 // Returns the number of members of the union at `probe` (0 = not a mount
@@ -517,11 +537,8 @@ struct Spoor *mount_member_at(struct Territory *territory, struct Spoor *probe,
 // flags_out[] (if non-NULL); THE CALLER MUST spoor_clunk every returned Spoor.
 // When the count exceeds `max`, nothing is written or ref'd and the caller
 // retries with room for the count -- every caller needs the whole union, and a
-// truncated one would hide its later members. Preferred over a loop of
-// mount_member_at for any op touching the WHOLE union (the union-open member
-// snapshot; the resolver's union walk): mount_member_at takes the lock once per
-// index, so a concurrent unmount shifts the member set between calls (UM-7
-// F4); one hold gives a consistent set.
+// truncated one would hide its later members. One hold, for a concurrent unmount
+// shifts the member set between two (UM-7 F4).
 int mount_members_snapshot(struct Territory *territory, struct Spoor *probe,
                            struct Spoor **out, u32 *flags_out, int max);
 
@@ -704,8 +721,8 @@ u64  territory_mount_points_live(void);
 // its lists, hash and counts agree. Returns 0, or the number of the first rule
 // it finds broken (the list is at the definition, territory.c).
 int  territory_mount_check(struct Territory *territory);
-// Tests: the next `n` mount-node allocations (mount(), territory_clone) fail
-// as an allocation failure would. Returns how many were still to fail.
+// Tests: the `n`-th mount-node allocation from now (mount(), territory_clone)
+// fails as an allocation failure would; 0 for none. Returns how far off it still was.
 u32  territory_mount_fail_nodes_for_test(u32 n);
 #endif // KERNEL_TESTS
 
