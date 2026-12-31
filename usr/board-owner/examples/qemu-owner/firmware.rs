@@ -18,6 +18,8 @@ const DONE: u32 = 1 << 31;
 const REFUSED: u32 = DONE | 1;
 /// Where the selector's level stands in the answer.
 const LEVEL: usize = 24;
+/// And the highest rate, behind the pool's fifth question.
+const HIGHEST: usize = 29;
 
 /// The four answers of a slot at 3.3 V whose controller gets 100 MHz.
 #[rustfmt::skip]
@@ -57,6 +59,8 @@ pub enum Then {
     Still,
     /// The slot is switched as with `High`, and the console makes the owner wait for its first sentence.
     Slow,
+    /// Everything is as it was but the highest rate that the slot's clock may get, and that one is in the pool's question alone.
+    Faster,
     /// Each answer is good and takes `LATE`, and `LONGER` more than the one before took.
     Late,
 }
@@ -68,7 +72,7 @@ const LONGER: u64 = 8_000_000;
 const LONGEST: u64 = 2_900_000_000;
 const SECOND: u64 = 1_000_000_000;
 
-/// `good`, or one of `high`, `unsaid`, `refused`, `silent`, `stuck`, `still`, `slow` and `late` with `-after=N`, so many good answers and then that, or
+/// `good`, or one of `high`, `unsaid`, `refused`, `silent`, `stuck`, `still`, `slow`, `faster` and `late` with `-after=N`, so many good answers and then that, or
 /// with `-at=N`, good answers up to that second. N is up to 3600.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scenario(pub Option<(When, Then)>);
@@ -92,6 +96,7 @@ impl Scenario {
             "stuck" => Then::Stuck,
             "still" => Then::Still,
             "slow" => Then::Slow,
+            "faster" => Then::Faster,
             "late" => Then::Late,
             _ => return None,
         };
@@ -218,6 +223,7 @@ impl<T: Time> Mail for MadeUp<T> {
             Some(Then::High | Then::Slow) => Some("the slot is switched"),
             Some(Then::Refused) => Some("the question is refused"),
             Some(Then::Silent) => Some("no answer comes"),
+            Some(Then::Faster) => Some("the highest rate is another one"),
             Some(Then::Stuck) => Some("it stands still"),
             Some(Then::Unsaid | Then::Still | Then::Late) | None => None,
         };
@@ -232,6 +238,7 @@ impl<T: Time> Mail for MadeUp<T> {
                 self.page[1] = REFUSED;
             }
             Some(Then::Silent) => return,
+            Some(Then::Faster) => self.page[HIGHEST] = 600_000_000,
             Some(Then::Stuck | Then::Still) => self.time.stand_still(),
             Some(Then::Late) => {
                 let now = self.time.now();
@@ -337,7 +344,7 @@ mod tests {
     #[test]
     fn a_scenario_is_one_word_or_none() {
         assert_eq!(Scenario::read(b"good\0"), Some(Scenario(None)));
-        for (text, n, then) in [("high", 0, Then::High), ("unsaid", 5, Then::Unsaid), ("refused", 7, Then::Refused), ("silent", 60, Then::Silent), ("stuck", 3600, Then::Stuck), ("still", 9, Then::Still), ("slow", 3, Then::Slow), ("late", 2, Then::Late)] {
+        for (text, n, then) in [("high", 0, Then::High), ("unsaid", 5, Then::Unsaid), ("refused", 7, Then::Refused), ("silent", 60, Then::Silent), ("stuck", 3600, Then::Stuck), ("still", 9, Then::Still), ("slow", 3, Then::Slow), ("faster", 16, Then::Faster), ("late", 2, Then::Late)] {
             assert_eq!(Scenario::read(format!("{text}-after={n}\0").as_bytes()), Some(Scenario(Some((When::After(n), then)))));
             assert_eq!(Scenario::read(format!("{text}-at={n}\0").as_bytes()), Some(Scenario(Some((When::At(n), then)))));
         }
@@ -352,7 +359,7 @@ mod tests {
         let mut w = Warden { asks: 4, ..Warden::default() };
         assert!(board_owner::own_pool(&mut channel(Scenario(None)), &mut w));
         assert_eq!(w.wrote, ["record", "READY", "SAME", "SAME", "SAME", "SAME"]);
-        for then in [Then::High, Then::Refused, Then::Silent] {
+        for then in [Then::High, Then::Refused, Then::Silent, Then::Faster] {
             let mut w = Warden { asks: 4, ..Warden::default() };
             assert!(!board_owner::own_pool(&mut channel(Scenario(Some((When::After(3), then)))), &mut w));
             assert_eq!(w.wrote, ["record", "READY", "SAME", "back"]);
@@ -486,7 +493,7 @@ mod tests {
     /// Once, and not before the answer that is wrong.
     #[test]
     fn it_says_when_it_goes_wrong() {
-        for (then, what) in [(Then::High, "the slot is switched"), (Then::Slow, "the slot is switched"), (Then::Refused, "the question is refused"), (Then::Silent, "no answer comes"), (Then::Stuck, "it stands still")] {
+        for (then, what) in [(Then::High, "the slot is switched"), (Then::Slow, "the slot is switched"), (Then::Refused, "the question is refused"), (Then::Silent, "no answer comes"), (Then::Stuck, "it stands still"), (Then::Faster, "the highest rate is another one")] {
             let mut firmware = MadeUp::new(Scenario(Some((When::After(2), then))), Made(0, vec![], 0));
             let mut told = vec![];
             for _ in 0..4 {
