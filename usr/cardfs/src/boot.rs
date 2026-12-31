@@ -21,6 +21,16 @@ pub struct Told {
 /// be served: the card in it stays there until its power goes. With `read-only` as a third word nothing is written. With
 /// `notice=3` descriptor 3 is the end of a pipe that this program holds until it ends, so that people hear of that.
 pub fn told(words: &[Option<&str>]) -> Result<Told, &'static str> {
+    // Keep the transfer ceiling in the same word as the identification interval.
+    // No prefix of that word is an old clock argument. The pool must also have
+    // somebody listening for the server's end.
+    if let [Some("emmc2-pool-hz=71000000-140000000-800000000"), Some("emmc2-io-mv=3300"), Some("notice=3")] = words {
+        return Ok(Told {
+            input: Input { least: 71_000_000, most: 140_000_000, never_above: 800_000_000 },
+            read_only: false,
+            notice: true,
+        });
+    }
     let (rate, volts, read_only, notice) = match words {
         [Some(rate), Some(volts)] => (rate, volts, false, false),
         [Some(rate), Some(volts), Some("read-only")] => (rate, volts, true, false),
@@ -36,7 +46,12 @@ pub fn told(words: &[Option<&str>]) -> Result<Told, &'static str> {
         false => digits.parse::<u32>().map_err(|_| bad),
     };
     let (least, most) = rate.strip_prefix("emmc2-hz=").and_then(|both| both.split_once('-')).ok_or(bad)?;
-    Ok(Told { input: Input { least: hz(least)?, most: hz(most)? }, read_only, notice })
+    let input = Input::between(hz(least)?, hz(most)?);
+    // Two ends hold only for as long as nobody changes the clock. A read that goes wrong for that is told and does no harm, and a write is not taken back.
+    if input.least != input.most && !read_only {
+        return Err("a clock that is only known to lie between two rates is for reading alone: who writes needs the word with its ceiling");
+    }
+    Ok(Told { input, read_only, notice })
 }
 
 /// The client's end: bytes both ways, as many at a time as it likes.

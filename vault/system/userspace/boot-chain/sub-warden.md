@@ -38,7 +38,7 @@ design:
   - docs/COMPOSITOR-SUPERVISION.md section 3
   - docs/NET-SUPERVISION-DESIGN.md section 3
 created: 2026-08-04
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 ## The two writers for the card (2026-12-29)
 
@@ -75,8 +75,16 @@ This example runs normal discovery and keeps the ordinary live shutdown
 keeper requirement. Give the simulated owner only the private record
 writer and its standard streams. The owner checks the scenario. Validate
 the record through EOF against the resolved controller and require READY.
-Only here convert the two validated values from [[sub-emc1]] into writable
-arguments, with the notice on a distinct pipe. Watch the owner during
+Request `pool-record=3` only with the simulated provider. Select
+`Contract::Pool` before reading the pipe and accept only the two EMC2
+arguments from [[sub-emc1]], with `notice=3` attached on a distinct pipe.
+`owner_pool` requires both QEMU markers and a scenario before requesting
+EMC2. The scenario reader runs before the first simulated answer.
+EMC1 always yields all three read-only arguments. Neither record can
+choose the contract. The two mixed-version tests each submit one wrong
+record. Each planted fault accepts both versions and must reach the
+server launch with the wrong record. Refusing a valid record fails
+the positive controls. Watch the owner during
 the probe and demand a fresh SAME with the keeper and server still live.
 
 Before publication, move the only server stop writer and both owner
@@ -184,8 +192,9 @@ Of the RAM entries, only `qemu-owner-read` accepts the empty
 `thylacine,qemu-owner` marker. Give its example owner an empty
 allowance, no capabilities, no posting permissions and the same record
 writer at fd 3. The owner reads its own scenario. Only the writable
-owner example above also accepts these two properties. Reuse slot resolution, EMC1
-validation, the read-only profile and every liveness check. Neither
+owner example above also accepts these two properties. The RAM rehearsal
+reuses slot resolution, EMC1 validation, the read-only profile and every
+liveness check. Neither
 example can be selected as fallback on failed physical discovery.
 Only the owner rehearsal with the good scenario accepts an empty
 `thylacine,warden-dies` marker. It exits without unwinding after
@@ -292,7 +301,7 @@ logs ticks through the kernel and never touches the slot. The ordinary
 Warden must time it out and joey must reject the boot. There is no
 runtime switch, manifest or installed path for this fixture.
 
-For the card server Warden supplies `emmc2-hz=<least>-<most>` and the
+Outside the EMC2 rehearsal Warden supplies `emmc2-hz=<least>-<most>` and the
 signalling voltage. The host test passes all words after the grant
 to the real cardfs parser. The fixed-rate QEMU example must give the same input
 rate at both ends and leave the pool writable. The physical
