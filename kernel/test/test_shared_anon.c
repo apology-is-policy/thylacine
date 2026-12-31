@@ -587,7 +587,7 @@ static u32 g_sa_park;
 static void sa_park_probe(struct Proc *p, struct Burrow *v, size_t slot) {
     (void)p; (void)v; (void)slot;
     g_shared_mint_probe_for_test = NULL;            // once
-    g_sa_park = capacity_pool_pages() - capacity_pool_charged();
+    g_sa_park = capacity_pool_pages() - noisy_pool_charged();
     capacity_pool_park_for_test(g_sa_park);
 }
 
@@ -607,7 +607,7 @@ void test_shared_anon_refused_mint_refunds(void) {
     g_sa_park = 0;
     if (sb && !exempt) {
         // 1. No room for the data page.
-        const u32 room = capacity_pool_pages() - capacity_pool_charged();
+        const u32 room = capacity_pool_pages() - noisy_pool_charged();
         capacity_pool_park_for_test(room);
         r1 = sa_fault(p, (u64)va, true);
         capacity_pool_unpark_for_test(room);

@@ -1715,11 +1715,11 @@ void test_loom_held_ops_need_room(void) {
     hidx_t fd = -1;
     #define DROP() (sys_burrow_detach_for_proc(p, kp.ring_va, kp.ring_size) == 0 && handle_close(p, fd) == 0)
     bool warm  = sys_loom_setup_for_proc(p, ENTRIES, 0, &kp, &fd) == 0 && DROP();
-    u32  was   = capacity_pool_charged(), mine = p->as->page_count;
+    u32  was   = test_pool_own(), mine = p->as->page_count;
     bool made  = sys_loom_setup_for_proc(p, ENTRIES, 0, &kp, &fd) == 0;
-    u32  pages = capacity_pool_charged() - was, paid = p->as->page_count - mine;
+    u32  pages = test_pool_own() - was, paid = p->as->page_count - mine;
     bool gone  = made && DROP();
-    u32  after = capacity_pool_charged() - was;
+    u32  after = test_pool_own() - was;
     u32  ring  = (u32)burrow_backing_pages((size_t)kp.ring_size);
 
     // Room for the ring alone, then for all but the last page of its ops.
@@ -1731,7 +1731,7 @@ void test_loom_held_ops_need_room(void) {
     for (u32 i = 0; i < 2; i++) {
         no[i] = sys_loom_setup_for_proc(p, ENTRIES, 0, &kp, &fd);
         clean = clean && loom_total_created() - c0 == loom_total_destroyed() - d0 &&
-                capacity_pool_charged() == was + park && p->as->page_count == mine;
+                test_pool_own() == was + park && p->as->page_count == mine;
         capacity_pool_unpark_for_test(i ? 1u : let);
         park -= i ? 1u : let;
     }

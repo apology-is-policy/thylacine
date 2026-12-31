@@ -1865,7 +1865,7 @@ static void rm_entry(void) {
     rm_vec(0, va + PAGE_SIZE, 2 * PAGE_SIZE);
     (void)image_cache_evict_idle_for_test();
     g_rm.p->bounce_bytes = PROC_BOUNCE_MAX;
-    const u32 room = capacity_pool_pages() - capacity_pool_charged() - 1u;
+    const u32 room = capacity_pool_pages() - noisy_pool_charged() - 1u;
     capacity_pool_park_for_test(room);
     rm_run(RM_POOR,       g_rm.tcp, 6000, 1, 16, true);
     rm_run(RM_POOR_DGRAM, g_rm.udp, 6000, 1, 16, true);

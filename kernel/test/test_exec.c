@@ -1261,7 +1261,7 @@ void test_execve_load_refuses_nomem_at_the_pool_edge(void) {
     struct AddrSpace *nas = addrspace_alloc(proc_default_page_budget());
     TEST_ASSERT(nas != NULL, "addrspace_alloc");
 
-    const u32 room = capacity_pool_pages() - capacity_pool_charged();
+    const u32 room = capacity_pool_pages() - noisy_pool_charged();
     TEST_ASSERT(room > 0, "the pool has room to park");
     capacity_pool_park_for_test(room);
     u64 entry = 0, sp = 0;
@@ -1296,7 +1296,7 @@ void test_execve_load_refuses_nomem_on_the_frame(void) {
     struct AddrSpace *nas = addrspace_alloc(proc_default_page_budget());
     TEST_ASSERT(nas != NULL, "addrspace_alloc");
 
-    const u32 room = capacity_pool_pages() - capacity_pool_charged();
+    const u32 room = capacity_pool_pages() - noisy_pool_charged();
     TEST_ASSERT(room > 0, "the pool has room to park");
     capacity_pool_park_for_test(room);
     u64 entry = 0, sp = 0;
