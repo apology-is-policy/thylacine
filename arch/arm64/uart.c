@@ -32,6 +32,7 @@
 #include <thylacine/cons.h>
 #include <thylacine/extinction.h>
 #include <thylacine/page.h>
+#include <thylacine/smp.h>
 #include <thylacine/spinlock.h>
 
 #define PL011_DR    0x000
@@ -523,10 +524,27 @@ bool uart_tx_fifo_empty(void) {
 #define UART_TX_SPIN_MAX_ITERS (1u << 24)                    // ~16.7M FR-read backstop
 
 static uint32_t g_uart_blind;   // looks at a wire that did not move, by a clock that did not either
+static uint64_t g_uart_waited;  // what the boot CPU waited for the wire, in counts of timer_get_counter
+
+uint64_t uart_waited(void) {
+    return __atomic_load_n(&g_uart_waited, __ATOMIC_RELAXED);
+}
+
+struct uart_wait { uint64_t before, began; };   // what had been waited until then, and when; 0 for no wait
+
+// An interrupt in here may wait and count as well: then both are read again.
+static struct uart_wait wait_begins(void) {
+    struct uart_wait w;
+    do {
+        w.before = uart_waited();
+        w.began = timer_get_counter();
+    } while (w.before != uart_waited());
+    return w;
+}
 
 // Until there is room for a character, or, with `all`, until all of them are out. False when the
-// wait ended first.
-static bool wait_for_wire(uintptr_t base, bool all, uint64_t longest) {
+// wait ended first. `w` begins at the first look that found none, and is left alone where none did.
+static bool look_at_wire(uintptr_t base, bool all, uint64_t longest, struct uart_wait *w) {
     bool waits = false;
     uint64_t from = 0;
     const uint32_t put = __atomic_load_n(&g_uart_put, __ATOMIC_RELAXED);
@@ -536,6 +554,7 @@ static bool wait_for_wire(uintptr_t base, bool all, uint64_t longest) {
         if (!waits) {
             waits = true;
             from = now;
+            *w = wait_begins();
         }
         if (now != from) {
             if (now - from < longest) continue;
@@ -549,6 +568,18 @@ static bool wait_for_wire(uintptr_t base, bool all, uint64_t longest) {
     }
     if (__atomic_load_n(&g_uart_blind, __ATOMIC_RELAXED)) __atomic_store_n(&g_uart_blind, 0u, __ATOMIC_RELAXED);
     return true;
+}
+
+// Stored and not added: a wait in an interrupt lies inside the one that it came into, and is not
+// counted twice. So the sum is never more than the time that went by. It can be less: a wait in an
+// interrupt that comes right between the clock and the store is lost. No exchange here, for this runs
+// before the MMU is on as well.
+static bool wait_for_wire(uintptr_t base, bool all, uint64_t longest) {
+    struct uart_wait w = {0};
+    const bool well = look_at_wire(base, all, longest, &w);
+    if (w.began && smp_cpu_idx_self() == 0u)
+        __atomic_store_n(&g_uart_waited, w.before + (timer_get_counter() - w.began), __ATOMIC_RELAXED);
+    return well;
 }
 
 #define UART_TX_OFFERS 100u     // others that were quicker, each time there was room
@@ -606,6 +637,34 @@ bool uart_selftest_tx_bounded(void) {
     g_uart_base = saved;
     spin_unlock_irqrestore(NULL, s);
     return scratch[PL011_DR / 4] == 0xdeadu && !drained; // the byte was dropped (DR untouched)
+}
+
+// The same standing wire, and what is counted of it (see uart.h). Interrupts are masked for the same reason.
+struct uart_waits uart_selftest_waits(void) {
+    static volatile uint32_t scratch[16];
+    struct uart_waits w = {0};
+    scratch[PL011_FR / 4] = PL011_FR_TXFF;
+    scratch[AUX_LSR / 4] = 0u;
+    const uintptr_t saved = g_uart_base;
+    const irq_state_t s = spin_lock_irqsave(NULL);
+    g_uart_base = (uintptr_t)scratch;
+    uint64_t was = uart_waited();
+    const uint64_t t = timer_get_counter();
+    wire_putc('x');                          // waits UART_TX_SPIN_MAX_NS, and gives the wire up
+    w.went_by = timer_get_counter() - t;
+    w.standing = uart_waited() - was;
+    was = uart_waited();
+    wire_putc('x');                          // one look
+    w.given_up = uart_waited() - was;
+    was = uart_waited();
+    scratch[PL011_FR / 4] = PL011_FR_TXFE;
+    scratch[AUX_LSR / 4] = AUX_LSR_ROOM;
+    wire_putc('x');
+    w.with_room = uart_waited() - was;
+    g_uart_base = saved;
+    spin_unlock_irqrestore(NULL, s);
+    w.at_least = UART_TX_SPIN_MAX_NS;
+    return w;
 }
 #endif // KERNEL_TESTS
 

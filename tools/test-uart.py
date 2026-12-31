@@ -130,6 +130,16 @@ FAULTS = {
     "the_past_from_the_wrong_place": ("logring_put(g_mirror, at, g_kept.text[at % UART_KEPT]);", "logring_put(g_mirror, at, g_kept.text[at % LOGRING_PLACES]);"),
     "the_past_from_the_start": ("for (uint64_t at = end > LOGRING_PLACES ? end - LOGRING_PLACES : 0; at < end; at++)", "for (uint64_t at = 0; at < end && at < LOGRING_PLACES; at++)"),
     "never_said_to_be_mirrored": ("    __atomic_store_n(&g_mirrored, true, __ATOMIC_RELAXED);\n", ""),
+    "waits_not_counted": ("if (w.began && smp_cpu_idx_self() == 0u)", "if (0)"),
+    "the_last_wait_alone": ("w.before + (timer_get_counter() - w.began)", "timer_get_counter() - w.began"),
+    "a_wait_inside_a_wait_twice": ("w.before + (timer_get_counter() - w.began)", "uart_waited() + (timer_get_counter() - w.began)"),
+    "a_wait_before_a_wait_lost": ("    struct uart_wait w = {0};\n", "    struct uart_wait w = {0};\n    const uint64_t early = uart_waited();\n",
+                                  "w.before + (timer_get_counter() - w.began)", "early + (timer_get_counter() - w.began)"),
+    "a_wait_as_it_begins_lost": ("while (w.before != uart_waited());", "while (0);"),
+    "from_the_last_look": ("            *w = wait_begins();\n        }\n", "        }\n        *w = wait_begins();\n"),
+    "each_look_is_a_wait": ("    struct uart_wait w = {0};\n", "    struct uart_wait w = wait_begins();\n"),
+    "every_cpu_counted": ("w.began && smp_cpu_idx_self() == 0u", "w.began"),
+    "not_counted_before_timer_init": ("w.began = timer_get_counter();", "w.began = timer_now_ns();"),
     "a_dying_cpu_is_talked_over": ("    if (!token) return;\n", ""),
 }
 

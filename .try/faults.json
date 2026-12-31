@@ -1,0 +1,32 @@
+{
+"uw_not_counted": [
+"arch/arm64/uart.c",
+[
+[
+"if (w.began && smp_cpu_idx_self() == 0u)",
+"if (0)"
+]
+],
+"uart.waits_counted"
+],
+"uw_twice": [
+"arch/arm64/uart.c",
+[
+[
+"w.before + (timer_get_counter() - w.began)",
+"w.before + 2u * (timer_get_counter() - w.began)"
+]
+],
+"uart.waits_counted"
+],
+"uw_each_look": [
+"arch/arm64/uart.c",
+[
+[
+"    struct uart_wait w = {0};\n",
+"    struct uart_wait w = wait_begins();\n"
+]
+],
+"uart.waits_counted"
+]
+}
