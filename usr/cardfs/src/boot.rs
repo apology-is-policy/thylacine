@@ -154,9 +154,9 @@ pub const SENTENCES: usize = 32;
 
 /// What there is to say once both disks hang on this program. The console may take no line for as long as somebody
 /// has a trusted panel open, and the disks must not wait for that. So the server leaves its sentences here, and a
-/// thread that serves nobody says them. Each has a place of its own, and there is one more for the pool's end and one for the end.
+/// thread that serves nobody says them. Each has a place of its own, and there is one more for the pool's end, one for a fault that ends the serving, and one for the end.
 pub struct Said {
-    texts: [UnsafeCell<Text>; SENTENCES + 2],
+    texts: [UnsafeCell<Text>; SENTENCES + 3],
     left: AtomicUsize,
 }
 
@@ -165,7 +165,7 @@ unsafe impl Sync for Said {}
 
 impl Said {
     pub const fn new() -> Said {
-        Said { texts: [const { UnsafeCell::new(Text::EMPTY) }; SENTENCES + 2], left: AtomicUsize::new(0) }
+        Said { texts: [const { UnsafeCell::new(Text::EMPTY) }; SENTENCES + 3], left: AtomicUsize::new(0) }
     }
 
     pub fn split(&mut self) -> (Pen<'_>, Reader<'_>) {
@@ -227,12 +227,15 @@ pub fn behind<R: Regs>(disks: &mut OnCard<R>, pen: &mut Pen) -> bool {
     any
 }
 
-/// The last line, by why nobody is served any more, and whether that was in order. The error is what the kernel said when it was
+/// The last line, behind the fault if one ended it, by why nobody is served any more, and whether that was in order. The error is what the kernel said when it was
 /// asked for the client.
-pub fn last<R: Regs>(served: Result<End, i64>, disks: &OnCard<R>, pen: Pen) -> bool {
+pub fn last<R: Regs>(served: Result<End, i64>, disks: &OnCard<R>, mut pen: Pen) -> bool {
     match &served {
         Ok(End::Closed | End::Gone) => disks.at_the_end(|what| pen.end(what)),
-        Ok(End::Broken(why)) => disks.at_the_end(|card| pen.end(format_args!("{why}; both disks are gone until the machine starts again; {card}"))),
+        Ok(End::Broken(why)) => {
+            pen.put(format_args!("{why}; both disks are gone until the machine starts again"));
+            disks.at_the_end(|what| pen.end(what))
+        }
         Err(h) => pen.end(format_args!("nobody can be waited for: {h}")),
     }
     served == Ok(End::Closed)

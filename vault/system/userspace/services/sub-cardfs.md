@@ -98,7 +98,7 @@ disk digest before and after the run, and again at `3476b4ca3`, with an input cl
   Rclunk, and may take the line down at once. On the first real board that read its card (2026-12-31) the line was faster than the server, which called it a fault, and the comparison was void.
   So a clunk of the kernel's length that was done, and whose answer cannot be written because the line is hung up (`Line::over`, a poll: the write has one error for all), is no fault. From there on only more of
   them may come, then the end on the border of a message. Anything else that nobody hears stays `End::Broken`: a read, a write, a refused clunk, a line that is there and takes nothing. What is asked behind the close is not done.
-  A broken end says how the card fared as well.
+  A broken end says why, in a line that has its own place, and then the last line, how the card fared, as every end does.
 
 ## Mechanism
 

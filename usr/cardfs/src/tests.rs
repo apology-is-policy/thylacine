@@ -656,26 +656,36 @@ fn the_last_line_has_room_for_all_of_it() {
     let all = Whole { pace: (u32::MAX, 4), held_back: Some(long), failed: Some((u32::MAX, long)), repeated: Some((u32::MAX, long)) };
     let line = Text::line(format_args!("the pool's file is closed: {all}"));
     assert_eq!(line.as_str(), format!("cardfs: the pool's file is closed: {all}\n"));
-    let why = "the client went in the middle of a message; both disks are gone until the machine starts again";
-    assert_eq!(Text::line(format_args!("{why}; {all}")).as_str(), format!("cardfs: {why}; {all}\n"));
 }
 
 /// The end of the program, by why there is nobody any more.
 #[test]
 fn the_last_line_is_there_whatever_ended_it() {
-    use crate::boot::{last, End, Said};
-    let mut m = model();
-    let mut c = Client::open(&mut m);
-    for (served, good, want) in [
-        (Ok(End::Closed), true, "cardfs: no request had to be repeated, at 50000 kHz at most over 4 line(s)\n"),
-        (Ok(End::Gone), false, "cardfs: no request had to be repeated, at 50000 kHz at most over 4 line(s)\n"),
-        (Ok(End::Broken("a reason")), false, "cardfs: a reason; both disks are gone until the machine starts again; no request had to be repeated, at 50000 kHz at most over 4 line(s)\n"),
-        (Err(-4), false, "cardfs: nobody can be waited for: -4\n"),
-    ] {
-        let mut said = Said::new();
-        let (pen, reader) = said.split();
-        assert_eq!(last(served, c.server.disks(), pen), good);
-        assert_eq!((reader.get(0), reader.get(1)), (Some(want), None));
+    use crate::boot::{behind, last, End, Said, SENTENCES};
+    const CARD: &str = "cardfs: no request had to be repeated, at 50000 kHz at most over 4 line(s)\n";
+    for full in [false, true] {
+        for (served, good, fault, want) in [
+            (Ok(End::Closed), true, None, CARD),
+            (Ok(End::Gone), false, None, CARD),
+            (Ok(End::Broken("a reason")), false, Some("cardfs: a reason; both disks are gone until the machine starts again\n"), CARD),
+            (Err(-4), false, None, "cardfs: nobody can be waited for: -4\n"),
+        ] {
+            let mut m = model();
+            let mut c = Client::open(&mut m);
+            let mut said = Said::new();
+            let (mut pen, reader) = said.split();
+            let mut told = 0;
+            if full {
+                // Every place is used: the sentences, and the one for the pool's end.
+                while pen.leave(format_args!("one more")) {}
+                c.server.disks().let_go();
+                assert!(behind(c.server.disks(), &mut pen));
+                told = SENTENCES + 1;
+            }
+            assert_eq!(last(served, c.server.disks(), pen), good);
+            let lines: Vec<_> = (told..).map_while(|i| reader.get(i)).collect();
+            assert_eq!(lines, fault.into_iter().chain([want]).collect::<Vec<_>>(), "{full}");
+        }
     }
 }
 
