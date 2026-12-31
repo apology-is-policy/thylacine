@@ -119,7 +119,6 @@ static_assert(!waitsForSharedHost(Shared { true, here, { { 1 } }, true }, pendin
 
 #ifdef EACH
 // Put behind the rule and its faulty copies by placetest.sh.
-#include "NavigationIdentifierPolicy.h"
 #include "OwnOrigin.h"
 #include "SizeInMemory.h"
 #include <WebCore/MessagePortChannelRegistry.h>
@@ -319,7 +318,7 @@ struct Action {
     std::optional<unsigned> privateClickMeasurement { };
 };
 
-static unsigned wrongAnswers()
+template<class Rule> static unsigned wrongAnswers(bool isLoud)
 {
     auto request = [](const char* text) { return Request { URL { String::fromUTF8(text) } }; };
     Navigation browser { request("http://localhost/one") };
@@ -340,9 +339,10 @@ static unsigned wrongAnswers()
 
     unsigned wrong = 0;
     auto check = [&](const char* name, bool drop, const Navigation* navigation, Action action) {
-        WebKit::restoreBrowserRequest(navigation, action);
-        if (WebKit::shouldDropNavigationID(navigation, action) != drop) {
-            printf("PLACE wrong: %s should %s the navigation ID\n", name, drop ? "drop" : "keep");
+        Rule::restore(navigation, action);
+        if (Rule::drops(navigation, action) != drop) {
+            if (isLoud)
+                printf("PLACE wrong: %s should %s the navigation ID\n", name, drop ? "drop" : "keep");
             ++wrong;
         }
     };
@@ -374,7 +374,7 @@ static unsigned wrongAnswers()
         return value;
     };
     auto expect = [&](const char* name, const Navigation& navigation, Action action, const Request& wanted) {
-        WebKit::restoreBrowserRequest(&navigation, action);
+        Rule::restore(&navigation, action);
         auto matches = [&](const Request& actual) {
             return actual.isTopSite() == wanted.isTopSite()
                 && actual.firstPartyForCookies() == wanted.firstPartyForCookies()
@@ -382,7 +382,8 @@ static unsigned wrongAnswers()
                 && actual == wanted;
         };
         if (!matches(action.request) || (action.originalRequest && !matches(*action.originalRequest))) {
-            printf("PLACE wrong request: %s\n", name);
+            if (isLoud)
+                printf("PLACE wrong request: %s\n", name);
             ++wrong;
         }
     };
@@ -424,9 +425,10 @@ static unsigned wrongAnswers()
     anotherType.setHTTPContentType("application/octet-stream"_s);
     expect("header alone", post, { anotherType, { false } }, topPost);
     Action equal { topPost, { false }, topPost };
-    WebKit::restoreBrowserRequest(&post, equal);
+    Rule::restore(&post, equal);
     if (!equal.originalRequest || equal.request != topPost || *equal.originalRequest != topPost) {
-        printf("PLACE wrong request: equal request changed\n");
+        if (isLoud)
+            printf("PLACE wrong request: equal request changed\n");
         ++wrong;
     }
     expect("original alone", post, { topPost, { false }, anotherType }, topPost);
@@ -459,12 +461,13 @@ static unsigned wrongAnswers()
         action.ownerPermissionsPolicy = 1;
         action.clientRedirectSourceForHistory = "https://example.com/start"_s;
         action.privateClickMeasurement = 2;
-        WebKit::restoreBrowserRequest(navigation, action);
+        Rule::restore(navigation, action);
         bool ok = cleared
             ? action.downloadAttribute.isNull() && !action.ownerPermissionsPolicy && action.clientRedirectSourceForHistory.isNull() && !action.privateClickMeasurement
             : action.downloadAttribute == "report"_s && action.ownerPermissionsPolicy == 1 && action.clientRedirectSourceForHistory == "https://example.com/start"_s && action.privateClickMeasurement == 2;
         if (!ok || action.request != expected || action.originalRequest != original) {
-            printf("PLACE wrong action details: %s\n", name);
+            if (isLoud)
+                printf("PLACE wrong action details: %s\n", name);
             ++wrong;
         }
     };
@@ -486,6 +489,65 @@ static unsigned wrongAnswers()
 }
 
 } // namespace NavigationIdentifierTests
+
+#ifdef EACH_LINK
+namespace NewTabTests {
+
+using Request = WebCore::ResourceRequest;
+using Site = Request::SameSiteDisposition;
+
+template<auto copyOf> static unsigned wrongAnswers(bool isLoud)
+{
+    unsigned wrong = 0;
+    auto url = [](const char* text) { return URL { String::fromUTF8(text) }; };
+    auto check = [&](const char* page, const Request& link, std::optional<Site> wanted) {
+        auto copy = copyOf(url(page), link);
+        auto expected = link;
+        if (wanted)
+            expected.setSameSiteDisposition(*wanted);
+        if (copy.has_value() == wanted.has_value() && (!copy || (*copy == expected && copy->sameSiteDisposition() == *wanted)))
+            return;
+        ++wrong;
+        if (isLoud)
+            printf("PLACE wrong link: from %s to %s (%d)\n", page, link.url().string().utf8().data(), static_cast<int>(link.sameSiteDisposition()));
+    };
+    constexpr std::array said { Site::Unspecified, Site::SameSite, Site::CrossSite };
+    constexpr auto page = "https://a.example.com/start", blob = "blob:https://a.example.com/6e1f9f7e";
+    for (auto disposition : said) {
+        auto link = [&](const char* address) {
+            Request request { url(address) };
+            request.setSameSiteDisposition(disposition);
+            return request;
+        };
+        // Within a site the link keeps what it said of itself: a frame of another site may have it.
+        for (auto* address : { "https://a.example.com/start", "https://b.example.com/", "https://example.com:8443/x#y", "http://a.example.com/" })
+            check(page, link(address), disposition);
+        check("http://localhost:8000/", link("http://localhost:9000/"), disposition);
+        for (auto* address : { "https://example.org/", "https://example.com.evil.example/", "https://notexample.com/", "http://127.0.0.1/", "file:///home/u/a.html" })
+            check(page, link(address), Site::CrossSite);
+        check("https://a.github.io/", link("https://b.github.io/"), Site::CrossSite);
+        // A page that belongs to no website has none in common with where its link goes.
+        for (auto* from : { "about:blank", "data:text/html,x", "file:///home/u/a.html", blob, "" })
+            check(from, link("https://a.example.com/"), Site::CrossSite);
+        check("file:///home/u/a.html", link("file:///home/u/b.html"), Site::CrossSite);
+        for (auto* address : { "about:blank", "data:text/html,x", "javascript:void(0)", blob, "mailto:a@example.com", "https://", "" })
+            check(page, link(address), std::nullopt);
+        auto form = link("https://a.example.com/pay");
+        form.setHTTPMethod("POST"_s);
+        check(page, form, std::nullopt);
+        form.setHTTPBody(WebCore::FormData::create(Vector<uint8_t> { 1, 2, 3 }));
+        check(page, form, std::nullopt);
+        form.setHTTPMethod("GET"_s);
+        check(page, form, std::nullopt);
+        auto head = link("https://a.example.com/");
+        head.setHTTPMethod("HEAD"_s);
+        check(page, head, std::nullopt);
+    }
+    return wrong;
+}
+
+} // namespace NewTabTests
+#endif
 
 template<class Place> static unsigned wrongAnswers(bool isLoud)
 {
@@ -701,8 +763,16 @@ int main()
     printf("PLACE %s ports: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
     wrong = wrongWebsiteAnswers();
     printf("PLACE %s websites: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
-    wrong = NavigationIdentifierTests::wrongAnswers();
-    printf("PLACE %s navigation: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
+    wrong = NavigationIdentifierTests::wrongAnswers<Rule0>(true);
+    printf("PLACE %s navigation 0 the rule: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
+#define POLICY_FAULT(n, what) wrong = NavigationIdentifierTests::wrongAnswers<Rule##n>(false); printf("PLACE %s navigation %d %s: %u wrong answers\n", wrong ? "ok" : "RED", n, what, wrong);
+    EACH_POLICY(POLICY_FAULT)
+#ifdef EACH_LINK
+    wrong = NewTabTests::wrongAnswers<Link0::requestForNewTab>(true);
+    printf("PLACE %s link 0 the rule: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
+#define LINK_FAULT(n, what) wrong = NewTabTests::wrongAnswers<Link##n::requestForNewTab>(false); printf("PLACE %s link %d %s: %u wrong answers\n", wrong ? "ok" : "RED", n, what, wrong);
+    EACH_LINK(LINK_FAULT)
+#endif
     wrong = wrongAnswers<Place0::LocalPlace>(true);
     printf("PLACE %s 0 the rule: %u wrong answers\n", wrong ? "RED" : "ok", wrong);
 #define FAULT(n, what) wrong = wrongAnswers<Place##n::LocalPlace>(false); printf("PLACE %s %d %s: %u wrong answers\n", wrong ? "ok" : "RED", n, what, wrong);
