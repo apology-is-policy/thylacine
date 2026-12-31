@@ -35,6 +35,10 @@ KILLED = b"joey: DAEMON EXITED: warden pid=7 signal=9\r\n"
 TOOK = b"board-owner: the firmware took %d ms for an answer, longer than for any before\r\n"
 ASKED = b"".join(b"board-owner: %s: 00030001 answered 80000008: 0000000c 00000001\r\n" % w
                  for w in (b"the clock's state", b"its measured rate", b"the selector's pin", b"its level"))
+ASKED += b"board-owner: its supported maximum: 00030004 answered 80000008: 0000000c 1dcd6500\r\n"
+RECORD = b"warden: board-owner pool-record=3 no hardware, DMA or driver rights\r\n"
+HIGHEST = ASKED.splitlines(True)[-1]
+FOUND = b"cardfs: a card of 4096 MiB at 50000 kHz at most over 4 line(s)\r\n"
 PS = (b"PID PPID NAME STATE\r\n1    0    joey    ALIVE    5    36\r\n12    7    cardfs    ALIVE    3    172\r\n13    7    board-owner    ALIVE    2    30\r\n"
       b"17    1    card-notice    ALIVE    1    12\r\n7    1    warden    ALIVE    2    90\r\n")
 ENDED = b"warden: %s pid=%d exited code=Some(1) signal=None (not restarted)\r\n"
@@ -212,7 +216,7 @@ class Machine:
     def console(self):
         yield 1
         play = self.plays.encode(); trial = self.kind == "trial"
-        self.say((CRASHES if self.kind == "first" else b"") + b"warden: power-key pid=5 up (READY) without a button\r\n" + (b"" if trial else b"board-owner: QEMU ONLY: the firmware is made up, Scenario(" + play + b")\r\n" + ASKED)
+        self.say((CRASHES if self.kind == "first" else b"") + b"warden: power-key pid=5 up (READY) without a button\r\n" + (b"" if trial else RECORD + b"board-owner: QEMU ONLY: the firmware is made up, Scenario(" + play + b")\r\n" + ASKED) + FOUND + b"cardfs: the card names no bus mode of 1.8 V (8003)\r\n"
                  + b"warden: cardfs pid=12 up (READY) -> serving /srv/card" + (b"" if trial else b" with board-owner pid=13") + b"\r\njoey: warden resident (keeps no compositor)\r\n")
         yield 36
         self.say(b"Thylacine login: ")
@@ -503,7 +507,21 @@ CASES = [
     ("a log that was nearly full", "panel", {"fill": 340}, "the kernel's log was not full under the panel: 8160 bytes"),
     ("filled before the panel", "panel", {"fills": 0}, "the kernel's log was not full under the panel: 0 bytes"),
     ("filled behind the loss", "panel", {"fills": 34}, "the kernel's log was not full under the panel: 0 bytes"),
-    ("a card on one wire", "last", {"files": kept(), **swap(b"over 4 line", b"over 1 line")}, "the last word of the card's server"),
+    ("a card on one wire", "last", {"files": kept(), **swap(CLOSED, CLOSED.replace(b"over 4", b"over 1"))}, "the last word of the card's server"),
+    # the contract of a pool that is written: with an archive from before it, whole or in one word, nothing else goes wrong
+    ("a pool of the contract before", "high", {"say": lambda b: b.replace(b"pool-record=3", b"record=3").replace(HIGHEST, b"").replace(b"at 50000 kHz", b"at 35000 kHz")}, "the Warden's question for a pool's record stands 0 times"),
+    ("the Warden asks for a reader's record", "last", {"files": kept(), **swap(b"pool-record=3", b"record=3")}, "the Warden's question for a pool's record stands 0 times"),
+    ("the Warden asks with more", "stuck", swap(b"DMA or driver rights", b"DMA"), "the Warden's question for a pool's record stands 0 times"),
+    ("the firmware is asked four things", "late", swap(HIGHEST, b""), "the firmware's highest rate stands 0 times"),
+    ("the firmware is asked for its highest rate when the server is up", "killed", {"say": lambda b: b.replace(HIGHEST, b"").replace(b"joey: warden resident", HIGHEST + b"joey: warden resident")}, "the firmware's highest rate stands 0 times"),
+    ("the firmware names another highest rate", "last", {"files": kept(), **swap(b"1dcd6500", b"2faf0800")}, "its supported maximum: 00030004 answered 80000008: 0000000c 2faf0800"),
+    ("the firmware names another highest rate later", "high", logged(b"1dcd6500", b"2faf0800"), "its supported maximum: 00030004 answered 80000008: 0000000c 2faf0800"),
+    ("the firmware's highest rate is no answer", "panel", swap(HIGHEST, HIGHEST.replace(b"80000008", b"00000008")), "its supported maximum: 00030004 answered 00000008"),
+    ("the card has the clock of the contract before", "first", swap(FOUND, FOUND.replace(b"50000", b"35000")), "the card's clock for a pool stands 0 times"),
+    ("the card is on one wire from the start", "silent", swap(FOUND, FOUND.replace(b"over 4", b"over 1")), "the card's clock for a pool stands 0 times"),
+    ("the card was started twice", "panel-stuck", swap(FOUND, FOUND * 2), "the card's clock for a pool stands 2 times"),
+    ("the card has its clock before the firmware was asked", "high", {"say": lambda b: b.replace(FOUND, b"").replace(RECORD, RECORD + FOUND)}, "they do not stand in this order"),
+    ("the card had the clock of the contract before at the end", "last", {"files": kept(), **swap(CLOSED, CLOSED.replace(b"50000", b"35000"))}, "the last word of the card's server"),
     ("a slot whose last word comes too early", "last", {"files": kept(), "say": lambda b: b"" if b == CLOSED else b.replace(t.STEPS[0], b"\r\n" + CLOSED + t.STEPS[0])}, "the last word of the card's server"),
     ("a slot whose last word comes too late", "last", {"files": kept(), "say": lambda b: b"" if b == CLOSED else b.replace(t.STEPS[6], t.STEPS[6] + b"\r\n" + CLOSED)}, "the last word of the card's server"),
     ("a step that is missing", "last", {"files": kept(), **swap(t.STEPS[2], b"shutdown: x")}, "the machine ended before shutdown: every session has ended"),
@@ -662,7 +680,9 @@ FAULTS = [
     ("c.bad = LOST", "c.bad = re.compile(NEVER)"), ("(?:warden|cardfs|board-owner|joey: DAEMON EXITED): (?!\" + MAY", "(?:warden|cardfs|board-owner): (?!\" + MAY"), ("(?:warden|cardfs|board-owner|joey: DAEMON EXITED): (?!\" + MAY", "(?:warden|board-owner|joey: DAEMON EXITED): (?!\" + MAY"),
     ('gone=("cardfs", "board-owner", *', 'gone=("cardfs", *'), ('gone=("cardfs", "board-owner", *', 'gone=("board-owner", *'), ('"board-owner", *["warden"] * (case == "killed"))', '"board-owner")'), ('alive(c, "joey", *["warden"] * (case != "killed"), ', 'alive(c, "joey", '), ('alive(c, "joey", *["warden"] * (case != "killed"), ', 'alive(c, *["warden"] * (case != "killed"), '),
     ('b"|".join(re.escape(x.encode()) for x in (rec["dir"], rec["second"]))', 'rb""'), ('for x in (rec["dir"], rec["second"])', 'for x in (rec["dir"],)'), ('for x in (rec["dir"], rec["second"])', 'for x in (rec["second"],)'), ('there(c, rec); line = begin(c, rec, False, None); lost', 'line = begin(c, rec, False, None); lost'), ('there(c, rec); elevated(c, "dac"', 'elevated(c, "dac"'), ('alive(c, "cardfs", "board-owner", "card-notice"); ending', 'ending'),
-    ("not start < told[0][0] <", "not 0 < told[0][0] <"), ("< c.all.rfind(STEPS[-1])", "< len(c.all)"), ("over 4 line", "over \\d line"), ("for step in STEPS:", "for step in STEPS[-1:]:"),
+    ("not start < told[0][0] <", "not 0 < told[0][0] <"), ("< c.all.rfind(STEPS[-1])", "< len(c.all)"), ("over 4 line", "over \\d line"), ("at 50000 kHz", "at \\d+ kHz"), ('repeated, " + PACE', 'repeated, at \\d+ kHz at most over 4 line\\(s\\)"'), ("MiB \" + PACE", "MiB [^\\r\\n]*\""),
+    ("answered 80000008: 0000000c 1dcd6500[\\r\\n]", "answered "), ("answered 80000008: 0000000c 1dcd6500[\\r\\n]", "answered 80000008: 0000000c"), ("|its level: |\" + HIGHEST +", "|its level: |its supported maximum: \" +"),
+    ("pool-record=3 no", "(?:pool-)?record=3 no"), ("no hardware, DMA or driver rights", "no hardware"), ("c.all[:up]", "c.all"), ("len(at) != 1", "len(at) < 1"), ("len(at) != 1", "len(at) > 1"), ("told != sorted(told)", "0"), ("for step in STEPS:", "for step in STEPS[-1:]:"),
     ('    c.ask("cd /ctl")\n', ""),
     ("other += m[1] != b\"0\"", "other += 1"), ("never += 1; ", ""), ("len(told) != 1 or", "0 or"),
 ]

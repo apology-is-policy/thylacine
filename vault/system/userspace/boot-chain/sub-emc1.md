@@ -15,12 +15,12 @@ hazards: []
 abis: []
 design: ["docs/BOARD-STORAGE-DESIGN.md sections 11-12"]
 created: 2026-12-28
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 ## Purpose
 
-The board owner and [[sub-warden]] share the 104-byte property query
-and a 16-byte private reply for the RAM read test and owner rehearsals. No allocation, I/O
+The board owner and [[sub-warden]] share two property queries
+and versioned 16-byte private replies for the RAM read test and owner rehearsals. No allocation, I/O
 or hardware grant is made here. Keep this crate independent of the
 mailbox transport and of [[sub-cardfs]].
 
@@ -29,9 +29,14 @@ mailbox transport and of [[sub-cardfs]].
 The owner passes a CPU-owned copy of a completed property transaction.
 A high selector means 1.8 V and is reportable. Only a low selector,
 an independently reset and settled 3.3 V slot, and a clock held within
-the exact 71 to 140 MHz profile admit a record. The caller must establish
-those guarantees for the lifetime of the card. Neither a sample nor a
-successful decode can do it.
+the exact 71 to 140 MHz profile admit an EMC1 record. The caller must
+establish those guarantees for the lifetime of the card. For EMC2 the
+same interval applies until the first request to leave the slow clock.
+The owner also checks every later measurement against that interval.
+`PoolClock` binds this identification interval and a separate ceiling
+for the whole access, including clock changes. The QEMU provider
+supplies `POOL_CLOCK` explicitly. Neither a sample nor a successful
+decode can establish the physical bounds.
 
 The four ASCII bytes EMC1 precede the little-endian 32-bit physical
 controller address, upper input rate and millivolts. Both ends compare
@@ -41,10 +46,18 @@ need a new agreement. The receiver accepts one record on a fresh pipe
 only at EOF and rejects even a separately delivered trailing byte.
 Warden must also require READY and continued owner life. Never reuse
 bytes from a previous launch. The output includes the mandatory
-`read-only` argument for every RAM comparison. Only the separate
-`qemu-owner-card` example may explicitly select the two writable
-arguments from this result. Its owner is simulated. The record grants
-no authority to select a writable profile or admit physical writes.
+`read-only` argument for every RAM comparison.
+
+Only `qemu-owner-card` selects EMC2. Version two fixes the same
+identification interval and a settled 3.3 V slot. Its three little-endian
+u32 fields carry the controller address, the fixed 800 MHz transfer
+ceiling and the actual supported maximum. The owner checks that maximum
+against the measurement and ceiling and retains it in the record for
+equality on every renewal. Warden checks the address without narrowing,
+the exact ceiling and the 71–800 MHz range for the reported maximum.
+`finish_pool` returns the fixed pool rate and voltage words at EOF.
+Warden must still attach the notice pipe. Each decoder rejects the
+other version. No record can grant physical write access.
 
 ## Mechanism
 
@@ -53,6 +66,14 @@ and level on 132. `Observation::from_reply` requires the entire ordered
 reply. `Observation::record` checks the slot, the measured rate and the
 owner's maintained interval. `ClockBounds::admits` verifies that the
 identification divider works at both ends of that interval.
+
+`POOL_QUERY` adds GET_MAX_CLOCK_RATE on 12. `pool_record` checks
+the fifth tag and exact length, then validates the four answers through
+the same decoder. Both contracts share `check_sample` for slot state,
+controller identity and the measured interval. Only EMC1 requires the
+narrow interval to hold continuously. The reported maximum never
+determines a divider.
+A supported setting supplies no guarantee about individual periods.
 
 ## Data structures
 
@@ -83,7 +104,7 @@ No information carried here can confer a handle or enlarge an allowance.
 
 ## Performance
 
-26 words for the transaction and 16 bytes for the private record. The
+26 words for EMC1 or 31 for EMC2 and 16 bytes for either private record. The
 decoder allocates nothing and waits on no device.
 
 ## Prosecution
@@ -96,7 +117,7 @@ decoder allocates nothing and waits on no device.
 ## Seams
 
 The owner must prove reset, settling and rate bounds independently.
-A second profile sharing the ceiling requires a revised protocol.
+An additional profile sharing the same fields requires a distinct version.
 
 ## Caveats
 
@@ -108,10 +129,10 @@ the slot remains within the supported profile.
 
 `python3 -B tools/test-board-guards.py --mutants` challenges both GPIO
 response statuses, clock identity and state, reset, voltage, bounds,
-the two address checks and the exact record. Each change must compile
+the two address checks, the pool commitment and the exact record. Each change must compile
 and fail its designated test. This also runs the pure driver clock suite.
 
-All nine standalone tests passed on ARM64 Linux with Rust 1.98.1.
+Before EMC2, all nine standalone tests passed on ARM64 Linux with Rust 1.98.1.
 They cover the reported reply and low-selector controls, all divider
 codes, address truncation, changed profile, short and extra reads and
 message splits. The library compiled for `aarch64-unknown-none`.
