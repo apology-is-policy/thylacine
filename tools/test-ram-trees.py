@@ -60,6 +60,7 @@ FAULTS = {
         "below_the_base": ("return pa >= zone->base_pa && pa", "return pa"),
         "merges_unlike_ones": ("if (!(bp->flags & PG_FREE) || bp->order != order) break;", "if (!(bp->flags & PG_FREE)) break;"),
         "holes_are_free": ("struct_pages[i].flags    = PG_RESERVED;", "struct_pages[i].flags    = PG_FREE;"),
+        "a_boards_own_is_clean": ("struct_pages[i].flags    = PG_RESERVED;", "struct_pages[i].flags    = PG_RESERVED | PG_CLEAN;"),
     },
     "arch/arm64/directmap.c": {
         "image_in_a_block": ("if (ram == WHOLE && !holds_image(d, pa, BLOCK_SIZE_L2)) e", "if (ram == WHOLE) e"),

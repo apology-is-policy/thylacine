@@ -489,10 +489,11 @@ void pages_wipe_for_test(struct page *p, size_t n, u32 block) { wipe_by(p, n, bl
 
 // Of the frees of one thread: the pages they wiped, the most spin locks it held at one, the least
 // that a counter said meanwhile, the frees that were refused, and the spare pages, all of them and
-// those that went outside a step or, in one, under a lock.
-static struct { struct Thread *who; const u32 *of; u32 pages, locks, least, refused, spare, loose, freed; } g_wipes;
+// those that went outside a step or, in one, under a lock. And of its zeroed pages those that had
+// to be cleared and those that were clean, and of its freed ones those that say so from there on.
+static struct { struct Thread *who; const u32 *of; u32 pages, locks, least, refused, spare, loose, freed, cleared, clean, said; } g_wipes;
 void phys_wipes_watch_for_test(bool on) {
-    if (on) g_wipes.pages = g_wipes.locks = g_wipes.refused = g_wipes.spare = g_wipes.loose = g_wipes.freed = 0;
+    if (on) g_wipes.pages = g_wipes.locks = g_wipes.refused = g_wipes.spare = g_wipes.loose = g_wipes.freed = g_wipes.cleared = g_wipes.clean = g_wipes.said = 0;
     g_wipes.of = NULL;
     __atomic_store_n(&g_wipes.who, on ? current_thread() : NULL, __ATOMIC_RELEASE);
 }
@@ -504,6 +505,9 @@ u32 phys_wipes_refused_for_test(void) { return g_wipes.refused; }
 u32 phys_wipes_spare_for_test(void) { return g_wipes.spare; }
 u32 phys_wipes_loose_for_test(void) { return g_wipes.loose; }
 u32 phys_wipes_freed_for_test(void) { return g_wipes.freed; }
+u32 phys_wipes_cleared_for_test(void) { return g_wipes.cleared; }
+u32 phys_wipes_clean_for_test(void) { return g_wipes.clean; }
+u32 phys_wipes_said_for_test(void) { return g_wipes.said; }
 static bool wipes_watched(void) {
     const struct Thread *t = current_thread();
     return t && t == __atomic_load_n(&g_wipes.who, __ATOMIC_ACQUIRE);
@@ -522,22 +526,60 @@ static void spare_seen(u32 n) {
     if (!step_is_on() || current_thread()->preempt_count != 1u) g_wipes.loose += n;
 }
 static void freed_seen(u32 n) { if (wipes_watched()) g_wipes.freed += n; }
+static void said_seen(size_t n) { if (wipes_watched()) g_wipes.said += (u32)n; }
+static void zeroed_seen(size_t cleared, size_t clean) {
+    if (!wipes_watched()) return;
+    g_wipes.cleared += (u32)cleared;
+    g_wipes.clean   += (u32)clean;
+}
+// While the suite runs, and for good with the boot's word for it, no page is taken at its word.
+static bool g_clean_doubted;
+void phys_doubt_clean_for_test(bool on) { __atomic_store_n(&g_clean_doubted, on, __ATOMIC_RELAXED); }
+bool phys_page_is_zero_for_test(const struct page *p) {
+    const u64 *w = pa_to_kva(page_to_pa(p));
+    u64 any = 0;
+    for (size_t i = 0; i < PAGE_SIZE / 8u; i++) any |= w[i];
+    return any == 0;
+}
+static void clean_believed(const struct page *p) {
+    if (__atomic_load_n(&g_clean_doubted, __ATOMIC_RELAXED) && !phys_page_is_zero_for_test(p))
+        extinction("a page that says it is clean is not");
+}
 #else
 static inline void wipe_seen(size_t n) { (void)n; }
 static inline void spare_seen(u32 n) { (void)n; }
 static inline void freed_seen(u32 n) { (void)n; }
+static inline void said_seen(size_t n) { (void)n; }
+static inline void zeroed_seen(size_t cleared, size_t clean) { (void)cleared; (void)clean; }
+static inline void clean_believed(const struct page *p) { (void)p; }
 #endif
 
 void capacity_spare_taken(void) {
     if (!step_is_on()) extinction("spare pages are taken off outside a step");
 }
 
+static bool is_clean(const struct page *p) { return (p->flags & PG_CLEAN) != 0u; }
+
+// Wiped as it comes back, a page is not cleared once more for the next who asks for zeros. It says
+// so for as long as nobody has it: here the word is taken off before anybody writes.
 void pages_zero(struct page *p, size_t n) {
-    pages_wipe(p, n);
+    size_t clean = 0;
+    for (size_t at = 0; at < n;) {
+        size_t to = at;
+        while (to < n && !is_clean(p + to)) to++;
+        if (to != at) pages_wipe(p + at, to - at);
+        for (; to < n && is_clean(p + to); to++, clean++) {
+            clean_believed(p + to);
+            p[to].flags &= ~PG_CLEAN;
+        }
+        at = to;
+    }
+    zeroed_seen(n - clean, clean);
 
     // Drained into the inner-shareable domain before the caller has the pages:
     // another CPU may map one at another VA (a user page fault installs the PTE
-    // there) and must not read what was in it before.
+    // there) and must not read what was in it before. Also when none had to be
+    // cleared: then the zeros are the stores of the CPU that freed the page.
     __asm__ __volatile__("dsb ish" ::: "memory");
 }
 
@@ -553,7 +595,10 @@ struct page *alloc_pages(unsigned order, unsigned flags) {
     if (!p && order <= MAX_ORDER && !(flags & KP_NOWAIT)) p = mag_alloc_last(order);
     if (!p) return NULL;
 
-    if (flags & KP_ZERO) pages_zero(p, (size_t)1 << order);
+    const size_t n = (size_t)1 << order;
+    if (flags & KP_ZERO) pages_zero(p, n);
+    else if (!(flags & KP_ZERO_LATER))
+        for (size_t i = 0; i < n; i++) p[i].flags &= ~PG_CLEAN;
     return p;
 }
 
@@ -751,28 +796,42 @@ static bool order_is_sound(unsigned order) {
     extinction("free_pages: order > MAX_ORDER (corrupted page metadata?)");
 }
 
+// What free_pages writes to a block, and the one place where a page comes to say that it is clean.
+// Whoever has a page has it without that word, so one that says it here is free already, or its
+// owner said KP_ZERO_LATER and left it out.
+static void pages_leave(struct page *p, size_t n, bool clean) {
+    pages_wipe(p, n);
+    for (size_t i = 0; i < n; i++) {
+        if (is_clean(p + i)) extinction("a page comes back that nobody has, or that was never zeroed");
+        if (clean) p[i].flags |= PG_CLEAN;
+    }
+    if (clean) said_seen(n);
+}
+
 // Wiped while whoever had it still pays for it, so that the pool has no room for the next before
 // this is done. No barrier: the block becomes free under a lock, and its next owner took that.
 void free_pages(struct page *p, unsigned order) {
     if (!p) return;
     if (!order_is_sound(order)) return;
     wipe_seen((size_t)1 << order);
-    pages_wipe(p, (size_t)1 << order);
+    pages_leave(p, (size_t)1 << order, true);
     free_pages_unwritten(p, order);
 }
 
-void free_pages_in_turns(struct page *p, unsigned order) {
+static void leave_in_turns(struct page *p, unsigned order, bool clean) {
     if (!p) return;
     if (!order_is_sound(order)) return;
     wipe_seen((size_t)1 << order);
     const size_t whole = (size_t)1 << order;
     for (size_t at = 0; at < whole; at += SCHED_LOOP_STRIDE) {
         const size_t n = whole - at < SCHED_LOOP_STRIDE ? whole - at : SCHED_LOOP_STRIDE;
-        pages_wipe(p + at, n);
+        pages_leave(p + at, n, clean);
         sched_loop_offer(at + n - 1);
     }
     free_pages_unwritten(p, order);
 }
+void free_pages_in_turns(struct page *p, unsigned order) { leave_in_turns(p, order, true); }
+void free_device_pages(struct page *p, unsigned order) { leave_in_turns(p, order, false); }
 
 void free_pages_unwritten(struct page *p, unsigned order) {
     if (!p) return;

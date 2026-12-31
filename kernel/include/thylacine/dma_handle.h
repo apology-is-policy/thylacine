@@ -200,6 +200,7 @@ struct KObj_DMA {
     // nobody again; `told` is who was the first that could send one there.
     bool          uncached;
     bool          aside;
+    bool          addressed;   // a device was told where it is, so its pages do not say that they are clean when they are free (mm/phys.h, free_device_pages)
     char          told[32];
     struct retain_unit *retain;   // the claims of whoever can keep it alive (retain.h)
 };

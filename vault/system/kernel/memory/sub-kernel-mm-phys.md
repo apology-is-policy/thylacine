@@ -39,9 +39,12 @@ table lists it as a trigger surface in its own right.
   order > `MAX_ORDER` = 18). Magazine first (a single page, order 0, only),
   buddy fallback, and before a refusal one last try with every CPU's
   magazines back in the buddy, unless the caller said `KP_NOWAIT`: it can
-  do without. `KP_ZERO` zeroes via the direct map and then
+  do without. `KP_ZERO` zeroes via the direct map what is not clean
+  (`PG_CLEAN`, below) and then
   `dsb ish` (F5) so a second CPU mapping the same PA through a
-  different VA sees zeroes. No flag asks for memory that a device can reach:
+  different VA sees zeroes. `KP_ZERO_LATER` is for a caller that zeroes the
+  block itself, in pieces, by `pages_zero`, and writes to none of it before
+  that (`burrow_create_anon`): the pages go on saying what they are. No flag asks for memory that a device can reach:
   `KP_DMA` promised it, nobody read it, and it is gone (2026-12-28). Pages come
   from anywhere below 16 GiB behind the first bank. Where a board's devices do
   not reach all of it, a driver's buffers do not come from here at all, but
@@ -64,6 +67,8 @@ table lists it as a trigger surface in its own right.
   page returns its user-pool charge here first (B-1a'; below).
 - `free_pages_in_turns(p, order)` — the same for a large block and a caller that holds no
   spin lock: 256 pages at a time, the CPU offered in between ([[sub-kernel-sched]]).
+- `free_device_pages(p, order)` — the same for a block whose address a device was told: wiped, and it does
+  not say that it is clean. A KObj_DMA that `kobj_dma_tell` has marked, the kernel's own virtqueues and its RNG's page.
 - `free_pages_unwritten(p, order)` — without the wipe, for a block that has had nothing but
   zeros written to it since it was allocated. Three callers: an eager Burrow whose maker is
   to die half way, a kernel stack that could not be made whole, and a Larder table that is
@@ -328,8 +333,29 @@ Witnesses: `phys.what_comes_back_is_wiped` (every way back, by a mark in each wo
 `phys.a_wipe_is_exact` (both means, and nothing beside the pages asked for),
 `long_loops.a_block_is_wiped` (the CPU is offered). `phys_wipes_watch_for_test` counts, for one thread, the
 pages that its frees wiped and the most spin locks it held at one: none for a refused attach of 256 MiB
-(`long_loops.a_refused_attach_is_wiped_unlocked`), one for a reclaim. The allocation still zeroes for `KP_ZERO`: a block
-that was never given out is as the board left it, and no mark says which one that is.
+(`long_loops.a_refused_attach_is_wiped_unlocked`), one for a reclaim.
+
+**A clean page is not cleared again** (`PG_CLEAN`; the third point of the same vote, for when the cost is felt). At first the allocation cleared for
+`KP_ZERO` whatever it gave, so memory that comes and goes was cleared twice. On a Raspberry Pi with 25 pictures of 1 MB a second that
+was 6.4 GB in 30 s, 3.65 s of processor time, and with the wipe 18 to 20 % fewer pictures (S29-827).
+The bit is a page's own and not its block's. It says: this page holds nothing but zeros. `pages_leave` sets it on every page
+behind its wipe, and that is the one place. The buddy and the magazines change a page's state by `page_becomes`,
+which leaves the bit as it is, so a split and a merge decide nothing and a clean page keeps its word beside one that is not.
+A buffer whose address a device was told does not say it (`free_device_pages`): the kernel stops a device when its driver dies, and
+not when the driver lets one buffer go, so a write that comes late can land in a page that is free. Before the bit the clearing at the next
+allocation hid every such write that came before it. It still does, for those pages.
+It goes before anybody writes: `alloc_pages` takes it off every page that it gives out, or for `KP_ZERO_LATER` `pages_zero` does.
+A frame of the board has never been wiped, so none says it at the start (`buddy_zone_init`), and `free_pages_unwritten` sets nothing, for its
+caller may have had the block without asking for zeros. With the bit wrong one program reads another's memory. So while the kernel's suite
+runs each page that says it is clean is read through before that is believed, and a lie stops the machine (`phys_doubt_clean_for_test`). Behind
+the suite the reading would cost what the bit saves, and there the drivers and the programs begin: `THYLACINE_DOUBT_CLEAN=1` with
+`tools/run-vm.sh` keeps it on for the whole run, for a gate that asks whether anybody writes to memory that is free. In every kernel a page
+that comes back and still says that it is clean stops the machine: it is free already, or whoever took it for `KP_ZERO_LATER` left it out.
+Witnesses: `phys.a_page_keeps_its_word_through_blocks` (a zone of its own, 16 pages, any order of splits and merges),
+`phys.a_clean_page_is_not_cleared_again` (each way back, and the block that somebody had without zeros),
+`phys.a_block_in_pieces_is_not_cleared_again` (and a program's memory, which is taken so), `phys.what_a_device_knows_is_never_clean`,
+`phys.whoever_says_it_is_clean_is` (near the end of the suite every such page of the machine is read), `phys.a_doubt_sees_the_last_word`; that a CPU's
+magazine keeps it, `tools/test-magazines.py`; that no frame of a board says it, `tools/test-ram-trees.py`.
 
 **Kernel data that a user pays for.** `alloc_user_bytes(sponsor, bytes, flags, at_hand, exempt)`
 and `free_user_bytes` give a block of the pool by its size in bytes and its address in the direct
@@ -358,7 +384,7 @@ the banks' ([[sub-kernel-fwscreen]]).
 the array scales with RAM — 24 MiB at 2 GiB — so silent growth is a
 BSS tax): `next`/`prev` (free-list), `order`, `flags`
 (`PG_FREE`/`PG_RESERVED`/`PG_KERNEL`/`PG_SLAB`/`PG_USER` — the last on
-a user allocation's HEAD page, B-1a'), `refcount`,
+a user allocation's HEAD page, B-1a'; `PG_CLEAN` alone is of every page of a block), `refcount`,
 **`cow_share`**, plus the two SLUB fields (`slab_freelist`,
 `slab_cache` — valid only under `PG_SLAB`).
 
@@ -408,7 +434,7 @@ Burrow slot. The distinction matters because a field the allocator
 `refcount` became the trap above — **"a field whose name states a
 contract nothing keeps."**
 
-Magazine pages in the stack carry `flags = 0` — deliberately NOT
+Magazine pages in the stack carry no flag but `PG_CLEAN` — deliberately NOT
 `PG_FREE` (magazine ownership is not free-list membership).
 
 ## Concurrency
@@ -467,7 +493,7 @@ panics on OOM), order > MAX_ORDER at alloc.
 
 Hot path is a masked stack pop (~a dozen instructions); miss cost is
 8 buddy-lock round-trips (the seam); `KP_ZERO` is the dominant cost
-of a zeroed alloc (page-sized store loop + one `dsb ish`).
+of a zeroed alloc whose pages are not clean (page-sized store loop + one `dsb ish`).
 
 The wipe of what comes back costs a small Go build 0.9 % (216 ms without, 218 ms with it; 95 % of
 resamples 0.0 to +1.6), and ten builds in a row 1.5 % (+0.1 to +3.0): eight runs in turn of two kernels
@@ -763,6 +789,11 @@ it charged -- the loosening one); that no path splits or coalesces a
 `PG_USER` block while allocated; that `alloc_pages` hands over a clear
 `PG_USER` (a stale tag on a recycled page would return a charge nobody
 made); and that the exempt path only ever ADDS to the count.
+
+`PG_CLEAN`'s questions: that nothing but `pages_leave` sets it, behind the wipe and for the pages wiped; that a new way out of the
+allocator takes it off all pages of the block and not off its head; that whoever says `KP_ZERO_LATER` writes nothing before `pages_zero`
+has been over it, on its way out too; that no path writes to memory that is free (a device behind its buffer's end, which the clearing at the
+next allocation used to hide); and that a flag set with `=` on a page that is free is `page_becomes`; and that whoever gives a device an address has its pages freed by `free_device_pages`.
 
 ## Seams
 

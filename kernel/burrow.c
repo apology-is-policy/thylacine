@@ -181,7 +181,7 @@ struct Burrow *burrow_create_anon(size_t size, bool exempt) {
     size_t page_count = (size + PAGE_SIZE - 1) / PAGE_SIZE;
     unsigned order = order_for_pages(page_count);
 
-    struct page *pages = alloc_user_pages(order, 0, exempt);
+    struct page *pages = alloc_user_pages(order, KP_ZERO_LATER, exempt);
     if (!pages) {
         kmem_cache_free(g_vmo_cache, v);
         return NULL;
