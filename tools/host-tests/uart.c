@@ -10,6 +10,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -861,7 +862,9 @@ int main(void) {
         const pid_t child = fork();
         if (child < 0) return 2;
         if (child == 0) {
-            alarm(8);
+            // Of its own CPU time: how busy the machine is says nothing about the driver.
+            const struct rlimit cpu = { .rlim_cur = 8, .rlim_max = 9 };
+            if (setrlimit(RLIMIT_CPU, &cpu) != 0) _exit(2);
             d.kind = kind;
             d.character = CHARACTER_NS;
             d.now = 5 * MS;
@@ -876,7 +879,7 @@ int main(void) {
         }
         int status = 0;
         waitpid(child, &status, 0);
-        if (WIFSIGNALED(status)) printf("FAIL %s %s: %s\n", of, cases[n].name, WTERMSIG(status) == SIGALRM ? "it does not end" : "it was killed");
+        if (WIFSIGNALED(status)) printf("FAIL %s %s: %s\n", of, cases[n].name, WTERMSIG(status) == SIGXCPU ? "it does not end" : "it was killed");
         else if (WEXITSTATUS(status) > 1) printf("FAIL %s %s: it ends with %d\n", of, cases[n].name, WEXITSTATUS(status));
         bad += status != 0;
     }

@@ -19,6 +19,7 @@
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
 #include <thylacine/spoor.h>
+#include <thylacine/srvconn.h>
 #include <thylacine/stalk.h>
 #include <thylacine/syscall.h>
 #include <thylacine/territory.h>
@@ -48,11 +49,14 @@ static struct Spoor *sr_dir(struct Proc *p, const char *path4, int how) {
 static struct Spoor *sr_bin(struct Proc *p) { return sr_dir(p, "/bin", STALK_OPEN); }
 
 // /bin/hello, held before its first instruction; `root` NULL with root_set: none.
-static int sr_spawn(const char *cwd, u32 cwd_len, bool root_set, struct Spoor *root) {
+static int sr_spawn_as(const char *cwd, u32 cwd_len, bool root_set, struct Spoor *root, bool confined) {
     return sys_spawn_full_argv_env_for_proc(current_thread()->proc,
             "/bin/hello", 10, NULL, 0u, 0u, NULL, 0u, CAP_NONE, 0u,
             false, 0u, 0u, NULL, 0u, NULL, 0u, 0u, SPAWN_DEBUG_HELD,
-            cwd, cwd_len, 0u, false, NULL, 0u, NULL, root_set, root, NULL);
+            cwd, cwd_len, 0u, false, NULL, 0u, NULL, root_set, root, confined, NULL);
+}
+static int sr_spawn(const char *cwd, u32 cwd_len, bool root_set, struct Spoor *root) {
+    return sr_spawn_as(cwd, cwd_len, root_set, root, false);
 }
 
 // Lets a held child run and reaps it. Its exit status, or -1; one that does not end
@@ -384,9 +388,9 @@ void test_spawn_root_no_path_resolves(void) {
 
 struct sr_life {
     struct Proc  *launcher;
-    int           pid[2];           // confined, plain
-    volatile bool settled[2];       // saw its launcher gone, or was told to die
-    volatile bool told[2];
+    int           pid[3];           // confined, plain, confined with a root
+    volatile bool settled[3];       // saw its launcher gone, or was told to die
+    volatile bool told[3];
 };
 static struct sr_life g_sr_life;
 static const struct proc_birth sr_bare = { .root_set = true };
@@ -412,6 +416,10 @@ static void sr_launcher(void *arg) {
     g_sr_life.launcher = current_thread()->proc;
     g_sr_life.pid[0] = rfork_spawn_under(RFPROC, sr_orphan, (void *)0, CAP_NONE, &sr_bare);
     g_sr_life.pid[1] = rfork(RFPROC, sr_orphan, (void *)1);
+    struct Spoor *dir = sr_dir(g_sr_life.launcher, "/srv", STALK_WALK);
+    const struct proc_birth rooted = { .root_set = true, .root = dir, .confined = true };
+    g_sr_life.pid[2] = dir ? rfork_spawn_under(RFPROC, sr_orphan, (void *)2, CAP_NONE, &rooted) : -1;
+    if (dir) spoor_clunk(dir);
     exits("ok");
 }
 static bool sr_reaped(int pid) {
@@ -426,9 +434,10 @@ void test_spawn_root_ends_with_its_parent(void) {
     int  lpid = rfork(RFPROC, sr_launcher, NULL), st = -1;
     bool left = lpid > 0 && wait_pid_for(lpid, 0, &st) == lpid;
     bool a = left && sr_reaped(g_sr_life.pid[0]), b = left && sr_reaped(g_sr_life.pid[1]);
-    TEST_ASSERT(left && a && b, "a parent that left, and its two children after it");
-    TEST_ASSERT(g_sr_life.settled[0] && g_sr_life.settled[1], "each saw what became of it");
-    TEST_ASSERT(g_sr_life.told[0], "the confined one is ended");
+    bool c = left && sr_reaped(g_sr_life.pid[2]);
+    TEST_ASSERT(left && a && b && c, "a parent that left, and its three children after it");
+    TEST_ASSERT(g_sr_life.settled[0] && g_sr_life.settled[1] && g_sr_life.settled[2], "each saw what became of it");
+    TEST_ASSERT(g_sr_life.told[0] && g_sr_life.told[2], "the confined one is ended, with a root as without");
     TEST_ASSERT(!g_sr_life.told[1], "control: the plain one goes on under another parent");
 }
 
@@ -571,6 +580,77 @@ void test_spawn_root_no_server_of_its_own(void) {
     TEST_EXPECT_EQ(g_sr_attach[1][1], (s64)-T_E_ACCES, "nor over a connection");
 }
 
+// A session by its name: the open of a 9P service, which the kernel answers with a handshake.
+// And a service of bytes, which starts none.
+static volatile s64 g_sr_dial[2], g_sr_bytes[2];
+static volatile u64 g_sr_made[2];
+static void sr_dial(void *arg) {
+    bool confined = (uintptr_t)arg != 0;
+    struct Proc *self = current_thread()->proc;
+    struct Spoor *srv = devsrv_attach_registry(srv_boot_registry());
+    if (!srv) exits("fixture");
+    self->caps |= CAP_TCB_DIAL;      // the service of bytes asks for it
+    if (confined) proc_confine(self);
+    int e = 0;
+    const u64 made = srvconn_total_created();
+    struct Spoor *q = stalk_err(self, srv, "sr-9p", 5, STALK_OPEN, 0, &e);
+    g_sr_dial[confined] = q ? 0 : -(s64)e;
+    g_sr_made[confined] = srvconn_total_created() - made;
+    if (q) spoor_clunk(q);
+    q = stalk_err(self, srv, "sr-bytes", 8, STALK_OPEN, 0, &e);
+    g_sr_bytes[confined] = q ? 0 : -(s64)e;
+    if (q) spoor_clunk(q);
+    spoor_clunk(srv);
+    exits("ok");
+}
+void test_spawn_root_no_session_by_name(void) {
+    srv_registry_reset();
+    struct Proc *poster = proc_alloc();
+    struct Spoor *srv = devsrv_attach_registry(srv_boot_registry());
+    if (poster) proc_mark_may_post_service(poster);
+    int  h = poster && srv ? devsrv_post_listener(poster, srv, "sr-9p", 5, SRV_MODE_9P, false, false, false) : -1;
+    int  hb = h >= 0 ? devsrv_post_listener(poster, srv, "sr-bytes", 8, SRV_MODE_BYTE, false, false, false) : -1;
+    struct SrvService *svc = hb >= 0 ? srv_lookup_in(srv_boot_registry(), "sr-9p", 5) : NULL;
+    const u64 conns = srvconn_total_created() - srvconn_total_freed();
+    bool ran[2] = { false, false };
+    int  seen[2] = { -1, -1 };
+    for (u32 i = 0; i < 2 && svc; i++) {
+        g_sr_dial[i] = g_sr_bytes[i] = -7777;
+        int st = -1, pid = rfork(RFPROC, sr_dial, (void *)(uintptr_t)i);
+        // Its server hangs up on whoever comes, or the caller would wait for an answer.
+        struct test_limit end = test_limit(SR_BUDGET_NS);
+        int got = 0;
+        seen[i] = 0;
+        while (pid > 0 && got == 0 && test_limit_left(&end)) {
+            if (srv_backlog_depth(svc) > 0) {
+                struct SrvConn *cn = srv_accept_blocking(svc, proc_stripes(poster));
+                seen[i]++;
+                if (cn) { srvconn_teardown(cn); srvconn_unref(cn); }
+            }
+            got = wait_pid_for(pid, WAIT_WNOHANG, &st);
+            if (got == 0) sched();
+        }
+        ran[i] = pid > 0 && got == pid && st == 0;
+    }
+    if (srv) spoor_clunk(srv);
+    if (poster) {
+        srv_proc_exit_notify(poster);
+        poster->state = PROC_STATE_ZOMBIE;
+        proc_free(poster);
+    }
+    srv_registry_reset();
+    const u64 left = srvconn_total_created() - srvconn_total_freed();
+    TEST_ASSERT(svc && ran[0] && ran[1], "both ran");
+    TEST_EXPECT_EQ(seen[0], 1, "control: a plain one comes to the server");
+    TEST_EXPECT_EQ(g_sr_made[0], 1ull, "control: over a connection made for it");
+    TEST_ASSERT(g_sr_dial[0] < 0 && g_sr_dial[0] != -T_E_ACCES, "control: which hangs up on it");
+    TEST_EXPECT_EQ(g_sr_dial[1], (s64)-T_E_ACCES, "a confined one is refused");
+    TEST_EXPECT_EQ(seen[1], 0, "and its server never hears of it");
+    TEST_EXPECT_EQ(g_sr_made[1], 0ull, "nor is a connection made");
+    TEST_ASSERT(g_sr_bytes[0] == 0 && g_sr_bytes[1] == 0, "each opens a service of bytes");
+    TEST_EXPECT_EQ(left, conns, "and no connection is left");
+}
+
 static volatile bool g_sr_go;
 static void sr_wait_go(void *arg) {
     (void)arg;
@@ -633,9 +713,9 @@ void test_spawn_root_no_code(void) {
 // The record's tail.
 // =============================================================================
 
-#define SR_TAILS 14
+#define SR_TAILS 17
 static volatile s64 g_sr_tail[SR_TAILS];
-static volatile bool g_sr_all_ok, g_sr_none_ok, g_sr_childless;
+static volatile bool g_sr_all_ok, g_sr_none_ok, g_sr_conf_ok, g_sr_childless;
 
 // Writes the record and `n` words of tails so that the record starts at `at`.
 static s64 sr_record(u64 at, u64 name, u32 ext, const u64 *tails, u32 n, u32 debug) {
@@ -669,8 +749,12 @@ static void sr_tails(void *arg) {
     u64 t[8];
     volatile s64 *r = g_sr_tail;
 
-    t[0] = sr_root_tail(0, 2);
+    t[0] = sr_root_tail(0, SPAWN_ROOT_FLAGS_ALL + 1u);
     r[0] = sr_record(at, name, SPAWN_EXT_ROOT, t, 1, 0);
+    t[0] = sr_root_tail(0, SPAWN_ROOT_NONE | SPAWN_ROOT_CONFINED);
+    r[14] = sr_record(at, name, SPAWN_EXT_ROOT, t, 1, 0);
+    t[0] = sr_root_tail(900, SPAWN_ROOT_CONFINED);
+    r[15] = sr_record(at, name, SPAWN_EXT_ROOT, t, 1, 0);
     t[0] = sr_root_tail((u32)dir, SPAWN_ROOT_NONE);
     r[1] = sr_record(at, name, SPAWN_EXT_ROOT, t, 1, 0);
     t[0] = sr_root_tail(900, 0);
@@ -718,12 +802,17 @@ static void sr_tails(void *arg) {
     c = r[12] > 0 ? proc_find_by_pid((int)r[12]) : NULL;
     sr_look(c, &n);
     g_sr_none_ok = c && n.root == NULL && n.mounts == 0 && sr_finish((int)r[12]) == 0;
+    t[0] = sr_root_tail((u32)dir, SPAWN_ROOT_CONFINED);
+    r[16] = sr_record(at, name, SPAWN_EXT_ROOT, t, 1, SPAWN_DEBUG_HELD);
+    c = r[16] > 0 ? proc_find_by_pid((int)r[16]) : NULL;
+    sr_look(c, &n);
+    g_sr_conf_ok = c && proc_confined(c) && n.root && n.qid == bin->qid.path && sr_finish((int)r[16]) == 0;
     exits("ok");
 }
 
 void test_spawn_root_the_tail(void) {
     for (int i = 0; i < SR_TAILS; i++) g_sr_tail[i] = -7777;
-    g_sr_all_ok = g_sr_none_ok = g_sr_childless = false;
+    g_sr_all_ok = g_sr_none_ok = g_sr_conf_ok = g_sr_childless = false;
     int pid = rfork(RFPROC, sr_tails, NULL);
     int status = -1;
     int got = pid > 0 ? wait_pid(&status) : -1;
@@ -731,6 +820,8 @@ void test_spawn_root_the_tail(void) {
     TEST_ASSERT(pid > 0 && got == pid && status == 0, "the child ran its calls");
     TEST_ASSERT(r[0] == -1 && r[9] == -1, "a flag, or a tail, that nobody knows");
     TEST_EXPECT_EQ(r[1], (s64)-T_E_INVAL, "a directory together with none");
+    TEST_EXPECT_EQ(r[14], (s64)-T_E_INVAL, "none, and confined with one");
+    TEST_EXPECT_EQ(r[15], (s64)-T_E_BADF, "confined, with no such handle");
     TEST_ASSERT(r[2] == -T_E_BADF && r[3] == -T_E_BADF, "no such handle");
     TEST_ASSERT(r[4] == -T_E_NOTDIR && r[13] == -T_E_NOTDIR, "a file is no root, nor is a pipe");
     TEST_ASSERT(r[5] == -T_E_BADF && r[6] == -T_E_BADF, "nor a directory it may not read, nor an account");
@@ -739,6 +830,7 @@ void test_spawn_root_the_tail(void) {
     TEST_ASSERT(g_sr_childless, "no refusal left a child");
     TEST_ASSERT(r[10] > 0 && g_sr_all_ok && r[11] == 0, "after the other tails it is read at its place");
     TEST_ASSERT(r[12] > 0 && g_sr_none_ok, "and none is none");
+    TEST_ASSERT(r[16] > 0 && g_sr_conf_ok, "and a confined child has the directory it was given");
 }
 
 // A server that, as 9P's do, lets nobody walk from an open file. Its directory 1 has one
@@ -832,6 +924,58 @@ void test_spawn_root_an_open_directory(void) {
     TEST_EXPECT_EQ(g_st_leg[2], (s64)-T_E_NOENT, "control: and not what is not");
     TEST_EXPECT_EQ(g_st_leg[3], (s64)0, "and runs");
     TEST_EXPECT_EQ(g_st_leg[4], (s64)-T_E_INVAL, "a server that would not have it: no child, and its reason");
+}
+
+// SYS_CHROOT and SYS_PIVOT_ROOT with the same directory: what was opened to walk from is
+// taken as it is, what is open for reading in its unopened form.
+static volatile s64 g_sn_leg[13];
+static void sn_child(void *arg) {
+    (void)arg;
+    struct Proc *self = current_thread()->proc;
+    hidx_t dir;
+    u64    u;
+    static struct sr_ns n;
+    struct Spoor *open = st_fixture(self, &dir, &u), *base = spoor_alloc(&g_st_dev);
+    if (!base) exits("fixture");
+    base->qid = (struct Qid){ .path = 3, .type = QTDIR };
+    hidx_t to_walk = handle_alloc(self, KOBJ_SPOOR, RIGHT_READ, base);
+    if (to_walk <= 0) exits("fixture");
+    for (int pivot = 0; pivot < 2; pivot++) {
+        volatile s64 *r = &g_sn_leg[pivot * 5];
+        r[0] = sys_new_root_for_proc(self, (u64)to_walk, pivot);
+        sr_look(self, &n);
+        r[1] = n.root == base;
+        g_st_no_open_clone = true;
+        r[2] = sys_new_root_for_proc(self, (u64)dir, pivot);
+        g_st_no_open_clone = false;
+        sr_look(self, &n);
+        r[2] = r[2] == -1 && n.root == base;
+        r[3] = sys_new_root_for_proc(self, (u64)dir, pivot);
+        r[4] = sr_stat(self, "/here");
+    }
+    g_sn_leg[10] = open->ref == 1 && base->ref == 1;    // the table's
+    territory_drop_root(self->territory);
+    g_sn_leg[11] = sys_new_root_for_proc(self, (u64)dir, true);
+    g_sn_leg[12] = sys_new_root_for_proc(self, (u64)dir, false);
+    exits("ok");
+}
+
+void test_spawn_root_a_new_root(void) {
+    for (int i = 0; i < 13; i++) g_sn_leg[i] = -7777;
+    int pid = rfork(RFPROC, sn_child, NULL);
+    int status = -1;
+    int got = pid > 0 ? wait_pid(&status) : -1;
+    TEST_ASSERT(pid > 0 && got == pid && status == 0, "the child ran its calls");
+    for (int i = 0; i < 10; i += 5) {
+        volatile s64 *r = &g_sn_leg[i];
+        TEST_ASSERT(r[0] == 0 && r[1] == 1, "one that was opened to walk from is the root itself");
+        TEST_EXPECT_EQ(r[2], (s64)1, "a server that would not have it: refused, and the root stays");
+        TEST_EXPECT_EQ(r[3], (s64)0, "one that is open for reading is taken");
+        TEST_EXPECT_EQ(r[4], (s64)0, "and what is in it is found");
+    }
+    TEST_EXPECT_EQ(g_sn_leg[10], (s64)1, "no call kept what it was given");
+    TEST_EXPECT_EQ(g_sn_leg[11], (s64)-1, "a pivot exchanges a root and makes none");
+    TEST_EXPECT_EQ(g_sn_leg[12], (s64)0, "which a chroot does");
 }
 
 // The root is the directory itself and nothing that a lookup of it would add: no search
@@ -942,6 +1086,114 @@ void test_spawn_root_a_union(void) {
     TEST_EXPECT_EQ(g_su_leg[3], (s64)0, "from it the first member's names resolve");
     TEST_EXPECT_EQ(g_su_leg[4], (s64)0, "and the second's");
     TEST_EXPECT_EQ(g_su_leg[5], (s64)-T_E_NOENT, "control: and not the covered directory's");
+}
+
+// A confined child with a root. It has the names of that root and the mounts there, and all
+// else is as for one without: no code, no child, no console, no session, no terminal. Then the
+// same of a child with the same root that is not confined.
+enum { CR_STAT, CR_MOUNTED, CR_OUTSIDE, CR_OPEN, CR_READ, CR_CODE, CR_SPAWN, CR_CHILD, CR_PUTS, CR_ATTACH, CR_TTY, CR_N };
+static volatile s64 g_cr_leg[2][CR_N];
+static void cr_child(void *arg) {
+    volatile s64 *r = g_cr_leg[(uintptr_t)arg];
+    struct Proc *self = current_thread()->proc;
+    s64 u = sys_burrow_attach_for_proc(self, PAGE_SIZE);
+    if (u <= 0 || !sr_put((u64)u, "/libc.so/bin/hello")) exits("fixture");
+    const u64 lib = (u64)u, out = (u64)u + 8, own = (u64)u + 12, scratch = (u64)u + 512;
+    r[CR_STAT]    = sr_call(SYS_STAT, own, 6, scratch, 0, 0, 0);
+    r[CR_MOUNTED] = sr_call(SYS_STAT, lib, 8, scratch, 0, 0, 0);
+    r[CR_OUTSIDE] = sr_call(SYS_STAT, out, 10, scratch, 0, 0, 0);
+    r[CR_OPEN]    = sr_call(SYS_OPEN, SYS_WALK_OPEN_FROM_ROOT, own, 6, 0, 0, 0);
+    const u64 f = (u64)r[CR_OPEN], rx = BURROW_PROT_READ | BURROW_PROT_EXEC;
+    r[CR_READ]    = sr_call(SYS_BURROW_MAP_FILE, f, 0, PAGE_SIZE, BURROW_PROT_READ, 0, 0);
+    r[CR_CODE]    = sr_call(SYS_BURROW_MAP_FILE, f, 0, PAGE_SIZE, rx, 0, 0);
+    struct sys_spawn_args a = { .name_va = own, .name_len = 6 };
+    r[CR_SPAWN]   = uaccess_copy_out(scratch, &a, sizeof(a)) != 0 ? -7777
+                  : sr_call(SYS_SPAWN_FULL_ARGV, scratch, 0, 0, 0, 0, 0);
+    if (r[CR_SPAWN] > 0) { int st; (void)wait_pid_for((int)r[CR_SPAWN], 0, &st); }
+    r[CR_CHILD]   = sr_child();
+    r[CR_PUTS]    = sr_console();
+    r[CR_ATTACH]  = sr_call(SYS_ATTACH_9P, 900, 900, own, 1, 0, 0);
+    r[CR_TTY]     = sr_call(SYS_TTY_ACQUIRE, 900, 0, 0, 0, 0, 0);
+    exits("ok");
+}
+
+void test_spawn_root_confined_with_a_root(void) {
+    struct Proc *self = current_thread()->proc;
+    // /lib before /bin's own files, by a mount on the directory that is the root.
+    struct Spoor *lib = sr_dir(self, "/lib", STALK_WALK), *bin = sr_dir(self, "/bin", STALK_MOUNT);
+    int mounted = lib && bin ? mount(self->territory, lib, bin, MBEFORE) : -9;
+    bool ran[2] = { false, false };
+    for (u32 k = 0; k < 2 && mounted == 0; k++) {
+        for (int i = 0; i < CR_N; i++) g_cr_leg[k][i] = -7777;
+        const struct proc_birth birth = { .root_set = true, .root = bin, .confined = k == 0 };
+        int st = -1, pid = rfork_spawn_under(RFPROC, cr_child, (void *)(uintptr_t)k, CAP_NONE, &birth);
+        ran[k] = pid > 0 && wait_pid_for(pid, 0, &st) == pid && st == 0;
+    }
+    int undone = mounted == 0 ? unmount(self->territory, bin) : -1;
+    if (lib) spoor_clunk(lib);
+    if (bin) spoor_clunk(bin);
+    TEST_ASSERT(mounted == 0 && undone == 0 && ran[0] && ran[1], "both ran");
+    for (int k = 0; k < 2; k++) {
+        volatile s64 *r = g_cr_leg[k];
+        TEST_ASSERT(r[CR_STAT] == 0 && r[CR_MOUNTED] == 0, "it has the root's names, and those mounted there");
+        TEST_EXPECT_EQ(r[CR_OUTSIDE], (s64)-T_E_NOENT, "and none of its spawner's");
+        TEST_ASSERT(r[CR_OPEN] >= 0 && r[CR_READ] > 0, "it opens and maps a file, to read");
+    }
+    for (int i = CR_CODE; i < CR_N; i++) {
+        TEST_EXPECT_EQ(g_cr_leg[0][i], (s64)-T_E_ACCES, "confined, it gets no code, child, console, session or terminal");
+        TEST_ASSERT(g_cr_leg[1][i] != -T_E_ACCES && g_cr_leg[1][i] != -7777, "control: that is not why the other is refused");
+    }
+    TEST_ASSERT(g_cr_leg[1][CR_CODE] >= 0 && g_cr_leg[1][CR_SPAWN] > 0, "control: which gets code, and starts a program");
+}
+
+// A child whose root is a joined directory that was mounted elsewhere: [/bin, /lib itself] on
+// /srv, then what is left of it when /bin has gone, while /lib is still both.
+void test_spawn_root_a_joined_root(void) {
+    struct Proc *self = current_thread()->proc;
+    static struct sr_ns n;
+    struct Spoor *bin = sr_dir(self, "/bin", STALK_WALK), *lib = sr_dir(self, "/lib", STALK_MOUNT);
+    struct Spoor *srv = sr_dir(self, "/srv", STALK_MOUNT);
+    int  before = territory_nmounts(self->territory);
+    bool base = bin && lib && srv && mount(self->territory, bin, lib, MBEFORE) == 0;
+    struct Spoor *joined = base ? sr_dir(self, "/lib", STALK_OPEN) : NULL;
+    int  made = joined ? mount(self->territory, joined, srv, MREPL) : -9;
+    enum { OF_BIN, OF_LIB, UP, NOTHING, N };
+    static const char *const name[N] = { "/hello", "/libc.so", "/../hello", "/not-there" };
+    s64  got[3][N];
+    int  ended[3] = { -1, -1, -1 }, left = -1;
+    bool born[3] = { false, false, false };
+    // The mounted union, by its directory and by a handle on it; then the copy alone.
+    for (int k = 0; k < 3 && made == 0; k++) {
+        if (k == 2) left = unmount(self->territory, srv);
+        struct Spoor *h = k == 0 ? srv : sr_dir(self, "/srv", STALK_OPEN), *root = NULL;
+        int why = 0;
+        if (h) root = k == 0 ? srv : stalk_unopened(h, &why);
+        int pid = root ? sr_spawn_as(NULL, 0u, true, root, k == 1) : -1;
+        struct Proc *c = pid > 0 ? proc_find_by_pid(pid) : NULL;
+        sr_look(c, &n);
+        born[k] = c && n.root == root && proc_confined(c) == (k == 1);
+        for (int i = 0; i < N; i++) got[k][i] = sr_stat(c, name[i]);
+        ended[k] = sr_finish(pid);
+        if (k != 0 && root) spoor_clunk(root);
+        if (k != 0 && h) spoor_clunk(h);
+    }
+    int undone = made == 0 ? unmount(self->territory, srv) : -1;
+    if (base) undone |= unmount(self->territory, lib);
+    int after = territory_nmounts(self->territory);
+    if (joined) spoor_clunk(joined);
+    if (srv) spoor_clunk(srv);
+    if (lib) spoor_clunk(lib);
+    if (bin) spoor_clunk(bin);
+
+    TEST_ASSERT(made == 0 && left == 0 && undone == 0 && after == before, "the mounts, made and undone");
+    for (int k = 0; k < 3; k++) {
+        TEST_ASSERT(born[k] && ended[k] == 0, "a child with that root, which runs");
+        TEST_EXPECT_EQ(got[k][OF_LIB], (s64)0, "it finds what is in the covered directory");
+        TEST_EXPECT_EQ(got[k][NOTHING], (s64)-T_E_NOENT, "control: and not what is not");
+        s64 want = k < 2 ? 0 : -T_E_NOENT;
+        TEST_EXPECT_EQ(got[k][OF_BIN], want, "and what was joined to it, while that is mounted there");
+        TEST_EXPECT_EQ(got[k][UP], want, "as from its top");
+    }
 }
 
 // =============================================================================

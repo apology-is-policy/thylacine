@@ -11,7 +11,11 @@
 #   reach     tests/reach.html: what goes to the GPU elsewhere (3D transforms, filters, animations, large canvases, WebGL) is painted by
 #             the CPU or refused, and the page says in its title that nothing went wrong; then the same with everything moving
 #   compiled  the page's process runs a loop several times as fast as with its compilers off (JSC_useJIT=0): it holds CAP_JIT
+#   born, kept  /bin/mycelium-probe in the engine's place, started by the launcher of a browser that keeps nothing and of one that keeps: what a page's and the network's process can
+#             reach. The same program from the shell is the control: it has to reach all that they are refused, and they have to read as much of the fonts
+#             and of the certificates as it does
 #   blank     a page with nothing on it, judged by the same rules: the judge has to refuse it
+#   world     a page over TLS from a public host, with the machine's own certificates; one from a peer on this host whose CA nobody knows is refused
 #   missing   a file that is not there: the program says so and ends with 1
 #   after     none of the engine's processes is left
 #
@@ -169,6 +173,63 @@ set plain [loop interpreted "env JSC_useJIT=0 " $sum]
 if {$plain < 2 * $compiled} { lc_fail "with its compilers off the page's loop took $plain ms, and $compiled ms with them: they do not run" }
 lc_pass "the page's scripts are compiled ($compiled ms, interpreted $plain ms)"
 
+# What the engine's processes can name and do, asked from inside: a refused attempt is the only witness. Each says what it could read of the fonts and
+# the certificates too, and that has to be as much as an ordinary program reads: both directories are several joined into one, and a process that sees
+# only the first of them can list it and finds nothing there.
+# The lines are taken one by one, in their order; other programs write on this console too, sometimes in the middle of a line, so the words that the
+# launcher puts before a child's line are not asked for.
+proc probe {tag command want} {
+    global lc_cmd_timeout timeout
+    array set said {}
+    array set read {}
+    set wrong {}
+    lc_send "$command; echo $tag-\$status | tr a-z A-Z"
+    set timeout $lc_cmd_timeout
+    expect {
+        -re {mycelium-probe: ([^\r\n]*)[\r\n]} {
+            set line $expect_out(1,string)
+            if {[regexp {^[a-z]+: .* WRONG$} $line]} { lappend wrong $line }
+            if {[regexp {^(plain|page|network|network, with stores,) (PASS|FAIL)$} $line -> who verdict]} { set said($who) $verdict }
+            if {[regexp {^([a-z]+): read (.*) of (.*)$} $line -> who much what]} { set read($who,$what) $much }
+            exp_continue
+        }
+        -re "[string toupper $tag]- \[0-9\]+\r" {}
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction: a program in the engine's place" }
+        timeout           { lc_fail "timeout: a program in the engine's place" }
+        eof               { lc_fail "unexpected EOF: a program in the engine's place" }
+    }
+    if {[llength $wrong]} { lc_fail "$tag: [join $wrong {; }]" }
+    foreach who $want {
+        if {![info exists said($who)]} { lc_fail "$tag: no word from the $who process on what it can reach" }
+        if {$said($who) ne "PASS"} { lc_fail "$tag: the $who process says $said($who)" }
+    }
+    lc_step "saw: $tag, [llength [array names said]] processes, [array get read]"
+    return [array get read]
+}
+array set ordinary [probe asks "/bin/mycelium-probe asks" plain]
+lc_send "rm -rf /home/michael/lsborn; mkdir /home/michael/lsborn"
+foreach {tag command network} {
+    born "/webkit/pagepaint --program /bin/mycelium-probe" network
+    kept "env HOME=/home/michael/lsborn /webkit/pagepaint --keep --program /bin/mycelium-probe" {network, with stores,}
+} {
+    # Nobody listens there. For a page from the disk the network's process would not start.
+    array unset confined
+    array set confined [probe $tag "$command http://127.0.0.1:9/ none.png 320 240 15" [list page $network]]
+    foreach {who what} {page "the fonts' directory" page DejaVuSans.ttf network "the certificates"} {
+        foreach {name reader} [list plain,$what ordinary $who,$what confined] {
+            if {![info exists ${reader}($name)]} { lc_fail "$tag: nobody read $what ($name)" }
+        }
+        if {$confined($who,$what) ne $ordinary(plain,$what)} {
+            lc_fail "$tag: the $who process read $confined($who,$what) of $what, and an ordinary program $ordinary(plain,$what)"
+        }
+    }
+}
+# What the network's process asked for beside its stores was there to be found, and what it left among them lies in the home.
+set stores /home/michael/lsborn/lib/webkit
+leg laid "ls $stores/lock $stores/own $stores/kept/mycelium-probe > laid.log" 0 "the browser's own files beside the network's"
+lc_send "rm -rf /home/michael/lsborn"
+lc_pass "a page's process can name nothing but the fonts, and takes the grant to compile that the browser had made out to it; the network's finds its places and nothing beside them"
+
 # Over HTTP and from the disk. What the first load leaves in every store (a cookie, local storage, a database, a script's cache) the second one,
 # another program with processes of its own, has to find: under HOME, and not where the program was started.
 lc_send "httpd -p 8731 /webkit/tests > httpd.log &"
@@ -186,10 +247,10 @@ lc_send "rm -rf /home/michael/lswebkit; mkdir /home/michael/lswebkit"
 set keep "env HOME=/home/michael/lswebkit /webkit/pagepaint --keep http://127.0.0.1:8731/keep.html keep.png 640 480 90"
 leg kept1 $keep 0 "a page over HTTP that leaves something in every store" "keep: first"
 leg kept2 $keep 0 "the same page in the next run" "keep: again"
-lc_send "echo kept \$(ls /home/michael/lswebkit/lib/webkit/data/cookies | grep -c cookies.db) \$(ls | grep -c cookie) \$(ls | grep -c httpd.log) | tr a-z A-Z"
+lc_send "echo kept \$(ls /home/michael/lswebkit/lib/webkit/kept/data/cookies | grep -c cookies.db) \$(ls | grep -c cookie) \$(ls | grep -c httpd.log) | tr a-z A-Z"
 expect {
     -re {KEPT ([0-9]+) ([0-9]+) ([0-9]+)\r} {
-        if {$expect_out(1,string) == 0} { lc_fail "the page's cookies are not in the home's lib/webkit/data/cookies" }
+        if {$expect_out(1,string) == 0} { lc_fail "the page's cookies are not in the home's lib/webkit/kept/data/cookies" }
         if {$expect_out(3,string) != 1} { lc_fail "ls does not list the directory the program was started in" }
         if {$expect_out(2,string) != 0} { lc_fail "cookies were left where the program was started" }
     }
@@ -234,6 +295,27 @@ for {set i 0} {$i < 20 && $holder in [engine]} {incr i} { lc_send "sleep 1" }
 if {$i == 20} { lc_fail "the program that held the stores does not end" }
 leg kept3 $keep 0 "the page after the program that held its stores was killed" "keep: again"
 lc_pass "of two programs with one home the first one keeps what pages leave, and the second one harms none of it"
+
+# TLS with the machine's own certificates: a public host by its name, when this host can reach it, and a peer on this host whose CA nobody knows. A
+# server that is not ours is not told what this browser calls itself.
+set dir [string trim [exec mktemp -d /tmp/ls-webkit.XXXXXX]]
+set peer [exec python3 $lc_repo/tools/interactive/curl-peer.py $dir > $dir/peer.out 2> $dir/peer.err &]
+for {set i 0} {$i < 200 && ![info exists tls]} {incr i} {
+    after 100
+    set f [open $dir/peer.out]
+    regexp {ports ([0-9]+) ([0-9]+)} [read $f] -> http tls
+    close $f
+}
+if {![info exists tls]} { lc_fail "the peer on this host did not start: see $dir/peer.err" }
+leg peer "/webkit/pagepaint http://10.0.2.2:$http/echo none.png 320 240 90" 0 "a page of the peer without TLS"
+leg unsigned "/webkit/pagepaint https://10.0.2.2:$tls/echo none.png 320 240 90" 1 "the same page with a certificate that nobody known has signed" "" "pagepaint: the page did not load: "
+catch {exec kill -TERM $peer}
+if {[catch {exec curl -sS --max-time 20 -o /dev/null https://example.com/ 2>@1} why]} {
+    lc_step "NOT RUN: a public host over TLS (this host cannot reach it: $why)"
+} else {
+    leg world "/webkit/pagepaint --agent Mozilla/5.0 https://example.com/ none.png 640 480 90" 0 "a public host over TLS, with the machine's own certificates" "Example Domain"
+    lc_pass "TLS: a public host's certificate is good, and one that nobody known has signed is not"
+}
 
 leg gone "/webkit/pagepaint file:///webkit/tests/not-there.html none.png 1024 768 90" 1 "a page that is not there" "" "pagepaint: the page did not load: "
 

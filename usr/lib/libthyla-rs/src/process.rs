@@ -57,7 +57,8 @@ use crate::io::{Read, Write};
 use crate::{
     t_pipe, t_spawn_full_argv, t_wait_pid_for, TAllowanceDesc, TSpawnArgs, TSpawnExtAccount,
     TSpawnExtCwd, TSpawnExtEnv, TSpawnExtThreads, T_SPAWN_ALLOWANCE_SET, T_SPAWN_DEBUG_HELD, T_SPAWN_EXT_ACCOUNT,
-    T_SPAWN_EXT_CWD, T_SPAWN_EXT_ENV, T_SPAWN_EXT_ROOT, T_SPAWN_EXT_THREADS, T_SPAWN_ROOT_NONE, TSpawnExtRoot,
+    T_SPAWN_EXT_CWD, T_SPAWN_EXT_ENV, T_SPAWN_EXT_ROOT, T_SPAWN_EXT_THREADS, T_SPAWN_ROOT_CONFINED,
+    T_SPAWN_ROOT_NONE, TSpawnExtRoot,
     T_SPAWN_EXT_JOB, T_SPAWN_JOB_FOREGROUND, TSpawnExtJob,
     T_SPAWN_IDENTITY_SET, T_SPAWN_MAX_FDS, T_SPAWN_NAME_MAX, T_SYS_SPAWN_ARGV_DATA_MAX,
     T_SYS_SPAWN_ARGV_MAX, T_WAIT_WNOHANG,
@@ -316,6 +317,7 @@ pub struct Command {
 
 enum ChildRoot {
     At(u32),
+    Confined(u32),
     Nowhere,
 }
 
@@ -538,6 +540,17 @@ impl Command {
     #[inline]
     pub fn root(&mut self, dir: i32) -> &mut Command {
         self.root = Some(ChildRoot::At(dir as u32));
+        self
+    }
+
+    /// Start the child with the directory `dir` as its root, as `root` does, and confined, as
+    /// `no_root` does: it finds what is in that directory and what is mounted there, and
+    /// otherwise what is said of a child without a root holds. Give it no other directory:
+    /// from one on the same device it could cross mounts that its root does not lead to. Of
+    /// `root`, `no_root` and this the last call counts.
+    #[inline]
+    pub fn confined_root(&mut self, dir: i32) -> &mut Command {
+        self.root = Some(ChildRoot::Confined(dir as u32));
         self
     }
 
@@ -797,6 +810,9 @@ impl Command {
         }
         match self.root {
             Some(ChildRoot::At(fd)) => record.push(TSpawnExtRoot { root_fd: fd, root_flags: 0 }),
+            Some(ChildRoot::Confined(fd)) => {
+                record.push(TSpawnExtRoot { root_fd: fd, root_flags: T_SPAWN_ROOT_CONFINED })
+            }
             Some(ChildRoot::Nowhere) => {
                 record.push(TSpawnExtRoot { root_fd: 0, root_flags: T_SPAWN_ROOT_NONE })
             }
