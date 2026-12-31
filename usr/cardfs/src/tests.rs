@@ -516,7 +516,7 @@ fn a_card_that_takes_no_writes_has_no_pool() {
     }
     // The clock is said as what it is at the most, in whole kHz.
     let (mut m, mut all) = (model(), vec![]);
-    OnCard::start(&mut m, Input { least: 99_997_560, most: 100_000_003 }, false).unwrap().found(|what| all.push(format!("{what}")));
+    OnCard::start(&mut m, Input::between(99_997_560, 100_000_003), false).unwrap().found(|what| all.push(format!("{what}")));
     assert_eq!(all, ["a card of 32 MiB at 25001 kHz at most over 4 line(s)", "the card names no bus mode of 1.8 V (8003)"]);
     // And what it says when it is held back.
     let mut m = model();
@@ -795,7 +795,7 @@ fn it_is_told_the_rate_and_the_voltage() {
     let told = |words: &[&str]| crate::boot::told(&words.iter().map(|w| Some(*w)).collect::<Vec<_>>());
     let volts = "emmc2-io-mv=3300";
     for (rate, least, most) in [("emmc2-hz=200000-200000", 200_000, 200_000), ("emmc2-hz=71000000-140000000", 71_000_000, 140_000_000), ("emmc2-hz=1-4294967295", 1, u32::MAX)] {
-        let input = Input { least, most };
+        let input = Input::between(least, most);
         assert_eq!(told(&[rate, volts]), Ok(Told { input, read_only: false, notice: false }));
         assert_eq!(told(&[rate, volts, "read-only"]), Ok(Told { input, read_only: true, notice: false }));
         assert_eq!(told(&[rate, volts, "notice=3"]), Ok(Told { input, read_only: false, notice: true }));

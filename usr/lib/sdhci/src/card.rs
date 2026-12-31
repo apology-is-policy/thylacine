@@ -229,23 +229,32 @@ pub enum Pace {
 pub struct Input {
     pub least: u32,
     pub most: u32,
+    /// If it ever leaves the two, it stays at this or below. A card that is known bears any slower clock, so all that comes behind the identification is divided for this rate.
+    pub never_above: u32,
 }
 
 impl Input {
     pub const fn exactly(hz: u32) -> Input {
-        Input { least: hz, most: hz }
+        Input::between(hz, hz)
+    }
+
+    /// Whoever says this vouches for the two for as long as the card is used.
+    pub const fn between(least: u32, most: u32) -> Input {
+        Input { least, most, never_above: most }
     }
 
     /// Half of the smallest divider that keeps the card's clock at `hz` or below. 0 leaves the input as it is.
     fn halves(self, hz: u32) -> u32 {
-        if self.most <= hz { 0 } else { self.most.div_ceil(2 * hz) }
+        // A card that nobody knows yet wants its clock between two bounds as well, and only the pair is narrow enough for one divider.
+        let most = if hz == SLOW { self.most } else { self.never_above };
+        if most <= hz { 0 } else { most.div_ceil(2 * hz) }
     }
 
     /// Whether one divider makes a clock for a card that nobody knows yet out of every rate between the two. A larger one than
     /// the smallest only makes the lower end worse.
     fn is_fit(self) -> bool {
         let halves = self.halves(SLOW);
-        self.least <= self.most && halves <= MOST_HALVES && self.least as u64 >= SLOWEST as u64 * (2 * halves as u64).max(1)
+        self.least <= self.most && self.most <= self.never_above && halves <= MOST_HALVES && self.least as u64 >= SLOWEST as u64 * (2 * halves as u64).max(1)
     }
 }
 

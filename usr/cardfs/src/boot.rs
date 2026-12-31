@@ -36,7 +36,7 @@ pub fn told(words: &[Option<&str>]) -> Result<Told, &'static str> {
         false => digits.parse::<u32>().map_err(|_| bad),
     };
     let (least, most) = rate.strip_prefix("emmc2-hz=").and_then(|both| both.split_once('-')).ok_or(bad)?;
-    Ok(Told { input: Input { least: hz(least)?, most: hz(most)? }, read_only, notice })
+    Ok(Told { input: Input::between(hz(least)?, hz(most)?), read_only, notice })
 }
 
 /// The client's end: bytes both ways, as many at a time as it likes.

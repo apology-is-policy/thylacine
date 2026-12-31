@@ -86,7 +86,7 @@ fn whatever_the_input_clock_the_card_gets_what_it_bears() {
         for hz in [least, least + 1, least / 2 + most / 2, 99_997_560.clamp(least, most), most - 1, most] {
             let mut m = model();
             m.input_hz = hz;
-            let c = Card::start(&mut m, Input { least, most }, Slot::Mute, Pace::Best).unwrap_or_else(|e| panic!("{hz} of {least} to {most}: {e:?}"));
+            let c = Card::start(&mut m, Input::between(least, most), Slot::Mute, Pace::Best).unwrap_or_else(|e| panic!("{hz} of {least} to {most}: {e:?}"));
             assert_eq!(c.pace().0, pace, "{hz} of {least} to {most}");
         }
     }
@@ -94,7 +94,7 @@ fn whatever_the_input_clock_the_card_gets_what_it_bears() {
     for hz in [69_000_000, 145_000_000] {
         let mut m = model();
         m.input_hz = hz;
-        let start = std::panic::AssertUnwindSafe(|| Card::start(&mut m, Input { least: 71_000_000, most: 140_000_000 }, Slot::Mute, Pace::Best).is_ok());
+        let start = std::panic::AssertUnwindSafe(|| Card::start(&mut m, Input::between(71_000_000, 140_000_000), Slot::Mute, Pace::Best).is_ok());
         assert!(!std::panic::catch_unwind(start).unwrap_or(false), "{hz}");
     }
 }
@@ -108,8 +108,43 @@ fn bounds_that_no_divider_fits_leave_the_controller_alone() {
     {
         let mut m = model();
         m.input_hz = most;
-        assert!(matches!(Card::start(&mut m, Input { least, most }, Slot::Mute, Pace::Best), Err(Error::Unfit(_))), "{least} to {most}");
+        assert!(matches!(Card::start(&mut m, Input::between(least, most), Slot::Mute, Pace::Best), Err(Error::Unfit(_))), "{least} to {most}");
         assert_eq!(m.writes, 0, "{least} to {most}");
+    }
+    let mut m = model();
+    assert!(matches!(Card::start(&mut m, Input { least: 71_000_000, most: 140_000_000, never_above: 139_999_999 }, Slot::Mute, Pace::Best), Err(Error::Unfit(_))));
+    assert_eq!(m.writes, 0);
+}
+
+/// Nobody can promise that the firmware leaves the input clock alone. Behind the identification it does not matter: whenever it jumps, and to whatever rate up to the highest, the card has a clock that it bears.
+#[test]
+fn a_clock_that_jumps_later_is_none_that_the_card_does_not_bear() {
+    // Up to the highest rate that the firmware of the uConsole names, to the one of its source, and to the highest that the two dividers bear.
+    let wide = Input { never_above: 800_000_000, ..Input::between(71_000_000, 140_000_000) };
+    let run = |input, high_speed, pace, jump| {
+        let mut m = model();
+        (m.input_hz, m.high_speed, m.jump) = (100_000_000, high_speed, jump);
+        let r = Card::start(&mut m, input, Slot::Mute, pace).map(|mut c| {
+            let (data, mut back) = (bytes(5, 9 * S), vec![0; 9 * S]);
+            let good = c.write(7, &data).is_ok() && c.settle().is_ok() && c.read(7, &mut back).is_ok() && back == data;
+            (good && c.repeated().is_none() && c.held_back().is_none(), c.pace())
+        });
+        (r, m.seen)
+    };
+    for (high_speed, pace, want) in [(true, Pace::Best, (8_750_000, 4)), (false, Pace::Best, (4_375_000, 4)), (true, Pace::Careful, (4_375_000, 1))] {
+        let (r, seen) = run(wide, high_speed, pace, None);
+        assert_eq!(r, Ok((true, want)));
+        let level = seen.iter().position(|c| *c == 6).unwrap() + 1;
+        for n in level + 1..=seen.len() {
+            for hz in [20_000_000, 71_000_000, 200_000_000, 500_000_015, 750_000_023, 800_000_000] {
+                assert_eq!(run(wide, high_speed, pace, Some((n, hz))).0, Ok((true, want)), "{hz} from CMD{}, the command {n}", seen[n - 1]);
+            }
+        }
+        // A little more, and the card is over its ceiling. So it is with dividers for the pair alone. The write notices: behind the start nobody identifies the card again.
+        let write = seen.iter().position(|c| matches!(*c, 24 | 25)).unwrap() + 1;
+        for (input, hz) in [(wide, 800_000_016), (Input::between(71_000_000, 140_000_000), 500_000_015)] {
+            assert_eq!(run(input, high_speed, pace, Some((write, hz))).0.map(|r| r.0), Ok(false), "{hz}");
+        }
     }
 }
 

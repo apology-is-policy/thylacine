@@ -119,6 +119,8 @@ pub struct Model {
     /// Its clock never settles.
     pub clock_hangs: bool,
     pub input_hz: u32,
+    /// From this command on it is another one.
+    pub jump: Option<(usize, u32)>,
     /// The controller sees whether there is a card.
     pub tells: bool,
     /// Its line for that goes up and down for no reason.
@@ -209,6 +211,7 @@ impl Model {
             reset_hangs: false,
             clock_hangs: false,
             input_hz: HOST_HZ,
+            jump: None,
             tells: false,
             noisy: false,
             out_at_reset: false,
@@ -372,6 +375,9 @@ impl Model {
     }
 
     fn command(&mut self, word: u32) {
+        if let Some((_, hz)) = self.jump.filter(|(n, _)| self.commands + 1 >= *n) {
+            self.input_hz = hz;
+        }
         let hz = self.card_hz();
         assert!(hz != 0, "a command without a clock");
         assert!(*self.reg(0x28) >> 8 & 0xf == 0xf, "a command without power");
