@@ -16,6 +16,13 @@ name = "board-read"
 path = "src/main.rs"
 required-features = ["machine"]
 
+# /bin/joey of an image that writes to a card that may be lost, without a pool (section 13).
+# In no other image either: python3 tools/test-board-write.py --logs NEWDIR
+[[bin]]
+name = "board-write"
+path = "src/board-write.rs"
+required-features = ["machine"]
+
 [features]
 default = ["machine"]
 machine = ["dep:libthyla-rs"]

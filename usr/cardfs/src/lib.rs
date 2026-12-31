@@ -1,4 +1,5 @@
 // The SD card's two disks as two files, over 9P2000.L. docs/BOARD-STORAGE-DESIGN.md sections 2 to 6.
+// A third, `health`, says in numbers how the card has done so far (section 13).
 //
 // There is one client, the kernel, on behalf of the first program and later of the two stratumds that it hands
 // the files to. One request is done after the other, so an answer to a Tflush comes when the request it means
@@ -18,6 +19,8 @@ pub mod card;
 #[cfg(test)]
 mod tests;
 
+use core::fmt::Write as _;
+
 use ninep::*;
 
 /// The partitions, by their numbers in the table.
@@ -25,6 +28,19 @@ use ninep::*;
 pub enum Which {
     System = 2,
     Pool = 3,
+}
+
+/// What the console's last line is made of, for a program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Health {
+    /// Requests that were good only with help, and those that never were.
+    pub repeated: u32,
+    pub failed: u32,
+    /// It runs below its best, for what went wrong there.
+    pub held_back: bool,
+    /// At most.
+    pub khz: u32,
+    pub lines: u32,
 }
 
 /// What lies behind the two files. An error is for good or not; the client gets EIO for it.
@@ -38,6 +54,8 @@ pub trait Disks {
     fn write(&mut self, which: Which, off: u64, data: &[u8]) -> Result<(), ()>;
     /// Whether every write that was ever asked for is there.
     fn settle(&mut self) -> Result<(), ()>;
+    /// Out of what was counted. The card is not asked.
+    fn health(&self) -> Health;
     /// Whoever could write one of them has let it go.
     fn let_go(&mut self);
     /// Whether neither will ever be there again.
@@ -65,6 +83,7 @@ const SYSTEM: u32 = 0xffff_fffe;
 enum Node {
     Root,
     Disk(Which),
+    Health,
 }
 
 #[derive(Clone, Copy)]
@@ -83,11 +102,46 @@ pub struct Server<D> {
     disks: D,
     msize: usize,
     fids: [Option<Fid>; 16],
+    /// Of the one that has it open, as it was at the open.
+    health: Numbers,
+}
+
+/// `repeated=N failed=N held-back=N khz=N lines=N` and the end of the line, always these five in this order.
+struct Numbers {
+    len: usize,
+    text: [u8; 96],
+}
+
+impl core::fmt::Write for Numbers {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let room = self.text.get_mut(self.len..self.len + s.len()).ok_or(core::fmt::Error)?;
+        room.copy_from_slice(s.as_bytes());
+        self.len += s.len();
+        Ok(())
+    }
+}
+
+impl Numbers {
+    const EMPTY: Numbers = Numbers { len: 0, text: [0; 96] };
+
+    /// Nothing at all where it does not fit whole.
+    fn of(h: Health) -> Numbers {
+        let mut l = Numbers::EMPTY;
+        let Health { repeated, failed, held_back, khz, lines } = h;
+        match writeln!(l, "repeated={repeated} failed={failed} held-back={} khz={khz} lines={lines}", held_back as u8) {
+            Ok(()) => l,
+            Err(_) => Numbers::EMPTY,
+        }
+    }
+
+    fn from(&self, at: u64) -> &[u8] {
+        usize::try_from(at).ok().and_then(|at| self.text[..self.len].get(at..)).unwrap_or(&[])
+    }
 }
 
 impl<D: Disks> Server<D> {
     pub fn new(disks: D) -> Server<D> {
-        Server { disks, msize: 0, fids: [None; 16] }
+        Server { disks, msize: 0, fids: [None; 16], health: Numbers::EMPTY }
     }
 
     pub fn disks(&mut self) -> &mut D {
@@ -165,6 +219,8 @@ impl<D: Disks> Server<D> {
                     // Who may open it, and not whether it can be written: the kernel answers EACCES out of the
                     // mode, and a disk that takes no writes answers EROFS at its open.
                     Node::Disk(w) => (0o100600, self.disks.bytes(w)),
+                    // How long it is shows only at an open.
+                    Node::Health => (0o100400, 0),
                 };
                 let a = Attr {
                     valid: P9_GETATTR_BASIC,
@@ -189,10 +245,12 @@ impl<D: Disks> Server<D> {
                 }
                 match f.node {
                     Node::Root if access != 0 => return Err(E_ISDIR),
-                    Node::Disk(_) if a.flags & CHANGES != 0 => return Err(E_PERM),
+                    Node::Disk(_) | Node::Health if a.flags & CHANGES != 0 => return Err(E_PERM),
                     Node::Disk(w) if access != 0 && !self.disks.writable(w) => return Err(E_ROFS),
-                    // Each disk has one that uses it.
-                    Node::Disk(_) if self.fids.iter().flatten().any(|o| o.node == f.node && o.open.is_some()) => return Err(E_BUSY),
+                    Node::Health if access != 0 => return Err(E_ROFS),
+                    // Each has one that uses it.
+                    Node::Disk(_) | Node::Health if self.fids.iter().flatten().any(|o| o.node == f.node && o.open.is_some()) => return Err(E_BUSY),
+                    Node::Health => self.health = Numbers::of(self.disks.health()),
                     _ => {}
                 }
                 self.slot(a.fid)?.open = Some(access);
@@ -201,7 +259,12 @@ impl<D: Disks> Server<D> {
             }
             P9_TREAD => {
                 let a = parse_tread(msg).map_err(proto)?;
-                let which = self.opened(a.fid, 1)?;
+                let Some(which) = self.opened(a.fid, 1)? else {
+                    let left = self.health.from(a.offset);
+                    let n = left.len().min(a.count as usize);
+                    out.get_mut(READ_HEAD..READ_HEAD + n).ok_or(NO_ROOM)?.copy_from_slice(&left[..n]);
+                    return build_read_head(out, tag, n).map_err(room);
+                };
                 let n = self.much(a.offset, a.count as usize);
                 let body = out.get_mut(READ_HEAD..READ_HEAD + n).ok_or(NO_ROOM)?;
                 let n = self.disks.read(which, a.offset, body).map_err(|()| E_IO)?;
@@ -212,7 +275,7 @@ impl<D: Disks> Server<D> {
                 if msg.len() != HEAD + a.data.len() {
                     return Err(E_PROTO);
                 }
-                let which = self.opened(a.fid, 0)?;
+                let which = self.opened(a.fid, 0)?.ok_or(E_BADF)?;
                 // All of it or nothing: a disk does not grow.
                 if a.offset.checked_add(a.data.len() as u64).is_none_or(|end| end > self.disks.bytes(which)) {
                     return Err(E_NOSPC);
@@ -222,7 +285,7 @@ impl<D: Disks> Server<D> {
             }
             P9_TFSYNC => {
                 let f = self.fid(parse_tfsync(msg).map_err(proto)?.fid)?;
-                if f.node == Node::Root || f.open.is_none() {
+                if !matches!(f.node, Node::Disk(_)) || f.open.is_none() {
                     return Err(E_BADF);
                 }
                 self.disks.settle().map_err(|()| E_IO)?;
@@ -259,6 +322,7 @@ impl<D: Disks> Server<D> {
                 (_, b"..") => Node::Root,
                 (Node::Root, b"2") => Node::Disk(Which::System),
                 (Node::Root, b"3") => Node::Disk(Which::Pool),
+                (Node::Root, b"health") => Node::Health,
                 // The first name that fails is an error, a later one ends the walk where it is.
                 _ if n > 0 => return build_rwalk(out, tag, &qids[..n]).map_err(|()| E_IO),
                 (Node::Root, _) => return Err(E_NOENT),
@@ -286,11 +350,13 @@ impl<D: Disks> Server<D> {
         most - over
     }
 
-    fn opened(&mut self, number: u32, but: u32) -> Result<Which, u32> {
+    /// The disk of an open file, or None for `health`.
+    fn opened(&mut self, number: u32, but: u32) -> Result<Option<Which>, u32> {
         let f = self.fid(number)?;
         match (f.node, f.open) {
             (Node::Root, _) => Err(E_ISDIR),
-            (Node::Disk(w), Some(access)) if access != but => Ok(w),
+            (Node::Disk(w), Some(access)) if access != but => Ok(Some(w)),
+            (Node::Health, Some(_)) => Ok(None),
             _ => Err(E_BADF),
         }
     }
@@ -299,6 +365,8 @@ impl<D: Disks> Server<D> {
         match node {
             Node::Root => Qid { kind: P9_QTDIR, version: 0, path: 0 },
             Node::Disk(w) => Qid { kind: P9_QTFILE, version: 0, path: w as u64 },
+            // No partition has this number.
+            Node::Health => Qid { kind: P9_QTFILE, version: 0, path: 0x100 },
         }
     }
 

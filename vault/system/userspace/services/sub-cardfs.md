@@ -84,6 +84,10 @@ disk digest before and after the run, and again at `3476b4ca3`, with an input cl
   no writes opens for reading alone (EROFS). The mode is 0600 for both files, whatever can be written: it says who may open
   one, and the kernel answers EACCES out of it before the server is asked. Until 2026-12-29 a disk that takes no writes had 0400,
   so its EROFS reached nobody; the first write-open probe on the emulated board showed it.
+- **A third, `health`**, for reading alone (dec-2026-12-31-the-cards-server-says-how-it-is; BOARD-STORAGE-DESIGN 13): how the card has done so far, for a program that is about to write and may not go by the console's text. One line,
+  `repeated=N failed=N held-back=N khz=N lines=N`, always these five in this order, the numbers behind the last line (`Disks::health`). It is made when the file is opened and every read of that open gives the same bytes; the next open makes it anew. The card hears nothing of it and no count goes back.
+  One open at a time, for there is one text. EROFS for any other way to open it, EBADF for a Twrite and for a Tfsync, which would ask the card. Its qid is 0x100, no partition's number, its mode 0400 and its size 0. No name is ever listed. In an installed system joey alone has the session's root, and lets it go.
+- **The start says how long it took**, `card start N ms`, behind the lines that name the card: from the reset of the controller to the first sector. The Warden's ten seconds begin before that.
 - **`Twalkgetattr` gets ENOSYS.** The kernel caches a mount that answers it, and a
   disk out of the kernel's memory would live on when the card is gone.
 - **A Twrite is answered when the card has programmed the data.** The card's own cache is off, and a card that comes
@@ -183,8 +187,8 @@ long write would end inside a sector, which is then read first and written twice
   `gone`, and `lost`: the first write or flush that failed, which is never cleared.
 - `Disk` — an `Extent` and whether it takes writes. It cannot be made to reach beyond
   the extent.
-- `Server<D>` — a fixed table of fids, each a node and how it was opened, and the size of
-  message that was agreed. No path and no name is kept.
+- `Server<D>` — a fixed table of fids, each a node and how it was opened, the size of
+  message that was agreed, and the 96 bytes of `health` (`Numbers`) as they were at its open. No path and no name is kept.
 
 ## Concurrency
 
@@ -264,7 +268,7 @@ beside a virtio disk is to be measured on QEMU (design, section 8).
 
 `tools/test-card.py` runs both crates' tests on the host: a controller and a card that
 are made up (`model.rs`), with each fault of the design's section 6 at each step.
-`--mutants` plants 394 faults in the driver and the server. The close of a line has two tests: at each whole answer with what may follow, and at each byte of the last two (`the_two_clunks_at_each_byte_of_the_close`). (A new refusal can answer an older test for it: when two different rates were refused to a writer, the test of the malformed ones passed for that reason alone, and three planted faults went by unseen. It asks as a reader and wants the very error.) That every page is there before `READY` has no test on the host, and neither have the thread that waits for the Warden and the poll of a line that is down (what is made of its bits has one): a guest has to show them. The thread was seen on the emulated Pi 4 with the packer's archives of b331ab159 ([[sub-board-owner]]), with a server that has no such thread as the control. A guest is also what told that a build did not start at all, for a call that the kernel refuses (101e9af86).
+`--mutants` plants 414 faults in the driver and the server. The close of a line has two tests: at each whole answer with what may follow, and at each byte of the last two (`the_two_clunks_at_each_byte_of_the_close`). (A new refusal can answer an older test for it: when two different rates were refused to a writer, the test of the malformed ones passed for that reason alone, and three planted faults went by unseen. It asks as a reader and wants the very error.) That every page is there before `READY` has no test on the host, and neither have the thread that waits for the Warden and the poll of a line that is down (what is made of its bits has one): a guest has to show them. The thread was seen on the emulated Pi 4 with the packer's archives of b331ab159 ([[sub-board-owner]]), with a server that has no such thread as the control. A guest is also what told that a build did not start at all, for a call that the kernel refuses (101e9af86).
 
 `tools/test-card-notice.py`: nine tests and 28 planted faults, over a pipe that is made up and a strip in memory. It also holds `tools/interactive/gfx_notice.py`, with which two scenarios read a guest's screen, against the painter. In a guest (QEMU's Raspberry Pi 4, 2026-12-29, 82820d8ef): with descriptor 3 held through two starts, a long read and `fshalt` the sentence never came, with this program killed it came 0.2 s later, once, and with the card pulled out 1.7 s later, once: that is this program's own way out, behind the last request that failed for good. The Warden of those runs kept a writer; with the one that lets go behind its readiness line the kill gave the same (b26863f80).
 

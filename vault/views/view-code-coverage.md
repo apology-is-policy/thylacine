@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**908 owned · 33 unowned · 941 files (96% owned) · ~5761 unswept lines.**
+**911 owned · 33 unowned · 944 files (96% owned) · ~5761 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **110 files, ~58040 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -85,7 +85,7 @@ Excluded as harness and counted here rather than dropped: **110 files, ~58040 li
 | usr/aurora | 5 | 0 | 0 |
 | usr/board-first | 2 | 0 | 0 |
 | usr/board-owner | 5 | 0 | 0 |
-| usr/board-read | 2 | 0 | 0 |
+| usr/board-read | 5 | 0 | 0 |
 | usr/card-notice | 4 | 0 | 0 |
 | usr/cardfs | 4 | 0 | 0 |
 | usr/coreutils | 69 | 0 | 0 |
