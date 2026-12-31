@@ -34,8 +34,12 @@ public:
     // One line that may be longer than the box, of which `scrolled` pixels have gone out at the left.
     void line(const String&, const IntRect&, int scrolled, Type, Color);
 
+    // Rows of premultiplied points without gaps, with their first one at a place of the picture.
+    void points(std::span<const uint32_t>, const IntSize&, const IntPoint&);
+
     static float width(StringView, Type);
-    static Vector<String> linesOf(const String&, Type, int width);
+    static String shortenedInMiddle(const String&, Type, int width);
+    static Vector<String> linesOf(const String&, Type, int width, size_t limit = notFound);
     // The place in the text that is nearest to a point.
     static unsigned offsetAt(const String&, Type, float x);
 

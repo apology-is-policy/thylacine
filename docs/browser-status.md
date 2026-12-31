@@ -591,6 +591,16 @@ the committed page before the tab answers the policy listener. Only a GET withou
 Self-review traced the retained copy through `Window::openBehind` to `Tab::load` and the separate local file path.
 Patch replay passed. Linux and device checks are pending.
 
+**Tabs integration.** Replayed patch 0014 over U11 and regenerated 0015 on the resulting window tree.
+The dedicated worker count stays in 0013. Patch 0015 supplies the account size and excludes dedicated workers
+from the page count. Source review checked the link copy before the policy reply, opening and closing tabs,
+notices and the program path. Build, device behaviour and the combined tabs tests remain to be verified.
+
+**History measurement.** Patch 0016 adds a read-only estimate for the paper screen's `count` step.
+It compares the entries taken together with their separate sum and reports what outstanding loads add.
+Self-review traced child ownership, saved trees, shared strings and the extra navigation references.
+Patch replay passed. Actual measurements and the choice of a memory target are pending.
+
 **Confined roots (vote 247, 2026-12-31).** On the device a child born without a root saw only the first member of a joined directory
 after taking the directory as its root. Pages lost system fonts and the network process lost the certificate bundle.
 Patch 0013 now requests confinement together with the selected root. The browser prepares the network tree first and reserves it from local page reads.
@@ -622,8 +632,12 @@ checks the frame in its source page and saves the decision before handing a new 
 stays direct within its registrable domain. A link's Fetch Metadata site takes the scheme into account separately.
 The committed request can still restrict cookies. Self-review and C++ checks with stand-ins covered both opener paths,
 a disappearing opener, identity mismatches, changes of host, port and scheme, and an intervening unrelated site.
-The window series replayed. A scratch replay with the tabs changes also passed. After the merge, 0015 needs the new
-opening call and 0016 needs to count the destination origin strings. Browser and device checks remain with Main.
+Main reviewed the corrections at `7f4faac6d` with no further findings. Patch 0015 keeps the opening decision
+when transferring a form's files to the new page. Patch 0016 counts the
+destination origin strings retained by visits in both history entries and pending navigations. Self-review checked
+the order of the file handoff and string ownership. All 16 patches replayed. Nineteen C++ counter checks with
+stand-ins covered shared storage, distinct strings with equal text and loads that outlive a history entry.
+Browser and device checks remain with Main.
 
 **Window redirects (W19, 2026-12-31).** Main's Linux round 203 caught a first-load error in `behind-reload-round`.
 A link left its site and returned. The next process saw matching endpoints and reported `same-origin`.
@@ -639,6 +653,45 @@ cookie status when a redirect returned it to its original site. Curl checked the
 top-level load. Patch 0014 now checks it on every redirect. Self-review traced the request copy and WebCore's
 comparison with the original address. C++ checks with stand-ins reproduced the old result and passed 120 Curl
 cases and 144 two-hop chains. Both patch series replayed. Browser and device checks remain with Main.
+
+**File questions (T9, 2026-12-31).** The second tabs review found a crash on closing a tab after a download
+failed before its question. A page closing itself could also discard a pending file. The window now moves pending
+files and their questions together, cancels refused downloads and counts waits per page. Self-review traced loss,
+duplicate callbacks, tab replacement and silence. Focused checks used stand-ins. Main has the browser runs.
+
+**Input behind a paste (T10, 2026-12-31).** The second tabs review found that an early key could answer a
+later question. The window now checks the time of input and the recipients of waiting input. It also bounds
+the life and placement of lists, checks presses as well as releases and keeps browser controls available.
+Self-review covered focus changes, held buttons and queue order. Browser and device runs remain with Main.
+
+**File question transfer (T9-F1 to F3, 2026-12-31).** Main found that server waits without a click could
+survive a self-close, the receiving tab could run out of places, and a foreground close could show a neighbour.
+The window now ends those waits first, counts the opener's own waits and returns to the receiving tab.
+Self-review checked the count before and after transfer and the fallback when the opener is full.
+
+**File completion (T11, 2026-12-31).** Review found unchecked short writes and late file errors in downloads
+and copies. Self-review also found a discarded close result on Blob downloads. Patch 0015 checks each segment
+and waits for the file server before completion. The window checks lengths, publishes copies after checked close
+and removes incomplete output. Browser and device checks remain with Main.
+
+**Files on a return to a form (T12, 2026-12-31).** Review found that a history number could stand in for
+a browser request, a restored frame could lose its process, and a long list took quadratic work.
+Patch 0015 bounds and checks the names, verifies the browser's entry and receiver, and ignores a saved
+child submission missing permission. Chosen copies use 128 random bits per directory. Self-review covered
+the new tab, same-process and deferred swap paths. Browser and device checks remain with Main.
+
+**Pasted and dropped HTML (T13, 2026-12-31).** Review found that the editor inserted HTML without
+the origin check used by the script reader. Patch 0015 shares the markup and subresource URL filter.
+Self-review covered same-origin input and the empty result after cleaning. Main has the browser and device runs.
+
+**Questions, editing and process changes (T14, 2026-12-31).** Review found clipped controls, repeated
+layout work, a click before a moved box was painted, missing question and edit counts, an unchecked
+drag hotspot, a lost destination during a leave question, and crashes attributed to an ambiguous memory
+counter. The window wraps and caches question text, checks the painted position and accounts for more
+edits and questions. Patch 0015 constrains the hotspot, repeats process selection if necessary and checks
+for critical pressure at exit. Self-review included the chooser follow-up for growing and size-zero files.
+An earlier shortage can go unreported. Other memory class limits need device measurements.
+Main has the browser and device runs.
 
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 

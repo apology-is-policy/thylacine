@@ -11,11 +11,14 @@
 #include <array>
 #include <skia/core/SkCanvas.h>
 #include <skia/core/SkColorSpace.h>
+#include <skia/core/SkImage.h>
 #include <skia/core/SkPaint.h>
 #include <skia/core/SkPathBuilder.h>
+#include <skia/core/SkPixmap.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/text/AtomString.h>
 #include <wtf/text/MakeString.h>
+#include <wtf/text/StringBuilder.h>
 
 namespace Boosty {
 using namespace WebCore;
@@ -161,21 +164,47 @@ void Ink::line(const String& text, const IntRect& box, int scrolled, Type type, 
         draw(text, box, box.x() - scrolled, type, color);
 }
 
-Vector<String> Ink::linesOf(const String& text, Type type, int width)
+String Ink::shortenedInMiddle(const String& word, Type type, int width)
+{
+    return StringTruncator::centerTruncate(word, width, font(type));
+}
+
+Vector<String> Ink::linesOf(const String& text, Type type, int width, size_t limit)
 {
     Vector<String> lines;
-    String line;
+    if (!limit || text.isEmpty())
+        return lines;
+    StringBuilder line;
+    float used = 0;
+    float space = Ink::width(String { " "_s }, type);
     for (auto word : StringView { text }.split(' ')) {
-        auto longer = line.isEmpty() ? word.toString() : makeString(line, ' ', word);
-        if (!line.isEmpty() && Ink::width(longer, type) > width) {
-            lines.append(std::exchange(line, word.toString()));
-            continue;
+        float length = Ink::width(word, type);
+        if (!line.isEmpty() && used + space + length > width) {
+            lines.append(line.toString());
+            if (lines.size() == limit)
+                return lines;
+            line.clear();
+            used = 0;
         }
-        line = WTF::move(longer);
+        if (!line.isEmpty()) {
+            line.append(' ');
+            used += space;
+        }
+        line.append(word);
+        used += length;
     }
     if (!line.isEmpty())
-        lines.append(WTF::move(line));
+        lines.append(line.toString());
     return lines;
+}
+
+void Ink::points(std::span<const uint32_t> points, const IntSize& size, const IntPoint& at)
+{
+    auto info = SkImageInfo::MakeN32Premul(size.width(), size.height());
+    if (size.isEmpty() || points.size_bytes() < info.computeMinByteSize())
+        return;
+    if (auto image = SkImages::RasterFromPixmap({ info, points.data(), info.minRowBytes() }, nullptr, nullptr))
+        m_canvas->drawImage(image, at.x(), at.y());
 }
 
 float Ink::width(StringView text, Type type)

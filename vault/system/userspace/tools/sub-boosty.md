@@ -18,12 +18,27 @@ code:
   - usr/boosty/Ink.cpp
   - usr/boosty/Colors.h
   - usr/boosty/Colors.cpp
+  - usr/boosty/Keys.h
+  - usr/boosty/Keys.cpp
+  - usr/boosty/Sheet.h
+  - usr/boosty/Sheet.cpp
+  - usr/boosty/Menu.h
+  - usr/boosty/Menu.cpp
+  - usr/boosty/Finder.h
+  - usr/boosty/Finder.cpp
+  - usr/boosty/Downloads.h
+  - usr/boosty/Downloads.cpp
+  - usr/boosty/Chooser.h
+  - usr/boosty/Chooser.cpp
+  - usr/boosty/Clipboard.h
+  - usr/boosty/Clipboard.cpp
   - usr/boosty/Screen.h
   - usr/boosty/TileScreen.cpp
   - usr/boosty/PaperScreen.cpp
   - usr/boosty/TileTest.cpp
   - usr/ports/webkit/tests/linux/window.html
   - usr/ports/webkit/tests/linux/second.html
+  - usr/ports/webkit/tests/linux/forged.html
   - usr/ports/webkit/tests/linux/windowtest.sh
   - usr/ports/webkit/tests/linux/windowserve.py
   - usr/ports/webkit/tests/linux/windowplant.py
@@ -51,7 +66,7 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
 
 ## Contract
 
-- `boosty [--private] [--] [ADDRESS...]` (`/webkit/bin/boosty`, a link to `/webkit/boosty`) opens one tab per address up to the 24-tab limit. Without an address
+- `boosty [--private] [--] [ADDRESS...]` (`/webkit/bin/boosty`, a link to `/webkit/boosty`) opens one tab per address up to 100 tabs, subject to process availability. Without an address
   the empty tab has the address field in focus. Exit status is 0 after the window closes, 1 if it cannot open and 2 for a wrong option.
   Closing the last tab as a user ends the window. A page closing itself leaves the last tab open.
 - After dispatching the two child roles and `pagepaint`, `main` sets the program for both engine roles before creating the context.
@@ -68,12 +83,12 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
   Without a configured engine the window displays instructions and sends nothing.
 - `Window::handleShortcut` takes the window's keys before the page, once per press. F6 toggles editing. Shift reverses
   Ctrl+Tab and leaves Ctrl+PageUp and Ctrl+PageDown unchanged. In the field Escape dismisses the notice and ends editing.
-  Outside the field the window takes Escape only when `Tab::canStop` holds. Otherwise the page can receive it.
+  An active drag, menu, question or finder can consume Escape first. Otherwise Escape stops a load when `Tab::canStop` holds or can reach the page.
 - Who was told that a key or a button went down is told of its repeats and that it goes up, and nobody else (`Window::m_held`, `m_pressedTab`). The display
   names a key's character only for the press, so the window keeps it for the release. A page that loses the input is told that all goes up (`settleInput`); a
   button goes up outside of the page, so that it is no click. "Who" is a tab and the page in it (`Tab::pagesSoFar`): the next page of the same tab hears
   nothing of what the one before it saw go down.
-- `Tab::takesInput` requires a page and excludes a pending user address, a history step and a displayed error. A reload
+- `Tab::takesInput` requires a page and excludes a pending user address, a history step, a sleeping page, a question box and a displayed error. A reload
   can leave the page interactive. The wheel can move a visible page. A new click additionally requires the page's own
   picture on screen (`Tab::takesClicks`). A key can reach the new page before then.
 - `Tab::Wanted` distinguishes an address, a history step and a reload. A lost address or history step can be retried
@@ -100,11 +115,11 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
   (`blank-asked-far`). An opener without a name of its own, such as a sandboxed page, reads `another page` (`blank-asked-box`).
   After commit the old picture stays up to 300 ms, then the ground is shown until the new page paints (`m_awaitsPicture`, `m_isCovered`). When the display wants that place painted
   in the meantime, it gets the ground (`pictureWasDamaged`).
-- `tabAsksToClose` preserves an edit or a pending user destination in the replacement tab. A tab opened by a page
-  leaves the address field alone. Closing it while it is current selects its opener if still present (`neighbourOf`).
-- Each key or button press delivered to a page allows one opening (`takeLeaveToOpen`). At 20 tabs in total,
+- `tabAsksToClose` preserves an edit or a pending user destination in the replacement tab unless the user requested closure. A tab opened by a page
+  leaves the address field alone. Closing it while it is current selects its opener if still present (`Window::closeTab`).
+- Each key or button press delivered to a page allows one opening (`takeLeaveToOpen`). At 80 tabs in total,
   including the user's tabs, `mostTabsForPages` stops both page openings and background links. The user can open
-  the remaining four tabs directly.
+  the remaining twenty tabs directly if process capacity permits.
 - A user who only looks at the address in the field sees it from its beginning, without a name or a password, and a mark where it is cut (`m_isUntouched`).
 - A notice (`noticeRect`) crosses the upper border of the page. A page cannot cross that border. Both Boosty and the
   page can draw wholly inside the page area. `Window::paintPage` draws the heading and explanation for `Tab::Trouble`
@@ -116,13 +131,114 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
   in an address and a file's name a stand-in shows where such a sign was. What a tab shows is made once for each change (`Tab::describe`).
 - `Ink` selects IBM Plex Sans with a generic sans-serif fallback. `Colors` starts with built-in defaults, takes roles from
   `HALCYON_PALETTE` (`role=RRGGBB` lines) and derives additional colours by blending them.
+- **Tabs behind give way.** Several tabs may share a process. Above 24 processes of
+  pages (`mostProcesses`), or while less than an eighth is left of what the user's programs or the machine may use (`WKContextIsMemoryShort`), first the pages go that the
+  engine keeps for the way back, then the tab that was not seen for the longest time falls asleep: its process ends, its name and address stay, and it is loaded again when
+  it is shown, with the words in its forms and the place in the page (`Window::makeRoom`, `Tab::fallAsleep`, `Tab::wake`). While memory stays short one more goes each second.
+  Never one that is in front, plays sound, has a question open, that its user has written or dropped something into, that holds a file its user chose, that was the answer to a form,
+  shares its process with another tab, or has no address of `http`, `https` or `file` (`Tab::maySleep`, `Window::nextToSleep`): nobody could bring back all of it.
+  Backspace, Delete, Enter, undo, redo and a selection from a page's list count as edits. Canceling a list leaves that record alone.
+  A page that is being loaded is spared for 30 s after it came or was last seen, so one whose server never comes to an end has no better place than others. When nobody can sleep it is asked again every 5 s,
+  6 more processes are allowed (`spareProcesses`), and then no other tab.
+  Workers that cannot run beside a page of their site have processes that no tab stands for: the engine makes four at most, each with a quarter of a page's memory
+  (`WebProcessPool::hasPlaceForWorkers`), and `WKContextCountPageProcesses` leaves them out.
+- **A page's question hangs from the address line and belongs to its tab** (`Sheet`): `alert`, `confirm`, `prompt`, leaving a page that asks for it, sending a form again, name and password, a
+  file that comes and a file that a page wants. The heading is the browser's and names the page by what the browser itself knows of it,
+  a frame with both names: "ads.example, in a page of bank.com, says" (`Tab::nameOf`). While it stands that page gets no
+  key and no click, and the browser's own keys go on. A tab behind that asks gets a sign and is not brought to the front. An answer counts only after the user has had the box before their eyes for half a second (`Sheet::takesAnswers`);
+  a key or a click that comes earlier begins that time anew, and so does a box that comes back to the front. One that has moved takes no click for as long (`takesClicks`), but keys. No key gives an answer that was already down. Three more may wait behind it, what comes beyond is refused.
+  Returning to an empty tab used to start an address edit even with a file question showing, so Enter could not answer it.
+  `showTab` and `tabAsksToClose` leave the keys with a waiting sheet. A new empty tab starts its edit in `showTab` alone.
+  Answering a question starts no edit. An explicit address edit still takes the keys and a later question leaves that edit alone.
+  A press at a changed position waits for the sheet to be painted there and restarts the pause.
+  Headings and warnings wrap. Long names keep both ends. Buttons continue on another row where needed.
+  `Sheet::layoutFor` retains the layout for the question, width and room. Removing the silence option invalidates it.
+  `Ink::linesOf` adds word widths and stops when the sheet has enough lines to decide where to show an ellipsis.
+  A full queue tells the user when it refuses a file. Page-initiated form resubmissions count toward silence.
+  A login counts unless a user navigation is pending. The challenge has no navigation ID, so a login from
+  the old page during that interval can also be shown despite an earlier request for silence.
+  From the second question of a page on it can be silenced until the tab shows another page, and those of the page that wait are refused with that. A question about a file outlives the page that sent it
+  (`Question::outlivesPage`). In a low window the page's words are cut first and what a field offers next; the browser's own words and the buttons have their place before them (`Sheet::layoutFor`). Every end of the page, the tab or the browser refuses what is open, for a listener that is dropped unanswered stops the engine.
+- What a page says before it is left (`beforeunload`) is not shown; the user reads the browser's own sentence. The page's own "no" does not hold it, only the user's "Stay" does
+  (`Answer::isGiven`: a question that nobody could see, or that ended with its page, is no "Stay"),
+  and it has half a second to ask (`WebPageProxy::askPageBeforeItIsLeft`). Closing the window asks no page.
+- Name and password go to the site or proxy that asked and are kept for the session. The question says when they travel unencrypted, and shows the realm in quotes as the
+  server's words. Only the schemes that take a name and password are asked for: curl's backend takes any credential as leave to go on with a wrong
+  certificate, so that challenge never reaches the user, and there is no way past a wrong certificate.
+- **A list never leaves the page's part of the window** (`Menu`). The browser accepts one context menu within two seconds of a right press
+  and one page list within five seconds of a key or button sent to that page. It clips control coordinates before adding the page offset.
+  A list that cannot show one row closes with no choice. A press outside ends it and reaches the browser controls, but stops over the page.
+  A browser menu waits 500 ms after display or movement. A page list waits 300 ms. A press during the pause restarts it. Only a later press
+  can choose on release, except when the user holds the opening press and releases elsewhere after the pause. "Open in a tab behind" sends the
+  page the middle click again at that place, so the new tab gets the link's request and not one that seems to be the user's own.
+- The finder (`Finder`) asks the page for words and shows two numbers that the page answers. An answer to words that have changed since is passed over. The words are kept when it closes,
+  and no other page is asked for them before the user says so.
+- **Nothing that a page sends is saved unasked** (`Downloads`). After "Save" the file goes to `~/downloads` under a name that was free (`O_EXCL`), never over another file; the
+  name is one line of at most 200 characters, without a place, a leading dot or signs that nobody sees (`fileNameFor`). The network's process writes it into the directory that it shares with the
+  browser, and only the browser moves it. Four files per page and 64 in all may wait for a server or the user. At either limit `Downloads::take` calls
+  `WKDownloadEnd` immediately and the window gives notice. Both download callbacks follow `DidStart`. The network process finishes registering
+  the download before its run loop handles cancellation. A user close ends its waiting downloads (`tabHasGone`). There is no time limit for a server.
+  `pageChanged` retires server waits without a click. A clicked file or a question already shown keeps its place
+  outside the incoming page's count and silence control. A lost file drops the callback with the download. Its
+  failure line survives a tab close. Refusing a file cancels the download in both processes through `WKDownloadEnd`.
+  On a page's own close, `pageChanged` ends server waits without a click before counting. The opener needs room
+  for its questions, its own server waits and the transfer. `moveWaiting` changes the tab number before the opener
+  takes the questions. A foreground close returns there even for a link opened behind. Without room, an empty
+  replacement tab takes the questions and waits. A file question's answer belongs
+  to `Downloads`. Moving it preserves the edited name and starts a fresh pause. Only the current tab handles silence.
+  A file outlives its tab once it is saved and ends with the window, which says so once before it closes.
+  `Downloads::move` checks the regular file's size and syncs its writable descriptor. It reserves a free final
+  name with `O_EXCL`, verifies the renamed inode and checks close. When a copy is needed, `copyAndClose` writes
+  exactly the source length to a hidden sibling, checks sync and close, then the window can publish it. The same
+  helper completes chooser copies before giving their names to a page. A failed transfer removes its partial
+  output and the window cleans up the private source. If removing a visible target fails too, its line gives
+  the actual name and asks the user to check the directory.
+- A tab opened only for a file closes and the tab with the link gets the question if it is still there and awake.
+  In round 188 (`saves-link`) the network could announce the file before the page ended the load. The question then stayed in the empty tab behind.
+  `Window::fileComes` now allows the first request from `loadBehind` in either order. It still counts as `isAsked()` for the address, title, errors and input.
+  `wasUsed()` remembers an address submitted in that tab, Reload, Stop, Back, Forward or input to its page even after the request ends. An automatic retry
+  of the link leaves it alone. Both the choice of tab and the queued close check for use, a page that has arrived and an address being edited.
+  If the user switched to that empty tab, the tab with the question comes to the front when it closes. The queued close carries both tab numbers.
+  If the destination has gone, the queued close leaves the empty tab open. An automatic close cannot take the last tab.
+  A close in the background leaves focus alone.
+- **A page gets a copy of a chosen file, and its name, never where it lies** (`Chooser`). The copies lie in the shared directory with mode 0600 and go with the tab. Regular files only; names that begin with a
+  dot are offered only after a dot. The engine tells pages that there are no directories to choose (`DirectoryUploadEnabled` is off).
+  A positive size sets the number of bytes to copy, including when a file grows. An early end fails.
+  A file served with size zero is read to the end. Downloads still require the exact reported length.
+  The copy is known to that process of the page alone: when the page is loaded again in another one, its form comes back without the file (`FileInputType`, `gives-again`).
+  A form that is sent takes the file to the website that it goes to, also when that is another one (`sends-other`, `sends-on`, `sends-tab`), and there once more after "Send again", whichever process asks
+  (`sends-killed`, `sends-back`). Each copy has a directory of its own named with 128 random bits. Only a
+  browser request for that entry can renew permission for the main frame's saved file. A restored child
+  frame without permission skips the submission. The parent can finish loading.
+- **A page reads only what its user pastes into it, and what it copies counts only within 5 s after its user's own key or press** ([[sub-webkit]] holds both rules). The window asks the
+  clipboard first and sends the key that pastes after it (`Window::paste`); every event in between waits, so the order stays.
+  If the page, address edit, finder or field of a question that had the keys at the press has lost them when the text comes, the window drops the paste and says so after the waiting keys (`Window::pasteTarget`;
+  runs `clip-moves`, `clip-closes`, `clip-asks`). Each waiting event records who has the keys and what lies under the pointer.
+  `Window::deliver` drops stale input. A user action earlier in the queue can redirect the following keys, as when changing tabs.
+  Releases still retire holds. `TileScreen` timestamps the batch on the reader thread, before dispatch. Paper steps take their own time.
+  The recorded time decides the pauses on boxes and lists. Leaving the address edit restarts the box pause except for a click in that box.
+  What is copied is plain text of at most 1 MiB without control characters but TAB and LF (`Clipboard::clean`): a page could
+  hide a command for a terminal among them. A field with a password copies nothing, and a copy that has nothing left after that is refused, so that no page empties the clipboard. On a tile the clipboard is the browser's own (`OwnClipboard`) until the desktop gives a program with a tile the address of its clipboard.
+- **What a user drags stays in its page's process** (`Window::m_drag`, [[sub-webkit]]). The browser hears that a drag wants to begin and gets a picture for the pointer, which it reads only when that has four bytes for each point
+  and lies whole in what the page's process has shared (`PageDrag::begins`); it lets it begin only while the button is
+  down that this page got. From then on the page gets no event of the mouse but where the pointer is over it. Outside of the page the drag is nowhere, and a button that goes up there drops nothing. Escape, any other key but Control and its like, another tab,
+  another page and the loss of the input end it, and the window looks for that before each picture as well (`lookAfterDrag`). The press after a drag is a first one, wherever it is. The sign beside the pointer is the browser's.
 - `Screen` hands out one picture at a time. It may be painted until `show()` gives it back with the rectangles that changed; each lies inside the picture.
 
 ## Mechanism
 
 `Window` owns the tabs and one `Screen`. All that changes is united in a `Region` and painted once per turn of the loop (`schedulePaint`), at most 16
 rectangles, more become their bounds. The two lines are drawn by `Ink`: boxes and signs with Skia, text with WebCore's own `FontCascade`, so that they have
-the fonts that pages have. The page's part is `WKPagePaint` straight into the picture, 62 lines below its top.
+the fonts that pages have. The page's part is `WKPagePaint` straight into the picture, 62 lines below its top. Above the page lie, from the back to the front, the lines of
+the files that are saved (at the bottom, four at most), the question, the finder, the notice and the list.
+
+`Sheet` and `Menu` hold the answer and give it out in their destructor, after the tab or the window has let go of them: what comes of an answer may open the next question, or close the tab.
+A sleeping tab is one whose process was ended (`WKPageTerminate`), nothing else. WebKit writes the words of the forms and the place in the page into the history when a page stops being visible, and
+`WKPageReload` without a process goes to that entry in a new one. `WKContextSetMemoryIsShortCallback` calls when the user's memory account changes its level; on Linux nobody counts, and the test's step `short` says it.
+
+`Chooser` lists what begins like the last part of the line, at most 8 names, and copies what was chosen. `Downloads` renames the complete file, or copies it when `~/downloads` lies on another file system.
+A copy (Ctrl+C) that a page has not made yet when its user pastes is waited for (`WKPageCallWhenHandled`, two seconds at most, and that once). When the text that is pasted is still what a page of this browser copied last,
+by the number that the clipboard gave that copy, the page gets the markup too.
 
 `Tab` is one `WKView` with its clients. An eligible middle-click or Ctrl-click opens a link behind the current tab,
 after earlier links opened from it (`linkedFrom`, `WKNavigationActionIsForPageOfItsOwn`, `Window::openBehind`).
@@ -131,7 +247,7 @@ Before answering the policy listener, the tab asks `WKNavigationActionCopyReques
 can open behind. A different or missing site on either side marks the copy cross-site. A link already marked cross-site stays so.
 The request in `Tab::Wanted` carries the link's source through retries and `takeRequestFrom`, including for a file.
 The pending address stays on the line. WebKit distinguishes the link from an address entered by the user.
-A failed copy or the 20-tab limit can give the current tab a notice. A background link without an opening
+A failed copy or the 80-tab limit can give the current tab a notice. A background link without an opening
 press returns silently. `window.open` and `target=_blank` can come to the front only when the opener is current,
 takes input and the user is outside the address field.
 
@@ -169,6 +285,12 @@ steps (keys, clicks, a size; a step of the mouse waits until the page's own pict
 `notice`, `trouble` and `because` read what the window painted last (`ScreenClient::State`). `TileTest.cpp` plays the display itself, so that `TileScreen.cpp` runs on
 Linux too: a display that refuses, dies, hangs or closes the window.
 
+The paper step `count` asks the front tab once for the estimates in [[sub-webkit]]. It prints `paper: count` and the tab number, `kept` (1 if the window
+holds a navigation, request or history item for retry), `entries`, live `frames`, `savedFrames` during handoff, `mapped` and distinct `navigations`, and substring `slices`.
+Each byte pair is written as `used/reserved`. Add `list` (the list and its vector), `history` (the entries together) and `loads` (what the loads add).
+Compare `history` with `separate` (sum of entries measured individually). The other figures are `current`, `largest` and `saved` (what the earlier trees add to the live ones).
+With no front tab or on arithmetic overflow it prints `paper: count incomplete`. Ordinary screen state queries do no counting.
+
 On the device `ls-halcyon-boosty` types into a Halcyon session and reads the tile's title, which is the page's own and which the status bar says on the serial
 line. Its pages are those of the Linux tests, served by `curl-peer.py`. It takes the page's place in the tile from two answers of the page to the pointer, cuts
 that part out of a picture of the screen (`tile-look.py`) and asks that every point is the one that `pagepaint` gives for a page of that size. That a
@@ -177,7 +299,12 @@ port's own name to every server; the public roots are tried by `ls-webkit`, unde
 
 ## Data structures
 
-- `Window::m_tabs`, `m_current`: at most `mostTabs` (24); the 25th is refused with a sentence.
+- `Window::m_tabs`, `m_current`: at most `mostTabs` (100). At `mostTabsForPages` (80) tabs in total only the user can add more.
+- `Tab::m_sheet`, `m_questions`: the question that the user sees and those behind it. `Tab::m_isPageSilenced` holds until another page is there.
+- `Tab::m_isAsleep`, `m_nameAsleep`, `m_lastSeen`, `m_writtenPage`: a tab without a process, what its tab goes on saying, and what decides who sleeps first.
+- `Window::m_menu`, `m_finder`: one each, of the page in front; they go with that page.
+- `Window::m_waiting`, `m_pasteThen`: the events that came while the clipboard was asked.
+- `Downloads::File`: asked, comes, moves, here or lost. The engine's download object goes when the file is complete or has failed.
 - `Tab::m_wanted`, `m_navigation`: what the user asked for (an address with what goes along, the page once more, or an item of the history), and the navigation that is to bring it. With a request and
   without a navigation it has failed, and a trouble says why. `m_timesLost` counts how often it was ended by somebody else.
 - `Tab::m_end`: why the page's process has ended.
@@ -193,6 +320,9 @@ Everything but the surface is the main thread's. The tile's queue makes all call
 one after the other; the reader's thread only reads events and hands them to the main thread. The pixels are written by whoever has the picture: the main
 thread between `pictureIsHere` and `show`, the queue otherwise. The reader ends before the surface is closed, for it reads through it. At the program's end
 the main thread waits two seconds at most for each of the two (`Tile::close`), so that a display which does not answer keeps no engine from its end.
+Work that a slow file server could hold up has queues of its own: looking up names and copying a chosen file (`Chooser`, a queue each), moving a complete file (`Downloads`). Each leaves when it is told that it is over
+(`m_isOver`, `Shared::isOver`), and its answer goes to an object that may be gone (`WeakPtr`, or the box `Window::m_self`). The end of the program waits two seconds at most for the queue that moves files.
+The window's end first lets go of the list, the finder and the tabs: what they still owe an answer for reaches the rest of the window.
 What crosses between them is a value or a copy: a WTF `CString` counts its users for one thread only, so the title goes to the queue as an `isolatedCopy()`.
 
 ## Invariants enforced
@@ -214,6 +344,11 @@ a browser notice. Position inside the page rectangle alone cannot identify the a
   A process swap (`kWKProcessTerminationReasonRequestedByClient`) is no trouble.
 - A provisional failure of the user's navigation can replace the page with `Tab::Trouble`. A failure of another navigation
   can leave the page in place and give the current tab a notice (`Tab::failed`).
+- A crash reads as a shortage only for critical pressure at exit (`kWKProcessTerminationReasonExceededMemoryLimit`).
+  An earlier shortage can go unreported. The account generation includes machine-wide changes. See [[sub-webkit]].
+- A sleeping page that does not come back has a trouble like any other load that failed.
+- A file that breaks off, finds no room, or meets 1000 files of its name: its line says "Not saved" and why. A download that needs a name and password is refused.
+- The clipboard does not answer within two seconds, refuses, or the text is too large: a notice; what was copied before is still there, and the keys that waited go on without the text.
 
 ## Performance
 
@@ -226,28 +361,39 @@ Not measured on Thylacine. A turn paints what changed and nothing else; the pict
 - What ends a load that the user asked for? Each way needs an answer in `lookAfterAwaitedNavigation`: a load that goes without a word leaves the line, the
   keys and the page apart for good. The engine has one place for a load that needs another process, so a page that goes on takes it from the user, to another site (`roams-late`, `roams-back`) or within its own (`homes`). The load that is put aside there says "cancelled" (`ProvisionalPageProxy::cancel` sets `WebPageProxy::m_isProvisionalPagePutAside`, whoever calls it) and is begun again; without that it counts as one that its own website ended, and the user reads so of a site that has done nothing.
   Only an error with the code of "cancelled" is an end of that kind: a file that the window refuses has the same type (`refuses-far`).
-- The answer of a form is looked for in the cache first. That load fails when it is not there, and the next one, which asks whether the form may be sent again, takes its number along (`FrameLoader::retryAfterFailedCacheOnlyMainResourceLoad`; `back-form`, `back-form-far`).
+- The answer of a form is looked for in the cache first. That load fails when it is not there, and the next one, which asks whether the form may be sent again, takes its number along (`FrameLoader::retryAfterFailedCacheOnlyMainResourceLoad`; `back-form`, `back-form-far`). "Not now" ends what the user has asked for only when the question came of that; a page that goes back by itself leaves it alone (`asks-own`).
 - What the page's process still has before it when its user ends a load: the browser's leave to go back may come after the end (`WebPage::stopLoading` forgets the question; `back-escape`).
 - A tab that a page has opened without an address has no entry in the history. When its process is gone nothing can be loaded again, no process is begun for it, and nothing says that Ctrl+R would help (`WKPageBeginReload`, `Tab::withWayBack`; `ended-nothing`).
 - Every new state of a tab: what does the line say, who has the keys, what ends it? `windowtest.sh` has a run for each.
   `windowplant.py` takes each of these rules back once, and `windowplanted.sh` asks that its run turns red then. The step `losses!` reads how often the user's request was ended by others (`Tab::timesLost`): a run that
   arrives in the end says nothing of the way there.
+- An answer that nobody gave: can a question, a list or a file be decided by a key that was down before, by a click meant for what lay there before, or by the page? Is every listener answered on every way out?
+- A tab that sleeps: is there anything in it that the engine cannot bring back? Whatever is added to a page's state needs its line in `Tab::maySleep`.
+- Where does a file's name or path come from, and who reads it? The sender's name goes through `fileNameFor`; the user's own path is never told to a page, also not in an error.
+- What can a page's process say that no page can say? `forged.html` sends such messages from inside (a picture that is shorter than it says, another site's name for a box, the browser's list without a click, the clipboard once more), in
+  runs `forged-*` that only the planted build has.
+- What does a page learn from the clipboard without a paste, and what can it put there without its user?
 - Every rectangle that reaches `show` must lie in the picture (`PaperScreen` asserts it) and every changed point in one of them (the step `whole`).
 - A picture that is used after it was given back or after the surface went: `m_isPictureOut`, `takePicture`.
 - A tab that closes from inside one of its page's own calls (`tabAsksToClose` waits for the next turn).
 
 ## Seams
 
-- No menu, dialogs, search in a page, `<select>` lists, context menu, clipboard, drag and drop, downloads or sleeping tabs yet; a form is not sent a second time. Order and
-  shape: `docs/BROWSER-CHROME-DESIGN.md`.
+- No menu of the browser's own beside the address line. Nothing is dragged from one page or program to another. Order and shape: `docs/BROWSER-CHROME-DESIGN.md`.
+- The desktop's clipboard: `Screen::clipboard()` is the place for it. A program with a tile gets no address of that service yet.
 - The tile's client has no call for the pointer's shape.
 
 ## Caveats
 
-- The undo list of a page is as long as its process likes; its bound belongs to the memory that a tab may take (B-6d).
+- Of a page that slept, what only its scripts held is lost, as after loading it again.
+- How much memory is short is the kernel's word at the browser's account. A page's own account may be at its limit while the user's is not; that ends or relieves the page alone.
+- A page that was silenced cannot offer a file either; a notice says so.
+- A page that takes the answer of a form as its own way to reload is never put to sleep, and a tab that its user wrote one letter into neither. Thirty of those, and no other tab opens.
+- Files whose server never answers keep their places until their tab goes.
 
 ## Provenance
 
 Written 2026-12-26 for B-6b; votes 239 (a line of tabs), 237 (the CPU paints) and 242 (a search engine that the user names). The
 second review of the window (2026-12-26) is where the rules on who made a page and on leaving one come from; the third (2026-12-27) made back, forward and
 loading again requests like an address.
+The first review of the half with tabs, questions and files (2026-12-28) is where the rules on names of frames, on the box's pause, on room for the browser's own words, on tabs that never sleep and on workers' processes come from.

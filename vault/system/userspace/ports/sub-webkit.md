@@ -19,6 +19,8 @@ code:
   - usr/ports/webkit/patches/0012-thylacine-pagepaint-b5.patch
   - usr/ports/webkit/patches/0013-thylacine-confined-pages-b6.patch
   - usr/ports/webkit/patches/0014-thylacine-window-b6.patch
+  - usr/ports/webkit/patches/0015-thylacine-tabs-b6.patch
+  - usr/ports/webkit/patches/0016-thylacine-history-count-b6.patch
   - cmake/Toolchain-aarch64-pouch-cxx.cmake
   - cmake/Platform/Thylacine.cmake
   - usr/ports/webkit/sunspider-run.js
@@ -29,6 +31,7 @@ code:
   - tools/interactive/page-look.py
   - usr/ports/webkit/nogl/mknogl.py
   - usr/ports/webkit/tests/page.html
+  - usr/ports/webkit/tests/eats.html
   - usr/ports/webkit/tests/loop.html
   - usr/ports/webkit/tests/reach.html
   - usr/ports/webkit/tests/keep.html
@@ -1012,8 +1015,56 @@ under `thylacine/`.
   without a home, nowhere (an empty path is no directory for its users). `lib/webkit` is made with mode 0700, because the files under
   it have the modes of any file; one that stands there already keeps its mode. It holds `lock`, `own` (what the browser itself opens and empties, `websql` at every start), `kept`
   (the network's: `isOfNetworkProcess` names its stores, and whatever it does not name is the browser's) and `tmp`. Cookies lie in `kept/data/cookies/cookies.db`
-  (`defaultCookieStorageFile`); a session without a file keeps them in memory. Fonts come through fontconfig from `/lib/font`. The
-  pasteboard is kept in memory by type; more than 4 Mi characters empty it, for a page's process writes unasked.
+  (`defaultCookieStorageFile`); a session without a file keeps them in memory. Fonts come through fontconfig from `/lib/font`.
+- *What a page may take* (patch 0015). Each page's process is born in a memory account of its own below the browser's (`ProcessLauncherThylacine`, `posix_spawnattr_setaccount_np`), which may hold 512 MB or a quarter of what
+  the user's programs may use together, whichever is less; without an account no page's process starts. `memoryFootprint()` is what that account has used, and `computeAvailableMemory()` its limit, so that WebKit's caches and the collector take their size from it.
+  `MemoryPressureHandler` gives back what it can at half and at three quarters of the limit (its own look, every 30 s) and whenever the kernel says that less than an eighth or a thirty-second is left (`MemoryAccount::watch`, a descriptor in the run loop); it rests at least 5 s,
+  and twenty times as long as the work took. A page's process that is still at its own limit after that ends itself.
+  `ProcessLauncher::wasShortOfMemory` reports `ExceededMemoryLimit` for a crash only when the account reads critical at exit.
+  An earlier shortage can be missed. ACCOUNT_QUERY exposes one generation for changes in pressure, limits and refusals.
+  A separate refusal count would distinguish a refusal from a pressure cycle. Limits for the other three memory classes
+  await measurements on the device. An undo list holds 1000 steps. Whoever makes an account below its own can be read by no debugger from then on.
+- *A test counts what the browser keeps* (patch 0016, `WKPageCountRetained`). On request the UI thread walks the page's list, then its outstanding loads, with one set of object
+  identities for that call. The live children are in `WebBackForwardListFrameItem`. During a handoff the earlier tree in `m_before` has its children in `FrameState`.
+  Count fixed records and the used and reserved space of their vectors, including document strings, policy data, body elements and serialized state.
+  Both live items and pending navigations retain a visit. Count the protocol and host strings of its destination origin.
+  The port and the two visit decisions lie in the fixed record. Shared strings and script values count once.
+  File elements cost their paths. A substring costs its visible extent and header, and the sample reports how many such views it saw.
+  A second estimate sums entries in isolation, counting shared storage once per entry. The current entry and the two independent maxima include any earlier tree.
+  Loads add the requests, headers, bodies, redirects, frame and action data, substitute data and retained history of the navigation map and both page-held navigations,
+  plus the provisional request and URL. The estimate omits allocator overhead, hash tables, opaque attachments, caches and references held only by the window.
+  No sample survives the call in the engine. No limit is imposed. See [[sub-boosty]] for the paper screen's `count` step.
+- *Workers without a page.* Patch 0013 accounts for dedicated worker processes in the pool. Patch 0015 reads the
+  `for-workers` launch option to give each a quarter of a page's memory and excludes them from `WKContextCountPageProcesses`.
+- *The clipboard* (patch 0015, `PageClipboard`) is the browser's. A page's process reads what the browser gave it for one paste of its user, until it has handled that key or command, and nothing at any other time; it writes only within 5 s after
+  its user's own key, press or command (`WKPageUserActs`), 4 MB at most. How often others copy is not told (`changeCountFor` counts the process's own). Markup and a site's own data go along only when the text is still what a page of this browser copied last, and a site's own data to the same site only.
+  On Thylacine the editor and script readers check the document's pasteboard origin for both paste and drop.
+  When it differs or the source is unknown, both call the same markup sanitizer before using HTML.
+  Only HTTP, HTTPS and data URLs survive its subresource URL filter.
+  `navigator.clipboard.readText()` and `execCommand('paste')` stay refused. The files that GTK and WPE share for it replace the empty ones of the smaller ports; no message carries a file's name.
+- *Files that come and go* (patch 0015). A load that becomes a file is handed to the network's process by the page's, which waits until that is written (`WebFrame::convertMainResourceLoadToDownload`): the browser ends a page's process that has nothing left to load. A download is asked of the client first (`WKDownloadSetTaker`); the network's process writes it into the one directory that it shares with the browser. A file for a page is copied there by the client (`WKFilesCopyDirectory`), and the page gets the
+  copy's name as the network's process has it. A page's process keeps the paths that were chosen in it (`pathsGivenToThisProcess` in `FileInputType.cpp`) and takes no other out of the saved words of a form: the network's process ends whoever names a file
+  that it was not given, and a page would end again at each reload.
+  On Thylacine, Curl and Blob downloads use `FileHandle::writeAll` and `flushAndClose` before reporting completion.
+  A short write continues with the remaining bytes. The first error survives cleanup. The browser checks the
+  unencoded length when supplied and the reported byte count otherwise. Encoded Content-Length counts wire bytes.
+- *A form takes its files along* (patch 0015). The page of another website has a process of its own, which the user gave nothing. `WebPageProxy::letNameFilesOf` lets whoever gets the
+  load name the files in its body: the same process before the answer to its question, another one before its load, and in both cases the load waits until the network's process has heard
+  it. The process that asks must have been given each of them (`decidePolicyForNavigationAction`, a `MESSAGE_CHECK`). `m_filesOfForms` remembers which file went to which site from
+  this page, the last thousand. Count up to 1000 names per body including duplicates, then use a set for
+  exact path comparisons. A new tab receives these paths before the page asks about the load.
+  `mayNameAgain` checks the outstanding browser navigation, entry address, main frame body and site/file
+  record. `filesToGive` checks the selected process before use and again on a deferred process swap.
+  Only that site's process or a fresh one chosen for it may receive renewed grants. When the browser
+  supplied a frame's saved body but permission is missing, ignore its load. A child frame never renews
+  a grant. A name outside both the grant set and that frame's saved body remains a bad message.
+- *Leaving a page* (patch 0015). After the user's answer, check that the destination process still exists.
+  If it died during the question, repeat process selection with the same navigation and policies. Give the
+  original completion to the pool once. A second failure ends the load without asking again.
+- *Dragging* (patch 0015, `PageDrag`, `WKPageDragThylacine.h`). The page's process keeps what is dragged (`WebPage::keepDragged`) and hears only places (`DragInPage`): one at a time, and after its answer the last one. An element is told first
+  that the drag has entered it and says only at the next event whether it takes anything, so the browser asks again every 150 ms while the pointer rests over the page (`PageDrag::askAgain`). The browser gets a picture of at most a million points, with four bytes for each (the page's process says how many, and whoever paints it reads four), and
+  whether the page would take it. The hotspot is clamped inside the picture, or (0, 0) without one. A drop asks the page once more whether somebody takes it at that place, twice when the place has only just been entered, and only then drops (`WebPage::dragInPage`); a link that is dropped loads nothing. Whoever began it hears the end of it in every case (`dragEnded`).
+- *A `<select>`* is the client's list (`WebPopupMenuProxyThylacine`, `WKPageSetListClient`); without a client the page hears "none" at once. *Words in a page*: `WKPageFindWords` counts the place of the selected one anew from the page, where upstream's index counts steps.
 - *One browser of a user keeps data at a time.* A database file cannot be shared by two processes here: its log's index would be a shared
   map of a file. `isOursToKeep` (`WebsiteDataStoreThylacine.cpp`) takes `lib/webkit/lock` with `flock`, and the browser's process holds it until it
   ends, however it ends. A second one is refused, keeps nothing, as without a home, and says so in one line. `SQLiteDatabase::open` asks for
@@ -1080,7 +1131,8 @@ picture, and with `#moves` the same page has to live through sixty frames of eve
 A page that goes on after it was loaded ends its title with `...` for as long as it does, and `pagepaint` paints it after that. It asks
 the page itself for the title (`document.title`): the browser is told a new title in a message of its own, which may come after the one that
 the page was loaded. `tests/loop.html` puts the time of a loop into its title: with
-the compilers on it must take at most half of what `JSC_useJIT=0` takes, and both sums must be right. `tests/keep.html`
+the compilers on it must take at most half of what `JSC_useJIT=0` takes, and both sums must be right. `tests/eats.html` takes 16 MB after 16 MB
+and is for the window's scenario, `ls-halcyon-session-boosty`. `tests/keep.html`
 comes over HTTP from the device's own `httpd`, with `pagepaint --keep` (the default data store in the place of one in memory): the
 first load leaves a word in a cookie, local storage, a database and a script's cache, and 100 KiB in the last two, which keep that
 much in files of their own, an answer in the disk's cache and a service worker whose script is larger than a page of memory; the second, a
@@ -1296,16 +1348,11 @@ B-2e2's kernel sync. B-2e3 also fixed the `ref.cast` that dropped its null
 check with no fault handler and the exit stubs that crashed on a full pool
 (both OPEN-BUGS 2026-10-13).
 
-A file that a page sends must be named where the network's process has a name for it, so a file dialog has to copy the chosen file under the stores first (B-6e);
-`File.lastModified` is unknown to a page's process; and a local file that the engine cannot show must not become a download, which the network's process would answer with
-that page's end. One slow file server holds up all local pages, for one thread reads them. Pages see the
-fonts of `/lib/font` alone, not those in a user's own directory. `WebPasteboardProxyThylacine` answers any
-page's process that asks, so one that was taken over reads what the user copied in another page: a read has to follow a paste of the user's.
+`File.lastModified` is unknown to a page's process. One slow file server holds up all local pages, for one thread reads them. Pages see the
+fonts of `/lib/font` alone, not those in a user's own directory.
 
-Nothing tells the engine that memory runs short. The port takes WTF's generic files, so `memoryFootprint()` is 0 and
-`MemoryPressureHandler` never fires; GTK and WPE free their caches near a limit and end a page above it. Here a page's
-process grows until the kernel refuses it a page (I-32) and ends by itself: contained, but with nothing given back first.
-A cure needs the process's own page count.
+The reason `ExceededMemoryLimit` is a guess at one end: a process that crashes for another cause after its account came near the limit is called short of memory too, for the account has no word for "refused" alone.
+Only allocated memory has a limit of a page's own; what servers and the kernel keep for it counts at the user's.
 
 A browser that is killed leaves its temporary directory. Beside a store that is `tmp` in it, and the next browser that holds the store empties it. A browser
 that keeps nothing has `/tmp/WebKit-XXXXXX` (mode 0700, on the disk) and holds the lock `lock` in it; the next one that keeps nothing deletes every such directory

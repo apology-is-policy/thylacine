@@ -19,6 +19,7 @@ code:
   - tools/interactive/serial-listen.py
   - tools/interactive/test-serial-bridge.py
   - tools/interactive/ls-halcyon-session-instrument.exp
+  - tools/interactive/ls-halcyon-session-boosty.exp
   - tools/interactive/ls-halcyon-clipboard.exp
   - tools/interactive/ls-halcyon-clipboard-async.exp
   - tools/interactive/ls-nora-stopped-copy.exp
@@ -1030,6 +1031,28 @@ The fixture must use the explicit CI image (`HALCYON_SESSION=n`): automatic
 Halcyon login consumes the serial session and invalidates these serial-driving
 scenarios. The updated harness comment removes the obsolete Linux-only server
 restriction. Native Haul tests also pass 53/53 including live server interop.
+
+## The browser's window in a tile
+
+`ls-halcyon-session-boosty` starts `/webkit/boosty` from a session's shell over
+`/webkit/tests/window.html`, a page whose title says what reached it. The
+session's status line prints the title of the tile in front, so the page answers
+through the serial log. The scenario checks the size after a zoom, typed text in
+a field that was clicked, a followed link, Alt+Left, a page from the guest's own
+`httpd`, a port where nobody listens, and the end: status 0 and no process of
+the engine left. `eats.html` takes 16 MB after 16 MB and says so in its title;
+its process has to end between 64 and 512 MB, the browser goes on, and a tab
+without a page goes by its address again, which is how the log shows the end.
+The second page, as `pagepaint` paints it in the guest at the tile's size, has
+to be what the tile showed, pixel for pixel (`boosty-same.py`). For TLS the host runs `boosty-peer.py`, whose certificate comes
+from an authority made for the run. The browser refuses it first, which the
+server hears as the alert `UNKNOWN_CA` and no request; then the shell binds a
+directory with that authority over `/etc/ssl/certs`, and the same address shows
+its page. `boosty-look.py` finds the page in a screendump by the colour
+of its ground, which gives the clicks their origin and shows that the page fills
+the tile. It needs an image with the browser, the session and the Instrument
+profile, and skips on any other; `WINDOWPAGE` in the pool's contents is its
+lever. The scenario has not run in a guest yet.
 
 ## Per-attempt pool fallback and readiness witness
 

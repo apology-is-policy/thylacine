@@ -25,6 +25,8 @@ struct ShownAddress {
 // An address may be as long as a page likes. What is longer than this is cut, so that nothing here takes long.
 constexpr unsigned longestShown = 4096;
 ShownAddress shownAddress(const String& address);
+// The website alone, and nothing for what is of none. An address that is longer than longestShown is handed over with one character more, never cut to it: its end may be what names the site.
+String siteOf(const String& address);
 
 // Somebody else's words for one line of the browser's: nothing in them breaks the line or turns the text around them. Where the place of what was
 // dropped matters, a stand-in is put there.
