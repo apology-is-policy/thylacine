@@ -192,13 +192,14 @@ def main() -> int:
         for given in (a.salt, a.new):
             if given is not None and not re.fullmatch("[0-9a-f]{16}", given):
                 p.error("a salt has 16 hex digits")
-        while True:
+        for left in reversed(range(16)):
             salt, new = (int(given, 16) if given else int.from_bytes(os.urandom(8), "big") for given in (a.salt, a.new))
             try:
                 line = make(a.card, a.written, salt, new, a.mib, a.boot, a.first_mib, a.system_mib)
                 break
             except Alike:
-                if a.salt and a.new:
+                # The new bytes alone may be to blame, so another salt for the old ones is no cure for those that were given.
+                if a.new or not left:
                     raise
         print(f"{a.card}: {a.mib} MiB. {a.written}: {line}", end="")
     except (OSError, ValueError) as e:

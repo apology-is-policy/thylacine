@@ -49,7 +49,7 @@ FAULTS = dict(
     a_warden_that_runs_is_taken_for_gone=("            return Left::Watched;\n", "            break;\n"),
     the_others_get_what_is_left=("    for _ in 0..OUTLIVING {\n", "    for _ in pauses..OUTLIVING {\n"),
     any_end_counts=("Seen::Ended(0) => {", "Seen::Ended(_) => {"),
-    does_not_wait_for_the_end=("until.next(w, ENDING));\n", "until.next(w, ENDING));\n    if true { return Some(bytes); }\n"),
+    does_not_wait_for_the_end=("until.next(w, ENDING));\n", "until.next(w, ENDING));\n    if true { return Some(found); }\n"),
     does_not_close=("    w.close();\n", ""),
     closes_only_a_good_one=("    w.close();\n    let found = read?;", "    let found = read?;\n    w.close();"),
     any_line_will_do=("&& said[..n] == wanted[..n]", ""),

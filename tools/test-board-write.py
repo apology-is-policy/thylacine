@@ -40,7 +40,7 @@ FAULTS = dict(
     any_number=("(write, at, bytes.len() as u64) == (self.write, next.at, next.len)", "(at, bytes.len() as u64) == (next.at, next.len)"),
     any_place=("(write, at, bytes.len() as u64) == (self.write, next.at, next.len)", "(write, bytes.len() as u64) == (self.write, next.len)"),
     any_length=("(write, at, bytes.len() as u64) == (self.write, next.at, next.len)", "(write, at) == (self.write, next.at)"),
-    any_bytes=("same &= list.payload(sector, write)[from..from + part.len()] == *part", "let _ = (sector, from, part)"),
+    any_bytes=("same &= list.payload(sector, write)[from..from + part.len()] == *part", "{ let _ = (sector, from, part); }"),
     a_short_write_is_whole=("n if n == bytes.len() as i64 => {}", "n if n > 0 => {}"),
     a_failed_write_is_done=("            n => return Err(No::Failed(n)),\n", "            _ => {}\n"),
     the_same_piece_for_ever=("        self.done += next.len;\n        if self.done ==", "        self.done += next.len;\n        if next.len ==", ),
@@ -198,6 +198,10 @@ def judged(tool, cards: pathlib.Path) -> str:
             if (cards / name).exists():
                 bad.append("a card that is none is left")
                 (cards / name).unlink()
+    # New bytes that are given and can be to blame alone: no other salt is drawn for ever.
+    asked = subprocess.run([sys.executable, "-B", tool.__file__, "make", str(cards / "none"), str(cards / "none.line"), "--new", "00000000000000f0", "--mib", "20", "--first-mib", "4", "--system-mib", "8"], text=True, capture_output=True, timeout=60)
+    if asked.returncode != 1 or "leaves sector 0 as it was before" not in asked.stderr or (cards / "none").exists():
+        bad.append(f"new bytes that cannot be told apart, with a salt of the tool's: rc {asked.returncode} {asked.stderr[-200:]}")
     for wrong in (b"2=0" + b"%d" % 16381, b"2=4294967295"):
         try:
             tool.told(re.sub(rb"2=\d+", wrong, line))
@@ -238,6 +242,8 @@ def main() -> int:
         print(f"FAIL board-write-card: {why}")
         return 1
 
+    broken: list[str] = []
+
     def planted(source: str, fault) -> str:
         for old, new in zip(fault[::2], fault[1::2]):
             source = source.replace(old, new)
@@ -261,7 +267,9 @@ def main() -> int:
         shutil.copytree(SOURCE, there)
         (there / "write.rs").write_text(planted(text, FAULTS[name]))
         if why := rustc(there, logs / f"{name}.exe"):
-            sys.exit(f"FAIL: {name} does not compile\n{why}")
+            broken.append(name)
+            print(f"{name} does not compile\n{why}", flush=True)
+            return ""
         made(load(MAKER), there / "cards")
         try:
             return run(logs / f"{name}.exe", there / "cards")[1] or judged(load(MAKER), there / "cards")
@@ -276,7 +284,7 @@ def main() -> int:
                 if not seen:
                     unseen.append(name)
     if unseen:
-        print(f"FAIL: {len(unseen)} of {len(every)} faults are not seen: {unseen}")
+        print(f"FAIL: {len(unseen)} of {len(every)} faults are not seen: {unseen}, {len(broken)} of these do not compile: {broken}")
         return 1
     print(f"PASS: {passed} tests" + (f", {len(every)} faults seen" if mutants else ""))
     return 0

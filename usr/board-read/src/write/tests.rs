@@ -359,6 +359,11 @@ fn nothing_but_the_next_piece_is_written() {
             no(&mut way, k, at, &mut out[..len]);
         }
         no(&mut way, k, next.at, &mut out[..len - 1]);
+        // Another write's bytes, under its own number and under this one.
+        list.fill(k + 1, next.at, &mut out[..len]);
+        no(&mut way, k + 1, next.at, &mut out[..len]);
+        no(&mut way, k, next.at, &mut out[..len]);
+        list.fill(k, next.at, &mut out[..len]);
         no(&mut way, k, next.at, &mut []);
         for i in [0, len / 2, len - 1] {
             out[i] ^= 0x10;
