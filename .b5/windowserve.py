@@ -6,7 +6,7 @@
 #   /act?CODE   a page that runs CODE when it is clicked  /closes?MS   one that closes itself
 #   /boxed?CODE the same without a name of its own: its server puts it into a box, and what it opens is free
 #   /busy       asks for a load of nothing without a pause      /restless   one that loads itself again and again     /roams   one that goes to another site without a pause and never gets there     /late?MS   an answer after a while      /stream   a page that never ends
-#   /homes      like /roams, but to its own site       /form       one whose click sends a form (/answer)      /zip   a file that is no page
+#   /homes      like /roams, but to its own site       /zip   a file that is no page
 #   /marks?URL  is one link to URL, blue, and brown when that was visited
 #   /talks      says what it hears from pages of its origin, and whether one of them holds its lock; a click says its own name to them
 #   /thrice?NAME   one that says that it was clicked, and clicked again. The second time nobody answers and the third time for ever
@@ -17,12 +17,19 @@
 #   /clears     a page whose site forgets what was kept of it: the one before cannot be put aside
 #   /around?NAME   a page with /field?NAME in a frame, whose title says the frame's
 #   /cookies    says which cookies came with the question, and gives one that no other site's page may use
-#   /links      links to open beside the page             /find?q=WORDS   says WORDS      /told   says what the browser told of who leads there; /told?late not to the first who asks, /told?gone not to the second
+#   /sleeper?N  a long page with a field, whose title says where it stands and what is written there     /once?N   a page the first time, and then nothing
+#   /form       a form, and its answer       /links      links to open beside the page             /find?q=WORDS   says WORDS
+#   /told       says what the browser told of who leads there; /told?late not to the first who asks, /told?gone not to the second
 #   /page?TITLE,CODE   a page that runs CODE at once      /to?URL    sends whoever asks there      /frame?N   says "frame N" in the page around it; a click goes to the next
 #   /again?HOW,NAME    a page whose click goes to second.html. Who asks for it once more gets no answer (gone; it comes again after that), or waits for ever (never)
-import collections, html, http.server, sys, time, urllib.parse
+#   /file?NAME  a file of 17,000 bytes that calls itself NAME       /files     links to files      /many   asks to save six of them
+#   /slowfile   two of ten million bytes, and no more       /cutfile   breaks off after 5,000 of 100,000      /odd   a kind that nobody shows
+#   /waits      never answers, and /waiting says how many still wait for that       /hoards   asks for six files of that kind when it is first touched; a long list is at its foot
+#   /slowly?MS,NAME   a file after MS      /apart   says what a shared worker told it that has to run in a process of its own      /goes?U   gives a file, and goes to U then
+#   /secret?N   for "cat" with the password "right"   /secrets   six frames of it        /leaves     a page that wants its user to stay
+# "tls N" is a port where the same is served with a certificate that nobody vouches for.
+import base64, collections, html, http.server, re, ssl, subprocess, sys, tempfile, threading, time, urllib.parse, zlib
 # Each page has a name of its own: another one of the same name would never be asked for.
-import re
 NAMES = [name for places in re.findall(r"^        (?:el)?if path (?:==|in) (\(.*?\)|'.*?')", open(__file__, encoding='utf-8').read(), re.M) for name in re.findall(r"'(/.*?)'", places)]
 assert len(NAMES) == len(set(NAMES)) > 20, sorted(name for name in NAMES if NAMES.count(name) > 1)
 ASKED = collections.Counter()
@@ -47,10 +54,6 @@ DOES = {
 class Site(http.server.SimpleHTTPRequestHandler):
     protocol_version = 'HTTP/1.0'
     def __init__(self, *a): super().__init__(*a, directory=sys.argv[1])
-    def do_POST(self):
-        self.rfile.read(int(self.headers.get('Content-Length') or 0))
-        if self.path.startswith('/field?'): return self.field('sent', 'slow')
-        self.say(PAGE % 'answer')
     def say(self, text, *headers):
         body = text.encode(); self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8'); self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
@@ -66,6 +69,26 @@ class Site(http.server.SimpleHTTPRequestHandler):
         path, _, query = self.path.partition('?')
         if path == '/never': time.sleep(300)
         elif path == '/gone': pass
+        elif path == '/waits':
+            waiting.append(self)
+            try:
+                while self.connection.recv(1000): pass # until whoever asked hangs up
+            except OSError: pass
+            waiting.remove(self)
+        elif path == '/waiting': self.say(str(len(waiting)) if query else PAGE % 'waiting' + '<script>setInterval(async () => { document.title = `${await (await fetch("/waiting?n")).text()} wait`; }, 200)</script>')
+        elif path == '/hoards':
+            self.say(PAGE % 'hoards' + '<select style="position:absolute;left:20px;top:530px;width:300px;height:30px">' + ''.join(f'<option>number {n}' for n in range(1, 201)) + '''</select><script>
+addEventListener('mousedown', () => {
+    for (let i = 1; i < 6; ++i)
+        setTimeout(() => { const a = document.createElement('a'); a.href = `/waits?${i}`; a.download = 'x'; a.click(); if (i === 5) document.title = 'asked'; }, 200 + i * 100);
+}, { once: true });
+</script>''')
+        elif path == '/apart': self.say(PAGE % 'waits' + '<script>const w = new SharedWorker("/apart.js"); w.port.onmessage = event => document.title = event.data; w.onerror = () => document.title = "no worker";</script>')
+        elif path == '/apart.js': # a page that does not ask for the same cannot have it in its own process
+            body = b'let n = 0; onconnect = event => event.ports[0].postMessage(`works ${++n}`);'
+            self.send_response(200); self.send_header('Content-Type', 'text/javascript'); self.send_header('Cross-Origin-Embedder-Policy', 'require-corp')
+            self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+        elif path == '/goes': self.say(PAGE % 'goes' + f'<script>onclick = () => {{ location = "/file?left.txt"; setTimeout(() => location = "{urllib.parse.unquote(query)}", 700); }}</script>')
         elif path == '/half':
             query, _, before = query.partition(','); time.sleep(float(before or 0) / 1000)
             self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8'); self.end_headers()
@@ -80,6 +103,46 @@ class Site(http.server.SimpleHTTPRequestHandler):
             ASKED[query] += 1
             if ASKED[query] > 1 and query.startswith('never'): time.sleep(300)
             elif ASKED[query] != 2: self.say(PAGE % 'again' + '<script>onclick = () => location = "/second.html"</script>')
+        elif path == '/clip': # /clip?KIND: five places to write in, and below them one to click on
+            self.say(PAGE % 'clip' + '<style>input, div { position: absolute; left: 0; width: 900px; height: 40px; font: 30px sans-serif; border: 0; padding: 0; margin: 0 }</style>'
+                '<input id="a" style="top:0"><div id="b" contenteditable style="top:60px"><b>bold</b> word</div>' + ''.join(f'<div id="{name}" contenteditable style="top:130px;left:{left}px;width:280px;background:#ddeedd"></div>' for name, left in (('c', 0), ('d', 300), ('e', 600))) + '''<script>
+    const kind = location.search.slice(1).split('='), a = document.getElementById('a');
+    const isRich = place => [...place.querySelectorAll('*')].some(part => getComputedStyle(part).fontWeight > 500);
+    oninput = ({ target }) => { document.title = target === a ? `a[${a.value}]` : `${target.id}[${target.textContent.replaceAll('\\u00a0', ' ')}] ${isRich(target) ? 'rich' : 'plain'}`; };
+    const copies = text => { const t = document.createElement('textarea'); t.value = text; document.body.append(t); t.select(); const did = document.execCommand('copy'); t.remove(); document.title = `copied ${did}`; };
+    const does = { much: () => copies('x'.repeat(kind[1] << 20)), control: () => copies('words'), behind: () => copies('words'), own: () => copies('words'), empty: () => copies('\\x01'), late: () => setTimeout(() => { copies('late'); document.title = 'late'; }, 6500), reads: async () => {
+        a.focus(); document.execCommand('paste'); let read = 'refused'; try { read = await navigator.clipboard.readText(); } catch { } document.title = `${read} [${a.value}]`; } };
+    // What a page does by itself a moment after its user went into the field.
+    const later = { goes: () => location = '/clip?here', closes: () => close(), asks: () => { prompt('Which words?'); document.title = `asked [${a.value}]`; } }[kind[0]];
+    if (later) a.addEventListener('click', () => setTimeout(later, 800), { once: true });
+    if (kind[0] === 'here') { a.focus(); document.title = 'here'; }
+    if (kind[0] === 'closes') document.title = 'closes';
+    does.opens = () => { open('/clip?closes'); a.focus(); };
+    onclick = ({ clientY }) => { if (clientY > 200) does[kind[0]]?.(); };
+    const writes = pairs => oncopy = event => { for (const [type, data] of pairs) event.clipboardData.setData(type, data); event.preventDefault(); };
+    if (kind[0] === 'slow') oncopy = () => { const end = performance.now() + 500; while (performance.now() < end); };
+    if (kind[0] === 'behind') writes([['text/plain', 'words'], ['text/html', '<i>' + 'x'.repeat(kind[1] << 20)]]);
+    if (kind[0] === 'control') writes([['text/plain', 'a\\x1b[31mb\\r\\nc\\td\\x9b']]);
+    if (kind[0] === 'own') { writes([['text/plain', 'words'], ['application/x-own', 'mine']]); onpaste = event => { document.title = `got ${event.clipboardData.getData('application/x-own') || 'nothing'}`; event.preventDefault(); }; }
+</script>''')
+        elif path == '/drag': # /drag?KIND: two fields, a card to drag, a place that takes it, and a link; clicks below 300 are counted
+            self.say(PAGE % 'drag' + '<style>input, div, a { position: absolute; left: 0; width: 280px; height: 40px; font: 30px sans-serif; border: 0; padding: 0; margin: 0 }</style>'
+                '<input id="a" value="words" style="top:40px"><input id="b" style="top:40px;left:400px"><div id="card" draggable="true" style="top:100px;background:#bb6644">card</div>'
+                '<div id="taker" style="top:100px;left:400px;background:#446688">taker</div><a href="/never" style="top:160px">link</a>' + r'''<script>
+    const kind = location.search.slice(1), says = []; let clicks = 0;
+    const say = word => { says.push(word); document.title = says.join(' '); };
+    card.ondragstart = ({ dataTransfer }) => {
+        dataTransfer.setData('text/plain', 'words'); dataTransfer.setData('application/x-own', 'mine'); say('begins');
+        if (kind === 'slow') { const end = performance.now() + 700; while (performance.now() < end); }
+        if (kind === 'leaves') setTimeout(() => location.replace('/window.html'), 300);
+    };
+    ondragend = ({ dataTransfer }) => { say(`ends ${dataTransfer.dropEffect}`); if (b.value) say(`a[${a.value}] b[${b.value}]`); };
+    ondragover = ({ clientY }) => { if (clientY < 0) say('outside'); };
+    taker.ondragover = event => event.preventDefault();
+    taker.ondragleave = () => say('leaves');
+    taker.ondrop = event => { event.preventDefault(); say(`takes ${event.dataTransfer.getData('text/plain')} ${event.dataTransfer.getData('application/x-own')} ${event.dataTransfer.files.length}`); };
+    onclick = ({ clientY }) => { if (clientY > 300) say(`click ${++clicks}`); };
+</script>''')
         elif path == '/field': self.field(*query.partition(',')[::2])
         elif path == '/sheet':
             time.sleep(float(query) / 1000); self.send_response(200); self.send_header('Content-Type', 'text/css'); self.send_header('Content-Length', '18'); self.end_headers(); self.wfile.write(b'q { color: #000 }\n')
@@ -91,7 +154,6 @@ class Site(http.server.SimpleHTTPRequestHandler):
         elif path == '/roams': self.say(PAGE % 'roams' + '<script>setInterval(() => location = "http://away.localhost:' + str(self.server.server_address[1]) + '/never", 50)</script>')
         elif path == '/does': self.say(PAGE % 'ready' + '<script>' + DOES[query].replace('PORT', str(self.server.server_address[1])) + '</script>')
         elif path == '/homes': self.say(PAGE % 'homes' + '<script>setInterval(() => location = "/never", 50)</script>')
-        elif path == '/form': self.say(PAGE % 'form' + '<form method="post" action="/answer"></form><script>onclick = () => document.forms[0].submit()</script>')
         elif path == '/zip': self.send_response(200); self.send_header('Content-Type', 'application/zip'); self.send_header('Content-Length', '4'); self.end_headers(); self.wfile.write(b'PK\5\6')
         elif path == '/talks': self.say(PAGE % '...' + TALKS)
         elif path == '/marks': self.say(PAGE % '...' + MARKS % html.escape(urllib.parse.unquote(query)))
@@ -110,6 +172,54 @@ class Site(http.server.SimpleHTTPRequestHandler):
             if query.startswith('gone') and ASKED[query] == 2: return
             self.say(PAGE % ('told: ' + (self.headers.get('Sec-Fetch-Site') or 'nothing')))
         elif path == '/find': self.say(PAGE % ('found: ' + urllib.parse.parse_qs(query.replace('+', '%2B')).get('q', ['nothing'])[0].replace('&', '&amp;')))
+        elif path == '/sleeper':
+            self.say(PAGE % query + '<input id="field" style="position:absolute;left:0;top:0;width:200px;height:30px"><div style="height:4000px"></div>'
+                '<script>setInterval(() => { document.title = `${location.search.slice(1)} at ${Math.round(scrollY)} says ${field.value || "-"}`; }, 100)</script>')
+        elif path == '/once':
+            if query not in seen: seen.add(query); self.say(PAGE % ('once ' + query))
+        elif path == '/form': self.say(PAGE % 'form' + '<form method="post" action="' + self.path + '"><input type="submit" style="position:absolute;left:0;top:0;width:640px;height:400px"></form>')
+        elif path == '/secret':
+            words = base64.b64decode((self.headers.get('Authorization') or 'Basic ').split(' ')[1]).decode()
+            if words == 'cat:right': self.say(PAGE % ('secret ' + words.split(':')[0]))
+            else:
+                body = (PAGE % ('refused ' + (words or 'nobody'))).encode(); self.send_response(401); self.send_header('WWW-Authenticate', 'Basic realm="Your bank%s"' % query)
+                self.send_header('Content-Type', 'text/html'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+        elif path == '/secrets': self.say(PAGE % 'secrets' + ''.join(f'<iframe src="/secret?{i}"></iframe>' for i in range(6)))
+        elif path == '/stuck': self.say(PAGE % 'stuck' + '<script>onbeforeunload = () => { while (true); }</script>')
+        elif path == '/leaves': self.say(PAGE % 'leaves' + '<script>onbeforeunload = event => { event.preventDefault(); return "Your bank says: stay"; }</script>')
+        elif path == '/words': # "needle" at five places, two in sight and the last in a frame; the page says where it stands and which keys it got
+            self.say(PAGE % 'words' + ''.join(f'<p style="position:absolute;margin:0;left:20px;top:{y}px">a {word} here</p>' for y, word in ((100, 'needle'), (130, 'Needle'), (900, 'needle'), (1700, 'needle')))
+                + '<iframe style="position:absolute;border:0;left:20px;top:2500px;height:100px" srcdoc="<p>a needle here"></iframe><div style="height:3400px"></div>'
+                '<script>all = ""; onscroll = () => document.title = `at ${Math.round(scrollY / 800)}`; onkeydown = event => document.title = `typed ${all += event.key}`</script>')
+        elif path in ('/file', '/slowfile', '/cutfile', '/odd', '/slowly'):
+            if path == '/slowly': before, _, query = query.partition(','); time.sleep(float(before) / 1000); path = '/file'
+            name, size, sent = {'/file': (urllib.parse.unquote(query), 17000, 17000), '/slowfile': ('slow.bin', 10000000, 2000000), '/cutfile': ('cut.bin', 100000, 5000), '/odd': (None, 700, 700)}[path]
+            self.send_response(200); self.send_header('Content-Type', 'application/x-odd' if name is None else 'text/plain'); self.send_header('Content-Length', str(size))
+            if name is not None: self.send_header('Content-Disposition', 'attachment; filename="%s"' % name.replace('\\', '\\\\').replace('"', '\\"'))
+            self.end_headers(); self.wfile.write((b'0123456789abcde\n' * (sent // 16 + 1))[:sent]); self.wfile.flush()
+            if path == '/slowfile': time.sleep(300)
+        elif path == '/files':
+            style = 'style="position:absolute;left:20px;top:%dpx;width:300px;height:30px"'
+            self.say(PAGE % 'files' + f'<a {style % 0} href="/file?report.txt">report</a><a {style % 40} download="note: all.txt" id="made">note</a><a {style % 80} target="_blank" href="/file?beside.txt">beside</a>'
+                f'<a {style % 120} href="/slowfile">slow</a><a {style % 160} href="/cutfile">cut</a><a {style % 200} href="/odd">odd</a>'
+                '<script>made.href = URL.createObjectURL(new Blob(["what the page made"], { type: "text/plain" }))</script>')
+        elif path == '/many': self.say(PAGE % 'many' + '<script>if (location.search) onbeforeunload = event => event.preventDefault(); onclick = async () => { for (let i = 1; i < 7; ++i) { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([`${i}`])); a.download = `f${i}`; a.click(); await new Promise(yes => setTimeout(yes, 300)); } document.title = "asked"; }</script>')
+        elif path == '/wants': # /wants?KIND: a field for files that covers the page's top; what the page can read of them stands in the title, and then what the server got
+            self.say(PAGE % 'wants' + f'<input id="field" type="file" {query} style="position:absolute;left:0;top:0;width:400px;height:30px;font:16px sans-serif">' + '''<script>
+field.oncancel = () => document.title = "nothing given";
+field.onchange = async () => {
+    const files = [...field.files], words = [];
+    for (const file of files) words.push(`${file.name} ${file.size} ${(await file.text()).slice(0, 20)}`);
+    document.title = words.join(", ") + (field.value.includes("tmp") || files.some(file => file.webkitRelativePath) ? " and where" : "");
+    onclick = async event => { if (event.clientY > 100) document.title = await (await fetch("/took", { method: "POST", body: files[0] })).text(); };
+};</script>''')
+        elif path == '/sends' or path == '/sends-tab': # /sends?WHERE: a form that takes a file there, a field for it at the top and a button below; the answer in a tab of its own
+            self.say(PAGE % 'sends' + f'<form method="post" enctype="multipart/form-data" {'target="_blank" rel="noopener"' if path == '/sends-tab' else ''} action="{html.escape(urllib.parse.unquote(query))}"><input name="file" type="file" onchange="document.title = `has ${{this.files[0].name}}`" '
+                'style="position:absolute;left:0;top:0;width:400px;height:30px;font:16px sans-serif"><input type="submit" style="position:absolute;left:0;top:100px;width:640px;height:300px"></form>')
+        elif path == '/lists': # N options, or a few of every kind; the control stands at the place Y
+            query, _, y = query.partition(','); many = ''.join(f'<option>number {n + 1}' for n in range(int(query or 0)))
+            self.say(PAGE % 'lists' + f'<select style="position:absolute;left:20px;top:{y or 40}px;width:300px;height:30px" onchange="document.title = `took ${{value}}`">'
+                + (many or '<option>one<option disabled>two<optgroup label="more"><option>three<option>four</optgroup><hr><option>five') + '</select><a style="position:absolute;left:500px;top:40px;width:300px;height:30px" href="/window.html">a link</a>')
         elif path == '/links':
             port = self.server.server_address[1]; style = 'style="position:absolute;left:20px;top:%dpx;width:300px;height:30px"'
             self.say(PAGE % 'links' + f'<a {style % 0} href="data:text/html,<title>bad</title>">data</a><a {style % 40} href="http://bank.localhost:{port}/cookies">bank</a>'
@@ -118,7 +228,22 @@ class Site(http.server.SimpleHTTPRequestHandler):
                 f'<iframe {style % 160} sandbox="allow-popups allow-popups-to-escape-sandbox" srcdoc=\'<body style="margin:0"><a style="display:block;height:30px" href="/window.html">free as the page</a>\'></iframe>'
                 f'<a {style % 200} href="http://bank.localhost:{port}/told">told</a><a {style % 240} href="/told">told at home</a><a {style % 280} href="http://bank.localhost:{port}/told?late">told late</a>')
         else: super().do_GET()
+    def do_POST(self):
+        if self.path == '/took': body = self.rfile.read(int(self.headers.get('Content-Length') or 0)); return self.say('%d bytes %08x' % (len(body), zlib.crc32(body)))
+        if self.path.startswith('/on?'): # sends the form on, words and file and all
+            self.rfile.read(int(self.headers.get('Content-Length') or 0)); self.send_response(307); self.send_header('Location', urllib.parse.unquote(self.path[4:])); self.send_header('Content-Length', '0'); return self.end_headers()
+        if self.path.partition('?')[0] == '/got': # /got?CODE: how often it came, the file's name and its words; the page runs CODE
+            got = re.search(rb'filename="([^"]*)"\r\n.*?\r\n\r\n(.*?)\r\n--', self.rfile.read(int(self.headers.get('Content-Length') or 0)), re.S); counted[self.path] = counted.get(self.path, 0) + 1
+            return self.say(PAGE % ('got %d %s' % (counted[self.path], html.escape(b' '.join(got.groups()).decode('latin-1')[:60]) if got and got[1] else 'nothing')) + '<script>eval(decodeURIComponent(location.search.slice(1)))</script>')
+        if self.path.startswith('/field?'): self.rfile.read(int(self.headers.get('Content-Length') or 0)); return self.field('sent', 'slow')
+        self.rfile.read(int(self.headers.get('Content-Length') or 0)); counted[self.path] = counted.get(self.path, 0) + 1; self.say(PAGE % ('answer %d' % counted[self.path] if '?' in self.path else 'answer'))
+counted = { }
+waiting = []
+seen = set()
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
     def server_bind(self): self.socket.bind(self.server_address); self.server_address = self.socket.getsockname(); self.server_name = 'localhost'; self.server_port = self.server_address[1]
-s = Server(('127.0.0.1', 0), Site); print('port', s.server_address[1], flush=True); s.serve_forever()
+s = Server(('127.0.0.1', 0), Site); k = tempfile.mkdtemp() + '/k'
+subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', k, '-out', k + 'c', '-days', '2', '-subj', '/CN=evil.localhost', '-addext', 'subjectAltName=DNS:evil.localhost'], check=True, stderr=subprocess.DEVNULL)
+t = Server(('127.0.0.1', 0), Site); c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain(k + 'c', k); t.socket = c.wrap_socket(t.socket, server_side=True)
+threading.Thread(target=t.serve_forever, daemon=True).start(); print('tls', t.server_address[1], flush=True); print('port', s.server_address[1], flush=True); s.serve_forever()
