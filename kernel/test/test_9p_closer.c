@@ -594,7 +594,7 @@ void test_p9_closer_waits_for_memory_as_a_user(void) {
         started = test_dying_start(&g_wbc_thread, wm_drop, NULL, /*dead_now=*/true);
         TEST_YIELD_UNTIL_SOFT(!started || __atomic_load_n(&g_wm_there, __ATOMIC_ACQUIRE));
         (void)image_cache_evict_idle_for_test();
-        u32 park = capacity_pool_pages() - capacity_pool_charged();
+        u32 park = capacity_pool_pages() - noisy_pool_charged();
         capacity_pool_park_for_test(park);
         __atomic_store_n(&g_wm_go, true, __ATOMIC_RELEASE);
         TEST_YIELD_UNTIL_SOFT(!started || __atomic_load_n(&c->send_waiters, __ATOMIC_ACQUIRE) == 1u ||

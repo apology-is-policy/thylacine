@@ -142,21 +142,97 @@ static void pool_looked_at(void) {
 }
 // While one thread has the pool to itself: how often another moved one of its counts, whether
 // somebody searched when the last charge of its own landed, and what its own steps add to the counts.
-static struct { struct Thread *who; u32 beside; struct pool_steps own; bool searching; } g_alone;
+// A thread's pages come back where it last ran, by whoever runs there next: `paid` has the threads whose
+// pages that thread or a helper took, `frees` who gives back an ended thread's just now. `lost`: one more
+// than these have room for, so the count may be wrong.
+#define POOL_HELPERS 4u
+#define POOL_PAID    64u
+#define POOL_FREES   16u
+static struct {
+    struct Thread *who, *with[POOL_HELPERS];
+    const struct Thread *paid[POOL_PAID];
+    struct { const struct Thread *by; bool paid; } frees[POOL_FREES];
+    u32 beside, nwith;
+    s32 helped;
+    struct pool_steps own;
+    bool searching, lost;
+} g_alone;
 void capacity_pool_alone_for_test(bool on) {
+    __atomic_store_n(&g_alone.nwith, 0u, __ATOMIC_RELEASE);
+    for (u32 i = 0; i < POOL_HELPERS; i++) __atomic_store_n(&g_alone.with[i], NULL, __ATOMIC_RELEASE);
+    for (u32 i = 0; i < POOL_PAID; i++) __atomic_store_n(&g_alone.paid[i], NULL, __ATOMIC_RELEASE);
+    g_alone.helped = 0;
     g_alone.beside = 0;
-    g_alone.searching = false;
+    g_alone.searching = g_alone.lost = false;
     g_alone.own.charged = g_alone.own.spare = g_alone.own.least = g_alone.own.most = 0;
     __atomic_store_n(&g_alone.who, on ? current_thread() : NULL, __ATOMIC_RELEASE);
 }
 u32 capacity_pool_beside_for_test(void) { return __atomic_load_n(&g_alone.beside, __ATOMIC_ACQUIRE); }
 bool capacity_pool_had_in_search_for_test(void) { return g_alone.searching; }
 struct pool_steps capacity_pool_own_steps_for_test(void) { return g_alone.own; }
+s32 capacity_pool_helped_for_test(void) { return __atomic_load_n(&g_alone.helped, __ATOMIC_ACQUIRE); }
+bool capacity_pool_counted_for_test(bool here) {
+    const struct Thread *who = __atomic_load_n(&g_alone.who, __ATOMIC_ACQUIRE);
+    return here ? who == current_thread() : who != NULL;
+}
+bool capacity_pool_lost_for_test(void) { return __atomic_load_n(&g_alone.lost, __ATOMIC_ACQUIRE); }
+bool capacity_pool_helps_for_test(bool from_here_on) {
+    for (u32 i = 0; i < POOL_HELPERS; i++)
+        if (__atomic_load_n(&g_alone.with[i], __ATOMIC_ACQUIRE) == current_thread()) return true;
+    if (!from_here_on || !__atomic_load_n(&g_alone.who, __ATOMIC_ACQUIRE)) return false;
+    const u32 i = __atomic_fetch_add(&g_alone.nwith, 1u, __ATOMIC_ACQ_REL);
+    if (i < POOL_HELPERS) __atomic_store_n(&g_alone.with[i], current_thread(), __ATOMIC_RELEASE);
+    return i < POOL_HELPERS;
+}
+static bool pool_forget_paid(const struct Thread *t) {
+    bool had = false;
+    for (u32 i = 0; i < POOL_PAID; i++) {
+        const struct Thread *is = t;
+        had |= __atomic_compare_exchange_n(&g_alone.paid[i], &is, NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }
+    return had;
+}
+static void pool_forget(struct Thread **at, const struct Thread *t) {
+    struct Thread *is = (struct Thread *)(uintptr_t)t;
+    (void)__atomic_compare_exchange_n(at, &is, NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+void capacity_pool_thread_made_for_test(const struct Thread *t) {
+    (void)pool_forget_paid(t);              // one that ended had this address before
+    pool_forget(&g_alone.who, t);
+    for (u32 i = 0; i < POOL_HELPERS; i++) pool_forget(&g_alone.with[i], t);
+    const struct Thread *who = __atomic_load_n(&g_alone.who, __ATOMIC_ACQUIRE);
+    if (!who || (who != current_thread() && !capacity_pool_helps_for_test(false))) return;
+    for (u32 i = 0; i < POOL_PAID; i++) {
+        const struct Thread *is = NULL;
+        if (__atomic_compare_exchange_n(&g_alone.paid[i], &is, t, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    }
+    __atomic_store_n(&g_alone.lost, true, __ATOMIC_RELEASE);
+}
+void capacity_pool_thread_freed_for_test(const struct Thread *t) {
+    const struct Thread *const me = current_thread();
+    for (u32 i = 0; i < POOL_FREES; i++) {
+        const struct Thread *is = t ? NULL : me;
+        if (!__atomic_compare_exchange_n(&g_alone.frees[i].by, &is, t ? me : NULL, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+        if (t) g_alone.frees[i].paid = pool_forget_paid(t);     // which nobody else reads
+        return;
+    }
+    if (t) __atomic_store_n(&g_alone.lost, true, __ATOMIC_RELEASE);
+}
 static void pool_moved(u64 was, u64 now, bool charged) {
     const struct Thread *who = __atomic_load_n(&g_alone.who, __ATOMIC_ACQUIRE);
     if (!who) return;
-    if (who != current_thread()) {
-        __atomic_fetch_add(&g_alone.beside, 1u, __ATOMIC_ACQ_REL);
+    bool frees = false, paid = false;
+    for (u32 i = 0; i < POOL_FREES; i++)
+        if (__atomic_load_n(&g_alone.frees[i].by, __ATOMIC_ACQUIRE) == current_thread()) {
+            frees = true;
+            paid = g_alone.frees[i].paid;
+        }
+    if (frees || who != current_thread()) {
+        if (frees ? paid : capacity_pool_helps_for_test(false))
+            __atomic_fetch_add(&g_alone.helped, (s32)((u32)now - (u32)was), __ATOMIC_ACQ_REL);
+        else
+            __atomic_fetch_add(&g_alone.beside, 1u, __ATOMIC_ACQ_REL);
         return;
     }
     // By this step alone: what the whole pool has is moved by others too, seen in `beside` only later.
@@ -197,6 +273,19 @@ void capacity_init(void) {
 u32 capacity_pool_pages(void)    { return g_user_pool_pages; }
 u32 capacity_reserve_pages(void) { return g_user_reserve_pages; }
 u32 capacity_pool_charged(void)  { return (u32)pool_now(); }
+#ifdef KERNEL_TESTS
+static bool g_noise_up; static u32 g_gust_at;
+void capacity_noise_end_for_test(void) { if (g_noise_up) (void)__atomic_fetch_sub(&g_user_pool, 5u, __ATOMIC_ACQ_REL); g_noise_up = false; g_gust_at = 0; }
+u32 noisy_pool_charged(void) {
+    const bool up = g_gust_at++ % 4u == 0u;
+    if (up == g_noise_up) return (u32)pool_now();
+    if (up) (void)__atomic_fetch_add(&g_user_pool, 5u, __ATOMIC_ACQ_REL);
+    else    (void)__atomic_fetch_sub(&g_user_pool, 5u, __ATOMIC_ACQ_REL);
+    g_noise_up = up;
+    (void)__atomic_fetch_add(&g_alone.beside, 1u, __ATOMIC_ACQ_REL);
+    return (u32)pool_now();
+}
+#endif
 u32 capacity_pool_taken(void)    { return (u32)pressure_less_spare(pool_now()); }
 void capacity_pool_counts(u32 *charged, u32 *spare) {
     const u64 word = pool_now();

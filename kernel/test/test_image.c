@@ -688,10 +688,10 @@ void test_image_idle_pages_are_spare(void) {
     struct Burrow *hit = image_lookup_or_create(mk_spoor(0x5A00, 1), 0, 4 * PAGE_SIZE, false, BURROW_FILE_LIMIT_UNKNOWN, NULL, false);
     const u32 found = capacity_pool_spare() - base;
     burrow_unref(hit);
-    const u32 again = capacity_pool_spare() - base, charged = capacity_pool_charged();
+    const u32 again = capacity_pool_spare() - base, charged = noisy_pool_charged();
     u32 between = 0;
     const u32 freed = strip_and_free(b, 2, &between);
-    const u32 stripped = capacity_pool_spare() - base, fewer = charged - capacity_pool_charged();
+    const u32 stripped = capacity_pool_spare() - base, fewer = charged - noisy_pool_charged();
     const u32 walked = image_cache_idle_pages_for_test();
     (void)image_cache_evict_idle_for_test();
     const u32 left = capacity_pool_spare() - base;
