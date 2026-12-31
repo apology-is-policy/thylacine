@@ -23,6 +23,31 @@ needed the operator.
 
 ---
 
+## 2026-12-31 -- corona: a long write is staged once
+
+**Where it came from.** Halcyon paints 18 to 20 % fewer pictures a second on the Pi since pages are wiped as they come back (S29-827). Counting who hands out and gives back the memory showed one user that nobody had in mind: the kernel's own copy of what a program writes. A write call copies up to 128 KiB into kernel memory and hands that to the file's device, and a 9P server takes one message of it. For the rest the call took a new stage and copied everything that was left again, once for each message. The bytes at the end of a long write were copied as often as there were messages before them, and each stage was a fresh block, cleared or wiped (S29-830).
+
+**What it does now.** One stage serves as many steps as the device makes of it. A stop between two steps gives the stage back before the call parks, for a stopped program is to hold no kernel memory for that; a stop that comes while the device sleeps finds the stage held, as it always was.
+
+**Two mistakes of mine.**
+
+- *Short of what.* When no stage can be had the call goes on with 4 KiB of its own stack. I measured "the device took less than it was asked" against those 4 KiB, so a write with O_NONBLOCK counted the first piece as a full step and went on to a device that may hold the next one. Read, not measured; the test for a write without a stage has a leg for it.
+- *A small message at the end of each stage.* The device's messages do not divide 128 KiB, so each stage ended in a remainder that travelled by itself. `vivarium.a_vector_is_one_transfer` was red: four steps where three are needed. With messages of nearly 128 KiB it would have been twice the round trips, which costs more than the copy it saved. A remainder smaller than what the device took last is staged again with what is behind it.
+
+**What it brings.** Pictures a second on the Pi, two runs on each kernel in the order main, one stage, one stage, main, three windows of 30 seconds:
+
+| Window | main 742973275 | one stage 58322f36c | |
+|---|---|---|---|
+| 1 | 20.7 / 20.0 | 20.8 / 22.0 | +5.0 % |
+| 2 | 28.0 / 27.2 | 28.1 / 29.3 | +4.0 % |
+| 3 | 39.0 / 37.1 | 39.8 / 40.9 | +5.9 % |
+
+That is little, and two runs of one kernel differ by up to 6 % themselves. All six pairs point the same way, and in the first two windows the slowest run of the new kernel is hardly better than the best of the old. The reason to have it is the count, not the clock: a write of up to 128 KiB in n messages copies its bytes once, where it copied them about n/2 times. aux's mark for pages that are wiped already brings 7 to 9 % on the same scale; both together are not measured.
+
+**What was run.** The kernel suite on the Pi: 3562 of 3566, 4 skips (main: 3561 of 3565). The clipboard under uploads on both kernels, twice each. Six planted faults, each red in the test that names it: a stage for each step again, a small message at the end of each stage, short measured against the frame, a stop that waits with the stage in hand, a place in the file that stays, a refusal that the call goes on behind. The third did not compile at first and stood in the log beside the lines of the fault before it; a verdict there needs the build's own `rc=0`.
+
+**What is not covered.** A write into memory of which a part is gone answers with more bytes than before, those of the whole last stage, and never with fewer. No server that takes one byte a call was tried.
+
 ## 2026-12-31 -- aux: the pool's two counts in one word
 
 **A page between two counts.** A page that a cache of files holds is charged to the pool and counted as spare, since it is given back when a program asks. They were two words, moved one after the other, and what kept them together was a list of rules: the spare one moves first, on the way in and on the way out; a reader looks again until two looks agree; a request that is refused waits for the steps under way and asks once more. Review RRRR then played by hand what was left: two pages, each between its counts at one of the two moments, and a request is refused with a page on its way. Nobody had met it, in 193 million questions on a host. But rules that need one more rule have the wrong shape, so the two counts became the halves of one word, and the rules went away with the gap they were for.
