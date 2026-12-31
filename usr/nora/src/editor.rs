@@ -15,6 +15,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use kaua::event::{KeyCode, KeyEvent, Mods};
 
+use crate::cells;
 use crate::debug::DebugView;
 use crate::save::{self, Known, Left, Sight, Spare, Stamp};
 use crate::syntax::Lang;
@@ -272,7 +273,7 @@ enum MultiEdit {
 /// Shift a caret position `p` that lies AFTER an edit applied at `at`, so the
 /// not-yet-processed carets stay valid as the buffer mutates (the multi-cursor
 /// "apply, then shift the later markers" discipline -- the correctness pivot).
-fn shift_after(p: Pos, at: Pos, edit: MultiEdit) -> Pos {
+fn shift_after(p: Pos, at: Pos, edit: MultiEdit, gone: usize) -> Pos {
     match edit {
         MultiEdit::Char(_) => {
             if p.0 == at.0 && p.1 >= at.1 {
@@ -291,11 +292,11 @@ fn shift_after(p: Pos, at: Pos, edit: MultiEdit) -> Pos {
             }
         }
         MultiEdit::Backspace => {
-            // A backspace deleted the char before `at` (when at.1 > 0); same-line
-            // positions after `at` shift left by one. A col-0 line-join does not
+            // A backspace deleted the `gone` chars before `at` (when at.1 > 0); same-line
+            // positions after `at` shift left by them. A col-0 line-join does not
             // shift other carets at v1 (rare in a multi-insert).
             if at.1 > 0 && p.0 == at.0 && p.1 >= at.1 {
-                (p.0, p.1 - 1)
+                (p.0, p.1 - gone)
             } else {
                 p
             }
@@ -1705,12 +1706,15 @@ impl Editor {
             } else if row >= self.top + height {
                 self.top = row + 1 - height;
             }
-            // Horizontal scroll: keep the cursor column within [left, left+tw).
+            // Horizontal scroll, in cells: keep the cursor's letter within [left, left+tw).
             let twc = tw.max(1) as usize;
-            if col < self.left {
-                self.left = col;
-            } else if col >= self.left + twc {
-                self.left = col + 1 - twc;
+            let line = self.text.line(row);
+            let cell = cells::before(line, col);
+            let wide = cells::width_at(line, col);
+            if cell < self.left {
+                self.left = cell;
+            } else if cell + wide > self.left + twc {
+                self.left = cell + wide - twc.max(wide);
             }
             return;
         }
@@ -1772,16 +1776,11 @@ impl Editor {
             self.text.move_down();
             return;
         }
-        let tw = self.vp_tw as usize;
-        let (row, col) = self.text.cursor();
-        let sub = col / tw;
-        let vcol = col - sub * tw; // preferred column within the visual row
+        let (row, sub, cell) = self.visual_cell();
         if sub + 1 < wrap::row_rows(&self.text, row, self.vp_tw) {
-            let new = (sub + 1) * tw + vcol;
-            self.text.set_cursor(row, new.min(self.text.char_len(row)));
+            self.to_visual_cell(row, sub + 1, cell);
         } else if row + 1 < self.text.line_count() {
-            self.text
-                .set_cursor(row + 1, vcol.min(self.text.char_len(row + 1)));
+            self.to_visual_cell(row + 1, 0, cell);
         }
     }
 
@@ -1792,18 +1791,26 @@ impl Editor {
             self.text.move_up();
             return;
         }
-        let tw = self.vp_tw as usize;
-        let (row, col) = self.text.cursor();
-        let sub = col / tw;
-        let vcol = col - sub * tw;
+        let (row, sub, cell) = self.visual_cell();
         if sub > 0 {
-            self.text.set_cursor(row, (sub - 1) * tw + vcol);
+            self.to_visual_cell(row, sub - 1, cell);
         } else if row > 0 {
-            let prow = row - 1;
-            let last_sub = wrap::row_rows(&self.text, prow, self.vp_tw) - 1;
-            let new = last_sub * tw + vcol;
-            self.text.set_cursor(prow, new.min(self.text.char_len(prow)));
+            let last_sub = wrap::row_rows(&self.text, row - 1, self.vp_tw) - 1;
+            self.to_visual_cell(row - 1, last_sub, cell);
         }
+    }
+
+    /// The cursor's visual position, and the cells before it on that visual row.
+    fn visual_cell(&self) -> (usize, usize, usize) {
+        let (row, sub) = wrap::cursor_visual(&self.text, self.vp_tw);
+        let line = self.text.line(row);
+        let start = cells::rows(line, self.vp_tw as usize).nth(sub).map_or(0, |r| r.cell);
+        (row, sub, cells::before(line, self.text.cursor().1) - start)
+    }
+
+    fn to_visual_cell(&mut self, row: usize, sub: usize, cell: usize) {
+        let col = wrap::col_on(self.text.line(row), sub, cell, self.vp_tw);
+        self.text.set_cursor(row, col);
     }
 
     /// Dispatch one key by mode.
@@ -2213,6 +2220,7 @@ impl Editor {
         let n = self.carets.len();
         for i in 0..n {
             let (lo, hi) = self.carets[i].range();
+            let (lo, hi) = self.text.whole(lo, hi);
             self.text.delete_range(lo, hi);
             self.carets[i].anchor = lo;
             self.carets[i].head = lo;
@@ -2260,16 +2268,17 @@ impl Editor {
         for i in 0..n {
             let at = self.carets[i].head;
             self.text.set_cursor(at.0, at.1);
+            let mut gone = 0;
             match edit {
                 MultiEdit::Char(c) => self.text.insert_char(c),
                 MultiEdit::Newline => self.text.insert_newline(),
-                MultiEdit::Backspace => self.text.backspace(),
+                MultiEdit::Backspace => gone = self.text.backspace(),
             }
             let np = self.text.cursor();
             self.carets[i].head = np;
             self.carets[i].anchor = np;
             for j in (i + 1)..n {
-                let s = shift_after(self.carets[j].head, at, edit);
+                let s = shift_after(self.carets[j].head, at, edit, gone);
                 self.carets[j].head = s;
                 self.carets[j].anchor = s;
             }
@@ -3422,6 +3431,42 @@ mod tests {
         for c in s.chars() {
             ed.handle_key(ch(c));
         }
+    }
+
+    #[test]
+    fn an_edit_at_every_caret_takes_whole_letters() {
+        let mut ed = Editor::new(None, "e\u{301}x e\u{301}x", false);
+        ed.carets = alloc::vec![Sel { anchor: (0, 2), head: (0, 2) }, Sel { anchor: (0, 6), head: (0, 6) }];
+        ed.multi_apply(MultiEdit::Backspace);
+        assert_eq!(ed.text.content().trim_end(), "x x");
+        assert_eq!(ed.carets.iter().map(|c| c.head).collect::<Vec<_>>(), [(0, 0), (0, 2)]);
+
+        let mut ed = Editor::new(None, "e\u{301}x e\u{301}x", false);
+        ed.carets = alloc::vec![Sel { anchor: (0, 0), head: (0, 0) }, Sel { anchor: (0, 4), head: (0, 4) }];
+        ed.delete_all_carets();
+        assert_eq!(ed.text.content().trim_end(), "x x");
+        assert_eq!(ed.carets.iter().map(|c| c.head).collect::<Vec<_>>(), [(0, 0), (0, 2)]);
+    }
+
+    #[test]
+    fn a_wrapped_line_is_walked_straight_up_and_down() {
+        // At 5 cells: abcde / two wide letters and a blank cell / fgh.
+        let mut ed = Editor::new(None, "abcde\u{65e5}\u{672c}\u{8a9e}fgh", false);
+        ed.toggle_wrap();
+        ed.scroll_to(5, 5);
+        ed.text.set_cursor(0, 3);
+        let mut seen = alloc::vec::Vec::new();
+        for _ in 0..3 {
+            ed.move_down();
+            seen.push(ed.text.cursor().1);
+        }
+        // From d onto the second wide letter, whose first cell is over f; the last row stays.
+        assert_eq!(seen, [6, 8, 8]);
+        ed.text.set_cursor(0, 4);
+        ed.move_down();
+        assert_eq!(ed.text.cursor().1, 6, "the row is a cell short");
+        ed.move_up();
+        assert_eq!(ed.text.cursor().1, 2);
     }
 
     #[test]

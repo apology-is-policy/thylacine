@@ -136,7 +136,7 @@ lc_run_expect "cat test.conf" "changed for the test"
 lc_run_expect "unmount app.conf; cat app.conf" "for the app"
 lc_pass "ls-nora-kept: a save through a bind goes to the file that was read, and no other"
 
-lc_run_expect "echo 'sleep 6; chmod 600 work; echo nk-mode | tr a-z A-Z; sleep 12; echo of another > work; echo nk-changed | tr a-z A-Z' > late; cat late" "nk-changed"
+lc_run_expect "echo 'sleep 6; chmod 600 work; echo nk-mode | tr a-z A-Z; sleep 12; echo of another > work; echo nk-changed | tr a-z A-Z' > late; wc -l late" "1 late"
 lc_send "ut late &"
 lc_run_expect "nora work" $ENTER
 # The cursor's colour comes between the first letter and the rest.

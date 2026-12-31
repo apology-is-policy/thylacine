@@ -31,7 +31,7 @@ send -- $burst
 
 after 700
 lc_step "PROBE: echo Z172ALIVE"
-send -- "echo Z172ALIVE\r"
+send -- "echo z172alive | tr a-z A-Z\r"
 set timeout 12
 expect {
     -ex "Z172ALIVE"   { send_user "\n#172 RESULT: ALIVE (no freeze)\n"; lc_quit; exit 0 }

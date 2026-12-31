@@ -1,7 +1,8 @@
 // nora::wrap -- soft-wrap visual-line math (pure, host-testable).
 //
-// With wrap ON, a logical line of L characters occupies ceil(L/tw) visual rows
-// at text width `tw` (>= 1); a blank line is one visual row. The editor scrolls
+// With wrap ON, a logical line of plain letters occupies ceil(L/tw) visual rows
+// at text width `tw` (>= 1), and any line the rows that `cells::rows` cuts it into;
+// a blank line is one visual row. The editor scrolls
 // and maps the cursor in VISUAL rows (not logical lines) so a long wrapped line
 // can never push the cursor off screen -- the (top_row, top_sub) anchor and the
 // cursor's (row, sub) are both visual positions. These helpers are the shared
@@ -9,9 +10,10 @@
 // cursor mapping); keeping them in one place keeps scroll and render agreeing on
 // the geometry (a disagreement would desync the on-screen cursor).
 //
-// A "visual position" is `(row, sub)` with `sub` in `[0, line_rows(row)-1]`; the
-// chars shown on that row are `[sub*tw, sub*tw + tw)`.
+// A "visual position" is `(row, sub)` with `sub` in `[0, row_rows(row)-1]`; the
+// chars shown on that row are those of the line's `sub`-th row.
 
+use crate::cells;
 use crate::text::TextBuffer;
 
 /// Visual rows a line of `chars` characters occupies at width `tw`. `tw` is
@@ -27,7 +29,45 @@ pub fn line_rows(chars: usize, tw: u16) -> usize {
 
 /// Visual rows of logical line `row`.
 pub fn row_rows(text: &TextBuffer, row: usize, tw: u16) -> usize {
-    line_rows(text.char_len(row), tw)
+    let line = text.line(row);
+    if line.is_ascii() {
+        line_rows(line.len(), tw)
+    } else {
+        cells::rows(line, tw.max(1) as usize).count()
+    }
+}
+
+/// The sub-row of `line` that shows the character at `col`; the last one for a
+/// column behind the line.
+pub fn sub_of(line: &str, col: usize, tw: u16) -> usize {
+    let tw = tw.max(1) as usize;
+    if line.is_ascii() {
+        return (col / tw).min(line_rows(line.len(), tw as u16) - 1);
+    }
+    let mut last = 0;
+    for (i, row) in cells::rows(line, tw).enumerate() {
+        last = i;
+        if col < row.end {
+            break;
+        }
+    }
+    last
+}
+
+/// The column on sub-row `sub` of `line` that is drawn over `cell` of that row: the
+/// row's last letter where it is shorter, and on the line's last row the line's end.
+pub fn col_on(line: &str, sub: usize, cell: usize, tw: u16) -> usize {
+    let tw = tw.max(1) as usize;
+    let Some(row) = cells::rows(line, tw).nth(sub) else {
+        return line.chars().count();
+    };
+    let col = cells::at(line, row.cell + cell);
+    let last = cells::rows(line, tw).nth(sub + 1).is_none();
+    if last || col < row.end {
+        col
+    } else {
+        cells::letters(row.text).last().map_or(row.col, |l| row.col + l.col)
+    }
 }
 
 /// The cursor's visual position `(row, sub)`. A cursor at `col == char_len` of a
@@ -36,10 +76,7 @@ pub fn row_rows(text: &TextBuffer, row: usize, tw: u16) -> usize {
 /// extra row).
 pub fn cursor_visual(text: &TextBuffer, tw: u16) -> (usize, usize) {
     let (row, col) = text.cursor();
-    let twc = tw.max(1) as usize;
-    let rows = row_rows(text, row, tw);
-    let sub = (col / twc).min(rows - 1);
-    (row, sub)
+    (row, sub_of(text.line(row), col, tw))
 }
 
 /// The visual position one row after `pos`, or `None` at end of document.
@@ -104,6 +141,20 @@ mod tests {
         assert_eq!(cursor_visual(&t, 5), (0, 1)); // col 7 -> sub 1
         t.set_cursor(0, 10); // end of an exactly-2-row line
         assert_eq!(cursor_visual(&t, 5), (0, 1)); // clamps to last sub, not sub 2
+    }
+
+    #[test]
+    fn a_wide_letter_is_not_parted() {
+        // At 3 cells: a and one wide letter, then one wide letter and b.
+        let line = "a\u{65E5}\u{65E5}b";
+        let mut t = TextBuffer::new(line);
+        assert_eq!(row_rows(&t, 0, 3), 2);
+        for (col, sub) in [(0, 0), (1, 0), (2, 1), (3, 1), (4, 1)] {
+            t.set_cursor(0, col);
+            assert_eq!(cursor_visual(&t, 3), (0, sub), "column {col}");
+        }
+        assert_eq!([0, 1, 2, 3].map(|cell| col_on(line, 0, cell, 3)), [0, 1, 1, 1]);
+        assert_eq!([0, 1, 2, 3].map(|cell| col_on(line, 1, cell, 3)), [2, 2, 3, 4]);
     }
 
     #[test]

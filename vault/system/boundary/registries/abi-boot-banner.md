@@ -103,6 +103,7 @@ mirrors:
   - "tools/interactive/ls-early-key.exp (EXTINCTION: only -- a key that is pressed before the console listens)"
   - "tools/interactive/ls-first-start.exp (EXTINCTION: only -- a system without an owner gets one, across power cuts)"
   - "tools/interactive/ls-login-page.exp (EXTINCTION: only -- what stands on the login's page after a refusal and a recovery)"
+  - "tools/interactive/ls-renderer-gone.exp (EXTINCTION: only -- the console goes on at the serial line once its renderer has ended)"
   - "tools/interactive/ls-kept-disk.exp (EXTINCTION: only -- a disk that an earlier version left behind, under this system)"
   - "tools/interactive/ls-people.exp (EXTINCTION: only -- an image for people: a session, a logout and a second session)"
   - "tools/interactive/ls-system-disk.exp (EXTINCTION: only -- the system's files on a disk of their own, behind the host owner's)"
@@ -211,7 +212,7 @@ literal-mentions:
   - "tools/interactive/go8d.exp (a prose note)"
   - "tools/check-console-lines.py (exempts the base line by its text; a reword only drops the exemption, and the check then fails)"
 created: 2026-08-01
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 ## The surface
 

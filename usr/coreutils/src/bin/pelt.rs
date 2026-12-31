@@ -29,7 +29,7 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 use core::fmt::Write as _;
 use coreutils::color::{self, ColorMode};
 use coreutils::meta::{self, Kind};
-use coreutils::{palette, usage};
+use coreutils::{boxd, palette, usage};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs;
 use libthyla_rs::{eprintln, io};
@@ -138,7 +138,7 @@ fn run(args: Args) -> i64 {
             None => Kind::Dir, // unstattable operand: treat as a dir to attempt
         };
         // The root line: the path itself, colored by kind.
-        let _ = write!(out, "{}{}{}\n", color::col(rkind.color(), on), path, color::reset(on));
+        let _ = write!(out, "{}{}{}\n", color::col(rkind.color(), on), boxd::shown(path, on), color::reset(on));
 
         let mut counts = Counts { dirs: 0, files: 0, grafts: 0 };
         // A plain-file operand is just itself; otherwise walk it.
@@ -236,7 +236,7 @@ fn walk(
 /// marker for a graft. Color off -> plain rails + name + marker (still useful).
 fn emit_entry(out: &mut io::OutSink, prefix: &str, branch: &str, name: &str, kind: Kind, on: bool) {
     let _ = write!(out, "{}{}{}{}", color::col(palette::DIM, on), prefix, branch, color::reset(on));
-    let _ = write!(out, "{}{}{}{}", color::col(kind.color(), on), name, kind.suffix(), color::reset(on));
+    let _ = write!(out, "{}{}{}{}", color::col(kind.color(), on), boxd::shown(name, on), kind.suffix(), color::reset(on));
     if kind == Kind::Graft {
         let _ = write!(out, "{}  (graft){}", color::col(palette::DIM, on), color::reset(on));
     }

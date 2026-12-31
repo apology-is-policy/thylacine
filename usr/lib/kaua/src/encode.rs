@@ -119,8 +119,10 @@ fn push_rgb(out: &mut Vec<u8>, prefix: &[u8], r: u8, g: u8, b: u8) {
     push_num(out, b as u16);
 }
 
-/// Append the UTF-8 bytes of one glyph.
+/// Append the UTF-8 bytes of one glyph. A control character would drive the terminal,
+/// and it can stand in any name that is shown: `?`.
 pub fn push_char(out: &mut Vec<u8>, c: char) {
+    let c = if c.is_control() { '?' } else { c };
     let mut buf = [0u8; 4];
     out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
 }
@@ -141,6 +143,9 @@ pub fn render_cells<'a, I>(
     I: IntoIterator<Item = (u16, u16, &'a crate::buffer::Cell)>,
 {
     for (x, y, cell) in cells {
+        if cell.is_rest() {
+            continue;
+        }
         if *pen != Some((x, y)) {
             push_move_to(out, x, y);
         }
@@ -149,10 +154,10 @@ pub fn render_cells<'a, I>(
             *last_style = Some(cell.style);
         }
         push_char(out, cell.symbol);
-        // After writing a glyph the terminal advances one column (autowrap is
+        // After writing a glyph the terminal advances by its cells (autowrap is
         // disabled by the Terminal, so the right-edge case never wraps; the next
         // cell -- a new row's start -- mismatches the pen and re-moves anyway).
-        *pen = Some((x.saturating_add(1), y));
+        *pen = Some((x.saturating_add(vt::char_width(cell.symbol).max(1) as u16), y));
     }
 }
 
@@ -205,6 +210,16 @@ mod tests {
         let mut o = Vec::new();
         push_sgr(&mut o, Style::new());
         assert_eq!(s(&o), "\x1b[0;39;49m");
+    }
+
+    #[test]
+    fn a_run_with_a_wide_letter_needs_one_move() {
+        let mut b = crate::buffer::Buffer::empty(crate::rect::Rect::new(0, 0, 6, 1));
+        b.set_str(0, 0, "a\u{65e5}b", Style::new());
+        let cells = b.content.iter().enumerate().take(4).map(|(i, c)| (i as u16, 0, c));
+        let mut o = Vec::new();
+        render_cells(&mut o, cells, &mut None, &mut None);
+        assert_eq!(s(&o), "\x1b[1;1H\x1b[0;39;49ma\u{65e5}b");
     }
 
     #[test]

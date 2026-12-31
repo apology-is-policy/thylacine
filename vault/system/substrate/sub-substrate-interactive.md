@@ -76,7 +76,7 @@ locks: []
 abis: []
 design: ["docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -193,6 +193,10 @@ for, and every wait of the scenario fails at that line.
 A bounded wait with a braced block goes through `lc_within`. `expect -timeout N {arms}`
 reads the block as one pattern and arms nothing, so it waits out its time and returns,
 whatever arrived. `tools/check-expect-forms.py` refuses that form on every build.
+It refuses an `-ex` text with a character beyond ASCII too: expect 5.45 takes more
+off its buffer than such a text has, or dies of SIGBUS without a word. The library's
+waits (`lc_expect`, `lc_run_expect_hardfail`) say so when they are given one, and
+`lc_expect_re` with the text escaped is the form that works.
 
 An unbound chord does nothing and says nothing, so a scenario that presses one blames the
 system for what cannot come. `tools/check-scenario-chords.py` reads the bound chords from
@@ -283,11 +287,27 @@ alternation takes both, as `lc_console_login` does for the console renderer's st
 the login prompt: with the boot probes in the image the console is up first, without
 them the prompt is there first.
 
-**Match command OUTPUT, never typed input.** The `ut` line editor redraws
-the prompt on every keystroke via cursor positioning, so the typed line
-never appears as contiguous bytes and is unmatchable. Scenarios assert on
-output tokens that cannot appear in the input anyway — a `tr a-z A-Z`
-upper-cased token, a `cat:` stderr prefix.
+**Match what a command computes, never what is typed.** `ut` draws a typed line before it
+runs it: the first word in its colour, and the rest as plain contiguous bytes. A wait for a
+text that the line holds is over before its command has done anything. Scenarios wait for a
+token that the line cannot hold: a `tr a-z A-Z` upper-cased one, a `$status`, the `cat:` that
+only stderr says. Until 2026-12-31 this place and `lib.exp` said that the typed line never
+stands on the wire in one piece. It did whenever the Enter came in a read of its own, and 26
+waits rested on that: one for the write that was typed two lines before, one for a bare `0`,
+which the prompt's own escape sequences hold, and the one that says a job dies with the scope
+that is given back (`ls-imperium`), which was over before `ps` had begun. `lc_run_expect` and
+its kin refuse such a text (`lc_computed`), and `tools/check-expect-forms.py` finds it for every
+other wait: it keeps the lines typed since the last one and compares a variable by its name.
+A line typed with `send` or `lc_raw_send` counts when it ends in the return key.
+
+`ut` joins words only with `^`, so `echo made-$status` prints `made- 0`, and a wait for
+`made-0` can never be met.
+
+**An exact text is one line of the console.** The services write to it too, a line at a time,
+and one of theirs may come between two lines of a command: `ls-3b` was red over `lictor`'s
+word that its fence sequence had been rewound. The checker refuses an exact text with a line's
+end inside. The command writes its lines as one (`| tr '\n' ' '`, `echo a $(...) $(...)`), and
+a pattern over a whole table lets a service's line stand between two rows (`ps-many`).
 
 **The serial console rides the socket on every host.** Until 2026-10-29 only
 macOS did; Linux spawned QEMU on expect's pty, the serial's only buffer, which
@@ -642,6 +662,12 @@ place, for which the scenario writes that disk's key over the pool's in a copy o
 `ls-lean-accounts` is for an image without the start's probes and skips on any other.
 `tools/check-production.sh --all` bakes one, runs it, and takes only its PASS for a pass: a default
 account whose wrap is gone must not keep the others from the login.
+
+`ls-renderer-gone` ends the program that draws the console and goes on at the serial line (docs/DISPLAY-MODES.md 3.3):
+the same shell, `/dev/beacon` without a screen, and a next login that is lines. The panel for `CAP_KILL` has made the
+line loud before that, so the shell's answers there are no witness of the renderer's end, and the scenario says so. That
+the login draws no page is one: a login that asks for the size alone, which outlives the renderer, places its words by row
+and column and is red. The one clear at the end of the session is no page (`founding::page::Glass::look`).
 
 `ls-login-page` reads where a text stands off the serial line, from the sequence before it, and counts from the login's
 first prompt, so it needs no size in cells. It changes the window while a passphrase is asked for. Nothing on that line says
