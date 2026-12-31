@@ -117,6 +117,9 @@ pub struct Repl {
     /// The session shell has asked for the terminal's width (`probe_winsize`): it is
     /// read again after each command. A bare Repl never looks.
     follows_width: bool,
+    /// The width that `learn_width` finds in a test.
+    #[cfg(test)]
+    width_there: Option<usize>,
     /// Whether the output is a terminal's: a prompt in a file or a pipe erases nothing.
     on_terminal: bool,
     /// The paste key was pressed in the edit in progress. The binary owns the ring.
@@ -183,6 +186,8 @@ impl Repl {
             editor: LineEditor::new(),
             prompt_cycles: 0,
             follows_width: false,
+            #[cfg(test)]
+            width_there: None,
             on_terminal: true,
             paste_wanted: false,
             edit: 0,
@@ -200,6 +205,7 @@ impl Repl {
     /// the rich arm without a renderer).
     pub fn set_beacon_rich(&mut self, on: bool) {
         self.beacon_rich = on;
+        self.editor.set_keeps_blanks(on);
     }
 
     /// I-5c: hand in the prompt's inks from the session's palette export
@@ -811,13 +817,18 @@ impl Repl {
 
     /// One line above the prompt, for a refusal the user is owed.
     pub fn notice(&mut self, line: &str, out: &mut dyn IoWrite) {
-        let clear = self.editor.clear_menu();
-        let _ = out.write_all(clear.as_bytes());
-        let _ = out.write_all(b"\r\n");
+        self.leave_edit(out);
         let _ = out.write_all(line.as_bytes());
         let _ = out.write_all(b"\r\n");
-        self.editor.reset_render_position();
         self.emit_prompt(out);
+    }
+
+    /// Onto the row below the whole of the line being edited, wherever in it the
+    /// cursor stands.
+    fn leave_edit(&mut self, out: &mut dyn IoWrite) {
+        let down = self.editor.leave_block();
+        let _ = out.write_all(down.as_bytes());
+        let _ = out.write_all(b"\r\n");
     }
 
     /// Emit the current prompt + buffer to `out`. Call once before the first
@@ -909,6 +920,11 @@ impl Repl {
     /// session's pts, or the console's `/dev/winsize`. False when it has none, and
     /// the width stays what it was.
     fn learn_width(&mut self) -> bool {
+        #[cfg(test)]
+        if let Some(cols) = self.width_there {
+            self.editor.set_cols(cols);
+            return true;
+        }
         let mut buf = [0u8; 128];
         let n = if self.env.job_control.is_some() {
             // The fd the dance opened was already read at offset 0 by the startup
@@ -971,7 +987,16 @@ impl Repl {
         out: &mut dyn IoWrite,
         accepted: &mut dyn FnMut(),
     ) -> Option<i32> {
-        for action in self.editor.feed_bytes(input) {
+        // A console's read brings an Enter together with its line. What was typed
+        // is drawn before a byte that can take it away, and those are all control
+        // bytes or begin with one; between them one draw shows as much as many.
+        let mut owed = false;
+        for &byte in input {
+            if owed && byte.is_ascii_control() {
+                self.emit_prompt(out);
+                owed = false;
+            }
+            let action = self.editor.feed_byte(byte);
             // D4: the editor draws the completion-menu strip below its block
             // and knows where it is. Any action that leaves the menu erases it
             // first, before this loop moves the cursor itself (an accepted
@@ -987,9 +1012,7 @@ impl Repl {
             }
             match action {
                 EditorAction::NoChange => {}
-                EditorAction::Redraw => {
-                    self.emit_prompt(out);
-                }
+                EditorAction::Redraw => owed = true,
                 EditorAction::PasteWanted => {
                     self.paste_wanted = true;
                     self.emit_prompt(out);
@@ -1003,7 +1026,7 @@ impl Repl {
                     accepted();
                     // The user pressed Enter; move the terminal past the
                     // edited line before any eval output or the next prompt.
-                    let _ = out.write_all(b"\r\n");
+                    self.leave_edit(out);
                     // H-1c: the accepted line ends the prompt zone (prompt +
                     // line-editing echo are one region, the OSC 133 A..C
                     // shape); everything from here to the exit mark is the
@@ -1096,14 +1119,14 @@ impl Repl {
                     // Ctrl-C: discard the edit, fresh prompt. The editor has
                     // already reset its buffer.
                     self.end_edit();
-                    let _ = out.write_all(b"\r\n");
+                    self.leave_edit(out);
                     self.emit_prompt(out);
                 }
                 EditorAction::Eof => {
                     // Ctrl-D on an empty buffer -> end the session
                     // (UTOPIA-SHELL-DESIGN.md section 10.4). Exit with the
                     // last command's status, shell tradition.
-                    let _ = out.write_all(b"\r\n");
+                    self.leave_edit(out);
                     return Some(self.env.status());
                 }
                 EditorAction::ClearScreen => {
@@ -1122,6 +1145,9 @@ impl Repl {
                     self.emit_prompt(out);
                 }
             }
+        }
+        if owed {
+            self.emit_prompt(out);
         }
         None
     }
@@ -1366,10 +1392,11 @@ impl Repl {
             }
             return;
         }
-        // A menu strip below the prompt is erased while its place is known.
-        let clear = self.editor.clear_menu();
-        let _ = out.write_all(clear.as_bytes());
-        let _ = out.write_all(b"\r\n");
+        // The terminal has cut the edit's rows anew already.
+        if winch && self.follows_width {
+            self.learn_width();
+        }
+        self.leave_edit(out);
         for line in &lines {
             self.env.emit_line(line); // PTY-4b: the session terminal, not the UART
         }
@@ -1501,6 +1528,209 @@ mod tests {
             })
             .collect();
         (rows, vt.cy, vt.wrapped().to_vec())
+    }
+
+    /// A session of `cols` columns (a screen of 80 where the shell knows none), fed
+    /// `reads` one after the other: the rows, the cursor, and what was written.
+    fn screen_after(reads: &[&[u8]], width: Option<usize>) -> (Vec<String>, (usize, usize), Vec<u8>) {
+        let mut repl = Repl::new();
+        if let Some(w) = width {
+            repl.editor.set_cols(w);
+        }
+        let mut sink: Vec<u8> = Vec::new();
+        repl.draw_prompt(&mut sink);
+        for r in reads {
+            if repl.feed(r, &mut sink).is_some() {
+                break;
+            }
+        }
+        let cols = width.unwrap_or(80);
+        let mut vt = vt::Vt::new(cols, 12);
+        vt.feed(&sink);
+        let row = |r: usize| -> String { vt.cells[r * cols..(r + 1) * cols].iter().map(|c| c.ch).collect() };
+        ((0..vt.rows).map(|r| String::from(row(r).trim_end())).collect(), (vt.cx, vt.cy), sink)
+    }
+
+    #[test]
+    fn a_line_that_comes_with_its_enter_is_on_the_screen() {
+        for width in [None, Some(40)] {
+            let prompt = screen_after(&[], width).0[0].clone();
+            let (rows, (_, cy), _) = screen_after(&[b"let x = 1\rlet y = 2\r"], width);
+            for (row, typed) in [(0, "let x = 1"), (1, "let y = 2")] {
+                assert!(rows[row].starts_with(&prompt) && rows[row].ends_with(typed), "{width:?}: {rows:?}");
+            }
+            assert_eq!((rows[2].as_str(), cy), (prompt.as_str(), 2), "{width:?}: {rows:?}");
+        }
+    }
+
+    #[test]
+    fn a_read_of_many_bytes_leaves_the_screen_of_as_many_reads() {
+        let typed: [&[u8]; 14] = [
+            b"let x = 1",
+            b"let x = 1\r",
+            b"let a = 1\nlet b = 2\rlet c",
+            "let p = \u{17e}lu\u{165}\u{fd}\r".as_bytes(),
+            b"let long = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\rlet d = 4",
+            b"let x = 1\r\x1b[A\r",
+            b"let x = 1\r\x1b[A\x1b[D2\r",
+            b"gone\x03let y = 2\r",
+            b"abcd\x7f\x7f\x01le\x05\x15let z = 3\r",
+            b"let x = 1\rabc\x0cdef",
+            b"abc\x1bpdef",
+            b"let x = 1\r\x12let\r",
+            b"let x = 1\r\x12le\x07t\x03",
+            b"let x = 1\rexit\r",
+        ];
+        for width in [None, Some(20), Some(40)] {
+            for t in typed {
+                let single: Vec<&[u8]> = t.chunks(1).collect();
+                let (one, many) = (screen_after(&[t], width), screen_after(&single, width));
+                let said = String::from_utf8_lossy(t);
+                assert_eq!((&one.0, one.1), (&many.0, many.1), "{width:?} {said:?}");
+                assert!(one.2.len() <= many.2.len(), "{width:?} {said:?}: it writes more");
+            }
+        }
+    }
+
+    const WIDE: &[u8] = b"let x = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn joined(parts: &[&[u8]]) -> Vec<u8> {
+        parts.concat()
+    }
+
+    #[test]
+    fn what_follows_an_edit_begins_below_all_of_it() {
+        // (the edit, from where in it, the width, and the rows that it takes)
+        let edits: [(&[u8], &[u8], Option<usize>, usize); 5] = [
+            (WIDE, b"\x01", Some(20), 3),
+            (WIDE, b"\x01\x06\x06", Some(40), 2),
+            (WIDE, b"", Some(20), 3),
+            (b"let l = 'a\rb\rc'", b"\x1b[A\x1b[A", Some(20), 3),
+            (b"let l = 'a\rb\rc'", b"\x1b[A", None, 3),
+        ];
+        for (typed, back, width, rows) in edits {
+            let (before, (_, cy), _) = screen_after(&[&joined(&[typed, back])], width);
+            assert_eq!(before.iter().rposition(|r| !r.is_empty()), Some(rows - 1), "{width:?}: {before:?}");
+            assert!(back.is_empty() || cy + 1 < rows, "premise: the cursor stands above the last of {rows} rows");
+            let prompt = screen_after(&[], width).0[0].clone();
+            for end in [b"\r", b"\x03"] {
+                let (after, (_, cy), _) = screen_after(&[&joined(&[typed, back, end])], width);
+                assert_eq!(after[..rows], before[..rows], "{width:?} {end:?}: the command is written over");
+                assert_eq!((after[rows].as_str(), cy), (prompt.as_str(), rows), "{width:?} {end:?}: {after:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_edit_that_gets_shorter_takes_its_rows_away() {
+        for width in [None, Some(20)] {
+            let (one, at, _) = screen_after(&[b"let l = 'a"], width);
+            for keys in [&b"\rb\x7f\x7f"[..], b"\rb\rc\x7f\x7f\x7f\x7f", b"\r\r\r\x7f\x7f\x7f"] {
+                let (rows, back, _) = screen_after(&[&joined(&[b"let l = 'a", keys])], width);
+                assert_eq!((&rows, back), (&one, at), "{width:?} {:?}", String::from_utf8_lossy(keys));
+            }
+            // The search is one row over what were three, and gives them back.
+            let (three, at, _) = screen_after(&[b"let l = 'a\rb\rc"], width);
+            let (found, _, _) = screen_after(&[b"let l = 'a\rb\rc\x12"], width);
+            assert!(found.iter().all(|r| !r.contains("let l")), "{width:?}: {found:?}");
+            let (rows, back, _) = screen_after(&[b"let l = 'a\rb\rc\x12\x03"], width);
+            assert_eq!((rows, back), (three, at), "{width:?}");
+        }
+    }
+
+    #[test]
+    fn a_notice_stands_below_the_edit_and_the_edit_is_drawn_again() {
+        let mut repl = Repl::new();
+        repl.editor.set_cols(20);
+        let mut sink: Vec<u8> = Vec::new();
+        repl.draw_prompt(&mut sink);
+        let _ = repl.feed(&joined(&[WIDE, b"\x01"]), &mut sink);
+        repl.notice("said", &mut sink);
+        let mut vt = vt::Vt::new(20, 12);
+        vt.feed(&sink);
+        let row = |r: usize| -> String { vt.cells[r * 20..(r + 1) * 20].iter().map(|c| c.ch).collect() };
+        assert_eq!(row(3).trim_end(), "said");
+        for r in 0..3 {
+            assert!(!row(r).trim_end().is_empty() && row(r) == row(r + 4), "row {r} of the edit, above and below");
+        }
+        assert_eq!(vt.cy, 4, "and the cursor is where it was in it");
+    }
+
+    #[test]
+    fn a_window_that_changes_its_width_keeps_what_stands_above_the_edit() {
+        // The blanks at its end are text to a terminal that is sent frames, and none to another.
+        let typed = b"let x = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa            ";
+        for (rich, from, to) in [(false, 40, 20), (true, 40, 20), (false, 20, 40), (true, 20, 40), (false, 20, 33), (true, 27, 20)] {
+            for notes in [&["tty:winch"][..], &["tty:winch", "interrupt"]] {
+                let mut repl = Repl::new();
+                repl.set_beacon_rich(rich);
+                (repl.follows_width, repl.width_there) = (true, Some(from));
+                repl.editor.set_cols(from);
+                let mut vt = vt::Vt::new(from, 24);
+                vt.set_capture_events(rich);
+                vt.feed(b"above\r\n");
+                let mut sink: Vec<u8> = Vec::new();
+                repl.draw_prompt(&mut sink);
+                let _ = repl.feed(typed, &mut sink);
+                vt.feed(&sink);
+                vt.resize(to, 24);
+                let rows = |vt: &vt::Vt| -> Vec<String> {
+                    let row = |r: usize| vt.cells[r * to..(r + 1) * to].iter().map(|c| c.ch).collect::<String>();
+                    (0..24).map(|r| String::from(row(r).trim_end())).collect()
+                };
+                let cut = rows(&vt);
+                let used = cut.iter().rposition(|r| !r.is_empty()).unwrap() + 1;
+                repl.width_there = Some(to);
+                notes.iter().for_each(|n| repl.env_mut().defer_note(note(n)));
+                sink.clear();
+                repl.on_notes_ready(&mut sink);
+                vt.feed(&sink);
+                let (now, case) = (rows(&vt), alloc::format!("rich {rich}, {from} to {to}, {notes:?}"));
+                assert_eq!(now[..used], cut[..used], "{case}");
+                let prompt = &cut[1][..cut[1].find("let").unwrap()];
+                let prompts = now.iter().filter(|r| r.starts_with(prompt.trim_end())).count();
+                assert_eq!(prompts, notes.len(), "{case}: {now:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_search_wider_than_the_screen_leaves_nothing_behind() {
+        let ran = joined(&[WIDE, b"\r"]);
+        let (start, (_, top), _) = screen_after(&[&ran], Some(20));
+        for keys in [&b"\x12"[..], b"\x12l", b"\x12let x", b"\x12let xyz", b"\x12let x\x7f\x7f"] {
+            let (rows, _, _) = screen_after(&[&joined(&[&ran, keys])], Some(20));
+            assert_eq!(rows[..top], start[..top], "{keys:?}: what stood above it");
+            let text: String = rows[top..].concat();
+            assert_eq!(text.matches("reverse-i-search").count(), 1, "{keys:?}: {rows:?}");
+        }
+        // Left again, it gives the edit back as it was, also one of several rows.
+        for typed in [&b"abc"[..], WIDE, b"let l = 'a\rb\rc"] {
+            let (before, at, _) = screen_after(&[&joined(&[&ran, typed])], Some(20));
+            let (after, back, _) = screen_after(&[&joined(&[&ran, typed, b"\x12let\x03"])], Some(20));
+            assert_eq!((after, back), (before, at), "{:?}", String::from_utf8_lossy(typed));
+        }
+        // Its Enter runs the match, and what follows begins below all its rows.
+        let (seen, _, _) = screen_after(&[&joined(&[&ran, b"\x12let"])], Some(20));
+        let rows = seen.iter().rposition(|r| !r.is_empty()).unwrap() + 1;
+        let (after, (_, cy), _) = screen_after(&[&joined(&[&ran, b"\x12let\r"])], Some(20));
+        assert_eq!((&after[..rows], cy), (&seen[..rows], rows));
+        assert_eq!(after[rows], start[top]);
+    }
+
+    #[test]
+    fn a_long_read_without_a_control_byte_is_drawn_once() {
+        let draws = |typed: &[u8]| {
+            let (idle, said) = (screen_after(&[], Some(40)), screen_after(&[typed], Some(40)));
+            // The prompt is painted in pieces: count its last sign.
+            let sign = idle.0[0].chars().last().unwrap();
+            assert!(!sign.is_alphanumeric() && said.2.starts_with(&idle.2));
+            String::from_utf8_lossy(&said.2[idle.2.len()..]).matches(sign).count()
+        };
+        assert_eq!(draws(&[b'x'; 200]), 1);
+        assert_eq!(draws(b"xxxx\x05yyyy"), 2, "what stands before the key, and the whole");
+        assert_eq!(draws(b"let x = 1\r"), 2, "the line, and the next prompt");
+        assert_eq!(draws(b""), 0);
     }
 
     #[test]
