@@ -101,8 +101,8 @@ struct PgrpMount {
     struct Spoor     *source;
     struct Path      *mp_path;
     u32               flags;           // MREPL / MBEFORE / MAFTER / MCREATE /
-                                       // MNOEXEC / MPHENO_LINUX, or MCOVERED with
-                                       // nothing or MCREATE
+                                       // MNOEXEC / MPHENO_LINUX / MSELF, or
+                                       // MCOVERED with nothing or MCREATE
     u32               _pad;
 };
 _Static_assert(sizeof(struct PgrpMount) == 64,
@@ -136,7 +136,7 @@ _Static_assert(sizeof(struct PgrpMhead) == 64,
 _Static_assert((PGRP_MOUNT_HASH & (PGRP_MOUNT_HASH - 1)) == 0,
                "PGRP_MOUNT_HASH must be a power of two");
 
-// Tests: mount-node allocations still to fail (territory_mount_fail_nodes_for_test).
+// Tests: the mount-node allocation that fails, counted from now (territory_mount_fail_nodes_for_test).
 static u32 g_mount_fail_nodes;
 
 // Every mount node comes from here, so a test can fail one as the slab would.
@@ -144,8 +144,10 @@ static void *mount_node_alloc(struct kmem_cache *c) {
     u32 n = __atomic_load_n(&g_mount_fail_nodes, __ATOMIC_RELAXED);
     while (n > 0) {
         if (__atomic_compare_exchange_n(&g_mount_fail_nodes, &n, n - 1, false,
-                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-            return NULL;
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            if (n == 1) return NULL;
+            break;
+        }
     }
     return kmem_cache_alloc(c, KP_ZERO);
 }
@@ -804,6 +806,7 @@ u64 territory_mount_points_live(void)  { return kmem_cache_live_count(g_mhead_ca
 //   8  a point's search order is not its members' order in the table
 //   9  a covered entry carries a flag beside MCREATE, is the second at its point, or
 //      is not the point's own directory
+//  10  an entry marked MSELF is its point's own directory
 // O(entries x points): for tests.
 int territory_mount_check(struct Territory *t) {
     if (!t) return 0;
@@ -836,6 +839,10 @@ int territory_mount_check(struct Territory *t) {
                     ((m->flags & ~(u32)MCREATE) != MCOVERED || ++covered > 1 || !m->source ||
                      m->source->dc != h->dc || m->source->devno != h->devno ||
                      m->source->qid.path != h->qid_path)) { rule = 9; goto out; }
+                if ((m->flags & MSELF) && m->source && m->source->dc == h->dc &&
+                    m->source->devno == h->devno && m->source->qid.path == h->qid_path) {
+                    rule = 10; goto out;
+                }
                 if (++k > PGRP_MOUNT_CAP) { rule = 5; goto out; }
                 mp = m;
             }
@@ -959,14 +966,14 @@ u64 territory_format_ns(struct Territory *p, u64 off, char *buf, u64 cap) {
         // Source label. A 9P session's root: the file its session came over (the
         // operator's vote of 2026-09-28, Plan 9's form -- a mount line names the
         // channel, not the tree), by that file's name, else its device spec
-        // ("#|", a pipe). Never on the covered entry, whose line names its own
-        // directory. Otherwise the source Spoor's namespace name when it has one
+        // ("#|", a pipe). Never on the covered entry or a copy of one, whose
+        // line names that directory. Otherwise the source Spoor's namespace name when it has one
         // (a mounted sub-tree); else "#<dc>" -- the Plan 9 device spec (a device
         // root has no namespace path; '#9'=9P, '#s'=srv, '#p'=proc, ...).
         struct Spoor *src = m->source;
         const struct Path *origin = NULL;
         char odc = 0;
-        if (!(m->flags & MCOVERED) && dev9p_spoor_origin(src, &origin, &odc)) {
+        if (!(m->flags & (MCOVERED | MSELF)) && dev9p_spoor_origin(src, &origin, &odc)) {
             if (origin) {
                 ns_emit_path(&w, origin->s, origin->len);
             } else {
@@ -996,6 +1003,9 @@ u64 territory_format_ns(struct Territory *p, u64 off, char *buf, u64 cap) {
         // reads "mount <pt> <pt> covered"): shown, so an operator can see that
         // the point's own names are searched and in what order.
         if (m->flags & MCOVERED) ns_emit_str(&w, " covered");
+        // The copy of another point's covered directory: what is mounted on
+        // that directory is not seen here, and the line would not say so.
+        if (m->flags & MSELF) ns_emit_str(&w, " itself");
         // The point's own entry: where a create at the union goes.
         if ((m->flags & MCOVERED) && (m->flags & MCREATE)) ns_emit_str(&w, " create");
         // LR-1 (HAUL-DESIGN 4.8): a member whose source belongs to a 9P session
@@ -1166,8 +1176,8 @@ static inline struct mkey spoor_mkey(const struct Spoor *s) {
     return k;
 }
 
-// would_create_mount_cycle(t, key(source), key(mountpoint)): would adding the mount edge
-// `key(mountpoint) -> key(source)` (walking onto the mount point crosses to the
+// would_create_mount_cycle(t, group, key(source), key(mountpoint)): would adding the mount
+// edge `key(mountpoint) -> key(source)` (walking onto the mount point crosses to the
 // source's tree) create a cycle in `t`'s mount-identity graph? I-3 (mount points
 // form a DAG, never a cycle) -- the mount-table analog of would_create_cycle for
 // binds (stalk-2 audit F1: I-3 was claimed "by construction" but a self-mount or
@@ -1182,13 +1192,19 @@ static inline struct mkey spoor_mkey(const struct Spoor *s) {
 // so the pass costs the points it reaches and needs no array. The trivial
 // self-mount (source identity == mountpoint identity) is the degenerate case. A
 // covered entry (MCOVERED) is a self-edge -- its source IS its point -- so it
-// leads back to a point already reached and needs no exemption. Caller holds
+// leads back to a point already reached and needs no exemption.
+//
+// With `group`, a point other than the mount point, the source is the union it hosts:
+// one new edge for each of its members, whose keys are what `group` itself leads to.
+// So the pass starts at `group`, once for all of them. A copy marked MSELF counts as an
+// edge though no walk goes on from it (territory.tla NoMountCycle). Caller holds
 // ns_lock.
-static bool would_create_mount_cycle(struct Territory *t, struct mkey src, struct mkey dst) {
-    if (mkey_eq(src, dst)) return true;            // self-mount
+static bool would_create_mount_cycle(struct Territory *t, struct PgrpMhead *group,
+                                     struct mkey src, struct mkey dst) {
+    if (!group && mkey_eq(src, dst)) return true;            // self-mount
 
     u32 pass = mvisit_next(t);
-    struct PgrpMhead *work = mhead_find(t, src.dc, src.devno, src.path);
+    struct PgrpMhead *work = group ? group : mhead_find(t, src.dc, src.devno, src.path);
     if (work) {
         work->visit = pass;
         work->work  = NULL;
@@ -1210,6 +1226,66 @@ static bool would_create_mount_cycle(struct Territory *t, struct mkey src, struc
     return false;
 }
 
+// What one mount may link, allocated before ns_lock is taken: entries chained through
+// tnext, and a point.
+struct mount_nodes {
+    struct PgrpMount *entries;
+    int               n;
+    struct PgrpMhead *point;
+};
+
+// The entry at `h` whose source is `source`, or NULL. At most one: a mount of a pair
+// that is there already converges it or moves it. Caller holds ns_lock.
+static struct PgrpMount *mount_pair(struct PgrpMhead *h, const struct Spoor *source) {
+    struct PgrpMount *m = h ? h->first : NULL;
+    while (m && m->source != source) m = m->next;
+    return m;
+}
+
+// Put `source` at the point `h` with the entry flags `flags`: first in its search order
+// with MBEFORE, else last. A pair that is there already is moved (UM-8 F6: unlinked and
+// linked anew) by MBEFORE / MAFTER, and by any other flags stays where it is and takes
+// them (#219). Infallible: the caller has asked for the room, the cycle and the nodes.
+// Caller holds ns_lock.
+static void mount_put(struct Territory *t, struct PgrpMhead *h, struct Spoor *source,
+                      struct Spoor *mountpoint, u32 flags, struct mount_nodes *nodes,
+                      struct mount_dead *dead) {
+    struct PgrpMount *m = mount_pair(h, source);
+    if (m && !(flags & (MBEFORE | MAFTER))) {
+        m->flags = flags;
+        return;
+    }
+    if (m) {
+        mount_unlink(t, m);
+        mount_dead_entry(dead, m);      // its reference goes after the new entry took one
+    }
+    m = nodes->entries;
+    if (!m) extinction("mount: an entry more than was allocated");
+    nodes->entries = m->tnext;
+    nodes->n--;
+    spoor_ref(source);
+    m->source  = source;
+    // #66 (I-33): each entry retains the mount-POINT's namespace name for
+    // /proc/<pid>/ns. path_ref is NULL-safe (a kernel-internal mountpoint with
+    // no retained name -> NULL mp_path -> rendered "?"). Introspection-only: the
+    // entry keys on its point's (dc, devno, qid.path) identity, never on mp_path.
+    m->mp_path = mountpoint->path;
+    path_ref(m->mp_path);
+    m->flags   = flags;
+    mount_link(t, h, m, (flags & MBEFORE) != 0);
+}
+
+// The flags of the entry that a mount with `call` makes of a member of the union that is
+// its source (ARCH 9.5). MCREATE is the call's, for the first. A restriction and a
+// declaration come along, because the entry they stand in can leave the table and its
+// mark with it. The covered directory comes along as itself (MSELF).
+static u32 mount_copy_flags(const struct PgrpMount *of, u32 call, bool first) {
+    u32 f = (call & ~(u32)MCREATE) | (of->flags & (MNOEXEC | MPHENO_LINUX));
+    if (first) f |= call & MCREATE;
+    if (of->flags & (MCOVERED | MSELF)) f |= MSELF;
+    return f;
+}
+
 int mount(struct Territory *territory, struct Spoor *source,
           struct Spoor *mountpoint, u32 flags) {
     if (!territory)                    extinction("mount(NULL territory)");
@@ -1221,57 +1297,87 @@ int mount(struct Territory *territory, struct Spoor *source,
     // a union this mount starts (below). Reject NULL / corrupted.
     if (!mountpoint)                    return -1;
     if (mountpoint->magic != SPOOR_MAGIC) return -1;
+    // A name that shows its directory without what is mounted on it would not show this
+    // mount either, and the directory's other name would.
+    if (spoor_flag_get(mountpoint) & CITSELF) return -5;
 
-    // ARCH 9.1: what this mount may need is allocated before ns_lock is taken,
-    // so a failed allocation refuses it before any edit. The most it needs is
-    // a union's start -- two entries (the member and the covered directory) at
-    // a new point -- and what it does not use is freed after the lock.
-    struct PgrpMount *e_new = mount_node_alloc(g_mount_cache);
-    struct PgrpMount *e_cov = mount_node_alloc(g_mount_cache);
-    struct PgrpMhead *h_new = mount_node_alloc(g_mhead_cache);
-    if (!e_new || !e_cov || !h_new) {
-        kmem_cache_free(g_mount_cache, e_new);
-        kmem_cache_free(g_mount_cache, e_cov);
-        kmem_cache_free(g_mhead_cache, h_new);
-        return -4;
+    // A handle on a union names the point its members are mounted at. They are looked up
+    // as a walk from the handle looks them up (ARCH 9.6.10): while that point hosts
+    // any in this Territory, all of them are the source (Plan 9's cmount), and otherwise
+    // the handle is a plain one on the member it was opened on -- on its unopened twin,
+    // when it has one, because a 9P server does not walk from an opened file.
+    const struct union_snap *snap = source->union_snap;
+    struct Spoor *from = snap ? snap->point : NULL;
+
+    // ARCH 9.1: what this mount may need is allocated before ns_lock is taken, so a
+    // failed allocation refuses it before any edit, and what it does not use is freed
+    // after the lock. At most: an entry for each member, one for the covered directory of
+    // a union that starts here, and a new point. A peer thread that grows the source's
+    // union in the gap sends the loop round for the difference; the pool only grows, and
+    // the table only to PGRP_MOUNT_CAP.
+    struct mount_nodes nodes = { .point = mount_node_alloc(g_mhead_cache) };
+    struct PgrpMhead *group;
+    if (!nodes.point) return -4;
+    for (int want = 2;;) {
+        while (nodes.n < want) {
+            struct PgrpMount *e = mount_node_alloc(g_mount_cache);
+            if (!e) {
+                mount_pools_free(nodes.entries, nodes.point);
+                return -4;
+            }
+            e->tnext      = nodes.entries;
+            nodes.entries = e;
+            nodes.n++;
+        }
+        // RW-4 SA-F1: everything from here to `out` reads or writes the table --
+        // serialize against a concurrent mount/unmount/clone on a peer thread.
+        // spoor_ref is leaf-safe inside the lock. An entry this mount removes is
+        // unlinked under the lock and released after it (mount_dead): its source's
+        // Dev close hook may sleep -- never hold a spinlock across it.
+        spin_lock(&territory->ns_lock);
+        group = from ? mhead_of(territory, from) : NULL;
+        want  = (group ? (int)group->nmembers : 1) + 1;
+        if (want <= nodes.n) break;                          // ns_lock stays held
+        spin_unlock(&territory->ns_lock);
     }
-
-    // RW-4 SA-F1: the cycle check + idempotency scan + MREPL/insert all read or
-    // write the table -- serialize under ns_lock against a concurrent
-    // mount/unmount/clone on a peer thread. spoor_ref is leaf-safe inside the
-    // lock. An entry this mount removes (MREPL's group replace, a reposition) is
-    // unlinked under the lock and released after it (mount_dead): its source's
-    // Dev close hook may sleep -- never hold a spinlock across it.
     struct mount_dead dead;
     mount_dead_init(&dead);
-    struct PgrpMhead *h = NULL;
+    struct PgrpMhead *h = mhead_of(territory, mountpoint);
     int rc;
-    spin_lock(&territory->ns_lock);
+
+    // One mount of a point on itself is no edge: a directory's, with exactly
+    // these flags, makes the point's own entry (MCOVERED|MCREATE), which no
+    // resolution crosses (ARCH 9.5; territory.tla MountOwn). A handle on the union at
+    // this very point is the point, whichever member is first. One on another union whose
+    // first member is this point's directory is not cut down to it: it is refused below.
+    bool own = flags == (MREPL | MCREATE) && (mountpoint->qid.type & QTDIR) &&
+               (group ? group == h : mkey_eq(spoor_mkey(source), spoor_mkey(mountpoint)));
+    // Every other mount of a union on its own point: its covered member would be a mount
+    // of the point on itself.
+    if (group && group == h && !own) { rc = -3; goto out; }
+    if (!group && snap && snap->self) source = snap->self;
 
     // I-3: reject a mount that would create a cycle in the mount-identity graph
     // (a self-mount, or a cross-tree oscillation). stalk-2 audit F1 -- enforce
     // the DAG here rather than relying on cross_mounts' loop bound, so a
-    // cyclic mount cannot be installed + then resolve to a wrong endpoint.
-    //
-    // One mount of a point on itself is no edge: a directory's, with exactly
-    // these flags, makes the point's own entry (MCOVERED|MCREATE), which no
-    // resolution crosses (ARCH 9.5; territory.tla MountOwn).
-    bool own = flags == (MREPL | MCREATE) && (mountpoint->qid.type & QTDIR) &&
-               mkey_eq(spoor_mkey(source), spoor_mkey(mountpoint));
-    if (!own && would_create_mount_cycle(territory, spoor_mkey(source), spoor_mkey(mountpoint))) {
+    // cyclic mount cannot be installed + then resolve to a wrong endpoint. Asked of the
+    // table as it is, though MREPL is about to take entries away: those lead away from
+    // the point, and no way TO it goes over them.
+    if (!own && would_create_mount_cycle(territory, group, spoor_mkey(source), spoor_mkey(mountpoint))) {
         rc = -3;
         goto out;
     }
     // As the covered member of a union, it keeps the point's own Spoor: the
     // caller's may be an opened one, which a 9P server does not walk from.
-    if (own) source = mountpoint;
-
-    h = mhead_of(territory, mountpoint);
+    if (own) {
+        source = mountpoint;
+        group  = NULL;
+    }
 
     // Plan 9 cmount: an MBEFORE / MAFTER mount at a point with NOTHING mounted
     // there also makes the covered directory a member (MCOVERED). A point is
     // hashed only while it hosts a member, so "no point" is "nothing mounted".
-    // Judged here, before the reposition below can remove this pair: a point
+    // Judged here, before a reposition below can remove this pair: a point
     // that hosted it was not fresh, and re-mounting the sole member of an MREPL
     // group must not grow a covered member (territory.tla
     // BUGGY_FRESH_AFTER_REMOVE). MREPL wins over the ordering flags (Plan 9
@@ -1284,127 +1390,60 @@ int mount(struct Territory *territory, struct Spoor *source,
     bool starts_union = !(flags & MREPL) && (flags & (MBEFORE | MAFTER)) &&
                         (mountpoint->qid.type & QTDIR) && !h;
 
-    // Idempotency: (key(mountpoint), source) pair already in the table → no new
-    // entry, no refcount bump. territory.tla keeps each point's members in
-    // order, with their MBEFORE and MCREATE bits, but has no flagless mount,
-    // so the convergence below sits beneath the model (its Reposition is the
-    // MBEFORE / MAFTER arm).
-    //
-    // #219: the arm used to `goto out` with rc = 0 WITHOUT consulting flags, so
-    // mount(..., MNOEXEC) over an already-mounted pair reported success and
-    // never applied the restriction. The direction is what made it worth
-    // fixing: silent success in the PERMISSIVE direction is the dangerous one
-    // for a flag that carries an enforcement decision (#217's MNOEXEC), and a
-    // return value satisfied by the un-restricted state teaches its caller
-    // nothing.
-    //
-    // Converge in BOTH directions rather than refusing on a mismatch, so 0
-    // always means "THIS ENTRY now says what you asked for" -- which is not the
-    // same as "the restriction is gone", and must not be read as it: coverage
-    // is an ANY-scan over the table (mount_noexec_covers), so a device instance
-    // mounted at two points stays covered while EITHER entry carries the bit.
-    // Dropping the bit here converges one entry, never a device. Converging is the
-    // honest semantic here because it grants no authority the caller lacked:
-    // unmount() is ungated and MREPL overwrites `flags` wholesale below, so the
-    // same loosening is already two calls away for anyone who can reach this
-    // one. Refusing would buy nothing and would invite the belief that a
-    // mount flag is a LOCK -- it is not, deliberately (see
-    // territory_mount.noexec_covers: "authority conferred by a namespace edit
-    // is revoked by the inverse edit"). If a lock is ever wanted it needs a
-    // locked-by-WHOM axis that Territory has no notion of today.
-    //
-    // mp_path is deliberately NOT re-captured (MREPL does re-capture it): I-33
-    // makes Path non-load-bearing -- write-only, cosmetic to /proc/<pid>/ns --
-    // and the fresh mountpoint Spoor keys to the same identity by construction,
-    // so a ref-swap under ns_lock would buy no semantic difference.
-    // UM-8 F6: MREPL is handled by the group-replace below (which removes this
-    // pair too), so it must NOT short-circuit here -- else MREPL of an existing
-    // member would converge flags and leave the OTHER members in place. For a
-    // flagless re-mount (no ordering change requested) converge flags in place
-    // (the #219 direction). For MBEFORE/MAFTER on an EXISTING pair, MOVE it to
-    // the requested position: unlink it here and fall through to re-link it at
-    // the ordering position below -- else the reorder was a silent no-op that
-    // reported success (F6).
-    if (!(flags & MREPL) && h) {
-        for (struct PgrpMount *m = h->first; m; m = m->next) {
-            if (m->source != source) continue;
-            if (!(flags & (MBEFORE | MAFTER))) {
-                m->flags = flags;   // in-place converge
-                rc = 0;
-                goto out;
-            }
-            // Reposition: remove now, re-insert at the ordering position below.
-            // Releasing the old entry drops its ref; the insert takes a fresh
-            // one (source stays alive on the caller's borrowed ref).
-            mount_unlink(territory, m);
-            mount_dead_entry(&dead, m);
-            break;   // at most one (point, source) pair
-        }
+    // The room for all of it, before anything is removed: what leaves is MREPL's whole
+    // group (UM: the spec's MountRepl replaces the sequence, not just its head), or the
+    // pairs that are there already and are moved or converged. Comparing the members of
+    // the two points costs their product, a quarter of a million steps at most.
+    int leave = 0;
+    if (h && (flags & MREPL))  leave = (int)h->nmembers;
+    else if (h && group)       for (struct PgrpMount *m = group->first; m; m = m->next)
+                                   leave += mount_pair(h, m->source) != NULL;
+    else if (h)                leave = mount_pair(h, source) != NULL;
+    if (territory->nmounts - leave + (group ? (int)group->nmembers : 1) + starts_union > PGRP_MOUNT_CAP) {
+        rc = -2;
+        goto out;
     }
 
-    // UM (union mounts): MREPL replaces the WHOLE group -- every member at the
-    // point is removed, then this one installed (the spec's MountRepl replaces
-    // the sequence, not just its head). The point stays: the new member is
-    // linked at it below.
-    if ((flags & MREPL) && h) {
-        while (h->first) {
-            struct PgrpMount *m = h->first;
-            mount_unlink(territory, m);
-            mount_dead_entry(&dead, m);
-        }
-    }
-
-    // A union's first mount installs two entries: the covered directory's and
-    // the new member's. Nothing above removed an entry unless this mount's own
-    // point hosted it, and then the count fell by at least the one this
-    // mount adds (starts_union is false there), so this refusal never strands
-    // a removal.
-    if (territory->nmounts + (starts_union ? 2 : 1) > PGRP_MOUNT_CAP) { rc = -2; goto out; }
-
-    // Take the per-entry references BEFORE linking the entries. The path
-    // below is infallible after the refs, so no rollback is needed. The covered
-    // entry's source is `mountpoint` itself, retained -- the one case where the
-    // table keeps the point's Spoor rather than copying its key.
-    spoor_ref(source);
-    if (starts_union) spoor_ref(mountpoint);
-
+    // Nothing below fails.
     if (!h) {
-        h     = h_new;
-        h_new = NULL;
+        h           = nodes.point;
+        nodes.point = NULL;
         mhead_insert(territory, h, mountpoint->dc, mountpoint->devno,
                      mountpoint->qid.path);
     }
-    // #66 (I-33): each entry retains the mount-POINT's namespace name for
-    // /proc/<pid>/ns. path_ref is NULL-safe (a kernel-internal mountpoint with
-    // no retained name -> NULL mp_path -> rendered "?"). Introspection-only: the
-    // entry keys on its point's (dc, devno, qid.path) identity, never on mp_path.
-    struct PgrpMount *m = e_new;
-    e_new      = NULL;
-    m->source  = source;
-    m->mp_path = mountpoint->path;
-    path_ref(m->mp_path);
-    m->flags   = own ? (MCOVERED | MCREATE) : flags;
-    struct PgrpMount *cov = NULL;
-    if (starts_union) {
-        cov          = e_cov;
-        e_cov        = NULL;
-        cov->source  = mountpoint;
-        cov->mp_path = mountpoint->path;
-        path_ref(cov->mp_path);
-        cov->flags   = MCOVERED;
+    while ((flags & MREPL) && h->first) {
+        struct PgrpMount *m = h->first;
+        mount_unlink(territory, m);
+        mount_dead_entry(&dead, m);
     }
 
-    // UM (union mounts): place the new member in the point's SEARCH ORDER
-    // (ARCH 9.5/9.6; territory.tla MountRepl / MountBefore / MountAfter).
-    // MBEFORE puts it ahead of the point's members (Plan 9 prepend; later
-    // MBEFOREs go to the very front, LIFO); MAFTER, the flagless default and
-    // MREPL's replacement go after them (searched last, FIFO). A union's first
-    // mount finds no member, so both its entries append, in Plan 9's order:
-    // <new, covered> for MBEFORE, <covered, new> for MAFTER.
+    // Place the members in the point's SEARCH ORDER (ARCH 9.5/9.6; territory.tla
+    // MountRepl / MountBefore / MountAfter / MountUnion). MBEFORE puts them ahead of the
+    // point's members (Plan 9 prepend; later MBEFOREs go to the very front, LIFO), the
+    // last one first so that they keep their order; MAFTER, the flagless default and
+    // MREPL's replacement go after them (searched last, FIFO). A union's first mount
+    // finds no member, so the covered directory comes in Plan 9's order: <new, covered>
+    // for MBEFORE, <covered, new> for MAFTER.
+    //
+    // #219: a pair that is there already says afterwards what was asked for, in BOTH
+    // directions, so 0 always means "THIS ENTRY now says what you asked for" -- which is
+    // not "the restriction is gone": coverage is an ANY-scan over the table
+    // (mount_noexec_covers). It grants nothing the caller lacked, for unmount() is ungated
+    // and MREPL overwrites `flags` wholesale, and a refusal would invite the belief that a
+    // mount flag is a LOCK. mp_path is not captured again then (I-33: cosmetic).
     bool before = (flags & MBEFORE) != 0;
-    if (cov && !before) mount_link(territory, h, cov, false);
-    mount_link(territory, h, m, before);
-    if (cov && before)  mount_link(territory, h, cov, false);
+    if (starts_union && !before) mount_put(territory, h, mountpoint, mountpoint, MCOVERED, &nodes, &dead);
+    if (!group) {
+        // A handle on a copied covered directory alone is that directory itself again.
+        u32 f = own ? (MCOVERED | MCREATE)
+                    : flags | ((spoor_flag_get(source) & CITSELF) ? MSELF : 0u);
+        mount_put(territory, h, source, mountpoint, f, &nodes, &dead);
+    } else {
+        for (struct PgrpMount *m = before ? group->last : group->first; m; m = before ? m->prev : m->next)
+            mount_put(territory, h, m->source, mountpoint,
+                      mount_copy_flags(m, flags, m == group->first), &nodes, &dead);
+    }
+    if (starts_union && before) mount_put(territory, h, mountpoint, mountpoint, MCOVERED, &nodes, &dead);
     rc = 0;
 
 out:
@@ -1412,9 +1451,7 @@ out:
     if (h && !h->first) extinction("mount: left a mount point with no member in the hash");
     spin_unlock(&territory->ns_lock);
     mount_dead_release(&dead);
-    kmem_cache_free(g_mount_cache, e_new);    // NULL when used
-    kmem_cache_free(g_mount_cache, e_cov);
-    kmem_cache_free(g_mhead_cache, h_new);
+    mount_pools_free(nodes.entries, nodes.point);            // what was not used
     return rc;
 }
 
@@ -1423,6 +1460,7 @@ int unmount(struct Territory *territory, struct Spoor *mountpoint) {
     if (territory->magic != PGRP_MAGIC) extinction("unmount on corrupted Territory");
     if (!mountpoint)                    return -1;
     if (mountpoint->magic != SPOOR_MAGIC) return -1;
+    if (spoor_flag_get(mountpoint) & CITSELF) return -1;    // nothing is mounted on it, as it stands
 
     // RW-4 SA-F1: find + unlink under ns_lock against a concurrent
     // mount/unmount/clone; the removed entry is released OUTSIDE the lock (its
@@ -1484,6 +1522,7 @@ struct Spoor *mount_lookup(struct Territory *territory, struct Spoor *probe,
     if (territory->magic != PGRP_MAGIC) extinction("mount_lookup on corrupted Territory");
     if (!probe)                        return NULL;
     if (probe->magic != SPOOR_MAGIC)   extinction("mount_lookup probe corrupted Spoor");
+    if (spoor_flag_get(probe) & CITSELF) return NULL;
 
     struct Spoor *src = NULL;
     spin_lock(&territory->ns_lock);
@@ -1513,6 +1552,7 @@ struct Spoor *mount_member_at(struct Territory *territory, struct Spoor *probe,
     if (territory->magic != PGRP_MAGIC) extinction("mount_member_at on corrupted Territory");
     if (!probe)                        return NULL;
     if (probe->magic != SPOOR_MAGIC)   extinction("mount_member_at probe corrupted Spoor");
+    if (spoor_flag_get(probe) & CITSELF) return NULL;
     if (index < 0)                     return NULL;
 
     struct Spoor *src = NULL;
@@ -1547,6 +1587,7 @@ int mount_members_snapshot(struct Territory *territory, struct Spoor *probe,
     if (territory->magic != PGRP_MAGIC) extinction("mount_members_snapshot on corrupted Territory");
     if (!probe || !out || max <= 0)    return 0;
     if (probe->magic != SPOOR_MAGIC)   extinction("mount_members_snapshot probe corrupted Spoor");
+    if (spoor_flag_get(probe) & CITSELF) return 0;
 
     int n = 0;
     spin_lock(&territory->ns_lock);
@@ -1597,7 +1638,7 @@ int mount_source_replace(struct Territory *territory, struct Spoor *old, struct 
     for (struct PgrpMount *m = territory->mfirst; m && rc == 0; m = m->tnext) {
         if (m->source != old || (m->flags & MCOVERED)) continue;
         // I-3: a point may lie in the new tree already, made through a descriptor.
-        if (would_create_mount_cycle(territory, spoor_mkey(now),
+        if (would_create_mount_cycle(territory, NULL, spoor_mkey(now),
                                (struct mkey){ m->head->dc, m->head->devno, m->head->qid_path })) {
             rc = MOUNT_REPLACE_RING;
             break;

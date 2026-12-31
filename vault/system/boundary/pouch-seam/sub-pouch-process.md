@@ -34,7 +34,7 @@ validated-by: [prose, gate-smp]
 locks: []
 design: ["docs/POUCH-DESIGN.md", "docs/LLVM-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-12-27
+updated: 2026-12-31
 ---
 ## Descriptor operations checkpoint (October 11; main B-3b)
 
@@ -144,7 +144,8 @@ is a Burrow.
   empty one. A CHDIR action names the directory the child is born in, sent as the
   `SPAWN_EXT_CWD` tail (0076). The SETPGROUP attribute names its process group, sent
   as the `SPAWN_EXT_JOB` tail (0077). `posix_spawnattr_setroot_np(attr, fd)` gives it a root of its own, the
-  directory the caller holds at `fd`, or none for -1 (the `SPAWN_EXT_ROOT` tail);
+  directory the caller holds at `fd`, or none for -1 (the `SPAWN_EXT_ROOT` tail), and
+  `posix_spawnattr_setconfinedroot_np(attr, fd)` that directory and the confinement of a child without a root;
   `posix_spawnattr_setcaps_np(attr, mask)` cuts the caller's capabilities to the mask (`cap_mask`) (0090).
   `posix_spawnattr_setaccount_np(attr, handle, incarnation)` has the child's memory counted in an account that the
   caller made for it (the `SPAWN_EXT_ACCOUNT` tail, 0093).
@@ -224,7 +225,7 @@ SETSIGMASK does not fail the spawn, although it is not done. `system()` asks for
 mask with it, so an error would break `system()` in every program that has a signal blocked,
 and a caller that does not set the attribute loses its mask as well (OPEN-BUGS 2026-12-22).
 
-**A root of the child's own, or none (0090).** The two setters write into what was padding of
+**A root of the child's own, or none (0090).** The setters write into what was padding of
 `posix_spawnattr_t` and mark in `__more` what was asked for, so a cleared attribute asks for neither and the
 struct keeps its size. The number is the caller's when it spawns, whatever the actions put there for the child.
 The program and the actions' paths are looked up in the caller's tree. A CHDIR beside a root is `EINVAL` and a
@@ -232,7 +233,10 @@ number that holds nothing `EBADF`, both before an action opens or truncates anyt
 the number from the temporary of an OPEN. That the descriptor is no directory is found out by the spawn
 (`ENOTDIR`). A child without a root is the kernel's confined child (BROWSER-IPC-DESIGN.md section 10); it cannot
 reach `/env`, so its `environ` stays what `exec` laid on its stack: every variable that it was sent. Who wants it to
-know none sends none; the probe has a child for each. A capability mask of 0 holds beside a root, an account and in
+know none sends none; the probe has a child for each. `posix_spawnattr_setconfinedroot_np` (2026-12-31) gives a child
+both, the root and the confinement (`SPAWN_ROOT_CONFINED`); a negative number is `EINVAL` there, for there is no
+directory it could mean, and of the two root setters the last call counts. It is a call of its own, and not a flag that
+a kernel or a library could pass over: whoever asks for confinement gets it or no child. A capability mask of 0 holds beside a root, an account and in
 any order of the setters. A program whose interpreter is not in the child's root is spawned and ends with status 1,
 since the interpreter is the child's own load.
 

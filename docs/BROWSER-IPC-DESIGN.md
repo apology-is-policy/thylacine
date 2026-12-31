@@ -631,7 +631,7 @@ nor open a file again that it was given.
 
 **What comes with a root.** The child keeps the mounts that can be reached from its root (ARCH 9.6.10),
 and that rule goes by the device and not by the directory. So its table can hold mounts of the
-spawner's that no path from its root leads to. Three things follow, and the spawner has to see to them:
+spawner's that no path from its root leads to. Four things follow, and the spawner has to see to them:
 
 - **A confined child with a root is given no other directory**, neither at birth nor by an offer later. From a
   directory on the same device a walk would cross those mounts. The root itself is named in the spawn
@@ -640,6 +640,10 @@ spawner's that no path from its root leads to. Three things follow, and the spaw
   namespace of their own. Mount over empty directories only, or over what the child may read.
 - **What it may create there is decided by the modes of the directories alone.** A root does not carry
   the rights of the handle it was made from.
+- **What a name in that tree does, the child can do.** The rules of 10.2 are asked where a call is made. A tree with
+  `/dev/pts` in it holds the control file of every terminal, which anybody may write, and one with `/proc` in it
+  the control files of the user's processes. Give the child neither. A `/srv` in the tree is less: the child
+  can open no service there that speaks 9P (10.2).
 
 Plan 9 has this as `rfork(RFCNAMEG)`: the child starts with a clean name space, and
 builds a new one by mounting an open file it was given. Fuchsia gives a new
@@ -699,7 +703,7 @@ direction could not.
 | It cannot run code from a file | See below |
 | It cannot start child processes: `rfork` answers `EACCES`. `SYS_SPAWN_FULL_ARGV` looks its program up first, so without a root that is `ENOENT`, and `EACCES` for a program that is there in the child's root. The older spawn calls answer -1, as they do to everything | It could make copies of itself, each with a budget of its own, and signal them; ending it would not end them |
 | It cannot print with `SYS_PUTS`, which answers `EACCES` | That call needs no handle and writes on the system console, which can be the user's terminal: escape sequences, or a false password prompt. The program that started the decoder checks its messages for that very reason |
-| It cannot start a session with a file server: `SYS_ATTACH_9P` and `SYS_ATTACH_9P_SRV` answer `EACCES` | It could be that server itself, over two pipes. The kernel keeps what it has read from a server, up to 128 MiB for a session, for everybody who uses it, so no budget counts that; and the server decides which files may be kept |
+| It cannot start a session with a file server: `SYS_ATTACH_9P` and `SYS_ATTACH_9P_SRV` answer `EACCES`, and so does an open of a service in `/srv` that speaks 9P | It could be that server itself, over two pipes. The kernel keeps what it has read from a server, up to 128 MiB for a session, for everybody who uses it, so no budget counts that; and the server decides which files may be kept |
 | It cannot control a terminal: `SYS_TTY_ACQUIRE`, `SYS_TTY_SET_FG` and `SYS_TTY_CONT` answer `EACCES`, and a Linux program's `TCSETS` answers `EPERM` | It is in its parent's session, and gets the parent's terminal when nothing else is said. It could take the foreground from the shell, and set stopped jobs going |
 | It is killed when its parent ends, by the rule that already ends a held child (`docs/DEBUG-FS-DESIGN.md`, "The orphan rule") | A decoder that a picture took over would stay, connected to nothing, with its memory and its share of the processor |
 
