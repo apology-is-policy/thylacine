@@ -39,6 +39,8 @@ Voted by the operator on 2026-12-22:
 | 22 | `SYS_PIPE` without memory | `ENOMEM`, for every program. Pouch answers `ENFILE`, as Linux does |
 | 23 | A terminal in a child without a root | It may read and write it, not control it (10.2) |
 
+Voted on 2026-12-31 (`dec-2026-12-31-confined-root-and-union-mount`): a child can be started with a root
+and confined all the same (section 10), and a union is mounted whole (ARCH 9.5).
 
 A hypha is one thread of a mycelium, and connects two ends. A waterhole is where
 different animals share the same water. "Channel" was already taken several times over
@@ -574,17 +576,24 @@ the spawner holds open, or none.
   spawner's tree and means nothing in another.
 - With "none", there are five more things it may not do, and it ends with its parent
   (10.2).
+- With a directory and `SPAWN_ROOT_CONFINED`, the child has that directory as its root and is
+  confined all the same: the six rules of 10.2 hold for it from before its first instruction, for
+  good. This is the birth for a program that needs a tree and nothing beside it. If the directory is
+  a union, the child has the whole union. A child of "none" that takes a directory it was handed as
+  its root comes under the same rules, but its table of mounts was empty when it did, and a union is
+  looked up in the table of whoever walks it: such a child finds the first member alone.
 - The program itself is looked up in the spawner's namespace, before the child exists.
 - It needs no permission: the child can only end up with less than the spawner has. The kernel
   copies the handle and looks nothing up, so it asks for no search permission on the directory,
   and a mount on that directory stays a mount, for the child to cross.
 
-A process with no root can still reach what needs no name. This is the list, made by reading
-every system call (audit rounds 1 to 3 each found something missing):
+A confined process can still reach what needs no name, and one with a root also what that root
+holds. This is the list of what needs no name, made by reading every system call (audit rounds 1 to 3
+each found something missing):
 
 - **The files it was given**, as far as their rights go. To change a file's mode, group or
-  times it needs the write right here, though a process with a root does not: that one could
-  open the file by its name anyway, and this one cannot. It cannot get the same file again with
+  times it needs the write right here, though a process that is not confined does not: that one could
+  open the file by its name anyway, and to this one it was given for reading. It cannot get the same file again with
   more rights: only a directory can be the starting point of an open (vote 21), and it cannot give the
   file a name to open it by, neither by mounting it nor by a hard link in a directory it has (a Loom
   `LINK` asks for the write right on the file here, and not that of an `O_PATH` handle). `SYS_WEFT_MAP`, whose mapping can be read and
@@ -619,6 +628,18 @@ one, which must reach them all: a path, a relative path, the environment, a prog
 thread, shared and private memory over its budget, the system console, a capability, and a
 session with a file server. Neither may write or pass on the memory it was given for reading,
 nor open a file again that it was given.
+
+**What comes with a root.** The child keeps the mounts that can be reached from its root (ARCH 9.6.10),
+and that rule goes by the device and not by the directory. So its table can hold mounts of the
+spawner's that no path from its root leads to. Three things follow, and the spawner has to see to them:
+
+- **A confined child with a root is given no other directory**, neither at birth nor by an offer later. From a
+  directory on the same device a walk would cross those mounts. The root itself is named in the spawn
+  record and is no handle of the child's.
+- **What a mount covers in that tree is the child's to see.** It may unmount, as everybody may in a
+  namespace of their own. Mount over empty directories only, or over what the child may read.
+- **What it may create there is decided by the modes of the directories alone.** A root does not carry
+  the rights of the handle it was made from.
 
 Plan 9 has this as `rfork(RFCNAMEG)`: the child starts with a clean name space, and
 builds a new one by mounting an open file it was given. Fuchsia gives a new
@@ -668,14 +689,15 @@ If `view` itself is killed during a decode, the decoder is killed with it (10.2)
 
 ### 10.2 What it may not do
 
-Six rules hold for a child that is started with no root. Votes 14, 15, 18 and 23 chose the
+Six rules hold for a child that is started confined: with no root, or with
+`SPAWN_ROOT_CONFINED`. Votes 14, 15, 18 and 23 chose the
 strict side of each: it can be loosened later without breaking a program, and the other
 direction could not.
 
 | Rule | Without it |
 |---|---|
 | It cannot run code from a file | See below |
-| It cannot start child processes: `rfork` answers `EACCES`. `SYS_SPAWN_FULL_ARGV` looks its program up first, so that is `ENOENT`, and `EACCES` once the child has made a directory it holds its root. The older spawn calls answer -1, as they do to everything | It could make copies of itself, each with a budget of its own, and signal them; ending it would not end them |
+| It cannot start child processes: `rfork` answers `EACCES`. `SYS_SPAWN_FULL_ARGV` looks its program up first, so without a root that is `ENOENT`, and `EACCES` for a program that is there in the child's root. The older spawn calls answer -1, as they do to everything | It could make copies of itself, each with a budget of its own, and signal them; ending it would not end them |
 | It cannot print with `SYS_PUTS`, which answers `EACCES` | That call needs no handle and writes on the system console, which can be the user's terminal: escape sequences, or a false password prompt. The program that started the decoder checks its messages for that very reason |
 | It cannot start a session with a file server: `SYS_ATTACH_9P` and `SYS_ATTACH_9P_SRV` answer `EACCES` | It could be that server itself, over two pipes. The kernel keeps what it has read from a server, up to 128 MiB for a session, for everybody who uses it, so no budget counts that; and the server decides which files may be kept |
 | It cannot control a terminal: `SYS_TTY_ACQUIRE`, `SYS_TTY_SET_FG` and `SYS_TTY_CONT` answer `EACCES`, and a Linux program's `TCSETS` answers `EPERM` | It is in its parent's session, and gets the parent's terminal when nothing else is said. It could take the foreground from the shell, and set stopped jobs going |
@@ -683,7 +705,7 @@ direction could not.
 
 **Ended, it goes at once.** When a process exits, the kernel closes its files, and that can wait
 for a file server: to write what was still buffered, or to give up a lock. Normally a first `kill`
-lets that wait go on, and only a second one ends it (ARCH 7.9.1 part B). A child with no root
+lets that wait go on, and only a second one ends it (ARCH 7.9.1 part B). A confined child
 could use this to stay, with a lock on a file it was given whose server has stopped
 answering. So for such a child the first `kill`, and the end of its parent, end the wait too. What
 was left to do goes to a kernel thread, so buffered bytes still arrive if the server is an honest
@@ -696,7 +718,8 @@ its parent could be killed in between, and the child would outlive it.
 
 **Code from a file.** A file may be mapped as code, or run, when its device serves real files and no mount in
 the caller's namespace marks it `noexec` (ARCH 6.5). A child without a root has no mounts,
-so nothing marks anything for it. The decoder is handed exactly the file an attacker chose:
+so nothing marks anything for it; one with a root keeps the marks of the mounts it keeps, and could
+take them off by unmounting. The decoder is handed exactly the file an attacker chose:
 once taken over, it could map that picture as code and run it, though the user's
 namespace may forbid it. A later mount or root would not help, because the child
 makes those itself.
@@ -704,9 +727,9 @@ makes those itself.
 So a process confined this way is refused every file as code, for good, whatever it mounts or
 makes its root later. The program it was given runs, and `CAP_JIT` still
 means what it meant. A program that needs an interpreter or a loadable library does not start
-without a root; give it a directory that has them.
+confined, for the interpreter is a file that becomes code; give it a root and no confinement.
 
-Unmounting still lifts a `noexec` mark for a process that has a root. That is
+Unmounting still lifts a `noexec` mark for a process that is not confined. That is
 documented (`territory.h`) and unchanged: there the mark is a default and not a lock.
 
 ### 10.3 The tail
@@ -716,7 +739,7 @@ documented (`territory.h`) and unchanged: there the mark is a default and not a 
 | Field | Meaning |
 |---|---|
 | `root_fd` (32 bits) | A directory of the spawner's, open for reading, or a handle opened to walk from (`O_PATH`); 0 with `SPAWN_ROOT_NONE`. The child's root is a new, unopened file for the same directory, because a 9P server refuses to walk from an opened one. If the directory is a union, it is the whole union |
-| `root_flags` (32 bits) | `SPAWN_ROOT_NONE` (bit 0), or 0 |
+| `root_flags` (32 bits) | `SPAWN_ROOT_NONE` (bit 0), `SPAWN_ROOT_CONFINED` (bit 1), or 0 |
 
 All refusals come before a child exists:
 
@@ -724,9 +747,12 @@ All refusals come before a child exists:
 |---|---|
 | `EBADF` | No such handle, no read right, or not a file |
 | `ENOTDIR` | It is not a directory |
-| `EINVAL` | A `root_fd` together with `SPAWN_ROOT_NONE`, or `SPAWN_EXT_CWD` as well |
+| `EINVAL` | A `root_fd` together with `SPAWN_ROOT_NONE`; both flags at once, for "none" is confined already and each state has one form; or `SPAWN_EXT_CWD` as well |
 | The server's own, or `ENOMEM`, `EIO` | The directory's server would not give the new file, or there was no memory for it |
 | -1 | An unknown flag, as for every tail |
+
+A kernel from before `SPAWN_ROOT_CONFINED` answers -1 to it, by that last rule. A program that needs the
+confinement therefore never gets the other birth by mistake, and it must not try again without the flag.
 
 A working directory in the new tree could be allowed later. Today `SPAWN_EXT_CWD` is resolved
 in the spawner's namespace, so with another root it would name the wrong place.

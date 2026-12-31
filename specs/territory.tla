@@ -56,6 +56,25 @@
 (*   an unmount of its own once it stands alone (OwnStays). OWN_MOUNTS     *)
 (*   lets the clean runs of before keep their state counts.                *)
 (*                                                                         *)
+(*   A UNION AS THE SOURCE (operator vote 2026-12-31, vote 247; Plan 9     *)
+(*   cmount, "copy a union when binding it onto a directory"). A mount whose*)
+(*   source is a handle on the union at `q` takes every member of `q` along,*)
+(*   in its order (MountUnion). MCREATE is the call's and goes to the first.*)
+(*   The copy of a covered member is no covered member: it stands at another*)
+(*   point. It carries `sf` instead (MSELF): the directory itself, never what*)
+(*   is mounted on it. A plain copy would lead a walk back to `q` and from *)
+(*   there to q's first member, so q's own files would be missing at the copy*)
+(*   (BUGGY_UNION_COVERED_CROSSED). UNION_MOUNTS lets the clean runs of    *)
+(*   before keep their state counts, and BIND_MOVES takes the dead bind table*)
+(*   out of the runs that are about unions.                                *)
+(*                                                                         *)
+(*   THE MOUNT GRAPH. A member that is not covered is an edge from its     *)
+(*   point's own directory to the member (MStep). A mount whose source, or *)
+(*   any member of the union that is its source, leads back to the point is*)
+(*   refused (MountOK; would_create_mount_cycle), so the graph stays without*)
+(*   a cycle (NoMountCycle) and a walk that crosses mounts ends (Stand). A *)
+(*   member with `sf` counts as an edge though no walk goes on from it.    *)
+(*                                                                         *)
 (*   FilePaths: the points that are NOT directories. Every source here is  *)
 (*   a directory, so SYS_MOUNT's type check (Plan 9's Emount, the          *)
 (*   2026-09-25 vote) refuses every mount at a file point (EmountOK;       *)
@@ -199,6 +218,37 @@
 (*                                       CoveredIsItsPoint fails.          *)
 (*   territory_buggy_own_file.cfg        BUGGY_OWN_FILE -- an own entry at *)
 (*                                       a file point; NoCoveredFile fails.*)
+(*   territory_buggy_mount_cycle.cfg     BUGGY_MOUNT_CYCLE -- a mount asks *)
+(*                                       only whether the source is the point*)
+(*                                       itself; NoMountCycle fails.       *)
+(*   territory_union.cfg                 clean, UNION_MOUNTS, COV_MOUNTABLE,*)
+(*                                       OWN_MOUNTS: one Proc, one Spoor.  *)
+(*   territory_union_two.cfg             clean, UNION_MOUNTS: one Proc, two*)
+(*                                       Spoors.                           *)
+(*   territory_union_fork.cfg            clean, UNION_MOUNTS: two Procs.   *)
+(*   territory_union_again.cfg           clean, UNION_MOUNTS, three points:*)
+(*                                       a copy of a copy.                 *)
+(*   territory_buggy_union_first_only.cfg BUGGY_UNION_FIRST_ONLY -- the    *)
+(*                                       first member goes alone, as before*)
+(*                                       the vote; UnionGoesWhole fails.   *)
+(*   territory_buggy_union_reversed.cfg  BUGGY_UNION_REVERSED -- MBEFORE   *)
+(*                                       puts the members in one by one, so*)
+(*                                       their order turns round;          *)
+(*                                       UnionGoesWhole fails.             *)
+(*   territory_buggy_union_covered_along.cfg BUGGY_UNION_COVERED_ALONG --  *)
+(*                                       the covered mark comes along;     *)
+(*                                       CoveredIsItsPoint fails.          *)
+(*   territory_buggy_union_covered_crossed.cfg BUGGY_UNION_COVERED_CROSSED *)
+(*                                       -- the copy of a covered member is*)
+(*                                       a plain one; UnionGoesWhole fails.*)
+(*   territory_buggy_union_mark_lost.cfg BUGGY_UNION_MARK_LOST -- the same *)
+(*                                       for the copy of a copy.           *)
+(*   territory_buggy_union_keeps_mcreate.cfg BUGGY_UNION_KEEPS_MCREATE --  *)
+(*                                       a member's MCREATE comes along;   *)
+(*                                       UnionCreateIsTheCalls fails.      *)
+(*   territory_buggy_union_cycle_first.cfg BUGGY_UNION_CYCLE_FIRST -- the  *)
+(*                                       cycle is asked for the first member*)
+(*                                       alone; NoMountCycle fails.        *)
 (*                                                                         *)
 (* See ARCHITECTURE.md §9 (territory) + §9.6 (mount + union) + §28 I-1,I-3.*)
 (***************************************************************************)
@@ -214,6 +264,8 @@ CONSTANTS
     COV_MOUNTABLE,             \* a covered directory may be mounted elsewhere
     KERNEL_MOUNTS,             \* the mounts are mount()'s kernel callers
     OWN_MOUNTS,                \* a directory may be mounted on itself to take creates
+    UNION_MOUNTS,              \* a mount may have a union as its source
+    BIND_MOVES,                \* the bind table moves too
     BUGGY_CYCLE,               \* BuggyBind skips cycle check
     BUGGY_MOUNT_NO_REFBUMP,    \* BuggyMount skips refcount bump
     BUGGY_UNMOUNT_NO_REFDROP,  \* BuggyUnmount skips refcount drop
@@ -236,7 +288,15 @@ CONSTANTS
     BUGGY_OWN_LOST,            \* an own entry leaves with the last other member
     BUGGY_OWN_ADDS,            \* an own entry joins the group instead of replacing it
     BUGGY_OWN_PLAIN,           \* an own entry takes no creates
-    BUGGY_OWN_FILE             \* an own entry at a file point
+    BUGGY_OWN_FILE,            \* an own entry at a file point
+    BUGGY_MOUNT_CYCLE,         \* a mount refuses only the point itself as source
+    BUGGY_UNION_FIRST_ONLY,    \* a union's first member goes alone
+    BUGGY_UNION_REVERSED,      \* MBEFORE turns a union's order round
+    BUGGY_UNION_COVERED_ALONG, \* the covered mark comes along
+    BUGGY_UNION_COVERED_CROSSED, \* the copy of a covered member is crossed
+    BUGGY_UNION_MARK_LOST,     \* the copy of such a copy is crossed
+    BUGGY_UNION_KEEPS_MCREATE, \* a member's MCREATE comes along
+    BUGGY_UNION_CYCLE_FIRST    \* the cycle is asked for the first member alone
 
 ASSUME Cardinality(Procs) >= 1
 ASSUME Cardinality(Paths) >= 2
@@ -268,6 +328,16 @@ ASSUME BUGGY_OWN_LOST \in BOOLEAN
 ASSUME BUGGY_OWN_ADDS \in BOOLEAN
 ASSUME BUGGY_OWN_PLAIN \in BOOLEAN
 ASSUME BUGGY_OWN_FILE \in BOOLEAN
+ASSUME UNION_MOUNTS \in BOOLEAN
+ASSUME BIND_MOVES \in BOOLEAN
+ASSUME BUGGY_MOUNT_CYCLE \in BOOLEAN
+ASSUME BUGGY_UNION_FIRST_ONLY \in BOOLEAN
+ASSUME BUGGY_UNION_REVERSED \in BOOLEAN
+ASSUME BUGGY_UNION_COVERED_ALONG \in BOOLEAN
+ASSUME BUGGY_UNION_COVERED_CROSSED \in BOOLEAN
+ASSUME BUGGY_UNION_MARK_LOST \in BOOLEAN
+ASSUME BUGGY_UNION_KEEPS_MCREATE \in BOOLEAN
+ASSUME BUGGY_UNION_CYCLE_FIRST \in BOOLEAN
 \* Every source is a directory, so a file point's own object may not be one.
 ASSUME ~COV_MOUNTABLE \/ FilePaths = {}
 ASSUME Cardinality(CovDirs) >= Cardinality(Paths)
@@ -290,14 +360,19 @@ Dirs == Spoors \cup CovDirs
 Covered == CHOOSE f \in [Paths -> CovDirs] :
                \A x, y \in Paths : x # y => f[x] # f[y]
 Srcs == IF COV_MOUNTABLE THEN Dirs ELSE Spoors
+(* The point whose own directory d is, else NONE.                          *)
+PointOf == [d \in Dirs |-> IF \E x \in Paths : Covered[x] = d
+                           THEN CHOOSE x \in Paths : Covered[x] = d ELSE NONE]
 
 (***************************************************************************)
 (* A mount-table member: the grafted directory `s`, `mb` = mounted MBEFORE *)
 (* (else MAFTER), `mc` = MCREATE (creates may land here), `cv` = the       *)
-(* point's own directory (never mb; mc only in an own entry, MountOwn).    *)
+(* point's own directory (never mb; mc only in an own entry, MountOwn),    *)
+(* `sf` = the copy of another point's covered member (MSELF; MountUnion).  *)
 (***************************************************************************)
-Member == [s : Dirs, mb : BOOLEAN, mc : BOOLEAN, cv : BOOLEAN]
+Member == [s : Dirs, mb : BOOLEAN, mc : BOOLEAN, cv : BOOLEAN, sf : BOOLEAN]
 Kinds == {"no", "union", "own"}
+Hows == {"repl", "before", "after"}
 
 VARIABLES
     bindings,      \* [Procs -> [Paths -> SUBSET Paths]]
@@ -351,6 +426,24 @@ MountEntriesForSpoor(s) ==
     { pair \in Procs \X Paths : HasMember(pair[1], pair[2], s) }
 
 (***************************************************************************)
+(* The mount graph of p. MStep(p, d): where a walk that stands on the      *)
+(* directory d can be led by a mount. MReach: the closure. MountOK: none of*)
+(* the sources leads back to pt's own directory (nor is it).               *)
+(***************************************************************************)
+MStep(p, d) ==
+    IF PointOf[d] = NONE THEN {}
+    ELSE { morder[p][PointOf[d]][i].s :
+             i \in { j \in DOMAIN morder[p][PointOf[d]] : ~morder[p][PointOf[d]][j].cv } }
+
+RECURSIVE MReach(_, _)
+MReach(p, S) ==
+    LET S2 == S \cup UNION { MStep(p, d) : d \in S }
+    IN  IF S2 = S THEN S ELSE MReach(p, S2)
+
+MountOK(p, S, pt) ==
+    Covered[pt] \notin (IF BUGGY_MOUNT_CYCLE THEN S ELSE MReach(p, S))
+
+(***************************************************************************)
 (* Fresh(p, pt): nothing is mounted at pt (Plan 9 cmount's `m == nil`).    *)
 (* DirPoint(pt): pt is a directory. EmountOK(pt): a mount at pt passes     *)
 (* SYS_MOUNT's type check -- only at a directory, since every source is    *)
@@ -369,8 +462,8 @@ EmountOK(pt) == DirPoint(pt) \/ KERNEL_MOUNTS \/ BUGGY_EMOUNT
 CovGuard(pt) == DirPoint(pt) \/ BUGGY_COVER_FILE
 CovMember(pt, before, mc) ==
     [s |-> Covered[pt], mb |-> before /\ BUGGY_COVERED_TAKES_FLAGS,
-     mc |-> mc /\ BUGGY_COVERED_TAKES_FLAGS, cv |-> TRUE]
-NewMember(s, before, mc) == [s |-> s, mb |-> before, mc |-> mc, cv |-> FALSE]
+     mc |-> mc /\ BUGGY_COVERED_TAKES_FLAGS, cv |-> TRUE, sf |-> FALSE]
+NewMember(s, before, mc) == [s |-> s, mb |-> before, mc |-> mc, cv |-> FALSE, sf |-> FALSE]
 CovAdded(p, pt) == Fresh(p, pt) /\ CovGuard(pt) /\ ~BUGGY_UNION_NO_COVERED
 
 (***************************************************************************)
@@ -413,6 +506,7 @@ Init ==
 (***************************************************************************)
 
 Bind(p, src, dst) ==
+    /\ BIND_MOVES
     /\ ~WouldCreateCycle(p, src, dst)
     /\ src \notin bindings[p][dst]
     /\ bindings' = [bindings EXCEPT ![p][dst] = @ \cup {src}]
@@ -436,8 +530,9 @@ Unbind(p, src, dst) ==
 
 (***************************************************************************)
 (* MountBefore(p, s, pt, mc) — graft s at pt, MBEFORE: PREPEND (searched   *)
-(* earliest); at a fresh point, <<s, covered>>. A mount of pt's own        *)
-(* directory at pt is refused (I-3's self-mount). Re-mounting an existing  *)
+(* earliest); at a fresh point, <<s, covered>>. A mount of what leads back *)
+(* to pt is refused (MountOK), pt's own directory first of all (I-3's      *)
+(* self-mount). Re-mounting an existing                                    *)
 (* member is Reposition, below. Bumps refcount[s] (and the covered         *)
 (* member's when this mount adds it). Maps to `kernel/territory.c::mount`  *)
 (* with MBEFORE, behind SYS_MOUNT's type check: EmountOK refuses a file    *)
@@ -446,7 +541,7 @@ Unbind(p, src, dst) ==
 MountBefore(p, s, pt, mc) ==
     /\ s \in Srcs
     /\ EmountOK(pt)
-    /\ s # Covered[pt]
+    /\ MountOK(p, {s}, pt)
     /\ ~HasMember(p, pt, s)
     /\ morder' = [morder EXCEPT ![p][pt] = Placed(p, s, pt, TRUE, mc)]
     /\ refcount' = Grafted(p, s, pt, TRUE)
@@ -460,7 +555,7 @@ MountBefore(p, s, pt, mc) ==
 MountAfter(p, s, pt, mc) ==
     /\ s \in Srcs
     /\ EmountOK(pt)
-    /\ s # Covered[pt]
+    /\ MountOK(p, {s}, pt)
     /\ ~HasMember(p, pt, s)
     /\ morder' = [morder EXCEPT ![p][pt] = Placed(p, s, pt, FALSE, mc)]
     /\ refcount' = Grafted(p, s, pt, TRUE)
@@ -502,7 +597,7 @@ Reposition(p, s, pt, before, mc) ==
 MountRepl(p, s, pt) ==
     /\ s \in Srcs
     /\ EmountOK(pt)
-    /\ s # Covered[pt]
+    /\ MountOK(p, {s}, pt)
     /\ morder[p][pt] # <<NewMember(s, FALSE, FALSE)>>
     /\ morder' = [morder EXCEPT ![p][pt] = <<NewMember(s, FALSE, FALSE)>>]
     /\ refcount' = [x \in Dirs |->
@@ -521,7 +616,7 @@ MountRepl(p, s, pt) ==
 (* mount() itself can refuse a file point here: SYS_MOUNT's type check     *)
 (* compares source and point, and these two are one object.                *)
 (***************************************************************************)
-OwnMember(pt) == [s |-> Covered[pt], mb |-> FALSE, mc |-> ~BUGGY_OWN_PLAIN, cv |-> TRUE]
+OwnMember(pt) == [s |-> Covered[pt], mb |-> FALSE, mc |-> ~BUGGY_OWN_PLAIN, cv |-> TRUE, sf |-> FALSE]
 
 MountOwn(p, pt) ==
     /\ OWN_MOUNTS
@@ -536,6 +631,58 @@ MountOwn(p, pt) ==
                               + (IF x = Covered[pt] /\ (kept = << >> \/ ~HasMember(p, pt, x))
                                  THEN 1 ELSE 0)]
     /\ unioned' = [unioned EXCEPT ![p][pt] = "own"]
+    /\ UNCHANGED <<bindings, root_spoor, holds>>
+
+(***************************************************************************)
+(* MountUnion(p, q, pt, how, mc) -- the source is a handle on what q hosts:*)
+(* every member of q goes to pt, in its order. `how` is "repl" (MREPL),    *)
+(* "before" or "after". A member that pt has already moves; at a fresh     *)
+(* point an ordered mount adds the covered member as ever. The question of *)
+(* the cycle is one for all of them, asked of the table before the mount:  *)
+(* what MREPL takes away starts at pt, and no way TO pt leads over that.   *)
+(* q = pt is refused (but for MountOwn). What the table has no room for is *)
+(* refused before anything changes; room is not modeled.                   *)
+(***************************************************************************)
+GroupDirs(p, q) == MemberSpoors(p, q)
+
+UnionCopy(p, q, before, mc) ==
+    LET g    == IF BUGGY_UNION_FIRST_ONLY THEN <<morder[p][q][1]>> ELSE morder[p][q]
+        copy == [i \in DOMAIN g |->
+                   [s  |-> g[i].s,
+                    mb |-> before,
+                    mc |-> \/ mc /\ i = 1
+                           \/ g[i].mc /\ BUGGY_UNION_KEEPS_MCREATE,
+                    cv |-> g[i].cv /\ BUGGY_UNION_COVERED_ALONG,
+                    sf |-> \/ g[i].cv /\ ~BUGGY_UNION_COVERED_ALONG
+                                      /\ ~BUGGY_UNION_COVERED_CROSSED
+                           \/ g[i].sf /\ ~BUGGY_UNION_MARK_LOST]]
+    IN  IF before /\ BUGGY_UNION_REVERSED
+        THEN [i \in DOMAIN copy |-> copy[Len(copy) + 1 - i]] ELSE copy
+
+(* What stays at pt beside the union: the others, or at a fresh point the  *)
+(* covered member.                                                         *)
+Beside(p, q, pt, how) ==
+    IF how = "repl" THEN << >>
+    ELSE IF CovAdded(p, pt) THEN <<CovMember(pt, how = "before", FALSE)>>
+    ELSE SelectSeq(morder[p][pt], LAMBDA m : m.s \notin GroupDirs(p, q))
+
+MountUnion(p, q, pt, how, mc) ==
+    /\ UNION_MOUNTS
+    /\ q # pt
+    /\ morder[p][q] # << >>
+    /\ EmountOK(pt)
+    /\ MountOK(p, IF BUGGY_UNION_CYCLE_FIRST THEN {morder[p][q][1].s} ELSE GroupDirs(p, q), pt)
+    /\ LET copy   == UnionCopy(p, q, how = "before", mc)
+           beside == Beside(p, q, pt, how)
+           final  == IF how = "before" THEN copy \o beside ELSE beside \o copy
+           Has(sq, d) == \E i \in DOMAIN sq : sq[i].s = d
+       IN  /\ morder' = [morder EXCEPT ![p][pt] = final]
+           /\ refcount' = [d \in Dirs |->
+                              refcount[d]
+                              - (IF Has(morder[p][pt], d) THEN 1 ELSE 0)
+                              + (IF Has(final, d) THEN 1 ELSE 0)]
+    /\ unioned' = IF how = "repl" THEN [unioned EXCEPT ![p][pt] = "no"]
+                  ELSE StartsUnion(p, pt)
     /\ UNCHANGED <<bindings, root_spoor, holds>>
 
 (***************************************************************************)
@@ -717,19 +864,37 @@ BuggyDestroyLeak(p) ==
 (***************************************************************************)
 
 (***************************************************************************)
+(* Stand(p, m) -- the directory a walk stands on that has crossed member m.*)
+(* A covered member and a copy of one (sf) are that directory. From any    *)
+(* other the walk goes on while something is mounted where it stands, each *)
+(* time to the first member there (stalk_cross_src's chain): it stops      *)
+(* before a covered one, for it stands on it, and on one with sf. The chain*)
+(* ends because the graph has no cycle; `n` ends it where a planted fault  *)
+(* made one.                                                               *)
+(***************************************************************************)
+RECURSIVE Follow(_, _, _)
+Follow(p, d, n) ==
+    IF n = 0 \/ PointOf[d] = NONE THEN d
+    ELSE IF morder[p][PointOf[d]] = << >> THEN d
+    ELSE LET f == morder[p][PointOf[d]][1]
+         IN  IF f.cv THEN d ELSE IF f.sf THEN f.s ELSE Follow(p, f.s, n - 1)
+
+Stand(p, m) == IF m.cv \/ m.sf THEN m.s ELSE Follow(p, m.s, Cardinality(Paths))
+
+(***************************************************************************)
 (* HolderIdxs(p, pt, nm) — sequence indices of members whose directory     *)
 (* holds component `nm`.                                                   *)
 (***************************************************************************)
 HolderIdxs(p, pt, nm) ==
-    { i \in DOMAIN morder[p][pt] : nm \in holds[morder[p][pt][i].s] }
+    { i \in DOMAIN morder[p][pt] : nm \in holds[Stand(p, morder[p][pt][i])] }
 
 FirstHolder(p, pt, nm) ==
     LET idxs == HolderIdxs(p, pt, nm)
-    IN  IF idxs = {} THEN NONE ELSE morder[p][pt][SetMin(idxs)].s
+    IN  IF idxs = {} THEN NONE ELSE Stand(p, morder[p][pt][SetMin(idxs)])
 
 LastHolder(p, pt, nm) ==
     LET idxs == HolderIdxs(p, pt, nm)
-    IN  IF idxs = {} THEN NONE ELSE morder[p][pt][SetMax(idxs)].s
+    IN  IF idxs = {} THEN NONE ELSE Stand(p, morder[p][pt][SetMax(idxs)])
 
 (***************************************************************************)
 (* WalkSel — where walk `pt/nm` lands. Correct: the first holder. Buggy    *)
@@ -742,7 +907,7 @@ WalkSel(p, pt, nm) ==
 (***************************************************************************)
 (* Names held by ANY member at pt.                                         *)
 (***************************************************************************)
-NamesAt(p, pt) == UNION { holds[morder[p][pt][i].s] : i \in DOMAIN morder[p][pt] }
+NamesAt(p, pt) == UNION { holds[Stand(p, morder[p][pt][i])] : i \in DOMAIN morder[p][pt] }
 
 (***************************************************************************)
 (* ReaddirSel — the union directory listing: one <<nm, member>> per name   *)
@@ -766,11 +931,11 @@ McIdxs(p, pt) == { i \in DOMAIN morder[p][pt] : morder[p][pt][i].mc }
 
 FirstCreateMember(p, pt) ==
     LET idxs == McIdxs(p, pt)
-    IN  IF idxs = {} THEN NONE ELSE morder[p][pt][SetMin(idxs)].s
+    IN  IF idxs = {} THEN NONE ELSE Stand(p, morder[p][pt][SetMin(idxs)])
 
 CreateSel(p, pt) ==
     IF BUGGY_CREATE_ANY_MEMBER
-    THEN IF morder[p][pt] = << >> THEN NONE ELSE morder[p][pt][1].s
+    THEN IF morder[p][pt] = << >> THEN NONE ELSE Stand(p, morder[p][pt][1])
     ELSE FirstCreateMember(p, pt)
 
 (***************************************************************************)
@@ -800,6 +965,7 @@ Next ==
     \/ \E p \in Procs, s \in Srcs, pt \in Paths, b, mc \in BOOLEAN : Reposition(p, s, pt, b, mc)
     \/ \E p \in Procs, s \in Srcs, pt \in Paths                 : MountRepl(p, s, pt)
     \/ \E p \in Procs, pt \in Paths               : MountOwn(p, pt)
+    \/ \E p \in Procs, q, pt \in Paths, how \in Hows, mc \in BOOLEAN : MountUnion(p, q, pt, how, mc)
     \/ \E p \in Procs, pt \in Paths               : UnmountOwn(p, pt)
     \/ \E p \in Procs, s \in Srcs, pt \in Paths : BuggyMountNoRefbump(p, s, pt)
     \/ \E p \in Procs, s \in Srcs, pt \in Paths : BuggyMountOrder(p, s, pt)
@@ -858,6 +1024,39 @@ OwnStays ==
     [][\A p \in Procs, pt \in Paths :
           (unioned[p][pt] = "own" /\ Len(morder[p][pt]) > 1 /\ morder'[p][pt] = << >>)
               => \A q \in Paths : morder'[p][q] = << >> /\ root_spoor'[p] = NONE]_vars
+
+(***************************************************************************)
+(* UnionGoesWhole (vote 247) -- a union mounted elsewhere is found there   *)
+(* whole: a name leads to the directory it led to at q, and what is beside *)
+(* the union at pt comes after it (MREPL has nothing beside it) or, with   *)
+(* MAFTER, before. A property of the step: later mounts at q are q's alone.*)
+(***************************************************************************)
+FindIn(p, sq, nm) ==
+    LET idxs == { i \in DOMAIN sq : nm \in holds[Stand(p, sq[i])] }
+    IN  IF idxs = {} THEN NONE ELSE Stand(p, sq[SetMin(idxs)])
+
+UnionGoesWhole ==
+    [][\A p \in Procs, q, pt \in Paths, how \in Hows, mc \in BOOLEAN :
+          MountUnion(p, q, pt, how, mc) =>
+              \A nm \in Names :
+                  LET union == FindIn(p, morder[p][q], nm)
+                      other == FindIn(p, Beside(p, q, pt, how), nm)
+                  IN  FirstHolder(p, pt, nm)' =
+                          IF how = "after"
+                          THEN IF other # NONE THEN other ELSE union
+                          ELSE IF union # NONE THEN union ELSE other]_vars
+
+(***************************************************************************)
+(* UnionCreateIsTheCalls (vote 247) -- of a union mounted elsewhere, the   *)
+(* first member takes creates if the call said MCREATE, and no other does, *)
+(* whatever they did at q.                                                 *)
+(***************************************************************************)
+UnionCreateIsTheCalls ==
+    [][\A p \in Procs, q, pt \in Paths, how \in Hows, mc \in BOOLEAN :
+          MountUnion(p, q, pt, how, mc) =>
+              \A i \in DOMAIN morder'[p][pt] :
+                  morder'[p][pt][i].s \in GroupDirs(p, q) =>
+                      morder'[p][pt][i].mc = (mc /\ morder'[p][pt][i].s = morder[p][q][1].s)]_vars
 
 (***************************************************************************)
 (* WalkFirstHit (UM, I-28 union walk) — a union walk lands on the earliest *)
@@ -952,6 +1151,12 @@ NoSelfMount ==
         \A i \in DOMAIN morder[p][pt] :
             ~morder[p][pt][i].cv => morder[p][pt][i].s # Covered[pt]
 
+(* I-3, the live graph: no walk that crosses mounts comes back to where it *)
+(* was. Its shortest case is NoSelfMount.                                  *)
+NoMountCycle ==
+    \A p \in Procs, pt \in Paths :
+        Covered[pt] \notin MReach(p, MStep(p, Covered[pt]))
+
 (* A covered member is a directory: a file point never grows one.         *)
 NoCoveredFile ==
     \A p \in Procs, pt \in FilePaths : CvIdxs(p, pt) = {}
@@ -978,6 +1183,7 @@ Invariants ==
     /\ CoveredPlacement
     /\ NoOrphanCovered
     /\ NoSelfMount
+    /\ NoMountCycle
     /\ NoCoveredFile
     /\ NoMemberAtFile
 
