@@ -66,6 +66,7 @@ use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
 // Manifest bounds (fail closed past any of them; the kernel's own spawn/env
 // bounds sit behind these, so nothing here relies on downstream rejection).
 const CONFIG_MAX: usize = 64 * 1024;
+const NS_MAX: usize = 1024 * 1024;
 const ARGS_MAX: usize = 64;
 const ENV_MAX: usize = 64;
 const PATH_MAX: usize = 512;
@@ -115,6 +116,15 @@ fn device_of(fd: i64) -> Option<u64> {
 /// Whether `net` is a tree of its own, and not a directory of a disk that `beside` lie on.
 fn mounted_apart(net: i64, beside: &[i64]) -> bool {
     device_of(net).is_some_and(|net| beside.iter().all(|&fd| device_of(fd).is_some_and(|d| d != net)))
+}
+
+/// How many mounts there are at `point`, from this namespace's own listing (`ns`): more than
+/// one, and the directory is a union. None when it cannot be read.
+fn mounts_at(point: &str) -> Option<usize> {
+    let ns = read_file_bounded(&format!("/proc/{}/ns", unsafe { t_getpid() }), NS_MAX)?;
+    let text = String::from_utf8_lossy(&ns);
+    let at = |line: &str| line.strip_prefix("mount ").and_then(|l| l.strip_prefix(point)).is_some_and(|l| l.starts_with(' '));
+    Some(text.split('\n').filter(|&line| at(line)).count())
 }
 
 /// Read a whole file, bounded. None on open failure, over-bound, or any read
@@ -726,6 +736,19 @@ fn run(bundle: &str, stdio_born: bool, notes: Option<&Notes>) -> Result<i64, Str
     }
     if let Some((path, _)) = noexec.iter().find(|(_, fd)| !mounted_apart(*fd, &[rootfs])) {
         fail!(format!("{path} here is a directory of the container's own disk, and no tree of its own"));
+    }
+    // A union is mounted with all its members, and of those only the first was looked at above.
+    for path in ["/env", "/net"] {
+        if path == "/net" && net_root < 0 {
+            continue;
+        }
+        match mounts_at(path) {
+            Some(0 | 1) => {}
+            Some(_) => fail!(format!(
+                "{path} here is several directories joined into one, and a container takes only one; \
+                 `ns` lists them, and unmount {path} takes the first one off")),
+            None => fail!("read this namespace's list of mounts in /proc"),
+        }
     }
 
     // --- enter the container world -----------------------------------------

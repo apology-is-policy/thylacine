@@ -655,6 +655,9 @@ pub const T_SPAWN_EXT_FLAGS_ALL: u32 = T_SPAWN_EXT_CWD | T_SPAWN_EXT_THREADS | T
 // No root: the child finds nothing by path, and no file can become code in it or in what
 // descends from it.
 pub const T_SPAWN_ROOT_NONE: u32 = 1 << 0;
+// A root, and confined as a child without one is. It is given no other directory: from one on
+// the same device it could cross mounts that its own root does not lead to.
+pub const T_SPAWN_ROOT_CONFINED: u32 = 1 << 1;
 // TSpawnExtJob.job_flags. MINT_IF_GONE: when the group to join has no live member left, the
 // child leads a new one instead of the spawn failing. FOREGROUND: the child's group becomes
 // the foreground group of the terminal tty_fd names.
@@ -712,7 +715,7 @@ const _: () = assert!(core::mem::offset_of!(TSpawnExtAccount, incarnation) == 8)
 #[repr(C)]
 pub struct TSpawnExtRoot {
     pub root_fd: u32,       // 0 with T_SPAWN_ROOT_NONE
-    pub root_flags: u32,    // T_SPAWN_ROOT_NONE or 0
+    pub root_flags: u32,    // T_SPAWN_ROOT_NONE, T_SPAWN_ROOT_CONFINED or 0
 }
 const _: () = assert!(core::mem::size_of::<TSpawnExtRoot>() == 8);
 const _: () = assert!(core::mem::offset_of!(TSpawnExtRoot, root_flags) == 4);

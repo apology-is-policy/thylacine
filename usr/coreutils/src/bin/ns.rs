@@ -156,7 +156,7 @@ fn run(args: Args) -> i64 {
 }
 
 /// The FLAGS cell: the suffixes the kernel rendered other than ` remote` (which
-/// is the REALM), in the kernel's order (noexec, pheno-linux, covered), then any
+/// is the REALM), in the kernel's order (noexec, pheno-linux, covered, itself), then any
 /// this tool does not know, as written.
 fn flags_cell(m: &Mount) -> String {
     let mut f: Vec<&str> = Vec::new();
@@ -168,6 +168,9 @@ fn flags_cell(m: &Mount) -> String {
     }
     if m.covered {
         f.push("covered");
+    }
+    if m.itself {
+        f.push("itself");
     }
     f.extend(m.unknown.iter().copied());
     if f.is_empty() {

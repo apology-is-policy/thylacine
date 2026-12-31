@@ -1,1 +1,0 @@
-Assertion failed: (!t_retirement_progress(e,0).visited), function main, file test_retirement_executor.c, line 20.
