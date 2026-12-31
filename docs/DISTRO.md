@@ -212,7 +212,8 @@ fixed. Two corrected the RECORD rather than the code:
 - **#184 was a P1, not the P2 it was filed as**, and is fixed. Its safety
   argument — "a symlink fid is not `Tlopen`-able for byte I/O" — is false
   against the server we ship: Stratum's `h_lopen` refuses a link only under
-  `O_TRUNC`. `sys_walk_open_handler` now gates on `QTSYMLINK`.
+  `O_TRUNC`. `SYS_WALK_OPEN` answers
+  `-T_E_LOOP` for a link, as `SYS_OPEN` with `O_NOFOLLOW` does.
 
 One behaviour §4.3 still states too strongly: `STALK_MOUNT` "never follows" is
 true only WITHOUT a trailing slash — `SYS_MOUNT("/mnt/")` on a link follows it
@@ -353,14 +354,18 @@ of the link's own Spoor. Four refinements beyond the design above:
 
 - **The anchor is on the link's own session.** Besides answering remote, the
   anchor must have the link's Dev instance and `devno` (one `devno` per dev9p
-  session), or the link is refused `T_E_ACCES`. A union member's root is found
-  again at the expansion (next item), and a namespace change between the walk
-  and the expansion could otherwise hand back a different mount, local or
-  remote.
-- **A union member's root is found again by name.** The member root never
-  stands on the trail: the union child does. The resolver records the child's
-  logical offset and, at the expansion, asks which member holds that name, with
-  the first-hit selection a remove uses (`stalk_union_member_holding`). The
+  session), or the link is refused `T_E_ACCES`.
+- **A union member's root is kept, or found again by name.** The member root never
+  stands on the trail: the union child does. Of a link that is itself such a child
+  the step keeps the root of the member it found it in. For a directory further up
+  the resolver records the child's logical offset and, at the expansion, asks which
+  member holds that name, with the first-hit selection a remove uses
+  (`stalk_union_member_holding`), and takes only the member that holds the very
+  directory the walk went through. If a peer Thread has changed the union since,
+  another member can hold another directory of that name, in the same export too, and
+  the link's target there is another file. The path is asked again from its base then,
+  which counts as a follow: the answer is that of one member, before the change or
+  after it (2026-12-31; until then the name alone decided). The
   union point is the trail entry below the child, or, for a child of the base,
   the base's own: the point that a union handle retains, or the base itself when
   several directories are mounted on it.

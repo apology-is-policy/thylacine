@@ -4,8 +4,7 @@
 // stalk-2 adds Plan 9 `domount`: after resolving a component, stalk crosses to
 // the mounted tree iff the resolved Spoor's (dc, devno, qid.path) identity
 // matches a Territory mount-table entry (territory.c::mount_lookup). The
-// resolver still generalizes sys_walk_open_handler's single-hop
-// clone->walk->clunk lifetime to N hops via a `trail` of owned clones, with
+// resolver takes N hops, each clone->walk->clunk, via a `trail` of owned clones, with
 // `.`/`..` handled in the resolver (never passed to Dev.walk), `..` contained at
 // `start`, and a per-component perm_check X-search at each directory hop.
 //
@@ -17,8 +16,8 @@
 // re-keys the same underlying point. When no mounts exist cross_mounts is a
 // table-lookup no-op, so stalk-1 behavior is preserved exactly.
 //
-// Lifetime discipline (mirrors the audited sys_walk_open_handler):
-//   - `start` is BORROWED; never reffed or clunked.
+// Lifetime discipline:
+//   - `start` is BORROWED; never clunked, and reffed only as the answer of a STALK_REMOVE.
 //   - each hop: nc = spoor_clone(parent) -- nc->aux is a SHALLOW copy of the
 //     parent's aux (a SHARED dev9p fid) until a successful Dev.walk REPLACES it
 //     with nc's own fid. So:
@@ -203,6 +202,25 @@ static struct Spoor *stalk_stand_on(struct Spoor *src, bool lend, int *why) {
     return q;
 }
 
+// Whether to look once more, for a peer Thread has changed the mounts under this walk (*why
+// STALK_GONE). STALK_MAX_FOLLOWS times in one walk, as for links: every turn takes another change, and a
+// peer that keeps step with the walk would hold it for good. *why is T_E_LOOP then.
+static bool stalk_look_again(int *turns, int *why) {
+    if (*why != STALK_GONE)               return false;
+    if (++*turns <= STALK_MAX_FOLLOWS)    return true;
+    *why = T_E_LOOP;
+    return false;
+}
+
+// `s` with a fid of its own, as every Spoor has that leaves the resolver. Consumes s; NULL with
+// *why as clone_walk_zero's.
+static struct Spoor *stalk_own(struct Spoor *s, int *why) {
+    if (!s->lender) return s;
+    struct Spoor *own = clone_walk_zero(s, why);
+    spoor_clunk(s);
+    return own;
+}
+
 // Stand on the source of a mount in `t`. Only here is a session whose server is gone replaced
 // by the one that serves its name now: an open file, a working directory and every other Spoor
 // of the old session stay what they are (I-11). The new root goes into `t`'s entries in the old
@@ -228,10 +246,8 @@ static struct Spoor *stalk_stand_on_source(struct Territory *t, struct Spoor *sr
     return q;
 }
 
-// stalk_cross_mounts -- Plan 9 domount (public; also used by the single-hop
-// SYS_WALK_OPEN handler so it crosses identically to stalk). Test `probe`'s
-// (dc, devno, qid.path) identity
-// against `p`'s Territory mount table; if it is a mount point, mint an
+// stalk_cross_mounts -- one cross (Plan 9 domount), for the tests alone. Test `probe`'s
+// (dc, devno, qid.path) identity against `p`'s Territory mount table; if it is a mount point, mint an
 // independent clone-walk of the mounted source and (looping) follow a
 // mount-over-a-mount chain to the leaf. `probe` is NOT consumed -- the caller
 // decides whether to clunk it.
@@ -290,56 +306,53 @@ static struct Spoor *stalk_cross_src(struct Proc *p, struct Spoor *src, u32 src_
     return cur;
 }
 
-// stalk_cross_from -- the generalized cross. The FIRST hop crosses the
-// `first_member`-th UNION MEMBER of `probe` (mount_member_at, declared order)
-// rather than always the primary; mount-over-mount hops that follow cross the
-// primary (member 0) of each crossed link, as usual. `first_member == 0` is
-// exactly stalk_cross_mounts (the common single-source / primary path); the
-// union walk calls it with 1,2,... to try the later members after the primary
-// missed a component. Returns 0 with *out == NULL when `probe` has no member at
-// that index (not a mount point, or index past the last member). Returns -1
-// when the cross fails, *why (when given) its reason (clone_walk_zero's).
-static int stalk_cross_from(struct Proc *p, struct Spoor *probe, int first_member, bool lend,
-                            struct Spoor **out, bool *crossed_pheno, int *why) {
-    // VIVARIUM section 13: crossed_pheno is a SET-ONLY accumulator (the caller
-    // inits it false before the first cross and reads it after the last; NULL
-    // for callers that do not resolve for exec). We only ever set it true, so a
-    // mount-over-mount chain with a pheno-mount at ANY hop is detected.
-    *out = NULL;
-    if (!p || !p->territory || !probe) return 0;
-
-    // RW-4 SA-F1: mount_member_at returns a REF-HELD source (lookup + ref atomic
-    // under ns_lock, so a concurrent unmount cannot free it mid-cross). hop 0
-    // selects the chosen union member; stalk_cross_src crosses it + follows any
-    // mount-over-mount chain (hops 1+, whose pheno it accumulates).
-    u32 mflags = 0;
-    struct Spoor *src = mount_member_at(p->territory, probe, first_member, &mflags);
-    if (!src) return 0;                            // no member at this index
-    // VIVARIUM section 13: recorded BEFORE the cross can fail, so a pheno-mount
-    // is detected even if the subsequent clone errors (the walk then fails
-    // closed, but the fact that a pheno-mount was on the path is not lost).
+// Cross `probe` to the root of the member `src`, mounted there with `mflags`; consumes src's
+// ref. Returns 0 with *out, or -1 with *why (when given) clone_walk_zero's.
+//
+// VIVARIUM section 13: *crossed_pheno is only ever set (the caller inits it, NULL when it does
+// not resolve for exec), so a pheno-mount at ANY hop of a mount-over-mount chain counts; and
+// it is set BEFORE the cross can fail, so that a failure does not lose it.
+static int stalk_cross_member(struct Proc *p, struct Spoor *probe, struct Spoor *src, u32 mflags,
+                              bool lend, struct Spoor **out, bool *crossed_pheno, int *why) {
     if ((mflags & MPHENO_LINUX) && crossed_pheno) *crossed_pheno = true;
     struct Spoor *root = stalk_cross_src(p, src, mflags, lend, crossed_pheno, why);
-    spoor_clunk(src);                              // done with the looked-up source
+    spoor_clunk(src);
+    *out = root;
     if (!root) return -1;
     // #66: a crossed Spoor takes the MOUNT-POINT's namespace name -- the user
     // named `probe`'s path (e.g. /mnt), and crossing into the mounted tree keeps
     // that name, NOT the mount source's internal name. Non-load-bearing (I-33).
     spoor_path_transplant(root, probe);
-    *out = root;
     return 0;
 }
 
-int stalk_cross_mounts(struct Proc *p, struct Spoor *probe,
-                       struct Spoor **out, bool *crossed_pheno, int *why) {
-    return stalk_cross_from(p, probe, 0, /*lend=*/false, out, crossed_pheno, why);
+// Cross `probe` to the root of its first member. Returns 0 with *out == NULL when nothing is
+// mounted there, and -1 when the cross fails. With `several`, a union (two members or more) is
+// told in *several and not crossed: how many there are and which is the first come from ONE look
+// at the table, since a peer Thread's mount between two would cross a new first member as if
+// it stood alone, and the names of the others would be gone for that step.
+static int stalk_cross_from(struct Proc *p, struct Spoor *probe, bool *several, bool lend,
+                            struct Spoor **out, bool *crossed_pheno, int *why) {
+    *out = NULL;
+    if (several) *several = false;
+    if (!p || !p->territory || !probe) return 0;
+    u32 mflags = 0, members = 0;
+    struct Spoor *src = mount_first(p->territory, probe, &mflags, &members);
+    if (!src) return 0;
+    if (several && members > 1) {
+        spoor_clunk(src);
+        *several = true;
+        return 0;
+    }
+    return stalk_cross_member(p, probe, src, mflags, lend, out, crossed_pheno, why);
 }
 
-// The same for a crossed root that stays on the resolver's trail.
-static int stalk_cross_lent(struct Proc *p, struct Spoor *probe,
-                            struct Spoor **out, bool *crossed_pheno, int *why) {
-    return stalk_cross_from(p, probe, 0, /*lend=*/true, out, crossed_pheno, why);
+#ifdef KERNEL_TESTS
+int stalk_cross_mounts(struct Proc *p, struct Spoor *probe,
+                       struct Spoor **out, bool *crossed_pheno, int *why) {
+    return stalk_cross_from(p, probe, NULL, /*lend=*/false, out, crossed_pheno, why);
 }
+#endif
 
 // ARCH 8.8.3: once a caught note has unwound a wait of this call (its mark, kept
 // until an op's own reply stands) or a death is pending, the call sleeps no more:
@@ -463,18 +476,15 @@ static void union_members_release(struct union_members *um) {
 // destination) refused with ACCES what the path created (shed audit r4 F5).
 // MCREATE routes a create inside a union; it was never the authority to create,
 // which is the member Dev's own permission check.
-struct Spoor *stalk_union_create_member(struct Proc *p, struct Spoor *base,
-                                               int *errp) {
+struct Spoor *stalk_union_create_member(struct Proc *p, struct Spoor *base, int *errp) {
     *errp = 0;
     if (!p || !p->territory || !base) return NULL;
-    // UM-8 F4: snapshot members + flags ATOMICALLY, then cross the FIRST MCREATE
-    // source DIRECTLY. The prior code read a member's flags via mount_member_at
-    // then RE-crossed "index k" via a second lookup -- a concurrent unmount
-    // between the two could shift a non-MCREATE member into slot k, landing the
-    // create in a member the caller did not flag writable.
+    // UM-8 F4: members and flags in one hold, then the FIRST MCREATE source is crossed itself: a
+    // concurrent unmount must not put another member, not flagged writable, in its place.
     struct union_members um;
     int err = union_members_take(p, base, &um);
     if (err) { *errp = err; return NULL; }
+    if (um.n == 0) *errp = STALK_GONE;
     struct Spoor *cm = NULL;
     for (int k = 0; k < um.n; k++) {
         if ((um.flags[k] & MCREATE) || um.n == 1) {
@@ -523,9 +533,12 @@ static struct union_snap *union_snap_point_only(struct Spoor *point, int *errp) 
 // note, *errp saying which. The caller stores it on the opened (member[0]) Spoor;
 // spoor_free_internal frees it. *paid is what the list costs, counted on p's calls
 // (I-32) whatever is returned: the caller gives it back when its own call ends, for
-// from there on a handle table counts it.
-static struct union_snap *stalk_build_union_snap(struct Proc *p, struct Spoor *point,
-                                                 u32 *paid, int *errp) {
+// from there on a handle table counts it. *first is the first member's source, ref-held, with its
+// flags, and the handle is crossed from it: a handle that stood in another member than its
+// listing begins with would be neither the union before a peer's mount nor the one after.
+// NULL with *errp 0: there is no union any more.
+static struct union_snap *stalk_build_union_snap(struct Proc *p, struct Spoor *point, u32 *paid,
+                                                 struct Spoor **first, u32 *first_flags, int *errp) {
     struct union_snap *snap = union_snap_point_only(point, errp);
     if (!snap) return NULL;
     struct union_members um;
@@ -533,6 +546,11 @@ static struct union_snap *stalk_build_union_snap(struct Proc *p, struct Spoor *p
     if (err) {
         union_snap_free(snap);
         *errp = err;
+        return NULL;
+    }
+    if (um.n < 2) {
+        union_members_release(&um);
+        union_snap_free(snap);
         return NULL;
     }
     const u32 pages = union_list_pages((u32)um.n);
@@ -590,6 +608,9 @@ static struct union_snap *stalk_build_union_snap(struct Proc *p, struct Spoor *p
         list->m[list->n].walkable = walkable;
         list->n++;
     }
+    *first       = um.src[0];
+    *first_flags = um.flags[0];
+    spoor_ref(*first);
     union_members_release(&um);                                  // done with the sources
     return snap;
 }
@@ -625,31 +646,58 @@ static void union_snap_attach(struct Spoor *h, struct union_snap *snap) {
     h->union_snap = snap;
 }
 
-// The point of the union that a step from `base` goes through, borrowed from it, or NULL when
-// there is none: of a union handle its own point while that hosts a member here, else `base`
-// itself when two or more are mounted on it.
-static struct Spoor *stalk_base_point(struct Proc *p, struct Spoor *base) {
-    struct Territory *t = p ? p->territory : NULL;
-    struct Spoor *point = base->union_snap ? base->union_snap->point : NULL;
-    struct Spoor *m = point ? mount_member_at(t, point, 0, NULL) : NULL;
-    if (!m) {
-        point = base;
-        m = mount_member_at(t, base, 1, NULL);
+// The handle that a path ending on the union at `point` gives: its first member, crossed. With
+// STALK_OPEN it holds the opened-member snapshot (UM-8: union_snap = Chan.umh), from which
+// spoor_readdir_run merges every member (dedup first-wins); that is built from the point, for
+// each member must be crossed + R-gated + OPENED (a clone-walked one EINVALs dev9p readdir --
+// UM-7 F1). With STALK_WALK (O_PATH) it holds the point alone and no member is opened (R2-F2):
+// native fs:: opens its mutation parent so, and the calls by descriptor reach the union off it.
+// A STALK_STAT asks for neither. NULL with *why, STALK_GONE when there is no union any more.
+__attribute__((noinline))
+static struct Spoor *stalk_union_handle(struct Proc *p, struct Spoor *point, int amode, bool lend,
+                                        u32 *paid, bool *crossed_pheno, int *why) {
+    struct union_snap *snap = NULL;
+    struct Spoor *first = NULL, *h = NULL;
+    u32 flags = 0, members = 0;
+    *why = 0;
+    if (amode == STALK_OPEN) {
+        snap = stalk_build_union_snap(p, point, paid, &first, &flags, why);
+    } else {
+        if (amode == STALK_WALK) snap = union_snap_point_only(point, why);
+        if (*why == 0) first = mount_first(p->territory, point, &flags, &members);
+        if (first && members < 2) { spoor_clunk(first); first = NULL; }
     }
+    if (first) {
+        if (stalk_cross_member(p, point, first, flags, lend, &h, crossed_pheno, why) == 0) {
+            if (snap) union_snap_attach(h, snap);
+            return h;
+        }
+    } else if (*why == 0) {
+        *why = STALK_GONE;
+    }
+    union_snap_free(snap);
+    return NULL;
+}
+
+// The point of the union that `base` is a handle on, borrowed from it, while something is
+// mounted there in p's Territory; else NULL.
+static struct Spoor *stalk_handle_point(struct Proc *p, struct Spoor *base) {
+    struct Spoor *point = base->union_snap ? base->union_snap->point : NULL;
+    struct Spoor *m = point ? mount_lookup(p ? p->territory : NULL, point, NULL) : NULL;
     if (!m) return NULL;
     spoor_clunk(m);
     return point;
 }
 
-bool stalk_union_dissolved(struct Proc *p, struct Spoor *h, struct Spoor **member0, int *why) {
-    *member0 = NULL;
-    *why = 0;
-    if (!h || !h->union_snap || !h->union_snap->point) return false;
-    struct Spoor *m0 = mount_member_at(p ? p->territory : NULL,
-                                       h->union_snap->point, 0, NULL);
-    if (m0) { spoor_clunk(m0); return false; }
-    *member0 = clone_walk_zero(stalk_union_handle_walkable(h), why);
-    return true;
+// The point of the union that `base` is, or is a handle on: the handle's while something is
+// mounted there, else `base` itself when two or more are mounted on it. NULL when neither.
+static struct Spoor *stalk_base_point(struct Proc *p, struct Spoor *base) {
+    struct Spoor *point = stalk_handle_point(p, base);
+    if (point) return point;
+    u32 members = 0;
+    struct Spoor *m = mount_first(p ? p->territory : NULL, base, NULL, &members);
+    if (m) spoor_clunk(m);
+    return members > 1 ? base : NULL;
 }
 
 struct Spoor *stalk_unopened(struct Spoor *h, int *why) {
@@ -778,7 +826,7 @@ static u64 stalk_lbase(const struct stalk_expand *ex) {
 // crossing. No bit is ever set at or above `depth`: a pop clears its bit and
 // a restart clears them all. `base_point` is what stands in for the entry below
 // trail[0]: the point of the union that steps from the base go through
-// (stalk_base_point), borrowed from the base, or NULL.
+// (stalk_stand_at_base), borrowed from the base, or NULL.
 struct stalk_anchors {
     struct Spoor *base_point;
     u64 mask;
@@ -857,13 +905,20 @@ static void stalk_name_settle(struct stalk_name *nm, int depth) {
     if (nm) nm->len = depth > 0 ? nm->end[depth - 1] : nm->base;
 }
 
-// Cross the base: when something is mounted on it, its mounted root becomes trail[0], which no
-// `..` pops. `loff` is where the names below it begin. Returns the depth, or -1 with *why.
-static int stalk_cross_base(struct Proc *p, struct Spoor *base, u64 loff, struct Spoor **trail,
-                            struct stalk_anchors *an, struct stalk_name *nm,
-                            bool *crossed_pheno, int *why) {
+// Stand at the base. A union there is left as it is, and an->base_point, borrowed, is the point
+// that a step from the base goes through: of a union handle its own while that hosts a member,
+// else the base itself when two or more are mounted on it. Of one mount the mounted root becomes
+// trail[0], which no `..` pops, with the names below it from `loff` on. Returns the depth, or -1
+// with *why.
+static int stalk_stand_at_base(struct Proc *p, struct Spoor *base, u64 loff, struct Spoor **trail,
+                               struct stalk_anchors *an, struct stalk_name *nm,
+                               bool *crossed_pheno, int *why) {
+    an->base_point = stalk_handle_point(p, base);
+    if (an->base_point) return 0;
     struct Spoor *top = NULL;
-    if (stalk_cross_lent(p, base, &top, crossed_pheno, why) < 0) return -1;
+    bool several;
+    if (stalk_cross_from(p, base, &several, /*lend=*/true, &top, crossed_pheno, why) < 0) return -1;
+    if (several) an->base_point = base;
     if (!top) return 0;
     stalk_anchor_set(an, 0, loff, false, crossed_pheno && *crossed_pheno);
     stalk_name_push(nm, 0, NULL, NULL, 0);         // a cross keeps the name
@@ -896,16 +951,16 @@ static int stalk_cross_base(struct Proc *p, struct Spoor *base, u64 loff, struct
 //
 // A SERVED link -- one whose Dev answers remote (DISTRO 4.6) -- always takes
 // the RESTART, from its anchor rather than from *basep: stalk_expand_served.
-// `trail`/`depth`/`an` are the resolution's position, `from_union` says the
-// link was walked through the union at the trail tip (it is not on the trail
-// yet), and `pheno` is the phenotype accumulated so far.
+// `trail`/`depth`/`an` are the resolution's position, `held` is the root of the member
+// that holds the link when it was walked through the union at the trail tip, else NULL (the
+// link is not on the trail yet), and `pheno` is the phenotype accumulated so far.
 static int stalk_expand_served(struct Proc *p, struct stalk_expand *ex,
                                struct Spoor *link,
                                const char *path, u64 pathlen, u64 s, u64 i,
                                u64 tlen, bool tgt_abs, struct Spoor **basep,
                                struct Spoor *const *trail, int depth,
                                const struct stalk_anchors *an,
-                               bool from_union, bool pheno,
+                               struct Spoor *held, bool pheno,
                                struct stalk_name *nm, int *errp);
 
 static int stalk_expand_link(struct Proc *p, struct stalk_expand **exp,
@@ -914,7 +969,7 @@ static int stalk_expand_link(struct Proc *p, struct stalk_expand **exp,
                              struct Spoor **basep,
                              struct Spoor *const *trail, int depth,
                              const struct stalk_anchors *an,
-                             bool from_union, bool pheno,
+                             struct Spoor *held, bool pheno,
                              struct stalk_name *nm, int *errp) {
     struct stalk_expand *ex = *exp;
     if (!ex) {
@@ -956,7 +1011,7 @@ static int stalk_expand_link(struct Proc *p, struct stalk_expand **exp,
     if (link->dev->remote && link->dev->remote(link))
         return stalk_expand_served(p, ex, link, path, pathlen, s, i, (u64)tlen,
                                    tgt_abs, basep, trail, depth, an,
-                                   from_union, pheno, nm, errp);
+                                   held, pheno, nm, errp);
 
     bool  tgt_dd  = path_has_dotdot(ex->tgt, (u64)tlen);
     char *nb      = ex->buf[ex->cur ^ 1];
@@ -1015,29 +1070,47 @@ static int stalk_expand_link(struct Proc *p, struct stalk_expand **exp,
     return 0;
 }
 
+// The path as it stands, with what was spliced into it, once more from the base: a restart
+// that takes nothing in the link's place. The pieces separate themselves, as in the rebuild
+// of a relative target with a '..'.
+static int stalk_expand_again(struct stalk_expand *ex, const char *path, u64 pathlen,
+                              int *errp) {
+    u64 lb = ex->consumed_len;
+    if (lb + pathlen > SYS_OPEN_PATH_MAX) { *errp = T_E_INVAL; return -1; }
+    char *nb = ex->buf[ex->cur ^ 1];
+    sx_copy(nb, ex->consumed, lb);
+    sx_copy(nb + lb, path, pathlen);
+    ex->consumed_len = 0;
+    ex->cur         ^= 1;
+    ex->buflen       = lb + pathlen;
+    return 1;
+}
+
 // stalk_expand_served -- re-anchor a SERVED link's resolution at its anchor and
 // restart (DISTRO 4.6). The anchor is the root of the innermost mount crossed
-// on the way to the link: the highest trail entry `an` marks, or -- for a union
-// child, whose member root never stands on the trail -- the member that holds
-// the child's name, found the way a remove finds it (stalk_union_member_
-// holding). With no crossing on the trail it is the base itself (a dirfd
-// inside the served tree). The rebuilt path is the components walked below the
-// anchor (none for an absolute target), then the target, then the rest, and it
-// resolves FROM the anchor -- so no `..` rises above it, the target's or the
-// caller's. Every served link takes this arm, a '..'-free relative target too,
-// so that every later restart (a local link's '..' rebuild included) begins at
-// the anchor and never falls back to an earlier base.
+// on the way to the link: `held`, the member's, when the link was found through
+// the union at the tip; else the highest trail entry `an` marks. Of a union child
+// there, whose member root never stands on the trail, it is the member that holds
+// that child, found the way a remove finds it (stalk_union_member_holding): that
+// very child, for a peer Thread may have changed the members since, and another
+// member's directory of the name is another file's tree. Without it the path is
+// asked again from the base, a follow that counts like any other. With no crossing
+// on the trail the anchor is the base itself (a dirfd inside the served tree). The
+// rebuilt path is the components walked below the anchor (none for an absolute
+// target), then the target, then the rest, and it resolves FROM the anchor -- so no
+// `..` rises above it, the target's or the caller's. Every served link takes this
+// arm, a '..'-free relative target too, so that every later restart (a local link's
+// '..' rebuild included) begins at the anchor and never falls back to an earlier base.
 //
 // Fail-closed: no anchor, an anchor that is not remote, or one that is not on
-// the link's own session (a union member found again after the namespace
-// changed under the walk) refuses the link with T_E_ACCES.
+// the link's own session refuses the link with T_E_ACCES.
 static int stalk_expand_served(struct Proc *p, struct stalk_expand *ex,
                                struct Spoor *link,
                                const char *path, u64 pathlen, u64 s, u64 i,
                                u64 tlen, bool tgt_abs, struct Spoor **basep,
                                struct Spoor *const *trail, int depth,
                                const struct stalk_anchors *an,
-                               bool from_union, bool pheno,
+                               struct Spoor *held, bool pheno,
                                struct stalk_name *nm, int *errp) {
     u64  lb     = ex->consumed_len;
     u64  from   = lb + s;              // stream offset of the below-anchor text
@@ -1047,36 +1120,41 @@ static int stalk_expand_served(struct Proc *p, struct stalk_expand *ex,
 
     int d = -1;                        // the innermost marked trail entry
     u32 aname = nm ? nm->base : 0;     // the anchor's name; a crossing's below
-    if (!from_union)
+    if (!held)
         for (int k = depth - 1; k >= 0; k--)
             if (an->mask & (1ull << k)) { d = k; break; }
 
-    if (from_union || (d >= 0 && (an->umask & (1ull << d)))) {
-        // A union child: the link itself (index `depth`, walked through the
-        // union at the tip) or entry d. Its union point is the entry below it,
-        // or at index 0 the base's.
-        int ci = from_union ? depth : d;
-        struct Spoor *point = (ci > 0) ? trail[ci - 1] : an->base_point;
+    if (held) {
+        anchor = held;
+        spoor_ref(anchor);
+        apheno = pheno;
+        if (nm && depth > 0) aname = nm->end[depth - 1];   // the union point's
+    } else if (d >= 0 && (an->umask & (1ull << d))) {
+        // Entry d is a union child. Its union point is the entry below it, or at
+        // index 0 the base's.
+        struct Spoor *point = (d > 0) ? trail[d - 1] : an->base_point;
         // The child's name, read from the logical stream: the consumed record,
         // then the current buffer. A component never straddles the two.
-        u64 at = from_union ? lb + s : an->loff[d];
+        u64 at = an->loff[d];
         const char *seg;
         u64 seglen;
         if (at < lb) { seg = ex->consumed + at; seglen = lb - at; }
         else         { seg = path + (at - lb);  seglen = pathlen - (at - lb); }
-        char name[SYS_WALK_OPEN_NAME_MAX + 1];
-        u64  n = 0;
+        char *name = ex->buf[ex->cur ^ 1];     // idle until the rebuild below
+        u64   n = 0;
         while (n < seglen && seg[n] != '/') {
             if (n >= SYS_WALK_OPEN_NAME_MAX) { *errp = T_E_INVAL; return -1; }
             name[n] = seg[n];
             n++;
         }
         name[n] = '\0';
-        if (point && n > 0)
-            anchor = stalk_union_member_holding(p, point, name, &uerr);
-        if (!from_union) from = an->loff[d];
-        apheno = from_union ? pheno : ((an->pmask >> d) & 1) != 0;
-        if (nm && ci > 0) aname = nm->end[ci - 1];   // the union point's
+        if (point && n > 0) {
+            anchor = stalk_union_member_holding(p, point, name, trail[d], &uerr);
+            if (uerr == STALK_GONE) return stalk_expand_again(ex, path, pathlen, errp);
+        }
+        from   = at;
+        apheno = ((an->pmask >> d) & 1) != 0;
+        if (nm && d > 0) aname = nm->end[d - 1];     // the union point's
     } else if (d >= 0) {
         anchor = trail[d];
         spoor_ref(anchor);
@@ -1099,7 +1177,7 @@ static int stalk_expand_served(struct Proc *p, struct stalk_expand *ex,
         apheno = (b == ex->owned_anchor) && ex->anchor_pheno;
     }
 
-    if (!anchor) { *errp = uerr ? uerr : T_E_ACCES; return -1; }
+    if (!anchor) { *errp = uerr > 0 ? uerr : T_E_ACCES; return -1; }
     if (!anchor->dev || !anchor->dev->remote || !anchor->dev->remote(anchor) ||
         anchor->dc != link->dc || anchor->devno != link->devno ||
         from > lb + s) {
@@ -1174,19 +1252,27 @@ struct Spoor *stalk(struct Proc *p, struct Spoor *start,
 // name and one could not say, since "absent" is then not known (union_walk_failure).
 // An ordinary all-miss leaves *errp 0. The phenotype of the WINNING member (only) is OR'd into
 // *crossed_pheno -- a losing member's Linux mount must not stamp a resolution
-// that landed elsewhere.
+// that landed elsewhere. *errp STALK_GONE: fewer than `least` members are there by now, which
+// is no answer about the name; the caller asks again what it stands on. Of a link found here
+// *held is the root of the member that holds it, the caller's to clunk, else NULL.
 static int union_walk_failure(int first, int why) {
     return first ? first : (why == T_E_NOENT ? 0 : why);
 }
 
 static struct Spoor *stalk_union_child(struct Proc *p, struct Spoor *union_base,
-                                       const char *namebuf,
+                                       const char *namebuf, int least, struct Spoor **held,
                                        bool *crossed_pheno, int *errp) {
+    *held = NULL;
     *errp = 0;
     int failed = 0;
     struct union_members um;
     int err = union_members_take(p, union_base, &um);
     if (err) { *errp = err; return NULL; }
+    if (um.n < least) {
+        union_members_release(&um);
+        *errp = STALK_GONE;
+        return NULL;
+    }
     struct Spoor *hit = NULL;
     for (int k = 0; k < um.n && !hit; k++) {
         if (stalk_call_ended()) { *errp = T_E_INTR; break; }
@@ -1250,7 +1336,8 @@ static struct Spoor *stalk_union_child(struct Proc *p, struct Spoor *union_base,
             walkqid_free(w); spoor_clunk(nc); spoor_clunk(leaf); continue;
         }
         walkqid_free(w);
-        spoor_clunk(leaf);              // done with the member root
+        if (nc->qid.type & QTSYMLINK) *held = leaf;    // a served link's anchor
+        else                          spoor_clunk(leaf);
         if (member_pheno && crossed_pheno) *crossed_pheno = true;  // winner only
         hit = nc;                      // HIT: first member with the component
     }
@@ -1267,25 +1354,32 @@ static struct Spoor *stalk_union_child(struct Proc *p, struct Spoor *union_base,
 // child, but it returns the crossed MEMBER ROOT (the directory a remove of
 // `leafname` must act on) rather than the child. Plan 9 union skip: a member
 // that fails to cross / is not a directory / denies X-search / lacks the name
-// is SKIPPED (not an error). Returns the ref-held member (mount-point name
+// is SKIPPED (not an error). Returns the ref-held member, with a fid of its own
+// unless `want` is given (mount-point name
 // transplanted -- #66/I-33) or NULL when no member holds the name (the caller
-// answers -T_E_NOENT). *errp is set at a shortage of the caller's (stalk_shortage),
-// when no member held the name and one could not say (union_walk_failure), and to T_E_INTR when
-// a caught note or a death ended the search (stalk_call_ended).
+// answers -T_E_NOENT). With `want`, what a walk found under the name before, only that is
+// taken: another entry there, or none, is *errp STALK_GONE. *errp is also set at a shortage
+// of the caller's (stalk_shortage), when no member held the name and one could not say
+// (union_walk_failure), and to T_E_INTR when a caught note or a death ended the search
+// (stalk_call_ended).
 struct Spoor *stalk_union_member_holding(struct Proc *p, struct Spoor *point,
-                                         const char *leafname, int *errp) {
+                                         const char *leafname, const struct Spoor *want,
+                                         int *errp) {
     *errp = 0;
     int failed = 0;
     if (!p || !p->territory || !point || !leafname) return NULL;
     struct union_members um;
     int err = union_members_take(p, point, &um);
     if (err) { *errp = err; return NULL; }
+    if (um.n == 0) *errp = STALK_GONE;
     struct Spoor *hit = NULL;
     for (int k = 0; k < um.n && !hit; k++) {
         if (stalk_call_ended()) { *errp = T_E_INTR; break; }
         // Cross the EXACT snapshot source (never a re-derived index -- F4).
         int mw = T_E_IO;
-        struct Spoor *mroot = stalk_cross_src(p, um.src[k], um.flags[k], false, NULL, &mw);
+        // Lent, as the walk does it (stalk_union_child): a member that gives no fid to stand on
+        // but answers for a name would hold it for the walk and not here.
+        struct Spoor *mroot = stalk_cross_src(p, um.src[k], um.flags[k], true, NULL, &mw);
         if (!mroot) {                                      // F8: cross-fail -> skip
             if (stalk_shortage(mw)) { *errp = mw; break; }
             failed = union_walk_failure(failed, mw);
@@ -1327,11 +1421,21 @@ struct Spoor *stalk_union_member_holding(struct Proc *p, struct Spoor *point,
             walkqid_free(w); spoor_clunk(nc); spoor_clunk(mroot); continue;
         }
         walkqid_free(w);
+        bool other = want && (nc->dc != want->dc || nc->devno != want->devno ||
+                              nc->qid.path != want->qid.path);
         spoor_clunk(nc);            // the child was only an existence probe
+        if (other) { spoor_clunk(mroot); break; }
         hit = mroot;               // HIT: first member that holds `leafname`
     }
     union_members_release(&um);
+    // What a change is made in leaves the resolver; a link's anchor stays in it.
+    if (hit && !want) {
+        hit = stalk_own(hit, errp);
+        if (!hit && stalk_call_ended()) *errp = T_E_INTR;
+        return hit;
+    }
     if (!hit && !*errp) *errp = stalk_call_ended() ? T_E_INTR : failed;
+    if (!hit && !*errp && want) *errp = STALK_GONE;
     return hit;                    // NULL: no member holds the leaf -> ENOENT
 }
 
@@ -1416,6 +1520,10 @@ static struct Spoor *stalk_resolve(struct Proc *p, struct Spoor *start,
     // as it is: a step crosses once, and a root that is a point itself (a union with a
     // covered member) is not searched as one.
     bool                 tip_crossed = false;
+    // The trail's tip is a link that is not followed because something was mounted on it when
+    // it was walked. False again after the next look at the tip.
+    bool                 link_left = false;
+    int                  turns = 0;       // stalk_look_again, over all restarts
 
     // POUNCE state (docs/POUNCE-DESIGN.md §5). `carried` holds the current
     // trail tip's attrs when they arrived fused with the walk that produced it
@@ -1447,6 +1555,7 @@ static struct Spoor *stalk_resolve(struct Proc *p, struct Spoor *start,
 restart:
     stalk_name_settle(nm, 0);
     tip_crossed     = false;
+    link_left       = false;
     pounce_ok       = !path_has_dotdot(path, pathlen);
     carried_valid   = false;
     logical_depth   = 0;
@@ -1507,7 +1616,7 @@ restart:
     // Cross the BASE: `base` itself may be a mount point. Then trail[0] is its
     // mounted root, which the first component searches, X-checked like any parent.
     // Else it stays `base` (borrowed, or the ref-held re-anchor root) and depth stays
-    // 0. So it does where a step from it goes through a union (stalk_base_point), its
+    // 0. So it does where a step from it goes through a union (an.base_point), its
     // own or the one that it is a handle on: as on a descent, the point is not crossed,
     // each member is, and nothing has to be stood on for a step.
     //
@@ -1515,11 +1624,10 @@ restart:
     // led to, and it is taken as it is. It can be a point all the same: a union's own
     // directory, as the member that holds the link. Crossing it again would look for
     // the link's target in the other members, which are not the link's tree.
-    const bool anchored = ex && base == ex->owned_anchor;
-    an.base_point = anchored ? NULL : stalk_base_point(p, base);
-    if (!anchored && !an.base_point) {
+    an.base_point = NULL;
+    if (!(ex && base == ex->owned_anchor)) {
         int cw = T_E_IO;
-        int cd = stalk_cross_base(p, base, stalk_lbase(ex), trail, &an, nm, crossed_pheno, &cw);
+        int cd = stalk_stand_at_base(p, base, stalk_lbase(ex), trail, &an, nm, crossed_pheno, &cw);
         if (cd < 0)                                  { err = cw; goto fail; }
         depth = cd;
     }
@@ -1606,35 +1714,32 @@ restart:
         // base cross above left as it is: no mount point, or one of a union. One
         // that it crossed is on the trail and never popped (floor_depth).
         struct Spoor *parent;
+stand_again:
         if (depth > 0) {
-            // UM: detect a UNION (>= 2 members) at this point. mount_member_at(_,1)
-            // != NULL means a second member exists. For a union we do NOT cross
+            // UM: detect a UNION (>= 2 members) at this point. For one we do NOT cross
             // here -- we leave the mount POINT as the trail tip (so a later '..'
             // lands on the union point and the recorded parent stays accurate)
             // and let the per_component union branch cross each member via
             // stalk_union_child. union_base refs the mount-point Spoor. The mount
             // point is itself a directory, so the #79 QTDIR check below passes.
-            bool is_union = false;
-            if (p && p->territory && !tip_crossed) {
-                struct Spoor *m1 = mount_member_at(p->territory, trail[depth - 1],
-                                                   1, NULL);
-                if (m1) {
-                    spoor_clunk(m1);
-                    is_union    = true;
-                    union_base  = trail[depth - 1];
-                    spoor_ref(union_base);
-                }
-            }
-            if (!is_union && !tip_crossed) {
-                // Common single-source path: cross the tip in place to the
-                // mounted root so we walk INTO the mounted tree.
+            if (!tip_crossed) {
                 struct Spoor *crossed = NULL;
+                bool several;
                 int cw = T_E_IO;
-                if (stalk_cross_lent(p, trail[depth - 1], &crossed, crossed_pheno, &cw) < 0) {
+                if (stalk_cross_from(p, trail[depth - 1], &several, /*lend=*/true, &crossed,
+                                     crossed_pheno, &cw) < 0) {
                     err = cw;
                     goto fail;
                 }
+                if (several) {
+                    union_base = trail[depth - 1];
+                    spoor_ref(union_base);
+                }
+                if (link_left && !crossed && !several)   goto begin_again;
+                link_left = false;
                 if (crossed) {
+                    // Common single-source path: cross the tip in place to the
+                    // mounted root so we walk INTO the mounted tree.
                     spoor_clunk(trail[depth - 1]);
                     trail[depth - 1] = crossed;
                     carried_valid = false;   // the tip changed; the record
@@ -1667,17 +1772,13 @@ restart:
             // The table is asked again: a peer Thread can have taken the union apart since,
             // and what is mounted there now must not be walked under.
             if (an.base_point) {
-                an.base_point = stalk_base_point(p, base);
-                union_base    = an.base_point;
-                if (union_base) {
-                    spoor_ref(union_base);
-                } else {
-                    int cw = T_E_IO;
-                    int cd = stalk_cross_base(p, base, stalk_lbase(ex) + s, trail, &an, nm,
-                                              crossed_pheno, &cw);
-                    if (cd < 0)                      { err = cw; goto fail; }
-                    depth = floor_depth = cd;
-                }
+                int cw = T_E_IO;
+                int cd = stalk_stand_at_base(p, base, stalk_lbase(ex) + s, trail, &an, nm,
+                                             crossed_pheno, &cw);
+                if (cd < 0)                          { err = cw; goto fail; }
+                depth = floor_depth = cd;
+                union_base = an.base_point;
+                if (union_base) spoor_ref(union_base);
             }
             parent = depth > 0 ? trail[0] : wbase;
         }
@@ -2022,11 +2123,10 @@ restart:
                 at->qid = at_qid;
                 for (int j = 0; j <= split_at; j++)
                     spoor_path_extend(at, names[j], lens[j]);
-                struct Spoor *m1 = mount_member_at(p->territory, at, 1, NULL);
                 struct Spoor *crossed = NULL;
+                bool several;
                 int cw = T_E_IO;
-                int crc = m1 ? 0 : stalk_cross_lent(p, at, &crossed, crossed_pheno, &cw);
-                spoor_clunk(m1);
+                int crc = stalk_cross_from(p, at, &several, /*lend=*/true, &crossed, crossed_pheno, &cw);
                 spoor_unref(at);
                 if (crc < 0)                             { err = cw; goto fail; }
                 if (crossed) {
@@ -2090,6 +2190,7 @@ restart:
                     spoor_path_extend(mc, names[j], lens[j]);
                 stalk_name_push(nm, depth, names, lens, split_at + 1);
                 trail[depth++] = mc;
+                link_left     = (mc->qid.type & QTSYMLINK) != 0;
                 logical_depth += split_at + 1;
                 carried_valid = false;   // the tip is a mount point; the
                                          // resumed loop crosses + re-stats
@@ -2251,9 +2352,8 @@ restart:
         }
 
         // Per-component X-search: a perm_enforced Dev gates traversal on PERM_X
-        // for the caller's principal (A-2d/A-3 generalized from the single-hop
-        // walk-open to every hop, now including the mounted root we crossed
-        // into). Fail-closed if the Dev cannot vouch for the metadata.
+        // for the caller's principal (A-2d/A-3: every hop,
+        // and the mounted root we crossed into). Fail-closed if the Dev cannot vouch for the metadata.
         // (`per_component` is the pounce's walk_attrs-unsupported fall-through.)
 per_component:
         // What a walk can do without gives way to what it cannot: a link's buffers, a
@@ -2272,6 +2372,7 @@ per_component:
         namebuf[clen] = '\0';
 
         struct Spoor *nc;
+        struct Spoor *held     = NULL;    // of a link found through a union: its member's root
         bool          nc_union = false;   // walked through the union at the tip
         if (union_base) {
             // UM: the parent is a UNION mount point (>= 2 members). Search the
@@ -2287,8 +2388,12 @@ per_component:
                 err = T_E_INVAL; goto fail;   // trail full
             }
             int uerr = 0;
-            nc = stalk_union_child(p, union_base, namebuf, crossed_pheno, &uerr);
+            // A union handle goes through its point down to the last member.
+            const int least = depth == 0 && union_base != base ? 1 : 2;
+            nc = stalk_union_child(p, union_base, namebuf, least, &held, crossed_pheno, &uerr);
             spoor_clunk(union_base); union_base = NULL;   // consumed
+            // Taken apart by a peer Thread since the look above: what is there now is searched.
+            if (stalk_look_again(&turns, &uerr))      goto stand_again;
             if (!nc) { err = uerr ? uerr : T_E_NOENT; goto fail; }
             nc_union = true;
         } else {
@@ -2339,7 +2444,7 @@ per_component:
             if (w->nqid != 1) {
                 // Walk-miss (devramfs returns nqid=0; dev9p returns NULL above).
                 // nc was reused (w->spoor == nc) with a non-heap (devramfs) aux,
-                // so clunk is safe -- matches sys_walk_open_handler's nqid!=1 path.
+                // so clunk is safe.
                 walkqid_free(w);
                 spoor_clunk(nc);
                 err = T_E_NOENT;            // walk-miss (devramfs)
@@ -2368,10 +2473,9 @@ per_component:
         // + the per-component X-search + mount crossing) binds it BY
         // CONSTRUCTION -- the design's central soundness claim (I-28).
         // ====================================================================
-        if ((nc->qid.type & QTSYMLINK) &&
-            !(p && p->territory &&
-              mount_is_point_id(p->territory, nc->dc, nc->devno,
-                                nc->qid.path))) {
+        const bool covered = (nc->qid.type & QTSYMLINK) && p && p->territory &&
+                             mount_is_point_id(p->territory, nc->dc, nc->devno, nc->qid.path);
+        if ((nc->qid.type & QTSYMLINK) && !covered) {
             bool is_final;
             {
                 u64 peek = i;
@@ -2381,10 +2485,11 @@ per_component:
             if ((!is_final || !nofollow_final) &&
                 nc->dev && nc->dev->readlink) {
                 int xrc = stalk_expand_link(p, &ex, nc, path, pathlen, s, i,
-                                            &base, trail, depth, &an, nc_union,
+                                            &base, trail, depth, &an, held,
                                             crossed_pheno && *crossed_pheno,
                                             nm, &err);
                 spoor_clunk(nc);   // the link fid is spent either way
+                spoor_clunk(held);
                 if (xrc < 0) goto fail;
                 path    = ex->buf[ex->cur];
                 pathlen = ex->buflen;
@@ -2414,6 +2519,8 @@ per_component:
             }
         }
 
+        spoor_clunk(held);     // a link that is not followed
+
         // #66: append the walked component to nc's namespace name. nc SHARES
         // parent's Path (from spoor_clone); spoor_path_extend reads that shared
         // Path as the base and replaces it with the extended one. Non-load-bearing
@@ -2431,6 +2538,7 @@ per_component:
                              crossed_pheno && *crossed_pheno);
         stalk_name_push1(nm, depth, namebuf, clen);
         trail[depth++] = nc;   // owned (own fid post-walk for dev9p)
+        link_left = covered;
         logical_depth++;       // (only consumed while pounce_ok)
         carried_valid = false; // a plain walk fetches no attrs for the new tip
     }
@@ -2460,14 +2568,11 @@ per_component:
         // `carried` record describes exactly this Spoor (it was set when the
         // tip was pushed and invalidated on every event that changed the tip).
         quarry = trail[--depth];
-        if (quarry->lender && !lend_quarry) {
-            // A mounted root the path came back to is the answer: it leaves the
-            // resolver, so it gets a fid of its own.
+        if (!lend_quarry) {
+            // A mounted root the path came back to is the answer: it leaves the resolver.
             int qw = T_E_IO;
-            struct Spoor *own = clone_walk_zero(quarry, &qw);
-            if (!own) { err = qw; goto fail; }
-            spoor_clunk(quarry);
-            quarry = own;
+            quarry = stalk_own(quarry, &qw);
+            if (!quarry) { err = qw; goto fail; }
         }
     } else if (mount_names_base) {
         // The crossed base, named for STALK_MOUNT: its walkable form (the
@@ -2492,13 +2597,21 @@ per_component:
         // Not so for STALK_MOUNT: it keys the POINT, live or dissolved (ARCH
         // 9.6.10), and a key that changed with the point's reachability would move
         // a mount between trees (shed r4 F4).
+        // A change is made in a member and asks nothing of the point, whose own server may
+        // be gone: there the point is the quarry itself, and no clone of it.
         struct Spoor *zbase = an.base_point ? stalk_base_point(p, base) : NULL;
-        if (!zbase && amode == STALK_MOUNT && base->union_snap) zbase = base->union_snap->point;
-        if (!zbase || zbase == base) zbase = wbase;
-        zero_from_point = base->union_snap && zbase == base->union_snap->point;
-        int qw = T_E_IO;
-        quarry = stalk_stand_on(zbase, lend_quarry, &qw);
-        if (!quarry) { err = qw; goto fail; }
+        if (zbase && (amode == STALK_REMOVE || amode == STALK_CREATE)) {
+            quarry = zbase;
+            spoor_ref(quarry);
+            zero_from_point = true;
+        } else {
+            if (!zbase && amode == STALK_MOUNT && base->union_snap) zbase = base->union_snap->point;
+            if (!zbase || zbase == base) zbase = wbase;
+            zero_from_point = base->union_snap && zbase == base->union_snap->point;
+            int qw = T_E_IO;
+            quarry = stalk_stand_on(zbase, lend_quarry, &qw);
+            if (!quarry) { err = qw; goto fail; }
+        }
     }
 
     // Cross the quarry so a walked mount point yields the MOUNTED ROOT (Plan 9
@@ -2510,11 +2623,14 @@ per_component:
     run = NULL;
 cross_quarry:
     if (amode != STALK_MOUNT) {
-        // UM: is the quarry a UNION mount point (>= 2 grafted members)?
-        bool is_union = false;
-        if (p && p->territory) {
-            struct Spoor *m1 = mount_member_at(p->territory, quarry, 1, NULL);
-            if (m1) { spoor_clunk(m1); is_union = true; }
+        // One look: a union (two members or more) is told and not crossed, anything
+        // else is crossed here.
+        struct Spoor *crossed = NULL;
+        bool is_union;
+        int cw = T_E_IO;
+        if (stalk_cross_from(p, quarry, &is_union, lend_quarry, &crossed, crossed_pheno, &cw) < 0) {
+            err = cw;
+            goto fail;
         }
 
         if (is_union && amode == STALK_REMOVE) {
@@ -2535,50 +2651,23 @@ cross_quarry:
             // -T_E_ACCES. (Non-union creates fall through to the normal cross.)
             int cerr = 0;
             struct Spoor *cm = stalk_union_create_member(p, quarry, &cerr);
+            if (stalk_look_again(&turns, &cerr)) goto cross_quarry;      // what is there now
             if (!cm) { err = cerr ? cerr : T_E_ACCES; goto fail; }
             spoor_clunk(quarry);
             quarry = cm;
             carried_valid = false;   // the record described the mount point
         } else {
-            // STALK_OPEN of a union tags the opened Spoor with the opened-member
-            // snapshot (UM-8: union_snap = Chan.umh) so spoor_readdir_run merges
-            // every member (dedup first-wins). BUILD it from the PRE-CROSS quarry
-            // (the mount point): mount_members_snapshot keys on the point, and
-            // each member must be crossed + R-gated + OPENED (a clone-walked
-            // member EINVALs dev9p readdir -- UM-7 F1). Only then cross the quarry
-            // itself to member[0] (the fd's own identity) and attach the snapshot.
-            // The snapshot precedes the cross because the crossed Spoor carries
-            // member[0]'s qid, not the mount point's. Freed at spoor_free_internal.
-            struct union_snap *snap = NULL;
-            if (is_union && amode == STALK_OPEN) {
-                int serr = 0;
-                snap = stalk_build_union_snap(p, quarry, &snap_pages, &serr);
-                if (!snap) { err = serr ? serr : T_E_NOMEM; goto fail; }
-            } else if (is_union && amode == STALK_WALK) {
-                // R2-F2: an O_PATH (STALK_WALK) union base keeps the POINT (no
-                // member opens) so the F5 fd-mutation / fd-resolution consumers
-                // reach the union off this handle -- native fs:: opens its
-                // mutation parent O_PATH, the handle class the STALK_OPEN-only
-                // snapshot missed.
-                int serr = 0;
-                snap = union_snap_point_only(quarry, &serr);
-                if (!snap) { err = serr ? serr : T_E_NOMEM; goto fail; }
-            }
-            struct Spoor *crossed = NULL;
-            int cw = T_E_IO;
-            if (stalk_cross_from(p, quarry, 0, lend_quarry,
-                                 &crossed, crossed_pheno, &cw) < 0) {
-                union_snap_free(snap);
-                err = cw;
-                goto fail;
+            if (is_union) {
+                crossed = stalk_union_handle(p, quarry, amode, lend_quarry, &snap_pages, crossed_pheno, &cw);
+                if (!crossed && stalk_look_again(&turns, &cw)) goto cross_quarry;   // what is there now
+                if (!crossed)                        { err = cw; goto fail; }
             }
             if (crossed) {
                 spoor_clunk(quarry);
                 quarry = crossed;
                 carried_valid = false;   // the record described the mount point
-                if (snap) { union_snap_attach(quarry, snap); snap = NULL; }
             } else if (zero_from_point) {
-                // The quarry is a clone of a union handle's POINT and nothing is
+                // The quarry is a union's POINT, or a clone of a handle's, and nothing is
                 // mounted there any more: the union DISSOLVED in this Territory.
                 // Uncrossed, the point is the COVERED directory -- one the
                 // handle never named, in a tree its holder may have no other
@@ -2587,17 +2676,15 @@ cross_quarry:
                 // which is what the handle itself is -- cloned from its walkable
                 // form (`wbase`), since a Dev may refuse to walk the opened one --
                 // and to whatever is mounted there.
-                union_snap_free(snap);
                 spoor_clunk(quarry);
                 quarry = stalk_stand_on(wbase, lend_quarry, &cw);
                 if (!quarry) { err = cw; goto fail; }
-                proc_call_uncharge(p, snap_pages);
-                snap_pages      = 0;
                 carried_valid   = false;
                 zero_from_point = false;
                 goto cross_quarry;
+            } else if (link_left) {
+                goto begin_again;
             }
-            union_snap_free(snap);   // union w/o a cross (defensive; NULL-safe)
         }
     }
 
@@ -2642,8 +2729,8 @@ cross_quarry:
 
     // Final hop. STALK_WALK (O_PATH) + STALK_MOUNT + STALK_STAT return the
     // resolved quarry unopened (a navigation / create / chroot / mount /
-    // metadata base; exempt from the R/W gate, matching the single-hop
-    // walk-open's O_PATH carve-out -- POSIX stat authority is the path
+    // metadata base; exempt from the R/W gate, as O_PATH
+    // is -- POSIX stat authority is the path
     // X-search only, exactly what the O_PATH+fstat emulation granted).
     // STALK_STAT's pure-query fast path returned earlier via stat_done; a
     // quarry reaching here (walk_attrs-less final Dev / leaf mount point /
@@ -2699,6 +2786,23 @@ cross_quarry:
     proc_call_uncharge(p, snap_pages);
     return quarry;
 
+    // The tip is a link that was left as it is for what was mounted on it, and a peer Thread
+    // has unmounted that since: the path leads through the link now, and is walked once more.
+begin_again:
+    if (stalk_call_ended()) { err = T_E_INTR; goto fail; }
+    err = STALK_GONE;
+    if (!stalk_look_again(&turns, &err)) goto fail;
+    if (ex) {
+        if (stalk_expand_again(ex, path, pathlen, &err) < 0) goto fail;
+        path    = ex->buf[ex->cur];
+        pathlen = ex->buflen;
+    }
+    spoor_clunk(quarry);
+    quarry = NULL;
+    stalk_unwind(trail, depth);
+    depth = 0;
+    goto restart;
+
 fail:
     if (errp) *errp = err;             // the cause, for the caller's -*errp
     if (union_base) spoor_clunk(union_base);  // UM: a goto slipped past the consume
@@ -2750,6 +2854,9 @@ struct Spoor *stalk_landed(struct Proc *p, struct Spoor *start,
                            char *name, u32 cap, u32 *name_len) {
     if (!name || cap < 2 || cap > SYS_OPEN_PATH_MAX + 1 || !name_len)
         { if (errp) *errp = T_E_INVAL; return NULL; }
+    int turns = 0;
+again:;
+    u32 edits = p ? territory_edits(p->territory) : 0;
     struct stalk_name nm = { .buf = name, .cap = cap };
     struct Spoor *q = stalk_core(p, start, path, pathlen, STALK_WALK, 0, errp,
                                  NULL, NULL, NULL, NULL, &nm);
@@ -2773,6 +2880,9 @@ struct Spoor *stalk_landed(struct Proc *p, struct Spoor *start,
     if (chk) spoor_clunk(chk);
     if (!same) {
         spoor_clunk(q);
+        // The two walks met two tables, which says nothing about the name.
+        if (p && territory_edits(p->territory) != edits && !stalk_call_ended() &&
+            ++turns <= STALK_MAX_FOLLOWS) goto again;
         if (errp) *errp = (!chk && cerr > 0 && cerr != T_E_NOENT) ? cerr : T_E_INVAL;
         return NULL;
     }
