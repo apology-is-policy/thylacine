@@ -3616,414 +3616,6 @@ static s64 sys_pivot_root_handler(u64 new_root_fd_raw) {
 }
 
 // =============================================================================
-// SYS_WALK_OPEN — single-component walk-and-open through a Spoor's Dev
-// vtable (P5-stratumd-stub-bringup-e1). Plan-9 namec() in miniature:
-// spoor_clone + dev->walk + dev->open + handle_alloc, composed atomically.
-//
-// The v1.0 minimum primitive to reach a file under an attached / mounted
-// 9P root before the full open(name, mode) namec walker lands. Single
-// component only (no '/' splitting, no '.' / '..') — keeps the path-
-// validation surface tiny + the audit envelope narrow. Multi-component
-// + path-traversal handling defer to the production open() chunk.
-//
-// Dev-agnostic: any Dev that implements both .walk and .open works. v1.0
-// callers exercise dev9p (the attach_9p root) + transitively any walked
-// dev9p subtree. devramfs Spoors are mostly directory-walked from the
-// kernel side at v1.0, but the syscall does not gatekeep on `dc`.
-// =============================================================================
-
-static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
-                                  u64 name_len_raw, u64 omode_raw) {
-    struct Thread *t = current_thread();
-    if (!t)                                          return -1;
-    struct Proc *p = t->proc;
-    if (!p)                                          return -1;
-
-    // #80 (errno-rollout, ER-1): every failure below answers a SPECIFIC -T_E_*
-    // rather than the flat -1. The flat sentinel is rendered EIO by the pouch
-    // boundary-line and mapped to Error::Io by libthyla-rs, so before this a
-    // permission denial, a bad fd, and a malformed argument were one
-    // indistinguishable "I/O error" to every caller. The walk-miss arms were
-    // already upgraded (they are the Go-build keystone); this finishes the
-    // handler. The `!t` / `!p` preamble guards above stay -1 -- they are
-    // structurally unreachable from EL0 (no current thread) and share that shape
-    // with every other handler in this file.
-    //
-    // Blast radius: SYS_WALK_OPEN's consumers are libthyla-rs (fs::, via
-    // file::with_parent_dir) and libt. pouch reached it until PTY-3, when patch
-    // 0021 repointed openat onto SYS_OPEN -- so no pouch program observes these
-    // returns today.
-
-    // Validate name length cap. name_len_raw == 0 is rejected: a zero-
-    // length name is a clone-walk (nname=0 in the 9P sense), which has
-    // no userspace use case for an opened fd at v1.0 — the attach root
-    // is already opened.
-    if (name_len_raw == 0)                            return -T_E_INVAL;
-    if (name_len_raw > SYS_WALK_OPEN_NAME_MAX)        return -T_E_INVAL;
-    // A user buffer that does not validate is EFAULT, not EINVAL: the caller's
-    // pointer is bad, its length is fine.
-    if (!sys_validate_user_buf(name_va, name_len_raw)) return -T_E_FAULT;
-
-    // Validate omode bit set. Rejecting unknown bits lets future bits be
-    // added without ambiguity (an old kernel rejects a new bit; a new
-    // kernel accepts both old + new bits).
-    if (omode_raw & ~(u64)SYS_WALK_OPEN_OMODE_VALID)  return -T_E_INVAL;
-
-    // Resolve the source Spoor. Two source paths share the rest of the
-    // handler:
-    //
-    //   (1) handle-based (the default): spoor_fd_raw names a KOBJ_SPOOR
-    //       handle the caller holds; RIGHT_READ is the gate for that
-    //       handle. This is the e1 path used by /stub-walk-probe with
-    //       its attach_fd, by /stub-fs-probe, etc.
-    //
-    //   (2) FROM_ROOT sentinel (the e2 extension): spoor_fd_raw ==
-    //       SYS_WALK_OPEN_FROM_ROOT means "walk from my territory's
-    //       pivoted root_spoor". No handle lookup; the territory's
-    //       own ref keeps the Spoor alive across the syscall. Failure
-    //       mode: the caller has no root, so there is no such name:
-    //       -T_E_NOENT, as for every lookup by path without one.
-    //
-    // Both paths return a REF-HELD src: the handle arm via sys_lookup_spoor's
-    // #844 by-value snapshot, the FROM_ROOT arm via RW-4 SA-F1's
-    // territory_root_ref (atomic read+ref under ns_lock). Every exit path below
-    // spoor_clunks src exactly once. spoor_clone(src) mints the new Spoor for
-    // the result fd.
-    struct Spoor *src;
-    if (spoor_fd_raw == SYS_WALK_OPEN_FROM_ROOT) {
-        if (!p->territory)                            return -T_E_INVAL;
-        // RW-4 SA-F1: atomic read+ref under the Territory ns_lock. The prior
-        // read-then-spoor_ref left a UAF window: a concurrent pivot_root could
-        // swap root_spoor + clunk the old one to zero between the read and the
-        // ref. territory_root_ref closes it.
-        src = territory_root_ref(p->territory);
-        if (!src)                                     return -T_E_NOENT;
-    } else {
-        // #80: covers both "no such handle" and "the handle lacks RIGHT_READ" --
-        // EBADF either way, which is what POSIX says about an fd that cannot
-        // serve the requested operation.
-        src = sys_lookup_spoor(p, sys_hidx_arg(spoor_fd_raw), RIGHT_READ);   // ref-held
-        if (!src)                                     return -T_E_BADF;
-    }
-
-    // #957: cross the SOURCE if it is a mount point (Plan 9 domount on the
-    // directory we walk THROUGH) -- walk INTO + X-check the mounted root, not
-    // the shadowed mount point. Mirrors stalk's base cross so a single-hop
-    // SYS_WALK_OPEN behaves exactly like a one-component stalk. The crossed
-    // clone is OWNED (its own fid); clunk the original src and adopt it. In
-    // practice every fd reaching here is already post-cross (the result cross
-    // below crosses every walk/open output) and the Territory root is never a
-    // mount-table entry -- so this is a no-op for current callers -- but it is
-    // correct if a mount-point fd ever exists. stalk_cross_mounts uses only
-    // src's identity (dc/devno/qid), not src->dev, so it precedes the dev-check.
-    {
-        struct Spoor *crossed = NULL;
-        int cw = T_E_IO;
-        if (stalk_cross_mounts(p, src, &crossed, NULL, &cw) < 0) { spoor_clunk(src); return -cw; }
-        if (crossed) { spoor_clunk(src); src = crossed; }
-    }
-    // #80: split what was one flat reject, so a caller learns which end was at
-    // fault -- no walk slot means not a searchable directory (ENOTDIR, the #79
-    // vocabulary); walkable but no open slot means the operation is simply
-    // absent (OPNOTSUPP). Both arms are DEFENSIVE at v1.0: all 18 Devs fill
-    // .walk, and a Spoor reaching here always carries a dev. The reachable
-    // not-a-directory case is a walk slot that RETURNS NULL, which lands on the
-    // walk-fail arm below.
-    if (!src->dev || !src->dev->walk)                 { spoor_clunk(src); return -T_E_NOTDIR; }
-    if (!src->dev->open)                              { spoor_clunk(src); return -T_E_OPNOTSUPP; }
-    // #81: the single-hop twin of stalk's #79 gate -- the thing being searched
-    // must BE a directory. The check above only proves the DEV has a walk slot;
-    // a walkable Dev's FILE Spoor passes it.
-    //
-    // MEASURED pre-gate behaviour (not inferred): walking a name out of a 0644
-    // file answered -T_E_ACCES, because the X-search below reached the file
-    // first and denied on its missing x bit. A 0755 file would instead have
-    // sailed past the X-search and reported the walk-miss as ENOENT. That is
-    // exactly the #79 mode-dependence -- the same situation answering two
-    // different errnos depending on a bit with no bearing on the question --
-    // so the gate goes BEFORE the X-search, not after it.
-    //
-    // Placed after the mount cross above, so a mount point is judged by the
-    // tree it actually resolves to.
-    if (!(src->qid.type & QTDIR))                     { spoor_clunk(src); return -T_E_NOTDIR; }
-
-    // A-2d (IDENTITY-DESIGN.md 3.7.1): search (X) permission on the source
-    // directory before walking into it. Gated on the Dev's perm_enforced flag
-    // (dev9p deferred to A-3; devramfs live). devramfs dirs are 0555, so the
-    // PRINCIPAL_SYSTEM owner traverses while a non-system principal needs
-    // other-x. fail-closed if the Dev cannot vouch for the metadata. This is
-    // additive to the handle-RIGHT gate above (capability axis); both must hold.
-    if (src->dev->perm_enforced) {
-        struct t_stat src_st;
-        if (spoor_stat_native(src, &src_st) != 0)        { spoor_clunk(src); return -T_E_IO; }
-        // #80: a denied X-search is EACCES. errno.h forbids returning
-        // -T_E_PERM (it collides with the flat sentinel), so ACCES is the
-        // registry's permission-denied code -- the same one stalk_err writes.
-        if (perm_check(p, &src_st, PERM_X) != 0)         { spoor_clunk(src); return -T_E_ACCES; }
-    }
-
-    // Copy the name into kernel scratch + validate component shape.
-    // Reject '/' (multi-component path — defer to production open()),
-    // '\0' (truncation attack), and the special entries "." (no-op) +
-    // ".." (parent traversal — only meaningful with a multi-component
-    // path resolver). The component-shape check is intentionally strict
-    // at v1.0; if a caller needs '.' it can pass a clone-walk later.
-    //
-    // F1 close (P5-stratumd-stub-bringup-e1+e2 audit): the scratch is
-    // SYS_WALK_OPEN_NAME_MAX + 1 bytes so the NUL terminator below can
-    // ALWAYS be written, even when name_len_raw == SYS_WALK_OPEN_NAME_MAX.
-    // The Dev `walk` vtable (`<thylacine/dev.h>`) signature is
-    // `(*walk)(c, nc, names, nname)` — there is NO length array; the
-    // dev9p_walk impl scans for '\0' to discover each name's length
-    // (kernel/dev9p.c, the `while (s[l] != '\0') l++;` loop). NUL
-    // termination is REQUIRED, not "defense-in-depth": without it,
-    // a max-length name causes dev9p_walk to walk past the scratch's
-    // end into adjacent kernel-stack bytes and ship them on the wire,
-    // leaking saved registers / return addresses / KASLR slide.
-    char name_scratch[SYS_WALK_OPEN_NAME_MAX + 1];
-    for (u64 i = 0; i < name_len_raw; i++) {
-        u8 b;
-        // #80: the load failed on the caller's page -> EFAULT; a byte the
-        // component grammar forbids -> EINVAL.
-        if (uaccess_load_u8(name_va + i, &b) != 0)    { spoor_clunk(src); return -T_E_FAULT; }
-        if (b == '/' || b == '\0')                    { spoor_clunk(src); return -T_E_INVAL; }
-        name_scratch[i] = (char)b;
-    }
-    if (name_len_raw == 1 && name_scratch[0] == '.')  { spoor_clunk(src); return -T_E_INVAL; }
-    if (name_len_raw == 2 && name_scratch[0] == '.' &&
-                              name_scratch[1] == '.') { spoor_clunk(src); return -T_E_INVAL; }
-    // Unconditional NUL terminator — REQUIRED for dev9p_walk's strlen scan.
-    name_scratch[name_len_raw] = '\0';
-
-    // Clone the source Spoor — gives us an independent cursor whose aux
-    // dev->walk will replace with a freshly-allocated priv (carrying the
-    // new fid). The clone starts at ref=1; spoor_clunk on failure runs
-    // dev->close (clunks the fid if walk had progressed) + drops the ref.
-    struct Spoor *nc = spoor_clone(src);
-    if (!nc)                                          { spoor_clunk(src); return -T_E_NOMEM; }
-
-    // Issue the walk. Pack the single name + length into one-element
-    // arrays for the dev vtable's nname-style signature. dev9p_walk
-    // allocates a fresh fid + drives p9_client_walk + replaces nc->aux
-    // with new_priv (fid_owned=true); on failure it clunks the fid + frees
-    // the Walkqid carrier itself.
-    const char *names[1] = { name_scratch };
-    int why = 0;
-    struct Walkqid *w = dev_walk(src, nc, names, 1, &why);
-    // #844: src's last use is the walk above; release the borrow now. nc
-    // carries the walk result (its own ref) through the rest of the handler,
-    // so the post-walk exits clunk nc (unchanged), not src.
-    spoor_clunk(src);
-    if (!w) {
-        // Walk failed — nc->aux is still the shallow copy of src->aux
-        // (dev9p_walk replaces aux only on success). Calling dev->close
-        // on nc would clunk src's fid through the shared aux — wrong.
-        // Bypass close: detach aux + spoor_unref. The walkqid_free is
-        // dev9p_walk's responsibility on its own failure path (it frees
-        // the Walkqid before returning NULL).
-        nc->aux = NULL;
-        spoor_unref(nc);
-        return -(s64)(why ? why : T_E_NOENT);   // ER-1, ER-2: only a miss reads NotFound
-    }
-    // F4 close (P5-stratumd-stub-bringup audit): the Dev `walk` vtable
-    // is documented as permissive ("Either reuses nc OR ignores it and
-    // returns a fresh Spoor"; <thylacine/dev.h>). This handler depends
-    // on the reuse-nc shape — it calls `nc->dev->open(nc, ...)` and
-    // `handle_alloc(p, KOBJ_SPOOR, r, nc)`. A Dev whose walk allocates
-    // its own Spoor (e.g., devramfs_walk's `cur = spoor_clone(c)` shape)
-    // would cause the handler to: (a) open the unwalked nc (wrong qid);
-    // (b) leak w->spoor with no caller knowing to free it. Reject any
-    // Dev whose walk violates the reuse-nc convention. At v1.0 only
-    // dev9p is user-reachable here, so this check is defense-in-depth
-    // against a future Dev that exposes user-walkable Spoors with a
-    // self-cloning walk impl.
-    if (w->spoor != nc) {
-        walkqid_free(w);
-        nc->aux = NULL;
-        spoor_unref(nc);
-        // #80: a Dev violating the reuse-nc convention is a kernel-internal
-        // contract breach, not anything the caller did -> EIO.
-        return -T_E_IO;
-    }
-    // F-16b-gamma close: reject partial walks. A Dev whose walk reports
-    // nqid < nname (here always 1 for the single-component v1.0
-    // contract) means the requested name did not resolve. dev9p_walk
-    // returns NULL outright on Rerror; devramfs_walk (P6-pouch-stratumd-
-    // boot 16b-gamma) returns a wq with nqid=0 on miss. Both paths must
-    // produce -1 here. Without this check, a walk-miss returned a fd
-    // bound to the SOURCE Spoor's qid (still the source's pre-walk
-    // value, which for FROM_ROOT is the directory root) — open() would
-    // open root as if the named file existed.
-    if (w->nqid != 1) {
-        walkqid_free(w);
-        spoor_clunk(nc);
-        return -T_E_NOENT;   // errno-rollout (ER-1): walk-miss -> NotFound
-    }
-    // dev9p's walkqid carrier has nc as its spoor; we own + free it
-    // now that we've consumed the walk result (we don't need the qids
-    // returned in w->qid[] — the next open() will refresh nc->qid).
-    walkqid_free(w);
-
-    // #66: append the walked component to nc's namespace name. nc SHARES src's
-    // Path (from spoor_clone); spoor_path_extend reads that shared Path as the
-    // base and installs the extended one. src was released above, but nc holds
-    // the shared Path ref, so it is alive. Non-load-bearing (I-33) -- an OOM
-    // leaves nc->path NULL. (`.`/`..` are rejected as components above, so this
-    // is always a real name.) Done before the result-cross so a mount-point nc
-    // carries the walked name, which stalk_cross_mounts then transplants onto
-    // the mounted root.
-    spoor_path_extend(nc, name_scratch, name_len_raw);
-
-    // #957: cross the walked RESULT. If nc is a mount point, yield the MOUNTED
-    // ROOT (Plan 9 domount on the resolved node), so a single-hop SYS_WALK_OPEN
-    // onto a mount point opens/returns the mounted tree -- identical to stalk's
-    // final-element cross (kernel/stalk.c) + SYS_OPEN. THE FIX: libthyla-rs fs::
-    // navigates parent dirs component-by-component via SYS_WALK_OPEN
-    // (file::with_parent_dir), so without this a create/rename/unlink into a
-    // per-user /home/<user> 9P mount resolved the shadowed SYSTEM-owned
-    // placeholder and denied the write (the owner -- the logged-in user -- saw
-    // `other` on the placeholder's 0755). The crossed clone is OWNED (own fid);
-    // the perm_check + Dev.open below then run on the mounted root, and the
-    // installed handle's rights are derived from it.
-    {
-        struct Spoor *crossed = NULL;
-        int cw = T_E_IO;
-        if (stalk_cross_mounts(p, nc, &crossed, NULL, &cw) < 0) { spoor_clunk(nc); return -cw; }
-        if (crossed) { spoor_clunk(nc); nc = crossed; }
-    }
-
-    // FS-delta (IDENTITY-DESIGN.md §9.4): SYS_WALK_OPEN_OPATH skips the
-    // open. nc is walked (dev9p_walk set its fid + qid) but NOT Tlopen'd,
-    // yielding a non-opened, walkable handle -- the valid base for
-    // creating/walking children + a valid chroot target. 9P forbids Twalk
-    // from an opened fid, so a normally-opened handle cannot serve that
-    // role. The access bits are irrelevant for an O_PATH handle.
-    // DISTRO D-1: the single-hop twin does not EXPAND a symlink (it is a walk
-    // primitive, not a resolution -- one hop cannot follow a multi-component
-    // target), but it must not hand one to Dev.open either. Two reasons, and
-    // the second is why this is a gate and not a nicety:
-    //
-    //   1. The DAC check below would read the LINK's mode, and a symlink is
-    //      minted 0777 by POSIX convention -- so `other` is rwx and the check
-    //      passes for every principal regardless of who owns the link or its
-    //      directory. The gate is vacuous on exactly this shape.
-    //   2. What Dev.open then does is a SERVER property. Stratum's h_lopen
-    //      rejects a symlink only under O_TRUNC, so a plain OREAD/OWRITE Tlopen
-    //      on a link fid SUCCEEDS; the resulting writes land in the link's own
-    //      inode (silent data loss, not a redirect). Against a path-based 9P
-    //      server that implements Tlopen as open(path, flags), the same call
-    //      opens the TARGET with only the link's 0777 checked -- a complete DAC
-    //      bypass. I-14 forbids resting a kernel gate on server behaviour.
-    //
-    // So: with O_PATH the handle IS the link (the v1.0 lstat spelling, and the
-    // base a caller needs to unlink or rename it); without it, T_E_LOOP --
-    // matching stalk's quarry gate exactly, and giving SYS_WALK_OPEN_NOFOLLOW
-    // its meaning here instead of admitting it as a silent no-op.
-    if ((nc->qid.type & QTSYMLINK) && !(omode_raw & SYS_WALK_OPEN_OPATH)) {
-        spoor_clunk(nc);
-        return -T_E_LOOP;
-    }
-
-    hidx_t fd = -1;
-    if (!(omode_raw & SYS_WALK_OPEN_OPATH)) {
-        // A-2d: R and/or W permission on the walked target per the open mode
-        // (OREAD->R, OWRITE->W, ORDWR->R|W, OEXEC->X; OTRUNC adds W). O_PATH is
-        // exempt from this gate (a walk-only handle has no access semantics --
-        // FS-delta 9.4) but NOT from the src X-search above. #957-audit F3:
-        // after the result-cross `nc` may be a crossed MOUNTED ROOT with a
-        // DIFFERENT Dev than src (a per-user dev9p session, or the devsrv->dev9p
-        // boundary), so read `perm_enforced` + stat off `nc` itself -- the node
-        // actually opened -- not off src.
-        if (nc->dev->perm_enforced) {
-            struct t_stat nc_st;
-            if (spoor_stat_native(nc, &nc_st) != 0)  { spoor_clunk(nc); return -T_E_IO; }
-            if (perm_check(p, &nc_st, perm_want_for_omode((u32)omode_raw)) != 0) {
-                spoor_clunk(nc);
-                return -T_E_ACCES;   // #80: the target denies this access mode
-            }
-        }
-        // The number first: a refused open truncates nothing (sys_open_number).
-        fd = handle_reserve(p, 0);
-        if (fd < 0)                                  { spoor_clunk(nc); return fd; }
-        // Issue the open. Dev.open returns EITHER nc opened in place (dev9p /
-        // devramfs: state mutated -- COPEN, mode/offset reset, qid refreshed)
-        // OR a DIFFERENT owned Spoor that REPLACES nc (devsrv open=connect on a
-        // /srv/<name> leaf: the service-ref is consumed + the connection
-        // endpoint returned). #957-audit F1: the single-hop walk now crosses
-        // into /srv, so File::open("/srv/<name>") (non-O_PATH) reaches a service
-        // leaf here -- this handler MUST adopt the returned Spoor like stalk
-        // (kernel/stalk.c) does, else it installs the spent service-ref + leaks
-        // the connection endpoint + its SrvConn + a poster backlog slot. On
-        // failure nc still has its own walk-allocated fid; spoor_clunk runs
-        // dev->close -> p9_client_clunk on that fid + frees the priv.
-        // D-1: strip the resolution flag -- it is consumed by the gate above
-        // and means nothing to a Dev (dev9p masks it off the wire anyway, but
-        // it would still be STORED in Spoor.mode). SYS_OPEN strips it at its
-        // own call site; the twins must not be the asymmetric ones.
-        u32 omode_dev = (u32)(omode_raw & ~(u64)SYS_WALK_OPEN_NOFOLLOW);
-        struct Spoor *opened = nc->dev->open(nc, (int)omode_dev);
-        if (!opened) {
-            handle_unreserve(p, fd);
-            // Read before clunk frees the private error. dev9p carries the
-            // server's ecode, devsrv a refused connect (T_E_ACCES), devctl a
-            // refused /ctl/power; every other Dev has no channel and retains EIO.
-            s64 open_err = spoor_open_errno(nc);
-            spoor_clunk(nc);
-            return open_err == -1 ? -T_E_IO : open_err;
-        }
-        if (opened != nc) {
-            // #66 (audit F2): transplant the walked name onto the connection
-            // endpoint (mirrors the stalk adoption arm) so fd2path reports the
-            // path the caller opened, not the conn root's "/". `opened` is
-            // thread-local pre-install (I-33 set-before-publish). Non-load-bearing.
-            spoor_path_transplant(opened, nc);
-            spoor_clunk(nc);   // the old nc (service-ref) is spent; open did not consume it
-            nc = opened;       // adopt the connection endpoint (one owned ref)
-        }
-    }
-
-    // Install the now-opened nc in the caller's handle table. The
-    // handle_alloc takes ownership of the ref from spoor_clone; on full-table
-    // failure we spoor_clunk (running dev->close to clunk the fid).
-    //
-    // A-3b (closes A-2d audit F1): the handle rights are DERIVED FROM omode
-    // (rights_for_omode) so the capability axis cannot exceed the access
-    // perm_check validated above. Before A-3b a hardcoded R|W|TRANSFER was
-    // installed (the "9P-server-mediated" v1.0 policy, valid only while
-    // dev9p.perm_enforced was false); once dev9p enforces, that envelope
-    // outran the checked omode -- an OREAD/OEXEC open of an r-- / --x file
-    // would yield a writable/readable handle perm_check never validated
-    // (SYS_READ / SYS_WRITE re-check only the RIGHT, by the open-time-snapshot
-    // design). A future walkable Dev inherits this derivation for free.
-    //
-    // F5 (A-1.7 audit): a T_OPATH (non-opened) handle is a directory
-    // navigation / capability base, not a byte-I/O channel -- born R|W (it
-    // must be a valid create/walk target for a confined storage-root cap) with
-    // NO RIGHT_TRANSFER (it cannot be 9P-transferred once that surface lands).
-    // This is the one case NOT derived from omode & 3. #81: "not a byte-I/O
-    // channel" is now ENFORCED -- the CWALKONLY flag (set below) makes
-    // sys_read/write/readdir reject it, so the perm_check-exempt O_PATH open
-    // cannot be a read-bypass (it once leaked the 0400 /system.key).
-    rights_t r;
-    if (omode_raw & SYS_WALK_OPEN_OPATH) {
-        r = RIGHT_READ | RIGHT_WRITE;
-        nc->flag |= CWALKONLY;   // #81: a navigation handle -- sys_read/write/readdir reject it
-    } else {
-        r = rights_for_omode((u32)omode_raw) | RIGHT_TRANSFER;
-    }
-    if (fd >= 0) {
-        handle_install_reserved(p, fd, KOBJ_SPOOR, r, nc, false);
-        return (s64)fd;
-    }
-    fd = handle_alloc(p, KOBJ_SPOOR, r, nc);
-    if (fd < 0) {
-        spoor_clunk(nc);
-        return fd;
-    }
-    return (s64)fd;
-}
-
-// =============================================================================
 // SYS_OPEN — the multi-component pathname open (stalk-1; A-5b-0;
 // docs/STALK-DESIGN.md). Generalizes SYS_WALK_OPEN: rather than a single
 // component, it resolves a full '/'-separated path through the `stalk` resolver
@@ -4712,6 +4304,10 @@ static s64 sys_resolve_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
                                       const char *kpath, u64 klen, u64 omode_raw,
                                       struct Spoor **out, rights_t *rights_out);
 
+static s64 sys_resolve_from(struct Proc *p, struct Spoor *start,
+                            const char *kpath, u64 klen, u64 omode_raw,
+                            struct Spoor **out, rights_t *rights_out);
+
 // A RELATIVE path with the FROM_ROOT sentinel, against the Territory cwd (dot): POSIX
 // openat(AT_FDCWD, ...). In a frame of its own, because the joined path takes a KiB of the
 // kernel stack and a resolution is what comes below it: an absolute path, and the open leg of a
@@ -4766,6 +4362,13 @@ static s64 sys_resolve_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
         if (!(start->qid.type & QTDIR)) { spoor_clunk(start); return -(s64)T_E_NOTDIR; }
     }
 
+    return sys_resolve_from(p, start, kpath, klen, omode_raw, out, rights_out);
+}
+
+// The same from `start`, which it consumes.
+static s64 sys_resolve_from(struct Proc *p, struct Spoor *start,
+                            const char *kpath, u64 klen, u64 omode_raw,
+                            struct Spoor **out, rights_t *rights_out) {
     int amode = (omode_raw & SYS_WALK_OPEN_OPATH) ? STALK_WALK : STALK_OPEN;
     // D-1: thread the no-follow-final flag into the resolver, and STRIP it
     // from the omode passed onward -- Dev.open / the Tlopen mode must never
@@ -4788,8 +4391,7 @@ static s64 sys_resolve_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
     spoor_clunk(start);
     if (!quarry)                                     return -serr;
 
-    // Handle rights, identical policy to sys_walk_open_handler: an O_PATH
-    // (walk-only) handle is born R|W with NO RIGHT_TRANSFER (a navigation /
+    // Handle rights: an O_PATH (walk-only) handle is born R|W with NO RIGHT_TRANSFER (a navigation /
     // capability base, A-1.7/F5); a normally-opened handle derives its rights
     // from omode (A-3b) so the capability axis cannot exceed the access stalk's
     // final perm_check validated, plus RIGHT_TRANSFER.
@@ -4893,6 +4495,97 @@ VISIBLE_IF_KERNEL_TESTS
 s64 sys_open_kpath_for_proc(struct Proc *p, u64 start_fd_raw,
                                    const char *kpath, u64 klen, u64 omode_raw) {
     return sys_open_kpath_how(p, start_fd_raw, kpath, klen, omode_raw, NULL);
+}
+
+// One component, as SYS_WALK_OPEN and the calls that change a directory take it: not
+// empty, no '/' and no NUL, neither "." nor "..".
+static bool kname_is_component(const char *name, u64 len) {
+    if (len == 0 || len > SYS_WALK_OPEN_NAME_MAX)    return false;
+    for (u64 i = 0; i < len; i++)
+        if (name[i] == '/' || name[i] == '\0')       return false;
+    return !(name[0] == '.' && (len == 1 || (len == 2 && name[1] == '.')));
+}
+
+// Such a name from the caller's memory, ended by a NUL, which dev9p looks for.
+static s64 sys_copy_name(u64 name_va, u64 name_len_raw, char *name) {
+    if (name_len_raw == 0 || name_len_raw > SYS_WALK_OPEN_NAME_MAX) return -(s64)T_E_INVAL;
+    if (!sys_validate_user_buf(name_va, name_len_raw)) return -(s64)T_E_FAULT;
+    for (u64 i = 0; i < name_len_raw; i++) {
+        u8 b;
+        if (uaccess_load_u8(name_va + i, &b) != 0)   return -(s64)T_E_FAULT;
+        name[i] = (char)b;
+    }
+    name[name_len_raw] = '\0';
+    return kname_is_component(name, name_len_raw) ? 0 : -(s64)T_E_INVAL;
+}
+
+// The directory that a call by descriptor starts from, ref-held: a handle with the right
+// `need`, or the root.
+static s64 sys_dir_base(struct Proc *p, u64 fd_raw, rights_t need, struct Spoor **out) {
+    struct Spoor *c;
+    if (fd_raw == SYS_WALK_OPEN_FROM_ROOT) {
+        if (!p->territory)                           return -(s64)T_E_INVAL;
+        c = territory_root_ref(p->territory);
+        if (!c)                                      return -(s64)T_E_NOENT;
+    } else {
+        c = sys_lookup_spoor(p, sys_hidx_arg(fd_raw), need);
+        if (!c)                                      return -(s64)T_E_BADF;
+    }
+    if (!(c->qid.type & QTDIR))                    { spoor_clunk(c); return -(s64)T_E_NOTDIR; }
+    *out = c;
+    return 0;
+}
+
+// The directory such a call changes, ref-held. What is mounted on the base is crossed as in a
+// path, so this is stalk's answer to "/" from there: with STALK_CREATE the mounted root, or the
+// member of a union that takes creates; with STALK_REMOVE a union stays uncrossed and *point
+// says so. A base with nothing on it is taken as it is: a server may refuse a walk from an
+// opened one, and a remove or a rename needs none.
+static s64 sys_dir_to_change(struct Proc *p, u64 fd_raw, int amode, struct Spoor **out, bool *point) {
+    struct Spoor *base;
+    s64 rc = sys_dir_base(p, fd_raw, RIGHT_WRITE, &base);
+    if (rc != 0)                                     return rc;
+    struct Spoor *on = base->union_snap ? NULL : mount_lookup(p->territory, base, NULL);
+    if (!on && !base->union_snap)                  { *out = base; return 0; }
+    if (on) spoor_clunk(on);
+    int why = T_E_NOENT;
+    *out = amode == STALK_REMOVE ? stalk_remove_parent(p, base, "/", 1, &why, point)
+                                 : stalk_err(p, base, "/", 1, amode, 0, &why);
+    spoor_clunk(base);
+    return *out ? 0 : -(s64)why;
+}
+
+VISIBLE_IF_KERNEL_TESTS
+s64 sys_walk_open_kname_for_proc(struct Proc *p, u64 fd_raw, const char *name, u64 len, u64 omode_raw) {
+    if (!p || !name || !kname_is_component(name, len)) return -(s64)T_E_INVAL;
+    if (omode_raw & ~(u64)SYS_WALK_OPEN_OMODE_VALID) return -(s64)T_E_INVAL;
+    struct Spoor *base, *sp;
+    s64 rc = sys_dir_base(p, fd_raw, RIGHT_READ, &base);
+    if (rc != 0)                                     return rc;
+    struct sys_open_finish mine;
+    s64 own = sys_open_number(p, NULL, &mine);
+    if (own < 0)                                   { spoor_clunk(base); return own; }
+    rights_t r;
+    rc = sys_resolve_from(p, base, name, len, omode_raw | SYS_WALK_OPEN_NOFOLLOW, &sp, &r);
+    if (rc >= 0) rc = sys_open_finish(p, sp, r, &mine);
+    return sys_open_number_end(p, &mine, own, rc);
+}
+
+// =============================================================================
+// SYS_WALK_OPEN: a resolution of one component from a handle or from the root itself.
+// It is SYS_OPEN's (sys_resolve_from), so mounts, unions, permissions and rights are the
+// same. What it has of its own: the name is one component and never "." or "..", a link
+// at its end is not followed (T_E_LOOP, or with O_PATH the link itself), and FROM_ROOT
+// is the root and not the cwd.
+// =============================================================================
+
+static s64 sys_walk_open_handler(u64 spoor_fd_raw, u64 name_va,
+                                  u64 name_len_raw, u64 omode_raw) {
+    struct Thread *t = current_thread();
+    if (!t || !t->proc)                              return -1;
+    char name[SYS_WALK_OPEN_NAME_MAX + 1];
+    s64 rc = sys_copy_name(name_va, name_len_raw, name);
+    return rc != 0 ? rc : sys_walk_open_kname_for_proc(t->proc, spoor_fd_raw, name, name_len_raw, omode_raw);
 }
 
 // SYS_OPEN: the user-buffer front half of sys_open_kpath_for_proc. Everything
@@ -5008,11 +4701,6 @@ static s64 sys_walk_create_handler(u64 parent_fd_raw, u64 name_va,
     if (parent_fd_raw == SYS_NAME_IS_PATH)
         return sys_mkdir_path(p, name_va, name_len_raw, omode_raw, perm_raw);
 
-    // Name length cap (same shape as SYS_WALK_OPEN; single-component only).
-    if (name_len_raw == 0)                            return -T_E_INVAL;
-    if (name_len_raw > SYS_WALK_OPEN_NAME_MAX)        return -T_E_INVAL;
-    if (!sys_validate_user_buf(name_va, name_len_raw)) return -T_E_FAULT;
-
     // omode bit validation (reject unknown bits; forward-compat).
     if (omode_raw & ~(u64)SYS_WALK_OPEN_OMODE_VALID)  return -T_E_INVAL;
 
@@ -5022,24 +4710,10 @@ static s64 sys_walk_create_handler(u64 parent_fd_raw, u64 name_va,
     // having bits above 32 (perm is a u32 ABI field).
     if (perm_raw & ~(u64)SYS_WALK_CREATE_PERM_VALID)  return -T_E_INVAL;
 
-    // Copy + validate the component name (same strict shape as SYS_WALK_OPEN:
-    // reject '/' '\0' "." ".."; NUL-terminate for dev9p's strlen scan).
-    // #50 note: the copy moved AHEAD of the parent dev-slot checks when the
-    // mechanics were extracted (they now live in spoor_create_install), so a
-    // doubly-bad call (bad name AND uncreatable parent) reports the name
-    // error first -- the conventional POSIX precedence.
+    // A bad name is reported before a directory that takes no creates, as POSIX orders them.
     char name_scratch[SYS_WALK_OPEN_NAME_MAX + 1];
-    for (u64 i = 0; i < name_len_raw; i++) {
-        u8 b;
-        // #80: bad caller page -> EFAULT; forbidden component byte -> EINVAL.
-        if (uaccess_load_u8(name_va + i, &b) != 0)    return -T_E_FAULT;
-        if (b == '/' || b == '\0')                    return -T_E_INVAL;
-        name_scratch[i] = (char)b;
-    }
-    if (name_len_raw == 1 && name_scratch[0] == '.')  return -T_E_INVAL;
-    if (name_len_raw == 2 && name_scratch[0] == '.' &&
-                              name_scratch[1] == '.') return -T_E_INVAL;
-    name_scratch[name_len_raw] = '\0';
+    s64 bad = sys_copy_name(name_va, name_len_raw, name_scratch);
+    if (bad != 0)                                     return bad;
 
     return sys_walk_create_kname_for_proc(p, parent_fd_raw, name_scratch,
                                           name_len_raw, omode_raw, perm_raw);
@@ -5059,49 +4733,15 @@ s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
                                    const char *kname, u64 klen,
                                    u64 omode_raw, u64 perm_raw) {
     if (!p || !kname)                                 return -T_E_INVAL;
-    if (klen == 0 || klen > SYS_WALK_OPEN_NAME_MAX)   return -T_E_INVAL;
-    if (kname[klen] != '\0')                          return -T_E_INVAL;
-    for (u64 i = 0; i < klen; i++)
-        if (kname[i] == '/' || kname[i] == '\0')      return -T_E_INVAL;
-    if (klen == 1 && kname[0] == '.')                 return -T_E_INVAL;
-    if (klen == 2 && kname[0] == '.' && kname[1] == '.')
-                                                      return -T_E_INVAL;
+    if (!kname_is_component(kname, klen) || kname[klen] != '\0') return -T_E_INVAL;
     if (omode_raw & ~(u64)SYS_WALK_OPEN_OMODE_VALID)  return -T_E_INVAL;
     if (perm_raw & ~(u64)SYS_WALK_CREATE_PERM_VALID)  return -T_E_INVAL;
     u32 perm = (u32)perm_raw;
 
-    // Resolve the parent directory Spoor. RIGHT_WRITE is the gate: create
-    // mutates the directory's contents. (SYS_WALK_OPEN uses RIGHT_READ; create
-    // is the write-side op.) The FROM_ROOT sentinel walks from the caller's
-    // pivoted Territory root, same as SYS_WALK_OPEN.
+    // RIGHT_WRITE: a create changes the directory. (SYS_WALK_OPEN asks for RIGHT_READ.)
     struct Spoor *src;
-    if (parent_fd_raw == SYS_WALK_OPEN_FROM_ROOT) {
-        if (!p->territory)                            return -T_E_INVAL;
-        // RW-4 SA-F1: atomic read+ref under ns_lock (closes the read-then-ref
-        // UAF window vs a concurrent pivot_root).
-        src = territory_root_ref(p->territory);
-        if (!src)                                     return -T_E_NOENT;
-    } else {
-        src = sys_lookup_spoor(p, sys_hidx_arg(parent_fd_raw), RIGHT_WRITE);   // ref-held
-        if (!src)                                     return -T_E_BADF;
-    }
-
-    // UM-8c F5: a union dirfd holds member[0]; a create must land in the union's
-    // first MCREATE member, not member[0]. spoor_create_install CONSUMES the
-    // parent ref, so swap in the MCREATE member (clunking member[0]) first.
-    // A DISSOLVED union makes the handle a plain handle on member[0] (ARCH
-    // 9.6.10): create there, in a fresh unopened clone.
-    if (src->union_snap && src->union_snap->point) {
-        int e = 0;
-        struct Spoor *m0 = NULL;
-        bool dissolved = stalk_union_dissolved(p, src, &m0, &e);
-        struct Spoor *cm = dissolved
-            ? m0
-            : stalk_union_create_member(p, src->union_snap->point, &e);
-        spoor_clunk(src);
-        if (!cm) return e ? -(s64)e : -(s64)T_E_ACCES;
-        src = cm;
-    }
+    s64 rc = sys_dir_to_change(p, parent_fd_raw, STALK_CREATE, &src, NULL);
+    if (rc != 0)                                      return rc;
 
     // A service post answers a listener, whose number devsrv takes.
     struct sys_open_finish mine = { .fd = -1 };
@@ -5110,8 +4750,8 @@ s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
         own = sys_open_number(p, NULL, &mine);
         if (own < 0)                                { spoor_clunk(src); return own; }
     }
-    s64 rc = spoor_create_install(p, src, kname, klen,
-                                  omode_raw, perm, /*srv_post_ok=*/true, &mine);
+    rc = spoor_create_install(p, src, kname, klen,
+                              omode_raw, perm, /*srv_post_ok=*/true, &mine);
     return sys_open_number_end(p, &mine, own, rc);
 }
 
@@ -5986,46 +5626,6 @@ static s64 sys_readdir_handler(u64 fd_raw, u64 buf_va, u64 buf_len_raw) {
 // substrate for A-1b's corvus identity-DB persistence + the A-2 coreutils.
 // =============================================================================
 
-// Resolve a directory fd argument for a mutation op: the FROM_ROOT sentinel ->
-// the caller's Territory root_spoor (NULL without one: sys_no_dir); otherwise
-// a KOBJ_SPOOR handle gated on RIGHT_WRITE (the directory is mutated).
-// #844: returns a REF-HELD dir Spoor (caller MUST spoor_clunk). The handle
-// branch gets sys_lookup_spoor's transferred ref; the FROM_ROOT branch takes an
-// explicit spoor_ref on the Territory root so the caller's clunk is uniform
-// (and the root survives a concurrent pivot_root). NULL on failure (no ref).
-static struct Spoor *sys_resolve_dir_wr(struct Proc *p, u64 fd_raw) {
-    if (fd_raw == SYS_WALK_OPEN_FROM_ROOT) {
-        // RW-4 SA-F1: atomic read+ref under ns_lock (territory_root_ref handles a
-        // NULL Territory) -- the prior read-then-ref raced a concurrent pivot_root.
-        return territory_root_ref(p->territory);
-    }
-    return sys_lookup_spoor(p, sys_hidx_arg(fd_raw), RIGHT_WRITE);
-}
-static s64 sys_no_dir(u64 fd_raw) {
-    return fd_raw == SYS_WALK_OPEN_FROM_ROOT ? -(s64)T_E_NOENT : -(s64)T_E_BADF;
-}
-
-// Copy + validate a single-component name from user-VA into `scratch` (NUL-
-// terminated), with the same strict shape SYS_WALK_CREATE uses: reject empty /
-// over-length / '/' / '\0' / "." / "..". `scratch` must be at least
-// SYS_WALK_OPEN_NAME_MAX + 1 bytes. Returns 0 on success, -1 on any violation.
-static int sys_copy_component(u64 name_va, u64 name_len, char *scratch) {
-    if (name_len == 0)                                return -1;
-    if (name_len > SYS_WALK_OPEN_NAME_MAX)            return -1;
-    if (!sys_validate_user_buf(name_va, name_len))    return -1;
-    for (u64 i = 0; i < name_len; i++) {
-        u8 b;
-        if (uaccess_load_u8(name_va + i, &b) != 0)    return -1;
-        if (b == '/' || b == '\0')                    return -1;
-        scratch[i] = (char)b;
-    }
-    if (name_len == 1 && scratch[0] == '.')           return -1;
-    if (name_len == 2 && scratch[0] == '.' &&
-                          scratch[1] == '.')           return -1;
-    scratch[name_len] = '\0';
-    return 0;
-}
-
 // #50: the rename MECHANICS, extracted so the fd-based SYS_RENAME and the
 // phenotype renameat shell run the SAME dev-slot check, the SAME same-Dev
 // invariant, and the SAME A-2d W|X gates. `od`/`nd` are BORROWED (the caller
@@ -6074,35 +5674,6 @@ static bool spoor_same_mount_identity(const struct Spoor *a,
            a->qid.path == b->qid.path;
 }
 
-// UM-8c F5: if `c` is a union dirfd (its union_snap carries the point), return
-// the member the mutation should act on -- the holder of `leaf` (remove) or the
-// first MCREATE member (create) -- ref-held (caller clunks). Returns NULL when
-// `c` is not a union (caller acts on `c` directly, *err untouched) OR when a
-// union has no holder / MCREATE member (*err set to a negative -T_E_*). A union
-// that has DISSOLVED makes `c` a plain handle on member[0] (ARCH 9.6.10), which
-// is what the resolver already says for `openat(c, ...)`: act on member[0], in a
-// fresh unopened clone (the handle itself may be opened, and a Dev may refuse to
-// walk or create from an opened Spoor). `*dissolved`, when non-NULL, reports
-// which of the two it was.
-static struct Spoor *sys_union_dirfd_member(struct Proc *p, struct Spoor *c,
-                                            const char *leaf, bool want_create,
-                                            s64 *err, bool *dissolved) {
-    if (dissolved) *dissolved = false;
-    if (!c->union_snap || !c->union_snap->point) return NULL;
-    struct Spoor *m0 = NULL;
-    int e = 0;
-    if (stalk_union_dissolved(p, c, &m0, &e)) {
-        if (dissolved) *dissolved = true;
-        if (!m0) *err = -(s64)e;
-        return m0;
-    }
-    struct Spoor *m = want_create
-        ? stalk_union_create_member(p, c->union_snap->point, &e)
-        : stalk_union_member_holding(p, c->union_snap->point, leaf, &e);
-    if (!m) *err = e ? -(s64)e : -(s64)(want_create ? T_E_ACCES : T_E_NOENT);
-    return m;
-}
-
 // The entry a removal or a rename names: a directory, and a name in it. Filled by
 // dir_entry_at; `dir` is ref-held and the caller clunks it.
 struct dir_entry {
@@ -6124,7 +5695,8 @@ struct dir_entry {
 // entry_dir picks the member that HOLDS the name, not member 0 or the MCREATE one.
 // The resolver says it itself: a probe of the mount table afterwards could be
 // answered wrongly by a peer's unmount, in both directions (shed audit round 3, F3).
-// A union that dissolves later has no member left to find: ENOENT, never the point.
+// A union that dissolves later has no member left to find: never the point, and the call
+// resolves its names once more (ENTRY_AGAIN).
 // `joined` is room for SYS_OPEN_PATH_MAX + 1 bytes, the caller's.
 static s64 dir_entry_joined(struct Proc *p, const char *kpath, u64 klen, char *joined,
                             struct dir_entry *e) {
@@ -6183,51 +5755,69 @@ static s64 dir_entry_of_path(struct Proc *p, u64 path_va, u64 path_len_raw,
     return dir_entry_of_kpath(p, kpath, path_len_raw, e);
 }
 
-// The entry two or three argument registers name: (SYS_NAME_IS_PATH, path), or a
-// directory handle and one component. The name is checked before the handle.
-static s64 dir_entry_at(struct Proc *p, u64 dir_raw, u64 name_va, u64 name_len_raw,
-                        struct dir_entry *e) {
-    if (dir_raw == SYS_NAME_IS_PATH)
-        return dir_entry_of_path(p, name_va, name_len_raw, e);
-    if (sys_copy_component(name_va, name_len_raw, e->name) != 0)
-        return -(s64)T_E_INVAL;
-    // width: sys_copy_component refused a name past SYS_WALK_OPEN_NAME_MAX
-    e->name_len = (u32)name_len_raw;
+// The entry `e->name`, a component, of the directory `dir_raw` is a handle on.
+static s64 dir_entry_named(struct Proc *p, u64 dir_raw, struct dir_entry *e) {
     e->leaf  = KPATH_LEAF_NAME;
     e->slash = false;
     e->point = false;
-    e->dir   = sys_resolve_dir_wr(p, dir_raw);
-    return e->dir ? 0 : sys_no_dir(dir_raw);
+    return sys_dir_to_change(p, dir_raw, STALK_REMOVE, &e->dir, &e->point);
 }
 
-// The union a side stands in, or NULL: a path's own mount point, or the one a
-// directory handle was opened on.
-static const struct Spoor *entry_union(const struct dir_entry *e) {
-    if (e->point)                                    return e->dir;
-    return e->dir->union_snap ? e->dir->union_snap->point : NULL;
+// How two or three argument registers name an entry: (SYS_NAME_IS_PATH, path), or a directory
+// handle and one component. The text is the caller's memory; a kernel test gives its own.
+struct entry_name {
+    u64 dir_raw;
+    u64 va;
+    u64 len;
+#ifdef KERNEL_TESTS
+    const char *kname;
+#endif
+};
+
+#ifdef KERNEL_TESTS
+// Out of line, for `e` holds a name.
+__attribute__((noinline))
+static s64 dir_entry_of_kname(struct Proc *p, const struct entry_name *n, struct dir_entry *e) {
+    if (n->dir_raw == SYS_NAME_IS_PATH)              return dir_entry_of_kpath(p, n->kname, n->len, e);
+    if (!kname_is_component(n->kname, n->len))       return -(s64)T_E_INVAL;
+    for (u64 i = 0; i < n->len; i++) e->name[i] = n->kname[i];
+    e->name[n->len] = '\0';
+    e->name_len = (u32)n->len;
+    return dir_entry_named(p, n->dir_raw, e);
 }
+#endif
+
+// The name is checked before the handle.
+static s64 dir_entry_at(struct Proc *p, const struct entry_name *n, struct dir_entry *e) {
+#ifdef KERNEL_TESTS
+    if (n->kname)                                    return dir_entry_of_kname(p, n, e);
+#endif
+    if (n->dir_raw == SYS_NAME_IS_PATH)              return dir_entry_of_path(p, n->va, n->len, e);
+    s64 rc = sys_copy_name(n->va, n->len, e->name);
+    if (rc != 0)                                     return rc;
+    // width: sys_copy_name refused a name past SYS_WALK_OPEN_NAME_MAX
+    e->name_len = (u32)n->len;
+    return dir_entry_named(p, n->dir_raw, e);
+}
+
+// What an operation on an entry answers when a peer Thread has changed the mounts since the
+// entry was resolved, so that its union is gone or a rename's two directories are not of one
+// moment: resolve it again. No errno, and no answer of a call.
+#define ENTRY_AGAIN 1
 
 // The directory an operation on `e` acts on, ref-held (the caller clunks), or NULL
-// with *err a negative -T_E_*. In a union it is the member that HOLDS the name or,
-// with want_create, the first MCREATE member. `*dissolved`: `e` is a handle whose
-// union has dissolved, so it means its own member[0] (sys_union_dirfd_member).
+// with *err a negative -T_E_* or ENTRY_AGAIN. In a union it is the member that HOLDS the name or,
+// with want_create, the first MCREATE member.
 static struct Spoor *entry_dir(struct Proc *p, const struct dir_entry *e,
-                               bool want_create, s64 *err, bool *dissolved) {
-    *dissolved = false;
-    *err = 0;
-    if (e->point) {
-        int why = 0;
-        struct Spoor *m = want_create
-            ? stalk_union_create_member(p, e->dir, &why)
-            : stalk_union_member_holding(p, e->dir, e->name, &why);
-        if (!m) *err = why ? -(s64)why : -(s64)(want_create ? T_E_ACCES : T_E_NOENT);
-        return m;
-    }
-    struct Spoor *m = sys_union_dirfd_member(p, e->dir, e->name, want_create, err,
-                                             dissolved);
-    if (m || *err != 0)                              return m;
-    spoor_ref(e->dir);
-    return e->dir;
+                               bool want_create, s64 *err) {
+    if (!e->point)                                 { spoor_ref(e->dir); return e->dir; }
+    int why = 0;
+    struct Spoor *m = want_create
+        ? stalk_union_create_member(p, e->dir, &why)
+        : stalk_union_member_holding(p, e->dir, e->name, NULL, &why);
+    if (!m) *err = why == STALK_GONE ? ENTRY_AGAIN
+                 : why ? -(s64)why : -(s64)(want_create ? T_E_ACCES : T_E_NOENT);
+    return m;
 }
 
 // 0 when `dir` holds a directory by `e`'s name; else -T_E_NOTDIR, -T_E_NOENT, or
@@ -6241,31 +5831,33 @@ static s64 entry_is_dir(struct Proc *p, struct Spoor *dir, const struct dir_entr
     return (st.mode & T_S_IFMT) == T_S_IFDIR ? 0 : -(s64)T_E_NOTDIR;
 }
 
+// `edits`: the mount table's count before either was resolved.
 static s64 rename_entry(struct Proc *p, const struct dir_entry *from,
-                        const struct dir_entry *to) {
+                        const struct dir_entry *to, u32 edits) {
     if (from->leaf != KPATH_LEAF_NAME || to->leaf != KPATH_LEAF_NAME)
         return -(s64)T_E_BUSY;
 
-    // UM-8c F5 / UM-7 F3: a rename reaches the member that HOLDS the source and
-    // lands the destination in the SAME member when both sides name one LIVE union
-    // (Plan 9's within-member rename), else in the destination's own create member.
-    // A cross-member move then falls to spoor_rename_in_dirs's one-device guard
-    // (EXDEV). Once a handle's union has DISSOLVED it means its own member[0] --
-    // two handles on one point may hold different ones (shed r4 F2: taken while
-    // dissolved, the shortcut renamed into the source's member[0] a directory the
-    // caller never named for the destination).
-    bool same_union = spoor_same_mount_identity(entry_union(from), entry_union(to));
+    // UM-7 F3: a rename reaches the member that HOLDS the source and lands the
+    // destination in the SAME member when both sides name one union (Plan 9's
+    // within-member rename), else in the destination's own create member. A
+    // cross-member move then falls to spoor_rename_in_dirs's one-device guard (EXDEV).
     s64 err = 0;
-    bool from_dissolved = false, to_dissolved = false;
-    struct Spoor *od = entry_dir(p, from, false, &err, &from_dissolved);
-    if (!od)                                         return err;
-    struct Spoor *nd = od;
-    if (same_union && !from_dissolved) {
+    struct Spoor *od = entry_dir(p, from, false, &err), *nd = NULL;
+    if (od && from->point && to->point && spoor_same_mount_identity(from->dir, to->dir)) {
+        nd = od;
         spoor_ref(nd);
-    } else {
-        nd = entry_dir(p, to, true, &err, &to_dissolved);
-        if (!nd)                                   { spoor_clunk(od); return err; }
+    } else if (od) {
+        nd = entry_dir(p, to, true, &err);
     }
+    // One directory of the table before a peer Thread's change and one of the table after it
+    // are a move that neither table means, and a server moves between two members of a union
+    // without a word when both are its own.
+    if (territory_mount_edits(p->territory) != edits) {
+        spoor_clunk(nd);
+        spoor_clunk(od);
+        return ENTRY_AGAIN;
+    }
+    if (!nd)                                       { spoor_clunk(od); return err; }
 
     // An ending '/' on either path says the source is a directory. Two devices
     // answer EXDEV first (spoor_rename_in_dirs), so it is not asked there.
@@ -6278,35 +5870,46 @@ static s64 rename_entry(struct Proc *p, const struct dir_entry *from,
     return rc;
 }
 
-// The directories are held (#844) across the 9P ops, which may block.
+// The directories are held (#844) across the 9P ops, which may block. Each turn after the first
+// is a peer Thread's change of the mounts, and a death or a caught note ends them.
+static s64 rename_named(struct Proc *p, const struct entry_name *old, const struct entry_name *new) {
+    for (;;) {
+        const u32 edits = territory_mount_edits(p->territory);
+        struct dir_entry from, to;
+        s64 rc = dir_entry_at(p, old, &from);
+        if (rc != 0)                                 return rc;
+        rc = dir_entry_at(p, new, &to);
+        if (rc == 0) {
+            rc = rename_entry(p, &from, &to, edits);
+            spoor_clunk(to.dir);
+        } else if (territory_mount_edits(p->territory) != edits) {
+            rc = ENTRY_AGAIN;
+        }
+        spoor_clunk(from.dir);
+        if (rc != ENTRY_AGAIN)                       return rc;
+        if (stalk_call_ended())                      return -(s64)T_E_INTR;
+    }
+}
+
 static s64 sys_rename_in(struct Proc *p, u64 olddir_raw, u64 old_va, u64 old_len,
                          u64 newdir_raw, u64 new_va, u64 new_len) {
-    struct dir_entry from, to;
-    s64 rc = dir_entry_at(p, olddir_raw, old_va, old_len, &from);
-    if (rc != 0)                                     return rc;
-    rc = dir_entry_at(p, newdir_raw, new_va, new_len, &to);
-    if (rc == 0) {
-        rc = rename_entry(p, &from, &to);
-        spoor_clunk(to.dir);
-    }
-    spoor_clunk(from.dir);
-    return rc;
+    const struct entry_name old = { .dir_raw = olddir_raw, .va = old_va, .len = old_len };
+    const struct entry_name new = { .dir_raw = newdir_raw, .va = new_va, .len = new_len };
+    return rename_named(p, &old, &new);
 }
 
 #ifdef KERNEL_TESTS
-// SYS_RENAME with both sides whole paths, testable without a live EL0 thread.
+// SYS_RENAME with names from the kernel, testable without a live EL0 thread.
+s64 sys_rename_kname_for_proc(struct Proc *p, u64 olddir_raw, const char *old, u64 old_len,
+                              u64 newdir_raw, const char *new, u64 new_len) {
+    const struct entry_name from = { .dir_raw = olddir_raw, .kname = old, .len = old_len };
+    const struct entry_name to   = { .dir_raw = newdir_raw, .kname = new, .len = new_len };
+    return !p || !old || !new ? -(s64)T_E_INVAL : rename_named(p, &from, &to);
+}
+
 s64 sys_rename_kpath_for_proc(struct Proc *p, const char *old, u64 old_len,
                               const char *new, u64 new_len) {
-    struct dir_entry from, to;
-    s64 rc = dir_entry_of_kpath(p, old, old_len, &from);
-    if (rc != 0)                                     return rc;
-    rc = dir_entry_of_kpath(p, new, new_len, &to);
-    if (rc == 0) {
-        rc = rename_entry(p, &from, &to);
-        spoor_clunk(to.dir);
-    }
-    spoor_clunk(from.dir);
-    return rc;
+    return sys_rename_kname_for_proc(p, SYS_NAME_IS_PATH, old, old_len, SYS_NAME_IS_PATH, new, new_len);
 }
 #endif
 
@@ -6354,8 +5957,7 @@ static s64 unlink_entry(struct Proc *p, const struct dir_entry *e, u32 flags) {
     }
 
     s64 err = 0;
-    bool dissolved = false;
-    struct Spoor *dir = entry_dir(p, e, false, &err, &dissolved);
+    struct Spoor *dir = entry_dir(p, e, false, &err);
     if (!dir)                                        return err;
     s64 rc;
     if (e->slash && !rmdir) {
@@ -6370,25 +5972,33 @@ static s64 unlink_entry(struct Proc *p, const struct dir_entry *e, u32 flags) {
     return rc;
 }
 
+static s64 unlink_named(struct Proc *p, const struct entry_name *n, u32 flags) {
+    for (;;) {
+        struct dir_entry e;
+        s64 rc = dir_entry_at(p, n, &e);
+        if (rc != 0)                                 return rc;
+        rc = unlink_entry(p, &e, flags);
+        spoor_clunk(e.dir);
+        if (rc != ENTRY_AGAIN)                       return rc;
+        if (stalk_call_ended())                      return -(s64)T_E_INTR;
+    }
+}
+
 static s64 sys_unlink_in(struct Proc *p, u64 dir_raw, u64 name_va, u64 name_len,
                          u32 flags) {
-    struct dir_entry e;
-    s64 rc = dir_entry_at(p, dir_raw, name_va, name_len, &e);
-    if (rc != 0)                                     return rc;
-    rc = unlink_entry(p, &e, flags);
-    spoor_clunk(e.dir);
-    return rc;
+    const struct entry_name n = { .dir_raw = dir_raw, .va = name_va, .len = name_len };
+    return unlink_named(p, &n, flags);
 }
 
 #ifdef KERNEL_TESTS
-// SYS_UNLINK with a whole path, testable without a live EL0 thread.
+// SYS_UNLINK with a name from the kernel, testable without a live EL0 thread.
+s64 sys_unlink_kname_for_proc(struct Proc *p, u64 dir_raw, const char *name, u64 len, u32 flags) {
+    const struct entry_name n = { .dir_raw = dir_raw, .kname = name, .len = len };
+    return !p || !name ? -(s64)T_E_INVAL : unlink_named(p, &n, flags);
+}
+
 s64 sys_unlink_kpath_for_proc(struct Proc *p, const char *kpath, u64 klen, u32 flags) {
-    struct dir_entry e;
-    s64 rc = dir_entry_of_kpath(p, kpath, klen, &e);
-    if (rc != 0)                                     return rc;
-    rc = unlink_entry(p, &e, flags);
-    spoor_clunk(e.dir);
-    return rc;
+    return sys_unlink_kname_for_proc(p, SYS_NAME_IS_PATH, kpath, klen, flags);
 }
 #endif
 
@@ -8024,7 +7634,7 @@ static bool exec_map_vouched(struct Proc *p, const struct Spoor *sp) {
     if (!sp->dev->may_back_exec) return false;
     if (sp->qid.type & QTPOLL)   return false;        // see spoor_backs_mapping
     // A confined Proc runs the program it was given and no other code. What vouches for
-    // a file is a mount, and it has none but those it makes for itself.
+    // a file is a mount, and it can unmount and mount in its namespace as it likes.
     if (proc_confined(p)) return false;
     // THE REFINEMENT. Among Devs that may, a specific mount can still be marked
     // MNOEXEC by whoever composed the namespace.
@@ -10374,8 +9984,8 @@ int sys_mount_for_proc(struct Proc *p, hidx_t source_fd,
     // territory.c::mount handles: idempotency (no-op on duplicate), MREPL
     // (replace existing entry), the cycle, full-table and allocation refusals,
     // and the per-entry spoor_ref. It answers -3 for a cycle, -2 for a full
-    // table and -4 when its entries cannot be allocated; its -1 (a NULL or
-    // corrupt Spoor) cannot arise here.
+    // table, -4 when its entries cannot be allocated and -5 for a point that shows no
+    // mount on itself; its -1 (a NULL or corrupt Spoor) cannot arise here.
     // #844: source is REF-HELD (a borrow); mount() takes its own per-entry
     // ref, so release the borrow after.
     int rc = mount(p->territory, source, mountpoint, flags);
@@ -10383,6 +9993,7 @@ int sys_mount_for_proc(struct Proc *p, hidx_t source_fd,
     if (rc == -3)                                    return -T_E_LOOP;
     if (rc == -2)                                    return -T_E_NOSPC;
     if (rc == -4)                                    return -T_E_NOMEM;
+    if (rc == -5)                                    return -T_E_INVAL;
     return rc == 0 ? 0 : -1;
 }
 
@@ -11848,7 +11459,7 @@ static int sys_spawn_full_argv_with_perms_for_proc(
         const struct spawn_allowance *want_allowance,
         u32 pheno_flags, u32 debug_flags, const char *cwd,
         bool env_set, const char *env_block, u32 env_len,
-        struct MemoryAccount *account, bool root_set, struct Spoor *root,
+        struct MemoryAccount *account, bool root_set, struct Spoor *root, bool root_confined,
         const struct proc_birth_job *job) {
     if (!p)                                            return -1;
     if (!name)                                         return -1;
@@ -11996,7 +11607,7 @@ static int sys_spawn_full_argv_with_perms_for_proc(
         p, fds, fd_count, id && id->set ? id->principal_id : p->principal_id, eff_budget);
     const struct proc_birth birth = {
         .files = &files, .account = account, .held = held, .root_set = root_set, .root = root,
-        .job = job,
+        .confined = root_confined, .job = job,
     };
     int pid = rfork_spawn_under(rf, sys_spawn_full_argv_thunk, sa, cap_mask, &birth);
     if (pid < 0) {
@@ -12036,7 +11647,8 @@ static int sys_spawn_full_argv_with_perms_for_proc(
 // and leaves nothing to reap. `env_set` false: the child keeps rfork's copy. `account`
 // is what the SPAWN_EXT_ACCOUNT tail named, held by the caller across this call;
 // NULL: the spawner's. `root_set` is the SPAWN_EXT_ROOT tail: the child's root is
-// `root`, a directory the caller holds across this call, or NULL for none. `job` is the
+// `root`, a directory the caller holds across this call, or NULL for none; `root_confined`
+// confines a child that has one, and one without is confined in any case. `job` is the
 // SPAWN_EXT_JOB tail, NULL for the spawner's group; its terminal is judged here, by
 // SYS_TTY_SET_FG's rule, and its group when the child is linked. Every other refusal is -1.
 VISIBLE_IF_KERNEL_TESTS
@@ -12051,7 +11663,7 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
         u32 req_budget, u32 pheno_flags, u32 debug_flags,
         const char *cwd, u32 cwd_len, u32 req_threads,
         bool env_set, const char *env_block, u32 env_len,
-        struct MemoryAccount *account, bool root_set, struct Spoor *root,
+        struct MemoryAccount *account, bool root_set, struct Spoor *root, bool root_confined,
         const struct proc_birth_job *job) {
     if (!p)                                             return -1;
     // A child that starts a session is alone in it. Born to lead a group it could not start
@@ -12151,7 +11763,7 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
                                                       landed,
                                                       env_set, env_block, env_len,
                                                       account,
-                                                      root_set, root, job);
+                                                      root_set, root, root_confined, job);
     proc_stage_free(p, cwd_buf, cwd_room);
     return pid;
 }
@@ -12179,7 +11791,7 @@ int sys_spawn_full_argv_cwd_for_proc(struct Proc *p,
                                             req_budget, pheno_flags, debug_flags,
                                             cwd, cwd_len, req_threads,
                                             /*env_set=*/false, NULL, 0u, NULL,
-                                            /*root_set=*/false, NULL, NULL);
+                                            /*root_set=*/false, NULL, false, NULL);
 }
 
 // No cwd tail (the child inherits the spawner's cwd).
@@ -12541,7 +12153,9 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
         if (uaccess_copy_in(&root_ext, tail_va, sizeof(root_ext)) != 0)
             return -(s64)T_E_FAULT;
         if (root_ext.root_flags & ~SPAWN_ROOT_FLAGS_ALL) return -1; // the unknown-bits rule
-        if ((root_ext.root_flags & SPAWN_ROOT_NONE) && root_ext.root_fd != 0)
+        // "None" is confined already, and each state has one form.
+        if ((root_ext.root_flags & SPAWN_ROOT_NONE) &&
+            (root_ext.root_fd != 0 || root_ext.root_flags != SPAWN_ROOT_NONE))
             return -(s64)T_E_INVAL;
     }
 
@@ -12669,6 +12283,7 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
         env_set, env.at, env_ext.env_len, // SPAWN_EXT_ENV: false == inherit
         account,                          // SPAWN_EXT_ACCOUNT: NULL == the spawner's
         root_set, root,                   // SPAWN_EXT_ROOT: false == inherit
+        (root_ext.root_flags & SPAWN_ROOT_CONFINED) != 0,
         job_set ? &job : NULL);           // SPAWN_EXT_JOB: NULL == inherit
     if (tty) spoor_clunk(tty);
     if (root) spoor_clunk(root);
