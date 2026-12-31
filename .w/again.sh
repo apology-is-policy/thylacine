@@ -1,8 +1,12 @@
 #!/bin/bash
-# again.sh: the whole suite of the planted faults once more, with a round's own programs
-set -uo pipefail
-here=$PWD/.w T=$RUNNER_TEMP; cd "$T" || exit 1; mkdir -p t; cp "$here"/* t/; for x in walktest pagepaint; do zstd -q -d prog/$x.zst -o $x; chmod +x $x; done
-sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0; s=$(date +%s)
-bash t/plantedtest.sh "$T/pagepaint" "$T/planted" "$T/walktest" > plantedtest.out 2>&1; echo "$(tail -n 1 plantedtest.out), $(grep -c '^PLANTED ok' plantedtest.out) ok, $(( $(date +%s) - s ))s"
-grep -A9 'PLANTED RED' plantedtest.out | cut -c1-260 | head -n 60; grep -h 'does not answer' planted/*/*.out | head
-for f in planted/*/*.out; do echo "== $f"; tail -n 12 "$f" | cut -c1-300; done > raw.out; true
+# again.sh: the runs of runs.txt, six times each, with a round's own program
+set -uo pipefail; here=$PWD/.w T=$RUNNER_TEMP; cd "$T" || exit 1; mkdir -p t r; cp "$here"/* t/; zstd -q -d prog/boosty.zst -o boosty; chmod +x boosty
+sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0 kernel.yama.ptrace_scope=0
+python3 - <<'PY'
+import pathlib
+p = pathlib.Path('t/windowtest.sh'); s = p.read_text(); mark = '[ -z "${ONLY:-}" ] || names='
+assert s.count(mark) == 1; p.write_text(s.replace(mark, pathlib.Path('t/runs.txt').read_text() + mark))
+PY
+export T ONLY="words-near words-pruned words-far words-killed"
+for i in 1 2 3 4 5 6; do bash "$T/t/windowtest.sh" "$T/boosty" /bin/false "$T/r/$i" > "$T/r-$i.out" 2>&1; echo "== $i: $(tail -n 1 "$T/r-$i.out")"; grep -E '^WINDOW' "$T/r-$i.out" | grep words; for n in $ONLY; do echo "-- $n rc $(cat "$T/r/$i/$n.rc")"; grep -E '^paper: (count|waited)|1 paper' "$T/r/$i/$n.out" "$T/r/$i/$n.err" | cut -c1-330; done; done
+tail -n 40 r/1/words-pruned.out; true

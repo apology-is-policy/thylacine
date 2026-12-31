@@ -1,0 +1,88 @@
+# --- typed words and a page that is put aside
+run words-near "$evil/sleeper?one" <<STEPS
+title one at 0 says -
+click 100 75
+type abc
+title one at 0 says abc
+still
+count
+key 38 12 2
+type $evil/second.html
+key 28 13 0
+title the second page
+still
+count
+key 105 0 4
+title one at 0 says abc
+STEPS
+run words-pruned "$evil/sleeper?one" <<STEPS
+title one at 0 says -
+click 100 75
+type abc
+title one at 0 says abc
+still
+key 38 12 2
+type $evil/sleeper?two
+key 28 13 0
+title two at 0 says -
+still
+key 38 12 2
+type $evil/sleeper?three
+key 28 13 0
+title three at 0 says -
+still
+key 38 12 2
+type $evil/sleeper?four
+key 28 13 0
+title four at 0 says -
+still
+key 38 12 2
+type $evil/sleeper?five
+key 28 13 0
+title five at 0 says -
+still
+count
+key 105 0 4
+title four at 0 says -
+still
+key 105 0 4
+title three at 0 says -
+still
+key 105 0 4
+title two at 0 says -
+still
+key 105 0 4
+title one at 0 says abc
+STEPS
+run words-far "$evil/sleeper?one" <<STEPS
+title one at 0 says -
+click 100 75
+type abc
+title one at 0 says abc
+still
+count
+key 38 12 2
+type $bank/second.html
+key 28 13 0
+title the second page
+still
+count
+key 105 0 4
+title one at 0 says abc
+STEPS
+run words-killed "$evil/sleeper?one" <<STEPS
+title one at 0 says -
+click 100 75
+type abc
+title one at 0 says abc
+still
+key 38 12 2
+type $evil/second.html
+key 28 13 0
+title the second page
+still
+sh kill -9 \$PAGE
+sleep 1000
+key 105 0 4
+title one at 0 says abc
+STEPS
