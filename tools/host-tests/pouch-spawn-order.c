@@ -49,7 +49,7 @@ static int got_group; static char got_probe[64];
 #define NO_ROOT (-1)
 #define UNASKED (-2)
 #define DIRECTORY 700
-static int got_root; static unsigned long long got_caps;
+static int got_root, got_confined, confine; static unsigned long long got_caps;
 /* The account tail: the caller's number, -1 without a tail; the account of that number was made
  * as the ACCOUNT_BORN-th. */
 #define ACCOUNT 701
@@ -137,11 +137,12 @@ static long mock_syscall1(long number, long arg) {
     }
     if (sa->ext_flags & 1u << 4) {
         struct pouch_spawn_ext_root r; memcpy(&r, tail, sizeof r); tail += sizeof r;
-        if (r.root_flags & ~1u) return -1;
-        if (sa->ext_flags & 1u || (r.root_flags && r.root_fd)) return -EINVAL;
-        got_root = r.root_flags ? NO_ROOT : (int)r.root_fd;
-        if (!r.root_flags && (r.root_fd >= 256 || !handles[r.root_fd])) return -EBADF;
-        if (!r.root_flags && handles[r.root_fd] != DIRECTORY) return -ENOTDIR;
+        const int none = r.root_flags & 1u;
+        if (r.root_flags & ~3u) return -1;
+        if (sa->ext_flags & 1u || (none && (r.root_fd || r.root_flags != 1u))) return -EINVAL;
+        got_root = none ? NO_ROOT : (int)r.root_fd; got_confined = !!(r.root_flags & 2u);
+        if (!none && (r.root_fd >= 256 || !handles[r.root_fd])) return -EBADF;
+        if (!none && handles[r.root_fd] != DIRECTORY) return -ENOTDIR;
     }
     if (sa->ext_flags & 1u << 5) {
         struct pouch_spawn_ext_job j; memcpy(&j, tail, sizeof j); got_group = (int)j.pgid;
@@ -173,6 +174,7 @@ static long mock_syscall1(long number, long arg) {
 #undef posix_spawnp
 #undef posix_spawn
 #include "setroot-under-test.c"
+#include "setconfinedroot-under-test.c"
 #include "setcaps-under-test.c"
 #include "setaccount-under-test.c"
 #undef stat
@@ -204,7 +206,7 @@ static void reset(void) {
     got_name[0] = got_cwd[0] = got_open[0] = found[0] = 0; search_path = NULL;
     memset(got_env, 0, sizeof got_env);
     got_group = -1; got_probe[0] = 0;
-    got_root = UNASKED; got_caps = 0; handles[9] = DIRECTORY; got_account = -1; got_incarnation = 0; handles[10] = ACCOUNT;
+    got_root = UNASKED; got_confined = confine = 0; got_caps = 0; handles[9] = DIRECTORY; got_account = -1; got_incarnation = 0; handles[10] = ACCOUNT;
 }
 static void check(const char *name, int want, int stdout_object, int want_opens) {
     int before[256], before_flags[256]; memcpy(before, handles, sizeof before);
@@ -253,7 +255,8 @@ static void check_attr(const char *name, int search, const char *prog, int flags
            name, r, calls, got_group, got_cwd, got_env, got_probe);
     fails += !ok;
 }
-/* `root` and `caps`: what is asked of the setters, UNASKED and NULL for nothing. */
+/* `root` and `caps`: what is asked of the setters, UNASKED and NULL for nothing. With
+ * `confine` the root is asked for with confinement. */
 static void check_root(const char *name, int search, const char *prog, int flags, int root,
                        const unsigned long long *caps, int want, int sent, int group) {
     int before[256]; memcpy(before, handles, sizeof before);
@@ -262,18 +265,18 @@ static void check_root(const char *name, int search, const char *prog, int flags
         posix_spawnattr_t attr = { .__flags = flags, .__pgrp = group > 0 ? group : 0 };
         int set = 0;
         if (first && caps) set |= posix_spawnattr_setcaps_np(&attr, *caps);
-        if (root != UNASKED) set |= posix_spawnattr_setroot_np(&attr, root);
+        if (root != UNASKED) set |= (confine ? posix_spawnattr_setconfinedroot_np : posix_spawnattr_setroot_np)(&attr, root);
         if (!first && caps) set |= posix_spawnattr_setcaps_np(&attr, *caps);
         pid_t pid = -123;
         char *argv[] = { "child", NULL }, *envp[] = { "K=v", NULL };
-        got_root = UNASKED; got_group = -1; got_caps = 0; calls = opens = 0;
+        got_root = UNASKED; got_confined = 0; got_group = -1; got_caps = 0; calls = opens = 0;
         int r = (search ? pouch_spawnp_under_test : pouch_spawn_under_test)(&pid, prog, &fa, &attr, argv, envp);
         int ok = !set && attr.__flags == flags && r == want && calls == sent && pid == (want ? -123 : 42) &&
             !memcmp(before, handles, sizeof before) && (sent || !opens);
-        if (sent) ok &= got_root == root && got_group == group && got_caps == (caps ? *caps : ~0ULL) &&
+        if (sent) ok &= got_root == root && got_confined == confine && got_group == group && got_caps == (caps ? *caps : ~0ULL) &&
             !strcmp(got_env, "K=v");
-        printf("%s %s: result=%d spawn=%d opens=%d root=%d group=%d caps=%llx\n", ok ? "PASS" : "FAIL",
-               name, r, calls, opens, got_root, got_group, got_caps);
+        printf("%s %s: result=%d spawn=%d opens=%d root=%d confined=%d group=%d caps=%llx\n", ok ? "PASS" : "FAIL",
+               name, r, calls, opens, got_root, got_confined, got_group, got_caps);
         fails += !ok;
     }
 }
@@ -476,6 +479,38 @@ int main(void) {
         int r = posix_spawnattr_setroot_np(&attr, -2);
         int ok = r == EBADF && !attr.__more && !attr.__root;
         printf("%s no-number-of-a-root: result=%d\n", ok ? "PASS" : "FAIL", r); fails += !ok;
+    }
+    reset(); confine = 1; check_root("a-confined-root", 0, "/child", 0, 9, NULL, 0, 1, -1);
+    reset(); confine = 1; check_root("a-confined-root-and-no-caps", 0, "/child", 0, 9, &none, 0, 1, -1);
+    reset(); confine = 1; handles[0] = DIRECTORY; check_root("number-0-is-a-confined-root-too", 0, "/child", 0, 0, NULL, 0, 1, -1);
+    reset(); confine = 1; check_root("a-confined-root-and-group", 0, "/child", POSIX_SPAWN_SETPGROUP, 9, &some, 0, 1, LIVE_GROUP);
+    reset(); confine = 1; path_action(FDOP_OPEN, 1, "f"); path_action(FDOP_CHDIR, -1, "/a");
+    check_root("a-directory-beside-a-confined-root", 0, "/child", 0, 9, NULL, EINVAL, 0, -1);
+    reset(); confine = 1; path_action(FDOP_OPEN, 1, "f");
+    check_root("a-confined-root-that-is-not-there", 0, "/child", 0, 3, NULL, EBADF, 0, -1);
+    reset(); confine = 1; check_root("a-confined-root-that-is-no-directory", 0, "/child", 0, 8, NULL, ENOTDIR, 1, -1);
+    /* Of the two setters the last one counts, and one that refuses leaves what was asked. */
+    for (int last = 0; last < 5; last++) {
+        static const struct { const char *name; int then, confined, r, root, want; } two[] = {
+            { "confined-and-then-not", 9, 0, 0, 9, 0 }, { "confined-and-then-none", NO_ROOT, 0, 0, NO_ROOT, 0 },
+            { "confined-and-then-another", 11, 1, 0, 11, 1 }, { "confined-and-then-none-of-it", NO_ROOT, 1, EINVAL, 9, 1 },
+            { "confined-and-then-no-number", -2, 0, EBADF, 9, 1 } };
+        reset(); handles[11] = DIRECTORY;
+        posix_spawn_file_actions_t fa = { .__actions = head };
+        posix_spawnattr_t attr = { 0 };
+        int first = posix_spawnattr_setconfinedroot_np(&attr, 9);
+        int r = (two[last].confined ? posix_spawnattr_setconfinedroot_np : posix_spawnattr_setroot_np)(&attr, two[last].then);
+        pid_t pid = -123;
+        char *argv[] = { "child", NULL }, *envp[] = { NULL };
+        int s = pouch_spawn_under_test(&pid, "/child", &fa, &attr, argv, envp);
+        int ok = !first && r == two[last].r && !s && calls == 1 && got_root == two[last].root && got_confined == two[last].want;
+        printf("%s %s: result=%d root=%d confined=%d\n", ok ? "PASS" : "FAIL", two[last].name, r, got_root, got_confined); fails += !ok;
+    }
+    {
+        posix_spawnattr_t attr = { 0 };
+        int r = posix_spawnattr_setconfinedroot_np(&attr, -1);
+        int ok = r == EINVAL && !attr.__more && !attr.__root;
+        printf("%s no-root-is-no-confined-root: result=%d\n", ok ? "PASS" : "FAIL", r); fails += !ok;
     }
     reset(); check_account("an-account", 0, "/child", 0, 10, ACCOUNT_BORN, UNASKED, 0, 1);
     /* An account is no stream: the child gets another one at 0, or there is a hole. */

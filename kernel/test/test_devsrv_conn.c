@@ -2645,7 +2645,11 @@ static void test_private_service_admission(void) {
     struct ProcServiceIdentity id;
     TEST_ASSERT(proc_service_identity_snapshot(client, &id), "actual client values");
     struct SrvConnectAdmission a;
-    u64 freed = srvconn_total_freed();
+    struct ProcServiceIdentity shut = id;
+    shut.confined = true;
+    u64 freed = srvconn_total_freed(), made = srvconn_total_created();
+    TEST_EXPECT_EQ(devsrv_service_prepare(&target, &shut, &a), -T_E_ACCES, "a confined Proc starts no session by a ring either");
+    TEST_EXPECT_EQ(srvconn_total_created(), made, "and none is made for it");
     TEST_EXPECT_EQ(devsrv_service_prepare(&target, &id, &a), 0, "prepare without peer");
     TEST_EXPECT_EQ(srv_backlog_depth(svc), 0, "prepare is invisible to server");
     TEST_ASSERT(a.conn->peer_stripes == client->stripes && a.conn->peer_pid == client->pid,
