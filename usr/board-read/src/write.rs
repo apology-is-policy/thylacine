@@ -5,7 +5,7 @@
 //! the first write everything is read and compared, the slot has been good for half a minute, the card's server says that nothing
 //! had to be repeated, and the Warden has asked the slot's owner anew. Whether the bytes stay without power, only the Mac can say.
 
-use crate::{alone, ends, hears, mix, Card, Others, Seen, Until, Watched, Word, World, LEAST, PARTS, READING, READ_ONLY, SECOND, SECTOR, STARTING, THERE};
+use crate::{alone, ends, hears, mix, Card, Heard, Others, Seen, Until, Watched, Word, World, LEAST, PARTS, READING, READ_ONLY, SECOND, SECTOR, STARTING, THERE};
 
 #[cfg(test)]
 mod tests;
@@ -112,20 +112,32 @@ impl List {
             let (from, to) = (p.at.max(sector * S), (p.at + p.len).min((sector + 1) * S));
             if from < to {
                 let part = (from - sector * S) as usize..(to - sector * S) as usize;
-                b[part.clone()].copy_from_slice(&self.new(sector, k)[part]);
+                b[part.clone()].copy_from_slice(&self.payload(sector, k)[part]);
             }
         }
         b
     }
 
+    /// Whether each write shows in each of its sectors: none leaves one as it was at some time before. One byte alone may do that, and then
+    /// neither this program nor the Mac could say whether the write was there.
+    fn tells(&self) -> bool {
+        self.all().iter().enumerate().all(|(k, p)| {
+            (p.at / S..(p.at + p.len).div_ceil(S)).all(|s| {
+                let changes = |p: &Place| p.at < (s + 1) * S && p.at + p.len > s * S;
+                let now = self.sector(s, k + 1);
+                (0..=k).filter(|&done| done == 0 || changes(&self.all()[done - 1])).all(|done| self.sector(s, done) != now)
+            })
+        })
+    }
+
     /// What write `k` has for a sector of which it writes something.
-    fn new(&self, sector: u64, k: usize) -> [u8; SECTOR] {
+    fn payload(&self, sector: u64, k: usize) -> [u8; SECTOR] {
         bytes(|i| self.plan.word(k as u64, sector, i))
     }
 
     /// The bytes that write `k` has for this place, which lies within its own.
     fn fill(&self, k: usize, at: u64, into: &mut [u8]) {
-        each_sector(at, into, |sector, from, part| part.copy_from_slice(&self.new(sector, k)[from..from + part.len()]));
+        each_sector(at, into, |sector, from, part| part.copy_from_slice(&self.payload(sector, k)[from..from + part.len()]));
     }
 
     /// The first byte of `got` that is not what lies at `at` behind the first `done` writes.
@@ -200,7 +212,7 @@ impl Way {
         let next = self.next(list).ok_or(No::Refused)?;
         let mut same = (write, at, bytes.len() as u64) == (self.write, next.at, next.len);
         if same {
-            each_sector(at, bytes, |sector, from, part| same &= list.new(sector, write)[from..from + part.len()] == *part);
+            each_sector(at, bytes, |sector, from, part| same &= list.payload(sector, write)[from..from + part.len()] == *part);
         }
         if !same {
             return Err(No::Refused);
@@ -284,6 +296,9 @@ enum Far {
 }
 
 fn all(list: &List, room: &mut [u8], w: &mut impl Hand, seen: &mut Watched, far: &mut Far) -> Option<()> {
+    if !list.tells() {
+        void!(w, "two writes of this image's plan leave the same bytes. It is no plan.");
+    }
     let mut until = timely!(w, Until::new(w, STARTING));
     if !w.start() {
         void!(w, "the Warden cannot be started.");
@@ -426,6 +441,12 @@ fn clean(until: &mut Until, w: &mut impl Hand) -> Option<()> {
 
 /// The Warden asks the slot's owner anew, and what it says to that is the leave.
 fn leave(until: &mut Until, w: &mut impl Hand) -> Option<()> {
+    // Whatever is there already is no answer to this question.
+    match w.hear(&mut [0; 16]) {
+        Heard::Nothing => {}
+        Heard::End => void!(w, "{}", MAY.none),
+        _ => void!(w, "{}", MAY.other),
+    }
     timely!(w, until.next(w, LEAVE));
     if !w.ask() {
         void!(w, "the Warden cannot be asked.");

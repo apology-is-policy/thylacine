@@ -26,6 +26,10 @@ BESIDE, PIECE = 8, 64 * 1024
 LINE = re.compile(rb"new=([0-9a-f]{16}) salt=([0-9a-f]{16}) 2=([1-9][0-9]{0,9}) 3=([1-9][0-9]{0,9})\n")
 
 
+class Alike(ValueError):
+    """A write leaves a sector as it was at some time before, so nobody could see it there. One of 64 plans has that, where a write has one byte of a sector."""
+
+
 def word(new: int, write: int, sector: int, i: int) -> int:
     return mix((mix((mix((mix((new + 3) & ALL) + write) & ALL) + sector) & ALL) + i) & ALL)
 
@@ -67,7 +71,10 @@ def states(salt: int, new: int, n: int) -> dict[int, list[tuple[int, bytes]]]:
     for k, (at, length) in enumerate(writes(new, n)):
         for s in covered(at, length, 0, n):
             row = out.setdefault(s, [(-1, reads.sector(salt, 3, s))])
-            row.append((k, laid(row[-1][1], new, s, k, at, length)))
+            now = laid(row[-1][1], new, s, k, at, length)
+            if any(now == b for _, b in row):
+                raise Alike(f"write {k + 1} leaves sector {s} as it was before: this is no plan")
+            row.append((k, now))
     return out
 
 
@@ -86,6 +93,7 @@ def make(card: pathlib.Path, written: pathlib.Path, salt: int, new: int, mib: in
     line = f"new={new:016x} " + reads.make(card, written, salt, mib, boot, first_mib, system_mib)
     try:
         _, _, system, pool = told(line.encode())
+        states(salt, new, pool)
         first = mib * MIB // SECTOR - pool
         with card.open("r+b") as f:
             for number in reads.sectors(salt, 3, pool):
@@ -137,13 +145,13 @@ def judge(read, size: int, pool_at: int, line: bytes, same) -> tuple[bool, list[
     if foreign or strange:
         return False, said
     if all(have[s] == row[-1][0] for s, row in rows.items()):
-        return True, [f"all {len(writes(new, n))} writes are there, and nothing else has changed"]
+        return True, [f"each sector is as all {len(writes(new, n))} writes leave it in the end, and nothing else has changed. A write that a later one covers does not show here"]
     # The first write of which something is missing: all before it are there. Nothing behind it may be.
     missing = {s: next(k for k, _ in row if k > have[s]) for s, row in rows.items() if have[s] != row[-1][0]}
     first = min(missing.values())
     late = sorted({have[s] for s in rows if have[s] is not None and have[s] > first})
     part = sum(1 for s, row in rows.items() if have[s] == first)
-    said.append(f"writes 1 to {first} are there" if first else "no write is there whole")
+    said.append(f"writes 1 to {first} are there, as far as no later one covers them" if first else "no write is there whole")
     said.append(f"of write {first + 1} there are {part} of {len(covered(*writes(new, n)[first], 0, n))} sectors")
     if late:
         said.append(f"AND OF LATER ONES: {[k + 1 for k in late]}")
@@ -159,7 +167,7 @@ def compare(before: pathlib.Path, after: pathlib.Path, written: pathlib.Path) ->
         good, said = judge(lambda at, n: b[at:at + n], size, size - told(line)[3] * SECTOR, line, lambda at, n, got: a[at:at + n] == got)
     for what in said:
         print(what)
-    print("THE CARD HAS WHAT WAS WRITTEN" if good else "THE CARD HAS NOT WHAT THE WHOLE LIST LEAVES")
+    print("THE CARD HAS THE FINAL BYTES OF THE WHOLE LIST" if good else "THE CARD HAS NOT WHAT THE WHOLE LIST LEAVES")
     return good
 
 
@@ -184,8 +192,15 @@ def main() -> int:
         for given in (a.salt, a.new):
             if given is not None and not re.fullmatch("[0-9a-f]{16}", given):
                 p.error("a salt has 16 hex digits")
-        salt, new = (int(given, 16) if given else int.from_bytes(os.urandom(8), "big") for given in (a.salt, a.new))
-        print(f"{a.card}: {a.mib} MiB. {a.written}: {make(a.card, a.written, salt, new, a.mib, a.boot, a.first_mib, a.system_mib)}", end="")
+        while True:
+            salt, new = (int(given, 16) if given else int.from_bytes(os.urandom(8), "big") for given in (a.salt, a.new))
+            try:
+                line = make(a.card, a.written, salt, new, a.mib, a.boot, a.first_mib, a.system_mib)
+                break
+            except Alike:
+                if a.salt and a.new:
+                    raise
+        print(f"{a.card}: {a.mib} MiB. {a.written}: {line}", end="")
     except (OSError, ValueError) as e:
         sys.exit(f"FAIL: {e}")
     return 0

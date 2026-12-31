@@ -1,5 +1,4 @@
 use super::*;
-use crate::Heard;
 use core::fmt::Arguments;
 use std::{collections::HashMap, collections::VecDeque, format, fs::File, os::unix::fs::FileExt, string::String, string::ToString, vec, vec::Vec};
 
@@ -310,18 +309,31 @@ fn a_sector_says_which_write_it_had_last() {
     for s in [0, 1, 7, 8, 2051, 4099, (3 << 20) - 1] {
         assert!(seen.insert(list.sector(s, 0)));
         for k in 0..list.n {
-            assert!(seen.insert(list.new(s, k)), "{s} {k}");
+            assert!(seen.insert(list.payload(s, k)), "{s} {k}");
         }
     }
     // Written in part: the rest stays, and a later part lies over an earlier one.
     let (old, then) = (list.sector(0, 0), list.sector(0, 5));
-    assert_eq!(list.sector(0, 1), list.new(0, 0));
-    assert_eq!(then[..100], list.new(0, 0)[..100]);
-    assert_eq!((&then[100..511], then[511]), (&list.new(0, 3)[100..511], list.new(0, 4)[511]));
+    assert_eq!(list.sector(0, 1), list.payload(0, 0));
+    assert_eq!(then[..100], list.payload(0, 0)[..100]);
+    assert_eq!((&then[100..511], then[511]), (&list.payload(0, 3)[100..511], list.payload(0, 4)[511]));
     assert_ne!(old, then);
     let last = (3 << 20) - 1;
     let end = list.sector(last, 9);
-    assert_eq!((&end[..412], &end[412..]), (&list.new(last, 1)[..412], &list.new(last, 8)[412..]));
+    assert_eq!((&end[..412], &end[412..]), (&list.payload(last, 1)[..412], &list.payload(last, 8)[412..]));
+    assert!(list.tells());
+}
+
+/// Writes 4 and 5 of this one have the same byte for the end of sector 0 (Astra found it).
+#[test]
+fn a_plan_whose_writes_cannot_be_told_apart_is_none() {
+    let plan = Plan { card: Card { salt: 1, sectors: [LEAST, LEAST] }, new: 0xf0 };
+    let list = List::new(plan);
+    assert_eq!((list.sector(0, 4), list.sector(0, 4)[511]), (list.sector(0, 5), 118));
+    assert!(!list.tells());
+    let mut w = Made { sizes: plan.card.sectors.map(|n| n * S), ..made() };
+    assert!(!once(Some(plan), &mut vec![0; 2 * CHUNK], &mut w));
+    assert_eq!((w.log, w.said[1].as_str(), w.said[2].as_str()), (vec![], "two writes of this image's plan leave the same bytes. It is no plan.", NOTHING));
 }
 
 /// The one function that writes takes the next piece of the list and nothing else.
@@ -372,7 +384,8 @@ fn nothing_is_written_when_something_is_wrong_before() {
         (Made { says: [None].into(), ..made() }, "the Warden has no card for us."),
         (Made { says: [Some(&b"STAYING\nW"[..])].into(), ..made() }, "the Warden says something else than that there is a card."),
         (Made { says: [Some(&b"STAYING\n"[..]), None].into(), ..made() }, "the Warden gives no leave to write."),
-        (Made { says: [Some(&b"STAYING\n"[..]), Some(b"WRITE\n"), None].into(), after: 0, ..made() }, "ok"),
+        (Made { says: [Some(&b"STAYING\n"[..]), Some(b"WRITE\n"), None].into(), after: 0, ..made() }, "the Warden says something else than a leave to write."),
+        (Made { says: [Some(&b"STAYING\n"[..]), Some(b"WRITE\n")].into(), leave: vec![None], after: 0, ..made() }, "the Warden says something else than a leave to write."),
         (Made { to_write: 0, ..made() }, "partition 2 opened for writing has to answer 30, and answers 0."),
         (Made { sizes: [made().sizes[0], made().sizes[1] - S], ..made() }, "partition 3 has Some(1610612224) bytes, and should have 1610612736."),
         (Made { sizes: [made().sizes[0] + S, made().sizes[1]], ..made() }, "partition 2 has Some(4197376) bytes, and should have 4196864."),
@@ -397,18 +410,10 @@ fn nothing_is_written_when_something_is_wrong_before() {
         (leave(&[Some(b"WRITE\n"), Some(b"W"), None]), "the Warden says something else than a leave to write."),
         (Made { after: LEAVE + SECOND / 5, ..made() }, "it takes too long."),
     ] {
-        let (said, w) = match why {
-            // It said so before it was asked: that is none.
-            "ok" => {
-                let (said, _, w) = not(w);
-                assert_eq!(said, "the Warden says something else than a leave to write.", "{:?}", w.said);
-                continue;
-            }
-            _ => {
-                let (said, _, w) = not(w);
-                (said, w)
-            }
-        };
+        // What it said before the question is none, and then nobody asks.
+        let early = w.says.len() > 1;
+        let (said, _, w) = not(w);
+        assert!(!early || w.asked.is_none(), "{:?}", w.said);
         assert_eq!((said.as_str(), w.writes.len(), w.log.contains(&"flush")), (why, 0, false), "{:?}", w.said);
     }
     let (good, w) = run(Made { after: LEAVE - SECOND / 2, health: Some(b"repeated=0 failed=0 held-back=0 khz=25000 lines=4\n"), leave: vec![Some(b"WR"), Some(b""), Some(b"ITE\n"), Some(b""), None], ..made() });
@@ -422,7 +427,7 @@ fn the_slot_has_stood_for_a_while() {
         let (good, w) = run(Made { takes, ..made() });
         assert!(good, "{:?}", w.said);
         let said = w.said.iter().find(|s| s.starts_with("the old bytes are all there")).unwrap();
-        let n: usize = said.split(' ').nth(12).unwrap().parse().unwrap();
+        let n: usize = said.split(' ').nth(11).unwrap().parse().unwrap();
         assert!(times.contains(&n), "{said}");
         assert!(w.asked.unwrap() >= 7 * SECOND + STANDING);
     }
@@ -466,7 +471,7 @@ fn what_goes_wrong_among_the_writes_is_the_end_of_them() {
     let (said, verdict, _) = not(Made { lost: |k| k == 1, ..made() });
     assert_eq!((said, verdict), ("partition 3, byte 100: it is not what has to be there behind 3 write(s).".into(), answered(3, "no other")));
     let (said, verdict, _) = not(Made { lost: |k| k == calls(9) + 5, ..made() });
-    assert_eq!((said, verdict), (format!("partition 3, byte {}: it is not what has to be there behind {n} write(s).", 32 * S), answered(n, "no other")));
+    assert_eq!((said, verdict), (format!("partition 3, byte {}: it is not what has to be there behind {n} write(s).", 16 * S), answered(n, "no other")));
     let (said, _, _) = not(Made { lost: |_| true, ..made() });
     assert_eq!(said, "partition 3, byte 100: it is not what has to be there behind 3 write(s).");
     // The rest of a sector is not kept.

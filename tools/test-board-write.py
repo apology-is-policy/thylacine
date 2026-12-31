@@ -23,7 +23,7 @@ import hostc  # noqa: E402
 
 SOURCE, TOOLS = hostc.ROOT / "usr/board-read/src", hostc.ROOT / "tools"
 MAKER, READS = TOOLS / "board-write-card.py", TOOLS / "board-read-card.py"
-TESTS = 10
+TESTS = 11
 # Where a start on an image ends: the number of the call that fails, with a + when the card has its bytes all the same.
 STOPS = ("right", "1", "1+", "7", "7+", "40", "60+")
 FAULTS = dict(
@@ -34,13 +34,13 @@ FAULTS = dict(
     the_same_bytes_for_each_write=("self.plan.word(k as u64, sector, i)", "self.plan.word(0, sector, i)"),
     the_same_bytes_for_each_sector=(".wrapping_add(sector)", ".wrapping_add(0 * sector)"),
     the_old_bytes_again=("mix(self.new.wrapping_add(PARTS[POOL] as u64))", "mix(self.card.salt.wrapping_add(PARTS[POOL] as u64))"),
-    the_rest_of_a_sector_is_not_kept=("b[part.clone()].copy_from_slice(&self.new(sector, k)[part]);", "let _ = &part; b = self.new(sector, k);"),
+    the_rest_of_a_sector_is_not_kept=("b[part.clone()].copy_from_slice(&self.payload(sector, k)[part]);", "let _ = &part; b = self.payload(sector, k);"),
     not_behind_the_last=("self.all()[..done]", "self.all()[..done.min(self.n - 1)]"),
     nothing_beside=("pub const BESIDE: u64 = 8;", "pub const BESIDE: u64 = 0;"),
     any_number=("(write, at, bytes.len() as u64) == (self.write, next.at, next.len)", "(at, bytes.len() as u64) == (next.at, next.len)"),
     any_place=("(write, at, bytes.len() as u64) == (self.write, next.at, next.len)", "(write, bytes.len() as u64) == (self.write, next.len)"),
     any_length=("(write, at, bytes.len() as u64) == (self.write, next.at, next.len)", "(write, at) == (self.write, next.at)"),
-    any_bytes=("same &= list.new(sector, write)[from..from + part.len()] == *part", "let _ = (sector, from, part)"),
+    any_bytes=("same &= list.payload(sector, write)[from..from + part.len()] == *part", "let _ = (sector, from, part)"),
     a_short_write_is_whole=("n if n == bytes.len() as i64 => {}", "n if n > 0 => {}"),
     a_failed_write_is_done=("            n => return Err(No::Failed(n)),\n", "            _ => {}\n"),
     the_same_piece_for_ever=("        self.done += next.len;\n        if self.done ==", "        self.done += next.len;\n        if next.len ==", ),
@@ -53,6 +53,10 @@ FAULTS = dict(
     health_is_not_asked=("        clean(&mut until, w)?;\n", ""),
     health_is_not_believed=("    if !good {\n", "    if false {\n"),
     health_with_a_beginning=("matches!(said, Some(", "matches!(said.map(|t| &t[..t.len().min(50)]), Some("),
+    two_writes_alike=("    if !list.tells() {\n", "    if false {\n"),
+    only_the_old_bytes_are_unlike=("(0..=k).filter(", "(0..=0).filter("),
+    a_word_before_the_question=("        _ => void!(w, \"{}\", MAY.other),\n", "        _ => {}\n"),
+    an_end_before_the_question=("        Heard::End => void!(w, \"{}\", MAY.none),\n", "        Heard::End => {}\n"),
     no_leave=("        leave(&mut until, w)?;\n", ""),
     a_leave_that_was_there=("    hears(&MAY, true, until, w)?;\n", "    let _ = hears(&MAY, true, until, w);\n"),
     a_leave_without_an_end=("    hears(&MAY, true, until, w)?;\n", "    hears(&MAY, false, until, w)?;\n"),
@@ -83,6 +87,7 @@ JUDGE = dict(
     a_strange_sector_is_one=("if foreign or strange:", "if foreign:"),
     the_last_state_only=("next((k for k, b in reversed(row) if b == got), None)", "row[-1][0]"),
     later_ones_are_not_told=("    if late:\n", "    if False:\n"),
+    two_writes_alike_for_the_mac=("            if any(now == b for _, b in row):\n", "            if False:\n"),
     another_list=("(511, 2), (7 * SECTOR", "(511, 3), (7 * SECTOR"),
     nothing_beside=("BESIDE, PIECE = 8,", "BESIDE, PIECE = 7,"),
 )
@@ -147,7 +152,7 @@ def judged(tool, cards: pathlib.Path) -> str:
             return tool.judge(read, size, begin, line, same)
 
     good, said = look("right")
-    if not good or said != [f"all {len(listed)} writes are there, and nothing else has changed"]:
+    if not good or len(said) != 1 or not said[0].startswith(f"each sector is as all {len(listed)} writes leave it in the end, and nothing else has changed. "):
         bad.append(f"right: {said}")
     for stop in STOPS[1:]:
         call, does = int(stop.strip("+")), stop.endswith("+")
@@ -177,6 +182,18 @@ def judged(tool, cards: pathlib.Path) -> str:
         good, said = look("right", [(where, value)])
         if good or not any(want in s for s in said):
             bad.append(f"{name}: {said}")
+    # Writes 4 and 5 of this one have the same byte for the end of sector 0: no judge could name the last write there.
+    for asked in (lambda: tool.states(1, 0xF0, 8192), lambda: tool.make(cards / "none", cards / "none.line", 1, 0xF0, 4 + 8 + 8, None, 4, 8)):
+        try:
+            asked()
+            bad.append("a plan with two writes alike is taken")
+        except ValueError as e:
+            if "leaves sector 0 as it was before" not in str(e):
+                bad.append(f"a plan with two writes alike: {e}")
+        for name in ("none", "none.line"):
+            if (cards / name).exists():
+                bad.append("a card that is none is left")
+                (cards / name).unlink()
     good, said = look("right", [(pool(2060), old(2060))])
     if not any("AND OF LATER ONES" in s for s in said):
         bad.append(f"a hole among the writes: {said}")
