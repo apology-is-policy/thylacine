@@ -1266,6 +1266,9 @@ static int srv_connect_prepare(struct SrvRegistry *view, const char *name, u8 le
     if (!devsrv_srv_connect_authorized(post.mode == SRV_MODE_BYTE,
             post.cap_posted, id->stripes == post.poster_stripes, id->access.caps))
         return -T_E_ACCES;
+    // A confined Proc starts no session (docs/BROWSER-IPC-DESIGN.md 10.2): by this name no
+    // more than by SYS_ATTACH_9P, and whoever asks for it here. The poster never hears of it.
+    if (post.mode != SRV_MODE_BYTE && id->confined) return -T_E_ACCES;
     int err = 0;
     // Peer and server identity captured BY VALUE, as the connection keeps them.
     struct SrvConn *cn = srvconn_create_in(view->domain, &err, id->stripes, id->pid,

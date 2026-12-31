@@ -452,7 +452,7 @@ The gate now does what the sync twins do:
   sync create does, so a create cannot plant the setuid, setgid or sticky bits
   that `SYS_WSTAT` refuses; since M8 those bits are less the creator's umask
   and bounded by the parent where the Dev enforces rwx;
-- check each child name with `sys_copy_component`'s rule (`-EINVAL` before any
+- check each child name with `sys_copy_name`'s rule (`-EINVAL` before any
   stat) on a copy taken into the op at submit. The build sends that copy, so
   userspace cannot rewrite a checked name in the shared buffer.
 
