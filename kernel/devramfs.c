@@ -390,17 +390,10 @@ static struct Walkqid *devramfs_walk(struct Spoor *c, struct Spoor *nc,
     struct Walkqid *wq = walkqid_alloc(nname);
     if (!wq) return NULL;
 
-    // SYS_WALK_OPEN handler contract (kernel/syscall.c::sys_walk_open_handler):
-    // the caller pre-allocates nc (via spoor_clone(c)) and expects walk()
-    // to RETURN nc (the wq->spoor == nc check at line ~1275). When nc is
-    // non-NULL we mutate it in place. When nc is NULL (legacy callers:
-    // kernel-internal tests in kernel/test/test_devramfs.c), we clone c
-    // ourselves to preserve the original devramfs_walk shape.
-    //
-    // P6-pouch-stratumd-boot 16b-gamma: this dual mode is what lets the
-    // userspace SYS_WALK_OPEN(FROM_ROOT, ...) path walk devramfs at all.
-    // Pre-16b-gamma the self-cloning shape made sys_walk_open_handler
-    // reject every devramfs FROM_ROOT walk (wq->spoor != nc).
+    // The resolver's contract: it pre-allocates nc (via spoor_clone(c)) and
+    // expects walk() to RETURN nc (it refuses the walk when wq->spoor != nc).
+    // When nc is non-NULL we mutate it in place. When nc is NULL (the kernel's
+    // own tests, kernel/test/test_devramfs.c), we clone c ourselves.
     struct Spoor *cur;
     if (nc) {
         cur = nc;

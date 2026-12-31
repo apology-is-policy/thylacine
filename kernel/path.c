@@ -68,14 +68,14 @@ struct Path *path_addelem(const struct Path *parent, const char *name, u64 namel
     if (!parent || !name) return NULL;
     // An empty component would build a trailing-slash path ("/a" + "" -> "/a/").
     // The kernel never reaches here with namelen == 0 (stalk guarantees clen >= 1;
-    // the walk-open / walk-create handlers reject name_len == 0), but reject it so
+    // the calls of one component reject an empty name), but reject it so
     // the helper is total. A single component also cannot exceed the whole-path
     // bound; reject early so the newlen arithmetic below cannot overflow.
     if (namelen == 0 || namelen > SYS_OPEN_PATH_MAX) return NULL;
 
     // "." -- a no-op step: a fresh copy of parent (the child sits at the same
-    // place + name). stalk never reaches here with "." (the resolver handles
-    // it); the single-hop walk-open can, so handle it.
+    // place + name). No walk reaches here with it (the resolver takes "." itself,
+    // and the calls of one component refuse it); handled so the helper is total.
     if (namelen == 1 && name[0] == '.') {
         struct Path *p = path_alloc_raw(parent->len);
         if (!p) return NULL;

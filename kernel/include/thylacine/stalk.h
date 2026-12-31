@@ -25,7 +25,7 @@
 // clunks every trail entry EXCEPT the quarry, which carries the caller's ref and
 // is never a lent one. `start` is BORROWED
 // (the caller owns it -- a handle's Spoor or the Territory root_spoor) and is
-// never reffed or clunked.
+// never clunked; only a STALK_REMOVE can answer with it, and refs it then.
 
 #ifndef THYLACINE_STALK_H
 #define THYLACINE_STALK_H
@@ -81,6 +81,9 @@ struct t_stat;   // <thylacine/syscall.h>; the stalk_stat metadata sink
                         // the entry's own member, not member 0 or the
                         // MCREATE member (UM-7 F3). A non-union parent
                         // crosses to the mounted root exactly as STALK_WALK.
+                        // At a union on the base the point can be `start` itself,
+                        // or the one that a union's handle keeps: a Spoor that others
+                        // hold and may have opened. Read its identity and clunk it.
 
 // amode FLAG (OR'd into one of the four base amodes above; DISTRO D-1):
 // do NOT follow a symlink at the FINAL component. Intermediate symlinks are
@@ -119,7 +122,7 @@ struct t_stat;   // <thylacine/syscall.h>; the stalk_stat metadata sink
 //              passes current_thread()->proc, a test passes a synthetic Proc).
 //   start    : the base Spoor -- BORROWED. The handler selects it: the
 //              Territory root_spoor for an absolute walk, or a dirfd's Spoor for
-//              a relative one. stalk never refs or clunks it.
+//              a relative one. stalk never clunks it (STALK_REMOVE may answer it).
 //   path     : the path, '/'-separated. Empty components (leading '/', '//')
 //              collapse; "." is a no-op; ".." pops the trail (contained at
 //              `start`). Each real component is <= SYS_WALK_OPEN_NAME_MAX bytes.
@@ -127,7 +130,8 @@ struct t_stat;   // <thylacine/syscall.h>; the stalk_stat metadata sink
 //   omode    : the Plan 9 open mode (OREAD/OWRITE/ORDWR/OEXEC + OTRUNC); used
 //              for the final-hop perm_check and Dev.open under STALK_OPEN.
 //
-// Returns the resolved Spoor (the quarry; ref == 1, opened iff STALK_OPEN) or
+// Returns the resolved Spoor (the quarry; ref == 1 but for STALK_REMOVE's shared point,
+// opened iff STALK_OPEN) or
 // NULL on any failure (missing component, permission denied, depth overflow,
 // OOM, open failure). The caller installs the handle and derives its rights.
 // A Dev or spoor_stat_native return (0, a negative errno, or the generic -1) as a
@@ -162,16 +166,6 @@ struct Spoor *stalk_err(struct Proc *p, struct Spoor *start,
 struct Spoor *stalk_landed(struct Proc *p, struct Spoor *start,
                            const char *path, u64 pathlen, int *errp,
                            char *name, u32 cap, u32 *name_len);
-
-// stalk_union_dissolved -- true iff `h` is a union handle whose union has
-// DISSOLVED in p's Territory (its point hosts no member). The handle is then a
-// plain handle on member[0] (ARCH 9.6.10), and *member0 receives a FRESH,
-// unopened clone of it for a mutation to act on, or NULL with the reason in *why.
-// false: not a union handle, or its union lives, and
-// *member0 is NULL. A union that dissolves after a false answer makes the
-// member selection that follows find no member: ENOENT / EACCES, never the
-// covered directory.
-bool stalk_union_dissolved(struct Proc *p, struct Spoor *h, struct Spoor **member0, int *why);
 
 // stalk_unopened -- the directory that handle `h` is open on, as a FRESH, unopened Spoor
 // a Dev lets anybody walk from (Plan 9 cclone). Not a lookup: it asks no permission,
@@ -217,8 +211,8 @@ int stalk_stat(struct Proc *p, struct Spoor *start,
                const char *path, u64 pathlen, u32 flags,
                struct t_stat *out, int *errp);
 
-// stalk_cross_mounts -- Plan 9 `domount`, exposed for the single-hop walk
-// syscalls (SYS_WALK_OPEN) so they cross mounts identically to stalk()/SYS_OPEN.
+// stalk_cross_mounts -- one cross as the resolver makes it, for the kernel's tests alone
+// (every call that crosses a mount goes through stalk).
 // Tests `probe`'s (dc, devno, qid.path) identity against `p`'s mount table; if
 // it is a mount point, mints an INDEPENDENT clone-walk of the mounted source and
 // follows a mount-over-mount chain to the leaf. `probe` is NOT consumed -- the
@@ -233,8 +227,10 @@ int stalk_stat(struct Proc *p, struct Spoor *start,
 // mount. The caller inits it false; NULL for callers that do not resolve for exec.
 // On -1, *why (when given) is the reason the cross failed: the Dev's recorded
 // walk refusal (a full fid table's ENFILE), else EIO.
+#ifdef KERNEL_TESTS
 int stalk_cross_mounts(struct Proc *p, struct Spoor *probe, struct Spoor **out,
                        bool *crossed_pheno, int *why);
+#endif
 
 // Is this T_E_* a shortage of handles, fids or memory? A union skips a member that is
 // broken. One that could not be asked for want of these is whole, and may hold the name:
@@ -260,6 +256,11 @@ int stalk_union_has_child(struct Proc *p, struct Spoor *dir,
 bool stalk_call_ended(void);
 
 
+// *errp of the two below when nothing is mounted at the point any more, and of the first when
+// the name does not lead to `want` there: a peer Thread has changed the union since the caller
+// found it. No answer about the name; the caller asks again what is there.
+#define STALK_GONE (-1)
+
 // stalk_union_member_holding (UM, UM-7 F3) -- the member of the union at
 // `point` (a pre-cross mount point with >= 2 members) that HOLDS the entry
 // `leaf` (NUL-terminated): snapshot every member ATOMICALLY, cross each in
@@ -270,9 +271,11 @@ bool stalk_call_ended(void);
 // a directory / denies X-search / lacks `leaf` is SKIPPED; NULL means no member
 // holds it (caller answers -T_E_NOENT). *errp is set at a shortage of the caller's
 // (stalk_shortage), when no member held it and one could not say, and to T_E_INTR when a
-// caught note or a death ended the search.
+// caught note or a death ended the search. `want` (or NULL) is what a walk found as `leaf`
+// before: the member that holds this very entry is meant, and no other.
 struct Spoor *stalk_union_member_holding(struct Proc *p, struct Spoor *point,
-                                         const char *leaf, int *errp);
+                                         const char *leaf, const struct Spoor *want,
+                                         int *errp);
 
 // stalk_union_create_member (UM) -- the create-target member of the union at
 // `point`: the FIRST member (declared order) carrying MCREATE, crossed to its
