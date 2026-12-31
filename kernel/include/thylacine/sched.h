@@ -171,6 +171,10 @@ void timer_base_unlock_for_test(irq_state_t s);
 // run. A CPU that has a tick is one late at most, and one that sleeps is woken for it.
 #define SCHED_LATE_NS (2ull * 1000ull * 1000ull)
 
+// An idle CPU that was called comes within microseconds. One that has not after this long
+// stays away. Less than a tick, so that a tick knows about those that the one before called.
+#define SCHED_CALL_NS (750ull * 1000ull)
+
 // A CPU that finds nothing to run sleeps longer each time, twice as long as the
 // last, up to 4 ms << this = 128 ms.
 #define TICKLESS_IDLE_DEEPEST      5u
@@ -413,8 +417,12 @@ bool sched_cpu_has_queued_work_for_test(unsigned cpu);
 bool sched_cpu_has_surplus_for_test(unsigned cpu, bool *contended_out);
 bool sched_peer_is_late_for_test(u64 now);  // what the tick of the calling CPU would find then
 void sched_help_late_peers_for_test(u64 now, unsigned held);  // and do; `held`'s run lock taken, if a CPU
-void sched_told_last_for_test(unsigned cpu);      // the calling CPU's next search for an idle peer begins behind it
 void sched_say_idle_for_test(unsigned cpu, bool idle);  // it counts as idle, or not, until its next switch
+void sched_seen_for_test(unsigned cpu, u64 called, u64 ran);  // when it was called, 0 for not, and last ran
+u64  sched_called_for_test(unsigned cpu);
+u64  sched_ran_for_test(unsigned cpu);
+unsigned sched_target_for_test(struct Thread *t, bool late);  // where the calling CPU, late or not, would place it
+struct Thread *sched_steal_for_test(bool late);  // what it would take from a peer, now in its own queue
 void sched_set_need_resched_for_test(unsigned cpu);   // #360 gate test
 void sched_capacity_override_for_test(const u32 *caps, unsigned n);
 bool sched_notify_enabled_for_test(void);

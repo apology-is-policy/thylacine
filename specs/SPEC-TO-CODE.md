@@ -2958,59 +2958,60 @@ masked latency hiccup. The runtime regression (TI-2/TI-3): a deadlined sleeper
 wakes on time under tickless; a cross-CPU `ready()` wakes a tickless CPU; an idle
 CPU's tick count stops advancing.
 
-## sched_deaf.tla — the word that there is work, when a CPU does not come (S29-834, 2026-12-31)
+## sched_deaf.tla — the word that there is work, when a CPU does not come (S29-834, S29-841, 2026-12-31)
 
 A sibling of `sched_rebalance.tla`, whose fairness on `Dispatch` says that a kicked CPU comes. A
 virtual CPU that its host does not run does not. `docs/TICKLESS-IDLE.md` 9.12.
 
 - `where[t]` ↔ the run tree that holds waiting thread `t`; `N` while it runs. Two threads.
-- `marked` ↔ the peers' `idle_in_wfi`.
-- `told` ↔ `CpuSched.told` of the CPU that runs: `sched_notify_idle_peer` begins behind it.
-- `seen` ↔ `CpuSched.late`: the peers in whose trees the last tick saw work. `asked` ↔ `CpuSched.asked`:
-  those that were told of a queue that stays; one that loses its mark leaves it.
-- `Tick` ↔ `sched_tick`'s tail, `!help_late_peers(cs, cpu, now) && cpu_has_surplus_for_kick(cs, NULL)`.
-  `Takes` ↔ `take_over`, one queue at each tick; `Emptied` ↔ `steal_from`, which clears the mark of an
-  idle CPU whose queue it empties.
-- `Come(p, t)` ↔ the told CPU's IPI, its `sched()` and `try_steal`, once for each thread; `Rest(p)` ↔ it
-  marks itself again and parks (`sched_idle_park` looks at every queue first).
-- `Turn` ↔ the busy CPU's slice ends (`sched_slice.tla`). `Wake` ↔ `select_idle_target`, any marked CPU,
-  one with a queue too: a late waker gives such a one a second.
+- `marked` ↔ the peers' `idle_in_wfi`. `called[p]` ↔ `CpuSched.called` as an age: 0 is 0; 3 is over
+  `SCHED_CALL_NS`; 1 and 2 are less, and 2 will be over it at the next tick.
+- `Tick` ↔ `sched_tick`'s tail, `!help_late_peers(cs, cpu, now) && cpu_has_surplus_for_kick(cs, NULL)`,
+  then `sched_notify_idle_peer`. `Late` ↔ `look_at_peers`; `Self` ↔ its call of an idle CPU that
+  queued its thread itself. `Word` ↔ `sched_notify_idle_peer`, which passes over whom `first_call`
+  refuses. `Takes` ↔ `take_over`, one queue at each tick.
+- `Kick(p)` ↔ the same function from any other CPU, for work of its own.
+- `Come(p, t)` ↔ the called CPU's IPI, its `sched()` and `try_steal`, once for each thread; `Rest(p)` ↔ it
+  marks itself again (`mark_idle`) and parks (`sched_idle_park` looks at every queue first).
+- `Turn` ↔ the busy CPU's slice ends (`sched_slice.tla`). `Wake` ↔ `select_idle_target`: one that nobody
+  called, or, from a late waker, one that was called just now.
 - `Deaf` ↔ the virtual CPUs that the host does not run; `Held` ↔ those of them whose current is a
-  thread, which are not marked idle and are not taken from.
-- `heard` and `ticks` are the model's own: who was told and has not been by since, and how long it took.
+  thread, which are not marked idle, have an old `CpuSched.ran` and are not taken from.
+- `owing` and `ticks` are the model's own: who was called and has not been by since, and how long it took.
 
-Not modelled: that a look older than `SCHED_LATE_NS` counts no more, and that one which met a held lock
-changes nothing. Busy's host runs it here, and its trylocks succeed. Both are tested
-(`scheduler.looks_of_long_ago_do_not_count`, `scheduler.a_held_lock_costs_a_look_alone`).
+Not modelled: a look that meets a held lock, which finds nothing there and changes nothing, since
+nothing is remembered of it (`scheduler.a_held_lock_costs_a_look_alone`); a called CPU that finds
+every lock held and rests over a waiting thread, which is called again; and a called CPU that came
+late itself and passes over one that was called just now (`try_steal`), which looks again in 4 ms.
 
-Bug classes: `buggy_same_first` (each search begins at the neighbour, `SoonTold`) and `buggy_own_only`
-(a tick asks about its own queue alone, `Fetched`), both the kernel until 2026-12-31;
-`buggy_nobody_takes` (`Fetched`), `buggy_takes_first` (`LastResort`) and `buggy_stays_marked`
-(`LeftAlone`), each one rule of S29-837 left out; `buggy_counts` (`LastResort`), `buggy_anew`
-(`SoonTold`) and `buggy_keeps` (`LastResort`), the forms of S29-840 that were not good enough.
+Bug classes: `buggy_calls_again` (a deaf neighbour is called for ever, `SoonTold`) and
+`buggy_own_only` (a tick asks about its own queue alone, `Fetched`), both the kernel until 2026-12-31;
+`buggy_nobody_takes` (`Fetched`), `buggy_takes_first`, `buggy_hasty` (`LastResort`) and `buggy_places`
+(`LeftAlone`), each one rule left out; `buggy_keeps` (`LastResort`), a call that outlives the marking.
 
-TLC (2026-12-31): the three clean cfgs hold, 25,562, 4,113 and 8,017 distinct states (`sched_deaf`,
-`_held`, `_all`); each of the eight buggy ones violates what its first lines say.
+TLC (2026-12-31): the three clean cfgs hold, 3,154, 770 and 1,879 distinct states (`sched_deaf`,
+`_held`, `_all`); each of the seven buggy ones violates what its first lines say.
 
-## sched_mark.tla — who may take away the mark that a CPU is idle (S29-838, S29-840, 2026-12-31)
+## sched_call.tla — who may be passed over because it was called (S29-841, 2026-12-31)
 
-One CPU that goes to sleep, and peers that place threads on it and take them away again.
+One CPU that goes to sleep, and peers that have work for it.
 
-- `pc` ↔ where that CPU is in `sched_idle_park`: `"out"` runs, `"look"` the loop over its own queue,
-  `"mark"` behind that, `"asleep"` the WFI. IRQs are masked from `"look"` to `"asleep"`, so `pending` stays.
-- `Enter` ↔ the park's first line, which takes no lock; its second form is a thread whose slice ended,
-  queued by `sched()` with no IPI for anybody (#363). `Mark` ↔ the second write, under `cs->lock`.
-- `Place` ↔ `ready_on`'s insert under the lock; `Tell` ↔ its `sched_notify_cpu` behind the unlock.
-- `Take` ↔ `steal_from` up to `gic_send_ipi`; `Clear` ↔ `peer->idle_in_wfi = false` in the same hold
-  (`peer = "holds"`: every action that takes the lock waits).
-- `Findable` ↔ nobody places work on, or sends word to, a CPU without the mark, so one that sleeps so
-  has to wake by itself.
+- `pc` ↔ where that CPU is: `"out"` runs, `"half"` is between `mark_idle`'s two stores, `"own"` and
+  `"others"` are the loop of `sched_idle_park` over its own queue and the peers', `"done"` has
+  looked, `"asleep"` is the WFI. IRQs are masked from `"half"` to `"asleep"`, so `pending` stays.
+- `Mark1`, `Mark2` ↔ `mark_idle`, at the head of the park and in `sched()` where the idle is
+  picked; the thread that `Mark1` may queue is one whose slice ended (#363).
+- `Place` ↔ `ready_on`'s insert and `first_call` in one hold of the lock; the IPI behind the unlock is
+  sent whatever `first_call` said. `Queue`, `Call`, `Send` ↔ `ready_on` on the caller's own CPU or the
+  tick, `sched_notify_idle_peer`'s `first_call`, and its `gic_send_ipi`.
+- `Interrupt` ↔ the IPI's handler while the CPU runs a thread, or its idle between two parks: the note
+  of that call stays until the next marking, and nobody has to act on it.
+- `Take` ↔ `steal_from` by any other CPU, which writes nothing of the sleeper's.
 
-Bug classes: `buggy_clears_late` (the mark goes behind the unlock: S29-838's defect), `buggy_silent` (no
-IPI from the taker: S29-840's) and `buggy_marks_once` (`sched_idle_park` without its second write):
-`Findable` VIOLATED in each.
+Bug classes: `buggy_keeps` (the marking does not clear the note, `OnItsWay`), `buggy_clears_late` (it is
+cleared behind the looks, `NoLostWake`), `buggy_notes_late` (`first_call` behind the IPI, `OnItsWay`).
 
-TLC (2026-12-31): `sched_mark.cfg` holds, 122 distinct states.
+TLC (2026-12-31): `sched_call.cfg` holds, 1,287 distinct states.
 
 ## sched_rebalance.tla — TI-4a (#304) spec; impl LANDED at TI-4c (#307)
 
@@ -3071,8 +3072,8 @@ regression). See `docs/TICKLESS-IDLE.md` §9 (TI-4) + ARCH §8.6 / §8.10 / §25
   coexists with stealable surplus (a guard-dropped mutant stays green). Its
   `~parked[i]` guard is: dropping it violates `ParkedImpliesRegistered` and, on
   its own, `RunningImpliesNotParked`.
-- That what was pushed onto `i` is taken by another CPU before `i` has come, and `i` loses its mark
-  with it, is `sched_mark.tla`'s and `sched_deaf.tla`'s.
+- That a kick passes over a CPU which was called before, and that what was pushed onto `i` is taken by
+  another CPU before `i` has come, is `sched_call.tla`'s and `sched_deaf.tla`'s.
 
 ### Bug class (executable counterexamples)
 

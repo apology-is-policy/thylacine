@@ -6,7 +6,7 @@ title: "The SMP protocol — on_cpu, work-stealing, the idle, and the tickless p
 code: ["kernel/sched.c", "kernel/smp.c", "arch/arm64/context.S", "kernel/include/thylacine/context.h"]
 audit: hard
 guarded-by: [inv-i21, inv-i18, inv-i8, inv-i9, inv-i48]
-validated-by: [spec-sched-alpha, spec-sched-oncpu, spec-sched-tickless, spec-sched-rebalance, spec-sched-deaf, spec-sched-mark, spec-sched-ctxsw, spec-thread-reap, gate-smp]
+validated-by: [spec-sched-alpha, spec-sched-oncpu, spec-sched-tickless, spec-sched-rebalance, spec-sched-deaf, spec-sched-call, spec-sched-ctxsw, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
 updated: 2026-12-31
@@ -255,44 +255,43 @@ a different question -- is anything queued here at all -- and the #363
 loop and `sched_yield_hint` ask that one, because a pinned thread queued
 on a CPU is work only that CPU can run.
 
-**A CPU that does not come** (S29-834). A virtual CPU that its host does not run takes
-no IPI, stays marked idle if it was, and has no tick of its own. So the word must not
-rest with one peer: `sched_notify_idle_peer` begins behind the one it told last
-(`CpuSched.told`), where it once began at the neighbour each time and told a deaf one
-there for ever. And a tick asks about more than its own queue: `look_at_peers` names
-the peers whose queues have held work another could take at two ticks in a row while some
-CPU is marked idle, and then an idle CPU is told, whose `try_steal` asks every queue. That
-covers a thread placed on the deaf CPU, which nobody else was told of, and one queued
-behind the thread that it runs. Two looks, because one meets work that is just being
-fetched. While any CPU runs a thread, the re-poll of a sleeping one finds nothing
-that a tick does not find sooner. [[spec-sched-deaf]];
-`scheduler.a_deaf_peer_keeps_no_kick`, `a_deaf_peers_thread_is_fetched`,
-`a_deaf_peers_backlog_is_fetched`, `nobody_comes_for_a_deaf_peers_own`.
+**A CPU that does not come** (S29-834, S29-841). A virtual CPU that its host does not run takes
+no IPI, stays marked idle if it was, and has no tick of its own. What the others know of it is
+kept in its own record, as two times. `called` is when another CPU first called it since its
+marking, and `ran` its last tick or the end of its last sleep. `first_call` writes the one, for
+whoever is about to send the IPI: `ready_on` with a thread for it, in the hold of its queue's
+lock, or `sched_notify_idle_peer` with work elsewhere, with IRQs masked from the note to the IPI.
+Only `mark_idle` clears it, in the same step as it sets `idle_in_wfi`, and the looks at the
+queues come behind that. So a CPU that sleeps and was called has an IPI on its way
+([[spec-sched-call]]), and it is not called again: a deaf one costs one IPI, and the word goes to
+another. A note that is made while the CPU goes to work is stale until its next marking. It is
+read as an age alone, where that does no harm.
 
-**When no idle CPU comes, a busy one takes the work** (S29-837, S29-840). `help_late_peers`
-remembers whom it told of a thread that waits on a CPU marked idle (`CpuSched.asked`, a bit
-each). When each other idle one has been told, `take_over` moves all of that queue that is not
-pinned into this CPU's own, one queue at each tick. It inserts before it clears `on_cpu`, for a
-thread that is in no tree and on no CPU looks free to `thread_free`. It holds its own
-run-queue lock and only tries the peer's, as `sched()` does. What is remembered are names: a
-CPU that was told may get a thread and be late itself, and a number would then stand for one
-that was not told. A CPU that has lost its mark since is told again. A look more than
-`SCHED_LATE_NS` behind the one before begins anew, and one that met a held lock changes
-nothing. An idle CPU with work queued gets no second thread, but from a late waker (below).
-`scheduler.a_busy_cpu_takes_a_deaf_peers_thread`, `a_busy_cpu_takes_it_when_nobody_comes`; the
-numbers of looks, by the test's own clock: `the_idle_are_told_before_a_queue_is_taken`,
-`a_second_late_queue_costs_one_look_more`, `each_idle_cpu_is_told_itself`,
-`one_that_has_been_by_is_told_again`, `a_held_lock_costs_a_look_alone`,
-`looks_of_long_ago_do_not_count`.
+A tick asks about more than its own queue. `look_at_peers` names the peers that hold work
+another could take and were called over `SCHED_CALL_NS` (0.75 ms) ago, or are busy and have had
+no tick for `SCHED_LATE_NS` (2 ms). Then an idle CPU is called, whose `try_steal` asks every
+queue. That covers a thread placed on the deaf CPU, and one queued behind the thread that it
+runs. While any CPU runs a thread, the re-poll of a sleeping one finds nothing that a tick does
+not find sooner. [[spec-sched-deaf]]; `scheduler.a_deaf_peer_keeps_no_kick`,
+`a_deaf_peers_thread_is_fetched`, `a_deaf_peers_backlog_is_fetched`,
+`nobody_comes_for_a_deaf_peers_own`, `a_cpu_that_comes_is_seen_to`.
 
-**`idle_in_wfi` has a second writer** (S29-837, S29-838, S29-840). `steal_from`, when it empties
-the queue of a CPU that is marked idle, clears the mark: that CPU was told and has not
-come, and nothing more is placed there until it says itself that it is idle. The taker
-clears it in the hold of the peer's lock in which it unlinks the thread, behind an
-interrupt of its own, and `sched_idle_park` sets it under the same lock behind its last look at
-its own queue. So a CPU sleeps unmarked only with an interrupt on its way. The
-interrupt of the CPU that placed the thread does not do, for that is sent behind the lock.
-[[spec-sched-mark]]. In the test phase nobody is told of placed work, and the mark stays.
+**When no idle CPU comes, a busy one takes the work** (S29-837). When every idle CPU was called
+over `SCHED_CALL_NS` ago, `take_over` moves all of the late one's queue that is not pinned into
+this CPU's own, one queue at each tick. It inserts before it clears `on_cpu`, for a thread that is
+in no tree and on no CPU looks free to `thread_free`. It holds its own run-queue lock and only
+tries the peer's, as `sched()` does. The looking CPU remembers nothing from one tick to the
+next, so it does not matter how far apart its ticks are, nor what a look with a held lock missed.
+Nothing is placed on a CPU that was called and has not come.
+`scheduler.a_busy_cpu_takes_a_deaf_peers_thread`, `a_busy_cpu_takes_it_when_nobody_comes`,
+`a_called_cpu_gets_nothing_more`; the numbers of looks, by the test's own clock:
+`the_idle_are_told_before_a_queue_is_taken`, `a_second_late_queue_costs_one_look_more`,
+`one_that_has_been_by_is_told_again`, `a_held_lock_costs_a_look_alone`, `a_pause_costs_no_look`,
+`one_that_was_called_just_now_is_waited_for`.
+
+Until S29-841 the looking CPU kept whom it had told, what it had seen and whom it had given
+something, and `steal_from` took the mark away from a CPU whose queue it emptied. Each of three
+reviews found a memory there that outlived what it was about.
 
 **What waits for the host all the same:** the thread that a deaf CPU has as its current; what
 is queued behind that, or on a CPU stopped between the end of its sleep and its look, while
@@ -301,16 +300,17 @@ no idle CPU hears; and a sleeper on a CPU that comes late while no other is mark
 Such a CPU serves its sleepers' deadlines late, and nobody else serves them. `came_late`
 is set when `timerwait_tick` meets a deadline more than `SCHED_LATE_NS` (2 ms) past, and
 holds until the next look at the deadlines: `cpu_rests` is false meanwhile, so the woken
-thread goes to an idle peer, and `try_steal` passes over the peers that this CPU gave
-something (`CpuSched.gave`, set where the peer is chosen). It does not ask for their mark: one
-that has come and not looked yet has none. With more sleepers than idle peers the rest go
-to one that has a queue (`scheduler.a_late_cpu_keeps_none_of_many`, `a_late_cpu_takes_nothing_back`).
-Any other peer's backlog it takes (S29-836;
+thread goes to an idle peer, and `try_steal` passes over a peer that was called just now. It does
+not ask for that one's mark: one that has come and not looked yet has none
+(`scheduler.a_late_cpu_takes_nothing_back`). With more sleepers than idle peers the rest go to one
+that was called just now, and only sleepers do (`t->sleep_timedout`), not what this CPU wakes
+otherwise. Any other peer's backlog it takes (S29-836;
 `scheduler.a_late_cpu_takes_a_busy_peers_backlog`). Both are needed. With the
 first alone the CPU goes idle and steals the thread back before the peer has come, which
 is what every kernel before did: a sleeper on a starved CPU stayed there and was late at
-each wake. If the peer does not come, the park is a starved one and ends after 4 ms, with
-`came_late` cleared. `timerbase.a_cpu_that_comes_late_gives_its_thread_away`.
+each wake. If the peer does not come, the park is a starved one and ends after 4 ms. Its call is
+old by then, so the sleepers are taken back and no other is put there.
+`timerbase.a_cpu_that_comes_late_gives_its_thread_away`.
 
 **The plan comes before the first start** (2026-12-28). `smp_init` is called once, with
 a PSCI or without one, and first asks of every CPU that is on in the device tree

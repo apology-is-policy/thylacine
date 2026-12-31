@@ -61,8 +61,8 @@ concurrency bug; the first is a design gap. Distinguishing them is what
 the model is for. `buggy_pinned` is the third cfg and loses nothing: it
 restores the band-head predicate, which counted a pinned head, and the
 kick fires for nothing -- an IPI and a wake-and-repark every busy tick.
-That another CPU takes what was pushed onto an idle one before that one has come, and what
-becomes of its mark, is not here: [[spec-sched-mark]], and [[spec-sched-deaf]] for a busy one.
+That a kick passes over a CPU which was called before is not here: [[spec-sched-call]]; nor that
+one which was kicked may not come: [[spec-sched-deaf]].
 
 ## Impl correspondence
 

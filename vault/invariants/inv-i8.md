@@ -50,11 +50,11 @@ one of them has, at some point, produced a real starvation:
   exists for a local self-requeue (#363 — the re-check loop in
   `sched_idle_park`).
 - **A CPU that does not come.** Under a hypervisor a CPU that was told may not run
-  for as long as its host likes. The tick of any CPU that runs finds work that stays
-  on such a peer and tells an idle one, another each time; when none comes it takes over
-  what waits on a peer that is marked idle ([[spec-sched-deaf]]). The thread that such a
-  CPU has as its current waits for the host, and so does what is queued behind it while no
-  idle CPU hears.
+  for as long as its host likes. The tick of any CPU that runs finds work on a peer that was
+  called a while ago or has no ticks, and calls an idle one, another each time; when none
+  comes it takes over what waits on a peer that is marked idle ([[spec-sched-deaf]]). The thread
+  that such a CPU has as its current waits for the host, and so does what is queued behind it
+  while no idle CPU hears.
 
 Two things must additionally be true for the reach half: an idle CPU must
 have announced itself before parking (register-then-observe, the

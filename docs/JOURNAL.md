@@ -84,6 +84,18 @@ go with it. It refuted the kernel, and not the cure: the CPU counted how many it
 One of those can get the second thread and be late itself, and its telling then stood for
 a CPU that nobody had told. Neither review had it, and no test. The kernel keeps names now.
 
+**A third review, and a form without a memory** (0 P0, 0 P1, two P2, four P3; S29-841). The busy
+CPU's last resort needed as many ticks in a row as there are CPUs, and one that its own
+host stops now and then never gets them. A late CPU put sleeper behind sleeper on a deaf
+one, look after look. That made three rounds with one kind of finding: what one CPU
+remembers of the others outlives what it is about. Each cure had been one more thing to
+remember, or one more rule for when to forget. So none of it was patched. Now a CPU's
+record says itself when it was first called since it marked itself idle, and when it last
+ran. Whoever looks reads an age and keeps nothing. That took out five fields, the second
+writer of the idle mark, an interrupt sent under a lock and a model, with every rule about
+forgetting. The question that is left is small: a note of a call must not outlive its
+interrupt (`sched_call.tla`).
+
 **Checked:** the suite on the Pi, 3,579 of 3,583 with four skips, and eleven planted faults, each
 red in its own test, all over the first cure. What came behind the review is in the
 commits that follow.

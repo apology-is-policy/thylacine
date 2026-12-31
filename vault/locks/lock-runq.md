@@ -42,13 +42,9 @@ Four acquisition disciplines, deliberately different:
   a deaf peer's queue into this CPU's: only a peer can hold it, for one
   bounded operation, and that peer waits for nothing while it does. No other
   run-queue lock is held then; the peer's is tried under it, as `sched()` does.
-- **Own CPU, the idle park** (2026-12-31) — `spin_lock`, for the one write
-  of `idle_in_wfi` before the WFI. A peer clears that flag under this lock
-  ([[spec-sched-mark]]).
 - **A peer's CPU** — `spin_trylock` only, in `steal_from` (for `try_steal`
   and the tick's `take_over`) and in the tick's looks at its peers. A peer
-  mid-mutation is skipped, never waited on. An IPI may be sent under it
-  (`steal_from`): the sender takes no lock for that. The single exception is the
+  mid-mutation is skipped, never waited on. The single exception is the
   tests' `sched_claim_for_test`, which takes the lock of the tree that
   holds its thread with a full acquire -- one lock at a time, so it still
   cannot cycle. `thread_free` takes none since 2026-12-14: it refuses a
