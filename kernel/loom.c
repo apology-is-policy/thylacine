@@ -153,7 +153,7 @@ struct loom_async_op {
     // LOOM.md 8.5.1: a child-mutation op's name bytes, copied out of the
     // registered buffer and validated at submit. Its build thunk sends THIS
     // copy, never the shared buffer, so the name on the wire is the one checked
-    // (the sync twins' sys_copy_component). The submitter's own, and gone when its
+    // (the sync twins' sys_copy_name). The submitter's own, and gone when its
     // submit returns: the frame is built by then, and these ops never re-arm.
     const u8              *names;
 };
@@ -730,6 +730,9 @@ void loom_handle_closed(struct Loom *l) {
 static void loom_private_enqueue(struct Loom *l) {
     // refcount is already zero. Do not call the root-taking handle-close path.
     loom_private_close_notify(l);
+#ifdef KERNEL_TESTS
+    loom_private_close_boundary_for_test(l,9); // no reference left, not in the queue yet
+#endif
     spin_lock(&service_retire_lock);
     l->service_retire_next = NULL;
     *service_retire_tail = l;
@@ -1321,7 +1324,17 @@ static void loom_free(struct Loom *l) {
 
 void loom_ref(struct Loom *l) {
     if (!l || l->magic != LOOM_MAGIC) return;
-    __atomic_fetch_add(&l->refcount, 1, __ATOMIC_ACQUIRE);
+    if (__atomic_fetch_add(&l->refcount, 1, __ATOMIC_ACQUIRE) <= 0)
+        extinction("loom_ref of a ring that has no reference left");
+}
+
+// A reference if there is one yet. For the one user that holds none, a private ring's executor.
+static bool loom_ref_live(struct Loom *l) {
+    int n = __atomic_load_n(&l->refcount, __ATOMIC_RELAXED);
+    while (n > 0)
+        if (__atomic_compare_exchange_n(&l->refcount, &n, n + 1, true,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return true;
+    return false;
 }
 
 void loom_unref(struct Loom *l) {
@@ -2509,7 +2522,7 @@ static bool loom_op_mutates_dir(u8 opcode) {
     }
 }
 
-// One child name, shaped as the sync twins' sys_copy_component shapes it:
+// One child name, shaped as the sync twins' sys_copy_name shapes it:
 // 1..SYS_WALK_OPEN_NAME_MAX bytes, no '/' or NUL, and not "." or "..".
 static bool loom_component_ok(const u8 *p, u32 n) {
     if (n == 0 || n > SYS_WALK_OPEN_NAME_MAX)        return false;
@@ -4308,9 +4321,19 @@ static void loom_private_executor_loop(struct Loom *l) {
         bool closing=l->service_closing;
         spin_unlock(&l->lock);
         if (closing || __atomic_load_n(&l->sqpoll_stopping,__ATOMIC_ACQUIRE)) return;
+#ifdef KERNEL_TESTS
+        loom_private_close_boundary_for_test(l,8); // open at the look, before the visit
+#endif
+        // This thread holds no reference. The last one can have gone, whatever the look above
+        // said: the count falls before the closing is told. The ring is its retirer's then, which
+        // waits for this thread's end, and a reference taken from zero would hand it over a
+        // second time when it is dropped. So the count is asked and not the flag.
+        if (!loom_ref_live(l)) return;
         // Same bounded primitive as explicit progress. No legacy SQ drain or
         // blocking client pump is reachable from this internal private branch.
-        if (loom_engine_ready_visit(l,timer_now_ns())>0) continue;
+        int visit=loom_engine_ready_visit(l,timer_now_ns());
+        loom_unref(l);
+        if (visit>0) continue;
         __atomic_fetch_or(&h->flags,LOOM_RING_SQ_NEED_WAKEUP,__ATOMIC_RELEASE);
         u64 deadline=0;
         int armed=loom_engine_wait_arm(l,timer_now_ns(),&deadline);

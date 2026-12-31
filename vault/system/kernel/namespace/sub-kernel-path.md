@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md"]
 created: 2026-08-01
-updated: 2026-10-27
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -65,9 +65,11 @@ base, allocates the extended one, installs it, and unrefs the old (safe
 precisely because `path_addelem` never mutates — read-then-replace);
 `spoor_path_transplant` re-points at another Spoor's Path (mount cross +
 the open=connect adoption); `spoor_free_internal` drops the ref. The
-resolver hook sites are exactly three: stalk (per step + cross transplant
-+ adopt transplant), `sys_walk_open_handler` (single addelem post-walk,
-before the result-cross), `sys_walk_create_handler` (the created child).
+hook sites are in four places. The resolver extends the name at each step, in
+its batched walks as in the single ones, and transplants it where it crosses, enters a union's member or
+adopts what an open answered. The cached open of dev9p, which walks for the resolver, extends it by the
+names it walked. `spoor_create_install`, which both creates share, adds the created
+child. A served name that is opened again gets the old source's (`kernel/9p_attach.c`).
 A missed site is an incomplete-but-never-wrong name.
 
 ## Data structures
@@ -117,8 +119,9 @@ path allocates.
   obligation — a read site converts cosmetic corruption into a
   resolution/permission defect).
 - `path_addelem` must stay total: `namelen == 0` rejected; the newlen
-  arithmetic overflow-guarded; "." / ".." handled (the single-hop
-  walk-open can pass them even though stalk never does).
+  arithmetic overflow-guarded; "." / ".." handled, though
+  no caller passes them: the resolver never does, and the calls that take
+  one name refuse both (`kname_is_component`).
 - The immutability property is load-bearing for lockless readers
   (`fd2path` copies under the Spoor's pin, no `path_ref`).
 

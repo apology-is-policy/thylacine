@@ -400,6 +400,13 @@ pattern `SYS_WALK_CREATE` uses too). Its RIGHT_WRITE is therefore hollow. The
 sync twins treat it that way: `SYS_WALK_CREATE`, `SYS_UNLINK` and `SYS_RENAME`
 each run `perm_check(parent, W|X)` at the operation.
 
+In one thing they are no twins. The three calls meet what is mounted on the
+handle's directory, as a path does, and of a union the member that holds the
+name or takes creates. The ring's six ops send the registered handle's own fid:
+they act on the directory under a mount, and of a handle on a union on the
+first member. A ring's user that wants the mounted tree registers a handle
+opened through the mount.
+
 Loom-6b-2 shipped these ops on the rights gate alone, on the premise that "the
 identity axis stays the dev9p server's". A-3b made that false. The kernel is
 the only rwx enforcer (IDENTITY-DESIGN 3.7), and Stratum checks only dataset
@@ -467,7 +474,7 @@ rule below closes it.
   with the user's authority.
 - **Names are checked like the sync twins', on the copy the wire carries.**
   Each child name must be 1 to 255 bytes, hold no `/` or NUL, and not be `.`
-  or `..` (`sys_copy_component`'s rule); a bad one answers `-EINVAL` before
+  or `..` (`sys_copy_name`'s rule); a bad one answers `-EINVAL` before
   any stat. `SYMLINK`'s target is a path and is not a name. The names are
   copied out of the registered buffer into the op at submit, and the build
   sends that copy, so userspace cannot change a name after it was checked.
