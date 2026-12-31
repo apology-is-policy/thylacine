@@ -267,6 +267,15 @@ static struct KObj_DMA *dma_create_uncached(size_t size, size_t max_size, int *e
     return dma_born(k, bytes, 1, err);
 }
 
+// The orders of dma_create_body's blocks, as kobj_dma_plan_pages counts them.
+static bool dma_blocks_to_be_had(u64 size) {
+    const u64 whole = size / SKEIN_BLOCK * SKEIN_BLOCK_PAGES, last = kobj_dma_plan_pages(size) - whole;
+    u32 pages[MAX_ORDER + 1];
+    for (unsigned o = 0; o <= MAX_ORDER; o++)
+        pages[o] = ((1ull << o) == SKEIN_BLOCK_PAGES ? (u32)whole : 0u) + ((1ull << o) == last ? (u32)last : 0u);
+    return blocks_to_be_had(pages);
+}
+
 static struct KObj_DMA *dma_create_body(size_t size, size_t max_size, enum dma_subtype subtype,
                                         bool funded, int *err) {
     size_t aligned_size;
@@ -330,7 +339,7 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size, enum dma_s
     // rest that comes without a voucher is the maker's own, and outside the pool: a screen's pixels,
     // and the pages the compositor probes the device with, which are weaves for that reason.
     const bool pooled = subtype == DMA_SUBTYPE_GPU_BO && !funded;
-    if (pooled && !capacity_charge_in_turns((u32)unmarked)) {
+    if (pooled && !(dma_blocks_to_be_had(aligned_size) && capacity_charge_in_turns((u32)unmarked))) {
         account_refund(payer, CLASS_ALLOC, unmarked);
         account_refused(payer);
         kfree(k);

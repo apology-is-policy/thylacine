@@ -658,8 +658,8 @@ None crossing a boundary; every ABI record belongs to
 - `Command::account(handle)` -- the memory account the child is born under, a handle from
   `t_account_child`, sent as the `T_SPAWN_EXT_ACCOUNT` tail. `spawn` packs every tail with one
   `SpawnRecord`, in bit order. Without the call, the child is on the caller's account.
-- `Command::root(dir)` and `Command::no_root()` -- the child's root, an open directory of the
-  caller's or none, sent as the `T_SPAWN_EXT_ROOT` tail. Not with `current_dir`. Without a root
+- `Command::root(dir)`, `Command::confined_root(dir)` and `Command::no_root()` -- the child's root, an open directory of the
+  caller's, the same with the child confined, or none (confined as well), sent as the `T_SPAWN_EXT_ROOT` tail; the last call counts. Not with `current_dir`. Without a root
   the child finds nothing by path, turns no file into code, starts no child and no session with
   a file server, cannot use `SYS_PUTS` or control a terminal, and is killed when its parent ends.
   Its standard files are the parent's where nothing else is said (`Stdio::Inherit`).

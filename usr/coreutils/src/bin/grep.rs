@@ -1,12 +1,13 @@
-// grep [-cilnorvw] [--color[=WHEN]] [--beacon=WHEN] PATTERN [FILE...] --
+// grep [-cilnoqrvw] [--color[=WHEN]] [--beacon=WHEN] PATTERN [FILE...] --
 // print matching lines.
 //
 // "simple" per the roadmap: PATTERN is a LITERAL substring, not a regex (no
 // regex engine in libthyla-rs). -i case-insensitive, -v invert, -n line
 // numbers, -c count-only, -w whole-word match, -o print only the matched part,
-// -l print only names of files with a match, -r recurse into directories. No
-// operand FILE reads stdin. Input is read a line at a time (coreutils::stream),
-// so a file of any length is searched; only its longest line must fit.
+// -l print only names of files with a match, -q print nothing and end at the
+// first match, -r recurse into directories. No operand FILE reads stdin.
+// Input is read a line at a time (coreutils::stream), so a file of any length
+// is searched; only its longest line must fit.
 //
 // Beacon (docs/BEACON.md): at the Rich tier the SAME plain bytes go out,
 // bracketed by semantic frames -- `obj type=path` on the filename prefix
@@ -35,12 +36,13 @@ use coreutils::complain;
 use libthyla_rs::{eprintln, io};
 
 const USAGE: &str = "\
-usage: grep [-cilnorvw] [--color[=WHEN]] [--beacon=WHEN] PATTERN [FILE...]
+usage: grep [-cilnoqrvw] [--color[=WHEN]] [--beacon=WHEN] PATTERN [FILE...]
   Print lines matching PATTERN (a literal substring). No FILE reads stdin.
   -i  ignore case        -v  invert (non-matching lines)
   -n  line numbers       -c  count only
   -w  match whole words  -o  print only the matched part (one per line)
   -l  print only names of files that match
+  -q  print nothing; end at the first match (the status is the answer)
   -r  recurse into directories
   --color[=WHEN]  highlight matches (always | never | auto; default auto)
   --beacon=WHEN   semantic markup: auto (default) | always | never
@@ -50,6 +52,7 @@ Examples:
   grep foo file             # matching lines
   grep -rn foo .            # recurse, with file:line
   ls | grep .txt            # filter a pipe
+  grep -q foo file && echo yes
 ";
 
 #[no_mangle]
@@ -106,6 +109,7 @@ struct Flags {
     word: bool,
     only: bool,
     list: bool,
+    quiet: bool,
     recursive: bool,
     // SGR highlight, and the Rich tier's frames (the second turns the first off).
     on: bool,
@@ -157,8 +161,8 @@ fn emit_prefix(out: &mut io::OutSink, prefix: Option<&str>, n: usize, f: &Flags)
 
 /// Grep one input a line at a time (coreutils::stream), holding only the line
 /// being searched. Returns the match count. With -o, emits each matched span on
-/// its own line; with -l, stops reading at the first match (the caller prints
-/// the filename). -c output is the caller's job.
+/// its own line; with -l or -q, stops reading at the first match (the caller
+/// prints the filename for -l). -c output is the caller's job.
 fn grep_input<R: io::Read + ?Sized>(out: &mut io::OutSink, input: &mut R, pat: &[u8], f: &Flags, prefix: Option<&str>) -> Result<usize, stream::Error<err::Error>> {
     let mut matches = 0usize;
     stream::lines(
@@ -168,9 +172,9 @@ fn grep_input<R: io::Read + ?Sized>(out: &mut io::OutSink, input: &mut R, pat: &
                 return true;
             }
             matches += 1;
-            // One match suffices: -l prints only the name, and once the reader
-            // is gone only the verdict is left to find.
-            if f.list || out.reader_gone() {
+            // One match suffices: -l prints only the name, -q nothing, and once
+            // the reader is gone only the verdict is left to find.
+            if f.list || f.quiet || out.reader_gone() {
                 return false;
             }
             if f.count {
@@ -232,7 +236,7 @@ fn grep_path(out: &mut io::OutSink, path: &str, pat: &[u8], f: &Flags, how: Oper
             };
             let (mut any, mut err) = (false, false);
             for ent in entries {
-                if stopped(out, found || any) {
+                if stopped(out, f, found || any) {
                     break;
                 }
                 let ent = match ent {
@@ -263,7 +267,9 @@ fn grep_path(out: &mut io::OutSink, path: &str, pat: &[u8], f: &Flags, how: Oper
         {
             Ok(m) => {
                 let name = &*ui::listed(path, f.on || f.rich);
-                if f.list {
+                if f.quiet {
+                    // The status alone answers.
+                } else if f.list {
                     if m > 0 {
                         if f.rich {
                             {
@@ -300,14 +306,15 @@ fn grep_path(out: &mut io::OutSink, path: &str, pat: &[u8], f: &Flags, how: Oper
     }
 }
 
-/// Whether the search is over once stdout has failed. A reader that went away
+/// Whether the search is over: with -q once a line was selected, and once
+/// stdout has failed. A reader that went away
 /// leaves the verdict still to find if nothing was selected yet (`-c` writes a
 /// file's count of none): the rest is searched without output to a first
-/// match, as GNU's `-q` searches. With no match that reads all the command
+/// match, as `-q` searches. With no match that reads all the command
 /// would have read for a reader; after one, no later operand (nor its error) is
 /// reached.
-fn stopped(out: &mut io::OutSink, found: bool) -> bool {
-    out.failed() && (found || !out.reader_gone())
+fn stopped(out: &mut io::OutSink, f: &Flags, found: bool) -> bool {
+    (f.quiet && found) || (out.failed() && (found || !out.reader_gone()))
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -330,6 +337,7 @@ fn run(args: Args) -> i64 {
         word: false,
         only: false,
         list: false,
+        quiet: false,
         recursive: false,
         on: false,
         rich: false,
@@ -387,6 +395,7 @@ fn run(args: Args) -> i64 {
                     'w' => f.word = true,
                     'o' => f.only = true,
                     'l' => f.list = true,
+                    'q' => f.quiet = true,
                     'r' | 'R' => f.recursive = true,
                     _ => {
                         complain!("grep: invalid option -- '{}'", ch);
@@ -435,7 +444,9 @@ fn run(args: Args) -> i64 {
     if files.is_empty() {
         match grep_input(&mut out, &mut io::stdin(), pat, &f, None) {
             Ok(m) => {
-                if f.list {
+                if f.quiet {
+                    // The status alone answers.
+                } else if f.list {
                     if m > 0 {
                         let _ = writeln!(out, "(standard input)");
                     }
@@ -451,7 +462,7 @@ fn run(args: Args) -> i64 {
         }
     } else {
         for path in files {
-            if stopped(&mut out, any_match) {
+            if stopped(&mut out, &f, any_match) {
                 break;
             }
             let (a, e) = grep_path(&mut out, path, pat, &f, Operand::Named { prefix: show_prefix }, any_match);
@@ -466,7 +477,8 @@ fn run(args: Args) -> i64 {
         status_err = true;
     }
 
-    if status_err {
+    // With -q a selected line is the answer, whatever could not be read before it.
+    if status_err && !(f.quiet && any_match) {
         2
     } else if any_match {
         0

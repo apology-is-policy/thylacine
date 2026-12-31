@@ -23,6 +23,56 @@ needed the operator.
 
 ---
 
+## 2026-12-31 -- aux: a kernel test counts its own pages, and a search in vain rests
+
+**Three red tests that nobody had broken.** The kernel's suite on GitHub showed three new reds over a branch that had changed tests only. Each said that the pool was not as it had been. The list of bugs had a name for it, "somebody else moves the pool", and that was no cause. The kernel was made to print who moved it: whoever runs next on a CPU on which a thread of a program has ended gives that thread's five pages back, and in these three tests that was the thread that tells of memory pressure, every time.
+
+**A test's own count.** `test_pool_own()` follows the steps of the test's thread, of the threads that say they work for it, and the pages of the threads that one of these made, whoever frees them. 81 tests ask it now.
+
+**What the first conversion got wrong.** Some of these tests fill the pool, and computed what is free in it from their own count. It took a version that leaves a page behind at each look to see it: every test that compares has to be red there, and six were green. What is free is the whole machine's figure, and has a function of its own.
+
+**What the reading of the results got wrong.** An artificial noise of one page had left ten tests red, and all ten were filed as red by design. Three of them were not. The pool and the ledger are returned a moment apart, so a test that reads the two once can catch them between. And the tool that lists new reds took a test for red whose first line was not its verdict; one of the three was hidden by that. The tool reads whole tests now, all runs were judged again, and a version in which five pages come and go at every fourth look turns the old tests red and none of the new ones. One that keeps a page back is still seen.
+
+**A bound in each call is none on how often it comes.** For a block of up to 2 MiB the kernel takes idle memory from everybody, 32 MiB a call at most. Where no such block can be made, a program that asked every 10 ms kept another one's file out of the cache for good, for 1 % of a CPU. The operator voted a rest behind each search in vain, from 100 ms to a minute, that a find ends.
+
+**The room before the block.** The search was not the only place that took others' cache. The pool makes room before the block is looked for, and that was found twice: for a program's block while this was built, for a GPU buffer by round EEEEE. Both ask first whether the block is there.
+
+**A cure that was tried and not taken.** The round found that a program with two threads can end the rest by giving back a block of its own, and proposed to keep the count. With real threads that changed nothing (1.88 million pages read again in four seconds, 1.73 without it), since every search finds that block. Ordinary memory within the program's limit does more (3.03 million). So the rule stayed as voted, and the limit is written down.
+
+**Names, and grep.** halcyon, newns and viv were the last programs that said a name of the command line as it came. Round CCCCC found two texts of halcyon's that the reading had missed, and that no test would have noticed the loss of a guard. `grep -q` came out of our own scenarios: they had been written with it, and our grep did not know it.
+
+## 2026-12-31 -- main: a union goes whole, and a confined child is born in its root
+
+**What asked for it.** The browser starts a page's process so that it can name nothing but the fonts. On the device such a page found no font. `/lib/font` is two directories joined into one, the pool's in front and the system disk's behind it, and a mount of that name took the first alone. The network's process lost the certificates in the same way. Both directories could be listed, so the probe that only listed them had been green.
+
+**The vote (247).** Two changes in the kernel. A mount whose source is a union takes all its members, in their order, as Plan 9's `cmount` does. And a child can be born confined and with a root in one step (`SPAWN_ROOT_CONFINED`), so that the browser hands over no directory and the child has nothing to assemble.
+
+**The directory under a union.** A union's own directory is a member of it, and a copy of that member at another name would lead a walk back into the union it came from. The copy is marked, and what stands on it finds nothing mounted there. The first shape held for a walk and not for what comes after one. leda read it and named the cases: a handle on such a place, `..` out of a directory in it, a loan, a mount on it. The mark is on whatever stands there now, and each case has a test that is red without its line.
+
+**What the model said.** The mount table's model has the live graph now, so a cycle is looked for among the edges that are there and not among all that ever were. It has 41 configurations, and in 31 of them a planted fault breaks the rule it was planted against.
+
+**A container that deleted files.** `viv` took the names out of `/env` before it filled it for the container. Whoever had bound a directory of their own there lost the files in it. It was found on paper, while a test for a joined `/env` was being planned. `viv` gives the container its environment with the start now and changes nothing at `/env`. It also takes only the environment there: a directory under that name is somebody's, and no manifest granted it. And it takes no union for `/env` or `/net`, for all members would go into the container and only the first was ever looked at.
+
+**A witness that could not have been red.** The first test for those files joined the directory behind `/env`, and the old code deleted only from the first member: the file would have been there with the fault as well. The test binds it at the name itself now, and looks after every refusal. On the Mac both faults were planted. With the old deletion viv-run is red at that file, after the container with an environment of its own (KEPT-BY-OWN-ENV), and with the members counted by the names in the list of mounts it is red at a directory joined to `/env` under another name. Every leg before those is green.
+
+**The runs.** On GitHub, on b9c91919a (um-k10): the kernel's suite with four CPUs 3544 pass, with one 3519, and what fails is by name the 22 tests that fail on those machines for main too; all 64 planted faults seen, by 26 tests; the stack gate passes on main, on the branch and on the branch with its tests. The model on GitHub: ten clean configurations with the counts written down, 8,052,876 states in the largest, and 31 faults that each break the rule they were planted against. On the Mac, on a795ceff5: one boot with every probe, 3589 of 3593 pass and four are skipped, and a child that is born confined with a root and one whose root is a joined directory start a real program there; then the scenarios viv-run, ls-system-disk, ls-ci and r5f9-ash. The host checks ran on b9c91919a, 633 of 634 legs, and the one that was red ran again on a795ceff5 with all its faults.
+
+**Two host checks that the change broke.** The first session on the Mac ended after a few minutes, before any image was built. The check of a service's admission is a C file with its own idea of a process, and that process could not be confined; it can now, and two more planted faults ask whether anybody looks. The check of the serial port gave a driver eight seconds of the clock on the wall for sixteen million reads. It counts the time of the CPU now, which says something about the driver and nothing about what else the machine does.
+
+**A suite that had almost filled the kernel's window.** The kernel with its tests ends where the linker says stop, and the follow-up branch, with a few tests more, did not link. The suite's files are compiled for size now, in every kernel (`-fno-inline-functions -fno-unroll-loops -moutline`): 387 KiB less text, and the code under test is compiled as it was. Two things followed. The stack gate met pieces of code that the compiler shares between functions (`OUTLINED_FUNCTION_n`) and asked the source for names it does not have; it follows them now, and three cases of its own test say so.
+
+**A host check whose own kernel crashed.** `pouch-spawn-order` plants faults into the C library's start of a child and answers with a made-up kernel. One old fault leaves a pointer unset, and in the new cases with a confined root the made-up kernel read through it. It answers EFAULT now, as a kernel does, and all 68 faults of that check are seen.
+
+**Review.** Three rounds, holotype-reviewer on Opus 5.6 over Opus 5.6, and leda's reading before them. Round 1 (P0/P1/P2/P3): 1/0/2/3. The P0: a union that is copied lost the Linux mark of its members, so a program found through it would have started as a native one. Round 2: 0/0/2/7, both P2 in cures of round 1 that covered one of two places. Round 3: 0/0/0/5, clean. Each round compared the resolver with an oracle on the host, and from the second on with another thread that changes the table wherever the walker holds no lock.
+
+What is left open, and tracked: a step through a union reads the table twice, so a peer's change in between can make a name vanish for one look that is there before and after it. That is older than this work. Its cure is written, one lookup under one hold, and has its own branch and its own review to come.
+
+**The wrong turns.**
+
+- *Cures that covered one of two places,* twice. A handle on a union was cured and a base was not; a walk was cured and what comes after a walk was not.
+- *The first cure for the base left a walk under the mount* when a peer took the union apart at the wrong moment. Reading it did not show that. 213 wrong answers in 97,000 moments on the host did.
+- *A step of a new test in front of the control that needed the mounts before it.* One red, and the test's own.
+
 ## 2026-12-31 -- corona: 136 KiB at rest that nobody had lost (S29-842)
 
 **What was red.** `ls-halcyon-footprint` on the Mac, over the two terminal branches joined with main

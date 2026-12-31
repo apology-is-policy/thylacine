@@ -2223,12 +2223,12 @@ void test_9p_session_tables_are_paid_for(void) {
     for (u32 k = 0; k < 2; k++) {
         TEST_EXPECT_EQ(drive_session_open(s, 0), 0, "open");
         if (k == 0) p9_session_use_pool(s, NULL, NULL, 0);
-        u32 was   = capacity_pool_charged();
+        u32 was   = test_pool_own();
         grown[k]  = p9_session_reserve_tags(s, TAGS) | p9_session_reserve_fids(s, FIDS);
         filled[k] = (u32)p9_session_fill_fids_for_test(s, FIDS);
-        paid[k]   = capacity_pool_charged() - was;
+        paid[k]   = test_pool_own() - was;
         p9_session_destroy(s);
-        left[k]   = capacity_pool_charged() - was;
+        left[k]   = test_pool_own() - was;
     }
     TEST_ASSERT(per_page > 1u && per_page < 8u, "premise: nine chunks take two pages");
     TEST_ASSERT(grown[0] == 0 && grown[1] == 0, "both grow");
@@ -2289,7 +2289,7 @@ void test_9p_session_own_chunks_need_no_memory(void) {
     TEST_EXPECT_EQ(drive_session_open(s, 0), 0, "open");
     p9_session_use_pool(s, NULL, own, OWN);
     (void)image_cache_evict_idle_for_test();
-    u32 was  = capacity_pool_charged(), park = capacity_pool_pages() - was;
+    u32 was  = test_pool_own(), park = test_pool_room();
     capacity_pool_park_for_test(park);
     u32 async = 0, ops = 0, flushes = 0;
     u16 first = P9_NOTAG;
@@ -2306,11 +2306,11 @@ void test_9p_session_own_chunks_need_no_memory(void) {
     u32 held = s->n_active, chunks = s->n_chunks;
     bool from_memory = s->tag_dir != NULL;
     capacity_pool_unpark_for_test(park);
-    u32 free_pages = capacity_pool_charged() - was;
+    u32 free_pages = test_pool_own() - was;
     bool grew = p9_session_has_free_tag(s) && s->n_chunks == OWN + 2u;
-    u32 paid = capacity_pool_charged() - was;
+    u32 paid = test_pool_own() - was;
     p9_session_destroy(s);
-    u32 left = capacity_pool_charged() - was;
+    u32 left = test_pool_own() - was;
     TEST_EXPECT_EQ(async, (u32)TAGS / 4u, "async ops have a quarter of the chunks it has");
     TEST_EXPECT_EQ(ops, (u32)TAGS / 2u, "and ops half");
     TEST_EXPECT_EQ(flushes, ops, "each op's Tflush finds a tag");

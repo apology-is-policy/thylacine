@@ -19,17 +19,16 @@
 //      posting privilege (the interactive `viv run` from a session shell,
 //      where nothing past login holds MAY_POST_SERVICE, was refused at this
 //      very spawn before the channel went private);
-//   2. set our own /env to exactly the manifest's set (the child env is the
-//      kernel Env CLONE at spawn -- "inherits nothing the manifest does not
-//      name");
-//   3. pre-open every capability the container world needs as an fd: the
+//   2. pre-open every capability the container world needs as an fd: the
 //      rootfs, the /dio/proc + /dio/sys subtrees, the trivial /dev leaves,
 //      /env, /net when granted, and the diorama's /proc/<pid>/ctl kill
 //      channel -- fds survive chroot, paths do not;
-//   4. chroot to the rootfs (viv itself enters the container world; nothing
+//   3. chroot to the rootfs (viv itself enters the container world; nothing
 //      it still needs is path-reachable), then mount the held fds over the
-//      rootfs's anchor paths, chdir, and spawn the entrypoint;
-//   5. wait by-pid, then kill the diorama through the held ctl fd (its path
+//      rootfs's anchor paths, chdir, and spawn the entrypoint with the manifest's
+//      set as its whole environment -- it "inherits nothing the manifest does
+//      not name", and viv's own is not touched;
+//   4. wait by-pid, then kill the diorama through the held ctl fd (its path
 //      is gone -- and the container /proc would not show it anyway: the
 //      diorama is deliberately not a member of its own view) and reap it.
 //
@@ -54,11 +53,12 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 mod json;
 
 use libthyla_rs::{
-    eprintln, t_attach_9p, t_chdir, t_chroot, t_close, t_fstat, t_getpid, t_mount, t_note_mask,
-    t_open, t_pipe, t_putstr, t_read, t_spawn_full_argv, t_unlink, t_wait_pid_for, t_walk_create,
-    t_walk_open, t_write, TSpawnArgs, T_CAP_CSPRNG_READ, T_MNOEXEC, T_MREPL, T_NOTE_BIT_INTERRUPT,
-    T_NOTE_BIT_PIPE, T_OPATH, T_OREAD, T_OWRITE, T_SPAWN_PHENO_LINUX, T_S_IFDIR, T_S_IFMT,
-    T_WAIT_WNOHANG, T_WALK_CREATE_DMDIR, T_WALK_OPEN_FROM_ROOT,
+    eprintln, fd_devclass, t_attach_9p, t_chdir, t_chroot, t_close, t_fstat, t_getpid, t_mount, t_note_mask,
+    t_open, t_pipe, t_pread, t_putstr, t_read, t_spawn_full_argv, t_unmount, t_wait_pid_for, t_walk_create,
+    t_walk_open, t_write, TSpawnArgs, TSpawnExtEnv, T_CAP_CSPRNG_READ, T_MNOEXEC, T_MREPL, T_NOTE_BIT_INTERRUPT,
+    T_NOTE_BIT_PIPE, T_OPATH, T_OREAD, T_OWRITE, T_SPAWN_EXT_ENV, T_SPAWN_PHENO_LINUX,
+    T_SYS_SPAWN_ENV_DATA_MAX, T_S_IFDIR, T_S_IFMT, T_WAIT_WNOHANG, T_WALK_CREATE_DMDIR,
+    T_WALK_OPEN_FROM_ROOT,
 };
 use libthyla_rs::notes::{send, Notes, NoteTarget};
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
@@ -69,7 +69,8 @@ const CONFIG_MAX: usize = 64 * 1024;
 const ARGS_MAX: usize = 64;
 const ENV_MAX: usize = 64;
 const PATH_MAX: usize = 512;
-const ENV_NAME_MAX: usize = 128;
+const ENV_CLASS: u8 = b'E'; // the kernel's environment device
+const ENV_NAME_MAX: usize = 63; // the kernel's 64 count the NUL
 const ENV_VALUE_MAX: usize = 3900;
 
 // The ptyfs slave qid contract (PTS_FLAG | n<<8 | filekind) -- the is-a-pts
@@ -79,7 +80,7 @@ const PTS_QID_FLAG: u64 = 1 << 40;
 struct Manifest {
     root_path: String,
     args: Vec<String>,
-    env: Vec<(String, String)>,
+    env: Vec<u8>, // NUL-terminated NAME=VALUE records
     cwd: String,
     net_granted: bool,
     csprng_granted: bool,
@@ -93,8 +94,10 @@ struct Manifest {
 /// Whether viv was born with a standard error; what it opens itself may get the number later.
 static HAS_STDERR: AtomicBool = AtomicBool::new(false);
 
-/// To whoever started viv, or to the log when that gave it no descriptors.
+/// To whoever started viv, or to the log when that gave it no descriptors. A bundle's word in it
+/// drives no terminal.
 fn say(msg: &str) {
+    let msg: String = msg.chars().map(|c| if c.is_control() { '?' } else { c }).collect();
     if HAS_STDERR.load(Ordering::Relaxed) {
         eprintln!("viv: {}", msg);
     } else {
@@ -115,6 +118,21 @@ fn device_of(fd: i64) -> Option<u64> {
 /// Whether `net` is a tree of its own, and not a directory of a disk that `beside` lie on.
 fn mounted_apart(net: i64, beside: &[i64]) -> bool {
     device_of(net).is_some_and(|net| beside.iter().all(|&fd| device_of(fd).is_some_and(|d| d != net)))
+}
+
+/// How many mounts this namespace has: the lines of its own listing, `ns`, which stays open while
+/// they change, since after the chroot no path leads to it. None when it cannot be read.
+fn mounts(ns: i64) -> Option<usize> {
+    let (mut buf, mut off, mut lines) = ([0u8; 4096], 0i64, 0);
+    loop {
+        let n = unsafe { t_pread(ns, buf.as_mut_ptr(), buf.len(), off) };
+        match usize::try_from(n) {
+            Ok(0) => return Some(lines),
+            Ok(n) => lines += buf[..n].iter().filter(|&&b| b == b'\n').count(),
+            Err(_) => return None,
+        }
+        off += n;
+    }
 }
 
 /// Read a whole file, bounded. None on open failure, over-bound, or any read
@@ -152,8 +170,10 @@ fn read_file_bounded(path: &str, cap: usize) -> Option<Vec<u8>> {
 /// landing at the child's slots 0..n in order (a half-empty trio fails the
 /// whole spawn at the kernel's fd bump, so the caller decides the whole list
 /// from facts it holds -- see the entrypoint spawn). caps 0, no perms.
+/// `env`, NUL-terminated NAME=VALUE records, is the child's whole environment; None
+/// hands ours on.
 fn spawn_raw(name: &str, args: &[String], fds: &[u32], pheno_flags: u32,
-             cap_mask: u64) -> i64 {
+             cap_mask: u64, env: Option<&[u8]>) -> i64 {
     let mut argv_buf: Vec<u8> = Vec::new();
     argv_buf.extend_from_slice(name.as_bytes());
     argv_buf.push(0);
@@ -163,7 +183,13 @@ fn spawn_raw(name: &str, args: &[String], fds: &[u32], pheno_flags: u32,
         argv_buf.push(0);
         argc += 1;
     }
-    let req = TSpawnArgs {
+    #[repr(C)]
+    struct Record {
+        base: TSpawnArgs,
+        env: TSpawnExtEnv,
+    }
+    const _: () = assert!(core::mem::offset_of!(Record, env) == core::mem::size_of::<TSpawnArgs>());
+    let base = TSpawnArgs {
         name_va: name.as_ptr() as u64,
         argv_data_va: argv_buf.as_ptr() as u64,
         fd_list_va: if fds.is_empty() { 0 } else { fds.as_ptr() as u64 },
@@ -172,7 +198,7 @@ fn spawn_raw(name: &str, args: &[String], fds: &[u32], pheno_flags: u32,
         argc,
         fd_count: fds.len() as u32,
         perm_flags: 0,
-        ext_flags: 0,
+        ext_flags: if env.is_some() { T_SPAWN_EXT_ENV } else { 0 },
         cap_mask,
         principal_id: 0,
         primary_gid: 0,
@@ -185,7 +211,14 @@ fn spawn_raw(name: &str, args: &[String], fds: &[u32], pheno_flags: u32,
         pheno_flags,
         debug_flags: 0,
     };
-    unsafe { t_spawn_full_argv(&req as *const _) }
+    let block = env.unwrap_or(&[]);
+    let env = TSpawnExtEnv {
+        env_va: if block.is_empty() { 0 } else { block.as_ptr() as u64 },
+        env_len: block.len() as u32,
+        env_flags: 0,
+    };
+    let req = Record { base, env };
+    unsafe { t_spawn_full_argv(&req as *const Record as *const TSpawnArgs) }
 }
 
 /// Reap `pid` by-pid, returning its exit status (or -1 on a wait error).
@@ -289,7 +322,7 @@ fn extract_manifest(doc: &json::Json) -> Result<Manifest, &'static str> {
         args.push(s.to_string());
     }
 
-    let mut env: Vec<(String, String)> = Vec::new();
+    let mut env: Vec<u8> = Vec::new();
     if let Some(raw_env) = process.get("env") {
         let raw_env = raw_env.as_arr().ok_or("manifest: process.env not an array")?;
         if raw_env.len() > ENV_MAX {
@@ -302,11 +335,16 @@ fn extract_manifest(doc: &json::Json) -> Result<Manifest, &'static str> {
             if name.is_empty()
                 || name.len() > ENV_NAME_MAX
                 || value.len() > ENV_VALUE_MAX
+                || value.contains('\0')
                 || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
             {
                 return Err("manifest: env entry bounds");
             }
-            env.push((name.to_string(), value.to_string()));
+            env.extend_from_slice(s.as_bytes());
+            env.push(0);
+        }
+        if env.len() > T_SYS_SPAWN_ENV_DATA_MAX {
+            return Err("manifest: process.env is larger than a program can be given");
         }
     }
 
@@ -380,51 +418,6 @@ fn extract_manifest(doc: &json::Json) -> Result<Manifest, &'static str> {
         pheno_linux,
         sigpipe_selftest,
     })
-}
-
-/// Set our own /env to exactly the manifest's set: the entrypoint inherits the
-/// kernel Env clone at spawn. Runs pre-chroot (the /env device mount is only
-/// path-reachable there) and AFTER the diorama spawn, so only the entrypoint
-/// sees the manifest environment.
-fn set_own_env(env: &[(String, String)]) -> Result<(), &'static str> {
-    let edir = open_from_root("/env", T_OPATH);
-    if edir < 0 {
-        return Err("open /env");
-    }
-    // Clear the inherited set. Collect first: unlink-while-enumerating would
-    // race the readdir cursor. An unenumerable /env FAILS the run -- carrying
-    // the invoker's environment into the container would break "inherits
-    // nothing the manifest does not name".
-    let mut names: Vec<String> = Vec::new();
-    match libthyla_rs::fs::read_dir("/env") {
-        Ok(rd) => {
-            for ent in rd.flatten() {
-                names.push(ent.file_name().to_string());
-            }
-        }
-        Err(_) => {
-            let _ = unsafe { t_close(edir) };
-            return Err("enumerate /env");
-        }
-    }
-    for n in &names {
-        let _ = unsafe { t_unlink(edir, n.as_ptr(), n.len(), 0) };
-    }
-    for (name, value) in env {
-        let v = unsafe { t_walk_create(edir, name.as_ptr(), name.len(), T_OWRITE, 0o644) };
-        if v < 0 {
-            let _ = unsafe { t_close(edir) };
-            return Err("create /env entry");
-        }
-        let w = unsafe { t_write(v, value.as_ptr(), value.len()) };
-        let _ = unsafe { t_close(v) };
-        if w < 0 || w as usize != value.len() {
-            let _ = unsafe { t_close(edir) };
-            return Err("write /env entry");
-        }
-    }
-    let _ = unsafe { t_close(edir) };
-    Ok(())
 }
 
 /// Is our stdin (fd 0) a ptyfs SLAVE -- an interactive `viv run` under a pts's
@@ -581,7 +574,7 @@ fn run(bundle: &str, stdio_born: bool, notes: Option<&Notes>) -> Result<i64, Str
     let dio_args = [String::from("--vivarium"), format!("{}", my_pid)];
     let dio_fds: [u32; 2] = [c2s_rd as u32, s2c_wr as u32];
     let dio_pid = spawn_raw("/bin/diorama", &dio_args, &dio_fds,
-                            /*pheno_flags=*/0, /*cap_mask=*/0);
+                            /*pheno_flags=*/0, /*cap_mask=*/0, None);
     // Our copies of the SERVER ends go now, spawn or no spawn: while we hold
     // c2s_rd the diorama's death could never surface as EOF on our reads (a
     // ring with a live reader ref is not read_eof), and s2c_wr would keep the
@@ -667,11 +660,6 @@ fn run(bundle: &str, stdio_born: bool, notes: Option<&Notes>) -> Result<i64, Str
         fail!("open /dio/{proc,sys}");
     }
 
-    // --- the manifest environment (pre-chroot; see set_own_env) ------------
-    if let Err(e) = set_own_env(&m.env) {
-        fail!(e);
-    }
-
     // --- pre-open the container world's capabilities -----------------------
     let rootfs = open_from_root(&rootfs_path, T_OPATH);
     if rootfs < 0 {
@@ -691,6 +679,9 @@ fn run(bundle: &str, stdio_born: bool, notes: Option<&Notes>) -> Result<i64, Str
     let env_dev = open_from_root("/env", T_OPATH);
     if env_dev < 0 {
         fail!("open /env for the bind");
+    }
+    if fd_devclass(env_dev as i32) != Some(ENV_CLASS) {
+        fail!("/env here is a directory and not the environment; a container would be given what is in it");
     }
     let net_root = if m.net_granted {
         let fd = open_from_root("/net", T_OPATH);
@@ -725,7 +716,11 @@ fn run(bundle: &str, stdio_born: bool, notes: Option<&Notes>) -> Result<i64, Str
         noexec.push(("/dev/tty", t));
     }
     if let Some((path, _)) = noexec.iter().find(|(_, fd)| !mounted_apart(*fd, &[rootfs])) {
-        fail!(format!("{path} here is a directory of the container's own disk, and no tree of its own"));
+        fail!(format!("{path} here lies on the container's own disk, and is no tree of its own"));
+    }
+    let ns = open_from_root(&format!("/proc/{}/ns", unsafe { t_getpid() }), T_OREAD);
+    if ns < 0 {
+        fail!("open this namespace's list of mounts in /proc");
     }
 
     // --- enter the container world -----------------------------------------
@@ -743,6 +738,13 @@ fn run(bundle: &str, stdio_born: bool, notes: Option<&Notes>) -> Result<i64, Str
         binds.push(("/tmp", t, T_MREPL));
     }
     for (path, fd, flags) in &binds {
+        // A union is mounted with all its members, and of those only the first was looked at above. How
+        // many came along is what the mount added, with nothing there before it (T_MREPL would take that
+        // away in any case). The names in the listing do not tell: a member can have been joined under
+        // another name of the same directory.
+        let counted = matches!(*path, "/env" | "/net");
+        while counted && unsafe { t_unmount(path.as_ptr(), path.len()) } == 0 {}
+        let before = if counted { mounts(ns) } else { None };
         let rc = unsafe { t_mount(path.as_ptr(), path.len(), *fd, *flags) };
         if rc != 0 {
             reap_diorama(dio_pid, dio_ctl);
@@ -760,7 +762,17 @@ fn run(bundle: &str, stdio_born: bool, notes: Option<&Notes>) -> Result<i64, Str
                 _ => format!("recipe mount {} failed", path),
             });
         }
+        if counted {
+            match before.zip(mounts(ns)) {
+                Some((b, a)) if a <= b + 1 => {}
+                Some(_) => fail!(format!(
+                    "{path} here is several directories joined into one, and a container takes only one; \
+                     `ns` lists them, and unmount {path} takes the first one off")),
+                None => fail!("read this namespace's list of mounts"),
+            }
+        }
     }
+    let _ = unsafe { t_close(ns) };
     for (_, fd, _) in &binds {
         let _ = unsafe { t_close(*fd) };
     }
@@ -809,7 +821,7 @@ fn run(bundle: &str, stdio_born: bool, notes: Option<&Notes>) -> Result<i64, Str
     // OWN caps, so this confers nothing viv's launcher did not first grant viv.
     let child_caps: u64 = if m.csprng_granted { T_CAP_CSPRNG_READ } else { 0 };
     let child_pid = spawn_raw(&m.args[0], &m.args[1..], child_fds, pheno,
-                              child_caps);
+                              child_caps, Some(&m.env));
     if sp_w >= 0 {
         let _ = unsafe { t_close(sp_w) };
     }

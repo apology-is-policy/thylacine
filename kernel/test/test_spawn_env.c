@@ -252,7 +252,7 @@ static int se_spawn_path(const char *path, size_t path_len, bool env_set,
     return sys_spawn_full_argv_env_for_proc(current_thread()->proc,
             path, path_len, NULL, 0u, 0u, NULL, 0u, CAP_NONE, 0u,
             false, 0u, 0u, NULL, 0u, NULL, 0u, 0u, SPAWN_DEBUG_HELD,
-            NULL, 0u, 0u, env_set, blk, len, NULL, false, NULL, NULL);
+            NULL, 0u, 0u, env_set, blk, len, NULL, false, NULL, false, NULL);
 }
 
 static int se_spawn_held(bool env_set, const char *blk, u32 len) {
@@ -440,7 +440,7 @@ void test_spawn_env_refusals(void) {
     const struct proc_birth_job gone = { .pgid = 0x7fffff00u };
     int r_nojob  = sys_spawn_full_argv_env_for_proc(self, "/bin/hello", 10, NULL, 0u, 0u, NULL, 0u,
             CAP_NONE, 0u, false, 0u, 0u, NULL, 0u, NULL, 0u, 0u, SPAWN_DEBUG_HELD,
-            NULL, 0u, 0u, true, tiny, sizeof(tiny) - 1, NULL, false, NULL, &gone);
+            NULL, 0u, 0u, true, tiny, sizeof(tiny) - 1, NULL, false, NULL, false, &gone);
     u64 live_after = env_live_count();
 
     int leaked = 0;
@@ -682,7 +682,7 @@ static int se_spawn_under(struct MemoryAccount *account) {
     return sys_spawn_full_argv_env_for_proc(current_thread()->proc,
             "/bin/hello", 10, NULL, 0u, 0u, NULL, 0u, CAP_NONE, 0u,
             false, 0u, 0u, NULL, 0u, NULL, 0u, 0u, SPAWN_DEBUG_HELD,
-            NULL, 0u, 0u, false, NULL, 0u, account, false, NULL, NULL);
+            NULL, 0u, 0u, false, NULL, 0u, account, false, NULL, false, NULL);
 }
 
 // What the SPAWN_EXT_ACCOUNT tail reaches once the handler has resolved its handle, with
