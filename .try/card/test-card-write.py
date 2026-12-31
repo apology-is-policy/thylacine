@@ -1,0 +1,809 @@
+#!/usr/bin/env python3
+"""card-write.py against a Mac that is made up: cards that are changed for others at every step, mounts that come back, bytes that are not the
+recorded ones. A refusal is right only if no byte of any medium changed. --mutants takes each check out once; a case has to be red then."""
+import hashlib, importlib.util, itertools, json, multiprocessing, os, pathlib, subprocess, sys, tempfile, types
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import fatread, layout  # noqa: E402
+
+SOURCE = (HERE / 'card-write.py').read_text()
+UNIT, LIST = 4096, 5                      # one of the image's units says what files it has
+THREE = {'a': '1', 'c': fatread.FOLDER, 'c/d': '3'}
+MACS = {'.fseventsd': fatread.FOLDER, '.fseventsd/x': '7', '.Spotlight-V100': fatread.FOLDER, '.Spotlight-V100/y': fatread.FOLDER, '.Spotlight-V100/y/z': '8'}
+ids = itertools.count(1000)
+
+
+def load(text, at=HERE):
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader('w', loader=None))
+    m.__file__ = str(at / 'card-write.py')      # the list of what was written lies beside it
+    exec(compile(text, 'card-write.py', 'exec'), m.__dict__)
+    m.text = text
+    m.MIB, m.SIZE, m.FRONT, m.AROUND = UNIT, 40 * UNIT, 8 * UNIT, 512
+    # The image's own bytes are layout.py's, which test-card-image.py changes one by one.
+    m.layout = types.SimpleNamespace(rows=lambda b: b[:512], why_not=lambda b, rows: None if b[:512] == rows else 'another', other_scheme=layout.other_scheme)
+    # What is written behind the front is plan.py's, with a test of its own. A plan is the image here, and the name of what comes behind.
+    def planned(at, want=None):
+        b = at.read_bytes()
+        if want is not None and hashlib.sha256(b).hexdigest() != want:
+            raise ValueError('the plan is not the one that was agreed on')
+        name = at.with_suffix('.behind')
+        return hashlib.sha256(b).hexdigest(), [(0, b), *behind(name.read_text() if name.exists() else 'four')]
+    def writes(at):
+        said = at.with_suffix('.writes').read_text() if at.with_suffix('.writes').exists() else ''
+        if said == 'none':
+            raise FileNotFoundError('no plan.json')
+        return (b'the line', 8 * UNIT) if said else None
+    m.plan = types.SimpleNamespace(load=planned, writes=writes)
+    m.picture = types.SimpleNamespace(take=take)
+    # And what is on it is fatread.py's, which test-fatread.py looks at.
+    m.fatread = types.SimpleNamespace(FOLDER=fatread.FOLDER, tree=lambda b: json.loads(b[LIST * UNIT:(LIST + 1) * UNIT].rstrip(b'\0')))
+    return m
+
+
+def take(read, size, line, pool_at, to, role, look):
+    """What picture.py does, for a card of this size: each byte once, and nothing where something is wrong."""
+    assert (line, pool_at, role) == (b'the line', 8 * UNIT, 'before') and to.parent.name == 'r', 'of another card'
+    seen = b''
+    for at in range(0, size, UNIT):
+        b = read(UNIT, at)
+        look(at, b)
+        seen += b
+    to.mkdir()
+    (to / 'seen').write_bytes(seen)
+    return 'its folder is not kept' if (to.parent.parent / 'i.loose').exists() else None
+
+
+def behind(which):
+    """The runs behind the front. No sector is like another one, and none like a card's."""
+    at = {'four': [(8 * UNIT, 3), (20 * UNIT + 512, 2), (39 * UNIT - 512, 2), (40 * UNIT - 512, 1)], 'the last sector': [(40 * UNIT - 512, 1)], 'in the last MiB': [(39 * UNIT + 1024, 1)], 'none': []}[which]
+    return [(a, b''.join(bytes([0x80 + (a // 512 + i) % 101]) * 512 for i in range(n))) for a, n in at]
+
+
+PLACES = {'four': [[0, 8 * UNIT], [8 * UNIT, 8 * UNIT + 2048], [20 * UNIT, 20 * UNIT + 2048], [39 * UNIT - 1024, 40 * UNIT]], 'the last sector': [[0, 8 * UNIT], [39 * UNIT, 40 * UNIT]], 'in the last MiB': [[0, 8 * UNIT], [39 * UNIT, 40 * UNIT]], 'none': [[0, 8 * UNIT], [39 * UNIT, 40 * UNIT]]}
+WRITES = 15                               # of 'four': the empty table, 8 for the front, 5 behind it, the table
+
+
+class Medium:
+    def __init__(self, w, fill=0x11, size=None, parts=(('Windows_NTFS', 'Untitled'),), files=(), minor=20, removable=True, real=True, mounted=True, efi=None, block=512):
+        self.hidden = False
+        self.id, self.size, self.parts, self.files_, self.minor, self.removable, self.real = next(ids), size or w.SIZE, parts, set(files), minor, removable, real
+        self.part_ids = [next(ids) for _ in parts]
+        self.bytes, self.mounted, self.block = bytearray([fill]) * self.size, mounted, block
+        if efi is not None:
+            self.bytes[efi:efi + 8 or None] = b'EFI PART'
+
+    def again(self):
+        """Taken out and put in."""
+        self.id, self.part_ids, self.mounted = next(ids), [next(ids) for _ in self.parts], True
+
+
+class Mac:
+    def __init__(self, w, card):
+        self.w, self.slot, self.all, self.fds, self.when, self.n, self.sum = w, {'disk4': card}, [card], {}, {}, {}, {}
+        self.once = self.wrong_fd = self.short = self.lie = self.less = None
+        self.kept = []
+        self.ejected, self.busy, self.said, self.dirty, self.early, self.drops = [], False, [], set(), None, None
+        self.t, self.takes, self.gone = 0, 0, None
+
+    def _(self, what):
+        self.n[what] = self.n.get(what, 0) + 1
+        self.sum[what] = self.sum.get(what, 0) + 1
+        if (what, self.n[what]) in self.when:
+            self.when.pop((what, self.n[what]))()
+
+    def change(self, other):
+        self.all.append(other)
+        self.slot['disk4'] = other
+
+    def media(self, d):
+        self._('media')
+        m = self.slot.get(d)
+        if self.gone is not None and self.t >= self.gone:
+            m = self.behind if hasattr(self, 'behind') else None
+        if not m:
+            return []
+        parts = [] if m.hidden or any(o and f is m for f, o, _ in self.fds.values()) else m.parts
+        return [{'name': d, 'id': m.id, 'major': 1, 'minor': m.minor, 'size': m.size, 'whole': True, 'removable': m.removable, 'content': 'FDisk_partition_scheme'}] + [
+            {'name': f'{d}s{i + 1}', 'id': m.part_ids[i], 'major': 1, 'minor': m.minor + 1 + i, 'size': 1, 'whole': False, 'removable': True, 'content': p[0]} for i, p in enumerate(parts)]
+
+    def real(self, d): return self.slot[d].real
+    def volume(self, part): return self.slot[part[:5]].parts[int(part[6:]) - 1][1]
+    def mounts(self, d):
+        self._('mounts')
+        return ['/V'] if self.slot[d].mounted else []
+    def files(self, at): return self.slot['disk4'].files_
+    def unmount(self, d): self.slot[d].mounted = False
+
+    def open(self, d, write):
+        self._('open')
+        if write:
+            self.kept.append('the dialog')
+        m = self.wrong_fd or self.slot[d]
+        fd = len(self.fds) + 3
+        self.fds[fd] = (m, write, m.id)
+        self._('opened')
+        return fd
+
+    def device(self, fd): return 1, self.fds[fd][0].minor, self.fds[fd][0].block, self.fds[fd][0].size // self.fds[fd][0].block
+
+    def eject(self, fd):
+        if self.dirty:
+            self.early = 'ejected, and not flushed'
+        self._('eject')
+        if self.busy or self.fds[fd][2] != self.fds[fd][0].id:
+            raise OSError('busy')
+        self.ejected.append(self.fds[fd][0])
+        self.gone = self.t + self.takes
+    def pause(self, s): self.t += s
+    def read(self, fd, n, at):
+        self._('read')
+        if self.once == self.n['read']:
+            self.slot['disk4'].mounted = False
+        m = self.fds[fd][0]
+        b = bytes(m.bytes[at:at + n])
+        return bytes(n) if self.lie and self.n.get('write') else b[:-512] if self.less else b
+    def write(self, fd, b, at):
+        self._('write')
+        m, w, i = self.fds[fd]
+        assert w, 'a write through a descriptor for reading'
+        if i != m.id:
+            raise OSError('the medium is gone')
+        if 0 in self.dirty or at == 0 and self.dirty:
+            self.early = f'written at {at}, and {sorted(self.dirty)[:3]} was not flushed'
+        self.dirty.add(at)
+        if self.short:
+            b = b[:512]
+        if self.n['write'] != self.drops:             # it says that it wrote, and did not
+            m.bytes[at:at + len(b)] = b
+        return len(b)
+    def sync(self, fd):
+        self._('sync')
+        self.dirty.clear()
+    def close(self, fd):
+        m, write, _ = self.fds[fd]
+        self.fds[fd] = (m, False, None)
+        if write:                       # as macOS does it: other partitions, with new numbers
+            m.part_ids = [next(ids) for _ in m.parts]
+        self._('close')
+
+
+def image(w, files=THREE, fill=0x77):
+    b = bytearray([fill] * w.FRONT)
+    b[LIST * UNIT:(LIST + 1) * UNIT] = (files if type(files) is bytes else json.dumps(files).encode()).ljust(UNIT, b'\0')
+    b[450], b[466], b[510], b[511] = 0x0c, 0x39, 0x55, 0xaa
+    return bytes(b)
+
+
+def run(w, work, case):
+    """One case from the record to the end. True if all is as it has to be."""
+    img, card = image(w), Medium(w, **case.get('card', {}))
+    if case.get('ours_before'):
+        card.bytes[:UNIT] = img[:UNIT]
+    if 'used' in case:                      # by a computer that wrote on it
+        card.bytes[:w.FRONT] = image(w, case['used'], 0x66)
+        card.bytes[:512] = case.get('table', img[:512])
+    mac, want, ledger = Mac(w, card), hashlib.sha256(img).hexdigest(), work / 'ledger'
+    (work / 'i').write_bytes(img)
+    which = case.get('behind', 'four')
+    (work / 'i.behind').write_text(which)
+    if case.get('writes'):
+        (work / 'i.writes').write_text(str(case['writes']))
+    if case.get('loose'):
+        (work / 'i.loose').touch()
+    for at, b in case.get('has', []):
+        card.bytes[at:at + len(b)] = b
+    kept = []
+
+    def keep(p):
+        kept.append((p.relative_to(work.parent).as_posix().partition('/')[2], p.is_dir() and sorted(x.name for x in p.iterdir() if x.name[0] in 'rb')))
+        case.get('keeps', {}).get(len(kept), lambda work: None)(work)
+    w.keep, mac.kept = keep, kept
+    mac.ledger = ledger
+    if case.get('no_plan'):
+        (work / 'i').unlink()
+    if case.get('ledger') == 'text':
+        case = {**case, 'ledger': json.dumps(' '.join([hashlib.sha256(bytes(card.bytes[:w.FRONT])).hexdigest()] * 2))}
+    if 'ledger' in case:
+        ledger.write_text(case['ledger'] if type(case['ledger']) is str else json.dumps([hashlib.sha256(bytes(card.bytes[:w.FRONT])).hexdigest()] if case['ledger'] else ['0' * 64]))
+    if case.get('told') == 'one of ours':
+        ledger.write_text(json.dumps(['0' * 64, want] + [hashlib.sha256(bytes(card.bytes[:w.FRONT])).hexdigest()] * case.get('listed', False)))
+    def arm(fn):
+        mac.n, mac.when = {}, {}
+        if fn:
+            fn(mac, w)
+    old = {id(card): bytes(card.bytes)}
+    end = 'written'
+    told = []
+
+    def sink(what):
+        told.append(what)
+        if case.get('deaf') and len(told) in case['deaf']:
+            raise BrokenPipeError(32, 'gone')
+        mac.said.append(what)
+    try:
+        arm(case.get('during_record'))
+        try:
+            w.record(mac, 'disk4', work / 'r', work / 'i', ledger, work / 'i' if case.get('told') else None)
+        except w.No as e:
+            if not case.get('anyhow'):
+                raise
+            mac.said.append(str(e))
+        arm(None)
+        old = {id(m): bytes(m.bytes) for m in mac.all}
+        if case.get('between'):
+            case['between'](mac, w, work)
+            old = {id(m): bytes(m.bytes) for m in mac.all}
+        arm(case.get('during_write'))
+        w.put(mac, 'disk4', work / 'r', work / 'i', case.get('want', want), ledger, sink)
+    except w.No as e:
+        end = 'no'
+        mac.said.append(str(e))
+    except (subprocess.CalledProcessError, KeyboardInterrupt, ValueError, *([OSError] if 'keeps' in case or case.get('writes') == 'none' else [])) as e:
+        end = 'no' if not mac.sum.get('write') else 'a write that ends without a word'
+        mac.said.append(str(e))
+    except w.Unsaid as e:
+        end = 'unsaid'
+        mac.said.append(str(e))
+    except w.Half as e:
+        end = 'half'
+        mac.said.append(str(e))
+    except w.Unseen as e:
+        end = 'unseen'
+        mac.said.append(str(e))
+    shot = work / 'r/before/seen'
+    if shot.exists() != (bool(case.get('writes')) and end in ('written', 'unsaid')) or shot.exists() and shot.read_bytes() != bytes(card.bytes):
+        return 'a picture where none is wanted, none where one is, or one of something else'
+    if end == 'unseen' and ('ejected' in told or not mac.sum.get('close') or case.get('lists', True) != (ledger.is_file() and want in json.loads(ledger.read_text()))):
+        return 'a card without a picture is ejected, or not closed, or not on the list'
+    if mac.early and not case.get('no_flush') and end != 'half':
+        return mac.early
+    if mac.when:
+        return f'what was to happen did not: {list(mac.when)}'
+    if end != case['end']:
+        return f'{end}, and not {case["end"]}'
+    for what, most in case.get('most', {}).items():
+        if mac.sum.get(what, 0) > most:
+            return f'{mac.sum[what]} times {what}, and not {most}'
+    if case.get('no_record') and [p.name for p in work.iterdir() if p.name.startswith('r')]:
+        return 'something of it was kept'
+    if case.get('says') and not any(case['says'] in s for s in mac.said):
+        return f'it says {mac.said}'
+    if case.get('has_said') and not any(case['has_said'] in s for s in mac.said):
+        return f'it says {mac.said}'
+    if 'stays' in case and sorted(p.relative_to(work).as_posix() for p in work.rglob('*') if p.name[0] in 'rbx') != case['stays']:
+        return f'there is {sorted(p.relative_to(work).as_posix() for p in work.rglob("*"))}'
+    if (work / 'r/record.json').exists() and ((work / 'r').stat().st_mode & 0o77 or (work / 'r/before.img').stat().st_mode & 0o77):
+        return 'others can read the record'
+    if end == 'half' and mac.sum.get('write', 0) in range(2, WRITES) and any(card.bytes[:512]):
+        return 'half a card, and it has a table'
+    if [m for m in mac.ejected if m is not card]:
+        return 'another card was ejected'
+    if end == 'no':
+        bad = [m for m in mac.all if bytes(m.bytes) != old.get(id(m), bytes([m.bytes[0]]) * m.size)]
+        return 'a refusal, and bytes changed' if bad else None
+    if end in ('written', 'unsaid', 'unseen'):
+        right = bytearray(img + old[id(card)][w.FRONT:])
+        for at, b in behind(which):
+            right[at:at + len(b)] = b
+        if card.bytes != right:
+            return 'written wrong'
+        if [m for m in mac.all if m is not card and bytes(m.bytes) != old.get(id(m), bytes([m.bytes[0]]) * m.size)]:
+            return 'another card changed'
+        if end == 'unseen':
+            return None
+        if ('ejected' in told) != bool(mac.ejected and mac.t >= mac.gone):
+            return f'whether it is ejected: {told}'
+        if case.get('ejects', True) != bool(mac.ejected) or case.get('lists', True) != (ledger.is_file() and want in list(json.loads(ledger.read_text()))):
+            return 'not ejected, or not in the list'
+        both = ['before.img', 'record.json']
+        if kept != [('r.part/before.img', False), ('r.part/record.json', False), ('r.part', both), ('', ['r']), ('r/before.img', False), ('r/record.json', False), ('r', both), ('', case.get('beside', ['r'])), 'the dialog'] + [('r', ['before', *both])] * bool(case.get('writes')):
+            return f'the record is not kept: {kept}'
+        if (work / 'r/before.img').read_bytes() != b''.join(old[id(card)][a:e] for a, e in PLACES[which]) or json.loads((work / 'r/record.json').read_text())['places'] != PLACES[which]:
+            return 'the old bytes are not saved'
+    return None
+
+
+def when(what, n, do):
+    def arm(mac, w):
+        mac.when[(what, n)] = lambda: do(mac, w)
+    return arm
+
+
+def twin(mac, w):
+    """Another card of the same size, blank too, with the same bytes, that the Mac gave the same name and number."""
+    mac.change(Medium(w, mounted=False))
+
+
+def twin_other_bytes(mac, w): mac.change(Medium(w, fill=0x22, mounted=False))
+def back(mac, w): mac.slot['disk4'].again(); mac.slot['disk4'].mounted = False
+def mounted(mac, w): mac.slot['disk4'].mounted = True
+def out(mac, w): mac.slot.clear()
+def fails(mac, w): raise subprocess.CalledProcessError(1, 'mount')
+def garbage(mac, w): raise ValueError('no plist')
+def pressed(mac, w): raise KeyboardInterrupt
+def busy(mac, w): raise OSError('close')
+def no_flush(mac, w): raise OSError(102, 'Operation not supported on socket')
+def broken(mac, w): raise OSError(5, 'Input/output error')
+def hidden(mac, w): mac.slot['disk4'].hidden = True
+def shown(mac, w): mac.slot['disk4'].hidden = False
+def touched(mac, w): mac.slot['disk4'].bytes[5000] ^= 1
+def touched_at_the_end(mac, w): mac.slot['disk4'].bytes[-1] ^= 1
+def damaged(path):
+    b = bytearray(path.read_bytes())
+    b[-700] ^= 1
+    path.write_bytes(b)
+def touched_at(at): return lambda mac, w: mac.slot['disk4'].bytes.__setitem__(at, mac.slot['disk4'].bytes[at] ^ 1)
+def touched_and_back(at):
+    """One read of it brings another byte, and the card is as it was once that is over."""
+    def f(mac, w):
+        m, read = mac.slot['disk4'], type(mac).read
+        def once(fd, n, a):
+            b = bytearray(read(mac, fd, n, a))
+            if a <= at < a + n:
+                b[at - a] ^= 1
+                del mac.read
+            return bytes(b)
+        mac.read = once
+    return f
+def no_disk(work): raise OSError(5, 'Input/output error')
+def is_there_too(work):
+    """Somebody makes a record of that name meanwhile."""
+    (work / 'r').mkdir()
+    (work / 'r/x').touch()
+def begun_anew(work):
+    """The record has its name, and somebody begins another one before it is known to be kept."""
+    (work / 'r.part').mkdir()
+    (work / 'r.part/x').touch()
+    no_disk(work)
+def cannot_go(work):
+    (work / 'r.part').chmod(0o500)
+    no_disk(work)
+def said_otherwise(key, value):
+    """The record says something else."""
+    def f(mac, w, d):
+        rec = json.loads((d / 'r/record.json').read_text())
+        assert rec[key] != value
+        (d / 'r/record.json').write_text(json.dumps({**rec, key: value}))
+    return f
+def pressed_at_line(what):
+    """A key, at the moment when this line of the program is to run: between two steps, where no answer of the Mac's can bring it."""
+    def f(mac, w):
+        n = 1 + next(i for i, line in enumerate(w.text.splitlines()) if line.strip() == what)
+
+        def trace(frame, event, arg):
+            if frame.f_code.co_filename != 'card-write.py':
+                return None
+            if event == 'line' and frame.f_lineno == n:
+                sys.settrace(None)
+                raise KeyboardInterrupt
+            return trace
+        sys.settrace(trace)
+    return f
+def pressed_at_the_list(w):
+    """A key, at the moment when the list of what was written gets its name."""
+    replace = w.os.replace
+
+    def once(*a):
+        w.os = os
+        raise KeyboardInterrupt
+    w.os = types.SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if not k.startswith('__')})
+    w.os.replace = once
+def other_behind_the_fd(mac, w):
+    mac.wrong_fd = Medium(w, minor=30)
+    mac.all.append(mac.wrong_fd)
+
+
+LOOKS = 37                                # reads of `put` before the picture: three times the twelve pieces, and the empty table
+OURS = (('Windows_FAT_32', 'THYLACINE'),)
+READ = OURS + (('0x39', None),) * 2                 # with the two partitions that are read
+SEEN = dict(card=dict(parts=OURS), used=THREE | MACS, told='one of ours')        # ours, and the Mac was at it
+LINUX = (('Windows_FAT_32', 'bootfs'), ('Linux', None))
+CASES = {
+    'blank': dict(end='written'),
+    'ours again': dict(end='written', card=dict(parts=OURS), ledger=True),
+    'the name of ours, and bytes that nobody wrote here': dict(end='no', no_record=True, card=dict(parts=OURS), ledger=False),
+    'the name of ours, and nothing was ever written': dict(end='no', card=dict(parts=OURS)),
+    'ours, and the Mac was at it': dict(SEEN, end='written'),
+    'the same, and not mounted': dict(SEEN, end='written', card=dict(parts=OURS, mounted=False)),
+    'the same, and only one folder of the Mac\'s': dict(SEEN, end='written', used=THREE | {'.fseventsd': fatread.FOLDER}),
+    'the same, and nothing of the Mac\'s': dict(SEEN, end='written', used=THREE),
+    'the same, and no image is told': dict(SEEN, end='no', no_record=True, told=None, ledger=False, says='no image that was written here'),
+    'an image is told that nobody wrote here': dict(SEEN, end='no', most=dict(open=0), told='any', ledger=False, says='was not written here'),
+    'an image is told, and nothing was ever written': dict(SEEN, end='no', most=dict(open=0), told='any', says='was not written here'),
+    'another image that was written here is on it': dict(SEEN, end='no', no_record=True, used=THREE | {'d': '4'}, listed=True, says="['d']"),
+    'the same image twice on the list': dict(SEEN, end='written', used=THREE, listed=True),
+    'the name of ours, and a file more': dict(SEEN, end='no', no_record=True, used=THREE | MACS | {'d': '4'}, says="['d']"),
+    'the name of ours, and an empty folder more': dict(SEEN, end='no', no_record=True, used=THREE | MACS | {'d': fatread.FOLDER}, says="['d']"),
+    'the name of ours, and a file less': dict(SEEN, end='no', no_record=True, used={n: THREE[n] for n in ('c', 'c/d')} | MACS, says="['a']"),
+    'the name of ours, and another file': dict(SEEN, end='no', no_record=True, used=THREE | MACS | {'a': '9'}, says="['a']"),
+    'the name of ours, and nothing on it': dict(SEEN, end='no', no_record=True, used={}, says="['a', 'c', 'c/d']"),
+    'a file that has the name of a folder of the Mac\'s': dict(SEEN, end='no', no_record=True, used=THREE | {'.fseventsd': '7'}, says="['.fseventsd']"),
+    'a folder of the Mac\'s where it leaves none': dict(SEEN, end='no', no_record=True, used=THREE | {'c/.fseventsd': fatread.FOLDER}, says="['c/.fseventsd']"),
+    'the name of ours, and laid out in another way': dict(SEEN, end='no', no_record=True, table=b'\x66' * 512, says='not laid out'),
+    'the name of ours, and files that cannot be read': dict(SEEN, end='no', no_record=True, used=b'?'),
+    'ours, and another card behind the look at it': dict(SEEN, end='no', no_record=True, during_record=when('open', 1, lambda m, w: m.change(Medium(w, parts=OURS, mounted=False)))),
+    'a Linux card, and an image is told': dict(SEEN, end='no', most=dict(open=0), card=dict(parts=LINUX)),
+    'another name, and the same files': dict(SEEN, end='no', most=dict(open=0), card=dict(parts=LINUX[:1])),
+    'blank, and an image is told': dict(end='no', most=dict(open=0), told='one of ours', says='has not the name of ours'),
+    'a Linux card': dict(end='no', most=dict(open=0), card=dict(parts=LINUX)),
+    'one Linux partition': dict(end='no', card=dict(parts=(('Linux', None),))),
+    'two partitions, the first like ours': dict(end='no', card=dict(parts=OURS + (('Linux', None),)), ledger=True),
+    'blank, and not empty': dict(end='no', card=dict(files=['photo.jpg'])),
+    'blank, and not mounted': dict(end='no', card=dict(mounted=False)),
+    'another size': dict(end='no', card=dict(size=41 * UNIT), most=dict(open=0)),
+    'not removable': dict(end='no', most=dict(open=0), card=dict(removable=False)),
+    'an image or a disk inside': dict(end='no', most=dict(open=0), card=dict(real=False)),
+    'another image than agreed': dict(end='no', want='00'),
+    'changed before the record opens it': dict(end='no', during_record=when('open', 1, twin)),
+    'another disk behind the record\'s descriptor': dict(end='no', during_record=when('open', 1, other_behind_the_fd), most=dict(read=0), no_record=True),
+    'mounted again while it is recorded': dict(end='no', no_record=True, during_record=when('read', 3, mounted)),
+    'changed while it is recorded': dict(end='no', no_record=True, during_record=when('read', 3, twin)),
+    'a twin between record and write': dict(end='no', most=dict(open=1), between=lambda m, w, d: twin(m, w)),
+    'taken out and put in again': dict(end='no', between=lambda m, w, d: back(m, w)),
+    'its partitions are gone while it is recorded': dict(end='no', no_record=True, during_record=when('open', 1, hidden)),
+    'its partitions are gone between': dict(end='no', most=dict(open=1), between=lambda m, w, d: hidden(m, w)),
+    'its partitions are gone, and back once it is closed': dict(end='no', no_record=True, during_record=lambda m, w: (when('open', 1, hidden)(m, w), when('close', 1, shown)(m, w))),
+    'taken out': dict(end='no', between=lambda m, w, d: out(m, w)),
+    'mounted between': dict(end='no', most=dict(open=1), between=lambda m, w, d: mounted(m, w)),
+    'a byte changed between': dict(end='no', between=lambda m, w, d: touched(m, w)),
+    'a byte at the end changed between': dict(end='no', between=lambda m, w, d: touched_at_the_end(m, w)),
+    'the saved bytes are damaged': dict(end='no', most=dict(open=1), between=lambda m, w, d: damaged(d / 'r/before.img'), says='not whole'),
+    'the saved bytes are gone': dict(end='no', most=dict(open=1), between=lambda m, w, d: (d / 'r/before.img').write_bytes(b'')),
+    'what is saved is damaged as it is saved': dict(end='no', no_record=True, during_record=when('close', 1, lambda m, w: damaged(m.ledger.parent / 'r.part/before.img')), says='not what was read'),
+    'the record is of another name': dict(end='no', between=lambda m, w, d: (d / 'r/record.json').write_text((d / 'r/record.json').read_text().replace('"disk": "disk4"', '"disk": "disk5"'))),
+    'no record': dict(end='no', most=dict(open=1), between=lambda m, w, d: (d / 'r/record.json').unlink(), says='there is no record'),
+    'a twin while the dialog stands': dict(end='no', during_write=when('open', 1, twin)),
+    'a twin with other bytes while the dialog stands': dict(end='no', during_write=when('open', 1, twin_other_bytes)),
+    'a twin right behind the dialog': dict(end='no', during_write=when('opened', 1, twin)),
+    'mounted behind the dialog': dict(end='no', during_write=when('opened', 1, mounted)),
+    'another disk behind the descriptor': dict(end='no', during_write=when('open', 1, other_behind_the_fd)),
+    'a twin while the old bytes are read': dict(end='no', during_write=when('read', 4, twin)),
+    'mounted while the old bytes are read': dict(end='no', during_write=when('read', 4, mounted)),
+    'taken out while the old bytes are read': dict(end='no', during_write=when('read', 4, out)),
+    'taken out while it is written': dict(end='half', during_write=when('write', 3, back)),
+    'mounted once it is written': dict(end='half', during_write=when('write', WRITES, mounted)),
+    'mounted while it is written': dict(end='half', during_write=when('write', 3, mounted), most=dict(write=3), says='mounted before'),
+    'ours before, mounted while it is written again': dict(end='half', card=dict(parts=OURS), ours_before=True, ledger=True, during_write=when('write', 3, mounted), most=dict(write=3)),
+    'a tool fails while it is written': dict(end='half', during_write=when('mounts', 6, fails), says='CalledProcessError', most=dict(write=2)),
+    'a tool fails once it is written': dict(end='half', during_write=when('media', 4, garbage), says='ValueError'),
+    'a key is pressed while it is written': dict(end='half', during_write=when('write', 2, pressed), says='KeyboardInterrupt'),
+    'a tool fails before the first byte': dict(end='no', during_write=when('mounts', 2, fails), most=dict(write=0)),
+    'mounted, and it cannot be closed': dict(end='half', during_write=lambda m, w: (when('write', 3, mounted)(m, w), when('close', 1, busy)(m, w)), says='mounted before'),
+    'nobody hears that it is written': dict(end='unsaid', deaf=(1,), says='written, and read back'),
+    'nobody hears anything': dict(end='unsaid', deaf=(1, 2, 3, 4), says='ejected'),
+    'nobody hears that it is not ejected': dict(end='unsaid', ejects=False, deaf=(2,), during_write=lambda m, w: setattr(m, 'busy', True), says='by hand'),
+    'nobody hears that it is not on the list': dict(end='unsaid', lists=False, deaf=(2,), during_write=when('write', 2, lambda m, w: m.ledger.mkdir()), says='on the list'),
+    'it cannot be closed': dict(end='written', during_write=when('close', 1, busy), says='could not be closed'),
+    'the list is none': dict(end='no', card=dict(parts=OURS), ledger='{}', no_record=True),
+    'the list is a text that has the digest in it': dict(end='no', card=dict(parts=OURS), ledger='text', no_record=True),
+    'the list is damaged before the write': dict(end='no', between=lambda m, w, d: (d / 'ledger').write_text('{}'), most=dict(open=1)),
+    'the list is damaged while it is written': dict(end='written', lists=False, during_write=lambda m, w: when('write', 2, lambda m, w: m.ledger.write_text('{}'))(m, w), says='on the list'),
+    'a short write': dict(end='half', most=dict(write=2), during_write=lambda m, w: setattr(m, 'short', True), says=f'of the {UNIT - 512} bytes at 512 it took 512'),
+    'it reads back as something else': dict(end='half', during_write=lambda m, w: setattr(m, 'lie', True), most=dict(write=WRITES - 1), says='has no table yet'),
+    'it reads back as something else once it has its table': dict(end='half', during_write=when('write', WRITES, touched_at(20 * UNIT)), says=f'as something else at {20 * UNIT}'),
+    'the empty table is read back short': dict(end='half', during_write=when('read', 13, lambda m, w: setattr(m, 'less', True)), most=dict(write=1), says='still there'),
+    'the empty table cannot be read back': dict(end='half', during_write=when('read', 13, busy), most=dict(write=1), says='OSError'),
+    'taken out before it gets its table': dict(end='half', during_write=when('read', 25, back), most=dict(write=WRITES - 1), says='another card than before'),
+    'the reader takes no flush': dict(end='written', no_flush=True, during_write=lambda m, w: [when('sync', n, no_flush)(m, w) for n in (1, 2, 3, 4)], says='the reader has no flush'),
+    'the reader fails at a flush of nothing': dict(end='no', during_write=when('sync', 1, broken), most=dict(write=0), says='nothing was written yet'),
+    'the flush of the empty table fails': dict(end='half', during_write=when('sync', 2, broken), most=dict(write=1), says='Input/output'),
+    'the flush of the data fails': dict(end='half', during_write=when('sync', 3, broken), most=dict(write=WRITES - 1), says='Input/output'),
+    'the flush of the table fails': dict(end='half', during_write=when('sync', 4, broken), says='Input/output'),
+    'a key is pressed while it is flushed': dict(end='half', during_write=when('sync', 2, pressed), most=dict(write=1), says='KeyboardInterrupt'),
+    'taken out as it is flushed': dict(end='half', during_write=when('sync', 2, lambda m, w: (back(m, w), no_flush(m, w))), most=dict(write=2)),
+    'a start from RAM': dict(end='written', behind='none'),
+    'a start from RAM, over one that was read': dict(SEEN, end='written', behind='none', card=dict(parts=READ)),
+    'read before, and ours again': dict(end='written', card=dict(parts=READ), ledger=True),
+    'read before, and the Mac was at it': dict(SEEN, end='written', card=dict(parts=READ)),
+    'ours, and one partition more': dict(end='no', most=dict(open=0), card=dict(parts=READ[:2]), ledger=True),
+    'ours, and a third one of somebody\'s': dict(end='no', most=dict(open=0), card=dict(parts=READ[:2] + (('Linux', None),)), ledger=True),
+    'no partition at all': dict(end='no', most=dict(open=0), card=dict(parts=())),
+    'the image that was told has the other table': dict(SEEN, end='no', no_record=True, table=bytes(450) + b'\x0c' + bytes(59) + b'\x55\xaa', says='not laid out'),
+    'a sector behind the front is there already': dict(end='no', no_record=True, has=[(20 * UNIT + 1024, behind('four')[1][1][512:])], says='1 sectors behind the front'),
+    'the last sector is there already': dict(end='no', no_record=True, has=behind('four')[3:], says='a new salt'),
+    'a sector beside a run changed between': dict(end='no', between=lambda m, w, d: touched_at(20 * UNIT + 1536)(m, w), says=f'its bytes at {20 * UNIT + 1536} '),
+    'a sector before a run changed between': dict(end='no', between=lambda m, w, d: touched_at(39 * UNIT - 513)(m, w), says=f'its bytes at {39 * UNIT - 513} '),
+    'the last MiB changed between, before the only run in it': dict(end='no', behind='the last sector', between=lambda m, w, d: touched_at(39 * UNIT)(m, w), says=f'its bytes at {39 * UNIT} '),
+    'one run in the last MiB, not at its end': dict(end='written', behind='in the last MiB'),
+    'the last sector alone': dict(end='written', behind='the last sector'),
+    'a reader that writes more than it was told': dict(end='half', during_write=when('write', 11, touched_at(20 * UNIT)), most=dict(write=WRITES - 1), says=f'something else at {20 * UNIT}'),
+    'the record was made for another plan': dict(end='no', between=said_otherwise('plan', '0' * 64), most=dict(open=1), says='for another plan'),
+    'the record has other places': dict(end='no', between=said_otherwise('places', PLACES['none']), most=dict(open=1), says='not whole'),
+    'the plan is another one now': dict(end='no', between=lambda m, w, d: (d / 'i').write_bytes(image(w, fill=0x78)), most=dict(open=1), says='was agreed on'),
+    'the record is for a folder that has no plan': dict(end='no', most=dict(open=0), no_record=True, no_plan=True, says='is no plan'),
+    'it is not there to be recorded': dict(end='no', most=dict(open=0), no_record=True, during_record=when('media', 1, out)),
+    'it cannot be read to its end': dict(end='no', no_record=True, during_record=when('read', 12, lambda m, w: setattr(m, 'less', True)), says='cannot be read at'),
+    'a GUID table in the last sector': dict(end='no', card=dict(efi=-512), no_record=True),
+    'the old bytes cannot be kept': dict(end='no', no_record=True, keeps={1: no_disk}, most=dict(open=1), says='Input/output'),
+    'what is said of them cannot be kept': dict(end='no', no_record=True, keeps={2: no_disk}, most=dict(open=1), says='Input/output'),
+    'the names in the record cannot be kept': dict(end='no', no_record=True, keeps={3: no_disk}, most=dict(open=1), says='Input/output'),
+    'the name of the record cannot be kept': dict(end='no', stays=['r', 'r/before.img', 'r/record.json'], keeps={4: no_disk}, most=dict(open=1), says='could still take it away'),
+    'the same, and at the write it can': dict(end='written', anyhow=True, keeps={4: no_disk}, says='could still take it away'),
+    'the same, and another record is begun': dict(end='written', anyhow=True, beside=['r', 'r.part'], keeps={4: begun_anew}, stays=['r', 'r.part', 'r.part/x', 'r/before.img', 'r/record.json'], says='could still take it away'),
+    'the same, and at the write it cannot': dict(end='no', anyhow=True, keeps={4: no_disk, 8: no_disk}, most=dict(open=1), says='take the record away', has_said='could still take it away'),
+    'the old bytes cannot be kept at the write': dict(end='no', keeps={5: no_disk}, most=dict(open=1), says='take the record away'),
+    'what is said of them cannot be kept at the write': dict(end='no', keeps={6: no_disk}, most=dict(open=1), says='take the record away'),
+    'the names in the record cannot be kept at the write': dict(end='no', keeps={7: no_disk}, most=dict(open=1), says='take the record away'),
+    'the name of the record is taken meanwhile': dict(end='no', keeps={3: is_there_too}, most=dict(open=1), stays=['r', 'r/x'], says='not empty'),
+    'the record cannot be kept, nor taken away': dict(end='no', keeps={1: cannot_go}, most=dict(open=1), stays=['r.part', 'r.part/before.img'], says='Input/output', has_said='still there'),
+    'a GUID table in the second sector': dict(end='no', card=dict(efi=512), no_record=True),
+    'sectors of 4096 bytes': dict(end='no', card=dict(block=4096), most=dict(read=0), no_record=True),
+    'a twin once it is closed': dict(end='written', during_write=when('close', 1, twin)),
+    'a twin as it is ejected': dict(end='written', ejects=False, during_write=when('eject', 1, lambda m, w: (back(m, w), twin(m, w))), says='by hand'),
+    'it cannot be ejected': dict(end='written', ejects=False, during_write=lambda m, w: setattr(m, 'busy', True), says='by hand'),
+    'a start that writes, and it cannot be ejected': dict(end='unseen', writes=True, during_write=lambda m, w: setattr(m, 'busy', True), says='by hand', has_said='a picture of it is in'),
+    'a start that writes, and a key is pressed as it is ejected': dict(end='unseen', writes=True, during_write=when('eject', 1, pressed), says='KeyboardInterrupt', has_said='a picture of it is in'),
+    'a key is pressed as it is ejected': dict(end='written', ejects=False, during_write=when('eject', 1, pressed), says='by hand'),
+    'a start that writes': dict(end='written', writes=True, has_said='a picture of it is in', most=dict(write=WRITES)),
+    'a start that writes, and nobody hears anything': dict(end='unsaid', writes=True, deaf=tuple(range(1, 20)), says='a picture of it is in'),
+    'it is mounted while its picture is taken': dict(end='unseen', writes=True, during_write=lambda m, w: when('read', LOOKS + 12, mounted)(m, w), says='it is mounted'),
+    'it is mounted for a while as its picture is taken': dict(end='unseen', writes=True, during_write=lambda m, w: (when('read', LOOKS + 12, mounted)(m, w), setattr(m, 'once', LOOKS + 18)), says='it is mounted'),
+    'it is mounted at the last look': dict(end='unseen', writes=True, during_write=lambda m, w: when('read', LOOKS + 40, mounted)(m, w), says='it is mounted'),
+    'it is taken out while its picture is taken': dict(end='unseen', writes=True, during_write=lambda m, w: when('read', LOOKS + 12, back)(m, w), says='another card than before'),
+    'what was laid is another thing when its picture is taken': dict(end='unseen', writes=True, during_write=lambda m, w: when('read', LOOKS + 3, touched_and_back(20 * UNIT + 600))(m, w), says='reads as something else than before'),
+    'the front is another thing when its picture is taken': dict(end='unseen', writes=True, during_write=lambda m, w: when('read', LOOKS + 1, touched_and_back(5 * UNIT))(m, w), says='reads as something else than before'),
+    'it cannot be read for its picture': dict(end='unseen', writes=True, during_write=lambda m, w: when('read', LOOKS + 20, broken)(m, w), says='Input/output'),
+    'a key is pressed while its picture is taken': dict(end='unseen', writes=True, during_write=lambda m, w: when('read', LOOKS + 20, pressed)(m, w), says='KeyboardInterrupt'),
+    'a start that writes, and its picture may go': dict(end='written', writes=True, loose=True, has_said='but its folder is not kept'),
+    'a start that writes, and the name of its picture may go': dict(end='written', writes=True, keeps={10: no_disk}, says='take the name of its picture away'),
+    'a start that writes, and its picture gets no name': dict(end='unseen', writes=True, during_write=when('eject', 1, lambda m, w: (m.ledger.parent / 'r/before').touch()), says='NotADirectoryError', has_said='a picture of it is in'),
+    'it takes a while until it is ejected': dict(end='written', writes=True, during_write=lambda m, w: setattr(m, 'takes', 4), says='ejected'),
+    'it is ejected, and another card has its name at once': dict(end='written', writes=True, during_write=lambda m, w: setattr(m, 'behind', Medium(w)), says='ejected'),
+    'the Mac says that it is ejected, and has it still': dict(end='written', during_write=lambda m, w: setattr(m, 'takes', 99), says='but it is not ejected (OSError: the Mac still has it)'),
+    'a start that writes, and the Mac has it still': dict(end='unseen', writes=True, during_write=lambda m, w: setattr(m, 'takes', 99), says='the Mac still has it', has_said='a picture of it is in'),
+    'a start that writes, ejected, and it cannot be closed': dict(end='written', writes=True, during_write=when('close', 1, busy), says='could not be closed'),
+    'a start that writes, and nobody can tell whether it is ejected': dict(end='unseen', writes=True, during_write=when('close', 1, lambda m, w: when('media', m.n['media'] + 1, fails)(m, w)), says='CalledProcessError'),
+    'a key is pressed as it is put on the list': dict(end='written', lists=False, during_write=when('write', 2, lambda m, w: pressed_at_the_list(w)), says='on the list'),
+    'a start that writes, and a key is pressed as it is put on the list': dict(end='written', writes=True, lists=False, during_write=when('write', 2, lambda m, w: pressed_at_the_list(w)), says='on the list'),
+    'a key is pressed between two steps behind the write': dict(end='unsaid', ejects=False, lists=False, during_write=pressed_at_line('if unflushed:'), says='KeyboardInterrupt'),
+    'a start that writes, and a key is pressed between two steps behind the write': dict(end='unseen', writes=True, lists=False, during_write=pressed_at_line('if unflushed:'), says='KeyboardInterrupt'),
+    'nobody can tell whether the start writes': dict(end='no', writes='none', most=dict(open=1, write=0), says='no plan.json'),
+    'the list cannot be written': dict(end='written', lists=False, during_write=when('write', 2, lambda m, w: m.ledger.mkdir()), says='on the list'),
+}
+for k in range(1, WRITES + 1):
+    CASES[f'taken out at write {k}'] = dict(end='half', during_write=when('write', k, back), most=dict(write=k))
+    CASES[f'write {k} is lost, and nobody says so'] = dict(end='half', during_write=lambda m, w, k=k: setattr(m, 'drops', k), most=dict(write=1 if k == 1 else WRITES if k == WRITES else WRITES - 1))
+    CASES[f'mounted at write {k}'] = dict(end='half', during_write=when('write', k, mounted), most=dict(write=k), says='mounted')
+    CASES[f'a key at write {k}'] = dict(end='half', during_write=when('write', k, pressed), most=dict(write=k), says='KeyboardInterrupt')
+
+FAULTS = {
+    'a card is wrong when nobody hears of it': ("        except BaseException as e:       # a pipe", "        except ZeroDivisionError as e:   # a pipe"),
+    'what could not be said is kept back': ("    if unsaid:\n", "    if False:\n"),
+    'only the errors that somebody thought of': ("        except BaseException as e:       # a tool", "        except (No, OSError) as e:       # a tool"),
+    'any list will do': ("    if type(have) is not list or not all(type(x) is str and re.fullmatch('[0-9a-f]{64}', x) for x in have):", "    if False:"),
+    'the list is looked at behind the write': ("    written(ledger)\n    same(mac, disk, first)\n", "    same(mac, disk, first)\n"),
+    'a close that fails hides the rest': ("            except OSError as e:         # it must not stand in the place", "            except ZeroDivisionError as e:         # it must not stand in the place"),
+    'partitions may be gone at any time': ("not (writing and parts == []):", "parts != []:"),
+    'it is ejected by its name': ("                mac.eject(fd)\n", "                mac.ejected.append(mac.slot[disk])\n                mac.gone = 0\n"),
+    'no look at the mounts while it is written': ("                if mac.mounts(disk):\n                    raise Half", "                if False:\n                    raise Half"),
+    'the table first': ("            lay([empty])\n            if mac.read(fd, 512, 0) != empty[1]:         # before anything else is written: a card in two halves is not to have a table\n                raise Half('its table is still there, or cannot be read')\n            lay([(512, memoryview(front)[512:]), *behind])\n", '            lay([(0, front), *behind])\n            lay([empty])\n'),
+    'nobody looks whether the table is gone': ("            if mac.read(fd, 512, 0) != empty[1]:", "            if False:"),
+    'no look before the table': ("            same(mac, disk, first, fd, True)\n            lay([(0, front[:512])])\n", "            lay([(0, front[:512])])\n"),
+    'nobody flushes': ("            mac.sync(fd)\n", "            pass\n"),
+    'a flush that fails is one that is not there': ("            if e.errno not in NO_FLUSH:\n                raise\n", ""),
+    'a reader without a flush spoils a good card': ("            if e.errno not in NO_FLUSH:\n", "            if True:\n"),
+    'nobody tries a flush before': ("            flush()                      # with", "            pass                         # with"),
+    'the record is not kept': ("        keep(part / 'record.json')\n", ""),
+    'the old bytes are not kept': ("            keep(part / 'before.img')\n", ""),
+    'the names in it are not kept': ("        keep(part)\n", ""),
+    'its own name is not kept': ("        keep(to.parent)\n", "        pass\n"),
+    'that its name is not kept goes unsaid': ("        raise No(f'{to} is whole, but", "        No(f'{to} is whole, but"),
+    'a name that is not kept takes away what is called .part': ("        raise No(f'{to} is whole, but", "        scrap(part, e)\n        raise No(f'{to} is whole, but"),
+    'a record that gets no name is left': ("    except OSError as e:\n        scrap(part, e)\n", "    except OSError as e:\n"),
+    'what fails is hidden by what fails behind it': ("    shutil.rmtree(part, ignore_errors=True)\n", "    shutil.rmtree(part)\n"),
+    'that it is still there goes unsaid': ("    if os.path.lexists(part):\n", "    if False:\n"),
+    'the reason is not said with it': ("raise No(f'{type(why).__name__}: {why}. And {part}", "raise No(f'And {part}"),
+    'it is not kept again before the write': ("            keep(p)\n", "            pass\n"),
+    'at the write the old bytes are not kept': ("    for p in (frm / 'before.img', frm / 'record.json', frm, frm.parent):", "    for p in (frm / 'record.json', frm, frm.parent):"),
+    'at the write what is said of them is not kept': ("    for p in (frm / 'before.img', frm / 'record.json', frm, frm.parent):", "    for p in (frm / 'before.img', frm, frm.parent):"),
+    'at the write the names in it are not kept': ("    for p in (frm / 'before.img', frm / 'record.json', frm, frm.parent):", "    for p in (frm / 'before.img', frm / 'record.json', frm.parent):"),
+    'at the write its own name is not kept': ("    for p in (frm / 'before.img', frm / 'record.json', frm, frm.parent):", "    for p in (frm / 'before.img', frm / 'record.json', frm):"),
+    'a record that cannot be kept is written over': ("            raise No(f'a power cut could still take the record away", "            No(f'a power cut could still take the record away"),
+    'nobody hears that nothing was flushed': ("            if unflushed:\n", "            if False:\n"),
+    'the old table stays': ("            lay([empty])\n            if mac.read(fd, 512, 0) != empty[1]:         # before anything else is written: a card in two halves is not to have a table\n                raise Half('its table is still there, or cannot be read')\n", ''),
+    'the table before the look': ("                raise Half(f'it has no table yet, and reads", "                Half(f'it has no table yet, and reads"),
+    'a GUID table is no matter': ('            if layout.other_scheme(saved[512:1024], saved[-512:]):', '            if False:'),
+    'a GUID table in the second sector is no matter': ('layout.other_scheme(saved[512:1024], saved[-512:])', "layout.other_scheme(b'', saved[-512:])"),
+    'a GUID table in the last sector is no matter': ('layout.other_scheme(saved[512:1024], saved[-512:])', "layout.other_scheme(saved[512:1024], b'')"),
+    'sectors of any size': ("first[0]['minor'], 512, SIZE // 512):", "first[0]['minor'], mac.device(fd)[2], SIZE // mac.device(fd)[2]):"),
+    'what is not ours is kept': ("    except BaseException as e:\n        scrap(part, e)\n", "    except BaseException as e:\n"),
+    'everybody may read it': ("    os.mkdir(part, 0o700)", "    os.mkdir(part, 0o755)"),
+    'an eject that fails makes a good card a bad one': ("                tell(f'but it is not ejected", "                raise Half('not ejected') from e\n                tell(f'but it is not ejected"),
+    'only the errors that somebody thought of at the eject': ("            except BaseException as e:\n                if line: ", "            except OSError as e:\n                if line: "),
+    'a card that writes is not ejected, and that is no matter': ("                if line:                 # the Mac may mount", "                if False:                # the Mac may mount"),
+    'a picture has its name before the card is out': ("runs, frm / 'before.unsure', tell)\n", "runs, frm / 'before', tell)\n", "                    os.rename(frm / 'before.unsure', frm / 'before')\n", ""),
+    'a picture never gets its name': ("                    os.rename(frm / 'before.unsure', frm / 'before')\n", ""),
+    'a name that cannot be kept is no picture': ("                    except OSError as e:\n                        tell(f'but a power cut", "                    except ZeroDivisionError as e:\n                        tell(f'but a power cut"),
+    'whether it writes is asked behind the write': ("    line = plan.writes(what)             # here, for behind the first byte nothing is to fail that can fail before it\n", "", "            if line:\n                shoot(", "            line = plan.writes(what)\n            if line:\n                shoot("),
+    'nobody waits until it is gone': ("                for _ in range(20):\n", "                for _ in range(1):\n"),
+    'nobody asks whether it is gone': ("                    if all(m['id'] != first[0]['id'] for m in mac.media(disk)):\n", "                    if True:\n"),
+    'another card in its place is the same': ("                    if all(m['id'] != first[0]['id'] for m in mac.media(disk)):\n", "                    if not mac.media(disk):\n"),
+    'it is asked for while it is open': ("                shut()                   # the Mac lets go", "                None                     # the Mac lets go"),
+    'a key behind the write is no word': ("            unsaid.append(f'{type(e).__name__}: {e}')\n", "            raise\n"),
+    'nobody hears that the picture may go': (" + (f', but {but}' if but else ''))", ")"),
+    'a list that fails makes a good card a bad one': ("            except BaseException as e:\n                tell(f'but it could not be put", "            except ZeroDivisionError as e:\n                tell(f'but it could not be put"),
+    'a key at the list makes a good card a bad one': ("            except BaseException as e:\n                tell(f'but it could not be put", "            except Exception as e:\n                tell(f'but it could not be put"),
+    'the check as it was drafted': ("    if card != first[0] or parts != first[1] and not (writing and parts == []):\n", "    if card['size'] != first[0]['size']:\n"),
+    'the name for the card': ("'id': m['IORegistryEntryID'], ", None),
+    'no look at the mounts': ("    if mac.mounts(disk):\n        raise No('it is mounted')\n", ''),
+    'no look at the descriptor': ("        if mac.device(fd) != (first[0]['major'], first[0]['minor'], 512, SIZE // 512):", "        if False:"),
+    'no look behind the dialog, nor before the first byte': ("        same(mac, disk, first, fd, True)\n        if (at := unlike(mac, fd, where, old)) is not None:\n            raise No(f'its bytes at {at} are not those of the record')\n        try:\n            flush()                      # with nothing to write yet, so that a reader that cannot is known before\n        except OSError as e:\n            raise No(f'the reader fails at a flush, and nothing was written yet: {e}')\n        same(mac, disk, first, fd, True)\n", "        if (at := unlike(mac, fd, where, old)) is not None:\n            raise No(f'its bytes at {at} are not those of the record')\n        try:\n            flush()                      # with nothing to write yet, so that a reader that cannot is known before\n        except OSError as e:\n            raise No(f'the reader fails at a flush, and nothing was written yet: {e}')\n"),
+    'no look between the old bytes and the first write': ("        same(mac, disk, first, fd, True)\n        if (at := unlike(mac, fd, where, old)) is not None:\n            raise No(f'its bytes at {at} are not those of the record')\n        try:\n            flush()                      # with nothing to write yet, so that a reader that cannot is known before\n        except OSError as e:\n            raise No(f'the reader fails at a flush, and nothing was written yet: {e}')\n        same(mac, disk, first, fd, True)\n", "        same(mac, disk, first, fd, True)\n        if (at := unlike(mac, fd, where, old)) is not None:\n            raise No(f'its bytes at {at} are not those of the record')\n        try:\n            flush()                      # with nothing to write yet, so that a reader that cannot is known before\n        except OSError as e:\n            raise No(f'the reader fails at a flush, and nothing was written yet: {e}')\n"),
+    'no look at the old bytes': ('        if (at := unlike(mac, fd, where, old)) is not None:', '        if False:'),
+    'the end is not looked at': ('(SIZE - MIB, SIZE)]):', ']):'),
+    'nothing before a run is looked at': ('max(FRONT, at - AROUND)', 'at'),
+    'nothing behind a run is looked at': ('min(SIZE, at + len(b) + AROUND)', 'at + len(b)'),
+    'the places are not in order': ('in sorted([*(', 'in list([*('),
+    'two places that meet are two': ('if len(out) > 1 and a <= out[-1][1]:', 'if False:'),
+    'the front goes on': ('if len(out) > 1 and a', 'if a'),
+    'a place in another one ends it': ('max(e, out[-1][1])', 'e'),
+    'any sector may be there already': ('            if n := there(saved, where, behind):', '            if n := 0:'),
+    'the same sector in another place is no matter': ('range(0, n, 512)}', 'range(0, n, 1024)}'),
+    'the first sector of a run speaks for all': ('for at, b in behind for i in range(0, len(b), 512))', 'for at, b in behind for i in (0,))'),
+    'a read that is short is a read': ("                    if len(b) != n:\n                        raise No(f'it cannot", "                    if False:\n                        raise No(f'it cannot"),
+    'the runs are not laid over the front': ('unlike(mac, fd, where, old, runs)) is not None', 'unlike(mac, fd, where, old, behind)) is not None'),
+    'nothing behind the front': ('[(512, memoryview(front)[512:]), *behind]', '[(512, memoryview(front)[512:])]'),
+    'nobody looks at what was saved': ('            if hashlib.sha256(saved).hexdigest() != h.hexdigest():', '            if False:'),
+    'no partition is one': ("    if not parts:\n        raise No('it has no partition')\n", ''),
+    'two of ours at most': ("(('Windows_FAT_32', '0x39', '0x39'), 'THYLACINE')]", ']'),
+    'writes over the border of a MiB': ('n = min(len(b), MIB - at % MIB)', 'n = min(len(b), MIB)'),
+    'the record is not looked at behind its reading': ("            keep(part / 'before.img')\n            same(mac, disk, first, fd)\n", "            keep(part / 'before.img')\n"),
+    'the record opens what is there': ("        fd = mac.open(disk, False)\n        try:\n            same(mac, disk, first, fd)\n", "        fd = mac.open(disk, False)\n        try:\n"),
+    'a full card is blank': ('        if names:\n', '        if False:\n'),
+    'not mounted is blank': ("        if len(at) != 1:\n            raise No('it is not mounted, so nobody can see that it is empty')\n        names = sorted(mac.files(at[0]))", "        names = sorted(mac.files('/V'))"),
+    'the name is enough': ('        elif kind in OURS and begin not in written(ledger):', '        elif False:'),
+    'any image that was written here': ("        if image is not None:            #", "        if image is not None and begin not in written(ledger):            #"),
+    'any image may be told': ("        if hashlib.sha256(data).hexdigest() not in written(ledger):", "        if False:"),
+    'an image is told for a blank card': ("        if image is not None:\n            raise", "        if False:\n            raise"),
+    'laid out in any way': ('            if why := layout.why_not(front, rows):', '            if False:'),
+    'laid out as it is laid out': ('            if why := layout.why_not(front, rows):', '            if why := layout.why_not(front, layout.rows(front)):'),
+    'an image is told, and nobody looks at the files': ("                raise No(f'it has other files than {image}: {other[:5]}')", "                pass"),
+    'a file more is no matter': ("have.keys() | want.keys()", "want.keys()"),
+    'a file less is no matter': ("have.keys() | want.keys()", "have.keys()"),
+    'the names are enough': ("if have.get(n) != want.get(n)", "if (n in have) != (n in want)"),
+    'the folders of the Mac count': ("if n.split('/')[0] not in macs}", "if n not in macs}"),
+    'its folders are passed over everywhere': ("if n.split('/')[0] not in macs}", "if not HOST & set(n.split('/'))}"),
+    'a file may have the name of its folders': ("if there.get(n) == fatread.FOLDER}", "if n in there}"),
+    'a file at the top of a blank card may have it': (" or not e.is_dir(follow_symlinks=False)}", "}"),
+    'a link may have it': ("e.is_dir(follow_symlinks=False)}", "e.is_dir()}"),
+    'the folders of the Mac count on a blank card': ("if e.name not in HOST or not e.is_dir(follow_symlinks=False)}", "}"),
+    'any partition': ('    elif kind not in OURS:', '    elif False:'),
+    'any name of the first partition': ('    elif kind not in OURS:', '    elif kind[0] not in [k for k, _ in OURS]:'),
+    'any number of partitions': ('    elif kind not in OURS:', '    elif (kind[0][:1], kind[1]) != OURS[0]:'),
+    'any size': ("    if whole[0]['size'] != SIZE:\n", "    if False:\n"),
+    'any disk': ("    if not whole[0]['removable'] or not mac.real(disk):", "    if not whole[0]['removable']:"),
+    'fixed disks too': ("    if not whole[0]['removable'] or not mac.real(disk):", "    if not mac.real(disk):"),
+    'any plan': ('    _, runs = planned(what, want)\n', '    _, runs = planned(what)\n'),
+    'damaged old bytes will do': (" or hashlib.sha256(old).hexdigest() != rec['before']:", ':'),
+    'any places will do': ('    if where != places(behind) or', '    if'),
+    'the record of another name will do': ("    if (rec['disk'], rec['plan']) != (disk, want):", "    if rec['plan'] != want:"),
+    'the record for another plan will do': ("    if (rec['disk'], rec['plan']) != (disk, want):", "    if rec['disk'] != disk:"),
+    'a short write is fine': ('                if took != n:', '                if not took:'),
+    'nobody reads it back': ('            if (at := unlike(mac, fd, where, old, runs)) is not None:', '            if False:'),
+    'nobody reads it back before the table': ('            if (at := unlike(mac, fd, where, old, [*runs, empty])) is not None:', '            if False:'),
+    'nobody looks behind the write': ("            same(mac, disk, first, fd, True)\n        except Half:\n", "        except Half:\n"),
+}
+
+
+FAULTS.update({
+    'no picture': ("    line = plan.writes(what)  ", "    line = None  "),
+    'a picture of any start': ("    line = plan.writes(what)  ", "    line = plan.writes(what) or (b'the line', 8 * 4096)  "),
+    'no picture is no matter': ("                raise Unseen(f'{type(e).__name__}: {e}') from e\n", "                pass\n"),
+    'a picture behind the eject': ("                tell('ejected')\n", "                tell('ejected')\n                mac.ejected[-1].bytes[9 * 4096] ^= 1\n"),
+    'nobody looks at the card while its picture is taken': ("        if at % step == 0 or at + len(b) == SIZE:", "        if at + len(b) == SIZE:"),
+    'nobody looks at the card behind it': ("        if at % step == 0 or at + len(b) == SIZE:", "        if at % step == 0:"),
+    'what was laid is not looked for in it': ("        if at // MIB in laid and over(at, b, runs) != b:\n", "        if False:\n"),
+    'the front is not looked for in it': ("for at, b in runs for i in range(at // MIB,", "for at, b in runs[1:] for i in range(at // MIB,"),
+})
+
+
+class Seen(Mac):
+    """Leaves in a file what became of the card, for a program that ends has no other way to say it."""
+    def close(self, fd):
+        super().close(fd)
+        self.to.write_text(json.dumps([bytes(self.all[0].bytes[:self.w.FRONT]) == image(self.w), len(self.ejected)]))
+
+
+def program(work):
+    """The whole program in a process of its own, for its status and its last flush are the interpreter's."""
+    w = load((work / 'source').read_text(), work)
+    mac = Seen(w, Medium(w))
+    mac.to = work / 'seen'
+    (work / 'i').write_bytes(image(w))
+    w.record(mac, 'disk4', work / 'r', work / 'i')
+    w.main(['write', 'disk4', str(work / 'r'), str(work / 'i'), hashlib.sha256(image(w)).hexdigest() if (work / 'agreed').exists() else '00'], mac)
+
+
+# What nobody reads; whether the image is the agreed one; the status; what stderr says.
+PROGRAMS = {
+    'the program, and somebody reads': ((), True, 0, ''),
+    'the program, and nobody reads what it says': ((1,), True, 3, 'THE CARD IS RIGHT, and this could not be said before: written, and read back'),
+    'the program, and nobody reads anything': ((1, 2), True, 3, None),
+    'the program refuses, and nobody reads what it says': ((1,), False, 1, 'is no plan for this: the plan is not the one that was agreed on'),
+}
+
+
+def run_program(text, work, deaf, agreed, status, says):
+    (work / 'source').write_text(text)
+    if agreed:
+        (work / 'agreed').touch()
+    gone, closed = os.pipe()
+    os.close(gone)
+    try:
+        r = subprocess.run([sys.executable, '-B', __file__, '--program', work], stdin=subprocess.DEVNULL, stdout=closed if 1 in deaf else subprocess.PIPE, stderr=closed if 2 in deaf else subprocess.PIPE, text=True)
+    finally:
+        os.close(closed)
+    if r.returncode != status:
+        return f'status {r.returncode}, and not {status}: {(r.stderr or "")[-200:]!r}'
+    if says is not None and (says not in r.stderr or not says and r.stderr):
+        return f'stderr has {r.stderr!r}'
+    if 1 not in deaf and ('written, and read back' not in r.stdout or 'ejected' not in r.stdout):
+        return f'stdout has {r.stdout!r}'
+    listed = (work / 'written.json').exists() and len(json.loads((work / 'written.json').read_text()))
+    if (json.loads((work / 'seen').read_text()), listed) != (([True, 1], 1) if agreed else ([False, 0], False)):
+        return f'the card is {(work / "seen").read_text()}, {listed} on the list'
+
+
+def real_files(w, at):
+    """The one thing of the real Mac that needs no card."""
+    for name in ('.fseventsd', '.Trashes', 'sub/.fseventsd'):
+        (at / name).mkdir(parents=True)
+    (at / '.Spotlight-V100').write_text('a file')
+    (at / '.TemporaryItems').symlink_to(at / 'sub')
+    have = w.Mac().files(at)
+    return None if have == {'.Spotlight-V100', '.TemporaryItems', 'sub'} else f'{have}'
+
+
+def judge(text, all_=True):
+    """`all_`: the programs too where something is red already. They are a new interpreter each, and most of the time that this takes."""
+    w, red = load(text), []
+
+    def see(name, f):
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                why = f(pathlib.Path(d))
+            except Exception as e:
+                why = f'{type(e).__name__}: {e}'
+        if why:
+            red.append(f'{name}: {why}')
+
+    see('a real folder', lambda d: real_files(w, d))
+    for name, case in CASES.items():
+        see(name, lambda d: run(w, d, case))
+    if all_ or not red:
+        for name, case in PROGRAMS.items():
+            see(name, lambda d: run_program(text, d, *case))
+    return red
+
+
+FAULTS['the write is not looked at before the dialog'] = ("    written(ledger)\n    same(mac, disk, first)\n", "    written(ledger)\n")
+FAULTS['what is said waits for the end'] = ('say=lambda s: print(s, flush=True))', 'say=print)')
+FAULTS['the interpreter ends it'] = ('            os._exit(3)  ', '            sys.exit(3)  ')
+FAULTS['no record is no matter'] = ("        raise No('there is no record')\n", "        pass\n")
+
+
+def planted(name):
+    a, b, *more = FAULTS[name]
+    if b is None:                       # the Mac's number is not looked at
+        return judge(SOURCE.replace("    return {k: whole[0][k] for k in ('id', 'major', 'minor', 'size')}, ", "    return {k: whole[0][k] for k in ('major', 'minor', 'size')}, "), False)
+    text = SOURCE.replace(a, b)
+    return judge(text.replace(*more) if more else text, False)
+
+
+if sys.argv[1:2] == ['--program']:
+    program(pathlib.Path(sys.argv[2]))
+    sys.exit()
+red = judge(SOURCE)
+for name, fault in FAULTS.items():
+    for a in fault[::2] if fault[1] is not None else ():
+        if SOURCE.count(a) != 1:
+            red.append(f'the fault "{name}" fits {SOURCE.count(a)} places')
+print('\n'.join(red) or f'PASS: {len(CASES) + len(PROGRAMS) + 1} cases')
+if '--mutants' in sys.argv and not red:
+    with multiprocessing.get_context('fork').Pool(int(os.environ.get('LANES', 3))) as lanes:
+        for name, r in zip(FAULTS, lanes.imap(planted, FAULTS)):
+            print(f'{"seen  " if r else "MISSED"} {name}: {len(r)} red' + (f', {r[0]}' if r else ''))
+            red += [] if r else [name]
+        print(f'{len(FAULTS)} faults' if not red else 'NOT ALL SEEN')
+sys.exit(bool(red))
