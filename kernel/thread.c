@@ -664,6 +664,9 @@ static struct Thread *thread_new(struct Proc *proc, struct Proc *payer) {
     t->slice_remaining = THREAD_SLICE_NS;
     t->pool_pages  = (u8)pool;
     t->pool_sponsor = sponsor;
+#ifdef KERNEL_TESTS
+    capacity_pool_thread_made_for_test(t);
+#endif
     return t;
 }
 
@@ -932,7 +935,13 @@ void thread_reap_dead(struct Thread *t) {
     struct MemoryAccount *sponsor = t->pool_sponsor;
     t->pool_pages = 0;
     t->pool_sponsor = NULL;
+#ifdef KERNEL_TESTS
+    capacity_pool_thread_freed_for_test(t);
+#endif
     thread_pool_return(pool, sponsor);
+#ifdef KERNEL_TESTS
+    capacity_pool_thread_freed_for_test(NULL);
+#endif
     irq_state_t s = proc_threads_lock(p);
     p->reaped_run_ns += __atomic_load_n(&t->run_ns, __ATOMIC_RELAXED);
     if (used > p->reaped_kstack_peak) {
