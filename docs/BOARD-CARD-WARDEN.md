@@ -428,12 +428,18 @@ to bind the pool device with execution disabled. The new viv refuses
 that grant and joey omits the network-dependent container when Warden
 does not announce netd.
 
-This run reached login, a shell and `ps`. A 40,000,000-byte read took
-11 seconds in QEMU. Before and after the read, cardfs had the same PID,
-two threads and 124 pages including 11 page-table pages. This measures
-the footprint at two instants. The samples cannot rule out temporary
-allocations. The run did not confirm shutdown or persistence across a
-clean restart because serial secure attention was absent from bootargs.
+This run reached login, a shell and `ps`. Serial secure attention was
+absent from bootargs, so shutdown and persistence across a clean
+restart remained untested.
+
+**Correction, 31 December (Yap 2366).** Both this run and the first
+run below counted 40,000,000 bytes from `/bin/*`. Joey serves the
+native binaries from the archive in RAM. In Leda's later QEMU trace
+(`R72-last`), I counted 16,896 bytes of card reads during that command
+and 279,552 during a control that read 216,154 bytes from `/manual`.
+These totals cover all reads from the card in each interval. I withdraw
+the timings as measures of card speed and the unchanged page counts
+as evidence of cardfs memory use under load.
 
 ### Orderly shutdown and a second login
 
@@ -443,9 +449,7 @@ the kernel from `9047268ea`, joey and viv from `2e23a20b7`, and the QEMU
 Warden. The later candidate `f155ea87e` changed joey and viv, so these
 results apply to the earlier combination.
 
-1. The first run (697 s) reached login and read 40,000,000 bytes in
-   9 s. The cardfs page counts before and after the read were again
-   124 total and 11 page-table pages. The guest wrote a line without
+1. The first run (697 s) reached login. The guest wrote a line without
    an explicit sync. With power authorization through an imperium,
    `fshalt` reached `power: switching off` in 1.8 s from the request.
    QEMU exited on its own.
@@ -1376,9 +1380,12 @@ Leda's V-1B check passed both starts (10:40:44 to 11:12:00 UTC on
 29 December). The installed image used cardfs, Warden and power-key
 from the `3a17dd27f` write control. Both starts reached login. A line
 written without an explicit sync survived the orderly shutdown and
-was found after reboot. The card server held 172 pages both before
-and after a 40 MB read. This checks orderly shutdown on the emulator.
+was found after reboot. This checks orderly shutdown on the emulator.
 The comparison says nothing about durability on sudden loss of power.
+
+The same correction applies here (Yap 1452, 2366). `pi-talk2.py`
+also read `/bin/*` from RAM. The two samples of 172 pages in `last3.out`
+leave cardfs memory use during a sustained card read unmeasured.
 
 The first start took 1149 seconds. It provisioned accounts on a fresh
 pool, including a new user in each of 20 login cycles. Leda measured

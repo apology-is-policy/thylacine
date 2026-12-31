@@ -15,7 +15,8 @@ high, silent, stuck   at second AT of the guest's clock it goes wrong, while a p
 panel, panel-stuck   as high and as stuck, and it goes wrong under the open panel: the card gets quiet while nobody has typed a key yet. `panel` shows how
          soon, and `panel-stuck` that the disk saves by its own clock there
 killed   good answers; the Warden is killed while a program writes; the same, and the Warden says nothing of it
-last     good answers, a long read, `fshalt`
+last     good answers, a long read of files that lie on the card, `fshalt`. QEMU's log of the blocks that its card gave says that they came from
+         there (what is in /bin lies in memory, and a read of it asks nothing of the card)
 trial    a login, and the lines of the file that TYPED names, one after the other; the card is not written. It judges nothing
 
 At once is measured: CAUSE has what the made-up firmware says when it goes wrong, and within how many seconds the sentence has to come,
@@ -37,7 +38,7 @@ less than that may have had nothing to write: that it is gone says /ctl/procs, t
 QUIET seconds behind the sentence, for somebody may start it again. In `panel` `board-owner save-often` has the card written all the time: there its last write alone tells when the server ended.
 In `panel-stuck` nobody makes the disk save, for that would hide whether its own clock does it under a panel. Both say how long a server would have to write on to be seen.
 
-OUT/said, OUT/timed (seconds since the first instruction), OUT/qemu. The last line is
+OUT/said, OUT/timed (seconds since the first instruction), OUT/qemu, and OUT/reads where a long read is. The last line is
 "BOARD-OWNER PASS case kernel SUM archive SUM judge SUM starter SUM behind CASES", "BOARD-OWNER FAIL case why" or "BOARD-OWNER DONE trial ...". The rule has been
 seen when `last` passes behind late, high, panel, silent, stuck, panel-stuck and killed, and none of them FAILED. That the pool is whole behind a start is tools/board-pool-check.py's to say.
 Not a tools/test-*.py: the host checkers' gate would start its guests. Its own test is tools/test-board-owner-boots.py."""
@@ -190,6 +191,13 @@ def alive(c, *names, gone=()):
     return pids
 
 
+def pages(c, rec):
+    """How many pages the card's server has now, which has to be the one that the Warden named. What it had in between nobody sees."""
+    rows = re.findall(rb"\n *(\d+) +\d+ +cardfs +ALIVE +\d+ +(\d+)", plain(c.ask("cat procs", 120)))
+    if [int(pid) for pid, _ in rows] != rec["pids"][:1]: raise Fault(f"the Warden named {rec['pids'][:1]} as the card's server, and /ctl/procs has {[int(pid) for pid, _ in rows]}")
+    return int(rows[0][1])
+
+
 def there(c, rec, *more):
     """The PIDs of the card's server, its owner, the notice and `more`, and the first two are those that the Warden named."""
     pids = alive(c, "cardfs", "board-owner", "card-notice", *more)
@@ -284,6 +292,11 @@ def size(c, path):
     got = re.search(rb"\n *(\d+) *\n", plain(c.ask(f"cat {path} | wc -c")))
     if not got: raise Fault(f"no size of {path}")
     return int(got[1])
+
+
+def given(c):
+    """How many bytes the card has given since the start, by QEMU's log."""
+    return sum(int(n, 16) for n in re.findall(rb"sdcard_read_block [^\n]*size 0x([0-9a-f]+)", c.reads.read_bytes()))
 
 
 def look(c, old):
@@ -462,12 +475,13 @@ def run(b, case, a, rec, chain):
     with tempfile.TemporaryDirectory() as d, (out / "qemu").open("wb") as log, (out / "timed").open("w") as timed:
         s = pathlib.Path(d)
         vm = subprocess.Popen(["qemu-system-aarch64", "-M", "raspi4b", "-kernel", str(a["tree"] / "build/kernel/thylacine.bin"), "-display", "none", "-monitor", "none", "-S",
+            *(["-trace", "sdcard_read_block", "-D", str(out / "reads")] if kind in ("first", "last") else []),
             "-chardev", f"socket,id=wire,path={s / 'w'},server=on,wait=off,mux=on,logfile={out / 'said'}", "-serial", "chardev:wire", "-gdb", f"unix:{s / 'g'},server=on,wait=off",
             "-drive", f"if=none,id=card,format=raw,file={a['card']}" + (",snapshot=on" if kind == "trial" else ""), "-device", "sd-card,drive=card,bus=/generic-sdhci/sd-bus",
             "-device", f"loader,file={out / 'tree'},addr={case.tree:#x},force-raw=on", "-device", f"loader,file={a['ramfs']},addr={AT:#x},force-raw=on"], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         try:
             began = time.time(); wire = b.Lines(s / "w", began + 30); b.Debugger(s / "g", began + 30).start(case.x0, case.entry)
-            c = Console(wire.s, timed, time.time(), a["card"]); set_by = time.time() - time.monotonic()
+            c = Console(wire.s, timed, time.time(), a["card"]); c.reads = out / "reads"; set_by = time.time() - time.monotonic()
             if whole(c, rec, chain):       # it switched itself off
                 try: code = vm.wait(30)
                 except subprocess.TimeoutExpired: raise Fault("the console is closed, and QEMU has not ended")
@@ -486,9 +500,12 @@ def whole(c, rec, chain):
     if rec["case"] == "late": return late(c, rec)
     if rec["case"] in ("killed", *STOPS): return (panel if rec["case"] in STOPS else killed)(c, rec)
     if rec["case"] in ("last", "first"):
-        n = 40_000_000; got = plain(c.ask(f"cat /bin/* | head -c {n} | wc -c"))
+        n = 40_000_000; had, before = pages(c, rec), given(c); got = plain(c.ask(f"cat /goroot/bin/* | head -c {n} | wc -c")); came, has = given(c) - before, pages(c, rec)
         if not re.search(rb"\n *%d *\n" % n, got): raise Fault(f"a long read: {got[-80:]!r}")
-        elevated(c, "power", "CAP_POWER"); alive(c, "cardfs", "board-owner", "card-notice"); ending(c); return True
+        if came < n: raise Fault(f"a long read: of {n} bytes the card gave {came}, so the rest came from elsewhere")
+        if has != had: raise Fault(f"a long read: the card's server had {had} pages before it and has {has} behind it")
+        print(f"a long read: {n} bytes, and the card gave {came} meanwhile; its server has {has} pages, as before", flush=True)
+        elevated(c, "power", "CAP_POWER"); there(c, rec); ending(c); return True
     return fault(c, rec)
 
 
