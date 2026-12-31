@@ -2009,12 +2009,27 @@ impl Vt {
         }
     }
 
+    /// The row `n` above the cursor's. It ends at the scroll region's top margin, or
+    /// at the screen's edge for a cursor that stands above it (xterm).
+    fn rows_up(&self, n: usize) -> usize {
+        let end = if self.cy < self.scroll_top { 0 } else { self.scroll_top };
+        self.cy.saturating_sub(n).max(end)
+    }
+
+    fn rows_down(&self, n: usize) -> usize {
+        let end = if self.cy > self.scroll_bot { self.rows - 1 } else { self.scroll_bot };
+        (self.cy + n).min(end)
+    }
+
     fn dispatch_plain(&mut self, fin: u8) {
         match fin {
-            b'A' => self.cy = self.cy.saturating_sub(self.p(0, 1) as usize),
-            b'B' => self.cy = (self.cy + self.p(0, 1) as usize).min(self.rows - 1),
+            b'A' => self.cy = self.rows_up(self.p(0, 1) as usize),
+            b'B' => self.cy = self.rows_down(self.p(0, 1) as usize),
             b'C' => self.cx = (self.cx + self.p(0, 1) as usize).min(self.cols - 1),
             b'D' => self.cx = self.cx.saturating_sub(self.p(0, 1) as usize),
+            // The next and the previous line, from their first column.
+            b'E' => (self.cx, self.cy) = (0, self.rows_down(self.p(0, 1) as usize)),
+            b'F' => (self.cx, self.cy) = (0, self.rows_up(self.p(0, 1) as usize)),
             b'G' => self.cx = (self.p(0, 1) as usize - 1).min(self.cols - 1),
             b'd' => self.cy = self.origin_row(self.p(0, 1) as usize - 1),
             b'H' | b'f' => {
@@ -2819,6 +2834,46 @@ mod tests {
 
     fn feed(vt: &mut Vt, s: &[u8]) {
         vt.feed(s);
+    }
+
+    #[test]
+    fn the_next_and_the_previous_line_begin_at_the_first_column() {
+        let mut vt = Vt::new(10, 6);
+        for (seq, at) in [
+            (&b"\x1b[4;6H"[..], (5, 3)),
+            (b"\x1b[F", (0, 2)),
+            (b"\x1b[3C\x1b[2E", (0, 4)),
+            (b"\x1b[3C\x1b[E", (0, 5)),
+            (b"\x1b[3C\x1b[9E", (0, 5)),
+            (b"\x1b[3C\x1b[3F", (0, 2)),
+            (b"\x1b[3C\x1b[9F", (0, 0)),
+        ] {
+            feed(&mut vt, seq);
+            assert_eq!((vt.cx, vt.cy), at, "{:?}", core::str::from_utf8(seq));
+        }
+    }
+
+    #[test]
+    fn a_move_by_rows_ends_at_the_margin_that_it_comes_to() {
+        // Rows 3 to 6 of 8 scroll. From inside, from above and from below them.
+        for (from, up, down) in [(4, 3, 6), (3, 3, 6), (6, 3, 6), (1, 1, 6), (2, 1, 6), (8, 3, 8), (7, 3, 8)] {
+            for (seq, to, col) in [("A", up, 5), ("F", up, 1), ("B", down, 5), ("E", down, 1)] {
+                let mut vt = Vt::new(10, 8);
+                feed(&mut vt, alloc::format!("\x1b[3;6r\x1b[{from};5H\x1b[9{seq}").as_bytes());
+                assert_eq!((vt.cy + 1, vt.cx + 1), (to, col), "9{seq} from row {from}");
+            }
+        }
+        // One row at a time it goes as far, and no further.
+        let mut vt = Vt::new(10, 8);
+        feed(&mut vt, b"\x1b[3;6r\x1b[5;1H\x1b[B\x1b[B\x1b[E");
+        assert_eq!(vt.cy, 5);
+        feed(&mut vt, b"\x1b[2A\x1b[A\x1b[F");
+        assert_eq!(vt.cy, 2);
+        // The whole screen again: its edges.
+        feed(&mut vt, b"\x1b[r\x1b[5;1H\x1b[9A");
+        assert_eq!(vt.cy, 0);
+        feed(&mut vt, b"\x1b[9B");
+        assert_eq!(vt.cy, 7);
     }
 
     // The seam format the compositor uses to TELL a producer its theme
