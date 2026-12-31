@@ -768,7 +768,7 @@ index 9417e52ee3..7692ef3878 100644
  #include "ContainerNodeInlines.h"
  #include "DocumentFragment.h"
 diff --git a/Source/WebCore/editing/glib/WebContentReaderGLib.cpp b/Source/WebCore/editing/glib/WebContentReaderGLib.cpp
-index c2ca3443f2..e6b7bc0ef6 100644
+index c2ca3443f2..14b5b17883 100644
 --- a/Source/WebCore/editing/glib/WebContentReaderGLib.cpp
 +++ b/Source/WebCore/editing/glib/WebContentReaderGLib.cpp
 @@ -26,7 +26,7 @@
@@ -780,10 +780,233 @@ index c2ca3443f2..e6b7bc0ef6 100644
  #include "Blob.h"
  #include "BlobURL.h"
  #include "DOMURL.h"
-@@ -53,12 +53,34 @@ bool WebContentReader::readFilePath(const String& path, PresentationSize, const
+@@ -40,6 +40,25 @@
+ #include "markup.h"
+ #include <wtf/URL.h>
+ 
++#if PLATFORM(THYLACINE)
++#include "CSSPropertyNames.h"
++#include "CSSSerializationContext.h"
++#include "CSSValue.h"
++#include "ContainerNodeInlines.h"
++#include "DocumentPage.h"
++#include "ElementTraversal.h"
++#include "ElementInlines.h"
++#include "ExceptionOr.h"
++#include "HTMLDivElement.h"
++#include "HTMLNames.h"
++#include "HTMLSrcsetParser.h"
++#include "MutableStyleProperties.h"
++#include "PageConfiguration.h"
++#include "StylePropertiesInlines.h"
++#include "StyledElement.h"
++#include <algorithm>
++#endif
++
+ namespace WebCore {
+ 
+ bool WebContentReader::readFilePath(const String& path, PresentationSize, const String&)
+@@ -53,12 +72,232 @@ bool WebContentReader::readFilePath(const String& path, PresentationSize, const
      return true;
  }
  
++#if PLATFORM(THYLACINE)
++static bool mayPasteURL(const URL& url, bool picture)
++{
++    if (!url.isValid())
++        return false;
++    if (url.protocolIsInHTTPFamily())
++        return true;
++    if (picture)
++        return url.protocolIsData() && url.string().startsWithIgnoringASCIICase("data:image/"_s);
++    return url.protocolIs("mailto"_s) || url.protocolIs("tel"_s);
++}
++
++enum class PastedElement : uint8_t { Keep, Unwrap, Discard };
++
++static PastedElement pastedElement(const Element& element)
++{
++    static constexpr ASCIILiteral discard[] = {
++        "iframe"_s, "frame"_s, "frameset"_s, "object"_s, "embed"_s, "applet"_s, "portal"_s, "svg"_s,
++        "canvas"_s, "video"_s, "audio"_s, "template"_s, "script"_s, "style"_s, "noscript"_s,
++        "title"_s, "textarea"_s, "select"_s, "datalist"_s
++    };
++    static constexpr ASCIILiteral keep[] = {
++        "a"_s, "abbr"_s, "address"_s, "article"_s, "aside"_s, "b"_s, "bdi"_s, "bdo"_s, "big"_s,
++        "blockquote"_s, "br"_s, "caption"_s, "center"_s, "cite"_s, "code"_s, "col"_s, "colgroup"_s,
++        "dd"_s, "del"_s, "dfn"_s, "div"_s, "dl"_s, "dt"_s, "em"_s, "figcaption"_s, "figure"_s,
++        "font"_s, "footer"_s, "h1"_s, "h2"_s, "h3"_s, "h4"_s, "h5"_s, "h6"_s, "header"_s,
++        "hgroup"_s, "hr"_s, "i"_s, "img"_s, "ins"_s, "kbd"_s, "li"_s, "main"_s, "mark"_s,
++        "nav"_s, "ol"_s, "p"_s, "pre"_s, "q"_s, "rp"_s, "rt"_s, "ruby"_s, "s"_s, "samp"_s,
++        "section"_s, "small"_s, "span"_s, "strike"_s, "strong"_s, "sub"_s, "sup"_s, "table"_s,
++        "tbody"_s, "td"_s, "tfoot"_s, "th"_s, "thead"_s, "time"_s, "tr"_s, "tt"_s, "u"_s,
++        "ul"_s, "var"_s, "wbr"_s
++    };
++    auto matches = [&](ASCIILiteral name) { return element.localName() == name; };
++    if (std::ranges::any_of(discard, matches))
++        return PastedElement::Discard;
++    if (element.isHTMLElement() && std::ranges::any_of(keep, matches))
++        return PastedElement::Keep;
++    return PastedElement::Unwrap;
++}
++
++// Some wrappers separate their words from adjacent text. Keep that
++// boundary with a new div, without carrying over the original attributes.
++static bool needsPasteBlock(const Element& element)
++{
++    static constexpr ASCIILiteral blocks[] = {
++        "form"_s, "fieldset"_s, "legend"_s, "details"_s, "summary"_s, "dialog"_s, "search"_s,
++        "menu"_s, "dir"_s, "listing"_s, "xmp"_s, "plaintext"_s, "optgroup"_s, "option"_s
++    };
++    return element.isHTMLElement() && std::ranges::any_of(blocks, [&](ASCIILiteral name) { return element.localName() == name; });
++}
++
++static bool mayPasteAttribute(const Element& element, const Attribute& attribute)
++{
++    if (!attribute.namespaceURI().isNull())
++        return false;
++    auto& name = attribute.localName();
++    auto& tag = element.localName();
++    if (name == "href"_s)
++        return tag == "a"_s && mayPasteURL(URL { attribute.value() }, false);
++    if (name == "src"_s)
++        return tag == "img"_s && mayPasteURL(URL { attribute.value() }, true);
++    if (name == "sizes"_s || name == "alt"_s)
++        return tag == "img"_s;
++    if (name == "srcset"_s && tag == "img"_s) {
++        auto candidates = parseImageCandidatesFromSrcsetAttribute(attribute.value());
++        return !candidates.isEmpty() && std::ranges::all_of(candidates, [](const auto& candidate) {
++            return mayPasteURL(URL { candidate.string.view.toString() }, true);
++        });
++    }
++    if (name == "value"_s)
++        return tag == "li"_s;
++    if (name == "type"_s)
++        return tag == "ol"_s || tag == "ul"_s || tag == "li"_s;
++
++    static constexpr ASCIILiteral allowed[] = {
++        "title"_s, "width"_s, "height"_s, "dir"_s, "lang"_s, "align"_s, "valign"_s, "bgcolor"_s,
++        "color"_s, "face"_s, "size"_s, "border"_s, "cellpadding"_s, "cellspacing"_s, "colspan"_s,
++        "rowspan"_s, "span"_s, "start"_s, "reversed"_s, "datetime"_s, "scope"_s, "nowrap"_s, "style"_s
++    };
++    return std::ranges::any_of(allowed, [&](ASCIILiteral allowedName) { return name == allowedName; });
++}
++
++static void keepPasteStyle(Element& element)
++{
++    if (!element.hasAttribute(HTMLNames::styleAttr))
++        return;
++    RefPtr styled = dynamicDowncast<StyledElement>(element);
++    if (!styled || !styled->inlineStyle()) {
++        element.removeAttribute(HTMLNames::styleAttr);
++        return;
++    }
++
++    // Only parsed longhands. In particular, a background image is not a colour.
++    static constexpr CSSPropertyID text[] = {
++        CSSPropertyColor, CSSPropertyBackgroundColor, CSSPropertyFontFamily, CSSPropertyFontSize,
++        CSSPropertyFontWeight, CSSPropertyFontStyle, CSSPropertyTextDecorationColor, CSSPropertyTextDecorationLine,
++        CSSPropertyTextDecorationStyle, CSSPropertyTextAlign, CSSPropertyVerticalAlign,
++        CSSPropertyListStylePosition, CSSPropertyListStyleType, CSSPropertyWhiteSpaceCollapse, CSSPropertyTextWrapMode
++    };
++    Ref kept = styled->inlineStyle()->copyProperties(text);
++    // Keep built-in markers, never a string of text or a custom counter name.
++    if (RefPtr marker = kept->getPropertyCSSValue(CSSPropertyListStyleType); marker && !marker->isKeywordValue())
++        kept->removeProperty(CSSPropertyListStyleType);
++    auto& tag = element.localName();
++    if (tag == "table"_s || tag == "thead"_s || tag == "tbody"_s || tag == "tfoot"_s || tag == "tr"_s
++        || tag == "td"_s || tag == "th"_s || tag == "caption"_s || tag == "col"_s || tag == "colgroup"_s) {
++        static constexpr CSSPropertyID table[] = {
++            CSSPropertyBorderCollapse, CSSPropertyPaddingTop, CSSPropertyPaddingRight, CSSPropertyPaddingBottom, CSSPropertyPaddingLeft,
++            CSSPropertyBorderTopWidth, CSSPropertyBorderTopStyle, CSSPropertyBorderTopColor,
++            CSSPropertyBorderRightWidth, CSSPropertyBorderRightStyle, CSSPropertyBorderRightColor,
++            CSSPropertyBorderBottomWidth, CSSPropertyBorderBottomStyle, CSSPropertyBorderBottomColor,
++            CSSPropertyBorderLeftWidth, CSSPropertyBorderLeftStyle, CSSPropertyBorderLeftColor
++        };
++        kept->mergeAndOverrideOnConflict(styled->inlineStyle()->copyProperties(table));
++    }
++    if (kept->isEmpty())
++        element.removeAttribute(HTMLNames::styleAttr);
++    else
++        element.setAttribute(HTMLNames::styleAttr, kept->asTextAtom(CSS::defaultSerializationContext()));
++}
++
++enum class PastePass : bool { BeforeLayout, AfterLayout };
++
++static bool cleanPasteFragment(DocumentFragment& fragment, PastePass pass)
++{
++    // Do structural edits after traversal so no removed node invalidates the walk.
++    Vector<Ref<Element>> discarded;
++    Vector<Ref<Element>> wrappers;
++    RefPtr element = ElementTraversal::firstWithin(fragment);
++    while (element) {
++        auto action = pastedElement(*element);
++        if (action == PastedElement::Discard) {
++            RefPtr next = ElementTraversal::nextSkippingChildren(*element, &fragment);
++            discarded.append(element.releaseNonNull());
++            element = WTF::move(next);
++            continue;
++        }
++        if (action == PastedElement::Unwrap)
++            wrappers.append(Ref { *element });
++        else {
++            Vector<QualifiedName> remove;
++            for (auto& attribute : element->attributes()) {
++                if (!mayPasteAttribute(*element, attribute))
++                    remove.append(attribute.name());
++            }
++            for (auto& name : remove)
++                element->removeAttribute(name);
++            if (pass == PastePass::AfterLayout)
++                keepPasteStyle(*element);
++        }
++        element = ElementTraversal::next(*element, &fragment);
++    }
++    for (auto& removed : discarded)
++        removed->remove();
++    // Outer wrappers first, preserving their children's document order.
++    for (auto& wrapper : wrappers) {
++        RefPtr parent = wrapper->parentNode();
++        if (!parent)
++            continue;
++        if (needsPasteBlock(wrapper.get())) {
++            Ref block = HTMLDivElement::create(wrapper->document());
++            while (RefPtr child = wrapper->firstChild()) {
++                if (block->appendChild(*child).hasException())
++                    return false;
++            }
++            if (parent->replaceChild(block.get(), wrapper.get()).hasException())
++                return false;
++            continue;
++        }
++        while (RefPtr child = wrapper->firstChild()) {
++            if (parent->insertBefore(*child, wrapper.ptr()).hasException())
++                return false;
++        }
++        wrapper->remove();
++    }
++    return true;
++}
++
++static String sanitizedMarkupForPaste(const String& string, Document* document)
++{
++    Ref page = createPageForSanitizingWebContent(document);
++    RefPtr staging = page->localTopDocument();
++    if (!staging)
++        return { };
++    auto fragment = createFragmentFromMarkup(*staging, string, emptyString(), { });
++    if (!cleanPasteFragment(fragment, PastePass::BeforeLayout))
++        return { };
++
++    // The visual serializer also merges style rules into inline declarations.
++    // Filter its actual output, then serialize without another style merge.
++    auto markup = sanitizedMarkupForFragmentInDocument(WTF::move(fragment), *staging, MSOListQuirks::Disabled, string);
++    auto result = createFragmentFromMarkup(*staging, markup, emptyString(), { });
++    if (!cleanPasteFragment(result, PastePass::AfterLayout))
++        return { };
++    return serializeFragment(result, SerializedNodes::SubtreesOfChildren);
++}
++#else
 +static bool shouldReplaceSubresourceURL(const URL& url)
 +{
 +    return !(url.protocolIsInHTTPFamily() || url.protocolIsData());
@@ -797,6 +1020,7 @@ index c2ca3443f2..e6b7bc0ef6 100644
 +        });
 +    } });
 +}
++#endif
 +
  bool WebContentReader::readHTML(const String& string)
  {
@@ -815,7 +1039,7 @@ index c2ca3443f2..e6b7bc0ef6 100644
      return true;
  }
  
-@@ -87,22 +109,13 @@ bool WebContentReader::readURL(const URL&, const String&)
+@@ -87,22 +326,13 @@ bool WebContentReader::readURL(const URL&, const String&)
      return false;
  }
  
@@ -1095,6 +1319,24 @@ index 6ae952b8af..19c190dce3 100644
  #endif
  }
  
+diff --git a/Source/WebCore/platform/network/curl/CurlContext.h b/Source/WebCore/platform/network/curl/CurlContext.h
+index 7cc418aecd..6b36b27099 100644
+--- a/Source/WebCore/platform/network/curl/CurlContext.h
++++ b/Source/WebCore/platform/network/curl/CurlContext.h
+@@ -50,7 +50,13 @@ namespace WebCore {
+ // Values taken from http://www.browserscope.org/ following
+ // the rule "Do What Every Other Modern Browser Is Doing".
+ const long CurlDefaultMaxConnects { -1 }; // -1 : Does not set CURLMOPT_MAXCONNECTS
++#if PLATFORM(THYLACINE)
++// One network process serves all tabs. Leave room for page loads alongside
++// up to 64 pending downloads. The machine shares 256 netd conversations.
++const long CurlDefaultMaxTotalConnections { 128 };
++#else
+ const long CurlDefaultMaxTotalConnections { 17 };
++#endif
+ const long CurlDefaultMaxHostConnections { 6 };
+ 
+ // CurlGlobal --------------------------------------------
 diff --git a/Source/WebCore/platform/network/curl/CurlRequest.cpp b/Source/WebCore/platform/network/curl/CurlRequest.cpp
 index dba3460cfb..8c247770f6 100644
 --- a/Source/WebCore/platform/network/curl/CurlRequest.cpp
@@ -1587,10 +1829,21 @@ index d8478e3590..4326e8a4d7 100644
  #elif USE(SOUP)
          ResourceError error(downloadDestinationError(m_response, "Cannot write destination file."_s));
 diff --git a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
-index 1aa9bc69a8..5bfd1c5a98 100644
+index 1aa9bc69a8..a127094112 100644
 --- a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
-@@ -644,11 +644,24 @@ void NetworkResourceLoader::cleanup(LoadResult result)
+@@ -319,6 +319,10 @@ void NetworkResourceLoader::retrieveCacheEntry(const ResourceRequest& request)
+ {
+     LOADER_RELEASE_LOG("retrieveCacheEntry: isMainFrameLoad=%d", isMainFrameLoad());
+     ASSERT(canUseCache(request));
++#if PLATFORM(THYLACINE)
++    // Keep the address after redirects, before validation adds conditional headers.
++    m_requestForStoredDownload = request;
++#endif
+ 
+     Ref protectedThis { *this };
+     RefPtr cache = m_cache;
+@@ -644,16 +648,36 @@ void NetworkResourceLoader::cleanup(LoadResult result)
      connection->didCleanupResourceLoader(*this);
  }
  
@@ -1616,6 +1869,33 @@ index 1aa9bc69a8..5bfd1c5a98 100644
      if (task && task->convertToDownload(protect(connectionToWebProcess().networkProcess().downloadManager()), downloadID, request, response))
          return;
  
+-    // This can happen if the resource came from the disk cache.
++    // A validated entry can still have a network load, but that load has
++    // finished. There is no live response handler to convert in that case.
++#if PLATFORM(THYLACINE)
++    if (!m_networkLoad || m_cacheEntryWaitingForContinueDidReceiveResponse) {
++        if (m_cacheEntryWaitingForContinueDidReceiveResponse)
++            request = m_requestForStoredDownload;
++#else
+     if (!m_networkLoad) {
++#endif
+         protect(connectionToWebProcess().networkProcess().downloadManager())->startDownload(sessionID(), downloadID, request, m_parameters.topOrigin ? std::optional { m_parameters.topOrigin->data() } : std::nullopt, m_parameters.isNavigatingToAppBoundDomain);
+         abort();
+         return;
+diff --git a/Source/WebKit/NetworkProcess/NetworkResourceLoader.h b/Source/WebKit/NetworkProcess/NetworkResourceLoader.h
+index 370bd73539..22a57b1c46 100644
+--- a/Source/WebKit/NetworkProcess/NetworkResourceLoader.h
++++ b/Source/WebKit/NetworkProcess/NetworkResourceLoader.h
+@@ -333,6 +333,9 @@ private:
+     WebCore::SharedBufferBuilder m_bufferedDataForCache;
+     std::unique_ptr<NetworkCache::Entry> m_cacheEntryForValidation;
+     WebCore::ResourceRequest m_requestForCacheEntryValidation;
++#if PLATFORM(THYLACINE)
++    WebCore::ResourceRequest m_requestForStoredDownload;
++#endif
+     std::unique_ptr<NetworkCache::Entry> m_cacheEntryForMaxAgeCapValidation;
+     bool m_isWaitingContinueWillSendRequestForCachedRedirect { false };
+     std::unique_ptr<NetworkCache::Entry> m_cacheEntryWaitingForContinueDidReceiveResponse;
 diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerDownloadTask.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerDownloadTask.cpp
 index 0172cfcf87..6a2328894f 100644
 --- a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerDownloadTask.cpp
@@ -2998,48 +3278,65 @@ index eeaba36856..3883597a4d 100644
  
  void DefaultUndoController::clearAllEditCommands()
 diff --git a/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h b/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h
-index ae33a6b575..a74b5ad84f 100644
+index ae33a6b575..524ed9b5e6 100644
 --- a/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h
 +++ b/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h
-@@ -43,6 +43,10 @@
+@@ -43,6 +43,12 @@
  #include <wtf/win/Win32Handle.h>
  #endif
  
 +#if OS(THYLACINE)
++#include <wtf/MonotonicTime.h>
++#include <wtf/generic/DescriptorMonitor.h>
 +#include <wtf/thylacine/MemoryAccount.h>
 +#endif
 +
  #if PLATFORM(COCOA)
  #include "XPCEventHandler.h"
  #endif
-@@ -154,6 +158,11 @@ public:
+@@ -154,6 +160,11 @@ public:
      void terminateProcess();
      void invalidate();
  
 +#if PLATFORM(THYLACINE)
-+    // Whether its account reports critical pressure at the time of this look.
++    // Current or very recent critical pressure. Exit itself releases memory.
 +    bool wasShortOfMemory() const;
 +#endif
 +
  #if USE(EXTENSIONKIT)
      const std::optional<ExtensionProcess>& extensionProcess() const LIFETIME_BOUND { return m_process; }
      void setIsRetryingLaunch() { m_isRetryingLaunch = true; }
-@@ -194,6 +203,10 @@ private:
+@@ -194,6 +205,15 @@ private:
      WTF::Win32Handle m_hProcess;
  #endif
  
 +#if OS(THYLACINE)
 +    MemoryAccount::Account m_memory;
++    // Destroy the monitor before its borrowed control descriptor.
++    DescriptorMonitor m_memoryMonitor;
++    void recordMemoryLevel(MemoryAccount::Level);
++    bool m_isCritical { false };
++    std::optional<MonotonicTime> m_leftCriticalAt;
 +#endif
 +
      const LaunchOptions m_launchOptions;
      bool m_isLaunching { true };
      ProcessID m_processID { 0 };
 diff --git a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
-index 9f69a71c29..51d3394f34 100644
+index 9f69a71c29..3d82cea7e0 100644
 --- a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 +++ b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
-@@ -274,6 +274,29 @@ void endEngine()
+@@ -34,6 +34,9 @@
+ #include <array>
+ #include <errno.h>
+ #include <fcntl.h>
++#if OS(THYLACINE)
++#include <poll.h>
++#endif
+ #include <signal.h>
+ #include <spawn.h>
+ #include <stdlib.h>
+@@ -274,6 +277,36 @@ void endEngine()
          emptyTemporaryDirectory();
  }
  
@@ -3051,16 +3348,23 @@ index 9f69a71c29..51d3394f34 100644
 +    auto state = MemoryAccount::state();
 +    return state ? std::min(most, state->limit / 4) : most;
 +}
++
++void ProcessLauncher::recordMemoryLevel(MemoryAccount::Level level)
++{
++    // A control notification can beat IPC close when a dying page gives
++    // back its memory. Mark the transition once, even after a long spell
++    // at critical pressure. Later noncritical readings do not extend it.
++    bool critical = level == MemoryAccount::Level::Critical;
++    if (m_isCritical && !critical)
++        m_leftCriticalAt = MonotonicTime::now();
++    m_isCritical = critical;
++}
 +#endif
 +
 +bool ProcessLauncher::wasShortOfMemory() const
 +{
 +#if OS(THYLACINE)
-+    if (!m_memory.control)
-+        return false;
-+    auto state = MemoryAccount::stateOf(m_memory.control);
-+    // A generation change alone can be a change of pressure anywhere on the machine.
-+    return state && state->level == MemoryAccount::Level::Critical;
++    return m_isCritical || (m_leftCriticalAt && MonotonicTime::now() - *m_leftCriticalAt < 1_s);
 +#else
 +    return false;
 +#endif
@@ -3069,7 +3373,7 @@ index 9f69a71c29..51d3394f34 100644
  void ProcessLauncher::launchProcess()
  {
      bool isPage = m_launchOptions.processType == ProcessType::Web;
-@@ -350,6 +373,13 @@ void ProcessLauncher::launchProcess()
+@@ -350,6 +383,13 @@ void ProcessLauncher::launchProcess()
      posix_spawnattr_t attributes;
      RELEASE_ASSERT(!posix_spawnattr_init(&attributes));
  #if OS(THYLACINE)
@@ -3083,6 +3387,42 @@ index 9f69a71c29..51d3394f34 100644
      // CAP_CSPRNG_READ (kernel caps.h) lets JSC create its VM and OpenSSL seed its generator through SYS_GETRANDOM.
      static constexpr auto capCSPRNGRead = 1ULL << 2;
      RELEASE_ASSERT(!posix_spawnattr_setcaps_np(&attributes, capCSPRNGRead));
+@@ -367,6 +407,25 @@ void ProcessLauncher::launchProcess()
+         WTFLogAlways("%s (%s) could not be started: %s", role.characters(), path.data(), safeStrerror(error).data());
+         child = 0;
+     } else {
++#if OS(THYLACINE)
++        if (m_memory.control) {
++            // A query acknowledges this generation. Sample now, then on
++            // each change. A later normal level clears an earlier shortage.
++            if (auto state = MemoryAccount::stateOf(m_memory.control))
++                recordMemoryLevel(state->level);
++            m_memoryMonitor.start(m_memory.control.value(), POLLIN, RunLoop::mainSingleton(), [weakThis = ThreadSafeWeakPtr<ProcessLauncher> { *this }](short events) {
++                RefPtr launcher = weakThis.get();
++                if (!launcher)
++                    return;
++                if (events & (POLLERR | POLLHUP | POLLNVAL))
++                    return launcher->m_memoryMonitor.stop();
++                auto state = MemoryAccount::stateOf(launcher->m_memory.control);
++                if (!state)
++                    return launcher->m_memoryMonitor.stop();
++                launcher->recordMemoryLevel(state->level);
++            });
++        }
++#endif
+         showWordsOf(child, role, WTF::move(itsWords.from));
+         if (isPage)
+             sayWhetherToCompile(child, m_client && m_client->isJITEnabled(), WTF::move(mayCompile.to));
+@@ -395,6 +454,9 @@ void ProcessLauncher::terminateProcess()
+ 
+ void ProcessLauncher::platformInvalidate()
+ {
++#if OS(THYLACINE)
++    m_memoryMonitor.stop();
++#endif
+     // The connection is closed by now, and a child ends by itself when it sees that. The network's process writes first what websites
+     // stored; a page's has nothing to keep, and may be somebody else's by now.
+     auto grace = m_launchOptions.processType == ProcessType::Network ? 5_s : 0_s;
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
 index e37e0ce006..c3b35ea968 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp

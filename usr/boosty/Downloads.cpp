@@ -23,6 +23,7 @@
 #include <wtf/CryptographicallyRandomNumber.h>
 #include <wtf/FileSystem.h>
 #include <wtf/Scope.h>
+#include <wtf/Threading.h>
 #include <wtf/RunLoop.h>
 #include <wtf/SafeStrerror.h>
 #include <wtf/text/CString.h>
@@ -114,7 +115,7 @@ static bool sameFile(const char* path, const struct stat& file)
 
 static void clearOldCopies(const CString& directory)
 {
-    UnixFileDescriptor fd { open(directory.data(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), UnixFileDescriptor::Adopt };
+    UnixFileDescriptor fd { open(directory.data(), O_RDONLY | O_DIRECTORY | O_CLOEXEC), UnixFileDescriptor::Adopt };
     if (!fd)
         return;
     auto* stream = fdopendir(fd.value());
@@ -138,7 +139,7 @@ static void clearOldCopies(const CString& directory)
 }
 
 // One serial queue, at most one copy. Never hold the lock over a call to a file server.
-// The queue can outlive Downloads, so both threads keep this record until they are done.
+// The queue and cleanup thread can outlive Downloads. Each holds this record until it is done.
 struct Downloads::Copies {
     std::atomic<bool> isOver { false };
     bool cleaned { false }; // queue only
@@ -175,15 +176,24 @@ Downloads::~Downloads()
         WKDownloadSetTaker(file->download.get(), nullptr);
         WKDownloadEnd(file->download.get());
     }
-    // One that is being moved gets its place; one that is being copied is given up, and nothing of it stays. A file server may never answer, and nobody waits for that.
+    // Give the queue time to finish a move or discard a partial copy.
     static constexpr Seconds longest = 2_s;
     m_copies->isOver = true;
     auto isDone = Box<BinarySemaphore>::create();
     m_queue->dispatch([isDone] {
         isDone->signal();
     });
-    if (!isDone->waitFor(longest))
-        m_copies->discard();
+    if (isDone->waitFor(longest))
+        return;
+
+    // Looking up the file or removing it may block on the same server.
+    // The next run can still collect it if neither thread gets an answer.
+    auto cleaned = Box<BinarySemaphore>::create();
+    Thread::create("Boosty: discard copy"_s, [copies = m_copies, cleaned] {
+        copies->discard();
+        cleaned->signal();
+    })->detach();
+    cleaned->waitFor(500_ms);
 }
 
 size_t Downloads::lines() const
@@ -501,16 +511,34 @@ auto Downloads::move(const String& path, const String& name, uint64_t length, Co
 
             // Hold the lock through publication on a separate open file. The writer must
             // complete its own close before the visible name is reserved.
-            auto path = makeString(directory, "/.boosty-"_s, cryptographicallyRandomNumber<uint64_t>()).utf8();
-            guard = UnixFileDescriptor { open(path.data(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), UnixFileDescriptor::Adopt };
-            if (!guard)
-                return { name, sentence(errno) };
-            if (fstat(guard.value(), &is) || flock(guard.value(), LOCK_EX | LOCK_NB)) {
-                int error = errno;
-                unlink(path.data());
-                return { name, sentence(error) };
+            // Another browser starting at this instant can lock and remove the
+            // fresh name between create and flock. Try one more name in that case.
+            for (unsigned attempt = 0; attempt < 2; ++attempt) {
+                auto path = makeString(directory, "/.boosty-"_s, cryptographicallyRandomNumber<uint64_t>()).utf8();
+                guard = UnixFileDescriptor { open(path.data(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), UnixFileDescriptor::Adopt };
+                if (!guard)
+                    return { name, sentence(errno) };
+                // This exclusive create succeeded. On a server that refuses
+                // locks, later cleanup cannot acquire one either.
+                if (fstat(guard.value(), &is)) {
+                    int error = errno;
+                    unlink(path.data());
+                    return { name, sentence(error) };
+                }
+                if (flock(guard.value(), LOCK_EX | LOCK_NB)) {
+                    int error = errno;
+                    unlink(path.data());
+                    if (!attempt && (error == EWOULDBLOCK || error == EAGAIN))
+                        continue;
+                    return { name, sentence(error) };
+                }
+                if (sameFile(path.data(), is)) {
+                    hidden = WTF::move(path);
+                    break;
+                }
             }
-            hidden = WTF::move(path);
+            if (hidden.isNull())
+                return { name, sentence(EIO) };
             {
                 std::lock_guard locker { copies.lock };
                 copies.identity = is;

@@ -70,7 +70,10 @@ class Site(http.server.SimpleHTTPRequestHandler):
         path, _, query = self.path.partition('?')
         if path == '/never': time.sleep(300)
         elif path == '/gone': pass
-        elif path == '/waits':
+        elif path in ('/waits', '/holds'): # /holds?NAME: a file of 100,000 bytes that stops after the first thousand
+            if path == '/holds':
+                self.send_response(200); self.send_header('Content-Type', 'text/plain'); self.send_header('Content-Length', '100000'); self.send_header('Content-Disposition', f'attachment; filename="{query}"'); self.end_headers()
+                self.wfile.write(b'h' * 1000); self.wfile.flush()
             waiting.append(self)
             try:
                 while self.connection.recv(1000): pass # until whoever asked hangs up
@@ -151,14 +154,38 @@ onfetch = event => { if (new URL(event.request.url).pathname === '/made') event.
             if ASKED[query] > 1 and query.startswith('never'): time.sleep(300)
             elif ASKED[query] != 2: self.say(PAGE % 'again' + '<script>onclick = () => location = "/second.html"</script>')
         elif path == '/clip': # /clip?KIND: five places to write in, and below them one to click on
-            self.say(PAGE % 'clip' + '<style>input, div { position: absolute; left: 0; width: 900px; height: 40px; font: 30px sans-serif; border: 0; padding: 0; margin: 0 }</style>'
+            self.say(PAGE % 'clip' + '<style>input, body > div { position: absolute; left: 0; width: 900px; height: 40px; font: 30px sans-serif; border: 0; padding: 0; margin: 0 }</style>'
                 '<input id="a" style="top:0"><div id="b" contenteditable style="top:60px"><b>bold</b> word</div>' + ''.join(f'<div id="{name}" contenteditable style="top:130px;left:{left}px;width:280px;background:#ddeedd"></div>' for name, left in (('c', 0), ('d', 300), ('e', 600))) + '''<script>
     const kind = location.search.slice(1).split('='), a = document.getElementById('a');
     const isRich = place => [...place.querySelectorAll('*')].some(part => getComputedStyle(part).fontWeight > 500);
-    oninput = ({ target }) => { const how = `${isRich(target) ? 'rich' : 'plain'}${target.querySelector('[href]') ? ' and links' : ''}`; document.title = target === a ? `a[${a.value}]` : marked ? `${target.id}: ${target.textContent.includes('bold') ? 'bold' : 'nothing'} ${how}${foreign(target)}` : `${target.id}[${target.textContent.replaceAll('\\u00a0', ' ')}] ${how}`; };
+    oninput = ({ target }) => { const how = `${isRich(target) ? 'rich' : 'plain'}${target.querySelector('[href]') ? ' and links' : ''}`; document.title = target === a ? `a[${a.value}]` : kind[0] === 'sees' ? `${target.id}: ${tells(target)}` : marked ? `${target.id}: ${target.textContent.includes('bold') ? 'bold' : 'nothing'} ${how}${foreign(target)}` : `${target.id}[${target.textContent.replaceAll('\\u00a0', ' ')}] ${how}`; };
     // What another website's markup may not bring along: a frame, a form, a box over the page, and names.
     const marked = kind[0] === 'marks' || kind[0] === 'strict';
-    const foreign = place => { const found = new Set; for (const part of place.querySelectorAll('*')) { if (getComputedStyle(part).position === 'fixed') found.add('box'); if (part.matches('iframe')) found.add('frame'); if (part.matches('form')) found.add('form'); if (part.id || Object.keys(part.dataset).length) found.add('name'); } return [...found].sort().map(word => ` ${word}`).join(''); };
+    const foreign = place => { const found = new Set; for (const part of place.querySelectorAll('*')) { if (['fixed', 'absolute'].includes(getComputedStyle(part).position)) found.add('box'); if (part.matches('label, dialog, button, input, select, textarea, svg')) found.add('control'); if (part.matches('iframe')) found.add('frame'); if (part.matches('form')) found.add('form'); if (part.id || Object.keys(part.dataset).length) found.add('name'); } return [...found].sort().map(word => ` ${word}`).join(''); };
+    // /clip?all has some of everything, and /clip?sees tells what of it was lost on the way and what came along beyond the lists of elements, attributes and style.
+    const list = words => new Set(words.split(' '));
+    const elements = list('a abbr address article aside b bdi bdo big blockquote br caption center cite code col colgroup dd del dfn div dl dt em figcaption figure font footer h1 h2 h3 h4 h5 h6 header hgroup hr i img ins kbd li main mark nav ol p pre q rp rt ruby s samp section small span strike strong sub sup table tbody td tfoot th thead time tr tt u ul var wbr');
+    const attributes = list('title width height dir lang align valign bgcolor color face size border cellpadding cellspacing colspan rowspan span start reversed datetime scope nowrap style');
+    const attributesOf = { a: list('href'), img: list('src srcset sizes alt'), li: list('value type'), ol: list('type'), ul: list('type') };
+    const styles = list('color background-color font-family font-size font-weight font-style text-decoration-color text-decoration-line text-decoration-style text-align vertical-align list-style-position list-style-type white-space-collapse text-wrap-mode');
+    const tells = place => {
+        const lost = new Set, beyond = new Set;
+        for (const [name, want] of Object.entries({ head: 'h3', em: 'p > em, p em', code: 'code', quote: 'blockquote', list: 'ul > li', start: 'ol[start="3"][type=a] > li', caption: 'table[border="1"] caption', scope: 'th[scope=col]', cell: 'td[colspan="2"]', picture: 'img[alt=dot][src^="data:image/"]', link: 'a[href^=http]' }))
+            if (!place.querySelector(want)) lost.add(name);
+        if (place.querySelector('td')?.style.paddingTop !== '3px') lost.add('padding');
+        if (!place.querySelector('em')?.style.color) lost.add('colour');
+        for (const word of ['bold', 'Title', 'within', 'Legend', 'Street', 'press', 'custom', 'end']) if (!place.textContent.includes(word)) lost.add(word);
+        if (/Titlewithin|LegendStreet/.test(place.innerText)) lost.add('line');
+        if (place.textContent.includes('choice')) beyond.add('choice');
+        for (const part of place.querySelectorAll('*')) {
+            if (!elements.has(part.localName)) beyond.add(`<${part.localName}>`);
+            for (const { name } of part.attributes) if (!attributes.has(name) && !attributesOf[part.localName]?.has(name)) beyond.add(name);
+            const isTable = part.matches('table, thead, tbody, tfoot, tr, td, th, caption, col, colgroup');
+            for (const name of part.style) if (!styles.has(name) && !(isTable && /^(border-(collapse|(top|right|bottom|left)-(width|style|color))|padding-(top|right|bottom|left))$/.test(name))) beyond.add(name);
+            if (/["']/.test(part.style.listStyleType)) beyond.add('sign');
+        }
+        return [lost.size ? `lost ${[...lost].join(' ')}` : '', beyond.size ? `beyond ${[...beyond].sort().join(' ')}` : ''].filter(Boolean).join(' ') || 'as it should be';
+    };
     const copies = text => { const t = document.createElement('textarea'); t.value = text; document.body.append(t); t.select(); const did = document.execCommand('copy'); t.remove(); document.title = `copied ${did}`; };
     const does = { much: () => copies('x'.repeat(kind[1] << 20)), control: () => copies('words'), behind: () => copies('words'), own: () => copies('words'), empty: () => copies('\\x01'), late: () => setTimeout(() => { copies('late'); document.title = 'late'; }, 6500), reads: async () => {
         a.focus(); document.execCommand('paste'); let read = 'refused'; try { read = await navigator.clipboard.readText(); } catch { } document.title = `${read} [${a.value}]`; } };
@@ -170,7 +197,8 @@ onfetch = event => { if (new URL(event.request.url).pathname === '/made') event.
     does.opens = () => { open('/clip?closes'); a.focus(); };
     onclick = ({ clientY }) => { if (clientY > 200) does[kind[0]]?.(); };
     const writes = pairs => oncopy = event => { for (const [type, data] of pairs) event.clipboardData.setData(type, data); event.preventDefault(); };
-    if (kind[0] === 'marks') document.getElementById('b').innerHTML = '<a href=mailto:cat@bank.localhost id=own><b>bold</b></a> <span style="position:fixed;left:0;top:500px;z-index:9">word</span><form action=/none><i data-own=1>more</i></form><iframe srcdoc=here style="position:fixed;left:0;top:560px;width:60px;height:20px"></iframe>';
+    if (kind[0] === 'marks') document.getElementById('b').innerHTML = '<a href=mailto:cat@bank.localhost id=own><b>bold</b></a> <span style="position:fixed;left:0;top:500px;z-index:9">word</span><form action=/none><i data-own=1>more</i></form><iframe srcdoc=here style="position:fixed;left:0;top:560px;width:60px;height:20px"></iframe><label for=a>less</label><dialog open style="font-size:9px;padding:0">said</dialog>';
+    if (kind[0] === 'all') document.getElementById('b').innerHTML = `<b>bold</b> word<h3 class=own>head</h3><p tabindex=0 accesskey=x role=note aria-label=own>with <em style="color:#aa0000;opacity:.5;position:relative;margin-left:3px;text-decoration:underline 9px">weight</em> and <code data-own=1>code</code></p><blockquote draggable=true>said</blockquote><ul style="list-style-type:'own '"><li>one</li></ul><ol start=3 type=a><li>three</li></ol><table border=1><caption>cap</caption><tr><th scope=col>th</th><td colspan=2 style="padding:3px;border:2px solid #00aa00;letter-spacing:2px">td</td></tr></table><p><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt=dot width=4 usemap="#own"> <a href="http://bank.localhost/" target=own rel=own>link</a></p><details open><summary>Title</summary>within</details><fieldset><legend>Legend</legend><label>Street</label> <button>press</button></fieldset><own-part>custom</own-part><select><option>choice</option></select><p>end</p>`;
     if (kind[0] === 'slow') oncopy = () => { const end = performance.now() + 500; while (performance.now() < end); };
     if (kind[0] === 'behind') writes([['text/plain', 'words'], ['text/html', '<i>' + 'x'.repeat(kind[1] << 20)]]);
     if (kind[0] === 'control') writes([['text/plain', 'a\\x1b[31mb\\r\\nc\\td\\x9b']]);

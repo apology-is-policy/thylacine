@@ -209,7 +209,7 @@ static constexpr auto serverLeftBehind = "The page has gone, and its file with i
 void Window::pageChanged(Tab& tab)
 {
     if (m_files.pageChanged(tab.number(), tab.pagesSoFar()))
-        setNotice(serverLeftBehind);
+        tell(tab, serverLeftBehind);
 }
 
 void Window::filesChanged()
@@ -239,7 +239,7 @@ void Window::bringToFront(size_t index)
     setNotice({ });
     m_current = index;
     if (auto* sheet = m_tabs[index]->sheet())
-        sheet->isShownAnew();
+        sheet->awaitPaint();
     // All of it, and with a little of the one beside it.
     static constexpr int margin = 24;
     auto place = tabRect(index);
@@ -341,8 +341,9 @@ void Window::tabAsksToClose(Tab& tab)
         // without room for them leaves them in the replacement tab instead.
         bool displaced = m_files.pageChanged(number, std::nullopt);
         // Closing the tab brings another one forward and clears the previous notice.
+        bool wasInFront = index == m_current;
         auto notify = makeScopeExit([&] {
-            if (displaced)
+            if (wasInFront && displaced)
                 setNotice(serverLeftBehind);
         });
         auto waiting = m_files.waitingFor(number);
@@ -1114,6 +1115,8 @@ auto Window::pointerTarget(const Event& event) const -> PasteTarget
 void Window::deliver(Waiting&& waiting)
 {
     auto& event = waiting.event;
+    lookAfterMenu();
+    lookAfterDrag();
     auto before = keyTarget();
     // Releases go back to whoever saw the press. Focus and AllUp still retire holds.
     bool key = event.kind == Event::Kind::Key && event.isDown;
@@ -1251,9 +1254,7 @@ void Window::handleKey(const Event& event)
     m_held[event.place].page = tab->pagesSoFar();
     m_listAllowed = Awaited { tab->number(), tab->pagesSoFar(), { }, event.when };
     tab->giveLeaveToOpen();
-    bool undoOrRedo = (event.modifiers & ~Modifier::Shift) == Modifier::Control && (letterOf(event) == 'z' || letterOf(event) == 'y');
-    if (event.place == Backspace || event.place == Delete || event.place == Enter || event.place == KeypadEnter || undoOrRedo
-        || (event.character >= ' ' && !(event.modifiers & (Modifier::Control | Modifier::Alt))) || !event.text.isEmpty() || isCut(event))
+    if (mayEditPage(event))
         tab->wasWrittenIn();
     sendKey(*tab, event, event.character, true, false);
 }
@@ -1487,7 +1488,7 @@ void Window::handleButton(const Event& event)
     case Place::Sheet: {
         endEditing(true);
         auto rect = sheetRect();
-        sheetDid(tab->sheet()->handleClick(event.position - toIntSize(rect.location()), rect.location(), event.modifiers & Modifier::Shift, event.when));
+        sheetDid(tab->sheet()->handleClick(event.position - toIntSize(rect.location()), rect, event.modifiers & Modifier::Shift, event.when));
         break;
     }
     case Place::Finder:
@@ -1859,7 +1860,7 @@ void Window::paint()
     if (areFilesShown)
         m_files.wasShown();
     if (isSheetShown)
-        current()->sheet()->wasShown(sheetRect().location());
+        current()->sheet()->wasShown(sheetRect());
     if (isMenuShown && m_menu)
         m_menu->wasShown();
 }
