@@ -108,7 +108,8 @@ partitions), for the Warden waits 10 s for READY and then ends the server withou
 made-up card, which needs 1.9 s to get up there, no start takes longer than 8.6 s, with one kind of fault anywhere and with three at once.
 What comes behind a CMD55 is sent only when the card's answer says that it took that (`next_is_its_own`), as Linux does: without it CMD42 is the card's lock and CMD6 another switch.
 There is no way to 1.8 V in it: a card that is switched stays there until its power goes, and the slot's
-power cannot be cut on this board. For the same reason a card with extensions (CMD48) is asked whether somebody has left its
+power cannot be cut on this board. So the card is asked which bus modes it has (`level`: CMD6, which switches nothing), behind CMD7, with the slow clock and before any sector: one at 1.8 V names SDR50, SDR104 or DDR50. Only 0x8001 and 0x8003 are taken, and the same one each time it is said.
+Another answer or none is `Error::Level`: it ends the start without the careful second try and says to take the card out, for a restart does not cut its power. A try that fails takes the clock from the card, wherever it fails (`begin`), so also one that never came to the question. The console gets the word ("the card names no bus mode of 1.8 V (8003)"). It is the card's word and no measurement, and it comes behind the identification. For the same reason a card with extensions (CMD48) is asked whether somebody has left its
 cache on (`is_cached`), and 1.2 s are given to each of the two looks, for the standard allows the card a second. One that has the registers and does not give them may
 have it on, and is not taken either, as Linux does not.
 
