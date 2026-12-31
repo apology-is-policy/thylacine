@@ -1,6 +1,6 @@
 # Warden and the CM4 card server
 
-30 December 2026. This is the broker part of
+31 December 2026. This is the broker part of
 [the board storage design](BOARD-STORAGE-DESIGN.md), sections 4, 6–8 and 11–12.
 The first broker changes build on Leda's card server at `37143511f`.
 The first QEMU boot through both disk services used `9047268ea`
@@ -25,9 +25,21 @@ supply or clock. Never install either example on hardware.
 
 Run the ordinary discovery and shutdown keeper first. Validate the
 same CM4 slot and empty owner grant as for the RAM rehearsal. Only
-the example can turn the verified EMC1 profile into the two writable
-arguments. Check the exact record through EOF, READY and child liveness,
-watch the owner's stdout through the server probe, then demand a fresh
+this example requests `pool-record=3`. It expects EMC2 on a fresh pipe.
+The version fixes 3.3 V and the 71–140 MHz identification interval.
+Its remaining three little-endian u32 values are the controller address,
+800,000,000 Hz and the live supported maximum for clock 12. The owner
+requires that maximum to cover the measurement, stay within the design
+ceiling and remain identical at startup and on every renewal.
+
+Check the complete record through EOF, READY and child liveness.
+An EMC1 read record always fails here. The exact suffix for cardfs is
+`emmc2-pool-hz=71000000-140000000-800000000 emmc2-io-mv=3300 notice=3`.
+Only the supplied notice pipe adds the last word. Even a lower supported
+maximum leaves the transfer divisors at 32 and 16. The owner cannot
+observe a transient between samples or certify the clock during a retry.
+
+Watch the owner's stdout through the server probe, then demand a fresh
 SAME. The service is already posted during this probe. Joey may use it
 only after publication. On startup failure roll back the server first
 and withdraw Warden's notice writer. If the owner closed stdout to
@@ -1780,6 +1792,64 @@ establish reset or a clock bound by themselves. Physical writable
 admission remains disabled.
 
 ## Verification and remaining work
+
+### Step 3 clock handoff, 31 December 2026
+
+`499d93fb6` carries the transfer ceiling from the simulated owner through
+Warden to cardfs on top of `978595331`. The physical parser accepts only
+`ask-only` and `record=3`. The writable example selects EMC2 before spawn,
+checks the record at EOF, and still needs READY, a fresh reply and the
+notice pair. The server checks its arguments and the stop and notice
+pipes before mapping the controller. This self-review found no change
+to the server grant, namespace or publication order.
+
+Review uncovered a retry after the first transfer clock request.
+With a lasting rise to 500,000,015 Hz and a missing answer to CMD51,
+the old second attempt would have re-entered identification at
+about 1.43 MHz (division by 350). The split profile in `cb5465bfe`
+stops on that error. The guard takes effect when the driver requests
+the new clock, including when the controller never reports it stable.
+A failure before that boundary and the single-interval paths retain
+their existing retry rules.
+
+The first stuck-clock test also stalled the retry before CMD0. Counting
+CMD0 could not distinguish a retry from a refusal. In `5b845fd12` the
+model stalls only clocks above 400 kHz. The single interval now issues
+two CMD0s and the split profile issues one.
+
+Leda reported the following GitHub runs in Yap 2253. These runs
+exercise different revisions.
+
+| Revision | Exercise | Result |
+|---|---|---|
+| `499d93fb6` | `step3-both1` board guards, owner, boot checker, Warden, mailbox, Lictor, joey, board read and first boot harnesses | Passed with planted faults. Owner had 28 tests and 120 faults. The boot checker exercised 512 simulated cases. |
+| `499d93fb6` | Card tests | 79 passed, all 367 faults caught |
+| `499d93fb6` | Cross-build of qemu-owner-card, qemu-owner, qemu-card, board-owner, Warden and cardfs | Built. Warning text was not retained for comparison. |
+| `499d93fb6` | `step3-start2` read-only guest starts, including `at-1v8` | 15 of 15 passed |
+| `5b845fd12` | `step3-card4` card tests with the retry guard and corrected model | 80 passed, all 373 faults caught |
+
+The boot checker cases use synthetic logs. The 15 guest starts exercise
+the read path. Neither demonstrates a writable EMC2 start or certifies
+the uConsole clock, voltage or card contents.
+
+### Review 67 follow-up, 31 December 2026
+
+The original mixed-record fault also rejected valid EMC2 and could
+fail before the test ever supplied EMC1. The revised tests give each
+direction a dedicated launch. Each faulty decoder accepts the other
+version as well as its own. Both positive controls must still pass.
+The negative test must fail at the attempted cardfs spawn.
+
+The original pool decoder reused the read contract's lifetime pair.
+The shared check now covers only the controller, slot and current
+measurement. The simulated owner supplies `PoolClock` with a separate
+identification interval and lifetime ceiling. The decoder rejects a
+missing commitment, either changed endpoint, and any other ceiling
+even when the supported maximum would fit. The record and cardfs
+arguments are unchanged. The earlier broker guide and discovery
+comment were corrected at `93c544283`.
+
+### Earlier verification
 
 * Review 57A on 29 December used Leda's `7b882e335` with the Warden
   and clock changes through `a65aacdca` and the separate owner entry.
