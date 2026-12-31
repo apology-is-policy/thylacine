@@ -7,7 +7,8 @@
 # palette RELOCATED here verbatim from usr/coreutils, 2026-09-01 -- the
 # behavior-preserving move BEACON.md 12.5 specifies), `none` -> plain bytes.
 #
-# PURE no_std + alloc, ZERO dependencies (the coreutils-crate pattern): the
+# PURE no_std + alloc; its one dependency is `vt`, which knows how many cells a
+# character takes on our terminals and is pure itself. The
 # width math, the SGR wrapping, the frame grammar, and the parser are all
 # host-tested (`cargo test -p beacon --target aarch64-apple-darwin`). The
 # syscall-touching gate INPUT (the fd's Dev class) is passed in by the caller;
@@ -20,3 +21,4 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+vt = { path = "../vt" }

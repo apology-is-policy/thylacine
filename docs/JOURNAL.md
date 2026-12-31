@@ -47,6 +47,26 @@ STILL TO COME, and written here when it is there: the Mac's suite and scenarios 
 
 **What it does not do.** It is the card's word and no measurement. The commands that wake a card come before it, at 3.3 V, on trust. The files that were made for the second start this morning are void, for they carry the driver that does not ask.
 
+---
+
+## 2026-12-31 -- aux: what is typed is drawn, and what is drawn is counted in cells
+
+**One missing line of text.** A scenario for the Mac app's console waited for a command that it had typed, and the command never stood on the screen. The first readings were about the test. The console's read brings everything that was typed while a program ran, the Enter with it, and the shell drew once a read: after the line was gone. Whoever types ahead at our prompt had met it.
+
+**A bench on our own terminal's code.** The shell's editor was put before the terminal's parser on a host, with every edit, width and key of a small alphabet, and the two screens compared. That bench found the rest: output written over a command that wraps, a window made wider that lost the line above, a search that pushed itself off the screen. Each is a few keys away.
+
+**Letters, cells and characters.** The same comparison showed that the shell, the listings, kaua and nora all counted one column for each character. Each now asks the terminal's own table. In nora the text goes on counting characters, and one file turns them into cells.
+
+**What the tests had been waiting for.** 30 waits in 20 of our scenarios were answered by the typed line itself, which the console shows before the command has run: they would have passed with the command broken. Two more waited for a text over two lines of the console, between which a service may write its own. build.sh refuses both forms now, and each of the changed scenarios was run in a guest, except quarry-wedge, which needs a host with GL, and ls-webkit, which needs an image with WebKit.
+
+**Four reviews.** YYYY and ZZZZ read the shell and the scenarios, AAAAA the shell, the listings and nora. AAAAA found that a cure had made something worse: Backspace takes a whole letter now, and a completion used Backspace to take back what was typed. It also measured what we had not: a wrapped line of 1 MB took 1.6 seconds a frame. A row costs its own letters now, and a test counts the letters.
+
+**A name is somebody else's text.** `ls` wrote an escape sequence in a file's name to the terminal. The cure for the listings was written first, and then the prompt, the jobs, the errors of the shell and of the tools turned out to do the same. An error is the likeliest place of all, for a name that somebody made up is one that a tool cannot open.
+
+**A rule needs its test to have no exceptions.** The fourth review, BBBBB, ran nora's rows and edits against models of its own, over a million cases, and found them right. The names were not: the function for usage errors still drew them, and the test that reads every tool's source had been told to pass over that very file. The test has no such list any more. A count of the error lines in all other programs then found httpd, which logged the path of a request as the client had sent it: whoever could connect could drive the terminal of whoever served.
+
+**A comment that says "rare" is an open bug.** One finding was about two cursors at one place in nora. Its cure led to the lines above it, where a comment said that a Backspace at the start of a line does not move the other cursors, "rare in a multi-insert". It sent the next letter into the wrong line. The arithmetic for each kind of edit is gone, and one displacement is carried from cursor to cursor.
+
 ## 2026-12-31 -- aux: a clean page is not cleared twice
 
 **What the wipe cost.** Since the vote of 2026-12-29 the kernel wipes memory as it comes back. The allocation went on clearing whatever it had promised zeroed, for nothing said which of the pages were clean already. The vote had a third point for that, to be built only if the cost is felt on the Pi, and Corona measured it there: 18 to 20 % fewer pictures a second with the wipe, and in 30 seconds 6.4 GB cleared for the second time, 3.65 s of processor time.

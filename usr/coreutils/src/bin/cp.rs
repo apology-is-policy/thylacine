@@ -21,6 +21,7 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 use coreutils::copy::{self, base, canon, join, Opts};
 use coreutils::usage;
 use libthyla_rs::env::{self, Args};
+use coreutils::complain;
 use libthyla_rs::eprintln;
 use libthyla_rs::io::OutSink;
 use libthyla_rs::fs;
@@ -124,14 +125,14 @@ fn run(args: Args) -> i64 {
     let sources = &ops[..ops.len() - 1];
     let dest_is_dir = fs::is_dir(dest);
     if sources.len() > 1 && !dest_is_dir {
-        eprintln!("cp: target '{}' is not a directory", dest);
+        complain!("cp: target '{}' is not a directory", dest);
         return 1;
     }
 
     let mut status = 0;
     for src in sources {
         if fs::is_dir(src) && !recursive {
-            eprintln!("cp: -r not specified; omitting directory '{}'", src);
+            complain!("cp: -r not specified; omitting directory '{}'", src);
             status = 1;
             continue;
         }
@@ -149,7 +150,7 @@ fn run(args: Args) -> i64 {
                     prefix.push('/');
                 }
                 if ct.starts_with(prefix.as_str()) {
-                    eprintln!(
+                    complain!(
                         "cp: cannot copy a directory, '{}', into itself, '{}'",
                         src, target
                     );

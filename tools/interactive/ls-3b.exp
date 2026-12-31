@@ -3,9 +3,8 @@
 # rm. Proves the interactive human path for creating, copying, moving, and
 # deleting files (the LS-3b companion to fs-mut-smoke's non-interactive gate).
 #
-# Discipline (see lib.exp): match command OUTPUT, never typed input (the ut line
-# editor redraws the prompt per keystroke and does not emit the typed line as
-# plain bytes). Each step is one self-synchronizing `cmd -> token` round.
+# Discipline (see lib.exp): match what a command COMPUTES, for ut draws the typed
+# line before it runs it. Each step is one self-synchronizing `cmd -> token` round.
 #
 # Scratch lives under the user's OWN home (/home/michael, 0700, michael-owned):
 # the session user is uid 1000, and the pivot root `/` is PRINCIPAL_SYSTEM-owned
@@ -31,7 +30,7 @@ lc_login michael correct-horse-battery-staple-v1
 
 # (a) clean start + mkdir + create a file in the new dir (a depth-2 redirect
 # create under home) + read it back. One command, verified by the content token.
-lc_run_expect "rm -rf /home/michael/l3b; mkdir /home/michael/l3b; echo cu-mk-3b71 > /home/michael/l3b/src3b; cat /home/michael/l3b/src3b" "cu-mk-3b71"
+lc_run_expect "rm -rf /home/michael/l3b; mkdir /home/michael/l3b; echo cu-mk-3b71 > /home/michael/l3b/src3b; cat /home/michael/l3b/src3b | tr a-z A-Z" "CU-MK-3B71"
 lc_pass "LS-3b(a): mkdir + create-in-dir + cat"
 
 # (b) cp the file; the copy has the same content.
@@ -48,7 +47,7 @@ lc_pass "LS-3b(c): mv file"
 proc status_is {want} { lc_run_expect "echo rc3b-\$status | tr a-z A-Z" "RC3B- $want" }
 set n /home/michael/l3b
 lc_send "echo stays-3b22 > $n/kept3b; echo goes-3b23 > $n/new3b; mv -n $n/new3b $n/kept3b; cp -n $n/new3b $n/kept3b"
-lc_run_expect "cat $n/kept3b $n/new3b" "stays-3b22\r\ngoes-3b23"
+lc_run_expect "cat $n/kept3b $n/new3b | tr '\\n' ' '" "stays-3b22 goes-3b23"
 lc_send "mv -n $n/new3b $n/kept3b"
 status_is 0
 lc_send "cp -n $n/new3b $n/kept3b"
@@ -63,16 +62,16 @@ lc_run_expect "mv -n $n/none3b $n/kept3b" "mv: cannot stat '$n/none3b': "
 status_is 1
 lc_run_expect "cp -n $n/none3b $n/kept3b" "cp: cannot stat '$n/none3b': "
 status_is 1
-lc_run_expect "cp -n $n/new3b $n/cpn3b; mv -n $n/new3b $n/mvn3b; cat $n/cpn3b $n/mvn3b" "goes-3b23\r\ngoes-3b23"
+lc_run_expect "cp -n $n/new3b $n/cpn3b; mv -n $n/new3b $n/mvn3b; cat $n/cpn3b $n/mvn3b | tr '\\n' ' '" "goes-3b23 goes-3b23"
 lc_pass "LS-3b(c2): -n replaces nothing"
 
 # (d) touch a new empty file; ls shows it among the dir's entries.
 lc_send "touch /home/michael/l3b/tch3b"
-lc_run_expect "ls /home/michael/l3b" "tch3b"
+lc_run_expect "ls /home/michael/l3b | tr a-z A-Z" "TCH3B"
 lc_pass "LS-3b(d): touch + ls enumerates it"
 
 # (e) tee writes to stdout AND to the file.
-lc_run_expect "echo tee-3b91 | tee /home/michael/l3b/tee3b" "tee-3b91"
+lc_run_expect "echo tee-3b91 | tee /home/michael/l3b/tee3b | tr a-z A-Z" "TEE-3B91"
 lc_run_expect "cat /home/michael/l3b/tee3b" "tee-3b91"
 lc_pass "LS-3b(e): tee (stdout + file)"
 

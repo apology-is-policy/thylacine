@@ -239,6 +239,9 @@ kernel's own lines are not the log: they go to both media, or to the UART direct
   silence the log's lines are on the serial line, and its prompts and why it
   refused are not. A name and an empty passphrase end that login: on a page an
   Enter alone does not.
+- **The renderer's end** -- `tools/interactive/ls-renderer-gone.exp`: aurora is ended while a session is
+  on the screen; nobody starts another, the same shell answers on the serial line, and the next login
+  there is lines and no page.
 - **The log** -- `cons.log_off_the_screen`, `cons.log_of_the_keeper` and
   `cons.sys_puts_is_the_log` (kernel/test/test_cons.c): each posture's two media,
   the line ends, the words that are refused, the end of the renderer, the lines of

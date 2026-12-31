@@ -28,7 +28,7 @@ use alloc::string::String;
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use coreutils::color::{self, ColorMode};
-use coreutils::palette;
+use coreutils::{boxd, palette};
 use coreutils::stamp::http_date;
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs::{self, OpenOptions};
@@ -120,7 +120,7 @@ fn run(args: Args) -> i64 {
             return 1;
         }
     };
-    println!("{}httpd:{} serving {}{}{} on {}*:{}{}", dim, rst, gold, dir, rst, gold, port, rst);
+    println!("{}httpd:{} serving {}{}{} on {}*:{}{}", dim, rst, gold, boxd::shown(dir, true), rst, gold, port, rst);
 
     loop {
         let (mut stream, peer) = match listener.accept() {
@@ -345,8 +345,11 @@ fn text(date: &[u8]) -> &str {
     core::str::from_utf8(date).unwrap_or("")
 }
 
-/// Build the colored access-log line for one request.
+/// Build the colored access-log line for one request. The method and the path are the client's
+/// words: they neither drive the terminal nor begin a line of their own in a log.
 fn stream_log(method: &str, path: &str, code: u16, sent: u64, peer: &str, on: bool) -> String {
+    let method = &*boxd::shown(method, true);
+    let path = &*boxd::shown(path, true);
     let dim = color::col(palette::DIM, on);
     let rst = color::reset(on);
     let fg = color::col(palette::FG, on);
