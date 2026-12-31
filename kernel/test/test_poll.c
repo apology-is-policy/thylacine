@@ -1938,7 +1938,7 @@ static struct pollfd *long_pfds(void) {
 }
 static u32 g_long_charged;
 
-static void long_scan(u64 i) { if (i == 0) g_long_charged = capacity_pool_charged(); }
+static void long_scan(u64 i) { if (i == 0) g_long_charged = noisy_pool_charged(); }
 
 void test_poll_max_nfds(void) {
     struct Proc *p = make_test_proc();
@@ -1964,7 +1964,7 @@ void test_poll_long_call_is_paid_for(void) {
     struct Proc *p = make_test_proc();
     TEST_ASSERT(p != NULL, "test proc");
     (void)image_cache_evict_idle_for_test();
-    const u32 pool0 = capacity_pool_charged();
+    const u32 pool0 = noisy_pool_charged();
     for (u32 i = 0; i < POLL_MAX_NFDS; i++)
         long_pfds()[i] = (struct pollfd){ .fd = -1, .events = POLLIN, .revents = 0 };
 
@@ -1977,14 +1977,14 @@ void test_poll_long_call_is_paid_for(void) {
         held[k] = g_long_charged - pool0;
     }
     g_poll_scan_hook = NULL;
-    const u32 back = capacity_pool_charged();
+    const u32 back = noisy_pool_charged();
 
     // One page short of the longest call's.
     const u32 room = capacity_pool_pages() - pool0 - (held[2] - 1u);
     capacity_pool_park_for_test(room);
-    const u32 parked   = capacity_pool_charged();
+    const u32 parked   = noisy_pool_charged();
     s64       refused  = sys_poll_for_proc(p, long_pfds(), POLL_MAX_NFDS, 0);
-    const u32 after    = capacity_pool_charged();
+    const u32 after    = noisy_pool_charged();
     s64       few      = sys_poll_for_proc(p, long_pfds(), POLL_FEW_NFDS, 0);
     p->principal_id    = PRINCIPAL_SYSTEM;
     s64       tcb      = sys_poll_for_proc(p, long_pfds(), POLL_MAX_NFDS, 0);

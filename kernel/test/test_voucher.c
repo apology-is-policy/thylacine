@@ -29,7 +29,7 @@ struct vt {
 };
 static bool vt_begin(struct vt *f) {
     *f = (struct vt){ .live = voucher_live_for_test(), .makers = voucher_makers_live_for_test(), .unpaired = account_unpaired(),
-                      .accounts = account_used(account_root(), CLASS_META), .pool = capacity_pool_charged() };
+                      .accounts = account_used(account_root(), CLASS_META), .pool = noisy_pool_charged() };
     f->up = account_child(account_root());
     f->a  = f->up ? account_child(f->up) : NULL;
     bool ok = f->a != NULL;
@@ -50,7 +50,7 @@ static const char *vt_end(struct vt *f, const char *error) {
     if (!error && voucher_live_for_test() != f->live) error = "no voucher is left";
     if (!error && account_unpaired() != f->unpaired) error = "nor a page given back twice";
     if (!error && account_used(account_root(), CLASS_META) != f->accounts) error = "nor an account";
-    if (!error && capacity_pool_charged() != f->pool) error = "nor a page out of the pool";
+    if (!error && noisy_pool_charged() != f->pool) error = "nor a page out of the pool";
     return error;
 }
 static bool vt_limit(struct MemoryAccount *a, u64 pages) {
@@ -247,30 +247,30 @@ void test_voucher_comes_out_of_the_pool(void) {
     u32 parked = 0, beside = 0;
     VC(vt_begin(&f), "two accounts and their programs");
     struct voucher_maker *m = f.m[0];
-    const u32 before = capacity_pool_charged();
-    VC(voucher_make(&f.l, f.a, m, pool, CLASS_ALLOC, 6, &id) == 0 && capacity_pool_charged() == before + 6u,
+    const u32 before = noisy_pool_charged();
+    VC(voucher_make(&f.l, f.a, m, pool, CLASS_ALLOC, 6, &id) == 0 && noisy_pool_charged() == before + 6u,
        "six pages leave the pool as they are set aside");
     VC(voucher_draw(&f.l, id, CLASS_ALLOC, 5, &fund, &left) == 0, "five drawn");
     block = alloc_pages(2, KP_ZERO);
     VC(block && !(block->flags & PG_USER), "a block that did not come out of it");
     funding_spend(&fund, block);
-    VC((block->flags & PG_USER) && capacity_pool_charged() == before + 6u, "takes the place of four, and is the pool's");
+    VC((block->flags & PG_USER) && noisy_pool_charged() == before + 6u, "takes the place of four, and is the pool's");
     funding_end(&fund, &f.l);
-    VC(voucher_close(&f.l, id, f.a) == 0 && capacity_pool_charged() == before + 4u, "the others go back at the close");
+    VC(voucher_close(&f.l, id, f.a) == 0 && noisy_pool_charged() == before + 4u, "the others go back at the close");
     free_pages(block, 2);
     block = NULL;
-    VC(capacity_pool_charged() == before, "and the block's when it is freed");
+    VC(noisy_pool_charged() == before, "and the block's when it is freed");
 
     (void)image_cache_evict_idle_for_test();
-    parked = pool - capacity_pool_charged() - 3u;
+    parked = pool - noisy_pool_charged() - 3u;
     capacity_pool_park_for_test(parked);
     VC(voucher_make(&f.l, f.a, m, pool, CLASS_ALLOC, 4, &no) == -T_E_NOMEM && HELD(f.a) == 0u && HELD(f.up) == 0u &&
-       !voucher_maker_pages_for_test(m) && capacity_pool_charged() == pool - 3u, "with three left four are refused whole");
+       !voucher_maker_pages_for_test(m) && noisy_pool_charged() == pool - 3u, "with three left four are refused whole");
     beside = pool;
     account_charge(account_root(), CLASS_ALLOC, beside);
     VC(voucher_make(&f.l, f.a, m, pool, CLASS_ALLOC, 3, &id) == 0, "three are not, however much there is beside the pool");
     VC(voucher_make(&f.l, f.a, m, pool, CLASS_ALLOC, 1, &no) == -T_E_NOMEM, "and then none");
-    VC(voucher_make(&f.l, f.a, OTHER, CLASS_ALLOC, 2, &no) == 0 && capacity_pool_charged() == pool + 2u,
+    VC(voucher_make(&f.l, f.a, OTHER, CLASS_ALLOC, 2, &no) == 0 && noisy_pool_charged() == pool + 2u,
        "but out of the reserve, for whom it is kept");
     VC(voucher_make(&f.l, f.a, OTHER, CLASS_ALLOC, (1ull << 32) + 1u, &no) == -T_E_NOMEM, "and not more than there is");
 done:

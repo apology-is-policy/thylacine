@@ -269,12 +269,12 @@ void test_devmem_its_pages_go_to_nobody_again(void) {
     struct MemoryAccount *const mine = account_current();
     const u64 size = 16 * PAGE_SIZE;
     kobj_dma_unref(kobj_dma_create_weave(size, NULL));      // the slab of its record is there from now on
-    const u64 apart = capacity_pool_charged() - account_pool_share();
+    const u64 apart = noisy_pool_charged() - account_pool_share();
     const char *wrong = NULL;
     for (u32 i = 0; i < 12 && !wrong; i++) {
         const u32 kind = i / 4, who = i % 4;
         const u64 free = phys_free_pages(), paid = account_used(mine, CLASS_ALLOC);
-        const u32 pool = capacity_pool_charged();
+        const u32 pool = noisy_pool_charged();
         const struct devmem_count before = devmem_counts();
         struct KObj_DMA *k = kind == 0 ? kobj_dma_create_for(to[2], size, NULL) : kind == 1 ? kobj_dma_create_weave(size, NULL) : kobj_dma_create_gpu_bo(size, NULL);
         const bool uncached = k && k->uncached, told = k && who && kobj_dma_tell(k, to[who]);
@@ -288,8 +288,8 @@ void test_devmem_its_pages_go_to_nobody_again(void) {
         else if (free - phys_free_pages() != (uncached ? 0 : gone / PAGE_SIZE)) wrong = gone ? "pages that a device may still go to are given out again" : "pages that no device goes to are lost";
         else if (account_used(mine, CLASS_ALLOC) != paid) wrong = "somebody goes on paying";
         // Of these only a GPU buffer that nobody has paid for beforehand is in the pool.
-        else if (capacity_pool_charged() - pool != (kind == 2 ? gone / PAGE_SIZE : 0)) wrong = gone ? "the pool has room for pages that nobody gets" : "the pool goes on counting pages it has back";
-        else if (capacity_pool_charged() - account_pool_share() != apart) wrong = "the accounts and the pool no longer count the same pages";
+        else if (noisy_pool_charged() - pool != (kind == 2 ? gone / PAGE_SIZE : 0)) wrong = gone ? "the pool has room for pages that nobody gets" : "the pool goes on counting pages it has back";
+        else if (noisy_pool_charged() - account_pool_share() != apart) wrong = "the accounts and the pool no longer count the same pages";
     }
     for (u32 i = 1; i < 4; i++) drop(to[i]);
     TEST_ASSERT(!wrong, wrong);

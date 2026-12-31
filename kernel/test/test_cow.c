@@ -788,7 +788,7 @@ void test_cow_break_sole_holder_takes_in_place(void) {
     // the pool and the parent's tables are exactly what they were. A page COPY
     // would be one page more; a table churn would show as a table freed and
     // re-allocated under the same count -- hence the pool is pinned too.
-    free_before = capacity_pool_charged();
+    free_before = noisy_pool_charged();
     u32 tables_before = parent->as->pgtable_pages;
     u32 data_before   = parent->as->page_count - tables_before;
     const u64 l3_before     = cow_test_l3_pa(parent->as->pgtable_root, COW_TEST_VA);
@@ -805,7 +805,7 @@ void test_cow_break_sole_holder_takes_in_place(void) {
     TEST_ASSERT(burrow_lazy_slot_for_test(pv, 0) == pg,
                 "a SOLE holder takes the page IN PLACE -- copying would be a page "
                 "and a page-copy spent to reach the state it is already in");
-    TEST_EXPECT_EQ((u64)capacity_pool_charged(), free_before, "and allocated nothing: no page, no table");
+    TEST_EXPECT_EQ((u64)noisy_pool_charged(), free_before, "and allocated nothing: no page, no table");
     TEST_EXPECT_EQ(parent->as->pgtable_pages, tables_before, "the parent's tables are untouched (no churn)");
     TEST_EXPECT_EQ(parent->as->page_count - parent->as->pgtable_pages, data_before,
                    "the parent's data charge is unchanged");
@@ -990,7 +990,7 @@ void test_cow_break_copy_releases_the_share_on_a_failed_replace(void) {
                    "the child has no tables under the page yet");
 
     // Room for exactly ONE page: the private copy fits, its leaf's tables do not.
-    const u32 room = capacity_pool_pages() - capacity_pool_charged();
+    const u32 room = capacity_pool_pages() - noisy_pool_charged();
     TEST_ASSERT(room > 1, "the pool has room to park");
     capacity_pool_park_for_test(room - 1);
     cow_make_fi(&fi, COW_TEST_VA + 0x10, /*is_write=*/true);

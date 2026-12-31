@@ -37,7 +37,7 @@ struct press {
     u32 pool;
 };
 static bool press_begin(struct press *o) {
-    *o = (struct press){ .unpaired = account_unpaired(), .pool = capacity_pool_charged() };
+    *o = (struct press){ .unpaired = account_unpaired(), .pool = noisy_pool_charged() };
     o->up = account_child(account_root());
     o->a  = o->up ? account_child(o->up) : NULL;
     o->b  = o->a ? account_child(o->up) : NULL;
@@ -53,7 +53,7 @@ static const char *press_end(struct press *o, const char *error) {
     if (o->a) account_unref(o->a);
     if (o->up) account_unref(o->up);
     if (!error && account_unpaired() != o->unpaired) error = "a refund had no charge";
-    if (!error && capacity_pool_charged() != o->pool) error = "a page is left on the pool";
+    if (!error && noisy_pool_charged() != o->pool) error = "a page is left on the pool";
     return error;
 }
 static bool limit(struct MemoryAccount *a, unsigned cls, u64 pages) {
@@ -210,7 +210,7 @@ void test_pressure_a_refusal_is_heard_where_it_was_made(void) {
     beside = 0;
     PC(limit(o.a, CLASS_ALLOC, ACCOUNT_LIMIT_NONE) && limit(o.up, CLASS_ALLOC, ACCOUNT_LIMIT_NONE), "no limits");
 
-    parked = capacity_pool_pages() - capacity_pool_charged();
+    parked = capacity_pool_pages() - noisy_pool_charged();
     capacity_pool_park_for_test(parked);
     capacity_reclaim_only_for_test(NULL);
     a = gen(o.a), b = gen(o.b);
@@ -249,7 +249,7 @@ void test_pressure_no_generation_comes_back(void) {
     const char *error = NULL;
     PC(press_begin(&o), "three accounts");
     // The root has nothing above it but the pool, whose level has changed twice here.
-    u32 parked = capacity_pool_pages() - capacity_pool_charged();
+    u32 parked = capacity_pool_pages() - noisy_pool_charged();
     capacity_pool_park_for_test(parked);
     u64 full = gen(account_root()), again = gen(account_root());
     capacity_pool_unpark_for_test(parked);
@@ -623,7 +623,7 @@ void test_pressure_a_change_ends_a_poll_that_has_no_end(void) {
         const bool falls = which == BY_REFUND || which == BY_UNPAIRED;
         u64 held = open ? 0u : falls ? FROM_WARNING + 1u : TO_WARNING - 1u;
         // All but a little, which the poller's own thread may need.
-        u32 room = capacity_pool_pages() - capacity_pool_charged() - 256u;
+        u32 room = capacity_pool_pages() - noisy_pool_charged() - 256u;
         TEST_ASSERT(limit(a, cls, open ? ACCOUNT_LIMIT_NONE : LIM), "the limit, or none");
         if (falls) {                    // up to WARNING, and back to where one page less leaves it
             account_charge(a, cls, 1);
@@ -744,10 +744,10 @@ static const char *a_cache_holds_48(void) {
     capacity_pool_park_for_test(parked);
     const struct account_query q = ask(o.a);
     const u64 told = pressure_told_for_test();
-    const u32 charged = capacity_pool_charged();
+    const u32 charged = noisy_pool_charged();
     bool all = true;
     for (u32 i = 0; i < N; i++) all = (got[i] = alloc_user_cache_page(account_system_cache())) != NULL && all;
-    const u32 more = capacity_pool_charged() - charged, held = capacity_pool_spare() - spare;
+    const u32 more = noisy_pool_charged() - charged, held = capacity_pool_spare() - spare;
     const struct account_query with = ask(o.a);
     for (u32 i = 0; i < N; i++) { if (got[i]) free_pages(got[i], 0); got[i] = NULL; }
     const struct account_query after = ask(o.a);
@@ -802,7 +802,7 @@ static const char *a_cache_has_two(void) {
     if (own) free_pages(own, 0);
     own = NULL;
     const u64 fell = pressure_told_for_test() - told;
-    const u32 left = ask(o.a).level, rest = pool - capacity_pool_charged();
+    const u32 left = ask(o.a).level, rest = pool - noisy_pool_charged();
     capacity_pool_park_for_test(rest);
     parked += rest;
     const u32 before = capacity_pool_spare();

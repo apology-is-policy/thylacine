@@ -281,6 +281,8 @@ void capacity_reclaim_spare_asked_for_test(void (*fn)(void));
 // moved one of its counts, and whether anybody was between a look and the question (alloc_user_cache_page)
 // when the last charge of its own landed.
 void capacity_pool_alone_for_test(bool on);
+void capacity_noise_end_for_test(void);
+u32 noisy_pool_charged(void);
 u32  capacity_pool_beside_for_test(void);
 bool capacity_pool_had_in_search_for_test(void);
 // Behind the calling thread's next look at the counts `then` runs, once: what another CPU may do there.

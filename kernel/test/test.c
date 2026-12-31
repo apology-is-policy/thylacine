@@ -7011,6 +7011,7 @@ void test_run_all(void) {
         // allocation after it refused: one red test became a hundred and
         // seventy under the nowantstrip and noshortfall sabotages. Same
         // discipline: release it, name it, redden a test that passed leaking it.
+        capacity_noise_end_for_test();
         u32 parked = capacity_pool_unpark_all_for_test();
         capacity_pool_alone_for_test(false);
         if (parked != 0) {

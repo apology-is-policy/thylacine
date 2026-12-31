@@ -305,19 +305,19 @@ void test_hypha_create_unwinds(void) {
 // all but the system's own processes, whose reserve it protects.
 void test_hypha_queues_come_out_of_the_pool(void) {
     (void)image_cache_evict_idle_for_test();
-    u32  was  = capacity_pool_charged();
+    u32  was  = noisy_pool_charged();
     bool mk   = hypha_create(HYPHA_QUEUE_MIN, false, &g_end[0], &g_end[1]) == 0;
-    u32  two  = capacity_pool_charged() - was;
+    u32  two  = noisy_pool_charged() - was;
     (void)devhypha.fd_close(g_end[0], false);
-    u32  one  = capacity_pool_charged() - was;
+    u32  one  = noisy_pool_charged() - was;
     hy_close(0);
     hy_close(1);
-    u32  none = capacity_pool_charged() - was;
+    u32  none = noisy_pool_charged() - was;
 
     u32  park = capacity_pool_pages() - was - 1u;
     capacity_pool_park_for_test(park);
     int  full = hypha_create(HYPHA_QUEUE_MIN, false, &g_end[0], &g_end[1]);
-    bool kept = !g_end[0] && !g_end[1] && capacity_pool_charged() == was + park;
+    bool kept = !g_end[0] && !g_end[1] && noisy_pool_charged() == was + park;
     int  tcb  = hypha_create(HYPHA_QUEUE_MIN, true, &g_end[0], &g_end[1]);
     hy_close(0);
     hy_close(1);
@@ -863,7 +863,7 @@ void test_sys_hypha_a_full_pool(void) {
     struct Proc *p = held_proc(8);
     TEST_ASSERT(p != NULL, "proc_alloc");
     (void)image_cache_evict_idle_for_test();
-    u32 park = capacity_pool_pages() - capacity_pool_charged();
+    u32 park = capacity_pool_pages() - noisy_pool_charged();
     capacity_pool_park_for_test(park);
     hidx_t e[2], f[2];
     s64  user = sys_hypha_for_proc(p, 0, 4096, e);
@@ -1301,7 +1301,7 @@ static bool hs_run(void (*child)(void *)) {
 static u32 g_hs_parked;
 static bool hs_room_end(struct Proc *p) {
     (void)image_cache_evict_idle_for_test();
-    u32 used = capacity_pool_charged(), all = capacity_pool_pages();
+    u32 used = noisy_pool_charged(), all = capacity_pool_pages();
     if (all < used + 2u) return false;
     g_hs_parked = all - used - 1u;
     capacity_pool_park_for_test(g_hs_parked);

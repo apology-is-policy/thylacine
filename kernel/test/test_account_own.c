@@ -44,7 +44,7 @@ struct own {
     u32 pool;
 };
 static bool own_begin(struct own *o) {
-    *o = (struct own){ .metas = META(account_root()), .unpaired = account_unpaired(), .pool = capacity_pool_charged() };
+    *o = (struct own){ .metas = META(account_root()), .unpaired = account_unpaired(), .pool = noisy_pool_charged() };
     o->up = account_child(account_root());
     o->a  = o->up ? account_child(o->up) : NULL;
     return o->a != NULL;
@@ -56,7 +56,7 @@ static const char *own_end(struct own *o, const char *error) {
     if (o->up) account_unref(o->up);
     if (!error && META(account_root()) != o->metas) error = "an account is left";
     if (!error && account_unpaired() != o->unpaired) error = "a refund had no charge";
-    if (!error && capacity_pool_charged() != o->pool) error = "a page is left on the pool";
+    if (!error && noisy_pool_charged() != o->pool) error = "a page is left on the pool";
     return error;
 }
 static bool own_limit(struct MemoryAccount *a, unsigned cls, u64 pages) {
@@ -76,11 +76,11 @@ void test_account_own_pages_stop_at_the_limit(void) {
     OC(own_begin(&o), "two accounts");
     OC(own_limit(o.a, CLASS_ALLOC, 4), "four pages");
     OC((two = own_block(o.a, 1, false)) && (more = own_block(o.a, 1, false)), "are had in two blocks");
-    OC(USED(o.a) == 4u && USED(o.up) == 4u && capacity_pool_charged() == o.pool + 2u * OWN_META + 4u,
+    OC(USED(o.a) == 4u && USED(o.up) == 4u && noisy_pool_charged() == o.pool + 2u * OWN_META + 4u,
        "and counted once at each level and in the pool");
     OC(!(no = own_block(o.a, 0, false)), "a fifth is refused");
     OC(!(no = own_block(o.a, 0, true)), "to a payer that the pool never refuses too");
-    OC(USED(o.a) == 4u && USED(o.up) == 4u && capacity_pool_charged() == o.pool + 2u * OWN_META + 4u,
+    OC(USED(o.a) == 4u && USED(o.up) == 4u && noisy_pool_charged() == o.pool + 2u * OWN_META + 4u,
        "and charged nowhere");
     free_pages(two, 1);
     two = NULL;
@@ -146,7 +146,7 @@ void test_account_own_limit_is_asked_before_the_pool(void) {
     OC(own_begin(&o) && p, "two accounts and a Proc");
     test_proc_adopt(p, o.a);
     OC(own_limit(o.a, CLASS_ALLOC, 2), "two pages");
-    parked = capacity_pool_pages() - capacity_pool_charged();
+    parked = capacity_pool_pages() - noisy_pool_charged();
     capacity_pool_park_for_test(parked);
     OC(!(no = own_block(o.a, 2, false)) && g_own_reclaims == 0u, "four are refused, and a full pool is not asked");
     OC(!(no = own_block(o.a, 1, false)) && g_own_reclaims == 1u, "two are the pool's to refuse, after a reclaim");
@@ -856,12 +856,12 @@ void test_account_own_a_session_and_what_it_caches(void) {
     p9_session_refund(&c);
     OC(META(o.a) == 0u, "until it ends");
     OC(own_limit(o.up, CLASS_META, price + OWN_META - 1u), "one page too few for it");
-    u32 pool = capacity_pool_charged();
+    u32 pool = noisy_pool_charged();
     u64 told = o.a->refused;
     OC(!p9_session_charge(p, 4096, 4096, &c) && c.pages == 0u, "is a refusal");
-    OC(META(o.a) == 0u && capacity_pool_charged() == pool && o.a->refused > told, "that costs nothing and is told");
+    OC(META(o.a) == 0u && noisy_pool_charged() == pool && o.a->refused > told, "that costs nothing and is told");
     OC(own_limit(o.up, CLASS_META, ACCOUNT_LIMIT_NONE), "no limit");
-    u32 parked = capacity_pool_pages() - capacity_pool_charged();
+    u32 parked = capacity_pool_pages() - noisy_pool_charged();
     capacity_reclaim_only_for_test(NULL);
     capacity_pool_park_for_test(parked);
     told = o.a->refused;
