@@ -54,10 +54,10 @@ static u32 pages_of(struct AddrSpace *as) {
 void test_mm0_today_alias_charges_each_mapping(void) {
     struct Proc *p = proc_alloc();
     TEST_ASSERT(p != NULL, "proc_alloc");
-    u32 pool0 = capacity_pool_charged();
+    u32 pool0 = test_pool_own();
     struct Burrow *b = burrow_create_anon(OBJECT_PAGES * P, false);
     TEST_ASSERT(b != NULL, "burrow_create_anon");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + OBJECT_PAGES, "the backing is in the pool once");
+    TEST_EXPECT_EQ(test_pool_own(), pool0 + OBJECT_PAGES, "the backing is in the pool once");
 
     u64 second = HI_VA + 2 * OBJECT_PAGES * P;
     spin_lock(&p->as->lock);
@@ -68,16 +68,16 @@ void test_mm0_today_alias_charges_each_mapping(void) {
     TEST_EXPECT_EQ(c, 0, "the second alias");
     TEST_EXPECT_EQ(burrow_mapping_count(b), 2, "two mappings of one object");
     TEST_EXPECT_EQ(shared_of(p->as), 2 * OBJECT_PAGES, "the budget counts each alias");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + OBJECT_PAGES, "the pool does not");
+    TEST_EXPECT_EQ(test_pool_own(), pool0 + OBJECT_PAGES, "the pool does not");
 
     TEST_EXPECT_EQ(sys_burrow_detach_for_proc(p, HI_VA, OBJECT_PAGES * P), (s64)0, "drop one alias");
     TEST_EXPECT_EQ(shared_of(p->as), OBJECT_PAGES, "its charge returns");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + OBJECT_PAGES, "the backing stays");
+    TEST_EXPECT_EQ(test_pool_own(), pool0 + OBJECT_PAGES, "the backing stays");
     TEST_EXPECT_EQ(sys_burrow_detach_for_proc(p, second, OBJECT_PAGES * P), (s64)0, "drop the other");
     TEST_EXPECT_EQ(shared_of(p->as), 0u, "the budget is back");
 
     burrow_unref(b);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the construction reference held the last page");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "the construction reference held the last page");
     drop(p);
 }
 
@@ -130,12 +130,12 @@ void test_mm0_today_orphan_pin_charges_no_proc(void) {
     TEST_ASSERT(test_tables_first(sharer), "page tables for what follows");
     u32 base = pages_of(sharer->as);
     u32 cbase = pages_of(client->as);
-    u32 pool0 = capacity_pool_charged();
+    u32 pool0 = test_pool_own();
 
     s64 va = sys_burrow_attach_for_proc(sharer, OBJECT_PAGES * P);
     TEST_ASSERT(va > 0, "the sharer attaches");
     TEST_EXPECT_EQ(pages_of(sharer->as), base + OBJECT_PAGES, "the sharer pays");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + OBJECT_PAGES, "the pool holds the backing");
+    TEST_EXPECT_EQ(test_pool_own(), pool0 + OBJECT_PAGES, "the pool holds the backing");
     spin_lock(&sharer->as->lock);
     struct Vma *sv = vma_lookup(sharer, (u64)va);
     struct Burrow *b = sv ? sv->burrow : NULL;
@@ -152,22 +152,22 @@ void test_mm0_today_orphan_pin_charges_no_proc(void) {
     TEST_EXPECT_EQ(pages_of(sharer->as), base, "the sharer no longer pays");
     TEST_EXPECT_EQ(pages_of(client->as), cbase, "the client never did");
     TEST_EXPECT_EQ(shared_of(client->as), OBJECT_PAGES, "the client's budget says what it maps");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + OBJECT_PAGES, "the backing is live and in the pool");
+    TEST_EXPECT_EQ(test_pool_own(), pool0 + OBJECT_PAGES, "the backing is live and in the pool");
 
     vma_drain(client);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the holder's end returns it");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "the holder's end returns it");
     TEST_EXPECT_EQ(pages_of(sharer->as), base, "with no refund to anybody");
     drop(client);
     drop(sharer);
 }
 
 void test_mm0_today_dma_bypasses_the_pool(void) {
-    u32 pool0 = capacity_pool_charged();
+    u32 pool0 = test_pool_own();
     struct Burrow *anon = burrow_create_anon(OBJECT_PAGES * P, false);
     TEST_ASSERT(anon != NULL, "burrow_create_anon");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + OBJECT_PAGES, "the control: anonymous backing moves the pool");
+    TEST_EXPECT_EQ(test_pool_own(), pool0 + OBJECT_PAGES, "the control: anonymous backing moves the pool");
     burrow_unref(anon);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the control returns");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "the control returns");
 
     struct KObj_DMA *k[2] = {
         kobj_dma_create(OBJECT_PAGES * P, NULL),
@@ -178,16 +178,16 @@ void test_mm0_today_dma_bypasses_the_pool(void) {
         TEST_ASSERT(k[i]->blk[0].pages != NULL, "with backing");
         TEST_EXPECT_EQ(k[i]->blk[0].pages->flags & PG_USER, 0u, "its head page is not a user page");
     }
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "and the pool did not see either of them");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "and the pool did not see either of them");
     for (u32 i = 0; i < 2; i++)
         kobj_dma_unref(k[i]);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "nor their end");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "nor their end");
 
     // The one kind that does not: a GPU buffer is a client's, whoever makes it.
     struct KObj_DMA *bo = kobj_dma_create_gpu_bo(OBJECT_PAGES * P, NULL);
     TEST_ASSERT(bo != NULL && bo->blk[0].pages != NULL, "a GPU buffer with backing");
     TEST_EXPECT_EQ(bo->blk[0].pages->flags & PG_USER, PG_USER, "its head page is a user page");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + OBJECT_PAGES, "the pool holds a GPU buffer");
+    TEST_EXPECT_EQ(test_pool_own(), pool0 + OBJECT_PAGES, "the pool holds a GPU buffer");
     kobj_dma_unref(bo);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "and has it back at its end");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "and has it back at its end");
 }
