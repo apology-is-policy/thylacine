@@ -9,12 +9,13 @@
 #   /late...html              a page, after 0.6 seconds each time          /late-none  an answer without a page as late
 #   /over/NAME                sent on to /NAME of the other name that this server has          /NAME.js   a worker's script that does nothing but keep what it hears
 #   /waits.js                 a worker that is installed when it is told so, and takes the pages that are there
+#   /answers.js?NAME          a worker that asks for its own update when it is told to, and says what its registration holds; after /start-update?NAME another script
 #   /forget-storage           what its website keeps goes, but not what it has loaded      /forget-cache?clear=...   four of them are answered at once     /v.html?after-worker=N  N ms after /counter-corp.js?N (1, 15, 40)
 #   /signal?NAME  /wait-signal?NAME   the second one is answered when the first one has come, with "heard", or with "nothing" after ten seconds
 #   /after-worker?N           N ms after /counter-corp.js?N      /count-NAME   how often it was asked for, and may be kept for ten minutes
 #   /cached.js                a worker that answers /cached from its cache      /reader.html   a frame that reads from its cache when it is told to
-#   /seen.html?NAME           names the marks that came along, and leaves NAME
-#   /ahead.html                says whether it was loaded ahead for a worker, and how often it was asked for      /ahead.js   the worker that has it loaded ahead
+#   /seen.html?NAME           names the marks that came along, and leaves NAME (Lax) and NAME-strict (Strict)
+#   /ahead.html                says whether it was loaded ahead for a worker, and how often it was asked for      /ahead.js   the worker that has it loaded ahead; a message keeps it busy for that many milliseconds
 #   /breaks.js                a classic worker script that does not parse (a same-origin worker whose parse error the maker's own process reports)
 #   everything else is one letter
 import http.server, os, socketserver, sys, threading, time
@@ -63,6 +64,16 @@ onmessage = event => event.waitUntil((async () => {
     for (let i = 0; i < 100 && !r.installing; ++i) await new Promise(done => setTimeout(done, 20));
     event.source.postMessage(r.installing ? 'updating' : 'unchanged');
 })());"""
+        elif path == '/answers.js':
+            if '/start-update?' + self.path.partition('?')[2] in asked: body = b"// the new one"
+            else:
+                body = b"""onactivate = event => event.waitUntil(clients.claim());
+onmessage = event => event.waitUntil((async () => {
+    await fetch('/start-update' + location.search);
+    const r = await registration.update(), w = r.installing;
+    for (let i = 0; i < 200 && (r.installing || !r.waiting); ++i) await new Promise(done => setTimeout(done, 20));
+    event.source.postMessage((w ? 'installing at once' : 'nothing yet') + ', then ' + (r.installing ? 'still installing' : !r.waiting ? 'nothing' : w && r.waiting !== w ? 'another waiting' : 'waiting'));
+})());"""
         elif path == '/start-worker.js':
             body = b"importScripts('/startup-step.js');" if self.path.endswith('?start') else b""
             body += b"oninstall = event => event.waitUntil(skipWaiting()); onactivate = event => event.waitUntil(clients.claim());"
@@ -80,6 +91,7 @@ onmessage = event => event.waitUntil((async () => {
         elif path == '/ahead.js':
             body = b"""oninstall = event => event.waitUntil(skipWaiting());
 onactivate = event => event.waitUntil(registration.navigationPreload.enable().then(() => clients.claim()));
+onmessage = event => { for (const end = Date.now() + event.data; Date.now() < end;); };
 onfetch = event => {
     if (new URL(event.request.url).pathname === '/ahead.html') event.respondWith(event.preloadResponse.then(async answer => new Response(answer ? await answer.text() : '<title>nothing came ahead</title>', { headers: { 'Content-Type': 'text/html' } })));
 };"""
@@ -161,7 +173,8 @@ caches.open('frame').then(async cache => { kept = cache; await cache.put('/part?
         if path == '/counter-corp.js': self.send_header('Cross-Origin-Embedder-Policy', 'require-corp')
         if path == '/forget-cache': self.send_header('Clear-Site-Data', '"cache"')
         if path == '/varies': self.send_header('Vary', 'X-Kind')
-        if path == '/seen.html': self.send_header('Set-Cookie', f"{self.path.partition('?')[2] or 'plain'}=1; SameSite=Lax; Path=/seen.html")
+        if path == '/seen.html':
+            for mark, rule in (('', 'Lax'), ('-strict', 'Strict')): self.send_header('Set-Cookie', f"{self.path.partition('?')[2] or 'plain'}{mark}=1; SameSite={rule}; Path=/seen.html")
         if path == '/forget-storage': self.send_header('Clear-Site-Data', '"storage"')
         self.send_header('Content-Type', 'text/html' if path.endswith('.html') else 'text/javascript' if path.endswith('.js') else 'text/plain'); self.send_header('Cache-Control', 'max-age=600' if path in ('/counted', '/batch-counted', '/filler', '/counted-page.html') or path.startswith('/count-') else 'no-store'); self.send_header('Access-Control-Allow-Origin', '*'); self.end_headers()
         if not isEmpty: self.wfile.write(body)
