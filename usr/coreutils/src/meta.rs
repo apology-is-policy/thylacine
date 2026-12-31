@@ -75,7 +75,7 @@ pub const MOUNT_LIST_CUT: &str = "mount list incomplete";
 pub fn warn_mount_list_cut(prog: &str) {
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Ordering::Relaxed) {
-        libthyla_rs::eprintln!(
+        crate::complain!(
             "{}: mount list incomplete; a mount point may show its plain realm",
             prog
         );

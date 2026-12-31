@@ -21,6 +21,7 @@ use coreutils::stamp;
 use coreutils::usage;
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::err::Error;
+use coreutils::complain;
 use libthyla_rs::eprintln;
 use libthyla_rs::fs::{self, FileTimes, OpenOptions};
 use libthyla_rs::time::SystemTime;
@@ -154,7 +155,7 @@ fn times_from(opt: char, val: &str) -> Result<(SystemTime, SystemTime), i64> {
         'r' => match fs::metadata(val) {
             Ok(m) => Ok((SystemTime::from_unix(m.atime_sec(), 0), SystemTime::from_unix(m.mtime_sec(), 0))),
             Err(e) => {
-                eprintln!("touch: failed to get attributes of '{}': {}", val, e);
+                complain!("touch: failed to get attributes of '{}': {}", val, e);
                 Err(1)
             }
         },
@@ -168,7 +169,7 @@ fn times_from(opt: char, val: &str) -> Result<(SystemTime, SystemTime), i64> {
             match parsed {
                 Ok(s) => Ok((at(s), at(s))),
                 Err(why) => {
-                    eprintln!("touch: '{}': {}", val, why);
+                    complain!("touch: '{}': {}", val, why);
                     Err(1)
                 }
             }
@@ -187,7 +188,7 @@ fn touch_one(path: &str, times: FileTimes, no_create: bool) -> bool {
                 return match f.set_times(times) {
                     Ok(()) => true,
                     Err(e) => {
-                        eprintln!("touch: setting times of '{}': {}", path, e);
+                        complain!("touch: setting times of '{}': {}", path, e);
                         false
                     }
                 };
@@ -200,8 +201,8 @@ fn touch_one(path: &str, times: FileTimes, no_create: bool) -> bool {
         Err(Error::NotFound) if no_create => true,
         Err(e) => {
             match open_err {
-                Some(oe) => eprintln!("touch: cannot touch '{}': {}", path, oe),
-                None => eprintln!("touch: setting times of '{}': {}", path, e),
+                Some(oe) => complain!("touch: cannot touch '{}': {}", path, oe),
+                None => complain!("touch: setting times of '{}': {}", path, e),
             }
             false
         }

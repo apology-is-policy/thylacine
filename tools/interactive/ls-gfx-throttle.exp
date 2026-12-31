@@ -99,7 +99,7 @@ proc bring_up_demo {intent marker} {
     }
     lc_step "throttle: $intent tapestry-demo visible on the scanout ($c buckets)"
     # Consume the serial buffer up to now (past any earlier aurora transition).
-    lc_send "echo $marker"
+    lc_send "echo [string tolower $marker] | tr a-z A-Z"
     expect {
         -re $marker  {}
         timeout      { lc_fail "throttle: marker $marker never echoed" }

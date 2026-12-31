@@ -15,6 +15,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use kaua::event::{KeyCode, KeyEvent, Mods};
 
+use crate::cells;
 use crate::debug::DebugView;
 use crate::save::{self, Known, Left, Sight, Spare, Stamp};
 use crate::syntax::Lang;
@@ -272,7 +273,7 @@ enum MultiEdit {
 /// Shift a caret position `p` that lies AFTER an edit applied at `at`, so the
 /// not-yet-processed carets stay valid as the buffer mutates (the multi-cursor
 /// "apply, then shift the later markers" discipline -- the correctness pivot).
-fn shift_after(p: Pos, at: Pos, edit: MultiEdit) -> Pos {
+fn shift_after(p: Pos, at: Pos, edit: MultiEdit, gone: usize) -> Pos {
     match edit {
         MultiEdit::Char(_) => {
             if p.0 == at.0 && p.1 >= at.1 {
@@ -291,11 +292,11 @@ fn shift_after(p: Pos, at: Pos, edit: MultiEdit) -> Pos {
             }
         }
         MultiEdit::Backspace => {
-            // A backspace deleted the char before `at` (when at.1 > 0); same-line
-            // positions after `at` shift left by one. A col-0 line-join does not
+            // A backspace deleted the `gone` chars before `at` (when at.1 > 0); same-line
+            // positions after `at` shift left by them. A col-0 line-join does not
             // shift other carets at v1 (rare in a multi-insert).
             if at.1 > 0 && p.0 == at.0 && p.1 >= at.1 {
-                (p.0, p.1 - 1)
+                (p.0, p.1 - gone)
             } else {
                 p
             }
@@ -1061,7 +1062,7 @@ impl Editor {
             self.status = Some("no hover information".to_string());
             return;
         }
-        self.hover = Some(text);
+        self.hover = Some(cells::untabbed(&text));
     }
 
     /// The completion list and its highlighted index, if the popup is open.
@@ -1705,12 +1706,15 @@ impl Editor {
             } else if row >= self.top + height {
                 self.top = row + 1 - height;
             }
-            // Horizontal scroll: keep the cursor column within [left, left+tw).
+            // Horizontal scroll, in cells: keep the cursor's letter within [left, left+tw).
             let twc = tw.max(1) as usize;
-            if col < self.left {
-                self.left = col;
-            } else if col >= self.left + twc {
-                self.left = col + 1 - twc;
+            let line = self.text.line(row);
+            let cell = cells::before(line, col);
+            let wide = cells::width_at(line, col);
+            if cell < self.left {
+                self.left = cell;
+            } else if cell + wide > self.left + twc {
+                self.left = cell + wide - twc.max(wide);
             }
             return;
         }
@@ -1725,31 +1729,9 @@ impl Editor {
             self.top_sub = cur.1;
             return;
         }
-        // Forward-walk up to `height` visual rows from the anchor; if the cursor
-        // is reached it is visible (no change), else scroll down so the cursor
-        // sits on the last visible row.
-        let mut p = anchor;
-        let mut steps = 0;
-        loop {
-            if p == cur {
-                return; // visible at screen row `steps`
-            }
-            if steps == height - 1 {
-                break;
-            }
-            match wrap::forward(&self.text, p, tw) {
-                Some(q) => {
-                    p = q;
-                    steps += 1;
-                }
-                // cur unreachable forward (shouldn't happen for a valid cursor
-                // >= anchor) -> top-align defensively.
-                None => {
-                    self.top = cur.0;
-                    self.top_sub = cur.1;
-                    return;
-                }
-            }
+        // In view: no change; else scroll down so the cursor sits on the last visible row.
+        if wrap::between(&self.text, anchor, cur, height, tw) < height {
+            return;
         }
         let (tr, ts) = wrap::back_n(&self.text, cur, height - 1, tw);
         self.top = tr;
@@ -1763,46 +1745,44 @@ impl Editor {
         self.left = 0;
     }
 
-    /// Move the cursor down one row. In soft-wrap mode this is one VISUAL row, so
+    /// Move the cursor down `n` rows. In soft-wrap mode these are VISUAL rows, so
     /// a long wrapped line is traversed sub-row by sub-row (the cursor keeps its
-    /// column within the row); otherwise one logical line. The wrap walk uses the
+    /// column within the row); otherwise logical lines. The wrap walk uses the
     /// cached viewport width `vp_tw`.
-    pub fn move_down(&mut self) {
+    pub fn move_down(&mut self, n: usize) {
         if !(self.wrap && self.vp_tw > 0) {
-            self.text.move_down();
+            for _ in 0..n {
+                self.text.move_down();
+            }
             return;
         }
-        let tw = self.vp_tw as usize;
-        let (row, col) = self.text.cursor();
-        let sub = col / tw;
-        let vcol = col - sub * tw; // preferred column within the visual row
-        if sub + 1 < wrap::row_rows(&self.text, row, self.vp_tw) {
-            let new = (sub + 1) * tw + vcol;
-            self.text.set_cursor(row, new.min(self.text.char_len(row)));
-        } else if row + 1 < self.text.line_count() {
-            self.text
-                .set_cursor(row + 1, vcol.min(self.text.char_len(row + 1)));
-        }
+        let (at, cell) = self.visual_cell();
+        self.to_visual_cell(at, wrap::forward_n(&self.text, at, n, self.vp_tw), cell);
     }
 
-    /// Move the cursor up one row (one VISUAL row in soft-wrap mode, else one
-    /// logical line).
-    pub fn move_up(&mut self) {
+    /// Move the cursor up `n` rows (VISUAL rows in soft-wrap mode, else logical lines).
+    pub fn move_up(&mut self, n: usize) {
         if !(self.wrap && self.vp_tw > 0) {
-            self.text.move_up();
+            for _ in 0..n {
+                self.text.move_up();
+            }
             return;
         }
-        let tw = self.vp_tw as usize;
+        let (at, cell) = self.visual_cell();
+        self.to_visual_cell(at, wrap::back_n(&self.text, at, n, self.vp_tw), cell);
+    }
+
+    /// The cursor's visual position, and the cells before it on that visual row.
+    fn visual_cell(&self) -> ((usize, usize), usize) {
         let (row, col) = self.text.cursor();
-        let sub = col / tw;
-        let vcol = col - sub * tw;
-        if sub > 0 {
-            self.text.set_cursor(row, (sub - 1) * tw + vcol);
-        } else if row > 0 {
-            let prow = row - 1;
-            let last_sub = wrap::row_rows(&self.text, prow, self.vp_tw) - 1;
-            let new = last_sub * tw + vcol;
-            self.text.set_cursor(prow, new.min(self.text.char_len(prow)));
+        let (sub, cell) = wrap::place(self.text.line(row), col, self.vp_tw);
+        ((row, sub), cell)
+    }
+
+    fn to_visual_cell(&mut self, from: (usize, usize), to: (usize, usize), cell: usize) {
+        if from != to {
+            let col = wrap::col_on(self.text.line(to.0), to.1, cell, self.vp_tw);
+            self.text.set_cursor(to.0, col);
         }
     }
 
@@ -1933,14 +1913,10 @@ impl Editor {
             // Navigation. A count repeats a motion; on g/G it is a go-to-line.
             KeyCode::Char('h') | KeyCode::Left => self.repeat(n, |t| t.move_left()),
             KeyCode::Char('j') | KeyCode::Down => {
-                for _ in 0..n {
-                    self.move_down();
-                }
+                self.move_down(n);
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                for _ in 0..n {
-                    self.move_up();
-                }
+                self.move_up(n);
             }
             KeyCode::Char('l') | KeyCode::Right => self.repeat(n, |t| t.move_right()),
             KeyCode::Char('0') | KeyCode::Home => self.text.move_home(),
@@ -2040,8 +2016,8 @@ impl Editor {
             // PageUp/Down) navigate without leaving Insert.
             KeyCode::Left => self.text.move_left(),
             KeyCode::Right => self.text.move_right(),
-            KeyCode::Up => self.move_up(),
-            KeyCode::Down => self.move_down(),
+            KeyCode::Up => self.move_up(1),
+            KeyCode::Down => self.move_down(1),
             KeyCode::Home => self.text.move_home(),
             KeyCode::End => self.text.move_end(),
             KeyCode::PageUp => self.page(true),
@@ -2083,8 +2059,8 @@ impl Editor {
 
             // Navigation extends the selection (the anchor stays put).
             KeyCode::Char('h') | KeyCode::Left => self.text.move_left(),
-            KeyCode::Char('j') | KeyCode::Down => self.move_down(),
-            KeyCode::Char('k') | KeyCode::Up => self.move_up(),
+            KeyCode::Char('j') | KeyCode::Down => self.move_down(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_up(1),
             KeyCode::Char('l') | KeyCode::Right => self.text.move_right(),
             KeyCode::Char('0') | KeyCode::Home => self.text.move_home(),
             KeyCode::Char('$') | KeyCode::End => self.text.move_end(),
@@ -2131,7 +2107,7 @@ impl Editor {
             self.status = Some("empty pattern".to_string());
             return;
         }
-        let matches = self.text.find_all(pat);
+        let matches = self.text.find_letters(pat);
         if matches.is_empty() {
             self.status = Some("no matches".to_string());
             return;
@@ -2213,6 +2189,7 @@ impl Editor {
         let n = self.carets.len();
         for i in 0..n {
             let (lo, hi) = self.carets[i].range();
+            let (lo, hi) = self.text.whole(lo, hi);
             self.text.delete_range(lo, hi);
             self.carets[i].anchor = lo;
             self.carets[i].head = lo;
@@ -2260,16 +2237,17 @@ impl Editor {
         for i in 0..n {
             let at = self.carets[i].head;
             self.text.set_cursor(at.0, at.1);
+            let mut gone = 0;
             match edit {
                 MultiEdit::Char(c) => self.text.insert_char(c),
                 MultiEdit::Newline => self.text.insert_newline(),
-                MultiEdit::Backspace => self.text.backspace(),
+                MultiEdit::Backspace => gone = self.text.backspace(),
             }
             let np = self.text.cursor();
             self.carets[i].head = np;
             self.carets[i].anchor = np;
             for j in (i + 1)..n {
-                let s = shift_after(self.carets[j].head, at, edit);
+                let s = shift_after(self.carets[j].head, at, edit, gone);
                 self.carets[j].head = s;
                 self.carets[j].anchor = s;
             }
@@ -2390,7 +2368,7 @@ impl Editor {
                 if forward {
                     i - 1
                 } else {
-                    i + 1
+                    textnav::group_end(&self.text, (row, i)).1 + 1
                 }
             } else {
                 i
@@ -2709,9 +2687,7 @@ impl Editor {
         // One checkpoint so a single undo reverts the whole completion --
         // prefix removal and insertion together, never half of it.
         self.text.checkpoint();
-        for _ in 0..prefix_len {
-            self.text.backspace();
-        }
+        self.text.take_back(prefix_len);
         self.text.insert_str(&insert);
         self.modified = true;
     }
@@ -2958,12 +2934,10 @@ impl Editor {
     }
 
     fn page(&mut self, up: bool) {
-        for _ in 0..PAGE {
-            if up {
-                self.move_up();
-            } else {
-                self.move_down();
-            }
+        if up {
+            self.move_up(PAGE);
+        } else {
+            self.move_down(PAGE);
         }
     }
 
@@ -3422,6 +3396,103 @@ mod tests {
         for c in s.chars() {
             ed.handle_key(ch(c));
         }
+    }
+
+    #[test]
+    fn an_edit_at_every_caret_takes_whole_letters() {
+        let mut ed = Editor::new(None, "e\u{301}x e\u{301}x", false);
+        ed.carets = alloc::vec![Sel { anchor: (0, 2), head: (0, 2) }, Sel { anchor: (0, 6), head: (0, 6) }];
+        ed.multi_apply(MultiEdit::Backspace);
+        assert_eq!(ed.text.content().trim_end(), "x x");
+        assert_eq!(ed.carets.iter().map(|c| c.head).collect::<Vec<_>>(), [(0, 0), (0, 2)]);
+
+        let mut ed = Editor::new(None, "e\u{301}x e\u{301}x", false);
+        ed.carets = alloc::vec![Sel { anchor: (0, 0), head: (0, 0) }, Sel { anchor: (0, 4), head: (0, 4) }];
+        ed.delete_all_carets();
+        assert_eq!(ed.text.content().trim_end(), "x x");
+        assert_eq!(ed.carets.iter().map(|c| c.head).collect::<Vec<_>>(), [(0, 0), (0, 2)]);
+    }
+
+    #[test]
+    fn matches_that_share_a_letter_take_nothing_else() {
+        for (line, pat, left) in [
+            ("a\u{301}x\u{301}xyzw tail", "\u{301}x", "yzw tail"),
+            ("e\u{301}\u{301}xyz", "\u{301}", "xyz"),
+            ("\u{e17}\u{e35}\u{e48}\u{e17}\u{e35}\u{e48}\u{e17} abc", "\u{e35}\u{e48}\u{e17}", " abc"),
+        ] {
+            let mut ed = Editor::new(None, line, false);
+            ed.run_split(pat);
+            ed.delete();
+            assert_eq!(ed.text.line(0), left, "{line:?} {pat:?}");
+        }
+    }
+
+    #[test]
+    fn a_completion_takes_the_typed_word_and_nothing_before_it() {
+        for (line, want) in [
+            ("x.\u{915}\u{941}", "x.NAME"),
+            ("ab \u{e17}\u{e35}", "ab NAME"),
+            ("p.\u{1112}\u{1161}\u{11ab}", "p.NAME"),
+            ("p.han", "p.NAME"),
+        ] {
+            let mut ed = Editor::new(None, line, false);
+            ed.text.move_end();
+            ed.mode = Mode::Insert;
+            ed.completion_prefix = ed.word_prefix_at_cursor();
+            ed.completion = alloc::vec![Candidate { label: String::new(), detail: None, insert: String::from("NAME") }];
+            ed.accept_completion(0);
+            assert_eq!(ed.text.line(0), want, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_search_back_stops_behind_a_letter_with_its_mark() {
+        let mut ed = Editor::new(None, "a x\u{301}bc", false);
+        ed.text.set_cursor(0, 5);
+        ed.find_char(FindKind::BackwardTill, 'x');
+        assert_eq!(ed.text.cursor(), (0, 4));
+    }
+
+    #[test]
+    fn many_rows_down_are_as_many_single_ones() {
+        let line = "abcde\u{65e5}\u{672c}\u{8a9e}fghe\u{301}\u{301}jk";
+        for tw in 1..7 {
+            for n in 0..14 {
+                let [mut once, mut each] = [0, 0].map(|_| {
+                    let mut ed = Editor::new(None, &alloc::format!("{line}\n{line}\n{line}"), false);
+                    ed.toggle_wrap();
+                    ed.scroll_to(tw, 5);
+                    ed
+                });
+                once.move_down(n);
+                (0..n).for_each(|_| each.move_down(1));
+                assert_eq!(once.text.cursor(), each.text.cursor(), "{n} down at {tw}");
+                once.move_up(n / 2);
+                (0..n / 2).for_each(|_| each.move_up(1));
+                assert_eq!(once.text.cursor(), each.text.cursor(), "{n} down and half up at {tw}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrapped_line_is_walked_straight_up_and_down() {
+        // At 5 cells: abcde / two wide letters and a blank cell / fgh.
+        let mut ed = Editor::new(None, "abcde\u{65e5}\u{672c}\u{8a9e}fgh", false);
+        ed.toggle_wrap();
+        ed.scroll_to(5, 5);
+        ed.text.set_cursor(0, 3);
+        let mut seen = alloc::vec::Vec::new();
+        for _ in 0..3 {
+            ed.move_down(1);
+            seen.push(ed.text.cursor().1);
+        }
+        // From d onto the second wide letter, whose first cell is over f; the last row stays.
+        assert_eq!(seen, [6, 8, 8]);
+        ed.text.set_cursor(0, 4);
+        ed.move_down(1);
+        assert_eq!(ed.text.cursor().1, 6, "the row is a cell short");
+        ed.move_up(1);
+        assert_eq!(ed.text.cursor().1, 2);
     }
 
     #[test]
@@ -4289,11 +4360,11 @@ mod tests {
         ed.toggle_wrap();
         ed.scroll_to(10, 5); // tw=10 -> line 0 spans 2 visual rows; caches vp_tw
         assert_eq!(ed.text.cursor(), (0, 0));
-        ed.move_down(); // visual row 1 of line 0 (same logical line)
+        ed.move_down(1); // visual row 1 of line 0 (same logical line)
         assert_eq!(ed.text.cursor(), (0, 10));
-        ed.move_down(); // now cross to line 1
+        ed.move_down(1); // now cross to line 1
         assert_eq!(ed.text.cursor(), (1, 0));
-        ed.move_up(); // back to the last visual row of line 0
+        ed.move_up(1); // back to the last visual row of line 0
         assert_eq!(ed.text.cursor(), (0, 10));
     }
 
@@ -5210,8 +5281,9 @@ mod tests {
         let mut ed = Editor::new(None, "abc", false);
         ed.handle_key(ch('K'));
         assert_eq!(ed.take_lsp_request(), Some(LspRequest::Hover));
-        ed.show_hover("func F(x int) error".to_string());
-        assert_eq!(ed.hover(), Some("func F(x int) error"));
+        // A tab in a server's text is room, where one of the buffer is a letter.
+        ed.show_hover("func F(\n\tx int) error".to_string());
+        assert_eq!(ed.hover(), Some("func F(\n    x int) error"));
         // The dismissing key STILL does its job -- hover never costs a stroke.
         ed.handle_key(ch('l'));
         assert_eq!(ed.hover(), None);

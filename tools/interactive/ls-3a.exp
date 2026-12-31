@@ -63,7 +63,7 @@ lc_pass "LS-3a(b): stat reports file metadata"
 
 # clear runs (ANSI), then the shell must still execute commands.
 lc_send "clear"
-lc_run_expect "echo ls3a-screen-ok-9461" "ls3a-screen-ok-9461"
+lc_run_expect "echo ls3a-screen-ok-9461 | tr a-z A-Z" "LS3A-SCREEN-OK-9461"
 lc_pass "LS-3a(c): clear runs; shell alive afterwards"
 
 # H-1 (audit F1): the Beacon tier transport canary. ut fresh-opens the

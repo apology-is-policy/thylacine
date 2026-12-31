@@ -67,6 +67,9 @@ set ps_row {\n([0-9]+) {4}[0-9]+ {4}[^ \r\n]+ {4}[A-Z?]+ {4}}
 # One whole /ctl/procs row: nine columns, the last a number or `-`.
 set row9 {[0-9]+ +[0-9]+ +[^ \r\n]+ +[A-Z?]+ +[0-9]+ +[0-9]+ +[0-9]+ +[0-9]+ +(?:[0-9]+|-)}
 
+# A service's line may stand between two rows.
+set told {[a-z][a-z0-9-]*: [^\r\n]*}
+
 # ---- (1) a freshly booted system fits one read: no cut line -----------------
 lc_send "cat /ctl/procs; echo many-small-end"
 set timeout 30
@@ -92,7 +95,7 @@ set timeout 30
 set table ""
 set after_cut ""
 expect {
-    -re "\nPID +PPID +NAME\[^\n\]*\n((?:$row9\r*\n)+)$cutline\r*\n((?:\[^\n\]*\n)*)many-large-end" {
+    -re "\nPID +PPID +NAME\[^\n\]*\n((?:(?:$row9|$told)\r*\n)+)$cutline\r*\n((?:\[^\n\]*\n)*)many-large-end" {
         set table $expect_out(1,string)
         set after_cut $expect_out(2,string)
     }

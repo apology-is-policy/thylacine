@@ -26,7 +26,8 @@ use alloc::vec::Vec;
 use coreutils::envcmd::{self, ParseError};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::io::{OutSink, Read, Write};
-use libthyla_rs::{eprintln, fs};
+use coreutils::complain;
+use libthyla_rs::fs;
 
 #[no_mangle]
 pub extern "C" fn rs_main() -> i64 {
@@ -54,12 +55,12 @@ fn run(args: Args) -> i64 {
             return printed(out);
         }
         Err(ParseError::BadOption(o)) => {
-            eprintln!("env: invalid option '{}'", String::from_utf8_lossy(o));
+            complain!("env: invalid option '{}'", String::from_utf8_lossy(o));
             coreutils::usage::hint("env");
             return 125;
         }
         Err(ParseError::BadName(o)) => {
-            eprintln!("env: cannot set '{}': invalid variable name", String::from_utf8_lossy(o));
+            complain!("env: cannot set '{}': invalid variable name", String::from_utf8_lossy(o));
             return 125;
         }
     };
@@ -87,7 +88,7 @@ fn env_path(name: &str) -> String {
 
 fn clear() -> Result<(), i64> {
     let dir = fs::read_dir("/env").map_err(|e| {
-        eprintln!("env: cannot read /env: {}", e);
+        complain!("env: cannot read /env: {}", e);
         125
     })?;
     let mut names: Vec<String> = Vec::new();
@@ -95,14 +96,14 @@ fn clear() -> Result<(), i64> {
         match ent {
             Ok(ent) => names.push(String::from(ent.file_name())),
             Err(e) => {
-                eprintln!("env: cannot read /env: {}", e);
+                complain!("env: cannot read /env: {}", e);
                 return Err(125);
             }
         }
     }
     for n in names {
         if let Err(e) = fs::remove_file(env_path(&n)) {
-            eprintln!("env: cannot unset '{}': {}", n, e);
+            complain!("env: cannot unset '{}': {}", n, e);
             return Err(125);
         }
     }
@@ -112,12 +113,12 @@ fn clear() -> Result<(), i64> {
 // A name is a path component under /env, so it must be UTF-8; a value is any bytes.
 fn set(name: &[u8], value: &[u8]) -> Result<(), i64> {
     let Ok(n) = core::str::from_utf8(name) else {
-        eprintln!("env: cannot set '{}': invalid variable name", String::from_utf8_lossy(name));
+        complain!("env: cannot set '{}': invalid variable name", String::from_utf8_lossy(name));
         return Err(125);
     };
     let r = fs::File::create(env_path(n)).and_then(|mut f| f.write_all(value));
     r.map_err(|e| {
-        eprintln!("env: cannot set '{}': {}", n, e);
+        complain!("env: cannot set '{}': {}", n, e);
         125
     })
 }
@@ -138,7 +139,7 @@ fn print_environ() -> i64 {
         }
     });
     if let Err(e) = r {
-        eprintln!("env: cannot read {}: {}", path, e);
+        complain!("env: cannot read {}: {}", path, e);
         return 125;
     }
     let mut out = OutSink::new();
@@ -188,7 +189,7 @@ fn exec(command: &[&[u8]]) -> i64 {
     // Returns only on failure; on success the command runs in this Proc.
     let rc = unsafe { libthyla_rs::t_execve(&prog, &argv, command.len() as u64) };
     let err = libthyla_rs::err::Error::from(-(rc as i32));
-    eprintln!("env: '{}': {}", String::from_utf8_lossy(command[0]), err);
+    complain!("env: '{}': {}", String::from_utf8_lossy(command[0]), err);
     if err == libthyla_rs::err::Error::NotFound {
         127
     } else {

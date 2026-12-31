@@ -124,9 +124,9 @@ foreach form {whole slow late late-slow late-head halves} {
     lc_expect "\x1b\[$ROWS;1H" "nora draws all of its screen again for the size it has"
     pump 40
     write_and_leave
-    lc_send "echo TEXT-$form | tr A-Z a-z; cat text"
+    lc_send "echo TEXT-$form \$(cat text) | tr A-Y a-y"
     lc_within 20 {
-        -re "\ntext-$form\[\r\n\]+(\[^\r\n\]*)\r" { set got $expect_out(1,string) }
+        -re "\ntext-$form (\[^\r\n\]*)\r" { set got $expect_out(1,string) }
         timeout { lc_fail "no text after an answer that comes $form" }
     }
     if {$got ne "Zalpha"} { lc_fail "an answer that comes $form was read as keys: the text is \[$got\]" }

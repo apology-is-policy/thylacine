@@ -26,6 +26,8 @@ use alloc::collections::TryReserveError;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::cells;
+
 /// A buffer position: `(row, col)`, both 0-based, `col` a CHARACTER index in
 /// `[0, char_len(row)]`.
 pub use textnav::Pos;
@@ -159,49 +161,61 @@ impl TextBuffer {
     }
 
     /// Set the cursor, clamping `row` to a valid line and `col` to that line's
-    /// `[0, char_len]`.
+    /// `[0, char_len]`. It stands on a letter, so a mark's column is its letter's.
     pub fn set_cursor(&mut self, row: usize, col: usize) {
         let last = self.lines.len().saturating_sub(1);
         self.row = row.min(last);
         self.col = col.min(self.char_len(self.row));
+        (_, self.col) = textnav::group_start(self, self.cursor());
+    }
+
+    /// `[a, b]` in order, with all of the letters at its ends.
+    pub fn whole(&self, a: Pos, b: Pos) -> (Pos, Pos) {
+        let (lo, hi) = order(a, b);
+        (textnav::group_start(self, lo), textnav::group_end(self, hi))
     }
 
     // -- navigation (cursor moves; no mutation) ---------------------------
 
-    /// Left one char; at column 0 wraps to the end of the previous line
+    /// Left one letter with its marks; at column 0 wraps to the end of the previous line
     /// (tui-textarea `Back` semantics, shared by `h` and Left).
     pub fn move_left(&mut self) {
         if self.col > 0 {
-            self.col -= 1;
+            self.set_cursor(self.row, self.col - 1);
         } else if self.row > 0 {
             self.row -= 1;
             self.col = self.char_len(self.row);
         }
     }
 
-    /// Right one char; at end-of-line wraps to the start of the next line.
+    /// Right one letter with its marks; at end-of-line wraps to the start of the next line.
     pub fn move_right(&mut self) {
         if self.col < self.char_len(self.row) {
-            self.col += 1;
+            self.col = textnav::group_end(self, self.cursor()).1 + 1;
         } else if self.row + 1 < self.lines.len() {
             self.row += 1;
             self.col = 0;
         }
     }
 
+    /// To line `row`, straight up or down on the screen (clamped to its length).
+    fn move_to_row(&mut self, row: usize) {
+        let cell = cells::before(self.line(self.row), self.col);
+        self.col = cells::at(self.line(row), cell);
+        self.row = row;
+    }
+
     /// Up one line, preserving the column (clamped to the new line's length).
     pub fn move_up(&mut self) {
         if self.row > 0 {
-            self.row -= 1;
-            self.col = self.col.min(self.char_len(self.row));
+            self.move_to_row(self.row - 1);
         }
     }
 
     /// Down one line, preserving the column (clamped).
     pub fn move_down(&mut self) {
         if self.row + 1 < self.lines.len() {
-            self.row += 1;
-            self.col = self.col.min(self.char_len(self.row));
+            self.move_to_row(self.row + 1);
         }
     }
 
@@ -217,14 +231,12 @@ impl TextBuffer {
 
     /// To the first line (column clamped).
     pub fn move_top(&mut self) {
-        self.row = 0;
-        self.col = self.col.min(self.char_len(self.row));
+        self.move_to_row(0);
     }
 
     /// To the last line (column clamped).
     pub fn move_bottom(&mut self) {
-        self.row = self.lines.len().saturating_sub(1);
-        self.col = self.col.min(self.char_len(self.row));
+        self.move_to_row(self.lines.len().saturating_sub(1));
     }
 
     /// Forward to the start of the next small-word (`w`): past the current run
@@ -241,7 +253,8 @@ impl TextBuffer {
 
     /// Forward to the END of the next small-word (`e`): the last char of the run.
     pub fn move_word_end(&mut self) {
-        (self.row, self.col) = textnav::word_end(self, self.cursor());
+        let (row, col) = textnav::word_end(self, self.cursor());
+        self.set_cursor(row, col);
     }
 
     /// Backward to the start of the current-or-previous small-word (`b`); stops
@@ -283,9 +296,26 @@ impl TextBuffer {
             self.insert_newline();
             return;
         }
+        self.put(ch);
+        self.settle();
+    }
+
+    fn put(&mut self, ch: char) {
+        if ch == '\n' {
+            self.insert_newline();
+            return;
+        }
         let bi = byte_of(&self.lines[self.row], self.col);
         self.lines[self.row].insert(bi, ch);
         self.col += 1;
+    }
+
+    /// The marks that a line began with join what an edit has put before them: the cursor
+    /// goes behind them, for it stands on letters.
+    fn settle(&mut self) {
+        if self.col > 0 {
+            self.col = textnav::group_end(self, (self.row, self.col - 1)).1 + 1;
+        }
     }
 
     /// Split the current line at the cursor; the tail becomes a new line below
@@ -303,8 +333,9 @@ impl TextBuffer {
     pub fn insert_str(&mut self, s: &str) {
         self.rev += 1;
         for ch in s.chars() {
-            self.insert_char(ch);
+            self.put(ch);
         }
+        self.settle();
     }
 
     /// Insert `s` at the cursor as one undo step, or change nothing: everything it
@@ -338,6 +369,7 @@ impl TextBuffer {
         if breaks == 0 {
             self.lines[self.row].insert_str(at, first);
             self.col += first.chars().count();
+            self.settle();
             return Ok(());
         }
         let last_chars = s.rsplit('\n').next().unwrap_or_default().chars().count();
@@ -351,6 +383,7 @@ impl TextBuffer {
         self.lines[self.row + 1..].rotate_right(breaks);
         self.row += breaks;
         self.col = last_chars;
+        self.settle();
         Ok(())
     }
 
@@ -370,33 +403,53 @@ impl TextBuffer {
         })
     }
 
-    /// Delete the character before the cursor (Backspace); at column 0 joins
-    /// the current line onto the end of the previous one.
-    pub fn backspace(&mut self) {
+    /// Delete the letter before the cursor with its marks (Backspace); at column 0
+    /// joins the current line onto the end of the previous one. Returns how many
+    /// characters of the cursor's line are gone.
+    pub fn backspace(&mut self) -> usize {
         self.rev += 1;
         if self.col > 0 {
-            let bi = byte_of(&self.lines[self.row], self.col - 1);
-            self.lines[self.row].remove(bi);
-            self.col -= 1;
+            let from = textnav::group_start(self, (self.row, self.col - 1)).1;
+            let line = &mut self.lines[self.row];
+            let (a, b) = (byte_of(line, from), byte_of(line, self.col));
+            line.replace_range(a..b, "");
+            let gone = self.col - from;
+            self.col = from;
+            return gone;
         } else if self.row > 0 {
             let cur = self.lines.remove(self.row);
             self.row -= 1;
             self.col = self.char_len(self.row);
             self.lines[self.row].push_str(&cur);
+            self.settle();
         }
+        0
     }
 
-    /// Delete the character at the cursor (`x` / Delete); at end-of-line joins
+    /// Delete the `n` characters before the cursor on its line, and nothing with them.
+    pub fn take_back(&mut self, n: usize) {
+        self.rev += 1;
+        let from = self.col.saturating_sub(n);
+        let line = &mut self.lines[self.row];
+        let (a, b) = (byte_of(line, from), byte_of(line, self.col));
+        line.replace_range(a..b, "");
+        self.col = from;
+    }
+
+    /// Delete the letter at the cursor with its marks (`x` / Delete); at end-of-line joins
     /// the next line up (deletes the line break).
     pub fn delete_char(&mut self) {
         self.rev += 1;
         let len = self.char_len(self.row);
         if self.col < len {
-            let bi = byte_of(&self.lines[self.row], self.col);
-            self.lines[self.row].remove(bi);
+            let to = textnav::group_end(self, self.cursor()).1 + 1;
+            let line = &mut self.lines[self.row];
+            let (a, b) = (byte_of(line, self.col), byte_of(line, to));
+            line.replace_range(a..b, "");
         } else if self.row + 1 < self.lines.len() {
             let next = self.lines.remove(self.row + 1);
             self.lines[self.row].push_str(&next);
+            self.settle();
         }
     }
 
@@ -413,13 +466,13 @@ impl TextBuffer {
         if self.row >= self.lines.len() {
             self.row = self.lines.len() - 1;
         }
-        self.col = self.col.min(self.char_len(self.row));
+        self.set_cursor(self.row, self.col);
     }
 
-    /// The text spanning `[a, b]` inclusive (positions normalized internally),
+    /// The text spanning `[a, b]` inclusive (`whole` letters at both ends),
     /// with `'\n'` between lines -- the visual-mode yank/cut payload.
     pub fn range_text(&self, a: Pos, b: Pos) -> String {
-        let (lo, hi) = order(a, b);
+        let (lo, hi) = self.whole(a, b);
         let mut out = String::new();
         if lo.0 == hi.0 {
             // hi.1 is inclusive -> +1 for the exclusive char-slice end.
@@ -440,7 +493,7 @@ impl TextBuffer {
     /// Delete the inclusive span `[a, b]`; the cursor lands at the span start.
     pub fn delete_range(&mut self, a: Pos, b: Pos) {
         self.rev += 1;
-        let (lo, hi) = order(a, b);
+        let (lo, hi) = self.whole(a, b);
         let prefix = char_slice(self.line(lo.0), 0, lo.1).to_string();
         let suffix = char_slice(self.line(hi.0), hi.1 + 1, self.char_len(hi.0)).to_string();
         let mut merged = prefix;
@@ -466,6 +519,29 @@ impl TextBuffer {
             for (byte, _) in line.match_indices(pat) {
                 let start = char_col_of(line, byte);
                 out.push(((r, start), (r, start + plen - 1)));
+            }
+        }
+        out
+    }
+
+    /// `find_all` with all of the letters at the ends of each match, in order. Matches
+    /// that share a letter are one: what is lit is what an edit takes.
+    pub fn find_letters(&self, pat: &str) -> Vec<(Pos, Pos)> {
+        let mut out: Vec<(Pos, Pos)> = Vec::new();
+        let mut row = usize::MAX;
+        let mut letters = cells::letters("").peekable();
+        for (lo, hi) in self.find_all(pat) {
+            if lo.0 != row {
+                row = lo.0;
+                letters = cells::letters(self.line(row)).peekable();
+            }
+            while letters.next_if(|l| l.end <= lo.1).is_some() {}
+            let from = letters.peek().map_or(lo.1, |l| l.col);
+            while letters.next_if(|l| l.end <= hi.1).is_some() {}
+            let to = letters.peek().map_or(hi.1, |l| l.end - 1);
+            match out.last_mut() {
+                Some((_, end)) if end.0 == row && from <= end.1 => end.1 = to,
+                _ => out.push(((row, from), (row, to))),
             }
         }
         out
@@ -567,8 +643,34 @@ impl textnav::Lines for TextBuffer {
     fn len(&self, row: usize) -> usize {
         self.char_len(row)
     }
+    /// A NUL of the text is a character with a cell of its own, and not `REST`.
     fn at(&self, row: usize, col: usize) -> Option<char> {
-        self.char_at(row, col)
+        #[cfg(test)]
+        cells::WALKED.set(cells::WALKED.get() + col);
+        self.char_at(row, col).map(|ch| if ch == textnav::REST { '\u{1}' } else { ch })
+    }
+    fn group_edge(&self, row: usize, col: usize, last: bool) -> usize {
+        let line = self.line(row);
+        if line.is_ascii() {
+            return col;
+        }
+        let joined = |ch: char| ch != textnav::REST && textnav::joins(ch);
+        let mut chars = line.chars().enumerate();
+        if last {
+            let marks = chars.skip(col.saturating_add(1)).take_while(|(_, ch)| joined(*ch));
+            return marks.last().map_or(col, |(i, _)| i);
+        }
+        let mut first = 0;
+        let here = chars.by_ref().take(col).fold(0, |n, (i, ch)| {
+            if !joined(ch) {
+                first = i;
+            }
+            n + 1
+        });
+        match chars.next() {
+            Some((_, ch)) if here == col && joined(ch) => first,
+            _ => col,
+        }
     }
 }
 
@@ -609,6 +711,140 @@ mod tests {
     /// costs the LSP client a document sync (fail-soft, but wrong), and this
     /// is the thing that catches it.
     #[test]
+    fn the_cursor_and_the_edits_take_a_letter_with_its_marks() {
+        let mut t = TextBuffer::new("ae\u{301}\u{323}b");
+        let mut cols = alloc::vec::Vec::new();
+        for _ in 0..3 {
+            t.move_right();
+            cols.push(t.cursor().1);
+        }
+        assert_eq!(cols, [1, 4, 5]);
+        t.move_left();
+        t.move_left();
+        assert_eq!(t.cursor(), (0, 1));
+        // A mark's column is its letter's.
+        t.set_cursor(0, 3);
+        assert_eq!(t.cursor(), (0, 1));
+        assert_eq!(t.range_text((0, 1), (0, 1)), "e\u{301}\u{323}");
+        let mut cut = t.clone();
+        cut.delete_char();
+        assert_eq!((cut.content().trim_end(), cut.cursor()), ("ab", (0, 1)));
+        let mut cut = t.clone();
+        cut.delete_range((0, 0), (0, 1));
+        assert_eq!((cut.content().trim_end(), cut.cursor()), ("b", (0, 0)));
+        t.set_cursor(0, 4);
+        assert_eq!((t.backspace(), t.content().trim_end(), t.cursor()), (3, "ab", (0, 1)));
+        // A NUL is a character of its own.
+        let mut t = TextBuffer::new("a\0b");
+        t.move_right();
+        assert_eq!(t.cursor(), (0, 1));
+        t.delete_char();
+        assert_eq!(t.content().trim_end(), "ab");
+    }
+
+    /// The cursor stands on a letter: at a line's end, on one, or on a mark that has none.
+    fn stands(t: &TextBuffer) -> bool {
+        let (row, col) = t.cursor();
+        textnav::group_start(t, (row, col)) == (row, col)
+    }
+
+    #[test]
+    fn no_edit_leaves_the_cursor_on_a_mark() {
+        let lines = ["", "ab", "e\u{301}xy", "\u{301}\u{323}cd", "e\u{301}\u{323}", "\0\u{301}z"];
+        let edits: [fn(&mut TextBuffer); 9] = [
+            |t| t.delete_line(),
+            |t| t.delete_char(),
+            |t| { t.backspace(); },
+            |t| t.insert_char('q'),
+            |t| t.insert_char('\u{327}'),
+            |t| t.insert_str("e\u{301}\ne"),
+            |t| t.try_paste("e").unwrap(),
+            |t| t.try_paste("a\nb").unwrap(),
+            |t| t.insert_newline(),
+        ];
+        for a in lines {
+            for b in lines {
+                for row in 0..2 {
+                    for col in 0..5 {
+                        for (i, edit) in edits.iter().enumerate() {
+                            let mut t = TextBuffer::new(&alloc::format!("{a}\n{b}\n{a}"));
+                            t.set_cursor(row, col);
+                            edit(&mut t);
+                            assert!(stands(&t), "{a:?} {b:?} at {row},{col}, edit {i}: {:?} of {:?}", t.cursor(), t.content());
+                        }
+                    }
+                }
+            }
+        }
+        // What is typed next stands behind what was typed, and the marks stay with their letter.
+        let mut t = TextBuffer::new("\u{301}x");
+        t.insert_char('e');
+        t.insert_char('f');
+        assert_eq!(t.line(0), "e\u{301}fx");
+    }
+
+    #[test]
+    fn a_letters_ends_are_found_in_one_walk() {
+        struct ByAt<'a>(&'a TextBuffer);
+        impl textnav::Lines for ByAt<'_> {
+            fn rows(&self) -> usize {
+                1
+            }
+            fn len(&self, row: usize) -> usize {
+                self.0.char_len(row)
+            }
+            fn at(&self, row: usize, col: usize) -> Option<char> {
+                self.0.at(row, col)
+            }
+        }
+        for line in ["", "abc", "\u{301}\u{323}a", "ae\u{301}\u{323}b\u{65e5}\u{301}", "\0\u{301}\tx\u{301}", "a\0b\u{301}"] {
+            let t = TextBuffer::new(line);
+            for col in 0..8 {
+                assert_eq!(textnav::group_start(&t, (0, col)), textnav::group_start(&ByAt(&t), (0, col)), "{line:?} {col}");
+                assert_eq!(textnav::group_end(&t, (0, col)), textnav::group_end(&ByAt(&t), (0, col)), "{line:?} {col}");
+            }
+        }
+        let mut t = TextBuffer::new(&alloc::format!("e{}x", "\u{301}".repeat(10_000)));
+        let before = cells::WALKED.get();
+        t.move_right();
+        t.move_left();
+        assert_eq!(t.cursor(), (0, 0));
+        assert!(cells::WALKED.get() - before < 100_000, "a letter costs the square of its marks");
+    }
+
+    #[test]
+    fn a_match_is_all_of_its_letters() {
+        for (line, pat, want) in [
+            ("a\u{301}x\u{301}xyzw", "\u{301}x", alloc::vec![(0, 4)]),
+            ("e\u{301}\u{301}xyz", "\u{301}", alloc::vec![(0, 2)]),
+            ("e\u{301}e\u{301} e", "e", alloc::vec![(0, 1), (2, 3), (5, 5)]),
+            ("abab", "ab", alloc::vec![(0, 1), (2, 3)]),
+        ] {
+            let t = TextBuffer::new(&alloc::format!("{line}\n{line}"));
+            let all: Vec<_> = (0..2).flat_map(|r| want.iter().map(move |w| ((r, w.0), (r, w.1)))).collect();
+            assert_eq!(t.find_letters(pat), all, "{line:?} {pat:?}");
+        }
+    }
+
+    #[test]
+    fn up_and_down_are_straight_on_the_screen() {
+        let mut t = TextBuffer::new("\u{65e5}\u{65e5}ab\nabcdef\ne\u{301}\u{65e5}xyz");
+        t.set_cursor(0, 2);
+        t.move_down();
+        assert_eq!(t.cursor(), (1, 4));
+        t.move_down();
+        assert_eq!(t.cursor(), (2, 4));
+        t.set_cursor(1, 2);
+        t.move_down();
+        assert_eq!(t.cursor(), (2, 2)); // over the second half of the wide letter
+        t.move_top();
+        assert_eq!(t.cursor(), (0, 0));
+        t.set_cursor(0, 3);
+        t.move_bottom();
+        assert_eq!(t.cursor(), (2, 5));
+    }
+
+    #[test]
     fn rev_bumps_on_every_content_mutation_only() {
         // Movement never bumps.
         let mut t = TextBuffer::new("alpha\nbeta\ngamma");
@@ -632,7 +868,7 @@ mod tests {
         bump("insert_char", &|t| t.insert_char('x'));
         bump("insert_newline", &|t| t.insert_newline());
         bump("insert_str", &|t| t.insert_str("xy"));
-        bump("backspace", &|t| t.backspace());
+        bump("backspace", &|t| { t.backspace(); });
         bump("delete_char", &|t| t.delete_char());
         bump("delete_line", &|t| t.delete_line());
         bump("delete_range", &|t| t.delete_range((0, 0), (1, 1)));
@@ -827,6 +1063,15 @@ mod tests {
         t.set_cursor(1, 3);
         t.move_up(); // clamp col to len("ab")==2
         assert_eq!(t.cursor(), (0, 2));
+    }
+
+    #[test]
+    fn a_nul_ends_a_word() {
+        let mut t = TextBuffer::new("ab\0c");
+        t.move_word_forward();
+        assert_eq!(t.cursor(), (0, 2));
+        t.move_word_forward();
+        assert_eq!(t.cursor(), (0, 3));
     }
 
     #[test]

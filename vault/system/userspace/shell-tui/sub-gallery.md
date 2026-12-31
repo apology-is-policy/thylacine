@@ -15,7 +15,7 @@ hazards: []
 abis: []
 design: ["docs/HALCYON.md", "docs/BROWSER-IPC-DESIGN.md section 10"]
 created: 2026-09-09
-updated: 2026-12-26
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -125,6 +125,7 @@ EventRing + one Loom ring), whose ring lifecycle libtapestry owns.
   paints and presents its decoded raster again; `no compositor came back`
   past the horizon -> exit 1. The present retry returns `Gone` at once.
 - usage / non-UTF-8 path -> exit 2.
+- A path in any of these lines is said without its control characters (`printable`).
 
 ## Performance
 

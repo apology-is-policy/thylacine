@@ -31,7 +31,8 @@ use coreutils::color::{self, ColorMode};
 use coreutils::{boxd, palette, usage};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::procs;
-use libthyla_rs::{eprintln, io};
+use coreutils::complain;
+use libthyla_rs::io;
 
 const USAGE: &str = "\
 usage: ps [--color[=WHEN]] [--beacon=WHEN]
@@ -78,11 +79,12 @@ fn cpu_str(ns: Option<u64>) -> String {
     }
 }
 
+/// A row as it is drawn, in a box or as a Beacon table.
 fn styled_row(r: &procs::Row) -> PsRow {
     PsRow {
         pid: format!("{}", r.pid),
         ppid: format!("{}", r.ppid),
-        name: r.name.clone(),
+        name: boxd::shown(&r.name, true).into_owned(),
         state: String::from(r.state.as_str()),
         threads: format!("{}", r.threads),
         pages: format!("{}", r.pages),
@@ -139,31 +141,16 @@ fn cells(r: &PsRow) -> [&str; 9] {
 /// r/l alignment per column: numerics right, NAME/STATE left.
 const ALIGN: [u8; 9] = [b'r', b'r', b'l', b'l', b'r', b'r', b'r', b'r', b'r'];
 
-fn pad_cell(out: &mut String, text: &str, width: usize, align: u8) {
-    let pad = width.saturating_sub(text.chars().count());
-    if align == b'r' {
-        for _ in 0..pad {
-            out.push(' ');
-        }
-        out.push_str(text);
-    } else {
-        out.push_str(text);
-        for _ in 0..pad {
-            out.push(' ');
-        }
-    }
-}
-
 /// The boxed cells realization (color on): the ls -l furniture, the state +
 /// name colored, everything else plain.
 fn render_box(out: &mut io::OutSink, rows: &[PsRow], on: bool) {
     let mut w = [0usize; 9];
     for (i, h) in HDR.iter().enumerate() {
-        w[i] = h.chars().count();
+        w[i] = boxd::width(h);
     }
     for r in rows {
         for (i, c) in cells(r).iter().enumerate() {
-            w[i] = w[i].max(c.chars().count());
+            w[i] = w[i].max(boxd::width(c));
         }
     }
     // Total visible content width: cells + two-space gutters.
@@ -179,9 +166,9 @@ fn render_box(out: &mut io::OutSink, rows: &[PsRow], on: bool) {
             if i > 0 {
                 line.push_str("  ");
             }
-            pad_cell(&mut line, h, w[i], ALIGN[i]);
+            line.push_str(&boxd::cell(h, w[i], ALIGN[i]));
         }
-        let vis = line.chars().count();
+        let vis = boxd::width(&line);
         let _ = write!(out, "{}{} {}", color::col(palette::DIM, on), boxd::V, color::reset(on));
         let _ = write!(out, "{}{}{}", color::col(palette::DIM, on), line, color::reset(on));
         for _ in 0..boxd::pad(total, vis) {
@@ -198,9 +185,8 @@ fn render_box(out: &mut io::OutSink, rows: &[PsRow], on: bool) {
                 out.put(b"  ");
                 vis += 2;
             }
-            let mut cell = String::new();
-            pad_cell(&mut cell, cs[i], w[i], ALIGN[i]);
-            vis += cell.chars().count();
+            let cell = boxd::cell(cs[i], w[i], ALIGN[i]);
+            vis += boxd::width(&cell);
             let col = match i {
                 2 => palette::SLATE,
                 3 => state_color(&r.state),
@@ -280,7 +266,7 @@ fn run(args: Args) -> i64 {
     let rows = match procs::list() {
         Ok(rows) => rows,
         Err(e) => {
-            eprintln!("ps: /proc: {}", e);
+            complain!("ps: /proc: {}", e);
             return 1;
         }
     };

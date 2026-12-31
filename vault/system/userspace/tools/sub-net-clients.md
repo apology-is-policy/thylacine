@@ -20,7 +20,7 @@ hazards: []
 abis: []
 design: ["docs/NET-DESIGN.md"]
 created: 2026-08-04
-updated: 2026-12-26
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -142,6 +142,11 @@ Errors are strings, formatted for a person, and every failure is fatal to
 the operation but not to the boot unless it is the self-test. A malformed
 URL, an unresolvable host, a failed handshake and a connect failure are
 all distinguished in the message.
+
+`curl` and `wget` write every line of their own on stderr with `say!`, which makes a control
+character a `?` (2026-12-31): the line of a finished fetch quotes the server's status line, and
+until then any server could drive the terminal of whoever fetched from it. What was fetched goes
+out as it came, the head that `-I` asks for among it.
 
 The buffered path stops at the response cap; the streaming path stops at a
 head cap if it never finds a blank line, which is the guard against a peer
