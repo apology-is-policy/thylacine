@@ -911,8 +911,9 @@ wakes there are the host's own turns.
 **What it costs an idle guest.** Two threads that are woken at one time go to two CPUs now. Before,
 the second was put behind the first on a CPU that was still marked idle, and its interrupt ran
 into the first one's: 1,117 threads placed on another CPU in ten seconds, and 948 interrupts there.
-Now it is 1,125 and 1,125. So the CPUs of a session at rest wake about 2,750 times in ten seconds
-where 9.11 has 2,500, and `main` 11,200. Of a host core that is 3.4 to 3.8 %.
+Now it is 1,125 and 1,125. So the CPUs of a session at rest wake about 2,700 times in ten seconds
+where 9.11 has 2,500, and `main` 11,200. Of a host core that is 3.4 to 3.9 %. The rules on
+deadlines and on calls did not change it: six starts, three before them and three with them.
 
 How it was found: `cpubench`'s four computing threads took 146 ms in one start on the
 Mac and 38 to 43 in sixteen others. That itself was the host. The kernel before both changes

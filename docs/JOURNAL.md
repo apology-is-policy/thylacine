@@ -286,11 +286,12 @@ is about. One write to the interrupt controller calls all of them. Two of the sm
 tests. One was green with its rule taken out, for the tick sent what was owed; the other would have hung
 the suite instead of failing.
 
-**Checked:** over the last form of the rule on calls (2a0ca7360) the suite on the Pi, 3,601 of 3,605
-with four skips. Before
-a deadline could be served by another CPU (520578495) twenty-seven planted faults were each red in its
-own test, and TLC held both models in every state. The faults of the rules that came since, and the models as
-they are now, have not run yet. Nor has anything of this section on the Mac or on a board.
+**Checked** on the Pi: the suite over the last form of the rule on calls joined with main f18b6ed64, 3,632 of
+3,636 with four skips, and fifty-two planted faults, each red by an assertion of a test that asks for it (thirty
+over 893ae80e5, the others over the join). An idle guest wakes as often as before the last two rules, and
+one interrupt for several CPUs costs the round trips nothing that two runs would show. TLC held the models
+before a deadline could be served by another CPU (520578495); as they are now they have not run yet. Nor
+has anything of this section on the Mac or on a board.
 
 ## 2026-12-31 -- corona: the kernel's four waiting changes on one line
 
