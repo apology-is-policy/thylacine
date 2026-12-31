@@ -562,11 +562,11 @@ fn clip_visible(s: &str, max: usize) -> String {
             }
             continue;
         }
-        if cols == max {
+        cols += vt::char_width(c);
+        if cols > max {
             break;
         }
         out.push(c);
-        cols += 1;
     }
     out.push_str(crate::ansi::RESET);
     out
@@ -753,6 +753,9 @@ pub struct LineEditor {
     /// emits wrong cursor-up counts and corrupts the display, strictly worse
     /// than not wrapping. `Some(c)` enables visual-wrapped-row rendering.
     cols: Option<usize>,
+    /// The terminal's rows, from where the width came. Only a search asks: more of
+    /// a match than fits would push the search itself off the screen.
+    rows: Option<usize>,
     /// The physical row offset (from the rendered block's top) where the
     /// previous wrapped render left the terminal cursor. The next wrapped
     /// render moves UP this many rows to reach the block top before clearing
@@ -760,8 +763,8 @@ pub struct LineEditor {
     /// terminal edge clears only the cursor's current physical row and
     /// re-emits from there, duplicating the line on every keystroke (the
     /// reported bug). Zeroed whenever the caller moves the cursor to a fresh
-    /// line (submit / cancel / clear-screen / `reset_render_position`).
-    /// Untouched while `cols` is `None`.
+    /// line (submit / cancel / clear-screen / `reset_render_position`). While
+    /// `cols` is `None` a row is a line of the text.
     prev_cursor_row: usize,
     /// The completion-menu strip on screen, if one is: `render` draws it below
     /// the block while the editor is in `Menu` mode, and every later render or
@@ -769,6 +772,68 @@ pub struct LineEditor {
     /// cursor, because a strip drawn below the bottom row scrolls the screen
     /// and an absolute position (DECSC) would no longer name the prompt.
     strip: Option<StripAt>,
+    /// How many rows of the block stand below the cursor's, from the last render.
+    below: usize,
+    /// What stands on the screen since the last render, for `recut`.
+    drawn: Drawn,
+    /// The terminal keeps the blanks at a line's end when it cuts its rows anew.
+    keeps_blanks: bool,
+}
+
+/// The block on the screen, by its lines and not by its rows: a terminal that gets
+/// another width cuts the rows anew.
+#[derive(Default)]
+struct Drawn {
+    /// Of each line the cells of its letters, and how many of them are blanks at its
+    /// end. The row that a full last line forces is a line without a letter.
+    lines: Vec<(Vec<u8>, usize)>,
+    /// The line that the cursor stands in and the letters before it. `None` when the
+    /// width was not known: then it stands `below` rows above the end, at `col`.
+    at: Option<(usize, usize)>,
+    col: usize,
+}
+
+/// Where a terminal of some columns stands that puts one letter behind another.
+#[derive(Clone, Copy, Default)]
+struct Pen {
+    row: usize,
+    /// As many as there are columns behind a row that is full: the next letter goes
+    /// to a new one.
+    col: usize,
+}
+
+impl Pen {
+    /// Where the next letter goes, of `w` cells: a wide one is never parted.
+    fn next(self, w: u8, cols: usize) -> Pen {
+        if self.col + usize::from(w).min(cols) > cols {
+            return Pen { row: self.row + 1, col: 0 };
+        }
+        self
+    }
+
+    fn put(self, w: u8, cols: usize) -> Pen {
+        let at = self.next(w, cols);
+        Pen { col: at.col + usize::from(w).min(cols), ..at }
+    }
+
+    fn behind(letters: &[u8], cols: usize) -> Pen {
+        letters.iter().fold(Pen::default(), |pen, w| pen.put(*w, cols))
+    }
+}
+
+/// The blanks that `line` ends with.
+fn blanks(line: &str) -> usize {
+    line.len() - line.trim_end_matches(' ').len()
+}
+
+/// One block of rows as `lay` writes it, and where that leaves the cursor: its row
+/// from the block's top, the rows below it, its column.
+struct Laid {
+    out: String,
+    row: usize,
+    below: usize,
+    col: usize,
+    drawn: Drawn,
 }
 
 /// Where a drawn menu strip sits: `down` rows below the cursor's row, which
@@ -777,6 +842,99 @@ pub struct LineEditor {
 struct StripAt {
     down: usize,
     col: usize,
+}
+
+/// Write `prompt` and `text` as one block of rows on a terminal of `cols` columns,
+/// the cursor `from` rows below the top of the block that this one takes the place
+/// of. `first` is the text's first line as it is painted; `at` is where the cursor
+/// goes, a line of the text and the letters before it, those of its prefix included.
+///
+/// It counts the PHYSICAL rows that each line occupies once the terminal wraps it:
+/// a redraw that clears one row of a wrapped line leaves the others standing.
+///
+/// Sequence, all cursor moves RELATIVE (scroll-safe, linenoise-style):
+///   1. Up `from` rows + CR -> the block's top-left.
+///   2. `\x1b[J` -- erase from here to end of screen (clears the whole old
+///      block, including rows a shrink left stale -- the U-6 caveat, now
+///      closed for the width-known path).
+///   3. Emit prompt + buffer; a `\r\n` + continuation prefix joins logical
+///      lines. Autowrap lays each logical line across its physical rows.
+///   4. If the last logical line exactly fills its final row, emit one
+///      `\r\n` so the terminal leaves "pending wrap" for a real row -- the
+///      cursor's end position is then unambiguous.
+///   5. Move from that end position UP to the cursor's physical row, CR,
+///      then right to its column.
+fn lay(from: usize, cols: usize, prompt: &str, first: &str, text: &str, at: (usize, usize)) -> Laid {
+    let cols = cols.max(1); // defensive: never divide by zero
+    let cont = continuation_prefix(crate::ansi::visible_width(prompt));
+
+    let lines: Vec<&str> = text.split('\n').collect();
+
+    // Physical row where each logical line begins (running sum of rows).
+    // `content_rows` = rows the emitted block occupies before any forced
+    // trailing newline; `cursor_row`/`cursor_col` = the cursor's physical
+    // cell within it.
+    let mut start = 0usize;
+    let mut cursor_row = 0usize;
+    let mut cursor_col = 0usize;
+    let mut drawn = Drawn { at: Some(at), ..Drawn::default() };
+    let mut last_col = 0;
+    for (i, line) in lines.iter().enumerate() {
+        let lead = if i == 0 { prompt } else { &cont };
+        let letters: Vec<u8> = crate::ansi::letters(lead).chain(crate::ansi::letters(line)).collect();
+        if i == at.0 {
+            let here = Pen::behind(&letters[..at.1.min(letters.len())], cols);
+            // Behind a line that fills its last row it stands on the next line's first.
+            let here = here.next(letters.get(at.1).copied().unwrap_or(1), cols);
+            (cursor_row, cursor_col) = (start + here.row, here.col);
+            if at.1 == letters.len() && at.1 > 0 && here.col == 0 {
+                drawn.at = Some((i + 1, 0));
+            }
+        }
+        let end = Pen::behind(&letters, cols);
+        let lead_too = if line.trim_end_matches(' ').is_empty() { blanks(lead) } else { 0 };
+        drawn.lines.push((letters, blanks(line) + lead_too));
+        start += end.row + 1;
+        last_col = end.col;
+    }
+    let content_rows = start; // sum over all lines
+
+    // The last logical line exactly fills its final row -> the terminal
+    // parks in pending-wrap; a forced `\r\n` gives the cursor a real row.
+    let forced = last_col == cols;
+    // Row the terminal cursor sits on right after emission (+ forced NL).
+    let end_row = if forced { content_rows } else { content_rows - 1 };
+
+    let mut out = String::new();
+    // 1. Up to the block top, column 0.
+    if from > 0 {
+        out.push_str(&format!("\x1b[{}A", from));
+    }
+    out.push('\r');
+    // 2. Clear the whole old block (and anything a shrink left below).
+    out.push_str("\x1b[J");
+    // 3. Emit prompt + buffer. No per-line \x1b[K -- (2) cleared already.
+    out.push_str(prompt);
+    out.push_str(first);
+    for line in &lines[1..] {
+        out.push_str("\r\n");
+        out.push_str(&cont);
+        out.push_str(line);
+    }
+    // 4. Force the pending-wrap into a real row when the tail fills it.
+    if forced {
+        out.push_str("\r\n");
+        drawn.lines.push((Vec::new(), 0));
+    }
+    // 5. Move from the emission end up to the cursor's row, then across.
+    if end_row > cursor_row {
+        out.push_str(&format!("\x1b[{}A", end_row - cursor_row));
+    }
+    out.push('\r');
+    if cursor_col > 0 {
+        out.push_str(&format!("\x1b[{}C", cursor_col));
+    }
+    Laid { out, row: cursor_row, below: end_row.saturating_sub(cursor_row), col: cursor_col, drawn }
 }
 
 impl Default for LineEditor {
@@ -800,8 +958,12 @@ impl LineEditor {
             completion_source: None,
             known_commands: Vec::new(),
             cols: None,
+            rows: None,
             prev_cursor_row: 0,
             strip: None,
+            below: 0,
+            drawn: Drawn::default(),
+            keeps_blanks: false,
         }
     }
 
@@ -811,7 +973,81 @@ impl LineEditor {
     /// Setting a width enables visual-wrapped-row rendering; a resize just
     /// re-calls this with the new width (the next redraw reflows).
     pub fn set_cols(&mut self, cols: usize) {
-        self.cols = Some(cols.max(1));
+        let cols = cols.max(1);
+        if self.cols != Some(cols) {
+            self.recut(cols);
+        }
+        self.cols = Some(cols);
+    }
+
+    /// Record how many rows the terminal has.
+    pub fn set_rows(&mut self, rows: usize) {
+        self.rows = Some(rows.max(1));
+    }
+
+    /// Whether the terminal takes the blanks at a line's end for text. One that is
+    /// sent Beacon frames does, for what stands behind a frame belongs to it.
+    pub fn set_keeps_blanks(&mut self, on: bool) {
+        self.keeps_blanks = on;
+    }
+
+    /// The terminal has cut the block on the screen anew, at `cols`: where in it the
+    /// cursor stands now, by the rules of our own terminal (`vt::reflow`). The cursor
+    /// keeps its cell, and the blanks at the end of a line's last row are gone.
+    /// Where the width was not known the rows are those that they always were.
+    fn recut(&mut self, cols: usize) {
+        let mut top = 0;
+        let mut cursor = None;
+        for (i, (letters, blanks)) in self.drawn.lines.iter_mut().enumerate() {
+            if let (Some(old), false) = (self.cols, self.keeps_blanks) {
+                let (mut pen, mut last_row) = (Pen::default(), 0);
+                for (n, w) in letters.iter().enumerate() {
+                    let at = pen.put(*w, old);
+                    last_row = if at.row > pen.row { n } else { last_row };
+                    pen = at;
+                }
+                let kept = (letters.len() - *blanks).max(last_row);
+                *blanks -= letters.len() - kept;
+                letters.truncate(kept);
+            }
+            let end = Pen::behind(letters, cols);
+            if let Some((_, at)) = self.drawn.at.as_mut().filter(|at| at.0 == i) {
+                let here = match letters.get(*at) {
+                    Some(w) => Pen::behind(&letters[..*at], cols).next(*w, cols),
+                    // Behind the last cell of a full row it waits there for the next one.
+                    None if *at == letters.len() => end,
+                    None => Pen { col: (end.col + *at - letters.len()).min(cols - 1), ..end },
+                };
+                *at = (*at).min(letters.len() + here.col.saturating_sub(end.col));
+                cursor = Some((top + here.row, here.col));
+            }
+            top += end.row + 1;
+        }
+        let Some(last) = top.checked_sub(1) else { return };
+        let (row, col) = cursor.unwrap_or_else(|| {
+            let (row, col) = (last.saturating_sub(self.below), self.drawn.col.min(cols - 1));
+            let mut top = 0;
+            for (i, (letters, _)) in self.drawn.lines.iter().enumerate() {
+                let end = Pen::behind(letters, cols);
+                if row <= top + end.row {
+                    let mut pen = Pen::default();
+                    let before = letters.iter().take_while(|w| {
+                        pen = pen.put(**w, cols);
+                        (top + pen.row, pen.col) <= (row, col)
+                    });
+                    let n = before.count();
+                    let past = if n == letters.len() { col.saturating_sub(end.col) } else { 0 };
+                    self.drawn.at = Some((i, n + past));
+                    break;
+                }
+                top += end.row + 1;
+            }
+            (row, col)
+        });
+        (self.prev_cursor_row, self.below) = (row, last - row);
+        if let Some(strip) = &mut self.strip {
+            *strip = StripAt { down: self.below + 1, col: col.min(cols - 1) };
+        }
     }
 
     /// The known terminal width, or `None` when unknown. Test/introspection
@@ -828,17 +1064,32 @@ impl LineEditor {
     pub fn reset_render_position(&mut self) {
         self.prev_cursor_row = 0;
         self.strip = None;
+        self.below = 0;
+        self.drawn = Drawn::default();
+    }
+
+    /// The bytes that take the terminal from where the edit's cursor stands to the
+    /// block's last row, any strip erased. Whoever writes something of its own
+    /// emits them first: a `\r\n` from the cursor's row would begin it on the
+    /// command's next one. The block is over then, and the next render starts anew.
+    pub fn leave_block(&mut self) -> String {
+        let mut out = self.clear_menu();
+        if self.below > 0 {
+            out.push_str(&format!("\x1b[{}B", self.below));
+        }
+        self.reset_render_position();
+        out
     }
 
     /// The bytes that erase the completion-menu strip, if one is drawn, and
-    /// put the cursor back where the render left it; "" when none is. The
-    /// caller emits them before moving the cursor itself (an accepted line's
-    /// `\r\n`, a notification): after that the strip's position is no longer
-    /// known, and it would stay on screen.
+    /// put the cursor back where the render left it; "" when none is. For a
+    /// caller that stays in the edit; one that writes elsewhere takes
+    /// `leave_block`, for once the cursor has moved the strip's place is not known.
     pub fn clear_menu(&mut self) -> String {
         let mut out = String::new();
         if let Some(at) = self.strip.take() {
-            out.push_str(&format!("\x1b[{}B\r\x1b[K\x1b[{}A\r", at.down, at.down));
+            // To the end of the screen: a strip has more rows than one once the terminal got narrower.
+            out.push_str(&format!("\x1b[{}B\r\x1b[J\x1b[{}A\r", at.down, at.down));
             if at.col > 0 {
                 out.push_str(&format!("\x1b[{}C", at.col));
             }
@@ -882,8 +1133,7 @@ impl LineEditor {
         self.parser = ParserState::Ground;
         self.mode = LineEditorMode::Normal;
         self.desired_col = None;
-        self.prev_cursor_row = 0;
-        self.strip = None;
+        self.reset_render_position();
         // kill_buffer survives Cancel/Accept -- yank can paste across
         // a Cancel boundary (standard emacs behaviour). cols persists --
         // the terminal did not change size.
@@ -989,9 +1239,9 @@ impl LineEditor {
         self.apply(action)
     }
 
-    /// Process a slice of input bytes. Returns the sequence of
-    /// EditorActions in order. Useful for unit tests and for the
-    /// main loop when stdin returns more than one byte per read.
+    /// Process a slice of input bytes: the EditorActions in order. What each of
+    /// them would have drawn is gone by the time it is read, so a loop that draws
+    /// goes byte by byte.
     pub fn feed_bytes(&mut self, bytes: &[u8]) -> Vec<EditorAction> {
         let mut out = Vec::with_capacity(bytes.len());
         for &b in bytes {
@@ -1019,30 +1269,38 @@ impl LineEditor {
     ///      "\r\n\x1b[K" + continuation_prefix + line content
     ///      (continuation_prefix per UTOPIA-VISUAL.md section 3.2 --
     ///      padded so the user's text aligns across lines.)
-    ///   4. Position cursor: \x1b[<n>F (cursor up n lines + col 0) if
+    ///   4. Position cursor: \r\x1b[<n>A (column 0, up n lines) if
     ///      cursor is above the last emitted line, then \x1b[<col>C
     ///      to move right to the target column (= prompt_width OR
     ///      continuation_prefix width + visible_chars_in_cursor_line_up_to_cursor).
     ///
-    /// Multi-line caveat (U-6 will revisit): if the previous render
-    /// occupied more lines than this one (e.g. user deleted content
-    /// shrinking the buffer), the trailing lines on screen are NOT
-    /// cleared. U-6 will track prev_render_lines + emit \x1b[J to
-    /// clear "from cursor to end of screen" at start of render. For
-    /// U-4b the boot probe only checks emitted bytes (not screen
-    /// state) so this is invisible.
+    /// Before (1) the cursor goes up to the row where the block on screen
+    /// begins, and the erase of the last row takes those with it that it had more.
     pub fn render(&mut self, prompt: &str) -> String {
         // U-4c: in Search mode, render shows the readline-style
         // search prompt + the matched line (or empty if no match).
         // Cursor positions at the end of the query inside the
         // (reverse-i-search)`...': prefix.
-        if matches!(self.mode, LineEditorMode::Search { .. }) {
+        if let LineEditorMode::Search { query, match_index, .. } = &self.mode {
+            let (head, matched, before) = self.search_line(query, *match_index);
+            let at = crate::ansi::visible_width(&head[..before]);
+            let shown = self.search_shows(&head, &matched);
             let mut out = self.clear_menu();
-            if let LineEditorMode::Search {
-                query, match_index, ..
-            } = &self.mode
-            {
-                out.push_str(&self.render_search(query, *match_index));
+            match self.cols {
+                None => {
+                    let (up, erase) = self.rewrite(1);
+                    out.push_str(&format!("{up}\r{erase}{head}{shown}\r\x1b[{at}C"));
+                    (self.prev_cursor_row, self.below) = (0, 0);
+                    let letters = crate::ansi::letters(&head).chain(crate::ansi::letters(&shown)).collect();
+                    self.drawn = Drawn { lines: alloc::vec![(letters, 0)], at: None, col: at };
+                }
+                Some(cols) => {
+                    let first = shown.split('\n').next().unwrap_or("");
+                    let at = (0, crate::ansi::letters(&head[..before]).count());
+                    let laid = lay(self.prev_cursor_row, cols, &head, first, &shown, at);
+                    out.push_str(&laid.out);
+                    (self.prev_cursor_row, self.below, self.drawn) = (laid.row, laid.below, laid.drawn);
+                }
             }
             return out;
         }
@@ -1055,9 +1313,10 @@ impl LineEditor {
                 // This path rewrites only its own rows, so a strip drawn below
                 // them is erased first.
                 let mut out = self.clear_menu();
-                let (body, below, col) = self.render_unwrapped(prompt);
-                out.push_str(&body);
-                (out, below, col)
+                let laid = self.render_unwrapped(prompt);
+                out.push_str(&laid.out);
+                (self.prev_cursor_row, self.drawn) = (laid.row, laid.drawn);
+                (out, laid.below, laid.col)
             }
             Some(cols) => {
                 // Its erase-below from the block's top takes the strip with it.
@@ -1065,6 +1324,7 @@ impl LineEditor {
                 self.render_wrapped(prompt, cols)
             }
         };
+        self.below = below;
         if let LineEditorMode::Menu {
             candidates,
             selected,
@@ -1098,18 +1358,16 @@ impl LineEditor {
     /// The newline-only render (the `cols == None` fallback). Positions the
     /// cursor by counting LOGICAL '\n' lines, not visual wrapped rows -- so a
     /// single logical line that overflows the terminal width is mis-positioned
-    /// (the pre-fix behaviour, kept verbatim for the width-unknown case where
-    /// nothing better is possible). Takes `&self`: it tracks no cross-render
-    /// state. Also returns where it left the cursor: the rows from its row down
-    /// to the block's last, and its column.
-    fn render_unwrapped(&self, prompt: &str) -> (String, usize, usize) {
+    /// (nothing better is possible while the width is unknown).
+    fn render_unwrapped(&self, prompt: &str) -> Laid {
         let prompt_w = crate::ansi::visible_width(prompt);
         let cont = continuation_prefix(prompt_w);
         let cont_w = crate::ansi::visible_width(&cont);
 
-        let mut out = String::new();
+        let last = self.buffer.matches('\n').count();
+        let (mut out, erase) = self.rewrite(last + 1);
         out.push('\r');
-        out.push_str("\x1b[K");
+        out.push_str(if last == 0 { erase } else { "\x1b[K" });
 
         // Emit each buffer line.
         let mut line_iter = self.buffer.split('\n');
@@ -1123,7 +1381,8 @@ impl LineEditor {
         }
         let mut total_lines = 1usize;
         for line in line_iter {
-            out.push_str("\r\n\x1b[K");
+            out.push_str("\r\n");
+            out.push_str(if total_lines == last { erase } else { "\x1b[K" });
             out.push_str(&cont);
             out.push_str(line);
             total_lines += 1;
@@ -1146,7 +1405,7 @@ impl LineEditor {
         // of the last line. Move up to the cursor's line.
         let lines_to_up = total_lines - 1 - cursor_line;
         if lines_to_up > 0 {
-            out.push_str(&format!("\r\x1b[{}F", lines_to_up));
+            out.push_str(&format!("\r\x1b[{}A", lines_to_up));
         } else {
             // Stay on current line.
             out.push('\r');
@@ -1159,118 +1418,43 @@ impl LineEditor {
             out.push_str(&format!("\x1b[{}C", target_col));
         }
 
-        (out, lines_to_up, target_col)
+        let lines = self.buffer.split('\n').enumerate();
+        let lines = lines.map(|(i, l)| {
+            let lead = if i == 0 { prompt } else { &cont };
+            (crate::ansi::letters(lead).chain(crate::ansi::letters(l)).collect(), 0)
+        });
+        let lines = lines.collect();
+        Laid { out, row: cursor_line, below: lines_to_up, col: target_col, drawn: Drawn { lines, at: None, col: target_col } }
     }
 
-    /// The visual-wrapped-row render (`cols == Some`). Counts the PHYSICAL
-    /// rows each logical line occupies once the terminal wraps it at `cols`,
-    /// so cursor motion on a line that overflowed the width no longer clears
-    /// only one physical row and re-emits from the wrong place (the reported
-    /// duplication bug).
-    ///
-    /// Sequence, all cursor moves RELATIVE (scroll-safe, linenoise-style):
-    ///   1. Up `prev_cursor_row` rows + CR -> the block's top-left. (The
-    ///      previous render left the cursor at its logical row within the
-    ///      block; `prev_cursor_row` records that row.)
-    ///   2. `\x1b[J` -- erase from here to end of screen (clears the whole old
-    ///      block, including rows a shrink left stale -- the U-6 caveat, now
-    ///      closed for the width-known path).
-    ///   3. Emit prompt + buffer; a `\r\n` + continuation prefix joins logical
-    ///      lines. Autowrap lays each logical line across its physical rows.
-    ///   4. If the last logical line exactly fills its final row, emit one
-    ///      `\r\n` so the terminal leaves "pending wrap" for a real row -- the
-    ///      cursor's end position is then unambiguous.
-    ///   5. Move from that end position UP to the cursor's physical row, CR,
-    ///      then right to its column.
-    ///   6. Record the cursor's physical row for the next render.
-    ///
-    /// Also returns where it left the cursor: the rows from its row down to
-    /// the block's last (the forced row included), and its column.
-    fn render_wrapped(&mut self, prompt: &str, cols: usize) -> (String, usize, usize) {
-        let cols = cols.max(1); // defensive: never divide by zero
-        let prompt_w = crate::ansi::visible_width(prompt);
-        let cont = continuation_prefix(prompt_w);
-        let cont_w = crate::ansi::visible_width(&cont);
-
-        // Physical rows a logical line of visible width `w` occupies when its
-        // on-screen prefix (prompt / continuation) is `p` wide: ceil over the
-        // width, but at least one row (an empty line still shows a row).
-        let line_rows = |p: usize, w: usize| -> usize {
-            let cells = p + w;
-            if cells == 0 {
-                1
-            } else {
-                (cells + cols - 1) / cols // ceil(cells / cols)
-            }
+    /// For a block of `rows` that is written row by row over the one on screen: what
+    /// goes to that one's first row, and what erases the last row before its text is
+    /// written, with the rows below it that the old block had more. Behind the text it
+    /// would take the last letter of a row that is full: the cursor still stands on it.
+    fn rewrite(&self, rows: usize) -> (String, &'static str) {
+        let up = match self.prev_cursor_row {
+            0 => String::new(),
+            n => format!("\x1b[{n}A"),
         };
+        (up, if self.prev_cursor_row + self.below + 1 > rows { "\x1b[J" } else { "\x1b[K" })
+    }
 
-        let lines: Vec<&str> = self.buffer.split('\n').collect();
-        let prefix_w = |i: usize| if i == 0 { prompt_w } else { cont_w };
-
-        // Cursor's logical line + its visible column within that line.
-        let bytes_up_to_cursor = &self.buffer[..self.cursor];
-        let cursor_line = bytes_up_to_cursor.matches('\n').count();
-        let cursor_line_start = bytes_up_to_cursor.rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let col_in_line = crate::ansi::visible_width(&self.buffer[cursor_line_start..self.cursor]);
-
-        // Physical row where each logical line begins (running sum of rows).
-        // `content_rows` = rows the emitted block occupies before any forced
-        // trailing newline; `cursor_row`/`cursor_col` = the cursor's physical
-        // cell within it.
-        let mut start = 0usize;
-        let mut cursor_row = 0usize;
-        let mut cursor_col = 0usize;
-        for (i, line) in lines.iter().enumerate() {
-            let w = crate::ansi::visible_width(line);
-            if i == cursor_line {
-                let cells = prefix_w(i) + col_in_line;
-                cursor_row = start + cells / cols;
-                cursor_col = cells % cols;
-            }
-            start += line_rows(prefix_w(i), w);
-        }
-        let content_rows = start; // sum over all lines
-
-        // The last logical line exactly fills its final row -> the terminal
-        // parks in pending-wrap; a forced `\r\n` gives the cursor a real row.
-        let last = lines.len() - 1;
-        let last_cells = prefix_w(last) + crate::ansi::visible_width(lines[last]);
-        let forced = last_cells > 0 && last_cells % cols == 0;
-        // Row the terminal cursor sits on right after emission (+ forced NL).
-        let end_row = if forced { content_rows } else { content_rows - 1 };
-
-        let mut out = String::new();
-        // 1. Up to the block top, column 0.
-        if self.prev_cursor_row > 0 {
-            out.push_str(&format!("\x1b[{}A", self.prev_cursor_row));
-        }
-        out.push('\r');
-        // 2. Clear the whole old block (and anything a shrink left below).
-        out.push_str("\x1b[J");
-        // 3. Emit prompt + buffer. No per-line \x1b[K -- (2) cleared already.
-        out.push_str(prompt);
-        out.push_str(&self.colorize_line0(lines[0]));
-        for line in &lines[1..] {
-            out.push_str("\r\n");
-            out.push_str(&cont);
-            out.push_str(line);
-        }
-        // 4. Force the pending-wrap into a real row when the tail fills it.
-        if forced {
-            out.push_str("\r\n");
-        }
-        // 5. Move from the emission end up to the cursor's row, then across.
-        if end_row > cursor_row {
-            out.push_str(&format!("\x1b[{}A", end_row - cursor_row));
-        }
-        out.push('\r');
-        if cursor_col > 0 {
-            out.push_str(&format!("\x1b[{}C", cursor_col));
-        }
-        // 6. Remember where this render left the cursor.
-        self.prev_cursor_row = cursor_row;
-
-        (out, end_row.saturating_sub(cursor_row), cursor_col)
+    /// The edit over its physical rows (`cols == Some`): see `lay`. Also returns
+    /// where it left the cursor: the rows from its row down to the block's last
+    /// (the forced row included), and its column.
+    fn render_wrapped(&mut self, prompt: &str, cols: usize) -> (String, usize, usize) {
+        let before = &self.buffer[..self.cursor];
+        let line = before.matches('\n').count();
+        let begin = before.rfind('\n').map_or(0, |i| i + 1);
+        let lead = match line {
+            0 => crate::ansi::letters(prompt).count(),
+            _ => crate::ansi::letters(&continuation_prefix(crate::ansi::visible_width(prompt))).count(),
+        };
+        let at = (line, lead + crate::ansi::letters(&before[begin..]).count());
+        let first = self.colorize_line0(self.buffer.split('\n').next().unwrap_or(""));
+        let laid = lay(self.prev_cursor_row, cols, prompt, &first, &self.buffer, at);
+        (self.prev_cursor_row, self.drawn) = (laid.row, laid.drawn);
+        (laid.out, laid.below, laid.col)
     }
 
     /// #115c: colour line 0's first token (the command) -- `fen` if it
@@ -1307,48 +1491,63 @@ impl LineEditor {
         out
     }
 
-    /// U-4c: render in incremental-search mode. Emits readline-style
-    /// `(reverse-i-search)`<query>': <matched_line>` prefix with the
-    /// cursor positioned at the end of the query (inside the prefix).
-    /// On no match (query has no substring hits in history), emits
-    /// `(failed reverse-i-search)`<query>':` with empty matched line.
-    fn render_search(&self, query: &str, match_index: Option<usize>) -> String {
-        let mut out = String::new();
-        out.push('\r');
-        out.push_str("\x1b[K");
-        let (prefix, matched) = match match_index {
-            Some(i) => (
-                format!("(reverse-i-search)`{}': ", query),
-                self.history
-                    .get(i)
-                    .map(|s| String::from(s.as_str()))
-                    .unwrap_or_default(),
-            ),
-            None => (
-                format!("(failed reverse-i-search)`{}': ", query),
-                String::new(),
-            ),
+    /// What the search shows: readline's `(reverse-i-search)`<query>': `, the line
+    /// of the history that it found, and the bytes before the cursor, which stands
+    /// at the query's end. Without a match it says `failed`, and shows no line.
+    fn search_line(&self, query: &str, found: Option<usize>) -> (String, String, usize) {
+        let lead = if found.is_some() { "(reverse-i-search)`" } else { "(failed reverse-i-search)`" };
+        let matched = found.and_then(|i| self.history.get(i)).cloned().unwrap_or_default();
+        (format!("{lead}{query}': "), matched, lead.len() + query.len())
+    }
+
+    /// As much of `matched` as the screen has room for behind the search's `head`,
+    /// and how many lines are missing: Enter runs them all. Where the width is not
+    /// known that is the first line, for the rows of the others could not be counted.
+    fn search_shows(&self, head: &str, matched: &str) -> String {
+        let lines: Vec<&str> = matched.split('\n').collect();
+        let missing = |shown: usize| match lines.len() - shown {
+            0 => String::new(),
+            1 => String::from(" [+1 line]"),
+            n => format!(" [+{n} lines]"),
         };
-        out.push_str(&prefix);
-        out.push_str(&matched);
-        // Cursor at end of query (between `' and `:`). Position is:
-        //   prefix's visible_width is the length of the leading text
-        //   up to and including the closing backtick + space.
-        //   Actually the cursor should sit RIGHT AFTER the query (just
-        //   before the closing `'`). That position equals
-        //   visible_width("(reverse-i-search)`") + query_chars.
-        let leading = if match_index.is_some() {
-            "(reverse-i-search)`"
-        } else {
-            "(failed reverse-i-search)`"
+        let (cols, rows) = match (self.cols, self.rows) {
+            (None, _) => return format!("{}{}", lines[0], missing(1)),
+            (Some(_), None) => return String::from(matched),
+            (Some(cols), Some(rows)) => (cols, rows),
         };
-        let target_col =
-            crate::ansi::visible_width(leading) + crate::ansi::visible_width(query);
-        out.push('\r');
-        if target_col > 0 {
-            out.push_str(&format!("\x1b[{}C", target_col));
+        let letters = |s: &str| crate::ansi::letters(s).collect::<Vec<u8>>();
+        // The rows down to the one where the next letter would go.
+        let down_to = |pen: Pen| pen.next(1, cols).row + 1;
+        let cont = letters(&continuation_prefix(crate::ansi::visible_width(head)));
+        let (mut above, mut fit) = (0, None);
+        for (i, line) in lines.iter().enumerate() {
+            let lead = if i == 0 { letters(head) } else { cont.clone() };
+            let end = lead.iter().chain(&letters(line)).fold(Pen::default(), |pen, w| pen.put(*w, cols));
+            let marked = letters(&missing(i + 1)).iter().fold(end, |pen, w| pen.put(*w, cols));
+            if above + down_to(marked) <= rows {
+                fit = Some(i + 1);
+            }
+            above += end.row + 1;
+            if above >= rows {
+                break;
+            }
         }
-        out
+        if let Some(n) = fit {
+            return format!("{}{}", lines[..n].join("\n"), missing(n));
+        }
+        // Not even its first line has room: as many of its letters as have. A mark
+        // takes no cell, so there is no end between it and its letter.
+        let goes_on = format!("...{}", missing(1));
+        let tail = letters(&goes_on);
+        let (mut pen, mut cut) = (Pen::behind(&letters(head), cols), 0);
+        for (i, c) in lines[0].char_indices() {
+            if down_to(tail.iter().fold(pen, |pen, w| pen.put(*w, cols))) > rows {
+                break;
+            }
+            cut = i;
+            pen = letters(c.encode_utf8(&mut [0; 4])).iter().fold(pen, |pen, w| pen.put(*w, cols));
+        }
+        format!("{}{goes_on}", &lines[0][..cut])
     }
 
     // -------------------------------------------------------------------------
@@ -1558,13 +1757,14 @@ impl LineEditor {
                 // here byte-at-a-time, so a reply dribbled across reads (the
                 // HVF serial round-trip) reassembles for free; absorbed as
                 // NoChange, never surfaced as a phantom key. Two non-zero
-                // params required (rows;cols); the width is params[1]. F3 with a
+                // params required (rows;cols). F3 with a
                 // modifier is ESC[1;<2..16>R in xterm and its kin, and no terminal
                 // is one row of so few columns: that is a key without a meaning here.
                 self.parser = ParserState::Ground;
                 let f3 = params[0] == 1 && (2..=16).contains(&params[1]);
                 if param_count >= 1 && current_has_digits && params[0] != 0 && params[1] != 0 && !f3 {
                     self.set_cols(params[1] as usize);
+                    self.set_rows(params[0] as usize);
                 }
                 Action::Ignore
             }
@@ -1905,19 +2105,18 @@ impl LineEditor {
         crate::ansi::visible_width(&self.buffer[line_start..cursor])
     }
 
-    /// Walk `line` until we reach the `target_col`-th visible char (or
-    /// the end of the line). Returns the byte offset.
+    /// The first letter of `line` that begins at `target_col` or behind it, or the
+    /// end of the line. Returns the byte offset.
     fn byte_offset_at_col(line: &str, target_col: usize) -> usize {
         let mut col = 0usize;
-        let mut last_byte = 0usize;
         for (i, ch) in line.char_indices() {
-            if col >= target_col {
+            let w = vt::char_width(ch);
+            if col >= target_col && w > 0 {
                 return i;
             }
-            col += 1;
-            last_byte = i + ch.len_utf8();
+            col += w;
         }
-        last_byte
+        line.len()
     }
 
     fn do_cursor_up_line(&mut self) -> EditorAction {
@@ -2046,7 +2245,7 @@ impl LineEditor {
                     return EditorAction::NoChange;
                 }
                 let mut q = query.clone();
-                q.pop();
+                while q.pop().is_some_and(vt::is_combining) {}
                 q
             }
             _ => return EditorAction::NoChange,
@@ -2207,7 +2406,11 @@ impl LineEditor {
             Action::Ignore => EditorAction::NoChange,
             other => {
                 self.mode = LineEditorMode::Normal;
-                self.apply(other)
+                // The strip has to go, also where the key itself changes nothing.
+                match self.apply(other) {
+                    EditorAction::NoChange => EditorAction::Redraw,
+                    done => done,
+                }
             }
         }
     }
@@ -2320,31 +2523,17 @@ impl LineEditor {
     }
 
     // -------------------------------------------------------------------------
-    // UTF-8 boundary walking. The buffer is always valid UTF-8 (Rust's
-    // String invariant), so str::is_char_boundary is exact.
+    // Letter walking: a letter is a character with the marks behind it, for the
+    // screen shows them in one cell.
     // -------------------------------------------------------------------------
 
     fn prev_char_boundary(&self, from: usize) -> usize {
-        let mut i = from;
-        while i > 0 {
-            i -= 1;
-            if self.buffer.is_char_boundary(i) {
-                return i;
-            }
-        }
-        0
+        self.buffer[..from].char_indices().rev().find(|(_, c)| !vt::is_combining(*c)).map_or(0, |(i, _)| i)
     }
 
     fn next_char_boundary(&self, from: usize) -> usize {
-        let mut i = from;
-        let n = self.buffer.len();
-        while i < n {
-            i += 1;
-            if self.buffer.is_char_boundary(i) {
-                return i;
-            }
-        }
-        n
+        let mut rest = self.buffer[from..].char_indices().skip(1);
+        rest.find(|(_, c)| !vt::is_combining(*c)).map_or(self.buffer.len(), |(i, _)| from + i)
     }
 }
 
@@ -3128,8 +3317,8 @@ mod tests {
         // After this re-Ctrl-A in multi-line, cursor lands at byte 0
         // (start of whole buffer); render needs to move cursor UP one line.
         let s = le.render("> ");
-        // The cursor-up escape \x1b[1F should appear.
-        assert!(s.contains("\x1b[1F"));
+        // Column 0 and up one line.
+        assert!(s.contains("\r\x1b[1A"));
         // Final position: prompt_width + 0 = col 2.
         assert!(s.ends_with("\x1b[2C"));
     }
@@ -3222,6 +3411,49 @@ mod tests {
         // The oldest entries should have been evicted.
         assert!(!le.history()[0].contains("entry-0"));
         assert!(le.history().last().unwrap().contains(&alloc::format!("entry-{}", HISTORY_CAP + 4)));
+    }
+
+    #[test]
+    fn a_line_with_no_room_is_cut_between_its_letters() {
+        let mut le = LineEditor::new();
+        let head = "(reverse-i-search)`q': ";
+        for unit in ["ab ", "\u{4e2d}", "e\u{301}", "a\u{4e2d}e\u{301}\u{323}"] {
+            let line = unit.repeat(200);
+            for more in ["", "\nlast"] {
+                let matched = format!("{line}{more}");
+                for (cols, rows) in [(24, 2), (31, 2), (40, 2), (40, 3), (41, 5), (80, 1), (81, 1)] {
+                    le.set_cols(cols);
+                    le.set_rows(rows);
+                    let shown = le.search_shows(head, &matched);
+                    let goes_on = if more.is_empty() { "..." } else { "... [+1 line]" };
+                    let kept = shown.strip_suffix(goes_on).unwrap_or_else(|| panic!("{cols}x{rows}: {shown}"));
+                    let rest = line.strip_prefix(kept).expect("the line's own letters");
+                    assert!(!rest.starts_with(vt::is_combining), "{unit:?} {cols}x{rows}: a letter without its mark");
+                    let rows_with = |text: &str| {
+                        let laid = lay(0, cols, head, text, text, (0, 0));
+                        laid.row + laid.below + 1
+                    };
+                    assert!(rows_with(&shown) <= rows, "{unit:?} {cols}x{rows}: {shown}");
+                    let next = rest.char_indices().skip(1).find(|(_, c)| !vt::is_combining(*c)).unwrap().0;
+                    let longer = format!("{kept}{}{goes_on}", &rest[..next]);
+                    assert!(rows_with(&longer) > rows, "{unit:?} {cols}x{rows}: one more had room");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_is_left_once() {
+        let mut le = LineEditor::new();
+        le.set_cols(10);
+        feed(&mut le, b"abcdefghijklmnopqrstuvwxyz\x01");
+        let _ = le.render("> ");
+        assert_eq!(le.leave_block(), "\x1b[2B", "28 cells are three rows, and the cursor is in the first");
+        assert_eq!(le.leave_block(), "");
+        // From the last row there is nowhere to go.
+        feed(&mut le, b"\x05");
+        let _ = le.render("> ");
+        assert_eq!(le.leave_block(), "");
     }
 
     #[test]
@@ -4149,5 +4381,94 @@ mod tests {
         feed(&mut le, &[0x02]); // Ctrl-B: cursor left, still row 1
         let s = le.render("> ");
         assert!(s.starts_with("\x1b[1A\r\x1b[J"));
+    }
+
+    /// Two lines above, then `text` with the cursor `left` cells before its end, on a
+    /// terminal of `cols` columns, drawn once. `known`: the editor was told the width.
+    fn edit_on(cols: usize, known: bool, tagged: bool, text: &str, left: usize) -> (vt::Vt, LineEditor) {
+        let (mut vt, mut le) = (vt::Vt::new(cols, 40), LineEditor::new());
+        if known {
+            le.set_cols(cols);
+        }
+        le.set_keeps_blanks(tagged);
+        vt.set_capture_events(tagged);
+        vt.feed(b"\x1b]1936;v1;zone;k=prompt\x1b\\ab\r\ncd\r\n");
+        let _ = le.feed_bytes(text.replace('\n', "\r").as_bytes());
+        assert_eq!(le.buffer(), text);
+        let _ = le.feed_bytes(&vec![0x02; left]);
+        vt.feed(le.render("% ").as_bytes());
+        (vt, le)
+    }
+
+    #[test]
+    fn an_edit_is_found_again_at_another_width() {
+        let one = ["", "abcdefgh   ", "abcdefghijklmn", "ab      ", "a日本b語 の  ", "Pr\u{30c}i\u{301}lis\u{30c} z\u{30c}lut\u{30c}y"];
+        let more = ["'ab\ncdefghi  \n   \nxyz", "'abcdefgh\nij   ", "'日本\n語語語 \nku\u{30a}n"];
+        for (from, to) in [(5, 8), (8, 5), (10, 5), (5, 10), (13, 6), (6, 16), (16, 11), (8, 9), (9, 8)] {
+            for (known, tagged) in [(true, false), (true, true), (false, false)] {
+                for text in one.into_iter().chain(more) {
+                    for left in 0..=text.chars().filter(|c| !vt::is_combining(*c)).count() {
+                        // A width that comes to be known is the one that the terminal had.
+                        let to = if known { to } else { from };
+                        let (mut vt, mut le) = edit_on(from, known, tagged, text, left);
+                        vt.resize(to, 40);
+                        le.set_cols(to);
+                        vt.feed(le.render("% ").as_bytes());
+                        let want = edit_on(to, true, tagged, text, left).0;
+                        let case = format!("{from} to {to}, known {known}, tagged {tagged}, {text:?}, {left} left");
+                        assert_eq!(screen(&vt), screen(&want), "{case}");
+                        assert_eq!((vt.cx, vt.cy), (want.cx, want.cy), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_goes_over_a_letter_with_its_marks() {
+        let mut le = LineEditor::new();
+        let _ = le.feed_bytes("ku\u{30a}n\u{30c} 日x".as_bytes());
+        for (key, left) in [(0x02, "x"), (0x02, "日x"), (0x02, " 日x"), (0x02, "n\u{30c} 日x"), (0x02, "u\u{30a}n\u{30c} 日x"), (0x06, "n\u{30c} 日x")] {
+            le.feed_byte(key);
+            assert_eq!(&le.buffer()[le.cursor()..], left);
+        }
+        le.feed_byte(0x7f);
+        assert_eq!(le.buffer(), "kn\u{30c} 日x", "Backspace takes the letter and its mark");
+        let _ = le.feed_bytes(b"\x1b[3~");
+        assert_eq!(le.buffer(), "k 日x", "and so does Delete");
+        // Up and Down keep the column on the screen: the second letter of the line above begins at 2.
+        let (vt, le) = edit_on(40, true, false, "'日本\nabc", 0);
+        assert_eq!((vt.cx, le.col_in_line(le.cursor())), (5, 3));
+        assert_eq!(LineEditor::byte_offset_at_col("日本語", 3), "日本".len());
+        assert_eq!(LineEditor::byte_offset_at_col("e\u{301}a", 1), "e\u{301}".len());
+        assert_eq!(clip_visible("a日本", 4), format!("a日{}", crate::ansi::RESET));
+    }
+
+    #[test]
+    fn an_edit_is_left_from_its_last_row_at_another_width() {
+        for (from, to) in [(9, 20), (20, 9), (31, 12), (12, 31), (20, 14)] {
+            for keys in [&b"echo abcdefghijklm nop\x01"[..], b"app\t", b"app xy\x02\x02\x02\t", b"\x12co"] {
+                let (mut vt, mut le) = (vt::Vt::new(from, 40), LineEditor::new());
+                le.set_cols(from);
+                le.push_history(String::from("find . -name core.rs | wc -l"));
+                let apps = APPS.iter().map(|s| String::from(*s)).collect();
+                le.set_completion_source(alloc::boxed::Box::new(StaticCompletionSource::new(apps)));
+                vt.feed(b"ab\r\ncd\r\n");
+                drive(&mut vt, &mut le, "% ", keys);
+                // The width between is learned too, and nothing drawn at it.
+                for cols in [17, to] {
+                    vt.resize(cols, 40);
+                    le.set_cols(cols);
+                }
+                let block = le.prev_cursor_row + le.below + 1;
+                let cut = screen(&vt);
+                vt.feed(le.leave_block().as_bytes());
+                vt.feed(b"\r\nnext");
+                let case = format!("{from} to {to}, {:?}", String::from_utf8_lossy(keys));
+                assert_eq!(screen(&vt)[..2 + block], cut[..2 + block], "{case}");
+                assert_eq!(screen_row(&vt, 2 + block), "next", "{case}");
+                assert_eq!(screen(&vt)[3 + block..].concat(), "", "{case}: the strip");
+            }
+        }
     }
 }
