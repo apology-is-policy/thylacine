@@ -29,7 +29,9 @@ needed the operator.
 
 On GitHub, on c67abe4c2: 77 tests of the driver and the server, and all 360 planted faults seen (start2-hosts5; no new red among 117 other host programs); fifteen starts of the emulated Pi 4 as they have to be (start2-v4), one of them with a driver that reads 0x8007 out of the card's answer: one sentence, nothing started again, nothing read.
 
-STILL TO COME, and written here when they are there: four starts of the whole system over a written card on thyla-pi, and the Mac's suite and scenarios on the merged tree. No kernel source of mine changed. **Nothing of this has run on the real board yet.**
+On thyla-pi, 12:39Z to 12:50Z: four starts of the whole system in one chain over a card that is written to (`tools/board-owner-boots.py`, QEMU 10.0.11, kernel d3fbaec4fa68, archive fd58a0141229 with this driver in it): `late`, `high`, `killed` and `last` pass. Each says once "the card names no bus mode of 1.8 V (8003)", each finds what the ones before had written, and each pool is GOOD behind it (43,368 to 43,852 blocks, none failed). The sentence came at once behind the switched slot and behind the Warden's end, and no byte reached the card behind it.
+
+STILL TO COME, and written here when it is there: the Mac's suite and scenarios on the merged tree. No kernel source of mine changed. **Nothing of this has run on the real board yet.**
 
 **Why it was asked for.** The second start on the unit waited for two readings. Both came today over ssh, from the unit's own Linux. The log of its firmware names no switch to 1.8 V, but that is the firmware of July, and our card carries December's. Astra held that this leaves the slot's history open, and was right. So the question went to the one who knows: Linux finds such a card in the same way.
 
