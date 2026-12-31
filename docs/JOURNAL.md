@@ -23,6 +23,28 @@ needed the operator.
 
 ---
 
+## 2026-12-31 -- Leda: the card is asked at which voltage it is
+
+**What came out.** An SD card that somebody has switched to 1.8 V stays there until its power goes, a restart does not take that away, and our slot drives 3.3 V. The driver now asks the card itself, by the list of its bus modes, right behind its selection, with the slow clock and before a sector is read. A card that names a mode of 1.8 V, or does not answer as a card at 3.3 V does, is not taken, keeps no clock, and is not started a second time (0c0b31032, b510c83a0, f970a16dc, 8858a32f2).
+
+On GitHub, on c67abe4c2: 77 tests of the driver and the server, and all 360 planted faults seen (start2-hosts5; no new red among 117 other host programs); fifteen starts of the emulated Pi 4 as they have to be (start2-v4), one of them with a driver that reads 0x8007 out of the card's answer: one sentence, nothing started again, nothing read.
+
+STILL TO COME, and written here when they are there: four starts of the whole system over a written card on thyla-pi, and the Mac's suite and scenarios on the merged tree. No kernel source of mine changed. **Nothing of this has run on the real board yet.**
+
+**Why it was asked for.** The second start on the unit waited for two readings. Both came today over ssh, from the unit's own Linux. The log of its firmware names no switch to 1.8 V, but that is the firmware of July, and our card carries December's. Astra held that this leaves the slot's history open, and was right. So the question went to the one who knows: Linux finds such a card in the same way.
+
+**Rounds 66 and 66B** (0/0/1/6 and 0/0/0/4). The P2: a start that failed before it came to the question left the clock running into the card until the power went. The guard stood at the gate, and nobody had asked what those leave behind who turn back in front of it. Astra then found the one exit that my cure had missed, the read of the first sector, because my sentence said "a start that fails" and the code meant one function of it.
+
+**The wrong turns.**
+
+- *The clock taken away together with its divider.* The made-up controller refused it. It is a write of its own now.
+- *A test that could hide a success.* `if let Some(e)` over a start that must fail says nothing when it goes well (Astra).
+- *One planted fault that nobody saw:* the question behind the 25 MHz clock. The driver had it right and no test held it. The made-up card refuses the question at any other clock now, and a sector or a switch before it.
+- *Two sentences about the slot's clock that were too strong,* one in each direction: "nothing shows the firmware changing it", then "the firmware does set it". What is known are two rates in two phases, 200 MHz while it loads and 100 MHz afterwards.
+- *A sentence that named the wrong cause:* a card that says 0x8003 and then 0x8007 was told as one that somebody had left at 1.8 V.
+
+**What it does not do.** It is the card's word and no measurement. The commands that wake a card come before it, at 3.3 V, on trust. The files that were made for the second start this morning are void, for they carry the driver that does not ask.
+
 ## 2026-12-31 -- aux: a clean page is not cleared twice
 
 **What the wipe cost.** Since the vote of 2026-12-29 the kernel wipes memory as it comes back. The allocation went on clearing whatever it had promised zeroed, for nothing said which of the pages were clean already. The vote had a third point for that, to be built only if the cost is felt on the Pi, and Corona measured it there: 18 to 20 % fewer pictures a second with the wipe, and in 30 seconds 6.4 GB cleared for the second time, 3.65 s of processor time.
