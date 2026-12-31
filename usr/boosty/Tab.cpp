@@ -412,7 +412,10 @@ void Tab::reload()
     if (!m_hasPage)
         return;
     URL url { m_lastAddress };
-    want({ Wanted::Kind::Reload, url.isValid() ? url : aboutBlankURL() });
+    if (!url.isValid())
+        url = aboutBlankURL();
+    // Only a replacement tab uses this copy. In this tab the engine reloads the visit itself.
+    want({ Wanted::Kind::Reload, url, adoptWK(WKPageCopyRequestForReload(page(), toWK(url).get())) });
 }
 
 bool Tab::isOwn(WKNavigationRef navigation) const

@@ -67,7 +67,7 @@ jobs:
         run: |
           cp .b5/window.html .b5/second.html $(ls .b5/forged.html .b5/counted.py 2> /dev/null) .b5/windowtest.sh .b5/windowserve.py .b5/windowplant.py .b5/windowplanted.sh .b5/page.html "$RUNNER_TEMP/"; cd "$RUNNER_TEMP"; find /home/runner/b/bin -maxdepth 1 -type f -perm -u+x | xargs ls -la
           sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0; sudo sysctl -q "kernel.core_pattern=|/usr/bin/dd of=$PWD/core.%p status=none"
-          r=0; s=$(date +%s); ln -s /home/runner/b/bin/boosty pagepaint; bash windowtest.sh /home/runner/b/bin/boosty "$PWD/pagepaint" "$PWD/win" > windowtest.out 2>&1 || r=$?; echo "STEP windowtest rc $r $(( $(date +%s) - s ))s" | tee -a steps; cut -c1-300 windowtest.out | tail -n 150
+          r=0; s=$(date +%s); ln -s /home/runner/b/bin/boosty pagepaint; bash windowtest.sh /home/runner/b/bin/boosty "$PWD/pagepaint" "$PWD/win" > windowtest.out 2>&1 || r=$?; echo "STEP windowtest rc $r $(( $(date +%s) - s ))s" | tee -a steps; echo "WINDOW COUNT $(grep -ac '^WINDOW ok' windowtest.out || true) ok"; { grep -aA1 '^WINDOW RED' windowtest.out || true; } | cut -c1-300; cut -c1-300 windowtest.out | tail -n 150
           cp "$GITHUB_WORKSPACE"/.b5/{placetest.sh,placetest.cpp,storetest.sh} .; bash placetest.sh /home/runner/b "$WEBKITFORK" "$PWD/place" window > placetest.out 2>&1 || true; e=$(tail -n 1 placetest.out | grep -c '^PLACE END 0 red$' || true); echo "STEP placetest rc $((1-e)) 0s" | tee -a steps; cut -c1-200 placetest.out
           for f in win/*.out win/*.err; do echo "== $f"; tail -n 25 "$f" | cut -c1-300; done > win.out; cp win/*.png . || true
           mkdir prog; strip --strip-debug -o prog/boosty /home/runner/b/bin/boosty; zstd -q -10 -T4 --rm prog/boosty; ls -la prog

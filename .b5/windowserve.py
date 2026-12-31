@@ -116,7 +116,8 @@ class Site(http.server.SimpleHTTPRequestHandler):
                 f'<iframe {style % 80} sandbox="allow-top-navigation" srcdoc=\'<body style="margin:0"><a style="display:block;height:30px" target="_top" href="/window.html">out of the box</a>\'></iframe>'
                 f'<iframe {style % 120} sandbox="allow-popups" srcdoc=\'<body style="margin:0"><a style="display:block;height:30px" href="/window.html">free of the box</a>\'></iframe>'
                 f'<iframe {style % 160} sandbox="allow-popups allow-popups-to-escape-sandbox" srcdoc=\'<body style="margin:0"><a style="display:block;height:30px" href="/window.html">free as the page</a>\'></iframe>'
-                f'<a {style % 200} href="http://bank.localhost:{port}/told">told</a><a {style % 240} href="/told">told at home</a><a {style % 280} href="http://bank.localhost:{port}/told?late">told late</a><a {style % 320} href="http://bank.localhost:{port}/told?times{query}">told how often</a>')
+                f'<a {style % 200} href="http://bank.localhost:{port}/told">told</a><a {style % 240} href="/told">told at home</a><a {style % 280} href="http://bank.localhost:{port}/told?late">told late</a><a {style % 320} href="http://bank.localhost:{port}/told?times{query}">told how often</a>'
+                f'<a {style % 360} href="/to?http://bank.localhost:{port}/to?http://evil.localhost:{port}/told?times{query}">told on the way round</a>')
         else: super().do_GET()
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True

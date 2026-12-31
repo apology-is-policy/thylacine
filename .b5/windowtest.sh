@@ -2011,6 +2011,132 @@ still
 key 19 18 2
 title told: cross-site 2
 STEPS
+# The way led through another website and back: the address that is asked for once more shows nothing of that.
+run behind-reload-round "$evil/links?round" <<STEPS
+title links
+middle 100 437
+still
+tabs 2
+key 3 50 2
+title told: cross-site 1
+still
+key 19 18 2
+title told: cross-site 2
+still
+sh kill -9 \$PAGE
+trouble This page has ended
+key 19 18 2
+title told: cross-site 3
+trouble
+STEPS
+# Each place of the history keeps what was said for it: two steps back is the link's page, and the one between was typed.
+run behind-reload-steps "$evil/links?steps" <<STEPS
+title links
+click 100 397
+title told: cross-site 1
+sleep 500
+key 38 12 2
+type bank.localhost:$port/told?typed
+key 28 13 0
+title told: none
+sleep 500
+key 38 12 2
+type evil.localhost:$port/second.html
+key 28 13 0
+title the second page
+sleep 500
+sh $others
+sleep 300
+key 105 0 4
+key 105 0 4
+title told: cross-site 2
+sleep 500
+key 106 0 4
+title told: none
+STEPS
+# A tab that a website opened for its own page is that website's, each time.
+run behind-reload-own "$evil/page?own,onclick=()=>open('/told?times-own')" <<STEPS
+title own
+click 600 300
+title told: same-origin 1
+still
+key 19 18 2
+title told: same-origin 2
+still
+sh kill -9 \$PAGE
+trouble This page has ended
+key 19 18 2
+title told: same-origin 3
+trouble
+STEPS
+run behind-reload-own-keeps "$evil/page?own,onclick=()=>open('/cookies')" <<STEPS
+title own
+click 600 300
+title cookies: none
+still
+key 19 18 2
+title cookies: strict=1
+STEPS
+# The address was typed, and its server has moved the page within its website.
+run behind-reload-moved "$evil/to?http://www.evil.localhost:$port/told?times-moved" <<STEPS
+title told: none 1
+still
+key 19 18 2
+title told: none 2
+still
+sh kill -9 \$PAGE
+trouble This page has ended
+key 19 18 2
+title told: none 3
+trouble
+STEPS
+run behind-reload-moved-keeps "$evil/to?http://www.evil.localhost:$port/cookies" <<STEPS
+title cookies: none
+still
+key 19 18 2
+title cookies: strict=1
+STEPS
+# Another website's link leads to a page that keeps a strict cookie. The page gets it when its address is typed, and not when the link's visit is loaded again.
+run behind-reload-strict "$evil/links" <<STEPS
+title links
+click 100 117
+title cookies: none
+still
+key 19 18 2
+sleep 1500
+title cookies: none
+key 38 12 2
+type bank.localhost:$port/cookies
+key 28 13 0
+title cookies: strict=1
+still
+sh kill -9 \$PAGE
+trouble This page has ended
+key 19 18 2
+title cookies: strict=1
+trouble
+STEPS
+# An address that its user typed and gave up leaves nothing behind on the page that stays.
+run behind-reload-stopped "$evil/links?stopped" <<STEPS
+title links
+click 100 397
+title told: cross-site 1
+sleep 500
+key 38 12 2
+type bank.localhost:$port/never
+key 28 13 0
+line http://|bank.localhost|:$port/never|none|asked
+key 1 27 0
+line http://|bank.localhost|:$port/told?timesstopped|open|here
+key 19 18 2
+title told: cross-site 2
+still
+sh kill -9 \$PAGE
+trouble This page has ended
+key 19 18 2
+title told: cross-site 3
+trouble
+STEPS
 
 run table "$page" <<'STEPS'
 goes example.org => https://example.org/
