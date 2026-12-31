@@ -85,9 +85,7 @@ private:
     // The user wants this one, and leaves what they were at.
     void showTab(size_t);
     void bringToFront(size_t);
-    void closeTab(size_t);
-    // The tab that the user comes to when this one is closed.
-    size_t neighbourOf(size_t) const;
+    void closeTab(size_t, Tab::Number returnTo = 0);
     unsigned processes() const;
     void makeRoom();
     Tab* nextToSleep() const;

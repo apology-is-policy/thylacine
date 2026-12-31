@@ -752,9 +752,16 @@ void Tab::takeRequestFrom(const Tab& other)
 
 void Tab::load(const URL& url)
 {
+    m_wasUsed = true;
     if (url.protocolIsFile())
         return want({ Wanted::Kind::Address, url });
     load(adoptWK(WKURLRequestCreateWithWKURL(toWK(url).get())).get());
+}
+
+void Tab::loadBehind(Number from, WKURLRequestRef request)
+{
+    m_linkedFrom = from;
+    load(request);
 }
 
 void Tab::load(WKURLRequestRef request)
@@ -766,6 +773,7 @@ void Tab::load(WKURLRequestRef request)
 
 void Tab::reload()
 {
+    m_wasUsed = true;
     // What did not come, or is not here yet, is what the user means.
     if (isWanted()) {
         m_timesLost = 0;
@@ -823,6 +831,7 @@ void Tab::processEnded(const String& words)
 
 void Tab::stop()
 {
+    m_wasUsed = true;
     WKPageStopLoading(page());
     leaveRequest();
     changed();
@@ -830,6 +839,7 @@ void Tab::stop()
 
 void Tab::goBack()
 {
+    m_wasUsed = true;
     // Behind what did not load lies the page that is there.
     if (isAsked() && !isAwaited() && m_hasPage) {
         leaveRequest();
@@ -840,6 +850,7 @@ void Tab::goBack()
 
 void Tab::goForward()
 {
+    m_wasUsed = true;
     goTo(true);
 }
 

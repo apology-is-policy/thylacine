@@ -2273,6 +2273,63 @@ saves beside.txt|in ~/downloads/report.txt|in ~/downloads
 title files
 STEPS
 # What does not come whole is not there, and what the user ends does not come.
+# Who tells first of such a file, the network's process or the end of the tab's load, is a matter of luck. So six of them: the question stands where the link is each time, and no tab stays.
+run saves-behind "$evil/files" < <(echo "title files"; for i in {1..6}; do
+    printf '%s\n' "middle 100 75" "asks evil.localhost gives you a file of 17 kB|||report.txt|1|Save/Do not save$([ $i = 1 ] || echo '/No more of these')" "tabs 1" "sleep 600" "key 1 27 0" "asks"; done; printf '%s\n' "tabs 1" "title files")
+# What the user has asked for in such a tab themselves is theirs: it stays, and the question is there.
+run saves-typed "$evil/page?asks,document.body.innerHTML='%3Ca style=position:fixed;inset:0 href=/never%3Enever%3C/a%3E'" <<STEPS
+title asks
+middle 600 300
+sleep 700
+tabs 2
+key 3 50 2
+line http://|evil.localhost|:$port/never|none|asked
+key 38 12 2
+type evil.localhost:$port/file?typed.txt
+key 28 13 0
+asks evil.localhost gives you a file of 17 kB|||typed.txt|1|Save/Do not save
+tabs 2
+sleep 600
+key 1 27 0
+asks
+tabs 2
+STEPS
+# Whoever looks at such a tab when its file comes gets to the question, and not to the tab that happens to stand beside it.
+run saves-seen "$evil/page?asks,document.body.innerHTML='%3Ca style=position:fixed;inset:0 href=/slowly?2500,late.txt%3Elate%3C/a%3E'" <<STEPS
+title asks
+key 20 20 2
+title New page
+key 2 49 2
+title asks
+middle 600 300
+sleep 500
+tabs 3
+key 3 50 2
+line http://|evil.localhost|:$port/slowly?2500,late.txt|none|asked
+asks evil.localhost gives you a file of 17 kB|||late.txt|1|Save/Do not save
+title asks
+tabs 2
+sleep 600
+key 1 27 0
+asks
+STEPS
+# A tab with nothing but a question in it: whoever comes back to it answers that, and does not write an address.
+run saves-back "$evil/second.html" <<STEPS
+title the second page
+key 20 20 2
+title New page
+type evil.localhost:$port/file?back.txt
+key 28 13 0
+asks evil.localhost gives you a file of 17 kB|||back.txt|1|Save/Do not save
+sleep 1000
+key 2 49 2
+title the second page
+key 3 50 2
+asks evil.localhost gives you a file of 17 kB|||back.txt|1|Save/Do not save
+sleep 600
+key 28 13 0
+saves back.txt|in ~/downloads
+STEPS
 run saves-cut "$evil/files" <<'STEPS'
 title files
 click 100 235
@@ -3058,7 +3115,7 @@ saved() { # RUN WANTED...: "NAME SIZE" each
 saved saves "report.txt 17000" "report (2).txt 17000" "made.txt 18"
 saved saves-names "odd 700"
 saved saves-link "beside.txt 17000" "report.txt 17000"
-saved saves-cut; saved saves-close; saved saves-near; saved saves-shut
+saved saves-behind; saved saves-typed; saved saves-seen; saved saves-back "back.txt 17000"; saved saves-cut; saved saves-close; saved saves-near; saved saves-shut
 saved saves-most "f1 1" "f2 1" "f3 1" "f4 1" "f1 (2) 1"
 saved saves-far "far.txt 17000"
 saved saves-goes "left.txt 17000"

@@ -111,7 +111,6 @@ void Window::openEmptyTab()
     if (!addTab(m_tabs.size(), m_configuration.get(), nullptr))
         return;
     showTab(m_tabs.size() - 1);
-    beginEditing();
 }
 
 Tab* Window::openTabFor(Tab& opener, WKPageConfigurationRef configuration)
@@ -153,8 +152,7 @@ void Window::openBehind(Tab& opener, WKURLRequestRef request)
     if (auto* tab = addTab(place, m_configuration.get(), nullptr)) {
         if (place <= m_current)
             ++m_current;
-        tab->setLinkedFrom(opener.number());
-        tab->load(request);
+        tab->loadBehind(opener.number(), request);
         updateStates();
     }
 }
@@ -162,16 +160,16 @@ void Window::openBehind(Tab& opener, WKURLRequestRef request)
 void Window::fileComes(Tab& tab, WKDownloadRef download)
 {
     auto asker = tab.number();
-    // A tab that was opened for the file alone has nothing to show. It goes, and the question stands where the link is. Not while its user writes an address into it, has
-    // asked for something in it, or has used what another page wrote there.
+    // The network may announce the file before the page ends the load. A link opened behind still counts as asked for then,
+    // but until the user does something in that tab the question belongs where the link was. Check again before closing it.
     static constexpr auto isForFileAlone = [](const Window& window, const Tab& tab) {
-        return !tab.pagesSoFar() && !tab.isAsked() && !tab.wasUsed() && !(&tab == window.current() && window.m_isEditing);
+        return !tab.pagesSoFar() && (!tab.isAsked() || tab.linkedFrom()) && !tab.wasUsed() && !(&tab == window.current() && window.m_isEditing);
     };
     if (auto from = isForFileAlone(*this, tab) ? indexOf(tab.opener() ? tab.opener() : tab.linkedFrom()) : notFound; from != notFound && !m_tabs[from]->isAsleep()) {
         asker = m_tabs[from]->number();
-        RunLoop::mainSingleton().dispatch([this, number = tab.number()] {
+        RunLoop::mainSingleton().dispatch([this, number = tab.number(), asker] {
             if (auto index = indexOf(number); index != notFound && isForFileAlone(*this, *m_tabs[index]))
-                closeTab(index);
+                closeTab(index, asker);
         });
     }
     bool isTaken = m_files.take(download, asker, [this, asker](const String& address, Question&& question) {
@@ -213,7 +211,8 @@ void Window::showTab(size_t index)
         return;
     endEditing();
     bringToFront(index);
-    if (!current()->hasPage() && !current()->isLoading())
+    // An empty tab can still be asking about a file. Leave the keys with the question.
+    if (!current()->hasPage() && !current()->isLoading() && !current()->sheet())
         beginEditing();
 }
 
@@ -238,18 +237,21 @@ void Window::bringToFront(size_t index)
     damage({ { }, m_size });
 }
 
-void Window::closeTab(size_t index)
+void Window::closeTab(size_t index, Tab::Number returnTo)
 {
     if (index >= m_tabs.size())
         return;
     m_files.tabHasGone(m_tabs[index]->number());
-    auto next = neighbourOf(index);
     auto tab = std::exchange(m_tabs[index], nullptr);
     m_tabs.removeAt(index);
     if (m_tabs.isEmpty())
         return closeWasAsked();
-    if (index == m_current)
-        return showTab(next);
+    if (index == m_current) {
+        // Go back to the tab with the question for a file, or to the opener on an ordinary close.
+        // Look up its number after removal, when the remaining tabs have their new places.
+        auto next = indexOf(returnTo ? returnTo : tab->opener());
+        return showTab(next == notFound ? std::min(index, m_tabs.size() - 1) : next);
+    }
     // Whatever the user is at, it was not this one.
     if (index < m_current)
         --m_current;
@@ -307,15 +309,6 @@ void Window::wakeCurrent()
         tab->wake();
 }
 
-// Whoever is done with a page that another one opened goes on with that one.
-size_t Window::neighbourOf(size_t index) const
-{
-    auto opener = indexOf(m_tabs[index]->opener());
-    if (opener == notFound)
-        return m_tabs.size() > 1 ? std::min(index, m_tabs.size() - 2) : 0;
-    return opener - (opener > index);
-}
-
 void Window::tabAsksToClose(Tab& tab)
 {
     // The question comes from the tab's own page.
@@ -337,7 +330,7 @@ void Window::tabAsksToClose(Tab& tab)
             return updateStates();
         tabChanged(tab);
         damage(pageRect());
-        if (!m_isEditing && !tab.isAsked())
+        if (!m_isEditing && !tab.isAsked() && !tab.sheet())
             beginEditing();
     });
 }

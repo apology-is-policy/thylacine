@@ -70,13 +70,12 @@ public:
     Number opener() const { return m_opener; }
     // The tab whose link the user opened behind it here: no page knows the other.
     Number linkedFrom() const { return m_linkedFrom; }
-    void setLinkedFrom(Number number) { m_linkedFrom = number; }
     // Rises with each page that comes. What the user holds down belongs to one page and not to the tab.
     unsigned pagesSoFar() const { return m_pagesSoFar; }
     WKPageRef page() const;
 
     void load(const WTF::URL&);
-    void load(WKURLRequestRef);
+    void loadBehind(Number from, WKURLRequestRef);
     void reload();
     // Ends a load, and gives the page back that is there.
     void stop();
@@ -135,7 +134,8 @@ public:
     bool isPageSilenced() const { return m_isPageSilenced; }
     bool isWrittenIn() const { return m_writtenPage && m_writtenPage == m_pagesSoFar; }
     void wasWrittenIn() { m_writtenPage = m_pagesSoFar; }
-    // Its user has pressed or written something in it, also before a page came: another page may have written what is there.
+    // Its user has navigated in this tab or given input to its page, even before the first load finished.
+    // The link that opened it behind another tab was pressed in that other tab.
     bool wasUsed() const { return m_wasUsed; }
     // Whose something is, in the middle of a sentence. An address of a frame or a Blob, or its origin, is what the page's process says.
     struct Name {
@@ -185,6 +185,7 @@ private:
     bool isWanted() const { return !m_wanted.url.isEmpty(); }
     // The page that is there, once more: until it comes this one goes on, and what the user does there counts for more.
     bool isReloading() const { return isWanted() && m_wanted.kind == Wanted::Kind::Reload && m_end.isNull() && m_trouble.heading.isNull(); }
+    void load(WKURLRequestRef);
     void want(Wanted&&);
     void begin();
     WKNavigationRef ask();
