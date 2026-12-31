@@ -1,1 +1,0 @@
-Assertion failed: (t_fixed_progress(d)&&!t_fixed_occupied(d)&&!p.aborts), function main, file test_fixed_requests.c, line 15.
