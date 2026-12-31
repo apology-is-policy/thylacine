@@ -161,7 +161,7 @@ The CM4's `brcm,bcm2711-emmc2` is an SDHCI controller of version 3 with peculiar
   the start without another try, and the sentence says to take the card out, for a restart does not cut its power. The price: one spoiled answer at this place costs a good card its start, where one at any other place is made good by the second try. Whatever a start fails with, the card has no clock behind it, also when it never came to the question. (A controller that is not driven here, or hangs in its reset, is left as it is.) What it is worth: a card that names none of these modes is not at 1.8 V now, by its own word, so nobody has switched it since its power came. It is no measurement. And it comes behind the identification, which a card in the wrong state gets at 3.3 V and at 200 to 400 kHz:
   that it bears those commands stays an assumption. They are ten or so, and two that are repeated: whether it is up, every 10 ms for 2 s at most, and behind CMD7 whether it is ready, without a pause for 5 s at most. A usual card says so within its first three answers, and one that takes all the time gets some ten thousand commands. All of it comes twice if an answer is spoiled on the way.
 - Four data lines if the card has them (it says so in its SCR), and High Speed at 50 MHz if CMD6 offers it. If a start with them fails on the way, or the first sector then reads
-  otherwise, all is started once more with one line at 25 MHz, and the server says what went wrong. Slow is better than no disk.
+  otherwise, all is started once more with one line at 25 MHz, and the server says what went wrong. Slow is better than no disk. Where the input clock may leave its two bounds (step 3, section 11) that holds only for a start that has not left the slow clock yet.
 - First by polling and one block at a time. Then the interrupt, many blocks with CMD23 or CMD12, and ADMA2 out of the memory for devices. Each step has to give
   the same bytes as the one before it.
 - Its interrupt line, 158, is shared with the controller of the WiFi. Until section 21 of BOARD-MEMORY-DESIGN is built, the server has the line and the other
@@ -275,7 +275,10 @@ Neither side converts an EMC1 record to write permission.
 The pool server requires the exact suffix
 `emmc2-pool-hz=71000000-140000000-800000000 emmc2-io-mv=3300 notice=3`.
 One rate word prevents loss of the ceiling from leaving a valid old argument.
-Identification divides by 350. Transfers divide by 32, or by 16 after High Speed
+Identification divides by 350. That trusts the 71 to 140 MHz until the driver leaves
+this slow clock for the first time, and it does not go back to it: a start that fails
+behind it ends with its error, for a second try would wake the card anew. With one
+interval for all, as in Start 2, the careful second try stays. Transfers divide by 32, or by 16 after High Speed
 selection, even if the firmware reports 500 MHz. The highest supported setting
 does not bound each physical period. A change between observations, a transient
 short pulse and a stopped clock remain outside this check. Physical writes remain

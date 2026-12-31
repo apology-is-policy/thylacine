@@ -155,6 +155,51 @@ fn a_clock_that_jumps_later_is_none_that_the_card_does_not_bear() {
     }
 }
 
+/// A second try wakes the card anew, at a clock that only the pair makes a slow one. With an input that may leave the pair, a start that has left the slow clock ends with its first error (Astra, 2249).
+#[test]
+fn a_card_is_not_woken_anew_behind_a_clock_that_may_have_jumped() {
+    let pair = Input::between(71_000_000, 140_000_000);
+    let wide = Input { never_above: 800_000_000, ..pair };
+    let run = |input, set: &dyn Fn(&mut Model)| {
+        let mut m = model();
+        m.input_hz = 100_000_000;
+        set(&mut m);
+        let r = Card::start(&mut m, input, Slot::Mute, Pace::Best).map(|c| c.held_back());
+        assert!(r.is_ok() || m.get(0x2c) & 4 == 0, "{r:?}: the card has a clock");
+        (r, m.seen)
+    };
+    let (_, seen) = run(wide, &|_| {});
+    let level = seen.iter().position(|c| *c == 6).unwrap() + 1;
+    let (mut anew, mut ended) = (0, vec![]);
+    for n in 2..=seen.len() {
+        for fault in [Fault::NoAnswer, Fault::AnswerSpoiled] {
+            // The pair alone stands for as long as the card is used, and has its second try everywhere.
+            let (plain, _) = run(pair, &|m| m.plan = vec![(n, fault)]);
+            if n <= level {
+                assert_eq!(run(wide, &|m| m.plan = vec![(n, fault)]).0, plain, "{fault:?} at the command {n}");
+                anew += matches!(plain, Ok(Some(_))) as usize;
+                continue;
+            }
+            for hz in [20_000_000, 100_000_000, 500_000_015] {
+                let (r, all) = run(wide, &|m| (m.plan, m.jump) = (vec![(n, fault)], Some((n, hz))));
+                match plain {
+                    Ok(Some(e)) => assert_eq!((r, all.iter().filter(|c| **c == 0).count()), (Err(e), 1), "{hz} at the command {n}"),
+                    other => assert_eq!(r, other, "{hz} at the command {n}"),
+                }
+            }
+            if matches!(plain, Ok(Some(_))) {
+                ended.push(seen[n - 1]);
+            }
+        }
+    }
+    assert!(anew > 0 && [51, 6, 17].iter().all(|c| ended.contains(c)), "{anew}, {ended:?}");
+    // The clock behind the slow one is asked for and does not settle: it may have been there.
+    for (input, tries) in [(pair, 2), (wide, 1)] {
+        let (r, all) = run(input, &|m| m.clock_hangs_after = Some(level));
+        assert_eq!((r, all.iter().filter(|c| **c == 0).count()), (Err(Error::Controller("its clock does not settle")), tries));
+    }
+}
+
 #[test]
 fn a_card_that_is_only_read_gets_no_write() {
     let mut m = model();

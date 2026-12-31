@@ -114,7 +114,12 @@ FAULTS = dict(
     an_answer_is_waited_for_too_long=(CARD, "const ANSWER_TIME: u64 = 250 * MS;", "const ANSWER_TIME: u64 = 1_000 * MS;"),
     a_second_start_without_a_reason=(CARD, "                c.held_back = Some(e);\n", "                let _ = e;\n"),
     a_second_start_after_every_error=(CARD, "Err(e @ (Error::Command { .. } | Error::Card { .. } | Error::Controller(_))) if", "Err(e) if"),
-    a_second_start_after_a_careful_one=(CARD, " if pace == Pace::Best => {\n                // That", " => {\n                // That"),
+    a_second_start_after_a_careful_one=(CARD, " if pace == Pace::Best && c.may", " if c.may"),
+    woken_anew_behind_a_jump=(CARD, "!self.known || self.input.never_above == self.input.most", "true"),
+    never_woken_anew_where_it_may_jump=(CARD, "!self.known || self.input", "self.input"),
+    never_woken_anew_by_the_pair=(CARD, " || self.input.never_above == self.input.most\n", "\n"),
+    known_with_high_speed_only=(CARD, "self.known |= hz != SLOW;", "self.known |= hz > USUAL;"),
+    known_when_it_is_woken=(CARD, "self.known |= hz != SLOW;", "self.known = true;"),
     writes_too_close_with_the_clock_off=(CARD, "        self.hz = (0, 0); // it is off now\n", ""),
     # One command.
     the_lines_are_not_waited_for=(CARD, WAIT, "if false {\n            let _ = self.reset_lines();\n"),

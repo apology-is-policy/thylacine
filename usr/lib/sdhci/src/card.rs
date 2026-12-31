@@ -282,6 +282,8 @@ pub struct Card<R: Regs> {
     input: Input,
     /// What the card's clock lies between. 0 when it is off.
     hz: (u32, u32),
+    /// The card has been told apart, and has had a clock that only `never_above` bounds.
+    known: bool,
     control: u32,
     address: u32,
     sectors: u64,
@@ -323,6 +325,7 @@ impl<R: Regs> Card<R> {
             r,
             input,
             hz: (0, 0),
+            known: false,
             control: 0,
             address: 0,
             sectors: 0,
@@ -345,7 +348,7 @@ impl<R: Regs> Card<R> {
         (c.over, c.back, c.until) = (end, end, end);
         match c.begin(slot, pace) {
             Ok(()) => {}
-            Err(e @ (Error::Command { .. } | Error::Card { .. } | Error::Controller(_))) if pace == Pace::Best => {
+            Err(e @ (Error::Command { .. } | Error::Card { .. } | Error::Controller(_))) if pace == Pace::Best && c.may_wake_it_anew() => {
                 // That no time was left for this one says nothing about the card, and the other error does.
                 c.begin(slot, Pace::Careful).map_err(|second| if c.r.now() >= end { e } else { second })?;
                 c.held_back = Some(e);
@@ -362,6 +365,12 @@ impl<R: Regs> Card<R> {
         (c.over, c.back, c.until) = (u64::MAX, u64::MAX, u64::MAX);
         c.took = 0;
         Ok(c)
+    }
+
+    /// A second try begins with a card that nobody knows, and for that the input has to be between the two again. If it may leave them, they count until the slow clock is
+    /// left for the first time, and nobody goes back to it.
+    fn may_wake_it_anew(&self) -> bool {
+        !self.known || self.input.never_above == self.input.most
     }
 
     /// One try. If it fails the card has no clock behind it: before the card has said at which voltage it is, nobody knows what that does to it. Only a controller that is
@@ -702,6 +711,7 @@ impl<R: Regs> Card<R> {
 
     /// Sets the card's clock to at most `hz`. Not while a command is on its way.
     fn clock(&mut self, hz: u32) -> Result<(), Error> {
+        self.known |= hz != SLOW;
         let half = self.input.halves(hz);
         let bits = TIMEOUT_LONGEST | (half & 0xff) << 8 | (half >> 8) << 6;
         self.no_clock();
