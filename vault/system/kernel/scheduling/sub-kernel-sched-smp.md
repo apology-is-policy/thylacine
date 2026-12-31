@@ -259,21 +259,43 @@ on a CPU is work only that CPU can run.
 no IPI, stays marked idle if it was, and has no tick of its own. So the word must not
 rest with one peer: `sched_notify_idle_peer` begins behind the one it told last
 (`CpuSched.told`), where it once began at the neighbour each time and told a deaf one
-there for ever. And a tick asks about more than its own queue: `peer_is_late` says
-whether a peer's queue has held work a peer could take at two ticks in a row while some
+there for ever. And a tick asks about more than its own queue: `late_peers` names
+the peers whose queues have held work another could take at two ticks in a row while some
 CPU is marked idle, and then an idle CPU is told, whose `try_steal` asks every queue. That
 covers a thread placed on the deaf CPU, which nobody else was told of, and one queued
 behind the thread that it runs. Two looks, because one meets work that is just being
-fetched. Any CPU that runs does this, so the re-poll of a sleeping one finds nothing
-that a tick does not find sooner; a thread that a deaf CPU has as its current is beyond
-everybody's reach. [[spec-sched-deaf]]; `scheduler.a_deaf_peer_keeps_no_kick`,
-`a_deaf_peers_thread_is_fetched`, `a_deaf_peers_backlog_is_fetched`,
-`nobody_comes_for_a_deaf_peers_own`.
+fetched. While any CPU runs a thread, the re-poll of a sleeping one finds nothing
+that a tick does not find sooner. [[spec-sched-deaf]];
+`scheduler.a_deaf_peer_keeps_no_kick`, `a_deaf_peers_thread_is_fetched`,
+`a_deaf_peers_backlog_is_fetched`, `nobody_comes_for_a_deaf_peers_own`.
+
+**When no idle CPU comes, a busy one takes the work** (S29-837). `help_late_peers` counts
+the ticks at which it told somebody of a thread that waits on a CPU marked idle
+(`CpuSched.unheard`). When each other idle one has been told, `take_over` moves all of that
+queue that is not pinned into this CPU's own. It inserts before it clears `on_cpu`, for a
+thread that is in no tree and on no CPU looks free to `thread_free`. It holds its own
+run-queue lock and only tries the peer's, as `sched()` does. An idle CPU with work queued gets
+no second thread. `scheduler.a_busy_cpu_takes_a_deaf_peers_thread`,
+`a_busy_cpu_takes_it_when_nobody_comes`.
+
+**`idle_in_wfi` has a second writer** (S29-837, S29-838). `steal_from`, when it empties the
+queue of a CPU that is marked idle, clears the mark: that CPU was told and has not come, and
+nothing more is placed there until it says itself that it is idle. The taker clears it in
+the hold of the peer's lock in which it unlinks the thread, and `sched_idle_park` sets it
+under the same lock behind its last look at its own queue. So a CPU parks unmarked
+only with an IPI on its way. [[spec-sched-rebalance]]'s `Fetch`, and `buggy_latemark`
+for the two steps apart. In the test phase nobody is told of placed work, and the mark stays.
+
+**What waits for the host all the same:** the thread that a deaf CPU has as its current; what
+is queued behind that while no idle CPU hears; and a sleeper on a CPU that comes late while
+no other is idle.
 
 Such a CPU serves its sleepers' deadlines late, and nobody else serves them. `came_late`
 is set when `timerwait_tick` meets a deadline more than `SCHED_LATE_NS` (2 ms) past, and
 holds until the next look at the deadlines: `cpu_rests` is false meanwhile, so the woken
-thread goes to an idle peer, and `balance_pull` takes nothing. Both are needed. With the
+thread goes to an idle peer, and `try_steal` passes over the peers that are marked idle.
+A busy peer's backlog it takes (S29-836;
+`scheduler.a_late_cpu_takes_a_busy_peers_backlog`). Both are needed. With the
 first alone the CPU goes idle and steals the thread back before the peer has come, which
 is what every kernel before did: a sleeper on a starved CPU stayed there and was late at
 each wake. If the peer does not come, the park is a starved one and ends after 4 ms, with
@@ -515,7 +537,8 @@ a half-initialized CPU that reaches the idle loop is worse than no CPU.
   before and no longer start,
   so the re-poll had found nothing that nobody announced
   (docs/TICKLESS-IDLE.md 9.10). What an IPI to a vCPU that the host has stalled
-  leaves lying is found by the tick of any CPU that runs, in two to eight ms.
+  leaves lying is found by the tick of any CPU that runs, and is with a CPU that
+  comes, or in the busy one's own queue, by as many ticks as there are CPUs.
 - **A CPU's idle time counts a park that is under way.** `idle_clock` is one
   word for the sum and the start, so a reader on another CPU meets no moment
   between two; `sched_cpu_idle_ns` never tells less than it told before, for the

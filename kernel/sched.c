@@ -515,7 +515,8 @@ static volatile u32 g_idle_place_rotate;
 //
 // One that comes late for a deadline does not take the sleeper. Its deadlines are its own
 // to serve, so a thread that stayed would sleep here again and be late again, for as long
-// as the host is slow to run this CPU. On another it is late once.
+// as the host is slow to run this CPU. On another it is late once. With no other CPU
+// idle it stays all the same.
 static bool cpu_rests(struct CpuSched *cs) {
     struct Thread *cur = current_thread();
     return cur && cur == cs->idle && !cs->came_late && !cpu_has_queued_work(cs);
@@ -1467,8 +1468,8 @@ static struct Thread *steal_from(struct CpuSched *peer, unsigned self, bool *con
     if (stolen) {
         __atomic_store_n(&stolen->on_cpu, true, __ATOMIC_RELAXED);
         // An idle CPU was told when this was placed on it, and has not come. It counts as
-        // idle again when it says so itself, as it does before each park: until then
-        // nothing more is placed on it. In the test phase nobody told it.
+        // idle again when it says so itself, as it does before each park, under this lock:
+        // until then nothing more is placed on it. In the test phase nobody told it.
         if (g_sched_notify_enabled && peer->idle_in_wfi && !cpu_has_queued_work(peer))
             peer->idle_in_wfi = false;
     }
@@ -3041,8 +3042,12 @@ void sched_idle_park(bool tickless) {
         if (__atomic_load_n(&cs->nctxt, __ATOMIC_RELAXED) == nctxt0) break;
     }
     // A peer that took a thread out of this queue has called this CPU not idle (steal_from).
-    // Before the last look at the peers' queues, as above before the first.
+    // Under the queue's lock, which that peer holds from the one to the other: else its word
+    // could follow this one, and this CPU sleep where nobody looks for it. Before the last
+    // look at the peers' queues, as above before the first.
+    spin_lock(&cs->lock);
     sched_set_idle_in_wfi(true);
+    spin_unlock(&cs->lock);
     // TI-4d work-conservation sample: we are committed to parking THIS CPU.
     // Our OWN non-idle tree is empty, so a positive sched_has_runnable_work()
     // here is a PEER's queued backlog this CPU is about to sleep through: in

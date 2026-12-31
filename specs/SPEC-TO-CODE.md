@@ -2963,21 +2963,24 @@ CPU's tick count stops advancing.
 A sibling of `sched_rebalance.tla`, whose fairness on `Dispatch` says that a kicked CPU comes. A
 virtual CPU that its host does not run does not. `docs/TICKLESS-IDLE.md` 9.12.
 
-- `where` ↔ the run tree that holds the one waiting thread; `N` once it runs.
+- `where` ↔ the run tree that holds the one waiting thread; `N` while it runs.
+- `marked` ↔ the peers' `idle_in_wfi`.
 - `told` ↔ `CpuSched.told` of the CPU that runs: `sched_notify_idle_peer` begins behind it.
-- `late` ↔ `CpuSched.late`: the last tick saw work in that peer's tree. The kernel keeps a bit for
+- `seen` ↔ `CpuSched.late`: the last tick saw work in that peer's tree. The kernel keeps a bit for
   each peer; the model has one thread and needs one.
-- `Tick` ↔ `sched_tick`'s tail, `peer_is_late(cs, cpu) || cpu_has_surplus_for_kick(cs, NULL)`.
-- `Come(p)` ↔ the told CPU's IPI, its `sched()` and `try_steal`.
+- `unheard` ↔ `CpuSched.unheard`.
+- `Tick` ↔ `sched_tick`'s tail, `!help_late_peers(cs, cpu) && cpu_has_surplus_for_kick(cs, NULL)`.
+  `Takes` ↔ `take_over`; `Emptied` ↔ `steal_from`, which clears the mark of an idle CPU whose
+  queue it empties.
+- `Come(p)` ↔ the told CPU's IPI, its `sched()` and `try_steal`; it marks itself again before it parks.
+- `Turn` ↔ the busy CPU's slice ends (`sched_slice.tla`). `Wake` ↔ `select_idle_target`, any choice.
 - `Deaf` ↔ the virtual CPUs that the host does not run; `Held` ↔ those of them whose current is a
-  thread, which are not marked idle.
+  thread, which are not marked idle and are not taken from.
 
-Bug classes: `sched_deaf_buggy_same_first.cfg` (each search begins at the neighbour) and
-`sched_deaf_buggy_own_only.cfg` (a tick asks about its own queue alone), both the kernel until
-2026-12-31, both violate `Fetched`.
-
-TLC: `sched_deaf.cfg` holds (59 distinct states, depth 6); `buggy_same_first` 45 states and
-`buggy_own_only` 81, `Fetched` violated in both.
+Bug classes: `buggy_same_first` (each search begins at the neighbour, `SoonTold`) and `buggy_own_only`
+(a tick asks about its own queue alone, `Fetched`), both the kernel until 2026-12-31;
+`buggy_nobody_takes` (`Fetched`), `buggy_takes_first` (`LastResort`) and `buggy_stays_marked`
+(`LeftAlone`), each one rule of S29-837 left out.
 
 ## sched_rebalance.tla — TI-4a (#304) spec; impl LANDED at TI-4c (#307)
 
@@ -3038,9 +3041,16 @@ regression). See `docs/TICKLESS-IDLE.md` §9 (TI-4) + ARCH §8.6 / §8.10 / §25
   coexists with stealable surplus (a guard-dropped mutant stays green). Its
   `~parked[i]` guard is: dropping it violates `ParkedImpliesRegistered` and, on
   its own, `RunningImpliesNotParked`.
+- `Fetch(i, b)` (added 2026-12-31) ↔ `steal_from` by an idle CPU's `try_steal` out of the queue of a
+  CPU that is marked idle and has not come: it unlinks the thread and clears `idle_in_wfi` in one hold
+  of `b`'s run-queue lock, and `sched_idle_park` sets the mark under that lock behind its last look at
+  its own queue. `pending[b]` implies that `b`'s park is lifted (the IPI), so `b` registers again
+  before it parks. UNFAIR and optional. A busy CPU's `take_over` is `sched_deaf.tla`'s.
 
 ### Bug class (executable counterexamples)
 
+- `sched_rebalance_buggy_latemark.cfg` (`BUGGY_LATE_MARK = TRUE`) ↔ the mark is cleared behind the
+  lock, `LateMark`: `b` has registered again and parked. `ParkedImpliesRegistered` VIOLATED.
 - `sched_rebalance_buggy_nokick.cfg` (`BUGGY_NO_KICK = TRUE`) ↔ `Overload`
   disabled = the TI-3 regression: a non-yielding producer's surplus strands
   forever while a peer idles. `EventuallyParallelized` (surplus ~> ¬surplus)

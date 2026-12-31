@@ -60,8 +60,19 @@ looks like, the 99th percentile is 0.04 and 0.13 ms instead of 11.3 and 14.0 (fo
 main, three of the branch, all alike). That is the first idle change's work: a thread that
 stays where it woke does not wait for the host to run another CPU.
 
-**Checked:** the suite on the Pi, 3,579 of 3,583 with four skips; the planted faults and the
-wake counts are in the commits behind this one. Not run: the Mac, the SMP gate, a board.
+**A review, and what it found in the cure** (0 P0, 0 P1, one P2, five P3). A CPU that came late
+took nothing from anybody, a busy peer's backlog included, which it had not given away
+(S29-836). And with one CPU idle, and that one deaf, nobody was left to be told: it was
+given each wake and kept it (S29-837, on main too). A busy CPU takes such a thread
+itself now, when each other idle one was told, and who does not come counts as idle no
+longer. That made a second writer for a mark which only its own CPU had written, and
+writing this down showed what was wrong with it: the mark was cleared behind the
+thread, so a taker that its host stops between the two could clear it on a CPU asleep
+(S29-838). Both write it under the queue's lock now, and the older model has the case.
+
+**Checked:** the suite on the Pi, 3,579 of 3,583 with four skips, and eleven planted faults, each
+red in its own test, all over the first cure. What came behind the review is in the
+commits that follow.
 
 ## 2026-12-31 -- corona: the kernel's four waiting changes on one line
 
