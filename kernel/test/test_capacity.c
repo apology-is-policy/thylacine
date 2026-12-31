@@ -86,7 +86,9 @@
 #include <thylacine/page.h>
 #include <thylacine/pagemap.h>
 #include <thylacine/proc.h>
+#include <thylacine/sched.h>
 #include <thylacine/syscall.h>
+#include <thylacine/thread.h>
 #include <thylacine/types.h>
 #include <thylacine/vma.h>
 
@@ -241,7 +243,7 @@ void test_detach_range_trims_left_right_middle(void) {
     struct Proc *p = mk();
     TEST_ASSERT(p != NULL, "proc_alloc");
     u32 vmas0 = count_vmas(p->as);
-    u32 pool0 = capacity_pool_charged();
+    u32 pool0 = test_pool_own();
 
     s64 r = reserve(p, 8 * P, PR_RW, 0);
     TEST_ASSERT(r > 0, "reserve 8 pages RW");
@@ -317,7 +319,7 @@ void test_detach_range_trims_left_right_middle(void) {
     TEST_EXPECT_EQ(detach(p, va, 8 * P), (s64)0, "detach the rest");
     TEST_EXPECT_EQ(count_vmas(p->as), vmas0, "no mappings");
     TEST_EXPECT_EQ(pages_of(p->as), 0u, "nothing charged");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the pool is back where it started");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "the pool is back where it started");
 
     drop(p);
     TEST_EXPECT_EQ(test_free_pages_settled(), free_before, "phys free back to baseline");
@@ -328,7 +330,7 @@ void test_detach_range_across_burrows_and_holes(void) {
     struct Proc *p = mk();
     TEST_ASSERT(p != NULL, "proc_alloc");
     u32 vmas0 = count_vmas(p->as);
-    u32 pool0 = capacity_pool_charged();
+    u32 pool0 = test_pool_own();
     const u64 X = HI_VA;
 
     // b1 [X, X+4P) | hole 2P | b2 [X+6P, X+10P) | hole 2P | b3 [X+12P, X+14P).
@@ -376,7 +378,7 @@ void test_detach_range_across_burrows_and_holes(void) {
     TEST_EXPECT_EQ(detach(p, X, 14 * P), (s64)0, "the rest");
     TEST_EXPECT_EQ(count_vmas(p->as), vmas0, "no mappings");
     TEST_EXPECT_EQ(pages_of(p->as), 0u, "nothing charged");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the pool is back");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "the pool is back");
     burrow_unref(b1);
     burrow_unref(b2);
     burrow_unref(b3);
@@ -389,7 +391,7 @@ void test_detach_range_refusals_change_nothing(void) {
     struct Proc *p = mk();
     TEST_ASSERT(p != NULL, "proc_alloc");
     u32 vmas0 = count_vmas(p->as);
-    u32 pool0 = capacity_pool_charged();
+    u32 pool0 = test_pool_own();
     const u64 X = HI_VA;
 
     // (a) A CODE alias: the I-42 pair's lifetime belongs to the JIT syscalls.
@@ -485,7 +487,7 @@ void test_detach_range_refusals_change_nothing(void) {
     TEST_EXPECT_EQ(pages_of(p->as), pages, "nothing released by any refusal");
 
     drop(p);                             // the CODE mapping goes with the Proc
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "every charge returned");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "every charge returned");
     TEST_EXPECT_EQ(test_free_pages_settled(), free_before, "phys free back to baseline");
 }
 
@@ -494,7 +496,7 @@ void test_detach_eager_pages_go_with_the_last_piece(void) {
     struct Proc *p = mk();
     TEST_ASSERT(p != NULL, "proc_alloc");
     u32 vmas0 = count_vmas(p->as);
-    u32 pool0 = capacity_pool_charged();
+    u32 pool0 = test_pool_own();
 
     s64 r = sys_burrow_attach_for_proc(p, 4 * P);
     TEST_ASSERT(r > 0, "eager attach 4 pages");
@@ -510,7 +512,7 @@ void test_detach_eager_pages_go_with_the_last_piece(void) {
     TEST_EXPECT_EQ(detach(p, va + 3 * P, P), (s64)0, "the last piece goes");
     TEST_EXPECT_EQ(count_vmas(p->as), vmas0, "no mappings");
     TEST_EXPECT_EQ(pages_of(p->as), 0u, "the region's charge refunded with its last mapping");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the pool is back");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "the pool is back");
 
     drop(p);
     TEST_EXPECT_EQ(test_free_pages_settled(), free_before, "phys free back to baseline");
@@ -521,7 +523,7 @@ void test_detach_lazy_over_256mib_detaches(void) {
     struct Proc *p = mk();
     TEST_ASSERT(p != NULL, "proc_alloc");
     u32 vmas0 = count_vmas(p->as);
-    u32 pool0 = capacity_pool_charged();
+    u32 pool0 = test_pool_own();
 
     // 512 MiB = 131072 slots: a depth-2 map (root + leaves).
     s64 r = sys_burrow_attach_lazy_for_proc(p, MIB(512));
@@ -546,7 +548,7 @@ void test_detach_lazy_over_256mib_detaches(void) {
     TEST_EXPECT_EQ(munmap_range(p, va, MIB(512)), (s64)0, "munmap 512 MiB");
     TEST_EXPECT_EQ(count_vmas(p->as), vmas0, "no mappings");
     TEST_EXPECT_EQ(pages_of(p->as), 0u, "nothing charged");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the pool is back");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "the pool is back");
 
     drop(p);
     TEST_EXPECT_EQ(test_free_pages_settled(), free_before, "phys free back to baseline");
@@ -557,7 +559,7 @@ void test_detach_four_gib_reservation_round_trips(void) {
     struct Proc *p = mk();
     TEST_ASSERT(p != NULL, "proc_alloc");
     u32 vmas0 = count_vmas(p->as);
-    u32 pool0 = capacity_pool_charged();
+    u32 pool0 = test_pool_own();
 
     s64 r = reserve(p, GIB(4), PR_RW, 0);
     TEST_ASSERT(r > 0, "reserve 4 GiB RW");
@@ -605,7 +607,7 @@ void test_detach_four_gib_reservation_round_trips(void) {
     TEST_EXPECT_EQ(detach(p, va, GIB(4)), (s64)0, "the rest");
     TEST_EXPECT_EQ(count_vmas(p->as), vmas0, "no mappings");
     TEST_EXPECT_EQ(pages_of(p->as), 0u, "nothing charged");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the pool is back");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "the pool is back");
 
     drop(p);
     TEST_EXPECT_EQ(test_free_pages_settled(), free_before, "phys free back to baseline");
@@ -620,7 +622,7 @@ void test_capacity_window_sized_reservation_releases_in_bounded_steps(void) {
     struct Proc *p = mk();
     TEST_ASSERT(p != NULL, "proc_alloc");
     u32 vmas0 = count_vmas(p->as);
-    u32 pool0 = capacity_pool_charged();
+    u32 pool0 = test_pool_own();
 
     // The whole window: 2^34 slots, a depth-4 map. A reservation is free, so a
     // program may hold this; its release must cost what was TOUCHED.
@@ -644,7 +646,7 @@ void test_capacity_window_sized_reservation_releases_in_bounded_steps(void) {
     TEST_ASSERT(steps <= 3u * 2u * 4u * 512u, "and visited present nodes only, never the range");
     TEST_EXPECT_EQ(count_vmas(p->as), vmas0, "no mappings");
     TEST_EXPECT_EQ(pages_of(p->as), 0u, "nothing charged");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the pool is back");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "the pool is back");
 
     drop(p);
     TEST_EXPECT_EQ(test_free_pages_settled(), free_before, "phys free back to baseline");
@@ -655,7 +657,7 @@ void test_capacity_replace_window_releases_orphans(void) {
     struct Proc *p = mk();
     TEST_ASSERT(p != NULL, "proc_alloc");
     u32 vmas0 = count_vmas(p->as);
-    u32 pool0 = capacity_pool_charged();
+    u32 pool0 = test_pool_own();
 
     s64 r = reserve(p, 8 * P, PR_RW, 0);
     TEST_ASSERT(r > 0, "reserve 8 pages RW");
@@ -693,7 +695,7 @@ void test_capacity_replace_window_releases_orphans(void) {
     TEST_EXPECT_EQ(detach(p, va, 8 * P), (s64)0, "the rest");
     TEST_EXPECT_EQ(count_vmas(p->as), vmas0, "no mappings");
     TEST_EXPECT_EQ(pages_of(p->as), 0u, "nothing charged");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the pool is back");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "the pool is back");
 
     drop(p);
     TEST_EXPECT_EQ(test_free_pages_settled(), free_before, "phys free back to baseline");
@@ -703,7 +705,7 @@ void test_capacity_pagemap_nodes_charged_and_reclaimed(void) {
     u64 free_before = test_free_pages_settled();
     struct Proc *p = mk();
     TEST_ASSERT(p != NULL, "proc_alloc");
-    u32 pool0 = capacity_pool_charged();
+    u32 pool0 = test_pool_own();
 
     // 1 GiB = 2^18 slots = 512^2: depth 2. Untouched, it holds no node at all.
     s64 r = reserve(p, GIB(1), PR_RW, 0);
@@ -741,9 +743,80 @@ void test_capacity_pagemap_nodes_charged_and_reclaimed(void) {
 
     TEST_EXPECT_EQ(detach(p, va, GIB(1)), (s64)0, "detach");
     TEST_EXPECT_EQ(pages_of(p->as), 0u, "nothing charged");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the pool is back");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "the pool is back");
     drop(p);
     TEST_EXPECT_EQ(test_free_pages_settled(), free_before, "phys free back to baseline");
+}
+
+// What test_pool_own counts, for the tests that compare with it: a page that another thread takes is not in
+// it, and the same page is once this thread gives it back.
+static struct page *volatile g_others_page;
+static volatile bool g_other_exited;
+static volatile bool g_other_helps;
+static void other_takes_a_page(void) {
+    if (g_other_helps) test_pool_helps();
+    g_others_page = alloc_user_pages(0, 0, false);
+    test_kthread_park_terminal(&g_other_exited);
+}
+void test_capacity_a_threads_own_steps(void) {
+    u32 pool0[2], others[2], more[2], less[2], beside[2];
+    bool had[2];
+    for (u32 helps = 0; helps < 2u; helps++) {
+        g_others_page = NULL;
+        g_other_exited = false;
+        g_other_helps = helps != 0u;
+        test_pool_leave(~0u);           // both rounds begin with nobody who helps
+        pool0[helps] = test_pool_own();
+        struct Thread *t = test_kthread_create(other_takes_a_page);
+        TEST_ASSERT(t != NULL, "a thread");
+        ready(t);
+        const bool gone = test_kthread_join_free(t, &g_other_exited);
+        beside[helps] = capacity_pool_beside_for_test();
+        others[helps] = test_pool_own();
+        struct page *const own = alloc_user_pages(0, 0, false);
+        more[helps] = test_pool_own();
+        if (own) free_pages(own, 0);
+        if (g_others_page) free_pages(g_others_page, 0);
+        less[helps] = test_pool_own();
+        had[helps] = gone && g_others_page && own;
+    }
+    TEST_ASSERT(had[0] && had[1], "premise: two pages, one of them another thread's");
+    TEST_ASSERT(beside[0] > 0u, "premise: that moved the pool");
+    TEST_EXPECT_EQ(others[0], pool0[0], "a page that another thread took is counted as this one's");
+    TEST_EXPECT_EQ(more[0], pool0[0] + 1u, "this one's own is not");
+    TEST_EXPECT_EQ(less[0], pool0[0] - 1u, "it gave back both, and took one");
+    TEST_EXPECT_EQ(others[1], pool0[1] + 1u, "a page of a thread that works for the test is not counted");
+    TEST_EXPECT_EQ(more[1], pool0[1] + 2u, "nor this one's own beside it");
+    TEST_EXPECT_EQ(less[1], pool0[1], "and both are back");
+}
+
+// A thread's pages come back by whoever runs next where it ended. They count for the thread that took them.
+static bool given_back_for(const struct Thread *t) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    capacity_pool_thread_freed_for_test(t);
+    capacity_uncharge(1);
+    capacity_pool_thread_freed_for_test(NULL);
+    spin_unlock_irqrestore(NULL, s);
+    return capacity_charge(1, false);
+}
+void test_capacity_an_ended_threads_pages(void) {
+    test_pool_leave(~0u);
+    const u32 pool0 = test_pool_own();
+    g_other_exited = g_other_helps = false;
+    g_others_page = NULL;
+    struct Thread *t = test_kthread_create(other_takes_a_page);
+    TEST_ASSERT(t != NULL, "a thread");
+    const bool first = given_back_for(t);       // one page back and one taken
+    const u32 mine = test_pool_own();
+    const bool again = given_back_for(t);       // it has ended: this is another thread at its address
+    const u32 anothers = test_pool_own(), beside = capacity_pool_beside_for_test();
+    ready(t);
+    const bool gone = test_kthread_join_free(t, &g_other_exited);
+    if (g_others_page) free_pages(g_others_page, 0);
+    TEST_ASSERT(first && again && gone, "premise: there is room for a page, and the thread ends");
+    TEST_EXPECT_EQ(mine, pool0, "a page of a thread made here, given back, is not counted");
+    TEST_EXPECT_EQ(anothers, pool0 + 1u, "a page of a thread that somebody else made is");
+    TEST_ASSERT(beside > 0u, "and nobody is told that another moved the pool");
 }
 
 #define CAPACITY_BOOT_PAGES 2048ull    // 8 MiB: more than the kernel takes before the first Proc
@@ -789,15 +862,15 @@ void test_capacity_pool_refuses_users_keeps_tcb(void) {
     S->principal_id = PRINCIPAL_SYSTEM;  // the TCB; A is a user
     TEST_ASSERT(proc_resource_exempt(S) && !proc_resource_exempt(A), "S exempt, A not");
 
-    const u32 pool  = capacity_pool_pages();
-    const u32 pool0 = capacity_pool_charged();
+    const u32 pool0 = test_pool_own();
+    const u32 room  = test_pool_room(), full = pool0 + room;
     const u32 K     = 64u;
-    TEST_ASSERT(pool0 + K < pool, "the pool has room to park (else the machine is already saturated)");
+    TEST_ASSERT(K < room, "the pool has room to park (else the machine is already saturated)");
 
     // The pool is parked down to K pages of room by accounting alone.
-    const u32 park = pool - pool0 - K;
+    const u32 park = room - K;
     capacity_pool_park_for_test(park);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool - K, "K pages left machine-wide");
+    TEST_EXPECT_EQ(test_pool_own(), full - K, "K pages left machine-wide");
 
     // A, far below its own budget, is refused at exactly K: the first touch
     // takes its page, the map's one node and the three tables of a fresh path;
@@ -816,7 +889,7 @@ void test_capacity_pool_refuses_users_keeps_tcb(void) {
     TEST_EXPECT_EQ(tables_of(A->as), 3u, "three of them tables");
     TEST_ASSERT(count_of(A->as) < __atomic_load_n(&A->as->page_budget, __ATOMIC_ACQUIRE) / 64u,
                 "refused far below A's own budget: the bound was the pool");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool, "the pool is full");
+    TEST_EXPECT_EQ(test_pool_own(), full, "the pool is full");
     TEST_ASSERT(pte_of(A->as->pgtable_root, va + (u64)n * P) == 0, "the refused touch installed nothing");
     struct Vma *av = vma_lookup(A, va);
     TEST_ASSERT(av != NULL, "A's mapping");
@@ -826,16 +899,16 @@ void test_capacity_pool_refuses_users_keeps_tcb(void) {
     s64 rs = reserve(S, P, PR_RW, 0);
     TEST_ASSERT(rs > 0, "S reserves a page");
     TEST_EXPECT_EQ((int)fault(S, (u64)rs, true), (int)FAULT_HANDLED, "S's touch is served past the pool");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool + 4u, "counted, not refused: a page and three tables");
+    TEST_EXPECT_EQ(test_pool_own(), full + 4u, "counted, not refused: a page and three tables");
 
     // Everything returns.
     TEST_EXPECT_EQ(detach(S, (u64)rs, P), (s64)0, "S detaches");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool, "S's four pages back");
+    TEST_EXPECT_EQ(test_pool_own(), full, "S's four pages back");
     TEST_EXPECT_EQ(detach(A, va, MIB(1)), (s64)0, "A detaches");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool - K, "A's K back");
+    TEST_EXPECT_EQ(test_pool_own(), full - K, "A's K back");
     TEST_EXPECT_EQ(count_of(A->as), 0u, "A holds nothing");
     capacity_pool_unpark_for_test(park);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the park back");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "the park back");
 
     // With room again A is served: the bound is the pool, not A's history.
     r = reserve(A, P, PR_RW, 0);
@@ -845,13 +918,13 @@ void test_capacity_pool_refuses_users_keeps_tcb(void) {
 
     drop(A);
     drop(S);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the pool is back");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "the pool is back");
     TEST_EXPECT_EQ(test_free_pages_settled(), free_before, "phys free back to baseline");
 }
 
 void test_capacity_fork_clone_charges_pages_and_nodes(void) {
     u64 free_before = test_free_pages_settled();
-    u32 pool0 = capacity_pool_charged();
+    u32 pool0 = test_pool_own();
     struct Proc *p = mk();
     TEST_ASSERT(p != NULL, "proc_alloc");
 
@@ -874,12 +947,12 @@ void test_capacity_fork_clone_charges_pages_and_nodes(void) {
     // the child's own takes refund both -- so both are charged, or the child
     // refunds what it never paid and walks the pool below what is held.
     TEST_EXPECT_EQ(tables_of(p->as), 6u, "the parent's tables: an L1, two L2s, three L3s");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + 14u, "the pool: pages, nodes and tables, once each");
+    TEST_EXPECT_EQ(test_pool_own(), pool0 + 14u, "the pool: pages, nodes and tables, once each");
     struct AddrSpace *child = addrspace_clone(p->as, false);
     TEST_ASSERT(child != NULL, "the clone");
     TEST_EXPECT_EQ(pages_of(child), 8u, "the child is charged the mirror's pages AND nodes");
     TEST_EXPECT_EQ(tables_of(p->as), 6u, "the parent's tables stay linked across the fork (audit F9), empty until it re-faults");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + 19u,
+    TEST_EXPECT_EQ(test_pool_own(), pool0 + 19u,
                    "the pool: the parent's 3 pages + 5 nodes + 6 tables, the child's 5 mirrored nodes");
 
     // Detaching M1 in the child refunds exactly M1's footprint: M2's stays on
@@ -891,19 +964,19 @@ void test_capacity_fork_clone_charges_pages_and_nodes(void) {
     vma_dead_finish(&dead);
     TEST_EXPECT_EQ(rc, 0, "the child detaches M1");
     TEST_EXPECT_EQ(pages_of(child), 3u, "M2's page and its two nodes remain on the child");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + 16u, "the pool: the parent's 14 + the child's 2 remaining mirror nodes");
+    TEST_EXPECT_EQ(test_pool_own(), pool0 + 16u, "the pool: the parent's 14 + the child's 2 remaining mirror nodes");
     TEST_EXPECT_EQ(pages_of(p->as), 8u, "the parent is untouched");
 
     addrspace_unref(child);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + 14u, "the child's death returns the rest; the parent's tables are still its own");
+    TEST_EXPECT_EQ(test_pool_own(), pool0 + 14u, "the child's death returns the rest; the parent's tables are still its own");
     drop(p);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the pool is back");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "the pool is back");
     TEST_EXPECT_EQ(test_free_pages_settled(), free_before, "phys free back to baseline");
 }
 
 void test_capacity_death_returns_charges_to_pool(void) {
     u64 free_before = test_free_pages_settled();
-    u32 pool0 = capacity_pool_charged();
+    u32 pool0 = test_pool_own();
     struct Proc *p = mk();
     TEST_ASSERT(p != NULL, "proc_alloc");
 
@@ -919,10 +992,10 @@ void test_capacity_death_returns_charges_to_pool(void) {
     TEST_EXPECT_EQ((int)fault(p, (u64)big, true), (int)FAULT_HANDLED, "touch it once: a page + 2 nodes");
     TEST_EXPECT_EQ(pages_of(p->as), 9u, "4 + 2 + 3 charged");
     TEST_EXPECT_EQ(tables_of(p->as), 3u, "one path of tables under all of it");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + 12u, "all of it on the pool, tables included");
+    TEST_EXPECT_EQ(test_pool_own(), pool0 + 12u, "all of it on the pool, tables included");
 
     drop(p);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "a dead address space returns its charges");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "a dead address space returns its charges");
     TEST_EXPECT_EQ(test_free_pages_settled(), free_before, "and its pages");
 }
 
@@ -932,7 +1005,7 @@ void test_capacity_death_returns_charges_to_pool(void) {
 
 void test_capacity_page_tables_charged_and_reclaimed(void) {
     u64 free_before = test_free_pages_settled();
-    u32 pool0 = capacity_pool_charged();
+    u32 pool0 = test_pool_own();
     struct Proc *p = mk();
     TEST_ASSERT(p != NULL, "proc_alloc");
     TEST_EXPECT_EQ(tables_of(p->as), 0u, "a fresh space holds no table");
@@ -951,19 +1024,19 @@ void test_capacity_page_tables_charged_and_reclaimed(void) {
     TEST_EXPECT_EQ(tables_of(p->as), 3u, "L1 + L2 + L3");
     TEST_EXPECT_EQ(pages_of(p->as), 4u, "1 page + 3 nodes");
     TEST_EXPECT_EQ(count_of(p->as), 7u, "page_count carries the tables");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + 7u, "the pool counts all seven");
+    TEST_EXPECT_EQ(test_pool_own(), pool0 + 7u, "the pool counts all seven");
 
     // The next 2 MiB region shares the L2: one more L3 (and one more leaf node).
     TEST_EXPECT_EQ((int)fault(p, X + MIB(2), true), (int)FAULT_HANDLED, "touch X + 2 MiB");
     TEST_EXPECT_EQ(tables_of(p->as), 4u, "+1 L3");
     TEST_EXPECT_EQ(pages_of(p->as), 6u, "+1 page +1 leaf");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + 10u, "the pool follows");
+    TEST_EXPECT_EQ(test_pool_own(), pool0 + 10u, "the pool follows");
 
     // The next GiB needs its own L2 and L3 (and a mid node and a leaf).
     TEST_EXPECT_EQ((int)fault(p, X + GIB(1), true), (int)FAULT_HANDLED, "touch X + 1 GiB");
     TEST_EXPECT_EQ(tables_of(p->as), 6u, "+1 L2 +1 L3");
     TEST_EXPECT_EQ(pages_of(p->as), 9u, "+1 page +2 nodes");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + 15u, "the pool follows");
+    TEST_EXPECT_EQ(test_pool_own(), pool0 + 15u, "the pool follows");
 
     // A decommit that empties an L3 reclaims it; its L2 stays while a sibling
     // L3 lives under it.
@@ -976,13 +1049,13 @@ void test_capacity_page_tables_charged_and_reclaimed(void) {
     TEST_EXPECT_EQ(sys_burrow_decommit_for_proc(p, X + GIB(1), P), (s64)0, "decommit X + 1 GiB");
     TEST_EXPECT_EQ(tables_of(p->as), 3u, "L3 and L2 reclaimed");
     TEST_EXPECT_EQ(pages_of(p->as), 4u, "-1 page -2 nodes");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + 7u, "the pool: back to the first touch");
+    TEST_EXPECT_EQ(test_pool_own(), pool0 + 7u, "the pool: back to the first touch");
 
     // The last page: L3, L2 and L1 all go, and the L0 entry is unlinked.
     TEST_EXPECT_EQ(sys_burrow_decommit_for_proc(p, X, P), (s64)0, "decommit X");
     TEST_EXPECT_EQ(tables_of(p->as), 0u, "every table reclaimed");
     TEST_EXPECT_EQ(count_of(p->as), 0u, "nothing charged");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the pool is back");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "the pool is back");
     const u64 *l0 = (const u64 *)pa_to_kva(p->as->pgtable_root);
     TEST_EXPECT_EQ(l0[(X >> 39) & 0x1ff], 0ull, "the L1 is unlinked from the L0");
 
@@ -995,7 +1068,7 @@ void test_capacity_page_tables_charged_and_reclaimed(void) {
     TEST_EXPECT_EQ(detach(p, X, GIB(4)), (s64)0, "detach the map");
     TEST_EXPECT_EQ(tables_of(p->as), 0u, "the range form reclaims too");
     TEST_EXPECT_EQ(count_of(p->as), 0u, "nothing charged");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the pool is back");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "the pool is back");
     drop(p);
     TEST_EXPECT_EQ(test_free_pages_settled(), free_before, "phys free back to baseline");
 }
@@ -1009,14 +1082,14 @@ void test_capacity_memory_bomb_leaves_the_reserve(void) {
     struct Proc *S = mk();
     TEST_ASSERT(A && S, "two Procs");
     S->principal_id = PRINCIPAL_SYSTEM;
-    const u32 pool  = capacity_pool_pages();
-    const u32 pool0 = capacity_pool_charged();
+    const u32 pool0 = test_pool_own();
+    const u32 room  = test_pool_room(), full = pool0 + room;
     const u32 K     = 64u;
-    TEST_ASSERT(pool0 + K < pool, "the pool has room to park");
-    const u32 park = pool - pool0 - K;
-    const u32 base = pool - K;
+    TEST_ASSERT(K < room, "the pool has room to park");
+    const u32 park = room - K;
+    const u32 base = full - K;
     capacity_pool_park_for_test(park);
-    TEST_EXPECT_EQ(capacity_pool_charged(), base, "K pages of room");
+    TEST_EXPECT_EQ(test_pool_own(), base, "K pages of room");
 
     // The round-1 attack: one page per 2 MiB of a large reservation. Each
     // touch costs a page, a leaf node and an L3 table (the first an L1, an L2
@@ -1040,7 +1113,7 @@ void test_capacity_memory_bomb_leaves_the_reserve(void) {
     TEST_EXPECT_EQ(count_of(A->as), 3u * n + 3u, "everything A caused to exist is on A");
     TEST_EXPECT_EQ(tables_of(A->as), n + 2u, "an L3 per touch, plus the L1 and the L2");
     TEST_EXPECT_EQ(pages_of(A->as), 2u * n + 1u, "a page and a leaf per touch, plus the root");
-    TEST_ASSERT(pool - capacity_pool_charged() < 3u, "refused within one touch's cost of the pool");
+    TEST_ASSERT(full - test_pool_own() < 3u, "refused within one touch's cost of the pool");
     TEST_ASSERT(free_loop - test_free_pages_settled() <= (u64)K, "A's physical footprint is bounded by its room");
 
     // The TCB keeps allocating from the reserve.
@@ -1056,7 +1129,7 @@ void test_capacity_memory_bomb_leaves_the_reserve(void) {
     TEST_EXPECT_EQ(sys_burrow_decommit_for_proc(A, va, MIB(512)), (s64)0, "A decommits the lot");
     TEST_EXPECT_EQ(count_of(A->as), 0u, "A holds nothing");
     TEST_EXPECT_EQ(tables_of(A->as), 0u, "every table reclaimed");
-    TEST_EXPECT_EQ(capacity_pool_charged(), base, "the pool is back at the park");
+    TEST_EXPECT_EQ(test_pool_own(), base, "the pool is back at the park");
     u32 n2 = 0;
     for (u64 i = 0; i < 256; i++) {
         if (fault(A, va + i * MIB(2), true) != FAULT_HANDLED) break;
@@ -1069,7 +1142,7 @@ void test_capacity_memory_bomb_leaves_the_reserve(void) {
     capacity_pool_unpark_for_test(park);
     drop(A);
     drop(S);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the pool is back");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "the pool is back");
     TEST_EXPECT_EQ(test_free_pages_settled(), free_before, "phys free back to baseline");
 }
 
@@ -1078,7 +1151,7 @@ void test_capacity_fork_costs_the_pool_only_its_nodes(void) {
     // earlier exec tests left cached and move the refusal point.
     (void)image_cache_evict_idle_for_test();
     u64 free_before = test_free_pages_settled();
-    u32 pool0 = capacity_pool_charged();
+    u32 pool0 = test_pool_own();
     struct Proc *p = mk();
     TEST_ASSERT(p != NULL, "proc_alloc");
 
@@ -1090,32 +1163,31 @@ void test_capacity_fork_costs_the_pool_only_its_nodes(void) {
         TEST_EXPECT_EQ((int)fault(p, (u64)r + i * P, true), (int)FAULT_HANDLED, "touch 8");
     TEST_EXPECT_EQ(pages_of(p->as), 10u, "8 pages + root + leaf");
     TEST_EXPECT_EQ(tables_of(p->as), 3u, "L1 + L2 + L3");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + 13u, "the pool counts each once");
+    TEST_EXPECT_EQ(test_pool_own(), pool0 + 13u, "the pool counts each once");
 
     // Park the pool so the room left is LESS than the parent's resident set.
     // A pool that charged the fork the pages it shares would refuse it here
     // while free memory exists (the round-1 audit's F5); the physical pool
     // pays only the node mirror, which fits.
-    const u32 pool = capacity_pool_pages();
-    u32 cur = capacity_pool_charged();
-    TEST_ASSERT(cur + 4u < pool, "room to park");
-    const u32 park = pool - cur - 4u;
+    const u32 mine = test_pool_own(), room = test_pool_room(), full = mine + room;
+    TEST_ASSERT(4u < room, "room to park");
+    const u32 park = room - 4u;
     capacity_pool_park_for_test(park);
     struct AddrSpace *child = addrspace_clone(p->as, false);
     TEST_ASSERT(child != NULL, "the fork is served with room for four pages, not eight");
     TEST_EXPECT_EQ(pages_of(child), 10u, "the child COUNTS every page it maps (the holder reading)");
     TEST_EXPECT_EQ(tables_of(child), 0u, "and holds no table yet");
     TEST_EXPECT_EQ(tables_of(p->as), 3u, "the parent's tables stay linked across the fork (audit F9)");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool - 4u + 2u,
+    TEST_EXPECT_EQ(test_pool_own(), full - 4u + 2u,
                    "the pool: two mirrored nodes in, no page, no table out");
     capacity_pool_unpark_for_test(park);
 
     // The child's death returns its nodes; the shared pages stay with the parent.
     addrspace_unref(child);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0 + 13u, "the pool: the parent's pages, nodes and tables alone");
+    TEST_EXPECT_EQ(test_pool_own(), pool0 + 13u, "the pool: the parent's pages, nodes and tables alone");
     TEST_EXPECT_EQ(pages_of(p->as), 10u, "the parent is untouched");
     TEST_EXPECT_EQ(detach(p, (u64)r, GIB(1)), (s64)0, "detach");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the pool is back");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "the pool is back");
     drop(p);
     TEST_EXPECT_EQ(test_free_pages_settled(), free_before, "phys free back to baseline");
 }
@@ -1165,25 +1237,25 @@ void test_vma_range_is_mapped(void) {
 // Kernel memory a sleeping call holds: whole pages on the pool, back at kfree.
 void test_capacity_kmalloc_user_is_the_pools(void) {
     (void)image_cache_evict_idle_for_test();
-    const u32 pool0 = capacity_pool_charged();
+    const u32 pool0 = test_pool_own();
     static const struct { u64 n; u32 pages; } want[] = {
         { 1, 1 }, { PAGE_SIZE, 1 }, { PAGE_SIZE + 1, 2 }, { 5 * PAGE_SIZE, 8 },
     };
     for (u32 i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
         void *m = kmalloc_user(want[i].n, 0, false);
         TEST_ASSERT(m != NULL, "a block");
-        u32 held = capacity_pool_charged() - pool0;
+        u32 held = test_pool_own() - pool0;
         kfree(m);
         TEST_EXPECT_EQ(held, want[i].pages, "is charged by its real size");
-        TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "and returned by kfree");
+        TEST_EXPECT_EQ(test_pool_own(), pool0, "and returned by kfree");
     }
     TEST_ASSERT(kmalloc_user(0, 0, false) == NULL, "nothing is no block");
     TEST_ASSERT(kmalloc_user(~(size_t)0, 0, false) == NULL, "nor is what wraps");
 
-    const u32 room = capacity_pool_pages() - pool0 - 1u;
+    const u32 room = test_pool_room() - 1u;
     capacity_pool_park_for_test(room);
     void *two   = kmalloc_user(PAGE_SIZE + 1, 0, false);
-    u32   after = capacity_pool_charged();
+    u32   after = test_pool_own();
     void *one   = kmalloc_user(PAGE_SIZE, 0, false);
     void *tcb   = kmalloc_user(PAGE_SIZE + 1, 0, true);
     kfree(two);
@@ -1194,7 +1266,7 @@ void test_capacity_kmalloc_user_is_the_pools(void) {
     TEST_EXPECT_EQ(after, pool0 + room, "with nothing charged");
     TEST_ASSERT(one != NULL, "one is given");
     TEST_ASSERT(tcb != NULL, "and the TCB is not refused");
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool0, "the pool is back");
+    TEST_EXPECT_EQ(test_pool_own(), pool0, "the pool is back");
 }
 
 // The same memory counted on the Proc whose call holds it (I-32): at most its page
@@ -1204,15 +1276,15 @@ void test_capacity_call_pages_are_the_procs(void) {
     TEST_ASSERT(p != NULL, "proc_alloc");
     p->principal_id = 0x1234u;
     (void)image_cache_evict_idle_for_test();
-    const u32 pool0 = capacity_pool_charged(), whole = p->page_budget;
+    const u32 pool0 = test_pool_own(), whole = p->page_budget;
     p->page_budget = 8;
     const bool memory = addrspace_charge_pages(p->as, 8, false);
     void *all  = proc_call_alloc(p, 5 * PAGE_SIZE);
-    const u32 c_all = p->call_pages, p_all = capacity_pool_charged() - pool0;
+    const u32 c_all = p->call_pages, p_all = test_pool_own() - pool0;
     void *more = proc_call_alloc(p, 1);
-    const u32 c_more = p->call_pages, p_more = capacity_pool_charged() - pool0;
+    const u32 c_more = p->call_pages, p_more = test_pool_own() - pool0;
     proc_call_free(p, all, 5 * PAGE_SIZE);
-    const u32 c_back = p->call_pages, p_back = capacity_pool_charged() - pool0;
+    const u32 c_back = p->call_pages, p_back = test_pool_own() - pool0;
     void *a = proc_call_alloc(p, 4 * PAGE_SIZE), *b = proc_call_alloc(p, 3 * PAGE_SIZE);
     void *c = proc_call_alloc(p, PAGE_SIZE);
     const u32 c_two = p->call_pages;
@@ -1229,7 +1301,7 @@ void test_capacity_call_pages_are_the_procs(void) {
     void *none = proc_call_alloc(p, 0), *wrap = proc_call_alloc(p, ~(size_t)0);
     if (memory) addrspace_uncharge_pages(p->as, 8);
 
-    const u32 room = capacity_pool_pages() - pool0;
+    const u32 room = test_pool_room();
     capacity_pool_park_for_test(room);
     void *full = proc_call_alloc(p, 1);
     const u32 c_full = p->call_pages;
@@ -1240,7 +1312,7 @@ void test_capacity_call_pages_are_the_procs(void) {
     proc_call_free(p, tcb, 9 * PAGE_SIZE);
     p->principal_id = 0x1234u;
     p->page_budget  = whole;
-    const u32 end = p->call_pages, pool1 = capacity_pool_charged();
+    const u32 end = p->call_pages, pool1 = test_pool_own();
     drop(p);
 
     TEST_ASSERT(memory, "its own memory is used up, and");
@@ -1271,20 +1343,20 @@ void test_capacity_a_stage_is_the_budgets_then_the_pools(void) {
     (void)image_cache_evict_idle_for_test();
     capacity_reclaim_only_for_test(stage_reclaim);
     g_stage_asked = 0;
-    const u32 pool0 = capacity_pool_charged();
+    const u32 pool0 = test_pool_own();
     void *one = proc_stage_alloc(p, 1000), *three = proc_stage_alloc(p, 3 * PAGE_SIZE);
     const u64 b_two = p->bounce_bytes;
-    const u32 c_two = p->call_pages, p_two = capacity_pool_charged();
+    const u32 c_two = p->call_pages, p_two = test_pool_own();
     // One page of the budget is left, and the next block is of two.
     p->bounce_bytes += PROC_BOUNCE_MAX - PAGE_SIZE - b_two;
     void *past = proc_stage_alloc(p, PAGE_SIZE + 1u);
-    const u32 c_past = p->call_pages, p_past = capacity_pool_charged();
+    const u32 c_past = p->call_pages, p_past = test_pool_own();
     void *last = proc_stage_alloc(p, 1);
     const u64 b_last = p->bounce_bytes;
     p->bounce_bytes -= PROC_BOUNCE_MAX - PAGE_SIZE - b_two;
     proc_stage_free(p, one, 1000);
     proc_stage_free(p, past, PAGE_SIZE + 1u);
-    const u32 c_back = p->call_pages, p_back = capacity_pool_charged();
+    const u32 c_back = p->call_pages, p_back = test_pool_own();
     const u64 b_back = p->bounce_bytes;
     proc_stage_free(p, three, 3 * PAGE_SIZE);
     proc_stage_free(p, last, 1);
@@ -1296,7 +1368,7 @@ void test_capacity_a_stage_is_the_budgets_then_the_pools(void) {
     const bool fired = kmem_cache_test_refused();
     const u64 b_dry = p->bounce_bytes;
 
-    const u32 room = capacity_pool_pages() - pool0;
+    const u32 room = test_pool_room();
     capacity_pool_park_for_test(room);
     p->bounce_bytes = PROC_BOUNCE_MAX;
     void *full_try = proc_stage_try(p, 1);
@@ -1313,7 +1385,7 @@ void test_capacity_a_stage_is_the_budgets_then_the_pools(void) {
     const u32 c_try = p->call_pages;
     proc_stage_free(p, pool_try, 1);
     p->bounce_bytes = 0;
-    const u32 end = p->call_pages, pool1 = capacity_pool_charged();
+    const u32 end = p->call_pages, pool1 = test_pool_own();
     capacity_reclaim_restore_for_test();
     drop(p);
 

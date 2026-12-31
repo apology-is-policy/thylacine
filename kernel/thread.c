@@ -65,6 +65,7 @@ VISIBLE_IF_KERNEL_TESTS volatile u64              g_thread_switch_test_window_ns
 volatile int              g_thread_reap_watch_pid;
 volatile u32              g_thread_reap_pool_found;
 volatile u32              g_thread_reap_pool_at_unlink;
+struct Thread *volatile   g_thread_reap_by;             // and who freed it
 #endif
 u64 thread_free_oncpu_waits(void) {
     return __atomic_load_n(&g_thread_free_oncpu_waits, __ATOMIC_RELAXED);
@@ -604,6 +605,16 @@ struct Thread *thread_create_bootcpu_idle(void (*entry)(void), void *stack_top) 
 _Static_assert(sizeof(struct Thread) <= PAGE_SIZE, "a thread's slot is charged as one page");
 _Static_assert(THREAD_POOL_PAGES <= 255, "Thread.pool_pages is a u8");
 
+// Tests count the pool by who took a page, and a thread's pages come back by whoever frees it: from here
+// until it says NULL the calling thread gives back t's.
+static void thread_pages_of(const struct Thread *t) {
+#ifdef KERNEL_TESTS
+    capacity_pool_thread_freed_for_test(t);
+#else
+    (void)t;
+#endif
+}
+
 static void thread_pool_return(u32 pool, struct MemoryAccount *sponsor) {
     if (!pool) return;
     capacity_uncharge(pool);
@@ -664,6 +675,9 @@ static struct Thread *thread_new(struct Proc *proc, struct Proc *payer) {
     t->slice_remaining = THREAD_SLICE_NS;
     t->pool_pages  = (u8)pool;
     t->pool_sponsor = sponsor;
+#ifdef KERNEL_TESTS
+    capacity_pool_thread_made_for_test(t);
+#endif
     return t;
 }
 
@@ -903,8 +917,10 @@ static void thread_destroy(struct Thread *t) {
     struct MemoryAccount *sponsor = t->pool_sponsor;
     if (t->kstack_base)
         kstack_free(t->kstack_base);
+    if (pool) thread_pages_of(t);       // while the address is still t's
     kmem_cache_free(g_thread_cache, t);
     thread_pool_return(pool, sponsor);
+    if (pool) thread_pages_of(NULL);
     __atomic_fetch_add(&g_thread_destroyed, 1u, __ATOMIC_RELAXED);
 }
 
@@ -923,6 +939,7 @@ void thread_reap_dead(struct Thread *t) {
 #ifdef KERNEL_TESTS
     bool watched = p->pid == __atomic_load_n(&g_thread_reap_watch_pid, __ATOMIC_ACQUIRE);
     if (watched) g_thread_reap_pool_found = capacity_pool_charged();
+    if (watched) g_thread_reap_by = current_thread();
 #endif
     // The pool charge returns before the unlink, not at thread_destroy: once
     // thread_count reads 0 a waiter frees the Proc and returns, and the pool
