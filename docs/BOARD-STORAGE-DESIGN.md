@@ -233,15 +233,15 @@ and **this is a prerequisite that is not met yet**. What there is:
   fractional divider alternates between 7 and 8 at 7.5, single periods are those of 93.75 and 107.14 MHz (Astra). This is read off another board and under Linux, and not at the handoff. The unit has been asked since
   (2026-12-31, under its Linux, firmware f68405bc of 2026-07-01, Astra's `uconsole-followup.py --handoff` and `uconsole-emmc2.py --limits`): Linux has `plld_per` as the parent, at 750,000,023 Hz. The firmware gives 500 MHz as the
   highest rate of this clock and no lowest one that can be used, so its policy is no bound.
-- **The firmware does set this clock to another rate, for its own use of the card** (the same reading). Its log has 200,000,000 Hz as the slot's input while it loads the files, 2.86 to 2.99 s behind the power, and the ARM starts at 9.35 s. Linux and the mailbox say 100 MHz
-  afterwards. When it goes from the one to the other the log does not say. 200 MHz lies outside of the pair, so an owner that asked before the change would refuse. In start 1, with the card's own firmware (9c4a9caf of 2026-12-11), the first answer was 100,010,744 Hz already.
+- **While it loads, the firmware reckons with another rate** (the same reading). Its log has 200,000,000 Hz as the slot's input (200 M / 512 and 200 M / 4 for the card), 2.86 to 2.99 s behind the power, and the ARM starts at 9.35 s. Linux and the mailbox say 100 MHz
+  afterwards. Who changes it and when, the log does not say: these are two phases, and no change behind the kernel's start was seen. 200 MHz lies outside of the pair, so an owner that asked before the change would refuse. In start 1, with the card's own firmware (9c4a9caf of 2026-12-11), the first answer was 100,010,744 Hz already.
 - **Linux rests on the same assumption, for writing too** (read 2026-12-31 in raspberrypi/linux, rpi-6.12.y; facts, no code). Its driver for this controller takes the clock's rate once, in
   `sdhci_setup_host`, and enables the clock without setting it (`sdhci-iproc.c`, `sdhci_iproc_probe`). Every later divider comes from that number (`max_clk` in `sdhci.c`, written nowhere else), at a change of speed and
   after a resume as well, and there is no notifier. So a firmware that moved this clock under a card would meet each Pi 4 that runs from one. That is a practice and no promise: it makes the assumption a common one, and gives no bound.
 
 **None of that is a bound** (Astra, 2135). The divider alone can be set anew, and the parent stays as it is: 1281/256 in the place of 1920/256 makes 149,882,908 Hz of the assumed tap of 750,000,023, and when that lasts 10 ms between two
-answers, both say 100,000,003. A wider pair is no way out, for L = 71 MHz takes no even d above 354, and that rate needs 376. The firmware does set this clock anew while it loads (above). Nothing says that
-it does so behind the start of the kernel, where it has no more use for the card, and nothing says that it does not. What would close the question is a promise of the firmware's makers for this version and `config.txt`, or a hand on the parent, the PLL, the
+answers, both say 100,000,003. A wider pair is no way out, for L = 71 MHz takes no even d above 354, and that rate needs 376. This clock had another rate while the firmware loaded, by the firmware's own log (above). Nothing says that
+it changes behind the start of the kernel, where the firmware has no more use for the card, and nothing says that it does not. What would close the question is a promise of the firmware's makers for this version and `config.txt`, or a hand on the parent, the PLL, the
 divider and the gate up to the last transfer, throttling included. There is neither. `core_freq_fixed` is not that promise, and the card's server does not get the page of the clocks.
 
 **So a start that reads goes by an assumption: once it has given the machine to the kernel, the firmware leaves this clock alone.** A later sample outside of the pair
