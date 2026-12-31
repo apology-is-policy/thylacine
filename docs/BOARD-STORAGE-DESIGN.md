@@ -178,8 +178,10 @@ The driver is a library without any system call: it is given registers, a clock 
    old host, as the GPIO says, and never on this one (QEMU 11.1.3, `hw/gpio/bcm2838_gpio.c`). The first start seen, on 2026-12-28, ended with "no card answers", and that was
    true. The card is given to the controller by name: `-drive if=none,id=card,format=raw,file=...` and `-device sd-card,drive=card,bus=/generic-sdhci/sd-bus` (both controllers
    have that name, and the one made last is found; seen in the state registers of QEMU 10.0.11, bit 16). With the uConsole's own tree this is the whole way: firmware's memory map, Warden, card server, two stratumds, login.
-   It has no HVF: a start takes about 11 minutes to the login on a Raspberry Pi 400. Seen there on 2026-12-28 with two starts from one card: the login, 40,000,000 bytes read in 9 s, an
+   It has no HVF: a start takes about 11 minutes to the login on a Raspberry Pi 400. Seen there on 2026-12-28 with two starts from one card: the login, an
    orderly end with the power off 1.8 s after the request, and in the second start a line that the first had written and never synced.
+   (Until 2026-12-31 this said 40,000,000 bytes read too. They were those of `/bin`, which lies in memory: QEMU's log has 0.02 MB from the card meanwhile. So `last` reads `/goroot/bin`
+   now, and counts what the card gives.)
 3. **QEMU's `virt`** takes `-device sdhci-pci -device sd-card`: the same registers behind PCI, and fast on the Mac. The Warden sees only virtio functions
    today, so this asks for a second kind of PCI function in `/hw/pci`. It is worth it if step 2 proves too slow to work with.
 4. **Measured there**: a login and a build with the pool on a virtio disk directly, and on a file of the server. That is the price of the two switches.
@@ -302,6 +304,13 @@ the withdrawal and recovery trials in section 12. The owner-backed Start 2
 comparisons retain the four-tag query and EMC1. The fixed-clock QEMU reader
 continues to bypass the owner.
 
+**The deadlines at the slowest rate** (2026-12-31; counted on QEMU by its log of the card's blocks, with the wire's time reckoned). A start of the whole system
+reads 14 MB until the login asks, 3.6 from the system's disk and 10.3 from the pool, and a shutdown writes 0.4. At an input of 71 MHz the wire needs 13 s for the
+first when it is divided by 32 and 7 when by 16; at 100 MHz 9 and 5 (four lines, 1050 rounds to a sector). The card's own time is not in that, nor the processor's, which takes
+each word by hand. Nobody waits for it by a clock: joey waits for the word of each stratumd. The largest request, 256 sectors, takes 0.12 s of the 30 that the driver
+gives it. A save that takes longer than 30 s is waited for all the same, and the console says so (POWER-DESIGN 5). A home's server keeps no
+write that it has answered, so nothing of a home is lost when the 15 s for the sessions run out. This is reckoned for the bounds of the input, and says nothing of a rate below them.
+
 **The voltage.** Anything but a selector that is an output, not inverted, and low is refused, and so is every answer that is not whole. A low selector says
 where the switch stands now and nothing about the card. That the firmware has just read the kernel from it speaks for 3.3 V, and is written down as an
 observation: the firmware may have moved the switch afterwards. The sentence is *SD signalling or card reset state unverified. Card boot disabled.*
@@ -407,7 +416,7 @@ A start that did not pass stays in the chain, and the verdicts behind it say FAI
 | `panel` | the slot is switched while a trusted panel is open | a program has the card written about twice a second, with no pause over three seconds until the loss; it is quiet a second behind that, ten seconds before the person has typed a key; the sentence comes within five seconds of the panel's end |
 | `panel-stuck` | the owner stands still while a trusted panel is open | until the loss the disk saves by its own clock, with no pause over ten seconds, and what it has saved is there at the next start; the card is quiet eleven seconds behind the loss, ten before the key; the sentence as in `panel` |
 | `killed` | the Warden is killed while a program writes | the sentence within two seconds of its end, and not a word of the Warden's |
-| `last` | a long read, and a shutdown | the slot's health in the last line, and the machine is off |
+| `last` | a long read of files on the card, and a shutdown | the card has given as many bytes as were read, its server has as many pages as before, the slot's health in the last line, and the machine is off |
 
 The made-up firmware goes wrong at a second of the guest's clock that the judge has chosen, and says so. From there the time counts, not from when the owner has seen it. Under the panel nobody can say anything, and the clock alone tells when it was: with the first question from that second on, and there is one in each. So the loss is known to little more than a second there.
 
