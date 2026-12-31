@@ -1,0 +1,33 @@
+# THROWAWAY: not to land. The programs of the writing test, those of them that this tree has, by the packer's own flags, and the compiler's warnings beside those of main.
+name: leda-kernel
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+jobs:
+  bins:
+    name: bins-${{ matrix.t.name }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    strategy: {fail-fast: false, matrix: {t: [{name: new, ref: ''}, {name: old, ref: 'f18b6ed64e784457bc3569741afdb1b7f86f3a25'}]}}
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: '${{ matrix.t.ref }}'}
+      - run: |
+          rustup toolchain install 1.97.1 --profile minimal -t aarch64-unknown-none > "$RUNNER_TEMP/r" 2>&1 || { tail -n 5 "$RUNNER_TEMP/r"; exit 1; }; export RUSTUP_TOOLCHAIN=1.97.1; mkdir out
+          python3 -B - > out/build.log 2>&1 <<'PY' || { grep -A12 '^error' out/build.log | head -60 | sed 's/^/SUMMARY /'; tail -n 30 out/build.log; exit 1; }
+          import sys, pathlib, shutil; sys.path.insert(0, "tools"); import board_ramfs as b, subprocess
+          subprocess.run([sys.executable, "-B", "tools/patch-crates.py"], check=True); subprocess.run(["cargo", "fetch", "--locked"], cwd="usr", check=True)
+          want = [["-p", "board-read", "-p", "cardfs", "-p", "board-owner", "-p", "warden", "-p", "power-key", "--bins"]]
+          got = ["board-read", "cardfs", "board-owner", "warden", "power-key"] + (["board-write"] if pathlib.Path("usr/board-read/src/board-write.rs").exists() else [])
+          for crate, name, path in (("warden", "cm4-write", "cm4-write.rs"), ("warden", "qemu-owner-write", "qemu-owner-write.rs"), ("warden", "cm4-read", "cm4-read.rs"), ("warden", "qemu-owner-read", "qemu-owner-read.rs"),
+                                    ("board-owner", "cm4-write-owner", "cm4-write-owner.rs"), ("board-owner", "qemu-owner", "qemu-owner")):
+              if pathlib.Path("usr", crate, "examples", path).exists():
+                  want.append(["-p", crate, "--example", name]); got.append("examples/" + name)
+          d = b.build(pathlib.Path("t").resolve(), want)
+          for f in got: shutil.copy(d / f, "out")
+          PY
+          grep -A6 '^warning' out/build.log | sed 's/^/W /' | cut -c1-200; (cd out; ls | grep -v log | xargs sha256sum) | sed 's/^/SUMMARY /'; echo "SUMMARY $(grep -c '^warning' out/build.log) lines of warnings"
+      - uses: actions/upload-artifact@v4
+        with: {name: 'bins-${{ matrix.t.name }}', path: out, retention-days: 7}
