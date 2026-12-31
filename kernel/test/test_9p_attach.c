@@ -23,7 +23,11 @@
 // File-scope storage for the loopback's response buffer. The attached
 // struct heap-allocates everything else (client + recv_buf).
 static struct p9_loopback g_loopback;
-static u8 g_loopback_resp[4096];
+#define ATTACH_FRAME 4096u
+static u8 *fx_loopback_resp(void) {
+    static void *slot;
+    return test_fixture(&slot, ATTACH_FRAME);
+}
 
 // Canonical responder — synthesizes valid Rmsgs for every op the
 // attach + test sequence issues. Mirrors test_dev9p.c's responder.
@@ -169,8 +173,8 @@ static int handshake_fail_overflow_responder(void *ctx, const u8 *req, size_t re
 // =============================================================================
 
 void test_p9_attached_create_destroy(void) {
-    int rc = p9_loopback_init(&g_loopback, g_loopback_resp,
-                                sizeof(g_loopback_resp),
+    int rc = p9_loopback_init(&g_loopback, fx_loopback_resp(),
+                                ATTACH_FRAME,
                                 attach_responder, NULL);
     TEST_EXPECT_EQ(rc, 0, "loopback init");
 
@@ -190,8 +194,8 @@ void test_p9_attached_create_destroy(void) {
 }
 
 void test_p9_attached_handshake_failure_returns_null(void) {
-    int rc = p9_loopback_init(&g_loopback, g_loopback_resp,
-                                sizeof(g_loopback_resp),
+    int rc = p9_loopback_init(&g_loopback, fx_loopback_resp(),
+                                ATTACH_FRAME,
                                 handshake_fail_responder, NULL);
     TEST_EXPECT_EQ(rc, 0, "loopback init (handshake_fail)");
 
@@ -221,8 +225,8 @@ void test_p9_attached_handshake_failure_returns_null(void) {
 // the same responder's EACCES crosses as itself.
 void test_p9_attached_handshake_rlerror_ebadf_reads_eio(void) {
     static u32 ecode = T_E_BADF;
-    int rc = p9_loopback_init(&g_loopback, g_loopback_resp,
-                                sizeof(g_loopback_resp),
+    int rc = p9_loopback_init(&g_loopback, fx_loopback_resp(),
+                                ATTACH_FRAME,
                                 handshake_fail_responder, &ecode);
     TEST_EXPECT_EQ(rc, 0, "loopback init (EBADF attach)");
 
@@ -240,8 +244,8 @@ void test_p9_attached_handshake_rlerror_ebadf_reads_eio(void) {
 }
 
 void test_p9_attached_handshake_rlerror_ecode_overflow_clamped(void) {
-    int rc = p9_loopback_init(&g_loopback, g_loopback_resp,
-                                sizeof(g_loopback_resp),
+    int rc = p9_loopback_init(&g_loopback, fx_loopback_resp(),
+                                ATTACH_FRAME,
                                 handshake_fail_overflow_responder, NULL);
     TEST_EXPECT_EQ(rc, 0, "loopback init (overflow ecode)");
 
@@ -265,7 +269,7 @@ void test_p9_attached_handshake_rlerror_ecode_overflow_clamped(void) {
 }
 
 void test_p9_attached_root_spoor_walk_read(void) {
-    p9_loopback_init(&g_loopback, g_loopback_resp, sizeof(g_loopback_resp),
+    p9_loopback_init(&g_loopback, fx_loopback_resp(), ATTACH_FRAME,
                        attach_responder, NULL);
     const u8 uname[] = {'r','o','o','t'};
     const u8 aname[] = {'/'};
@@ -300,7 +304,7 @@ void test_p9_attached_root_spoor_walk_read(void) {
 }
 
 void test_p9_attached_query_helpers(void) {
-    p9_loopback_init(&g_loopback, g_loopback_resp, sizeof(g_loopback_resp),
+    p9_loopback_init(&g_loopback, fx_loopback_resp(), ATTACH_FRAME,
                        attach_responder, NULL);
     const u8 uname[] = {'r'};
     const u8 aname[] = {'/'};
@@ -347,7 +351,10 @@ void test_p9_attached_query_helpers(void) {
 // File-scope captures for the F1 responder.
 static u32 g_f1_captured_name_len;
 static int g_f1_walk_seen;
-static u8  g_f1_loopback_resp[4096];
+static u8 *fx_f1_loopback_resp(void) {
+    static void *slot;
+    return test_fixture(&slot, ATTACH_FRAME);
+}
 static struct p9_loopback g_f1_loopback;
 
 static int f1_64char_responder(void *ctx, const u8 *req, size_t req_len,
@@ -382,8 +389,8 @@ static int f1_64char_responder(void *ctx, const u8 *req, size_t req_len,
 void test_sys_walk_open_max_length_name_nul_terminated(void) {
     g_f1_captured_name_len = 0;
     g_f1_walk_seen = 0;
-    p9_loopback_init(&g_f1_loopback, g_f1_loopback_resp,
-                       sizeof(g_f1_loopback_resp),
+    p9_loopback_init(&g_f1_loopback, fx_f1_loopback_resp(),
+                       ATTACH_FRAME,
                        f1_64char_responder, NULL);
     const u8 uname[] = {'r'};
     const u8 aname[] = {'/'};
@@ -441,7 +448,7 @@ void test_sys_walk_open_max_length_name_nul_terminated(void) {
 // order. Pre-fix would UAF; post-fix the walked close cleanly clunks via
 // the still-alive client.
 void test_p9_attached_walked_outlives_root_no_uaf(void) {
-    p9_loopback_init(&g_loopback, g_loopback_resp, sizeof(g_loopback_resp),
+    p9_loopback_init(&g_loopback, fx_loopback_resp(), ATTACH_FRAME,
                        attach_responder, NULL);
     const u8 uname[] = {'r','o','o','t'};
     const u8 aname[] = {'/'};
@@ -549,7 +556,7 @@ static bool att_contains(const char *h, size_t hl, const char *needle) {
 // What the runner does after each test: a session nobody closed has no row any more, and a
 // late close of it still works.
 void test_p9_attached_a_left_session_is_unlisted(void) {
-    int rc = p9_loopback_init(&g_loopback, g_loopback_resp, sizeof(g_loopback_resp),
+    int rc = p9_loopback_init(&g_loopback, fx_loopback_resp(), ATTACH_FRAME,
                               attach_responder, NULL);
     const u8 uname[] = {'r'};
     const u8 aname[] = {'l','e','f','t'};
@@ -574,8 +581,8 @@ void test_p9_attached_a_left_session_is_unlisted(void) {
 }
 
 void test_p9_attached_ctl_registry(void) {
-    int rc = p9_loopback_init(&g_loopback, g_loopback_resp,
-                                sizeof(g_loopback_resp),
+    int rc = p9_loopback_init(&g_loopback, fx_loopback_resp(),
+                                ATTACH_FRAME,
                                 attach_responder, NULL);
     TEST_EXPECT_EQ(rc, 0, "loopback init");
 
@@ -703,8 +710,8 @@ void test_p9_attached_ctl_registry(void) {
 // the attacher's own aname: it keeps ASCII graphics and nothing else, so it can
 // add neither a column nor a line. The session is gone before any assert runs.
 void test_p9_attached_ctl_label_alphabet(void) {
-    int rc = p9_loopback_init(&g_loopback, g_loopback_resp,
-                                sizeof(g_loopback_resp),
+    int rc = p9_loopback_init(&g_loopback, fx_loopback_resp(),
+                                ATTACH_FRAME,
                                 attach_responder, NULL);
     const u8 uname[] = {'r'};
     // Eleven bytes, the label's whole width: the edges of the graphic range

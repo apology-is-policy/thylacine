@@ -10,7 +10,11 @@
 #include <thylacine/9p_wire.h>
 #include <thylacine/types.h>
 
-static u8 g_ft_buf[4096];
+#define FT_FRAME 4096u
+static u8 *fx_ft_buf(void) {
+    static void *slot;
+    return test_fixture(&slot, FT_FRAME);
+}
 
 static const u8 g_ft_name[1] = { 'a' };
 static const u8 *const g_ft_names[1] = { g_ft_name };
@@ -18,33 +22,33 @@ static const size_t g_ft_lens[1] = { 1 };
 
 static int ft_rmsg(u8 type, u16 tag, const u8 *body, size_t body_len) {
     size_t total = P9_HDR_LEN + body_len;
-    if (total > sizeof(g_ft_buf)) return -1;
-    for (int i = 0; i < 4; i++) g_ft_buf[i] = (u8)(total >> (8 * i));
-    g_ft_buf[4] = type;
-    g_ft_buf[5] = (u8)tag;
-    g_ft_buf[6] = (u8)(tag >> 8);
-    for (size_t i = 0; i < body_len; i++) g_ft_buf[P9_HDR_LEN + i] = body[i];
+    if (total > FT_FRAME) return -1;
+    for (int i = 0; i < 4; i++) fx_ft_buf()[i] = (u8)(total >> (8 * i));
+    fx_ft_buf()[4] = type;
+    fx_ft_buf()[5] = (u8)tag;
+    fx_ft_buf()[6] = (u8)(tag >> 8);
+    for (size_t i = 0; i < body_len; i++) fx_ft_buf()[P9_HDR_LEN + i] = body[i];
     return (int)total;
 }
 
 static int ft_dispatch(struct p9_session *s, int len, struct p9_dispatch_result *r) {
     if (len < 0) return -1;
-    return p9_session_dispatch_rmsg(s, g_ft_buf, (size_t)len, r);
+    return p9_session_dispatch_rmsg(s, fx_ft_buf(), (size_t)len, r);
 }
 
 static int ft_open(struct p9_session *s, u32 root_fid) {
     if (p9_session_init(s, root_fid, 8192) < 0) return -1;
-    if (p9_session_send_version(s, g_ft_buf, sizeof(g_ft_buf), NULL, 0) < 0) return -1;
+    if (p9_session_send_version(s, fx_ft_buf(), FT_FRAME, NULL, 0) < 0) return -1;
     u8 vb[4 + 2 + 8] = { 0x00, 0x20, 0x00, 0x00, 8, 0, '9', 'P', '2', '0', '0', '0', '.', 'L' };
     struct p9_dispatch_result r;
     if (ft_dispatch(s, ft_rmsg(P9_RVERSION, P9_NOTAG, vb, sizeof(vb)), &r) < 0) return -1;
     const u8 uname[] = {'r','o','o','t'};
     const u8 aname[] = {'/'};
-    int len = p9_session_send_attach(s, g_ft_buf, sizeof(g_ft_buf),
+    int len = p9_session_send_attach(s, fx_ft_buf(), FT_FRAME,
                                      uname, sizeof(uname), aname, sizeof(aname), 0);
     if (len < 0) return -1;
     u32 sz; u8 ty; u16 tag;
-    if (p9_peek_header(g_ft_buf, (size_t)len, &sz, &ty, &tag) < 0) return -1;
+    if (p9_peek_header(fx_ft_buf(), (size_t)len, &sz, &ty, &tag) < 0) return -1;
     u8 qb[P9_QID_LEN] = { P9_QTDIR, 1, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0 };
     return ft_dispatch(s, ft_rmsg(P9_RATTACH, tag, qb, sizeof(qb)), &r) < 0 ? -1 : 0;
 }
@@ -53,11 +57,11 @@ static int ft_open(struct p9_session *s, u32 root_fid) {
 // *tag. Grows the table first, as the client does.
 static int ft_walk(struct p9_session *s, bool exempt, u32 *fid, u16 *tag) {
     if (p9_session_fid_room(s, exempt) != P9_SLOT_FREE) return -1;
-    int len = p9_session_send_walk(s, g_ft_buf, sizeof(g_ft_buf), 0, exempt, fid,
+    int len = p9_session_send_walk(s, fx_ft_buf(), FT_FRAME, 0, exempt, fid,
                                    1, g_ft_names, g_ft_lens);
     if (len < 0) return -1;
     u32 sz; u8 ty;
-    if (p9_peek_header(g_ft_buf, (size_t)len, &sz, &ty, tag) < 0) return -1;
+    if (p9_peek_header(fx_ft_buf(), (size_t)len, &sz, &ty, tag) < 0) return -1;
     (void)p9_session_mark_sent(s, *tag);
     return 0;
 }
@@ -68,10 +72,10 @@ static int ft_rwalk(struct p9_session *s, u16 tag, struct p9_dispatch_result *r)
 }
 
 static int ft_clunk(struct p9_session *s, u32 fid, bool exempt, u16 *tag) {
-    int len = p9_session_send_clunk(s, g_ft_buf, sizeof(g_ft_buf), fid, exempt);
+    int len = p9_session_send_clunk(s, fx_ft_buf(), FT_FRAME, fid, exempt);
     if (len < 0) return -1;
     u32 sz; u8 ty;
-    if (p9_peek_header(g_ft_buf, (size_t)len, &sz, &ty, tag) < 0) return -1;
+    if (p9_peek_header(fx_ft_buf(), (size_t)len, &sz, &ty, tag) < 0) return -1;
     (void)p9_session_mark_sent(s, *tag);
     return 0;
 }
@@ -113,11 +117,11 @@ void test_9p_fid_table_reuse_after_release(void) {
     // A build taken back before the push: the server never saw the number.
     TEST_EXPECT_EQ(p9_session_fid_room(&s, true), P9_SLOT_FREE, "room");
     u32 f; u16 tf;
-    int len = p9_session_send_walk(&s, g_ft_buf, sizeof(g_ft_buf), 0, true, &f,
+    int len = p9_session_send_walk(&s, fx_ft_buf(), FT_FRAME, 0, true, &f,
                                    1, g_ft_names, g_ft_lens);
     TEST_ASSERT(len > 0, "walk f built");
     u32 sz; u8 ty;
-    p9_peek_header(g_ft_buf, (size_t)len, &sz, &ty, &tf);
+    p9_peek_header(fx_ft_buf(), (size_t)len, &sz, &ty, &tf);
     TEST_EXPECT_EQ(p9_session_retract_unsent(&s, tf), 0, "f taken back unsent");
     u32 g; u16 tg;
     TEST_EXPECT_EQ(ft_walk(&s, true, &g, &tg), 0, "walk g");
@@ -134,10 +138,10 @@ void test_9p_fid_table_flushed_walk_holds_slot(void) {
     u32 a; u16 ta;
     struct p9_dispatch_result r;
     TEST_EXPECT_EQ(ft_walk(&s, true, &a, &ta), 0, "walk a");
-    int len = p9_session_send_flush(&s, g_ft_buf, sizeof(g_ft_buf), ta);
+    int len = p9_session_send_flush(&s, fx_ft_buf(), FT_FRAME, ta);
     TEST_ASSERT(len > 0, "Tflush a");
     u32 sz; u8 ty; u16 tfl;
-    p9_peek_header(g_ft_buf, (size_t)len, &sz, &ty, &tfl);
+    p9_peek_header(fx_ft_buf(), (size_t)len, &sz, &ty, &tfl);
     (void)p9_session_mark_sent(&s, tfl);
     u32 b; u16 tb;
     TEST_EXPECT_EQ(ft_walk(&s, true, &b, &tb), 0, "walk b while a's flush is unanswered");
@@ -190,11 +194,11 @@ void test_9p_fid_table_nomem_waits_while_owed(void) {
                    (u64)(P9_FID_CHUNK - 1), "one slot left");
     TEST_EXPECT_EQ(p9_session_fid_room(&s, true), P9_SLOT_FREE, "the last slot");
     u32 a;
-    int len = p9_session_send_walk(&s, g_ft_buf, sizeof(g_ft_buf), 0, true, &a,
+    int len = p9_session_send_walk(&s, fx_ft_buf(), FT_FRAME, 0, true, &a,
                                    1, g_ft_names, g_ft_lens);
     TEST_ASSERT(len > 0, "a walk takes it, not yet pushed");
     u32 sz; u8 ty; u16 ta;
-    p9_peek_header(g_ft_buf, (size_t)len, &sz, &ty, &ta);
+    p9_peek_header(fx_ft_buf(), (size_t)len, &sz, &ty, &ta);
     TEST_EXPECT_EQ(p9_session_fid_room(&s, true), P9_SLOT_STAGED,
                    "no chunk, the walk off the wire: wait for its push");
     TEST_ASSERT(p9_session_mark_sent(&s, ta), "the push makes its reply owed");
@@ -296,9 +300,9 @@ void test_9p_fid_table_handover(void) {
     TEST_EXPECT_EQ((u64)p9_session_n_parked_fids(&s), 0ull, "no longer parked");
     TEST_EXPECT_EQ((u64)p9_session_n_queued_fids(&s, true), 2ull, "two users' fids queued");
 
-    int len = p9_session_send_clunk(&s, g_ft_buf, sizeof(g_ft_buf), 2, false);
+    int len = p9_session_send_clunk(&s, fx_ft_buf(), FT_FRAME, 2, false);
     u32 sz; u8 ty; u16 tc = P9_NOTAG;
-    TEST_ASSERT(len > 0 && p9_peek_header(g_ft_buf, (size_t)len, &sz, &ty, &tc) >= 0,
+    TEST_ASSERT(len > 0 && p9_peek_header(fx_ft_buf(), (size_t)len, &sz, &ty, &tc) >= 0,
                 "the closer builds fid 2's Tclunk");
     TEST_EXPECT_EQ((u64)p9_session_n_queued_fids(&s, true), 1ull, "the build ends its queuing");
     TEST_EXPECT_EQ(p9_session_retract_unsent(&s, tc), 0, "taken back before the push");
@@ -328,13 +332,13 @@ void test_9p_fid_table_hold_slot(void) {
     TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&s), 0ull, "for no request");
     TEST_EXPECT_EQ(p9_session_fid_room(&s, false), P9_SLOT_FULL, "it is in use, and no peer's walk waits for it");
     u32 x;
-    TEST_EXPECT_EQ(p9_session_send_walk(&s, g_ft_buf, sizeof(g_ft_buf), 0, false, &x,
+    TEST_EXPECT_EQ(p9_session_send_walk(&s, fx_ft_buf(), FT_FRAME, 0, false, &x,
                                         1, g_ft_names, g_ft_lens), -1, "and cannot take it");
 
-    int len = p9_session_send_walk_held(&s, g_ft_buf, sizeof(g_ft_buf), 0, false, h,
+    int len = p9_session_send_walk_held(&s, fx_ft_buf(), FT_FRAME, 0, false, h,
                                         1, g_ft_names, g_ft_lens);
     u32 sz; u8 ty; u16 t = P9_NOTAG;
-    TEST_ASSERT(len > 0 && p9_peek_header(g_ft_buf, (size_t)len, &sz, &ty, &t) >= 0, "the walk is built into it");
+    TEST_ASSERT(len > 0 && p9_peek_header(fx_ft_buf(), (size_t)len, &sz, &ty, &t) >= 0, "the walk is built into it");
     TEST_EXPECT_EQ((u64)p9_session_n_reserved_slots(&s), 1ull, "reserved: the walk's now");
     TEST_EXPECT_EQ((u64)p9_session_n_held_slots(&s), 0ull, "and counted once");
     TEST_EXPECT_EQ((u64)p9_session_n_unsent_slots(&s), 1ull, "and unsent until its push");

@@ -1285,9 +1285,12 @@ void test_srvconn_ctl_counters(void) {
     TEST_ASSERT(!p2.found, "freed conn unlinked from the registry");
 }
 
-// AS-1 exercises the real adapter and channel role guards. Static session
-// storage keeps this fixture off the small kernel stack; tests are serialized.
-static struct p9_session g_progress_session;
+// AS-1 exercises the real adapter and channel role guards. The session is off
+// the small kernel stack and one for all of these tests, which are serialized.
+static struct p9_session *fx_progress_session(void) {
+    static void *slot;
+    return test_fixture(&slot, sizeof(struct p9_session));
+}
 static u8 g_progress_out[256], g_progress_recv[256], g_progress_peer[256];
 static void test_srvconn_private_progress(void) {
     struct SrvConn *cn = srvconn_create(123, 11, PRINCIPAL_INVALID, false, 456, PRINCIPAL_INVALID, SRVCONN_MSIZE);
@@ -1301,8 +1304,8 @@ static void test_srvconn_private_progress(void) {
         g_progress_recv, sizeof(g_progress_recv)) == 0, "progress transport");
     TEST_ASSERT(p9_transport_progress_init(&progress, &transport,
         p9_srvconn_progress_ops(cn), 256) == 0, "private nonblocking mode");
-    TEST_ASSERT(p9_session_init(&g_progress_session, 17, 256) == 0, "progress session");
-    TEST_ASSERT(p9_handshake_progress_init(&handshake, &g_progress_session,
+    TEST_ASSERT(p9_session_init(fx_progress_session(), 17, 256) == 0, "progress session");
+    TEST_ASSERT(p9_handshake_progress_init(&handshake, fx_progress_session(),
         &progress, g_progress_out, sizeof(g_progress_out), 1007, 100) == 0,
         "queue native handshake");
     TEST_EXPECT_EQ(p9_handshake_progress_step(&handshake, 1), 0, "send version");
@@ -1348,7 +1351,7 @@ static void test_srvconn_private_progress(void) {
     TEST_EXPECT_EQ(srvconn_io_nonblock(cn, true, true, reply, 1), -(long)T_E_PIPE,
         "abort tears down the actual channel");
     TEST_EXPECT_EQ(p9_transport_close(&transport), 0, "release adapter after abort");
-    p9_session_destroy(&g_progress_session);
+    p9_session_destroy(fx_progress_session());
     srvconn_unref(cn); // original local owner
     TEST_EXPECT_EQ(cn->ref, 1, "retained peer reference remains charged");
     srvconn_unref(cn);

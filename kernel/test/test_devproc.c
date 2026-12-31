@@ -1070,7 +1070,11 @@ struct none_wall_view {
     int  own_rows;                 // ... of which the reader's own
 };
 static struct none_wall_view g_none_wall[3];   // [0] none, [1] real, [2] none + CAP_HOSTOWNER
-static char g_none_wall_buf[4096];
+#define NONE_WALL_BUF 4096u
+static char *fx_none_wall_buf(void) {
+    static void *slot;
+    return test_fixture(&slot, NONE_WALL_BUF);
+}
 static int  g_none_wall_self;
 
 static long none_wall_read(int pid, const char *name) {
@@ -1086,16 +1090,16 @@ static void none_wall_view_take(struct none_wall_view *v, struct Proc *self) {
     for (int i = 0; i < NONE_WALL_FILES; i++)
         v->other[i] = none_wall_read(0, g_none_wall_files[i]);
     v->own_status = none_wall_read(self->pid, "status");
-    size_t len = devctl_format_procs_for_test(self, g_none_wall_buf, sizeof g_none_wall_buf);
+    size_t len = devctl_format_procs_for_test(self, fx_none_wall_buf(), NONE_WALL_BUF);
     v->rows = 0;
     v->own_rows = 0;
     size_t i = 0;
-    while (i < len && g_none_wall_buf[i] != '\n') i++;   // the header
+    while (i < len && fx_none_wall_buf()[i] != '\n') i++;   // the header
     for (i++; i < len; ) {
         int pid = 0;
         bool digits = false;
-        while (i < len && g_none_wall_buf[i] >= '0' && g_none_wall_buf[i] <= '9') {
-            pid = pid * 10 + (g_none_wall_buf[i] - '0');
+        while (i < len && fx_none_wall_buf()[i] >= '0' && fx_none_wall_buf()[i] <= '9') {
+            pid = pid * 10 + (fx_none_wall_buf()[i] - '0');
             digits = true;
             i++;
         }
@@ -1103,7 +1107,7 @@ static void none_wall_view_take(struct none_wall_view *v, struct Proc *self) {
             v->rows++;
             if (pid == self->pid) v->own_rows++;
         }
-        while (i < len && g_none_wall_buf[i] != '\n') i++;
+        while (i < len && fx_none_wall_buf()[i] != '\n') i++;
         i++;
     }
 }

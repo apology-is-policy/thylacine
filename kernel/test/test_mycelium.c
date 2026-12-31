@@ -35,7 +35,10 @@
 #define MY_ANY  (~0ull)
 
 static struct t_offer_file g_my_of[SYS_OFFER_FILES_MAX + 1];
-static struct t_claim_file g_my_cf[SYS_OFFER_FILES_MAX + 1];
+static struct t_claim_file *fx_my_cf(void) {
+    static void *slot;
+    return test_fixture(&slot, (SYS_OFFER_FILES_MAX + 1) * sizeof(struct t_claim_file));
+}
 static struct Spoor       *g_my_got[SYS_OFFER_FILES_MAX + 1];
 static bool                g_my_told;
 
@@ -138,10 +141,10 @@ static s64 my_offer(struct Proc *p, hidx_t end, hidx_t fd, rights_t rights) {
     return my_offer_n(p, end, fd, rights, 1);
 }
 static void my_accept(u32 i, u32 kinds, rights_t rights, u64 size) {
-    g_my_cf[i] = (struct t_claim_file){ .kinds = kinds, .rights = rights, .size = size };
+    fx_my_cf()[i] = (struct t_claim_file){ .kinds = kinds, .rights = rights, .size = size };
 }
 static s64 my_claim(struct Proc *p, hidx_t end, u64 number, u32 n, u64 flags) {
-    s64 rc = sys_claim_for_proc(p, end, number, g_my_cf, n, flags, g_my_got, &g_my_told);
+    s64 rc = sys_claim_for_proc(p, end, number, fx_my_cf(), n, flags, g_my_got, &g_my_told);
     for (u32 i = 0; rc == 0 && i < n; i++) spoor_clunk(g_my_got[i]);
     return rc;
 }
@@ -149,7 +152,7 @@ static s64 my_claim(struct Proc *p, hidx_t end, u64 number, u32 n, u64 flags) {
 static s64 my_take(struct Proc *p, hidx_t end, u64 number, u32 n) {
     for (u32 i = 0; i < n; i++) my_accept(i, SYS_OFFER_KINDS_ALL, MY_R, MY_ANY);
     s64 rc = my_claim(p, end, number, n, 0);
-    return rc < 0 ? rc : g_my_cf[0].fd;
+    return rc < 0 ? rc : fx_my_cf()[0].fd;
 }
 static s64 my_drop(struct Proc *p, hidx_t end, u64 number) {
     return sys_claim_for_proc(p, end, number, NULL, 0, SYS_CLAIM_DROP, NULL, &g_my_told);
@@ -181,7 +184,7 @@ void test_mycelium_a_file_crosses(void) {
                  mycelium_files_live() == before.files + 1;
     my_accept(0, SYS_OFFER_WATERHOLE, MY_R, 5000);
     s64  c1    = my_claim(s.b, s.eb, (u64)n1, 1, SYS_HANDLE_CLOSE_ON_EXEC);
-    struct t_claim_file is = g_my_cf[0];
+    struct t_claim_file is = fx_my_cf()[0];
     hidx_t f   = is.fd;
     bool same  = my_same_file(s.a, (hidx_t)h, s.b, f);
     rights_t r = my_rights(s.b, f);
@@ -200,7 +203,7 @@ void test_mycelium_a_file_crosses(void) {
     int  cl    = handle_close(s.a, x[1]);
     my_accept(0, SYS_OFFER_HYPHA, MY_RWT, 4096);
     s64  c2    = my_claim(s.b, s.eb, (u64)n2, 1, 0);
-    struct t_claim_file is2 = g_my_cf[0];
+    struct t_claim_file is2 = fx_my_cf()[0];
     s64  say   = sys_write_for_proc(s.b, is2.fd, (const u8 *)"hello", 5);
     s64  hear  = sys_read_for_proc(s.a, x[0], b, sizeof(b));
     int  cx2   = handle_get_cloexec(s.b, is2.fd);
@@ -242,7 +245,7 @@ void test_mycelium_a_claimed_end_is_its_holders(void) {
     s64  n  = ok ? my_offer(s.a, s.ea, x[1], MY_RWT) : -1;
     my_accept(0, SYS_OFFER_HYPHA, MY_RWT, 4096);
     s64  c  = n > 0 ? my_claim(s.b, s.eb, (u64)n, 1, 0) : -1;
-    hidx_t f = g_my_cf[0].fd;
+    hidx_t f = fx_my_cf()[0].fd;
     bool same = c == 0 && my_same_file(s.a, x[1], s.b, f);
     bool afresh = same && !my_does_not_wait(s.b, f) && my_does_not_wait(s.a, x[1]);
     if (same) (void)handle_set_nonblock(s.b, f, true);
@@ -289,18 +292,18 @@ void test_mycelium_groups(void) {
     const u32 left = s.a->call_pages;
     bool free1 = my_held(s.a, 257) && my_held(s.b, 2);
     s64  c    = my_claim(s.b, s.eb, (u64)n, SYS_OFFER_FILES_MAX, 0);
-    bool all  = c == 0, order = true, low = g_my_cf[0].fd == gap;
+    bool all  = c == 0, order = true, low = fx_my_cf()[0].fd == gap;
     for (u32 i = 0; all && i < SYS_OFFER_FILES_MAX; i++) {
         hidx_t from = h[i == 7 ? 3 : i];
-        all   = my_same_file(s.a, from, s.b, g_my_cf[i].fd) &&
-                my_rights(s.b, g_my_cf[i].fd) == (rights_t)(i % 2 ? MY_R : MY_RW);
-        order = order && (i == 0 || g_my_cf[i].fd == busy + (hidx_t)i);
+        all   = my_same_file(s.a, from, s.b, fx_my_cf()[i].fd) &&
+                my_rights(s.b, fx_my_cf()[i].fd) == (rights_t)(i % 2 ? MY_R : MY_RW);
+        order = order && (i == 0 || fx_my_cf()[i].fd == busy + (hidx_t)i);
     }
     // 255 distinct files in the group, one of them held before.
     bool cost = my_held(s.b, 1 + 255) && my_held(s.a, 257);
-    (void)handle_close(s.b, g_my_cf[3].fd);
+    (void)handle_close(s.b, fx_my_cf()[3].fd);
     bool one  = my_held(s.b, 256);
-    (void)handle_close(s.b, g_my_cf[7].fd);
+    (void)handle_close(s.b, fx_my_cf()[7].fd);
     bool none = my_held(s.b, 255);
     (void)handle_close(s.b, was5);
     bool kept = my_held(s.b, 255);
@@ -505,7 +508,7 @@ void test_mycelium_claim_refusals(void) {
     my_accept(0, SYS_OFFER_WATERHOLE, MY_R, 3 * PAGE_SIZE - 1);
     my_accept(1, SYS_OFFER_HYPHA, MY_RW, 4096);
     s64  c1   = my_claim(s.b, s.eb, n, 1, 0);
-    bool asis = !g_my_told && g_my_cf[0].kinds == SYS_OFFER_WATERHOLE && g_my_cf[0].fd == 0;
+    bool asis = !g_my_told && fx_my_cf()[0].kinds == SYS_OFFER_WATERHOLE && fx_my_cf()[0].fd == 0;
     my_accept(2, SYS_OFFER_HYPHA, MY_RW, 4096);
     s64  c3   = my_claim(s.b, s.eb, n, 3, 0);
     asis = asis && !g_my_told;
@@ -523,10 +526,10 @@ void test_mycelium_claim_refusals(void) {
         my_accept(1, SYS_OFFER_HYPHA, MY_RW, 4096);
         my_accept(off[k].i, off[k].kinds, off[k].rights, off[k].size);
         mism = my_claim(s.b, s.eb, n, 2, 0) == -T_E_INVAL && g_my_told && mism;
-        told = g_my_cf[0].kinds == SYS_OFFER_WATERHOLE && g_my_cf[0].rights == MY_R &&
-               g_my_cf[0].size == 3 * PAGE_SIZE - 1 && g_my_cf[0].fd == -1 &&
-               g_my_cf[1].kinds == SYS_OFFER_HYPHA && g_my_cf[1].rights == MY_RW &&
-               g_my_cf[1].size == 4096 && g_my_cf[1].fd == -1 && told;
+        told = fx_my_cf()[0].kinds == SYS_OFFER_WATERHOLE && fx_my_cf()[0].rights == MY_R &&
+               fx_my_cf()[0].size == 3 * PAGE_SIZE - 1 && fx_my_cf()[0].fd == -1 &&
+               fx_my_cf()[1].kinds == SYS_OFFER_HYPHA && fx_my_cf()[1].rights == MY_RW &&
+               fx_my_cf()[1].size == 4096 && fx_my_cf()[1].fd == -1 && told;
     }
 
     // Words that mean nothing. The array stays as it was.
@@ -541,9 +544,9 @@ void test_mycelium_claim_refusals(void) {
     bool words = true;
     for (u32 k = 0; k < 6; k++) {
         my_accept(0, SYS_OFFER_KINDS_ALL, MY_R, MY_ANY);
-        g_my_cf[1] = bad[k];
+        fx_my_cf()[1] = bad[k];
         words = my_claim(s.b, s.eb, n, 2, 0) == -T_E_INVAL && !g_my_told &&
-                g_my_cf[0].fd == 0 && g_my_cf[1].kinds == bad[k].kinds && words;
+                fx_my_cf()[0].fd == 0 && fx_my_cf()[1].kinds == bad[k].kinds && words;
     }
     my_accept(0, SYS_OFFER_KINDS_ALL, MY_R, MY_ANY);
     my_accept(1, SYS_OFFER_KINDS_ALL, MY_R, MY_ANY);
@@ -647,7 +650,7 @@ void test_mycelium_claim_grows_the_table(void) {
     bool held = my_held(s.b, 1);
 
     s64    good = my_take(s.b, s.eb, n[1], 2);
-    hidx_t two  = g_my_cf[1].fd;
+    hidx_t two  = fx_my_cf()[1].fd;
     bool   paid = my_held(s.b, 2) && my_same_file(s.a, h, s.b, (hidx_t)good) &&
                   my_same_file(s.a, h, s.b, two);
 
@@ -1162,8 +1165,8 @@ void test_mycelium_one_winner(void) {
         if (i % 3 == 0) {
             rc = my_take(c, g_my_race_end, (u64)n, 2);
             if (rc >= 0) {
-                (void)handle_close(c, g_my_cf[0].fd);
-                (void)handle_close(c, g_my_cf[1].fd);
+                (void)handle_close(c, fx_my_cf()[0].fd);
+                (void)handle_close(c, fx_my_cf()[1].fd);
                 rc = 0;
             }
         } else if (i % 3 == 1) {
@@ -1241,8 +1244,8 @@ static void my_caller(void *arg) {
     my_accept(0, SYS_OFFER_KINDS_ALL, MY_R, 100);
     my_accept(1, SYS_OFFER_KINDS_ALL, MY_RW, 4096);
     if (uaccess_copy_out(u, g_my_of, 2 * sizeof(g_my_of[0])) != 0 ||
-        uaccess_copy_out(u + PAGE_SIZE, g_my_cf, 2 * sizeof(g_my_cf[0])) != 0 ||
-        uaccess_copy_out(ro, g_my_cf, 2 * sizeof(g_my_cf[0])) != 0 ||
+        uaccess_copy_out(u + PAGE_SIZE, fx_my_cf(), 2 * sizeof(fx_my_cf()[0])) != 0 ||
+        uaccess_copy_out(ro, fx_my_cf(), 2 * sizeof(fx_my_cf()[0])) != 0 ||
         sys_burrow_protect_for_proc(self, ro, PAGE_SIZE, BURROW_PROT_READ, 0) != 0) exits("fixture");
 
     my_note(my_call(SYS_OFFER, x, nowhere, 2, 0, 0));                       // 0
@@ -1275,7 +1278,7 @@ static void my_caller(void *arg) {
     // One that nobody accepts says what it is, and waits.
     my_note(my_call(SYS_OFFER, x, u, 1, 0, 0));                             // 17 number 3
     my_accept(0, SYS_OFFER_HYPHA, MY_R, 100);
-    if (uaccess_copy_out(u + PAGE_SIZE, g_my_cf, sizeof(g_my_cf[0])) != 0) exits("fixture");
+    if (uaccess_copy_out(u + PAGE_SIZE, fx_my_cf(), sizeof(fx_my_cf()[0])) != 0) exits("fixture");
     my_note(my_call(SYS_CLAIM, y, 3, u + PAGE_SIZE, 1, 0));                 // 18
     in = uaccess_copy_in(f, u + PAGE_SIZE, sizeof(f[0])) == 0;
     my_note(in && f[0].kinds == SYS_OFFER_WATERHOLE && f[0].fd == -1);      // 19
@@ -1288,7 +1291,7 @@ static void my_caller(void *arg) {
         my_accept(i, SYS_OFFER_WATERHOLE, MY_R, 100);
     }
     if (uaccess_copy_out(u, g_my_of, 9 * sizeof(g_my_of[0])) != 0 ||
-        uaccess_copy_out(u + PAGE_SIZE, g_my_cf, 9 * sizeof(g_my_cf[0])) != 0) exits("fixture");
+        uaccess_copy_out(u + PAGE_SIZE, fx_my_cf(), 9 * sizeof(fx_my_cf()[0])) != 0) exits("fixture");
     const u32 who = self->principal_id, budget = self->page_budget;
     self->principal_id = 0xC0FFEEu;
     for (u32 k = 0, no = 0; k < 2u; k++, no = 0) {
@@ -1545,7 +1548,7 @@ static s64 mw_go(struct my_ways *x, u32 way) {
     }
     case MW_CLAIM:
         rc = my_take(b, x->s.eb, x->n, 2);
-        for (u32 i = 0; i < 2; i++) x->got[i] = g_my_cf[i].fd;
+        for (u32 i = 0; i < 2; i++) x->got[i] = fx_my_cf()[i].fd;
         return rc;
     default: {
         x->kid = my_proc(100);

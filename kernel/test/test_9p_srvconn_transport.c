@@ -2797,7 +2797,10 @@ static volatile u64            g_hs_t0, g_hs_t1;
 static struct Spoor   *volatile g_hs_root;
 static volatile bool           g_hs_exited;
 static u8                      g_hs_fill[512];
-static struct p9_session       g_hs_session;   // ~4 KiB: off the test's frame
+static struct p9_session *fx_hs_session(void) {
+    static void *slot;
+    return test_fixture(&slot, sizeof(struct p9_session));
+}
 
 static void hs_attacher(void) {
     int err = 0x7BAD;
@@ -2834,9 +2837,9 @@ void test_9p_srvconn_transport_handshake_room_wait_ends_at_the_deadline(void) {
     int tvlen = -1;
     if (cn) {
         u8 tv[64];
-        if (p9_session_init(&g_hs_session, 0, srvconn_msize(cn)) == 0) {
-            tvlen = p9_session_send_version(&g_hs_session, tv, sizeof(tv), NULL, 0);
-            p9_session_destroy(&g_hs_session);
+        if (p9_session_init(fx_hs_session(), 0, srvconn_msize(cn)) == 0) {
+            tvlen = p9_session_send_version(fx_hs_session(), tv, sizeof(tv), NULL, 0);
+            p9_session_destroy(fx_hs_session());
         }
     }
     u32 cap = cn ? cn->c2s.cap : 0u;
@@ -2904,9 +2907,9 @@ void test_9p_srvconn_transport_handshake_early_rattach_is_no_attach(void) {
     int tvlen = -1;
     if (cn) {
         u8 tv[64];
-        if (p9_session_init(&g_hs_session, 0, srvconn_msize(cn)) == 0) {
-            tvlen = p9_session_send_version(&g_hs_session, tv, sizeof(tv), NULL, 0);
-            p9_session_destroy(&g_hs_session);
+        if (p9_session_init(fx_hs_session(), 0, srvconn_msize(cn)) == 0) {
+            tvlen = p9_session_send_version(fx_hs_session(), tv, sizeof(tv), NULL, 0);
+            p9_session_destroy(fx_hs_session());
         }
     }
     u32 cap = cn ? cn->c2s.cap : 0u;

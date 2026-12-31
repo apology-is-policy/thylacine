@@ -365,7 +365,11 @@ void test_devsrv_open_connect_byte(void) {
 // else (the system principal and a hostowner are devctl.counters_gated's).
 // ---------------------------------------------------------------------------
 
-static char g_ends_buf[4096];
+#define ENDS_BUF 4096u
+static char *fx_ends_buf(void) {
+    static void *slot;
+    return test_fixture(&slot, ENDS_BUF);
+}
 
 // The conn row whose peer is `pid`, as a reader of `principal` sees it: true
 // with *counted set when its byte counters are numbers, false when no such
@@ -374,7 +378,7 @@ static bool ends_row_counted(u32 principal, int pid, bool *counted) {
     struct Proc r;
     for (size_t i = 0; i < sizeof(r); i++) ((u8 *)&r)[i] = 0;
     r.principal_id = principal;
-    size_t n = devctl_format_9p_sessions_for_test(&r, g_ends_buf, sizeof g_ends_buf);
+    size_t n = devctl_format_9p_sessions_for_test(&r, fx_ends_buf(), ENDS_BUF);
     char want[32] = "conn peer=";
     size_t wl = 10;
     char digits[12];
@@ -383,14 +387,14 @@ static bool ends_row_counted(u32 principal, int pid, bool *counted) {
     while (nd) want[wl++] = digits[--nd];
     want[wl++] = ' ';
     for (size_t i = 0; i + wl <= n; i++) {
-        if (i && g_ends_buf[i - 1] != '\n') continue;
+        if (i && fx_ends_buf()[i - 1] != '\n') continue;
         size_t j = 0;
-        while (j < wl && g_ends_buf[i + j] == want[j]) j++;
+        while (j < wl && fx_ends_buf()[i + j] == want[j]) j++;
         if (j != wl) continue;
-        for (size_t k = i + wl; k + 6 <= n && g_ends_buf[k] != '\n'; k++) {
-            if (g_ends_buf[k] == ' ' && g_ends_buf[k + 1] == 'c' && g_ends_buf[k + 2] == '2' &&
-                g_ends_buf[k + 3] == 's' && g_ends_buf[k + 4] == '=') {
-                *counted = g_ends_buf[k + 5] != '-';
+        for (size_t k = i + wl; k + 6 <= n && fx_ends_buf()[k] != '\n'; k++) {
+            if (fx_ends_buf()[k] == ' ' && fx_ends_buf()[k + 1] == 'c' && fx_ends_buf()[k + 2] == '2' &&
+                fx_ends_buf()[k + 3] == 's' && fx_ends_buf()[k + 4] == '=') {
+                *counted = fx_ends_buf()[k + 5] != '-';
                 return true;
             }
         }

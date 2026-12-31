@@ -23,6 +23,26 @@ needed the operator.
 
 ---
 
+## 2026-12-31 -- corona: room in the kernel's window
+
+**What happened.** Two of three kernels that were to count an idle guest's wakes did not
+link: with a table of 28 KiB they ended past the floor that the linker keeps under the 8 MiB
+window. The table was cut, and the reason stayed: on `main` the kernel with its suite had 40 KiB
+left, three branches that wait to land take 8 each, and one of aux 12 (S29-832).
+
+**The other cure** is a larger window. It is also the step in which KASLR slides the kernel,
+so twice the window costs one bit of the slide. What fills it is tests: seventeen static
+buffers of theirs, the 9P transport's and fid table's first, come from `test_fixture` now.
+
+**What had to stay.** A fixture's first use allocates. `test_account_own.c` parks the pool and
+counts what its account holds, so a first use there would be counted or refused; its two
+buffers are static as before. So are the frames of the wire and session tests, which 800 places
+name.
+
+**Checked:** the suite on the Pi, 3,561 of 3,565 with four skips, as `main` has it; the
+kernel alone on the Mac with all checks of its build. Room: 108 KiB on the Pi, 128 on the
+Mac.
+
 ## 2026-12-31 -- aux: a clean page is not cleared twice
 
 **What the wipe cost.** Since the vote of 2026-12-29 the kernel wipes memory as it comes back. The allocation went on clearing whatever it had promised zeroed, for nothing said which of the pages were clean already. The vote had a third point for that, to be built only if the cost is felt on the Pi, and Corona measured it there: 18 to 20 % fewer pictures a second with the wipe, and in 30 seconds 6.4 GB cleared for the second time, 3.65 s of processor time.
