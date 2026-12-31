@@ -314,7 +314,7 @@ pub(super) fn owner_rehearsal(t: &impl Tree) -> Result<(Binding, Binding, bool)>
 
 // A separate executable joins the two fixtures. Neither marker alone
 // may authorize a writable launch. The owner parses the scenario and
-// cannot produce EMC1 unless that parse succeeds.
+// cannot produce the pool-only EMC2 record unless that parse succeeds.
 pub(super) fn owner_pool(t: &impl Tree) -> Result<(Binding, Binding)> {
     if !card::selected(&t.required("/chosen/bootargs")?)?
         || !t.required("/chosen/thylacine,qemu-card")?.is_empty()
