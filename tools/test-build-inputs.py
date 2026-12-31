@@ -30,7 +30,7 @@ SOURCES = {"third_party/musl/a.c": "musl\n", "third_party/compiler-rt/builtins/a
            "usr/lib/thylajit/thyla/jit.h": "jit\n", "usr/ports/webkit/patches/0001-p.patch": "port\n", "usr/ports/webkit/nogl/mknogl.py": "x = 1\n",
            "third_party/khronos-headers/EGL/egl.h": "egl\n", "usr/boosty/main.cpp": "window\n",
            "usr/ports/sdl2/thylacine/thyla_tap.c": "tap\n", "usr/ports/sdl2/thylacine/thyla_tap.h": "tap\n",
-           "usr/ports/webkit/tests/page.html": "<!doctype html>\n", "usr/ports/webkit/tests/linux/there.sh": "exit 0\n", "usr/ports/webkit/tests/linux/window.html": "<!doctype html>\n", "usr/ports/webkit/tests/linux/second.html": "<!doctype html>\n", "usr/ports/webkit/sunspider-run.js": "1\n", "third_party/zlib/z.c": "z\n",
+           "usr/ports/webkit/tests/page.html": "<!doctype html>\n", "usr/ports/webkit/tests/linux/there.sh": "exit 0\n", "usr/ports/webkit/sunspider-run.js": "1\n", "third_party/zlib/z.c": "z\n",
            "cmake/Toolchain-aarch64-pouch.cmake": "a\n", "cmake/Toolchain-aarch64-pouch-cxx.cmake": "b\n", "cmake/Platform/Thylacine.cmake": "c\n",
            "tools/pouch-clang": "d\n", "tools/pouch-ld": "e\n"}
 SYSROOT = ["files_sum", "recipe_text", "host_compiler_sum", "fork_compiler_sum", "sysroot_switches", "sysroot_headers_sum", "sysroot_made_of", "sysroot_is_stale"]
@@ -379,7 +379,7 @@ def engine(d, program, build, bdir):
         say("a changed window makes it another tree's", not fits(), t.read(record))
         t.write("usr/boosty/main.cpp", SOURCES["usr/boosty/main.cpp"])
         pages = f"{t.build}/webkit/stage/tests"
-        say("a bake takes it, with this tree's pages, the window's two, and none of the tests for a Linux host", r.returncode == 0 and os.path.isdir(pages) and sorted(os.listdir(pages)) == ["page.html", "second.html", "window.html"], r)
+        say("a bake takes it, with this tree's pages and none of the tests for a Linux host", r.returncode == 0 and os.path.isdir(pages) and os.listdir(pages) == ["page.html"], r)
         root, places = engine_places()
         found = [os.path.relpath(at, f"{t.build}/webkit/stage/{root}") for at, below, files in os.walk(f"{t.build}/webkit/stage/{root}") if files or not below]
         say("the network's root holds an empty place for all that the engine puts there, and nothing else",

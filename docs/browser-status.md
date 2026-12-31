@@ -591,16 +591,6 @@ the committed page before the tab answers the policy listener. Only a GET withou
 Self-review traced the retained copy through `Window::openBehind` to `Tab::load` and the separate local file path.
 Patch replay passed. Linux and device checks are pending.
 
-**Tabs integration.** Replayed patch 0014 over U11 and regenerated 0015 on the resulting window tree.
-The dedicated worker count stays in 0013. Patch 0015 supplies the account size and excludes dedicated workers
-from the page count. Source review checked the link copy before the policy reply, opening and closing tabs,
-notices and the program path. Build, device behaviour and the combined tabs tests remain to be verified.
-
-**History measurement.** Patch 0016 adds a read-only estimate for the paper screen's `count` step.
-It compares the entries taken together with their separate sum and reports what outstanding loads add.
-Self-review traced child ownership, saved trees, shared strings and the extra navigation references.
-Patch replay passed. Actual measurements and the choice of a memory target are pending.
-
 **Confined roots (vote 247, 2026-12-31).** On the device a child born without a root saw only the first member of a joined directory
 after taking the directory as its root. Pages lost system fonts and the network process lost the certificate bundle.
 Patch 0013 now requests confinement together with the selected root. The browser prepares the network tree first and reserves it from local page reads.
@@ -617,6 +607,23 @@ also used to send its address as direct input. The window now retains a request 
 Self-review covered same-document steps, child frames, the cached restore path, the lifetime of the outgoing entry and
 transfer to another tab. Both patch series replayed. C++ checks with stand-ins covered repeated entry changes, an expired
 entry, web and file retries and a tab closing before or after fallback. Browser and device runs remain with Main.
+
+**Window reload (W18, 2026-12-31).** Main's Linux round 200 passed `words-twice` and `forward-told` for W16 and W17.
+In `behind-reload` the first request for a link said `cross-site`. After the page process ended, Ctrl+R said `none`.
+Live reload also assumed direct input. Patch 0014 now records the Fetch Metadata site and SameSite cookie decision on
+the committed visit. Ctrl+R, Back, Forward and a replacement tab can reuse them.
+Self-review covered the source frame, redirects, process changes, cached documents, same-document entries, stopped
+loads and files. Both patch series replayed. WebKit generated the IPC code. Focused C++ checks with stand-ins
+covered the visit rules, main resource scope and tab retries. Main has the browser and device runs.
+
+**Window reload review (W18-F1 and F2, 2026-12-31).** Main found that reload could lose a site's own tab origin
+or treat a typed address moved to a sibling host as cross-site. Either could withhold a strict cookie. Patch 0014 now
+checks the frame in its source page and saves the decision before handing a new process the load. A typed address
+stays direct within its registrable domain. A link's Fetch Metadata site takes the scheme into account separately.
+The committed request can still restrict cookies. Self-review and C++ checks with stand-ins covered both opener paths,
+a disappearing opener, identity mismatches, changes of host, port and scheme, and an intervening unrelated site.
+The window series replayed. A scratch replay with the tabs changes also passed. After the merge, 0015 needs the new
+opening call and 0016 needs to count the destination origin strings. Browser and device checks remain with Main.
 
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 
