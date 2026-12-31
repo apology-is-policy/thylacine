@@ -116,7 +116,8 @@ static unsigned order_for_pages(size_t page_count) {
 static void dma_free_blocks(struct KObj_DMA *k, u32 n) {
     for (u32 i = 0; i < n; i++) {
         if (k->blk[i].pages) {
-            free_pages_in_turns(k->blk[i].pages, k->blk[i].order);
+            if (__atomic_load_n(&k->addressed, __ATOMIC_RELAXED)) free_device_pages(k->blk[i].pages, k->blk[i].order);
+            else                                                  free_pages_in_turns(k->blk[i].pages, k->blk[i].order);
             k->blk[i].pages = NULL;
             k->blk[i].pa    = 0;
         }
@@ -341,7 +342,8 @@ static struct KObj_DMA *dma_create_body(size_t size, size_t max_size, enum dma_s
     // carry residual data from prior users — defense against driver-bug
     // info-leak through descriptor padding etc.). For a weave the zeroing
     // additionally guarantees a client's first map never sees another
-    // surface's stale pixels.
+    // surface's stale pixels: one that a device was told of does not say
+    // that it is clean when it is free, so it is cleared here.
     //
     // Every block but the last spans exactly SKEIN_BLOCK_PAGES -- the uniform
     // stride kobj_dma_pa_at divides by. The last is sized to its OWN order
@@ -409,6 +411,9 @@ bool kobj_dma_has_address(const struct KObj_DMA *k, struct Proc *to) {
 }
 
 bool kobj_dma_tell(struct KObj_DMA *k, struct Proc *to) {
+    // The kernel stops these devices when their driver dies, and not when it lets the buffer go.
+    // Read by whoever drops the last reference, and the caller has one.
+    __atomic_store_n(&k->addressed, true, __ATOMIC_RELAXED);
     if (!k->uncached && !allowance_outlived(to)) return true;
     // The region is a bound by itself.
     const enum devmem_mark m = devmem_mark(&k->aside, k->uncached ? 0 : dma_bytes(k));
