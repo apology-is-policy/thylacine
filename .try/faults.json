@@ -1,0 +1,32 @@
+{
+"uw_test_leaves_its_waits": [
+"arch/arm64/uart.c",
+[
+[
+"    __atomic_store_n(&g_uart_waited, before, __ATOMIC_RELAXED);     // as above\n",
+""
+]
+],
+"uart.waits_counted"
+],
+"uw_bound_leaves_its_wait": [
+"arch/arm64/uart.c",
+[
+[
+"    __atomic_store_n(&g_uart_waited, waited, __ATOMIC_RELAXED);     // the boot has not waited for a wire that is none\n",
+"    (void)waited;\n"
+]
+],
+"uart.putc_tx_bounded"
+],
+"uw_not_counted": [
+"arch/arm64/uart.c",
+[
+[
+"if (w.began && smp_cpu_idx_self() == 0u)",
+"if (0)"
+]
+],
+"uart.waits_counted"
+]
+}
