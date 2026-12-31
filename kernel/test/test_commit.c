@@ -60,7 +60,7 @@ static u32 word(struct Proc *p, u64 va) {
 // What a refused call may not move.
 struct held { u32 count, tables, pool; u64 free; };
 static struct held held_by(struct Proc *p) {
-    return (struct held){ p->as->page_count, p->as->pgtable_pages, capacity_pool_charged(), test_free_pages_settled() };
+    return (struct held){ p->as->page_count, p->as->pgtable_pages, test_pool_own(), test_free_pages_settled() };
 }
 static bool as_held(struct Proc *p, struct held h) {
     const struct held n = held_by(p);
@@ -97,7 +97,7 @@ void test_commit_whole_or_nothing(void) {
     p->as->page_budget = need;
     CC(commit(p, va, 600) == 0, "with exactly that it is made");
     CC(p->as->page_count == need && p->as->pgtable_pages == q->as->pgtable_pages, "for what the touches took");
-    CC(capacity_pool_charged() == h.pool + need, "of the pool too");
+    CC(test_pool_own() == h.pool + need, "of the pool too");
     CC(writable(p, va, 600) && touch(p, va, 600), "and every write is admitted");
     CC(p->as->page_count == need, "for nothing more");
     bool zero = true;
@@ -114,7 +114,7 @@ void test_commit_whole_or_nothing(void) {
     for (u32 i = 0; i < 600; i++) same = same && word(p, va + i * P) == i + 1u;
     CC(same, "and what was written is there");
 
-    const u32 room = capacity_pool_pages() - capacity_pool_charged();
+    const u32 mine = test_pool_own(), room = test_pool_room(), full = mine + room;
     CC(room > need, "fixture: a pool with room");
     capacity_pool_park_for_test(parked = room - (need - 1u));
     h = held_by(r);
@@ -123,7 +123,7 @@ void test_commit_whole_or_nothing(void) {
     capacity_pool_unpark_for_test(1);
     parked--;
     CC(commit(r, va, 600) == 0 && writable(r, va, 600), "with exactly that it is made");
-    CC(capacity_pool_charged() == capacity_pool_pages(), "and the pool is full");
+    CC(test_pool_own() == full, "and the pool is full");
 done:
     if (parked) capacity_pool_unpark_for_test(parked);
     end(p); end(q); end(r);
@@ -181,14 +181,14 @@ void test_commit_costs_what_the_touches_do(void) {
         CC(p && q && make_alike(p, round, &a) && make_alike(q, round, &b), "two Procs alike");
         CC(a.at == b.at && a.pages == b.pages && p->as->page_count == q->as->page_count &&
            (a.child != NULL) == (round / 8u == 1u), "fixture: they are");
-        u32 pool = capacity_pool_charged();
+        u32 pool = test_pool_own();
         CC(touch(q, b.at, b.pages), "one touches the range");
-        const u32 took = capacity_pool_charged() - pool;
+        const u32 took = test_pool_own() - pool;
         p->as->page_budget = q->as->page_count;
-        pool = capacity_pool_charged();
+        pool = test_pool_own();
         CC(commit(p, a.at, a.pages) == 0, "for the other it is enough to the page");
         CC(p->as->page_count == q->as->page_count && p->as->pgtable_pages == q->as->pgtable_pages, "in its count");
-        CC(capacity_pool_charged() - pool == took, "and in the pool's");
+        CC(test_pool_own() - pool == took, "and in the pool's");
         CC(writable(p, a.at, a.pages), "and it can write to all of it");
 done:
         if (a.child) addrspace_unref(a.child);
@@ -260,7 +260,7 @@ void test_commit_copies_what_a_fork_shares(void) {
     CC(r > 0 && touch(p, va, 300), "fixture: 300 pages of 512");
     for (u32 i = 0; i < 300; i++) words(p->as, va + i * P)[7] = i + 1u;
     CC((child = addrspace_clone(p->as, false)) != NULL, "a fork");
-    const u32 room = capacity_pool_pages() - capacity_pool_charged(), count = p->as->page_count;
+    const u32 count = p->as->page_count, mine = test_pool_own(), room = test_pool_room(), full = mine + room;
     CC(room > 400u, "fixture: a pool with room");
     capacity_pool_park_for_test(parked = room - 399u);
     const struct held h = held_by(p);
@@ -268,7 +268,7 @@ void test_commit_copies_what_a_fork_shares(void) {
     capacity_pool_unpark_for_test(1);
     parked--;
     CC(commit(p, va, 400) == 0 && writable(p, va, 400), "but into 400");
-    CC(capacity_pool_charged() == capacity_pool_pages(), "all of them");
+    CC(test_pool_own() == full, "all of them");
     CC(p->as->page_count == count + 100u, "and the space counts the 100");
     bool own = true, same = true;
     for (u32 i = 0; i < 300; i++) {
@@ -336,7 +336,7 @@ static bool nothing_over(struct Proc *p, u64 va, u32 pool0) {
         if (v->burrow != last) held += burrow_lazy_footprint(v->burrow);
         last = v->burrow;
     }
-    return p->as->page_count == held && capacity_pool_charged() == pool0 + held;
+    return p->as->page_count == held && test_pool_own() == pool0 + held;
 }
 void test_commit_beside_a_sibling(void) {
     static const char *const by[6] = {
@@ -346,7 +346,7 @@ void test_commit_beside_a_sibling(void) {
     const char *error = NULL;
     struct Proc *p = NULL;
     for (int what = TOUCHES; what <= FORKS && !error; what++) {
-        const u32 pool0 = capacity_pool_charged();
+        const u32 pool0 = test_pool_own();
         CC((p = proc_alloc()) != NULL, "proc_alloc");
         const s64 r = sys_burrow_reserve_for_proc(p, 1024 * P, RW, 21);
         const u64 va = (u64)r;
@@ -391,6 +391,7 @@ done:
 static const char *volatile g_dying;
 static void dying_child(void *arg) {
     (void)arg;
+    test_pool_helps();
     struct Proc *p = current_thread()->proc;
     const char *error = NULL;
     const s64 r = sys_burrow_reserve_for_proc(p, 1024 * P, RW, 21);
@@ -416,12 +417,12 @@ done:
 }
 void test_commit_stops_for_a_thread_that_is_to_die(void) {
     g_dying = "the child has not run";
-    const u32 pool = capacity_pool_charged();
+    const u32 pool = test_pool_own();
     int st = -1, pid = rfork(RFPROC, dying_child, NULL);
     const int got = pid > 0 ? wait_pid_for(pid, 0, &st) : -1;
     TEST_ASSERT(pid > 0 && got == pid && st == 0, "fixture: a child");
     TEST_ASSERT(g_dying == NULL, g_dying);
-    TEST_EXPECT_EQ(capacity_pool_charged(), pool, "nothing is left of it");
+    TEST_EXPECT_EQ(test_pool_own(), pool, "nothing is left of it");
 }
 
 // A pool that finds its pages a few at a time, and in the end none: between two steps the CPU is
@@ -446,7 +447,7 @@ static void looking_child(void *arg) {
     p->principal_id = 1000;                                     // the system's own is refused by no pool
     const s64 r = sys_burrow_reserve_for_proc(p, 512 * P, RW, 21);
     CC(r > 0 && !proc_resource_exempt(p), "fixture: a reserve, and a pool that can refuse it");
-    const u32 parked = capacity_pool_pages() - capacity_pool_charged();
+    const u32 parked = capacity_pool_pages() - noisy_pool_charged();
     capacity_pool_park_for_test(parked);
     capacity_reclaim_only_for_test(gives_little);
     for (u32 i = 0; i < 2; i++) {
@@ -539,7 +540,7 @@ static long heard_legs(void *arg) {
     CC(call(va, 302 * P) == NOMEM && generation() == g, "the space's own budget is told to nobody");
     p->as->page_budget = pool * 2u;
     CC(call((u64)big, (u64)pool * P) == NOMEM && generation() == g, "nor what the machine never had");
-    const u32 parked = pool - capacity_pool_charged();
+    const u32 parked = pool - noisy_pool_charged();
     capacity_pool_park_for_test(parked);
     g_before = (struct held){ .count = p->as->page_count, .pool = (u32)account_used(a, CLASS_ALLOC) };
     g_looks = g_charged_then = 0;
@@ -580,7 +581,7 @@ void test_commit_exempt(void) {
     const s64 r = sys_burrow_reserve_for_proc(p, 512 * P, RW, 21), big = sys_burrow_reserve_for_proc(p, all * P, RW, 21);
     CC(r > 0 && big > 0, "fixture: two reserves");
     p->as->page_budget = 1;
-    capacity_pool_park_for_test(parked = capacity_pool_pages() - capacity_pool_charged());
+    capacity_pool_park_for_test(parked = capacity_pool_pages() - noisy_pool_charged());
     CC(commit(p, (u64)r, 300) == 0 && writable(p, (u64)r, 300), "past the budget and the pool it is served");
     const struct held h = held_by(p);
     CC(commit(p, (u64)big, all) == NOMEM && as_held(p, h), "but not with more than is free");

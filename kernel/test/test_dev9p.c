@@ -3194,7 +3194,7 @@ static void npm_let_go(void) {
 }
 
 static void npm_fill_the_pool(void) {
-    u32 room = capacity_pool_pages() - capacity_pool_charged();
+    u32 room = capacity_pool_pages() - noisy_pool_charged();
     capacity_pool_park_for_test(room);
     g_npm_parked += room;
 }
@@ -13251,7 +13251,7 @@ void test_dev9p_no_memory_is_told(void) {
         // The pool is filled once the thread has what it needs to run.
         TEST_YIELD_UNTIL_SOFT(g_nm.here || test_dying_done(&g_nm_thread));
         (void)image_cache_evict_idle_for_test();
-        const u32 park = k == 0 ? capacity_pool_pages() - capacity_pool_charged() : 0;
+        const u32 park = k == 0 ? capacity_pool_pages() - noisy_pool_charged() : 0;
         if (park) capacity_pool_park_for_test(park);
         __atomic_store_n(&g_nm.go, true, __ATOMIC_RELEASE);
         TEST_YIELD_UNTIL_SOFT(test_dying_done(&g_nm_thread));
