@@ -159,24 +159,23 @@ fn start(
         return Err("bad slot grant");
     };
     keeper()?;
-    let (child, mut record, mut startup) = launch_owner::<true>(provider)?;
+    let (child, mut record, mut startup) = launch_owner::<true>(provider, Contract::Pool)?;
     let owner = &mut pending.owner;
     *owner = Watch::new(child);
     let output = pending.output.insert(owner.output()?);
-    let [hz, mv, "read-only"] = exchange(
+    let Some(CardWords::Pool([hz, mv])) = exchange(
         &mut startup,
         output,
-        Reply::OwnerReady,
+        Reply::OwnerReady(Contract::Pool),
         Some((&mut record, base)),
         None,
         || { keeper()?; owner.live() },
-    )?.ok_or("missing EMC1")? else {
-        return Err("unexpected EMC1 profile");
+    )? else {
+        return Err("missing EMC2 pool profile");
     };
     drop(record);
-    // This is the only conversion to a writable profile. Both values
-    // come from the complete, base-checked EMC1 record. The read-only
-    // experiments still pass all three words through unchanged.
+    // The complete EMC2 record supplies both words. spawn_driver adds
+    // the mandatory notice argument with the inherited pipe below.
     let words = [String::from(hz), String::from(mv)];
     let pair = residents.notice.as_ref().ok_or("missing card notice")?;
     quiet(output)?;

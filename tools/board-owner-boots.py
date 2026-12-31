@@ -15,7 +15,8 @@ high, silent, stuck   at second AT of the guest's clock it goes wrong, while a p
 panel, panel-stuck   as high and as stuck, and it goes wrong under the open panel: the card gets quiet while nobody has typed a key yet. `panel` shows how
          soon, and `panel-stuck` that the disk saves by its own clock there
 killed   good answers; the Warden is killed while a program writes; the same, and the Warden says nothing of it
-last     good answers, a long read, `fshalt`
+last     good answers, a long read of files that lie on the card, `fshalt`. QEMU's log of the blocks that its card gave says that they came from
+         there (what is in /bin lies in memory, and a read of it asks nothing of the card)
 trial    a login, and the lines of the file that TYPED names, one after the other; the card is not written. It judges nothing
 
 At once is measured: CAUSE has what the made-up firmware says when it goes wrong, and within how many seconds the sentence has to come,
@@ -29,6 +30,7 @@ build/kernel/thylacine.bin and tools/board-boots.py. QEMU has the board's random
 kernel has to be built to do without: such a kernel, and these two examples, must never get to a real board. The starts of a chain have one
 kernel, one archive, one judge, this file, and one starter, board-boots.py. A PASS names them by their SHA-256. A start is in the chain from its beginning, and
 one that did not pass stays there as FAILED: what it wrote is not looked at, but the verdicts behind it name it.
+Every case but `trial` wants the words of the pool's contract too (POOL), so an archive that writes to the card by an older one does not pass.
 
 "No byte behind it" is the time of the image's last write against the time at which this program read the sentence: a write
 in the moment between the guest's print and that reading would not be seen. The disk saves some five seconds apart, so a server that lived on for
@@ -36,7 +38,7 @@ less than that may have had nothing to write: that it is gone says /ctl/procs, t
 QUIET seconds behind the sentence, for somebody may start it again. In `panel` `board-owner save-often` has the card written all the time: there its last write alone tells when the server ended.
 In `panel-stuck` nobody makes the disk save, for that would hide whether its own clock does it under a panel. Both say how long a server would have to write on to be seen.
 
-OUT/said, OUT/timed (seconds since the first instruction), OUT/qemu. The last line is
+OUT/said, OUT/timed (seconds since the first instruction), OUT/qemu, and OUT/reads where a long read is. The last line is
 "BOARD-OWNER PASS case kernel SUM archive SUM judge SUM starter SUM behind CASES", "BOARD-OWNER FAIL case why" or "BOARD-OWNER DONE trial ...". The rule has been
 seen when `last` passes behind late, high, panel, silent, stuck, panel-stuck and killed, and none of them FAILED. That the pool is whole behind a start is tools/board-pool-check.py's to say.
 Not a tools/test-*.py: the host checkers' gate would start its guests. Its own test is tools/test-board-owner-boots.py."""
@@ -63,12 +65,18 @@ CODE = rb"\x1b\[[0-9;?]*[A-Za-z]"
 BEGIN = rb"[\r\n](?:" + CODE + rb")*"        # where a line begins. What a program of the log says may stand behind a prompt, or in the middle of a line that another one writes in pieces: it is counted, wherever it stands
 EXTINCT = rb"EXTINCTION:[^\r\n]*[\r\n]"
 NEVER = EXTINCT + rb"|power: the firmware refused|joey: card-notice did not start[^\r\n]*[\r\n]"
+# What a pool that is written says of its clock, in this order before the card's server is ready: the Warden asks for the pool's record, the made-up firmware names the highest rate it can set, and the card gets
+# a clock that is divided for 800 MHz. An archive from before that contract has other words, and does all the rest as well. How each line begins, how it has to go on, what it is: a line that begins so stands there once.
+PACE = rb"at 50000 kHz at most over 4 line\(s\)"
+HIGHEST = rb"00030004 answered 80000008: 0000000c 1dcd6500[\r\n]"
+POOL = [(b"warden: board-owner ", rb"pool-record=3 no hardware, DMA or driver rights[\r\n]", "what the Warden asks its owner for"), (b"board-owner: its supported maximum: ", HIGHEST, "the firmware's highest rate"),
+        (b"cardfs: a card of ", rb"\d+ MiB " + PACE + rb"[\r\n]", "the card and its clock")]
 # joey's boot tests have a program that crashes on purpose, `crash-probe`.
-BAD = re.compile(NEVER + rb"|Both disks are unavailable[^\r\n]*[\r\n]|board-owner: (?!QEMU ONLY: the firmware is made up|the firmware took|(?:the clock's state|its measured rate|the selector's pin|its level): [0-9a-f]{8} answered)[^\r\n]*[\r\n]"
+BAD = re.compile(NEVER + rb"|Both disks are unavailable[^\r\n]*[\r\n]|board-owner: (?!QEMU ONLY: the firmware is made up|the firmware took|its supported maximum: " + HIGHEST + rb"|(?:the clock's state|its measured rate|the selector's pin|its level): [0-9a-f]{8} answered)[^\r\n]*[\r\n]"
                  rb"|joey: DAEMON EXITED: warden[^\r\n]*[\r\n]|warden: (?:slot watch ended|cardfs pid=\d+ ended|lost cardfs|cannot track cardfs|card boot re|required cardfs|shutdown keeper disappeared|owner rehearsal needs|power-key gave up|(?!crash-probe )\S+ pid=\d+ exited)[^\r\n]*[\r\n]")
 
 # Behind the writer's start only those may speak that have to: nobody takes the card up again, and no other program of the Warden's ends.
-MAY = (rb"lost cardfs |slot watch ended |\S+ pid=\d+ exited |the slot is not what it was|QEMU ONLY: [^\r\n]* from now on|the firmware took |the firmware gives no answer |the clock's state: |its measured rate: |the selector's pin: |its level: "
+MAY = (rb"lost cardfs |slot watch ended |\S+ pid=\d+ exited |the slot is not what it was|QEMU ONLY: [^\r\n]* from now on|the firmware took |the firmware gives no answer |the clock's state: |its measured rate: |the selector's pin: |its level: |its supported maximum: " + HIGHEST +
        rb"|card-notice pid=\d+ status=0|warden pid=\d+ signal=9")
 LOST = re.compile(NEVER + rb"|(?:warden|cardfs|board-owner|joey: DAEMON EXITED): (?!" + MAY + rb")[^\r\n]*[\r\n]")
 
@@ -157,11 +165,15 @@ def login(c, rec):
     card = rb"warden: cardfs pid=(\d+) up \(READY\) -> serving /srv/card" + (b"" if rec["case"] == "trial" else rb" with board-owner pid=(\d+)") + rb"\r?\n"
     for line, what in ((rb"warden: power-key pid=\d+ up \(READY\) without a button\r?\n", "the keeper of a shutdown"), (card, "the card's server"), ("joey: warden resident (keeps no compositor)", "a Warden that stays")):
         c.at = start; m = c.until(line, what); ends.append(m.end())
-        if line is card: rec["ready"] = c.when(m.start()); rec["pids"] = [int(x) for x in m.groups()]
+        if line is card: up = m.start(); rec["ready"] = c.when(up); rec["pids"] = [int(x) for x in m.groups()]
     if rec["case"] != "trial":
         c.at = start; got = c.until(rb"board-owner: QEMU ONLY: the firmware is made up, Scenario\(([^\r\n]*)\)\r?\n", "the owner's scenario")[1].decode()
         want = "None" if (what := play(rec)) == "good" else "Some(({}({}), {}))".format(*(x.capitalize() for x in re.fullmatch(r"(\w+)-(\w+)=(\d+)", what).group(2, 3, 1)))
         if got != want: raise Fault(f"the owner plays {got}, wanted was {want}")
+        told = [list(re.finditer(re.escape(head) + rb"[^\r\n]*[\r\n]", c.all[:up])) for head, _, _ in POOL]
+        for lines, (head, rest, what) in zip(told, POOL):
+            if len(lines) != 1 or not re.fullmatch(re.escape(head) + rest, lines[0][0]): raise Fault(f"{what}, before the server is ready: {[m[0].decode(errors='replace').strip() for m in lines]}: this is no pool of this contract")
+        if (order := [lines[0].start() for lines in told]) != sorted(order): raise Fault(f"{', '.join(what for _, _, what in POOL)}: they do not stand in this order")
     c.at = max(ends)
     c.until("Thylacine login: ", "a login"); c.type("michael\r")
     c.until("password: ", "the password's question"); c.type("correct-horse-battery-staple-v1\r")
@@ -177,6 +189,11 @@ def alive(c, *names, gone=()):
         if len(rows) != (name not in gone): raise Fault(f"{name} is alive {len(rows)} times in /ctl/procs")
         pids += map(int, rows)
     return pids
+
+
+def pages(c):
+    """How many pages the card's server has."""
+    return int(re.search(rb"\n *\d+ +\d+ +cardfs +ALIVE +\d+ +(\d+)", plain(c.ask("cat procs", 120)))[1])
 
 
 def there(c, rec, *more):
@@ -275,6 +292,11 @@ def size(c, path):
     return int(got[1])
 
 
+def given(c):
+    """How many bytes the card has given since the start, by QEMU's log."""
+    return sum(int(n, 16) for n in re.findall(rb"sdcard_read_block [^\n]*size 0x([0-9a-f]+)", c.reads.read_bytes()))
+
+
 def look(c, old):
     """What an earlier start wrote, as this start's guest reads it."""
     need, last, needbig = old["need"], old["last"], old["needbig"]; name = f"{old['case']}'s"
@@ -318,7 +340,7 @@ def ending(c):
     tail = c.all[start:] + b"\n"
     if bad := BAD.search(tail): raise Fault(f"{bad[0].decode(errors='replace').strip()} (while it switched off)")
     told = [(m.start(), m[1]) for m in re.finditer(rb"(?<=\n)cardfs: the pool's file is closed: ([^\r\n]*)[\r\n]", c.all)]
-    if len(told) != 1 or not re.fullmatch(rb"no request had to be repeated, at \d+ kHz at most over 4 line\(s\)", told[0][1]) or not start < told[0][0] < c.all.rfind(STEPS[-1]):
+    if len(told) != 1 or not re.fullmatch(rb"no request had to be repeated, " + PACE, told[0][1]) or not start < told[0][0] < c.all.rfind(STEPS[-1]):
         raise Fault(f"the last word of the card's server at a shutdown is {told}")
     if b"Thylacine login: " in tail: raise Fault("a login was offered while the machine shut down")
 
@@ -451,12 +473,13 @@ def run(b, case, a, rec, chain):
     with tempfile.TemporaryDirectory() as d, (out / "qemu").open("wb") as log, (out / "timed").open("w") as timed:
         s = pathlib.Path(d)
         vm = subprocess.Popen(["qemu-system-aarch64", "-M", "raspi4b", "-kernel", str(a["tree"] / "build/kernel/thylacine.bin"), "-display", "none", "-monitor", "none", "-S",
+            *(["-trace", "sdcard_read_block", "-D", str(out / "reads")] if kind in ("first", "last") else []),
             "-chardev", f"socket,id=wire,path={s / 'w'},server=on,wait=off,mux=on,logfile={out / 'said'}", "-serial", "chardev:wire", "-gdb", f"unix:{s / 'g'},server=on,wait=off",
             "-drive", f"if=none,id=card,format=raw,file={a['card']}" + (",snapshot=on" if kind == "trial" else ""), "-device", "sd-card,drive=card,bus=/generic-sdhci/sd-bus",
             "-device", f"loader,file={out / 'tree'},addr={case.tree:#x},force-raw=on", "-device", f"loader,file={a['ramfs']},addr={AT:#x},force-raw=on"], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         try:
             began = time.time(); wire = b.Lines(s / "w", began + 30); b.Debugger(s / "g", began + 30).start(case.x0, case.entry)
-            c = Console(wire.s, timed, time.time(), a["card"]); set_by = time.time() - time.monotonic()
+            c = Console(wire.s, timed, time.time(), a["card"]); c.reads = out / "reads"; set_by = time.time() - time.monotonic()
             if whole(c, rec, chain):       # it switched itself off
                 try: code = vm.wait(30)
                 except subprocess.TimeoutExpired: raise Fault("the console is closed, and QEMU has not ended")
@@ -475,8 +498,11 @@ def whole(c, rec, chain):
     if rec["case"] == "late": return late(c, rec)
     if rec["case"] in ("killed", *STOPS): return (panel if rec["case"] in STOPS else killed)(c, rec)
     if rec["case"] in ("last", "first"):
-        n = 40_000_000; got = plain(c.ask(f"cat /bin/* | head -c {n} | wc -c"))
+        n = 40_000_000; had, before = pages(c), given(c); got = plain(c.ask(f"cat /goroot/bin/* | head -c {n} | wc -c")); came, has = given(c) - before, pages(c)
         if not re.search(rb"\n *%d *\n" % n, got): raise Fault(f"a long read: {got[-80:]!r}")
+        if came < n: raise Fault(f"a long read: of {n} bytes the card gave {came}, so the rest came from elsewhere")
+        if has != had: raise Fault(f"a long read: the card's server had {had} pages before it and has {has} behind it")
+        print(f"a long read: {n} bytes, and the card gave {came} meanwhile; its server has {has} pages, as before", flush=True)
         elevated(c, "power", "CAP_POWER"); alive(c, "cardfs", "board-owner", "card-notice"); ending(c); return True
     return fault(c, rec)
 
