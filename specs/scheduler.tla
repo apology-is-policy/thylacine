@@ -880,6 +880,46 @@ Liveness_Wfi ==
 Spec_Live_Wfi == Init /\ [][Next]_vars /\ Liveness_Wfi
 
 (***************************************************************************)
+(* S29-831: a thread that only a TOLD peer can run.                        *)
+(*                                                                         *)
+(* In scheduler_liveness_wfi.cfg there is one thread, and one that is      *)
+(* queued on a CPU with none to run is taken there: NotifyWFIPeer is never *)
+(* enabled in it. Here the first CPU keeps its thread for good, so a       *)
+(* thread that is woken onto it runs only if an idle peer is told, wakes   *)
+(* and steals it. Two threads, and yet each queue has one at most, so the  *)
+(* CHOOSE of Resume and Yield decides nothing.                             *)
+(*                                                                         *)
+(* An idle looks for work before it parks (sched_idle_park), hence the     *)
+(* guard on EnterWFI; that a look and a park can have a placement between  *)
+(* them is sched_tickless.tla's. The bound on IPIs bounds the rounds: a    *)
+(* thread is woken while one is left, and else sleeps.                     *)
+(***************************************************************************)
+BusyCpu == CHOOSE c \in CPUs : TRUE
+
+NextBusy ==
+    \/ \E cpu \in CPUs \ {BusyCpu} :
+          Yield(cpu) \/ Block(cpu) \/ Resume(cpu) \/ WaitOnCond(cpu)
+    \/ /\ \A p \in CpuPair : ipi_send_seq[p] < MaxIPIs
+       /\ WakeAll \/ \E t \in Threads : Wake(t)
+    \/ \E s, v \in CPUs : Steal(s, v)
+    \/ \E s, d \in CPUs : IPI_Deliver(s, d)
+    \/ /\ \A c \in CPUs : runq[c] = {}
+       /\ \E cpu \in CPUs : EnterWFI(cpu)
+
+Fair_Busy ==
+    /\ \A cpu \in CPUs : SF_vars(Resume(cpu))
+    /\ \A p \in CpuPair : SF_vars(Steal(p[1], p[2])) /\ SF_vars(IPI_Deliver(p[1], p[2]))
+
+Spec_Live_Busy ==
+    /\ Init
+    /\ [][NextBusy \/ \E s, d \in CPUs : NotifyWFIPeer(s, d)]_vars
+    /\ Fair_Busy
+    /\ \A p \in CpuPair : SF_vars(NotifyWFIPeer(p[1], p[2]))
+
+(* The same with nobody told: LatencyBound is violated. *)
+Spec_Live_Busy_Untold == Init /\ [][NextBusy]_vars /\ Fair_Busy
+
+(***************************************************************************)
 (* P4-Ic6 / R12-sched: HardwareWakeProgress.                               *)
 (*                                                                         *)
 (* Every non-cond-waiter SLEEPING thread eventually leaves SLEEPING.       *)

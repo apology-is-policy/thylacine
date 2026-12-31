@@ -493,8 +493,8 @@ static volatile u32 g_idle_place_rotate;
 // it readies now it runs itself, at the end of the interrupt or of the park that it
 // is in: another CPU would have to be woken for it. idle_in_wfi does not say so, being
 // FALSE from the end of the WFI on, that is for every deadline and every interrupt
-// that ended it. `cpu` is the caller's idea of where it runs: an idle never moves, so
-// where the current thread is that CPU's idle it is right.
+// that ended it. Only the CPU that asks can be at rest: for any other's `cs` the answer
+// is no, for an idle never moves and so is current on its own CPU alone.
 static bool cpu_rests(struct CpuSched *cs) {
     struct Thread *cur = current_thread();
     return cur && cur == cs->idle && !cpu_has_queued_work(cs);
@@ -505,9 +505,9 @@ static bool cpu_rests(struct CpuSched *cs) {
 // it -- instead of the enqueue-locally + kick-ONE-peer-to-PULL path the retired
 // 1 kHz re-poll backstopped (the TI-3 boot regression). Returns prev_cpu when
 // the waker is itself at rest (it runs the work on its own IRQ-return -- no needless
-// migration; the second of a burst goes to a peer) OR no peer is idle (the saturated
-// regime: keep local; the busy-side
-// overload kick (TI-4c) then rebalances). The idle_in_wfi read is the same
+// migration; the second of a burst goes to a peer), and DTB_MAX_CPUS when no CPU is
+// idle (the saturated regime: the caller keeps it local or places it by capacity; the
+// busy-side overload kick (TI-4c) then rebalances). The idle_in_wfi read is the same
 // volatile hint sched_notify_idle_peer uses; a stale TRUE only costs a harmless
 // IPI to a just-woken CPU. The place+IPI no-lost-wake is sched_tickless.tla's
 // register-then-observe (idle_in_wfi set BEFORE the peer's arm + WFI); safety
@@ -515,7 +515,7 @@ static bool cpu_rests(struct CpuSched *cs) {
 static unsigned select_idle_target(unsigned prev_cpu) {
     if (prev_cpu < DTB_MAX_CPUS && cpu_rests(&g_cpu_sched[prev_cpu]))
         return prev_cpu;
-    if (smp_cpu_online_count() <= 1) return prev_cpu;
+    if (smp_cpu_online_count() <= 1) return DTB_MAX_CPUS;
     u32 base = t_atomic_fetch_add_relaxed_u32((u32 *)&g_idle_place_rotate, 1u);
     for (unsigned k = 0; k < DTB_MAX_CPUS; k++) {
         unsigned i = (unsigned)((base + k) % DTB_MAX_CPUS);
@@ -525,7 +525,7 @@ static unsigned select_idle_target(unsigned prev_cpu) {
         if (!peer->idle_in_wfi) continue;
         return i;
     }
-    return prev_cpu;
+    return DTB_MAX_CPUS;
 }
 
 // Affinity-ready predicate (the priority/affinity pluggable seam, user-ratified
@@ -561,10 +561,10 @@ unsigned select_target_cpu(struct Thread *t, unsigned prev_cpu) {
     // stays UP-like (no cross-CPU placement; the ready_on cross-CPU enqueue test
     // relies on the placed thread sitting still until removed). Composes with
     // HMP: on a hetero topology the capacity placement below applies when no
-    // peer is idle.
+    // CPU is idle, the waking one included.
     if (g_sched_notify_enabled) {
         unsigned idle = select_idle_target(prev_cpu);
-        if (idle != prev_cpu && thread_may_run_on(t, idle)) return idle;
+        if (idle < DTB_MAX_CPUS && thread_may_run_on(t, idle)) return idle;
     } else {
         // The test phase stays UP-like for the capacity placement too: an
         // unpinned thread placed on another CPU gets no IPI there (ready_on
@@ -871,7 +871,8 @@ static struct Thread *pick_next(struct CpuSched *cs) {
 //
 // `sched_set_notify_enabled(true)` is called from boot_main between
 // `test_run_all()` and `joey_run()`. After that point, every ready() /
-// wakeup() call wakes an idle peer if any.
+// wakeup() call wakes an idle peer if any, but for a thread that the waking CPU
+// is at rest to take itself (cpu_rests).
 //
 // Reads/writes of g_sched_notify_enabled use volatile + relaxed — the
 // flag is set once at boot, observed by every CPU; no synchronization

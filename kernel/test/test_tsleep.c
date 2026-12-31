@@ -731,9 +731,11 @@ void test_timerbase_secondary_links_on_cpu0(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after the consumer freed");
 }
 
-// timerbase.a_cpu_at_rest_runs_what_it_wakes, timerbase.two_that_wake_at_once_run_at_once
+// timerbase.a_cpu_at_rest_runs_what_it_wakes, timerbase.a_small_cpu_at_rest_runs_it_too,
+// timerbase.two_that_wake_at_once_run_at_once
 //   Sleepers whose deadlines cpu0's idle serves, with placement on as in production. One
-//   that it wakes runs there, and no peer gets an interrupt for it. Of two that it wakes
+//   that it wakes runs there, and no peer gets an interrupt for it, also where the thread
+//   is a heavy one and cpu0 smaller than its peers. Of two that it wakes
 //   at once the second does not wait behind the first: each stays awake until it has seen
 //   the other so, with no tick in between, which would have a peer take the one that waits.
 #define TR_ROUNDS 12u
@@ -762,6 +764,7 @@ static void tr_sleeper(void *arg) {
     for (unsigned r = 0; r < TR_ROUNDS; r++) {
         bool here = smp_cpu_idx_self() == 0;
         u64 before = sched_cpu_ctxt(0);
+        current_thread()->util = SCHED_CAPACITY_SCALE;
         (void)tsleep(&g_tr_rendez[i], tsl_cond_false, NULL, g_tr_start + (r + 1u) * 10u * TB_MS);
         int cpu = (int)smp_cpu_idx_self();
         if (g_tr_n == 2u) {
@@ -788,9 +791,12 @@ static u64 tr_peer_kicks(void) {
     return sum;
 }
 
-// `n` sleepers through their rounds, from cpu0 on; how many interrupts the peers got.
-static void tr_run(unsigned n, u64 *kicks) {
+// `n` sleepers through their rounds, from cpu0 on, which is `small` or as big as its
+// peers; how many interrupts those got.
+static void tr_run(unsigned n, bool small, u64 *kicks) {
     struct Thread *c[2];
+    u32 caps[DTB_MAX_CPUS];
+    for (unsigned p = 0; p < DTB_MAX_CPUS; p++) caps[p] = p == 0 ? SCHED_CAPACITY_SCALE / 2u : SCHED_CAPACITY_SCALE;
     bool parked = false;
     g_tr_ran = false;
     for (int k = 0; k < 200 && !parked; k++) {
@@ -810,21 +816,23 @@ static void tr_run(unsigned n, u64 *kicks) {
     }
     g_tr_start = timer_now_ns() + 10u * TB_MS;
     for (unsigned i = 0; i < n; i++) ready(c[i]);
+    if (small) sched_capacity_override_for_test(caps, DTB_MAX_CPUS);
     sched_set_notify_enabled(true);
     *kicks = tr_peer_kicks();
     (void)tsleep(&g_tr_end, tr_all_ended, (void *)(uintptr_t)n, timer_now_ns() + 10u * TB_S);
     *kicks = tr_peer_kicks() - *kicks;
     sched_set_notify_enabled(false);
+    if (small) sched_capacity_init();
     TEST_ASSERT(tr_all_ended((void *)(uintptr_t)n), "every sleeper went through its rounds");
     for (unsigned i = 0; i < n; i++) TEST_KTHREAD_JOIN(c[i], &g_tr_exited[i]);
     g_tr_ran = true;
 }
 
-void test_timerbase_a_cpu_at_rest_runs_what_it_wakes(void) {
+static void tr_one_stays(bool small) {
     if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
         return;
     u64 kicks = 0;
-    tr_run(1, &kicks);
+    tr_run(1, small, &kicks);
     if (!g_tr_ran) return;
     unsigned kept = 0;
     for (unsigned r = 0; r < TR_ROUNDS; r++) kept += g_tr_cpu[r] == 0;
@@ -833,11 +841,14 @@ void test_timerbase_a_cpu_at_rest_runs_what_it_wakes(void) {
     TEST_ASSERT(kicks < TR_ROUNDS / 2u, "no peer is interrupted for it");
 }
 
+void test_timerbase_a_cpu_at_rest_runs_what_it_wakes(void) { tr_one_stays(false); }
+void test_timerbase_a_small_cpu_at_rest_runs_it_too(void) { tr_one_stays(true); }
+
 void test_timerbase_two_that_wake_at_once_run_at_once(void) {
     if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
         return;
     u64 kicks = 0;
-    tr_run(2, &kicks);
+    tr_run(2, false, &kicks);
     if (!g_tr_ran) return;
     unsigned met = 0;
     for (unsigned r = 0; r < TR_ROUNDS; r++) met += g_tr_met[0][r] && g_tr_met[1][r];
