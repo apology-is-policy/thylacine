@@ -1,0 +1,42 @@
+# THROWAWAY: not to land.
+name: leda-kernel
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+jobs:
+  hosts:
+    name: hosts-${{ matrix.t.name }}-${{ matrix.i }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy: {fail-fast: false, matrix: {i: [0, 1, 2, 3, 4, 5, 6, 7], t: [{name: new, ref: ''}]}}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: here}
+      - uses: actions/checkout@v4
+        with: {path: tree, ref: '${{ matrix.t.ref }}'}
+      - run: |
+          for i in 1 2 3 4 5 6 7 8; do wget -qO key.asc --timeout=20 https://apt.llvm.org/llvm-snapshot.gpg.key || true; grep -q 'BEGIN PGP PUBLIC KEY' key.asc && break; echo "no key at try $i, $(wc -c < key.asc) bytes"; sleep 15; done; sudo cp key.asc /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang-22 lld-22 llvm-22 libclang-rt-22-dev device-tree-compiler > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          sudo sysctl -w vm.mmap_rnd_bits=28 || true; python3 here/.try/hosts.py tree logs ${{ matrix.i }} 8
+  card:
+    name: card-${{ matrix.i }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    strategy: {fail-fast: false, matrix: {i: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]}}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustc -V; python3 -B .try/cardpart.py ${{ matrix.i }} 10 "$RUNNER_TEMP/logs"
+  examples:
+    name: examples
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup toolchain install 1.97.1 --profile minimal -t aarch64-unknown-none > "$RUNNER_TEMP/r" 2>&1 || { tail -n 5 "$RUNNER_TEMP/r"; exit 1; }; export RUSTUP_TOOLCHAIN=1.97.1; python3 -B tools/patch-crates.py > "$RUNNER_TEMP/p" 2>&1 || { tail -n 8 "$RUNNER_TEMP/p"; exit 1; }; cd usr; cargo fetch --locked > "$RUNNER_TEMP/f" 2>&1 || { tail -n 8 "$RUNNER_TEMP/f"; exit 1; }; bad=0
+          one() { if cargo build --release --locked "$@" > "$RUNNER_TEMP/c" 2>&1; then echo "SUMMARY built $*, $(grep -c '^warning' "$RUNNER_TEMP/c") warnings"; else echo "FAIL $*"; grep -A8 '^error' "$RUNNER_TEMP/c" | head -n 60; bad=1; fi; }
+          one -p warden --example qemu-owner-card; one -p board-owner --example qemu-owner; one -p warden --example qemu-card; one -p board-owner; one -p warden; one -p cardfs
+          for f in ../build/usr-rs/aarch64-unknown-none/release/examples/qemu-owner ../build/usr-rs/aarch64-unknown-none/release/examples/qemu-owner-card; do [ -f "$f" ] && sha256sum "$f" | sed 's/^/SUMMARY /' || { echo "FAIL no $f"; bad=1; }; done; exit $bad
