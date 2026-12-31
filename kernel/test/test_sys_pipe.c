@@ -138,20 +138,20 @@ void test_sys_pipe_ring_comes_out_of_the_pool(void) {
     hidx_t rd = -1, wr = -1;
     bool warm = sys_pipe_for_proc(p, &rd, &wr) == 0 && handle_close(p, rd) == 0 &&
                 handle_close(p, wr) == 0;           // the handle table is there now
-    u32  was  = capacity_pool_charged();
+    u32  was  = test_pool_own();
     int  mk   = sys_pipe_for_proc(p, &rd, &wr);
-    u32  two  = capacity_pool_charged() - was;
+    u32  two  = test_pool_own() - was;
     if (mk == 0) (void)handle_close(p, rd);
-    u32  one  = capacity_pool_charged() - was;
+    u32  one  = test_pool_own() - was;
     if (mk == 0) (void)handle_close(p, wr);
-    u32  none = capacity_pool_charged() - was;
+    u32  none = test_pool_own() - was;
 
     u32  park = capacity_pool_pages() - was - 1u;
     capacity_pool_park_for_test(park);
     u64  made = pipe_total_allocated();
     hidx_t a = -1, b = -1;
     int  full = sys_pipe_for_proc(p, &a, &b);
-    bool kept = pipe_total_allocated() == made && capacity_pool_charged() == was + park &&
+    bool kept = pipe_total_allocated() == made && test_pool_own() == was + park &&
                 !handle_is_reserved(p, 0) && !handle_is_reserved(p, 1);
     p->principal_id = PRINCIPAL_SYSTEM;
     int  tcb  = sys_pipe_for_proc(p, &a, &b);

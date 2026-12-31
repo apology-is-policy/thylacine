@@ -41,10 +41,12 @@
 struct own {
     struct MemoryAccount *up, *a;
     u64 metas, unpaired;
-    u32 pool;
+    u32 pool, all;
+    bool helped;            // another thread charges or frees for the test: judged by the whole pool
 };
 static bool own_begin(struct own *o) {
-    *o = (struct own){ .metas = META(account_root()), .unpaired = account_unpaired(), .pool = capacity_pool_charged() };
+    *o = (struct own){ .metas = META(account_root()), .unpaired = account_unpaired(),
+                        .pool = test_pool_own(), .all = capacity_pool_charged() };
     o->up = account_child(account_root());
     o->a  = o->up ? account_child(o->up) : NULL;
     return o->a != NULL;
@@ -56,7 +58,8 @@ static const char *own_end(struct own *o, const char *error) {
     if (o->up) account_unref(o->up);
     if (!error && META(account_root()) != o->metas) error = "an account is left";
     if (!error && account_unpaired() != o->unpaired) error = "a refund had no charge";
-    if (!error && capacity_pool_charged() != o->pool) error = "a page is left on the pool";
+    if (!error && (o->helped ? capacity_pool_charged() != o->all : test_pool_own() != o->pool))
+        error = "a page is left on the pool";
     return error;
 }
 static bool own_limit(struct MemoryAccount *a, unsigned cls, u64 pages) {
@@ -76,11 +79,11 @@ void test_account_own_pages_stop_at_the_limit(void) {
     OC(own_begin(&o), "two accounts");
     OC(own_limit(o.a, CLASS_ALLOC, 4), "four pages");
     OC((two = own_block(o.a, 1, false)) && (more = own_block(o.a, 1, false)), "are had in two blocks");
-    OC(USED(o.a) == 4u && USED(o.up) == 4u && capacity_pool_charged() == o.pool + 2u * OWN_META + 4u,
+    OC(USED(o.a) == 4u && USED(o.up) == 4u && test_pool_own() == o.pool + 2u * OWN_META + 4u,
        "and counted once at each level and in the pool");
     OC(!(no = own_block(o.a, 0, false)), "a fifth is refused");
     OC(!(no = own_block(o.a, 0, true)), "to a payer that the pool never refuses too");
-    OC(USED(o.a) == 4u && USED(o.up) == 4u && capacity_pool_charged() == o.pool + 2u * OWN_META + 4u,
+    OC(USED(o.a) == 4u && USED(o.up) == 4u && test_pool_own() == o.pool + 2u * OWN_META + 4u,
        "and charged nowhere");
     free_pages(two, 1);
     two = NULL;
@@ -215,6 +218,7 @@ static const char *own_run(const char *(*body)(struct MemoryAccount *a)) {
     struct own o;
     const char *error = NULL;
     OC(own_begin(&o), "two accounts");
+    o.helped = true;
     g_own_body = body;
     g_own_account = o.a;
     g_own_error = "the Proc did not get to its end";
@@ -451,6 +455,7 @@ void test_account_a_late_limit_counts_what_was_on_its_way(void) {
     const char *error = NULL;
     u64 ours = 0;
     OC(own_begin(&o), "two accounts");
+    o.helped = true;
     for (u32 round = 0; round < LATES; round++) {
         g_late.up = o.up;
         g_late.round = round;
@@ -586,6 +591,7 @@ void test_account_one_page_has_one_owner(void) {
     const char *error = NULL;
     struct Thread *t[RACERS] = { NULL };
     OC(own_begin(&o), "two accounts");
+    o.helped = true;
     OC(own_limit(o.up, CLASS_ALLOC, 1), "one page");
     g_race_a = o.a;
     g_race_error = NULL;
@@ -768,6 +774,7 @@ void test_account_siblings_share_one_limit(void) {
         for (u32 j = 0; j < SIB_HOLDS; j++) s->hold[j].pages = 0u;
     }
     OC(own_begin(&o) && (b = account_child(o.up)), "two accounts under one");
+    o.helped = true;
     OC(own_limit(o.up, CLASS_ALLOC, SIB_ROOM), "room for eight pages above them");
     g_sib_up = o.up;
     g_sib[0].a = o.a;
@@ -849,6 +856,7 @@ void test_account_own_a_session_and_what_it_caches(void) {
     larder_use_pool(&g_ses_cache);
     g_ses_grew = g_ses_read = g_ses_cached = 0u;
     OC(own_begin(&o) && p, "two accounts and a Proc");
+    o.helped = true;
     test_proc_adopt(p, o.a);
 
     OC(p9_session_charge(p, 4096, 4096, &c) && c.pages != 0u && META(o.a) == c.pages, "a session is on the attacher");

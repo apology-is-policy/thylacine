@@ -507,7 +507,7 @@ void test_dma_plan_is_what_an_object_takes(void) {
     TEST_ASSERT(a && m, "an account and a program");
     struct voucher_list l = { 0 };
     const char *error = NULL;
-    const u32 pool = capacity_pool_charged();
+    const u32 pool = test_pool_own();
     for (u32 i = 0; !error && i < 2u * sizeof(sizes) / sizeof(sizes[0]); i++) {
         u64 size = sizes[i / 2u], id = 0, left = 0, pages = kobj_dma_plan_pages(size);
         struct funding f = { 0 };
@@ -524,14 +524,14 @@ void test_dma_plan_is_what_an_object_takes(void) {
             if (!error && (f.pages != 0u || account_used(a, CLASS_ALLOC) != pages)) error = "all of it spent";
             for (u32 b = 0; !error && b < k->nblk; b++)
                 if (!(k->blk[b].pages->flags & PG_USER))                 error = "on blocks that are the pool's now";
-            if (!error && capacity_pool_charged() != pool + pages)       error = "which counts each page once";
+            if (!error && test_pool_own() != pool + pages)       error = "which counts each page once";
         }
         funding_end(&f, &l);
         (void)voucher_close(&l, id, a);
         if (k) kobj_dma_unref(k);
         if (!error && (account_used(a, CLASS_ALLOC) != 0u || account_reserved_for_test(a, CLASS_ALLOC) != 0u))
             error = "and it goes back with the object";
-        if (!error && capacity_pool_charged() != pool) error = "to the pool as well";
+        if (!error && test_pool_own() != pool) error = "to the pool as well";
     }
     voucher_list_close(&l);
     voucher_maker_unref(m);
