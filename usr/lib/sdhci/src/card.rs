@@ -51,7 +51,7 @@ pub enum Error {
     NoCard,
     /// A controller or a card that is not driven here.
     Unfit(&'static str),
-    /// Nobody knows that the card's signals are at 3.3 V. The bus modes that it names, or what the controller or the card said in place of them (0 if nothing).
+    /// Nobody knows that the card's signals are at 3.3 V. `why` ends with what `word` is: the bus modes that the card names, or what the controller or the card said in place of them.
     Level { why: &'static str, word: u32 },
     /// The controller did not do in time what it was asked.
     Controller(&'static str),
@@ -70,7 +70,7 @@ impl fmt::Display for Error {
             Error::ReadOnly => f.write_str("a write to what can only be read"),
             Error::NoCard => f.write_str("no card answers"),
             Error::Unfit(why) | Error::Controller(why) => f.write_str(why),
-            Error::Level { why, word } => write!(f, "{why} ({word:#x}). It gets no clock any more. Switch the machine off, take the card out and put it back: a restart is not enough"),
+            Error::Level { why, word } => write!(f, "{why} {word:#x}. The card gets no clock any more. Switch the machine off, take the card out and put it back: a restart is not enough. If it says so again, use another card"),
             Error::Command { index, status } if status & ERRORS == 0 => write!(f, "CMD{index} did not end in time"),
             Error::Command { index, status } => write!(f, "CMD{index} failed, the controller's status is {status:#010x}"),
             Error::Card { index: 13, answer } if answer & CARD_ERRORS == 0 => write!(f, "the card is not ready in time, its answer to CMD13 is {answer:#010x}"),
@@ -334,14 +334,19 @@ impl<R: Regs> Card<R> {
             Err(e) => return Err(e),
         }
         let mut first = [0; SECTOR];
-        c.tried(true, |c| c.read_once(0, &mut first)).map_err(|e| if c.r.now() >= end { c.held_back.unwrap_or(e) } else { e })?;
+        if let Err(e) = c.tried(true, |c| c.read_once(0, &mut first)) {
+            let e = if c.r.now() >= end { c.held_back.unwrap_or(e) } else { e };
+            c.no_clock();
+            return Err(e);
+        }
         c.first = first;
         (c.over, c.back, c.until) = (u64::MAX, u64::MAX, u64::MAX);
         c.took = 0;
         Ok(c)
     }
 
-    /// One try. If it fails the card has no clock behind it: before the card has said at which voltage it is, nobody knows what that does to it.
+    /// One try. If it fails the card has no clock behind it: before the card has said at which voltage it is, nobody knows what that does to it. Only a controller that is
+    /// not driven here, or hangs in its reset, is left as it is.
     fn begin(&mut self, slot: Slot, pace: Pace) -> Result<(), Error> {
         self.controller(slot)?;
         let taken = self.take(pace);
@@ -359,7 +364,7 @@ impl<R: Regs> Card<R> {
         self.next_is_its_own(self.address)?;
         self.command(51, 0, Answer::Status, Data::In(&mut scr, 8))?;
         if scr[3] & 4 != 0 && self.is_cached()? {
-            return Err(Error::Unfit("the card's own cache is on, and what is written could be lost in it: the machine has to be switched off and on"));
+            return Err(Error::Unfit("the card's own cache is on, and what is written could be lost in it. Switch the machine off, take the card out and put it back: a restart is not enough"));
         }
         if pace == Pace::Best {
             self.widen(scr[1] & 4 != 0)?;
@@ -782,8 +787,9 @@ impl<R: Regs> Card<R> {
         let mut now = [0u8; 64];
         let told = self.command(6, 0x00ff_fff1, Answer::Status, Data::In(&mut now, 64));
         told.map_err(|e| match e {
-            Error::Command { status: word, .. } | Error::Card { answer: word, .. } => Error::Level { why: "the card did not say at which voltage its signals are", word },
-            Error::Controller(_) => Error::Level { why: "the card could not be asked at which voltage its signals are", word: 0 },
+            Error::Command { status: word, .. } => Error::Level { why: "the card did not say at which voltage its signals are, and the controller's status is", word },
+            Error::Card { answer: word, .. } => Error::Level { why: "asked at which voltage its signals are the card says that something is wrong, and its answer is", word },
+            // The question has not gone out, and a second try may ask it.
             other => other,
         })?;
         self.modes = self.same_modes(&now)?;
@@ -792,11 +798,11 @@ impl<R: Regs> Card<R> {
 
     /// What an answer to CMD6 says of the bus modes. The same card says the same of itself in one start, also in its second try.
     fn same_modes(&self, answer: &[u8; 64]) -> Result<u16, Error> {
-        let modes = modes_in(answer)?;
+        let modes = u16::from_be_bytes([answer[12], answer[13]]);
         if self.modes != 0 && modes != self.modes {
-            return Err(Error::Level { why: "the card names other bus modes than before, so nobody knows at which voltage its signals are", word: modes as u32 });
+            return Err(Error::Level { why: "nobody knows at which voltage the card's signals are, for the bus modes that it names are not those from before but", word: modes as u32 });
         }
-        Ok(modes)
+        modes_in(modes)
     }
 
     /// Whether the card keeps what is written in a cache of its own. That is off when its power comes, but the slot's power
@@ -1031,15 +1037,14 @@ impl<R: Regs> Card<R> {
     }
 }
 
-/// The bus modes in the card's answer to CMD6. Only the two answers of a card at 3.3 V are good.
-fn modes_in(answer: &[u8; 64]) -> Result<u16, Error> {
-    let modes = u16::from_be_bytes([answer[12], answer[13]]);
+/// The bus modes that a card names. Only those of a card at 3.3 V are good.
+fn modes_in(modes: u16) -> Result<u16, Error> {
     if modes & !FAST_MODE == FIRST_MODE {
         Ok(modes)
     } else if modes & !FAST_MODE & !AT_1V8 == FIRST_MODE {
-        Err(Error::Level { why: "the card's signals are still at 1.8 V, from whoever had it before", word: modes as u32 })
+        Err(Error::Level { why: "the card's signals are still at 1.8 V, from whoever had it before: the bus modes that it names are", word: modes as u32 })
     } else {
-        Err(Error::Level { why: "the bus modes that the card names are no answer, so nobody knows at which voltage its signals are", word: modes as u32 })
+        Err(Error::Level { why: "nobody knows at which voltage the card's signals are, for the bus modes that it names are no answer:", word: modes as u32 })
     }
 }
 

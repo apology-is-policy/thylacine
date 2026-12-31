@@ -304,6 +304,7 @@ fn the_way_back_ends_with_the_start() {
     (m.sleeps, m.asleep, m.for_good) = (5_000_000, last..usize::MAX, Some((last, Fault::Says(3 << 9))));
     let e = Card::start(&mut m, HOST, Slot::Mute, Pace::Best).err();
     assert!(matches!(e, Some(Error::Card { index: 13, .. })) && (8_500_000_000..8_700_000_000).contains(&m.t), "{e:?} after {} ms", m.t / 1_000_000);
+    assert_eq!(m.get(0x2c) & 4, 0, "the card has a clock");
 }
 
 /// The second start has no time left. That says nothing about the card, and what went wrong with the first one does.
@@ -329,6 +330,7 @@ fn it_is_the_cards_fault_that_is_told() {
     (m.oversleeps, m.overslept, m.plan) = (8_000_000_000, 1..2, vec![(n - 1, Fault::DataNever(0))]);
     let e = Card::start(&mut m, HOST, Slot::Mute, Pace::Best).err();
     assert!(matches!(e, Some(Error::Command { index: 17, .. })), "{e:?} after {} ms", m.t / 1_000_000);
+    assert_eq!(m.get(0x2c) & 4, 0, "the card has a clock");
     // So it is when the second start is good and the first sector then has no time left.
     let seventh = { let mut m = model(); m.gets_up_after = 100; let _ = started(&mut m); m.seen.iter().position(|c| *c == 7).unwrap() + 1 };
     let slow = |first_sector: Option<(usize, Fault)>| {
@@ -967,7 +969,7 @@ fn a_card_that_stayed_at_1v8_is_not_taken() {
             let mut m = model();
             m.names = vec![names];
             match Card::start(&mut m, HOST, Slot::Mute, pace).err() {
-                Some(e @ Error::Level { why, word: told }) => assert!(why.contains(word) && told == names as u32 && format!("{e}").ends_with(": a restart is not enough"), "{names:#x}: {e}"),
+                Some(e @ Error::Level { why, word: told }) => assert!(why.contains(word) && told == names as u32 && format!("{e}").ends_with(&format!(" {names:#x}. The card gets no clock any more. Switch the machine off, take the card out and put it back: a restart is not enough. If it says so again, use another card")), "{names:#x}: {e}"),
                 other => panic!("{names:#x}: {other:?}"),
             }
             assert!(!m.seen.iter().any(|c| matches!(c, 17 | 18 | 24 | 25 | 42 | 48 | 51)), "{:?}", m.seen);
@@ -982,31 +984,35 @@ fn a_card_that_stayed_at_1v8_is_not_taken() {
             let mut m = model();
             m.plan = vec![(level, f)];
             let e = Card::start(&mut m, HOST, Slot::Mute, pace).err();
-            assert!(matches!(e, Some(Error::Level { why, .. }) if why.contains("did not say")), "{f:?}: {e:?}");
+            assert!(matches!(e, Some(Error::Level { why, .. }) if why.contains(if matches!(f, Fault::Says(_)) { "and its answer is" } else { "the controller's status is" })), "{f:?}: {e:?}");
             ended_at_the_level(&mut m, 1);
         }
         // The question does not even go out, for the lines are not free.
         let mut m = model();
         m.plan = vec![(level - 1, Fault::Wedged)];
-        let e = Card::start(&mut m, HOST, Slot::Mute, pace).err();
-        assert!(matches!(e, Some(Error::Level { why, word: 0 }) if why.contains("could not be asked")), "{e:?}");
-        assert_eq!((m.seen.len(), m.get(0x2c) & 4), (level - 1, 0));
+        let r = Card::start(&mut m, HOST, Slot::Mute, pace).map(|c| (c.modes(), c.held_back().is_some_and(|e| matches!(e, Error::Controller(_)))));
+        if pace == Pace::Best {
+            assert_eq!(r, Ok((0x8003, true)), "the second try asks it");
+        } else {
+            assert!(matches!(r, Err(Error::Controller(_))), "{r:?}");
+            assert_eq!((m.seen.len(), m.get(0x2c) & 4), (level - 1, 0));
+        }
     }
     // The second start asks again.
     let mut m = model();
     (m.lies, m.names) = ((true, false), vec![0x8003, 0x8007]);
-    assert!(matches!(Card::start(&mut m, HOST, Slot::Mute, Pace::Best).err(), Some(Error::Level { why, .. }) if why.contains("1.8 V, from")));
+    assert!(matches!(Card::start(&mut m, HOST, Slot::Mute, Pace::Best).err(), Some(Error::Level { why, word: 0x8007 }) if why.contains("not those from before")));
     ended_at_the_level(&mut m, 2);
     // And a card that says something else then, good by itself, is not known either.
     let mut m = model();
     (m.lies, m.names) = ((true, false), vec![0x8003, 0x8001]);
-    assert!(matches!(Card::start(&mut m, HOST, Slot::Mute, Pace::Best).err(), Some(Error::Level { why, .. }) if why.contains("other bus modes")));
+    assert!(matches!(Card::start(&mut m, HOST, Slot::Mute, Pace::Best).err(), Some(Error::Level { why, .. }) if why.contains("not those from before")));
     ended_at_the_level(&mut m, 2);
     // What it says when it is switched to High Speed has to be the same.
-    for (later, word) in [(0x8001, "other bus modes"), (0x8007, "1.8 V, from"), (0, "no answer")] {
+    for later in [0x8001, 0x8007, 0] {
         let mut m = model();
         m.names = vec![0x8003, later];
-        assert!(matches!(Card::start(&mut m, HOST, Slot::Mute, Pace::Best).err(), Some(Error::Level { why, .. }) if why.contains(word)), "{later:#x}");
+        assert!(matches!(Card::start(&mut m, HOST, Slot::Mute, Pace::Best).err(), Some(Error::Level { why, .. }) if why.contains("not those from before")), "{later:#x}");
         ended_at_the_level(&mut m, 1);
     }
     // Good, and what it says is kept.
@@ -1050,7 +1056,7 @@ fn a_card_with_its_cache_on_is_not_taken() {
         let mut m = model();
         m.cache = Some(true);
         match Card::start(&mut m, HOST, Slot::Mute, pace).err() {
-            Some(Error::Unfit(why)) => assert!(why.contains("switched off and on"), "{why}"),
+            Some(Error::Unfit(why)) => assert!(why.contains("take the card out"), "{why}"),
             other => panic!("{other:?}"),
         }
         assert_eq!((looks(&m), m.seen.iter().any(|c| matches!(c, 24 | 25))), (2, false), "one start, and nothing is written");
