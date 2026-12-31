@@ -48,11 +48,14 @@ static struct Spoor *sr_dir(struct Proc *p, const char *path4, int how) {
 static struct Spoor *sr_bin(struct Proc *p) { return sr_dir(p, "/bin", STALK_OPEN); }
 
 // /bin/hello, held before its first instruction; `root` NULL with root_set: none.
-static int sr_spawn(const char *cwd, u32 cwd_len, bool root_set, struct Spoor *root) {
+static int sr_spawn_as(const char *cwd, u32 cwd_len, bool root_set, struct Spoor *root, bool confined) {
     return sys_spawn_full_argv_env_for_proc(current_thread()->proc,
             "/bin/hello", 10, NULL, 0u, 0u, NULL, 0u, CAP_NONE, 0u,
             false, 0u, 0u, NULL, 0u, NULL, 0u, 0u, SPAWN_DEBUG_HELD,
-            cwd, cwd_len, 0u, false, NULL, 0u, NULL, root_set, root, NULL);
+            cwd, cwd_len, 0u, false, NULL, 0u, NULL, root_set, root, confined, NULL);
+}
+static int sr_spawn(const char *cwd, u32 cwd_len, bool root_set, struct Spoor *root) {
+    return sr_spawn_as(cwd, cwd_len, root_set, root, false);
 }
 
 // Lets a held child run and reaps it. Its exit status, or -1; one that does not end

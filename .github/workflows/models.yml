@@ -1,0 +1,23 @@
+# THROWAWAY: not to land.
+name: models
+on:
+  push:
+    branches: ['try/**']
+jobs:
+  models:
+    name: ${{ matrix.s }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        s: ["buggy"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: specs
+      - name: run
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c -
+          export TLA_JAR="$RUNNER_TEMP/tla2tools.jar" WORKERS=4 JAVA_OPTS="-Xmx11g"; date -u; sh specs/check-territory.sh ${{ matrix.s }}; rc=$?; date -u; exit $rc
