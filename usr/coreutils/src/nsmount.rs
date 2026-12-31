@@ -28,6 +28,9 @@ pub struct Mount<'a> {
     /// A union's covered entry: the directory underneath, not a member anyone
     /// mounted.
     pub covered: bool,
+    /// The copy of a covered entry that came along with a union mounted here: the
+    /// directory itself, without what is mounted on it.
+    pub itself: bool,
     /// The source belongs to a 9P session declared remote.
     pub remote: bool,
     /// Suffixes this parser does not know, as written.
@@ -111,6 +114,7 @@ pub fn parse_line(line: &str) -> Line<'_> {
             noexec: false,
             pheno_linux: false,
             covered: false,
+            itself: false,
             remote: false,
             unknown: Vec::new(),
         };
@@ -119,6 +123,7 @@ pub fn parse_line(line: &str) -> Line<'_> {
                 "noexec" => m.noexec = true,
                 "pheno-linux" => m.pheno_linux = true,
                 "covered" => m.covered = true,
+                "itself" => m.itself = true,
                 "remote" => m.remote = true,
                 other => m.unknown.push(other),
             }
@@ -203,6 +208,7 @@ mod tests {
                 noexec: false,
                 pheno_linux: false,
                 covered: false,
+                itself: false,
                 remote: false,
                 unknown: Vec::new(),
             })
@@ -211,11 +217,11 @@ mod tests {
 
     #[test]
     fn every_known_suffix_and_an_unknown_one() {
-        let Line::Mount(m) = parse_line("mount /u /u noexec pheno-linux covered remote shiny") else {
+        let Line::Mount(m) = parse_line("mount /u /u noexec pheno-linux covered itself remote shiny") else {
             panic!("not a mount line");
         };
         assert_eq!((&*m.point, &*m.source), ("/u", "/u"));
-        assert!(m.noexec && m.pheno_linux && m.covered && m.remote);
+        assert!(m.noexec && m.pheno_linux && m.covered && m.itself && m.remote);
         assert_eq!(m.unknown, alloc::vec!["shiny"]);
     }
 

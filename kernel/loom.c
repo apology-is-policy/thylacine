@@ -153,7 +153,7 @@ struct loom_async_op {
     // LOOM.md 8.5.1: a child-mutation op's name bytes, copied out of the
     // registered buffer and validated at submit. Its build thunk sends THIS
     // copy, never the shared buffer, so the name on the wire is the one checked
-    // (the sync twins' sys_copy_component). The submitter's own, and gone when its
+    // (the sync twins' sys_copy_name). The submitter's own, and gone when its
     // submit returns: the frame is built by then, and these ops never re-arm.
     const u8              *names;
 };
@@ -2509,7 +2509,7 @@ static bool loom_op_mutates_dir(u8 opcode) {
     }
 }
 
-// One child name, shaped as the sync twins' sys_copy_component shapes it:
+// One child name, shaped as the sync twins' sys_copy_name shapes it:
 // 1..SYS_WALK_OPEN_NAME_MAX bytes, no '/' or NUL, and not "." or "..".
 static bool loom_component_ok(const u8 *p, u32 n) {
     if (n == 0 || n > SYS_WALK_OPEN_NAME_MAX)        return false;

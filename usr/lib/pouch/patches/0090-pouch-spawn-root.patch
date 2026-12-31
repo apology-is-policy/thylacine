@@ -6,7 +6,8 @@ meaning of each refusal written a second time. Two attributes, in the manner of 
 
   include/spawn.h                posix_spawnattr_setroot_np: the child's root is the directory
       the caller holds at that number, or -1 for none (the kernel's confined child,
-      BROWSER-IPC-DESIGN section 10). posix_spawnattr_setcaps_np: the mask that the caller's
+      BROWSER-IPC-DESIGN section 10). posix_spawnattr_setconfinedroot_np: a directory, and the
+      child is confined all the same. posix_spawnattr_setcaps_np: the mask that the caller's
       capabilities are cut to. posix_spawnattr_t keeps its size: they stand in its padding,
       and a cleared one asks for neither.
   src/internal/_pouch_process.h  POUCH_SPAWN_EXT_ROOT, struct pouch_spawn_ext_root (the
@@ -36,7 +37,7 @@ diff -ruN a/include/spawn.h b/include/spawn.h
  } posix_spawnattr_t;
  
  typedef struct {
-@@ -74,6 +77,21 @@
+@@ -74,6 +77,27 @@
  #if defined(_BSD_SOURCE) || defined(_GNU_SOURCE)
  int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *__restrict, const char *__restrict);
  int posix_spawn_file_actions_addfchdir_np(posix_spawn_file_actions_t *, int);
@@ -51,6 +52,12 @@ diff -ruN a/include/spawn.h b/include/spawn.h
 + * program names is looked up by the child, in its own tree: without it the spawn has worked
 + * and the child ends with status 1. */
 +int posix_spawnattr_setroot_np(posix_spawnattr_t *, int);
++/* The same with a directory, and the child is confined all the same: it can name what is in
++ * that directory and what is mounted there, and otherwise it is kept to what a child without
++ * a root is. Hand it no other directory: from one on the same device it could cross mounts
++ * that its root does not lead to. Of the two calls the last one counts. A kernel that cannot
++ * do it starts no child. */
++int posix_spawnattr_setconfinedroot_np(posix_spawnattr_t *, int);
 +/* The child's capabilities: those of the caller's that are in the mask. One that only an
 + * elevation gives does not cross, unless the caller's scope passes its powers on to children
 + * (IMPERIUM 11.4): so name what the child may have, not what it may not. */
@@ -73,7 +80,7 @@ diff -ruN a/src/env/_pouch_env.c b/src/env/_pouch_env.c
 diff -ruN a/src/internal/_pouch_process.h b/src/internal/_pouch_process.h
 --- a/src/internal/_pouch_process.h
 +++ b/src/internal/_pouch_process.h
-@@ -136,6 +136,24 @@
+@@ -136,6 +136,26 @@
  _Static_assert(__builtin_offsetof(struct pouch_spawn_ext_cwd, cwd_len)   ==  8, "cwd_len@8");
  _Static_assert(__builtin_offsetof(struct pouch_spawn_ext_cwd, cwd_flags) == 12, "cwd_flags@12");
  
@@ -81,6 +88,7 @@ diff -ruN a/src/internal/_pouch_process.h b/src/internal/_pouch_process.h
 + * root. It is half as long as the others, so the job tail after it starts on 8 bytes. */
 +#define POUCH_SPAWN_EXT_ROOT (1u << 4)
 +#define POUCH_SPAWN_ROOT_NONE 1u
++#define POUCH_SPAWN_ROOT_CONFINED 2u
 +struct pouch_spawn_ext_root {
 +	unsigned int root_fd;              /* 0 -- the caller's; 0 with POUCH_SPAWN_ROOT_NONE */
 +	unsigned int root_flags;           /* 4 */
@@ -94,11 +102,12 @@ diff -ruN a/src/internal/_pouch_process.h b/src/internal/_pouch_process.h
 + * bits are POSIX's and are set and read back whole. */
 +#define POUCH_SPAWNATTR_ROOT 1u
 +#define POUCH_SPAWNATTR_CAPS 2u
++#define POUCH_SPAWNATTR_CONFINED 8u    /* beside ROOT, with a directory */
 +
  /* The SPAWN_EXT_JOB tail (struct sys_spawn_ext_job): ext_flags bit 5 names the
   * process group the child is born in. The other fields give that group a
   * terminal; posix_spawn has no way to ask for it, so they stay 0. */
-@@ -154,18 +172,16 @@
+@@ -154,18 +174,16 @@
  _Static_assert(__builtin_offsetof(struct pouch_spawn_ext_job, job_reserved) == 12, "job_reserved@12");
  
  /* The record with room for every tail posix_spawn sends. The tails whose bits
@@ -125,21 +134,24 @@ diff -ruN a/src/internal/_pouch_process.h b/src/internal/_pouch_process.h
 diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
 --- a/src/process/posix_spawn.c
 +++ b/src/process/posix_spawn.c
-@@ -22,6 +22,10 @@
+@@ -22,6 +22,11 @@
   * no signal blocked, whatever the caller blocks (ARCH 7.6). system() asks for
   * the caller's mask, so an error here would fail it wherever one is blocked.
   * The setters of the scheduling attributes answer ENOSYS themselves.
 + *
 + * Two attributes of this system's own. setroot_np becomes the SPAWN_EXT_ROOT
-+ * tail: the child is born in a directory the caller holds, or without a root.
++ * tail: the child is born in a directory the caller holds, or without a root;
++ * setconfinedroot_np is the first with the confinement of the second.
 + * setcaps_np is the record's cap_mask, which is otherwise all ones.
   */
  #define _GNU_SOURCE
  #include <spawn.h>
-@@ -114,6 +118,19 @@
+@@ -112,6 +117,19 @@
+ 		    !pspawn_prior_action(op, fd)) return 1;
+ 	}
  	return 0;
- }
- 
++}
++
 +/* What the kernel would refuse of a root, asked before a file action opens or
 + * truncates anything: a CHDIR beside it, for a directory of the caller's tree says
 + * nothing about the child's, and a number the caller holds nothing at. The second
@@ -151,12 +163,10 @@ diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
 +		if (op->cmd == FDOP_CHDIR) return EINVAL;
 +	long flags = root == -1 ? 0 : pspawn_handle_flags(root);
 +	return flags < 0 ? (int)-flags : 0;
-+}
-+
+ }
+ 
  hidden int __pouch_spawn_at(const struct pouch_spawn_dir *dir, const char *path, char *out)
- {
- 	size_t dl = path[0] == '/' ? 0 : strlen(dir->path), pl = strlen(path);
-@@ -174,6 +191,11 @@
+@@ -174,6 +192,11 @@
  	 * group has nobody left in it is found out by the spawn, after they have run:
  	 * no call asks for a group alone. */
  	if (in_group && attr->__pgrp < 0) return EINVAL;
@@ -168,7 +178,7 @@ diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
  
  	int source_ec = pspawn_validate_sources(fa);
  	if (source_ec) return source_ec;
-@@ -337,10 +359,12 @@
+@@ -337,10 +360,12 @@
  	}
  
  	/* --- the spawn. cap_mask = ~0 -> inherit all caps (the kernel intersects
@@ -184,7 +194,7 @@ diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
  	struct pouch_spawn_rec rec;
  	memset(&rec, 0, sizeof rec);
  	struct pouch_spawn_args *sa = &rec.args;
-@@ -352,7 +376,7 @@
+@@ -352,7 +377,7 @@
  	sa->argv_data_len = (unsigned int)argv_len;
  	sa->argc          = argc;
  	sa->fd_count      = fd_count;
@@ -193,7 +203,7 @@ diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
  	sa->ext_flags     = POUCH_SPAWN_EXT_ENV;
  	if (dir.path[0]) {
  		struct pouch_spawn_ext_cwd cwd = {
-@@ -361,14 +385,22 @@
+@@ -361,14 +386,23 @@
  		};
  		sa->ext_flags |= POUCH_SPAWN_EXT_CWD;
  		memcpy(tail, &cwd, sizeof cwd);
@@ -210,7 +220,8 @@ diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
 +	if (more & POUCH_SPAWNATTR_ROOT) {
 +		struct pouch_spawn_ext_root root = { .root_flags = POUCH_SPAWN_ROOT_NONE };
 +		if (attr->__root != -1)
-+			root = (struct pouch_spawn_ext_root){ .root_fd = (unsigned int)attr->__root };
++			root = (struct pouch_spawn_ext_root){ .root_fd = (unsigned int)attr->__root,
++				.root_flags = more & POUCH_SPAWNATTR_CONFINED ? POUCH_SPAWN_ROOT_CONFINED : 0 };
 +		sa->ext_flags |= POUCH_SPAWN_EXT_ROOT;
 +		memcpy(tail, &root, sizeof root);
 +		tail += sizeof root;
@@ -218,7 +229,7 @@ diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
  	if (in_group) {
  		struct pouch_spawn_ext_job job = { .pgid = (unsigned int)attr->__pgrp };
  		sa->ext_flags |= POUCH_SPAWN_EXT_JOB;
-@@ -385,7 +417,8 @@
+@@ -385,7 +419,8 @@
  		 * and for a group nobody in this session is in, which POSIX calls EPERM
  		 * (setpgid here says so too). The program is judged first, so if its file
  		 * may be opened to be run, it was the group; the two refusals that open
@@ -242,6 +253,22 @@ diff -ruN a/src/process/posix_spawnattr_setcaps_np.c b/src/process/posix_spawnat
 +	attr->__more |= POUCH_SPAWNATTR_CAPS;
 +	return 0;
 +}
+diff -ruN a/src/process/posix_spawnattr_setconfinedroot_np.c b/src/process/posix_spawnattr_setconfinedroot_np.c
+--- a/src/process/posix_spawnattr_setconfinedroot_np.c
++++ b/src/process/posix_spawnattr_setconfinedroot_np.c
+@@ -0,0 +1,12 @@
++#include <spawn.h>
++#include <errno.h>
++#include "syscall.h"
++#include "_pouch_process.h"
++
++int posix_spawnattr_setconfinedroot_np(posix_spawnattr_t *attr, int fd)
++{
++	if (fd < 0) return EINVAL;      /* -1 is no root, and confined by itself */
++	attr->__root = fd;
++	attr->__more |= POUCH_SPAWNATTR_ROOT | POUCH_SPAWNATTR_CONFINED;
++	return 0;
++}
 diff -ruN a/src/process/posix_spawnattr_setroot_np.c b/src/process/posix_spawnattr_setroot_np.c
 --- a/src/process/posix_spawnattr_setroot_np.c
 +++ b/src/process/posix_spawnattr_setroot_np.c
@@ -255,6 +282,6 @@ diff -ruN a/src/process/posix_spawnattr_setroot_np.c b/src/process/posix_spawnat
 +{
 +	if (fd < -1) return EBADF;
 +	attr->__root = fd;
-+	attr->__more |= POUCH_SPAWNATTR_ROOT;
++	attr->__more = (attr->__more & ~POUCH_SPAWNATTR_CONFINED) | POUCH_SPAWNATTR_ROOT;
 +	return 0;
 +}

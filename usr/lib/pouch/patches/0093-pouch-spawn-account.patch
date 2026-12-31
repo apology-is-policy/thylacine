@@ -33,7 +33,7 @@ diff -ruN a/include/spawn.h b/include/spawn.h
  } posix_spawnattr_t;
  
  typedef struct {
-@@ -92,6 +94,11 @@
+@@ -98,6 +100,11 @@
   * elevation gives does not cross, unless the caller's scope passes its powers on to children
   * (IMPERIUM 11.4): so name what the child may have, not what it may not. */
  int posix_spawnattr_setcaps_np(posix_spawnattr_t *, unsigned long long);
@@ -69,7 +69,7 @@ diff -ruN a/src/internal/_pouch_process.h b/src/internal/_pouch_process.h
  /* The SPAWN_EXT_ROOT tail (struct sys_spawn_ext_root): ext_flags bit 4 names the child's
   * root. It is half as long as the others, so the job tail after it starts on 8 bytes. */
  #define POUCH_SPAWN_EXT_ROOT (1u << 4)
-@@ -149,10 +163,11 @@
+@@ -150,10 +164,11 @@
  _Static_assert(__builtin_offsetof(struct pouch_spawn_ext_root, root_fd)    ==  0, "root_fd@0");
  _Static_assert(__builtin_offsetof(struct pouch_spawn_ext_root, root_flags) ==  4, "root_flags@4");
  
@@ -79,10 +79,10 @@ diff -ruN a/src/internal/_pouch_process.h b/src/internal/_pouch_process.h
  #define POUCH_SPAWNATTR_ROOT 1u
  #define POUCH_SPAWNATTR_CAPS 2u
 +#define POUCH_SPAWNATTR_ACCOUNT 4u
+ #define POUCH_SPAWNATTR_CONFINED 8u    /* beside ROOT, with a directory */
  
  /* The SPAWN_EXT_JOB tail (struct sys_spawn_ext_job): ext_flags bit 5 names the
-  * process group the child is born in. The other fields give that group a
-@@ -177,8 +192,8 @@
+@@ -179,8 +194,8 @@
  struct pouch_spawn_rec {
  	struct pouch_spawn_args args;
  	_Alignas(8) unsigned char tails[sizeof(struct pouch_spawn_ext_cwd) +
@@ -96,20 +96,21 @@ diff -ruN a/src/internal/_pouch_process.h b/src/internal/_pouch_process.h
 diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
 --- a/src/process/posix_spawn.c
 +++ b/src/process/posix_spawn.c
-@@ -23,9 +23,10 @@
+@@ -23,10 +23,11 @@
   * the caller's mask, so an error here would fail it wherever one is blocked.
   * The setters of the scheduling attributes answer ENOSYS themselves.
   *
 - * Two attributes of this system's own. setroot_np becomes the SPAWN_EXT_ROOT
 + * Three attributes of this system's own. setroot_np becomes the SPAWN_EXT_ROOT
-  * tail: the child is born in a directory the caller holds, or without a root.
+  * tail: the child is born in a directory the caller holds, or without a root;
+  * setconfinedroot_np is the first with the confinement of the second.
 - * setcaps_np is the record's cap_mask, which is otherwise all ones.
 + * setcaps_np is the record's cap_mask, which is otherwise all ones. setaccount_np
 + * becomes the SPAWN_EXT_ACCOUNT tail: the child's memory is counted there.
   */
  #define _GNU_SOURCE
  #include <spawn.h>
-@@ -50,8 +51,12 @@
+@@ -51,8 +52,12 @@
  
  /* A refused env tail returns -T_E_*; check-spawn-args-mirrors.py holds those
   * to the Linux values asserted here, so the value is this libc's errno. */
@@ -125,9 +126,10 @@ diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
  /* The largest child-fd slot a file_action may target. A file_action that
   * targets a higher slot (very unusual) fails EBADF rather than silently
 @@ -196,6 +201,14 @@
+ 	if (more & POUCH_SPAWNATTR_ROOT) {
  		int root_ec = pspawn_judge_root(attr->__root, fa);
  		if (root_ec) return root_ec;
- 	}
++	}
 +	/* Likewise the account's number. That what it holds is no account, or another than
 +	 * was meant, is left to the spawn: the call that would say so here (ACCOUNT_QUERY)
 +	 * counts as its holder's look, and would take a change of the account's level from a
@@ -135,11 +137,10 @@ diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
 +	if (more & POUCH_SPAWNATTR_ACCOUNT) {
 +		long account_flags = pspawn_handle_flags(attr->__account);
 +		if (account_flags < 0) return (int)-account_flags;
-+	}
+ 	}
  
  	int source_ec = pspawn_validate_sources(fa);
- 	if (source_ec) return source_ec;
-@@ -362,7 +375,7 @@
+@@ -363,7 +376,7 @@
  	 * with the parent's, stripping what only an elevation gives and the scope
  	 * does not pass on, I-2 and I-25). All other fields
  	 * zero: perm_flags 0, identity/allowance inherit. The env tail is always
@@ -148,7 +149,7 @@ diff -ruN a/src/process/posix_spawn.c b/src/process/posix_spawn.c
  	 * `path` goes as it is: the kernel joins a relative one to the child's cwd
  	 * itself, or to the caller's own when the child has a root of its own. --- */
  	struct pouch_spawn_rec rec;
-@@ -393,6 +406,15 @@
+@@ -394,6 +407,15 @@
  	};
  	memcpy(tail, &env, sizeof env);
  	tail += sizeof env;
