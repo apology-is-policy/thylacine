@@ -79,6 +79,7 @@ mirrors:
   - "tools/interactive/gpu-stall.tcl (EXTINCTION: only -- a display device that answers nothing for seconds)"
   - "tools/interactive/ls-halcyon-session-stall.exp (EXTINCTION: only -- the same in a graphical session)"
   - "tools/interactive/ut-errors.exp (EXTINCTION: only -- ut's line for a command that is not started)"
+  - "tools/interactive/ls-columns.exp (EXTINCTION: only -- the frames of ls -l and ns, and an escape sequence in a name)"
   - "tools/interactive/ls-last-line.exp (EXTINCTION: only -- a command's last line without a line break)"
   - "tools/interactive/ls-halcyon-wheel.exp (EXTINCTION: only -- the wheel in a tile)"
   - "tools/interactive/ls-halcyon-menu-click.exp (EXTINCTION: only -- a click in an object's menu)"

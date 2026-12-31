@@ -30,7 +30,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-04
-updated: 2026-12-26
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -401,7 +401,8 @@ amount per byte fed and shrinks the window back once a long line has passed.
   menu's verbs at the wrong object.
 - **Box width must keep being computed on plain text.** Sizing on a coloured
   string counts escape bytes as columns and tears the frame -- the rule lives
-  in beacon's `boxd` now, but `ui` is the caller that must respect it.
+  in beacon's `boxd` now, but `ui` is the caller that must respect it. The count is
+  `boxd::width`, of cells and not of characters.
 
 ## Seams
 

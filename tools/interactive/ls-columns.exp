@@ -1,0 +1,90 @@
+#!/usr/bin/expect -f
+# tools/interactive/ls-columns.exp -- the listings that draw a frame, over names that are
+# not one cell for each character.
+#
+# A terminal draws a joined accent over the letter before it and gives a wide letter two
+# cells, so a frame that counts characters is out of line behind such a name. And a name may
+# hold an escape sequence (a file from an archive or a shared folder): drawn as it is, it
+# drives the terminal of whoever lists the directory.
+#
+#   ls -l, ns       every line of the frame ends in the same column, each name is in it
+#                   (ps draws one too, of names that the kernel keeps in ASCII)
+#   ls, ls -l, pelt, stat, qid, realm, grep -l
+#                   an ESC in a name shows as `?`; in a pipe the name keeps its bytes
+#
+# What a terminal does with the letters used here is counted by `cells` below, by itself.
+
+set ::env(THYLACINE_ACCEL) hvf
+source [file join [file dirname [info script]] lib.exp]
+
+proc utf8 {s} { return [encoding convertto utf-8 $s] }
+proc plain {bytes} {
+    regsub -all {\x1b\[[0-9;?]*[a-zA-Z]} $bytes "" bytes
+    return [encoding convertfrom utf-8 $bytes]
+}
+proc cells {line} {
+    return [expr {[string length $line] - [regexp -all {[\u0300-\u036f]} $line]
+        + [regexp -all {[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7a3]} $line]}]
+}
+
+# The lines of the frame that `cmd` draws. Each has to be as wide as the first, and each
+# text of `held` has to stand in one. A frame goes out line by line, so a service's line
+# may stand between two of them.
+proc framed {cmd held} {
+    global timeout
+    lc_send $cmd
+    set box ""
+    lc_within 30 {
+        -re {\xe2\x94\x8c\xe2\x94\x80 .*\xe2\x94\x80\xe2\x94\x98} { set box $expect_out(0,string) }
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during $cmd" }
+        timeout           { lc_fail "no whole frame from \[$cmd\]" }
+        eof               { lc_fail "unexpected EOF during $cmd" }
+    }
+    set lines {}
+    foreach line [split [string map {\r ""} [plain $box]] \n] {
+        if {![regexp {^[a-z][a-z0-9-]*: } $line]} { lappend lines $line }
+    }
+    set wide [cells [lindex $lines 0]]
+    foreach line $lines {
+        if {[cells $line] != $wide} {
+            lc_fail "\[$cmd\]: a line of [cells $line] cells in a frame of $wide: [utf8 $line]"
+        }
+    }
+    foreach text $held {
+        if {[string first $text [join $lines \n]] < 0} { lc_fail "\[$cmd\]: [utf8 $text] is not in the frame" }
+    }
+    lc_step "saw: $cmd: [llength $lines] lines, $wide cells each"
+}
+
+lc_boot
+lc_login michael correct-horse-battery-staple-v1
+
+set joined "e\u0301te\u0301"
+set wide "\u65e5\u672c\u8a9e"
+lc_run_expect "mkdir cols cols/from && cd cols && echo made-\$status | tr a-z A-Z" "MADE- 0"
+lc_run_expect "touch plain.txt [utf8 $joined].txt [utf8 $wide].txt && echo named-\$status | tr a-z A-Z" "NAMED- 0"
+framed "ls -l" [list "plain.txt" "$joined.txt" "$wide.txt" "4 items"]
+lc_pass "ls-columns(a): ls -l closes its frame in one column behind joined accents and wide letters"
+
+lc_run_expect "mkdir [utf8 $joined-$wide] && bind from [utf8 $joined-$wide] && echo bound-\$status | tr a-z A-Z" "BOUND- 0"
+framed "ns" [list "$joined-$wide"]
+lc_pass "ls-columns(b): ns does, with such a mount point"
+
+# An ESC in a name, made by tr, for the line that is typed cannot hold one.
+lc_run_expect "mkdir esc && cd esc && echo needle > \$(echo badEname | tr E '\\033') && echo made-\$status | tr a-z A-Z" "MADE- 0"
+lc_run_expect "ls | tr '\\033' '#'" "bad#name"
+foreach cmd {"ls" "ls -l" "pelt ." "stat bad*" "qid bad*" "realm bad*" "grep -l needle bad*"} {
+    lc_send $cmd
+    lc_within 30 {
+        -re "bad\x1b.?name" { lc_fail "\[$cmd\] sends the ESC of a name to the terminal" }
+        -ex "bad?name"    { lc_step "saw: $cmd shows bad?name" }
+        -re {EXTINCTION:} { lc_extinction_fail "kernel extinction during $cmd" }
+        timeout           { lc_fail "\[$cmd\] does not show the name" }
+        eof               { lc_fail "unexpected EOF during $cmd" }
+    }
+}
+lc_pass "ls-columns(c): an escape sequence in a name reaches no terminal, and a pipe gets it whole"
+
+lc_quit
+lc_pass "LS-CI ls-columns: every frame is straight and no name drives the terminal"
+exit 0

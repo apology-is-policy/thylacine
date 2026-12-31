@@ -321,6 +321,11 @@ pub fn char_width(c: char) -> usize {
     1
 }
 
+/// The cells that `s` takes, for whoever puts something behind it in a column.
+pub fn str_width(s: &str) -> usize {
+    s.chars().map(char_width).sum()
+}
+
 // Sorted, non-overlapping inclusive nonspacing-mark ranges (Kuhn's combining
 // table, BMP-complete + the high-value supplementary marks + variation
 // selectors). The sort/non-overlap invariant that in_ranges' binary search
@@ -3321,6 +3326,16 @@ mod tests {
                 assert!(a > pv, "range {:#x} not strictly after {:#x}", a, pv);
             }
             prev = Some(b);
+        }
+    }
+
+    #[test]
+    fn a_text_is_as_wide_as_the_cells_that_it_is_drawn_in() {
+        for (s, w) in [("", 0), ("abc", 3), ("e\u{301}te\u{301}", 3), ("\u{e9}t\u{e9}", 3), ("\u{65e5}\u{672c}.txt", 8), ("\u{ac00}\u{1112}\u{1161}\u{11ab}", 4)] {
+            assert_eq!(str_width(s), w, "{s:?}");
+            let mut v = Vt::new(20, 2);
+            v.feed(s.as_bytes());
+            assert_eq!((v.cx, v.cy), (w, 0), "{s:?}");
         }
     }
 

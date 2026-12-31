@@ -177,25 +177,18 @@ fn flags_cell(m: &Mount) -> String {
     }
 }
 
-/// A name in a table cell: a control character (a tab or newline the kernel
-/// escaped, an escape sequence) would break the row or drive the terminal, so it
-/// shows as `?`.
-fn cell(name: &str) -> String {
-    name.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
-}
-
 /// Render the boxed namespace view: MOUNTPOINT / SOURCE / REALM / FLAGS, each
 /// cell colored by kind (mountpoint slate, source + realm by the realm, flags
 /// dim). A namespace-level `root: pheno-linux` rides the bottom rule.
 fn render(out: &mut io::OutSink, pid: i64, mounts: &[Mount], binds: Option<u64>, root_pheno: bool, on: bool) {
     let realms: Vec<(&'static str, &'static str)> = mounts.iter().map(entry_realm).collect();
     let flags: Vec<String> = mounts.iter().map(flags_cell).collect();
-    let points: Vec<String> = mounts.iter().map(|m| cell(&m.point)).collect();
-    let sources: Vec<String> = mounts.iter().map(|m| cell(&m.source)).collect();
-    let mpw = points.iter().map(|p| p.chars().count()).max().unwrap_or(0).max(10); // "MOUNTPOINT"
-    let srcw = sources.iter().map(|s| s.chars().count()).max().unwrap_or(0).max(6); // "SOURCE"
-    let rw = realms.iter().map(|(r, _)| r.chars().count()).max().unwrap_or(0).max(5); // "REALM"
-    let fw = flags.iter().map(|f| f.chars().count()).max().unwrap_or(0).max(5); // "FLAGS"
+    let points: Vec<String> = mounts.iter().map(|m| boxd::shown(&m.point, true).into_owned()).collect();
+    let sources: Vec<String> = mounts.iter().map(|m| boxd::shown(&m.source, true).into_owned()).collect();
+    let mpw = points.iter().map(|p| boxd::width(p)).max().unwrap_or(0).max(10); // "MOUNTPOINT"
+    let srcw = sources.iter().map(|s| boxd::width(s)).max().unwrap_or(0).max(6); // "SOURCE"
+    let rw = realms.iter().map(|(r, _)| boxd::width(r)).max().unwrap_or(0).max(5); // "REALM"
+    let fw = flags.iter().map(|f| boxd::width(f)).max().unwrap_or(0).max(5); // "FLAGS"
     let content_w = mpw + 2 + srcw + 2 + rw + 2 + fw;
 
     let title = format!("namespace of pid {}", pid);
@@ -211,21 +204,17 @@ fn render(out: &mut io::OutSink, pid: i64, mounts: &[Mount], binds: Option<u64>,
     // top border (dim)
     let _ = write!(out, "{}{}{}\n", color::col(palette::DIM, on), boxd::top(total, &title, &count), color::reset(on));
     // header row (dim)
-    let header = format!(
-        "{:<mpw$}  {:<srcw$}  {:<rw$}  {:<fw$}",
-        "MOUNTPOINT", "SOURCE", "REALM", "FLAGS",
-        mpw = mpw, srcw = srcw, rw = rw, fw = fw
-    );
+    let left = |text: &str, w: usize| boxd::cell(text, w, b'l');
+    let header = format!("{}  {}  {}  {}", left("MOUNTPOINT", mpw), left("SOURCE", srcw), left("REALM", rw), left("FLAGS", fw));
     emit_row(out, total, &header, on);
     // entries
     for (((point, source), (realm, rcolor)), fl) in points.iter().zip(&sources).zip(&realms).zip(&flags) {
         let body = format!(
-            "{}{:<mpw$}{}  {}{:<srcw$}{}  {}{:<rw$}{}  {}{:<fw$}{}",
-            color::col(palette::SLATE, on), point, color::reset(on),
-            color::col(rcolor, on), source, color::reset(on),
-            color::col(rcolor, on), realm, color::reset(on),
-            color::col(palette::DIM, on), fl, color::reset(on),
-            mpw = mpw, srcw = srcw, rw = rw, fw = fw
+            "{}{}{}  {}{}{}  {}{}{}  {}{}{}",
+            color::col(palette::SLATE, on), left(point, mpw), color::reset(on),
+            color::col(rcolor, on), left(source, srcw), color::reset(on),
+            color::col(rcolor, on), left(realm, rw), color::reset(on),
+            color::col(palette::DIM, on), left(fl, fw), color::reset(on),
         );
         emit_colored_row(out, total, content_w, &body, on);
     }
@@ -235,7 +224,7 @@ fn render(out: &mut io::OutSink, pid: i64, mounts: &[Mount], binds: Option<u64>,
 
 /// A header (all-dim) content row whose PLAIN width is the field width.
 fn emit_row(out: &mut io::OutSink, total: usize, plain: &str, on: bool) {
-    let vis = plain.chars().count();
+    let vis = boxd::width(plain);
     let pad = boxd::pad(total, vis);
     let _ = write!(out, "{}{} {}", color::col(palette::DIM, on), boxd::V, color::reset(on));
     let _ = write!(out, "{}{}{}", color::col(palette::DIM, on), plain, color::reset(on));
