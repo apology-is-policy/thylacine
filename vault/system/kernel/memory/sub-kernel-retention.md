@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/SHARED-MEMORY-ACCOUNTING.md"]
 created: 2026-11-03
-updated: 2026-12-28
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -120,7 +120,7 @@ does; the free because nobody else
 can reach the object's pointer any more. A list of owed holds is its caller's alone.
 
 The pins' tests run one at a time on the kernel test thread, and read
-`capacity_pool_charged` before and after, as `test_capacity.c` does.
+`test_pool_own` before and after, as `test_capacity.c` does.
 
 ## Invariants enforced
 

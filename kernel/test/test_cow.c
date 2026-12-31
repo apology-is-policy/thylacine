@@ -788,7 +788,7 @@ void test_cow_break_sole_holder_takes_in_place(void) {
     // the pool and the parent's tables are exactly what they were. A page COPY
     // would be one page more; a table churn would show as a table freed and
     // re-allocated under the same count -- hence the pool is pinned too.
-    free_before = capacity_pool_charged();
+    free_before = test_pool_own();
     u32 tables_before = parent->as->pgtable_pages;
     u32 data_before   = parent->as->page_count - tables_before;
     const u64 l3_before     = cow_test_l3_pa(parent->as->pgtable_root, COW_TEST_VA);
@@ -805,7 +805,7 @@ void test_cow_break_sole_holder_takes_in_place(void) {
     TEST_ASSERT(burrow_lazy_slot_for_test(pv, 0) == pg,
                 "a SOLE holder takes the page IN PLACE -- copying would be a page "
                 "and a page-copy spent to reach the state it is already in");
-    TEST_EXPECT_EQ((u64)capacity_pool_charged(), free_before, "and allocated nothing: no page, no table");
+    TEST_EXPECT_EQ((u64)test_pool_own(), free_before, "and allocated nothing: no page, no table");
     TEST_EXPECT_EQ(parent->as->pgtable_pages, tables_before, "the parent's tables are untouched (no churn)");
     TEST_EXPECT_EQ(parent->as->page_count - parent->as->pgtable_pages, data_before,
                    "the parent's data charge is unchanged");
