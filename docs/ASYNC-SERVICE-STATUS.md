@@ -1,5 +1,8 @@
 # Async service implementation
 
+The folder `work/oct5-as-r9` that this text names left main on 2026-12-31, but for the sources in `owned-clients`, and is in the history:
+`git show 1e9dd67b1:work/oct5-as-r9/PATH`.
+
 Approved scripture4722f34e8. Single-agent on Astra; protected authority/settings
 drafts preserved. ASYNC-SERVICE-LIFECYCLE.md owns the contract; memory-accounting
 implementation follows this facility as approved.
