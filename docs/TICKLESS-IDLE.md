@@ -607,19 +607,39 @@ while the CPU is parked twice (the ns less the clock at the start), plus 1. One
 word, because with two a reader between them counts the park twice or not at all.
 What was told is never taken back (`g_idle_told`).
 
-Measured on the Pi, four CPUs, two starts each, per 10 s at the console, before
-(main 742973275) and after (b8506f5a7, the same rule):
+Measured over ten seconds of a guest idle at its console, from 12 s behind the start,
+all four CPUs together: main 742973275 before, this change over it after. Four starts of
+each kernel on the Pi (KVM), three on the Mac (HVF):
 
-| | before | after |
+| the Pi | before | after |
 |---|---|---|
-| wakes by the re-poll | 9,198 / 9,214 | 1,147 / 1,124 |
-| wakes by an IPI | 1,400 / 1,430 | 1,447 / 1,411 |
-| wakes by a deadline | 484 / 482 | 486 / 485 |
-| of a host core | 7.0 / 7.1 % | 3.6 / 4.1 % |
-| time to `boot OK`, ms, with the suite | 82,948 / 83,041 | 83,422 / 82,871 |
+| wakes by the re-poll | 9,237 to 9,276 | 1,122 to 1,156 |
+| wakes by an IPI | 1,444 to 1,467 | 1,425 to 1,468 |
+| wakes by a deadline | 484 to 489 | 480 to 489 |
+| of a host core | 5.8 to 6.0 % | 3.4 to 4.0 % |
+| ms from power-on to the shell, with the suite, the disk on the Pi's card | 82,373 to 83,304 | 83,039 to 85,469 |
+| the same without the suite, the disk in memory | 6,452 to 6,541 | 6,439 to 6,513 |
 
-What HVF makes of it, whose slow resume is why the re-poll is 4 ms and not 100
-(9.8), is not measured yet. The 4 ms were the operator's vote, and so is this.
+| the Mac | before | after |
+|---|---|---|
+| wakes by the re-poll | 6,381 to 6,507 | 842 to 957 |
+| wakes by an IPI | 1,101 to 1,139 | 1,171 to 1,237 |
+| wakes by a deadline | 322 to 373 | 328 to 406 |
+| of a host core | 5.1 to 9.1 % | 3.1 to 3.5 % |
+| ms from power-on to the shell, with the suite | 118,647 to 124,416 | 118,467 to 123,381 |
+
+The counts are the figure to go by. What share of a core an idle guest costs on the Mac
+depends on the host as well: three starts of one kernel gave 5.1, 8.8 and 9.1 % with the
+same wakes. HVF's slow resume of a CPU that sleeps deeply is why the re-poll is 4 ms and not
+100 (9.8), and the start is what it lengthened; at the start the CPUs have work, so the
+re-poll stays short there, and the start takes as long as before. 9.8 names this very form
+as what would win back the idle cost. The 4 ms were the operator's vote, and so is this.
+
+A start on the Pi's own card is no measure of this. The guest's flushes wait for the card,
+and one of them can wait for seconds: a start of the kernel BEFORE the change took 3.33 s
+longer in one step, in which one fdatasync of QEMU's lasted 3.27 s. Such starts came with
+both kernels. With the disk's image in the Pi's memory none is left: the table's last row
+is of twenty starts of each kernel in turn, the one before being main be508a455's.
 
 `specs/sched_tickless.tla` leaves the re-poll out on purpose, for no wake may
 depend on it; its length is no part of any proof. Tests: `tickless.idle_depth`

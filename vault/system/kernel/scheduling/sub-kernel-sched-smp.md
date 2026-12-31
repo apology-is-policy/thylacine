@@ -475,8 +475,9 @@ a half-initialized CPU that reaches the idle loop is worse than no CPU.
   `idle_sleep_next_ns` over `struct idle_sleep`). A park that lasted until its
   re-poll doubles the next, up to 128 ms; a thread that ran here since halves
   it; a wake for nothing leaves it; over a peer's queued work it is 4 ms
-  whatever the depth. On the Pi an idle guest's re-polls go from 9,200 to 1,140
-  in 10 s and its load from 7 to 4 % of a core, with as many IPIs as before,
+  whatever the depth. An idle guest's re-polls go from about 9,250 to 1,140 in
+  10 s on the Pi and from 6,450 to 900 on the Mac, with about as many IPIs as
+  before and no longer start,
   so the re-poll had found nothing that nobody announced
   (docs/TICKLESS-IDLE.md 9.10). It would find late what an IPI to a vCPU that
   the host has stalled leaves lying: within 128 ms now, formerly 4.

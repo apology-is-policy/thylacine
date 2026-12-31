@@ -23,6 +23,49 @@ needed the operator.
 
 ---
 
+## 2026-12-31 -- corona: an idle CPU looks again less often
+
+**What was wrong.** An idle CPU slept for at most 4 ms, looked for work and slept again.
+On the Pi and on the Mac more than four in five of an idle guest's wakes were that, for
+nothing. The 4 ms is no part of the scheduler's correctness: the operator chose it because
+HVF resumes a CPU that slept deeply too slowly, and the start of a machine had become longer.
+
+**The rule** (S29-454, TICKLESS-IDLE 9.10): a sleep that lasted until its look doubles the
+next, up to 128 ms, and each sleep before which a thread ran takes one step back. A CPU
+with work is at 4 ms, one that nothing visits looks eight times a second. The re-poll's
+wakes in ten seconds go from about 9,250 to 1,140 on the Pi, and from 6,450 to 900 on the
+Mac.
+
+**The start.** It is as long as before, and that took two tries to show. On the Pi's card
+2 of 29 starts of the old kernel and 6 of 29 of the new one took one to five seconds
+longer, all in steps that write to the disk, which looked like a wake that only the 4 ms
+look had found. It was the card: a start of the OLD kernel took 3.33 s longer in the step
+in which one fdatasync of QEMU's lasted 3.27 s. With the disk's image in the Pi's memory
+twenty starts of each took 6,452 to 6,541 ms and 6,439 to 6,513. On the Mac, with the
+kernel's own tests, 118.6 to 124.4 s and 118.5 to 123.4.
+
+**The wrong turns.**
+
+- *A sleep nobody was told about.* Idle time was charged at the end of a park, which at
+  4 ms nobody saw. At 128 a program that takes differences would have seen up to 8.5 % of
+  load on a CPU that did nothing. The review found it; one word now says a park under way too.
+- *A question asked where it could not fail.* Of eight planted faults one turned no test
+  red: the test asked "a sleep ended early changes nothing" at the last step alone, where
+  nothing can grow. It asks at each step now.
+- *A regression that was in both kernels.* One reading of the start's record, the longest park
+  over queued work, said 21 s in two starts of four with the new rule and at most 6 with
+  the old. A probe that names every park of 1.5 s or more found the same 21 s in all eight
+  starts it watched, four with each rule: while the kernel tests itself nobody tells the other
+  CPUs anything, so they sleep through a long test. The reading has it only when something
+  was queued as that sleep began.
+
+**What stays.** A thread placed on an idle virtual CPU that the host has stalled is found
+by another idle CPU within 128 ms and no longer within 4. Bare metal has no such stall.
+
+**Checked:** the suite on the Pi, 3,564 of 3,568 with four skips; eight of eight planted
+faults red; `sched_tickless.tla` clean and violated where it should be. Review of
+2026-12-31: 0/0/1/4, cured, but for the stalled virtual CPU above, which stays.
+
 ## 2026-12-31 -- aux: the pool's two counts in one word
 
 **A page between two counts.** A page that a cache of files holds is charged to the pool and counted as spare, since it is given back when a program asks. They were two words, moved one after the other, and what kept them together was a list of rules: the spare one moves first, on the way in and on the way out; a reader looks again until two looks agree; a request that is refused waits for the steps under way and asks once more. Review RRRR then played by hand what was left: two pages, each between its counts at one of the two moments, and a request is refused with a page on its way. Nobody had met it, in 193 million questions on a host. But rules that need one more rule have the wrong shape, so the two counts became the halves of one word, and the rules went away with the gap they were for.
