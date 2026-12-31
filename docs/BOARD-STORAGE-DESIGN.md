@@ -223,6 +223,20 @@ and **this is a prerequisite that is not met yet**. What there is:
   the core clock and the bus clock is too great", seen with an empty slot, a card's bus at 100 kHz and the core at 500 MHz *or more*. Its cure is a bus of 200 kHz at the least, which is
   where this driver's floor comes from; the floor is needed at 500 MHz already. For the first starts the core stays at 500 besides: no `hdmi_enable_4kp60`,
   which makes it 550, and no `core_freq` or `gpu_freq` above it.
+- **Where the rate most likely comes from** (2026-12-31). The unit's Linux said 100,000,003 Hz, which is 750,000,023 / 7.5 to the hertz, and 750,000,023 is what `plld_per` has on
+  a published Pi 4 (Saenz Julienne, linux-kernel, 2021-02-25, `2102.3/01380`). That board divides the same tap by 5.00390625 and has 149,882,908 Hz at its slot. The core's clock hangs at another PLL there
+  (`pllc_core0` / 2). So the rate would be a tap of PLLD with a divider of the slot's own, which the firmware sets. This is read off another board and under Linux, and not at the handoff. The
+  unit's `clk_parent` would say more, and it is what Linux has noted as the parent.
+
+**None of that is a bound** (Astra, 2135). The divider alone can be set anew, and the parent stays as it is: 1281/256 in the place of 1920/256 makes 149,882,908 Hz of the unit's own tap, and when that lasts 10 ms between two
+answers, both say 100,000,003. A wider pair is no way out, for L = 71 MHz takes no even d above 354, and that rate needs 376. Nothing says that the firmware does such a
+thing, and nothing says that it does not. What would close the question is a promise of the firmware's makers for this version and `config.txt`, or a hand on the parent, the PLL, the
+divider and the gate up to the last transfer, throttling included. There is neither. `core_freq_fixed` is not that promise, and the card's server does not get the page of the clocks.
+
+**So a start that reads goes by an assumption: the firmware leaves this clock alone while the card is used.** A later sample outside of the pair
+ends the owner, and the Warden then ends the start. Where it is wrong between two samples, by as much as the rate above, the card is identified at 428 kHz in place of 400 at the most, and may not answer. The reading itself stays within what the card offered: 37.5 of 50 MHz with
+d = 4, or 24.98 of 25 with d = 6; the first leaves its limit at an input of 200 MHz, the second at 150. Step 2 writes nothing, and what it reads is compared with what was put there. The operator hears of the assumption
+before the card is written for that step. For step 3, which writes, it is not enough by itself: that step wants an answer of its own.
 
 What it changes in the driver: `Card::start` takes both bounds; the time between two writes in the slow phase comes from the 200 kHz floor, 20 us, since a
 rate computed from U would make it too short (Astra, 1215). The server is told both, `emmc2-hz=71000000-140000000`, and prints the card's rate with "at most",

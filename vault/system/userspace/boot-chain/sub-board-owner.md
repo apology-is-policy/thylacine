@@ -162,7 +162,8 @@ None.
 
 That a selector stands at 3.3 V says nothing of the card behind it, and a sample of the clock is no bound. `vouch` passes both to
 [[sub-emc1]] as given, because the profile of the board stands for them; section 11 names the reason for the clock's bounds as open. A
-firmware that changes the clock between two questions is found late.
+firmware that changes the clock between two questions is found late, or not at all when it is back at the second one. A start that only reads goes by the assumption that it does not;
+the section says what is known of the rate's source and what a jump would do.
 
 ## Provenance
 
