@@ -10,7 +10,7 @@ validated-by: [prose]
 locks: []
 design: ["docs/VIVARIUM.md"]
 created: 2026-08-06
-updated: 2026-12-25
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -244,6 +244,9 @@ half-container daemon outlives the run. Before the chroot the kill goes
 through the diorama's `/proc/<pid>/ctl` path; after it, through the ctl fd
 pre-opened for exactly that. A diorama that already died is reaped either
 way.
+
+Every message goes through `say`, which shows each control character as `?`: a
+bundle's manifest brings the names in them, and none drives the terminal.
 
 Three error messages are unusually detailed, and each earns it:
 

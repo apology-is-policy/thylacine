@@ -19,6 +19,7 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::io::{self, Read};
+use coreutils::complain;
 use libthyla_rs::eprintln;
 
 #[no_mangle]
@@ -132,7 +133,7 @@ fn run(args: Args) -> i64 {
                     's' => squeeze = true,
                     'c' | 'C' => complement = true,
                     _ => {
-                        eprintln!("tr: invalid option -- '{}'", ch);
+                        complain!("tr: invalid option -- '{}'", ch);
                         return 1;
                     }
                 }
@@ -234,7 +235,7 @@ fn run(args: Args) -> i64 {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) => {
-                eprintln!("tr: stdin: {}", e);
+                complain!("tr: stdin: {}", e);
                 return 1;
             }
         };

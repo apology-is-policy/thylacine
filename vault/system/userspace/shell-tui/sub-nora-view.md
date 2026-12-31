@@ -18,7 +18,7 @@ hazards: []
 abis: [abi-halcyon-palette]
 design: []
 created: 2026-08-03
-updated: 2026-12-25
+updated: 2026-12-31
 area: userspace
 ---
 ## Purpose
@@ -79,8 +79,17 @@ Second, `dash_split` is the single source of the dashboard's column and row
 split, consulted by both `render` and `editor_area`, so the width the binary
 scrolls to is the width the renderer draws into. Third, the arithmetic itself
 lives in one module: both this layer and the engine's scroller call the same
-`wrap::forward` / `cursor_visual` / `back_n` / `row_rows`, rather than each
+`wrap::place` / `between` / `row_rows` over the rows of `cells::rows`, rather than each
 holding a private walk.
+
+What a row of the screen shows of a line is a `Part`: the text of its letters, the column and the
+cell of the line where that begins, and the cell that stands at the row's left edge. With soft wrap
+`render_wrapped` takes one row after the other from a single `rows` iterator and colours the line
+once, so a long line costs the same whether one or all of the screen's rows are its own. The text, its colours and the selection are all drawn from
+`Part::letters`, and that and the cursor's place from `cells.rs` ([[sub-nora-engine]]), so a wide
+letter or a joined accent moves none of them against the others. Of a wide letter that the left
+or the right edge cuts, a blank is shown. At the end of a full wrapped row the cursor stands over
+the last letter, a wide one included.
 
 The binary closes the loop each frame: take `editor_area`, take `text_metrics`
 of that, scroll to it, then render. The comment at that call site names the
@@ -264,22 +273,10 @@ dropped; the completion popup formats only the rows it will draw.
 
 ## Caveats
 
-- **Text from another program reaches the terminal without sanitization, on the
-  paths where it matters, while the user's own text is sanitized on the path
-  where it does not.** This file's two drawing helpers map any control character
-  to a space, and they are used for the buffer text, the command line and the
-  debug status line. The twelve widget call sites — hover, completion, the
-  console scrollback, the variables tree, the call stack, the goroutine list and
-  the status line's centre slot — do not: kaua's widgets write through a buffer
-  primitive that passes characters through unchanged, and the terminal encoder
-  emits each cell's character verbatim. Adjacent same-styled cells emit
-  back-to-back with no move or style bytes between them, so an escape sequence
-  written across consecutive cells arrives at the terminal intact. The reachable
-  producers are a debuggee's own stdout (it lands in the Console tile), a
-  debuggee variable's value, and a language server's hover, diagnostic and
-  completion text. The consequence is display integrity rather than privilege —
-  nora holds nothing the user does not — but the mitigation already exists in
-  this file, applied to the one input that is least untrusted. Task #130.
+- **Text from another program shows a control character as `?`, the buffer's own as a blank.**
+  A debuggee's output, a variable's value and a language server's words go through kaua's
+  widgets, whose encoder sends no control character ([[sub-kaua]]). Until 2026-12-31 it sent
+  them as they were, and an escape sequence in such a text drove the terminal.
 
 - **The diagnostics header names the wrong coordinate in its opening sentence,
   six lines before warning about exactly that mistake.** It opens by saying the

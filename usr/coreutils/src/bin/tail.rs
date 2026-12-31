@@ -19,6 +19,7 @@ use libthyla_rs::env::{self, Args};
 use libthyla_rs::err::Error;
 use libthyla_rs::fs::File;
 use libthyla_rs::io::{self, Write};
+use coreutils::{complain, ui};
 use libthyla_rs::eprintln;
 
 #[no_mangle]
@@ -146,7 +147,7 @@ fn run(args: Args) -> i64 {
 fn banner(path: &str, first: bool) -> core::result::Result<(), Failed> {
     let sep = if first { "" } else { "\n" };
     let name = if path == "-" { "standard input" } else { path };
-    writeln!(io::stdout(), "{}==> {} <==", sep, name).map_err(Failed::Output)
+    writeln!(io::stdout(), "{}==> {} <==", sep, ui::named(name)).map_err(Failed::Output)
 }
 
 /// Why one input's tail was not written: the input, or stdout.
@@ -160,14 +161,14 @@ fn settle(name: &str, r: core::result::Result<(), Failed>, status: &mut i64) -> 
     match r {
         Ok(()) => true,
         Err(Failed::Input(e)) => {
-            eprintln!("tail: {}: {}", name, e);
+            complain!("tail: {}: {}", name, e);
             *status = 1;
             true
         }
         // A reader that went away had what it wanted.
         Err(Failed::Output(Error::BrokenPipe)) => false,
         Err(Failed::Output(e)) => {
-            eprintln!("tail: write error: {}", e);
+            complain!("tail: write error: {}", e);
             *status = 1;
             false
         }

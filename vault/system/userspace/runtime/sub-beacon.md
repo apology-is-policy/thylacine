@@ -21,7 +21,7 @@ hazards: []
 abis: []
 design: ["docs/BEACON.md"]
 created: 2026-09-05
-updated: 2026-09-29
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -52,7 +52,8 @@ site, and it is enforced structurally rather than by remembering to.
 `--color`. `effective_tier(env_tier, dc_of_stdout, flag)` is the two-condition
 emission gate and the crate's front door -- a pure function, so the caller
 supplies the syscall-derived fd class and the crate needs no libthyla-rs
-dependency.
+dependency. Its one dependency is [[sub-lib-vt]], which knows how many cells a
+character takes and is as pure as this crate.
 
 `Sink` is the emit API: plain runs, `em(class)` emphasis, `obj(type, ref)`
 typed presentations, `zone_open`/`zone_close` for the shell's transcript
@@ -118,6 +119,19 @@ width of `bottom` with an empty label. Before, it left the `┌─  ─` gap a t
 reserves. The Sink has no aside method: the one emitter, the manual, writes its
 own frames ([[sub-manual]]).
 
+**Every width in `boxd` and in a `Table` is a count of cells**, `boxd::width`, which is
+vt's `str_width` (2026-12-31). They counted characters before, so the right edge of
+a frame stood out of line behind a decomposed accent (which a Mac's folder has in its
+names) or a wide letter. `boxd::pads` gives the blanks around a text in a column, by the
+same letters as a table's `cols`, and `boxd::cell` the text with them; a caller does not
+use `{:<w$}`, for that counts characters too. The tests ask a terminal of vt's where it
+stands behind each line, so they do not share the count that they judge.
+
+**`boxd::shown(name, drawn)` is a name as a person is shown it**: a control character
+in it is a `?`, because an escape sequence in a file's name would drive the terminal
+of whoever lists it, and a line feed breaks the row. With `drawn` false the name keeps
+its bytes, which is what a pipe needs. `ns` had this rule alone; now every presenter asks it.
+
 **verbs is the one rules engine three surfaces share** (the transcript's
 context menu, the tag bar, acme-style selection execution): "text + type ->
 verb", a plumber-style rules file of `type label command-template` lines.
@@ -176,7 +190,7 @@ The cells modules carry the palette + card-row types relocated from coreutils.
 
 ## Concurrency
 
-None. A pure `no_std` + `alloc` library with zero dependencies; every consumer
+None. A pure `no_std` + `alloc` library; every consumer
 drives it single-threaded and owns its own `Sink`.
 
 ## Invariants enforced

@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/MAC-RUNNER.md", "docs/COMPOSITOR-SUPERVISION.md"]
 created: 2026-11-14
-updated: 2026-12-21
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -86,7 +86,8 @@ One thread; the exec is its last act.
 ## Error paths
 
 See the Contract: a missing service is silent, any other mount failure is one line and the
-session starts anyway, and a failed exec ends the session.
+session starts anyway, and a failed exec ends the session. The program's name in
+that last line is the caller's word: each control character of it is shown as `?`.
 
 ## Performance
 

@@ -30,7 +30,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-04
-updated: 2026-12-26
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -342,6 +342,14 @@ usage error prints to stderr with a "try --help" hint and exits two.
 Position-independence matters -- a user types `--help` at the end as often as
 at the start.
 
+**An error line that says a name or an operand is written with `complain!`**, and a line of a
+tool's own on stdout that says one passes it through `ui::named` (2026-12-31). Either can hold
+any byte of a file's name or of a server's answer. `complain!` makes each control character a
+`?` wherever stderr goes, because a diagnostic is for a person; `named` does so on a terminal and
+leaves the bytes alone in a pipe or a file. `libthyla_rs::eprintln!` stays for lines with no word
+from outside, the usage texts among them. A test reads the sources of all the tools and turns red
+at an `eprintln!` that formats an operand.
+
 The dial-string resolver distinguishes an unresolvable name from a malformed
 one -- the difference between "no such host" and "you typed the address
 wrong". The pumps treat a read error on a socket as end-of-stream rather than
@@ -401,7 +409,8 @@ amount per byte fed and shrinks the window back once a long line has passed.
   menu's verbs at the wrong object.
 - **Box width must keep being computed on plain text.** Sizing on a coloured
   string counts escape bytes as columns and tears the frame -- the rule lives
-  in beacon's `boxd` now, but `ui` is the caller that must respect it.
+  in beacon's `boxd` now, but `ui` is the caller that must respect it. The count is
+  `boxd::width`, of cells and not of characters.
 
 ## Seams
 

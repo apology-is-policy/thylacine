@@ -38,10 +38,10 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 use core::fmt::Write as _;
 use coreutils::color::{self, ColorMode};
 use coreutils::meta::{self, Kind};
-use coreutils::{boxd, palette, size, usage};
+use coreutils::{boxd, palette, size, ui, usage};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::err::Result;
-use libthyla_rs::eprintln;
+use coreutils::complain;
 use libthyla_rs::fs::{self, Metadata};
 use libthyla_rs::io;
 
@@ -203,7 +203,7 @@ fn run(args: Args) -> i64 {
             if !first {
                 out.put(b"\n");
             }
-            let _ = write!(out, "{}:\n", dir);
+            let _ = write!(out, "{}:\n", ui::listed(dir, on || rich));
         }
         first = false;
         let r = if long {
@@ -212,7 +212,7 @@ fn run(args: Args) -> i64 {
             list_short_dir(&mut out, dir, all, on, classify_force, rich)
         };
         if let Err(e) = r {
-            eprintln!("ls: {}: {}", dir, e);
+            complain!("ls: {}: {}", dir, e);
             status = 1;
         }
     }
@@ -267,19 +267,22 @@ fn list_short_dir(
 /// is not set, this is the bare name -- byte-clean for a pipe. At Rich the
 /// SAME plain bytes are bracketed by an `obj type=path` frame (the cleaned
 /// absolute ref); the classify suffix stays OUTSIDE the frame (it is
-/// presentation, not part of the name), so strip() recovers the plain line.
+/// presentation, not part of the name), so strip() recovers the plain line --
+/// but for a control character in the name, which nothing drawn may hold.
 fn emit_name(out: &mut io::OutSink, dir: &str, name: &str, rd_dir: bool, on: bool, classify_force: bool, rich: bool) {
+    let path = join(dir, name);
+    let name = &*ui::listed(name, on || rich);
     if rich {
         {
             let mut sout = coreutils::beacon_gate::SinkOut(out);
             let mut s = beacon::sink::Sink::new(&mut sout, beacon::Tier::Rich);
-            match coreutils::path::abs(&join(dir, name)) {
+            match coreutils::path::abs(&path) {
                 Some(r) => s.obj(beacon::sink::ObjType::Path, &r, name),
                 None => s.text(name),
             }
         }
         if classify_force {
-            let md = fs::metadata(join(dir, name)).ok();
+            let md = fs::metadata(&path).ok();
             out.put(meta::classify(rd_dir, &md).suffix().as_bytes());
         }
         return;
@@ -288,7 +291,7 @@ fn emit_name(out: &mut io::OutSink, dir: &str, name: &str, rd_dir: bool, on: boo
         out.put(name.as_bytes());
         return;
     }
-    let md = fs::metadata(join(dir, name)).ok();
+    let md = fs::metadata(&path).ok();
     let kind = meta::classify(rd_dir, &md);
     let _ = write!(
         out,
@@ -308,6 +311,12 @@ struct Row {
     name: String,
     suffix: &'static str,
     color: &'static str,
+}
+
+impl Row {
+    fn width(&self) -> usize {
+        boxd::width(&self.prefix) + boxd::width(&self.name) + boxd::width(self.suffix)
+    }
 }
 
 /// An entry to render in a long listing: its display name, its full path (to
@@ -365,6 +374,7 @@ fn render_long(
     classify_force: bool,
     rich: bool,
 ) {
+    let title = &*ui::listed(title, on || rich);
     // Cells per entry (and the widths they drive).
     let mut mode_s: Vec<String> = Vec::new();
     let mut owner_s: Vec<String> = Vec::new();
@@ -395,17 +405,17 @@ fn render_long(
             }
         }
         realm_s.push(meta::realm_of(&realms, &e.path, kind));
-        name_s.push(e.display.clone());
+        name_s.push(ui::listed(&e.display, on || rich).into_owned());
         suffix_s.push(kind.suffix());
         color_s.push(kind.color());
     }
 
     // Column widths (>= the header label widths). Shared by every realization.
     let mw = 10usize; // perms are 10
-    let ow = owner_s.iter().map(|s| s.chars().count()).max().unwrap_or(0).max(5);
-    let sw = size_s.iter().map(|s| s.chars().count()).max().unwrap_or(0).max(4);
+    let ow = owner_s.iter().map(|s| boxd::width(s)).max().unwrap_or(0).max(5);
+    let sw = size_s.iter().map(|s| boxd::width(s)).max().unwrap_or(0).max(4);
     let rw = realm_s.iter().map(|s| s.len()).max().unwrap_or(0).max(5); // "REALM"
-    let qw = qid_s.iter().map(|s| s.chars().count()).max().unwrap_or(0).max(3);
+    let qw = qid_s.iter().map(|s| boxd::width(s)).max().unwrap_or(0).max(3);
 
     // Build rows (header first). rows[0] is the header; rows[i + 1] is entry i.
     let mut rows: Vec<Row> = Vec::new();
@@ -426,11 +436,7 @@ fn render_long(
 
     // Box geometry: one total-width for every realization below, so the Rich
     // `pre` and the SGR box are the SAME box in two encodings.
-    let content_w = rows
-        .iter()
-        .map(|r| r.prefix.chars().count() + r.name.chars().count() + r.suffix.chars().count())
-        .max()
-        .unwrap_or(0);
+    let content_w = rows.iter().map(Row::width).max().unwrap_or(0);
     let count = format!("{} item{}", entries.len(), if entries.len() == 1 { "" } else { "s" });
     let foot = if realms.truncated() { meta::MOUNT_LIST_CUT } else { "" };
     let total = boxd::fit(content_w, title, &count, foot);
@@ -452,7 +458,6 @@ fn render_long(
         s.text(&boxd::top(total, title, &count));
         s.text("\n");
         for (i, r) in rows.iter().enumerate() {
-            let vis = r.prefix.chars().count() + r.name.chars().count() + r.suffix.chars().count();
             s.text("\u{2502} ");
             s.text(&r.prefix);
             if i == 0 {
@@ -465,7 +470,7 @@ fn render_long(
                 }
                 s.text(r.suffix);
             }
-            for _ in 0..boxd::pad(total, vis) {
+            for _ in 0..boxd::pad(total, r.width()) {
                 s.text(" ");
             }
             s.text(" \u{2502}\n");
@@ -504,8 +509,7 @@ fn render_long(
 /// Emit one boxed content row: `│ {prefix}{name}{suffix}{pad} │`. The header
 /// row colors the whole content dim; an entry row colors only the name.
 fn emit_row(out: &mut io::OutSink, total: usize, r: &Row, on: bool, header: bool) {
-    let vis = r.prefix.chars().count() + r.name.chars().count() + r.suffix.chars().count();
-    let pad = boxd::pad(total, vis);
+    let pad = boxd::pad(total, r.width());
     let _ = write!(out, "{}{} {}", color::col(palette::DIM, on), boxd::V, color::reset(on));
     if header {
         let _ = write!(out, "{}{}{}{}", color::col(palette::DIM, on), r.prefix, r.name, color::reset(on));
@@ -541,19 +545,12 @@ fn row_prefix(
     rw: usize,
     qw: usize,
 ) -> String {
-    format!(
-        "{:<mw$}  {:<ow$}  {:>sw$}  {:<rw$}  {:<qw$}  ",
-        mode,
-        owner,
-        sizev,
-        realm,
-        qid,
-        mw = mw,
-        ow = ow,
-        sw = sw,
-        rw = rw,
-        qw = qw
-    )
+    let mut s = String::new();
+    for (text, w, align) in [(mode, mw, b'l'), (owner, ow, b'l'), (sizev, sw, b'r'), (realm, rw, b'l'), (qid, qw, b'l')] {
+        s.push_str(&boxd::cell(text, w, align));
+        s.push_str("  ");
+    }
+    s
 }
 
 /// The SIZE column: bytes (or human) for a regular/executable file; `-` for a
