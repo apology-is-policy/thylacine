@@ -310,6 +310,12 @@ pub fn no_text(line: &[Cell], i: usize) -> bool {
     line[i].left_over() || line[i].ch == ' ' && i > 0 && wide(&line[i - 1])
 }
 
+/// The one character that is `letter` with `mark` over it, where there is one. A cell
+/// holds one character, so a mark without is lost.
+pub fn composed(letter: char, mark: char) -> Option<char> {
+    compose::compose(letter, mark)
+}
+
 pub fn char_width(c: char) -> usize {
     let cp = c as u32;
     if cp == 0 || is_combining(c) {

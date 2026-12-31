@@ -44,9 +44,7 @@ backend = ["kaua/backend", "parley/backend", "dep:libthyla-rs", "dep:interaction
 kaua = { path = "../lib/kaua", default-features = false }
 parley = { path = "../lib/parley", default-features = false }
 textnav = { path = "../lib/textnav" }
+vt = { path = "../lib/vt" }
 libthyla-rs = { path = "../lib/libthyla-rs", optional = true }
 interaction-native = { path = "../lib/interaction-native", optional = true }
 libhalcyon = { path = "../lib/libhalcyon", optional = true }
-
-[dev-dependencies]
-vt = { path = "../lib/vt" }

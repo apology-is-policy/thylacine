@@ -955,6 +955,7 @@ name = "kaua"
 version = "0.1.0"
 dependencies = [
  "libthyla-rs",
+ "vt",
 ]
 
 [[package]]
