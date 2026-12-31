@@ -387,6 +387,7 @@ static bool step_is_on(void) { return g_step_on[smp_cpu_idx_self()].nth & 1u; }
 static void steps_under_way_end(void) {
     if (step_is_on()) extinction("a step waits for its own end");
     __atomic_thread_fence(__ATOMIC_SEQ_CST);        // behind the look that found nothing
+    spin_waits();
     u32 nth[DTB_MAX_CPUS];
     for (unsigned c = 0; c < DTB_MAX_CPUS; c++) nth[c] = __atomic_load_n(&g_step_on[c].nth, __ATOMIC_ACQUIRE);
     for (unsigned c = 0; c < DTB_MAX_CPUS; c++)

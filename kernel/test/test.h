@@ -499,7 +499,7 @@ extern u64 g_test_yield_budget_ns;
 // since the look before counts for TEST_LOOK_MAX_NS at most. A condition that never comes true still
 // ends the wait.
 #define TEST_LOOK_MAX_NS (20ull * 1000ull * 1000ull)
-// Every interrupt that this CPU sends to have another one look (sched_call_cpu) stops it from
+// Every interrupt that this CPU sends to have another one look (sched_call_cpus) stops it from
 // here on, as a host may do there, until *until is set; two seconds at most, and that was in
 // vain. NULL ends it.
 void test_stop_at_calls(const volatile u32 *until);

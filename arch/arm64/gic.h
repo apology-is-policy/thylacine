@@ -276,4 +276,8 @@ void gic_set_spi_level_triggered(u32 intid);
 // smp_cpu_online_count). Returns false on invalid args.
 bool gic_send_ipi(unsigned target_cpu_idx, u32 sgi_intid);
 
+// The same to several CPUs, a bit each, in one write: in a guest that is one way out to the host
+// for all of them. A CPU that is not there is left out. False if none is left.
+bool gic_send_ipis(u32 cpus, u32 sgi_intid);
+
 #endif // THYLACINE_ARCH_ARM64_GIC_H

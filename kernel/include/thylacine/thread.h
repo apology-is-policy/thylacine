@@ -360,7 +360,7 @@ struct Thread {
     // one (sched_irq_enter).
     u8                 irq_locks;
     // The CPUs that this thread has to interrupt when it has let go of its last lock, a bit
-    // each (sched_call_cpu). Its own, and its handlers', which leave nothing new behind.
+    // each (sched_call_cpus). Its own, and its handlers', which leave nothing new behind.
     u8                 calls_owed;
 
     // ARCH 8.12: true while this thread is inside a SYSCALL BODY, which under

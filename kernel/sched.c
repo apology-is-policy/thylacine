@@ -248,35 +248,36 @@ static u8 g_need_resched[DTB_MAX_CPUS];
 static volatile u64 g_spin_outer_acquire[DTB_MAX_CPUS];
 
 #ifdef KERNEL_TESTS
-static void (*volatile g_call_hook)(unsigned cpu, bool sent);
-bool sched_call_hook_for_test(void (*hook)(unsigned cpu, bool sent)) {
+static void (*volatile g_call_hook)(u32 cpus, bool sent);
+bool sched_call_hook_for_test(void (*hook)(u32 cpus, bool sent)) {
     bool had = g_call_hook != NULL;
     g_call_hook = hook;
     return had;
 }
 #endif
 
-static void interrupt_cpu(unsigned cpu) {
+static void interrupt_cpus(u32 cpus) {
 #ifdef KERNEL_TESTS
-    void (*hook)(unsigned, bool) = g_call_hook;
-    if (hook) hook(cpu, false);
+    void (*hook)(u32, bool) = g_call_hook;
+    if (hook) hook(cpus, false);
 #endif
-    (void)gic_send_ipi(cpu, IPI_RESCHED);
+    (void)gic_send_ipis(cpus, IPI_RESCHED);
 #ifdef KERNEL_TESTS
-    if (hook) hook(cpu, true);
+    if (hook) hook(cpus, true);
 #endif
 }
 
-// Behind a load that saw one owed. An interrupt handler in between may have sent the same.
+// Behind a load that saw one owed. An interrupt handler in between may have sent the same. One
+// interrupt for all of them: each was noted as called when the call was made, and with one for
+// each a host that stops this CPU at the first leaves the others asleep and passed over.
 static void send_owed(struct Thread *t) {
     u8 owed = t->calls_owed;
     t->calls_owed = 0;
-    for (unsigned cpu = 0; owed >> cpu; cpu++)
-        if (owed >> cpu & 1u) interrupt_cpu(cpu);
+    if (owed) interrupt_cpus(owed);
 }
 
-// Have a CPU look at what there is for it. In a guest an interrupt is a way out to the host,
-// and a busy one runs something else then: a lock that this CPU holds is held for as long,
+// Have other CPUs look at what there is for them. In a guest an interrupt is a way out to the
+// host, and a busy one runs something else then: a lock that this CPU holds is held for as long,
 // and the thread that was woken needs it to leave its wait. So the interrupt goes out when the
 // last lock is let go (spin_preempt_dec), or ahead of a wait for one (spin_waits). Until then
 // nothing switches this thread out, and a caller with IRQs masked and no lock sends at once: no
@@ -284,13 +285,15 @@ static void send_owed(struct Thread *t) {
 //
 // A handler counts from what it found (irq_locks), and has sent all of its own when it ends.
 // The code that it interrupted may hold its lock for long, or wait for a CPU that is not run.
+// What that code owes goes out with the handler's last lock too. A tick always takes one: so a
+// hold with IRQs on delays a call by a tick at most.
 _Static_assert(DTB_MAX_CPUS <= 8, "struct Thread's calls_owed has a bit for each CPU");
-void sched_call_cpu(unsigned cpu) {
+void sched_call_cpus(u32 cpus) {
     struct Thread *t = current_thread();
-    if (cpu < DTB_MAX_CPUS && t && t->magic == THREAD_MAGIC && t->preempt_count > t->irq_locks)
-        t->calls_owed |= (u8)(1u << cpu);
+    if (t && t->magic == THREAD_MAGIC && t->preempt_count > t->irq_locks)
+        t->calls_owed |= (u8)cpus;
     else
-        interrupt_cpu(cpu);
+        interrupt_cpus(cpus);
 }
 
 // Around what an interrupt has a handler do. Handlers do not nest.
@@ -616,7 +619,7 @@ static void send_call(unsigned cpu) {
     const struct Thread *t = current_thread();
     if (!irqs_masked() && !(t && t->preempt_count)) __atomic_fetch_add(&g_calls_open, 1u, __ATOMIC_RELAXED);
 #endif
-    sched_call_cpu(cpu);
+    sched_call_cpus(1u << cpu);
 }
 
 // It was called, and that is so long ago. Another CPU may have written the time behind `now`.
@@ -1098,8 +1101,9 @@ bool sched_notify_enabled_for_test(void) {
 // One that was called before and has not come is passed over. The interrupt of that call is
 // on its way, and when the peer comes it looks at every queue. If it does not come, because
 // its host does not run it, a second call would do nothing there, and would keep the word
-// from every other peer. IRQs stay masked from the call to the IPI: a switch here in between
-// would leave the peer passed over, and asleep, until this thread runs again.
+// from every other peer. Nothing switches this thread out between the call and the IPI: IRQs stay
+// masked until it is sent, or this CPU holds a lock and owes it. A switch there would leave the
+// peer passed over, and asleep, until this thread runs again.
 //
 // Closes R5-H F78. Without this, ready/wakeup placing work on this CPU's
 // tree leaves an idle peer waiting in WFI for its next 1 ms tick (or, during
@@ -1153,7 +1157,7 @@ static void sched_notify_cpu(unsigned target) {
     if (target >= DTB_MAX_CPUS) return;
     if (target == smp_cpu_idx_self()) return;
     if (!g_cpu_sched[target].initialized) return;
-    sched_call_cpu(target);
+    sched_call_cpus(1u << target);
 }
 
 #ifdef KERNEL_TESTS
@@ -1289,7 +1293,8 @@ void ready_on(unsigned target_cpu, struct Thread *t) {
     spin_unlock(&cs->lock);
 
     // Wake the right CPU, AFTER releasing the lock so its IPI handler doesn't
-    // contend on it, and with IRQs masked still. Local placement -> wake an idle peer to steal (the pre-
+    // contend on it, and ahead of any switch: IRQs are masked still, and a caller
+    // with a lock of its own owes the IPI until it lets go of that. Local placement -> wake an idle peer to steal (the pre-
     // #864 path; maps to scheduler.tla NotifyWFIPeer), unless this CPU was at
     // rest and takes the thread itself. Cross-CPU placement ->
     // make the target reschedule + consider the placed thread.

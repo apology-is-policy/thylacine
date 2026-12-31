@@ -185,9 +185,8 @@ void smp_boot_cpu_ipi_init(void) {
 // peer running in userspace on another CPU into the kernel so it reaches its
 // IRQ-from-EL0 die-check (el0_return_die_check) without waiting for a timer
 // tick — Linux's kick_process. A CPU not running a peer of the terminating
-// Proc simply no-ops its die-check. Rare path (process group-exit / kill); at
-// most ncpus-1 SGI writes, behind the caller's locks. gic_send_ipi bounds-checks the target, so an
-// out-of-range / offline index is a quiet no-op (-smp 1 sends nothing).
+// Proc simply no-ops its die-check. Rare path (process group-exit / kill): one
+// SGI write, behind the caller's locks (-smp 1 sends nothing).
 #ifdef KERNEL_TESTS
 static u32 g_resched_asked;
 u32 smp_resched_asked_for_test(void) { return __atomic_exchange_n(&g_resched_asked, 0u, __ATOMIC_ACQ_REL); }
@@ -196,12 +195,8 @@ void smp_resched_others(void) {
 #ifdef KERNEL_TESTS
     __atomic_fetch_add(&g_resched_asked, 1u, __ATOMIC_RELEASE);
 #endif
-    unsigned self = smp_cpu_idx_self();
-    unsigned n    = smp_cpu_count();
-    for (unsigned c = 0; c < n; c++) {
-        if (c == self) continue;
-        sched_call_cpu(c);
-    }
+    u32 others = ((1u << smp_cpu_count()) - 1u) & ~(1u << smp_cpu_idx_self());
+    if (others) sched_call_cpus(others);
 }
 
 // #810: secondary CPUs DEFER arming their per-CPU generic timer until the

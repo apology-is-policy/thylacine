@@ -99,7 +99,7 @@ void spin_preempt_inc(void);
 void spin_preempt_dec(void);
 
 // Called ahead of any wait for another CPU that may have a lock held around it: this CPU
-// sends the interrupts that it owes (sched_call_cpu). The CPU waited for may need one.
+// sends the interrupts that it owes (sched_call_cpus). The CPU waited for may need one.
 void spin_waits(void);
 
 // A LEAF lock is one under which no refusing lock is ever taken. Its owner

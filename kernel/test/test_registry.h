@@ -151,6 +151,7 @@ void test_sched_a_cpu_whose_deadline_was_served_came_late(void);
 void test_sched_a_waker_stopped_at_its_call_holds_up_nobody(void);
 void test_sched_a_handler_calls_under_an_interrupted_lock(void);
 void test_sched_who_waits_calls_first(void);
+void test_sched_calls_owed_together_are_one(void);
 void test_sched_capacity_normalize_synthetic_dtb(void);
 void test_sched_place_by_capacity_synthetic_dtb(void);
 void test_sched_select_target_cpu_homogeneous_is_prev(void);

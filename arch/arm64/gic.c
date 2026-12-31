@@ -711,6 +711,13 @@ bool gic_send_ipi(unsigned target_cpu_idx, u32 sgi_intid) {
     // Same observable behavior as before for all in-range callers; closes
     // the silent-drop hazard for forward-looking out-of-range loops.
     if (target_cpu_idx >= smp_cpu_count()) return false;
+    return gic_send_ipis(1u << target_cpu_idx, sgi_intid);
+}
+
+bool gic_send_ipis(u32 cpus, u32 sgi_intid) {
+    if (sgi_intid > GIC_SGI_MAX) return false;
+    cpus &= (1u << smp_cpu_count()) - 1u;
+    if (cpus == 0) return false;
 
     // What the sender stored must be visible before the IPI is: a sysreg write and a
     // Device write order with neither a release nor a dmb. A woken CPU reads what it was
@@ -719,12 +726,10 @@ bool gic_send_ipi(unsigned target_cpu_idx, u32 sgi_intid) {
 
     if (g_version == GIC_VERSION_V2) {
         // GICD_SGIR (ARM IHI 0048B §4.3.15): TargetListFilter 0b00 (bits
-        // [25:24] = 0, "use the CPUTargetList byte"), CPUTargetList [23:16] =
-        // 1 << target (CPU-interface bitmap, Aff0-indexed), SGIINTID [3:0].
-        // GICv2 supports at most 8 CPUs, so the 8-bit list bounds the target.
-        if (target_cpu_idx > GICD_SGIR_MAX_TARGET) return false;
-        u32 sgir = (1u << (GICD_SGIR_TGT_LIST_SHIFT + target_cpu_idx)) |
-                   (sgi_intid & 0xFu);
+        // [25:24] = 0, "use the CPUTargetList byte"), CPUTargetList [23:16]
+        // (CPU-interface bitmap, Aff0-indexed), SGIINTID [3:0].
+        // GICv2 supports at most 8 CPUs, so the 8-bit list bounds the targets.
+        u32 sgir = (cpus << GICD_SGIR_TGT_LIST_SHIFT) | (sgi_intid & 0xFu);
         v2_w32(g_dist_base, GICD_SGIR, sgir);
         return true;
     }
@@ -741,8 +746,8 @@ bool gic_send_ipi(unsigned target_cpu_idx, u32 sgi_intid) {
     //                          cluster, indexed by Aff0
     //
     // On QEMU virt all CPUs are Aff3=Aff2=Aff1=0; Aff0 == cpu_idx, so
-    // TargetList = 1 << target_cpu_idx selects the single target.
-    u64 sgi = ((u64)sgi_intid << 24) | (1ULL << target_cpu_idx);
+    // TargetList is `cpus`.
+    u64 sgi = ((u64)sgi_intid << 24) | cpus;
     __asm__ __volatile__("msr ICC_SGI1R_EL1, %0\nisb\n" :: "r"(sgi) : "memory");
     return true;
 }

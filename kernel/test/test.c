@@ -118,8 +118,8 @@ static const volatile u32 *volatile g_stop_until;
 static unsigned                     g_stop_cpu;
 static u32                          g_stops, g_stops_in_vain;
 
-static void stop_at_call(unsigned cpu, bool sent) {
-    (void)cpu;
+static void stop_at_call(u32 cpus, bool sent) {
+    (void)cpus;
     const volatile u32 *until = g_stop_until;
     if (!sent || !until || smp_cpu_idx_self() != g_stop_cpu) return;
     g_stops++;
@@ -1438,6 +1438,7 @@ struct test_case g_tests[] = {
     { "scheduler.a_handler_calls_under_an_interrupted_lock",
                                        test_sched_a_handler_calls_under_an_interrupted_lock, false, NULL },
     { "scheduler.who_waits_calls_first",       test_sched_who_waits_calls_first,           false, NULL },
+    { "scheduler.calls_owed_together_are_one", test_sched_calls_owed_together_are_one,     false, NULL },
     { "scheduler.a_late_cpu_takes_a_busy_peers_backlog",
                                        test_sched_a_late_cpu_takes_a_busy_peers_backlog, false, NULL },
     { "scheduler.capacity_normalize_synthetic_dtb",
