@@ -3550,9 +3550,9 @@ static struct sc_cape_seen sc_srv_syscall_decl_attach(bool service_cape, bool se
     client->primary_gid  = 0x5678u;
     if (sc_stage_reply(cn, P9_TVERSION, P9_NOTAG) == 0 &&
         sc_stage_reply(cn, P9_TATTACH, 0) == 0) {
-        u32 was = capacity_pool_charged();
+        const u32 was = test_pool_own();
         *ret = sys_attach_9p_srv_for_proc(client, (u64)conn_h, NULL, 0, 0, flags);
-        r.cost = capacity_pool_charged() - was;
+        r.cost = test_pool_own() - was;
         struct Handle h;
         if (*ret >= 0 && handle_get(client, (hidx_t)*ret, &h) == 0) {
             struct dev9p_priv *rp = h.kind == KOBJ_SPOOR
@@ -3574,7 +3574,7 @@ static struct sc_cape_seen sc_srv_syscall_decl_attach(bool service_cape, bool se
         r.n_uname = sc_sent_n_uname(cn);
         srvconn_teardown(cn);          // the root's Tclunk then fails fast
         if (*ret >= 0) handle_close(client, (hidx_t)*ret);
-        r.left = capacity_pool_charged() - was;
+        r.left = test_pool_own() - was;
     }
     cleanup_byte_mode_pair(server, client, conn_h);
     return r;

@@ -23,6 +23,42 @@ needed the operator.
 
 ---
 
+## 2026-12-31 -- leda: the long read of the card that never was one
+
+**What was looked for.** The design asks for a check of every deadline at the card's slowest clock before a start may write (BOARD-STORAGE-DESIGN 11). For that one has to know how much of the card a whole start reads. Nobody had counted.
+
+**Three meters, two of them blind.** QEMU's `query-blockstats` said 0 for a start that had logged somebody in: its SD card does not feed those counters. The kernel's count of what the process reads (`/proc/PID/io`) had numbers, and most of the writes in it were QEMU waking itself. What showed that was a control, a step that reads 40,000,000 bytes: the meter had 2 MB. The third meter, QEMU's log of each block that the card gives (`-trace sdcard_read_block`), had 0.02 MB for that step, and 0.28 MB for the 216,154 bytes of `/manual`. So the meter was right and the control was wrong.
+
+**What had been wrong since 2026-12-28.** The "long read" of the cases `first` and `last` was `cat /bin/*`, and `/bin` lies in memory since joey took it over from the archive. No start of the whole system had shown a long read through the card's server, and "124 pages before and after" was the size of a server that had nothing to do. The files that a later start reads back, the shutdowns, the losses and the reading start on the unit do not rest on it.
+
+**The cure.** The two cases read `/goroot/bin`, from the system's disk, whose server checks every block. The judge counts what the card has given meanwhile and refuses less than was read. Another path alone would have been as blind on the day that `/goroot` moves. Astra then showed two holes in it (2372): another server with as many pages passed for the first one, and a missing one ended in a Python error. Now each look wants the one that the Warden named. 316 cases, and with the spoilt programs 565 on GitHub, none unseen (run longread3). Twice a planted fault had lost its place because the line under it was changed behind it. The first time GitHub said so, the second time a check of the places before the push.
+
+**Seen on the Pi** (R75, the judge of 712de4a72, the kernel and archive of round 68's chain): `late` and `last` pass. In `last` the programs got their 40,000,000 bytes, the card gave 44,473,856, its server had 174 pages before and behind, no request was repeated, and the pool is whole (47,090 blocks). It took 102 s, a good half of that in handing over the words, 0.7 ms a block. The 20 us that the driver leaves behind each write to the controller are 20 of these 699. The rest is a processor that is emulated, and says nothing of the unit.
+
+**The deadlines.** 14 MB until the login asks and 0.4 at a shutdown: some 13 s and less than one of the wire at the slowest rate that the bounds allow. No wait above the driver goes by the clock there. Read, not tried: no guest has had a slow card.
+
+**Open.** The speed on the unit. The 1.5 s that are left of the Warden's ten behind a start of the driver that takes all its time (Astra). The memory of the card's server *while* it reads: two looks do not show it.
+
+---
+
+## 2026-12-31 -- aux: a kernel test counts its own pages, and a search in vain rests
+
+**Three red tests that nobody had broken.** The kernel's suite on GitHub showed three new reds over a branch that had changed tests only. Each said that the pool was not as it had been. The list of bugs had a name for it, "somebody else moves the pool", and that was no cause. The kernel was made to print who moved it: whoever runs next on a CPU on which a thread of a program has ended gives that thread's five pages back, and in these three tests that was the thread that tells of memory pressure, every time.
+
+**A test's own count.** `test_pool_own()` follows the steps of the test's thread, of the threads that say they work for it, and the pages of the threads that one of these made, whoever frees them. 81 tests ask it now.
+
+**What the first conversion got wrong.** Some of these tests fill the pool, and computed what is free in it from their own count. It took a version that leaves a page behind at each look to see it: every test that compares has to be red there, and six were green. What is free is the whole machine's figure, and has a function of its own.
+
+**What the reading of the results got wrong.** An artificial noise of one page had left ten tests red, and all ten were filed as red by design. Three of them were not. The pool and the ledger are returned a moment apart, so a test that reads the two once can catch them between. And the tool that lists new reds took a test for red whose first line was not its verdict; one of the three was hidden by that. The tool reads whole tests now, all runs were judged again, and a version in which five pages come and go at every fourth look turns the old tests red and none of the new ones. One that keeps a page back is still seen.
+
+**A bound in each call is none on how often it comes.** For a block of up to 2 MiB the kernel takes idle memory from everybody, 32 MiB a call at most. Where no such block can be made, a program that asked every 10 ms kept another one's file out of the cache for good, for 1 % of a CPU. The operator voted a rest behind each search in vain, from 100 ms to a minute, that a find ends.
+
+**The room before the block.** The search was not the only place that took others' cache. The pool makes room before the block is looked for, and that was found twice: for a program's block while this was built, for a GPU buffer by round EEEEE. Both ask first whether the block is there.
+
+**A cure that was tried and not taken.** The round found that a program with two threads can end the rest by giving back a block of its own, and proposed to keep the count. With real threads that changed nothing (1.88 million pages read again in four seconds, 1.73 without it), since every search finds that block. Ordinary memory within the program's limit does more (3.03 million). So the rule stayed as voted, and the limit is written down.
+
+**Names, and grep.** halcyon, newns and viv were the last programs that said a name of the command line as it came. Round CCCCC found two texts of halcyon's that the reading had missed, and that no test would have noticed the loss of a guard. `grep -q` came out of our own scenarios: they had been written with it, and our grep did not know it.
+
 ## 2026-12-31 -- main: a union goes whole, and a confined child is born in its root
 
 **What asked for it.** The browser starts a page's process so that it can name nothing but the fonts. On the device such a page found no font. `/lib/font` is two directories joined into one, the pool's in front and the system disk's behind it, and a mount of that name took the first alone. The network's process lost the certificates in the same way. Both directories could be listed, so the probe that only listed them had been green.
@@ -54,6 +90,29 @@ What is left open, and tracked: a step through a union reads the table twice, so
 - *Cures that covered one of two places,* twice. A handle on a union was cured and a base was not; a walk was cured and what comes after a walk was not.
 - *The first cure for the base left a walk under the mount* when a peer took the union apart at the wrong moment. Reading it did not show that. 213 wrong answers in 97,000 moments on the host did.
 - *A step of a new test in front of the control that needed the mounts before it.* One red, and the test's own.
+
+---
+
+## 2026-12-31 -- Leda: the real board reads its card, and our server spoils the verdict
+
+**What the unit showed.** At about 14:54Z the operator switched the uConsole on with our own card in it, cold, once, and filmed over HDMI. The kernel, the two programs that vouch for the slot and the card's server ran from memory. The card named no bus mode of 1.8 V (0x8003), ran over four lines at 35 MHz at most (by the measured input clock about 25), and 242 places of its two partitions were compared, 2,246,972 bytes, without a wrong one. It is the first time that this system read a real card.
+
+**And the verdict was VOID.** The last line of the card's server was not its account of the card. It was "the client does not take its answer". It ended with an error, the Warden discarded the comparison, and the reader said so. The rule is ours and it is right: a start counts whole or not at all. So the bytes stand in the record, the verdict stays void, and whether the card needed a second try is not known.
+
+**The cause.** The kernel closes a file by a message whose answer it does not wait for, and may take the line down right behind it. The server then cannot write that answer, and called every write that fails a fault. No emulated start had ever ended like that, and nobody had asked what happens when the close is faster.
+
+**The cure** (S29-845L; c7760964d, 9144b1852, ca6c8cac6, 36d8fc60f). The good answer to such a closing message, on a line that says that it is hung up, is one that nobody waits for. Only more of the same may follow it, what else comes is refused before it is done, and whoever goes with a file still open has not ended in order. A server that does end with a fault now says how the card fared as well, for that was the line that we missed.
+
+**How it was seen.** On the host: a line that closes at every byte of the last two answers (Astra's test), one that closes at each whole answer with everything that may follow, 377 of 377 planted faults noticed. In a guest: a server that waits for the hang-up before its first closing answer, and so loses the race every time. The server of that afternoon then ends with the unit's sentences, the mended one in order with the card's account. Judged as each other, both fail, and so does a server without the hook. That shows the mechanism. That the unit lost this very race is what its sentences and the kernel's code say, and no more.
+
+**Round 68** (0/0/0/4, an independent reviewer; Astra read every step). The rule held. Three of its points were worth more than their grade. The one comparison that decides on a real machine stood in the one file that no host test reaches, so it moved to where all 64 answers of a poll are tried. The kernel hangs up in the same way on a session that it has given up, so the end now asks whether the client has let go of its files. And "all else that nobody hears is a fault" was false: an answer that the line took counts as given, and nobody knows whether it was read.
+
+**The wrong turns.**
+
+- *A line that would have been cut.* The fault and the card's account in one line had up to 554 bytes, and 512 is all there is. I had told Astra that it fits. Astra counted. They are two lines now, each with a place of its own.
+- *A red run explained before it was read.* The message of 9144b1852 gives a reason for a red test that was not the reason. An older planted fault had lost its place in the changed loop, and no test had run at all. ca6c8cac6 says so.
+
+---
 
 ## 2026-12-31 -- Leda: the card is asked at which voltage it is
 

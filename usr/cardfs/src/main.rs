@@ -20,7 +20,7 @@
 
 use core::fmt;
 
-use cardfs::boot::{behind, last, talk, told, Line, Pen, Reader, Said, Text, Told};
+use cardfs::boot::{behind, last, talk, told, Line, Pen, Reader, Said, Text, Told, DOWN, UNREAD};
 use cardfs::card::OnCard;
 use cardfs::{Server, MOST};
 use libdriver::driver::{map_mmio, run, Clock, Driver, DriverVa, EXIT_SERVE};
@@ -31,7 +31,7 @@ use libthyla_rs::io::Write as _;
 use libthyla_rs::service_worker::{Control, ServiceWorker};
 use libthyla_rs::{
     env, memory, t_burrow_attach, t_close, t_exit_group, t_open, t_poll, t_putstr, t_read, t_srv_accept, t_srv_peer, t_walk_create, t_write, thread, time, TPollFd,
-    TSrvPeerInfo, T_OPATH, T_OREAD, T_POLLIN, T_POLLOUT, T_WALK_CREATE_DMSRVBULK, T_WALK_CREATE_DMSRVBYTE, T_WALK_OPEN_FROM_ROOT,
+    TSrvPeerInfo, T_OPATH, T_OREAD, T_POLLERR, T_POLLHUP, T_POLLIN, T_POLLOUT, T_WALK_CREATE_DMSRVBULK, T_WALK_CREATE_DMSRVBYTE, T_WALK_OPEN_FROM_ROOT,
 };
 use sdhci::Regs;
 
@@ -144,7 +144,15 @@ impl Line for Client {
         // SAFETY: the pointer and the length are the buffer's.
         usize::try_from(unsafe { t_write(self.0, buf.as_ptr(), buf.len()) }).map_err(|_| ())
     }
+    /// A write that fails because the line is down has the error that others have too, so the line itself is asked.
+    fn says(&mut self) -> i16 {
+        let mut line = TPollFd { fd: self.0 as i32, events: 0, revents: 0 };
+        // SAFETY: a record of its own.
+        if unsafe { t_poll(&mut line, 1, 0) } == 1 { line.revents } else { 0 }
+    }
 }
+
+const _: () = assert!(DOWN == T_POLLHUP | T_POLLERR && UNREAD == T_POLLIN);
 
 struct CardServer(OnCard<Window>);
 
