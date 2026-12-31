@@ -1947,6 +1947,37 @@ construction: one IRQ wait per GPU command.
   foreign same-display peer can no longer re-mint under the restore tool's
   tokens (it does not own the leaf). See "The Session actor" note below.
 
+## The look goes with the session (2026-12-30)
+
+`Comp.bundle` is what the display is carved and painted by, and `own_bundle` what it
+has with no session at it: `system_theme()`'s at the start, then whatever the console's
+renderer pushes. `apply_theme` takes a push from either. The renderer's is the display's
+own, and is put on at once unless a session's is in force (`look_is_a_sessions`); in a
+restart of the compositor the two come in no order. `look_back` puts `own_bundle` in force
+again where the seat changes hands, as `keymap_back` does with the keys: in
+`session_departed` (`session off`, `retire_conn`) and at a takeover. Both ways go through
+`wear`, which owes the redraw fan and retires a bar or a rail that no longer fits; the
+reconcile after it is the caller's. The scale stays: it is the seat's
+(docs/HALCYON-SCALE.md 4). So does the word on motion, which each session says anew.
+
+Two things were wrong when the bars of a departed session stood around the login's page,
+and each has its cure. Under Instrument `pane::workspace` leaves the rows of both rails out
+with nothing on them, so with the session's profile the console's leaf never covered the
+display and `fills` was false for good: the bundle goes back. And `calc_geom_sig` reads
+leaves only, so a rail that retires under Instrument moved nothing and its pixels stayed:
+`retire` moves the signature itself, and the pass paints the strip. The second holds in a
+living session too, whose rail went and has no memory to come back.
+
+The console gets its last size only after that, and login reads `/dev/winsize` once for a
+page. Nothing orders the two. A login that is first draws its page for the smaller screen,
+a row or two too high, until the next page; ls-people measures the time between them.
+
+Witnesses: ls-people (the picture after a logout, and the page's place), the logout of
+ls-halcyon-session-instrument (the console's own scanout), ls-gfx-card-lost (the strip of
+the lost disks at row 0 after a logout), and the battery's leg in ls-gfx-panes: a session
+that is taken over and one that says `session off`, each after the push of an Instrument
+bundle.
+
 ## Caveats
 
 - **The system tier is read from a root that never has it (2026-09-21, OPEN).**
@@ -1960,11 +1991,13 @@ construction: one IRQ wait per GPU command.
   only because every halcyond resolves the bundle itself and PUSHES it before
   it mints chrome (`theme applied (renderer push)` / `(session push)`), and the
   default pre-login console (aurora) draws no compositor chrome -- so the
-  legacy built-in is in force only in the pre-push window. Cures, undecided:
+  legacy built-in is in force only while no session has the display. Cures, undecided:
   bake both files into the ramfs too; re-read on the first renderer connect;
   or delete the tier and name the push as the only channel (then HALCYON-THEME
   3.4 changes with it). A gate must never read this boot line as "the profile
-  in force".
+  in force". Whoever makes the tier readable has to say first what a console
+  that draws no rails gets: with the system's Instrument profile in force it
+  would stand between two empty strips from the boot on.
 - **`h_version` replies `9P2000.L` to any proposal** and sets
   `version_done` unconditionally, where ptyfs replies `unknown` for an
   unsupported version. Inert — the only client proposes `9P2000.L` —
