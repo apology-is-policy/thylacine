@@ -93,8 +93,10 @@ struct Manifest {
 /// Whether viv was born with a standard error; what it opens itself may get the number later.
 static HAS_STDERR: AtomicBool = AtomicBool::new(false);
 
-/// To whoever started viv, or to the log when that gave it no descriptors.
+/// To whoever started viv, or to the log when that gave it no descriptors. A bundle's word in it
+/// drives no terminal.
 fn say(msg: &str) {
+    let msg: String = msg.chars().map(|c| if c.is_control() { '?' } else { c }).collect();
     if HAS_STDERR.load(Ordering::Relaxed) {
         eprintln!("viv: {}", msg);
     } else {

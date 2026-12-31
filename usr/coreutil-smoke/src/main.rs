@@ -672,6 +672,17 @@ pub extern "C" fn rs_main() -> i64 {
     c.expect("grep empty input", "grep", &["-v", "x"], b"", b"", 1);
     c.expect("grep -c empty input", "grep", &["-c", ""], b"", b"0\n", 1);
     c.expect("grep -l stdin", "grep", &["-l", "bar"], b"foo\nbar\nbaz\n", b"(standard input)\n", 0);
+    // -q answers by its status alone, whatever else is asked for, and ends at
+    // the first match: /dev/random has no end, and none of its lines the word.
+    c.expect("grep -q match", "grep", &["-q", "ba"], b"foo\nbar\nbaz\n", b"", 0);
+    c.expect("grep -q no match", "grep", &["-q", "zzz"], b"foo\nbar\n", b"", 1);
+    c.expect("grep -q beside -c", "grep", &["-qc", "ba"], b"foo\nbar\nbaz\n", b"", 0);
+    c.expect("grep -q beside -l and -n", "grep", &["-lnq", "Thylacine", "/bin/version"], b"", b"", 0);
+    c.expect("grep -q ends at the first match", "grep", &["-qv", "THYLACINE-THYLACINE", "/dev/random"], b"", b"", 0);
+    // A match outweighs what could not be read before it; without one an error
+    // stays an error, for "no match" was not found out.
+    c.expect("grep -q match behind an error", "grep", &["-q", "Thylacine", "/nonexistent", "/bin/version"], b"", b"", 0);
+    c.expect("grep -q error and no match", "grep", &["-q", "zzz", "/nonexistent", "/dev/null"], b"", b"", 2);
     // So do wc, cut, uniq and tail: a word spans reads, an empty input has no
     // lines, and tail keeps a window of the answer over input far longer.
     let mut word = Vec::new();
@@ -750,6 +761,8 @@ pub extern "C" fn rs_main() -> i64 {
         b"/dev/null:0\n/bin/version:1\n",
         0,
     );
+    // No operand behind a -q match is opened: its error would be on stderr.
+    reader_gone_first(&mut c, "grep -q opens nothing behind its match", "grep", &["-q", "Thylacine", "/bin/version", "/nonexistent"], 0);
     reader_gone_first(&mut c, "grep -c finds its verdict with no reader", "grep", &["-c", "Thylacine", "/dev/null", "/bin/version"], 0);
     // A write that fails for another reason is reported, a banner or raw text
     // as much as the payload, and the status says so.

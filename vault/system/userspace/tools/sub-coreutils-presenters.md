@@ -28,7 +28,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-04
-updated: 2026-12-26
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -116,6 +116,19 @@ untouched, which is the right escape hatch for a tool whose subject is
 already text, and through the same failing-write path as the box, so a text
 it could not write is reported.
 
+**A name that is drawn holds no control character, and a column is counted in
+cells** (2026-12-31). A file's name can come from an archive or a shared folder and
+may hold any byte but `/` and NUL. With colour on or at the Rich tier `ls`, `pelt`,
+`ps`, `ns`, `stat`, `qid`, `realm` and `grep` (for its file names, not for the text
+it finds) pass it through `boxd::shown`; with neither, the bytes go out as they are,
+so `ls | ...` still names the file. Until then only `ns` did, and an escape sequence
+in a name moved the cursor or opened a Beacon frame of its own. Their error lines go through
+`complain!` like those of every other tool ([[sub-coreutils-lib]]). The object reference
+beside a name is percent-escaped and was never affected. The frames of `ls -l`, `ps`,
+`ns` and the cards count with `boxd::width` ([[sub-beacon]]); no host test sees a
+tool's own drawing, `ls-columns.exp` does, with joined accents, wide letters and an
+ESC in the names.
+
 **`pelt` walks the tree and stops at every graft.** That is its reason to
 exist: a general tree walker that descended into a live kernel namespace
 would try to walk it as if it were disk. Marked and never entered.
@@ -191,8 +204,11 @@ malformed dial string, which is the distinction a user needs.
 
 `grep` continues across an unreadable operand and reports it, returning
 non-zero at the end. It reads each input a line at a time
-(`coreutils::stream`), so a file of any length is searched, `-l` stops reading
-at the first match, and an empty input has no lines. That keeps its exit 1 a
+(`coreutils::stream`), so a file of any length is searched, `-l` and `-q` stop
+reading at the first match, and an empty input has no lines. `-q` writes nothing,
+whatever other flag stands beside it, opens no operand behind its match, and
+exits zero for a match even if an operand before it could not be read (POSIX);
+without a match that error still makes the status two. That keeps its exit 1 a
 verdict ("no match"): a program that outgrows memory ends at a fault, which
 v1.0 also reports as 1. A line longer than 64 MiB (`LINE_MAX`) is an error, exit
 two with "a line longer than 64 MiB", so `grep x /dev/zero` never reads as "no
@@ -213,7 +229,7 @@ keeps its status.
 `grep`'s status is its verdict, so it stops at once only if a line has been
 selected; the one write that can find the reader gone before that is a `-c`
 count of none. Then it searches on, silently, only as far as a first selected
-line, as GNU's `-q` searches: `grep -c x a b c | head -1`, with only `c`
+line, as `-q` searches: `grep -c x a b c | head -1`, with only `c`
 matching, exits zero whether or not the reader is gone by `b`'s count. The
 cost is the command's own: with no match it reads every remaining operand to
 its end, as it would have for a reader, and an endless one (`/dev/random`)

@@ -400,11 +400,17 @@ pub extern "C" fn rs_main() -> i64 {
     {
         use libutopia::line_editor::LineEditor;
 
-        // (a) A CPR reply ESC[<rows>;<cols>R sets the width (cols = 2nd param).
+        // (a) A CPR reply ESC[<rows>;<cols>R sets the width (cols = 2nd param), if the
+        //     shell has asked for one: a late answer to another program is not the size.
         let mut le = LineEditor::new();
         if le.cols().is_some() {
             return fail("winsize: a fresh editor already claims a width");
         }
+        let _ = le.feed_bytes(b"\x1b[24;80R");
+        if le.cols().is_some() {
+            return fail("winsize: a CPR reply that nobody asked for set a width");
+        }
+        le.asks_size();
         let _ = le.feed_bytes(b"\x1b[24;80R");
         if le.cols() != Some(80) {
             return fail("winsize: a CPR reply did not set cols to 80");
@@ -417,6 +423,7 @@ pub extern "C" fn rs_main() -> i64 {
         // (b) A reply dribbled across reads (the HVF serial split) reassembles
         //     -- the byte-at-a-time CSI parser handles chunking for free.
         let mut split = LineEditor::new();
+        split.asks_size();
         let _ = split.feed_bytes(b"\x1b[40");
         let _ = split.feed_bytes(b";132R");
         if split.cols() != Some(132) {
@@ -426,6 +433,7 @@ pub extern "C" fn rs_main() -> i64 {
         // A non-CPR CSI final (one param) and a zero-size report leave cols
         // unset -- never a spurious width.
         let mut nope = LineEditor::new();
+        (0..3).for_each(|_| nope.asks_size());
         let _ = nope.feed_bytes(b"\x1b[80R"); // one param -> not a CPR
         let _ = nope.feed_bytes(b"\x1b[0;0R"); // zero size -> rejected
         let _ = nope.feed_bytes(b"\x1b[1;2R"); // Shift+F3, which has a report's shape
@@ -445,7 +453,7 @@ pub extern "C" fn rs_main() -> i64 {
         // Width known, short line (no wrap): the wrapped path erases to end of
         // screen ("\r\x1b[J") and shows the buffer -- a single physical row.
         let mut wide = LineEditor::new();
-        wide.set_cols(80);
+        wide.set_size(80, 24);
         let _ = wide.feed_bytes(b"hi");
         let s = wide.render("> ");
         if !s.starts_with("\r\x1b[J") || !s.contains("> hi") {
@@ -459,7 +467,7 @@ pub extern "C" fn rs_main() -> i64 {
         // newline-only render treats the wrapped line as ONE line and emits NO
         // up-move -- so this assertion fails without the fix.
         let mut wrap = LineEditor::new();
-        wrap.set_cols(20);
+        wrap.set_size(20, 24);
         let _ = wrap.feed_bytes(&[b'a'; 30]);
         let _ = wrap.render("> "); // establishes prev_cursor_row = 1
         let _ = wrap.feed_byte(0x02); // Ctrl-B: cursor left, still on row 1
@@ -471,7 +479,7 @@ pub extern "C" fn rs_main() -> i64 {
         // (c) DISPLAY-MODES.md 3.4: parse_winsize -- the ONE parser that reads
         //     both the console `/dev/winsize` line and the pts ldisc ctl line
         //     (they share the "winsize C R" token by design). This is what the
-        //     shell's width source feeds set_cols; a wrong parse would silently
+        //     shell's width source feeds set_size; a wrong parse would silently
         //     mis-wrap, so prove it total: both formats, and rejection of every
         //     malformed shape rather than a guessed width.
         use libutopia::repl::parse_winsize;

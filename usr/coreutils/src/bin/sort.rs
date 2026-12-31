@@ -20,6 +20,7 @@ use core::cmp::Ordering;
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs::File;
 use libthyla_rs::io;
+use coreutils::complain;
 use libthyla_rs::eprintln;
 
 #[no_mangle]
@@ -308,7 +309,7 @@ fn run(args: Args) -> i64 {
                     break; // rest of this arg was the key definition
                 }
                 other => {
-                    eprintln!("sort: invalid option -- '{}'", other as char);
+                    complain!("sort: invalid option -- '{}'", other as char);
                     return 1;
                 }
             }
@@ -323,7 +324,7 @@ fn run(args: Args) -> i64 {
         match parse_key(d, global) {
             Some(k) => keys.push(k),
             None => {
-                eprintln!("sort: invalid key definition -- '{}'", d);
+                complain!("sort: invalid key definition -- '{}'", d);
                 return 1;
             }
         }
@@ -345,7 +346,7 @@ fn run(args: Args) -> i64 {
         match File::open(path).and_then(|mut f| io::slurp(&mut f)) {
             Ok(d) => data.extend_from_slice(&d),
             Err(e) => {
-                eprintln!("sort: {}: {}", path, e);
+                complain!("sort: {}: {}", path, e);
                 return 1;
             }
         }
@@ -354,7 +355,7 @@ fn run(args: Args) -> i64 {
         match io::slurp(&mut io::stdin()) {
             Ok(d) => data = d,
             Err(e) => {
-                eprintln!("sort: stdin: {}", e);
+                complain!("sort: stdin: {}", e);
                 return 1;
             }
         }
