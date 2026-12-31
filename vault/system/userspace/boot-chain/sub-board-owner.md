@@ -162,7 +162,7 @@ None.
 
 That a selector stands at 3.3 V says nothing of the card behind it, and a sample of the clock is no bound. `vouch` passes both to
 [[sub-emc1]] as given, because the profile of the board stands for them; section 11 names the reason for the clock's bounds as open. A
-firmware that changes the clock between two questions is found late, or not at all when it is back at the second one. A start that only reads goes by the assumption that it does not;
+firmware that changes the clock between two questions is found late, or not at all when it is back at the second one. The unit's firmware does set this clock to another rate, 200 MHz by its own log, while it loads the files (read 2026-12-31 under its Linux); that rate is outside of the pair, so an owner that asked then would refuse. A start that only reads goes by the assumption that it does not;
 the section says what is known of the rate's source and what a jump would do.
 
 ## Provenance
