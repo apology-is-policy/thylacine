@@ -355,6 +355,9 @@ macro_rules! say {
         // before the next drain or the end of the enclosing scope.
         crate::event(|l| {
             assert!(!l.in_worker, "console call from owner worker: {s}");
+            if l.mode.starts_with("board-write") {
+                assert!(!crate::card_writer_live(), "console during write watch: {s}");
+            }
             if s.contains("slot watch ended") {
                 assert!(l.joined && !crate::card_writer_live());
             }
@@ -675,6 +678,7 @@ fn await_readiness(child: &mut Child) -> Readiness {
 mod libthyla_rs {
     pub const T_S_IFMT: u32 = 0o170000;
     pub const T_POLLIN: i16 = 1;
+    pub const T_POLLHUP: i16 = 16;
     pub const T_POLLOUT: i16 = 4;
     pub struct TPollFd {
         pub fd: i32,
@@ -682,8 +686,13 @@ mod libthyla_rs {
         pub revents: i16,
     }
     pub unsafe fn t_fstat(fd: i64, data: *mut u8) -> i64 {
-        assert!(matches!(fd, 3 | 4));
         let m = crate::mode();
+        if m.starts_with("board-write") && matches!(fd, 0 | 1) {
+            let id = if m == "board-write-alias" { 41 } else { fd as u64 + 42 };
+            data.cast::<fs::Metadata>().write(fs::Metadata(0o010000, id));
+            return 0;
+        }
+        assert!(matches!(fd, 3 | 4));
         if matches!((m, fd), ("notice-no-read", 3) | ("notice-no-write", 4)) {
             return -1;
         }
@@ -697,8 +706,19 @@ mod libthyla_rs {
         0
     }
     pub unsafe fn t_poll(p: *mut TPollFd, count: usize, timeout: i32) -> i64 {
+        if count == 1 {
+            assert_eq!((timeout, (*p).fd, (*p).events), (0, 0, T_POLLIN));
+            (*p).revents = crate::owner::input_event();
+            return i64::from((*p).revents != 0);
+        }
         assert_eq!((count, timeout), (2, 0));
         let ends = std::slice::from_raw_parts_mut(p, 2);
+        if ends[0].fd == 0 {
+            assert!(crate::mode().starts_with("board-write"));
+            assert_eq!(ends[1].fd, 1);
+            ends[1].revents = T_POLLOUT;
+            return 1;
+        }
         assert_eq!((ends[0].fd, ends[1].fd), (3, 4));
         assert!(ends.iter().all(|e| e.events == T_POLLIN | T_POLLOUT));
         let (reader, writer) = match crate::mode() {
@@ -712,6 +732,10 @@ mod libthyla_rs {
         ends[0].revents = reader;
         ends[1].revents = writer;
         1
+    }
+    pub unsafe fn t_read(fd: i64, data: *mut u8, len: usize) -> i64 {
+        assert_eq!((fd, len), (0, 2));
+        crate::owner::read_request(std::slice::from_raw_parts_mut(data, len))
     }
     pub mod last_words {
         pub fn withhold() { crate::event(|l| l.panic_quiet = true); }
@@ -800,6 +824,9 @@ mod libthyla_rs {
                 "notice-repeat" => &[b"card-notice=3,4", b"card-notice=3,4"],
                 "notice-bad" => &[b"card-notice=3,5"],
                 s if s.starts_with("board-ask") => &[],
+                "board-write-fixtures" => &[b"--with-fixtures", b"card-notice=3,4"],
+                "board-write-none" => &[b"card-notice=none"],
+                s if s.starts_with("board-write") => &[b"card-notice=3,4"],
                 "board-pool-none" => &[b"card-notice=none"],
                 s if s.starts_with("board-pool") => &[b"card-notice=3,4"],
                 "notice-live" => &[b"--with-fixtures", b"card-notice=3,4"],
@@ -851,7 +878,11 @@ mod libthyla_rs {
         impl Stdout {
             pub fn write_all(&mut self, data: &[u8]) -> Result<(), ()> {
                 if crate::mode().starts_with("board-") {
-                    crate::owner::publish()?;
+                    if crate::mode().starts_with("board-write") {
+                        crate::owner::write_report(data)?;
+                    } else {
+                        crate::owner::publish()?;
+                    }
                 }
                 if crate::mode().starts_with("notice-") {
                     assert!(crate::event(|l| l.closed.is_empty()));
