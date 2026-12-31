@@ -631,10 +631,12 @@ bool uart_selftest_tx_bounded(void) {
     scratch[PL011_DR / 4] = 0xdeadu;        // sentinel: a dropped byte won't overwrite it
     uintptr_t saved = g_uart_base;
     irq_state_t s = spin_lock_irqsave(NULL);
+    const uint64_t waited = uart_waited();
     g_uart_base = (uintptr_t)scratch;
     uart_putc('x');                          // MUST terminate via the bound
     bool drained = uart_tx_drain_sync();     // likewise
     g_uart_base = saved;
+    __atomic_store_n(&g_uart_waited, waited, __ATOMIC_RELAXED);     // the boot has not waited for a wire that is none
     spin_unlock_irqrestore(NULL, s);
     return scratch[PL011_DR / 4] == 0xdeadu && !drained; // the byte was dropped (DR untouched)
 }
@@ -648,7 +650,8 @@ struct uart_waits uart_selftest_waits(void) {
     const uintptr_t saved = g_uart_base;
     const irq_state_t s = spin_lock_irqsave(NULL);
     g_uart_base = (uintptr_t)scratch;
-    uint64_t was = uart_waited();
+    const uint64_t before = uart_waited();
+    uint64_t was = before;
     const uint64_t t = timer_get_counter();
     wire_putc('x');                          // waits UART_TX_SPIN_MAX_NS, and gives the wire up
     w.went_by = timer_get_counter() - t;
@@ -662,6 +665,7 @@ struct uart_waits uart_selftest_waits(void) {
     wire_putc('x');
     w.with_room = uart_waited() - was;
     g_uart_base = saved;
+    __atomic_store_n(&g_uart_waited, before, __ATOMIC_RELAXED);     // as above
     spin_unlock_irqrestore(NULL, s);
     w.at_least = UART_TX_SPIN_MAX_NS;
     return w;

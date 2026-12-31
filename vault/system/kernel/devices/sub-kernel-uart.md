@@ -312,6 +312,7 @@ sum is stored and not added: a wait inside an interrupt lies within the one that
 then and the clock are read together, again if an interrupt counted in between (`wait_begins`; the first form read the
 sum before the first look, and lost such a wait). So the figure is never more than the time that went by. It can be less:
 by a wait in an interrupt right between the last clock and the store, or by two threads of the boot CPU that wait in turn.
+The two self-tests that hold the driver at a wire that stands put the sum back, so a boot with its tests says what the boot has waited.
 
 ## Prosecution
 
