@@ -31,11 +31,11 @@ run() {
     local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
     cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
     # Their server gives a page once.
-    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores | reopens-cache) kinds="kept stored";; fills-frame | remembers | counted-local | stores-vary | clears-together | saves-before-leaving | fills-disk-index | repairs-cache | repairs-header | reads-during-save | saves-inline | reads-beside | reads-beside-frames | reads-after-crash | clears-in-turn | clears-removed | saves-varying | keeps-damaged | counts-failed | breaks-off | keeps-list | forgets-removed | begins-late | measures-beside | clears-while-reading | fails-write | forgets-body | answers-while-busy) kinds=stored;; saves-together | many-caches | saves-forty | reuses-cache-name | deletes-while-opening) kinds="kept stored";; idle-shared | leaves-shared | restarts-shared | idle-install) kinds=fresh;; esac
+    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores | reopens-cache) kinds="kept stored";; fills-frame | remembers | counted-local | stores-vary | clears-together | saves-before-leaving | fills-disk-index | repairs-cache | repairs-header | reads-during-save | saves-inline | reads-beside | reads-beside-frames | reads-after-crash | clears-in-turn | clears-removed | saves-varying | keeps-request | keeps-damaged | keeps-shut | counts-failed | breaks-off | keeps-list | forgets-removed | begins-late | measures-beside | clears-while-reading | fails-write | forgets-body | answers-while-busy) kinds=stored;; saves-together | saves-request | many-caches | saves-forty | reuses-cache-name | deletes-while-opening) kinds="kept stored";; idle-shared | leaves-shared | restarts-shared | idle-install) kinds=fresh;; esac
     for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
 }
 # First start in this walk's new home, which keeps one body. Then the body gets shorter (repairs-cache), its record goes (forgets-body), or the list of the caches loses
-# its end (keeps-damaged).
+# its end (keeps-damaged) or its leave to be read (keeps-shut).
 prepare() {
     local walk=$1; shift; [ "$HOME" = "$d/stored-$walk" ] || return 1
     timeout 90 "$b" "$@" "open=$web/w.html" "js=document.title='...'; (async () => { const c=await caches.open('repair'); await c.put('/body',new Response('Q'.repeat(100000))); document.title=await (await c.match('/body')).text() === 'Q'.repeat(100000) ? 'original' : 'wrong'; })()" || return 1
@@ -54,6 +54,9 @@ with body.open('r+b') as f:
 if walk == 'forgets-body': body.with_name(body.name.removesuffix('-blob')).unlink()
 if walk == 'keeps-damaged':
     names, = root.rglob('cacheslist'); os.truncate(names, names.stat().st_size - 10)
+if walk == 'keeps-shut':
+    names, = root.rglob('cacheslist'); names.chmod(0)
+    if os.access(names, os.R_OK): sys.exit('this user reads what nobody may read')
 BODY
 }
 # While the walk runs, and in turns with its page: when the one body of its new home is saved, its record goes (repairs-header), or nothing can be written beside it until
@@ -84,7 +87,7 @@ one() {
     local n=$1 kind=$2 o=$1-$2 line words=(); shift 2; [ "$kind" = kept ] || set -- "$@" "--$kind"
     # The kind stored: with a browser that keeps what websites leave, in a home of its own. An address that a taken website was given for its deed may stand anywhere.
     export WEBKIT_TELLS=$d; [[ " $* " != *" --taken "* ]] || WEBKIT_TELLS=taken; [ "$kind" != stored ] || { export HOME=$d/stored-$n; mkdir -p "$HOME/lib/webkit"; }
-    case $n in repairs-cache | forgets-body | keeps-damaged) prepare "$n" "$@" > "$o.before" 2>&1 || { echo "WALK RED $n, $kind (setup, see $o.before)" > "$o.says"; return; };; esac
+    case $n in repairs-cache | forgets-body | keeps-damaged | keeps-shut) prepare "$n" "$@" > "$o.before" 2>&1 || { echo "WALK RED $n, $kind (setup, see $o.before)" > "$o.says"; return; };; esac
     # No page is kept: it goes when it is left.
     [ "$n" != saves-before-leaving ] || set -- "$@" --fresh
     while IFS= read -r line; do words+=("${line% => *}"); done < "$n.run"
@@ -108,7 +111,7 @@ for said in sorted(set(re.findall(r'^TOLD (.*)$', open(f'{n}-{kind}.out', errors
 if n in ('saves-inline', 'forgets-body', 'clears-removed'):
     blobs = glob.glob(f'{d}/stored-{n}/lib/webkit/**/Records/*/*/*-blob', recursive=True)
     if blobs: bad += 1; print(f'      {len(blobs)} separate bodies remain after the walk')
-if n == 'keeps-damaged':
+if n in ('keeps-damaged', 'keeps-shut'):
     blobs = glob.glob(f'{d}/stored-{n}/lib/webkit/**/Records/*/*/*-blob', recursive=True)
     if len(blobs) != 1: bad += 1; print(f'      {len(blobs)} separate bodies remain after the walk')
 if n in ('counts-failed', 'saves-inline'):
@@ -626,6 +629,17 @@ later=25000 => ~v - - \| $o/v\.html \| - \| 2/2
 open=$web/w.html => w - - | web/w.html | - | 3/3
 js=document.title='...'; fetch('/which-update').then(r => r.text()).then(t => { document.title=t; }) => second active | web/w.html | - | 3/3
 STEPS
+# The worker that has asked for its own update holds the new one as soon as it is answered, and that one goes on to waiting. The engine that plant.py has been over
+# brings the new worker's states 0.7 seconds late.
+run updates-at-once <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const s=navigator.serviceWorker, claimed=new Promise(done => { s.oncontrollerchange=done; }); s.onmessage=e => { document.title=e.data; }; await s.register('/answers.js?late-' + Date.now()); await claimed; s.controller.postMessage('update'); })().catch(e => { document.title=e.name; }) => installing at once, then waiting | web/w.html | - | 1/1
+STEPS
+# A page that asks for the same.
+run updates-from-page <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const s=navigator.serviceWorker, claimed=new Promise(done => { s.oncontrollerchange=done; }), name='page-' + Date.now(), r=await s.register('/answers.js?' + name); await claimed; await fetch('/start-update?' + name); const w=(await r.update()).installing; for (let i=0; i<200 && (r.installing || !r.waiting); ++i) await new Promise(done => setTimeout(done, 20)); document.title=(w ? 'installing at once' : 'nothing yet')+', then '+(r.waiting && r.waiting === w ? 'waiting' : 'other'); })().catch(e => { document.title=e.name; }) => installing at once, then waiting | web/w.html | - | 1/1
+STEPS
 # The response is delivered after the worker has sent its message. The new page must be able to answer over the port.
 run greeted <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
@@ -984,7 +998,8 @@ window=0 => ~forty ready \| web/w\.html \| - \| 1/1$said
 js=document.title='...'; finished.then(value=>{document.title=value;}) => forty read | web/w.html | - | 1/1
 STEPS
 # The same for the first save after a new start of the network's process: it has all that this origin keeps measured, for each of the forty frames. The other website asks
-# when the first of these scans is over: each save looks for its entry on the disk before it asks for a scan, and thirty-nine of them wait behind the first one with that.
+# again and again from the first of these scans on, and its longest wait counts: each save looks for its entry on the disk before it asks for a scan, and nobody knows from
+# outside when the other thirty-nine stand in the line.
 run measures-beside <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
 js=document.title='...'; let ready=0, opened=0, begun=0, over=0, end; window.finished=new Promise(done=>{ end=done; }); onmessage=e=>{ if(e.data==='ready') { if(++ready===40) document.title='forty ready'; } else if(e.data==='opened') { if(++opened===40) document.title='forty opened'; } else if(e.data==='begun') { if(++begun===40) fetch('/signal?measures'); } else if(e.data!=='read') { document.title=e.data; end(e.data); } else if(++over===40) end('forty saved'); }; for(let i=0;i<40;++i) { const f=document.createElement('iframe'); f.src='http://f'+i+'.localhost:$port/reader.html'; document.body.append(f); } => forty ready | web/w.html | - | 1/1
@@ -996,7 +1011,7 @@ window=0 => ~forty ready \| web/w\.html \| - \| 1/1$said
 js=document.title='...'; for(const f of document.querySelectorAll('iframe')) f.contentWindow.postMessage('open','*') => ~forty opened \| web/w\.html \| - \| 1/1$said
 js!=for(const f of document.querySelectorAll('iframe')) f.contentWindow.postMessage('measure','*') => wait
 window!=1 => wait
-js=document.title='...'; (async () => { if(await (await fetch('/wait-signal?measures')).text()!=='heard') throw Error(); await new Promise(done=>setTimeout(done,1300)); const start=performance.now(), value=await (await neighbor.match('/part')).text(); document.title=value+(performance.now()-start<2000?' in time':' late'); })().catch(e=>{document.title=e.name;}) => ~neighbor in time \| $o/v\.html \| - \| 1/1$said
+js=document.title='...'; (async () => { if(await (await fetch('/wait-signal?measures')).text()!=='heard') throw Error(); await new Promise(done=>setTimeout(done,1300)); let value, longest=0; for (const begun=performance.now(); longest<2000 && performance.now()-begun<4000;) { const start=performance.now(); value=await (await neighbor.match('/part')).text(); longest=Math.max(longest,performance.now()-start); await new Promise(done=>setTimeout(done,50)); } document.title=value+(longest<2000?' in time':' late'); })().catch(e=>{document.title=e.name;}) => ~neighbor in time \| $o/v\.html \| - \| 1/1$said
 window=0 => ~forty opened \| web/w\.html \| - \| 1/1$said
 js=document.title='...'; finished.then(value=>{document.title=value;}) => forty saved | web/w.html | - | 1/1
 STEPS
@@ -1026,13 +1041,15 @@ crash => ~.* \(the page's process ended\).*
 window!=1 => wait
 js=document.title='...'; (async () => { const start=performance.now(), value=await (await mine.match('/part')).text(); document.title=value+(performance.now()-start<2000?' in time':' late'); })().catch(e=>{document.title=e.name;}) => ~mine in time \| web/v\.html \| - \| 1/1$said
 STEPS
-# The tab shows one site, its user types the address of a second one, and that sends it on to a third: there it is a page that its user went to, like a direct one.
+# The tab shows one site, its user types the address of a second one, and that sends it on to a third: there it is a page that its user went to, and its scripts see what is
+# its own. What may not come along from another site (NAME-strict) stays behind on that way, and comes along when the user types the third one's own address.
 run typed-hop <<STEPS
 open=$other/seen.html?first => ~seen nothing \| $o/seen\.html\?first \| - \| 1/1
 open=http://f0.localhost:$port/w.html => ~w - - \| http://f0\.localhost:[0-9]+/w\.html \| - \| 2/2
 open=$web/over/seen.html?second => ~seen first \| $o/seen\.html\?second \| - \| 3/3
+js=document.title='own '+document.cookie.split('; ').map(c=>c.split('=')[0]).sort().join(' ') => ~own first first-strict second second-strict \| $o/seen\.html\?second \| - \| 3/3
 open=http://f0.localhost:$port/v.html => ~v - - \| http://f0\.localhost:[0-9]+/v\.html \| - \| 4/4
-open=$other/seen.html?third => ~seen first second \| $o/seen\.html\?third \| - \| 5/5
+open=$other/seen.html?third => ~seen first first-strict second second-strict \| $o/seen\.html\?third \| - \| 5/5
 STEPS
 # What was loaded ahead for a worker is what it answers with, in the tab of its process and in another one. Each page is asked for once.
 run loads-ahead <<STEPS
@@ -1040,6 +1057,14 @@ open=$web/w.html => w - - | web/w.html | - | 1/1
 js=document.title='...'; navigator.serviceWorker.oncontrollerchange=()=>{ document.title='has a worker'; }; navigator.serviceWorker.register('/ahead.js').catch(e=>{document.title=e.name;}) => has a worker | web/w.html | - | 1/1
 open=$web/ahead.html?one => ahead true, asked 1 | web/ahead.html?one | - | 2/2
 tab=$web/ahead.html?two => ~ahead true, asked 1 \| web/ahead\.html\?two \| - \| 1/1$said
+STEPS
+# The same while the worker is busy: what was loaded ahead is there before the worker hears that somebody asks.
+run loads-ahead-busy <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; navigator.serviceWorker.oncontrollerchange=()=>{ document.title='has a worker'; }; navigator.serviceWorker.register('/ahead.js').catch(e=>{document.title=e.name;}) => has a worker | web/w.html | - | 1/1
+open=$web/ahead.html?three => ahead true, asked 1 | web/ahead.html?three | - | 2/2
+js!=navigator.serviceWorker.controller.postMessage(3000) => wait
+tab=$web/ahead.html?four => ~ahead true, asked 1 \| web/ahead\.html\?four \| - \| 1/1$said
 STEPS
 # The first tab's process has the worker. While the page there is busy, the worker answers the second tab from its cache.
 run answers-while-busy <<STEPS
@@ -1075,8 +1100,12 @@ run forgets-body <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
 js=document.title='...'; (async () => { const c=await caches.open('repair'); document.title=(await c.match('/body') ? 'there' : 'absent')+', '+(await c.keys()).length+' listed'; })().catch(e => { document.title=e.name; }) => absent, 0 listed | web/w.html | - | 1/1
 STEPS
-# Second start again, and the list of the caches is damaged. Nothing opens, and nothing is deleted for it.
+# Second start again, and the list of the caches is damaged, or may not be read. Nothing opens, and nothing is deleted for it.
 run keeps-damaged <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; caches.open('repair').then(()=>{ document.title='opened'; },e=>{ document.title='refused, '+e.name; }) => refused, TypeError | web/w.html | - | 1/1
+STEPS
+run keeps-shut <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
 js=document.title='...'; caches.open('repair').then(()=>{ document.title='opened'; },e=>{ document.title='refused, '+e.name; }) => refused, TypeError | web/w.html | - | 1/1
 STEPS
@@ -1089,7 +1118,7 @@ STEPS
 # anew. The next save is in its place.
 run fails-write <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
-js=document.title='...'; (async () => { const say=x=>fetch('/signal?fails-write-'+x), hear=async x=>{ if(await (await fetch('/wait-signal?fails-write-'+x)).text()!=='heard') throw Error(); }; const c=await caches.open('refused'), save=x=>c.put('/body',new Response(x.repeat(100000))), is=async () => { const r=await c.match('/body'); return r ? ({Q:'old',R:'new'})[(await r.text())[0]] : 'absent'; }; await save('Q'); await say('saved'); await hear('shut'); const answer=await save('R').then(()=>'saved',e=>e.name), left=await is(); await say('tried'); await hear('ready'); document.title=answer+', '+left+', still '+await is(); })().catch(e=>{document.title=e.name;}) => TypeError, old, still old | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const say=x=>fetch('/signal?fails-write-'+x), hear=async x=>{ if(await (await fetch('/wait-signal?fails-write-'+x)).text()!=='heard') throw Error(); }; const c=await caches.open('refused'), save=x=>c.put(new Request('/body',{headers:{'X-Mark':x}}),new Response(x.repeat(100000),x==='R' ? {headers:{Vary:'X-Mark'}} : {})), is=async () => { const r=await c.match('/body'), all=await c.keys(); return (r ? ({Q:'old',R:'new'})[(await r.text())[0]] : 'absent')+' of '+(all.length ? all[0].headers.get('X-Mark') : 'nothing'); }; await save('Q'); await say('saved'); await hear('shut'); const answer=await save('R').then(()=>'saved',e=>e.name), left=await is(); await say('tried'); await hear('ready'); document.title=answer+', '+left+', still '+await is(); })().catch(e=>{document.title=e.name;}) => TypeError, old of Q, still old of Q | web/w.html | - | 1/1
 reload => w - - | web/w.html | - | 1/1
 js=document.title='...'; (async () => { window.c=await caches.open('refused'); window.is=async () => { const r=await c.match('/body'); return r ? ({Q:'old',R:'new'})[(await r.text())[0]] : 'absent'; }; const was=await is(); await c.put('/body',new Response('R'.repeat(100000))); document.title=was+', then '+await is(); })().catch(e=>{document.title=e.name;}) => old, then new | web/w.html | - | 1/1
 reload => w - - | web/w.html | - | 1/1
@@ -1173,6 +1202,21 @@ STEPS
 run saves-varying <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
 js=document.title='...'; (async () => { const c=await caches.open('varying'), ask=kind => new Request('/varies', { headers: { 'X-Kind': kind } }); await c.put('/varies', new Response('plain')); await c.addAll([ask('a'), ask('b')]); document.title=(await c.keys()).length+' listed'; })().catch(e => { document.title=e.name; }) => 2 listed | web/w.html | - | 1/1
+STEPS
+# A save over an entry puts all of its own request there: its headers, by which the new answer varies, and what else the page has said of it.
+look="window.look=async c => { const ask=kind => new Request('/varies', { headers: { 'X-Kind': kind }, credentials: 'omit', referrer: '' }), found=async q => { const r=await c.match(q); return r ? await r.text() : 'nothing'; }, all=await c.keys(), q=all[0]; document.title=all.length+' of '+q.headers.get('X-Kind')+' '+q.credentials+' '+(q.referrer || 'unnamed')+': a '+await found(ask('a'))+', b '+await found(ask('b'))+', plain '+await found('/varies'); }"
+over="await c.put('/varies', new Response('first')); await c.put(new Request('/varies', { headers: { 'X-Kind': 'a' }, credentials: 'omit', referrer: '' }), new Response('second', { headers: { Vary: 'X-Kind' } }))"
+run saves-request <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; $look; (async () => { const c=await caches.open('request'); $over; await look(c); })().catch(e => { document.title=e.name; }) => 1 of a omit unnamed: a second, b nothing, plain nothing | web/w.html | - | 1/1
+STEPS
+# And so it lies on the disk, for a network's process that was not there.
+run keeps-request <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const c=await caches.open('request'); $over; document.title='saved'; })().catch(e => { document.title=e.name; }) => saved | web/w.html | - | 1/1
+network => saved | web/w.html | - | 1/1
+reload => w - - | web/w.html | - | 1/1
+js=document.title='...'; $look; caches.open('request').then(look).catch(e => { document.title=e.name; }) => 1 of a omit unnamed: a second, b nothing, plain nothing | web/w.html | - | 1/1
 STEPS
 # Overlapping saves to one existing address all complete. The last response is one of the eight.
 run saves-together <<STEPS
