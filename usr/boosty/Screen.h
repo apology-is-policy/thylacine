@@ -7,15 +7,11 @@
 #include <wtf/Vector.h>
 #include <wtf/text/WTFString.h>
 
-struct WKPageMemoryCount;
-
 namespace Boosty {
 
 using WebCore::IntPoint;
 using WebCore::IntRect;
 using WebCore::IntSize;
-
-class Clipboard;
 
 struct Modifier {
     static constexpr unsigned Shift = 1, Control = 2, Alt = 4, Super = 8;
@@ -35,9 +31,6 @@ struct Event {
     Button button { Button::None };
     IntPoint position;
     int notches { 0 }; // of the wheel, away from the user positive
-    // Of a key that pastes, once the clipboard has been asked for it (Window::paste): null before that, and empty when it had none.
-    String text;
-    bool isLastCopyOfPage { false }; // a page of this browser made it, and nobody has copied anything since
 };
 
 // Rows of 0xAARRGGBB without gaps.
@@ -72,18 +65,8 @@ public:
         bool awaitsPicture { false };
         // How often the load that the user asked for last was ended by others and begun again.
         unsigned timesLost { 0 };
-        size_t asleep { 0 };
-        String question;
-        String list;
-        String finder;
-        String files;
-        String drag;
-        bool isQuestionReady { false };
     };
     virtual State state() const = 0;
-
-    // Only the paper screen asks. A display test without a browser has no sample.
-    virtual void countForTesting(uint64_t&, bool&, WKPageMemoryCount&) const { }
 };
 
 class Screen {
@@ -95,7 +78,6 @@ public:
     // Hands the picture over with the parts of it that changed. pictureIsHere() gives it back.
     virtual void show(const Vector<IntRect>& changed) = 0;
     virtual void setTitle(const String&) = 0;
-    virtual Clipboard& clipboard() = 0;
 };
 
 } // namespace Boosty

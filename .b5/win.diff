@@ -19,6 +19,121 @@ index 58c049a3de..bcf432edba 100644
      platform/thylacine/PlatformKeyboardEventThylacine.cpp
      platform/thylacine/UserAgentThylacine.cpp
  
+diff --git a/Source/WebCore/dom/Document.cpp b/Source/WebCore/dom/Document.cpp
+index 87fea49a7f..f33551aee0 100644
+--- a/Source/WebCore/dom/Document.cpp
++++ b/Source/WebCore/dom/Document.cpp
+@@ -5297,6 +5297,9 @@ bool Document::isNavigationBlockedByThirdPartyIFrameRedirectBlocking(const Navig
+ 
+ void Document::didRemoveAllPendingStylesheet()
+ {
++#if PLATFORM(THYLACINE)
++    scheduleVisuallyNonEmptyCheck();
++#endif
+     if (RefPtr parser = scriptableDocumentParser())
+         parser->executeScriptsWaitingForStylesheetsSoon();
+ 
+@@ -8279,6 +8282,41 @@ Ref<NodeList> Document::getElementsByName(const AtomString& elementName)
+     return ensureRareData().ensureNodeLists().addCacheWithAtomName<NameNodeList>(*this, elementName);
+ }
+ 
++#if PLATFORM(THYLACINE)
++// A short page may have had its last style change while it was still being parsed. Layout
++// milestones are suppressed during the page transition, and an image can keep load pending.
++// Recheck the normal visual threshold outside parser and resource callbacks, once per batch.
++void Document::scheduleVisuallyNonEmptyCheck()
++{
++    if (m_visuallyNonEmptyCheckPending || parsing() || readyState() != ReadyState::Interactive)
++        return;
++    if (!frame() || !frame()->isRootFrame() || !view() || view()->isVisuallyNonEmpty() || activeDOMObjectsAreStopped())
++        return;
++
++    m_visuallyNonEmptyCheckPending = true;
++    eventLoop().queueTask(TaskSource::InternalAsyncTask, [weakDocument = WeakPtr { *this }] {
++        RefPtr document = weakDocument.get();
++        if (!document)
++            return;
++        document->m_visuallyNonEmptyCheckPending = false;
++        auto canCheck = [&] {
++            return document->page() && document->isFullyActive() && document->frame()->isRootFrame()
++                && !document->activeDOMObjectsAreStopped() && document->backForwardCacheState() == NotInBackForwardCache
++                && !document->parsing() && document->readyState() == ReadyState::Interactive
++                && document->hasLivingRenderTree() && !document->styleScope().hasPendingSheetsBeforeBody();
++        };
++        RefPtr view = document->view();
++        if (!view || view->isVisuallyNonEmpty() || !canCheck())
++            return;
++
++        document->updateLayout();
++        // Post-layout callbacks can change the document or detach its view.
++        if (canCheck() && document->view() == view.get() && !view->needsLayout())
++            view->checkAndDispatchDidReachVisuallyNonEmptyState();
++    });
++}
++#endif
++
+ void Document::finishedParsing()
+ {
+     ASSERT(!scriptableDocumentParser() || !m_parser->isParsing());
+@@ -8329,6 +8367,9 @@ void Document::finishedParsing()
+         updateStyleIfNeeded();
+ 
+         frame->loader().finishedParsing();
++#if PLATFORM(THYLACINE)
++        scheduleVisuallyNonEmptyCheck();
++#endif
+         InspectorInstrumentation::domContentLoadedEventFired(*frame);
+     }
+ 
+diff --git a/Source/WebCore/dom/Document.h b/Source/WebCore/dom/Document.h
+index 0f48839e11..31866c29c6 100644
+--- a/Source/WebCore/dom/Document.h
++++ b/Source/WebCore/dom/Document.h
+@@ -1361,6 +1361,9 @@ public:
+     void screenPropertiesDidChange(PlatformDisplayID);
+ 
+     void finishedParsing();
++#if PLATFORM(THYLACINE)
++    void scheduleVisuallyNonEmptyCheck();
++#endif
+ 
+     enum BackForwardCacheState : uint8_t { NotInBackForwardCache, AboutToEnterBackForwardCache, InBackForwardCache };
+ 
+@@ -2772,6 +2775,9 @@ private:
+ 
+     bool m_visuallyOrdered { false };
+     bool m_bParsing { false }; // FIXME: rename
++#if PLATFORM(THYLACINE)
++    bool m_visuallyNonEmptyCheckPending { false };
++#endif
+ 
+     bool m_needsFullStyleRebuild { false };
+     bool m_inStyleRecalc { false };
+diff --git a/Source/WebCore/history/HistoryItem.h b/Source/WebCore/history/HistoryItem.h
+index 1a5e2b10bc..ead82a2190 100644
+--- a/Source/WebCore/history/HistoryItem.h
++++ b/Source/WebCore/history/HistoryItem.h
+@@ -137,6 +137,10 @@ public:
+     WEBCORE_EXPORT const Vector<AtomString>& NODELETE documentState() const LIFETIME_BOUND;
+     WEBCORE_EXPORT void setDocumentState(const Vector<AtomString>&);
+     void clearDocumentState();
++#if PLATFORM(THYLACINE)
++    bool hasSavedStateForCommit() const { return m_hasSavedStateForCommit; }
++    void setHasSavedStateForCommit(bool saved) { m_hasSavedStateForCommit = saved; }
++#endif
+ 
+     WEBCORE_EXPORT void NODELETE setShouldOpenExternalURLsPolicy(ShouldOpenExternalURLsPolicy);
+     WEBCORE_EXPORT ShouldOpenExternalURLsPolicy NODELETE shouldOpenExternalURLsPolicy() const;
+@@ -269,6 +273,9 @@ private:
+     IsInitialAboutBlank m_isInitialAboutBlank { IsInitialAboutBlank::No };
+     bool m_shouldRestoreScrollPosition { true };
+     bool m_isTargetItem { false };
++#if PLATFORM(THYLACINE)
++    bool m_hasSavedStateForCommit { false };
++#endif
+ 
+     // If two HistoryItems have the same item sequence number, then they are
+     // clones of one another.  Traversing history from one such HistoryItem to
 diff --git a/Source/WebCore/loader/DocumentLoader.h b/Source/WebCore/loader/DocumentLoader.h
 index cab81d5626..c9a1f5cfbb 100644
 --- a/Source/WebCore/loader/DocumentLoader.h
@@ -34,7 +149,7 @@ index cab81d5626..c9a1f5cfbb 100644
      IsInitialAboutBlank isInitialAboutBlank() const { return m_isInitialAboutBlank; }
  
 diff --git a/Source/WebCore/loader/FrameLoader.cpp b/Source/WebCore/loader/FrameLoader.cpp
-index d12211bcfc..6688ec4539 100644
+index d12211bcfc..904afa5287 100644
 --- a/Source/WebCore/loader/FrameLoader.cpp
 +++ b/Source/WebCore/loader/FrameLoader.cpp
 @@ -1878,6 +1878,10 @@ void FrameLoader::loadWithNavigationAction(ResourceRequest&& request, Navigation
@@ -48,7 +163,57 @@ index d12211bcfc..6688ec4539 100644
  
      if (action.lockHistory() == LockHistory::Yes) {
          if (RefPtr documentLoader = m_documentLoader)
-@@ -4847,7 +4851,15 @@ void FrameLoader::retryAfterFailedCacheOnlyMainResourceLoad()
+@@ -2461,6 +2465,21 @@ void FrameLoader::commitProvisionalLoad()
+         frame->document() ? frame->document()->url().stringCenterEllipsizedToLength().utf8().data() : "",
+         pdl ? pdl->url().stringCenterEllipsizedToLength().utf8().data() : "<no provisional DocumentLoader>", cachedPage.get());
+ 
++#if PLATFORM(THYLACINE)
++    // Save what the user left before pageswap or pagehide can change it. Even a page put in the
++    // back/forward cache may have to be loaded anew after eviction or the end of its process.
++    HistoryController::SavedPage savedPage;
++    if (RefPtr page = frame->page(); page && frame.ptr() == &page->mainFrame() && frame->document() && history().currentItem()) {
++        RefPtr target = history().provisionalItem();
++        bool addsItem = m_loadType == FrameLoadType::Standard && pdl && !pdl->isClientRedirect() && !pdl->urlForHistory().isEmpty();
++        bool traversesHistory = isBackForwardLoadType(m_loadType) && target;
++        if ((addsItem || traversesHistory) && (!target || target->itemID() != history().currentItem()->itemID())) {
++            ScriptDisallowedScope::InMainThread scriptDisallowedScope;
++            history().saveDocumentAndScrollState(&savedPage);
++        }
++    }
++#endif
++
+     if (RefPtr document = m_frame->document()) {
+         auto canTriggerCrossDocumentViewTransition = CanTriggerCrossDocumentViewTransition::No;
+         RefPtr<NavigationActivation> activation;
+@@ -2659,6 +2678,11 @@ void FrameLoader::transitionToCommitted(CachedPage* cachedPage)
+     }
+ 
+     m_client->setCopiesOnScroll();
++#if PLATFORM(THYLACINE)
++    // An unload handler can cause a parent to leave while this frame's history item and
++    // document belong to different loads. URL equality alone cannot distinguish them.
++    SetForScope changingDocument(m_isTransitioningToCommitted, true);
++#endif
+     history().updateForCommit();
+ 
+     // The call to closeURL() invokes the unload event handler, which can execute arbitrary
+@@ -4231,9 +4255,12 @@ void FrameLoader::continueLoadAfterNavigationPolicy(const ResourceRequest& reque
+ 
+         if (navigationPolicyDecision == NavigationPolicyDecision::LoadWillContinueInAnotherProcess) {
+ #if PLATFORM(THYLACINE)
+-            // The user may come back when this page is gone, and it is loaded again then. The words in its forms are kept for that, as when it is hidden.
+-            if (frame->isMainFrame())
+-                history().saveDocumentAndScrollState();
++            // As before pageswap, the current entry still belongs to the displayed page.
++            HistoryController::SavedPage savedPage;
++            if (frame->isMainFrame()) {
++                ScriptDisallowedScope::InMainThread scriptDisallowedScope;
++                history().saveDocumentAndScrollState(&savedPage);
++            }
+ #endif
+             stopAllLoaders();
+             m_checkTimer.stop();
+@@ -4847,7 +4874,15 @@ void FrameLoader::retryAfterFailedCacheOnlyMainResourceLoad()
      FrameLoadType loadType = m_loadType;
      RefPtr item = history().provisionalItem();
  
@@ -65,7 +230,7 @@ index d12211bcfc..6688ec4539 100644
          loadDifferentDocumentItem(*item, protect(history().currentItem()).get(), loadType, MayNotAttemptCacheOnlyLoadForFormSubmissionItem, ShouldTreatAsContinuingLoad::No);
      else {
 diff --git a/Source/WebCore/loader/FrameLoader.h b/Source/WebCore/loader/FrameLoader.h
-index 9c5102b3d0..d4b1d2edfc 100644
+index 9c5102b3d0..4322e354b1 100644
 --- a/Source/WebCore/loader/FrameLoader.h
 +++ b/Source/WebCore/loader/FrameLoader.h
 @@ -37,6 +37,7 @@
@@ -76,7 +241,17 @@ index 9c5102b3d0..d4b1d2edfc 100644
  #include <WebCore/NavigationRequester.h>
  #include <WebCore/PageIdentifier.h>
  #include <WebCore/PrivateClickMeasurement.h>
-@@ -565,6 +566,9 @@ private:
+@@ -383,6 +384,9 @@ public:
+     WEBCORE_EXPORT FrameLoadRequest createFrameLoadRequest(URL&&);
+ 
+     bool isDispatchingPageSwapEvent() const  { return m_isDispatchingPageSwapEvent; }
++#if PLATFORM(THYLACINE)
++    bool isTransitioningToCommitted() const { return m_isTransitioningToCommitted; }
++#endif
+ 
+     void updateFirstPartyForCookies();
+ 
+@@ -565,6 +569,9 @@ private:
  
      URL m_previousURL;
      RefPtr<HistoryItem> m_requestedHistoryItem;
@@ -86,6 +261,183 @@ index 9c5102b3d0..d4b1d2edfc 100644
  
      enum class AsyncBackForwardNavigationState : uint8_t { None, Pending, Cancelled };
      AsyncBackForwardNavigationState m_asyncBackForwardNavigationState { AsyncBackForwardNavigationState::None };
+@@ -579,6 +586,9 @@ private:
+     bool m_errorOccurredInLoading { false };
+     bool m_doNotAbortNavigationAPI { false };
+     bool m_isDispatchingPageSwapEvent { false };
++#if PLATFORM(THYLACINE)
++    bool m_isTransitioningToCommitted { false };
++#endif
+     RefPtr<HistoryItem> m_pendingNavigationAPIItem;
+     uint64_t m_requiredCookiesVersion { 0 };
+ 
+diff --git a/Source/WebCore/loader/HistoryController.cpp b/Source/WebCore/loader/HistoryController.cpp
+index 73d578296b..f7c2bbc5b5 100644
+--- a/Source/WebCore/loader/HistoryController.cpp
++++ b/Source/WebCore/loader/HistoryController.cpp
+@@ -211,7 +211,25 @@ void HistoryController::updateBackForwardListForFragmentScroll(WasCreatedByJSWit
+     updateBackForwardListClippedAtTarget(false, wasCreatedByJSWithoutUserInteraction);
+ }
+ 
++#if PLATFORM(THYLACINE)
++HistoryController::SavedPage::~SavedPage()
++{
++    for (auto& item : m_items) {
++        if (item)
++            item->setHasSavedStateForCommit(false);
++    }
++}
++
++void HistoryController::SavedPage::add(HistoryItem& item)
++{
++    m_items.append(WeakPtr { item });
++    item.setHasSavedStateForCommit(true);
++}
++
++void HistoryController::saveDocumentState(SavedPage* savedPage)
++#else
+ void HistoryController::saveDocumentState()
++#endif
+ {
+     // FIXME: Reading this bit of FrameLoader state here is unfortunate.  I need to study
+     // this more to see if we can remove this dependency.
+@@ -229,10 +247,24 @@ void HistoryController::saveDocumentState()
+     // that we keep track of the end of a page transition with m_frameLoadComplete.  We
+     // leverage the checkLoadComplete recursion to achieve this goal.
+ 
++#if PLATFORM(THYLACINE)
++    // Both early saves precede the change of entry, even with resources still loading.
++    // On a standard load closeURL also precedes that change. Don't fall back to an older
++    // visit to the same URL after saving this one.
++    bool useCurrent = savedPage || m_frameLoadComplete || (m_currentItem && m_currentItem->hasSavedStateForCommit());
++    RefPtr item = useCurrent ? m_currentItem.get() : m_previousItem.get();
++#else
+     RefPtr item = m_frameLoadComplete ? m_currentItem.get() : m_previousItem.get();
++#endif
+     if (!item)
+         return;
+ 
++#if PLATFORM(THYLACINE)
++    // closeURL can save again after a pagehide handler ran, even if the cache declined the page.
++    // Back and Forward can already have moved the saved entry to previousItem().
++    if (item->hasSavedStateForCommit())
++        return;
++#endif
+     ASSERT(m_frame->document());
+     Ref document = *m_frame->document();
+     if (item->isCurrentDocument(document) && document->hasLivingRenderTree()) {
+@@ -241,12 +273,20 @@ void HistoryController::saveDocumentState()
+ 
+         LOG(Loading, "WebCoreLoading frame %" PRIu64 ": saving form state to %p", m_frame->frameID().toUInt64(), item.get());
+         item->setDocumentState(document->formElementsState());
++#if PLATFORM(THYLACINE)
++        if (savedPage)
++            savedPage->add(*item);
++#endif
+     }
+ }
+ 
+ // Walk the frame tree, telling all frames to save their form state into their current
+ // history item.
++#if PLATFORM(THYLACINE)
++void HistoryController::saveDocumentAndScrollState(SavedPage* savedPage)
++#else
+ void HistoryController::saveDocumentAndScrollState()
++#endif
+ {
+     Ref frame = m_frame.get();
+     for (RefPtr<Frame> descendant = frame.ptr(); descendant; descendant = descendant->tree().traverseNext(frame.ptr())) {
+@@ -254,7 +294,13 @@ void HistoryController::saveDocumentAndScrollState()
+         if (!localFrame)
+             continue;
+         Ref history = localFrame->loader().history();
++#if PLATFORM(THYLACINE)
++        if (savedPage && (!localFrame->document() || localFrame->loader().isTransitioningToCommitted()))
++            continue;
++        history->saveDocumentState(savedPage);
++#else
+         history->saveDocumentState();
++#endif
+         history->saveScrollPositionAndViewStateToItem(protect(history->currentItem()).get());
+     }
+ }
+diff --git a/Source/WebCore/loader/HistoryController.h b/Source/WebCore/loader/HistoryController.h
+index 9c42c3f047..0d24de3ea4 100644
+--- a/Source/WebCore/loader/HistoryController.h
++++ b/Source/WebCore/loader/HistoryController.h
+@@ -65,8 +65,23 @@ public:
+     void updateBackForwardListForFragmentScroll(WasCreatedByJSWithoutUserInteraction = WasCreatedByJSWithoutUserInteraction::No);
+     void updateBackForwardListForReplaceState(RefPtr<SerializedScriptValue>&&, const String&, WasCreatedByJSWithoutUserInteraction = WasCreatedByJSWithoutUserInteraction::No);
+ 
++#if PLATFORM(THYLACINE)
++    // Only the entries saved by the outgoing commit. The entries themselves own the form data.
++    class SavedPage {
++        WTF_MAKE_NONCOPYABLE(SavedPage);
++    public:
++        SavedPage() = default;
++        ~SavedPage();
++        void add(HistoryItem&);
++    private:
++        Vector<WeakPtr<HistoryItem>, 1> m_items;
++    };
++    void saveDocumentState(SavedPage* = nullptr);
++    WEBCORE_EXPORT void saveDocumentAndScrollState(SavedPage* = nullptr);
++#else
+     void saveDocumentState();
+     WEBCORE_EXPORT void saveDocumentAndScrollState();
++#endif
+     void restoreDocumentState();
+ 
+     void invalidateCurrentItemCachedPage();
+diff --git a/Source/WebCore/loader/cache/CachedResourceLoader.cpp b/Source/WebCore/loader/cache/CachedResourceLoader.cpp
+index 657c6a0e29..7a82b6c3d1 100644
+--- a/Source/WebCore/loader/cache/CachedResourceLoader.cpp
++++ b/Source/WebCore/loader/cache/CachedResourceLoader.cpp
+@@ -1096,6 +1096,16 @@ static bool NODELETE computeMayAddToMemoryCache(const CachedResourceRequest& new
+     return !existingResource || !existingResource->isPreloaded() || newRequest.options().serviceWorkersMode != ServiceWorkersMode::None || existingResource->options().serviceWorkersMode == ServiceWorkersMode::None;
+ }
+ 
++#if PLATFORM(THYLACINE)
++// Either an owned request or a load shared with another document can be the last
++// stylesheet or font. Its arrival need not change any style or geometry.
++static void scheduleVisualCheckAfterLoad(Document* document, CachedResource::Type type)
++{
++    if (document && (type == CachedResource::Type::CSSStyleSheet || type == CachedResource::Type::FontResource))
++        document->scheduleVisuallyNonEmptyCheck();
++}
++#endif
++
+ ResourceErrorOr<Ref<CachedResource>> CachedResourceLoader::requestResource(CachedResource::Type type, CachedResourceRequest&& request, ForPreload forPreload, ImageLoading imageLoading)
+ {
+     URL url = request.resourceRequest().url();
+@@ -1396,10 +1406,17 @@ ResourceErrorOr<Ref<CachedResource>> CachedResourceLoader::requestResource(Cache
+         }
+     } else if (policy == Use && !ignoreForRequestCount && resource->isLoading() && resource->loader()) {
+         ++m_requestCount;
++#if PLATFORM(THYLACINE)
++        resource->whenLoaded([weakThis = WeakPtr { *this }, type] {
++#else
+         resource->whenLoaded([weakThis = WeakPtr { *this }] {
++#endif
+             RefPtr protectedThis = weakThis;
+             if (!protectedThis)
+                 return;
++#if PLATFORM(THYLACINE)
++            scheduleVisualCheckAfterLoad(protectedThis->document(), type);
++#endif
+             if (--protectedThis->m_requestCount)
+                 return;
+             if (RefPtr frame = protectedThis->frame())
+@@ -1815,6 +1832,9 @@ void CachedResourceLoader::incrementRequestCount(const CachedResource& resource)
+ 
+ void CachedResourceLoader::decrementRequestCount(const CachedResource& resource)
+ {
++#if PLATFORM(THYLACINE)
++    scheduleVisualCheckAfterLoad(document(), resource.type());
++#endif
+     if (resource.ignoreForRequestCount())
+         return;
+ 
 diff --git a/Source/WebCore/page/EventHandler.cpp b/Source/WebCore/page/EventHandler.cpp
 index 7a949cc801..3a0fe53f61 100644
 --- a/Source/WebCore/page/EventHandler.cpp
