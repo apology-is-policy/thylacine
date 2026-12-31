@@ -15,7 +15,7 @@ hazards: []
 abis: []
 design: ["docs/BOARD-STORAGE-DESIGN.md sections 11-13"]
 created: 2026-12-28
-updated: 2026-12-31
+updated: 2027-01-01
 ---
 ## Purpose
 
@@ -48,7 +48,9 @@ Warden must also require READY and continued owner life. Never reuse
 bytes from a previous launch. EMC1 includes the mandatory
 `read-only` argument for the section 11 comparison.
 
-The simulated pool and the separate RAM write entries select EMC2. Version two fixes the same
+The QEMU pool rehearsal and both RAM write comparisons (physical CM4
+and simulated owner) select EMC2. This does not enable a physical pool.
+Version two fixes the same
 identification interval and a settled 3.3 V slot. Its three little-endian
 u32 fields carry the controller address, the fixed 800 MHz transfer
 ceiling and the actual supported maximum. The owner checks that maximum

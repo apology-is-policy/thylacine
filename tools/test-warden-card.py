@@ -38,6 +38,20 @@ def tree(out):
 # Each mutant must build and fail the named test. A syntax error, timeout
 # or unrelated test failure is not evidence that the regression was caught.
 MUTANTS = [
+    ('write-stale-publication', 'last < checked || last - checked >= CHECK_NS', 'last < checked',
+     'owner::write_publication_checks_answer_age'),
+    ('write-back-publication', 'last < checked || last - checked >= CHECK_NS',
+     'last.saturating_sub(checked) >= CHECK_NS', 'owner::write_publication_checks_answer_age'),
+    ('write-stale-leave', 'at < checked || at - checked >= CHECK_NS', 'at < checked',
+     'owner::write_leave_checks_answer_age'),
+    ('write-back-leave', 'at < checked || at - checked >= CHECK_NS',
+     'at.saturating_sub(checked) >= CHECK_NS', 'owner::write_leave_checks_answer_age'),
+    ('write-back-idle', 'if now < last {\n            return Err("write watch clock reversed");',
+     'if false {\n            return Err("write watch clock reversed");', 'owner::write_watch_checks_idle_clock'),
+    ('write-stalled', 'if last <= now {\n                return Err("write watch clock stalled");',
+     'if last < now {\n                return Err("write watch clock stalled");', 'owner::write_watch_checks_idle_clock'),
+    ('write-back-poll', 'if last <= now {\n                return Err("write watch clock stalled");',
+     'if last == now {\n                return Err("write watch clock stalled");', 'owner::write_watch_checks_idle_clock'),
     ('write-without-dwell', 'MIN_READ_NS: u64 = 30_000 * MS', 'MIN_READ_NS: u64 = 29_000 * MS',
      'owner::write_refusal_stops_before_grant'),
     ('write-reuse-renewal', 'if granting {', 'if matches!(request, Request::Pending) {',

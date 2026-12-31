@@ -23,6 +23,8 @@ struct Run {
     requests: usize,
     questions: Vec<(u64, bool)>,
     published: bool,
+    published_at: u64,
+    reply_samples: u8,
     requested: Option<u64>,
     granted: Option<u64>,
     closed: bool,
@@ -66,6 +68,24 @@ fn step<T>(f: impl FnOnce(&mut Run) -> T) -> T {
 // sample at that tick. A poll or syscall is not a prerequisite.
 pub(super) fn sample() -> u64 {
     step(|r| {
+        // After the final fragment of SAME, receive checks its deadline,
+        // challenge timestamps the answer, then the write watch samples
+        // again before STAYING or WRITE. Delay only that third observation,
+        // never the answer itself or an unrelated periodic renewal.
+        if r.reply_samples != 0 {
+            r.reply_samples -= 1;
+            if r.reply_samples == 0 {
+                match (mode(), r.published, r.requested, r.granted) {
+                    ("board-write-publish-back", false, _, _)
+                    | ("board-write-leave-back", true, Some(_), None) => r.now -= 1,
+                    ("board-write-publish-expired", false, _, _)
+                    | ("board-write-leave-expired", true, Some(_), None) => r.now += 2_000_000_000,
+                    ("board-write-publish-fresh", false, _, _)
+                    | ("board-write-leave-fresh", true, Some(_), None) => r.now += 1_999_999_999,
+                    _ => {}
+                }
+            }
+        }
         if r.now != r.previous_tick {
             r.at_tick = 0;
             r.previous_tick = r.now;
@@ -73,6 +93,7 @@ pub(super) fn sample() -> u64 {
         r.at_tick += 1;
         match (mode(), r.now, r.at_tick) {
             ("board-pool-back-idle", 101_000_000, 2)
+            | ("board-write-back-idle", 101_000_000, 2)
             | ("board-pool-back-question", 2_001_000_000, 3) => r.now - 1,
             _ => r.now,
         }
@@ -147,6 +168,9 @@ impl Read for File {
             if fd == 6 && bytes.is_empty() {
                 // Pipe hangup remains observable even after EOF was read.
                 r.pipes.get_mut(&6).unwrap().push_front(vec![]);
+            }
+            if fd == 6 && writing() && bytes == b"ME\n" {
+                r.reply_samples = 3;
             }
             if fd == 7 && mode() == "board-unsolicited" {
                 r.pipes.get_mut(&6).unwrap().push_back(b"SAME\n".to_vec());
@@ -273,8 +297,14 @@ impl PollSet {
             if let PollTimeout::Millis(ms) = timeout {
                 assert!((1..=100).contains(&ms));
                 if events.is_empty() {
-                    if mode() != "board-sim-frozen" && !(r.published && mode() == "board-pool-frozen") {
-                        r.now += ms as u64 * 1_000_000;
+                    // Fault one idle wait only. Reverse the second wait so
+                    // a missing guard can continue without unsigned underflow.
+                    match mode() {
+                        "board-sim-frozen" => {}
+                        "board-pool-frozen" if r.published => {}
+                        "board-write-stalled" if r.published && !r.sleeping => {}
+                        "board-write-back-poll" if r.published && r.now == 101_000_000 => r.now -= 1,
+                        _ => r.now += ms as u64 * 1_000_000,
                     }
                     r.sleeping |= r.published;
                     if mode() == "board-pool-idle" && r.published && r.now == 401_000_000 {
@@ -562,6 +592,7 @@ pub(crate) fn publish() -> Result<(), ()> {
             return Err(());
         }
         r.published = true;
+        r.published_at = r.now;
         if mode() == "board-watch-hup" || mode().starts_with("board-pool-hup") {
             r.pipes.get_mut(&6).unwrap().push_back(vec![]);
         }
@@ -1776,7 +1807,7 @@ pub(super) fn input_event() -> i16 {
         match mode() {
             "board-write-eof" => T_POLLHUP,
             "board-write-early" if r.now >= 29_901_000_000 => T_POLLIN,
-            _ if r.now >= 30_501_000_000 => T_POLLIN,
+            _ if r.now >= r.published_at + 30_500_000_000 => T_POLLIN,
             _ => 0,
         }
     })
@@ -1865,6 +1896,60 @@ fn write_grant_needs_a_new_answer() {
         assert_eq!(r.questions[16..], [(at, false), (at + 2_000_000_000, false), (at + 2_500_000_000, true)]);
         assert_eq!(r.granted, Some(at));
         assert!(event(|l| l.messages.contains("warden: cardfs ready after 0 ms")));
+    }
+}
+
+#[test]
+fn write_publication_checks_answer_age() {
+    for (case, stopped) in [
+        ("board-write-publish-back", 999_999),
+        ("board-write-publish-expired", 2_001_000_000),
+    ] {
+        let (rc, r) = write_case(case);
+        assert_eq!(rc, 1, "{case}");
+        assert!(!r.published && r.requested.is_none() && r.granted.is_none(), "{case}");
+        assert_eq!(r.questions, [(1_000_000, false)], "{case}");
+        assert_eq!(r.stop_times[0], (SERVER, stopped), "{case}");
+        assert!(event(|l| l.messages.contains("stale comparison at publication")), "{case}");
+    }
+    let (rc, r) = write_case("board-write-publish-fresh");
+    assert_eq!(rc, 0);
+    assert_eq!(r.published_at, 2_000_999_999);
+    assert!(r.granted.is_some());
+}
+
+#[test]
+fn write_leave_checks_answer_age() {
+    for (case, stopped) in [
+        ("board-write-leave-back", 30_500_999_999),
+        ("board-write-leave-expired", 32_501_000_000),
+    ] {
+        let (rc, r) = write_case(case);
+        assert_eq!(rc, 1, "{case}");
+        assert!(r.published && r.granted.is_none(), "{case}");
+        assert_eq!(r.requested, Some(30_501_000_000), "{case}");
+        assert_eq!(r.questions.last(), Some(&(30_501_000_000, false)), "{case}");
+        assert_eq!(r.stop_times[0], (SERVER, stopped), "{case}");
+        assert!(event(|l| l.messages.contains("stale leave to write")), "{case}");
+    }
+    let (rc, r) = write_case("board-write-leave-fresh");
+    assert_eq!(rc, 0);
+    assert_eq!(r.granted, Some(32_500_999_999));
+}
+
+#[test]
+fn write_watch_checks_idle_clock() {
+    for (case, stopped, why) in [
+        ("board-write-back-idle", 101_000_000, "write watch clock reversed"),
+        ("board-write-stalled", 1_000_000, "write watch clock stalled"),
+        ("board-write-back-poll", 100_999_999, "write watch clock stalled"),
+    ] {
+        let (rc, r) = write_case(case);
+        assert_eq!(rc, 1, "{case}");
+        assert!(r.published && r.requested.is_none() && r.granted.is_none(), "{case}");
+        assert_eq!(r.questions, [(1_000_000, false)], "{case}");
+        assert_eq!(r.stop_times[0], (SERVER, stopped), "{case}");
+        assert!(event(|l| l.messages.contains(why)), "{case}");
     }
 }
 
