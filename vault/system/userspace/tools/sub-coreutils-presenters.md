@@ -205,8 +205,11 @@ malformed dial string, which is the distinction a user needs.
 
 `grep` continues across an unreadable operand and reports it, returning
 non-zero at the end. It reads each input a line at a time
-(`coreutils::stream`), so a file of any length is searched, `-l` stops reading
-at the first match, and an empty input has no lines. That keeps its exit 1 a
+(`coreutils::stream`), so a file of any length is searched, `-l` and `-q` stop
+reading at the first match, and an empty input has no lines. `-q` writes nothing,
+whatever other flag stands beside it, opens no operand behind its match, and
+exits zero for a match even if an operand before it could not be read (POSIX);
+without a match that error still makes the status two. That keeps its exit 1 a
 verdict ("no match"): a program that outgrows memory ends at a fault, which
 v1.0 also reports as 1. A line longer than 64 MiB (`LINE_MAX`) is an error, exit
 two with "a line longer than 64 MiB", so `grep x /dev/zero` never reads as "no
@@ -227,7 +230,7 @@ keeps its status.
 `grep`'s status is its verdict, so it stops at once only if a line has been
 selected; the one write that can find the reader gone before that is a `-c`
 count of none. Then it searches on, silently, only as far as a first selected
-line, as GNU's `-q` searches: `grep -c x a b c | head -1`, with only `c`
+line, as `-q` searches: `grep -c x a b c | head -1`, with only `c`
 matching, exits zero whether or not the reader is gone by `b`'s count. The
 cost is the command's own: with no match it reads every remaining operand to
 its end, as it would have for a reader, and an endless one (`/dev/random`)

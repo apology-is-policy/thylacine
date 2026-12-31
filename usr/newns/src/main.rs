@@ -81,7 +81,9 @@ pub extern "C" fn rs_main() -> i64 {
     // Returns only on failure; on success the program runs in this Proc.
     let rc = unsafe { t_execve(args[1], &argv, (args.len() - 1) as u64) };
     let err = error(rc);
-    eprintln!("newns: {}: {}", String::from_utf8_lossy(args[1]), err);
+    // The caller's word: a control character in it would drive the terminal.
+    let name: String = String::from_utf8_lossy(args[1]).chars().map(|c| if c.is_control() { '?' } else { c }).collect();
+    eprintln!("newns: {}: {}", name, err);
     if err == Error::NotFound {
         127
     } else {

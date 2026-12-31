@@ -259,6 +259,9 @@ through the diorama's `/proc/<pid>/ctl` path; after it, through the ctl fd
 pre-opened for exactly that. A diorama that already died is reaped either
 way.
 
+Every message goes through `say`, which shows each control character as `?`: a
+bundle's manifest brings the names in them, and none drives the terminal.
+
 Three error messages are unusually detailed, and each earns it:
 
 - **the failed-attach message** points at the diorama's selftest line on
