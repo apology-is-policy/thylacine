@@ -1,0 +1,43 @@
+# THROWAWAY: not to land.
+name: oneflake
+on:
+  push:
+    branches: ['try/**']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  many:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .t
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-program
+          run-id: 52977543671
+          github-token: ${{ github.token }}
+          path: prog
+      - name: many
+        run: |
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update -qq && sudo apt-get install -y -qq libgles2 libegl1 libharfbuzz-icu0 > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          zstd -q -d prog/boosty.zst -o prog/boosty; chmod +x prog/boosty; if ldd prog/boosty | grep 'not found'; then exit 1; fi
+          cp -r .t/* prog/; cd prog; ln -s boosty pagepaint
+          python3 - "$PWD" <<'E'
+          import re,sys,os
+          t=open('windowtest.sh').read(); i=t.index('\nrun count-frames '); j=t.index('\nSTEPS\n',i)
+          for w,line in (('old','title news'),('new','title frame 1')):
+              b=t[i:j]; k=[l for l in b.split('\n') if l in ('title news','title frame 1')]; assert len(k)==1,k
+              open('windowtest-%s.sh'%w,'w').write(t[:i]+b.replace('\n'+k[0]+'\n','\n'+line+'\n',1)+t[j:])
+          E
+          one() { ONLY=count-frames bash windowtest-$1.sh "$PWD/boosty" "$PWD/pagepaint" "d-$1-$2-$3" > "o-$1-$2-$3" 2>&1 || true; }
+          export -f one
+          for load in idle busy; do
+            if [ $load = busy ]; then for c in $(seq $(( $(nproc) * 2 ))); do (while :; do :; done) & done; fi
+            for w in old new; do for n in $(seq 30); do echo "$w $load $n"; done; done | xargs -P 3 -L 1 bash -c 'one $0 $1 $2'
+          done; kill $(jobs -p) 2>/dev/null || true
+          for w in old new; do for load in idle busy; do echo "FLAKE $w $load: $(grep -lE '^WINDOW ok count-frames$' o-$w-$load-* | wc -l) of $(ls o-$w-$load-* | wc -l) came to their end, $(grep -lE '^WINDOW RED count-frames' o-$w-$load-* | wc -l) red"; done; done
+          grep -hE 'waited|wrong:' o-* | sort | uniq -c | sort -rn | head -n 12 | cut -c1-200; grep -hE '^WINDOW RED' o-* | sort | uniq -c | sort -rn | head -n 8
