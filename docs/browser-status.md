@@ -591,16 +591,6 @@ the committed page before the tab answers the policy listener. Only a GET withou
 Self-review traced the retained copy through `Window::openBehind` to `Tab::load` and the separate local file path.
 Patch replay passed. Linux and device checks are pending.
 
-**Tabs integration.** Replayed patch 0014 over U11 and regenerated 0015 on the resulting window tree.
-The dedicated worker count stays in 0013. Patch 0015 supplies the account size and excludes dedicated workers
-from the page count. Source review checked the link copy before the policy reply, opening and closing tabs,
-notices and the program path. Build, device behaviour and the combined tabs tests remain to be verified.
-
-**History measurement.** Patch 0016 adds a read-only estimate for the paper screen's `count` step.
-It compares the entries taken together with their separate sum and reports what outstanding loads add.
-Self-review traced child ownership, saved trees, shared strings and the extra navigation references.
-Patch replay passed. Actual measurements and the choice of a memory target are pending.
-
 **Confined roots (vote 247, 2026-12-31).** On the device a child born without a root saw only the first member of a joined directory
 after taking the directory as its root. Pages lost system fonts and the network process lost the certificate bundle.
 Patch 0013 now requests confinement together with the selected root. The browser prepares the network tree first and reserves it from local page reads.
@@ -610,6 +600,13 @@ C++ stand-ins checked refused roots, each failed mount, retries, private and per
 These checks do not run the native calls. Pouch 0090, kernel support, audit, Linux runs and device evidence are with Main.
 The native probe must compare actual font and certificate bytes with the shell's view and check each role's descriptors.
 The earlier Linux engine round 196 covered E1 and E2 before this change.
+
+**Window history (round 7, 2026-12-31).** With an image pending, entering the same address again could save a form over
+an earlier visit. Patch 0014 now keeps the outgoing entry until the next document arrives. A vanished history entry
+also used to send its address as direct input. The window now retains a request with an unknown source for that fallback.
+Self-review covered same-document steps, child frames, the cached restore path, the lifetime of the outgoing entry and
+transfer to another tab. Both patch series replayed. C++ checks with stand-ins covered repeated entry changes, an expired
+entry, web and file retries and a tab closing before or after fallback. Browser and device runs remain with Main.
 
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 

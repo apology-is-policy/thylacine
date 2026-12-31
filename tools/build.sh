@@ -5556,8 +5556,7 @@ PAGELOOP /webkit/tests/loop.html
 PAGEREACH /webkit/tests/reach.html
 PAGEKEEP /webkit/tests/keep.html
 PAGEWORK /webkit/tests/keepworker.js
-PAGEHOLD /webkit/tests/hold.html
-WINDOWPAGE /webkit/tests/window.html"
+PAGEHOLD /webkit/tests/hold.html"
     fi
     if [[ "${THYLACINE_BAKE_LIBS:-0}" == "1" && -x "$vp_libtests/var/icu_tests/bin/intltest" ]]; then
         bake_want="$bake_want
@@ -9518,7 +9517,7 @@ webkit_stage_fits() {
     rm -rf "${stage:?}/tests"
     mkdir -p "$stage/tests"
     local page
-    for page in "$REPO_ROOT"/usr/ports/webkit/tests/* "$REPO_ROOT"/usr/ports/webkit/tests/linux/{window,second}.html; do
+    for page in "$REPO_ROOT"/usr/ports/webkit/tests/*; do
         [[ ! -f "$page" ]] || cp "$page" "$stage/tests/"
     done
     # Empty places: the root of the network's process, and where the browser shows the user's

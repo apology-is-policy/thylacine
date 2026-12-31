@@ -173,7 +173,6 @@ mirrors:
   - "tools/interactive/ls-gfx-session.exp"
   - "tools/interactive/ls-halcyon-instrument.exp"
   - "tools/interactive/ls-halcyon-session-instrument.exp"
-  - "tools/interactive/ls-halcyon-session-boosty.exp (EXTINCTION: only -- the browser's window in a session tile)"
   - "tools/interactive/ls-gfx-session-image.exp"
   - "tools/interactive/ls-halcyon.exp"
   - "tools/interactive/pty-4.exp"

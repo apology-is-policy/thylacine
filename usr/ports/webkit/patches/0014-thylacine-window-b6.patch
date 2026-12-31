@@ -1,4 +1,4 @@
-From 3772bebc04f17186a813854db00d6404369d5fee Mon Sep 17 00:00:00 2001
+From a4ac692a95d4852123f6b478ff2d0a6d3aa91282 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
 Date: Mon, 28 Dec 2026 08:07:05 +0100
 Subject: [PATCH] thylacine: B-6 what a browser's window needs of the engine
@@ -32,8 +32,11 @@ the target. It speaks to the engine through the C interface.
   position of each local frame before pageswap or pagehide can run. When
   the page is dropped, Back and Forward can use the saved fields. A late
   close during the same commit leaves those fields alone.
-- When leaving before all resources arrive, save to the current entry.
-  Omit a frame changing documents while its history is between entries.
+- Save form fields to the entry of the displayed document. Keep a weak
+  reference to that entry from the first advance until the replacement
+  document arrives. Omit a frame in transition from the early walk.
+- If a history entry disappears, the window can still load its address.
+  Keep an unknown link source on that request, including for files.
 - A short parsed page can be ready to display while an image is loading.
   Recheck the visual threshold after parsing and after a stylesheet or
   font finishes, even when nothing needs a new layout.
@@ -69,10 +72,11 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  Source/WebCore/loader/DocumentLoader.h        |   3 +
  Source/WebCore/loader/FrameLoader.cpp         |  41 ++-
  Source/WebCore/loader/FrameLoader.h           |  10 +
- Source/WebCore/loader/HistoryController.cpp   |  46 +++
- Source/WebCore/loader/HistoryController.h     |  15 +
+ Source/WebCore/loader/HistoryController.cpp   |  62 ++++
+ Source/WebCore/loader/HistoryController.h     |  21 ++
  .../loader/cache/CachedResourceLoader.cpp     |  20 ++
  Source/WebCore/page/EventHandler.cpp          |  10 +-
+ Source/WebCore/page/LocalFrame.cpp            |   8 +
  .../thylacine/SystemFontDatabaseThylacine.cpp |  45 +++
  .../thylacine/DragAndDropThylacine.cpp        | 154 +++++++++
  Source/WebKit/PlatformThylacine.cmake         |   4 +-
@@ -81,8 +85,8 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  Source/WebKit/UIProcess/API/APINavigation.cpp |   4 +
  Source/WebKit/UIProcess/API/APINavigation.h   |  24 ++
  .../UIProcess/API/APINavigationAction.h       |   7 +
- .../API/C/thylacine/WKPageKeyThylacine.cpp    | 307 +++++++++++++++++
- .../API/C/thylacine/WKPagePrivateThylacine.h  |  92 +++++
+ .../API/C/thylacine/WKPageKeyThylacine.cpp    | 317 ++++++++++++++++++
+ .../API/C/thylacine/WKPagePrivateThylacine.h  |  95 ++++++
  .../DrawingAreaProxyCoordinatedGraphics.cpp   |   6 +
  .../WebKit/UIProcess/ProvisionalPageProxy.cpp |  20 ++
  .../WebKit/UIProcess/SuspendedPageProxy.cpp   |   5 +
@@ -91,7 +95,7 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  Source/WebKit/UIProcess/WebFrameProxy.cpp     |   9 +
  .../WebKit/UIProcess/WebNavigationState.cpp   |  39 ++-
  Source/WebKit/UIProcess/WebNavigationState.h  |   9 +
- Source/WebKit/UIProcess/WebPageProxy.cpp      | 315 +++++++++++++++++-
+ Source/WebKit/UIProcess/WebPageProxy.cpp      | 315 ++++++++++++++++-
  Source/WebKit/UIProcess/WebPageProxy.h        |  48 +++
  .../WebKit/UIProcess/WebPageProxy.messages.in |   3 +
  .../UIProcess/playstation/PageClientImpl.cpp  |  21 +-
@@ -105,7 +109,7 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  Source/cmake/OptionsThylacine.cmake           |   1 +
  Tools/Boosty/CMakeLists.txt                   |  75 +++++
  Tools/PlatformThylacine.cmake                 |   3 +
- 43 files changed, 1749 insertions(+), 19 deletions(-)
+ 44 files changed, 1792 insertions(+), 19 deletions(-)
  create mode 100644 Source/WebCore/platform/graphics/thylacine/SystemFontDatabaseThylacine.cpp
  create mode 100644 Source/WebCore/platform/thylacine/DragAndDropThylacine.cpp
  create mode 100644 Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
@@ -388,10 +392,10 @@ index 9c5102b3d0..4322e354b1 100644
      uint64_t m_requiredCookiesVersion { 0 };
  
 diff --git a/Source/WebCore/loader/HistoryController.cpp b/Source/WebCore/loader/HistoryController.cpp
-index 73d578296b..f7c2bbc5b5 100644
+index 73d578296b..fc11e2c068 100644
 --- a/Source/WebCore/loader/HistoryController.cpp
 +++ b/Source/WebCore/loader/HistoryController.cpp
-@@ -211,7 +211,25 @@ void HistoryController::updateBackForwardListForFragmentScroll(WasCreatedByJSWit
+@@ -211,13 +211,40 @@ void HistoryController::updateBackForwardListForFragmentScroll(WasCreatedByJSWit
      updateBackForwardListClippedAtTarget(false, wasCreatedByJSWithoutUserInteraction);
  }
  
@@ -417,17 +421,24 @@ index 73d578296b..f7c2bbc5b5 100644
  {
      // FIXME: Reading this bit of FrameLoader state here is unfortunate.  I need to study
      // this more to see if we can remove this dependency.
-@@ -229,10 +247,24 @@ void HistoryController::saveDocumentState()
-     // that we keep track of the end of a page transition with m_frameLoadComplete.  We
-     // leverage the checkLoadComplete recursion to achieve this goal.
+     if (m_frame->loader().stateMachine().creatingInitialEmptyDocument())
+         return;
  
 +#if PLATFORM(THYLACINE)
-+    // Both early saves precede the change of entry, even with resources still loading.
-+    // On a standard load closeURL also precedes that change. Don't fall back to an older
-+    // visit to the same URL after saving this one.
-+    bool useCurrent = savedPage || m_frameLoadComplete || (m_currentItem && m_currentItem->hasSavedStateForCommit());
-+    RefPtr item = useCurrent ? m_currentItem.get() : m_previousItem.get();
++    // A traversal can move the entry before closeURL. Once the new document is in
++    // place it owns the current entry, even with an image still loading. Two visits
++    // can have the same URL, so isCurrentDocument alone cannot tell them apart.
++    if (!m_frame->document())
++        return;
++    bool useCurrent = !m_outgoingDocumentItem;
++    RefPtr item = useCurrent ? m_currentItem.get() : m_outgoingDocumentItem->get();
 +#else
+     // For a standard page load, we will have a previous item set, which will be used to
+     // store the form state.  However, in some cases we will have no previous item, and
+     // the current item is the right place to save the state.  One example is when we
+@@ -230,9 +257,16 @@ void HistoryController::saveDocumentState()
+     // leverage the checkLoadComplete recursion to achieve this goal.
+ 
      RefPtr item = m_frameLoadComplete ? m_currentItem.get() : m_previousItem.get();
 +#endif
      if (!item)
@@ -442,7 +453,7 @@ index 73d578296b..f7c2bbc5b5 100644
      ASSERT(m_frame->document());
      Ref document = *m_frame->document();
      if (item->isCurrentDocument(document) && document->hasLivingRenderTree()) {
-@@ -241,12 +273,20 @@ void HistoryController::saveDocumentState()
+@@ -241,12 +275,20 @@ void HistoryController::saveDocumentState()
  
          LOG(Loading, "WebCoreLoading frame %" PRIu64 ": saving form state to %p", m_frame->frameID().toUInt64(), item.get());
          item->setDocumentState(document->formElementsState());
@@ -463,12 +474,12 @@ index 73d578296b..f7c2bbc5b5 100644
  {
      Ref frame = m_frame.get();
      for (RefPtr<Frame> descendant = frame.ptr(); descendant; descendant = descendant->tree().traverseNext(frame.ptr())) {
-@@ -254,7 +294,13 @@ void HistoryController::saveDocumentAndScrollState()
+@@ -254,7 +296,13 @@ void HistoryController::saveDocumentAndScrollState()
          if (!localFrame)
              continue;
          Ref history = localFrame->loader().history();
 +#if PLATFORM(THYLACINE)
-+        if (savedPage && (!localFrame->document() || localFrame->loader().isTransitioningToCommitted()))
++        if (savedPage && (!localFrame->document() || localFrame->loader().isTransitioningToCommitted() || history->m_outgoingDocumentItem))
 +            continue;
 +        history->saveDocumentState(savedPage);
 +#else
@@ -477,11 +488,46 @@ index 73d578296b..f7c2bbc5b5 100644
          history->saveScrollPositionAndViewStateToItem(protect(history->currentItem()).get());
      }
  }
+@@ -811,6 +859,12 @@ void HistoryController::updateForFrameLoadCompleted()
+ void HistoryController::setCurrentItem(Ref<HistoryItem>&& item)
+ {
+     m_frameLoadComplete = false;
++#if PLATFORM(THYLACINE)
++    // Same-document steps and unchanged frames in a new history tree keep their document.
++    // A second advance during unload can change previousItem again. Keep the original owner.
++    if (!m_outgoingDocumentItem && m_frame->loader().isTransitioningToCommitted())
++        m_outgoingDocumentItem.emplace(m_currentItem.get());
++#endif
+     m_previousItem = std::exchange(m_currentItem, WTF::move(item));
+ }
+ 
+@@ -921,13 +975,21 @@ RefPtr<HistoryItem> HistoryController::createItemTree(LocalFrame& targetFrame, b
+ 
+ Ref<HistoryItem> HistoryController::createItemTree(HistoryItemClient& client, LocalFrame& targetFrame, bool clipAtTarget, BackForwardItemIdentifier itemID)
+ {
++#if PLATFORM(THYLACINE)
++    // For a fragment, pushState or a cloned frame, save the old entry before
++    // createItem makes the new one current for the same document.
++    if (!clipAtTarget || m_frame.ptr() != &targetFrame)
++        saveDocumentState();
++#endif
+     Ref item = createItem(client, itemID);
+     if (!m_frameLoadComplete)
+         saveScrollPositionAndViewStateToItem(protect(previousItem()).get());
+ 
+     if (!clipAtTarget || m_frame.ptr() != &targetFrame) {
++#if !PLATFORM(THYLACINE)
+         // save frame state for items that aren't loading (khtml doesn't save those)
+         saveDocumentState();
++#endif
+ 
+         // clipAtTarget is false for navigations within the same document, so
+         // we should copy the documentSequenceNumber over to the newly create
 diff --git a/Source/WebCore/loader/HistoryController.h b/Source/WebCore/loader/HistoryController.h
-index 9c42c3f047..0d24de3ea4 100644
+index 9c42c3f047..2020f6c12f 100644
 --- a/Source/WebCore/loader/HistoryController.h
 +++ b/Source/WebCore/loader/HistoryController.h
-@@ -65,8 +65,23 @@ public:
+@@ -65,8 +65,24 @@ public:
      void updateBackForwardListForFragmentScroll(WasCreatedByJSWithoutUserInteraction = WasCreatedByJSWithoutUserInteraction::No);
      void updateBackForwardListForReplaceState(RefPtr<SerializedScriptValue>&&, const String&, WasCreatedByJSWithoutUserInteraction = WasCreatedByJSWithoutUserInteraction::No);
  
@@ -496,6 +542,7 @@ index 9c42c3f047..0d24de3ea4 100644
 +    private:
 +        Vector<WeakPtr<HistoryItem>, 1> m_items;
 +    };
++    void didInstallDocument() { m_outgoingDocumentItem.reset(); }
 +    void saveDocumentState(SavedPage* = nullptr);
 +    WEBCORE_EXPORT void saveDocumentAndScrollState(SavedPage* = nullptr);
 +#else
@@ -505,6 +552,18 @@ index 9c42c3f047..0d24de3ea4 100644
      void restoreDocumentState();
  
      void invalidateCurrentItemCachedPage();
+@@ -137,6 +153,11 @@ private:
+     RefPtr<HistoryItem> m_policyItem;
+ 
+     bool m_frameLoadComplete;
++#if PLATFORM(THYLACINE)
++    // Engaged from the first advance until document installation. If the item
++    // disappears, the old document has nowhere to save its state.
++    std::optional<WeakPtr<HistoryItem>> m_outgoingDocumentItem;
++#endif
+ 
+     bool m_defersLoading;
+     FrameLoadType m_deferredFrameLoadType;
 diff --git a/Source/WebCore/loader/cache/CachedResourceLoader.cpp b/Source/WebCore/loader/cache/CachedResourceLoader.cpp
 index 657c6a0e29..7a82b6c3d1 100644
 --- a/Source/WebCore/loader/cache/CachedResourceLoader.cpp
@@ -586,6 +645,32 @@ index 7a949cc801..3a0fe53f61 100644
  
      ScrollLogicalDirection direction = event.keyIdentifier() == "Home"_s ? ScrollBlockDirectionBackward : ScrollBlockDirectionForward;
      if (defaultKeyboardScrollEventHandler(event, direction, ScrollGranularity::Document))
+diff --git a/Source/WebCore/page/LocalFrame.cpp b/Source/WebCore/page/LocalFrame.cpp
+index 0f02f72c3b..4865b2e04e 100644
+--- a/Source/WebCore/page/LocalFrame.cpp
++++ b/Source/WebCore/page/LocalFrame.cpp
+@@ -78,6 +78,9 @@
+ #include "HTMLNames.h"
+ #include "HTMLTableCellElement.h"
+ #include "HTMLTableRowElement.h"
++#if PLATFORM(THYLACINE)
++#include "HistoryController.h"
++#endif
+ #include "HitTestResult.h"
+ #include "ImageBuffer.h"
+ #include "InspectorInstrumentation.h"
+@@ -353,6 +356,11 @@ void LocalFrame::setDocument(RefPtr<Document>&& newDocument)
+     }
+ 
+     m_doc = newDocument.copyRef();
++#if PLATFORM(THYLACINE)
++    // Fresh loads and restores from the back/forward cache both install their document here.
++    if (m_doc)
++        loader().history().didInstallDocument();
++#endif
+     ASSERT(!m_doc || m_doc->window());
+     ASSERT(!m_doc || m_doc->window()->frame() == this);
+ 
 diff --git a/Source/WebCore/platform/graphics/thylacine/SystemFontDatabaseThylacine.cpp b/Source/WebCore/platform/graphics/thylacine/SystemFontDatabaseThylacine.cpp
 new file mode 100644
 index 0000000000..23c365afa0
@@ -1001,10 +1086,10 @@ index c8005dc349..0d6bbd9469 100644
  
 diff --git a/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
 new file mode 100644
-index 0000000000..f429ee6c04
+index 0000000000..b253d8443f
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
-@@ -0,0 +1,307 @@
+@@ -0,0 +1,317 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1217,6 +1302,16 @@ index 0000000000..f429ee6c04
 +    return begun(page, page->goToBackForwardItem(item));
 +}
 +
++WKURLRequestRef WKURLRequestCreateForHistoryFallback(WKURLRef url)
++{
++    // A page may have supplied this address. Keep the unknown source on every retry, including for a file.
++    WebCore::ResourceRequest request { URL { toWTFString(url) } };
++    request.setIsSameSite(false);
++    Ref copy = API::URLRequest::create(request);
++    copy->setLinkSource({ });
++    return toAPILeakingRef(WTF::move(copy));
++}
++
 +WKBackForwardListItemRef WKPageCopyItemToGoTo(WKPageRef page, WKBackForwardListItemRef from, bool isForward)
 +{
 +    return toAPILeakingRef(toImpl(page)->backForwardList().itemOneStepFrom(toImpl(from), isForward));
@@ -1314,10 +1409,10 @@ index 0000000000..f429ee6c04
 +}
 diff --git a/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h b/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h
 new file mode 100644
-index 0000000000..ca427f6153
+index 0000000000..20e15d794e
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,95 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -1369,6 +1464,9 @@ index 0000000000..ca427f6153
 +WK_EXPORT WKNavigationRef WKPageBeginLoadOfFile(WKPageRef, WKURLRef file, WKURLRef directory);
 +WK_EXPORT WKNavigationRef WKPageBeginReload(WKPageRef);
 +WK_EXPORT WKNavigationRef WKPageBeginGoingTo(WKPageRef, WKBackForwardListItemRef);
++
++// If the entry is lost, load its address with an unknown source. To be released by the caller.
++WK_EXPORT WKURLRequestRef WKURLRequestCreateForHistoryFallback(WKURLRef);
 +
 +// One step back or forward from an item, or from where the history stands when there is none or it is gone. To be released by the caller.
 +WK_EXPORT WKBackForwardListItemRef WKPageCopyItemToGoTo(WKPageRef, WKBackForwardListItemRef from, bool isForward);
