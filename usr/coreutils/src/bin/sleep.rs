@@ -12,6 +12,7 @@
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use libthyla_rs::env::{self, Args};
+use coreutils::complain;
 use libthyla_rs::eprintln;
 use libthyla_rs::time::{sleep, Duration};
 
@@ -71,7 +72,7 @@ fn run(args: Args) -> i64 {
         match parse_dur(s) {
             Some(d) => total += d,
             None => {
-                eprintln!("sleep: invalid time interval '{}'", s);
+                complain!("sleep: invalid time interval '{}'", s);
                 return 1;
             }
         }
@@ -86,7 +87,7 @@ fn run(args: Args) -> i64 {
     while remaining > Duration::ZERO {
         let chunk = if remaining > cap { cap } else { remaining };
         if let Err(e) = sleep(chunk) {
-            eprintln!("sleep: {}", e);
+            complain!("sleep: {}", e);
             return 1;
         }
         remaining -= chunk;

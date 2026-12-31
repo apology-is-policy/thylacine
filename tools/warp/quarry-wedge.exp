@@ -75,9 +75,9 @@ proc probe {tag cmd} {
     set timeout 45
     lc_step "#232 probe($tag): $cmd"
     send -- "$cmd\r"
-    send -- "echo Q232-$tag-END\r"
+    send -- "echo q232-$tag-end | tr a-z A-Z\r"
     expect {
-        -ex "Q232-$tag-END" { lc_step "#232 probe($tag): done" ; return 1 }
+        -ex "Q232-[string toupper $tag]-END" { lc_step "#232 probe($tag): done" ; return 1 }
         timeout { lc_step "#232 probe($tag): NO SENTINEL in 45s" ; return 0 }
         eof     { lc_fail "EOF during probe $tag" }
     }
@@ -183,12 +183,12 @@ lc_step "#232    size>0, fps>=1  -> the line IS there; the fix is working"
 # does not have to parse a number out of a stream carrying prompt redraws.
 set timeout 45
 lc_step "#232 acceptance: does the log the harness reads now carry the fps line?"
-send -- "grep -q fps $QLOG && echo Q232-VERDICT-LOG-HAS-FPS || echo Q232-VERDICT-LOG-NO-FPS\r"
+send -- "echo q232-fps-lines \$(grep -c fps $QLOG) | tr a-z A-Z\r"
 expect {
-    -ex "Q232-VERDICT-LOG-HAS-FPS" {
+    -re {Q232-FPS-LINES [1-9][0-9]*\r} {
         lc_step "#232 FIXED: the timedemo's fps line reached the -condebug log"
     }
-    -ex "Q232-VERDICT-LOG-NO-FPS" {
+    -re {Q232-FPS-LINES ?0?\r} {
         lc_fail "#232 NOT FIXED: the log still lacks the fps line (the 47-byte shape)"
     }
     timeout { lc_fail "#232 acceptance probe returned no verdict token in 45s" }

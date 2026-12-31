@@ -54,6 +54,7 @@ use libthyla_rs::time::{self, Duration, Instant};
 use parley::lsp::{self, Action};
 use parley::transport::{Mux, Ready, Server, Tag};
 
+use nora::cells;
 use nora::diag::{Diagnostics, LineDiag, Severity};
 use nora::editor::{Candidate, Editor, LspRequest};
 use nora::text;
@@ -449,7 +450,7 @@ impl Lsp {
                         .into_iter()
                         .map(|c| Candidate {
                             label: c.label,
-                            detail: c.detail,
+                            detail: c.detail.as_deref().map(cells::untabbed),
                             insert: c.insert_text,
                         })
                         .collect(),

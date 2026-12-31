@@ -17,6 +17,7 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::err::{Error, Result};
 use libthyla_rs::io::OutSink;
+use coreutils::{complain, ui};
 use libthyla_rs::{eprintln, fs};
 
 #[no_mangle]
@@ -55,7 +56,7 @@ fn run(args: Args) -> i64 {
                     'p' => parents = true,
                     'v' => verbose = true,
                     _ => {
-                        eprintln!("mkdir: invalid option -- '{}'", ch);
+                        complain!("mkdir: invalid option -- '{}'", ch);
                         return 1;
                     }
                 }
@@ -87,7 +88,7 @@ fn run(args: Args) -> i64 {
             match fs::create_dir(path) {
                 Ok(()) => {
                     if verbose {
-                        let _ = writeln!(out, "mkdir: created directory '{}'", path);
+                        let _ = writeln!(out, "mkdir: created directory '{}'", ui::named(path));
                     }
                     Ok(())
                 }
@@ -95,7 +96,7 @@ fn run(args: Args) -> i64 {
             }
         };
         if let Err(e) = r {
-            eprintln!("mkdir: {}: {}", path, e);
+            complain!("mkdir: {}: {}", path, e);
             status = 1;
         }
     }
@@ -132,7 +133,7 @@ fn mkdir_p(path: &str, mut told: Option<&mut OutSink>) -> Result<()> {
             // ones that already existed -- matches GNU mkdir -pv).
             Ok(()) => {
                 if let Some(out) = told.as_deref_mut() {
-                    let _ = writeln!(out, "mkdir: created directory '{}'", acc);
+                    let _ = writeln!(out, "mkdir: created directory '{}'", ui::named(&acc));
                 }
             }
             Err(Error::Exists) => {}

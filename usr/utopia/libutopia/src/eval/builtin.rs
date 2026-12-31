@@ -733,24 +733,41 @@ fn bi_source(env: &mut Env, args: &[String]) -> EvalResult<StatementFlow> {
 
 fn bi_type(env: &mut Env, args: &[String]) -> EvalResult<StatementFlow> {
     for name in args {
-        let mut line = String::new();
-        if let Some(exp) = env.alias_lookup(name) {
-            let _ = write!(&mut line, "{} is aliased to `{}`\n", name, exp.join(" "));
-        } else if is_builtin(name) {
-            let _ = write!(&mut line, "{} is a shell builtin\n", name);
-        } else if env.fn_defined(name) {
-            let _ = write!(&mut line, "{} is a function\n", name);
-        } else {
-            // The kernel resolves external names dynamically at spawn
-            // (devramfs / the pivoted root), so the shell cannot know
-            // whether the binary exists without probing; report
-            // "external" (the name would be spawned as a command).
-            let _ = write!(&mut line, "{} is external\n", name);
-        }
-        env.emit_line(&line);
+        env.emit_line(&type_line(env, name));
     }
     env.status_set(0);
     Ok(StatementFlow::Normal)
+}
+
+/// What `type` says of `name`. It is a sentence for a person, so a name in it is `shown`.
+fn type_line(env: &Env, name: &str) -> String {
+    let what = if let Some(exp) = env.alias_lookup(name) {
+        alloc::format!("aliased to `{}`", exp.join(" "))
+    } else if is_builtin(name) {
+        "a shell builtin".to_string()
+    } else if env.fn_defined(name) {
+        "a function".to_string()
+    } else {
+        // The kernel resolves external names dynamically at spawn (devramfs / the
+        // pivoted root), so the shell cannot know whether the binary exists without
+        // probing; report "external" (the name would be spawned as a command).
+        "external".to_string()
+    };
+    crate::ansi::shown(&alloc::format!("{name} is {what}")) + "\n"
+}
+
+#[cfg(test)]
+mod type_tests {
+    use super::*;
+
+    #[test]
+    fn type_says_what_a_name_is_and_drives_no_terminal() {
+        let mut env = Env::new();
+        env.alias_set("l\u{1b}[2J", vec!["ls".to_string(), "\u{9b}2J".to_string()]);
+        assert_eq!(type_line(&env, "cd"), "cd is a shell builtin\n");
+        assert_eq!(type_line(&env, "bad\u{1b}[2J"), "bad?[2J is external\n");
+        assert_eq!(type_line(&env, "l\u{1b}[2J"), "l?[2J is aliased to `ls ?2J`\n");
+    }
 }
 
 // ---------------------------------------------------------------------

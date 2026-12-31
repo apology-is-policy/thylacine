@@ -14,6 +14,7 @@
 //!     inside Rich beacon-structured output (the renderer stylesheet owns
 //!     typography there).
 
+use crate::boxd;
 use crate::wire::{self, Op, VALUE_MAX};
 use crate::Tier;
 use alloc::string::String;
@@ -364,17 +365,13 @@ impl Table {
         self.rows.push(cells);
     }
 
-    fn width(s: &str) -> usize {
-        s.chars().count()
-    }
-
     pub fn realize(&self, s: &mut Sink) {
-        // Column widths from content (visible chars, the boxd discipline).
+        // Column widths from content (cells, the boxd discipline).
         let ncols = self.cols.len();
         let mut w: Vec<usize> = alloc::vec![0usize; ncols];
         for row in &self.rows {
             for (i, c) in row.iter().enumerate().take(ncols) {
-                let cw = Self::width(&c.text);
+                let cw = boxd::width(&c.text);
                 if cw > w[i] {
                     w[i] = cw;
                 }
@@ -397,13 +394,7 @@ impl Table {
                 s.flush_frame();
             }
             for (i, c) in row.iter().enumerate().take(ncols) {
-                let align = self.cols[i];
-                let pad = w[i].saturating_sub(Self::width(&c.text));
-                let (before, after) = match align {
-                    b'r' => (pad, 0),
-                    b'c' => (pad / 2, pad - pad / 2),
-                    _ => (0, pad),
-                };
+                let (before, after) = boxd::pads(&c.text, w[i], self.cols[i]);
                 if i > 0 {
                     s.text("  ");
                 }
@@ -539,6 +530,18 @@ mod tests {
         assert_eq!(strip(&rich), none);
         let want = "NAME   SIZE  KIND\nlong  12345  file\nx         7  dir\n";
         assert_eq!(none, want.as_bytes().to_vec());
+    }
+
+    #[test]
+    fn a_table_counts_cells() {
+        let mut t = Table::new("lrc");
+        for name in ["plain", "e\u{301}te\u{301}", "\u{65e5}\u{672c}\u{8a9e}"] {
+            t.push_row(vec![Cell::plain(name), Cell::plain(name), Cell::plain(name)]);
+        }
+        let none = realized(Tier::None, |s| t.realize(s));
+        assert_eq!(strip(&realized(Tier::Rich, |s| t.realize(s))), none);
+        let want = "plain    plain  plain\ne\u{301}te\u{301}        e\u{301}te\u{301}   e\u{301}te\u{301}\n\u{65e5}\u{672c}\u{8a9e}  \u{65e5}\u{672c}\u{8a9e}  \u{65e5}\u{672c}\u{8a9e}\n";
+        assert_eq!(core::str::from_utf8(&none).unwrap(), want);
     }
 
     #[test]

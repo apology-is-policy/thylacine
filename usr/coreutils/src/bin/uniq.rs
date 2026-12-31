@@ -18,6 +18,7 @@ use coreutils::stream;
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::err;
 use libthyla_rs::fs::File;
+use coreutils::complain;
 use libthyla_rs::{eprintln, io};
 
 #[no_mangle]
@@ -100,7 +101,7 @@ fn run(args: Args) -> i64 {
                     'u' => only_uniq = true,
                     'i' => ignore_case = true,
                     _ => {
-                        eprintln!("uniq: invalid option -- '{}'", ch);
+                        complain!("uniq: invalid option -- '{}'", ch);
                         return 1;
                     }
                 }
@@ -140,7 +141,7 @@ fn run(args: Args) -> i64 {
         None => ("stdin", collapse(&mut out, &mut io::stdin(), ignore_case, with_count, want)),
     };
     if let Err(e) = r {
-        eprintln!("uniq: {}: {}", name, e);
+        complain!("uniq: {}: {}", name, e);
         return 1;
     }
     out.finish("uniq", 0)

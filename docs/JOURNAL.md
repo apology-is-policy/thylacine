@@ -23,6 +23,52 @@ needed the operator.
 
 ---
 
+## 2026-12-31 -- Leda: the card is asked at which voltage it is
+
+**What came out.** An SD card that somebody has switched to 1.8 V stays there until its power goes, a restart does not take that away, and our slot drives 3.3 V. The driver now asks the card itself, by the list of its bus modes, right behind its selection, with the slow clock and before a sector is read. A card that names a mode of 1.8 V, or does not answer as a card at 3.3 V does, is not taken, keeps no clock, and is not started a second time (0c0b31032, b510c83a0, f970a16dc, 8858a32f2).
+
+On GitHub, on c67abe4c2: 77 tests of the driver and the server, and all 360 planted faults seen (start2-hosts5; no new red among 117 other host programs); fifteen starts of the emulated Pi 4 as they have to be (start2-v4), one of them with a driver that reads 0x8007 out of the card's answer: one sentence, nothing started again, nothing read.
+
+On thyla-pi, 12:39Z to 12:50Z: four starts of the whole system in one chain over a card that is written to (`tools/board-owner-boots.py`, QEMU 10.0.11, kernel d3fbaec4fa68, archive fd58a0141229 with this driver in it): `late`, `high`, `killed` and `last` pass. Each says once "the card names no bus mode of 1.8 V (8003)", each finds what the ones before had written, and each pool is GOOD behind it (43,368 to 43,852 blocks, none failed). The sentence came at once behind the switched slot and behind the Warden's end, and no byte reached the card behind it.
+
+On the Mac, on 90c1ba12e (main 6d5aba3b8 merged in), 13:07Z to 13:40Z: the kernel's suite 3567 of 3571, with the same four skipped as the last time and, by name, only the six new tests of the page pool more; `ls-ci`, `ls-5`, `git-shell` and `ls-power-cut` pass, `spawn-mount-probe` with its server; 34 of 34 host programs that only a Mac runs. On GitHub, on the same revision: the 77 tests and 360 planted faults again, no new red among 117 other host programs (start2-hosts6), and the fifteen starts (start2-v5). Behind 90c1ba12e came only a lock file, main's removal of its October drafts and documents. No kernel source of mine changed. **Nothing of this has run on the real board yet.**
+
+**Why it was asked for.** The second start on the unit waited for two readings. Both came today over ssh, from the unit's own Linux. The log of its firmware names no switch to 1.8 V, but that is the firmware of July, and our card carries December's. Astra held that this leaves the slot's history open, and was right. So the question went to the one who knows: Linux finds such a card in the same way.
+
+**Rounds 66 and 66B** (0/0/1/6 and 0/0/0/4). The P2: a start that failed before it came to the question left the clock running into the card until the power went. The guard stood at the gate, and nobody had asked what those leave behind who turn back in front of it. Astra then found the one exit that my cure had missed, the read of the first sector, because my sentence said "a start that fails" and the code meant one function of it.
+
+**The wrong turns.**
+
+- *The clock taken away together with its divider.* The made-up controller refused it. It is a write of its own now.
+- *A test that could hide a success.* `if let Some(e)` over a start that must fail says nothing when it goes well (Astra).
+- *One planted fault that nobody saw:* the question behind the 25 MHz clock. The driver had it right and no test held it. The made-up card refuses the question at any other clock now, and a sector or a switch before it.
+- *Two sentences about the slot's clock that were too strong,* one in each direction: "nothing shows the firmware changing it", then "the firmware does set it". What is known are two rates in two phases, 200 MHz while it loads and 100 MHz afterwards.
+- *A sentence that named the wrong cause:* a card that says 0x8003 and then 0x8007 was told as one that somebody had left at 1.8 V.
+
+**What runs before us.** I wanted to tell the operator that the worst case harms the new card and nothing else. Astra did not sign it: nothing that we have bounds the current of an output that drives into a card at another voltage. So the question became whether the card can be at 1.8 V at all when we come. The code of the two programs that use the slot before our kernel was read, the bootloader's and start4.elf's: neither asks a card for 1.8 V, and a card that was not asked refuses to switch. My first answer to that was wrong. I had found the four bytes of the right constant in both files and posted it, and three minutes later saw that they lie across two instructions. The second one follows the argument from the place where the command is sent, and Astra followed it on to the controller's registers. It is a well-supported assumption for a card that goes in cold, and no measurement (BOARD-STORAGE-DESIGN, section 11).
+
+**What it does not do.** It is the card's word and no measurement. The commands that wake a card come before it, at 3.3 V, on trust. The files that were made for the second start this morning are void, for they carry the driver that does not ask.
+
+---
+
+## 2026-12-31 -- aux: what is typed is drawn, and what is drawn is counted in cells
+
+**One missing line of text.** A scenario for the Mac app's console waited for a command that it had typed, and the command never stood on the screen. The first readings were about the test. The console's read brings everything that was typed while a program ran, the Enter with it, and the shell drew once a read: after the line was gone. Whoever types ahead at our prompt had met it.
+
+**A bench on our own terminal's code.** The shell's editor was put before the terminal's parser on a host, with every edit, width and key of a small alphabet, and the two screens compared. That bench found the rest: output written over a command that wraps, a window made wider that lost the line above, a search that pushed itself off the screen. Each is a few keys away.
+
+**Letters, cells and characters.** The same comparison showed that the shell, the listings, kaua and nora all counted one column for each character. Each now asks the terminal's own table. In nora the text goes on counting characters, and one file turns them into cells.
+
+**What the tests had been waiting for.** 30 waits in 20 of our scenarios were answered by the typed line itself, which the console shows before the command has run: they would have passed with the command broken. Two more waited for a text over two lines of the console, between which a service may write its own. build.sh refuses both forms now, and each of the changed scenarios was run in a guest, except quarry-wedge, which needs a host with GL, and ls-webkit, which needs an image with WebKit.
+
+**Four reviews.** YYYY and ZZZZ read the shell and the scenarios, AAAAA the shell, the listings and nora. AAAAA found that a cure had made something worse: Backspace takes a whole letter now, and a completion used Backspace to take back what was typed. It also measured what we had not: a wrapped line of 1 MB took 1.6 seconds a frame. A row costs its own letters now, and a test counts the letters.
+
+**A name is somebody else's text.** `ls` wrote an escape sequence in a file's name to the terminal. The cure for the listings was written first, and then the prompt, the jobs, the errors of the shell and of the tools turned out to do the same. An error is the likeliest place of all, for a name that somebody made up is one that a tool cannot open.
+
+**A rule needs its test to have no exceptions.** The fourth review, BBBBB, ran nora's rows and edits against models of its own, over a million cases, and found them right. The names were not: the function for usage errors still drew them, and the test that reads every tool's source had been told to pass over that very file. The test has no such list any more. A count of the error lines in all other programs then found httpd, which logged the path of a request as the client had sent it: whoever could connect could drive the terminal of whoever served.
+
+**A comment that says "rare" is an open bug.** One finding was about two cursors at one place in nora. Its cure led to the lines above it, where a comment said that a Backspace at the start of a line does not move the other cursors, "rare in a multi-insert". It sent the next letter into the wrong line. The arithmetic for each kind of edit is gone, and one displacement is carried from cursor to cursor.
+
 ## 2026-12-31 -- aux: a clean page is not cleared twice
 
 **What the wipe cost.** Since the vote of 2026-12-29 the kernel wipes memory as it comes back. The allocation went on clearing whatever it had promised zeroed, for nothing said which of the pages were clean already. The vote had a third point for that, to be built only if the cost is felt on the Pi, and Corona measured it there: 18 to 20 % fewer pictures a second with the wipe, and in 30 seconds 6.4 GB cleared for the second time, 3.65 s of processor time.
