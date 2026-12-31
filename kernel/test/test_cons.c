@@ -34,6 +34,7 @@
 #include <thylacine/cons.h>
 #include "../../arch/arm64/uart.h"   // #129-audit F2: the RX holdback test hooks
 #include "../../arch/arm64/gic.h"    // tx_unit_smp_no_tear: IPI_RESCHED to the secondaries
+#include "../../arch/arm64/timer.h"
 #include <thylacine/smp.h>           // tx_unit_smp_no_tear: smp_cpu_count
 #include <thylacine/dev.h>
 #include <thylacine/errno.h>
@@ -88,6 +89,18 @@ void test_uart_rx_path_enabled(void) {
 void test_uart_putc_tx_bounded(void) {
     TEST_ASSERT(uart_selftest_tx_bounded(),
                 "uart_putc bounds the TXFF spin and drops on a stuck TX FIFO");
+}
+
+// The boot says how much of its time was waiting for the serial wire. QEMU's never lets anybody wait,
+// so what is counted shows only here, on a wire that stands.
+void test_uart_waits_counted(void) {
+    TEST_ASSERT(smp_cpu_idx_self() == 0u, "only the boot CPU's waits are counted");
+    const struct uart_waits w = uart_selftest_waits();
+    const u64 hz = timer_freq_hz();
+    TEST_ASSERT(w.standing >= w.at_least / 1000u * hz / 1000000u, "the whole wait is counted");
+    TEST_ASSERT(w.standing <= w.went_by, "and no more than went by");
+    TEST_EXPECT_EQ(w.given_up, 0ull, "one look at a wire that was given up is no wait");
+    TEST_EXPECT_EQ(w.with_room, 0ull, "a wire with room lets nobody wait");
 }
 
 // 16-byte-bounded name equality against a literal.
@@ -5525,7 +5538,6 @@ void test_cons_episode_fixture_fails_clean(void) {
 #include <thylacine/seat.h>
 #include <thylacine/caps.h>
 #include <thylacine/devcap.h>
-#include "../../arch/arm64/timer.h"
 static int seat_test_key(struct Proc *p, u32 code, u32 value, u8 byte) {
     struct seat_message m;
     seat_zero(&m, sizeof(m));

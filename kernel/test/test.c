@@ -3128,6 +3128,7 @@ struct test_case g_tests[] = {
     { "cons.console_open",             test_cons_console_open,             false, NULL },
     { "uart.rx_path_enabled",          test_uart_rx_path_enabled,          false, NULL },
     { "uart.putc_tx_bounded",          test_uart_putc_tx_bounded,          false, NULL },
+    { "uart.waits_counted",            test_uart_waits_counted,            false, NULL },
     { "cons.poll_readiness",           test_cons_poll_readiness,           false, NULL },
     { "cons.poll_deferred_wake",       test_cons_poll_deferred_wake,       false, NULL },
     { "cons.mgr_hold_defers_consumption", test_cons_mgr_hold_defers_consumption, false, NULL },

@@ -1517,6 +1517,7 @@ void test_proc_console_relinquish_other_owner(void);
 void test_cons_console_open(void);
 void test_uart_rx_path_enabled(void);   // #943 console-RX guard
 void test_uart_putc_tx_bounded(void);   // #67 bounded TX spin (interrupt-dead hazard)
+void test_uart_waits_counted(void);
 void test_cons_poll_readiness(void);     // LS-8a
 void test_cons_poll_deferred_wake(void); // LS-8a
 void test_cons_mgr_hold_defers_consumption(void); // #187
