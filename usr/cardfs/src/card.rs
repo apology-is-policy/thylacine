@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use crate::{Disks, Which};
+use crate::{Disks, Health, Which};
 use sdhci::{partitions, Card, Disk, Error, Input, Pace, Regs, Slot, TableError};
 
 pub struct OnCard<R: Regs> {
@@ -200,6 +200,12 @@ impl<R: Regs> Disks for OnCard<R> {
     fn settle(&mut self) -> Result<(), ()> {
         let r = self.card.settle();
         self.note(Asked::Settle, r)
+    }
+
+    fn health(&self) -> Health {
+        let c = &self.card;
+        let ((hz, lines), count) = (c.pace(), |n: Option<(u32, Error)>| n.map_or(0, |n| n.0));
+        Health { repeated: count(c.repeated()), failed: count(c.never_good()), held_back: c.held_back().is_some(), khz: hz.div_ceil(1000), lines }
     }
 
     fn let_go(&mut self) {
