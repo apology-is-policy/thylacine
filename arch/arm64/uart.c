@@ -550,11 +550,11 @@ static bool look_at_wire(uintptr_t base, bool all, uint64_t longest, struct uart
     const uint32_t put = __atomic_load_n(&g_uart_put, __ATOMIC_RELAXED);
     while (!(all ? tx_all_sent(base) : tx_room(base))) {
         if (!all && __atomic_load_n(&g_uart_given_up, __ATOMIC_RELAXED)) return false;
+        if (!waits) *w = wait_begins();                  // before the clock that the deadline goes by
         const uint64_t now = timer_now_ns();             // 0 before timer_init
         if (!waits) {
             waits = true;
             from = now;
-            *w = wait_begins();
         }
         if (now != from) {
             if (now - from < longest) continue;

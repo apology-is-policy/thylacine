@@ -50,6 +50,7 @@ static struct {
     unsigned cpu;                   // on which this runs
     const char *breaks_in;          // an interrupt prints this while there is no room,
     int breaks_at;                  // behind so many looks that found none, or as the counter is read (-1)
+    u64 counter_takes;              // the next reading of the counter, before it has its value
     // The device: CR or CNTL, IMSC or IER, LCR, the PL011's latches, IBRD or BAUD, FBRD.
     u32 control, mask, line, raw, divisor, parts;
     u8 tx[16], shifter;
@@ -236,7 +237,12 @@ void io_write32(volatile void *address, u32 value) {
 u64 timer_now_ns(void) { return d.clock_stands ? 0 : d.now; }
 
 // It counts before timer_init as well, here once in a nanosecond.
-u64 timer_get_counter(void) { break_in(-1); return d.now; }
+u64 timer_get_counter(void) {
+    pass(d.counter_takes);
+    d.counter_takes = 0;
+    break_in(-1);
+    return d.now;
+}
 unsigned smp_cpu_idx_self(void) { return d.cpu; }
 
 // NULL is no lock, but the interrupts alone.
@@ -734,6 +740,7 @@ static const char *what_a_standing_wire_takes(void) {
     hold(true);
     while (d.ntx < places()) uart_putc('x');
     CHECK(uart_waited() == 0, "a character that finds room is a wait");
+    d.counter_takes = MS;           // the deadline may not begin before the count does
     uart_putc('x');
     const u64 one = uart_waited();
     CHECK(one >= 20 * MS && one < 21 * MS, "the wait for room is not counted, or not once");

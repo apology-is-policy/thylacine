@@ -96,7 +96,7 @@ let through (`uart_imsc_update`). A character is written to the first register o
 `tools/host-tests/uart.c`: off, held, dead, endless, the speed's registers open, the clock
 standing still. QEMU's models forgive what a board does not, sending to a full FIFO among
 it, and has no cache and no second CPU between two steps of the driver: both are in the model.
-`--mutants` plants 107 faults.
+`--mutants` plants 108 faults.
 
 ### The base is DTB-driven, with one argued fallback
 
