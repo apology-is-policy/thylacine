@@ -731,16 +731,31 @@ void test_timerbase_secondary_links_on_cpu0(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after the consumer freed");
 }
 
-// timerbase.a_cpu_at_rest_runs_what_it_wakes, timerbase.two_that_wake_at_once_run_apart
+// timerbase.a_cpu_at_rest_runs_what_it_wakes, timerbase.two_that_wake_at_once_run_at_once
 //   Sleepers whose deadlines cpu0's idle serves, with placement on as in production. One
 //   that it wakes runs there, and no peer gets an interrupt for it. Of two that it wakes
-//   at once the second runs on a peer.
+//   at once the second does not wait behind the first: each stays awake until it has seen
+//   the other so, with no tick in between, which would have a peer take the one that waits.
 #define TR_ROUNDS 12u
 static struct Rendez     g_tr_rendez[2], g_tr_end;
 static u64               g_tr_start;
-static volatile int      g_tr_cpu[2][TR_ROUNDS];
+static unsigned          g_tr_n;
+static volatile int      g_tr_cpu[TR_ROUNDS];
+static volatile unsigned g_tr_awake[2];
+static volatile bool     g_tr_met[2][TR_ROUNDS];
 static volatile unsigned g_tr_strayed, g_tr_ended;
 static volatile bool     g_tr_exited[2], g_tr_ran;
+
+static bool tr_meets(unsigned i, unsigned round) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    __atomic_store_n(&g_tr_awake[i], round, __ATOMIC_RELEASE);
+    u64 until = timer_now_ns() + 5u * TB_MS;
+    bool met;
+    do met = __atomic_load_n(&g_tr_awake[1u - i], __ATOMIC_ACQUIRE) >= round;
+    while (!met && timer_now_ns() < until);
+    spin_unlock_irqrestore(NULL, s);
+    return met;
+}
 
 static void tr_sleeper(void *arg) {
     unsigned i = (unsigned)(uintptr_t)arg;
@@ -749,7 +764,11 @@ static void tr_sleeper(void *arg) {
         u64 before = sched_cpu_ctxt(0);
         (void)tsleep(&g_tr_rendez[i], tsl_cond_false, NULL, g_tr_start + (r + 1u) * 10u * TB_MS);
         int cpu = (int)smp_cpu_idx_self();
-        g_tr_cpu[i][r] = cpu;
+        if (g_tr_n == 2u) {
+            g_tr_met[i][r] = tr_meets(i, r + 1u);
+            continue;
+        }
+        g_tr_cpu[r] = cpu;
         // cpu0 has switched to its idle since and to nothing else: that woke this one.
         if (here && cpu != 0 && sched_cpu_ctxt(0) - before == 1u)
             __atomic_fetch_add(&g_tr_strayed, 1u, __ATOMIC_RELAXED);
@@ -781,6 +800,8 @@ static void tr_run(unsigned n, u64 *kicks) {
     TEST_ASSERT(parked, "premise: a peer is idle");
     rendez_init(&g_tr_end);
     g_tr_ended = g_tr_strayed = 0;
+    g_tr_awake[0] = g_tr_awake[1] = 0;
+    g_tr_n = n;
     for (unsigned i = 0; i < n; i++) {
         rendez_init(&g_tr_rendez[i]);
         g_tr_exited[i] = false;
@@ -806,22 +827,21 @@ void test_timerbase_a_cpu_at_rest_runs_what_it_wakes(void) {
     tr_run(1, &kicks);
     if (!g_tr_ran) return;
     unsigned kept = 0;
-    for (unsigned r = 0; r < TR_ROUNDS; r++) kept += g_tr_cpu[0][r] == 0;
+    for (unsigned r = 0; r < TR_ROUNDS; r++) kept += g_tr_cpu[r] == 0;
     TEST_EXPECT_EQ(g_tr_strayed, 0u, "a thread that an idle CPU wakes runs on that CPU");
     TEST_ASSERT(kept > TR_ROUNDS / 2u, "and did so in most rounds");
     TEST_ASSERT(kicks < TR_ROUNDS / 2u, "no peer is interrupted for it");
 }
 
-void test_timerbase_two_that_wake_at_once_run_apart(void) {
+void test_timerbase_two_that_wake_at_once_run_at_once(void) {
     if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
         return;
     u64 kicks = 0;
     tr_run(2, &kicks);
     if (!g_tr_ran) return;
-    unsigned apart = 0;
-    for (unsigned r = 0; r < TR_ROUNDS; r++)
-        apart += (g_tr_cpu[0][r] == 0) != (g_tr_cpu[1][r] == 0);
-    TEST_ASSERT(apart > TR_ROUNDS / 2u, "of two that an idle CPU wakes at once one runs there and one on a peer");
+    unsigned met = 0;
+    for (unsigned r = 0; r < TR_ROUNDS; r++) met += g_tr_met[0][r] && g_tr_met[1][r];
+    TEST_ASSERT(met > TR_ROUNDS / 2u, "of two that an idle CPU wakes at once neither waits behind the other");
 }
 
 // The runner's ender for this suite (test_kthreads_end): a consumer a test that
