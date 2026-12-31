@@ -11,8 +11,10 @@
 #include <array>
 #include <skia/core/SkCanvas.h>
 #include <skia/core/SkColorSpace.h>
+#include <skia/core/SkImage.h>
 #include <skia/core/SkPaint.h>
 #include <skia/core/SkPathBuilder.h>
+#include <skia/core/SkPixmap.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/text/AtomString.h>
 #include <wtf/text/MakeString.h>
@@ -176,6 +178,15 @@ Vector<String> Ink::linesOf(const String& text, Type type, int width)
     if (!line.isEmpty())
         lines.append(WTF::move(line));
     return lines;
+}
+
+void Ink::points(std::span<const uint32_t> points, const IntSize& size, const IntPoint& at)
+{
+    auto info = SkImageInfo::MakeN32Premul(size.width(), size.height());
+    if (size.isEmpty() || points.size_bytes() < info.computeMinByteSize())
+        return;
+    if (auto image = SkImages::RasterFromPixmap({ info, points.data(), info.minRowBytes() }, nullptr, nullptr))
+        m_canvas->drawImage(image, at.x(), at.y());
 }
 
 float Ink::width(StringView text, Type type)

@@ -1,4 +1,5 @@
 #include "config.h"
+#include "Clipboard.h"
 #include "Screen.h"
 
 #include <errno.h>
@@ -345,6 +346,10 @@ public:
 private:
     void show(const Vector<IntRect>& changed) final { m_tile->show(changed); }
     void setTitle(const String& title) final { m_tile->setTitle(title); }
+    // The desktop's needs a way there that a program with a tile of its own does not get yet.
+    Clipboard& clipboard() final { return m_clipboard; }
+
+    OwnClipboard m_clipboard;
 
     const Ref<Tile> m_tile;
 };
