@@ -788,9 +788,11 @@ explanation. Otherwise the transcript cannot distinguish withdrawal
 before the message from withdrawal on process exit.
 N counts successful observations, decimal 0 to 3600. Each challenge
 (`?`) also consumes an observation. The owner makes two of them before
-it publishes its record, so N=0 and N=1 never start cardfs and N=2 is
-the loss between the record and the publication of the card. Pick a
-value that the test reaches before the final exchange. The first fault
+it publishes its record, so N=0 and N=1 never start cardfs. N=2
+injects the first fault on the first observation after the record.
+Check the trace for whether cardfs started and whether the card was
+published. Pick a value that the test reaches before the final
+exchange. The first fault
 must void the comparison. If a server was started it must stop. In
 the stuck case insist on a live challenge while the server is still
 active. A timeout imposed by the host or a run that ended before
@@ -938,7 +940,7 @@ card with salt `0123456789abcdef`. The before and after card digests
 matched on every run. Only the two positive controls returned RIGHT.
 Each read 2,242,876 bytes and reported no repeated requests.
 At that revision one observation stood behind the record: what is N=1
-in the table is N=2 since the owner asks twice.
+in the table is N=2 since the owner asks twice (05cbed4cb).
 
 | Guest | Observed result |
 | --- | --- |
