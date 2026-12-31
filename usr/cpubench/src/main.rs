@@ -585,6 +585,23 @@ fn wc_all_parks() -> Option<u64> {
     field_u64(tl, "parks=")
 }
 
+/// How long the CPUs have been idle since the start, all of them together, in ns
+/// (/ctl/cpu's second column). None where the kernel withholds it.
+fn idle_ns_total() -> Option<u64> {
+    let mut buf = [0u8; 1024];
+    let n = File::open("/ctl/cpu").ok()?.read(&mut buf).ok()?;
+    let s = core::str::from_utf8(&buf[..n]).ok()?;
+    let rows = &s[s.find("cpu idle_ns")?..];
+    let mut sum = 0u64;
+    for row in rows.lines().skip(1) {
+        let idle = row.split(' ').nth(1)?;
+        if idle != "offline" {
+            sum += idle.parse::<u64>().ok()?;
+        }
+    }
+    Some(sum)
+}
+
 /// The online CPU count from /ctl/sched `cpus:`; falls back to 1 if unreadable.
 fn ncpus() -> usize {
     let mut buf = [0u8; 512];
@@ -804,6 +821,7 @@ fn mode_scale(pool: &StackPool, n: usize, work: u64) -> u64 {
         eprintln!("scale: FAIL (spawn Tn)");
         return 0;
     }
+    let idle_before = idle_ns_total();
     let tn_start = Instant::now();
     release_batch();
     if !join_batch(n) {
@@ -811,6 +829,7 @@ fn mode_scale(pool: &StackPool, n: usize, work: u64) -> u64 {
         return 0;
     }
     let tn = tn_start.elapsed().as_nanos() as u64;
+    let idle_after = idle_ns_total();
 
     let eff = if tn > 0 { t1 * 1000 / tn } else { 0 };
     // Fairness: the spread of per-worker completion (max/min) -- a fair scheduler
@@ -831,6 +850,15 @@ fn mode_scale(pool: &StackPool, n: usize, work: u64) -> u64 {
         lo / 1_000_000,
         hi / 1_000_000
     );
+    // A long Tn has two causes that look alike above: CPUs that slept while a thread
+    // waited, and CPUs that were slow. Only the first is idle time.
+    if let (Some(b), Some(a)) = (idle_before, idle_after) {
+        println!(
+            "  while the {} ran, the CPUs were idle for {} ms together",
+            n,
+            a.saturating_sub(b) / 1_000_000
+        );
+    }
     eff
 }
 

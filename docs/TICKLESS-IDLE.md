@@ -740,13 +740,37 @@ park is one over a peer's backlog: after 4 ms this CPU looks again, and takes th
 **What stays.** A thread that a deaf CPU has as its current is in no queue: no other CPU can
 take it, and it waits for the host. The first late wake stays too.
 
+Measured on the Pi (KVM, four CPUs of four cores): a thread that sleeps 1 ms a thousand
+times beside one and beside two computing threads (`cpubench latency`), and how late it
+runs. `main` is 1e9dd67b1, "with all" this branch with 9.10, 9.11 and both halves of this
+section. Each figure is the median over rounds, of the 99th percentile of a round and of
+its worst wake.
+
+| the host | kernel | rounds | p99, beside one / two | worst, beside one / two |
+|---|---|---|---|---|
+| nothing else runs | main | 30 | 35 / 38 us | 0.08 / 0.42 ms |
+| | with all | 30 | 27 / 28 us | 0.07 / 0.07 ms |
+| four busy loops | main | 120 | 11.3 / 14.0 ms | 17.3 / 18.0 ms |
+| | with all | 90 | 0.04 / 0.13 ms | 7.4 / 10.5 ms |
+| one guest CPU held (0.4 % of a core) | main | 120 | 38 / 48 us | 0.35 / 0.86 ms |
+| | with all | 90 | 28 / 33 us | 0.07 / 0.59 ms |
+
+The held CPU does not show in medians, for the sleeper has to meet it first. Rounds in
+which ten or more of the thousand wakes were over 20 ms late: main 12 of 120, with 9.10
+and 9.11 alone 12 of 60, with the first half of this section 14 of 60, with both none of
+90. Rounds with any such wake: 46 of 120, 15 of 60, 18 of 60, 10 of 90.
+
+On the busy host the gain is 9.11's: a thread that stays on the CPU that woke it does not
+wait until the host runs another one. The worst wakes there are the host's own turns.
+
 How it was found: `cpubench`'s four computing threads took 146 ms in one start on the
 Mac and 38 to 43 in sixteen others. That itself was the host. The kernel before both changes
 does it as well: a hundred rounds behind a rest gave a median of 93 ms and a worst of
 299 (with the changes 105 and 400). In the slowest stretches macOS's own account has as
 little as 15 % of the guest's time on fast cores, where the median has 49 to 65, and up to
 1.4 of its threads waiting for a core. In the start in question another tree's test
-programs were being compiled beside it.
+programs were being compiled beside it. `cpubench scale` says now how long the CPUs were
+idle while the threads ran: CPUs that slept and CPUs that were slow look alike without it.
 
 Tests: `scheduler.a_deaf_peer_keeps_no_kick`, `a_deaf_peers_thread_is_fetched`,
 `a_deaf_peers_backlog_is_fetched`, `nobody_comes_for_a_deaf_peers_own`,

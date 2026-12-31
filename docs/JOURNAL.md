@@ -23,6 +23,46 @@ needed the operator.
 
 ---
 
+## 2026-12-31 -- corona: a CPU that does not come
+
+**Why.** In one start of the joined kernel on the Mac four computing threads took 146 ms;
+in sixteen others they took 38 to 43. That kernel holds two changes to what an idle CPU
+does, so the one start had to be explained (S29-834).
+
+**It was the host.** The kernel before both changes does it too. A hundred rounds behind a
+rest gave main a median of 93 ms and a worst of 299, the joined kernel 105 and 400. In the
+slowest stretches macOS's own account has as little as 15 % of the guest's time on fast
+cores and up to 1.4 of its threads waiting for one. In the start in question another tree's
+test programs were compiled and run beside it, in the same seconds.
+
+**What the search found all the same.** A virtual CPU that its host does not run takes no
+interrupt and has no tick, and it held up work that others could have done, in two ways
+(TICKLESS-IDLE 9.12). A thread in its queue was known to nobody who could act, and an idle
+CPU's look, which found it within 4 ms, comes up to 32 times later now: a running CPU's
+tick asks about its peers' queues too, and the CPU that it tells is another one each time.
+And a sleeper that slept on such a CPU stayed there, late at every wake. The CPU gave it to
+an idle peer and stole it back before that one had come (main: 235 of 248 late wakes), or
+kept it at once (the joined kernel: 389 of 390). A CPU that comes late for a deadline now
+gives the thread away and takes nothing until its next look.
+
+**Wrong turns.** A prediction was noted as held after half of its runs; the other half
+broke it. Then rounds were counted, 1 of 60 on main against 12 of 60, and called a
+difference; main's next run had 6 of 30. The runs differ more among themselves than the
+kernels do. A trace settled it, one run of each kernel: who served the deadline, where the
+thread was placed, who ran it. And the cure's first form was red in its own test, rightly:
+it gave the thread away and did not stop the giver from taking it back.
+
+**Measured** on the Pi, main 1e9dd67b1 beside this branch, a thread that sleeps 1 ms beside
+one or two computing ones. With one guest CPU held at 0.4 % of a core, rounds with ten
+or more of a thousand wakes over 20 ms late: main 12 of 120, the branch before the second
+cure 14 of 60, with it none of 90. Beside four busy loops, which is what a used machine
+looks like, the 99th percentile is 0.04 and 0.13 ms instead of 11.3 and 14.0 (four runs of
+main, three of the branch, all alike). That is the first idle change's work: a thread that
+stays where it woke does not wait for the host to run another CPU.
+
+**Checked:** the suite on the Pi, 3,579 of 3,583 with four skips; the planted faults and the
+wake counts are in the commits behind this one. Not run: the Mac, the SMP gate, a board.
+
 ## 2026-12-31 -- corona: the kernel's four waiting changes on one line
 
 **Why.** Four changes to the kernel waited, each green on its own: a long write that is
