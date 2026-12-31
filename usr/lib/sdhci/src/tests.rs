@@ -86,7 +86,7 @@ fn whatever_the_input_clock_the_card_gets_what_it_bears() {
         for hz in [least, least + 1, least / 2 + most / 2, 99_997_560.clamp(least, most), most - 1, most] {
             let mut m = model();
             m.input_hz = hz;
-            let c = Card::start(&mut m, Input { least, most }, Slot::Mute, Pace::Best).unwrap_or_else(|e| panic!("{hz} of {least} to {most}: {e:?}"));
+            let c = Card::start(&mut m, Input::between(least, most), Slot::Mute, Pace::Best).unwrap_or_else(|e| panic!("{hz} of {least} to {most}: {e:?}"));
             assert_eq!(c.pace().0, pace, "{hz} of {least} to {most}");
         }
     }
@@ -94,7 +94,7 @@ fn whatever_the_input_clock_the_card_gets_what_it_bears() {
     for hz in [69_000_000, 145_000_000] {
         let mut m = model();
         m.input_hz = hz;
-        let start = std::panic::AssertUnwindSafe(|| Card::start(&mut m, Input { least: 71_000_000, most: 140_000_000 }, Slot::Mute, Pace::Best).is_ok());
+        let start = std::panic::AssertUnwindSafe(|| Card::start(&mut m, Input::between(71_000_000, 140_000_000), Slot::Mute, Pace::Best).is_ok());
         assert!(!std::panic::catch_unwind(start).unwrap_or(false), "{hz}");
     }
 }
@@ -108,8 +108,96 @@ fn bounds_that_no_divider_fits_leave_the_controller_alone() {
     {
         let mut m = model();
         m.input_hz = most;
-        assert!(matches!(Card::start(&mut m, Input { least, most }, Slot::Mute, Pace::Best), Err(Error::Unfit(_))), "{least} to {most}");
+        assert!(matches!(Card::start(&mut m, Input::between(least, most), Slot::Mute, Pace::Best), Err(Error::Unfit(_))), "{least} to {most}");
         assert_eq!(m.writes, 0, "{least} to {most}");
+    }
+    // The third one is below the pair, or so high that its divider makes less than 200 kHz out of the least (Astra, 2236).
+    for (least, most, never_above) in [(71_000_000, 140_000_000, 139_999_999), (200_000, 200_000, 800_000_000), (6_399_999, 6_400_000, 800_000_000)] {
+        let mut m = model();
+        m.input_hz = most;
+        assert!(matches!(Card::start(&mut m, Input { least, most, never_above }, Slot::Mute, Pace::Best), Err(Error::Unfit(_))), "{least} to {most}, never above {never_above}");
+        assert_eq!(m.writes, 0);
+    }
+    let mut m = model();
+    m.input_hz = 6_400_000;
+    assert!(Card::start(&mut m, Input { never_above: 800_000_000, ..Input::exactly(6_400_000) }, Slot::Mute, Pace::Best).is_ok());
+}
+
+/// Nobody can promise that the firmware leaves the input clock alone. Behind the identification it does not matter: whenever it jumps, and to whatever rate between the two ends, the card has a clock that it bears. The upper end is the highest that it was told, and the lower one where the card's clock would be under 200 kHz: this controller can hang there.
+#[test]
+fn a_clock_that_jumps_later_is_none_that_the_card_does_not_bear() {
+    // Up to the highest rate that the firmware of the uConsole names, to the one of its source, and to the highest that the two dividers bear.
+    let wide = Input { never_above: 800_000_000, ..Input::between(71_000_000, 140_000_000) };
+    let run = |input, high_speed, pace, jump| {
+        let mut m = model();
+        (m.input_hz, m.high_speed, m.jump) = (100_000_000, high_speed, jump);
+        let r = Card::start(&mut m, input, Slot::Mute, pace).map(|mut c| {
+            let (data, mut back) = (bytes(5, 9 * S), vec![0; 9 * S]);
+            let good = c.write(7, &data).is_ok() && c.settle().is_ok() && c.read(7, &mut back).is_ok() && back == data;
+            (good && c.repeated().is_none() && c.held_back().is_none(), c.pace())
+        });
+        (r, m.seen)
+    };
+    for (high_speed, pace, want) in [(true, Pace::Best, (50_000_000, 4)), (false, Pace::Best, (25_000_000, 4)), (true, Pace::Careful, (25_000_000, 1))] {
+        let (r, seen) = run(wide, high_speed, pace, None);
+        assert_eq!(r, Ok((true, want)));
+        let level = seen.iter().position(|c| *c == 6).unwrap() + 1;
+        for n in level + 1..=seen.len() {
+            // At the first two the card's clock is so slow that the writes to the controller have to keep the distance of the identification (round 67, F5).
+            for hz in [6_400_000, 12_000_000, 20_000_000, 71_000_000, 200_000_000, 500_000_015, 750_000_023, 800_000_000] {
+                assert_eq!(run(wide, high_speed, pace, Some((n, hz))).0, Ok((true, want)), "{hz} from CMD{}, the command {n}", seen[n - 1]);
+            }
+        }
+        // A little more, and the card is over its ceiling. So it is with dividers for the pair alone. The write notices: behind the start nobody identifies the card again.
+        let write = seen.iter().position(|c| matches!(*c, 24 | 25)).unwrap() + 1;
+        for (input, hz) in [(wide, 800_000_016), (Input::between(71_000_000, 140_000_000), 500_000_015)] {
+            assert_eq!(run(input, high_speed, pace, Some((write, hz))).0.map(|r| r.0), Ok(false), "{hz}");
+        }
+    }
+}
+
+/// A second try wakes the card anew, at a clock that only the pair makes a slow one. With an input that may leave the pair, a start that has left the slow clock ends with its first error (Astra, 2249).
+#[test]
+fn a_card_is_not_woken_anew_behind_a_clock_that_may_have_jumped() {
+    let pair = Input::between(71_000_000, 140_000_000);
+    let wide = Input { never_above: 800_000_000, ..pair };
+    let run = |input, set: &dyn Fn(&mut Model)| {
+        let mut m = model();
+        m.input_hz = 100_000_000;
+        set(&mut m);
+        let r = Card::start(&mut m, input, Slot::Mute, Pace::Best).map(|c| c.held_back());
+        assert!(r.is_ok() || m.get(0x2c) & 4 == 0, "{r:?}: the card has a clock");
+        (r, m.seen)
+    };
+    let (_, seen) = run(wide, &|_| {});
+    let level = seen.iter().position(|c| *c == 6).unwrap() + 1;
+    let (mut anew, mut ended) = (0, vec![]);
+    for n in 2..=seen.len() {
+        for fault in [Fault::NoAnswer, Fault::AnswerSpoiled] {
+            // The pair alone stands for as long as the card is used, and has its second try everywhere.
+            let (plain, _) = run(pair, &|m| m.plan = vec![(n, fault)]);
+            if n <= level {
+                assert_eq!(run(wide, &|m| m.plan = vec![(n, fault)]).0, plain, "{fault:?} at the command {n}");
+                anew += matches!(plain, Ok(Some(_))) as usize;
+                continue;
+            }
+            for hz in [20_000_000, 100_000_000, 500_000_015] {
+                let (r, all) = run(wide, &|m| (m.plan, m.jump) = (vec![(n, fault)], Some((n, hz))));
+                match plain {
+                    Ok(Some(e)) => assert_eq!((r, all.iter().filter(|c| **c == 0).count()), (Err(e), 1), "{hz} at the command {n}"),
+                    other => assert_eq!(r, other, "{hz} at the command {n}"),
+                }
+            }
+            if matches!(plain, Ok(Some(_))) {
+                ended.push(seen[n - 1]);
+            }
+        }
+    }
+    assert!(anew > 0 && [51, 6, 17].iter().all(|c| ended.contains(c)), "{anew}, {ended:?}");
+    // The clock behind the slow one is asked for and does not settle: the card may have had it. The slow one does each time, so a second try gets as far as to wake the card.
+    for (input, tries) in [(pair, 2), (wide, 1)] {
+        let (r, all) = run(input, &|m| m.clock_hangs_above = Some(400_000));
+        assert_eq!((r, all.iter().filter(|c| **c == 0).count()), (Err(Error::Controller("its clock does not settle")), tries));
     }
 }
 
