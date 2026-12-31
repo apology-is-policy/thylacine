@@ -79,50 +79,22 @@ index ce4af34736..d4a20f6fb1 100644
      int m_fd { -1 };
  #else
 diff --git a/Source/WebCore/Modules/cache/DOMCacheStorage.cpp b/Source/WebCore/Modules/cache/DOMCacheStorage.cpp
-index 25ab906e3a..c9c2687c8e 100644
+index 25ab906e3a..ea71abc8d3 100644
 --- a/Source/WebCore/Modules/cache/DOMCacheStorage.cpp
 +++ b/Source/WebCore/Modules/cache/DOMCacheStorage.cpp
-@@ -185,7 +185,11 @@ private:
- 
- WTF_MAKE_TZONE_ALLOCATED_IMPL(ConnectionStorageLock);
- 
-+#if PLATFORM(THYLACINE)
-+void DOMCacheStorage::retrieveCaches(CompletionHandler<void(std::optional<Exception>&&)>&& callback, ForRemoval forRemoval)
-+#else
- void DOMCacheStorage::retrieveCaches(CompletionHandler<void(std::optional<Exception>&&)>&& callback)
-+#endif
- {
-     RefPtr scriptExecutionContext = this->scriptExecutionContext();
-     auto origin = this->origin();
-@@ -193,8 +197,13 @@ void DOMCacheStorage::retrieveCaches(CompletionHandler<void(std::optional<Except
+@@ -193,7 +193,11 @@ void DOMCacheStorage::retrieveCaches(CompletionHandler<void(std::optional<Except
          callback(convertToExceptionAndLog(scriptExecutionContext.get(), DOMCacheEngine::Error::Stopped));
          return;
      }
 +#if PLATFORM(THYLACINE)
 +    auto retrieveCachesPromise = m_connection->retrieveCaches(*origin, m_updateCounter.value_or(0));
-+    scriptExecutionContext->enqueueTaskWhenSettled(WTF::move(retrieveCachesPromise), TaskSource::DOMManipulation, [this, forRemoval, callback = WTF::move(callback), pendingActivity = makePendingActivity(*this), connectionStorageLock = makeUnique<ConnectionStorageLock>(m_connection.copyRef(), *origin), context = WTF::move(scriptExecutionContext)] (auto&& result) mutable {
 +#else
      auto retrieveCachesPromise = m_connection->retrieveCaches(*origin, m_updateCounter);
-     scriptExecutionContext->enqueueTaskWhenSettled(WTF::move(retrieveCachesPromise), TaskSource::DOMManipulation, [this, callback = WTF::move(callback), pendingActivity = makePendingActivity(*this), connectionStorageLock = makeUnique<ConnectionStorageLock>(m_connection.copyRef(), *origin), context = WTF::move(scriptExecutionContext)] (auto&& result) mutable {
 +#endif
+     scriptExecutionContext->enqueueTaskWhenSettled(WTF::move(retrieveCachesPromise), TaskSource::DOMManipulation, [this, callback = WTF::move(callback), pendingActivity = makePendingActivity(*this), connectionStorageLock = makeUnique<ConnectionStorageLock>(m_connection.copyRef(), *origin), context = WTF::move(scriptExecutionContext)] (auto&& result) mutable {
          if (m_isStopped) {
              callback(DOMCacheEngine::convertToException(DOMCacheEngine::Error::Stopped));
-             return;
-@@ -217,6 +226,13 @@ void DOMCacheStorage::retrieveCaches(CompletionHandler<void(std::optional<Except
-                 return findCacheOrCreate(WTF::move(info), *context);
-             });
-         }
-+#if PLATFORM(THYLACINE)
-+        // The list now owns references. Release its lock before sending
-+        // a removal, even when creating the temporary will fail at once.
-+        // An open keeps the lock through the handoff to its own lock.
-+        if (forRemoval == ForRemoval::Yes)
-+            connectionStorageLock = nullptr;
-+#endif
-         callback(std::nullopt);
-     }, [] (auto&& callback) {
-         callback(makeUnexpected(DOMCacheEngine::Error::Stopped));
-@@ -252,12 +268,14 @@ void DOMCacheStorage::doOpen(const String& name, DOMPromiseDeferred<IDLInterface
+@@ -252,12 +256,14 @@ void DOMCacheStorage::doOpen(const String& name, DOMPromiseDeferred<IDLInterface
          return;
      }
  
@@ -137,7 +109,7 @@ index 25ab906e3a..c9c2687c8e 100644
      auto openPromise = m_connection->open(*origin(), name);
      context->enqueueTaskWhenSettled(WTF::move(openPromise), TaskSource::DOMManipulation, [this, name, promise = WTF::move(promise), pendingActivity = makePendingActivity(*this), connectionStorageLock = makeUnique<ConnectionStorageLock>(m_connection.copyRef(), *origin())] (auto&& result) mutable {
          RefPtr context = scriptExecutionContext();
-@@ -273,6 +291,14 @@ void DOMCacheStorage::doOpen(const String& name, DOMPromiseDeferred<IDLInterface
+@@ -273,12 +279,48 @@ void DOMCacheStorage::doOpen(const String& name, DOMPromiseDeferred<IDLInterface
              logConsolePersistencyError(context.get(), name);
          auto cache = DOMCache::create(*context, String { name }, result.value().identifier, m_connection.copyRef());
          promise.resolve(cache);
@@ -152,28 +124,70 @@ index 25ab906e3a..c9c2687c8e 100644
          m_caches.append(WTF::move(cache));
      });
  }
-@@ -287,7 +313,11 @@ void DOMCacheStorage::remove(const String& name, DOMPromiseDeferred<IDLBoolean>&
-             return;
+ 
+ void DOMCacheStorage::remove(const String& name, DOMPromiseDeferred<IDLBoolean>&& promise)
+ {
++#if PLATFORM(THYLACINE)
++    RefPtr context = scriptExecutionContext();
++    auto clientOrigin = origin();
++    if (!context || !clientOrigin) {
++        queueTaskKeepingObjectAlive(*this, TaskSource::DOMManipulation, [promise = WTF::move(promise)](auto&) mutable {
++            promise.reject(DOMCacheEngine::convertToException(DOMCacheEngine::Error::Stopped));
++        });
++        return;
++    }
++
++    // A deletion needs only the identifier. Taking a listing lock or
++    // building DOMCaches here would keep other concurrent deletions from
++    // reclaiming their records. Always request the complete list.
++    auto list = m_connection->retrieveCaches(*clientOrigin, 0);
++    context->enqueueTaskWhenSettled(WTF::move(list), TaskSource::DOMManipulation, [this, name, promise = WTF::move(promise), pendingActivity = makePendingActivity(*this), context = WTF::move(context)] (auto&& result) mutable {
++        if (m_isStopped || !scriptExecutionContext()) {
++            promise.reject(DOMCacheEngine::convertToException(DOMCacheEngine::Error::Stopped));
++            return;
++        }
++        if (!result) {
++            promise.reject(DOMCacheEngine::convertToExceptionAndLog(context.get(), result.error()));
++            return;
++        }
++        doRemove(name, result.value().infos, WTF::move(promise));
++    }, [] (auto&& callback) {
++        callback(makeUnexpected(DOMCacheEngine::Error::Stopped));
++    });
++#else
+     retrieveCaches([this, name, promise = WTF::move(promise)](std::optional<Exception>&& exception) mutable {
+         if (exception) {
+             queueTaskKeepingObjectAlive(*this, TaskSource::DOMManipulation, [promise = WTF::move(promise), exception = WTF::move(exception.value())](auto&) mutable {
+@@ -288,17 +330,37 @@ void DOMCacheStorage::remove(const String& name, DOMPromiseDeferred<IDLBoolean>&
          }
          doRemove(name, WTF::move(promise));
-+#if PLATFORM(THYLACINE)
-+    }, ForRemoval::Yes);
-+#else
      });
 +#endif
  }
  
++#if PLATFORM(THYLACINE)
++void DOMCacheStorage::doRemove(const String& name, const Vector<DOMCacheEngine::CacheInfo>& infos, DOMPromiseDeferred<IDLBoolean>&& promise)
++#else
  void DOMCacheStorage::doRemove(const String& name, DOMPromiseDeferred<IDLBoolean>&& promise)
-@@ -298,7 +328,17 @@ void DOMCacheStorage::doRemove(const String& name, DOMPromiseDeferred<IDLBoolean
++#endif
+ {
++#if PLATFORM(THYLACINE)
++    auto position = infos.findIf([&](auto& info) { return info.name == name; });
++#else
+     auto position = m_caches.findIf([&](auto& item) { return item->name() == name; });
++#endif
+     if (position == notFound) {
+         promise.resolve(false);
          return;
      }
  
 +#if PLATFORM(THYLACINE)
-+    // Listing names creates DOMCaches and holds references of its own.
-+    // Drop just this one. A script or a match can still hold the cache.
-+    // Even a refused removal must restore the list on the next retrieval.
-+    auto identifier = m_caches[position]->identifier();
-+    m_caches.removeAt(position);
++    // Drop only the page list's own reference to this exact cache. A
++    // script, a match or a replacement with the same name is independent.
++    auto identifier = infos[position].identifier;
++    auto local = m_caches.findIf([&](auto& item) { return item->identifier() == identifier; });
++    if (local != notFound)
++        m_caches.removeAt(local);
 +    m_updateCounter = std::nullopt;
 +    protect(scriptExecutionContext())->enqueueTaskWhenSettled(m_connection->remove(identifier), TaskSource::DOMManipulation, [this, promise = WTF::move(promise), pendingActivity = makePendingActivity(*this)](const auto& result) mutable {
 +#else
@@ -183,19 +197,20 @@ index 25ab906e3a..c9c2687c8e 100644
              promise.reject(DOMCacheEngine::convertToExceptionAndLog(protect(scriptExecutionContext()).get(), result.error()));
          else
 diff --git a/Source/WebCore/Modules/cache/DOMCacheStorage.h b/Source/WebCore/Modules/cache/DOMCacheStorage.h
-index c5e4fc110b..6563911a25 100644
+index c5e4fc110b..a4b4039791 100644
 --- a/Source/WebCore/Modules/cache/DOMCacheStorage.h
 +++ b/Source/WebCore/Modules/cache/DOMCacheStorage.h
-@@ -59,12 +59,21 @@ private:
+@@ -57,14 +57,22 @@ private:
+     void NODELETE stop() final;
+ 
      void doOpen(const String& name, DOMPromiseDeferred<IDLInterface<DOMCache>>&&);
-     void doRemove(const String&, DOMPromiseDeferred<IDLBoolean>&&);
-     void doSequentialMatch(DOMCache::RequestInfo&&, CacheQueryOptions&&, Ref<DeferredPromise>&&);
 +#if PLATFORM(THYLACINE)
-+    enum class ForRemoval : bool { No, Yes };
-+    void retrieveCaches(CompletionHandler<void(std::optional<Exception>&&)>&&, ForRemoval = ForRemoval::No);
++    void doRemove(const String&, const Vector<DOMCacheEngine::CacheInfo>&, DOMPromiseDeferred<IDLBoolean>&&);
 +#else
-     void retrieveCaches(CompletionHandler<void(std::optional<Exception>&&)>&&);
+     void doRemove(const String&, DOMPromiseDeferred<IDLBoolean>&&);
 +#endif
+     void doSequentialMatch(DOMCache::RequestInfo&&, CacheQueryOptions&&, Ref<DeferredPromise>&&);
+     void retrieveCaches(CompletionHandler<void(std::optional<Exception>&&)>&&);
      Ref<DOMCache> findCacheOrCreate(DOMCacheEngine::CacheInfo&&, ScriptExecutionContext&);
      std::optional<ClientOrigin> origin() const;
  
@@ -4647,7 +4662,7 @@ index 8dc4d86d17..0a2a85dc5d 100644
      String m_cacheName;
      String m_path;
 diff --git a/Source/WebKit/NetworkProcess/storage/CacheStorageManager.cpp b/Source/WebKit/NetworkProcess/storage/CacheStorageManager.cpp
-index 7469ede310..803bd8f6d0 100644
+index 7469ede310..e328b4b7cf 100644
 --- a/Source/WebKit/NetworkProcess/storage/CacheStorageManager.cpp
 +++ b/Source/WebKit/NetworkProcess/storage/CacheStorageManager.cpp
 @@ -26,8 +26,23 @@
@@ -4961,7 +4976,7 @@ index 7469ede310..803bd8f6d0 100644
      auto cacheInfos = WTF::map(m_caches, [](const auto& cache) {
          return WebCore::DOMCacheEngine::CacheInfo { cache->identifier(), cache->name() };
      });
-@@ -356,11 +533,243 @@ void CacheStorageManager::allCaches(uint64_t updateCounter, WebCore::DOMCacheEng
+@@ -356,11 +533,247 @@ void CacheStorageManager::allCaches(uint64_t updateCounter, WebCore::DOMCacheEng
      });
      for (Ref cache : borrow(m_caches).get())
          cache->open([callbackAggregator](auto) { });
@@ -5035,7 +5050,11 @@ index 7469ede310..803bd8f6d0 100644
 +            if (index == notFound) {
 +                if (!m_batch.isEmpty())
 +                    break;
-+                m_waitingList.takeFirst().removed(false);
++                auto request = m_waitingList.takeFirst();
++                if (request.connection)
++                    request.removed(false);
++                else
++                    request.fail(Error::Internal);
 +                continue;
 +            }
 +            if (m_batch.containsIf([&](auto& entry) { return entry.removing == next.removing; }))
@@ -5181,8 +5200,8 @@ index 7469ede310..803bd8f6d0 100644
 +    }
 +    if (generation == m_resetGeneration)
 +        scheduleList();
- }
- 
++}
++
 +void CacheStorageManager::initializeNextCacheSize()
 +{
 +    while (!m_pendingSize.second.isEmpty()) {
@@ -5192,8 +5211,8 @@ index 7469ede310..803bd8f6d0 100644
 +        m_pendingSize.second.remove(id);
 +    }
 +    finishInitializingSize();
-+}
-+
+ }
+ 
 +#endif
  void CacheStorageManager::initializeCacheSize(CacheStorageCache& cache)
  {
@@ -5205,7 +5224,7 @@ index 7469ede310..803bd8f6d0 100644
          RefPtr protectedThis = weakThis.get();
          if (!protectedThis)
              return;
-@@ -369,13 +778,53 @@ void CacheStorageManager::initializeCacheSize(CacheStorageCache& cache)
+@@ -369,13 +782,53 @@ void CacheStorageManager::initializeCacheSize(CacheStorageCache& cache)
              return;
  
          protectedThis->m_pendingSize.first += size;
@@ -5259,7 +5278,7 @@ index 7469ede310..803bd8f6d0 100644
      m_size = std::exchange(m_pendingSize.first, 0);
      writeSizeFile(m_path, *m_size);
  
-@@ -395,6 +844,13 @@ void CacheStorageManager::requestSpaceAfterInitializingSize(uint64_t spaceReques
+@@ -395,6 +848,13 @@ void CacheStorageManager::requestSpaceAfterInitializingSize(uint64_t spaceReques
          return;
  
      m_pendingSize = { 0, { } };
@@ -5273,7 +5292,7 @@ index 7469ede310..803bd8f6d0 100644
      auto caches = borrow(m_caches);
      for (Ref cache : caches.get())
          m_pendingSize.second.add(cache->identifier());
-@@ -407,6 +863,7 @@ void CacheStorageManager::requestSpaceAfterInitializingSize(uint64_t spaceReques
+@@ -407,6 +867,7 @@ void CacheStorageManager::requestSpaceAfterInitializingSize(uint64_t spaceReques
  
      for (Ref cache : m_removedCaches.values())
          initializeCacheSize(cache);
@@ -5281,7 +5300,7 @@ index 7469ede310..803bd8f6d0 100644
  }
  
  void CacheStorageManager::requestSpace(uint64_t size, CompletionHandler<void(bool)>&& completionHandler)
-@@ -425,6 +882,16 @@ void CacheStorageManager::sizeIncreased(uint64_t amount)
+@@ -425,6 +886,16 @@ void CacheStorageManager::sizeIncreased(uint64_t amount)
  
  void CacheStorageManager::sizeDecreased(uint64_t amount)
  {
@@ -5298,7 +5317,7 @@ index 7469ede310..803bd8f6d0 100644
      if (!m_size || !amount)
          return;
  
-@@ -432,11 +899,23 @@ void CacheStorageManager::sizeDecreased(uint64_t amount)
+@@ -432,11 +903,23 @@ void CacheStorageManager::sizeDecreased(uint64_t amount)
      writeSizeFile(m_path, *m_size);
  }
  
@@ -5322,7 +5341,7 @@ index 7469ede310..803bd8f6d0 100644
      references.append(connection);
  }
  
-@@ -457,6 +936,9 @@ void CacheStorageManager::dereference(IPC::Connection::UniqueID connection, WebC
+@@ -457,6 +940,9 @@ void CacheStorageManager::dereference(IPC::Connection::UniqueID connection, WebC
      if (!refConnections.isEmpty())
          return;
  
@@ -5332,7 +5351,7 @@ index 7469ede310..803bd8f6d0 100644
      removeUnusedCache(cacheIdentifier);
  }
  
-@@ -466,14 +948,77 @@ void CacheStorageManager::lockStorage(IPC::Connection::UniqueID connection)
+@@ -466,14 +952,82 @@ void CacheStorageManager::lockStorage(IPC::Connection::UniqueID connection)
      m_activeConnections.add(connection);
  }
  
@@ -5375,8 +5394,9 @@ index 7469ede310..803bd8f6d0 100644
  void CacheStorageManager::connectionClosed(IPC::Connection::UniqueID connection)
  {
 +#if PLATFORM(THYLACINE)
-+    // Already dispatched writes can commit. Do not start a disk open
-+    // for a vanished peer, or allow an unsent change to outlive it.
++    // Already dispatched writes can commit. Keep accepted deletions
++    // in order even if the departing page was still waiting for a turn.
++    // Settle their IPC callbacks without starting work for a lost reader.
 +    for (auto& entry : m_batch) {
 +        if (entry.connection == connection)
 +            entry.connection = std::nullopt;
@@ -5384,10 +5404,14 @@ index 7469ede310..803bd8f6d0 100644
 +    Deque<ListRequest> cancelled;
 +    auto list = std::exchange(m_waitingList, { });
 +    for (auto& entry : list) {
-+        if (entry.connection == connection)
-+            cancelled.append(WTF::move(entry));
-+        else
-+            m_waitingList.append(WTF::move(entry));
++        if (entry.connection == connection) {
++            if (!entry.removing) {
++                cancelled.append(WTF::move(entry));
++                continue;
++            }
++            entry.connection = std::nullopt;
++        }
++        m_waitingList.append(WTF::move(entry));
 +    }
 +    for (auto& entry : cancelled)
 +        entry.fail(WebCore::DOMCacheEngine::Error::Internal);
@@ -5410,7 +5434,7 @@ index 7469ede310..803bd8f6d0 100644
      m_activeConnections.remove(connection);
  
      HashSet<WebCore::DOMCacheIdentifier> unusedCacheIdentifiers;
-@@ -489,11 +1034,23 @@ void CacheStorageManager::connectionClosed(IPC::Connection::UniqueID connection)
+@@ -489,11 +1043,23 @@ void CacheStorageManager::connectionClosed(IPC::Connection::UniqueID connection)
  
      for (auto& identifier : unusedCacheIdentifiers)
          m_cacheRefConnections.remove(identifier);
@@ -5434,7 +5458,7 @@ index 7469ede310..803bd8f6d0 100644
          cache->removeAllRecords();
          m_registry->unregisterCache(cacheIdentifier);
          return;
-@@ -507,8 +1064,34 @@ void CacheStorageManager::removeUnusedCache(WebCore::DOMCacheIdentifier cacheIde
+@@ -507,8 +1073,34 @@ void CacheStorageManager::removeUnusedCache(WebCore::DOMCacheIdentifier cacheIde
      }
  }
  
@@ -5469,7 +5493,7 @@ index 7469ede310..803bd8f6d0 100644
      // Cache data is stored on disk.
      if (!m_path.isEmpty())
          return false;
-@@ -518,6 +1101,18 @@ bool CacheStorageManager::hasDataInMemory()
+@@ -518,6 +1110,18 @@ bool CacheStorageManager::hasDataInMemory()
  
  bool CacheStorageManager::isActive()
  {
@@ -5488,7 +5512,7 @@ index 7469ede310..803bd8f6d0 100644
      return !m_cacheRefConnections.isEmpty() || !m_activeConnections.isEmpty();
  }
  
-@@ -546,6 +1141,95 @@ String CacheStorageManager::representationString()
+@@ -546,6 +1150,95 @@ String CacheStorageManager::representationString()
      return builder.toString();
  }
  
@@ -5584,7 +5608,7 @@ index 7469ede310..803bd8f6d0 100644
  static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, WebCore::RetrieveRecordsOptions&& options, bool shouldIterate, CompletionHandler<void(std::optional<WebCore::DOMCacheEngine::CrossThreadRecord>&&)>&& callback)
  {
      if (index >= caches.size()) {
-@@ -554,7 +1238,17 @@ static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, W
+@@ -554,7 +1247,17 @@ static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, W
      }
  
      Ref cache = caches[index];
@@ -5602,7 +5626,7 @@ index 7469ede310..803bd8f6d0 100644
          if (!openResult.has_value()) {
              if (!shouldIterate) {
                  callback({ });
-@@ -573,6 +1267,10 @@ static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, W
+@@ -573,6 +1276,10 @@ static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, W
                      callback({ });
                      return;
                  }
@@ -5613,7 +5637,7 @@ index 7469ede310..803bd8f6d0 100644
                  callback(WTF::move(result.value()[0]));
              });
              return;
-@@ -583,6 +1281,30 @@ static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, W
+@@ -583,6 +1290,30 @@ static void queryCaches(Vector<Ref<CacheStorageCache>>&& caches, size_t index, W
  
  void CacheStorageManager::query(WebCore::RetrieveRecordsOptions&& options, String&& cacheName, CompletionHandler<void(std::optional<WebCore::DOMCacheEngine::CrossThreadRecord>&&)>&& callback)
  {

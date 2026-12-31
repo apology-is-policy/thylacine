@@ -42,7 +42,7 @@ static bool planted(int number)
 #endif
 '''
 B=U+'WebBackForwardList.cpp'; V=U+'ProvisionalPageProxy.cpp'; PO=U+'WebProcessPool.cpp'; I='Source/WebKit/Shared/WebBackForwardListItem.cpp'; R=U+'thylacine/LocalFileReader.cpp'; NC=N+'NetworkConnectionToWebProcess.cpp'; SM=N+'storage/NetworkStorageManager.cpp'; W=U+'WebPageProxy.cpp'; L=N+'NetworkResourceLoader.cpp'
-CC=N+'storage/CacheStorageCache.cpp'; CM=N+'storage/CacheStorageManager.cpp'; CR=N+'storage/CacheStorageRegistry.cpp'; DS=N+'storage/CacheStorageDiskStore.cpp'; WC='Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.cpp'
+CC=N+'storage/CacheStorageCache.cpp'; CM=N+'storage/CacheStorageManager.cpp'; CR=N+'storage/CacheStorageRegistry.cpp'; DS=N+'storage/CacheStorageDiskStore.cpp'; WC='Source/WebKit/WebProcess/Cache/WebCacheStorageConnection.cpp'; DO='Source/WebCore/Modules/cache/DOMCacheStorage.cpp'
 WD=U+'WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp'
 # number, deed, what, file, old, new
 F=[
@@ -359,6 +359,8 @@ F=[
  (177,'walk:clears-removed','the list goes with the last name, and a clearing passes the site by',CM,'            else if (::rename(source.data(), destination.data()))\n                error = errno;\n','            else if (::rename(source.data(), destination.data()))\n                error = errno;\n            else if (planted(177) && m_batch.first().removing && m_batch.size() == m_caches.size())\n                ::unlink(destination.data());\n'),
  (190,'walk:removes-when-full','without room for the list nothing can be removed',CM,'    if (removing && !retry && (error == ENOSPC || error == EDQUOT || error == EFBIG) &&','    if (!planted(190) && removing && !retry && (planted(195) || error == ENOSPC || error == EDQUOT || error == EFBIG) &&'),
  (190,'walk:removes-together','without room for the list nothing can be removed',None,None,None),
+ (197,'walk:removes-together','a page that removes a name holds the other ones',DO,'        doRemove(name, result.value().infos, WTF::move(promise));\n','        if (planted(197) && m_updateCounter != result.value().updateCounter) {\n            m_updateCounter = result.value().updateCounter;\n            m_caches = WTF::map(result.value().infos, [&](auto& info) {\n                return findCacheOrCreate(DOMCacheEngine::CacheInfo { info.identifier, info.name }, *context);\n            });\n        }\n        doRemove(name, result.value().infos, WTF::move(promise));\n'),
+ (198,'walk:removes-on-leaving','what a page asked for goes with the page',CM,'            if (!entry.removing) {\n                cancelled.append(','            if (!entry.removing || planted(198)) {\n                cancelled.append('),
  (195,'walk:removes-on-error','whatever goes wrong, the cache is emptied',None,None,None),
  (196,'walk:removes-while-held','a cache that a page holds is emptied',CM,'            if (hasReferences(cache.identifier()) || cache.isBusy())\n','            if ((hasReferences(cache.identifier()) && !planted(196)) || cache.isBusy())\n'),
  (191,'walk:names-on-the-way','a name is shown before the list on the disk has it',CM,'    if (m_runningList)\n        return queueListRequest({ connection, { }, std::nullopt, { }, { }, WTF::move(callback), nullptr });\n','    if (m_runningList && !planted(191))\n        return queueListRequest({ connection, { }, std::nullopt, { }, { }, WTF::move(callback), nullptr });\n'),
@@ -431,7 +433,7 @@ READS={
  '171 walk:clears-while-reading':r'^[0-7] of mine|^\.\.\. \| http://localhost',
  '172 walk:clears-while-reading':r'^\.\.\. \| web/w\.html',
  '167 walk:forgets-body':r'^[0-9]+ separate bodies remain',
- '190 walk:removes-when-full':r'^TypeError, large small ', '190 walk:removes-together':r'^TypeError ', '195 walk:removes-on-error':r'^TypeError, one two, nothing two ', '196 walk:removes-while-held':r'^(true|TypeError), [01] left, has nothing ',
+ '190 walk:removes-when-full':r'^TypeError, large small ', '190 walk:removes-together':r'^TypeError ', '197 walk:removes-together':r'^[a-zA-Z ]*TypeError', '198 walk:removes-on-leaving':r'^old slowly ', '195 walk:removes-on-error':r'^TypeError, one two, nothing two ', '196 walk:removes-while-held':r'^(true|TypeError), [01] left, has nothing ',
  '191 walk:names-on-the-way':r'^first \|', '192 walk:clears-while-writing':r'^(TypeError|still) \|', '193 walk:clears-while-writing':r'^cleared, early next ', '194 walk:names-beside':r'^kept late ',
  '169 walk:reads-after-crash':r'^mine late|^\.\.\. \| web/v\.html',
  '127 walk:loads-ahead':r', asked 2 \| web/ahead\.html', '186 walk:loads-ahead-busy':r', asked 2 \| web/ahead\.html',

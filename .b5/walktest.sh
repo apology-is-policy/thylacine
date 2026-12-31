@@ -1205,10 +1205,10 @@ STEPS
 # The same with four caches that all go at once, as a worker tidies up after an update.
 run removes-together <<STEPS
 open=$web/w.html => w - - | web/w.html | - | 1/1
-js=document.title='...'; (async () => { for(const name of ['a','b','c','d']) await (await caches.open(name+' '+'n'.repeat(300000))).put('/word',new Response(new Uint8Array(6<<20))); document.title='four saved'; })().catch(e=>{document.title=e.name;}) => four saved | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const names=['a','b','c','d'].map(n=>n+'?slow=300 '+'n'.repeat(300000)); for(const name of names) await (await caches.open(name)).put('/word',new Response(new Uint8Array(6<<20))); document.title='four saved'; })().catch(e=>{document.title=e.name;}) => four saved | web/w.html | - | 1/1
 anew => w - - | web/w.html | - | 1/1
 fill= => w - - | web/w.html | - | 1/1 (the disk is full)
-js=document.title='...'; (async () => { const answers=await Promise.all(['a','b','c','d'].map(n=>caches.delete(n+' '+'n'.repeat(300000)).catch(e=>e.name))); document.title=answers.join(' ')+', '+(await caches.keys()).length+' left'; })().catch(e=>{document.title=e.name;}) => true true true true, 0 left | web/w.html | - | 1/1
+js=document.title='...'; (async () => { const names=['a','b','c','d'].map(n=>n+'?slow=300 '+'n'.repeat(300000)), answers=await Promise.all(names.map(n=>caches.delete(n).catch(e=>e.name))); document.title=answers.join(' ')+', '+(await caches.keys()).length+' left'; })().catch(e=>{document.title=e.name;}) => true true true true, 0 left | web/w.html | - | 1/1
 STEPS
 # A page still holds the cache: it is refused, and the page has what it had. With room again the name goes, and the page can still read.
 run removes-while-held <<STEPS
@@ -1225,6 +1225,15 @@ open=$web/w.html => w - - | web/w.html | - | 1/1
 js=document.title='...'; (async () => { for(const name of ['one','two']) await (await caches.open(name)).put('/word',new Response(name.repeat(40000))); document.title='two saved'; })().catch(e=>{document.title=e.name;}) => two saved | web/w.html | - | 1/1
 anew => w - - | web/w.html | - | 1/1
 js=document.title='...'; (async () => { const say=x=>fetch('/signal?removes-on-error-'+x), hear=async x=>{ if(await (await fetch('/wait-signal?removes-on-error-'+x)).text()!=='heard') throw Error(); }; await say('saved'); await hear('shut'); const answer=await caches.delete('one').catch(e=>e.name); await say('tried'); await hear('ready'); const read=async n=>{ const r=await (await caches.open(n)).match('/word'); return r ? (await r.text()).slice(0,3) : 'nothing'; }; document.title=answer+', '+(await caches.keys()).join(' ')+', '+await read('one')+' '+await read('two'); })().catch(e=>{document.title=e.name;}) => TypeError, one two, one two | web/w.html | - | 1/1
+STEPS
+# A page asks for a removal while another list is being written, and its process ends: what has arrived is done.
+run removes-on-leaving <<STEPS
+open=$web/w.html => w - - | web/w.html | - | 1/1
+js=document.title='...'; caches.open('old').then(()=>{document.title='old there';},e=>{document.title=e.name;}) => old there | web/w.html | - | 1/1
+js=document.title='...'; caches.open('slowly?slow=2500'); caches.delete('old'); setTimeout(()=>{document.title='sent';},800) => sent | web/w.html | - | 1/1
+crash => ~.* \(the page's process ended\)
+open=$web/v.html => v - - | web/v.html | - | 2/2
+js=document.title='...'; (async () => { document.title=(await caches.keys()).map(n=>n.split('?')[0]).join(' '); })().catch(e=>{document.title=e.name;}) => slowly | web/v.html | - | 2/2
 STEPS
 # One tab opens a new name and its list takes long to write (?slow= in a name, in an engine that plant.py has been over). As soon as another tab is shown the name, the network's
 # process ends: the name is there in the next one.
