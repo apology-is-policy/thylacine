@@ -662,7 +662,7 @@ ALL = [(name, [(kind, faults)], want) for name, kind, faults, want in CASES] + C
 # What is spoilt with --mutants beside each `raise Fault` alone: the text, what stands there then.
 FAULTS = [
     # the long read
-    ("        if came < n: raise", "        if came < 0: raise"), ("came = given(c) - before", "came = given(c)"), ("before = given(c); ", "before = 0; "), ("if came < n:", "if came < n - 512:"), ("if has != had:", "if False:"), ("cat /goroot/bin/* |", "cat /bin/* |"),
+    ("        if came < n: raise", "        if came < 0: raise"), ("given(c) - before, pages(c)", "given(c), pages(c)"), ("= pages(c), given(c); got", "= pages(c), 0; got"), ("if came < n:", "if came < n - 512:"), ("if has != had:", "if False:"), ("cat /goroot/bin/* |", "cat /bin/* |"),
     ('if kind in ("first", "last") else []', "if True else []"), ('size 0x([0-9a-f]+)"', 'size 0x()"'),
     # the bounds
     ('"no answer comes", 5)', '"no answer comes", 7)'), ('"the slot is switched", 1)', '"the slot is switched", 4)'), ('"it stands still", 11)', '"it stands still", 14)'), ('"killed": (None, 2)', '"killed": (None, 4)'), ('"panel": (None, 5)', '"panel": (None, 22)'), ('"panel-stuck": (None, 5)', '"panel-stuck": (None, 22)'),
