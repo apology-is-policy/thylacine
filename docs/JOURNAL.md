@@ -23,6 +23,24 @@ needed the operator.
 
 ---
 
+## 2026-12-31 -- aux: a kernel test counts its own pages, and a search in vain rests
+
+**Three red tests that nobody had broken.** The kernel's suite on GitHub showed three new reds over a branch that had changed tests only. Each said that the pool was not as it had been. The list of bugs had a name for it, "somebody else moves the pool", and that was no cause. The kernel was made to print who moved it: whoever runs next on a CPU on which a thread of a program has ended gives that thread's five pages back, and in these three tests that was the thread that tells of memory pressure, every time.
+
+**A test's own count.** `test_pool_own()` follows the steps of the test's thread, of the threads that say they work for it, and the pages of the threads that one of these made, whoever frees them. 81 tests ask it now.
+
+**What the first conversion got wrong.** Some of these tests fill the pool, and computed what is free in it from their own count. It took a version that leaves a page behind at each look to see it: every test that compares has to be red there, and six were green. What is free is the whole machine's figure, and has a function of its own.
+
+**What the reading of the results got wrong.** An artificial noise of one page had left ten tests red, and all ten were filed as red by design. Three of them were not. The pool and the ledger are returned a moment apart, so a test that reads the two once can catch them between. And the tool that lists new reds took a test for red whose first line was not its verdict; one of the three was hidden by that. The tool reads whole tests now, all runs were judged again, and a version in which five pages come and go at every fourth look turns the old tests red and none of the new ones. One that keeps a page back is still seen.
+
+**A bound in each call is none on how often it comes.** For a block of up to 2 MiB the kernel takes idle memory from everybody, 32 MiB a call at most. Where no such block can be made, a program that asked every 10 ms kept another one's file out of the cache for good, for 1 % of a CPU. The operator voted a rest behind each search in vain, from 100 ms to a minute, that a find ends.
+
+**The room before the block.** The search was not the only place that took others' cache. The pool makes room before the block is looked for, and that was found twice: for a program's block while this was built, for a GPU buffer by round EEEEE. Both ask first whether the block is there.
+
+**A cure that was tried and not taken.** The round found that a program with two threads can end the rest by giving back a block of its own, and proposed to keep the count. With real threads that changed nothing (1.88 million pages read again in four seconds, 1.73 without it), since every search finds that block. Ordinary memory within the program's limit does more (3.03 million). So the rule stayed as voted, and the limit is written down.
+
+**Names, and grep.** halcyon, newns and viv were the last programs that said a name of the command line as it came. Round CCCCC found two texts of halcyon's that the reading had missed, and that no test would have noticed the loss of a guard. `grep -q` came out of our own scenarios: they had been written with it, and our grep did not know it.
+
 ## 2026-12-31 -- main: a union goes whole, and a confined child is born in its root
 
 **What asked for it.** The browser starts a page's process so that it can name nothing but the fonts. On the device such a page found no font. `/lib/font` is two directories joined into one, the pool's in front and the system disk's behind it, and a mount of that name took the first alone. The network's process lost the certificates in the same way. Both directories could be listed, so the probe that only listed them had been green.
