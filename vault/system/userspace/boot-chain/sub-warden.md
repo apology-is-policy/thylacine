@@ -78,6 +78,8 @@ the record through EOF against the resolved controller and require READY.
 Request `pool-record=3` only with the simulated provider. Select
 `Contract::Pool` before reading the pipe and accept only the two EMC2
 arguments from [[sub-emc1]], with `notice=3` attached on a distinct pipe.
+`owner_pool` requires both QEMU markers and a scenario before requesting
+EMC2. The scenario reader runs before the first simulated answer.
 EMC1 always yields all three read-only arguments. Neither record can
 choose the contract. Watch the owner during
 the probe and demand a fresh SAME with the keeper and server still live.

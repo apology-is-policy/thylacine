@@ -284,8 +284,9 @@ does not bound each physical period. A change between observations, a transient
 short pulse and a stopped clock remain outside this check. Physical writes remain
 disabled. Before enabling them, establish slot and clock behaviour through
 identification and transfers, check deadlines at the slowest rate and repeat
-the withdrawal and recovery trials in section 12. This change leaves both
-Start 2 paths on the four-tag query and EMC1.
+the withdrawal and recovery trials in section 12. The owner-backed Start 2
+comparisons retain the four-tag query and EMC1. The fixed-clock QEMU reader
+continues to bypass the owner.
 
 **The voltage.** Anything but a selector that is an output, not inverted, and low is refused, and so is every answer that is not whole. A low selector says
 where the switch stands now and nothing about the card. That the firmware has just read the kernel from it speaks for 3.3 V, and is written down as an

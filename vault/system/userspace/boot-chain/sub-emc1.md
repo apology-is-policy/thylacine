@@ -29,9 +29,11 @@ mailbox transport and of [[sub-cardfs]].
 The owner passes a CPU-owned copy of a completed property transaction.
 A high selector means 1.8 V and is reportable. Only a low selector,
 an independently reset and settled 3.3 V slot, and a clock held within
-the exact 71 to 140 MHz profile admit a record. The caller must establish
-those guarantees for the lifetime of the card. Neither a sample nor a
-successful decode can do it.
+the exact 71 to 140 MHz profile admit an EMC1 record. The caller must
+establish those guarantees for the lifetime of the card. For EMC2 the
+same interval applies at identification and at each measurement. The
+transfer ceiling has its own field. Neither a sample nor a successful
+decode can establish the physical bounds.
 
 The four ASCII bytes EMC1 precede the little-endian 32-bit physical
 controller address, upper input rate and millivolts. Both ends compare
