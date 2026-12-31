@@ -1878,11 +1878,44 @@ sources at `a3ebb896c` remain unchanged through `c521699e5`.
 | Guest log checker at `b6a9c60b8` | 306 cases passed and 233 planted faults caught |
 | Card at `c521699e5` | 80 tests passed and 377 planted faults caught. Three malformed-rate faults had escaped because the writable profile rejected unequal rates first. The corrected test asks as a reader and requires the parsing error. |
 
-Pending at this checkpoint are `late`, `high`, `killed` and `last` on
-a disposable copy of the emulated card with EMC2. The earlier four
-starts on the old contract cannot substitute. The guest firmware
-always supplies 500 MHz. The changing-maximum cases run on the host.
-No physical write profile is enabled.
+### Writable EMC2 guest chain, 31 December 2026
+
+Leda ran QEMU 10.0.11 on the Linux Pi from 13:27 to 13:39 UTC
+(Yap 2292). All four starts passed on one disposable emulated card.
+The final log names `late high killed` in order. The checker records
+the three writing cases in `chain.json` and leaves `last` out by design.
+
+| Case | Guest time | Observation | Blocks verified after boot |
+|---|---:|---|---:|
+| `late` | 137 s | READY at 3.4 s. Writes continued during the trusted panel. | 44,229 |
+| `high` | 155 s | Last observed write 4.1 s before simulated selector change. | 44,499 |
+| `killed` | 166 s | Last observed write 1.9 s before Warden's death. | 44,770 |
+| `last` | 106 s | Recovered 58, 43 and 44 lines in each pair of streams. Required 58, 40 and 39. | 44,770 |
+
+Both withdrawal logs show cardfs and board-owner gone at the first
+process check about 3.2 s after the fault and again about 20 s after
+it. Both clean shutdowns reported no retries. The last guest found
+7, 4 and 4 whole large files, meeting each required count. Some
+recently announced writes were outside the persistence guarantee.
+
+The host pool checker first stopped after `late` because the frozen
+tree lacked `build/host-stratum/CMakeCache.txt`. Leda checked the saved
+pool separately and continued the chain. I compared the first and final
+copies of the `late` console log byte for byte. All four completed scrub
+reports show zero failures and repairs. Each file walk read 1,123 files.
+
+I reviewed the retained logs and matched the archive and both scripts
+to the reported SHA-256 values (prefixes `9bd2e44be0e0`, `5d51e87852f3`
+for the judge and `5b86b6849bbb` for the starter). The four logs report
+the same kernel `d3fbaec4fa68`. The Warden, owner and cardfs members
+match the three supplied binaries byte for byte. Each startup shows
+the pool request, supported maximum, four-line 50,000 kHz ceiling and
+CMD6 result `8003` once in order before READY.
+
+The simulated mailbox reports a measured 100 MHz and a supported
+maximum of 500 MHz. The 800 MHz contract ceiling determines transfer
+divisors. These runs do not exercise a changing input clock. The
+changing-maximum cases run on the host. Physical writes remain disabled.
 
 ### Earlier verification
 
