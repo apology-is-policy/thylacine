@@ -8,6 +8,7 @@ use sdhci::{Input, Regs};
 
 use crate::card::OnCard;
 use crate::{Disks, Hangup, Server, MOST};
+use ninep::P9_TCLUNK;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Told {
@@ -44,6 +45,8 @@ pub trait Line {
     /// Waits for some. 0 when there will be no more.
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()>;
     fn write(&mut self, buf: &[u8]) -> Result<usize, ()>;
+    /// Whether the client has closed it. What it sent before may still have to be read.
+    fn over(&mut self) -> bool;
 }
 
 /// Why there is nobody to serve any more.
@@ -58,8 +61,14 @@ pub enum End {
 
 /// Answers the client until it goes, one request after the other. `after` is called when an answer is out, for what
 /// is to be said about it.
+///
+/// The kernel sends the Tclunk of a file that is closed without waiting for the answer, and may take the line down behind
+/// it. What it sent before still comes, and then the end. So behind a line that is closed the good answer to a clunk is
+/// one that nobody waits for, and nothing but more of these may follow. All else that nobody hears is a fault.
 pub fn talk<D: Disks>(server: &mut Server<D>, line: &mut impl Line, asked: &mut [u8; MOST], answer: &mut [u8; MOST], mut after: impl FnMut(&mut D)) -> End {
-    let mut have = 0;
+    const CLUNK: usize = 11;
+    const UNHEARD: End = End::Broken("the client does not take its answer");
+    let (mut have, mut closed) = (0, false);
     loop {
         // There is room: a message that is not whole is shorter than the longest.
         match line.read(&mut asked[have..]) {
@@ -75,15 +84,25 @@ pub fn talk<D: Disks>(server: &mut Server<D>, line: &mut impl Line, asked: &mut 
                 Ok(_) => break,
                 Err(Hangup(why)) => return End::Broken(why),
             };
+            // As the kernel makes it: the parser takes a byte more.
+            let farewell = size == CLUNK && asked[at + 4] == P9_TCLUNK;
+            if closed && !farewell {
+                return UNHEARD;
+            }
             let mut left = match server.answer(&asked[at..at + size], answer) {
                 Ok(n) => &answer[..n],
                 Err(Hangup(why)) => return End::Broken(why),
             };
-            while !left.is_empty() {
+            let done = farewell && left[4] == P9_TCLUNK + 1;
+            while !left.is_empty() && !closed {
                 match line.write(left) {
                     Ok(n) if n > 0 => left = &left[n.min(left.len())..],
-                    _ => return End::Broken("the client does not take its answer"),
+                    _ if done && line.over() => closed = true,
+                    _ => return UNHEARD,
                 }
+            }
+            if closed && !done {
+                return UNHEARD;
             }
             after(server.disks());
             if server.disks().gone() {
@@ -213,7 +232,7 @@ pub fn behind<R: Regs>(disks: &mut OnCard<R>, pen: &mut Pen) -> bool {
 pub fn last<R: Regs>(served: Result<End, i64>, disks: &OnCard<R>, pen: Pen) -> bool {
     match &served {
         Ok(End::Closed | End::Gone) => disks.at_the_end(|what| pen.end(what)),
-        Ok(End::Broken(why)) => pen.end(format_args!("{why}; both disks are gone until the machine starts again")),
+        Ok(End::Broken(why)) => disks.at_the_end(|card| pen.end(format_args!("{why}; both disks are gone until the machine starts again; {card}"))),
         Err(h) => pen.end(format_args!("nobody can be waited for: {h}")),
     }
     served == Ok(End::Closed)
