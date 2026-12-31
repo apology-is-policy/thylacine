@@ -289,6 +289,10 @@ void capacity_pool_behind_a_look_for_test(void (*then)(void));
 // they added to what is taken.
 struct pool_steps { s32 charged, spare, least, most; };
 struct pool_steps capacity_pool_own_steps_for_test(void);
+// Whether the calling thread works for that one, from here on if it asks to; and what those that do have
+// charged. Theirs are neither its own steps nor another's.
+bool capacity_pool_helps_for_test(bool from_here_on);
+s32  capacity_pool_helped_for_test(void);
 // What the word of the two counts is once `npages` have come back, and were spare if it says so.
 u64 pool_word_less(u64 word, u32 npages, bool spare);
 void capacity_reclaim_restore_for_test(void);

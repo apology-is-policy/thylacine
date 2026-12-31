@@ -142,8 +142,18 @@ static void pool_looked_at(void) {
 }
 // While one thread has the pool to itself: how often another moved one of its counts, whether
 // somebody searched when the last charge of its own landed, and what its own steps add to the counts.
-static struct { struct Thread *who; u32 beside; struct pool_steps own; bool searching; } g_alone;
+#define POOL_HELPERS 4u
+static struct {
+    struct Thread *who, *with[POOL_HELPERS];
+    u32 beside, nwith;
+    s32 helped;
+    struct pool_steps own;
+    bool searching;
+} g_alone;
 void capacity_pool_alone_for_test(bool on) {
+    __atomic_store_n(&g_alone.nwith, 0u, __ATOMIC_RELEASE);
+    for (u32 i = 0; i < POOL_HELPERS; i++) __atomic_store_n(&g_alone.with[i], NULL, __ATOMIC_RELEASE);
+    g_alone.helped = 0;
     g_alone.beside = 0;
     g_alone.searching = false;
     g_alone.own.charged = g_alone.own.spare = g_alone.own.least = g_alone.own.most = 0;
@@ -152,11 +162,23 @@ void capacity_pool_alone_for_test(bool on) {
 u32 capacity_pool_beside_for_test(void) { return __atomic_load_n(&g_alone.beside, __ATOMIC_ACQUIRE); }
 bool capacity_pool_had_in_search_for_test(void) { return g_alone.searching; }
 struct pool_steps capacity_pool_own_steps_for_test(void) { return g_alone.own; }
+s32 capacity_pool_helped_for_test(void) { return __atomic_load_n(&g_alone.helped, __ATOMIC_ACQUIRE); }
+bool capacity_pool_helps_for_test(bool from_here_on) {
+    for (u32 i = 0; i < POOL_HELPERS; i++)
+        if (__atomic_load_n(&g_alone.with[i], __ATOMIC_ACQUIRE) == current_thread()) return true;
+    if (!from_here_on || !__atomic_load_n(&g_alone.who, __ATOMIC_ACQUIRE)) return false;
+    const u32 i = __atomic_fetch_add(&g_alone.nwith, 1u, __ATOMIC_ACQ_REL);
+    if (i < POOL_HELPERS) __atomic_store_n(&g_alone.with[i], current_thread(), __ATOMIC_RELEASE);
+    return i < POOL_HELPERS;
+}
 static void pool_moved(u64 was, u64 now, bool charged) {
     const struct Thread *who = __atomic_load_n(&g_alone.who, __ATOMIC_ACQUIRE);
     if (!who) return;
     if (who != current_thread()) {
-        __atomic_fetch_add(&g_alone.beside, 1u, __ATOMIC_ACQ_REL);
+        if (capacity_pool_helps_for_test(false))
+            __atomic_fetch_add(&g_alone.helped, (s32)((u32)now - (u32)was), __ATOMIC_ACQ_REL);
+        else
+            __atomic_fetch_add(&g_alone.beside, 1u, __ATOMIC_ACQ_REL);
         return;
     }
     // By this step alone: what the whole pool has is moved by others too, seen in `beside` only later.

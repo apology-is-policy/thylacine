@@ -82,7 +82,10 @@ table lists it as a trigger surface in its own right.
   `_unpark_for_test` shrink it for a witness, and the runner releases whatever a
   test left parked after every test (`capacity_pool_unpark_all_for_test`),
   reddening a test that passed while leaking it -- a failing assertion in a
-  parking test otherwise left the pool full for the rest of the boot. `capacity_set_reclaim(fn)`
+  parking test otherwise left the pool full for the rest of the boot. A test whose own
+  thread does all the work compares by `test_pool_own()` (kernel/test/test.c), the total at
+  its first call and that thread's own steps since (`capacity_pool_own_steps_for_test`): the
+  whole total also moves by what another CPU does. `capacity_set_reclaim(fn)`
   registers one more reclaim step the allocator tries before refusing, in the order
   of the calls and one at a time, the next only when the one before has nothing (the Image cache's
   `image_cache_reclaim`, at most 256 pages a step, then the Larder's
