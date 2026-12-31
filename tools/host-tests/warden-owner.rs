@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 const KEY: i32 = 90;
 const OWNER: i32 = 91;
 const SERVER: i32 = 92;
+const POOL_RECORD: &[u8] = b"EMC2\x00\x00\x34\xfe\x00\x08\xaf\x2f\x00\x65\xcd\x1d";
 const RECORD: &[u8] = b"EMC1\x00\x00\x34\xfe\x00\x3b\x58\x08\xe4\x0c\x00\x00";
 
 #[derive(Default)]
@@ -342,10 +343,16 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
                 assert_eq!(r.launches, [KEY]);
                 assert!(cmd.input && !r.writer_closed);
                 assert_eq!(cmd.inherited, [9]);
-                assert_eq!(cmd.args[1], "record=3");
+                assert_eq!(cmd.args[1], if pool() { "pool-record=3" } else { "record=3" });
+                let record = match mode() {
+                    "board-pool-legacy" => RECORD,
+                    "board-read-pool" => POOL_RECORD,
+                    _ if pool() => POOL_RECORD,
+                    _ => RECORD,
+                };
                 child.stdin = Some(File(vec![5]));
                 let stream = r.pipes.entry(8).or_default();
-                for data in [&RECORD[..r.split], &RECORD[r.split..]] {
+                for data in [&record[..r.split], &record[r.split..]] {
                     if !data.is_empty() {
                         stream.push_back(data.to_vec());
                     }
@@ -406,6 +413,7 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
             let tail: Vec<_> = cmd.args[1..].iter().map(|s| Some(s.as_str())).collect();
             let cardfs::boot::Told { input, read_only: ro, notice } = cardfs::boot::told(&tail).unwrap();
             assert_eq!(notice, pool());
+            assert_eq!(input.never_above, if pool() { 800_000_000 } else { input.most });
             assert_eq!((input.least, input.most, ro), rate);
             child.pid = SERVER;
             child.stdout = Some(File(vec![7]));
@@ -644,6 +652,7 @@ fn require_exact_record_and_live_owner() {
         "board-extra",
         "board-junk",
         "board-bad-ceiling",
+        "board-read-pool",
         "board-short",
         "board-stale",
         "board-early-same",
@@ -1504,9 +1513,12 @@ fn pool_startup_unwinds_in_reverse() {
         assert!(!r.published && r.requests == 0, "{case}");
         assert_eq!(r.stops, stopped, "{case}");
     }
-    let r = run_pool("board-pool-record");
-    assert_eq!(r.launches, [KEY, OWNER]);
-    assert_eq!(r.stops, [OWNER, KEY]);
+    for case in ["board-pool-record", "board-pool-legacy"] {
+        let r = run_pool(case);
+        assert_eq!(r.launches, [KEY, OWNER]);
+        assert_eq!(r.stops, [OWNER, KEY]);
+        assert!(!r.published);
+    }
     for case in ["board-pool-probe", "board-pool-before", "board-pool-worker",
                  "board-pool-check", "board-pool-expired", "board-pool-publish", "board-pool-close"] {
         let r = run_pool(case);

@@ -38,6 +38,12 @@ def tree(out):
 # Each mutant must build and fail the named test. A syntax error, timeout
 # or unrelated test failure is not evidence that the regression was caught.
 MUTANTS = [
+    ('pool-old-clock', 'let words = [String::from(hz), String::from(mv)];',
+     'let words = [String::from("emmc2-hz=71000000-140000000"), String::from(mv)];',
+     'owner::pool_startup_unwinds_in_reverse'),
+    ('pool-accepts-read', 'record_bytes.finish_pool(*base).ok_or("invalid EMC2")?',
+     'record_bytes.finish(*base).map(|[h, v, _]| [h, v]).ok_or("invalid EMC2")?',
+     'owner::pool_startup_unwinds_in_reverse'),
     ('pool-unordered-clock', 'use libthyla_rs::time::ordered_monotonic_ns;',
      'use libthyla_rs::time::monotonic_ns as ordered_monotonic_ns;',
      'owner::pool_checks_adjacent_counter_samples'),

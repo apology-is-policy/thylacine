@@ -35,6 +35,7 @@ KILLED = b"joey: DAEMON EXITED: warden pid=7 signal=9\r\n"
 TOOK = b"board-owner: the firmware took %d ms for an answer, longer than for any before\r\n"
 ASKED = b"".join(b"board-owner: %s: 00030001 answered 80000008: 0000000c 00000001\r\n" % w
                  for w in (b"the clock's state", b"its measured rate", b"the selector's pin", b"its level"))
+ASKED += b"board-owner: its supported maximum: 00030004 answered 80000008: 0000000c 1dcd6500\r\n"
 PS = (b"PID PPID NAME STATE\r\n1    0    joey    ALIVE    5    36\r\n12    7    cardfs    ALIVE    3    172\r\n13    7    board-owner    ALIVE    2    30\r\n"
       b"17    1    card-notice    ALIVE    1    12\r\n7    1    warden    ALIVE    2    90\r\n")
 ENDED = b"warden: %s pid=%d exited code=Some(1) signal=None (not restarted)\r\n"

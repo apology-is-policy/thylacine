@@ -100,7 +100,7 @@ place before it starts the pool's server. One key for both places is refused too
   that it is ready and has no error. So nothing that was answered is still on its way, and after the last answer the power may go.
 - A card may have a cache of its own (SD 6.0, eMMC). It is off until a host turns it on, and we do not. So a Tfsync has nothing to flush. It asks for the card's
   status and answers with that. But the slot keeps its power when the machine starts anew, and Linux turns the cache on, so it may be on when we come. A card that has the registers for it (CMD48,
-  function code 2, byte 260) is therefore asked at the start, and one whose cache is on is not taken: the machine has to be switched off and on, and says so. One that says that it has those registers and does not
+  function code 2, byte 260) is therefore asked at the start, and one whose cache is on is not taken: its power has to go, so it has to be taken out, and the machine says so. One that says that it has those registers and does not
   give them may have it on, and is not taken either; Linux does the same.
 - What the card really does with its promise cannot be seen from here. Some cards lie. That wants power cuts on a card that may be lost (section 8).
 - Writes are not ordered between two flushes, and Stratum does not count on it. A flush speaks for every write that was answered before it was asked for; the server does one thing after the other,
@@ -156,6 +156,10 @@ The CM4's `brcm,bcm2711-emmc2` is an SDHCI controller of version 3 with peculiar
   the mailbox are not the server's. It changes none of them. For identification 200 to 400 kHz: at 100 kHz this chip can hang.
 - 3.3 V only, no switch to 1.8 V (CMD11) and no UHS modes. The slot's power cannot be cut here, so a card that has been switched stays at 1.8 V until the machine is
   without power. The board's service reads the voltage line too. If it says 1.8 V, or its state cannot be known, the server does not start, and the machine says that it needs a cold start. A rate below 200 kHz or above what the divider can bring down is refused before anything is written to the controller.
+- The card is asked as well (2026-12-31, reviewed with Astra). Its answer to CMD6 lists its bus modes in function group 1 (bits 415 to 400; SD Physical Layer Simplified 9.00, 4.3.10). SDR50, SDR104 and DDR50 stand there while its signals are at 1.8 V and not at 3.3 V; Linux finds a card
+  that kept its 1.8 V over a restart in the same way (`mmc_sd_card_using_v18`). So the driver asks right behind CMD7, with the slow clock, over one line and before a sector is read, in each of its two tries. Only 0x8001 and 0x8003 are good, and always the same one. Anything else, or no answer, ends
+  the start without another try, and the sentence says to take the card out, for a restart does not cut its power. The price: one spoiled answer at this place costs a good card its start, where one at any other place is made good by the second try. Whatever a start fails with, the card has no clock behind it, also when it never came to the question. (A controller that is not driven here, or hangs in its reset, is left as it is.) What it is worth: a card that names none of these modes is not at 1.8 V now, by its own word, so nobody has switched it since its power came. It is no measurement. And it comes behind the identification, which a card in the wrong state gets at 3.3 V and at 200 to 400 kHz:
+  that it bears those commands stays an assumption. They are ten or so, and two that are repeated: whether it is up, every 10 ms for 2 s at most, and behind CMD7 whether it is ready, without a pause for 5 s at most. A usual card says so within its first three answers, and one that takes all the time gets some ten thousand commands. All of it comes twice if an answer is spoiled on the way.
 - Four data lines if the card has them (it says so in its SCR), and High Speed at 50 MHz if CMD6 offers it. If a start with them fails on the way, or the first sector then reads
   otherwise, all is started once more with one line at 25 MHz, and the server says what went wrong. Slow is better than no disk.
 - First by polling and one block at a time. Then the interrupt, many blocks with CMD23 or CMD12, and ADMA2 out of the memory for devices. Each step has to give
@@ -226,23 +230,59 @@ and **this is a prerequisite that is not met yet**. What there is:
 - **Where the rate most likely comes from** (2026-12-31). The unit's Linux said 100,000,003 Hz, which is 750,000,023 / 7.5 to the hertz, and 750,000,023 is what `plld_per` has on
   a published Pi 4 (Saenz Julienne, linux-kernel, 2021-02-25, `2102.3/01380`, and `01381` for 100 MHz as the firmware's own rate). For an experiment that board divides the same tap by
   5.00390625, and its slot has 149,882,908 Hz. The core's clock hangs at another PLL there (`pllc_core0` / 2). So the rate would be a tap of PLLD with a divider of the slot's own, which the firmware sets. If the
-  fractional divider alternates between 7 and 8 at 7.5, single periods are those of 93.75 and 107.14 MHz (Astra). This is read off another board and under Linux, and not at the handoff. The unit's `clk_parent` would say more, though it is only what Linux has
-  noted as the parent, and so would the lowest and the highest rate that the firmware says it supports for this clock (Astra's `uconsole-emmc2.py --limits`, 118f69cd9). Both are still to be asked.
+  fractional divider alternates between 7 and 8 at 7.5, single periods are those of 93.75 and 107.14 MHz (Astra). This is read off another board and under Linux, and not at the handoff. The unit has been asked since
+  (2026-12-31, under its Linux, firmware f68405bc of 2026-07-01, Astra's `uconsole-followup.py --handoff` and `uconsole-emmc2.py --limits`): Linux has `plld_per` as the parent, at 750,000,023 Hz. The firmware gives 500 MHz as the
+  highest rate of this clock and no lowest one that can be used, so its policy is no bound.
+- **While it loads, the firmware reckons with another rate** (the same reading). Its log has 200,000,000 Hz as the slot's input (200 M / 512 and 200 M / 4 for the card), 2.86 to 2.99 s behind the power, and the ARM starts at 9.35 s. Linux and the mailbox say 100 MHz
+  afterwards. Who changes it and when, the log does not say: these are two phases, and no change behind the kernel's start was seen. 200 MHz lies outside of the pair, so an owner that asked before the change would refuse. In start 1, with the card's own firmware (9c4a9caf of 2026-12-11), the first answer was 100,010,744 Hz already.
+- **Linux rests on the same assumption, for writing too** (read 2026-12-31 in raspberrypi/linux, rpi-6.12.y; facts, no code). Its driver for this controller takes the clock's rate once, in
+  `sdhci_setup_host`, and enables the clock without setting it (`sdhci-iproc.c`, `sdhci_iproc_probe`). Every later divider comes from that number (`max_clk` in `sdhci.c`, written nowhere else), at a change of speed and
+  after a resume as well, and there is no notifier. So a firmware that moved this clock under a card would meet each Pi 4 that runs from one. That is a practice and no promise: it makes the assumption a common one, and gives no bound.
 
 **None of that is a bound** (Astra, 2135). The divider alone can be set anew, and the parent stays as it is: 1281/256 in the place of 1920/256 makes 149,882,908 Hz of the assumed tap of 750,000,023, and when that lasts 10 ms between two
-answers, both say 100,000,003. A wider pair is no way out, for L = 71 MHz takes no even d above 354, and that rate needs 376. Nothing says that the firmware does such a
-thing, and nothing says that it does not. What would close the question is a promise of the firmware's makers for this version and `config.txt`, or a hand on the parent, the PLL, the
+answers, both say 100,000,003. A wider pair is no way out, for L = 71 MHz takes no even d above 354, and that rate needs 376. This clock had another rate while the firmware loaded, by the firmware's own log (above). Nothing says that
+it changes behind the start of the kernel, where the firmware has no more use for the card, and nothing says that it does not. What would close the question is a promise of the firmware's makers for this version and `config.txt`, or a hand on the parent, the PLL, the
 divider and the gate up to the last transfer, throttling included. There is neither. `core_freq_fixed` is not that promise, and the card's server does not get the page of the clocks.
 
-**So a start that reads goes by an assumption: the firmware leaves this clock alone while the card is used.** A later sample outside of the pair
+**So a start that reads goes by an assumption: once it has given the machine to the kernel, the firmware leaves this clock alone.** A later sample outside of the pair
 ends the owner, and the Warden then ends the start. Where it is wrong between two samples, by as much
 as the rate above, the card is identified at 428.24 kHz, which is over its 400, and it may not answer. While it is read the average rates at that input are below their ceilings: 37.47 of 50 MHz with d = 4, and 24.98 of 25 with
-d = 6, where 0.08 % of the input is all the room there is. The ceilings are reached at an input of 200 and 150 MHz. This is one example. It bounds no single period, and not what a change of the rate looks like on its way. Step 2 writes nothing, and what it reads is compared with what was put there. The operator hears of the assumption
+d = 6, where 0.08 % of the input is all the room there is. The ceilings are reached at an input of 200 and 150 MHz. So at the one other rate that this
+firmware is known to use, 200 MHz, a card in High Speed (d = 4) would get 50 MHz, its ceiling and not more; before the switch to it, and for a card without it (d = 6), 33.3 of 25, and the identification 571 kHz. This is one example. It bounds no single period, and not what a change of the rate looks like on its way. Step 2 writes nothing, and what it reads is compared with what was put there. The operator hears of the assumption
 before the card is written for that step. For step 3, which writes, it is not enough by itself: that step wants an answer of its own.
 
 What it changes in the driver: `Card::start` takes both bounds; the time between two writes in the slow phase comes from the 200 kHz floor, 20 us, since a
 rate computed from U would make it too short (Astra, 1215). The server is told both, `emmc2-hz=71000000-140000000`, and prints the card's rate with "at most",
-rounded up to the next kHz. A clock that is known, as QEMU's, is both bounds: there is no second form. A last word, `read-only`, keeps every command that writes from the card.
+rounded up to the next kHz. The fixed-clock QEMU fixture supplies the same rate at both ends. A last word, `read-only`, keeps every command that writes from the card.
+
+**Step 3 clock rehearsal, 2026-12-31.** Only the writable QEMU owner example asks for
+`pool-record=3`. Its query retains the four tags and adds GET_MAX_CLOCK_RATE
+(`0x30004`, clock 12) before the terminator, for 124 bytes. Each sample
+must satisfy the original checks, including 71–140 MHz measured and the low selector.
+The supported maximum must cover that measurement and be at most 800 MHz.
+A different maximum in the second answer or any renewal ends the owner's word,
+even if the new value passes those checks. The two samples remain at least 5 ms
+apart. The owner withdraws before it reports a refusal.
+
+The 16 bytes are `EMC2` followed by three little-endian u32 values, the controller
+address, the 800,000,000 Hz design ceiling and the reported maximum. This version
+fixes the 3.3 V slot and the identification interval. Warden checks the entire
+address, the version and ceiling, and that the maximum lies between 71 and
+800 MHz. The owner alone sees the contemporaneous measurement. Both versions
+require their own fresh pipe, complete record, EOF, READY and continued watch.
+Neither side converts an EMC1 record to write permission.
+
+The pool server requires the exact suffix
+`emmc2-pool-hz=71000000-140000000-800000000 emmc2-io-mv=3300 notice=3`.
+One rate word prevents loss of the ceiling from leaving a valid old argument.
+Identification divides by 350. Transfers divide by 32, or by 16 after High Speed
+selection, even if the firmware reports 500 MHz. The highest supported setting
+does not bound each physical period. A change between observations, a transient
+short pulse and a stopped clock remain outside this check. Physical writes remain
+disabled. Before enabling them, establish slot and clock behaviour through
+identification and transfers, check deadlines at the slowest rate and repeat
+the withdrawal and recovery trials in section 12. This change leaves both
+Start 2 paths on the four-tag query and EMC1.
 
 **The voltage.** Anything but a selector that is an output, not inverted, and low is refused, and so is every answer that is not whole. A low selector says
 where the switch stands now and nothing about the card. That the firmware has just read the kernel from it speaks for 3.3 V, and is written down as an

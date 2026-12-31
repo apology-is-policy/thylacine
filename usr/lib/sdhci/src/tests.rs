@@ -86,7 +86,7 @@ fn whatever_the_input_clock_the_card_gets_what_it_bears() {
         for hz in [least, least + 1, least / 2 + most / 2, 99_997_560.clamp(least, most), most - 1, most] {
             let mut m = model();
             m.input_hz = hz;
-            let c = Card::start(&mut m, Input { least, most }, Slot::Mute, Pace::Best).unwrap_or_else(|e| panic!("{hz} of {least} to {most}: {e:?}"));
+            let c = Card::start(&mut m, Input::between(least, most), Slot::Mute, Pace::Best).unwrap_or_else(|e| panic!("{hz} of {least} to {most}: {e:?}"));
             assert_eq!(c.pace().0, pace, "{hz} of {least} to {most}");
         }
     }
@@ -94,7 +94,7 @@ fn whatever_the_input_clock_the_card_gets_what_it_bears() {
     for hz in [69_000_000, 145_000_000] {
         let mut m = model();
         m.input_hz = hz;
-        let start = std::panic::AssertUnwindSafe(|| Card::start(&mut m, Input { least: 71_000_000, most: 140_000_000 }, Slot::Mute, Pace::Best).is_ok());
+        let start = std::panic::AssertUnwindSafe(|| Card::start(&mut m, Input::between(71_000_000, 140_000_000), Slot::Mute, Pace::Best).is_ok());
         assert!(!std::panic::catch_unwind(start).unwrap_or(false), "{hz}");
     }
 }
@@ -108,8 +108,50 @@ fn bounds_that_no_divider_fits_leave_the_controller_alone() {
     {
         let mut m = model();
         m.input_hz = most;
-        assert!(matches!(Card::start(&mut m, Input { least, most }, Slot::Mute, Pace::Best), Err(Error::Unfit(_))), "{least} to {most}");
+        assert!(matches!(Card::start(&mut m, Input::between(least, most), Slot::Mute, Pace::Best), Err(Error::Unfit(_))), "{least} to {most}");
         assert_eq!(m.writes, 0, "{least} to {most}");
+    }
+    // The third one is below the pair, or so high that its divider makes less than 200 kHz out of the least (Astra, 2236).
+    for (least, most, never_above) in [(71_000_000, 140_000_000, 139_999_999), (200_000, 200_000, 800_000_000), (6_399_999, 6_400_000, 800_000_000)] {
+        let mut m = model();
+        m.input_hz = most;
+        assert!(matches!(Card::start(&mut m, Input { least, most, never_above }, Slot::Mute, Pace::Best), Err(Error::Unfit(_))), "{least} to {most}, never above {never_above}");
+        assert_eq!(m.writes, 0);
+    }
+    let mut m = model();
+    m.input_hz = 6_400_000;
+    assert!(Card::start(&mut m, Input { never_above: 800_000_000, ..Input::exactly(6_400_000) }, Slot::Mute, Pace::Best).is_ok());
+}
+
+/// Nobody can promise that the firmware leaves the input clock alone. Behind the identification it does not matter: whenever it jumps, and to whatever rate up to the highest, the card has a clock that it bears.
+#[test]
+fn a_clock_that_jumps_later_is_none_that_the_card_does_not_bear() {
+    // Up to the highest rate that the firmware of the uConsole names, to the one of its source, and to the highest that the two dividers bear.
+    let wide = Input { never_above: 800_000_000, ..Input::between(71_000_000, 140_000_000) };
+    let run = |input, high_speed, pace, jump| {
+        let mut m = model();
+        (m.input_hz, m.high_speed, m.jump) = (100_000_000, high_speed, jump);
+        let r = Card::start(&mut m, input, Slot::Mute, pace).map(|mut c| {
+            let (data, mut back) = (bytes(5, 9 * S), vec![0; 9 * S]);
+            let good = c.write(7, &data).is_ok() && c.settle().is_ok() && c.read(7, &mut back).is_ok() && back == data;
+            (good && c.repeated().is_none() && c.held_back().is_none(), c.pace())
+        });
+        (r, m.seen)
+    };
+    for (high_speed, pace, want) in [(true, Pace::Best, (50_000_000, 4)), (false, Pace::Best, (25_000_000, 4)), (true, Pace::Careful, (25_000_000, 1))] {
+        let (r, seen) = run(wide, high_speed, pace, None);
+        assert_eq!(r, Ok((true, want)));
+        let level = seen.iter().position(|c| *c == 6).unwrap() + 1;
+        for n in level + 1..=seen.len() {
+            for hz in [20_000_000, 71_000_000, 200_000_000, 500_000_015, 750_000_023, 800_000_000] {
+                assert_eq!(run(wide, high_speed, pace, Some((n, hz))).0, Ok((true, want)), "{hz} from CMD{}, the command {n}", seen[n - 1]);
+            }
+        }
+        // A little more, and the card is over its ceiling. So it is with dividers for the pair alone. The write notices: behind the start nobody identifies the card again.
+        let write = seen.iter().position(|c| matches!(*c, 24 | 25)).unwrap() + 1;
+        for (input, hz) in [(wide, 800_000_016), (Input::between(71_000_000, 140_000_000), 500_000_015)] {
+            assert_eq!(run(input, high_speed, pace, Some((write, hz))).0.map(|r| r.0), Ok(false), "{hz}");
+        }
     }
 }
 
@@ -190,7 +232,8 @@ fn a_card_that_is_no_good_at_its_best_is_taken_carefully() {
     assert_eq!(started(&mut m).held_back(), None);
     let seen = m.seen.clone();
     // The last two read the first sector, and that is tried again like any read.
-    for (i, index) in seen[..seen.len() - 2].iter().enumerate().filter(|(_, index)| ![0, 8].contains(*index)) {
+    let level = seen.iter().position(|c| *c == 6).unwrap();
+    for (i, index) in seen[..seen.len() - 2].iter().enumerate().filter(|(i, index)| ![0, 8].contains(*index) && *i != level) {
         assert!(matches!(held_back(&|m| m.plan = vec![(i + 1, Fault::NoAnswer)]), Error::Command { index: at, .. } if at == *index), "CMD{index}, the command {}", i + 1);
     }
     // Asked to be careful it has nothing to fall back to, and a fault that stays ends both.
@@ -303,6 +346,7 @@ fn the_way_back_ends_with_the_start() {
     (m.sleeps, m.asleep, m.for_good) = (5_000_000, last..usize::MAX, Some((last, Fault::Says(3 << 9))));
     let e = Card::start(&mut m, HOST, Slot::Mute, Pace::Best).err();
     assert!(matches!(e, Some(Error::Card { index: 13, .. })) && (8_500_000_000..8_700_000_000).contains(&m.t), "{e:?} after {} ms", m.t / 1_000_000);
+    assert_eq!(m.get(0x2c) & 4, 0, "the card has a clock");
 }
 
 /// The second start has no time left. That says nothing about the card, and what went wrong with the first one does.
@@ -328,6 +372,7 @@ fn it_is_the_cards_fault_that_is_told() {
     (m.oversleeps, m.overslept, m.plan) = (8_000_000_000, 1..2, vec![(n - 1, Fault::DataNever(0))]);
     let e = Card::start(&mut m, HOST, Slot::Mute, Pace::Best).err();
     assert!(matches!(e, Some(Error::Command { index: 17, .. })), "{e:?} after {} ms", m.t / 1_000_000);
+    assert_eq!(m.get(0x2c) & 4, 0, "the card has a clock");
     // So it is when the second start is good and the first sector then has no time left.
     let seventh = { let mut m = model(); m.gets_up_after = 100; let _ = started(&mut m); m.seen.iter().position(|c| *c == 7).unwrap() + 1 };
     let slow = |first_sector: Option<(usize, Fault)>| {
@@ -952,6 +997,99 @@ fn the_controller_may_keep_its_end_to_itself() {
     assert!(matches!(c.write(5, &data), Err(Error::Card { index: 12, .. })));
 }
 
+/// A start that ends at the question for the bus modes, or at the second answer to it: so many CMD0, nothing behind it, and no clock for the card.
+fn ended_at_the_level(m: &mut Model, starts: usize) {
+    assert_eq!((m.seen.last(), m.seen.iter().filter(|c| **c == 0).count()), (Some(&6), starts));
+    assert_eq!(m.get(0x2c) & 4, 0, "the card has a clock");
+}
+
+/// The slot keeps its power when the machine starts anew, so somebody may have left the card at 1.8 V. It says so itself.
+#[test]
+fn a_card_that_stayed_at_1v8_is_not_taken() {
+    for pace in [Pace::Best, Pace::Careful] {
+        for (names, word) in [(0x8007, "1.8 V, from"), (0x8017, "1.8 V, from"), (0x800b, "1.8 V, from"), (0x8013, "1.8 V, from"), (0x801f, "1.8 V, from"), (0, "no answer"), (3, "no answer"), (0x8002, "no answer"), (0x0380, "no answer"), (0x801e, "no answer"), (0x8023, "no answer"), (0xffff, "no answer")] {
+            let mut m = model();
+            m.names = vec![names];
+            match Card::start(&mut m, HOST, Slot::Mute, pace).err() {
+                Some(e @ Error::Level { why, word: told }) => assert!(why.contains(word) && told == names as u32 && format!("{e}").ends_with(&format!(" {names:#x}. The card gets no clock any more. Switch the machine off, take the card out and put it back: a restart is not enough. If it says so again, use another card")), "{names:#x}: {e}"),
+                other => panic!("{names:#x}: {other:?}"),
+            }
+            assert!(!m.seen.iter().any(|c| matches!(c, 17 | 18 | 24 | 25 | 42 | 48 | 51)), "{:?}", m.seen);
+            ended_at_the_level(&mut m, 1);
+        }
+        // No answer is none, and nobody asks again.
+        let level = { let mut m = model(); let _ = started(&mut m); m.seen.iter().position(|c| *c == 6).unwrap() + 1 };
+        // The others strike a second block, a write or the end of several blocks, or show at the next command.
+        let here = |f: &Fault| matches!(f, Fault::NoAnswer | Fault::AnswerSpoiled | Fault::Silence | Fault::DataSpoiled(0) | Fault::DataLate(0) | Fault::DataNever(0) | Fault::Says(_) | Fault::EndNever | Fault::BusyLong | Fault::Removed | Fault::Swapped);
+        assert_eq!(FAULTS.iter().filter(|f| here(f)).count(), 15);
+        for f in FAULTS.into_iter().filter(here) {
+            let mut m = model();
+            m.plan = vec![(level, f)];
+            let e = Card::start(&mut m, HOST, Slot::Mute, pace).err();
+            assert!(matches!(e, Some(Error::Level { why, .. }) if why.contains(if matches!(f, Fault::Says(_)) { "and its answer is" } else { "the controller's status is" })), "{f:?}: {e:?}");
+            ended_at_the_level(&mut m, 1);
+        }
+        // The question does not even go out, for the lines are not free.
+        let mut m = model();
+        m.plan = vec![(level - 1, Fault::Wedged)];
+        let r = Card::start(&mut m, HOST, Slot::Mute, pace).map(|c| (c.modes(), c.held_back().is_some_and(|e| matches!(e, Error::Controller(_)))));
+        if pace == Pace::Best {
+            assert_eq!(r, Ok((0x8003, true)), "the second try asks it");
+        } else {
+            assert!(matches!(r, Err(Error::Controller(_))), "{r:?}");
+            assert_eq!((m.seen.len(), m.get(0x2c) & 4), (level - 1, 0));
+        }
+    }
+    // The second start asks again.
+    let mut m = model();
+    (m.lies, m.names) = ((true, false), vec![0x8003, 0x8007]);
+    assert!(matches!(Card::start(&mut m, HOST, Slot::Mute, Pace::Best).err(), Some(Error::Level { why, word: 0x8007 }) if why.contains("not those from before")));
+    ended_at_the_level(&mut m, 2);
+    // And a card that says something else then, good by itself, is not known either.
+    let mut m = model();
+    (m.lies, m.names) = ((true, false), vec![0x8003, 0x8001]);
+    assert!(matches!(Card::start(&mut m, HOST, Slot::Mute, Pace::Best).err(), Some(Error::Level { why, .. }) if why.contains("not those from before")));
+    ended_at_the_level(&mut m, 2);
+    // What it says when it is switched to High Speed has to be the same.
+    for later in [0x8001, 0x8007, 0] {
+        let mut m = model();
+        m.names = vec![0x8003, later];
+        assert!(matches!(Card::start(&mut m, HOST, Slot::Mute, Pace::Best).err(), Some(Error::Level { why, .. }) if why.contains("not those from before")), "{later:#x}");
+        ended_at_the_level(&mut m, 1);
+    }
+    // Good, and what it says is kept.
+    for (names, want) in [(0x8003, (50_000_000, 4)), (0x8001, (25_000_000, 4))] {
+        let mut m = model();
+        m.names = vec![names];
+        let c = started(&mut m);
+        assert_eq!((c.modes(), c.pace(), c.held_back()), (names, want, None));
+    }
+}
+
+/// Whatever a try ends with, the card has no clock behind it. In most of these nobody knows at which voltage it is.
+#[test]
+fn a_card_that_is_not_taken_has_no_clock() {
+    let ends = |set: &dyn Fn(&mut Model), pace| {
+        let mut m = model();
+        set(&mut m);
+        let e = Card::start(&mut m, HOST, Slot::Mute, pace).err().expect("it is not taken");
+        assert_eq!(m.get(0x2c) & 4, 0, "{e:?}: the card has a clock");
+    };
+    for pace in [Pace::Best, Pace::Careful] {
+        ends(&|m| m.present = false, pace);
+        ends(&|m| m.first_version = true, pace);
+        ends(&|m| m.standard_capacity = true, pace);
+        ends(&|m| m.locked = true, pace);
+        ends(&|m| m.gets_up_after = 1000, pace);
+        ends(&|m| m.zero_address = 9, pace);
+        ends(&|m| m.csd_form = 0, pace);
+        ends(&|m| m.for_good = Some((3, Fault::NoAnswer)), pace);
+        ends(&|m| m.for_good = Some((9, Fault::AnswerSpoiled)), pace);
+        // Behind the question.
+        ends(&|m| m.cache = Some(true), pace);
+    }
+}
+
 /// The slot keeps its power when the machine starts anew, so somebody may have left the card with its cache on.
 #[test]
 fn a_card_with_its_cache_on_is_not_taken() {
@@ -960,7 +1098,7 @@ fn a_card_with_its_cache_on_is_not_taken() {
         let mut m = model();
         m.cache = Some(true);
         match Card::start(&mut m, HOST, Slot::Mute, pace).err() {
-            Some(Error::Unfit(why)) => assert!(why.contains("switched off and on"), "{why}"),
+            Some(Error::Unfit(why)) => assert!(why.contains("take the card out"), "{why}"),
             other => panic!("{other:?}"),
         }
         assert_eq!((looks(&m), m.seen.iter().any(|c| matches!(c, 24 | 25))), (2, false), "one start, and nothing is written");
