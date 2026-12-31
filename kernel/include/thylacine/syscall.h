@@ -592,6 +592,9 @@ enum {
     // multi-component walker lands with the production open() syscall.
     //
     // SYS_WALK_OPEN(spoor_fd, name_va, name_len, omode) → opened_fd / -1
+    //   A resolution of one component (SYS_OPEN's, from spoor_fd): mounts and
+    //   unions on the directory and on what is found are met as in a path. A link
+    //   there is not followed: -T_E_LOOP, or with OPATH the link itself.
     //   x0 = spoor_fd   (hidx_t; must be KOBJ_SPOOR with RIGHT_READ — OR
     //                    the SYS_WALK_OPEN_FROM_ROOT sentinel == (u64)-1,
     //                    in which case the kernel uses the caller's
@@ -602,17 +605,14 @@ enum {
     //   x3 = omode      (u32; Plan 9 OREAD=0 / OWRITE=1 / ORDWR=2 / OEXEC=3
     //                    in the low 2 bits, optionally OTRUNC=0x10. Bits
     //                    outside SYS_WALK_OPEN_OMODE_VALID are rejected.)
-    // Returns: x0 = opened KOBJ_SPOOR fd (>=0) on success, or -1 on:
-    //   - spoor_fd not KOBJ_SPOOR / out-of-range / missing RIGHT_READ
-    //     (excluding the FROM_ROOT sentinel)
-    //   - FROM_ROOT sentinel used but the caller has no pivoted root_spoor
-    //   - the backing Dev has no walk or no open vtable op
-    //   - name_va outside user-VA / name_len == 0 / > 64
-    //   - name contains '/' or '\0'
-    //   - omode has bits outside the SYS_WALK_OPEN_OMODE_VALID mask
-    //   - dev->walk fails (file not found / 9P Rlerror / OOM)
-    //   - dev->open fails (Rlerror / permission)
-    //   - handle table full
+    // Returns: x0 = opened KOBJ_SPOOR fd (>=0) on success, or -T_E_*:
+    //   - EBADF: spoor_fd is no KOBJ_SPOOR or lacks RIGHT_READ
+    //   - ENOTDIR: it is no directory
+    //   - ENOENT: no such name; FROM_ROOT without a root
+    //   - EINVAL: the name is empty, too long, holds '/' or '\0', or is "." or
+    //     ".."; omode has bits outside SYS_WALK_OPEN_OMODE_VALID
+    //   - EFAULT: name_va is no user memory
+    //   - what SYS_OPEN answers for the rest of a resolution and of an open
     //
     // The returned handle's rights are DERIVED FROM omode (A-3b F1,
     // rights_for_omode: OREAD→RIGHT_READ, OWRITE→RIGHT_WRITE, ORDWR→R|W,
@@ -1284,6 +1284,8 @@ enum {
     //   The create-then-open sibling of SYS_WALK_OPEN. Creates the single
     //   component `name` inside the directory `parent_fd` and returns a NEW
     //   opened KOBJ_SPOOR fd referring to the created object (file OR dir).
+    //   What is mounted on the directory is met: the create lands in the mounted
+    //   root, in a union in its member that takes creates (EACCES without one).
     //   x0 = parent_fd  (hidx_t; KOBJ_SPOOR with RIGHT_WRITE -- create mutates
     //                    the directory -- OR the SYS_WALK_OPEN_FROM_ROOT
     //                    sentinel (u64)-1 for the caller's Territory root --
@@ -1384,7 +1386,8 @@ enum {
     // SYS_UNLINK(parent_fd, name_va, name_len, flags) -> 0 / -1 (FS-gamma; §9.3).
     //   Remove the single component `name` from directory `parent_fd` -- a
     //   non-directory, or (with SYS_UNLINK_REMOVEDIR) an EMPTY directory. 9P
-    //   Tunlinkat.
+    //   Tunlinkat. What is mounted on the directory is met, as in SYS_RENAME: a
+    //   union loses the name in the member that holds it.
     //   x0 = parent_fd  (hidx_t; KOBJ_SPOOR directory with RIGHT_WRITE -- OR
     //                    FROM_ROOT -- OR SYS_NAME_IS_PATH: x1 and x2 are a
     //                    whole path.)
@@ -4360,14 +4363,10 @@ _Static_assert(__builtin_offsetof(struct t_kernel_regs, tpidr_el0) == 104, "t_ke
 // answers -T_E_LOOP (a symlink cannot be byte-opened). A trailing slash on the
 // path overrides the flag (POSIX 4.13).
 //
-// SYS_WALK_OPEN admits the bit and its ANSWER is the same as SYS_OPEN's, for
-// the same reason -- the single-hop twin does not EXPAND (one hop cannot follow
-// a multi-component target), but it does REFUSE: a walked symlink without OPATH
-// is -T_E_LOOP there too. The earlier "admit and ignore, honestly" reading was
-// wrong and the audit caught it: ignoring the flag meant opening the link and
-// returning success to a caller who had just said "not a symlink", and the DAC
-// check on that open reads the LINK's mode -- 0777 by POSIX convention, so it
-// passes for everyone. SYS_WALK_CREATE does still ignore it: a created child is
+// SYS_WALK_OPEN always resolves as if the bit were set: its name is one component
+// and a link there is never followed. Without OPATH it is -T_E_LOOP, never an open
+// of the link itself: the DAC check on such an open would read the LINK's mode --
+// 0777 by POSIX convention, so it passes for everyone. SYS_WALK_CREATE does still ignore it: a created child is
 // never a symlink (there is no create-a-link mode), so the flag is vacuous
 // there by construction rather than by omission.
 //
@@ -4866,6 +4865,18 @@ struct pollfd;
 struct spawn_allowance;
 struct srv_route;
 
+// Which directory an operation on a directory at hand acts on, for a ring's operations: `base` is
+// borrowed, and what comes back is ref-held. It is SYS_WALK_CREATE's, SYS_UNLINK's and SYS_RENAME's
+// own resolution: what is mounted on `base` is crossed, and of a union it is the member that takes
+// creates or the one that holds the name. A name is a component; it need not end in a NUL. Each
+// may block on a server. 0, or a negative -T_E_*.
+s64 dir_taking_entries(struct Proc *p, struct Spoor *base, struct Spoor **out);
+s64 dir_holding_entry(struct Proc *p, struct Spoor *base, const char *name, u32 len,
+                      struct Spoor **out);
+s64 dirs_of_rename(struct Proc *p, struct Spoor *obase, const char *old, u32 old_len,
+                   struct Spoor *nbase, const char *new, u32 new_len,
+                   struct Spoor **odp, struct Spoor **ndp);
+
 #ifdef KERNEL_TESTS
 // The in-kernel tests' reach into syscall.c (.claude/rules/kernel-code.md,
 // "Cross-file declarations"): hooks compiled only with the tests, and
@@ -4885,6 +4896,9 @@ int spoor_devclass(struct Spoor *c);
 s64 sys_unlink_kpath_for_proc(struct Proc *p, const char *kpath, u64 klen, u32 flags);
 s64 sys_rename_kpath_for_proc(struct Proc *p, const char *old, u64 old_len,
                               const char *new, u64 new_len);
+s64 sys_unlink_kname_for_proc(struct Proc *p, u64 dir_raw, const char *name, u64 len, u32 flags);
+s64 sys_rename_kname_for_proc(struct Proc *p, u64 olddir_raw, const char *old, u64 old_len,
+                              u64 newdir_raw, const char *new, u64 new_len);
 s64 sys_mkdir_kpath_for_proc(struct Proc *p, const char *kpath, u64 klen, u64 perm_raw);
 s64 spoor_rename_in_dirs(struct Proc *p, struct Spoor *od, struct Spoor *nd,
                          const char *old_name, const char *new_name);
@@ -5066,6 +5080,7 @@ s64 sys_tty_fd_op_for_proc(struct Proc *p, u64 fd_raw, u64 op_num, u64 arg);
 bool sys_tty_groups_word(u64 word, u32 *pgid, u32 *expected);
 s64 sys_tty_signal_for_proc(struct Proc *p, u64 pts_id, u64 sig_class);
 int sys_unmount_for_proc(struct Proc *p, struct Spoor *mountpoint);
+s64 sys_walk_open_kname_for_proc(struct Proc *p, u64 fd_raw, const char *name, u64 len, u64 omode_raw);
 s64 sys_walk_create_kname_for_proc(struct Proc *p, u64 parent_fd_raw,
                                    const char *kname, u64 klen,
                                    u64 omode_raw, u64 perm_raw);

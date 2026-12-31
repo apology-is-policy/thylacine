@@ -69,7 +69,7 @@ int loom_engine_ready_visit(struct Loom *, u64 now);
 // Internal wait transaction. A nonnegative arm result owns the sweep even when
 // it reports immediate work (1); always disarm it. BUSY owns nothing. One owner
 // may arm/sleep/disarm; concurrent explicit ready visits remain permitted.
-// Caller retains l through disarm. tsleep uses the returned absolute deadline.
+// Caller retains l through disarm, or is the executor that l's retirer joins. tsleep uses the returned absolute deadline.
 int loom_engine_wait_arm(struct Loom *, u64 now, u64 *deadline);
 // ONLY a sleep/tsleep predicate: caller holds the existing sqpoll_park Rendez.
 // No Ll, device, allocator, timer or protocol lock is acquired here.
