@@ -51,6 +51,8 @@ pub enum Error {
     NoCard,
     /// A controller or a card that is not driven here.
     Unfit(&'static str),
+    /// Nobody knows that the card's signals are at 3.3 V. The bus modes that it names, or what the controller or the card said in place of them (0 if nothing).
+    Level { why: &'static str, word: u32 },
     /// The controller did not do in time what it was asked.
     Controller(&'static str),
     /// The command ended with these bits in the controller's status.
@@ -68,6 +70,7 @@ impl fmt::Display for Error {
             Error::ReadOnly => f.write_str("a write to what can only be read"),
             Error::NoCard => f.write_str("no card answers"),
             Error::Unfit(why) | Error::Controller(why) => f.write_str(why),
+            Error::Level { why, word } => write!(f, "{why} ({word:#x}). It gets no clock any more. Switch the machine off, take the card out and put it back: a restart is not enough"),
             Error::Command { index, status } if status & ERRORS == 0 => write!(f, "CMD{index} did not end in time"),
             Error::Command { index, status } => write!(f, "CMD{index} failed, the controller's status is {status:#010x}"),
             Error::Card { index: 13, answer } if answer & CARD_ERRORS == 0 => write!(f, "the card is not ready in time, its answer to CMD13 is {answer:#010x}"),
@@ -268,10 +271,8 @@ pub struct Card<R: Regs> {
     /// The first write or `settle` that failed.
     lost: Option<Error>,
     held_back: Option<Error>,
-    /// The bus modes that the card has, a bit for each: function group 1 of CMD6.
+    /// The bus modes that the card has, a bit for each: function group 1 of CMD6. 0 until it has been asked.
     modes: u16,
-    /// It was asked for them, and has not told.
-    unsure: bool,
     /// Whether the card's cache is on, once it has been looked at.
     cached: Option<bool>,
     /// What the card may say at the end of this request though nothing is wrong. One that looks past its last sector
@@ -311,7 +312,6 @@ impl<R: Regs> Card<R> {
             lost: None,
             held_back: None,
             modes: 0,
-            unsure: false,
             cached: None,
             excused: 0,
             first: [0; SECTOR],
@@ -326,7 +326,7 @@ impl<R: Regs> Card<R> {
         (c.over, c.back, c.until) = (end, end, end);
         match c.begin(slot, pace) {
             Ok(()) => {}
-            Err(e @ (Error::Command { .. } | Error::Card { .. } | Error::Controller(_))) if pace == Pace::Best && !c.unsure => {
+            Err(e @ (Error::Command { .. } | Error::Card { .. } | Error::Controller(_))) if pace == Pace::Best => {
                 // That no time was left for this one says nothing about the card, and the other error does.
                 c.begin(slot, Pace::Careful).map_err(|second| if c.r.now() >= end { e } else { second })?;
                 c.held_back = Some(e);
@@ -341,8 +341,17 @@ impl<R: Regs> Card<R> {
         Ok(c)
     }
 
+    /// One try. If it fails the card has no clock behind it: before the card has said at which voltage it is, nobody knows what that does to it.
     fn begin(&mut self, slot: Slot, pace: Pace) -> Result<(), Error> {
         self.controller(slot)?;
+        let taken = self.take(pace);
+        if taken.is_err() {
+            self.no_clock();
+        }
+        taken
+    }
+
+    fn take(&mut self, pace: Pace) -> Result<(), Error> {
         self.identify()?;
         self.level()?;
         self.clock(25_000_000)?;
@@ -767,30 +776,25 @@ impl<R: Regs> Card<R> {
 
     /// Whether the card names a bus mode that only signals of 1.8 V bear. Whoever had it before may have switched it there, and it stays
     /// until its power goes, through CMD0 as well. At 3.3 V a card does not name these. This switches nothing. It is asked with the slow
-    /// clock, over one line, before a sector is read. No answer and one that cannot be are not a good one: the card's clock ends, and nobody tries again.
+    /// clock, over one line, before a sector is read. No answer and one that cannot be are not a good one, and `Error::Level` is none that is tried again.
     fn level(&mut self) -> Result<(), Error> {
-        self.unsure = true;
-        let told = self.modes_now();
-        if told.is_err() {
-            self.no_clock();
-        }
-        self.unsure = told.is_err();
-        self.modes = told?;
-        Ok(())
-    }
-
-    fn modes_now(&mut self) -> Result<u16, Error> {
         // Every card that answers CMD8 knows CMD6.
         let mut now = [0u8; 64];
-        self.command(6, 0x00ff_fff1, Answer::Status, Data::In(&mut now, 64))?;
-        self.same_modes(&now)
+        let told = self.command(6, 0x00ff_fff1, Answer::Status, Data::In(&mut now, 64));
+        told.map_err(|e| match e {
+            Error::Command { status: word, .. } | Error::Card { answer: word, .. } => Error::Level { why: "the card did not say at which voltage its signals are", word },
+            Error::Controller(_) => Error::Level { why: "the card could not be asked at which voltage its signals are", word: 0 },
+            other => other,
+        })?;
+        self.modes = self.same_modes(&now)?;
+        Ok(())
     }
 
     /// What an answer to CMD6 says of the bus modes. The same card says the same of itself in one start, also in its second try.
     fn same_modes(&self, answer: &[u8; 64]) -> Result<u16, Error> {
         let modes = modes_in(answer)?;
         if self.modes != 0 && modes != self.modes {
-            return Err(Error::Unfit("the card names other bus modes than before, so nobody knows at which voltage its signals are"));
+            return Err(Error::Level { why: "the card names other bus modes than before, so nobody knows at which voltage its signals are", word: modes as u32 });
         }
         Ok(modes)
     }
@@ -851,11 +855,7 @@ impl<R: Regs> Card<R> {
         if self.modes & FAST_MODE != 0 {
             let mut now = [0u8; 64];
             self.command(6, 0x80ff_fff1, Answer::Status, Data::In(&mut now, 64))?;
-            if let Err(e) = self.same_modes(&now) {
-                self.unsure = true;
-                self.no_clock();
-                return Err(e);
-            }
+            self.same_modes(&now)?;
             if now[16] & 0xf == 1 {
                 self.control |= HIGH_SPEED;
                 self.put(CONTROL, self.control);
@@ -1037,9 +1037,9 @@ fn modes_in(answer: &[u8; 64]) -> Result<u16, Error> {
     if modes & !FAST_MODE == FIRST_MODE {
         Ok(modes)
     } else if modes & !FAST_MODE & !AT_1V8 == FIRST_MODE {
-        Err(Error::Unfit("the card's signals are still at 1.8 V, from whoever had it before: the machine has to be switched off and on"))
+        Err(Error::Level { why: "the card's signals are still at 1.8 V, from whoever had it before", word: modes as u32 })
     } else {
-        Err(Error::Unfit("the bus modes that the card names are no answer, so nobody knows at which voltage its signals are"))
+        Err(Error::Level { why: "the bus modes that the card names are no answer, so nobody knows at which voltage its signals are", word: modes as u32 })
     }
 }
 
