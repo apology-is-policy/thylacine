@@ -269,6 +269,7 @@ struct Territory {
     // v1.x upgrade (landing with symlinks). See LIFE-SUPPORT.md LS-4 +
     // STALK-DESIGN.md 4.3.
     spin_lock_t          dot_lock;
+    u32                  medits;     // edits of the mount table so far, wrapping; under ns_lock
     char                *dot_path;
     // RW-4 SA-F1: serializes the mount table (its points, entries, counts and
     // visit marks), the bind table (binds[]/nbinds), and root_spoor against
@@ -294,7 +295,7 @@ _Static_assert(sizeof(struct Territory)
                "struct Territory size pinned: 24 header + 8 root_spoor, "
                "8*PGRP_MAX_BINDS, the mount table (8*PGRP_MOUNT_HASH chains + "
                "mfirst[8] + mlast[8] + npoints[4] + mvisit[4] = 24), then "
-               "dot_lock[4] + pad[4] + dot_path[8] + ns_lock[4] + weak[4] = 24");
+               "dot_lock[4] + medits[4] + dot_path[8] + ns_lock[4] + weak[4] = 24");
 _Static_assert(__builtin_offsetof(struct Territory, magic) == 0,
                "magic must be at offset 0 (SLUB freelist write "
                "clobbers it on free, double-free defense)");
@@ -516,20 +517,19 @@ int unmount(struct Territory *territory, struct Spoor *mountpoint);
 struct Spoor *mount_lookup(struct Territory *territory, struct Spoor *probe,
                            u32 *flags_out);
 
-// mount_member_at (UM, union mounts): the ordered union iterator for the
-// resolver. Returns a REF-HELD source Spoor of the `index`-th mount entry
-// whose mount-point identity matches `probe`'s (dc, devno, qid.path), in
-// DECLARED SEARCH ORDER (MBEFORE members first, MAFTER last -- the point's
-// member list maintained by mount()), or NULL when `index` is past the last
-// member. `*flags_out` (if non-NULL) gets that member's flags. Same atomic
-// ns_lock discipline as mount_lookup (lookup + spoor_ref atomic vs a
-// concurrent unmount). THE CALLER MUST spoor_clunk the returned Spoor.
-// mount_lookup is exactly mount_member_at(..., 0, ...) -- the union walk
-// iterates index 0,1,2,... trying the next component in each member and
-// stopping at the first that resolves it (ARCH 9.5 "check each in declared
-// order until one succeeds").
+// mount_first: mount_lookup, which also tells in *members_out (if non-NULL) how many
+// members are mounted there, under the same hold: 0 with NULL returned, 1 for a plain
+// mount, more for a union. A step that has to know both asks here, never twice.
+struct Spoor *mount_first(struct Territory *territory, struct Spoor *probe,
+                          u32 *flags_out, u32 *members_out);
+
+#ifdef KERNEL_TESTS
+// The `index`-th member of the point `probe` is, ref-held, in search order; NULL past the last.
 struct Spoor *mount_member_at(struct Territory *territory, struct Spoor *probe,
                               int index, u32 *flags_out);
+// `fn` is called after every look at t's table, its lock let go; NULL ends that.
+void mount_look_hook_for_test(struct Territory *t, void (*fn)(struct Territory *t));
+#endif
 
 // mount_members_snapshot (UM, union mounts): the ATOMIC whole-union snapshot.
 // Returns the number of members of the union at `probe` (0 = not a mount
@@ -538,13 +538,15 @@ struct Spoor *mount_member_at(struct Territory *territory, struct Spoor *probe,
 // flags_out[] (if non-NULL); THE CALLER MUST spoor_clunk every returned Spoor.
 // When the count exceeds `max`, nothing is written or ref'd and the caller
 // retries with room for the count -- every caller needs the whole union, and a
-// truncated one would hide its later members. Preferred over a loop of
-// mount_member_at for any op touching the WHOLE union (the union-open member
-// snapshot; the resolver's union walk): mount_member_at takes the lock once per
-// index, so a concurrent unmount shifts the member set between calls (UM-7
-// F4); one hold gives a consistent set.
+// truncated one would hide its later members. One hold, for a concurrent unmount
+// shifts the member set between two (UM-7 F4).
 int mount_members_snapshot(struct Territory *territory, struct Spoor *probe,
                            struct Spoor **out, u32 *flags_out, int max);
+
+// How often the mount table was edited: a member linked or unlinked, a source replaced. Two
+// readings that differ enclose a change by a peer Thread, so what was looked up between them
+// may come from two tables. 0 without a Territory.
+u32 territory_mount_edits(struct Territory *territory);
 
 // mount_is_point_id: MEMBERSHIP-only mount-point test by raw (dc, devno,
 // qid_path) identity — no Spoor needed, no ref minted. The stalk POUNCE

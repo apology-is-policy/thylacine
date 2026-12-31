@@ -425,6 +425,10 @@ principal that could X-search to a directory could create, unlink, rename, link
 or symlink entries in it. `SYMLINK` is the only way to make a symlink in the
 guest, so the widest door was the one every symlink goes through.
 
+In one thing the ops are no twins: SYS_WALK_CREATE, SYS_UNLINK and SYS_RENAME meet what is mounted on the handle's directory
+([[sub-kernel-syscall-dispatch]]), and the ring's six send the registered handle's own fid. They act on the directory
+UNDER a mount, and for a handle on a union in the first member, whether it holds the name or not. Tracked, not cured.
+
 The gate now does what the sync twins do:
 - admit `MKDIR`, `MKNOD` and `SYMLINK` only to a principal at one of the
   session's two ends, before any stat and on every Dev (M7, since 2026-10-19:
@@ -452,7 +456,7 @@ The gate now does what the sync twins do:
   sync create does, so a create cannot plant the setuid, setgid or sticky bits
   that `SYS_WSTAT` refuses; since M8 those bits are less the creator's umask
   and bounded by the parent where the Dev enforces rwx;
-- check each child name with `sys_copy_component`'s rule (`-EINVAL` before any
+- check each child name with `sys_copy_name`'s rule (`-EINVAL` before any
   stat) on a copy taken into the op at submit. The build sends that copy, so
   userspace cannot rewrite a checked name in the shared buffer.
 
