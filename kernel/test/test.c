@@ -2557,6 +2557,7 @@ struct test_case g_tests[] = {
     { "loom.private_engine",             test_loom_private_engine,             false, NULL },
     { "loom.private_control",            test_loom_private_control,            false, NULL },
     { "loom.private_executor",           test_loom_private_executor,           false, NULL },
+    { "loom.private_last_ref_before_a_visit", test_loom_private_last_ref_before_a_visit, false, NULL },
     { "loom.private_native_operations", test_loom_private_native_operations, false, NULL },
     { "loom.private_native_faults", test_loom_private_native_faults, false, NULL },
     { "loom.private_native_reconnects", test_loom_private_native_reconnects, false, NULL },

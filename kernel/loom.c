@@ -1321,7 +1321,17 @@ static void loom_free(struct Loom *l) {
 
 void loom_ref(struct Loom *l) {
     if (!l || l->magic != LOOM_MAGIC) return;
-    __atomic_fetch_add(&l->refcount, 1, __ATOMIC_ACQUIRE);
+    if (__atomic_fetch_add(&l->refcount, 1, __ATOMIC_ACQUIRE) <= 0)
+        extinction("loom_ref of a ring that has no reference left");
+}
+
+// A reference if there is one yet. For the one user that holds none, a private ring's executor.
+static bool loom_ref_live(struct Loom *l) {
+    int n = __atomic_load_n(&l->refcount, __ATOMIC_RELAXED);
+    while (n > 0)
+        if (__atomic_compare_exchange_n(&l->refcount, &n, n + 1, true,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return true;
+    return false;
 }
 
 void loom_unref(struct Loom *l) {
@@ -4308,9 +4318,18 @@ static void loom_private_executor_loop(struct Loom *l) {
         bool closing=l->service_closing;
         spin_unlock(&l->lock);
         if (closing || __atomic_load_n(&l->sqpoll_stopping,__ATOMIC_ACQUIRE)) return;
+#ifdef KERNEL_TESTS
+        loom_private_close_boundary_for_test(l,8); // open at the look, before the visit
+#endif
+        // This thread holds no reference, and the last one can go behind the look above. The
+        // ring is its retirer's then, which waits for this thread's end: a reference taken
+        // from zero would hand it over a second time when it is dropped.
+        if (!loom_ref_live(l)) return;
         // Same bounded primitive as explicit progress. No legacy SQ drain or
         // blocking client pump is reachable from this internal private branch.
-        if (loom_engine_ready_visit(l,timer_now_ns())>0) continue;
+        int visit=loom_engine_ready_visit(l,timer_now_ns());
+        loom_unref(l);
+        if (visit>0) continue;
         __atomic_fetch_or(&h->flags,LOOM_RING_SQ_NEED_WAKEUP,__ATOMIC_RELEASE);
         u64 deadline=0;
         int armed=loom_engine_wait_arm(l,timer_now_ns(),&deadline);

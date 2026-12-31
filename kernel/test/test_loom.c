@@ -5154,6 +5154,15 @@ static const char *loom_native_reconnects(struct Loom *l,struct Proc *creator,
     return NULL;
 }
 
+// Holds an executor that has seen its ring open until the ring's last reference is gone.
+static struct Loom *last_ref_probe;
+static void loom_last_ref_hook(struct Loom *l,u32 stage) {
+    if (stage!=8 || !__atomic_compare_exchange_n(&last_ref_probe,&l,NULL,false,
+                                                __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return;
+    struct test_limit end=test_limit(TEST_YIELD_BUDGET_NS);
+    while (__atomic_load_n(&l->refcount,__ATOMIC_ACQUIRE)>0 && test_limit_left(&end)) sched();
+}
+
 static const char *loom_protocol_fixture(u32 kind) {
     const char *error = NULL;
     struct Proc *p = test_proc_make(), *poster = test_proc_make();
@@ -5227,6 +5236,27 @@ static const char *loom_protocol_fixture(u32 kind) {
         loom_unref(l);l=NULL;
         PO(lp_wait(goal) && p->loom_sqpoll_count==0 && p->as->page_count==base && !p->as->private_rings,
            "zero-reference retirer wakes joins and refunds the live private worker");
+        goto done;
+    }
+    if (kind==104) {
+        // Its visit must not hand the ring to the retirer again. A second hand-over is a read of
+        // freed memory there, so what follows is another ring's whole life through that thread.
+        __atomic_store_n(&last_ref_probe,l,__ATOMIC_RELEASE);
+        loom_private_close_hook_for_test(loom_last_ref_hook);
+        int started=loom_private_start_executor(l,p);
+        struct test_limit until=test_limit(TEST_YIELD_BUDGET_NS);
+        while (!started && __atomic_load_n(&last_ref_probe,__ATOMIC_ACQUIRE) && test_limit_left(&until)) sched();
+        loom_unref(l);l=NULL;
+        bool gone=lp_wait(goal);
+        loom_private_close_hook_for_test(NULL);
+        PO(!started && !__atomic_load_n(&last_ref_probe,__ATOMIC_ACQUIRE),"the executor was held at its look");
+        PO(gone && p->loom_sqpoll_count==0 && p->as->page_count==base && !p->as->private_rings,
+           "the ring goes when its executor has");
+        struct Loom *next=loom_create_private(p,2,2,true);
+        PO(next,"another private ring");
+        ++goal;loom_unref(next);
+        PO(lp_wait(goal) && loom_private_retired()==goal && p->as->page_count==base,
+           "each ring retires once");
         goto done;
     }
     if (kind==102 || kind==103) {
@@ -5428,6 +5458,11 @@ void test_loom_private_operation_storage(void) {
 void test_loom_private_frontend(void) {
     const char *error=loom_protocol_fixture(15);
     if(!error)error=loom_protocol_fixture(16);
+    TEST_ASSERT(!error,error);
+}
+
+void test_loom_private_last_ref_before_a_visit(void) {
+    const char *error=loom_protocol_fixture(104);
     TEST_ASSERT(!error,error);
 }
 
