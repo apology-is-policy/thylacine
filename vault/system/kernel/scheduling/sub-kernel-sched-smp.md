@@ -169,8 +169,8 @@ interrupt ended its WFI and readied a thread; it takes that thread itself, at
 the end of the interrupt or of the park, so `select_idle_target` answers this
 CPU and `ready_on` sends no peer to look. The second thread of a burst finds
 the queue taken and goes to an idle peer. This holds for a CPU of any size:
-`select_idle_target` says `DTB_MAX_CPUS` when no CPU is idle, and only then does a
-machine with CPUs of two sizes place by capacity. `idle_in_wfi` cannot say this: it is
+`select_idle_target` says `DTB_MAX_CPUS` when no CPU is idle, and only then, and not for the
+sleeper of a CPU that is late, does a machine with CPUs of two sizes place by capacity. `idle_in_wfi` cannot say this: it is
 FALSE from the end of the WFI on, before the timers and before the interrupt's
 handler run, and until S29-831 it was the flag that was asked, so every such
 thread went to another CPU by an IPI.
@@ -299,7 +299,8 @@ reviews found a memory there that outlived what it was about.
 
 **What waits for the host all the same:** the thread that a deaf CPU has as its current; what
 is queued behind that, or on a CPU stopped between the end of its sleep and its look, while
-no idle CPU hears; and a sleeper on a CPU that comes late while no other is marked idle.
+no idle CPU hears; and a sleeper on a CPU that comes late while no other is marked idle or
+had a tick within 2 ms.
 
 Such a CPU serves its sleepers' deadlines late, and nobody else serves them. `came_late`
 is set when `timerwait_tick` meets a deadline more than `SCHED_LATE_NS` (2 ms) past, and
@@ -315,6 +316,12 @@ is what every kernel before did: a sleeper on a starved CPU stayed there and was
 each wake. If the peer does not come, the park is a starved one and ends after 4 ms. Its call is
 old by then, so the sleepers are taken back and no other is put there.
 `timerbase.a_cpu_that_comes_late_gives_its_thread_away`.
+
+With no CPU idle, the late one's sleeper goes to one that runs a thread and was seen within
+2 ms (`select_running_target`, `ran_lately`): there it waits for its turn, and here for the
+host. Not what this CPU wakes otherwise, and nothing that it wakes in time. Before, such a
+sleeper stayed for as long as the others computed (S29-845;
+`scheduler.a_late_cpu_gives_to_one_that_runs`).
 
 **The plan comes before the first start** (2026-12-28). `smp_init` is called once, with
 a PSCI or without one, and first asks of every CPU that is on in the device tree

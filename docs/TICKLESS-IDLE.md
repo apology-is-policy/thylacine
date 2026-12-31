@@ -780,6 +780,11 @@ the park is one over a peer's backlog, and after 4 ms this CPU looks again. By t
 counts as one that does not come. So this CPU takes back what waits there, and puts nothing
 more there.
 
+With no CPU idle at all, the others compute, the sleeper goes to one of those (S29-845,
+`select_running_target`), and only to one that had a tick within 2 ms: its host runs it. There
+the thread waits for its turn, and sleeps on a CPU that keeps its deadlines. Until then it
+stayed with the late CPU for as long as the others were busy.
+
 **What stays,** and waits for the host:
 
 - A thread that a deaf CPU has as its current. It is in no queue, and no other CPU can take it.
@@ -787,8 +792,9 @@ more there.
   and the look at its queue, for as long as no idle CPU hears. Neither is marked idle, and a
   busy CPU takes from those alone: the queue moves by its own CPU's ticks when the host runs
   that CPU.
-- The first late wake of a sleeper, and each further one while no other idle CPU comes:
-  it then stays on the CPU that comes late.
+- The first late wake of a sleeper, and each further one while no other CPU is idle or seen
+  to run: it then stays on the CPU that comes late. A CPU that has just come and marked itself
+  idle can be given it again.
 - A CPU that was called, while the host stops the one that called it between the note and the
   interrupt. Others pass it over, and it sleeps on until that one runs again or its own next
   look. (The kernel itself does not switch there: IRQs are masked from the one to the other.)
@@ -820,6 +826,12 @@ wait until the host runs another one. With 9.11 alone the 99th percentile beside
 beside two is 0.14 and 0.77 ms, with 9.10 alone 11.8 and 14.0 (one run of each). The worst
 wakes there are the host's own turns.
 
+**What it costs an idle guest.** Two threads that are woken at one time go to two CPUs now. Before,
+the second was put behind the first on a CPU that was still marked idle, and its interrupt ran
+into the first one's: 1,117 threads placed on another CPU in ten seconds, and 948 interrupts there.
+Now it is 1,125 and 1,125. So the CPUs of a session at rest wake about 2,750 times in ten seconds
+where 9.11 has 2,500, and `main` 11,200. Of a host core that is 3.4 to 3.8 %.
+
 How it was found: `cpubench`'s four computing threads took 146 ms in one start on the
 Mac and 38 to 43 in sixteen others. That itself was the host. The kernel before both changes
 does it as well: a hundred rounds behind a rest gave a median of 93 ms and a worst of
@@ -832,7 +844,8 @@ idle while the threads ran: CPUs that slept and CPUs that were slow look alike w
 Tests: `scheduler.a_deaf_peer_keeps_no_kick`, `a_deaf_peers_thread_is_fetched`,
 `a_deaf_peers_backlog_is_fetched`, `nobody_comes_for_a_deaf_peers_own`,
 `a_busy_cpu_takes_a_deaf_peers_thread`, `a_busy_cpu_takes_it_when_nobody_comes`,
-`a_late_cpu_takes_a_busy_peers_backlog`, `a_cpu_that_comes_is_seen_to`,
+`a_late_cpu_takes_a_busy_peers_backlog`, `a_late_cpu_gives_to_one_that_runs`,
+`a_cpu_that_comes_is_seen_to`,
 `timerbase.a_cpu_that_comes_late_gives_its_thread_away`. The others go by a clock of the test's
 own, so that no host has a say in them. How many looks it takes:
 `the_idle_are_told_before_a_queue_is_taken`, `a_second_late_queue_costs_one_look_more`,

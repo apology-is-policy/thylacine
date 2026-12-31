@@ -1225,6 +1225,41 @@ void test_sched_a_called_cpu_gets_nothing_more(void) {
     TEST_ASSERT(!away_in_time && !away_late, "a sleeper is put behind another on a CPU that stays away");
 }
 
+// scheduler.a_late_cpu_gives_to_one_that_runs -- with no CPU idle, the sleeper that a late one
+// wakes goes where a CPU was seen to run just now, and to no other: it would be late there too.
+void test_sched_a_late_cpu_gives_to_one_that_runs(void) {
+    if (!test_requires(smp_cpu_count() >= 3, "thylacine.smp", 0, true, "fewer than three CPUs are online"))
+        return;
+    struct Thread *t = test_kthread_create(deaf_waiter_thread);
+    TEST_ASSERT(t != NULL, "thread_create(waiter) failed");
+    g_df_ran = 0;
+    const unsigned last = smp_cpu_count() - 1u;
+    spin_preempt_inc();
+    bool deaf = deafen(deaf_all_peers(), 0);
+    irq_state_t s = spin_lock_irqsave(NULL);
+    sched_set_notify_enabled(true);
+    for (unsigned c = 1; c <= last; c++) sched_seen_for_test(c, 0, 1);
+    t->sleep_timedout = true;
+    unsigned nobody = sched_target_for_test(t, true);
+    // In ten seconds is just now, however long the host stops this CPU here.
+    sched_seen_for_test(last, 0, timer_now_ns() + 10ull * 1000 * 1000 * 1000);
+    unsigned late = sched_target_for_test(t, true), in_time = sched_target_for_test(t, false);
+    t->sleep_timedout = false;
+    unsigned woken = sched_target_for_test(t, true);
+    sched_set_notify_enabled(false);
+    ready_on(0, t);
+    spin_unlock_irqrestore(NULL, s);
+    bool d_done = undeafen();
+    spin_preempt_dec();
+    bool t_done = np_wait_terminal(t, &g_df_ran);
+    if (t_done) thread_free(t);
+    TEST_ASSERT(deaf && d_done && t_done, "control: every peer was deaf and busy, and every thread ended");
+    TEST_EXPECT_EQ(nobody, 0u, "a late CPU gives its sleeper to one that its host does not run either");
+    TEST_EXPECT_EQ(late, last, "a late CPU keeps the sleeper that a running one could serve");
+    TEST_EXPECT_EQ(in_time, 0u, "a CPU gives a sleeper to a busy one that it woke in time");
+    TEST_EXPECT_EQ(woken, 0u, "a late CPU gives a thread to a busy one that no deadline woke");
+}
+
 // scheduler.a_late_cpu_takes_nothing_back -- the peer that it gave its sleeper to was called
 // just now: it may have come, counting as idle no more, and not looked yet. Later it stays away.
 void test_sched_a_late_cpu_takes_nothing_back(void) {

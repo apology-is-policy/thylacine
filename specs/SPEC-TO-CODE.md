@@ -2974,7 +2974,8 @@ virtual CPU that its host does not run does not. `docs/TICKLESS-IDLE.md` 9.12.
 - `Come(p, t)` ↔ the called CPU's IPI, its `sched()` and `try_steal`, once for each thread; `Rest(p)` ↔ it
   marks itself again (`mark_idle`) and parks (`sched_idle_park` looks at every queue first).
 - `Turn` ↔ the busy CPU's slice ends (`sched_slice.tla`). `Wake` ↔ `select_idle_target`: one that nobody
-  called, or, from a late waker, one that was called just now.
+  called, or, from a late waker, one that was called just now. A late waker with no CPU idle places it on
+  one that has ticks (`select_running_target`): that is the placement on `Busy`.
 - `Deaf` ↔ the virtual CPUs that the host does not run; `Held` ↔ those of them whose current is a
   thread, which are not marked idle, have an old `CpuSched.ran` and are not taken from.
 - `owing` and `ticks` are the model's own: who was called and has not been by since, and how long it took.

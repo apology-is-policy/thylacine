@@ -1394,6 +1394,8 @@ struct test_case g_tests[] = {
                                        test_sched_one_that_was_called_just_now_is_waited_for, false, NULL },
     { "scheduler.a_called_cpu_gets_nothing_more",
                                        test_sched_a_called_cpu_gets_nothing_more, false, NULL },
+    { "scheduler.a_late_cpu_gives_to_one_that_runs",
+                                       test_sched_a_late_cpu_gives_to_one_that_runs, false, NULL },
     { "scheduler.a_late_cpu_takes_nothing_back",
                                        test_sched_a_late_cpu_takes_nothing_back, false, NULL },
     { "scheduler.a_cpu_that_comes_is_seen_to",
