@@ -731,6 +731,99 @@ void test_timerbase_secondary_links_on_cpu0(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after the consumer freed");
 }
 
+// timerbase.a_cpu_at_rest_runs_what_it_wakes, timerbase.two_that_wake_at_once_run_apart
+//   Sleepers whose deadlines cpu0's idle serves, with placement on as in production. One
+//   that it wakes runs there, and no peer gets an interrupt for it. Of two that it wakes
+//   at once the second runs on a peer.
+#define TR_ROUNDS 12u
+static struct Rendez     g_tr_rendez[2], g_tr_end;
+static u64               g_tr_start;
+static volatile int      g_tr_cpu[2][TR_ROUNDS];
+static volatile unsigned g_tr_strayed, g_tr_ended;
+static volatile bool     g_tr_exited[2], g_tr_ran;
+
+static void tr_sleeper(void *arg) {
+    unsigned i = (unsigned)(uintptr_t)arg;
+    for (unsigned r = 0; r < TR_ROUNDS; r++) {
+        bool here = smp_cpu_idx_self() == 0;
+        u64 before = sched_cpu_ctxt(0);
+        (void)tsleep(&g_tr_rendez[i], tsl_cond_false, NULL, g_tr_start + (r + 1u) * 10u * TB_MS);
+        int cpu = (int)smp_cpu_idx_self();
+        g_tr_cpu[i][r] = cpu;
+        // cpu0 has switched to its idle since and to nothing else: that woke this one.
+        if (here && cpu != 0 && sched_cpu_ctxt(0) - before == 1u)
+            __atomic_fetch_add(&g_tr_strayed, 1u, __ATOMIC_RELAXED);
+    }
+    __atomic_fetch_add(&g_tr_ended, 1u, __ATOMIC_RELEASE);
+    (void)wakeup(&g_tr_end);
+    test_kthread_park_terminal(&g_tr_exited[i]);
+}
+
+static int tr_all_ended(void *arg) {
+    return __atomic_load_n(&g_tr_ended, __ATOMIC_ACQUIRE) == (unsigned)(uintptr_t)arg;
+}
+
+static u64 tr_peer_kicks(void) {
+    u64 sum = 0;
+    for (unsigned c = 1; c < DTB_MAX_CPUS; c++) sum += g_ipi_resched_count[c];
+    return sum;
+}
+
+// `n` sleepers through their rounds, from cpu0 on; how many interrupts the peers got.
+static void tr_run(unsigned n, u64 *kicks) {
+    struct Thread *c[2];
+    bool parked = false;
+    g_tr_ran = false;
+    for (int k = 0; k < 200 && !parked; k++) {
+        for (unsigned p = 1; p < DTB_MAX_CPUS; p++) parked = parked || sched_idle_in_wfi(p);
+        if (!parked) timer_busy_wait_ticks(1);
+    }
+    TEST_ASSERT(parked, "premise: a peer is idle");
+    rendez_init(&g_tr_end);
+    g_tr_ended = g_tr_strayed = 0;
+    for (unsigned i = 0; i < n; i++) {
+        rendez_init(&g_tr_rendez[i]);
+        g_tr_exited[i] = false;
+        c[i] = test_kthread_create_with_arg(tr_sleeper, (void *)(uintptr_t)i);
+        TEST_ASSERT(c[i] != NULL, "thread_create_with_arg(sleeper) failed");
+    }
+    g_tr_start = timer_now_ns() + 10u * TB_MS;
+    for (unsigned i = 0; i < n; i++) ready(c[i]);
+    sched_set_notify_enabled(true);
+    *kicks = tr_peer_kicks();
+    (void)tsleep(&g_tr_end, tr_all_ended, (void *)(uintptr_t)n, timer_now_ns() + 10u * TB_S);
+    *kicks = tr_peer_kicks() - *kicks;
+    sched_set_notify_enabled(false);
+    TEST_ASSERT(tr_all_ended((void *)(uintptr_t)n), "every sleeper went through its rounds");
+    for (unsigned i = 0; i < n; i++) TEST_KTHREAD_JOIN(c[i], &g_tr_exited[i]);
+    g_tr_ran = true;
+}
+
+void test_timerbase_a_cpu_at_rest_runs_what_it_wakes(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    u64 kicks = 0;
+    tr_run(1, &kicks);
+    if (!g_tr_ran) return;
+    unsigned kept = 0;
+    for (unsigned r = 0; r < TR_ROUNDS; r++) kept += g_tr_cpu[0][r] == 0;
+    TEST_EXPECT_EQ(g_tr_strayed, 0u, "a thread that an idle CPU wakes runs on that CPU");
+    TEST_ASSERT(kept > TR_ROUNDS / 2u, "and did so in most rounds");
+    TEST_ASSERT(kicks < TR_ROUNDS / 2u, "no peer is interrupted for it");
+}
+
+void test_timerbase_two_that_wake_at_once_run_apart(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    u64 kicks = 0;
+    tr_run(2, &kicks);
+    if (!g_tr_ran) return;
+    unsigned apart = 0;
+    for (unsigned r = 0; r < TR_ROUNDS; r++)
+        apart += (g_tr_cpu[0][r] == 0) != (g_tr_cpu[1][r] == 0);
+    TEST_ASSERT(apart > TR_ROUNDS / 2u, "of two that an idle CPU wakes at once one runs there and one on a peer");
+}
+
 // The runner's ender for this suite (test_kthreads_end): a consumer a test that
 // failed left asleep has its condition set and is woken, so it runs to its park.
 // A Rendez no test has set up is zeroed, which is its initial state.

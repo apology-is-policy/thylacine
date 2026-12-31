@@ -688,11 +688,21 @@ EnterWFI(cpu) ==
 (* The action satisfies the same per-pair queue+seq invariants as          *)
 (* IPI_Send — i.e., it's an instance of IPI_Send with a stronger          *)
 (* precondition. Modeled separately so fairness can refer to it.           *)
+(*                                                                         *)
+(* No peer is woken for the one thread of a CPU that is awake with none to *)
+(* run: it takes that itself (kernel/sched.c::cpu_rests -- a deadline or   *)
+(* an interrupt ended its WFI and readied the thread there). EnterWFI asks *)
+(* for an empty runq, so it cannot sleep over it, and Resume(c) is fair.   *)
 (***************************************************************************)
+TakesItself(c) ==
+    /\ current[c] = NULL
+    /\ ~wfi[c]
+    /\ Cardinality(runq[c]) = 1
+
 NotifyWFIPeer(src, dst) ==
     /\ src # dst
     /\ wfi[dst]
-    /\ \E c \in CPUs : runq[c] # {}
+    /\ \E c \in CPUs : runq[c] # {} /\ ~TakesItself(c)
     /\ Len(ipi_queue[<<src, dst>>]) < MaxIPIs
     /\ ipi_send_seq[<<src, dst>>] < MaxIPIs
     /\ ipi_queue'    = [ipi_queue EXCEPT

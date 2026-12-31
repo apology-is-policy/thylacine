@@ -489,19 +489,31 @@ static volatile bool g_sched_notify_enabled;
 // (the spread is approximate, not strictly fair).
 static volatile u32 g_idle_place_rotate;
 
+// This CPU is at rest: its idle is current and nothing is queued behind that. What
+// it readies now it runs itself, at the end of the interrupt or of the park that it
+// is in: another CPU would have to be woken for it. idle_in_wfi does not say so, being
+// FALSE from the end of the WFI on, that is for every deadline and every interrupt
+// that ended it. `cpu` is the caller's idea of where it runs: an idle never moves, so
+// where the current thread is that CPU's idle it is right.
+static bool cpu_rests(struct CpuSched *cs) {
+    struct Thread *cur = current_thread();
+    return cur && cur == cs->idle && !cpu_has_queued_work(cs);
+}
+
 // Pick an IDLE peer (one that announced idle_in_wfi) to PLACE a waking thread on,
 // so it runs there NOW -- ready_on enqueues on the peer + sched_notify_cpu IPIs
 // it -- instead of the enqueue-locally + kick-ONE-peer-to-PULL path the retired
 // 1 kHz re-poll backstopped (the TI-3 boot regression). Returns prev_cpu when
-// the waker is itself idle (it runs the work on its own IRQ-return -- no needless
-// migration) OR no peer is idle (the saturated regime: keep local; the busy-side
+// the waker is itself at rest (it runs the work on its own IRQ-return -- no needless
+// migration; the second of a burst goes to a peer) OR no peer is idle (the saturated
+// regime: keep local; the busy-side
 // overload kick (TI-4c) then rebalances). The idle_in_wfi read is the same
 // volatile hint sched_notify_idle_peer uses; a stale TRUE only costs a harmless
 // IPI to a just-woken CPU. The place+IPI no-lost-wake is sched_tickless.tla's
 // register-then-observe (idle_in_wfi set BEFORE the peer's arm + WFI); safety
 // under an arbitrary target is sched_alpha.tla's non-deterministic Place.
 static unsigned select_idle_target(unsigned prev_cpu) {
-    if (prev_cpu < DTB_MAX_CPUS && g_cpu_sched[prev_cpu].idle_in_wfi)
+    if (prev_cpu < DTB_MAX_CPUS && cpu_rests(&g_cpu_sched[prev_cpu]))
         return prev_cpu;
     if (smp_cpu_online_count() <= 1) return prev_cpu;
     u32 base = t_atomic_fetch_add_relaxed_u32((u32 *)&g_idle_place_rotate, 1u);
@@ -1061,6 +1073,7 @@ void ready_on(unsigned target_cpu, struct Thread *t) {
     // it went on. Any other keeps the key of the slice it is still using.
     if (t->nsched == 0) grant_slice(t, timer_now_ns());
 
+    bool takes_it = target_cpu == self && cpu_rests(cs);
     insert_sorted(cs, t);
 
     // Wake-preemption (RW-11 SA-1b): if the just-enqueued thread outranks the
@@ -1081,10 +1094,11 @@ void ready_on(unsigned target_cpu, struct Thread *t) {
 
     // Wake the right CPU, AFTER releasing the lock so its IPI handler doesn't
     // contend on it. Local placement -> wake an idle peer to steal (the pre-
-    // #864 path; maps to scheduler.tla NotifyWFIPeer). Cross-CPU placement ->
+    // #864 path; maps to scheduler.tla NotifyWFIPeer), unless this CPU was at
+    // rest and takes the thread itself. Cross-CPU placement ->
     // make the target reschedule + consider the placed thread.
     if (target_cpu == self) {
-        (void)sched_notify_idle_peer();
+        if (!takes_it) (void)sched_notify_idle_peer();
     } else {
         // #866 F1: set the target's need_resched so its next preempt_check_irq
         // (timer tick OR the IPI below) actually reschedules and considers the
