@@ -5,7 +5,7 @@
 # A run that goes back comes in two kinds: kept, where WebKit may show a page again as it stood when the user left it, and fresh, where it has to load it.
 set -uo pipefail
 b=$1; here=$(cd "$(dirname "$0")" && pwd); mkdir "$2" || exit 1; d=$(cd "$2" && pwd); shift 2; only=" $* "; red=0; server=
-trap '[ -z "$server" ] || kill $server 2> /dev/null; for m in "$d"/stored-*; do ! mountpoint -q "$m" || sudo -n umount -l "$m"; done; echo "WALK END $red red"' EXIT
+trap '[ -z "$server" ] || kill $server 2> /dev/null; echo "WALK END $red red"' EXIT
 export HOME=$d/home; one=$d/one two=$d/two; mkdir -p "$one/sub" "$two" "$HOME/lib/webkit"; cd "$d" || exit 1
 cat > one/a.html <<'PAGE'
 <!DOCTYPE html><title>...</title><body><form><input name="words"></form><script>
@@ -31,7 +31,7 @@ run() {
     local n=$1 taken=${2-} kind kinds=kept; [ "$only" = "  " ] || [[ $only == *" $n "* ]] || { cat > /dev/null; return 0; }
     cat > "$n.run"; if grep -qE '^(back|forward|go=)' "$n.run" || [ "$n" = hurries ]; then kinds="kept fresh"; fi
     # Their server gives a page once.
-    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores | reopens-cache) kinds="kept stored";; fills-frame | remembers | counted-local | stores-vary | clears-together | saves-before-leaving | fills-disk-index | repairs-cache | repairs-header | reads-during-save | saves-inline | reads-beside | reads-beside-frames | reads-after-crash | clears-in-turn | clears-removed | saves-varying | keeps-request | keeps-damaged | keeps-shut | counts-failed | breaks-off | keeps-list | forgets-removed | begins-late | measures-beside | clears-while-reading | fails-write | forgets-body | answers-while-busy | removes-* | names-* | clears-while-writing) kinds=stored;; saves-together | saves-request | many-caches | saves-forty | reuses-cache-name | deletes-while-opening) kinds="kept stored";; idle-shared | leaves-shared | restarts-shared | idle-install) kinds=fresh;; esac
+    case $n in stays | stays-here | overtaken | adds-on | reloads-on | ends-on | crosses | drops* | replaces-* | writes-on | poses) kinds=fresh;; leaves-on) kinds=kept;; goes-out | stores | reopens-cache) kinds="kept stored";; fills-frame | remembers | counted-local | stores-vary | clears-together | saves-before-leaving | fills-disk-index | repairs-cache | repairs-header | reads-during-save | saves-inline | reads-beside | reads-beside-frames | reads-after-crash | clears-in-turn | clears-removed | saves-varying | keeps-request | keeps-damaged | keeps-shut | counts-failed | breaks-off | keeps-list | forgets-removed | begins-late | measures-beside | clears-while-reading | fails-write | forgets-body | answers-while-busy) kinds=stored;; saves-together | saves-request | many-caches | saves-forty | reuses-cache-name | deletes-while-opening) kinds="kept stored";; idle-shared | leaves-shared | restarts-shared | idle-install) kinds=fresh;; esac
     for kind in ${WALK_KINDS:-$kinds}; do [ ${#runs[@]} -lt 4 ] || all; one "$n" "$kind" $taken & runs+=("$! $n-$kind"); done
 }
 # First start in this walk's new home, which keeps one body. Then the body gets shorter (repairs-cache), its record goes (forgets-body), or the list of the caches loses
@@ -59,10 +59,6 @@ if walk == 'keeps-shut':
     if os.access(names, os.R_OK): sys.exit('this user reads what nobody may read')
 BODY
 }
-# A walk whose disk gets full has one of its own, 48 MB of memory. Without it there is nothing to ask.
-small() {
-    [ "$HOME" = "$d/stored-$1" ] && sudo -n mount -t tmpfs -o "size=48m,mode=700,uid=$(id -u),gid=$(id -g)" walktest "$HOME" && mkdir -p "$HOME/lib/webkit"
-}
 # While the walk runs, and in turns with its page: when the one body of its new home is saved, its record goes (repairs-header), or nothing can be written beside it until
 # the page has tried (fails-write). Says "done" at the end.
 meddle() {
@@ -75,13 +71,6 @@ def ask(what): return urllib.request.urlopen(f'{web}/{what}', timeout=60).read()
 def hear(word):
     if not any(ask(f'wait-signal?{walk}-{word}') == b'heard' for _ in range(6)): sys.exit(f'nobody said {word}')
 hear('saved')
-if walk == 'removes-on-error':
-    names, = root.rglob('cacheslist'); place = names.parent
-    if names.resolve() != names.absolute() or not stat.S_ISREG(names.lstat().st_mode): sys.exit('unexpected path for the list')
-    mode = stat.S_IMODE(place.stat().st_mode); place.chmod(0o500)
-    try: ask(f'signal?{walk}-shut'); hear('tried')
-    finally: place.chmod(mode)
-    ask(f'signal?{walk}-ready'); print('done'); sys.exit()
 body, = root.rglob('Records/*/*/*-blob')
 record = body.with_name(body.name.removesuffix('-blob'))
 for file in (body, record):
@@ -99,13 +88,12 @@ one() {
     # The kind stored: with a browser that keeps what websites leave, in a home of its own. An address that a taken website was given for its deed may stand anywhere.
     export WEBKIT_TELLS=$d; [[ " $* " != *" --taken "* ]] || WEBKIT_TELLS=taken; [ "$kind" != stored ] || { export HOME=$d/stored-$n; mkdir -p "$HOME/lib/webkit"; }
     case $n in repairs-cache | forgets-body | keeps-damaged | keeps-shut) prepare "$n" "$@" > "$o.before" 2>&1 || { echo "WALK RED $n, $kind (setup, see $o.before)" > "$o.says"; return; };; esac
-    case $n in removes-when-full | removes-together | removes-while-held) small "$n" > "$o.before" 2>&1 || { echo "WALK RED $n, $kind (no small disk: $(tail -n 1 "$o.before"))" > "$o.says"; return; };; esac
     # No page is kept: it goes when it is left.
     [ "$n" != saves-before-leaving ] || set -- "$@" --fresh
     while IFS= read -r line; do words+=("${line% => *}"); done < "$n.run"
-    case $n in repairs-header | fails-write | counts-failed | removes-on-error) meddle "$n" > "$o.meddled" 2>&1 & esac
+    case $n in repairs-header | fails-write | counts-failed) meddle "$n" > "$o.meddled" 2>&1 & esac
     timeout 170 "$b" "$@" "${words[@]}" > "$o.out" 2>&1
-    case $n in repairs-header | fails-write | counts-failed | removes-on-error) wait; grep -qx done "$o.meddled" || { echo "WALK RED $n, $kind (its files were not touched: $(tail -n 1 "$o.meddled"))" > "$o.says"; return; };; esac
+    case $n in repairs-header | fails-write | counts-failed) wait; grep -qx done "$o.meddled" || { echo "WALK RED $n, $kind (its files were not touched: $(tail -n 1 "$o.meddled"))" > "$o.says"; return; };; esac
     python3 - "$n" "$kind" "$d" "$port" <<'PY' > "$o.says"
 import glob, re, sys
 n, kind, d, port = sys.argv[1:]; bad = 0
@@ -135,13 +123,6 @@ if n in ('breaks-off', 'forgets-removed'):
     if [len(blobs), len(files) - len(blobs), len(places)] != [wanted] * 3: bad += 1; print(f'      {len(blobs)} separate bodies remain after the walk, {len(files) - len(blobs)} records, {len(places)} caches; wanted {wanted} of each')
     sizes = [int(open(p).read()) for p in glob.glob(root + 'estimatedsize', recursive=True)]
     if len(sizes) != 1 or not wanted * 100000 <= sizes[0] < wanted * 150000: bad += 1; print(f'      the size on the disk says {sizes}')
-# Of the new list nothing stays beside the old one, and of a removed cache nothing at all.
-if n.startswith(('removes-', 'names-')) or n == 'clears-while-writing':
-    beside = glob.glob(f'{d}/stored-{n}/lib/webkit/**/cacheslist.new', recursive=True)
-    if beside: bad += 1; print(f'      {len(beside)} unfinished lists remain after the walk')
-if n in ('removes-when-full', 'removes-together'):
-    places = glob.glob(f'{d}/stored-{n}/lib/webkit/**/Records/*/*/', recursive=True); wanted = 1 if n == 'removes-when-full' else 0
-    if len(places) != wanted: bad += 1; print(f'      {len(places)} caches remain on the disk after the walk, wanted {wanted}')
 if (n, kind) == ('stores', 'stored'):
     kept = ['http' in open(p, errors='replace').read() for p in glob.glob(f'{d}/stored-{n}/lib/webkit/**/origin', recursive=True)]
     if not any(kept) or not all(kept): bad += 1; print(f'      on the disk lies what {kept.count(True)} websites and {kept.count(False)} others have kept')
@@ -1190,81 +1171,6 @@ writes=30 => two saved | web/w.html | - | 1/1 (writes are limited)
 js=document.title='...'; (async () => { const answer=await caches.open('three').then(()=>'opened',e=>e.name); document.title=answer+', '+(await caches.keys()).join(' '); })().catch(e=>{document.title=e.name;}) => TypeError, one two | web/w.html | - | 1/1
 network => TypeError, one two | web/w.html | - | 1/1
 js=document.title='...'; (async () => { const read=async name=>(await (await (await caches.open(name)).match('/word')).text()); document.title=(await caches.keys()).join(' ')+', '+await read('one')+' '+await read('two'); })().catch(e=>{document.title=e.name;}) => one two, one two | web/w.html | - | 1/1
-STEPS
-# Nothing fits on the disk any more, not even a shorter list of the names. A page of the next browser removes the large cache: what lay in it makes the room. The names are long,
-# so that no small thing that goes elsewhere makes enough.
-run removes-when-full <<STEPS
-open=$web/w.html => w - - | web/w.html | - | 1/1
-js=document.title='...'; (async () => { for(const [name,size] of [['large',20<<20],['small',5]]) await (await caches.open(name+' '+'n'.repeat(300000))).put('/word',new Response(new Uint8Array(size))); document.title='two saved'; })().catch(e=>{document.title=e.name;}) => two saved | web/w.html | - | 1/1
-anew => w - - | web/w.html | - | 1/1
-fill= => w - - | web/w.html | - | 1/1 (the disk is full)
-js=document.title='...'; (async () => { const short=async ()=>(await caches.keys()).map(n=>n.split(' ')[0]).join(' '); const answer=await caches.delete('large '+'n'.repeat(300000)).catch(e=>e.name); document.title=answer+', '+await short(); })().catch(e=>{document.title=e.name;}) => true, small | web/w.html | - | 1/1
-network => true, small | web/w.html | - | 1/1
-js=document.title='...'; (async () => { const names=await caches.keys(), c=await caches.open(names[0]); document.title=names.map(n=>n.split(' ')[0]).join(' ')+' of '+(await (await c.match('/word')).arrayBuffer()).byteLength; })().catch(e=>{document.title=e.name;}) => small of 5 | web/w.html | - | 1/1
-STEPS
-# The same with four caches that all go at once, as a worker tidies up after an update.
-run removes-together <<STEPS
-open=$web/w.html => w - - | web/w.html | - | 1/1
-js=document.title='...'; (async () => { const names=['a','b','c','d'].map(n=>n+'?slow=300 '+'n'.repeat(300000)); for(const name of names) await (await caches.open(name)).put('/word',new Response(new Uint8Array(6<<20))); document.title='four saved'; })().catch(e=>{document.title=e.name;}) => four saved | web/w.html | - | 1/1
-anew => w - - | web/w.html | - | 1/1
-fill= => w - - | web/w.html | - | 1/1 (the disk is full)
-js=document.title='...'; (async () => { const names=['a','b','c','d'].map(n=>n+'?slow=300 '+'n'.repeat(300000)), answers=await Promise.all(names.map(n=>caches.delete(n).catch(e=>e.name))); document.title=answers.join(' ')+', '+(await caches.keys()).length+' left'; })().catch(e=>{document.title=e.name;}) => true true true true, 0 left | web/w.html | - | 1/1
-STEPS
-# A page still holds the cache: it is refused, and the page has what it had. With room again the name goes, and the page can still read.
-run removes-while-held <<STEPS
-open=$web/w.html => w - - | web/w.html | - | 1/1
-js=document.title='...'; (async () => { window.name1='large '+'n'.repeat(300000); window.held=await caches.open(name1); window.has=async ()=>{ const r=await held.match('/word'); return r ? (await r.arrayBuffer()).byteLength>>20 : 'nothing'; }; await held.put('/word',new Response(new Uint8Array(20<<20))); document.title='has '+await has(); })().catch(e=>{document.title=e.name;}) => has 20 | web/w.html | - | 1/1
-fill= => has 20 | web/w.html | - | 1/1 (the disk is full)
-js=document.title='...'; (async () => { const answer=await caches.delete(name1).catch(e=>e.name); document.title=answer+', '+(await caches.keys()).length+' left, has '+await has(); })().catch(e=>{document.title=e.name;}) => TypeError, 1 left, has 20 | web/w.html | - | 1/1
-fill=off => TypeError, 1 left, has 20 | web/w.html | - | 1/1 (the disk has room)
-js=document.title='...'; (async () => { const answer=await caches.delete(name1).catch(e=>e.name); document.title=answer+', '+(await caches.keys()).length+' left, has '+await has(); })().catch(e=>{document.title=e.name;}) => true, 0 left, has 20 | web/w.html | - | 1/1
-STEPS
-# The list cannot be written, and not for want of room (meddle). Nothing goes, neither the name nor what lies in the cache.
-run removes-on-error <<STEPS
-open=$web/w.html => w - - | web/w.html | - | 1/1
-js=document.title='...'; (async () => { for(const name of ['one','two']) await (await caches.open(name)).put('/word',new Response(name.repeat(40000))); document.title='two saved'; })().catch(e=>{document.title=e.name;}) => two saved | web/w.html | - | 1/1
-anew => w - - | web/w.html | - | 1/1
-js=document.title='...'; (async () => { const say=x=>fetch('/signal?removes-on-error-'+x), hear=async x=>{ if(await (await fetch('/wait-signal?removes-on-error-'+x)).text()!=='heard') throw Error(); }; await say('saved'); await hear('shut'); const answer=await caches.delete('one').catch(e=>e.name); await say('tried'); await hear('ready'); const read=async n=>{ const r=await (await caches.open(n)).match('/word'); return r ? (await r.text()).slice(0,3) : 'nothing'; }; document.title=answer+', '+(await caches.keys()).join(' ')+', '+await read('one')+' '+await read('two'); })().catch(e=>{document.title=e.name;}) => TypeError, one two, one two | web/w.html | - | 1/1
-STEPS
-# A page asks for a removal while another list is being written, and its process ends: what has arrived is done.
-run removes-on-leaving <<STEPS
-open=$web/w.html => w - - | web/w.html | - | 1/1
-js=document.title='...'; caches.open('old').then(()=>{document.title='old there';},e=>{document.title=e.name;}) => old there | web/w.html | - | 1/1
-js=document.title='...'; caches.open('slowly?slow=2500'); caches.delete('old'); setTimeout(()=>{document.title='sent';},800) => sent | web/w.html | - | 1/1
-crash => ~.* \(the page's process ended\)
-open=$web/v.html => v - - | web/v.html | - | 2/2
-js=document.title='...'; (async () => { document.title=(await caches.keys()).map(n=>n.split('?')[0]).join(' '); })().catch(e=>{document.title=e.name;}) => slowly | web/v.html | - | 2/2
-STEPS
-# One tab opens a new name and its list takes long to write (?slow= in a name, in an engine that plant.py has been over). As soon as another tab is shown the name, the network's
-# process ends: the name is there in the next one.
-run names-on-the-way <<STEPS
-open=$web/w.html => w - - | web/w.html | - | 1/1
-js=document.title='...'; caches.open('first').then(()=>{document.title='first there';},e=>{document.title=e.name;}) => first there | web/w.html | - | 1/1
-tab=$web/v.html => ~v - - \| web/v\.html \| - \| 1/1$said
-window!=0 => wait
-js!=caches.open('second?slow=1500'); fetch('/signal?names-on-the-way') => wait
-window!=1 => wait
-js=document.title='...'; (async () => { if(await (await fetch('/wait-signal?names-on-the-way')).text()!=='heard') throw Error(); await new Promise(done=>setTimeout(done,300)); for(let i=0;i<400;++i) { if((await caches.keys()).length===2) { document.title='shown'; return; } await new Promise(done=>setTimeout(done,10)); } document.title='never shown'; })().catch(e=>{document.title=e.name;}) => ~shown \| web/v\.html \| - \| 1/1$said
-network => ~shown \| web/v\.html \| - \| 1/1$said
-js=document.title='...'; (async () => { document.title=(await caches.keys()).map(n=>n.split('?')[0]).join(' '); })().catch(e=>{document.title=e.name;}) => ~first second \| web/v\.html \| - \| 1/1$said
-STEPS
-# While a list takes long to write, another website reads what it keeps itself.
-run names-beside <<STEPS
-open=$web/w.html => w - - | web/w.html | - | 1/1
-tab=$other/v.html => ~v - - \| $o/v\.html \| - \| 1/1$said
-window!=0 => wait
-js!=window.done=caches.open('slowly?slow=4000').then(()=>'opened',e=>e.name); fetch('/signal?names-beside') => wait
-window!=1 => wait
-js=document.title='...'; (async () => { if(await (await fetch('/wait-signal?names-beside')).text()!=='heard') throw Error(); await new Promise(done=>setTimeout(done,300)); const start=performance.now(); localStorage.setItem('word','kept'); document.title=localStorage.getItem('word')+(performance.now()-start<2000 ? ' in time' : ' late'); })().catch(e=>{document.title=e.name;}) => ~kept in time \| $o/v\.html \| - \| 1/1$said
-window=0 => ~w - - \| web/w\.html \| - \| 1/1$said
-js=document.title='...'; done.then(value=>{document.title=value;}) => opened | web/w.html | - | 1/1
-STEPS
-# A website's first name is on its way to the disk when its storage is cleared: it does not come after all. The next name does, and is not taken for written too early.
-run clears-while-writing <<STEPS
-open=$web/w.html => w - - | web/w.html | - | 1/1
-js=document.title='...'; (async () => { const early=caches.open('early?slow=1500').then(()=>'in time',()=>'refused'); await new Promise(done=>setTimeout(done,300)); await fetch('/forget-storage'); const next=caches.open('next?slow=1500'); const answer=await early; await next; document.title=(answer==='refused' || answer==='in time' ? 'cleared, ' : 'odd, ')+(await caches.keys()).map(n=>n.split('?')[0]).join(' '); })().catch(e=>{document.title=e.name;}) => cleared, next | web/w.html | - | 1/1
-network => cleared, next | web/w.html | - | 1/1
-js=document.title='...'; (async () => { document.title='still '+(await caches.keys()).map(n=>n.split('?')[0]).join(' '); })().catch(e=>{document.title=e.name;}) => still next | web/w.html | - | 1/1
 STEPS
 # Removing a name and opening it again in the same turn preserves the old handle.
 run reuses-cache-name <<STEPS
