@@ -120,6 +120,7 @@ impl<R: Regs> OnCard<R> {
     pub fn found(&self, mut say: impl FnMut(fmt::Arguments)) {
         let ((hz, lines), sectors) = (self.card.pace(), self.card.sectors());
         say(format_args!("a card of {} MiB at {} kHz at most over {lines} line(s)", sectors / 2048, hz.div_ceil(1000)));
+        say(format_args!("the card names no bus mode of 1.8 V ({:04x})", self.card.modes()));
         if let Some(why) = self.card.held_back() {
             say(format_args!("it is held back for what went wrong with it at its best: {why}"));
         }
