@@ -30,7 +30,7 @@ hazards: []
 abis: [abi-caps]
 design: ["docs/LLVM-DESIGN.md", "docs/GPU-DESIGN.md"]
 created: 2026-09-07
-updated: 2026-12-27
+updated: 2026-12-30
 ---
 ## Purpose
 
@@ -151,6 +151,13 @@ returns 0 when the Proc holds CAP_JIT else a distinct non-zero per failure
 (`ENOSRV`/`ENOCTL`/`ECLEAR`/`EGRANT`/`EREDEEM`). The `jit` clearance level
 (`name b"jit", caps T_CAP_JIT`) and its default eligibility are corvus policy
 ([[sub-corvus]]). The CAP_JIT bit is `1<<11` ([[abi-caps]]).
+**A process without a root cannot walk there, so its parent asks for it.** The
+parent opens one connection (`thyla_capjit_connect`, closed at an exec: who holds
+it speaks for the parent there), names its living child by pid
+(`thyla_capjit_for_child`, verb 22; corvus asks the kernel whether it is one), and
+the child redeems the grant itself (`thyla_capjit_take`), which needs no name.
+The browser's page process is the one user ([[sub-webkit]]). SDL's own walk goes
+through the same connection and request, for itself.
 **It quotes no credential.** Until 2026-12-25 a refused SELF form was followed
 by a login as the test account `michael`, with the password that stands in this
 repository, for programs that joey starts as `PRINCIPAL_SYSTEM`. No program that
@@ -469,9 +476,10 @@ honest since pouch 0032 reads `/ctl/sched`), the user's own value wins
   `-u vk_icdGetInstanceProcAddr`) gets a clean-but-surprising `DllNotSupported`,
   because a weak reference does not extract archive members. The build wires it
   for the in-tree programs; an out-of-tree port must know to.
-- **The two `thyla_capjit.h` copies move together.** The SDL header-only copy and
-  thylajit's own duplicate the corvus wire and the clearance name by design; a
-  protocol change must touch both (grep-anchored, not enforced).
+- **The corvus wire is written down more than once.** `thyla_capjit.h` is one file
+  for SDL, DOSBox, `jsc` and the browser. Mesa's `osmesa-prove`, `jit-prover` and
+  the Rust clients of corvus have the frame and the clearance's name of their own;
+  a protocol change must touch them too (grep-anchored, not enforced).
 - **The input ring drops the newest event on overflow.** The 256-slot pump ring
   favours liveness over completeness — an input storm loses the freshest events,
   never the pump thread. A consumer that needs every event (a recorder) cannot

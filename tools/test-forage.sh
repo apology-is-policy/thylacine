@@ -221,6 +221,25 @@ if runf nosuch >/dev/null 2>&1; then bad "B9 unknown target should exit nonzero"
 # B10: dry-run touched nothing (alpine was never downloaded)
 if [[ -f "$TMP/cache/alpine.tar.gz" ]]; then bad "B10 dry-run created a file"; else ok "B10 dry-run touched nothing"; fi
 
+# B11: a server that does not answer is no end while the entry names a mirror, and the digest decides about the mirror's bytes too
+mkdir -p "$TMP/up"; echo "the pinned bytes" > "$TMP/up/good.tar"; echo "other bytes" > "$TMP/up/evil.tar"
+good_sha="$( (sha256sum "$TMP/up/good.tar" 2>/dev/null || shasum -a 256 "$TMP/up/good.tar") | cut -d' ' -f1)"
+mirrored() { # NAME URL MIRROR: gathers one entry from a manifest of its own; what it says goes to $out, its answer to $rc
+    printf '[cache.%s]\nfile = "%s.tar"\ndir = "cache"\nurl = "%s"\n%ssha256 = "%s"\nfeeds = "a feed"\nforageable = "download"\n' "$1" "$1" "$2" "${3:+mirror = \"$3\"
+}" "$good_sha" > "$TMP/mirror.toml"
+    rc=0; out="$(FORAGE_ROOT="$TMP" MANIFEST="$TMP/mirror.toml" "$FORAGE" "cache.$1" 2>&1)" || rc=$?
+}
+mirrored first "file://$TMP/up/good.tar" "file://$TMP/up/evil.tar"
+if [[ $rc == 0 && "$out" != *mirror:* ]] && cmp -s "$TMP/up/good.tar" "$TMP/cache/first.tar"; then ok "B11 the first server is asked first, and its mirror not at all"; else bad "B11 first server ($rc): $out"; fi
+mirrored second "http://127.0.0.1:9/good.tar" "file://$TMP/up/good.tar"
+if [[ $rc == 0 && "$out" == *"download failed (http://127.0.0.1:9/good.tar)"*"from its mirror: file://"*"sha256 OK"* ]] && cmp -s "$TMP/up/good.tar" "$TMP/cache/second.tar"; then ok "B11 the mirror serves when the first does not answer"; else bad "B11 mirror ($rc): $out"; fi
+mirrored third "http://127.0.0.1:9/good.tar" "file://$TMP/up/evil.tar"
+if [[ $rc != 0 && "$out" == *MISMATCH* ]]; then ok "B11 a mirror with other bytes is refused"; else bad "B11 other bytes ($rc): $out"; fi
+mirrored fourth "http://127.0.0.1:9/good.tar" ""
+if [[ $rc != 0 && "$out" == *"download failed"* && "$out" != *mirror:* ]]; then ok "B11 without a mirror the failure stands"; else bad "B11 no mirror ($rc): $out"; fi
+mirrored fifth "http://127.0.0.1:9/good.tar" "file://$TMP/up/none.tar"
+if [[ $rc != 0 && ! -s "$TMP/cache/fifth.tar" ]]; then ok "B11 two failures are a failure"; else bad "B11 two failures ($rc): $out"; fi
+
 # --- C. clone-sparse: a pinned UPSTREAM + an in-repo patch series --------------
 # A local upstream stands in for the network: two dirs (one inside the cone, one
 # outside), a tag, and a one-patch series made with format-patch (series/p). A
