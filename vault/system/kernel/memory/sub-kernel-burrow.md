@@ -9,7 +9,7 @@ guarded-by: [inv-i7, inv-i32, inv-i44]
 validated-by: [spec-burrow, spec-cow, spec-capacity, spec-payer, gate-smp]
 locks: [lock-burrow]
 created: 2026-08-02
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -878,8 +878,8 @@ zero their whole chunk at create; the sparse types zero one page per fault,
 which is the point.
 
 A chunk can be 256 MiB (`SYS_BURROW_ATTACH`), and a populate the whole budget.
-`burrow_create_anon` takes its block unzeroed and zeroes it 256 pages at a time
-(`pages_zero`), and `burrow_lazy_populate` fills page by page; both ask
+`burrow_create_anon` takes its block with `KP_ZERO_LATER` and zeroes it 256 pages at a time
+(`pages_zero`, which passes over a page that says it is clean, [[sub-kernel-mm-phys]]), and `burrow_lazy_populate` fills page by page; both ask
 `sched_loop_pause` in between and answer a dying thread as they answer a full pool,
 with everything given back (the block unwiped: it has had nothing but zeros written to it). So neither may be called under a spin lock.
 `SYS_BURROW_ATTACH` zeroed under `as->lock` until 2026-12-25, and every page fault

@@ -6,7 +6,8 @@
 // refusal, or the map: all RAM when it is not the banks, banks, held, nomap, the memory for devices or why there is none, the frames, the free runs, and the pages
 // that are used and free. Then every page is taken from the buddy, one by one, and has
 // to be a free one and to come once; and when all are back no block may lie over a page
-// that was not free. Status: 0 done, 5 the buddy did not agree, 2 anything else.
+// that was not free. No page of a board says that it is clean: nobody has wiped one. Status: 0 done,
+// 5 the buddy did not agree, 2 anything else.
 //
 // With the argument "tables" the direct map's tables take their place before the frames do, as in
 // the kernel, and are told in a line. (tools/test-ram-trees.py)
@@ -38,6 +39,8 @@ static int buddy_agrees(const struct ram_map *m, struct ram_range span) {
     for (struct ram_range r = { 0, 0 }; ram_next_free(m, &r); )
         for (paddr_t pa = r.start; pa < r.end; pa += PAGE_SIZE, count++) is_free[(pa - span.start) / PAGE_SIZE] = 1;
     if (g_zone0.total_free_pages != count || count != ram_free_pages(m)) return 5;
+
+    for (u64 i = 0; i < pages; i++) if (_g_struct_pages[i].flags & PG_CLEAN) return 5;
 
     struct page **taken = calloc(count + 1, sizeof(*taken));
     u64 n = 0;

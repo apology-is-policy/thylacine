@@ -1,8 +1,8 @@
 # The board's text on a monitor
 
 2026-12-30, Leda; reviewer Astra (Yap 1822 to 1833 and 1892, in the text). **Voted by the operator on 2026-12-30 (votes 55 to 57, section 9).** Built: `vault/system/kernel/devices/sub-kernel-fwscreen.md`;
-no board has run it yet. The look at
-the unit with an ordinary Linux card is done (8).
+the uConsole showed it at its first start (8b). The look at
+the unit with an ordinary Linux card is in 8.
 
 ## 1. What it is for
 
@@ -206,6 +206,19 @@ to make the count of displays come out right. Nothing shows that the line is nee
 
 **Not in the first `config.txt`** (Astra): `display_default_lcd=0`, which is for a Raspberry Pi touch display that was detected, and `hdmi_force_hotplug=1`, which makes up a monitor, so that a count of displays
 says nothing. The monitor is attached before the start. `hdmi_force_hotplug:0=1` only in a separate diagnostic, asked for, once the detection has been seen to fail.
+
+## 8b. The first start of our kernel on the unit, 2026-12-30T23:17Z
+
+76955c6b7 with the word on the card, a capture stick on the HDMI socket, a film from before the unit was switched on. What the film says of what nobody could know before:
+
+| | |
+|---|---|
+| Does this firmware give a picture to a kernel that asks? | **Yes.** With `start4.elf` of raspberrypi/firmware 9e4cd2592a, `gpu_mem=76` and `max_framebuffers=2`. |
+| Does it scale 1280 x 720? | **Yes**, by 1.366 on 1920 x 1080, and it leaves a black border of 85 columns and 48 lines around it (its overscan; our `config.txt` says nothing of that). Every line can be read. |
+| Are the colours in the order that we wrote them? | **Yes.** The bar is (31, 59, 86) on the film and (32, 60, 87) in the rehearsal's picture. |
+| Is the start itself on the film? | **Not its beginning.** The stick gave its first picture when 31 lines stood there and the oldest had left the screen already. The firmware's own picture is not on it either. |
+
+The last line stood there for the minutes that the film goes on, and no line is missing between the first that can be read and the last.
 
 ## 9. What the operator decided
 

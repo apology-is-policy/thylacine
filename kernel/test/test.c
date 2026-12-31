@@ -1280,6 +1280,11 @@ struct test_case g_tests[] = {
     { "phys.a_page_on_its_way_out_is_had", test_phys_a_page_on_its_way_out_is_had, false, NULL },
     { "phys.who_waits_for_a_turn_keeps_no_cache_off", test_phys_who_waits_for_a_turn_keeps_no_cache_off, false, NULL },
     { "phys.a_wrong_order_wipes_nothing", test_phys_a_wrong_order_wipes_nothing, false, NULL },
+    { "phys.a_page_keeps_its_word_through_blocks", test_phys_a_page_keeps_its_word_through_blocks, false, NULL },
+    { "phys.a_clean_page_is_not_cleared_again", test_phys_a_clean_page_is_not_cleared_again, false, NULL },
+    { "phys.a_block_in_pieces_is_not_cleared_again", test_phys_a_block_in_pieces_is_not_cleared_again, false, NULL },
+    { "phys.a_doubt_sees_the_last_word", test_phys_a_doubt_sees_the_last_word, false, NULL },
+    { "phys.what_a_device_knows_is_never_clean", test_phys_what_a_device_knows_is_never_clean, false, NULL },
     { "slub.kmem_smoke",               test_slub_kmem_smoke,               false, NULL },
     { "slub.leak_10k",                 test_slub_leak_10k,                 false, NULL },
     { "slub.kmalloc_overflow_guard",   test_slub_kmalloc_overflow_guard,   false, NULL },
@@ -5850,6 +5855,7 @@ struct test_case g_tests[] = {
     { "stalk.path_calls_need_no_handle", test_stalk_path_calls_need_no_handle, false, NULL },
     { "stalk.path_calls_at_a_memory_limit", test_stalk_path_calls_at_a_memory_limit, false, NULL },
     { "stalk.path_too_long", test_stalk_path_too_long, false, NULL },
+    { "phys.whoever_says_it_is_clean_is", test_phys_whoever_says_it_is_clean_is, false, NULL },
     { "account.the_ledger_is_the_pool_at_the_end", test_account_the_ledger_is_the_pool_at_the_end, false, NULL },
     { NULL, NULL, false, NULL },          // sentinel
 };
@@ -6894,6 +6900,7 @@ void test_run_all(void) {
     g_test_irqs = spin_lock_irqsave(NULL);
     spin_unlock_irqrestore(NULL, g_test_irqs);
     clock_test_note();
+    phys_doubt_clean_for_test(true);
 
     bool own_thread_awake = false;
     (void)test_own_threads_rest();
@@ -7285,6 +7292,8 @@ void test_run_all(void) {
             passed_count++;
         }
     }
+
+    phys_doubt_clean_for_test(false);
 
     // The waits' positive control (test.h). "spun" counts guards that actually
     // had to wait; a zero there means every one of them is inert on this

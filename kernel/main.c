@@ -988,6 +988,12 @@ void boot_main(void) {
     joey_root_kproc_at_devramfs();
     uart_puts("  tests:\n");
     test_run_all();
+    // For a gate whose devices and programs come after the suite: from here on too each page that
+    // says it is clean is read before that is believed (mm/phys.h).
+    if (dtb_bootargs_has_token("thylacine.doubt-clean")) {
+        phys_doubt_clean_for_test(true);
+        uart_puts("  phys: a page that says it is clean is read first, for good\n");
+    }
     uart_puts("  tests: ");
     uart_putdec(test_passed());
     uart_puts("/");

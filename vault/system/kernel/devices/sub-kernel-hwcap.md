@@ -23,7 +23,7 @@ design:
   - "docs/ARCHITECTURE.md section 13"
   - "docs/VIRTIO-PCI-DESIGN.md"
 created: 2026-08-02
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 ## A refused create says why (2026-12-14, operator votes M84, M89, M90)
 
@@ -113,6 +113,10 @@ driver bug cannot leak a previous user's bytes through descriptor padding, and s
 a client's first view of a shared surface cannot be another surface's stale
 pixels. A block that goes back is wiped as well, as every page is
 (`free_pages_in_turns`, [[sub-kernel-mm-phys]]); one that is set aside for a device that may still write is not.
+Once an address of the buffer was told (`addressed`, set by `kobj_dma_tell` before anything else it decides), its pages go back by
+`free_device_pages` (2026-12-31): wiped, and without the word that they are clean. The kernel stops these devices when their
+driver dies and not when it closes one buffer, so a write that comes late can still land there, and the clearing at the next
+allocation is what keeps it from the next owner. A surface whose address nobody was told says that it is clean like any other page.
 
 Where a board keeps memory for its devices, a plain buffer comes from there
 (`dma_create_uncached`, [[sub-kernel-devmem]]) and the cursors of that region are the partition. It is one

@@ -473,12 +473,15 @@ void *kpage_alloc(unsigned flags);  /* returns kernel direct-mapped VA */
 void  kpage_free(void *p);
 ```
 
-Flags: `KP_ZERO` (zero on alloc), `KP_NOWAIT` (return NULL instead of wait).
+Flags: `KP_ZERO` (zero on alloc), `KP_ZERO_LATER` (the caller zeroes the block in pieces, before it writes to it), `KP_NOWAIT`
+(return NULL instead of wait).
 
 **What is free holds nothing** (operator vote 2026-12-29). `free_pages` wipes a block, whoever had it, `kmem_cache_free` wipes an
 object, and a dead thread's kernel stack is poisoned as it comes back. So what a program, a call or a cache of files held in memory
-goes when they do, also for one who reads the machine's memory from outside: a debugger on the host, a saved machine. An allocation
-still zeroes what it promises zeroed, for a block that was never given out is as the board left it. A large block is wiped in pieces of
+goes when they do, also for one who reads the machine's memory from outside: a debugger on the host, a saved machine. A page that was
+wiped so says it of itself for as long as nobody has it (`PG_CLEAN`), and an allocation that promises zeros clears only the pages that do
+not: what was never given out is as the board left it, and a buffer whose address a device was told is wiped and says nothing, since a
+device can be late. A large block is wiped in pieces of
 256 pages, with the CPU offered between two (section 8.12). The rule for whoever holds a spin lock: one such piece in one hold at the
 most, under a lock that only the space's own threads wait for. What a cache gives up is taken off under the lock
 that everybody reads files or starts programs by, and freed behind it. Outside of this: the stack

@@ -5,7 +5,7 @@ fourth runs magazines_drain_all and magazines_held_pages. Clean: no race report,
 owners, every page back in the zone exactly once. Each mutant drops one side's
 lock and must draw a TSan race report, and so must the pre-lock bodies (source and
 header of the tree at PRE_LOCK, read with git); the others make the last try before a
-refusal refuse with pages free. --mutants runs them all. --source models any other
+refusal refuse with pages free, or forget what a page says of itself (PG_CLEAN). --mutants runs them all. --source models any other
 copy of magazines.c, with the header it was written for (--header), and must fail. Host doubles: zone, CPU id, spinlocks; an IRQ
 mask excludes nothing on a peer CPU. Not an ARM memory model.
 """
@@ -42,6 +42,11 @@ REFUSALS=[
  ('refill-parks','mag_refill','mag_short() ? 1 : MAGAZINE_SIZE / 2','MAGAZINE_SIZE / 2'),
  ('free-parks','mag_free','    if (mag_short()) {\n','    if (0) {\n'),
 ]
+# A page that is parked, or taken from there, goes on saying whether it is clean.
+WORDS=[
+ ('free-forgets-the-word','mag_free','page_becomes(p, 0);','p->flags = 0;'),
+ ('alloc-forgets-the-word','mag_alloc','page_becomes(p, PG_KERNEL);','p->flags = PG_KERNEL;'),
+]
 FULL_POOL='84'   # as many as permits: a short zone
 def unlock_too(label,body):
     # The matching releases go with the dropped acquire.
@@ -66,7 +71,11 @@ def model(source,header,mutant=None):
     for s in ('struct magazine {','struct percpu_data {'):
         i=header.index(s);structs.append(header[i:header.index('};',i)+2])
     t=(ROOT/'tools/host-tests/magazines.c').read_text()
-    for k,v in (('/* MAGAZINE_DEFINES */','\n'.join(defs)),('/* MAGAZINE_STRUCTS */','\n'.join(structs)),
+    page=(ROOT/'kernel/include/thylacine/page.h').read_text()
+    flags=re.findall(r'^#define PG_(?:KERNEL|CLEAN) .*?\)',page,re.M);becomes=re.findall(r'^static inline void page_becomes\(.*\}$',page,re.M)
+    assert len(flags)==2 and len(becomes)==1,(flags,becomes)
+    for k,v in (('/* PAGE_FLAGS */','\n'.join(flags)),('/* PAGE_BECOMES */','__attribute__((unused)) '+becomes[0]),   # an older source does not know it
+                ('/* MAGAZINE_DEFINES */','\n'.join(defs)),('/* MAGAZINE_STRUCTS */','\n'.join(structs)),
                 ('/* MAGAZINE_BODIES */',('static u32 g_mag_short;\n' if last else '#define NO_LAST_TRY\n')+('' if held else '#define NO_HELD\n')+('' if finds else '#define NO_FINDS\n')+
                  '\n\n'.join(bodies[n] for n in names))):
         assert t.count(k)==1,k;t=t.replace(k,v)
@@ -87,7 +96,7 @@ def main():
     if not a.source:legs+=[('clean-full',None,source,False,FULL_POOL)]
     if a.mutants and not a.source:
         legs+=[(m[0],m,source,True,'512') for m in MUTANTS]+[('pre-lock-'+PRE_LOCK,None,pre,True,'512')]
-        legs+=[(m[0],m,source,None,FULL_POOL) for m in REFUSALS]
+        legs+=[(m[0],m,source,None,FULL_POOL) for m in REFUSALS]+[(m[0],m,source,'words','512') for m in WORDS]
     with tempfile.TemporaryDirectory(prefix='magazines-') as tmp:
         for name,mut,body,must_race,pool in legs:
             f=Path(tmp)/(name+'.c');f.write_text(model(body,pre_header if body is pre else header,mut));exe=f.with_suffix('')
@@ -104,7 +113,10 @@ def main():
             # A mutant's race can corrupt the list and crash the run before its summary; the
             # report is what the leg asks for. A control has no such excuse.
             assert summary or (must_race and races),(name,'no summary: the run did not finish',r.returncode)
-            if must_race:
+            if must_race=='words':
+                assert r.returncode==6 and not races and not re.search(r'words=0\b',summary[0]),(name,'expected a page that forgot what it said',r.returncode,summary)
+                print(f'PASS {name}: a page forgot what it said; {summary[0]}',flush=True)
+            elif must_race:
                 assert races and r.returncode in (TSAN_EXIT,3),(name,'expected a race report',r.returncode,summary)
                 print(f'PASS {name}: {races} race report(s); {summary[0] if summary else "the race crashed it first"}',flush=True)
             elif must_race is None:
