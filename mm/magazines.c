@@ -185,13 +185,11 @@ struct page *mag_alloc_last(unsigned order) {
     return p;
 }
 
-bool mag_finds_last(unsigned order) {
-    u32 one[MAX_ORDER + 1];
-    for (unsigned o = 0; o <= MAX_ORDER; o++) one[o] = o == order ? 1u << order : 0u;
-    if (buddy_has(&g_zone0, one)) return true;
+bool mag_finds_last(const u32 pages[MAX_ORDER + 1]) {
+    if (buddy_has(&g_zone0, pages)) return true;
     __atomic_fetch_add(&g_mag_short, 1u, __ATOMIC_RELAXED);
     magazines_drain_all();
-    const bool has = buddy_has(&g_zone0, one);
+    const bool has = buddy_has(&g_zone0, pages);
     __atomic_fetch_sub(&g_mag_short, 1u, __ATOMIC_RELAXED);
     return has;
 }
