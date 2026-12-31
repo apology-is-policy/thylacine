@@ -113,6 +113,9 @@ page's process: as an address, as a number that makes two pages one document, or
   When the load comes to nothing the item goes back as it was, whatever was written meanwhile. Between two websites, what its former page wrote after it was given away is in it; beside a local page nothing is written into an item that was given away.
 - The numbers of loads can be guessed, and every process says what became of "its" load. So a process is heard only about a load of its own, in its own main frame, and not
   about one whose item is closed to it. What it says of any other counts as said without a number (fourth review, 2026-12-28).
+- A suspended page keeps its load records until it closes. A process can already be working on another page of the tab by then.
+  The browser retires records by process and page together, leaving the awaited load to finish separately. A restored loader that
+  takes a new navigation number reports the end of the old one.
 - At the first policy question the browser keeps its own request and load number, including the method, body, headers and fragment.
   HTTP can become HTTPS on the same host with the corresponding port. Local files, supplied content, history traversal and reload keep their own rules.
   For HTTP and HTTPS the browser marks the request as a main page and sets its first party to the address after any upgrade.

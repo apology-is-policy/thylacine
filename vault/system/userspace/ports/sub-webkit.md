@@ -713,6 +713,17 @@ under `thylacine/`.
   `shouldDropNavigationID` then checks redirects for an earlier action and compares both registrable domains for HTTP and HTTPS.
   On refusal `decidePolicyForNavigationAction` clears the identifier and the reference to the navigation together, before consulting history.
   The cases in `placetest.cpp` use WebCore requests and stand-ins for the navigation and action. A switch to a new process after an answer (`triggerBrowsingContextGroupSwitchForNavigation`) is for the site that the load asks for, and never for a local page (no test).
+- *Navigation lifetime.* In round 188, twenty changes of website left all 21 loads in the map. A closed page can lose its message
+  receiver before its loaders detach. The process can remain associated with the tab, so process cleanup alone cannot retire those loads.
+  In patch 0014, `WebNavigationState::addNavigation` records the process's `WebCore::PageIdentifier` on each load. This identifies
+  the particular `WebPage` within a tab. On a process handoff `continueNavigationInNewProcess` clears the old page number before the
+  previous provisional page can close and records the new one on attachment. A commit records the page that received the document.
+  `willCloseWebPage` clears only the closing process and page's records. It runs on final eviction (`SuspendedPageProxy::close`),
+  direct close on a swap and disposal of a provisional page, including a failed return. `m_awaitedNavigation` retains its existing
+  completion path. `clearNavigationsForPage` holds the removed loads until the map is consistent because releasing history can close other pages.
+  Resuming a page skips close. On Back or Forward, `WebPage::updateCachedDocumentLoader` can replace a loader's number without a detach.
+  It sends `DidDestroyNavigation` for the superseded number only when the two differ. For the settled, single-document visits in
+  `count-sites`, the active page and at most two cached pages account for at most three such records. Pending loads are outside that bound.
 - *Request sites.* `sameRequestSite` in `RequestSite.h` compares full registrable domains for two hosts.
   The network task uses it for a redirect and for the request's relation to the top site. The data store uses it for a download.
   `NetworkDataTaskCurl::upgradeToHTTPS` also requires two hosts with equal registrable domains before consulting transport policy.
@@ -820,7 +831,7 @@ under `thylacine/`.
   such an address everywhere else (start, redirect, changed address, a part of the page, `document.open`), and an unreachable address counts only with the browser's own substitute data. `mayHearOfOpener` keeps the
   opener's address from a process that may not know it. The check for the browser's own request is described above. Walks `poses`, `says-part-site`, `says-open-site`; faults 109, 110.
 - *Who made a blank page.* In patch 0014, `makerForDisplay` checks the process that sent the message. An HTTP or HTTPS origin needs a site
-  the browser sent it to (`hasGoneTo`). A file origin needs a local place (`localPlace().isGiven()`).
+  the browser sent it to (`hasGoneTo`, which keeps registered domains: the scheme and the exact host stay the process's word). A file origin needs a local place (`localPlace().isGiven()`).
   `WebPageProxy::createNewPage` saves the result on the navigation action before it reaches the window. `WKNavigationActionCopyOriginOfSource` copies only that result.
   At a main frame commit, the same check supplies `m_originOfPage`. A failed check or any other scheme leaves the maker unnamed.
   `WKPageIsBlankWithoutOpener` records a separate fact at that commit. A direct request for a blank address can qualify.

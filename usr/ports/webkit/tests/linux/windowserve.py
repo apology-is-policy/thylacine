@@ -4,6 +4,7 @@
 #   /never      takes the question and never answers      /gone   hangs up without an answer
 #   /half?N,MS  after MS sends a page's title and nothing that could be painted, and the rest N seconds later
 #   /act?CODE   a page that runs CODE when it is clicked  /closes?MS   one that closes itself
+#   /boxed?CODE the same without a name of its own: its server puts it into a box, and what it opens is free
 #   /busy       asks for a load of nothing without a pause      /restless   one that loads itself again and again     /roams   one that goes to another site without a pause and never gets there     /late?MS   an answer after a while      /stream   a page that never ends
 #   /homes      like /roams, but to its own site       /form       one whose click sends a form (/answer)      /zip   a file that is no page
 #   /marks?URL  is one link to URL, blue, and brown when that was visited
@@ -53,7 +54,8 @@ class Site(http.server.SimpleHTTPRequestHandler):
             query, _, before = query.partition(','); time.sleep(float(before or 0) / 1000)
             self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8'); self.end_headers()
             self.wfile.write(b'<!doctype html><title>half</title><script>onclick = () => document.title = "clicked unseen"</script>' + b'<!--' + b' ' * 4000 + b'-->'); self.wfile.flush(); time.sleep(float(query)); self.wfile.write(b'<body style="background:#123456">here')
-        elif path == '/act': self.say(PAGE % 'ready' + '<script>onclick = () => eval(decodeURIComponent(location.search.slice(1)))</script>')
+        elif path in ('/act', '/boxed'): self.say(PAGE % 'ready' + '<script>onclick = () => eval(decodeURIComponent(location.search.slice(1)))</script>',
+            *([('Content-Security-Policy', 'sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox')] if path == '/boxed' else []))
         elif path == '/page':
             title, _, code = urllib.parse.unquote(query).partition(','); self.say(PAGE % title + f'<script>{code}</script>')
         elif path == '/to': self.send_response(302); self.send_header('Location', urllib.parse.unquote(query)); self.send_header('Content-Length', '0'); self.end_headers()

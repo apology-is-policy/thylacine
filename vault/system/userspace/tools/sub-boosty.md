@@ -92,9 +92,12 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
   (`WKPageCopyOriginOfPage`). Both name a website only if the browser sent the reporting process there. A file gives `a local page` only if
   the browser gave that process a local place. For a website the line takes the registered site from `shownAddress` and prefixes
   `http://` for HTTP. An opened tab with no known maker says `another page` even if no commit follows.
+  The browser checks the maker's registered site. The scheme and the host below it are the reporting process's word, so a missing `http://` is no proof of a secure connection.
   At commit only the tab's own request for a blank address without an opener throughout the load (`WKPageIsBlankWithoutOpener`)
   can omit the label. Every other unknown maker reads `another page`. The tab's original opener still guides selection on close.
   Reload and Back or Forward preserve the omission only for an entry that earned it at commit, with the same opener check on each return.
+  A tab that moves to another process is out of its opener's hands once the page that was left is closed, so a blank page that its user asks for there has no label
+  (`blank-asked-far`). An opener without a name of its own, such as a sandboxed page, reads `another page` (`blank-asked-box`).
   After commit the old picture stays up to 300 ms, then the ground is shown until the new page paints (`m_awaitsPicture`, `m_isCovered`). When the display wants that place painted
   in the meantime, it gets the ground (`pictureWasDamaged`).
 - `tabAsksToClose` preserves an edit or a pending user destination in the replacement tab. A tab opened by a page
