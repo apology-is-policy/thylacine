@@ -41,7 +41,13 @@ pub enum Task {
     Record,
 }
 
-/// The one word behind the grant.
+/// Only the dedicated physical write comparison calls this parser.
+/// It cannot be asked for the weaker read record or an observation run.
+pub fn write_task(words: &[Option<&str>]) -> Option<Task> {
+    matches!(words, [Some("pool-record=3")]).then_some(Task::Record)
+}
+
+/// The one word behind the ordinary grant.
 pub fn task(words: &[Option<&str>]) -> Option<Task> {
     match words {
         [Some("ask-only")] => Some(Task::AskOnly),
@@ -189,8 +195,8 @@ pub fn own<M: Mail, W: World>(task: Task, mail: &mut Channel<M>, w: &mut W) -> b
     }
 }
 
-/// Only the simulated provider calls this. The physical task parser has
-/// no pool option. Each fresh answer must reproduce the whole record,
+/// Only the simulated provider and the private RAM write comparison.
+/// Each fresh answer must reproduce the whole record,
 /// including the maximum the firmware reported at startup.
 pub fn own_pool<M: Mail, W: World>(mail: &mut Channel<M>, w: &mut W) -> bool {
     let Some(text) = first(Task::Record, mail, w, POOL_QUERY) else { return false };
