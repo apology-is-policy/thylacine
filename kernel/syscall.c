@@ -2261,11 +2261,12 @@ static bool rw_run_on(struct rw_run *r, u64 n, u64 asked) {
 // on: a stopped Proc is to hold no stage.
 //
 // With no room for a stage the transfer goes on with what the frame holds, as a
-// file's may end early. A message's may not (spoor_keeps_messages), so that one is
-// refused.
+// file's may end early; that is a short step, and with O_NONBLOCK the answer. A
+// message's may not (spoor_keeps_messages), so that one is refused.
 static s64 spoor_write_staged(struct Proc *p, struct rw_run *r, const struct sys_user *u,
                               u64 len, bool *on) {
     struct Thread *t = current_thread();
+    const u64 asked = len;
     u8 frame[SYS_RW_STACK];
     struct sys_stage st;
     const bool whole = spoor_keeps_messages(r->f.c);
@@ -2284,7 +2285,7 @@ static s64 spoor_write_staged(struct Proc *p, struct rw_run *r, const struct sys
     if (sys_user_move(u, scratch, len, /*in=*/true) == len) {
         do {
             n   = rw_file_write(r->f, scratch + done, len - done, r->positioned, r->off);
-            *on = n > 0 && rw_run_on(r, (u64)n, len - done);
+            *on = n > 0 && rw_run_on(r, (u64)n, asked - done);
             if (n > 0) done += (u64)n;
             sched_yield_if_asked();
         } while (*on && done < len && !thread_stop_requested(t) && !thread_die_pending(t));

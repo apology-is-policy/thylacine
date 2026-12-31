@@ -745,10 +745,11 @@ void test_sys_prw_pipe_not_seekable(void) {
 #define NR_LEN  ((u64)P9_DATAGRAM_MAX + P9_DATA_ADDR_LEN)
 static struct {
     struct Proc *p;
+    struct Spoor *file;
     u64    va;
     hidx_t fd[2];                       // a file, a conversation
-    s64    budgeted[4], pooled[2][4], full[2][4], few[2][4], closed, before, staged;
-    u32    budget_held, pool_held, pool_back, cut, unseen, whole, counted, fits, call_end;
+    s64    budgeted[4], pooled[2][4], full[2][4], few[2][4], unwaited, closed, before, staged;
+    u32    budget_held, pool_held, pool_back, cut, unseen, whole, counted, fits, call_end, unwaited_calls;
     u64    bounce_end;
     bool   there, past, last, on;
 } g_nr;
@@ -839,6 +840,12 @@ static long nr_legs(void *arg) {
             g_nr.few[i][k] = nr_call(g_nr.fd[i], k);
             g_nr.unseen   += i == 1 && g_nr_calls == 0;
         }
+    // What the frame took is short of what was asked, and with O_NONBLOCK that is the
+    // answer: the Dev may not know the flag and hold the next piece.
+    spoor_flag_set(g_nr.file, CNONBLOCK);
+    g_nr.unwaited       = nr_call(g_nr.fd[0], 2);
+    g_nr.unwaited_calls = g_nr_calls;
+    spoor_flag_clear(g_nr.file, CNONBLOCK);
     p->page_budget  = whole;
     g_nr.call_end   = p->call_pages;
     g_nr.bounce_end = p->bounce_bytes;
@@ -858,6 +865,7 @@ void test_sys_prw_no_room_for_the_stage(void) {
     for (u32 i = 0; open && i < 2; i++) {
         struct Spoor *c = spoor_alloc(&g_nr_dev);
         if (c) c->qid.type = i == 0 ? QTFILE : QTPOLL;
+        if (i == 0) g_nr.file = c;
         g_nr.fd[i] = c ? handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, c) : -1;
         open = g_nr.fd[i] >= 0;
     }
@@ -890,6 +898,8 @@ void test_sys_prw_no_room_for_the_stage(void) {
     TEST_ASSERT(g_nr.on, "each piece where the last one ended");
     TEST_EXPECT_EQ(g_nr.unseen, 8u, "the conversation's sees nothing");
     TEST_EXPECT_EQ(g_nr.bounce_end, (u64)PROC_BOUNCE_MAX, "no budget was taken past its bound");
+    TEST_EXPECT_EQ(g_nr.unwaited, (s64)SYS_RW_STACK, "with O_NONBLOCK the first piece is the answer");
+    TEST_EXPECT_EQ(g_nr.unwaited_calls, 1u, "and the Dev is not asked for the next");
     TEST_EXPECT_EQ(g_nr.closed, -(s64)T_E_BADF, "a number that is not open");
     TEST_EXPECT_EQ(g_nr.staged, g_nr.before, "a negative offset is what it is without a stage");
 }

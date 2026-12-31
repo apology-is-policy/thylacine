@@ -25,7 +25,7 @@ design:
   - "docs/VIVARIUM.md"
   - "docs/LINEAGE.md"
 created: 2026-08-03
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -1394,13 +1394,22 @@ steps, and each would ask the machine for its last try. A message is asked for w
 try, since its refusal reaches the program.
 
 There is one staging function each way, `spoor_write_staged` and `spoor_read_staged`,
-on a file the caller holds, at the cursor or at an offset. Each is one STEP of a
-transfer, and `spoor_rw_user` is the one loop over steps, for SYS_READ, SYS_PREAD,
+on a file the caller holds, at the cursor or at an offset. A read's stage serves one STEP
+of a transfer, a write's as many as the Dev makes of the bytes in it. `spoor_rw_user` is
+the one loop over stages, for SYS_READ, SYS_PREAD,
 SYS_WRITE, SYS_PWRITE (by way of `sys_write_staged` / `sys_read_staged`, which look
 the handle up first), SYS_VECTOR_IO, and a guest's readv and writev (by way of
-`sys_vector_io`):
+`sys_vector_io`). What follows a step, and at which place, is `rw_run_on`'s to say for
+both directions (`struct rw_run`):
 
-- A step stages `SYS_RW_MAX` (128 KiB) at most, and to or from a conversation
+- **A write's bytes are staged once.** The 9P client takes one message's worth a call, so
+  a write of 64 KiB over a session of 8 KiB messages is nine steps. Until 2026-12-31 each
+  of them staged all that was left again: 4.5 times the bytes, copied in and, since freed
+  pages are wiped ([[sub-kernel-mm-phys]]), wiped again behind each step. A pipe and a
+  conversation's file loop inside their Dev and never had it. A stop ends the use of the
+  stage early: the block goes back before the call parks, and what is left is staged again
+  behind it (`sys_prw.a_long_write_is_staged_once`).
+- A stage holds `SYS_RW_MAX` (128 KiB) at most, and to or from a conversation
   `SYS_RW_CONV`: its largest datagram behind the header, and a byte more for netd to
   refuse. A long stream write to netd therefore goes in steps of 32 KiB, every one
   but the first at `P9_DATA_ASK | P9_DATA_REST`, so that an error that stops the
@@ -1415,7 +1424,9 @@ the handle up first), SYS_VECTOR_IO, and a guest's readv and writev (by way of
   handle's on a Dev with `read_now`, the open file's on every other) a
   short step is the answer, unless the file is stored: only pipes, `/srv` connections,
   conversations and a terminal's slave know the flag, and the server of a terminal's
-  master takes what fits and would hold the next step.
+  master takes what fits and would hold the next step. Short is measured against what the
+  stage was to hold: the 4 KiB of the frame, where there was no room for a block, are a
+  short step too, and the answer.
 - **A read goes on only where the bytes are stored** (`Dev.stored`,
   [[sub-kernel-dev]]): a page of a cached file, or a 9P message, ends such a read
   short of what it asked for, with more behind it. Every other read is one question.
@@ -1439,7 +1450,7 @@ its first short step: a writev of 8 KiB on a pipe stopped at 4, one of more than
 lost the rest. Tests: `vivarium.a_vector_is_one_transfer` (steps, offsets, cursor),
 `pipe.a_long_write_is_whole`, `sys_prw.no_room_for_the_stage`,
 `sys_prw.a_short_answer_goes_on`, `sys_prw.a_long_call_gives_way`,
-`sys_prw.a_long_call_parks_for_a_stop`.
+`sys_prw.a_long_call_parks_for_a_stop`, `sys_prw.a_long_write_is_staged_once`.
 
 (A call with both a dead
 descriptor and an unmapped buffer is EBADF, as on Linux; until 2026-12-23 the
