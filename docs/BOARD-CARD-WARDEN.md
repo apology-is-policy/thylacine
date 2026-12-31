@@ -1849,6 +1849,41 @@ even when the supported maximum would fit. The record and cardfs
 arguments are unchanged. The earlier broker guide and discovery
 comment were corrected at `93c544283`.
 
+### Combined checks after review 67, 31 December 2026
+
+`fa42c8aa6` separates the clock commitments and fixes the mixed-version
+tests. `a3ebb896c` restricts the old writable form to equal rates and
+keeps the register write delay throughout split-clock access. Below
+6.4 MHz input a divider of 32 would leave the controller below 200 kHz.
+The delay does not make an arbitrarily slow or stopped clock usable.
+
+A passing `board-owner-boots.py` run used to be possible with the old
+owner and rate. For cases other than `trial` the checker now requires
+the pool request, the fifth firmware answer and the card's 50,000 kHz
+upper rate in that order before the card server's READY announcement.
+On the success path Warden logs before spawning the owner. The owner
+logs its first answer before settling. The probe reports the card once
+before serving. The checker at `b6a9c60b8` counts all three kinds of
+announcement before validating the contents. An extra old rate or
+owner request beside the expected one fails too. A later repeat of
+the fifth line during withdrawal is outside that startup window.
+
+Leda reported the combined GitHub results in Yap 2275. The program
+sources at `a3ebb896c` remain unchanged through `c521699e5`.
+
+| Check | Result |
+|---|---|
+| Board guards, owner, Warden, mailbox, Lictor, joey, board read and first boot harnesses | Passed, including both mixed-version and commitment faults. The owner caught 120 planted faults in 28 tests. |
+| Cross-builds and read-only starts at `a3ebb896c` | Built successfully. All 15 read-only guest starts passed. |
+| Guest log checker at `b6a9c60b8` | 306 cases passed and 233 planted faults caught |
+| Card at `c521699e5` | 80 tests passed and 377 planted faults caught. Three malformed-rate faults had escaped because the writable profile rejected unequal rates first. The corrected test asks as a reader and requires the parsing error. |
+
+Pending at this checkpoint are `late`, `high`, `killed` and `last` on
+a disposable copy of the emulated card with EMC2. The earlier four
+starts on the old contract cannot substitute. The guest firmware
+always supplies 500 MHz. The changing-maximum cases run on the host.
+No physical write profile is enabled.
+
 ### Earlier verification
 
 * Review 57A on 29 December used Leda's `7b882e335` with the Warden
