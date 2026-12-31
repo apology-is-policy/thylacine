@@ -111,5 +111,3 @@ What each patch changes, and why, is recorded in `docs/browser-status.md`.
 | 0012 | `pagepaint`, the program that paints a page without a display | `webkit` |
 | 0013 | confined page and network processes with separate roots and no inherited environment or terminal. The browser reads local pages itself | `webkit` |
 | 0014 | what a window asks of the port: keys, the pointer, the wheel, text selected by mouse, the caret, the controls' font; the target `Boosty` (its source is `usr/boosty`) | `webkit` |
-| 0015 | what one tab may take, and what goes in and out of a page: a memory account for each page's process, memory pressure, the clipboard, downloads, files for a page, `<select>` lists, words in a page | `webkit` |
-| 0016 | a count of the history and outstanding loads of a page for the paper screen | `webkit` |

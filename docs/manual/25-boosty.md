@@ -23,8 +23,7 @@ boosty example.org
 ```
 
 You can give several addresses on the same command line. Each opens in a
-separate tab, up to 100 tabs if there is room for their pages. Without an
-address, Boosty opens an empty tab.
+separate tab, up to 24 tabs. Without an address, Boosty opens an empty tab.
 You can start typing as soon as you see `Address` in the field. The shell
 waits until you close the window. To keep using the shell, append ` &` to
 the command.
@@ -36,8 +35,7 @@ again.
 When you enter an address or step back or forward, Boosty dims the whole
 destination address while it waits for the page. You may still see the
 previous page, but it no longer receives keys or clicks. Press Escape to stop
-the request when the page has the keys. In the address field, Escape ends
-the edit first.
+the request. If you are editing the address, the first Escape ends the edit.
 
 ### Enter an address
 
@@ -97,104 +95,27 @@ the same file independently in another tab gives it a separate store.
 
 ### Use several tabs
 
-Ctrl+T opens an empty tab. Ctrl+W closes the current tab. A page can ask
-whether you want to leave. Closing the last tab closes the window. If the last
-page closes itself, the tab stays open. Boosty keeps any address you
-are editing or have just requested.
+Ctrl+T opens an empty tab. Ctrl+W closes the current tab. When you close
+the last tab, the window closes. If the last page closes itself, the tab
+stays open. An address you are editing or have just asked for survives
+the page closing itself.
 
 To open a link behind the current tab, click it with the middle button or
 hold Ctrl while you click. This works for ordinary web and file links that
 use a GET request without a body. A frame within a page must also have
 permission to open a new tab.
 
-A click or key press sent to a page allows it to open one tab. Once 80 tabs
+A click or key press sent to a page allows it to open one tab. Once 20 tabs
 are open, including those you opened yourself, pages and background links
-cannot open another. You can use Ctrl+T up to the window limit of 100 if
-there is room for another page. If Boosty refuses a new tab, close one first.
-A refused request can produce a notice in the current tab. A background link
-can also leave the window unchanged without a notice.
+cannot open another. You can still use Ctrl+T up to the window limit of 24.
+At that limit, close a tab first. A refused request can produce a notice in
+the current tab. A background link can also leave the window unchanged
+without a notice.
 
 Each tab remembers which website links you have visited until you close
 the tab. A page can show visited links in a different colour. Marks for
 visits between local pages last only as long as their local data and are
 unavailable to websites.
-
-When the line of tabs is full, use the arrows at its ends or the mouse wheel
-to move along it. A background tab may go to sleep to free memory. Its tab
-remains in the line. Select it to load the page again.
-
-### Answer a page's question
-
-A page can show a message, ask for a decision or a line of text, or ask you
-to stay when you leave it. Boosty displays the question in a box below the
-address field. The heading describes the page and can also name a frame
-within it. Press Enter to accept or Escape to refuse, or click a button.
-Boosty accepts an answer after the box has been visible for half a second.
-An earlier key press or click restarts this interval.
-
-The page waits until you have answered, while the other tabs and the keys of
-the window continue to work. A tab in the background that has a question is
-marked in the line of tabs. From its second question on, a page can be
-silenced with Ctrl+Enter, `No more of these`. This also refuses the page's
-questions that are waiting, and lasts until the tab shows another page.
-
-A site that requires a name and a password asks in the same kind of box. Boosty
-remembers both until the window is closed and writes them nowhere. When the
-connection is not encrypted, the box says that others may read them.
-
-If reloading a page would send a form again, Boosty asks first. Choosing
-`Send again` can repeat the original action.
-
-### Save a file
-
-When a link leads to a file that Boosty does not display, or when a site
-offers one, a box asks whether to save it and under which name. The file is
-written to `~/downloads`. If that name is taken, Boosty adds a number and
-leaves the existing file as it is.
-
-Lines at the bottom of the window show the progress of each file, and the sign
-at the end of a line cancels the transfer or removes the line. Closing the
-window cancels unfinished downloads. The first attempt to close it displays
-a warning and leaves the window open.
-
-Up to four files of a tab can wait for your answer or for their server. Boosty
-refuses further ones and says so. Closing the tab ends those that are waiting.
-
-### Give a file to a page
-
-When a page asks for a file, a box asks for its path. Relative paths begin at
-your home directory. The names that match what you have typed are listed below
-the line. Choose one with the arrow keys, complete it with Tab or click it.
-Names that begin with a dot are listed only after you have typed the dot. When
-a page accepts several files, enter them one after another and finish by
-pressing Enter alone.
-
-The page receives a copy of the file and its name. It does not learn the
-directory the file is in. If the page's process ends and you load the page
-again, choose the file once more. If you reload a form response, the same file
-can be sent again with the form.
-
-### Find words in a page
-
-Press Ctrl+F and type. The page scrolls to the first place where the words
-stand, all places are marked, and the finder shows which of them is selected,
-such as `3 of 12`. Enter or F3 goes to the next place, and Shift with either
-key to the previous one. Escape closes the finder. Capital and small letters
-are treated alike.
-
-### Copy and paste
-
-Select text in a page and press Ctrl+C to copy it, and Ctrl+V to paste it into
-a form, the address line or the finder. Ctrl+Shift+V pastes plain text without
-its formatting. The right mouse button opens a menu with the same actions, and
-with the actions for a link when the pointer is on one.
-
-Selected text, links and the things that a page offers for it can be dragged to
-another place in the same page. The sign beside the pointer shows whether that
-place accepts them, and Escape ends the drag.
-
-In this version the clipboard connects the pages and lines of one Boosty
-window. It does not reach other programs. Text of up to 1 MiB can be copied.
 
 ### Browse privately
 
@@ -245,10 +166,8 @@ clock first, since an incorrect date can make a valid certificate fail.
 | Ctrl+9 | Go to the last tab. |
 | Alt+Left, Alt+Right | Go back or forward one step. |
 | Ctrl+R, F5 | Reload the page or retry a request. |
-| Ctrl+F | Find words in the page. |
-| Ctrl+G, F3 | Go to the next match. Hold Shift to go to the previous one. |
 | Ctrl+Plus, Ctrl+Minus, Ctrl+0 | Enlarge, reduce or reset the page's size. |
-| Escape | End a drag, dismiss a menu, refuse a question, close the finder or end an edit as applicable. Otherwise stop a request if possible. The page can receive Escape when there is nothing to stop. |
+| Escape | While editing, dismiss the notice and end the edit. Otherwise stop a request if possible. The page can receive Escape when there is nothing to stop. |
 
 ### Command reference
 
@@ -268,10 +187,10 @@ as it would text entered in the address line.
 
 ### Limitations
 
-This version does not print, does not exchange text with other programs, and
-cannot drag from one page or program to another. A page cannot be given a
-whole directory. A file that is offered for saving by a site that asks for a
-name and password at that moment is refused.
+This version has no menu, downloads, printing or dialogs. It cannot answer
+a site's request for a user name and password in a browser dialog. If
+reloading a page would send a form again, Boosty displays a notice. Return
+to the form to submit it again.
 
 ## Technical Details
 
@@ -318,39 +237,6 @@ window skips the lock.
 A website can appear in a frame inside another website's page. What it puts
 into local storage or a database there is kept apart from what it stores in a
 tab of its own.
-
-### Sleeping tabs
-
-A page process can use up to 512 MiB or a quarter of the memory available
-to your programs together, whichever is less. A page that exceeds its
-allowance can end. Boosty reports this in the tab.
-
-When the number of page processes exceeds 24, Boosty releases cached pages
-first, then puts eligible background tabs to sleep, starting with the one
-you viewed least recently. Returning to a sleeping tab reloads its page and
-restores the scroll position. State held only by its scripts is lost.
-
-When less than an eighth of the memory available to your programs or the
-machine remains, Boosty can put a tab to sleep each second even below that
-limit.
-
-Boosty keeps the current tab awake. It also keeps a tab awake while it plays
-sound, has an open question, awaits a page you requested or shares a process
-with another tab. Pages you have typed into, dropped something into or given
-a file to stay awake, as do pages that would need a form sent again. An
-otherwise eligible page that is still loading gets half a minute after it
-arrived or was last seen. At 30 page processes, if no tab can sleep, Boosty
-refuses to open another tab.
-
-Workers that cannot run alongside a page of their site share up to four
-additional processes. Each gets a quarter of a page's allowance.
-
-### What a page learns from the clipboard
-
-A page receives clipboard text when you paste into it. If you copied from
-a page in this window, formatting can accompany the text. A page can copy
-within five seconds of a key press, click or command you gave it. Boosty
-removes control characters other than tabs and line breaks from copied text.
 
 ### Compiled scripts
 

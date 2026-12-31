@@ -1,4 +1,4 @@
-From 7190230082a9ad195f4f3ba65f681494e2afc5b6 Mon Sep 17 00:00:00 2001
+From 606f90c3a52f9b90fdc0d3338f995a8b6b5790a8 Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
 Date: Mon, 28 Dec 2026 08:07:05 +0100
 Subject: [PATCH] thylacine: B-6 what a browser's window needs of the engine
@@ -55,6 +55,11 @@ the target. It speaks to the engine through the C interface.
   and fromLink compare the domain for cookies separately from the
   scheme-aware link site (behind-reload-moved and behind-reload-moved-keeps).
   A prior cookie restriction still holds (behind-reload-strict).
+- Carry the browser's redirect limit with a continuing main link load.
+  Keep the stricter Fetch Metadata site after the loader's own checks.
+  A previous cookie restriction survives a process change. Every Curl
+  redirect keeps that restriction, including redirects of frames and
+  subresources. Direct input still reports none.
 - A short parsed page can be ready to display while an image is loading.
   Recheck the visual threshold after parsing and after a stylesheet or
   font finishes, even when nothing needs a new layout.
@@ -89,18 +94,19 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  Source/WebCore/history/HistoryItem.h          |  11 +
  Source/WebCore/loader/DocumentLoader.h        |  10 +
  Source/WebCore/loader/FrameLoadRequest.h      |   7 +
- Source/WebCore/loader/FrameLoader.cpp         |  82 +++-
+ Source/WebCore/loader/FrameLoader.cpp         |  83 +++-
  Source/WebCore/loader/FrameLoader.h           |  14 +
  Source/WebCore/loader/FrameLoaderTypes.h      |   3 +
  Source/WebCore/loader/HistoryController.cpp   |  62 +++
  Source/WebCore/loader/HistoryController.h     |  21 +
- Source/WebCore/loader/VisitSource.h           |  44 ++
- .../loader/cache/CachedResourceLoader.cpp     |  32 ++
+ Source/WebCore/loader/VisitSource.h           |  50 ++
+ .../loader/cache/CachedResourceLoader.cpp     |  48 ++
  .../loader/cache/CachedResourceLoader.h       |   5 +
  Source/WebCore/page/EventHandler.cpp          |  10 +-
  Source/WebCore/page/LocalFrame.cpp            |   8 +
  .../thylacine/SystemFontDatabaseThylacine.cpp |  45 ++
- .../thylacine/DragAndDropThylacine.cpp        | 154 +++++++
+ .../thylacine/DragAndDropThylacine.cpp        | 154 ++++++
+ .../curl/NetworkDataTaskCurl.cpp              |   5 +-
  Source/WebKit/PlatformThylacine.cmake         |   4 +-
  Source/WebKit/Shared/API/APIURLRequest.h      |  19 +
  .../Shared/GoToBackForwardItemParameters.h    |   3 +
@@ -109,11 +115,11 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  .../Shared/LoadParameters.serialization.in    |   3 +
  .../WebKit/Shared/WebBackForwardListItem.cpp  |  61 +++
  Source/WebKit/Shared/WebBackForwardListItem.h |  29 ++
- .../WebCoreArgumentCoders.serialization.in    |  14 +
+ .../WebCoreArgumentCoders.serialization.in    |  15 +
  Source/WebKit/UIProcess/API/APINavigation.cpp |   7 +
  Source/WebKit/UIProcess/API/APINavigation.h   |  28 ++
  .../UIProcess/API/APINavigationAction.h       |   7 +
- .../API/C/thylacine/WKPageKeyThylacine.cpp    | 333 ++++++++++++++
+ .../API/C/thylacine/WKPageKeyThylacine.cpp    | 333 +++++++++++++
  .../API/C/thylacine/WKPagePrivateThylacine.h  |  99 ++++
  .../DrawingAreaProxyCoordinatedGraphics.cpp   |   6 +
  .../WebKit/UIProcess/ProvisionalPageProxy.cpp |  23 +
@@ -123,8 +129,8 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  Source/WebKit/UIProcess/WebFrameProxy.cpp     |   9 +
  .../WebKit/UIProcess/WebNavigationState.cpp   |  39 +-
  Source/WebKit/UIProcess/WebNavigationState.h  |   9 +
- Source/WebKit/UIProcess/WebPageProxy.cpp      | 432 +++++++++++++++++-
- Source/WebKit/UIProcess/WebPageProxy.h        |  51 +++
+ Source/WebKit/UIProcess/WebPageProxy.cpp      | 441 +++++++++++++++++-
+ Source/WebKit/UIProcess/WebPageProxy.h        |  51 ++
  .../WebKit/UIProcess/WebPageProxy.messages.in |   3 +
  .../UIProcess/playstation/PageClientImpl.cpp  |  21 +-
  .../UIProcess/playstation/PageClientImpl.h    |   4 +
@@ -138,7 +144,7 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  Source/cmake/OptionsThylacine.cmake           |   1 +
  Tools/Boosty/CMakeLists.txt                   |  75 +++
  Tools/PlatformThylacine.cmake                 |   3 +
- 55 files changed, 2213 insertions(+), 21 deletions(-)
+ 56 files changed, 2250 insertions(+), 22 deletions(-)
  create mode 100644 Source/WebCore/loader/VisitSource.h
  create mode 100644 Source/WebCore/platform/graphics/thylacine/SystemFontDatabaseThylacine.cpp
  create mode 100644 Source/WebCore/platform/thylacine/DragAndDropThylacine.cpp
@@ -354,23 +360,24 @@ index 51e7354a41..ed65c77656 100644
      bool m_isContentRuleListRedirect { false };
      bool m_isFromNavigationAPI { false };
 diff --git a/Source/WebCore/loader/FrameLoader.cpp b/Source/WebCore/loader/FrameLoader.cpp
-index d12211bcfc..f4aa9e0536 100644
+index d12211bcfc..a565f7d8db 100644
 --- a/Source/WebCore/loader/FrameLoader.cpp
 +++ b/Source/WebCore/loader/FrameLoader.cpp
-@@ -1829,6 +1829,12 @@ void FrameLoader::load(FrameLoadRequest&& request, std::optional<NavigationReque
+@@ -1829,6 +1829,13 @@ void FrameLoader::load(FrameLoadRequest&& request, std::optional<NavigationReque
      Ref loader = m_client->createDocumentLoader(request.takeResourceRequest(), request.takeSubstituteData(), request.takeOriginalResourceRequest());
      loader->setIsContentRuleListRedirect(request.isContentRuleListRedirect());
      loader->setIsRequestFromClientOrUserInput(request.isRequestFromClientOrUserInput());
 +#if PLATFORM(THYLACINE)
 +    if (auto source = request.visitSource()) {
 +        loader->setVisitSource(*source);
-+        loader->request().setIsSameSite(source->isSameSite);
++        if (source->shouldSetCookieSite())
++            loader->request().setIsSameSite(source->isSameSite);
 +    }
 +#endif
      loader->setIsContinuingLoad(request.shouldTreatAsContinuingLoad());
      RefPtr<const SecurityOrigin> initiatorOrigin;
      if (crossSiteRequester) {
-@@ -1878,6 +1884,12 @@ void FrameLoader::loadWithNavigationAction(ResourceRequest&& request, Navigation
+@@ -1878,6 +1885,12 @@ void FrameLoader::loadWithNavigationAction(ResourceRequest&& request, Navigation
      applyShouldOpenExternalURLsPolicyToNewDocumentLoader(protect(m_frame), loader, action.initiatedByMainFrame(), action.shouldOpenExternalURLsPolicy());
      loader->setIsContinuingLoad(shouldTreatAsContinuingLoad);
      loader->setIsRequestFromClientOrUserInput(action.isRequestFromClientOrUserInput());
@@ -383,7 +390,7 @@ index d12211bcfc..f4aa9e0536 100644
  
      if (action.lockHistory() == LockHistory::Yes) {
          if (RefPtr documentLoader = m_documentLoader)
-@@ -2137,7 +2149,11 @@ void FrameLoader::reloadWithOverrideEncoding(const String& encoding)
+@@ -2137,7 +2150,11 @@ void FrameLoader::reloadWithOverrideEncoding(const String& encoding)
      loadWithDocumentLoader(loader.ptr(), FrameLoadType::Reload, { }, AllowNavigationToInvalidURL::Yes);
  }
  
@@ -395,7 +402,7 @@ index d12211bcfc..f4aa9e0536 100644
  {
      RefPtr documentLoader = m_documentLoader;
      if (!documentLoader)
-@@ -2160,7 +2176,16 @@ void FrameLoader::reload(OptionSet<ReloadOption> options, bool isRequestFromClie
+@@ -2160,7 +2177,16 @@ void FrameLoader::reload(OptionSet<ReloadOption> options, bool isRequestFromClie
      // but first it has to be the "policy" document loader, and then the "provisional" document loader.
      auto&& substituteData = defaultSubstituteDataForURL(initialRequest.url());
      Ref loader = m_client->createDocumentLoader(WTF::move(initialRequest), WTF::move(substituteData));
@@ -412,7 +419,7 @@ index d12211bcfc..f4aa9e0536 100644
      applyShouldOpenExternalURLsPolicyToNewDocumentLoader(protect(m_frame), loader, InitiatedByMainFrame::Unknown, documentLoader->shouldOpenExternalURLsPolicyToPropagate());
  
      loader->setContentExtensionEnablement({ options.contains(ReloadOption::DisableContentBlockers) ? ContentExtensionDefaultEnablement::Disabled : ContentExtensionDefaultEnablement::Enabled, { } });
-@@ -2461,6 +2486,21 @@ void FrameLoader::commitProvisionalLoad()
+@@ -2461,6 +2487,21 @@ void FrameLoader::commitProvisionalLoad()
          frame->document() ? frame->document()->url().stringCenterEllipsizedToLength().utf8().data() : "",
          pdl ? pdl->url().stringCenterEllipsizedToLength().utf8().data() : "<no provisional DocumentLoader>", cachedPage.get());
  
@@ -434,7 +441,7 @@ index d12211bcfc..f4aa9e0536 100644
      if (RefPtr document = m_frame->document()) {
          auto canTriggerCrossDocumentViewTransition = CanTriggerCrossDocumentViewTransition::No;
          RefPtr<NavigationActivation> activation;
-@@ -2659,6 +2699,11 @@ void FrameLoader::transitionToCommitted(CachedPage* cachedPage)
+@@ -2659,6 +2700,11 @@ void FrameLoader::transitionToCommitted(CachedPage* cachedPage)
      }
  
      m_client->setCopiesOnScroll();
@@ -446,7 +453,7 @@ index d12211bcfc..f4aa9e0536 100644
      history().updateForCommit();
  
      // The call to closeURL() invokes the unload event handler, which can execute arbitrary
-@@ -4231,9 +4276,12 @@ void FrameLoader::continueLoadAfterNavigationPolicy(const ResourceRequest& reque
+@@ -4231,9 +4277,12 @@ void FrameLoader::continueLoadAfterNavigationPolicy(const ResourceRequest& reque
  
          if (navigationPolicyDecision == NavigationPolicyDecision::LoadWillContinueInAnotherProcess) {
  #if PLATFORM(THYLACINE)
@@ -462,7 +469,7 @@ index d12211bcfc..f4aa9e0536 100644
  #endif
              stopAllLoaders();
              m_checkTimer.stop();
-@@ -4633,6 +4681,13 @@ void FrameLoader::loadDifferentDocumentItem(HistoryItem& item, HistoryItem* from
+@@ -4633,6 +4682,13 @@ void FrameLoader::loadDifferentDocumentItem(HistoryItem& item, HistoryItem* from
      if (CheckedPtr cachedPage = BackForwardCache::singleton().get(item, protect(frame->page()).get())) {
          RefPtr documentLoader = cachedPage->documentLoader();
          m_client->updateCachedDocumentLoader(*documentLoader);
@@ -476,7 +483,7 @@ index d12211bcfc..f4aa9e0536 100644
  
          auto action = NavigationAction { protect(frame->document()).releaseNonNull(), documentLoader->request(), initiatedByMainFrame, documentLoader->isRequestFromClientOrUserInput(), loadType, false };
          action.setTargetBackForwardItemIdentifier(item.itemID());
-@@ -4655,6 +4710,12 @@ void FrameLoader::loadDifferentDocumentItem(HistoryItem& item, HistoryItem* from
+@@ -4655,6 +4711,12 @@ void FrameLoader::loadDifferentDocumentItem(HistoryItem& item, HistoryItem* from
      RefPtr formData = item.formData();
  
      ResourceRequest request(WTF::move(itemURL));
@@ -489,7 +496,7 @@ index d12211bcfc..f4aa9e0536 100644
  
      if (!item.referrer().isNull())
          request.setHTTPReferrer(item.referrer());
-@@ -4729,6 +4790,13 @@ void FrameLoader::loadDifferentDocumentItem(HistoryItem& item, HistoryItem* from
+@@ -4729,6 +4791,13 @@ void FrameLoader::loadDifferentDocumentItem(HistoryItem& item, HistoryItem* from
          action = { protect(frame->document()).releaseNonNull(), requestForOriginalURL, initiatedByMainFrame, request.isAppInitiated(), loadType, isFormSubmission, nullptr, shouldOpenExternalURLsPolicy };
      }
  
@@ -503,7 +510,7 @@ index d12211bcfc..f4aa9e0536 100644
      action.setTargetBackForwardItemIdentifier(item.itemID());
      action.setSourceBackForwardItem(fromItem);
      action.setNavigationAPIType(determineNavigationType(loadType, NavigationHistoryBehavior::Auto));
-@@ -4847,7 +4915,15 @@ void FrameLoader::retryAfterFailedCacheOnlyMainResourceLoad()
+@@ -4847,7 +4916,15 @@ void FrameLoader::retryAfterFailedCacheOnlyMainResourceLoad()
      FrameLoadType loadType = m_loadType;
      RefPtr item = history().provisionalItem();
  
@@ -762,10 +769,10 @@ index 9c42c3f047..2020f6c12f 100644
      FrameLoadType m_deferredFrameLoadType;
 diff --git a/Source/WebCore/loader/VisitSource.h b/Source/WebCore/loader/VisitSource.h
 new file mode 100644
-index 0000000000..fb09c1140f
+index 0000000000..d5a7c41ae0
 --- /dev/null
 +++ b/Source/WebCore/loader/VisitSource.h
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,50 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -799,37 +806,73 @@ index 0000000000..fb09c1140f
 +
 +enum class FetchMetadataSite : uint8_t { None, SameOrigin, SameSite, CrossSite };
 +
-+// What a main resource reports on a repeat. These are separate decisions:
-+// the frame that supplied a link can have a different top site for cookies.
++// A saved visit supplies the answer on a repeat. On a first load a
++// redirect limit can only narrow the loader's answer. The initiating
++// frame can have a different top site for cookies.
 +// No requester, referrer, user gesture or local path travels with a visit.
 +struct VisitSource {
 +    FetchMetadataSite site { FetchMetadataSite::CrossSite };
 +    bool isSameSite { false };
++    bool isRedirectLimit { false };
 +
 +    constexpr bool isDirect() const { return site == FetchMetadataSite::None; }
++
++    // Leave even an unspecified cookie decision to the regular loader
++    // when the redirect chain supplies no restriction.
++    constexpr bool shouldSetCookieSite() const { return !isRedirectLimit || !isSameSite; }
 +};
 +
 +} // namespace WebCore
 diff --git a/Source/WebCore/loader/cache/CachedResourceLoader.cpp b/Source/WebCore/loader/cache/CachedResourceLoader.cpp
-index 657c6a0e29..ebbecf21f0 100644
+index 657c6a0e29..fa62804b1a 100644
 --- a/Source/WebCore/loader/cache/CachedResourceLoader.cpp
 +++ b/Source/WebCore/loader/cache/CachedResourceLoader.cpp
-@@ -746,6 +746,14 @@ static FetchMetadataSite computeFetchMetadataSiteInternal(const ResourceRequest&
+@@ -92,6 +92,9 @@
+ #include "UserContentController.h"
+ #include "UserStyleSheet.h"
+ #include <pal/SessionID.h>
++#if PLATFORM(THYLACINE)
++#include <algorithm>
++#endif
+ #include <wtf/RuntimeApplicationChecks.h>
+ #include <wtf/Scope.h>
+ #include <wtf/text/CString.h>
+@@ -746,6 +749,21 @@ static FetchMetadataSite computeFetchMetadataSiteInternal(const ResourceRequest&
  
  FetchMetadataSite CachedResourceLoader::computeFetchMetadataSite(const ResourceRequest& request, CachedResource::Type type, FetchOptions::Mode mode, const LocalFrame& frame, bool isDirectlyUserInitiatedRequest, const DocumentLoader* documentLoader)
  {
 +#if PLATFORM(THYLACINE)
 +    // A history step can start in a different page or in an empty process. Neither
 +    // document says where this visit began. Redirects still use the usual downgrade.
++    std::optional<FetchMetadataSite> redirectLimit;
 +    if (type == CachedResource::Type::MainResource && mode == FetchOptions::Mode::Navigate && frame.isMainFrame() && documentLoader) {
-+        if (auto source = documentLoader->visitSource())
-+            return source->site;
++        if (auto source = documentLoader->visitSource()) {
++            if (!source->isRedirectLimit)
++                return source->site;
++            redirectLimit = source->site;
++        }
++        // The pre-redirect reconstruction below assumes a page initiator.
++        if (isDirectlyUserInitiatedRequest)
++            return FetchMetadataSite::None;
 +    }
 +#endif
      auto site = computeFetchMetadataSiteInternal(request, type, mode, nullptr, &frame, FetchMetadataSite::SameOrigin, isDirectlyUserInitiatedRequest);
  
      // When a main resource load continues in a new process after a server redirect caused a process
-@@ -990,6 +998,10 @@ static bool shouldReuseExistingFetchMetadata(const LocalFrame& frame, const Reso
+@@ -760,6 +778,12 @@ FetchMetadataSite CachedResourceLoader::computeFetchMetadataSite(const ResourceR
+         site = computeFetchMetadataSiteAfterRedirection(request, type, mode, originalOrigin.get(), originalSite, false);
+     }
+ 
++#if PLATFORM(THYLACINE)
++    // FetchMetadataSite runs from None through SameOrigin and SameSite
++    // to CrossSite. Neither the requester nor a redirect can undo the other.
++    if (redirectLimit)
++        site = std::max(site, *redirectLimit);
++#endif
+     return site;
+ }
+ 
+@@ -990,6 +1014,10 @@ static bool shouldReuseExistingFetchMetadata(const LocalFrame& frame, const Reso
          return false;
  
      RefPtr loader = frame.loader().activeDocumentLoader();
@@ -840,7 +883,7 @@ index 657c6a0e29..ebbecf21f0 100644
      if (loader && loader->triggeringAction().type() != NavigationType::FormResubmitted)
          return false;
  
-@@ -1096,6 +1108,16 @@ static bool NODELETE computeMayAddToMemoryCache(const CachedResourceRequest& new
+@@ -1096,6 +1124,16 @@ static bool NODELETE computeMayAddToMemoryCache(const CachedResourceRequest& new
      return !existingResource || !existingResource->isPreloaded() || newRequest.options().serviceWorkersMode != ServiceWorkersMode::None || existingResource->options().serviceWorkersMode == ServiceWorkersMode::None;
  }
  
@@ -857,7 +900,7 @@ index 657c6a0e29..ebbecf21f0 100644
  ResourceErrorOr<Ref<CachedResource>> CachedResourceLoader::requestResource(CachedResource::Type type, CachedResourceRequest&& request, ForPreload forPreload, ImageLoading imageLoading)
  {
      URL url = request.resourceRequest().url();
-@@ -1396,10 +1418,17 @@ ResourceErrorOr<Ref<CachedResource>> CachedResourceLoader::requestResource(Cache
+@@ -1396,10 +1434,17 @@ ResourceErrorOr<Ref<CachedResource>> CachedResourceLoader::requestResource(Cache
          }
      } else if (policy == Use && !ignoreForRequestCount && resource->isLoading() && resource->loader()) {
          ++m_requestCount;
@@ -875,7 +918,7 @@ index 657c6a0e29..ebbecf21f0 100644
              if (--protectedThis->m_requestCount)
                  return;
              if (RefPtr frame = protectedThis->frame())
-@@ -1815,6 +1844,9 @@ void CachedResourceLoader::incrementRequestCount(const CachedResource& resource)
+@@ -1815,6 +1860,9 @@ void CachedResourceLoader::incrementRequestCount(const CachedResource& resource)
  
  void CachedResourceLoader::decrementRequestCount(const CachedResource& resource)
  {
@@ -1178,6 +1221,22 @@ index 0000000000..b19c1ae0ae
 +} // namespace WebCore
 +
 +#endif // ENABLE(DRAG_SUPPORT)
+diff --git a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
+index 2ec0487161..9d933566c1 100644
+--- a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
++++ b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
+@@ -418,7 +418,10 @@ void NetworkDataTaskCurl::willPerformHTTPRedirection()
+     request.setURL(WTF::move(redirectedURL));
+     // Each hop starts from the first request, whose site was judged by its own address.
+ #if PLATFORM(THYLACINE)
+-    request.setIsSameSite(m_firstRequest.isSameSite() && sameRequestSite<WebCore::RegistrableDomain>(m_firstRequest.url(), request.url()));
++    // A redirect cannot restore same-site status lost on a previous
++    // hop, even for a frame or subresource returning to its own site.
++    bool previousAllowsSameSite = m_curlRequest && m_curlRequest->resourceRequest().isSameSite();
++    request.setIsSameSite(previousAllowsSameSite && m_firstRequest.isSameSite() && sameRequestSite<WebCore::RegistrableDomain>(m_firstRequest.url(), request.url()));
+ #else
+     request.setIsSameSite(m_firstRequest.isSameSite() && WebCore::areRegistrableDomainsEqual(m_firstRequest.url(), request.url()));
+ #endif
 diff --git a/Source/WebKit/PlatformThylacine.cmake b/Source/WebKit/PlatformThylacine.cmake
 index 437e9be00d..66548e5edc 100644
 --- a/Source/WebKit/PlatformThylacine.cmake
@@ -1442,10 +1501,10 @@ index 064ac3d6f1..c82092c100 100644
      struct Before {
          std::optional<WebCore::ProcessIdentifier> process;
 diff --git a/Source/WebKit/Shared/WebCoreArgumentCoders.serialization.in b/Source/WebKit/Shared/WebCoreArgumentCoders.serialization.in
-index 2257ff9ccd..bb5658387d 100644
+index 2257ff9ccd..4766e5613f 100644
 --- a/Source/WebKit/Shared/WebCoreArgumentCoders.serialization.in
 +++ b/Source/WebKit/Shared/WebCoreArgumentCoders.serialization.in
-@@ -3945,6 +3945,20 @@ enum class WebCore::BrowsingContextGroupSwitchDecision : uint8_t {
+@@ -3945,6 +3945,21 @@ enum class WebCore::BrowsingContextGroupSwitchDecision : uint8_t {
      NewIsolatedGroup,
  };
  
@@ -1461,6 +1520,7 @@ index 2257ff9ccd..bb5658387d 100644
 +struct WebCore::VisitSource {
 +    WebCore::FetchMetadataSite site;
 +    bool isSameSite;
++    bool isRedirectLimit;
 +};
 +#endif
  header: <WebCore/FrameLoaderTypes.h>
@@ -2352,7 +2412,7 @@ index 1ae0d9e538..7d4cc0e538 100644
      void clearNavigationsFromProcess(WebCore::ProcessIdentifier);
  
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index fdb5d7e024..1cfb964043 100644
+index fdb5d7e024..e37e0ce006 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
 @@ -28,6 +28,8 @@
@@ -2471,7 +2531,7 @@ index fdb5d7e024..1cfb964043 100644
  #endif
  
      if (lastNavigationAction)
-@@ -2429,6 +2494,21 @@ void WebPageProxy::loadRequestWithNavigationShared(Ref<WebProcessProxy>&& proces
+@@ -2429,6 +2494,30 @@ void WebPageProxy::loadRequestWithNavigationShared(Ref<WebProcessProxy>&& proces
      }
      if (shouldTreatAsContinuingLoad == ShouldTreatAsContinuingLoad::YesAfterNavigationPolicyDecision || shouldTreatAsContinuingLoad == ShouldTreatAsContinuingLoad::YesAfterProvisionalLoadStarted)
          loadParameters.originalRequest = navigation.originalRequest();
@@ -2485,15 +2545,24 @@ index fdb5d7e024..1cfb964043 100644
 +    // A continuation in another process can use LoadRequest even for a reload.
 +    if (navigation.reloadItem() || navigation.targetItem())
 +        loadParameters.visitSource = navigation.visit().sourceFor(url);
++    if (!loadParameters.visitSource && shouldTreatAsContinuingLoad != ShouldTreatAsContinuingLoad::No
++        && navigation.currentRequestIsRedirect() && !loadParameters.isRequestFromClientOrUserInput) {
++        // This main load can arrive with a requester and both endpoints,
++        // but only the browser has seen all the intervening sites.
++        auto limit = navigation.visit().sourceFor(url);
++        limit.isRedirectLimit = true;
++        loadParameters.visitSource = limit;
++    }
 +    if (auto source = loadParameters.visitSource) {
 +        loadParameters.isRequestFromClientOrUserInput = loadParameters.isRequestFromClientOrUserInput && source->isDirect();
-+        loadParameters.request.setIsSameSite(source->isSameSite);
++        if (source->shouldSetCookieSite())
++            loadParameters.request.setIsSameSite(source->isSameSite);
 +    }
 +#endif
  
      loadParameters.shouldConsiderEnhancedSecurityForInsecureResponse = shouldUseEnhancedSecurityHeuristics(protect(preferences()))
          && internals().enhancedSecurityTracker.shouldEnableForInsecureResponse(navigation, hasOpenedPage());
-@@ -2465,7 +2545,11 @@ void WebPageProxy::loadRequestWithNavigationShared(Ref<WebProcessProxy>&& proces
+@@ -2465,7 +2554,11 @@ void WebPageProxy::loadRequestWithNavigationShared(Ref<WebProcessProxy>&& proces
      });
  }
  
@@ -2505,7 +2574,7 @@ index fdb5d7e024..1cfb964043 100644
  {
      WEBPAGEPROXY_RELEASE_LOG(Loading, "loadFile:");
  
-@@ -2510,9 +2594,15 @@ RefPtr<API::Navigation> WebPageProxy::loadFile(const String& fileURLString, cons
+@@ -2510,9 +2603,15 @@ RefPtr<API::Navigation> WebPageProxy::loadFile(const String& fileURLString, cons
  
  #if PLATFORM(THYLACINE)
      giveLeave(navigation, fileURL);
@@ -2523,7 +2592,7 @@ index fdb5d7e024..1cfb964043 100644
  
      if (shouldForceForegroundPriorityForClientNavigation())
          setClientNavigationActivity(navigation);
-@@ -2533,7 +2623,13 @@ RefPtr<API::Navigation> WebPageProxy::loadFile(const String& fileURLString, cons
+@@ -2533,7 +2632,13 @@ RefPtr<API::Navigation> WebPageProxy::loadFile(const String& fileURLString, cons
      loadParameters.shouldOpenExternalURLsPolicy = ShouldOpenExternalURLsPolicy::ShouldNotAllow;
      loadParameters.userData = UserData(legacyMainFrameProcess().transformObjectsToHandles(userData).get());
      loadParameters.publicSuffix = WebCore::PublicSuffixStore::singleton().publicSuffix(loadParameters.request.url());
@@ -2537,7 +2606,7 @@ index fdb5d7e024..1cfb964043 100644
      Ref process = m_legacyMainFrameProcess;
      maybeInitializeSandboxExtensionHandle(process, fileURL, resourceDirectoryURL, true, [weakThis = WeakPtr { *this }, weakProcess = WeakPtr { process }, loadParameters = WTF::move(loadParameters), resourceDirectoryURL] (std::optional<SandboxExtension::Handle>&& sandboxExtension) mutable {
          const bool checkAssumedReadAccessToResourceURL = false;
-@@ -2791,6 +2887,15 @@ void WebPageProxy::stopLoading()
+@@ -2791,6 +2896,15 @@ void WebPageProxy::stopLoading()
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "stopLoading:");
  
@@ -2553,7 +2622,7 @@ index fdb5d7e024..1cfb964043 100644
      if (!hasRunningProcess()) {
          WEBPAGEPROXY_RELEASE_LOG(Loading, "stopLoading: page is not valid");
          return;
-@@ -2835,6 +2940,9 @@ RefPtr<API::Navigation> WebPageProxy::reload(OptionSet<WebCore::ReloadOption> op
+@@ -2835,6 +2949,9 @@ RefPtr<API::Navigation> WebPageProxy::reload(OptionSet<WebCore::ReloadOption> op
          return launchProcessForReload();
  
      Ref navigation = m_navigationState->createReloadNavigation(legacyMainFrameProcess().coreProcessIdentifier(), protect(backForwardList().currentItem()));
@@ -2563,7 +2632,7 @@ index fdb5d7e024..1cfb964043 100644
  
      String url = currentURL();
      if (!url.isEmpty()) {
-@@ -2858,7 +2966,12 @@ RefPtr<API::Navigation> WebPageProxy::reload(OptionSet<WebCore::ReloadOption> op
+@@ -2858,7 +2975,12 @@ RefPtr<API::Navigation> WebPageProxy::reload(OptionSet<WebCore::ReloadOption> op
                  return;
              if (sandboxExtension)
                  sandboxExtensionHandle = WTF::move(*sandboxExtension);
@@ -2576,7 +2645,7 @@ index fdb5d7e024..1cfb964043 100644
              process->startResponsivenessTimer();
  
              if (protectedThis->shouldForceForegroundPriorityForClientNavigation())
-@@ -3010,6 +3123,9 @@ RefPtr<API::Navigation> WebPageProxy::goToBackForwardItem(WebBackForwardListFram
+@@ -3010,6 +3132,9 @@ RefPtr<API::Navigation> WebPageProxy::goToBackForwardItem(WebBackForwardListFram
  #endif
  
      Ref navigation = m_navigationState->createBackForwardNavigation(process->coreProcessIdentifier(), frameItem, itemToLeave(*this), frameLoadType);
@@ -2586,7 +2655,7 @@ index fdb5d7e024..1cfb964043 100644
      Ref pageLoadState = internals().pageLoadState;
      auto transaction = pageLoadState->transaction();
      pageLoadState->setPendingAPIRequest(transaction, { navigation->navigationID(), URL { item->url() } });
-@@ -3027,7 +3143,14 @@ RefPtr<API::Navigation> WebPageProxy::goToBackForwardItem(WebBackForwardListFram
+@@ -3027,7 +3152,14 @@ RefPtr<API::Navigation> WebPageProxy::goToBackForwardItem(WebBackForwardListFram
          navigation->setBackForwardTraversalWasDispatched(anySent);
      } else {
          process->markProcessAsRecentlyUsed();
@@ -2601,7 +2670,7 @@ index fdb5d7e024..1cfb964043 100644
          process->startResponsivenessTimer();
          navigation->setBackForwardTraversalWasDispatched(true);
      }
-@@ -3099,7 +3222,7 @@ bool WebPageProxy::sendGoToBackForwardItemForFrame(WebBackForwardListFrameItem&
+@@ -3099,7 +3231,7 @@ bool WebPageProxy::sendGoToBackForwardItemForFrame(WebBackForwardListFrameItem&
      Ref process = processForTheFrameItem(targetFrame);
      auto suffixCopy = publicSuffix;
      process->markProcessAsRecentlyUsed();
@@ -2610,7 +2679,7 @@ index fdb5d7e024..1cfb964043 100644
          navigationID,
          targetFrame.copyFrameState(),
          frameLoadType,
-@@ -3111,7 +3234,16 @@ bool WebPageProxy::sendGoToBackForwardItemForFrame(WebBackForwardListFrameItem&
+@@ -3111,7 +3243,16 @@ bool WebPageProxy::sendGoToBackForwardItemForFrame(WebBackForwardListFrameItem&
          WTF::move(suffixCopy),
          { },
          WebCore::ProcessSwapDisposition::None
@@ -2628,7 +2697,7 @@ index fdb5d7e024..1cfb964043 100644
      process->startResponsivenessTimer();
      return true;
  }
-@@ -6171,6 +6303,7 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
+@@ -6171,6 +6312,7 @@ void WebPageProxy::receivedNavigationActionPolicyDecision(WebProcessProxy& proce
          if (loadContinuingInNonInitiatingProcess) {
  #if PLATFORM(THYLACINE)
              navigation->setProcessID(processNavigatingTo->coreProcessIdentifier());
@@ -2636,7 +2705,7 @@ index fdb5d7e024..1cfb964043 100644
  #endif
              // FIXME: Add more parameters as appropriate. <rdar://116200985>
              LoadParameters loadParameters;
-@@ -6476,8 +6609,12 @@ void WebPageProxy::commitProvisionalPage(IPC::Connection& connection, FrameIdent
+@@ -6476,8 +6618,12 @@ void WebPageProxy::commitProvisionalPage(IPC::Connection& connection, FrameIdent
          m_mainFrameWebsitePolicies = mainFrameWebsitePolicies->copy();
  
      // There is no way we'll be able to return to the page in the previous page so close it.
@@ -2650,7 +2719,7 @@ index fdb5d7e024..1cfb964043 100644
  
  #if ENABLE(MODEL_ELEMENT_IMMERSIVE)
      if (m_immersive)
-@@ -6517,6 +6654,8 @@ void WebPageProxy::continueNavigationInNewProcess(API::Navigation& navigation, W
+@@ -6517,6 +6663,8 @@ void WebPageProxy::continueNavigationInNewProcess(API::Navigation& navigation, W
      navigation.setProcessID(newProcess->coreProcessIdentifier());
  
  #if PLATFORM(THYLACINE)
@@ -2659,7 +2728,7 @@ index fdb5d7e024..1cfb964043 100644
      // An answer may lead to another process too, and there nobody asked which.
      if (frame.isMainFrame() && !navigation.currentRequest().url().protocolIsFile())
          newProcess->willShow(navigation.currentRequest().url(), { });
-@@ -6649,6 +6788,9 @@ void WebPageProxy::continueNavigationInNewProcess(API::Navigation& navigation, W
+@@ -6649,6 +6797,9 @@ void WebPageProxy::continueNavigationInNewProcess(API::Navigation& navigation, W
      m_provisionalPage = nullptr;
      Ref provisionalPage = ProvisionalPageProxy::create(*this, WTF::move(frameProcess), browsingContextGroup, WTF::move(suspendedPage), navigation, isServerSideRedirect, navigation.currentRequest(), processSwapRequestedByClient, isProcessSwappingOnNavigationResponse, WTF::move(certificateInfo), websitePolicies.get(), replacedDataStoreForWebArchiveLoad);
      m_provisionalPage = provisionalPage.copyRef();
@@ -2669,15 +2738,15 @@ index fdb5d7e024..1cfb964043 100644
  
      // FIXME: This should be a CompletionHandler, but http/tests/inspector/target/provisional-load-cancels-previous-load.html doesn't call it.
      Function<void()> continuation = [this, protectedThis = Ref { *this }, navigation = protect(navigation), shouldTreatAsContinuingLoad, websitePolicies = WTF::move(websitePolicies), existingNetworkResourceLoadIdentifierToResume, navigationUpgradeToHTTPSBehavior, processSwapDisposition]() mutable {
-@@ -8424,8 +8566,157 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
+@@ -8424,8 +8575,157 @@ void WebPageProxy::didDestroyNavigationShared(Ref<WebProcessProxy>&& process, We
      RefPtr protectedPageClient { pageClient() };
  
      m_navigationState->didDestroyNavigation(process->coreProcessIdentifier(), navigationID);
 +#if PLATFORM(THYLACINE)
 +    lookAfterAwaitedNavigation();
 +#endif
- }
- 
++}
++
 +#if PLATFORM(THYLACINE)
 +void WebPageProxy::willCloseWebPage(WebCore::ProcessIdentifier processID, WebCore::PageIdentifier pageID)
 +{
@@ -2772,8 +2841,8 @@ index fdb5d7e024..1cfb964043 100644
 +        protectedPageLoadState->clearPendingAPIRequest(transaction);
 +    }
 +    m_navigationClient->didSameDocumentNavigation(*this, navigation.get(), SameDocumentNavigationType::AnchorNavigation, nullptr);
-+}
-+
+ }
+ 
 +bool WebPageProxy::doesNotAnswer() const
 +{
 +    return hasRunningProcess() && m_unresponsiveProcesses.contains(m_legacyMainFrameProcess.get());
@@ -2827,7 +2896,7 @@ index fdb5d7e024..1cfb964043 100644
  #if PLATFORM(THYLACINE)
  // A process has its place before it hears of the page, so an honest one names no other.
  static bool mayBeAddressOf(const WebProcessProxy& process, const URL& url)
-@@ -8443,6 +8734,17 @@ static bool mayBeThereAt(const WebProcessProxy& process, const URL& url)
+@@ -8443,6 +8743,17 @@ static bool mayBeThereAt(const WebProcessProxy& process, const URL& url)
      return mayBeAddressOf(process, url) && (!isOfWebsite || process.hasGoneTo(url));
  }
  
@@ -2845,7 +2914,7 @@ index fdb5d7e024..1cfb964043 100644
  // A local page's address says where its user's files lie, and a Blob's name is what opens it. So another process hears neither.
  static bool mayHearOfOpener(const WebProcessProxy& process, const WebFrameProxy& opener)
  {
-@@ -8782,6 +9084,26 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
+@@ -8782,6 +9093,26 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
      if (frame.isMainFrame() && navigationID)
          navigation = m_navigationState->takeNavigation(*navigationID);
  
@@ -2872,7 +2941,7 @@ index fdb5d7e024..1cfb964043 100644
  #if PLATFORM(THYLACINE)
      if (frame.isMainFrame() && (process.ptr() != m_legacyMainFrameProcess.ptr() || (navigation && navigation->targetItem() && navigation->targetItem() == backForwardList().currentItem())))
          backForwardList().standAtPage();
-@@ -8832,7 +9154,7 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
+@@ -8832,7 +9163,7 @@ void WebPageProxy::didFailProvisionalLoadForFrameShared(Ref<WebProcessProxy>&& p
  #endif
  
      if (willInternallyHandleFailure == WillInternallyHandleFailure::No) {
@@ -2881,7 +2950,7 @@ index fdb5d7e024..1cfb964043 100644
              if (m_loaderClient)
                  m_loaderClient->didFailProvisionalLoadWithErrorForFrame(*this, frame, navigation.get(), error, process->transformHandlesToObjects(protectedObject.get()).get());
              else {
-@@ -9031,6 +9353,30 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+@@ -9031,6 +9362,30 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
              backForwardList().goToItem(*target);
          RefPtr item = navigation ? (navigation->reloadItem() ? navigation->reloadItem() : navigation->targetItem()) : nullptr;
          backForwardList().pageCame(item.get(), process);
@@ -2912,7 +2981,7 @@ index fdb5d7e024..1cfb964043 100644
      }
  #endif
  
-@@ -9599,6 +9945,13 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
+@@ -9599,6 +9954,13 @@ void WebPageProxy::didSameDocumentNavigationForFrame(IPC::Connection& connection
  
      WEBPAGEPROXY_RELEASE_LOG(Loading, "didSameDocumentNavigationForFrame: frameID=%" PRIu64 ", isMainFrame=%d, type=%u", frameID.toUInt64(), frame->isMainFrame(), std::to_underlying(navigationType));
  
@@ -2926,7 +2995,7 @@ index fdb5d7e024..1cfb964043 100644
      // Same-document main-frame traversals advance the index without a load commit, so settle here too.
      if (frame->isMainFrame())
          m_sessionHistoryTraversalQueue->traversalDidSettle();
-@@ -9786,6 +10139,9 @@ void WebPageProxy::viewIsBecomingInvisible()
+@@ -9786,6 +10148,9 @@ void WebPageProxy::viewIsBecomingInvisible()
  void WebPageProxy::processIsNoLongerAssociatedWithPage(WebProcessProxy& process)
  {
      m_navigationState->clearNavigationsFromProcess(process.coreProcessIdentifier());
@@ -2936,7 +3005,7 @@ index fdb5d7e024..1cfb964043 100644
  }
  
  void WebPageProxy::isNoLongerAssociatedWithRemotePage(RemotePageProxy&)
-@@ -10013,6 +10369,25 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -10013,6 +10378,25 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
              navigationActionData.navigationID = std::nullopt;
              asked = nullptr;
          }
@@ -2962,7 +3031,7 @@ index fdb5d7e024..1cfb964043 100644
          auto& number = navigationActionData.targetBackForwardItemIdentifier;
          RefPtr item = asked ? asked->targetItem() : number ? backForwardList().itemForID(*number) : nullptr;
          if (item && !item->isToldTo(process)) {
-@@ -10136,11 +10511,23 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -10136,11 +10520,23 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
      }
  
      navigationID = navigation->navigationID();
@@ -2986,7 +3055,7 @@ index fdb5d7e024..1cfb964043 100644
      navigation->setCurrentRequest(ResourceRequest(request));
      navigation->setLastNavigationAction(navigationActionData);
      if (!navigation->originatingFrameInfo())
-@@ -11151,6 +11538,11 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+@@ -11151,6 +11547,11 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
      MESSAGE_CHECK_COMPLETION(process, (!originatingFrameInfoData.webPageProxyID || process->isAssociatedWithPage(*originatingFrameInfoData.webPageProxyID)), reply(std::nullopt, std::nullopt));
      MESSAGE_CHECK_COMPLETION(process, (!navigationActionData.originatingPageID || process->isAssociatedWithPage(*navigationActionData.originatingPageID)), reply(std::nullopt, std::nullopt));
      auto navigationDataForNewProcess = navigationActionData.hasOpener ? nullptr : makeUnique<NavigationActionData>(navigationActionData);
@@ -2998,7 +3067,7 @@ index fdb5d7e024..1cfb964043 100644
  
      auto originatingFrameInfo = API::FrameInfo::create(WTF::move(originatingFrameInfoData));
      auto mainFrameURL = m_mainFrame ? m_mainFrame->url() : URL();
-@@ -11174,6 +11566,9 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+@@ -11174,6 +11575,9 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
          privateClickMeasurement = navigationActionData.privateClickMeasurement,
          openerAppInitiatedState = WTF::move(openerAppInitiatedState),
          navigationDataForNewProcess = WTF::move(navigationDataForNewProcess),
@@ -3008,7 +3077,7 @@ index fdb5d7e024..1cfb964043 100644
          shouldOpenExternalURLsPolicy = navigationActionData.shouldOpenExternalURLsPolicy,
          openedBlobURL,
          wantsNoOpener = windowFeatures.wantsNoOpener()
-@@ -11232,7 +11627,11 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+@@ -11232,7 +11636,11 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
              }
  
              reply(std::nullopt, std::nullopt);
@@ -3020,7 +3089,7 @@ index fdb5d7e024..1cfb964043 100644
              return;
          }
  
-@@ -11255,6 +11654,9 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+@@ -11255,6 +11663,9 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
  
      bool shouldOpenAppLinks = originatingFrameInfo->request().url().host() != request.url().host();
      Ref navigationAction = API::NavigationAction::create(WTF::move(navigationActionData), originatingFrameInfo.ptr(), nullptr, String(), WTF::move(request), URL(), shouldOpenAppLinks, WTF::move(userInitiatedActivity));
@@ -3030,7 +3099,7 @@ index fdb5d7e024..1cfb964043 100644
  
      Ref configuration = this->configuration().copy();
      configuration->setInitialSandboxFlags(effectiveSandboxFlags);
-@@ -14198,6 +14600,9 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
+@@ -14198,6 +14609,9 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
          // If it does *during* process swapping, and the client triggers a reload, that causes bizarre WebKit re-entry.
          // FIXME: This might have to change
          m_navigationState->clearAllNavigations();
@@ -3040,7 +3109,7 @@ index fdb5d7e024..1cfb964043 100644
  
          if (m_controlledByAutomation) {
              if (RefPtr automationSession = configuration().processPool().automationSession())
-@@ -14209,7 +14614,22 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
+@@ -14209,7 +14623,22 @@ void WebPageProxy::resetStateAfterProcessTermination(ProcessTerminationReason re
  void WebPageProxy::provisionalProcessDidTerminate()
  {
      ASSERT(m_provisionalPage);
