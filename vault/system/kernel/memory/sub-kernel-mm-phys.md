@@ -60,7 +60,7 @@ table lists it as a trigger surface in its own right.
   others' idle memory taken for it: when there is no such block the reclaim steps
   run, 256 pages at a time and 32 times at most, until there is one or they
   have nothing left. It charges nothing. An order above 9 (2 MiB) and `KP_NOWAIT`
-  reclaim nothing. A block of the user pool (`user_block`) and `dma_create_body`
+  reclaim nothing, nor does an order whose search rests (below). A block of the user pool (`user_block`) and `dma_create_body`
   allocate by it.
 - `free_pages(p, order)` — wipes the block (below), then magazine first (`mag_free`
   returns false for any order but 0), buddy fallback. NULL is a no-op. A `PG_USER`
@@ -82,8 +82,15 @@ table lists it as a trigger surface in its own right.
   `_unpark_for_test` shrink it for a witness, and the runner releases whatever a
   test left parked after every test (`capacity_pool_unpark_all_for_test`),
   reddening a test that passed while leaking it -- a failing assertion in a
-  parking test otherwise left the pool full for the rest of the boot. `capacity_set_reclaim(fn)`
-  registers one more reclaim step the allocator tries before refusing, in the order
+  parking test otherwise left the pool full for the rest of the boot. A test compares by
+  `test_pool_own()` (kernel/test/test.c), the total at its first call and the steps of its own
+  thread since (`capacity_pool_own_steps_for_test`): the whole total also moves by what another
+  CPU does. Counted with them are the steps of each thread that said `test_pool_helps()`, and the
+  pages of a thread that one of these made: when it ends, whoever runs next on its CPU gives
+  them back, so `thread_new` and `thread_reap_dead` say whose they are
+  (`capacity_pool_thread_made_for_test`, `_freed_for_test`; test builds only). A test that fills
+  the pool parks `test_pool_room()`, what the whole pool has left there and then.
+  `capacity_set_reclaim(fn)` registers one more reclaim step the allocator tries before refusing, in the order
   of the calls and one at a time, the next only when the one before has nothing (the Image cache's
   `image_cache_reclaim`, at most 256 pages a step, then the Larder's
   `larder_reclaim`; two at most, and a third is an extinction at boot; the round-2
@@ -287,9 +294,22 @@ device memory, and that a cache's page, `KP_NOWAIT` and an impossible order ask 
 `phys.a_block_that_cannot_be_made_is_given_up` for both bounds, and that a full pool gives nothing for a block that is
 not there.
 
-Not bounded is how often. A block of up to 2 MiB that cannot be made costs others up to 32 MiB of cache in each call and
-the caller nothing that it keeps: on a host with the kernel's files one call every 10 ms, 1 % of a CPU, kept a reader of
-a file from ever finding a page of it (review RRRR). It takes a machine that has no free block of that size.
+*Behind a search in vain the kernel rests* (operator vote, 2026-12-31). The two bounds hold for a call, and nothing said
+how often one may come: on a host with the kernel's files one call every 10 ms, 1 % of a CPU, kept a reader of a file
+from ever finding a page of it, and cost the caller nothing that it keeps (review RRRR). It takes a machine that has no
+free block of that size. So behind a search in vain there is none for that order for 100 ms, behind the next one for
+200, and so on to a minute; one that finds a block ends that. `g_block_rest` has a word for each order: until when, by
+`timer_now_ns`, and in its low four bits how many were in vain. The word is exchanged for the one that was read before
+the search, so of CPUs that search side by side the first to end in vain counts, and none does once one of them has found
+a block. Nothing is written where a block is had without a search, and time alone does not shorten the next rest.
+Meanwhile `alloc_pages_reclaiming` is `alloc_pages`, the CPUs' own pages included, and `user_block` looks for the block
+before it asks the pool, as for one above 2 MiB: the room for a block that is not there cost others as many pages a call.
+Order 0 never rests, since whatever is given back is a page. The cost: for up to a minute a program, a driver or a
+session's table is refused a block that a new search might have made, and who asks again until there is one (a 9P
+request that waits for room, each 100 ms) waits as long. Witnesses: `phys.a_search_in_vain_rests` (when it searches and
+when not, to 16 ns, thirteen rests long; and the room), `phys.a_block_that_is_found_ends_the_rest`,
+`phys.a_rest_is_for_one_size`, `phys.who_search_side_by_side_count_once`, `phys.a_rest_ends_by_the_timer`. A test that
+searches again behind a search in vain says `block_search_anew_for_test` between them; the runner does between tests.
 
 **What a cache gives back** (S29-747, 2026-12-28; one word since 2026-12-30). `g_user_pool` is two counts of 32 bits in one word. The low
 half has every user page, those too that the reclaim steps would return. The high half counts these: a Larder's pages
@@ -644,7 +664,7 @@ ring's, for its session's tables, and the caches then take no page until its nex
 
 *A search for a block keeps nobody off*, though it takes what they have. `alloc_pages_reclaiming` is asked by those the
 pool has said yes to, and for device memory outside it; it is the machine that has no block of that size. It makes at most 32 turns while each gives something, asks after each, also after
-one that gave nothing, and is not in `g_searches`.
+one that gave nothing, and is not in `g_searches`. Behind one in vain the next rests (above).
 
 *A cache's tables* are asked for as a whole before the first is taken (`capacity_cache_fits`), and not while anybody
 searches: what is taken and given back for want of the next is missing meanwhile, and no look finds it. The pool has to

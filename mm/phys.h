@@ -135,7 +135,7 @@ u32  capacity_reserve_pages(void);  // the TCB reserve
 // then allocated like alloc_pages, then tagged PG_USER so free_pages returns
 // the charge. NULL, with nothing charged, when the pool or the buddy refuses. A
 // buddy without such a block reclaims like a full pool (alloc_pages_reclaiming); for one
-// above 2 MiB, which that cannot make, neither does.
+// above 2 MiB, which that cannot make, neither does, nor while the search for its size rests.
 struct page *alloc_user_pages(unsigned order, unsigned flags, bool exempt);
 // The same with the account named: alloc_user_pages charges the caller's own.
 struct MemoryAccount;
@@ -289,9 +289,26 @@ void capacity_pool_behind_a_look_for_test(void (*then)(void));
 // they added to what is taken.
 struct pool_steps { s32 charged, spare, least, most; };
 struct pool_steps capacity_pool_own_steps_for_test(void);
+// Whether the calling thread works for that one, from here on if it asks to; and what those that do have
+// charged. Theirs are neither its own steps nor another's.
+bool capacity_pool_helps_for_test(bool from_here_on);
+// Whether anybody counts, or the calling thread itself (`here`); and whether there were more threads than
+// the count can follow, so that it may be wrong.
+bool capacity_pool_counted_for_test(bool here);
+bool capacity_pool_lost_for_test(void);
+s32  capacity_pool_helped_for_test(void);
+// The calling thread has taken t's pages. And: what it gives back from here until it says NULL are those of
+// t, which has ended. That is the step of who took them, not the calling thread's.
+struct Thread;
+void capacity_pool_thread_made_for_test(const struct Thread *t);
+void capacity_pool_thread_freed_for_test(const struct Thread *t);
 // What the word of the two counts is once `npages` have come back, and were spare if it says so.
 u64 pool_word_less(u64 word, u32 npages, bool spare);
 void capacity_reclaim_restore_for_test(void);
+// The clock by which a search for a block rests stands at `now_ns`, or is the timer again at 0. And: no
+// search rests, and the timer it is; the runner says so before each test.
+void block_search_clock_for_test(u64 now_ns);
+void block_search_anew_for_test(void);
 // The runner releases whatever a test left parked, after every test, and
 // reddens a test that passed while leaking it; answers the pages released.
 u32 capacity_pool_unpark_all_for_test(void);
@@ -303,7 +320,9 @@ u64 phys_block_pages_for_test(u32 flag);
 // Public allocation API per ARCHITECTURE.md §6.3.
 struct page *alloc_pages(unsigned order, unsigned flags);
 // The same, but for a block of up to 2 MiB idle memory is reclaimed, 1 MiB at a time
-// and 32 at most, until there is one or nothing idle is left. Charges nothing. Same
+// and 32 at most, until there is one or nothing idle is left. Behind such a search in vain it
+// is alloc_pages for that size (a single page's apart) for 100 ms, behind each further one for
+// twice as long, a minute at most, until a search finds a block. Charges nothing. Same
 // calling context as alloc_user_pages; with KP_NOWAIT it is alloc_pages.
 struct page *alloc_pages_reclaiming(unsigned order, unsigned flags);
 // What was in a block goes with it: a page that is free holds nothing, whoever had it, so that no
