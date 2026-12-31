@@ -1849,6 +1849,74 @@ even when the supported maximum would fit. The record and cardfs
 arguments are unchanged. The earlier broker guide and discovery
 comment were corrected at `93c544283`.
 
+### Combined checks after review 67, 31 December 2026
+
+`fa42c8aa6` separates the clock commitments and fixes the mixed-version
+tests. `a3ebb896c` restricts the old writable form to equal rates and
+keeps the register write delay throughout split-clock access. Below
+6.4 MHz input a divider of 32 would leave the controller below 200 kHz.
+The delay does not make an arbitrarily slow or stopped clock usable.
+
+A passing `board-owner-boots.py` run used to be possible with the old
+owner and rate. For cases other than `trial` the checker now requires
+the pool request, the fifth firmware answer and the card's 50,000 kHz
+upper rate in that order before the card server's READY announcement.
+On the success path Warden logs before spawning the owner. The owner
+logs its first answer before settling. The probe reports the card once
+before serving. The checker at `b6a9c60b8` counts all three kinds of
+announcement before validating the contents. An extra old rate or
+owner request beside the expected one fails too. A later repeat of
+the fifth line during withdrawal is outside that startup window.
+
+Leda reported the combined GitHub results in Yap 2275. The program
+sources at `a3ebb896c` remain unchanged through `c521699e5`.
+
+| Check | Result |
+|---|---|
+| Board guards, owner, Warden, mailbox, Lictor, joey, board read and first boot harnesses | Passed, including both mixed-version and commitment faults. The owner caught 120 planted faults in 28 tests. |
+| Cross-builds and read-only starts at `a3ebb896c` | Built successfully. All 15 read-only guest starts passed. |
+| Guest log checker at `b6a9c60b8` | 306 cases passed and 233 planted faults caught |
+| Card at `c521699e5` | 80 tests passed and 377 planted faults caught. Three malformed-rate faults had escaped because the writable profile rejected unequal rates first. The corrected test asks as a reader and requires the parsing error. |
+
+### Writable EMC2 guest chain, 31 December 2026
+
+Leda ran QEMU 10.0.11 on the Linux Pi from 13:27 to 13:39 UTC
+(Yap 2292). All four starts passed on one disposable emulated card.
+The final log names `late high killed` in order. The checker records
+the three writing cases in `chain.json` and leaves `last` out by design.
+
+| Case | Guest time | Observation | Blocks verified after boot |
+|---|---:|---|---:|
+| `late` | 137 s | READY at 3.4 s. Writes continued during the trusted panel. | 44,229 |
+| `high` | 155 s | Last observed write 4.1 s before simulated selector change. | 44,499 |
+| `killed` | 166 s | Last observed write 1.9 s before Warden's death. | 44,770 |
+| `last` | 106 s | Recovered 58, 43 and 44 lines in each pair of streams. Required 58, 40 and 39. | 44,770 |
+
+Both withdrawal logs show cardfs and board-owner gone at the first
+process check about 3.2 s after the fault and again about 20 s after
+it. Both clean shutdowns reported no retries. The last guest found
+7, 4 and 4 whole large files, meeting each required count. Some
+recently announced writes were outside the persistence guarantee.
+
+The host pool checker first stopped after `late` because the frozen
+tree lacked `build/host-stratum/CMakeCache.txt`. Leda checked the saved
+pool separately and continued the chain. I compared the first and final
+copies of the `late` console log byte for byte. All four completed scrub
+reports show zero failures and repairs. Each file walk read 1,123 files.
+
+I reviewed the retained logs and matched the archive and both scripts
+to the reported SHA-256 values (prefixes `9bd2e44be0e0`, `5d51e87852f3`
+for the judge and `5b86b6849bbb` for the starter). The four logs report
+the same kernel `d3fbaec4fa68`. The Warden, owner and cardfs members
+match the three supplied binaries byte for byte. Each startup shows
+the pool request, supported maximum, four-line 50,000 kHz ceiling and
+CMD6 result `8003` once in order before READY.
+
+The simulated mailbox reports a measured 100 MHz and a supported
+maximum of 500 MHz. The 800 MHz contract ceiling determines transfer
+divisors. These runs do not exercise a changing input clock. The
+changing-maximum cases run on the host. Physical writes remain disabled.
+
 ### Earlier verification
 
 * Review 57A on 29 December used Leda's `7b882e335` with the Warden
