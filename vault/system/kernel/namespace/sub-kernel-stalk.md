@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/POUNCE-DESIGN.md", "docs/FID-LIFECYCLE-DESIGN.md", "docs/DISTRO.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -115,7 +115,9 @@ For each tokenized component: `.` continues; `..` does
 `spoor_clunk(trail[--depth])` — at the bottom a hard no-op, so resolution
 can never escape above `start` (the chroot/pivot boundary, I-28). The bottom
 is `floor_depth`, not 0: a base that is itself a mount point CROSSES before
-the loop, and its mounted root sits on the trail as `trail[0]`. Popping that
+the loop, and its mounted root sits on the trail as `trail[0]`. If it hosts a union (two members or
+more), the point itself stands there uncrossed, as a descent leaves it, and what steps from it goes
+through the members (since 2026-12-31; until then such a base was its first member alone). Popping that
 entry left resolution standing on the uncrossed base — the directory the
 mount COVERS — so `"../x"` off such a base read under a mount that `"x"` read
 over (found 2026-09-21 by reading the arm while fixing the dissolved-union
@@ -360,6 +362,21 @@ per member in declared order, and returns the **first hit**:
   covered member that a create may choose, and it is resolved by the same rule, so
   the create lands in the point's own directory (`stalk.union_own_create`: alone,
   with a second `MCREATE` member behind it, and alone again).
+- **A covered directory that a mounted union took along is stood on as itself** (`MSELF`, vote 247;
+  [[sub-kernel-territory]]). `stalk_cross_src` crosses such an entry like any mounted one, a dead server's source
+  replaced, and marks the Spoor it then stands on with `CITSELF`: its own identity is the point the union was copied from, and
+  crossing that would lead to the first member there. The mark is asked in the table's lookups and not here, so the
+  crossing, the union test, a `..` that comes back to it, a handle on it used as a base or a root, and a
+  mount of that handle all get the same answer. `clone_walk_zero` and `spoor_lend` hand it on, and a step to a child
+  does not. Pinned by `stalk.union_elsewhere` (walk and listing, two Devs), `union_elsewhere_itself` (the
+  handle, `.`, `..`, a loan, a chain, a sole copy as a source), `union_elsewhere_and_back` and
+  `union_elsewhere_create`.
+- **A union whose point is where the walk begins** is pinned by `stalk.union_on_the_base`: a directory held before the
+  mounts, and a handle on the union, each step off either and each after a `..`, `.` as an open, as a mount and as a
+  create, and the directory alone again when the members have gone; on two Devs.
+- **The phenotype is the winning member's**: its entry's own `MPHENO_LINUX`, or that of a link behind it, and no other
+  member's. `stalk.union_marks`: the mark on the first member, on the second and on neither, and on every member of a copy whose mount
+  carried it. (Until 2026-12-31 the entry's own mark was not looked at, for a mount of a union was one of its first member.)
 
 Two amodes exist because create and remove must pick *different* members:
 
@@ -392,9 +409,9 @@ twin of the member the handle was opened on: the handle resolves from it once it
 dissolved, also when the list is gone.
 
 **The POINT is consulted in exactly two places, and each carries two
-obligations** (2026-09-21; ARCH 9.6.10). The places: the base-set `union_base`
-(the first component off a union base is searched through the members keyed at
-the point) and the zero-component `zbase` (`"/"` of a union root, `"."` of a
+obligations** (2026-09-21; ARCH 9.6.10). The places: the `union_base` of a step from
+depth 0 (a component off a union handle is searched through the members keyed at
+the point; since 2026-12-31 a later one too, when `..` led back to the handle) and the zero-component `zbase` (`"/"` of a union root, `"."` of a
 union dirfd clone the point so the final cross keeps the union). The
 obligations:
 
@@ -444,7 +461,7 @@ obligations:
    F4 found the base case keying the point). The base-set site is also gated on `depth == 0`: a
    base that CROSSED is searched as that mount, and a second `union_base` ref
    would be overwritten unclunked by the descent branch (a race-only Spoor leak,
-   r2 F7.1).
+   r2 F7.1). Since 2026-12-31 the consult stands in the step itself, in its arm for depth 0.
 3. **Round 3 (2026-09-21) widened both to every consumer of the handle.**
    `wbase` is the unopened form whenever the handle carries a snap, live or
    dissolved: while the union lives the first component still goes through the
@@ -651,7 +668,9 @@ attach, each holding the same qid path, is refused. The base-cross push
 (`stalk_name_push` with no components) has no witness that can turn red:
 `end[]` starts zeroed, which is the base's length on a first pass, so only a
 base cross after a served re-anchor (an anchor that is itself a mount point)
-could tell, and no fixture builds one.
+could tell, and since 2026-12-31 there is none: an anchor is taken as it is. It is
+a root that a crossing led to already. A union's own directory can be one, as the member that
+holds the link, and crossing it again looked for the link's target in the first member.
 
 ### The phenotype accumulator (Design D)
 
@@ -1040,13 +1059,14 @@ authoritative audit-trigger copy):
   crossing's logical offset, and a site that pops must clear it. A missed set
   anchors a served link at an outer mount (wider, or refused); a missed clear
   leaves a bit above `depth` for a later push to inherit. A served link must
-  never take the in-place splice (the nested trap). Pinned by nine
+  never take the in-place splice (the nested trap). Pinned by ten
   `stalk.served_*` tests, each run both ways: with the declaration ignored the
   first six turn red; with the phenotype carry or the union re-derivation
-  removed, their own legs do. The other three, from the pre-audit self-review,
+  removed, their own legs do. `served_covered_member` has the link in the directory that a union
+  covers, whose tree is that directory: it turns red when the anchor is crossed again. The other three, from the pre-audit self-review,
   each turn red alone under their own sabotage: `served_handle_base` (a union
-  handle's index-0 point), `served_handle_popped` (the walkable-form anchor
-  after a `..`, and the `T_E_IO` of a killed clone) and `served_same_session`
+  handle's index-0 point), `served_handle_popped` (a step after a `..`, through the union
+  while it stands and from the walkable-form anchor when it is gone, and the `T_E_IO` of a killed clone) and `served_same_session`
   (a readlink hook swaps the union's members for another session's mid-walk:
   one leg differs from the link's session in its Dev alone, one in its
   `devno` alone -- the only difference between two dev9p sessions, which
@@ -1152,13 +1172,10 @@ authoritative audit-trigger copy):
 
 ## Caveats
 
-- **Two union resolver gaps, open and tracked (shed audit r2 F7):** from a
-  union base, `a/../b` resolves `b` in member[0] only (the base-set `union_base`
-  is consumed by the first real component, and the `..` pop lands on `base`,
-  not on the point); and `sys_walk_open_handler` never consults
-  `src->union_snap`, so `SYS_WALK_OPEN(FROM_ROOT, name)` on a union root sees
-  member[0] while `SYS_OPEN("/name")` sees the union. Neither affects the
-  shed's soundness (both resolve a SUBSET of what the union would).
+- **`SYS_WALK_OPEN` does not see a union (shed audit r2 F7, open and tracked):** `sys_walk_open_handler` never consults
+  `src->union_snap`, crosses its source and its result to the first member, and hands out a handle without a snapshot. So
+  `SYS_WALK_OPEN(FROM_ROOT, name)` on a union root sees member[0] while `SYS_OPEN("/name")` sees the union. It resolves a SUBSET of
+  what the union would, so the shed's soundness does not turn on it. The cure is to let the call be a `stalk` of one component.
 - **A quarry cloned from a snap's `walkable` carries the member SOURCE's Path**,
   not the point's name (`stalk_build_union_snap` never transplants it), so
   `fd2path` of a file reached through a dissolved OREAD union dirfd names the
@@ -1166,10 +1183,6 @@ authoritative audit-trigger copy):
   Spoor. Cosmetic under I-33 -- every `->path->s` reader is introspection
   (devproc, exec's diagnostics, the ns render, `SYS_FD2PATH`) -- recorded so a
   future reader that resolves from a Path knows it is not the union's name.
-- **The base cross is union-blind** (r3 F4 item 5): a union keyed at the base's
-  OWN identity (open a directory `O_PATH`, mount two members over it, `chroot` to
-  the fd) resolves member 0 only, because `stalk_cross_mounts` crosses member 0.
-  No in-tree consumer; tracked.
 - **`..` is contained at `start`, not the dirfd's real parent** — for a
   relative resolve from a dirfd, `..` at the base is a no-op.
   Over-restrictive vs POSIX `openat` (safe: it cannot escape).

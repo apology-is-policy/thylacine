@@ -1455,6 +1455,14 @@ struct Spoor *devsrv_open_connect(struct Proc *p, struct Spoor *c, int omode) {
     // The blocking handshake runs lock-free here; the poster (corvus), woken
     // by the publication, accepts + responds concurrently. On any failure the conn
     // is torn down so the poster's accept sees a dead conn.
+    // A confined Proc starts no session (docs/BROWSER-IPC-DESIGN.md 10.2), by this
+    // name no more than by SYS_ATTACH_9P. The conn is not published: its poster never
+    // hears of it.
+    if (proc_confined(p)) {
+        devsrv_connect_release(&admission);
+        ref->open_errno = -T_E_ACCES;
+        return NULL;
+    }
     const bool exempt = proc_resource_exempt(p);
     struct p9_session_charge charge;
     rc = srv_publish_paid(&admission, p->account, exempt, &charge);
