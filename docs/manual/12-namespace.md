@@ -65,6 +65,23 @@ removes the first in search order; repeat it to remove the others. The original
 directory is never removed by `unmount`, and files created in a layer are not
 deleted when the layer is unbound.
 
+### Bind a union to another name
+
+A directory that is a union is bound with all its members, in their order:
+
+```sh
+mkdir /tmp/both
+bind /var /tmp/both
+ls /tmp/both
+```
+
+After the bind in the first example, `/tmp/both` shows the names of `/tmp/var-layer` and
+those of the original `/var`. The members are those of the moment of the bind: what
+is bound at `/var` later does not appear in `/tmp/both`. A create in `/tmp/both`
+fails, although one in `/var` succeeds, because the bind did not say `-c`. With
+`bind -c /var /tmp/both` it is made in the first member. `unmount /tmp/both` removes
+one member, so a union of two takes two.
+
 ### Use a file of your own in place of one of the system's
 
 The files that come with the system are on a disk that nothing can write to. In
@@ -150,9 +167,9 @@ as `-bc` or `-ac`. Options precede the operands, and `--` ends them.
 union that is made there afterwards: after `bind -a other dir` a new file in
 `dir` is made in `dir` itself and hides a file of the same name in `other`.
 Removing it brings the other one back. Any other bind of a directory on itself
-is refused. This holds for a directory on which nothing is mounted. Where
-something is, `dir` as the source means the first of what is mounted there, and
-`bind -c` leaves only that; `ns` shows what is mounted.
+is refused. Where a union is at `dir`, `bind -c dir dir` removes its members and
+leaves the directory itself. Where one other directory is, `dir` as the source
+means that one. `ns` shows what is mounted.
 
 Both names must already exist; `bind` never creates `old`. A relative name is
 resolved against the shell's current directory, where `..` removes the
@@ -174,8 +191,9 @@ they fail; run `echo $errstr` to display it. The reasons from `bind` are:
 | `bind: cannot bind at OLD: not a directory` | One name is a directory and the other is not, `-b` or `-a` was given at a file, or a name on the way to `old` is not a directory. |
 | `bind: cannot bind at OLD: no such file or namespace entry` | `old` does not exist. |
 | `bind: cannot bind at OLD: permission denied` | A directory on the way to `old` may not be searched. |
-| `bind: cannot bind at OLD: too many levels of symbolic links` | Binding `new` at `old` would make the namespace lead back into itself, or a symbolic link on the way to `old` loops. |
-| `bind: cannot bind at OLD: no space left` | The namespace already holds 1024 entries, the most it can hold. |
+| `bind: cannot bind at OLD: too many levels of symbolic links` | Binding `new`, or one member of the union it is, at `old` would make the namespace lead back into itself, or a symbolic link on the way to `old` loops. |
+| `bind: cannot bind at OLD: no space left` | The namespace has no room for the bind within its 1024 entries. |
+| `bind: cannot bind at OLD: invalid argument` | `old` leads to a directory that came along with a union and shows nothing that is mounted on it. |
 | `bind: cannot bind at OLD: out of memory` | The system could not allocate memory for the entry. |
 | `bind: -b and -a are mutually exclusive` | Both orderings were given. |
 | `bind: unknown option -X` | An option other than `-b`, `-a` and `-c`. |
@@ -213,10 +231,10 @@ process exists, so a missing one makes `posix_spawn` itself fail. The form that
 takes an open descriptor, `posix_spawn_file_actions_addfchdir_np`, fails with
 `ENOSYS`.
 
-A namespace holds at most 1024 entries. Each `bind` or `mount` adds one, except
-that a `bind -b` or `bind -a` at a directory with nothing bound on it adds two:
-the directory it covers becomes an entry of the union as well. A login shell
-starts with about twenty.
+A namespace holds at most 1024 entries. Each `bind` or `mount` adds one, or, when
+`new` is a union, one for each of its members. A `bind -b` or `bind -a` at a
+directory with nothing bound on it adds one more: the directory it covers becomes
+an entry of the union as well. A login shell starts with about twenty.
 
 `bind` opens `new` as a handle that can be walked but not read or written, and
 passes the handle to the kernel's mount call with `old` and the flags. The
@@ -230,6 +248,12 @@ that holds the name. A listing reads every member and shows each name once, from
 the first member that holds it. A create is made in the first member bound with
 `-c`. Removing a name acts on the member that holds it, so a name in a member
 that the user may not change cannot be removed through a member the user owns.
+
+`ns` marks the entry of a directory that is a member because the others were bound
+around it with `covered`. In a union that was bound to another name, the same
+directory is marked `itself`. A name in it leads into that directory and never into
+what is bound on it, so the files that the directory holds stay visible at
+the new name.
 
 ### Who may create
 

@@ -130,16 +130,18 @@ static pid_t group_child(const char *prog, const char *mode, short flags, pid_t 
 	return *rc == 0 ? pid : -1;
 }
 
-// Spawn `prog` in `mode` with the root `root` (posix_spawnattr_setroot_np's), in a group of
-// its own when `lead`; the actions, if any, are consumed. The pid, or -1 with *rc set.
-static pid_t root_child(const char *prog, const char *mode, int root, int lead,
+// Spawn `prog` in `mode` with the root `root` (posix_spawnattr_setroot_np's), or that and
+// confined with ROOT_CONFINED in `how`, and in a group of its own with ROOT_LEAD; the actions,
+// if any, are consumed. The pid, or -1 with *rc set.
+enum { ROOT_LEAD = 1, ROOT_CONFINED = 2 };
+static pid_t root_child(const char *prog, const char *mode, int root, int how,
                         posix_spawn_file_actions_t *fa, int *rc) {
 	char *av[] = { (char *)prog, (char *)mode, NULL };
 	posix_spawnattr_t at;
 	pid_t pid = -1;
 	posix_spawnattr_init(&at);
-	if (lead) posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP);
-	*rc = posix_spawnattr_setroot_np(&at, root);
+	if (how & ROOT_LEAD) posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP);
+	*rc = (how & ROOT_CONFINED ? posix_spawnattr_setconfinedroot_np : posix_spawnattr_setroot_np)(&at, root);
 	if (*rc == 0) *rc = posix_spawn(&pid, prog, fa, &at, av, environ);
 	posix_spawnattr_destroy(&at);
 	if (fa) posix_spawn_file_actions_destroy(fa);
@@ -251,13 +253,18 @@ int main(int argc, char **argv) {
 			if (open("version", O_RDONLY) != -1 || errno != ENOENT) return 33;
 			return 0;
 		}
-		if (!strcmp(argv[1], "inside")) {
+		if (!strcmp(argv[1], "inside") || !strcmp(argv[1], "kept")) {
 			char at[256];
 			if (open("/version", O_RDONLY) < 0) return 41;
 			if (open("/bin/version", O_RDONLY) != -1 || errno != ENOENT) return 42;
 			if (open("/../bin/version", O_RDONLY) != -1 || errno != ENOENT) return 43;
 			if (!getcwd(at, sizeof at) || strcmp(at, "/") != 0) return 44;
-			return 0;
+			// Its own program is there. Whether it may have a child is what the two differ in.
+			char *again[] = { (char *)"again", (char *)"fail", NULL };
+			pid_t kid = -1;
+			int rc = posix_spawn(&kid, "/pouch-hello-spawn", NULL, NULL, again, environ), st = 0;
+			if (!strcmp(argv[1], "kept")) return rc == EACCES && kid == -1 ? 0 : 45;
+			return rc == 0 && waitpid(kid, &st, 0) == kid && WIFEXITED(st) && WEXITSTATUS(st) == 3 ? 0 : 46;
 		}
 		return 99;
 	}
@@ -527,16 +534,18 @@ int main(int argc, char **argv) {
 	int bin = open("/bin", O_RDONLY | O_DIRECTORY | O_CLOEXEC), walk = open("/bin", O_PATH | O_CLOEXEC);
 	int file = open(text, O_RDONLY | O_CLOEXEC);
 	if (bin < 0 || walk < 0 || file < 0) return fail("root premise: /bin and a file in it", 0);
-	const struct { const char *what, *mode; int root, lead, want; } rooted[] = {
+	const struct { const char *what, *mode; int root, how, want; } rooted[] = {
 		{ "root control: the parent's own tree is no empty one", "bare", -3, 0, 31 },
 		{ "root none", "bare", -1, 0, 0 }, { "root none, and a group", "bare", -1, 1, 0 },
 		{ "root a directory", "inside", bin, 0, 0 }, { "root a directory, and a group", "inside", bin, 1, 0 },
 		{ "root a directory to walk from", "inside", walk, 0, 0 },
+		{ "root a directory, confined", "kept", bin, ROOT_CONFINED, 0 },
+		{ "root a directory, confined, and a group", "kept", walk, ROOT_CONFINED | ROOT_LEAD, 0 },
 	};
 	for (unsigned i = 0; i < sizeof rooted / sizeof rooted[0]; i++) {
 		kid = rooted[i].root == -3 ? group_child(own, rooted[i].mode, 0, 0, -1, NULL, &erc)
-			: root_child(own, rooted[i].mode, rooted[i].root, rooted[i].lead, NULL, &erc);
-		int led = !rooted[i].lead || getpgid(kid) == kid;
+			: root_child(own, rooted[i].mode, rooted[i].root, rooted[i].how, NULL, &erc);
+		int led = !(rooted[i].how & ROOT_LEAD) || getpgid(kid) == kid;
 		got = kid > 0 ? reap(kid, kid) : -1;
 		bad |= env_leg(got == rooted[i].want && led, rooted[i].what, got, erc);
 	}
@@ -566,6 +575,8 @@ int main(int argc, char **argv) {
 		got = (int)root_child(own, "bare", badr[i].root, 0, NULL, &erc);
 		bad |= env_leg(got == -1 && erc == badr[i].want, badr[i].what, got, erc);
 	}
+	got = (int)root_child(own, "kept", -1, ROOT_CONFINED, NULL, &erc);
+	bad |= env_leg(got == -1 && erc == EINVAL, "root none is no confined root", got, erc);
 	ACTIONS(posix_spawn_file_actions_addopen(&da, 1, "/env/PHS_NEVER", O_WRONLY | O_CREAT, 0644), CHDIR("/env"));
 	got = (int)root_child(own, "bare", -1, 0, &da, &erc);
 	bad |= env_leg(got == -1 && erc == EINVAL, "root and a directory", got, erc);

@@ -65,6 +65,9 @@ ENTER = ["userland_enter", "userland_enter_held"]
 # Functions that take a new thread's entry function, by that parameter's name.
 THREADS = ["thread_create", "thread_create_with_arg", "thread_create_kthread_for"]
 
+# What the compiler names a piece of code that it took out of several functions.
+SHARED = re.compile(r"OUTLINED_FUNCTION_\d+")
+
 # Not followed: they do not come back.
 ENDS = ["extinction", "extinction_with_addr", "__stack_chk_fail"]
 
@@ -93,7 +96,7 @@ ONLY = [
 _FILES = ["close -dev9p_ devramfs_ devpipe_", "fd_close"]
 _DIRS = ["close -dev9p_ devramfs_ devpipe_ devproc_ devctl_ devsrv_ dev_ devenv_ devhw_ devpci_", "fd_close"]
 NEVER = [
-    ("stalk_core", _DIRS, "a walk holds directories, mount sources and session roots"),
+    ("stalk_resolve", _DIRS, "a walk holds directories, mount sources and session roots"),
     ("stalk_cross_src", _DIRS, "a mount's source is a directory"),
     ("union_list_unref", _DIRS, "a union is made of directories"),
     ("p9_attached_unref", _DIRS, "a session holds its root"),
@@ -503,10 +506,12 @@ class Kernel:
                 r &= f.to
             self.to[a] = r - {a}
         # The source is asked whom a function calls, so one that calls nobody needs none: the atomic
-        # helpers, which a macro writes, where the compiler keeps them as functions.
+        # helpers, which a macro writes, where the compiler keeps them as functions. Nor does a piece
+        # that several functions have in common and the compiler made one (-moutline, the suite's): its
+        # frame and its calls are read like any other's, and an indirect one has its line.
         self.bad += [f"{n} is in the kernel, and neither in the C nor in the assembly this reads"
-                     for n in self.by if n not in source.fns and n not in source.asm and
-                     any(self.to[a] for a in self.by[n])]
+                     for n in self.by if n not in source.fns and n not in source.asm and not SHARED.fullmatch(n) and
+                     any(not SHARED.fullmatch(fns[b].name) for a in self.by[n] for b in self.to[a])]
         self.indirect = 0
         for a, f in fns.items():
             self._sites(a, f, where, only)
@@ -933,6 +938,12 @@ CASES = [
     ("sp from a register", {"sys_close": "=mov_sp,_x3"}, "", {}, "sets sp from a register (mov sp, x3)"),
     ("assembly that calls through a register", {"entry_stub": "*0"}, None, {}, "name it in ASM"),
     ("a function the reader does not see", {"sys_close": "odd", "odd": "16 ram_read"}, None, {}, "neither in the C"),
+    ("a piece the compiler shares", {"sys_close": "OUTLINED_FUNCTION_3", "OUTLINED_FUNCTION_3": "2000 ram_read"}, None, {},
+     288 + 16 + 2000 + 400 + 496),
+    ("such a piece in a function the reader does not see", {"sys_close": "odd", "odd": "2000 OUTLINED_FUNCTION_3",
+                                                           "OUTLINED_FUNCTION_3": "16"}, None, {}, 288 + 16 + 2000 + 16 + 496),
+    ("and that calls another as well", {"sys_close": "odd", "odd": "16 OUTLINED_FUNCTION_3 ram_read",
+                                        "OUTLINED_FUNCTION_3": "16"}, None, {}, "neither in the C"),
     ("one that calls nobody", {"sys_close": "odd", "odd": "1000"}, None, {}, BASE + 184),
     ("one that calls through a register", {"sys_close": "odd", "odd": "16 *0"}, None, {}, "without a line"),
     ("a new call from the vectors", {"el1h_sync": "exception_sync_curr_el tick"}, "", {}, "vectors.S calls tick"),
@@ -1033,7 +1044,7 @@ def tiny(fns, more, tables):
     fns = {n: s for n, s in {**TINY, **fns}.items() if s is not None}
     c, _, test = (TINY_C + (more or "") + "\n").partition("//TEST\n")
     asm = {"_exception_vectors", "el1h_sync", "uaccess_store", "entry_stub"} | set(ENTER)
-    c += "".join(f"void {n}(void) {{ }}\n" for n in fns if n not in asm and n != "odd" and
+    c += "".join(f"void {n}(void) {{ }}\n" for n in fns if n not in asm and n != "odd" and not SHARED.fullmatch(n) and
                  not re.search(r"\b%s\([^;]*\) \{" % n, c))
     texts = {"kernel/tiny.c": c, "kernel/test/tiny.c": test, "arch/arm64/tiny.S": "".join(f"{n}:\n" for n in asm)}
     at, a = {}, 0x1000

@@ -403,16 +403,11 @@ if(KERNEL_TESTS)
     target_sources(thylacine.elf PRIVATE ${KERNEL_TEST_SRCS})
     target_compile_definitions(thylacine.elf PRIVATE KERNEL_TESTS)
     # The suite is half of the image, which has to end inside the kernel's window
-    # (above). Its helpers inlined at each use were 400 KiB of
-    # that; the kernel under test is compiled as it ships. Not -Os: that makes
-    # calls to memcpy and memset, and the kernel has neither.
-    set(KERNEL_TEST_OPTIONS -fno-inline-functions)
-    # A sanitizer's checks make the suite larger again. There its loops are not
-    # unrolled and what it repeats is shared; every check stays, and the kernel
-    # under test and the default image are compiled as before.
-    if(THYLACINE_SANITIZE)
-        list(APPEND KERNEL_TEST_OPTIONS -fno-unroll-loops -moutline)
-    endif()
+    # (above). Its helpers inlined at each use were 400 KiB of that, and loops
+    # unrolled and code repeated 387 KiB more; every check stays, and the kernel
+    # under test is compiled as it ships. Not -Os: that makes calls to memcpy and
+    # memset, and the kernel has neither.
+    set(KERNEL_TEST_OPTIONS -fno-inline-functions -fno-unroll-loops -moutline)
     set_source_files_properties(${KERNEL_TEST_SRCS} PROPERTIES COMPILE_OPTIONS "${KERNEL_TEST_OPTIONS}")
     message(STATUS "Kernel: in-kernel test suite ENABLED (KERNEL_TESTS=ON)")
 else()

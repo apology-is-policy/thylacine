@@ -50,7 +50,7 @@ static int sj_spawn_perms(u32 perms, const struct proc_birth_job *job) {
     return sys_spawn_full_argv_env_for_proc(current_thread()->proc,
             "/bin/hello", 10, NULL, 0u, 0u, NULL, 0u, CAP_NONE, perms,
             false, 0u, 0u, NULL, 0u, NULL, 0u, 0u, SPAWN_DEBUG_HELD,
-            NULL, 0u, 0u, false, NULL, 0u, NULL, false, NULL, job);
+            NULL, 0u, 0u, false, NULL, 0u, NULL, false, NULL, false, job);
 }
 static int sj_spawn(const struct proc_birth_job *job) { return sj_spawn_perms(0u, job); }
 

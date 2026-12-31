@@ -448,6 +448,9 @@ static inline long t_torpor_wake(unsigned int *addr_va, unsigned int count) {
 // No root: the child finds nothing by path, and no file can become code in it or in what
 // descends from it.
 #define T_SPAWN_ROOT_NONE              (1u << 0)
+// A root, and confined as a child without one is. It is given no other directory: from one on
+// the same device it could cross mounts that its own root does not lead to.
+#define T_SPAWN_ROOT_CONFINED          (1u << 1)
 // t_sys_spawn_ext_job.job_flags. MINT_IF_GONE: when the group to join has no live member
 // left, the child leads a new one instead of the spawn failing. FOREGROUND: the child's
 // group becomes the foreground group of the terminal tty_fd names.
@@ -613,7 +616,7 @@ _Static_assert(sizeof(struct t_sys_spawn_ext_account) == 16,
 // tools/check-spawn-args-mirrors.py compares them).
 struct t_sys_spawn_ext_root {
     unsigned int root_fd;        // 0 -- the spawner's directory; 0 with T_SPAWN_ROOT_NONE
-    unsigned int root_flags;     // 4 -- T_SPAWN_ROOT_NONE or 0
+    unsigned int root_flags;     // 4 -- T_SPAWN_ROOT_NONE, T_SPAWN_ROOT_CONFINED or 0
 };
 _Static_assert(sizeof(struct t_sys_spawn_ext_root) == 8,
                "t_sys_spawn_ext_root ABI: 8 bytes");

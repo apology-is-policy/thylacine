@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/CORVUS-DESIGN.md"]
 created: 2026-07-31
-updated: 2026-12-26
+updated: 2026-12-31
 ---
 ## D7 implementation (October 1)
 
@@ -339,6 +339,16 @@ post's node, and after a re-post the name walks to the new node, so the old
 entry is unreachable and cannot be unmounted by name -- it holds its slot and
 its source ref until the namespace ends (B-1d-v audit round 3, F3; the general
 fix is a generation in the mount key, tracked in OPEN-BUGS).
+
+**A confined process starts no session here (vote 247, 2026-12-31).** An open of a 9P-mode service makes one, as `SYS_ATTACH_9P`
+does, and that call is refused to a confined Proc ([[sub-kernel-proc]]; `docs/BROWSER-IPC-DESIGN.md` 10.2, rule 4). Until a
+confined child could have a root there was no `/srv` for it to name. `srv_connect_prepare` asks it of the caller's identity
+(`ProcServiceIdentity.confined`, sampled with the rest) before a connection is made: `EACCES`, nothing is allocated, and the poster
+never hears of it. Both roads to a server go through there, the open of a name and a private ring's connect
+([[sub-kernel-loom]]). `devsrv_open_again` gives the mounter's identity, which is not confined: a mount goes on with its server for
+whoever walks into it. A byte-mode service stays open to a confined Proc: what it gets there is
+a pipe, and no session can be made of it. Witness: `spawn_root.no_session_by_name`, beside a plain child that comes to the same
+server; it counts the connections made, and opens a service of bytes from both.
 
 **open=connect** (`devsrv_open_connect`): resolve the service and capture
 `poster_stripes` + `poster_principal` + `mode` + `ring_msize` + `cape` under
