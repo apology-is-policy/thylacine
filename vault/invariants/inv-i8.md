@@ -7,7 +7,7 @@ guards: [sub-kernel-sched, sub-kernel-sched-smp, sub-kernel-rendez]
 validated-by: [spec-scheduler, spec-sched-slice, spec-sched-alpha, spec-sched-rebalance, spec-sched-tickless, gate-smp]
 strength: spec
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-31
 ---
 ## Statement
 

@@ -6,7 +6,7 @@ kind: spin-irqsave (raw in sched(); trylock across CPUs and on the tick)
 guards: "one CPU's run_tree[3] and nr_queued[3], the pending_release_lock and prev_to_clear_on_cpu handoff slots, and the wake-preempt decision (which reads current_thread() and cs->idle where they are stable)"
 orders-before: []
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-31
 ---
 ## Discipline
 
@@ -38,8 +38,17 @@ Four acquisition disciplines, deliberately different:
   IRQs, so the tick never interrupts one: a held lock is a peer's, and the
   tick does not wait for it -- no kick this tick. A trylock adds no order
   edge, so it is sound under whatever the interrupted thread holds.
-- **A peer's CPU** — `spin_trylock` only, in `try_steal`. A peer
-  mid-mutation is skipped, never waited on. The single exception is the
+  Since 2026-12-31 the tick also **waits** for it, in `take_over`, which moves
+  a deaf peer's queue into this CPU's: only a peer can hold it, for one
+  bounded operation, and that peer waits for nothing while it does. No other
+  run-queue lock is held then; the peer's is tried under it, as `sched()` does.
+- **Own CPU, the idle park** (2026-12-31) — `spin_lock`, for the one write
+  of `idle_in_wfi` before the WFI. A peer clears that flag under this lock
+  ([[spec-sched-mark]]).
+- **A peer's CPU** — `spin_trylock` only, in `steal_from` (for `try_steal`
+  and the tick's `take_over`) and in the tick's looks at its peers. A peer
+  mid-mutation is skipped, never waited on. An IPI may be sent under it
+  (`steal_from`): the sender takes no lock for that. The single exception is the
   tests' `sched_claim_for_test`, which takes the lock of the tree that
   holds its thread with a full acquire -- one lock at a time, so it still
   cannot cycle. `thread_free` takes none since 2026-12-14: it refuses a

@@ -728,24 +728,37 @@ alone would meet each thread that is just being fetched.
 nobody to tell. Worse, it was the only one marked idle, so that each wake placed its
 thread there. Three rules end that:
 
-- An idle CPU with work in its queue gets no second thread (`select_idle_target`).
-- When each other idle CPU was told once, and the thread still waits on one that is marked
-  idle, the CPU whose tick it is takes it into its own queue, busy as it is
+- An idle CPU with work in its queue gets no second thread (`select_idle_target`), but from
+  a CPU that is late itself (below).
+- When each other idle CPU was told and none came, and the thread still waits on one that is
+  marked idle, the CPU whose tick it is takes it into its own queue, busy as it is
   (`help_late_peers`, `take_over`). There it gets its turn.
 - Whoever empties the queue of a CPU that is marked idle takes that mark away
   (`steal_from`). That CPU was told and has not come. It counts as idle again when it says
   so itself, as it does before each park.
 
-With N CPUs the word reaches one that hears by tick N - 1, and with none that hears the
-thread is in the busy CPU's queue by tick N (`specs/sched_deaf.tla`). So while any CPU
-runs a thread, a sleeping one's own look finds nothing that a tick does not find sooner,
-whatever its length.
+Who was told is remembered by name (`CpuSched.asked`; S29-840). A number would do while one
+thread waits. With two, a CPU that was told can get the second one and be late itself. It is
+then not among those to be told any more, and that it was told would stand for another that
+was not. One that has been by since is told again. A look that is more than two ticks old
+counts for nothing, for this CPU slept since or was not run; and one that met a held lock
+is no answer, and changes nothing. With several such queues the busy CPU takes one at each
+tick, so that others which are busy get their share.
+
+With N CPUs the word reaches one that hears by tick N - 1. With none that hears the thread
+is in the busy CPU's queue by tick N, and one tick later for each other thread that waits so
+(`specs/sched_deaf.tla`). That is said of a CPU whose ticks come, and with four CPUs it is
+4 ms, the shortest that an idle CPU sleeps. So while any CPU runs a thread, the length of a
+sleeping one's park decides nothing here.
 
 The mark has two writers now, so both write it under the queue's lock: the taker in the
 same hold as it takes the thread, and the CPU itself behind its last look at its own
-queue (S29-838). In two steps a taker that its own host stops between them would clear the mark of
-a CPU that has marked itself again and sleeps, with no interrupt on its way
-(`specs/sched_rebalance.tla`, `Fetch`).
+queue (S29-838). In two steps a taker that its own host stops between them would clear the
+mark of a CPU that has marked itself again and sleeps. And before it clears the mark the
+taker sends that CPU an interrupt. Whoever placed the thread does so too, but behind the
+lock, and its host may stop it there (S29-840). So a CPU that sleeps without the mark has
+an interrupt on its way, and marks itself again when that has come
+(`specs/sched_mark.tla`).
 
 **Its deadlines.** A sleeper's deadline is served by the CPU that it fell asleep on, and by
 no other. A deaf CPU serves it late, and that sleeper stayed with it, before 9.11 as well
@@ -754,19 +767,24 @@ look for work took the thread back before the peer had come: 235 of 248 late wak
 Pi with one CPU held ended so, 12 on the peer. After, it kept the thread at once, 389 of
 390. Either way the thread slept there again and was late again. Now a CPU that serves a
 deadline more than two ticks after it passed (`SCHED_LATE_NS`) has `came_late` until its
-next look at its deadlines. It does not count as at rest, so the thread goes to an idle
-peer, and it takes nothing from the queue of a peer that is marked idle. What waits on a
-busy peer it takes, for that is nothing it gave away (S29-836). If the idle peer does not
-come either, the park is one over a peer's backlog: after 4 ms this CPU looks again, and
-takes the thread.
+next look at its deadlines. It does not count as at rest, so the thread goes to an idle peer.
+With more sleepers than idle peers the rest wait there too, each behind another one: here
+they would be late at every wake, there they wait once. And until that look it takes
+nothing from the peers that it gave something (`gave`). It does not ask whether such a peer
+is marked idle: one that has come, and has not looked at its queue yet, no longer is. What
+waits on any other peer it takes, for that is nothing it gave away (S29-836). If the peer
+does not come either, the park is one over a peer's backlog: after 4 ms this CPU looks
+again, and takes the thread.
 
 **What stays,** and waits for the host:
 
 - A thread that a deaf CPU has as its current. It is in no queue, and no other CPU can take it.
-- What waits behind such a thread, for as long as no idle CPU hears. A busy one does not
-  take it: that queue moves by its own CPU's ticks when the host runs that CPU.
-- The first late wake of a sleeper, and each further one while no other CPU is idle: it
-  then stays on the CPU that comes late.
+- What waits behind such a thread, or on a CPU that was stopped between the end of its sleep
+  and the look at its queue, for as long as no idle CPU hears. Neither is marked idle, and a
+  busy CPU takes from those alone: the queue moves by its own CPU's ticks when the host runs
+  that CPU.
+- The first late wake of a sleeper, and each further one while no other CPU is marked idle:
+  it then stays on the CPU that comes late.
 
 Measured on the Pi (KVM, four CPUs of four cores): a thread that sleeps 1 ms a thousand
 times beside one and beside two computing threads (`cpubench latency`), and how late it
@@ -805,4 +823,9 @@ idle while the threads ran: CPUs that slept and CPUs that were slow look alike w
 Tests: `scheduler.a_deaf_peer_keeps_no_kick`, `a_deaf_peers_thread_is_fetched`,
 `a_deaf_peers_backlog_is_fetched`, `nobody_comes_for_a_deaf_peers_own`, `a_busy_cpu_takes_a_deaf_peers_thread`,
 `a_busy_cpu_takes_it_when_nobody_comes`, `a_late_cpu_takes_a_busy_peers_backlog`,
-`timerbase.a_cpu_that_comes_late_gives_its_thread_away`.
+`a_late_cpu_keeps_none_of_many`, `a_late_cpu_takes_nothing_back`,
+`timerbase.a_cpu_that_comes_late_gives_its_thread_away`. How many looks it takes is asked with
+interrupts masked and by a clock of the test's own, so that no host has a say in the
+number: `the_idle_are_told_before_a_queue_is_taken`, `a_second_late_queue_costs_one_look_more`,
+`each_idle_cpu_is_told_itself`, `one_that_has_been_by_is_told_again`,
+`a_held_lock_costs_a_look_alone`, `looks_of_long_ago_do_not_count`.

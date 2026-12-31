@@ -9,8 +9,7 @@ cfgs:
   - "sched_rebalance_buggy_nokick.cfg -- the busy CPU never kicks: work strands"
   - "sched_rebalance_buggy_nolift.cfg -- the kick does not lift a registered park: the wake is lost"
   - "sched_rebalance_buggy_pinned.cfg -- the kick fires on pinned work alone: a peer woken for nothing"
-  - "sched_rebalance_buggy_latemark.cfg -- whoever empties an idle CPU's queue clears its mark in a later step: it sleeps unmarked"
-gate: "any change to the busy-side overload kick, the surplus predicate it fires on (or the head pre-check under it), the idle park's newidle pull, or to who writes idle_in_wfi"
+gate: "any change to the busy-side overload kick, the surplus predicate it fires on (or the head pre-check under it), or the idle park's newidle pull"
 created: 2026-08-01
 updated: 2026-12-31
 ---
@@ -48,11 +47,6 @@ one new mechanism.
   strands. It writes neither `parked` nor `pending`, which is the whole
   safety argument: `NoLostWake` cannot change. `RunningImpliesNotParked`
   pins its unparked guard.
-- **`Fetch`** (2026-12-31) — what was pushed onto an idle CPU is taken by another idle one
-  before the first has come, and the first loses its mark with it. It was told, so its
-  park is lifted, and it registers again before it parks. `ParkedImpliesRegistered` is
-  what says that nobody clears the mark of a CPU that sleeps. That a *busy* CPU takes
-  such work is [[spec-sched-deaf]]'s.
 - **`pinned` and `NoFutileKick`** (2026-12-14, operator vote M82) — the
   kick fires on work a peer can take, never on pinned work alone.
   `surplus` is the stealable work; `pinned` is work only its CPU may run,
@@ -67,8 +61,8 @@ concurrency bug; the first is a design gap. Distinguishing them is what
 the model is for. `buggy_pinned` is the third cfg and loses nothing: it
 restores the band-head predicate, which counted a pinned head, and the
 kick fires for nothing -- an IPI and a wake-and-repark every busy tick.
-`buggy_latemark` splits `Fetch` in two steps, the work first and the mark behind it. The
-CPU has marked itself again and parked in between, and no peer looks for it there.
+That another CPU takes what was pushed onto an idle one before that one has come, and what
+becomes of its mark, is not here: [[spec-sched-mark]], and [[spec-sched-deaf]] for a busy one.
 
 ## Impl correspondence
 
@@ -91,8 +85,8 @@ the CPU on to park ([[sub-kernel-sched-smp]]).
 
 ## Gate
 
-All five cfgs on any change to the kick, to the surplus predicate, to
-the park's newidle pull, or to a writer of `idle_in_wfi`. Since 2026-12-14 the predicate dereferences
+All four cfgs on any change to the kick, to the surplus predicate, or to
+the park's newidle pull. Since 2026-12-14 the predicate dereferences
 queued Threads, under `spin_trylock` of the run-queue lock taken from the
 tick; its pre-check, `cpu_has_queued_work`, is the lock-free head read and
 stays deref-free. A change that walks without the lock, or waits for the

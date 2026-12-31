@@ -62,11 +62,6 @@
 (*                         (the band-head predicate, which counts a pinned     *)
 (*                         head) -> a kick wakes a peer that can take nothing: *)
 (*                         NoFutileKick violated.                              *)
-(*   BUGGY_LATE_MARK    -- TRUE lets the peer that emptied an idle CPU's queue *)
-(*                         clear its mark in a later step, not under the same  *)
-(*                         hold of the queue's lock -> that CPU has marked     *)
-(*                         itself again and parked meanwhile, and sleeps where *)
-(*                         nobody looks: ParkedImpliesRegistered violated.     *)
 (*                                                                         *)
 (* SAFETY                                                                  *)
 (*   NoLostWake             -- ~(parked /\ pending): a CPU with work pushed    *)
@@ -75,10 +70,7 @@
 (*   PendingImpliesNotRunning-- pushed-but-not-yet-run work implies the target *)
 (*                             is not already running (migration sanity).      *)
 (*   SurplusImpliesRunning  -- surplus exists only on a running CPU (sanity).  *)
-(*   ParkedImpliesRegistered-- a parked CPU registered first (carried over),   *)
-(*                             and nobody clears its mark while it sleeps, but *)
-(*                             with an IPI under way, which lifts the park      *)
-(*                             (the BUGGY_LATE_MARK target).                    *)
+(*   ParkedImpliesRegistered-- a parked CPU registered first (carried over).   *)
 (*   RunningImpliesNotParked-- a CPU running work is not parked: Dispatch and   *)
 (*                             Pull only start work on an unparked CPU.        *)
 (*   PinnedImpliesRunning   -- pinned queued work exists only on a running CPU *)
@@ -98,7 +90,7 @@
 (***************************************************************************)
 EXTENDS Naturals
 
-CONSTANTS CPUs, BUGGY_NO_KICK, BUGGY_KICK_NO_LIFT, BUGGY_KICK_PINNED, BUGGY_LATE_MARK
+CONSTANTS CPUs, BUGGY_NO_KICK, BUGGY_KICK_NO_LIFT, BUGGY_KICK_PINNED
 
 VARIABLES
     running,     \* [CPUs -> BOOLEAN] -- executing a (non-idle) work thread
@@ -107,10 +99,9 @@ VARIABLES
     parked,      \* [CPUs -> BOOLEAN] -- in WFI, one-shot armed
     pending,     \* [CPUs -> BOOLEAN] -- work pushed here, runnable, awaiting dispatch
     pinned,      \* [CPUs -> BOOLEAN] -- has queued work only this CPU may run
-    futile,      \* BOOLEAN -- history: some kick found nothing a peer could take
-    owed         \* [CPUs -> BOOLEAN] -- emptied by a peer that has not cleared its mark yet
+    futile       \* BOOLEAN -- history: some kick found nothing a peer could take
 
-vars == <<running, surplus, registered, parked, pending, pinned, futile, owed>>
+vars == <<running, surplus, registered, parked, pending, pinned, futile>>
 
 TypeOK ==
     /\ running    \in [CPUs -> BOOLEAN]
@@ -120,7 +111,6 @@ TypeOK ==
     /\ pending    \in [CPUs -> BOOLEAN]
     /\ pinned     \in [CPUs -> BOOLEAN]
     /\ futile     \in BOOLEAN
-    /\ owed       \in [CPUs -> BOOLEAN]
 
 (* The producer: one CPU that starts running WITH surplus queued work. The   *)
 (* rest start idle. The only ways the producer's surplus clears are Overload *)
@@ -140,7 +130,6 @@ Init ==
     /\ pending    = [c \in CPUs |-> FALSE]
     /\ pinned     \in {[c \in CPUs |-> c = Producer /\ p] : p \in BOOLEAN}
     /\ futile     = FALSE
-    /\ owed       = [c \in CPUs |-> FALSE]
 
 (* Block(c): a running CPU with no queued work finishes/blocks -> goes idle.   *)
 Block(c) ==
@@ -148,7 +137,7 @@ Block(c) ==
     /\ ~surplus[c]
     /\ ~pinned[c]
     /\ running' = [running EXCEPT ![c] = FALSE]
-    /\ UNCHANGED <<surplus, registered, parked, pending, pinned, futile, owed>>
+    /\ UNCHANGED <<surplus, registered, parked, pending, pinned, futile>>
 
 (* DrainLocally(c): a running CPU runs its OWN queued surplus (no migration). *)
 (* UNFAIR -- a CPU-bound producer need not yield, so this models "the surplus  *)
@@ -158,7 +147,7 @@ DrainLocally(c) ==
     /\ running[c]
     /\ surplus[c]
     /\ surplus' = [surplus EXCEPT ![c] = FALSE]
-    /\ UNCHANGED <<running, registered, parked, pending, pinned, futile, owed>>
+    /\ UNCHANGED <<running, registered, parked, pending, pinned, futile>>
 
 (* DrainPinned(c): a running CPU runs its own pinned queued work. UNFAIR, as   *)
 (* DrainLocally: nothing claims it ever does.                                  *)
@@ -166,7 +155,7 @@ DrainPinned(c) ==
     /\ running[c]
     /\ pinned[c]
     /\ pinned' = [pinned EXCEPT ![c] = FALSE]
-    /\ UNCHANGED <<running, surplus, registered, parked, pending, futile, owed>>
+    /\ UNCHANGED <<running, surplus, registered, parked, pending, futile>>
 
 (* Register(c) / Park(c): the tickless idle-enter (carried from              *)
 (* sched_tickless). The ~pending guard is the "observe" half -- a CPU with     *)
@@ -175,12 +164,12 @@ DrainPinned(c) ==
 Register(c) ==
     /\ ~running[c] /\ ~registered[c] /\ ~parked[c] /\ ~pending[c]
     /\ registered' = [registered EXCEPT ![c] = TRUE]
-    /\ UNCHANGED <<running, surplus, parked, pending, pinned, futile, owed>>
+    /\ UNCHANGED <<running, surplus, parked, pending, pinned, futile>>
 
 Park(c) ==
     /\ ~running[c] /\ registered[c] /\ ~parked[c] /\ ~pending[c]
     /\ parked' = [parked EXCEPT ![c] = TRUE]
-    /\ UNCHANGED <<running, surplus, registered, pending, pinned, futile, owed>>
+    /\ UNCHANGED <<running, surplus, registered, pending, pinned, futile>>
 
 (* Overload(b, i): the BUSY-side push -- the TI-4 mechanism. A running CPU b   *)
 (* with surplus queued work kicks an idle peer i, migrating the work. The     *)
@@ -210,7 +199,7 @@ Overload(b, i) ==
               /\ UNCHANGED <<surplus, pending>>
     /\ parked'  = [parked EXCEPT ![i] =
                      IF (registered[i] /\ ~BUGGY_KICK_NO_LIFT) THEN FALSE ELSE @]
-    /\ UNCHANGED <<running, registered, pinned, owed>>
+    /\ UNCHANGED <<running, registered, pinned>>
 
 (* Dispatch(i): the kicked idle CPU observes the pushed work and runs it      *)
 (* (becomes busy). Requires ~parked -- so a BUGGY_KICK_NO_LIFT-parked peer     *)
@@ -220,7 +209,7 @@ Dispatch(i) ==
     /\ running'    = [running    EXCEPT ![i] = TRUE]
     /\ pending'    = [pending    EXCEPT ![i] = FALSE]
     /\ registered' = [registered EXCEPT ![i] = FALSE]
-    /\ UNCHANGED <<surplus, parked, pinned, futile, owed>>
+    /\ UNCHANGED <<surplus, parked, pinned, futile>>
 
 (* Pull(i, b): the newidle pull (2026-11-20) -- the IDLE side's steal. An     *)
 (* idle CPU i that has registered (idle_in_wfi is set at the top of           *)
@@ -238,30 +227,7 @@ Pull(i, b) ==
     /\ surplus'    = [surplus    EXCEPT ![b] = FALSE]
     /\ running'    = [running    EXCEPT ![i] = TRUE]
     /\ registered' = [registered EXCEPT ![i] = FALSE]
-    /\ UNCHANGED <<parked, pending, pinned, futile, owed>>
-
-(* Fetch(i, b): what was pushed onto idle CPU b is taken by idle CPU i before  *)
-(* b has come (2026-12-31, docs/TICKLESS-IDLE.md 9.12; steal_from). b was told,*)
-(* so its park is lifted or it cannot park; what it loses is its mark, for it  *)
-(* has not come. It registers again before it parks. OPTIONAL and UNFAIR, as   *)
-(* Pull. That a BUSY CPU takes it when no idle one comes is sched_deaf.tla's.  *)
-(* The mark goes in the same hold of b's queue lock as the work, and b sets it *)
-(* under that lock: one step here. BUGGY_LATE_MARK makes it two.               *)
-Fetch(i, b) ==
-    /\ i # b
-    /\ registered[i] /\ ~parked[i] /\ ~running[i] /\ ~pending[i]
-    /\ pending[b]
-    /\ pending'    = [pending    EXCEPT ![b] = FALSE]
-    /\ running'    = [running    EXCEPT ![i] = TRUE]
-    /\ registered' = [registered EXCEPT ![i] = FALSE, ![b] = BUGGY_LATE_MARK /\ @]
-    /\ owed'       = [owed       EXCEPT ![b] = BUGGY_LATE_MARK]
-    /\ UNCHANGED <<surplus, parked, pinned, futile>>
-
-LateMark(b) ==
-    /\ owed[b]
-    /\ owed'       = [owed       EXCEPT ![b] = FALSE]
-    /\ registered' = [registered EXCEPT ![b] = FALSE]
-    /\ UNCHANGED <<running, surplus, parked, pending, pinned, futile>>
+    /\ UNCHANGED <<parked, pending, pinned, futile>>
 
 Next ==
     \/ \E c \in CPUs    : Block(c)
@@ -272,15 +238,12 @@ Next ==
     \/ \E b, i \in CPUs : Overload(b, i)
     \/ \E c \in CPUs    : Dispatch(c)
     \/ \E i, b \in CPUs : Pull(i, b)
-    \/ \E i, b \in CPUs : Fetch(i, b)
-    \/ \E c \in CPUs    : LateMark(c)
 
 Spec == Init /\ [][Next]_vars
 
 (* Liveness: WF on the kick (a busy CPU's still-running tick reliably runs    *)
 (* the overload check) and on Dispatch (a non-parked CPU with pending work    *)
-(* runs it). NO fairness on DrainLocally / DrainPinned / Block / Pull / Fetch   *)
-(* / LateMark -- a                                                             *)
+(* runs it). NO fairness on DrainLocally / DrainPinned / Block / Pull -- a     *)
 (* producer need not yield, so with an idle peer present the only GUARANTEED   *)
 (* way surplus clears is the kick.                                             *)
 Fairness ==

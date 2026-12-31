@@ -68,7 +68,21 @@ itself now, when each other idle one was told, and who does not come counts as i
 longer. That made a second writer for a mark which only its own CPU had written, and
 writing this down showed what was wrong with it: the mark was cleared behind the
 thread, so a taker that its host stops between the two could clear it on a CPU asleep
-(S29-838). Both write it under the queue's lock now, and the older model has the case.
+(S29-838). Both write it under the queue's lock now.
+
+**A second review, over what came behind the first** (0 P0, 0 P1, one P2, six P3; S29-840). With
+more late sleepers than idle CPUs the rest stayed on the late one, at every wake. A
+CPU took its sleeper back from a peer that had come and not looked yet. The looks of a
+tick at its peers outlived what they had seen. And the lock was not enough for the mark:
+the interrupt that wakes its CPU is sent by whoever placed the thread, behind that lock, so
+the taker sends one of its own now. The older model could not say so, and gave the case
+back to a small one of its own (`sched_mark.tla`).
+
+**What a second thread showed.** The model of the busy CPU's word had one thread that
+waits. The cure for two late queues was written, and then the model got a second thread to
+go with it. It refuted the kernel, and not the cure: the CPU counted how many it had told.
+One of those can get the second thread and be late itself, and its telling then stood for
+a CPU that nobody had told. Neither review had it, and no test. The kernel keeps names now.
 
 **Checked:** the suite on the Pi, 3,579 of 3,583 with four skips, and eleven planted faults, each
 red in its own test, all over the first cure. What came behind the review is in the
