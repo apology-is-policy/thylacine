@@ -15,6 +15,6 @@ path = "src/lib.rs"
 # scale. The workspace build unifies features, so the bakes have a function of
 # their own (`Atlas::scaled`): a program that does not call it carries none.
 scale = []
-# The subset OUTLINE (`src/cornucopia-subset.ttf`, 20 KB) for a consumer
+# The subset OUTLINE (`src/cornucopia-subset.ttf`, 41 KB) for a consumer
 # with a runtime rasterizer -- halcyond's, since TY-4.
 ttf = []

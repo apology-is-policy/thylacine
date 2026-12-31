@@ -41,7 +41,10 @@
 # `--match <ttf>` cuts a SECOND FACE to the same codepoints (the Italic,
 # ruling 11) and refuses unless its cell-bearing tables -- upem, the OS/2
 # Windows ascent/descent, the advance of 'x' -- equal the given face's, so
-# the italic lands in the Regular's cell by construction:
+# the italic lands in the Regular's cell by construction. A letter whose ink
+# leaves its cell by more than an eighth (OVERHANG) is left out of the
+# second face and named: the cell clips, a slanted d-caron would lose its
+# caron and read as a d, and the renderer takes the Regular's instead.
 #
 #   --ttf ~/projects/cornucopia-font/cornucopia-Italic.ttf \
 #       --match usr/lib/cornucopia/src/cornucopia-subset.ttf \
@@ -58,6 +61,7 @@ import struct
 import sys
 
 from fontTools import subset
+from fontTools.pens.boundsPen import BoundsPen
 from fontTools.ttLib import TTFont
 
 MAGIC = 0x4C544143  # "CATL"
@@ -94,6 +98,20 @@ def parse_extra(text):
     return out
 
 
+OVERHANG = 1 / 8  # of the advance
+
+
+def overhangs(font, name):
+    """Whether the glyph's ink leaves its own advance by more than OVERHANG."""
+    glyphs = font.getGlyphSet()
+    pen = BoundsPen(glyphs)
+    glyphs[name].draw(pen)
+    if pen.bounds is None:
+        return False
+    adv = font["hmtx"][name][0]
+    return max(-pen.bounds[0], pen.bounds[2] - adv) > adv * OVERHANG
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ttf", required=True)
@@ -123,6 +141,13 @@ def main():
         raise SystemExit("the font lacks codepoints the atlas carries -- the "
                          "two were cut from different fonts: "
                          + ", ".join("U+%04X" % c for c in missing))
+
+    upright = []
+    if args.match:
+        upright = [c for c in cps if overhangs(font, cmap[c])]
+        cps = [c for c in cps if c not in upright]
+        print("left to the first face, they do not fit the cell: "
+              + (", ".join("U+%04X" % c for c in upright) or "none"))
 
     # Keep exactly what the runtime rasterizer reads: outlines (glyf/loca),
     # the character map, the horizontal metrics, and OS/2 -- whose winAscent
@@ -174,13 +199,13 @@ def main():
                              f"winAscent, winDescent, x advance) {got} != "
                              f"{args.match}'s {want}: the two faces would "
                              "not share a cell")
-        rk = set(rcmap)
+        rk = set(rcmap) - set(upright)
         if set(kept) != rk:
             raise SystemExit(f"{args.out}: codepoint set differs from "
                              f"{args.match}'s (+{len(set(kept) - rk)} "
                              f"-{len(rk - set(kept))})")
         print(f"matches {args.match}: the same cell tables, the same "
-              f"{len(kept)} codepoints")
+              f"codepoints but for {len(upright)} ({len(kept)})")
 
 
 if __name__ == "__main__":

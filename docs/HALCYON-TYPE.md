@@ -508,6 +508,22 @@ and §4.2–4.4 are properties of the pages, not of who samples them.
   `the_subset_carries_every_baked_codepoint` still holds (207 baked, all
   present); `the_derived_cell_table_is_the_baked_one` unchanged.
 
+  **Amended 2026-12-31: what a keyboard types has a picture.** The face carried
+  ASCII and Latin-1. Since the guest types by one of the system's keyboard
+  layouts or by the Mac's, a Czech, Polish or Turkish keyboard typed letters
+  that the console drew as hollow boxes and Halcyon in the body face, squeezed
+  into the cell. The bake now takes Latin Extended-A and whatever a key or an
+  accent of a layout in `usr/lib/keymap` types, read out of those files: 473
+  glyphs; the subset follows it (606 codepoints, 41 KB, the Italic 43).
+  Five letters are not in the Italic (ď, Ĵ, Ḩ, ḩ, √): their ink leaves the
+  cell by more than an eighth of it, and a slanted ď without its caron reads
+  as a d. The Regular's stands in for them, upright
+  (`a_letter_that_the_italic_cannot_show_is_the_regulars`).
+  Greek and Cyrillic, which only a Mac's own layout types, stay as they were:
+  hollow on the console, the body face's in Halcyon. Witness: the crate's
+  `every_letter_that_a_layout_types_is_baked`, at every size. The clipped
+  diacritics of the capitals, above, are these letters' too.
+
   **Amended at HALCYON-INSTRUMENT I-5b (2026-09-14).** Two rules for the
   Instrument document that the legacy path does not take: a mono ROW in
   the fractional flow is placed by the face's hhea content box (11 + 2 at

@@ -883,6 +883,9 @@ impl GlyphSource {
             let alpha = self
                 .cell_face(face)
                 .filter(|f| f.has(ch))
+                // A letter that the Italic cannot show inside the cell is
+                // not in its cut: the Regular's, upright.
+                .or(self.mono.as_ref().filter(|f| f.has(ch)))
                 .map(|f| mono_cell_alpha(f, f.glyph_id(ch), cell, smooth));
             if let Some(alpha) = alpha {
                 let id = self.packer.insert(cw as u32, chh as u32, &alpha, 0, base)?;
@@ -1835,6 +1838,41 @@ mod tests {
         }
     }
 
+    // What the Regular draws wider than its advance (d-caron, h-circumflex,
+    // k- and h-caron, the root): the clip takes under a tenth of the cell.
+    const WIDER_THAN_THE_CELL: [char; 5] = ['\u{010F}', '\u{0125}', '\u{01E9}', '\u{021F}', '\u{221A}'];
+    // What the Italic would lose more than an eighth of a cell of
+    // (`subset-cornucopia.py` leaves them out): served upright.
+    const UPRIGHT_IN_ITALIC: [char; 5] = ['\u{010F}', '\u{0134}', '\u{1E28}', '\u{1E29}', '\u{221A}'];
+
+    // A d-caron cut by the slanted cell reads as a d. The Regular's stands
+    // in for it, and not the proportional face; a letter that fits is the
+    // Italic's own.
+    #[test]
+    fn a_letter_that_the_italic_cannot_show_is_the_regulars() {
+        let mut gs = GlyphSource::new_vendored(512);
+        for scale in [100, 150, 200] {
+            gs.set_scale(scale);
+            for px in [MONO_ISLAND_PX, MONO_GRID_PX] {
+                let mut pair = |ch| {
+                    let r = gs.glyph(FACE_MONO, px, ch).expect("the Regular serves it");
+                    let i = gs.glyph(FACE_MONO_ITALIC, px, ch).expect("the italic request is served");
+                    assert_eq!(r.advance, i.advance, "{ch:?}: one grid");
+                    (glyph_alpha(&gs, r.glyph).2, glyph_alpha(&gs, i.glyph).2)
+                };
+                for ch in UPRIGHT_IN_ITALIC {
+                    let (r, i) = pair(ch);
+                    assert!(r.iter().any(|&v| v != 0), "{ch:?} has ink");
+                    assert_eq!(r, i, "{scale} % {ch:?}: upright, from the same font");
+                }
+                for ch in ['d', '\u{0165}', '\u{010D}', '\u{0158}'] {
+                    let (r, i) = pair(ch);
+                    assert_ne!(r, i, "{scale} % {ch:?}: the Italic's own");
+                }
+            }
+        }
+    }
+
     // r2 A-F8: the Italic cut's ink leaves the Regular's cell on more glyphs
     // than the Regular's own does (the diagonals), at the shipping cell --
     // measured here so the clip is pinned rather than discovered. What the
@@ -1843,10 +1881,10 @@ mod tests {
     // one-column inset is a decision for the operator's eye (I-9).
     #[test]
     fn the_italic_cut_clips_the_ink_the_regular_does_not() {
-        let overflow = |bytes: &'static [u8]| -> (u32, f32) {
+        let overflow = |bytes: &'static [u8]| -> (u32, f32, u32) {
             let f = Face::parse(bytes).expect("parses");
             let cell = MonoCell::derive(&f, 6).expect("a cell");
-            let (mut n, mut worst) = (0u32, 0.0f32);
+            let (mut n, mut worst, mut total) = (0u32, 0.0f32, 0u32);
             for cp in 0u32..0x2600 {
                 let Some(ch) = char::from_u32(cp) else { continue };
                 if !f.has(ch) {
@@ -1856,6 +1894,7 @@ mod tests {
                 if r.w == 0 {
                     continue;
                 }
+                total += 1;
                 let left = r.left as f32;
                 let right = (r.left + r.w as i32) as f32;
                 if left < 0.0 || right > cell.w as f32 {
@@ -1863,14 +1902,14 @@ mod tests {
                     worst = worst.max((-left).max(right - cell.w as f32));
                 }
             }
-            (n, worst)
+            (n, worst, total)
         };
-        let (rn, rworst) = overflow(cornucopia::SUBSET_TTF);
-        let (inr, iworst) = overflow(cornucopia::SUBSET_ITALIC_TTF);
-        assert_eq!(rn, 3, "the Regular's overflowing glyphs are the three diagonals (worst {rworst} px)");
+        let (rn, rworst, _) = overflow(cornucopia::SUBSET_TTF);
+        let (inr, iworst, total) = overflow(cornucopia::SUBSET_ITALIC_TTF);
+        assert_eq!((rn, rworst), (8, 1.0), "the Regular's overflowing glyphs are the three diagonals and WIDER_THAN_THE_CELL");
         assert!(inr > rn, "the Italic overflows on more glyphs: {inr} (worst {iworst} px)");
-        assert!(inr <= 64, "and not on most of them: {inr}");
-        assert!(iworst < 2.0, "by under two columns at the shipping cell: {iworst}");
+        assert!(inr * 3 < total, "and not on a third of them: {inr} of {total}");
+        assert_eq!(iworst, 1.0, "by one column at most at the shipping cell");
     }
 
     #[test]
@@ -2340,7 +2379,7 @@ mod tests {
         let f = Face::parse(cornucopia::SUBSET_TTF).expect("the subset parses");
         let atlas = cornucopia::Atlas::for_advance(cornucopia::DEFAULT_ADVANCE);
         let mut n = 0;
-        for cp in 0u32..0x2600 {
+        for cp in 0u32..0x20000 {
             let Some(ch) = char::from_u32(cp) else { continue };
             if atlas.glyph(ch).is_none() {
                 continue;
@@ -2348,7 +2387,7 @@ mod tests {
             assert!(f.has(ch), "U+{cp:04X} is baked but not in the subset");
             n += 1;
         }
-        assert_eq!(n, 208, "the bake's glyph count");
+        assert_eq!(n, 473, "the bake's glyph count");
         // The box glyphs stay OUT of the bake (the procedural path owns
         // them on the cell; a font's box glyphs are metrics-bound to its
         // own line box). Since I-5 the SUBSET carries U+2500-257F for the
@@ -2369,9 +2408,13 @@ mod tests {
     fn the_subset_carries_the_instrument_glyphs_beyond_the_bake() {
         let f = Face::parse(cornucopia::SUBSET_TTF).expect("the subset parses");
         let atlas = cornucopia::Atlas::for_advance(cornucopia::DEFAULT_ADVANCE);
-        for ch in ['\u{03BB}', '\u{2713}', '\u{2039}', '\u{203A}', '\u{2212}', '\u{2318}'] {
+        for ch in ['\u{03BB}', '\u{2713}', '\u{2212}', '\u{2318}'] {
             assert!(f.has(ch), "{ch:?} in the subset");
             assert!(atlas.glyph(ch).is_none(), "{ch:?} not baked (the control)");
+        }
+        // The angle quotes are the Instrument's too, and keys of some layouts, so they are baked.
+        for ch in ['\u{2039}', '\u{203A}'] {
+            assert!(f.has(ch) && atlas.glyph(ch).is_some(), "{ch:?} in both");
         }
         let mut n = 0;
         for cp in 0x2500u32..=0x257F {
@@ -2381,11 +2424,13 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, 128);
-        // The Italic carries the same set.
+        // The Italic carries the same set, but for the letters that do not
+        // fit its cell.
         let it = Face::parse(cornucopia::SUBSET_ITALIC_TTF).expect("the italic subset parses");
         for cp in (0x20u32..0x2600).filter(|&cp| cp != 0xFFFD) {
             let Some(ch) = char::from_u32(cp) else { continue };
-            assert_eq!(f.has(ch), it.has(ch), "U+{cp:04X}: the two cuts differ");
+            assert_eq!(f.has(ch), it.has(ch) || UPRIGHT_IN_ITALIC.contains(&ch), "U+{cp:04X}: the two cuts differ");
+            assert!(!(it.has(ch) && UPRIGHT_IN_ITALIC.contains(&ch)), "{ch:?} is in the Italic");
         }
         // And the free-running face serves them at the type map's size, at
         // Cornucopia's own advance (half the em): 5 px at 10.
@@ -2449,7 +2494,7 @@ mod tests {
     #[test]
     fn the_text_mono_falls_back_to_the_sans_for_a_missing_codepoint() {
         let mut gs = GlyphSource::new_vendored(512);
-        for ch in ['\u{0416}', '\u{03A9}'] {
+        for ch in ['\u{0416}', '\u{0394}'] {
             assert!(!gs.mono_has(ch), "{ch:?} outside the subset (the premise)");
             let via_mono = gs.glyph(FACE_MONO_TEXT, 10.0, ch).unwrap();
             let via_sans = gs.glyph(FACE_SANS, 10.0, ch).unwrap();
@@ -2625,7 +2670,7 @@ mod tests {
     // -- and the depth is `ceil(978a/500) - ceil(889a/500)`, which GROWS:
     // two rows at 175% and 200%, four at the largest bake. Worse, the
     // one-cell version could not see the DESCENDER clip at all, since it
-    // is zero at advance 6 and worst (19 glyphs) at 150% -- not even at
+    // is zero at advance 6 and worst (81 glyphs) at 150% -- not even at
     // the largest cell. A pin that only ever looks where the number is
     // smallest reports the number as smallest.
     #[test]
@@ -2636,18 +2681,19 @@ mod tests {
         // glyphs losing those) -- measured 2026-09-08 at every advance the
         // scale table reaches, plus the largest bake.
         let table = [
-            (6u8, 1i32, 26u32, 0i32, 0u32),
-            (8, 1, 26, 1, 3),
-            (9, 1, 26, 1, 19),
-            (11, 2, 26, 0, 0),
-            (12, 2, 26, 1, 3),
-            (20, 4, 26, 1, 3),
+            (6u8, 1i32, 117u32, 0i32, 0u32),
+            (8, 1, 110, 1, 26),
+            (9, 1, 110, 2, 81),
+            (11, 2, 117, 1, 15),
+            (12, 2, 110, 1, 26),
+            (20, 4, 117, 2, 26),
         ];
-        for (advance, want_top, want_top_n, want_bot, want_bot_n) in table {
+        let (mut got, mut outside) = (Vec::new(), Vec::new());
+        for (advance, ..) in table {
             let cell = MonoCell::derive(&f, advance).expect("a cell");
             let (mut top_n, mut top_d) = (0u32, 0i32);
             let (mut bot_n, mut bot_d) = (0u32, 0i32);
-            for cp in 0u32..0x2600 {
+            for cp in 0u32..0x20000 {
                 let Some(ch) = char::from_u32(cp) else { continue };
                 if atlas.glyph(ch).is_none() {
                     continue;
@@ -2674,18 +2720,19 @@ mod tests {
                     bot_n += 1;
                     bot_d = bot_d.max(below);
                 }
-                // Nothing escapes horizontally without the stroke, at any cell.
-                assert!(r.left >= 0, "adv {advance} {ch:?}: ink left of the cell");
-                assert!(
-                    r.left + r.w as i32 <= cell.w,
-                    "adv {advance} {ch:?}: ink right of the cell"
-                );
+                // Without the stroke, only these leave the cell sideways, at
+                // every size: by a tenth of it at most.
+                let beside = (-r.left).max(r.left + r.w as i32 - cell.w);
+                if beside > 0 {
+                    assert!(beside <= (cell.w + 9) / 10, "adv {advance} {ch:?}: {beside} columns");
+                    outside.push((advance, ch));
+                }
             }
-            assert_eq!(top_n, want_top_n, "adv {advance}: glyphs clipped at the top");
-            assert_eq!(top_d, want_top, "adv {advance}: rows lost at the top");
-            assert_eq!(bot_n, want_bot_n, "adv {advance}: glyphs clipped at the bottom");
-            assert_eq!(bot_d, want_bot, "adv {advance}: rows lost at the bottom");
+            got.push((advance, top_d, top_n, bot_d, bot_n));
         }
+        assert_eq!(got, table, "(advance, rows lost at the top, glyphs, rows lost at the bottom, glyphs)");
+        let want: Vec<(u8, char)> = table.iter().flat_map(|t| WIDER_THAN_THE_CELL.map(|ch| (t.0, ch))).collect();
+        assert_eq!(outside, want, "ink beside the cell");
     }
 
     // `set_scale` selects the bakes `mono_advances` names, the cells follow

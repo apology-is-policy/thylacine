@@ -14,8 +14,11 @@
 #       --ttf ~/projects/cornucopia-font/cornucopia-Regular.ttf \
 #       --out usr/lib/cornucopia/src/atlas.bin
 #
-# The bake set: printable ASCII + Latin-1 supplement + a small extras list
-# (the ut prompt glyphs). Box-drawing/block-element glyphs are DELIBERATELY
+# The bake set: printable ASCII + Latin-1 supplement + Latin Extended-A +
+# whatever a key or an accent of the system's own keyboard layouts types
+# (read out of usr/lib/keymap, so that a new layout cannot type a hollow
+# box unseen: the crate's test asks for the same) + a small extras list (the
+# ut prompt glyphs). Box-drawing/block-element glyphs are DELIBERATELY
 # NOT baked -- Aurora draws U+2500-259F procedurally for pixel-perfect cell
 # joins (the kitty/alacritty approach; a font's box glyphs are metrics-bound
 # to ITS line box, not our cell).
@@ -39,6 +42,7 @@
 
 import argparse
 import math
+import pathlib
 import struct
 import sys
 
@@ -46,6 +50,20 @@ from fontTools.ttLib import TTFont
 from fontTools.pens.basePen import BasePen
 
 SS = 4  # supersample factor
+LAYOUTS = pathlib.Path(__file__).resolve().parent.parent / "usr/lib/keymap"
+
+
+def typed():
+    """What the layouts of the system can type: each sign of a `key` line, dead or not, and both ends of a `pair`."""
+    found = set()
+    for path in sorted(LAYOUTS.iterdir()):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            word, *rest = line.split() or [""]
+            signs = rest[1:] if word == "key" else rest if word == "pair" else []
+            found |= {ord(s) for s in (sign.removeprefix("dead:") for sign in signs) if len(s) == 1}
+    if len(found) < 300:
+        raise SystemExit(f"{LAYOUTS}: {len(found)} characters are typed there, which is too few to be all")
+    return found
 
 
 class FlattenPen(BasePen):
@@ -185,7 +203,8 @@ def main():
     cell_h = math.ceil((os2.usWinAscent + os2.usWinDescent) * scale)
     baseline = math.ceil(os2.usWinAscent * scale)
 
-    codepoints = list(range(0x20, 0x7F)) + list(range(0xA0, 0x100)) + [
+    layouts = typed()
+    codepoints = list(range(0x20, 0x7F)) + list(range(0xA0, 0x180)) + sorted(layouts) + [
         0x22A2,  # RIGHT TACK (the ut prompt glyph)
         0x22EE,  # VERTICAL ELLIPSIS (the ut continuation glyph)
         0x2026,  # HORIZONTAL ELLIPSIS
@@ -238,6 +257,8 @@ def main():
     if skipped:
         print(f"skipped (no glyph / non-uniform advance): "
               f"{['U+%04X' % c for c in skipped]}")
+    if layouts & set(skipped):
+        raise SystemExit("a layout of the system types what the font has not")
 
 
 if __name__ == "__main__":
