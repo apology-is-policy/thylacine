@@ -221,8 +221,24 @@ and **this is a prerequisite that is not met yet**. What there is:
   own Linux can say: a reading of both clocks, their parents and rates, before the first start with a card.
 - The core clock is a danger of its own. Linux's driver for this controller (`sdhci-iproc.c`, `sdhci_iproc_bcm2711_get_min_clock`) knows that it hangs "when the difference between
   the core clock and the bus clock is too great", seen with an empty slot, a card's bus at 100 kHz and the core at 500 MHz *or more*. Its cure is a bus of 200 kHz at the least, which is
-  where this driver's floor comes from; the floor is needed at 500 MHz already. For the first starts the core stays at 500 besides: no `hdmi_enable_4kp60`,
+  where this driver's floor comes from; the floor is needed at 500 MHz already. For the first starts the core stays at 500 at the most besides, which is its default ceiling and not a constant: no `hdmi_enable_4kp60`,
   which makes it 550, and no `core_freq` or `gpu_freq` above it.
+- **Where the rate most likely comes from** (2026-12-31). The unit's Linux said 100,000,003 Hz, which is 750,000,023 / 7.5 to the hertz, and 750,000,023 is what `plld_per` has on
+  a published Pi 4 (Saenz Julienne, linux-kernel, 2021-02-25, `2102.3/01380`, and `01381` for 100 MHz as the firmware's own rate). For an experiment that board divides the same tap by
+  5.00390625, and its slot has 149,882,908 Hz. The core's clock hangs at another PLL there (`pllc_core0` / 2). So the rate would be a tap of PLLD with a divider of the slot's own, which the firmware sets. If the
+  fractional divider alternates between 7 and 8 at 7.5, single periods are those of 93.75 and 107.14 MHz (Astra). This is read off another board and under Linux, and not at the handoff. The unit's `clk_parent` would say more, though it is only what Linux has
+  noted as the parent, and so would the lowest and the highest rate that the firmware says it supports for this clock (Astra's `uconsole-emmc2.py --limits`, 118f69cd9). Both are still to be asked.
+
+**None of that is a bound** (Astra, 2135). The divider alone can be set anew, and the parent stays as it is: 1281/256 in the place of 1920/256 makes 149,882,908 Hz of the assumed tap of 750,000,023, and when that lasts 10 ms between two
+answers, both say 100,000,003. A wider pair is no way out, for L = 71 MHz takes no even d above 354, and that rate needs 376. Nothing says that the firmware does such a
+thing, and nothing says that it does not. What would close the question is a promise of the firmware's makers for this version and `config.txt`, or a hand on the parent, the PLL, the
+divider and the gate up to the last transfer, throttling included. There is neither. `core_freq_fixed` is not that promise, and the card's server does not get the page of the clocks.
+
+**So a start that reads goes by an assumption: the firmware leaves this clock alone while the card is used.** A later sample outside of the pair
+ends the owner, and the Warden then ends the start. Where it is wrong between two samples, by as much
+as the rate above, the card is identified at 428.24 kHz, which is over its 400, and it may not answer. While it is read the average rates at that input are below their ceilings: 37.47 of 50 MHz with d = 4, and 24.98 of 25 with
+d = 6, where 0.08 % of the input is all the room there is. The ceilings are reached at an input of 200 and 150 MHz. This is one example. It bounds no single period, and not what a change of the rate looks like on its way. Step 2 writes nothing, and what it reads is compared with what was put there. The operator hears of the assumption
+before the card is written for that step. For step 3, which writes, it is not enough by itself: that step wants an answer of its own.
 
 What it changes in the driver: `Card::start` takes both bounds; the time between two writes in the slow phase comes from the 200 kHz floor, 20 us, since a
 rate computed from U would make it too short (Astra, 1215). The server is told both, `emmc2-hz=71000000-140000000`, and prints the card's rate with "at most",
@@ -233,9 +249,16 @@ where the switch stands now and nothing about the card. That the firmware has ju
 observation: the firmware may have moved the switch afterwards. The sentence is *SD signalling or card reset state unverified. Card boot disabled.*
 It says nothing of buttons, for none of them is known to take the slot's power away.
 
+**Two answers stand behind the word** (Astra, 2076; 2026-12-31). A switch that was thrown just before the first answer has not settled. So the owner waits 5 ms
+behind a good answer, asks once more, and gives the record away only when the second one is good too and says the same, word for word but
+for the measured rate, which has to lie between the bounds. Whatever else comes, silence among it, is no word: the stdout is closed, the second answer is
+said, how long the first one took if that was more than a tenth of a second, and the sentence above with it. The two take 6.2 s at the most, and the Warden waits ten
+for the word (`READY_WAIT_MS`), from before the owner is started; `machine.rs` does not compile where that is no longer so. This is a guard for what happens *while* the owner asks. It proves nothing about the time before the first
+answer, and the two prerequisites (the clock's bounds, the card at 3.3 V since its reset) are as open as they were.
+
 **The owner.** It holds the page of the mailbox (0xfe00b000, which the second window of the USB controller shares, and no other driver gets) and one page of the memory for devices.
 It asks Astra's four questions in one text, by `usr/lib/vcmail`: one at a time, three seconds for an answer (section 12), and after a question without a good answer the page is the firmware's
-and nothing is asked any more. A good answer goes to the Warden as one record of 16 bytes over a pipe that it was born with (`EMC1`, the controller's address, U,
+and nothing is asked any more. What two good answers say goes to the Warden as one record of 16 bytes over a pipe that it was born with (`EMC1`, the controller's address, U,
 3300), then the end of the file, then READY. It lives on as long as the server does. It is not started again; when it is gone, the server is stopped.
 It is `/bin/board-owner` (`usr/board-owner`), with one word behind its grant: `ask-only` for the first start of the unit, which says the answers of a minute and
 has nothing to vouch with, or `record=3`. It asks again a second behind each answer, and at once for a `?` on its stdin, which it answers with `SAME`: so the Warden's last look
@@ -267,7 +290,8 @@ card is no such card: it ran at 1.8 V there.
 
 **Tests.** `tools/test-mailbox.py` has the channel over a made-up firmware. QEMU's firmware knows the state of the clock, and leaves the measured rate and both
 questions about the selector without an answer (QEMU 10.0), so there the owner has to refuse: that is its test in a guest. A good answer comes from a
-made-up firmware, on the host and in a guest (`usr/board-owner/examples/qemu-owner`). None has been seen on the unit yet.
+made-up firmware, on the host and in a guest (`usr/board-owner/examples/qemu-owner`). On the unit all 60 answers of step 1 were good ones
+(2026-12-30): 99,997,560 to 100,010,744 Hz, and the selector an output, not inverted, low. Nobody has given a record away there yet.
 
 **Open.** The reason for the clock's bounds (above).
 

@@ -31,7 +31,7 @@ hazards: []
 abis: []
 design: ["docs/BOARD-STORAGE-DESIGN.md section 11"]
 created: 2026-12-28
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -43,8 +43,9 @@ The read rehearsal bypasses it. A physical comparison still needs independent sl
 
 [[sub-warden]] starts it with the mailbox's page, 4 KiB for devices, and one word behind the grant.
 
-- `record=3`: it asks once and says the four answers. When they are good it writes the 16 bytes of [[sub-emc1]] to descriptor 3, closes
-  that, and says `READY`. It asks again a second behind each answer, and at once for a `?` on stdin, which a good answer turns into `SAME`.
+- `record=3`: it asks once and says the four answers. When they are good it waits 5 ms and asks once more. Only when the second answer is good too, and the same
+  but for the measured rate, it writes the 16 bytes of [[sub-emc1]] to descriptor 3, closes
+  that, and says `READY`. A switch that stands elsewhere at the second question shows there. One that moves behind it is found by the next question, up to a second later, and what was before the first answer, nothing here says. It asks again a second behind each answer, and at once for a `?` on stdin, which a good answer turns into `SAME`.
 - `ask-only`: it says the answers of a minute, those that are not good too, and vouches for nothing. This is meant for the first start of the unit.
 
 **Its word holds as long as its stdout is open.** An answer that does not fit, or none, closes stdout before a sentence goes to the
@@ -62,14 +63,14 @@ that property, or with another number of cells, the program ends: there is no ad
 of what happened in the tests. Before `own` begins, the second thread is made and then each page is there (`memory::have_own`), and nothing is allocated any more: the machine's disks live no
 longer than this program.
 While its word stands, who vouches says nothing: a trusted panel holds the console for as long as somebody leaves it open, the Warden's next `?` would find nobody, and a healthy server would be stopped (round 58, F1). Of each answer that took longer than a tenth of a
-second and than any before it, it gives the number away (`slowest`), and a thread that vouches for nothing says it (`tell` in `machine.rs`, a [[sub-libthyla-rs]] `ServiceWorker`). Nobody waits for that thread, at the end of the program neither. The next question comes a
+second and than any before it (of the two in front of the word, the longer one), it gives the number away (`slowest`), and a thread that vouches for nothing says it (`tell` in `machine.rs`, a [[sub-libthyla-rs]] `ServiceWorker`). Nobody waits for that thread, at the end of the program neither. The next question comes a
 second behind the last answer. Who only looks asks 60 times or for a minute, whichever ends first, and says how long that was: the Warden ends it after 75 s, and a firmware that takes seconds each time
 would never have come to the line that says so (found by Astra, #bare-metal 1386).
 `machine.rs` is that Warden in a guest: the two pipes, the record, the console.
 
 `examples/qemu-owner` is the owner over a firmware that is made up, for the emulated board, whose own firmware does not know the slot. Everything above the
 mailbox's registers is the program that a board gets (`Channel`, `own`, `machine.rs`), so that the Warden's side and the loss of the word can be rehearsed. It takes no
-grant, says `QEMU ONLY`, and goes wrong as `/chosen/thylacine,owner-scenario` says: `good`, or so many good answers and then 1.8 V (`high-after=N`), a refusal
+grant, says `QEMU ONLY`, and goes wrong as `/chosen/thylacine,owner-scenario` says: `good`, or so many good answers (two are used up before the word) and then 1.8 V (`high-after=N`), a refusal
 (`refused-after=N`), silence (`silent-after=N`), an owner that lives and does nothing (`stuck-after=N`), or 1.8 V and a console that holds the owner's reason back for half a second (`slow-after=N`, `Held`). In `late-after=N` nothing is wrong: each later answer is good and takes 2.2 s, and 8 ms more than the one before really took up to 2.9 s, so that the owner has a new longest one to name each time. (Counted from what was planned, one answer of an emulator that stood still for a moment was the longest for the rest of the start: round 61C, F6.) With `-at=N` instead of `-after=N` it goes wrong at the N-th second of the counter that `date` reads too on a machine without a clock of its own. Before the first wrong answer the example says what is wrong (`QEMU ONLY: the slot is switched from now on`): from there the rehearsal measures how soon it is found out. `unsaid` is `high` and `still` is `stuck` without that word, for a loss under a trusted panel, where it could make the owner wait.
 `board-owner fill-log` of this example, which anybody may type, only writes 400 short lines into the log: what the kernel keeps of it under an open trusted panel (8 KiB, [[sub-kernel-cons]]) is full then, and the next line has to wait. `board-owner save-often FILE` writes a line to FILE and has it saved, twice a second until that fails.
 It must be in no image for a board.
@@ -161,13 +162,19 @@ None.
 
 That a selector stands at 3.3 V says nothing of the card behind it, and a sample of the clock is no bound. `vouch` passes both to
 [[sub-emc1]] as given, because the profile of the board stands for them; section 11 names the reason for the clock's bounds as open. A
-firmware that changes the clock between two questions is found late.
+firmware that changes the clock between two questions is found late, or not at all when it is back at the second one. A start that only reads goes by the assumption that it does not;
+the section says what is known of the rate's source and what a jump would do.
 
 ## Provenance
 
 `usr/board-read` starts its Warden with `card-notice=none`, in so many words: it has nobody to tell of the card's end, and a Warden that is told nothing is to refuse a card (`docs/BOARD-CARD-LOSS.md`).
 
-`tools/test-board-owner.py --mutants`: 15 tests over the real channel and the real record and nine of the made-up firmware, 100 planted faults. On the emulated Pi 4 fifteen starts of b331ab159 (2026-12-29, 11:56Z to 12:00Z), with the archives that `tools/board-read-ramfs.py` made, were as they have to be, and the thirteen over a card left its bytes as they were. `late-after=2`: answers of 2.5 s are good, the comparison is right, and the thread names the one that was longer than any before (2501 ms). `silent-after=3`: the server is stopped at 6.1 s of the start.
+`tools/test-board-owner.py --mutants`: 26 tests over the real channel and the real record, nine of them of the made-up firmware, 120 planted faults.
+
+The second answer in front of the word ran in guests on 2026-12-31: fourteen starts of 93f823c89 on GitHub's machines (QEMU 11.2, `raspi4b`, archives of `tools/board-read-ramfs.py`) were as they have to be, and none changed a byte of its card. With N=0 and N=1 no server for the card was started; with N=2 it was, and the reader got no card; with N=3 the fault came while a partition was read. The card is slowed to 450 KB/s there, for that machine reads all of it in one second.
+The whole system over a card that is written to ran with it the same night, four starts in one chain (`tools/board-owner-boots.py`, QEMU 10.0.11 on a Pi, kernel d3fbaec4fa68, the archive of the chain before with this owner in it, 483e4c4098ca): `late`, `high`, `stuck` and `last` pass, each finds what the ones before had written, and each pool is GOOD behind it (`scrub`: 41,141 to 41,790 blocks, none failed). In `late` the first two answers are quick and every later one takes 2.2 s; the card's server was READY at 3.33 s, and with the owner that asked once at 1.23 s, so one answer more stands in front of it. The sentence came 0.0 s behind the slot that is switched and 9.0 s behind the owner that stands still. `panel`, `panel-stuck`, `silent` and `killed` have not run again: what follows is from before the second answer.
+
+On the emulated Pi 4 fifteen starts of b331ab159 (2026-12-29, 11:56Z to 12:00Z), with the archives that `tools/board-read-ramfs.py` made, were as they have to be, and the thirteen over a card left its bytes as they were. `late-after=2`: answers of 2.5 s are good, the comparison is right, and the thread names the one that was longer than any before (2501 ms). `silent-after=3`: the server is stopped at 6.1 s of the start.
 A rehearsal is of the packer's files. A plain `cargo build` of these programs reads the counter without ISB outside the device clock, so it makes other programs than the unit would run.
 `tools/board-owner-boots.py`: the whole system on the emulated Pi 4 over a card that is written to, this example as the owner and `qemu-owner-card` as the Warden ([[sub-warden]]), one start a call and a chain of them over one card. `late` and `last` have to
 run on; in `high`, `silent`, `stuck`, `panel`, `panel-stuck` and `killed` the word ends while a program writes. The sentence has to come within a bound from what the example says of the cause (1 s, 5 s, 11 s), from the panel's end (5 s) and from the Warden's end (2 s), and the image is not written behind it.
@@ -176,7 +183,8 @@ The whole chain of eight passed on 2026-12-29 with the tools of 8402d7026, each 
 Its own test, `tools/test-board-owner-boots.py --mutants`, needs no guest: 290 cases with QEMU made up, 218 faults planted in the driver. Under a panel over a full log the owner is ended before it has said a word (seen 2026-12-29): there the Warden's reason stands for its word.
 `warden-dies`: the Warden ends in the middle of partition 3, the read under way fails with -5, and neither of the two is left, seen before the session was closed. The same over the card's server of f1ed34b38, which knows no pipe: it reads on, the reader finds it for the whole of its five seconds and says so.
 `tools/test-board-first.py --mutants`: 7 tests of the first program, 17 planted faults. The image that only asks was started once on
-the emulated Pi 4 (2026-12-29, 3e7e6812f): 60 answers in 59 s, refused as not fitting, the Warden ended with 0, and the last line came. Never on a board.
+the emulated Pi 4 (2026-12-29, 3e7e6812f): 60 answers in 59 s, refused as not fitting, the Warden ended with 0, and the last line came.
+**On the uConsole (2026-12-30, 76955c6b7, read from the film of its HDMI output):** the clock is on, its measured rate 100010744 Hz in the first answer and between 99997560 and 100010744 Hz over the minute, the selector's pin an output with polarity 0 at level 0, which is 3.3 V in the board's tree. 60 answers in 59 s, none that differs from the first in anything but the rate, 1191 us for the slowest. The answer fits; it says nothing of a card, and no voltage was measured.
 `tools/test-board-read.py --mutants`: 20 tests of the reader, one over a card of 4 GiB that the maker made, 77 planted faults.
 The maker test also checks the 4096 MiB default against the explicit size.
 On the emulated Pi 4 at `2377f7151` the reader accepted 234 locations and
@@ -188,7 +196,7 @@ At `3476b4ca3` ten more starts there, each with the card's bytes the same before
 |---|---|
 | no owner (`--qemu`), and `good` with the made-up one | right, 2,242,876 bytes, no request repeated. With the owner's bounds the card's clock was 35 MHz at most |
 | `high-after=0` | no record, and no server |
-| `high-after=1`, `stuck-after=1` | the server was up, and the reader never heard of a card. The second took the Warden's five seconds |
+| `high-after=1`, `stuck-after=1` (one answer stood behind the word then: N=2 now) | the server was up, and the reader never heard of a card. The second took the Warden's five seconds |
 | `high-after=3`, `refused-after=3`, `silent-after=3` | the server ended in the middle of the reading: void at the next read |
 | `stuck-after=3` | every byte was right, and the Warden got no `SAME` and ended with 1: void |
 | no owner, and a server that may write | the pool opened for writing: void, and nothing was read |

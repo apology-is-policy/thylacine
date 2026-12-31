@@ -282,7 +282,7 @@ mod tests {
         Channel::new(MadeUp::new(scenario, Made(0, vec![], 0)), PAGE, WORDS).unwrap()
     }
 
-    /// The Warden: it wants the word each second, and goes after so many.
+    /// The Warden: when it has the word it wants it anew each second, and goes after so many.
     #[derive(Default)]
     struct Warden {
         now: u64,
@@ -295,7 +295,11 @@ mod tests {
         fn now(&mut self) -> u64 {
             self.now
         }
-        fn wait(&mut self, _: u64) -> Event {
+        fn wait(&mut self, until: u64) -> Event {
+            if self.wrote.is_empty() {
+                self.now = until;
+                return Event::Time;
+            }
             self.now += SECOND / 2;
             if self.asks == 0 {
                 return Event::Gone;
@@ -348,9 +352,10 @@ mod tests {
                 let mut w = Warden { asks: 500, ..Warden::default() };
                 assert!(!own(Task::Record, &mut channel(Scenario(Some((When::After(n), then)))), &mut w));
                 let mut want = vec![];
-                if n > 0 {
+                // Two of them are behind the word.
+                if n > 1 {
                     want.extend(["record", "READY"]);
-                    want.extend(std::iter::repeat_n("SAME", n as usize - 1));
+                    want.extend(std::iter::repeat_n("SAME", n as usize - 2));
                 }
                 want.push("back");
                 assert_eq!(w.wrote, want, "{then:?} after {n}");
@@ -423,7 +428,7 @@ mod tests {
             fn record(&mut self, bytes: &[u8; SIZE]) -> bool {
                 assert_eq!(&bytes[..4], b"EMC1");
                 self.1.borrow_mut().push("record");
-                true
+                self.0.record(bytes)
             }
             fn ready(&mut self) -> bool {
                 self.1.borrow_mut().push("READY");
@@ -448,7 +453,7 @@ mod tests {
             let list = RefCell::new(vec![]);
             let wait = slow.then_some(|| list.borrow_mut().push("waited"));
             let mut w = Held { warden: Told(Warden { asks: 9, ..Warden::default() }, &list), wait, back: false };
-            assert!(!own(Task::Record, &mut channel(Scenario(Some((When::After(2), Then::Slow)))), &mut w));
+            assert!(!own(Task::Record, &mut channel(Scenario(Some((When::After(3), Then::Slow)))), &mut w));
             assert_eq!(*list.borrow(), want);
         }
     }
