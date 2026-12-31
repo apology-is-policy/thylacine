@@ -384,13 +384,19 @@ fn reservations_switch_and_the_emptied_ones_are_detached() {
     m.assert_dead_untouched();
 }
 
-// What no block has is what is left of the segments beside the blocks, each with its header
-// and rounded: to the byte, wherever the free ones lie, but for the record and the fences that
-// dlmalloc leaves in a segment when it opens the next. A block that lives at the end holds
-// the room below it, and no trim gives that back.
+// What no block has is what is left of the segments beside the blocks: to the byte, wherever
+// the free ones lie, but for the record and the fences that dlmalloc leaves in a segment when
+// it opens the next. A block has what was asked for with its header, rounded, and 16 bytes
+// more where those would have been too few for a chunk of their own. One that lives at the
+// end holds the room below it, and no trim gives that back.
 #[test]
 fn what_no_block_has_is_counted() {
     let chunk = |size: usize| (size + 8 + 15 & !15).max(32);
+    let takes = |p: *mut u8, l: Layout| {
+        let size = unsafe { *(p as *const usize).sub(1) } & !7;
+        assert!(size == chunk(l.size()) || size == chunk(l.size()) + 16, "{} bytes for {}", size, l.size());
+        size
+    };
     let (_, h) = heap(MIB);
     assert_eq!(h.unused(), 0, "a heap that nobody has used");
     let mut rng = Rng(7);
@@ -405,8 +411,8 @@ fn what_no_block_has_is_counted() {
             unsafe { h.dealloc(p, l) };
         }
         if step % 50 == 0 {
-            let has: usize = live.iter().map(|&(_, l)| chunk(l.size())).sum();
-            let records = 256 * (h.reservations() - 1);
+            let has: usize = live.iter().map(|&(p, l)| takes(p, l)).sum();
+            let records = 128 * (h.reservations() - 1);
             let unused = h.footprint() - has;
             assert!((unused - records..=unused).contains(&h.unused()), "{} of {} at step {}", h.unused(), unused, step);
             crossed = crossed.max(h.reservations());
