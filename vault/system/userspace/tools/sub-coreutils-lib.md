@@ -166,7 +166,8 @@ operator's `la` vote, HAUL-DESIGN 4.8). `nsmount` parses the kernel's
 unescaped (`unescape`: a backslash and three octal digits below `\200` is that
 character -- the kernel writes `\040 \011 \012 \134` for space, tab, newline
 and backslash, operator vote 97 -- and anything else stays as written; a name
-with no backslash is borrowed), and its suffixes (` noexec`, ` pheno-linux`, ` covered`, ` remote`, and any unknown
+with no backslash is borrowed), and its suffixes (` noexec`, ` pheno-linux`, ` covered`, ` itself` for the copy of a covered
+directory, which somebody mounted, ` remote`, and any unknown
 one as written), and `MountRealms::from_text` keeps each mount point's name
 and whether ANY of its member lines is remote, skipping covered entries,
 which nobody mounted. `entry_realm` / `source_realm` give the REALM `ns`
