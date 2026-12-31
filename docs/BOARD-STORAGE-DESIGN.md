@@ -156,6 +156,10 @@ The CM4's `brcm,bcm2711-emmc2` is an SDHCI controller of version 3 with peculiar
   the mailbox are not the server's. It changes none of them. For identification 200 to 400 kHz: at 100 kHz this chip can hang.
 - 3.3 V only, no switch to 1.8 V (CMD11) and no UHS modes. The slot's power cannot be cut here, so a card that has been switched stays at 1.8 V until the machine is
   without power. The board's service reads the voltage line too. If it says 1.8 V, or its state cannot be known, the server does not start, and the machine says that it needs a cold start. A rate below 200 kHz or above what the divider can bring down is refused before anything is written to the controller.
+- The card is asked as well (2026-12-31, reviewed with Astra). Its answer to CMD6 lists its bus modes in function group 1 (bits 415 to 400; SD Physical Layer Simplified 9.00, 4.3.10). SDR50, SDR104 and DDR50 stand there while its signals are at 1.8 V and not at 3.3 V; Linux finds a card
+  that kept its 1.8 V over a restart in the same way (`mmc_sd_card_using_v18`). So the driver asks right behind CMD7, with the slow clock, over one line and before a sector is read, in each of its two tries. Only 0x8001 and 0x8003 are good, and always the same one. Anything else, or no answer, takes the clock from the card and ends
+  the start without another try. What it is worth: a card that names none of these modes is not at 1.8 V now, by its own word, so nobody has switched it since its power came. It is no measurement. And it comes behind the identification, which a card in the wrong state gets at 3.3 V and at 200 to 400 kHz:
+  that it bears those few commands stays an assumption.
 - Four data lines if the card has them (it says so in its SCR), and High Speed at 50 MHz if CMD6 offers it. If a start with them fails on the way, or the first sector then reads
   otherwise, all is started once more with one line at 25 MHz, and the server says what went wrong. Slow is better than no disk.
 - First by polling and one block at a time. Then the interrupt, many blocks with CMD23 or CMD12, and ADMA2 out of the memory for devices. Each step has to give
