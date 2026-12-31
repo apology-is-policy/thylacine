@@ -89,7 +89,7 @@ design:
   - "docs/LOOM.md"
   - "docs/reference/107-loom.md"
 created: 2026-08-02
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 ## The walk's number and class (FT-3a1, 2026-12-15; ARCH 21.12 parts 4 and 6)
 
@@ -189,7 +189,11 @@ session whose server died it answers the death's reason, as the submit itself
 would (`p9_client_async_error(cl, rc)`: `T_E_NODEV` for a device-gone session,
 else `rc`; vote M107): the six gated ops had answered EIO beside an FSYNC's
 ENODEV. Test: `9p_client.loom_dirmut_dead_server_reason` (all six, each with the
-control of a session dead for another reason). The op's snapshot carries those bits, and `MKNOD`
+control of a session dead for another reason). The walk that finds the op's directory is such a call too, and what is
+mounted there can be another server's: `loom_mounts_error` turns its EIO into the reason of the first dead session
+among the directory's own, those of the members mounted on it, and those of what is mounted on the first member. In a union
+that is the member that takes creates, or one that was asked for the name when no other member has it. Test:
+`9p_client.loom_dirmut_mounted_server_gone` (the six; a rename's second directory; a union; a mount on a mount). The op's snapshot carries those bits, and `MKNOD`
 keeps its type; an `MKNOD` whose type is a directory takes a directory's bound
 (the round-1 F3 close: the opcode alone had chosen the file bound, so its x
 bits passed). `SYMLINK` carries no mode. `UNLINKAT`, `RENAMEAT` and `LINK`
@@ -343,13 +347,14 @@ redirect work already in flight.
 
 The buffer-backed operations pin two objects this way; the two-fid operations —
 rename, link — pin three, and additionally require both fids to belong to the
-same session, because those messages name two fids in one namespace. Two handles on two devices (two Devs, or
-two dev9p sessions: Dev and devno compared) answer `-EXDEV` and put nothing on the wire, as the sync rename answers
-it (votes M15 and M17; it answered EINVAL before), whichever handle is the other Dev's: the check runs before the
-dev9p gate, which would answer a first handle of another Dev EINVAL (M15 round 2, F8). The second handle's own
+same session, because those messages name two fids in one namespace. What counts is the directories that the op
+takes, which are the handles' own where nothing is mounted (below). Two devices (two Devs, or
+two dev9p sessions: Dev and devno compared) answer `-EXDEV` and send no change, as the sync rename answers
+it (votes M15 and M17; it answered EINVAL before), whichever side is the other Dev's: the check runs before the
+dev9p gate, which would answer a first directory of another Dev otherwise (M15 round 2, F8). The second one's own
 not-dev9p and other-session checks stay behind it as a backstop no pair reaches. Test:
 `9p_client.loom_two_sessions_exdev` (both directions across sessions and across Devs, each with the wire counter
-unmoved, and a pair within the other Dev, which reaches the gate's EINVAL).
+unmoved, and a pair within the other Dev, which is EOPNOTSUPP).
 
 FSYNC takes a registered handle with either right (vote M22), and a navigation handle's dispatches (vote M22a), as
 SYS_FSYNC's does; one with neither completes `-EACCES` at submit. An FSYNC whose
@@ -425,6 +430,25 @@ principal that could X-search to a directory could create, unlink, rename, link
 or symlink entries in it. `SYMLINK` is the only way to make a symlink in the
 guest, so the widest door was the one every symlink goes through.
 
+**The directory is the one that the twins would take (2026-12-31).** SYS_WALK_CREATE, SYS_UNLINK and SYS_RENAME meet what is
+mounted on the handle's directory ([[sub-kernel-syscall-dispatch]]). The ring's six sent the registered handle's own fid until
+then, so they acted on the directory UNDER a mount, and for a handle on a union in the first member, whether it held the name or
+not. `loom_dir_meet_mounts` asks the calls' own code (`dir_taking_entries`, `dir_holding_entry`, `dirs_of_rename`) once the names
+are copied and before the devices, the session and the permission are looked at; what comes back takes the registered pin's
+place in the op, so everything behind it, the gate, the wire and the completion, is about one directory. It is looked up in the
+namespace of the ring's creator, who is every submitter. `LINK`'s source is a file that is held and stays as it is. A mounted
+directory of another Dev is `-EOPNOTSUPP`, a pair of two devices `-EXDEV`. The lookup can wait for a server, which is why it stands
+behind the refusal of an SQPOLL ring (`9p_client.loom_dirmut_sqpoll`: no walk comes). Test:
+`9p_client.loom_dirmut_meets_mounts` (nothing, one mount on each directory, a union by who takes creates and by who holds
+the name, the right asked of the mounted tree and not of the covered one, a peer that never rests).
+
+**What such an op holds.** The directory that comes back has a fid of its own, charged to the program, and the op's pin is often
+its last reference. A completion runs under the client's lock and drops no pin, so the fid stays until the op is reaped, and
+within one ENTER that came only when no op was free: about the 1024th op of a chain was EMFILE with one op in flight, and
+the program's other threads got EMFILE for an open meanwhile (review of 2026-12-31, F2). `loom_dir_meet_mounts` calls
+`loom_reap_terminal` before it asks for a directory. What finished last keeps its fid, and the mounted session, until the next
+ENTER or the ring's end. The same test has a chain of eight that never binds more than one.
+
 The gate now does what the sync twins do:
 - admit `MKDIR`, `MKNOD` and `SYMLINK` only to a principal at one of the
   session's two ends, before any stat and on every Dev (M7, since 2026-10-19:
@@ -452,7 +476,7 @@ The gate now does what the sync twins do:
   sync create does, so a create cannot plant the setuid, setgid or sticky bits
   that `SYS_WSTAT` refuses; since M8 those bits are less the creator's umask
   and bounded by the parent where the Dev enforces rwx;
-- check each child name with `sys_copy_component`'s rule (`-EINVAL` before any
+- check each child name with `sys_copy_name`'s rule (`-EINVAL` before any
   stat) on a copy taken into the op at submit. The build sends that copy, so
   userspace cannot rewrite a checked name in the shared buffer.
 
@@ -945,13 +969,18 @@ completes at once with the same reason (`-ENODEV` when its server went;
 poll thread share this set; the dev9p poll pump runs the same shape
 ([[sub-kernel-ninep-dev9p-poll]]).
 
-The set lives on the stack: sixty-four entries, because operations ride
+The set lives on the stack: sixty-four entries, because most operations ride
 registered handles and one table names at most sixty-four. A re-registration
-with operations still in flight can leave more clients than that in flight, so
+with operations still in flight can leave more clients than that in flight, and so
+can the operations that change a directory, which ride what is mounted on theirs, so
 the set can be partial. A partial set rotates its starting point over the
 in-flight list and bounds its sleep with a 10 ms rescan, since a client left out
 has no hook to wake the waiter. The set costs about 3.5 KiB of stack, the
-precedent being the poll system call's sixty-four waiters. Witnesses:
+precedent being the poll system call's sixty-four waiters. It stands in two functions of its own, `loom_fanin_turn` (the ENTER)
+and `loom_sqpoll_turn` (the poll thread), which read once or sleep once. An operation is submitted beside them and never below:
+one that changes a directory resolves a path, and below the set the gate (`tools/check-kernel-stack.py`) counted 16960 of a
+kernel stack's 16384 bytes (2026-12-31). About 1.1 KiB of them were a path's buffer that a ring's component never uses,
+which the gate knows since; the rest is past its limit of 13312 as well. The rotation's place outlives a turn in its caller. Witnesses:
 `9p_client.loom_enter_reads_every_client` (two clients, the newest held: the
 older one's reply ends the wait), `.loom_enter_partial_set_rescans` (a set
 capped at one client finds the other by the rescan) and
@@ -1140,7 +1169,8 @@ an exec never refunds against the successor's space (the audit's F4;
   since its loop top. A client left out of the hooks (a partial set) needs the
   rescan timer; a sleep without it strands that client's reply.
 - **The poll thread must be joined before the in-flight list is touched**, and
-  must never hold a ring reference.
+  an ordinary ring's must never hold a ring reference: its last drop is `loom_free`, which joins it.
+  A private ring's executor holds one for each visit, since its last drop only queues the ring.
 - **A spin inside a syscall body can never wait on a thread.** Syscall bodies
   run with interrupts on but are not preemptible, so an interrupt arriving
   mid-spin changes nothing about which thread holds the CPU; with one CPU
@@ -1442,15 +1472,31 @@ pops and destroys unconditionally, and the destroy releases the guard LAST, afte
 the uncharge, with the retired counter bumped after that so a waiter's acquire
 orders the frees. Every path that takes the guard releases it exactly once.
 
+**A private ring is handed to the retirer once.** `loom_unref` does it when it takes the count to zero, so the count may
+never leave zero again. Each user of a private ring holds a reference but one: its executor, which the retirer joins before
+it frees anything. The executor's visit needs a reference all the same, for the operations it consumes drop theirs. It
+takes one with `loom_ref_live`, which gives none when the count is zero, and ends then. It asks the count and not
+`service_closing`: the count falls first, so a ring can read open with no reference left.
+
+Until 2026-12-31 the visit took its reference also from zero. Dropping it took the count to zero a second time, which is a
+second hand-over, before the last holder's or after it. Seen once, on one CPU: the last holder was preempted between its
+drop and the queue, the executor handed the ring over, the retirer freed it and slept, and the last holder then queued the
+freed memory. The ring was one of `loom.private_native_reconnects`, whose fixture drops its last reference beside a live
+executor; the next test had begun when the kernel died. `loom_ref` stops the kernel when it finds a ring without
+references now. On one that is freed already it returns without a word, as before, for the magic is gone.
+`loom.private_last_ref_before_a_visit` makes both orders. In the normal image only the kernel's tests make private rings.
+
 What that argument is blind to is the residue worth carrying. It shows the code
 CONTAINS a release on every path and says nothing about one having EXECUTED. A
 ring whose refcount never reaches zero never enqueues, so a reference leak would
 strand the guard with this pairing fully intact -- and that reduces to ONE named
-dependency rather than an open worry: the private path adds no ref-taker of its
-own, `loom_ref` having exactly one production call site, inside
-`handle_acquire_obj`, paired with `handle_release_obj`'s drop. Guard release
-therefore inherits the handle layer's get/put balance, a separately owned
-invariant, and nothing more. The consumer side is narrower still than it reads:
+dependency rather than an open worry: that each reference comes back. The handle
+layer's are a balance of get and put (`handle_acquire_obj`, `handle_release_obj`).
+An operation's is taken by who submits it and dropped where it settles, mostly in
+the executor's visit; protocols, targets and fixed borrows hold theirs until they
+settle. The close queue's root is the one that is no balance: the closing thread
+takes it (`loom_handle_closed`), the retirer drops it when a close visit finds nothing
+left, and a parked close gets there only by `loom_private_close_changed`. The consumer side is narrower still than it reads:
 the retirer thread is created UNCONDITIONALLY at boot (the braces around it are a
 bare scope, not a condition) and an allocation failure extincts, after
 `loom_retire_init` and before the suite runs -- so "no consumer" is unreachable

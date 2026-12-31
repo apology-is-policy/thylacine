@@ -85,7 +85,7 @@ unsigned perm_want_for_omode(u32 omode) {
 // RIGHT_EXEC) -- and perm_want_for_omode(OEXEC) accordingly requires PERM_R
 // (RW-3 R3-F1), so the granted right never exceeds the checked access.
 // RIGHT_TRANSFER + the T_OPATH born-R|W base are caller policy
-// (sys_walk_open_handler), NOT derived here.
+// (sys_resolve_from), NOT derived here.
 rights_t rights_for_omode(u32 omode) {
     rights_t r;
     switch (omode & 0x3u) {

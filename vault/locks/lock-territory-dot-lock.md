@@ -6,7 +6,7 @@ kind: spin
 orders-before: []
 guards: "one Territory's dot_path pointer (the cwd string; NULL == \"/\")"
 created: 2026-08-01
-updated: 2026-10-06
+updated: 2026-12-31
 ---
 ## Discipline
 
@@ -30,6 +30,10 @@ Territory, so `dot_lock -> slub c->lock` has no reverse edge. The lock
 is taken only from process/syscall context — chdir, getcwd, the
 `SYS_OPEN` relative join, clone — never from an IRQ handler, which is
 why a plain `spin_lock` with no IRQ mask is correct.
+
+It is a leaf still, but no longer always taken alone: `territory_setdot`
+takes it inside [[lock-territory-ns-lock]] and raises the count of edits there.
+Every reader takes it by itself.
 
 Deliberately NOT [[lock-territory-ns-lock]]: `dot_path` predates
 `ns_lock` and is on a hotter path, so it keeps a leaf of its own. The
