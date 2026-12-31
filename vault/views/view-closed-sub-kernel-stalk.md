@@ -11,7 +11,7 @@ on-demand by `quaestor closed sub-kernel-stalk`). Paste or
 transclude into a prosecutor prompt as the closed-findings preamble.
 
 <!-- generated:begin -->
-19 closed findings on [[sub-kernel-stalk]] — do NOT re-report
+23 closed findings on [[sub-kernel-stalk]] — do NOT re-report
 these in a future round (open/deferred findings are NOT listed
 here; see the seam inbox):
 
@@ -31,6 +31,10 @@ here; see the seam inbox):
 - [[fnd-stube2-r1-f6]] [P3] The comment that made the NUL terminator look optional (fixed) — Fixed: rewritten to state that the terminator is required and why.
 - [[fnd-thread-11c-r3-f1]] [P3] The walk hold's commit said a union skip sat below the flag, and one is only on neither list (fixed)
 - [[fnd-thread-11c-r3-f3]] [P3] The clear after the open had no witness (fixed)
+- [[fnd-union-whole-r1-f1]] [P0] A union does not ask for a member's own Linux mark (fixed) — The winning member's own mark counts, and no other member's. The test puts the mark on the first member, the second and
+- [[fnd-union-whole-r1-f2]] [P2] A resolution that begins at a directory with a union on it sees the first member alone (fixed) — The base stands on the trail uncrossed, as a union met on the way does, and each step from it asks the members, after a
+- [[fnd-union-whole-r2-f1]] [P2] A served link that ends at the top of its tree led to the union on it (fixed) — The anchor now carries the mark that a copied covered
+- [[fnd-union-whole-r2-f2]] [P2] A mount's Linux mark stayed with a path that had left it (fixed) — The trail knows at each crossing what had been gathered there, so after a `..` and
 - [[fnd-walk-errno-r1-f1]] [P2] A union member that could not be asked read as absent (fixed)
 - [[fnd-walk-errno-r1-f2]] [P3] A fused run's reason answered past a directory never X-checked (fixed)
 - [[fnd-walk-errno-r2-f1]] [P3] The union readdir dedup reads a member that could not answer as not holding the name (documented)

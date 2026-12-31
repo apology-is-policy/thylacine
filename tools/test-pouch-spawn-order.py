@@ -20,7 +20,7 @@ p.add_argument('--mutant', choices=['close', 'query', 'legacy', 'flags', 'self-f
     'listener', 'cwd-tail', 'cwd-open', 'cwd-probe', 'cwd-join', 'search-cwd', 'search-probe',
     'group-tail', 'group-bit', 'group-place', 'group-flag', 'group-errno', 'group-ask', 'group-ask-where', 'group-new', 'group-late', 'group-unasked', 'session', 'close-cancellable', 'close-forgotten', 'probe-cancellable',
     'root-tail', 'root-bit', 'root-place', 'root-step', 'root-none', 'root-zero', 'root-unasked', 'root-chdir', 'root-late',
-    'caps-unasked', 'caps-ignored', 'setroot-below', 'setroot-forgets', 'setroot-alone', 'setcaps-alone', 'setroot-cuts', 'setaccount-cuts', 'caps-or-account', 'root-narrow', 'root-group', 'search-slash',
+    'caps-unasked', 'caps-ignored', 'setroot-below', 'setroot-forgets', 'setroot-alone', 'setcaps-alone', 'setroot-cuts', 'setaccount-cuts', 'caps-or-account', 'confined-lost', 'confined-always', 'setroot-stays-confined', 'setconfinedroot-none', 'setconfinedroot-forgets', 'setconfinedroot-alone', 'setconfinedroot-cuts', 'root-narrow', 'root-group', 'search-slash',
     'account-tail', 'account-bit', 'account-place', 'account-gap', 'account-late', 'account-born', 'account-unasked', 'account-childs',
     'setaccount-below', 'setaccount-unborn', 'setaccount-forgets', 'setaccount-alone'])
 a = p.parse_args()
@@ -33,8 +33,9 @@ source = a.musl / 'src/process/posix_spawn.c'
 text = source.read_text()
 search = a.musl / 'src/process/posix_spawnp.c'
 search_text = search.read_text()
-setters = {n: a.musl / f'src/process/posix_spawnattr_{n}_np.c' for n in ('setroot', 'setcaps', 'setaccount')}
+setters = {n: a.musl / f'src/process/posix_spawnattr_{n}_np.c' for n in ('setroot', 'setconfinedroot', 'setcaps', 'setaccount')}
 setter_text = {n: f.read_text() for n, f in setters.items()}
+SETROOT = 'attr->__more = (attr->__more & ~POUCH_SPAWNATTR_CONFINED) | POUCH_SPAWNATTR_ROOT;'
 if a.mutant:
     old, new = {
         'flags': ('if (child_cloexec[i])', 'if (0 && child_cloexec[i])'),
@@ -72,13 +73,20 @@ if a.mutant:
         'caps-unasked': ('more & POUCH_SPAWNATTR_CAPS ? attr->__caps : ~0ULL', 'attr ? attr->__caps : ~0ULL'),
         'caps-ignored': ('more & POUCH_SPAWNATTR_CAPS ? attr->__caps : ~0ULL', '~0ULL'),
         'setroot-below': ('if (fd < -1) return EBADF;', ''),
-        'setroot-forgets': ('attr->__more |= POUCH_SPAWNATTR_ROOT;', ''),
-        'setroot-alone': ('attr->__more |= POUCH_SPAWNATTR_ROOT;', 'attr->__flags |= 1 << 8; attr->__more |= POUCH_SPAWNATTR_ROOT;'),
+        'setroot-forgets': (SETROOT, ''),
+        'setroot-alone': (SETROOT, 'attr->__flags |= 1 << 8; ' + SETROOT),
+        'setroot-stays-confined': (SETROOT, 'attr->__more |= POUCH_SPAWNATTR_ROOT;'),
+        'confined-lost': ('more & POUCH_SPAWNATTR_CONFINED ? POUCH_SPAWN_ROOT_CONFINED : 0', '0'),
+        'confined-always': ('more & POUCH_SPAWNATTR_CONFINED ? POUCH_SPAWN_ROOT_CONFINED : 0', 'POUCH_SPAWN_ROOT_CONFINED'),
+        'setconfinedroot-none': ('if (fd < 0) return EINVAL;', ''),
+        'setconfinedroot-forgets': ('attr->__root = fd;', ''),
+        'setconfinedroot-alone': ('POUCH_SPAWNATTR_ROOT | POUCH_SPAWNATTR_CONFINED;', 'POUCH_SPAWNATTR_CONFINED;'),
+        'setconfinedroot-cuts': ('attr->__more |= POUCH_SPAWNATTR_ROOT |', 'attr->__more = POUCH_SPAWNATTR_ROOT |'),
         'setcaps-alone': ('attr->__more |= POUCH_SPAWNATTR_CAPS;', 'attr->__more = POUCH_SPAWNATTR_CAPS;'),
-        'setroot-cuts': ('attr->__more |= POUCH_SPAWNATTR_ROOT;', 'attr->__more = (attr->__more & ~POUCH_SPAWNATTR_CAPS) | POUCH_SPAWNATTR_ROOT;'),
+        'setroot-cuts': (SETROOT, 'attr->__more = (attr->__more & ~POUCH_SPAWNATTR_CAPS) | POUCH_SPAWNATTR_ROOT;'),
         'setaccount-cuts': ('attr->__more |= POUCH_SPAWNATTR_ACCOUNT;', 'attr->__more = (attr->__more & ~POUCH_SPAWNATTR_CAPS) | POUCH_SPAWNATTR_ACCOUNT;'),
         'caps-or-account': ('more & POUCH_SPAWNATTR_CAPS ? attr->__caps : ~0ULL', '(more & POUCH_SPAWNATTR_CAPS) && !(more & POUCH_SPAWNATTR_ACCOUNT) ? attr->__caps : ~0ULL'),
-        'root-narrow': ('.root_fd = (unsigned int)attr->__root }', '.root_fd = (unsigned int)attr->__root & 63 }'),
+        'root-narrow': ('.root_fd = (unsigned int)attr->__root,', '.root_fd = (unsigned int)attr->__root & 63,'),
         'root-group': ('if (ec == EACCES && in_group && attr->__pgrp &&', 'if (ec == EACCES && in_group && attr->__pgrp && !(more & POUCH_SPAWNATTR_ROOT) &&'),
         'search-slash': ('return posix_spawn(res, file, fa, attr, argv, envp);', 'return posix_spawn(res, file, fa, 0, argv, envp);'),
         'account-tail': ('memcpy(tail, &account, sizeof account);', '(void)account;'),
