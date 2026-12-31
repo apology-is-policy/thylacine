@@ -306,9 +306,11 @@ continues to bypass the owner.
 
 **The deadlines at the slowest rate** (2026-12-31; counted on QEMU by its log of the card's blocks, with the wire's time reckoned). A start of the whole system
 reads 14 MB until the login asks, 3.6 from the system's disk and 10.3 from the pool, and a shutdown writes 0.4. At an input of 71 MHz the wire needs 13 s for the
-first when it is divided by 32 and 7 when by 16; at 100 MHz 9 and 5 (four lines, 1050 rounds to a sector). The card's own time is not in that, nor the processor's, which takes
+first when it is divided by 32 and 7 when by 16; at 100 MHz 9 and 5 (four lines, 1050 rounds to a sector). A card that
+names one line alone in its SCR would need some 50 s in place of the 13 (Astra). The card's own time is not in that, nor the processor's, which takes
 each word by hand. Nobody waits for it by a clock: joey waits for the word of each stratumd. The largest request, 256 sectors, takes 0.12 s of the 30 that the driver
-gives it. A save that takes longer than 30 s is waited for all the same, and the console says so (POWER-DESIGN 5). A home's server keeps no
+gives it. One margin is small and has nothing to do with the rate of the data: the Warden's 10 s for the server begin before it is spawned, so behind a start that takes its whole 8.5 s there are 1.5 for
+all the rest (Astra; to be looked at on a cold unit). A save that takes longer than 30 s is waited for all the same, and the console says so (POWER-DESIGN 5). A home's server keeps no
 write that it has answered, so nothing of a home is lost when the 15 s for the sessions run out. This is reckoned for the bounds of the input, and says nothing of a rate below them.
 
 **The voltage.** Anything but a selector that is an output, not inverted, and low is refused, and so is every answer that is not whole. A low selector says
@@ -416,7 +418,7 @@ A start that did not pass stays in the chain, and the verdicts behind it say FAI
 | `panel` | the slot is switched while a trusted panel is open | a program has the card written about twice a second, with no pause over three seconds until the loss; it is quiet a second behind that, ten seconds before the person has typed a key; the sentence comes within five seconds of the panel's end |
 | `panel-stuck` | the owner stands still while a trusted panel is open | until the loss the disk saves by its own clock, with no pause over ten seconds, and what it has saved is there at the next start; the card is quiet eleven seconds behind the loss, ten before the key; the sentence as in `panel` |
 | `killed` | the Warden is killed while a program writes | the sentence within two seconds of its end, and not a word of the Warden's |
-| `last` | a long read of files on the card, and a shutdown | the card has given as many bytes as were read, its server has as many pages as before, the slot's health in the last line, and the machine is off |
+| `last` | a long read of files on the card, and a shutdown | the card has given at least as many bytes as were read, its server is the one that the Warden named and has as many pages behind the read as before it (what it had in between nobody sees), the slot's health in the last line, and the machine is off |
 
 The made-up firmware goes wrong at a second of the guest's clock that the judge has chosen, and says so. From there the time counts, not from when the owner has seen it. Under the panel nobody can say anything, and the clock alone tells when it was: with the first question from that second on, and there is one in each. So the loss is known to little more than a second there.
 

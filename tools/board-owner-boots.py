@@ -191,9 +191,11 @@ def alive(c, *names, gone=()):
     return pids
 
 
-def pages(c):
-    """How many pages the card's server has."""
-    return int(re.search(rb"\n *\d+ +\d+ +cardfs +ALIVE +\d+ +(\d+)", plain(c.ask("cat procs", 120)))[1])
+def pages(c, rec):
+    """How many pages the card's server has now, which has to be the one that the Warden named. What it had in between nobody sees."""
+    rows = re.findall(rb"\n *(\d+) +\d+ +cardfs +ALIVE +\d+ +(\d+)", plain(c.ask("cat procs", 120)))
+    if [int(pid) for pid, _ in rows] != rec["pids"][:1]: raise Fault(f"the Warden named {rec['pids'][:1]} as the card's server, and /ctl/procs has {[int(pid) for pid, _ in rows]}")
+    return int(rows[0][1])
 
 
 def there(c, rec, *more):
@@ -498,12 +500,12 @@ def whole(c, rec, chain):
     if rec["case"] == "late": return late(c, rec)
     if rec["case"] in ("killed", *STOPS): return (panel if rec["case"] in STOPS else killed)(c, rec)
     if rec["case"] in ("last", "first"):
-        n = 40_000_000; had, before = pages(c), given(c); got = plain(c.ask(f"cat /goroot/bin/* | head -c {n} | wc -c")); came, has = given(c) - before, pages(c)
+        n = 40_000_000; had, before = pages(c, rec), given(c); got = plain(c.ask(f"cat /goroot/bin/* | head -c {n} | wc -c")); came, has = given(c) - before, pages(c, rec)
         if not re.search(rb"\n *%d *\n" % n, got): raise Fault(f"a long read: {got[-80:]!r}")
         if came < n: raise Fault(f"a long read: of {n} bytes the card gave {came}, so the rest came from elsewhere")
         if has != had: raise Fault(f"a long read: the card's server had {had} pages before it and has {has} behind it")
         print(f"a long read: {n} bytes, and the card gave {came} meanwhile; its server has {has} pages, as before", flush=True)
-        elevated(c, "power", "CAP_POWER"); alive(c, "cardfs", "board-owner", "card-notice"); ending(c); return True
+        elevated(c, "power", "CAP_POWER"); there(c, rec); ending(c); return True
     return fault(c, rec)
 
 

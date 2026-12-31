@@ -596,6 +596,12 @@ CASES = [
     ("a slot whose last word comes twice", "last", {"files": kept(), "say": lambda b: b * 2 if b.startswith(b"cardfs: the pool's") else b}, "the last word of the card's server"),
     ("a short read", "last", {"files": kept(), **swap(b"  40000000", b"  39999999")}, "a long read"),
     ("a server that grows with what it serves", "last", {"files": kept(), "ps": later(lambda b: b.replace(b"    172", b"    182"))}, "had 172 pages before it and has 182 behind it"),
+    ("another server behind the long read", "last", {"files": kept(), "ps": later(other)}, "the Warden named [12] as the card's server, and /ctl/procs has [99]"),
+    ("another server before the long read", "last", {"files": kept(), "ps": other}, "the Warden named [12] as the card's server, and /ctl/procs has [99]"),
+    ("no server behind the long read", "last", {"files": kept(), "ps": later(lambda b: b.replace(b"cardfs", b"gone__"))}, "and /ctl/procs has []"),
+    ("two servers behind the long read", "last", {"files": kept(), "ps": later(lambda b: b + b"99   7    cardfs    ALIVE    3    172\r\n")}, "and /ctl/procs has [12, 99]"),
+    ("another server at the end", "last", {"files": kept(), "ps": later(other, 2)}, "the Warden named [12, 13], and /ctl/procs has [99, 13"),
+    ("another owner at the end", "last", {"files": kept(), "ps": later(lambda b: b.replace(b"13 ", b"98 "), 2)}, "the Warden named [12, 13], and /ctl/procs has [12, 98"),
     ("a long read out of memory", "last", {"files": kept(), "gives": 20_480}, "of 40000000 bytes the card gave 20480, so"),
     ("a long read of which the card gives nearly all", "last", {"files": kept(), "gives": 39_999_488}, "the card gave 39999488, so"),
     ("a long read out of memory behind a start that read much", "first", {"gives": 0, "gave": 60_000_256}, "the card gave 0, so"),
@@ -662,7 +668,8 @@ ALL = [(name, [(kind, faults)], want) for name, kind, faults, want in CASES] + C
 # What is spoilt with --mutants beside each `raise Fault` alone: the text, what stands there then.
 FAULTS = [
     # the long read
-    ("        if came < n: raise", "        if came < 0: raise"), ("given(c) - before, pages(c)", "given(c), pages(c)"), ("= pages(c), given(c); got", "= pages(c), 0; got"), ("if came < n:", "if came < n - 512:"), ("if has != had:", "if False:"), ("cat /goroot/bin/* |", "cat /bin/* |"),
+    ("        if came < n: raise", "        if came < 0: raise"), ("given(c) - before, pages(c, rec)", "given(c), pages(c, rec)"), ("= pages(c, rec), given(c); got", "= pages(c, rec), 0; got"),
+    ("; there(c, rec); ending(c)", "; ending(c)"), ('!= rec["pids"][:1]: raise', '!= [int(pid) for pid, _ in rows][:1]: raise'), ("if came < n:", "if came < n - 512:"), ("if has != had:", "if False:"), ("cat /goroot/bin/* |", "cat /bin/* |"),
     ('if kind in ("first", "last") else []', "if True else []"), ('size 0x([0-9a-f]+)"', 'size 0x()"'),
     # the bounds
     ('"no answer comes", 5)', '"no answer comes", 7)'), ('"the slot is switched", 1)', '"the slot is switched", 4)'), ('"it stands still", 11)', '"it stands still", 14)'), ('"killed": (None, 2)', '"killed": (None, 4)'), ('"panel": (None, 5)', '"panel": (None, 22)'), ('"panel-stuck": (None, 5)', '"panel-stuck": (None, 22)'),
