@@ -28,7 +28,7 @@ hazards: []
 abis: []
 design: ["docs/MAC-RUNNER.md"]
 created: 2026-11-14
-updated: 2026-12-30
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -154,6 +154,12 @@ their roots, as the Mac user, and nothing else.
     pasteboard: invalid UTF-8 becomes U+FFFD, and nothing written empties it.
   - O_RDWR is EACCES.
   - Past 16 MiB, a write answers EFBIG, and so does a read of a larger text.
+  - A write that is refused, past that bound or for want of memory (ENOMEM), ends its text
+    (`Open::SnarfWrite` holds the reason from then on): what had arrived is let go at once, each later write of
+    the fid gets the same answer, and its clunk, its Tversion and the session's end set nothing, recorded
+    `snarf not set: a write to it was refused`. Until 2026-12-31 they set the part that had arrived. The clunk
+    itself succeeds, since the writer has heard of it. A writer that goes away in the middle without a refusal
+    cannot be told from one that is done, and what it wrote is set.
   - Its stat is mode 0100600, size 0.
   - Its qid version is the pasteboard's change count, the low 32 bits (`Session::text_qid`), in Rwalk,
     Rlopen and Rgetattr; a Treaddir's entry has 0, like every other. The process that sets says it (`c`),
@@ -470,7 +476,8 @@ Host tests (`cargo test interop` in macrunner/app), 128 of them (2026-12-27):
   and `..`, create is exclusive, and append writes at the end;
 - the session, request by request, in the kernel's layouts:
   - the root and ownership;
-  - snarf: the snapshot, O_RDWR, the set at the clunk, U+FFFD, EFBIG;
+  - snarf: the snapshot, O_RDWR, the set at the clunk, U+FFFD, EFBIG; a text refused in its middle, whose
+    fid ends by a clunk, a Tversion or the session's end, beside a whole one that is set;
   - a slow pasteboard: other requests are answered while it is asked, one question for the reads of a
     fid, each of several fids its own text, a read flushed, clunked or forgotten by a Tversion, a question
     that nobody waits for given up, a refusal, every bound, an answer over the line, and the CLOSE of a

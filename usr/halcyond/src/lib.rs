@@ -20,6 +20,7 @@ extern crate std;
 #[cfg(test)]
 mod short;
 
+pub mod across;
 pub mod apprecord;
 pub mod application;
 pub mod ballast;
@@ -55,6 +56,7 @@ pub mod rail;
 pub mod rebinds;
 pub mod relayout;
 pub mod relink;
+pub mod outside;
 pub mod paneroute;
 pub mod raster;
 pub mod session_init;

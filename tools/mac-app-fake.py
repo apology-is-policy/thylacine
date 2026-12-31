@@ -124,9 +124,11 @@ class Session:
         return qid(node, self.state["count"] if node == SNARF else 0)
 
     def clunked(self, f, how):
-        """A fid's clunk: a write to snarf sets it. `how` heads the record of the hangup's or a
-        Tversion's."""
-        if "wbuf" in f:
+        """A fid's clunk: a write to snarf sets it, unless a part of it was refused. `how` heads the
+        record of the hangup's or a Tversion's."""
+        if f.get("refused"):
+            self.log("chan %d %ssnarf not set: a write to it was refused" % (self.chan, how))
+        elif "wbuf" in f:
             text = f["wbuf"].decode("utf-8", "replace").encode("utf-8")
             self.state["snarf"] = text
             self.state["count"] += 1
@@ -301,7 +303,8 @@ class Session:
             f = self.fid(fid)
             if f["node"] != SNARF or f["mode"] != O_WRONLY:
                 raise OSError(EBADF, "not open for writing")
-            if len(f["wbuf"]) + len(data) > SNARF_MAX:
+            if f.get("refused") or len(f["wbuf"]) + len(data) > SNARF_MAX:
+                f["refused"], f["wbuf"] = True, b""
                 raise OSError(EFBIG, "snarf")
             f["wbuf"] += data
             return 119, struct.pack("<I", len(data))

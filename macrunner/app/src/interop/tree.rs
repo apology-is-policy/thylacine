@@ -249,11 +249,9 @@ enum Open {
         snap: Option<(Arc<Vec<u8>>, Taken)>,
         asked: Option<u64>,
     },
-    /// `snarf` for writing: what is written, set on the pasteboard at the clunk.
-    SnarfWrite {
-        buf: Vec<u8>,
-        held: Taken,
-    },
+    /// `snarf` for writing: what is written, set on the pasteboard at the clunk. Once a write was
+    /// refused, why: a part of a text is never set, and what had arrived is let go at once.
+    SnarfWrite(Result<(Vec<u8>, Taken), u32>),
     File {
         fd: HostFile,
         read: bool,
@@ -849,7 +847,7 @@ impl Session {
                         if !self.shared.pasteboard.can_set() {
                             return Err(E_IO);
                         }
-                        Open::SnarfWrite { buf, held }
+                        Open::SnarfWrite(Ok((buf, held)))
                     }
                     // A file that is an offer in each direction is never both at once.
                     2 => return Err(E_ACCES),
@@ -912,7 +910,7 @@ impl Session {
         let room = (a.count as usize).min(self.msize as usize - IOHDR);
         let f = self.fid_mut(a.fid)?;
         let data: Vec<u8> = match &mut f.open {
-            Open::No | Open::SnarfWrite { .. } => return Err(E_BADF),
+            Open::No | Open::SnarfWrite(_) => return Err(E_BADF),
             Open::Dir { .. } => return Err(E_ISDIR),
             Open::TextRead { of, snap, asked } => match snap {
                 Some((text, _)) if a.offset != 0 && asked.is_none() => part(text, a.offset, room).to_vec(),
@@ -1073,12 +1071,18 @@ impl Session {
     fn write(&mut self, tag: u16, a: TwriteArgs<'_>) -> Result<usize, u32> {
         let f = self.fid_mut(a.fid)?;
         let n = match &mut f.open {
-            Open::SnarfWrite { buf, held } => {
-                if buf.len() + a.data.len() > SNARF_MAX {
-                    return Err(E_FBIG);
-                }
-                if !held.more(a.data.len()) {
-                    return Err(E_NOMEM);
+            Open::SnarfWrite(text) => {
+                let (buf, held) = text.as_mut().map_err(|e| *e)?;
+                let refused = if buf.len() + a.data.len() > SNARF_MAX {
+                    Some(E_FBIG)
+                } else if !held.more(a.data.len()) {
+                    Some(E_NOMEM)
+                } else {
+                    None
+                };
+                if let Some(e) = refused {
+                    *text = Err(e);
+                    return Err(e);
                 }
                 buf.extend_from_slice(a.data);
                 a.data.len()
@@ -1125,14 +1129,19 @@ impl Session {
     }
 
     /// A fid's clunk: its locks go, a read of a layout does not wait for the next one any more, and a
-    /// write to snarf sets the pasteboard. `how` heads the
+    /// write to snarf sets the pasteboard, but for one that was refused in part: its writer has heard so,
+    /// and the pasteboard keeps what it has. `how` heads the
     /// record of a clunk the hangup or a Tversion made. False when the pasteboard did not take it.
     fn clunked(&mut self, fid: u32, f: Fid, how: &str) -> bool {
         self.shared.locks.release_fid(self.id, fid);
         if let Open::TextRead { of: Text::Keymap, asked: Some(ask), .. } = f.open {
             self.shared.keymap.close(self.id, ask);
         }
-        if let Open::SnarfWrite { buf, .. } = f.open {
+        if let Open::SnarfWrite(text) = f.open {
+            let Ok((buf, _held)) = text else {
+                self.log(&format!("{how}snarf not set: a write to it was refused"));
+                return true;
+            };
             let set = self.shared.pasteboard.set_text(&buf);
             if self.shared.log.kept() {
                 let text = String::from_utf8_lossy(&buf);

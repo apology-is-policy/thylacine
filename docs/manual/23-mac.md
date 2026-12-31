@@ -42,7 +42,7 @@ cat /mnt/mac/snarf
 echo 'text for the Mac' > /mnt/mac/snarf
 ```
 
-Each write replaces the whole clipboard, and takes effect when the program closes the file. A program is not told when macOS refuses the text at that moment, so a script that depends on it reads the file back. A clipboard that holds no text, such as one with a picture, reads as empty. The file cannot be opened for reading and writing at the same time, and neither a read nor a write can exceed 16 MiB of text.
+Each write replaces the whole clipboard, and takes effect when the program closes the file. A program is not told when macOS refuses the text at that moment, so a script that depends on it reads the file back. A clipboard that holds no text, such as one with a picture, reads as empty. The file cannot be opened for reading and writing at the same time, and neither a read nor a write can exceed 16 MiB of text. A write that is refused because the text is too long, or because the app has no memory for it, leaves the clipboard as it was.
 
 macOS can ask on the Mac whether Thylacine may read the clipboard. The read waits for the answer, and the shared folders stay usable meanwhile. When the answer is no, the read fails with `permission denied`, and so does every later read until something is copied again or macOS is set to allow it.
 
@@ -154,7 +154,7 @@ To restore a system, quit the app and put the whole folder `Thylacine` back. The
 | `no such file or directory` for a shared folder that is listed | Its disk is not connected, or the folder was moved or deleted. Connect the disk, or share the folder again from its new place. |
 | `too many open files in system` | The programs of all sessions, or of this one, have more files of shared folders open than the app allows. Close some. |
 | `input/output error` on every file of `/mnt/mac` | The connection to the app was lost while the session was running. The app connects again by itself, and a new login mounts the tree over the new connection. |
-| `file too large` | More than 16 MiB of text was read from or written to `/mnt/mac/snarf`. |
+| `file too large` | More than 16 MiB of text was read from or written to `/mnt/mac/snarf`. The Mac's clipboard is unchanged. |
 
 ## Technical Details
 

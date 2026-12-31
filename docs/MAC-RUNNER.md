@@ -1056,6 +1056,9 @@ for later trees. A file added later is not a format break; a name or format chan
     not wait for a clunk's reply, so a program hears of it at the open.
   - Opening O_RDWR answers EACCES.
   - Past 16 MiB, a write answers EFBIG, and so does a read of a larger pasteboard text.
+  - A write that is refused, for its length or for want of memory (ENOMEM), ends its text: every later write
+    of that fid gets the same answer, and its clunk sets nothing, also the one at a Tversion or at the
+    channel's end. A part of a text never replaces what the pasteboard has.
   - Its stat shows size 0 and mode 0600.
   - Its qid version is the pasteboard's change count (an addition, vote M159, 2026-12-29), the low 32 bits
     of it, in a walk, an open and a stat alike. Every copy raises it, and a set through this file by one.

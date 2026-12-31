@@ -466,6 +466,59 @@ fn snarf_reads_the_pasteboard_and_a_clunked_write_sets_it() {
     };
     assert_eq!(errno, Some(E_FBIG));
     assert!(off as usize <= SNARF_MAX && off as usize + chunk.len() > SNARF_MAX);
+    // One byte would have fitted beside what had arrived, and would make a text without its middle.
+    let one = B::default().u32(4).u64(off).u32(1).bytes(b"y");
+    assert_eq!(c.call(P9_TWRITE, one).errno(), Some(E_FBIG), "nothing more either");
+    c.clunk(4);
+    assert_eq!(
+        String::from_utf8(c.pb.text(SNARF_MAX, 0).unwrap()).unwrap(),
+        "f\u{fffd}oo",
+        "a part of a text is not set"
+    );
+}
+
+/// A text that did not find room to its end is not set by whatever ends its fid, and holds no memory
+/// until then. The control in the same session: a text that did is set.
+#[test]
+fn a_text_refused_in_the_middle_leaves_the_pasteboard_alone() {
+    for end in ["", "hangup: ", "version: "] {
+        let logs = Dir::new(&format!("refused-log-{}", end.trim_end_matches(": ")));
+        // The session's three message buffers, and 40 KiB: two writes of 16 KiB and no third.
+        let half = (3 * 64 + 40) << 10;
+        let mut c = Client::bounded(vec![], "before", &logs, None, (4, 2 * half));
+        let write = |fid: u32, at: usize, n: usize, what: u8| {
+            let to = B::default().u32(fid).u64(at as u64).u32(n as u32);
+            to.bytes(&vec![what; n])
+        };
+        const PART: usize = 16 << 10;
+        c.walk(6, "snarf").ok(P9_RWALK);
+        c.open(6, 1 | 0o1000).ok(P9_RLOPEN);
+        c.call(P9_TWRITE, write(6, 0, PART, b'x')).ok(P9_RWRITE);
+        c.call(P9_TWRITE, write(6, PART, PART, b'x')).ok(P9_RWRITE);
+        assert_eq!(c.call(P9_TWRITE, write(6, 2 * PART, PART, b'x')).errno(), Some(E_NOMEM));
+        // There is room again, for others: this text has its hole.
+        assert_eq!(c.call(P9_TWRITE, write(6, 2 * PART, 1, b'x')).errno(), Some(E_NOMEM));
+        assert_eq!(c.pb.text(SNARF_MAX, 0).unwrap(), b"before");
+        c.walk(7, "snarf").ok(P9_RWALK);
+        c.open(7, 1 | 0o1000).ok(P9_RLOPEN);
+        c.call(P9_TWRITE, write(7, 0, PART, b'y')).ok(P9_RWRITE);
+        c.call(P9_TWRITE, write(7, PART, PART, b'y')).ok(P9_RWRITE);
+        c.clunk(7);
+        let whole = vec![b'y'; 2 * PART];
+        assert!(c.pb.text(SNARF_MAX, 0).unwrap() == whole, "the control: a whole text is set");
+
+        match end {
+            "" => c.clunk(6),
+            "hangup: " => c.s.hangup(),
+            _ => {
+                c.call(P9_TVERSION, B::default().u32(65536).s(b"9P2000.L")).ok(P9_RVERSION);
+            }
+        }
+        assert!(c.pb.text(SNARF_MAX, 0).unwrap() == whole, "{end}it is as it was");
+        let log = c.logged();
+        assert!(log.contains(&format!("chan 7 {end}snarf not set: a write to it was refused")), "{log}");
+        assert_eq!(log.matches("snarf set").count(), 1, "the control's: {log}");
+    }
 }
 
 /// A pasteboard of this change count.
