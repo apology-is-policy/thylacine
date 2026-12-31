@@ -318,9 +318,10 @@ fn all(list: &List, room: &mut [u8], w: &mut impl Hand, seen: &mut Watched, far:
         timely!(w, until.look(w));
         files(list, &mut until, w)?;
         let (read, out) = room.split_at_mut(room.len() / 2);
-        if out.len() < CHUNK || !refuses(list, out) {
+        let Some(refused) = (out.len() >= CHUNK).then(|| refuses(list, out)).flatten() else {
             void!(w, "what must not be written is not refused: this program is worth nothing.");
-        }
+        };
+        w.say(format_args!("{refused} writes that are not the next one of the list were asked for and refused."));
         let mut times = 0;
         while times == 0 || until.before - there < STANDING {
             everything(list, 0, read, &mut until, w)?;
@@ -360,8 +361,8 @@ fn files(list: &List, until: &mut Until, w: &mut impl Hand) -> Option<()> {
     Some(())
 }
 
-/// `put` is asked for what it must refuse, over a sink that only counts, and for the right piece as well.
-fn refuses(list: &List, out: &mut [u8]) -> bool {
+/// `put` is asked for what it must refuse, over a sink that only counts, and for the right piece as well. How many it refused, if it is good.
+fn refuses(list: &List, out: &mut [u8]) -> Option<usize> {
     let mut way = Way::default();
     let first = list.all()[0];
     let out = &mut out[..first.len as usize];
@@ -382,7 +383,8 @@ fn refuses(list: &List, out: &mut [u8]) -> bool {
     let still = way == Way::default();
     let right = tried(&mut way, 0, first.at, out);
     let twice = tried(&mut way, 0, first.at, out);
-    still && wrong.iter().all(|r| *r == Err(No::Refused)) && right == Ok(()) && twice == Err(No::Refused) && asked == 1
+    let refused = wrong.iter().chain([&twice]).filter(|r| **r == Err(No::Refused)).count();
+    (still && right == Ok(()) && refused == 5 && asked == 1).then_some(refused)
 }
 
 /// All places with what is beside them, as they have to be behind `done` writes.

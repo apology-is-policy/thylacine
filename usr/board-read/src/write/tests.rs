@@ -31,6 +31,9 @@ struct Made {
     closed: Option<u64>,
     requests: usize,
     writes: Vec<(u64, usize)>,
+    /// What the first read from this request on answers, and how much one reads at the most.
+    misreads: Option<(usize, i64)>,
+    most: usize,
     /// What write call number so and so answers in place of its length, and whether the card has it all the same.
     fails: Option<(usize, i64, bool)>,
     /// The sector that a written one goes to.
@@ -72,6 +75,8 @@ fn made() -> Made {
         closed: None,
         requests: 0,
         writes: vec![],
+        misreads: None,
+        most: usize::MAX,
         fails: None,
         maps: |s| s,
         lost: |_| false,
@@ -160,7 +165,11 @@ impl World for Made {
         self.note("read");
         self.now += self.takes;
         self.requests += 1;
-        let n = into.len().min((self.sizes[POOL] - at) as usize);
+        if let Some((_, answer)) = self.misreads.filter(|m| self.requests >= m.0) {
+            self.misreads = None;
+            return if answer > 0 { into.len() as i64 + answer } else { answer };
+        }
+        let n = into.len().min((self.sizes[POOL] - at) as usize).min(self.most);
         each_sector(at, &mut into[..n], |s, from, part| part.copy_from_slice(&self.get(s)[from..from + part.len()]));
         n as i64
     }
@@ -273,6 +282,7 @@ fn a_right_card_is_written_and_read_back() {
     assert_eq!(w.pool.len(), fresh.pool.len());
     assert!(w.said.contains(&format!("write {0} of {0}: byte {1}, 200000 bytes.", list.n, 2051 * S + 100_000)));
     assert!(w.said.contains(&format!("all {} writes were answered and are read back right, with what lies beside them.", list.n)));
+    assert_eq!(w.said.iter().filter(|s| *s == "5 writes that are not the next one of the list were asked for and refused.").count(), 1);
     assert!(w.said.contains(&"neither the card's server nor the slot's owner runs. Both did while the card was served.".into()));
     assert!(!w.said.iter().any(|s| s.contains("NOT CLEAN") || s.contains("had to be repeated")));
 }
@@ -378,7 +388,7 @@ fn nothing_but_the_next_piece_is_written() {
     }
     assert_eq!(noted.len(), calls(list.n));
     assert_eq!(way.put(&list, list.n, 0, &mut out[..1], |_, _| panic!("behind the last one")), Err(No::Refused));
-    assert!(refuses(&list, &mut out));
+    assert_eq!(refuses(&list, &mut out), Some(5));
 }
 
 /// Whatever is wrong before the leave, no write goes out.
@@ -414,7 +424,7 @@ fn nothing_is_written_when_something_is_wrong_before() {
         (leave(&[Some(b"SAME\n"), None]), "the Warden says something else than a leave to write."),
         (leave(&[Some(b"WRITE\nW"), None]), "the Warden says something else than a leave to write."),
         (leave(&[Some(b"WRITE\n"), Some(b"W"), None]), "the Warden says something else than a leave to write."),
-        (Made { after: LEAVE + SECOND / 5, ..made() }, "it takes too long."),
+        (Made { after: 18 * SECOND + SECOND / 5, ..made() }, "it takes too long."),
     ] {
         // What it said before the question is none, and then nobody asks.
         let early = w.says.len() > 1;
@@ -422,7 +432,7 @@ fn nothing_is_written_when_something_is_wrong_before() {
         assert!(!early || w.asked.is_none(), "{:?}", w.said);
         assert_eq!((said.as_str(), w.writes.len(), w.log.contains(&"flush")), (why, 0, false), "{:?}", w.said);
     }
-    let (good, w) = run(Made { after: LEAVE - SECOND / 2, health: Some(b"repeated=0 failed=0 held-back=0 khz=25000 lines=4\n"), leave: vec![Some(b"WR"), Some(b""), Some(b"ITE\n"), Some(b""), None], ..made() });
+    let (good, w) = run(Made { after: 17 * SECOND + SECOND / 2, health: Some(b"repeated=0 failed=0 held-back=0 khz=25000 lines=4\n"), leave: vec![Some(b"WR"), Some(b""), Some(b"ITE\n"), Some(b""), None], ..made() });
     assert!(good, "{:?}", w.said);
 }
 
@@ -435,11 +445,11 @@ fn the_slot_has_stood_for_a_while() {
         let said = w.said.iter().find(|s| s.starts_with("the old bytes are all there")).unwrap();
         let n: usize = said.split(' ').nth(11).unwrap().parse().unwrap();
         assert!(times.contains(&n), "{said}");
-        assert!(w.asked.unwrap() >= 7 * SECOND + STANDING);
+        assert!(w.asked.unwrap() >= 37 * SECOND);
     }
     // What came before the Warden's word does not count, also where the word is there at the first look.
     let (good, w) = run(Made { starts: 40 * SECOND, ..made() });
-    assert!(good && w.asked.unwrap() >= 47 * SECOND + STANDING, "{:?}", w.said);
+    assert!(good && w.asked.unwrap() >= 77 * SECOND, "{:?}", w.said);
 }
 
 /// One wrong bit of the old bytes, in each place and beside it, and nothing is written.
@@ -455,6 +465,14 @@ fn another_card_is_not_written() {
             assert_eq!((said, w.writes.len()), (format!("partition 3, byte {}: it is not what has to be there behind 0 write(s).", s * S + i as u64 * 4), 0));
         }
     }
+    // Also when a read brings less than was asked for: the rest is asked for anew.
+    let slow = || Made { most: 1000, takes: SECOND / 1000, ..made() };
+    let (good, w) = run(slow());
+    assert!(good, "{:?}", w.said);
+    let mut w = slow();
+    w.pool.get_mut(&(2051 + 2047)).unwrap()[SECTOR - 1] ^= 1;
+    let (said, _, w) = not(w);
+    assert_eq!((said, w.writes.len()), (format!("partition 3, byte {}: it is not what has to be there behind 0 write(s).", 4099 * S - 1), 0));
     let (said, _, _) = not(Made { pool: HashMap::new(), ..made() });
     assert_eq!(said, "partition 3, byte 0: it is not what has to be there behind 0 write(s).");
 }
@@ -471,6 +489,17 @@ fn what_goes_wrong_among_the_writes_is_the_end_of_them() {
             assert!(said.starts_with(&format!("write {}, byte ", k + 1)) && said.ends_with(&format!("answer {answer}.")), "{said}");
             assert_eq!((verdict, w.writes.len()), (answered(k, "the next one"), call));
             assert!(!w.log.contains(&"flush"));
+        }
+    }
+    // A read that fails, has nothing, or more than was asked for: before the writes, among them, and behind them.
+    let whole = { let (_, w) = run(made()); w };
+    for (call, k) in [(3, 0), (whole.requests - 200, 1), (whole.requests - 1, n)] {
+        for answer in [-5, -1, 0, 1] {
+            let (said, verdict, _) = not(Made { misreads: Some((call, answer)), ..made() });
+            let (asked, got) = said.split_once(" bytes asked for, answer ").unwrap_or_else(|| panic!("{said}"));
+            let asked: i64 = asked.rsplit(' ').next().unwrap().parse().unwrap();
+            assert_eq!(got, format!("{}.", if answer > 0 { asked + answer } else { answer }));
+            assert!(if k == 0 { verdict == NOTHING } else if k == n { verdict == answered(n, "no other") } else { verdict.starts_with(EARLY) }, "{verdict}");
         }
     }
     // One that is answered and does nothing is seen at the next write to that place, or in the end.
@@ -493,7 +522,7 @@ fn what_goes_wrong_among_the_writes_is_the_end_of_them() {
         assert_eq!((said, verdict), (format!("the flush behind the writes answers {settles}."), answered(n, "no other")));
     }
     // The Warden or the card's server ends: nothing goes out behind that.
-    let before = { let (_, w) = run(made()); w.requests };
+    let before = whole.requests;
     for (dies, ends, why) in [(before - 200, usize::MAX, "the Warden has ended."), (usize::MAX, before - 200, "the card's server has ended.")] {
         let (said, verdict, w) = not(Made { dies, ends, ..made() });
         assert!(said == why && verdict.starts_with(EARLY) && w.requests == before - 200, "{said} {verdict}");

@@ -110,10 +110,10 @@ def judge(read, size: int, pool_at: int, line: bytes, same) -> tuple[bool, list[
     rows, said, foreign = states(salt, new, n), [], []
     if pool_at + n * SECTOR != size:
         raise ValueError("partition 3 does not end with this card")
-    # Everything that no write touches, and the rest of the pieces that some do.
+    # Everything that no write touches, and the rest of the pieces that some do. The last sector that is written is the card's last.
     touched = sorted(pool_at + s * SECTOR for s in rows)
     at = 0
-    for t in [*touched, size]:
+    for t in touched:
         while at < t:
             length = min(t - at, PIECE - at % PIECE)
             if not same(at, length, read(at, length)):

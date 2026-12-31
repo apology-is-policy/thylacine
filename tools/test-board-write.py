@@ -45,8 +45,8 @@ FAULTS = dict(
     a_short_write_is_whole=("n if n == bytes.len() as i64 => {}", "n if n > 0 => {}"),
     a_failed_write_is_done=("            n => return Err(No::Failed(n)),\n", "            _ => {}\n"),
     the_same_piece_for_ever=("        self.done += next.len;\n        if self.done ==", "        self.done += next.len;\n        if next.len ==", ),
-    nobody_tries_a_wrong_one=("if out.len() < CHUNK || !refuses(list, out) {", "if out.len() < CHUNK {"),
-    no_room=("if out.len() < CHUNK || !refuses(list, out) {", "if !refuses(list, out) {"),
+    nobody_tries_a_wrong_one=(".then(|| refuses(list, out)).flatten()", ".then_some(0)"),
+    no_room=("(out.len() >= CHUNK).then(", "true.then("),
     once_is_enough=("while times == 0 || until.before - there < STANDING {", "while times == 0 {"),
     not_once=("while times == 0 || until.before - there < STANDING {", "while until.before - there < 0 {"),
     a_short_while=("pub const STANDING: u64 = 30 * SECOND;", "pub const STANDING: u64 = 20 * SECOND;"),
@@ -74,12 +74,13 @@ FAULTS = dict(
     a_flush_that_failed=("        if n != 0 {\n            void!(w, \"the flush", "        if n < -9 {\n            void!(w, \"the flush"),
     a_warden_that_has_ended=("    if !matches!(w.look(), Seen::Runs) {\n", "    if false {\n"),
     a_server_that_has_ended=("    if !w.quiet() {\n", "    if false {\n"),
+    a_short_read_is_whole=("        far += n as u64;\n", "        far += want as u64;\n"),
     an_answer_of_nothing=("if n <= 0 || n as usize > want", "if n < -1 || n as usize > want"),
     it_goes_on_behind_an_error=("                No::Failed(n) => void!(w,", "                No::Failed(-5) => {}\n                No::Failed(n) => void!(w,"),
     nothing_was_written_it_says=("            *far = Far::Under(k);\n", ""),
     one_more_was_answered=("*far = Far::Answered(k + 1);", "*far = Far::Answered(k + 2);"),
     the_last_was_not_answered=("        if way.write > k {\n            *far = Far::Answered(k + 1);\n        }\n", ""),
-    the_same_salt_twice=("(plain && numbers && new != card.salt)", "plain && numbers"),
+    the_same_salt_twice=("(plain && numbers && new != card.salt)", "(plain && numbers)"),
     a_number_with_a_nought_before_it=("matches!(w, b\" 2=0\" | b\" 3=0\")", "matches!(w, b\" 9=0\")"),
     more_than_a_table_has=(".sum::<u64>() >> 32 == 0", ".sum::<u64>() >> 40 == 0"),
     any_digits=("(plain && numbers && new != card.salt)", "(numbers && new != card.salt)"),
@@ -87,7 +88,6 @@ FAULTS = dict(
 # Of the tool: what the judge has to find, and what the maker has to lay.
 JUDGE = dict(
     the_rest_is_not_compared=("if not same(at, length, read(at, length)):", "if False:"),
-    the_rest_ends_early=("for t in [*touched, size]:", "for t in touched:"),
     a_strange_sector_is_one=("if foreign or strange:", "if foreign:"),
     the_last_state_only=("next((k for k, b in reversed(row) if b == got), None)", "row[-1][0]"),
     later_ones_are_not_told=("    if late:\n", "    if False:\n"),
@@ -286,7 +286,10 @@ def main() -> int:
             (there / MAKER.name).write_text(planted(tool, JUDGE[name]))
             try:
                 # Of the cards that the good program left, or of cards that this maker makes.
-                wrong = judged(load(there / MAKER.name), cards)
+                try:
+                    wrong = judged(load(there / MAKER.name), cards)
+                except TypeError as e:
+                    return f"it breaks: {e}"
                 if not wrong:
                     made(load(there / MAKER.name), there / "cards")
                     wrong = run(logs / "board-write", there / "cards")[1]
