@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""The program that writes to a card that may be lost (usr/board-read/src/write.rs), over made up cards, and the Mac's half of it (tools/board-write-card.py).
+
+The crate's own tests are the program here. One of them writes to images that the tool has made, whole and with a write that fails, and the tool's judge
+says what is there: each has the list of writes from its own source. --mutants plants faults in copies of both, and each has to turn something red.
+docs/BOARD-STORAGE-DESIGN.md section 13.
+
+Needs rustc. With all faults some minutes.
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import importlib.util
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import hostc  # noqa: E402
+
+SOURCE, TOOLS = hostc.ROOT / "usr/board-read/src", hostc.ROOT / "tools"
+MAKER, READS = TOOLS / "board-write-card.py", TOOLS / "board-read-card.py"
+TESTS = 10
+# Where a start on an image ends: the number of the call that fails, with a + when the card has its bytes all the same.
+STOPS = ("right", "1", "1+", "7", "7+", "40", "60+")
+FAULTS = dict(
+    not_the_first=("            (0, 4096),\n            (end - 4096", "            (end - 4096"),
+    not_the_last=("            (end - 100, 100),\n", ""),
+    another_order=("            (100, 1000),\n            (511, 2),\n", "            (511, 2),\n            (100, 1000),\n"),
+    no_bits=("take_while(|&b| 1 << b < n)", "take_while(|&b| 1 << b < n.min(1 << 14))"),
+    the_same_bytes_for_each_write=("self.plan.word(k as u64, sector, i)", "self.plan.word(0, sector, i)"),
+    the_same_bytes_for_each_sector=(".wrapping_add(sector)", ".wrapping_add(0 * sector)"),
+    the_old_bytes_again=("mix(self.new.wrapping_add(PARTS[POOL] as u64))", "mix(self.card.salt.wrapping_add(PARTS[POOL] as u64))"),
+    the_rest_of_a_sector_is_not_kept=("b[part.clone()].copy_from_slice(&self.new(sector, k)[part]);", "let _ = &part; b = self.new(sector, k);"),
+    not_behind_the_last=("self.all()[..done]", "self.all()[..done.min(self.n - 1)]"),
+    nothing_beside=("pub const BESIDE: u64 = 8;", "pub const BESIDE: u64 = 0;"),
+    any_number=("(write, at, bytes.len() as u64) == (self.write, next.at, next.len)", "(at, bytes.len() as u64) == (next.at, next.len)"),
+    any_place=("(write, at, bytes.len() as u64) == (self.write, next.at, next.len)", "(write, bytes.len() as u64) == (self.write, next.len)"),
+    any_length=("(write, at, bytes.len() as u64) == (self.write, next.at, next.len)", "(write, at) == (self.write, next.at)"),
+    any_bytes=("same &= list.new(sector, write)[from..from + part.len()] == *part", "let _ = (sector, from, part)"),
+    a_short_write_is_whole=("n if n == bytes.len() as i64 => {}", "n if n > 0 => {}"),
+    a_failed_write_is_done=("            n => return Err(No::Failed(n)),\n", "            _ => {}\n"),
+    the_same_piece_for_ever=("        self.done += next.len;\n        if self.done ==", "        self.done += next.len;\n        if next.len ==", ),
+    nobody_tries_a_wrong_one=("if out.len() < CHUNK || !refuses(list, out) {", "if out.len() < CHUNK {"),
+    no_room=("if out.len() < CHUNK || !refuses(list, out) {", "if !refuses(list, out) {"),
+    once_is_enough=("while times == 0 || until.before - there < STANDING {", "while times == 0 {"),
+    not_once=("while times == 0 || until.before - there < STANDING {", "while until.before - there < 0 {"),
+    a_short_while=("pub const STANDING: u64 = 30 * SECOND;", "pub const STANDING: u64 = 20 * SECOND;"),
+    health_is_not_asked=("        clean(&mut until, w)?;\n", ""),
+    health_is_not_believed=("    if !good {\n", "    if false {\n"),
+    health_with_a_beginning=("matches!(said, Some(", "matches!(said.map(|t| &t[..t.len().min(50)]), Some("),
+    no_leave=("        leave(&mut until, w)?;\n", ""),
+    a_leave_that_was_there=("    hears(&MAY, true, until, w)?;\n", "    let _ = hears(&MAY, true, until, w);\n"),
+    a_leave_without_an_end=("    hears(&MAY, true, until, w)?;\n", "    hears(&MAY, false, until, w)?;\n"),
+    a_late_leave=("pub const LEAVE: u64 = 18 * SECOND;", "pub const LEAVE: u64 = 19 * SECOND;"),
+    an_early_end_of_the_wait=("pub const LEAVE: u64 = 18 * SECOND;", "pub const LEAVE: u64 = 17 * SECOND;"),
+    the_end_is_wanted_at_once=("hears(&THERE, false, &mut until, w)?;", "hears(&THERE, true, &mut until, w)?;"),
+    the_system_is_not_tried=("    if e != READ_ONLY {\n", "    if false {\n"),
+    any_size=("if has != Some(wanted) {", "if has.is_none() {"),
+    not_read_before=("            compare(list, p, k, read, until, w)?;\n", ""),
+    read_before_as_if_it_were_old=("compare(list, p, k, read, until, w)?;", "compare(list, p, k.min(2), read, until, w)?;"),
+    not_read_behind=("        everything(list, list.n, read, &mut until, w)?;\n", ""),
+    no_flush=("        let n = w.settle();\n", "        let n = 0;\n"),
+    a_flush_that_failed=("        if n != 0 {\n            void!(w, \"the flush", "        if n < -9 {\n            void!(w, \"the flush"),
+    a_warden_that_has_ended=("    if !matches!(w.look(), Seen::Runs) {\n", "    if false {\n"),
+    a_server_that_has_ended=("    if !w.quiet() {\n", "    if false {\n"),
+    an_answer_of_nothing=("if n <= 0 || n as usize > want", "if n < -1 || n as usize > want"),
+    it_goes_on_behind_an_error=("                No::Failed(n) => void!(w,", "                No::Failed(-5) => {}\n                No::Failed(n) => void!(w,"),
+    nothing_was_written_it_says=("            *far = Far::Under(k);\n", ""),
+    one_more_was_answered=("*far = Far::Answered(k + 1);", "*far = Far::Answered(k + 2);"),
+    the_last_was_not_answered=("        if way.write > k {\n            *far = Far::Answered(k + 1);\n        }\n", ""),
+    the_same_salt_twice=("(plain && new != card.salt)", "plain"),
+    any_digits=("(plain && new != card.salt)", "(new != card.salt)"),
+)
+# Of the tool: what the judge has to find, and what the maker has to lay.
+JUDGE = dict(
+    the_rest_is_not_compared=("if not same(at, length, read(at, length)):", "if False:"),
+    the_rest_ends_early=("for t in [*touched, size]:", "for t in touched:"),
+    a_strange_sector_is_one=("if foreign or strange:", "if foreign:"),
+    the_last_state_only=("next((k for k, b in reversed(row) if b == got), None)", "row[-1][0]"),
+    later_ones_are_not_told=("    if late:\n", "    if False:\n"),
+    another_list=("(511, 2), (7 * SECTOR", "(511, 3), (7 * SECTOR"),
+    nothing_beside=("BESIDE, PIECE = 8,", "BESIDE, PIECE = 7,"),
+)
+
+
+def load(path: pathlib.Path):
+    spec = importlib.util.spec_from_file_location(path.stem.replace("-", "_"), path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def run(exe: pathlib.Path, cards: pathlib.Path) -> tuple[int, str]:
+    try:
+        ran = subprocess.run(["/bin/sh", "-c", 'ulimit -t 120; exec "$0" write:: --test-threads=2', str(exe)], text=True, capture_output=True, timeout=hostc.PATIENCE, env={**os.environ, "CARDS": str(cards)})
+    except subprocess.TimeoutExpired:
+        return -1, "it does not end"
+    exe.with_suffix(".txt").write_text(ran.stdout + ran.stderr)
+    good = re.search(r"test result: ok\. (\d+) passed; 0 failed", ran.stdout)
+    if ran.returncode == 0 and good:
+        return int(good[1]), ""
+    return -1, " ".join(re.findall(r"^test write::tests::(\w+) \.\.\. FAILED$", ran.stdout, re.M)) or f"rc {ran.returncode}"
+
+
+def rustc(src: pathlib.Path, exe: pathlib.Path) -> str:
+    made = subprocess.run(["rustc", "--edition", "2021", "-O", "-Awarnings", "-Cdebug-assertions=on", "--test", str(src / "lib.rs"), "-o", str(exe)], text=True, capture_output=True)
+    return made.stderr[:3000] if made.returncode else ""
+
+
+def made(tool, cards: pathlib.Path) -> None:
+    """One card, and a copy of it for each start. They are all holes but for some MB."""
+    cards.mkdir()
+    tool.make(cards / "before", cards / "line", 0x0123456789ABCDEF, 0xFEDCBA9876543210, 1024, None, 8, 8)
+    for stop in STOPS:
+        subprocess.run(["cp", *(["-c"] if sys.platform == "darwin" else ["--sparse=always"]), str(cards / "before"), str(cards / stop)], check=True)
+    (cards / "stops").write_text(" ".join(STOPS))
+
+
+def judged(tool, cards: pathlib.Path) -> str:
+    """What the judge gets wrong of what the starts have left, or nothing."""
+    line, size = (cards / "line").read_bytes(), (cards / "before").stat().st_size
+    new, salt, _, n = tool.told(line)
+    begin, listed = size - n * tool.SECTOR, tool.writes(new, n)
+    # What each call has to write: the program's own pieces.
+    calls = [k for k, (_, length) in enumerate(listed) for _ in range(0, length, 128 * 1024)]
+    bad = []
+
+    def look(name: str, spoil=()):
+        with (cards / "before").open("rb") as a, (cards / name).open("rb") as b:
+            def read(at, length):
+                b.seek(at)
+                got = bytearray(b.read(length))
+                for where, value in spoil:
+                    for i, x in enumerate(value):
+                        if at <= where + i < at + length:
+                            got[where + i - at] = x
+                return bytes(got)
+
+            def same(at, length, got):
+                a.seek(at)
+                return a.read(length) == got
+            return tool.judge(read, size, begin, line, same)
+
+    good, said = look("right")
+    if not good or said != [f"all {len(listed)} writes are there, and nothing else has changed"]:
+        bad.append(f"right: {said}")
+    for stop in STOPS[1:]:
+        call, does = int(stop.strip("+")), stop.endswith("+")
+        k = calls[call - 1]
+        good, said = look(stop)
+        told = (cards / f"{stop}.said").read_text()
+        # A write of one call that failed and got there is there whole.
+        whole = k + 1 if does and calls.count(k) == 1 else k
+        if good or not said[0].startswith("no write is there whole" if whole == 0 else f"writes 1 to {whole} are there") or any("LATER" in s for s in said) or len(said) != 2:
+            bad.append(f"{stop}: {said}")
+        if f" {k} write(s) were answered, and the next one was asked for" not in told:
+            bad.append(f"{stop}: the program and the tool do not count alike")
+    pool = lambda s: begin + s * tool.SECTOR                                   # noqa: E731
+    old = lambda s: tool.reads.sector(salt, 3, s)                              # noqa: E731
+    free = next(s for s in range(9000, n) if s not in set(tool.prepared(new, n)))
+    for name, where, value, want in (
+            ("the table", 0, b"x", "no write goes there"),
+            ("the first partition", 5 * tool.MIB, b"x", "no write goes there"),
+            ("the second", begin - tool.SECTOR * 4, b"x", "no write goes there"),
+            ("a hole in the third", pool(free), b"x", "no write goes there"),
+            ("behind the last place", size - tool.SECTOR * 9, b"\0", "no write goes there"),
+            ("beside a place", pool(8 + 8), b"\0\0\0", "no write goes there" if 16 not in tool.states(salt, new, n) else "neither old nor new"),
+            ("one byte of a place", pool(2060) + 7, b"\0\0", "neither old nor new"),
+            ("the card's last byte", size - 2, b"\0\0", "neither old nor new"),
+            ("a place that is old again", pool(2060), old(2060), "writes 1 to 2 are there"),
+            ("two in one", pool(2060), old(2060) + old(2061), "of write 3 there are")):
+        good, said = look("right", [(where, value)])
+        if good or not any(want in s for s in said):
+            bad.append(f"{name}: {said}")
+    good, said = look("right", [(pool(2060), old(2060))])
+    if not any("AND OF LATER ONES" in s for s in said):
+        bad.append(f"a hole among the writes: {said}")
+    # The old bytes are where they have to be, and no more.
+    laid = {s for at, length in listed for s in range(max(0, at // 512 - 8), min(n, (at + length + 511) // 512 + 8))}
+    with (cards / "before").open("rb") as f:
+        for s in sorted(laid | {free}):
+            f.seek(pool(s))
+            if f.read(512) != (old(s) if s in laid else bytes(512)):
+                bad.append(f"sector {s} is not prepared")
+                break
+    return "; ".join(bad)
+
+
+def main() -> int:
+    logs, mutants = hostc.arguments(__doc__, "rustc")
+    text, tool = (SOURCE / "write.rs").read_text(), MAKER.read_text()
+    for source, faults in ((text, FAULTS), (tool, JUDGE)):
+        if lost := [n for n, f in faults.items() if any(source.count(old) != 1 for old in f[::2])]:
+            print(f"FAIL: these faults do not find their text once: {lost}")
+            return 1
+    cards = logs / "cards"
+    made(load(MAKER), cards)
+    if why := rustc(SOURCE, logs / "board-write"):
+        print(f"FAIL: it does not compile\n{why}")
+        return 1
+    passed, red = run(logs / "board-write", cards)
+    if passed != TESTS:
+        print(f"FAIL board-write: {red or f'{passed} tests ran, and {TESTS} are here'}\n{(logs / 'board-write.txt').read_text()[-3000:]}")
+        return 1
+    if why := judged(load(MAKER), cards):
+        print(f"FAIL board-write-card: {why}")
+        return 1
+
+    def planted(source: str, fault) -> str:
+        for old, new in zip(fault[::2], fault[1::2]):
+            source = source.replace(old, new)
+        return source
+
+    def plant(name: str) -> str:
+        there = logs / name
+        if name in JUDGE:
+            there.mkdir()
+            shutil.copy(READS, there)
+            (there / MAKER.name).write_text(planted(tool, JUDGE[name]))
+            try:
+                # Of the cards that the good program left, or of cards that this maker makes.
+                wrong = judged(load(there / MAKER.name), cards)
+                if not wrong:
+                    made(load(there / MAKER.name), there / "cards")
+                    wrong = run(logs / "board-write", there / "cards")[1]
+                return wrong
+            finally:
+                shutil.rmtree(there / "cards", ignore_errors=True)
+        shutil.copytree(SOURCE, there)
+        (there / "write.rs").write_text(planted(text, FAULTS[name]))
+        if why := rustc(there, logs / f"{name}.exe"):
+            sys.exit(f"FAIL: {name} does not compile\n{why}")
+        made(load(MAKER), there / "cards")
+        try:
+            return run(logs / f"{name}.exe", there / "cards")[1] or judged(load(MAKER), there / "cards")
+        finally:
+            shutil.rmtree(there / "cards")
+
+    unseen, every = [], [*FAULTS, *JUDGE]
+    if mutants:
+        with concurrent.futures.ThreadPoolExecutor(min(3, os.cpu_count() or 1)) as pool:
+            for name, seen in zip(every, pool.map(plant, every)):
+                print(f"{'seen' if seen else 'NOT SEEN'} {name}: {seen[:200]}", flush=True)
+                if not seen:
+                    unseen.append(name)
+    if unseen:
+        print(f"FAIL: {len(unseen)} of {len(every)} faults are not seen: {unseen}")
+        return 1
+    print(f"PASS: {passed} tests" + (f", {len(every)} faults seen" if mutants else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

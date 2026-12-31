@@ -16,12 +16,18 @@ code:
   - usr/board-read/src/main.rs
   - usr/board-read/src/lib.rs
   - usr/board-read/src/tests.rs
+  - usr/board-read/src/machine.rs
+  - usr/board-read/src/write.rs
+  - usr/board-read/src/write/tests.rs
+  - usr/board-read/src/board-write.rs
   - usr/lib/vcmail/src/lib.rs
   - usr/lib/vcmail/src/tests.rs
   - tools/test-board-owner.py
   - tools/test-board-first.py
   - tools/test-board-read.py
   - tools/board-read-card.py
+  - tools/test-board-write.py
+  - tools/board-write-card.py
   - tools/test-mailbox.py
 audit: hard
 guarded-by: [inv-i34, inv-i15]
@@ -29,7 +35,7 @@ validated-by: [prose]
 locks: []
 hazards: []
 abis: []
-design: ["docs/BOARD-STORAGE-DESIGN.md section 11"]
+design: ["docs/BOARD-STORAGE-DESIGN.md sections 11 and 13"]
 created: 2026-12-28
 updated: 2026-12-31
 ---
@@ -110,6 +116,12 @@ that shows 0, an earlier time or the same time twice voids the run, whatever it 
 `tools/board-read-card.py` makes the card's image and the line for `/board-read.card` in the RAM image (a salt and the two sizes). It has the pattern and the list of
 places for itself, writes those sectors alone, and never opens a device. It makes both files or none, and opens neither by name a second time. The two lists are compared by the test. An image that is smaller than the card leaves
 the highest bits of the address untried, and only its `--mib` says so.
+
+**The one that writes** (`board-write`, the crate's second program; [[dec-2026-12-31-a-write-without-a-pool-first]], BOARD-STORAGE-DESIGN 13; in work, no archive has it yet). It shares the reader's half of the machine (`machine.rs`), its clock and its end. `write::List` is every write in its order, 104 on the
+card of the unit; `List::sector(s, k)` is what a sector holds behind the first k of them, made anew each time from two salts, so nothing has to be kept. All that is written goes through `Way::put`, which takes the next piece alone: number, place, length and every byte. It is asked for five wrong ones and one right one over a
+sink that counts, before the card is touched for more than reading. Before each write its place is read and compared, so one before it that did nothing is seen. Every request is followed by three looks: the clock, the Warden, and the pipe that ends with the card's server.
+The leave to write: the old bytes read whole and for 30 s, `health` ([[sub-cardfs]]) without a flaw on four lines at 25 or 50 MHz at most, then one `?` to the Warden and its `WRITE` with the end behind it within 18 s. The verdict has three forms: given back, nothing written, ended early with the number of writes that were answered.
+`tools/board-write-card.py` lays the old bytes and judges two images of a card, from before and behind the start, with a list of its own; `tools/test-board-write.py` has the program write to the tool's images and the tool judge what is left.
 
 Both programs write a line to the console in one call. They made one call for each piece of the format string once, and in the first start with a card that was taken out
 (`pulled`, 2026-12-29) the server's line landed in the middle of the reader's: `answer cardfs: the card is gone`, and `-5.` on a line of its own.
