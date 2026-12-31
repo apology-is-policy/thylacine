@@ -7,14 +7,18 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use emc1::SIZE;
 use libdriver::driver::Clock;
+use libdriver::supervise::READY_WAIT_MS;
 use libthyla_rs::service_worker::{Control, ServiceWorker};
 use libthyla_rs::{t_close, t_open, t_poll, t_putstr, t_read, t_write, time, TPollFd, T_OREAD, T_POLLIN, T_WALK_OPEN_FROM_ROOT};
 
-use crate::{Event, Task, World};
+use crate::{Event, Task, World, SECOND, SETTLE};
 
 /// More than an owner ever has on its stack.
 pub const DEEP: usize = 32 * 1024;
 const RECORD: i64 = 3;
+/// So long the Warden waits for the word, from before this program is there. The two answers that it rests on have to fit, however slow the firmware is,
+/// and a second for the start: else a slow board would be a refused one.
+const _: () = assert!(2 * vcmail::LONGEST + SETTLE + SECOND < READY_WAIT_MS * 1_000_000);
 
 struct Text {
     bytes: [u8; 240],

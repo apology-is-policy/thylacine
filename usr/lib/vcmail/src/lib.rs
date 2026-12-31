@@ -29,6 +29,8 @@ const MS: u64 = 1_000_000;
 /// nothing. The same goes for the room.
 const ANSWER: u64 = 3_000 * MS;
 const ROOM: u64 = 100 * MS;
+/// So a question takes no longer than this, for whoever has a time of its own to keep.
+pub const LONGEST: u64 = ROOM + ANSWER;
 /// More than a mailbox of the chip holds.
 const LEFT_OVER: u32 = 64;
 
