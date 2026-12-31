@@ -101,13 +101,13 @@ disk digest before and after the run, and again at `3476b4ca3`, with an input cl
   read, asks once more by a read that has to give 0, writes the voted sentence in one call and ends. A byte, an error or a descriptor that is no pipe is a line in the log and never the sentence. The sentence is `card_notice::WORDS`.
 - **It ends when the card is gone** (`End::Gone`): the answer to whoever asked, why, the last line, and an exit with an error.
 - **It ends in order when the client has let go of its files and closes** (`End::Closed`), also behind an answer that cannot be written any more. The kernel sends the Tclunk of a file that is closed without waiting for the
-  Rclunk, and may take the line down at once. On the first real board that read its card (2026-12-31) the line was faster than the server, which called it a fault, and the comparison was void.
+  Rclunk, and may take the line down at once. The first real board that read its card (2026-12-31) ended behind its last comparison with "the client does not take its answer", and the comparison was void: consistent with a line that was down before the last answers, which the server called a fault. The film does not show which answer it was.
   So a clunk of the kernel's length that was done, and whose answer cannot be written because the line is down (`Line::says`: a poll with the hang-up and the error, for a write that fails has no error of its own for this), is no fault. From there on only more of
   them may come, then the end on the border of a message. Any other answer that cannot be written is `End::Broken`: a read's, a write's, a refused clunk's, or any on a line that is there and takes nothing. What is asked behind the close is not done. An answer that the line took counts as given, also if nobody read it.
   A client that goes with a file open ends the server with a fault (`Server::in_use`): the kernel hangs up in the same way on a session that it has given up, and builds no Tclunk for it.
   A broken end says why, in a line that has its own place, and then the last line, how the card fared, as an orderly end does.
   In a guest (QEMU's Raspberry Pi 4, 2026-12-31) a server that waits before its first Rclunk behind the data until the line is hung up loses that race every time: the one of 46904bb62 ends with the board's sentences, this one in order.
-  No guest of ours shows it without such a hook, for there the server is faster than the close.
+  No guest of ours has ended like that without such a hook. Whether each of them was faster than the close, or only never failed a send, was not measured.
 
 ## Mechanism
 
