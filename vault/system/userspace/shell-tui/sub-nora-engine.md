@@ -6,6 +6,7 @@ parent: moc-userspace-shell-tui
 code:
   - usr/nora/src/lib.rs
   - usr/nora/src/text.rs
+  - usr/nora/src/cells.rs
   - usr/nora/src/editor.rs
   - usr/nora/src/wrap.rs
 audit: light
@@ -16,7 +17,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-03
-updated: 2026-12-24
+updated: 2026-12-31
 area: userspace
 ---
 ## Purpose
@@ -97,29 +98,76 @@ where `0` counts as a digit only mid-count (bare `0` is the move-home motion),
 the accumulation is `saturating_mul(10).saturating_add(d)` and additionally
 `min(COUNT_MAX)`, and the running value echoes to the status line.
 
+**`a` stays on its line.** It types behind the letter at the cursor; at a line's end there is none,
+and on an empty line neither, so the cursor stays. It was a step to the right until 2026-12-31, which
+goes over a line's end, and typed into the next line.
+
 **The pending-prefix machine handles every two-key sequence** with one
 `Option<Pending>`: a find-char target (`f`/`F`/`t`/`T`), the match/text-object
 selector (`m` then `i`/`a`/`m`), the Helix goto prefix (`gg`/`ge`/`gd`), and the
 bracket motions (`]d`/`[d`). It is `take`n at the top of `handle_key`, so a
 prefix is always consumed by exactly the next key.
 
-**Multi-cursor edits apply then shift, and that ordering is the correctness
-pivot** — the file says so. Each caret's edit is applied in ascending order and
-every *later* caret is then shifted to stay valid against the mutation just made:
-`shift_after` for an insert/newline/backspace, `shift_after_delete` for a range
-delete. `delete_all_carets` shifts anchor and head *independently*, with the
+**An edit at every caret goes from the first to the last, and carries one displacement along.**
+The text behind an edit is what it was, so what stood at the last caret before the round (`was`)
+and where it stands now (`is`) say where the next one has gone: along the same line by the
+difference of the columns, on a lower line by that of the lines (`multi_apply`). That holds for a
+letter, a new line, a Backspace, and a Backspace at a line's start, which joins two lines. A second
+pass, from the last to the first, puts right what an edit did to a caret above it: where two stand
+at one place (`c` on matches that touch) the second Backspace takes what stood before the first,
+and a mark joins the letter the first stands behind. Until 2026-12-31 a join moved no other caret,
+so that what was typed next went into the wrong lines, and two carets at one place came apart. A
+test compares random edits with a text that holds its carets as letters of its own. A round is
+linear in the carets. For a range delete every later caret is shifted by `shift_after_delete`:
+`delete_all_carets` shifts anchor and head *independently*, with the
 reason recorded — collapsing both to the head would destroy a multi-char
 selection's range. The arithmetic is underflow-safe by construction: every
 subtraction sits behind a guard that establishes its operand ordering.
 
 **Soft wrap is a shared coordinate system, not a rendering trick.** `wrap.rs`
-holds the visual-line math — a logical line of L chars occupies `ceil(L/tw)`
-visual rows, a blank line occupies one — and both the scroll anchor
+holds the visual-line math — a line occupies the visual rows that `cells::rows` cuts it
+into, which for plain letters is `ceil(L/tw)`, and a blank line occupies one — and both the scroll anchor
 (`Editor::scroll_to`) and the renderer walk it through the same helpers. Keeping
 them in one module is what keeps scroll and render agreeing on the geometry; a
-disagreement would desync the on-screen cursor. Vertical movement is wrap-aware
+disagreement would desync the on-screen cursor. The anchor can be older than the line it
+points into (the line was cut, or the window is wider), so `scroll_to` first takes it back
+to a row that the line still has. Vertical movement is wrap-aware
 at key time, before the next render, which is why the editor caches the viewport
 width from the last `scroll_to`.
+
+**The text counts characters, the screen counts cells, and `cells.rs` is the one place where
+they meet.** A wide letter has two cells, a mark none, for it is drawn over the letter before it;
+a control character is one blank, and so is a mark with no letter before it. `letters` walks a
+line by letters with their marks, `before` gives the cells before a column, `at` the column that
+is drawn over a cell, `rows` the rows at a width, on which a wide letter is never parted. `rows`
+is an iterator, and a row costs its own letters, whatever stands before it; in a line of ASCII
+the `n`-th row is found by arithmetic. `wrap::place` answers for both halves of a cursor's
+position in one walk (the sub-row, and the cells before it there), and `back_n` and `between` count
+visual rows with one measurement of each line they pass. `down` and `up` take the cursor over
+visual rows: each is a step of its own onto the letter under the last one (`Row::over`), so that
+`4j` ends where four single `j` do, with wrap as without, and a line is still walked once. A text
+of another program
+(a hover, a completion's detail, the debugger's console) goes through `untabbed` first: a tab in
+it is room, where a tab of the buffer is one character and one blank. Where such a text has one row,
+in the status bar, `one_line` makes each run of line breaks and tabs one blank.
+Positions stay character columns, for the language server and the debugger count so; the
+horizontal scroll (`left`), the wrap and the vertical moves ask for cells, so Up and Down go
+straight on the screen. Until 2026-12-31 all of it counted one cell for each character, and
+behind a wide letter or a joined accent the cursor stood beside what it edited. A test compares
+random lines, cut and scrolled, with what `vt` makes of them.
+
+**The cursor stands on letters.** `set_cursor` takes a mark's column for its letter's, Left and
+Right go over a letter with its marks (`textnav`'s groups), and `x`, Backspace and every range
+take it whole (`TextBuffer::whole`), so no edit leaves an accent behind for the letter before. Where an edit
+puts text before marks that a line began with, they join it, and `settle` takes the cursor behind
+them; `delete_line` goes through `set_cursor`. A search back that stops short (`T`) stops behind
+the marks of the letter it found.
+
+**An edit takes what is lit, and a completion what was typed.** `s` selects by `find_letters`:
+each match widened to all of its letters, and matches that share a letter made one, so that
+several carets never delete the same letter twice. `accept_completion` uses `take_back`, which
+deletes exactly as many characters as the prefix had: Backspace would take a letter with its
+marks for each of them, and so letters that nobody had typed.
 
 **Multiple buffers park and restore through one pair of functions.** The *active*
 buffer lives in the `Editor`'s own fields, so every per-mode handler is unchanged
@@ -215,9 +263,14 @@ roughly `UNDO_CAP * file_size` — 64 full copies. The cap exists for that reaso
 and is tested.
 
 `char_len` is `chars().count()` — O(line) per call, and it is called on most
-motions. `find_all` is O(buffer) and runs on each `s` prompt commit. Neither has
-been a problem at the file sizes nora opens, and both are the honest cost of the
+motions. `find_all` is O(buffer) and runs on each `s` prompt commit. Both are the cost of the
 char-addressed contract; an index would be the optimization.
+
+With soft wrap a frame walks the line under the cursor a few times, however many of its rows are
+in view, and a page key walks it a few times more. Measured 2026-12-31 on the development Mac, on
+a screen of 100 by 40 with the cursor at the end of one line of 1 MB: 0.5 ms a frame for ASCII, 51
+for Czech and 34 for Chinese text. A test counts the characters that a frame walks (`WALKED`),
+because a time says little on a shared machine.
 
 The count prefix is bounded twice over (saturating arithmetic, then a cap), so
 `999999999d` cannot spin.
@@ -271,8 +324,7 @@ The count prefix is bounded twice over (saturating arithmetic, then a cap), so
 
 - **Tab renders as a single space.** A tab is one character in the buffer and
   round-trips to disk unchanged; expanding to a tabstop is the view's decision
-  and is not made. Insert-mode Tab inserts four spaces so new content stays
-  one-cell-per-char.
+  and is not made. Insert-mode Tab inserts four spaces.
 - **The local register and the shared clipboard are separate.** Plain `y` and `p`
   use the register and never touch the clipboard. `Space y` and `Space p`, from the
   which-key menu over Normal or over a selection, raise a `ClipboardRequest` like any
@@ -287,8 +339,6 @@ The count prefix is bounded twice over (saturating arithmetic, then a cap), so
   no change at all, and it is linear in the text, where `insert_str` is quadratic in
   the length of a line. A paste arriving at a prompt or a picker is not applied.
   `Space N` is previous buffer, since `p` went to the clipboard.
-- **A col-0 line-join does not shift other carets** during a multi-cursor
-  backspace. Documented as rare in a multi-insert and left.
 - **Character indexing is linear.** Every `char_len` / `char_at` walks the line.
 - **`find` and `find_all` are literal and single-line.** No regex, and a pattern
   is never matched across a newline. `find_all` lists matches that do not overlap;

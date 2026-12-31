@@ -17,10 +17,11 @@ static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::Th
 use alloc::format;
 use core::fmt::Write as _;
 use coreutils::color::{self, ColorMode};
-use coreutils::{meta, palette, usage};
+use coreutils::{meta, palette, ui, usage};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs;
-use libthyla_rs::{eprintln, io};
+use coreutils::complain;
+use libthyla_rs::io;
 
 const USAGE: &str = "\
 usage: qid [--color[=WHEN]] PATH...
@@ -112,7 +113,7 @@ fn run(args: Args) -> i64 {
                     meta::qid_full(&m),
                     color::reset(on),
                     color::col(color, on),
-                    path,
+                    ui::listed(path, on),
                     color::reset(on)
                 );
             }
@@ -126,11 +127,11 @@ fn run(args: Args) -> i64 {
                         "graft",
                         color::reset(on),
                         color::col(palette::VIOLET, on),
-                        path,
+                        ui::listed(path, on),
                         color::reset(on)
                     );
                 } else {
-                    eprintln!("qid: {}: no such path", path);
+                    complain!("qid: {}: no such path", path);
                     status = 1;
                 }
             }

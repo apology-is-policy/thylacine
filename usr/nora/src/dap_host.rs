@@ -52,6 +52,7 @@ use parley::dap;
 use parley::dapc::{self, Action, StackFrame};
 use parley::transport::{Mux, Ready, Server, Tag};
 
+use nora::cells;
 use nora::debug::{DebugView, GoroutineRow, StackRow};
 use nora::editor::{DapRequest, Editor};
 use nora::vartree::{self, VarNode};
@@ -941,7 +942,7 @@ impl Dap {
     /// Append a line to the bounded console scrollback (oldest lines drop past
     /// `CONSOLE_MAX`).
     fn console_push(&mut self, line: String) {
-        self.console.push(line);
+        self.console.push(cells::untabbed(&line));
         if self.console.len() > CONSOLE_MAX {
             let drop = self.console.len() - CONSOLE_MAX;
             self.console.drain(0..drop);

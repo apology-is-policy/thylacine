@@ -8,7 +8,7 @@
 //! end for the peer. It writes with `try_write` once POLLOUT says there is room, and
 //! keeps one chunk in flight per direction.
 
-use libthyla_rs::eprintln;
+use crate::complain;
 use libthyla_rs::err::{Error, Result};
 use libthyla_rs::fs::OpenOptions;
 use libthyla_rs::io::{self, Read, Write};
@@ -56,12 +56,12 @@ fn lost(wrote: Result<()>, owed: bool, prog: &str) -> Option<i64> {
     match wrote {
         Ok(()) => None,
         Err(Error::BrokenPipe) if owed => {
-            eprintln!("{}: the reader left before all input was sent", prog);
+            complain!("{}: the reader left before all input was sent", prog);
             Some(1)
         }
         Err(Error::BrokenPipe) => Some(0),
         Err(e) => {
-            eprintln!("{}: write error: {}", prog, e);
+            complain!("{}: write error: {}", prog, e);
             Some(1)
         }
     }
@@ -80,7 +80,7 @@ pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
     let ready = match stream.ready_fd() {
         Ok(r) => r,
         Err(_) => {
-            eprintln!("{}: cannot open the readiness fd", prog);
+            complain!("{}: cannot open the readiness fd", prog);
             return 1;
         }
     };
@@ -117,7 +117,7 @@ pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
         let results = match ps.poll(PollTimeout::Block) {
             Ok(r) => r,
             Err(_) => {
-                eprintln!("{}: poll failed", prog);
+                complain!("{}: poll failed", prog);
                 return 1;
             }
         };
@@ -163,7 +163,7 @@ pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
                 Err(_) => {
                     // Said already by a write that it refused.
                     if !failed {
-                        eprintln!("{}: the connection broke off", prog);
+                        complain!("{}: the connection broke off", prog);
                     }
                     return close_stdout(prog, 1);
                 }
@@ -188,7 +188,7 @@ pub fn stdio_pump(stream: &mut TcpStream, prog: &str) -> i64 {
                     }
                 }
                 Err(_) => {
-                    eprintln!("{}: connection write failed", prog);
+                    complain!("{}: connection write failed", prog);
                     failed = true;
                     stdin_open = false;
                     o_len = 0;
@@ -256,14 +256,14 @@ pub fn splice(a: &mut TcpStream, b: &mut TcpStream, prog: &str) -> i64 {
     let a_ready = match a.ready_fd() {
         Ok(r) => r,
         Err(_) => {
-            eprintln!("{}: cannot open the readiness fd", prog);
+            complain!("{}: cannot open the readiness fd", prog);
             return 1;
         }
     };
     let b_ready = match b.ready_fd() {
         Ok(r) => r,
         Err(_) => {
-            eprintln!("{}: cannot open the readiness fd", prog);
+            complain!("{}: cannot open the readiness fd", prog);
             return 1;
         }
     };
@@ -282,7 +282,7 @@ pub fn splice(a: &mut TcpStream, b: &mut TcpStream, prog: &str) -> i64 {
         if a2b.failed || b2a.failed {
             let left = STALL.saturating_sub(moved.elapsed());
             if left.is_zero() {
-                eprintln!("{}: one side is gone and the other takes nothing", prog);
+                complain!("{}: one side is gone and the other takes nothing", prog);
                 return 1;
             }
             wait = PollTimeout::Millis(left.as_millis() as u32 + 1);
@@ -329,7 +329,7 @@ pub fn splice(a: &mut TcpStream, b: &mut TcpStream, prog: &str) -> i64 {
         let results = match ps.poll(wait) {
             Ok(r) => r,
             Err(_) => {
-                eprintln!("{}: poll failed", prog);
+                complain!("{}: poll failed", prog);
                 return 1;
             }
         };
@@ -385,7 +385,7 @@ fn pump_leg(
                 }
             }
             Err(_) => {
-                eprintln!("{}: connection write failed", prog);
+                complain!("{}: connection write failed", prog);
                 wrote = true;
                 leg.fail();
             }
@@ -421,7 +421,7 @@ pub fn udp_pump(sock: &mut UdpSocket, prog: &str) -> i64 {
     let ready = match sock.ready_fd() {
         Ok(r) => r,
         Err(_) => {
-            eprintln!("{}: cannot open the readiness fd", prog);
+            complain!("{}: cannot open the readiness fd", prog);
             return 1;
         }
     };
@@ -452,7 +452,7 @@ pub fn udp_pump(sock: &mut UdpSocket, prog: &str) -> i64 {
         let results = match ps.poll(timeout) {
             Ok(r) => r,
             Err(_) => {
-                eprintln!("{}: poll failed", prog);
+                complain!("{}: poll failed", prog);
                 return 1;
             }
         };
@@ -498,7 +498,7 @@ pub fn udp_pump(sock: &mut UdpSocket, prog: &str) -> i64 {
                 Ok(_) => held = 0,
                 Err(Error::WouldBlock) => {}
                 Err(_) => {
-                    eprintln!("{}: the network refused a datagram", prog);
+                    complain!("{}: the network refused a datagram", prog);
                     return 1;
                 }
             }

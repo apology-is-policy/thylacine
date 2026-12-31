@@ -1245,12 +1245,7 @@ fn render_pipeline_cmd(argvs: &[Vec<String>]) -> String {
         if i > 0 {
             s.push_str(" | ");
         }
-        for (j, a) in argv.iter().enumerate() {
-            if j > 0 {
-                s.push(' ');
-            }
-            s.push_str(a);
-        }
+        s.push_str(&words_shown(argv));
     }
     s
 }
@@ -1735,16 +1730,16 @@ fn not_run_line(why: &str) -> String {
 /// stderr. Args with embedded whitespace are NOT quoted at v1.0
 /// (bash's set -x quoting is a v1.x refinement).
 fn trace_echo(env: &Env, argv: &[String]) {
-    let mut line = String::new();
-    line.push_str("+ ");
-    for (i, a) in argv.iter().enumerate() {
-        if i > 0 {
-            line.push(' ');
-        }
-        line.push_str(a);
-    }
-    line.push('\n');
-    env.emit_err(&line);
+    env.emit_err(&trace_line(argv));
+}
+
+fn trace_line(argv: &[String]) -> String {
+    alloc::format!("+ {}\n", words_shown(argv))
+}
+
+/// The words of a command as they are shown: a pattern can have put a name among them.
+fn words_shown(argv: &[String]) -> String {
+    crate::ansi::shown(&argv.join(" "))
 }
 
 // ---------------------------------------------------------------------
@@ -3373,6 +3368,14 @@ mod tests {
         assert!(long.starts_with("ut: xxx") && long.contains("x...x") && long.ends_with("x: not found\n"));
         assert_eq!(not_run_line(&"y".repeat(NOT_RUN_MAX)).chars().count(), 4 + NOT_RUN_MAX + 1);
         assert_eq!(not_run_line("a\u{1b}[2J\nb\u{9b}1m\t: no"), "ut: a?[2J?b?1m?: no\n");
+    }
+
+    #[test]
+    fn a_name_among_the_words_of_a_command_drives_no_terminal() {
+        let words = |w: &[&str]| w.iter().map(|w| String::from(*w)).collect::<Vec<_>>();
+        let rm = words(&["rm", "a\u{1b}[2Jb", "c\nd", "e\u{301}"]);
+        assert_eq!(trace_line(&rm), "+ rm a?[2Jb c?d e\u{301}\n");
+        assert_eq!(render_pipeline_cmd(&[rm, words(&["wc"])]), "rm a?[2Jb c?d e\u{301} | wc");
     }
 
     #[test]

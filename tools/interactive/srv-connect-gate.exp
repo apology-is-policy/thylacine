@@ -54,7 +54,7 @@ lc_pass "srv-connect-gate: the home proxy (running AS michael) reached the coord
 # bare mountpoint would also print /home/michael. A write that reads back means
 # the 9P session the proxy serves is live end to end.
 lc_send "echo gate-control-bytes > /home/michael/.srv-gate-probe"
-lc_run_expect "cat /home/michael/.srv-gate-probe" "gate-control-bytes"
+lc_run_expect "cat /home/michael/.srv-gate-probe | tr a-z A-Z" "GATE-CONTROL-BYTES"
 lc_send "rm /home/michael/.srv-gate-probe"
 lc_pass "srv-connect-gate: the proxy-served home takes a write and reads it back"
 
@@ -97,9 +97,9 @@ lc_pass "srv-connect-gate: michael's shell is REFUSED on /srv/stratum-fs, on aut
 # would show the system tree; this catches a refusal that failed the syscall but
 # grafted the mount anyway.
 # One call, (command, expected) -- NOT a send plus a run_expect whose arguments
-# read backwards. "0" is unambiguous here because neither the echoed command nor
-# the prompt contains a digit, so the only 0 on the line is wc's answer.
-lc_run_expect "ls /tmp/gate | wc -l" "0"
+# read backwards. A bare "0" stands in the prompt's escape sequences too, so the
+# count comes with a word of its own.
+lc_run_expect "echo entries \$(ls /tmp/gate | wc -l) | tr a-z A-Z" "ENTRIES 0"
 lc_pass "srv-connect-gate: the refused connect left the mountpoint untouched"
 
 lc_quit

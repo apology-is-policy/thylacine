@@ -25,7 +25,7 @@ hazards: []
 abis: []
 design: []
 created: 2026-08-03
-updated: 2026-12-26
+updated: 2026-12-31
 area: userspace
 ---
 ## Purpose
@@ -87,7 +87,9 @@ it, then flushes. The flush collects the changed cells — the back-vs-front dif
 or every cell when a repaint is pending after `clear()`/`resize()` — and walks
 them through `encode::render_cells`, which emits a cursor move only when the pen
 is not already in place and an SGR only when the style changed from the previous
-cell. The whole frame lands in one reused scratch buffer, written to fd 1 in a
+cell. A control character goes out as `?`: a cell can hold a program's name or a language
+server's words, and an escape sequence in one would drive the terminal. The whole frame lands
+in one reused scratch buffer, written to fd 1 in a
 single `write_all`, after which the real cursor is placed (or hidden) and front
 takes back's contents.
 
@@ -190,6 +192,16 @@ every v1.0 layout.
 
 `Buffer` — a `Rect` plus a flat `Vec<Cell>` in row-major order; `Cell` is a char
 plus a `Style`. A pure value with a `diff` yielding the changed positions.
+
+A letter has the cells that the terminal gives it (`vt::char_width`, [[sub-lib-vt]]). A wide
+one has its cell and the one behind it, which holds `REST` (`is_rest`). A mark is folded into
+its letter where one character is the two (`vt::composed`) and is lost otherwise, for a cell of
+the terminal holds one character as well. No half of a letter is ever shown: `set_cell` blanks
+what is left of one that it writes over, and one that has no room for its second half.
+`set_run` writes a text up to a column by that rule, and `set_str` and every widget go through
+it. `render_cells` skips a `REST` and moves the pen by the letter's cells, so a run with a wide
+letter needs one move. A test draws random frames through it into a `Vt` and compares cell by
+cell.
 
 `Style` — truecolor `Color` (`Reset` or `Rgb`) for fg and bg plus an OR-able
 `Attr` bitset. `Rect` — four `u16`s in cell coordinates.
@@ -313,9 +325,9 @@ for 4 KiB, against a handful of reads before).
 
 ## Seams
 
-- **Unicode width is one column per char.** Wide CJK and combining clusters
-  render inconsistently; the buffer stays coherent. Shared with `ut`'s line
-  editor, and the same seam.
+- **A mark that no one character has with its letter is not drawn**, as on our terminal.
+  Until 2026-12-31 a cell was one column for each char: a wide letter or a joined accent put all
+  that stood behind it on the row off by one until the next cursor move.
 - **`LoomSource`.** The `EventSource` trait exists to be implemented a second
   time by a multishot Loom read; v1.0 has one implementation.
 - **The layout solver is greedy and single-axis.** A cassowary-class solver is
@@ -337,7 +349,7 @@ cannot compile, and named kaua specifically as having "unconditional `#![no_std]
 and failing "on both counts". kaua carries `#![cfg_attr(not(test), no_std)]` — from
 its first commit — and an optional libthyla-rs behind a default-on `backend`
 feature, and documents the exact host-test command in its own Cargo.toml.
-Ninety-two tests pass.
+On 2026-12-31 its 123 tests passed there.
 
 **And the correction has since been corrected.** The re-census that established
 the above put the stranded count at 627 — also wrong, because it recorded nora's

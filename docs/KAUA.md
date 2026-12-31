@@ -141,11 +141,12 @@ The heart of immediate-mode rendering, lifted in *architecture* from ratatui:
   *Bonfire* palette is hex; the host terminal under QEMU supports `ESC[38;2;r;g;bm`)
   plus a `Reset`/default variant. No 16/256-color indirection at v1.0 — truecolor
   is the target; an indexed fallback is a documented seam.
-- **`Cell`** — a `grapheme` (a small inline string: one `char` for the common
-  case, a short buffer for wide/combining clusters) + a `Style`. Width-aware: an
-  East-Asian-wide cluster occupies two columns (the trailing column is a marked
-  continuation cell). v1.0 ships a *minimal* width table (ASCII + box-drawing = 1,
-  common CJK ranges = 2, combining = 0); a full `unicode-width` table is a seam.
+- **`Cell`** — one `char` + a `Style`. Width-aware: an East-Asian-wide letter
+  occupies two columns (the trailing column is a marked continuation cell), and a
+  mark is folded into its letter where one character is the two. The table is the
+  terminal's own (`vt::char_width`, `vt::composed`), and a cell holds one character
+  because a cell of the terminal does: what is drawn and what is counted cannot
+  differ. (Designed as a short string for each cell; built so on 2026-12-31.)
 - **`Buffer`** — a `Rect`-sized, row-major `Vec<Cell>` plus the area origin. The
   app draws into it through widgets; it is a *pure value* (testable without any
   terminal).
