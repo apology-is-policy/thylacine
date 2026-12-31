@@ -8024,7 +8024,7 @@ static bool exec_map_vouched(struct Proc *p, const struct Spoor *sp) {
     if (!sp->dev->may_back_exec) return false;
     if (sp->qid.type & QTPOLL)   return false;        // see spoor_backs_mapping
     // A confined Proc runs the program it was given and no other code. What vouches for
-    // a file is a mount, and it has none but those it makes for itself.
+    // a file is a mount, and it can unmount and mount in its namespace as it likes.
     if (proc_confined(p)) return false;
     // THE REFINEMENT. Among Devs that may, a specific mount can still be marked
     // MNOEXEC by whoever composed the namespace.
@@ -10374,8 +10374,8 @@ int sys_mount_for_proc(struct Proc *p, hidx_t source_fd,
     // territory.c::mount handles: idempotency (no-op on duplicate), MREPL
     // (replace existing entry), the cycle, full-table and allocation refusals,
     // and the per-entry spoor_ref. It answers -3 for a cycle, -2 for a full
-    // table and -4 when its entries cannot be allocated; its -1 (a NULL or
-    // corrupt Spoor) cannot arise here.
+    // table, -4 when its entries cannot be allocated and -5 for a point that shows no
+    // mount on itself; its -1 (a NULL or corrupt Spoor) cannot arise here.
     // #844: source is REF-HELD (a borrow); mount() takes its own per-entry
     // ref, so release the borrow after.
     int rc = mount(p->territory, source, mountpoint, flags);
@@ -10383,6 +10383,7 @@ int sys_mount_for_proc(struct Proc *p, hidx_t source_fd,
     if (rc == -3)                                    return -T_E_LOOP;
     if (rc == -2)                                    return -T_E_NOSPC;
     if (rc == -4)                                    return -T_E_NOMEM;
+    if (rc == -5)                                    return -T_E_INVAL;
     return rc == 0 ? 0 : -1;
 }
 
@@ -11848,7 +11849,7 @@ static int sys_spawn_full_argv_with_perms_for_proc(
         const struct spawn_allowance *want_allowance,
         u32 pheno_flags, u32 debug_flags, const char *cwd,
         bool env_set, const char *env_block, u32 env_len,
-        struct MemoryAccount *account, bool root_set, struct Spoor *root,
+        struct MemoryAccount *account, bool root_set, struct Spoor *root, bool root_confined,
         const struct proc_birth_job *job) {
     if (!p)                                            return -1;
     if (!name)                                         return -1;
@@ -11996,7 +11997,7 @@ static int sys_spawn_full_argv_with_perms_for_proc(
         p, fds, fd_count, id && id->set ? id->principal_id : p->principal_id, eff_budget);
     const struct proc_birth birth = {
         .files = &files, .account = account, .held = held, .root_set = root_set, .root = root,
-        .job = job,
+        .confined = root_confined, .job = job,
     };
     int pid = rfork_spawn_under(rf, sys_spawn_full_argv_thunk, sa, cap_mask, &birth);
     if (pid < 0) {
@@ -12036,7 +12037,8 @@ static int sys_spawn_full_argv_with_perms_for_proc(
 // and leaves nothing to reap. `env_set` false: the child keeps rfork's copy. `account`
 // is what the SPAWN_EXT_ACCOUNT tail named, held by the caller across this call;
 // NULL: the spawner's. `root_set` is the SPAWN_EXT_ROOT tail: the child's root is
-// `root`, a directory the caller holds across this call, or NULL for none. `job` is the
+// `root`, a directory the caller holds across this call, or NULL for none; `root_confined`
+// confines a child that has one, and one without is confined in any case. `job` is the
 // SPAWN_EXT_JOB tail, NULL for the spawner's group; its terminal is judged here, by
 // SYS_TTY_SET_FG's rule, and its group when the child is linked. Every other refusal is -1.
 VISIBLE_IF_KERNEL_TESTS
@@ -12051,7 +12053,7 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
         u32 req_budget, u32 pheno_flags, u32 debug_flags,
         const char *cwd, u32 cwd_len, u32 req_threads,
         bool env_set, const char *env_block, u32 env_len,
-        struct MemoryAccount *account, bool root_set, struct Spoor *root,
+        struct MemoryAccount *account, bool root_set, struct Spoor *root, bool root_confined,
         const struct proc_birth_job *job) {
     if (!p)                                             return -1;
     // A child that starts a session is alone in it. Born to lead a group it could not start
@@ -12151,7 +12153,7 @@ int sys_spawn_full_argv_env_for_proc(struct Proc *p,
                                                       landed,
                                                       env_set, env_block, env_len,
                                                       account,
-                                                      root_set, root, job);
+                                                      root_set, root, root_confined, job);
     proc_stage_free(p, cwd_buf, cwd_room);
     return pid;
 }
@@ -12179,7 +12181,7 @@ int sys_spawn_full_argv_cwd_for_proc(struct Proc *p,
                                             req_budget, pheno_flags, debug_flags,
                                             cwd, cwd_len, req_threads,
                                             /*env_set=*/false, NULL, 0u, NULL,
-                                            /*root_set=*/false, NULL, NULL);
+                                            /*root_set=*/false, NULL, false, NULL);
 }
 
 // No cwd tail (the child inherits the spawner's cwd).
@@ -12541,7 +12543,9 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
         if (uaccess_copy_in(&root_ext, tail_va, sizeof(root_ext)) != 0)
             return -(s64)T_E_FAULT;
         if (root_ext.root_flags & ~SPAWN_ROOT_FLAGS_ALL) return -1; // the unknown-bits rule
-        if ((root_ext.root_flags & SPAWN_ROOT_NONE) && root_ext.root_fd != 0)
+        // "None" is confined already, and each state has one form.
+        if ((root_ext.root_flags & SPAWN_ROOT_NONE) &&
+            (root_ext.root_fd != 0 || root_ext.root_flags != SPAWN_ROOT_NONE))
             return -(s64)T_E_INVAL;
     }
 
@@ -12669,6 +12673,7 @@ static s64 sys_spawn_full_argv_handler(u64 req_va) {
         env_set, env.at, env_ext.env_len, // SPAWN_EXT_ENV: false == inherit
         account,                          // SPAWN_EXT_ACCOUNT: NULL == the spawner's
         root_set, root,                   // SPAWN_EXT_ROOT: false == inherit
+        (root_ext.root_flags & SPAWN_ROOT_CONFINED) != 0,
         job_set ? &job : NULL);           // SPAWN_EXT_JOB: NULL == inherit
     if (tty) spoor_clunk(tty);
     if (root) spoor_clunk(root);

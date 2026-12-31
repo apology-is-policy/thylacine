@@ -360,7 +360,7 @@ struct Spoor *spoor_clone(struct Spoor *c) {
     //     attaches it. Inheriting it would double-free the opened members and
     //     misroute readdir of a plain child through the parent's union.
     nc->qid    = c->qid;
-    nc->flag   = c->flag & ~(CWALKONLY | COPEN | CSLOWKNOWN | CSLOW);   // never inherit the per-final-handle markers (see above)
+    nc->flag   = c->flag & ~(CWALKONLY | COPEN | CSLOWKNOWN | CSLOW | CITSELF);   // never inherit the per-final-handle markers (see above)
     nc->mode   = c->mode;
     nc->offset = c->offset;
     nc->aux    = c->aux;
@@ -386,6 +386,7 @@ struct Spoor *spoor_clone(struct Spoor *c) {
 struct Spoor *spoor_lend(struct Spoor *c) {
     struct Spoor *nc = spoor_clone(c);
     if (!nc) return NULL;
+    nc->flag  |= spoor_flag_get(c) & CITSELF;      // it stands where c does
     nc->lender = c->lender ? c->lender : c;
     spoor_ref(nc->lender);
     return nc;

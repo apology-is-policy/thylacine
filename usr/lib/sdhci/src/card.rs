@@ -9,7 +9,7 @@
 //     ended by a CMD12 from here, for the answer to it is all that tells of an error in the middle.
 //
 // Never here: 1.8 V signalling (CMD11), for a card stays in it until its power goes, and the slot's
-// power cannot be cut on every board. A card that somebody else has left there is not taken (`level`).
+// power cannot be cut on every board.
 
 use core::fmt;
 
@@ -51,8 +51,6 @@ pub enum Error {
     NoCard,
     /// A controller or a card that is not driven here.
     Unfit(&'static str),
-    /// Nobody knows that the card's signals are at 3.3 V. `why` ends with what `word` is: the bus modes that the card names, or what the controller or the card said in place of them.
-    Level { why: &'static str, word: u32 },
     /// The controller did not do in time what it was asked.
     Controller(&'static str),
     /// The command ended with these bits in the controller's status.
@@ -70,7 +68,6 @@ impl fmt::Display for Error {
             Error::ReadOnly => f.write_str("a write to what can only be read"),
             Error::NoCard => f.write_str("no card answers"),
             Error::Unfit(why) | Error::Controller(why) => f.write_str(why),
-            Error::Level { why, word } => write!(f, "{why} {word:#x}. The card gets no clock any more. Switch the machine off, take the card out and put it back: a restart is not enough. If it says so again, use another card"),
             Error::Command { index, status } if status & ERRORS == 0 => write!(f, "CMD{index} did not end in time"),
             Error::Command { index, status } => write!(f, "CMD{index} failed, the controller's status is {status:#010x}"),
             Error::Card { index: 13, answer } if answer & CARD_ERRORS == 0 => write!(f, "the card is not ready in time, its answer to CMD13 is {answer:#010x}"),
@@ -179,11 +176,6 @@ const START: u64 = 8_500 * MS;
 /// For each look at the registers behind CMD48, tries and all.
 const LOOK: u64 = 1_200 * MS;
 const TRIES: u32 = 3;
-/// The bus modes (function group 1 of CMD6): the first, which each card has, as it has the bit that stands for "no change"; High Speed;
-/// and SDR50, SDR104 and DDR50, which a card has at 1.8 V alone.
-const FIRST_MODE: u16 = 0x8001;
-const FAST_MODE: u16 = 1 << 1;
-const AT_1V8: u16 = 7 << 2;
 /// Sectors in one command.
 const MOST: usize = 256;
 
@@ -271,8 +263,6 @@ pub struct Card<R: Regs> {
     /// The first write or `settle` that failed.
     lost: Option<Error>,
     held_back: Option<Error>,
-    /// The bus modes that the card has, a bit for each: function group 1 of CMD6. 0 until it has been asked.
-    modes: u16,
     /// Whether the card's cache is on, once it has been looked at.
     cached: Option<bool>,
     /// What the card may say at the end of this request though nothing is wrong. One that looks past its last sector
@@ -311,7 +301,6 @@ impl<R: Regs> Card<R> {
             gone: false,
             lost: None,
             held_back: None,
-            modes: 0,
             cached: None,
             excused: 0,
             first: [0; SECTOR],
@@ -334,37 +323,22 @@ impl<R: Regs> Card<R> {
             Err(e) => return Err(e),
         }
         let mut first = [0; SECTOR];
-        if let Err(e) = c.tried(true, |c| c.read_once(0, &mut first)) {
-            let e = if c.r.now() >= end { c.held_back.unwrap_or(e) } else { e };
-            c.no_clock();
-            return Err(e);
-        }
+        c.tried(true, |c| c.read_once(0, &mut first)).map_err(|e| if c.r.now() >= end { c.held_back.unwrap_or(e) } else { e })?;
         c.first = first;
         (c.over, c.back, c.until) = (u64::MAX, u64::MAX, u64::MAX);
         c.took = 0;
         Ok(c)
     }
 
-    /// One try. If it fails the card has no clock behind it: before the card has said at which voltage it is, nobody knows what that does to it. Only a controller that is
-    /// not driven here, or hangs in its reset, is left as it is.
     fn begin(&mut self, slot: Slot, pace: Pace) -> Result<(), Error> {
         self.controller(slot)?;
-        let taken = self.take(pace);
-        if taken.is_err() {
-            self.no_clock();
-        }
-        taken
-    }
-
-    fn take(&mut self, pace: Pace) -> Result<(), Error> {
         self.identify()?;
-        self.level()?;
         self.clock(25_000_000)?;
         let mut scr = [0u8; 8];
         self.next_is_its_own(self.address)?;
         self.command(51, 0, Answer::Status, Data::In(&mut scr, 8))?;
         if scr[3] & 4 != 0 && self.is_cached()? {
-            return Err(Error::Unfit("the card's own cache is on, and what is written could be lost in it. Switch the machine off, take the card out and put it back: a restart is not enough"));
+            return Err(Error::Unfit("the card's own cache is on, and what is written could be lost in it: the machine has to be switched off and on"));
         }
         if pace == Pace::Best {
             self.widen(scr[1] & 4 != 0)?;
@@ -398,11 +372,6 @@ impl<R: Regs> Card<R> {
     /// The card's clock at the most, in Hz, and over how many lines.
     pub fn pace(&self) -> (u32, u32) {
         (self.hz.1, if self.control & FOUR_LINES != 0 { 4 } else { 1 })
-    }
-
-    /// The bus modes that the card says it has, none of them one of 1.8 V.
-    pub fn modes(&self) -> u16 {
-        self.modes
     }
 
     /// What went wrong when it was taken as fast as it can be, if it is `Careful` for that.
@@ -663,12 +632,12 @@ impl<R: Regs> Card<R> {
         Err(Error::Gone)
     }
 
-    /// The reset leaves nothing of what the one before had set, interrupts included. `hz` is 0 when this begins, in
-    /// a second try as well, so its writes keep their distance.
+    /// The reset leaves nothing of what the one before had set, interrupts included.
     fn controller(&mut self, slot: Slot) -> Result<(), Error> {
         if self.r.get(VERSION) >> 16 & 0xff < 2 {
             return Err(Error::Unfit("the controller is older than version 3 of the standard"));
         }
+        self.hz = (0, 0); // and off from here
         self.put(CLOCK, RESET_ALL);
         self.wait(CLOCK, RESET_ALL, 0, 100 * MS).map_err(|_| Error::Controller("it does not end its reset"))?;
         self.put(CONTROL, POWER_3V3);
@@ -685,20 +654,15 @@ impl<R: Regs> Card<R> {
     fn clock(&mut self, hz: u32) -> Result<(), Error> {
         let half = self.input.halves(hz);
         let bits = TIMEOUT_LONGEST | (half & 0xff) << 8 | (half >> 8) << 6;
-        self.no_clock();
+        let before = self.r.get(CLOCK) & 0x00ff_ffff;
+        self.hz = (0, 0); // it is off now
+        self.put(CLOCK, before & !CLOCK_TO_CARD);
         self.put(CLOCK, bits | CLOCK_RUNS);
         self.wait(CLOCK, CLOCK_STABLE, CLOCK_STABLE, 150 * MS).map_err(|_| Error::Controller("its clock does not settle"))?;
         self.put(CLOCK, bits | CLOCK_RUNS | CLOCK_TO_CARD);
         let divider = (2 * half).max(1);
         self.hz = (self.input.least / divider, self.input.most.div_ceil(divider));
         Ok(())
-    }
-
-    /// Takes the clock from the card. The controller keeps its own.
-    fn no_clock(&mut self) {
-        let before = self.r.get(CLOCK) & 0x00ff_ffff;
-        self.hz = (0, 0); // it is off now
-        self.put(CLOCK, before & !CLOCK_TO_CARD);
     }
 
     /// The same number is another command to a card that did not take this: 42 is its lock then.
@@ -779,32 +743,6 @@ impl<R: Regs> Card<R> {
         self.ready(PROGRAM)
     }
 
-    /// Whether the card names a bus mode that only signals of 1.8 V bear. Whoever had it before may have switched it there, and it stays
-    /// until its power goes, through CMD0 as well. At 3.3 V a card does not name these. This switches nothing. It is asked with the slow
-    /// clock, over one line, before a sector is read. No answer and one that cannot be are not a good one, and `Error::Level` is none that is tried again.
-    fn level(&mut self) -> Result<(), Error> {
-        // Every card that answers CMD8 knows CMD6.
-        let mut now = [0u8; 64];
-        let told = self.command(6, 0x00ff_fff1, Answer::Status, Data::In(&mut now, 64));
-        told.map_err(|e| match e {
-            Error::Command { status: word, .. } => Error::Level { why: "the card did not say at which voltage its signals are, and the controller's status is", word },
-            Error::Card { answer: word, .. } => Error::Level { why: "asked at which voltage its signals are the card says that something is wrong, and its answer is", word },
-            // The question has not gone out, and a second try may ask it.
-            other => other,
-        })?;
-        self.modes = self.same_modes(&now)?;
-        Ok(())
-    }
-
-    /// What an answer to CMD6 says of the bus modes. The same card says the same of itself in one start, also in its second try.
-    fn same_modes(&self, answer: &[u8; 64]) -> Result<u16, Error> {
-        let modes = u16::from_be_bytes([answer[12], answer[13]]);
-        if self.modes != 0 && modes != self.modes {
-            return Err(Error::Level { why: "nobody knows at which voltage the card's signals are, for the bus modes that it names are not those from before but", word: modes as u32 });
-        }
-        modes_in(modes)
-    }
-
     /// Whether the card keeps what is written in a cache of its own. That is off when its power comes, but the slot's power
     /// may not have gone since somebody turned it on, and nobody says that CMD0 turns it off. A card that says that it has
     /// the registers for it, and does not give them, may have it on.
@@ -858,10 +796,11 @@ impl<R: Regs> Card<R> {
             self.put(CONTROL, self.control);
             self.reads_as(&before, "four lines read other bytes than one")?;
         }
-        if self.modes & FAST_MODE != 0 {
-            let mut now = [0u8; 64];
+        // Every card that answers CMD8 knows CMD6.
+        let mut now = [0u8; 64];
+        self.command(6, 0x00ff_fff1, Answer::Status, Data::In(&mut now, 64))?;
+        if now[13] & 2 != 0 {
             self.command(6, 0x80ff_fff1, Answer::Status, Data::In(&mut now, 64))?;
-            self.same_modes(&now)?;
             if now[16] & 0xf == 1 {
                 self.control |= HIGH_SPEED;
                 self.put(CONTROL, self.control);
@@ -1034,17 +973,6 @@ impl<R: Regs> Card<R> {
         if self.hz.0 <= SLOW {
             self.r.pause(APART);
         }
-    }
-}
-
-/// The bus modes that a card names. Only those of a card at 3.3 V are good.
-fn modes_in(modes: u16) -> Result<u16, Error> {
-    if modes & !FAST_MODE == FIRST_MODE {
-        Ok(modes)
-    } else if modes & !FAST_MODE & !AT_1V8 == FIRST_MODE {
-        Err(Error::Level { why: "the card's signals are still at 1.8 V, from whoever had it before: the bus modes that it names are", word: modes as u32 })
-    } else {
-        Err(Error::Level { why: "nobody knows at which voltage the card's signals are, for the bus modes that it names are no answer:", word: modes as u32 })
     }
 }
 

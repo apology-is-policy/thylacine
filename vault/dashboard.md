@@ -43,7 +43,7 @@ Generated — do not edit between the markers (`quaestor render`).
 | [[arc-vivarium]] | active | 2 |
 | [[arc-weft]] | active | 4 |
 
-## Open seams: 66
+## Open seams: 65
 
 - [[seam-242-selftest-nonfatal]] (sub-netd-nic)
 - [[seam-350-async-eagain]] (sub-kernel-ninep-client)
@@ -83,7 +83,6 @@ Generated — do not edit between the markers (`quaestor render`).
 - [[seam-legate-member-sweep-race]] (sub-kernel-proc)
 - [[seam-loom-rearm-needs-blocking-enter]] (sub-kernel-loom)
 - [[seam-loom-sqpoll-p3s]] (sub-kernel-loom, sub-kernel-poll)
-- [[seam-mount-graph-unmodeled]] (sub-kernel-territory)
 - [[seam-native-exec-drops-sig-ign]] (sub-kernel-notes, sub-pouch-signal)
 - [[seam-nuname-trust-stamp]] (sub-kernel-syscall-dispatch, sub-kernel-ninep-attach)
 - [[seam-pouch-dirfd]] (sub-pouch-fs)
