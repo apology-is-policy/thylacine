@@ -159,7 +159,8 @@ static bool scene(int parked,void (*gap)(void)) {
 static bool finds(int parked) {
     while(g_nowned<g_pool){int n=g_nowned;own();if(g_nowned==n)return false;}
     t_cpu=2;for(int i=0;i<parked;i++)page_put(g_owned[--g_nowned]);
-    t_cpu=0;if(mag_finds_last(0)!=(parked>0))g_scenes++;
+    static const u32 one[MAX_ORDER+1]={1};
+    t_cpu=0;if(mag_finds_last(one)!=(parked>0))g_scenes++;
     while(g_nowned)give();
     magazines_drain_all();
     return true;

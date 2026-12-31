@@ -434,6 +434,7 @@ void test_phys_a_block_that_cannot_be_made_is_given_up(void) {
     unsigned user_asked, big_asked;
     u32 tries = 0;
     do {
+        block_search_anew_for_test();
         test_pool_leave(capacity_pool_pages());
         g_crumbs_asked = 0;
         user = alloc_user_pages(STOCKED, 0, false);
@@ -476,7 +477,7 @@ void test_phys_idle_memory_goes_for_a_block(void) {
     capacity_reclaim_only_for_test(idle_gives);
     struct page *held = alloc_pages(STOCKED, 0);
     struct page *all = test_hoard(STOCKED);
-    u32 charged = capacity_pool_charged();
+    u32 charged = test_pool_own();
 
     g_idle_block = held;
     g_idle_asked = 0;
@@ -486,11 +487,12 @@ void test_phys_idle_memory_goes_for_a_block(void) {
     unsigned without = g_idle_asked;
     struct page *user = alloc_user_pages(STOCKED, 0, false);
     unsigned user_asked = g_idle_asked;
-    u32 user_charged = capacity_pool_charged() - charged;
+    u32 user_charged = test_pool_own() - charged;
     struct page *more = alloc_user_pages(STOCKED, 0, false);
     unsigned more_asked = g_idle_asked;
-    u32 more_charged = capacity_pool_charged() - charged;
+    u32 more_charged = test_pool_own() - charged;
 
+    block_search_anew_for_test();
     g_idle_block = user;
     struct page *tcb = alloc_user_pages(STOCKED, 0, true);
     bool tcb_given = g_idle_block == NULL;
@@ -781,6 +783,7 @@ void test_phys_a_block_that_came_back_is_had(void) {
     struct page *apart = alloc_pages(0, 0);     // of a block that is then none: the rest of it is free
     struct page *all = test_hoard(STOCKED);
     struct page *none = alloc_pages_reclaiming(STOCKED, 0);
+    block_search_anew_for_test();
     g_idle_block = held;
     struct page *p = alloc_pages_reclaiming(STOCKED, 0);
     const bool given = g_idle_block == NULL;
@@ -795,6 +798,222 @@ void test_phys_a_block_that_came_back_is_had(void) {
     TEST_ASSERT(held && all, "fixture: every block there is");
     TEST_ASSERT(!none, "control: a block out of nothing");
     TEST_ASSERT(given && p, "it is had");
+}
+
+// Behind a search for a block in vain there is none for that size for a while. How often idle memory
+// is asked for when somebody wants such a block at that time, and the block if there is one.
+#define REST_FIRST 100000000ull
+#define REST_MOST  60000000000ull
+#define REST_STEP  16u                  // the word that says until when counts in these
+static struct page *g_sought;
+static unsigned asked_at(unsigned order, u64 now_ns) {
+    block_search_clock_for_test(now_ns);
+    g_crumbs_asked = g_idle_asked = 0;
+    g_sought = alloc_pages_reclaiming(order, 0);
+    return g_crumbs_asked + g_idle_asked;
+}
+static bool none_asked_at(unsigned order, u64 now_ns) { return asked_at(order, now_ns) == 0u && !g_sought; }
+static bool in_vain_at(unsigned order, u64 now_ns)    { return asked_at(order, now_ns) != 0u && !g_sought; }
+
+// phys.a_search_in_vain_rests: 100 ms, and behind each further one twice as long, a minute at most. Nothing
+// is given meanwhile for such a block's room in a full pool either.
+void test_phys_a_search_in_vain_rests(void) {
+    capacity_reclaim_only_for_test(crumbs);
+    struct page *all = test_hoard(STOCKED);
+    const char *bad = !all ? "fixture: no blocks to begin with" : NULL;
+    u64 now = 1000000000ull, rest = REST_FIRST;
+    if (!bad && !in_vain_at(STOCKED, now)) bad = "premise: a search in vain";
+    for (u32 i = 0; i < 13u && !bad; i++) {
+        now += rest;
+        if (!none_asked_at(STOCKED, now - REST_STEP)) bad = "a search before the rest is over";
+        else if (!in_vain_at(STOCKED, now))           bad = "none when the rest is over";
+        rest = 2u * rest < REST_MOST ? 2u * rest : REST_MOST;
+    }
+    unsigned room[2];
+    for (u32 over = 0; over < 2u; over++) {
+        block_search_clock_for_test(over ? now + rest : now + rest - REST_STEP);
+        test_pool_leave(0);
+        g_crumbs_asked = 0;
+        struct page *user = alloc_user_pages(STOCKED, 0, false);
+        room[over] = g_crumbs_asked;
+        (void)test_pool_back_moves();
+        if (user) { free_pages(user, STOCKED); bad = "a block out of nothing"; }
+    }
+    test_hoard_back(all);
+    capacity_reclaim_restore_for_test();
+    TEST_ASSERT(bad == NULL, bad);
+    TEST_ASSERT(room[0] == 0u, "it was asked for the room of a block whose search rests");
+    TEST_ASSERT(room[1] != 0u, "control: when the rest is over it is");
+}
+
+// phys.a_block_that_is_found_ends_the_rest: found by a search. One that is free is had while it rests, and
+// changes nothing.
+void test_phys_a_block_that_is_found_ends_the_rest(void) {
+    capacity_reclaim_only_for_test(idle_gives);
+    struct page *held = alloc_pages(STOCKED, 0), *all = test_hoard(STOCKED);
+    const u64 at = 1000000000ull, then = at + 3u * REST_FIRST;
+    const char *bad = !held || !all ? "fixture: no blocks to begin with" : NULL;
+    if (!bad && !(in_vain_at(STOCKED, at) && in_vain_at(STOCKED, at + REST_FIRST)))
+        bad = "premise: two searches in vain, with nothing idle";
+    if (!bad) {
+        free_pages(held, STOCKED);
+        const unsigned asked = asked_at(STOCKED, then - REST_FIRST);
+        held = g_sought;
+        if (held) free_pages(held, STOCKED);
+        struct page *user = alloc_user_pages(STOCKED, 0, false);
+        if (asked != 0u || !held || !user) bad = "a free block is not had while the search rests";
+        if (user) free_pages(user, STOCKED);
+        held = alloc_pages(STOCKED, KP_NOWAIT);
+        if (bad) {}
+        else if (!none_asked_at(STOCKED, then - REST_STEP)) bad = "a free block ended the rest";
+    }
+    if (!bad) {
+        g_idle_block = held;
+        const unsigned asked = asked_at(STOCKED, then);
+        held = g_sought;
+        if (asked != 1u || !held) bad = "premise: a search that finds one";
+        else if (!in_vain_at(STOCKED, then)) bad = "it rests though the last search found one";
+        else if (!none_asked_at(STOCKED, then + REST_FIRST - REST_STEP)) bad = "no rest behind the next in vain";
+        else if (!in_vain_at(STOCKED, then + REST_FIRST)) bad = "the next rest is not the first again";
+    }
+    if (held) free_pages(held, STOCKED);
+    if (g_idle_block) free_pages(g_idle_block, STOCKED);
+    g_idle_block = NULL;
+    test_hoard_back(all);
+    capacity_reclaim_restore_for_test();
+    TEST_ASSERT(bad == NULL, bad);
+}
+
+// phys.a_rest_is_for_one_size: each has its own, and a single page has none, for whatever is given is one.
+// For a moment the machine has no page at all.
+void test_phys_a_rest_is_for_one_size(void) {
+    capacity_reclaim_only_for_test(crumbs);
+    const u64 at = 1000000000ull;
+    const char *bad;
+    u32 tries = 0;
+    do {
+        bad = NULL;
+        block_search_anew_for_test();
+        struct page *all = test_hoard(0);
+        for (unsigned o = STOCKED + 1u; o-- > 0u && !bad;) {
+            if (!in_vain_at(o, at)) bad = "no search for one size behind another's in vain";
+            else if (o && !none_asked_at(o, at)) bad = "a size without a rest";
+            else if (!o && !in_vain_at(o, at)) bad = "a rest for a single page";
+            if (g_sought) free_pages(g_sought, o);
+        }
+        test_hoard_back(all);
+    } while (bad && g_sought && ++tries < TEST_POOL_TRIES);     // somebody gave a page back meanwhile
+    capacity_reclaim_restore_for_test();
+    TEST_ASSERT(bad == NULL, bad);
+}
+
+// phys.who_search_side_by_side_count_once: a second search runs from its beginning to its end within the
+// first one's only step. Of two in vain the second alone counts, for it was the first to end. Where it
+// has found a block, the first one in vain begins no rest.
+static struct { bool ran; u64 at, then; struct page *had; } g_second;
+static u32 another_searches(u32 want) {
+    if (g_second.ran) return idle_gives(want);
+    g_second.ran = true;
+    (void)asked_at(STOCKED, g_second.at);
+    g_second.had = g_sought;
+    block_search_clock_for_test(g_second.then);
+    return 0;
+}
+static bool two_in_vain_at(u64 at, u64 then) {      // the second at `at`, the first ends at `then`
+    g_second.ran = false;
+    g_second.at = at;
+    g_second.then = then;
+    g_second.had = NULL;
+    (void)asked_at(STOCKED, at);
+    return g_second.ran && !g_sought;
+}
+void test_phys_who_search_side_by_side_count_once(void) {
+    capacity_reclaim_only_for_test(another_searches);
+    struct page *held = alloc_pages(STOCKED, 0), *all = test_hoard(STOCKED);
+    const u64 at = 1000000000ull, then = at + REST_FIRST;
+    const char *bad = !held || !all ? "fixture: no blocks to begin with" : NULL;
+    if (!bad && !(two_in_vain_at(at, at + REST_FIRST / 2u) && !g_second.had)) bad = "premise: two in vain";
+    else if (!bad && !none_asked_at(STOCKED, then - REST_STEP)) bad = "no rest behind two in vain";
+    if (!bad) {
+        g_idle_block = held;
+        const bool two = two_in_vain_at(then, then);
+        held = g_second.had;
+        if (!two)       bad = "the rest behind two in vain is longer than behind one";
+        else if (!held) bad = "premise: the second finds the block";
+        else if (!in_vain_at(STOCKED, then)) bad = "a rest though a search beside it found one";
+    }
+    if (!bad) {                     // the same where none was in vain before
+        block_search_anew_for_test();
+        g_idle_block = held;
+        const bool two = two_in_vain_at(then, then);
+        held = g_second.had;
+        if (!two || !held) bad = "premise: the first is in vain and the second finds the block";
+        else if (!in_vain_at(STOCKED, then)) bad = "the first rest though a search beside it found one";
+    }
+    if (held) free_pages(held, STOCKED);
+    if (g_idle_block) free_pages(g_idle_block, STOCKED);
+    g_idle_block = NULL;
+    test_hoard_back(all);
+    capacity_reclaim_restore_for_test();
+    TEST_ASSERT(bad == NULL, bad);
+}
+
+// phys.a_rest_holds_for_a_gpu_buffer: its room in a full pool is asked for only when its blocks are to be had,
+// each of them, a shorter last one too.
+void test_phys_a_rest_holds_for_a_gpu_buffer(void) {
+    capacity_reclaim_only_for_test(crumbs);
+    struct page *held[2] = { alloc_pages(STOCKED, 0), alloc_pages(STOCKED, 0) }, *all = test_hoard(STOCKED - 1u);
+    const u64 at = 1000000000ull;
+    const char *bad = !held[0] || !held[1] || !all ? "fixture: no blocks to begin with" : NULL;
+    if (!bad && !(in_vain_at(STOCKED, at) && in_vain_at(STOCKED - 1u, at))) bad = "premise: two searches in vain";
+    unsigned room[2][4];            // none, one and both are free, and none when the rest is over
+    test_pool_leave(0);
+    for (u32 i = 0; i < 4u && !bad; i++) {
+        if (i == 1u || i == 2u) { free_pages(held[i - 1u], STOCKED); held[i - 1u] = NULL; }
+        if (i == 3u && !((held[0] = alloc_pages(STOCKED, 0)) && (held[1] = alloc_pages(STOCKED, 0)))) bad = "premise: both back";
+        block_search_clock_for_test(i == 3u ? at + REST_FIRST : at);
+        for (u32 shorter = 0; shorter < 2u && !bad; shorter++) {
+            g_crumbs_asked = 0;
+            struct KObj_DMA *k = kobj_dma_create_gpu_bo(shorter ? SKEIN_BLOCK + SKEIN_BLOCK / 2u : 2u * SKEIN_BLOCK, NULL);
+            room[shorter][i] = g_crumbs_asked;
+            if (k) { kobj_dma_unref(k); bad = "a buffer out of nothing"; }
+        }
+    }
+    (void)test_pool_back_moves();
+    for (u32 i = 0; i < 2u; i++) if (held[i]) free_pages(held[i], STOCKED);
+    test_hoard_back(all);
+    capacity_reclaim_restore_for_test();
+    TEST_ASSERT(bad == NULL, bad);
+    for (u32 s = 0; s < 2u; s++) {
+        TEST_ASSERT(room[s][0] == 0u, "room is made for a buffer whose blocks nobody looks for");
+        TEST_ASSERT(room[s][1] == 0u, "room is made for a buffer that finds one of its two blocks");
+        TEST_ASSERT(room[s][2] != 0u, "control: none is asked for though both blocks are free");
+        TEST_ASSERT(room[s][3] != 0u, "control: none is asked for though the rest is over");
+    }
+}
+
+// phys.a_rest_ends_by_the_timer: with the machine's own clock. None that began behind the rest's end is
+// refused without a search, and none before it searches.
+void test_phys_a_rest_ends_by_the_timer(void) {
+    capacity_reclaim_only_for_test(crumbs);
+    struct page *all = test_hoard(STOCKED);
+    const u64 before = timer_now_ns();
+    const bool vain = in_vain_at(STOCKED, 0);
+    const u64 behind = timer_now_ns();
+    struct test_limit far = test_limit(TEST_YIELD_BUDGET_NS);
+    bool late = false, searched = false;
+    while (vain && !late && !searched && test_limit_left(&far)) {
+        const u64 now = timer_now_ns();
+        searched = asked_at(STOCKED, 0) != 0u;
+        late = !searched && now >= behind + REST_FIRST;
+        sched();
+    }
+    const u64 end = timer_now_ns();
+    test_hoard_back(all);
+    capacity_reclaim_restore_for_test();
+    TEST_ASSERT(all && vain, "premise: a search in vain");
+    TEST_ASSERT(!late && searched, "it rests longer than 100 ms");
+    TEST_ASSERT(end - before >= REST_FIRST, "it rests less than 100 ms");
 }
 
 // phys.a_long_search_offers_the_cpu: who looks for room, or for a block, wipes what each step
