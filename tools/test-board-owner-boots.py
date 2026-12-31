@@ -219,7 +219,7 @@ class Machine:
     def console(self):
         yield 1
         play = self.plays.encode(); trial = self.kind == "trial"
-        self.say((CRASHES if self.kind == "first" else b"") + b"warden: power-key pid=5 up (READY) without a button\r\n" + (b"" if trial else RECORD + b"board-owner: QEMU ONLY: the firmware is made up, Scenario(" + play + b")\r\n" + ASKED) + FOUND + b"cardfs: the card names no bus mode of 1.8 V (8003)\r\n"
+        self.say((CRASHES if self.kind == "first" else b"") + b"warden: power-key pid=5 up (READY) without a button\r\n" + (b"" if trial else RECORD + b"board-owner: QEMU ONLY: the firmware is made up, Scenario(" + play + b")\r\n" + ASKED) + FOUND + b"cardfs: the card names no bus mode of 1.8 V (8003)\r\ncardfs: card start 412 ms\r\n"
                  + b"warden: cardfs pid=12 up (READY) -> serving /srv/card" + (b"" if trial else b" with board-owner pid=13") + b"\r\njoey: warden resident (keeps no compositor)\r\n")
         yield 36
         self.say(b"Thylacine login: ")
