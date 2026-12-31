@@ -1131,6 +1131,12 @@ proc lc_hear {name seconds} {
 proc lc_type {args} {
     if {[catch {exec $::lc_repo/tools/qmp-sendtext.sh -s [lc_qmp_sock] {*}$args} why]} { lc_fail "the keyboard: $why" }
 }
+# The same text on a keyboard whose layout is `layout`, a file of usr/lib/keymap; "" is the machine's own.
+proc lc_type_in {layout text} {
+    if {$layout eq ""} { lc_type $text; return }
+    if {[catch {exec python3 $::lc_repo/tools/interactive/keys_in.py $::lc_repo/usr/lib/keymap/$layout $text} chords]} { lc_fail "the keys of $layout: $chords" }
+    lc_type -k $chords
+}
 proc lc_picture {name} {
     if {[catch {exec $::lc_repo/tools/screendump.sh -s [lc_qmp_sock] $::lc_repo/build/$name.png} why]} { lc_fail "the screen: $why" }
     lc_step "a picture: build/$name.png"
@@ -1141,8 +1147,9 @@ proc lc_told {name seconds} {
     lc_step "told of $name: [string map {\n { | }} [string trim $::lc_heard($name)]]"
     return $::lc_heard($name)
 }
-# The login that starts Halcyon, up to a shell that answers. The line that names the session's theme comes back.
-proc lc_session {name pass phase} {
+# The login that starts Halcyon, up to a shell that answers, whose keys go by `layout`. The line that names the
+# session's theme comes back.
+proc lc_session {name pass phase {layout ""}} {
     global lc_boot_timeout timeout
     lc_expect "Thylacine login: " "a login is offered ($phase)"
     lc_raw_send "$name\r" "login user"
@@ -1162,7 +1169,7 @@ proc lc_session {name pass phase} {
     # Nothing on the serial line says when the shell reads the keyboard, so it is asked until it answers.
     array unset ::lc_heard
     for {set i 0} {$i < 20 && ![info exists ::lc_heard(here)]} {incr i} {
-        lc_type "\n[lc_telling here]\n"
+        lc_type_in $layout "\n[lc_telling here]\n"
         lc_hear here 5
     }
     lc_told here 0
