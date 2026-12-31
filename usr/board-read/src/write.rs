@@ -290,8 +290,9 @@ fn all(list: &List, room: &mut [u8], w: &mut impl Hand, seen: &mut Watched, far:
     }
     // Its output stays open: the leave comes on it.
     hears(&THERE, false, &mut until, w)?;
-    let there = until.before;
     timely!(w, until.next(w, READING));
+    // Behind that look: `hears` comes back without one, and what the start took is no time that the slot has stood.
+    let there = until.before;
     let done = (|| {
         if !w.attach() {
             void!(w, "the card's server cannot be reached.");

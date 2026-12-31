@@ -15,8 +15,9 @@ struct Made {
     file: Option<(File, u64)>,
     sizes: [u64; 2],
     now: u64,
-    /// What a read, a write and a pause take.
+    /// What a read and a write take, and the Warden's start.
     takes: u64,
+    starts: u64,
     says: VecDeque<Option<&'static [u8]>>,
     /// What the Warden answers, and how long after the question. An empty piece is a tenth of a second without a word.
     leave: Vec<Option<&'static [u8]>>,
@@ -59,6 +60,7 @@ fn made() -> Made {
         sizes: PLAN.card.sectors.map(|n| n * S),
         now: 7 * SECOND,
         takes: SECOND / 10,
+        starts: 0,
         says: [Some(&b"STAYING\n"[..])].into(),
         leave: vec![Some(b"WRITE\n"), None],
         after: SECOND,
@@ -117,6 +119,7 @@ impl World for Made {
     }
     fn start(&mut self) -> bool {
         self.note("start");
+        self.now += self.starts;
         true
     }
     fn look(&mut self) -> Seen {
@@ -423,6 +426,9 @@ fn the_slot_has_stood_for_a_while() {
         assert!(times.contains(&n), "{said}");
         assert!(w.asked.unwrap() >= 7 * SECOND + STANDING);
     }
+    // What came before the Warden's word does not count, also where the word is there at the first look.
+    let (good, w) = run(Made { starts: 40 * SECOND, ..made() });
+    assert!(good && w.asked.unwrap() >= 47 * SECOND + STANDING, "{:?}", w.said);
 }
 
 /// One wrong bit of the old bytes, in each place and beside it, and nothing is written.

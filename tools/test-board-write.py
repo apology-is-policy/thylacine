@@ -49,6 +49,7 @@ FAULTS = dict(
     once_is_enough=("while times == 0 || until.before - there < STANDING {", "while times == 0 {"),
     not_once=("while times == 0 || until.before - there < STANDING {", "while until.before - there < 0 {"),
     a_short_while=("pub const STANDING: u64 = 30 * SECOND;", "pub const STANDING: u64 = 20 * SECOND;"),
+    the_start_counts_as_standing=("    timely!(w, until.next(w, READING));\n    // Behind", "    let there = until.before;\n    timely!(w, until.next(w, READING));\n    // Behind", "what the start took is no time that the slot has stood.\n    let there = until.before;\n", "what the start took is no time that the slot has stood.\n"),
     health_is_not_asked=("        clean(&mut until, w)?;\n", ""),
     health_is_not_believed=("    if !good {\n", "    if false {\n"),
     health_with_a_beginning=("matches!(said, Some(", "matches!(said.map(|t| &t[..t.len().min(50)]), Some("),
