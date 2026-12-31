@@ -55,7 +55,7 @@ It is three layers, and only the outermost makes a system call:
 So the same code runs over a made-up controller on the host, over QEMU's and over
 the board's. The host model and the emulated Pi have both run.
 The 4096 MiB QEMU comparison at `2377f7151` passed with a matching
-disk digest before and after the run, and again at `3476b4ca3`, with an input clock that it knew only the bounds of too. The physical board is untested.
+disk digest before and after the run, and again at `3476b4ca3`, with an input clock that it knew only the bounds of too. On the real board (2026-12-31, 46904bb62, read-only) it read 242 places, 2,246,972 bytes, without a wrong one, and ended with the fault that is told below (**It ends in order**), so that start does not count.
 
 ## Contract
 
@@ -94,11 +94,14 @@ disk digest before and after the run, and again at `3476b4ca3`, with an input cl
   writer, and closes it right behind its readiness line. The word does not go together with `read-only`. `/bin/card-notice` is what joey starts at the pipe's other end for the text console ([[sub-stratum-boot]]): it waits for a hang-up without anything to
   read, asks once more by a read that has to give 0, writes the voted sentence in one call and ends. A byte, an error or a descriptor that is no pipe is a line in the log and never the sentence. The sentence is `card_notice::WORDS`.
 - **It ends when the card is gone** (`End::Gone`): the answer to whoever asked, why, the last line, and an exit with an error.
-- **It ends in order when the client closes** (`End::Closed`), also behind an answer that nobody hears. The kernel sends the Tclunk of a file that is closed without waiting for the
+- **It ends in order when the client has let go of its files and closes** (`End::Closed`), also behind an answer that cannot be written any more. The kernel sends the Tclunk of a file that is closed without waiting for the
   Rclunk, and may take the line down at once. On the first real board that read its card (2026-12-31) the line was faster than the server, which called it a fault, and the comparison was void.
-  So a clunk of the kernel's length that was done, and whose answer cannot be written because the line is hung up (`Line::over`, a poll: the write has one error for all), is no fault. From there on only more of
-  them may come, then the end on the border of a message. Anything else that nobody hears stays `End::Broken`: a read, a write, a refused clunk, a line that is there and takes nothing. What is asked behind the close is not done.
-  A broken end says why, in a line that has its own place, and then the last line, how the card fared, as every end does.
+  So a clunk of the kernel's length that was done, and whose answer cannot be written because the line is down (`Line::says`: a poll with the hang-up and the error, for a write that fails has no error of its own for this), is no fault. From there on only more of
+  them may come, then the end on the border of a message. Any other answer that cannot be written is `End::Broken`: a read's, a write's, a refused clunk's, or any on a line that is there and takes nothing. What is asked behind the close is not done. An answer that the line took counts as given, also if nobody read it.
+  A client that goes with a file open ends the server with a fault (`Server::in_use`): the kernel hangs up in the same way on a session that it has given up, and builds no Tclunk for it.
+  A broken end says why, in a line that has its own place, and then the last line, how the card fared, as an orderly end does.
+  In a guest (QEMU's Raspberry Pi 4, 2026-12-31) a server that waits before its first Rclunk behind the data until the line is hung up loses that race every time: the one of 46904bb62 ends with the board's sentences, this one in order.
+  No guest of ours shows it without such a hook, for there the server is faster than the close.
 
 ## Mechanism
 
@@ -155,7 +158,7 @@ The two looks at the cache end with a CMD13 as well (54C, F2).
 
 **The disks do not wait for the console.** Who writes to it can be held for as long as a trusted panel is open.
 So an answer goes out before anything is said about it, and from READY on the server only leaves its sentences
-(`Said`: 32 places, one for the pool's end and one for the end), which a second thread puts on the console. When the server ends,
+(`Said`: 32 places, one for the pool's end, one for a fault that ends the serving and one for the end), which a second thread puts on the console. When the server ends,
 that thread has five seconds for what is left.
 
 **A card that is gone stays gone.** Taken out, silent for three tries, or in a state
@@ -218,7 +221,7 @@ withdrawal. Such an exit voids the RAM comparison.
 | nobody holds the other end of its stdin | nobody at `/srv/card` | a sentence, and no `READY` |
 | `notice=3`, and descriptor 3 is no pipe that somebody reads | nobody at `/srv/card` | a sentence, and no `READY` |
 | the pool's file is closed | nothing | the last line's words, behind `the pool's file is closed: ` |
-| the client breaks the protocol | the connection ends, both disks with it | why, and that a restart is what helps |
+| the client breaks the protocol, or goes with a file open | the connection ends, both disks with it | why, and that a restart is what helps, then the last line |
 
 ## Performance
 
@@ -255,7 +258,7 @@ beside a virtio disk is to be measured on QEMU (design, section 8).
 
 `tools/test-card.py` runs both crates' tests on the host: a controller and a card that
 are made up (`model.rs`), with each fault of the design's section 6 at each step.
-`--mutants` plants 371 faults in the driver and the server. The close of a line has two tests: at each whole answer with what may follow, and at each byte of the last two (`the_two_clunks_at_each_byte_of_the_close`). That every page is there before `READY` has no test on the host, and neither has the thread that waits for the Warden: a guest has to show both. The second was seen on the emulated Pi 4 with the packer's archives of b331ab159 ([[sub-board-owner]]), with a server that has no such thread as the control. A guest is also what told that a build did not start at all, for a call that the kernel refuses (101e9af86).
+`--mutants` plants 377 faults in the driver and the server. The close of a line has two tests: at each whole answer with what may follow, and at each byte of the last two (`the_two_clunks_at_each_byte_of_the_close`). That every page is there before `READY` has no test on the host, and neither have the thread that waits for the Warden and the poll of a line that is down (what is made of its bits has one): a guest has to show them. The thread was seen on the emulated Pi 4 with the packer's archives of b331ab159 ([[sub-board-owner]]), with a server that has no such thread as the control. A guest is also what told that a build did not start at all, for a call that the kernel refuses (101e9af86).
 
 `tools/test-card-notice.py`: nine tests and 28 planted faults, over a pipe that is made up and a strip in memory. It also holds `tools/interactive/gfx_notice.py`, with which two scenarios read a guest's screen, against the painter. In a guest (QEMU's Raspberry Pi 4, 2026-12-29, 82820d8ef): with descriptor 3 held through two starts, a long read and `fshalt` the sentence never came, with this program killed it came 0.2 s later, once, and with the card pulled out 1.7 s later, once: that is this program's own way out, behind the last request that failed for good. The Warden of those runs kept a writer; with the one that lets go behind its readiness line the kill gave the same (b26863f80).
 
