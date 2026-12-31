@@ -2958,6 +2958,27 @@ masked latency hiccup. The runtime regression (TI-2/TI-3): a deadlined sleeper
 wakes on time under tickless; a cross-CPU `ready()` wakes a tickless CPU; an idle
 CPU's tick count stops advancing.
 
+## sched_deaf.tla — the word that there is work, when a CPU does not come (S29-834, 2026-12-31)
+
+A sibling of `sched_rebalance.tla`, whose fairness on `Dispatch` says that a kicked CPU comes. A
+virtual CPU that its host does not run does not. `docs/TICKLESS-IDLE.md` 9.12.
+
+- `where` ↔ the run tree that holds the one waiting thread; `N` once it runs.
+- `told` ↔ `CpuSched.told` of the CPU that runs: `sched_notify_idle_peer` begins behind it.
+- `late` ↔ `CpuSched.late`: the last tick saw work in that peer's tree. The kernel keeps a bit for
+  each peer; the model has one thread and needs one.
+- `Tick` ↔ `sched_tick`'s tail, `peer_is_late(cs, cpu) || cpu_has_surplus_for_kick(cs, NULL)`.
+- `Come(p)` ↔ the told CPU's IPI, its `sched()` and `try_steal`.
+- `Deaf` ↔ the virtual CPUs that the host does not run; `Held` ↔ those of them whose current is a
+  thread, which are not marked idle.
+
+Bug classes: `sched_deaf_buggy_same_first.cfg` (each search begins at the neighbour) and
+`sched_deaf_buggy_own_only.cfg` (a tick asks about its own queue alone), both the kernel until
+2026-12-31, both violate `Fetched`.
+
+TLC: `sched_deaf.cfg` holds (59 distinct states, depth 6); `buggy_same_first` 45 states and
+`buggy_own_only` 81, `Fetched` violated in both.
+
 ## sched_rebalance.tla — TI-4a (#304) spec; impl LANDED at TI-4c (#307)
 
 The push-on-overload rebalance leg of tickless work-conservation (ARCH §8.6 /

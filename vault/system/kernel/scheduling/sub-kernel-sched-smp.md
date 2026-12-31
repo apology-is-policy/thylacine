@@ -6,7 +6,7 @@ title: "The SMP protocol — on_cpu, work-stealing, the idle, and the tickless p
 code: ["kernel/sched.c", "kernel/smp.c", "arch/arm64/context.S", "kernel/include/thylacine/context.h"]
 audit: hard
 guarded-by: [inv-i21, inv-i18, inv-i8, inv-i9, inv-i48]
-validated-by: [spec-sched-alpha, spec-sched-oncpu, spec-sched-tickless, spec-sched-rebalance, spec-sched-ctxsw, spec-thread-reap, gate-smp]
+validated-by: [spec-sched-alpha, spec-sched-oncpu, spec-sched-tickless, spec-sched-rebalance, spec-sched-deaf, spec-sched-ctxsw, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
 updated: 2026-12-31
@@ -255,6 +255,21 @@ a different question -- is anything queued here at all -- and the #363
 loop and `sched_yield_hint` ask that one, because a pinned thread queued
 on a CPU is work only that CPU can run.
 
+**A CPU that does not come** (S29-834). A virtual CPU that its host does not run takes
+no IPI, stays marked idle if it was, and has no tick of its own. So the word must not
+rest with one peer: `sched_notify_idle_peer` begins behind the one it told last
+(`CpuSched.told`), where it once began at the neighbour each time and told a deaf one
+there for ever. And a tick asks about more than its own queue: `peer_is_late` says
+whether a peer's queue has held work a peer could take at two ticks in a row while some
+CPU is marked idle, and then an idle CPU is told, whose `try_steal` asks every queue. That
+covers a thread placed on the deaf CPU, which nobody else was told of, and one queued
+behind the thread that it runs. Two looks, because one meets work that is just being
+fetched. Any CPU that runs does this, so the re-poll of a sleeping one finds nothing
+that a tick does not find sooner; a thread that a deaf CPU has as its current is beyond
+everybody's reach. [[spec-sched-deaf]]; `scheduler.a_deaf_peer_keeps_no_kick`,
+`a_deaf_peers_thread_is_fetched`, `a_deaf_peers_backlog_is_fetched`,
+`nobody_comes_for_a_deaf_peers_own`.
+
 **The plan comes before the first start** (2026-12-28). `smp_init` is called once, with
 a PSCI or without one, and first asks of every CPU that is on in the device tree
 whether it can be started: the numbers are 0 to N-1 with this CPU as 0, since a
@@ -490,8 +505,8 @@ a half-initialized CPU that reaches the idle loop is worse than no CPU.
   10 s on the Pi and from 6,450 to 900 on the Mac, with about as many IPIs as
   before and no longer start,
   so the re-poll had found nothing that nobody announced
-  (docs/TICKLESS-IDLE.md 9.10). It would find late what an IPI to a vCPU that
-  the host has stalled leaves lying: within 128 ms now, formerly 4.
+  (docs/TICKLESS-IDLE.md 9.10). What an IPI to a vCPU that the host has stalled
+  leaves lying is found by the tick of any CPU that runs, in two to eight ms.
 - **A CPU's idle time counts a park that is under way.** `idle_clock` is one
   word for the sum and the start, so a reader on another CPU meets no moment
   between two; `sched_cpu_idle_ns` never tells less than it told before, for the

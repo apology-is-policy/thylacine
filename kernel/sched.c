@@ -153,6 +153,14 @@ struct CpuSched {
 
     // Only this CPU's idle reads or writes it, with IRQs masked.
     struct idle_sleep sleep;
+
+    // The peer that this CPU told last that there is work: the next search for one
+    // begins behind it. A hint: any value will do.
+    u32            told;
+
+    // The peers whose queues this CPU's last tick saw work in, a bit each. Only this CPU's
+    // tick reads or writes it.
+    u32            late;
 };
 
 static struct CpuSched g_cpu_sched[DTB_MAX_CPUS];
@@ -690,6 +698,10 @@ bool sched_idle_in_wfi(unsigned cpu_idx) {
     if (!g_cpu_sched[cpu_idx].initialized) return false;
     return g_cpu_sched[cpu_idx].idle_in_wfi;
 }
+
+void sched_say_idle_for_test(void) {
+    sched_set_idle_in_wfi(true);
+}
 #endif // KERNEL_TESTS
 
 // SMP redesign (ARCH 8.4.2): install cpu0's idle thread. cpu0's idle is an
@@ -904,6 +916,10 @@ bool sched_notify_enabled_for_test(void) {
 // Multiple-peer wakes would be a thundering herd (all wake, all try_steal,
 // only one gets the work).
 //
+// The walk begins behind the peer that was told last. A virtual CPU that its host does
+// not run stays marked idle, and an IPI does nothing for it: told again each tick, it
+// would keep the word from every other peer.
+//
 // Closes R5-H F78. Without this, ready/wakeup placing work on this CPU's
 // tree leaves an idle peer waiting in WFI for its next 1 ms tick (or, during
 // the pre-production quiescent phase — before smp_enable_secondary_preemption
@@ -926,21 +942,18 @@ static bool sched_notify_idle_peer(void) {
     unsigned online = smp_cpu_online_count();
     if (online <= 1) return false;     // UP: no peers to wake.
 
-    // Walk peers in cyclic order starting from self+1 (mod max). The
-    // rotation distributes wakes across peers when many readys fire
-    // concurrently. We use online count for the bound; CPUs above
-    // `online` are guaranteed to have idle_in_wfi=false (uninitialized
-    // sched state).
-    for (unsigned k = 1; k < DTB_MAX_CPUS; k++) {
-        unsigned i = (self + k) % DTB_MAX_CPUS;
+    // CPUs above `online` have idle_in_wfi=false (uninitialized sched state).
+    unsigned from = __atomic_load_n(&g_cpu_sched[self].told, __ATOMIC_RELAXED);
+    for (unsigned k = 1; k <= DTB_MAX_CPUS; k++) {
+        unsigned i = (from + k) % DTB_MAX_CPUS;
         if (i == self) continue;
-        if (i >= DTB_MAX_CPUS) continue;
         struct CpuSched *peer = &g_cpu_sched[i];
         if (!peer->initialized) continue;
         // Relaxed read — the racy outcome (peer woke between read and IPI)
         // is benign: the IPI fires, peer's already-running IPI handler
         // runs as a no-op, control returns to peer's loop.
         if (!peer->idle_in_wfi) continue;
+        __atomic_store_n(&g_cpu_sched[self].told, i, __ATOMIC_RELAXED);
         // Found an idle peer. Send IPI; ignore failure (gic_send_ipi
         // returns false on out-of-range CPU idx, which can't happen here).
         (void)gic_send_ipi(i, IPI_RESCHED);
@@ -3131,6 +3144,27 @@ static bool cpu_has_surplus_for_kick(struct CpuSched *cs, bool *contended_out) {
     return found;
 }
 
+// Does a peer's queue hold work that an idle CPU could take, and did it a tick ago too?
+// The CPU that has the queue comes for a thread placed on it, or tells an idle one with
+// its own tick, within a millisecond. A virtual CPU that its host does not run does
+// neither, and nobody else knows. Two looks, for one meets work that is just being
+// fetched. A peer's lock is taken, if it is free, only when both saw its queue.
+static bool peer_is_late(struct CpuSched *cs, unsigned self) {
+    u32 late = 0;
+    bool idle = false;
+    for (unsigned i = 0; i < DTB_MAX_CPUS; i++) {
+        struct CpuSched *peer = &g_cpu_sched[i];
+        if (i == self || !peer->initialized) continue;
+        if (peer->idle_in_wfi) idle = true;
+        if (cpu_has_queued_work(peer)) late |= 1u << i;
+    }
+    u32 again = idle ? late & cs->late : 0u;
+    cs->late = late;
+    for (unsigned i = 0; again; i++, again >>= 1)
+        if ((again & 1u) && cpu_has_surplus_for_kick(&g_cpu_sched[i], NULL)) return true;
+    return false;
+}
+
 #ifdef KERNEL_TESTS
 // Test accessors (TI-4c): the two predicates for `cpu`. Bounds-checked; false
 // for an OOB/uninitialized CPU. The kick's runs with IRQs masked, as on the
@@ -3148,6 +3182,14 @@ bool sched_cpu_has_surplus_for_test(unsigned cpu, bool *contended_out) {
     bool surplus = cpu_has_surplus_for_kick(&g_cpu_sched[cpu], contended_out);
     spin_unlock_irqrestore(NULL, s);
     return surplus;
+}
+
+bool sched_peer_is_late_for_test(void) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    unsigned self = smp_cpu_idx_self();
+    bool late = peer_is_late(&g_cpu_sched[self], self);
+    spin_unlock_irqrestore(NULL, s);
+    return late;
 }
 #endif /* KERNEL_TESTS */
 
@@ -3260,7 +3302,8 @@ void sched_tick(void) {
     // work itself via preempt) and gated on g_sched_notify_enabled so the
     // in-kernel test phase stays UP-quiescent.
     struct CpuSched *cs = &g_cpu_sched[cpu];
-    if (g_sched_notify_enabled && t != cs->idle && cpu_has_surplus_for_kick(cs, NULL))
+    if (g_sched_notify_enabled && t != cs->idle &&
+        (peer_is_late(cs, cpu) || cpu_has_surplus_for_kick(cs, NULL)))
         (void)sched_notify_idle_peer();
 }
 

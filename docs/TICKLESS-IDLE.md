@@ -596,8 +596,8 @@ What this rests on is 9.2: placed work announces itself by `IPI_RESCHED`, and a
 backlog that arises later is announced by the CPU that runs, each millisecond. The
 re-poll finds what neither did. One such case is known: a thread placed on an idle
 CPU whose virtual CPU the HOST has stalled. Another idle CPU found it within 4 ms
-when it looked, and now within 128, or when the stall ends. Bare metal has no such
-stall, and the newidle pull (9.9) finds the thread when any CPU runs dry.
+when it looked. With sleeps of 128 ms that is no answer, so the CPUs that run find it now
+(9.12). Bare metal has no such stall.
 
 **A park that long is told while it lasts.** A CPU's idle time was charged at the
 end of a park. At 4 ms nobody saw that; at 128 a reader that takes differences
@@ -707,3 +707,36 @@ keeps one CPU busy for good: a thread woken onto it runs only if a peer is told,
 Witnesses: `timerbase.a_cpu_at_rest_runs_what_it_wakes`,
 `timerbase.a_small_cpu_at_rest_runs_it_too`,
 `timerbase.two_that_wake_at_once_run_at_once`.
+
+### 9.12 A CPU that does not come (S29-834, 2026-12-31)
+
+A host may leave a virtual CPU unrun for as long as it likes: another program has its
+core, or macOS holds it. Such a CPU takes no interrupt, stays marked idle if it was, and
+has no tick. Everything in 9.2 that says "is told, and comes" is untrue of it, and until
+9.10 an idle CPU that looked every 4 ms covered for part of that.
+
+**Its queue.** `sched_notify_idle_peer` began at the CPU's neighbour each time. A deaf one
+there was told each millisecond, for ever, and no other. It begins behind the peer that
+was told last now. And a tick asked about its own CPU's queue alone, so that a thread
+placed on a deaf CPU, or queued behind the one it runs, was known to nobody who could
+act. Now `peer_is_late` asks, on every CPU that runs: did a peer's queue hold work that
+another could take, at this tick and at the one before, while some CPU is marked idle?
+Then an idle one is told, and its `try_steal` asks every queue. One look alone would meet
+each thread that is just being fetched. With N CPUs the word reaches one that hears by the
+N-th tick (`specs/sched_deaf.tla`). So a sleeping CPU's own look finds nothing any more
+that a tick does not find sooner, whatever its length.
+
+**What stays.** A thread that a deaf CPU has as its current is in no queue: no other CPU can
+take it, and it waits for the host. A sleeper's deadline is served by the CPU that it fell
+asleep on and by no other, so one that slept on a deaf CPU wakes late.
+
+How it was found: `cpubench`'s four computing threads took 146 ms in one start on the
+Mac and 38 to 43 in sixteen others. That itself was the host. The kernel before both changes
+does it as well: a hundred rounds behind a rest gave a median of 93 ms and a worst of
+299 (with the changes 105 and 400). In the slowest stretches macOS's own account has as
+little as 15 % of the guest's time on fast cores, where the median has 49 to 65, and up to
+1.4 of its threads waiting for a core. In the start in question another tree's test
+programs were being compiled beside it.
+
+Tests: `scheduler.a_deaf_peer_keeps_no_kick`, `a_deaf_peers_thread_is_fetched`,
+`a_deaf_peers_backlog_is_fetched`, `nobody_comes_for_a_deaf_peers_own`.

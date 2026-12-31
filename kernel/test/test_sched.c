@@ -834,6 +834,116 @@ void test_sched_idle_park_steals_before_parking(void) {
     TEST_EXPECT_EQ(left, t_left - ran, "and its slice: only what it ran came off");
 }
 
+// A CPU that its host does not run takes no interrupt, and stays marked idle if it was. Here
+// a thread holds CPU 1 with its interrupts masked, and may say that it is idle.
+static volatile u32 g_deaf_on, g_deaf_go, g_deaf_cpu;
+static bool g_deaf_says_idle;
+static volatile u32 g_df_ran, g_df_cpu, g_df_while_deaf;
+
+static void deaf_thread(void) {
+    (void)spin_lock_irqsave(NULL);
+    g_deaf_cpu = smp_cpu_idx_self();
+    if (g_deaf_says_idle) sched_say_idle_for_test();
+    __atomic_store_n(&g_deaf_on, 1u, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&g_deaf_go, __ATOMIC_ACQUIRE)) { }
+    thread_kthread_retire();
+    sched();
+}
+
+static void deaf_waiter_thread(void) {
+    g_df_cpu = smp_cpu_idx_self();
+    g_df_while_deaf = !__atomic_load_n(&g_deaf_go, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_df_ran, 1u, __ATOMIC_RELEASE);
+    (void)spin_lock_irqsave(NULL);
+    thread_kthread_retire();
+    sched();
+}
+
+static u32 deaf_other_kicks(void) {
+    u64 sum = 0;
+    for (unsigned c = 2; c < DTB_MAX_CPUS; c++) sum += g_ipi_resched_count[c];
+    return (u32)sum;
+}
+
+// CPU 1 deaf, the others parked, and a thread queued on `on`: does an idle CPU come for it
+// while this one is busy? A `pinned` one it could not take, and must not be woken for.
+static void with_a_deaf_peer(bool says_idle, unsigned on, bool pinned, const char *lost) {
+    if (!test_requires(smp_cpu_count() >= 3, "thylacine.smp", 0, true, "fewer than three CPUs are online"))
+        return;
+    bool parked = false;
+    for (int i = 0; i < 100 && !parked; i++) parked = np_secondaries_in_wfi();
+    TEST_ASSERT(parked, "premise: the secondaries settled in WFI");
+
+    g_deaf_on = g_deaf_go = g_df_ran = g_df_while_deaf = 0;
+    g_deaf_says_idle = says_idle;
+    g_deaf_cpu = g_df_cpu = DTB_MAX_CPUS;
+    struct Thread *d = test_kthread_create(deaf_thread);
+    TEST_ASSERT(d != NULL, "thread_create(deaf) failed");
+    struct Thread *t = pinned ? sched_test_kthread(deaf_waiter_thread) : test_kthread_create(deaf_waiter_thread);
+    if (t == NULL) thread_free(d);
+    TEST_ASSERT(t != NULL, "thread_create(waiter) failed");
+
+    spin_preempt_inc();                 // the ticks go on here, and nothing else runs here
+    sched_set_notify_enabled(true);
+    ready_on(1, d);
+    for (int i = 0; i < 200 && !__atomic_load_n(&g_deaf_on, __ATOMIC_ACQUIRE); i++) timer_busy_wait_ticks(1);
+    sched_set_notify_enabled(false);
+    bool deaf = __atomic_load_n(&g_deaf_on, __ATOMIC_ACQUIRE) && g_deaf_cpu == 1u && sched_idle_in_wfi(1) == says_idle;
+
+    // The gate is shut while the thread is queued, so that the tick alone has the word.
+    irq_state_t s = spin_lock_irqsave(NULL);
+    bool before = sched_peer_is_late_for_test();
+    ready_on(on, t);
+    bool first = sched_peer_is_late_for_test(), second = sched_peer_is_late_for_test();
+    u32 kicks = deaf_other_kicks();
+    sched_set_notify_enabled(true);
+    spin_unlock_irqrestore(NULL, s);
+    int ticks = pinned ? 20 : 1000;     // the second is spent only on a miss
+    for (int i = 0; i < ticks && !__atomic_load_n(&g_df_ran, __ATOMIC_ACQUIRE); i++) timer_busy_wait_ticks(1);
+    sched_set_notify_enabled(false);
+    kicks = deaf_other_kicks() - kicks;
+    bool ran = __atomic_load_n(&g_df_ran, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_deaf_go, 1u, __ATOMIC_RELEASE);
+    spin_preempt_dec();
+
+    bool d_done = np_wait_terminal(d, &g_deaf_on), t_done = np_wait_terminal(t, &g_df_ran);
+    if (d_done) thread_free(d);
+    if (t_done) thread_free(t);
+    TEST_ASSERT(deaf, "premise: CPU 1 was deaf, and counted as idle if it said so");
+    TEST_ASSERT(d_done && t_done, "control: both threads ended once CPU 1 was let go");
+    TEST_ASSERT(!before, "control: a deaf peer with nothing queued is not late");
+    TEST_ASSERT(!first, "one look alone calls no peer late");
+    TEST_EXPECT_EQ(second, on == 1u && !pinned, "a peer is late with a thread that another could run");
+    if (pinned) {
+        TEST_ASSERT(!ran, "premise: a pinned thread waited for its CPU");
+        TEST_EXPECT_EQ(kicks, 0u, lost);
+        return;
+    }
+    TEST_ASSERT(ran && g_df_while_deaf, lost);
+    TEST_ASSERT(g_df_cpu >= 2u, "and it was an idle peer that came for it");
+}
+
+// scheduler.a_deaf_peer_keeps_no_kick -- a thread queued behind the one that runs here.
+void test_sched_a_deaf_peer_keeps_no_kick(void) {
+    with_a_deaf_peer(true, 0, false, "a peer that does not come is told, and none of the others");
+}
+
+// scheduler.a_deaf_peers_thread_is_fetched -- a thread placed on the deaf CPU itself.
+void test_sched_a_deaf_peers_thread_is_fetched(void) {
+    with_a_deaf_peer(true, 1, false, "a thread placed on a CPU that does not come waits for that CPU");
+}
+
+// scheduler.a_deaf_peers_backlog_is_fetched -- one queued behind the thread that the deaf
+// CPU runs, with no tick there to say so.
+void test_sched_a_deaf_peers_backlog_is_fetched(void) {
+    with_a_deaf_peer(false, 1, false, "a thread behind the one that a deaf CPU runs waits for that CPU");
+}
+
+// scheduler.nobody_comes_for_a_deaf_peers_own -- one that only the deaf CPU can run.
+void test_sched_nobody_comes_for_a_deaf_peers_own(void) {
+    with_a_deaf_peer(true, 1, true, "a peer is woken for a thread that it cannot take");
+}
+
 // =============================================================================
 // HMP foundation (#864, ARCH §8.4.4): capacity + capacity-aware placement.
 //
