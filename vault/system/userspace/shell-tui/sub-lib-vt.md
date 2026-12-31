@@ -15,7 +15,7 @@ hazards: []
 abis: []
 design: ["docs/AURORA.md", "docs/HALCYON.md section 13.4", "docs/HALCYON.md section 14.3", "docs/KAUA-TERM.md", "docs/UTOPIA-VISUAL.md section 1", "docs/AURORA-CONFIG.md"]
 created: 2026-09-05
-updated: 2026-12-29
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -83,6 +83,9 @@ frames that tear).
 
 `char_width(c)` is the cells a character takes: 0 for a combining mark, 2 for a
 wide one. [[sub-textnav]] reads it to keep a mark with the letter it is drawn over.
+`str_width(s)` is their sum: whoever puts something behind a text in a column asks it,
+because a count of characters is wrong for a joined accent and for a wide letter
+([[sub-beacon]]'s `boxd`, and through it the listings of [[sub-coreutils-presenters]]).
 
 **A mark is folded into the character before it** where Unicode has one character for the two
 (`compose`, Normalization Form C): `e` and U+0301 are `é`, a kana takes its voicing mark, and a Hangul
@@ -207,7 +210,17 @@ the next smaller size pushed the shell's lines into the history to keep the wron
 The empty slot is a choice of ours: xterm keeps what an earlier program saved on its alt screen, and
 here a restore on a fresh one goes home.
 
-**A resize cuts the main screen anew.** `reflow` is one function for two callers, `Vt::resize`
+**`CSI n E` and `CSI n F`** go to the first column of the n-th next and previous line, and stop
+where `CSI n B` and `CSI n A` do. Until 2026-12-31 they were ignored.
+
+**A move by rows ends at the scroll region's margin** (`rows_up`, `rows_down`), as in xterm: up at
+the top margin, down at the bottom one. A cursor that already stands beyond the margin goes on to
+the screen's edge. Until 2026-12-31 all four left the region, so a program that holds a line of
+its own below it could be sent onto that line. No program of ours sets a region.
+
+**A resize cuts the main screen anew.** `ut`'s line editor counts by the same rules
+([[sub-utopia-interactive]], `recut`): a change of them is a change there, and its tests say so.
+`reflow` is one function for two callers, `Vt::resize`
 and halcyond's mirror of the grid, which must agree cell for cell. The rows that autowrap joined
 (`wrapped`) are one logical line again, each line is laid at the new width, and the cursor keeps
 its cell. When the result is higher than the screen, the window slides down just far enough to

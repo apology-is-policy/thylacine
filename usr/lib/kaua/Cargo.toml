@@ -38,3 +38,4 @@ backend = ["source"]
 
 [dependencies]
 libthyla-rs = { path = "../libthyla-rs", optional = true }
+vt = { path = "../vt" }

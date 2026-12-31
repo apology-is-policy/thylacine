@@ -16,10 +16,9 @@ use core::fmt::Write as _;
 #[global_allocator]
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
-use curl::{fetch, fetch_stream, selftest, split_response, status_line, CountSink};
+use curl::{fetch, fetch_stream, say, selftest, split_response, status_line, CountSink};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs::File;
-use libthyla_rs::eprintln;
 use libthyla_rs::io::{OutSink, Write};
 
 const USAGE: &str = "\
@@ -53,7 +52,7 @@ pub extern "C" fn rs_main() -> i64 {
 }
 
 fn die(msg: &str) -> i64 {
-    eprintln!("curl: {}", msg);
+    say!("curl: {}", msg);
     1
 }
 
@@ -119,7 +118,7 @@ fn do_bench(raw: &str, method: &str, silent: bool) -> i64 {
         Ok(s) => s,
         Err(m) => {
             if !silent {
-                eprintln!("curl: {}", m);
+                say!("curl: {}", m);
             }
             return 1;
         }
@@ -154,7 +153,7 @@ fn do_download(raw: &str, path: &str, silent: bool) -> i64 {
         Ok(s) => s,
         Err(m) => {
             if !silent {
-                eprintln!("curl: {}", m);
+                say!("curl: {}", m);
             }
             return 1;
         }
@@ -163,7 +162,7 @@ fn do_download(raw: &str, path: &str, silent: bool) -> i64 {
         return die(&format!("write to {} failed", path));
     }
     if !silent {
-        eprintln!(
+        say!(
             "curl: {} -> {} ({} bytes, {})",
             raw, path, st.body_bytes, st.status
         );
@@ -177,7 +176,7 @@ fn do_fetch(raw: &str, head_only: bool, out_file: Option<&str>, silent: bool) ->
         Ok(v) => v,
         Err(m) => {
             if !silent {
-                eprintln!("curl: {}", m);
+                say!("curl: {}", m);
             }
             return 1;
         }
@@ -196,7 +195,7 @@ fn do_fetch(raw: &str, head_only: bool, out_file: Option<&str>, silent: bool) ->
             Err(_) => return die(&format!("cannot create {}", path)),
         }
         if !silent {
-            eprintln!(
+            say!(
                 "curl: {} -> {} ({} bytes, {})",
                 raw,
                 path,
@@ -231,7 +230,7 @@ fn run_selftest() -> i64 {
             out.finish("curl", 0)
         }
         Err(e) => {
-            eprintln!("curl: SELFTEST FAILED: {}", e);
+            say!("curl: SELFTEST FAILED: {}", e);
             1
         }
     }

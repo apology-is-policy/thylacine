@@ -25,7 +25,7 @@ use alloc::format;
 static GLOBAL_ALLOCATOR: libthyla_rs::alloc::ThylaAlloc = libthyla_rs::alloc::ThylaAlloc;
 
 use coreutils::color::{self, ColorMode};
-use coreutils::{netpump, palette};
+use coreutils::{boxd, netpump, palette};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::net::{self, Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use libthyla_rs::time::Duration;
@@ -107,7 +107,7 @@ fn run(args: Args) -> i64 {
     let upaddr = match net::resolve(pos[1], uport) {
         Ok(a) => a,
         Err(_) => {
-            eprintln!("{}tcpproxy:{} cannot resolve upstream '{}'", emb, rst, pos[1]);
+            eprintln!("{}tcpproxy:{} cannot resolve upstream '{}'", emb, rst, boxd::shown(pos[1], true));
             return 1;
         }
     };

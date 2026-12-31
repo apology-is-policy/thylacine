@@ -26,7 +26,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use coreutils::color::{self, ColorMode};
-use coreutils::{palette, ui};
+use coreutils::{boxd, palette, ui};
 use libthyla_rs::env::{self, Args};
 use libthyla_rs::fs::OpenOptions;
 use libthyla_rs::io::{OutSink, Write};
@@ -129,7 +129,7 @@ fn cat(out: &mut OutSink, path: &str, on: bool) -> i64 {
     match ui::pour(out, path) {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("{}ipconfig:{} {}: {}", emb, rst, path, e);
+            eprintln!("{}ipconfig:{} {}: {}", emb, rst, boxd::shown(path, true), e);
             1
         }
     }

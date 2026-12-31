@@ -4,8 +4,8 @@
 //!
 //! Backend-gated (uses libthyla-rs io); each tool keeps its own `USAGE` string.
 
+use crate::complain;
 use libthyla_rs::env::Args;
-use libthyla_rs::eprintln;
 use libthyla_rs::io::{self, OutSink};
 
 /// If any argument (before a `--` terminator) is `--help`, print `usage` to
@@ -37,13 +37,13 @@ pub fn help_or(args: Args, usage: &str, trouble: i64) -> Option<i64> {
 /// The `Try 'PROG --help' for more information.` hint (stderr). Pair it with the
 /// tool's specific error message + a `return 2`.
 pub fn hint(prog: &str) {
-    eprintln!("Try '{} --help' for more information.", prog);
+    complain!("Try '{} --help' for more information.", prog);
 }
 
 /// `PROG: MSG` + the hint, returning 2 (GNU's bad-usage exit). The one-call form
 /// for an option/operand error.
 pub fn die(prog: &str, msg: &str) -> i64 {
-    eprintln!("{}: {}", prog, msg);
+    complain!("{}: {}", prog, msg);
     hint(prog);
     2
 }
@@ -55,7 +55,7 @@ pub fn close_stdout(prog: &str, status: i64) -> i64 {
     match io::stdout().close() {
         Ok(()) => status,
         Err(e) => {
-            eprintln!("{}: write error: {}", prog, e);
+            complain!("{}: write error: {}", prog, e);
             1
         }
     }

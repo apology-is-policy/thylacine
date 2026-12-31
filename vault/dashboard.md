@@ -115,11 +115,11 @@ Generated — do not edit between the markers (`quaestor render`).
 ## Recent changes
 
 - 2026-12-31 [[chg-2026-12-31-a-clean-page-is-not-cleared-again]] — A page that is known to be clean is not cleared again
+- 2026-12-31 [[chg-2026-12-31-a-frame-counts-cells]] — A frame counts cells, and no drawn name drives a terminal
+- 2026-12-31 [[chg-2026-12-31-a-letter-has-its-cells-in-kaua-and-nora]] — A letter has the cells that the terminal gives it, in kaua and in nora
 - 2026-12-31 [[chg-2026-12-31-a-sessions-look-goes-with-it]] — A session's look goes with the session
+- 2026-12-31 [[chg-2026-12-31-an-error-says-no-control-character]] — An error line says no control character of a name
 - 2026-12-31 [[chg-2026-12-31-the-pools-counts-are-one-word]] — The pool's two counts are one word
 - 2026-12-31 [[chg-2026-12-31-the-pools-own-room-is-told]] — Without a limit it is the pool's room that is told
-- 2026-12-31 [[chg-2026-12-31-what-a-keyboard-types-has-a-picture]] — What a keyboard types has a picture in the fixed-width face
-- 2026-12-30 [[chg-2026-12-30-a-page-for-each-question-of-the-first-start]] — A page for each question of the first start and the login
-- 2026-12-30 [[chg-2026-12-30-a-restore-leaves-the-keys-with-the-shell]] — A layout that is restored leaves the keys with the shell
-- 2026-12-30 [[chg-2026-12-30-login-says-what-the-server-answered]] — login says what the file server answered at the logout
+- 2026-12-31 [[chg-2026-12-31-the-shells-line-on-the-screen]] — What is typed is drawn, and nothing is drawn over it
 <!-- generated:end -->

@@ -166,11 +166,11 @@ lc_send "touch /thylacine-version"
 lc_expect "'/thylacine-version': permission denied" "after abdicate the write is DENIED again (3)"
 # The scope teardown (I-25) killed the sub-shell's child: its pid is gone from ps.
 # A surviving pid FAILS (loud); the marker guarantees ps finished before we judge.
-lc_send "ps; echo PS-SCAN-DONE-im5"
+lc_send "ps; echo ps-scan-done-im5 | tr a-z A-Z"
 set timeout $lc_cmd_timeout
 expect {
     -re "\\y$jobpid\\y"      { lc_fail "the background job (pid $jobpid) survived abdicate -- the scope did not tear down (I-25)" }
-    -ex "PS-SCAN-DONE-im5"   { lc_step "ps finished; pid $jobpid gone -- the job died with the scope (3)" }
+    -ex "PS-SCAN-DONE-IM5"   { lc_step "ps finished; pid $jobpid gone -- the job died with the scope (3)" }
     -re {EXTINCTION:}        { lc_extinction_fail "kernel extinction (3, ps)" }
     timeout                 { lc_fail "ps did not finish within ${lc_cmd_timeout}s (3)" }
     eof                     { lc_fail "unexpected EOF (3, ps)" }
