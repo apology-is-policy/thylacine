@@ -59,12 +59,20 @@ def copied(card, pool, control):
     return moved, size, spoilt
 
 
+def scrub(out):
+    """Stratum's scrub, built here."""
+    cache = (HOST / "CMakeCache.txt").read_text(); told = lambda name: re.search(rf"^{name}:\w+=(.*)$", cache, re.M)[1]
+    # They use each other, and GNU's linker looks at each once unless it is told otherwise.
+    several = ("-Wl,--start-group", "-Wl,--end-group") if sys.platform == "linux" else ()
+    built = subprocess.run([told("CMAKE_C_COMPILER"), "-O1", "-I", told("CMAKE_HOME_DIRECTORY") + "/include", str(HERE / "board-pool-scrub.c"), *several[:1], *map(str, sorted(HOST.rglob("*.a"))), *several[1:], told("pkgcfg_lib_LIBSODIUM_sodium"), "-o", str(out / "scrub")], capture_output=True, text=True)
+    if built.returncode: bad("the scrub does not build: " + built.stderr[-400:])
+    return out / "scrub"
+
+
 def scrubbed(pool, key, out):
     """How many blocks the scrub went over, and none that it looked at was broken."""
-    cache = (HOST / "CMakeCache.txt").read_text(); told = lambda name: re.search(rf"^{name}:\w+=(.*)$", cache, re.M)[1]
-    built = subprocess.run([told("CMAKE_C_COMPILER"), "-O1", "-I", told("CMAKE_HOME_DIRECTORY") + "/include", str(HERE / "board-pool-scrub.c"), *map(str, sorted(HOST.rglob("*.a"))), told("pkgcfg_lib_LIBSODIUM_sodium"), "-o", str(out / "scrub")], capture_output=True, text=True)
-    if built.returncode: bad("the scrub does not build: " + built.stderr[-400:])
-    try: r = subprocess.run(["nice", str(out / "scrub"), str(pool), str(key)], capture_output=True, text=True, timeout=300)
+    tool = scrub(out)
+    try: r = subprocess.run(["nice", str(tool), str(pool), str(key)], capture_output=True, text=True, timeout=300)
     except subprocess.TimeoutExpired: bad("the scrub does not end")
     print("scrub:", (r.stdout + r.stderr).strip(), flush=True); found = re.search(r"state \d+ verified (\d+) failed 0 repaired 0 unrepairable 0 ", r.stdout)
     if r.returncode or not found: bad("the scrub")
