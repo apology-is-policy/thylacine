@@ -15,4 +15,5 @@ jobs:
           curl -sSfLO https://curl.se/download/curl-8.24.0.tar.xz && sha256sum curl-8.24.0.tar.xz && tar xf curl-8.24.0.tar.xz
           time (cmake -S curl-8.24.0 -B b -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBUILD_CURL_EXE=OFF -DBUILD_TESTING=OFF -DBUILD_LIBCURL_DOCS=OFF -DBUILD_MISC_DOCS=OFF -DENABLE_CURL_MANUAL=OFF -DCURL_USE_OPENSSL=ON -DHTTP_ONLY=ON -DUSE_NGHTTP2=OFF -DUSE_LIBIDN2=OFF -DCURL_USE_LIBPSL=OFF -DCURL_USE_LIBSSH2=OFF -DCURL_BROTLI=OFF -DCURL_ZSTD=OFF -DCURL_LIBCURL_VERSIONED_SYMBOLS=ON -DCURL_LIBCURL_VERSIONED_SYMBOLS_PREFIX=OPENSSL_ > cm.out 2>&1 && cmake --build b -j4 > mk.out 2>&1) || tail -n 20 cm.out mk.out
           ls -l b/lib/; objdump -p b/lib/libcurl.so.4 | grep -A3 'Version def'
+      - run: bash try.sh 2>&1; true
       - run: LD_LIBRARY_PATH=$PWD/b/lib bash try.sh 2>&1; true
