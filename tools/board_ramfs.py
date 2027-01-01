@@ -6,6 +6,7 @@ no command-line interface for arbitrary programs or existing bin trees.
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import struct
 import subprocess
@@ -21,14 +22,23 @@ TARGET = "aarch64-unknown-none"
 
 
 def build(target, selections):
-    """Use the workspace linker script and build.sh's path remapping."""
+    """Use the workspace linker script and build.sh's path remapping, and give the same bytes on every host."""
     subprocess.run([sys.executable, "-B", TOOLS / "patch-crates.py"], check=True, cwd=ROOT)
     # Preserve the final digest line for scripts. Log compiler versions
     # from Cargo's working directory, including any rustup override.
-    for version in ([os.environ.get("RUSTC", "rustc"), "-Vv"], ["cargo", "-V"]):
-        subprocess.run(version, check=True, cwd=ROOT / "usr")
+    def told(*command):
+        return subprocess.run([*command], check=True, cwd=ROOT / "usr", stdout=subprocess.PIPE, text=True).stdout
+
+    rustc = os.environ.get("RUSTC", "rustc")
+    version = told(rustc, "-Vv")
+    print(version + told("cargo", "-V"), end="", flush=True)
+    commit = re.search(r"^commit-hash: ([0-9a-f]{40})$", version, re.M)
+    if not commit:
+        raise ValueError("rustc does not say which commit it is")
+    # rustc calls its own library /rustc/COMMIT, but by its place on this disk where the library's sources are installed too.
+    library = Path(told(rustc, "--print", "sysroot").strip()) / "lib/rustlib/src/rust"
     maps = [f"--remap-path-prefix={src}={dest}"
-            for base, dest in ((Path.home(), "/build"), (ROOT, "/thylacine"))
+            for base, dest in ((Path.home(), "/build"), (ROOT, "/thylacine"), (library, f"/rustc/{commit[1]}"))
             for src in (base, base.resolve())]
     command = ["cargo", "build", "--locked", "--offline", "--release", "--jobs", "1",
                "--target", TARGET, "--target-dir", target,

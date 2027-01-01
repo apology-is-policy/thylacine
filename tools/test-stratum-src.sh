@@ -235,7 +235,7 @@ builder() {   # FUNCTION SOURCE -> sets brc, bcm (cmake calls), bfirst (first st
       eval "$FUNCS"
       cmake() { echo "cmake $*" >> "$W/cmake.log"; return 0; }
       ledger() { :; }
-      BUILD_DIR="$B" LLVM_PREFIX=/nonexistent HOME="$W/old"
+      BUILD_DIR="$B" LLVM_PREFIX=/nonexistent LLD_PREFIX=/nowhere HOME="$W/old"
       if [[ -n "$src" ]]; then export STRATUM_SRC="$src"; else unset STRATUM_SRC; fi
       "$fn"; echo RETURNED ) > "$W/bout" 2> "$W/berr"
     brc=$?
@@ -260,6 +260,7 @@ for fn in build_stratumd build_stratum_pool_fixture; do
     done
     builder "$fn" "$src_new"
     assert_eq "$([[ "$bcm" -ge 1 ]] && echo reached || echo "not reached (rc=$brc first='$bfirst')")" reached "$fn on Stratum's tree reaches cmake (control)"
+    [[ "$fn" != build_stratumd ]] || assert_eq "$(grep -c -- '-DLLVM_PREFIX=/nonexistent -DLLD_PREFIX=/nowhere ' "$W/cmake.log")" 1 "$fn names the compiler and the linker that this build was given"
 done
 # PRESERVE reuses the two pools of one bake and runs no host tool: it needs no source. With one of its files missing
 # it is no such pair, and a bake would delete the rest: that is refused. With none of them there is nothing to keep.
