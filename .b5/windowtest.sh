@@ -4227,11 +4227,18 @@ run loads-served-edges "$(served 0,0,edges "let n=0;for(const [part,...sizes] of
 run loads-served-mixed "$(served 0,0,edges "const b=new Uint8Array(await(await fetch('/made?6000000,1000,1000,300000,1000,1000000')).arrayBuffer());document.title=['after',b.length,b.every((x,i)=>x===i%25251)].join(' ')")" < <(echo "title after 6000000 true")
 # Small pieces may go together, but none waits for one that does not come: the worker gives four, and leaves its stream open until the page has read them all.
 # The page rests after its first read, be that one piece or two, so that the others are there before it asks for them. (loads-open-ends has an end behind them: where that one is red too, it is not the rest.)
-reads() { echo "let n=0,rest=500;const one=(await fetch('$1')).body.getReader();while(n%3C4000){n+=(await one.read()).value.length;document.title='has '+n;await new Promise(r=>setTimeout(r,rest));rest=0}await fetch('/now?$2');const {done}=await one.read();document.title=['after',n,done].join(' ')"; } # URL NAME
+reads() { echo "let n=0,rest=500;const one=(await fetch('$1')).body.getReader(${3:+{mode:'byob'\}}),next=()=>one.read(${3:+new Uint8Array($3)});while(n%3C4000){n+=(await next()).value.length;document.title='has '+n;await new Promise(r=>setTimeout(r,rest));rest=0}await fetch('/now?$2');const {done}=await next();document.title=['after',n,done].join(' ')"; } # URL NAME [BYTES: the page reads into places of its own of so many]
 run loads-served-short "$(served 0,0,short:served-short "$(reads /made served-short)")" < <(echo "title after 4000 true")
 # The same from a server that gives four pieces and does not end its answer.
 run loads-open "$evil/page?begins,(async()=>{$(reads /opens?open open)})()" < <(echo "title after 4000 true")
 run loads-open-ends "$evil/page?begins,(async()=>{await fetch('/now?open-ends');$(reads /opens?open-ends open-ends)})()" < <(echo "title after 4000 true")
+# And so it does for a page that reads into places of its own, smaller than a piece and larger than all four.
+for bytes in 300 9000; do
+    run loads-open-into-$bytes "$evil/page?begins,(async()=>{$(reads /opens?into-$bytes into-$bytes $bytes)})()" < <(echo "title after 4000 true")
+    run loads-open-into-$bytes-ends "$evil/page?begins,(async()=>{await fetch('/now?ends-$bytes');$(reads /opens?ends-$bytes ends-$bytes $bytes)})()" < <(echo "title after 4000 true")
+done
+# A page that gives an answer up while it takes what has waited for it, or just before, does so twelve times from one server and gets what it asks for then.
+run loads-open-cancels "$evil/page?begins,(async()=>{let n=0;for(let i=0;i%3C12;i++){const one=(await fetch('/opens?cancels'+i)).body.getReader();await one.read();await new Promise(r=>setTimeout(r,300));const last=i%252?one.read():0;await one.cancel();await last;const {done}=await one.read();if(done)document.title='gave up '+ ++n}document.title=['after',n,(await(await fetch('/second.html')).text()).length>0].join(' ')})()" < <(echo "title after 12 true")
 run loads-served-passes "$(served 0,0,/counts?50000000 "const a=await fetch('/made');document.title='busy';const end=Date.now()+2000;while(Date.now()%3Cend);let at=0,right=true;for(const one=a.body.getReader();;){const {done,value}=await one.read();if(done)break;for(let i=0;i%3Cvalue.length;i+=Math.min(4093,value.length-1-i)||1)if(value[i]!==(at+i)%25251)right=false;at+=value.length}document.title=['drained',at,right].join(' ')")" < <(echo "title drained 50000000 true")
 # A worker that breaks off says so to the page, and one whose page doesn't want it any more hears of that.
 run loads-served-breaks "$(served 40000000,40000000,breaks "try{document.title='whole '+(await(await fetch('/made')).arrayBuffer()).byteLength}catch(e){document.title='broken off'}")" < <(echo "title broken off")

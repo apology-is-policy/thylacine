@@ -538,6 +538,7 @@ F=[
  (462, 'loads-served-over-fine', 'the end passes the small pieces that still wait', 'Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp', '    if (m_smallCount) {\n', '    if (m_smallCount && !planted(462)) {\n'),
  (463, 'loads-served-over-fine', 'each small piece goes alone', 'Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp', '        if (!m_inFlight.isEmpty() && buffer.size() < groupBytes) {\n', '        if (!m_inFlight.isEmpty() && buffer.size() < groupBytes && !planted(463)) {\n'),
  (464, 'loads-served-mixed', 'a large piece overtakes the small ones before it', 'Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp', '            queueSmallChunks();\n            m_pendingData.append(Ref { buffer });\n', '            if (!planted(464))\n                queueSmallChunks();\n            m_pendingData.append(Ref { buffer });\n'),
+ (465, 'loads-open', 'a page that asks again gets what has waited only with the next piece', 'Source/WebCore/Modules/fetch/FetchBodySource.cpp', '    if (RefPtr bodyOwner = m_bodyOwner.get(); bodyOwner && !m_isCancelling && bodyOwner->hasBufferedDataFor(*this))\n', '    if (RefPtr bodyOwner = m_bodyOwner.get(); !planted(465) && bodyOwner && !m_isCancelling && bodyOwner->hasBufferedDataFor(*this))\n'),
 ]
 if sys.argv[1]=='--list':
     for n,run,what,*_ in F: print(n,run,what)

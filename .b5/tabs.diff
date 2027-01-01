@@ -11853,3 +11853,85 @@ index b58fdf2166..624ac14132 100644
 -- 
 2.43.0
 
+diff --git a/Source/WebCore/Modules/fetch/FetchBodyOwner.h b/Source/WebCore/Modules/fetch/FetchBodyOwner.h
+index 8caaf0e340..d518688683 100644
+--- a/Source/WebCore/Modules/fetch/FetchBodyOwner.h
++++ b/Source/WebCore/Modules/fetch/FetchBodyOwner.h
+@@ -73,6 +73,18 @@ public:
+ 
+     virtual void consumeBodyAsStream();
+     virtual void feedStream() { }
++#if PLATFORM(THYLACINE)
++    bool hasBufferedDataFor(const FetchBodySource& source)
++    {
++        // The first pull runs before the owner publishes its source.
++        // Leave startup, blobs and form data to their own producers.
++        if (m_readableStreamSource.get() != &source || !m_body)
++            return false;
++        CheckedRef consumer = m_body->consumer();
++        auto* data = consumer->data();
++        return data && data->size();
++    }
++#endif
+     virtual void cancel() { }
+     virtual void loadBody() { }
+ 
+diff --git a/Source/WebCore/Modules/fetch/FetchBodySource.cpp b/Source/WebCore/Modules/fetch/FetchBodySource.cpp
+index 9101d5e9fb..cc94b76b54 100644
+--- a/Source/WebCore/Modules/fetch/FetchBodySource.cpp
++++ b/Source/WebCore/Modules/fetch/FetchBodySource.cpp
+@@ -75,6 +75,13 @@ Ref<DOMPromise> FetchBodySource::pull(JSDOMGlobalObject& globalObject, ReadableB
+     auto [promise, deferred] = createPromiseAndWrapper(globalObject);
+     m_isPulling = true;
+     m_pullPromise = WTF::move(deferred);
++#if PLATFORM(THYLACINE)
++    // The loader may have buffered bytes while the reader was busy.
++    // The controller is already pulling, so enqueue can only request
++    // another pull. Its promise reaction runs after we return.
++    if (RefPtr bodyOwner = m_bodyOwner.get(); bodyOwner && !m_isCancelling && bodyOwner->hasBufferedDataFor(*this))
++        bodyOwner->feedStream();
++#endif
+     return promise;
+ }
+ 
+@@ -85,6 +92,10 @@ Ref<DOMPromise> FetchBodySource::cancel(JSDOMGlobalObject& globalObject, Readabl
+     m_isCancelling = true;
+     if (RefPtr bodyOwner = m_bodyOwner.get())
+         bodyOwner->cancel();
++#if PLATFORM(THYLACINE)
++    // Cancellation can run inside enqueue. No further data is due.
++    resolvePullPromise();
++#endif
+ 
+     auto [promise, deferred] = createPromiseAndWrapper(globalObject);
+     deferred->resolve();
+diff --git a/Source/WebCore/Modules/fetch/FetchResponse.cpp b/Source/WebCore/Modules/fetch/FetchResponse.cpp
+index 045efbcabf..ece0c835b8 100644
+--- a/Source/WebCore/Modules/fetch/FetchResponse.cpp
++++ b/Source/WebCore/Modules/fetch/FetchResponse.cpp
+@@ -616,6 +616,11 @@ void FetchResponse::feedStream()
+             stop();
+             return;
+         }
++#if PLATFORM(THYLACINE)
++        // Enqueue can run a reader that cancels or aborts the load.
++        if (m_readableStreamSource.get() != readableStreamSource.ptr())
++            return;
++#endif
+         if (!shouldCloseStream) {
+             readableStreamSource->resolvePullPromise();
+             return;
+@@ -711,6 +716,10 @@ void FetchResponse::didSucceed(const NetworkLoadMetrics& metrics)
+         CheckedRef consumer = body().consumer();
+         if (consumer->hasData())
+             readableStreamSource->enqueue(consumer->takeAsArrayBuffer());
++#if PLATFORM(THYLACINE)
++        if (m_readableStreamSource != readableStreamSource)
++            return;
++#endif
+ 
+         closeStream();
+     }
+-- 
+2.43.0
+
