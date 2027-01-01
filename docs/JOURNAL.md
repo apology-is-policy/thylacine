@@ -484,12 +484,12 @@ is about. One write to the interrupt controller calls all of them. Two of the sm
 tests. One was green with its rule taken out, for the tick sent what was owed; the other would have hung
 the suite instead of failing.
 
-**Checked** on the Pi: the suite over the last form of the rule on calls joined with main f18b6ed64, 3,632 of
-3,636 with four skips, and fifty-two planted faults, each red by an assertion of a test that asks for it (thirty
-over 893ae80e5, the others over the join). An idle guest wakes as often as before the last two rules, and
-one interrupt for several CPUs costs the round trips nothing that two runs would show. TLC holds the models
+**Checked** on the Pi, all of it over 5565cfed4: the suite with four CPUs, with eight, and with UBSan, and seventy
+planted faults, each red by an assertion of a test that asks for it. An idle guest wakes as often as before the last
+rules, and one interrupt for several CPUs costs the round trips nothing that two runs would show. TLC holds the models
 as they are now: every clean one holds, and every one with a fault planted violates what its first lines
-say. The whole of it has not booted on the Mac yet, nor on a board.
+say. On the Mac: the build with its stack check, the whole start with the suite (3,644 of 3,648 with four skips),
+a session under memory pressure, and the idle guest. No board has started it.
 
 **What eight CPUs on four cores found.** With this section in it the suite had not run in such a guest
 before, and one start of three was red: a CPU that comes late took its sleeper back from the peer that was just being woken for it.
@@ -513,6 +513,37 @@ can end several at once, and the sleep of a virtual CPU is a wait like any other
 are alike, and a sleeper that is given away is as late on the next one. So a CPU allows for that much at the end
 of a sleep. A test lets the one-shot come late by half, and what the Mac showed is red on the Pi too, with the
 allowance out. Until then the handling of late CPUs had run on the Pi alone.
+
+**What aux's table found.** I had told aux of those timers, for the app. The answer was a table of how late a
+guest's sleeps end on main: 2 ms at most, because an idle CPU asks for no more than 4 there. And a question: what
+if it asks for more? That is what the change before this one does, and I had measured what it saves and not what it
+costs on that host. I expected every sleep of 8 to 32 ms to end 4 to 10 ms late. Measured, the medians were main's, and
+single ones came 4 to 8 ms late. Enough to see in a picture that moves. A CPU learns what timer it has now,
+and asks for less (S29-851).
+
+The ninth review (0 P0, 0 P1, 0 P2, seven P3) found two holes in the learning. On an exact timer one pause
+of the host left a CPU in doubt for good if all its sleeps were short, for asking for less had made them too short to
+say anything. And between 2 ms and a quarter of the sleep there was a range where a CPU was neither late nor its timer
+coarse. Its first run had stalled within a minute, and I looked after two hours, having told the user twice that
+it was at work.
+
+On the way a test named a premise where the rule was out. The suite's runner kept a test's last message, and a
+helper that fails returns to a test that goes on. It keeps the first now.
+
+**What was left of it.** With the cure the medians are 0.05 ms and less, and a few sleeps in a thousand still
+ended 3 to 17 ms late. I had a cause of my own making at hand: that the doubt ends by luck, and the next long sleep is
+asked for whole. Played by ordinary threads of the Mac it made no difference, so that was not it. Then a
+kernel that says for each late thread what its CPU had asked for and when it woke, over main and over this branch, and
+beside both guests two programs on the Mac: a critical timer, and four ordinary threads that wait as a guest's CPUs do.
+Over 2.5 ms late were 11 of 4,000 sleeps with main's scheduler and 14 of 4,000 with this one. Of the 25, 23 meet a stall
+that the Mac's own programs saw; at random times 0.1 would. Without any guest the ordinary threads were late 36
+times in 55,859. The last two were the diagnosis itself: CPU 0 prints its lines with interrupts masked, 4 ms each, and
+every late one without a stall was CPU 0's, one printing period apart (S29-852).
+
+One thing was left that I could not pass over: in that one run each, the Mac had stalled 160 times beside this kernel
+and 71 times beside main's. Four more guests, the two kernels in turn, 8,000 sleeps each: the critical timer counted 7.1
+and 9.2 stalls a minute beside this one, 2.0 and 50.6 beside main's. Two runs of one kernel lie further apart than the
+two kernels do, and the worst was the one with the most going on on the Mac. A small difference that would not show.
 
 **What the first build on the Mac found.** It stopped at the check of the kernel's stack, which adds up the
 deepest chain of calls with an interrupt on top and wants 3 KiB of the 16 left. Main 51b16cfe6 alone is at

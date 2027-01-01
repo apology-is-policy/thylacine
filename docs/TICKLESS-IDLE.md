@@ -631,6 +631,10 @@ each kernel on the Pi (KVM), three on the Mac (HVF):
 | of a host core | 5.1 to 9.1 % | 3.1 to 3.5 % |
 | ms from power-on to the shell, with the suite | 118,647 to 124,416 | 118,467 to 123,381 |
 
+With 9.11 to 9.13 on top (5565cfed4, three starts on each machine): on the Pi 1,097 to 1,130 wakes by the re-poll, 1,107 to
+1,130 by an IPI, 489 by a deadline, 3.3 to 3.8 % of a core. On the Mac 857 to 898, 902 to 978 and 792 to 932, 2.9 to
+3.4 %, and 120,667 to 125,678 ms to the shell. That the deadlines wake the Mac's guest more often now is 9.13's price.
+
 The counts are the figure to go by. What share of a core an idle guest costs on the Mac
 depends on the host as well: three starts of one kernel gave 5.1, 8.8 and 9.1 % with the
 same wakes. HVF's slow resume of a CPU that sleeps deeply is why the re-poll is 4 ms and not
@@ -1001,6 +1005,29 @@ sleeps of long ones, and a CPU whose sleeper comes every 2.5 ms would have no ot
 
 A CPU that asked for less has allowed for its timer. So behind such a sleep it is late 2 ms after the deadline, as at a
 tick, and `host_slack` is for those that do not know their timer yet.
+
+Measured with it, started as the app does it, 4,000 sleeps with each kernel, in four rounds of all six lengths. How
+late they ended, in ms: the rounds' medians, and the latest of all.
+
+| asked | main b2241152b | with this section (a41641963) |
+|---|---|---|
+| 1 ms | 0.51 to 0.52 / 3.24 | 0.01 to 0.02 / 2.64 |
+| 2 ms | 0.93 to 1.02 / 1.62 | 0.01 to 0.03 / 9.64 |
+| 4 ms | 1.49 to 1.98 / 7.71 | 0.01 to 0.03 / 1.84 |
+| 8 ms | 0.88 to 1.01 / 17.33 | 0.02 to 0.04 / 3.63 |
+| 16 ms | 0.76 to 0.90 / 13.46 | 0.02 to 0.04 / 7.30 |
+| 32 ms | 0.78 to 0.97 / 17.09 | 0.02 to 0.05 / 6.63 |
+
+The latest ones are the Mac's own (S29-852). Over 2.5 ms late were 11 sleeps with main and 14 with this, and 23 of the
+25 meet a stall that two programs on the Mac saw beside the guest, a critical timer and four ordinary threads that wait as
+its CPUs do; at random times 0.1 would. Without any guest those threads were late 36 times in 55,859, by up to
+18 ms. The two that are left met the lines that the kernels of this measurement print, CPU 0 with IRQs masked.
+Nor does a guest with this kernel make the Mac stall: in four guests of 8,000 sleeps, the two kernels in turn, the
+critical timer counted 7.1 and 9.2 stalls a minute beside this one (5565cfed4) and 2.0 and 50.6 beside main's
+(5352d5d81), with the Mac's own load.
+
+What it costs are wakes: for a deadline the CPU wakes two or three times now. An idle guest on the Mac wakes 2,627 to 2,745
+times in ten seconds, where it was 2,096 to 2,164 without this section, and 7,869 to 7,968 on main.
 
 Why here and not in the host: under Apple's controller the vCPU waits inside `hv_vcpu_run()`, and nothing that
 QEMU asks of its own timers reaches it. A thread with a time constraint would be woken to the
