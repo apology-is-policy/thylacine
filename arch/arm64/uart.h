@@ -67,6 +67,10 @@ void uart_keep(const uint8_t *b, uint32_t n);
 void uart_putc(char c);
 void uart_puts(const char *s);
 
+// How long the boot CPU has waited for the serial wire, in counts of timer_get_counter: a real line
+// of 115200 baud takes 87 us for a character, and the FIFO holds 16. Counted before timer_init as well.
+uint64_t uart_waited(void);
+
 #ifdef KERNEL_TESTS
 // #67 regression helper (test-only). Proves uart_putc BOUNDS its TXFF spin --
 // it points the driver at a scratch region whose FR reads TX-full forever, IRQ-
@@ -74,6 +78,12 @@ void uart_puts(const char *s);
 // the byte (a bounded, lossy TX beats an interrupt-dead CPU when the host serial
 // consumer stalls). An unbounded spin would hang the boot inside this call.
 bool uart_selftest_tx_bounded(void);
+
+// What uart_waited says of such a wire: `standing` for the character that is waited for, whole, beside what
+// `went_by` in it and the ns that it takes `at_least`; `given_up` for the next one, which gets one look; and
+// `with_room` for one that the wire takes. Only on the boot CPU.
+struct uart_waits { uint64_t standing, went_by, at_least, given_up, with_room; };
+struct uart_waits uart_selftest_waits(void);
 #endif // KERNEL_TESTS
 
 // A-4c-1: kernel UART console RX.

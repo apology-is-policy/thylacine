@@ -206,7 +206,7 @@ fn a_message_has_a_length() {
 }
 
 #[test]
-fn there_are_two_files_and_nothing_else() {
+fn there_are_three_files_and_nothing_else() {
     let mut m = model();
     let mut c = Client::ready(&mut m);
     let qid = |kind: u8, path: u64| [&[kind, 0, 0, 0, 0][..], &path.to_le_bytes()].concat();
@@ -216,7 +216,11 @@ fn there_are_two_files_and_nothing_else() {
     assert_eq!(c.walk(0, 3, &["3"]), walked(&[qid(0, 3)]));
     assert_eq!(c.walk(0, 4, &["2", "..", "3"]), walked(&[qid(0, 2), qid(0x80, 0), qid(0, 3)]));
     assert_eq!(c.walk(2, 5, &["..", "..", "3"]), walked(&[qid(0x80, 0), qid(0x80, 0), qid(0, 3)]));
-    for name in ["1", "4", "0", "", "02", "2/", "23", ".", "system"] {
+    assert_eq!(c.walk(0, 6, &["health"]), walked(&[qid(0, 0x100)]), "no partition's number");
+    assert_eq!(c.walk(6, 7, &["..", "2"]), walked(&[qid(0x80, 0), qid(0, 2)]));
+    assert_eq!(c.walk(6, 9, &["2"]), Err(E_NOTDIR));
+    assert_eq!(c.attr(6), Ok((0o100400, 0xffff_fffe, 0xffff_fffe, 0)));
+    for name in ["1", "4", "0", "", "02", "2/", "23", ".", "system", "Health", "healt", "health2", "256"] {
         assert_eq!(c.walk(0, 9, &[name]), Err(E_NOENT), "{name}");
     }
     assert_eq!(c.walk(2, 9, &["2"]), Err(E_NOTDIR));
@@ -234,7 +238,7 @@ fn there_are_two_files_and_nothing_else() {
     assert_eq!(c.attach(0), Err(E_BADF));
     assert_eq!(c.ask(P9_TATTACH, &[&[8, 0, 0, 0], &[1, 0, 0, 0], &text(""), &text(""), &[0; 4]]), Err(E_OPNOTSUPP));
     // Sixteen fids and no more, and one that is clunked is free again.
-    for n in 0..10 {
+    for n in 0..8 {
         assert!(c.walk(0, 100 + n, &[]).is_ok(), "{n}");
     }
     assert_eq!(c.walk(0, 200, &[]), Err(E_NFILE));
@@ -285,6 +289,74 @@ fn each_file_has_one_who_uses_it() {
     c.lopen(4, 1).unwrap();
     assert_eq!(c.read(4, 0, 1), Err(E_BADF), "for writing alone");
     assert_eq!(c.write(4, 0, &[1]), Ok(1));
+}
+
+/// A program that is about to write reads here whether the card needed help so far (docs/BOARD-STORAGE-DESIGN.md section 13).
+#[test]
+fn how_the_card_has_done_is_a_file() {
+    let mut m = model();
+    let mut c = Client::open(&mut m);
+    let good = b"repeated=0 failed=0 held-back=0 khz=50000 lines=4\n";
+    c.walk(0, 5, &["health"]).unwrap();
+    for (flags, why) in [(1, E_ROFS), (2, E_ROFS), (3, E_INVAL), (0o1000, E_PERM), (0o100, E_PERM), (2 | 0o2000, E_PERM)] {
+        assert_eq!(c.lopen(5, flags), Err(why), "{flags:o}");
+    }
+    assert_eq!(c.read(5, 0, 100), Err(E_BADF), "it is not open");
+    let asked = c.card().commands;
+    c.lopen(5, 0).unwrap();
+    assert_eq!(c.read(5, 0, 100).unwrap(), good);
+    assert_eq!(c.read(5, 0, 1 << 20).unwrap(), good, "however much is asked for");
+    let mut whole = Vec::new();
+    while let Some(&b) = c.read(5, whole.len() as u64, 1).unwrap().first() {
+        whole.push(b);
+    }
+    assert_eq!(whole, good, "in any pieces");
+    assert_eq!(c.read(5, 9, 3).unwrap(), b"0 f");
+    for past in [good.len() as u64, 95, 96, 97, 1 << 32, u64::MAX] {
+        assert_eq!(c.read(5, past, 10).unwrap(), b"", "{past}");
+    }
+    assert_eq!(c.write(5, 0, b"repeated=1"), Err(E_BADF));
+    assert_eq!(c.fsync(5), Err(E_BADF));
+    c.walk(0, 6, &["health"]).unwrap();
+    assert_eq!(c.lopen(6, 0), Err(E_BUSY), "one at a time, for there is one text");
+    assert_eq!(c.card().commands, asked, "and the card heard nothing of all this");
+
+    // It is what it was at the open, and the next open makes it anew.
+    let at = c.card().commands + 1;
+    c.card().plan = vec![(at, Fault::NoAnswer)];
+    assert_eq!(c.read(3, 0, 512).unwrap(), sector(POOL_AT.0));
+    assert_eq!(c.read(5, 0, 100).unwrap(), good);
+    c.clunk(5).unwrap();
+    let now = |c: &mut Client| {
+        c.lopen(6, 0).unwrap();
+        let said = std::string::String::from_utf8(c.read(6, 0, 100).unwrap()).unwrap();
+        c.clunk(6).unwrap();
+        c.walk(0, 6, &["health"]).unwrap();
+        said
+    };
+    assert_eq!(now(&mut c), "repeated=1 failed=0 held-back=0 khz=50000 lines=4\n");
+    assert_eq!(now(&mut c), "repeated=1 failed=0 held-back=0 khz=50000 lines=4\n", "to ask sets nothing back");
+    let at = c.card().commands;
+    c.card().plan = vec![(at + 1, Fault::NoAnswer), (at + 3, Fault::NoAnswer), (at + 5, Fault::NoAnswer)];
+    assert_eq!(c.read(3, 0, 512), Err(E_IO));
+    assert_eq!(now(&mut c), "repeated=1 failed=1 held-back=0 khz=50000 lines=4\n");
+    let mut said = std::string::String::new();
+    c.server.disks().at_the_end(|what| said = format!("{what}"));
+    assert!(said.starts_with("NOT CLEAN, at 50000 kHz at most over 4 line(s); 1 request(s) failed for good, ") && said.contains("; 1 request(s) had to be repeated "), "{said}");
+
+    let mut m = model();
+    m.broken_line = true;
+    let mut c = Client::open(&mut m);
+    c.walk(0, 6, &["health"]).unwrap();
+    assert_eq!(now(&mut c), "repeated=0 failed=0 held-back=1 khz=25000 lines=1\n");
+}
+
+/// The longest that it can get.
+#[test]
+fn how_the_card_has_done_fits() {
+    let most = crate::Health { repeated: u32::MAX, failed: u32::MAX, held_back: true, khz: u32::MAX, lines: u32::MAX };
+    let text = "repeated=4294967295 failed=4294967295 held-back=1 khz=4294967295 lines=4294967295\n";
+    assert_eq!(crate::Numbers::of(most).from(0), text.as_bytes());
 }
 
 #[test]
