@@ -17,7 +17,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: native-program
-          run-id: 53073814007
+          run-id: 53088054804
           github-token: ${{ github.token }}
           path: prog
       - name: what it needs
@@ -30,9 +30,9 @@ jobs:
           for d in prog planted; do [ -s $d/boosty.zst ] || continue; zstd -q -d $d/boosty.zst -o $d/boosty; chmod +x $d/boosty; ln -s boosty $d/pagepaint; cp -r .t/* $d/; ldd $d/boosty | grep 'not found' && exit 1; done; true
       - name: some
         run: |
-          cd prog; for n in 1 2 3; do s=$(date +%s); ONLY="saves-worker-piles" bash windowtest.sh "$PWD/boosty" "$PWD/pagepaint" d-$n > o-$n 2>&1 || true; echo "SOME try $n: $(grep -c '^WINDOW ok' o-$n) ok, $(grep -c '^WINDOW RED' o-$n) red, $(( $(date +%s) - s ))s, $(grep '^secure lines' o-$n)"; done
-          for t in saves-worker-piles; do tail -n 9 d-1/$t.err | cut -c1-200 | sed "s/^/SAYS $t: /"; done
-          for t in saves-worker-piles; do echo "SOME $t: $(grep -lE "^WINDOW ok $t( |:|\$)" o-? | wc -l) ok, $(grep -lE "^WINDOW RED $t( |:|\$)" o-? | wc -l) red"; done
+          cd prog; for n in 1 2 3; do s=$(date +%s); ONLY="saves-worker-passes saves-worker-floods saves-worker-plain saves-worker-bytes saves-worker-typed saves-worker-asked-whole sockets-large sockets-large-sends sockets-secure sockets-secure-sends sockets-leaves" bash windowtest.sh "$PWD/boosty" "$PWD/pagepaint" d-$n > o-$n 2>&1 || true; echo "SOME try $n: $(grep -c '^WINDOW ok' o-$n) ok, $(grep -c '^WINDOW RED' o-$n) red, $(( $(date +%s) - s ))s, $(grep '^secure lines' o-$n)"; done
+          for t in saves-worker-passes saves-worker-floods saves-worker-plain saves-worker-bytes saves-worker-typed saves-worker-asked-whole sockets-large sockets-large-sends sockets-secure sockets-secure-sends sockets-leaves; do tail -n 9 d-1/$t.err | cut -c1-200 | sed "s/^/SAYS $t: /"; done
+          for t in saves-worker-passes saves-worker-floods saves-worker-plain saves-worker-bytes saves-worker-typed saves-worker-asked-whole sockets-large sockets-large-sends sockets-secure sockets-secure-sends sockets-leaves; do echo "SOME $t: $(grep -lE "^WINDOW ok $t( |:|\$)" o-? | wc -l) ok, $(grep -lE "^WINDOW RED $t( |:|\$)" o-? | wc -l) red"; done
           grep -hA4 '^WINDOW RED' o-? | cut -c1-300 | head -n 80
       - name: some planted
         if: always()
