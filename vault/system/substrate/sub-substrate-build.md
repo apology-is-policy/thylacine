@@ -73,7 +73,8 @@ kernel of a board's card, which is `--release --production` and goes with an arc
 The firmware query and all three read profiles use `tools/board_ramfs.py`
 for isolated Cargo builds, ELF checks and checked publication to a new
 name. The front ends separately fix the programs and expected members.
-Save the reported Rust and Cargo versions for the fresh comparison on
+On a host that has the sources of Rust's library installed, rustc names these by their place there, in every panic message. The builder gives
+them back the name that they have without (`/rustc/COMMIT`), so the bytes do not say which kind of host it was. Save the reported Rust and Cargo versions for the fresh comparison on
 the day of a trial. The private builds enable the ordered-counter feature
 of [[sub-libthyla-rs]]. In each linked board-owner and cardfs, require
 a CNTVCT_EL0 read and an adjacent preceding ISB for every such read.
@@ -448,6 +449,8 @@ The lever selects a kernel, never a ramfs. `build/ramfs.cpio` is shared by every
 kernel dir, so its contents cannot differ by image. The bridge's EL0 probe,
 `loom-bridge-probe`, therefore sits in the curated `usr_bins` list of every
 image. The kernel test holds it to the verdict its own lever implies.
+
+`build_stratumd` tells CMake the compiler and the linker of this build (`LLVM_PREFIX`, `LLD_PREFIX`); the toolchain file's own are the Mac's.
 
 Stratum's source is `$STRATUM_SRC` when it is set, else the checkout at
 `~/projects/stratum` (`stratum-src.sh`). Its tree is at the repository's root;

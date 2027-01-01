@@ -23,6 +23,14 @@ code:
   - usr/board-read/src/write.rs
   - usr/board-read/src/write/tests.rs
   - usr/board-read/src/board-write.rs
+  - usr/board-read/src/hand.rs
+  - usr/board-read/src/board-pool.rs
+  - usr/board-read/src/worker.rs
+  - usr/board-read/src/pool.rs
+  - usr/board-read/src/pool/list.rs
+  - usr/board-read/src/pool/work.rs
+  - usr/board-read/src/pool/course.rs
+  - usr/board-read/src/pool/tests.rs
   - usr/lib/vcmail/src/lib.rs
   - usr/lib/vcmail/src/tests.rs
   - tools/test-board-owner.py
@@ -30,6 +38,12 @@ code:
   - tools/test-board-read.py
   - tools/board-read-card.py
   - tools/test-board-write.py
+  - tools/test-board-pool.py
+  - tools/board-pool-ramfs.py
+  - tools/test-board-pool-ramfs.py
+  - tools/board-pool-card.py
+  - tools/board-pool-judge.py
+  - tools/test-board-pool-judge.py
   - tools/board-write-card.py
   - tools/board-write-ramfs.py
   - tools/test-board-write-ramfs.py
@@ -42,7 +56,7 @@ hazards: []
 abis: []
 design: ["docs/BOARD-STORAGE-DESIGN.md sections 11 and 13"]
 created: 2026-12-28
-updated: 2026-12-31
+updated: 2027-01-01
 ---
 ## Purpose
 
@@ -138,6 +152,20 @@ On the unit it ran once, cold, on 2027-01-01 (66335ac13): the firmware's five an
 Both programs write a line to the console in one call. They made one call for each piece of the format string once, and in the first start with a card that was taken out
 (`pulled`, 2026-12-29) the server's line landed in the middle of the reader's: `answer cardfs: the card is gone`, and `-5.` on a line of its own.
 `tools/check-console-lines.py` refuses that form in the whole tree.
+
+**The one that lets Stratum have the card** (`board-pool`, the third program; it has run nowhere yet; [[dec-2027-01-01-a-pool-from-ram-first]], BOARD-STORAGE-DESIGN 14). `list.rs` is docs/BOARD-POOL-LIST.md in code: 56 and 23 steps, 968 and 314 calls with a number, and the pool behind each of them.
+`course.rs` is a start from the Warden's first word to the one last line. One thread decides everything and has the clock. It hands each request that a file server could leave without an answer to another thread (`Board::begin`, `Board::answer`), one at a time, and at every turn of every wait it looks at the time, the Warden, the card's server and the pool's server, and takes what that one says. That one has six lines, each once and in their order, and the first of them says whether it opens its disk for reading alone (`ro=1`); any other line ends the start, and so do the last two before `halt` was asked for.
+A step counts as saved with the good answer to its last sync. The last three have none: `halt` alone saves them, and their lines on the film say so, for whoever has only the film takes the step before the last line for a saved one. From the close of the card's session on the Warden may end, and so may the card's server: neither end is a surprise while the close has no answer yet. Before the last line it says `calls: synced=F asked=G short=none halt=good|no`, which the Mac's judge takes. The text has a number for `short` too, so many bytes of the last write and none behind them. This program never gives one: the kernel answers a write with the bytes of the requests before one that failed, and that one may have been carried out. An end that is not in order kills and reaps the pool's server, asks the card's server for failed requests, closes the session last and waits for everybody: only all of it together gives the line that nobody has the card any more, and anything else *not known*.
+The traits say who may wait: `World` and `Leave` have no call that waits for a file server, `Session` and `Hand` have, and `Board`, which is all that the thread with the clock gets, wants the first two alone. `worker.rs` is the other thread: one job at a time over a word that both wait on
+(`FREE`, `ASKED`, `DONE`), the session with the card's server, the one with the pool's as joey opens it (`T_ATTACH_9P_LOOSE`), one partition and one file. Which calls a job is, how each name is opened, which answer counts and what is closed stands in `pool/work.rs`, over a trait that has the kernel's calls one by one, so the host runs it; `worker.rs` has these calls, and its flags are held beside the kernel's when it is compiled. Each `close` is asked for its own answer. What is not open is `SHUT` (-9) and never -1, for with that the kernel would look for the pool's names among the files of this machine's own memory. `halt` is asked once, through `fshalt::device::FileServer`, and only of the
+process that was started here. `hand.rs` has the Warden's start, the question for its leave and `health` for both programs that write. `ARGUMENTS` in `course.rs` is what joey starts the pool's server with, without corvus; a look has `--read-only` behind it. joey's has a memory account of its own, and this one has none.
+`tools/test-board-pool.py` runs the crate's tests for it: both starts over a made-up machine, one thing wrong at each of 143 requests in 17 ways (the start is good exactly when that thing has changed nothing, and the last line is true each time), and single cases for the rest. It holds the steps of `list.rs` beside the tables of the frozen text, and `ARGUMENTS` beside joey's source. With `--mutants` each planted fault has to turn
+something red.
+The other thread's part runs over a kernel that writes down what it is asked for: the calls of each job, and each of them failing once. Each of the 157 faults planted in the three files has been seen (2027-01-01): 155 on GitHub's machines, and two that no test had asked for, the server's last words before its `halt` and an errno kept as a folder, behind a cure of the tests. The first guest (GitHub, QEMU 11.2's Pi 4) found what none of them was: the program listened for stratumd before it had started one, for which the made-up world had a kinder answer than the real half. That world answers as the real half does now, and the old course is one of the faults. Since then both starts run over one card in the emulator, one behind the other, and the Mac's judge finds every file behind each. Cut behind each of their 6158 write requests, and inside of those with several blocks, the pool always stands at a place that the list has. Each of these requests left out by itself is seen by the judge behind its own commit, all 6158, and Astra's comparison, which shares no code with it, agrees on the cards before, between and behind the two starts (the design, section 14).
+`tools/board-pool-ramfs.py` packs its image, for the unit (`--cm4`) or the emulator (`--qemu-owner`), with a stratumd that is given by its path and its digest, the pool's key (mode 0400, without a passphrase) and the line `board-pool.card`; what it asks of the other programs is board-write-ramfs.py's. An image has the key of its pool in it, so it is made readable for its owner alone.
+`tools/board-pool-card.py make` makes that pool with Stratum's own tools, as large as the partition, its key and the lines of both starts, and gives it out only when the judge finds the text's section 2 in it: one made with Stratum 67f83068 has the Mac's group and is refused (S29-855L). `lay` puts all that these tools have written into partition 3 of an image, and the rest of the partition keeps what it has.
+`tools/board-pool-judge.py` is the Mac's judge, with code of its own. It reads the steps out of the frozen text, whose digest it knows, holds the four copies of Stratum's label beside each other (one good one is enough for a server, which says nothing of the rest): their 63 blocks hold 63 generations that follow each other, and behind an early end only the next one may differ, in an order that Stratum writes in (`ring`). Its first line names the judge and the host's Stratum by their digests, and `HOSTSHA256` refuses any other build. Then it has the scrub go over one copy of the pool (`tools/board-pool-scrub.c`, which says too how many of the two maps of Stratum's nodes are whole with their heads, and how many nodes the mount found free in the map that a tree is in: a mount mends both, and says nothing of it) and a stratumd that only reads serve another, and takes every name, right, link and byte over a small 9P client. The two ends in order want the whole pool. For an early one it has the four grades of section 7, from the program's numbers or from the last step that was seen to be saved. For a step without a save of its own it gives no verdict, and names the last one that has: on a whole card of a start that stood still there it would else miss what nobody has promised.
+`tools/test-board-pool-judge.py` holds it against pools that are made up from its own list: every place between two saves, a cut in a write, a count that is too low, each state of section 7's table and its neighbours, numbers that do not fit, and a made-up 9P server and a made-up daemon that are each wrong in one thing. `--mutants` plants faults in the judge.
 
 ## Data structures
 

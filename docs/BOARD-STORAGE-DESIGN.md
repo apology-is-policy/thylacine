@@ -1,8 +1,8 @@
 # A disk for a board: the SD card
 
 2026-12-28 (leda), approved by the operator the same day (section 10). Steps 1 to 5 of section 9 are built: the card's driver (`usr/lib/sdhci`), the card's
-server (`usr/cardfs`), joey's two words and two files, and stratumd's `--device-fd`. On QEMU's Raspberry Pi 4 the machine starts from a card (section 8). No real card and no real
-controller has been driven.
+server (`usr/cardfs`), joey's two words and two files, and stratumd's `--device-fd`. On QEMU's Raspberry Pi 4 the machine starts from a card (section 8). On the uConsole itself two
+programs have used a real card from RAM, one that only reads (2026-12-31) and one that writes listed places (2027-01-01, section 13). No pool has been on a real card yet (section 14).
 
 The first board is ClockworkPi's uConsole with a Compute Module 4 (docs/BOARD-MEMORY-DESIGN.md). The facts about it come from Astra's review of
 that machine. This is the design for S1 to S3 of its storage part.
@@ -357,7 +357,7 @@ is told that there is a card (the server posts `/srv/card` before its own READY,
    The second start had the mended server (f18b6ed64), a new salt and the same card, put in while the unit was off. As many places and bytes were right, though not the same ones: the 128 scattered places come from the salt (Astra). **No request had to be repeated**, the server and the owner ended in order, and the
    verdict was that the card reads right. The slot's clock was at 99,997,560 Hz, the card named 0x8003 again. Three pictures of the film, 0.3 s from the first to the last, have both partitions between them. What neither start shows: the card's own
    clock and its voltage, which nobody measured, the rest of the two partitions, a card that was not put in cold, and anything about a write.
-3. Only then a pool on a card that may be lost (behind a start that writes without one, section 13), and later the cuts of the power (section 9, step 6). What the owner's end means there is section 12. The save by the clock that this step
+3. Only then a pool on a card that may be lost (section 14; behind a start that writes without one, section 13), and later the cuts of the power (section 9, step 6). What the owner's end means there is section 12. The save by the clock that this step
    waited for is there (vote 45, main 7321b7d21): what was written more than about six seconds before a cut is on the card.
 
 **A card that cannot be at 1.8 V** would take one unknown out of step 2: an SDHC card of the older kind (SD 2.0, 4 to 32 GB, without the UHS mark), for 1.8 V came
@@ -539,3 +539,142 @@ It was switched off by ON/OFF 89 s after that. The Mac refused one mount and rea
 `card-notice=none` stays with the reading start alone. Each half is reviewed by the other, and both in one audit round, before a card is made.
 
 **Decided between the two.** Astra wanted the five questions and the slower dividers in a reading start of their own first. The leave to write catches on the very start that matters what that one was for, and saves one more start under the assumption of 3.3 V.
+
+## 14. A pool on a card that may be lost, from RAM (voted 2027-01-01, dec-2027-01-01-a-pool-from-ram-first; with Astra, #bare-metal 2791 to 2812; not built yet)
+
+Step 3 of section 11 in its smallest form. A program that starts from RAM serves partition 3 with Stratum's own server, writes one fixed list of files, ends everything in order, reads all of it back through a server
+that is started anew, and says so. The power goes by hand, and the Mac looks at the card. Then the same card starts a second time, and finds what the first start has left.
+
+**Why not the installed system.** Nobody can type on the unit, and nothing there can switch the machine off. A login would show a prompt to nobody, and joey, two disks, the pivot, corvus and a session would all run for the first time in the same start: whatever went wrong there, a film would hardly say where.
+What a person's files rest on is less: the card's server, Stratum's server on top of it, and the order in which the two end. That is what this step has, as the installed system has it, and nothing beside it.
+
+**What is as installed, and what is not**
+
+| | |
+|---|---|
+| as installed | `stratumd` itself, born with the file of `card/3` as its descriptor and without a right to hardware; joey's arguments for it, the save by the clock after 5 s among them; the pool as large as partition 3, with the cipher of a person's pool (`xchacha20-siv`, for a processor without AES); the writes through the kernel's own 9P client, over a session that is opened as joey opens it, so that the kernel keeps pages and small writes for a while (`T_ATTACH_9P_LOOSE`); `halt`, its answer, the daemon's end |
+| not | no joey, no system disk, no pivot, no login, no home, no corvus (`--corvus-socket` is left out). No program comes from the card. Nobody formats: a pool that is not the one that the Mac has made is not written to. joey's `stratumd` is born under a memory account of its own, and this one under none |
+
+joey takes the pool only beside the system's disk, and stays as it is (Astra). The program has the handoff once more, in its own code, and a host test reads joey's arguments and the program's, and fails for any difference but the one named here.
+
+**The pool** is made on the Mac, with Stratum's own tools, as large as the partition, 63,225,987,072 bytes. It has one file, with the plan's number in it. Measured on 2027-01-01: such a pool has 303,104 bytes that are not zero, in 12 places at both ends. The Mac lays all that the tools have written, zeros too, 1.3 MiB. The key in the image is made with this pool and opens no other. The rest of the
+partition keeps what it has, the traces of section 13 among it, as a used disk would. Partition 2 keeps its bytes and is never written.
+
+**The list**, from the plan's salt alone, and made three times: by the program, by the Mac and by Astra's comparison, each with its own code. What they have in common is a text that is written and frozen first, docs/BOARD-POOL-LIST.md: how the bytes come from the salt, every name, where a step begins and ends, kinds and rights, and which states an early end may leave. At most 24 MiB in the first start and 8 in the second. About 60 steps, one after the other, each file closed before the next step begins:
+
+| | |
+|---|---|
+| lengths | 0, 1, and one byte around 512, 4096, 64 KiB, 128 KiB and 1 MiB; one file of 8 MiB |
+| names | folders in folders, one folder with 200 small files, a name of 255 bytes |
+| changes | more at the end, other bytes in the middle, cut short, made longer, a new name, a new name over a file that is there, into another folder, removed, a folder removed |
+| saves | behind each step an `fsync` of the file and of every folder in which a name has changed. Only when all of these are answered the step counts as *saved*; to close a file is no save. The last three files have none. The end has to leave them saved, and whether the clock of 5 s has done it before nobody can tell (Astra) |
+
+The second start changes files of the first one too, so that blocks are freed and used again over two mounts.
+
+**The course of a start**
+
+1. One session with the card's server, open in the first program from here to the end. As section 13, steps 1, 3 and 4: the owner's five questions, the pool's contract for the clock, the card's server, 30 s in which the slot has been good, `health` without a flaw, opened behind the last look and before the question, and the Warden's leave. The Warden's entry for that start is taken as it is (Astra).
+2. During the 30 s the pool is *looked at*: partition 3 is opened for reading alone, a `stratumd --read-only` serves it, every folder is listed and every file is read and compared, nothing that it says may be of damage, the server is ended and waited for. Each look has a daemon and a session of its own. That again, until the time is over. What has to be found the image says, and not the pool: in the first start's image the pool as it was made, in the second's what the first has to leave, whole. Anything else, and nothing is written. So a card that has changed is not written to again with the same image, and a pool that has fallen back to an earlier state is not taken for a new one. A card that still is just what the image wants, after a start that ended before anything stayed, could be started again (Astra): against that stands the yes for each start, and that nothing starts the unit by itself.
+3. Behind the leave partition 3 is opened for writing, and the `stratumd` that writes starts. Before it asks for that opening the program notes that something *may* be written from now on: the opening may hang, and a daemon writes when it opens a pool, before the first step. The list, step by step. The console has number and name of each step before it is asked for, and the program waits 0.3 s behind that line, for the film's sake (section 13). The lines of the last three, which have no save of their own, say that `halt` alone saves them.
+4. The end, in this order, and each has to be good before the next one begins:
+
+   | | Good is | At most |
+   |---|---|---|
+   | all files and the session with `stratumd` are closed | each close without an error, asked of the call itself: it sends what the kernel has kept of the file, and nobody else would say that this was refused | 2 min |
+   | `halt` is written to its control file | the answer that all is committed. EIO, EROFS and every other answer are not | 5 min |
+   | that `stratumd` ends by itself | its status is 0, its last line says `clean shutdown`, and none before it is of damage or of a write that failed | 1 min |
+   | `health`, opened anew behind that | no request repeated, none failed, the card not held back | |
+   | the pool is looked at once more, as in 2 | everything as the whole list leaves it | 10 min |
+   | `health`, opened anew behind that daemon's end | as above. A look that was repeated may still give the right bytes (Astra) | |
+   | every handle of partition 3 and the session with the card's server are closed | the server ends by itself. What its status was the Warden knows, and ends with an error for any but 0 | 1 min |
+   | the Warden asks the owner anew, and ends | its status is 0, and the list of the processes, read behind that, has neither a `stratumd` nor the card's server, the owner or the Warden | 1 min |
+
+5. The verdict: *THE POOL IS CLOSED AND READS BACK. Nobody writes to the card any more. It is safe to switch off. Whether it stays without power is for the Mac to say.* The last line of the card's server has to be on the film above it: the program cannot see whether it came out (Astra), and says so.
+
+**Why `health` behind the daemon's end.** Its status alone is not enough. Behind the answer to `halt` the daemon commits once more, and where that fails it still says `clean shutdown` and ends with 0 (read in Stratum 67f83068, S29-854L; it is mended there first). The line of section 12 at the close of the pool's file may be out before something fails as well (Astra).
+The card's server has counted every request, and nobody else can ask the card for one.
+
+**The bounds are kept by a thread of their own** (Astra). The one that works waits inside of calls that a server may never answer, so another one has the clock, the Warden's output, the pipe that ends with the card's server and the daemon's words, looks at all four at every turn of every wait, and ends the start if the first one is stuck. It gets no call that waits for a file server: the program's types have none for it.
+What the daemon says it takes as it comes, for a full pipe would stop that one, and only its six lines are allowed, each once and in their order, the first of which says whether it opens its disk for reading alone: so a flood is over at its first wrong line, or after 400 bytes without an end (Astra asked for a bound). One place in the program says the last line, once, and behind it nobody begins anything: step M is known only when nobody can ask for another one.
+
+**Partition 3 is opened once for each look, perhaps some dozens of times in one session**, and a file of the card's server is open once at a time. The kernel may send the end of a closed file a little later. So EBUSY is asked again for 10 s where the program itself had the file before, and only when that daemon has been waited for and every handle is closed. Between two tries it looks at the Warden, the pipe and the clock, and it says how many there were. Any other error, and an EBUSY that stays, ends the start. No request for data is ever repeated.
+
+**Why a server of its own reads back.** The kernel keeps pages of a session, and a `stratumd` has a cache. Both go with the one that has written. So what the second one gives has come from the card, and the last that happens on the card before the power goes is reading.
+
+**No second try and no way past.** An installed machine asks a failed save once more, and goes on without it in the end, for a person wants to leave (POWER-DESIGN 5). Here a failed save is what the start is for. `fshalt::carry` is not used: it ends in a machine that is switched off. What both share, the daemon's `halt` and its pid, comes from the same library.
+
+**A start that ends early.** From the first wrong answer on nothing more is asked for. To close what the program has is not enough, and the Warden does not help: behind its leave it takes a closed pipe for a program that is done, and waits for the card's server (Astra). And that one lives as long as anybody has its session, a `stratumd` with its file among them. So:
+
+1. The `stratumd` that runs is killed and waited for. That closes its file.
+2. `health`, opened anew, has no request that failed for good: a command that was given up need not be over on the card (Astra).
+3. The program closes its own handles, the session last. The card's server finishes what it has in hand, for it does one thing after the other, and ends by itself.
+4. The Warden ends with 0, and nobody is left.
+
+Only all of it together says that nobody has the card any more, and that no command is under way. A server that somebody *killed* does not say it: the command that it had given to the card may not have been done. So a start that loses its slot's owner behind the leave, where the Warden stops the server at once (section 12), always ends in the last of these lines:
+
+| The last line | When |
+|---|---|
+| *THE POOL IS CLOSED AND READS BACK. ... It is safe to switch off.* | everything above was good |
+| *NOTHING WAS WRITTEN. No file of the card was opened for writing.* | no opening for writing was attempted. That rests on what this program has asked for and on nobody's end: before the leave the Warden takes every end of the server for a fault, a good one too, and ends with an error (Astra). Who still runs is a line of its own before this one |
+| *THE TEST ENDED EARLY, AND SOMETHING MAY BE WRITTEN: step K is saved, step M was asked for. Nobody has the card any more.* | the four above were seen |
+| *IT IS NOT KNOWN WHETHER THE CARD IS STILL WRITTEN TO.* With K and M, if there are any | an opening for writing was attempted, also one that never answers, and one of the four was not seen, or was not in order |
+
+Behind the last one the unit is switched off all the same, after ten minutes. Those ten minutes prove nothing (Astra): they are there because most of what could still be under way is over by then, and the Mac judges as for any early end.
+
+**What the Mac does.** Before: as in section 13, a digest of each 64 KiB of the whole card before it goes in. After, with the mount refused: every byte once more.
+
+- Outside of partition 3 every piece is as it was.
+- Partition 3 goes whole into a file during that one reading. A piece is a hole there only where the Mac has *read* zeros, and nothing is put together from what ought to be on the card (Astra). On 2027-01-01 just 257 of the partition's pieces had anything in them, 16 MiB. Then each piece of the file is compared with its digest from that reading, and the file is closed to all writing. One that is short, or a disk of the Mac's that is full: no verdict. The card is not needed from then on.
+- Each look at the pool has a clone of that file, for a check that may write must not change what the next one sees. Stratum's scrub goes over one. Its server serves another, for reading alone, and every folder and every file is compared: names, kinds, lengths, rights, the end of each file, every byte; nothing missing, nothing more, no name twice, and no listing that breaks off. Of what the server says each line has to be one that a whole pool gives, for it serves a damaged one too, for reading, and says so there alone (Astra). It has to end with 0.
+  `tools/board-pool-check.py` does less: it scrubs and serves one and the same copy, which it lets be written to, and it counts the files that can be read. So this is a tool of its own, `tools/board-pool-judge.py`. Astra compares with code of her own.
+- Stratum's label stands on the disk four times, 256 KiB each, two at either end, and each commit writes one of its first 63 blocks, in all four; the last block is the disk's identity and is written once, when the pool is made (Astra). One good copy is enough for a server: it opens such a pool and says nothing of the rest. A card that loses a bit of each address wrote the two at the far end elsewhere, in a guest on 2027-01-01, and both the program and the files were content. So the judge holds the four beside each other. Generation g goes to block g % 63, so the 63 hold 63 generations that follow each other, or what a new pool has: those that there were, and zeros. One that is in none of the four is missed by that.
+  Behind an end in order, which a good `halt` is whatever came after it, the four are the same. Behind an early one a commit may have been under way. It writes the next block and no other, and in one order: the first and the third copy of its reservation, the older map, that map's head, the second and the fourth copy, and then the four of its last label. So the judge takes what such an order leaves, one copy of it not whole, and nothing else (round 74B: it had taken any one block that differs, however old). In the same way the map of the nodes that Stratum's trees stand in is there twice, each with a head that has its checksum, and each commit writes the older of the two and then its head. A mount that finds one not whole takes the other, marks what the trees use and goes on without a word. So the judge reads both pairs before that mount, and asks the mount how many nodes it had to mark. One pair may be broken only where the newest label has just those first two copies.
+- For the second start the Mac's picture from behind the first one is the one from before it, for every piece outside of partition 1. What partition 1 has then is checked on its own, against the second image.
+- Of a start that ended early: the pool opens and is whole, and the judge says whether what it has is *in order*, *out of order* or *not allowed*, or that there is *no verdict*. What these mean is in the frozen text, by the number of the last sync that was answered and of the last call that was asked for, which the program says before its last line
+  (Astra: a step is too coarse, for inside of it there are saves as well). Where that line is missing the film's last saved step takes its place, and the judge says so. None of the four makes such a start good.
+
+**What an outcome means**
+
+| Seen | Meaning |
+|---|---|
+| the verdict, the last line of the card's server without a flaw, and the Mac finds the list | Stratum's pool stays on this card, for these files, over an end in order. Behind the second start: and the unit can go on with what it has written |
+| the verdict, and the pool is damaged, or a file is not what it has to be | what was answered is not there. No system on this card before the reason is known |
+| the look behind the writing finds a flaw | the same, seen on the unit. The Mac's file says whether the card has it, or only the reading did |
+| ended early, and the pool is in order | the card has a state that the saves allow. One look does not prove in which order they came (Astra). Why it ended is the finding. With the line *not known* no start follows before the reason is known |
+| ended early, and the pool is out of order | a reason that nobody knows yet, in Stratum, in the kernel, in the card's server or in the card. Looked for before anything else |
+| ended early, and the pool is not allowed | the worst that can be found, and the reason why this step comes before a person's files |
+| a piece outside of partition 3 has changed | no further start before that is understood |
+| no last line | K is the last save that the film has: the step before the last one that is named, and never one of those that `halt` alone saves. M is not known: a line before a step says what was meant, and not that it was asked for or that nothing came behind it. But where the film has the line that the pool's server answers that everything is saved, `halt` was answered as good: then all that the list leaves has to be there, and no step is asked for |
+| the second start finds something else than the first one's end | it writes nothing. The Mac has looked in between, so one of the two looks is wrong, or the card has changed since |
+
+**Two starts, and a question before each.** Between them, and only with the second yes, the Mac puts the second start's image into partition 1, and nothing else on the card changes: every piece outside of it has to be as the Mac has found it behind the first start. Each start is cold, with a card that was out of the slot, and wants a yes of its own, which stands for the two assumptions of section 11 too: that the firmware leaves the clock alone, and that the card is at 3.3 V. There is no second one unless the first is right.
+
+**What it does not show.** A login, joey, the system's disk, a home and its key; a power cut while something is written, on the real card; hours of use, a pool that gets full; the clock and the voltage. That a write went astray inside of partition 3, onto a place that no file has, would be a changed piece and nothing else, and the Mac does not know which pieces a pool may change.
+
+**The machine does not switch itself off.** The bus address fits an AXP228, and neither the device tree nor Linux's driver proves the part. If it is one, all of its outputs but LDO1 go off by bit 7 of register 32H. The other bits have meanings of their own, so it would be read first and written once with these as they were, after the storage has ended, and never again where the answer is unclear (Astra, from X-Powers' AXP228 v1.1). On another part the same write may do something else.
+So this step sends nothing to that chip.
+
+**How it is seen without the unit**
+
+- The course over a made-up world on the host, as `board-write` has it, with a planted fault for every line of the tables above. The list, made by both codes, and compared.
+- In a guest, over QEMU's card and the made-up firmware: both starts; a firmware that falls silent before the leave and while files are written; an end of a closed file that comes late, and a handle that somebody has kept; a `halt` that is refused; a `stratumd` that does not end, one that cannot even be killed, and a card's server that hangs in a request; a card that is pulled; the faulty cards of section 13 (a lost bit of the address, a yes without a write, zeros in the rest of a sector); a wrong pool, and one with a file too many.
+- **A cut behind every request, in the guest.** QEMU can log the writes to a block device (`blklogwrites`). From the card as it was before the start and the first n of these, n from 0 to all, a card is put together each time, and each one is judged as a start that ended early, with the step that was saved by then. The log alone is not enough (Astra): it notes a write that failed like one that was done. So it counts only from a run in which every request was answered as good, one after the other, with one pinned version of QEMU, with zeros and flushes taken along, and when all of it together gives the card of that run byte for byte.
+  The idea is that of CrashMonkey for Linux's file systems (OSDI 2018), which found most known faults with few steps on a new file system and a cut behind an `fsync`; that is what this list is. It shows nothing of half a request, of requests in another order, and of what a real card does when its power goes.
+  Done on 2027-01-01, on GitHub, QEMU 11.2.0, Stratum 94920b08: 4752 requests in the first start and 1406 in the second, none of them before the partition was opened for writing. All 6160 cards (one behind each request, and the two from before) are in order, and so are 5887 more that were cut *within* a request of several blocks.
+  The control, over the same logs: each of the 6158 requests is left out by itself, and the card is judged where the commit that it belongs to has just ended, for the next commit frees what it replaces, and a block that nobody uses any more is missed by nobody. All 6158 are seen: 2576 of labels, 2218 of nodes, 722 of data, and 321 each of the map of the nodes and of its head. With none left out the same 323 places are in order.
+  That control judged each card as an end in order alone. As an early end the judge took a lost copy of any older label, or a lost map (round 74B). Since then each label, map and head that is left out is judged as an early end too, and behind each commit all four copies of both labels of the one before are left out at once.
+  At first 389 of 552 were not seen. Most of them had been replaced by a later commit before the judge looked, so that control was wrong. But the map and its head were a gap in the judge: a mount that finds the older pair marks what the trees use, and nobody hears of it. Since then the judge reads both pairs, and asks the mount what it had to mark.
+  Astra's own comparison, written from the same text and with a build of their own, took the three cards (as the Mac made it, behind the first start, behind the second) and agrees at every point: 226 files and 13,644,893 bytes, then 275 and 12,692,839, in 7 folders each.
+- The Mac's whole course over a disk in a file, three times, as before.
+
+**What was refused**
+
+| Way | Why not |
+|---|---|
+| the installed system with a login now | above. It wants a keyboard, and an end that somebody can ask for |
+| joey without a login | joey would get a way through that no installed system has, and the image everything that joey starts |
+| a small pool | its second label would lie in the middle of the card, and nothing would show that a pool of the whole partition opens in a time that anybody waits for |
+| saving only when asked (`thylacine.commit-interval=0`) | easier to judge, and not what will run |
+| Plan 9's way, `fshalt` at a console | the same order, halt the file servers and then the machine, and nobody there to type it |
+
+**Who builds what.** leda: the program, the list, the Mac's half, the rehearsals, `stratumd`'s status. Astra: the Warden's and the owner's side and the check of the package; her own comparison of the files; the power chip. Each half is reviewed by the other, and both in one audit round, before a card is made.
