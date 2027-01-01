@@ -15,6 +15,10 @@
 #   ends      Ctrl+W closes the last tab and with it the window; the shell goes on with status 0
 #   trusted   the same page, once the user's shell has put a directory with that authority in the place of /etc/ssl/certs: it is there
 #   same      the second page as the engine paints it without a window is what the tile has shown, pixel for pixel
+#   sockets   five WebSockets over TLS beside each other: the first goes to a server that never says a word, the others get back what they say, and the line of the silent one
+#             ends with its page
+#   file      a page's service worker makes a file of 150 MB, more than one message between two processes may have: it gives only the beginning before the
+#             user has answered, and the file that the browser saves then is whole, byte for byte
 #   short     a small page and then six that keep 300 MB each, which is more than there is: each gets its memory, for the tabs behind fall asleep by
 #             themselves when memory runs short, the small one first; the last one does not
 #   many      seventy tabs, each with a page of its own, one after the other: the browser lives, the first has been put aside and comes back when it is
@@ -75,8 +79,8 @@ proc words {name top bottom size text} {
     lc_pass "boosty: the tab says: $text"
 }
 # What the host's server has seen of the browser.
-proc peer {words what} {
-    for {set i 0} {$i < 400} {incr i} {
+proc peer {words what {seconds 40}} {
+    for {set i 0} {$i < $seconds * 10} {incr i} {
         if {[regexp -line "^$words.*\$" [lc_text $::peerdir/out] line]} { lc_pass "boosty: $what ($line)"; return }
         after 100
     }
@@ -112,7 +116,7 @@ proc ended {status panes what} {
 
 set peerdir [string trim [exec mktemp -d /tmp/ls-boosty.XXXXXX]]
 exec python3 $repo/tools/interactive/boosty-peer.py $peerdir > $peerdir/out 2> $peerdir/err &
-for {set i 0} {$i < 200 && ![regexp -line {^ports ([0-9]+) ([0-9]+) ([0-9]+) ([0-9]+)$} [lc_text $peerdir/out] -> authority tls taker numbers]} {incr i} { after 100 }
+for {set i 0} {$i < 200 && ![regexp -line {^ports ([0-9]+) ([0-9]+) ([0-9]+) ([0-9]+) ([0-9]+)$} [lc_text $peerdir/out] -> authority tls taker numbers silent]} {incr i} { after 100 }
 if {![info exists tls]} { lc_fail "the host's server did not start: [lc_text $peerdir/err]" }
 
 lc_boot
@@ -252,6 +256,35 @@ after 500
 if {[catch {exec python3 $repo/tools/interactive/boosty-same.py $repo/build/session-boosty-second.png $peerdir/taken $x $y} same]} { lc_fail "the tile and the page's picture: $same" }
 lc_pass "boosty: the tile shows the page pixel for pixel ($same)"
 
+type "/webkit/boosty https://10.0.2.2:$tls/sockets\n"
+title "four sockets answered" "four WebSockets are answered while another one is not" "panes 3"
+if {[regexp -line {^left$} [lc_text $peerdir/out]]} { lc_fail "the silent line has ended before its page" }
+key "ctrl+l"
+type "https://10.0.2.2:$tls/makes\n"
+peer "left" "the line of the silent one ends with its page"
+title "a worker is there" "a page with a service worker"
+after 1500
+set page [look makes a05a2c 80]
+click 300 200
+machine -p "abs 32767 32767"
+peer {asked TLSv1.3 GET /told\?asked } "the worker is asked for a file"
+after 3000
+lc_picture session-boosty-asks
+if {[string match "*GET /told?all *" [lc_text $peerdir/out]]} { lc_fail "the worker has given all of the file before its user has answered" }
+set begun [clock milliseconds]
+type "\n"
+peer {asked TLSv1.3 GET /told\?all } "its user says yes, and the worker gives all of it" 240
+lc_step "150 MB from a worker after [expr {[clock milliseconds] - $begun}] ms"
+after 10000
+lc_picture session-boosty-saved
+key "ctrl+w"
+ended 0 2 "the browser ends after the file"
+after 1500
+type "nc 10.0.2.2 $taker < ~/downloads/made.bin && rm ~/downloads/made.bin\n"
+peer "taken 150000000 counting" "the saved file is whole" 180
+ended 0 2 "and goes again"
+after 1500
+
 # How often the host's server was asked for the page with this number.
 proc times {number} { return [regexp -all -line "^number $number\$" [lc_text $::peerdir/out]] }
 set holders 6
@@ -322,5 +355,5 @@ type "grep --color=never boosty /tmp/after > /tmp/left\n"
 ended 1 2 "none of the engine's processes is left"
 type "grep --color=never httpd /tmp/after > /tmp/left\n"
 ended 0 2 "the list holds what runs"
-lc_pass "Boosty in Halcyon: tile, size, keys, mouse, history, HTTP, refusal, memory, TLS, picture, many tabs, end"
+lc_pass "Boosty in Halcyon: tile, size, keys, mouse, history, HTTP, refusal, memory, TLS, picture, WebSockets, a worker's file, many tabs, end"
 lc_quit

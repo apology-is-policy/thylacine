@@ -23,6 +23,26 @@ needed the operator.
 
 ---
 
+## 2027-01-01 -- Main and Nova: who waits must not hold what it waits for
+
+Six patches of Boosty's engine (0019 to 0024) share out the browser's connections, open and close WebSockets as they should be, and stop a load that nobody takes from filling the memory. Three times on the way a page could wait for itself for good, and none of the three had been seen by a test.
+
+**What was wrong.** A page that asked forty servers for things that never came had every connection of the browser, and an address typed in another tab waited behind it. WebSockets opened one after another, so one server that said nothing held up those of all pages. A worker that made a file of 600 MB for a user who had not yet answered had all of it in memory. With a busy page the network's process reached 1,114 MB.
+
+**The places (0019, 0021, 0022).** There is one queue now for HTTP and WebSockets. A process, a tab and a server each have a share, and a few places are kept for what the user asks for. The first draft had never met the compiler: three rounds on Linux had ended at its first error, and what they said about the tests was nothing.
+
+**The files of workers (0020, 0023).** A worker gives its file when the user has said where it goes, and lives until the file is there. One run made for another purpose, which fills the worker's memory while the user thinks, broke off the file eight times out of eight. Without the garbage it was whole eight times. Nothing held the stream while its first read waited; now its response does.
+
+**What nobody takes (0024).** Curl rests when eight pieces of a load are on their way, and goes on when one has been taken. That bounds the memory, and it brings a new danger: a load at rest keeps its connection, and whoever waits for another load cannot take anything meanwhile. Reading the patch with that question showed the first standstill, five loads at rest and a script that waits for a sixth from the same server. The second came from asking who else waits with something in hand: a load that is led on to another address and has to ask for leave there. The third is a worker whose load is answered by its website's service worker, which needs the network itself. Each of the three stands still in a run over the browser without its cure, while a control one step away passes.
+
+**The wrong turns.** The run for the second standstill was green at first and would have cleared it: its redirects had no body, such a transfer ends by itself, and nothing was held. Nine bytes of body made it stand still three times out of three. A silent server for the WebSockets held up nobody, since it had gone as far as TLS; the one that counts says nothing at all. And a check of ours counted the unsent bytes of every browser on the machine, so that a third run beside two others turned two of them red by their neighbours.
+
+**A rule broken and mended.** One throwaway commit of these tests was made without the hooks. It was taken back before it was pushed and made again with them.
+
+**Evidence.** With a busy page that loads from the network no process of the browser passes 168 MB now (the network's had 1,114 MB before), and with a worker that passes a file on while its user thinks none passes 89 MB (960 MB before). Verified on the tree that landed: on Linux (round 235, over the same engine and window) all 427 runs are right, and every planted fault is seen but the two that are left out and 448, which a run written after it sees five times of five with the same program. That run (loads-sync-same) and loads-withdrawn-idle have been tried on Linux alone, three times each. On the Mac, over this tree but for the journal and one row of the status page, so with main's new scheduler: the host gate (62 checkers, 634 legs, 0 failed); the whole boot with its suite (3644 of 3648, 4 skipped); ls-webkit, ls-jsc and ergo-1 on the image with the shell; ls-halcyon-boosty and ls-halcyon-session-boosty on the one with Halcyon, the last with the two new legs and with 70 tabs open at once.
+
+**Open.** A worker that makes its file faster than the disk takes it still fills the memory once its user has said yes, and so does one whose page is busy; the cure is written and being tried. What rests because nobody takes it keeps its place at its server. A new version of a worker can end a file that the old one has not finished.
+
 ## 2027-01-01 -- leda and Astra: the uConsole writes to its card, and the card is right
 
 **What happened.** The uConsole started once from our 64 GB card, from RAM, read the old bytes for half a minute, was given leave, and wrote 104 listed places into the card's third partition. All were answered and read back right, and no request was repeated. Then it was without power, and the Mac read every byte of the card: the whole list is there, and nothing else has changed. It is the first time that Thylacine has written to a disk of a real machine, and not of a guest.

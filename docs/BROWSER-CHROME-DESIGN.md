@@ -258,6 +258,8 @@ Dedicated worker processes stay out of the page process cache. A shared worker h
 When a network process stops, its dedicated hosts release both kinds of workers. An unused shared worker host is released if its connection is declined.
 A service worker host without a client gets a check after ten seconds. An installation has up to 60 seconds after the last client leaves
 or after the host starts with no client. A returning client cancels the deadline.
+A pending save question or an active download keeps its service worker from being retired as idle.
+The user can decline or cancel to release it. This uses the existing worker places.
 
 A service worker can send a message port to a page while it is still loading. Once the new page registers, it can answer through that port.
 The network process records the destination when it delivers the message. Closing the channel retires the record.
@@ -354,8 +356,31 @@ The process count is separate. A process can serve multiple tabs, and WebKit can
   memory can return before IPC closes. A page list choice and keys sent to the page, including repeats,
   protect the tab from sleep except Page Up, Page Down, Home, End, Left, Right, Escape, function keys,
   modifiers, copy and select all. Ordinary clicks alone have no editable hit result and do not count.
-- All tabs share a network process. Its default curl pool allows 128 connections in all and six per host.
-  This leaves room for page loads alongside 64 waiting downloads. No connections are reserved.
+- All tabs share a network process. HTTP and WebSockets together get 128 transfers and six
+  per host and port by default. Ordinary work gets 120 and five, up to 32 per page process
+  and 48 per tab across its frames. Service and shared workers together get 48, including
+  background fetches. Pending downloads retain their places. The browser can use the remaining
+  places for a navigation it requested or a link following a press in the page. After half a
+  second in the queue the tab shows “Waiting for a connection.” Other pages can still wait for
+  resources from a host where five ordinary requests are busy.
+  A page or worker that asks for a resource synchronously can be the only one able to
+  release those five places. It tries the usual places first. Each kind of caller can
+  use one extra place per host and port, per sender and per tab, up to two each across
+  all tabs. The two kinds have separate places because a worker needs the main thread
+  of its page to pass on data. This brings the default ceilings to 132 transfers and
+  eight per host and port. If both choices are busy, the caller waits in the same
+  bounded queue. A worker still receives data in bounded batches.
+  If a service worker needs the network to answer a waiting worker, its requests
+  can use the same worker allowance while the answer is pending. This includes
+  a request already in the queue when the worker starts waiting.
+  WebSockets waiting to connect share the stream thread with open sockets. One server that
+  takes a long time to accept a connection no longer makes other sockets await its timeout.
+  When a page closes a WebSocket, the browser gives it five seconds between writes
+  and five seconds for the server to answer after the last byte. Once the page leaves,
+  the browser allows at most five seconds in all, with at most a quarter second left
+  after the closing frame goes out. This also applies when the browser keeps a page for
+  Back. If the server has already sent a valid close, its code and reason stand even
+  if the connection ends before the reply goes out. Otherwise a timeout is abnormal.
 - The window bounds questions, pending downloads and titles separately. A common allowance for what the browser retains for a tab,
   charged where the objects are kept, remains a plan. The paper screen can measure history and outstanding loads on request.
 
@@ -467,8 +492,13 @@ takes Escape to stop a load when `Tab::canStop` holds. Otherwise the page can re
   A service worker's answer uses the address requested of the worker. Encoded files, transfers with
   Transfer-Encoding and worker answers show no promised length. All four writers finish their writes
   and check close before handing the file over. A worker download uses a navigation preload only if
-  the response came from it. Losing the worker fails an unfinished download. A local failure
-  stops the worker and any final messages after cancellation are discarded. The engine remembers
+  the response came from it. The browser waits for the save decision before reading a
+  worker's response stream. The worker can still produce or hold data of its own.
+  A site can still replace or unregister its worker while a file is being saved.
+  A waiting update can also take over automatically when the last page using that
+  worker closes or navigates away. If the transfer breaks off, the browser reports
+  the interruption and discards the partial file.
+  A local failure stops the transfer and any final messages after cancellation are discarded. The engine remembers
   the page at the download decision. Up to eight approvals per page process can await a start.
   Approval can precede the page's network connection. The network retires unused approvals on
   disconnect, or on process exit when no connection remains. A file that has already

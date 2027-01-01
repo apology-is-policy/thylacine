@@ -23,6 +23,12 @@ code:
   - usr/ports/webkit/patches/0016-thylacine-history-count-b6.patch
   - usr/ports/webkit/patches/0017-thylacine-helper-exit-b6.patch
   - usr/ports/webkit/patches/0018-thylacine-retire-alt-svc-b6.patch
+  - usr/ports/webkit/patches/0019-thylacine-connections-b6.patch
+  - usr/ports/webkit/patches/0020-thylacine-worker-body-b6.patch
+  - usr/ports/webkit/patches/0021-thylacine-streams-b6.patch
+  - usr/ports/webkit/patches/0022-thylacine-socket-close-b6.patch
+  - usr/ports/webkit/patches/0023-thylacine-worker-download-b6.patch
+  - usr/ports/webkit/patches/0024-thylacine-load-flow-b6.patch
   - cmake/Toolchain-aarch64-pouch-cxx.cmake
   - cmake/Platform/Thylacine.cmake
   - usr/ports/webkit/sunspider-run.js
@@ -1027,7 +1033,143 @@ under `thylacine/`.
   Only the existing transition callback releases the page for display. `shows-stuck` checks both colour and typing.
 - *Connections across tabs* (patch 0015). The curl scheduler defaults to 128 connections in all and six per host so 64 pending downloads can share the network process with page loads. Netd has 256 conversation slots for the machine. The existing `WEBKIT_CURL_*` overrides still apply.
   If `curl_multi_poll` fails, the scheduler waits 50 ms before driving curl again. A large poll can
-  be refused under memory pressure. The global limit does not give each page a separate allowance.
+  be refused under memory pressure.
+- *Connection admission* (patch 0019). Before curl gets a handle, `CurlConnectionQueue` on
+  the network main thread counts both schedulers. WebSockets use a separate stream thread.
+  One credit buys one transfer, including a paused download. The credit returns on the main
+  thread after the worker removes the handle. Cancelling a waiter withdraws it immediately.
+  A stream identifier remains occupied through teardown and a retry asks for its own place.
+  - The UI assigns `NetworkConnectionToWebProcess::webProcessIdentifier()`. A load or socket
+    also supplies a page proxy identifier from the UI's allow-list for that peer. The grants
+    can outlive a page, so both limits apply. The loader carries that peer through CORS
+    preflights, pings, navigation preload, early hints and cache speculation. The frame's
+    attribution travels outside its cache key. Unattributed work such as Save Link uses zero.
+  - The UI identifies a remote worker's page when granting it. Keep this classification
+    alongside the grant until the peer disconnects. A worker and a tab may share a process.
+    A new network connection restores `WebProcessProxy::pages()` (main and remote pages).
+    The separate IDs in `RemoteWorkerInformation` need a worker grant again.
+    For HTTP and WebSockets, all service and shared worker pages together count as one page.
+    Restored background fetches, their preflights and worker updates can outlive their clients.
+    They share one sender inside that worker group. Both use the reserved deleted identifier
+    value for accounting only. No worker grant gives navigation priority.
+  - Ordinary limits are 32 per sending process, 48 per page proxy, 120 total and five per
+    host and port. Of curl's default 128 and six, eight and one remain for user navigation.
+    Smaller positive overrides reduce the reserves, leaving at least one ordinary place.
+    Nonpositive overrides keep the port's defaults for admission. The waiting list allows
+    256 ordinary jobs per sender, 512 per page, 1024 ordinary and 1056 total. Excess jobs
+    fail asynchronously. The oldest eligible user navigation goes first, then ordinary work.
+    Before invoking the start callback, move the job to the active list and remove its
+    waiting entry by index. Check the same index again for the job that moved into it.
+  - For a main request the network process asks the UI about its page, navigation, process
+    and URL. Only a live match can take the one claim on an `API::Navigation`. The UI marks
+    a navigation it awaits or a link after a fresh activation it sent to that page (one use,
+    five seconds). A link opened behind the tab transfers the claim. The claim is for scheduling
+    only. Redirects and credential retries on that task still use it. A missing reply gives none.
+    Ordinary resources at a host with five slow transfers may still wait, as may a user
+    navigation when the reserve itself is busy.
+- *Slow consumers* (patch 0024). For an asynchronous HTTP(S) resource load, the curl
+  thread counts accepted writes. End a batch on reaching 256 KiB or 64 callbacks.
+  The closing write belongs to that batch, so it can exceed the byte threshold by
+  less than one write. With eight batches outstanding, pause before copying the next
+  write or counting its bytes. Curl retries that write when resumed. Synchronous loads,
+  cross-origin prefetch, local files and multipart parsing stay on their existing paths.
+  - The last write carries a receipt to the network main loop. A file written there
+    returns it after the write. A page load flushes any coalesced bytes at the boundary,
+    even for resources usually buffered until completion. The loader keeps the receipt
+    under a serial and sends the serial with that data. A reply on the same connection
+    and loader removes one entry. Discarding the loader drops all remaining receipts.
+    Neither an unknown serial nor a second reply can give a credit back.
+  - On the page's main loop, `WebResourceLoader` shares a receipt during delivery.
+    A worker bridge looks it up by the main resource identifier and takes a reference into
+    its posted data task. The last release replies on the main loop, unless the loader
+    has gone. This avoids credit for merely putting bytes on a socket or worker queue.
+    With a passed-through fetch the worker can already be consuming the network body
+    while its user decides. Hold receipts there until the fetch continuation from 0020
+    runs. A cancellation or detach clears the client and releases what it held.
+  - Only the curl thread changes the window and resumes the easy handle. Clear the
+    pause first because unpausing can synchronously fill the window again. A pause keeps
+    the connection place from 0019. On cancellation the usual scheduler removal returns
+    it. Late receipts cannot restart a completed or cancelled request. An error on
+    unpause goes through the same removal queue and wakes its poll.
+  - A synchronous page request waits inside IPC. A synchronous worker request
+    runs a private mode for its own data tasks, including for `importScripts`.
+    Neither can dispatch other loads' data to free their connection places.
+    `workerWaitsForLoad` survives the thread bridge and travels in the load parameters.
+    It cannot select synchronous IPC. Only the network process's pending synchronous
+    reply selects the page class. Keep worker receipts and avoid sharing an in-flight
+    cached resource across that wait. Completed cache entries remain eligible.
+  - Both classes skip the low-priority wait before curl. Include the same class on a
+    CORS preflight.
+  - For every redirect sent to the client, detach and cancel the old curl request
+    before asking the client to check the new hop. Five ordinary redirects with bodies
+    can otherwise hold all five places needed for their preflights. Keep the task
+    and the response headers. A refusal stops there, a manual redirect has an empty
+    body and an accepted hop creates a fresh request, including for a pending download.
+    Cancellation wakes curl's poll. The scheduler returns the place after removal,
+    even when the next hop has already queued.
+  - `CurlConnectionQueue` tries normal admission first. Each class can then use one
+    extra place per sender, page group and host with port, at most two per class in
+    all. A worker also needs its process's main loop, so it cannot use the page class.
+    The existing waiting limits and order apply. Recheck both choices on every
+    retirement. The multi handle allows four more transfers and two more per host
+    than the base limits from 0019. At default settings that is 132 and eight.
+  - A service worker may need the network to answer a worker that waits. On a
+    subresource load from its own connection, match the service worker's page proxy
+    and capture its worker ID and a weak reference to that context. Carry the check
+    through preflights, redirects and retries inside the network process. These loads
+    skip the earlier low-priority wait so that curl can reconsider them.
+  - Try ordinary admission first. When a worker place fits, check on the main loop
+    that the sender still has that context and the same service worker has a live
+    fetch for a directly waiting worker. Exclude completed events and answers from
+    the preloader. A service worker's own request cannot pass this eligibility on.
+    Register the event before rescanning this sender's queued requests. The answer
+    may share an earlier fetch. Losing the event removes eligibility on the next
+    check. An admitted request keeps its charge through handle removal.
+  - While the worker waits, another request of the same service worker can use that
+    place too. The network process does not know which JavaScript promise will
+    supply the answer. The same worker limits apply, with no change to receipts.
+  - This bounds data on the way to the page or worker per active request. A page may
+    retain data it consumes. Cache admission still has its own limit. The worker's
+    outgoing messages after approval and a script's own stream queue are separate.
+- *Opening WebSockets* (patch 0021). The stream thread has its own curl multi handle.
+  Drive pending connections together. Each completion identifies its stream by easy handle.
+  A successful `CONNECT_ONLY` handle stays on this multi through the last send or receive.
+  Detach once on close, cancellation or failure, before destroying the easy handle. A failed
+  add needs no detach. An individual connection error only fails that stream. A multi
+  perform error aborts all attached streams before replacing the multi.
+  Pass open sockets to the same poll as extra descriptors. The worker alone edits the map,
+  between polls. Each result indexes the stream ID saved alongside its descriptor. A receive
+  can close the handle before a write on the same turn. The poll waits up to 20 ms so the
+  next turn takes new work and cancellations. A refused poll backs off for 50 ms.
+  An open stream gets one read of up to 16 KiB per turn. Try on opening and after every
+  positive read, even a short one. TLS can hold more bytes after the socket goes quiet.
+  A stream due for another read makes the next poll nonblocking. That turn still handles
+  new connections, writes and other streams. After `CURLE_AGAIN` wait for socket readiness
+  again. EOF and errors detach the handle.
+  The main thread still suppresses callbacks immediately on cancellation and returns the
+  place only after worker teardown.
+- *Closing WebSockets* (patch 0022). The network main thread counts the upgrade request
+  and every frame until written. The curl worker reports partial writes in order. No frame
+  follows the close, so a zero count in Closing means the close itself has gone out.
+  Start a five-second timer on queueing the close. While the page lives, every positive
+  write restarts it. That leaves five seconds for the reply after the final byte.
+  A local 1001 (going away) starts a fixed five seconds for a pending write. Once the
+  frame is out, shorten the remaining wait to at most 250 ms. Neither incoming data nor
+  another 1001 extends the wait.
+  A peer can close first or reply before the last write callback. Echo its code and
+  reason if it went first, keeping an empty close empty. Wait for the last write when
+  possible. Once a valid close arrives, its code and reason survive EOF, a failed write
+  or a timeout while draining the echo. No error follows the accepted close. Without
+  a peer close, a timeout still gives 1006 locally.
+  Keep the web process's departure notice armed during a script close until the network
+  reply. A closing socket entering the back/forward cache sends that notice once,
+  keeping the client for the close event on return. Other suspensions leave the
+  deadline alone. A later departure can shorten the wait but counts only once toward channel
+  removal. The other half comes from the network. A peer-initiated close still needs
+  the web process to acknowledge it on disconnect or destruction.
+  Stop the timer on stream teardown. Destruction of the channel cancels silently, and
+  a late challenge reply cannot restart the stream. Only worker teardown returns the
+  connection place.
 - *Files and the network's process.* `NetworkConnectionToWebProcess::namesOnlyAllowedFiles` looks at the address of a request and at every file in its
   body: a `file:` address is never allowed, a file only when the browser passed it with the connection (`pathsForNetworkProcess`: what the user chose).
   `NetworkResourceLoader::startNetworkLoad` lets a load fail; a ping, a download and a load that becomes one are a `MESSAGE_CHECK`, which ends the process.
@@ -1155,6 +1297,44 @@ under `thylacine/`.
   A failed writer stops the worker before detaching. The worker cannot report a local disk error.
   Live receivers use the file queue. The connection discards late download messages after detachment.
   The taker's `comes` callback identifies a worker response from the network process.
+  Patch 0023 keeps the producing worker through the save question and transfer. On the
+  network main loop `ServiceWorkerDownloadTask` records its network-generated `FetchIdentifier`
+  on the running `SWServerWorker` only if its context connection matches. Registration precedes
+  the question. A response from a navigation preload takes a different path.
+  A live download blocks the origin and host idle checks, the worker's own termination
+  timer and idle eviction. No strong reference from the file queue keeps the worker alive.
+  `close()` removes the identifier even when the host already moved its download map.
+  The last removal retries ordinary retirement. Another origin may have kept the host
+  after the last-client timer for this worker's origin was discarded. Clear membership
+  before termination callbacks can restart the worker. A repeated or late close cannot
+  release a newer download.
+  This is an idle rule. Keep `hasPendingEvents()` unchanged so `skipWaiting` and `unregister`
+  need not wait for an unbounded transfer. Ordinary updates can also interrupt a download.
+  When the last client leaves, `SWServerRegistration::handleClientUnload` calls `tryActivate`.
+  If a newer worker is waiting and the active worker has finished activation and has no
+  pending events, `activate` terminates the old worker even without `skipWaiting`. Whether
+  to defer this automatic handover for a download remains open (P3). If replacement,
+  unregistration or process loss interrupts a transfer, the failure path discards the
+  temporary file and reports the loss. Only a completed transfer reaches the final name.
+  Patch 0020 takes the reader and disturbs a service worker's response stream as usual.
+  When the network process must choose between fetch and download, defer the first read.
+  Before sending the headers, store the continuation with the response in the worker's
+  fetch task. Only the worker touches this reference. The IPC queue chooses the receiver
+  first, then posts the decision with the client. The worker must match both fetch key and
+  client to take the continuation once. Take the VM's JS lock for the resumed read. The
+  worker task runs outside the usual microtask and a byte stream can convert a queued chunk
+  into a JS value immediately. Cancellation holds the response through stream
+  cancellation. Teardown drops pending continuations on the worker.
+  The native reader alone cannot keep the byte controller's JavaScript pull function alive
+  before the first read. The response wrapper stays reachable while the sink has a callback.
+  Its mark function visits the stream's children, including the controller. Publish a native
+  stream reference under a lock at construction, on both sides of a tee and at extraction.
+  The collector borrows that reference under the lock without reading a mutable fetch body.
+  Drop the old reference after unlocking. No JavaScript handle survives the response.
+  A producer can still fill its own stream queue. An already built body or a loader without a
+  readable stream may still have buffered data. Forward its segments in order and split each
+  outgoing data message at one MiB, including blob data. A refused send fails the transfer.
+  There is no per-piece acknowledgement or bound here on the backlog after the decision.
   Curl excuses only a receive error on HTTPS with HTTP/1.0 or HTTP/1.1, no length or transfer
   coding and a diagnostic containing `missing close_notify`, `unexpected eof while reading` or
   `Connection closed abruptly`. A partial file or an unknown diagnostic fails the transfer.

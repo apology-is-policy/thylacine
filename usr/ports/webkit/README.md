@@ -118,3 +118,9 @@ What each patch changes, and why, is recorded in `docs/browser-status.md`.
 | 0016 | a count of the history and outstanding loads of a page for the paper screen | `webkit` |
 | 0017 | page and network helpers finish explicitly before exiting with workers still present | `webkit` |
 | 0018 | turn off Alt-Svc and remove the previous cache files from a locked store | `webkit` |
+| 0019 | share curl admission across HTTP and WebSockets and keep places for a user navigation | `webkit` |
+| 0020 | hold a worker response stream until the fetch or download decision and send bounded pieces | `webkit` |
+| 0021 | open WebSockets concurrently and poll connected streams on the same thread | `webkit` |
+| 0022 | bound WebSocket closing and let the last frame drain | `webkit` |
+| 0023 | keep the service worker through the save decision and transfer | `webkit` |
+| 0024 | pause asynchronous HTTP delivery behind a busy page or a pending worker save and keep synchronous loads moving | `webkit` |

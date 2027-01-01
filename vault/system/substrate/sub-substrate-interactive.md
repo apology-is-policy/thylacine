@@ -1063,7 +1063,16 @@ server hears as the alert `UNKNOWN_CA` and no request; then the shell binds a
 directory with that authority over `/etc/ssl/certs`, and the same address shows
 its page. `boosty-look.py` finds the page in a screendump by the colour
 of its ground, which gives the clicks their origin and shows that the page fills
-the tile. Its leg `short` opens a small page and then six from the host's server
+the tile.
+The leg `sockets` opens five WebSockets over TLS at once. The first goes to a
+port whose server takes the line and never says a word, not even for TLS; the
+other four have to get back what they say while that one still waits, and its
+line has to end when the page is left, not before. The leg `file` has a service
+worker make 150,000,000 bytes that count, more than the 128 MB that one message
+between two processes may have. The worker says when it is asked and when it has
+given all: the second may not come before the user has answered, and the file
+that was saved goes back to the host through `nc`, which checks each byte.
+The leg `short` opens a small page and then six from the host's server
 that keep 300 MB each, more than the guest has. Each has to get its memory,
 which it does only when the browser hears that memory runs short and puts the
 tabs behind to sleep by itself: fewer than 24 processes are there, so nothing
