@@ -7119,7 +7119,7 @@ index fc1b8c9811..fd1d52cad4 100644
          });
      };
 diff --git a/Source/WebCore/platform/network/curl/CurlRequestScheduler.h b/Source/WebCore/platform/network/curl/CurlRequestScheduler.h
-index 8f554b37e4..9f1044f573 100644
+index 8f554b37e4..c40a375414 100644
 --- a/Source/WebCore/platform/network/curl/CurlRequestScheduler.h
 +++ b/Source/WebCore/platform/network/curl/CurlRequestScheduler.h
 @@ -30,6 +30,10 @@
@@ -7214,7 +7214,7 @@ index 8f554b37e4..9f1044f573 100644
 +                }
 +                auto start = WTF::move(waiting.start);
 +                m_active.append(WTF::move(waiting.job));
-+                m_waiting.remove(i);
++                m_waiting.removeAt(i);
 +                start();
 +            }
 +        }
@@ -9323,6 +9323,200 @@ index d4372e7ad2..78bdce3b95 100644
  }
  
  void WebSocketChannel::resume()
+-- 
+2.43.0
+
+diff --git a/Source/WebCore/workers/service/server/SWServerToContextConnection.cpp b/Source/WebCore/workers/service/server/SWServerToContextConnection.cpp
+index f63f2a8f9c..f5eaf4e287 100644
+--- a/Source/WebCore/workers/service/server/SWServerToContextConnection.cpp
++++ b/Source/WebCore/workers/service/server/SWServerToContextConnection.cpp
+@@ -142,7 +142,14 @@ bool SWServerToContextConnection::terminateWhenPossible()
+ 
+     bool hasServiceWorkerWithPendingEvents = false;
+     protect(server())->forEachServiceWorker([&](auto& worker) {
+-        if (worker.isRunning() && worker.topRegistrableDomain() == m_site.domain() && worker.hasPendingEvents()) {
++        if (!worker.isRunning() || worker.topRegistrableDomain() != m_site.domain())
++            return true;
++        bool busy = worker.hasPendingEvents();
++#if PLATFORM(THYLACINE)
++        if (worker.hasLiveDownload() && worker.crossOriginEmbedderPolicy().value == crossOriginEmbedderPolicyValue())
++            busy = true;
++#endif
++        if (busy) {
+             hasServiceWorkerWithPendingEvents = true;
+             return false;
+         }
+diff --git a/Source/WebCore/workers/service/server/SWServerWorker.cpp b/Source/WebCore/workers/service/server/SWServerWorker.cpp
+index b402afe878..4a4a741acf 100644
+--- a/Source/WebCore/workers/service/server/SWServerWorker.cpp
++++ b/Source/WebCore/workers/service/server/SWServerWorker.cpp
+@@ -340,6 +340,10 @@ void SWServerWorker::setHasPendingEvents(bool hasPendingEvents)
+ 
+ bool SWServerWorker::isIdle(Seconds idleTime) const
+ {
++#if PLATFORM(THYLACINE)
++    if (hasLiveDownload())
++        return false;
++#endif
+     return !m_hasPendingEvents && (ApproximateTime::now() - m_lastNeedRunningTime) > idleTime;
+ }
+ 
+@@ -412,6 +416,12 @@ void SWServerWorker::setState(State state)
+         callWhenActivatedHandler(false);
+         break;
+     case State::NotRunning: {
++#if PLATFORM(THYLACINE)
++        // The same worker can run again. Retire this run's downloads
++        // before any termination callback can start its replacement.
++        m_liveDownloads.clear();
++        m_terminationIfPossibleTimer.stop();
++#endif
+         bool isActivateEventAlreadyFired = m_isActivateEventFired;
+         terminationCompleted();
+         callWhenActivatedHandler(false);
+@@ -448,6 +458,25 @@ std::optional<ScriptExecutionContextIdentifier> SWServerWorker::serviceWorkerPag
+     return m_registration->serviceWorkerPageIdentifier();
+ }
+ 
++#if PLATFORM(THYLACINE)
++void SWServerWorker::downloadStarted(FetchIdentifier identifier)
++{
++    ASSERT(isRunning());
++    auto result = m_liveDownloads.add(identifier);
++    ASSERT_UNUSED(result, result.isNewEntry);
++    m_terminationIfPossibleTimer.stop();
++}
++
++void SWServerWorker::downloadFinished(FetchIdentifier identifier)
++{
++    // A close can arrive twice or after the worker ran again. Only the
++    // last file of this run can restart ordinary cleanup. If another
++    // origin kept this host, our last-client timer may already be gone.
++    if (m_liveDownloads.remove(identifier) && !hasLiveDownload() && isRunning())
++        terminateIfPossible();
++}
++
++#endif
+ void SWServerWorker::decrementFunctionalEventCounter()
+ {
+     ASSERT(m_functionalEventCounter);
+@@ -463,7 +492,7 @@ void SWServerWorker::setAsInspected(bool isInspected)
+ 
+ bool SWServerWorker::shouldBeTerminated() const
+ {
+-    return !m_functionalEventCounter && !m_isInspected && m_server && !protect(server())->hasClientsWithOrigin(origin());
++    return !shouldContinue() && m_server && !protect(server())->hasClientsWithOrigin(origin());
+ }
+ 
+ void SWServerWorker::terminateIfPossible()
+diff --git a/Source/WebCore/workers/service/server/SWServerWorker.h b/Source/WebCore/workers/service/server/SWServerWorker.h
+index 93ec5c326c..807acf3dff 100644
+--- a/Source/WebCore/workers/service/server/SWServerWorker.h
++++ b/Source/WebCore/workers/service/server/SWServerWorker.h
+@@ -29,6 +29,9 @@
+ #include <WebCore/ContentSecurityPolicyResponseHeaders.h>
+ #include <WebCore/CrossOriginEmbedderPolicy.h>
+ #include <WebCore/ExceptionData.h>
++#if PLATFORM(THYLACINE)
++#include <WebCore/FetchIdentifier.h>
++#endif
+ #include <WebCore/ScriptExecutionContextIdentifier.h>
+ #include <WebCore/ServiceWorkerClientData.h>
+ #include <WebCore/ServiceWorkerContextData.h>
+@@ -45,6 +48,9 @@
+ #include <wtf/ApproximateTime.h>
+ #include <wtf/CompletionHandler.h>
+ #include <wtf/HashCountedSet.h>
++#if PLATFORM(THYLACINE)
++#include <wtf/HashSet.h>
++#endif
+ #include <wtf/RefCountedAndCanMakeWeakPtr.h>
+ #include <wtf/RobinHoodHashMap.h>
+ #include <wtf/URLHash.h>
+@@ -158,7 +164,16 @@ public:
+     void decrementFunctionalEventCounter();
+     void setAsInspected(bool);
+ 
++#if PLATFORM(THYLACINE)
++    WEBCORE_EXPORT void downloadStarted(FetchIdentifier);
++    WEBCORE_EXPORT void downloadFinished(FetchIdentifier);
++    // A user download prevents idle retirement only. Keep hasPendingEvents()
++    // unchanged so skipWaiting and unregister need not wait for a file.
++    bool hasLiveDownload() const { return !m_liveDownloads.isEmpty(); }
++    bool shouldContinue() const { return !!m_functionalEventCounter || m_isInspected || hasLiveDownload(); }
++#else
+     bool shouldContinue() const { return !!m_functionalEventCounter || m_isInspected; }
++#endif
+ 
+     WEBCORE_EXPORT bool isClientActiveServiceWorker(ScriptExecutionContextIdentifier) const;
+ 
+@@ -236,6 +251,7 @@ private:
+     bool m_isInspected { false };
+     bool m_isActivateEventFired { false };
+ #if PLATFORM(THYLACINE)
++    HashSet<FetchIdentifier> m_liveDownloads;
+     bool m_installEventStarted { false };
+     bool m_installationRequesterGone { false };
+     bool m_activationRunPending { false };
+diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerDownloadTask.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerDownloadTask.cpp
+index 3f50631648..b432029119 100644
+--- a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerDownloadTask.cpp
++++ b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerDownloadTask.cpp
+@@ -34,6 +34,9 @@
+ #include "WebErrors.h"
+ #include "WebSWContextManagerConnectionMessages.h"
+ #include "WebSWServerToContextConnection.h"
++#if PLATFORM(THYLACINE)
++#include <WebCore/SWServerWorker.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ #include <wtf/WorkQueue.h>
+ 
+@@ -63,6 +66,14 @@ ServiceWorkerDownloadTask::ServiceWorkerDownloadTask(NetworkSession& session, Ne
+     if (expectedContentLength != -1)
+         m_expectedContentLength = expectedContentLength;
+     serviceWorkerConnection.registerDownload(*this);
++#if PLATFORM(THYLACINE)
++    // The question precedes start(). Keep only its actual producer,
++    // never a replacement connection or another worker of this site.
++    ASSERT(isMainRunLoop());
++    RefPtr worker = SWServerWorker::existingWorkerForIdentifier(m_serviceWorkerIdentifier);
++    if (worker && worker->isRunning() && worker->contextConnection() == &serviceWorkerConnection)
++        worker->downloadStarted(m_fetchIdentifier);
++#endif
+ }
+ 
+ ServiceWorkerDownloadTask::~ServiceWorkerDownloadTask()
+@@ -84,6 +95,12 @@ void ServiceWorkerDownloadTask::close()
+         serviceWorkerConnection->unregisterDownload(*this);
+         m_serviceWorkerConnection = nullptr;
+     }
++#if PLATFORM(THYLACINE)
++    // stop() can already have moved the connection's download map.
++    // The network process generated the fetch identifier for this task.
++    if (RefPtr worker = SWServerWorker::existingWorkerForIdentifier(m_serviceWorkerIdentifier))
++        worker->downloadFinished(m_fetchIdentifier);
++#endif
+ }
+ 
+ template<typename Message> bool ServiceWorkerDownloadTask::sendToServiceWorker(Message&& message)
+diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
+index 4a1fa4846f..a44e770ac6 100644
+--- a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
++++ b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
+@@ -683,7 +683,12 @@ bool ServiceWorkerFetchTask::convertToDownload(DownloadManager& manager, Downloa
+     if (m_timeoutTimer)
+         m_timeoutTimer->stop();
+ 
++#if PLATFORM(THYLACINE)
++    // Registration of the download task keeps this worker through the
++    // destination decision and transfer. A preload never reaches here.
++#else
+     // FIXME: We might want to keep the service worker alive until the download ends.
++#endif
+     RefPtr<ServiceWorkerDownloadTask> serviceWorkerDownloadTask;
+     auto serviceWorkerDownloadLoad = NetworkLoad::create(*protect(m_loader), *session, [&](auto& client) {
+         serviceWorkerDownloadTask = ServiceWorkerDownloadTask::create(*session, client, *serviceWorkerConnection, *m_serviceWorkerIdentifier, *m_serverConnectionIdentifier, m_fetchIdentifier, request, response, downloadID);
 -- 
 2.43.0
 

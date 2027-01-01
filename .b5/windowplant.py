@@ -497,6 +497,13 @@ F=[
  (431, 'sockets-slower-left', "a page that is kept for the way back doesn't say that it goes", 'Source/WebCore/Modules/websockets/WebSocket.cpp', '    if (channel && m_state == CLOSING && reason', '    if (!planted(431) && channel && m_state == CLOSING && reason'),
  (432, 'sockets-slower-shut', 'nor does one whose tab is closed, when its script has said goodbye before', 'Source/WebKit/WebProcess/Network/WebSocketChannel.cpp', '    if (code == WebCore::ThreadableWebSocketChannel::CloseEventCodeGoingAway)\n        m_needsToCallClose = false;\n', '    if (code == WebCore::ThreadableWebSocketChannel::CloseEventCodeGoingAway || planted(432))\n        m_needsToCallClose = false;\n'),
  (433, 'sockets-slower-left', "the page's second word counts for the server's, and the page never hears of the end", 'Source/WebKit/NetworkProcess/NetworkSocketChannel.cpp', '    if (m_webProcessDidClose)\n        return;\n', '    if (m_webProcessDidClose && !planted(433))\n        return;\n'),
+ (434, 'saves-worker-typed', 'a worker ends while its file is asked about, when no page of its website is open', 'Source/WebCore/workers/service/server/SWServerWorker.cpp', '    auto result = m_liveDownloads.add(identifier);\n', '    if (planted(434))\n        return;\n    auto result = m_liveDownloads.add(identifier);\n'),
+ (434, 'saves-worker-asked-whole', 'and when its page goes', None, None, None),
+ (434, 'saves-worker-kept', 'and while it still makes it', None, None, None),
+ (435, 'saves-worker-freed', 'a worker stays when its user has ended the file', 'Source/WebCore/workers/service/server/SWServerWorker.cpp', '    if (m_liveDownloads.remove(identifier) && !hasLiveDownload() && isRunning())\n', '    if (!planted(435) && m_liveDownloads.remove(identifier) && !planted(436) && !hasLiveDownload() && isRunning())\n'),
+ (435, 'saves-worker-freed-asked', "or doesn't want it at all", None, None, None),
+ (436, 'saves-worker-freed-beside', 'it stays where another page of the same domain is open', None, None, None),
+ (437, 'saves-worker-left', 'a website that gives up its worker waits for the file', 'Source/WebCore/workers/service/server/SWServerWorker.h', '    bool hasPendingEvents() const { return m_hasPendingEvents; }\n', '    bool hasPendingEvents() const { return m_hasPendingEvents || (planted(437) && hasLiveDownload()); }\n'),
 ]
 if sys.argv[1]=='--list':
     for n,run,what,*_ in F: print(n,run,what)

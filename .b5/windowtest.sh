@@ -3872,33 +3872,39 @@ key 28 13 0
 saves made.txt|in ~/downloads
 STEPS
 # The server was asked ahead of the worker and has something else under that name: what lies there is what the worker made.
-run saves-worker-ahead "$evil/makes?17000,17000,ahead" <<'STEPS'
+# The engine lets the early request go as soon as the worker's file is there, so the file ends only when the question stands.
+run saves-worker-ahead "$evil/makes?17000,17000,ahead" <<STEPS
 title makes files
 click 600 300
 asks evil.localhost gives you a file|||made.txt|1|Save/Do not save
 sleep 600
+sh curl -sf '127.0.0.1:$port/now?ahead' > /dev/null
 key 28 13 0
 saves made.txt|in ~/downloads
-sh [ "$(tr -d w < "$HOME/downloads/made.txt" | wc -c)" = 0 ] && [ "$(wc -c < "$HOME/downloads/made.txt")" = 17000 ]
+sh [ "\$(tr -d w < "\$HOME/downloads/made.txt" | wc -c)" = 0 ] && [ "\$(wc -c < "\$HOME/downloads/made.txt")" = 17000 ]
 STEPS
 # What a worker still says about a file that its user has ended, or that had no room, is late and no more: its page goes on.
 run saves-worker-cross "$evil/makes?1000000000,1000000000,flows" < <(printf '%s\n' "title makes files" "process makes"; for i in 1 2 3; do
     printf '%s\n' "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save$([ $i = 1 ] || echo '/No more of these')" "sleep 600" "key 28 13 0" "sleep 1500" "click 545 617" "saves" "sleep 1500" "title makes files" "trouble" "same makes"; done)
 run saves-short-worker-middle "$evil/makes?100000000,100000000,after:middle" < <(printf '%s\n' "title makes files" "process makes" "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save" "sleep 600" "key 28 13 0" "saves made.txt|1 kB so far" "sh curl -sf '127.0.0.1:$port/now?middle' > /dev/null" "saves made.txt|Not saved: it broke off" "sleep 2000" "trouble" "same makes" \
     "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save/No more of these" "key 1 27 0" "asks")
-# Nor does it take the page that is kept for the way back.
-run saves-worker-kept "$evil/makes?17000,17000,never" < <(printf '%s\n' "title makes files" "process makes" "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save" "sleep 600" "key 28 13 0" "sleep 1500" "key 38 12 2" "type bank.localhost:$port/page?here,0" "key 28 13 0" "title here" "sleep 15000" \
-    "saves made.txt|Not saved: it broke off" "key 105 0 4" "title makes files" "same makes")
+# A website may give up its worker, which ends at once when the last page has gone.
+gives_up() { printf '%s\n' "key 38 12 2" "type evil.localhost:$port/page?begins,navigator.serviceWorker.getRegistration('/').then(r=>r.unregister()).then(done=>document.title='given%20up%20'+done)" "key 28 13 0" "title given up true"; here "bank.localhost:$port/page?here,0"; echo "title here"; }
+file="evil.localhost gives you a file|||made.txt|1|Save/Do not save"
+# A page that is kept for the way back has left its worker alone with the file. Neither takes the other along.
+run saves-worker-kept "$evil/makes?17000,17000,never" < <(printf '%s\n' "title makes files" "process makes" "click 600 300" "asks $file" "sleep 600" "key 28 13 0" "sleep 1500"; here "bank.localhost:$port/page?here,0"; printf '%s\n' "title here" "sleep 15000" \
+    "saves made.txt|13 kB so far" "click 545 617" "saves" "key 105 0 4" "title makes files" "same makes")
 # A worker that ends while another page of its website stays, so that nothing ends with the line to its process.
-for how in saves-worker-ends saves-worker-asked-ends; do run $how "$evil/makes?17000,17000,never" < <(printf '%s\n' "title makes files" "key 20 20 2" "type other.evil.localhost:$port/page?beside,0" "key 28 13 0" "title beside" "key 2 49 2" "title makes files" "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save"
-    [ $how = saves-worker-asked-ends ] || printf '%s\n' "sleep 600" "key 28 13 0" "sleep 1500"; printf '%s\n' "key 38 12 2" "type bank.localhost:$port/page?here,0" "key 28 13 0" "title here" "sleep 15000"
-    [ $how = saves-worker-ends ] || printf '%s\n' "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save" "key 28 13 0"; echo "saves made.txt|Not saved: it broke off"); done
-# A worker that goes before its file is whole takes the rest with it, and the line says so: when its last page has gone, and when its process has.
-for how in saves-worker-left saves-worker-killed; do run $how "$evil/makes?17000,17000,never" < <(printf '%s\n' "title makes files" "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save" "sleep 600" "key 28 13 0" "sleep 1500"
-    if [ $how = saves-worker-left ]; then printf '%s\n' "key 38 12 2" "type bank.localhost:$port/page?here,0" "key 28 13 0" "title here" "sleep 15000"; else echo "sh kill -9 \$PAGE"; fi; echo "saves made.txt|Not saved: it broke off"); done
+for how in saves-worker-ends saves-worker-asked-ends; do run $how "$evil/makes?17000,17000,never" < <(printf '%s\n' "title makes files" "key 20 20 2" "type other.evil.localhost:$port/page?beside,0" "key 28 13 0" "title beside" "key 2 49 2" "title makes files" "click 600 300" "asks $file"
+    [ $how = saves-worker-asked-ends ] || printf '%s\n' "sleep 600" "key 28 13 0" "sleep 1500"; gives_up; echo "sleep 3000"
+    [ $how = saves-worker-ends ] || printf '%s\n' "asks $file" "key 28 13 0"; echo "saves made.txt|Not saved: it broke off"); done
+# A worker that goes before its file is whole takes the rest with it, and the line says so: when its website gives it up, and when its process ends. Nobody takes the part that is there for the whole.
+run saves-worker-left "$evil/makes?17000,17000,beats:left" < <(printf '%s\n' "title makes files" "click 600 300" "asks $file" "sleep 600" "key 28 13 0" "saves made.txt|13 kB so far"; gives_up
+    printf '%s\n' "saves made.txt|Not saved: it broke off" "sleep 6000" "sh [ \"\$(curl -s 'http://127.0.0.1:$port/since?left')\" -ge 4 ]")
+run saves-worker-killed "$evil/makes?17000,17000,never" < <(printf '%s\n' "title makes files" "click 600 300" "asks $file" "sleep 600" "key 28 13 0" "sleep 1500" "sh kill -9 \$PAGE" "saves made.txt|Not saved: it broke off")
 # It goes while its user still thinks about the file: the question stands, and the answer to it says what became of it. Nothing is made for it any more.
-for how in saves-worker-asked saves-worker-asked-left; do run $how "$evil/makes?17000,17000,never" < <(printf '%s\n' "title makes files" "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save"
-    if [ $how = saves-worker-asked ]; then echo "sh kill -9 \$PAGE"; else printf '%s\n' "key 38 12 2" "type bank.localhost:$port/page?here,0" "key 28 13 0" "title here"; fi; printf '%s\n' "sleep 15000" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save" "key 28 13 0" "saves made.txt|Not saved: it broke off"); done
+for how in saves-worker-asked saves-worker-asked-left; do run $how "$evil/makes?17000,17000,never" < <(printf '%s\n' "title makes files" "click 600 300" "asks $file"
+    if [ $how = saves-worker-asked ]; then echo "sh kill -9 \$PAGE"; else gives_up; fi; printf '%s\n' "sleep 15000" "asks $file" "key 28 13 0" "saves made.txt|Not saved: it broke off"); done
 # One that it got from another website: who gives it is whoever was asked for it.
 run saves-lent "$evil/makes?0,0,$bank/keeps?lent.txt" <<'STEPS'
 title makes files
@@ -4213,14 +4219,10 @@ run saves-worker-asked-whole "$evil/makes?17000" < <(printf '%s\n' "title makes 
 # also where another page of its website is open.
 for how in saves-worker-freed saves-worker-freed-beside saves-worker-freed-asked; do run $how "$evil/makes?17000,17000,beats:$how" < <(echo "title makes files"
     [ $how != saves-worker-freed-beside ] || printf '%s\n' "key 20 20 2" "type other.evil.localhost:$port/page?beside,0" "key 28 13 0" "title beside" "key 2 49 2" "title makes files"
-    file="evil.localhost gives you a file|||made.txt|1|Save/Do not save" lives="sh [ \"\$(curl -s 'http://127.0.0.1:$port/since?$how')\" -lt 3 ]"; printf '%s\n' "click 600 300" "asks $file"
+    lives="sh [ \"\$(curl -s 'http://127.0.0.1:$port/since?$how')\" -lt 3 ]"; printf '%s\n' "click 600 300" "asks $file"
     [ $how = saves-worker-freed-asked ] || printf '%s\n' "sleep 600" "key 28 13 0" "saves made.txt|13 kB so far"; printf '%s\n' "$lives" "key 38 12 2" "type bank.localhost:$port/page?here,0" "key 28 13 0" "title here" "sleep 15000"
     if [ $how = saves-worker-freed-asked ]; then printf '%s\n' "asks $file" "$lives" "key 1 27 0" "asks"; else printf '%s\n' "saves made.txt|13 kB so far" "$lives" "click 545 617" "saves"; fi
     printf '%s\n' "sleep 20000" "sh gone=\$(curl -s 'http://127.0.0.1:$port/since?$how'); echo \"silent for \$gone s\" >&2; [ \"\$gone\" -ge 4 ]"); done
-# A website that gives up its worker itself ends it with its last page, and the file that the worker was still making breaks off: nobody takes the part that is there for the whole.
-run saves-worker-given-up "$evil/makes?17000,17000,beats:given" < <(printf '%s\n' "title makes files" "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save" "sleep 600" "key 28 13 0" "saves made.txt|13 kB so far" \
-    "key 38 12 2" "type evil.localhost:$port/page?begins,navigator.serviceWorker.getRegistration('/').then(r=>r.unregister()).then(done=>document.title='given%20up%20'+done)" "key 28 13 0" "title given up true" "key 38 12 2" "type bank.localhost:$port/page?here,0" "key 28 13 0" "title here" \
-    "saves made.txt|Not saved: it broke off" "sleep 6000" "sh [ \"\$(curl -s 'http://127.0.0.1:$port/since?given')\" -ge 4 ] && [ ! -e \"\$HOME/downloads/made.txt\" ]")
 run saves-worker-piles "$evil/makes?600000000,600000000,tells:piles" <<STEPS
 title makes files
 click 600 300
@@ -5368,7 +5370,7 @@ saved saves-most "f1 1" "f2 1" "f3 1" "f4 1" "f1 (2) 1"
 saved saves-far "far.txt 17000"; saved saves-far-held "far.txt 17000"; saved saves-no-lock "flush.txt 17000"
 saved saves-worker-cross; saved saves-short-worker-middle; saved saves-worker-kept; saved saves-worker-ends; saved saves-worker-asked-ends; saved saves-ninth; saved saves-visits "mine.txt 17000"; saved saves-silence-others "export.txt 17000"
 saved saves-silence-stands "invoice.txt 17000"; saved saves-silence-moves; saved saves-fails-shuts; saved saves-fails-shuts-behind; saved saves-fails-orphan; saved saves-fails-passing; saved saves-cross-list; saved saves-cross-unpainted; saved saves-anew "two.txt 17000"; saved late-data "made.txt 17000"
-saved saves-secure "whole.txt 17000"; saved saves-open "whole.txt 17000"; saved saves-worker-asked; saved saves-worker-asked-left; saved saves-worker-left; saved saves-worker-killed; saved saves-worker-ahead "made.txt 17000"
+saved saves-secure "whole.txt 17000"; saved saves-open "whole.txt 17000"; saved saves-worker-asked; saved saves-worker-asked-left; saved saves-worker-left; saved saves-worker-freed; saved saves-worker-freed-beside; saved saves-worker-freed-asked; saved saves-worker-killed; saved saves-worker-ahead "made.txt 17000"
 saved saves-fails; saved saves-fails-behind; saved saves-gives-way "mine.txt 17000"; saved saves-eight; saved saves-silence; saved saves-silence-page "mine.txt 17000"; saved saves-shuts-room "late.txt 17000"
 saved saves-goes "left.txt 17000"
 saved saves-waits "other.txt 17000"
