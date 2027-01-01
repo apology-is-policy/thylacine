@@ -6,6 +6,8 @@ use std::collections::VecDeque;
 const KEY: i32 = 90;
 const OWNER: i32 = 91;
 const SERVER: i32 = 92;
+// Last nanosecond from which the entire 30-second read interval fits.
+const LAST_DWELL_START: u64 = u64::MAX - 30_000_000_000;
 const POOL_RECORD: &[u8] = b"EMC2\x00\x00\x34\xfe\x00\x08\xaf\x2f\x00\x65\xcd\x1d";
 const RECORD: &[u8] = b"EMC1\x00\x00\x34\xfe\x00\x3b\x58\x08\xe4\x0c\x00\x00";
 
@@ -92,6 +94,9 @@ pub(super) fn sample() -> u64 {
         }
         r.at_tick += 1;
         match (mode(), r.now, r.at_tick) {
+            // From record EOF: receive finishes, start.left() samples
+            // the owner, then the new probe deadline reads one tick back.
+            ("board-write-probe-back", 1_000_001, 3) => r.now - 1,
             ("board-pool-back-idle", 101_000_000, 2)
             | ("board-write-back-idle", 101_000_000, 2)
             | ("board-pool-back-question", 2_001_000_000, 3) => r.now - 1,
@@ -163,6 +168,9 @@ impl Read for File {
                 assert_eq!(buf.len(), 17);
                 if bytes.is_empty() {
                     r.eof = true;
+                    if mode() == "board-write-probe-back" {
+                        r.now += 1;
+                    }
                 }
             }
             if fd == 6 && bytes.is_empty() {
@@ -642,7 +650,11 @@ fn start(
     });
     step(|r| {
         *r = Run {
-            now: 1_000_000,
+            now: match case {
+                "board-write-dwell-last" => LAST_DWELL_START,
+                "board-write-dwell-overflow" => LAST_DWELL_START + 1,
+                _ => 1_000_000,
+            },
             split,
             line_split,
             lines_first,
@@ -1805,7 +1817,9 @@ pub(super) fn input_event() -> i16 {
         }
         assert_eq!(event(|l| l.closed.clone()), [4]);
         match mode() {
-            "board-write-eof" => T_POLLHUP,
+            // End the boundary controls at publication. The usual request
+            // at +30.5 s cannot be represented this close to u64::MAX.
+            "board-write-eof" | "board-write-dwell-last" | "board-write-dwell-overflow" => T_POLLHUP,
             "board-write-early" if r.now >= 29_901_000_000 => T_POLLIN,
             _ if r.now >= r.published_at + 30_500_000_000 => T_POLLIN,
             _ => 0,
@@ -1896,6 +1910,34 @@ fn write_grant_needs_a_new_answer() {
         assert_eq!(r.questions[16..], [(at, false), (at + 2_000_000_000, false), (at + 2_500_000_000, true)]);
         assert_eq!(r.granted, Some(at));
         assert!(event(|l| l.messages.contains("warden: cardfs ready after 0 ms")));
+    }
+}
+
+#[test]
+fn write_probe_cannot_predate_owner() {
+    let (rc, r) = write_case("board-write-probe-back");
+    assert_eq!(rc, 1);
+    assert!(r.eof && r.writer_closed);
+    assert_eq!(r.launches, [KEY, OWNER]);
+    assert_eq!(r.stops, [OWNER, KEY]);
+    assert!(r.questions.is_empty() && !r.published && r.granted.is_none());
+    assert!(event(|l| l.messages.contains("write probe clock reversed")));
+}
+
+#[test]
+fn write_dwell_deadline_must_fit() {
+    for (case, at, published, why) in [
+        ("board-write-dwell-last", LAST_DWELL_START, true, "write request pipe lost"),
+        ("board-write-dwell-overflow", LAST_DWELL_START + 1, false, "write clock overflow"),
+    ] {
+        let (rc, r) = write_case(case);
+        assert_eq!(rc, 1, "{case}");
+        assert_eq!(r.questions, [(at, false)], "{case}");
+        assert_eq!(r.published, published, "{case}");
+        assert!(r.requested.is_none() && r.granted.is_none(), "{case}");
+        assert_eq!(r.stops, [SERVER, OWNER, KEY], "{case}");
+        assert_eq!(r.stop_times[0], (SERVER, at), "{case}");
+        assert!(event(|l| l.messages.contains(why)), "{case}");
     }
 }
 

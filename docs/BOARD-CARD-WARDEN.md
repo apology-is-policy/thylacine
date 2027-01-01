@@ -165,6 +165,34 @@ failed the designated test. The changes to `emc1` clarify who may
 use EMC2. No wire format, clock policy or device code changed. These
 are host tests with simulated time, independent of the guest suite.
 
+### Write startup clock checks (1 January 2027, Yap 2551)
+
+Two faults survived all 77 tests at `dfa3e7072` when tried separately.
+One let a probe start before the last owner timestamp. The other
+rounded an unrepresentable read deadline down to `u64::MAX`.
+
+The probe test advances the simulated clock by 1 ns at the end of the
+owner record. The receive and owner startup checks see that tick.
+The card probe sees the preceding tick. Require `write probe clock
+reversed`, no cardfs launch, no report bytes and cleanup of the owner
+and power keeper.
+
+The second test starts the clock at `u64::MAX - 30_000_000_000` ns
+and again 1 ns later. The shorter startup and challenge deadlines fit
+in both cases. Both runs must reach the first SAME. Only the earlier
+run may publish STAYING. There the fixture closes the request pipe
+immediately, since the normal request at 30.5 s cannot fit. The later
+run must report `write clock overflow` before publishing anything.
+Both runs must stop the server first and neither may grant WRITE.
+
+Three planted faults cover the omitted probe check, a saturating
+addition and rejection of the last valid deadline. Each built and
+failed its designated test. With Rust 1.98.1 on the shared Linux Pi,
+all 79 Warden tests passed both on the branch over `dfa3e7072` and
+with these tests applied to the host dependencies at `9b6784dce`.
+The tests use Warden's actual write entry with simulated devices and
+time. No production code, guest or physical card was changed.
+
 ## A writable pool with a simulated owner (section 12)
 
 For a disposable QEMU guest only, install Warden's `examples/qemu-owner-card`
