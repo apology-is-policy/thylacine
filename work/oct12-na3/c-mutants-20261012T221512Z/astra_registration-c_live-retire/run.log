@@ -1,2 +1,0 @@
-Assertion failed: (!t_ring_progress(r)), function registration_tests, file test_ring_payload.c, line 40.
-C seven fixed ownership scenarios PASS
