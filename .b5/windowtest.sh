@@ -3173,7 +3173,7 @@ key 28 13 0
 saves left.txt|in ~/downloads
 STEPS
 # Servers that never answer keep the places of their own page alone, and none when it has gone.
-run saves-waits "$evil/hoards" <<STEPS
+run saves-waits "$evil/~saves-waits/hoards" <<STEPS
 title hoards
 click 600 300
 title asked
@@ -3181,7 +3181,7 @@ notice Four files of this page are waiting already, so Boosty has refused one mo
 asks
 saves
 key 20 20 2
-type evil.localhost:$port/waiting
+type evil.localhost:$port/~saves-waits/waiting
 key 28 13 0
 title 4 wait
 key 20 20 2
@@ -3400,16 +3400,16 @@ key 1 27 0
 asks
 STEPS
 # What nobody has clicked for outlives its page too, and there is an end to it: four of the page that is there, and four of all that were there before.
-run saves-waits-most "$evil/hoards?alone" <<STEPS
+run saves-waits-most "$evil/~saves-waits-most/hoards?alone" <<STEPS
 title asked
 key 20 20 2
-type site9.localhost:$port/waiting
+type site9.localhost:$port/~saves-waits-most/waiting
 key 28 13 0
 title 4 wait
 key 2 49 2
 title asked
 key 38 12 2
-type bank.localhost:$port/hoards?alone2
+type bank.localhost:$port/~saves-waits-most/hoards?alone2
 key 28 13 0
 title asked 2
 key 3 50 2
@@ -3417,7 +3417,7 @@ title 8 wait
 key 2 49 2
 title asked 2
 key 38 12 2
-type site1.localhost:$port/hoards?alone3
+type site1.localhost:$port/~saves-waits-most/hoards?alone3
 key 28 13 0
 notice The page has gone, and its file with it: its server had not answered yet.
 title asked 3
@@ -3551,10 +3551,10 @@ run saves-most-tabs "http://site1.localhost:$port/hoards?alone1" < <(echo "title
 run loads-many "http://site1.localhost:$port/hoards?alone1" < <(echo "title asked 1"; for i in 2 3 4 5; do printf '%s\n' "key 20 20 2" "type site$i.localhost:$port/hoards?alone$i" "key 28 13 0" "title asked $i"; done
     printf '%s\n' "key 20 20 2" "type bank.localhost:$port/page?here,0" "key 28 13 0" "title here")
 # Who does not want the file does not get it: the line to its server ends with the answer.
-run saves-no "$evil/waiting" <<STEPS
+run saves-no "$evil/~saves-no/waiting" <<STEPS
 title 0 wait
 key 38 12 2
-type evil.localhost:$port/holds?no.bin
+type evil.localhost:$port/~saves-no/holds?no.bin
 key 28 13 0
 asks evil.localhost gives you a file of 100 kB|||no.bin|1|Save/Do not save
 title 1 wait
@@ -3694,13 +3694,13 @@ key 28 13 0
 saves mine.txt|in ~/downloads
 STEPS
 # A page that closes itself leaves them to the one that opened it, and they end with that one.
-run saves-shuts-stays "$evil/act?window.open('/hoards?shuts')" <<STEPS
+run saves-shuts-stays "$evil/act?window.open('/~saves-shuts-stays/hoards?shuts')" <<STEPS
 title ready
 click 600 300
 title asked
 tabs 2
 key 20 20 2
-type evil.localhost:$port/waiting
+type evil.localhost:$port/~saves-shuts-stays/waiting
 key 28 13 0
 title 4 wait
 sleep 6000
@@ -5164,16 +5164,16 @@ STEPS
 # A page gets one list for a press, also when the engine gives it a second leave at its end: this one closes its list there and offers another.
 run offers-twice "$evil/twice" <<'STEPS'
 title twice
-press 600 300
+press 100 177
 list 1|1|first/one/two
-release 600 300
+release 100 177
 title asked twice
 sleep 700
 list
 still
-press 600 300
+press 100 177
 list 1|1|second/one/two
-release 600 300
+release 100 177
 key 1 27 0
 list
 STEPS

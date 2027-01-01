@@ -68,6 +68,8 @@ class Site(http.server.SimpleHTTPRequestHandler):
                 + (f'addEventListener("page{how[-4:]}", () => {{ document.querySelector("input").value = ""; }});' if how in ('swap', 'hide', 'slowswap') else '')
                 + ('onclick = event => { if (event.target.name !== "field") ' + {'goes': 'location = "/second.html"', 'sends': 'document.forms[0].submit()'}[how] + '; };' if how in ('goes', 'sends') else '') + ('</script><form method="post"></form><script>' if how == 'sends' else '') + '</script>' + ('<p style="position:absolute;top:300px">' + 'some words to read ' * 30 + '</p>' if how.startswith('slow') else '') + ('<img src="/never">' if how.startswith(('slow', 'stuck', 'sheet')) else '') + ('<link rel="stylesheet" href="/sheet?3000">' if how == 'sheet' else ''))
     def do_GET(self):
+        self.of = '' # /~RUN/PATH is PATH for that run alone: what it waits for is counted apart from what its neighbours wait for
+        if self.path.startswith('/~'): self.of, _, rest = self.path[2:].partition('/'); self.path = '/' + rest
         path, _, query = self.path.partition('?')
         if path == '/never': time.sleep(300)
         elif path == '/gone': time.sleep(int(query or 0) / 1000)
@@ -82,12 +84,12 @@ class Site(http.server.SimpleHTTPRequestHandler):
             waiting.remove(self)
         elif path in ('/after', '/now'): # /after?NAME answers once somebody has asked for /now?NAME
             event = EVENTS.setdefault(query, threading.Event()); event.set() if path == '/now' else event.wait(120); self.say('now')
-        elif path == '/waiting': self.say(str(len(waiting)) if query else PAGE % 'waiting' + '<script>setInterval(async () => { document.title = `${await (await fetch("/waiting?n")).text()} wait`; }, 200)</script>')
+        elif path == '/waiting': self.say(str(sum(one.of == self.of for one in list(waiting))) if query else PAGE % 'waiting' + '<script>setInterval(async () => { document.title = `${await (await fetch("waiting?n")).text()} wait`; }, 200)</script>')
         elif path == '/hoards':
             self.say(PAGE % 'hoards' + '<select style="position:absolute;left:20px;top:530px;width:300px;height:30px">' + ''.join(f'<option>number {n}' for n in range(1, 201)) + '''</select><script>
 addEventListener(location.search ? 'load' : 'mousedown', () => {
     for (let i = 1; i < 6; ++i)
-        setTimeout(() => { const a = document.createElement('a'); a.href = `/waits?${i}`; a.download = 'x'; a.click(); if (i === 5) document.title = 'asked' + location.search.replace(/[^0-9]+/, ' ').trimEnd(); }, 200 + i * 100);
+        setTimeout(() => { const a = document.createElement('a'); a.href = `waits?${i}`; a.download = 'x'; a.click(); if (i === 5) document.title = 'asked' + location.search.replace(/[^0-9]+/, ' ').trimEnd(); }, 200 + i * 100);
 }, { once: true });
 if (location.search === '?shuts') setTimeout(() => close(), 6000);
 </script>''')
@@ -153,9 +155,9 @@ const makes = () => { const turn = new MessageChannel; let next; turn.port1.onme
     { headers: { 'Content-Type': 'text/plain', 'Content-Disposition': 'attachment; filename="made.txt"', 'Content-Length': told } }); };
 onfetch = event => { if (new URL(event.request.url).pathname === '/made') event.respondWith(lends === 'ahead' ? event.preloadResponse.then(makes) : lends && !after && lends !== 'never' && lends !== 'ever' && lends !== 'flows' ? fetch(lends) : makes()); };'''
             self.send_response(200); self.send_header('Content-Type', 'text/javascript'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
-        elif path == '/twice': # as /offers: a press opens a list; when the button comes up the page takes that one away and asks for another
+        elif path == '/twice': # as /offers: a press on a list opens it; when the button comes up the page takes that one away and asks for another by itself, with the leave that the press has given it
             self.say(PAGE % 'twice' + ''.join(f'<select id="{name}" style="position:absolute;left:20px;top:100px;width:300px;height:30px"><option>{name}<option>one<option>two</select>' for name in ('second', 'first'))
-                + '<script>onmousedown = () => (document.getElementById("first") ?? second).showPicker();\nonmouseup = () => { const old = document.getElementById("first"); if (!old) return; old.remove(); try { second.showPicker(); document.title = "asked twice"; } catch (error) { document.title = error.name; } };</script>')
+                + '<script>onmouseup = () => { const old = document.getElementById("first"); if (!old) return; old.remove(); try { second.showPicker(); document.title = "asked twice"; } catch (error) { document.title = error.name; } };</script>')
         elif path == '/large': # /large?N: a file of N bytes
             self.send_response(200); self.send_header('Content-Type', 'text/plain'); self.send_header('Content-Length', query); self.send_header('Content-Disposition', 'attachment; filename="large.bin"'); self.end_headers()
             for at in range(0, int(query), 1 << 20): self.wfile.write(b'l' * min(1 << 20, int(query) - at))
