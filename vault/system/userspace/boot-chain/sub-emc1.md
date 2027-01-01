@@ -13,14 +13,14 @@ validated-by: [prose]
 locks: []
 hazards: []
 abis: []
-design: ["docs/BOARD-STORAGE-DESIGN.md sections 11-12"]
+design: ["docs/BOARD-STORAGE-DESIGN.md sections 11-13"]
 created: 2026-12-28
-updated: 2026-12-31
+updated: 2027-01-01
 ---
 ## Purpose
 
 The board owner and [[sub-warden]] share two property queries
-and versioned 16-byte private replies for the RAM read test and owner rehearsals. No allocation, I/O
+and versioned 16-byte private replies for the RAM comparisons and owner rehearsals. No allocation, I/O
 or hardware grant is made here. Keep this crate independent of the
 mailbox transport and of [[sub-cardfs]].
 
@@ -45,10 +45,12 @@ one fixed pair. A different lower limit with the same upper limit would
 need a new agreement. The receiver accepts one record on a fresh pipe
 only at EOF and rejects even a separately delivered trailing byte.
 Warden must also require READY and continued owner life. Never reuse
-bytes from a previous launch. The output includes the mandatory
-`read-only` argument for every RAM comparison.
+bytes from a previous launch. EMC1 includes the mandatory
+`read-only` argument for the section 11 comparison.
 
-Only `qemu-owner-card` selects EMC2. Version two fixes the same
+The QEMU pool rehearsal and both RAM write comparisons (physical CM4
+and simulated owner) select EMC2. This does not enable a physical pool.
+Version two fixes the same
 identification interval and a settled 3.3 V slot. Its three little-endian
 u32 fields carry the controller address, the fixed 800 MHz transfer
 ceiling and the actual supported maximum. The owner checks that maximum
@@ -57,7 +59,8 @@ equality on every renewal. Warden checks the address without narrowing,
 the exact ceiling and the 71–800 MHz range for the reported maximum.
 `finish_pool` returns the fixed pool rate and voltage words at EOF.
 Warden must still attach the notice pipe. Each decoder rejects the
-other version. No record can grant physical write access.
+other version. A record alone never grants leave to write. The section 13
+comparison requires a separate challenge behind the program's request.
 
 ## Mechanism
 

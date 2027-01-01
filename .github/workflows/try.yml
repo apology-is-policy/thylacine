@@ -1,0 +1,27 @@
+# THROWAWAY: not to land. The scripts that make a card and look at it afterwards, against a Mac that is made up, with every planted fault. No disk, no card.
+name: leda-kernel
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+jobs:
+  card:
+    name: card-${{ matrix.n }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        t: [rehearse-write-course]
+        n: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.13'}
+      - run: |
+          export THYLA_TREE=$PWD LANES=3; cp tools/board-read-card.py tools/board-write-card.py .try/card/
+          rc=0; how=--mutants; case ${{ matrix.t }} in test-nomount|rehearse-write-course) how=$PWD/there;; esac
+          python3 -u -B .try/card/${{ matrix.t }}.py $how > said 2>&1 || rc=$?
+          echo "SUMMARY ${{ matrix.t }} rc=$rc: $(grep -c '^seen' said) seen, $(grep -c '^MISSED' said) missed; $(grep -m1 '^PASS' said); $(tail -n 1 said | cut -c1-120)"; grep '^MISSED' said | sed 's/^/SUMMARY /' || true
+          echo "::group::said"; cut -c1-300 said; echo "::endgroup::"; exit $rc
