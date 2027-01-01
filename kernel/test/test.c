@@ -118,14 +118,15 @@ static const volatile u32 *volatile g_stop_until;
 static unsigned                     g_stop_cpu;
 static u32                          g_stops, g_stops_in_vain;
 
-static void stop_at_call(u32 cpus, bool sent) {
-    (void)cpus;
+static bool stop_at_call(u32 cpus, u32 sgi_intid) {
+    bool sent = gic_send_ipis(cpus, sgi_intid);
     const volatile u32 *until = g_stop_until;
-    if (!sent || !until || smp_cpu_idx_self() != g_stop_cpu) return;
+    if (!until || smp_cpu_idx_self() != g_stop_cpu) return sent;
     g_stops++;
     struct test_limit l = test_limit(2ull * 1000 * 1000 * 1000);
     while (!__atomic_load_n(until, __ATOMIC_ACQUIRE) && test_limit_left(&l)) { }
     g_stops_in_vain += !__atomic_load_n(until, __ATOMIC_ACQUIRE);
+    return sent;
 }
 
 void test_stop_at_calls(const volatile u32 *until) {
@@ -134,7 +135,7 @@ void test_stop_at_calls(const volatile u32 *until) {
         g_stops = g_stops_in_vain = 0;
     }
     g_stop_until = until;
-    (void)sched_call_hook_for_test(until ? stop_at_call : NULL);
+    (void)sched_sender_for_test(until ? stop_at_call : NULL);
 }
 
 u32 test_stops(bool in_vain) { return in_vain ? g_stops_in_vain : g_stops; }
@@ -7197,10 +7198,10 @@ void test_run_all(void) {
                 test_fail("test left the devsrv poll hook set (see DEVSRV-POLL-HOOK)");
         }
 
-        if (sched_call_hook_for_test(NULL)) {
+        if (sched_sender_for_test(NULL)) {
             uart_puts("CALL-HOOK ");
             if (!current_test->failed)
-                test_fail("test left the hook of a CPU's calls set (see CALL-HOOK)");
+                test_fail("test left its own sender of a CPU's calls (see CALL-HOOK)");
         }
 
         if (torpor_test_release_hooks()) {

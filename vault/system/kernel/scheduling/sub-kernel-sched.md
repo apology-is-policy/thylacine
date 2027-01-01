@@ -9,7 +9,7 @@ guarded-by: [inv-i8, inv-i17, inv-i21, inv-i44, inv-i48]
 validated-by: [spec-scheduler, spec-sched-slice, spec-sched-alpha, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-12-31
+updated: 2027-01-01
 ---
 ## Purpose
 
@@ -214,8 +214,12 @@ handler counts from there and leaves nothing owed. With its last lock it sends w
 well, a little early; the tick always takes one, so a hold with IRQs on delays a call by a tick at most.
 No call is made under the raw `cs->lock` of `sched()`.
 `scheduler.a_waker_stopped_at_its_call_holds_up_nobody`, `a_handler_calls_under_an_interrupted_lock`,
-`who_waits_calls_first`, `calls_owed_together_are_one`, `torpor.a_waker_stopped_at_its_call`: a hook stops the calling CPU at the IPI
-(`sched_call_hook_for_test`, `test_stop_at_calls`), as a host may.
+`who_waits_calls_first`, `calls_owed_together_are_one`, `torpor.a_waker_stopped_at_its_call`: a sender of the test's own stops
+the calling CPU behind the IPI (`sched_sender_for_test`, `test_stop_at_calls`), as a host may.
+
+The end of a wake is in the deepest chain of a kernel stack twice, the second time in the interrupt on top
+(`tools/check-kernel-stack.py`). So `interrupt_cpus` is out of line and ends in the sending, `wake_rendez_waiter` is part
+of its two callers, and `try_steal` is kept out of `sched()`. Whoever adds to these looks at that sum.
 
 **The leaf depth** is the count's companion for lock ORDER
 (`spin_leaf_enter`/`spin_leaf_exit`/`spin_leaf_refuse`, declared in

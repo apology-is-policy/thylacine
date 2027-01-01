@@ -248,22 +248,22 @@ static u8 g_need_resched[DTB_MAX_CPUS];
 static volatile u64 g_spin_outer_acquire[DTB_MAX_CPUS];
 
 #ifdef KERNEL_TESTS
-static void (*volatile g_call_hook)(u32 cpus, bool sent);
-bool sched_call_hook_for_test(void (*hook)(u32 cpus, bool sent)) {
-    bool had = g_call_hook != NULL;
-    g_call_hook = hook;
+static bool (*volatile g_send_ipis)(u32 cpus, u32 sgi_intid) = gic_send_ipis;
+bool sched_sender_for_test(bool (*send)(u32 cpus, u32 sgi_intid)) {
+    bool had = g_send_ipis != gic_send_ipis;
+    g_send_ipis = send ? send : gic_send_ipis;
     return had;
 }
 #endif
 
-static void interrupt_cpus(u32 cpus) {
+// Out of line, with the sending as its last act: whoever may have to send, in every wait for a
+// lock too, keeps nothing on the stack for it. The end of a wake is in the deepest chain of a
+// kernel stack, and once more in the interrupt on top (tools/check-kernel-stack.py).
+static __attribute__((noinline)) void interrupt_cpus(u32 cpus) {
 #ifdef KERNEL_TESTS
-    void (*hook)(u32, bool) = g_call_hook;
-    if (hook) hook(cpus, false);
-#endif
+    (void)g_send_ipis(cpus, IPI_RESCHED);
+#else
     (void)gic_send_ipis(cpus, IPI_RESCHED);
-#ifdef KERNEL_TESTS
-    if (hook) hook(cpus, true);
 #endif
 }
 
@@ -1670,7 +1670,10 @@ static volatile u32 g_try_steal_rotate;
 // is a transient race (retry); NULL+empty is a true deadlock (extinct).
 // `contended_out` is set TRUE iff at least one peer was skipped due to
 // spin_trylock failure. Closes R5-H F77.
-static struct Thread *try_steal(struct CpuSched *cs, bool *contended_out) {
+//
+// Out of line: sched() is in every deep chain, and its frame would be a third larger.
+static __attribute__((noinline))
+struct Thread *try_steal(struct CpuSched *cs, bool *contended_out) {
     if (contended_out) *contended_out = false;
     unsigned self = (unsigned)(cs - g_cpu_sched);
     u32 base = t_atomic_fetch_add_relaxed_u32((u32 *)&g_try_steal_rotate, 1u);
@@ -2476,8 +2479,10 @@ bool timer_base_is_free_for_test(void) {
 // on r. r is not touched behind the release, for t could end its life then.
 //
 // Maps to the wake effect shared by tsleep.tla's Wakeup and TickFire.
-static void wake_rendez_waiter(struct Rendez *r, struct Thread *t,
-                               bool timed_out) {
+//
+// A part of its two callers, and not a frame more below them (interrupt_cpus).
+static inline __attribute__((always_inline))
+void wake_rendez_waiter(struct Rendez *r, struct Thread *t, bool timed_out) {
     // P2-Cf SMP race: if t is still mid-switch-out on its previous CPU
     // (cpu_switch_context still saving regs to t->ctx), readying it
     // would let a peer pick it from a half-saved context. Spin until

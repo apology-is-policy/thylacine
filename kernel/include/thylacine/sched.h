@@ -425,9 +425,9 @@ bool sched_cpu_has_queued_work_for_test(unsigned cpu);
 bool sched_cpu_has_surplus_for_test(unsigned cpu, bool *contended_out);
 bool sched_peer_is_late_for_test(u64 now);  // what the tick of the calling CPU would find then
 void sched_help_late_peers_for_test(u64 now, unsigned held);  // and do; `held`'s run lock taken, if a CPU
-// Called for every interrupt that sched_call_cpus sends, ahead of it and behind it. NULL ends it.
-// True if there was one.
-bool sched_call_hook_for_test(void (*hook)(u32 cpus, bool sent));
+// Who sends the interrupts of sched_call_cpus. It calls gic_send_ipis itself, which NULL puts back.
+// True if it was another.
+bool sched_sender_for_test(bool (*send)(u32 cpus, u32 sgi_intid));
 void sched_serve_late_for_test(u64 now);  // what a CPU that is awake does for the others' deadlines at that counter value
 void sched_look_at_deadlines_for_test(u64 now);  // and for all of them, its own too
 void sched_hold_queue_for_test(unsigned cpu, bool hold);  // its run lock, taken and let go; IRQs masked

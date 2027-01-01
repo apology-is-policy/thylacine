@@ -365,8 +365,12 @@ deepest chain of calls with an interrupt on top and wants 3 KiB of the 16 left. 
 that limit to the byte (13,312); with this section it is 13,520, for the end of a wake has one function
 more in it, twice: in the chain and in the interrupt. Nothing overflowed. The deepest chain runs through a
 served link below a union, and there a name of 256 bytes lay on the stack beside a path buffer that is idle
-until the name has been used; it is gathered in that buffer now. The suites on the Pi
-were green all the while, for the builds there did not run this check. I run it behind each of them now.
+until the name has been used; it is gathered in that buffer now. That shortened the one chain, and the
+next, through poll, was still past main's: the cost is in the end of a wake itself, which every deep chain
+has. The code that sends an owed interrupt stood in every wait for a lock, and the tests' hook around it
+kept registers across two calls. The sending is out of line now and the last act there, the tests give the
+sender itself, and each function at the end of a wake has the frame that it has on main. The suites on the
+Pi were green all the while, for the builds there did not run this check. I run it behind each of them now.
 
 ## 2026-12-31 -- corona: the kernel's four waiting changes on one line
 

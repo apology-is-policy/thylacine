@@ -1437,25 +1437,23 @@ static void ld_looker(void) {
 // The CPU that CPU 1 gave the sleeper, looked up before anybody was told. cpu0 if CPU 1 did not
 // find that one marked idle: its sleep had just ended, and it does not count as late then.
 static unsigned g_ld_put;
-static void ld_where(u32 cpus, bool sent) {
-    (void)cpus;
-    if (sent || smp_cpu_idx_self() != 1u || g_ld_put != DTB_MAX_CPUS) return;
-    if (!sched_called_for_test(0)) {
-        g_ld_put = 0;
-        return;
+static bool ld_where(u32 cpus, u32 sgi_intid) {
+    if (smp_cpu_idx_self() == 1u && g_ld_put == DTB_MAX_CPUS) {
+        if (!sched_called_for_test(0)) g_ld_put = 0;
+        for (unsigned c = 0; c < DTB_MAX_CPUS && g_ld_put != 0u; c++)
+            if (sched_queued_on_for_test(c, g_ld_sleeper)) g_ld_put = c;
     }
-    for (unsigned c = 0; c < DTB_MAX_CPUS; c++)
-        if (sched_queued_on_for_test(c, g_ld_sleeper)) g_ld_put = c;
+    return gic_send_ipis(cpus, sgi_intid);
 }
 
 // How many of these slept on when cpu0 called the first CPU.
 static struct Thread *g_ld_all[3];
 static unsigned       g_ld_calls, g_ld_unserved;
-static void ld_unserved(u32 cpus, bool sent) {
-    (void)cpus;
-    if (sent || smp_cpu_idx_self() != 0u || g_ld_calls++) return;
-    for (unsigned k = 0; k < 3u; k++)
+static bool ld_unserved(u32 cpus, u32 sgi_intid) {
+    bool first = smp_cpu_idx_self() == 0u && !g_ld_calls++;
+    for (unsigned k = 0; k < 3u && first; k++)
         g_ld_unserved += g_ld_all[k] && __atomic_load_n(&g_ld_all[k]->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING;
+    return gic_send_ipis(cpus, sgi_intid);
 }
 
 // It stays until the sleeper has run: idle, its CPU would take that itself.
@@ -1689,13 +1687,13 @@ void test_sched_no_sleeper_goes_to_a_cpu_that_is_late(void) {
     irq_state_t s = spin_lock_irqsave(NULL);
     if (slept && deaf) {
         for (unsigned k = 0; k < 3u; k++) g_ld_all[k] = t[k];
-        (void)sched_call_hook_for_test(ld_unserved);
+        (void)sched_sender_for_test(ld_unserved);
         sched_set_notify_enabled(true);
         spin_preempt_dec();             // with a lock held it would call nobody before the end
         sched_look_at_deadlines_for_test(t[n - 1u]->sleep_deadline + timer_ns_to_counter(SCHED_LATE_NS) + 1u);
         spin_preempt_inc();
         sched_set_notify_enabled(false);
-        (void)sched_call_hook_for_test(NULL);
+        (void)sched_sender_for_test(NULL);
         for (unsigned k = 0; k < n; k++) {
             here += sched_queued_on_for_test(0, t[k]);
             away += k != 0u && sched_called_for_test(k) != 0u &&
@@ -1740,7 +1738,7 @@ void test_sched_a_cpu_whose_deadline_was_served_came_late(void) {
         const u32 others = deaf_all_peers() & ~(1u << 1);
         deaf = deafen(others, others);
         g_ld_put = DTB_MAX_CPUS;
-        (void)sched_call_hook_for_test(ld_where);
+        (void)sched_sender_for_test(ld_where);
         sched_set_notify_enabled(true);
         ready_on(1, h);
         (void)tsleep(&g_ld_end, ld_is_set, ld_flag(&g_ld_ran[0]), timer_now_ns() + 10ull * 1000 * 1000 * 1000);
@@ -1749,7 +1747,7 @@ void test_sched_a_cpu_whose_deadline_was_served_came_late(void) {
         if (ended) thread_free(h);
         ended = undeafen() && ended;
         ended = ld_ended(t, 0) && ended;
-        (void)sched_call_hook_for_test(NULL);
+        (void)sched_sender_for_test(NULL);
         if (g_ld_put == 0u) continue;
         rounds++;
         away += slept && !g_ld_here && g_ld_ran_cpu == 0u && g_ld_ran_at >= g_ld_served_at;
@@ -1892,8 +1890,10 @@ static void sc_keeper(void) {
     sched();
 }
 
-static void sc_sees_a_call(u32 cpus, bool sent) {
-    if (sent && smp_cpu_idx_self() == 0u && (cpus & 2u)) __atomic_store_n(&g_sc_called, 1u, __ATOMIC_RELEASE);
+static bool sc_sees_a_call(u32 cpus, u32 sgi_intid) {
+    bool sent = gic_send_ipis(cpus, sgi_intid);
+    if (smp_cpu_idx_self() == 0u && (cpus & 2u)) __atomic_store_n(&g_sc_called, 1u, __ATOMIC_RELEASE);
+    return sent;
 }
 
 // scheduler.who_waits_calls_first -- cpu0 holds a lock, has woken a thread for CPU 1, and waits:
@@ -1921,7 +1921,7 @@ static struct sc_waits sc_calls_first(enum sc_way way) {
         spin_lock_raw(&g_sc_other);
         irq_state_t s = spin_lock_irqsave(&g_sc_lock);
         if (way == SC_SWITCHED) __atomic_store_n(&turn->on_cpu, true, __ATOMIC_RELEASE);
-        (void)sched_call_hook_for_test(sc_sees_a_call);
+        (void)sched_sender_for_test(sc_sees_a_call);
         g_sc_go = 1;
         (void)wakeup(&g_sc_rendez);
         w.owed = !g_sc_called;
@@ -1930,7 +1930,7 @@ static struct sc_waits sc_calls_first(enum sc_way way) {
         else spin_lock(&g_sc_other);
         w.called = g_sc_called;
         if (way != SC_SWITCHED) spin_unlock(&g_sc_other);
-        (void)sched_call_hook_for_test(NULL);
+        (void)sched_sender_for_test(NULL);
         spin_unlock_irqrestore(&g_sc_lock, s);
     }
     g_sc_called = 1;
@@ -1973,10 +1973,12 @@ void test_sched_who_waits_calls_first(void) {
 // scheduler.calls_owed_together_are_one -- one interrupt for both CPUs: a host that stops the
 // caller at the first of two would leave the other asleep, and passed over by everybody as called.
 static u32 g_sc_writes, g_sc_cpus;
-static void sc_counts(u32 cpus, bool sent) {
-    if (!sent || smp_cpu_idx_self() != 0u) return;
-    g_sc_writes++;
-    g_sc_cpus |= cpus;
+static bool sc_counts(u32 cpus, u32 sgi_intid) {
+    if (smp_cpu_idx_self() == 0u) {
+        g_sc_writes++;
+        g_sc_cpus |= cpus;
+    }
+    return gic_send_ipis(cpus, sgi_intid);
 }
 
 void test_sched_calls_owed_together_are_one(void) {
@@ -1986,13 +1988,13 @@ void test_sched_calls_owed_together_are_one(void) {
     g_sc_writes = g_sc_cpus = 0;
     spin_lock_init(&g_sc_lock);
     irq_state_t s = spin_lock_irqsave(&g_sc_lock);
-    (void)sched_call_hook_for_test(sc_counts);
+    (void)sched_sender_for_test(sc_counts);
     sched_call_cpus(1u << 1);
     sched_call_cpus(1u << 2);
     sched_call_cpus(1u << 1);
     const u32 early = g_sc_writes;
     spin_unlock(&g_sc_lock);
-    (void)sched_call_hook_for_test(NULL);
+    (void)sched_sender_for_test(NULL);
     spin_unlock_irqrestore(NULL, s);
     struct test_limit l = test_limit(5ull * 1000 * 1000 * 1000);
     while ((g_ipi_resched_count[1] == one || g_ipi_resched_count[2] == two) && test_limit_left(&l)) { }
