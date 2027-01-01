@@ -28,6 +28,7 @@ code:
   - usr/ports/webkit/patches/0021-thylacine-streams-b6.patch
   - usr/ports/webkit/patches/0022-thylacine-socket-close-b6.patch
   - usr/ports/webkit/patches/0023-thylacine-worker-download-b6.patch
+  - usr/ports/webkit/patches/0024-thylacine-load-flow-b6.patch
   - cmake/Toolchain-aarch64-pouch-cxx.cmake
   - cmake/Platform/Thylacine.cmake
   - usr/ports/webkit/sunspider-run.js
@@ -1066,6 +1067,55 @@ under `thylacine/`.
     only. Redirects and credential retries on that task still use it. A missing reply gives none.
     Ordinary resources at a host with five slow transfers may still wait, as may a user
     navigation when the reserve itself is busy.
+- *Slow consumers* (patch 0024). For an asynchronous HTTP(S) resource load, the curl
+  thread counts accepted writes. End a batch on reaching 256 KiB or 64 callbacks.
+  The closing write belongs to that batch, so it can exceed the byte threshold by
+  less than one write. With eight batches outstanding, pause before copying the next
+  write or counting its bytes. Curl retries that write when resumed. Synchronous loads,
+  cross-origin prefetch, local files and multipart parsing stay on their existing paths.
+  - The last write carries a receipt to the network main loop. A file written there
+    returns it after the write. A page load flushes any coalesced bytes at the boundary,
+    even for resources usually buffered until completion. The loader keeps the receipt
+    under a serial and sends the serial with that data. A reply on the same connection
+    and loader removes one entry. Discarding the loader drops all remaining receipts.
+    Neither an unknown serial nor a second reply can give a credit back.
+  - On the page's main loop, `WebResourceLoader` shares a receipt during delivery.
+    A worker bridge looks it up by the main resource identifier and takes a reference into
+    its posted data task. The last release replies on the main loop, unless the loader
+    has gone. This avoids credit for merely putting bytes on a socket or worker queue.
+    With a passed-through fetch the worker can already be consuming the network body
+    while its user decides. Hold receipts there until the fetch continuation from 0020
+    runs. A cancellation or detach clears the client and releases what it held.
+  - Only the curl thread changes the window and resumes the easy handle. Clear the
+    pause first because unpausing can synchronously fill the window again. A pause keeps
+    the connection place from 0019. On cancellation the usual scheduler removal returns
+    it. Late receipts cannot restart a completed or cancelled request. An error on
+    unpause goes through the same removal queue and wakes its poll.
+  - A synchronous page request waits inside IPC. A synchronous worker request
+    runs a private mode for its own data tasks, including for `importScripts`.
+    Neither can dispatch other loads' data to free their connection places.
+    `workerWaitsForLoad` survives the thread bridge and travels in the load parameters.
+    It cannot select synchronous IPC. Only the network process's pending synchronous
+    reply selects the page class. Keep worker receipts and avoid sharing an in-flight
+    cached resource across that wait. Completed cache entries remain eligible.
+  - Both classes skip the low-priority wait before curl. Include the same class on a
+    CORS preflight.
+  - For every redirect sent to the client, detach and cancel the old curl request
+    before asking the client to check the new hop. Five ordinary redirects with bodies
+    can otherwise hold all five places needed for their preflights. Keep the task
+    and the response headers. A refusal stops there, a manual redirect has an empty
+    body and an accepted hop creates a fresh request, including for a pending download.
+    Cancellation wakes curl's poll. The scheduler returns the place after removal,
+    even when the next hop has already queued.
+  - `CurlConnectionQueue` tries normal admission first. Each class can then use one
+    extra place per sender, page group and host with port, at most two per class in
+    all. A worker also needs its process's main loop, so it cannot use the page class.
+    The existing waiting limits and order apply. Recheck both choices on every
+    retirement. The multi handle allows four more transfers and two more per host
+    than the base limits from 0019. At default settings that is 132 and eight.
+  - This bounds data on the way to the page or worker per active request. A page may
+    retain data it consumes. Cache admission still has its own limit. The worker's
+    outgoing messages after approval and a script's own stream queue are separate.
 - *Opening WebSockets* (patch 0021). The stream thread has its own curl multi handle.
   Drive pending connections together. Each completion identifies its stream by easy handle.
   A successful `CONNECT_ONLY` handle stays on this multi through the last send or receive.
@@ -1260,6 +1310,12 @@ under `thylacine/`.
   worker task runs outside the usual microtask and a byte stream can convert a queued chunk
   into a JS value immediately. Cancellation holds the response through stream
   cancellation. Teardown drops pending continuations on the worker.
+  The native reader alone cannot keep the byte controller's JavaScript pull function alive
+  before the first read. The response wrapper stays reachable while the sink has a callback.
+  Its mark function visits the stream's children, including the controller. Publish a native
+  stream reference under a lock at construction, on both sides of a tee and at extraction.
+  The collector borrows that reference under the lock without reading a mutable fetch body.
+  Drop the old reference after unlocking. No JavaScript handle survives the response.
   A producer can still fill its own stream queue. An already built body or a loader without a
   readable stream may still have buffered data. Forward its segments in order and split each
   outgoing data message at one MiB, including blob data. A refused send fails the transfer.

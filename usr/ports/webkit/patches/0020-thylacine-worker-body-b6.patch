@@ -1,4 +1,4 @@
-From c4ca2a2201db25f656c5c2f4d6fe381f05709dbf Mon Sep 17 00:00:00 2001
+From 76e740297819083fd28211d14459a2ae06f3a5bf Mon Sep 17 00:00:00 2001
 From: "Nova (OpenAI Codex)" <nova@users.invalid>
 Date: Fri, 1 Jan 2027 06:10:05 +0100
 Subject: [PATCH] WebKit's Thylacine port: hold a worker's stream until the
@@ -8,21 +8,27 @@ Take the stream reader immediately, but wait to read the first chunk
 until the network process says to continue or download. The worker's
 fetch task keeps the continuation and checks the client on resumption.
 Keep buffered segments separate and send at most one MiB per message.
+
+Trace a response's stream even before its first read. Publish the
+stream separately for collection and refresh both branches on clone.
 ---
  .../Modules/fetch/FetchBodyConsumer.cpp       |  4 ++
- .../WebCore/Modules/fetch/FetchBodyConsumer.h | 12 ++++++
+ .../WebCore/Modules/fetch/FetchBodyConsumer.h | 12 +++++
+ .../WebCore/Modules/fetch/FetchResponse.cpp   | 46 +++++++++++++++++++
+ Source/WebCore/Modules/fetch/FetchResponse.h  | 12 +++++
+ .../WebCore/Modules/fetch/FetchResponse.idl   |  1 +
  .../ReadableStreamToSharedBufferSink.cpp      |  6 +++
  .../ReadableStreamToSharedBufferSink.h        | 11 +++++
- .../service/ServiceWorkerGlobalScope.cpp      | 19 +++++++++
+ .../service/ServiceWorkerGlobalScope.cpp      | 19 ++++++++
  .../service/ServiceWorkerGlobalScope.h        |  9 ++++
- .../service/context/ServiceWorkerFetch.cpp    | 20 +++++++++
+ .../service/context/ServiceWorkerFetch.cpp    | 20 ++++++++
  .../service/context/ServiceWorkerFetch.h      |  4 ++
- .../context/ServiceWorkerThreadProxy.cpp      | 26 ++++++++++++
+ .../context/ServiceWorkerThreadProxy.cpp      | 26 +++++++++++
  .../context/ServiceWorkerThreadProxy.h        |  3 ++
- .../Storage/WebSWContextManagerConnection.cpp | 14 ++++++-
- .../WebServiceWorkerFetchTaskClient.cpp       | 42 +++++++++++++++++++
+ .../Storage/WebSWContextManagerConnection.cpp | 14 +++++-
+ .../WebServiceWorkerFetchTaskClient.cpp       | 42 +++++++++++++++++
  .../Storage/WebServiceWorkerFetchTaskClient.h |  8 ++++
- 13 files changed, 176 insertions(+), 2 deletions(-)
+ 16 files changed, 235 insertions(+), 2 deletions(-)
 
 diff --git a/Source/WebCore/Modules/fetch/FetchBodyConsumer.cpp b/Source/WebCore/Modules/fetch/FetchBodyConsumer.cpp
 index c79702a5c5..f57b50f3a1 100644
@@ -69,6 +75,138 @@ index ed34a8808c..c91ac74874 100644
      RefPtr<FetchBodySource> m_source;
      bool m_isLoading { false };
      RefPtr<UserGestureToken> m_userGestureToken;
+diff --git a/Source/WebCore/Modules/fetch/FetchResponse.cpp b/Source/WebCore/Modules/fetch/FetchResponse.cpp
+index 0a99994fd0..2914bb74cb 100644
+--- a/Source/WebCore/Modules/fetch/FetchResponse.cpp
++++ b/Source/WebCore/Modules/fetch/FetchResponse.cpp
+@@ -37,6 +37,7 @@
+ #include "HTTPParsers.h"
+ #include "InspectorInstrumentation.h"
+ #include "JSBlob.h"
++#include "JSFetchResponse.h"
+ #include "MIMETypeRegistry.h"
+ #include "Quirks.h"
+ #include "ReadableStreamToSharedBufferSink.h"
+@@ -192,6 +193,9 @@ FetchResponse::FetchResponse(ScriptExecutionContext* context, std::optional<Fetc
+     : FetchBodyOwner(context, WTF::move(body), WTF::move(headers))
+     , m_internalResponse(WTF::move(response))
+ {
++#if PLATFORM(THYLACINE)
++    updateStreamForGC();
++#endif
+ }
+ 
+ ExceptionOr<Ref<FetchResponse>> FetchResponse::clone(JSDOMGlobalObject& globalObject)
+@@ -218,6 +222,11 @@ ExceptionOr<Ref<FetchResponse>> FetchResponse::clone(JSDOMGlobalObject& globalOb
+     Ref headers = FetchHeaders::create(this->headers());
+     auto clone = FetchResponse::create(context.get(), std::nullopt, WTF::move(headers), ResourceResponse { m_internalResponse });
+     clone->cloneBody(globalObject, *this);
++#if PLATFORM(THYLACINE)
++    // A tee replaces the original stream as well.
++    updateStreamForGC();
++    clone->updateStreamForGC();
++#endif
+     clone->m_opaqueLoadIdentifier = m_opaqueLoadIdentifier;
+     clone->m_bodySizeWithPadding = m_bodySizeWithPadding;
+     return clone;
+@@ -500,6 +509,10 @@ void FetchResponse::consumeBodyReceivedByChunk(ConsumeDataByChunkCallback&& call
+     m_isDisturbed = true;
+ 
+     if (hasReadableStreamBody()) {
++#if PLATFORM(THYLACINE)
++        // The body getter can have created a stream since construction.
++        updateStreamForGC();
++#endif
+         protect(m_body->consumer())->extract(*protect(m_body->readableStream()), [callback = WTF::move(callback), weakThis = WeakPtr { *this }](auto&& result) {
+             WTF::switchOn(WTF::move(result), [&](std::nullptr_t) {
+                 callback(nullptr);
+@@ -739,4 +752,37 @@ bool FetchResponse::hasWasmMIMEType() const
+     return MIMETypeRegistry::isSupportedWebAssemblyMIMEType(m_headers->fastGet(HTTPHeaderName::ContentType));
+ }
+ 
++#if PLATFORM(THYLACINE)
++void FetchResponse::updateStreamForGC()
++{
++    // Publish only the stream. The collector cannot inspect a changing
++    // FetchBody, and neither tee() nor the old stream's destructor may
++    // run with the publication lock held.
++    RefPtr<ReadableStream> stream = m_body ? m_body->readableStream() : nullptr;
++    Locker locker { m_streamLock };
++    m_streamForGC.swap(stream);
++}
++
++void FetchResponse::visitBodyInGCThread(JSC::AbstractSlotVisitor& visitor)
++{
++    // A native reader waiting for the save decision has no pending read.
++    // The response must still trace the byte controller's JS algorithms.
++    Locker locker { m_streamLock };
++    if (m_streamForGC)
++        SUPPRESS_UNCOUNTED_ARG m_streamForGC->visitAdditionalChildrenInGCThread(visitor, ReadableStream::VisitTeedChildren::Yes);
++}
++#endif
++
++template<typename Visitor>
++void JSFetchResponse::visitAdditionalChildrenInGCThread(Visitor& visitor)
++{
++#if PLATFORM(THYLACINE)
++    SUPPRESS_UNCOUNTED_ARG wrapped().visitBodyInGCThread(visitor);
++#else
++    UNUSED_PARAM(visitor);
++#endif
++}
++
++DEFINE_VISIT_ADDITIONAL_CHILDREN_IN_GC_THREAD(JSFetchResponse);
++
+ } // namespace WebCore
+diff --git a/Source/WebCore/Modules/fetch/FetchResponse.h b/Source/WebCore/Modules/fetch/FetchResponse.h
+index bfbbe926dd..2e2178001e 100644
+--- a/Source/WebCore/Modules/fetch/FetchResponse.h
++++ b/Source/WebCore/Modules/fetch/FetchResponse.h
+@@ -36,6 +36,9 @@
+ #include <span>
+ #include <wtf/TZoneMalloc.h>
+ #include <wtf/WeakPtr.h>
++#if PLATFORM(THYLACINE)
++#include <wtf/Lock.h>
++#endif
+ 
+ namespace JSC {
+ class CallFrame;
+@@ -105,6 +108,9 @@ public:
+     using ConsumeDataByChunkCallback = Function<void(ExceptionOr<std::span<const uint8_t>*>&&)>;
+     void consumeBodyReceivedByChunk(ConsumeDataByChunkCallback&&);
+     void cancelStream();
++#if PLATFORM(THYLACINE)
++    void visitBodyInGCThread(JSC::AbstractSlotVisitor&);
++#endif
+ 
+     WEBCORE_EXPORT ResourceResponse resourceResponse() const;
+     ResourceResponse::Tainting tainting() const { return m_internalResponse.tainting(); }
+@@ -189,6 +195,12 @@ private:
+     };
+ 
+     Loader* loader() const { return m_loader.get(); }
++#if PLATFORM(THYLACINE)
++
++    void updateStreamForGC();
++    Lock m_streamLock;
++    RefPtr<ReadableStream> m_streamForGC WTF_GUARDED_BY_LOCK(m_streamLock);
++#endif
+ 
+     mutable std::optional<ResourceResponse> m_filteredResponse;
+     ResourceResponse m_internalResponse;
+diff --git a/Source/WebCore/Modules/fetch/FetchResponse.idl b/Source/WebCore/Modules/fetch/FetchResponse.idl
+index 843e780534..423ab5cea0 100644
+--- a/Source/WebCore/Modules/fetch/FetchResponse.idl
++++ b/Source/WebCore/Modules/fetch/FetchResponse.idl
+@@ -42,6 +42,7 @@ dictionary FetchResponseInit {
+     ExportMacro=WEBCORE_EXPORT,
+     Exposed=(Window,Worker),
+     InterfaceName=Response,
++    JSCustomMarkFunction,
+ ] interface FetchResponse {
+     [CallWith=CurrentScriptExecutionContext] constructor(optional BodyInit? body = null, optional FetchResponseInit init = {});
+ 
 diff --git a/Source/WebCore/Modules/streams/ReadableStreamToSharedBufferSink.cpp b/Source/WebCore/Modules/streams/ReadableStreamToSharedBufferSink.cpp
 index e2838225c1..41fff6f2c3 100644
 --- a/Source/WebCore/Modules/streams/ReadableStreamToSharedBufferSink.cpp

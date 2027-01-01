@@ -944,6 +944,74 @@ as a pending event for activation. Whether to delay automatic activation for a
 download remains open. The idle sweep and `terminateWhenPossible` with a live file
 have only been checked with stand-ins.
 
+**Worker byte stream during collection (0020, 2027-01-01).** Main's Linux round 229
+exposed a missing reference while the save question waits. With garbage collection,
+`saves-worker-bytes` failed eight times out of eight. Without the garbage it passed eight
+times. An ordinary stream passed six times with garbage. The response now marks the stream's
+children before the first read. Self-review covered the cloned branches, collection during
+replacement, cancellation and worker shutdown. All 23 patches replayed. The pinned bindings
+generator emits the visitor for marking and output constraints. The visitor passed a host
+syntax check with real WTF locks and references and stand-ins for the JS and DOM types.
+Main has the browser rerun. No runtime result for this change yet.
+
+**Slow consumers (0024, 2027-01-01).** Main measured Linux round 229's browser
+with 600 MB responses. The server finished sending both. With a busy page, the network
+process peaked at 1,114 MB. During a worker save question the network process peaked at
+884 MB and the worker's process at 960 MB. The network cache stops collecting a response
+above one eighth of its capacity (at most 128 MiB at the normal settings). The samples
+cannot separate memory retained by the allocator from outstanding copies.
+
+Curl queued buffers before the network main loop could hand them to IPC. The receiving
+process could read them faster than its page dispatched them. A passed-through fetch
+could also append them to the worker's pending response without a JavaScript stream.
+Pause at eight unacknowledged batches. The page dispatch and any worker data task share
+the acknowledgement. The worker holds its share through the save decision.
+
+Self-review covered synchronous loads, timer flushing, cancellation and receiver loss,
+duplicate replies, reentrant unpause and connection retirement. All 24 patches replayed.
+The IPC generator accepted both messages. Host Clang checked the full curl request and
+scheduler, plus delivery fragments with real WTF types. Focused logic checks included
+tiny writes, replay, withdrawal and failed resume. A separate receipt simulation handled
+500 and 600 million bytes. Main has the browser checks `loads-piles`, `saves-worker-passes`,
+`saves-worker-counts`, `loads-drains`, `loads-withdrawn` and `saves-worker-refused`.
+Forage A10 caught a missing directory for the IPC generator's tracking file. The sparse
+manifest now includes `Source/WebKit/Scripts/webkit`.
+The process memory target and runtime behavior of 0024 remain unverified.
+
+**Synchronous loads behind paused transfers (0024, 2027-01-01).** Main's review
+of b2d29bf9f found a deadlock. Five paused responses can fill one server's ordinary
+places. A page waiting in synchronous IPC cannot dispatch their receipts. A worker
+running a private loop for synchronous XHR or `importScripts` has the same problem.
+Workers can themselves depend on the page's main loop, so the two kinds of caller
+have separate reserves after normal admission. Both can wait for either applicable
+place within the existing queue limits. The worker hint leaves delivery bounded.
+
+Self-review traced preflight, redirect, retry, withdrawal, same-resource reuse and
+the low-priority scheduler. Cancelling a paused handle also needed to wake curl's
+poll. The old redirect handle now retires independently of the next hop's checks.
+The 24 patches replayed. The message and parameter generators and host syntax checks
+for the curl request and scheduler passed. Eleven compile-time queue checks with
+stand-ins passed. They rejected five variants that removed the reserve, pooled the
+classes, lost a release, omitted curl host headroom or skipped an eligible waiter.
+Main has `loads-sync`, `loads-sync-worker`, `loads-sync-imports`, `loads-sync-asks`,
+`loads-sync-both` and the longer `saves-worker-thinks` check. Browser results for
+this revision are pending. Main is tracking receipt integrity separately (P3).
+The memory bound assumes that the recipient acknowledges batches after delivery.
+
+**Ordinary redirects and preflights (0024, 2027-01-01).** Main reproduced a
+deadlock with six cross-origin requests on Linux round 229, before 0024. All three
+runs of `loads-led-asks` stalled with nine-byte redirect bodies. All three passed
+with empty bodies. The old transfers paused at their headers and held every
+ordinary place needed for the next preflight. Extend the early cancellation from
+62dfaa340 to all callers. Keep the task alive through the redirect decision.
+
+Self-review covered refusal, manual redirects, HSTS upgrades, pending downloads and
+handle removal. All 24 patches replayed. Host Clang checked the changed fragment
+with WebKit's curl request and WTF references. Ten compile-time queue cases with
+stand-ins reproduced the old stall at five and six, passed the four-request and
+empty-body controls, and drained the revised cases. Main has the browser rerun
+and `loads-led-few` control. Runtime results for this revision are pending.
+
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 
 | Phase | What | Exit |

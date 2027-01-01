@@ -363,6 +363,13 @@ The process count is separate. A process can serve multiple tabs, and WebKit can
   places for a navigation it requested or a link following a press in the page. After half a
   second in the queue the tab shows “Waiting for a connection.” Other pages can still wait for
   resources from a host where five ordinary requests are busy.
+  A page or worker that asks for a resource synchronously can be the only one able to
+  release those five places. It tries the usual places first. Each kind of caller can
+  use one extra place per host and port, per sender and per tab, up to two each across
+  all tabs. The two kinds have separate places because a worker needs the main thread
+  of its page to pass on data. This brings the default ceilings to 132 transfers and
+  eight per host and port. If both choices are busy, the caller waits in the same
+  bounded queue. A worker still receives data in bounded batches.
   WebSockets waiting to connect share the stream thread with open sockets. One server that
   takes a long time to accept a connection no longer makes other sockets await its timeout.
   When a page closes a WebSocket, the browser gives it five seconds between writes
