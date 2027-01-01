@@ -24,7 +24,7 @@ abis: [abi-t-stat, abi-handle-rights, abi-errno, abi-pty-interaction, abi-memory
 design:
   - "docs/ARCHITECTURE.md section 13"
 created: 2026-08-03
-updated: 2026-12-31
+updated: 2027-01-01
 ---
 ## The hardware creates answer an errno per cause (2026-12-14, operator votes M84, M89, M90, M91)
 
@@ -1717,8 +1717,9 @@ reads no x6, and a native caller testing `r < 0` sees the same sign. The
 mechanism is [[sub-kernel-syscall-dispatch]]'s; the policy
 [[sub-kernel-perm]]'s. The C mirror (`usr/lib/libt/include/thyla/syscall.h`)
 carries the bits and a `t_wstat` without x6; the Rust mirror
-(`usr/lib/libthyla-rs/src/lib.rs`) carries the bits, the same `t_wstat` and
-`t_wstat_times`, which sets x6 ([[sub-libthyla-rs]]). Pouch's front end is patch
+(`usr/lib/libthyla-rs/src/lib.rs`) carries the bits, the same `t_wstat`,
+`t_wstat_times`, which sets x6, and `t_wstat_size`, which sets a length through x5
+and nothing else ([[sub-libthyla-rs]]). Pouch's front end is patch
 0063 and the vivarium's is Linux `utimensat` (88); go-thylacine follows in
 G12-d.
 
