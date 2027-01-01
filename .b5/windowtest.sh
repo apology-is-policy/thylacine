@@ -4304,6 +4304,9 @@ run saves-worker-slow "$evil/makes?1000000000,1000000000,tells:slow" < <(slowly 
 run saves-worker-passes-slow "$evil/makes?0,0,/heavy?600000002" < <(slowly saves-worker-passes-slow heavy.txt 600000002)
 # A file that the worker has in one piece goes in many, and the last of them is a short one.
 run saves-worker-whole "$evil/makes?100000017,100000017,whole" < <(printf '%s\n' "title makes files" "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save" "sleep 600" "key 28 13 0" "saves made.txt|in ~/downloads"; echo "sh [ \"\$(stat -c %s \"\$HOME/downloads/made.txt\")\" = 100000017 ] && rm \"\$HOME/downloads/made.txt\"")
+# Nor does the new version of a worker take away what the old one had given whole while its user still thinks.
+run saves-worker-over "$evil/makes?17000,17000,whole" < <(printf '%s\n' "title makes files" "click 600 300" "asks $file"; typed "evil.localhost:$port/page?second,(async()=>{const%20s=navigator.serviceWorker;while(!s.controller)await%20new%20Promise(r=>setTimeout(r,50));s.oncontrollerchange=()=>document.title='over';await%20new%20Promise(r=>setTimeout(r,1000));s.register('/makes.js?0,0,over')})()"
+    printf '%s\n' "title over" "sleep 1000" "key 2 49 2" "asks $file" "key 28 13 0" "saves made.txt|in ~/downloads")
 # While its user thinks, a worker goes on with other things and its memory is cleaned: the file that waits is not garbage, whichever kind of stream it comes from.
 # (rests has the same stream as bytes, and leaves no garbage: where that one alone is red, it was the cleaning.)
 for how in plain bytes rests; do run saves-worker-$how "$evil/makes?5000000,5000000,$how:$how" <<STEPS
@@ -5476,7 +5479,7 @@ saved saves-most "f1 1" "f2 1" "f3 1" "f4 1" "f1 (2) 1"
 saved saves-far "far.txt 17000"; saved saves-far-held "far.txt 17000"; saved saves-no-lock "flush.txt 17000"
 saved saves-worker-cross; saved saves-short-worker-middle; saved saves-worker-kept; saved saves-worker-ends; saved saves-worker-asked-ends; saved saves-ninth; saved saves-visits "mine.txt 17000"; saved saves-silence-others "export.txt 17000"
 saved saves-silence-stands "invoice.txt 17000"; saved saves-silence-moves; saved saves-fails-shuts; saved saves-fails-shuts-behind; saved saves-fails-orphan; saved saves-fails-passing; saved saves-cross-list; saved saves-cross-unpainted; saved saves-anew "two.txt 17000"; saved late-data "made.txt 17000"
-saved saves-secure "whole.txt 17000"; saved saves-open "whole.txt 17000"; saved saves-worker-asked; saved saves-worker-asked-left; saved saves-worker-left; saved saves-worker-freed; saved saves-worker-freed-beside; saved saves-worker-freed-asked; saved saves-worker-killed; saved saves-worker-ahead "made.txt 17000"; saved saves-worker-first "made.txt 17000"
+saved saves-secure "whole.txt 17000"; saved saves-open "whole.txt 17000"; saved saves-worker-asked; saved saves-worker-asked-left; saved saves-worker-left; saved saves-worker-freed; saved saves-worker-freed-beside; saved saves-worker-freed-asked; saved saves-worker-killed; saved saves-worker-ahead "made.txt 17000"; saved saves-worker-first "made.txt 17000"; saved saves-worker-over "made.txt 17000"
 saved saves-fails; saved saves-fails-behind; saved saves-gives-way "mine.txt 17000"; saved saves-eight; saved saves-silence; saved saves-silence-page "mine.txt 17000"; saved saves-shuts-room "late.txt 17000"
 saved saves-goes "left.txt 17000"
 saved saves-waits "other.txt 17000"

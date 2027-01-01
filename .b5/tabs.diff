@@ -11559,7 +11559,7 @@ index 3f538079b9..b5b3ca0a33 100644
      PostMessageToServiceWorker(WebCore::ServiceWorkerIdentifier destinationIdentifier, struct WebCore::MessageWithMessagePorts message, WebCore::ServiceWorkerOrClientData sourceData)
      FireInstallEvent(WebCore::ServiceWorkerIdentifier identifier)
 diff --git a/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp b/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp
-index ea2f211370..1bef8e038f 100644
+index ea2f211370..772bacaeaa 100644
 --- a/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp
 +++ b/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp
 @@ -103,28 +103,9 @@ void WebServiceWorkerFetchTaskClient::didReceiveDataInternal(const SharedBuffer&
@@ -11594,7 +11594,7 @@ index ea2f211370..1bef8e038f 100644
      }
  #else
      if (m_isDownload)
-@@ -134,6 +115,83 @@ void WebServiceWorkerFetchTaskClient::didReceiveDataInternal(const SharedBuffer&
+@@ -134,6 +115,82 @@ void WebServiceWorkerFetchTaskClient::didReceiveDataInternal(const SharedBuffer&
  #endif
  }
  
@@ -11603,12 +11603,11 @@ index ea2f211370..1bef8e038f 100644
 +{
 +    // Split lazily. Do not copy all the pieces of a large array into IPC
 +    // while the writer is blocked. Reserve each number before publishing.
-+    static constexpr size_t most = 1024 * 1024;
 +    RefPtr connection = m_connection;
 +    while (connection && !m_pendingData.isEmpty() && m_inFlight.size() < maxPieces) {
 +        auto& buffer = m_pendingData.first();
 +        auto bytes = buffer->span().subspan(m_pendingOffset);
-+        auto count = std::min(bytes.size(), most);
++        auto count = std::min(bytes.size(), maxPieceSize);
 +        auto part = count == buffer->size() ? buffer.copyRef() : Ref<const SharedBuffer> { SharedBuffer::create(bytes.first(count)) };
 +        auto piece = ++m_lastPiece;
 +        m_inFlight.add(piece);
@@ -11678,7 +11677,7 @@ index ea2f211370..1bef8e038f 100644
  void WebServiceWorkerFetchTaskClient::didReceiveFormDataAndFinish(Ref<FormData>&& formData)
  {
      Locker lock(m_connectionLock);
-@@ -263,6 +321,14 @@ void WebServiceWorkerFetchTaskClient::didFinishInternal(const NetworkLoadMetrics
+@@ -263,6 +320,20 @@ void WebServiceWorkerFetchTaskClient::didFinishInternal(const NetworkLoadMetrics
          return;
      }
  
@@ -11687,13 +11686,19 @@ index ea2f211370..1bef8e038f 100644
 +        if (!m_didFinish)
 +            m_networkLoadMetrics = metrics.isolatedCopy();
 +        m_didFinish = true;
-+        return;
++        if (!m_contextStopped)
++            return;
++        // The retiring worker cannot take another receipt. EOF on this
++        // connection follows the submitted pieces, including file writes
++        // on the serial download queue. Never claim an unsent tail.
++        if (!m_pendingData.isEmpty())
++            return didFailInternal(internalError(URL { }));
 +    }
 +#endif
      if (m_isDownload)
          connection->send(Messages::ServiceWorkerDownloadTask::DidFinish { }, m_fetchIdentifier);
      else
-@@ -295,6 +361,10 @@ void WebServiceWorkerFetchTaskClient::doCancel()
+@@ -295,6 +366,10 @@ void WebServiceWorkerFetchTaskClient::doCancel()
      {
          Locker lock(m_connectionLock);
          m_connection = nullptr;
@@ -11704,7 +11709,35 @@ index ea2f211370..1bef8e038f 100644
      }
  
      if (m_cancelledCallback)
-@@ -371,6 +441,9 @@ void WebServiceWorkerFetchTaskClient::continueDidReceiveResponse()
+@@ -347,12 +422,21 @@ void WebServiceWorkerFetchTaskClient::continueDidReceiveResponse()
+     }, [this](const SharedBufferBuilder& buffer) {
+         assertIsHeld(m_connectionLock);
+ #if PLATFORM(THYLACINE)
+-        // An already buffered response or a loader without a pullable
+-        // stream can have several segments. Never concatenate them.
+-        buffer.copyBuffer()->forEachSegmentAsSharedBuffer([this](Ref<SharedBuffer>&& segment) {
+-            assertIsHeld(m_connectionLock);
+-            didReceiveDataInternal(segment.get());
+-        });
++        Ref data = buffer.copyBuffer();
++        if (m_contextStopped) {
++            // The navigation client outlived its worker. Pack even many
++            // tiny segments into one window, copying at most one piece
++            // at a time. Nothing may depend on a worker task here.
++            if (data->size() > maxPieces * maxPieceSize)
++                return didFailInternal(internalError(URL { }));
++            for (size_t offset = 0; m_connection && offset < data->size(); offset += maxPieceSize)
++                didReceiveDataInternal(data->getContiguousData(offset, maxPieceSize).get());
++        } else {
++            data->forEachSegmentAsSharedBuffer([this](Ref<SharedBuffer>&& segment) {
++                assertIsHeld(m_connectionLock);
++                didReceiveDataInternal(segment.get());
++            });
++        }
+ #else
+         didReceiveDataInternal(buffer.copyBuffer()->makeContiguous());
+ #endif
+@@ -371,6 +455,9 @@ void WebServiceWorkerFetchTaskClient::continueDidReceiveResponse()
  void WebServiceWorkerFetchTaskClient::cleanup()
  {
      m_connection = nullptr;
@@ -11714,7 +11747,7 @@ index ea2f211370..1bef8e038f 100644
      SWContextManager::singleton().removeFetch(m_serviceWorkerIdentifier, m_serverConnectionIdentifier, m_fetchIdentifier, m_needsContinueDidReceiveResponseMessage);
  }
  
-@@ -387,12 +460,14 @@ void WebServiceWorkerFetchTaskClient::contextIsStopping()
+@@ -387,12 +474,20 @@ void WebServiceWorkerFetchTaskClient::contextIsStopping()
          return;
      }
  
@@ -11726,13 +11759,19 @@ index ea2f211370..1bef8e038f 100644
 -
 -#if PLATFORM(THYLACINE)
 +#else
-+    // Even after EOF the worker can still own the unsent tail and
-+    // the continuation. Nobody can consume a receipt once it stops.
++    if (m_didFinish) {
++        // A completed navigation can still be awaiting the decision on
++        // the IPC queue. That queue owns the client through the decision.
++        m_contextStopped = true;
++        if (!m_waitingForContinueDidReceiveResponseMessage)
++            didFinishInternal(m_networkLoadMetrics);
++        return;
++    }
      if (m_isDownload) {
          connection->send(Messages::ServiceWorkerDownloadTask::DidFail { internalError(URL { }) }, m_fetchIdentifier);
          cleanup();
 diff --git a/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.h b/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.h
-index b58fdf2166..cf8ea0c8b7 100644
+index b58fdf2166..b3bfd205c0 100644
 --- a/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.h
 +++ b/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.h
 @@ -34,6 +34,10 @@
@@ -11759,7 +11798,7 @@ index b58fdf2166..cf8ea0c8b7 100644
      void didReceiveFormDataAndFinishInternal(Ref<WebCore::FormData>&&) WTF_REQUIRES_LOCK(m_connectionLock);
      void didFailInternal(const WebCore::ResourceError&) WTF_REQUIRES_LOCK(m_connectionLock);
      void didFinishInternal(const WebCore::NetworkLoadMetrics&) WTF_REQUIRES_LOCK(m_connectionLock);
-@@ -111,6 +121,15 @@ private:
+@@ -111,6 +121,17 @@ private:
  
      Lock m_connectionLock;
      RefPtr<IPC::Connection> m_connection WTF_GUARDED_BY_LOCK(m_connectionLock);
@@ -11767,6 +11806,8 @@ index b58fdf2166..cf8ea0c8b7 100644
 +    // Keep unsent source buffers on the producer side. A large
 +    // buffer needs one offset, independent of how many pieces it spans.
 +    static constexpr unsigned maxPieces = 8;
++    static constexpr size_t maxPieceSize = 1024 * 1024;
++    bool m_contextStopped WTF_GUARDED_BY_LOCK(m_connectionLock) { false };
 +    Deque<Ref<const WebCore::SharedBuffer>> m_pendingData WTF_GUARDED_BY_LOCK(m_connectionLock);
 +    size_t m_pendingOffset WTF_GUARDED_BY_LOCK(m_connectionLock) { 0 };
 +    uint64_t m_lastPiece WTF_GUARDED_BY_LOCK(m_connectionLock) { 0 };

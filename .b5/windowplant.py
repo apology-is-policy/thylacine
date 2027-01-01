@@ -532,6 +532,8 @@ F=[
  (457, 'saves-worker-whole', 'nor into a file', None, None, None),
  (458, 'loads-served-whole', 'the end goes before the last pieces', 'Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp', '    if (!m_inFlight.isEmpty()) {\n        if (!m_didFinish)\n', '    if (!m_inFlight.isEmpty() && !planted(458)) {\n        if (!m_didFinish)\n'),
  (459, 'loads-served-piles', 'what the network process has sent counts as taken', 'Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp', '        failDelivery();\n#else\n    RefPtr buffer', '        failDelivery();\n    else if (planted(459))\n        didConsumeDataBatch(batch);\n#else\n    RefPtr buffer'),
+ (460, 'loads-served-over', 'a worker that ends leaves its last answer without an end', 'Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp', '        m_contextStopped = true;\n', '        m_contextStopped = !planted(460);\n'),
+ (460, 'saves-worker-over', 'also the file whose user still thinks', None, None, None),
 ]
 if sys.argv[1]=='--list':
     for n,run,what,*_ in F: print(n,run,what)
