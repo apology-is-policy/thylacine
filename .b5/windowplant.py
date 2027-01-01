@@ -461,6 +461,7 @@ F=[
  (401,'saves-fails-passing','a word about a file is gone when its user only passes by',W,'        current()->keepFileNotice(m_notice);\n','        planted(401) ? void() : current()->keepFileNotice(m_notice);\n'),
  (402,'saves-far','a browser takes away what another one has written a moment ago',D,'before.st_uid != getuid() || before.st_mtime >= cutoff)','before.st_uid != getuid() || (before.st_mtime >= cutoff && !planted(402)))'),
  (403,'saves-fails-orphan','a tab behind that closes itself takes its word along when nobody is left who opened it',W,'            else if (current())\n                current()->tellOfFile(notice);\n','            else if (current() && (wasInFront || !planted(403)))\n                current()->tellOfFile(notice);\n'),
+ (404,'clip-clean','an element without attributes is asked for them','Source/WebCore/editing/glib/WebContentReaderGLib.cpp','        else if (element->hasAttributes()) {\n','        else if (element->hasAttributes() || planted(404)) {\n'),
 ]
 if sys.argv[1]=='--list':
     for n,run,what,*_ in F: print(n,run,what)

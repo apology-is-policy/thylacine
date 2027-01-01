@@ -4,6 +4,8 @@
 # With ONLY="run run" these alone. With FORGED=1 also those in which a page's process says what no page can (forged.html): for a browser of windowplanted.sh only.
 set -uo pipefail
 boosty=$1 pagepaint=$2; here=$(cd "$(dirname "$0")" && pwd); mkdir "$3" || exit 1; cd "$3" || exit 1; out=$PWD; red=0
+# What the paste pages wrote down, when something is red.
+shown() { [ "$red" = 0 ] || [ ! -s "$out/said.txt" ] || cut -c1-6000 "$out/said.txt" | sed 's/^/SAID /'; }
 say() { if [ "$1" = 0 ]; then echo "WINDOW ok $2"; else echo "WINDOW RED $2"; red=$((red + 1)); fi; }
 export HOME=$out/home; mkdir "$HOME"; ulimit -c unlimited; echo "open files: $(ulimit -Sn), at most $(ulimit -Hn)"
 page=$here/window.html same=$here/page.html; [ -f "$same" ] || same=$here/../page.html
@@ -4555,6 +4557,29 @@ click 200 142
 key 30 1 2
 key 46 3 2
 clip? bold word...
+click 200 212
+key 47 22 2
+title c: pasted
+key 38 12 2
+type bank.localhost:$port/clip?sees
+key 28 13 0
+title clip
+still
+click 200 212
+key 47 22 2
+title c: as it should be
+STEPS
+# The same with a list of choices in it, which stays behind alone, and takes nothing along that stood before it.
+run clip-select "$evil/clip?all=select" <<STEPS
+title clip
+still
+click 200 142
+key 30 1 2
+key 46 3 2
+clip? bold word...
+click 200 212
+key 47 22 2
+title c: pasted
 key 38 12 2
 type bank.localhost:$port/clip?sees
 key 28 13 0
@@ -5167,7 +5192,7 @@ rm -r "$far" "$late" "$held" "$ends" "$lockless"
 
 if [ -n "${ONLY:-}" ]; then
     case " $ONLY " in *" tiletest "*) tile;; esac
-    echo "WINDOW END $red red"; [ "$red" = 0 ]; exit
+    shown; echo "WINDOW END $red red"; [ "$red" = 0 ]; exit
 fi
 
 "$pagepaint" "file://$(realpath "$same")" pagepaint.png 1024 768 60 > pagepaint.out 2>&1; say $? "pagepaint paints the same page"
@@ -5202,4 +5227,4 @@ say $? "the page's rectangle in the window is pagepaint's picture"
 tile
 ! grep -q 'it goes on' closes.out; say $? "a browser whose last page is closed ends"
 sleep 3; left=$(pgrep -c -f 'WebKit(Web|Network)Process'); [ "$left" = 0 ]; say $? "no helper process is left: $left"
-echo "WINDOW END $red red"; [ "$red" = 0 ]
+shown; echo "WINDOW END $red red"; [ "$red" = 0 ]
