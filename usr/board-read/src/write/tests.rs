@@ -196,6 +196,9 @@ impl World for Made {
             }
         }
     }
+}
+
+impl Session for Made {
     fn attach(&mut self) -> bool {
         self.note("attach");
         true
@@ -281,6 +284,9 @@ impl Hand for Made {
         into[..text.len()].copy_from_slice(text);
         Some(&into[..text.len()])
     }
+}
+
+impl Leave for Made {
     fn ask(&mut self) -> bool {
         self.note("ask");
         assert_eq!(self.asked.replace(self.now), None, "once in the whole start");
@@ -438,7 +444,7 @@ fn nothing_but_the_next_piece_is_written() {
         let len = next.len as usize;
         list.fill(k, next.at, &mut out[..len]);
         let before = way;
-        let mut no = |way: &mut Way, k, at, b: &mut [u8]| {
+        let no = |way: &mut Way, k, at, b: &mut [u8]| {
             assert_eq!(way.put(&list, k, at, b, |_, _| panic!("it was written")), Err(No::Refused));
             assert_eq!(*way, before);
         };

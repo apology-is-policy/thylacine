@@ -23,6 +23,13 @@ code:
   - usr/board-read/src/write.rs
   - usr/board-read/src/write/tests.rs
   - usr/board-read/src/board-write.rs
+  - usr/board-read/src/hand.rs
+  - usr/board-read/src/board-pool.rs
+  - usr/board-read/src/worker.rs
+  - usr/board-read/src/pool.rs
+  - usr/board-read/src/pool/list.rs
+  - usr/board-read/src/pool/course.rs
+  - usr/board-read/src/pool/tests.rs
   - usr/lib/vcmail/src/lib.rs
   - usr/lib/vcmail/src/tests.rs
   - tools/test-board-owner.py
@@ -30,6 +37,7 @@ code:
   - tools/test-board-read.py
   - tools/board-read-card.py
   - tools/test-board-write.py
+  - tools/test-board-pool.py
   - tools/board-write-card.py
   - tools/board-write-ramfs.py
   - tools/test-board-write-ramfs.py
@@ -42,7 +50,7 @@ hazards: []
 abis: []
 design: ["docs/BOARD-STORAGE-DESIGN.md sections 11 and 13"]
 created: 2026-12-28
-updated: 2026-12-31
+updated: 2027-01-01
 ---
 ## Purpose
 
@@ -138,6 +146,16 @@ On the unit it ran once, cold, on 2027-01-01 (66335ac13): the firmware's five an
 Both programs write a line to the console in one call. They made one call for each piece of the format string once, and in the first start with a card that was taken out
 (`pulled`, 2026-12-29) the server's line landed in the middle of the reader's: `answer cardfs: the card is gone`, and `-5.` on a line of its own.
 `tools/check-console-lines.py` refuses that form in the whole tree.
+
+**The one that lets Stratum have the card** (`board-pool`, the third program; it has run nowhere yet; [[dec-2027-01-01-a-pool-from-ram-first]], BOARD-STORAGE-DESIGN 14). `list.rs` is docs/BOARD-POOL-LIST.md in code: 56 and 23 steps, 968 and 314 calls with a number, and the pool behind each of them.
+`course.rs` is a start from the Warden's first word to the one last line. One thread decides everything and has the clock. It hands each request that a file server could leave without an answer to another thread (`Board::begin`, `Board::answer`), one at a time, and at every turn of every wait it looks at the time, the Warden, the card's server and the pool's server, and takes what that one says. A line that a whole pool gives no cause for ends the start.
+A step counts as saved with the good answer to its last sync. From the close of the card's session on the Warden may end, and so may the card's server: neither end is a surprise while the close has no answer yet. Before the last line it says `calls: synced=F asked=G short=N|none halt=good|no`, which the Mac's judge takes. An end that is not in order kills and reaps the pool's server, asks the card's server for failed requests, closes the session last and waits for everybody: only all of it together gives the line that nobody has the card any more, and anything else *not known*.
+The traits say who may wait: `World` and `Leave` have no call that waits for a file server, `Session` and `Hand` have, and `Board`, which is all that the thread with the clock gets, wants the first two alone. `worker.rs` is the other thread: one job at a time over a word that both wait on
+(`FREE`, `ASKED`, `DONE`), the session with the card's server, the one with the pool's as joey opens it (`T_ATTACH_9P_LOOSE`), one partition and one file. Each `close` is asked for its own answer. What is not open is `SHUT` (-9) and never -1, for with that the kernel would look for the pool's names among the files of this machine's own memory. `halt` is asked once, through `fshalt::device::FileServer`, and only of the
+process that was started here. `hand.rs` has the Warden's start, the question for its leave and `health` for both programs that write. `ARGUMENTS` in `course.rs` is what joey starts the pool's server with, without corvus; a look has `--read-only` behind it. joey's has a memory account of its own, and this one has none.
+`tools/test-board-pool.py` runs the crate's tests for it: both starts over a made-up machine, one thing wrong at each of 143 requests in 16 ways (the start is good exactly when that thing has changed nothing, and the last line is true each time), and single cases for the rest. It holds the steps of `list.rs` beside the tables of the frozen text, and `ARGUMENTS` beside joey's source. With `--mutants` each planted fault has to turn
+something red.
+Its tests have a made-up machine with one thing wrong at one request. No fault was planted in the course itself yet, and it has not run in a guest.
 
 ## Data structures
 
