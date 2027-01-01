@@ -2802,6 +2802,11 @@ dma_map, dma_segments, pci_info, burrow_from_hostmem), weft_map, mount,
 attach_9p and attach_9p_srv, srv_accept and srv_peer, the tty pair,
 walk_create and the create form of open. Those rest on the static check.
 
+**The two root calls.** `SYS_CHROOT` and `SYS_PIVOT_ROOT` are one body,
+`sys_new_root_for_proc(p, fd, pivot)`, over `sys_lookup_root_source`: the read
+right, a directory, and for one that is open its unopened form
+([[sub-kernel-territory]]).
+
 **Width audit round 1 append (2026-10-14).** `sys_lookup_root_source` (chroot,
 pivot_root) and `sys_resolve_dir_wr` (unlink, both rename directories) cast a
 raw fd down unchecked; both now take `sys_hidx_arg`. The width checker had

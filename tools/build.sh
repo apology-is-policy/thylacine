@@ -9490,7 +9490,7 @@ webkit_staged() {
     want="$want"$'\n'"program $(shasum -a 256 "$stage/$1" | cut -c1-64)"
     [[ "$(cat "$stage/$1.made-of" 2>/dev/null)" != "$want" ]] || return 0
     echo "==> webkit: $stage/$1 was made of something else than this tree:" >&2
-    diff <(echo "$want") "$stage/$1.made-of" >&2 || true
+    echo "$want" | diff - "$stage/$1.made-of" >&2 || true
     return 1
 }
 
@@ -9511,6 +9511,10 @@ webkit_stage_fits() {
     for page in "$REPO_ROOT"/usr/ports/webkit/tests/*; do
         [[ ! -f "$page" ]] || cp "$page" "$stage/tests/"
     done
+    # Empty places: the root of the network's process, and where the browser shows the user's
+    # store under the name that it has in there (WebKit's Shared/thylacine/ProcessStart.h).
+    rm -rf "${stage:?}/network" "${stage:?}/store"
+    mkdir -p "$stage"/network/{net,etc/ssl/certs,tmp,webkit/store} "$stage/store"
     ledger "webkit (the engine): STAGED -> $stage/pagepaint (baked at /webkit/pagepaint)"
 }
 

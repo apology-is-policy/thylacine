@@ -644,7 +644,9 @@ enum {
     // subsequent SYS_CHROOT replaces it (spoor_clunk on the displaced
     // root) OR until Territory destruction (proc_free → territory_unref
     // → spoor_clunk on root_spoor). Idempotent: SYS_CHROOT to the same
-    // Spoor returns 0 without bumping refcount.
+    // Spoor returns 0 without bumping refcount. A directory that is open for
+    // reading serves as well as one opened to walk from (O_PATH): the root is
+    // then the same directory, not opened.
     //
     // A real swap also REMOVES mount entries: every entry whose mount point
     // lies in a device instance unreachable from the new root is dropped under
@@ -655,6 +657,7 @@ enum {
     // Returns 0 on success, -1 (flat; no errno) on:
     //   - spoor_fd not KOBJ_SPOOR / out-of-range / missing RIGHT_READ
     //   - spoor_fd is not a DIRECTORY (QTDIR)
+    //   - spoor_fd is open, and its server refuses a copy of it
     //   - the caller has no Territory (kernel invariant; structurally
     //     impossible for a userspace Proc, defense-in-depth)
     //
@@ -1269,6 +1272,8 @@ enum {
     // Returns: 0 on success, -1 (flat; no errno) on:
     //   - new_root_fd not KOBJ_SPOOR / out-of-range / missing RIGHT_READ
     //   - new_root_fd is not a DIRECTORY (QTDIR)
+    //   - new_root_fd is open, and its server refuses a copy of it (an open
+    //     directory serves as SYS_CHROOT's does)
     //   - the caller has NO CURRENT ROOT (pivot exchanges a root; the initial
     //     root is SYS_CHROOT's to install)
     //   - caller has no Territory (kernel invariant -- structurally
@@ -4939,6 +4944,7 @@ s64 sys_mmap_fixed_anon_for_proc(struct Proc *p, u64 addr, u64 length_raw,
                                  u32 pr);
 s64 sys_mmap_fixed_file_for_proc(struct Proc *p, u64 addr, u64 fd_raw,
                                  u64 length_raw, u32 pr, u64 offset);
+int sys_new_root_for_proc(struct Proc *p, u64 fd_raw, bool pivot);
 int sys_mount_for_proc(struct Proc *p, hidx_t source_fd,
                        struct Spoor *mountpoint, u32 flags);
 s64 sys_munmap_range_for_proc(struct Proc *p, u64 vaddr_raw, u64 length_raw);
