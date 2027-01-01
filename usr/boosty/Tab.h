@@ -54,7 +54,8 @@ public:
     // Whether the page would take it where the pointer is.
     virtual void dragLooks(Tab&, bool isTaken) = 0;
     // What a notice is about may pass without the user, and the notice goes with it.
-    enum class Until : uint8_t { UserActs, PageIsHere, PageAnswers };
+    // A file notice stays for the user to read even if the page closes itself.
+    enum class Until : uint8_t { UserActs, UserActsEvenAfterClose, PageIsHere, PageAnswers };
     virtual void tell(Tab&, const String&, Until = Until::UserActs) = 0;
 };
 

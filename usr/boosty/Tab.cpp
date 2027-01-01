@@ -421,7 +421,7 @@ void Tab::askAboutPage(Question&& question, bool ofPage)
 void Tab::tellOfFile(const String& words)
 {
     if (m_isVisible)
-        m_client.tell(*this, words);
+        m_client.tell(*this, words, TabClient::Until::UserActsEvenAfterClose);
     else
         m_fileNotice = words;
 }
@@ -1144,7 +1144,7 @@ void Tab::setState(bool isVisible, bool isActive, bool hasKeys)
             m_lastSeen = MonotonicTime::now();
         WKViewSetVisible(m_view.get(), isVisible);
         if (isVisible && !m_fileNotice.isNull())
-            m_client.tell(*this, takeFileNotice());
+            tellOfFile(takeFileNotice());
     }
     if (std::exchange(m_isActive, isActive) != isActive || isFirst)
         WKViewSetActive(m_view.get(), isActive);

@@ -30,7 +30,7 @@
 #   /secret?N   for "cat" with the password "right"   /secrets   six frames of it        /leaves     a page that wants its user to stay
 # "tls N" is a port where the same is served with a certificate that nobody vouches for.
 # "known N FILE" is another one, and FILE its certificate: known.localhost is vouched for where somebody adds that to the list.
-import gzip, base64, collections, html, http.server, json, re, socket, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.parse, zlib
+import gzip, base64, collections, html, http.server, json, re, socket, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.parse, zlib, os
 # Each page has a name of its own: another one of the same name would never be asked for.
 NAMES = [name for places in re.findall(r"^        (?:el)?if path (?:==|in) (\(.*?\)|'.*?')", open(__file__, encoding='utf-8').read(), re.M) for name in re.findall(r"'(/.*?)'", places)]
 assert len(NAMES) == len(set(NAMES)) > 20, sorted(name for name in NAMES if NAMES.count(name) > 1)
@@ -97,9 +97,20 @@ if (location.search === '?shuts') setTimeout(() => close(), 6000);
         elif path == '/shuts': # /shuts?N,U: a click asks for the file U, and three seconds after the click number N the page closes itself
             times, _, wanted = query.partition(',')
             self.say(PAGE % 'shuts' + f'<script>let left = {int(times)}; onclick = () => {{ const a = document.createElement("a"); a.href = {json.dumps(urllib.parse.unquote(wanted))}; a.download = ""; a.click(); if (!--left) setTimeout(() => close(), 3000); }}</script>')
-        elif path == '/offers': # /offers?Y: a list at the place Y that the page opens by itself, from a click on, again and again
+        elif path == '/offers': # /offers?Y: a list at the place Y that the page opens by itself, from a click on, again and again. A page can do that only where BOOSTY_OFFERS is set
             self.say(PAGE % 'offers' + f'<select id="s" style="position:absolute;left:20px;top:{int(query)}px;width:300px;height:30px">' + ''.join(f'<option>number {n}' for n in range(1, 101)) + '</select>'
-                '<script>onclick = () => { const offer = () => { try { s.showPicker(); } catch { } }; offer(); setInterval(offer, 300); }</script>')
+                '<script>onclick = () => { const offer = () => { try { s.showPicker(); } catch (error) { if (error.name !== "NotAllowedError") document.title = error; } }; offer(); setInterval(offer, 300); }</script>')
+        elif path == '/hands': # /hands?[MS;]WAIT:NAME,...[|U]: asks for a file NAME every 200 ms, whose server thinks for WAIT ms, or that lies in its own address (data); MS (700) after the last one it goes on to U (/second.html), or stays. All that at its first visit
+            head, _, to = urllib.parse.unquote(query).partition('|'); ms, has, files = head.partition(';'); files, ms = (files, ms) if has else (head, '700')
+            self.say(PAGE % 'hands' + f'<script>const files = {json.dumps([one.split(":") for one in files.split(",")])}, to = {json.dumps(to or "/second.html")}, ms = {int(ms)};' + '''
+if (!sessionStorage[location.href]) {
+    sessionStorage[location.href] = 1;
+    files.forEach(([wait, name], i) => setTimeout(() => { const a = document.createElement('a'); a.href = wait === 'data' ? `data:text/plain,${'x'.repeat(17000)}` : `/slowly?${wait},${name}`; a.download = name; a.click(); }, i * 200));
+    if (to !== 'stay') setTimeout(() => location = to, (files.length - 1) * 200 + ms);
+}</script>''')
+        elif path == '/visits': # /visits?N: asks for a file that never comes and loads itself again, N - 1 times
+            self.say(PAGE % 'visit' + f'''<script>const n = +(sessionStorage.n || 0) + 1; sessionStorage.n = n; document.title = `visit ${{n}}`;
+if (n < {int(query)}) {{ const a = document.createElement('a'); a.href = `/waits?visit${{n}}`; a.download = ''; a.click(); setTimeout(() => location.reload(), 1200); }}</script>''')
         elif path == '/gives': # /gives?U: asks for the file U as soon as it is there, and closes itself two seconds later
             self.say(PAGE % 'gives' + f'<script>onload = () => {{ const a = document.createElement("a"); a.href = {json.dumps(urllib.parse.unquote(query))}; a.download = ""; a.click(); setTimeout(() => close(), 2000); }}</script>')
         elif path == '/chunked': # /chunked?NAME[,cut|,N]: 17,000 bytes in chunks; without the mark at their end; or with a length of N beside them that is not true
@@ -109,10 +120,11 @@ if (location.search === '?shuts') setTimeout(() => close(), 6000);
             self.send_header('Content-Disposition', f'attachment; filename="{name}"'); self.end_headers()
             for part in (b'0123456789abcde\n' * 1000, b'0123456789abcde\n' * 62 + b'01234567'): self.wfile.write(b'%x\r\n%s\r\n' % (len(part), part)); self.wfile.flush(); time.sleep(.2)
             if how != 'cut': self.wfile.write(b'0\r\n\r\n')
-        elif path == '/open': # /open?NAME[,reset]: 17,000 bytes without a length and without chunks, whose end is the end of the line; or a line that is reset in the middle
+        elif path == '/open': # /open?NAME[,reset|,harm]: 17,000 bytes without a length and without chunks, whose end is the end of the line; or a line that is reset in the middle; or, over https, a record in the middle that nobody can read
             name, _, how = query.partition(','); self.close_connection = True; self.send_response(200); self.send_header('Content-Type', 'text/plain')
             self.send_header('Content-Disposition', f'attachment; filename="{name}"'); self.end_headers(); self.wfile.write((b'0123456789abcde\n' * 1063)[:5000 if how else 17000]); self.wfile.flush(); time.sleep(.5)
-            if how: self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0)); self.connection.close()
+            if how == 'harm': os.write(self.connection.fileno(), b'\x17\x03\x03\x00\x40' + os.urandom(64)); time.sleep(.5)
+            elif how: self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0)); self.connection.close()
         elif path == '/made': self.say(PAGE % 'what the server has for it') # only a browser that asks ahead of the worker comes here
         elif path == '/packed': # the same 17,000 bytes, packed for the way
             body = gzip.compress((b'0123456789abcde\n' * 1063)[:17000]); self.send_response(200); self.send_header('Content-Type', 'text/plain'); self.send_header('Content-Encoding', 'gzip')
@@ -126,16 +138,16 @@ if (location.search === '?shuts') setTimeout(() => close(), 6000);
         elif path == '/led': # /led?NAME: leads to /keeps?NAME for good, and gives another file to whoever asks once more
             ASKED[self.path] += 1; again = ASKED[self.path] > 1; self.send_response(200 if again else 301); self.send_header('Cache-Control', 'max-age=600'); self.send_header('Content-Length', '4' if again else '0')
             self.send_header(*(('Content-Disposition', 'attachment; filename="again.txt"') if again else ('Location', f'/keeps?{query},fresh'))); self.end_headers(); self.wfile.write(b'none' if again else b'')
-        elif path == '/makes': # /makes?N[,SIZE[,U]]: its worker answers for /made with a file of SIZE (17,000) bytes, and says a length of N; or with what it gets from U; or never comes to an end (never); or has its server asked ahead, and waits for that answer first (ahead)
+        elif path == '/makes': # /makes?N[,SIZE[,U]]: its worker answers for /made with a file of SIZE (17,000) bytes, and says a length of N; or with what it gets from U; or never comes to an end (never); or sends a little every 5 ms (ever); or has its server asked ahead, and waits for that answer first (ahead)
             self.say(PAGE % 'makes' + f'<script>navigator.serviceWorker.register({json.dumps("/makes.js?" + urllib.parse.unquote(query))}).then(() => navigator.serviceWorker.ready).then(() => document.title = "makes files", error => document.title = error.name); onclick = () => location = "/made";</script>')
         elif path == '/makes.js':
             body = b'''const [told, size, lends] = location.search.slice(1).split(',');
 onactivate = event => event.waitUntil(Promise.all([clients.claim(), lends === 'ahead' ? registration.navigationPreload.enable() : 0]));
-const makes = () => { let left = +(size || 17000); const part = left > 1e6 ? 1 << 20 : 1000; return new Response(new ReadableStream({ pull(stream) { if (lends === 'never' && left < 5000) return new Promise(() => { }); const now = Math.min(left, part); stream.enqueue(new Uint8Array(now).fill(119)); left -= now; if (!left) stream.close(); } }),
+const makes = () => { let left = +(size || 17000); const part = left > 1e6 ? 1 << 20 : 1000; return new Response(new ReadableStream({ pull(stream) { if (lends === 'never' && left < 5000) return new Promise(() => { }); if (lends === 'ever') return new Promise(done => setTimeout(() => { stream.enqueue(new Uint8Array(1000)); done(); }, 5)); const now = Math.min(left, part); stream.enqueue(new Uint8Array(now).fill(119)); left -= now; if (!left) stream.close(); } }),
     { headers: { 'Content-Type': 'text/plain', 'Content-Disposition': 'attachment; filename="made.txt"', 'Content-Length': told } }); };
-onfetch = event => { if (new URL(event.request.url).pathname === '/made') event.respondWith(lends === 'ahead' ? event.preloadResponse.then(makes) : lends && lends !== 'never' ? fetch(lends) : makes()); };'''
+onfetch = event => { if (new URL(event.request.url).pathname === '/made') event.respondWith(lends === 'ahead' ? event.preloadResponse.then(makes) : lends && lends !== 'never' && lends !== 'ever' ? fetch(lends) : makes()); };'''
             self.send_response(200); self.send_header('Content-Type', 'text/javascript'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
-        elif path == '/twice': # a press opens a list; when the button comes up the page takes that one away and asks for another
+        elif path == '/twice': # as /offers: a press opens a list; when the button comes up the page takes that one away and asks for another
             self.say(PAGE % 'twice' + ''.join(f'<select id="{name}" style="position:absolute;left:20px;top:100px;width:300px;height:30px"><option>{name}<option>one<option>two</select>' for name in ('second', 'first'))
                 + '<script>onmousedown = () => (document.getElementById("first") ?? second).showPicker();\nonmouseup = () => { const old = document.getElementById("first"); if (!old) return; old.remove(); try { second.showPicker(); document.title = "asked twice"; } catch (error) { document.title = error.name; } };</script>')
         elif path == '/large': # /large?N: a file of N bytes

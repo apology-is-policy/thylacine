@@ -344,20 +344,25 @@ void Window::tabAsksToClose(Tab& tab)
             return closeTab(index);
         // Only the user may discard the last tab or its file questions. An opener
         // without room for them leaves them in the replacement tab instead.
+        bool wasInFront = index == m_current;
         auto notice = closing.takeFileNotice();
+        // Take the notice on screen as well, even if the tab stays and only its page goes.
+        if (wasInFront && m_noticeUntil == Until::UserActsEvenAfterClose) {
+            notice = m_notice;
+            setNotice({ });
+        }
         if (m_files.pageEnded(number))
             notice = serverLeftBehind;
         // A close can clear the notice and remove the tab. Deliver the
         // last file notice to the tab that takes its place or its files.
         auto recipient = closing.opener() ? closing.opener() : closing.linkedFrom();
-        bool wasInFront = index == m_current;
         auto notify = makeScopeExit([&] {
             if (notice.isNull())
                 return;
             if (auto at = indexOf(recipient); at != notFound)
                 m_tabs[at]->tellOfFile(notice);
             else if (wasInFront && current())
-                setNotice(notice);
+                current()->tellOfFile(notice);
         });
         auto waiting = m_files.waitingFor(number);
         Tab::Number returnTo = 0;

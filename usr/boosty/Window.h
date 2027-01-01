@@ -227,7 +227,7 @@ private:
     RunLoop::Timer m_wakeTimer;
     String m_title;
     String m_notice;
-    // It says that a page is awaited, and goes with that.
+    // A wait ends with its page. A file notice can outlive it.
     Until m_noticeUntil { Until::UserActs };
     IntRect m_sheetRect; // as it was painted
     std::unique_ptr<Finder> m_finder;
