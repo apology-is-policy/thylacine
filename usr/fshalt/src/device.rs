@@ -96,35 +96,41 @@ extern "C" fn errands(arg: u64) -> ! {
 
 /// Have the file server write out what it holds and stop.
 fn halt() -> Said {
-    let root = server().map_err(Unsaved::Silent)?;
-    let mut text = [0u8; 32];
-    let n = root
-        .open_at(HALT, T_OREAD)
-        .and_then(|mut f| f.read(&mut text))
-        .map_err(Unsaved::Silent)?;
-    let server = pid(&text[..n]).ok_or(Unsaved::NoPid)?;
-    // The connection ends here with `root`: the server need not hold it for its grace.
-    request(server, || {
-        match root
-            .open_at(HALT, T_OWRITE)
-            .and_then(|mut f| f.write_all(b"halt"))
-        {
+    let server = FileServer::new().map_err(Unsaved::Silent)?;
+    let pid = server.pid().map_err(Unsaved::Silent)?.ok_or(Unsaved::NoPid)?;
+    // The connection ends here with `server`: the other side need not hold it for its grace.
+    request(pid, || server.halt())
+}
+
+/// The root of the file server's control tree. Each call asks for one thing, once.
+pub struct FileServer(File);
+
+impl FileServer {
+    pub fn new() -> Result<FileServer> {
+        let conn = OpenOptions::new().read(true).write(true).open(SERVER)?;
+        // SAFETY: SVC wrapper; `conn` is open across the call, and the attach holds its own reference.
+        let root = unsafe { t_attach_9p_srv(conn.as_raw_fd() as i64, core::ptr::null(), 0, 0, 0) };
+        let root = Error::from_syscall_return(root)?;
+        // SAFETY: a descriptor the kernel just made, owned by nothing else.
+        Ok(FileServer(unsafe { File::from_raw_fd(root as i32, Rights::READ | Rights::WRITE) }))
+    }
+
+    /// By its own word. None: that names no process.
+    pub fn pid(&self) -> Result<Option<u32>> {
+        let mut text = [0u8; 32];
+        let n = self.0.open_at(HALT, T_OREAD).and_then(|mut f| f.read(&mut text))?;
+        Ok(pid(&text[..n]))
+    }
+
+    /// It writes out what it holds, and stops.
+    pub fn halt(&self) -> Answer<Error> {
+        match self.0.open_at(HALT, T_OWRITE).and_then(|mut f| f.write_all(b"halt")) {
             Ok(()) => Answer::Saved,
             Err(Error::ReadOnlyFilesystem) => Answer::Wedged,
             Err(Error::Io) => Answer::Failed(Error::Io),
             Err(e) => Answer::Other(e),
         }
-    })
-}
-
-/// The root of the file server's control tree.
-fn server() -> Result<File> {
-    let conn = OpenOptions::new().read(true).write(true).open(SERVER)?;
-    // SAFETY: SVC wrapper; `conn` is open across the call, and the attach holds its own reference.
-    let root = unsafe { t_attach_9p_srv(conn.as_raw_fd() as i64, core::ptr::null(), 0, 0, 0) };
-    let root = Error::from_syscall_return(root)?;
-    // SAFETY: a descriptor the kernel just made, owned by nothing else.
-    Ok(unsafe { File::from_raw_fd(root as i32, Rights::READ | Rights::WRITE) })
+    }
 }
 
 /// Whether there is something to read, now.
