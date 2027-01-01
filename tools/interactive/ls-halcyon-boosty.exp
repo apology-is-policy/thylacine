@@ -1,0 +1,177 @@
+#!/usr/bin/expect -f
+#
+# ls-halcyon-boosty.exp -- Boosty B-6b: the browser in a tile of the Halcyon session, as its user has it.
+#
+# What a user does goes to the machine's own keyboard and pointer. What came of it is read from the tile's title, which
+# is the page's own and which the status bar says on the serial line, and from pictures of the screen. The pages are
+# those of the window's tests on Linux (usr/ports/webkit/tests/linux): window.html says in its title what it hears.
+# tools/interactive/curl-peer.py on this host serves them, reached as 10.0.2.2.
+#
+#   starts    `boosty ADDRESS` typed into the shell opens a tile with the page of that address
+#   pointer   the page hears the pointer at two places, and the distance is the same on the screen and in the page
+#   size      zoomed, the page says its new size
+#   picture   the page in the tile is the one that pagepaint paints without a window, point for point, and
+#             page-look.py finds its parts
+#   keys      a key goes to the page; Ctrl+L, an address and Enter lead to another one; a link is followed, and
+#             Alt+Left goes back
+#   refused   a certificate that nobody trusts: the browser ends the handshake, asks for nothing and stays usable
+#   ends      Ctrl+W closes the window and the shell has status 0
+#   bare      `env boosty` hands the browser its name without a path, and a page comes all the same: its other processes
+#             are found where the image has the program. At the end none of the browser's processes is left
+#
+# No public site is visited: a window says the port's own name to every server, and a test has no business to. The public roots are
+# ls-webkit's leg "world", which gives the same program another name.
+#
+# Pictures: build/boosty-*.png.
+#
+# Needs THYLACINE_BAKE_WEBKIT=1 THYLACINE_HALCYON_SESSION=1 THYLACINE_HALCYON_PROFILE=instrument tools/build.sh kernel --config ci
+
+set ::env(THYLACINE_ACCEL) hvf
+source [file join [file dirname [info script]] lib.exp]
+
+foreach {label lever} {BOOSTY THYLACINE_BAKE_WEBKIT=1 SESSION THYLACINE_HALCYON_SESSION=1} {
+    if {![lc_pool_has $label]} {
+        puts "LS-CI SKIP: this pool has no $label payload (bake with $lever)"
+        exit 77
+    }
+}
+
+set here [file dirname [info script]]
+set dir [string trim [exec mktemp -d /tmp/ls-boosty.XXXXXX]]
+set peerlog $dir/peer.out
+set peerpid [exec python3 $lc_repo/tools/interactive/curl-peer.py $dir > $peerlog 2> $dir/peer.err &]
+proc peer_stop {} {                 ;# after a failure it goes by itself: its parent is gone
+    global peerpid
+    catch {exec kill -TERM $peerpid}
+}
+proc text_of {path} {
+    if {[catch {set f [open $path r]}]} { return "" }
+    set t [read $f]
+    close $f
+    return $t
+}
+set ports {}
+for {set i 0} {$i < 200 && ![llength $ports]} {incr i} {
+    if {![regexp {ports ([0-9]+) ([0-9]+)} [text_of $peerlog] -> a b]} { after 100; continue }
+    set ports [list $a $b]
+}
+if {![llength $ports]} { peer_stop; lc_fail "the peer did not start: [text_of $dir/peer.err]" }
+lassign $ports plain tls
+set H http://10.0.2.2:$plain/pages
+set S https://10.0.2.2:$tls/pages
+
+# The tile's title, once the bar says it: `re` with what the caller wants of it in brackets.
+proc title {re what {seconds 90}} {
+    global timeout
+    set timeout $seconds
+    expect {
+        -re "halcyond: status bar \[^\r\n\]* context \"$re\[^\r\n\]*\r" { lc_step "saw: $what" }
+        -re {snare:[^\r\n]*\r} { lc_picture boosty-failed; lc_fail "a process of the browser fell: $what" }
+        -re {EXTINCTION:}      { lc_extinction_fail "kernel extinction: $what" }
+        timeout                { lc_picture boosty-failed; lc_fail "timeout (${seconds}s): $what" }
+        eof                    { lc_fail "unexpected EOF: $what" }
+    }
+    return [expr {[info exists expect_out(1,string)] ? $expect_out(1,string) : ""}]
+}
+proc go {address} {
+    lc_type -k ctrl+l
+    after 500
+    lc_type "$address\n"
+}
+# The display is 1280 x 800.
+proc point {x y} {
+    lc_type -p "abs [expr {min(32767, ((2 * $x + 1) * 32767) / (2 * 1279))}] [expr {min(32767, ((2 * $y + 1) * 32767) / (2 * 799))}]"
+    after 500
+}
+# Where the page hears the pointer, that stands at x,y on the screen.
+proc heard {x y} {
+    point $x $y
+    return [title {(mouse [0-9]+ [0-9]+)} "the page hears the pointer at $x,$y"]
+}
+
+lc_boot
+set theme [lc_session michael correct-horse-battery-staple-v1 "the session"]
+lc_type "cd; clear\n"
+
+# ---------- starts ----------
+set t0 [clock milliseconds]
+lc_type "boosty '$H/window.html#mouse'; echo \$status > closed.txt; [lc_telling closed closed.txt]\n"
+title "the window's page" "the page's title is the tile's"
+lc_step "MEASURED [expr {[clock milliseconds] - $t0}] ms from the command to the page"
+lc_picture boosty-tile
+lc_pass "boosty: a tile with the page of its address"
+
+# ---------- pointer, size ----------
+lc_type -k meta_l+f
+set size [title {(size [0-9]+ x [0-9]+)} "the page hears that its tile has grown"]
+lassign [regexp -all -inline {[0-9]+} $size] w h
+lassign [regexp -all -inline {[0-9]+} [heard 500 400]] x1 y1
+lassign [regexp -all -inline {[0-9]+} [heard 700 650]] x2 y2
+if {$x2 - $x1 != 200 || $y2 - $y1 != 250} { lc_fail "the pointer went by 200,250 on the screen and by [expr {$x2 - $x1}],[expr {$y2 - $y1}] in the page" }
+set left [expr {500 - $x1}]
+set top [expr {400 - $y1}]
+lc_pass "the pointer and the size: a page of $w x $h at $left,$top"
+
+# ---------- picture ----------
+go /webkit/tests/page.html
+title "pagepaint" "a local page by its path"
+# Out of the page, so that nothing on it is under the pointer.
+point [expr {$left + 5}] [expr {$top - 45}]
+after 1500
+lc_picture boosty-page
+if {[catch {exec python3 -B $here/tile-look.py $lc_repo/build/boosty-page.png $left $top $w $h $dir/page.png} why]} { lc_fail "the page's part of the screen: $why" }
+if {[catch {exec python3 -B $here/page-look.py $dir/page.png} said]} { lc_fail "the page in the tile: $said" }
+lc_pass "the picture: every part of the page is in its place"
+
+# ---------- keys ----------
+go "$H/window.html#keys"
+title "the window's page" "another address by the line"
+lc_type "k"
+title "down KeyK k 75" "a key goes to the page"
+point [expr {$left + 60}] [expr {$top + 175}]
+lc_type -p "btn left down"
+lc_type -p "btn left up"
+title "the second page" "a link is followed"
+lc_type -k alt+left
+title "(the window's page|down KeyK)" "and back"
+lc_pass "keys, a link and the way back"
+
+# ---------- refused ----------
+# The words stand in the page's place, where only a picture shows them. That it is the certificate the peer says: the browser
+# answers its handshake with an alert, and no request comes.
+go "$S/second.html?refused"
+title {10\.0\.2\.2} "the address that is asked for"
+for {set i 0} {$i < 60 && ![regexp -nocase {alert unknown ca|certificate unknown|bad certificate} [text_of $dir/peer.err]]} {incr i} { after 500 }
+if {$i == 60} { lc_picture boosty-failed; lc_fail "the browser has not refused the peer's certificate: [text_of $dir/peer.err]" }
+after 1500
+lc_picture boosty-refused
+if {[string match "*refused*" [text_of $dir/peer.err]]} { lc_fail "a request went to a peer whose certificate nobody trusts" }
+go "$H/second.html"
+title "the second page" "the browser goes on"
+lc_pass "a certificate that nobody trusts is refused before anything is asked"
+
+# ---------- ends ----------
+lc_type -k ctrl+w
+if {[string trim [lc_told closed 60]] ne "0"} { lc_fail "the browser ended with $lc_heard(closed)" }
+lc_type "clear; /webkit/pagepaint file:///webkit/tests/page.html page.png $w $h 90; [lc_telling page page.png]\n"
+if {![lc_hear page 120]} { lc_picture boosty-failed; lc_fail "no page without a window within 120 s" }
+set f [open $dir/headless.png w]
+fconfigure $f -translation binary
+puts -nonewline $f $lc_heard(page)
+close $f
+if {[catch {exec python3 -B $here/tile-look.py $lc_repo/build/boosty-page.png $left $top $w $h $dir/page.png $dir/headless.png} said]} { lc_fail "the page in the tile and without a window: $said" }
+lc_pass "the picture is the one without a window, point for point ($said)"
+# The shell starts a program under its whole path, env under the name that was typed.
+lc_type "clear; env boosty '$H/second.html'; echo \$status > bare.txt; [lc_telling bare bare.txt]\n"
+title "the second page" "a browser that was given its bare name shows a page"
+lc_type -k ctrl+w
+if {[string trim [lc_told bare 60]] ne "0"} { lc_fail "the browser with a bare name ended with $lc_heard(bare)" }
+lc_pass "the browser under its bare name finds its own processes"
+lc_type "ps > procs.txt; [lc_telling procs procs.txt]\n"
+set procs [lc_told procs 60]
+if {![regexp {\mut\M} $procs]} { lc_fail "the list of processes does not name the shell: $procs" }
+if {[regexp {boosty|pagepaint} $procs]} { lc_fail "a process of the browser is left: $procs" }
+lc_pass "Ctrl+W ends the browser, status 0, and nothing of it is left"
+
+peer_stop
+lc_quit

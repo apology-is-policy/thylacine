@@ -2,12 +2,15 @@
 
 On 2026-12-26 the operator approved the browser asking for a page's JIT (section 3, vote 238) and the line of tabs in its tile (section 5, vote 239).
 On 2026-12-31 vote 247 approved starting a confined child in a directory and mounting a joined directory with all its members.
-This design follows BROWSER-DESIGN.md 8.3 and BROWSER-IPC-DESIGN.md 10. Section 7 sets out the device checks.
+This design follows BROWSER-DESIGN.md 8.3 and BROWSER-IPC-DESIGN.md 10.
+As of 2026-12-30 the window branch has the tabbed
+browser and the two confined child roles in source. Section 7 sets out what remains to be demonstrated on the device.
 Exit of B-6: a page over TLS from the network in a tile; the page's process proven unable to open `/net`.
 
 ## 1. What is there already
 
-- The engine: one program (`/webkit/webkit`), three roles told by argv[0]; `WKPagePaint` gives a page's pixels; the view client says what changed.
+- Images built with the browser install `/webkit/boosty`. The browser, page and network roles share that program, selected by `argv[0]`.
+  `/webkit/bin/boosty` is a link to it in a directory of the shell's search list. The `pagepaint` link selects the headless client. `WKPagePaint` gives a page's pixels and the view client says what changed.
 - The compositor's C client `usr/ports/sdl2/thylacine/thyla_tap.{h,c}`: a tile, its events, damage, title, resize, return after the compositor's death.
 - `SPAWN_EXT_ROOT` with `SPAWN_ROOT_CONFINED` gives a child a directory as its root and confines it before its first instruction.
   A kernel that does not know the flag refuses the spawn. The browser never retries with less confinement.
@@ -18,7 +21,7 @@ Exit of B-6: a page over TLS from the network in a tile; the page's process prov
 
 | Process | Born with | Can name | Holds |
 |---|---|---|---|
-| **browser** (`boosty`, one) | the user's namespace | as any program of the user | the tile, the profile's lock, the only copy of what a page may keep |
+| **browser** (`boosty`, one) | the user's namespace | as any program of the user | the tile, the profile lock when keeping data, the rules for what a page may keep |
 | **network** (one) | confined in `/webkit/network`, `CAP_CSPRNG_READ` | `/net`, `/etc/ssl/certs`, its own `/tmp` and, when available, `/webkit/store` | cookies, HTTPS promises, cache, databases |
 | **page** (normally one per tab) | confined in `/lib/font`, `CAP_CSPRNG_READ` | the fonts | `CAP_JIT` if granted and channels to the other two roles |
 
@@ -39,14 +42,17 @@ The sources are `/net`, the joined `/etc/ssl/certs`, the browser's chosen tempor
 Without a store the baked directory stays empty and the child receives no `WEBKIT_STORE` word.
 The main thread reuses the completed tree on network restarts. A failed setup starts no child. A retry replaces the mounts from the beginning.
 
-- Paths. The browser tells the network's process where each store lies, so the same path has to mean the same to both: `/webkit/store`, where the browser
-  shows the user's `$HOME/lib/webkit/kept` in its own namespace. A program that keeps nothing says so first (`keepNothing`), for no directory can be handed over later.
-- Temporary files lie in `lib/webkit/tmp`, which the browser empties when it starts; without a store in a directory of their own under `/tmp`.
-- What the browser opens, makes or deletes by name lies in no directory that the network's process has. That process can put a link in the place of a name, and the
-  browser, which has all of its user's names, would follow it. So `lib/webkit` holds four: `lock` and `own` (the browser's: the databases that it opens and empties
-  itself), `kept` and `tmp` (handed over). In `tmp` the browser deletes what it finds and follows nothing, and only when no process of the engine lives any more.
-- The end. A browser waits for its network's process, five seconds at most (`endEngine`): that one writes what it still has when its channel closes, and would be
-  killed with the browser.
+- The browser supplies the paths of the network process's stores. Both processes see `$HOME/lib/webkit/kept` at `/webkit/store`
+  when the persistent store is available. The browser keeps `lock` and its own databases (`own`) outside the directories it hands
+  over. A private launch calls `keepNothing` before the first store lookup and skips the lock.
+- The network process sees its temporary directory at `/tmp`. The browser tries `$HOME/lib/webkit/tmp` and numbered alternatives
+  when it has a persistent store. It can also make a fresh directory under `/tmp`. Clearing old directories at startup has a
+  two-second budget. A directory that cannot be cleared is skipped.
+- The browser avoids opening, creating or deleting files by name inside a directory while the network process has it.
+  Otherwise a link placed there could lead the browser into the rest of the user's namespace. Cleanup follows no links.
+- On shutdown `endEngine` closes the channels to the network process. The network process has a five-second grace period to
+  finish writing after its channel closes. The browser waits up to fifteen seconds for outstanding child exits. Only if all
+  have exited does it try to clear the temporary directory, with a separate two-second budget. A later launch can resume cleanup.
 
 **What they say.** A child that is given no other files gets its parent's three standard ones, and a browser that was started from a shell has the user's
 terminal there, opened for reading and writing. Even a confined process could use such a descriptor (BROWSER-IPC-DESIGN 10): read the next password typed at the
@@ -73,7 +79,7 @@ longer look up, it is given or asks the kernel for by a call:
 | the environment (`/env` is a directory, so it has none) | words `NAME=VALUE` behind its arguments: `LANG`, `LC_*`, `TZ`, `JSC_*`, and no other of its user's |
 | the time zone, when `TZ` is not set | the browser's, as `TZ` |
 | the number of processors (`/ctl/sched`) | a word, `WTF_numberOfProcessorCores` |
-| the machine's memory (`/ctl/memory`) | nothing: the engine then counts with 512 MB, which is the page's allowance (section 4) |
+| the machine's memory (`/ctl/memory`) | the engine assumes 512 MB in the absence of a reading. The proposed page budget is in section 4. |
 | random numbers | `CAP_CSPRNG_READ` allows `SYS_GETRANDOM` in both children. JavaScriptCore uses `getentropy` when creating its VM and OpenSSL seeds through `getrandom` in the network process. |
 
 ### 2.2 `file:` pages
@@ -115,13 +121,28 @@ page's process: as an address, as a number that makes two pages one document, or
   When the load comes to nothing the item goes back as it was, whatever was written meanwhile. Between two websites, what its former page wrote after it was given away is in it; beside a local page nothing is written into an item that was given away.
 - The numbers of loads can be guessed, and every process says what became of "its" load. So a process is heard only about a load of its own, in its own main frame, and not
   about one whose item is closed to it. What it says of any other counts as said without a number (fourth review, 2026-12-28).
+- A suspended page keeps its load records until it closes. A process can already be working on another page of the tab by then.
+  The browser retires records by process and page together, leaving the awaited load to finish separately. A restored loader that
+  takes a new navigation number reports the end of the old one.
 - At the first policy question the browser keeps its own request and load number, including the method, body, headers and fragment.
   HTTP can become HTTPS on the same host with the corresponding port. Local files, supplied content, history traversal and reload keep their own rules.
   For HTTP and HTTPS the browser marks the request as a main page and sets its first party to the address after any upgrade.
-  A typed address leaves the site relationship for the receiving loader to determine. When a link opens in a new tab, the window passes on the relationship reported by the page's process.
+  A typed address leaves the site relationship for the receiving loader to determine.
+  A link opened in a background tab must be a GET without a body, for HTTP, HTTPS or a file. The browser compares the destination with the tab's
+  committed page, even while a new page is loading. If either address lacks a website or the two sites differ, the copy is cross-site.
+  A match keeps the original disposition. For Fetch Metadata the browser identifies a background link by its source frame's
+  confirmed website origin. A retry or a replacement tab keeps that source. Only direct input gets the typed address treatment.
   At the first question for any browser-initiated load, the browser clears the download attribute, owner permissions policy, client redirect history source and private click measurement.
   This includes history, reload, local files and supplied content. Their requests still follow their own rules.
   Later HTTP and HTTPS questions keep the number within the same registrable domain. A server redirect can take it across sites after the initial question.
+- Ctrl+R keeps the source of the displayed visit, even after its process ends. Back and Forward use the selected visit.
+  When a site opens another tab, the browser checks where the link came from in the opening tab.
+  A typed address reports `Sec-Fetch-Site: none` throughout its first load. The saved visit stays direct only
+  while redirects keep it within the same registrable domain.
+  A link that leaves its site and returns counts as cross-site on the first load and on reload.
+  This holds in the same tab and in a new one, even when a redirect moves the load to another process.
+  The browser keeps any earlier restriction on SameSite cookies. If the source is missing, it assumes a cross-site request.
+  Stopping a load leaves the displayed visit alone. Entering the address again starts a new visit with direct input.
 - A page that puts itself in the place of another one (`location.replace`) gets that one's item and nothing that stood in it. Its own state is what it writes first, the frames
   of the page before are gone with that, and the other addresses of that page stay with the process they belong to.
 - The page's own item is what travels, never a frame's: a frame of a local page may be a website.
@@ -295,45 +316,92 @@ Running without the grant still allows interpreted scripts.
 How the page's process learns of it: descriptor 4 is the reading end of a pipe. The browser asks corvus on a thread of its own, for the window must not
 wait for corvus, over a connection it opens for one question and closes (corvus has few places, and who holds the connection speaks for the browser), and
 writes one byte: it may compile, or not. The page's process waits for the byte before JavaScriptCore starts, five seconds at most; without a yes the
-interpreters run. A page's setting "no JIT for this site" (the address line's menu) = the browser does not ask, and says no.
+interpreters run. A future option in the address line's menu would turn off the JIT for one site by withholding the request and answering no.
 
 ## 4. What one tab may take
 
-- WebKit ends the BROWSER when it cannot make a thread, a semaphore or a channel. So limits stand before that and are ours: no more than **24 page processes**
-  (tabs in the background beyond it are put to sleep: their process ends, the address and the scroll position stay, a click loads again).
-- WebKit keeps processes of pages that were left, for the way back (`WebProcessCache`, back/forward cache). Both count, and go first.
-- A page's process has a page budget of its own at birth (accounts, corona's landing). Past it `malloc` answers NULL, the process ends, the tab says so and offers
-  to load again. The browser and the network's process are outside of it. Size: section 8 has the measurement.
-- What a tab makes the BROWSER keep: messages waiting, dialogs, downloads asked for, its title and icon. An allowance per tab, counted in the channel's reader; past it the
-  tab is ended, as for a wrong message.
-- Memory running short: WTF's `memoryFootprint()` is 0 in our port. It reads the process's own account, so WebKit empties caches at half of the budget and
-  drops the pages kept for the way back at three quarters.
+The current window counts tabs. It refuses to open a 25th tab and leaves the existing tabs alone. The count includes
+empty tabs. A process can serve multiple tabs, and WebKit can also retain processes for pages the user has left.
+
+**Plan for B-6d.** WebKit can end the browser when it cannot make a thread, a semaphore or a channel. The following limits
+are intended to take effect first.
+
+- Count up to **24 page processes**, including those in `WebProcessCache` and the back/forward cache. Release cached
+  processes first. If necessary put a background tab to sleep by ending its process, keeping its address and scroll position
+  and loading it again when selected.
+- Give each page process its own memory account at birth. Past its budget `malloc` would return NULL. If the process ends,
+  its tab can offer a reload. Browser and network allocations fall outside this budget. Section 8 gives the measurements.
+- Limit what the browser keeps on behalf of a tab, including queued messages, dialogs, download requests, title and icon.
+  Charge this in the channel reader and end a tab that exceeds its allowance.
+- Obtain `memoryFootprint()` from the process account. The port currently reports zero. The proposed thresholds are half
+  of the budget to empty caches and three quarters to drop pages kept for the way back.
 
 ## 5. The window
 
-C++ over Pouch, for it links the engine's UI half; text and boxes with the engine's own Skia, so no second toolkit. A tile of Halcyon:
+Boosty uses C++ over Pouch to link the UI half of the engine. It draws text and boxes with the engine's Skia.
 
-- a line of tabs, 28 px high however many there are, and below it one line with back, forward, reload or stop, the address, a mark for
-  https and the menu (operator vote 239, on drawings). A page can be moved into a tile of its own; one browser process serves them all.
-  Not taken: a list at the side (about 200 px of a tile that is often half a screen), and one page a tile with Halcyon's stack as the
-  tab bar (32 px a page);
-- type and colours from Halcyon's theme document, IBM Plex Sans, no colour of its own; focus and mode as Nora's roles say;
-- the address line shows the site's name in full ink and the rest dimmed, never a scheme that is not there, and international names as Punycode when they mix scripts;
-- `<select>`, context menu, find, dialogs (`alert`, `confirm`, `prompt`, the login question), "send the form again?", certificate refusals: drawn by the browser
-  inside its own tile and ABOVE the page's rectangle, so that a page cannot draw one that crosses the line;
-- one persistent store, private windows with ephemeral ones; the second browser of a user says at the top that it keeps nothing.
+- Operator vote 239 places tabs in a single row 28 px high. The alternatives were a side list taking about 200 px of a tile
+  and one tile per page with Halcyon's stack taking 32 px per page. The window uses one tile. Below the tabs are Back,
+  Forward, Reload or Stop, the address and a connection mark. The menu in the drawings and moving a tab to a tile of its
+  own are planned. One browser process would serve those tiles.
+- `Ink` selects IBM Plex Sans with a generic sans-serif fallback. `Colors` starts with built-in colours, reads roles from
+  `HALCYON_PALETTE` and blends colours for the field, quiet text, disabled controls and selection.
+- While editing, the address line holds the user's text. Otherwise it shows the committed address, or the last address
+  of an ended page, unless the user has asked for an address or history step. That destination appears wholly dimmed
+  without a connection mark and can remain after a failure. The previous page receives no keys or clicks during that
+  request. A reload can leave the current page interactive. After a commit, clicks wait for the new picture.
+  A short page with a visible field can take input while an image is still loading. Once parsing ends, the engine
+  checks whether the page is ready to show, including any stylesheets and fonts it still needs.
+- For a loaded website the registered part of its name is in full ink and the rest dimmed. The engine's rule selects
+  Punycode where letters could be mistaken for others. For `about:blank` the engine can supply the maker's site.
+  The line keeps `http://` before an HTTP maker's name.
+  A local maker reads `a local page`. If the maker is unknown, the line says `another page` unless the user's own blank address
+  arrived without a main frame opener at any time from the start of the load through commit.
+  Reload, Back and Forward keep that exception only for the same history entry and only if the return load also had no opener.
+- A lost address or history request has bounded retries. Repeated losses or a page that stops responding while blocking the request
+  can cause Boosty to end that page's process. A cancelled reload is dropped. An unresponsive page with no request to leave can stay
+  with a notice. A page closing itself leaves the last tab open. The window preserves an edit and carries a pending
+  destination into the replacement tab. A user decision on `beforeunload` is planned for B-6e.
+- Each history step counts from the pending step. Back followed by Forward cancels the first step if it is still pending,
+  it leads to another document and the running page is still at the selected entry (`WKPageIsStillAt`). Steps within a
+  document go to the engine. If the entry disappears, Boosty still loads its address. The source is unknown,
+  even for a file, on every retry and in a replacement tab.
+- Before leaving for another history entry, Boosty saves eligible fields and the scroll position of each local
+  frame still showing its document, even while resources are loading. If Back or Forward has to load the page
+  again, it can recover what the user typed before the page ran its departure handlers. A page kept alive still
+  shows any changes those handlers made. Two visits to the same address keep separate fields, including when
+  the user reloads or enters the address again before an image arrives.
+  Passwords and fields with autocomplete disabled stay out of the saved form data.
+- Search text goes only to an engine the user has named with `search https://example.org/?q=%s` in `~/lib/boosty`
+  (operator vote 242). Without an engine the window displays instructions and sends nothing.
+- Notices cross the upper border of the page, which the page cannot draw across. Either the browser or a page can put
+  words wholly inside the page area. The browser draws load errors and reports of an ended process there. A form
+  resubmission gets a notice. A certificate failure can take the page's place.
+- B-6e plans controls for `<select>`, context menus, find and dialogs (`alert`, `confirm`, `prompt`, login and form resubmission).
+  The plan puts browser prompts, including certificate refusals, across the border above the page within the same tile.
+- Only one browser can hold the persistent store. A second ordinary launch reports the conflict on the terminal and keeps
+  website data for the session only. An explicitly private launch skips the lock.
 
-Keys first (Halcyon's rule): everything has a key, the pointer is the second way.
+The window handles its shortcuts before the page. Ctrl+L edits the address and F6 toggles editing. Ctrl+T opens a tab
+and Ctrl+W closes it. Ctrl+Tab goes forward and Ctrl+Shift+Tab goes back through the tabs. Ctrl+PageDown and Ctrl+PageUp
+keep their respective directions with Shift. Ctrl+1 through Ctrl+8 select by number and Ctrl+9 selects the last tab.
+Ctrl+R or F5 reloads, Alt+Left and Alt+Right step through history, and Ctrl with plus, minus or 0 changes or resets the size.
+In the field Escape dismisses the notice and ends editing. Outside it the window takes Escape only when `Tab::canStop`
+holds. Otherwise the page can receive it.
 
 ## 6. Clipboard, downloads, text
 
-- The pasteboard is the browser's memory and any page's process may read it unasked. It moves to Halcyon's clipboard (corona's arc): a page reads only what the user
-  pastes into it, writes only after the user's click or key.
-- Downloads: the network's process writes under its own directory, and the BROWSER moves the finished file to where its user said, or to a cleaned name in
-  `$HOME/downloads`. (Not a file that the browser opened: what a 9P server serves crosses on no channel.)
-- Uploads: the browser opens the chosen file and hands the page a copy, not the user's file.
+**Plan for B-6e.** The current pasteboard is in browser memory and pages can read it without asking. The window has
+no Halcyon clipboard integration, download action or upload chooser yet.
+
+- Move to Halcyon's clipboard (corona's arc). A page would read only what the user pastes into it and write only after a click or key.
+- Have the network process write downloads in its own directory. The browser would move the finished file to the user's
+  destination or to a cleaned name in `$HOME/downloads`. A file served by a 9P server cannot cross a channel.
+- Have the browser open a chosen upload file and hand the page a copy.
 
 ## 7. Proof
+
+These are verification targets. The resource tests in item 3 depend on B-6d.
 
 1. `/bin/mycelium-probe` stands in for each child through `pagepaint --program`. It checks one root per launch. The page must have
    `0d 1| 2| 3 4`, list the fonts and read their contents. Compare with the shell's view, including a known face, a font only on the system
@@ -343,20 +411,24 @@ Keys first (Halcyon's rule): everything has a key, the pointer is the second way
    byte against the shell, `/net`, a temporary file, isolation of the store, a network restart and the same confinement rules.
    The Linux tests use a user namespace and build the roots in the children (`LinuxStandIns.cpp`). The native spawn and the joined
    directories require the device checks.
-3. A page that eats memory ends alone. A page that sends a thousand dialogs ends alone. The 25th page puts the oldest to sleep.
+3. Under the proposed budgets, a page that exhausts memory or sends a thousand dialogs should end alone.
+   With the process allowance full and no cached process to release, the next process should put the oldest eligible background tab to sleep.
 4. TLS from the network in a tile, a wrong certificate refused with words, over the test server and one public site.
 5. The picture against the headless one: the page's rectangle in the tile is `WKPagePaint`'s, pixel for pixel.
 
 ## 8. Order of work
 
+The table gives the planned sequence. The window already supports multiple tabs and `docs/manual/25-boosty.md` is present.
+The process budgets, sleeping tabs and B-6e features remain planned.
+
 | Step | What | Needs |
 |---|---|---|
 | B-6a | the page's opens measured; fonts at the page root; `file:` only where the browser said | device |
-| B-6b | the window over thyla_tap with one tab: paint, pointer, keys, address line | corona's landing |
+| B-6b | window over thyla_tap with tabs, paint, pointer, keys and address line | corona's landing |
 | B-6c | roots of the two children, the grant by name, the probe role | kernel + corvus, audit |
-| B-6d | tabs, sleeping ones, budgets, memory pressure | accounts on main |
-| B-6e | dialogs, menus, find, downloads, clipboard | corona's clipboard |
-| B-6f | audit over all, manual section | |
+| B-6d | sleeping tabs, process and memory budgets, memory pressure | accounts on main |
+| B-6e | dialogs, menus, find, downloads, clipboard, drag and drop | corona's clipboard |
+| B-6f | audit over all and final manual review | |
 
 Measurement of a page's memory (Linux on ARM, 1280 x 900, the highest use until the picture was written, 2026-12-26). "Own" = memory of the
 process alone (RssAnon), MB; the program's own file pages are shared by all three processes:
@@ -372,6 +444,7 @@ process alone (RssAnon), MB; the program's own file pages are shared by all thre
 | wikipedia (an article) | 72 | 11 | 14 | 12 |
 | bbc.com/news | 123 + 4 shared | 13 | 17 | 14 |
 
-It is the use at the first complete picture: a page that stays open and is scrolled takes more (not measured). theguardian.com ended after 0.2 s at 7 MB: a refusal or a
-consent page, not a figure. Defaults taken from it, to be changed when a session was measured: a page process may take 512 MB (four times the heaviest one) or a quarter
-of what its user may use, whichever is less; 24 living page processes; a page in the background sleeps first when the user's memory runs short.
+These figures cover the first complete picture. Later use while scrolling was not measured. The run for theguardian.com
+ended after 0.2 s at 7 MB, possibly at a refusal or a consent page, and is excluded. The proposed defaults pending a session
+measurement are 512 MB per page process (about four times the heaviest one) or a quarter of the user's allowance, whichever
+is less, and 24 live page processes. Under memory pressure a background page would sleep first.

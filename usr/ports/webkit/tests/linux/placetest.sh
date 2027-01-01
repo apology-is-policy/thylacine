@@ -1,12 +1,13 @@
 #!/bin/bash
-# placetest.sh BUILDDIR WEBKITTREE DIR: the rule for whose files a page's process may have read (LocalPlace), asked with a table of addresses, and the one for how much a
+# placetest.sh BUILDDIR WEBKITTREE DIR [window]: the rule for whose files a page's process may have read (LocalPlace), asked with a table of addresses, and the one for how much a
 # website keeps (OriginQuotaManager) and the one for what a process may change in the browser's own request (NavigationIdentifierPolicy). One program holds each rule as it stands
-# (0) and once more with each fault of the lists below; each fault must give at least one wrong answer. DIR is new. PLACE END with the number of reds.
+# (0) and once more with each fault of the lists below; each fault must give at least one wrong answer.
+# A tree that has the window's patch is also asked what a link takes along that is opened in a tab of its own (NewTabRequest); with "window" it has to have it. DIR is new. PLACE END with the number of reds.
 set -uo pipefail
 b=$1 tree=$2; here=$(cd "$(dirname "$0")" && pwd); mkdir "$3" || exit 1; o=$(cd "$3" && pwd); red=script; trap 'echo "PLACE END $red red"' EXIT
-python3 - "$tree/Source/WebKit/UIProcess/thylacine" "$o" <<'PY' || exit 1
+python3 - "$tree/Source/WebKit/UIProcess/thylacine" "$o" "${4-}" <<'PY' || exit 1
 import pathlib, sys
-place, o = map(pathlib.Path, sys.argv[1:])
+place, o = map(pathlib.Path, sys.argv[1:3])
 FAULTS = [
     ('a path is compared as it is written', 'FileSystem::lexicallyNormal(path)', 'String { path }'),
     ('a path may hold a zero', 'path.contains(char16_t { 0 })', 'false'),
@@ -76,7 +77,24 @@ for n, (what, old, new) in enumerate([('', '', '')] + POLICY):
     lines += [f'#define WebKit Policy{n}', f'#include "{d}/NavigationIdentifierPolicy.h"', '#undef WebKit',
         f'struct Rule{n} {{ static void restore(const auto* asked, auto& action) {{ Policy{n}::restoreBrowserRequest(asked, action); }} static bool drops(const auto* asked, const auto& action) {{ return Policy{n}::shouldDropNavigationID(asked, action); }} }};']
 lines += ['#define EACH_POLICY(F) ' + ' '.join(f'F({n}, "{what}")' for n, (what, *_) in enumerate(POLICY, 1))]
+LINK = [
+    ('a form is opened behind', 'link.httpMethod() != "GET"_s || link.httpBody()', 'link.httpBody()'),
+    ('a link has a body', 'link.httpMethod() != "GET"_s || link.httpBody()', 'link.httpMethod() != "GET"_s'),
+    ('any address is opened behind', ' || (!url.protocolIsInHTTPFamily() && !url.protocolIsFile())', ''),
+    ("the page's process says whose site it is", '        copy.setIsSameSite(false);\n', '        { }\n'),
+    ("another site's link becomes the page's own", '        copy.setIsSameSite(false);\n', '        copy.setIsSameSite(false);\n    else\n        copy.setIsSameSite(true);\n'),
+    ('two hosts of a site are two sites', '!sameRequestSite<WebCore::RegistrableDomain>(pageURL, url)', 'pageURL.host() != url.host()'),
+    ('what a script made has the site of its maker', '!pageURL.isValid() || !pageURL.protocolIsInHTTPFamily() || ', ''),
+]
+if (place / 'NewTabRequest.h').exists():
+    source = (place / 'NewTabRequest.h').read_text(); lines[1:1] = ['#include "RequestSite.h"', '#include <optional>']
+    for n, (what, old, new) in enumerate([('', '', '')] + LINK):
+        if old: assert source.count(old) == 1, (what, source.count(old))
+        d = o / f'link{n}'; d.mkdir(); (d / 'NewTabRequest.h').write_text(source.replace(old, new) if old else source)
+        lines += [f'namespace Link{n} {{ using WebKit::sameRequestSite; }}', f'#define WebKit Link{n}', f'#include "{d}/NewTabRequest.h"', '#undef WebKit']
+    lines += ['#define EACH_LINK(F) ' + ' '.join(f'F({n}, "{what}")' for n, (what, *_) in enumerate(LINK, 1))]
+elif sys.argv[3] == 'window': sys.exit('no NewTabRequest.h: this tree has no window')
 (o / 'all.cpp').write_text('\n'.join(lines) + '\n')
 PY
 cat "$here/placetest.cpp" >> "$o/all.cpp"
-bash "$here/storetest.sh" "$b" "$o/all.cpp" "$o/link" | tee "$o/said"; red=$(grep -c '^PLACE RED' "$o/said"); grep -q '^PLACE ok 0 ' "$o/said" && grep -q '^PLACE ok quota 0 ' "$o/said" && [ "$(grep -c '^PLACE ok quota' "$o/said")" = 10 ] && grep -q '^PLACE ok navigation 0 ' "$o/said" && [ "$(grep -c '^PLACE ok navigation' "$o/said")" = 13 ] || red=$((red + 1))
+bash "$here/storetest.sh" "$b" "$o/all.cpp" "$o/link" | tee "$o/said"; red=$(grep -c '^PLACE RED' "$o/said"); grep -q '^PLACE ok 0 ' "$o/said" && grep -q '^PLACE ok quota 0 ' "$o/said" && [ "$(grep -c '^PLACE ok quota' "$o/said")" = 10 ] && grep -q '^PLACE ok navigation 0 ' "$o/said" && [ "$(grep -c '^PLACE ok navigation' "$o/said")" = 13 ] && { [ ! -e "$o/link0" ] || [ "$(grep -c '^PLACE ok link' "$o/said")" = 8 ]; } || red=$((red + 1))
