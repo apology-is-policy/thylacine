@@ -3,8 +3,8 @@
 On 2026-12-26 the operator approved the browser asking for a page's JIT (section 3, vote 238) and the line of tabs in its tile (section 5, vote 239).
 On 2026-12-31 vote 247 approved starting a confined child in a directory and mounting a joined directory with all its members.
 This design follows BROWSER-DESIGN.md 8.3 and BROWSER-IPC-DESIGN.md 10.
-As of 2026-12-30 the window branch has the tabbed
-browser and the two confined child roles in source. Section 7 sets out what remains to be demonstrated on the device.
+As of 2026-12-30 the tabs branch combines the window, the two confined
+child roles and the B-6d and B-6e additions described below in source. Section 7 sets out what remains to be demonstrated on the device.
 Exit of B-6: a page over TLS from the network in a tile; the page's process proven unable to open `/net`.
 
 ## 1. What is there already
@@ -79,7 +79,7 @@ longer look up, it is given or asks the kernel for by a call:
 | the environment (`/env` is a directory, so it has none) | words `NAME=VALUE` behind its arguments: `LANG`, `LC_*`, `TZ`, `JSC_*`, and no other of its user's |
 | the time zone, when `TZ` is not set | the browser's, as `TZ` |
 | the number of processors (`/ctl/sched`) | a word, `WTF_numberOfProcessorCores` |
-| the machine's memory (`/ctl/memory`) | the engine assumes 512 MB in the absence of a reading. The proposed page budget is in section 4. |
+| the machine's memory (`/ctl/memory`) | WTF uses the process account when available (section 4). |
 | random numbers | `CAP_CSPRNG_READ` allows `SYS_GETRANDOM` in both children. JavaScriptCore uses `getentropy` when creating its VM and OpenSSL seeds through `getrandom` in the network process. |
 
 ### 2.2 `file:` pages
@@ -277,6 +277,11 @@ most (16 MB while a page waits for the answer), read on a thread of its own. Eve
 refused: while 16 MB are under way to a process nothing more is read for it, and a process with more than 64 MB of waiting questions is ended. The network's process refuses every `file:` address, makes no Blob of a file
 that the browser did not name, and refuses a form's file likewise (`NetworkConnectionToWebProcess::namesOnlyAllowedFiles`). Chosen files the browser keeps in mind for a page's process and tells with each connection between the two, so
 a process that had no connection yet, and a new network's process after a crash, know of them too.
+Each chosen copy has a directory named with 128 random bits. A form may name at most 1000 files,
+including repetitions. The browser compares paths exactly. To renew permission it must itself have
+begun the load of this entry at its address, the main frame's own saved form must hold the file, and
+the browser must remember sending it to that site. Only a process chosen for that site gets the grant.
+A restored child frame that lacks permission skips the whole submission and leaves the parent running.
 
 What the browser clears away under `tmp` and in `/tmp` it reaches through the open directory, name by name, and it follows no link: the network's process of a browser that
 was killed may still be writing there. This takes two seconds at most, for the window waits; the next browser goes on with it.
@@ -298,8 +303,8 @@ Limits, known and kept:
 - A symbolic link beside a local page is followed wherever it leads: whoever made it could have copied the file.
 - A website's process learns that something lies beside it in the tab's history, and how many steps it is away.
 
-Seams for B-6e: a file to send must be a copy under the store, for the network's process can open no other; `File.lastModified` of a chosen file is unknown to the page's process; a
-local file that the engine cannot show must not become a download (the browser copies it itself); one slow file server holds up all local pages (one reading thread).
+Section 6 describes the shared directory for copies of files. `File.lastModified` of a chosen file is unknown to the page
+process. An undisplayable local file stays local. One slow file server can hold up all local pages on the single reader thread.
 
 ## 3. The JIT for a confined page
 
@@ -320,21 +325,33 @@ interpreters run. A future option in the address line's menu would turn off the 
 
 ## 4. What one tab may take
 
-The current window counts tabs. It refuses to open a 25th tab and leaves the existing tabs alone. The count includes
-empty tabs. A process can serve multiple tabs, and WebKit can also retain processes for pages the user has left.
+The window admits up to 100 tabs. Once there are 80 in total, the remaining places are reserved for the user.
+The process count is separate. A process can serve multiple tabs, and WebKit can retain processes for pages the user has left.
 
-**Plan for B-6d.** WebKit can end the browser when it cannot make a thread, a semaphore or a channel. The following limits
-are intended to take effect first.
-
-- Count up to **24 page processes**, including those in `WebProcessCache` and the back/forward cache. Release cached
-  processes first. If necessary put a background tab to sleep by ending its process, keeping its address and scroll position
-  and loading it again when selected.
-- Give each page process its own memory account at birth. Past its budget `malloc` would return NULL. If the process ends,
-  its tab can offer a reload. Browser and network allocations fall outside this budget. Section 8 gives the measurements.
-- Limit what the browser keeps on behalf of a tab, including queued messages, dialogs, download requests, title and icon.
-  Charge this in the channel reader and end a tab that exceeds its allowance.
-- Obtain `memoryFootprint()` from the process account. The port currently reports zero. The proposed thresholds are half
-  of the budget to empty caches and three quarters to drop pages kept for the way back.
+- Above **24 page processes**, `Window::makeRoom` releases cached pages and then puts eligible background tabs to sleep,
+  least recently seen first. It ends the process and keeps the address and name. Selecting the tab reloads its page
+  and restores the scroll position. State held only by scripts is lost.
+- `Tab::maySleep` excludes a visible, empty, sleeping or failed tab, a tab with a question or pending user request,
+  audio, user edits, a drop, a chosen file or a copy in progress, and a page that answered a form. Only HTTP, HTTPS
+  and file addresses qualify. Other loads have 30 seconds from commit or last sight. `Window::nextToSleep` also
+  excludes processes shared by tabs. At 30 page processes with no candidate `addTab` refuses a new tab.
+- When less than an eighth of the user's or machine's allowance remains, the window makes room even below the target.
+  It checks again after a second under pressure, or after five seconds if no tab qualifies.
+- Patch 0013 limits dedicated worker processes to four per pool and counts exits for ten seconds. These processes
+  are excluded from the window's page count. Each has a quarter of one page's memory budget in patch 0015.
+- On Thylacine the launcher creates a memory account for each page process. The budget is 512 MiB or a quarter
+  of the user's allowance, whichever is less (section 8). The browser and network process remain outside the page account.
+  WTF reads the footprint and limit from the account. The pressure handler watches kernel events and the engine
+  can release cached data. The launcher's monitor ends with the process. It does not start when
+  fewer than 16 loop slots remain. A final query checks for critical pressure within one thirty-second
+  of the account's own limit. The diagnosis also covers the second after observed recovery because
+  memory can return before IPC closes. A page list choice and keys sent to the page, including repeats,
+  protect the tab from sleep except Page Up, Page Down, Home, End, Left, Right, Escape, function keys,
+  modifiers, copy and select all. Ordinary clicks alone have no editable hit result and do not count.
+- All tabs share a network process. Its default curl pool allows 128 connections in all and six per host.
+  This leaves room for page loads alongside 64 waiting downloads. No connections are reserved.
+- The window bounds questions, pending downloads and titles separately. A common allowance for what the browser retains for a tab,
+  charged where the objects are kept, remains a plan. The paper screen can measure history and outstanding loads on request.
 
 ## 5. The window
 
@@ -361,7 +378,7 @@ Boosty uses C++ over Pouch to link the UI half of the engine. It draws text and 
 - A lost address or history request has bounded retries. Repeated losses or a page that stops responding while blocking the request
   can cause Boosty to end that page's process. A cancelled reload is dropped. An unresponsive page with no request to leave can stay
   with a notice. A page closing itself leaves the last tab open. The window preserves an edit and carries a pending
-  destination into the replacement tab. A user decision on `beforeunload` is planned for B-6e.
+  destination into the replacement tab. A `beforeunload` question lets the user choose to stay.
 - Each history step counts from the pending step. Back followed by Forward cancels the first step if it is still pending,
   it leads to another document and the running page is still at the selected entry (`WKPageIsStillAt`). Steps within a
   document go to the engine. If the entry disappears, Boosty still loads its address. The source is unknown,
@@ -376,9 +393,24 @@ Boosty uses C++ over Pouch to link the UI half of the engine. It draws text and 
   (operator vote 242). Without an engine the window displays instructions and sends nothing.
 - Notices cross the upper border of the page, which the page cannot draw across. Either the browser or a page can put
   words wholly inside the page area. The browser draws load errors and reports of an ended process there. A form
-  resubmission gets a notice. A certificate failure can take the page's place.
-- B-6e plans controls for `<select>`, context menus, find and dialogs (`alert`, `confirm`, `prompt`, login and form resubmission).
-  The plan puts browser prompts, including certificate refusals, across the border above the page within the same tile.
+  resubmission asks for confirmation. A certificate failure can take the page's place.
+- The window draws `<select>` lists, context menus, the finder and question boxes (`alert`, `confirm`, `prompt`, login,
+  leaving a page, forms and files). A question belongs to its tab. It sits below the address field or below an existing
+  notice. Each tab can hold eight download questions and four others, one visible at a time.
+  Answers wait for half a second of visibility.
+  Returning to an empty tab with a question gives the keys to the question. Ctrl+L still starts an address edit.
+  The pause starts again on leaving the address line unless the user clicked inside the box. A key or click counts
+  at the time the display reader received it. A clipboard wait cannot turn an earlier press into an answer.
+  The heading, warnings and buttons take space before the page's words. Buttons wrap onto another row.
+  A box returning to the front waits for paint before the pause begins. A change in its position or size
+  requires another paint and a fresh click pause.
+  Page-initiated form resubmissions and logins count toward the option to silence questions. While a
+  user navigation is pending the old page's silence cannot suppress a login for the new page. A file question
+  gets a notice when the queue is full. If the destination process dies during a leave question, the browser
+  selects a replacement using the same decision.
+  A browser menu waits half a second and a page list waits 300 ms. An early press restarts the pause.
+  Choosing with the opening press requires movement of more than four points along at least one axis.
+  A click beside a list can still operate the browser's controls. Over the page it only closes the list.
 - Only one browser can hold the persistent store. A second ordinary launch reports the conflict on the terminal and keeps
   website data for the session only. An explicitly private launch skips the lock.
 
@@ -386,18 +418,76 @@ The window handles its shortcuts before the page. Ctrl+L edits the address and F
 and Ctrl+W closes it. Ctrl+Tab goes forward and Ctrl+Shift+Tab goes back through the tabs. Ctrl+PageDown and Ctrl+PageUp
 keep their respective directions with Shift. Ctrl+1 through Ctrl+8 select by number and Ctrl+9 selects the last tab.
 Ctrl+R or F5 reloads, Alt+Left and Alt+Right step through history, and Ctrl with plus, minus or 0 changes or resets the size.
-In the field Escape dismisses the notice and ends editing. Outside it the window takes Escape only when `Tab::canStop`
-holds. Otherwise the page can receive it.
+Ctrl+F opens the finder. Ctrl+G and F3 repeat a search and Shift reverses it. Escape can end a drag, dismiss a menu,
+answer a question or close the finder. In the address field Escape dismisses the notice and ends editing. The window
+takes Escape to stop a load when `Tab::canStop` holds. Otherwise the page can receive it.
 
 ## 6. Clipboard, downloads, text
 
-**Plan for B-6e.** The current pasteboard is in browser memory and pages can read it without asking. The window has
-no Halcyon clipboard integration, download action or upload chooser yet.
-
-- Move to Halcyon's clipboard (corona's arc). A page would read only what the user pastes into it and write only after a click or key.
-- Have the network process write downloads in its own directory. The browser would move the finished file to the user's
-  destination or to a cleaned name in `$HOME/downloads`. A file served by a 9P server cannot cross a channel.
-- Have the browser open a chosen upload file and hand the page a copy.
+- The clipboard serves one browser window. A paste supplies the text for the user's action. A page process can copy for
+  five seconds after a user action. The editor and scripts apply the same origin check to pasted and
+  dropped HTML. An empty or oversized paste leaves selected text in browser fields intact.
+  A paste too large for the space after replacing the selection gives the same notice as an oversized line.
+  For a different or unknown origin only approved HTML elements and attributes survive. Forms, dialogs
+  and summaries keep their text in plain blocks so adjoining words stay separate. Labels and buttons
+  keep their words without the controls. Embedded pages and media are removed.
+  Web, mail and phone links, pictures, text formatting and table borders and padding can stay.
+  Font sizes use absolute keywords or lengths up to 72 CSS pixels. Vertical alignment and list markers
+  take keywords. The editor keeps its space marks and one paragraph mark at each marked end.
+  The bounds on vertical formatting leave horizontal overflow to the editor, even for an unbroken line.
+  Nested headings lose their heading
+  style. Pasted content loses fixed positioning and decoration thickness. The window accepts up to 1 MiB of cleaned text. Halcyon clipboard integration remains planned.
+- The browser asks before saving a download. The network process writes in a shared directory and the browser moves
+  the finished file to a free name in `$HOME/downloads`. Four files can wait for the current page and
+  four for earlier pages of the tab, with 64 in all. Curl normally ends a transfer after a minute below
+  one byte per second. A server wait spares a tab from sleep for 30 seconds if it began in front
+  or within 30 seconds of leaving the front. Saving a worker response keeps the tab awake while
+  its bytes arrive. A crash or sleep leaves pending files in place. When a page leaves for another,
+  the website with the most waits gives up its oldest unanswered request first. Ties go to the
+  group with the oldest wait. Without a website each visit counts separately. A late start counts
+  against the earlier limit and displaces nothing. Existing questions keep their places up to eight.
+  A background tab retains the last file notice, even after a visit too short to show it for half
+  a second. If a page closes itself the notice follows the requests or goes to the returning tab.
+  Files from earlier pages have their own question count. “No more of these” follows the waiting
+  files of that website or visit, even after a change of tab. A `data:` address has no site,
+  even when shortened.
+  A download cross takes a press after half a second continuously visible without a box, finder,
+  notice or list over it.
+  Closing a tab by hand ends its pending requests. If a page closes itself, its questions and waits move to
+  the opening tab. When that tab is gone, asleep, closing or full, the original tab keeps them without its page.
+- The chooser copies a positive reported length exactly, even if a log grows during the copy. A file
+  served with a reported size of zero is read until it ends.
+- When a load becomes a download, the network process supplies the save question's address and answer.
+  A service worker's answer uses the address requested of the worker. Encoded files, transfers with
+  Transfer-Encoding and worker answers show no promised length. All four writers finish their writes
+  and check close before handing the file over. A worker download uses a navigation preload only if
+  the response came from it. Losing the worker fails an unfinished download. A local failure
+  stops the worker and any final messages after cancellation are discarded. The engine remembers
+  the page at the download decision. Up to eight approvals per page process can await a start.
+  Approval can precede the page's network connection. The network retires unused approvals on
+  disconnect, or on process exit when no connection remains. A file that has already
+  started continues even while the browser is waiting for its first message.
+  A missing TLS shutdown can finish an HTTPS response only when
+  curl reports that specific reason and neither a length nor transfer coding frames the body.
+  Disk sync runs on the browser's file queue.
+- Boosty reports a file as saved after checking its length, flushing and closing it. When a copy is needed,
+  the browser writes a hidden file and gives it a free final name once complete. It holds a lock where
+  the server supports one. The sweep always requires a lock, so it leaves files on lockless servers alone.
+  After two seconds shutdown allows a separate cleanup thread another half second. The first copy
+  of the next run follows the downloads directory and checks its entries without following links for
+  unlocked, regular temporary files owned by the user that match Boosty's numeric naming pattern.
+  A temporary lock failure may have left another browser writing without a lock. The sweep skips
+  anything modified in the last ten minutes.
+  Files given to a page also wait for the copy to finish.
+- If a link opens a tab just for a file, the original tab gets the question if it is still awake. The empty tab closes
+  only while the original tab is still there. Boosty checks again before closing it. A page that has arrived, an address
+  being edited, a navigation command in that tab or input to its page keeps it open. If the empty tab is in front
+  when it closes, Boosty returns to the tab with the question. Closing it in the background leaves the current tab in front.
+- The file chooser copies a selected file into the shared directory. The page receives the copy's name. Saved form state
+  can restore only files chosen in that process. The engine passes the form's file permissions to the process receiving the load.
+  A redirect to a different address takes only its own body. When it sends no form, "Send again" is not repeated.
+  If saved file permission has been lost, the current tab tells its user why it skipped the submission.
+- Dragging stays inside the page. The window handles the pointer and the picture of the drag. Page data stays in the page process.
 
 ## 7. Proof
 
@@ -411,7 +501,7 @@ These are verification targets. The resource tests in item 3 depend on B-6d.
    byte against the shell, `/net`, a temporary file, isolation of the store, a network restart and the same confinement rules.
    The Linux tests use a user namespace and build the roots in the children (`LinuxStandIns.cpp`). The native spawn and the joined
    directories require the device checks.
-3. Under the proposed budgets, a page that exhausts memory or sends a thousand dialogs should end alone.
+3. Under the page budgets, a page that exhausts memory or sends a thousand dialogs should end alone.
    With the process allowance full and no cached process to release, the next process should put the oldest eligible background tab to sleep.
 4. TLS from the network in a tile, a wrong certificate refused with words, over the test server and one public site.
 5. The picture against the headless one: the page's rectangle in the tile is `WKPagePaint`'s, pixel for pixel.
@@ -419,7 +509,7 @@ These are verification targets. The resource tests in item 3 depend on B-6d.
 ## 8. Order of work
 
 The table gives the planned sequence. The window already supports multiple tabs and `docs/manual/25-boosty.md` is present.
-The process budgets, sleeping tabs and B-6e features remain planned.
+B-6d and B-6e are present for verification except for integration with the desktop clipboard and the remaining plans above.
 
 | Step | What | Needs |
 |---|---|---|
@@ -445,6 +535,6 @@ process alone (RssAnon), MB; the program's own file pages are shared by all thre
 | bbc.com/news | 123 + 4 shared | 13 | 17 | 14 |
 
 These figures cover the first complete picture. Later use while scrolling was not measured. The run for theguardian.com
-ended after 0.2 s at 7 MB, possibly at a refusal or a consent page, and is excluded. The proposed defaults pending a session
-measurement are 512 MB per page process (about four times the heaviest one) or a quarter of the user's allowance, whichever
-is less, and 24 live page processes. Under memory pressure a background page would sleep first.
+ended after 0.2 s at 7 MB, possibly at a refusal or a consent page, and is excluded. These measurements informed the
+512 MiB ceiling (about four times the heaviest page), the quarter-share rule and the 24-process target in section 4.
+A session measurement remains due.

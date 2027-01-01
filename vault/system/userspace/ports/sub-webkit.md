@@ -19,6 +19,8 @@ code:
   - usr/ports/webkit/patches/0012-thylacine-pagepaint-b5.patch
   - usr/ports/webkit/patches/0013-thylacine-confined-pages-b6.patch
   - usr/ports/webkit/patches/0014-thylacine-window-b6.patch
+  - usr/ports/webkit/patches/0015-thylacine-tabs-b6.patch
+  - usr/ports/webkit/patches/0016-thylacine-history-count-b6.patch
   - cmake/Toolchain-aarch64-pouch-cxx.cmake
   - cmake/Platform/Thylacine.cmake
   - usr/ports/webkit/sunspider-run.js
@@ -29,6 +31,7 @@ code:
   - tools/interactive/page-look.py
   - usr/ports/webkit/nogl/mknogl.py
   - usr/ports/webkit/tests/page.html
+  - usr/ports/webkit/tests/eats.html
   - usr/ports/webkit/tests/loop.html
   - usr/ports/webkit/tests/reach.html
   - usr/ports/webkit/tests/keep.html
@@ -47,7 +50,7 @@ hazards: []
 abis: []
 design: [docs/BROWSER-DESIGN.md, docs/BROWSER-IPC-DESIGN.md]
 created: 2026-09-21
-updated: 2026-12-31
+updated: 2027-01-01
 ---
 ## Purpose
 
@@ -501,7 +504,9 @@ that had fired and outlived the next one would end the process, `jsc` too.
 A loop takes 63 monitors at most (`maxDescriptorSources`), which with the wake pipe is a `poll()` of 64
 entries. The kernel takes more, but keeps only 64 without asking for memory, and the loop has no answer to
 `ENOMEM`: it would spin and call nobody. A connection's own loop has two. `tools/check-webkit-numbers.py`
-compares the number with `POLL_FEW_NFDS`.
+compares the number with `POLL_FEW_NFDS`. For the optional account monitors, patch 0015 adds
+`DescriptorMonitor::tryStart`. On the loop thread it declines when fewer than 16 of the 63 slots
+are free or the wake pipe cannot be opened. Mandatory sources still use `start` with its assertion.
 
 **WebKit's messages over hyphae (B-4, patch 0008, seventeen files).**
 `ConnectionThylacine.cpp` stands where `ConnectionUnix.cpp` stands elsewhere.
@@ -989,6 +994,9 @@ under `thylacine/`.
   It updates layout on the active root document, rechecks the document and view after callbacks and asks
   `LocalFrameView::checkAndDispatchDidReachVisuallyNonEmptyState` to apply the usual visibility and resource rules.
   Only the existing transition callback releases the page for display. `shows-stuck` checks both colour and typing.
+- *Connections across tabs* (patch 0015). The curl scheduler defaults to 128 connections in all and six per host so 64 pending downloads can share the network process with page loads. Netd has 256 conversation slots for the machine. The existing `WEBKIT_CURL_*` overrides still apply.
+  If `curl_multi_poll` fails, the scheduler waits 50 ms before driving curl again. A large poll can
+  be refused under memory pressure. The global limit does not give each page a separate allowance.
 - *Files and the network's process.* `NetworkConnectionToWebProcess::namesOnlyAllowedFiles` looks at the address of a request and at every file in its
   body: a `file:` address is never allowed, a file only when the browser passed it with the connection (`pathsForNetworkProcess`: what the user chose).
   `NetworkResourceLoader::startNetworkLoad` lets a load fail; a ping, a download and a load that becomes one are a `MESSAGE_CHECK`, which ends the process.
@@ -1012,8 +1020,138 @@ under `thylacine/`.
   without a home, nowhere (an empty path is no directory for its users). `lib/webkit` is made with mode 0700, because the files under
   it have the modes of any file; one that stands there already keeps its mode. It holds `lock`, `own` (what the browser itself opens and empties, `websql` at every start), `kept`
   (the network's: `isOfNetworkProcess` names its stores, and whatever it does not name is the browser's) and `tmp`. Cookies lie in `kept/data/cookies/cookies.db`
-  (`defaultCookieStorageFile`); a session without a file keeps them in memory. Fonts come through fontconfig from `/lib/font`. The
-  pasteboard is kept in memory by type; more than 4 Mi characters empty it, for a page's process writes unasked.
+  (`defaultCookieStorageFile`); a session without a file keeps them in memory. Fonts come through fontconfig from `/lib/font`.
+- *What a page may take* (patch 0015). Each page's process is born in a memory account of its own below the browser's (`ProcessLauncherThylacine`, `posix_spawnattr_setaccount_np`), which may hold 512 MB or a quarter of what
+  the user's programs may use together, whichever is less; without an account no page's process starts. `memoryFootprint()` is what that account has used, and `computeAvailableMemory()` its limit, so that WebKit's caches and the collector take their size from it.
+  `MemoryPressureHandler` gives back what it can at half and at three quarters of the limit (its own look, every 30 s) and whenever the kernel says that less than an eighth or a thirty-second is left (`MemoryAccount::watch`, a descriptor in the run loop); it rests at least 5 s,
+  and twenty times as long as the work took. After critical relief a fresh self query checks the page's
+  own use. If still at the limit, the page asks the UI process to terminate it. Both active and inactive
+  callbacks give `ExceededMemoryLimit`, the same reason as the launcher's crash check below.
+  T27 corrects a missing account incarnation. Every descriptor query used to fail with EINVAL,
+  silently stopping the launcher, process pressure handler and browser's watch. `MemoryAccount::Account`
+  pairs a descriptor with the incarnation returned by creation or by the read-only watch operation.
+  `stateOf` requires that pair. Only `state()` uses the self selector with zero incarnation. An empty
+  descriptor must never select self. A refused query reports errno before the monitor stops. A launcher's
+  final retry does not repeat the diagnostic. Stop each watch before closing its descriptor.
+  The user's watch schedules the window's room timer. It retains no tab across the notice. The timer
+  checks pressure again and chooses from the then-current tabs, excluding the front tab and shared processes.
+  When admitted, the launcher samples the page's account at launch and on control descriptor
+  readiness. The monitor borrows the descriptor and takes a weak reference to the launcher. It stops
+  on process shutdown, termination or invalidation, even when the page retains its launcher.
+  Optional admission needs 16 free sources before adding one, out of 63 plus the wake pipe.
+  A crash always gets a final query, including when there was no slot. Each successful query
+  acknowledges the change for its own descriptor.
+  A critical level counts only while this account itself has less than one thirty-second of its limit
+  left (`MemoryAccount::State::isAtItsLimit`, shared with the page's pressure handler). Pressure in a
+  parent account alone says nothing about a particular page.
+  `ProcessLauncher::wasShortOfMemory` reports `ExceededMemoryLimit` for a crash during that shortage
+  or less than a second after the observed transition out of it. A failed query ends a critical interval.
+  Later noncritical readings do not restart that second. The kernel can report memory release before
+  IPC closes. An unrelated crash in that second can be misclassified and an unobserved transition
+  can be missed. ACCOUNT_QUERY exposes one generation for changes in pressure, limits and refusals.
+  A separate refusal count would distinguish a refusal from a pressure cycle. Limits for the other three memory classes
+  await measurements on the device. An undo list holds 1000 steps. Whoever makes an account below its own can be read by no debugger from then on.
+- *A test counts what the browser keeps* (patch 0016, `WKPageCountRetained`). On request the UI thread walks the page's list, then its outstanding loads, with one set of object
+  identities for that call. The live children are in `WebBackForwardListFrameItem`. During a handoff the earlier tree in `m_before` has its children in `FrameState`.
+  Count fixed records and the used and reserved space of their vectors, including document strings, policy data, body elements and serialized state.
+  Both live items and pending navigations retain a visit. Count the protocol and host strings of its destination origin.
+  The port and the two visit decisions lie in the fixed record. Shared strings and script values count once.
+  File elements cost their paths. A substring costs its visible extent and header, and the sample reports how many such views it saw.
+  A second estimate sums entries in isolation, counting shared storage once per entry. The current entry and the two independent maxima include any earlier tree.
+  Loads add the requests, headers, bodies, redirects, frame and action data, substitute data and retained history of the navigation map and both page-held navigations,
+  plus the provisional request and URL. The estimate omits allocator overhead, hash tables, opaque attachments, caches and references held only by the window.
+  No sample survives the call in the engine. No limit is imposed. See [[sub-boosty]] for the paper screen's `count` step.
+- *Workers without a page.* Patch 0013 accounts for dedicated worker processes in the pool. Patch 0015 reads the
+  `for-workers` launch option to give each a quarter of a page's memory and excludes them from `WKContextCountPageProcesses`.
+- *The clipboard* (patch 0015, `PageClipboard`) is the browser's. A page's process reads what the browser gave it for one paste of its user, until it has handled that key or command, and nothing at any other time; it writes only within 5 s after
+  its user's own key, press or command (`WKPageUserActs`), 4 MB at most. How often others copy is not told (`changeCountFor` counts the process's own). Markup and a site's own data go along only when the text is still what a page of this browser copied last, and a site's own data to the same site only.
+  When copying a selection, the markup writer, the `user-select: none` cache and the search for
+  the first node beyond the selection all use the text iterator's parent rule. A child assigned
+  to a browser control's internal slot goes back to its DOM parent. A page's own slot remains
+  part of the composed walk. This keeps the closing tags paired with the opening tags and the
+  stopping point reachable even when the selection ends inside `details`.
+  On Thylacine the editor and script readers check the document's pasteboard origin for both paste and drop.
+  When it differs or the source is unknown, both call the same markup sanitizer before using HTML.
+  In both passes `cleanPasteFragment` calls `hasAttributes()` before reading `attributes()`.
+  A bare element can lack attribute storage. The walk still visits its children.
+  Both before layout and after visual serialization, keep only the listed HTML text, list, table,
+  image and link elements and their allowed attributes. Drop entire embedded, media, script, style,
+  template and selection subtrees. A removed HTML block wrapper such as a form, legend, summary or
+  dialog becomes a fresh div with no attributes. This preserves the line break between its contents
+  and the next words. Unwrap other elements such as labels in place, keeping their contents in order.
+  A nested heading becomes a bare div. A `big` wrapper loses its tags. The two exact class values
+  `Apple-interchange-newline` on br and `Apple-converted-space` on span let the editor recognize its
+  paragraph and space marks. Take out a newline at either end before layout and restore it once
+  after the second pass so that visual serialization cannot double it. No other class survives.
+  Before and after layout, font size must be an
+  absolute size keyword or an absolute length at most 72 CSS pixels. Vertical alignment takes keywords
+  only. This prevents relative sizes from multiplying inside a line of fixed height.
+  These vertical bounds leave horizontal overflow to the editor, including unbreakable text.
+  Only anchors can have href and only images can have src or srcset.
+  Check every picture candidate. Keep web, mail and phone links and image data for pictures.
+  Reparse the visual serializer's output in the staging document. Keep only parsed text, colour,
+  alignment, list and white-space properties, plus table borders and padding. List markers must be
+  keywords. Decoration thickness is excluded. Plain serialization avoids another style merge.
+  A matching pasteboard origin keeps its ordinary markup.
+  `navigator.clipboard.readText()` and `execCommand('paste')` stay refused. The files that GTK and WPE share for it replace the empty ones of the smaller ports; no message carries a file's name.
+- *Files that come and go* (patch 0015). A load that becomes a file is handed to the network's process by the page's, which waits until that is written (`WebFrame::convertMainResourceLoadToDownload`): the browser ends a page's process that has nothing left to load. A download is asked of the client first (`WKDownloadSetTaker`); the network's process writes it into the one directory that it shares with the browser. A file for a page is copied there by the client (`WKFilesCopyDirectory`), and the page gets the
+  copy's name as the network's process has it. A page's process keeps the paths that were chosen in it (`pathsGivenToThisProcess` in `FileInputType.cpp`) and takes no other out of the saved words of a form: the network's process ends whoever names a file
+  that it was not given, and a page would end again at each reload.
+  On either navigation policy path `DownloadProxy` remembers the deciding page weakly, the
+  main-frame commit count and the committed URL. The callback page can differ from the originating
+  page. `WKDownloadIsFromCurrentPage` also returns the old visit number, local to the deciding proxy.
+  `WKDownloadCopyPageURL` supplies the old address even after a later commit.
+  A receiving web process may have eight authorizations awaiting start. The ninth is ignored before
+  a proxy is created. The start callback frees the slot. Count commits using the UI frame tree.
+  Only the network can tell whether a conversion preceded the close of the page's connection.
+  At close it retires each unused permission with `DownloadManager::didNotStart`, a cancellation
+  sent to the waiting proxy. The same applies to a start without a session, loader or response
+  handler. Check the request before consuming the permission. A page may connect after approval.
+  With pending starts, the UI sends `RetireUnusedDownloadPermissions` on the same connection as
+  its grants at process shutdown. This retires grants received after disconnect or without any
+  page connection. If the connection is still open, its eventual close handles them instead.
+  A start in flight survives the end of the page process, including a provisional one.
+  On Thylacine, the network loader takes the request and response for a conversion from its own state.
+  A stored response starts a new download using the last cache lookup request, including redirects
+  but before adding validation headers. A 304 may leave a finished network load without a response handler.
+  Check for a waiting cache entry after the worker path and before transferring a live load.
+  A worker's current request supplies the address even after a redirect. The worker cannot choose the saved byte count.
+  Only a response taken from the navigation preload uses its bytes. Cancel any unused preload before
+  converting the worker's own stream. If the worker vanishes, its download fails on the file queue
+  behind any earlier completion. A worker that still knows only the fetch can close while the browser
+  asks for a destination. The network process forwards that close to the registered download too.
+  Detach the receiver immediately so a late answer cannot open a new file. User cancellation is silent.
+  A failed writer stops the worker before detaching. The worker cannot report a local disk error.
+  Live receivers use the file queue. The connection discards late download messages after detachment.
+  The taker's `comes` callback identifies a worker response from the network process.
+  Curl excuses only a receive error on HTTPS with HTTP/1.0 or HTTP/1.1, no length or transfer
+  coding and a diagnostic containing `missing close_notify`, `unexpected eof while reading` or
+  `Connection closed abruptly`. A partial file or an unknown diagnostic fails the transfer.
+  Curl, Blob, data URL and service worker downloads use `FileHandle::writeAll` and `closeChecked` before reporting completion.
+  A short write continues with the remaining bytes. The first file error survives cleanup. The worker passes its
+  error number back to the main loop, where the request lives. The browser checks the unencoded length when supplied
+  and the reported byte count otherwise. Transfer coding, content encoding and worker answers suppress the length.
+  Disk sync runs on the browser file queue before rename so the network loop stays available to other tabs.
+- *A form takes its files along* (patch 0015). The page of another website has a process of its own, which the user gave nothing. `WebPageProxy::letNameFilesOf` lets whoever gets the
+  load name the files in its body: the same process before the answer to its question, another one before its load, and in both cases the load waits until the network's process has heard
+  it. The process that asks must have been given each of them (`decidePolicyForNavigationAction`, a `MESSAGE_CHECK`). `m_filesOfForms` remembers which file went to which site from
+  this page, the last thousand. Count up to 1000 names per body including duplicates, then use a set for
+  exact path comparisons. A new tab receives these paths before the page asks about the load.
+  `mayNameAgain` checks the outstanding browser navigation, entry address, main frame body and site/file
+  record. `filesToGive` checks the selected process before use and again on a deferred process swap.
+  Only that site's process or a fresh one chosen for it may receive renewed grants. Only the entry address
+  adds its saved files. Redirects elsewhere take just their request body. Bodyless redirects after consent
+  lose the resubmission question. For missing names, search the entry told to this process for one saved
+  frame at this address with all those names. This permits refusal without terminating a page whose frames
+  moved. It gives no rights. The main frame renewal checks still apply. Unaccounted names remain bad messages.
+  `WKPageSetFormRefusedCallback` reports a refusal at the sender, the receiver or a deferred swap.
+- *Leaving a page* (patch 0015). After the user's answer, check that the destination process still exists.
+  If it died during the question, repeat process selection with the same navigation and policies. Give the
+  original completion to the pool once. A second failure ends the load without asking again.
+- *Dragging* (patch 0015, `PageDrag`, `WKPageDragThylacine.h`). The page's process keeps what is dragged (`WebPage::keepDragged`) and hears only places (`DragInPage`): one at a time, and after its answer the last one. An element is told first
+  that the drag has entered it and says only at the next event whether it takes anything, so the browser asks again every 150 ms while the pointer rests over the page (`PageDrag::askAgain`). The browser gets a picture of at most a million points, with four bytes for each (the page's process says how many, and whoever paints it reads four), and
+  whether the page would take it. The hotspot is clamped inside the picture, or (0, 0) without one. A drop asks the page once more whether somebody takes it at that place, twice when the place has only just been entered, and only then drops (`WebPage::dragInPage`); a link that is dropped loads nothing. Whoever began it hears the end of it in every case (`dragEnded`).
+- *A `<select>`* is the client's list (`WebPopupMenuProxyThylacine`, `WKPageSetListClient`); without a client the page hears "none" at once. *Words in a page*: `WKPageFindWords` counts the place of the selected one anew from the page, where upstream's index counts steps.
 - *One browser of a user keeps data at a time.* A database file cannot be shared by two processes here: its log's index would be a shared
   map of a file. `isOursToKeep` (`WebsiteDataStoreThylacine.cpp`) takes `lib/webkit/lock` with `flock`, and the browser's process holds it until it
   ends, however it ends. A second one is refused, keeps nothing, as without a home, and says so in one line. `SQLiteDatabase::open` asks for
@@ -1080,7 +1218,8 @@ picture, and with `#moves` the same page has to live through sixty frames of eve
 A page that goes on after it was loaded ends its title with `...` for as long as it does, and `pagepaint` paints it after that. It asks
 the page itself for the title (`document.title`): the browser is told a new title in a message of its own, which may come after the one that
 the page was loaded. `tests/loop.html` puts the time of a loop into its title: with
-the compilers on it must take at most half of what `JSC_useJIT=0` takes, and both sums must be right. `tests/keep.html`
+the compilers on it must take at most half of what `JSC_useJIT=0` takes, and both sums must be right. `tests/eats.html` takes 16 MB after 16 MB
+and is for the window's scenario, `ls-halcyon-session-boosty`. `tests/keep.html`
 comes over HTTP from the device's own `httpd`, with `pagepaint --keep` (the default data store in the place of one in memory): the
 first load leaves a word in a cookie, local storage, a database and a script's cache, and 100 KiB in the last two, which keep that
 much in files of their own, an answer in the disk's cache and a service worker whose script is larger than a page of memory; the second, a
@@ -1296,16 +1435,11 @@ B-2e2's kernel sync. B-2e3 also fixed the `ref.cast` that dropped its null
 check with no fault handler and the exit stubs that crashed on a full pool
 (both OPEN-BUGS 2026-10-13).
 
-A file that a page sends must be named where the network's process has a name for it, so a file dialog has to copy the chosen file under the stores first (B-6e);
-`File.lastModified` is unknown to a page's process; and a local file that the engine cannot show must not become a download, which the network's process would answer with
-that page's end. One slow file server holds up all local pages, for one thread reads them. Pages see the
-fonts of `/lib/font` alone, not those in a user's own directory. `WebPasteboardProxyThylacine` answers any
-page's process that asks, so one that was taken over reads what the user copied in another page: a read has to follow a paste of the user's.
+`File.lastModified` is unknown to a page's process. One slow file server holds up all local pages, for one thread reads them. Pages see the
+fonts of `/lib/font` alone, not those in a user's own directory.
 
-Nothing tells the engine that memory runs short. The port takes WTF's generic files, so `memoryFootprint()` is 0 and
-`MemoryPressureHandler` never fires; GTK and WPE free their caches near a limit and end a page above it. Here a page's
-process grows until the kernel refuses it a page (I-32) and ends by itself: contained, but with nothing given back first.
-A cure needs the process's own page count.
+The reason `ExceededMemoryLimit` is a guess at one end: a process that crashes for another cause after its account came near the limit is called short of memory too, for the account has no word for "refused" alone.
+Only allocated memory has a limit of a page's own; what servers and the kernel keep for it counts at the user's.
 
 A browser that is killed leaves its temporary directory. Beside a store that is `tmp` in it, and the next browser that holds the store empties it. A browser
 that keeps nothing has `/tmp/WebKit-XXXXXX` (mode 0700, on the disk) and holds the lock `lock` in it; the next one that keeps nothing deletes every such directory
