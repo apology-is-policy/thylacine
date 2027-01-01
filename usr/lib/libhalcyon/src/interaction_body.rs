@@ -655,6 +655,27 @@ mod tests {
             Request::Unbind { scope: S },
         ]
     }
+    fn replies() -> [Response<'static>; 10] {
+        [
+            Response::Hello { session: 1 },
+            Response::Bound { controller: 2 },
+            Response::Mode,
+            Response::Clipboard {
+                transfer: 6,
+                generation: 0,
+                length: 3,
+            },
+            Response::Read {
+                offset: 7,
+                data: b"abc",
+            },
+            Response::Begun { transfer: 6 },
+            Response::Written { count: 3 },
+            Response::Committed { generation: 1 },
+            Response::Cancelled,
+            Response::Unbound,
+        ]
+    }
     #[test]
     fn every_body_roundtrips_and_refuses_truncation_trailing_or_wrong_direction() {
         for q in requests() {
@@ -681,26 +702,7 @@ mod tests {
     }
     #[test]
     fn successful_responses_are_bound_to_the_exact_operation_and_request() {
-        let replies = [
-            Response::Hello { session: 1 },
-            Response::Bound { controller: 2 },
-            Response::Mode,
-            Response::Clipboard {
-                transfer: 6,
-                generation: 0,
-                length: 3,
-            },
-            Response::Read {
-                offset: 7,
-                data: b"abc",
-            },
-            Response::Begun { transfer: 6 },
-            Response::Written { count: 3 },
-            Response::Committed { generation: 1 },
-            Response::Cancelled,
-            Response::Unbound,
-        ];
-        for (q, r) in requests().into_iter().zip(replies) {
+        for (q, r) in requests().into_iter().zip(replies()) {
             let operation = wire::frame(&q.encode(9).unwrap()).unwrap().0.operation;
             let bytes = r.encode(9).unwrap();
             assert_eq!(Response::decode(&bytes, operation, 9), Ok(r));
@@ -718,28 +720,96 @@ mod tests {
             }
         }
     }
+    /// `bytes` with `value` written at `at`, and with the length they have.
+    fn with(bytes: &[u8], at: usize, value: &[u8]) -> Vec<u8> {
+        let mut b = bytes.to_vec();
+        if at == b.len() {
+            b.extend_from_slice(value);
+        } else {
+            b[at..at + value.len()].copy_from_slice(value);
+        }
+        let n = b.len() as u32;
+        b[8..12].copy_from_slice(&n.to_le_bytes());
+        b
+    }
+    #[test]
+    fn a_reply_with_a_byte_too_many_or_a_field_out_of_bounds_is_none() {
+        for (q, r) in requests().into_iter().zip(replies()) {
+            let operation = wire::frame(&q.encode(9).unwrap()).unwrap().0.operation;
+            let good = r.encode(9).unwrap();
+            let read = |at, value: &[u8]| Response::decode(&with(&good, at, value), operation, 9).err();
+            assert_eq!(read(good.len(), &[0]), Some(Error::Malformed), "{r:?}: one byte more");
+            let zero = &[0; 8][..];
+            let large = &(wire::MAX_TEXT as u32 + 1).to_le_bytes()[..];
+            match r {
+                Response::Hello { .. } => {
+                    assert_eq!(read(24, zero), Some(Error::Malformed), "no session");
+                    // Whatever limit the other side has that is not ours.
+                    for at in (32..54).chain(56..64) {
+                        let other = [good[at] ^ 1];
+                        assert_eq!(read(at, &other), Some(Error::Unsupported), "byte {at}");
+                    }
+                    for at in 54..56 {
+                        assert_eq!(read(at, &[1]), Some(Error::Malformed), "byte {at}");
+                    }
+                }
+                Response::Clipboard { .. } => {
+                    assert_eq!(read(24, zero), Some(Error::Malformed), "no transfer");
+                    assert_eq!(read(40, large), Some(Error::TooLarge));
+                    for at in 44..48 {
+                        assert_eq!(read(at, &[1]), Some(Error::Malformed), "byte {at}");
+                    }
+                }
+                Response::Read { .. } => assert_eq!(read(24, large), Some(Error::TooLarge)),
+                Response::Written { .. } => {
+                    assert_eq!(read(24, &[0; 4]), Some(Error::Malformed), "nothing written");
+                    let more = (wire::MAX_CHUNK as u32 + 1).to_le_bytes();
+                    assert_eq!(read(24, &more), Some(Error::TooLarge));
+                    for at in 28..32 {
+                        assert_eq!(read(at, &[1]), Some(Error::Malformed), "byte {at}");
+                    }
+                }
+                Response::Bound { .. } | Response::Begun { .. } | Response::Committed { .. } => {
+                    assert_eq!(read(24, zero), Some(Error::Malformed), "{r:?} of nothing");
+                }
+                Response::Mode | Response::Cancelled | Response::Unbound => {}
+            }
+        }
+    }
+    #[test]
+    fn a_chunk_and_a_label_have_their_limit_in_both_directions() {
+        let text = [b'x'; wire::MAX_CHUNK + 1];
+        let most = wire::MAX_CHUNK;
+        let over = (most as u32 + 1).to_le_bytes();
+        let write = |n| Request::Write { transfer: 6, offset: 7, data: &text[..n] };
+        let read = |count| Request::Read { transfer: 6, offset: 7, count };
+        let reply = |n| Response::Read { offset: 7, data: &text[..n] };
+        assert_eq!(write(most + 1).encode(9), Err(Error::TooLarge));
+        assert_eq!(read(most as u32 + 1).encode(9), Err(Error::TooLarge));
+        assert_eq!(reply(most + 1).encode(9), Err(Error::TooLarge));
+        let b = write(most).encode(9).unwrap();
+        assert_eq!(Request::decode(&b), Ok((9, write(most))));
+        let b = with(&with(&b, b.len(), b"x"), 36, &over);
+        assert_eq!(Request::decode(&b), Err(Error::TooLarge));
+        let b = read(most as u32).encode(9).unwrap();
+        assert_eq!(Request::decode(&b), Ok((9, read(most as u32))));
+        assert_eq!(Request::decode(&with(&b, 36, &over)), Err(Error::TooLarge));
+        let b = reply(most).encode(9).unwrap();
+        assert_eq!(Response::decode(&b, Operation::ReadClipboard, 9), Ok(reply(most)));
+        let b = with(&with(&b, b.len(), b"x"), 28, &over);
+        assert_eq!(Response::decode(&b, Operation::ReadClipboard, 9), Err(Error::TooLarge));
+
+        let name = core::str::from_utf8(&text[..wire::MAX_LABEL + 1]).unwrap();
+        let mode = |label| Request::Mode { scope: S, sequence: 5, mode: Mode::Insert, readonly: false, label };
+        assert_eq!(mode(name).encode(9), Err(Error::TooLarge));
+        let b = mode(&name[1..]).encode(9).unwrap();
+        assert_eq!(Request::decode(&b), Ok((9, mode(&name[1..]))));
+        let b = with(&with(&b, b.len(), b"x"), 68, &(name.len() as u32).to_le_bytes());
+        assert_eq!(Request::decode(&b), Err(Error::TooLarge));
+    }
     #[test]
     fn independent_c_rust_wire_fixtures() {
         let fixtures = include_str!("../fixtures/interaction-v1.hex");
-        let replies = [
-            Response::Hello { session: 1 },
-            Response::Bound { controller: 2 },
-            Response::Mode,
-            Response::Clipboard {
-                transfer: 6,
-                generation: 0,
-                length: 3,
-            },
-            Response::Read {
-                offset: 7,
-                data: b"abc",
-            },
-            Response::Begun { transfer: 6 },
-            Response::Written { count: 3 },
-            Response::Committed { generation: 1 },
-            Response::Cancelled,
-            Response::Unbound,
-        ];
         assert_eq!(fixtures.lines().count(), 20);
         for (i, line) in fixtures.lines().enumerate() {
             let (name, hex) = line.split_once(' ').unwrap();
@@ -752,7 +822,7 @@ mod tests {
             let actual = if i < 10 {
                 requests()[operation].encode(9)
             } else {
-                replies[operation].encode(9)
+                replies()[operation].encode(9)
             }
             .unwrap();
             assert_eq!(actual, expected, "{}", name);

@@ -17,9 +17,9 @@
 (*   (I-9) is proven by scheduler.tla (WaitOnCond / WakeAll atomic;        *)
 (*   BuggyCheck + BuggySleep counterexample). `tsleep` adds a THIRD wake    *)
 (*   source — the deadline, delivered off the periodic scheduler tick      *)
-(*   (`sched_tick`) which expires the head of its CPU's timer base. Three  *)
-(*   actors now                                                            *)
-(*   race for one single-waiter Rendez:                                     *)
+(*   (`sched_tick`) which expires the head of its CPU's timer base, or, on *)
+(*   a base whose CPU lets a deadline pass, by whichever CPU is awake.     *)
+(*   Three actors now race for one single-waiter Rendez:                    *)
 (*                                                                         *)
 (*     - `wakeup(r)`            — the producer woke the waiter;            *)
 (*     - the `sched_tick` scan  — the deadline expired;                    *)
@@ -126,6 +126,13 @@
 (*   takes the Rendez lock and unlinks; TickFire, which re-checks, wakes   *)
 (*   and releases. Lock order, wait_lock -> base -> rendez -> CpuSched,    *)
 (*   excludes AB-BA at the impl level (audit + code review).               *)
+(*   A wake readies the thread behind its last step, with no lock of these *)
+(*   held. That is no step here: "woken" lasts as long as it likes.        *)
+(*                                                                         *)
+(*   The tick is that of any CPU: no step says whose. The base's own CPU   *)
+(*   waits for the Rendez lock, another one does not, and lets go of the   *)
+(*   base with the entry where it was (TickLetGo). It may, always: whether *)
+(*   the lock is free is not modelled.                                     *)
 (*                                                                         *)
 (*   Monotonic time. `deadline_passed` is write-once FALSE -> TRUE; the    *)
 (*   architectural counter never runs backward.                            *)
@@ -319,7 +326,8 @@ Wakeup ==
 (* The tick, on an expired entry. TickPick takes the base lock and reads   *)
 (* the entry's Rendez; TickLock takes that Rendez's lock and unlinks;      *)
 (* TickFire re-checks, wakes if the thread is still the Rendez's sleeping  *)
-(* waiter, and drops both. So TickFire has two outcomes: a timeout, and,   *)
+(* waiter, and drops the Rendez lock: the base's is gone since the unlink. *)
+(* So TickFire has two outcomes: a timeout, and,                           *)
 (* on a stale entry, nothing.                                              *)
 (*                                                                         *)
 (* The base lock excludes the owner while its mark is set, and the owner   *)
@@ -341,6 +349,12 @@ TickLock ==
     /\ tick'         = "rlock"
     /\ on_timerlist' = FALSE
     /\ UNCHANGED <<pc, cond, r_waiter, rb, timedout_flag, deadline_passed,
+                   n_sleep, n_wake>>
+
+TickLetGo ==
+    /\ tick = "base"
+    /\ tick' = "idle"
+    /\ UNCHANGED <<pc, cond, r_waiter, on_timerlist, rb, timedout_flag, deadline_passed,
                    n_sleep, n_wake>>
 
 TickFire ==
@@ -394,6 +408,7 @@ Next ==
     \/ Wakeup
     \/ TickPick
     \/ TickLock
+    \/ TickLetGo
     \/ TickFire
     \/ OwnerLeave
     \/ ClearFirst
@@ -461,8 +476,11 @@ Invariants ==
 (* the condition. It is the deadline that carries progress:                *)
 (*                                                                         *)
 (*   WF(AdvanceTime) — monotonic time always advances to the deadline.     *)
-(*   WF(TickPick, TickLock, TickFire) — the periodic tick always eventually *)
-(*                     fires once the deadline is reached.                  *)
+(*   WF(TickPick, TickFire) — the periodic tick always eventually fires    *)
+(*                     once the deadline is reached.                        *)
+(*   SF(TickLock)    — and gets the Rendez lock in the end, though a CPU   *)
+(*                     that does not wait for it may let go of the entry,  *)
+(*                     as often as it likes.                               *)
 (*   WF(OwnerLeave)  — a woken waiter is eventually scheduled.             *)
 (*   WF(Commit)      — and re-evaluates.                                   *)
 (*                                                                         *)
@@ -479,7 +497,7 @@ Liveness ==
     /\ WF_vars(Commit)
     /\ WF_vars(AdvanceTime)
     /\ WF_vars(TickPick)
-    /\ WF_vars(TickLock)
+    /\ SF_vars(TickLock)
     /\ WF_vars(TickFire)
     /\ WF_vars(OwnerLeave)
 

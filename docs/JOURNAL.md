@@ -23,6 +23,36 @@ needed the operator.
 
 ---
 
+## 2027-01-01 -- leda and Astra: the uConsole writes to its card, and the card is right
+
+**What happened.** The uConsole started once from our 64 GB card, from RAM, read the old bytes for half a minute, was given leave, and wrote 104 listed places into the card's third partition. All were answered and read back right, and no request was repeated. Then it was without power, and the Mac read every byte of the card: the whole list is there, and nothing else has changed. It is the first time that Thylacine has written to a disk of a real machine, and not of a guest.
+
+**Evidence.** Main 66335ac13 over Stratum 67f83068, plan 2d2393f846e2. On the film: 100,000,632 Hz measured, 500 MHz as the firmware's highest rate (never asked before), 50,000 kHz at the most over four lines, the old bytes 39 times in 30 s, 67 s from the first text to the last line. On the Mac: of 974,496 pieces of 64 KiB the 103 that the list touches are others, by the judge and by a second comparison with its own code; the picture from before, given twice, is judged bad. The film and the pictures stay on the Mac.
+
+**What the last checks still found, all in the scripts that prepare and read the card on the Mac.** They lie outside of this repository, and none of it was reached on a real card.
+
+- *A stop that still wrote (Astra).* A pressed key, or the end of the program that refuses the mount, during the question whether the card is mounted, let the next piece go out all the same: the empty table, or at the end the one that starts. Both are looked at right before each piece now. My own test had a case for the second one, and it wanted the card to be written to the end: the gap stood there as wanted behaviour.
+- *A plan that was read twice (Astra).* Its digest was checked, and then the file was opened once more to ask whether the start writes. A plan that changed in between would have been written without a picture from before. Digest, pieces and that answer come from one reading now.
+- *A disk without a name.* A disk that is only coming has no name for a moment. Round 73 had me take that for a question that failed, so that the wait for a person goes on. There are two such waits, and I had cured one. The full rehearsal ran three times over, and the third one put its card in at just that moment.
+
+**Smaller.** The host test of the MSI parser left 60 files and more in the repository. It was also green with no `dtc` at all, from the blobs of an earlier run; it has a temporary folder now (S29-849L).
+
+**The operator's decisions.** Yes to preparing the card, and yes to one start with the clock and the 3.3 V assumed and not measured, with the risk to the card and to the slot told (votes 67 and 68). Both are used up.
+
+**What is open.** The voltage and the card's own clock, which nobody has measured; a cut in the middle of a write; a file system. Before a pool lives on this card the unit should be able to switch itself off in order, and nobody can type on it yet.
+
+---
+
+## 2027-01-01 -- aux: how small a machine may be, and a check that read too much
+
+**The question.** What does the disk's file server do at the end of memory? To see it soon, a guest got 768 MiB in place of 2 GiB, and the test image did not start: its own kernel suite was red. Two tests took a large machine for granted.
+
+**What was wrong, and what was not.** I first wrote down that Thylacine does not start below 1 GiB. That is true of the test image alone. The image for people has neither the kernel's tests nor the start's checks, and with 512 MiB it came up to its first login, Halcyon and the network. Only Go's first build wants more there, and is ended.
+
+**The cure.** The two tests ask about the machine they run on. A large charge has to be granted exactly when the pool has it, and refused whole when not. Run on GitHub at 512, 640, 768, 1024 and 2048 MiB, with a planted fault beside it. In guests: 768 MiB starts, takes a login and works. At 512 MiB the suite is green, and then joey's check of two overlapping logins stops the test image, because its two sessions set 192 MiB aside together. That premise stays as it is.
+
+**The other one.** The check of the test levers read what cargo says on stderr as if it were cargo's list. It went red whenever another build held cargo's lock, which on a machine with several agents is often. A cargo that speaks first shows it every time.
+
 ## 2027-01-01 -- Main and Nova: the fault behind the last line
 
 The network's process of Boosty could end with a fault after its work was done. Two patches take away the cause (0017) and a file that nobody read (0018).
@@ -309,6 +339,32 @@ What is left open, and tracked: a step through a union reads the table twice, so
 - *The first cure for the base left a walk under the mount* when a peer took the union apart at the wrong moment. Reading it did not show that. 213 wrong answers in 97,000 moments on the host did.
 - *A step of a new test in front of the control that needed the mounts before it.* One red, and the test's own.
 
+## 2026-12-31 -- corona: 136 KiB at rest that nobody had lost (S29-842)
+
+**What was red.** `ls-halcyon-footprint` on the Mac, over the two terminal branches joined with main
+46904bb62: "30 rounds left 136 KiB more on the session's account at rest". The bound is 64.
+
+**What it was not.** Growth. Each round came to rest at one of two levels, 26,900 or 27,036 KiB,
+and the very first warm-up was at the upper one. The first five rounds that count were all at the lower and the
+last five all at the upper. Nor had the new main brought it: the runs on the Pi of the
+night before had the same steps, of 64, 72, 136 and 200 KiB, where no bound was passed by luck.
+
+**How it was found.** By a build that said, each round, the pages of every program and what
+halcyond's heap held. Between a round at the lower level and one at the upper every program had the
+same pages, to the page, but for halcyond: 34 more. Those were 32 pages of its heap, one page
+table and one node of the map that came with them where the heap crosses 2 MiB. And the free room inside that heap had grown by the
+same 128 KiB. A small block, a text of the status bar or a node of a table, had been put
+behind a terminal's 64 KiB buffer while that lived, and lived on. A trim gives back only what is
+behind the last block.
+
+**What changed.** The scenario, not the bound. `thyla-heap` can say how much of it no block has
+(`unused`, a walk over the chunks, for measurements), halcyond says it at rest in the test build, and the
+scenario holds what the session has without that. The 35 readings lie within 23 KiB of one another
+then, so the check sees less than before go by: 3 KiB lost each round is red, in a rehearsal over
+the run's own transcript. The free room has a bound of its own.
+
+**Not changed:** that about 1 MiB of halcyond's 2 MiB of small blocks is free room at rest, and paid for.
+
 ---
 
 ## 2026-12-31 -- Leda: the real board reads its card, and our server spoils the verdict
@@ -377,6 +433,325 @@ On the Mac, on 90c1ba12e (main 6d5aba3b8 merged in), 13:07Z to 13:40Z: the kerne
 **A rule needs its test to have no exceptions.** The fourth review, BBBBB, ran nora's rows and edits against models of its own, over a million cases, and found them right. The names were not: the function for usage errors still drew them, and the test that reads every tool's source had been told to pass over that very file. The test has no such list any more. A count of the error lines in all other programs then found httpd, which logged the path of a request as the client had sent it: whoever could connect could drive the terminal of whoever served.
 
 **A comment that says "rare" is an open bug.** One finding was about two cursors at one place in nora. Its cure led to the lines above it, where a comment said that a Backspace at the start of a line does not move the other cursors, "rare in a multi-insert". It sent the next letter into the wrong line. The arithmetic for each kind of edit is gone, and one displacement is carried from cursor to cursor.
+
+## 2026-12-31 -- corona: a CPU that does not come
+
+**Why.** In one start of the joined kernel on the Mac four computing threads took 146 ms;
+in sixteen others they took 38 to 43. That kernel holds two changes to what an idle CPU
+does, so the one start had to be explained (S29-834).
+
+**It was the host.** The kernel before both changes does it too. A hundred rounds behind a
+rest gave main a median of 93 ms and a worst of 299, the joined kernel 105 and 400. In the
+slowest stretches macOS's own account has as little as 15 % of the guest's time on fast
+cores and up to 1.4 of its threads waiting for one. In the start in question another tree's
+test programs were compiled and run beside it, in the same seconds.
+
+**What the search found all the same.** A virtual CPU that its host does not run takes no
+interrupt and has no tick, and it held up work that others could have done, in two ways
+(TICKLESS-IDLE 9.12). A thread in its queue was known to nobody who could act, and an idle
+CPU's look, which found it within 4 ms, comes up to 32 times later now: a running CPU's
+tick asks about its peers' queues too, and the CPU that it tells is another one each time.
+And a sleeper that slept on such a CPU stayed there, late at every wake. The CPU gave it to
+an idle peer and stole it back before that one had come (main: 235 of 248 late wakes), or
+kept it at once (the joined kernel: 389 of 390). A CPU that comes late for a deadline now
+gives the thread away and takes nothing until its next look.
+
+**Wrong turns.** A prediction was noted as held after half of its runs; the other half
+broke it. Then rounds were counted, 1 of 60 on main against 12 of 60, and called a
+difference; main's next run had 6 of 30. The runs differ more among themselves than the
+kernels do. A trace settled it, one run of each kernel: who served the deadline, where the
+thread was placed, who ran it. And the cure's first form was red in its own test, rightly:
+it gave the thread away and did not stop the giver from taking it back.
+
+**Measured** on the Pi, main 1e9dd67b1 beside this branch, a thread that sleeps 1 ms beside
+one or two computing ones. With one guest CPU held at 0.4 % of a core, rounds with ten
+or more of a thousand wakes over 20 ms late: main 12 of 120, the branch before the second
+cure 14 of 60, with it none of 90. Beside four busy loops, which is what a used machine
+looks like, the 99th percentile is 0.04 and 0.13 ms instead of 11.3 and 14.0 (four runs of
+main, three of the branch, all alike). That is the first idle change's work: a thread that
+stays where it woke does not wait for the host to run another CPU.
+
+**A review, and what it found in the cure** (0 P0, 0 P1, one P2, five P3). A CPU that came late
+took nothing from anybody, a busy peer's backlog included, which it had not given away
+(S29-836). And with one CPU idle, and that one deaf, nobody was left to be told: it was
+given each wake and kept it (S29-837, on main too). A busy CPU takes such a thread
+itself now, when each other idle one was told, and who does not come counts as idle no
+longer. That made a second writer for a mark which only its own CPU had written, and
+writing this down showed what was wrong with it: the mark was cleared behind the
+thread, so a taker that its host stops between the two could clear it on a CPU asleep
+(S29-838). Both write it under the queue's lock now.
+
+**A second review, over what came behind the first** (0 P0, 0 P1, one P2, six P3; S29-840). With
+more late sleepers than idle CPUs the rest stayed on the late one, at every wake. A
+CPU took its sleeper back from a peer that had come and not looked yet. The looks of a
+tick at its peers outlived what they had seen. And the lock was not enough for the mark:
+the interrupt that wakes its CPU is sent by whoever placed the thread, behind that lock, so
+the taker sends one of its own now. The older model could not say so, and gave the case
+back to a small one of its own (`sched_mark.tla`).
+
+**What a second thread showed.** The model of the busy CPU's word had one thread that
+waits. The cure for two late queues was written, and then the model got a second thread to
+go with it. It refuted the kernel, and not the cure: the CPU counted how many it had told.
+One of those can get the second thread and be late itself, and its telling then stood for
+a CPU that nobody had told. Neither review had it, and no test. The kernel keeps names now.
+
+**A third review, and a form without a memory** (0 P0, 0 P1, two P2, four P3; S29-841). The busy
+CPU's last resort needed as many ticks in a row as there are CPUs, and one that its own
+host stops now and then never gets them. A late CPU put sleeper behind sleeper on a deaf
+one, look after look. That made three rounds with one kind of finding: what one CPU
+remembers of the others outlives what it is about. Each cure had been one more thing to
+remember, or one more rule for when to forget. So none of it was patched. Now a CPU's
+record says itself when it was first called since it marked itself idle, and when it last
+ran. Whoever looks reads an age and keeps nothing. That took out five fields, the second
+writer of the idle mark, an interrupt sent under a lock and a model, with every rule about
+forgetting. The question that is left is small: a note of a call must not outlive its
+interrupt (`sched_call.tla`).
+
+**A fourth review, of that form** (0 P0, 0 P1, one P2, six P3). The P2 was in the small question
+that was left: where a thread is placed, the note was made under the queue's lock, and the
+interrupts came on again before the call was sent. A kernel thread that readies another has them on,
+so a tick could switch it out just there, and the CPU it had called slept on, passed over by all.
+The comment beside it said that every caller masks. They are masked to the end now, and a counter in the
+test build finds any call that is sent otherwise. The note is also made for a CPU whose sleep has just
+ended by itself, so that a late one leaves the thread there. An idle CPU gets 0.9 ms to come,
+not 0.75: under HVF a long sleep takes 0.85 ms to end.
+
+**A measurement that asked for more** (S29-845, on main too). The runs over that form got a
+third computing thread, so that no CPU was idle but the held one, and the sleeper was late in
+most rounds, on main as well. The first cure sent it from the late CPU to a busy one. That
+halved the rounds and no more, and a trace said why: a late wake is over when the CPU has
+come, and then that CPU is the only idle one, so the sleeper goes back at its next wake and
+waits for the host again. All the cures before this one looked at where a thread goes after
+a late wake. The wake itself was late because one CPU alone could serve it. Now whoever is
+awake serves a deadline that is long past, and the first cure is gone again.
+
+It is a regression, and mine to have said otherwise at first: until C8b gave each CPU its own
+timer base (2026-11-03) every CPU's tick walked one list of all the sleepers. The fifth review found
+that, and in the cure one thing that had to change and some smaller ones. The server held the late CPU's own
+lock while it sent an interrupt. A CPU that was late itself could swap sleepers with another that was
+as late. And a CPU whose deadline was served for it did not know that it had been late, and took the
+sleeper back from the peer that was just being woken. Now each look finds out first who is late, this
+CPU included, and wakes behind that.
+
+**The cure made the worst wake later.** Beside four busy loops, which hold no CPU for good, a round's
+99th percentile was what it had been and its worst wake 15 to 17 ms, for 7 to 11 before. I had
+argued that it could not be: whoever serves a deadline is awake. A journal of the late wakes said
+otherwise. The CPU that woke the sleeper held the lock of its Rendez while it sent the interrupt. The
+interrupt is a way out to the host, and the host, busy, ran something else there. The CPU that was
+called had the sleeper running within 20 us, and the sleeper waited for the lock. With more wakes made
+by a CPU that computes, more of them ended so. It is as old as the kernel, and on main. The lock is let
+go before the interrupt now: 88 of 130 journals had that wait in them, and of 101 since, none. What is
+left waits for a CPU that the host does not run.
+
+**The same wait in every wake** (S29-847, on main too). I had written down that a futex avoids this. It
+does not: the waker keeps the waiter's record until the wake has returned, and the waiter, already
+running, spins for that. The sixth review found it (0 P0, 0 P1, one P2, four P3), and a poll list, a
+pipe, a terminal and a 9P client have it in locks of their own. To let go of each of them before each
+wake would be one more rule for every caller to know. Now a thread that holds a lock owes its
+interrupts, and its last unlock sends them. Of 45,000 bytes sent to another thread and back over two
+pipes beside four busy loops, 468 took over 6 ms on main and 11 do now. The futex, my control at first,
+went from 58 to 5. The first run of the new tests ended the suite, by a fault of the test: it joined a
+thread of a user Proc as if it were one of the kernel's.
+
+The seventh review read that rule (0 P0, 0 P1, one P2, five P3). What was owed to several CPUs went out
+one interrupt after another, and each of them had been noted as called long before: stopped at the first,
+the caller left the others asleep and passed over by everybody, which is the very thing that this section
+is about. One write to the interrupt controller calls all of them. Two of the small ones were in my
+tests. One was green with its rule taken out, for the tick sent what was owed; the other would have hung
+the suite instead of failing.
+
+**Checked** on the Pi, all of it over 5565cfed4: the suite with four CPUs, with eight, and with UBSan, and seventy
+planted faults, each red by an assertion of a test that asks for it. An idle guest wakes as often as before the last
+rules, and one interrupt for several CPUs costs the round trips nothing that two runs would show. TLC holds the models
+as they are now: every clean one holds, and every one with a fault planted violates what its first lines
+say. On the Mac: the build with its stack check, the whole start with the suite (3,644 of 3,648 with four skips),
+a session under memory pressure, and the idle guest. No board has started it.
+
+**What eight CPUs on four cores found.** With this section in it the suite had not run in such a guest
+before, and one start of three was red: a CPU that comes late took its sleeper back from the peer that was just being woken for it.
+A log of a few hundred rounds showed two things. When the timer ends a sleep, KVM delivers its interrupt once
+more right behind the look at the deadlines. That tick was "the next look", and ended what the CPU had just
+found out about itself: in production too, at every such wake. It holds for 0.9 ms now. And the idle loop
+decided how it would sleep before it let other threads run. That matters to the tests alone, which switch
+the scheduler to production and back; it decides behind them now.
+
+An eighth review, of that (0 P0, 0 P1, 0 P2, three P3), found that I had made two things last where one has to.
+What was given away must stay so for 0.9 ms. But that this CPU gives away what it wakes is true of the
+one look that came late. With both held for 0.9 ms, a sleeper whose deadline came meanwhile, and which the CPU
+served in time, went away too, behind the late one. Now the flag ends with its look, and a time of its own says
+what is not taken back.
+
+**What the first start on the Mac found.** Three tests were red there, in both starts, and had never been on the
+Pi: a CPU at rest gave away what it woke, in most rounds. I had taken 2 ms to mean that the host does not run
+a CPU. A log of its sleeps said otherwise: asked for 4 ms it slept 6, for 7 or 8 it slept 12. So does a
+program of twenty lines with no guest near it. macOS ends a wait late by half of it, 10 ms at most, so that it
+can end several at once, and the sleep of a virtual CPU is a wait like any other. All the CPUs of such a guest
+are alike, and a sleeper that is given away is as late on the next one. So a CPU allows for that much at the end
+of a sleep. A test lets the one-shot come late by half, and what the Mac showed is red on the Pi too, with the
+allowance out. Until then the handling of late CPUs had run on the Pi alone.
+
+**What aux's table found.** I had told aux of those timers, for the app. The answer was a table of how late a
+guest's sleeps end on main: 2 ms at most, because an idle CPU asks for no more than 4 there. And a question: what
+if it asks for more? That is what the change before this one does, and I had measured what it saves and not what it
+costs on that host. I expected every sleep of 8 to 32 ms to end 4 to 10 ms late. Measured, the medians were main's, and
+single ones came 4 to 8 ms late. Enough to see in a picture that moves. A CPU learns what timer it has now,
+and asks for less (S29-851).
+
+The ninth review (0 P0, 0 P1, 0 P2, seven P3) found two holes in the learning. On an exact timer one pause
+of the host left a CPU in doubt for good if all its sleeps were short, for asking for less had made them too short to
+say anything. And between 2 ms and a quarter of the sleep there was a range where a CPU was neither late nor its timer
+coarse. Its first run had stalled within a minute, and I looked after two hours, having told the user twice that
+it was at work.
+
+On the way a test named a premise where the rule was out. The suite's runner kept a test's last message, and a
+helper that fails returns to a test that goes on. It keeps the first now.
+
+**What was left of it.** With the cure the medians are 0.05 ms and less, and a few sleeps in a thousand still
+ended 3 to 17 ms late. I had a cause of my own making at hand: that the doubt ends by luck, and the next long sleep is
+asked for whole. Played by ordinary threads of the Mac it made no difference, so that was not it. Then a
+kernel that says for each late thread what its CPU had asked for and when it woke, over main and over this branch, and
+beside both guests two programs on the Mac: a critical timer, and four ordinary threads that wait as a guest's CPUs do.
+Over 2.5 ms late were 11 of 4,000 sleeps with main's scheduler and 14 of 4,000 with this one. Of the 25, 23 meet a stall
+that the Mac's own programs saw; at random times 0.1 would. Without any guest the ordinary threads were late 36
+times in 55,859. The last two were the diagnosis itself: CPU 0 prints its lines with interrupts masked, 4 ms each, and
+every late one without a stall was CPU 0's, one printing period apart (S29-852).
+
+One thing was left that I could not pass over: in that one run each, the Mac had stalled 160 times beside this kernel
+and 71 times beside main's. Four more guests, the two kernels in turn, 8,000 sleeps each: the critical timer counted 7.1
+and 9.2 stalls a minute beside this one, 2.0 and 50.6 beside main's. Two runs of one kernel lie further apart than the
+two kernels do, and the worst was the one with the most going on on the Mac. A small difference that would not show.
+
+**What the first build on the Mac found.** It stopped at the check of the kernel's stack, which adds up the
+deepest chain of calls with an interrupt on top and wants 3 KiB of the 16 left. Main 51b16cfe6 alone is at
+that limit to the byte (13,312); with this section it is 13,520, for the end of a wake has one function
+more in it, twice: in the chain and in the interrupt. Nothing overflowed. The deepest chain runs through a
+served link below a union, and there a name of 256 bytes lay on the stack beside a path buffer that is idle
+until the name has been used; it is gathered in that buffer now. That shortened the one chain, and the
+next, through poll, was still past main's: the cost is in the end of a wake itself, which every deep chain
+has. The code that sends an owed interrupt stood in every wait for a lock, and the tests' hook around it
+kept registers across two calls. The sending is out of line now and the last act there, the tests give the
+sender itself, and each function at the end of a wake has the frame that it has on main. The suites on the
+Pi were green all the while, for the builds there did not run this check. I run it behind each of them now.
+
+## 2026-12-31 -- corona: the kernel's four waiting changes on one line
+
+**Why.** Four changes to the kernel waited, each green on its own: a long write that is
+staged once, the room for the tests, a CPU at rest that runs what it wakes, an idle CPU that
+looks again less often. Two of them change what an idle CPU does, and nothing had run them together.
+They stand on one line now, over main 1e9dd67b1.
+
+**What could have gone wrong** was written down before the run: a thread that stays on the
+CPU that woke it takes one step of that CPU's sleep back, so the first idle change could
+have kept the second from ever sleeping long. It does not. An idle guest on the Pi ends
+2,497 to 2,548 parks in ten seconds, of 11,165 to 11,221 before both, and each change's own
+count is what it was alone.
+
+**Checked,** on the Pi: the suite, 3,574 of 3,578 with four skips; the wake counts, three
+starts; and the same kernel under the programs of the branches of Halcyon that wait:
+relief, footprint, ballast, clipboard-uploads, session-short, modes, wheel, all green.
+Not run: the SMP gate and the sanitizers, a board.
+
+## 2026-12-31 -- corona: an idle CPU looks again less often
+
+**What was wrong.** An idle CPU slept for at most 4 ms, looked for work and slept again.
+On the Pi and on the Mac more than four in five of an idle guest's wakes were that, for
+nothing. The 4 ms is no part of the scheduler's correctness: the operator chose it because
+HVF resumes a CPU that slept deeply too slowly, and the start of a machine had become longer.
+
+**The rule** (S29-454, TICKLESS-IDLE 9.10): a sleep that lasted until its look doubles the
+next, up to 128 ms, and each sleep before which a thread ran takes one step back. A CPU
+with work is at 4 ms, one that nothing visits looks eight times a second. The re-poll's
+wakes in ten seconds go from about 9,250 to 1,140 on the Pi, and from 6,450 to 900 on the
+Mac.
+
+**The start.** It is as long as before, and that took two tries to show. On the Pi's card
+2 of 29 starts of the old kernel and 6 of 29 of the new one took one to five seconds
+longer, all in steps that write to the disk, which looked like a wake that only the 4 ms
+look had found. It was the card: a start of the OLD kernel took 3.33 s longer in the step
+in which one fdatasync of QEMU's lasted 3.27 s. With the disk's image in the Pi's memory
+twenty starts of each took 6,452 to 6,541 ms and 6,439 to 6,513. On the Mac, with the
+kernel's own tests, 118.6 to 124.4 s and 118.5 to 123.4.
+
+**The wrong turns.**
+
+- *A sleep nobody was told about.* Idle time was charged at the end of a park, which at
+  4 ms nobody saw. At 128 a program that takes differences would have seen up to 8.5 % of
+  load on a CPU that did nothing. The review found it; one word now says a park under way too.
+- *A question asked where it could not fail.* Of eight planted faults one turned no test
+  red: the test asked "a sleep ended early changes nothing" at the last step alone, where
+  nothing can grow. It asks at each step now.
+- *A regression that was in both kernels.* One reading of the start's record, the longest park
+  over queued work, said 21 s in two starts of four with the new rule and at most 6 with
+  the old. A probe that names every park of 1.5 s or more found the same 21 s in all eight
+  starts it watched, four with each rule: while the kernel tests itself nobody tells the other
+  CPUs anything, so they sleep through a long test. The reading has it only when something
+  was queued as that sleep began.
+
+**What stays.** A thread placed on an idle virtual CPU that the host has stalled is found
+by another idle CPU within 128 ms and no longer within 4. Bare metal has no such stall.
+
+**Checked:** the suite on the Pi, 3,564 of 3,568 with four skips; eight of eight planted
+faults red; `sched_tickless.tla` clean and violated where it should be. Review of
+2026-12-31: 0/0/1/4, cured, but for the stalled virtual CPU above, which stays.
+
+## 2026-12-31 -- corona: a CPU at rest runs what it wakes
+
+**What was wrong.** The placement of a woken thread meant to leave it on a CPU that is
+idle itself. Counted on the Pi, it never did: of about 1,630 wakes in ten seconds of a
+guest idle at its console not one stayed, and 510 to 513 came from an idle CPU. The question was
+put to `idle_in_wfi`, which is cleared when the WFI ends, and what wakes a thread on an
+idle CPU is the deadline or the interrupt that ended it. So each such thread went to
+another CPU, by an interrupt that ended a second park.
+
+**The cure** (S29-831) asks the current thread and the queue (`cpu_rests`). 511 to 514
+wakes stay, and of about 1,450 parks that an IPI ended in ten seconds some 950 are left.
+
+**What did not come.** The prediction was written down before the first start: the wakes
+would move as they did, and the processor time of the idle guest would fall. It did not,
+by anything that four starts of each kernel can show: the re-poll is most of it (S29-454).
+
+**The wrong turns.**
+
+- *A test that an idle CPU could pass.* The second of two threads that wake at one time has
+  to go to a peer. With the first one done at once, an idle CPU steals the second, and the
+  test was green whatever the placement said. The first keeps its CPU busy now.
+- *A model that no longer asked.* `scheduler_liveness_wfi.cfg` has one thread, and a CPU
+  takes that itself now, so the step in which a peer is told was never enabled in the only
+  clean run that is about it. The review found that. `scheduler_liveness_busy.cfg` keeps
+  one CPU busy for good, and its companion, in which nobody is told, is violated.
+- *One answer for two states.* "This CPU, it rests" and "no CPU is idle" were the same
+  number, so on a board with CPUs of two sizes a small CPU at rest would have given a
+  heavy thread to a big one that was busy. No target of today has two sizes; a test
+  fakes one (also the review's).
+- *A kernel that did not fit.* The kernel that counts was too big to link: the window
+  that holds the kernel is nearly full when the suite is in it (S29-832, its own branch).
+
+**Checked:** the suite on the Pi, 3,564 of 3,568 with four skips; five of five planted
+faults red, each by the test written for it. `scheduler.tla`: five clean configurations
+hold, `scheduler_buggy_busy.cfg` and `scheduler_buggy_wfi.cfg` are violated; the other five
+companions were violated before the review's additions, which do not touch them, and have not
+run since. With "a busy CPU takes its thread itself" planted in the model, the new clean
+configuration is violated and the one with a single thread is not. Review: 0/0/0/3, cured.
+
+## 2026-12-31 -- corona: room in the kernel's window
+
+**What happened.** Two of three kernels that were to count an idle guest's wakes did not
+link: with a table of 28 KiB they ended past the floor that the linker keeps under the 8 MiB
+window. The table was cut, and the reason stayed: on `main` the kernel with its suite had 40 KiB
+left, three branches that wait to land take 8 each, and one of aux 12 (S29-832).
+
+**The other cure** is a larger window. It is also the step in which KASLR slides the kernel,
+so twice the window costs one bit of the slide. What fills it is tests: seventeen static
+buffers of theirs, the 9P transport's and fid table's first, come from `test_fixture` now.
+
+**What had to stay.** A fixture's first use allocates. `test_account_own.c` parks the pool and
+counts what its account holds, so a first use there would be counted or refused; its two
+buffers are static as before. So are the frames of the wire and session tests, which 800 places
+name.
+
+**Checked:** the suite on the Pi, 3,561 of 3,565 with four skips, as `main` has it; the
+kernel alone on the Mac with all checks of its build. Room: 108 KiB on the Pi, 128 on the
+Mac.
 
 ## 2026-12-31 -- aux: a clean page is not cleared twice
 
@@ -457,6 +832,32 @@ On the Mac, on 240c63469 with a ci image: the suite 3561 of 3565 with four skipp
   two equal answers. Section 11 of BOARD-STORAGE-DESIGN says now what a start that reads assumes, and what it costs where that is wrong.
 - *A scenario that I recorded as run and that was skipped.* `spawn-mount-probe` wants a file server on the host. It was not there in my Mac turns of 2026-12-30, and the entry of that day names it among what was run. The tool says "PASS -- 0/1 scenario(s); 1 SKIPPED" and ends with 0, and my script read the 0. The script wants "all 1 scenario(s)" now. With the server the scenario ran on this tree: a child lists the folder that its parent has mounted, and reads a file beneath it.
 
+## 2026-12-31 -- corona: a long write is staged once
+
+**Where it came from.** Halcyon paints 18 to 20 % fewer pictures a second on the Pi since pages are wiped as they come back (S29-827). Counting who hands out and gives back the memory showed one user that nobody had in mind: the kernel's own copy of what a program writes. A write call copies up to 128 KiB into kernel memory and hands that to the file's device, and a 9P server takes one message of it. For the rest the call took a new stage and copied everything that was left again, once for each message. The bytes at the end of a long write were copied as often as there were messages before them, and each stage was a fresh block, cleared or wiped (S29-830).
+
+**What it does now.** One stage serves as many steps as the device makes of it. A stop between two steps gives the stage back before the call parks, for a stopped program is to hold no kernel memory for that; a stop that comes while the device sleeps finds the stage held, as it always was.
+
+**Three mistakes of mine.**
+
+- *Short of what.* When no stage can be had the call goes on with 4 KiB of its own stack. I measured "the device took less than it was asked" against those 4 KiB, so a write with O_NONBLOCK counted the first piece as a full step and went on to a device that may hold the next one. Read, not measured; the test for a write without a stage has a leg for it.
+- *A small message at the end of each stage.* The device's messages do not divide 128 KiB, so each stage ended in a remainder that travelled by itself. `vivarium.a_vector_is_one_transfer` was red: four steps where three are needed. With messages of nearly 128 KiB it would have been twice the round trips, which costs more than the copy it saved. A remainder smaller than what the device took last is staged again with what is behind it.
+- *An end that is held back.* The review found it (OS-1). A session that holds writes keeps an append of 32 KiB or less and sends it later. Asked for the rest of a stage and not for the rest of the call, it took the end of a stage for such an append: the write counted 29 KiB that its server did not have, in the middle of a call whose other steps went there, and a full server would have said so only at the next step. With messages of 32 KiB, our own, the smallest end is 69 bytes too long for that. An end of 32 KiB or less is staged again too.
+
+**What it brings.** Pictures a second on the Pi, two runs on each kernel in the order main, one stage, one stage, main, three windows of 30 seconds:
+
+| Window | main 742973275 | one stage 58322f36c | |
+|---|---|---|---|
+| 1 | 20.7 / 20.0 | 20.8 / 22.0 | +5.0 % |
+| 2 | 28.0 / 27.2 | 28.1 / 29.3 | +4.0 % |
+| 3 | 39.0 / 37.1 | 39.8 / 40.9 | +5.9 % |
+
+That is little, and two runs of one kernel differ by up to 6 % themselves. All six pairs point the same way, and in the first two windows the slowest run of the new kernel is hardly better than the best of the old. The reason to have it is the count, not the clock: a write of up to 128 KiB in n messages copies its bytes once, where it copied them about n/2 times. aux's mark for pages that are wiped already brings 7 to 9 % on the same scale; both together are not measured.
+
+**What was run.** The kernel suite on the Pi: 3562 of 3566, 4 skips (main: 3561 of 3565). The clipboard under uploads on both kernels, twice each. Six planted faults, each red in the test that names it: a stage for each step again, a small message at the end of each stage, short measured against the frame, a stop that waits with the stage in hand, a place in the file that stays, a refusal that the call goes on behind. The third did not compile at first and stood in the log beside the lines of the fault before it; a verdict there needs the build's own `rc=0`.
+
+**What is not covered.** A write into memory of which a part is gone answers with more bytes than before, those of the whole last stage, and never with fewer. No server that takes one byte a call was tried.
+
 ## 2026-12-31 -- aux: the pool's two counts in one word
 
 **A page between two counts.** A page that a cache of files holds is charged to the pool and counted as spare, since it is given back when a program asks. They were two words, moved one after the other, and what kept them together was a list of rules: the spare one moves first, on the way in and on the way out; a reader looks again until two looks agree; a request that is refused waits for the steps under way and asks once more. Review RRRR then played by hand what was left: two pages, each between its counts at one of the two moments, and a request is refused with a page on its way. Nobody had met it, in 193 million questions on a host. But rules that need one more rule have the wrong shape, so the two counts became the halves of one word, and the rules went away with the gap they were for.
@@ -521,6 +922,24 @@ On the Mac, on 240c63469 with a ci image: the suite 3561 of 3565 with four skipp
 
 **What is not covered.** A real board. That this firmware gives a picture to a kernel that asks, that it scales 1280 x 720 up to the monitor's own size, and in which order it wants the colours: nothing that we have read says so. An erasure among bytes that went missing is not obeyed; then a phrase stays until 32 new lines have come. The mailbox is not held while there is a picture, so its owner could have the firmware take the picture away; what keeps it from that is the owner's one fixed question and the Warden's grant.
 
+## 2026-12-30 -- corona: a picture costs what it shows
+
+**The red.** With main merged in, `ls-halcyon-clipboard-uploads` ended on the Mac with "seq ends: not said in 120 s": two tiles show pictures without end, and `seq 1 20000` in a third did not get through. Twice on 7d3da75f4 (19:34Z, 19:41Z), green on 6aa870f22 from before the merge (19:50Z). Nothing hung; the session went round 25 times a second where it had gone round 250 times.
+
+**The cause was older than the merge.** `Tile::place_image` dropped the cached height of every block, so the frame behind each picture laid the tile's whole history: 3,144 lines for one picture in a host test. The dearest frames cost the same before the merge and after it (render p99 31.8 and 31.9 ms beside the pointer). Reckoned from 60 pictures a second at some 15 ms each, the session was nine tenths busy with that already; a little more work tipped it over, and from then on every pass found a new picture in both tiles and no frame was cheap (the median went from 1.4 to 14.7 ms).
+
+**The cure.** The image cache says which pictures came and which went for them, and only the blocks with their captions are laid again, in a reader's still copy too. The first form was not enough: under the Instrument profile a picture moves all that follows by a part of a pixel, and 3,109 lines were laid for that. Every step of the flow takes as much wherever it begins, so `layout::moved` works out where such a block ends and lays nothing.
+
+**Wrong turns.** I told the operator that all three clipboard scenarios had passed: I had read the exit code of the job, which was that of its last command, not the `rc=` lines of the log. Then I took the merged version for the one that shows pictures faster; the counts say the opposite. And the run on the Mac that I had announced did not start, since its output went to a folder that did not exist.
+
+**What the review was worth** (Opus 5.6 on Opus 5.6: 0 P0, 0 P1, 1 P2, 5 P3). It found no wrong height, but a test of a view that nobody has seen yet, which asserted the old behaviour and was the only one on that path; and three tests of mine that could not fail: a caption that is never part of a deck, a tile whose heights the test itself had cleared before the reader left, boxes that never lay across an edge. The fault run said the first of these in the same quarter of an hour (`lead-is-kept` passed). A block that only names a picture in other text is not marked any more.
+
+**Measured on the Pi**, with a kernel of main 8c236c753: the scenario is green, and the dearest frames cost the same however much has been shown: render p99 18.2, 18.0, 19.1 and 16.9 ms through its phases, where the run from before the merge went 23.0, 38.8, 51.7. The Mac has still to run it.
+
+**Open.** S29-826: a selection that begins between a picture and its frame may take the wrong line; older than this. And the merge did add something of its own: in the first phase, with as many pictures, the median frame went from 6.1 to 8.5 ms on the Pi and from 1.6 to some 2.8 on the Mac (S29-827, cause not known yet).
+
+---
+
 ## 2026-12-30 -- aux: the person's keyboard, a page for each question, one's own files in front of the system's, memory that is wiped as it comes back
 
 **Six things voted on 29 December.** Every key typed what is printed on an American keyboard; a row of a long listing was sent to its tile with nearly the whole screen, once for each of its columns; the operator had walked through the first start and found the letters tiny and the look bare; `imperium` was to let a person change a file of the system although the system's disk is read-only; and a search of the guest's memory after a logout had found a home's file in pages that nobody held any more; and whoever keeps a copy of the Mac's clipboard had to read it to learn whether it had changed.
@@ -548,6 +967,85 @@ The host tests of the joined branches came late, on 30 December, and two were re
 The image for people was refused, and then would have made no app. The list of what people get named the layouts by their directory; the checker compared that with the names of files, and the app's licences did not know them at all. A developer's image asks neither, and all the guests had run on one. Review SSSS (P0 0, P1 1, P2 1, P3 2) found the second. Each layout has a line now, and what a bake asks first includes the terms. The scenario of the login's page had never run either; it passed the first time. The first start without a display failed over a setting that such a start does not change.
 
 **Not tried:** a person at the keyboard of a real Mac with each of these; a layout with letters that are not Latin, which only the Mac's own can be; the layout's menu on an image for people; the login's page after a logout from Halcyon; the clipboard's version beside another program that keeps the clipboard; the wipe on the Raspberry Pi. A guest's kernel here has the helper thread of the tests as it was before its last two changes; GitHub ran the suites and the faults with the last one.
+
+## 2026-12-30 -- corona: three rows that said "there"
+
+Branch corona/clipboard-behind, on top of corona/picture-waits. Tests only. Opus 5.6.
+
+**The first row: background processes** (S29-817, on main). The design says that a background process cannot register for the clipboard, that a child has nothing of its parent's registration, and that a job which leaves the foreground loses its own. The matrix for switching the clipboard on had a row for it, marked "there; not read leg by leg". Read leg by leg, the host tests ask the service's table about every field, and the guest scenario asks about programs with a tile of their own. Nothing asked the kernel's half: whether the process it is told about is in the terminal's foreground group and session. Every leg of the kernel test that moved a process out of the group did it by a real call, which also moves the epoch, and the epoch is compared first.
+
+**Shown before it was cured.** A kernel without those two comparisons passed the whole suite, 3499 of 3502 with 3 skipped. That kernel would have given the clipboard to any job behind the shell.
+
+**What asks now.** Six assertions at the epoch that holds, one thing wrong at a time. Without the group's comparison the suite is red at "HI1 background job refused", without the session's at "HI1 other session refused". In a guest `kaua-term-probe --clipboard jobs` registers, has a second process try with its numbers, is stopped by Ctrl-Z and goes on by `bg`, comes back by `fg`, and at the end starts a process that leaves the session. The focus is in the same terminal all the while, so it is never the focus that refuses, and each refusal has the same process accepted one step away.
+
+**What a guest said** (the Pi). The scenario is green in 128 s. Over a kernel without the group's comparison, whose own suite passes, the same programs are red with "a job behind the shell registered". The kernel's code was right all along. The fault, had anybody made it, would have been a real hole, and nothing would have shown it.
+
+**A wrong guess of mine.** The first run was red: behind the shell the old connection answered with an input/output error, and I had written "gone". The service closes a connection whose registration is over, on purpose. The probe asks the better question since: the same process, on a new connection, with the numbers it had.
+
+**The second row: the pointer.** Section 12 asks that neither the pointer nor the keys starve while images are uploaded and texts pasted. The keys had a scenario that fails on a lost one. The pointer had none. `ls-halcyon-clipboard-uploads` has a leg now, beside two tiles that upload without end: ten times onto a divider and off it, a drag over text, Escape and back to typing. On the Pi the longest answers were 177, 239 and 301 ms, with the start of the tool that sends the last step in each, and some 80 pictures a tile went by meanwhile. With a halcyond that handles each release of the button 1.2 s late the drag took 1,401 ms, and the run is red.
+
+**A clock that flattered.** The first run said a median of 1 ms. It counted from the end of the sending tool, by which time the guest had long answered. A number that is too good is a fault of the clock until shown otherwise; it counts from the start of the tool now, and says the most that the guest can have taken.
+
+**The third row: the codec** (S29-818, on main). Section 12 asks for every split and every malformed length. The splits are there, and a request is asked field by field. A reply was only cut short, and of the compositor's seven kinds of record only the loss of the focus was asked about its unused words. Of 47 faults planted in the five files of the codec 41 passed its old tests, among them one that takes a reply of any length and one that hands on a chunk of any size. The code had none of them. With the new tests 46 are red, each at an assertion about the field it touches. The last one takes a check away behind which a second one refuses the same labels.
+
+**One that the list found and I had not.** I had read the receiver of split writes and called its row complete: every split is tried, and a byte too many is refused. The byte too many had always come with the header. The planted fault that lets it come later was green with the old tests and with my first new ones.
+
+**The rows that were what they said.** History that expires under a selection, a clipboard that is empty after a logout and held a value right before it, many lines in the shell that wait for Enter, and the mode of a program that reports none: each is asserted, and each beside its opposite. "Damage" of a cursor has no code to test. The pointer is the graphics card's own cursor plane, and the software cursor has no caller; a display that is a plain framebuffer will need it.
+
+**Still open.** Neither guest leg has run on the Mac.
+
+## 2026-12-30 -- Corona: a history that can be read when memory is short
+
+**What came out.** Normal mode opens again when the account of a session is at its limit. Text selection
+(ff0b4c873) had given it a still copy of the tile, and that was refused there, like a picture. The session's
+ballast has a second part now, for one reader. S29-819, and S29-820 and S29-821 found on the way.
+
+**How it was found.** `ls-halcyon-ballast` was red over another branch of mine, and then over main alike: "terminal 4
+does not say its rows". The scenario counts rows by reading the history. I had landed text selection without running it.
+From now on relief, under-pressure, footprint and ballast run before anything that touches halcyond lands.
+
+**Meant, and wrong all the same.** The refusal was in the code with a test that asserts it, and SHARED-MEMORY-ACCOUNTING 21 says that what
+can be done without is not worth the ballast. But neither says that reading is such a thing, and at the
+limit it is what somebody wants to do: see what the program said last. So the section was changed and not the scenario.
+
+**The first cure was the larger one.** It gave the heap a call for memory that may use the ballast down to a mark
+(`alloc_beyond`), 24 of 24 heap tests and the scenario green on the Pi. Writing it down needed the sentence "the block is
+given back before the copy is made, and nobody else can have it in between", and that was not true: a block of 256 KiB or
+more goes back to the account. It had not been true before either, in all three places that ask like that. The second form lays the
+ballast larger for as long as the copy takes. That closes the gap, and the heap needs no new way to allocate, only the
+question what the ballast lacks. A control in `a_ballast_made_larger_for_a_copy_keeps_what_it_was_for` shows the old way losing the frame's part.
+
+**What a review found in the second form.** Nothing that would have ended a session, and four things that had to be cured before it could land.
+The ballast was laid whole or not at all, so where a frame's part would have fitted there was none. A refused ask took all that the
+account had, for a moment. A reader was refused where there was room for what they lacked. And one who began to read at the limit pushed out
+the oldest of what they came to read: what they hold counted against a bound that had been taken without them (S29-821). The scenario had shown that: its
+second count of rows was lower than its first, 98 after 128, and it was green, because nothing compared the two. I had seen both numbers and not asked.
+The decisions are now in one place, over a trait, and a heap of four numbers tests them; the bound of a history that stands still is its own,
+apart from its share, and only the share counts a reader.
+
+**The first cure for that one was wrong too.** It moved the bound each time the tile reckoned with its reader. A late row makes the
+history copy a block that the reader has too, and the budget is enforced in that same step, before the tile hears of it: rows would have gone
+for that. A second bound inside the history needs no moving.
+
+**What the second round found in the cures.** One race, and it was new: how much the ballast lacks was read in one hold of the heap's lock and added in
+another. A trim in between made it larger than its size for good, and then the loop's two questions, is it whole and does some of it lack, both had the answer yes, and it
+turned without a pause. The cause was older than that: the ballast is asked for in steps of 256 KiB, which I had made to keep the lock short. The kernel's own commit
+looks for all of a call before anybody pays, so that a refusal costs nobody anything, and my steps had thrown that away (S29-823, on main too). With one call there
+is no race and no rollback. Three smaller ones were of the same kind, cures that stopped one step early (S29-822 among them, on main too).
+
+**What the third round found.** Nothing that had to be cured before this could land, and four small things that were right. The list of a history's rows was taken before it was known
+whether its reader may begin, so one who was refused had had memory of the account for a moment: the fault that the round before had ended, in a smaller form and by my cure of another. And from
+21,846 rows on, the list is a block of its own, for which the place that the last reader left was never looked at. Both came from one wrong order. Now all of it is asked for
+first, and on a no the list is taken of what the heap has free already, by a call that asks nobody. One planted fault of 25 had passed in the same hour, and the review had found the same line by calculation: a test's heap in which
+nobody else wants the memory cannot tell whether it went by the account. The reason I had given for a look at the account, that a refusal empties the machine's caches, is no longer true since the pool knows what is spare in it.
+
+**What it costs.** 4 MiB more committed for each session at 1280x800, 5 at 1920x1080, 14 at 3840x2160. The part was sized twice: 1 MiB beyond a
+frame's was enough for `seq`, by three in a hundred, and not for `yes`.
+
+**Still open.** A view with a colour for each letter asks for 5.5 to 30 MiB and is refused at the limit, and so is a second reader when the
+first has left too little. S29-820 was read in the code and not seen in a run.
+
+---
 
 ## 2026-12-30 -- Leda: a pool says that it is one
 

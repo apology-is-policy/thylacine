@@ -61,7 +61,12 @@ const GRANULE: usize = 64 * 1024;
 /// a step more, and what it keeps at its end after a trim is up to another.
 const BESIDE: usize = 2 * GRANULE;
 
-/// So much of a ballast is committed in one hold of the heap's lock.
+/// The bytes of a ballast that is enough for a block of `size`; none for none.
+fn ballast_for(size: usize) -> Option<usize> {
+    if size == 0 { Some(0) } else { page_round(size)?.checked_add(BESIDE) }
+}
+
+/// So much of a ballast goes back in one hold of the heap's lock.
 const LAY_STEP: usize = 4 * GRANULE;
 
 /// The kernel calls the heap is built from. A refusal (`None` or `false`)
@@ -137,8 +142,18 @@ struct Table {
     ahead: usize,
     /// How many of them there are to be; `ahead` is never more.
     want: usize,
-    /// The block that dlmalloc is making room for is one its asker can do without.
-    spare: bool,
+    /// Who may be asked for the block that dlmalloc is making room for.
+    asks: Asks,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asks {
+    /// The system, and the ballast when that refuses.
+    Both,
+    /// The system: whoever wants the block can do without.
+    System,
+    /// Nobody: dlmalloc has it free, or there is none.
+    Nobody,
 }
 
 impl Table {
@@ -221,7 +236,7 @@ impl<B> Reservations<B> {
                 peak: 0,
                 ahead: 0,
                 want: 0,
-                spare: false,
+                asks: Asks::Both,
             }),
         }
     }
@@ -264,6 +279,33 @@ impl<B> Reservations<B> {
         self.table.borrow_mut().direct -= len;
     }
 
+    /// What of the segments no block has. dlmalloc says nothing about it, but each of its chunks begins with
+    /// two words, of which the second is its size with two flags; the next chunk is behind it, and the last
+    /// one ends where the segment does.
+    fn unused(&self) -> usize {
+        const WORD: usize = core::mem::size_of::<usize>();
+        const IN_USE: usize = 1 << 1;
+        const FLAGS: usize = 7;
+        let t = self.table.borrow();
+        let mut unused = 0;
+        for r in &t.live[..t.n] {
+            let mut chunk = r.base;
+            while chunk + 2 * WORD <= r.bump {
+                // SAFETY: a segment is committed whole, and dlmalloc's lock is held.
+                let head = unsafe { *((chunk + WORD) as *const usize) };
+                let size = head & !FLAGS;
+                if size == 0 || size > r.bump - chunk {
+                    break;
+                }
+                if head & IN_USE == 0 {
+                    unused += size;
+                }
+                chunk += size;
+            }
+        }
+        unused
+    }
+
     /// Whether `va` is in a segment of dlmalloc's.
     fn holds(&self, va: usize) -> bool {
         let t = self.table.borrow();
@@ -280,12 +322,12 @@ impl<B: Backend> Reservations<B> {
             return None;
         }
         let t = &mut *self.table.borrow_mut();
-        if !t.counts(size) {
+        if t.asks == Asks::Nobody || !t.counts(size) {
             return None;
         }
         let had = if t.fits(size) { self.backend.commit(t.end(), size) } else { self.open(t, size) };
         if !had {
-            if t.spare || t.ahead == 0 {
+            if t.asks != Asks::Both || t.ahead == 0 {
                 return None;
             }
             if t.ahead < size {
@@ -327,7 +369,7 @@ impl<B: Backend> Reservations<B> {
         let has = |len| len == 0 || self.backend.commit(base, len);
         let mut ahead = t.ahead;
         if !has(size + ahead) {
-            if t.spare || ahead == 0 || ahead >= size || !has(size) {
+            if t.asks != Asks::Both || ahead == 0 || ahead >= size || !has(size) {
                 self.backend.detach(base, len);
                 return false;
             }
@@ -343,35 +385,43 @@ impl<B: Backend> Reservations<B> {
         true
     }
 
-    /// The ballast is to be `want` bytes from now on; what it has now, which is not more.
-    fn aim(&self, want: usize) -> usize {
-        self.cut(want);
-        let mut t = self.table.borrow_mut();
-        t.want = cmp::max(want, t.ahead);
-        t.ahead
-    }
-
-    /// Up to `LAY_STEP` more of what the ballast lacks: whether it is there now, or None
-    /// when that is refused.
-    fn lay(&self) -> Option<bool> {
+    /// The ballast has as many bytes after this as `all` says, given those it has, or nothing
+    /// has changed. What it lacks is asked for in one call, under the lock: the system looks whether
+    /// there is room for all of it before anybody pays. Asked for in pieces, those before the
+    /// one that is refused would have been, for that moment, the page that a sibling or another
+    /// program was about to touch.
+    fn lay(&self, all: impl FnOnce(usize) -> Option<usize>) -> bool {
         let t = &mut *self.table.borrow_mut();
-        let step = cmp::min(t.want - t.ahead, LAY_STEP);
-        if step != 0 {
-            if !t.fits(t.want - t.ahead) && !self.open(t, 0) || !self.backend.commit(t.end(), step) {
-                return None;
-            }
-            t.ahead += step;
-            t.grew();
+        let Some(all) = all(t.ahead) else {
+            return false;
+        };
+        let lacks = all.saturating_sub(t.ahead);
+        if lacks == 0 {
+            return true;
         }
-        Some(t.ahead == t.want)
+        let want = t.want;
+        t.want = cmp::max(want, all);
+        if !t.fits(lacks) && !self.open(t, 0) || !self.backend.commit(t.end(), lacks) {
+            t.want = want;
+            return false;
+        }
+        t.ahead = all;
+        t.grew();
+        true
     }
 
-    /// What the ballast has beyond `most` bytes goes back to the system.
-    fn cut(&self, most: usize) {
-        let mut t = self.table.borrow_mut();
-        if t.ahead > most && self.backend.decommit(t.end() - (t.ahead - most), t.ahead - most) {
-            t.ahead = most;
+    /// The ballast is to have `want` bytes. Up to `LAY_STEP` of what it has beyond that goes
+    /// back to the system, and what is still there is what it is to have for as long. Whether
+    /// there is more to give back.
+    fn cut(&self, want: usize) -> bool {
+        let t = &mut *self.table.borrow_mut();
+        let step = cmp::min(t.ahead.saturating_sub(want), LAY_STEP);
+        let cut = step != 0 && self.backend.decommit(t.end() - step, step);
+        if cut {
+            t.ahead -= step;
         }
+        t.want = cmp::max(want, t.ahead);
+        cut && t.ahead > want
     }
 
     fn shrink(&self, ptr: *mut u8, old: usize, new: usize) -> bool {
@@ -496,6 +546,13 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
         self.small.lock().allocator().reset_peak()
     }
 
+    /// The bytes of dlmalloc's segments that no block has: free room between blocks that live, which a
+    /// trim cannot give back and the next blocks get first, and what a trim leaves at the end. For a
+    /// measurement: it looks at every block, under the lock.
+    pub fn unused(&self) -> usize {
+        self.small.lock().allocator().unused()
+    }
+
     /// How many reservations dlmalloc's segments occupy.
     pub fn reservations(&self) -> usize {
         self.small.lock().allocator().count()
@@ -513,28 +570,41 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
     /// program finds that out ([`Heap::ballast_used`]) at a place of its own choosing. A
     /// block that is too large for that and all the system has is refused, and takes nothing of it. What is
     /// trimmed fills it again; so does this call, when there is room. False when there is
-    /// not: then nothing has changed but the size it is to have.
+    /// not: then nothing has changed but the size it is to have. With a `size` of 0 there is none.
     pub fn lay_ballast(&self, size: usize) -> bool {
-        let Some(want) = page_round(size).and_then(|s| s.checked_add(BESIDE)) else {
+        self.size_ballast(size) && self.fill_ballast(size)
+    }
+
+    /// The ballast is to be enough for a block of `size` bytes from now on. What it has
+    /// beyond that goes back; what it lacks nobody is asked for. False for a size that no
+    /// system has.
+    pub fn size_ballast(&self, size: usize) -> bool {
+        let Some(want) = ballast_for(size) else {
             return false;
         };
-        let before = self.small.lock().allocator().aim(want);
-        loop {
-            let there = self.small.lock().allocator().lay();
-            match there {
-                Some(true) => return true,
-                Some(false) => {}
-                None => {
-                    self.small.lock().allocator().cut(before);
-                    return false;
-                }
-            }
-        }
+        while self.small.lock().allocator().cut(want) {}
+        true
+    }
+
+    /// The ballast gets what it lacks to be enough for a block of `size` bytes, or nothing. If
+    /// it is larger then than it was to be, that is its size, until [`Heap::size_ballast`].
+    pub fn fill_ballast(&self, size: usize) -> bool {
+        self.small.lock().allocator().lay(|_| ballast_for(size))
+    }
+
+    /// The same with `bytes` more than are there.
+    pub fn more_ballast(&self, bytes: usize) -> bool {
+        self.small.lock().allocator().lay(|there| page_round(bytes)?.checked_add(there))
     }
 
     /// The bytes of the ballast that are there.
     pub fn ballast(&self) -> usize {
         self.small.lock().allocator().table.borrow().ahead
+    }
+
+    /// The bytes that what is there of the ballast lacks to be enough for a block of `size`.
+    pub fn ballast_lacks(&self, size: usize) -> usize {
+        ballast_for(size).map_or(usize::MAX, |n| n.saturating_sub(self.ballast()))
     }
 
     /// Whether some of the ballast lacks: the heap was refused memory and lives on it, or
@@ -551,11 +621,25 @@ impl<B: Backend + Copy + Send + Sync> Heap<B> {
         if is_direct(layout.size(), layout.align()) {
             return self.direct_alloc(layout.size(), layout.align());
         }
+        self.alloc_asking(layout, Asks::System)
+    }
+
+    /// As `GlobalAlloc::alloc`, of what the heap has free already, a block of any size: null when it
+    /// has none, and nobody is asked for more. A hole between blocks that live is had that way, which
+    /// no trim gives back.
+    pub fn alloc_at_hand(&self, layout: Layout) -> *mut u8 {
+        if layout.align() >= DIRECT_MIN {
+            return ptr::null_mut();
+        }
+        self.alloc_asking(layout, Asks::Nobody)
+    }
+
+    fn alloc_asking(&self, layout: Layout, asks: Asks) -> *mut u8 {
         let mut small = self.small.lock();
-        small.allocator().table.borrow_mut().spare = true;
+        small.allocator().table.borrow_mut().asks = asks;
         // SAFETY: dlmalloc's own lock is held, and any size has an answer.
         let p = unsafe { small.malloc(layout.size(), layout.align()) };
-        small.allocator().table.borrow_mut().spare = false;
+        small.allocator().table.borrow_mut().asks = Asks::Both;
         p
     }
 

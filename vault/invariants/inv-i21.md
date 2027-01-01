@@ -7,7 +7,7 @@ guards: [sub-kernel-sched-smp, sub-kernel-thread, sub-kernel-exception]
 validated-by: [spec-sched-alpha, spec-sched-oncpu, spec-sched-ctxsw, gate-smp]
 strength: spec
 created: 2026-08-01
-updated: 2026-08-02
+updated: 2026-12-31
 ---
 ## Statement
 
@@ -30,7 +30,7 @@ claimed" flag. It is set before the switch and RELEASE-cleared by
 whoever resumes on that CPU afterward, and it is a **one-way** signal: a
 reader may act on `false`, and must only ever *wait* on `true`. Three
 readers rely on it — the wait/wake spin in `wake_rendez_waiter`,
-`thread_free`'s gate (#788), and `timerwait_tick`'s pre-filter — plus
+`thread_free`'s gate (#788), and `timer_base_expire`'s pre-filter — plus
 the two run-tree asserts that fail loud if a tree ever holds a
 non-RUNNABLE or claimed thread.
 

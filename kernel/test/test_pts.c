@@ -1013,6 +1013,18 @@ static void pts_test_interaction_ownership(void) {
     stranger->sid = subject->sid; stranger->pgid = subject->pgid;
     c.request.subject_stripes = proc_stripes(stranger);
     TEST_EXPECT_EQ(proc_pts_interaction(observer, PTY_INTERACTION_ACK, &c), -T_E_ACCES, "HI1 foreground principal mismatch");
+    // The same condition's other two halves, at the epoch that holds, one thing wrong at a time.
+    stranger->principal_id = host->principal_id;
+    stranger->pgid = subject->pgid + 1;
+    TEST_EXPECT_EQ(proc_pts_interaction(observer, PTY_INTERACTION_ACK, &c), -T_E_ACCES, "HI1 background job refused");
+    stranger->pgid = subject->pgid; stranger->sid = subject->sid + 1;
+    TEST_EXPECT_EQ(proc_pts_interaction(observer, PTY_INTERACTION_ACK, &c), -T_E_ACCES, "HI1 other session refused");
+    stranger->sid = subject->sid;
+    TEST_EXPECT_EQ(proc_pts_interaction(observer, PTY_INTERACTION_ACK, &c), 0, "HI1 the same process in front nominated");
+    TEST_EXPECT_EQ(proc_pts_interaction(observer, PTY_INTERACTION_CHECK, &c), 0, "HI1 and admitted");
+    stranger->pgid = subject->pgid + 1;
+    TEST_EXPECT_EQ(proc_pts_interaction(observer, PTY_INTERACTION_CHECK, &c), -T_E_ACCES, "HI1 nominated, but behind");
+    stranger->pgid = subject->pgid;
     c.request.subject_stripes = 0;
     TEST_EXPECT_EQ(proc_pts_interaction(observer, PTY_INTERACTION_ACK, &c), 0, "HI1 APP acknowledgement");
     TEST_EXPECT_EQ(proc_pts_interaction(observer, PTY_INTERACTION_CHECK, &c), -T_E_INVAL, "HI1 APP grants no admission");

@@ -35,7 +35,7 @@ fn asked() -> Result<(Client, i64)> {
     };
     Ok((c, errno))
 }
-fn expect(got: i64, want: i64, why: &'static str) -> Result<()> {
+pub(crate) fn expect(got: i64, want: i64, why: &'static str) -> Result<()> {
     if got == want {
         return Ok(());
     }

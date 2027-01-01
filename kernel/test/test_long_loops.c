@@ -140,7 +140,10 @@ static bool ll_populate(struct Proc *self, size_t pages) {
 // A program: a page of text at file offset one page, and data from the second on.
 #define LL_TEXT  ((s64)PAGE_SIZE)
 #define LL_DATA  (2 * (s64)PAGE_SIZE)
-static u8 g_ll_head[PAGE_SIZE] __attribute__((aligned(8)));
+static u8 *fx_ll_head(void) {
+    static void *slot;
+    return test_fixture(&slot, PAGE_SIZE);
+}
 static s64 g_ll_size;
 
 static long ll_dev_read(struct Spoor *c, void *buf, long n, s64 off) {
@@ -149,7 +152,7 @@ static long ll_dev_read(struct Spoor *c, void *buf, long n, s64 off) {
     if (off >= LL_DATA) ll_fire();
     if (n > g_ll_size - off) n = (long)(g_ll_size - off);
     for (long i = 0; i < n; i++)
-        ((u8 *)buf)[i] = off + i < (s64)PAGE_SIZE ? g_ll_head[off + i] : (u8)0x5A;
+        ((u8 *)buf)[i] = off + i < (s64)PAGE_SIZE ? fx_ll_head()[off + i] : (u8)0x5A;
     return n;
 }
 static struct Dev g_ll_dev = { .dc = '?', .name = "long file", .read = ll_dev_read,
@@ -167,9 +170,9 @@ static bool ll_copy(struct Proc *self, size_t pages) {
 
 static bool ll_exec(struct Proc *self, size_t pages) {
     (void)self;
-    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)g_ll_head;
-    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(g_ll_head + sizeof(*eh));
-    for (u32 i = 0; i < PAGE_SIZE; i++) g_ll_head[i] = 0;
+    struct Elf64_Ehdr *eh = (struct Elf64_Ehdr *)fx_ll_head();
+    struct Elf64_Phdr *ph = (struct Elf64_Phdr *)(fx_ll_head() + sizeof(*eh));
+    for (u32 i = 0; i < PAGE_SIZE; i++) fx_ll_head()[i] = 0;
     eh->e_ident[EI_MAG0]    = ELFMAG0;
     eh->e_ident[EI_MAG1]    = ELFMAG1;
     eh->e_ident[EI_MAG2]    = ELFMAG2;
@@ -2545,7 +2548,10 @@ static void ll_asks_for_the_spare(void) {
     if (g_ll_had) capacity_uncharge(g_ll_spare);
     capacity_pool_unpark_for_test(full);
 }
-static struct larder g_ll_cache[2];
+static struct larder *fx_ll_cache(void) {
+    static void *slot;
+    return test_fixture(&slot, 2 * sizeof(struct larder));
+}
 static bool ll_cached(struct larder *l, u32 pages) {
     static const u8 byte[1] = { 7 };
     larder_init(l);
@@ -2565,13 +2571,13 @@ static void ll_wiped_block_child(void *arg) {
 }
 static void ll_wiped_cache_child(void *arg) {
     (void)arg;
-    const bool few = ll_cached(&g_ll_cache[0], 64), many = ll_cached(&g_ll_cache[1], 600);
+    const bool few = ll_cached(&fx_ll_cache()[0], 64), many = ll_cached(&fx_ll_cache()[1], 600);
     test_beside_does(ll_asks_for_the_spare);
     g_ll[0] = few && many && test_beside_start();
     phys_wipes_watch_for_test(true);
-    larder_destroy(&g_ll_cache[0]);
+    larder_destroy(&fx_ll_cache()[0]);
     g_ll[1] = !test_beside_ran();
-    larder_destroy(&g_ll_cache[1]);
+    larder_destroy(&fx_ll_cache()[1]);
     phys_wipes_watch_for_test(false);
     g_ll[2] = test_beside_ran();
     exits("ok");

@@ -7,7 +7,7 @@ guards: [sub-kernel-sched, sub-kernel-sched-smp, sub-kernel-rendez]
 validated-by: [spec-scheduler, spec-sched-slice, spec-sched-alpha, spec-sched-rebalance, spec-sched-tickless, gate-smp]
 strength: spec
 created: 2026-08-01
-updated: 2026-12-25
+updated: 2026-12-31
 ---
 ## Statement
 
@@ -49,6 +49,12 @@ one of them has, at some point, produced a real starvation:
   preempted thread landing in the tree right after the pick, and no IPI
   exists for a local self-requeue (#363 — the re-check loop in
   `sched_idle_park`).
+- **A CPU that does not come.** Under a hypervisor a CPU that was told may not run
+  for as long as its host likes. The tick of any CPU that runs finds work on a peer that was
+  called a while ago or has no ticks, and calls an idle one, another each time; when none
+  comes it takes over what waits on a peer that is marked idle ([[spec-sched-deaf]]). The thread
+  that such a CPU has as its current waits for the host, and so does what is queued behind it
+  while no idle CPU hears.
 
 Two things must additionally be true for the reach half: an idle CPU must
 have announced itself before parking (register-then-observe, the

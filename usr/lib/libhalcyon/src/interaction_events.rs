@@ -536,6 +536,126 @@ mod tests {
             result: Err(1),
         }
     }
+    /// Which bytes a record of its kind says something with; every other one has to be zero.
+    #[test]
+    fn a_byte_that_a_kind_does_not_use_has_to_be_zero() {
+        let program = OWNER | 3;
+        let reply = |foreground| Reply {
+            op: Op::Check,
+            request: 5,
+            focus: 6,
+            seat: 7,
+            foreground,
+        };
+        let decision = |leaf, binding, result| Body::Decision {
+            leaf,
+            binding,
+            request: 5,
+            op: Op::Check,
+            result,
+        };
+        let (request, leaf, binding) = (16..24, 24..28, 32..40);
+        let word = |i: usize| 40 + i * 8..48 + i * 8;
+        for (body, used) in [
+            (Body::Ready(2), vec![word(0)]),
+            (lost(4), vec![leaf.clone(), binding.clone(), word(0)]),
+            (
+                state(3, 4, 5),
+                vec![leaf.clone(), binding.clone(), word(0), word(1)],
+            ),
+            (end(3), vec![leaf.clone(), binding.clone()]),
+            (Body::Reset, vec![]),
+            (
+                Body::FocusGained {
+                    leaf: 2,
+                    binding: program,
+                },
+                vec![leaf.clone(), binding.clone()],
+            ),
+            (
+                decision(2, 3, Ok(reply(8))),
+                vec![
+                    request.clone(),
+                    leaf.clone(),
+                    binding.clone(),
+                    word(0),
+                    word(2),
+                    word(3),
+                    word(4),
+                ],
+            ),
+            (
+                decision(2, 3, Err(1)),
+                vec![
+                    request.clone(),
+                    leaf.clone(),
+                    binding.clone(),
+                    word(0),
+                    word(1),
+                ],
+            ),
+            // A program has no leaf here and no foreground job.
+            (
+                decision(0, program, Ok(reply(0))),
+                vec![request.clone(), binding.clone(), word(0), word(2), word(3)],
+            ),
+            (
+                decision(0, program, Err(1)),
+                vec![request.clone(), binding.clone(), word(0), word(1)],
+            ),
+        ] {
+            let r = Record { sequence: 1, body };
+            let good = r.encode();
+            assert_eq!(Record::decode(&good), Some(r));
+            for at in (5..6).chain(7..8).chain(16..RECORD_BYTES) {
+                if used.iter().any(|field| field.contains(&at)) {
+                    continue;
+                }
+                let mut b = good;
+                assert_eq!(b[at], 0, "{body:?}: byte {at}");
+                b[at] = 1;
+                assert_eq!(Record::decode(&b), None, "{body:?}: byte {at}");
+            }
+        }
+    }
+    #[test]
+    fn a_number_that_can_name_nothing_is_refused() {
+        let refused = |sequence, body| {
+            let r = Record { sequence, body };
+            Record::decode(&r.encode()).is_none()
+        };
+        let decision = |request, result| Body::Decision {
+            leaf: 2,
+            binding: 3,
+            request,
+            op: Op::Check,
+            result,
+        };
+        let reply = |focus| {
+            Ok(Reply {
+                op: Op::Check,
+                request: 5,
+                focus,
+                seat: 7,
+                foreground: 8,
+            })
+        };
+        assert!(!refused(1, decision(5, reply(6))) && !refused(1, decision(5, Err(4095))));
+        for (sequence, body) in [
+            (0, Body::Reset),
+            (u64::MAX, Body::Reset),
+            (1, Body::Ready(0)),
+            (1, lost(0)),
+            (1, lost(u64::MAX)),
+            (1, state(3, 0, 5)),
+            (1, decision(0, Err(1))),
+            (1, decision(5, reply(0))),
+            (1, decision(5, reply(u64::MAX))),
+            (1, decision(5, Err(4096))),
+        ] {
+            assert!(refused(sequence, body), "{sequence}: {body:?}");
+        }
+    }
     fn unread(told: &[Body]) -> Vec<Body> {
         let mut j = Journal::new(1).unwrap();
         for &b in told {

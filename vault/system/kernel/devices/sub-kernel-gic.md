@@ -403,7 +403,9 @@ upper bit of the two alone, for a GIC-400 has the lower one at 1 whatever is set
 
 ## MSI backend boundary
 
-`gic_send_ipi` opens with `DSB ISHST`: what the sender stored is visible before the
+`gic_send_ipis` sends one SGI to several CPUs, a bit each, in one write (the TargetList of
+`ICC_SGI1R_EL1` or of `GICD_SGIR`), and `gic_send_ipi` is that for one. In a guest each write is
+a way out to the host ([[sub-kernel-sched]]). It opens with `DSB ISHST`: what the sender stored is visible before the
 IPI is, since a sysreg write and a Device write order with neither a release nor a
 `DMB`. A woken CPU reads what it was woken for, a timer base's head with no lock
 ([[sub-kernel-rendez]]). Linux's `gic_ipi_send_mask` carries the same barrier.

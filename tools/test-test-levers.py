@@ -148,7 +148,7 @@ class Run:
         with open(self.lib, "w") as f:
             f.write(lift(src))
 
-    def bash(self, body, env=None, stub=True, root=None):
+    def bash(self, body, env=None, stub=True, root=None, said=True):
         log = os.path.join(self.t, "cargo.log")
         for old in (log, log + ".crates"):
             if os.path.exists(old):
@@ -165,7 +165,7 @@ class Run:
                       root or self.t, TARGET, rsb, self.lib, body)
         p = subprocess.run(["bash", "-c", script], env=e, capture_output=True, text=True)
         calls = open(log).read().splitlines() if os.path.exists(log) else []
-        return p.returncode, p.stdout + p.stderr, calls
+        return p.returncode, p.stdout + (p.stderr if said else ""), calls
 
     def rust(self, **env):
         rc, out, calls = self.bash('build_userspace_rust; echo "RC=$?"', env)
@@ -252,7 +252,8 @@ class Run:
             real = os.path.join(REPO)
 
             def tmp(args):
-                rc, out, _ = self.bash("test_mode_packages %s" % args, stub=False, root=real)
+                # build.sh takes the list from stdout. On stderr cargo says what it waits for when another build runs.
+                rc, out, _ = self.bash("test_mode_packages %s" % args, stub=False, root=real, said=False)
                 return rc, out.split()
             subprocess.run([sys.executable, os.path.join(real, "tools/patch-crates.py")], check=True)
             for name, args, want in (

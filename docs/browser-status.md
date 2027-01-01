@@ -856,8 +856,9 @@ whole pool across many hosts. WebSockets ran outside that pool. Both now ask the
 queue, with per-process and per-page limits and a reserve for a browser-confirmed load.
 Self-review covered page grants surviving teardown, process swaps, redirects, cancellation,
 worker removal and the window callback. The patch series replayed, the pinned IPC generator
-accepted both messages and focused queue checks passed with stand-ins. Main owns the
-`loads-one-*` Linux runs and download regressions. Runtime verification is pending.
+accepted both messages and focused queue checks passed with stand-ins. On Linux one
+page gets at most 32 lines and one server 5, and with four tabs that ask for more than
+there is a typed address still loads (`loads-one-*`, `loads-all`, round 235).
 
 **Connection accounting follow-up (0019, 2027-01-01).** Main found that preflights
 shared one anonymous allowance across tabs. Carry the peer into those checks and the other
@@ -865,33 +866,35 @@ loads they accompany. Count remote workers across sites as a single page, with a
 sender for background work inside it. Delay the notice by half a second. Self-review covered
 a peer hosting both a tab and a worker, cache attribution, redirects and timer lifetime.
 The series replayed, the IPC generator accepted the worker grant and focused queue checks
-with stand-ins passed. Main has the browser runs including `loads-one-asks` and
-`loads-one-workers`. Those results are pending.
+with stand-ins passed. In round 235 the workers of three websites have between 40 and 48 lines
+together (`loads-one-workers`), and `loads-one-asks` is right.
 
 **Connection queue build correction (0019, 2027-01-01).** Round 225 stopped at
 `CurlConnectionQueue::finished()`. The test double accepted `remove(i)`, which WebKit's
 `Vector` lacks. Use `removeAt(i)` before invoking the callback. Clang reproduced the
 error on the full scheduler source with the pinned WebKit headers and accepted the fix.
 All six scheduling checks with the corrected double passed. The 23 patches replayed.
-Rounds 225, 227 and 228 give no runtime evidence for the affected series. Main has the
-rebuild and browser checks.
+Rounds 225, 227 and 228 give no runtime evidence for the affected series. Round 229
+was the first that compiled it.
 
 **Service worker download decision (0020, 2027-01-01).** Main measured 682 MB in
 the worker while a 600 MB save awaited an answer. Defer the reader's first pull and
 send data in pieces of at most one MiB. Keep an existing buffer segmented. Self-review
 covered a fast answer, cancellation, destruction on the worker and stale client identity.
 The patch series replayed. Focused checks with stand-ins covered a single resume, message
-boundaries, 150 and 600 million bytes and a refused send. Main has the browser checks
-`saves-worker-piles` and `saves-worker-large`. The latter also needs Thylacine, where
-the single-message limit applies. Runtime results are pending.
+boundaries, 150 and 600 million bytes and a refused send. `saves-worker-piles` and
+`saves-worker-large` are right on Linux. On Thylacine a
+worker's file of 150 MB comes whole into ~/downloads (`ls-halcyon-session-boosty`).
 
 **Opening WebSockets (0021, 2027-01-01).** Main's `sockets-stuck` waited over
 five seconds for another page's socket on round 220. The stream thread was blocked in
 `curl_easy_perform`. Use one multi handle for opens and poll established sockets with them.
 Self-review covered cancellation during setup, failed adds, completion identity, EOF on a
 writable socket and the lifetime required by curl 8.24.0 for `CONNECT_ONLY`. All 21 patches
-replayed. Focused checks with stand-ins and the pinned curl headers passed. The browser
-run and device verification remain with Main.
+replayed. Focused checks with stand-ins and the pinned curl headers passed.
+`sockets-stuck` is right on Linux. On Thylacine four
+WebSockets over TLS are answered while a fifth server stays silent, and the line of
+that one ends with its page.
 The inherited branch checker still looks for `chrootCall`, absent since 2a45a3cd45.
 The same failure reproduced on f2620b4ca. Main's 892b650c4e already checks the replacement
 mount flag. Its checker and self-test passed all 27 comparisons over this series.
@@ -900,7 +903,8 @@ mount flag. Its checker and self-test passed all 27 comparisons over this series
 `ReadableByteStreamController::fillReadRequestFromQueue` can enter JavaScript on the
 first read. The posted worker task now takes the VM's lock around that read. The worker
 alone takes the continuation, after the IPC queue has released its connection lock.
-The focused checks and 21-patch replay passed. Browser verification remains pending.
+The focused checks and 21-patch replay passed, and so did the browser's runs with byte
+streams (`saves-worker-bytes`, `saves-worker-rests`, round 235).
 
 **Buffered WebSocket input (0021, 2027-01-01).** Main identified a pause when
 TLS reads ahead and the server then stays silent. The pinned curl requires another read
@@ -908,7 +912,7 @@ after a successful one. With a simulated single readiness event the original loo
 16,384 of 60,000 bytes. Retrying once per turn delivered all 60,000, including when reads
 were capped at 4,000. Self-review and focused checks with stand-ins covered a second active
 stream, a return to waiting on `CURLE_AGAIN`, cancellation, EOF and receive failure. All
-21 patches replayed. Main's `sockets-secure` browser run is pending.
+21 patches replayed. `sockets-secure` is right in round 235.
 
 **WebSocket close deadline (0022, 2027-01-01).** Main reproduced a connection
 surviving the departure of its page on round 224. A silent server could hold the tab's
@@ -918,8 +922,8 @@ the last write. A peer's close could also lose its reply to immediate teardown. 
 the echo drain. Self-review covered blocked writes, departure during a script close,
 late callbacks and release of the connection place. All 22 patches replayed. Focused
 C++ checks with stand-ins covered both close orders, partial writes, cancellation,
-failure, timeout and channel removal. Main has the browser checks including
-`sockets-leaves` and `loads-one-left`.
+failure, timeout and channel removal. The browser's runs `sockets-leaves` and
+`loads-one-left` came after the next paragraph's repair.
 
 Main's review found two regressions in the first draft. EOF, failure or a timeout
 during the echo could replace a valid server close. A page kept for Back could let
@@ -927,7 +931,8 @@ slow writes renew a script close indefinitely. Keep the peer's code and reason a
 notify the network of departure on caching, with the client still attached. Five
 focused C++ checks with stand-ins failed on the draft and passed after the repair.
 Self-review covered late callbacks, repeat suspension and the pending close event.
-All 22 patches replayed. Browser verification of 0022 is pending.
+All 22 patches replayed. All `sockets-*` runs are right in round 235, with
+`sockets-leaves` and `loads-one-left`.
 
 **Service worker download lifetime (0023, 2027-01-01).** Main reproduced a failed
 17,000-byte save after 15 seconds at the question with no page of the site open.
@@ -936,8 +941,9 @@ producing worker while its question or transfer is live. Leave replacement and
 unregistration free to interrupt it. Self-review traced the file queue, failure
 notice and cleanup, including another origin using the same host. Focused C++
 checks with stand-ins covered overlapping files, the last close, idle checks, stale
-connections and a worker restart. All 23 patches replayed. Browser checks for waiting,
-cancellation, release and interruption are pending.
+connections and a worker restart. All 23 patches replayed. The browser's runs for
+waiting, cancellation, release and interruption (`saves-worker-typed`, `-asked-whole`,
+`-kept`, `-freed`, `-freed-asked`, `-freed-beside`, `-left`) are right in round 235.
 
 **Open P3 from review of 0023.** A waiting update can replace the worker when
 the last client leaves, even without `skipWaiting`. An unfinished download can then
@@ -954,7 +960,7 @@ children before the first read. Self-review covered the cloned branches, collect
 replacement, cancellation and worker shutdown. All 23 patches replayed. The pinned bindings
 generator emits the visitor for marking and output constraints. The visitor passed a host
 syntax check with real WTF locks and references and stand-ins for the JS and DOM types.
-Main has the browser rerun. No runtime result for this change yet.
+With it `saves-worker-bytes` is right in round 235.
 
 **Slow consumers (0024, 2027-01-01).** Main measured Linux round 229's browser
 with 600 MB responses. The server finished sending both. With a busy page, the network
@@ -974,11 +980,13 @@ duplicate replies, reentrant unpause and connection retirement. All 24 patches r
 The IPC generator accepted both messages. Host Clang checked the full curl request and
 scheduler, plus delivery fragments with real WTF types. Focused logic checks included
 tiny writes, replay, withdrawal and failed resume. A separate receipt simulation handled
-500 and 600 million bytes. Main has the browser checks `loads-piles`, `saves-worker-passes`,
-`saves-worker-counts`, `loads-drains`, `loads-withdrawn` and `saves-worker-refused`.
+500 and 600 million bytes. In round 235 no process of the browser passes 168 MB in
+`loads-piles` and 89 MB in `saves-worker-passes`, and `saves-worker-counts`,
+`loads-drains`, `loads-withdrawn` and `saves-worker-refused` are right.
 Forage A10 caught a missing directory for the IPC generator's tracking file. The sparse
 manifest now includes `Source/WebKit/Scripts/webkit`.
-The process memory target and runtime behavior of 0024 remain unverified.
+The limit on memory is measured on Linux alone. On Thylacine the whole device set is
+right with 0024, and no process was measured there for it.
 
 **Synchronous loads behind paused transfers (0024, 2027-01-01).** Main's review
 of b2d29bf9f found a deadlock. Five paused responses can fill one server's ordinary
@@ -995,13 +1003,13 @@ The 24 patches replayed. The message and parameter generators and host syntax ch
 for the curl request and scheduler passed. Eleven compile-time queue checks with
 stand-ins passed. They rejected five variants that removed the reserve, pooled the
 classes, lost a release, omitted curl host headroom or skipped an eligible waiter.
-Main has `loads-sync`, `loads-sync-worker`, `loads-sync-imports`, `loads-sync-asks`,
-`loads-sync-both` and the longer `saves-worker-thinks` check. Browser results for
-this revision are pending. Main is tracking receipt integrity separately (P3).
+`loads-sync`, `loads-sync-worker`, `loads-sync-imports`, `loads-sync-asks`,
+`loads-sync-both` and the longer `saves-worker-thinks` are right in round 235.
+Main is tracking receipt integrity separately (P3).
 The memory bound assumes that the recipient acknowledges batches after delivery.
 
 **Ordinary redirects and preflights (0024, 2027-01-01).** Main reproduced a
-deadlock with six cross-origin requests on Linux round 229, before 0024. All three
+deadlock with six cross-origin requests. All three
 runs of `loads-led-asks` stalled with nine-byte redirect bodies. All three passed
 with empty bodies. The old transfers paused at their headers and held every
 ordinary place needed for the next preflight. Extend the early cancellation from
@@ -1011,8 +1019,8 @@ Self-review covered refusal, manual redirects, HSTS upgrades, pending downloads 
 handle removal. All 24 patches replayed. Host Clang checked the changed fragment
 with WebKit's curl request and WTF references. Ten compile-time queue cases with
 stand-ins reproduced the old stall at five and six, passed the four-request and
-empty-body controls, and drained the revised cases. Main has the browser rerun
-and `loads-led-few` control. Runtime results for this revision are pending.
+empty-body controls, and drained the revised cases. `loads-led-asks` and its control
+`loads-led-few` are right in round 235.
 
 **Service workers answering waiting workers (0024, 2027-01-01).** Main's Linux
 round 233 passed `loads-sync`, `loads-sync-worker`, `loads-sync-imports`,
@@ -1035,8 +1043,48 @@ All 24 patches replayed. Host Clang checked the curl request and scheduler, and
 the context fragments with WebKit's WTF types. Fifteen compile-time queue cases
 and a separate event matching check passed with stand-ins. They caught eight
 variants across admission, rechecking, sender, context, page, worker and event
-lifetime. Browser runs of this change, including `loads-sync-served` and
-`loads-sync-served-late`, are pending with Main.
+lifetime. `loads-sync-served`, `loads-sync-served-late` and `loads-sync-served-asks`,
+where the service worker's own request needs a preflight, are right in round 235.
+
+**Service worker output (0025, 2027-01-01).** Main measured round 233
+on Linux before this fix. After approval, `saves-worker-slow` held the writer
+alone for eight seconds. Only 107 MB of a 1 GB file reached disk and the network
+process held 879 MB. With the whole network process stopped, `saves-worker-stops`
+left 698 MB with the worker and about 280 MB in shared buffers in transit.
+`loads-served-piles` held the receiving page busy and measured 1,211 MB in the
+process shared by the page and its worker. Each case failed three times.
+
+Limit each fetch to eight outstanding pieces of at most 1 MiB. Confirm writes
+after `writeAll` and page consumption through the existing loader receipts.
+Delay the next stream read, upstream receipt release and EOF as appropriate.
+Already built bodies, blob input and a script's own queues can still occupy
+producer memory. Self-review covered the decision racing pushed data, worker
+teardown, cancellation, local response rejection and the final partial piece.
+
+Replayed 25 patches and generated the three changed IPC receivers. Host Clang
+checked delivery and continuation fragments with WebKit types and stand-ins.
+Seven compile-time cases covered both destinations, a 100 MiB plus 17 byte
+chunk, empty input, out-of-order replies, cancellation, a failed send and
+forwarded data. Seven deliberately broken variants failed. All 449 existing
+test faults applied to scratch sources. Browser runs and post-fix memory
+measurements are pending with Main.
+
+**Worker shutdown after EOF (0025, 2027-01-01).** Main found in review
+that 5a29e8627 could fail a complete answer on a worker update while the page
+or writer still owed a receipt. It could also discard a completed navigation
+awaiting a decision. Keep the decision with the navigation client. After
+shutdown it can send a completed body of up to 8 MiB in one window. For data
+already submitted, queue EOF after the last piece on the same connection.
+A live worker still waits for receipts. An unsent tail at shutdown fails.
+
+Self-review covered decision ordering under the connection lock, late replies,
+cancellation and file queue ordering. All 25 patches replayed. Host Clang
+checked the sender and shutdown paths with WebKit buffers and stand-ins.
+The earlier shutdown path failed the new checks. All 23 compile-time cases
+passed on the revision, including both destinations, the exact limit, one
+byte over, a failed send and retirement after the last refill. All 453 test
+faults applied to scratch sources. Browser verification of `loads-served-over`
+and the other worker cases is with Main.
 
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 

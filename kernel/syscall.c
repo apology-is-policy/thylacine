@@ -2225,18 +2225,65 @@ static s64 sys_write_weft_fastpath(struct Proc *p, hidx_t h, u64 buf_va,
     return r;
 }
 
-// One step of a user write: stage the user bytes in kernel memory and write them to
-// the file, which the caller holds, at its cursor or at `off`: one write, however many
-// pieces they are in. The caller judged the range or the vector.
+// One call's transfer, and where its next step goes.
+struct rw_run {
+    struct rw_file f;
+    bool write;
+    bool conv;          // a conversation's file (QTPOLL)
+    bool stored;        // Dev.stored
+    bool positioned;
+    s64  off;
+};
+
+// Behind a step that moved `n` of the `asked` bytes: the place of the next, and whether
+// there is one to be while bytes are left (spoor_rw_user).
+static bool rw_run_on(struct rw_run *r, u64 n, u64 asked) {
+    if (r->conv) {
+        // What stops the rest is not this caller's to hear (9p_wire.h).
+        if (!r->positioned || (u64)r->off < P9_DATA_ASK) r->off = 0;
+        r->off       |= (s64)(P9_DATA_ASK | P9_DATA_REST);
+        r->positioned = true;
+    } else if (r->positioned) {
+        r->off += (s64)n;
+    }
+    // Whether to wait is the handle's to say on some Devs, the open file's on the
+    // rest (Dev.read_now).
+    return r->stored || (r->write && !(n < asked && (r->f.nowait ||
+                                                     (spoor_flag_get(r->f.c) & CNONBLOCK))));
+}
+
+// Whether the `rest` of a stage serves the next step, behind one that took `took`, while
+// the call has `behind` more than the stage. If not, it is staged again with what is
+// behind it. An end that is less than the Dev took last would be a message by itself, one
+// more for each stage, and a round trip costs more than the copy. One that 9P may hold
+// back would count as written, in the middle of a call, before its server has it. Of a
+// full stage at least half is used so, and no byte is copied more than twice.
+static bool rw_stage_serves(u64 rest, u64 took, u64 behind) {
+    return rest > 0 && (behind == 0 || (rest >= took && rest > DEV9P_WB_STAGE_MAX));
+}
+_Static_assert(DEV9P_WB_STAGE_MAX <= SYS_RW_MAX / 2u, "of a full stage at least half is used");
+
+// Up to a stage of a user write: the user bytes in kernel memory, once, and written from
+// there to the file, which the caller holds, in as many steps as its Dev makes of them. A
+// server with a small message takes little at a time, and staging the rest for each would
+// copy a long write many times over. The caller judged the range or the vector.
+//
+// `left` is all that the call has yet to write.
+//
+// `*on`: whether the call goes on behind this. A stop between two steps ends it early
+// with the call going on, for the caller parks for that and is to hold no stage then.
 //
 // With no room for a stage the transfer goes on with what the frame holds, as a
-// file's may end early. A message's may not (spoor_keeps_messages), so that one is
-// refused.
-static s64 spoor_write_staged(struct Proc *p, struct rw_file f, const struct sys_user *u,
-                              u64 len, bool positioned, s64 off) {
+// file's may end early; that is a short step, and with O_NONBLOCK the answer. A
+// message's may not (spoor_keeps_messages), so that one is refused.
+static s64 spoor_write_staged(struct Proc *p, struct rw_run *r, const struct sys_user *u,
+                              u64 len, u64 left, bool *on) {
+    struct Thread *t = current_thread();
+    const u64 asked = len;
     u8 frame[SYS_RW_STACK];
     struct sys_stage st;
-    const bool whole = spoor_keeps_messages(f.c);
+    const bool whole = spoor_keeps_messages(r->f.c);
+    *on = false;
     u8 *scratch = sys_stage_take(p, &st, frame, len, /*shortens=*/!whole);
     if (!scratch) {
         if (whole)                                   return -T_E_NOMEM;
@@ -2246,13 +2293,23 @@ static s64 spoor_write_staged(struct Proc *p, struct rw_file f, const struct sys
     // #100 (ER-3): a copy-in fault is EFAULT. This is the arm that actually
     // fires on a genuinely unmapped page -- the caller's sys_validate_user_buf is
     // only a range check.
-    s64 wr = sys_user_move(u, scratch, len, /*in=*/true) == len
-                 ? rw_file_write(f, scratch, len, positioned, off) : -T_E_FAULT;
+    s64 n    = -T_E_FAULT;
+    u64 done = 0;
+    if (sys_user_move(u, scratch, len, /*in=*/true) == len) {
+        for (;;) {
+            n   = rw_file_write(r->f, scratch + done, len - done, r->positioned, r->off);
+            *on = n > 0 && rw_run_on(r, (u64)n, asked - done);
+            if (n > 0) done += (u64)n;
+            if (!*on || done >= len || !rw_stage_serves(len - done, (u64)n, left - len)) break;
+            sched_yield_if_asked();
+            if (thread_stop_requested(t) || thread_die_pending(t)) break;
+        }
+    }
     sys_stage_drop(p, &st);
-    return wr;
+    return done > 0 ? (s64)done : n;
 }
 
-// The read twin: read into kernel memory and copy out. A fault on the way out is
+// One step of a user read: read into kernel memory and copy out. A fault on the way out is
 // EFAULT. A stored file has its bytes still, so those the caller did get are the
 // answer; any other's are LOST. The cursor goes by the answer, in one step: one that
 // went by what was read and came back would meet a peer thread's lseek in between.
@@ -2307,32 +2364,25 @@ static s64 spoor_read_staged(struct Proc *p, struct rw_file f, const struct sys_
 static s64 spoor_rw_user(struct Proc *p, struct rw_file f, struct sys_user u, u64 total,
                          bool write, bool positioned, s64 off) {
     struct Spoor *c = f.c;
-    const bool conv = (c->qid.type & QTPOLL) != 0;
-    const u64  most = conv ? SYS_RW_CONV : SYS_RW_MAX;
-    const bool file = spoor_is_stored(c);
+    struct rw_run r = {
+        .f = f, .write = write, .conv = (c->qid.type & QTPOLL) != 0, .stored = spoor_is_stored(c),
+        .positioned = positioned, .off = off,
+    };
+    const u64 most = r.conv ? SYS_RW_CONV : SYS_RW_MAX;
     struct Thread *t = current_thread();
     u64 done = 0;
     s64 n;
     if (total > SYS_RW_CALL) total = SYS_RW_CALL;
     do {
-        u64 step = (total - done < most) ? total - done : most;
-        n = write ? spoor_write_staged(p, f, &u, step, positioned, off)
-                  : spoor_read_staged(p, f, &u, step, positioned, off);
+        u64  step = (total - done < most) ? total - done : most;
+        bool on;
+        n = write ? spoor_write_staged(p, &r, &u, step, total - done, &on)
+                  : spoor_read_staged(p, f, &u, step, r.positioned, r.off);
         if (n <= 0) break;
         done   += (u64)n;
         u.skip += (u64)n;
-        if (conv) {
-            // What stops the rest is not this caller's to hear (9p_wire.h).
-            if (!positioned || (u64)off < P9_DATA_ASK) off = 0;
-            off       |= (s64)(P9_DATA_ASK | P9_DATA_REST);
-            positioned = true;
-        } else if (positioned) {
-            off += n;
-        }
-        // Whether to wait is the handle's to say on some Devs, the open file's on the
-        // rest (Dev.read_now).
-        if (!file && (!write || ((u64)n < step &&
-                                 (f.nowait || (spoor_flag_get(c) & CNONBLOCK))))) break;
+        if (!write) on = rw_run_on(&r, (u64)n, step);
+        if (!on) break;
         // Nothing here has to sleep, and the entries may all name the same memory, so
         // a call can go on for 2 GiB on no more than its own CPU. Nor does every sleep
         // park for a stop: a held write's flush puts one off (Thread.stop_held). The

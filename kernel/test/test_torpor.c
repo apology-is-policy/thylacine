@@ -557,6 +557,36 @@ static volatile s64  g_tqw_woken;
 static volatile bool g_tqw_exited;
 static struct Proc  *g_tqw_proc;
 
+// torpor.a_waker_stopped_at_its_call -- the waker holds the waiter's record until the clear of
+// wake_held, and the waiter waits for that. So its interrupt goes out behind it.
+void test_torpor_a_waker_stopped_at_its_call(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    struct Proc *p = proc_alloc();
+    TEST_ASSERT(p != NULL, "proc_alloc failed");
+    s64 r = sys_burrow_attach_for_proc(p, PAGE_SIZE);
+    if (r <= 0) test_proc_free_drained(p);
+    TEST_ASSERT(r > 0, "burrow_attach failed");
+    tq_reset((u64)r, 60ll * 1000000ll);
+    g_tq_t[0] = thread_create(p, tq_entry);
+    if (!g_tq_t[0]) test_proc_free_drained(p);
+    TEST_ASSERT(g_tq_t[0] != NULL, "thread_create(waiter) failed");
+    g_tq_tid[0] = g_tq_t[0]->tid;
+    g_tq_t[0]->cpu_pinned = true;
+    ready_on(1, g_tq_t[0]);
+    bool slept = tq_asleep(p, 0);
+    test_stop_at_calls(&g_tq_done[0]);
+    s64 woken = sys_torpor_wake_for_proc(p, g_tq_va, 1);
+    test_stop_at_calls(NULL);
+    bool finished = tq_finished(0);
+    (void)sys_torpor_wake_for_proc(p, g_tq_va, (u32)~0u);
+    test_thread_join_last(p, &g_tq_exited[0]);
+    test_proc_free_drained(p);
+    TEST_ASSERT(finished, "control: the waiter ended");
+    TEST_ASSERT(slept && woken == 1 && test_stops(false) != 0u, "premise: the waiter slept, and its CPU was called");
+    TEST_ASSERT(test_stops(true) == 0u, "a waiter that could run waits for the CPU that woke it");
+}
+
 static void tqw_entry(void) {
     g_tqw_woken = sys_torpor_wake_for_proc(g_tqw_proc, g_tq_va, 1);
     test_thread_park_terminal(&g_tqw_exited);

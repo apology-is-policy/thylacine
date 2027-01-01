@@ -406,7 +406,10 @@ struct hy_call {
     volatile long rc;
     u8            buf[2048];
 };
-static struct hy_call g_hy_call[3];
+static struct hy_call *fx_hy_call(void) {
+    static void *slot;
+    return test_fixture(&slot, 3 * sizeof(struct hy_call));
+}
 
 static void hy_call_entry(void *arg) {
     struct hy_call *k = arg;
@@ -415,7 +418,7 @@ static void hy_call_entry(void *arg) {
 }
 
 static long hy_rc(u32 i) {
-    return __atomic_load_n(&g_hy_call[i].rc, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&fx_hy_call()[i].rc, __ATOMIC_ACQUIRE);
 }
 
 // Blocking ends; a slot starts the call and is asleep in it on return.
@@ -427,12 +430,12 @@ static bool hy_make_blocking(void) {
 }
 
 static bool hy_block(u32 i, int end, bool write, u32 n) {
-    g_hy_call[i].end   = end;
-    g_hy_call[i].write = write;
-    g_hy_call[i].n     = n;
-    g_hy_call[i].rc    = HY_PENDING;
-    hy_fill(g_hy_call[i].buf, 100 + i, write ? n : 0);
-    if (!test_dying_start(&g_hy_slot[i], hy_call_entry, &g_hy_call[i], /*dead_now=*/false)) return false;
+    fx_hy_call()[i].end   = end;
+    fx_hy_call()[i].write = write;
+    fx_hy_call()[i].n     = n;
+    fx_hy_call()[i].rc    = HY_PENDING;
+    hy_fill(fx_hy_call()[i].buf, 100 + i, write ? n : 0);
+    if (!test_dying_start(&g_hy_slot[i], hy_call_entry, &fx_hy_call()[i], /*dead_now=*/false)) return false;
     TEST_YIELD_UNTIL_SOFT(test_dying_parked(&g_hy_slot[i]));
     return test_dying_parked(&g_hy_slot[i]);
 }
@@ -469,7 +472,7 @@ void test_hypha_blocking_message_wakes_reader(void) {
     TEST_EXPECT_EQ(hy_send(0, hy_buf()->out, 40), 40L, "a message arrives");
     TEST_ASSERT(hy_returned(0), "the reader wakes");
     TEST_EXPECT_EQ(hy_rc(0), 40L, "with it");
-    TEST_ASSERT(hy_same(g_hy_call[0].buf, 3, 0, 40), "whole");
+    TEST_ASSERT(hy_same(fx_hy_call()[0].buf, 3, 0, 40), "whole");
     TEST_EXPECT_EQ(hypha_hooks_for_test(g_end[1]), 0u, "its hook is off the list");
     if (!hy_reap(0)) return;
     hy_close(0);
@@ -580,8 +583,8 @@ static void hy_stream_send(void *arg) {
     (void)arg;
     for (u32 m = 0; m < HY_STREAM; m++) {
         u32 n = hy_stream_len(m);
-        hy_fill(g_hy_call[0].buf, m, n);
-        if (hy_send(0, g_hy_call[0].buf, n) != (long)n) {
+        hy_fill(fx_hy_call()[0].buf, m, n);
+        if (hy_send(0, fx_hy_call()[0].buf, n) != (long)n) {
             __atomic_fetch_add(&g_hy_stream_bad, 1u, __ATOMIC_RELAXED);
             break;
         }
@@ -594,8 +597,8 @@ static void hy_stream_recv(void *arg) {
         // Every third message in pieces.
         u32 piece = m % 3 ? 2048u : 1 + n / 3;
         while (at < n) {
-            long r = hy_recv(1, g_hy_call[1].buf, piece);
-            if (r <= 0 || (u32)r > n - at || !hy_same(g_hy_call[1].buf, m, at, (u32)r)) {
+            long r = hy_recv(1, fx_hy_call()[1].buf, piece);
+            if (r <= 0 || (u32)r > n - at || !hy_same(fx_hy_call()[1].buf, m, at, (u32)r)) {
                 __atomic_fetch_add(&g_hy_stream_bad, 1u, __ATOMIC_RELAXED);
                 return;
             }
@@ -1733,9 +1736,9 @@ static bool hn_set(struct Proc *p, hidx_t h) {
 static struct { struct Proc *p; hidx_t h; bool write; u32 n; bool stuck; } g_hn;
 static void hn_entry(void *arg) {
     (void)arg;
-    s64 r = g_hn.write ? sys_write_for_proc(g_hn.p, g_hn.h, g_hy_call[0].buf, g_hn.n)
-                       : sys_read_for_proc(g_hn.p, g_hn.h, g_hy_call[0].buf, g_hn.n);
-    __atomic_store_n(&g_hy_call[0].rc, (long)r, __ATOMIC_RELEASE);
+    s64 r = g_hn.write ? sys_write_for_proc(g_hn.p, g_hn.h, fx_hy_call()[0].buf, g_hn.n)
+                       : sys_read_for_proc(g_hn.p, g_hn.h, fx_hy_call()[0].buf, g_hn.n);
+    __atomic_store_n(&fx_hy_call()[0].rc, (long)r, __ATOMIC_RELEASE);
 }
 static long hn_call(struct Proc *p, hidx_t h, bool write, u32 n) {
     if (g_hn.stuck) return -7775;
@@ -1743,7 +1746,7 @@ static long hn_call(struct Proc *p, hidx_t h, bool write, u32 n) {
     g_hn.h     = h;
     g_hn.write = write;
     g_hn.n     = n;
-    __atomic_store_n(&g_hy_call[0].rc, HY_PENDING, __ATOMIC_RELEASE);
+    __atomic_store_n(&fx_hy_call()[0].rc, HY_PENDING, __ATOMIC_RELEASE);
     if (!test_dying_start(&g_hy_slot[0], hn_entry, NULL, /*dead_now=*/false)) return -7776;
     TEST_YIELD_UNTIL_SOFT(hy_rc(0) != HY_PENDING || test_dying_parked(&g_hy_slot[0]));
     long r = hy_rc(0);

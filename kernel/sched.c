@@ -110,17 +110,18 @@ struct CpuSched {
     //
     // Race semantics: peer's read can stall behind this CPU's wfi-exit clear,
     // causing a spurious IPI to a CPU that just woke up. The IPI handler is a
-    // no-op + count, so the spurious IPI is harmless. `volatile` is sufficient --
-    // single-store/single-load with no derived data; relaxed atomic semantics.
+    // no-op + count, so the spurious IPI is harmless. It is set by a release behind
+    // the clearing of `called` (mark_idle), and read by an acquire where that is
+    // read too; elsewhere a single load with no derived data.
     //
     // SMP redesign: cpu0 now has a real in-tree idle (bootcpu_idle) running the
     // same idle loop as the secondaries, so cpu0's flag toggles like any other
     // CPU's (the old "boot CPU stays FALSE forever" no longer holds). And since
     // #868 cpu0 ATTACHES IPI_RESCHED (smp_boot_cpu_ipi_init), so a peer's notify
     // wakes cpu0's idle immediately like any secondary -- cpu0 is a full SGI peer
-    // (TI-2: cpu0's idle now arms a 100 ms ONE-SHOT backstop, not the 1 kHz
-    // periodic; #868's reliable IPI is the primary wake, the one-shot self-heals
-    // a hypothetical dropped IPI). Modeled in `scheduler.tla` by `EnterWFI` +
+    // (TI-2: cpu0's idle arms a ONE-SHOT, not the 1 kHz periodic; #868's reliable
+    // IPI is the wake, and the one-shot's re-poll would heal a dropped one within
+    // 4 to 128 ms, struct idle_sleep). Modeled in `scheduler.tla` by `EnterWFI` +
     // `IPI_Deliver`-clears-`wfi[dst]`.
     volatile bool  idle_in_wfi;
 
@@ -134,13 +135,12 @@ struct CpuSched {
 
     // prowl-3a (docs/PROWL-DESIGN.md section 3.4; I-8/I-17 untouched): cumulative
     // ns THIS CPU spent parked in the idle loop -- the per-CPU meter denominator
-    // for /ctl/cpu (utilization = 1 - d(idle_ns)/d(wall) across polls). The
-    // GLOBAL g_wc_idle_ns already sums this; the per-CPU split is a small
-    // extension since the idle park runs per-CPU on a cpu_pinned idle thread that
-    // never migrates. Single-writer per CPU (only this CPU's idle charges its own
-    // slot, cs stable across the park); a cross-CPU reader (devctl) __atomic_loads
-    // it. RELAXED -- a monotonic counter the reader diffs across polls.
-    u64            idle_ns;
+    // for /ctl/cpu (utilization = 1 - d(idle_ns)/d(wall) across polls). One word, so
+    // that a reader on another CPU sees a park that is under way and never one that
+    // counts twice or not at all as it ends: twice the ns, and while the CPU is parked
+    // twice (the ns less the clock at the park's start), plus 1 (idle_clock_at). Only
+    // this CPU's idle writes it, and never migrates.
+    u64            idle_clock;
 
     // V-4c-2b (docs/VIVARIUM.md section 6.17): context switches performed ON
     // this CPU -- the kernel source for the diorama's /proc/stat `ctxt`. Stamped
@@ -148,9 +148,33 @@ struct CpuSched {
     // the `cs` already in hand, so it costs one store to a line this CPU is
     // already writing. Single-writer per CPU (the switching CPU owns its own
     // slot); a cross-CPU reader (devctl) __atomic_loads it, RELAXED, exactly as
-    // for idle_ns. READ-ONLY telemetry: no scheduling decision reads it, so
+    // for idle_clock. READ-ONLY telemetry: no scheduling decision reads it, so
     // I-8 / I-17 / the EEVDF math are untouched (the prowl-3a discipline).
     u64            nctxt;
+
+    // Only this CPU's idle reads or writes it, with IRQs masked.
+    struct idle_sleep sleep;
+
+    // When another CPU first called this one to come for work since it last marked itself
+    // idle, or 0. Whoever calls it writes this before the interrupt; only the marking clears
+    // it. So one that is marked and called has an interrupt on its way, and one that was
+    // called a while ago does not come. It is not called again, and nothing more is placed on
+    // it (specs/sched_call.tla). One that lets a deadline of its own pass was called before
+    // any of them, by its timer, and whoever finds that writes a time as long ago as that
+    // (note_late_peers).
+    u64            called;
+
+    // When this CPU last ran as far as another can tell: its last tick, or the end of its
+    // last sleep.
+    u64            ran;
+
+    // This CPU is looking at the deadlines and has come late for that: one of its own is long
+    // past, or it was called a while before it came (timerwait_tick). What it wakes by this look
+    // it gives away. `late_at`: when it had last done so. For SCHED_CALL_NS from then on it takes
+    // nothing from a CPU that was called just now, for that may be on its way. Both are this
+    // CPU's alone, with IRQs masked.
+    bool           came_late;
+    u64            late_at;
 };
 
 static struct CpuSched g_cpu_sched[DTB_MAX_CPUS];
@@ -225,6 +249,65 @@ static u8 g_need_resched[DTB_MAX_CPUS];
 // branch per unlock + one store per OUTERMOST acquire.
 static volatile u64 g_spin_outer_acquire[DTB_MAX_CPUS];
 
+#ifdef KERNEL_TESTS
+static bool (*volatile g_send_ipis)(u32 cpus, u32 sgi_intid) = gic_send_ipis;
+bool sched_sender_for_test(bool (*send)(u32 cpus, u32 sgi_intid)) {
+    bool had = g_send_ipis != gic_send_ipis;
+    g_send_ipis = send ? send : gic_send_ipis;
+    return had;
+}
+#endif
+
+// Out of line, with the sending as its last act: whoever may have to send, in every wait for a
+// lock too, keeps nothing on the stack for it. The end of a wake is in the deepest chain of a
+// kernel stack, and once more in the interrupt on top (tools/check-kernel-stack.py).
+static __attribute__((noinline)) void interrupt_cpus(u32 cpus) {
+#ifdef KERNEL_TESTS
+    (void)g_send_ipis(cpus, IPI_RESCHED);
+#else
+    (void)gic_send_ipis(cpus, IPI_RESCHED);
+#endif
+}
+
+// Behind a load that saw one owed. An interrupt handler in between may have sent the same. One
+// interrupt for all of them: each was noted as called when the call was made, and with one for
+// each a host that stops this CPU at the first leaves the others asleep and passed over.
+static void send_owed(struct Thread *t) {
+    u8 owed = t->calls_owed;
+    t->calls_owed = 0;
+    if (owed) interrupt_cpus(owed);
+}
+
+// Have other CPUs look at what there is for them. In a guest an interrupt is a way out to the
+// host, and a busy one runs something else then: a lock that this CPU holds is held for as long,
+// and the thread that was woken needs it to leave its wait. So the interrupt goes out when the
+// last lock is let go (spin_preempt_dec), or ahead of a wait for one (spin_waits). Until then
+// nothing switches this thread out, and a caller with IRQs masked and no lock sends at once: no
+// call waits for a thread that does not run.
+//
+// A handler counts from what it found (irq_locks), and has sent all of its own when it ends.
+// The code that it interrupted may hold its lock for long, or wait for a CPU that is not run.
+// What that code owes goes out with the handler's last lock too. A tick always takes one: so a
+// hold with IRQs on delays a call by a tick at most.
+_Static_assert(DTB_MAX_CPUS <= 8, "struct Thread's calls_owed has a bit for each CPU");
+void sched_call_cpus(u32 cpus) {
+    struct Thread *t = current_thread();
+    if (t && t->magic == THREAD_MAGIC && t->preempt_count > t->irq_locks)
+        t->calls_owed |= (u8)cpus;
+    else
+        interrupt_cpus(cpus);
+}
+
+// Around what an interrupt has a handler do. Handlers do not nest.
+void sched_irq_enter(void) {
+    struct Thread *t = current_thread();
+    if (t && t->magic == THREAD_MAGIC) t->irq_locks = (u8)t->preempt_count;
+}
+void sched_irq_leave(void) {
+    struct Thread *t = current_thread();
+    if (t && t->magic == THREAD_MAGIC) t->irq_locks = 0;
+}
+
 void spin_preempt_inc(void) {
     struct Thread *t = current_thread();
     if (!t || t->magic != THREAD_MAGIC) return;
@@ -245,7 +328,13 @@ void spin_preempt_dec(void) {
         extinction_with_addr(
             "spin_unlock without a counted lock (preempt underflow)",
             (uintptr_t)__builtin_return_address(0));
+    if (t->calls_owed && t->preempt_count - 1u == t->irq_locks) send_owed(t);
     t->preempt_count--;
+}
+
+void spin_waits(void) {
+    struct Thread *t = current_thread();
+    if (t && t->magic == THREAD_MAGIC && t->calls_owed) send_owed(t);
 }
 
 // spinlock.h's leaf discipline. Written only by the holder, between its
@@ -489,31 +578,118 @@ static volatile bool g_sched_notify_enabled;
 // (the spread is approximate, not strictly fair).
 static volatile u32 g_idle_place_rotate;
 
+// This CPU says that it is idle, and that nobody has called it since. In this order: whoever
+// sees the mark sees no call that was made before it.
+static void mark_idle(struct CpuSched *cs) {
+    __atomic_store_n(&cs->called, 0ull, __ATOMIC_RELAXED);
+    __atomic_store_n(&cs->idle_in_wfi, true, __ATOMIC_RELEASE);
+}
+
+static bool marked_idle(const struct CpuSched *cs) {
+    return __atomic_load_n(&cs->idle_in_wfi, __ATOMIC_ACQUIRE);
+}
+
+// Whoever is about to send a CPU an interrupt notes that there first, and masks IRQs until
+// it is sent or owed (send_call): a switch in between would leave that CPU asleep and passed over
+// until the caller runs again. True if nobody had called it since it marked itself idle.
+static bool note_call(struct CpuSched *cs, u64 now) {
+    u64 none = 0;
+    return __atomic_compare_exchange_n(&cs->called, &none, now, false,
+                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+
+static bool first_call(struct CpuSched *cs, u64 now) {
+    return marked_idle(cs) && note_call(cs, now);
+}
+
+// That CPU was called at `then` at the latest, whoever may have called it again since. One that
+// has come and marked itself behind the load is left as it is.
+static void note_called_before(struct CpuSched *cs, u64 then) {
+    u64 called = __atomic_load_n(&cs->called, __ATOMIC_RELAXED);
+    while (called && (s64)(called - then) > 0 &&
+           !__atomic_compare_exchange_n(&cs->called, &called, then, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { }
+}
+
+#ifdef KERNEL_TESTS
+static u32 g_calls_open;
+u32 sched_calls_open_for_test(void) { return __atomic_load_n(&g_calls_open, __ATOMIC_RELAXED); }
+#endif
+
+static void send_call(unsigned cpu) {
+#ifdef KERNEL_TESTS
+    const struct Thread *t = current_thread();
+    if (!irqs_masked() && !(t && t->preempt_count)) __atomic_fetch_add(&g_calls_open, 1u, __ATOMIC_RELAXED);
+#endif
+    sched_call_cpus(1u << cpu);
+}
+
+// It was called, and that is so long ago. Another CPU may have written the time behind `now`.
+static bool called_for(const struct CpuSched *cs, u64 now, u64 ns) {
+    u64 called = __atomic_load_n(&cs->called, __ATOMIC_RELAXED);
+    return called && (s64)(now - called) >= (s64)ns;
+}
+
+static bool stays_away(const struct CpuSched *cs, u64 now) {
+    return called_for(cs, now, SCHED_CALL_NS);
+}
+
+static bool called_just_now(const struct CpuSched *cs, u64 now) {
+    return __atomic_load_n(&cs->called, __ATOMIC_RELAXED) && !stays_away(cs, now);
+}
+
+// This CPU is at rest: its idle is current and nothing is queued behind that. What
+// it readies now it runs itself, at the end of the interrupt or of the park that it
+// is in: another CPU would have to be woken for it. idle_in_wfi does not say so, being
+// FALSE from the end of the WFI on, that is for every deadline and every interrupt
+// that ended it. Only the CPU that asks can be at rest: for any other's `cs` the answer
+// is no, for an idle never moves and so is current on its own CPU alone.
+//
+// One that comes late for a deadline does not take the sleeper: that would sleep here again
+// and be late again, for as long as the host is slow to run this CPU and nobody else is awake
+// to serve it (serve_late_peers). On another it is late once. With no other CPU idle it
+// stays all the same.
+static bool cpu_rests(struct CpuSched *cs) {
+    struct Thread *cur = current_thread();
+    return cur && cur == cs->idle && !cs->came_late && !cpu_has_queued_work(cs);
+}
+
 // Pick an IDLE peer (one that announced idle_in_wfi) to PLACE a waking thread on,
 // so it runs there NOW -- ready_on enqueues on the peer + sched_notify_cpu IPIs
 // it -- instead of the enqueue-locally + kick-ONE-peer-to-PULL path the retired
 // 1 kHz re-poll backstopped (the TI-3 boot regression). Returns prev_cpu when
-// the waker is itself idle (it runs the work on its own IRQ-return -- no needless
-// migration) OR no peer is idle (the saturated regime: keep local; the busy-side
-// overload kick (TI-4c) then rebalances). The idle_in_wfi read is the same
-// volatile hint sched_notify_idle_peer uses; a stale TRUE only costs a harmless
+// the waker is itself at rest (it runs the work on its own IRQ-return -- no needless
+// migration; the second of a burst goes to a peer), and DTB_MAX_CPUS when no CPU is
+// idle (the saturated regime: the caller keeps it local or places it by capacity; the
+// busy-side overload kick (TI-4c) then rebalances). The idle_in_wfi read is the same
+// hint sched_notify_idle_peer uses; a stale TRUE only costs a harmless
 // IPI to a just-woken CPU. The place+IPI no-lost-wake is sched_tickless.tla's
 // register-then-observe (idle_in_wfi set BEFORE the peer's arm + WFI); safety
 // under an arbitrary target is sched_alpha.tla's non-deterministic Place.
-static unsigned select_idle_target(unsigned prev_cpu) {
-    if (prev_cpu < DTB_MAX_CPUS && g_cpu_sched[prev_cpu].idle_in_wfi)
-        return prev_cpu;
-    if (smp_cpu_online_count() <= 1) return prev_cpu;
+//
+// One that was called and has not come gets nothing more: it may not be run at all. But a
+// CPU that has come late itself (came_late) may have more sleepers than there are idle ones, and
+// here each of them would be late again at every wake. Those go to one that was called just
+// now, where they wait behind another once: if it does not come, this CPU takes them back at
+// its next look, and by then it counts as one that stays away.
+static unsigned select_idle_target(const struct Thread *t, unsigned prev_cpu) {
+    if (prev_cpu >= DTB_MAX_CPUS) return DTB_MAX_CPUS;
+    struct CpuSched *me = &g_cpu_sched[prev_cpu];
+    if (cpu_rests(me)) return prev_cpu;
+    if (smp_cpu_online_count() <= 1) return DTB_MAX_CPUS;
+    bool late = me->came_late && t->sleep_timedout;
+    u64 now = late ? timer_now_ns() : 0;
+    unsigned second = DTB_MAX_CPUS;
     u32 base = t_atomic_fetch_add_relaxed_u32((u32 *)&g_idle_place_rotate, 1u);
     for (unsigned k = 0; k < DTB_MAX_CPUS; k++) {
         unsigned i = (unsigned)((base + k) % DTB_MAX_CPUS);
         if (i == prev_cpu) continue;
         struct CpuSched *peer = &g_cpu_sched[i];
-        if (!peer->initialized) continue;
-        if (!peer->idle_in_wfi) continue;
-        return i;
+        if (!peer->initialized || !marked_idle(peer)) continue;
+        if (!__atomic_load_n(&peer->called, __ATOMIC_RELAXED) && !cpu_has_queued_work(peer)) return i;
+        if (late && second == DTB_MAX_CPUS && called_just_now(peer, now)) second = i;
     }
-    return prev_cpu;
+    return second;
 }
 
 // Affinity-ready predicate (the priority/affinity pluggable seam, user-ratified
@@ -549,10 +725,10 @@ unsigned select_target_cpu(struct Thread *t, unsigned prev_cpu) {
     // stays UP-like (no cross-CPU placement; the ready_on cross-CPU enqueue test
     // relies on the placed thread sitting still until removed). Composes with
     // HMP: on a hetero topology the capacity placement below applies when no
-    // peer is idle.
+    // CPU is idle, the waking one included.
     if (g_sched_notify_enabled) {
-        unsigned idle = select_idle_target(prev_cpu);
-        if (idle != prev_cpu && thread_may_run_on(t, idle)) return idle;
+        unsigned idle = select_idle_target(t, prev_cpu);
+        if (idle < DTB_MAX_CPUS && thread_may_run_on(t, idle)) return idle;
     } else {
         // The test phase stays UP-like for the capacity placement too: an
         // unpinned thread placed on another CPU gets no IPI there (ready_on
@@ -667,7 +843,8 @@ static void sched_set_idle_in_wfi(bool in_wfi) {
     unsigned idx = smp_cpu_idx_self();
     if (idx >= DTB_MAX_CPUS) return;
     if (!g_cpu_sched[idx].initialized) return;
-    g_cpu_sched[idx].idle_in_wfi = in_wfi;
+    if (in_wfi) mark_idle(&g_cpu_sched[idx]);
+    else __atomic_store_n(&g_cpu_sched[idx].idle_in_wfi, false, __ATOMIC_RELEASE);
 }
 
 #ifdef KERNEL_TESTS
@@ -675,6 +852,35 @@ bool sched_idle_in_wfi(unsigned cpu_idx) {
     if (cpu_idx >= DTB_MAX_CPUS) return false;
     if (!g_cpu_sched[cpu_idx].initialized) return false;
     return g_cpu_sched[cpu_idx].idle_in_wfi;
+}
+
+void sched_hold_queue_for_test(unsigned cpu, bool hold) {
+    if (hold) spin_lock(&g_cpu_sched[cpu].lock);
+    else      spin_unlock(&g_cpu_sched[cpu].lock);
+}
+
+bool sched_parked_for_test(unsigned cpu) {
+    return __atomic_load_n(&g_cpu_sched[cpu].idle_clock, __ATOMIC_ACQUIRE) & 1u;
+}
+
+void sched_say_idle_for_test(unsigned cpu, bool idle) {
+    if (cpu >= DTB_MAX_CPUS || !g_cpu_sched[cpu].initialized) return;
+    if (idle) mark_idle(&g_cpu_sched[cpu]);
+    else g_cpu_sched[cpu].idle_in_wfi = false;
+}
+
+void sched_seen_for_test(unsigned cpu, u64 called, u64 ran) {
+    if (cpu >= DTB_MAX_CPUS || !g_cpu_sched[cpu].initialized) return;
+    __atomic_store_n(&g_cpu_sched[cpu].called, called, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_cpu_sched[cpu].ran, ran, __ATOMIC_RELAXED);
+}
+
+u64 sched_called_for_test(unsigned cpu) {
+    return cpu < DTB_MAX_CPUS ? __atomic_load_n(&g_cpu_sched[cpu].called, __ATOMIC_RELAXED) : 0;
+}
+
+u64 sched_ran_for_test(unsigned cpu) {
+    return cpu < DTB_MAX_CPUS ? __atomic_load_n(&g_cpu_sched[cpu].ran, __ATOMIC_RELAXED) : 0;
 }
 #endif // KERNEL_TESTS
 
@@ -728,6 +934,10 @@ void bootcpu_idle_main(void) {
 // production frees only a dead thread (vote M87), so nothing walks for one.
 static bool in_run_tree(struct CpuSched *cs, struct Thread *t) {
     return __atomic_load_n(&t->run_tree_owner, __ATOMIC_RELAXED) == cs;
+}
+
+bool sched_queued_on_for_test(unsigned cpu, struct Thread *t) {
+    return cpu < DTB_MAX_CPUS && in_run_tree(&g_cpu_sched[cpu], t);
 }
 #endif
 
@@ -859,7 +1069,8 @@ static struct Thread *pick_next(struct CpuSched *cs) {
 //
 // `sched_set_notify_enabled(true)` is called from boot_main between
 // `test_run_all()` and `joey_run()`. After that point, every ready() /
-// wakeup() call wakes an idle peer if any.
+// wakeup() call wakes an idle peer if any, but for a thread that the waking CPU
+// is at rest to take itself (cpu_rests).
 //
 // Reads/writes of g_sched_notify_enabled use volatile + relaxed — the
 // flag is set once at boot, observed by every CPU; no synchronization
@@ -881,13 +1092,20 @@ bool sched_notify_enabled_for_test(void) {
 #endif
 
 // P3-G: pick an idle peer CPU (one currently halted in WFI, identified by
-// cs->idle_in_wfi) and send it IPI_RESCHED to wake it. Returns true if an
-// IPI was sent, false if no peer was in WFI.
+// cs->idle_in_wfi) that nobody has called yet, and send it IPI_RESCHED to wake
+// it. Returns true if an IPI was sent, false if there is no such peer.
 //
-// Walks `g_cpu_sched[i]` for i ≠ self; first peer with `idle_in_wfi==true`
+// Walks `g_cpu_sched[i]` for i ≠ self; the first such peer
 // wins. Stops on first send — only one peer needs to wake to run try_steal.
 // Multiple-peer wakes would be a thundering herd (all wake, all try_steal,
 // only one gets the work).
+//
+// One that was called before and has not come is passed over. The interrupt of that call is
+// on its way, and when the peer comes it looks at every queue. If it does not come, because
+// its host does not run it, a second call would do nothing there, and would keep the word
+// from every other peer. Nothing switches this thread out between the call and the IPI: IRQs stay
+// masked until it is sent, or this CPU holds a lock and owes it. A switch there would leave the
+// peer passed over, and asleep, until this thread runs again.
 //
 // Closes R5-H F78. Without this, ready/wakeup placing work on this CPU's
 // tree leaves an idle peer waiting in WFI for its next 1 ms tick (or, during
@@ -904,40 +1122,30 @@ bool sched_notify_enabled_for_test(void) {
 //
 // Gated by g_sched_notify_enabled — disabled during in-kernel tests,
 // enabled before /init runs.
-static bool sched_notify_idle_peer(void) {
+static bool sched_notify_idle_peer(u64 now) {
     if (!g_sched_notify_enabled) return false;
+    if (smp_cpu_online_count() <= 1) return false;     // UP: no peers to wake.
 
+    bool told = false;
+    irq_state_t s = spin_lock_irqsave(NULL);
     unsigned self = smp_cpu_idx_self();
-    unsigned online = smp_cpu_online_count();
-    if (online <= 1) return false;     // UP: no peers to wake.
-
-    // Walk peers in cyclic order starting from self+1 (mod max). The
-    // rotation distributes wakes across peers when many readys fire
-    // concurrently. We use online count for the bound; CPUs above
-    // `online` are guaranteed to have idle_in_wfi=false (uninitialized
-    // sched state).
-    for (unsigned k = 1; k < DTB_MAX_CPUS; k++) {
+    // CPUs above `online` have idle_in_wfi=false (uninitialized sched state).
+    for (unsigned k = 1; k < DTB_MAX_CPUS && !told; k++) {
         unsigned i = (self + k) % DTB_MAX_CPUS;
-        if (i == self) continue;
-        if (i >= DTB_MAX_CPUS) continue;
-        struct CpuSched *peer = &g_cpu_sched[i];
-        if (!peer->initialized) continue;
-        // Relaxed read — the racy outcome (peer woke between read and IPI)
-        // is benign: the IPI fires, peer's already-running IPI handler
-        // runs as a no-op, control returns to peer's loop.
-        if (!peer->idle_in_wfi) continue;
-        // Found an idle peer. Send IPI; ignore failure (gic_send_ipi
-        // returns false on out-of-range CPU idx, which can't happen here).
-        (void)gic_send_ipi(i, IPI_RESCHED);
-        return true;
+        if (!g_cpu_sched[i].initialized) continue;
+        // The racy outcome (the peer woke between the read and the IPI) is benign: the
+        // IPI's handler runs there as a no-op, and its next marking forgets the call.
+        // gic_send_ipi returns false on an out-of-range CPU idx, which can't happen here.
+        told = first_call(&g_cpu_sched[i], now);
+        if (told) send_call(i);
     }
-    return false;
+    spin_unlock_irqrestore(NULL, s);
+    return told;
 }
 
-// HMP foundation (#864, ARCH §8.4.3): targeted cross-CPU placement notify --
-// the PROMPTNESS half. The CORRECTNESS half is ready_on's `need_resched_set`
-// (#866 F1): that is what makes the target actually reschedule + consider the
-// just-placed thread at its next preempt_check_irq. This IPI just makes it
+// An IPI for one CPU that is to act on what it runs: sched_kick_thread and tsleep.
+// A thread placed on another CPU is announced by ready_on itself, which notes the call
+// first (send_call). This IPI just makes it
 // PROMPT: it traps a target running in EL1/EL0 into the kernel immediately
 // (Linux's kick_process) rather than waiting up to a slice for the next timer
 // tick; for an idle target it exits WFI. The sibling sched_notify_idle_peer
@@ -951,7 +1159,7 @@ static void sched_notify_cpu(unsigned target) {
     if (target >= DTB_MAX_CPUS) return;
     if (target == smp_cpu_idx_self()) return;
     if (!g_cpu_sched[target].initialized) return;
-    (void)gic_send_ipi(target, IPI_RESCHED);
+    sched_call_cpus(1u << target);
 }
 
 #ifdef KERNEL_TESTS
@@ -1027,10 +1235,8 @@ void ready_on(unsigned target_cpu, struct Thread *t) {
     // CPU identity, exactly the sched() #104 bug class: a migration between this
     // read and the run-tree-lock acquire would enqueue `t` onto -- and poke -- the
     // WRONG CPU's slot. Mask-only form (spin_lock_irqsave(NULL)); `s` restored at
-    // the unlock below. (Sound even pre-fix because every live caller already masks
-    // -- wakeup holds r->lock irqsave, the SVC spawners are hardware-
-    // masked -- but a future IRQ-enabled kthread caller would reintroduce it;
-    // mask-first closes the class rather than rely on an unstated precondition.)
+    // the end. (Not every caller masks: wakeup holds r->lock irqsave, but a syscall
+    // body and a kernel thread such as 9p_attach.c's closer run with IRQs on.)
     irq_state_t s = spin_lock_irqsave(NULL);
     unsigned self = smp_cpu_idx_self();
     // #866 F4: a clean extinction (not an OOB g_cpu_sched[] access) if THIS CPU's
@@ -1061,7 +1267,16 @@ void ready_on(unsigned target_cpu, struct Thread *t) {
     // it went on. Any other keeps the key of the slice it is still using.
     if (t->nsched == 0) grant_slice(t, timer_now_ns());
 
+    bool takes_it = target_cpu == self && cpu_rests(cs);
     insert_sorted(cs, t);
+
+    // Another CPU is called in the same hold, so that whoever finds the thread there knows
+    // since when it waits. Also when its sleep has just ended by itself, and it has not looked
+    // yet: this CPU may be late, and leaves the thread there (try_steal). A pinned thread can
+    // run nowhere else, and a parked secondary has no tick in the test phase, so for one the
+    // IPI is correctness and is not gated.
+    bool calls = target_cpu != self && (pinned || g_sched_notify_enabled);
+    if (calls) (void)note_call(cs, timer_now_ns());
 
     // Wake-preemption (RW-11 SA-1b): if the just-enqueued thread outranks the
     // thread currently on THIS CPU, request a reschedule so it is served at the
@@ -1077,14 +1292,16 @@ void ready_on(unsigned target_cpu, struct Thread *t) {
                         sched_should_preempt_on_wake(cs, t);
     if (preempt_self) need_resched_set(self);
 
-    spin_unlock_irqrestore(&cs->lock, s);
+    spin_unlock(&cs->lock);
 
     // Wake the right CPU, AFTER releasing the lock so its IPI handler doesn't
-    // contend on it. Local placement -> wake an idle peer to steal (the pre-
-    // #864 path; maps to scheduler.tla NotifyWFIPeer). Cross-CPU placement ->
+    // contend on it, and ahead of any switch: IRQs are masked still, and a caller
+    // with a lock of its own owes the IPI until it lets go of that. Local placement -> wake an idle peer to steal (the pre-
+    // #864 path; maps to scheduler.tla NotifyWFIPeer), unless this CPU was at
+    // rest and takes the thread itself. Cross-CPU placement ->
     // make the target reschedule + consider the placed thread.
     if (target_cpu == self) {
-        (void)sched_notify_idle_peer();
+        if (!takes_it) (void)sched_notify_idle_peer(timer_now_ns());
     } else {
         // #866 F1: set the target's need_resched so its next preempt_check_irq
         // (timer tick OR the IPI below) actually reschedules and considers the
@@ -1092,14 +1309,12 @@ void ready_on(unsigned target_cpu, struct Thread *t) {
         // full slice on a busy target (the I-17/I-8 leak the audit found). This
         // is the CORRECTNESS half + is NOT gated by g_sched_notify_enabled (so a
         // busy target reschedules at its next tick even when the wake-IPI is
-        // suppressed during tests). sched_notify_cpu is the PROMPTNESS half: a
-        // gated IPI that traps the target in NOW rather than at the next tick. A pinned
-        // thread can run nowhere else, and a parked secondary has no tick in the test
-        // phase, so for one the IPI is correctness and is not gated.
+        // suppressed during tests). The IPI is the PROMPTNESS half: it traps the target
+        // in NOW rather than at the next tick.
         need_resched_set(target_cpu);
-        if (pinned) (void)gic_send_ipi(target_cpu, IPI_RESCHED);
-        else sched_notify_cpu(target_cpu);
+        if (calls) send_call(target_cpu);
     }
+    spin_unlock_irqrestore(NULL, s);
 }
 
 void ready(struct Thread *t) {
@@ -1360,6 +1575,75 @@ void sched_finish_task_switch(void) {
     sched_resume_tail(this_cpu_sched());
 }
 
+// The thread that `self` may run first out of `peer`'s queue, claimed by its on_cpu, or NULL.
+static struct Thread *steal_from(struct CpuSched *peer, unsigned self, bool *contended_out) {
+    if (!spin_trylock(&peer->lock)) {
+        // Peer is mid-mutation (insert/remove/pick). We couldn't see
+        // its tree. Mark contended so the caller can distinguish
+        // "saw nothing" from "couldn't see anything".
+        if (contended_out) *contended_out = true;
+        return NULL;
+    }
+
+    // Pick the highest-priority STEALABLE thread from peer.
+    //
+    // SMP redesign (ARCH 8.4.2, invariant I-21): never migrate a CPU-pinned
+    // thread (cpu_pinned). Pinned == every per-CPU idle (cpu0's bootcpu_idle
+    // + each secondary's) + kthread -- all run on a static boot/idle stack
+    // that belongs to one specific CPU. Under the uniform-EL1h model
+    // exception frames build on the running thread's stack; migrating a
+    // boot-stack thread to another CPU would build its frames on a stack its
+    // origin CPU still owns -> cross-CPU stack corruption. cpu_pinned is the
+    // single clean predicate REPLACING the prior (kstack_base != NULL &&
+    // cand != g_bootcpu_idle) gate: the g_bootcpu_idle special case (a real
+    // kstack the kstack_base gate did NOT exclude) was the #860 root cause;
+    // a pinned in-tree idle is now skipped here by construction.
+    struct Thread *stolen = NULL;
+    for (unsigned b = 0; b < SCHED_BAND_COUNT && !stolen; b++) {
+        // #866 F2: walk PAST pinned threads within the band -- a non-pinned
+        // thread queued BEHIND a pinned one (behind kthread, or behind a
+        // CPU's in-tree idle in BAND_IDLE) is still stealable. The prior
+        // head-only check skipped the WHOLE band when its head was pinned,
+        // diverging from sched_alpha.tla's StealCand (ANY non-pinned runq
+        // member), and would strand what waits behind a pinned thread with an
+        // older key. The vd_t sort is preserved: the FIRST non-pinned
+        // thread in the band is the lowest-vd_t one.
+        for (struct Thread *cand = peer->run_tree[b]; cand;
+             cand = cand->runnable_next) {
+            if (cand->cpu_pinned || !thread_may_run_on(cand, self)) continue;
+            // ARCH 8.4.5 steal-invariant: we hold peer->lock, so peer is not
+            // mid-switch (its spin_trylock would have failed) and its tree
+            // holds only RUNNABLE, !on_cpu threads (RunqOnCpuSafe). Fail loud
+            // if that ever breaks rather than steal a half-saved ctx.
+            ASSERT_OR_DIE(cand->state == THREAD_RUNNABLE &&
+                          !__atomic_load_n(&cand->on_cpu, __ATOMIC_ACQUIRE),
+                          "try_steal: victim not RUNNABLE-and-off-cpu (run-tree invariant)");
+            stolen = cand;
+            unlink(peer, stolen);
+            break;
+        }
+    }
+
+    // #801/F1: claim the victim under peer->lock BEFORE releasing it.
+    // Otherwise `stolen` sits out-of-tree + RUNNABLE + on_cpu==false in an
+    // unlocked limbo between here and the picker's on_cpu set (~line 670),
+    // so a concurrent thread_free could observe it free-able and reclaim it
+    // mid-steal (a UAF on its ctx/kstack -- the F1 window the SMP prosecutor
+    // found; production-unreachable today since only tests free a RUNNABLE
+    // in-tree thread, but closed here for any future caller). Setting on_cpu
+    // under peer->lock means a racing test claim, which also takes
+    // peer->lock, either unlinked `stolen` FIRST (we won't find it) or finds
+    // it gone and fails, and thread_free then refuses the readied thread
+    // that has not exited. RELAXED matches the
+    // picker's set; the peer->lock release/acquire is the inter-CPU publish
+    // edge. on_cpu is later cleared normally when `stolen` is switched out.
+    if (stolen)
+        __atomic_store_n(&stolen->on_cpu, true, __ATOMIC_RELAXED);
+
+    spin_unlock(&peer->lock);
+    return stolen;
+}
+
 // P2-Ce: try to steal a runnable thread from a peer CPU's run tree.
 // Returns NULL if no peer has work or all peers' locks are held by
 // other ops. The stolen thread is REMOVED from the peer's tree;
@@ -1388,82 +1672,27 @@ static volatile u32 g_try_steal_rotate;
 // is a transient race (retry); NULL+empty is a true deadlock (extinct).
 // `contended_out` is set TRUE iff at least one peer was skipped due to
 // spin_trylock failure. Closes R5-H F77.
-static struct Thread *try_steal(struct CpuSched *cs, bool *contended_out) {
+//
+// Out of line: sched() is in every deep chain, and its frame would be a third larger.
+static __attribute__((noinline))
+struct Thread *try_steal(struct CpuSched *cs, bool *contended_out) {
     if (contended_out) *contended_out = false;
     unsigned self = (unsigned)(cs - g_cpu_sched);
     u32 base = t_atomic_fetch_add_relaxed_u32((u32 *)&g_try_steal_rotate, 1u);
+    u64  now  = timer_now_ns();
+    bool gave = (s64)(now - cs->late_at) < (s64)SCHED_CALL_NS;
 
     for (unsigned k = 0; k < DTB_MAX_CPUS; k++) {
         unsigned i = (unsigned)((base + k) % DTB_MAX_CPUS);
         if (i == self) continue;
         struct CpuSched *peer = &g_cpu_sched[i];
         if (!peer->initialized) continue;
-
-        if (!spin_trylock(&peer->lock)) {
-            // Peer is mid-mutation (insert/remove/pick). We couldn't see
-            // its tree. Mark contended so the caller can distinguish
-            // "saw nothing" from "couldn't see anything".
-            if (contended_out) *contended_out = true;
-            continue;
-        }
-
-        // Pick the highest-priority STEALABLE thread from peer.
-        //
-        // SMP redesign (ARCH 8.4.2, invariant I-21): never migrate a CPU-pinned
-        // thread (cpu_pinned). Pinned == every per-CPU idle (cpu0's bootcpu_idle
-        // + each secondary's) + kthread -- all run on a static boot/idle stack
-        // that belongs to one specific CPU. Under the uniform-EL1h model
-        // exception frames build on the running thread's stack; migrating a
-        // boot-stack thread to another CPU would build its frames on a stack its
-        // origin CPU still owns -> cross-CPU stack corruption. cpu_pinned is the
-        // single clean predicate REPLACING the prior (kstack_base != NULL &&
-        // cand != g_bootcpu_idle) gate: the g_bootcpu_idle special case (a real
-        // kstack the kstack_base gate did NOT exclude) was the #860 root cause;
-        // a pinned in-tree idle is now skipped here by construction.
-        struct Thread *stolen = NULL;
-        for (unsigned b = 0; b < SCHED_BAND_COUNT && !stolen; b++) {
-            // #866 F2: walk PAST pinned threads within the band -- a non-pinned
-            // thread queued BEHIND a pinned one (behind kthread, or behind a
-            // CPU's in-tree idle in BAND_IDLE) is still stealable. The prior
-            // head-only check skipped the WHOLE band when its head was pinned,
-            // diverging from sched_alpha.tla's StealCand (ANY non-pinned runq
-            // member), and would strand what waits behind a pinned thread with an
-            // older key. The vd_t sort is preserved: the FIRST non-pinned
-            // thread in the band is the lowest-vd_t one.
-            for (struct Thread *cand = peer->run_tree[b]; cand;
-                 cand = cand->runnable_next) {
-                if (cand->cpu_pinned || !thread_may_run_on(cand, self)) continue;
-                // ARCH 8.4.5 steal-invariant: we hold peer->lock, so peer is not
-                // mid-switch (its spin_trylock would have failed) and its tree
-                // holds only RUNNABLE, !on_cpu threads (RunqOnCpuSafe). Fail loud
-                // if that ever breaks rather than steal a half-saved ctx.
-                ASSERT_OR_DIE(cand->state == THREAD_RUNNABLE &&
-                              !__atomic_load_n(&cand->on_cpu, __ATOMIC_ACQUIRE),
-                              "try_steal: victim not RUNNABLE-and-off-cpu (run-tree invariant)");
-                stolen = cand;
-                unlink(peer, stolen);
-                break;
-            }
-        }
-
-        // #801/F1: claim the victim under peer->lock BEFORE releasing it.
-        // Otherwise `stolen` sits out-of-tree + RUNNABLE + on_cpu==false in an
-        // unlocked limbo between here and the picker's on_cpu set (~line 670),
-        // so a concurrent thread_free could observe it free-able and reclaim it
-        // mid-steal (a UAF on its ctx/kstack -- the F1 window the SMP prosecutor
-        // found; production-unreachable today since only tests free a RUNNABLE
-        // in-tree thread, but closed here for any future caller). Setting on_cpu
-        // under peer->lock means a racing test claim, which also takes
-        // peer->lock, either unlinked `stolen` FIRST (we won't find it) or finds
-        // it gone and fails, and thread_free then refuses the readied thread
-        // that has not exited. RELAXED matches the
-        // picker's set; the peer->lock release/acquire is the inter-CPU publish
-        // edge. on_cpu is later cleared normally when `stolen` is switched out.
-        if (stolen)
-            __atomic_store_n(&stolen->on_cpu, true, __ATOMIC_RELAXED);
-
-        spin_unlock(&peer->lock);
-
+        // A CPU that came late has given its sleeper to an idle peer, and is back here before
+        // that one has come, or has looked: the thread would sleep here again. If the peer
+        // stays away the park is one over a peer's backlog, so this CPU looks again in 4 ms,
+        // in time by then.
+        if (gave && called_just_now(peer, now)) continue;
+        struct Thread *stolen = steal_from(peer, self, contended_out);
         if (stolen) return stolen;
     }
     return NULL;
@@ -1698,7 +1927,8 @@ void sched(void) {
     // cs->idle is the real idle (kthread placeholder overridden for cpu0 by
     // sched_install_bootcpu_idle). Set before the switch; after it we may resume
     // on a different CPU, but this set correctly describes THIS CPU's new current.
-    cs->idle_in_wfi = (next == cs->idle);
+    if (next == cs->idle) mark_idle(cs);
+    else cs->idle_in_wfi = false;
 
     // P2-Ce finish_task_switch handoff: stash the lock to be released
     // on the destination CPU. cs->pending_release_lock points at THIS
@@ -1914,7 +2144,6 @@ static bool sched_has_runnable_work(void) {
 // pure statistics, no ordering dependency on other state. The tickless_* subset
 // counts only parks that went tickless (production); the regression lives there.
 static u64 g_wc_park_events;
-static u64 g_wc_idle_ns;
 static u64 g_wc_starved_events;
 static u64 g_wc_starved_ns;
 static u64 g_wc_max_starved_ns;
@@ -1943,7 +2172,8 @@ static void wc_max_update(u64 *slot, u64 dt) {
 void sched_wc_stats(struct sched_wc_stats *out) {
     if (!out) return;
     out->park_events    = __atomic_load_n(&g_wc_park_events, __ATOMIC_RELAXED);
-    out->idle_ns        = __atomic_load_n(&g_wc_idle_ns, __ATOMIC_RELAXED);
+    out->idle_ns        = 0;
+    for (unsigned i = 0; i < DTB_MAX_CPUS; i++) out->idle_ns += sched_cpu_idle_ns(i);
     out->starved_events = __atomic_load_n(&g_wc_starved_events, __ATOMIC_RELAXED);
     out->starved_ns     = __atomic_load_n(&g_wc_starved_ns, __ATOMIC_RELAXED);
     out->max_starved_ns = __atomic_load_n(&g_wc_max_starved_ns, __ATOMIC_RELAXED);
@@ -1962,14 +2192,32 @@ void sched_wc_stats(struct sched_wc_stats *out) {
 }
 
 // prowl-3a (PROWL-DESIGN.md section 3.4): cumulative ns `cpu` spent idle-parked
-// -- the /ctl/cpu per-CPU meter denominator. Coherent __atomic snapshot of the
-// per-CPU slot the idle park charges. 0 for an out-of-range or uninitialized
+// -- the /ctl/cpu per-CPU meter denominator. 0 for an out-of-range or uninitialized
 // CPU (a never-brought-up secondary reads a clean 0, not garbage).
+//
+// A park ends with the clock of its own CPU, read a moment before the word says so, and a
+// reader in that moment is told a little more than the word says behind it. What was told
+// stands: a reader takes differences.
+static u64 g_idle_told[DTB_MAX_CPUS];
+
+VISIBLE_IF_KERNEL_TESTS
+u64 idle_clock_at(u64 word, u64 now_ns) {
+    return ((word & 1u) ? word - 1u + 2u * now_ns : word) >> 1;
+}
+
 u64 sched_cpu_idle_ns(unsigned cpu) {
     if (cpu >= DTB_MAX_CPUS) return 0;
     if (!g_cpu_sched[cpu].initialized) return 0;
-    return __atomic_load_n(&g_cpu_sched[cpu].idle_ns, __ATOMIC_RELAXED);
+    u64 word = __atomic_load_n(&g_cpu_sched[cpu].idle_clock, __ATOMIC_ACQUIRE);
+    wc_max_update(&g_idle_told[cpu], idle_clock_at(word, timer_now_ns()));
+    return __atomic_load_n(&g_idle_told[cpu], __ATOMIC_RELAXED);
 }
+
+#ifdef KERNEL_TESTS
+unsigned sched_test_idle_depth(unsigned cpu) {
+    return cpu < DTB_MAX_CPUS ? __atomic_load_n(&g_cpu_sched[cpu].sleep.depth, __ATOMIC_RELAXED) : 0;
+}
+#endif
 
 // V-4c-2b (VIVARIUM section 6.17): cumulative context switches performed on
 // `cpu` -- the /proc/stat `ctxt` source, summed across CPUs by the diorama.
@@ -2046,8 +2294,8 @@ void sched_dump_runnable(const char *tag) {
 // Maps to scheduler.tla actions:
 //   sleep   ↔ WaitOnCond  (atomic cond-check + sleep transition + enqueue
 //                          under r->lock).
-//   wakeup  ↔ WakeAll     (atomic clear waiter + RUNNABLE transition +
-//                          ready under r->lock).
+//   wakeup  ↔ WakeAll     (atomic clear waiter + RUNNABLE transition
+//                          under r->lock, and ready behind it).
 //
 // The atomicity that defeats the missed-wakeup race comes from r->lock:
 // cond is checked under the lock; if cond is FALSE the thread enqueues
@@ -2068,7 +2316,8 @@ void sched_dump_runnable(const char *tag) {
 
 // P5-tsleep, C8b: the per-CPU timer bases. Every thread inside a deadlined tsleep()
 // is linked on one base, sorted by deadline, and that CPU's tick expires the base's
-// head (the shape of Plan 9's portclock.c and Linux's hrtimer bases).
+// head (the shape of Plan 9's portclock.c and Linux's hrtimer bases). What that CPU has
+// let pass by more than SCHED_LATE_NS, any other expires (serve_late_peers).
 //
 // A WAKE TAKES NO TIMER LOCK. wakeup() and the death and note wakers take r->lock
 // alone, so a wake leaves its sleeper's entry on the base, and the SLEEPER unlinks it
@@ -2078,13 +2327,15 @@ void sched_dump_runnable(const char *tag) {
 // nothing, since wake_rendez_waiter's caller re-checks SLEEPING on r under r->lock.
 //
 // Order: wait_lock -> a base's lock -> r->lock -> CpuSched.lock. The tick enters at the
-// base's lock. At most one base's lock is held, and a holder has IRQs masked: the
-// tick's IRQ takes it.
+// base's lock, and a wake has let go of the two in the middle before it takes the last.
+// At most one base's lock is held, and a holder has IRQs masked: the
+// tick's IRQ takes it. A CPU waits for the lock of its own base and tries another's.
 //
 // A sleeper links on the CPU it runs on, with IRQs masked until it has switched out,
 // so its own base's tick cannot find it mid-switch. The exception is a secondary whose
 // tick is not armed yet, the deterministic test phase and the moment after it, which
-// links on cpu0's, whose tick always runs (timer_base_here). specs/tsleep.tla.
+// links on cpu0's, whose tick always runs (timer_base_here). Another CPU can find it so,
+// and passes it over by its on_cpu. specs/tsleep.tla.
 //
 // Insertion walks from the tail: a program's waits tend to share a timeout, so a new
 // deadline is usually the latest. Mixed deadlines cost O(that CPU's timed sleepers).
@@ -2164,7 +2415,7 @@ static void timer_base_leave(struct Thread *t) {
 
 // Tickless idle (NO_HZ_IDLE; docs/TICKLESS-IDLE.md TI-1). The earliest deadline on THIS
 // CPU's base, the absolute CNTVCT value this CPU's one-shot must cover, or 0 if none:
-// every other base has its own CPU to expire it. A stale entry at the head costs one
+// every other base has its own CPU to be woken for it. A stale entry at the head costs one
 // early wake. A deadline already in the past is returned as-is: the one-shot clamp fires
 // it ASAP, which is correct for an overdue sleeper.
 VISIBLE_IF_KERNEL_TESTS
@@ -2206,6 +2457,15 @@ void timer_base_unlock_for_test(irq_state_t s) {
     spin_unlock(&timer_base_here()->lock);
     spin_unlock_irqrestore(NULL, s);
 }
+
+bool timer_base_is_free_for_test(void) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    struct TimerBase *b = timer_base_here();
+    bool got = spin_trylock(&b->lock);
+    if (got) spin_unlock(&b->lock);
+    spin_unlock_irqrestore(NULL, s);
+    return got;
+}
 #endif // KERNEL_TESTS
 
 // P5-tsleep: the wake transition shared by wakeup() and the sched_tick
@@ -2213,18 +2473,26 @@ void timer_base_unlock_for_test(irq_state_t s) {
 // readies it. `timed_out` records the cause in t->sleep_timedout for
 // tsleep's resume.
 //
-// Caller holds r->lock and has validated r->waiter == t with t SLEEPING on r. Any
-// timer entry of t's stays where it is: t takes it off when it runs.
+// Caller holds r->lock, with IRQs masked, and has validated r->waiter == t with t SLEEPING on
+// r. Any timer entry of t's stays where it is: t takes it off when it runs.
+//
+// r->lock is let go here, ahead of ready(). That takes the lock of a run queue, and may send an
+// interrupt, and t, already run by the CPU that was called, needs r->lock to leave its sleep.
+// Until ready() t is RUNNABLE and in no queue, and this CPU's alone: no other waker finds it
+// on r. r is not touched behind the release, for t could end its life then.
 //
 // Maps to the wake effect shared by tsleep.tla's Wakeup and TickFire.
-static void wake_rendez_waiter(struct Rendez *r, struct Thread *t,
-                               bool timed_out) {
+//
+// A part of its two callers, and not a frame more below them (interrupt_cpus).
+static inline __attribute__((always_inline))
+void wake_rendez_waiter(struct Rendez *r, struct Thread *t, bool timed_out) {
     // P2-Cf SMP race: if t is still mid-switch-out on its previous CPU
     // (cpu_switch_context still saving regs to t->ctx), readying it
     // would let a peer pick it from a half-saved context. Spin until
     // the previous CPU's resume path clears on_cpu. wakeup() can hit
-    // this window; timerwait_tick() pre-filters on_cpu, so the spin is
+    // this window; timer_base_expire() pre-filters on_cpu, so the spin is
     // a no-op when the caller is the timeout scan.
+    if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) spin_waits();
     while (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) {
         __asm__ __volatile__("yield" ::: "memory");
     }
@@ -2237,6 +2505,7 @@ static void wake_rendez_waiter(struct Rendez *r, struct Thread *t,
     // this point, so rendez_blocked_on stays == r until it resumes and clears.
     t->sleep_timedout    = timed_out;
     t->state             = THREAD_RUNNABLE;
+    spin_unlock(&r->lock);
     ready(t);
 }
 
@@ -2538,7 +2807,7 @@ static inline void tsleep_met(const struct Thread *t, int (*cond)(void *arg)) { 
 // contract. Modeled by specs/tsleep.tla; the action names in the
 // comments below cross-reference that spec.
 //
-// The deadline adds a third wake source (the timer, via timerwait_tick)
+// The deadline adds a third wake source (the timer, via timer_base_expire)
 // to sleep's two (cond + wakeup). r->lock serializes all three so the
 // waiter is woken exactly once; cond is re-checked
 // first on every (re-)evaluation so a wait satisfied at the deadline
@@ -2770,59 +3039,164 @@ int tsleep_noteintr(struct Rendez *r, int (*cond)(void *arg), void *arg,
 // within sched() is prevented by sched()'s irq_save (set above).
 // ============================================================================
 
-// P5-tsleep: wake every thread on THIS CPU's base whose deadline has passed. Called
-// from sched_tick() on every timer fire and from an idle CPU's wake, IRQs masked. Maps
+// P5-tsleep: wake every thread on `b` whose deadline has passed at `now`. IRQs masked. Maps
 // to specs/tsleep.tla TickPick, TickLock and TickFire.
 //
 // The ordinary tick reads the base's earliest and takes no lock. Past that, threads
 // are woken ONE AT A TIME: each iteration takes the lock, finds one expired entry,
-// unlinks + wakes it, and releases, so a burst of simultaneous timeouts cannot stall a
+// unlinks it, and releases, so a burst of simultaneous timeouts cannot stall a
 // sleeper leaving this base behind one long hold (P5-tsleep audit F6). `now` is sampled
 // once and each iteration unlinks one, so the loop terminates; a deadline that lapses
 // later, or an entry skipped for on_cpu, meets a later tick's fresh `now`.
 //
 // An expired entry with on_cpu set is a stale one whose owner runs elsewhere, on its
-// way to this lock, or, on cpu0's base, a secondary's sleeper still switching out. It
-// is not selected, so a wake never spins in the timer IRQ handler.
-static void timerwait_tick(void) {
-    struct TimerBase *b = timer_base_of_this_cpu();
-    u64 now = timer_get_counter();
-
+// way to this lock, or, for another CPU than the owner's, a sleeper still switching out.
+// It is not selected, so a wake never spins in the timer IRQ handler.
+//
+// Of a base that is not its `own` this CPU waits for no lock: the CPU that has it may be the
+// one that its host does not run (TickLetGo).
+static void timer_base_expire(struct TimerBase *b, u64 now, bool own) {
     for (;;) {
         u64 earliest = __atomic_load_n(&b->earliest, __ATOMIC_RELAXED);
         if (earliest == 0 || now < earliest) return;
 
-        spin_lock(&b->lock);
+        if (own) spin_lock(&b->lock);
+        else if (!spin_trylock(&b->lock)) return;
 
+        // A linked entry's r is valid and set: its owner clears it only after taking
+        // this lock to leave. The unlink is under r->lock too: an owner that reads its
+        // mark clear and skips this lock takes r->lock next, so it cannot leave tsleep,
+        // and free anything, while this still touches t.
         struct Thread *t = NULL;
-        for (struct Thread *p = b->head; p && now >= p->sleep_deadline;
+        struct Rendez *r = NULL;
+        for (struct Thread *p = b->head; p && !t && now >= p->sleep_deadline;
              p = p->timerwait_next) {
-            if (!__atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE)) {
-                t = p;
-                break;
-            }
+            if (__atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE)) continue;
+            r = p->rendez_blocked_on;
+            if (!r) extinction("timer_base_expire: a timer entry with no rendez");
+            if (own) spin_lock(&r->lock);
+            else if (!spin_trylock(&r->lock)) continue;
+            t = p;
         }
         if (!t) {
             spin_unlock(&b->lock);
             return;
         }
 
-        // A linked entry's r is valid and set: its owner clears it only after taking
-        // this lock to leave. The unlink is under r->lock too: an owner that reads its
-        // mark clear and skips this lock takes r->lock next, so it cannot leave tsleep,
-        // and free anything, while this still touches t.
-        struct Rendez *r = t->rendez_blocked_on;
-        if (!r) extinction("timerwait_tick: a timer entry with no rendez");
-        spin_lock(&r->lock);
+        // The wake is not in the base's hold: the CPU whose base this is may have come, and
+        // would wait here for as long as the wake takes.
         timer_base_unlink(b, t);
-        if (t->state == THREAD_SLEEPING && r->waiter == t) {
-            wake_rendez_waiter(r, t, true);
-        }
-        spin_unlock(&r->lock);
-
         spin_unlock(&b->lock);
+        if (t->state == THREAD_SLEEPING && r->waiter == t) wake_rendez_waiter(r, t, true);
+        else spin_unlock(&r->lock);
     }
 }
+
+// The earliest deadline there has passed by so much that its CPU was not there for it: that
+// takes off what has passed, whether anybody still sleeps for it or not. Or its owner was
+// woken by something else, and has been on its way out ever since: a CPU that was stopped holds
+// what it needs. Then the CPU of this base counts as late for a while and is not.
+// `slack` counts are let pass on top.
+static bool long_past(const struct TimerBase *b, u64 now, u64 slack) {
+    u64 earliest = __atomic_load_n(&b->earliest, __ATOMIC_RELAXED);
+    return earliest && now > earliest && now - earliest > timer_ns_to_counter(SCHED_LATE_NS) + slack;
+}
+
+// By how much a host's timer may end a sleep of so many counts late.
+static u64 host_slack(u64 asked) {
+    u64 most = timer_ns_to_counter(SCHED_SLACK_NS);
+    return asked / 2u < most ? asked / 2u : most;
+}
+
+_Static_assert(SCHED_LATE_NS > SCHED_CALL_NS, "a CPU that lets a deadline pass by so much does not come");
+
+// The deadlines of the others. A CPU has the timer that calls it for its own; when one is
+// long past, its host does not run it, and the sleeper would wait for that. So whoever is
+// awake serves what has passed there. IRQs masked, `now` a counter value.
+//
+// The CPU that let it pass counts as called since before then, by its timer, and so gets
+// nothing more until it has come (select_idle_target). The interrupt goes with
+// the note all the same, for that CPU may have come, served what was due and marked itself
+// idle again behind the load here.
+static u32 note_late_peers(unsigned self, u64 now) {
+    u32 late = 0;
+    for (unsigned i = 0; i < DTB_MAX_CPUS; i++) {
+        if (i == self || !long_past(&g_timer_base[i], now, 0)) continue;
+        late |= 1u << i;
+        u64 then = timer_now_ns() - SCHED_LATE_NS;
+        if (first_call(&g_cpu_sched[i], then)) send_call(i);
+        else note_called_before(&g_cpu_sched[i], then);
+    }
+    return late;
+}
+
+static void serve_late_peers(u32 late, u64 now) {
+    for (unsigned i = 0; late >> i; i++)
+        if (late >> i & 1u) timer_base_expire(&g_timer_base[i], now, false);
+}
+
+// What a CPU does for the deadlines at every tick and at the end of an idle one's sleep, which its
+// host's timer may have ended `slack` counts late, and during which it may have been called a while
+// ago (`overslept`). IRQs masked, `now` a counter value.
+//
+// First whether it comes late itself: what it wakes now goes by that (cpu_rests). Then which
+// others are late, all of them, so that no sleeper goes to one that is. Then the wakes, and the
+// interrupts last: a host may stop this CPU at the first.
+//
+// A sleep that its one-shot ended has a second look right behind this one: the interrupt was
+// pending, and a hypervisor delivers it though the timer has been armed anew. So it is a time
+// that says for how long what was given away stays so, and not the next look. And each look asks
+// anew: what this CPU is in time for it keeps, however close behind a late one.
+//
+// Of others 2 ms are long past whatever the reason, for this CPU is awake and can serve them. Of
+// itself it allows for a timer that its host lets come late.
+static void timerwait_tick(unsigned self, u64 now, u64 slack, bool overslept) {
+    spin_preempt_inc();
+    struct CpuSched *cs = &g_cpu_sched[self];
+    cs->came_late = overslept || long_past(&g_timer_base[self], now, slack);
+    u32 late = g_sched_notify_enabled ? note_late_peers(self, now) : 0;
+    timer_base_expire(&g_timer_base[self], now, true);
+    serve_late_peers(late, now);
+    if (cs->came_late) cs->late_at = timer_now_ns();    // behind the calls that it has to outlast
+    cs->came_late = false;
+    spin_preempt_dec();
+}
+
+#ifdef KERNEL_TESTS
+void sched_serve_late_for_test(u64 now) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    spin_preempt_inc();
+    serve_late_peers(note_late_peers(smp_cpu_idx_self(), now), now);
+    spin_preempt_dec();
+    spin_unlock_irqrestore(NULL, s);
+}
+
+bool sched_look_at_deadlines_for_test(u64 now, u64 asked, bool overslept) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    timerwait_tick(smp_cpu_idx_self(), now, host_slack(asked), overslept);
+    bool still = this_cpu_sched()->came_late;
+    spin_unlock_irqrestore(NULL, s);
+    return still;
+}
+
+static volatile bool g_coarse_timer, g_coarse_told;
+void sched_coarse_timer_for_test(bool on, bool told) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    g_coarse_told = told;
+    g_coarse_timer = on;
+    this_cpu_sched()->sleep.coarse = 0;     // what one test taught it is not the next one's
+    spin_unlock_irqrestore(NULL, s);
+}
+
+u64 sched_late_at_for_test(u64 at) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    struct CpuSched *cs = this_cpu_sched();
+    u64 was = cs->late_at;
+    cs->late_at = at;
+    spin_unlock_irqrestore(NULL, s);
+    return was;
+}
+#endif
 
 // ===========================================================================
 // Tickless idle (NO_HZ_IDLE; docs/TICKLESS-IDLE.md TI-2, #299). Defined here,
@@ -2830,6 +3204,24 @@ static void timerwait_tick(void) {
 // timerwait_earliest_deadline directly. bootcpu_idle_main (above) +
 // per_cpu_main (smp.c) reach it via the sched.h declaration.
 // ===========================================================================
+
+// One step up for a park that nobody ended, one down for a thread that ran. So a
+// CPU with work is back at the short re-poll after a few of them, one that a
+// thread visits now and then sleeps about as long as that stays away, and one
+// with nothing to do goes to the longest. A park that an IPI or a deadline
+// ended without a thread for this CPU changes nothing. Over a peer's backlog the
+// look at it comes again as soon as ever.
+VISIBLE_IF_KERNEL_TESTS
+u64 idle_sleep_next_ns(struct idle_sleep *s, u64 nctxt, bool starved) {
+    if (nctxt != s->nctxt) {
+        if (s->depth) s->depth--;
+    } else if (s->slept_out && s->depth < TICKLESS_IDLE_DEEPEST) {
+        s->depth++;
+    }
+    s->nctxt     = nctxt;
+    s->slept_out = false;
+    return TICKLESS_IDLE_BACKSTOP_NS << (starved ? 0 : s->depth);
+}
 
 VISIBLE_IF_KERNEL_TESTS
 u64 tickless_target_cnt(u64 now_cnt, u64 earliest_deadline, u64 backstop_cnt) {
@@ -2840,6 +3232,41 @@ u64 tickless_target_cnt(u64 now_cnt, u64 earliest_deadline, u64 backstop_cnt) {
     u64 backstop = now_cnt + backstop_cnt;
     return (earliest_deadline != 0 && earliest_deadline < backstop)
          ? earliest_deadline : backstop;
+}
+
+// For how long to ask so that a coarse timer ends the sleep within `left` counts: what comes on top is
+// half of that, or SCHED_SLACK_NS.
+static u64 early(u64 left) {
+    u64 most = timer_ns_to_counter(SCHED_SLACK_NS);
+    u64 ask = left - (left + 2u) / 3u;
+    if (ask < timer_ns_to_counter(TICKLESS_IDLE_WHOLE_NS)) return left;
+    return ask / 2u < most ? ask : left - most;
+}
+
+// With a coarse timer the sleep is to end early, be it the re-poll that ends it: what is left to the
+// deadline then is the next one's. So nothing of such a timer is allowed for on top.
+VISIBLE_IF_KERNEL_TESTS
+struct idle_plan idle_sleep_plan(const struct idle_sleep *s, u64 now, u64 deadline, u64 repoll) {
+    bool coarse = s->coarse && deadline > now;
+    if (coarse) deadline = now + early(deadline - now);
+    struct idle_plan p;
+    p.target = tickless_target_cnt(now, deadline, repoll);
+    p.slack  = coarse || p.target <= now ? 0 : host_slack(p.target - now);
+    return p;
+}
+
+// No exact timer ends a sleep late by a quarter of it, or by SCHED_LATE_NS: a CPU that was called for
+// a deadline by then may have slept on for longer. A host that was busy once leaves the same mark, which
+// costs up to four wakes more at each of the next deadlines. A sleep below 2 ms leaves none, for there
+// little is a quarter. But it takes from one: a CPU may have no others.
+VISIBLE_IF_KERNEL_TESTS
+void idle_sleep_ended(struct idle_sleep *s, u64 asked, u64 late) {
+    const u64 much = timer_ns_to_counter(SCHED_LATE_NS);
+    if (late > asked / 4u || late > much) {
+        if (asked >= much) s->coarse = TICKLESS_IDLE_DOUBTS;
+    } else if (asked >= timer_ns_to_counter(TICKLESS_IDLE_WHOLE_NS) && s->coarse) {
+        s->coarse--;
+    }
 }
 
 void sched_mark_tick_armed(void) {
@@ -2872,29 +3299,6 @@ bool sched_test_tick_armed(unsigned cpu) {
 #endif // KERNEL_TESTS
 
 void sched_idle_park(bool tickless) {
-    // Production-gate tickless on cpu0 (TI-4b): cpu0's bootcpu_idle_main always
-    // passes tickless=true, but during the in-kernel test phase the work-steal /
-    // cross-CPU-handoff re-poll the 1 kHz tick provided is load-bearing
-    // (g_sched_notify_enabled is OFF -> no wake IPIs, so a cross-CPU test handoff
-    // relies on cpu0's idle re-poll). Going tickless there stalled every handoff
-    // to the backstop (the test-phase half of the TI-3 regression). The
-    // secondaries already gate on timer_armed; this extends the same "only
-    // tickless in production" discipline to cpu0 -- so the test phase is
-    // byte-identical to the pre-tickless periodic idle (modulo the #363
-    // park-guard below, which runs in all modes: dormant on pre-preempt
-    // secondaries, and on cpu0 it only ACCELERATES requeued-work service
-    // from <=1ms to immediate).
-#ifdef THYLACINE_NO_TICKLESS
-    // TI-4e tickful-baseline capture (tools/build.sh --no-tickless): force the
-    // old 1 kHz-always idle so the periodic tick stays the work-steal re-poll.
-    // The redesign's cpubench numbers are measured against this gold standard
-    // (the fast scheduler that predates the #299 tickless trade). Production
-    // builds never define this -- the code below is then byte-identical.
-    bool go_tickless = false;
-    (void)tickless;
-#else
-    bool go_tickless = tickless && g_sched_notify_enabled;
-#endif
     irq_state_t s = spin_lock_irqsave(NULL);
     struct CpuSched *cs = this_cpu_sched();   // idle is cpu_pinned; stable
     sched_set_idle_in_wfi(true);
@@ -2913,11 +3317,12 @@ void sched_idle_park(bool tickless) {
     // (the #33 yield predicate); loop until our own non-idle bands are
     // empty. A peer's concurrent insert into our tree is NOT this race --
     // a peer that places ONTO us IPIs unconditionally (ready_on's
-    // cross-CPU tail: need_resched_set + sched_notify_cpu -- NOT gated on
+    // cross-CPU tail: need_resched_set + send_call -- NOT gated on
     // idle_in_wfi; do not "optimize" that gate in), and a peer that
     // places locally reads idle_in_wfi (set above, register-then-observe)
-    // and kicks us via sched_notify_idle_peer -- either way the WFI takes
-    // the IPI pended (I-9).
+    // and kicks us via sched_notify_idle_peer, unless somebody has called us
+    // since we set it, whose IPI is on its way -- in each case the WFI takes
+    // an IPI pended (I-9; specs/sched_call.tla).
     // The deferred park is a stutter on sched_tickless.tla's Park action;
     // NoLostWake / ParkedImpliesRegistered are untouched.
     // Newidle pull: nor over a PEER's stealable backlog. A CPU whose real
@@ -2944,6 +3349,30 @@ void sched_idle_park(bool tickless) {
         sched();
         if (__atomic_load_n(&cs->nctxt, __ATOMIC_RELAXED) == nctxt0) break;
     }
+    // Production-gate tickless on cpu0 (TI-4b): cpu0's bootcpu_idle_main always
+    // passes tickless=true, but during the in-kernel test phase the work-steal /
+    // cross-CPU-handoff re-poll the 1 kHz tick provided is load-bearing
+    // (g_sched_notify_enabled is OFF -> no wake IPIs, so a cross-CPU test handoff
+    // relies on cpu0's idle re-poll). Going tickless there stalled every handoff
+    // to the backstop (the test-phase half of the TI-3 regression). The
+    // secondaries already gate on timer_armed; this extends the same "only
+    // tickless in production" discipline to cpu0 -- so the test phase is
+    // byte-identical to the pre-tickless periodic idle (modulo the #363
+    // park-guard above, which runs in all modes: dormant on pre-preempt
+    // secondaries, and on cpu0 it only ACCELERATES requeued-work service
+    // from <=1ms to immediate).
+    // Asked here and not ahead of the loop: threads have run in there, and the test phase may be over.
+#ifdef THYLACINE_NO_TICKLESS
+    // TI-4e tickful-baseline capture (tools/build.sh --no-tickless): force the
+    // old 1 kHz-always idle so the periodic tick stays the work-steal re-poll.
+    // The redesign's cpubench numbers are measured against this gold standard
+    // (the fast scheduler that predates the #299 tickless trade). Production
+    // builds never define this -- the code below is then byte-identical.
+    bool go_tickless = false;
+    (void)tickless;
+#else
+    bool go_tickless = tickless && g_sched_notify_enabled;
+#endif
     // TI-4d work-conservation sample: we are committed to parking THIS CPU.
     // Our OWN non-idle tree is empty, so a positive sched_has_runnable_work()
     // here is a PEER's queued backlog this CPU is about to sleep through: in
@@ -2951,25 +3380,53 @@ void sched_idle_park(bool tickless) {
     // or work that arrived after its look and was announced to another idle
     // peer; in the test phase any. Charge the whole park as starved if so. In
     // the periodic path the next <=1ms tick re-polls and ends a starved park
-    // fast; in tickless it can run to the backstop -- so a large starved_ns/max
+    // fast; in tickless it can run to the re-poll -- so a large starved_ns/max
     // is exactly the steal-gap regression's signature.
     bool starved = sched_has_runnable_work();
     u64 park_start = timer_now_ns();
+    __atomic_store_n(&cs->idle_clock, cs->idle_clock - 2u * park_start + 1u, __ATOMIC_RELEASE);
     u64 armed_target = 0;  // TI-4e: one-shot target, kept for the wake-source classify below
+    u64 repoll_at    = 0;
+    u64 asked        = 0;  // for how long it is to sleep
+    u64 slack        = 0;  // and how much longer its host may let it
     if (go_tickless) {
-        // Arm a one-shot to the nearest deadline (or the backstop) instead of
-        // leaving the 1 kHz periodic tick armed -- a genuinely-idle CPU then
+        // Arm a one-shot to the nearest deadline (or the backstop; or ahead of them
+        // on a coarse timer, idle_sleep_plan) instead of leaving the 1 kHz
+        // periodic tick armed -- a genuinely-idle CPU then
         // takes no timer IRQs until a real wake (the #299 fix). idle_in_wfi is
         // already TRUE (set above, BEFORE this arm + the WFI) -> register-then-
         // observe: a peer placing work sends IPI_RESCHED which the WFI sees
         // pending, so the work-arrival wake is never lost across the arm
         // (I-9; specs/sched_tickless.tla Register-before-Park).
+        u64 repoll = timer_ns_to_counter(idle_sleep_next_ns(
+            &cs->sleep, __atomic_load_n(&cs->nctxt, __ATOMIC_RELAXED), starved));
+#ifdef KERNEL_TESTS
+        if (g_coarse_timer && !starved)     // a deadline is to end the sleep, and not the re-poll
+            repoll = timer_ns_to_counter(TICKLESS_IDLE_BACKSTOP_NS << TICKLESS_IDLE_DEEPEST);
+        if (g_coarse_timer && !g_coarse_told) cs->sleep.coarse = 0;
+#endif
         u64 now    = timer_get_counter();
-        armed_target = tickless_target_cnt(now, timerwait_earliest_deadline(),
-                                           timer_ns_to_counter(TICKLESS_IDLE_BACKSTOP_NS));
+        repoll_at    = now + repoll;
+        struct idle_plan p = idle_sleep_plan(&cs->sleep, now, timerwait_earliest_deadline(), repoll);
+        armed_target = p.target;
+        slack        = p.slack;
+        asked        = armed_target > now ? armed_target - now : 0;
         timer_arm_oneshot_cnt(armed_target);
     }
     __asm__ __volatile__("wfi" ::: "memory");
+#ifdef KERNEL_TESTS
+    // The second half of a sleep that a coarse timer ends. The host's own may have done it already. The
+    // first interrupt is still pending under KVM, and ends the next sleep at once.
+    if (g_coarse_timer && go_tickless && timer_get_counter() >= armed_target) {
+        const u64 comes_at = armed_target + asked / 2u;
+        while (timer_get_counter() < comes_at && !__atomic_load_n(&cs->called, __ATOMIC_RELAXED)) {
+            timer_arm_oneshot_cnt(comes_at);
+            __asm__ __volatile__("wfi" ::: "memory");
+        }
+    }
+#endif
+    // Before the mark goes: a peer that sees none asks when this CPU last ran.
+    __atomic_store_n(&cs->ran, timer_now_ns(), __ATOMIC_RELAXED);
     sched_set_idle_in_wfi(false);
     if (go_tickless) {
         // Wake-source telemetry (TI-4e): now2 < armed_target -> woke BEFORE the
@@ -2978,10 +3435,15 @@ void sched_idle_park(bool tickless) {
         // signal -- TI-4e measured 99.85% IPI under the 100 ms deep-park, proving
         // the wake path correct (the boot slowdown was HVF deep-park resume
         // LATENCY, not a stranding gap), which the 4 ms re-poll then mitigates.
-        if (timer_get_counter() >= armed_target)
+        const u64 woke = timer_get_counter();
+        if (woke >= armed_target) {
+            idle_sleep_ended(&cs->sleep, asked, woke - armed_target);
             __atomic_fetch_add(&g_wc_tickless_oneshot_wakes, 1, __ATOMIC_RELAXED);
-        else
+            // A sleep over a peer's backlog says nothing about how quiet it is.
+            cs->sleep.slept_out = armed_target == repoll_at && !starved;
+        } else {
             __atomic_fetch_add(&g_wc_tickless_ipi_wakes, 1, __ATOMIC_RELAXED);
+        }
         // Wake-to-running restore, under the same IRQ-masked region so it runs
         // BEFORE any placed work is dispatched. Two jobs:
         //   1. timer_arm_this_cpu() re-arms the periodic tick, so a CPU woken
@@ -2996,22 +3458,20 @@ void sched_idle_park(bool tickless) {
         //      deadline, fire, deassert, repeat). Running it here wakes the
         //      sleeper now; an IPI-wake makes it a cheap no-op scan.
         timer_arm_this_cpu();
-        timerwait_tick();
+        // A CPU whose deadline another one served finds none of its own past. It was called.
+        bool overslept = called_for(cs, timer_now_ns(), SCHED_LATE_NS);
+        timerwait_tick(smp_cpu_idx_self(), timer_get_counter(), slack, overslept);
     }
     // TI-4d: charge the park. timer_now_ns() is monotonic CNTVCT-derived (a
     // register read, no vmexit), so bracketing the WFI is cheap. The tickless
     // subset is the load-bearing diagnostic (a tickless starved park can run to
-    // the 100ms backstop = the regression); the periodic remainder ends at the
+    // the re-poll = the regression); the periodic remainder ends at the
     // next <=1ms tick (the correct pre-tickless baseline). idle_ns/park_events
     // are the denominators.
-    u64 dt = timer_now_ns() - park_start;
+    u64 park_end = timer_now_ns();
+    u64 dt = park_end - park_start;
+    __atomic_store_n(&cs->idle_clock, cs->idle_clock - 1u + 2u * park_end, __ATOMIC_RELEASE);
     __atomic_fetch_add(&g_wc_park_events, 1, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&g_wc_idle_ns, dt, __ATOMIC_RELAXED);
-    // prowl-3a: the per-CPU split of the same idle time (the /ctl/cpu meter
-    // denominator). cs is this CPU's slot, stable across the park (the idle
-    // thread is cpu_pinned -- it never migrates), so this is the sole writer of
-    // cs->idle_ns; a cross-CPU reader __atomic_loads it (sched_cpu_idle_ns).
-    __atomic_fetch_add(&cs->idle_ns, dt, __ATOMIC_RELAXED);
     if (go_tickless)
         __atomic_fetch_add(&g_wc_tickless_parks, 1, __ATOMIC_RELAXED);
     if (starved) {
@@ -3075,6 +3535,73 @@ static bool cpu_has_surplus_for_kick(struct CpuSched *cs, bool *contended_out) {
     return found;
 }
 
+// What this CPU's tick finds at its peers, a bit each.
+struct peer_look {
+    u32 idle;       // marked idle
+    u32 away;       // and called a while ago
+    u32 late;       // not seen for a while, with work in its queue that another CPU could take
+};
+
+// The CPU that has the queue comes for a thread placed on it, or tells an idle one with
+// its own tick, within a millisecond. A virtual CPU that its host does not run does
+// neither, and nobody else knows. So this asks when a peer was last seen: an idle one has
+// been called for what is in its queue, and one that runs has ticks. Neither depends on when
+// this CPU looked before, which its own host may not run either. A peer's lock is
+// taken, if it is free, only when it was not seen. With no peer idle there is nobody to tell.
+//
+// An idle one with a thread in its queue that nobody called it for has queued that itself
+// and is about to look. It is called too, or its host could stop it there unseen.
+static struct peer_look look_at_peers(unsigned self, u64 now) {
+    struct peer_look l = {0};
+    u32 waits = 0;
+    for (unsigned i = 0; i < DTB_MAX_CPUS; i++) {
+        struct CpuSched *peer = &g_cpu_sched[i];
+        if (i == self || !peer->initialized) continue;
+        bool idle = marked_idle(peer), queued = cpu_has_queued_work(peer);
+        bool away = idle ? stays_away(peer, now)
+                         : (s64)(now - __atomic_load_n(&peer->ran, __ATOMIC_RELAXED)) > (s64)SCHED_LATE_NS;
+        if (idle) l.idle |= 1u << i;
+        if (idle && away) l.away |= 1u << i;
+        if (queued && away) waits |= 1u << i;
+        if (queued && idle && first_call(peer, now)) send_call(i);
+    }
+    if (!l.idle) waits = 0;
+    for (unsigned i = 0; waits >> i; i++)
+        if ((waits >> i & 1u) && cpu_has_surplus_for_kick(&g_cpu_sched[i], NULL)) l.late |= 1u << i;
+    return l;
+}
+
+// All that waits on `peer` and may run here, into this CPU's own queue, where it gets its
+// turn. In the tree before on_cpu clears: out of both it would look free to thread_free.
+// What another CPU's hold of that queue leaves there is taken at a later tick.
+static void take_over(struct CpuSched *cs, unsigned self, struct CpuSched *peer) {
+    spin_lock(&cs->lock);
+    struct Thread *t;
+    while ((t = steal_from(peer, self, NULL)) != NULL) {
+        insert_sorted(cs, t);
+        __atomic_store_n(&t->on_cpu, false, __ATOMIC_RELEASE);
+        if (sched_should_preempt_on_wake(cs, t)) need_resched_set(self);
+    }
+    spin_unlock(&cs->lock);
+}
+
+// From the tick of a CPU that runs a thread: work that waits on a peer which does not come.
+// An idle peer is called, another one each tick. When each has been, a while ago, and none
+// came, and the late one counts as idle, so that its queue moves by no tick of its own,
+// this CPU takes the work itself, busy as it is; of more than one such queue one each tick.
+// True if it called one.
+static bool help_late_peers(struct CpuSched *cs, unsigned self, u64 now) {
+    struct peer_look l = look_at_peers(self, now);
+    if (!l.late) return false;
+    if (sched_notify_idle_peer(now)) return true;
+    u32 stuck = l.late & l.idle;
+    if (!stuck || (l.idle & ~l.away)) return false;
+    unsigned i = 0;
+    while (!(stuck >> i & 1u)) i++;
+    take_over(cs, self, &g_cpu_sched[i]);
+    return false;
+}
+
 #ifdef KERNEL_TESTS
 // Test accessors (TI-4c): the two predicates for `cpu`. Bounds-checked; false
 // for an OOB/uninitialized CPU. The kick's runs with IRQs masked, as on the
@@ -3092,6 +3619,46 @@ bool sched_cpu_has_surplus_for_test(unsigned cpu, bool *contended_out) {
     bool surplus = cpu_has_surplus_for_kick(&g_cpu_sched[cpu], contended_out);
     spin_unlock_irqrestore(NULL, s);
     return surplus;
+}
+
+bool sched_peer_is_late_for_test(u64 now) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    unsigned self = smp_cpu_idx_self();
+    bool late = look_at_peers(self, now).late != 0u;
+    spin_unlock_irqrestore(NULL, s);
+    return late;
+}
+
+void sched_help_late_peers_for_test(u64 now, unsigned held) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    unsigned self = smp_cpu_idx_self();
+    if (held < DTB_MAX_CPUS) spin_lock(&g_cpu_sched[held].lock);
+    (void)help_late_peers(&g_cpu_sched[self], self, now);
+    if (held < DTB_MAX_CPUS) spin_unlock(&g_cpu_sched[held].lock);
+    spin_unlock_irqrestore(NULL, s);
+}
+
+unsigned sched_target_for_test(struct Thread *t, bool late) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    unsigned self = smp_cpu_idx_self();
+    bool was = g_cpu_sched[self].came_late;
+    g_cpu_sched[self].came_late = late;
+    unsigned target = select_target_cpu(t, self);
+    g_cpu_sched[self].came_late = was;
+    spin_unlock_irqrestore(NULL, s);
+    return target;
+}
+
+struct Thread *sched_steal_for_test(void) {
+    struct CpuSched *cs = this_cpu_sched();
+    irq_state_t s = spin_lock_irqsave(&cs->lock);
+    struct Thread *t = try_steal(cs, NULL);
+    if (t) {
+        insert_sorted(cs, t);
+        __atomic_store_n(&t->on_cpu, false, __ATOMIC_RELEASE);
+    }
+    spin_unlock_irqrestore(&cs->lock, s);
+    return t;
 }
 #endif /* KERNEL_TESTS */
 
@@ -3167,7 +3734,7 @@ void sched_tick(void) {
     // P5-tsleep: expire deadlined tsleep() waiters. Independent of the
     // current thread's slice accounting below — runs on every CPU's
     // tick regardless of what current_thread() is doing.
-    timerwait_tick();
+    timerwait_tick(cpu, timer_get_counter(), 0, false);
 
     struct Thread *t = current_thread();
     if (!t) return;
@@ -3183,7 +3750,9 @@ void sched_tick(void) {
     // uncharged for as long as it runs: one looping inside a syscall body or
     // under a plain lock, which preempt_check_irq will not preempt. A reader
     // diffing cpu_ns would see that loop as idle, and nothing would end its slice.
-    charge(t, timer_now_ns());
+    u64 now = timer_now_ns();
+    charge(t, now);
+    __atomic_store_n(&g_cpu_sched[cpu].ran, now, __ATOMIC_RELAXED);
 
     // The flag is per-CPU — each CPU's IRQ writes its own slot.
     if (sched_slice_spent(t->slice_remaining)) need_resched_set(cpu);
@@ -3204,8 +3773,9 @@ void sched_tick(void) {
     // work itself via preempt) and gated on g_sched_notify_enabled so the
     // in-kernel test phase stays UP-quiescent.
     struct CpuSched *cs = &g_cpu_sched[cpu];
-    if (g_sched_notify_enabled && t != cs->idle && cpu_has_surplus_for_kick(cs, NULL))
-        (void)sched_notify_idle_peer();
+    if (g_sched_notify_enabled && t != cs->idle &&
+        !help_late_peers(cs, cpu, now) && cpu_has_surplus_for_kick(cs, NULL))
+        (void)sched_notify_idle_peer(now);
 }
 
 // Not inlined: tools/check-kernel-stack.py names it, for a system call that goes no further.
@@ -3361,11 +3931,11 @@ int wakeup(struct Rendez *r) {
     if (t->rendez_blocked_on != r)
         extinction("wakeup: waiter rendez backref mismatch");
 
-    // Under r->lock only: clear the waiter, transition to RUNNABLE, ready
-    // it. After this step, sleep/tsleep's resume re-checks cond (which
-    // the caller set TRUE before calling wakeup) and exits the loop.
+    // Under r->lock only: clear the waiter, transition to RUNNABLE. Then,
+    // without it, ready. After this step, sleep/tsleep's resume re-checks cond
+    // (which the caller set TRUE before calling wakeup) and exits the loop.
     wake_rendez_waiter(r, t, false);
 
-    spin_unlock_irqrestore(&r->lock, s);
+    spin_unlock_irqrestore(NULL, s);
     return 1;
 }

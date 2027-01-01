@@ -29,6 +29,7 @@ code:
   - usr/ports/webkit/patches/0022-thylacine-socket-close-b6.patch
   - usr/ports/webkit/patches/0023-thylacine-worker-download-b6.patch
   - usr/ports/webkit/patches/0024-thylacine-load-flow-b6.patch
+  - usr/ports/webkit/patches/0025-thylacine-worker-delivery-b6.patch
   - cmake/Toolchain-aarch64-pouch-cxx.cmake
   - cmake/Platform/Thylacine.cmake
   - usr/ports/webkit/sunspider-run.js
@@ -1129,8 +1130,8 @@ under `thylacine/`.
     place too. The network process does not know which JavaScript promise will
     supply the answer. The same worker limits apply, with no change to receipts.
   - This bounds data on the way to the page or worker per active request. A page may
-    retain data it consumes. Cache admission still has its own limit. The worker's
-    outgoing messages after approval and a script's own stream queue are separate.
+    retain data it consumes. Cache admission still has its own limit. Patch 0025
+    covers the service worker's outgoing messages after approval.
 - *Opening WebSockets* (patch 0021). The stream thread has its own curl multi handle.
   Drive pending connections together. Each completion identifies its stream by easy handle.
   A successful `CONNECT_ONLY` handle stays on this multi through the last send or receive.
@@ -1334,7 +1335,36 @@ under `thylacine/`.
   A producer can still fill its own stream queue. An already built body or a loader without a
   readable stream may still have buffered data. Forward its segments in order and split each
   outgoing data message at one MiB, including blob data. A refused send fails the transfer.
-  There is no per-piece acknowledgement or bound here on the backlog after the decision.
+  Patch 0025 limits the worker to eight unconfirmed pieces per fetch. Keep an
+  offset in the unsent buffer and make each piece only when it fits. The connection
+  lock covers this queue, the offset and the outstanding numbers. Never run the
+  JavaScript continuation under that lock.
+  - The file queue posts a confirmation with its progress only after `writeAll`
+    succeeds. Use the original worker connection on the main loop, where a stopped
+    download or detached context cannot send. On the page path reuse 0024's
+    `DidReceiveDataBatch`. The loader numbers batches across both sources. Only
+    its current service worker task can map a returned batch to a piece. The
+    preloader and cache still send data independently.
+  - Match the server connection, worker, fetch and outstanding piece. A duplicate
+    or late reply frees nothing. On the worker, refill from any unsent tail first.
+    At eight outstanding pieces the sink skips its next read and saves a continuation
+    in the worker's fetch record. For a pushed network response, hold 0024's receipts
+    from the first piece. Resume only once the group drains, including any pieces
+    already sent when the decision reaches the worker.
+  - A live worker waits for the last confirmation before forwarding EOF. During
+    shutdown, if EOF has already arrived and all pieces have been submitted, send
+    the end marker after them on the same connection. The serial download queue
+    still checks each write and close. An unfinished producer or unsent tail fails.
+    For a completed navigation still awaiting its decision, the IPC queue retains
+    the client. After approval, pack the buffered segments into at most eight
+    1 MiB pieces, one at a time. Reject a larger body before sending any bytes.
+    No worker remains to process a confirmation.
+  - A send or write failure, rejected response or cancellation ends delivery without
+    waiting for a receipt.
+    Losing the network process stops its service workers. The fetch record owns the
+    paused response until resume, cancellation or worker teardown. This bounds the
+    transport backlog. It does not bound a script's own queue, an already materialized
+    body or the producer-side buffers of a blob loader without an upstream receipt.
   Curl excuses only a receive error on HTTPS with HTTP/1.0 or HTTP/1.1, no length or transfer
   coding and a diagnostic containing `missing close_notify`, `unexpected eof while reading` or
   `Connection closed abruptly`. A partial file or an unknown diagnostic fails the transfer.

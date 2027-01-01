@@ -6,10 +6,10 @@ title: "The SMP protocol — on_cpu, work-stealing, the idle, and the tickless p
 code: ["kernel/sched.c", "kernel/smp.c", "arch/arm64/context.S", "kernel/include/thylacine/context.h"]
 audit: hard
 guarded-by: [inv-i21, inv-i18, inv-i8, inv-i9, inv-i48]
-validated-by: [spec-sched-alpha, spec-sched-oncpu, spec-sched-tickless, spec-sched-rebalance, spec-sched-ctxsw, spec-thread-reap, gate-smp]
+validated-by: [spec-sched-alpha, spec-sched-oncpu, spec-sched-tickless, spec-sched-rebalance, spec-sched-deaf, spec-sched-call, spec-sched-ctxsw, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-12-29
+updated: 2027-01-01
 ---
 ## Purpose
 
@@ -145,22 +145,35 @@ iteration and the stays-idle no-switch case), and **`sched()` sets it to
 away to stolen work no longer advertises itself as idle — the bug both
 review prosecutors found independently).
 
-**Two notify paths, deliberately different.** `sched_notify_idle_peer`
-picks *any* peer announcing idle and stops on the first send — one peer
-waking to steal is enough, and waking several is a thundering herd where
-only one gets the work. `sched_notify_cpu` targets a *specific* CPU, and
-is the promptness half of a cross-CPU placement. Both are gated by
-`g_sched_notify_enabled` so the test phase stays UP-like; the
-`need_resched_set` that accompanies the targeted one is **not** gated,
-because it is the correctness half.
+**Three notify paths, deliberately different.** `sched_notify_idle_peer`
+picks *any* peer announcing idle that nobody has called yet and stops on
+the first send — one peer waking to steal is enough, and waking several
+is a thundering herd where only one gets the work. `ready_on` calls the
+CPU that it placed a thread on; its IPI is the promptness half of the
+placement, and the `need_resched_set` beside it, which no gate holds back,
+the correctness half. `sched_notify_cpu` is for a CPU that is to act on the
+thread it runs (`sched_kick_thread`, `tsleep`). All three are gated by
+`g_sched_notify_enabled` so the test phase stays UP-like, a pinned thread's
+placement apart.
 
 **Push-complete placement (TI-4b).** In production, `select_target_cpu`
 prefers an *idle* peer for a waking thread — `select_idle_target` rotates
 across distinct idle CPUs — so a burst from one busy producer spreads
 instead of piling onto the waker's tree behind a single best-effort kick.
-When the waker is itself idle it keeps the thread (no needless
-migration); when no peer is idle it keeps it local (the saturated regime,
-where the busy-side kick rebalances instead).
+When no peer is idle it keeps it local (the saturated regime, where the
+busy-side kick rebalances instead).
+
+**A CPU at rest runs what it wakes.** `cpu_rests`: the current thread is
+this CPU's idle and nothing is queued behind it. A deadline or a device's
+interrupt ended its WFI and readied a thread; it takes that thread itself, at
+the end of the interrupt or of the park, so `select_idle_target` answers this
+CPU and `ready_on` sends no peer to look. The second thread of a burst finds
+the queue taken and goes to an idle peer. This holds for a CPU of any size:
+`select_idle_target` says `DTB_MAX_CPUS` when no CPU is idle, and only then does a
+machine with CPUs of two sizes place by capacity. `idle_in_wfi` cannot say this: it is
+FALSE from the end of the WFI on, before the timers and before the interrupt's
+handler run, and until S29-831 it was the flag that was asked, so every such
+thread went to another CPU by an IPI.
 
 **The test phase places nothing elsewhere.** With `g_sched_notify_enabled`
 off, `select_target_cpu` returns `prev_cpu` before the capacity placement as
@@ -243,6 +256,93 @@ this tick. The lock-free head read before it, `cpu_has_queued_work`, asks
 a different question -- is anything queued here at all -- and the #363
 loop and `sched_yield_hint` ask that one, because a pinned thread queued
 on a CPU is work only that CPU can run.
+
+**A CPU that does not come** (S29-834, S29-841). A virtual CPU that its host does not run takes
+no IPI, stays marked idle if it was, and has no tick of its own. What the others know of it is
+kept in its own record, as two times. `called` is when another CPU first called it since its
+marking, and `ran` its last tick or the end of its last sleep. `note_call` writes the one, for
+whoever is about to send the IPI: `ready_on` with a thread for it, in the hold of its queue's
+lock, or `sched_notify_idle_peer` with work elsewhere (`first_call`: only for one that is marked).
+From the note to the IPI IRQs are masked, or the caller holds a lock and owes it (`send_call`): else a
+switch in between would leave that CPU asleep and passed over until the caller runs again.
+Only `mark_idle` clears it, in the same step as it sets `idle_in_wfi`, and the looks at the
+queues come behind that. So a CPU that sleeps and was called has an IPI on its way
+([[spec-sched-call]]), and it is not called again: a deaf one costs one IPI, and the word goes to
+another. A note that is made while the CPU goes to work is stale until its next marking. It is
+read as an age alone, where that does no harm.
+
+A tick asks about more than its own queue. `look_at_peers` names the peers that hold work
+another could take and were called over `SCHED_CALL_NS` (0.9 ms) ago, or are busy and have had
+no tick for `SCHED_LATE_NS` (2 ms). Then an idle CPU is called, whose `try_steal` asks every
+queue. That covers a thread placed on the deaf CPU, and one queued behind the thread that it
+runs. While any CPU runs a thread, the re-poll of a sleeping one finds nothing that a tick does
+not find sooner. [[spec-sched-deaf]]; `scheduler.a_deaf_peer_keeps_no_kick`,
+`a_deaf_peers_thread_is_fetched`, `a_deaf_peers_backlog_is_fetched`,
+`nobody_comes_for_a_deaf_peers_own`, `a_cpu_that_comes_is_seen_to`.
+
+**When no idle CPU comes, a busy one takes the work** (S29-837). When every idle CPU was called
+over `SCHED_CALL_NS` ago, `take_over` moves all of the late one's queue that is not pinned into
+this CPU's own, one queue at each tick. It inserts before it clears `on_cpu`, for a thread that is
+in no tree and on no CPU looks free to `thread_free`. It holds its own run-queue lock and only
+tries the peer's, as `sched()` does. The looking CPU remembers nothing from one tick to the
+next, so it does not matter how far apart its ticks are, nor what a look with a held lock missed.
+Nothing is placed on a CPU that was called and has not come.
+`scheduler.a_busy_cpu_takes_a_deaf_peers_thread`, `a_busy_cpu_takes_it_when_nobody_comes`,
+`a_called_cpu_gets_nothing_more`; the numbers of looks, by the test's own clock:
+`the_idle_are_told_before_a_queue_is_taken`, `a_second_late_queue_costs_one_look_more`,
+`one_that_has_been_by_is_told_again`, `a_held_lock_costs_a_look_alone`, `a_pause_costs_no_look`,
+`one_that_was_called_just_now_is_waited_for`.
+
+Until S29-841 the looking CPU kept whom it had told, what it had seen and whom it had given
+something, and `steal_from` took the mark away from a CPU whose queue it emptied. Each of three
+reviews found a memory there that outlived what it was about.
+
+**What waits for the host all the same:** the thread that a deaf CPU has as its current; what
+is queued behind that, or on a CPU stopped between the end of its sleep and its look, while
+no idle CPU hears; and what lies behind a lock that such a CPU holds.
+
+**Its deadlines are served by whoever is awake** (S29-845). `note_late_peers` reads one word
+of each other CPU's timer base, `earliest`, and where that is more than `SCHED_LATE_NS` (2 ms) past
+`serve_late_peers` expires the base in that CPU's place. They run in `timerwait_tick`, at every tick and at the end of an
+idle CPU's sleep, so it wakes nobody for itself. First it notes every late CPU
+as called, dated back by those 2 ms so that it counts as staying away at once, and sends the
+interrupt. One that somebody called since is dated back all the same (`note_called_before`): its timer
+had called it before. With the notes behind the wakes a sleeper would be placed on that same idle CPU,
+or on another that is as late. Then it wakes its own sleepers and theirs, and the interrupts go out
+last, for the whole look counts as a lock held (`spin_preempt_inc`). The locks of the base and of the
+Rendez are tried, never waited for, and neither is held over the `ready()` ([[sub-kernel-rendez]]).
+From C8b (2026-11-03, one base for each CPU) until then a sleeper with every other CPU
+computing was a hostage: its CPU served it 130 to 190 ms late, came, was the only idle one, and got
+it back. `scheduler.a_long_past_deadline_is_anybodys`, `a_busy_cpu_serves_a_long_past_deadline`,
+`an_idle_cpu_serves_a_long_past_deadline`, `a_called_idle_cpu_serves_a_long_past_deadline`, `no_sleeper_goes_to_a_cpu_that_is_late`.
+
+A CPU that comes late itself gives away what it wakes. `came_late` is set at the head of
+`timerwait_tick`, before anything is woken: by a deadline on its own base that is more than
+`SCHED_LATE_NS` past, or, at the end of a sleep, by a call that old. The second is how it knows of a
+deadline that another CPU has served meanwhile; without it, it took that sleeper back from the peer
+that was just being woken for it (`scheduler.a_cpu_whose_deadline_was_served_came_late`).
+Behind a sleep half of what it was to take is allowed on top, `SCHED_SLACK_NS` at most (`host_slack`), for
+macOS ends the sleep of a virtual CPU late by up to that much although it runs it (S29-850;
+`scheduler.a_long_sleep_may_end_later`, `timerbase.a_cpu_whose_timer_is_coarse_keeps_what_it_wakes`). For the
+deadlines of others nothing is allowed, nor for one's own behind a sleep that was planned for such a timer
+(`idle_sleep_plan`; see Performance).
+`cpu_rests` is false during that look, so the woken thread goes to an idle peer. The flag ends with the
+look: what this CPU is in time for it keeps, also 0.5 ms behind a late one
+(`timerbase.a_cpu_that_came_late_keeps_what_it_wakes_in_time`). `late_at`, written behind the wakes,
+stays: for `SCHED_CALL_NS` from then on `try_steal` passes over a peer that was called just now,
+whatever further looks find. There is one at once: behind a sleep that its one-shot ended KVM still
+delivers the timer's interrupt, 1 us after the look
+(S29-849; `scheduler.a_look_in_time_keeps_when_a_cpu_came_late`). `try_steal` does
+not ask for that one's mark: one that has come and not looked yet has none
+(`scheduler.a_late_cpu_takes_nothing_back`). With more sleepers than idle peers the rest go to one
+that was called just now, and only sleepers do (`t->sleep_timedout`), not what this CPU wakes
+otherwise. Any other peer's backlog it takes (S29-836;
+`scheduler.a_late_cpu_takes_a_busy_peers_backlog`). Both are needed. With the
+first alone the CPU goes idle and steals the thread back before the peer has come, which
+is what every kernel before did: a sleeper on a starved CPU stayed there and was late at
+each wake. If the peer does not come, the park is a starved one and ends after 4 ms. Its call is
+old by then, so the sleepers are taken back and no other is put there.
+`timerbase.a_cpu_that_comes_late_gives_its_thread_away`.
 
 **The plan comes before the first start** (2026-12-28). `smp_init` is called once, with
 a PSCI or without one, and first asks of every CPU that is on in the device tree
@@ -403,7 +503,7 @@ re-entrancy guard is recorded here and nowhere in a Mechanism section
   no tree and fails, and `thread_free` then refuses the thread (M87).
 - **The RELEASE/ACQUIRE pair on `on_cpu`** is the only inter-CPU edge
   guarding context reuse. Set is RELAXED; clear is RELEASE; every waiter
-  (`wake_rendez_waiter`'s spin, `thread_free`'s gate, `timerwait_tick`'s
+  (`wake_rendez_waiter`'s spin, `thread_free`'s gate, `timer_base_expire`'s
   filter, the two run-tree asserts) ACQUIRE-loads.
 - **The capacity publish** (#866-F3) uses `g_sched_hetero` as its
   release/acquire point: capacities are stored plain, then the flag is
@@ -471,6 +571,29 @@ a half-initialized CPU that reaches the idle loop is worse than no CPU.
   metal an SGI to a WFI'd core is nanoseconds, so deep-park already gives
   both fast boot and ~0% idle there. The 4 ms re-poll keeps dev-loop
   vCPUs warm (HVF boot ~7 s vs ~17–35 s at 100 ms) at ~5% HVF idle.
+- **4 ms is the shortest re-poll, not the only one** (S29-454;
+  `idle_sleep_next_ns` over `struct idle_sleep`). A park that lasted until its
+  re-poll doubles the next, up to 128 ms; a thread that ran here since halves
+  it; a wake for nothing leaves it; over a peer's queued work it is 4 ms
+  whatever the depth. An idle guest's re-polls go from about 9,250 to 1,140 in
+  10 s on the Pi and from 6,450 to 900 on the Mac, with about as many IPIs as
+  before and no longer start,
+  so the re-poll had found nothing that nobody announced
+  (docs/TICKLESS-IDLE.md 9.10). What an IPI to a vCPU that the host has stalled
+  leaves lying is found by the tick of any CPU that runs, and is with a CPU that
+  comes, or in the busy one's own queue, by as many ticks as there are CPUs.
+- **A CPU learns whether its timer is coarse** (S29-851; `idle_sleep_ended`). A sleep of 2 ms or
+  more that its one-shot ended over a quarter of itself late, or over 2 ms, says so, until eight of 0.5 ms or
+  more have ended in time. While it holds, `idle_sleep_plan` ends the sleep early enough that half of it on top
+  still meets the next deadline: two thirds of what is left, from 30 ms on 10 ms less, and all of it where two
+  thirds would be below 0.5 ms. Without it the longer re-poll let single sleeps of 32 ms in a guest on macOS end
+  8 ms late, where 4 ms had bounded that to 2. An exact timer costs nothing by it, and a host that was busy once
+  up to four wakes at each deadline until the doubt ends (docs/TICKLESS-IDLE.md 9.13; `tickless.coarse_timer`,
+  `tickless.a_doubt_ends`, `timerbase.a_cpu_learns_that_its_timer_is_coarse`).
+- **A CPU's idle time counts a park that is under way.** `idle_clock` is one
+  word for the sum and the start, so a reader on another CPU meets no moment
+  between two; `sched_cpu_idle_ns` never tells less than it told before, for the
+  end of a park is read off the clock a moment before the word says it.
 - The work-conservation counters split total vs tickless deliberately: a
   starved *periodic* park ends at the next ≤1 ms tick and is the correct
   pre-tickless baseline, so only the *tickless* starved figures are a

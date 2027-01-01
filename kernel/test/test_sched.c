@@ -31,6 +31,7 @@
 
 #include <thylacine/dtb.h>
 #include <thylacine/irqfwd.h>   // the software fire source: a DETERMINISTIC pending IRQ
+#include <thylacine/poll.h>
 #include <thylacine/proc.h>
 #include <thylacine/sched.h>
 #include <thylacine/seat.h>
@@ -832,6 +833,1318 @@ void test_sched_idle_park_steals_before_parking(void) {
     TEST_EXPECT_EQ(key, t_key, "the stolen thread kept its place");
     TEST_ASSERT(ran > 0, "premise: it was charged for its run");
     TEST_EXPECT_EQ(left, t_left - ran, "and its slice: only what it ran came off");
+}
+
+// A CPU that its host does not run takes no interrupt, and stays marked idle if it was. Here
+// a thread holds each such CPU with its interrupts masked, and may say that it is idle, until
+// it is let go.
+static volatile u32 g_deaf_on, g_deaf_go;     // the first: a bit for each CPU that is deaf
+static volatile u32 g_deaf_placed;            // every holder was placed, and its CPU told
+static u32 g_deaf_idle;                       // the ones that say that they are idle
+static struct Thread *g_deaf[DTB_MAX_CPUS];
+static volatile u32 g_df_ran, g_df_cpu, g_df_while_deaf;
+
+static void deaf_thread(void) {
+    unsigned cpu = smp_cpu_idx_self();
+    while (!__atomic_load_n(&g_deaf_placed, __ATOMIC_ACQUIRE)) { }
+    (void)spin_lock_irqsave(NULL);
+    u32 me = 1u << cpu;
+    if (g_deaf_idle & me) sched_say_idle_for_test(cpu, true);
+    __atomic_fetch_or(&g_deaf_on, me, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&g_deaf_go, __ATOMIC_ACQUIRE)) { }
+    thread_kthread_retire();
+    sched();
+}
+
+static void deaf_waiter_thread(void) {
+    g_df_cpu = smp_cpu_idx_self();
+    g_df_while_deaf = !__atomic_load_n(&g_deaf_go, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_df_ran, 1u, __ATOMIC_RELEASE);
+    (void)spin_lock_irqsave(NULL);
+    thread_kthread_retire();
+    sched();
+}
+
+static u32 deaf_all_peers(void) {
+    return ((1u << smp_cpu_count()) - 1u) & ~1u;
+}
+
+// The CPUs in `which` deaf, and those in `idle` marked idle. Pinned, so that no other CPU
+// takes the thread that is to hold one while that one is slow to come for it.
+static bool deafen(u32 which, u32 idle) {
+    bool all = true;
+    for (int i = 0; i < 100; i++)
+        if (np_secondaries_in_wfi()) break;
+    g_deaf_on = g_deaf_go = g_deaf_placed = 0;
+    g_deaf_idle = idle;
+    for (unsigned c = 0; c < DTB_MAX_CPUS; c++) {
+        g_deaf[c] = which >> c & 1u ? sched_test_kthread(deaf_thread) : NULL;
+        if (g_deaf[c]) ready_on(c, g_deaf[c]);
+    }
+    __atomic_store_n(&g_deaf_placed, 1u, __ATOMIC_RELEASE);
+    for (int i = 0; i < 200 && __atomic_load_n(&g_deaf_on, __ATOMIC_ACQUIRE) != which; i++) timer_busy_wait_ticks(1);
+    if (__atomic_load_n(&g_deaf_on, __ATOMIC_ACQUIRE) != which) return false;
+    for (unsigned c = 0; c < DTB_MAX_CPUS; c++)
+        if (which >> c & 1u) all &= sched_idle_in_wfi(c) == (idle >> c & 1u);
+    return all;
+}
+
+static bool undeafen(void) {
+    bool all = true;
+    __atomic_store_n(&g_deaf_go, 1u, __ATOMIC_RELEASE);
+    for (unsigned c = 0; c < DTB_MAX_CPUS; c++) {
+        if (!g_deaf[c]) continue;
+        bool done = np_wait_terminal(g_deaf[c], &g_deaf_on);
+        if (done) thread_free(g_deaf[c]);
+        all &= done;
+    }
+    return all;
+}
+
+static u32 deaf_other_kicks(void) {
+    u64 sum = 0;
+    for (unsigned c = 2; c < DTB_MAX_CPUS; c++) sum += g_ipi_resched_count[c];
+    return (u32)sum;
+}
+
+// CPU 1 deaf, the others parked, and a thread queued on `on`: does an idle CPU come for it
+// while this one is busy? A `pinned` one it could not take, and must not be woken for. When
+// the host stops the others too, this CPU takes the thread and cannot run it: that asks
+// nothing, and there is another try, unless it was the `last`.
+static bool g_df_again;
+static void deaf_peer_try(bool says_idle, unsigned on, bool pinned, const char *lost, bool last) {
+    g_df_ran = g_df_while_deaf = 0;
+    g_df_cpu = DTB_MAX_CPUS;
+    struct Thread *t = pinned ? sched_test_kthread(deaf_waiter_thread) : test_kthread_create(deaf_waiter_thread);
+    TEST_ASSERT(t != NULL, "thread_create(waiter) failed");
+
+    spin_preempt_inc();                 // the ticks go on here, and nothing else runs here
+    bool deaf = deafen(1u << 1, says_idle ? 1u << 1 : 0u);
+
+    // The gate is shut while the thread is queued, so that the tick alone has the word.
+    irq_state_t s = spin_lock_irqsave(NULL);
+    // By a clock of the test's own CPU 1 had its last tick at `now`, and is called by the
+    // first look behind that if it counts as idle.
+    const u64 ms = 1000ull * 1000ull, now = timer_now_ns();
+    sched_seen_for_test(1, 0, now);
+    bool before = sched_peer_is_late_for_test(now + 5u * ms);
+    ready_on(on, t);
+    bool first = sched_peer_is_late_for_test(now + ms), second = sched_peer_is_late_for_test(now + 3u * ms);
+    u32 kicks = deaf_other_kicks();
+    sched_set_notify_enabled(true);
+    spin_unlock_irqrestore(NULL, s);
+    int ticks = pinned ? 20 : 1000;     // the second is spent only on a miss
+    bool here = false;
+    for (int i = 0; i < ticks && !here && !__atomic_load_n(&g_df_ran, __ATOMIC_ACQUIRE); i++) {
+        timer_busy_wait_ticks(1);
+        here = on != 0u && sched_queued_on_for_test(0, t);
+    }
+    sched_set_notify_enabled(false);
+    kicks = deaf_other_kicks() - kicks;
+    bool ran = __atomic_load_n(&g_df_ran, __ATOMIC_ACQUIRE);
+    bool d_done = undeafen();
+    spin_preempt_dec();
+
+    bool t_done = np_wait_terminal(t, &g_df_ran);
+    if (t_done) thread_free(t);
+    g_df_again = here && t_done && d_done && !last;
+    if (g_df_again) return;
+    TEST_ASSERT(deaf, "premise: CPU 1 was deaf, and counted as idle if it said so");
+    TEST_ASSERT(d_done && t_done, "control: both threads ended once CPU 1 was let go");
+    TEST_ASSERT(!before, "control: a deaf peer with nothing queued is not late");
+    TEST_ASSERT(!first, "a peer that was seen just now, or is called only now, is late");
+    TEST_EXPECT_EQ(second, on == 1u && !pinned, "a peer is late with a thread that another could run");
+    if (pinned) {
+        TEST_ASSERT(!ran, "premise: a pinned thread waited for its CPU");
+        TEST_EXPECT_EQ(kicks, 0u, lost);
+        return;
+    }
+    TEST_ASSERT(ran && g_df_while_deaf, lost);
+    TEST_ASSERT(g_df_cpu >= 2u, "and it was an idle peer that came for it");
+}
+
+static void with_a_deaf_peer(bool says_idle, unsigned on, bool pinned, const char *lost) {
+    if (!test_requires(smp_cpu_count() >= 3, "thylacine.smp", 0, true, "fewer than three CPUs are online"))
+        return;
+    int tries = 0;
+    do {
+        g_df_again = false;
+        deaf_peer_try(says_idle, on, pinned, lost, ++tries == 3);
+    } while (g_df_again);
+}
+
+// scheduler.a_deaf_peer_keeps_no_kick -- a thread queued behind the one that runs here.
+void test_sched_a_deaf_peer_keeps_no_kick(void) {
+    with_a_deaf_peer(true, 0, false, "a peer that does not come is told, and none of the others");
+}
+
+// scheduler.a_deaf_peers_thread_is_fetched -- a thread placed on the deaf CPU itself.
+void test_sched_a_deaf_peers_thread_is_fetched(void) {
+    with_a_deaf_peer(true, 1, false, "a thread placed on a CPU that does not come waits for that CPU");
+}
+
+// scheduler.a_deaf_peers_backlog_is_fetched -- one queued behind the thread that the deaf
+// CPU runs, with no tick there to say so.
+void test_sched_a_deaf_peers_backlog_is_fetched(void) {
+    with_a_deaf_peer(false, 1, false, "a thread behind the one that a deaf CPU runs waits for that CPU");
+}
+
+// scheduler.nobody_comes_for_a_deaf_peers_own -- one that only the deaf CPU can run.
+void test_sched_nobody_comes_for_a_deaf_peers_own(void) {
+    with_a_deaf_peer(true, 1, true, "a peer is woken for a thread that it cannot take");
+}
+
+// No peer comes at all: a thread that waits on CPU 1, which counts as idle, is this CPU's
+// to run, busy as it is. The others are busy, or idle and as deaf.
+static void with_no_peer_that_comes(bool others_idle, const char *lost) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    g_df_ran = g_df_while_deaf = 0;
+    g_df_cpu = DTB_MAX_CPUS;
+    struct Thread *t = test_kthread_create(deaf_waiter_thread), *u = test_kthread_create(deaf_waiter_thread);
+    if (t == NULL || u == NULL) {
+        if (t) thread_free(t);
+        if (u) thread_free(u);
+    }
+    TEST_ASSERT(t != NULL && u != NULL, "thread_create(waiters) failed");
+
+    spin_preempt_inc();
+    bool deaf = deafen(deaf_all_peers(), others_idle ? deaf_all_peers() : 1u << 1);
+    irq_state_t s = spin_lock_irqsave(NULL);
+    bool empty = !sched_cpu_has_queued_work_for_test(0);
+    ready_on(1, t);
+    sched_set_notify_enabled(true);
+    bool here = false;
+    if (!others_idle) {
+        ready(u);
+        here = sched_cpu_has_queued_work_for_test(0);
+    }
+    spin_unlock_irqrestore(NULL, s);
+    for (int i = 0; i < 1000 && sched_cpu_has_queued_work_for_test(1); i++) timer_busy_wait_ticks(1);
+    unsigned next = sched_target_for_test(u, false);
+    sched_set_notify_enabled(false);
+    bool taken = !sched_cpu_has_queued_work_for_test(1) && sched_cpu_has_queued_work_for_test(0);
+    if (others_idle) ready_on(0, u);
+    bool d_done = undeafen();
+    spin_preempt_dec();
+
+    bool t_done = np_wait_terminal(t, &g_df_ran), u_done = np_wait_terminal(u, &g_df_ran);
+    if (t_done) thread_free(t);
+    if (u_done) thread_free(u);
+    TEST_ASSERT(deaf && empty, "premise: no peer came for anything, and nothing was queued here");
+    TEST_ASSERT(d_done && t_done && u_done, "control: every thread ended once the peers were let go");
+    if (!others_idle) TEST_ASSERT(here, "an idle CPU with a thread that it has not come for is given a second");
+    TEST_ASSERT(taken, lost);
+    TEST_EXPECT_EQ(next, 0u, "a CPU that was called and did not come is given another thread");
+}
+
+// scheduler.a_busy_cpu_takes_a_deaf_peers_thread
+void test_sched_a_busy_cpu_takes_a_deaf_peers_thread(void) {
+    with_no_peer_that_comes(false, "a thread waits for a CPU that does not come, and nobody is idle");
+}
+
+// scheduler.a_busy_cpu_takes_it_when_nobody_comes -- each idle peer was called.
+void test_sched_a_busy_cpu_takes_it_when_nobody_comes(void) {
+    with_no_peer_that_comes(true, "a thread waits for a CPU that does not come, and those that were told do not either");
+}
+
+// The looks of a busy CPU's tick at its peers, by a clock of the test's own, so that no host
+// has a say in what they find. Every peer is deaf and marked idle, and a thread waits on
+// CPU 1 that nobody was called for. How many looks until that queue has been taken, and how
+// many more until the other one.
+struct deaf_case {
+    u64 apart;                  // from one look to the next, or 0 for a tick
+    bool second;                // a thread waits on CPU 2 too
+    unsigned held;              // the look at which another CPU holds the lock of CPU 1's queue
+    unsigned away;              // at which CPU 2 is not marked idle: it has come, and rests again behind it
+    unsigned again;             // right before which CPU 2 has come, rests, and is called by another CPU
+};
+struct deaf_looks {
+    bool ok;
+    unsigned first, more;
+    bool called;                // CPU 1 got an interrupt, which nobody but the looks sent it
+};
+
+static struct deaf_looks deaf_count_looks(struct deaf_case c) {
+    struct deaf_looks r = {0};
+    struct Thread *t = test_kthread_create(deaf_waiter_thread);
+    struct Thread *u = c.second ? test_kthread_create(deaf_waiter_thread) : NULL;
+    if (t == NULL || (c.second && u == NULL)) {
+        if (t) thread_free(t);
+        if (u) thread_free(u);
+        return r;
+    }
+    g_df_ran = 0;
+    spin_preempt_inc();
+    bool deaf = deafen(deaf_all_peers(), deaf_all_peers());
+    u64 kicks = g_ipi_resched_count[1];
+    irq_state_t s = spin_lock_irqsave(NULL);
+    u64 at = timer_now_ns();
+    ready_on(1, t);
+    if (u) ready_on(2, u);
+    sched_set_notify_enabled(true);
+    unsigned looks = 0, last = 0;
+    while (!last && looks < 40u) {
+        looks++;
+        at += c.apart ? c.apart : 1000ull * 1000ull;
+        if (looks == c.away) sched_say_idle_for_test(2, false);
+        if (c.away && looks == c.away + 1u) sched_say_idle_for_test(2, true);
+        if (looks == c.again) sched_seen_for_test(2, at - 1u, at);
+        sched_help_late_peers_for_test(at, looks == c.held ? 1u : DTB_MAX_CPUS);
+        bool one = !sched_cpu_has_queued_work_for_test(1), two = !sched_cpu_has_queued_work_for_test(2);
+        if (!r.first && (one || (u && two))) r.first = looks;
+        if (one && two) last = looks;
+    }
+    r.more = last - r.first;
+    sched_set_notify_enabled(false);
+    spin_unlock_irqrestore(NULL, s);
+    bool all = undeafen();
+    for (int i = 0; i < 100 && g_ipi_resched_count[1] == kicks; i++) timer_busy_wait_ticks(1);
+    r.called = g_ipi_resched_count[1] != kicks;
+    spin_preempt_dec();
+    bool t_done = np_wait_terminal(t, &g_df_ran), u_done = !u || np_wait_terminal(u, &g_df_ran);
+    if (t_done) thread_free(t);
+    if (u && u_done) thread_free(u);
+    r.ok = deaf && all && t_done && u_done && last;
+    return r;
+}
+
+// scheduler.the_idle_are_told_before_a_queue_is_taken -- one look calls the CPU that has the
+// queue, one each of the other idle ones, and at the next this one takes it.
+void test_sched_the_idle_are_told_before_a_queue_is_taken(void) {
+    if (!test_requires(smp_cpu_count() >= 3, "thylacine.smp", 0, true, "fewer than three CPUs are online"))
+        return;
+    struct deaf_looks r = deaf_count_looks((struct deaf_case){0});
+    TEST_ASSERT(r.ok, "control: every peer was deaf, the queue was taken, and every thread ended");
+    TEST_EXPECT_EQ(r.first, smp_cpu_count(), "each other idle CPU is told once before the queue is taken");
+    TEST_ASSERT(r.called, "an idle CPU with a thread that nobody called it for is not called");
+}
+
+// scheduler.a_second_late_queue_costs_one_look_more
+void test_sched_a_second_late_queue_costs_one_look_more(void) {
+    if (!test_requires(smp_cpu_count() >= 4, "thylacine.smp", 0, true, "fewer than four CPUs are online"))
+        return;
+    struct deaf_looks r = deaf_count_looks((struct deaf_case){ .second = true });
+    TEST_ASSERT(r.ok, "control: every peer was deaf, both queues were taken, and every thread ended");
+    TEST_EXPECT_EQ(r.first, smp_cpu_count() - 1u, "premise: the first waited until the others had been told");
+    TEST_EXPECT_EQ(r.more, 1u, "for a second queue the others are told all over again");
+}
+
+// scheduler.one_that_has_been_by_is_told_again -- CPU 2 is told, comes, and rests again.
+void test_sched_one_that_has_been_by_is_told_again(void) {
+    if (!test_requires(smp_cpu_count() >= 4, "thylacine.smp", 0, true, "fewer than four CPUs are online"))
+        return;
+    struct deaf_looks r = deaf_count_looks((struct deaf_case){ .away = 3 });
+    TEST_ASSERT(r.ok, "control: every peer was deaf, the queue was taken, and every thread ended");
+    TEST_EXPECT_EQ(r.first, smp_cpu_count() + 1u, "a CPU that came and went counts as one that does not come");
+}
+
+// scheduler.a_held_lock_costs_a_look_alone -- a look that met one undoes none before it.
+void test_sched_a_held_lock_costs_a_look_alone(void) {
+    if (!test_requires(smp_cpu_count() >= 3, "thylacine.smp", 0, true, "fewer than three CPUs are online"))
+        return;
+    struct deaf_looks r = deaf_count_looks((struct deaf_case){ .held = 3 });
+    TEST_ASSERT(r.ok, "control: every peer was deaf, the queue was taken, and every thread ended");
+    TEST_EXPECT_EQ(r.first, smp_cpu_count() + 1u, "a look that met a held lock costs itself alone");
+}
+
+// scheduler.a_pause_costs_no_look -- the host stops this CPU behind each of its looks. What
+// it needs is as many of them, not as many in a row.
+void test_sched_a_pause_costs_no_look(void) {
+    if (!test_requires(smp_cpu_count() >= 3, "thylacine.smp", 0, true, "fewer than three CPUs are online"))
+        return;
+    struct deaf_looks r = deaf_count_looks((struct deaf_case){ .apart = 10u * SCHED_LATE_NS });
+    TEST_ASSERT(r.ok, "control: every peer was deaf, the queue was taken, and every thread ended");
+    TEST_EXPECT_EQ(r.first, smp_cpu_count(), "a CPU that its host stops now and then begins anew each time");
+}
+
+// scheduler.one_that_was_called_just_now_is_waited_for -- it may be about to come.
+void test_sched_one_that_was_called_just_now_is_waited_for(void) {
+    if (!test_requires(smp_cpu_count() >= 3, "thylacine.smp", 0, true, "fewer than three CPUs are online"))
+        return;
+    struct deaf_looks r = deaf_count_looks((struct deaf_case){ .again = smp_cpu_count() });
+    TEST_ASSERT(r.ok, "control: every peer was deaf, the queue was taken, and every thread ended");
+    TEST_EXPECT_EQ(r.first, smp_cpu_count() + 1u, "a queue is taken while an idle CPU is on its way to it");
+}
+
+// Where this CPU would place a thread that it wakes, in time and late: `slept` says whether
+// that thread's deadline passed. Every peer is deaf and marked idle, and was called when
+// `called` says, or not at all if that is 0.
+static struct { unsigned in_time, late; bool deaf; } g_df_place;
+static void deaf_place(u64 called, bool slept, struct Thread *t) {
+    for (unsigned c = 1; c < smp_cpu_count(); c++) sched_seen_for_test(c, called, 1);
+    t->sleep_timedout = slept;
+    g_df_place.in_time = sched_target_for_test(t, false);
+    g_df_place.late = sched_target_for_test(t, true);
+}
+
+// scheduler.a_called_cpu_gets_nothing_more -- a thread placed on an idle CPU calls it. Behind
+// that nothing more is placed there, but the overflow of a CPU that is late with its
+// sleepers, and that only while the called one may still come.
+void test_sched_a_called_cpu_gets_nothing_more(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    struct Thread *t = test_kthread_create(deaf_waiter_thread), *u = test_kthread_create(deaf_waiter_thread);
+    if (t == NULL || u == NULL) {
+        if (t) thread_free(t);
+        if (u) thread_free(u);
+    }
+    TEST_ASSERT(t != NULL && u != NULL, "thread_create(waiters) failed");
+    g_df_ran = 0;
+    spin_preempt_inc();
+    bool deaf = deafen(deaf_all_peers(), deaf_all_peers());
+    irq_state_t s = spin_lock_irqsave(NULL);
+    sched_set_notify_enabled(true);
+    // Called in ten seconds is called just now, however long the host stops this CPU here.
+    const u64 just_now = timer_now_ns() + 10ull * 1000 * 1000 * 1000, long_ago = 1;
+    deaf_place(0, false, u);
+    unsigned free_in_time = g_df_place.in_time, free_late = g_df_place.late;
+    deaf_place(just_now, false, u);
+    unsigned woken_in_time = g_df_place.in_time, woken_late = g_df_place.late;
+    deaf_place(just_now, true, u);
+    unsigned slept_in_time = g_df_place.in_time, slept_late = g_df_place.late;
+    deaf_place(long_ago, true, u);
+    unsigned away_in_time = g_df_place.in_time, away_late = g_df_place.late;
+    u->sleep_timedout = false;
+    sched_seen_for_test(1, 0, 1);
+    ready_on(1, t);
+    bool called = sched_called_for_test(1) != 0;
+    sched_set_notify_enabled(false);
+    ready_on(0, u);
+    spin_unlock_irqrestore(NULL, s);
+    bool d_done = undeafen();
+    spin_preempt_dec();
+    bool t_done = np_wait_terminal(t, &g_df_ran), u_done = np_wait_terminal(u, &g_df_ran);
+    if (t_done) thread_free(t);
+    if (u_done) thread_free(u);
+    TEST_ASSERT(deaf && d_done && t_done && u_done, "control: every peer was deaf, and every thread ended");
+    TEST_ASSERT(free_in_time != 0u && free_late != 0u, "premise: an idle CPU that nobody called gets the thread");
+    TEST_ASSERT(called, "a thread is placed on an idle CPU, and that does not count as called");
+    TEST_ASSERT(!woken_in_time && !slept_in_time, "a CPU that was called gets a second thread");
+    TEST_ASSERT(slept_late != 0u, "a late CPU keeps the sleeper that no idle one is left for");
+    TEST_EXPECT_EQ(woken_late, 0u, "a late CPU gives a thread away that it did not wake late");
+    TEST_ASSERT(!away_in_time && !away_late, "a sleeper is put behind another on a CPU that stays away");
+}
+
+// What a CPU that came late takes from the peer that it gave its sleeper to. That was called just
+// now: it may have come, counting as idle no more, and not looked yet. Then it stays away, or this
+// CPU came late a while ago.
+static void deaf_take_back(bool away, const char *lost) {
+    struct Thread *t = test_kthread_create(deaf_waiter_thread);
+    TEST_ASSERT(t != NULL, "thread_create(waiter) failed");
+    g_df_ran = 0;
+    spin_preempt_inc();
+    bool deaf = deafen(1u << 1, 1u << 1);
+    irq_state_t s = spin_lock_irqsave(NULL);
+    sched_say_idle_for_test(1, false);
+    sched_seen_for_test(1, 0, timer_now_ns());
+    sched_set_notify_enabled(true);
+    ready_on(1, t);
+    sched_set_notify_enabled(false);
+    bool noted = sched_called_for_test(1) != 0u;
+    // In ten seconds is just now, however long the host stops this CPU here.
+    const u64 just_now = timer_now_ns() + 10ull * 1000 * 1000 * 1000, long_ago = 1;
+    sched_seen_for_test(1, just_now, timer_now_ns());
+    const u64 was = sched_late_at_for_test(just_now);
+    struct Thread *soon = sched_steal_for_test();
+    if (away) sched_seen_for_test(1, long_ago, timer_now_ns());
+    else (void)sched_late_at_for_test(long_ago);
+    struct Thread *later = sched_steal_for_test();
+    (void)sched_late_at_for_test(was);
+    spin_unlock_irqrestore(NULL, s);
+    bool d_done = undeafen();
+    spin_preempt_dec();
+    bool t_done = np_wait_terminal(t, &g_df_ran);
+    if (t_done) thread_free(t);
+    TEST_ASSERT(deaf && d_done && t_done, "control: CPU 1 was deaf, and both threads ended");
+    TEST_ASSERT(noted, "a thread is placed on a CPU whose sleep has just ended, and no call is noted");
+    TEST_ASSERT(soon == NULL, "a CPU that came late takes its sleeper back from one that is about to run it");
+    TEST_ASSERT(later == t, lost);
+}
+
+// scheduler.a_late_cpu_takes_nothing_back
+void test_sched_a_late_cpu_takes_nothing_back(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    deaf_take_back(true, "a CPU that came late leaves its sleeper with one that stays away");
+    deaf_take_back(false, "a CPU that came late once takes nothing from a called one for good");
+}
+
+// scheduler.a_cpu_that_comes_is_seen_to -- a thread placed on an idle CPU ends its sleep, and
+// it is seen to run before it runs that thread, which a tick would tell only later. When it
+// rests again nobody has called it. This CPU is seen by its ticks. It has IRQs on when it
+// readies the thread, and they are masked all the same from the note of the call to its IPI.
+// A round in which the host stopped the others, and this CPU took the thread, does not count.
+#define DS_ROUNDS 8u
+static volatile u64 g_ds_ran;
+static void ds_thread(void) {
+    (void)spin_lock_irqsave(NULL);
+    g_df_cpu = smp_cpu_idx_self();
+    g_ds_ran = sched_ran_for_test(g_df_cpu);
+    __atomic_store_n(&g_df_ran, 1u, __ATOMIC_RELEASE);
+    thread_kthread_retire();
+    sched();
+}
+
+void test_sched_a_cpu_that_comes_is_seen_to(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    unsigned came = 0, seen = 0, forgot = 0;
+    bool ended = true, open = !irqs_masked();
+    u32 calls = sched_calls_open_for_test();
+    for (unsigned r = 0; r < DS_ROUNDS && ended; r++) {
+        for (int i = 0; i < 100; i++)
+            if (np_secondaries_in_wfi()) break;
+        struct Thread *t = test_kthread_create(ds_thread);
+        if (t == NULL) {
+            ended = false;
+            break;
+        }
+        g_df_ran = 0;
+        sched_set_notify_enabled(true);
+        u64 at = timer_now_ns();
+        ready(t);
+        ended = np_wait_terminal(t, &g_df_ran);
+        unsigned c = g_df_cpu;
+        bool comes = ended && c != 0u;
+        for (int i = 0; comes && i < 200 && !(sched_idle_in_wfi(c) && !sched_called_for_test(c)); i++)
+            timer_busy_wait_ticks(1);
+        forgot += comes && sched_idle_in_wfi(c) && !sched_called_for_test(c);
+        sched_set_notify_enabled(false);
+        if (!ended) break;
+        thread_free(t);
+        came += comes;
+        seen += comes && g_ds_ran >= at;
+    }
+    u64 before = timer_now_ns();
+    timer_busy_wait_ticks(3);
+    bool ticks = sched_ran_for_test(0) > before;
+    TEST_ASSERT(ended, "control: every thread ran and ended");
+    TEST_ASSERT(open && came != 0u, "premise: a CPU that was called with IRQs on ran a thread");
+    TEST_EXPECT_EQ(sched_calls_open_for_test(), calls, "IRQs were on between the note of a call and its IPI");
+    TEST_EXPECT_EQ(forgot, came, "a CPU that came and rests again still counts as called");
+    TEST_ASSERT(seen > came / 2u, "a CPU whose sleep ended is not seen to run");
+    TEST_ASSERT(ticks, "a CPU that has ticks is not seen to run");
+}
+
+// scheduler.a_late_cpu_takes_a_busy_peers_backlog -- cpu0 serves a deadline late, with no
+// peer idle to give the sleeper to, and then has nothing to run. What waits behind the
+// thread of a busy peer is nothing that it gave away: it takes that at once, and does not
+// sleep over it first. The sleeper queues the other thread as its last act.
+#define LB_ROUNDS 12u
+static struct Rendez    g_lb_sleep, g_lb_end;
+static struct Thread   *g_lb_waits;
+static u64              g_lb_at, g_lb_queued, g_lb_ran_at;
+static volatile u32     g_lb_slept, g_lb_ran, g_lb_cpus;
+static volatile bool    g_lb_late;
+
+static int lb_never(void *arg) { (void)arg; return 0; }
+static int lb_has_run(void *arg) { (void)arg; return __atomic_load_n(&g_lb_ran, __ATOMIC_ACQUIRE) != 0; }
+
+static void lb_sleeper(void) {
+    (void)tsleep(&g_lb_sleep, lb_never, NULL, g_lb_at);
+    (void)spin_lock_irqsave(NULL);
+    g_lb_late = timer_now_ns() - g_lb_at > SCHED_LATE_NS;
+    g_lb_cpus = smp_cpu_idx_self();
+    ready_on(1, g_lb_waits);
+    g_lb_queued = timer_now_ns();
+    __atomic_store_n(&g_lb_slept, 1u, __ATOMIC_RELEASE);
+    thread_kthread_retire();
+    sched();
+}
+
+static void lb_waiter(void) {
+    (void)spin_lock_irqsave(NULL);
+    g_lb_ran_at = timer_now_ns();
+    g_lb_cpus |= smp_cpu_idx_self();
+    __atomic_store_n(&g_lb_ran, 1u, __ATOMIC_RELEASE);
+    (void)wakeup(&g_lb_end);
+    thread_kthread_retire();
+    sched();
+}
+
+void test_sched_a_late_cpu_takes_a_busy_peers_backlog(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    unsigned counted = 0, at_once = 0;
+    bool ended = true, deaf = deafen(deaf_all_peers(), 0u);
+    for (unsigned r = 0; r < LB_ROUNDS && deaf && ended; r++) {
+        rendez_init(&g_lb_sleep);
+        rendez_init(&g_lb_end);
+        g_lb_slept = g_lb_ran = 0;
+        struct Thread *c = test_kthread_create(lb_sleeper);
+        g_lb_waits = test_kthread_create(lb_waiter);
+        if (c == NULL || g_lb_waits == NULL) {
+            if (c) thread_free(c);
+            if (g_lb_waits) thread_free(g_lb_waits);
+            ended = false;
+            break;
+        }
+        g_lb_at = timer_now_ns() + 10ull * 1000 * 1000;
+        ready(c);
+        while (__atomic_load_n(&c->state, __ATOMIC_ACQUIRE) != THREAD_SLEEPING && timer_now_ns() < g_lb_at) sched();
+        sched_set_notify_enabled(true);
+        irq_state_t s = spin_lock_irqsave(NULL);
+        while (timer_now_ns() < g_lb_at + 2u * SCHED_LATE_NS) { }
+        (void)tsleep(&g_lb_end, lb_has_run, NULL, timer_now_ns() + 1000ull * 1000 * 1000);
+        spin_unlock_irqrestore(NULL, s);
+        sched_set_notify_enabled(false);
+        ended = np_wait_terminal(c, &g_lb_slept) && np_wait_terminal(g_lb_waits, &g_lb_ran);
+        if (!ended) break;
+        thread_free(c);
+        thread_free(g_lb_waits);
+        if (!g_lb_late || g_lb_cpus != 0u) continue;
+        counted++;
+        at_once += g_lb_ran_at - g_lb_queued < SCHED_LATE_NS;
+    }
+    bool d_done = undeafen();
+    TEST_ASSERT(deaf, "premise: every peer was busy and kept its queue");
+    TEST_ASSERT(ended && d_done, "control: every thread ended");
+    TEST_ASSERT(counted > LB_ROUNDS / 2u, "premise: cpu0 served the deadline late and ran both threads");
+    TEST_ASSERT(at_once > counted / 2u, "a CPU that came late sleeps over a busy peer's thread");
+}
+
+// A deadline that its sleeper's CPU lets pass. Where a test has CPU 1 or cpu0 look by a clock of
+// its own, no host has a say in what that finds. A secondary has no tick in the test phase and
+// serves nothing by itself: a sleeper on its base waits for another CPU.
+#define LD_LOOKS 5u
+static struct Rendez     g_ld_sleep[3], g_ld_end;
+static u64               g_ld_at, g_ld_now, g_ld_served_at, g_ld_ran_at;
+static unsigned          g_ld_ran_cpu;
+static unsigned          g_ld_slot;
+static volatile u32      g_ld_over[3], g_ld_ran[3], g_ld_up;
+static volatile unsigned g_ld_asked, g_ld_looked;
+static struct Thread    *g_ld_sleeper;
+static bool              g_ld_here;
+
+static int ld_is_set(void *arg) { return __atomic_load_n((u32 *)arg, __ATOMIC_ACQUIRE) != 0; }
+static void *ld_flag(volatile u32 *f) { return (void *)(uintptr_t)f; }
+
+static void ld_sleeper(void) {
+    const unsigned k = g_ld_slot;
+    (void)spin_lock_irqsave(NULL);
+    if (k != 0u && smp_cpu_idx_self() == k) sched_mark_tick_armed();
+    current_thread()->cpu_pinned = false;
+    (void)tsleep(&g_ld_sleep[k], ld_is_set, ld_flag(&g_ld_over[k]), g_ld_at);
+    g_ld_ran_at = timer_now_ns();
+    g_ld_ran_cpu = smp_cpu_idx_self();
+    __atomic_store_n(&g_ld_ran[k], 1u, __ATOMIC_RELEASE);
+    (void)wakeup(&g_ld_end);
+    thread_kthread_retire();
+    sched();
+}
+
+static void ld_looker(void) {
+    (void)spin_lock_irqsave(NULL);
+    __atomic_store_n(&g_ld_up, 1u, __ATOMIC_RELEASE);
+    for (unsigned n = 1; n <= LD_LOOKS + 1u; n++) {
+        while (__atomic_load_n(&g_ld_asked, __ATOMIC_ACQUIRE) < n) { }
+        if (n <= LD_LOOKS) sched_serve_late_for_test(g_ld_now);
+        __atomic_store_n(&g_ld_looked, n, __ATOMIC_RELEASE);
+    }
+    thread_kthread_retire();
+    sched();
+}
+
+// The CPU that CPU 1 gave the sleeper, looked up before anybody was told. cpu0 if CPU 1 did not
+// find that one marked idle: its sleep had just ended, and it does not count as late then.
+static unsigned g_ld_put;
+static bool ld_where(u32 cpus, u32 sgi_intid) {
+    if (smp_cpu_idx_self() == 1u && g_ld_put == DTB_MAX_CPUS) {
+        if (!sched_called_for_test(0)) g_ld_put = 0;
+        for (unsigned c = 0; c < DTB_MAX_CPUS && g_ld_put != 0u; c++)
+            if (sched_queued_on_for_test(c, g_ld_sleeper)) g_ld_put = c;
+    }
+    return gic_send_ipis(cpus, sgi_intid);
+}
+
+// How many of these slept on when cpu0 called the first CPU.
+static struct Thread *g_ld_all[3];
+static unsigned       g_ld_calls, g_ld_unserved;
+static bool ld_unserved(u32 cpus, u32 sgi_intid) {
+    bool first = smp_cpu_idx_self() == 0u && !g_ld_calls++;
+    for (unsigned k = 0; k < 3u && first; k++)
+        g_ld_unserved += g_ld_all[k] && __atomic_load_n(&g_ld_all[k]->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING;
+    return gic_send_ipis(cpus, sgi_intid);
+}
+
+// It stays until the sleeper has run: idle, its CPU would take that itself.
+static void ld_server(void) {
+    (void)spin_lock_irqsave(NULL);
+    struct test_limit l = test_limit(2ull * 1000 * 1000 * 1000);
+    while (!sched_parked_for_test(0) && test_limit_left(&l)) { }
+    g_ld_served_at = timer_now_ns();
+    sched_serve_late_for_test(g_ld_now);
+    g_ld_here = sched_queued_on_for_test(1, g_ld_sleeper);
+    l = test_limit(2ull * 1000 * 1000 * 1000);
+    while (!__atomic_load_n(&g_ld_ran[0], __ATOMIC_ACQUIRE) && test_limit_left(&l)) { }
+    __atomic_store_n(&g_ld_up, 1u, __ATOMIC_RELEASE);
+    thread_kthread_retire();
+    sched();
+}
+
+static void ld_disarm(void) {
+    (void)spin_lock_irqsave(NULL);
+    sched_test_clear_tick_armed();
+    __atomic_store_n(&g_ld_up, 1u, __ATOMIC_RELEASE);
+    thread_kthread_retire();
+    sched();
+}
+
+// A thread that will sleep until `at` on the base of CPU k, which is 0, 1 or 2.
+static struct Thread *ld_begin(unsigned k, u64 at) {
+    rendez_init(&g_ld_sleep[k]);
+    rendez_init(&g_ld_end);
+    g_ld_over[k] = g_ld_ran[k] = g_ld_up = 0;
+    g_ld_asked = g_ld_looked = 0;
+    g_ld_slot = k;
+    g_ld_at = at;
+    return sched_test_kthread(ld_sleeper);
+}
+
+// It does, before `at`. Until it sleeps it is pinned: another CPU than k has no base of its
+// own for it.
+static bool ld_sleeps(struct Thread *t, unsigned k) {
+    if (k) spin_preempt_inc();
+    ready_on(k, t);
+    if (k) (void)gic_send_ipi(k, IPI_RESCHED);
+    struct test_limit l = test_limit(2ull * 1000 * 1000 * 1000);
+    while (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != THREAD_SLEEPING && timer_now_ns() < g_ld_at &&
+           test_limit_left(&l))
+        if (!k) sched();
+    if (k) spin_preempt_dec();
+    return __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING && t->timer_base_cpu == k + 1u;
+}
+
+// One look from CPU 1 at that counter value. The second is false if it did not come back.
+static void ld_ask(u64 now) {
+    g_ld_now = now;
+    __atomic_store_n(&g_ld_asked, g_ld_asked + 1u, __ATOMIC_RELEASE);
+}
+
+static bool ld_looked(void) {
+    struct test_limit l = test_limit(2ull * 1000 * 1000 * 1000);
+    while (__atomic_load_n(&g_ld_looked, __ATOMIC_ACQUIRE) < g_ld_asked && test_limit_left(&l)) { }
+    return __atomic_load_n(&g_ld_looked, __ATOMIC_ACQUIRE) >= g_ld_asked;
+}
+
+static bool ld_look(u64 now) {
+    ld_ask(now);
+    return ld_looked();
+}
+
+// If nobody has woken it, it is woken now. Only then is its wait over: the runner reports a
+// sleep that its deadline ends with the condition met.
+static bool ld_ended(struct Thread *t, unsigned k) {
+    if (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING) {
+        g_ld_over[k] = 1;
+        (void)wakeup(&g_ld_sleep[k]);
+    }
+    bool ended = false;
+    for (int i = 0; i < 10 && !ended; i++) ended = np_wait_terminal(t, &g_ld_ran[k]);
+    if (ended) thread_free(t);
+    return ended;
+}
+
+// The thread that helped on another CPU has gone, and is freed. A sleeper that it looks at may
+// not go before it has.
+static bool ld_helped(struct Thread *h) {
+    bool ended = false;
+    for (int i = 0; i < 10 && !ended; i++) ended = np_wait_terminal(h, &g_ld_up);
+    if (ended) thread_free(h);
+    return ended;
+}
+
+// CPU k has no base of its own again, as the test phase has it.
+static bool ld_disarmed(unsigned k) {
+    struct Thread *d = sched_test_kthread(ld_disarm);
+    if (d == NULL) return false;
+    g_ld_up = 0;
+    ready_on(k, d);
+    return ld_helped(d);
+}
+
+// scheduler.a_long_past_deadline_is_anybodys -- not before the sleeper's own CPU had its two
+// ticks for it, and with no wait: for a lock, which that CPU may hold, or for the sleeper to be
+// off it. Nor does that CPU wait for its base while the sleeper is being woken, nor the sleeper
+// for the CPU that wakes it once it could run. Idle, its CPU has
+// then been called, for so long that it stays away, and does not get the sleeper back; that
+// somebody called it just now is no other word.
+void test_sched_a_long_past_deadline_is_anybodys(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    struct Thread *h = sched_test_kthread(ld_looker), *t = ld_begin(0, timer_now_ns() + TEST_FAR_NS);
+    if (h == NULL || t == NULL) {
+        if (h) thread_free(h);
+        if (t) thread_free(t);
+    }
+    TEST_ASSERT(h != NULL && t != NULL, "thread_create(looker, sleeper) failed");
+    bool mine = ld_sleeps(t, 0);
+    spin_preempt_inc();
+    bool deaf = deafen(deaf_all_peers() & ~(1u << 1), 0u);
+    ready_on(1, h);
+    for (int i = 0; i < 200 && !__atomic_load_n(&g_ld_up, __ATOMIC_ACQUIRE); i++) timer_busy_wait_ticks(1);
+    irq_state_t s = spin_lock_irqsave(NULL);
+    const u64 due = t->sleep_deadline + timer_ns_to_counter(SCHED_LATE_NS);
+    bool looked = ld_look(due);
+    bool early = t->state != THREAD_SLEEPING;
+    __atomic_store_n(&t->on_cpu, true, __ATOMIC_RELEASE);
+    bool past_switch = ld_look(due + 1u);
+    __atomic_store_n(&t->on_cpu, false, __ATOMIC_RELEASE);
+    spin_lock(&g_ld_sleep[0].lock);
+    bool past_rendez = ld_look(due + 1u);
+    spin_unlock(&g_ld_sleep[0].lock);
+    irq_state_t b = timer_base_lock_for_test();
+    // Called in ten seconds is called just now, however long the host stops this CPU here.
+    sched_seen_for_test(0, timer_now_ns() + 10ull * 1000 * 1000 * 1000, timer_now_ns());
+    bool past_base = ld_look(due + 1u);
+    bool dated = (s64)(timer_now_ns() - sched_called_for_test(0)) >= (s64)SCHED_CALL_NS;
+    timer_base_unlock_for_test(b);
+    sched_say_idle_for_test(0, true);
+    u64 kicks = g_ipi_resched_count[0];
+    sched_set_notify_enabled(true);
+    // CPU 1 gets no further than its own queue with the sleeper.
+    sched_hold_queue_for_test(1, true);
+    ld_ask(due + 1u);
+    bool open = false, leaves = false;
+    struct test_limit l = test_limit(2ull * 1000 * 1000 * 1000);
+    while (!open && test_limit_left(&l))
+        open = __atomic_load_n(&t->timer_base_cpu, __ATOMIC_RELAXED) == 0u && timer_base_is_free_for_test();
+    l = test_limit(2ull * 1000 * 1000 * 1000);
+    while (!leaves && test_limit_left(&l)) {
+        if (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != THREAD_RUNNABLE) continue;
+        leaves = spin_trylock(&g_ld_sleep[0].lock);
+        if (leaves) spin_unlock(&g_ld_sleep[0].lock);
+    }
+    sched_hold_queue_for_test(1, false);
+    looked &= ld_looked();
+    sched_set_notify_enabled(false);
+    bool served = t->state == THREAD_RUNNABLE && t->sleep_timedout && t->timer_base_cpu == 0u;
+    u64 called = sched_called_for_test(0), now = timer_now_ns();
+    bool back = sched_queued_on_for_test(0, t);
+    sched_say_idle_for_test(0, false);
+    __atomic_store_n(&g_ld_asked, LD_LOOKS + 1u, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(NULL, s);
+    for (int i = 0; i < 100 && g_ipi_resched_count[0] == kicks; i++) timer_busy_wait_ticks(1);
+    bool told = g_ipi_resched_count[0] != kicks;
+    bool d_done = undeafen();
+    spin_preempt_dec();
+    bool h_done = ld_helped(h), t_done = ld_ended(t, 0);
+    TEST_ASSERT(deaf && mine && looked, "premise: the sleeper lies on cpu0, and CPU 1 looked");
+    TEST_ASSERT(d_done && h_done && t_done, "control: every thread ended");
+    TEST_ASSERT(!early, "a deadline is served by another CPU before its own is late for it");
+    TEST_ASSERT(past_switch, "a CPU waits for a sleeper that another one is still switching out");
+    TEST_ASSERT(past_rendez, "a CPU waits for the lock of a sleeper that lies on another");
+    TEST_ASSERT(past_base, "a CPU waits for the lock of another one's deadlines");
+    TEST_ASSERT(served, "a deadline that its CPU lets pass is served by no other");
+    TEST_ASSERT(open, "the deadlines of a CPU are held while another one wakes its sleeper");
+    TEST_ASSERT(leaves, "a sleeper could run, and would wait for the CPU that is still waking it");
+    TEST_ASSERT(called != 0 && told, "a CPU that lets a deadline pass is not called");
+    TEST_ASSERT((s64)(now - called) >= (s64)SCHED_CALL_NS, "a CPU that lets a deadline pass counts as on its way");
+    TEST_ASSERT(dated, "a CPU that lets a deadline pass counts as on its way when it was called again");
+    TEST_ASSERT(!back, "a sleeper goes back to the CPU that let its deadline pass");
+}
+
+// Who is awake on cpu0 when a deadline of CPU 1's passes: this thread, or the idle.
+static void ld_on_cpu1(bool rests, const char *lost) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    bool slept = false, served = false, ended = true;
+    for (unsigned k = 0; k < 6u && !slept && ended; k++) {
+        struct Thread *t = ld_begin(1, timer_now_ns() + (10ull * 1000 * 1000 << k));
+        TEST_ASSERT(t != NULL, "thread_create(sleeper) failed");
+        slept = ld_sleeps(t, 1);
+        sched_set_notify_enabled(true);
+        if (slept && rests) {
+            (void)tsleep(&g_ld_end, ld_is_set, ld_flag(&g_ld_ran[1]), timer_now_ns() + 10ull * 1000 * 1000 * 1000);
+        } else if (slept) {
+            struct test_limit l = test_limit(10ull * 1000 * 1000 * 1000);
+            spin_preempt_inc();
+            while (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING && test_limit_left(&l)) { }
+            spin_preempt_dec();
+        }
+        served = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != THREAD_SLEEPING;
+        sched_set_notify_enabled(false);
+        ended = ld_ended(t, 1) && ld_disarmed(1);
+    }
+    TEST_ASSERT(ended, "control: every thread ended, and CPU 1 has no deadlines of its own again");
+    TEST_ASSERT(slept, "premise: the sleeper slept on CPU 1 before its deadline");
+    TEST_ASSERT(served, lost);
+}
+
+// scheduler.a_busy_cpu_serves_a_long_past_deadline
+void test_sched_a_busy_cpu_serves_a_long_past_deadline(void) {
+    ld_on_cpu1(false, "the tick of a CPU that runs a thread leaves another one's sleeper to that CPU");
+}
+
+// scheduler.an_idle_cpu_serves_a_long_past_deadline
+void test_sched_an_idle_cpu_serves_a_long_past_deadline(void) {
+    ld_on_cpu1(true, "a CPU whose sleep has ended leaves another one's sleeper to that CPU");
+}
+
+// scheduler.a_called_idle_cpu_serves_a_long_past_deadline -- CPU 1 lets a deadline of its own pass,
+// and calls cpu0 out of its sleep then. Where the one-shot ends a sleep a tick may follow at once,
+// and serve in its stead; behind a call there is none. The one-shot is 4 ms away, so what is served
+// within one was served at the end of this sleep. A host may stop cpu0, or its one-shot fall into
+// the same moment: three such rounds are asked for, of forty at most. Where nobody serves it a
+// round takes ten seconds, so they end after thirty.
+static u64 g_ld_called_at, g_ld_gone_at;
+static void ld_caller(void) {
+    (void)spin_lock_irqsave(NULL);
+    struct Thread *t = g_ld_sleeper;
+    g_ld_called_at = g_ld_gone_at = 0;
+    while (timer_get_counter() <= g_ld_now) { }
+    struct test_limit l = test_limit(1ull * 1000 * 1000);
+    while (!sched_parked_for_test(0) && test_limit_left(&l)) { }
+    if (sched_parked_for_test(0) && __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING) {
+        g_ld_called_at = timer_now_ns();
+        (void)gic_send_ipi(0, IPI_RESCHED);
+    }
+    l = test_limit(2ull * 1000 * 1000 * 1000);
+    while (!__atomic_load_n(&g_ld_ran[1], __ATOMIC_ACQUIRE) && test_limit_left(&l)) { }
+    g_ld_gone_at = g_ld_ran_at;
+    __atomic_store_n(&g_ld_up, 1u, __ATOMIC_RELEASE);
+    thread_kthread_retire();
+    sched();
+}
+
+void test_sched_a_called_idle_cpu_serves_a_long_past_deadline(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    unsigned called = 0, at_once = 0;
+    bool ended = true;
+    struct test_limit all = test_limit(30ull * 1000 * 1000 * 1000);
+    for (unsigned k = 0; k < 40u && at_once < 3u && ended && test_limit_left(&all); k++) {
+        struct Thread *t = ld_begin(1, timer_now_ns() + 5ull * 1000 * 1000), *h = sched_test_kthread(ld_caller);
+        if (t == NULL || h == NULL) {
+            if (t) thread_free(t);
+            if (h) thread_free(h);
+            ended = false;
+            break;
+        }
+        bool slept = ld_sleeps(t, 1);
+        g_ld_sleeper = t;
+        g_ld_now = t->sleep_deadline + timer_ns_to_counter(SCHED_LATE_NS + 50u * 1000u);
+        if (slept) {
+            sched_set_notify_enabled(true);
+            ready_on(1, h);
+            (void)tsleep(&g_ld_end, ld_is_set, ld_flag(&g_ld_ran[1]), timer_now_ns() + 10ull * 1000 * 1000 * 1000);
+            sched_set_notify_enabled(false);
+            ended = ld_helped(h);
+            called += g_ld_called_at != 0;
+            at_once += g_ld_called_at != 0 && g_ld_gone_at - g_ld_called_at < 1000u * 1000u;
+        } else {
+            thread_free(h);
+        }
+        ended = ended && ld_ended(t, 1) && ld_disarmed(1);
+    }
+    TEST_ASSERT(ended, "control: every thread ended, and CPU 1 has no deadlines of its own again");
+    TEST_ASSERT(called >= 3u, "premise: CPU 1 called cpu0 out of its sleep while the sleeper waited");
+    TEST_ASSERT(at_once >= 3u, "a CPU that is called out of its sleep leaves another one's sleeper to that CPU");
+}
+
+// scheduler.no_sleeper_goes_to_a_cpu_that_is_late -- cpu0 comes late, and so would CPUs 1 and 2,
+// which count as idle: each has a sleeper whose deadline is long past. All of them stay on cpu0,
+// which is here at least, and are awake before it calls the first CPU, where a host may stop it.
+void test_sched_no_sleeper_goes_to_a_cpu_that_is_late(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    const unsigned n = smp_cpu_count() < 3u ? 2u : 3u;
+    struct Thread *t[3] = { NULL, NULL, NULL };
+    bool slept = true, ended = true;
+    g_ld_calls = g_ld_unserved = 0;
+    for (int i = 0; i < 100; i++)
+        if (np_secondaries_in_wfi()) break;
+    for (unsigned k = 0; k < n; k++) {
+        t[k] = ld_begin(k, timer_now_ns() + TEST_FAR_NS);
+        slept = t[k] != NULL && ld_sleeps(t[k], k) && slept;
+    }
+    spin_preempt_inc();
+    bool deaf = deafen(deaf_all_peers(), (1u << n) - 2u);
+    unsigned here = 0, away = 0;
+    irq_state_t s = spin_lock_irqsave(NULL);
+    if (slept && deaf) {
+        for (unsigned k = 0; k < 3u; k++) g_ld_all[k] = t[k];
+        (void)sched_sender_for_test(ld_unserved);
+        sched_set_notify_enabled(true);
+        spin_preempt_dec();             // with a lock held it would call nobody before the end
+        (void)sched_look_at_deadlines_for_test(t[n - 1u]->sleep_deadline + timer_ns_to_counter(SCHED_LATE_NS) + 1u, 0, false);
+        spin_preempt_inc();
+        sched_set_notify_enabled(false);
+        (void)sched_sender_for_test(NULL);
+        for (unsigned k = 0; k < n; k++) {
+            here += sched_queued_on_for_test(0, t[k]);
+            away += k != 0u && sched_called_for_test(k) != 0u &&
+                    timer_now_ns() - sched_called_for_test(k) >= SCHED_CALL_NS;
+        }
+    }
+    spin_unlock_irqrestore(NULL, s);
+    bool d_done = undeafen();
+    spin_preempt_dec();
+    for (unsigned k = 0; k < n; k++) ended = t[k] != NULL && ld_ended(t[k], k) && (k == 0u || ld_disarmed(k)) && ended;
+    TEST_ASSERT(slept && deaf, "premise: a sleeper lay on each CPU, and the peers were deaf");
+    TEST_ASSERT(d_done && ended, "control: every thread ended, and no peer has deadlines of its own");
+    TEST_EXPECT_EQ(away, n - 1u, "a CPU that lets a deadline pass counts as one that does not come");
+    TEST_EXPECT_EQ(here, n, "a sleeper is given to a CPU that is as late as its own");
+    TEST_ASSERT(g_ld_calls != 0u, "premise: cpu0 called the CPUs that are late");
+    TEST_EXPECT_EQ(g_ld_unserved, 0u, "a CPU calls another one while a sleeper waits to be woken");
+}
+
+// scheduler.a_cpu_whose_deadline_was_served_came_late -- CPU 1 serves one of cpu0's while cpu0
+// sleeps, and calls it. The sleeper went to an idle peer, which was called for it just now, and
+// cpu0 leaves it there for as long as that may come. It never does here, and cpu0 takes it then.
+// A round in which CPU 1 was stopped for so long that cpu0 had come and rested again counts for
+// nothing: the sleeper goes to cpu0 then, and rightly. Nor does one that cpu0 has just come for.
+#define LS_ROUNDS 4u
+void test_sched_a_cpu_whose_deadline_was_served_came_late(void) {
+    if (!test_requires(smp_cpu_count() >= 3, "thylacine.smp", 0, true, "fewer than three CPUs are online"))
+        return;
+    unsigned away = 0, soon = 0, rounds = 0;
+    bool ended = true, deaf = true;
+    for (unsigned tries = 0; rounds < LS_ROUNDS && tries < 8u * LS_ROUNDS && ended && deaf; tries++) {
+        struct Thread *h = sched_test_kthread(ld_server);
+        struct Thread *t = ld_begin(0, timer_now_ns() + 5ull * 1000 * 1000 * 1000);
+        if (h == NULL || t == NULL) {
+            if (h) thread_free(h);
+            if (t) thread_free(t);
+            ended = false;
+            break;
+        }
+        bool slept = ld_sleeps(t, 0);
+        g_ld_sleeper = t;
+        g_ld_now = t->sleep_deadline + timer_ns_to_counter(SCHED_LATE_NS) + 1u;
+        const u32 others = deaf_all_peers() & ~(1u << 1);
+        deaf = deafen(others, others);
+        g_ld_put = DTB_MAX_CPUS;
+        (void)sched_sender_for_test(ld_where);
+        sched_set_notify_enabled(true);
+        ready_on(1, h);
+        (void)tsleep(&g_ld_end, ld_is_set, ld_flag(&g_ld_ran[0]), timer_now_ns() + 10ull * 1000 * 1000 * 1000);
+        sched_set_notify_enabled(false);
+        ended = undeafen();
+        ended = ld_helped(h) && ld_ended(t, 0) && ended;
+        (void)sched_sender_for_test(NULL);
+        if (g_ld_put == 0u) continue;
+        rounds++;
+        away += slept && !g_ld_here && g_ld_ran_cpu == 0u && g_ld_ran_at >= g_ld_served_at;
+        soon += g_ld_ran_at - g_ld_served_at < SCHED_CALL_NS;
+    }
+    TEST_ASSERT(ended && deaf, "control: the peers were deaf, and every thread ended");
+    TEST_EXPECT_EQ(rounds, LS_ROUNDS, "premise: CPU 1 gave the sleeper to another CPU than its own");
+    TEST_EXPECT_EQ(away, rounds, "premise: CPU 1 gave the sleeper to an idle peer, and cpu0 took it in the end");
+    TEST_EXPECT_EQ(soon, 0u, "a CPU takes a sleeper back that another one had to wake for it");
+}
+
+// scheduler.a_look_in_time_keeps_when_a_cpu_came_late -- at the end of a sleep this CPU finds that it
+// was called long before. The tick that was pending meanwhile looks again right behind it, in time.
+void test_sched_a_look_in_time_keeps_when_a_cpu_came_late(void) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    const u64 was = sched_late_at_for_test(1), now = timer_get_counter(), from = timer_now_ns();
+    sched_look_at_deadlines_for_test(now, 0, false);
+    const u64 in_time = sched_late_at_for_test(1);
+    const bool still = sched_look_at_deadlines_for_test(now, 0, true);
+    const u64 late = sched_late_at_for_test(from);
+    sched_look_at_deadlines_for_test(now, 0, false);
+    const u64 again = sched_late_at_for_test(was);
+    spin_unlock_irqrestore(NULL, s);
+    TEST_EXPECT_EQ(in_time, 1ull, "a look in time changes when a CPU last came late");
+    TEST_ASSERT(late >= from, "a CPU that was called long ago does not know that it came late");
+    TEST_ASSERT(!still, "a CPU that came late once gives away what it wakes behind that look");
+    TEST_EXPECT_EQ(again, from, "a CPU that came late forgets it at the tick that was pending");
+}
+
+// scheduler.a_long_sleep_may_end_later -- cpu0 looks at a deadline that is past by as much as it may
+// be, and by one count more: at a tick, behind a short sleep and behind a long one.
+void test_sched_a_long_sleep_may_end_later(void) {
+    const u64 late = timer_ns_to_counter(SCHED_LATE_NS), slept = timer_ns_to_counter(8ull * 1000 * 1000);
+    const struct { u64 asked, may; } c[3] = { { 0, late }, { slept, late + slept / 2u },
+        { timer_ns_to_counter(128ull * 1000 * 1000), late + timer_ns_to_counter(SCHED_SLACK_NS) } };
+    unsigned in_time = 0, too_late = 0;
+    bool slept_well = true, ended = true;
+    for (unsigned k = 0; k < 6u && slept_well && ended; k++) {
+        struct Thread *t = ld_begin(0, timer_now_ns() + TEST_FAR_NS);
+        TEST_ASSERT(t != NULL, "thread_create(sleeper) failed");
+        slept_well = ld_sleeps(t, 0);
+        irq_state_t s = spin_lock_irqsave(NULL);
+        const u64 was = sched_late_at_for_test(0);
+        sched_look_at_deadlines_for_test(t->sleep_deadline + c[k / 2u].may + k % 2u, c[k / 2u].asked, false);
+        const u64 at = sched_late_at_for_test(was);
+        spin_unlock_irqrestore(NULL, s);
+        if (k % 2u) too_late += at != 0;
+        else in_time += at == 0;
+        ended = ld_ended(t, 0);
+    }
+    TEST_ASSERT(slept_well && ended, "control: each sleeper slept on cpu0, and ended");
+    TEST_EXPECT_EQ(in_time, 3u, "a CPU whose host ends its sleep late counts as one that is not run");
+    TEST_EXPECT_EQ(too_late, 3u, "a CPU that comes later than any timer does counts as in time");
+}
+
+// scheduler.a_tick_has_no_timer_to_allow_for -- cpu0 takes no interrupt until its sleeper is 3 ms
+// overdue. The tick that was pending finds it late, as no tick of a CPU that is run does.
+void test_sched_a_tick_has_no_timer_to_allow_for(void) {
+    bool held = false, ended = true;
+    u64 late = 0;
+    for (int k = 0; k < 5 && !held && ended; k++) {
+        struct Thread *t = ld_begin(0, timer_now_ns() + 10ull * 1000 * 1000);
+        TEST_ASSERT(t != NULL, "thread_create(sleeper) failed");
+        const bool slept = ld_sleeps(t, 0);
+        while (timer_now_ns() < g_ld_at - 1000000ull) { }
+        irq_state_t s = spin_lock_irqsave(NULL);
+        held = slept && timer_now_ns() < g_ld_at;
+        const u64 was = sched_late_at_for_test(0);
+        while (timer_now_ns() < g_ld_at + SCHED_LATE_NS + 1000000ull) { }
+        spin_unlock_irqrestore(NULL, s);
+        timer_busy_wait_ticks(1);
+        late = sched_late_at_for_test(was);
+        ended = ld_ended(t, 0);
+    }
+    TEST_ASSERT(held && ended, "control: cpu0 was held over its sleeper's deadline, and the sleeper ended");
+    TEST_ASSERT(late != 0, "a tick that comes long behind a deadline counts as in time");
+}
+
+// What a CPU holds when it calls another. The waiter is pinned to CPU 1, which has no tick in the
+// test phase and comes only when it is called.
+enum sc_way { SC_SLEEP, SC_POLL, SC_LOCK, SC_TIMED, SC_LETS_GO, SC_SWITCHED };
+static struct Rendez           g_sc_rendez, g_sc_turn;
+static struct poll_waiter_list g_sc_list;
+static spin_lock_t             g_sc_lock, g_sc_other;
+static volatile u32            g_sc_go, g_sc_out, g_sc_turn_go, g_sc_turn_out;
+static volatile u32            g_sc_kept, g_sc_called;
+static struct Thread *volatile g_sc_switching;
+static enum sc_way             g_sc_way;
+
+static void sc_waiter(void) {
+    const enum sc_way way = g_sc_way;
+    if (way == SC_POLL) {
+        spin_lock(&g_sc_lock);
+        (void)poll_block_locked(&g_sc_list, &g_sc_lock);
+    } else if (way == SC_TIMED) {
+        (void)tsleep(&g_sc_rendez, ld_is_set, ld_flag(&g_sc_go), g_ld_at);
+    } else {
+        (void)sleep(&g_sc_rendez, ld_is_set, ld_flag(&g_sc_go));
+    }
+    if (way == SC_LOCK) {
+        spin_lock(&g_sc_lock);
+        spin_unlock(&g_sc_lock);
+    }
+    if (way == SC_LETS_GO) spin_unlock_raw(&g_sc_other);
+    if (g_sc_switching) __atomic_store_n(&g_sc_switching->on_cpu, false, __ATOMIC_RELEASE);
+    (void)spin_lock_irqsave(NULL);
+    __atomic_store_n(&g_sc_out, 1u, __ATOMIC_RELEASE);
+    thread_kthread_retire();
+    sched();
+}
+
+static void sc_switches(void) {
+    (void)sleep(&g_sc_turn, ld_is_set, ld_flag(&g_sc_turn_go));
+    (void)spin_lock_irqsave(NULL);
+    __atomic_store_n(&g_sc_turn_out, 1u, __ATOMIC_RELEASE);
+    thread_kthread_retire();
+    sched();
+}
+
+static bool sc_sleeps(struct Thread *t) {
+    return __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING;
+}
+
+// The waiter, asleep on CPU 1. NULL if there is none.
+static struct Thread *sc_begin(enum sc_way way) {
+    rendez_init(&g_sc_rendez);
+    poll_waiter_list_init(&g_sc_list);
+    spin_lock_init(&g_sc_lock);
+    spin_lock_init(&g_sc_other);
+    g_sc_go = g_sc_out = 0;
+    g_sc_switching = NULL;
+    g_sc_way = way;
+    struct Thread *t = sched_test_kthread(sc_waiter);
+    if (t) ready_on(1, t);
+    for (int i = 0; t && i < 2000 && !sc_sleeps(t) && !g_sc_out; i++) timer_busy_wait_ticks(1);
+    return t;
+}
+
+static bool sc_ended(struct Thread *t) {
+    bool ended = false;
+    for (int i = 0; i < 10 && !ended; i++) ended = np_wait_terminal(t, &g_sc_out);
+    if (ended) thread_free(t);
+    return ended;
+}
+
+// scheduler.a_waker_stopped_at_its_call_holds_up_nobody -- the thread that it woke is out of its
+// wait while the waker is still at the interrupt: it has let go of the lock of the sleep, of the
+// poll list, and of one that the thread takes next.
+void test_sched_a_waker_stopped_at_its_call_holds_up_nobody(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    bool slept = true, ended = true;
+    u32 stops[SC_TIMED], vain[SC_TIMED];
+    for (enum sc_way way = SC_SLEEP; way < SC_TIMED; way++) {
+        stops[way] = vain[way] = 0;
+        struct Thread *t = ended ? sc_begin(way) : NULL;
+        if (t == NULL) { ended = false; continue; }
+        slept = sc_sleeps(t) && slept;
+        test_stop_at_calls(&g_sc_out);
+        g_sc_go = 1;
+        if (way == SC_LOCK) spin_lock(&g_sc_lock);
+        if (way == SC_POLL) poll_waiter_list_wake(&g_sc_list);
+        else (void)wakeup(&g_sc_rendez);
+        if (way == SC_LOCK) spin_unlock(&g_sc_lock);
+        test_stop_at_calls(NULL);
+        stops[way] = test_stops(false);
+        vain[way] = test_stops(true);
+        ended = sc_ended(t);
+    }
+    TEST_ASSERT(slept && ended, "control: each waiter slept, and ended");
+    TEST_ASSERT(stops[SC_SLEEP] && stops[SC_POLL] && stops[SC_LOCK], "premise: each wake called CPU 1");
+    TEST_ASSERT(vain[SC_SLEEP] == 0u, "a sleeper waits for the CPU that woke it");
+    TEST_ASSERT(vain[SC_POLL] == 0u, "a poller waits for the CPU that woke it");
+    TEST_ASSERT(vain[SC_LOCK] == 0u, "a CPU calls another one with a lock held that is wanted there");
+}
+
+// scheduler.a_handler_calls_under_an_interrupted_lock -- the tick has a thread for CPU 1 while the
+// code that it interrupted holds a lock, and will for long. CPU 1 is called all the same.
+void test_sched_a_handler_calls_under_an_interrupted_lock(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    bool slept = false, came = false, ended = true;
+    for (unsigned k = 0; k < 6u && !slept && ended; k++) {
+        g_ld_at = timer_now_ns() + (10ull * 1000 * 1000 << k);
+        struct Thread *t = sc_begin(SC_TIMED);
+        TEST_ASSERT(t != NULL, "thread_create(waiter) failed");
+        spin_lock(&g_sc_lock);
+        slept = sc_sleeps(t);
+        struct test_limit l = test_limit(3ull * 1000 * 1000 * 1000);
+        while (!__atomic_load_n(&g_sc_out, __ATOMIC_ACQUIRE) && test_limit_left(&l)) { }
+        came = __atomic_load_n(&g_sc_out, __ATOMIC_ACQUIRE);
+        spin_unlock(&g_sc_lock);
+        ended = sc_ended(t);
+    }
+    TEST_ASSERT(ended, "control: every waiter ended");
+    TEST_ASSERT(slept, "premise: the waiter slept when the lock was taken");
+    TEST_ASSERT(came, "a tick calls nobody while the code that it interrupted holds a lock");
+}
+
+// CPU 1 is this thread's until cpu0 calls it, or for two seconds.
+static void sc_keeper(void) {
+    (void)spin_lock_irqsave(NULL);
+    __atomic_store_n(&g_sc_kept, 1u, __ATOMIC_RELEASE);
+    struct test_limit l = test_limit(2ull * 1000 * 1000 * 1000);
+    while (!__atomic_load_n(&g_sc_called, __ATOMIC_ACQUIRE) && test_limit_left(&l)) { }
+    thread_kthread_retire();
+    sched();
+}
+
+static bool sc_sees_a_call(u32 cpus, u32 sgi_intid) {
+    bool sent = gic_send_ipis(cpus, sgi_intid);
+    if (smp_cpu_idx_self() == 0u && (cpus & 2u)) __atomic_store_n(&g_sc_called, 1u, __ATOMIC_RELEASE);
+    return sent;
+}
+
+// scheduler.who_waits_calls_first -- cpu0 holds a lock, has woken a thread for CPU 1, and waits:
+// for another lock, which that thread lets go of, or, in a wake, for a sleeper's switch, whose end
+// that thread stands for. It cannot run before cpu0 has called CPU 1. IRQs are masked here, for a
+// tick would send what is owed.
+struct sc_waits { bool made, slept, owed, called, ended; };
+static struct sc_waits sc_calls_first(enum sc_way way) {
+    rendez_init(&g_sc_turn);
+    g_sc_turn_go = g_sc_turn_out = g_sc_called = g_sc_kept = 0;
+    struct Thread *t = sc_begin(way), *turn = sched_test_kthread(sc_switches), *keeper = sched_test_kthread(sc_keeper);
+    if (turn) {
+        ready(turn);
+        for (int i = 0; i < 1000 && !sc_sleeps(turn); i++) sched();
+    }
+    struct sc_waits w = { .made = t && turn && keeper, .ended = true };
+    if (keeper) {
+        ready_on(1, keeper);
+        for (int i = 0; i < 1000 && !g_sc_kept; i++) timer_busy_wait_ticks(1);
+    }
+    w.slept = w.made && g_sc_kept && sc_sleeps(t) && sc_sleeps(turn);
+    if (w.slept) {
+        while (__atomic_load_n(&turn->on_cpu, __ATOMIC_ACQUIRE)) { }
+        if (way == SC_SWITCHED) g_sc_switching = turn;
+        spin_lock_raw(&g_sc_other);
+        irq_state_t s = spin_lock_irqsave(&g_sc_lock);
+        if (way == SC_SWITCHED) __atomic_store_n(&turn->on_cpu, true, __ATOMIC_RELEASE);
+        (void)sched_sender_for_test(sc_sees_a_call);
+        g_sc_go = 1;
+        (void)wakeup(&g_sc_rendez);
+        w.owed = !g_sc_called;
+        g_sc_turn_go = 1;
+        if (way == SC_SWITCHED) (void)wakeup(&g_sc_turn);
+        else spin_lock(&g_sc_other);
+        w.called = g_sc_called;
+        if (way != SC_SWITCHED) spin_unlock(&g_sc_other);
+        (void)sched_sender_for_test(NULL);
+        spin_unlock_irqrestore(&g_sc_lock, s);
+    }
+    g_sc_called = 1;
+    if (keeper) {
+        bool over = false;
+        for (int i = 0; i < 10 && !over; i++) over = np_wait_terminal(keeper, &g_sc_kept);
+        if (over) thread_free(keeper);
+        w.ended = over;
+    }
+    if (t) {
+        g_sc_go = 1;
+        (void)wakeup(&g_sc_rendez);
+        w.ended = sc_ended(t) && w.ended;
+    }
+    if (turn) {
+        g_sc_turn_go = 1;
+        (void)wakeup(&g_sc_turn);
+        bool over = false;              // it runs here
+        for (int i = 0; i < 1000 && !over; i++) {
+            sched();
+            over = g_sc_turn_out && __atomic_load_n(&turn->state, __ATOMIC_ACQUIRE) == THREAD_EXITING;
+        }
+        if (over) thread_free(turn);
+        w.ended = over && w.ended;
+    }
+    return w;
+}
+
+void test_sched_who_waits_calls_first(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    const struct sc_waits lock = sc_calls_first(SC_LETS_GO), wake = sc_calls_first(SC_SWITCHED);
+    TEST_ASSERT(lock.made && lock.ended && wake.made && wake.ended, "control: all threads ended");
+    TEST_ASSERT(lock.slept && wake.slept, "premise: both sleepers slept, and CPU 1 was kept");
+    TEST_ASSERT(lock.owed && wake.owed, "premise: with a lock held cpu0 owes the call");
+    TEST_ASSERT(lock.called, "a CPU waits for a lock and keeps a call to itself that it owes");
+    TEST_ASSERT(wake.called, "a CPU waits for a sleeper's switch and keeps a call to itself that it owes");
+}
+
+// scheduler.calls_owed_together_are_one -- one interrupt for both CPUs: a host that stops the
+// caller at the first of two would leave the other asleep, and passed over by everybody as called.
+static u32 g_sc_writes, g_sc_cpus;
+static bool sc_counts(u32 cpus, u32 sgi_intid) {
+    if (smp_cpu_idx_self() == 0u) {
+        g_sc_writes++;
+        g_sc_cpus |= cpus;
+    }
+    return gic_send_ipis(cpus, sgi_intid);
+}
+
+void test_sched_calls_owed_together_are_one(void) {
+    if (!test_requires(smp_cpu_count() >= 3, "thylacine.smp", 0, true, "fewer than three CPUs are online"))
+        return;
+    const u64 one = g_ipi_resched_count[1], two = g_ipi_resched_count[2];
+    g_sc_writes = g_sc_cpus = 0;
+    spin_lock_init(&g_sc_lock);
+    irq_state_t s = spin_lock_irqsave(&g_sc_lock);
+    (void)sched_sender_for_test(sc_counts);
+    sched_call_cpus(1u << 1);
+    sched_call_cpus(1u << 2);
+    sched_call_cpus(1u << 1);
+    const u32 early = g_sc_writes;
+    spin_unlock(&g_sc_lock);
+    (void)sched_sender_for_test(NULL);
+    spin_unlock_irqrestore(NULL, s);
+    struct test_limit l = test_limit(5ull * 1000 * 1000 * 1000);
+    while ((g_ipi_resched_count[1] == one || g_ipi_resched_count[2] == two) && test_limit_left(&l)) { }
+    TEST_EXPECT_EQ(early, 0u, "a CPU that holds a lock calls another");
+    TEST_EXPECT_EQ(g_sc_cpus, 6u, "both CPUs are called");
+    TEST_EXPECT_EQ(g_sc_writes, 1u, "calls that are owed together go out one by one");
+    TEST_ASSERT(g_ipi_resched_count[1] != one && g_ipi_resched_count[2] != two, "one interrupt reaches both CPUs");
 }
 
 // =============================================================================

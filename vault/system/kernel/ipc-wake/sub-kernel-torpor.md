@@ -125,7 +125,9 @@ goes on to the next, up to `count`. One pass under one hold, so a thread re-wait
 cannot keep it going. Unlock, then `wakeup` the batch, clearing each `wake_held` after: the
 woken waiter's first act is to take this lock, and `wakeup` can spin on `on_cpu`. The waker is
 non-preemptible from the first mark to the last clear, so a waiter's wait for the clear is
-bounded by a running thread.
+bounded by a running thread. And the IPIs of the batch go out behind the last clear
+([[sub-kernel-sched]], S29-847): a host may stop the waker's CPU at one, and until 2026-12-31 the
+waiter, already running, spun for as long. `torpor.a_waker_stopped_at_its_call`.
 
 **A counted wake is never lost to EINTR.** tsleep's caught arm runs
 after its cond test, both under the Rendez lock, and WAKE sets `awoken`

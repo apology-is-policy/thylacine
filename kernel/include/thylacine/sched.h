@@ -135,7 +135,8 @@ bool sched_idle_in_wfi(unsigned cpu_idx);
 // Tickless idle (NO_HZ_IDLE; docs/TICKLESS-IDLE.md TI-1, #299). The earliest
 // pending deadline (absolute CNTVCT counter value) on this CPU's timer base, or 0
 // if none. The idle loop (TI-2) arms its one-shot to
-// min(this, now + TICKLESS_IDLE_BACKSTOP) before WFI so a genuinely-idle CPU
+// min(this, now + TICKLESS_IDLE_BACKSTOP) before WFI, earlier on a timer that it has
+// found coarse (idle_sleep_plan), so a genuinely-idle CPU
 // takes no 1 kHz ticks yet still wakes for the next real deadline. One load.
 u64 timerwait_earliest_deadline(void);
 
@@ -146,11 +147,13 @@ unsigned timer_base_walk_for_test(struct Thread **out, unsigned cap,
 // That base's lock, IRQs masked, for a test that must show a path does not take it.
 irq_state_t timer_base_lock_for_test(void);
 void timer_base_unlock_for_test(irq_state_t s);
+bool timer_base_is_free_for_test(void);
 #endif // KERNEL_TESTS
 
 // Tickless idle re-poll backstop (NO_HZ_IDLE; docs/TICKLESS-IDLE.md TI-4e, #299).
 // An idle CPU arms its one-shot to min(nearest deadline, now + this), so it
-// re-polls (sched() -> try_steal) at ~250 Hz. 4 ms (TI-4e, user-voted).
+// re-polls (sched() -> try_steal) at ~250 Hz while threads visit it, and less often
+// where none does (TICKLESS_IDLE_DEEPEST). 4 ms (TI-4e, user-voted).
 //
 // WHY 4 ms not the prior 100 ms: TI-4e root-caused the tickless boot slowdown to
 // the wake LATENCY, not a guest bug -- the wake path is IPI-prompt (measured:
@@ -162,12 +165,59 @@ void timer_base_unlock_for_test(irq_state_t s);
 // ~0% idle. The 4 ms re-poll keeps the dev-loop vCPUs warm enough for a fast HVF
 // boot (~7 s vs the ~17-35 s the 100 ms deep-park took) at ~5% HVF idle; on bare
 // metal the re-poll is ~free. The 100 ms deep-park (0.3% HVF idle, the #299
-// number) is the alternative -- 4 ms trades HVF idle for HVF dev-boot speed. A
-// v1.x adaptive (warm-while-active / deep-when-idle) or accel-gated backstop is
-// the recorded path to reclaim 0.3% HVF idle without the dev-boot cost.
+// number) is the alternative -- 4 ms trades HVF idle for HVF dev-boot speed. So
+// the length follows what the CPU meets: warm while active, deep when idle.
 #define TICKLESS_IDLE_BACKSTOP_NS  4000000ull
 
+// A CPU that serves a deadline this long after it passed has missed two ticks: it was not
+// run. A CPU that has a tick is one late at most, and one that sleeps is woken for it.
+#define SCHED_LATE_NS (2ull * 1000ull * 1000ull)
+
+// But a host may end a sleep late, to end several at once: macOS does, by half of it and by this
+// at most. That CPU is run, and on any other a sleeper would wait as long.
+#define SCHED_SLACK_NS (10ull * 1000ull * 1000ull)
+
+// An idle CPU that was called comes within microseconds, under HVF after a deep sleep within
+// 0.85 ms. One that has not after this long stays away. Less than a tick, and two of those are
+// never closer, so that a tick knows about those that the one before called.
+#define SCHED_CALL_NS (900ull * 1000ull)
+
+// A CPU that finds nothing to run sleeps longer each time, twice as long as the
+// last, up to 4 ms << this = 128 ms.
+#define TICKLESS_IDLE_DEEPEST      5u
+
+// A host's timer that ended one sleep late, as a coarse one does (SCHED_SLACK_NS), counts as coarse
+// until so many have ended in time.
+#define TICKLESS_IDLE_DOUBTS       8u
+// It asks for no less than this, to come early: a shorter rest is slept in one piece.
+#define TICKLESS_IDLE_WHOLE_NS     500000ull
+
+// What an idle CPU knows of its last sleep: its count of switches then, how many times
+// the re-poll is doubled, and whether that sleep lasted until its re-poll. And for how many more
+// sleeps its timer counts as coarse.
+struct idle_sleep {
+    u64  nctxt;
+    u8   depth;
+    bool slept_out;
+    u8   coarse;
+};
+
+// A sleep to come: when the one-shot is to end it, and how much later than that is no sign of a CPU
+// that is not run. Counter values.
+struct idle_plan { u64 target, slack; };
+
 #ifdef KERNEL_TESTS
+// Pure: how long the next sleep may last, in ns. `nctxt`: the CPU's switches so far, which
+// tell whether a thread ran since the last one; `starved`: a peer has work queued.
+u64 idle_sleep_next_ns(struct idle_sleep *s, u64 nctxt, bool starved);
+// Pure: the sleep from `now` on, with the nearest deadline (0: none) and the re-poll after `repoll`.
+struct idle_plan idle_sleep_plan(const struct idle_sleep *s, u64 now, u64 deadline, u64 repoll);
+// Pure: the one-shot ended a sleep of `asked` counts, `late` counts after those.
+void idle_sleep_ended(struct idle_sleep *s, u64 asked, u64 late);
+// Pure: the ns that a CPU's idle word says at `now_ns` (struct CpuSched.idle_clock).
+u64 idle_clock_at(u64 word, u64 now_ns);
+unsigned sched_test_idle_depth(unsigned cpu);
+
 // Tickless idle (NO_HZ_IDLE; docs/TICKLESS-IDLE.md TI-2). Pure: the absolute
 // CNTVCT value an idle CPU arms its one-shot to, given the current counter, the
 // nearest pending deadline (0 = none), and the backstop delta in counter ticks.
@@ -187,6 +237,12 @@ u64 tickless_target_cnt(u64 now_cnt, u64 earliest_deadline, u64 backstop_cnt);
 // specs/sched_tickless.tla). See ARCH 8.6.
 // This secondary's tick is armed: its timed waits can use its own timer base.
 void sched_mark_tick_armed(void);
+
+// Other CPUs, a bit each, are to look at what there is for them: an interrupt, sent when this
+// CPU has let go of its last lock.
+void sched_call_cpus(u32 cpus);
+void sched_irq_enter(void);
+void sched_irq_leave(void);
 #ifdef KERNEL_TESTS
 // Undo it on this secondary (its timer base must be empty); read it for any CPU.
 void sched_test_clear_tick_armed(void);
@@ -388,9 +444,32 @@ bool sched_need_resched_pending(unsigned cpu);
 void sched_clear_need_resched_for_test(unsigned cpu);
 bool sched_cpu_has_queued_work_for_test(unsigned cpu);
 bool sched_cpu_has_surplus_for_test(unsigned cpu, bool *contended_out);
+bool sched_peer_is_late_for_test(u64 now);  // what the tick of the calling CPU would find then
+void sched_help_late_peers_for_test(u64 now, unsigned held);  // and do; `held`'s run lock taken, if a CPU
+// Who sends the interrupts of sched_call_cpus. It calls gic_send_ipis itself, which NULL puts back.
+// True if it was another.
+bool sched_sender_for_test(bool (*send)(u32 cpus, u32 sgi_intid));
+void sched_serve_late_for_test(u64 now);  // what a CPU that is awake does for the others' deadlines at that counter value
+// And for all of them, its own too, at a tick (`asked` is 0) or behind a sleep of so many counts that
+// it may have `overslept`. True if it still gives away what it wakes, behind the look.
+bool sched_look_at_deadlines_for_test(u64 now, u64 asked, bool overslept);
+// An idle CPU sleeps until its next deadline, and the timer ends each such sleep late by half. `told`:
+// the CPU may conclude from it that its timer is coarse.
+void sched_coarse_timer_for_test(bool on, bool told);
+u64  sched_late_at_for_test(u64 at);  // when the calling CPU last came late is `at` now; what it was
+void sched_hold_queue_for_test(unsigned cpu, bool hold);  // its run lock, taken and let go; IRQs masked
+bool sched_parked_for_test(unsigned cpu);  // its idle sleeps, or is about to and looks at nothing more
+void sched_say_idle_for_test(unsigned cpu, bool idle);  // it counts as idle, or not, until its next switch
+void sched_seen_for_test(unsigned cpu, u64 called, u64 ran);  // when it was called, 0 for not, and last ran
+u64  sched_called_for_test(unsigned cpu);
+u64  sched_ran_for_test(unsigned cpu);
+unsigned sched_target_for_test(struct Thread *t, bool late);  // where the calling CPU, late or not, would place it
+struct Thread *sched_steal_for_test(void);  // what it would take from a peer, now in its own queue
 void sched_set_need_resched_for_test(unsigned cpu);   // #360 gate test
 void sched_capacity_override_for_test(const u32 *caps, unsigned n);
 bool sched_notify_enabled_for_test(void);
+bool sched_queued_on_for_test(unsigned cpu, struct Thread *t);  // in that CPU's tree; may be over at once
+u32  sched_calls_open_for_test(void);       // calls so far whose IPI went out with IRQs unmasked
 #endif /* KERNEL_TESTS */
 
 // #361 (audit-360 F2): extinction tail of the EL0-return preempt-count leak
@@ -427,11 +506,13 @@ bool sched_at_rest_as_cpu_takes_for_test(unsigned cpu); // the same, asked while
 // i.e. production -- g_sched_notify_enabled on). The split is load-bearing for
 // the TI-4 question: a starved PERIODIC park ends at the next <=1ms tick (the
 // pre-tickless baseline, correct), so most boot-time starvation is periodic
-// test-phase re-poll; a starved TICKLESS park can run to the 100ms backstop, so
-// the TICKLESS starved_ns / max is the regression's clean signal.
+// test-phase re-poll; a starved TICKLESS park can run to the re-poll, which stays at
+// TICKLESS_IDLE_BACKSTOP_NS for one, so the TICKLESS starved_ns / max is the
+// regression's clean signal. Work that comes DURING a park is not in it: that park
+// began with nothing queued, and what ends it is the work's own IPI.
 struct sched_wc_stats {
     u64 park_events;     // total idle parks (periodic + tickless)
-    u64 idle_ns;         // total ns spent parked (the denominator)
+    u64 idle_ns;         // total ns spent parked (the denominator), parks under way included
     u64 starved_events;  // total parks committed while work was queued elsewhere
     u64 starved_ns;      // total ns parked while work was queued
     u64 max_starved_ns;  // the single longest starved park (any regime)
@@ -446,7 +527,8 @@ void sched_wc_stats(struct sched_wc_stats *out);
 
 // prowl-3a (PROWL-DESIGN.md section 3.4): cumulative ns `cpu` spent idle-parked
 // -- the per-CPU meter denominator for /ctl/cpu (utilization = 1 - the idle_ns
-// fraction, diffed across polls). Coherent __atomic snapshot; 0 for an
+// fraction, diffed across polls), a park that is under way included, so a reader is
+// never behind by the length of one. Never less than what was told before; 0 for an
 // out-of-range or not-yet-initialized CPU. READ-ONLY telemetry.
 u64 sched_cpu_idle_ns(unsigned cpu);
 

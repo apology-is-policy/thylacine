@@ -2587,7 +2587,11 @@ void test_proc_exec_claim_does_not_hold_for_a_stop(void) {
     TEST_EXPECT_EQ(status, WAIT_STATUS_EXITED(0), "the child exited cleanly after the exec");
 }
 
-static u8 g_xc_dbuf[4096];
+#define XC_DBUF 4096u
+static u8 *fx_xc_dbuf(void) {
+    static void *slot;
+    return test_fixture(&slot, XC_DBUF);
+}
 
 // True iff `want` occurs in the first n bytes of buf.
 static bool xc_bytes_have(const u8 *buf, long n, const char *want) {
@@ -2622,8 +2626,8 @@ void test_proc_exec_claim_survives_a_doomed_exit(void) {
     // drain sleeps. Closed before any assert can return.
     long have = drain == 0 ? (long)cons_test_drain_count() : 0;
     long dn = 0;
-    while (dn < have && dn < (long)sizeof g_xc_dbuf) {
-        long r = cons_drain_read(g_xc_dbuf + dn, (long)sizeof g_xc_dbuf - dn);
+    while (dn < have && dn < (long)XC_DBUF) {
+        long r = cons_drain_read(fx_xc_dbuf() + dn, (long)XC_DBUF - dn);
         if (r <= 0) break;
         dn += r;
     }
@@ -2643,9 +2647,9 @@ void test_proc_exec_claim_survives_a_doomed_exit(void) {
     struct SrvService *svc = srv_lookup_in(srv_boot_registry(), XC_SVC, XC_SVC_LEN);
     TEST_ASSERT(svc && svc->state == SRV_STATE_TOMBSTONED,
         "the last thread out of exits() tombstoned the service");
-    TEST_ASSERT(xc_bytes_have(g_xc_dbuf, dn, "user fault: pid="),
+    TEST_ASSERT(xc_bytes_have(fx_xc_dbuf(), dn, "user fault: pid="),
         "the trapped peer's fault line reached the console");
-    TEST_ASSERT(xc_bytes_have(g_xc_dbuf, dn, " -- terminating thread (an exec holds the Proc)"),
+    TEST_ASSERT(xc_bytes_have(fx_xc_dbuf(), dn, " -- terminating thread (an exec holds the Proc)"),
         "the doomed thread's fault line names the thread, not the Proc");
 }
 

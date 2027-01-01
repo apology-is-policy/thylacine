@@ -504,7 +504,7 @@ F=[
  (435, 'saves-worker-freed-asked', "or doesn't want it at all", None, None, None),
  (436, 'saves-worker-freed-beside', 'it stays where another page of the same domain is open', None, None, None),
  (437, 'saves-worker-left', 'a website that gives up its worker waits for the file', 'Source/WebCore/workers/service/server/SWServerWorker.h', '    bool hasPendingEvents() const { return m_hasPendingEvents; }\n', '    bool hasPendingEvents() const { return m_hasPendingEvents || (planted(437) && hasLiveDownload()); }\n'),
- (438, 'loads-withdrawn', 'what is given up stays in curl until something else happens', 'Source/WebCore/platform/network/curl/CurlRequestScheduler.cpp', '    // hop. Do not rely on new socket activity to run the queued removal.\n    wakeUpThreadIfPossible();\n', '    // hop. Do not rely on new socket activity to run the queued removal.\n    if (!planted(438))\n        wakeUpThreadIfPossible();\n'),
+ # 438 was the wake after a withdrawn load: the lines end within five seconds without it too, so no run can show it missing.
  (439, 'loads-drains', 'what was paused goes on no more when it has been taken', 'Source/WebCore/platform/network/curl/CurlRequest.cpp', '        if (std::exchange(m_dataPaused, false)) {\n', '        if (std::exchange(m_dataPaused, false) && !planted(439)) {\n'),
  (439, 'saves-worker-counts', 'nor when its user has said yes', None, None, None),
  (440, 'saves-worker-passes', 'what a worker passes on piles up while its user thinks', 'Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp', '        response->setWaitingForFetchDecision(true);\n', '        response->setWaitingForFetchDecision(!planted(440));\n'),
@@ -522,8 +522,18 @@ F=[
  (450, 'loads-sync-served', 'what a service worker needs to answer a waiting worker has no such place', 'Source/WebCore/platform/network/curl/CurlRequestScheduler.h', '        if (workerWaitProbe && !workerWaitProbe->run())\n', '        if (workerWaitProbe && !planted(454) && (planted(450) || !workerWaitProbe->run()))\n'),
  (451, 'loads-sync-served-late', 'who begins to wait for what is waiting already does not help it on', 'Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp', '    if (task.hasWaitingWorker())\n', '    if (task.hasWaitingWorker() && !planted(451))\n'),
  (452, 'loads-sync-served-asks', "the service worker's question for leave has no such place", 'Source/WebKit/NetworkProcess/NetworkCORSPreflightChecker.cpp', '        loadParameters.workerWaitProbe = loader->workerWaitProbe();\n', '        if (!planted(452))\n            loadParameters.workerWaitProbe = loader->workerWaitProbe();\n'),
- (453, 'loads-sync-served-asks', 'and where its load is of little weight it waits before anybody looks', 'Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp', 'SynchronousLoadCaller::None || m_workerWaitProbe)\n', 'SynchronousLoadCaller::None || (m_workerWaitProbe && !planted(453)))\n'),
+ # 453 let a service worker's load of little weight wait for its page's others: only a page that is being loaded has such a queue, and a service worker's never is.
  (454, 'loads-one-workers', 'service workers have these places though nobody waits for them', None, None, None),
+ (455, 'saves-worker-stops', 'a worker makes more while nobody takes it', 'Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp', '    if (stream ? m_inFlight.size() < maxPieces : m_inFlight.isEmpty())\n', '    if ((stream ? m_inFlight.size() < maxPieces : m_inFlight.isEmpty()) || (stream ? planted(455) : planted(456)))\n'),
+ (455, 'saves-worker-slow', 'nor when the disk alone is slow', None, None, None),
+ (455, 'loads-served-piles', 'nor when its page is busy', None, None, None),
+ (456, 'saves-worker-passes-slow', 'what it passes on does not wait with the server', None, None, None),
+ (457, 'loads-served-whole', 'what does not fit into the first eight pieces never goes', 'Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp', '            return false;\n        sendPieces();\n', '            return false;\n        if (!planted(457))\n            sendPieces();\n'),
+ (457, 'saves-worker-whole', 'nor into a file', None, None, None),
+ (458, 'loads-served-whole', 'the end goes before the last pieces', 'Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp', '    if (!m_inFlight.isEmpty()) {\n        if (!m_didFinish)\n', '    if (!m_inFlight.isEmpty() && !planted(458)) {\n        if (!m_didFinish)\n'),
+ (459, 'loads-served-piles', 'what the network process has sent counts as taken', 'Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp', '        failDelivery();\n#else\n    RefPtr buffer', '        failDelivery();\n    else if (planted(459))\n        didConsumeDataBatch(batch);\n#else\n    RefPtr buffer'),
+ (460, 'loads-served-over', 'a worker that ends leaves its last answer without an end', 'Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp', '        m_contextStopped = true;\n', '        m_contextStopped = !planted(460);\n'),
+ (460, 'saves-worker-over', 'also the file whose user still thinks', None, None, None),
 ]
 if sys.argv[1]=='--list':
     for n,run,what,*_ in F: print(n,run,what)

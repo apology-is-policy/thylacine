@@ -2470,7 +2470,11 @@ void test_poll_caught_note_ends_pause(void) {
 #define TPW_N (3u * POLL_WAKE_BATCH + 5u)
 static struct poll_waiter_list g_tpw_list;
 static struct Rendez           g_tpw_r[TPW_N + 1];
-static struct poll_waiter      g_tpw[TPW_N + 1];   // [TPW_N] is a spare, never listed at setup
+// TPW_N hooks and a spare, [TPW_N], that is never listed at setup.
+static struct poll_waiter *fx_tpw(void) {
+    static void *slot;
+    return test_fixture(&slot, (TPW_N + 1) * sizeof(struct poll_waiter));
+}
 static u32  g_tpw_batches;
 static u32  g_tpw_hooks_seen;
 static bool g_tpw_ok;
@@ -2479,9 +2483,9 @@ static void tpw_setup(u32 n) {
     poll_waiter_list_init(&g_tpw_list);
     for (u32 i = 0; i <= TPW_N; i++) {
         rendez_init(&g_tpw_r[i]);
-        poll_waiter_init(&g_tpw[i], &g_tpw_r[i]);
+        poll_waiter_init(&fx_tpw()[i], &g_tpw_r[i]);
     }
-    for (u32 i = 0; i < n; i++) poll_waiter_list_register(&g_tpw_list, &g_tpw[i]);
+    for (u32 i = 0; i < n; i++) poll_waiter_list_register(&g_tpw_list, &fx_tpw()[i]);
     g_tpw_batches = 0;
     g_tpw_hooks_seen = 0;
     g_tpw_ok = true;
@@ -2489,7 +2493,7 @@ static void tpw_setup(u32 n) {
 
 static void tpw_teardown(void) {
     g_poll_wake_batch_hook = NULL;
-    for (u32 i = 0; i <= TPW_N; i++) poll_waiter_list_unregister(&g_tpw[i]);
+    for (u32 i = 0; i <= TPW_N; i++) poll_waiter_list_unregister(&fx_tpw()[i]);
 }
 
 static void tpw_count_batch(struct poll_waiter_list *l) {
@@ -2505,7 +2509,7 @@ void test_poll_wake_reaches_every_hook_in_batches(void) {
     g_poll_wake_batch_hook = NULL;
 
     u32 reached = 0;
-    for (u32 i = 0; i < TPW_N; i++) reached += g_tpw[i].ready ? 1u : 0u;
+    for (u32 i = 0; i < TPW_N; i++) reached += fx_tpw()[i].ready ? 1u : 0u;
     TEST_EXPECT_EQ(reached, TPW_N, "the walk reached every listed hook");
     TEST_EXPECT_EQ(g_tpw_batches, (TPW_N - 1u) / POLL_WAKE_BATCH,
         "it dropped the lock between every two batches of POLL_WAKE_BATCH");
@@ -2517,20 +2521,20 @@ void test_poll_wake_reaches_every_hook_in_batches(void) {
     tpw_teardown();
 }
 
-// Hooks are pushed at the head, so the first batch reaches g_tpw[n-1] down to
-// g_tpw[n-POLL_WAKE_BATCH] and g_tpw[0] comes last.
+// Hooks are pushed at the head, so the first batch reaches fx_tpw()[n-1] down to
+// fx_tpw()[n-POLL_WAKE_BATCH] and fx_tpw()[0] comes last.
 #define TPW_M (2u * POLL_WAKE_BATCH + 3u)
 
 static void tpw_churn_once(struct poll_waiter_list *l) {
     if (g_tpw_batches++ != 0) return;
     // A hook the walk owes leaves before it is reached: it is owed nothing.
-    poll_waiter_list_unregister(&g_tpw[0]);
+    poll_waiter_list_unregister(&fx_tpw()[0]);
     // A hook registered after the walk began sampled for itself.
-    poll_waiter_list_register(l, &g_tpw[TPW_N]);
+    poll_waiter_list_register(l, &fx_tpw()[TPW_N]);
     // A reached hook comes back (a re-arm): a new registration, owed nothing.
-    poll_waiter_list_unregister(&g_tpw[TPW_M - 1]);
-    g_tpw[TPW_M - 1].ready = false;
-    poll_waiter_list_register(l, &g_tpw[TPW_M - 1]);
+    poll_waiter_list_unregister(&fx_tpw()[TPW_M - 1]);
+    fx_tpw()[TPW_M - 1].ready = false;
+    poll_waiter_list_register(l, &fx_tpw()[TPW_M - 1]);
 }
 
 void test_poll_wake_batches_owe_only_older_hooks(void) {
@@ -2540,11 +2544,11 @@ void test_poll_wake_batches_owe_only_older_hooks(void) {
     g_poll_wake_batch_hook = NULL;
 
     TEST_EXPECT_EQ(g_tpw_batches, 2u, "the walk took three batches");
-    TEST_ASSERT(!g_tpw[0].ready, "a hook that left before its reach was not reached");
-    TEST_ASSERT(!g_tpw[TPW_N].ready, "a hook registered mid-walk was not reached (NoStray)");
-    TEST_ASSERT(!g_tpw[TPW_M - 1].ready, "a re-registered hook was not reached twice");
+    TEST_ASSERT(!fx_tpw()[0].ready, "a hook that left before its reach was not reached");
+    TEST_ASSERT(!fx_tpw()[TPW_N].ready, "a hook registered mid-walk was not reached (NoStray)");
+    TEST_ASSERT(!fx_tpw()[TPW_M - 1].ready, "a re-registered hook was not reached twice");
     u32 reached = 0;
-    for (u32 i = 1; i < TPW_M - 1; i++) reached += g_tpw[i].ready ? 1u : 0u;
+    for (u32 i = 1; i < TPW_M - 1; i++) reached += fx_tpw()[i].ready ? 1u : 0u;
     TEST_EXPECT_EQ(reached, TPW_M - 2u, "every other hook it owed was reached (Covered)");
     tpw_teardown();
 }
@@ -2554,12 +2558,12 @@ static u32 g_tpw_depth;
 static void tpw_nested_walk(struct poll_waiter_list *l) {
     if (g_tpw_depth != 0) return;
     if (g_tpw_batches++ != 0) return;
-    for (u32 i = 0; i < TPW_M; i++) g_tpw[i].ready = false;
+    for (u32 i = 0; i < TPW_M; i++) fx_tpw()[i].ready = false;
     g_tpw_depth = 1;
     poll_waiter_list_wake(l);       // steps over the outer walk's bookmark
     g_tpw_depth = 0;
     u32 reached = 0;
-    for (u32 i = 0; i < TPW_M; i++) reached += g_tpw[i].ready ? 1u : 0u;
+    for (u32 i = 0; i < TPW_M; i++) reached += fx_tpw()[i].ready ? 1u : 0u;
     if (reached != TPW_M) g_tpw_ok = false;
 }
 
@@ -2579,7 +2583,7 @@ void test_poll_wake_steps_over_another_walks_bookmark(void) {
 
 static void tpw_drain_all(struct poll_waiter_list *l) {
     if (g_tpw_batches++ != 0) return;
-    for (u32 i = 0; i < TPW_M; i++) poll_waiter_list_unregister(&g_tpw[i]);
+    for (u32 i = 0; i < TPW_M; i++) poll_waiter_list_unregister(&fx_tpw()[i]);
     // Only the walk's own bookmark is left.
     if (!poll_waiter_list_empty(l)) g_tpw_ok = false;
     if (poll_waiter_list_count_for_test(l) != 0) g_tpw_ok = false;
@@ -2797,7 +2801,7 @@ void test_poll_owed_walk_runs_at_the_table_release(void) {
     bool owed = g_tpo.chain == &current_thread()->table_owed;
     bool once = current_thread()->table_owed.head == &g_tpo && g_tpo.next == NULL;
     u32 reached_held = 0;
-    for (u32 i = 0; i < TPW_N; i++) reached_held += g_tpw[i].ready ? 1u : 0u;
+    for (u32 i = 0; i < TPW_N; i++) reached_held += fx_tpw()[i].ready ? 1u : 0u;
     proc_table_lock_release(s);
     g_poll_wake_batch_hook = NULL;
 
@@ -2805,7 +2809,7 @@ void test_poll_owed_walk_runs_at_the_table_release(void) {
     TEST_ASSERT(once, "a second event owes nothing more (the record is chained once)");
     TEST_EXPECT_EQ(reached_held, 0u, "nothing was walked under the lock");
     u32 reached = 0;
-    for (u32 i = 0; i < TPW_N; i++) reached += g_tpw[i].ready ? 1u : 0u;
+    for (u32 i = 0; i < TPW_N; i++) reached += fx_tpw()[i].ready ? 1u : 0u;
     TEST_EXPECT_EQ(reached, TPW_N, "the release walked every hook");
     TEST_EXPECT_EQ(g_tpw_batches, (TPW_N - 1u) / POLL_WAKE_BATCH,
         "one walk, in batches");
@@ -2816,10 +2820,10 @@ void test_poll_owed_walk_runs_at_the_table_release(void) {
         "the bookmark left with the walk");
 
     // Without the lock the same call walks at once.
-    for (u32 i = 0; i < TPW_N; i++) g_tpw[i].ready = false;
+    for (u32 i = 0; i < TPW_N; i++) fx_tpw()[i].ready = false;
     proc_wake_or_owe(&g_tpo);
     reached = 0;
-    for (u32 i = 0; i < TPW_N; i++) reached += g_tpw[i].ready ? 1u : 0u;
+    for (u32 i = 0; i < TPW_N; i++) reached += fx_tpw()[i].ready ? 1u : 0u;
     TEST_EXPECT_EQ(reached, TPW_N, "unlocked, the walk runs in the call");
     TEST_ASSERT(g_tpo.chain == NULL, "and owes nothing");
     tpw_teardown();
@@ -2868,13 +2872,13 @@ void test_poll_owed_walk_owes_only_hooks_behind_the_bookmark(void) {
     struct poll_waiter mark;
     struct poll_waiter_list *l = poll_owed_begin(&c, &mark);
     // Registered after the walk began: in front of the bookmark.
-    poll_waiter_list_register(&g_tpw_list, &g_tpw[TPW_N]);
+    poll_waiter_list_register(&g_tpw_list, &fx_tpw()[TPW_N]);
     poll_waiter_list_wake_from(l, &mark);
 
     u32 reached = 0;
-    for (u32 i = 0; i < TPW_M; i++) reached += g_tpw[i].ready ? 1u : 0u;
+    for (u32 i = 0; i < TPW_M; i++) reached += fx_tpw()[i].ready ? 1u : 0u;
     TEST_EXPECT_EQ(reached, TPW_M, "every hook listed at the begin was reached");
-    TEST_ASSERT(!g_tpw[TPW_N].ready, "a hook registered after the begin was not (NoStray)");
+    TEST_ASSERT(!fx_tpw()[TPW_N].ready, "a hook registered after the begin was not (NoStray)");
     TEST_EXPECT_EQ(poll_waiter_list_count_for_test(&g_tpw_list), TPW_M + 1u,
         "every hook stays listed");
     TEST_EXPECT_EQ(poll_waiter_list_marks_for_test(&g_tpw_list), 0u, "the bookmark left");
@@ -2985,7 +2989,7 @@ static void tpd_check_batch(struct poll_waiter_list *l) {
 
 static u32 tpd_reached(u32 n) {
     u32 reached = 0;
-    for (u32 i = 0; i < n; i++) reached += g_tpw[i].ready ? 1u : 0u;
+    for (u32 i = 0; i < n; i++) reached += fx_tpw()[i].ready ? 1u : 0u;
     return reached;
 }
 
@@ -3023,7 +3027,7 @@ void test_poll_deferred_walk_runs_at_the_outermost_release(void) {
         "the bookmark left with the walk");
 
     // Outside every deferring lock the same call walks at once.
-    for (u32 i = 0; i < TPW_N; i++) g_tpw[i].ready = false;
+    for (u32 i = 0; i < TPW_N; i++) fx_tpw()[i].ready = false;
     poll_wake_deferred(&g_tpd);
     TEST_EXPECT_EQ(tpd_reached(TPW_N), TPW_N, "unlocked, the walk runs in the call");
     TEST_ASSERT(g_tpd.chain == NULL, "and owes nothing");

@@ -16,7 +16,7 @@ cfgs:
   - "tsleep_buggy_wedge.cfg -- the wait never terminates"
 gate: "any change to the deadline path, the timer bases, or the order of the cond/timeout checks"
 created: 2026-08-01
-updated: 2026-11-03
+updated: 2026-12-31
 ---
 ## Abstraction
 
@@ -64,15 +64,18 @@ tick's section is not atomic against it. `OwnerLeave` is the resume path.
 
 Two impl properties sit *beneath* the abstraction and are prose-argued:
 
-- `timerwait_tick` wakes **one at a time**, releasing the base's lock
-  between wakes, so a burst of simultaneous timeouts cannot stall a
+- `timer_base_expire` wakes **one at a time**, releasing the base's lock
+  before each wake, so a burst of simultaneous timeouts cannot stall a
   sleeper leaving that base behind one long hold. The batching is a
   scheduling concern the model does not see.
 - The `on_cpu` filter — an expired entry whose owner runs elsewhere or is
   still switching out is skipped and met by a later tick — keeps an
   unbounded spin out of the timer IRQ handler. The model has no `on_cpu`:
   `TickPick` may take any expired entry, a superset.
-- One base is modelled. Each has its own lock and tick, so `Commit` is
+- One base is modelled, and the tick is any CPU's: the base's own, or, when a
+  deadline there is long past, whichever is awake. The other one tries the
+  Rendez lock and may let go of the entry (`TickLetGo`), so the liveness cfg
+  asks for strong fairness of `TickLock`. Each base has its own lock, so `Commit` is
   blocked by a tick holding the Rendez lock and not by one holding only the
   base's. The correct configuration never reaches that freedom: a tick in
   `"base"` means the entry is linked, so the owner has not left.

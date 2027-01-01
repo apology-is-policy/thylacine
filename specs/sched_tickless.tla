@@ -27,7 +27,7 @@
 (* IPI, and the CPU sleeps with runnable work pending -- the lost wake the  *)
 (* register-then-observe forbids.                                          *)
 (*                                                                         *)
-(* The deadline one-shot (the timed-sleeper wake) and the 100 ms backstop   *)
+(* The deadline one-shot (the timed-sleeper wake) and the re-poll backstop  *)
 (* (defense-in-depth vs a hypothetical dropped IPI) are ORTHOGONAL to the   *)
 (* arm-race and prose-validated (docs/TICKLESS-IDLE.md 3.1 / 4); they are   *)
 (* deliberately NOT modeled here, so the buggy cfg is a clean lost-wake     *)

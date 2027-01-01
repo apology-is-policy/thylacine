@@ -2260,6 +2260,20 @@ pub(crate) fn layout_view<'a>(b: &'a Block, width: i32, sheet: &'a Sheet, gs: &m
     lay(b, width, sheet, gs, media, &Edge::default(), &Lead::default(), b.failed(), view, row).0
 }
 
+/// The height of a block, and what it leaves, when it begins at `from`: it was laid from `was`,
+/// `height` high, and left `to`. A line, a picture and a margin take as much of the flow wherever
+/// they begin, so a block that begins a part of a pixel further on ends as much further on. None
+/// when more than that part is another: then it has to be laid.
+pub fn moved(from: &Edge, was: &Edge, height: i32, to: &Edge) -> Option<(i32, Edge)> {
+    let Edge { frac, bottom, role, raw, deck, open, table } = from;
+    if (bottom, role, raw, deck, open, table) != (&was.bottom, &was.role, &was.raw, &was.deck, &was.open, &was.table) {
+        return None;
+    }
+    let end = height.checked_mul(FLOW_SCALE)?.checked_add(to.frac - was.frac + frac)?;
+    let height = ypx(end);
+    Some((height, Edge { frac: end - height * FLOW_SCALE, ..to.clone() }))
+}
+
 /// Lay blocks that follow each other as ONE flow (`lay`), the last to its end.
 #[cfg(test)]
 pub(crate) fn layout_flow(blocks: &[&Block], width: i32, sheet: &Sheet, gs: &mut GlyphSource,
@@ -3433,7 +3447,7 @@ pub(crate) mod tests {
         let flows = flows();
         let mut gs = GlyphSource::new_vendored(512);
         let mut media = crate::inlinecache::InlineCache::new(1 << 16);
-        assert!(media.insert(1, 30, 20, alloc::vec![0xFF33_6699; 600]));
+        assert!(media.insert(1, 30, 20, alloc::vec![0xFF33_6699; 600]).is_some());
         for sheet in both_profiles(&[100, 150, 175]) {
             for (n, atoms) in flows.iter().enumerate() {
                 let whole = [layout_block_media(&block_of(atoms), 640, &sheet, &mut gs, Some(&media))];
@@ -3461,8 +3475,8 @@ pub(crate) mod tests {
     fn a_view_of_a_part_is_the_whole_part_cut_to_it() {
         let mut gs = GlyphSource::new_vendored(512);
         let mut media = crate::inlinecache::InlineCache::new(1 << 16);
-        assert!(media.insert(1, 30, 20, alloc::vec![0xFF33_6699; 600]));
-        let (mut some, mut edges, mut tall) = (0, 0, 0);
+        assert!(media.insert(1, 30, 20, alloc::vec![0xFF33_6699; 600]).is_some());
+        let (mut some, mut edges, mut tall, mut boxes) = (0, 0, 0, 0);
         for sheet in both_profiles(&[100, 175]) {
             for (n, atoms) in flows().iter().enumerate() {
                 for (i, j) in (0..=atoms.len()).flat_map(|j| (0..=j).map(move |i| (i, j))) {
@@ -3500,6 +3514,13 @@ pub(crate) mod tests {
                             assert_eq!((v.height, &left), (h, &to), "{at}, item {item}");
                             assert_eq!(v.row.is_none(), b.items[item].flat_rows() == 0, "{at}, item {item}: a row has its place");
                         }
+                        // The same part where it begins at another part of a pixel.
+                        for frac in [-32, -1, 17, 31] {
+                            let there = Edge { frac, ..from.clone() };
+                            let (v, left) = lay(b, 200, &sheet, &mut gs, Some(&media), &there, &lead, b.failed(), View::NONE, None);
+                            assert_eq!(moved(&there, &from, h, &to), Some((v.height, left)), "{at}, from {frac}");
+                        }
+                        boxes += usize::from(from.open.is_some() && to.open.is_some());
                         edges += usize::from(k > 0 && from != Edge::default());
                         from = to;
                     }
@@ -3507,6 +3528,7 @@ pub(crate) mod tests {
             }
         }
         assert!(some > 1000 && edges > 1000 && tall > 100, "premise: {some} views were cut, {edges} parts go on, {tall} rows of many lines");
+        assert!(boxes > 20, "premise: a box goes through {boxes} parts");
     }
 
     /// The caps of a block may cut a table. What comes behind the cut keeps to
@@ -4868,8 +4890,8 @@ pub(crate) mod tests {
         let s = inst_sheet(1000);
         let mut media = crate::inlinecache::InlineCache::new(1 << 20);
         let ids = [0x11u128, 0x22];
-        assert!(media.insert(ids[0], 40, 70, (0..2800).collect()));
-        assert!(media.insert(ids[1], 900, 30, (0..27000).collect()));
+        assert!(media.insert(ids[0], 40, 70, (0..2800).collect()).is_some());
+        assert!(media.insert(ids[1], 900, 30, (0..27000).collect()).is_some());
         let t = inst_transcript(s.theme.terminal, |b| {
             wire::open(b, BOp::Zone, &[("k", "output")]);
             for k in 0..6 {
@@ -4892,6 +4914,45 @@ pub(crate) mod tests {
             wire::close(b, BOp::Zone);
         });
         alloc::vec![(daylight_sheet(100), rich_transcript(), crate::inlinecache::InlineCache::new(1 << 20)), (s, t, media)]
+    }
+
+    /// `moved` says without laying it where a block ends that begins at another part of a pixel,
+    /// for every such part, and nothing for one that begins differently in another way.
+    #[test]
+    fn a_block_moved_by_a_part_of_a_pixel_ends_as_if_laid_there() {
+        let (mut higher, mut open) = (0, 0);
+        for (sheet, t, media) in documents() {
+            let mut g = gs();
+            for w in [600, 240] {
+                let mut from = Edge::default();
+                for b in t.frozen_blocks().iter().chain([t.open_block()]) {
+                    let mut laid_at = |from: &Edge| {
+                        let (laid, to) = lay(b, w, &sheet, &mut g, Some(&media), from, &Lead::default(), b.failed(), View::NONE, None);
+                        (laid.height, to)
+                    };
+                    let (height, to) = laid_at(&from);
+                    for frac in -FLOW_SCALE / 2..FLOW_SCALE / 2 {
+                        let there = Edge { frac, ..from.clone() };
+                        let laid = laid_at(&there);
+                        higher += usize::from(laid.0 != height);
+                        assert_eq!(moved(&there, &from, height, &to), Some(laid), "{frac}, {w} wide");
+                    }
+                    for other in [
+                        Edge { bottom: Some(from.bottom.map_or(0, |b| b + 1)), ..from.clone() },
+                        Edge { role: if from.role == Some(Role::Image) { None } else { Some(Role::Image) }, ..from.clone() },
+                        Edge { raw: !from.raw, ..from.clone() },
+                        Edge { deck: if from.deck.is_some() { None } else { Some(true) }, ..from.clone() },
+                        Edge { open: if from.open.is_some() { None } else { Some(Open::Island) }, ..from.clone() },
+                        Edge { table: if from.table.is_some() { None } else { Some(Rc::new(Columns { src: 0, headed: false, widths: Vec::new() })) }, ..from.clone() },
+                    ] {
+                        assert_eq!(moved(&other, &from, height, &to), None, "{other:?}");
+                    }
+                    open += usize::from(from.role.is_some());
+                    from = to;
+                }
+            }
+        }
+        assert!(higher > 0 && open > 0, "premise: {higher} heights go with it, {open} blocks behind another");
     }
 
     #[test]
@@ -5526,7 +5587,7 @@ pub(crate) mod tests {
         let s = inst_sheet(1440);
         let mut media = crate::inlinecache::InlineCache::new(1 << 26);
         // Wider than any frame, so it takes the whole width it is given.
-        assert!(media.insert(0xe, 4000, 100, alloc::vec![0xFF00_00FF; 4000 * 100]));
+        assert!(media.insert(0xe, 4000, 100, alloc::vec![0xFF00_00FF; 4000 * 100]).is_some());
         let mut g = gs();
         let t = inst_transcript(s.theme.terminal, |b| inline_image_in(b, true));
         let laid = layout_block_media(&t.frozen_blocks()[0], 1000, &s, &mut g, Some(&media));
@@ -5554,7 +5615,7 @@ pub(crate) mod tests {
     fn a_picture_named_by_many_rows_is_laid_once() {
         let s = inst_sheet(1440);
         let mut media = crate::inlinecache::InlineCache::new(1 << 26);
-        assert!(media.insert(0xe, 64, 64, alloc::vec![0xFF00_00FF; 64 * 64]));
+        assert!(media.insert(0xe, 64, 64, alloc::vec![0xFF00_00FF; 64 * 64]).is_some());
         let mut g = gs();
         let t = inst_transcript(s.theme.terminal, |b| {
             wire::open(b, BOp::Zone, &[("k", "output")]);
@@ -5588,8 +5649,8 @@ pub(crate) mod tests {
     fn a_block_lays_one_raster_per_picture_and_width() {
         let s = inst_sheet(1440);
         let mut media = crate::inlinecache::InlineCache::new(1 << 26);
-        assert!(media.insert(0xe, 4000, 100, alloc::vec![0xFF00_00FF; 4000 * 100]));
-        assert!(media.insert(0xf, 4000, 100, alloc::vec![0xFFFF_0000; 4000 * 100]));
+        assert!(media.insert(0xe, 4000, 100, alloc::vec![0xFF00_00FF; 4000 * 100]).is_some());
+        assert!(media.insert(0xf, 4000, 100, alloc::vec![0xFFFF_0000; 4000 * 100]).is_some());
         let mut g = gs();
         let pic = |b: &mut Vec<u8>, refv: &str| {
             wire::open(b, BOp::Obj, &[("type", "inline-image"), ("ref", refv)]);

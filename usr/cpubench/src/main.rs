@@ -22,6 +22,8 @@
 //   yield     -- long threads that periodically sleep        -> sleeps/sec + fairness
 //   storm     -- thread spawn/join churn (hackbench-shape)  -> threads/sec
 //   pingpong  -- 2-thread cross-CPU IPC wakeup (sched pipe) -> p50/p99/p99.9/max us
+//   echo      -- a byte to another thread and back beside   -> round-trip tail, over 1/2.5/6 ms
+//                N CPU hogs, over a futex word and over two pipes: what a wake holds up.
 //   latency   -- schbench: 1 probe + N CPU hogs            -> probe wake-overshoot tail
 //                THE work-conservation detector (tail-under-load; the wait-bound
 //                boot's interactive-responsiveness analog).
@@ -79,7 +81,7 @@ use libthyla_rs::env;
 use libthyla_rs::fs::File;
 use libthyla_rs::io::Read;
 use libthyla_rs::time::{self, Instant};
-use libthyla_rs::{eprintln, println, t_burrow_attach, t_exits};
+use libthyla_rs::{eprintln, println, t_burrow_attach, t_close, t_exits, t_pipe, t_read, t_write};
 
 // ===========================================================================
 // Worker substrate: a fixed pool of kernel Threads (libthyla_rs::thread is the
@@ -102,6 +104,7 @@ const KIND_WAKESTORM: u32 = 4; // G_ROUNDS x sleep(G_SLEEP_US), record wake over
 const KIND_PIPELINE: u32 = 5; // stage worker: wait my turn, hand to next, until G_STOP.
 const KIND_CONTEND: u32 = 6; // G_ROUNDS x { lock G_MUTEX; tiny; unlock }, count acquisitions.
 const KIND_FAULTS: u32 = 7; // FAULT_ROUNDS x { touch G_INNER_ITERS fresh pages; decommit them }.
+const KIND_ECHO: u32 = 8; // worker 0 answers mode_echo, the others are hogs.
 
 static G_KIND: AtomicU32 = AtomicU32::new(KIND_CPU);
 static G_INNER_ITERS: AtomicU64 = AtomicU64::new(0);
@@ -197,6 +200,11 @@ static SINK: AtomicU64 = AtomicU64::new(0);
 static PP_TURN: AtomicU32 = AtomicU32::new(0);
 static PP_STOP: AtomicU32 = AtomicU32::new(0);
 
+// Where worker 0 of KIND_ECHO reads and writes its byte; without a pipe it answers PP_TURN.
+const NO_PIPE: u64 = u64::MAX;
+static ECHO_RD: AtomicU64 = AtomicU64::new(NO_PIPE);
+static ECHO_WR: AtomicU64 = AtomicU64::new(NO_PIPE);
+
 /// A fixed-cost integer kernel (xorshift64 mix). #[inline(never)] + the returned
 /// accumulator (XOR'd into SINK by the caller) keep the loop from being elided.
 #[inline(never)]
@@ -236,6 +244,8 @@ extern "C" fn worker_entry(idx: u64) {
         KIND_PIPELINE => worker_pipeline(i),
         KIND_CONTEND => worker_contend(i),
         KIND_FAULTS => worker_faults(i),
+        KIND_ECHO if i == 0 => worker_echo(),
+        KIND_ECHO => worker_hog(i),
         _ => worker_cpu(i),
     }
     WORK_NS[i].store(t0.elapsed().as_nanos() as u64, Ordering::SeqCst);
@@ -320,6 +330,21 @@ fn worker_pingpong() {
         // Hand back to A.
         PP_TURN.store(0, Ordering::Release);
         let _ = libthyla_rs::torpor::wake(&PP_TURN, 1);
+    }
+}
+
+/// The answering half of mode_echo, until the pipe's end or PP_STOP.
+fn worker_echo() {
+    let rd = ECHO_RD.load(Ordering::Acquire);
+    if rd == NO_PIPE {
+        return worker_pingpong();
+    }
+    let wr = ECHO_WR.load(Ordering::Acquire) as i64;
+    let mut byte = 0u8;
+    while unsafe { t_read(rd as i64, &mut byte, 1) } == 1 {
+        if unsafe { t_write(wr, &byte, 1) } != 1 {
+            return;
+        }
     }
 }
 
@@ -585,6 +610,23 @@ fn wc_all_parks() -> Option<u64> {
     field_u64(tl, "parks=")
 }
 
+/// How long the CPUs have been idle since the start, all of them together, in ns
+/// (/ctl/cpu's second column). None where the kernel withholds it.
+fn idle_ns_total() -> Option<u64> {
+    let mut buf = [0u8; 1024];
+    let n = File::open("/ctl/cpu").ok()?.read(&mut buf).ok()?;
+    let s = core::str::from_utf8(&buf[..n]).ok()?;
+    let rows = &s[s.find("cpu idle_ns")?..];
+    let mut sum = 0u64;
+    for row in rows.lines().skip(1) {
+        let idle = row.split(' ').nth(1)?;
+        if idle != "offline" {
+            sum += idle.parse::<u64>().ok()?;
+        }
+    }
+    Some(sum)
+}
+
 /// The online CPU count from /ctl/sched `cpus:`; falls back to 1 if unreadable.
 fn ncpus() -> usize {
     let mut buf = [0u8; 512];
@@ -804,6 +846,7 @@ fn mode_scale(pool: &StackPool, n: usize, work: u64) -> u64 {
         eprintln!("scale: FAIL (spawn Tn)");
         return 0;
     }
+    let idle_before = idle_ns_total();
     let tn_start = Instant::now();
     release_batch();
     if !join_batch(n) {
@@ -811,6 +854,7 @@ fn mode_scale(pool: &StackPool, n: usize, work: u64) -> u64 {
         return 0;
     }
     let tn = tn_start.elapsed().as_nanos() as u64;
+    let idle_after = idle_ns_total();
 
     let eff = if tn > 0 { t1 * 1000 / tn } else { 0 };
     // Fairness: the spread of per-worker completion (max/min) -- a fair scheduler
@@ -831,6 +875,15 @@ fn mode_scale(pool: &StackPool, n: usize, work: u64) -> u64 {
         lo / 1_000_000,
         hi / 1_000_000
     );
+    // A long Tn has two causes that look alike above: CPUs that slept while a thread
+    // waited, and CPUs that were slow. Only the first is idle time.
+    if let (Some(b), Some(a)) = (idle_before, idle_after) {
+        println!(
+            "  while the {} ran, the CPUs were idle for {} ms together",
+            n,
+            a.saturating_sub(b) / 1_000_000
+        );
+    }
     eff
 }
 
@@ -962,6 +1015,109 @@ fn mode_storm(pool: &StackPool, n: usize, rounds: u64) {
     );
 }
 
+/// Hand PP_TURN to worker_pingpong and sleep until it is back. The kernel sleeps THIS
+/// thread and B's wake re-dispatches it. False when B has not answered for about 5 s.
+fn futex_round_trip() -> bool {
+    PP_TURN.store(1, Ordering::Release);
+    let _ = libthyla_rs::torpor::wake(&PP_TURN, 1);
+    let mut spins = 0u32;
+    while PP_TURN.load(Ordering::Acquire) != 0 {
+        if spins > 50 {
+            return false;
+        }
+        let _ = libthyla_rs::torpor::wait(&PP_TURN, 1, Some(Duration::from_millis(100)));
+        spins += 1;
+    }
+    true
+}
+
+/// Nudge worker_pingpong out of its wait for good.
+fn stop_futex_echo() {
+    PP_STOP.store(1, Ordering::Release);
+    PP_TURN.store(1, Ordering::Release);
+    let _ = libthyla_rs::torpor::wake(&PP_TURN, 1);
+}
+
+/// echo -- a byte to another thread and back, beside N CPU hogs, first over a futex word
+/// and then over two pipes. Both ways make two wakes a round trip.
+fn mode_echo(pool: &StackPool, hogs: usize, iters: u64) {
+    echo_over(pool, hogs, iters, false);
+    echo_over(pool, hogs, iters, true);
+}
+
+fn echo_over(pool: &StackPool, hogs: usize, iters: u64, pipes: bool) {
+    let mut there = (-1i64, -1i64); // (read end, write end)
+    let mut back = (-1i64, -1i64);
+    if pipes {
+        there = unsafe { t_pipe() };
+        back = unsafe { t_pipe() };
+        if there.0 < 0 || back.0 < 0 {
+            eprintln!("echo: FAIL (pipe)");
+            return;
+        }
+    }
+    ECHO_RD.store(if pipes { there.0 as u64 } else { NO_PIPE }, Ordering::SeqCst);
+    ECHO_WR.store(if pipes { back.1 as u64 } else { NO_PIPE }, Ordering::SeqCst);
+    PP_TURN.store(0, Ordering::SeqCst);
+    PP_STOP.store(0, Ordering::SeqCst);
+    G_KIND.store(KIND_ECHO, Ordering::SeqCst);
+    G_INNER_ITERS.store(50_000, Ordering::SeqCst);
+    G_STOP.store(0, Ordering::SeqCst);
+    if !spawn_batch(pool, hogs + 1) {
+        eprintln!("echo: FAIL (spawn)");
+        return;
+    }
+    release_batch();
+    let _ = time::sleep(Duration::from_millis(20)); // ramp to saturation.
+
+    let mut samples: Vec<u64> = Vec::with_capacity(iters as usize);
+    let mut byte = b'e';
+    for _ in 0..iters {
+        let t = Instant::now();
+        let answered = if pipes {
+            unsafe { t_write(there.1, &byte, 1) == 1 && t_read(back.0, &mut byte, 1) == 1 }
+        } else {
+            futex_round_trip()
+        };
+        if !answered {
+            eprintln!("echo: FAIL (no answer)");
+            break;
+        }
+        samples.push(t.elapsed().as_nanos() as u64);
+    }
+
+    G_STOP.store(1, Ordering::SeqCst);
+    if pipes {
+        let _ = unsafe { t_close(there.1) }; // the end of its input ends worker 0.
+    } else {
+        stop_futex_echo();
+    }
+    if !join_batch(hogs + 1) {
+        eprintln!("echo: WARN (join timeout)");
+    }
+    if pipes {
+        for fd in [there.0, back.0, back.1] {
+            let _ = unsafe { t_close(fd) };
+        }
+    }
+    let over = |ns: u64| samples.iter().filter(|&&s| s > ns).count();
+    let (ms1, ms2_5, ms6) = (over(1_000_000), over(2_500_000), over(6_000_000));
+    samples.sort_unstable();
+    println!(
+        "echo: {} round trips over {} vs {} hogs -> p50 {} p99 {} p99.9 {} max {} us, over 1/2.5/6 ms {}/{}/{}",
+        samples.len(),
+        if pipes { "pipes" } else { "a futex" },
+        hogs,
+        fmt_us(pct(&samples, 500)),
+        fmt_us(pct(&samples, 990)),
+        fmt_us(pct(&samples, 999)),
+        fmt_us(samples.last().copied().unwrap_or(0)),
+        ms1,
+        ms2_5,
+        ms6,
+    );
+}
+
 /// pingpong -- 2-thread cross-CPU IPC wakeup latency (perf bench sched pipe +
 /// schbench tail). THE regression detector: a starved/backstop wake shows as a
 /// p99.9 / max spike while p50 stays flat. Reports the full tail histogram + the
@@ -988,27 +1144,12 @@ fn mode_pingpong(pool: &StackPool, iters: u64) {
     let wc_before = wc_snapshot();
     for _ in 0..iters {
         let t = Instant::now();
-        // Hand to B and wake it.
-        PP_TURN.store(1, Ordering::Release);
-        let _ = libthyla_rs::torpor::wake(&PP_TURN, 1);
-        // Sleep until B hands back (PP_TURN == 0). The kernel sleeps THIS thread
-        // and B's wake re-dispatches it -- the cross-CPU round-trip we measure.
-        let mut spins = 0u32;
-        while PP_TURN.load(Ordering::Acquire) != 0 {
-            let _ = libthyla_rs::torpor::wait(&PP_TURN, 1, Some(Duration::from_millis(100)));
-            spins += 1;
-            if spins > 50 {
-                break; // ~5s: B is wedged; bail rather than hang.
-            }
-        }
+        futex_round_trip();
         samples.push(t.elapsed().as_nanos() as u64);
     }
     let wc_after = wc_snapshot();
 
-    // Stop B + join.
-    PP_STOP.store(1, Ordering::Release);
-    PP_TURN.store(1, Ordering::Release); // nudge B out of its wait.
-    let _ = libthyla_rs::torpor::wake(&PP_TURN, 1);
+    stop_futex_echo();
     let _ = libthyla_rs::thread::join_tid(&TIDS[0], TID_SENTINEL, Some(Duration::from_secs(10)));
 
     samples.sort_unstable();
@@ -1518,6 +1659,17 @@ pub extern "C" fn rs_main() -> i64 {
         Some("pingpong") => {
             let iters = p3.unwrap_or(5_000);
             mode_pingpong(&pool, iters);
+        }
+        Some("echo") => {
+            // arg2 = hogs, 0 too.
+            let hogs = args
+                .get_str(2)
+                .and_then(|s| s.parse::<usize>().ok())
+                .map_or(0, |v| v.min(MAX_WORKERS - 1));
+            if !pool.ensure(hogs + 1) {
+                fail("stack pool (echo)");
+            }
+            mode_echo(&pool, hogs, p3.unwrap_or(5_000));
         }
         Some("latency") => {
             let iters = p3.unwrap_or(500);

@@ -98,6 +98,10 @@ typedef struct spin_lock {
 void spin_preempt_inc(void);
 void spin_preempt_dec(void);
 
+// Called ahead of any wait for another CPU that may have a lock held around it: this CPU
+// sends the interrupts that it owes (sched_call_cpus). The CPU waited for may need one.
+void spin_waits(void);
+
 // A LEAF lock is one under which no refusing lock is ever taken. Its owner
 // calls spin_leaf_enter right after acquiring it and spin_leaf_exit right
 // before releasing it; a lock that must stay outside every leaf calls
@@ -124,6 +128,7 @@ static inline void spin_lock(spin_lock_t *l) {
     // the contended cacheline). Yield in the inner spin so the
     // host scheduler under emulation gets a hint we're idle-spinning.
     while (t_atomic_xchg_acq_u32(&l->value, 1u) != 0u) {
+        spin_waits();
         while (__atomic_load_n(&l->value, __ATOMIC_RELAXED) != 0u) {
             __asm__ __volatile__("yield" ::: "memory");
         }

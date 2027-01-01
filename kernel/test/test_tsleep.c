@@ -731,6 +731,249 @@ void test_timerbase_secondary_links_on_cpu0(void) {
     TEST_EXPECT_EQ(sched_runnable_count(), 0u, "run tree empty after the consumer freed");
 }
 
+// timerbase.a_cpu_at_rest_runs_what_it_wakes, timerbase.a_small_cpu_at_rest_runs_it_too,
+// timerbase.two_that_wake_at_once_run_at_once
+//   Sleepers whose deadlines cpu0's idle serves, with placement on as in production. One
+//   that it wakes runs there, and no peer gets an interrupt for it, also where the thread
+//   is a heavy one and cpu0 smaller than its peers. Of two that it wakes
+//   at once the second does not wait behind the first: each stays awake until it has seen
+//   the other so, with no tick in between, which would have a peer take the one that waits.
+#define TR_ROUNDS 12u
+static struct Rendez     g_tr_rendez[2], g_tr_end;
+static u64               g_tr_start;
+static unsigned          g_tr_n;
+static volatile int      g_tr_cpu[TR_ROUNDS];
+static volatile u64      g_tr_by[TR_ROUNDS];
+static volatile unsigned g_tr_awake[2];
+static volatile bool     g_tr_met[2][TR_ROUNDS];
+static volatile unsigned g_tr_strayed, g_tr_ended;
+static volatile bool     g_tr_exited[2], g_tr_ran;
+
+static bool tr_meets(unsigned i, unsigned round) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    __atomic_store_n(&g_tr_awake[i], round, __ATOMIC_RELEASE);
+    u64 until = timer_now_ns() + 5u * TB_MS;
+    bool met;
+    do met = __atomic_load_n(&g_tr_awake[1u - i], __ATOMIC_ACQUIRE) >= round;
+    while (!met && timer_now_ns() < until);
+    spin_unlock_irqrestore(NULL, s);
+    return met;
+}
+
+static void tr_sleeper(void *arg) {
+    unsigned i = (unsigned)(uintptr_t)arg;
+    for (unsigned r = 0; r < TR_ROUNDS; r++) {
+        bool here = smp_cpu_idx_self() == 0;
+        u64 before = sched_cpu_ctxt(0);
+        current_thread()->util = SCHED_CAPACITY_SCALE;
+        (void)tsleep(&g_tr_rendez[i], tsl_cond_false, NULL, g_tr_start + (r + 1u) * 10u * TB_MS);
+        int cpu = (int)smp_cpu_idx_self();
+        if (g_tr_n == 2u) {
+            g_tr_met[i][r] = tr_meets(i, r + 1u);
+            continue;
+        }
+        g_tr_cpu[r] = cpu;
+        g_tr_by[r] = timer_now_ns() - (g_tr_start + (r + 1u) * 10u * TB_MS);
+        // cpu0 has switched to its idle since and to nothing else: that woke this one. A
+        // cpu0 that its host held gives it away.
+        if (here && cpu != 0 && g_tr_by[r] <= TB_MS && sched_cpu_ctxt(0) - before == 1u)
+            __atomic_fetch_add(&g_tr_strayed, 1u, __ATOMIC_RELAXED);
+    }
+    __atomic_fetch_add(&g_tr_ended, 1u, __ATOMIC_RELEASE);
+    (void)wakeup(&g_tr_end);
+    test_kthread_park_terminal(&g_tr_exited[i]);
+}
+
+static int tr_all_ended(void *arg) {
+    return __atomic_load_n(&g_tr_ended, __ATOMIC_ACQUIRE) == (unsigned)(uintptr_t)arg;
+}
+
+static u64 tr_peer_kicks(void) {
+    u64 sum = 0;
+    for (unsigned c = 1; c < DTB_MAX_CPUS; c++) sum += g_ipi_resched_count[c];
+    return sum;
+}
+
+static bool tr_a_peer_is_idle(void) {
+    for (int k = 0; k < 200; k++) {
+        for (unsigned p = 1; p < DTB_MAX_CPUS; p++)
+            if (sched_idle_in_wfi(p)) return true;
+        timer_busy_wait_ticks(1);
+    }
+    return false;
+}
+
+// `n` sleepers through their rounds, from cpu0 on, which is `small` or as big as its
+// peers; how many interrupts those got.
+static void tr_run(unsigned n, bool small, u64 *kicks) {
+    struct Thread *c[2];
+    u32 caps[DTB_MAX_CPUS];
+    for (unsigned p = 0; p < DTB_MAX_CPUS; p++) caps[p] = p == 0 ? SCHED_CAPACITY_SCALE / 2u : SCHED_CAPACITY_SCALE;
+    g_tr_ran = false;
+    TEST_ASSERT(tr_a_peer_is_idle(), "premise: a peer is idle");
+    rendez_init(&g_tr_end);
+    g_tr_ended = g_tr_strayed = 0;
+    g_tr_awake[0] = g_tr_awake[1] = 0;
+    g_tr_n = n;
+    for (unsigned i = 0; i < n; i++) {
+        rendez_init(&g_tr_rendez[i]);
+        g_tr_exited[i] = false;
+        c[i] = test_kthread_create_with_arg(tr_sleeper, (void *)(uintptr_t)i);
+        TEST_ASSERT(c[i] != NULL, "thread_create_with_arg(sleeper) failed");
+    }
+    g_tr_start = timer_now_ns() + 10u * TB_MS;
+    for (unsigned i = 0; i < n; i++) ready(c[i]);
+    if (small) sched_capacity_override_for_test(caps, DTB_MAX_CPUS);
+    sched_set_notify_enabled(true);
+    *kicks = tr_peer_kicks();
+    (void)tsleep(&g_tr_end, tr_all_ended, (void *)(uintptr_t)n, timer_now_ns() + 10u * TB_S);
+    *kicks = tr_peer_kicks() - *kicks;
+    sched_set_notify_enabled(false);
+    if (small) sched_capacity_init();
+    TEST_ASSERT(tr_all_ended((void *)(uintptr_t)n), "every sleeper went through its rounds");
+    for (unsigned i = 0; i < n; i++) TEST_KTHREAD_JOIN(c[i], &g_tr_exited[i]);
+    g_tr_ran = true;
+}
+
+static void tr_one_stays(bool small) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    u64 kicks = 0;
+    tr_run(1, small, &kicks);
+    if (!g_tr_ran) return;
+    unsigned kept = 0;
+    for (unsigned r = 0; r < TR_ROUNDS; r++) kept += g_tr_cpu[r] == 0;
+    TEST_EXPECT_EQ(g_tr_strayed, 0u, "a thread that an idle CPU wakes runs on that CPU");
+    TEST_ASSERT(kept > TR_ROUNDS / 2u, "and did so in most rounds");
+    TEST_ASSERT(kicks < TR_ROUNDS / 2u, "no peer is interrupted for it");
+}
+
+// timerbase.a_cpu_that_comes_late_gives_its_thread_away
+//   cpu0 keeps its interrupts masked over a sleeper's deadline, as a CPU that its host does
+//   not run, and goes to sleep. Its idle serves the deadline then, at rest and late: the
+//   sleeper runs on a peer, although cpu0 looks for work before that one comes. A sleeper
+//   that it wakes in time stays, behind the late ones too.
+// timerbase.a_cpu_that_came_late_keeps_what_it_wakes_in_time
+//   The same with a second sleeper, whose deadline comes 0.45 ms behind that late look.
+static u64          g_tl_at[2];
+static volatile int g_tl_from[2], g_tl_cpu[2];
+
+static void tl_sleeper(void *arg) {
+    unsigned i = (unsigned)(uintptr_t)arg;
+    g_tl_from[i] = (int)smp_cpu_idx_self();
+    (void)tsleep(&g_tr_rendez[i], tsl_cond_false, NULL, g_tl_at[i]);
+    g_tl_cpu[i] = (int)smp_cpu_idx_self();
+    // The last one alone ends the round: cpu0 is at rest until then.
+    if (__atomic_fetch_add(&g_tr_ended, 1u, __ATOMIC_ACQ_REL) + 1u == g_tr_n) (void)wakeup(&g_tr_end);
+    test_kthread_park_terminal(&g_tr_exited[i]);
+}
+
+// `n` sleepers of cpu0's. The last is counted where it ran: one alone if cpu0 came late or in time
+// as it should have by its own account, for the host's timers have a say in how late; a second if
+// cpu0 had come late for the first within SCHED_CALL_NS before.
+static void tl_round(unsigned n, bool held, unsigned *away, unsigned *stayed) {
+    struct Thread *c[2];
+    g_tr_ran = false;
+    TEST_ASSERT(tr_a_peer_is_idle(), "premise: a peer is idle");
+    rendez_init(&g_tr_end);
+    g_tr_ended = 0;
+    g_tr_n = n;
+    for (unsigned i = 0; i < n; i++) {
+        rendez_init(&g_tr_rendez[i]);
+        g_tr_exited[i] = false;
+        c[i] = test_kthread_create_with_arg(tl_sleeper, (void *)(uintptr_t)i);
+        TEST_ASSERT(c[i] != NULL, "thread_create_with_arg(sleeper) failed");
+    }
+    g_tl_at[0] = timer_now_ns() + 10u * TB_MS;
+    const u64 until = g_tl_at[0] + 2u * SCHED_LATE_NS;
+    g_tl_at[1] = until + SCHED_CALL_NS / 2u;
+    for (unsigned i = 0; i < n; i++) ready(c[i]);
+    for (unsigned i = 0; i < n; i++)
+        TEST_YIELD_UNTIL(__atomic_load_n(&c[i]->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING);
+    sched_set_notify_enabled(true);
+    irq_state_t s = spin_lock_irqsave(NULL);
+    const u64 was = sched_late_at_for_test(0);
+    while (held && timer_now_ns() < until) { }
+    (void)tsleep(&g_tr_end, tr_all_ended, (void *)(uintptr_t)n, timer_now_ns() + 10u * TB_S);
+    const u64 late_at = sched_late_at_for_test(was);
+    spin_unlock_irqrestore(NULL, s);
+    sched_set_notify_enabled(false);
+    TEST_ASSERT(tr_all_ended((void *)(uintptr_t)n), "every sleeper ran again");
+    for (unsigned i = 0; i < n; i++) TEST_KTHREAD_JOIN(c[i], &g_tr_exited[i]);
+    bool counts = g_tl_from[0] == 0;
+    if (n == 1u) counts = counts && (late_at != 0) == held;
+    else counts = counts && g_tl_from[1] == 0 && late_at != 0 && late_at < g_tl_at[1] &&
+                  g_tl_at[1] - late_at < SCHED_CALL_NS / 4u * 3u;
+    if (counts) ++*(g_tl_cpu[n - 1u] ? away : stayed);
+    g_tr_ran = true;
+}
+
+void test_timerbase_a_cpu_that_comes_late_gives_its_thread_away(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    for (unsigned held = 2u; held-- > 0;) {
+        unsigned away = 0, stayed = 0;
+        for (unsigned r = 0; r < TR_ROUNDS; r++) {
+            tl_round(1, held, &away, &stayed);
+            if (!g_tr_ran) return;
+        }
+        TEST_ASSERT(away + stayed > TR_ROUNDS / 2u, "premise: cpu0 woke it, late or in time as it should");
+        if (held) TEST_ASSERT(away > stayed, "a thread that a CPU wakes late goes to another");
+        else TEST_ASSERT(stayed > away, "one that it wakes in time stays, after late ones too");
+    }
+}
+
+void test_timerbase_a_cpu_that_came_late_keeps_what_it_wakes_in_time(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    unsigned away = 0, stayed = 0;
+    for (unsigned r = 0; r < 4u * TR_ROUNDS && away + stayed < TR_ROUNDS; r++) {
+        tl_round(2, true, &away, &stayed);
+        if (!g_tr_ran) return;
+    }
+    TEST_ASSERT(away + stayed > TR_ROUNDS / 2u, "premise: cpu0 came late for one sleeper and in time for the next");
+    TEST_ASSERT(stayed > away, "a CPU that came late just now gives away what it wakes in time");
+}
+
+void test_timerbase_a_cpu_at_rest_runs_what_it_wakes(void) { tr_one_stays(false); }
+void test_timerbase_a_small_cpu_at_rest_runs_it_too(void) { tr_one_stays(true); }
+
+// timerbase.a_cpu_whose_timer_is_coarse_keeps_what_it_wakes -- every sleep of cpu0's ends late by half
+// of it, as macOS ends them. cpu0 is run all the while, and no other CPU would be in time. It does not
+// know its timer yet.
+void test_timerbase_a_cpu_whose_timer_is_coarse_keeps_what_it_wakes(void) {
+    sched_coarse_timer_for_test(true, false);
+    tr_one_stays(false);
+    sched_coarse_timer_for_test(false, false);
+    if (!g_tr_ran) return;
+    unsigned coarse = 0;
+    for (unsigned r = 0; r < TR_ROUNDS; r++) coarse += g_tr_by[r] > SCHED_LATE_NS;
+    TEST_ASSERT(coarse > TR_ROUNDS / 4u, "premise: the sleeps ended over two ticks late");
+}
+
+// timerbase.a_cpu_learns_that_its_timer_is_coarse -- the same timer, and the CPU may conclude from its
+// sleeps what it is: it asks for less, and what sleeps there runs in time from the second round on.
+void test_timerbase_a_cpu_learns_that_its_timer_is_coarse(void) {
+    sched_coarse_timer_for_test(true, true);
+    tr_one_stays(false);
+    sched_coarse_timer_for_test(false, true);
+    if (!g_tr_ran) return;
+    unsigned in_time = 0;
+    for (unsigned r = 0; r < TR_ROUNDS; r++) in_time += g_tr_by[r] <= SCHED_LATE_NS;
+    TEST_ASSERT(in_time > TR_ROUNDS / 2u, "a CPU whose timer is coarse lets its sleepers wait for it");
+}
+
+void test_timerbase_two_that_wake_at_once_run_at_once(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    u64 kicks = 0;
+    tr_run(2, false, &kicks);
+    if (!g_tr_ran) return;
+    unsigned met = 0;
+    for (unsigned r = 0; r < TR_ROUNDS; r++) met += g_tr_met[0][r] && g_tr_met[1][r];
+    TEST_ASSERT(met > TR_ROUNDS / 2u, "of two that an idle CPU wakes at once neither waits behind the other");
+}
+
 // The runner's ender for this suite (test_kthreads_end): a consumer a test that
 // failed left asleep has its condition set and is woken, so it runs to its park.
 // A Rendez no test has set up is zeroed, which is its initial state.
@@ -799,6 +1042,151 @@ void test_tickless_target_cnt(void) {
     // turns it into a fire-ASAP, so an overdue sleeper is serviced immediately.
     TEST_EXPECT_EQ(tickless_target_cnt(now, now - 500, backstop), now - 500,
         "past deadline -> selected as-is (the one-shot clamp fires it ASAP)");
+}
+
+// How long an idle CPU sleeps before it looks again: longer while nothing comes,
+// shorter with each thread that does.
+void test_tickless_idle_depth(void) {
+    const u64 shortest = TICKLESS_IDLE_BACKSTOP_NS;
+    struct idle_sleep s = {0};
+    TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 0, false), shortest, "it begins with the shortest");
+    for (unsigned i = 1; i <= TICKLESS_IDLE_DEEPEST; i++) {
+        s.slept_out = true;
+        TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 0, false), shortest << i, "a sleep that lasted doubles the next");
+        TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 0, false), shortest << i, "one that was ended early changes nothing");
+    }
+    s.slept_out = true;
+    TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 0, false), shortest << TICKLESS_IDLE_DEEPEST, "and not past the longest");
+    TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 0, true), shortest, "over a peer's work it is the shortest");
+    TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 0, false), shortest << TICKLESS_IDLE_DEEPEST, "and only there");
+    for (unsigned i = 1; i <= TICKLESS_IDLE_DEEPEST; i++) {
+        s.slept_out = (i & 1u) != 0;
+        TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 2u * i, false), shortest << (TICKLESS_IDLE_DEEPEST - i),
+                       "a thread that ran halves it, whether the last one lasted or not");
+    }
+    TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 99u, false), shortest, "and not below the shortest");
+    s.slept_out = true;
+    TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 99u, false), shortest << 1, "a thread is counted once");
+}
+
+// tickless.coarse_timer -- what a CPU asks for, and allows its host, when sleeps end late by half, 10 ms
+// at most; and how it finds out that they do.
+void test_tickless_coarse_timer(void) {
+    const u64 ms = timer_ns_to_counter(1000ull * 1000ull), now = 1000ull * ms, far = now + 500ull * ms;
+    const u64 whole = timer_ns_to_counter(TICKLESS_IDLE_WHOLE_NS), most = timer_ns_to_counter(SCHED_SLACK_NS);
+    const struct idle_sleep exact = {0}, coarse = { .coarse = 1 };
+    struct idle_plan p = idle_sleep_plan(&exact, now, now + 9u * ms, 128u * ms);
+    TEST_EXPECT_EQ(p.target, now + 9u * ms, "with an exact timer a CPU asks for what it wants");
+    TEST_EXPECT_EQ(p.slack, 9u * ms / 2u, "and allows half of it, for it may not know its timer yet");
+    TEST_EXPECT_EQ(idle_sleep_plan(&exact, now, far, 128u * ms).slack, most, "and not over 10 ms");
+    for (u64 left = whole / 4u; left < 400u * ms; left += left / 3u) {
+        p = idle_sleep_plan(&coarse, now, now + left, 500u * ms);
+        const u64 asked = p.target - now, top = asked / 2u < most ? asked / 2u : most;
+        TEST_EXPECT_EQ(p.slack, 0ull, "what was asked for less is not allowed for again");
+        if (left * 2u / 3u < whole) {
+            TEST_EXPECT_EQ(asked, left, "a short rest is slept in one piece");
+            continue;
+        }
+        TEST_ASSERT(asked >= whole, "a CPU asks for less than tells it anything");
+        TEST_ASSERT(asked + top <= left, "a coarse timer ends the sleep behind its deadline");
+        TEST_ASSERT(asked + top + 2u >= left, "a CPU asks for less than it has to");
+    }
+    p = idle_sleep_plan(&coarse, now, now + 9u * ms, 4u * ms);
+    TEST_EXPECT_EQ(p.target, now + 4u * ms, "the re-poll comes first if it is nearer");
+    TEST_EXPECT_EQ(idle_sleep_plan(&coarse, now, 0, 4u * ms).target, now + 4u * ms, "no deadline, no haste");
+    TEST_EXPECT_EQ(idle_sleep_plan(&coarse, now, now - ms, 4u * ms).target, now - ms, "what is past is due");
+
+    struct idle_sleep s = {0};
+    idle_sleep_ended(&s, 4u * ms, ms);
+    TEST_EXPECT_EQ(s.coarse, 0u, "a quarter of the sleep is no sign of a coarse timer");
+    idle_sleep_ended(&s, ms, ms);
+    TEST_EXPECT_EQ(s.coarse, 0u, "and a short sleep is none of anything");
+    idle_sleep_ended(&s, 4u * ms, 2u * ms);
+    TEST_EXPECT_EQ(s.coarse, TICKLESS_IDLE_DOUBTS, "one sleep that ends late by half tells");
+    for (unsigned i = 1; i <= TICKLESS_IDLE_DOUBTS; i++) {
+        idle_sleep_ended(&s, 128u * ms, 0);
+        TEST_EXPECT_EQ(s.coarse, TICKLESS_IDLE_DOUBTS - i, "each that ends in time takes of the doubt");
+    }
+    const u64 late = timer_ns_to_counter(SCHED_LATE_NS);
+    idle_sleep_ended(&s, 128u * ms, late);
+    TEST_EXPECT_EQ(s.coarse, 0u, "a long sleep may end 2 ms late");
+    idle_sleep_ended(&s, 128u * ms, late + 1u);
+    TEST_EXPECT_EQ(s.coarse, TICKLESS_IDLE_DOUBTS, "and no later, or it tells");
+}
+
+// tickless.a_doubt_ends -- a CPU whose timer is exact was held once, and has one sleeper with that period
+// from then on. Asking for less makes its sleeps shorter than those that raise a doubt.
+void test_tickless_a_doubt_ends(void) {
+    const u64 now = 1ull << 40, far = timer_ns_to_counter(1000000000ull);
+    const u64 period[] = { 300, 500, 600, 760, 800, 1000, 1500, 2000, 2500, 2900, 4000, 9000, 20000, 60000, 300000 };
+    for (unsigned i = 0; i < sizeof(period) / sizeof(period[0]); i++) {
+        struct idle_sleep s = { .coarse = TICKLESS_IDLE_DOUBTS };
+        unsigned most_wakes = 0;
+        for (unsigned r = 0; r < TICKLESS_IDLE_DOUBTS; r++) {
+            unsigned wakes = 0;
+            for (u64 left = timer_ns_to_counter(period[i] * 1000u); left; wakes++) {
+                const u64 asked = idle_sleep_plan(&s, now, now + left, far).target - now;
+                TEST_ASSERT(asked != 0 && asked <= left && wakes < 9u, "each sleep brings the deadline nearer");
+                idle_sleep_ended(&s, asked, 0);
+                left -= asked;
+            }
+            if (wakes > most_wakes) most_wakes = wakes;
+        }
+        TEST_ASSERT(most_wakes <= 5u, "a doubt costs four wakes more at a deadline, at most");
+        if (period[i] >= 500u) TEST_EXPECT_EQ(s.coarse, 0u, "a CPU with short sleeps alone is in doubt for good");
+        else TEST_EXPECT_EQ(most_wakes, 1u, "and where it stays it costs nothing");
+    }
+}
+
+// This CPU's own idle, while its one thread sleeps: 4, 8 and 16 ms fit into 40, so it goes
+// three steps down. Another thread that runs here in between takes one back, and then the
+// next round has it, as on a coarse timer, where only two fit. With a thread each millisecond
+// it comes back up.
+void test_tickless_idle_cpu_sleeps_longer(void) {
+    struct Rendez r = RENDEZ_INIT;
+    struct Thread *me = current_thread();
+    const bool pinned = me->cpu_pinned;
+    const unsigned cpu = smp_cpu_idx_self();
+    me->cpu_pinned = true;              // with the gate up a wake may go to another CPU
+    unsigned deepest = 0;
+    sched_set_notify_enabled(true);     // the test phase parks with the tick on
+    for (u64 t0 = timer_now_ns(); deepest < 3u && timer_now_ns() - t0 < 2000000000ull; ) {
+        (void)tsleep(&r, tsl_cond_false, NULL, timer_now_ns() + 40000000ull);
+        const unsigned d = sched_test_idle_depth(cpu);
+        if (d > deepest) deepest = d;
+    }
+    unsigned visits = 0;
+    for (; sched_test_idle_depth(cpu) != 0 && visits < 64u; visits++)
+        (void)tsleep(&r, tsl_cond_false, NULL, timer_now_ns() + 1000000ull);
+    const unsigned at_last = sched_test_idle_depth(cpu);
+    sched_set_notify_enabled(false);
+    me->cpu_pinned = pinned;
+    TEST_EXPECT_EQ(smp_cpu_idx_self(), cpu, "premise: the thread stayed");
+    TEST_ASSERT(deepest >= 3u, "an idle CPU sleeps longer each time");
+    TEST_EXPECT_EQ(at_last, 0u, "and one that threads visit is back at the shortest");
+}
+
+// A reader on another CPU sees the park that is under way: in the test phase a secondary
+// has no tick and lies in one for as long as nobody wakes it.
+void test_tickless_idle_time_of_a_park(void) {
+    const u64 at_start = 2ull * 70u - 2ull * 1000u + 1u;   // 70 ns so far, parked at 1000
+    TEST_EXPECT_EQ(idle_clock_at(2u * 70u, 5000u), 70u, "awake, the clock does not count");
+    TEST_EXPECT_EQ(idle_clock_at(at_start, 1000u), 70u, "a park begins with what there was");
+    TEST_EXPECT_EQ(idle_clock_at(at_start, 1030u), 100u, "and goes on with the clock");
+    TEST_EXPECT_EQ(idle_clock_at(at_start - 1u + 2u * 1030u, 9000u), 100u, "until its end");
+    if (smp_cpu_count() < 2u) return;
+
+    unsigned good = 0;
+    for (unsigned i = 0; i < 400u && good < 8u; i++) {
+        const u64 switches = sched_cpu_ctxt(1), a = sched_cpu_idle_ns(1), t0 = timer_now_ns();
+        const bool parked = sched_idle_in_wfi(1);
+        while (timer_now_ns() - t0 < 2000000ull) { }
+        const u64 b = sched_cpu_idle_ns(1);
+        TEST_ASSERT(b >= a, "what was told is never taken back");
+        if (parked && sched_idle_in_wfi(1) && sched_cpu_ctxt(1) == switches)
+            good = b - a >= 1000000ull ? good + 1u : 0u;
+    }
+    TEST_EXPECT_EQ(good, 8u, "the time of a CPU that lies in a park goes on");
 }
 
 // The runner's claim on this suite's slot: a consumer a failed test left is

@@ -11,7 +11,7 @@ cfgs:
   - "sched_rebalance_buggy_pinned.cfg -- the kick fires on pinned work alone: a peer woken for nothing"
 gate: "any change to the busy-side overload kick, the surplus predicate it fires on (or the head pre-check under it), or the idle park's newidle pull"
 created: 2026-08-01
-updated: 2026-12-14
+updated: 2026-12-31
 ---
 ## Abstraction
 
@@ -61,6 +61,8 @@ concurrency bug; the first is a design gap. Distinguishing them is what
 the model is for. `buggy_pinned` is the third cfg and loses nothing: it
 restores the band-head predicate, which counted a pinned head, and the
 kick fires for nothing -- an IPI and a wake-and-repark every busy tick.
+That a kick passes over a CPU which was called before is not here: [[spec-sched-call]]; nor that
+one which was kicked may not come: [[spec-sched-deaf]].
 
 ## Impl correspondence
 

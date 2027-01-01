@@ -114,6 +114,32 @@ void test_thread_park_terminal(volatile bool *exited) {
     test_park_terminal(exited);
 }
 
+static const volatile u32 *volatile g_stop_until;
+static unsigned                     g_stop_cpu;
+static u32                          g_stops, g_stops_in_vain;
+
+static bool stop_at_call(u32 cpus, u32 sgi_intid) {
+    bool sent = gic_send_ipis(cpus, sgi_intid);
+    const volatile u32 *until = g_stop_until;
+    if (!until || smp_cpu_idx_self() != g_stop_cpu) return sent;
+    g_stops++;
+    struct test_limit l = test_limit(2ull * 1000 * 1000 * 1000);
+    while (!__atomic_load_n(until, __ATOMIC_ACQUIRE) && test_limit_left(&l)) { }
+    g_stops_in_vain += !__atomic_load_n(until, __ATOMIC_ACQUIRE);
+    return sent;
+}
+
+void test_stop_at_calls(const volatile u32 *until) {
+    if (until) {
+        g_stop_cpu = smp_cpu_idx_self();
+        g_stops = g_stops_in_vain = 0;
+    }
+    g_stop_until = until;
+    (void)sched_sender_for_test(until ? stop_at_call : NULL);
+}
+
+u32 test_stops(bool in_vain) { return in_vain ? g_stops_in_vain : g_stops; }
+
 bool test_proc_holds_tid(struct Proc *p, int tid) {
     bool held = false;
     irq_state_t s = proc_threads_lock(p);
@@ -1397,6 +1423,62 @@ struct test_case g_tests[] = {
                                        test_sched_notify_disabled_no_ipi,  false, NULL },
     { "scheduler.idle_park_steals_before_parking",
                                        test_sched_idle_park_steals_before_parking, false, NULL },
+    { "scheduler.a_deaf_peer_keeps_no_kick",
+                                       test_sched_a_deaf_peer_keeps_no_kick, false, NULL },
+    { "scheduler.a_deaf_peers_thread_is_fetched",
+                                       test_sched_a_deaf_peers_thread_is_fetched, false, NULL },
+    { "scheduler.a_deaf_peers_backlog_is_fetched",
+                                       test_sched_a_deaf_peers_backlog_is_fetched, false, NULL },
+    { "scheduler.nobody_comes_for_a_deaf_peers_own",
+                                       test_sched_nobody_comes_for_a_deaf_peers_own, false, NULL },
+    { "scheduler.a_busy_cpu_takes_a_deaf_peers_thread",
+                                       test_sched_a_busy_cpu_takes_a_deaf_peers_thread, false, NULL },
+    { "scheduler.a_busy_cpu_takes_it_when_nobody_comes",
+                                       test_sched_a_busy_cpu_takes_it_when_nobody_comes, false, NULL },
+    { "scheduler.the_idle_are_told_before_a_queue_is_taken",
+                                       test_sched_the_idle_are_told_before_a_queue_is_taken, false, NULL },
+    { "scheduler.a_second_late_queue_costs_one_look_more",
+                                       test_sched_a_second_late_queue_costs_one_look_more, false, NULL },
+    { "scheduler.one_that_has_been_by_is_told_again",
+                                       test_sched_one_that_has_been_by_is_told_again, false, NULL },
+    { "scheduler.a_held_lock_costs_a_look_alone",
+                                       test_sched_a_held_lock_costs_a_look_alone, false, NULL },
+    { "scheduler.a_pause_costs_no_look",
+                                       test_sched_a_pause_costs_no_look, false, NULL },
+    { "scheduler.one_that_was_called_just_now_is_waited_for",
+                                       test_sched_one_that_was_called_just_now_is_waited_for, false, NULL },
+    { "scheduler.a_called_cpu_gets_nothing_more",
+                                       test_sched_a_called_cpu_gets_nothing_more, false, NULL },
+    { "scheduler.a_late_cpu_takes_nothing_back",
+                                       test_sched_a_late_cpu_takes_nothing_back, false, NULL },
+    { "scheduler.a_cpu_that_comes_is_seen_to",
+                                       test_sched_a_cpu_that_comes_is_seen_to, false, NULL },
+    { "scheduler.a_long_past_deadline_is_anybodys",
+                                       test_sched_a_long_past_deadline_is_anybodys, false, NULL },
+    { "scheduler.a_busy_cpu_serves_a_long_past_deadline",
+                                       test_sched_a_busy_cpu_serves_a_long_past_deadline, false, NULL },
+    { "scheduler.an_idle_cpu_serves_a_long_past_deadline",
+                                       test_sched_an_idle_cpu_serves_a_long_past_deadline, false, NULL },
+    { "scheduler.a_called_idle_cpu_serves_a_long_past_deadline",
+                                       test_sched_a_called_idle_cpu_serves_a_long_past_deadline, false, NULL },
+    { "scheduler.no_sleeper_goes_to_a_cpu_that_is_late",
+                                       test_sched_no_sleeper_goes_to_a_cpu_that_is_late, false, NULL },
+    { "scheduler.a_cpu_whose_deadline_was_served_came_late",
+                                       test_sched_a_cpu_whose_deadline_was_served_came_late, false, NULL },
+    { "scheduler.a_look_in_time_keeps_when_a_cpu_came_late",
+                                       test_sched_a_look_in_time_keeps_when_a_cpu_came_late, false, NULL },
+    { "scheduler.a_long_sleep_may_end_later",
+                                       test_sched_a_long_sleep_may_end_later, false, NULL },
+    { "scheduler.a_tick_has_no_timer_to_allow_for",
+                                       test_sched_a_tick_has_no_timer_to_allow_for, false, NULL },
+    { "scheduler.a_waker_stopped_at_its_call_holds_up_nobody",
+                                       test_sched_a_waker_stopped_at_its_call_holds_up_nobody, false, NULL },
+    { "scheduler.a_handler_calls_under_an_interrupted_lock",
+                                       test_sched_a_handler_calls_under_an_interrupted_lock, false, NULL },
+    { "scheduler.who_waits_calls_first",       test_sched_who_waits_calls_first,           false, NULL },
+    { "scheduler.calls_owed_together_are_one", test_sched_calls_owed_together_are_one,     false, NULL },
+    { "scheduler.a_late_cpu_takes_a_busy_peers_backlog",
+                                       test_sched_a_late_cpu_takes_a_busy_peers_backlog, false, NULL },
     { "scheduler.capacity_normalize_synthetic_dtb",
                                        test_sched_capacity_normalize_synthetic_dtb, false, NULL },
     { "scheduler.place_by_capacity_synthetic_dtb",
@@ -1559,7 +1641,32 @@ struct test_case g_tests[] = {
     { "timerbase.ender_wakes_a_stranded_consumer",
                                        test_timerbase_ender_wakes_a_stranded_consumer,
                                                                            false, NULL },
+    { "timerbase.a_cpu_at_rest_runs_what_it_wakes",
+                                       test_timerbase_a_cpu_at_rest_runs_what_it_wakes,
+                                                                           false, NULL },
+    { "timerbase.a_small_cpu_at_rest_runs_it_too",
+                                       test_timerbase_a_small_cpu_at_rest_runs_it_too,
+                                                                           false, NULL },
+    { "timerbase.a_cpu_whose_timer_is_coarse_keeps_what_it_wakes",
+                                       test_timerbase_a_cpu_whose_timer_is_coarse_keeps_what_it_wakes, false, NULL },
+    { "timerbase.a_cpu_learns_that_its_timer_is_coarse",
+                                       test_timerbase_a_cpu_learns_that_its_timer_is_coarse, false, NULL },
+    { "timerbase.two_that_wake_at_once_run_at_once",
+                                       test_timerbase_two_that_wake_at_once_run_at_once,
+                                                                           false, NULL },
+    { "timerbase.a_cpu_that_comes_late_gives_its_thread_away",
+                                       test_timerbase_a_cpu_that_comes_late_gives_its_thread_away,
+                                                                           false, NULL },
+    { "timerbase.a_cpu_that_came_late_keeps_what_it_wakes_in_time",
+                                       test_timerbase_a_cpu_that_came_late_keeps_what_it_wakes_in_time,
+                                                                           false, NULL },
     { "tickless.target_cnt",           test_tickless_target_cnt,           false, NULL },
+    { "tickless.idle_depth",           test_tickless_idle_depth,           false, NULL },
+    { "tickless.coarse_timer",         test_tickless_coarse_timer,         false, NULL },
+    { "tickless.a_doubt_ends",         test_tickless_a_doubt_ends,         false, NULL },
+    { "tickless.idle_cpu_sleeps_longer",
+                                       test_tickless_idle_cpu_sleeps_longer, false, NULL },
+    { "tickless.idle_time_of_a_park",  test_tickless_idle_time_of_a_park,  false, NULL },
     { "smp.bringup_smoke",             test_smp_bringup_smoke,             false, NULL },
     { "smp.exception_stack_smoke",     test_smp_exception_stack_smoke,     false, NULL },
     { "smp.per_cpu_idle_smoke",        test_smp_per_cpu_idle_smoke,        false, NULL },
@@ -2565,6 +2672,7 @@ struct test_case g_tests[] = {
     { "torpor.key_is_the_address_space",       test_torpor_key_is_the_address_space,       false, NULL },
     { "torpor.wake_counts_only_a_sleeper",     test_torpor_wake_counts_only_a_sleeper,     false, NULL },
     { "torpor.record_outlives_the_wake",       test_torpor_record_outlives_the_wake,       false, NULL },
+    { "torpor.a_waker_stopped_at_its_call",    test_torpor_a_waker_stopped_at_its_call,    false, NULL },
     { "torpor.mark_takes_the_rendez_lock",     test_torpor_mark_takes_the_rendez_lock, false, NULL },
     { "torpor.word_replaced_under_the_wait",   test_torpor_word_replaced_under_the_wait,   false, NULL },
     { "torpor.key_is_the_shared_memory",                      test_torpor_key_is_the_shared_memory,              false, NULL },
@@ -5406,6 +5514,7 @@ struct test_case g_tests[] = {
     { "sys_prw.a_short_answer_goes_on",                 test_sys_prw_a_short_answer_goes_on,                 false, NULL },
     { "sys_prw.a_long_call_gives_way",                  test_sys_prw_a_long_call_gives_way,                  false, NULL },
     { "sys_prw.a_long_call_parks_for_a_stop",           test_sys_prw_a_long_call_parks_for_a_stop,           false, NULL },
+    { "sys_prw.a_long_write_is_staged_once",            test_sys_prw_a_long_write_is_staged_once,            false, NULL },
     { "sys_pipe.dup_spoor_handle_acquires_ref",        test_sys_pipe_dup_spoor_handle_acquires_ref,        false, NULL },
     { "sys_pipe.full_table_publishes_nothing",         test_sys_pipe_full_table_publishes_nothing,         false, NULL },
     { "sys_pipe.ring_comes_out_of_the_pool",          test_sys_pipe_ring_comes_out_of_the_pool,          false, NULL },
@@ -5930,8 +6039,9 @@ static bool boot_thread_moved;
 
 void test_fail(const char *msg) {
     if (current_test) {
+        // The first is the cause: a helper that fails returns to a test that goes on.
+        if (!current_test->failed) current_test->fail_msg = msg;
         current_test->failed = true;
-        current_test->fail_msg = msg;
     }
     // Dump the all-CPU runnable set on ANY test failure, so a scheduler-
     // quiescence assertion (sched_runnable_count()==0) self-documents which
@@ -5948,16 +6058,22 @@ void test_soft_warn(const char *msg) {
 }
 
 // fail_msg is a borrowed pointer the runner prints as soon as the test
-// returns, so one buffer serves every composed failure. A skip line is
+// returns, and the first failure's is the one (test_fail): a later one is
+// composed beside it. A skip line is
 // composed whole and emitted by one uart_puts, so this CPU's own output cannot
 // split it; uart_puts takes no console lock, so a peer CPU printing at that
 // instant still can, and tools/test.sh's tally reconcile turns a torn line into
 // a red, never a pass. It has a buffer of its own.
-static char g_composed_fail_msg[160];
+static char g_composed_fail_msg[2][160];
 static char g_skip_line[160];
 static bool g_test_skipped;     // the running test's configuration lacks what it needs
 
 struct composer { char *buf; u32 cap, len; };
+
+static struct composer failure(void) {
+    struct composer c = { g_composed_fail_msg[current_test && current_test->failed], sizeof(g_composed_fail_msg[0]), 0 };
+    return c;
+}
 
 static void compose(struct composer *c, const char *s) {
     while (s && *s && c->len + 1 < c->cap) c->buf[c->len++] = *s++;
@@ -6010,10 +6126,10 @@ int test_image_lookup(const char *path, const char *key, const void **blob, size
     const void *key_blob = NULL;
     size_t key_size = 0;
     if (devramfs_lookup(key, &key_blob, &key_size) == 0) {
-        struct composer c = { g_composed_fail_msg, sizeof(g_composed_fail_msg), 0 };
+        struct composer c = failure();
         compose(&c, "an image that carries /"); compose(&c, key);
         compose(&c, " carries /"); compose(&c, path);
-        test_fail(g_composed_fail_msg);
+        test_fail(c.buf);
         return -1;
     }
     skip_with("/", path, " not in ramfs, and neither is /", key);
@@ -6186,18 +6302,18 @@ static void test_harness_scratch_held_while_a_child_may_read(void) {
 
 bool test_requires(bool present, const char *token, u32 nth, bool exact, const char *absent) {
     u32 declared = dtb_bootargs_count(token);
-    struct composer c = { g_composed_fail_msg, sizeof(g_composed_fail_msg), 0 };
+    struct composer c = failure();
     if (present) {
         if (!exact || declared > nth) return true;
         compose(&c, token); compose_instances(&c, nth);
         compose(&c, " is attached, but the launcher did not declare it");
-        test_fail(g_composed_fail_msg);
+        test_fail(c.buf);
         return false;
     }
     if (declared > nth) {
         compose(&c, "the launcher declared "); compose(&c, token); compose_instances(&c, nth);
         compose(&c, " but "); compose(&c, absent);
-        test_fail(g_composed_fail_msg);
+        test_fail(c.buf);
         return false;
     }
     char instances[16];
@@ -6212,10 +6328,10 @@ bool test_on_virt(void) { return dtb_has_compat("linux,dummy-virt"); }
 bool test_board_has(bool present, const char *what) {
     if (present) return true;
     if (test_on_virt()) {
-        struct composer c = { g_composed_fail_msg, sizeof(g_composed_fail_msg), 0 };
+        struct composer c = failure();
         compose(&c, "QEMU's virt machine has "); compose(&c, what);
         compose(&c, ", and this boot found none");
-        test_fail(g_composed_fail_msg);
+        test_fail(c.buf);
     } else {
         skip_with(what, ": this board has none", NULL, NULL);
     }
@@ -7105,6 +7221,12 @@ void test_run_all(void) {
             uart_puts("DEVSRV-POLL-HOOK ");
             if (!current_test->failed)
                 test_fail("test left the devsrv poll hook set (see DEVSRV-POLL-HOOK)");
+        }
+
+        if (sched_sender_for_test(NULL)) {
+            uart_puts("CALL-HOOK ");
+            if (!current_test->failed)
+                test_fail("test left its own sender of a CPU's calls (see CALL-HOOK)");
         }
 
         if (torpor_test_release_hooks()) {

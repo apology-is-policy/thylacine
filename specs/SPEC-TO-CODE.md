@@ -31,12 +31,14 @@ Liveness: TLC-clean at `Threads = {t1, t2}, CPUs = {c1}, MaxIPIs = 1` — 23 dis
 | `scheduler.cfg`              | safety-only             | `Invariants`          | clean (3T × 2C) | 15840 |
 | `scheduler_liveness.cfg`     | Spec_Live + SF          | `Invariants` + `LatencyBound` | clean (2T × 1C) | 23 |
 | `scheduler_liveness_wfi.cfg` (P3-G; P4-Ic6-cfg) | Spec_Live_Wfi + SF on WFI path | `Invariants` + `LatencyBound` | clean (1T × 2C) | 1008 |
+| `scheduler_liveness_busy.cfg` (S29-831) | Spec_Live_Busy, one CPU busy for good | `Invariants` + `LatencyBound` | clean (2T × 2C) | 102 |
 | `scheduler_liveness_hwake.cfg` (P4-Ic6-spec) | Spec_Live_Hwake + SF on Wake | `Invariants` + `LatencyBound` + `HardwareWakeProgress` | clean (2T × 1C) | 23 |
 | `scheduler_buggy.cfg`        | `BUGGY = TRUE`          | `NoMissedWakeup`     | violation (depth 6) | 101 |
 | `scheduler_buggy_steal.cfg`  | `BUGGY_STEAL = TRUE`    | `NoDoubleEnqueue`    | violation (depth 4) | 40 |
 | `scheduler_buggy_ipi.cfg`    | `BUGGY_IPI_ORDER = TRUE`| `IPIOrdering`        | violation (depth 6) | 442 |
 | `scheduler_buggy_starve.cfg` | Spec (no fairness)      | `LatencyBound`       | stuttering (depth 3) | 23 |
 | `scheduler_buggy_wfi.cfg` (P3-G) | Spec_Live (no WFI fairness) | `LatencyBound` | stuttering (depth ~16) | 3888 |
+| `scheduler_buggy_busy.cfg` (S29-831) | Spec_Live_Busy_Untold (no peer is told) | `LatencyBound` | violation | 14 |
 | `scheduler_buggy_hwake.cfg` (P4-Ic6-spec) | Spec_Live (no SF on Wake) | `HardwareWakeProgress` | stuttering (depth 4) | 23 |
 
 | Spec action | Source location | Notes |
@@ -47,7 +49,7 @@ Liveness: TLC-clean at `Threads = {t1, t2}, CPUs = {c1}, MaxIPIs = 1` — 23 dis
 | `Wake(t)` | (deferred — generic non-cond wake) | At P2-Bb, all wakes go through wakeup(r) → ready(t). Generic Wake(t) lands when notes / signals at Phase 5. |
 | `Resume(cpu)` | implicit in `kernel/sched.c::pick_next` + `per_cpu_main` idle loop | Idle CPU pick-up. P2-Cdc: secondaries' `for(;;){sched(); wfi;}` loop is the explicit Resume — sched() picks any runnable thread from the per-CPU run tree (pick_next) or steals from a peer (try_steal), then runs. WFI returns on IPI_RESCHED (or any architectural event) and the loop body re-enters sched(). |
 | `WaitOnCond(cpu)` | `kernel/sched.c::sleep(r, cond, arg)` | **The atomic protocol.** Under `r->lock`: `cond(arg)` check; if FALSE, `r->waiter = current` + `current->state = THREAD_SLEEPING` + `current->rendez_blocked_on = r`; drop spinlock; `sched()` (which sees state SLEEPING, leaves prev out of run tree). Resume reacquires `r->lock` and re-checks. P2-Cf adds the on_cpu spin in wakeup() to close the SMP wait/wake race; the spec abstracts this via atomic actions (no half-saved intermediate state). |
-| `WakeAll` | `kernel/sched.c::wakeup(r)` | **The atomic publish.** Under `r->lock`: clear `r->waiter`, `current->rendez_blocked_on = NULL`, transition `THREAD_SLEEPING → THREAD_RUNNABLE`, `ready(t)`. Producer must have set cond TRUE before calling (or rely on wakeup's lock acquisition for the happens-before edge). Single-waiter version of multi-waiter spec. P2-Cf: wakeup() spin-waits on waiter's `on_cpu` flag before transitioning state — closes the SMP race where a peer could pick a half-saved ctx mid-`cpu_switch_context`. The spin is impl-level enforcement of the spec's atomic action. |
+| `WakeAll` | `kernel/sched.c::wakeup(r)` | **The atomic publish.** Under `r->lock`: clear `r->waiter`, transition `THREAD_SLEEPING → THREAD_RUNNABLE`. Behind it, with IRQs masked, `ready(t)`: in between the thread is in no queue and no other CPU can find it, so the two are one step here. Producer must have set cond TRUE before calling (or rely on wakeup's lock acquisition for the happens-before edge). Single-waiter version of multi-waiter spec. P2-Cf: wakeup() spin-waits on waiter's `on_cpu` flag before transitioning state — closes the SMP race where a peer could pick a half-saved ctx mid-`cpu_switch_context`. The spin is impl-level enforcement of the spec's atomic action. |
 | `BuggyCheck(cpu)` | (none — bug class statically prevented) | The bug requires splitting cond check from sleep transition; in `sleep()` both happen inside one `while (!cond)` body under `r->lock`. |
 | `BuggySleep(cpu)` | (none) | Same as above. |
 | **`Steal(stealer, victim)`** *(P2-Cg)* | `kernel/sched.c::try_steal` | **Cross-CPU work-stealing.** Stealer holds its own `cs->lock`; calls `spin_trylock` on each peer's `cs->lock` in turn. On success, walks bands top-down, picks first non-empty band's thread, calls `unlink(peer, stolen)`, releases peer's lock. The key moves with the thread. Atomic at the spec level; the impl's two-lock window is observably indistinguishable from a single atomic step because no other CPU can read victim's tree mid-unlink (peer's spin_trylock fails). Spec omits vd_t (deferred). |
@@ -103,7 +105,7 @@ Liveness: TLC-clean at `Threads = {t1, t2}, CPUs = {c1}, MaxIPIs = 1` — 23 dis
 
 - **`wfi: [CPUs -> BOOLEAN]`** variable added: TRUE while CPU is halted in WFI awaiting IPI. Maps to `kernel/sched.c::struct CpuSched::idle_in_wfi`.
 - **`EnterWFI(cpu)`** action: pre `current[cpu]=NULL ∧ runq[cpu]={} ∧ ~wfi[cpu] ∧ Cardinality(CPUs)>1`. Effect: `wfi[cpu]=TRUE`. Maps to `kernel/smp.c::per_cpu_main`'s set-and-WFI sequence in the idle loop.
-- **`NotifyWFIPeer(src, dst)`** action: pre `wfi[dst] ∧ ∃c: runq[c]≠{}`. Sends IPI; structurally identical to `IPI_Send` with stronger precondition. Maps to `kernel/sched.c::sched_notify_idle_peer` called from `ready()`.
+- **`NotifyWFIPeer(src, dst)`** action: pre `wfi[dst] ∧ ∃c: runq[c]≠{} ∧ ¬TakesItself(c)` (2026-12-31, S29-831: no peer is told of the one thread of an awake CPU that runs none; `kernel/sched.c::cpu_rests`). In `scheduler_liveness_wfi.cfg`, with one thread, it is never enabled since then; `scheduler_liveness_busy.cfg` (2T × 2C, the waking CPU busy for good) is the clean run that needs it, and `scheduler_buggy_busy.cfg`, where nobody is told, violates LatencyBound. Sends IPI; structurally identical to `IPI_Send` with stronger precondition. Maps to `kernel/sched.c::sched_notify_idle_peer` called from `ready()`.
 - **`Resume(cpu)`** + **`Steal(stealer, victim)`** preconditions extended with `~wfi`. The impl-side analogue: a CPU in WFI is halted; can't run `sched()` and can't `try_steal` until IPI wakes it.
 - **`IPI_Deliver(src, dst)`** + **`BuggyIPI_Deliver`**: also clear `wfi[dst]=FALSE`. Models the GIC SGI delivery exiting WFI on the dst CPU.
 - **`Liveness_Wfi`**: extends `Liveness` with `\A pair : SF_vars(NotifyWFIPeer(pair[1],pair[2])) ∧ \A pair : SF_vars(IPI_Deliver(pair[1],pair[2]))`. Strong fairness on both clauses ensures a WFI'd CPU never indefinitely starves a runnable thread.
@@ -1002,10 +1004,10 @@ path), `BUGGY_OWNER_KEEPS`, `BUGGY_CLEAR_FIRST`, `BUGGY_UNLINK_EARLY`,
 | `tsleep.cfg`                     | all FALSE, `HAS_DEADLINE`  | `Invariants` | clean (depth 15) | 106 |
 | `tsleep_nodeadline.cfg`          | `HAS_DEADLINE=FALSE`       | `Invariants` | clean (depth 12) | 24 |
 | `tsleep_liveness.cfg`            | all FALSE, `Spec_Live`     | `Invariants` + `TsleepTerminates` | clean | 73 |
-| `tsleep_buggy_owner_keeps.cfg`   | `BUGGY_OWNER_KEEPS`        | `NoStaleTimerEntry` | violation (4 states) | 20 |
+| `tsleep_buggy_owner_keeps.cfg`   | `BUGGY_OWNER_KEEPS`        | `NoStaleTimerEntry` | violation (4 states) | 19 |
 | `tsleep_buggy_clear_first.cfg`   | `BUGGY_CLEAR_FIRST`        | `TimerEntryHasRendez` | violation (4 states) | 21 |
-| `tsleep_buggy_unlink_early.cfg`  | `BUGGY_UNLINK_EARLY`       | `RendezOutlivesTick` | violation (7 states) | 45 |
-| `tsleep_buggy_double_wake.cfg`   | `BUGGY_TIMEOUT_STALE`      | `NoDoubleWake` | violation (7 states) | 39 |
+| `tsleep_buggy_unlink_early.cfg`  | `BUGGY_UNLINK_EARLY`       | `RendezOutlivesTick` | violation (7 states) | 52 |
+| `tsleep_buggy_double_wake.cfg`   | `BUGGY_TIMEOUT_STALE`      | `NoDoubleWake` | violation (7 states) | 41 |
 | `tsleep_buggy_recheck_order.cfg` | `BUGGY_RECHECK_ORDER`      | `TimeoutSound` | violation (4 states) | 36 |
 | `tsleep_buggy_wedge.cfg`         | `HAS_DEADLINE=FALSE`, `Spec_Live` | `TsleepTerminates` | violation (stutter) | 17 |
 
@@ -1014,16 +1016,17 @@ Spec action ↔ impl mapping:
 | Spec action | Source location | Notes |
 |---|---|---|
 | `Commit` | `kernel/sched.c::tsleep_common()` loop body | The cond-first-then-deadline evaluation + the enqueue (`timer_base_link` + `r->waiter` + `SLEEPING`). Both first entry and every resume. Under `r->lock`, so not while the tick holds it. |
-| `Wakeup` | `kernel/sched.c::wakeup()` → `wake_rendez_waiter(…, false)` | `r->lock` alone. The entry stays; `pc` goes to `woken`. |
-| `TickPick` | `kernel/sched.c::timerwait_tick()` | Under the base's lock: the first expired entry not `on_cpu`, and its `rendez_blocked_on`. The model has no `on_cpu`: it may pick any expired entry, a superset. |
-| `TickLock` | `kernel/sched.c::timerwait_tick()` | Takes `r->lock`, then `timer_base_unlink`. |
-| `TickFire` | `kernel/sched.c::timerwait_tick()` → `wake_rendez_waiter(…, true)` | The `state==SLEEPING && r->waiter==t` re-check, the wake on a hit, both locks dropped. On a stale entry, nothing. |
+| `Wakeup` | `kernel/sched.c::wakeup()` → `wake_rendez_waiter(…, false)` | `r->lock` alone. The entry stays; `pc` goes to `woken`. `ready()` comes behind the lock: `woken` lasts as long as it likes. |
+| `TickPick` | `kernel/sched.c::timer_base_expire()` | Under the base's lock: the first expired entry not `on_cpu`, and its `rendez_blocked_on`. The model has no `on_cpu`: it may pick any expired entry, a superset. |
+| `TickLock` | `kernel/sched.c::timer_base_expire()` | Takes `r->lock`, then `timer_base_unlink`, and drops the base's lock. In `"rlock"` the model holds nothing of the base either: with the mark clear, `OwnerLeave` runs. |
+| `TickLetGo` | `kernel/sched.c::timer_base_expire()`, not its `own` base | Another CPU than the base's own finds `r->lock` held: the entry stays, for a later look. |
+| `TickFire` | `kernel/sched.c::timer_base_expire()` → `wake_rendez_waiter(…, true)` | The `state==SLEEPING && r->waiter==t` re-check, the wake on a hit, under `r->lock` alone, which is dropped then, before `ready()`. On a stale entry, nothing. |
 | `OwnerLeave` | `kernel/sched.c::tsleep_common()` resume path | `timer_base_leave`, then the clear of `rendez_blocked_on`. A set mark takes the base's lock, so a tick holding it blocks this; a clear mark takes no lock. |
 | `SetCond` / `AdvanceTime` | the producer's cond mutation / the monotonic counter | Environment actions — not kernel code. |
 | `BUGGY_OWNER_KEEPS` | (none — every way out of `tsleep_common` is off the base, and an extinction at the exit says so) | |
 | `BUGGY_CLEAR_FIRST` | (none — `timer_base_leave` precedes the clear) | The tick extincts on a linked entry with no rendez. |
-| `BUGGY_UNLINK_EARLY` | (none — `timerwait_tick` unlinks under `r->lock`) | The mark-clear path skips the base's lock, and `r->lock` is what stops it leaving. |
-| `BUGGY_TIMEOUT_STALE` | (none — `timerwait_tick` re-checks `state==SLEEPING && r->waiter==t`) | The tick re-validates before waking. |
+| `BUGGY_UNLINK_EARLY` | (none — `timer_base_expire` unlinks under `r->lock`) | The mark-clear path skips the base's lock, and `r->lock` is what stops it leaving. |
+| `BUGGY_TIMEOUT_STALE` | (none — `timer_base_expire` re-checks `state==SLEEPING && r->waiter==t`) | The tick re-validates before waking. |
 | `BUGGY_RECHECK_ORDER` | (none — `tsleep`'s loop checks `cond` before the timeout) | cond-first is success precedence. |
 
 Spec invariant ↔ impl enforcement:
@@ -1040,15 +1043,19 @@ Spec invariant ↔ impl enforcement:
 
 The spec's `Expired == HAS_DEADLINE /\ (timedout_flag \/ deadline_passed)`
 lumps **two** impl mechanisms that `Commit` consults: `t->sleep_timedout`
-(set by `timerwait_tick`, `TickFire`) and the synchronous
+(set by `timer_base_expire`, `TickFire`) and the synchronous
 `timer_get_counter() >= deadline_cnt` read in `tsleep`'s loop (the entry
 / spurious-resume path — no dedicated spec action; modeled implicitly by
 `AdvanceTime` + `Commit`). Both yield `TIMEDOUT` only with `cond` false,
 so `TimeoutSound` covers both.
 
-Below the model's resolution, and argued in the code: `timerwait_tick` wakes
-one thread per acquisition of the base's lock; each base has its own lock
-and its own tick; and a secondary with no armed tick links on cpu0's base.
+The tick is any CPU's: `timerwait_tick` for the base of its own CPU, and
+`serve_late_peers` for one whose CPU let a deadline pass by over 2 ms.
+Which one it is changes no step but `TickLetGo`.
+
+Below the model's resolution, and argued in the code: `timer_base_expire` wakes
+one thread per acquisition of the base's lock; each base has its own lock;
+and a secondary with no armed tick links on cpu0's base.
 Per-thread processing composes, so a one-sleeper model covers each.
 
 cfgs run with `-deadlock`; `tsleep.tla`'s `Done` self-loop keeps a
@@ -1422,7 +1429,7 @@ Replaces the `futex.tla` the 2026-05-23 suspension dropped; the overhaul's plan 
 | `Stop`, `Resume` | `proc_stop_wake_sleepers_locked`'s rendez wake and the stop detour: on no rendez, still linked |
 | `Unlink`, `Leave` | the bucket lock's second hold in WAIT, then the wait for `wake_held` |
 | `WakeMark` | `sys_torpor_wake_for_proc`'s walk with `torpor_mark_awoken` |
-| `WakeUnlock`, `WakeDeliver` | the lock's release, then `wakeup` and the clear of `wake_held` |
+| `WakeUnlock`, `WakeDeliver` | the lock's release, then `wakeup` and the clear of `wake_held`; the interrupts of the batch go out behind the last clear |
 | `NoUseAfterFree` | `wake_held`; a record's frame outlives the batch |
 | `CountHonest` | `torpor_mark_awoken`'s answer is the count; tsleep's cond-first order |
 | `OldestFirst` | the tail append and the walk from the head |
@@ -2988,6 +2995,79 @@ masked latency hiccup. The runtime regression (TI-2/TI-3): a deadlined sleeper
 wakes on time under tickless; a cross-CPU `ready()` wakes a tickless CPU; an idle
 CPU's tick count stops advancing.
 
+## sched_deaf.tla — the word that there is work, when a CPU does not come (S29-834, S29-841, 2026-12-31)
+
+A sibling of `sched_rebalance.tla`, whose fairness on `Dispatch` says that a kicked CPU comes. A
+virtual CPU that its host does not run does not. `docs/TICKLESS-IDLE.md` 9.12.
+
+- `where[t]` ↔ the run tree that holds waiting thread `t`; `N` while it runs; `N + 1 + p` while it lies on
+  CPU `p`'s timer base with its deadline long past, whether `p` never comes or is late. Two threads.
+- `marked` ↔ the peers' `idle_in_wfi`. `called[p]` ↔ `CpuSched.called` as an age: 0 is 0; 3 is over
+  `SCHED_CALL_NS`; 1 and 2 are less, and 2 will be over it at the next tick.
+- `Tick` ↔ `sched_tick`'s tail, `!help_late_peers(cs, cpu, now) && cpu_has_surplus_for_kick(cs, NULL)`,
+  then `sched_notify_idle_peer`. `Late` ↔ `look_at_peers`; `Self` ↔ its call of an idle CPU that
+  queued its thread itself. `Word` ↔ `sched_notify_idle_peer`, which passes over whom `first_call`
+  refuses. `Takes` ↔ `take_over`, one queue at each tick.
+- `Kick(p)` ↔ the same function from any other CPU, for work of its own.
+- `Come(p, t)` ↔ the called CPU's IPI, its `sched()` and `try_steal`, once for each thread; `Rest(p)` ↔ it
+  marks itself again (`mark_idle`) and parks (`sched_idle_park` looks at every queue first).
+- `Turn` ↔ the busy CPU's slice ends (`sched_slice.tla`). `Wake` ↔ `select_idle_target`: one that nobody
+  called, or, from a late waker, one that was called just now.
+- `Serve` ↔ `note_late_peers`: `first_call` of the CPU that let the deadline pass, or
+  `note_called_before` if somebody called it already. Dated back by `SCHED_LATE_NS`, that is `3` at
+  once. Then `serve_late_peers`: `timer_base_expire` and `select_idle_target`.
+- `Deaf` ↔ the virtual CPUs that the host does not run; `Held` ↔ those of them whose current is a
+  thread, which are not marked idle, have an old `CpuSched.ran` and are not taken from.
+- `owing` and `ticks` are the model's own: who was called and has not been by since, and how long it took.
+
+Not modelled: a look that meets a held lock, which finds nothing there and changes nothing, since
+nothing is remembered of it (`scheduler.a_held_lock_costs_a_look_alone`); a called CPU that finds
+every lock held and rests over a waiting thread, which is called again; a called CPU that came
+late itself and passes over one that was called just now (`try_steal`), which looks again in 4 ms;
+a CPU that has served its deadlines and rests again between the look at its base and the note.
+It counts as one that does not come until its interrupt, which is on its way, and then looks
+at every queue; and that only the late CPU itself, or whoever serves it, gives a sleeper of its
+base away: the model lets any waker do that, which is more.
+
+Bug classes: `buggy_calls_again` (a deaf neighbour is called for ever, `SoonTold`) and
+`buggy_own_only` (a tick asks about its own queue alone, `Fetched`), both the kernel until 2026-12-31;
+`buggy_nobody_takes` (`Fetched`), `buggy_takes_first`, `buggy_hasty` (`LastResort`) and `buggy_places`
+(`LeftAlone`), each one rule left out; `buggy_keeps` (`LastResort`), a call that outlives the marking;
+`buggy_own_deadlines` (`Fetched`), the kernel from 2026-11-03 (C8b, a timer base for each CPU) to
+2026-12-31: a sleeper waits for the CPU it lies on.
+
+TLC (2027-01-01): the three clean cfgs hold, 7,570, 1,810 and 4,945 distinct states (`sched_deaf`,
+`_held`, `_all`); each of the eight buggy ones violates what its first lines say, and asks for that
+alone. `tsleep.tla` with `TickLetGo` was run on the same day, all nine cfgs as its table says.
+
+## sched_call.tla — who may be passed over because it was called (S29-841, 2026-12-31)
+
+One CPU that goes to sleep, and peers that have work for it.
+
+- `pc` ↔ where that CPU is: `"out"` runs, `"half"` is between `mark_idle`'s two stores, `"own"` and
+  `"others"` are the loop of `sched_idle_park` over its own queue and the peers', `"done"` has
+  looked, `"asleep"` is the WFI. IRQs are masked from `"half"` to `"asleep"`, so `pending` stays.
+- `Mark1`, `Mark2` ↔ `mark_idle`, at the head of the park and in `sched()` where the idle is
+  picked; the thread that `Mark1` may queue is one whose slice ended (#363).
+- `Place` ↔ `ready_on`'s insert and `note_call` in one hold of the lock; the IPI behind the unlock is
+  sent whatever `note_call` said. Until it is, IRQs stay masked, or the caller holds a lock and owes it (`sched_call_cpus`). `Queue`, `Call`, `Send` ↔ `ready_on` on the caller's own CPU or the
+  tick, `sched_notify_idle_peer`'s `first_call`, and its `send_call`. `Send` is the interrupt itself: at
+  once, or when the caller lets go of its last lock. The model has any delay there.
+- `Interrupt` ↔ the IPI's handler while the CPU runs a thread, or its idle between two parks: the note
+  of that call stays until the next marking, and nobody has to act on it.
+- `Take` ↔ `steal_from` by any other CPU, which writes nothing of the sleeper's.
+
+Not modelled: a look that misses, because another CPU holds the lock of that queue or because a
+late CPU passes over one that was called just now (`try_steal`). `NoLostWake` does not hold for
+that sleep: the next tick of the CPU that has the queue calls again, or the re-poll finds it. And
+`sending` may last: the model asks for no progress of the caller, which its host may stop there.
+
+Bug classes: `buggy_keeps` (the marking does not clear the note, `OnItsWay`), `buggy_clears_late` (it is
+cleared behind the looks, `NoLostWake`), `buggy_notes_late` (the note behind the IPI, `OnItsWay`).
+
+TLC (2027-01-01): `sched_call.cfg` holds, 1,368 distinct states; the three buggy ones violate what is
+said above.
+
 ## sched_rebalance.tla — TI-4a (#304) spec; impl LANDED at TI-4c (#307)
 
 The push-on-overload rebalance leg of tickless work-conservation (ARCH §8.6 /
@@ -3047,6 +3127,8 @@ regression). See `docs/TICKLESS-IDLE.md` §9 (TI-4) + ARCH §8.6 / §8.10 / §25
   coexists with stealable surplus (a guard-dropped mutant stays green). Its
   `~parked[i]` guard is: dropping it violates `ParkedImpliesRegistered` and, on
   its own, `RunningImpliesNotParked`.
+- That a kick passes over a CPU which was called before, and that what was pushed onto `i` is taken by
+  another CPU before `i` has come, is `sched_call.tla`'s and `sched_deaf.tla`'s.
 
 ### Bug class (executable counterexamples)
 
@@ -4583,7 +4665,7 @@ All of it is in `kernel/addrspace.c`, under the space's lock.
 - **`Turned`**, **`Falls`** -- `turn_sleep`: `called` goes in the hold that looked, and
   `tsleep` asks it once more (`turn_called`) under the rendezvous' lock. With no
   deadline for one that is not the first; to the next tick for the first beside a
-  hold or a rest, whose **`Tick`** is `timerwait_tick`.
+  hold or a rest, whose **`Tick`** is `timer_base_expire`.
 - **`Begin`** -- the end of `copy_begin`; the turn stays in the ring.
 - **`End`** -- `copy_end`. **`Leave`**, in every action that uses it -- `turn_leave`:
   out of the ring, and the next one called in the same hold.

@@ -6834,7 +6834,10 @@ void test_9p_client_flushed_walk_late_reply_to_sink(void) {
 // An op that mutates loses its owner: the server may have run it, or may yet,
 // nobody will invalidate for it, and the client cannot name what it touched.
 #define DY_QID 0x700u
-static u8 g_dy_page[LARDER_PAGE_SIZE];
+static u8 *fx_dy_page(void) {
+    static void *slot;
+    return test_fixture(&slot, LARDER_PAGE_SIZE);
+}
 
 static void dy_larder_fill(void) {
     struct larder *l = &fx_client()->larder;
@@ -6844,7 +6847,7 @@ static void dy_larder_fill(void) {
     st.mode = 0644; st.qid_path = DY_QID; st.size = LARDER_PAGE_SIZE;
     larder_attr_install(l, seq, DY_QID, /*cvers=*/1, &st, NULL);
     larder_dentry_install(l, seq, 0x500, "f", 1, DY_QID, /*negative=*/false);
-    larder_page_install(l, seq, DY_QID, 0, /*cvers=*/1, g_dy_page, LARDER_PAGE_SIZE);
+    larder_page_install(l, seq, DY_QID, 0, /*cvers=*/1, fx_dy_page(), LARDER_PAGE_SIZE);
 }
 
 // How much of dy_larder_fill still serves: 3 for all, 0 for none.

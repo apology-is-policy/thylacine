@@ -9,7 +9,7 @@ guarded-by: [inv-i8, inv-i17, inv-i21, inv-i44, inv-i48]
 validated-by: [spec-scheduler, spec-sched-slice, spec-sched-alpha, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-12-29
+updated: 2027-01-01
 ---
 ## Purpose
 
@@ -199,6 +199,28 @@ the once-set cross-CPU placement kick, so consuming it would lose the
 placement; the deferred preempt fires at the first IRQ-return after the
 hold drops, within a tick.
 
+**The count also holds back this thread's calls to other CPUs** (S29-847). The IPI is a way out to the
+host, and a busy host may run something else then: a lock that the caller holds is held for as long, and
+the thread that it has woken wants it. `sched_call_cpus` is the one way to send `IPI_RESCHED`. With a
+lock held it sets the CPUs' bits in `Thread.calls_owed`, and the `spin_preempt_dec` of the last one sends
+what is owed, behind the release and before the count drops: a thread that owes a call is never switched
+out. It is one write to the interrupt controller for all of them ([[sub-kernel-gic]]), for each was noted
+as called when the call was made: at the first of several a host could stop the caller, with the others
+asleep and passed over. `spin_waits()` sends it ahead of a wait for another CPU, which may be waiting for the one that is
+owed the call: in the contended path of `spin_lock`, before a wake's wait for `on_cpu`, in the page
+pool's wait for the steps under way, and in the tests' `timer_busy_wait_ticks`. Whoever adds another such wait under a lock calls it too. `sched_irq_enter` and
+`sched_irq_leave`, around `gic_dispatch`, keep in `Thread.irq_locks` what the interrupted code held: a
+handler counts from there and leaves nothing owed. With its last lock it sends what that code owes as
+well, a little early; the tick always takes one, so a hold with IRQs on delays a call by a tick at most.
+No call is made under the raw `cs->lock` of `sched()`.
+`scheduler.a_waker_stopped_at_its_call_holds_up_nobody`, `a_handler_calls_under_an_interrupted_lock`,
+`who_waits_calls_first`, `calls_owed_together_are_one`, `torpor.a_waker_stopped_at_its_call`: a sender of the test's own stops
+the calling CPU behind the IPI (`sched_sender_for_test`, `test_stop_at_calls`), as a host may.
+
+The end of a wake is in the deepest chain of a kernel stack twice, the second time in the interrupt on top
+(`tools/check-kernel-stack.py`). So `interrupt_cpus` is out of line and ends in the sending, `wake_rendez_waiter` is part
+of its two callers, and `try_steal` is kept out of `sched()`. Whoever adds to these looks at that sum.
+
 **The leaf depth** is the count's companion for lock ORDER
 (`spin_leaf_enter`/`spin_leaf_exit`/`spin_leaf_refuse`, declared in
 `spinlock.h`, bodies beside the count's). A lock declared a leaf marks each
@@ -235,7 +257,7 @@ decision** until syscall bodies ran interrupts-on.
 
 They now do (ARCH 8.12, [[sub-kernel-syscall-abi]]): the body is unmasked from
 the marker's set to the re-mask before the EL0-return tail, so there is no
-window to open and nothing for a point to consume. The count therefore has ONE
+window to open and nothing for a point to consume. For preemption the count therefore has ONE
 consumer again -- `preempt_check_irq` -- and the second gate beside it is the
 per-thread in-syscall marker, which is a DIFFERENT field for a reason: three
 live assertions (the lock-across-sleep guard, and #361's leaked-count check at
@@ -375,7 +397,8 @@ by `smp_cpu_idx_self()` (MPIDR.Aff0).
 | `prev_to_clear_on_cpu` | the `on_cpu` clear handoff — same |
 | `idle_in_wfi` | "this CPU's current is its idle"; read by peers |
 | `capacity` | normalized DTB capacity, `[0, 1024]`; write-once at boot |
-| `idle_ns`, `nctxt` | read-only telemetry (prowl, VIVARIUM) |
+| `idle_clock`, `nctxt` | read-only telemetry (prowl, VIVARIUM) |
+| `sleep` | how long the next idle park may last — [[sub-kernel-sched-smp]] |
 
 `g_cpu_space[]` (B-2e2) holds each CPU's last-installed address space, for
 `sched_sync_space`; written only by its own CPU with IRQs masked.
@@ -388,7 +411,7 @@ address of a thread's *outermost* spinlock acquire, read only by the two
 
 The Thread fields this layer owns: `vd_t`, `band`, `weight`,
 `slice_remaining`, `runnable_next`/`runnable_prev`, `util`,
-`preempt_count`, `cpu_pinned`, `run_tree_owner`. `in_run_tree(cs, t)` asks
+`preempt_count` with `irq_locks` and `calls_owed`, `cpu_pinned`, `run_tree_owner`. `in_run_tree(cs, t)` asks
 `run_tree_owner == cs`: the owner is the CpuSched whose tree links the thread,
 set by `insert_sorted` and cleared by `unlink`, both under that CPU's lock, so
 the match is exact under it. The links cannot answer it: a thread with a
@@ -553,7 +576,7 @@ secondary mis-init. It is kept as a loud failure rather than deleted.
   kthread-shaped path; `proc.exit_tail_runs_to_its_end` fails without it.
 - **The park-commit re-check (#363).** `sched_idle_park` loops
   `while (cpu_has_queued_work(cs)) sched();` before arming and
-  parking. Deleting it re-opens a park of up to the tickless backstop
+  parking. Deleting it re-opens a park of up to the tickless re-poll
   over the CPU's *own* just-requeued thread — there is no IPI for a local
   self-requeue. The loop must stay deref-free and must not consume
   `need_resched`.
@@ -584,7 +607,7 @@ secondary mis-init. It is kept as a loud failure rather than deleted.
   runaway *does* reach, and the guard would stop discriminating — the
   reset's whole value is that a genuine runaway cannot reach the site.
 - Deliberately **not** prosecuted here: the telemetry counters
-  (`run_ns`, `nsched`, `nmigrations`, `last_cpu`, `idle_ns`, `nctxt`).
+  (`run_ns`, `nsched`, `nmigrations`, `last_cpu`, `idle_clock`, `nctxt`).
   `run_ns` is also folded by `sched_tick` for the thread running on that
   CPU -- a second write site, in IRQ context, on the thread's own CPU with
   IRQs masked -- so a thread that is never switched out (a loop inside a

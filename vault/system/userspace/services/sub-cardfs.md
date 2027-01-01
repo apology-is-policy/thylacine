@@ -55,7 +55,7 @@ It is three layers, and only the outermost makes a system call:
 So the same code runs over a made-up controller on the host, over QEMU's and over
 the board's. The host model and the emulated Pi have both run.
 The 4096 MiB QEMU comparison at `2377f7151` passed with a matching
-disk digest before and after the run, and again at `3476b4ca3`, with an input clock that it knew only the bounds of too. On the real board (2026-12-31, 46904bb62, read-only) it read 242 places, 2,246,972 bytes, without a wrong one, and ended with the fault that is told below (**It ends in order**), so that start does not count.
+disk digest before and after the run, and again at `3476b4ca3`, with an input clock that it knew only the bounds of too. On the real board (2026-12-31, 46904bb62, read-only) it read 242 places, 2,246,972 bytes, without a wrong one, and ended with the fault that is told below (**It ends in order**), so that start does not count. Mended, it read them all again the same day and ended in order. On 2027-01-01 (66335ac13) it wrote there for the first time: 104 writes of partition 3 for `board-write` ([[sub-board-owner]]) at 50,000 kHz at the most over four lines, none repeated, and the Mac found them on the card when it had been without power, and nothing else changed.
 
 ## Contract
 

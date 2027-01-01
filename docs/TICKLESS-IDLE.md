@@ -126,7 +126,7 @@ dispatched -- does two things:
 
 ```
 timer_arm_this_cpu()    // restore the 1 kHz periodic tick
-timerwait_tick()        // service any passed deadline explicitly
+timerwait_tick(..)      // service any passed deadline explicitly, another CPU's too (9.12)
 ```
 
 Both are load-bearing, and the TI-2 impl surfaced *why* the naive "just let the
@@ -160,7 +160,8 @@ unmask -- a placed thread never runs un-ticked.
 Each CPU independently goes tickless when *its* idle thread is selected, and
 covers its own timer base only (ARCHITECTURE.md 8.8). A sleeper links on the CPU
 it runs on, which then goes on to idle with that deadline in its base, so no
-other CPU owes it a wake. The exception is a secondary with no armed tick, which
+other CPU arms its timer for it. One that is awake wakes the sleeper all the same
+when that CPU is over 2 ms late for it (`serve_late_peers`, 9.12). The exception is a secondary with no armed tick, which
 links on cpu0's base and kicks cpu0, whose next park reads the new head.
 
 ---
@@ -190,7 +191,8 @@ wfi
 sched_set_idle_in_wfi(false)
 // --- wake-to-running restore (new; section 3.3) ---
 timer_arm_this_cpu()               // periodic, before any placed work runs (I-17)
-timerwait_tick()                   // service the deadline (the deassert covers it)
+timerwait_tick(..)                 // service the deadline (the deassert covers it), and before
+                                   // it what another CPU has long let pass (9.12)
 // --------------------------------------------------
 spin_unlock_irqrestore(NULL, s)
 ```
@@ -485,7 +487,8 @@ NO scheduling decision; relaxed stat atomics; two `timer_now_ns()` reads (a
 CNTVCT register read, no vmexit) bracket the WFI.
 
 **`/bin/cpubench`** (`usr/cpubench`, native libthyla-rs). Five modes mapping the
-real load characters, each bracketing the `/ctl/sched` `wc-tickless` delta:
+real load characters, each bracketing the `/ctl/sched` `wc-tickless` delta (`echo`, a byte to
+another thread and back over a futex and over two pipes, came with 9.12):
 `single` (1-thread ops/sec baseline), `scale` (N long-running CPU threads ->
 will-it-scale efficiency T1/Tn), `yield` (long-running threads that periodically
 sleep -> stresses the idle/wake path), `storm` (thread spawn/join churn ->
@@ -537,7 +540,7 @@ re-measure.
 
 - **The busy-tick overload kick (TI-4c, BUILT).** `kernel/sched.c::sched_tick`, at the tail of a running CPU's 1 kHz tick: `if (g_sched_notify_enabled && t != cs->idle && cpu_has_surplus_for_kick(cs, NULL)) sched_notify_idle_peer();`. `cpu_has_surplus_for_kick` is `try_steal`'s own predicate (since 2026-12-14, operator vote M82): a lock-free relaxed read of the INTERACTIVE+NORMAL run-tree heads (the running current is unlinked), then, when one is queued, a walk past `cpu_pinned` threads under `spin_trylock` of the run-tree lock (a held lock: no kick this tick). A pinned head alone is not surplus: no peer could take it. The head read alone, `cpu_has_queued_work`, stays the #363 park-guard's and `sched_yield_hint`'s predicate, where a pinned thread must count. The kick reuses `sched_notify_idle_peer` (find a registered-idle peer, IPI_RESCHED, stop-on-first-send); the migration is pull-realized (the kicked peer's `try_steal`). Modeled by `specs/sched_rebalance.tla::Overload` (clean + `buggy_nokick` [the TI-3 regression] + `buggy_nolift` [the lost-wake], TLC-green; re-ran GREEN). This is the Linux `NO_HZ_IDLE` shape: idle CPUs deep-park, a still-ticking busy CPU drives rebalancing.
 - **The affinity-ready seam.** `thread_may_run_on(t, cpu)` (always-true today) is the single future plug point for a `SYS_SCHED_SETATTR` per-thread affinity mask, consulted at `select_target_cpu` (placement) + `try_steal` (steal). User-directed "build it pluggable"; inert today, so affinity is not foreclosed.
-- **The 4 ms re-poll backstop (TI-4e, user-voted).** `TICKLESS_IDLE_BACKSTOP_NS` 100 ms -> 4 ms.
+- **The 4 ms re-poll backstop (TI-4e, user-voted).** `TICKLESS_IDLE_BACKSTOP_NS` 100 ms -> 4 ms. (It is the shortest since 9.10, not the only one.)
 
 **THE ROOT CAUSE (the reason there is no further guest fix).** The boot "regression" is **HVF deep-park vCPU resume latency, NOT a guest bug.** Wake-source telemetry (`sched_wc_stats.tickless_{ipi,oneshot}_wakes`, in the `boot-wc:` banner) measured **99.85% of tickless parks woken by an IPI** (not the backstop) -- the wake path is push-complete. But resuming a DEEP-parked vCPU via SGI costs **~0.85 ms under HVF vs ~7 us hot** -- an emulation artifact (HVF GICv2-MMIO vmexits + the host vCPU-thread resume; #299/#890), not a scheduler defect. On bare metal an SGI to a WFI'd core is hardware-fast (~ns), so the tickless+kick design gives fast boot + ~0% idle THERE = the ideal. The 4 ms re-poll keeps the dev-loop vCPUs warm -> ~0.09 ms IPI resumes -> **HVF boot ~7 s (= tickful gold) vs ~17-35 s at 100 ms**, at ~5% HVF idle (vs 0.3%). The kick earns its place as the fast (~1 ms) parallel-surplus catch (cpubench starvation -34..-60% across parallel modes); the SEQUENTIAL boot is dominated by the per-wake latency the re-poll mitigates. v1.x: an adaptive (warm-while-active / deep-when-idle) or accel-gated backstop reclaims 0.3% HVF idle without the dev-boot cost. **Bare-metal confirmation owed at Lazarus/RPi.**
 
@@ -576,3 +579,461 @@ it only clears a busy peer's surplus and makes an unparked idle CPU run, so
 rebalance), and a steal by an idle CPU inside `sched_alpha.tla`'s Steal
 envelope; `sched_tickless.tla`'s Park is unchanged. Witness:
 `scheduler.idle_park_steals_before_parking`.
+
+### 9.10 A park that lasts doubles the next (S29-454, 2026-12-31)
+
+The 4 ms re-poll has a price where nothing happens: a guest at its console wakes
+each idle CPU 250 times a second to look at nothing. On the Pi (KVM, four CPUs)
+that is 9,200 of 11,100 wakes in 10 s, and 7 % of a host core.
+
+The length follows what the CPU meets now (`struct idle_sleep`,
+`idle_sleep_next_ns`). A park that lasted until its re-poll doubles the next one,
+from 4 ms up to 128 (`TICKLESS_IDLE_DEEPEST` doublings); each park before which a
+thread ran here halves it; one that an IPI or a deadline ended without a thread
+leaves it. A park over a peer's queued work looks again after 4 ms whatever the
+depth, and says nothing about how quiet it is. So a CPU with regular work is back
+at the short re-poll after at most five threads, and one that nothing visits looks
+eight times a second.
+
+What this rests on is 9.2: placed work announces itself by `IPI_RESCHED`, and a
+backlog that arises later is announced by the CPU that runs, each millisecond. The
+re-poll finds what neither did. One such case is known: a thread placed on an idle
+CPU whose virtual CPU the HOST has stalled. Another idle CPU found it within 4 ms
+when it looked. With sleeps of 128 ms that is no answer, so the CPUs that run find it now
+(9.12). Bare metal has no such stall.
+
+**A park that long is told while it lasts.** A CPU's idle time was charged at the
+end of a park. At 4 ms nobody saw that; at 128 a reader that takes differences
+(`prowl`, `/proc/stat`) would show up to 8.5 % of load on a CPU that does nothing.
+`CpuSched.idle_clock` is one word that says a park under way too: twice the ns, and
+while the CPU is parked twice (the ns less the clock at the start), plus 1. One
+word, because with two a reader between them counts the park twice or not at all.
+What was told is never taken back (`g_idle_told`).
+
+Measured over ten seconds of a guest idle at its console, from 12 s behind the start,
+all four CPUs together: main 742973275 before, this change over it after. Four starts of
+each kernel on the Pi (KVM), three on the Mac (HVF):
+
+| the Pi | before | after |
+|---|---|---|
+| wakes by the re-poll | 9,237 to 9,276 | 1,122 to 1,156 |
+| wakes by an IPI | 1,444 to 1,467 | 1,425 to 1,468 |
+| wakes by a deadline | 484 to 489 | 480 to 489 |
+| of a host core | 5.8 to 6.0 % | 3.4 to 4.0 % |
+| ms from power-on to the shell, with the suite, the disk on the Pi's card | 82,373 to 83,304 | 83,039 to 85,469 |
+| the same without the suite, the disk in memory | 6,452 to 6,541 | 6,439 to 6,513 |
+
+| the Mac | before | after |
+|---|---|---|
+| wakes by the re-poll | 6,381 to 6,507 | 842 to 957 |
+| wakes by an IPI | 1,101 to 1,139 | 1,171 to 1,237 |
+| wakes by a deadline | 322 to 373 | 328 to 406 |
+| of a host core | 5.1 to 9.1 % | 3.1 to 3.5 % |
+| ms from power-on to the shell, with the suite | 118,647 to 124,416 | 118,467 to 123,381 |
+
+With 9.11 to 9.13 on top (5565cfed4, three starts on each machine): on the Pi 1,097 to 1,130 wakes by the re-poll, 1,107 to
+1,130 by an IPI, 489 by a deadline, 3.3 to 3.8 % of a core. On the Mac 857 to 898, 902 to 978 and 792 to 932, 2.9 to
+3.4 %, and 120,667 to 125,678 ms to the shell. That the deadlines wake the Mac's guest more often now is 9.13's price.
+
+The counts are the figure to go by. What share of a core an idle guest costs on the Mac
+depends on the host as well: three starts of one kernel gave 5.1, 8.8 and 9.1 % with the
+same wakes. HVF's slow resume of a CPU that sleeps deeply is why the re-poll is 4 ms and not
+100 (9.8), and the start is what it lengthened; at the start the CPUs have work, so the
+re-poll stays short there, and the start takes as long as before. 9.8 names this very form
+as what would win back the idle cost. The 4 ms were the operator's vote, and so is this.
+
+A start on the Pi's own card is no measure of this. The guest's flushes wait for the card,
+and one of them can wait for seconds: a start of the kernel BEFORE the change took 3.33 s
+longer in one step, in which one fdatasync of QEMU's lasted 3.27 s. Such starts came with
+both kernels. With the disk's image in the Pi's memory none is left: the table's last row
+is of twenty starts of each kernel in turn, the one before being main be508a455's.
+
+`specs/sched_tickless.tla` leaves the re-poll out on purpose, for no wake may
+depend on it; its length is no part of any proof. Tests: `tickless.idle_depth`
+(the rule), `tickless.idle_cpu_sleeps_longer` (a CPU's own idle goes down with
+nothing to do and comes back up with a thread each millisecond),
+`tickless.idle_time_of_a_park`.
+
+### 9.11 A CPU at rest runs what it wakes (2026-12-31)
+
+9.3's placement meant to keep a thread on a waker that is itself idle ("it runs
+the work on its own IRQ-return"). It asked `idle_in_wfi`, which `sched_idle_park`
+clears when the WFI ends: before `timerwait_tick` serves the deadline that ended
+it, and before the interrupt that ended it is taken. So no wake was ever kept: of
+1,627 to 1,632 wakes in 10 s of a guest idle at its console (four starts on the Pi) all went to
+another CPU, 510 to 513 of them from an idle one, each with an IPI and the end of
+that CPU's own park.
+
+`cpu_rests` asks what decides it: the current thread is this CPU's idle, and its
+queue is empty. Then `select_idle_target` answers this CPU, and `ready_on` does not
+wake a peer to steal what is about to run here. The thread cannot be slept over:
+from an interrupt `need_resched` is set and the return from it switches; from the
+park the loop comes round to `sched()`. The second thread of one deadline finds the
+queue taken and is placed on an idle peer, as before. This is Linux's
+`available_idle_cpu(this_cpu)` in `wake_affine_idle`, which asks the runqueue and not
+the idle loop's polling flag.
+
+Measured on the Pi (KVM, the console image, four starts of each kernel, ten seconds
+from 12 s behind the start; `main` 742973275 with the terminal branches beside this
+change over the same `main`):
+
+| in 10 s, all four CPUs | before | after |
+|---|---|---|
+| wakes in all | 1,627 to 1,632 | 1,629 to 1,637 |
+| of them kept by the CPU that woke | 0 | 511 to 514 |
+| parks ended by an IPI | 1,444 to 1,467 | 926 to 962 |
+| parks ended by a deadline | 484 to 489 | 485 to 488 |
+| parks ended by the re-poll | 9,237 to 9,276 | 9,400 to 9,441 |
+| ms from power-on to the shell | 82,373 to 83,304 | 82,815 to 83,417 |
+
+Every wake that an idle CPU makes is kept but the second of two at one time, and a third
+of the interrupts between CPUs is gone. What the guest costs the host while it idles
+did not fall by anything that four starts can show (5.8 to 6.0 % of a core before, 5.5
+to 6.7 % after): the re-poll is most of it (9.10). The gain is that
+the thread runs where its deadline fell, with no other CPU to be woken for it.
+
+**With 9.10 the two add up.** One kernel with both, three starts on the Pi, ten seconds each:
+
+| in 10 s, all four CPUs | neither | both |
+|---|---|---|
+| parks in all | 11,165 to 11,221 | 2,497 to 2,548 |
+| ended by the re-poll | 9,237 to 9,276 | 1,064 to 1,123 |
+| ended by an IPI | 1,444 to 1,467 | 939 to 946 |
+| ended by a deadline | 484 to 489 | 486 to 489 |
+| wakes kept by the CPU that woke | 0 | 513 to 514 |
+| of a host core | 5.8 to 6.0 % | 3.1 to 3.8 % |
+
+A kept thread takes one step of its own CPU's depth back, which could have held the idle
+CPUs at short sleeps; the re-poll's count says that it does not.
+
+Spec: `scheduler.tla`'s `NotifyWFIPeer` no longer wakes a peer for the one thread of
+an awake CPU that runs none (`TakesItself`); `LatencyBound` holds through `Resume`.
+With one thread that action is never enabled any more, so `scheduler_liveness_busy.cfg`
+keeps one CPU busy for good: a thread woken onto it runs only if a peer is told, and
+`scheduler_buggy_busy.cfg`, where nobody is, violates `LatencyBound`.
+Witnesses: `timerbase.a_cpu_at_rest_runs_what_it_wakes`,
+`timerbase.a_small_cpu_at_rest_runs_it_too`,
+`timerbase.two_that_wake_at_once_run_at_once`.
+
+### 9.12 A CPU that does not come (S29-834, 2026-12-31)
+
+A host may leave a virtual CPU unrun for as long as it likes: another program has its
+core, or macOS holds it. Such a CPU takes no interrupt, stays marked idle if it was, and
+has no tick. Everything in 9.2 that says "is told, and comes" is untrue of it, and until
+9.10 an idle CPU that looked every 4 ms covered for part of that.
+
+**Its queue.** `sched_notify_idle_peer` began at the CPU's neighbour each time. A deaf one
+there was told each millisecond, for ever, and no other. And a tick asked about its own
+CPU's queue alone, so that a thread placed on a deaf CPU, or queued behind the one it
+runs, was known to nobody who could act.
+
+**What is known of a CPU is kept with that CPU** (S29-841). It is two times. `called` is when
+another CPU first called it since it marked itself idle (or its own timer did, for a deadline:
+below), and `ran` is its last tick or the end of its last sleep. Whoever calls an idle CPU, because it placed a thread there or has
+work of its own, writes `called` and then sends the interrupt. Only the marking clears it,
+and that comes before the CPU looks at the queues. So a CPU that sleeps and was called has
+an interrupt on its way (`specs/sched_call.tla`), and two things follow. Nobody has to call
+it again, so the next one who has work calls another. And once the call is 0.9 ms old
+(`SCHED_CALL_NS`) that CPU does not come, for one that its host runs is there within
+microseconds, and under HVF within 0.85 ms when it slept long (9.8). Ticks are at least 1 ms
+apart, so each one can tell for those that the last one called.
+
+The tick of every CPU that runs a thread asks this of its peers. An idle one that was called
+a while ago, or a busy one that has had no tick for 2 ms (`SCHED_LATE_NS`), is late if its
+queue holds work that another could take. Then an idle CPU is called, another one at each
+tick, and its `try_steal` asks every queue.
+
+**When no idle CPU comes** (S29-837). With one CPU idle, and that one deaf, there was
+nobody to call. Worse, it was the only one marked idle, so that each wake placed its
+thread there. Two rules end that:
+
+- Nothing is placed on a CPU that was called and has not come (`select_idle_target`), but from
+  a CPU that is late itself (below).
+- When every idle CPU was called, a while ago, and a thread still waits on one of them, the
+  CPU whose tick it is takes it into its own queue, busy as it is (`help_late_peers`,
+  `take_over`). There it gets its turn. With several such queues it takes one at each tick, so
+  that others which are busy get their share.
+
+With N CPUs the word reaches one that hears by tick N - 1, and by tick N if the thread waits
+behind another that its CPU was running: that one counts as late only when it has had no tick
+for 2 ms. With none that hears the thread
+is in the busy CPU's queue by tick N, and one tick later for each other thread that waits so
+(`specs/sched_deaf.tla`). Those ticks need not follow one another: a busy CPU that its own
+host stops now and then goes on where it was. On one that is run, with four CPUs, they are
+4 ms, the shortest that an idle CPU sleeps. So while any CPU runs a thread, the length of a
+sleeping one's park decides nothing here.
+
+An earlier form kept all of it with the CPU that looks: whom it had told, what its last tick
+had seen, whom it had given something. And a CPU that emptied the queue of an idle one took
+away that one's mark. Three reviews and a model each found another way in which such a
+memory outlives what it is about (S29-838, S29-840, S29-841).
+
+**Its deadlines** (S29-845). A sleeper lies on the timer base of the CPU that it fell asleep on,
+and that CPU's timer serves it. A CPU that its host does not run serves it when the host lets it,
+130 to 190 ms late on the Pi with one CPU held. Nobody else could, and the sleeper stayed there: with
+every other CPU computing, a round of a thousand sleeps had about fifty such wakes. That came with
+the timer base of each CPU (C8b, 2026-11-03). Before it one list held all the sleepers, every CPU's
+tick walked it, and every idle CPU set its timer for the nearest deadline of all, at the price of one
+lock for everybody. Moving the sleeper to a busy CPU at each late wake halved the rounds that had any, and no
+more. The late CPU has come when it does that. It marks itself idle, is the only idle one, and gets
+the sleeper back at its next wake, until the host stops it again.
+
+So a deadline is no CPU's alone (`note_late_peers`, `serve_late_peers`). When the earliest one of a CPU is more
+than two ticks past (`SCHED_LATE_NS`), whoever is awake wakes everybody there whose time has
+come, at its tick or at the end of its sleep. That costs a look at one word of each other CPU, and no
+wake of its own. While any CPU runs a thread, a sleeper is woken 3 ms late at most because of its CPU.
+Then it waits for its turn as any thread does: where every CPU that is run computes, for up to what is
+left of a slice. In a guest at rest it is late until any other CPU wakes next.
+
+The CPU that let the deadline pass was called by its own timer then. That is noted as a call that is
+2 ms old, over any later one, and an interrupt is sent with the first, so that nothing is placed there
+until it has come. The two locks on the way, of the other CPU's base and of the sleeper's Rendez, are
+only tried. The CPU that holds one may be the very one that is not run, and what is left is found at
+the next look. The lock of the base is let go before the wake: the late CPU, come at last, would wait
+for as long as that takes.
+
+Each look has one order. First the CPU finds out whether it is late itself. Then it notes every other
+one that is, then it wakes its own sleepers and theirs, and the interrupts go out last. So no sleeper of
+a late CPU, this one's included, goes to another that is as late, and none waits for the interrupt of
+another one's wake.
+
+**A CPU calls another when it holds no lock** (S29-845, S29-847). In a guest the interrupt to another
+CPU is a way out to the host, and a busy one lets another program run then: on the Pi beside four
+busy loops the CPU that sends it stops there for 4 to 22 ms. Until 2026-12-31 it held the lock of the
+Rendez meanwhile. The CPU that it had called ran the sleeper within 20 us, and the sleeper waited for
+that lock to leave its sleep. `wake_rendez_waiter` lets go of it before `ready()` now. In between the
+thread is RUNNABLE, in no queue, and the waker's alone, which has IRQs masked. In a journal of the late
+wakes there 88 of 130 had waited so, and none of 101 since. Of 15,000 sleeps beside each of one, two and
+three computing threads 58, 58 and 56 were over 6 ms late, and then none, 6 and 26.
+
+That lock is one of many. A thread that is woken from a poll list takes the list's lock on its way out, a
+futex waiter waits until the waker is done with its record, and what a 9P client or a dying group wakes
+wants a lock that the waker has. So no caller has to think of it. `sched_call_cpus` sends the interrupt at
+once only for a thread that holds no lock. Else the thread owes it (`Thread.calls_owed`, a bit for each
+CPU), and sends it when it lets go of the last one (`spin_preempt_dec`). It is not switched out in
+between, so no call waits for a thread that does not run. Three things go with that:
+
+- Whoever waits for another CPU with a lock held sends first (`spin_waits`): in `spin_lock`, where a wake
+  waits for its sleeper's switch, and where the page pool waits for what is under way. The CPU that is
+  waited for may wait for the one that is owed the call.
+- An interrupt handler counts from what the code held that it interrupted (`Thread.irq_locks`), and
+  leaves nothing behind. That code may hold its lock for long, and would call late for the handler. A
+  tick, which takes a lock of its own each time, also sends what that code owes: so a hold with IRQs on
+  delays a call by a tick at most.
+- What is owed to several CPUs goes out as one interrupt to all of them (`gic_send_ipis`). Each was
+  noted as called when the call was made. With an interrupt for each, a host that stops the caller at the
+  first would leave the others asleep, and passed over by everybody.
+
+The CPU that is called comes later by what is left of the caller's hold, and two calls to it in one
+hold are one. A byte to another thread and back beside four busy loops on the Pi
+(`cpubench echo`): how many of 45,000 trips took over 6 ms, beside none, one and two computing threads.
+Each figure is the mean of two runs, of four in the second row.
+
+| kernel | over a futex word | over two pipes |
+|---|---|---|
+| main (46904bb62) | 58 / 76 / 105 | 468 / 230 / 101 |
+| with all but this rule (c84a68fb3) | 83 / 67 / 86 | 136 / 114 / 56 |
+| with it (2c3f3d14d) | 5 / 3 / 10 | 11 / 13 / 20 |
+
+A CPU that comes late all the same gives the sleeper away. One of its own deadlines is long past when it
+looks, or another CPU has served that one and called this one 2 ms ago or more, by the note. During that look
+it does not count as at rest (`came_late`), so what it wakes goes to an idle peer. And for 0.9 ms
+behind it (`late_at`; `SCHED_CALL_NS`, for as long as a called CPU may be on its way) it takes
+nothing from a CPU that was called just now. Before, it gave the thread
+to an idle peer, went idle itself, and its own look for work took the thread back before the peer
+had come: 235 of 248 late wakes on the Pi with one CPU held ended so, 12 on the peer. It does not ask
+whether that one is marked idle: one that has come, and has not looked at its queue yet, no
+longer is. What waits on any other peer it takes, for that is nothing it gave away (S29-836).
+
+A time ends that, and not the next look (S29-849). Where the one-shot ends a sleep, KVM delivers its interrupt
+though the end of the sleep has armed the timer anew: a tick, about 1 us behind the look, at every such
+wake in the log. That found nothing late, and while it ended the matter the CPU took its sleeper back at once.
+The suite with four CPUs did not see it, for there an interrupt from another CPU ends the sleep in question.
+The giving away is another matter, and is over with the look. What this CPU is in time for it keeps, however
+close behind: given away as well, it would wait behind the late one on a CPU that may not come, or
+wake another.
+
+**What a host's timer may take** (S29-850). At a tick a CPU is late for a deadline that is 2 ms past. At the
+end of a sleep it allows itself more: half of what it was to sleep, 10 ms at most (`host_slack`,
+`SCHED_SLACK_NS`). macOS ends any ordinary wait late by up to that, to end several at once, and under HVF the
+sleep of a virtual CPU is such a wait. On the Mac (27.2.1, M2) without a guest waits of 4, 8 and 32 ms ended
+2.0, 4.0 and up to 10.0 ms late, and an idle CPU of a guest slept 6 ms when it had asked for 4, and 12 for 7 to 8.
+That CPU is run. Without the allowance it gave each of its sleepers to another one, which had to be woken for
+it and would have been as late the next time: in most rounds of the tests, which is how the first start of
+this section on the Mac found it. QEMU's main loop, which waits for it, rounds up to a whole
+millisecond first, and so up to 1.5 ms come on top of the half; the 2 ms hold that too. Of 144 such sleeps 117 were over 2 ms
+late, and one was later than the allowance. A CPU that its host does not run may hide behind that once, for 12 ms at
+most: what ended over 2 ms late it takes for a coarse timer's doing (9.13), and allows nothing at the next sleep. The allowance is for the CPU's word about itself. For the deadlines of others 2 ms stay
+the measure: whoever is awake can serve them at once, whatever the reason.
+
+A CPU that knows its timer to be coarse asks for less to begin with, and is allowed nothing (9.13).
+
+With more late sleepers than idle CPUs the rest go to one that was called just now, each
+behind another. Here they would be late at every wake, there they wait once. That is for the
+sleepers alone, and not for what this CPU wakes otherwise. If the peer does not come either,
+the park is one over a peer's backlog, and after 4 ms this CPU looks again. By then the peer
+counts as one that does not come. So this CPU takes back what waits there, and puts nothing
+more there. With no CPU idle the sleeper stays with the late one, which runs it now. If the host
+stops that CPU again, a busy one serves the next deadline.
+
+**What stays,** and waits for the host:
+
+- A thread that a deaf CPU has as its current. It is in no queue, and no other CPU can take it.
+- What waits behind such a thread, or on a CPU that was stopped between the end of its sleep
+  and the look at its queue, for as long as no idle CPU hears. Neither is marked idle, and a
+  busy CPU takes from those alone: the queue moves by its own CPU's ticks when the host runs
+  that CPU.
+- A sleeper whose CPU was stopped while it held the lock of its timer base, or whoever holds that
+  of its Rendez. One whose waker was stopped before it had put it into a queue. And one whose CPU was
+  stopped before it had switched away from it (`on_cpu`): nobody else has its registers.
+- Whoever wants a lock whose holder was stopped. No call does that any more, but a host may stop a CPU
+  anywhere, at its own timer too. And a handler's call may, under a lock of the code that it
+  interrupted.
+- A CPU whose oldest deadline is one of a sleeper that something else has woken and that has not left
+  its sleep yet, for one of these reasons. It counts as late until then and gets nothing placed on it,
+  though it comes.
+- A CPU that was called, while the host stops the one that called it between the note and the
+  interrupt. Others pass it over, and it sleeps on until that one runs again or its own next
+  look. (The kernel itself does not switch there: from the one to the other IRQs are masked, or a lock
+  is held.)
+- The queue of a CPU that was stopped while it held the lock of that queue. Nobody can look into
+  it, and whoever places a thread there waits for the lock.
+
+Measured on the Pi (KVM, four CPUs of four cores): a thread that sleeps 1 ms a thousand
+times beside one and beside two computing threads (`cpubench latency`), and how late it
+runs. `main` is 1e9dd67b1, "with all" this branch with 9.10, 9.11 and this section, but for
+the rules of "When no idle CPU comes" (356bb3f69). Each figure is the median over rounds, of the 99th percentile of a round and of
+its worst wake.
+
+| the host | kernel | rounds | p99, beside one / two | worst, beside one / two |
+|---|---|---|---|---|
+| nothing else runs | main | 30 | 35 / 38 us | 0.08 / 0.42 ms |
+| | with all | 30 | 27 / 28 us | 0.07 / 0.07 ms |
+| four busy loops | main | 120 | 11.3 / 14.0 ms | 17.3 / 18.0 ms |
+| | with all | 90 | 0.04 / 0.13 ms | 7.4 / 10.5 ms |
+| one guest CPU held (0.4 % of a core) | main | 120 | 38 / 48 us | 0.35 / 0.86 ms |
+| | with all | 90 | 28 / 33 us | 0.07 / 0.59 ms |
+
+The held CPU does not show in medians, for the sleeper has to meet it first. Rounds in
+which ten or more of the thousand wakes were over 20 ms late: main 12 of 120, with 9.10
+and 9.11 alone 12 of 60, with the first half of this section 14 of 60, with both none of
+90. Rounds with any such wake: 46 of 120, 15 of 60, 18 of 60, 10 of 90.
+
+The rules on deadlines and on calls came later. `main` is 46904bb62 here, 15 rounds of each, and "with
+all" c84a68fb3 and 2c3f3d14d together, which differ in the last rule and are alike in this. The 99th
+percentile and the worst wake of a round, medians, in ms, and the highest wake of all rounds behind them.
+Where two are given the two runs differ.
+
+| the host | kernel | rounds | beside one | two | three |
+|---|---|---|---|---|---|
+| four busy loops | main | 15 | | 14.0 / 18.0 (22) | 0.3 / 11.0 (21) |
+| | with all | 90 to 180 | 0.04 / 3.4 (6.7) | 0.06 / 3.8 (8.3) | 0.8 / 7.9 (10.4) |
+| one guest CPU held | main | 15 | | 0.04 / 2.3 (182) | 129 / 163 (190) |
+| | with all | 15 to 45 | 0.03 / 0.1 (2.7) | 0.03 / 0.7 (3.7) | 0.04 and 5.5 / 1.0 and 7.2 (7.7) |
+
+On the busy host the gain is 9.11's: a thread that stays on the CPU that woke it does not
+wait until the host runs another one. With 9.11 alone the 99th percentile beside one and
+beside two is 0.14 and 0.77 ms, with 9.10 alone 11.8 and 14.0 (one run of each). The worst
+wakes there are the host's own turns.
+
+**What it costs an idle guest.** Two threads that are woken at one time go to two CPUs now. Before,
+the second was put behind the first on a CPU that was still marked idle, and its interrupt ran
+into the first one's: 1,117 threads placed on another CPU in ten seconds, and 948 interrupts there.
+Now it is 1,125 and 1,125. So the CPUs of a session at rest wake about 2,700 times in ten seconds
+where 9.11 has 2,500, and `main` 11,200. Of a host core that is 3.4 to 3.9 %. The rules on
+deadlines and on calls did not change it: six starts, three before them and three with them.
+
+How it was found: `cpubench`'s four computing threads took 146 ms in one start on the
+Mac and 38 to 43 in sixteen others. That itself was the host. The kernel before both changes
+does it as well: a hundred rounds behind a rest gave a median of 93 ms and a worst of
+299 (with the changes 105 and 400). In the slowest stretches macOS's own account has as
+little as 15 % of the guest's time on fast cores, where the median has 49 to 65, and up to
+1.4 of its threads waiting for a core. In the start in question another tree's test
+programs were being compiled beside it. `cpubench scale` says now how long the CPUs were
+idle while the threads ran: CPUs that slept and CPUs that were slow look alike without it.
+
+Tests: `scheduler.a_deaf_peer_keeps_no_kick`, `a_deaf_peers_thread_is_fetched`,
+`a_deaf_peers_backlog_is_fetched`, `nobody_comes_for_a_deaf_peers_own`,
+`a_busy_cpu_takes_a_deaf_peers_thread`, `a_busy_cpu_takes_it_when_nobody_comes`,
+`a_late_cpu_takes_a_busy_peers_backlog`, `a_cpu_that_comes_is_seen_to`,
+`a_busy_cpu_serves_a_long_past_deadline`, `an_idle_cpu_serves_a_long_past_deadline`,
+`timerbase.a_cpu_that_comes_late_gives_its_thread_away`. These and the two of `timerbase` below sleep in real
+time. The others go by a clock of the test's own, so that no host has a say in them. How many looks it takes:
+`the_idle_are_told_before_a_queue_is_taken`, `a_second_late_queue_costs_one_look_more`,
+`one_that_has_been_by_is_told_again`, `a_held_lock_costs_a_look_alone`, `a_pause_costs_no_look`,
+`one_that_was_called_just_now_is_waited_for`. Where a thread goes:
+`a_called_cpu_gets_nothing_more`, `a_late_cpu_takes_nothing_back`.
+When another CPU serves a deadline, what it does not wait for, and what it holds while it wakes:
+`a_long_past_deadline_is_anybodys`. Where the sleeper goes then: `no_sleeper_goes_to_a_cpu_that_is_late`,
+`a_cpu_whose_deadline_was_served_came_late`, `a_look_in_time_keeps_when_a_cpu_came_late`,
+`timerbase.a_cpu_that_came_late_keeps_what_it_wakes_in_time`. What a coarse timer may take:
+`a_long_sleep_may_end_later`, `timerbase.a_cpu_whose_timer_is_coarse_keeps_what_it_wakes`. When a CPU calls another:
+`a_waker_stopped_at_its_call_holds_up_nobody`, `torpor.a_waker_stopped_at_its_call`,
+`a_handler_calls_under_an_interrupted_lock`, `who_waits_calls_first`, `calls_owed_together_are_one`.
+
+### 9.13 A timer that is coarse (S29-851, 2027-01-01)
+
+9.12 says what macOS does to a wait, and why a CPU that sleeps through it is not late. The sleeper is
+late all the same. On main nobody saw much of that: an idle CPU asks for 4 ms at most, so 2 ms is
+about the worst. With the longer sleeps of 9.10 a CPU may wait for the whole of it in one piece, and half
+of 20 ms is 10. Measured in a guest on the Mac, 50 sleeps of each length, started as the app does it
+(Apple's interrupt controller, GICv3); how late they ended, in ms, median and latest:
+
+| asked | main f18b6ed64, the worst of three rounds | with 9.10 (3f9efaa1b), two rounds |
+|---|---|---|
+| 4 ms | 1.95 / 2.13 | 2.03 / 2.12 and 1.88 / 2.12 |
+| 8 ms | 1.01 / 1.90 | 1.03 / 1.96 and 1.00 / 2.05 |
+| 16 ms | 0.86 / 2.07 | 0.94 / 3.99 and 2.04 / 3.47 |
+| 32 ms | 1.05 / 1.94 | 1.84 / 7.05 and 2.08 / 7.94 |
+
+Few of them meet a CPU that has slept long, for the guest's own threads wake it now and then.
+
+So a CPU finds out what timer it has (`idle_sleep_ended`). A sleep that its one-shot ended says by how much it
+was late, and over a quarter of the sleep, or over 2 ms, is what no exact timer does. Over 2 ms, and not
+half of what a coarse one may take: a CPU that is awake serves the deadline at 2 ms and calls this one, which then
+never learns how long it would have slept. From then on it asks for less when a deadline is ahead
+(`idle_sleep_plan`, `early`): two thirds of what is left, and from 30 ms on 10 ms
+less. Late by half, that is just in time. If it comes earlier the CPU asks again for what is left. It never
+asks for less than 0.5 ms to come early, but for the rest in one piece. The re-poll is bounded by the same rule:
+one that came late would come behind the deadline too. For the re-poll itself nobody waits, and it may
+come as late as it likes.
+
+A host that was only busy leaves the same mark, and the CPU is wrong about it until eight sleeps have
+ended in time (`TICKLESS_IDLE_DOUBTS`). That costs up to four wakes more at each deadline meanwhile. A sleep below
+2 ms raises no doubt, for a quarter of it is little. But it takes from one: asking for less makes short
+sleeps of long ones, and a CPU whose sleeper comes every 2.5 ms would have no others.
+
+A CPU that asked for less has allowed for its timer. So behind such a sleep it is late 2 ms after the deadline, as at a
+tick, and `host_slack` is for those that do not know their timer yet.
+
+Measured with it, started as the app does it, 4,000 sleeps with each kernel, in four rounds of all six lengths. How
+late they ended, in ms: the rounds' medians, and the latest of all.
+
+| asked | main b2241152b | with this section (a41641963) |
+|---|---|---|
+| 1 ms | 0.51 to 0.52 / 3.24 | 0.01 to 0.02 / 2.64 |
+| 2 ms | 0.93 to 1.02 / 1.62 | 0.01 to 0.03 / 9.64 |
+| 4 ms | 1.49 to 1.98 / 7.71 | 0.01 to 0.03 / 1.84 |
+| 8 ms | 0.88 to 1.01 / 17.33 | 0.02 to 0.04 / 3.63 |
+| 16 ms | 0.76 to 0.90 / 13.46 | 0.02 to 0.04 / 7.30 |
+| 32 ms | 0.78 to 0.97 / 17.09 | 0.02 to 0.05 / 6.63 |
+
+The latest ones are the Mac's own (S29-852). Over 2.5 ms late were 11 sleeps with main and 14 with this, and 23 of the
+25 meet a stall that two programs on the Mac saw beside the guest, a critical timer and four ordinary threads that wait as
+its CPUs do; at random times 0.1 would. Without any guest those threads were late 36 times in 55,859, by up to
+18 ms. The two that are left met the lines that the kernels of this measurement print, CPU 0 with IRQs masked.
+Nor does a guest with this kernel make the Mac stall: in four guests of 8,000 sleeps, the two kernels in turn, the
+critical timer counted 7.1 and 9.2 stalls a minute beside this one (5565cfed4) and 2.0 and 50.6 beside main's
+(5352d5d81), with the Mac's own load.
+
+What it costs are wakes: for a deadline the CPU wakes two or three times now. An idle guest on the Mac wakes 2,627 to 2,745
+times in ten seconds, where it was 2,096 to 2,164 without this section, and 7,869 to 7,968 on main.
+
+Why here and not in the host: under Apple's controller the vCPU waits inside `hv_vcpu_run()`, and nothing that
+QEMU asks of its own timers reaches it. A thread with a time constraint would be woken to the
+microsecond, and the guest's four CPUs would then be real-time threads of the Mac whatever they run.
+
+The model of the park (`specs/sched_tickless.tla`) leaves the one-shot out. A sleep that ends before its
+deadline is a wake with nothing to do, as the re-poll is, and the CPU parks again with a new one.
+Tests: `tickless.coarse_timer` (the arithmetic, and what tells), `tickless.a_doubt_ends`,
+`timerbase.a_cpu_learns_that_its_timer_is_coarse`. `scheduler.a_tick_has_no_timer_to_allow_for` holds that a tick allows nothing.

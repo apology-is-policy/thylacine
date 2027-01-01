@@ -423,6 +423,8 @@ checks 29 synthetic device trees, including nonempty address translation,
 disabled ancestors, absent sideband identity and ambiguous relationships. All
 29 pass. Live discovery and protected-frame tests pass on GICv2/HVF and
 GICv3/TCG (2026-09-17); neither result alone proves MSI delivery.
+Its blobs live in a temporary folder that goes with the run: one that an earlier
+run left would stand in for one that `dtc` did not write.
 
 Optional MSI properties distinguish absent from malformed/duplicate; a duplicate
 status or mask cannot silently become the default. The parser also checks the

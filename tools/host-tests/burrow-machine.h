@@ -78,6 +78,7 @@ void spin_preempt_dec(void) {
     if (g_locks == 1 && g_wait_owed) FAIL("a hold ends before the wait for the other CPUs");
     if (--g_locks < 0) FAIL("an unlock of nothing");
 }
+void spin_waits(void) {}
 
 static bool g_may_die, g_dying;
 bool sched_loop_pause(size_t i) {

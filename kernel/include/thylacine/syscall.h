@@ -4246,8 +4246,8 @@ _Static_assert(__builtin_offsetof(struct t_kernel_regs, tpidr_el0) == 104, "t_ke
 // declares (DMSRVREMOTE), as with the cape.
 #define SYS_ATTACH_9P_REMOTE  0x4u
 
-// Maximum bytes one step of SYS_READ / SYS_WRITE / SYS_PREAD / SYS_PWRITE
-// stages. A longer call goes on in further steps (spoor_rw_user).
+// Maximum bytes SYS_READ / SYS_WRITE / SYS_PREAD / SYS_PWRITE stage at once.
+// A longer call goes on in further stages (spoor_rw_user).
 //
 // CF-3 A lifted this from 4096 to 128 KiB: the 4 KiB stack scratch was
 // the binding constraint on every bulk read RPC -- 67% of a go build's

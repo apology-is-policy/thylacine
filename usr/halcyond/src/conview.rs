@@ -6,7 +6,7 @@
 use core::cell::Cell;
 
 use crate::input::Act;
-use crate::inspect::{Inspection, Part, Unit, Want, OPEN_KEY, TAIL_KEY};
+use crate::inspect::{Inspection, Part, Rows, Unit, Want, OPEN_KEY, TAIL_KEY};
 use crate::layout::{lay, pending_block, Edge, LaidBlock, Lead, Sheet, View};
 use crate::menu::{object_under, Placed};
 use crate::mouse::{Mouse, Reads, Shown};
@@ -44,9 +44,9 @@ impl Reader {
     pub fn new(t: &Transcript, query: &str, width: i32) -> Option<Reader> {
         let tail = pending_block(t.pending_line(), &t.open_block().styles);
         let takes = core::mem::size_of::<Reader>() + Inspection::cost_of(t, 1) + tail.footprint();
-        crate::spare::vec::<u8>(2 * takes + t.marks_bytes())?;
+        let (rows, _room) = Rows::for_reader(t, 1, 2 * takes + t.marks_bytes())?;
         let still = t.still();
-        let mut i = Inspection::new(&still, tail, (0, 0, t.pending_col()));
+        let mut i = Inspection::with(rows, &still, tail, (0, 0, t.pending_col()));
         i.query = query.into();
         let holds = i.cost(&still);
         Some(Reader { i, still, width: Cell::new(width), holds })
@@ -264,6 +264,20 @@ mod tests {
         keep_up(None, &mut m, &mut live);
         assert_eq!(live.counted(), live.stored_cost());
         assert!(crate::short::without_spare(|| Reader::new(&live, "", W)).is_none());
+        // It is copied while the room for it is held; the line that has not ended is before that.
+        let line = crate::short::bare(|| pending_block(live.pending_line(), &live.open_block().styles)).1;
+        let (r, bare) = crate::short::bare(|| Reader::new(&live, "abc", W));
+        assert!(r.is_some() && bare == line + 1, "{bare} blocks, {line} of them the line's, and one asks");
+        // It is asked for beyond a frame's part, and with too little for all of it without the list
+        // that the heap has free.
+        let parts = crate::aside::Parts { frame: 1 << 20, reader: 1 << 20 };
+        crate::aside::ballast_is(parts);
+        assert!(Reader::new(&live, "", W).is_some());
+        let (all, whole) = crate::short::laid();
+        assert!(all > parts.frame && whole == parts.whole(), "{all} asked for");
+        let new = |room, hole| crate::short::with_room(room, hole, || Reader::new(&live, "", W)).is_some();
+        assert!(!new(all - 1, false) && new(all - 1, true));
+        assert!(crate::short::laid().0 < all && !new(crate::short::laid().0 - 1, true));
     }
 
     #[test]

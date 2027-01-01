@@ -745,10 +745,11 @@ void test_sys_prw_pipe_not_seekable(void) {
 #define NR_LEN  ((u64)P9_DATAGRAM_MAX + P9_DATA_ADDR_LEN)
 static struct {
     struct Proc *p;
+    struct Spoor *file;
     u64    va;
     hidx_t fd[2];                       // a file, a conversation
-    s64    budgeted[4], pooled[2][4], full[2][4], few[2][4], closed, before, staged;
-    u32    budget_held, pool_held, pool_back, cut, unseen, whole, counted, fits, call_end;
+    s64    budgeted[4], pooled[2][4], full[2][4], few[2][4], unwaited, closed, before, staged;
+    u32    budget_held, pool_held, pool_back, cut, unseen, whole, counted, fits, call_end, unwaited_calls;
     u64    bounce_end;
     bool   there, past, last, on;
 } g_nr;
@@ -839,6 +840,12 @@ static long nr_legs(void *arg) {
             g_nr.few[i][k] = nr_call(g_nr.fd[i], k);
             g_nr.unseen   += i == 1 && g_nr_calls == 0;
         }
+    // What the frame took is short of what was asked, and with O_NONBLOCK that is the
+    // answer: the Dev may not know the flag and hold the next piece.
+    spoor_flag_set(g_nr.file, CNONBLOCK);
+    g_nr.unwaited       = nr_call(g_nr.fd[0], 2);
+    g_nr.unwaited_calls = g_nr_calls;
+    spoor_flag_clear(g_nr.file, CNONBLOCK);
     p->page_budget  = whole;
     g_nr.call_end   = p->call_pages;
     g_nr.bounce_end = p->bounce_bytes;
@@ -858,6 +865,7 @@ void test_sys_prw_no_room_for_the_stage(void) {
     for (u32 i = 0; open && i < 2; i++) {
         struct Spoor *c = spoor_alloc(&g_nr_dev);
         if (c) c->qid.type = i == 0 ? QTFILE : QTPOLL;
+        if (i == 0) g_nr.file = c;
         g_nr.fd[i] = c ? handle_alloc(p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, c) : -1;
         open = g_nr.fd[i] >= 0;
     }
@@ -890,6 +898,8 @@ void test_sys_prw_no_room_for_the_stage(void) {
     TEST_ASSERT(g_nr.on, "each piece where the last one ended");
     TEST_EXPECT_EQ(g_nr.unseen, 8u, "the conversation's sees nothing");
     TEST_EXPECT_EQ(g_nr.bounce_end, (u64)PROC_BOUNCE_MAX, "no budget was taken past its bound");
+    TEST_EXPECT_EQ(g_nr.unwaited, (s64)SYS_RW_STACK, "with O_NONBLOCK the first piece is the answer");
+    TEST_EXPECT_EQ(g_nr.unwaited_calls, 1u, "and the Dev is not asked for the next");
     TEST_EXPECT_EQ(g_nr.closed, -(s64)T_E_BADF, "a number that is not open");
     TEST_EXPECT_EQ(g_nr.staged, g_nr.before, "a negative offset is what it is without a stage");
 }
@@ -1032,6 +1042,7 @@ void test_sys_prw_a_long_call_gives_way(void) {
 #define SP_AT 3u
 static int                     g_sp_tid;
 static u32                     g_sp_calls;
+static u64                     g_sp_staged;
 static struct test_thread_view g_sp_view;
 
 static long sp_call(void *arg) {
@@ -1042,8 +1053,9 @@ static long sp_call(void *arg) {
 
 static bool sp_look(void *arg) {
     (void)arg;
-    g_sp_calls = g_sa_calls;
-    g_sp_view  = test_thread_view(g_sa.p, g_sp_tid);
+    g_sp_calls  = g_sa_calls;
+    g_sp_staged = __atomic_load_n(&g_sa.p->bounce_bytes, __ATOMIC_RELAXED);
+    g_sp_view   = test_thread_view(g_sa.p, g_sp_tid);
     return false;                       // no note: a stop park takes none
 }
 
@@ -1068,6 +1080,90 @@ void test_sys_prw_a_long_call_parks_for_a_stop(void) {
         TEST_EXPECT_EQ(g_sp_calls, SP_AT, "behind the step in which it came");
         TEST_EXPECT_EQ(leg.rc, (long)SA_LEN, "continued, it moves the rest");
         TEST_EXPECT_EQ(calls, SA_LEN, "one step after the other");
+    }
+}
+
+// A server with a small message takes a long write in many steps. The bytes are staged
+// once for all of them: each step is asked of the same block, where the last one ended,
+// and for all that is left of it. A stop in between gives the block back, and what is left
+// is staged again behind it. A Dev that refuses the rest is asked once, and a caller that
+// is to die asks no more. A call longer than a stage takes a second one, and no step of
+// it asks for so little that 9P would hold it back, but the last ones.
+#define SI_LEN  (5u * PAGE_SIZE + 77u)
+#define SI_LONG (SYS_RW_MAX + 10u * PAGE_SIZE)
+#define SI_TAKE 3000u
+#define SI_FAIL (~0u)
+static struct {
+    u32 calls, blocks, wrong, short_asks, stop_at, fail_at, die_at;
+    u64 len, taken;
+    s64 next_off;
+    const u8 *next;
+} g_si;
+
+static u8 si_byte(u64 i) { return (u8)(i * 7u + (i >> 8)); }
+
+static long si_write(struct Spoor *c, const void *buf, long n, s64 off) {
+    (void)c;
+    const u8 *b = buf;
+    g_si.calls++;
+    if (b != g_si.next) g_si.blocks++;
+    const bool last = g_si.taken + (u64)n == g_si.len;
+    if (!last && (g_si.len <= SYS_RW_MAX || (u64)n <= DEV9P_WB_STAGE_MAX)) g_si.short_asks++;
+    if (off != g_si.next_off) g_si.short_asks++;
+    if (g_si.calls == g_si.fail_at) return -T_E_NOSPC;
+    const long take = n < (long)SI_TAKE ? n : (long)SI_TAKE;
+    for (long i = 0; i < take; i++) g_si.wrong += b[i] != si_byte(g_si.taken + (u64)i);
+    g_si.taken   += (u64)take;
+    g_si.next     = b + take;
+    g_si.next_off = off + take;
+    if (g_si.calls == g_si.stop_at) sa_job(true);
+    if (g_si.calls == g_si.die_at) g_sa.p->group_exit_msg = "sipper";
+    return take;
+}
+static struct Dev g_si_dev = { .dc = 's', .name = "sipper", .write = si_write, .seekable = true };
+
+static long si_call(void *arg) {
+    g_sp_tid = current_thread()->tid;
+    for (u64 i = 0; i < g_si.len; i++) {
+        const u8 z = si_byte(i);
+        if (uaccess_copy_out(g_sa.va + i, &z, 1) != 0) return -99;
+    }
+    const bool at = arg != NULL;
+    g_si.next_off = at ? 7 : 0;
+    const s64 rc = sys_write_staged(g_sa.p, g_sa.fd, g_sa.va, g_si.len, at, at ? 7 : 0);
+    g_sa.p->group_exit_msg = NULL;      // its thread has to come back to the test
+    return (long)rc;
+}
+
+void test_sys_prw_a_long_write_is_staged_once(void) {
+    static const char *const what[6] = { "at the cursor", "at an offset", "stopped in between", "refused in between",
+                                         "to die in between", "longer than a stage" };
+    for (u32 k = 0; k < 6; k++) {
+        for (size_t i = 0; i < sizeof(g_sa); i++) ((u8 *)&g_sa)[i] = 0;
+        for (size_t i = 0; i < sizeof(g_si); i++) ((u8 *)&g_si)[i] = 0;
+        g_si.stop_at = k == 2 ? SP_AT : 0u;
+        g_si.fail_at = k == 3 ? SP_AT : SI_FAIL;
+        g_si.die_at  = k == 4 ? SP_AT : SI_FAIL;
+        g_si.len     = k == 5 ? SI_LONG : SI_LEN;
+        g_sp_staged  = ~0ull;
+        const u32 steps = (u32)((g_si.len + SI_TAKE - 1u) / SI_TAKE);
+        g_sa.p  = test_caught_proc(/*linux_pheno=*/false);
+        g_sa.c  = g_sa.p ? spoor_alloc(&g_si_dev) : NULL;
+        g_sa.fd = g_sa.c ? handle_alloc(g_sa.p, KOBJ_SPOOR, RIGHT_READ | RIGHT_WRITE, g_sa.c) : -1;
+        g_sa.va = g_sa.fd >= 0 ? test_user_pages(g_sa.p, g_si.len) : 0;
+        const bool up = g_sa.va != 0;
+        struct test_caught_leg leg = test_caught_run(up ? g_sa.p : NULL, si_call, k == 2 ? sp_look : NULL,
+                                                     k == 2 ? sp_go_on : NULL, k == 1 ? (void *)1 : NULL, false);
+        test_caught_proc_free(g_sa.p, &leg);
+
+        TEST_ASSERT(up && leg.joined, "a Spoor of that Dev, its pages and a thread");
+        TEST_EXPECT_EQ(leg.rc, (long)(k == 3 ? (SP_AT - 1u) * SI_TAKE : k == 4 ? SP_AT * SI_TAKE : g_si.len), what[k]);
+        TEST_EXPECT_EQ(g_si.calls, k == 3 || k == 4 ? SP_AT : steps, what[k]);
+        TEST_EXPECT_EQ(g_si.wrong, 0u, "each byte once and in its place");
+        TEST_EXPECT_EQ(g_si.short_asks, 0u, "each step is asked for all that is left, where the last one ended");
+        TEST_EXPECT_EQ(g_si.blocks, k == 2 || k == 5 ? 2u : 1u, "from one stage, and one more behind a stop or its end");
+        if (k == 2) TEST_ASSERT(leg.parked, "premise: it was stopped");
+        if (k == 2) TEST_EXPECT_EQ(g_sp_staged, 0ull, "and held no stage while it was");
     }
 }
 

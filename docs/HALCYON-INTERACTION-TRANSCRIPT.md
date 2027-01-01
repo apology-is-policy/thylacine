@@ -29,6 +29,10 @@ search live in that copy (`usr/halcyond/src/inspect.rs`, `Tile::freeze`, `convie
 - in a tile, the live grid, as the block that `live_block` builds from it, and
 - the view's place, and whether the screen had been cleared.
 
+The memory for it is asked for whole before anything is copied. At the account's limit it comes from the part of the
+session's ballast that is a reader's (SHARED-MEMORY-ACCOUNTING.md section 21); when that is not enough either, the tile stays in INS and
+the status bar says so.
+
 Output is still consumed as it arrives, goes into the live transcript, and is shown when
 the inspection ends.
 
