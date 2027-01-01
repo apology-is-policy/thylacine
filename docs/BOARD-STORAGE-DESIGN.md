@@ -518,7 +518,8 @@ session's root, and lets it go before anybody else runs. And a line of its own b
 | the verdict, and the Mac finds less than was answered | what was answered is not there. No pool on this card before the reason is known |
 | something else at a place that the list does not touch | something was written there. No further start before that is understood. It does not say who did it |
 | the start ended among the writes | not void. Each write that was answered has to be there, none behind the one under way may be, and of that one any part of its sectors may have the new bytes: neither the card nor the driver promises an order. A sector that is neither the one nor the other is a finding |
-| the film ends with `write K of N: byte X, L bytes.` and no verdict | the machine stood, or somebody switched it off. The Mac holds the card to K - 1 writes, 0 bytes, and L more that were asked for (`judge --far`) |
+| the film ends with `write K of N from its byte D: L bytes at byte X.` and no verdict | the machine stood. There is such a line before each call, so the Mac holds the card to K - 1 writes, D bytes, and L more that were asked for (`judge --far`) |
+| the same, and somebody switched it off among the writes | the film may lack the last lines, so those numbers are the least that was asked for. The judge without them says which writes are there and whether one is missing among them |
 | `NOT CLEAN`, or no last line at all | two things, and they are said apart: the card needed help, or nobody knows whether it did |
 
 **What it does not show.** A cut in the middle of a write (section 9, step 6, afterwards); the card's voltage and its clock, which nobody measures, nor a change of either between two questions; heat, age, and hours of use; a file system.

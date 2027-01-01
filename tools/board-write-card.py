@@ -9,7 +9,8 @@ writes leaves where it writes, and the same as before everywhere else. Of a star
 numbers of the program's last word on it, K writes answered, then DONE bytes of the next one, and OUT more asked for, the card is held to these:
 all that was answered is there, of the OUT bytes there may be any whole sectors, and nothing behind them. The machine's server hands the card nothing but whole
 sectors, so one that is new in its first part and old in the rest is the card's own doing, and no start leaves a good card with that.
-BEFORE has to be the card as it was made: the old bytes in each sector of the list.
+BEFORE has to be the card as it was made: the old bytes in each sector of the list. The status of `judge` is 0 for a card that is as it has to be, 1 for one that
+is not, and 2 where there is no judgement.
 The list is made here anew and not taken from the program: usr/board-read/src/write.rs has its own. This never opens a device.
 """
 import argparse
@@ -173,9 +174,9 @@ def judge(read, size: int, pool_at: int, line: bytes, same, far: tuple[int, int,
     if far and not wrong:
         whole, done, out = far
         said.append(f"what was answered is there: {whole} writes, as far as no later one covers them, and {done} bytes of the next one. Nothing else has changed")
-        return True, [*said, f"of the {out} bytes more that were asked for there are {there} of {len(under_way)} sectors, each of them whole"]
+        return True, [*said, *([f"of the {out} bytes more that were asked for there are {there} of {len(under_way)} sectors, each of them whole"] if out else [])]
     for s in wrong[:8]:
-        said.append(f"partition 3, sector {s}: as behind write {have[s] + 1}, and that is less than was answered or more than was asked for")
+        said.append(f"partition 3, sector {s}: " + (f"as behind write {have[s] + 1}" if have[s] >= 0 else "as before the first write") + ", and that is less than was answered or more than was asked for")
     if len(wrong) > 8:
         said.append(f"and {len(wrong) - 8} more such sectors")
     if all(have[s] == row[-1][0] for s, row in rows.items()):
@@ -227,9 +228,13 @@ def main() -> int:
         j.add_argument(name, type=pathlib.Path)
     j.add_argument("--far", type=int, nargs=3, metavar=("K", "DONE", "OUT"))
     a = p.parse_args()
-    try:
-        if a.what == "judge":
+    if a.what == "judge":
+        try:
             return 0 if compare(a.before, a.after, a.written, a.far and tuple(a.far)) else 1
+        except Exception as e:  # Whatever it is, it says nothing of the card, and 1 would.
+            print(f"NO JUDGEMENT: {type(e).__name__}: {e}", file=sys.stderr)
+            return 2
+    try:
         for given in (a.salt, a.new):
             if given is not None and not re.fullmatch("[0-9a-f]{16}", given):
                 p.error("a salt has 16 hex digits")

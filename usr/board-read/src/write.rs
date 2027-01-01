@@ -484,8 +484,9 @@ fn writes(list: &List, read: &mut [u8], out: &mut [u8], far: &mut Option<Far>, u
             if k > 0 {
                 compare(list, p, k, read, until, w)?;
             }
-            w.say(format_args!("write {} of {}: byte {}, {} bytes.", k + 1, list.n, p.at, p.len));
         }
+        // For each call and before it: where nothing comes behind this line, its numbers are those that the Mac holds the card to.
+        w.say(format_args!("write {} of {} from its byte {}: {} bytes at byte {}.", k + 1, list.n, way.done, next.len, next.at));
         let bytes = &mut out[..next.len as usize];
         list.fill(k, next.at, bytes);
         stands(until, w)?;

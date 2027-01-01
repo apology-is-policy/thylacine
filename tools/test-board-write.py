@@ -30,6 +30,7 @@ TESTS = 11
 # the sectors that end within the first 50000. Where 49152 are answered in place of the whole, it has those of 70000 with a =, and with a - no
 # more than those of 30000: a card that has lost what was answered. 14 is behind the parts of sectors 0 and 1, and before these are written whole again. The last call of all is there too: it
 # begins within a sector.
+SAYS = re.compile(r"^write (\d+) of (\d+) from its byte (\d+): (\d+) bytes at byte (\d+)\.$", re.M)
 STOPS = ("right", "1", "1+", "7", "7+", "7~", "7=", "7-", "14", "40", "60+")
 CALL, TAKEN = 31 * 4096, 49_152
 FAULTS = dict(
@@ -92,6 +93,10 @@ FAULTS = dict(
     it_goes_on_behind_an_error=("        if let Err(No::Failed(n)) = r {\n", "        if let Err(No::Failed(n @ ..=-6 | n @ -4..)) = r {\n"),
     nothing_was_written_it_says=("        *far = Some(Far { way, out:", "        let _ = Some(Far { way, out:"),
     the_one_under_way_was_answered=("*far = Some(Far { way, out: (next.len - took) as usize });", "*far = Some(if r.is_ok() { Far { way, out: 0 } } else { Far { way: Way { write: k + 1, done: 0 }, out: 0 } });"),
+    one_line_for_a_write=("        w.say(format_args!(\"write {} of {} from", "        if way.done == 0 { w.say(format_args!(\"write {} of {} from", "next.len, next.at));\n        let bytes", "next.len, next.at)); }\n        let bytes"),
+    the_line_has_the_whole_write=("way.done, next.len, next.at));", "way.done, list.all()[k].len, next.at));"),
+    the_line_does_not_say_where_in_the_write=("k + 1, list.n, way.done, next.len", "k + 1, list.n, 0, next.len"),
+    the_line_comes_behind_the_call=("        w.say(format_args!(\"write {} of {} from its byte {}: {} bytes at byte {}.\", k + 1, list.n, way.done, next.len, next.at));\n", "", "        // What was not answered of this call was asked for.\n", "        w.say(format_args!(\"write {} of {} from its byte {}: {} bytes at byte {}.\", k + 1, list.n, before.done, next.len, next.at));\n"),
     how_far_the_long_one_was_is_not_said=("*far = Some(Far { way,", "*far = Some(Far { way: Way { done: 0, ..way },"),
     what_was_answered_is_not_noted=("        *far = Some(Far { way, out: (next.len - took) as usize });\n", "        if r.is_err() {\n            *far = Some(Far { way, out: (next.len - took) as usize });\n        }\n"),
     the_same_salt_twice=("(plain && numbers && new != card.salt)", "(plain && numbers)"),
@@ -123,6 +128,10 @@ JUDGE = dict(
     one_write_less=("for k, b in reversed(row) if k < whole)", "for k, b in reversed(row) if k < max(0, whole - 1))"),
     how_far_is_not_asked=("            wrong.append(s)\n", "            pass\n"),
     it_ends_anywhere=(" or far[1] + far[2] > length or 0 < length == far[1]", ""),
+    no_judgement_is_a_bad_card=("            return 2\n", "            return 1\n"),
+    no_judgement_is_a_good_card=("            return 2\n", "            return 0\n"),
+    what_is_old_is_behind_a_write=(" if have[s] >= 0 else \"as before the first write\")", ")"),
+    nothing_more_was_asked_for_and_it_is_told=("each of them whole\"] if out else [])", "each of them whole\"])"),
     nothing_beside_for_the_mac=("BESIDE, PIECE = 8,", "BESIDE, PIECE = 7,"),
 )
 
@@ -233,11 +242,24 @@ def judged(tool, cards: pathlib.Path) -> str:
                 return a.read(length) == got
             return tool.judge(read, size + more, begin, line, same, far)
 
+    def film(stop: str) -> tuple[int, int, int]:
+        """What the last line says that names a call: all that is left where the machine stands and nobody says how far it was."""
+        *_, (k, of, done, length, at) = (tuple(map(int, m.groups())) for m in SAYS.finditer((cards / f"{stop}.said").read_text()))
+        if of != len(listed) or at != listed[k - 1][0] + done:
+            bad.append(f"{stop}: the last line has write {k} of {of} at byte {at}")
+        return k - 1, done, length
+
     good, said = look("right")
+    if film("right") != pieces[-1] or not look("right", far=pieces[-1])[0]:
+        bad.append(f"right, and the last line has {film('right')}")
     if not good or len(said) != 1 or not said[0].startswith(f"each sector is as all {len(listed)} writes leave it in the end, and nothing else has changed. "):
         bad.append(f"right: {said}")
     for stop in (cards / "stops").read_text().split()[1:]:
         k, done, out = pieces[int(stop.rstrip("+~=-")) - 1]
+        # Had the machine stood within this call, nobody would know its answer, and no card that it leaves is a bad one.
+        good, said = look(stop, far=film(stop))
+        if film(stop) != (k, done, out) or not good:
+            bad.append(f"{stop}, held to its last line {film(stop)}: {good}, {said}")
         rest = listed[k][1] - done - out
         if stop[-1] in "=-":
             done, out = done + TAKEN, out - TAKEN
@@ -268,7 +290,8 @@ def judged(tool, cards: pathlib.Path) -> str:
                 from_, to = listed[far[0]][0] + far[1] if far[2] else 0, listed[far[0]][0] + far[1] + far[2] if far[2] else 0
                 has = {"+": to, "~": (from_ + 50_000) // 512 * 512, "=": (from_ - TAKEN + 70_000) // 512 * 512}.get(stop[-1], 0)
                 have, asked = max(0, (min(has, to) + 511) // 512 - from_ // 512), (to + 511) // 512 - from_ // 512
-                if said[-1] != f"of the {far[2]} bytes more that were asked for there are {have} of {asked} sectors, each of them whole" or not said[-2].startswith(f"what was answered is there: {far[0]} writes, ") or f" and {far[1]} bytes " not in said[-2] or len(said) != 2:
+                more = [f"of the {far[2]} bytes more that were asked for there are {have} of {asked} sectors, each of them whole"] if far[2] else []
+                if said[1:] != more or not said[0].startswith(f"what was answered is there: {far[0]} writes, ") or f" and {far[1]} bytes " not in said[0]:
                     bad.append(f"{stop}, held to {far}: {have} of {asked} are there, and it says {said}")
     # The seventh call is within the long write, at the place of its sector 992. One sector of what was answered is missing, one is there that
     # nobody asked for, both, one of what was asked for, and such a one in two parts, which no server asks a card for.
@@ -276,8 +299,8 @@ def judged(tool, cards: pathlib.Path) -> str:
         return tool.reads.sector(salt, 3, 2051 + s), tool.fresh(new, 2, 2051 + s)
     (gone, _), (_, more), (before, asked) = map(of_the_long_one, (3, 1500, 1100))
     for name, spoil, right in (
-            ("less than was answered", {3: gone}, "less than was answered or more than was asked for"),
-            ("more than was asked for", {1500: more}, "less than was answered or more than was asked for"),
+            ("less than was answered", {3: gone}, "partition 3, sector 2054: as before the first write, and that is less than was answered or more than was asked for"),
+            ("more than was asked for", {1500: more}, "partition 3, sector 3551: as behind write 3, and that is less than was answered or more than was asked for"),
             ("both", {3: gone, 1500: more}, "less than was answered or more than was asked for"),
             ("a sector of the call", {1100: asked}, None),
             ("its first part", {1100: asked[:100] + before[100:]}, "in two parts, the first 100 bytes as they were asked for and the rest as before"),
@@ -311,6 +334,11 @@ def judged(tool, cards: pathlib.Path) -> str:
     asked = subprocess.run([sys.executable, "-B", tool.__file__, "judge", *(str(cards / name) for name in ("before", "7", "line")), "--far", *map(str, pieces[6])], text=True, capture_output=True, timeout=60)
     if (asked.returncode, asked.stdout.splitlines()[-1:]) != (0, ["THE CARD HAS WHAT WAS ANSWERED, AND NOTHING THAT WAS NOT ASKED FOR"]):
         bad.append(f"the tool by its name: rc {asked.returncode} {asked.stdout[-300:]} {asked.stderr[-200:]}")
+    for after, rc, out, err in (("7", 1, "THE CARD HAS NOT WHAT THE WHOLE LIST LEAVES", ""), ("right", 2, "", "NO JUDGEMENT: ValueError: what lay there before is not "), ("none", 2, "", "NO JUDGEMENT: FileNotFoundError: ")):
+        before = "before" if rc == 1 else "right"
+        asked = subprocess.run([sys.executable, "-B", tool.__file__, "judge", *(str(cards / name) for name in (before, after, "line"))], text=True, capture_output=True, timeout=60)
+        if asked.returncode != rc or "".join(asked.stdout.splitlines()[-1:]) != out or not asked.stderr.startswith(err) or bool(err) != bool(asked.stderr):
+            bad.append(f"the tool by its name, over {before} and {after}: rc {asked.returncode} {asked.stdout[-300:]} {asked.stderr[-200:]}")
     pool = lambda s: begin + s * tool.SECTOR                                   # noqa: E731
     old = lambda s: tool.reads.sector(salt, 3, s)                              # noqa: E731
     free = next(s for s in range(9000, n) if s not in set(tool.prepared(new, n)))

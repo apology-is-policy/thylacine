@@ -204,6 +204,8 @@ impl Hand for Made {
         self.note("write");
         self.now += self.takes;
         self.requests += 1;
+        // Whoever has only the film sees what is asked for now, and not what was.
+        assert!(self.said.last().unwrap().ends_with(&format!(": {} bytes at byte {at}.", bytes.len())), "{:?}", self.said.last());
         self.writes.push((at, bytes.len()));
         self.asked_at.push(self.requests);
         let k = self.writes.len();
@@ -276,16 +278,19 @@ fn a_right_card_is_written_and_read_back() {
     assert!(good, "{:?}", w.said);
     let list = List::new(PLAN);
     // Each write is one of the list, whole and in its order, and before each one but the first its place is read.
-    let mut at = 0;
-    for p in list.all() {
+    let (mut at, mut lines) = (0, vec![]);
+    for (k, p) in list.all().iter().enumerate() {
         let mut far = 0;
         while far < p.len {
             assert_eq!(w.writes[at], (p.at + far, (p.len - far).min(CHUNK as u64) as usize));
+            lines.push(format!("write {} of {} from its byte {far}: {} bytes at byte {}.", k + 1, list.n, w.writes[at].1, p.at + far));
             far += w.writes[at].1 as u64;
             at += 1;
         }
     }
     assert_eq!(at, w.writes.len());
+    // And each call has its line.
+    assert_eq!(w.said.iter().filter(|s| s.starts_with("write ")).collect::<Vec<_>>(), lines.iter().collect::<Vec<_>>());
     let mut log = vec!["start", "attach", "write 2", "open 2", "open 3", "read", "health", "ask", "open 3 to write", "write"];
     log.extend(list.all()[1..].iter().flat_map(|_| ["read", "write"]));
     log.extend(["flush", "read", "close"]);
@@ -298,7 +303,6 @@ fn a_right_card_is_written_and_read_back() {
         assert_eq!(*b != fresh.pool[s], of, "sector {s}");
     }
     assert_eq!(w.pool.len(), fresh.pool.len());
-    assert!(w.said.contains(&format!("write {0} of {0}: byte {1}, 200000 bytes.", list.n, 2051 * S + 100_000)));
     assert!(w.said.contains(&format!("all {} writes were answered and are read back right, with what lies beside them.", list.n)));
     assert_eq!(w.said.iter().filter(|s| *s == "5 writes that are not the next one of the list were asked for and refused.").count(), 1);
     assert!(w.said.contains(&"neither the card's server nor the slot's owner runs. Both did while the card was served.".into()));
