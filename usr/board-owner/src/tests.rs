@@ -187,10 +187,16 @@ fn asks_nothing_about_a_picture() {
 #[test]
 fn the_word_behind_the_grant() {
     assert_eq!(task(&[Some("pool-record=3")]), None);
+    assert_eq!(write_task(&[Some("pool-record=3")]), Some(Task::Record));
+    for bad in [&[Some("record=3")][..], &[Some("ask-only")], &[Some("pool-record=4")],
+                &[Some("pool-record=3"), None], &[Some("pool-record=3"), Some("pool-record=3")]] {
+        assert_eq!(write_task(bad), None, "{bad:?}");
+    }
     assert_eq!(task(&[Some("ask-only")]), Some(Task::AskOnly));
     assert_eq!(task(&[Some("record=3")]), Some(Task::Record));
     for bad in [&[][..], &[None], &[Some("")], &[Some("record")], &[Some("record=4")], &[Some("ask-only "), None], &[Some("ask-only"), Some("record=3")]] {
         assert_eq!(task(bad), None, "{bad:?}");
+        assert_eq!(write_task(bad), None, "{bad:?}");
     }
 }
 
