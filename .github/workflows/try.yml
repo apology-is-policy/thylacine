@@ -1,0 +1,22 @@
+# THROWAWAY: not to land. The program of the first pool over a made up machine, with every planted fault, in eight parts. No card, no guest.
+name: leda-kernel
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+jobs:
+  pool:
+    name: pool-${{ matrix.p }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        p: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rc=0; PART=${{ matrix.p }}/8 python3 -u tools/test-board-pool.py --logs "$PWD/there" --mutants > said 2>&1 || rc=$?
+          echo "SUMMARY pool-${{ matrix.p }} rc=$rc: $(grep -c '^seen' said) seen, $(grep -c '^NOT SEEN' said) missed; $(tail -n 1 said | cut -c1-300)"; grep '^NOT SEEN' said | sed 's/^/SUMMARY /' || true
+          echo "::group::said"; cut -c1-400 said; echo "::endgroup::"; exit $rc

@@ -166,6 +166,9 @@ impl World for Made {
             }
         }
     }
+}
+
+impl Session for Made {
     fn attach(&mut self) -> bool {
         self.call("attach");
         self.serves
@@ -576,7 +579,7 @@ fn the_makers_card_reads_right_and_another_does_not() {
         (Some((file, [cell(462 + 8) * 512, cell(478 + 8) * 512])), [cell(462 + 12) * 512, cell(478 + 12) * 512])
     };
     let mine = card("card.line");
-    let mut read = |line, name| {
+    let read = |line, name| {
         let (file, sizes) = file(name);
         let mut w = Made { file, sizes, ..made() };
         let good = once(Some(line), &mut vec![0; 65536], &mut w);
