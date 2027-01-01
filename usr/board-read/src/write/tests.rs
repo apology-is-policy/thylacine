@@ -51,6 +51,8 @@ struct Made {
     settles: i64,
     log: Vec<&'static str>,
     said: Vec<String>,
+    /// How much had been said when the last write came.
+    named: usize,
 }
 
 fn made() -> Made {
@@ -93,6 +95,7 @@ fn made() -> Made {
         settles: 0,
         log: vec![],
         said: vec![],
+        named: 0,
     }
 }
 
@@ -102,6 +105,10 @@ impl Made {
         if self.log.last() != Some(&what) {
             self.log.push(what);
         }
+    }
+    /// A machine that stands within a request leaves its film and no more. Behind a write that was answered its last line has to be another one.
+    fn filmed(&self) {
+        assert!(self.writes.is_empty() || self.said.len() > self.named, "the last line has a call that was answered: {:?}", self.said.last());
     }
     fn get(&self, s: u64) -> [u8; SECTOR] {
         let mut b = [0; SECTOR];
@@ -175,6 +182,7 @@ impl World for Made {
     }
     fn read(&mut self, which: usize, at: u64, into: &mut [u8]) -> i64 {
         assert_eq!(which, POOL);
+        self.filmed();
         self.note("read");
         self.now += self.takes;
         self.requests += 1;
@@ -204,9 +212,11 @@ impl Hand for Made {
         self.note("write");
         self.now += self.takes;
         self.requests += 1;
+        self.filmed();
         // Whoever has only the film sees what is asked for now, and not what was.
         assert!(self.said.last().unwrap().ends_with(&format!(": {} bytes at byte {at}.", bytes.len())), "{:?}", self.said.last());
         self.writes.push((at, bytes.len()));
+        self.named = self.said.len();
         self.asked_at.push(self.requests);
         let k = self.writes.len();
         let (answer, does) = match self.fails {
@@ -226,6 +236,7 @@ impl Hand for Made {
         answer
     }
     fn settle(&mut self) -> i64 {
+        self.filmed();
         self.note("flush");
         self.settles
     }
@@ -289,8 +300,11 @@ fn a_right_card_is_written_and_read_back() {
         }
     }
     assert_eq!(at, w.writes.len());
-    // And each call has its line.
-    assert_eq!(w.said.iter().filter(|s| s.starts_with("write ")).collect::<Vec<_>>(), lines.iter().collect::<Vec<_>>());
+    // And each call has its line, and what was answered in the end has one.
+    lines.push(format!("all {} writes were answered. Now the flush, and everything is read again.", list.n));
+    lines.push(format!("all {} writes were answered and are read back right, with what lies beside them.", list.n));
+    let first = w.said.iter().position(|s| s.starts_with("write ")).unwrap();
+    assert_eq!(w.said[first..first + lines.len()], lines);
     let mut log = vec!["start", "attach", "write 2", "open 2", "open 3", "read", "health", "ask", "open 3 to write", "write"];
     log.extend(list.all()[1..].iter().flat_map(|_| ["read", "write"]));
     log.extend(["flush", "read", "close"]);
@@ -303,7 +317,6 @@ fn a_right_card_is_written_and_read_back() {
         assert_eq!(*b != fresh.pool[s], of, "sector {s}");
     }
     assert_eq!(w.pool.len(), fresh.pool.len());
-    assert!(w.said.contains(&format!("all {} writes were answered and are read back right, with what lies beside them.", list.n)));
     assert_eq!(w.said.iter().filter(|s| *s == "5 writes that are not the next one of the list were asked for and refused.").count(), 1);
     assert!(w.said.contains(&"neither the card's server nor the slot's owner runs. Both did while the card was served.".into()));
     assert!(!w.said.iter().any(|s| s.contains("NOT CLEAN") || s.contains("had to be repeated")));

@@ -31,6 +31,7 @@ TESTS = 11
 # more than those of 30000: a card that has lost what was answered. 14 is behind the parts of sectors 0 and 1, and before these are written whole again. The last call of all is there too: it
 # begins within a sector.
 SAYS = re.compile(r"^write (\d+) of (\d+) from its byte (\d+): (\d+) bytes at byte (\d+)\.$", re.M)
+ALL = re.compile(r"^all (\d+) writes were answered\. Now the flush, and everything is read again\.$", re.M)
 STOPS = ("right", "1", "1+", "7", "7+", "7~", "7=", "7-", "14", "40", "60+")
 CALL, TAKEN = 31 * 4096, 49_152
 FAULTS = dict(
@@ -93,9 +94,12 @@ FAULTS = dict(
     it_goes_on_behind_an_error=("        if let Err(No::Failed(n)) = r {\n", "        if let Err(No::Failed(n @ ..=-6 | n @ -4..)) = r {\n"),
     nothing_was_written_it_says=("        *far = Some(Far { way, out:", "        let _ = Some(Far { way, out:"),
     the_one_under_way_was_answered=("*far = Some(Far { way, out: (next.len - took) as usize });", "*far = Some(if r.is_ok() { Far { way, out: 0 } } else { Far { way: Way { write: k + 1, done: 0 }, out: 0 } });"),
-    one_line_for_a_write=("        w.say(format_args!(\"write {} of {} from", "        if way.done == 0 { w.say(format_args!(\"write {} of {} from", "next.len, next.at));\n        let bytes", "next.len, next.at)); }\n        let bytes"),
+    one_line_for_a_write=("        w.say(format_args!(\"write {} of {} from", "        if way.done == 0 { w.say(format_args!(\"write {} of {} from", "next.len, next.at));\n        if way", "next.len, next.at)); }\n        if way"),
     the_line_has_the_whole_write=("way.done, next.len, next.at));", "way.done, list.all()[k].len, next.at));"),
     the_line_does_not_say_where_in_the_write=("k + 1, list.n, way.done, next.len", "k + 1, list.n, 0, next.len"),
+    the_line_comes_behind_the_look_at_its_place=("        w.say(format_args!(\"write {} of {} from its byte {}: {} bytes at byte {}.\", k + 1, list.n, way.done, next.len, next.at));\n", "", "        let bytes = &mut out[..next.len as usize];\n", "        w.say(format_args!(\"write {} of {} from its byte {}: {} bytes at byte {}.\", k + 1, list.n, way.done, next.len, next.at));\n        let bytes = &mut out[..next.len as usize];\n"),
+    nobody_says_that_all_were_answered=("        w.say(format_args!(\"all {} writes were answered. Now the flush, and everything is read again.\", list.n));\n", ""),
+    the_flush_is_first=("        w.say(format_args!(\"all {} writes were answered. Now the flush, and everything is read again.\", list.n));\n        let n = w.settle();\n", "        let n = w.settle();\n        w.say(format_args!(\"all {} writes were answered. Now the flush, and everything is read again.\", list.n));\n"),
     the_line_comes_behind_the_call=("        w.say(format_args!(\"write {} of {} from its byte {}: {} bytes at byte {}.\", k + 1, list.n, way.done, next.len, next.at));\n", "", "        // What was not answered of this call was asked for.\n", "        w.say(format_args!(\"write {} of {} from its byte {}: {} bytes at byte {}.\", k + 1, list.n, before.done, next.len, next.at));\n"),
     how_far_the_long_one_was_is_not_said=("*far = Some(Far { way,", "*far = Some(Far { way: Way { done: 0, ..way },"),
     what_was_answered_is_not_noted=("        *far = Some(Far { way, out: (next.len - took) as usize });\n", "        if r.is_err() {\n            *far = Some(Far { way, out: (next.len - took) as usize });\n        }\n"),
@@ -232,9 +236,9 @@ def judged(tool, cards: pathlib.Path) -> str:
                 b.seek(at)
                 got = bytearray(b.read(length))
                 for where, value in spoil:
-                    for i, x in enumerate(value):
-                        if at <= where + i < at + length:
-                            got[where + i - at] = x
+                    a_, e_ = max(at, where), min(at + length, where + len(value))
+                    if a_ < e_:
+                        got[a_ - at:e_ - at] = value[a_ - where:e_ - where]
                 return bytes(got)
 
             def same(at, length, got):
@@ -243,15 +247,24 @@ def judged(tool, cards: pathlib.Path) -> str:
             return tool.judge(read, size + more, begin, line, same, far)
 
     def film(stop: str) -> tuple[int, int, int]:
-        """What the last line says that names a call: all that is left where the machine stands and nobody says how far it was."""
-        *_, (k, of, done, length, at) = (tuple(map(int, m.groups())) for m in SAYS.finditer((cards / f"{stop}.said").read_text()))
+        """What the last line says that names a call, or all of them: all that is left where the machine stands and nobody says how far it was."""
+        said = (cards / f"{stop}.said").read_text()
+        *_, (k, of, done, length, at) = (tuple(map(int, m.groups())) for m in SAYS.finditer(said))
         if of != len(listed) or at != listed[k - 1][0] + done:
             bad.append(f"{stop}: the last line has write {k} of {of} at byte {at}")
-        return k - 1, done, length
+        over = ALL.search(said)
+        return (int(over[1]), 0, 0) if over else (k - 1, done, length)
 
     good, said = look("right")
-    if film("right") != pieces[-1] or not look("right", far=pieces[-1])[0]:
+    if film("right") != (len(listed), 0, 0) or not look("right", far=film("right"))[0]:
         bad.append(f"right, and the last line has {film('right')}")
+    # A card that has lost its last call, or one sector of it, which was answered: it is none by the film of a machine that stands behind it.
+    k, done, out = pieces[-1]
+    lost = [(begin + s * tool.SECTOR, tool.may(tool.states(salt, new, n)[s], new, s, listed[k][0], (k, done, 0))[1]) for s in tool.covered(listed[k][0] + done, out, 0, n)]
+    for what, spoil, why in (("its last call", lost, ""), ("a sector of its last call", lost[9:10], "as behind write 3, and that is less than was answered")):
+        good_, said_ = look("right", spoil, film("right"))
+        if good_ or not any(why in s for s in said_):
+            bad.append(f"{what} is lost, and it is held to the film's end: {good_}, {said_}")
     if not good or len(said) != 1 or not said[0].startswith(f"each sector is as all {len(listed)} writes leave it in the end, and nothing else has changed. "):
         bad.append(f"right: {said}")
     for stop in (cards / "stops").read_text().split()[1:]:

@@ -206,10 +206,17 @@ def compare(before: pathlib.Path, after: pathlib.Path, written: pathlib.Path, fa
     line = written.read_bytes()
     with before.open("rb") as f, after.open("rb") as g, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as a, mmap.mmap(g.fileno(), 0, access=mmap.ACCESS_READ) as b:
         good, said = judge(lambda at, n: b[at:at + n], size, size - told(line)[3] * SECTOR, line, lambda at, n, got: a[at:at + n] == got, far)
-    for what in said:
-        print(what)
-    print(verdict(good, far))
+    for what in [*said, verdict(good, far)]:
+        say(what)
     return good
+
+
+def say(what: str, to: int = 1) -> None:
+    """Past the interpreter's own buffer, whether anybody takes it or not: what was left in there would take the verdict's status with it at the very end."""
+    try:
+        os.write(to, (what + "\n").encode())
+    except OSError:
+        pass
 
 
 def main() -> int:
@@ -232,7 +239,7 @@ def main() -> int:
         try:
             return 0 if compare(a.before, a.after, a.written, a.far and tuple(a.far)) else 1
         except Exception as e:  # Whatever it is, it says nothing of the card, and 1 would.
-            print(f"NO JUDGEMENT: {type(e).__name__}: {e}", file=sys.stderr)
+            say(f"NO JUDGEMENT: {type(e).__name__}: {e}", 2)
             return 2
     try:
         for given in (a.salt, a.new):

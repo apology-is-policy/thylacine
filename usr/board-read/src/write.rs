@@ -340,6 +340,8 @@ fn all(list: &List, room: &mut [u8], w: &mut impl Hand, seen: &mut Watched, far:
         // Only now is there a file that can be written. The card is not asked for that.
         size(list, POOL, Hand::open_both, &mut until, w)?;
         writes(list, read, out, far, &mut until, w)?;
+        // Before anything else is asked of the card: with the last call's own line as the film's last one, a card that lost that call would be good.
+        w.say(format_args!("all {} writes were answered. Now the flush, and everything is read again.", list.n));
         let n = w.settle();
         timely!(w, until.next(w, READING));
         if n != 0 {
@@ -477,6 +479,9 @@ fn writes(list: &List, read: &mut [u8], out: &mut [u8], far: &mut Option<Far>, u
     let mut way = Way::default();
     while let Some(next) = way.next(list) {
         let k = way.write;
+        // For each call, and before its place is looked at too: where nothing comes behind this line, all that went before it was answered, and
+        // the Mac holds the card to that.
+        w.say(format_args!("write {} of {} from its byte {}: {} bytes at byte {}.", k + 1, list.n, way.done, next.len, next.at));
         if way.done == 0 {
             let p = list.all()[k];
             // What is there now: a write before this one that did nothing would be covered by it. Not before the first one: everything was
@@ -485,8 +490,6 @@ fn writes(list: &List, read: &mut [u8], out: &mut [u8], far: &mut Option<Far>, u
                 compare(list, p, k, read, until, w)?;
             }
         }
-        // For each call and before it: where nothing comes behind this line, its numbers are those that the Mac holds the card to.
-        w.say(format_args!("write {} of {} from its byte {}: {} bytes at byte {}.", k + 1, list.n, way.done, next.len, next.at));
         let bytes = &mut out[..next.len as usize];
         list.fill(k, next.at, bytes);
         stands(until, w)?;
