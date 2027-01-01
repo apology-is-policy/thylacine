@@ -370,6 +370,9 @@ The process count is separate. A process can serve multiple tabs, and WebKit can
   of its page to pass on data. This brings the default ceilings to 132 transfers and
   eight per host and port. If both choices are busy, the caller waits in the same
   bounded queue. A worker still receives data in bounded batches.
+  If a service worker needs the network to answer a waiting worker, its requests
+  can use the same worker allowance while the answer is pending. This includes
+  a request already in the queue when the worker starts waiting.
   WebSockets waiting to connect share the stream thread with open sockets. One server that
   takes a long time to accept a connection no longer makes other sockets await its timeout.
   When a page closes a WebSocket, the browser gives it five seconds between writes

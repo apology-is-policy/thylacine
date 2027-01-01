@@ -1,22 +1,29 @@
 #!/usr/bin/env python3
 """boosty-peer.py DIR -- the host's side of ls-halcyon-session-boosty.exp: a page over TLS that only our own authority vouches for.
 
-Makes curl-peer.py's certificates in DIR (new each run) and prints "ports CA TLS FILE NUMBERS" when all listen. It ends with the process that started it.
+Makes curl-peer.py's certificates in DIR (new each run) and prints "ports CA TLS FILE NUMBERS SILENT" when all listen. It ends with the process that started it.
 
   CA    whoever connects gets the authority's certificate, and the connection's end
-  TLS   GET / answers with the page below; its certificate names 10.0.2.2
+  TLS   GET / answers with the page below; its certificate names 10.0.2.2. GET /sockets is a page with five WebSockets: one to SILENT, opened
+        first, and four to /socket that get back what they say, the first of them 350,000 bytes. GET /makes is a page with a link over all of it, to a file of
+        150,000,000 bytes that its service worker makes; /told?asked and /told?all come from that worker when it begins and when it has given everything
   FILE  what comes is written to DIR/taken, up to the connection's end
   NUMBERS  GET /N answers, without TLS, with a small page whose title is "number N"; GET /hold/MB/N with one that has this title only when it has taken so
            much memory, 16 MB five times a second, and keeps it
+  SILENT  takes a connection and never says a word, not even TLS's first
 
-stdout tells what a client did, one line each: "handed", "taken N" with the number of bytes, "refused REASON" for a handshake that the client gave up, "asked VERSION LINE" for a request over TLS, "number N" for a page
+stdout tells what a client did, one line each: "handed", "taken N" with the number of bytes, and "taken N counting" where they count from 0 to 250 and begin anew, as the
+worker's file does, "left" when the line that got no answer has ended, "refused REASON" for a handshake that the client gave up, "asked VERSION LINE" for a request over TLS, "number N" for a page
 with a number, of either kind.
 """
+import base64
+import hashlib
 import http.server
 import importlib.util
 import os
 import re
 import ssl
+import struct
 import sys
 import threading
 
@@ -27,6 +34,67 @@ spec.loader.exec_module(curl_peer)
 PAGE = b"""<!DOCTYPE html><meta charset="utf-8"><title>the page over TLS</title>
 <style>html { background: #5a2ca0; color: white; font: 20px sans-serif }</style><p>Our own authority vouches for this server.
 """
+
+
+SOCKETS = b"""<!DOCTYPE html><title>opens its sockets</title>
+<script>
+const silent = new WebSocket(`wss://${location.hostname}:SILENT/`);
+let answered = 0;
+for (let i = 0; i < 4; ++i) {
+    const line = new WebSocket(`wss://${location.host}/socket`), word = i ? `word ${i}` : "boosty ".repeat(50000);
+    line.onopen = () => line.send(word);
+    line.onmessage = event => {
+        if (event.data === word)
+            line.close(4000 + i, "enough");
+        else
+            document.title = `socket ${i} says something else`;
+    };
+    line.onclose = event => {
+        if (event.code !== 4000 + i || !event.wasClean)
+            document.title = `socket ${i} ended with ${event.code}`;
+        else if (++answered === 4)
+            document.title = "four sockets answered";
+    };
+}
+</script>
+"""
+
+
+SIZE = 150000000
+BLOCK = bytes(range(251)) * 4096
+
+
+MAKES = b"""<!DOCTYPE html><title>waits for its worker</title><style>html { background: #a05a2c }</style><a href="/made" style="position: fixed; inset: 0"></a>
+<script>
+navigator.serviceWorker.register("/makes.js").then(() => navigator.serviceWorker.ready).then(async () => {
+    while (!navigator.serviceWorker.controller)
+        await new Promise(done => setTimeout(done, 50));
+    document.title = "a worker is there";
+}).catch(error => { document.title = `no worker: ${error}`; });
+</script>
+"""
+
+
+WORKER = b"""const block = new Uint8Array(251 * 4096).map((_, i) => i %% 251);
+onactivate = event => event.waitUntil(clients.claim());
+onfetch = event => {
+    if (new URL(event.request.url).pathname !== "/made")
+        return;
+    let left = %d;
+    fetch("/told?asked");
+    event.respondWith(new Response(new ReadableStream({
+        async pull(stream) {
+            const part = block.slice(0, left);
+            left -= part.length;
+            stream.enqueue(part);
+            if (!left) {
+                await fetch("/told?all");
+                stream.close();
+            }
+        }
+    }), { headers: { "Content-Type": "application/octet-stream", "Content-Disposition": 'attachment; filename="made.bin"', "Content-Length": "%d" } }));
+};
+""" % (SIZE, SIZE)
 
 
 HOLD = b"""<!DOCTYPE html><title>takes its memory</title><p>It keeps %d MB.
@@ -63,11 +131,24 @@ class Authority(curl_peer.socketserver.BaseRequestHandler):
 
 class Taker(curl_peer.socketserver.BaseRequestHandler):
     def handle(self):
+        counting = True
         with open(f"{sys.argv[1]}/taken", "wb") as f:
             while part := self.request.recv(65536):
+                begin = f.tell() % 251
+                counting = counting and part == BLOCK[begin : begin + len(part)]
                 f.write(part)
             size = f.tell()
-        say("taken", size)
+        say("taken", size, *(["counting"] if counting else []))
+
+
+class Silent(curl_peer.socketserver.BaseRequestHandler):
+    def handle(self):
+        try:
+            while self.request.recv(65536):
+                pass
+        except OSError:
+            pass
+        say("left")
 
 
 class Page(http.server.BaseHTTPRequestHandler):
@@ -75,13 +156,50 @@ class Page(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         say("asked", self.connection.version(), self.requestline)
-        found = self.path == "/"
-        body = PAGE if found else b""
-        self.send_response(200 if found else 404)
-        for name, value in (("Content-Type", "text/html"), ("Content-Length", str(len(body))), ("Cache-Control", "no-store")):
+        path = self.path.partition("?")[0]
+        if path == "/socket":
+            return self.socket()
+        kind, body = {
+            "/": ("text/html", PAGE),
+            "/sockets": ("text/html", SOCKETS.replace(b"SILENT", b"%d" % self.server.silent)),
+            "/makes": ("text/html", MAKES),
+            "/makes.js": ("text/javascript", WORKER),
+            "/told": ("text/plain", b""),
+        }.get(path, (None, b""))
+        self.send_response(200 if kind else 404)
+        for name, value in (("Content-Type", kind or "text/html"), ("Content-Length", str(len(body))), ("Cache-Control", "no-store")):
             self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
+
+    def socket(self):
+        self.close_connection = True
+        word = base64.b64encode(hashlib.sha1((self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        self.send_response(101)
+        for header, value in (("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Accept", word)):
+            self.send_header(header, value)
+        self.end_headers()
+        kind = None
+        said = b""
+        while kind != 8:
+            first, size = self.exactly(2)
+            size &= 127
+            if size > 125:
+                size = struct.unpack(*((">H", self.exactly(2)) if size == 126 else (">Q", self.exactly(8))))[0]
+            mask = self.exactly(4) * (size // 4 + 1)
+            part = (int.from_bytes(self.exactly(size), "big") ^ int.from_bytes(mask[:size], "big")).to_bytes(size, "big")
+            kind = first & 15 or kind
+            said += part
+            if first & 128:
+                size = len(said)
+                self.wfile.write(bytes([128 | kind]) + (bytes([size]) if size < 126 else b"\x7e" + struct.pack(">H", size) if size < 65536 else b"\x7f" + struct.pack(">Q", size)) + said)
+                said = b""
+
+    def exactly(self, size):
+        got = self.rfile.read(size)
+        if len(got) < size:
+            raise ConnectionError("a WebSocket has ended without a goodbye")
+        return got
 
     def log_message(self, *_):
         pass
@@ -119,13 +237,14 @@ def main():
     d = sys.argv[1]
     threading.Thread(target=curl_peer.with_parent, args=(os.getppid(),), daemon=True).start()
     curl_peer.certificates(d)
-    authority, taker, numbers = (curl_peer.Server(("127.0.0.1", 0), handler) for handler in (Authority, Taker, Number))
+    authority, taker, numbers, silent = (curl_peer.Server(("127.0.0.1", 0), handler) for handler in (Authority, Taker, Number, Silent))
     page = Secure(("127.0.0.1", 0), Page)
     page.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     page.context.load_cert_chain(f"{d}/peer.pem", f"{d}/peer.key")
-    for server in (authority, taker, numbers):
+    page.silent = silent.server_address[1]
+    for server in (authority, taker, numbers, silent):
         threading.Thread(target=server.serve_forever, daemon=True).start()
-    say("ports", *(server.server_address[1] for server in (authority, page, taker, numbers)))
+    say("ports", *(server.server_address[1] for server in (authority, page, taker, numbers, silent)))
     page.serve_forever()
 
 

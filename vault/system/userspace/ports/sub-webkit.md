@@ -1113,6 +1113,21 @@ under `thylacine/`.
     The existing waiting limits and order apply. Recheck both choices on every
     retirement. The multi handle allows four more transfers and two more per host
     than the base limits from 0019. At default settings that is 132 and eight.
+  - A service worker may need the network to answer a worker that waits. On a
+    subresource load from its own connection, match the service worker's page proxy
+    and capture its worker ID and a weak reference to that context. Carry the check
+    through preflights, redirects and retries inside the network process. These loads
+    skip the earlier low-priority wait so that curl can reconsider them.
+  - Try ordinary admission first. When a worker place fits, check on the main loop
+    that the sender still has that context and the same service worker has a live
+    fetch for a directly waiting worker. Exclude completed events and answers from
+    the preloader. A service worker's own request cannot pass this eligibility on.
+    Register the event before rescanning this sender's queued requests. The answer
+    may share an earlier fetch. Losing the event removes eligibility on the next
+    check. An admitted request keeps its charge through handle removal.
+  - While the worker waits, another request of the same service worker can use that
+    place too. The network process does not know which JavaScript promise will
+    supply the answer. The same worker limits apply, with no change to receipts.
   - This bounds data on the way to the page or worker per active request. A page may
     retain data it consumes. Cache admission still has its own limit. The worker's
     outgoing messages after approval and a script's own stream queue are separate.

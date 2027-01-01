@@ -837,8 +837,9 @@ Source review found that a helper could return to libc cleanup with curl workers
 Patch 0017 ends helpers directly after explicit finalization and avoids a second storage close
 after UI disconnect. Self-review covered the storage queue, cookie database, curl caches,
 diagnostic output, startup failure and the page's network connection failure. The Linux
-`helperexit` test distinguishes startup rejection from successful finalization. Main owns the
-browser runs. The original three traces alone cannot establish their cause.
+`helperexit` test distinguishes startup rejection from successful finalization. The original
+three traces alone cannot establish their cause; the 24 of the next paragraph can. With this
+patch alone none of 400 ends on Linux fell (run 53090515692).
 
 **Retiring Alt-Svc (patch 0018, 2027-01-01).** Main reproduced 24 network process crashes
 with the round 220 engine in Linux run 53084933511. Complete traces show curl closing a handle
@@ -846,8 +847,9 @@ on its worker during process cleanup. Saving Alt-Svc on handle close also costs 
 and can leave temporary files. Patch 0017 addresses helper lifetime independently. Patch 0018
 disables Alt-Svc, suppresses the directory and removes old list and temporary files. Self-review
 covered the store lock, links, bounded batches and the shared startup deadline. Linux checks
-cover a fresh HTTP visit, private and second launches, old files and directory links. Browser
-verification remains with Main.
+cover a fresh HTTP visit, private and second launches, old files and directory links. With both
+patches none of 400 ends fell, and no home held a list or a temporary file of one (run 53092548698).
+Round 224 had every run right and saw planted faults 407 to 411.
 
 **Connections for navigation (patch 0019, 2027-01-01).** A page could occupy curl's
 whole pool across many hosts. WebSockets ran outside that pool. Both now ask the same
@@ -1012,6 +1014,30 @@ stand-ins reproduced the old stall at five and six, passed the four-request and
 empty-body controls, and drained the revised cases. Main has the browser rerun
 and `loads-led-few` control. Runtime results for this revision are pending.
 
+**Service workers answering waiting workers (0024, 2027-01-01).** Main's Linux
+round 233 passed `loads-sync`, `loads-sync-worker`, `loads-sync-imports`,
+`loads-sync-asks`, `loads-sync-led`, `loads-sync-same`, `loads-sync-both`,
+`loads-led-asks`, `loads-led-few`, `loads-withdrawn` and `loads-drains` three
+times each. This covers the previous two fixes. The new `loads-sync-served`
+stalled three times and passed three times without 0024. The dedicated worker
+held five paused responses and waited for the service worker. That worker needed
+one of those places to fetch its answer.
+
+Use the existing worker reserve while the same service worker has a matching
+open fetch. Check at admission, including preflight and later hops. When an
+event joins an earlier request, reconsider the sender's queue after publishing
+the event. Self-review covered cancellation, replacement of the context, fixed
+charges through removal and the scope of the check. It applies to all requests
+of that service worker while it answers, since the network process cannot
+identify the JavaScript promise supplying the answer.
+
+All 24 patches replayed. Host Clang checked the curl request and scheduler, and
+the context fragments with WebKit's WTF types. Fifteen compile-time queue cases
+and a separate event matching check passed with stand-ins. They caught eight
+variants across admission, rechecking, sender, context, page, worker and event
+lifetime. Browser runs of this change, including `loads-sync-served` and
+`loads-sync-served-late`, are pending with Main.
+
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 
 | Phase | What | Exit |
@@ -1061,6 +1087,8 @@ and `loads-led-few` control. Runtime results for this revision are pending.
 | **B-5** | **LANDED 2026-12-30 `174cbcd03`** (off by default, not confined: that is B-6's). WebCore + WebKit2 headless, `PORT=Thylacine` modelled on PlayStation: patches 0009 to 0012 over `webkitgtk-2.54.6`, `tools/build.sh webkit`, `/webkit/pagepaint`, baked by `THYLACINE_BAKE_WEBKIT=1`. P5 (EGL), read: the port paints with Skia on the CPU, so EGL and GLES are there to link against and no more. O-2 (which WebKit line to track), measured: the pin is on the stable line `webkitglib/2.54`. Audit, Opus 5.6 on Opus 5.6: r1 0/2/7/6, r2 0/3/9/4, r3 0/1/3/7, closed. | MET: `ls-webkit` paints a page on the device and a judge looks at the picture; `ls-jsc`, `ls-libs`, `ls-curl` |
 | **B-6, the engine's half** | **LANDED 2027-01-01 `892b650c4`** (off by default, no window yet). Patch 0013: a page's process is born confined in the fonts' directory, the network's in a root of four things that the browser puts together, both without an environment and with one capability, random numbers (`CAP_CSPRNG_READ`); the browser reads local pages for them and decides which website a process may speak for; memory and work under way have limits for each site and connection. Kernel: `SYS_CHROOT` and `SYS_PIVOT_ROOT` take an opened directory. Tests in `usr/ports/webkit/tests/linux`. Audit: fourteen rounds, the last 0/0/0/3. | MET: on Linux every walk is right and every planted fault is seen; on the device `ls-webkit`, `ls-jsc`, `ls-curl` |
 | **B-6b, the window** | **LANDED 2027-01-01 `18e86c409`** (off by default). `usr/boosty` and patch 0014: a line of tabs, an address line and a page in one tile; `boosty` is on the shell's search list. The address line is the browser's alone, keys go to the page that it names, and every request of the user's has one owner and one end. No menu, dialogs, clipboard or downloads yet (0015, 0016). Tests in `usr/ports/webkit/tests/linux/windowtest.sh`. Audit: eight rounds, the last 0/0/3/1. | on Linux every run is right and every planted fault is seen; on the device `ls-webkit`: 2027-01-01, and with it ls-jsc, ergo-1 and ls-halcyon-boosty, the browser in a tile of Halcyon |
+| **B-6d, B-6e, tabs and what passes through them** | **LANDED 2027-01-01 `2fd59d858`** (off by default). Patches 0015 and 0016: tabs behind fall asleep when memory is short, a memory account for each page's process, questions and lists of a page, a finder, downloads and chosen files, the browser's own clipboard, dragging within a page. Tests in `usr/ports/webkit/tests/linux/windowtest.sh`. Audit: five rounds, the last 0/0/3/12. | on Linux every run is right and every planted fault is seen; on the device: the host gate, the whole boot, ls-webkit, ls-jsc, ergo-1, ls-halcyon-boosty, and ls-halcyon-session-boosty with 70 tabs |
+| **B-6, the end of a helper** | **LANDED 2027-01-01 `77c564006`** (off by default). Patch 0017: a helper closes its stores and then ends all its threads at once. Patch 0018: no list of other servers on the disk (Alt-Svc), and the old one goes. Tests `helperexit.sh`, `littertest.sh` and the run `keeps-no-list` in `usr/ports/webkit/tests/linux`. | Linux: 0 falls in 400 ends, 24 before; no list and no leftover in any home; on the device: the host gate, the whole boot, `ls-webkit`, `ls-jsc`, `ergo-1` and both window scenarios, one with 70 tabs |
 | **B-6** | **IN PROGRESS.** The chrome on Tapestry; P6; the constructed namespaces with deny-path probes. On `main`: the kernel half of the confined engine (operator vote 247, 2026-12-31): `SYS_MOUNT` takes every member of a union, so `/lib/font` and the certificates reach a page's and the network's process whole, and `SPAWN_ROOT_CONFINED` gives a confined child its root at birth. Audit, Opus 5.6 on Opus 5.6: r1 1/0/2/3, r2 0/0/2/7, r3 0/0/0/5, closed. Next: the engine's own half, the window, the tabs. | a TLS page in a tile; content Proc proven unable to open `/net` |
 | **B-7** | Hardening, fuzz posture, the owed invariant ENFORCED, the Operator's Manual section. | arc close |
 | **R** | **aux**: Rust `std` for Thylacine, the crate tail, then Servo. Brief: `docs/handoffs/041-rust-std-track-to-aux.md`. aux's design `docs/RUST-STD-DESIGN.md` was RATIFIED by the operator 2026-09-21 (on `aux-3` @`4cce758d`, not yet on `main`): target `aarch64-unknown-thylacine`, family unix over Pouch; and **O-5 decided: `std`-on-Pouch is a sanctioned THIRD substrate for new first-party programs, not ports only** -- an ARCHITECTURE 3.5 amendment that main owes. R-0 (the target JSON, the `libc` module, the `std` arms) is in progress; it consumes Pouch 0033/0034/0035 from `main`. | a `std` hello built by cargo and run on the device |

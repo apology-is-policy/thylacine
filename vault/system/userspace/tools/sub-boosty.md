@@ -422,6 +422,11 @@ Not measured on Thylacine. A turn paints what changed and nothing else; the pict
 - The answer of a form is looked for in the cache first. That load fails when it is not there, and the next one, which asks whether the form may be sent again, takes its number along (`FrameLoader::retryAfterFailedCacheOnlyMainResourceLoad`; `back-form`, `back-form-far`). "Not now" ends what the user has asked for only when the question came of that; a page that goes back by itself leaves it alone (`asks-own`).
 - What the page's process still has before it when its user ends a load: the browser's leave to go back may come after the end (`WebPage::stopLoading` forgets the question; `back-escape`).
 - A tab that a page has opened without an address has no entry in the history. When its process is gone nothing can be loaded again, no process is begun for it, and nothing says that Ctrl+R would help (`WKPageBeginReload`, `Tab::withWayBack`; `ended-nothing`).
+- With five transfers paused at one server, can a service worker answer a worker
+  waiting at that server? Exercise both a new request (`loads-sync-served`) and
+  an earlier request shared by two events (`loads-sync-served-late`), and one of low
+  priority that needs its server's leave first (`loads-sync-served-asks`). Fault 446
+  drops the caller and the service worker check together on a CORS preflight.
 - Every new state of a tab: what does the line say, who has the keys, what ends it? `windowtest.sh` has a run for each.
   `windowplant.py` takes each of these rules back once, and `windowplanted.sh` asks that its run turns red then. The step `losses!` reads how often the user's request was ended by others (`Tab::timesLost`): a run that
   arrives in the end says nothing of the way there.
