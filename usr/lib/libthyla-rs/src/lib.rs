@@ -442,6 +442,7 @@ pub const T_UNLINK_REMOVEDIR: u32     = 0x200;
 pub const T_WSTAT_MODE: u32           = 0x1;
 pub const T_WSTAT_UID: u32            = 0x2;
 pub const T_WSTAT_GID: u32            = 0x4;
+pub const T_WSTAT_SIZE: u32           = 0x8;
 pub const T_WSTAT_ATIME: u32          = 0x10;
 pub const T_WSTAT_MTIME: u32          = 0x20;
 pub const T_WSTAT_ATIME_SET: u32      = 0x80;
@@ -4095,6 +4096,27 @@ pub unsafe fn t_wstat(fd: i64, valid: u32, mode: u32, uid: u32, gid: u32) -> i64
         in("x2") mode as u64,
         in("x3") uid as u64,
         in("x4") gid as u64,
+        in("x8") T_SYS_WSTAT,
+        options(nostack)
+    );
+    x0
+}
+
+// t_wstat_size — give the open file `fd` the length `size`: what is added is
+// zeros. Needs a handle that can write. Returns 0 / -errno (EBADF, EINVAL,
+// EACCES, EOPNOTSUPP, the server's).
+#[inline(always)]
+pub unsafe fn t_wstat_size(fd: i64, size: u64) -> i64 {
+    let mut x0: i64 = fd;
+    asm!(
+        svc!(),
+        inlateout("x0") x0,
+        in("x1") T_WSTAT_SIZE as u64,
+        in("x2") 0u64,
+        in("x3") 0u64,
+        in("x4") 0u64,
+        in("x5") size,
+        in("x6") 0u64,
         in("x8") T_SYS_WSTAT,
         options(nostack)
     );

@@ -70,7 +70,7 @@ FAULTS = dict(
     the_start_counts_as_standing=("    timely!(w, until.next(w, READING));\n    // Behind", "    let there = until.before;\n    timely!(w, until.next(w, READING));\n    // Behind", "what the start took is no time that the slot has stood.\n    let there = until.before;\n", "what the start took is no time that the slot has stood.\n"),
     health_is_not_asked=("        clean(&mut until, w)?;\n", ""),
     health_is_not_believed=("    if !good {\n", "    if false {\n"),
-    health_with_a_beginning=("matches!(said, Some(", "matches!(said.map(|t| &t[..t.len().min(50)]), Some("),
+    health_with_a_beginning=("    matches!(said, b\"repeated", "    matches!(&said[..said.len().min(50)], b\"repeated"),
     two_writes_alike=("    if !list.tells() {\n", "    if false {\n"),
     only_the_old_bytes_are_unlike=("(0..=k).filter(", "(0..=0).filter("),
     a_word_before_the_question=("        _ => void!(w, \"{}\", MAY.other),\n", "        _ => {}\n"),

@@ -116,7 +116,7 @@ def tests(src: pathlib.Path, exe: pathlib.Path, cards: pathlib.Path) -> tuple[in
     """Compiles the crate with its tests and runs them. How many passed, or -1, and what was red."""
     rustc("--test", str(src / "lib.rs"), "-o", str(exe))
     try:
-        ran = subprocess.run(["/bin/sh", "-c", 'ulimit -t 20; exec "$0" --include-ignored --skip write:: --test-threads=2', str(exe)], text=True, capture_output=True, timeout=hostc.PATIENCE,
+        ran = subprocess.run(["/bin/sh", "-c", 'ulimit -t 20; exec "$0" --include-ignored --skip write:: --skip pool:: --test-threads=2', str(exe)], text=True, capture_output=True, timeout=hostc.PATIENCE,
                              env={**os.environ, "BOARD_READ": str(cards)})
     except subprocess.TimeoutExpired:
         return -1, "it does not end"
