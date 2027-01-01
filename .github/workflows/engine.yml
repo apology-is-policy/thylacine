@@ -92,6 +92,8 @@ jobs:
           if [ -f .b5/helperexit.sh ]; then ( cd "$RUNNER_TEMP"; n=0; bash helperexit.sh /home/runner/b "$PWD/helperexit-0" > helperexit-0.out 2>&1 || n=$?; f=0; BOOSTY_PLANTED=407 bash helperexit.sh /home/runner/b "$PWD/helperexit-407" > helperexit-407.out 2>&1 || f=$?; r=1; [ $n = 0 ] && [ $f != 0 ] && grep -q '^HELPER RED normal exit' helperexit-407.out && r=0; echo "STEP helperexit-planted rc $r 0s (without the fault $n, with it $f)" | tee -a steps; tail -n 3 helperexit-0.out helperexit-407.out | cut -c1-300; cat helperexit-407/normal.out ); fi
           cd "$RUNNER_TEMP"; s=$(date +%s); bash windowplanted.sh /home/runner/b/bin/boosty "$PWD/pagepaint" "$PWD/winplanted" > windowplanted.out 2>&1 || true
           e=$(tail -n 1 windowplanted.out | grep -c '^WINDOWPLANTED END 0 red$' || true); echo "STEP windowplanted rc $((1-e)) $(( $(date +%s) - s ))s" | tee -a steps; cut -c1-300 windowplanted.out; rm -f core.*
+          if [ -f helperexit.sh ]; then r=0; for f in 0:altsvc 0:altsvc-link 409:altsvc 410:altsvc 411:altsvc-link; do n=${f%%:*} g=${f#*:}; o=littered-$n-$g.out; BOOSTY_PLANTED=$n bash "$GITHUB_WORKSPACE/.b5/littertest.sh" "$PWD/pagepaint" "$PWD/littered-$n-$g" "$g" > "$o" 2>&1 || true
+            if [ $n = 0 ]; then tail -n 1 "$o" | grep -q '^LITTER END 0 red$' && grep -q "^LITTER ok $g: " "$o"; else grep "^LITTER RED $g: " "$o" | grep -q 'the page: 0$'; fi && w=right || { w=WRONG; r=1; }; echo "LITTERED $n $g $w: $(grep '^LITTER [okRED]* ' "$o" | cut -c1-140 | tr '\n' ';')"; done; echo "STEP littered rc $r 0s" | tee -a steps; fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
