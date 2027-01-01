@@ -125,3 +125,4 @@ What each patch changes, and why, is recorded in `docs/browser-status.md`.
 | 0023 | keep the service worker through the save decision and transfer | `webkit` |
 | 0024 | pause asynchronous HTTP delivery behind a busy page or a pending worker save and keep synchronous loads moving | `webkit` |
 | 0025 | wait for the file writer or page before reading more service worker data | `webkit` |
+| 0026 | deliver buffered fetch bytes when a reader resumes on an open response | `webkit` |

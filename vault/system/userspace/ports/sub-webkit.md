@@ -30,6 +30,7 @@ code:
   - usr/ports/webkit/patches/0023-thylacine-worker-download-b6.patch
   - usr/ports/webkit/patches/0024-thylacine-load-flow-b6.patch
   - usr/ports/webkit/patches/0025-thylacine-worker-delivery-b6.patch
+  - usr/ports/webkit/patches/0026-thylacine-fetch-byte-pull-b6.patch
   - cmake/Toolchain-aarch64-pouch-cxx.cmake
   - cmake/Platform/Thylacine.cmake
   - usr/ports/webkit/sunspider-run.js
@@ -1132,6 +1133,19 @@ under `thylacine/`.
   - This bounds data on the way to the page or worker per active request. A page may
     retain data it consumes. Cache admission still has its own limit. Patch 0025
     covers the service worker's outgoing messages after approval.
+- *Reading an open fetch response* (patch 0026). While a page is busy the
+  loader can append bytes to the body consumer. On the next byte stream pull,
+  store the promise first. Feed any buffered bytes to the same published source
+  immediately. The first synchronous pull precedes publication. Let the owner
+  start the stream and supply initial data. An empty buffer leaves the pull
+  pending, including when a blob or form producer has yet to supply its bytes.
+  - During enqueue the controller is already pulling. New demand sets
+    `m_pullAgain`. The controller handles the returned promise through a
+    reaction even when it has already resolved. This also covers a read into
+    a caller's buffer that still needs bytes after the first enqueue.
+  - Cancellation settles the outstanding byte pull. Check source identity
+    again after enqueue before resolving or closing. On success the final
+    bytes precede the single close. No extra network event or timer is needed.
 - *Opening WebSockets* (patch 0021). The stream thread has its own curl multi handle.
   Drive pending connections together. Each completion identifies its stream by easy handle.
   A successful `CONNECT_ONLY` handle stays on this multi through the last send or receive.
@@ -1339,6 +1353,13 @@ under `thylacine/`.
   offset in the unsent buffer and make each piece only when it fits. The connection
   lock covers this queue, the offset and the outstanding numbers. Never run the
   JavaScript continuation under that lock.
+  - Send the first nonempty chunk immediately. While a receipt is outstanding,
+    collect chunks smaller than 256 KiB under the same lock. Submit them as one
+    numbered piece at 64 chunks or when their total reaches 256 KiB. The chunk
+    crossing that threshold keeps the group below 512 KiB. Queue a short group
+    before a larger buffer, at EOF or when the last outstanding receipt arrives.
+    Thus an open stream can wait for the page to read its last bytes without
+    having to produce more. Clear the group on failure or cancellation.
   - The file queue posts a confirmation with its progress only after `writeAll`
     succeeds. Use the original worker connection on the main loop, where a stopped
     download or detached context cannot send. On the page path reuse 0024's
