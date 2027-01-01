@@ -23,6 +23,49 @@ needed the operator.
 
 ---
 
+## 2027-01-01 -- leda and Astra: a start that writes, rehearsed to its last byte
+
+**What it is.** The next start of the uConsole writes 104 listed places into the card's third partition, from RAM and with no pool, reads them back and stops (BOARD-STORAGE-DESIGN 13). What is on the card says the Mac, from two pictures of every byte, one from before the start and one from behind it. The operator approved the plan and the third file of the card's server, `health` (votes 65 and 66, 2026-12-31). That is a yes to build and to rehearse. No card was prepared, and the unit has not been touched.
+
+**The halves.** Mine are the program, the list, `health` and the Mac's judge and scripts. Astra's are the Warden's entry with the pool's clock contract and the leave to write, which comes only behind five good answers to a question that is asked when everything else is done. Each read the other's half.
+
+**What the reviews found.** Five rounds, no P0 and no P1.
+
+- *A half that was answered and not counted (69).* A write of 128 KiB is two messages to the server, for one takes 126,976 bytes. The program told such a call as one that was asked for and not answered, so the judge would have cleared a card that lost the first half. One call is one message now, and a short answer counts for what it says.
+- *A judge that was too kind (70).* It passed a sector with new bytes in its first part and old ones behind them, and it passed the same picture given twice. The server hands the card whole sectors, so a torn one is the card's own doing, and is no good card.
+- *The film had one line for a write and not for a call (71).* Where the machine stands within a long write nobody could tell the judge how far it was. There is a line before each of the 113 calls now, and the tests hold every possible stop to the last line alone.
+- *A cure that opened the next window (71).* Round 70 had asked that a pressed key must not pass for a card that is untouched. I caught the key in one more place, and a second key could still turn a written card into "NOTHING WRITTEN". No key throws anything now: it leaves a word, and the program looks for it where it can end in order.
+- *A guard that looked once (71).* The program that keeps the Mac from mounting the card ended when it saw no card at one look. A reader that loses the card for two seconds would have been enough. It goes on for ten minutes behind the last sight.
+
+- *The film's last line named a call that was answered (72).* The line for a call came behind the look at its place, and behind the last call there was none. A card that says yes, loses that write and hangs the machine would have been called good: the very card that the judge is for. The line comes before the look now, and one more stands between the last answer and the flush.
+- *A fault run that proved nothing (72).* My test of the script that prepares the card said "168 of 168 planted faults seen", and I told the operator so. Its first judgement used up a list that all the later ones shared, so six cases were red with nothing planted, and every fault was "seen" by them. Two were not. Each of the four fault runs now judges the unchanged source a second time first, and wants no red. What I had told the operator was corrected the same hour.
+- *A card that is ejected and stays in the reader (72).* The Mac is kept from it for ten minutes more, and a reader can give it back after a sleep. The program and the page say now that it has to come out at once.
+
+- *The film is not what the program says (73).* All tests took the program's lines for the film. The film is the monitor, and a kernel thread paints that ten times a second: the card could be some calls ahead of it. The program waits three tenths of a second behind each line now, and the tests work out at every request what a film would have by then. What stays is Astra's: the last call that such a film names is open, for the machine may have stood behind its answer, and the Mac's word covers what went before it.
+- *A rehearsal that could not run.* The script that plays the card's preparation with the Mac's own commands had never run since the writing plan came, for it wanted a disk of the real card's size. The review read it and found nothing; it would have stopped at its second step. It has a made-up card of its own size now, and its last leg is what comes next for the real one: a writing plan over a card that was ours and that the Mac had mounted.
+
+**The landing run's own red.** The test of the tool that makes the card's image had cases of last night that shared four names. The tool leaves what it began for somebody to look at, so the second case with a name was refused for that, and seven refusals had never been tried. Each has its name now, and all fifteen are refused for what they are there for.
+
+**An eject that is refused.** On GitHub's Macs the eject of the made-up card was refused as busy now and then, for more than a minute. `lsof` as root showed nobody but our own program with the disk open, so macOS itself holds it. I had written down a guess before that probe, and it was wrong. The picture from before the start has its final name only when the card is really out, and where the Mac does not let go of it a person is asked to take it out.
+
+**The boot's own line.** The kernel needs 537.7 ms on the unit until its last boot line, and its line held that against the 500 ms of the vision, which are meant for the banner. It says three figures now: until the line, until the banner, and what the boot CPU waited for the serial wire.
+
+**Evidence.** The program: 7a50e3da0, 11 tests and 106 planted faults, all seen; sixteen guests over QEMU's card of 4 GiB, each as it has to be, among them an owner that falls silent just before the half minute is over and a card that is pulled within a write. The Mac's scripts, which know the one card and stay outside of the repository: 300 planted faults seen in four tests, none red with nothing planted; the whole course three times and the card's preparation once on GitHub's Macs, with the Mac's own commands over made-up disks. The kernel on GitHub at 9b6784dce, on 1, 4 and 8 CPUs: every test as on main, and `uart.waits_counted` is new. On the Mac at 6a0294037, a ci image over Stratum 67f83068: the whole boot with 3601 of 3605 tests and the usual four skipped, ls-ci, ls-5, git-shell and ls-power-cut, and all 119 host programs that can run by themselves. What came in behind that run is the cure of round 73, which no installed image has in it; over 966070e28 the tests of both programs, of the packer and of the Warden's card ran on the Mac once more. How long a painting of the monitor lasts is from the unit's own film of 2026-12-31: four large ones, each in a single picture of 33 ms.
+
+**Open.** The card, its preparation and the start, each a question of its own for the operator. What no rehearsal shows: a power cut within a write, the card's voltage and clock, and hours of use.
+
+## 2027-01-01 -- aux: the save that shut everybody out
+
+**What it was.** Copying many small files stood still for more than a second now and then. Each change claims, at the worst case, the metadata nodes that its commit will need, about twenty times what is then written. The one that finds no room wrote out every buffered file and committed, with the pool shut to everybody. Stratum's timed commit did the same with whatever came during its own drain.
+
+**The cure (Stratum 67f83068).** The commit comes early, on the timer's thread and file by file beside the others: at half of the room, or at 128 MiB of nodes. It drains again while much came meanwhile, and begins in the last quarter of its time when many files wait, so that the 5 seconds stand.
+
+**What was measured, and where.** First with Stratum's library alone on the Mac, at 100 us a write. A first build of it had the test hooks on, which walk every extent for each write; its times meant nothing and were thrown away. Then in a guest, old and new and new and old, with nothing but `bin/stratumd` exchanged: 90 copies of a tree of 425 files. The longest was 1.54 s before in both runs, with five and four over a second, and 0.36 s with the cure. All 90 took 15.7 s before and 15.5 s after. The other run of the new one had a reviewer's tests beside it (0.64 s, 21.2 s) and says only that no copy went over a second there either. Not measured: a disk of 64 GiB, and the timed commit in a guest.
+
+**What the reviews got.** Two rounds, no loss and no deadlock. The first asked what a small pool does: with less than 16 MiB left for metadata, some hundred new files fill the room and a refused change has no more than those to write, so the early commit stays away there. The second found that a commit which failed left the wait for an unfinished create behind it, so that the next drain ended after one pass. Two of its six points were about the new tests: some rested on the machine's speed, and under ASan the program ran into its 60 seconds.
+
+**What stays.** Neighbouring nodes still go out one request each. Written as one they would be far fewer, but a buffer that is on its way would have to answer reads. That is for a guest that still shows waits.
+
 ## 2027-01-01 -- Main and Nova: a page's process can name nothing but the fonts
 
 The browser engine's processes are confined now (the engine's half of B-6). A page's process has the fonts and no other file, no network and no terminal; the network's process has four directories. What either of them says is taken for a claim, and the browser decides. `pagepaint` is no longer only for pages that one trusts.
@@ -89,6 +132,16 @@ cost on Stratum, and that is measured on the device first.
 **A red of the landing's own.** The host gate of the tree that was to land had one red in 634 legs: `kick-no-chain` of `test-loom-threads`, a fault that no seed of 24 saw. Alone every seed saw it, on main and on this tree. Under eight busy loops none of six did: the state it needs is room made by other threads between two steps of one ENTER, and on a busy machine they do not run in that moment. A shape made for it on 12-27 had left the moment to chance. Now the test makes the state itself and holds the ENTER at a hook that the kernel has there, and nine of nine seeds see it under that load. On the way a first cure was worse than the old test, and a second one saw nothing at all, because the kernel files every op behind a held one with it: the states were counted then instead of thought about.
 
 **What it covers.** In the normal image only the kernel's own tests make private rings, so no program could reach this. On the Mac, in the tree that adds the confined browser engine and its small kernel change, the whole boot has 3600 of 3604 checks and 4 skipped, and all 634 legs of the host gate pass.
+
+## 2026-12-31 -- leda: the uConsole reads its card right, and says so to the end
+
+**What was run.** The repeat of the reading start, with the card server mended on main f18b6ed64 (S29-845L). Kernel bc3d54229735, archive ac52ac080752, plan 9148bb2380ac: a new salt, so nothing that the first start's card had could pass for it. GitHub had rehearsed those very files (run 53030169439: right, a planted wrong byte in the last place found, and the unit's own archive refused by the emulator's firmware), and Astra had made the plan's list again from the archive alone and taken the kernel and the archive apart.
+
+**The operator's part.** Three new yeses, for the earlier ones were for one start: the clock's assumption, the risk to the card and the unit if the card were still at 1.8 V, and the rewriting of the card. The second was asked without a recommendation.
+
+**What the unit said** (21:19:49Z, all of it on film). 242 places, 2,246,972 bytes, none wrong; `no request had to be repeated, at 35000 kHz at most over 4 line(s)`; THE CARD READS RIGHT; neither the server nor the owner ran any more; the RAM line, and nothing behind it while the film still went on. The line about the repeats is the one that the first start had lost, and what the second was for.
+
+**What it does not say.** 35000 kHz is a ceiling. Nobody measured the card's clock or its voltage, and nothing was written. The start of the kernel took 537.7 ms by its own line, over the 500 of the vision, as on the first reading start (537.3): S29-831L, whose cure waits on a branch for its review.
 
 ## 2026-12-31 -- leda: the long read of the card that never was one
 

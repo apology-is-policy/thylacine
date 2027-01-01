@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise Warden's writable, owner-only and RAM read profiles without a guest.
+"""Exercise Warden's writable, owner-only and RAM comparison profiles without a guest.
 
 The CM4 fixture is the kernel board tests' tree. The broker and cardfs parsers,
 grant resolution, descriptor codec and power-key probe decision are real.
@@ -38,6 +38,43 @@ def tree(out):
 # Each mutant must build and fail the named test. A syntax error, timeout
 # or unrelated test failure is not evidence that the regression was caught.
 MUTANTS = [
+    ('write-back-probe', 'if probe.last < start.last {', 'if false {',
+     'owner::write_probe_cannot_predate_owner'),
+    ('write-saturate-dwell', '.checked_add(MIN_READ_NS)\n        .ok_or("write clock overflow")?',
+     '.saturating_add(MIN_READ_NS)', 'owner::write_dwell_deadline_must_fit'),
+    ('write-reject-last-dwell', '.checked_add(MIN_READ_NS)', '.checked_add(MIN_READ_NS + 1)',
+     'owner::write_dwell_deadline_must_fit'),
+    ('write-stale-publication', 'last < checked || last - checked >= CHECK_NS', 'last < checked',
+     'owner::write_publication_checks_answer_age'),
+    ('write-back-publication', 'last < checked || last - checked >= CHECK_NS',
+     'last.saturating_sub(checked) >= CHECK_NS', 'owner::write_publication_checks_answer_age'),
+    ('write-stale-leave', 'at < checked || at - checked >= CHECK_NS', 'at < checked',
+     'owner::write_leave_checks_answer_age'),
+    ('write-back-leave', 'at < checked || at - checked >= CHECK_NS',
+     'at.saturating_sub(checked) >= CHECK_NS', 'owner::write_leave_checks_answer_age'),
+    ('write-back-idle', 'if now < last {\n            return Err("write watch clock reversed");',
+     'if false {\n            return Err("write watch clock reversed");', 'owner::write_watch_checks_idle_clock'),
+    ('write-stalled', 'if last <= now {\n                return Err("write watch clock stalled");',
+     'if last < now {\n                return Err("write watch clock stalled");', 'owner::write_watch_checks_idle_clock'),
+    ('write-back-poll', 'if last <= now {\n                return Err("write watch clock stalled");',
+     'if last == now {\n                return Err("write watch clock stalled");', 'owner::write_watch_checks_idle_clock'),
+    ('write-without-dwell', 'MIN_READ_NS: u64 = 30_000 * MS', 'MIN_READ_NS: u64 = 29_000 * MS',
+     'owner::write_refusal_stops_before_grant'),
+    ('write-reuse-renewal', 'if granting {', 'if matches!(request, Request::Pending) {',
+     'owner::write_grant_needs_a_new_answer'),
+    ('write-without-live-server', '            server.live()\n        }\n    }\n}',
+     '            let _ = server.ended()?; Ok(())\n        }\n    }\n}', 'owner::write_refusal_stops_before_grant'),
+    ('write-aliased-stdin', 'a != b && a != n && b != n && empty_pipes(0, 1)', 'empty_pipes(0, 1)',
+     'owner::write_entry_requires_private_ram_and_pipes'),
+    ('write-accept-twice', 'n != 1 || bytes[0]', 'n < 1 || bytes[0]',
+     'owner::write_refusal_stops_before_grant'),
+    ('write-ignore-surplus', 'if matches!(self, Self::Closed) {', 'if self.granted() {',
+     'owner::write_watch_continues_through_final_answer'),
+    ('write-late-withdrawal', 'pair.withdraw();\n    published.map_err', 'published.map_err',
+     'owner::write_grant_needs_a_new_answer'),
+    ('write-ignore-final', 'if server.0.is_none() {\n            // A clean server exit',
+     'if server.0.is_none() { return Ok(()); }\n        if server.0.is_none() {\n            // A clean server exit',
+     'owner::write_watch_continues_through_final_answer'),
     ('pool-old-clock', 'let words = [String::from(hz), String::from(mv)];',
      'let words = [String::from("emmc2-hz=71000000-140000000"), String::from(mv)];',
      'owner::pool_startup_unwinds_in_reverse'),
@@ -227,7 +264,7 @@ MUTANTS = [
     ('expired-reply', 'now >= self.end', 'now > self.end', 'owner::require_exact_record_and_live_owner'),
     ('premature-same', 'quiet(output)?;\n        keeper.live()?;', 'keeper.live()?;',
      'owner::require_exact_record_and_live_owner'),
-    ('no-post-probe-check', 'quiet(output)?;\n    owner\n        .child()', '/* no check */\n    owner\n        .child()',
+    ('no-post-probe-check', 'watch_on(ps, output, PollTimeout::Zero)?;\n    owner\n        .child()', '/* no check */\n    owner\n        .child()',
      'owner::revoke_before_publication'),
     ('no-report', 'if result.is_err() && owner.0.is_some()', 'if false',
      'owner::withdrawal_allows_a_bounded_report'),
@@ -346,6 +383,8 @@ def main(work, mutants):
 
     functions = [
         entry('diagnostic', WARDEN.parent / 'examples/cm4-query.rs'),
+        entry('writer', WARDEN.parent / 'examples/cm4-write.rs'),
+        entry('writer_fixture', WARDEN.parent / 'examples/qemu-owner-write.rs'),
         entry('reader', WARDEN.parent / 'examples/cm4-read.rs'),
         entry('rehearsal', WARDEN.parent / 'examples/qemu-read.rs'),
         entry('owner_pool', WARDEN.parent / 'examples/qemu-owner-card.rs'),
@@ -379,7 +418,7 @@ def main(work, mutants):
     functions += ['impl Kept {', *(extract(name, '    ') for name in
                                      ('new', 'begin', 'name', 'exit', 'ended')), '}']
     sources = {'broker.rs': '\n'.join(functions), 'card.rs': (WARDEN / 'card.rs').read_text()}
-    for file in ('board.rs', 'cm4.rs', 'pool.rs', 'notice.rs'):
+    for file in ('board.rs', 'cm4.rs', 'pool.rs', 'notice.rs', 'write.rs'):
         sources[file] = (WARDEN / file).read_text()
     (work / 'warden-owner.rs').write_bytes((TOOLS / 'host-tests/warden-owner.rs').read_bytes())
     (work / 'test.rs').write_bytes((TOOLS / 'host-tests/warden-card.rs').read_bytes())
