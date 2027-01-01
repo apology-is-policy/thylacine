@@ -3228,6 +3228,9 @@ STEPS
 # Who tells first of such a file, the network's process or the end of the tab's load, is a matter of luck. So six of them: the question stands where the link is each time, and no tab stays.
 run saves-behind "$evil/files" < <(echo "title files"; for i in {1..6}; do
     printf '%s\n' "middle 100 75" "asks evil.localhost gives you a file of 17 kB|||report.txt|1|Save/Do not save$([ $i = 1 ] || echo '/No more of these')" "tabs 1" "sleep 600" "key 1 27 0" "asks"; done; printf '%s\n' "tabs 1" "title files")
+# A file from another website: the process that asked for it ends as soon as it is one, often before the browser hears that the file has begun. It comes each time.
+run saves-elsewhere "$evil/page?asks,document.body.innerHTML='%3Ca style=position:fixed;inset:0 href=http://bank.localhost:$port/file?theirs.txt%3Etheirs%3C/a%3E'" < <(echo "title asks"; for i in {1..6}; do
+    printf '%s\n' "click 600 300" "asks bank.localhost gives you a file of 17 kB|||theirs.txt|1|Save/Do not save$([ $i = 1 ] || echo '/No more of these')" "tabs 1" "sleep 600" "key $([ $i = 6 ] && echo 28 13 || echo 1 27) 0"; done; printf '%s\n' "saves theirs.txt|in ~/downloads" "title asks")
 # What the user has asked for in such a tab themselves is theirs: it stays, and the question is there.
 run saves-typed "$evil/page?asks,document.body.innerHTML='%3Ca style=position:fixed;inset:0 href=/never%3Enever%3C/a%3E'" <<STEPS
 title asks
@@ -3942,6 +3945,18 @@ sh [ -n "$(find "$HOME" -name 'file-*')" ]
 sh pkill -KILL -P $BROWSER -f '^WebKitNetworkProcess '
 saves slow.bin|Not saved: it broke off
 sh [ -z "$(find "$HOME" -name 'file-*')" ]
+STEPS
+# The next file comes all the same: the page's process finds the new process of the network when it asks for it, and not before.
+run saves-after-dead "$evil/files" <<'STEPS'
+title files
+sh pkill -KILL -P $BROWSER -f '^WebKitNetworkProcess '
+sleep 1500
+click 100 155
+asks evil.localhost gives you a file of 17 kB|||beside.txt|1|Save/Do not save
+sleep 600
+key 28 13 0
+saves beside.txt|in ~/downloads
+title files
 STEPS
 # Closing the window ends it too, and that is said once.
 run saves-close "$evil/files" <<'STEPS'
@@ -5111,7 +5126,7 @@ saved() { # RUN WANTED...: "NAME SIZE" each
 saved saves "report.txt 17000" "report (2).txt 17000" "made.txt 18"
 saved saves-names "odd 700"
 saved saves-link "beside.txt 17000" "report.txt 17000"
-saved saves-behind; saved saves-typed; saved saves-seen; saved saves-back "back.txt 17000"; saved saves-cut; saved saves-close; saved saves-near; saved saves-shut
+saved saves-behind; saved saves-elsewhere "theirs.txt 17000"; saved saves-after-dead "beside.txt 17000"; saved saves-typed; saved saves-seen; saved saves-back "back.txt 17000"; saved saves-cut; saved saves-close; saved saves-near; saved saves-shut
 saved saves-dead
 saved saves-most "f1 1" "f2 1" "f3 1" "f4 1" "f1 (2) 1"
 saved saves-far "far.txt 17000"; saved saves-far-held "far.txt 17000"; saved saves-no-lock "flush.txt 17000"
