@@ -1,0 +1,13 @@
+# THROWAWAY: not to land.
+name: line-end-trial
+on:
+  push:
+    branches: ['try/line-end']
+permissions: {}
+jobs:
+  trial:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: curl --version | head -1; bash try.sh 2>&1; true
