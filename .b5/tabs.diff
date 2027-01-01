@@ -10631,7 +10631,7 @@ index c9dce48346..ab77bc53e4 100644
 +#endif
  }
 diff --git a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
-index 29de9c9bd7..89277e3571 100644
+index 29de9c9bd7..53e06e62e5 100644
 --- a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
 +++ b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
 @@ -72,6 +72,8 @@ NetworkDataTaskCurl::NetworkDataTaskCurl(NetworkSession& session, NetworkDataTas
@@ -10683,11 +10683,11 @@ index 29de9c9bd7..89277e3571 100644
          blockCookies();
      auto response = ResourceResponse(m_response);
 +#if PLATFORM(THYLACINE)
-+    // The next hop may need a preflight in the same reserve. The old
-+    // body will never be read. Retire that handle before asking, keeping
-+    // its place charged until curl actually removes it.
-+    if (m_synchronousCaller != SynchronousLoadCaller::None && m_curlRequest)
-+        m_curlRequest->cancel();
++    // No redirect decision consumes the old body. Detach this hop before
++    // calling the client: its preflight may need one of the very places
++    // held by paused redirects. Curl returns the place after removal.
++    if (RefPtr oldHop = WTF::move(m_curlRequest))
++        oldHop->cancel();
 +#endif
      m_client->willPerformHTTPRedirection(WTF::move(response), WTF::move(request), [this, protectedThis = Ref { *this }, didChangeCredential](const ResourceRequest& newRequest) {
          if (newRequest.isNull() || m_state == State::Canceling)
