@@ -9968,7 +9968,7 @@ index fa62804b1a..87fdeef1c3 100644
      if (request.cachePolicy() == ResourceRequestCachePolicy::DoNotUseAnyCache || request.cachePolicy() == ResourceRequestCachePolicy::ReloadIgnoringCacheData)
          return Load;
 diff --git a/Source/WebCore/platform/network/curl/CurlRequest.cpp b/Source/WebCore/platform/network/curl/CurlRequest.cpp
-index 0f43c9a69d..0ee0b2d9fd 100644
+index 0f43c9a69d..ab18a907e0 100644
 --- a/Source/WebCore/platform/network/curl/CurlRequest.cpp
 +++ b/Source/WebCore/platform/network/curl/CurlRequest.cpp
 @@ -39,6 +39,9 @@
@@ -9981,16 +9981,30 @@ index 0f43c9a69d..0ee0b2d9fd 100644
  #include <wtf/TZoneMallocInlines.h>
  #include <wtf/text/MakeString.h>
  
-@@ -129,7 +132,7 @@ void CurlRequest::startWithJobManager()
+@@ -119,6 +122,13 @@ void CurlRequest::resume()
+         startWithJobManager();
+ }
+ 
++#if PLATFORM(THYLACINE)
++void CurlRequest::reconsiderWorkerLoads(uint64_t owner)
++{
++    CurlContext::singleton().scheduler().connections().reconsider(owner);
++}
++#endif
++
+ void CurlRequest::startWithJobManager()
+ {
+     ASSERT(isMainThread());
+@@ -129,7 +139,7 @@ void CurlRequest::startWithJobManager()
          m_waitingForConnection = false;
          CurlContext::singleton().scheduler().add(this);
      };
 -    auto result = scheduler.connections().ask({ this, 0 }, m_connectionOwner, m_connectionPage, m_request.url(), m_isUserNavigation, WTF::move(start));
-+    auto result = scheduler.connections().ask({ this, 0 }, m_connectionOwner, m_connectionPage, m_request.url(), m_isUserNavigation, WTF::move(start), m_synchronousCaller);
++    auto result = scheduler.connections().ask({ this, 0 }, m_connectionOwner, m_connectionPage, m_request.url(), m_isUserNavigation, WTF::move(start), m_synchronousCaller, WTF::move(m_workerWaitProbe));
      m_waitingForConnection = result == CurlConnectionQueue::Result::Waiting;
      if (result == CurlConnectionQueue::Result::Full) {
          callOnMainThread([this, protectedThis = Ref { *this }] {
-@@ -392,6 +395,15 @@ size_t CurlRequest::didReceiveData(std::span<const uint8_t> receivedData)
+@@ -392,6 +402,15 @@ size_t CurlRequest::didReceiveData(std::span<const uint8_t> receivedData)
          return CURL_WRITEFUNC_PAUSE;
      }
  
@@ -10006,7 +10020,7 @@ index 0f43c9a69d..0ee0b2d9fd 100644
      m_totalReceivedSize += receivedData.size();
  
      if (receivedData.size()) {
-@@ -404,15 +416,59 @@ size_t CurlRequest::didReceiveData(std::span<const uint8_t> receivedData)
+@@ -404,15 +423,59 @@ size_t CurlRequest::didReceiveData(std::span<const uint8_t> receivedData)
                  return 0;
  #endif
          } else {
@@ -10067,30 +10081,33 @@ index 0f43c9a69d..0ee0b2d9fd 100644
  {
      if (isCompletedOrCancelled())
 diff --git a/Source/WebCore/platform/network/curl/CurlRequest.h b/Source/WebCore/platform/network/curl/CurlRequest.h
-index d001c0eef3..3a610860fd 100644
+index d001c0eef3..d89ee00936 100644
 --- a/Source/WebCore/platform/network/curl/CurlRequest.h
 +++ b/Source/WebCore/platform/network/curl/CurlRequest.h
-@@ -32,6 +32,9 @@
+@@ -32,6 +32,10 @@
  #include "CurlResponse.h"
  #include "ProtectionSpace.h"
  #include "ResourceRequest.h"
 +#if PLATFORM(THYLACINE)
 +#include <wtf/CallbackAggregator.h>
++#include <wtf/SharedTask.h>
 +#endif
  #include <wtf/MonotonicTime.h>
  #include <wtf/Noncopyable.h>
  #include <wtf/TZoneMalloc.h>
-@@ -69,13 +72,16 @@ public:
+@@ -69,13 +73,18 @@ public:
  
      WEBCORE_EXPORT void resume();
  #if PLATFORM(THYLACINE)
 -    void setConnectionOwner(uint64_t owner, uint64_t page, bool navigation)
-+    void setConnectionOwner(uint64_t owner, uint64_t page, bool navigation, SynchronousLoadCaller synchronousCaller)
++    WEBCORE_EXPORT static void reconsiderWorkerLoads(uint64_t owner);
++    void setConnectionOwner(uint64_t owner, uint64_t page, bool navigation, SynchronousLoadCaller synchronousCaller, RefPtr<SharedTask<bool()>> workerWaitProbe)
      {
          m_connectionOwner = owner;
          m_connectionPage = page;
          m_isUserNavigation = navigation;
 +        m_synchronousCaller = synchronousCaller;
++        m_workerWaitProbe = WTF::move(workerWaitProbe);
      }
      bool isWaitingForConnection() const { return m_waitingForConnection; }
 +    void boundDataDelivery() { m_boundDataDelivery = true; }
@@ -10098,12 +10115,13 @@ index d001c0eef3..3a610860fd 100644
  #endif
      WEBCORE_EXPORT void cancel();
  
-@@ -168,7 +174,22 @@ private:
+@@ -168,7 +177,23 @@ private:
      uint64_t m_connectionOwner { 0 };
      uint64_t m_connectionPage { 0 };
      bool m_isUserNavigation { false };
 +    SynchronousLoadCaller m_synchronousCaller { SynchronousLoadCaller::None };
      bool m_waitingForConnection { false };
++    RefPtr<SharedTask<bool()>> m_workerWaitProbe;
 +
 +    // Set before the scheduler publishes this request to its thread.
 +    bool m_boundDataDelivery { false };
@@ -10149,10 +10167,10 @@ index fd1d52cad4..7951fcf4c7 100644
  
  void CurlRequestScheduler::callOnWorkerThread(Function<void()>&& task)
 diff --git a/Source/WebCore/platform/network/curl/CurlRequestScheduler.h b/Source/WebCore/platform/network/curl/CurlRequestScheduler.h
-index c40a375414..e282676225 100644
+index c40a375414..0d7dd5faa0 100644
 --- a/Source/WebCore/platform/network/curl/CurlRequestScheduler.h
 +++ b/Source/WebCore/platform/network/curl/CurlRequestScheduler.h
-@@ -31,6 +31,8 @@
+@@ -31,8 +31,11 @@
  #include <wtf/HashMap.h>
  #include <wtf/Lock.h>
  #if PLATFORM(THYLACINE)
@@ -10160,8 +10178,11 @@ index c40a375414..e282676225 100644
 +#include <limits>
  #include <wtf/Function.h>
  #include <wtf/MainThread.h>
++#include <wtf/SharedTask.h>
  #endif
-@@ -66,13 +68,17 @@ public:
+ #include <wtf/Noncopyable.h>
+ #include <wtf/RefPtr.h>
+@@ -66,13 +69,20 @@ public:
      {
      }
  
@@ -10171,19 +10192,31 @@ index c40a375414..e282676225 100644
 +    long totalForCurl() const { return withReserve(m_total, 2 * reservePerClass); }
 +    long perHostForCurl() const { return withReserve(m_perHost, 2); }
 +
-+    Result ask(Key key, uint64_t owner, uint64_t page, const URL& url, bool navigation, Function<void()>&& start, SynchronousLoadCaller caller = SynchronousLoadCaller::None)
++    Result ask(Key key, uint64_t owner, uint64_t page, const URL& url, bool navigation, Function<void()>&& start, SynchronousLoadCaller caller = SynchronousLoadCaller::None, RefPtr<SharedTask<bool()>> workerWaitProbe = nullptr)
      {
          ASSERT(isMainThread());
          auto port = url.port().value_or(url.protocolIs("https"_s) || url.protocolIs("wss"_s) ? 443 : 80);
 -        Job job { key, owner, page, url.host().toString().convertToASCIILowercase(), port, navigation };
 -        if (hasRoom(job)) {
 -            m_active.append(WTF::move(job));
-+        Job job { key, owner, page, url.host().toString().convertToASCIILowercase(), port, navigation, caller };
-+        if (admit(job)) {
++        // A service worker is a candidate for the worker reserve only.
++        // Its live eligibility is checked every time that place fits.
++        ASSERT(!workerWaitProbe || caller == SynchronousLoadCaller::None);
++        Job job { key, owner, page, url.host().toString().convertToASCIILowercase(), port, navigation, workerWaitProbe ? SynchronousLoadCaller::Worker : caller };
++        if (admit(job, workerWaitProbe.get())) {
              start();
              return Result::Started;
          }
-@@ -109,20 +115,20 @@ public:
+@@ -96,7 +106,7 @@ public:
+             if (ordinary >= 1024 || byOwner >= 256 || byPage >= 512)
+                 return Result::Full;
+         }
+-        m_waiting.append(Waiting { WTF::move(job), WTF::move(start) });
++        m_waiting.append(Waiting { WTF::move(job), WTF::move(start), WTF::move(workerWaitProbe) });
+         return Result::Waiting;
+     }
+ 
+@@ -109,20 +119,27 @@ public:
      void finished(Key key)
      {
          ASSERT(isMainThread());
@@ -10192,6 +10225,12 @@ index c40a375414..e282676225 100644
 +        if (!m_active.removeFirstMatching(matches) && !m_synchronous.removeFirstMatching(matches))
              return;
  
++        reconsider();
++    }
++
++    void reconsider(std::optional<uint64_t> workerOwner = std::nullopt)
++    {
++        ASSERT(isMainThread());
          // The freed host and owner places can help different waiters.
          // Skip blocked hosts, taking the oldest that fits in each class.
          for (bool navigation : { true, false }) {
@@ -10199,7 +10238,8 @@ index c40a375414..e282676225 100644
 +            for (size_t i = 0; i < m_waiting.size(); ) {
                  auto& waiting = m_waiting[i];
 -                if (waiting.job.navigation != navigation || !hasRoom(waiting.job)) {
-+                if (waiting.job.navigation != navigation || !admit(waiting.job)) {
++                bool affected = !workerOwner || (waiting.workerWaitProbe && waiting.job.owner == *workerOwner);
++                if (waiting.job.navigation != navigation || !affected || !admit(waiting.job, waiting.workerWaitProbe.get())) {
                      ++i;
                      continue;
                  }
@@ -10208,7 +10248,7 @@ index c40a375414..e282676225 100644
                  m_waiting.removeAt(i);
                  start();
              }
-@@ -137,12 +143,44 @@ private:
+@@ -137,12 +154,50 @@ private:
          String host;
          uint16_t port;
          bool navigation;
@@ -10217,6 +10257,7 @@ index c40a375414..e282676225 100644
      struct Waiting {
          Job job;
          Function<void()> start;
++        RefPtr<SharedTask<bool()>> workerWaitProbe;
      };
  
 +    static constexpr size_t reservePerClass = 2;
@@ -10230,7 +10271,7 @@ index c40a375414..e282676225 100644
 +    // loads' data to free them. Workers can themselves need a blocked
 +    // page's main loop, so keep the two reserves independent. Only actual
 +    // synchronous IPC can use the page reserve. Both use the normal queue.
-+    bool admit(Job& job)
++    bool admit(Job& job, SharedTask<bool()>* workerWaitProbe)
 +    {
 +        if (hasRoom(job)) {
 +            m_active.append(WTF::move(job));
@@ -10246,6 +10287,11 @@ index c40a375414..e282676225 100644
 +                || (job.host == active.host && job.port == active.port))
 +                return false;
 +        }
++        // Consult the context only after checking capacity. A waiter can
++        // gain or lose eligibility between attempts. Once admitted, the
++        // charge stays fixed until the handle is removed.
++        if (workerWaitProbe && !workerWaitProbe->run())
++            return false;
 +        m_synchronous.append(WTF::move(job));
 +        return true;
 +    }
@@ -10253,7 +10299,7 @@ index c40a375414..e282676225 100644
      bool hasRoom(const Job& job) const
      {
          if (m_active.size() >= m_total)
-@@ -180,6 +218,7 @@ private:
+@@ -180,6 +235,7 @@ private:
      size_t m_total;
      size_t m_perHost;
      Vector<Job> m_active;
@@ -10261,7 +10307,7 @@ index c40a375414..e282676225 100644
      Vector<Waiting> m_waiting;
  };
  
-@@ -199,6 +238,15 @@ public:
+@@ -199,6 +255,15 @@ public:
      void cancel(CurlRequestSchedulerClient*);
  
      void callOnWorkerThread(Function<void()>&&);
@@ -10327,15 +10373,17 @@ index 10f59fbcc4..861050ce64 100644
  
  #endif
 diff --git a/Source/WebKit/NetworkProcess/NetworkCORSPreflightChecker.cpp b/Source/WebKit/NetworkProcess/NetworkCORSPreflightChecker.cpp
-index 3c0ec31849..09f4b243c9 100644
+index 3c0ec31849..30ccf54bf1 100644
 --- a/Source/WebKit/NetworkProcess/NetworkCORSPreflightChecker.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkCORSPreflightChecker.cpp
-@@ -82,6 +82,8 @@ void NetworkCORSPreflightChecker::startPreflight()
+@@ -82,6 +82,10 @@ void NetworkCORSPreflightChecker::startPreflight()
      loadParameters.webPageProxyID = m_parameters.webPageProxyID;
  #if PLATFORM(THYLACINE)
      loadParameters.connectionOwner = m_parameters.connectionOwner;
-+    if (RefPtr loader = m_networkResourceLoader.get())
++    if (RefPtr loader = m_networkResourceLoader.get()) {
 +        loadParameters.synchronousCaller = loader->synchronousCaller();
++        loadParameters.workerWaitProbe = loader->workerWaitProbe();
++    }
      loadParameters.connectionForBackgroundFetch = m_parameters.connectionForBackgroundFetch;
  #endif
      loadParameters.allowPrivacyProxy = m_parameters.allowPrivacyProxy;
@@ -10421,14 +10469,23 @@ index 2860a7b91d..7f72976ee6 100644
      virtual void didFailLoading(const WebCore::ResourceError&) = 0;
      virtual void didBlockAuthenticationChallenge() { };
 diff --git a/Source/WebKit/NetworkProcess/NetworkLoadParameters.h b/Source/WebKit/NetworkProcess/NetworkLoadParameters.h
-index 967dd055a7..ecb8373a59 100644
+index 967dd055a7..a72ad4de7b 100644
 --- a/Source/WebKit/NetworkProcess/NetworkLoadParameters.h
 +++ b/Source/WebKit/NetworkProcess/NetworkLoadParameters.h
-@@ -81,6 +81,8 @@ struct NetworkLoadParameters {
+@@ -34,6 +34,7 @@
+ #if PLATFORM(THYLACINE)
+ #include <WebCore/NavigationIdentifier.h>
+ #include <WebCore/ProcessIdentifier.h>
++#include <wtf/SharedTask.h>
+ #endif
+ #include <WebCore/PageIdentifier.h>
+ #include <WebCore/ResourceLoaderOptions.h>
+@@ -81,6 +82,9 @@ struct NetworkLoadParameters {
      std::optional<WebCore::ProcessIdentifier> connectionOwner { };
      std::optional<WebCore::NavigationIdentifier> connectionNavigation { };
      bool connectionForBackgroundFetch { false };
 +    bool boundDataDelivery { false };
++    RefPtr<SharedTask<bool()>> workerWaitProbe { };
 +    WebCore::SynchronousLoadCaller synchronousCaller { WebCore::SynchronousLoadCaller::None };
  #endif
  };
@@ -10463,7 +10520,7 @@ index 74f42bfecf..39cb445491 100644
  
  using WebCore::FetchingWorkerIdentifier = Variant<std::monostate, WebCore::SharedWorkerIdentifier, WebCore::ServiceWorkerIdentifier>;
 diff --git a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
-index b61fbe85ea..bd427f04de 100644
+index b61fbe85ea..74afd64771 100644
 --- a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
 @@ -90,6 +90,9 @@
@@ -10476,29 +10533,46 @@ index b61fbe85ea..bd427f04de 100644
  #include <wtf/RunLoop.h>
  #include <wtf/text/MakeString.h>
  
-@@ -458,6 +461,8 @@ void NetworkResourceLoader::startNetworkLoad(ResourceRequest&& request, FirstLoa
+@@ -186,6 +189,14 @@ NetworkResourceLoader::NetworkResourceLoader(NetworkResourceLoadParameters&& par
+ #endif
+     if (synchronousReply)
+         m_synchronousLoadData = makeUnique<SynchronousLoadData>(WTF::move(synchronousReply));
++#if PLATFORM(THYLACINE)
++    if (!isMainResource() && synchronousCaller() == SynchronousLoadCaller::None) {
++        if (auto* worker = std::get_if<ServiceWorkerIdentifier>(&m_parameters.workerIdentifier)) {
++            if (RefPtr context = connection.swContextConnection())
++                m_workerWaitProbe = context->workerWaitProbe(webPageProxyID(), *worker);
++        }
++    }
++#endif
+ }
+ 
+ NetworkResourceLoader::~NetworkResourceLoader()
+@@ -458,6 +469,9 @@ void NetworkResourceLoader::startNetworkLoad(ResourceRequest&& request, FirstLoa
      // The UI process named this peer when it made the connection. The
      // loader's page proxy was checked against that peer's grants on receipt.
      parameters.connectionOwner = connectionToWebProcess().webProcessIdentifier();
 +    parameters.boundDataDelivery = !isSynchronous() && !isCrossOriginPrefetch();
 +    parameters.synchronousCaller = synchronousCaller();
++    parameters.workerWaitProbe = m_workerWaitProbe;
      if (isMainResource() && m_parameters.isMainFrameNavigation)
          parameters.connectionNavigation = m_parameters.navigationID;
  #endif
-@@ -513,7 +518,12 @@ void NetworkResourceLoader::startNetworkLoad(ResourceRequest&& request, FirstLoa
+@@ -513,7 +527,13 @@ void NetworkResourceLoader::startNetworkLoad(ResourceRequest&& request, FirstLoa
      
      WeakPtr weakThis { *this };
      RefPtr networkLoad = m_networkLoad;
 +#if PLATFORM(THYLACINE)
-+    // The low-priority scheduler can also be waiting on a paused load.
-+    if (synchronousCaller() != WebCore::SynchronousLoadCaller::None)
++    // Reach the curl queue even if a waiting event joins this service
++    // worker's load later. Only that queue can reconsider its admission.
++    if (synchronousCaller() != WebCore::SynchronousLoadCaller::None || m_workerWaitProbe)
 +#else
      if (isSynchronous())
 +#endif
          networkLoad->start(); // May delete this object
      else
          networkLoad->startWithScheduling();
-@@ -654,6 +664,9 @@ void NetworkResourceLoader::cleanup(LoadResult result)
+@@ -654,6 +674,9 @@ void NetworkResourceLoader::cleanup(LoadResult result)
      if (RefPtr networkLoad = std::exchange(m_networkLoad, nullptr))
          networkLoad->clearClient();
  
@@ -10508,7 +10582,7 @@ index b61fbe85ea..bd427f04de 100644
      // This will cause NetworkResourceLoader to be destroyed and therefore we do it last.
      connection->didCleanupResourceLoader(*this);
  }
-@@ -1264,6 +1277,29 @@ void NetworkResourceLoader::didReceiveBuffer(const WebCore::FragmentedSharedBuff
+@@ -1264,6 +1287,29 @@ void NetworkResourceLoader::didReceiveBuffer(const WebCore::FragmentedSharedBuff
      sendBuffer(buffer);
  }
  
@@ -10538,7 +10612,7 @@ index b61fbe85ea..bd427f04de 100644
  void NetworkResourceLoader::didFinishLoading(const NetworkLoadMetrics& originalNetworkLoadMetrics)
  {
      // https://fetch.spec.whatwg.org/#navigation-tao-check
-@@ -2498,6 +2534,18 @@ void NetworkResourceLoader::sendDidReceiveDataMessage(const FragmentedSharedBuff
+@@ -2498,6 +2544,18 @@ void NetworkResourceLoader::sendDidReceiveDataMessage(const FragmentedSharedBuff
      // default ledger rather than the network ledger here since the latter requires an entitlement.
      auto data = IPC::SharedBufferReference { buffer };
      data.transferOwnershipToReceiver(WebCore::MemoryLedger::Default);
@@ -10558,7 +10632,7 @@ index b61fbe85ea..bd427f04de 100644
  }
  
 diff --git a/Source/WebKit/NetworkProcess/NetworkResourceLoader.h b/Source/WebKit/NetworkProcess/NetworkResourceLoader.h
-index 7da599d7e8..4e63a315b2 100644
+index 7da599d7e8..edcd3645e4 100644
 --- a/Source/WebKit/NetworkProcess/NetworkResourceLoader.h
 +++ b/Source/WebKit/NetworkProcess/NetworkResourceLoader.h
 @@ -46,6 +46,9 @@
@@ -10571,11 +10645,12 @@ index 7da599d7e8..4e63a315b2 100644
  #include <wtf/MonotonicTime.h>
  #include <wtf/WeakPtr.h>
  
-@@ -139,11 +142,24 @@ public:
+@@ -139,11 +142,25 @@ public:
      // NetworkLoadClient.
      void didSendData(uint64_t bytesSent, uint64_t totalBytesToBeSent) final;
      bool isSynchronous() const final;
 +#if PLATFORM(THYLACINE)
++    RefPtr<SharedTask<bool()>> workerWaitProbe() const { return m_workerWaitProbe; }
 +    WebCore::SynchronousLoadCaller synchronousCaller() const
 +    {
 +        if (isSynchronous())
@@ -10596,7 +10671,7 @@ index 7da599d7e8..4e63a315b2 100644
      void didFinishLoading(const WebCore::NetworkLoadMetrics&) final;
      void didFailLoading(const WebCore::ResourceError&) final;
      void didBlockAuthenticationChallenge() final;
-@@ -238,6 +254,9 @@ private:
+@@ -238,6 +255,9 @@ private:
      void startNetworkLoad(WebCore::ResourceRequest&&, FirstLoad);
      void restartNetworkLoad(WebCore::ResourceRequest&&, CompletionHandler<void(WebCore::ResourceRequest&&)>&&);
      void continueDidReceiveResponse();
@@ -10606,7 +10681,7 @@ index 7da599d7e8..4e63a315b2 100644
      void didReceiveMainResourceResponse(const WebCore::ResourceResponse&);
  
      enum class LoadResult {
-@@ -319,6 +338,11 @@ private:
+@@ -319,9 +339,17 @@ private:
      WebCore::ResourceResponse m_response;
  
      WebCore::SharedBufferBuilder m_bufferedData;
@@ -10618,6 +10693,12 @@ index 7da599d7e8..4e63a315b2 100644
      unsigned m_redirectCount { 0 };
  
      std::unique_ptr<SynchronousLoadData> m_synchronousLoadData;
++#if PLATFORM(THYLACINE)
++    RefPtr<SharedTask<bool()>> m_workerWaitProbe;
++#endif
+     Vector<Ref<WebCore::BlobDataFileReference>> m_fileReferences;
+ 
+     bool m_wasStarted { false };
 diff --git a/Source/WebKit/NetworkProcess/NetworkResourceLoader.messages.in b/Source/WebKit/NetworkProcess/NetworkResourceLoader.messages.in
 index c9dce48346..ab77bc53e4 100644
 --- a/Source/WebKit/NetworkProcess/NetworkResourceLoader.messages.in
@@ -10630,31 +10711,145 @@ index c9dce48346..ab77bc53e4 100644
 +    DidConsumeDataBatch(uint64_t batch)
 +#endif
  }
+diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
+index a44e770ac6..b893bf6886 100644
+--- a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
++++ b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
+@@ -182,6 +182,16 @@ template<typename Message> bool ServiceWorkerFetchTask::sendToClient(Message&& m
+     return loader->connectionToWebProcess().connection().send(std::forward<Message>(message), loader->coreIdentifier()) == IPC::Error::NoError;
+ }
+ 
++#if PLATFORM(THYLACINE)
++bool ServiceWorkerFetchTask::hasWaitingWorker() const
++{
++    // Check the direct caller only. A fetch made by the service worker
++    // must not itself become a new source of scheduling priority.
++    RefPtr loader = m_loader.get();
++    return !m_isDone && !m_isLoadingFromPreloader && loader && loader->synchronousCaller() == SynchronousLoadCaller::Worker;
++}
++#endif
++
+ void ServiceWorkerFetchTask::start(WebSWServerToContextConnection& serviceWorkerConnection)
+ {
+     SWFETCH_RELEASE_LOG("start:");
+diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.h b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.h
+index 951b7b56ce..e011345cae 100644
+--- a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.h
++++ b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.h
+@@ -89,6 +89,7 @@ public:
+ 
+ #if PLATFORM(THYLACINE)
+     const WebCore::ResourceRequest& currentRequest() const LIFETIME_BOUND { return m_currentRequest; }
++    bool hasWaitingWorker() const;
+ #endif
+     WebCore::ResourceRequest takeRequest() { return WTF::move(m_currentRequest); }
+ 
+diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp
+index 872d182944..c7bf6c21fc 100644
+--- a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp
++++ b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp
+@@ -38,6 +38,10 @@
+ #include "WebSWContextManagerConnectionMessages.h"
+ #include "WebSWServerConnection.h"
+ #include <WebCore/MessagePortChannelRegistry.h>
++#if PLATFORM(THYLACINE)
++#include <WebCore/CurlRequest.h>
++#include <wtf/RunLoop.h>
++#endif
+ #include <WebCore/NotificationData.h>
+ #include <WebCore/NotificationPayload.h>
+ #include <WebCore/SWServer.h>
+@@ -425,10 +429,40 @@ void WebSWServerToContextConnection::didReceiveFetchTaskMessage(IPC::Connection&
+     fetch->didReceiveMessage(connection, decoder);
+ }
+ 
++#if PLATFORM(THYLACINE)
++RefPtr<SharedTask<bool()>> WebSWServerToContextConnection::workerWaitProbe(WebPageProxyIdentifier page, ServiceWorkerIdentifier worker)
++{
++    if (page != m_webPageProxyID)
++        return nullptr;
++
++    // A worker can share one fetch promise across events. Match the live
++    // events of this worker in this context, never a process-wide hint.
++    // The queued request must neither retain nor follow a replaced context.
++    return createSharedTask<bool()>([weakThis = WeakPtr { *this }, worker] {
++        ASSERT(RunLoop::isMain());
++        RefPtr context = weakThis.get();
++        if (!context || !context->m_connection || context->m_connection->swContextConnection() != context.get())
++            return false;
++        for (auto& weakFetch : context->m_ongoingFetches.values()) {
++            RefPtr fetch = weakFetch.get();
++            if (fetch && fetch->serviceWorkerIdentifier() == worker && fetch->hasWaitingWorker())
++                return true;
++        }
++        return false;
++    });
++}
++#endif
++
+ void WebSWServerToContextConnection::registerFetch(ServiceWorkerFetchTask& task)
+ {
+     ASSERT(!m_ongoingFetches.contains(task.fetchIdentifier()));
+     m_ongoingFetches.add(task.fetchIdentifier(), task);
++#if PLATFORM(THYLACINE)
++    // A shared fetch may already be queued behind the caller's paused
++    // loads. Publish the event before reconsidering those waiters.
++    if (task.hasWaitingWorker())
++        CurlRequest::reconsiderWorkerLoads(m_webProcessIdentifier.toUInt64());
++#endif
+ }
+ 
+ void WebSWServerToContextConnection::unregisterFetch(ServiceWorkerFetchTask& task)
+diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.h b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.h
+index 200d3eca7d..0aa40cb48c 100644
+--- a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.h
++++ b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.h
+@@ -35,6 +35,9 @@
+ #include <wtf/ThreadSafeWeakPtr.h>
+ #include <wtf/URLHash.h>
+ #include <wtf/WeakPtr.h>
++#if PLATFORM(THYLACINE)
++#include <wtf/SharedTask.h>
++#endif
+ 
+ namespace WebCore {
+ struct FetchOptions;
+@@ -86,6 +89,9 @@ public:
+ 
+     void registerFetch(ServiceWorkerFetchTask&);
+     void unregisterFetch(ServiceWorkerFetchTask&);
++#if PLATFORM(THYLACINE)
++    RefPtr<SharedTask<bool()>> workerWaitProbe(WebPageProxyIdentifier, WebCore::ServiceWorkerIdentifier);
++#endif
+     void registerDownload(ServiceWorkerDownloadTask&);
+     void unregisterDownload(ServiceWorkerDownloadTask&);
+ 
 diff --git a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
-index 29de9c9bd7..53e06e62e5 100644
+index 29de9c9bd7..2ed93f7b8e 100644
 --- a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
 +++ b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
-@@ -72,6 +72,8 @@ NetworkDataTaskCurl::NetworkDataTaskCurl(NetworkSession& session, NetworkDataTas
+@@ -72,6 +72,9 @@ NetworkDataTaskCurl::NetworkDataTaskCurl(NetworkSession& session, NetworkDataTas
  #if PLATFORM(THYLACINE)
      , m_connectionOwner(parameters.connectionOwner)
      , m_connectionNavigation(parameters.connectionNavigation)
 +    , m_boundDataDelivery(parameters.boundDataDelivery)
 +    , m_synchronousCaller(parameters.synchronousCaller)
++    , m_workerWaitProbe(parameters.workerWaitProbe)
  #endif
  {
  #if PLATFORM(THYLACINE)
-@@ -173,7 +175,9 @@ void NetworkDataTaskCurl::startRequest()
+@@ -173,7 +176,9 @@ void NetworkDataTaskCurl::startRequest()
  #if PLATFORM(THYLACINE)
      if (!m_curlRequest)
          return;
 -    m_curlRequest->setConnectionOwner(m_connectionSender, m_connectionPage, m_userConnection);
-+    m_curlRequest->setConnectionOwner(m_connectionSender, m_connectionPage, m_userConnection, m_synchronousCaller);
++    m_curlRequest->setConnectionOwner(m_connectionSender, m_connectionPage, m_userConnection, m_synchronousCaller, m_workerWaitProbe);
 +    if (m_boundDataDelivery && m_curlRequest->resourceRequest().url().protocolIsInHTTPFamily())
 +        m_curlRequest->boundDataDelivery();
      m_curlRequest->resume();
      if (m_curlRequest->isWaitingForConnection() && m_connectionOwner && m_webPageProxyID && m_connectionNavigation)
          m_connectionNotice.startOneShot(500_ms);
-@@ -326,7 +330,7 @@ ResourceError NetworkDataTask::downloadWriteError(const URL& url, int error)
+@@ -326,7 +331,7 @@ ResourceError NetworkDataTask::downloadWriteError(const URL& url, int error)
  
  #endif
  
@@ -10663,7 +10858,7 @@ index 29de9c9bd7..53e06e62e5 100644
  {
      Ref protectedThis { *this };
      if (state() == State::Canceling || state() == State::Completed || (!m_client && !isDownload()))
-@@ -354,6 +358,14 @@ void NetworkDataTaskCurl::curlDidReceiveData(CurlRequest&, Ref<SharedBuffer>&& b
+@@ -354,6 +359,14 @@ void NetworkDataTaskCurl::curlDidReceiveData(CurlRequest&, Ref<SharedBuffer>&& b
          return;
      }
  
@@ -10678,7 +10873,7 @@ index 29de9c9bd7..53e06e62e5 100644
      m_client->didReceiveData(buffer.get());
  }
  
-@@ -565,6 +577,13 @@ void NetworkDataTaskCurl::willPerformHTTPRedirection()
+@@ -565,6 +578,13 @@ void NetworkDataTaskCurl::willPerformHTTPRedirection()
      if (!m_blockingCookies && shouldBlockCookies(request))
          blockCookies();
      auto response = ResourceResponse(m_response);
@@ -10693,15 +10888,16 @@ index 29de9c9bd7..53e06e62e5 100644
          if (newRequest.isNull() || m_state == State::Canceling)
              return;
 diff --git a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.h b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.h
-index d248755170..97547c2c10 100644
+index d248755170..4d65724a43 100644
 --- a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.h
 +++ b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.h
-@@ -114,6 +114,8 @@ private:
+@@ -114,6 +114,9 @@ private:
  #if PLATFORM(THYLACINE)
      std::optional<WebCore::ProcessIdentifier> m_connectionOwner;
      std::optional<WebCore::NavigationIdentifier> m_connectionNavigation;
 +    const bool m_boundDataDelivery;
 +    const WebCore::SynchronousLoadCaller m_synchronousCaller;
++    RefPtr<SharedTask<bool()>> m_workerWaitProbe;
      bool m_askedForConnection { false };
      bool m_userConnection { false };
      uint64_t m_connectionSender { 0 };
