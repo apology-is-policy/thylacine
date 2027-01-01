@@ -429,9 +429,9 @@ void sched_help_late_peers_for_test(u64 now, unsigned held);  // and do; `held`'
 // True if it was another.
 bool sched_sender_for_test(bool (*send)(u32 cpus, u32 sgi_intid));
 void sched_serve_late_for_test(u64 now);  // what a CPU that is awake does for the others' deadlines at that counter value
-// And for all of them, its own too, at a tick or behind a sleep that it may have `overslept`. True
-// if it counts as late then.
-bool sched_look_at_deadlines_for_test(u64 now, bool overslept);
+// And for all of them, its own too, at a tick or behind a sleep that it may have `overslept`.
+void sched_look_at_deadlines_for_test(u64 now, bool overslept);
+u64  sched_late_at_for_test(u64 at);  // when the calling CPU last came late is `at` now; what it was
 void sched_hold_queue_for_test(unsigned cpu, bool hold);  // its run lock, taken and let go; IRQs masked
 bool sched_parked_for_test(unsigned cpu);  // its idle sleeps, or is about to and looks at nothing more
 void sched_say_idle_for_test(unsigned cpu, bool idle);  // it counts as idle, or not, until its next switch
@@ -439,7 +439,7 @@ void sched_seen_for_test(unsigned cpu, u64 called, u64 ran);  // when it was cal
 u64  sched_called_for_test(unsigned cpu);
 u64  sched_ran_for_test(unsigned cpu);
 unsigned sched_target_for_test(struct Thread *t, bool late);  // where the calling CPU, late or not, would place it
-struct Thread *sched_steal_for_test(bool late);  // what it would take from a peer, now in its own queue
+struct Thread *sched_steal_for_test(void);  // what it would take from a peer, now in its own queue
 void sched_set_need_resched_for_test(unsigned cpu);   // #360 gate test
 void sched_capacity_override_for_test(const u32 *caps, unsigned n);
 bool sched_notify_enabled_for_test(void);

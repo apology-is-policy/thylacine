@@ -320,11 +320,14 @@ A CPU that comes late itself gives away what it wakes. `came_late` is set at the
 `timerwait_tick`, before anything is woken: by a deadline on its own base that is more than
 `SCHED_LATE_NS` past, or, at the end of a sleep, by a call that old. The second is how it knows of a
 deadline that another CPU has served meanwhile; without it, it took that sleeper back from the peer
-that was just being woken for it (`scheduler.a_cpu_whose_deadline_was_served_came_late`). It
-holds until a look that finds the CPU in time `SCHED_CALL_NS` later or more (`late_at`), and not until the
-next: behind a sleep that its one-shot ended KVM still delivers the timer's interrupt, 1 us after the look
-(S29-849; `scheduler.a_second_look_at_once_leaves_a_cpu_late`). `cpu_rests` is false meanwhile, so the woken
-thread goes to an idle peer, and `try_steal` passes over a peer that was called just now. It does
+that was just being woken for it (`scheduler.a_cpu_whose_deadline_was_served_came_late`).
+`cpu_rests` is false during that look, so the woken thread goes to an idle peer. The flag ends with the
+look: what this CPU is in time for it keeps, also 0.5 ms behind a late one
+(`timerbase.a_cpu_that_came_late_keeps_what_it_wakes_in_time`). `late_at`, written behind the wakes,
+stays: for `SCHED_CALL_NS` from then on `try_steal` passes over a peer that was called just now,
+whatever further looks find. There is one at once: behind a sleep that its one-shot ended KVM still
+delivers the timer's interrupt, 1 us after the look
+(S29-849; `scheduler.a_look_in_time_keeps_when_a_cpu_came_late`). `try_steal` does
 not ask for that one's mark: one that has come and not looked yet has none
 (`scheduler.a_late_cpu_takes_nothing_back`). With more sleepers than idle peers the rest go to one
 that was called just now, and only sleepers do (`t->sleep_timedout`), not what this CPU wakes

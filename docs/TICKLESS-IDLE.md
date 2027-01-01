@@ -831,20 +831,23 @@ Each figure is the mean of two runs, of four in the second row.
 | with all but this rule (c84a68fb3) | 83 / 67 / 86 | 136 / 114 / 56 |
 | with it (2c3f3d14d) | 5 / 3 / 10 | 11 / 13 / 20 |
 
-A CPU that comes late all the same gives the sleeper away: it has `came_late` until a look that finds it
-in time, 0.9 ms later or more (`SCHED_CALL_NS`, for as long as a called CPU may be on its way). One
-of its own deadlines is long past then, or another CPU has served that one and called this one 2 ms ago
-or more, by the note. It does not count as at rest, so what it wakes goes to an idle peer.
-And until then it takes nothing from a CPU that was called just now. Before, it gave the thread
+A CPU that comes late all the same gives the sleeper away. One of its own deadlines is long past when it
+looks, or another CPU has served that one and called this one 2 ms ago or more, by the note. During that look
+it does not count as at rest (`came_late`), so what it wakes goes to an idle peer. And for 0.9 ms
+behind it (`late_at`; `SCHED_CALL_NS`, for as long as a called CPU may be on its way) it takes
+nothing from a CPU that was called just now. Before, it gave the thread
 to an idle peer, went idle itself, and its own look for work took the thread back before the peer
 had come: 235 of 248 late wakes on the Pi with one CPU held ended so, 12 on the peer. It does not ask
 whether that one is marked idle: one that has come, and has not looked at its queue yet, no
 longer is. What waits on any other peer it takes, for that is nothing it gave away (S29-836).
 
-The next look alone must not end it (S29-849). Where the one-shot ends a sleep, KVM delivers its interrupt
+A time ends that, and not the next look (S29-849). Where the one-shot ends a sleep, KVM delivers its interrupt
 though the end of the sleep has armed the timer anew: a tick, about 1 us behind the look, at every such
-wake in the log. That found nothing late, `came_late` was gone, and the CPU took its sleeper back at once.
+wake in the log. That found nothing late, and while it ended the matter the CPU took its sleeper back at once.
 The suite with four CPUs did not see it, for there an interrupt from another CPU ends the sleep in question.
+The giving away is another matter, and is over with the look. What this CPU is in time for it keeps, however
+close behind: given away as well, it would wait behind the late one on a CPU that may not come, or
+wake another.
 
 With more late sleepers than idle CPUs the rest go to one that was called just now, each
 behind another. Here they would be late at every wake, there they wait once. That is for the
@@ -943,6 +946,7 @@ own, so that no host has a say in them. How many looks it takes:
 `a_called_cpu_gets_nothing_more`, `a_late_cpu_takes_nothing_back`.
 When another CPU serves a deadline, what it does not wait for, and what it holds while it wakes:
 `a_long_past_deadline_is_anybodys`. Where the sleeper goes then: `no_sleeper_goes_to_a_cpu_that_is_late`,
-`a_cpu_whose_deadline_was_served_came_late`, `a_second_look_at_once_leaves_a_cpu_late`. When a CPU calls another:
+`a_cpu_whose_deadline_was_served_came_late`, `a_look_in_time_keeps_when_a_cpu_came_late`,
+`timerbase.a_cpu_that_came_late_keeps_what_it_wakes_in_time`. When a CPU calls another:
 `a_waker_stopped_at_its_call_holds_up_nobody`, `torpor.a_waker_stopped_at_its_call`,
 `a_handler_calls_under_an_interrupted_lock`, `who_waits_calls_first`, `calls_owed_together_are_one`.

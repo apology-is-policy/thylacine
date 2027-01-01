@@ -464,6 +464,12 @@ found out about itself: in production too, at every such wake. It holds for 0.9 
 decided how it would sleep before it let other threads run. That matters to the tests alone, which switch
 the scheduler to production and back; it decides behind them now.
 
+An eighth review, of that (0 P0, 0 P1, 0 P2, three P3), found that I had made two things last where one has to.
+What was given away must stay so for 0.9 ms. But that this CPU gives away what it wakes is true of the
+one look that came late. With both held for 0.9 ms, a sleeper whose deadline came meanwhile, and which the CPU
+served in time, went away too, behind the late one. Now the flag ends with its look, and a time of its own says
+what is not taken back.
+
 **What the first build on the Mac found.** It stopped at the check of the kernel's stack, which adds up the
 deepest chain of calls with an interrupt on top and wants 3 KiB of the 16 left. Main 51b16cfe6 alone is at
 that limit to the byte (13,312); with this section it is 13,520, for the end of a wake has one function

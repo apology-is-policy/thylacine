@@ -168,11 +168,11 @@ struct CpuSched {
     // last sleep.
     u64            ran;
 
-    // A look at the deadlines found that this CPU had come late: one of its own was long past,
-    // or it was called a while before it came (timerwait_tick). It gives away what it wakes
-    // then, and takes nothing from a CPU that was called just now, until a look finds it in time
-    // that comes SCHED_CALL_NS later or more: for so long the other may be on its way. Written
-    // by this CPU alone, with IRQs masked. `late_at`: when the last such look was.
+    // This CPU is looking at the deadlines and has come late for that: one of its own is long
+    // past, or it was called a while before it came (timerwait_tick). What it wakes by this look
+    // it gives away. `late_at`: when it had last done so. For SCHED_CALL_NS from then on it takes
+    // nothing from a CPU that was called just now, for that may be on its way. Both are this
+    // CPU's alone, with IRQs masked.
     bool           came_late;
     u64            late_at;
 };
@@ -668,7 +668,7 @@ static bool cpu_rests(struct CpuSched *cs) {
 // under an arbitrary target is sched_alpha.tla's non-deterministic Place.
 //
 // One that was called and has not come gets nothing more: it may not be run at all. But a
-// CPU that is late itself (came_late) may have more sleepers than there are idle ones, and
+// CPU that has come late itself (came_late) may have more sleepers than there are idle ones, and
 // here each of them would be late again at every wake. Those go to one that was called just
 // now, where they wait behind another once: if it does not come, this CPU takes them back at
 // its next look, and by then it counts as one that stays away.
@@ -1679,7 +1679,8 @@ struct Thread *try_steal(struct CpuSched *cs, bool *contended_out) {
     if (contended_out) *contended_out = false;
     unsigned self = (unsigned)(cs - g_cpu_sched);
     u32 base = t_atomic_fetch_add_relaxed_u32((u32 *)&g_try_steal_rotate, 1u);
-    u64 now = cs->came_late ? timer_now_ns() : 0;
+    u64  now  = timer_now_ns();
+    bool gave = (s64)(now - cs->late_at) < (s64)SCHED_CALL_NS;
 
     for (unsigned k = 0; k < DTB_MAX_CPUS; k++) {
         unsigned i = (unsigned)((base + k) % DTB_MAX_CPUS);
@@ -1690,7 +1691,7 @@ struct Thread *try_steal(struct CpuSched *cs, bool *contended_out) {
         // that one has come, or has looked: the thread would sleep here again. If the peer
         // stays away the park is one over a peer's backlog, so this CPU looks again in 4 ms,
         // in time by then.
-        if (cs->came_late && called_just_now(peer, now)) continue;
+        if (gave && called_just_now(peer, now)) continue;
         struct Thread *stolen = steal_from(peer, self, contended_out);
         if (stolen) return stolen;
     }
@@ -3135,20 +3136,18 @@ static void serve_late_peers(u32 late, u64 now) {
 // interrupts last: a host may stop this CPU at the first.
 //
 // A sleep that its one-shot ended has a second look right behind this one: the interrupt was
-// pending, and a hypervisor delivers it though the timer has been armed anew. That says nothing
-// about how this CPU came.
+// pending, and a hypervisor delivers it though the timer has been armed anew. So it is a time
+// that says for how long what was given away stays so, and not the next look. And each look asks
+// anew: what this CPU is in time for it keeps, however close behind a late one.
 static void timerwait_tick(unsigned self, u64 now, bool overslept) {
     spin_preempt_inc();
     struct CpuSched *cs = &g_cpu_sched[self];
-    if (overslept || long_past(&g_timer_base[self], now)) {
-        cs->came_late = true;
-        cs->late_at   = timer_now_ns();
-    } else if (cs->came_late && timer_now_ns() - cs->late_at >= SCHED_CALL_NS) {
-        cs->came_late = false;
-    }
+    cs->came_late = overslept || long_past(&g_timer_base[self], now);
     u32 late = g_sched_notify_enabled ? note_late_peers(self, now) : 0;
     timer_base_expire(&g_timer_base[self], now, true);
     serve_late_peers(late, now);
+    if (cs->came_late) cs->late_at = timer_now_ns();    // behind the calls that it has to outlast
+    cs->came_late = false;
     spin_preempt_dec();
 }
 
@@ -3161,13 +3160,19 @@ void sched_serve_late_for_test(u64 now) {
     spin_unlock_irqrestore(NULL, s);
 }
 
-bool sched_look_at_deadlines_for_test(u64 now, bool overslept) {
+void sched_look_at_deadlines_for_test(u64 now, bool overslept) {
     irq_state_t s = spin_lock_irqsave(NULL);
-    unsigned self = smp_cpu_idx_self();
-    timerwait_tick(self, now, overslept);
-    bool late = g_cpu_sched[self].came_late;
+    timerwait_tick(smp_cpu_idx_self(), now, overslept);
     spin_unlock_irqrestore(NULL, s);
-    return late;
+}
+
+u64 sched_late_at_for_test(u64 at) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    struct CpuSched *cs = this_cpu_sched();
+    u64 was = cs->late_at;
+    cs->late_at = at;
+    spin_unlock_irqrestore(NULL, s);
+    return was;
 }
 #endif
 
@@ -3563,13 +3568,10 @@ unsigned sched_target_for_test(struct Thread *t, bool late) {
     return target;
 }
 
-struct Thread *sched_steal_for_test(bool late) {
+struct Thread *sched_steal_for_test(void) {
     struct CpuSched *cs = this_cpu_sched();
     irq_state_t s = spin_lock_irqsave(&cs->lock);
-    bool was = cs->came_late;
-    cs->came_late = late;
     struct Thread *t = try_steal(cs, NULL);
-    cs->came_late = was;
     if (t) {
         insert_sorted(cs, t);
         __atomic_store_n(&t->on_cpu, false, __ATOMIC_RELEASE);
