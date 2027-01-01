@@ -1,14 +1,14 @@
-// What both programs of this crate do with the machine: the Warden, the session with the card's server, the console.
+// What the programs of this crate do with the machine: the Warden, the session with the card's server, the console.
 // `NAME` stands before each of their lines, whole, for the packers know the programs by it.
 
 use alloc::boxed::Box;
 use core::fmt;
 
-use board_read::{Heard, Others, Seen, World, PARTS};
+use board_read::{Heard, Others, Seen, Session, World, PARTS};
 use libthyla_rs::fs::File;
 use libthyla_rs::io::Read as _;
 use libthyla_rs::poll::{PollEvents, PollSet, PollTimeout};
-use libthyla_rs::process::{Child, Command};
+use libthyla_rs::process::Child;
 use libthyla_rs::procs::{self, State};
 use libthyla_rs::time::{monotonic_ns, sleep, Duration};
 use libthyla_rs::{t_attach_9p_srv, t_close, t_fstat, t_open, t_pread, t_putstr, t_walk_open, T_OREAD, T_ORDWR, T_WALK_OPEN_FROM_ROOT};
@@ -16,13 +16,15 @@ use libthyla_rs::{t_attach_9p_srv, t_close, t_fstat, t_open, t_pread, t_putstr, 
 use super::{warden, NAME};
 
 const SERVER: &str = "/srv/card";
+/// What stands for a descriptor that is not open (EBADF). With -1 the kernel would look for a name among this machine's own files (T_WALK_OPEN_FROM_ROOT).
+pub const SHUT: i64 = -9;
 
 pub struct Machine {
     pub warden: Option<Child>,
     output: Option<File>,
     /// The end of a pipe that the card's server holds the other end of, where this program listens to its end itself.
     pub notice: Option<File>,
-    /// The connection, the root of the session, and the two partitions. Below 0: not open.
+    /// The connection, the root of the session, and the two partitions. SHUT: not open.
     pub session: [i64; 2],
     pub parts: [i64; 2],
 }
@@ -32,7 +34,7 @@ pub fn shut(fd: &mut i64) {
         // SAFETY: a handle of this program's, and this was its only name.
         unsafe { t_close(*fd) };
     }
-    *fd = -1;
+    *fd = SHUT;
 }
 
 impl World for Machine {
@@ -60,25 +62,15 @@ impl World for Machine {
         }
     }
     fn others(&mut self) -> Option<Others> {
-        let all = procs::list().ok()?;
-        let lives = |name: &str| all.iter().any(|p| p.state != State::Zombie && p.name == name);
-        Some(Others { server: lives("cardfs"), owner: lives("board-owner") })
+        let [server, owner] = lives(["cardfs", "board-owner"])?;
+        Some(Others { server, owner })
     }
     fn hear(&mut self, into: &mut [u8]) -> Heard {
-        let Some(output) = self.output.as_mut() else { return Heard::Broken };
-        let mut set = PollSet::with_capacity(1);
-        set.add(output, PollEvents::READ);
-        match set.poll(PollTimeout::Zero).map(|mut events| events.next().is_some()) {
-            Ok(false) => return Heard::Nothing,
-            Ok(true) => {}
-            Err(_) => return Heard::Broken,
-        }
-        match output.read(into) {
-            Ok(0) => Heard::End,
-            Ok(n) => Heard::Bytes(n),
-            Err(_) => Heard::Broken,
-        }
+        hear(&mut self.output, into)
     }
+}
+
+impl Session for Machine {
     fn attach(&mut self) -> bool {
         // SAFETY: the pointer and the length are the name's. The other two arguments are a handle and an empty name.
         unsafe {
@@ -89,7 +81,11 @@ impl World for Machine {
                 self.session[1] = t_attach_9p_srv(self.session[0], core::ptr::null(), 0, 0, 0);
             }
         }
-        self.session[1] >= 0
+        let there = self.session[1] >= 0;
+        if !there {
+            self.close();
+        }
+        there
     }
     fn open_to_write(&mut self, which: usize) -> i64 {
         let mut fd = self.walk(which, T_ORDWR);
@@ -112,7 +108,7 @@ impl World for Machine {
 
 impl Machine {
     pub fn new() -> Machine {
-        Machine { warden: None, output: None, notice: None, session: [-1; 2], parts: [-1; 2] }
+        Machine { warden: None, output: None, notice: None, session: [SHUT; 2], parts: [SHUT; 2] }
     }
 
     fn walk(&self, which: usize, how: u32) -> i64 {
@@ -133,6 +129,29 @@ impl Machine {
         // SAFETY: the record is this function's own.
         let told = self.parts[which] >= 0 && unsafe { t_fstat(self.parts[which], stat.as_mut_ptr().cast()) } == 0;
         told.then_some(stat[0])
+    }
+}
+
+/// Which programs of these names run. None: the kernel does not say.
+pub fn lives<const N: usize>(names: [&str; N]) -> Option<[bool; N]> {
+    let all = procs::list().ok()?;
+    Some(names.map(|name| all.iter().any(|p| p.state != State::Zombie && p.name == name)))
+}
+
+/// What there is in the pipe, without waiting for more.
+pub fn hear(pipe: &mut Option<File>, into: &mut [u8]) -> Heard {
+    let Some(pipe) = pipe.as_mut() else { return Heard::Broken };
+    let mut set = PollSet::with_capacity(1);
+    set.add(pipe, PollEvents::READ);
+    match set.poll(PollTimeout::Zero).map(|mut events| events.next().is_some()) {
+        Ok(false) => return Heard::Nothing,
+        Ok(true) => {}
+        Err(_) => return Heard::Broken,
+    }
+    match pipe.read(into) {
+        Ok(0) => Heard::End,
+        Ok(n) => Heard::Bytes(n),
+        Err(_) => Heard::Broken,
     }
 }
 

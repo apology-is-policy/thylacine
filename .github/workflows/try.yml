@@ -1,0 +1,32 @@
+# THROWAWAY: not to land. The starts that have Stratum write files to a card (BOARD-STORAGE-DESIGN 14), over an owner that is made up, on QEMU's Pi 4.
+name: leda-kernel
+on:
+  push:
+    branches: ['try/leda-**']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  cut:
+    name: '${{ matrix.how }}-${{ matrix.n }}-${{ matrix.i }}'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2]
+        i: [1, 2, 3, 4, 5, 6, 7, 8]
+        how: [half, lost]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: pool-server, path: '${{ runner.temp }}/server', run-id: 53172120613, github-token: '${{ github.token }}'}
+      - run: |
+          S="$RUNNER_TEMP/server"; tar xzf "$S/host-stratum.tgz"; mkdir "$RUNNER_TEMP/rest"; tar xzf "$S/host-rest.tgz" -C "$RUNNER_TEMP/rest"; mv "$RUNNER_TEMP/rest/stratum" "$HOME/stratum"; sudo cp -R "$RUNNER_TEMP/rest/usr/local/." /usr/local/; sudo ldconfig; sha256sum "$S/stratumd"
+      - uses: actions/download-artifact@v4
+        with: {run-id: 53175728396, github-token: '${{ github.token }}', name: pool-files, path: '${{ runner.temp }}'}
+      - uses: actions/download-artifact@v4
+        with: {run-id: 53175728396, github-token: '${{ github.token }}', name: pool-cuts, path: '${{ runner.temp }}/c'}
+      - run: |
+          mkdir files logs; tar xzf "$RUNNER_TEMP/files.tgz" -C files; rm -f files/*.cpio files/card.img; tar xzf "$RUNNER_TEMP/c/logs.tgz" -C logs; rm -f "$RUNNER_TEMP/c/logs.tgz" "$RUNNER_TEMP/files.tgz"
+          python3 -u .try/cuts.py . files logs ${{ matrix.n }} ${{ matrix.i }}/8 4 ${{ matrix.how }} > said 2>&1 || true; cut -c1-300 said | tail -n 30 | sed 's/^/SUMMARY /'; grep -q '^CUTS PASS' said

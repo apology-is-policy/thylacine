@@ -4010,6 +4010,7 @@ build_stratumd() {
     # branch.
     cmake -S "$stratum_src" -B "$stratumd_build" \
         -DCMAKE_TOOLCHAIN_FILE="$toolchain" \
+        -DLLVM_PREFIX="$LLVM_PREFIX" -DLLD_PREFIX="$LLD_PREFIX" \
         -DCMAKE_BUILD_TYPE=Release \
         -DSTM_ENABLE_PQ=OFF \
         -DSTM_ENABLE_IOURING=OFF \

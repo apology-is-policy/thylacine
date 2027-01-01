@@ -5,7 +5,7 @@
 //! the first write everything is read and compared, the slot has been good for half a minute, the card's server says that nothing
 //! had to be repeated, and the Warden has asked the slot's owner anew. Whether the bytes stay without power, only the Mac can say.
 
-use crate::{alone, ends, hears, mix, Card, Heard, Others, Seen, Until, Watched, Word, World, LEAST, PARTS, READING, READ_ONLY, SECOND, SECTOR, STARTING, THERE};
+use crate::{alone, ends, hears, mix, Card, Heard, Others, Seen, Session, Until, Watched, Word, World, LEAST, PARTS, READING, READ_ONLY, SECOND, SECTOR, STARTING, THERE};
 
 #[cfg(test)]
 mod tests;
@@ -236,8 +236,16 @@ impl Way {
     }
 }
 
+/// What goes between the Warden and a program that writes.
+pub trait Leave: World {
+    /// One question: whether something may be written now.
+    fn ask(&mut self) -> bool;
+    /// The pipe that ends with the card's server stands, and nothing came out of it.
+    fn quiet(&mut self) -> bool;
+}
+
 /// What this program can do beside reading.
-pub trait Hand: World {
+pub trait Hand: Session + Leave {
     /// Partition 3 anew, for reading and writing in place of reading alone: how many bytes it has.
     fn open_both(&mut self) -> Option<u64>;
     /// How many bytes were taken, or an errno below 0.
@@ -246,10 +254,6 @@ pub trait Hand: World {
     fn settle(&mut self) -> i64;
     /// What the card's server says of the card, opened anew and read to its end.
     fn health<'a>(&mut self, into: &'a mut [u8]) -> Option<&'a [u8]>;
-    /// One question to the Warden: whether something may be written now.
-    fn ask(&mut self) -> bool;
-    /// The pipe that ends with the card's server stands, and nothing came out of it.
-    fn quiet(&mut self) -> bool;
 }
 
 macro_rules! void {
@@ -310,7 +314,7 @@ impl core::fmt::Display for Far {
 /// line names before the line has been there for so many pauses, of a tenth of a second each: or a film would be some calls behind the card.
 const SHOWN: u32 = 3;
 
-fn shown(w: &mut impl Hand) {
+pub(crate) fn shown(w: &mut impl World) {
     for _ in 0..SHOWN {
         w.pause();
     }
@@ -449,7 +453,7 @@ fn compare(list: &List, p: Place, done: usize, room: &mut [u8], until: &mut Unti
 }
 
 /// Looked at behind each request: the time, the Warden, and the pipe that ends with the card's server.
-fn stands(until: &mut Until, w: &mut impl Hand) -> Option<()> {
+fn stands(until: &mut Until, w: &mut impl Leave) -> Option<()> {
     timely!(w, until.look(w));
     if !matches!(w.look(), Seen::Runs) {
         void!(w, "the Warden has ended.");
@@ -460,12 +464,17 @@ fn stands(until: &mut Until, w: &mut impl Hand) -> Option<()> {
     Some(())
 }
 
+/// No request had to be repeated or failed, and the card runs at its best, on four lines, and at one of the two rates of the pool's contract.
+pub(crate) fn healthy(said: &[u8]) -> bool {
+    matches!(said, b"repeated=0 failed=0 held-back=0 khz=25000 lines=4\n" | b"repeated=0 failed=0 held-back=0 khz=50000 lines=4\n")
+}
+
 /// The card's server says that no request had to be repeated or failed, that the card runs at its best, on four lines, and at one of the
 /// two rates that the pool's contract has.
 fn clean(until: &mut Until, w: &mut impl Hand) -> Option<()> {
     let mut text = [0; 128];
     let said = w.health(&mut text);
-    let good = matches!(said, Some(b"repeated=0 failed=0 held-back=0 khz=25000 lines=4\n" | b"repeated=0 failed=0 held-back=0 khz=50000 lines=4\n"));
+    let good = said.is_some_and(healthy);
     match said.map(|t| core::str::from_utf8(t).unwrap_or("?").trim_end()) {
         Some(said) => w.say(format_args!("the card's server says: {said}")),
         None => w.say(format_args!("the card's server does not say how the card has done.")),
@@ -478,7 +487,7 @@ fn clean(until: &mut Until, w: &mut impl Hand) -> Option<()> {
 }
 
 /// The Warden asks the slot's owner anew, and what it says to that is the leave.
-fn leave(until: &mut Until, w: &mut impl Hand) -> Option<()> {
+pub(crate) fn leave(until: &mut Until, w: &mut impl Leave) -> Option<()> {
     // Whatever is there already is no answer to this question.
     match w.hear(&mut [0; 16]) {
         Heard::Nothing => {}
