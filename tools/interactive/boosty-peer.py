@@ -6,7 +6,8 @@ Makes curl-peer.py's certificates in DIR (new each run) and prints "ports CA TLS
   CA    whoever connects gets the authority's certificate, and the connection's end
   TLS   GET / answers with the page below; its certificate names 10.0.2.2. GET /sockets is a page with five WebSockets: one to SILENT, opened
         first, and four to /socket that get back what they say, the first of them 350,000 bytes. GET /makes is a page with a link over all of it, to a file of
-        150,000,000 bytes that its service worker makes; /told?asked and /told?all come from that worker when it begins and when it has given everything
+        150,000,000 bytes that its service worker makes; GET /news is a page that reads /open, four pieces of 1,000 bytes that end only when it has asked for
+        /told?read; /told?asked and /told?all come from that worker when it begins and when it has given everything
   FILE  what comes is written to DIR/taken, up to the connection's end
   NUMBERS  GET /N answers, without TLS, with a small page whose title is "number N"; GET /hold/MB/N with one that has this title only when it has taken so
            much memory, 16 MB five times a second, and keeps it
@@ -26,6 +27,7 @@ import ssl
 import struct
 import sys
 import threading
+import time
 
 spec = importlib.util.spec_from_file_location("curl_peer", os.path.join(os.path.dirname(os.path.abspath(__file__)), "curl-peer.py"))
 curl_peer = importlib.util.module_from_spec(spec)
@@ -97,6 +99,25 @@ onfetch = event => {
 """ % (SIZE, SIZE)
 
 
+NEWS = b"""<!DOCTYPE html><meta charset="utf-8"><title>waits for news</title><p>It rests after the first piece, and then wants the others although no more comes.
+<script>
+(async () => {
+    const reader = (await fetch("open")).body.getReader();
+    let got = 0, rest = 1000;
+    while (got < 4000) {
+        got += (await reader.read()).value.length;
+        document.title = `has ${got} bytes`;
+        await new Promise(done => setTimeout(done, rest));
+        rest = 0;
+    }
+    await fetch("told?read");
+    const { done } = await reader.read();
+    document.title = `${got} bytes came ${done ? "and their end" : "and more"}`;
+})();
+</script>
+"""
+
+
 HOLD = b"""<!DOCTYPE html><title>takes its memory</title><p>It keeps %d MB.
 <script>
 const kept = [];
@@ -159,10 +180,15 @@ class Page(http.server.BaseHTTPRequestHandler):
         path = self.path.partition("?")[0]
         if path == "/socket":
             return self.socket()
+        if path == "/open":
+            return self.open()
+        if self.path == "/told?read":
+            self.server.read.set()
         kind, body = {
             "/": ("text/html", PAGE),
             "/sockets": ("text/html", SOCKETS.replace(b"SILENT", b"%d" % self.server.silent)),
             "/makes": ("text/html", MAKES),
+            "/news": ("text/html", NEWS),
             "/makes.js": ("text/javascript", WORKER),
             "/told": ("text/plain", b""),
         }.get(path, (None, b""))
@@ -171,6 +197,18 @@ class Page(http.server.BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
+
+    def open(self):
+        self.server.read.clear()
+        self.send_response(200)
+        for header, value in (("Content-Type", "text/plain"), ("Transfer-Encoding", "chunked"), ("Cache-Control", "no-store")):
+            self.send_header(header, value)
+        self.end_headers()
+        for _ in range(4):
+            self.wfile.write(b"3e8\r\n" + BLOCK[:1000] + b"\r\n")
+            time.sleep(0.05)
+        self.server.read.wait(120)
+        self.wfile.write(b"0\r\n\r\n")
 
     def socket(self):
         self.close_connection = True
@@ -242,6 +280,7 @@ def main():
     page.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     page.context.load_cert_chain(f"{d}/peer.pem", f"{d}/peer.key")
     page.silent = silent.server_address[1]
+    page.read = threading.Event()
     for server in (authority, taker, numbers, silent):
         threading.Thread(target=server.serve_forever, daemon=True).start()
     say("ports", *(server.server_address[1] for server in (authority, page, taker, numbers, silent)))

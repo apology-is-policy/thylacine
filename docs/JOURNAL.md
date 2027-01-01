@@ -23,6 +23,26 @@ needed the operator.
 
 ---
 
+## 2027-01-01 -- Main and Nova: a whole answer that became an error, and the last words before a pause
+
+Patch 0025 of Boosty's engine bounds another place where a file that nobody takes fills the memory: a service worker that makes data faster than the disk writes it or its page reads it.
+
+**What was wrong.** With the writer held for eight seconds, 107 MB of a file of 1 GB were on the disk and 879 MB in the network's process. With that process stopped, 698 MB lay in the worker's and some 280 MB in the sockets. With a busy page the website's own process reached 1,211 MB.
+
+**The cure.** At most eight pieces of one MiB are on their way, and each is confirmed by who takes it.
+
+**What the cure broke at first.** The end of an answer waited for the last confirmation too. A website that updates its worker ends the old one as soon as its answers are given, and the end that was still waiting became a failure: a page that was busy for a moment lost answers that had gone out whole. Reading the patch showed it, and the run `loads-served-over` was written to say so: green before 0025, red with its first version, green with the second. A file whose user had not decided yet had the same fate and has the run `saves-worker-over`.
+
+**What the cure cost at first.** Each piece waited for its own confirmation, also one of a thousand bytes. Two browsers in turn on one machine, five times each: 20 MB in pieces of 1,000 bytes took 4,038 ms instead of 2,533, in pieces of 4,096 bytes 625 instead of 285. Small pieces go together now while a confirmation is due. Small pieces are faster than before: 20 MB in pieces of 1,000 bytes take 167 ms instead of 2,516, in pieces of 4,096 bytes 83 instead of 267, and in pieces of 16,384 bytes 82 instead of 104 (medians of five, both browsers in turn on one machine). Measuring them on two machines, once each, had said 5,204 against 2,819: the direction was right and the number was not.
+
+**A fault that every test of mine had hidden.** To see that no small piece waits for one that does not come, `loads-served-short` has a worker that gives four pieces and leaves its answer open. It was red one time in three, and not because of the new patch: forty tries each gave 23 red with the browser on main, 19 and 20 with two older ones. What comes while a page is not asking lay aside until the next piece or the end. News and chats are answers that stay open, so their last words before a pause came late. Every stream in my tests had an end, and the end brought out what was waiting. `loads-open` needs no worker and no luck: the page rests half a second after its first read, and the run was red three times of three while `loads-open-ends`, the same with an end, was green. Patch 0026 gives the page what has come as soon as it asks. An expectation of mine went wrong on the way: I had written down that `loads-served-short` stays red until then, and it turned green with the small pieces going together. Three pieces travel as one message then, and the page always asks for one ahead, so nothing is left to wait. That run speaks for the worker's side since, and `loads-open` for the page's.
+
+**A run that says nothing alone.** `loads-served-gone` asks whether a worker stops when its page gives up. Without 0025 it is red for another reason: the worker has given its whole GB before the page gives up, so there is nothing left to stop. It is a test of the limit and not of the giving up, unless it is read beside the others.
+
+**Evidence.** A worker that makes 1 GB for a disk that stands still has 18 MB of its own then, and the network's process 12 MB (879 MB before); with that process stopped, 21 MB lie in the worker's and 47 MB in the sockets (698 and 280 MB before); with a busy page its process has 121 MB (1,211 MB before). Verified on the tree that landed: on Linux (round 239, over the same engine and window) all 439 runs are right, and every planted fault is seen but the one of a forged picture, which has no run there. On the Mac, over this tree but for its documents: the host gate (62 checkers, 634 legs, 0 failed); the whole boot with its suite (3644 of 3648, 4 skipped); ls-webkit, ls-jsc and ergo-1 on the image with the shell; ls-halcyon-boosty and ls-halcyon-session-boosty on the one with Halcyon, the last with a new leg in which a page reads an answer over TLS that stays open, and with 70 tabs open at once.
+
+**Open.** What a script puts into a queue of its own still lies in the worker's process. What rests because nobody takes it keeps its place at its server. A new version of a worker can end a file that the old one has not finished.
+
 ## 2027-01-01 -- Main and Nova: who waits must not hold what it waits for
 
 Six patches of Boosty's engine (0019 to 0024) share out the browser's connections, open and close WebSockets as they should be, and stop a load that nobody takes from filling the memory. Three times on the way a page could wait for itself for good, and none of the three had been seen by a test.

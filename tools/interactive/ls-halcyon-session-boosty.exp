@@ -17,6 +17,7 @@
 #   same      the second page as the engine paints it without a window is what the tile has shown, pixel for pixel
 #   sockets   five WebSockets over TLS beside each other: the first goes to a server that never says a word, the others get back what they say, and the line of the silent one
 #             ends with its page
+#   news      a page reads four pieces of an answer that stays open, rests after the first, and gets the others although no more comes, and then the end
 #   file      a page's service worker makes a file of 150 MB, more than one message between two processes may have: it gives only the beginning before the
 #             user has answered, and the file that the browser saves then is whole, byte for byte
 #   short     a small page and then six that keep 300 MB each, which is more than there is: each gets its memory, for the tabs behind fall asleep by
@@ -260,8 +261,11 @@ type "/webkit/boosty https://10.0.2.2:$tls/sockets\n"
 title "four sockets answered" "four WebSockets are answered while another one is not" "panes 3"
 if {[regexp -line {^left$} [lc_text $peerdir/out]]} { lc_fail "the silent line has ended before its page" }
 key "ctrl+l"
-type "https://10.0.2.2:$tls/makes\n"
+type "https://10.0.2.2:$tls/news\n"
 peer "left" "the line of the silent one ends with its page"
+title "4000 bytes came and their end" "a page gets all that has come of an answer that stays open, and its end"
+key "ctrl+l"
+type "https://10.0.2.2:$tls/makes\n"
 title "a worker is there" "a page with a service worker"
 after 1500
 set page [look makes a05a2c 80]

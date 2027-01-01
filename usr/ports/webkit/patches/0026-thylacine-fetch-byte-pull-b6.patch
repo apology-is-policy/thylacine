@@ -1,0 +1,98 @@
+From 1fc33f5339c4c591eccbf8c209dae608e9a7621e Mon Sep 17 00:00:00 2001
+From: "Nova (OpenAI Codex)" <nova@users.invalid>
+Date: Fri, 1 Jan 2027 16:59:12 +0100
+Subject: [PATCH] WebKit's Thylacine port: feed buffered bytes on the next
+ fetch pull
+
+An open response may have already delivered its last bytes while
+the reader was busy. Drain them as soon as the byte controller
+pulls again, without waiting for more input or EOF. Keep startup
+with the owner and recheck the source after a reentrant enqueue.
+---
+ Source/WebCore/Modules/fetch/FetchBodyOwner.h    | 12 ++++++++++++
+ Source/WebCore/Modules/fetch/FetchBodySource.cpp | 11 +++++++++++
+ Source/WebCore/Modules/fetch/FetchResponse.cpp   |  9 +++++++++
+ 3 files changed, 32 insertions(+)
+
+diff --git a/Source/WebCore/Modules/fetch/FetchBodyOwner.h b/Source/WebCore/Modules/fetch/FetchBodyOwner.h
+index 8caaf0e340..d518688683 100644
+--- a/Source/WebCore/Modules/fetch/FetchBodyOwner.h
++++ b/Source/WebCore/Modules/fetch/FetchBodyOwner.h
+@@ -73,6 +73,18 @@ public:
+ 
+     virtual void consumeBodyAsStream();
+     virtual void feedStream() { }
++#if PLATFORM(THYLACINE)
++    bool hasBufferedDataFor(const FetchBodySource& source)
++    {
++        // The first pull runs before the owner publishes its source.
++        // Leave startup, blobs and form data to their own producers.
++        if (m_readableStreamSource.get() != &source || !m_body)
++            return false;
++        CheckedRef consumer = m_body->consumer();
++        auto* data = consumer->data();
++        return data && data->size();
++    }
++#endif
+     virtual void cancel() { }
+     virtual void loadBody() { }
+ 
+diff --git a/Source/WebCore/Modules/fetch/FetchBodySource.cpp b/Source/WebCore/Modules/fetch/FetchBodySource.cpp
+index 9101d5e9fb..cc94b76b54 100644
+--- a/Source/WebCore/Modules/fetch/FetchBodySource.cpp
++++ b/Source/WebCore/Modules/fetch/FetchBodySource.cpp
+@@ -75,6 +75,13 @@ Ref<DOMPromise> FetchBodySource::pull(JSDOMGlobalObject& globalObject, ReadableB
+     auto [promise, deferred] = createPromiseAndWrapper(globalObject);
+     m_isPulling = true;
+     m_pullPromise = WTF::move(deferred);
++#if PLATFORM(THYLACINE)
++    // The loader may have buffered bytes while the reader was busy.
++    // The controller is already pulling, so enqueue can only request
++    // another pull. Its promise reaction runs after we return.
++    if (RefPtr bodyOwner = m_bodyOwner.get(); bodyOwner && !m_isCancelling && bodyOwner->hasBufferedDataFor(*this))
++        bodyOwner->feedStream();
++#endif
+     return promise;
+ }
+ 
+@@ -85,6 +92,10 @@ Ref<DOMPromise> FetchBodySource::cancel(JSDOMGlobalObject& globalObject, Readabl
+     m_isCancelling = true;
+     if (RefPtr bodyOwner = m_bodyOwner.get())
+         bodyOwner->cancel();
++#if PLATFORM(THYLACINE)
++    // Cancellation can run inside enqueue. No further data is due.
++    resolvePullPromise();
++#endif
+ 
+     auto [promise, deferred] = createPromiseAndWrapper(globalObject);
+     deferred->resolve();
+diff --git a/Source/WebCore/Modules/fetch/FetchResponse.cpp b/Source/WebCore/Modules/fetch/FetchResponse.cpp
+index 045efbcabf..ece0c835b8 100644
+--- a/Source/WebCore/Modules/fetch/FetchResponse.cpp
++++ b/Source/WebCore/Modules/fetch/FetchResponse.cpp
+@@ -616,6 +616,11 @@ void FetchResponse::feedStream()
+             stop();
+             return;
+         }
++#if PLATFORM(THYLACINE)
++        // Enqueue can run a reader that cancels or aborts the load.
++        if (m_readableStreamSource.get() != readableStreamSource.ptr())
++            return;
++#endif
+         if (!shouldCloseStream) {
+             readableStreamSource->resolvePullPromise();
+             return;
+@@ -711,6 +716,10 @@ void FetchResponse::didSucceed(const NetworkLoadMetrics& metrics)
+         CheckedRef consumer = body().consumer();
+         if (consumer->hasData())
+             readableStreamSource->enqueue(consumer->takeAsArrayBuffer());
++#if PLATFORM(THYLACINE)
++        if (m_readableStreamSource != readableStreamSource)
++            return;
++#endif
+ 
+         closeStream();
+     }
+-- 
+2.43.0
+

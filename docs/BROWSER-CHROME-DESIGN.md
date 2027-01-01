@@ -373,6 +373,8 @@ The process count is separate. A process can serve multiple tabs, and WebKit can
   If a service worker needs the network to answer a waiting worker, its requests
   can use the same worker allowance while the answer is pending. This includes
   a request already in the queue when the worker starts waiting.
+  When a page resumes reading a response that stays open, it gets the bytes
+  already waiting for it, even if the server or worker sends nothing more.
   WebSockets waiting to connect share the stream thread with open sockets. One server that
   takes a long time to accept a connection no longer makes other sockets await its timeout.
   When a page closes a WebSocket, the browser gives it five seconds between writes
@@ -493,8 +495,15 @@ takes Escape to stop a load when `Tab::canStop` holds. Otherwise the page can re
   Transfer-Encoding and worker answers show no promised length. All four writers finish their writes
   and check close before handing the file over. A worker download uses a navigation preload only if
   the response came from it. The browser waits for the save decision before reading a
-  worker's response stream. The worker can still produce or hold data of its own.
+  worker's response stream. Once the user agrees, the browser can send up to eight
+  pieces of at most 1 MiB each before waiting for the writer. A page receiving a
+  worker response has the same limit. The first chunk goes out immediately.
+  While waiting for a receipt, the browser can combine small chunks into one
+  piece. The worker can still hold data of its own.
   A site can still replace or unregister its worker while a file is being saved.
+  If the worker has sent the whole file, the writer can finish even after the
+  worker stops. A complete answer still awaiting approval can also survive the
+  update if it fits within the eight pieces.
   A waiting update can also take over automatically when the last page using that
   worker closes or navigates away. If the transfer breaks off, the browser reports
   the interruption and discards the partial file.

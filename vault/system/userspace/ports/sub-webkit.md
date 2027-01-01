@@ -29,6 +29,8 @@ code:
   - usr/ports/webkit/patches/0022-thylacine-socket-close-b6.patch
   - usr/ports/webkit/patches/0023-thylacine-worker-download-b6.patch
   - usr/ports/webkit/patches/0024-thylacine-load-flow-b6.patch
+  - usr/ports/webkit/patches/0025-thylacine-worker-delivery-b6.patch
+  - usr/ports/webkit/patches/0026-thylacine-fetch-byte-pull-b6.patch
   - cmake/Toolchain-aarch64-pouch-cxx.cmake
   - cmake/Platform/Thylacine.cmake
   - usr/ports/webkit/sunspider-run.js
@@ -1129,8 +1131,24 @@ under `thylacine/`.
     place too. The network process does not know which JavaScript promise will
     supply the answer. The same worker limits apply, with no change to receipts.
   - This bounds data on the way to the page or worker per active request. A page may
-    retain data it consumes. Cache admission still has its own limit. The worker's
-    outgoing messages after approval and a script's own stream queue are separate.
+    retain data it consumes. Cache admission still has its own limit. Patch 0025
+    covers the service worker's outgoing messages after approval.
+- *Reading an open fetch response* (patch 0026). While a page is busy the
+  loader can append bytes to the body consumer. On the next byte stream pull,
+  store the promise first. Feed any buffered bytes to the same published source
+  immediately. The first synchronous pull precedes publication. Let the owner
+  start the stream and supply initial data. An empty buffer leaves the pull
+  pending, including when a blob or form producer has yet to supply its bytes.
+  - During enqueue the controller is already pulling. New demand sets
+    `m_pullAgain`. The controller handles the returned promise through a
+    reaction even when it has already resolved. This also covers a read into
+    a caller's buffer that still needs bytes after the first enqueue.
+  - Cancellation settles the outstanding byte pull. Check source identity
+    again after enqueue before resolving or closing. On success the final
+    bytes precede the single close. No extra network event or timer is needed.
+  - Linux runs `loads-open`, `loads-open-into-*` and `loads-open-cancels`. Fault 465
+    takes the patch back. A worker's small chunks travel as one piece, so
+    `loads-served-short` speaks for 0025 and not for this patch.
 - *Opening WebSockets* (patch 0021). The stream thread has its own curl multi handle.
   Drive pending connections together. Each completion identifies its stream by easy handle.
   A successful `CONNECT_ONLY` handle stays on this multi through the last send or receive.
@@ -1334,7 +1352,43 @@ under `thylacine/`.
   A producer can still fill its own stream queue. An already built body or a loader without a
   readable stream may still have buffered data. Forward its segments in order and split each
   outgoing data message at one MiB, including blob data. A refused send fails the transfer.
-  There is no per-piece acknowledgement or bound here on the backlog after the decision.
+  Patch 0025 limits the worker to eight unconfirmed pieces per fetch. Keep an
+  offset in the unsent buffer and make each piece only when it fits. The connection
+  lock covers this queue, the offset and the outstanding numbers. Never run the
+  JavaScript continuation under that lock.
+  - Send the first nonempty chunk immediately. While a receipt is outstanding,
+    collect chunks smaller than 256 KiB under the same lock. Submit them as one
+    numbered piece at 64 chunks or when their total reaches 256 KiB. The chunk
+    crossing that threshold keeps the group below 512 KiB. Queue a short group
+    before a larger buffer, at EOF or when the last outstanding receipt arrives.
+    Thus an open stream can wait for the page to read its last bytes without
+    having to produce more. Clear the group on failure or cancellation.
+  - The file queue posts a confirmation with its progress only after `writeAll`
+    succeeds. Use the original worker connection on the main loop, where a stopped
+    download or detached context cannot send. On the page path reuse 0024's
+    `DidReceiveDataBatch`. The loader numbers batches across both sources. Only
+    its current service worker task can map a returned batch to a piece. The
+    preloader and cache still send data independently.
+  - Match the server connection, worker, fetch and outstanding piece. A duplicate
+    or late reply frees nothing. On the worker, refill from any unsent tail first.
+    At eight outstanding pieces the sink skips its next read and saves a continuation
+    in the worker's fetch record. For a pushed network response, hold 0024's receipts
+    from the first piece. Resume only once the group drains, including any pieces
+    already sent when the decision reaches the worker.
+  - A live worker waits for the last confirmation before forwarding EOF. During
+    shutdown, if EOF has already arrived and all pieces have been submitted, send
+    the end marker after them on the same connection. The serial download queue
+    still checks each write and close. An unfinished producer or unsent tail fails.
+    For a completed navigation still awaiting its decision, the IPC queue retains
+    the client. After approval, pack the buffered segments into at most eight
+    1 MiB pieces, one at a time. Reject a larger body before sending any bytes.
+    No worker remains to process a confirmation.
+  - A send or write failure, rejected response or cancellation ends delivery without
+    waiting for a receipt.
+    Losing the network process stops its service workers. The fetch record owns the
+    paused response until resume, cancellation or worker teardown. This bounds the
+    transport backlog. It does not bound a script's own queue, an already materialized
+    body or the producer-side buffers of a blob loader without an upstream receipt.
   Curl excuses only a receive error on HTTPS with HTTP/1.0 or HTTP/1.1, no length or transfer
   coding and a diagnostic containing `missing close_notify`, `unexpected eof while reading` or
   `Connection closed abruptly`. A partial file or an unknown diagnostic fails the transfer.

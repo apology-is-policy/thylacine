@@ -1046,6 +1046,87 @@ variants across admission, rechecking, sender, context, page, worker and event
 lifetime. `loads-sync-served`, `loads-sync-served-late` and `loads-sync-served-asks`,
 where the service worker's own request needs a preflight, are right in round 235.
 
+**Service worker output (0025, 2027-01-01).** Main measured round 233
+on Linux before this fix. After approval, `saves-worker-slow` held the writer
+alone for eight seconds. Only 107 MB of a 1 GB file reached disk and the network
+process held 879 MB. With the whole network process stopped, `saves-worker-stops`
+left 698 MB with the worker and about 280 MB in shared buffers in transit.
+`loads-served-piles` held the receiving page busy and measured 1,211 MB in the
+process shared by the page and its worker. Each case failed three times.
+
+Limit each fetch to eight outstanding pieces of at most 1 MiB. Confirm writes
+after `writeAll` and page consumption through the existing loader receipts.
+Delay the next stream read, upstream receipt release and EOF as appropriate.
+Already built bodies, blob input and a script's own queues can still occupy
+producer memory. Self-review covered the decision racing pushed data, worker
+teardown, cancellation, local response rejection and the final partial piece.
+
+Replayed 25 patches and generated the three changed IPC receivers. Host Clang
+checked delivery and continuation fragments with WebKit types and stand-ins.
+Seven compile-time cases covered both destinations, a 100 MiB plus 17 byte
+chunk, empty input, out-of-order replies, cancellation, a failed send and
+forwarded data. Seven deliberately broken variants failed. All 449 existing
+test faults applied to scratch sources. On Linux with the fix the process of a
+busy page holds 121 MB. With the disk held, the network process has 12 MB of its
+own. With that process stopped, 21 MB stay with the worker and 47 MB in transit.
+
+**Worker shutdown after EOF (0025, 2027-01-01).** Main found in review
+that 5a29e8627 could fail a complete answer on a worker update while the page
+or writer still owed a receipt. It could also discard a completed navigation
+awaiting a decision. Keep the decision with the navigation client. After
+shutdown it can send a completed body of up to 8 MiB in one window. For data
+already submitted, queue EOF after the last piece on the same connection.
+A live worker still waits for receipts. An unsent tail at shutdown fails.
+
+Self-review covered decision ordering under the connection lock, late replies,
+cancellation and file queue ordering. All 25 patches replayed. Host Clang
+checked the sender and shutdown paths with WebKit buffers and stand-ins.
+The earlier shutdown path failed the new checks. All 23 compile-time cases
+passed on the revision, including both destinations, the exact limit, one
+byte over, a failed send and retirement after the last refill. All 453 test
+faults applied to scratch sources. On Linux `loads-served-over` failed with the
+first version and passes with this one. Fault 460 takes the change back.
+
+**Small chunks in worker responses (0025, 2027-01-01).** Main timed a
+20 MB response from a page's own worker on Linux. With a receipt per chunk,
+chunks of 1,000, 4,096 and 16,384 bytes took 4,038, 625 and 183 ms. The same
+browser without 0025 took 2,533, 285 and 103 ms. Send the first chunk at
+once and combine small ones while a receipt is due. Keep both limits of
+eight unconfirmed messages and 1 MiB per message.
+
+Self-review covered ordering across mixed sizes, cancellation, a refused
+final send and worker shutdown before the first receipt. A short group goes
+out at EOF or on the last receipt even if the stream stays open. All 25
+patches replayed and the three IPC receivers regenerated. All 453 test faults
+applied to scratch sources. Host Clang checked sender fragments with WebKit
+types. With stand-ins, 39 compile-time cases passed and 20 broken variants
+failed. The same sender passed 60 size boundaries and a 300,000-byte worker
+shutdown case. For the three 20 MB inputs, draining receipts at a full
+window took 357, 88 and 87 data messages respectively in this simulation.
+Main timed both browsers in turn on one Linux machine, five times each. The
+medians for 20 MB in chunks of 1,000, 4,096 and 16,384 bytes are 167, 83 and
+82 ms, against 2,516, 267 and 104 ms without 0025. `loads-served-edges`, `-mixed`,
+`-short` and `-over-fine` cover the order and the ends of the groups.
+
+**Reading an open response (0026, 2027-01-01).** Main reproduced a
+stall on Linux without 0025. The page paused for 500 ms after the first
+read. In three runs each, both `loads-open` and `loads-served-short` stopped
+after 2,000 or 3,000 of 4,000 bytes. All three `loads-open-ends` controls
+passed. The loader buffered bytes while the reader was busy. The next pull
+recorded demand but left those bytes waiting for more data or EOF.
+
+Feed the buffered bytes on that pull. Self-review covered the first pull
+before source publication, a second read during enqueue, cancellation and
+the last bytes before close. All 26 patches replayed. Host Clang checked
+the changed paths with WebKit types and stand-ins. The old code failed the
+open response case. The revision passed 17 compile-time cases, including
+partial reads, repeated pauses and cancellation during delivery. Eleven
+deliberately broken variants failed. All 457 test faults applied to scratch
+sources. On Linux `loads-open`, `loads-open-into-300` and `loads-open-into-9000`
+fail without 0026 and pass with it, and `loads-open-cancels` passes with both.
+On Thylacine a page reads an open answer over TLS to its last byte
+(`ls-halcyon-session-boosty`, leg `news`).
+
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 
 | Phase | What | Exit |
@@ -1098,6 +1179,7 @@ where the service worker's own request needs a preflight, are right in round 235
 | **B-6d, B-6e, tabs and what passes through them** | **LANDED 2027-01-01 `2fd59d858`** (off by default). Patches 0015 and 0016: tabs behind fall asleep when memory is short, a memory account for each page's process, questions and lists of a page, a finder, downloads and chosen files, the browser's own clipboard, dragging within a page. Tests in `usr/ports/webkit/tests/linux/windowtest.sh`. Audit: five rounds, the last 0/0/3/12. | on Linux every run is right and every planted fault is seen; on the device: the host gate, the whole boot, ls-webkit, ls-jsc, ergo-1, ls-halcyon-boosty, and ls-halcyon-session-boosty with 70 tabs |
 | **B-6, the end of a helper** | **LANDED 2027-01-01 `77c564006`** (off by default). Patch 0017: a helper closes its stores and then ends all its threads at once. Patch 0018: no list of other servers on the disk (Alt-Svc), and the old one goes. Tests `helperexit.sh`, `littertest.sh` and the run `keeps-no-list` in `usr/ports/webkit/tests/linux`. | Linux: 0 falls in 400 ends, 24 before; no list and no leftover in any home; on the device: the host gate, the whole boot, `ls-webkit`, `ls-jsc`, `ergo-1` and both window scenarios, one with 70 tabs |
 | **B-6, places and flow** | **LANDED 2027-01-01 `daafbdb50`** (off by default). Patches 0019 to 0024: one queue for the places of HTTP and WebSockets with shares for processes, tabs and servers; WebSockets that open beside each other and end with their page; a worker's file that waits for its user without filling the memory; curl rests when nobody takes what it brings. Runs `loads-*`, `sockets-*`, `saves-worker-*` in `usr/ports/webkit/tests/linux`. | Linux: 427 runs of round 235 right, every planted fault seen (one by a run written after the round) but two precautions that no run can show; on the device: the whole set, with four WebSockets answered beside a silent server, a worker's file of 150 MB whole in ~/downloads, and 70 tabs |
+| **B-6, a worker's pieces and open answers** | **LANDED 2027-01-01 *(pending)*** (off by default). Patch 0025: a service worker has at most eight pieces of one MiB of an answer on their way and reads on when the disk or the page has taken them; a whole answer outlives its worker. Patch 0026: a page that reads an answer which stays open gets what has come as soon as it asks. Runs `loads-served-*`, `loads-open*`, `saves-worker-*` in `usr/ports/webkit/tests/linux`. | Linux: 439 runs of round 239 right, every planted fault seen but the one of a forged picture, which has no run there; on the device: the whole set, with an answer over TLS that stays open read to its last byte, a worker's file of 150 MB whole in ~/downloads, and 70 tabs |
 | **B-6** | **IN PROGRESS.** The chrome on Tapestry; P6; the constructed namespaces with deny-path probes. On `main`: the kernel half of the confined engine (operator vote 247, 2026-12-31): `SYS_MOUNT` takes every member of a union, so `/lib/font` and the certificates reach a page's and the network's process whole, and `SPAWN_ROOT_CONFINED` gives a confined child its root at birth. Audit, Opus 5.6 on Opus 5.6: r1 1/0/2/3, r2 0/0/2/7, r3 0/0/0/5, closed. Next: the engine's own half, the window, the tabs. | a TLS page in a tile; content Proc proven unable to open `/net` |
 | **B-7** | Hardening, fuzz posture, the owed invariant ENFORCED, the Operator's Manual section. | arc close |
 | **R** | **aux**: Rust `std` for Thylacine, the crate tail, then Servo. Brief: `docs/handoffs/041-rust-std-track-to-aux.md`. aux's design `docs/RUST-STD-DESIGN.md` was RATIFIED by the operator 2026-09-21 (on `aux-3` @`4cce758d`, not yet on `main`): target `aarch64-unknown-thylacine`, family unix over Pouch; and **O-5 decided: `std`-on-Pouch is a sanctioned THIRD substrate for new first-party programs, not ports only** -- an ARCHITECTURE 3.5 amendment that main owes. R-0 (the target JSON, the `libc` module, the `std` arms) is in progress; it consumes Pouch 0033/0034/0035 from `main`. | a `std` hello built by cargo and run on the device |

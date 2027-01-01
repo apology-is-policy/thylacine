@@ -4211,6 +4211,46 @@ moves() { echo "sh for i in 1 2 3 4 5 6; do echo \"own MB after \$i:\$(for p in 
 run saves-worker-passes "$evil/makes?0,0,/heavy?600000000" < <(printf '%s\n' "title makes files" "click 600 300" "asks evil.localhost gives you a file|||heavy.txt|1|Save/Do not save" "sh curl -s -m 15 -o /dev/null -w 'the server has given all: %{http_code} after %{time_total} s (000: not yet)\n' '127.0.0.1:$port/after?heavy600000000' >&2; true"; moves; holds VmHWM; printf '%s\n' "key 1 27 0" "asks" "title makes files")
 # A page that asks for much and then takes nothing of it leaves it with the server too: the network's process belongs to all tabs.
 run loads-piles "$evil/page?begins,fetch('/heavy?600000001').then(()=>{document.title='busy';setTimeout(()=>{const end=Date.now()+25000;while(Date.now()%3Cend);},300)})" < <(printf '%s\n' "title busy" "sh curl -s -m 12 -o /dev/null -w 'the server has given all: %{http_code} after %{time_total} s (000: not yet)\n' '127.0.0.1:$port/after?heavy600000001' >&2; true"; moves; holds VmHWM)
+# And a page that takes what comes does not wait longer for it: this says how long (it is no test of a limit, machines differ).
+run loads-quick "$evil/page?begins,(async()=>{document.title='ready';await fetch('/after?loads-quick');let n=0;for(const one=(await fetch('/heavy?600000003')).body.getReader();;){const {done,value}=await one.read();if(done)break;n+=value.length}document.title='after '+n})()" \
+    < <(printf '%s\n' "title ready" "sh curl -s '127.0.0.1:$port/now?loads-quick' > /dev/null; date +%s%N > loads-quick.at" "title after 600000003" "sh echo \"600 MB from the network, in bytes: \$(((\$(date +%s%N) - \$(cat loads-quick.at)) / 1000000)) ms\" >&2")
+# The same where no server makes it but the page's own worker, and the page is busy.
+run loads-served-piles "$evil/page?begins,(async()=>{await navigator.serviceWorker.register('/makes.js?1000000000,1000000000,tells:served-piles');await navigator.serviceWorker.ready;while(!navigator.serviceWorker.controller)await new Promise(r=>setTimeout(r,50));await fetch('/made');document.title='busy';setTimeout(()=>{const end=Date.now()+12000;while(Date.now()%3Cend);},300)})()" < <(echo "title busy"; moves; echo "sh grep ^Shmem: /proc/meminfo >&2"; holds VmHWM)
+# What the page's own worker gives it is whole and in order: in one piece that goes in many, in many small ones, and passed on from the server while the page is busy.
+served() { echo "$evil/page?begins,(async()=>{await navigator.serviceWorker.register('/makes.js?$1');await navigator.serviceWorker.ready;while(!navigator.serviceWorker.controller)await new Promise(r=>setTimeout(r,50));$2})()"; } # QUERY CODE
+run loads-served-whole "$(served 100000017,100000017,whole "const b=await(await fetch('/made')).arrayBuffer();document.title=['after',b.byteLength,new Uint8Array(b).every(x=>x===119)].join(' ')")" < <(echo "title after 100000017 true")
+run loads-served-fine "$(served 20000000,20000000,fine "document.title='ready';await fetch('/after?served-fine');const b=await(await fetch('/made')).arrayBuffer();document.title='after '+b.byteLength")" \
+    < <(printf '%s\n' "title ready" "sh curl -s '127.0.0.1:$port/now?served-fine' > /dev/null; date +%s%N > served-fine.at" "title after 20000000" "sh echo \"20,000 pieces of a thousand bytes: \$(((\$(date +%s%N) - \$(cat served-fine.at)) / 1000000)) ms\" >&2")
+# Wherever an answer ends, just before, at or behind the place where a group of its pieces is full, all of it comes and its end too.
+run loads-served-edges "$(served 0,0,edges "let n=0;for(const [part,...sizes] of [[1000,1000,8000,64000,512000],[4096,262144],[16384,262144,2097152,8388608],[1048576,1048576,8388608]])for(const size of sizes)for(const more of [-1,0,1,part-1,part,part+1]){document.title=['at',part,size+more].join(' ');const b=new Uint8Array(await(await fetch('/made?'+(size+more)+','+part)).arrayBuffer());if(b.length!==size+more||!b.every((x,i)=>x===i%25251))throw document.title='wrong '+document.title;++n}document.title='after '+n")" < <(echo "title after 60")
+# Large pieces do not overtake the small ones before them.
+run loads-served-mixed "$(served 0,0,edges "const b=new Uint8Array(await(await fetch('/made?6000000,1000,1000,300000,1000,1000000')).arrayBuffer());document.title=['after',b.length,b.every((x,i)=>x===i%25251)].join(' ')")" < <(echo "title after 6000000 true")
+# Small pieces may go together, but none waits for one that does not come: the worker gives four, and leaves its stream open until the page has read them all.
+# The page rests after its first read, be that one piece or two, so that the others are there before it asks for them. (loads-open-ends has an end behind them: where that one is red too, it is not the rest.)
+reads() { echo "let n=0,rest=500;const one=(await fetch('$1')).body.getReader(${3:+{mode:'byob'\}}),next=()=>one.read(${3:+new Uint8Array($3)});while(n%3C4000){n+=(await next()).value.length;document.title='has '+n;await new Promise(r=>setTimeout(r,rest));rest=0}await fetch('/now?$2');const {done}=await next();document.title=['after',n,done].join(' ')"; } # URL NAME [BYTES: the page reads into places of its own of so many]
+run loads-served-short "$(served 0,0,short:served-short "$(reads /made served-short)")" < <(echo "title after 4000 true")
+# The same from a server that gives four pieces and does not end its answer.
+run loads-open "$evil/page?begins,(async()=>{$(reads /opens?open open)})()" < <(echo "title after 4000 true")
+run loads-open-ends "$evil/page?begins,(async()=>{await fetch('/now?open-ends');$(reads /opens?open-ends open-ends)})()" < <(echo "title after 4000 true")
+# And so it does for a page that reads into places of its own, smaller than a piece and larger than all four.
+for bytes in 300 9000; do
+    run loads-open-into-$bytes "$evil/page?begins,(async()=>{$(reads /opens?into-$bytes into-$bytes $bytes)})()" < <(echo "title after 4000 true")
+    run loads-open-into-$bytes-ends "$evil/page?begins,(async()=>{await fetch('/now?ends-$bytes');$(reads /opens?ends-$bytes ends-$bytes $bytes)})()" < <(echo "title after 4000 true")
+done
+# A page that gives an answer up while it takes what has waited for it, or just before, does so twelve times from one server and gets what it asks for then.
+run loads-open-cancels "$evil/page?begins,(async()=>{let n=0;for(let i=0;i%3C12;i++){const one=(await fetch('/opens?cancels'+i)).body.getReader();await one.read();await new Promise(r=>setTimeout(r,300));const last=i%252?one.read():0;await one.cancel();await last;const {done}=await one.read();if(done)document.title='gave up '+ ++n}document.title=['after',n,(await(await fetch('/second.html')).text()).length>0].join(' ')})()" < <(echo "title after 12 true")
+run loads-served-passes "$(served 0,0,/counts?50000000 "const a=await fetch('/made');document.title='busy';const end=Date.now()+2000;while(Date.now()%3Cend);let at=0,right=true;for(const one=a.body.getReader();;){const {done,value}=await one.read();if(done)break;for(let i=0;i%3Cvalue.length;i+=Math.min(4093,value.length-1-i)||1)if(value[i]!==(at+i)%25251)right=false;at+=value.length}document.title=['drained',at,right].join(' ')")" < <(echo "title drained 50000000 true")
+# A worker that breaks off says so to the page, and one whose page doesn't want it any more hears of that.
+run loads-served-breaks "$(served 40000000,40000000,breaks "try{document.title='whole '+(await(await fetch('/made')).arrayBuffer()).byteLength}catch(e){document.title='broken off'}")" < <(echo "title broken off")
+run loads-served-gone "$(served 1000000000,1000000000,gone:served-gone "const c=new AbortController;await fetch('/made',{signal:c.signal});document.title='busy';setTimeout(()=>{const end=Date.now()+3000;while(Date.now()%3Cend);c.abort();document.title='given up'},300)")" \
+    < <(printf '%s\n' "title busy" "title given up" "sh curl -sf -m 20 '127.0.0.1:$port/after?served-gone' > /dev/null")
+# A new version of the worker takes the place of the old one, whose last answer has gone out whole by then to a busy page: that page gets all of it. The worker lives in the first tab's process and the page that waits in the second's.
+replaced() { served "$1,$1,$2" "document.title='first';new BroadcastChannel('over').onmessage=()=>setTimeout(()=>{navigator.serviceWorker.oncontrollerchange=()=>document.title='over';navigator.serviceWorker.register('/makes.js?0,0,over')},1000)"; } # SIZE HOW
+replaces() { echo "title first"; typed "evil.localhost:$port/page?second,(async()=>{while(!navigator.serviceWorker.controller)await%20new%20Promise(r=>setTimeout(r,50));new%20BroadcastChannel('over').postMessage(0);const%20a=fetch('/made').then(a=>a.arrayBuffer()).then(b=>'after%20'+b.byteLength,e=>'cut%20off');document.title='busy';setTimeout(async()=>{const%20end=Date.now()+5000;while(Date.now()%3Cend);document.title=await%20a},0)})()"
+        printf '%s\n' "title busy" "key 2 49 2" "title over" "key 3 50 2" "title after $1"; } # SIZE
+run loads-served-over "$(replaced 7000000 whole)" < <(replaces 7000000)
+# Also in three hundred pieces, each of which alone would be more than may be on its way.
+run loads-served-over-fine "$(replaced 300000 fine)" < <(replaces 300000)
 # What waited comes all the same, and in order: a file that a worker passed on, when its user has thought for four seconds; and what a page reads after it was busy for five.
 run saves-worker-counts "$evil/makes?0,0,/counts?500000000" < <(printf '%s\n' "title makes files" "click 600 300" "asks evil.localhost gives you a file|||counts.txt|1|Save/Do not save" "sleep 4000" "key 28 13 0" "saves counts.txt|in ~/downloads"; holds VmHWM
     echo "sh curl -s '127.0.0.1:$port/counts?500000000' | cmp - \"\$HOME/downloads/counts.txt\" >&2 && rm \"\$HOME/downloads/counts.txt\"")
@@ -4248,6 +4288,49 @@ run loads-led-few "$evil/page?begins,(async()=>{const b='http://site1.localhost:
 run saves-worker-thinks "$evil/makes?0,0,/counts?50000000" < <(printf '%s\n' "title makes files" "click 600 300" "asks evil.localhost gives you a file|||counts.txt|1|Save/Do not save" "sleep 75000" "key 28 13 0" "saves counts.txt|in ~/downloads")
 # Nor does a file pile up on its way to the disk, when its user has said yes.
 run saves-worker-floods "$evil/makes?600000000,600000000,tells:floods" < <(printf '%s\n' "title makes files" "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save" "sleep 600" "key 28 13 0" "saves made.txt|in ~/downloads"; holds VmHWM; echo "sh [ \"\$(stat -c %s \"\$HOME/downloads/made.txt\")\" = 600000000 ] && rm \"\$HOME/downloads/made.txt\"")
+# That depends on how fast the disk is. Here nothing at all is written for eight seconds, in the midst of the file, and what the worker makes meanwhile may not pile up anywhere.
+# The file that the network's process has open tells when to begin: it comes to ~/downloads only when it is whole.
+# Some 280 pieces of a megabyte each fit into the socket between the two processes and count for neither of them, so the file is longer than that and the limit together.
+run saves-worker-stops "$evil/makes?1000000000,1000000000,tells:stops" <<STEPS
+title makes files
+click 600 300
+asks evil.localhost gives you a file|||made.txt|1|Save/Do not save
+sh net=\$(pgrep -P \$BROWSER -f '^WebKitNetworkProcess '); [ -n "\$net" ] && (for i in \$(seq 3000); do at=\$(find -L /proc/\$net/fd -maxdepth 1 -type f -size +1M -printf '%s\\n' | head -n 1); [ -n "\$at" ] && break; sleep .01; done; kill -STOP \$net; for s in 1 2 3 4 5 6 7 8; do sleep 1; echo "\$s s: \$(for p in \$(pgrep -P \$BROWSER -f '^WebKit(Web|Network)Process'); do sed -nE 's/^(RssAnon|RssShmem):[^0-9]*([0-9]+) kB/\2/p' /proc/\$p/status | tr '\n' ' '; echo -n '| '; done) \$(grep ^Shmem: /proc/meminfo)"; done > moved; for p in \$(pgrep -P \$BROWSER -f '^WebKit(Web|Network)Process'); do sed -nE "s/^VmHWM:[^0-9]*([0-9]+) kB/\1 \$(cut -d ' ' -f 1 /proc/\$p/comm) \$at/p" /proc/\$p/status; done > stopped; kill -CONT \$net) > /dev/null 2>&1 &
+key 28 13 0
+saves made.txt|in ~/downloads
+sh cat moved stopped >&2; sort -n stopped | tail -n 1 | { read most who at; [ "\$most" -gt 20000 ] && [ "\$most" -lt 400000 ] && [ "\$at" -lt 300000000 ]; }
+sh [ "\$(stat -c %s "\$HOME/downloads/made.txt")" = 1000000000 ] && rm "\$HOME/downloads/made.txt"
+STEPS
+# And where the disk alone is slow, and all the rest of the network's process goes on taking what comes: the one thread that writes the file is held (by root, for no other may hold a
+# thread of a process that is not its child), the one that has written the most.
+cat > holds.py <<'HOLDS'
+import ctypes, os, sys, time
+libc = ctypes.CDLL(None, use_errno=True); libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+def ptrace(what, thread):
+    if libc.ptrace(what, thread, None, None): sys.exit(f'ptrace {what:#x}: {os.strerror(ctypes.get_errno())}')
+thread = int(sys.argv[1]); ptrace(0x4206, thread); ptrace(0x4207, thread); os.waitpid(thread, 0x40000000); print('holds', open(f'/proc/{thread}/comm').read().strip(), flush=True)
+time.sleep(float(sys.argv[2])); ptrace(17, thread)
+HOLDS
+slowly() { cat <<STEPS # RUN FILE SIZE: its words and numbers go to files with the name of the run
+title makes files
+click 600 300
+asks evil.localhost gives you a file|||$2|1|Save/Do not save
+sh net=\$(pgrep -P \$BROWSER -f '^WebKitNetworkProcess '); [ -n "\$net" ] && (for i in \$(seq 3000); do at=\$(find -L /proc/\$net/fd -maxdepth 1 -type f -size +1M -printf '%s\\n' | head -n 1); [ -n "\$at" ] && break; sleep .01; done; writer=\$(for one in /proc/\$net/task/*; do echo "\$(sed -nE 's/^wchar: //p' \$one/io) \${one##*/}"; done | sort -n | tail -n 1 | cut -d ' ' -f 2); sudo -n python3 holds.py \$writer 8 > $1.words 2>&1 & for s in 1 2 3 4 5 6 7; do sleep 1; echo "\$s s, written \$(find -L /proc/\$net/fd -maxdepth 1 -type f -size +1M -printf '%s ') own: \$(for p in \$(pgrep -P \$BROWSER -f '^WebKit(Web|Network)Process'); do tr '\\0' ' ' < /proc/\$p/cmdline | cut -d ' ' -f 1 | tr '\\n' ' '; sed -nE 's/^RssAnon:[^0-9]*([0-9]+) kB/\\1/p' /proc/\$p/status | tr '\\n' ' '; done)"; done > $1.moved; for p in \$(pgrep -P \$BROWSER -f '^WebKit(Web|Network)Process'); do sed -nE "s/^VmHWM:[^0-9]*([0-9]+) kB/\\1 \$at/p" /proc/\$p/status; done > $1.most) > /dev/null 2>&1 &
+key 28 13 0
+sleep 9000
+saves $2|in ~/downloads
+sh cat $1.words $1.moved $1.most >&2; grep -q ^holds $1.words && sort -n $1.most | tail -n 1 | { read most at; [ "\$most" -gt 20000 ] && [ "\$most" -lt 400000 ] && [ "\$at" -lt 300000000 ]; }
+sh [ "\$(stat -c %s "\$HOME/downloads/$2")" = $3 ] && rm "\$HOME/downloads/$2"
+STEPS
+}
+run saves-worker-slow "$evil/makes?1000000000,1000000000,tells:slow" < <(slowly saves-worker-slow made.txt 1000000000)
+# The same where the worker passes on what its server gives: the rest of it waits with the server.
+run saves-worker-passes-slow "$evil/makes?0,0,/heavy?600000002" < <(slowly saves-worker-passes-slow heavy.txt 600000002)
+# A file that the worker has in one piece goes in many, and the last of them is a short one.
+run saves-worker-whole "$evil/makes?100000017,100000017,whole" < <(printf '%s\n' "title makes files" "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save" "sleep 600" "key 28 13 0" "saves made.txt|in ~/downloads"; echo "sh [ \"\$(stat -c %s \"\$HOME/downloads/made.txt\")\" = 100000017 ] && rm \"\$HOME/downloads/made.txt\"")
+# Nor does the new version of a worker take away what the old one had given whole while its user still thinks.
+run saves-worker-over "$evil/makes?17000,17000,whole" < <(printf '%s\n' "title makes files" "click 600 300" "asks $file"; typed "evil.localhost:$port/page?second,(async()=>{const%20s=navigator.serviceWorker;while(!s.controller)await%20new%20Promise(r=>setTimeout(r,50));s.oncontrollerchange=()=>document.title='over';await%20new%20Promise(r=>setTimeout(r,1000));s.register('/makes.js?0,0,over')})()"
+    printf '%s\n' "title over" "sleep 1000" "key 2 49 2" "asks $file" "key 28 13 0" "saves made.txt|in ~/downloads")
 # While its user thinks, a worker goes on with other things and its memory is cleaned: the file that waits is not garbage, whichever kind of stream it comes from.
 # (rests has the same stream as bytes, and leaves no garbage: where that one alone is red, it was the cleaning.)
 for how in plain bytes rests; do run saves-worker-$how "$evil/makes?5000000,5000000,$how:$how" <<STEPS
@@ -5420,7 +5503,7 @@ saved saves-most "f1 1" "f2 1" "f3 1" "f4 1" "f1 (2) 1"
 saved saves-far "far.txt 17000"; saved saves-far-held "far.txt 17000"; saved saves-no-lock "flush.txt 17000"
 saved saves-worker-cross; saved saves-short-worker-middle; saved saves-worker-kept; saved saves-worker-ends; saved saves-worker-asked-ends; saved saves-ninth; saved saves-visits "mine.txt 17000"; saved saves-silence-others "export.txt 17000"
 saved saves-silence-stands "invoice.txt 17000"; saved saves-silence-moves; saved saves-fails-shuts; saved saves-fails-shuts-behind; saved saves-fails-orphan; saved saves-fails-passing; saved saves-cross-list; saved saves-cross-unpainted; saved saves-anew "two.txt 17000"; saved late-data "made.txt 17000"
-saved saves-secure "whole.txt 17000"; saved saves-open "whole.txt 17000"; saved saves-worker-asked; saved saves-worker-asked-left; saved saves-worker-left; saved saves-worker-freed; saved saves-worker-freed-beside; saved saves-worker-freed-asked; saved saves-worker-killed; saved saves-worker-ahead "made.txt 17000"; saved saves-worker-first "made.txt 17000"
+saved saves-secure "whole.txt 17000"; saved saves-open "whole.txt 17000"; saved saves-worker-asked; saved saves-worker-asked-left; saved saves-worker-left; saved saves-worker-freed; saved saves-worker-freed-beside; saved saves-worker-freed-asked; saved saves-worker-killed; saved saves-worker-ahead "made.txt 17000"; saved saves-worker-first "made.txt 17000"; saved saves-worker-over "made.txt 17000"
 saved saves-fails; saved saves-fails-behind; saved saves-gives-way "mine.txt 17000"; saved saves-eight; saved saves-silence; saved saves-silence-page "mine.txt 17000"; saved saves-shuts-room "late.txt 17000"
 saved saves-goes "left.txt 17000"
 saved saves-waits "other.txt 17000"

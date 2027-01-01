@@ -524,6 +524,21 @@ F=[
  (452, 'loads-sync-served-asks', "the service worker's question for leave has no such place", 'Source/WebKit/NetworkProcess/NetworkCORSPreflightChecker.cpp', '        loadParameters.workerWaitProbe = loader->workerWaitProbe();\n', '        if (!planted(452))\n            loadParameters.workerWaitProbe = loader->workerWaitProbe();\n'),
  # 453 let a service worker's load of little weight wait for its page's others: only a page that is being loaded has such a queue, and a service worker's never is.
  (454, 'loads-one-workers', 'service workers have these places though nobody waits for them', None, None, None),
+ (455, 'saves-worker-stops', 'a worker makes more while nobody takes it', 'Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp', '    if (stream ? m_inFlight.size() < maxPieces : m_inFlight.isEmpty())\n', '    if ((stream ? m_inFlight.size() < maxPieces : m_inFlight.isEmpty()) || (stream ? planted(455) : planted(456)))\n'),
+ (455, 'saves-worker-slow', 'nor when the disk alone is slow', None, None, None),
+ (455, 'loads-served-piles', 'nor when its page is busy', None, None, None),
+ (456, 'saves-worker-passes-slow', 'what it passes on does not wait with the server', None, None, None),
+ (457, 'loads-served-whole', 'what does not fit into the first eight pieces never goes', 'Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp', '            return false;\n        sendPieces();\n', '            return false;\n        if (!planted(457))\n            sendPieces();\n'),
+ (457, 'saves-worker-whole', 'nor into a file', None, None, None),
+ (458, 'loads-served-whole', 'the end goes before the last pieces', 'Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp', '    if (!m_inFlight.isEmpty()) {\n        if (!m_didFinish)\n', '    if (!m_inFlight.isEmpty() && !planted(458)) {\n        if (!m_didFinish)\n'),
+ (459, 'loads-served-piles', 'what the network process has sent counts as taken', 'Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp', '        failDelivery();\n#else\n    RefPtr buffer', '        failDelivery();\n    else if (planted(459))\n        didConsumeDataBatch(batch);\n#else\n    RefPtr buffer'),
+ (460, 'loads-served-over', 'a worker that ends leaves its last answer without an end', 'Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp', '        m_contextStopped = true;\n', '        m_contextStopped = !planted(460);\n'),
+ (460, 'saves-worker-over', 'also the file whose user still thinks', None, None, None),
+ (461, 'loads-served-short', 'a few small pieces wait for more of them', 'Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp', '    if (m_inFlight.isEmpty())\n        queueSmallChunks();\n', '    if (m_inFlight.isEmpty() && !planted(461))\n        queueSmallChunks();\n'),
+ (462, 'loads-served-over-fine', 'the end passes the small pieces that still wait', 'Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp', '    if (m_smallCount) {\n', '    if (m_smallCount && !planted(462)) {\n'),
+ (463, 'loads-served-over-fine', 'each small piece goes alone', 'Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp', '        if (!m_inFlight.isEmpty() && buffer.size() < groupBytes) {\n', '        if (!m_inFlight.isEmpty() && buffer.size() < groupBytes && !planted(463)) {\n'),
+ (464, 'loads-served-mixed', 'a large piece overtakes the small ones before it', 'Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp', '            queueSmallChunks();\n            m_pendingData.append(Ref { buffer });\n', '            if (!planted(464))\n                queueSmallChunks();\n            m_pendingData.append(Ref { buffer });\n'),
+ (465, 'loads-open', 'a page that asks again gets what has waited only with the next piece', 'Source/WebCore/Modules/fetch/FetchBodySource.cpp', '    if (RefPtr bodyOwner = m_bodyOwner.get(); bodyOwner && !m_isCancelling && bodyOwner->hasBufferedDataFor(*this))\n', '    if (RefPtr bodyOwner = m_bodyOwner.get(); !planted(465) && bodyOwner && !m_isCancelling && bodyOwner->hasBufferedDataFor(*this))\n'),
 ]
 if sys.argv[1]=='--list':
     for n,run,what,*_ in F: print(n,run,what)

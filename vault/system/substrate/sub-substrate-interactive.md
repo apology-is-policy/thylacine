@@ -1067,7 +1067,10 @@ the tile.
 The leg `sockets` opens five WebSockets over TLS at once. The first goes to a
 port whose server takes the line and never says a word, not even for TLS; the
 other four have to get back what they say while that one still waits, and its
-line has to end when the page is left, not before. The leg `file` has a service
+line has to end when the page is left, not before. In the leg `news` the server
+gives four pieces and then keeps its answer open until the page has read them
+all; the page rests after the first, so the others have come while nobody asked
+for them, and it gets them although nothing more comes. The leg `file` has a service
 worker make 150,000,000 bytes that count, more than the 128 MB that one message
 between two processes may have. The worker says when it is asked and when it has
 given all: the second may not come before the user has answered, and the file
