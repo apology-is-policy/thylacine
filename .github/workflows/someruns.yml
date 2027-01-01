@@ -1,0 +1,49 @@
+# THROWAWAY: not to land.
+name: exits
+on:
+  push:
+    branches: ['try/exits3']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  exits:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .t
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-program
+          run-id: 53085748750
+          github-token: ${{ github.token }}
+          path: prog
+      - name: what it needs
+        run: |
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update -qq && sudo apt-get install -y -qq gdb libgles2 libegl1 libharfbuzz-icu0 libssl-dev zlib1g-dev fonts-dejavu-core fonts-liberation > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          zstd -q -d prog/boosty.zst -o prog/boosty; chmod +x prog/boosty; ln -s boosty prog/pagepaint; cp -r .t/* prog/; ! ldd prog/boosty | grep 'not found'
+          cd prog; python3 addruns.py windowtest.sh runs.add; gcc -O1 -fPIC -shared -o hold.so hold.c; mkdir cores; chmod 777 cores; chmod +x corekeep.sh
+          sudo sysctl -q kernel.core_pipe_limit=4; sudo sysctl -q "kernel.core_pattern=|$PWD/corekeep.sh $PWD/cores %P %s"; cat /proc/sys/kernel/core_pattern
+          for l in libc.so.6 libcrypto.so.3 libssl.so.3 libcurl.so.4; do f=$(ldd boosty | sed -nE "s/^[[:space:]]*$l => ([^ ]+) .*$/\\1/p"); echo "LIB $l $f $(readelf -n "$f" | sed -n 's/^ *Build ID: //p') $(dpkg -S "$(realpath "$f")" 2> /dev/null | cut -d: -f1 | xargs -r dpkg-query -W -f '${Package} ${Version}')"; done
+      - name: the core handler itself
+        run: |
+          cd prog; ulimit -c unlimited; bash -c 'kill -SEGV $$' || true; sleep 1; ls cores; cat cores/who.* ; rm -f cores/*
+      - name: ends
+        run: |
+          cd prog
+          for h in "" held-; do [ -z "$h" ] || echo "$PWD/hold.so" | sudo tee /etc/ld.so.preload > /dev/null; for g in plain fails tls idle; do s=$(date +%s); names=$(seq -f "exit-$g-$h%.0f" 50 | tr '\n' ' '); b=$(ls cores | grep -c '^who' || true)
+            ONLY="$names" bash windowtest.sh "$PWD/boosty" "$PWD/pagepaint" "d-$g-$h" > "o-$g-$h" 2>&1 || true; sleep 1
+            echo "ENDS $g-$h: $(cat d-$g-$h/*.rc | sort | uniq -c | awk '{print $1 " ended with " $2}' | tr '\n' ',') $(grep -l '^paper: [0-9]* pictures' d-$g-$h/exit-*.out | wc -l) at the end of their steps, $(grep -h '^HELD .* let go' d-$g-$h/*.err | wc -l) processes held to the end of $(grep -h '^HELD' d-$g-$h/*.err | grep -vc 'let go') ; FELL $(( $(ls cores | grep -c '^who' || true) - b )); $(( $(date +%s) - s ))s"
+          done; done; sudo rm -f /etc/ld.so.preload
+          for h in "" held-; do for g in plain fails tls idle; do echo "LEFT $g-$h: $(find d-$g-$h/home-* -name '*.tmp' | wc -l) files *.tmp, $(find d-$g-$h/home-* -name 'altsvc*' | wc -l) lists in $(ls -d d-$g-$h/home-* | wc -l) homes"; done; done; find d-*/home-* -name '*.tmp' | head -n 3 | sed 's/^/LEFT as /'
+          grep -h '^HELD' d-*held*/*.err | grep -v 'let go' | sed -E 's/^HELD [0-9]+ //; s/[0-9]{2,}/N/g; s/(Process).*$/\1/' | cut -c1-120 | sort | uniq -c | sort -rn | head -n 12 | sed 's/^/HELDROLE /'
+          grep -hE 'waited|no such' d-*/*.out | sort | uniq -c | sort -rn | head -n 12 | cut -c1-250 | sed 's/^/WAITED /'
+      - name: who fell
+        if: always()
+        run: |
+          cd prog; for w in cores/who.*; do [ -f "$w" ] || continue; echo "FELL ${w##*.} $(sed -n 's/^run //p' "$w") $(head -n 1 "$w") $(sed -n 's/^line //p' "$w" | sed 's|/home/runner[^ ]*/||g' | cut -c1-160)"; done
+          for c in cores/core.*; do [ -f "$c" ] || continue; echo "== $c"; cat "${c/core./who.}" | sed 's|/home/runner[^ ]*/||g' | cut -c1-200
+            timeout 300 gdb -batch -nx -iex 'set debuginfod enabled on' -iex 'set debuginfod urls https://debuginfod.ubuntu.com' -ex 'bt 30' -ex 'info registers pc sp x0 x1 x2 x19 x20' -ex 'thread apply all bt 25' ./boosty "$c" 2>&1 | grep -E '^(#|pc|sp|x[0-9]|Program|Core was|Thread)' | cut -c1-230; done > why.out; wc -l why.out; head -n 3000 why.out
