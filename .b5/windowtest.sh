@@ -15,14 +15,19 @@ run() { # NAME ARGUMENT...: the steps come on stdin
 }
 one() { # each run is a browser of its own, with a home of its own
     local name=$1 r=0; case $name in forged-*) export BOOSTY_TAKEN=1;; offers-*) export BOOSTY_OFFERS=1;; late-*) export BOOSTY_PLANTED=${BOOSTY_PLANTED:+$BOOSTY_PLANTED,}900;; saves-short|saves-short-worker*|saves-short-made) trap '' XFSZ; ulimit -f 65537;; saves-late) export LD_PRELOAD=$PWD/late.so LATE=/file-;; saves-late-far) export LD_PRELOAD=$PWD/late.so LATE=/.boosty-;; saves-no-lock) export LD_PRELOAD=$PWD/late.so NO_LOCK=/.boosty-;; saves-far-ends) export LD_PRELOAD=$PWD/late.so SLOW=/.boosty-;; gives-late) export LD_PRELOAD=$PWD/late.so LATE=/give-;; gives-late-close) export LD_PRELOAD=$PWD/late.so LATE_CLOSE=/give-;; esac; mkdir -p "home-$name"; mapfile -t arguments < "$name.arguments"; [ -n "${arguments[0]}" ] || arguments=()
-    export HOME=$PWD/home-$name; local alone=(); [ "$name" != saves-secure ] || { export -p > alone.env; alone=(sudo -n unshare -m bash alone.sh "$roots" "$(id -u)" "$(id -g)"); }
+    export HOME=$PWD/home-$name; local alone=(); case $name in saves-secure|saves-chunked-secure) export -p > "alone-$name.env"; alone=(sudo -n unshare -m bash alone.sh "$roots" "$(id -u)" "$(id -g)" "alone-$name.env" "$own_curl" "$curls");; esac
     timeout 150 "${alone[@]}" "$boosty" "${arguments[@]}" < "$name.steps" > "$name.out" 2> "$name.err" || r=$?; echo "$r" > "$name.rc"
 }
 export -f one; export boosty
-# A browser that believes one more server than the machine does: its list lies over the machine's in a view of the files that nobody else has.
+# A browser that believes one more server than the machine does: its list lies over the machine's in a view of the files that nobody else has. So does
+# the libcurl.so.4 that BOOSTY_CURL names, over the machine's: curl 8.5 takes a secure line that ends without its last word for a whole one, and the
+# curl that Thylacine has (CURL_VER in tools/build.sh) calls it an error. Without BOOSTY_CURL the faults 315 and 356 go unseen.
+export own_curl=${BOOSTY_CURL:-} curls=; [ -z "$own_curl" ] || curls=$(realpath "$(ldd "$boosty" | sed -nE 's/^[[:space:]]*libcurl\.so\.4 => ([^ ]+) .*$/\1/p')")
+[ -n "$own_curl" ] && echo "secure lines: $own_curl over $curls" || echo "secure lines: the machine's own curl"
 cat > alone.sh <<'ALONE'
 mount --bind roots.crt "$1" || exit 1
-exec setpriv --reuid "$2" --regid "$3" --init-groups bash -c '. ./alone.env; shift 3; exec "$@"' - "$@"
+[ -z "$5" ] || mount --bind "$5" "$6" || exit 1
+exec setpriv --reuid "$2" --regid "$3" --init-groups bash -c '. "./$4"; shift 6; exec "$@"' - "$@"
 ALONE
 # Places in the window: the page begins at line 62. Keys are named by their evdev place: 28 enter, 14 backspace, 15 tab, 1 escape, 102 home, 105 left, 107 end.
 # Modifiers: 1 shift, 2 control, 4 alt.
@@ -1894,7 +1899,7 @@ run sleeps-moved "$evil/sleeper?0" < <(printf '%s\n' "title 0 at 0 says -" "key 
 # A key that is held is asked each time it comes: when Ctrl goes up first, what began as "all of it" goes on as a letter. With Ctrl still down it writes nothing.
 for how in sleeps-held sleeps-held-all; do run $how "$evil/sleeper?0" < <(printf '%s\n' "title 0 at 0 says -" "down 29 0 2" "down 30 1 2"
     if [ $how = sleeps-held ]; then printf '%s\n' "up 29 0" "again 30 97 0" "again 30 97 0"; else printf '%s\n' "again 30 1 2" "again 30 1 2" "up 29 0"; fi; printf '%s\n' "up 30 0" "sleep 300" "process held"
-    others 1 2; if [ $how = sleeps-held ]; then printf '%s\n' "short 3" "asleep 1" "sleep 2500" "asleep 1" "key 2 49 2" "title 0 at 0 says -" "same held"; else printf '%s\n' "short 2" "asleep 2" "key 2 49 2" "title 0 at 0 says -" "other held"; fi); done
+    others 1 2; if [ $how = sleeps-held ]; then printf '%s\n' "short 3" "asleep 1" "sleep 2500" "asleep 1" "key 2 49 2" "title 0 at 0 says -" "same held"; else printf '%s\n' "short 2" "asleep 2" "key 2 49 2" "line http://|evil.localhost|:$port/sleeper?0|open|here" "title 0 at 0 says -" "other held"; fi); done
 # A page that is loading is not put aside, but one whose server never comes to an end is no better than others.
 run sleeps-loading "$evil/stream" < <(printf '%s\n' "title stream" "process loading"; others 1 1; printf '%s\n' "short 40" "sleep 3000" "asleep 0" "sleep 20000" "asleep 1" "key 2 49 2" "line http://|evil.localhost|:$port/stream|open|here" "title stream" "other loading")
 # What nobody could bring back stays: the answer to a form, a page that another one has written, and the two that know each other.
@@ -2544,7 +2549,7 @@ key 17 23 2
 title New page
 tabs 1
 STEPS
-# With four files waiting there is no place for one more question, and the page's wish to be asked about is no reason to stay.
+# Four files are waiting for an answer, and the page's wish to be asked about has its place beside them: it comes when they are answered.
 run asks-full "$evil/many?leaves" <<'STEPS'
 title many
 key 20 20 2
@@ -2556,6 +2561,21 @@ click 600 300
 title asked
 asks evil.localhost gives you a file of 1 byte|||f1|...
 key 17 23 2
+sleep 600
+key 1 27 0
+asks evil.localhost gives you a file of 1 byte|||f2|...
+sleep 600
+key 1 27 0
+asks evil.localhost gives you a file of 1 byte|||f3|...
+sleep 600
+key 1 27 0
+asks evil.localhost gives you a file of 1 byte|||f4|...
+sleep 600
+key 1 27 0
+asks This page may hold something that you have not saved.||||0|Leave it/Stay
+tabs 2
+sleep 600
+key 28 13 0
 tabs 1
 title New page
 STEPS
@@ -2830,11 +2850,11 @@ asks
 STEPS
 run sleeps-waits "$evil/page?later,a=document.createElement('a');a.href='/slowly?50000,late.txt';a.download='';onload=()=>a.click()" < <(printf '%s\n' "title later" "process waiting"; others 1 2
     printf '%s\n' "short 3" "asleep 1" "sleep 2500" "asleep 1" "sleep 29000" "short 1" "asleep 2" "sleep 14000" "key 2 49 2" "asks evil.localhost gives you a file of 17 kB|||late.txt|1|Save/Do not save" "sleep 600" "key 28 13 0" "saves late.txt|in ~/downloads")
-# Sleep gives up no file: five wait, one of the page before and four of the one that is there, and all five are asked about.
-run sleeps-five "$evil/hands?45000:a|/hands?45000:b,45000:c,45000:d,45000:e|stay" < <(printf '%s\n' "title hands" "sleep 3000" "process five"; others 1 2; printf '%s\n' "sleep 31000" "short 1" "asleep 1" "key 2 49 2" "title hands" "other five" "sleep 300" "notice!"
-    for n in a b c d e; do printf '%s\n' "asks evil.localhost gives you a file of 17 kB|||$n|1|Save/Do not save..." "key 1 27 0"; done; echo asks)
+# Sleep gives up no file: five wait, one of the page before and four of the one that is there, their server answers while the tab sleeps, and all five are asked about.
+run sleeps-five "$evil/hands?45000:a.txt|/hands?45000:b.txt,45000:c.txt,45000:d.txt,45000:e.txt|stay" < <(printf '%s\n' "title hands" "sleep 3000" "process five"; others 1 2; printf '%s\n' "sleep 31000" "short 1" "asleep 1" "sleep 16000" "asleep 1" "key 2 49 2" "title hands again" "other five" "notice!"
+    for n in a b c d e; do printf '%s\n' "asks evil.localhost gives you a file of 17 kB|||$n.txt|1|Save/Do not save..." "key 1 27 0"; done; echo asks)
 # One file after the other keeps nobody awake either.
-run sleeps-files "$evil/page?often,f=()=>{a=document.createElement('a');a.href='/waits?'+Math.random();a.download='';a.click()};onload=f;setInterval(f,25000)" < <(printf '%s\n' "title often" "process often"; others 1 2; printf '%s\n' "sleep 66000" "short 1" "asleep 1" "key 2 49 2" "title often" "other often")
+run sleeps-files "$evil/page?often,if(sessionStorage.n)document.title='often%20again';sessionStorage.n=1;f=()=>{a=document.createElement('a');a.href='/waits?'+Math.random();a.download='';a.click()};onload=f;setInterval(f,25000)" < <(printf '%s\n' "title often" "process often"; others 1 2; printf '%s\n' "sleep 66000" "short 1" "asleep 1" "key 2 49 2" "title often again" "other often")
 # While a worker makes the file that its user has said Save to, its tab stays.
 run sleeps-worker "$evil/makes?1000000000,1000000000,ever" < <(printf '%s\n' "title makes files" "process makes" "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save" "sleep 600" "key 28 13 0"; others 1 2; printf '%s\n' "sleep 31000" "short 1" "asleep 1" "key 2 49 2" "title makes files" "same makes" "click 545 617" "saves")
 run sleeps-asked "$evil/act?setTimeout(()=>{alert('Wait');document.title='woken'},1000)" < <(printf '%s\n' "title ready" "process asking" "click 600 300"; others 1 24
@@ -3447,8 +3467,9 @@ title late
 key 2 49 2
 title ready
 notice!
-tabs 1
+tabs 2
 notice A file did not come: its server broke off.
+tabs 1
 saves
 STEPS
 # Who opened it has gone by then: the word goes to the tab that its user looks at.
@@ -3465,8 +3486,9 @@ title late
 key 3 50 2
 title New page
 notice!
-tabs 1
+tabs 2
 notice A file did not come: its server broke off.
+tabs 1
 saves
 STEPS
 # Whoever only passes by has not read it.
@@ -3507,8 +3529,8 @@ fours="i=0;f=()=>{a=document.createElement('a');a.href='/slowly?9000,'+document.
 run saves-eight "$evil/page?first,$fours" < <(printf '%s\n' "title first" "sleep 1600" "key 38 12 2" "type bank.localhost:$port/page?second,$fours" "key 28 13 0" "title second" "sleep 1600" "key 20 20 2" "title New page" "sleep 11000" "notice!" "key 2 49 2" "title second"
     for of in first second; do for i in 1 2 3 4; do printf '%s\n' "asks $([ $of = first ] && echo evil || echo bank).localhost gives you a file of 17 kB|||$of$i.txt|1|Save/Do not save$([ $i = 1 ] || echo '/No more of these')" "key 1 27 0"; done; done; echo asks)
 # The ninth has no place, and nobody is sent away for it.
-run saves-ninth "$evil/hands?9000:a1,9000:a2,9000:a3,9000:a4|http://bank.localhost:$port/hands?12000;9000:b1,9000:b2,9000:b3,9000:b4|/hands?0:ninth.txt|stay" < <(printf '%s\n' "asks evil.localhost gives you a file of 17 kB|||a1|1|Save/Do not save" \
-    "notice Eight files are waiting in this tab, so Boosty has refused one more." "title hands"; for n in a1 a2 a3 a4 b1 b2 b3 b4; do printf '%s\n' "asks $([ ${n%?} = a ] && echo evil || echo bank).localhost gives you a file of 17 kB|||$n|1|Save/Do not save..." "key 1 27 0"; done; echo asks)
+run saves-ninth "$evil/hands?9000:a1.txt,9000:a2.txt,9000:a3.txt,9000:a4.txt|http://bank.localhost:$port/hands?12000;9000:b1.txt,9000:b2.txt,9000:b3.txt,9000:b4.txt|/hands?0:ninth.txt|stay" < <(printf '%s\n' "asks evil.localhost gives you a file of 17 kB|||a1.txt|1|Save/Do not save" \
+    "notice Eight files are waiting in this tab, so Boosty has refused one more." "title hands"; for n in a1 a2 a3 a4 b1 b2 b3 b4; do printf '%s\n' "asks $([ ${n%?} = a ] && echo evil || echo bank).localhost gives you a file of 17 kB|||$n.txt|1|Save/Do not save..." "key 1 27 0"; done; echo asks)
 # A page that loads itself again and again is one website, and not many pages: it gives up its own, and never what its user waits for from the page before it.
 run saves-visits "$evil/page?first,$alone'/slowly?15000,mine.txt';onload=()=>a.click()" <<STEPS
 title first
@@ -3708,6 +3730,20 @@ sleep 600
 key 28 13 0
 saves whole.txt|in ~/downloads/part.txt|Not saved: it broke off/more.txt|in ~/downloads
 STEPS
+# Over https too, where the end of the line alone may be the end of a body that has neither chunks nor a length. It trusts the server as saves-secure does.
+run saves-chunked-secure "$known/page?chunks,l=['whole.txt','part.txt,cut'];onclick=()=>{location='/chunked?'+l.shift()}" <<'STEPS'
+title chunks
+click 600 300
+asks known.localhost gives you a file|||whole.txt|1|Save/Do not save
+sleep 600
+key 28 13 0
+saves whole.txt|in ~/downloads
+click 600 300
+asks known.localhost gives you a file|||part.txt|1|Save/Do not save/No more of these
+sleep 600
+key 28 13 0
+saves whole.txt|in ~/downloads/part.txt|Not saved: it broke off
+STEPS
 # A body without a length and without chunks ends with its line. One that the server has reset is no end.
 run saves-open "$evil/page?open,l=['whole.txt','part.txt,reset'];onclick=()=>{location='/open?'+l.shift()}" <<'STEPS'
 title open
@@ -3741,7 +3777,7 @@ sleep 600
 key 28 13 0
 saves whole.txt|in ~/downloads/part.txt|Not saved: it broke off/harm.txt|Not saved: it broke off
 STEPS
-case " ${ONLY:-saves-secure} " in *" saves-secure "*) cat "$roots" "$(sed -nE 's/^known [0-9]+ (.*)$/\1/p' server.out)" > roots.crt;; esac
+case " ${ONLY:-saves-secure} " in *" saves-secure "*|*" saves-chunked-secure "*) cat "$roots" "$(sed -nE 's/^known [0-9]+ (.*)$/\1/p' server.out)" > roots.crt;; esac
 # Packed for the way: the length is that of the package, and what lies there is what was in it.
 run saves-packed "$evil/packed?words.txt" <<'STEPS'
 asks evil.localhost gives you a file|||words.txt|1|Save/Do not save
@@ -3769,7 +3805,7 @@ saves made.txt|in ~/downloads
 sh [ "$(tr -d w < "$HOME/downloads/made.txt" | wc -c)" = 0 ] && [ "$(wc -c < "$HOME/downloads/made.txt")" = 17000 ]
 STEPS
 # What a worker still says about a file that its user has ended, or that had no room, is late and no more: its page goes on.
-run saves-worker-cross "$evil/makes?1000000000,1000000000,ever" < <(printf '%s\n' "title makes files" "process makes"; for i in 1 2 3; do
+run saves-worker-cross "$evil/makes?1000000000,1000000000,flows" < <(printf '%s\n' "title makes files" "process makes"; for i in 1 2 3; do
     printf '%s\n' "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save$([ $i = 1 ] || echo '/No more of these')" "sleep 600" "key 28 13 0" "sleep 1500" "click 545 617" "saves" "sleep 1500" "title makes files" "trouble" "same makes"; done)
 run saves-short-worker-middle "$evil/makes?100000000,100000000,after:middle" < <(printf '%s\n' "title makes files" "process makes" "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save" "sleep 600" "key 28 13 0" "saves made.txt|1 kB so far" "sh curl -sf '127.0.0.1:$port/now?middle' > /dev/null" "saves made.txt|Not saved: it broke off" "sleep 2000" "trouble" "same makes" \
     "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save/No more of these" "key 1 27 0" "asks")
@@ -3927,7 +3963,7 @@ saves two.txt|in ~/downloads
 STEPS
 # A cross under a box has not been seen. Who presses a button twice, and the box goes with the first, ends nothing that lay there.
 run saves-cross-under "$evil/act?n=(window.n||0)+1;if(n==1){location='/slowfile'}else{document.title='asked%20'+prompt('Long%20'.repeat(90),'Cat')}" <<'STEPS'
-size 440 330
+size 472 330
 title ready
 click 200 200
 asks evil.localhost gives you a file of 10.0 MB|||slow.bin|1|Save/Do not save
@@ -3945,12 +3981,12 @@ asks evil.localhost says|Long ...
 still
 shot saves-cross-under.png
 sleep 700
-click 408 306 2
+click 440 306 2
 asks
 sleep 300
 saves slow.bin|2.0 MB of 10.0 MB
 sleep 700
-click 415 306
+click 440 306
 saves
 STEPS
 # The process that writes a file ends in the middle of it: the browser says so and clears away what lies there.
@@ -3967,16 +4003,16 @@ saves slow.bin|Not saved: it broke off
 sh [ -z "$(find "$HOME" -name 'file-*')" ]
 STEPS
 # The next file comes all the same: the page's process finds the new process of the network when it asks for it, and not before.
-run saves-after-dead "$evil/files" <<'STEPS'
-title files
+run saves-after-dead "$evil/page?dead,a=document.createElement('a');a.download='';a.href='/file?beside.txt';onclick=()=>a.click()" <<'STEPS'
+title dead
 sh pkill -KILL -P $BROWSER -f '^WebKitNetworkProcess '
 sleep 1500
-click 100 155
+click 600 300
 asks evil.localhost gives you a file of 17 kB|||beside.txt|1|Save/Do not save
 sleep 600
 key 28 13 0
 saves beside.txt|in ~/downloads
-title files
+title dead
 STEPS
 # Closing the window ends it too, and that is said once.
 run saves-close "$evil/files" <<'STEPS'
@@ -4009,6 +4045,7 @@ run saves-most "$evil/many" < <(echo "title many"; echo "click 600 300"; echo "t
         "asks evil.localhost gives you a file of 1 byte|||f1|1|Save/Do not save/No more of these" "sleep 600" "key 28 13 0" "saves f2|in ~/downloads/f3|in ~/downloads/f4|in ~/downloads/f1 (2)|in ~/downloads")
 # Another file system: the file is copied, and what a browser before this one has left of a copy goes; what was written to just now may be another one's that has no lock, and stays, as does what only looks like one. A home without the right to write there says so.
 run saves-far "$evil/file?far.txt" <<'STEPS'
+sh echo grows > "$HOME/downloads/.boosty-456"
 asks evil.localhost gives you a file of 17 kB|||far.txt|1|Save/Do not save
 sleep 600
 key 28 13 0
@@ -4017,7 +4054,7 @@ sh cd "$HOME/downloads" && [ ! -e .boosty-123 ] && [ -f .boosty-456 ] && [ -f .b
 STEPS
 # A copy that another browser is still writing is held by it, and stays.
 run saves-far-held "$evil/file?far.txt" <<'STEPS'
-sh echo half > "$HOME/downloads/.boosty-9"; touch -d "1 hour ago" "$HOME/downloads/.boosty-9"; flock "$HOME/downloads/.boosty-9" sleep 60 > held.out 2>&1 < /dev/null &
+sh echo half > "$HOME/downloads/.boosty-9"; touch -d "1 hour ago" "$HOME/downloads/.boosty-9"; flock "$HOME/downloads/.boosty-9" sleep 60 > flock.words 2>&1 < /dev/null &
 asks evil.localhost gives you a file of 17 kB|||far.txt|1|Save/Do not save
 sleep 600
 key 28 13 0
@@ -4025,7 +4062,7 @@ saves far.txt|in ~/downloads
 sh [ "$(cat "$HOME/downloads/.boosty-9")" = half ] && rm "$HOME/downloads/.boosty-9"
 STEPS
 held=$(mktemp -d /dev/shm/held.XXXXXX); mkdir -p home-saves-far-held; ln -s "$held" home-saves-far-held/downloads
-far=$(mktemp -d /dev/shm/far.XXXXXX); mkdir -p home-saves-far; ln -s "$far" home-saves-far/downloads; echo left > "$far/.boosty-123"; touch -d "1 hour ago" "$far/.boosty-123"; echo grows > "$far/.boosty-456"; echo mine > "$far/.boosty-notes"; ln -s .boosty-notes "$far/.boosty-7"
+far=$(mktemp -d /dev/shm/far.XXXXXX); mkdir -p home-saves-far; ln -s "$far" home-saves-far/downloads; echo left > "$far/.boosty-123"; touch -d "1 hour ago" "$far/.boosty-123"; echo mine > "$far/.boosty-notes"; ln -s .boosty-notes "$far/.boosty-7"
 # The network's process may write 65,537 kB into a file and no more (one() above): the last byte finds no place, and what is not whole is not there.
 run saves-short "$evil/large?67109889" <<'STEPS'
 asks evil.localhost gives you a file of 67.1 MB|||large.bin|1|Save/Do not save
@@ -4087,7 +4124,7 @@ int close(int file)
 int fsync(int file)
 {
     if (is(file, "SLOW"))
-        sleep(5);
+        sleep(60);
     if (is(file, "LATE")) {
         errno = ENOSPC;
         return -1;
@@ -5160,8 +5197,8 @@ title offers
 click 600 300
 list 1|1|number 1/number 2/number 3/...
 still
-color! 250 588 080a0b
-color! 250 616 080a0b
+color! 250 574 292d2b
+color! 250 631 292d2b
 shot offers-room.png
 STEPS
 fi
@@ -5200,7 +5237,7 @@ saved saves-fails; saved saves-fails-behind; saved saves-gives-way "mine.txt 170
 saved saves-goes "left.txt 17000"
 saved saves-waits "other.txt 17000"
 saved saves-lost-closed; saved saves-shuts "mine.txt 17000"; saved saves-shuts-late "late.txt 17000"; saved saves-shuts-alone "own.txt 17000"; saved saves-shuts-load "own.txt 17000"
-saved saves-chunked "whole.txt 17000" "more.txt 17000"; saved saves-packed "words.txt 17000"; saved saves-worker "made.txt 17000"; saved saves-data "made.txt 17000"
+saved saves-chunked "whole.txt 17000" "more.txt 17000"; saved saves-chunked-secure "whole.txt 17000"; saved saves-packed "words.txt 17000"; saved saves-worker "made.txt 17000"; saved saves-data "made.txt 17000"
 saved saves-lent "lent.txt 17000"; saved saves-stored "kept.txt 17000"; saved saves-stored-led "kept.txt 17000"; saved saves-short-worker; saved saves-short-made; saved saves-full; saved saves-no; saved saves-shuts-full
 case " $names " in *" saves-far-ends "*) [ -z "$(ls -A "$ends")" ]; say $? "saves-far-ends: nothing of the copy stays";; esac
 mountpoint -q home-saves-full && sudo -n umount home-saves-full

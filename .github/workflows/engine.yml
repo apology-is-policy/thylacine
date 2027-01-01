@@ -50,6 +50,11 @@ jobs:
           path: /home/runner/.cache/ccache
           key: ccn-${{ github.run_id }}
           restore-keys: ccn-
+      - name: the curl that the device has, for the secure lines
+        run: |
+          tools/forage.sh cache.curl > "$RUNNER_TEMP/forage-owncurl.out" 2>&1 || { tail -n 5 "$RUNNER_TEMP/forage-owncurl.out"; exit 1; }; v=$(sed -nE 's/^CURL_VER="(.*)"$/\1/p' tools/build.sh); o=/home/runner/owncurl; mkdir $o && tar -xf "$(find build/cache /home/runner -name "curl-$v.tar.xz" 2> /dev/null | head -n 1)" -C $o && cd $o
+          env -u CFLAGS -u CXXFLAGS -u LDFLAGS cmake -S "curl-$v" -B b -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBUILD_CURL_EXE=OFF -DBUILD_TESTING=OFF -DBUILD_LIBCURL_DOCS=OFF -DBUILD_MISC_DOCS=OFF -DENABLE_CURL_MANUAL=OFF -DCURL_USE_OPENSSL=ON -DHTTP_ONLY=ON -DUSE_NGHTTP2=OFF -DUSE_LIBIDN2=OFF -DCURL_USE_LIBPSL=OFF -DCURL_USE_LIBSSH2=OFF -DCURL_BROTLI=OFF -DCURL_ZSTD=OFF -DCURL_LIBCURL_VERSIONED_SYMBOLS=ON -DCURL_LIBCURL_VERSIONED_SYMBOLS_PREFIX=OPENSSL_ > cm.out 2>&1 && cmake --build b -j4 > mk.out 2>&1 || { tail -n 20 cm.out mk.out; exit 1; }
+          ls -la b/lib/libcurl.so.4.*; objdump -p b/lib/libcurl.so.4 | grep -q CURL_OPENSSL_4; echo "BOOSTY_CURL=$(realpath b/lib/libcurl.so.4)" >> "$GITHUB_ENV"
       - name: configure
         run: |
           sed -i '/HyphaCalls/d' "$WEBKITFORK/Source/WTF/wtf/PlatformThylacine.cmake"
