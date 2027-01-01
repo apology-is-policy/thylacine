@@ -416,6 +416,8 @@ u32 test_kthreads_end(void) {
 }
 
 static u32 g_pool_was;
+static const char *g_looked;
+static u32 g_looks_free;
 // Every block of `least` and more there is, chained through its own first words, so that the
 // next one that is asked for is there only if something gives it back.
 struct page *test_hoard(unsigned least) {
@@ -7069,6 +7071,19 @@ void test_run_all(void) {
         // allocation after it refused: one red test became a hundred and
         // seventy under the nowantstrip and noshortfall sabotages. Same
         // discipline: release it, name it, redden a test that passed leaking it.
+        if (g_looks_free) {
+            uart_puts("\nFREE-LOOKS "); uart_puts(g_looked); uart_puts(" looks "); uart_putdec(g_looks_free);
+            for (u32 i = 0; i < 12u; i++) {
+                int tid = 0; s64 net = 0; bool child = false;
+                const u32 moves = phys_beside_said_for_test(i, &tid, &net, &child);
+                if (!moves) continue;
+                uart_puts(child ? " CHILD " : " BESIDE "); uart_putdec((u64)tid); uart_puts(" moves "); uart_putdec(moves);
+                uart_puts(net < 0 ? " net -" : " net +"); uart_putdec((u64)(net < 0 ? -net : net));
+            }
+            uart_puts(" END\n");
+            g_looks_free = 0;
+        }
+        phys_beside_from_for_test(0);
         u32 parked = capacity_pool_unpark_all_for_test();
         pool_alone(false);
         block_search_anew_for_test();   // a search in vain is no fault, and the next test's is not to rest for it
@@ -7382,6 +7397,8 @@ volatile unsigned    g_test_proc_wait_timeouts;
 const char *volatile g_test_proc_wait_what;
 
 u64 test_free_pages_settled(void) {
+    if (!phys_beside_on_for_test()) { g_looked = current_test->name; phys_beside_from_for_test(proc_id_alloc(true)); }
+    g_looks_free++;
     // A peer can refill a set this walk has already passed, so one drained read
     // can be short. A real leak stays short on every read, so two agreeing reads
     // keep it red. The bound only stops a peer that never pauses.
