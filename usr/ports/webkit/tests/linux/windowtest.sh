@@ -3550,6 +3550,11 @@ run saves-most-tabs "http://site1.localhost:$port/hoards?alone1" < <(echo "title
 # What keeps its line open takes nothing from the other tabs: twenty of them, and the next page comes.
 run loads-many "http://site1.localhost:$port/hoards?alone1" < <(echo "title asked 1"; for i in 2 3 4 5; do printf '%s\n' "key 20 20 2" "type site$i.localhost:$port/hoards?alone$i" "key 28 13 0" "title asked $i"; done
     printf '%s\n' "key 20 20 2" "type bank.localhost:$port/page?here,0" "key 28 13 0" "title here")
+# Curl keeps no list of other servers for a website: it would write one for every connection that ends.
+run keeps-no-list "$evil/second.html" <<'STEPS'
+title the second page
+still
+STEPS
 # Who does not want the file does not get it: the line to its server ends with the answer.
 run saves-no "$evil/~saves-no/waiting" <<STEPS
 title 0 wait
@@ -3803,6 +3808,18 @@ sleep 600
 key 28 13 0
 saves made.txt|in ~/downloads
 sh [ "$(tr -d w < "$HOME/downloads/made.txt" | wc -c)" = 0 ] && [ "$(wc -c < "$HOME/downloads/made.txt")" = 17000 ]
+STEPS
+# The same where the worker does not wait for what the server was asked ahead, and the server still owes it when the question comes.
+run saves-worker-first "$evil/makes?17000,17000,first" <<STEPS
+title makes files
+click 600 300
+asks evil.localhost gives you a file|||made.txt|1|Save/Do not save
+sh curl -sf -m 5 '127.0.0.1:$port/after?ahead' > /dev/null
+sh curl -sf '127.0.0.1:$port/now?first' > /dev/null
+sleep 600
+key 28 13 0
+saves made.txt|in ~/downloads
+sh [ "\$(tr -d w < "\$HOME/downloads/made.txt" | wc -c)" = 0 ] && [ "\$(wc -c < "\$HOME/downloads/made.txt")" = 17000 ]
 STEPS
 # What a worker still says about a file that its user has ended, or that had no room, is late and no more: its page goes on.
 run saves-worker-cross "$evil/makes?1000000000,1000000000,flows" < <(printf '%s\n' "title makes files" "process makes"; for i in 1 2 3; do
@@ -5217,6 +5234,9 @@ for name in $names; do
     case $name in count-*) python3 -I "$here/counted.py" "$name.steps" "$name.out" > "$name.counted" 2>&1; say $? "$name: what was counted"; cut -c1-400 "$name.counted";; esac
 done
 
+case " $names " in *" keeps-no-list "*) [ -d home-keeps-no-list/lib/webkit/kept/cache ] && [ ! -e home-keeps-no-list/lib/webkit/kept/cache/AlternativeServices ] && [ -z "$(find home-keeps-no-list -name 'altsvc*')" ]
+    say $? "keeps-no-list: what curl has left: $(ls home-keeps-no-list/lib/webkit/kept/cache | tr '\n' ' ')";; esac
+
 # What lies in the homes now: each file whole, for its user and readable, nothing beside them, and nothing left where the engine wrote.
 saved() { # RUN WANTED...: "NAME SIZE" each
     case " $names " in *" $1 "*) ;; *) return;; esac
@@ -5232,7 +5252,7 @@ saved saves-most "f1 1" "f2 1" "f3 1" "f4 1" "f1 (2) 1"
 saved saves-far "far.txt 17000"; saved saves-far-held "far.txt 17000"; saved saves-no-lock "flush.txt 17000"
 saved saves-worker-cross; saved saves-short-worker-middle; saved saves-worker-kept; saved saves-worker-ends; saved saves-worker-asked-ends; saved saves-ninth; saved saves-visits "mine.txt 17000"; saved saves-silence-others "export.txt 17000"
 saved saves-silence-stands "invoice.txt 17000"; saved saves-silence-moves; saved saves-fails-shuts; saved saves-fails-shuts-behind; saved saves-fails-orphan; saved saves-fails-passing; saved saves-cross-list; saved saves-cross-unpainted; saved saves-anew "two.txt 17000"; saved late-data "made.txt 17000"
-saved saves-secure "whole.txt 17000"; saved saves-open "whole.txt 17000"; saved saves-worker-asked; saved saves-worker-asked-left; saved saves-worker-left; saved saves-worker-killed; saved saves-worker-ahead "made.txt 17000"
+saved saves-secure "whole.txt 17000"; saved saves-open "whole.txt 17000"; saved saves-worker-asked; saved saves-worker-asked-left; saved saves-worker-left; saved saves-worker-killed; saved saves-worker-ahead "made.txt 17000"; saved saves-worker-first "made.txt 17000"
 saved saves-fails; saved saves-fails-behind; saved saves-gives-way "mine.txt 17000"; saved saves-eight; saved saves-silence; saved saves-silence-page "mine.txt 17000"; saved saves-shuts-room "late.txt 17000"
 saved saves-goes "left.txt 17000"
 saved saves-waits "other.txt 17000"

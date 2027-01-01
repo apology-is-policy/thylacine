@@ -21,6 +21,8 @@ code:
   - usr/ports/webkit/patches/0014-thylacine-window-b6.patch
   - usr/ports/webkit/patches/0015-thylacine-tabs-b6.patch
   - usr/ports/webkit/patches/0016-thylacine-history-count-b6.patch
+  - usr/ports/webkit/patches/0017-thylacine-helper-exit-b6.patch
+  - usr/ports/webkit/patches/0018-thylacine-retire-alt-svc-b6.patch
   - cmake/Toolchain-aarch64-pouch-cxx.cmake
   - cmake/Platform/Thylacine.cmake
   - usr/ports/webkit/sunspider-run.js
@@ -172,6 +174,35 @@ series; `tools/forage.sh webkit` gathers the source and the ICU tarball, and
 - Nothing that the browser opens or deletes by name lies in a directory of the network's process, but for the one that is emptied (`lib/webkit/tmp`).
 - A client that is about to end calls `endEngine` (`EngineProgram.h`): a confined process is killed with its parent at once, and the
   network's has to write first what websites stored. `keepNothing`, called before the first page, leaves no store on the disk.
+- Patch 0017 ends the page and network helpers with `WTF::terminateProcess` after the run loop
+  and `platformFinalize`. A page that cannot get a network connection takes the same direct exit
+  as on IPC loss. The browser and startup failures before the run loop still return normally.
+  The curl schedulers can outlive the main loop. OpenSSL's automatic cleanup assumes a single
+  thread and frees locks that a worker may still need. The kernel ends the threads together.
+  The port relies on explicit cleanup for the following work.
+  - On UI disconnect, `NetworkProcess::didClose` waits for local storage sync and storage close on
+    every live session. It also waits for earlier session removals. On this port
+    `m_didSyncCookiesForClose` means the whole group of callbacks has finished. Finalization
+    cancels remaining tasks and removes the sessions without closing a manager twice.
+  - Curl's `platformFlushCookies` completes immediately. Removing each network storage session
+    destroys its `CookieJarDB`, releases prepared statements and closes SQLite.
+  - The storage queue commits local storage before clearing the origin managers. IndexedDB
+    immediately closes open databases and aborts unfinished transactions. Both per-origin
+    and shared service worker registration stores release their databases on that queue.
+    Work still waiting for a timer has no exit-time commit guarantee.
+  - Curl's global context is never destroyed. It has no cookie jar file to flush. Patch 0018
+    also retires the Alt-Svc cache, which used to save on easy handle cleanup.
+  - A helper's stdout and stderr go to a diagnostic pipe. Bytes still buffered in userspace can
+    be lost. Files, storage and IPC do not use that pipe for completion. There is no final stdio
+    flush, destructor pass or profiler dump on direct exit.
+- Patch 0018 leaves Alt-Svc disabled in `CurlContext` and returns no directory for it.
+  The port's curl supports neither HTTP/2 nor HTTP/3. When preparing the shared temporary
+  directory, the browser with the store lock uses the remaining cleanup time to remove
+  `altsvc-cache.txt` and `*.tmp` in `kept/cache/AlternativeServices`. It opens each directory
+  without following links, removes only those leaf names in batches of at most 1000 and
+  tries to remove the directory if empty. A later start can resume after the deadline.
+  Private and lockless launches leave that store alone. Linux coverage is in `keeptest.sh`
+  and the `altsvc` and `altsvc-link` cases of `littertest.sh`.
 - The engine opens no display. It paints on the CPU, and `WKPagePaint` copies into the caller's pixels.
 
 ## Mechanism
