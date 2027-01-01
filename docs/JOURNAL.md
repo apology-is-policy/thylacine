@@ -23,6 +23,49 @@ needed the operator.
 
 ---
 
+## 2027-01-01 -- Main and Nova: the browser has a window
+
+`boosty` opens a tile of its own with a line of tabs, an address line and the page below (B-6b). It is a client of the engine that landed as `892b650c4`, through WebKit's C interface, and is still in no image unless one asks for it.
+
+**What it is for.** A user has to know whose page they see. So the address line belongs to the browser alone: what a user asked for stands there dimmed until its page has come, a website's registered name stands out from the rest, and a notice of the browser's crosses the border that no page can cross. Keys and clicks go to the page that the line names, or to nobody.
+
+**What the reviews found.** Eight rounds, none with a P0. The first had two P1, and both had one cause: each message from a page decided for itself who gets the keys and what the line says. One question answers that now (`Tab::takesInput`), and one function says what a tab shows (`Tab::describe`). The third and fourth found that only a typed address had an owner: a step back, a reload and a page that moved on by itself could lose what the user had asked for without a word. All four are one kind of request now, with one owner and one end, and the engine answers for every way a load can go.
+
+**Who made a blank page.** A page can open an empty one and write into it, and `about:blank` says nothing of who did. The browser names the maker, and it asks the engine for the name. While Nova worked over the finished engine, the question was asked once more for each kind of maker: a website is named only when the browser had sent that process to it, and a local page only when the browser had given it a place. The name stands there from the moment the page opens, also when no page ever comes. The sixth review found the other side of it: whether a blank page had a maker hung on how its tab was born, so one that the user had asked for could read as a page's. The engine remembers on the entry of the history that the user asked, and an opener at any time rules that out.
+
+**Words that were gone.** A test found this one, not a review: type into a page, follow a link, go back, and the field was empty. A page that is kept in memory brings its fields along, but not every page is kept, and nothing had saved them for the others. Each frame saves its fields on its own entry before the page is left now, with the engine's own list of what may not be kept. The same pages showed a second fault: one with a few words and a picture stayed blank until the picture came, for the check whether there is something to show ran only when a style changed. It runs after the layout now.
+
+The seventh review looked at that saving once more. A page that was left before it had finished loading could put its words on its neighbour's place, when both had the same address. The engine remembers now which place the page that is leaving had, until the next page is there. And a step to a place that had gone meanwhile went on as if the user had typed the address; it keeps what the step was, so the website is told what it would have been told.
+
+**A page asked for again.** A website may treat a visit differently when another website sent the user there. The first load told it so, and a reload did not always say the same. The engine keeps with each place in the history how the visit began, and a reload repeats it. The eighth review found two cases that had been left out: a tab that a website opens for a page of its own, and a typed address that its server moves to another page of the same website. Both had their tests before the cure, and those four runs were red until it came (rounds 203 and 204).
+
+One run of that round was red where nobody had looked for a fault: at the first load, before any reload. A link of a website led to another one, and that one sent its user back. The process that ends such a way sees where it began and where it ended, and both were the same website. The browser has seen every step, so it tells the process now, and what it says can only make the answer stricter. The same way in a frame needs no second process; there each step looks at the one before it.
+
+**The wrong turns.**
+
+- *A test that needed three tries.* One planted fault puts a wrong name on a blank page for a moment only. The test looked once and caught it at the third try. It looks again now when all is still.
+- *A name that did not start.* `boosty` typed without its path found the program, and then the engine looked for its two processes under a path that no image has. A bare name leads to the installed program now, and `ls-webkit` asks for it.
+- *A page that could be kept.* The planted fault for the lost words passed: its page was one that the engine keeps in memory, so nothing depended on the saving. A page that cannot be kept sees it.
+- *A window that would have told its name.* The scenario on Thylacine visited a public site to show that the network works. A window says its own name to every server, and there is no option to change that, so the step is gone; the engine's scenario asks the same with a plain name.
+- *A check that could not fail.* `pagepaint` is a link to `boosty` since the window came, and the list of processes names the file that runs. The engine's scenario still looked for the old name. So it did not find the program it was to end, and said so; but its last question, whether any of the engine's processes is left, would have had its "none" for ever. Both look for the right name now, and the first one is the proof that the name is right.
+- *The twenty-first line.* The runs of planted faults kept twenty lines of what failed without a fault, and the line that explained one was the next.
+
+**Evidence.** on Linux, over these sources of the browser and the engine's port, every run is right and every planted fault is seen. On the Mac: the host gate (62 checkers, 634 legs); the whole boot with its suite (3601 of 3605, 4 skipped); ls-webkit, ls-jsc and ergo-1 on the image with the shell; ls-halcyon-boosty on the one with Halcyon. After the host gate four things changed, none in the engine or the browser: the name that ls-webkit looks for, a word in pelt's output, the time that a scenario's helper gives the first login, and the journal.
+
+**Open.** Menus, dialogs, search in a page, the clipboard, downloads and sleeping tabs come with the patches 0015 and 0016. A page's list of what can be undone has no bound yet. Nothing was measured of how fast a page scrolls.
+
+---
+
+## 2027-01-01 -- main: two names that no listing should hand on
+
+**What misled a probe.** A test that counted the fonts of an image by listing a directory was two too high, and another one called empty places full. The file server lists `.` and `..` in every directory; the kernel's own directories do not, and `fs::read_dir` of the native library handed on what it got.
+
+**What it meant outside the tests.** All 31 users of the listing were read. Nothing that deletes, moves, copies or searches entered them, because each of those passed over the two itself. But the shell's `.*` named the parent in a home directory, and `pelt -a` walked into the directory it was in until its limit stopped it. Now the listing leaves the two out for everybody.
+
+**A test that read what nobody had read.** The scenario asks `pelt -a` for "0 directories, 2 files" and got the right tree, and under it "0 directoryies, 2 files": the plural's ending without the y taken away. No test had looked at that line since the program was written. It is cured here, and the scenario was run again over a new image.
+
+**What it covers.** Native programs in Rust that list through `fs::read_dir`. C programs on Pouch have a listing of their own and are as they were. Run on the Mac with the browser's window on top of this main: the host gate (62 checkers, 634 legs, before the word in pelt was cured), then over a new image the whole boot with its suite (3601 of 3605, 4 skipped) and ergo-1 with its new leg, all green.
+
 ## 2027-01-01 -- leda and Astra: a start that writes, rehearsed to its last byte
 
 **What it is.** The next start of the uConsole writes 104 listed places into the card's third partition, from RAM and with no pool, reads them back and stops (BOARD-STORAGE-DESIGN 13). What is on the card says the Mac, from two pictures of every byte, one from before the start and one from behind it. The operator approved the plan and the third file of the card's server, `health` (votes 65 and 66, 2026-12-31). That is a yes to build and to rehearse. No card was prepared, and the unit has not been touched.
@@ -575,6 +618,35 @@ Mac.
 
 **One reader written twice.** The tool that bakes the font reads the keyboard layouts, and a test in another language reads them again, so that a new layout cannot type a hollow box unseen. Both were mine and both passed over the signs that a layout gives by number. Review XXXX compared them with the real parser and with what macOS says its own layouts type: a narrow space was missing, and the fourteen signs of a Mac's Option key.
 
+## 2026-12-31 -- Main and Nova: words that were lost on the way back, and a page that stayed blank
+
+Two faults of Boosty's window, found on Linux while its tests were read once more. Nova wrote the cures (patch 0014), Main measured, reviewed and tested.
+
+**The words.** What a user had typed into a page was gone on Back when the page put aside for it was no longer there: dropped for others of its own site
+(6 of 6), or lost with its process (6 of 6). It was right when the page was still kept, and when the next page was of another site. The question came from
+a test that could not fail: `count-form` was to count 3000 typed letters in the history entry, and the entry was as large as before. The page was put aside
+before its words were saved, and then there was nothing to save them from. Now they are saved first, before the page hears that it is left, also while it is
+still loading (703bd2bb0, 778e6547b). A password, and a field that asks not to be remembered, stay out.
+
+**The blank page.** Trying that with a page whose picture never comes, nothing that was typed arrived. A small page was not shown at all while a picture was
+awaited, and took no clicks; with 500 letters more on it, it was. Nobody asked again whether there was something to show once the page had been read. Now
+it is asked then, and when the last style sheet or font has come.
+
+**Measured.** Window, round 193 (run 52888821880): 138 right, no red. Tabs, round 195 (run 52902024900): 261 right, no red. Six planted faults, 247 to 252,
+each turn their own runs red.
+
+**The wrong turns worth keeping.**
+- Fault 248 takes back the guard against a second save. Two tests in a row did not notice it. The first page was kept after all, for the engine stops an
+  awaited picture before it puts a page aside. The second was kept as well, and the run passed because the window shows the old title for a moment when a
+  kept page comes back. What helped was to let the page say itself that it had been loaded again. An expected state has to differ from the one before it.
+- A new test page had the name of an old one and hid it: two search tests were red for a whole round. The test server does not start with two pages of
+  one name now.
+- A fault could be tried only in a full round of 80 to 100 minutes. A round keeps its planted program now, and the last answer took six.
+
+**What is still open.** The window has not run on Thylacine with these cures. It lands after the engine, and the engine waits for the operator's decision on
+what a confined process gets as its root.
+
+---
 ## 2026-12-31 -- Leda: a second answer, and a card that is written sector by sector
 
 **What came out.** The board's owner gives its word for the card's slot only when two answers of the firmware, 5 ms apart, are good and the same (05cbed4cb, a1956e52c). Fourteen starts on GitHub's emulated Pi 4 (run 52867795234, tree 93f823c89) were as they have to be: the good one, twelve with a firmware that turns bad, late, silent or stuck before, between and behind the two answers, and a Warden that dies. No card had another byte afterwards. 

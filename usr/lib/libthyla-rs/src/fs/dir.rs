@@ -24,6 +24,11 @@
 // entry — devramfs and the 9P server both stop at whole-entry boundaries — so
 // the partial path is defensive.)
 //
+// THE TWO DOT NAMES: a 9P file server may list `.` and `..` in every directory
+// (Stratum does; the kernel's own Devs do not). They are never yielded: a
+// walk that descends into them has no end, and a name pattern such as `.*`
+// would reach the parent. A caller that wants either opens it by name.
+//
 // LAZINESS: `read_dir` opens the directory and returns the iterator; a target
 // that is not a directory (or otherwise unreadable) surfaces as the first
 // `next()` yielding `Err`, after which iteration ends. The glob walker treats
@@ -150,8 +155,12 @@ impl Iterator for ReadDir {
                     (self.buf[p + 22] as usize) | ((self.buf[p + 23] as usize) << 8);
                 let end = p + DIRENT_HDR + nlen;
                 if end <= self.filled {
-                    let name = String::from_utf8_lossy(&self.buf[p + DIRENT_HDR..end]).into_owned();
                     self.pos = end;
+                    let name = &self.buf[p + DIRENT_HDR..end];
+                    if name == b"." || name == b".." {
+                        continue;
+                    }
+                    let name = String::from_utf8_lossy(name).into_owned();
                     return Some(Ok(DirEntry { name, qid_type }));
                 }
                 // Partial trailing entry: fall through to refill (its bytes are
@@ -179,8 +188,8 @@ impl Iterator for ReadDir {
 ///
 /// Opens the directory through the kernel `stalk` resolver (`t_open`), so
 /// `path` may be the root `/`, multi-component, and contain `.` / `..`. Returns
-/// a [`ReadDir`] streaming [`DirEntry`] items. The directory is held open for
-/// the lifetime of the `ReadDir`.
+/// a [`ReadDir`] streaming [`DirEntry`] items, never `.` or `..`. The directory
+/// is held open for the lifetime of the `ReadDir`.
 ///
 /// Errors:
 ///   - the open itself fails (`NotFound`, `PermissionDenied`, ...) -> `Err`

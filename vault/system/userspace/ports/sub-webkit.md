@@ -18,6 +18,7 @@ code:
   - usr/ports/webkit/patches/0011-thylacine-port-webkit-b5.patch
   - usr/ports/webkit/patches/0012-thylacine-pagepaint-b5.patch
   - usr/ports/webkit/patches/0013-thylacine-confined-pages-b6.patch
+  - usr/ports/webkit/patches/0014-thylacine-window-b6.patch
   - cmake/Toolchain-aarch64-pouch-cxx.cmake
   - cmake/Platform/Thylacine.cmake
   - usr/ports/webkit/sunspider-run.js
@@ -53,8 +54,9 @@ updated: 2026-12-31
 The WebKit port for Boosty, the Thylacine web browser
 ([[dec-2026-09-21-browser-engine-order]]: WebKit first, then Servo). It is
 two programs from one source: `jsc`, JavaScriptCore alone (`PORT=JSCOnly`), and
-`pagepaint`, WebCore and WebKit2 (`PORT=Thylacine`, B-5), which paints a page
-without a display. Both are static, built against Pouch, libc++ and a cross-built
+`boosty`, WebCore and WebKit2 with the window from [[sub-boosty]] (`PORT=Thylacine`, patch 0014).
+The stage links `pagepaint` to `boosty`. Under that name the same program paints a page
+without a display. Both programs are static, built against Pouch, libc++ and a cross-built
 ICU; the engine adds the browser's libraries. B-0 ran `jsc`
 with every JIT tier off to measure what a real engine asks of the platform
 before any kernel work was designed — the findings list in
@@ -699,7 +701,43 @@ under `thylacine/`.
   The current request supplies the method, body, headers and parsed URL. A same-host HTTP upgrade uses WebCore's port mapping and preserves the fragment.
   Before comparing HTTP and HTTPS requests, the browser marks the load as a main page and uses its final URL as the first party.
   A continuing load skips the usual main-frame setup. The comparison distinguishes all three site dispositions in both requests.
-  Typed addresses leave the disposition unset for the receiving loader. For a link opened in another tab, the window passes on the disposition reported by the page's process.
+  Typed addresses leave the disposition unset for the receiving loader. In patch 0014, `WKNavigationActionCopyRequestForNewTab` accepts only a GET
+  without a body for HTTP, HTTPS or a file. `requestForNewTab` in `NewTabRequest.h` compares `pageLoadState().url()` with the destination
+  through `sameRequestSite<RegistrableDomain>`. Different sites, a local file or a page without a website force the copy to cross-site. Matching sites preserve the original disposition, including cross-site and unset.
+  The copy carries a `LinkSource` even when its origin is unknown. A website requester uses the browser's frame origin when the frame belongs
+  to the tab and the source and requester agree with it. Its URL contains only the origin. No file path, gesture or policy goes with it.
+  `WKPageBeginLoad` passes that source separately to the navigation. `isFromAPIClientRequest()` still covers the link for request restoration and
+  identifier checks. `isRequestFromClientOrUserInput()` is false. The first policy question sees no previous action. The requester travels in
+  `LoadParameters` and the browser restores it on the policy action. This gives WebCore the initiating origin for Fetch Metadata.
+  File links use the same directory and `giveLeave` as before, with the direct input flag clear.
+  `WKURLRequestCreateForHistoryFallback` builds a fresh request from the address, marks it cross-site and attaches
+  an empty `LinkSource`. The requester is unknown. A lost history step therefore uses the same paths for web and file
+  loads as a link with an unknown source. A step that can still reach its entry keeps the engine's traversal rules.
+  `WebKit::Visit` belongs to the browser. `API::Navigation` holds the pending copy. Only a main frame commit publishes
+  it on `WebBackForwardList::itemOfPage()`, even when the list points at another pending step. A same-document entry
+  inherits from the same process and document sequence. Replacing the state in place keeps the visit outside `FrameState`.
+  Direct input comes from the browser. `visitForPageRequest` checks the sender, the source frame's page and the
+  committed origin. For a link into another tab, the top site for cookies comes from that source page. When
+  `createNewPage` hands the load to another process, it computes the visit before moving the frame information.
+  The callback owns a copy, and `loadRequest` copies it onto the navigation before sending the request.
+  `Visit::fromLink` and `didRedirect` compare the registrable domains for cookies. A link's Fetch Metadata site
+  also depends on the scheme. A typed address redirected within its registrable domain stays direct. A change of
+  scheme can still restrict cookies in `CachedResourceLoader::updateRequestAfterRedirection`. The commit keeps
+  that restriction. Leaving the registrable domain or losing the source gives the conservative answer even on return.
+  The destination origin bounds reuse when an entry's address changes. The visit retains no source address or gesture.
+  `willRevisitItem` takes the target's record before sending a reload or history step. `WebCore::VisitSource` carries
+  the Fetch Metadata site, the SameSite decision and their role in `ReloadVisit`, `GoToBackForwardItemParameters`
+  or `LoadParameters`. A process receiving only the entry numbers gets the unknown source. WebCore applies the decision
+  to a main frame navigation before computing cookies and request headers. Cached and fresh loaders take the same
+  record. Ordinary subresources keep their own rules. A page's cookie restriction can only narrow the browser's answer.
+  When a redirect moves a first main link load to another process, `loadRequestWithNavigationShared` marks the
+  browser's accumulated decision as `isRedirectLimit`. The process can see matching endpoints even after the load
+  crossed sites. `CachedResourceLoader` keeps the stricter of its own result and that limit. The limit can only set
+  SameSite to false. Within a Curl task every redirect checks the previous request's SameSite mark. This keeps
+  a frame or subresource that left its site from regaining same-site status on return. A missing request or
+  unspecified mark also gives false.
+  Saved repeats keep their explicit source. Direct input reports `none` throughout the first load even when the
+  stored visit has lost its direct status.
   Before deciding whether to replace a request, `restoreBrowserRequest` clears the download attribute, owner permissions policy, client redirect history source and
   private click measurement for a named navigation with no prior action or redirect. This includes history and reload, which lack the API mark.
   A page's first question precedes creation of its navigation. A window opened by a page already carries the opening action.
@@ -709,6 +747,17 @@ under `thylacine/`.
   `shouldDropNavigationID` then checks redirects for an earlier action and compares both registrable domains for HTTP and HTTPS.
   On refusal `decidePolicyForNavigationAction` clears the identifier and the reference to the navigation together, before consulting history.
   The cases in `placetest.cpp` use WebCore requests and stand-ins for the navigation and action. A switch to a new process after an answer (`triggerBrowsingContextGroupSwitchForNavigation`) is for the site that the load asks for, and never for a local page (no test).
+- *Navigation lifetime.* In round 188, twenty changes of website left all 21 loads in the map. A closed page can lose its message
+  receiver before its loaders detach. The process can remain associated with the tab, so process cleanup alone cannot retire those loads.
+  In patch 0014, `WebNavigationState::addNavigation` records the process's `WebCore::PageIdentifier` on each load. This identifies
+  the particular `WebPage` within a tab. On a process handoff `continueNavigationInNewProcess` clears the old page number before the
+  previous provisional page can close and records the new one on attachment. A commit records the page that received the document.
+  `willCloseWebPage` clears only the closing process and page's records. It runs on final eviction (`SuspendedPageProxy::close`),
+  direct close on a swap and disposal of a provisional page, including a failed return. `m_awaitedNavigation` retains its existing
+  completion path. `clearNavigationsForPage` holds the removed loads until the map is consistent because releasing history can close other pages.
+  Resuming a page skips close. On Back or Forward, `WebPage::updateCachedDocumentLoader` can replace a loader's number without a detach.
+  It sends `DidDestroyNavigation` for the superseded number only when the two differ. For the settled, single-document visits in
+  `count-sites`, the active page and at most two cached pages account for at most three such records. Pending loads are outside that bound.
 - *Request sites.* `sameRequestSite` in `RequestSite.h` compares full registrable domains for two hosts.
   The network task uses it for a redirect and for the request's relation to the top site. The data store uses it for a download.
   `NetworkDataTaskCurl::upgradeToHTTPS` also requires two hosts with equal registrable domains before consulting transport policy.
@@ -819,6 +868,17 @@ under `thylacine/`.
   so neither the page's address nor an entry's last process decides. `mayBeThereAt` at the commit ends a process that names such a website as its page's address. `addressToBelieve` puts `about:blank` in the place of
   such an address everywhere else (start, redirect, changed address, a part of the page, `document.open`), and an unreachable address counts only with the browser's own substitute data. `mayHearOfOpener` keeps the
   opener's address from a process that may not know it. The check for the browser's own request is described above. Walks `poses`, `says-part-site`, `says-open-site`; faults 109, 110.
+- *Who made a blank page.* In patch 0014, `makerForDisplay` checks the process that sent the message. An HTTP or HTTPS origin needs a site
+  the browser sent it to (`hasGoneTo`, which keeps registered domains: the scheme and the exact host stay the process's word). A file origin needs a local place (`localPlace().isGiven()`).
+  `WebPageProxy::createNewPage` saves the result on the navigation action before it reaches the window. `WKNavigationActionCopyOriginOfSource` copies only that result.
+  At a main frame commit, the same check supplies `m_originOfPage`. A failed check or any other scheme leaves the maker unnamed.
+  `WKPageIsBlankWithoutOpener` records a separate fact at that commit. A direct request for a blank address can qualify.
+  After `pageCame`, the browser records the result for an unnamed blank on `itemOfPage()`, even if the current index has moved on.
+  The bit starts false and stays out of the process's frame state. A reload (including `launchProcessForReload`) or a history step
+  can qualify only if that exact entry still carries the bit at the start (`willRevisitItem`) and at commit. A failed load leaves this bit alone.
+  `WebPageProxy` remembers its navigation identifier before sending the load if the main frame has no opener. Main frame creation with
+  an opener or an opener acquired during the load clears that identifier, even if the opener later goes away. The commit must still
+  match the awaited navigation and the page's main frame, whose `WebFrameProxy::opener()` must still be empty.
 - *Service workers.* `mayRunWorkersOfSite` lets a living process have a site's workers when it has no `LocalPlace` and `isOnlyFor` the site; the page number in the request is not looked at
   (`establishRemoteWorkerContextConnectionToNetworkProcess`), and `enableRemoteWorkers` asserts that there is no place. In the network's process `scheduleJobInServer` refuses a job that names a service worker's page, another connection or another process's client, and
   every top origin that is no website's. `WebSWServerConnection::{isOfThis, registrationForThis, workerForThis}` and `SWServerToContextConnection::workerOfThisSite` stand wherever a registration, a worker or a job is looked up by its number, for the
@@ -895,11 +955,40 @@ under `thylacine/`.
   when the process of the page that is there ends (`resetStateAfterProcessExited`), and before that page adds an entry, goes on by itself (the head of `decidePolicyForNavigationAction`) or is loaded once more (`reload`). A page that is left for another one is kept under its own entry (`itemToLeave`), and
   what a frame in it does is written below that one (`backForwardSetChildItem`; no test). The page's process forgets the counts it had, as at every change of the list (`didChangeBackForwardList`). A page that comes after all takes its entry with it: at a commit with a target the list goes there,
   unless its user has asked for something else since. When the page before it has gone on in itself meanwhile, the list has lost that entry, and it is put in anew behind where the list stands (`pageCame`; the navigation holds its entry for that, `m_targetItem`), unless it is closed to the process that came.
-- *What an item keeps.* Two things for whoever goes back to a page that has to be loaded again. When the next page opens in another process,
-  `FrameLoader` saves the main frame's forms and scroll place first (`saveDocumentAndScrollState`), as it does for a load of its own. And when a frame goes on, the browser makes the new item out of the one before and of what the frame says (`completeFrameStateForNavigation`), while the
+- *What an item keeps.* In rounds 190 and 191, going to another page on the same site lost form data on return after
+  eviction or process exit. A child frame also lost its scroll position. A live page and a change of process both worked.
+  Patch 0013 saves before a change of process. In 0014, `FrameLoader::commitProvisionalLoad` saves before `pageswap`,
+  since both that event and `pagehide` inside the cache attempt can change a field. Only a new entry or traversal to
+  a different entry in the current main frame takes this path. Reload and replacement retain their usual save on close.
+  With an image still loading, round 190 lost the words on all three returns in each of `words-early` and `words-early-far`.
+  A later review found the same timing issue on ordinary close. Two visits can share a URL, and an image can keep
+  `m_frameLoadComplete` false long after the second document arrived. The second visit could overwrite the first.
+  Form state belongs to `m_currentItem` until `setCurrentItem` first advances during `transitionToCommitted`.
+  Then `m_outgoingDocumentItem` holds the original entry weakly, even if another advance changes `m_previousItem`.
+  A missing or expired entry receives no save. `LocalFrame::setDocument` clears the record on installation of either a
+  fresh or a cached document. Same-document moves and unchanged frames need no installation. `createItemTree` saves
+  those frames before changing their entry.
+  Both early calls to `saveDocumentAndScrollState` walk local frames with script disallowed. The walk skips frames
+  without a document, in `transitionToCommitted` or still waiting for the new document after the entry changed.
+  The early form save requires a matching document and a living render tree.
+  `formElementsState` keeps its normal exclusions, including passwords
+  and controls with autocomplete off. `HistoryController::SavedPage` holds weak references to the entries actually saved.
+  Until the commit returns, even if it is interrupted, `closeURL` cannot overwrite those fields after a failed cache
+  attempt or a move to `previousItem()`. The destructor releases the marks on surviving entries. The browser replaces the
+  frame's payload in place. The guard keeps no second copy of the fields.
+  When a frame goes on, the browser makes the new item out of the one before and of what the frame says (`completeFrameStateForNavigation`), while the
   other frames of the page went on writing into the item before: `takeOtherFramesAlong` (`HistoryController`) gives their items the number of the new one, so that `history.state`,
   the scroll place and the words in forms are found in the item that the user comes back to. Known and left: the two items share one number of the main frame's
   (`frameItemID`), and the back/forward cache asks for that number alone, so going back past both shows the kept page with its frame where it was last.
+- *A short page waiting for an image.* In round 190 a small form stayed blank in three trials. Adding text or making a
+  later change showed it. The last style change can precede the end of parsing. At that point a short page can fall below
+  the visual threshold, and the loader client suppresses layout milestones until the page transition finishes.
+  Patch 0014 calls `Document::scheduleVisuallyNonEmptyCheck` after parsing and when the last pending sheet clears.
+  A stylesheet or font can also finish without changing layout. `CachedResourceLoader` requests the same check for
+  both owned and shared loads. These requests share one pending task with a weak reference to the document.
+  It updates layout on the active root document, rechecks the document and view after callbacks and asks
+  `LocalFrameView::checkAndDispatchDidReachVisuallyNonEmptyState` to apply the usual visibility and resource rules.
+  Only the existing transition callback releases the page for display. `shows-stuck` checks both colour and typing.
 - *Files and the network's process.* `NetworkConnectionToWebProcess::namesOnlyAllowedFiles` looks at the address of a request and at every file in its
   body: a `file:` address is never allowed, a file only when the browser passed it with the connection (`pathsForNetworkProcess`: what the user chose).
   `NetworkResourceLoader::startNetworkLoad` lets a load fail; a ping, a download and a load that becomes one are a `MESSAGE_CHECK`, which ends the process.

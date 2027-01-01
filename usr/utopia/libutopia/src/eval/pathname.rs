@@ -80,8 +80,8 @@ fn walk(cwd: &str, leading_slash: bool, start: &str, segs: &[String], out: &mut 
             Err(_) => continue,
         };
         // A leading-dot name matches only a segment that itself begins with a
-        // literal `.` (POSIX). `.`/`..` are not emitted by any Dev's readdir, so
-        // this rule does not need to special-case them.
+        // literal `.` (POSIX). `fs::read_dir` never yields `.` or `..`, so `.*`
+        // cannot reach the parent.
         let seg_dot = leading_dot(seg);
         for entry in rd {
             let entry = match entry {
