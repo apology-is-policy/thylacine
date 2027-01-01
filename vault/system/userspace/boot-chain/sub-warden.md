@@ -10,6 +10,9 @@ code:
   - usr/warden/src/board.rs
   - usr/warden/src/cm4.rs
   - usr/warden/src/pool.rs
+  - usr/warden/src/write.rs
+  - usr/warden/examples/cm4-write.rs
+  - usr/warden/examples/qemu-owner-write.rs
   - usr/warden/examples/qemu-owner-card.rs
   - usr/warden/src/notice.rs
   - usr/warden/examples/cm4-query.rs
@@ -29,7 +32,7 @@ locks: []
 hazards: []
 abis: []
 design:
-  - docs/BOARD-STORAGE-DESIGN.md sections 4, 6-8 and 11-12
+  - docs/BOARD-STORAGE-DESIGN.md sections 4, 6-8 and 11-13
   - docs/BOARD-MEMORY-DESIGN.md section 20
   - docs/BOARD-CARD-WARDEN.md
   - docs/BOARD-CARD-LOSS.md
@@ -38,7 +41,7 @@ design:
   - docs/COMPOSITOR-SUPERVISION.md section 3
   - docs/NET-SUPERVISION-DESIGN.md section 3
 created: 2026-08-04
-updated: 2026-12-31
+updated: 2027-01-01
 ---
 ## The two writers for the card (2026-12-29)
 
@@ -66,6 +69,35 @@ publication, stdout close, logging and the first wait. All 57 tests
 passed and all 98 faults were caught. See BOARD-CARD-LOSS for the
 remaining gates.
 
+## Private RAM write comparison (2026-12-31)
+
+Only `cm4-write` pairs the physical receiver with `cm4-write-owner`.
+The separate `qemu-owner-write` has a simulated owner with no hardware
+allowance. Both require RAM, the card notice pair and distinct request
+and report pipes. Keep the two EMC2 words from [[sub-emc1]], attach only
+the notice writer to cardfs and hold its unique stop writer locally.
+The notice writer in Warden closes immediately after attempting STAYING.
+A single watch thread renews at two seconds and checks the keeper,
+owner, server, request pipe and ordered clock throughout each exchange.
+Take one `?` after at least 30 seconds. A renewal already under way
+cannot answer it. Only a fresh SAME lets Warden reply WRITE and close
+stdout. Early EOF, more data, death or lost observation ends the run.
+Drop the stop writer before attempting termination or any diagnostic.
+Check SAME again after a clean server exit. PID 1 checks health and
+enforces the permitted writes. See BOARD-CARD-WARDEN section 13.
+
+Check the age of the answer again immediately before STAYING and
+WRITE. The age must be nonnegative and strictly below two seconds.
+The ordinary watch accepts equal adjacent timestamps but an idle wait
+must advance the clock. The host transcript moves the clock after
+the answer timestamp, between watch samples and across one idle wait.
+Before starting cardfs, reject a probe clock sample older than the
+last owner startup sample. After the first SAME, require that the
+30-second interval fit in the clock before publishing STAYING. A
+deadline exactly at `u64::MAX` fits. Each refusal checks the diagnostic,
+cleanup of the children already started and the absence of an
+unauthorized report. See the clock checks in BOARD-CARD-WARDEN.
+
 ## Writable QEMU rehearsal with an owner (2026-12-29)
 
 Only `qemu-owner-card` combines both disk selections, an empty
@@ -75,7 +107,7 @@ This example runs normal discovery and keeps the ordinary live shutdown
 keeper requirement. Give the simulated owner only the private record
 writer and its standard streams. The owner checks the scenario. Validate
 the record through EOF against the resolved controller and require READY.
-Request `pool-record=3` only with the simulated provider. Select
+This guest requests `pool-record=3` from the simulated provider. Select
 `Contract::Pool` before reading the pipe and accept only the two EMC2
 arguments from [[sub-emc1]], with `notice=3` attached on a distinct pipe.
 `owner_pool` requires both QEMU markers and a scenario before requesting
@@ -164,7 +196,7 @@ The owner allocates one DMA page. The 4 KiB limit applies per object.
 The kernel sets aside the backing of a page whose address it told to
 this driver, including after a timeout or exit ([[inv-i15]]).
 
-Only the private `cm4-read` example calls the physical comparison entry.
+Only the private `cm4-read` example calls the physical read entry.
 Check the slot, its clock and both supplies before spawning.
 Start the shutdown keeper, then the owner. Only it inherits the record
 writer at fd 3. Check [[sub-emc1]] through EOF and require exact readiness
@@ -301,7 +333,7 @@ logs ticks through the kernel and never touches the slot. The ordinary
 Warden must time it out and joey must reject the boot. There is no
 runtime switch, manifest or installed path for this fixture.
 
-Outside the EMC2 rehearsal Warden supplies `emmc2-hz=<least>-<most>` and the
+Outside the EMC2 entries Warden supplies `emmc2-hz=<least>-<most>` and the
 signalling voltage. The host test passes all words after the grant
 to the real cardfs parser. The fixed-rate QEMU example must give the same input
 rate at both ends and leave the pool writable. The physical
