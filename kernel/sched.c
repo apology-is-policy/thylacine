@@ -3178,12 +3178,7 @@ void sched_look_at_deadlines_for_test(u64 now, u64 asked, bool overslept) {
 }
 
 static volatile bool g_coarse_timer;
-void sched_coarse_timer_for_test(bool on) {
-    irq_state_t s = spin_lock_irqsave(NULL);
-    g_coarse_timer = on;
-    if (!on) this_cpu_sched()->sleep.depth = 0;     // as it was: the test phase has no such sleeps
-    spin_unlock_irqrestore(NULL, s);
-}
+void sched_coarse_timer_for_test(bool on) { g_coarse_timer = on; }
 
 u64 sched_late_at_for_test(u64 at) {
     irq_state_t s = spin_lock_irqsave(NULL);
@@ -3358,22 +3353,30 @@ void sched_idle_park(bool tickless) {
         // observe: a peer placing work sends IPI_RESCHED which the WFI sees
         // pending, so the work-arrival wake is never lost across the arm
         // (I-9; specs/sched_tickless.tla Register-before-Park).
-#ifdef KERNEL_TESTS
-        if (g_coarse_timer) cs->sleep.depth = TICKLESS_IDLE_DEEPEST;    // so a deadline is what ends it
-#endif
         u64 repoll = timer_ns_to_counter(idle_sleep_next_ns(
             &cs->sleep, __atomic_load_n(&cs->nctxt, __ATOMIC_RELAXED), starved));
+#ifdef KERNEL_TESTS
+        if (g_coarse_timer && !starved)     // a deadline is to end the sleep, and not the re-poll
+            repoll = timer_ns_to_counter(TICKLESS_IDLE_BACKSTOP_NS << TICKLESS_IDLE_DEEPEST);
+#endif
         u64 now    = timer_get_counter();
         repoll_at    = now + repoll;
         armed_target = tickless_target_cnt(now, timerwait_earliest_deadline(), repoll);
         asked        = armed_target > now ? armed_target - now : 0;
-        u64 comes_at = armed_target;
-#ifdef KERNEL_TESTS
-        if (g_coarse_timer) comes_at += asked / 2u;
-#endif
-        timer_arm_oneshot_cnt(comes_at);
+        timer_arm_oneshot_cnt(armed_target);
     }
     __asm__ __volatile__("wfi" ::: "memory");
+#ifdef KERNEL_TESTS
+    // The second half of a sleep that a coarse timer ends. The host's own may have done it already. The
+    // first interrupt is still pending under KVM, and ends the next sleep at once.
+    if (g_coarse_timer && go_tickless && timer_get_counter() >= armed_target) {
+        const u64 comes_at = armed_target + asked / 2u;
+        while (timer_get_counter() < comes_at && !__atomic_load_n(&cs->called, __ATOMIC_RELAXED)) {
+            timer_arm_oneshot_cnt(comes_at);
+            __asm__ __volatile__("wfi" ::: "memory");
+        }
+    }
+#endif
     // Before the mark goes: a peer that sees none asks when this CPU last ran.
     __atomic_store_n(&cs->ran, timer_now_ns(), __ATOMIC_RELAXED);
     sched_set_idle_in_wfi(false);

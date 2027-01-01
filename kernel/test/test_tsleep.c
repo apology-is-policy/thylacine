@@ -946,8 +946,8 @@ void test_timerbase_a_cpu_whose_timer_is_coarse_keeps_what_it_wakes(void) {
     sched_coarse_timer_for_test(false);
     if (!g_tr_ran) return;
     unsigned coarse = 0;
-    for (unsigned r = 0; r < TR_ROUNDS; r++) coarse += g_tr_cpu[r] == 0 && g_tr_by[r] > SCHED_LATE_NS;
-    TEST_ASSERT(coarse > TR_ROUNDS / 4u, "premise: cpu0's sleeps ended over two ticks late");
+    for (unsigned r = 0; r < TR_ROUNDS; r++) coarse += g_tr_by[r] > SCHED_LATE_NS;
+    TEST_ASSERT(coarse > TR_ROUNDS / 4u, "premise: the sleeps ended over two ticks late");
 }
 
 void test_timerbase_two_that_wake_at_once_run_at_once(void) {

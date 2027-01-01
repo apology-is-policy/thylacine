@@ -10,7 +10,7 @@ code:
 audit: none
 guarded-by: []
 validated-by: [prose, gate-smp]
-updated: 2026-12-31
+updated: 2027-01-01
 ---
 
 ## Purpose
@@ -172,8 +172,9 @@ else about adjacency.
 
 ## Error paths
 
-`test_fail` is the only failure channel: it marks the row, stores the message,
-and dumps the runnable set. A test that returns without calling it has passed,
+`test_fail` is the only failure channel: it marks the row, stores the message of
+the first failure (a helper that fails returns to a test that may go on and fail
+again for it), and dumps the runnable set. A test that returns without calling it has passed,
 and that is the harness's single most consequential behaviour -- see Caveats.
 
 A failing suite is NOT cut short. The runner completes the whole table, the

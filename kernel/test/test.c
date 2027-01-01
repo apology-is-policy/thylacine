@@ -6033,8 +6033,9 @@ static bool boot_thread_moved;
 
 void test_fail(const char *msg) {
     if (current_test) {
+        // The first is the cause: a helper that fails returns to a test that goes on.
+        if (!current_test->failed) current_test->fail_msg = msg;
         current_test->failed = true;
-        current_test->fail_msg = msg;
     }
     // Dump the all-CPU runnable set on ANY test failure, so a scheduler-
     // quiescence assertion (sched_runnable_count()==0) self-documents which

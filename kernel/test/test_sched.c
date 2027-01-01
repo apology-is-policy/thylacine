@@ -1847,7 +1847,7 @@ void test_sched_a_look_in_time_keeps_when_a_cpu_came_late(void) {
     sched_look_at_deadlines_for_test(now, 0, false);
     const u64 again = sched_late_at_for_test(was);
     spin_unlock_irqrestore(NULL, s);
-    TEST_EXPECT_EQ(in_time, 1ull, "a CPU that looks in time counts as one that came late");
+    TEST_EXPECT_EQ(in_time, 1ull, "a look in time changes when a CPU last came late");
     TEST_ASSERT(late >= from, "a CPU that was called long ago does not know that it came late");
     TEST_EXPECT_EQ(again, from, "a CPU that came late forgets it at the tick that was pending");
 }
