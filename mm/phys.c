@@ -660,6 +660,35 @@ void pages_zero(struct page *p, size_t n) {
     __asm__ __volatile__("dsb ish" ::: "memory");
 }
 
+#ifdef KERNEL_TESTS
+static struct { struct Thread *who; int last; struct { const struct Thread *t; int tid; s64 net; u32 moves; } by[12]; u32 more; } g_beside;
+void phys_beside_from_for_test(int last_tid) {
+    __atomic_store_n(&g_beside.who, NULL, __ATOMIC_RELEASE);
+    for (u32 i = 0; i < 12u; i++) { g_beside.by[i].t = NULL; g_beside.by[i].net = 0; g_beside.by[i].moves = 0; }
+    g_beside.more = 0; g_beside.last = last_tid;
+    __atomic_store_n(&g_beside.who, last_tid ? current_thread() : NULL, __ATOMIC_RELEASE);
+}
+bool phys_beside_on_for_test(void) { return __atomic_load_n(&g_beside.who, __ATOMIC_ACQUIRE) != NULL; }
+u32 phys_beside_said_for_test(u32 i, int *tid, s64 *net, bool *child) {
+    if (i >= 12u) { *net = g_beside.more; return 0; }
+    *tid = g_beside.by[i].tid; *net = g_beside.by[i].net; *child = g_beside.by[i].tid > g_beside.last;
+    return g_beside.by[i].moves;
+}
+static void beside_moved(s64 n) {
+    const struct Thread *who = __atomic_load_n(&g_beside.who, __ATOMIC_ACQUIRE), *me = current_thread();
+    if (!who || who == me || !me) return;
+    for (u32 i = 0; i < 12u; i++) {
+        const struct Thread *is = NULL;
+        if (__atomic_compare_exchange_n(&g_beside.by[i].t, &is, me, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { g_beside.by[i].tid = me->tid; is = me; }
+        if (is != me) continue;
+        __atomic_fetch_add(&g_beside.by[i].net, n, __ATOMIC_RELAXED); __atomic_fetch_add(&g_beside.by[i].moves, 1u, __ATOMIC_RELAXED);
+        return;
+    }
+    __atomic_fetch_add(&g_beside.more, 1u, __ATOMIC_RELAXED);
+}
+#else
+static inline void beside_moved(s64 n) { (void)n; }
+#endif
 struct page *alloc_pages(unsigned order, unsigned flags) {
     struct page *p = mag_alloc(order);
     if (!p) {
@@ -671,6 +700,7 @@ struct page *alloc_pages(unsigned order, unsigned flags) {
     // that.
     if (!p && order <= MAX_ORDER && !(flags & KP_NOWAIT)) p = mag_alloc_last(order);
     if (!p) return NULL;
+    beside_moved(-(s64)(1ull << order));
 
     const size_t n = (size_t)1 << order;
     if (flags & KP_ZERO) pages_zero(p, n);
@@ -973,6 +1003,7 @@ void free_device_pages(struct page *p, unsigned order) { leave_in_turns(p, order
 void free_pages_unwritten(struct page *p, unsigned order) {
     if (!p) return;
     freed_seen(1u << order);
+    beside_moved((s64)(1ull << order));
     // B-1a': the pool's ONE return site. Whoever frees a user page -- a
     // detach, a decommit, a COW put, a pagemap take, a table reclaim,
     // proc_pgtable_destroy, a failed install's unwind -- returns its charge
