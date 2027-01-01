@@ -94,6 +94,19 @@ class Reader(unittest.TestCase):
                 self.image("cm4")
             program.write_bytes(original)
 
+    def test_reject_the_programs_of_the_start_that_writes(self):
+        for profile, artifact in (("cm4", "board-owner"), ("cm4", "examples/cm4-read"), ("qemu-owner", "examples/qemu-owner-read")):
+            path = self.root / artifact
+            good = path.read_bytes()
+            path.write_bytes(good.replace(b"record=3", b"pool-record=3"))
+            with self.subTest(artifact=artifact), self.assertRaisesRegex(ValueError, "is of the start that writes"):
+                self.image(profile)
+            path.write_bytes(good)
+        # The emulator's owner serves both.
+        both = self.root / "examples/qemu-owner"
+        both.write_bytes(both.read_bytes() + b"pool-record=3")
+        self.image("qemu-owner")
+
     def test_missing_barrier_rejects_each_driver(self):
         for profile in ("cm4", "qemu", "qemu-owner"):
             for name, artifact, _ in reader.PROFILES[profile]:

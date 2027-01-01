@@ -82,6 +82,9 @@ def archive(release, profile, line):
         simulated = profile != "cm4" and name in ("bin/warden", "bin/board-owner")
         if any(m not in data for m in required) or (b"QEMU ONLY" in data) != simulated:
             raise ValueError(f"wrong {profile} program for {name}")
+        # `record=3` is within the word of those that write. The emulator's owner alone has both.
+        if artifact != "examples/qemu-owner" and b"pool-record=3" in data:
+            raise ValueError(f"{name} is of the start that writes")
         if name == "bin/warden" and (
                 b"ask-only" in data or (profile == "qemu" and b"board-owner" in data)
                 or (profile != "qemu" and b"emmc2-hz=100000000-100000000" in data)):
