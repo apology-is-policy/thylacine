@@ -188,8 +188,8 @@ void test_resource_spawn_budget_resolve(void) {
     TEST_EXPECT_EQ(proc_spawn_budget_resolve(plain, hard), hard,
                    "exactly the maximum needs no authority when the parent holds it");
 
-    // A NARROWED parent: the authority decision has room to bite.
-    const u32 NARROW = 65536u;
+    // A NARROWED parent: the authority decision has room to bite, on a small machine too.
+    const u32 NARROW = hard / 2u;
     struct Proc *narrow = proc_alloc_in(NULL, NARROW);
     if (!narrow) extinction("test_resource: proc_alloc_in(narrow) failed");
     narrow->principal_id = A_REAL_USER;
@@ -248,27 +248,29 @@ void test_resource_spawn_budget_resolve(void) {
 void test_resource_measured_compile_needs_raise(void) {
     struct Proc *p = res_make(A_REAL_USER);          // NOT exempt -- a real user
 
-    // The measured stressor fits the default with room: the default is the
-    // pool, and the pool is most of the machine (a 2 GiB guest: some 1640 MiB).
-    TEST_ASSERT(CL5_MEASURED_CC1_PEAK_PAGES < proc_default_page_budget(),
-                "the measured stressor fits the default budget");
-    TEST_ASSERT(proc_page_charge(p, CL5_MEASURED_CC1_PEAK_PAGES),
-                "the measured cc1 peak fits the default budget");
-    TEST_EXPECT_EQ(p->as->page_peak, CL5_MEASURED_CC1_PEAK_PAGES,
-                   "the high-water recorded the measured peak");
-    proc_page_uncharge(p, CL5_MEASURED_CC1_PEAK_PAGES);
-
-    // A REAL project TU fits it too (B-1a'). The stressor is 1959 bytes;
+    // A REAL project TU is larger than the measured stressor of 1959 bytes:
     // DAGCombiner.cpp is 1.2 MB and measured 735 MiB RSS on the host, ~500-650
     // MiB of device anon at the measured 0.70 anon fraction; 2x the stressor is
     // the conservative bottom of that range. Under the old 256 MiB default this
     // was the refusal that motivated CL-5's raise authority.
-    u32 real_tu = CL5_MEASURED_CC1_PEAK_PAGES * 2u;   // ~500 MiB
-    TEST_ASSERT(real_tu < proc_default_page_budget(), "a real TU fits the default budget");
-    TEST_ASSERT(proc_page_charge(p, real_tu),
-                "a real project TU fits the default budget (the pool)");
-    TEST_EXPECT_EQ(p->as->page_count, real_tu, "the charge committed in full");
-    proc_page_uncharge(p, real_tu);
+    const u32 real_tu = CL5_MEASURED_CC1_PEAK_PAGES * 2u;   // ~500 MiB
+
+    // The default is the pool, and the pool is most of the machine (a 2 GiB
+    // guest: some 1640 MiB), so both fit from 1 GiB of RAM on. A smaller machine
+    // gives what it has and refuses the rest.
+    const u32 pool = proc_default_page_budget();
+    TEST_ASSERT(real_tu <= pool || phys_total_pages() < (1ull << 30) / PAGE_SIZE,
+                "a real TU fits the default budget of a machine with 1 GiB");
+    for (u32 k = 1u; k <= 2u; k++) {
+        const u32 want = CL5_MEASURED_CC1_PEAK_PAGES * k, peak = p->as->page_peak;
+        const bool fits = want <= pool;
+        TEST_EXPECT_EQ(proc_page_charge(p, want), fits,
+                       "the default budget gives what the pool has, and no more");
+        TEST_EXPECT_EQ(p->as->page_count, fits ? want : 0u, "the charge committed in full, or not at all");
+        TEST_EXPECT_EQ(p->as->page_peak, fits ? want : peak,
+                       "the high-water recorded the measured peak, and no refusal");
+        if (fits) proc_page_uncharge(p, want);
+    }
 
     // ...and for a Proc CREATED with an explicit budget the SEEDING path is
     // what carries it -- driven through proc_alloc_in's page_budget parameter
