@@ -234,6 +234,10 @@ Tab::Tab(TabClient& client, Number number, WKPageConfigurationRef configuration,
             : "Its process came to an end. The other pages are not touched by that."_s));
     };
     WKPageSetPageNavigationClient(page(), &navigationClient.base);
+    WKPageSetConnectionWaitCallback(page(), [](const void* info) {
+        auto& tab = from(info);
+        tab.m_client.tell(tab, "Waiting for a connection."_s);
+    }, this);
     WKPageSetFormRefusedCallback(page(), [](const void* info) {
         auto& tab = from(info);
         tab.m_client.tell(tab, "Boosty did not send the form again: this page may not have its files any more."_s);
@@ -624,6 +628,7 @@ bool Tab::mayClose()
 Tab::~Tab()
 {
     dropQuestions(End::TabClosed);
+    WKPageSetConnectionWaitCallback(page(), nullptr, nullptr);
     WKPageSetFormRefusedCallback(page(), nullptr, nullptr);
     WKPageSetFoundWordsCallback(page(), nullptr, nullptr);
     WKPageSetListClient(page(), nullptr);

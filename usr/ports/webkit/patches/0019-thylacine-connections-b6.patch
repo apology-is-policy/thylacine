@@ -1,0 +1,1268 @@
+From 9d6e27ff7b0305cd85538c2205fcef542250e587 Mon Sep 17 00:00:00 2001
+From: "Nova (OpenAI Codex)" <nova@users.invalid>
+Date: Fri, 1 Jan 2027 05:56:28 +0100
+Subject: [PATCH] WebKit's Thylacine port: keep places for a user's navigation
+
+Charge HTTP transfers and WebSockets to the same queue, including the
+workers' teardown time. Charge both the sending peer and its UI-granted
+page. Only the UI can give a live navigation one use of the reserve.
+Carry the peer through preflights and speculative loads. Count remote
+worker pages together. Tell the window after half a second of waiting.
+---
+ .../platform/network/curl/CurlRequest.cpp     |  17 ++
+ .../platform/network/curl/CurlRequest.h       |  15 ++
+ .../network/curl/CurlRequestScheduler.cpp     |  10 ++
+ .../network/curl/CurlRequestScheduler.h       | 148 ++++++++++++++++++
+ .../platform/network/curl/CurlStream.h        |   8 +
+ .../network/curl/CurlStreamScheduler.cpp      |  40 ++++-
+ .../NetworkProcess/BackgroundFetchLoad.cpp    |   6 +
+ .../EarlyHintsResourceLoader.cpp              |   3 +
+ .../NetworkCORSPreflightChecker.cpp           |   4 +
+ .../NetworkCORSPreflightChecker.h             |   8 +
+ .../NetworkConnectionToWebProcess.cpp         |  10 ++
+ .../NetworkProcess/NetworkLoadChecker.cpp     |   4 +
+ .../NetworkProcess/NetworkLoadChecker.h       |  13 ++
+ .../NetworkProcess/NetworkLoadParameters.h    |  10 ++
+ .../WebKit/NetworkProcess/NetworkProcess.cpp  |  25 +++
+ Source/WebKit/NetworkProcess/NetworkProcess.h |   9 ++
+ .../NetworkProcess/NetworkProcess.messages.in |   3 +
+ .../NetworkProcess/NetworkResourceLoader.cpp  |  10 ++
+ .../NetworkProcess/NetworkResourceLoader.h    |   4 +
+ Source/WebKit/NetworkProcess/PingLoad.cpp     |   6 +
+ .../ServiceWorker/ServiceWorkerFetchTask.cpp  |   3 +
+ .../ServiceWorkerNavigationPreloader.cpp      |   3 +
+ .../ServiceWorkerSoftUpdateLoader.cpp         |   3 +
+ .../NetworkProcess/cache/NetworkCache.h       |   8 +
+ .../cache/NetworkCacheSpeculativeLoad.cpp     |   3 +
+ .../NetworkCacheSpeculativeLoadManager.cpp    |   3 +
+ .../curl/NetworkDataTaskCurl.cpp              |  59 +++++++
+ .../NetworkProcess/curl/NetworkDataTaskCurl.h |  14 ++
+ .../NetworkProcess/curl/WebSocketTaskCurl.cpp |   7 +
+ .../NetworkProcess/curl/WebSocketTaskCurl.h   |   6 +
+ Source/WebKit/Shared/API/APIURLRequest.h      |   3 +
+ Source/WebKit/UIProcess/API/APINavigation.h   |   3 +
+ .../API/C/thylacine/WKPageKeyThylacine.cpp    |   9 ++
+ .../API/C/thylacine/WKPagePrivateThylacine.h  |   1 +
+ .../UIProcess/Network/NetworkProcessProxy.cpp |  27 +++-
+ .../UIProcess/Network/NetworkProcessProxy.h   |   4 +
+ .../Network/NetworkProcessProxy.messages.in   |   4 +
+ Source/WebKit/UIProcess/WebPageProxy.cpp      |  35 +++++
+ Source/WebKit/UIProcess/WebPageProxy.h        |   6 +
+ 39 files changed, 549 insertions(+), 5 deletions(-)
+
+diff --git a/Source/WebCore/platform/network/curl/CurlRequest.cpp b/Source/WebCore/platform/network/curl/CurlRequest.cpp
+index 314f498435..0f43c9a69d 100644
+--- a/Source/WebCore/platform/network/curl/CurlRequest.cpp
++++ b/Source/WebCore/platform/network/curl/CurlRequest.cpp
+@@ -123,7 +123,24 @@ void CurlRequest::startWithJobManager()
+ {
+     ASSERT(isMainThread());
+ 
++#if PLATFORM(THYLACINE)
++    auto& scheduler = CurlContext::singleton().scheduler();
++    auto start = [this, protectedThis = Ref { *this }] {
++        m_waitingForConnection = false;
++        CurlContext::singleton().scheduler().add(this);
++    };
++    auto result = scheduler.connections().ask({ this, 0 }, m_connectionOwner, m_connectionPage, m_request.url(), m_isUserNavigation, WTF::move(start));
++    m_waitingForConnection = result == CurlConnectionQueue::Result::Waiting;
++    if (result == CurlConnectionQueue::Result::Full) {
++        callOnMainThread([this, protectedThis = Ref { *this }] {
++            callClient([](CurlRequest& request, CurlRequestClient& client) {
++                client.curlDidFailWithError(request, ResourceError(CURLE_AGAIN, request.resourceRequest().url()), { });
++            });
++        });
++    }
++#else
+     CurlContext::singleton().scheduler().add(this);
++#endif
+ }
+ 
+ void CurlRequest::cancel()
+diff --git a/Source/WebCore/platform/network/curl/CurlRequest.h b/Source/WebCore/platform/network/curl/CurlRequest.h
+index a90eec38e1..d001c0eef3 100644
+--- a/Source/WebCore/platform/network/curl/CurlRequest.h
++++ b/Source/WebCore/platform/network/curl/CurlRequest.h
+@@ -68,6 +68,15 @@ public:
+     void enableLocalhostAlias() { m_localhostAlias = CurlHandle::LocalhostAlias::Enable; }
+ 
+     WEBCORE_EXPORT void resume();
++#if PLATFORM(THYLACINE)
++    void setConnectionOwner(uint64_t owner, uint64_t page, bool navigation)
++    {
++        m_connectionOwner = owner;
++        m_connectionPage = page;
++        m_isUserNavigation = navigation;
++    }
++    bool isWaitingForConnection() const { return m_waitingForConnection; }
++#endif
+     WEBCORE_EXPORT void cancel();
+ 
+     const ResourceRequest& resourceRequest() const LIFETIME_BOUND { return m_request; }
+@@ -155,6 +164,12 @@ private:
+ 
+     CurlResponse m_response;
+     bool m_didStartTransfer { false };
++#if PLATFORM(THYLACINE)
++    uint64_t m_connectionOwner { 0 };
++    uint64_t m_connectionPage { 0 };
++    bool m_isUserNavigation { false };
++    bool m_waitingForConnection { false };
++#endif
+     bool m_didReceiveResponse { false };
+     bool m_didNotifyResponse { false };
+     bool m_didReturnFromNotify { false };
+diff --git a/Source/WebCore/platform/network/curl/CurlRequestScheduler.cpp b/Source/WebCore/platform/network/curl/CurlRequestScheduler.cpp
+index fc1b8c9811..fd1d52cad4 100644
+--- a/Source/WebCore/platform/network/curl/CurlRequestScheduler.cpp
++++ b/Source/WebCore/platform/network/curl/CurlRequestScheduler.cpp
+@@ -43,6 +43,9 @@ CurlRequestScheduler::CurlRequestScheduler(long maxConnects, long maxTotalConnec
+     : m_maxConnects(maxConnects)
+     , m_maxTotalConnections(maxTotalConnections)
+     , m_maxHostConnections(maxHostConnections)
++#if PLATFORM(THYLACINE)
++    , m_connections(maxTotalConnections, maxHostConnections)
++#endif
+ {
+ }
+ 
+@@ -71,6 +74,10 @@ void CurlRequestScheduler::cancel(CurlRequestSchedulerClient* client)
+     if (!client)
+         return;
+ 
++#if PLATFORM(THYLACINE)
++    if (m_connections.withdraw({ client, 0 }))
++        return;
++#endif
+     cancelTransfer(client);
+ }
+ 
+@@ -269,6 +276,9 @@ void CurlRequestScheduler::finalizeTransfer(CurlRequestSchedulerClient* client,
+         completionHandler();
+ 
+         callOnMainThread([client]() {
++#if PLATFORM(THYLACINE)
++            CurlContext::singleton().scheduler().connections().finished({ client, 0 });
++#endif
+             client->release();
+         });
+     };
+diff --git a/Source/WebCore/platform/network/curl/CurlRequestScheduler.h b/Source/WebCore/platform/network/curl/CurlRequestScheduler.h
+index 8f554b37e4..c40a375414 100644
+--- a/Source/WebCore/platform/network/curl/CurlRequestScheduler.h
++++ b/Source/WebCore/platform/network/curl/CurlRequestScheduler.h
+@@ -30,6 +30,10 @@
+ #include "CurlContext.h"
+ #include <wtf/HashMap.h>
+ #include <wtf/Lock.h>
++#if PLATFORM(THYLACINE)
++#include <wtf/Function.h>
++#include <wtf/MainThread.h>
++#endif
+ #include <wtf/Noncopyable.h>
+ #include <wtf/RefPtr.h>
+ #include <wtf/TZoneMalloc.h>
+@@ -42,6 +46,144 @@ namespace WebCore {
+ 
+ class CurlRequestSchedulerClient;
+ 
++#if PLATFORM(THYLACINE)
++// Main thread only. Both schedulers have to ask: a WebSocket uses
++// curl_easy_perform on the stream thread, outside the multi handle.
++// A place lasts until the worker has removed the handle. Only the main
++// thread can start a waiter and starting it just enqueues worker work.
++class CurlConnectionQueue {
++public:
++    struct Key {
++        const CurlRequestSchedulerClient* request;
++        uint64_t stream;
++        bool operator==(const Key&) const = default;
++    };
++    enum class Result : uint8_t { Started, Waiting, Full };
++
++    CurlConnectionQueue(long total, long perHost)
++        : m_total(total > 0 ? total : CurlDefaultMaxTotalConnections)
++        , m_perHost(perHost > 0 ? perHost : CurlDefaultMaxHostConnections)
++    {
++    }
++
++    Result ask(Key key, uint64_t owner, uint64_t page, const URL& url, bool navigation, Function<void()>&& start)
++    {
++        ASSERT(isMainThread());
++        auto port = url.port().value_or(url.protocolIs("https"_s) || url.protocolIs("wss"_s) ? 443 : 80);
++        Job job { key, owner, page, url.host().toString().convertToASCIILowercase(), port, navigation };
++        if (hasRoom(job)) {
++            m_active.append(WTF::move(job));
++            start();
++            return Result::Started;
++        }
++
++        // A page must not be able to fill the queue for a user's load either.
++        if (m_waiting.size() >= 1056)
++            return Result::Full;
++        if (!navigation) {
++            size_t ordinary = 0;
++            size_t byOwner = 0;
++            size_t byPage = 0;
++            for (auto& waiting : m_waiting) {
++                if (waiting.job.navigation)
++                    continue;
++                ++ordinary;
++                if (waiting.job.owner == owner)
++                    ++byOwner;
++                if (waiting.job.page == page)
++                    ++byPage;
++            }
++            if (ordinary >= 1024 || byOwner >= 256 || byPage >= 512)
++                return Result::Full;
++        }
++        m_waiting.append(Waiting { WTF::move(job), WTF::move(start) });
++        return Result::Waiting;
++    }
++
++    bool withdraw(Key key)
++    {
++        ASSERT(isMainThread());
++        return m_waiting.removeFirstMatching([&](auto& waiting) { return waiting.job.key == key; });
++    }
++
++    void finished(Key key)
++    {
++        ASSERT(isMainThread());
++        if (!m_active.removeFirstMatching([&](auto& job) { return job.key == key; }))
++            return;
++
++        // The freed host and owner places can help different waiters.
++        // Skip blocked hosts, taking the oldest that fits in each class.
++        for (bool navigation : { true, false }) {
++            for (size_t i = 0; i < m_waiting.size() && m_active.size() < m_total; ) {
++                auto& waiting = m_waiting[i];
++                if (waiting.job.navigation != navigation || !hasRoom(waiting.job)) {
++                    ++i;
++                    continue;
++                }
++                auto start = WTF::move(waiting.start);
++                m_active.append(WTF::move(waiting.job));
++                m_waiting.removeAt(i);
++                start();
++            }
++        }
++    }
++
++private:
++    struct Job {
++        Key key;
++        uint64_t owner;
++        uint64_t page;
++        String host;
++        uint16_t port;
++        bool navigation;
++    };
++    struct Waiting {
++        Job job;
++        Function<void()> start;
++    };
++
++    bool hasRoom(const Job& job) const
++    {
++        if (m_active.size() >= m_total)
++            return false;
++        size_t sameHost = 0;
++        size_t sameOwner = 0;
++        size_t samePage = 0;
++        size_t ordinary = 0;
++        size_t ordinaryHere = 0;
++        for (auto& active : m_active) {
++            bool here = active.host == job.host && active.port == job.port;
++            if (here)
++                ++sameHost;
++            if (!active.navigation) {
++                ++ordinary;
++                if (here)
++                    ++ordinaryHere;
++                if (job.owner == active.owner)
++                    ++sameOwner;
++                if (job.page == active.page)
++                    ++samePage;
++            }
++        }
++        if (sameHost >= m_perHost)
++            return false;
++        if (job.navigation)
++            return true;
++        // A single place cannot be divided. Keep at least one usable
++        // for ordinary work even with a small test override.
++        size_t kept = std::min<size_t>(8, (m_total + 15) / 16);
++        return sameOwner < 32 && samePage < 48 && ordinary < std::max<size_t>(1, m_total - kept)
++            && ordinaryHere < std::max<size_t>(1, m_perHost - 1);
++    }
++
++    size_t m_total;
++    size_t m_perHost;
++    Vector<Job> m_active;
++    Vector<Waiting> m_waiting;
++};
++
++#endif
+ class CurlRequestScheduler {
+     WTF_MAKE_TZONE_ALLOCATED(CurlRequestScheduler);
+     WTF_MAKE_NONCOPYABLE(CurlRequestScheduler);
+@@ -51,6 +193,9 @@ public:
+     ~CurlRequestScheduler();
+ 
+     bool add(CurlRequestSchedulerClient*);
++#if PLATFORM(THYLACINE)
++    CurlConnectionQueue& connections() { return m_connections; }
++#endif
+     void cancel(CurlRequestSchedulerClient*);
+ 
+     void callOnWorkerThread(Function<void()>&&);
+@@ -84,6 +229,9 @@ private:
+     long m_maxConnects;
+     long m_maxTotalConnections;
+     long m_maxHostConnections;
++#if PLATFORM(THYLACINE)
++    CurlConnectionQueue m_connections;
++#endif
+ };
+ 
+ } // namespace WebCore
+diff --git a/Source/WebCore/platform/network/curl/CurlStream.h b/Source/WebCore/platform/network/curl/CurlStream.h
+index af04c9f7ac..7a0714c846 100644
+--- a/Source/WebCore/platform/network/curl/CurlStream.h
++++ b/Source/WebCore/platform/network/curl/CurlStream.h
+@@ -37,7 +37,11 @@ class CurlStreamScheduler;
+ class SharedBuffer;
+ class SocketStreamError;
+ 
++#if PLATFORM(THYLACINE)
++using CurlStreamID = uint64_t;
++#else
+ using CurlStreamID = uint16_t;
++#endif
+ const CurlStreamID invalidCurlStreamID = 0;
+ 
+ class CurlStream {
+@@ -54,6 +58,10 @@ public:
+         virtual void didSendData(CurlStreamID, size_t) = 0;
+         virtual void didReceiveData(CurlStreamID, const SharedBuffer&) = 0;
+         virtual void didFail(CurlStreamID, CURLcode, CertificateInfo&&) = 0;
++#if PLATFORM(THYLACINE)
++        virtual uint64_t connectionOwner() const { return 0; }
++        virtual uint64_t connectionPage() const { return 0; }
++#endif
+     };
+ 
+     static std::unique_ptr<CurlStream> create(CurlStreamScheduler& scheduler, CurlStreamID streamID, URL&& url, ServerTrustEvaluation serverTrustEvaluation, LocalhostAlias localhostAlias)
+diff --git a/Source/WebCore/platform/network/curl/CurlStreamScheduler.cpp b/Source/WebCore/platform/network/curl/CurlStreamScheduler.cpp
+index 2bfaac5ae7..0fa64d847a 100644
+--- a/Source/WebCore/platform/network/curl/CurlStreamScheduler.cpp
++++ b/Source/WebCore/platform/network/curl/CurlStreamScheduler.cpp
+@@ -25,6 +25,9 @@
+ 
+ #include "config.h"
+ #include "CurlStreamScheduler.h"
++#if PLATFORM(THYLACINE)
++#include "CurlRequestScheduler.h"
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ #include <wtf/Threading.h>
+ 
+@@ -55,9 +58,22 @@ CurlStreamID CurlStreamScheduler::createStream(const URL& url, CurlStream::Clien
+     auto streamID = m_currentStreamID;
+     m_clientList.add(streamID, &client);
+ 
+-    callOnWorkerThread([this, streamID, url = url.isolatedCopy(), serverTrustEvaluation, localhostAlias]() mutable {
+-        m_streamList.add(streamID, CurlStream::create(*this, streamID, WTF::move(url), serverTrustEvaluation, localhostAlias));
+-    });
++    auto start = [this, streamID, url = url.isolatedCopy(), serverTrustEvaluation, localhostAlias]() mutable {
++        callOnWorkerThread([this, streamID, url = WTF::move(url), serverTrustEvaluation, localhostAlias]() mutable {
++            m_streamList.add(streamID, CurlStream::create(*this, streamID, WTF::move(url), serverTrustEvaluation, localhostAlias));
++        });
++    };
++#if PLATFORM(THYLACINE)
++    auto result = CurlContext::singleton().scheduler().connections().ask({ nullptr, streamID }, client.connectionOwner(), client.connectionPage(), url, false, WTF::move(start));
++    if (result == CurlConnectionQueue::Result::Full) {
++        callOnMainThread([this, streamID] {
++            if (auto* client = m_clientList.take(streamID))
++                client->didFail(streamID, CURLE_AGAIN, { });
++        });
++    }
++#else
++    start();
++#endif
+ 
+     return streamID;
+ }
+@@ -66,12 +82,30 @@ void CurlStreamScheduler::destroyStream(CurlStreamID streamID)
+ {
+     ASSERT(isMainThread());
+ 
++#if PLATFORM(THYLACINE)
++    if (!m_clientList.get(streamID))
++        return;
++    if (CurlContext::singleton().scheduler().connections().withdraw({ nullptr, streamID })) {
++        m_clientList.remove(streamID);
++        return;
++    }
++    // Stop callbacks now, but keep this identifier out of circulation
++    // until the worker has disposed of the old stream.
++    m_clientList.set(streamID, nullptr);
++#else
+     if (m_clientList.contains(streamID))
+         m_clientList.remove(streamID);
++#endif
+ 
+     callOnWorkerThread([this, streamID]() {
+         if (m_streamList.contains(streamID))
+             m_streamList.remove(streamID);
++#if PLATFORM(THYLACINE)
++        callOnMainThread([this, streamID] {
++            m_clientList.remove(streamID);
++            CurlContext::singleton().scheduler().connections().finished({ nullptr, streamID });
++        });
++#endif
+     });
+ }
+ 
+diff --git a/Source/WebKit/NetworkProcess/BackgroundFetchLoad.cpp b/Source/WebKit/NetworkProcess/BackgroundFetchLoad.cpp
+index 9a58c6a7bf..dfe87fe4a2 100644
+--- a/Source/WebKit/NetworkProcess/BackgroundFetchLoad.cpp
++++ b/Source/WebKit/NetworkProcess/BackgroundFetchLoad.cpp
+@@ -60,6 +60,9 @@ BackgroundFetchLoad::BackgroundFetchLoad(NetworkProcess& networkProcess, PAL::Se
+     if (responseDataSize)
+         m_request.setHTTPHeaderField(HTTPHeaderName::Range, makeString("bytes="_s, responseDataSize, '-'));
+ 
++#if PLATFORM(THYLACINE)
++    m_networkLoadChecker->setConnectionForBackgroundFetch();
++#endif
+     m_networkLoadChecker->enableContentExtensionsCheck();
+     if (request.cspResponseHeaders)
+         m_networkLoadChecker->setCSPResponseHeaders(ContentSecurityPolicyResponseHeaders { *request.cspResponseHeaders });
+@@ -109,6 +112,9 @@ void BackgroundFetchLoad::loadRequest(NetworkProcess& networkProcess, ResourceRe
+         return;
+ 
+     NetworkLoadParameters loadParameters;
++#if PLATFORM(THYLACINE)
++    loadParameters.connectionForBackgroundFetch = true;
++#endif
+     loadParameters.request = WTF::move(request);
+     loadParameters.topOrigin = m_networkLoadChecker->topOrigin();
+     loadParameters.sourceOrigin = m_networkLoadChecker->origin();
+diff --git a/Source/WebKit/NetworkProcess/EarlyHintsResourceLoader.cpp b/Source/WebKit/NetworkProcess/EarlyHintsResourceLoader.cpp
+index 03636be121..40fb8e10dc 100644
+--- a/Source/WebKit/NetworkProcess/EarlyHintsResourceLoader.cpp
++++ b/Source/WebKit/NetworkProcess/EarlyHintsResourceLoader.cpp
+@@ -153,6 +153,9 @@ void EarlyHintsResourceLoader::startPreconnectTask(const URL& baseURL, const Lin
+     NetworkLoadParameters parameters;
+     auto globalFrameID = loader->globalFrameID();
+     parameters.webPageProxyID = globalFrameID.webPageProxyID;
++#if PLATFORM(THYLACINE)
++    parameters.connectionOwner = globalFrameID.connectionOwner;
++#endif
+     parameters.webPageID = globalFrameID.webPageID;
+     parameters.webFrameID = globalFrameID.frameID;
+     parameters.storedCredentialsPolicy = equalLettersIgnoringASCIICase(header.crossOrigin(), "anonymous"_s) ? StoredCredentialsPolicy::DoNotUse : StoredCredentialsPolicy::Use;
+diff --git a/Source/WebKit/NetworkProcess/NetworkCORSPreflightChecker.cpp b/Source/WebKit/NetworkProcess/NetworkCORSPreflightChecker.cpp
+index 84f0564d3e..3c0ec31849 100644
+--- a/Source/WebKit/NetworkProcess/NetworkCORSPreflightChecker.cpp
++++ b/Source/WebKit/NetworkProcess/NetworkCORSPreflightChecker.cpp
+@@ -80,6 +80,10 @@ void NetworkCORSPreflightChecker::startPreflight()
+         m_loadInformation = NetworkTransactionInformation { NetworkTransactionInformation::Type::Preflight, loadParameters.request, { }, { } };
+ 
+     loadParameters.webPageProxyID = m_parameters.webPageProxyID;
++#if PLATFORM(THYLACINE)
++    loadParameters.connectionOwner = m_parameters.connectionOwner;
++    loadParameters.connectionForBackgroundFetch = m_parameters.connectionForBackgroundFetch;
++#endif
+     loadParameters.allowPrivacyProxy = m_parameters.allowPrivacyProxy;
+ 
+     if (CheckedPtr networkSession = m_networkProcess->networkSession(m_parameters.sessionID)) {
+diff --git a/Source/WebKit/NetworkProcess/NetworkCORSPreflightChecker.h b/Source/WebKit/NetworkProcess/NetworkCORSPreflightChecker.h
+index c2cb5d7b0b..4f4b320e37 100644
+--- a/Source/WebKit/NetworkProcess/NetworkCORSPreflightChecker.h
++++ b/Source/WebKit/NetworkProcess/NetworkCORSPreflightChecker.h
+@@ -24,6 +24,10 @@
+  */
+ 
+ #pragma once
++#if PLATFORM(THYLACINE)
++
++#include <WebCore/ProcessIdentifier.h>
++#endif
+ 
+ #include "NetworkDataTask.h"
+ #include "WebPageProxyIdentifier.h"
+@@ -65,6 +69,10 @@ public:
+         bool allowPrivacyProxy { true };
+         OptionSet<WebCore::AdvancedPrivacyProtections> advancedPrivacyProtections;
+         bool includeFetchMetadata { false };
++#if PLATFORM(THYLACINE)
++        std::optional<WebCore::ProcessIdentifier> connectionOwner { };
++        bool connectionForBackgroundFetch { false };
++#endif
+     };
+     using CompletionCallback = CompletionHandler<void(WebCore::ResourceError&&)>;
+ 
+diff --git a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
+index 6790c3a4de..273fd20fd1 100644
+--- a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
++++ b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
+@@ -806,6 +806,11 @@ void NetworkConnectionToWebProcess::sendH2Ping(URL&& url, WebPageProxyIdentifier
+ 
+     NetworkLoadParameters parameters;
+     parameters.webPageProxyID = webPageProxyID;
++#if PLATFORM(THYLACINE)
++    if (!m_networkProcess->allowsWebPageProxyIdentifier(m_webProcessIdentifier, webPageProxyID))
++        return completionHandler(makeUnexpected(internalError(url)));
++    parameters.connectionOwner = m_webProcessIdentifier;
++#endif
+     parameters.webPageID = webPageID;
+     parameters.webFrameID = webFrameID;
+     parameters.parentPID = legacyPresentingApplicationPID();
+@@ -847,6 +852,11 @@ void NetworkConnectionToWebProcess::preconnectTo(PreconnectRequest&& preconnectR
+     if (session && session->allowsServerPreconnect()) {
+         NetworkLoadParameters parameters;
+         parameters.webPageProxyID = preconnectRequest.webPageProxyID;
++#if PLATFORM(THYLACINE)
++        if (!m_networkProcess->allowsWebPageProxyIdentifier(m_webProcessIdentifier, preconnectRequest.webPageProxyID))
++            return completionHandler(internalError(preconnectRequest.request.url()));
++        parameters.connectionOwner = m_webProcessIdentifier;
++#endif
+         parameters.webPageID = preconnectRequest.webPageID;
+         parameters.webFrameID = preconnectRequest.webFrameID;
+         parameters.parentPID = legacyPresentingApplicationPID();
+diff --git a/Source/WebKit/NetworkProcess/NetworkLoadChecker.cpp b/Source/WebKit/NetworkProcess/NetworkLoadChecker.cpp
+index ae8bd38e6a..23e028a0e5 100644
+--- a/Source/WebKit/NetworkProcess/NetworkLoadChecker.cpp
++++ b/Source/WebKit/NetworkProcess/NetworkLoadChecker.cpp
+@@ -569,6 +569,10 @@ void NetworkLoadChecker::checkCORSRequestWithPreflight(ResourceRequest&& request
+         m_advancedPrivacyProtections,
+         request.hasHTTPHeaderField(HTTPHeaderName::SecFetchSite)
+     };
++#if PLATFORM(THYLACINE)
++    parameters.connectionOwner = m_connectionOwner;
++    parameters.connectionForBackgroundFetch = m_connectionForBackgroundFetch;
++#endif
+     RefPtr networkResourceLoader = m_networkResourceLoader.get();
+     m_corsPreflightChecker = NetworkCORSPreflightChecker::create(m_networkProcess.get(), networkResourceLoader.get(), WTF::move(parameters), m_shouldCaptureExtraNetworkLoadMetrics, [weakThis = WeakPtr { *this }, request = WTF::move(request), handler = WTF::move(handler), isRedirected = isRedirected()](auto&& error) mutable {
+         RefPtr protectedThis = weakThis.get();
+diff --git a/Source/WebKit/NetworkProcess/NetworkLoadChecker.h b/Source/WebKit/NetworkProcess/NetworkLoadChecker.h
+index 3167f0d6f2..5b8b46fdcd 100644
+--- a/Source/WebKit/NetworkProcess/NetworkLoadChecker.h
++++ b/Source/WebKit/NetworkProcess/NetworkLoadChecker.h
+@@ -24,6 +24,10 @@
+  */
+ 
+ #pragma once
++#if PLATFORM(THYLACINE)
++
++#include <WebCore/ProcessIdentifier.h>
++#endif
+ 
+ #include "UserContentControllerIdentifier.h"
+ #include "WebPageProxyIdentifier.h"
+@@ -108,6 +112,11 @@ public:
+ #endif
+ 
+     NetworkProcess& networkProcess() { return m_networkProcess; }
++#if PLATFORM(THYLACINE)
++    void setConnectionOwner(WebCore::ProcessIdentifier owner) { m_connectionOwner = owner; }
++    std::optional<WebCore::ProcessIdentifier> connectionOwner() const { return m_connectionOwner; }
++    void setConnectionForBackgroundFetch() { m_connectionForBackgroundFetch = true; }
++#endif
+ 
+     const URL& url() const LIFETIME_BOUND { return m_url; }
+     WebCore::StoredCredentialsPolicy storedCredentialsPolicy() const { return m_storedCredentialsPolicy; }
+@@ -172,6 +181,10 @@ private:
+     PAL::SessionID m_sessionID;
+     const Ref<NetworkProcess> m_networkProcess;
+     Markable<WebPageProxyIdentifier> m_webPageProxyID;
++#if PLATFORM(THYLACINE)
++    std::optional<WebCore::ProcessIdentifier> m_connectionOwner;
++    bool m_connectionForBackgroundFetch { false };
++#endif
+     WebCore::HTTPHeaderMap m_originalRequestHeaders; // Needed for CORS checks.
+     WebCore::HTTPHeaderMap m_firstRequestHeaders; // Needed for CORS checks.
+     URL m_url;
+diff --git a/Source/WebKit/NetworkProcess/NetworkLoadParameters.h b/Source/WebKit/NetworkProcess/NetworkLoadParameters.h
+index 845364c77c..967dd055a7 100644
+--- a/Source/WebKit/NetworkProcess/NetworkLoadParameters.h
++++ b/Source/WebKit/NetworkProcess/NetworkLoadParameters.h
+@@ -31,6 +31,10 @@
+ #include "WebPageProxyIdentifier.h"
+ #include <WebCore/BlobDataFileReference.h>
+ #include <WebCore/FrameIdentifier.h>
++#if PLATFORM(THYLACINE)
++#include <WebCore/NavigationIdentifier.h>
++#include <WebCore/ProcessIdentifier.h>
++#endif
+ #include <WebCore/PageIdentifier.h>
+ #include <WebCore/ResourceLoaderOptions.h>
+ #include <WebCore/ResourceRequest.h>
+@@ -72,6 +76,12 @@ struct NetworkLoadParameters {
+     // the WebProcess). We should block storage access cookies on this load's network requests without
+     // revoking the frame's storage from JS until the navigation load commits.
+     bool navigationLosesFrameSpecificStorageAccess { false };
++#if PLATFORM(THYLACINE)
++    // Local to the network process. Never decoded from a load message.
++    std::optional<WebCore::ProcessIdentifier> connectionOwner { };
++    std::optional<WebCore::NavigationIdentifier> connectionNavigation { };
++    bool connectionForBackgroundFetch { false };
++#endif
+ };
+ 
+ } // namespace WebKit
+diff --git a/Source/WebKit/NetworkProcess/NetworkProcess.cpp b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
+index 76e7a06043..caabbe2a9e 100644
+--- a/Source/WebKit/NetworkProcess/NetworkProcess.cpp
++++ b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
+@@ -234,6 +234,9 @@ void NetworkProcess::removeNetworkConnectionToWebProcess(NetworkConnectionToWebP
+     m_webProcessConnections.remove(connection.webProcessIdentifier());
+     m_allowedFirstPartiesForCookies.remove(connection.webProcessIdentifier());
+     m_allowedWebPageProxyIdentifiers.remove(connection.webProcessIdentifier());
++#if PLATFORM(THYLACINE)
++    m_workerPages.remove(connection.webProcessIdentifier());
++#endif
+ #if PLATFORM(THYLACINE)
+     retireUnusedDownloadPermissions(connection.webProcessIdentifier());
+ #else
+@@ -608,6 +611,28 @@ void NetworkProcess::addAllowedWebPageProxyIdentifier(WebCore::ProcessIdentifier
+     completionHandler();
+ }
+ 
++#if PLATFORM(THYLACINE)
++void NetworkProcess::addAllowedWorkerPage(WebCore::ProcessIdentifier process, WebPageProxyIdentifier page, CompletionHandler<void()>&& completionHandler)
++{
++    if (!HashSet<WebPageProxyIdentifier>::isValidValue(page)) {
++        ASSERT_NOT_REACHED();
++        return;
++    }
++    m_workerPages.ensure(process, [] {
++        return HashSet<WebPageProxyIdentifier> { };
++    }).iterator->value.add(page);
++    addAllowedWebPageProxyIdentifier(process, page, WTF::move(completionHandler));
++}
++
++uint64_t NetworkProcess::connectionPage(WebCore::ProcessIdentifier process, WebPageProxyIdentifier page) const
++{
++    auto it = m_workerPages.find(process);
++    if (it != m_workerPages.end() && it->value.contains(page))
++        return workerConnectionGroup;
++    return page.toUInt64();
++}
++
++#endif
+ bool NetworkProcess::allowsWebPageProxyIdentifier(WebCore::ProcessIdentifier processIdentifier, std::optional<WebPageProxyIdentifier> pageID) const
+ {
+     // A null identifier carries no page context (several endpoints accept std::optional<WebPageProxyIdentifier>), so
+diff --git a/Source/WebKit/NetworkProcess/NetworkProcess.h b/Source/WebKit/NetworkProcess/NetworkProcess.h
+index 2e38f09387..1e30dfe10a 100644
+--- a/Source/WebKit/NetworkProcess/NetworkProcess.h
++++ b/Source/WebKit/NetworkProcess/NetworkProcess.h
+@@ -500,6 +500,12 @@ public:
+     // WebPageProxyIdentifier it does not own over IPC.
+     bool allowsWebPageProxyIdentifier(WebCore::ProcessIdentifier, std::optional<WebPageProxyIdentifier>) const;
+     void addAllowedWebPageProxyIdentifier(WebCore::ProcessIdentifier, WebPageProxyIdentifier, CompletionHandler<void()>&&);
++#if PLATFORM(THYLACINE)
++    void addAllowedWorkerPage(WebCore::ProcessIdentifier, WebPageProxyIdentifier, CompletionHandler<void()>&&);
++    // The deleted identifier value cannot name a real page or process.
++    static constexpr uint64_t workerConnectionGroup = UINT64_MAX;
++    uint64_t connectionPage(WebCore::ProcessIdentifier, WebPageProxyIdentifier) const;
++#endif
+ 
+     void authorizeDownloadForWebProcess(WebCore::ProcessIdentifier, DownloadID, CompletionHandler<void()>&&);
+     std::optional<WebCore::ProcessIdentifier> authorizedProcessForDownload(DownloadID) const;
+@@ -682,6 +688,9 @@ private:
+     };
+     HashMap<WebCore::ProcessIdentifier, AllowedFirstParties> m_allowedFirstPartiesForCookies;
+     HashMap<WebCore::ProcessIdentifier, HashSet<WebPageProxyIdentifier>> m_allowedWebPageProxyIdentifiers;
++#if PLATFORM(THYLACINE)
++    HashMap<WebCore::ProcessIdentifier, HashSet<WebPageProxyIdentifier>> m_workerPages;
++#endif
+     HashMap<DownloadID, WebCore::ProcessIdentifier> m_authorizedDownloads;
+ 
+ #if PLATFORM(COCOA)
+diff --git a/Source/WebKit/NetworkProcess/NetworkProcess.messages.in b/Source/WebKit/NetworkProcess/NetworkProcess.messages.in
+index d823204869..2adf4c0f7c 100644
+--- a/Source/WebKit/NetworkProcess/NetworkProcess.messages.in
++++ b/Source/WebKit/NetworkProcess/NetworkProcess.messages.in
+@@ -33,6 +33,9 @@ messages -> NetworkProcess : AuxiliaryProcess WantsAsyncDispatchMessage {
+ 
+     AddAllowedFirstPartyForCookies(WebCore::ProcessIdentifier processIdentifier, WebCore::Site firstPartyForCookies, enum:bool WebKit::LoadedWebArchive loadedWebArchive) -> ()
+     AddAllowedWebPageProxyIdentifier(WebCore::ProcessIdentifier processIdentifier, WebKit::WebPageProxyIdentifier pageID) -> ()
++#if PLATFORM(THYLACINE)
++    AddAllowedWorkerPage(WebCore::ProcessIdentifier processIdentifier, WebKit::WebPageProxyIdentifier pageID) -> ()
++#endif
+     AuthorizeDownloadForWebProcess(WebCore::ProcessIdentifier processIdentifier, WebKit::DownloadID downloadID) -> ()
+ #if PLATFORM(THYLACINE)
+     RetireUnusedDownloadPermissions(WebCore::ProcessIdentifier processIdentifier)
+diff --git a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
+index db8ba66438..b61fbe85ea 100644
+--- a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
++++ b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
+@@ -172,6 +172,9 @@ NetworkResourceLoader::NetworkResourceLoader(NetworkResourceLoadParameters&& par
+         URL { m_parameters.documentURL }, m_parameters.sourceOrigin.copyRef(), m_parameters.topOrigin.copyRef(), m_parameters.parentOrigin(),
+         m_parameters.preflightPolicy, originalRequest().httpReferrer(), m_parameters.allowPrivacyProxy, m_parameters.advancedPrivacyProtections,
+         shouldCaptureExtraNetworkLoadMetrics(), requestLoadType);
++#if PLATFORM(THYLACINE)
++    m_networkLoadChecker->setConnectionOwner(connection.webProcessIdentifier());
++#endif
+ 
+     RefPtr networkLoadChecker = m_networkLoadChecker;
+     if (m_parameters.cspResponseHeaders)
+@@ -451,6 +454,13 @@ void NetworkResourceLoader::startNetworkLoad(ResourceRequest&& request, FirstLoa
+     }
+ 
+     NetworkLoadParameters parameters = m_parameters.networkLoadParameters();
++#if PLATFORM(THYLACINE)
++    // The UI process named this peer when it made the connection. The
++    // loader's page proxy was checked against that peer's grants on receipt.
++    parameters.connectionOwner = connectionToWebProcess().webProcessIdentifier();
++    if (isMainResource() && m_parameters.isMainFrameNavigation)
++        parameters.connectionNavigation = m_parameters.navigationID;
++#endif
+     parameters.networkActivityTracker = m_networkActivityTracker;
+     if (parameters.storedCredentialsPolicy == WebCore::StoredCredentialsPolicy::Use && m_networkLoadChecker)
+         parameters.storedCredentialsPolicy = m_networkLoadChecker->storedCredentialsPolicy();
+diff --git a/Source/WebKit/NetworkProcess/NetworkResourceLoader.h b/Source/WebKit/NetworkProcess/NetworkResourceLoader.h
+index 22a57b1c46..7da599d7e8 100644
+--- a/Source/WebKit/NetworkProcess/NetworkResourceLoader.h
++++ b/Source/WebKit/NetworkProcess/NetworkResourceLoader.h
+@@ -128,7 +128,11 @@ public:
+     NetworkResourceLoadIdentifier identifier() const { return m_resourceLoadID; }
+     const URL& firstResponseURL() const LIFETIME_BOUND { return m_firstResponseURL; }
+ 
++#if PLATFORM(THYLACINE)
++    NetworkCache::GlobalFrameID globalFrameID() { return { webPageProxyID(), pageID(), frameID(), connectionToWebProcess().webProcessIdentifier() }; }
++#else
+     NetworkCache::GlobalFrameID globalFrameID() { return { webPageProxyID(), pageID(), frameID() }; }
++#endif
+ 
+     struct SynchronousLoadData;
+ 
+diff --git a/Source/WebKit/NetworkProcess/PingLoad.cpp b/Source/WebKit/NetworkProcess/PingLoad.cpp
+index d9a8958bde..70721113ff 100644
+--- a/Source/WebKit/NetworkProcess/PingLoad.cpp
++++ b/Source/WebKit/NetworkProcess/PingLoad.cpp
+@@ -63,6 +63,9 @@ PingLoad::PingLoad(NetworkConnectionToWebProcess& connection, NetworkResourceLoa
+     for (Ref file : borrow(m_blobFiles).get())
+         file->prepareForFileAccess();
+ 
++#if PLATFORM(THYLACINE)
++    m_networkLoadChecker->setConnectionOwner(connection.webProcessIdentifier());
++#endif
+     initialize(Ref { connection.networkProcess() });
+ }
+ 
+@@ -123,6 +126,9 @@ void PingLoad::loadRequest(NetworkProcess& networkProcess, ResourceRequest&& req
+     PING_RELEASE_LOG("startNetworkLoad");
+     if (CheckedPtr networkSession = networkProcess.networkSession(m_sessionID)) {
+         auto loadParameters = m_parameters.networkLoadParameters();
++#if PLATFORM(THYLACINE)
++        loadParameters.connectionOwner = m_networkLoadChecker->connectionOwner();
++#endif
+         loadParameters.request = WTF::move(request);
+         Ref task = NetworkDataTask::create(*networkSession, *this, WTF::move(loadParameters));
+         m_task = task.copyRef();
+diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
+index 91bb18dc1b..4a1fa4846f 100644
+--- a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
++++ b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
+@@ -142,6 +142,9 @@ ServiceWorkerFetchTask::ServiceWorkerFetchTask(WebSWServerConnection& swServerCo
+ 
+     if (canUsePreloader && (m_shouldRaceNetworkAndFetchHandler || !isWorkerReady || registration.navigationPreloadState().enabled)) {
+         NetworkLoadParameters parameters = loader.parameters().networkLoadParameters();
++#if PLATFORM(THYLACINE)
++        parameters.connectionOwner = loader.connectionToWebProcess().webProcessIdentifier();
++#endif
+         parameters.request = m_currentRequest;
+         m_preloader = ServiceWorkerNavigationPreloader::create(*session, WTF::move(parameters), registration.navigationPreloadState(), loader.shouldCaptureExtraNetworkLoadMetrics());
+         session->addNavigationPreloaderTask(*this);
+diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerNavigationPreloader.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerNavigationPreloader.cpp
+index ab96e5c6f4..1691d9e89c 100644
+--- a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerNavigationPreloader.cpp
++++ b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerNavigationPreloader.cpp
+@@ -73,6 +73,9 @@ void ServiceWorkerNavigationPreloader::start()
+ 
+     if (RefPtr cache = session->cache()) {
+         NetworkCache::GlobalFrameID globalID { *m_parameters.webPageProxyID, *m_parameters.webPageID, *m_parameters.webFrameID };
++#if PLATFORM(THYLACINE)
++        globalID.connectionOwner = m_parameters.connectionOwner;
++#endif
+         cache->retrieve(m_parameters.request, globalID, m_parameters.isNavigatingToAppBoundDomain, m_parameters.allowPrivacyProxy, m_parameters.advancedPrivacyProtections, [weakThis = WeakPtr { *this }](auto&& entry, auto&&) mutable {
+             RefPtr protectedThis = weakThis.get();
+             if (!protectedThis || protectedThis->m_isCancelled)
+diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerSoftUpdateLoader.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerSoftUpdateLoader.cpp
+index 7ee5f50fbb..ad8cd855d0 100644
+--- a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerSoftUpdateLoader.cpp
++++ b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerSoftUpdateLoader.cpp
+@@ -124,6 +124,9 @@ void ServiceWorkerSoftUpdateLoader::loadWithCacheEntry(NetworkCache::Entry& entr
+ void ServiceWorkerSoftUpdateLoader::loadFromNetwork(NetworkSession& session, ResourceRequest&& request)
+ {
+     NetworkLoadParameters parameters;
++#if PLATFORM(THYLACINE)
++    parameters.connectionForBackgroundFetch = true;
++#endif
+     parameters.storedCredentialsPolicy = StoredCredentialsPolicy::Use;
+     parameters.contentSniffingPolicy = ContentSniffingPolicy::DoNotSniffContent;
+     parameters.contentEncodingSniffingPolicy = ContentEncodingSniffingPolicy::Default;
+diff --git a/Source/WebKit/NetworkProcess/cache/NetworkCache.h b/Source/WebKit/NetworkProcess/cache/NetworkCache.h
+index 6e2c58dd9e..8559b6ad50 100644
+--- a/Source/WebKit/NetworkProcess/cache/NetworkCache.h
++++ b/Source/WebKit/NetworkProcess/cache/NetworkCache.h
+@@ -24,6 +24,10 @@
+  */
+ 
+ #pragma once
++#if PLATFORM(THYLACINE)
++
++#include <WebCore/ProcessIdentifier.h>
++#endif
+ 
+ #include "NetworkCacheEntry.h"
+ #include "NetworkCacheStorage.h"
+@@ -64,6 +68,10 @@ struct GlobalFrameID {
+     WebPageProxyIdentifier webPageProxyID;
+     WebCore::PageIdentifier webPageID;
+     WebCore::FrameIdentifier frameID;
++#if PLATFORM(THYLACINE)
++    // Attribution travels with the frame. It is not part of the cache key.
++    std::optional<WebCore::ProcessIdentifier> connectionOwner { };
++#endif
+ 
+     static constexpr bool safeToCompareToHashTableEmptyOrDeletedValue = true;
+ };
+diff --git a/Source/WebKit/NetworkProcess/cache/NetworkCacheSpeculativeLoad.cpp b/Source/WebKit/NetworkProcess/cache/NetworkCacheSpeculativeLoad.cpp
+index 047e7571f6..309701a257 100644
+--- a/Source/WebKit/NetworkProcess/cache/NetworkCacheSpeculativeLoad.cpp
++++ b/Source/WebKit/NetworkProcess/cache/NetworkCacheSpeculativeLoad.cpp
+@@ -68,6 +68,9 @@ SpeculativeLoad::SpeculativeLoad(Cache& cache, const GlobalFrameID& globalFrameI
+ 
+     NetworkLoadParameters parameters;
+     parameters.webPageProxyID = globalFrameID.webPageProxyID;
++#if PLATFORM(THYLACINE)
++    parameters.connectionOwner = globalFrameID.connectionOwner;
++#endif
+     parameters.webPageID = globalFrameID.webPageID;
+     parameters.webFrameID = globalFrameID.frameID;
+     parameters.storedCredentialsPolicy = StoredCredentialsPolicy::Use;
+diff --git a/Source/WebKit/NetworkProcess/cache/NetworkCacheSpeculativeLoadManager.cpp b/Source/WebKit/NetworkProcess/cache/NetworkCacheSpeculativeLoadManager.cpp
+index d30a98e75e..87413ecd14 100644
+--- a/Source/WebKit/NetworkProcess/cache/NetworkCacheSpeculativeLoadManager.cpp
++++ b/Source/WebKit/NetworkProcess/cache/NetworkCacheSpeculativeLoadManager.cpp
+@@ -484,6 +484,9 @@ void SpeculativeLoadManager::preconnectForSubresource(const SubresourceInfo& sub
+ 
+     NetworkLoadParameters parameters;
+     parameters.webPageProxyID = frameID.webPageProxyID;
++#if PLATFORM(THYLACINE)
++    parameters.connectionOwner = frameID.connectionOwner;
++#endif
+     parameters.webPageID = frameID.webPageID;
+     parameters.webFrameID = frameID.frameID;
+     parameters.storedCredentialsPolicy = StoredCredentialsPolicy::Use;
+diff --git a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
+index ab98ebf1fe..29de9c9bd7 100644
+--- a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
++++ b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
+@@ -35,6 +35,9 @@
+ #include "AuthenticationManager.h"
+ #include "Download.h"
+ #include "NetworkProcess.h"
++#if PLATFORM(THYLACINE)
++#include "NetworkProcessProxyMessages.h"
++#endif
+ #include "NetworkSessionCurl.h"
+ #include "PrivateRelayed.h"
+ #include "WebErrors.h"
+@@ -66,7 +69,23 @@ NetworkDataTaskCurl::NetworkDataTaskCurl(NetworkSession& session, NetworkDataTas
+     , m_pageID(parameters.webPageID)
+     , m_webPageProxyID(parameters.webPageProxyID)
+     , m_sourceOrigin(parameters.sourceOrigin)
++#if PLATFORM(THYLACINE)
++    , m_connectionOwner(parameters.connectionOwner)
++    , m_connectionNavigation(parameters.connectionNavigation)
++#endif
+ {
++#if PLATFORM(THYLACINE)
++    // A stored background fetch or a registration update can outlive
++    // every page. Charge them together within the shared worker limit.
++    if (parameters.connectionForBackgroundFetch) {
++        m_connectionSender = NetworkProcess::workerConnectionGroup;
++        m_connectionPage = NetworkProcess::workerConnectionGroup;
++    } else if (m_connectionOwner) {
++        m_connectionSender = m_connectionOwner->toUInt64();
++        if (m_webPageProxyID)
++            m_connectionPage = session.networkProcess().connectionPage(*m_connectionOwner, *m_webPageProxyID);
++    }
++#endif
+     auto request = parameters.request;
+     auto url = request.url();
+     if (m_storedCredentialsPolicy == StoredCredentialsPolicy::Use && url.protocolIsInHTTPFamily()) {
+@@ -120,11 +139,48 @@ void NetworkDataTaskCurl::resume()
+         return;
+     }
+ 
++#if PLATFORM(THYLACINE)
++    // Only the browser can recognize its own navigation. A yes belongs
++    // to this task, through redirects and credential retries, never to a
++    // second task with the same numbers. A lost reply grants nothing.
++    if (m_connectionOwner && m_webPageProxyID && m_connectionNavigation && !m_askedForConnection) {
++        m_askedForConnection = true;
++        auto question = Messages::NetworkProcessProxy::TakeUserConnection(*m_webPageProxyID, *m_connectionOwner, *m_connectionNavigation, m_firstRequest.url());
++        protect(m_session->networkProcess().parentProcessConnection())->sendWithAsyncReply(WTF::move(question), [this, protectedThis = Ref { *this }](bool allowed) {
++            if (m_state != State::Running || !m_client || !m_session)
++                return;
++            m_userConnection = allowed;
++            startRequest();
++        });
++        return;
++    }
++    startRequest();
++}
++
++void NetworkDataTaskCurl::connectionNotice()
++{
++    if (m_state == State::Running && m_session && m_client && m_curlRequest && m_curlRequest->isWaitingForConnection())
++        protect(m_session->networkProcess().parentProcessConnection())->send(Messages::NetworkProcessProxy::WaitingForConnection(*m_webPageProxyID, *m_connectionOwner, *m_connectionNavigation), 0);
++}
++
++void NetworkDataTaskCurl::startRequest()
++{
++    m_connectionNotice.stop();
++#endif
+     if (upgradeToHTTPS())
+         return;
+ 
++#if PLATFORM(THYLACINE)
++    if (!m_curlRequest)
++        return;
++    m_curlRequest->setConnectionOwner(m_connectionSender, m_connectionPage, m_userConnection);
++    m_curlRequest->resume();
++    if (m_curlRequest->isWaitingForConnection() && m_connectionOwner && m_webPageProxyID && m_connectionNavigation)
++        m_connectionNotice.startOneShot(500_ms);
++#else
+     if (m_curlRequest)
+         m_curlRequest->resume();
++#endif
+ }
+ 
+ // A page whose host asked for https is not asked for over http first: the way there looks like a redirect of its server. As in libsoup's port
+@@ -177,6 +233,9 @@ void NetworkDataTaskCurl::cancel()
+     if (m_state == State::Canceling || m_state == State::Completed)
+         return;
+ 
++#if PLATFORM(THYLACINE)
++    m_connectionNotice.stop();
++#endif
+     m_state = State::Canceling;
+ 
+     if (m_curlRequest)
+diff --git a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.h b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.h
+index fc876d160f..d248755170 100644
+--- a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.h
++++ b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.h
+@@ -33,6 +33,9 @@
+ #include <WebCore/ProtectionSpace.h>
+ #include <WebCore/ResourceResponse.h>
+ #include <WebCore/ShouldRelaxThirdPartyCookieBlocking.h>
++#if PLATFORM(THYLACINE)
++#include <WebCore/Timer.h>
++#endif
+ #include <wtf/FileHandle.h>
+ #include <wtf/MonotonicTime.h>
+ 
+@@ -108,6 +111,17 @@ private:
+     Markable<WebCore::PageIdentifier> m_pageID;
+     Markable<WebPageProxyIdentifier> m_webPageProxyID;
+     RefPtr<WebCore::SecurityOrigin> m_sourceOrigin;
++#if PLATFORM(THYLACINE)
++    std::optional<WebCore::ProcessIdentifier> m_connectionOwner;
++    std::optional<WebCore::NavigationIdentifier> m_connectionNavigation;
++    bool m_askedForConnection { false };
++    bool m_userConnection { false };
++    uint64_t m_connectionSender { 0 };
++    uint64_t m_connectionPage { 0 };
++    void startRequest();
++    void connectionNotice();
++    WebCore::Timer m_connectionNotice { *this, &NetworkDataTaskCurl::connectionNotice };
++#endif
+ 
+     State m_state { State::Suspended };
+ 
+diff --git a/Source/WebKit/NetworkProcess/curl/WebSocketTaskCurl.cpp b/Source/WebKit/NetworkProcess/curl/WebSocketTaskCurl.cpp
+index 31f1db2203..5c6e25513f 100644
+--- a/Source/WebKit/NetworkProcess/curl/WebSocketTaskCurl.cpp
++++ b/Source/WebKit/NetworkProcess/curl/WebSocketTaskCurl.cpp
+@@ -26,6 +26,9 @@
+ #include "config.h"
+ #include "WebSocketTaskCurl.h"
+ 
++#if PLATFORM(THYLACINE)
++#include "NetworkConnectionToWebProcess.h"
++#endif
+ #include "NetworkProcess.h"
+ #include <wtf/Borrow.h>
+ #include "NetworkSessionCurl.h"
+@@ -50,6 +53,10 @@ WebSocketTask::WebSocketTask(NetworkSocketChannel& channel, WebPageProxyIdentifi
+     , m_webProxyPageID(webProxyPageID)
+     , m_request(request.isolatedCopy())
+     , m_protocol(protocol)
++#if PLATFORM(THYLACINE)
++    , m_connectionOwner(channel.m_connectionToWebProcess->webProcessIdentifier().toUInt64())
++    , m_connectionPage(channel.m_connectionToWebProcess->networkProcess().connectionPage(channel.m_connectionToWebProcess->webProcessIdentifier(), webProxyPageID))
++#endif
+     , m_scheduler(WebCore::CurlContext::singleton().streamScheduler())
+ {
+     // We use topOrigin in case of service worker websocket connections, for which pageID does not link to a real page.
+diff --git a/Source/WebKit/NetworkProcess/curl/WebSocketTaskCurl.h b/Source/WebKit/NetworkProcess/curl/WebSocketTaskCurl.h
+index 47996ff200..46f39af23d 100644
+--- a/Source/WebKit/NetworkProcess/curl/WebSocketTaskCurl.h
++++ b/Source/WebKit/NetworkProcess/curl/WebSocketTaskCurl.h
+@@ -112,6 +112,12 @@ private:
+     String m_protocol;
+     WebCore::SecurityOriginData m_topOrigin;
+ 
++#if PLATFORM(THYLACINE)
++    uint64_t connectionOwner() const final { return m_connectionOwner; }
++    uint64_t connectionPage() const final { return m_connectionPage; }
++    uint64_t m_connectionOwner;
++    uint64_t m_connectionPage;
++#endif
+     WebCore::CurlStreamScheduler& m_scheduler;
+     WebCore::CurlStreamID m_streamID { WebCore::invalidCurlStreamID };
+ 
+diff --git a/Source/WebKit/Shared/API/APIURLRequest.h b/Source/WebKit/Shared/API/APIURLRequest.h
+index b69e42c123..59ffa31a2e 100644
+--- a/Source/WebKit/Shared/API/APIURLRequest.h
++++ b/Source/WebKit/Shared/API/APIURLRequest.h
+@@ -51,6 +51,9 @@ public:
+         WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(LinkSource);
+         std::optional<WebCore::NavigationRequester> requester;
+         std::optional<WebCore::VisitSource> repeat;
++        // The browser's own history and reload retries. A link from a
++        // page must instead carry a press witnessed in the source tab.
++        bool userConnection { true };
+     };
+     void setLinkSource(LinkSource&& source) { m_linkSource = makeUnique<LinkSource>(WTF::move(source)); }
+     const LinkSource* linkSource() const LIFETIME_BOUND { return m_linkSource.get(); }
+diff --git a/Source/WebKit/UIProcess/API/APINavigation.h b/Source/WebKit/UIProcess/API/APINavigation.h
+index 2894bd0850..dfda5ece48 100644
+--- a/Source/WebKit/UIProcess/API/APINavigation.h
++++ b/Source/WebKit/UIProcess/API/APINavigation.h
+@@ -145,6 +145,8 @@ public:
+     // The browser owns a link's request too, but the page supplied the link.
+     const WebKit::Visit& visit() const { return m_visit; }
+     void setVisit(const WebKit::Visit& visit) { m_visit = visit; }
++    void requestUserConnection() { m_userConnection = true; }
++    bool takeUserConnection() { return std::exchange(m_userConnection, false); }
+     void didRedirectVisit(const WTF::URL& url) { m_visit.didRedirect(url); }
+     void setLinkSource(const URLRequest::LinkSource& source) { m_linkSource = makeUnique<URLRequest::LinkSource>(source); }
+     const URLRequest::LinkSource* linkSource() const LIFETIME_BOUND { return m_linkSource.get(); }
+@@ -281,6 +283,7 @@ private:
+     std::optional<WebKit::NavigationActionData> m_lastNavigationAction;
+ #if PLATFORM(THYLACINE)
+     WebKit::Visit m_visit;
++    bool m_userConnection { false };
+     std::unique_ptr<URLRequest::LinkSource> m_linkSource;
+ #endif
+     std::optional<WebKit::FrameInfoData> m_originatingFrameInfo;
+diff --git a/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
+index faf52a4820..f87eb8c079 100644
+--- a/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
++++ b/Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
+@@ -290,6 +290,13 @@ void WKPageSetFormRefusedCallback(WKPageRef page, void (*callback)(const void*),
+     toImpl(page)->setFormRefusedCallback([callback, info] { callback(info); });
+ }
+ 
++void WKPageSetConnectionWaitCallback(WKPageRef page, void (*callback)(const void*), const void* info)
++{
++    if (!callback)
++        return toImpl(page)->setConnectionWaitCallback({ });
++    toImpl(page)->setConnectionWaitCallback([callback, info] { callback(info); });
++}
++
+ bool WKPageAnsweredForm(WKPageRef page)
+ {
+     RefPtr item = toImpl(page)->backForwardList().currentItem();
+@@ -328,6 +335,8 @@ WKURLRequestRef WKNavigationActionCopyRequestForNewTab(WKNavigationActionRef act
+         return nullptr;
+     Ref copy = API::URLRequest::create(*request);
+     API::URLRequest::LinkSource link;
++    RefPtr navigation = toImpl(action)->mainFrameNavigation();
++    link.userConnection = (navigation && navigation->takeUserConnection()) || toImpl(page)->takeConnectionPress();
+     RefPtr source = toImpl(action)->sourceFrame();
+     RefPtr frame = source ? WebFrameProxy::webFrame(source->frameInfoData().frameID) : nullptr;
+     auto& asker = toImpl(action)->data().requester;
+diff --git a/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h b/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h
+index 26f6e94654..ab6e6336ab 100644
+--- a/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h
++++ b/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h
+@@ -84,6 +84,7 @@ WK_EXPORT bool WKPageStandsInTheWay(WKPageRef);
+ WK_EXPORT bool WKPageAnsweredForm(WKPageRef);
+ // The page could not resend a form because it no longer has the files. Clear before destroying the client.
+ WK_EXPORT void WKPageSetFormRefusedCallback(WKPageRef, void (*)(const void*), const void*);
++WK_EXPORT void WKPageSetConnectionWaitCallback(WKPageRef, void (*)(const void*), const void*);
+ WK_EXPORT void WKPageAskForAnswer(WKPageRef);
+ 
+ // Whether it is about the load that this navigation stands for.
+diff --git a/Source/WebKit/UIProcess/Network/NetworkProcessProxy.cpp b/Source/WebKit/UIProcess/Network/NetworkProcessProxy.cpp
+index e46b9176c5..f9a4d27838 100644
+--- a/Source/WebKit/UIProcess/Network/NetworkProcessProxy.cpp
++++ b/Source/WebKit/UIProcess/Network/NetworkProcessProxy.cpp
+@@ -607,6 +607,20 @@ void NetworkProcessProxy::didReceiveAuthenticationChallenge(PAL::SessionID sessi
+     });
+ }
+ 
++#if PLATFORM(THYLACINE)
++void NetworkProcessProxy::takeUserConnection(WebPageProxyIdentifier pageID, WebCore::ProcessIdentifier process, WebCore::NavigationIdentifier navigation, const URL& url, CompletionHandler<void(bool)>&& reply)
++{
++    RefPtr page = WebProcessProxy::webPage(pageID);
++    reply(page && page->takeUserConnection(process, navigation, url));
++}
++
++void NetworkProcessProxy::waitingForConnection(WebPageProxyIdentifier pageID, WebCore::ProcessIdentifier process, WebCore::NavigationIdentifier navigation)
++{
++    if (RefPtr page = WebProcessProxy::webPage(pageID))
++        page->waitingForConnection(process, navigation);
++}
++
++#endif
+ void NetworkProcessProxy::negotiatedLegacyTLS(WebPageProxyIdentifier pageID)
+ {
+     if (RefPtr page = WebProcessProxy::webPage(pageID))
+@@ -2119,11 +2133,20 @@ void NetworkProcessProxy::addAllowedWebPageProxyIdentifier(WebProcessProxy& webP
+         return completionHandler();
+ 
+     ++m_pendingAddAllowedWebPageProxyIdentifierReplies;
+-    sendWithAsyncReply(Messages::NetworkProcess::AddAllowedWebPageProxyIdentifier(webProcessProxy.coreProcessIdentifier(), pageID), [weakThis = WeakPtr { *this }, completionHandler = WTF::move(completionHandler)] mutable {
++    auto didAddPage = [weakThis = WeakPtr { *this }, completionHandler = WTF::move(completionHandler)] mutable {
+         if (RefPtr protectedThis = weakThis)
+             --protectedThis->m_pendingAddAllowedWebPageProxyIdentifierReplies;
+         completionHandler();
+-    });
++    };
++#if PLATFORM(THYLACINE)
++    // The same process can host a worker and a tab. Identify the grant, not the process.
++    if (webProcessProxy.remoteWorkerPageProxyID(RemoteWorkerType::ServiceWorker) == pageID
++        || webProcessProxy.remoteWorkerPageProxyID(RemoteWorkerType::SharedWorker) == pageID) {
++        sendWithAsyncReply(Messages::NetworkProcess::AddAllowedWorkerPage(webProcessProxy.coreProcessIdentifier(), pageID), WTF::move(didAddPage));
++        return;
++    }
++#endif
++    sendWithAsyncReply(Messages::NetworkProcess::AddAllowedWebPageProxyIdentifier(webProcessProxy.coreProcessIdentifier(), pageID), WTF::move(didAddPage));
+ }
+ 
+ void NetworkProcessProxy::authorizeDownloadForWebProcess(WebProcessProxy& webProcessProxy, DownloadID downloadID, CompletionHandler<void()>&& completionHandler)
+diff --git a/Source/WebKit/UIProcess/Network/NetworkProcessProxy.h b/Source/WebKit/UIProcess/Network/NetworkProcessProxy.h
+index fc71813507..476ec732b2 100644
+--- a/Source/WebKit/UIProcess/Network/NetworkProcessProxy.h
++++ b/Source/WebKit/UIProcess/Network/NetworkProcessProxy.h
+@@ -410,6 +410,10 @@ private:
+ 
+     // Message handlers
+     void didReceiveAuthenticationChallenge(PAL::SessionID, WebPageProxyIdentifier, const std::optional<WebCore::SecurityOriginData>&, WebCore::AuthenticationChallenge&&, bool, AuthenticationChallengeIdentifier);
++#if PLATFORM(THYLACINE)
++    void takeUserConnection(WebPageProxyIdentifier, WebCore::ProcessIdentifier, WebCore::NavigationIdentifier, const URL&, CompletionHandler<void(bool)>&&);
++    void waitingForConnection(WebPageProxyIdentifier, WebCore::ProcessIdentifier, WebCore::NavigationIdentifier);
++#endif
+     void negotiatedLegacyTLS(WebPageProxyIdentifier);
+     void didNegotiateModernTLS(WebPageProxyIdentifier, const URL&);
+     void didBlockLoadToKnownTracker(WebPageProxyIdentifier, const URL&);
+diff --git a/Source/WebKit/UIProcess/Network/NetworkProcessProxy.messages.in b/Source/WebKit/UIProcess/Network/NetworkProcessProxy.messages.in
+index 1a2f9e4d60..8e0731399b 100644
+--- a/Source/WebKit/UIProcess/Network/NetworkProcessProxy.messages.in
++++ b/Source/WebKit/UIProcess/Network/NetworkProcessProxy.messages.in
+@@ -27,6 +27,10 @@
+ ]
+ messages -> NetworkProcessProxy WantsDispatchMessage {
+     DidReceiveAuthenticationChallenge(PAL::SessionID sessionID, WebKit::WebPageProxyIdentifier pageID, std::optional<WebCore::SecurityOriginData> topOrigin, WebCore::AuthenticationChallenge challenge, bool negotiatedLegacyTLS, WebKit::AuthenticationChallengeIdentifier challengeID)
++#if PLATFORM(THYLACINE)
++    TakeUserConnection(WebKit::WebPageProxyIdentifier pageID, WebCore::ProcessIdentifier process, WebCore::NavigationIdentifier navigation, URL url) -> (bool allowed)
++    WaitingForConnection(WebKit::WebPageProxyIdentifier pageID, WebCore::ProcessIdentifier process, WebCore::NavigationIdentifier navigation)
++#endif
+     NegotiatedLegacyTLS(WebKit::WebPageProxyIdentifier pageID)
+     DidNegotiateModernTLS(WebKit::WebPageProxyIdentifier pageID, URL url)
+ 
+diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
+index 65beacc382..4412605b2d 100644
+--- a/Source/WebKit/UIProcess/WebPageProxy.cpp
++++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
+@@ -8740,8 +8740,39 @@ void WebPageProxy::willCloseWebPage(WebCore::ProcessIdentifier processID, WebCor
+     m_navigationState->clearNavigationsForPage(processID, pageID, m_awaitedNavigation.get());
+ }
+ 
++// One user input can put one navigation ahead of ordinary work. The
++// activation comes from the actual event sent by the browser. The link
++// type and gesture fields reported by a page are insufficient on their own.
++bool WebPageProxy::takeConnectionPress()
++{
++    auto press = internals().lastActivationTimestamp;
++    if (press <= m_lastConnectionPress || MonotonicTime::now() - press > 5_s)
++        return false;
++    m_lastConnectionPress = press;
++    return true;
++}
++
++bool WebPageProxy::takeUserConnection(WebCore::ProcessIdentifier process, NavigationIdentifier identifier, const URL& url)
++{
++    RefPtr navigation = m_navigationState->navigation(identifier);
++    if (!navigation || navigation->processID() != process || isClosed()
++        || (m_awaitedNavigation && navigation != m_awaitedNavigation)
++        || !equalIgnoringFragmentIdentifier(navigation->currentRequest().url(), url))
++        return false;
++    return navigation->takeUserConnection();
++}
++
++void WebPageProxy::waitingForConnection(WebCore::ProcessIdentifier process, NavigationIdentifier identifier)
++{
++    RefPtr navigation = m_navigationState->navigation(identifier);
++    if (navigation && navigation->processID() == process && !isClosed() && m_connectionWait)
++        m_connectionWait();
++}
++
+ void WebPageProxy::awaitNavigation(API::Navigation& navigation)
+ {
++    if (!navigation.linkSource() || navigation.linkSource()->userConnection)
++        navigation.requestUserConnection();
+     m_awaitedNavigation = &navigation;
+     m_isPageThere = m_isLeaveAsked = false;
+     m_answersWithoutQuestion = 0;
+@@ -10856,6 +10887,10 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+     navigationID = navigation->navigationID();
+ #if PLATFORM(THYLACINE)
+     m_isLeaveAsked |= navigation == m_awaitedNavigation;
++    if (frame.isMainFrame() && !navigation->lastNavigationAction() && navigationActionData.redirectResponse.isNull()
++        && navigationActionData.navigationType == NavigationType::LinkClicked && &legacyMainFrameProcess() == process.ptr()
++        && takeConnectionPress())
++        navigation->requestUserConnection();
+ #endif
+ 
+     // Make sure the provisional page always has the latest navigationID.
+diff --git a/Source/WebKit/UIProcess/WebPageProxy.h b/Source/WebKit/UIProcess/WebPageProxy.h
+index 76b80a8b73..7f90053705 100644
+--- a/Source/WebKit/UIProcess/WebPageProxy.h
++++ b/Source/WebKit/UIProcess/WebPageProxy.h
+@@ -1843,6 +1843,10 @@ public:
+ #if PLATFORM(THYLACINE)
+     // The load that the browser itself began last. Until its page has come its client hears of its end, also when nobody else says a word.
+     void awaitNavigation(API::Navigation&);
++    bool takeConnectionPress();
++    bool takeUserConnection(WebCore::ProcessIdentifier, WebCore::NavigationIdentifier, const URL&);
++    void waitingForConnection(WebCore::ProcessIdentifier, WebCore::NavigationIdentifier);
++    void setConnectionWaitCallback(Function<void()>&& callback) { m_connectionWait = WTF::move(callback); }
+     void willCloseWebPage(WebCore::ProcessIdentifier, WebCore::PageIdentifier);
+     void lookAfterAwaitedNavigation();
+     void tellOfLostNavigation(API::Navigation&, const WebCore::ResourceError&);
+@@ -4414,6 +4418,8 @@ private:
+     // Which files went along with this page's forms, and to which site: the last thousand.
+     Vector<std::pair<String, String>> m_filesOfForms;
+     Function<void()> m_formRefused;
++    Function<void()> m_connectionWait;
++    MonotonicTime m_lastConnectionPress;
+     bool m_looksAfterAwaitedNavigation { false };
+     void decideLeaving(bool mayLeave);
+     CompletionHandler<void(bool)> m_mayLeave;
+-- 
+2.43.0
+

@@ -121,6 +121,10 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
   including the user's tabs, `mostTabsForPages` stops both page openings and background links. The user can open
   the remaining twenty tabs directly if process capacity permits.
 - A user who only looks at the address in the field sees it from its beginning, without a name or a password, and a mark where it is cut (`m_isUntouched`).
+- Patch 0019 reports “Waiting for a connection.” through `WKPageSetConnectionWaitCallback`
+  after a top-level request spends half a second in the queue. A retry restarts the timer.
+  Cancellation stops it. The browser checks that the navigation still belongs
+  to the process before notifying the tab. The tab clears the callback before giving up its page.
 - A notice (`noticeRect`) crosses the upper border of the page. A page cannot cross that border. Both Boosty and the
   page can draw wholly inside the page area. `Window::paintPage` draws the heading and explanation for `Tab::Trouble`
   there. `wordsOf` chooses the browser's words for a load error. Transient notices expire as their condition clears (`TabClient::Until`).

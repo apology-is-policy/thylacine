@@ -245,6 +245,10 @@ silently substitute downloaded bytes for a pinned archive. DOSBox and game
 baking follow the same configured input path as the existing toolchain.
 A download may name a `mirror` beside its `url`. `forage.sh` asks it only when the
 first address fails, and the pinned `sha256` decides about the bytes of either.
+The WebKit sparse checkout applies the whole patch series even for JavaScriptCore alone.
+Patch 0020 needs both `Source/WebCore/Modules/fetch` and `Source/WebCore/Modules/streams`.
+Patch 0022 needs `Source/WebKit/WebProcess/Network` and `Source/WebCore/Modules/websockets`.
+The manifest includes all four so an existing sparse checkout can widen before applying patches.
 
 The display-group `HALCYON_INTERACTION_QUALIFICATION` bool defaults off in all
 presets. Its environment shim is `THYLACINE_INTERACTION_QUALIFICATION`; the

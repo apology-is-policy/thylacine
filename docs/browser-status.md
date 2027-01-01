@@ -849,6 +849,101 @@ covered the store lock, links, bounded batches and the shared startup deadline. 
 cover a fresh HTTP visit, private and second launches, old files and directory links. Browser
 verification remains with Main.
 
+**Connections for navigation (patch 0019, 2027-01-01).** A page could occupy curl's
+whole pool across many hosts. WebSockets ran outside that pool. Both now ask the same
+queue, with per-process and per-page limits and a reserve for a browser-confirmed load.
+Self-review covered page grants surviving teardown, process swaps, redirects, cancellation,
+worker removal and the window callback. The patch series replayed, the pinned IPC generator
+accepted both messages and focused queue checks passed with stand-ins. Main owns the
+`loads-one-*` Linux runs and download regressions. Runtime verification is pending.
+
+**Connection accounting follow-up (0019, 2027-01-01).** Main found that preflights
+shared one anonymous allowance across tabs. Carry the peer into those checks and the other
+loads they accompany. Count remote workers across sites as a single page, with a separate
+sender for background work inside it. Delay the notice by half a second. Self-review covered
+a peer hosting both a tab and a worker, cache attribution, redirects and timer lifetime.
+The series replayed, the IPC generator accepted the worker grant and focused queue checks
+with stand-ins passed. Main has the browser runs including `loads-one-asks` and
+`loads-one-workers`. Those results are pending.
+
+**Connection queue build correction (0019, 2027-01-01).** Round 225 stopped at
+`CurlConnectionQueue::finished()`. The test double accepted `remove(i)`, which WebKit's
+`Vector` lacks. Use `removeAt(i)` before invoking the callback. Clang reproduced the
+error on the full scheduler source with the pinned WebKit headers and accepted the fix.
+All six scheduling checks with the corrected double passed. The 23 patches replayed.
+Rounds 225, 227 and 228 give no runtime evidence for the affected series. Main has the
+rebuild and browser checks.
+
+**Service worker download decision (0020, 2027-01-01).** Main measured 682 MB in
+the worker while a 600 MB save awaited an answer. Defer the reader's first pull and
+send data in pieces of at most one MiB. Keep an existing buffer segmented. Self-review
+covered a fast answer, cancellation, destruction on the worker and stale client identity.
+The patch series replayed. Focused checks with stand-ins covered a single resume, message
+boundaries, 150 and 600 million bytes and a refused send. Main has the browser checks
+`saves-worker-piles` and `saves-worker-large`. The latter also needs Thylacine, where
+the single-message limit applies. Runtime results are pending.
+
+**Opening WebSockets (0021, 2027-01-01).** Main's `sockets-stuck` waited over
+five seconds for another page's socket on round 220. The stream thread was blocked in
+`curl_easy_perform`. Use one multi handle for opens and poll established sockets with them.
+Self-review covered cancellation during setup, failed adds, completion identity, EOF on a
+writable socket and the lifetime required by curl 8.24.0 for `CONNECT_ONLY`. All 21 patches
+replayed. Focused checks with stand-ins and the pinned curl headers passed. The browser
+run and device verification remain with Main.
+The inherited branch checker still looks for `chrootCall`, absent since 2a45a3cd45.
+The same failure reproduced on f2620b4ca. Main's 892b650c4e already checks the replacement
+mount flag. Its checker and self-test passed all 27 comparisons over this series.
+
+**Resuming a worker byte stream (0020, 2027-01-01).** Self-review found that
+`ReadableByteStreamController::fillReadRequestFromQueue` can enter JavaScript on the
+first read. The posted worker task now takes the VM's lock around that read. The worker
+alone takes the continuation, after the IPC queue has released its connection lock.
+The focused checks and 21-patch replay passed. Browser verification remains pending.
+
+**Buffered WebSocket input (0021, 2027-01-01).** Main identified a pause when
+TLS reads ahead and the server then stays silent. The pinned curl requires another read
+after a successful one. With a simulated single readiness event the original loop delivered
+16,384 of 60,000 bytes. Retrying once per turn delivered all 60,000, including when reads
+were capped at 4,000. Self-review and focused checks with stand-ins covered a second active
+stream, a return to waiting on `CURLE_AGAIN`, cancellation, EOF and receive failure. All
+21 patches replayed. Main's `sockets-secure` browser run is pending.
+
+**WebSocket close deadline (0022, 2027-01-01).** Main reproduced a connection
+surviving the departure of its page on round 224. A silent server could hold the tab's
+connection place indefinitely. Give a live page five seconds without write progress
+and five seconds for a reply. On departure, bound the whole wait and shorten it after
+the last write. A peer's close could also lose its reply to immediate teardown. Let
+the echo drain. Self-review covered blocked writes, departure during a script close,
+late callbacks and release of the connection place. All 22 patches replayed. Focused
+C++ checks with stand-ins covered both close orders, partial writes, cancellation,
+failure, timeout and channel removal. Main has the browser checks including
+`sockets-leaves` and `loads-one-left`.
+
+Main's review found two regressions in the first draft. EOF, failure or a timeout
+during the echo could replace a valid server close. A page kept for Back could let
+slow writes renew a script close indefinitely. Keep the peer's code and reason and
+notify the network of departure on caching, with the client still attached. Five
+focused C++ checks with stand-ins failed on the draft and passed after the repair.
+Self-review covered late callbacks, repeat suspension and the pending close event.
+All 22 patches replayed. Browser verification of 0022 is pending.
+
+**Service worker download lifetime (0023, 2027-01-01).** Main reproduced a failed
+17,000-byte save after 15 seconds at the question with no page of the site open.
+Even a whole response could lose its worker to the last-client timer. Keep the
+producing worker while its question or transfer is live. Leave replacement and
+unregistration free to interrupt it. Self-review traced the file queue, failure
+notice and cleanup, including another origin using the same host. Focused C++
+checks with stand-ins covered overlapping files, the last close, idle checks, stale
+connections and a worker restart. All 23 patches replayed. Browser checks for waiting,
+cancellation, release and interruption are pending.
+
+**Open P3 from review of 0023.** A waiting update can replace the worker when
+the last client leaves, even without `skipWaiting`. An unfinished download can then
+break off. The download keeps the worker from idle retirement but does not count
+as a pending event for activation. Whether to delay automatic activation for a
+download remains open. The idle sweep and `terminateWhenPossible` with a live file
+have only been checked with stand-ins.
+
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 
 | Phase | What | Exit |
