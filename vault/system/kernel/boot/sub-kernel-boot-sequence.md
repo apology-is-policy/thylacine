@@ -361,8 +361,11 @@ fatal, inside the init runner.
 
 ## Performance
 
-Boot duration is measured from the counter read taken in the stub and reported as
-a greppable number, along with a work-conservation summary for the boot itself —
+Boot duration is measured from the counter read taken in the stub and reported in
+one line, `boot-time:`, with three figures: until that line, until the banner's first line had gone to the
+UART, and what the boot CPU waited for the serial wire in all (`uart_waited`, [[sub-kernel-uart]]). The
+target of 500 ms in VISION 4.5 is the second one's; until 2026-12-31 the line named it beside the first. What the
+firmware takes before the stub is in none of them. It comes along with a work-conservation summary for the boot itself —
 how much idle time was spent parked while work was queued elsewhere. Both exist
 because a boot-time regression is otherwise invisible until someone notices the
 loop feels slow.
