@@ -258,10 +258,10 @@ index ae947fe280..bd1added1e 100644
      if (auto handle = std::exchange(m_handle, std::nullopt))
 diff --git a/Source/WTF/wtf/thylacine/MemoryAccount.cpp b/Source/WTF/wtf/thylacine/MemoryAccount.cpp
 new file mode 100644
-index 0000000000..2c61f99476
+index 0000000000..3b1ff62e40
 --- /dev/null
 +++ b/Source/WTF/wtf/thylacine/MemoryAccount.cpp
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,156 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -360,22 +360,30 @@ index 0000000000..2c61f99476
 +    return x0;
 +}
 +
-+static std::optional<State> answerOf(long account)
++static std::optional<State> answerOf(long descriptor, uint64_t incarnation)
 +{
 +    Query query;
-+    if (ask(account, queryOperation, query))
++    query.head.incarnation = incarnation;
++    if (auto result = ask(descriptor, queryOperation, query)) {
++        errno = -result;
 +        return std::nullopt;
++    }
 +    return State { query.of[allocated].used, query.of[allocated].limit, query.generation, static_cast<Level>(query.level) };
 +}
 +
 +std::optional<State> state()
 +{
-+    return answerOf(own);
++    return answerOf(own, 0);
 +}
 +
-+std::optional<State> stateOf(const UnixFileDescriptor& descriptor)
++std::optional<State> stateOf(const Account& account)
 +{
-+    return answerOf(descriptor.value());
++    // An empty descriptor has the same value as the self selector.
++    if (!account.descriptor) {
++        errno = EBADF;
++        return std::nullopt;
++    }
++    return answerOf(account.descriptor.value(), account.incarnation);
 +}
 +
 +Account create(uint64_t limit)
@@ -397,12 +405,12 @@ index 0000000000..2c61f99476
 +    return account;
 +}
 +
-+UnixFileDescriptor watch()
++Account watch()
 +{
 +    Head record { .size = sizeof(Head) };
 +    auto descriptor = ask(own, watchOperation, record);
 +    if (descriptor >= 0)
-+        return { static_cast<int>(descriptor), UnixFileDescriptor::Adopt };
++        return { { static_cast<int>(descriptor), UnixFileDescriptor::Adopt }, record.incarnation };
 +    errno = -descriptor;
 +    return { };
 +}
@@ -412,10 +420,10 @@ index 0000000000..2c61f99476
 +#endif // OS(THYLACINE)
 diff --git a/Source/WTF/wtf/thylacine/MemoryAccount.h b/Source/WTF/wtf/thylacine/MemoryAccount.h
 new file mode 100644
-index 0000000000..0d20c8ebeb
+index 0000000000..e95ef550c4
 --- /dev/null
 +++ b/Source/WTF/wtf/thylacine/MemoryAccount.h
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,77 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -473,20 +481,22 @@ index 0000000000..0d20c8ebeb
 +};
 +
 +struct Account {
-+    UnixFileDescriptor control;
++    // A control or a read-only watch. The kernel requires the incarnation
++    // returned with that descriptor on every query through it.
++    UnixFileDescriptor descriptor;
 +    uint64_t incarnation { 0 };
 +};
 +
 +// Of the account that this program is in.
 +WTF_EXPORT_PRIVATE std::optional<State> state();
 +// Of the one that a descriptor controls or watches. It can be polled: there is something to read when the generation is another than at the last answer.
-+WTF_EXPORT_PRIVATE std::optional<State> stateOf(const UnixFileDescriptor&);
++WTF_EXPORT_PRIVATE std::optional<State> stateOf(const Account&);
 +
 +// One below this program's, with a limit in bytes of its own. No control descriptor (errno says why) when there is none.
 +WTF_EXPORT_PRIVATE Account create(uint64_t limit);
 +
 +// Reads the account of this program, and does nothing else.
-+WTF_EXPORT_PRIVATE UnixFileDescriptor watch();
++WTF_EXPORT_PRIVATE Account watch();
 +
 +} // namespace WTF::MemoryAccount
 +
@@ -538,10 +548,10 @@ index 0000000000..9fba85f8d1
 +} // namespace WTF
 diff --git a/Source/WTF/wtf/thylacine/MemoryPressureHandlerThylacine.cpp b/Source/WTF/wtf/thylacine/MemoryPressureHandlerThylacine.cpp
 new file mode 100644
-index 0000000000..f3b04ce6b6
+index 0000000000..c16b94e873
 --- /dev/null
 +++ b/Source/WTF/wtf/thylacine/MemoryPressureHandlerThylacine.cpp
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,137 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -570,6 +580,7 @@ index 0000000000..f3b04ce6b6
 +#include "config.h"
 +#include <wtf/MemoryPressureHandler.h>
 +
++#include <errno.h>
 +#include <poll.h>
 +#include <wtf/MainThread.h>
 +#include <wtf/MemoryFootprint.h>
@@ -583,7 +594,7 @@ index 0000000000..f3b04ce6b6
 +
 +// The kernel tells when little is left of what this process may use, long before the periodic monitor looks again.
 +struct Watch {
-+    UnixFileDescriptor descriptor;
++    MemoryAccount::Account account;
 +    DescriptorMonitor monitor;
 +    // The last level that memory was released for, and when that may be done again though it is no higher.
 +    MemoryAccount::Level answered { MemoryAccount::Level::Normal };
@@ -616,16 +627,18 @@ index 0000000000..f3b04ce6b6
 +    if (m_installed)
 +        return;
 +    auto& watch = theWatch();
-+    watch.descriptor = MemoryAccount::watch();
-+    if (!watch.descriptor) {
++    watch.account = MemoryAccount::watch();
++    if (!watch.account.descriptor) {
 +        WTFLogAlways("Nobody will say when memory runs short: %s", safeStrerror(errno).data());
 +        return;
 +    }
 +    m_installed = true;
-+    watch.monitor.start(watch.descriptor.value(), POLLIN, RunLoop::mainSingleton(), [this](short) {
++    watch.monitor.start(watch.account.descriptor.value(), POLLIN, RunLoop::mainSingleton(), [this](short) {
 +        auto& watch = theWatch();
-+        auto state = MemoryAccount::stateOf(watch.descriptor);
++        auto state = MemoryAccount::stateOf(watch.account);
 +        if (!state) {
++            int error = errno;
++            WTFLogAlways("Could not read this process's memory account (errno %d, %s)", error, safeStrerror(error).data());
 +            uninstall();
 +            return;
 +        }
@@ -653,7 +666,7 @@ index 0000000000..f3b04ce6b6
 +    if (!m_installed)
 +        return;
 +    theWatch().monitor.stop();
-+    theWatch().descriptor = { };
++    theWatch().account = { };
 +    m_installed = false;
 +}
 +
@@ -2988,10 +3001,10 @@ index 0000000000..d5f91b7ee2
 +#endif
 diff --git a/Source/WebKit/UIProcess/API/C/thylacine/WKContextPrivateThylacine.cpp b/Source/WebKit/UIProcess/API/C/thylacine/WKContextPrivateThylacine.cpp
 new file mode 100644
-index 0000000000..68ff7132b9
+index 0000000000..8a1e063042
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/API/C/thylacine/WKContextPrivateThylacine.cpp
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,141 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -3028,6 +3041,7 @@ index 0000000000..68ff7132b9
 +#include <wtf/NeverDestroyed.h>
 +
 +#if OS(THYLACINE)
++#include <errno.h>
 +#include <poll.h>
 +#include <wtf/RunLoop.h>
 +#include <wtf/SafeStrerror.h>
@@ -3041,7 +3055,7 @@ index 0000000000..68ff7132b9
 +    WKContextMemoryIsShortCallback callback { nullptr };
 +    const void* info { nullptr };
 +#if OS(THYLACINE)
-+    UnixFileDescriptor watch;
++    MemoryAccount::Account watch;
 +    DescriptorMonitor monitor;
 +#else
 +    unsigned pretended { 0 };
@@ -3097,19 +3111,22 @@ index 0000000000..68ff7132b9
 +        memory.watch = { };
 +        return;
 +    }
-+    if (memory.watch)
++    if (memory.watch.descriptor)
 +        return;
 +    memory.watch = MemoryAccount::watch();
-+    if (!memory.watch) {
++    if (!memory.watch.descriptor) {
 +        WTFLogAlways("Nobody will say when the user's memory runs short: %s", safeStrerror(errno).data());
 +        return;
 +    }
-+    memory.monitor.start(memory.watch.value(), POLLIN, RunLoop::mainSingleton(), [](short) {
++    memory.monitor.start(memory.watch.descriptor.value(), POLLIN, RunLoop::mainSingleton(), [](short) {
 +        auto& memory = WebKit::memoryOfUser();
 +        // The answer also makes the descriptor quiet until something is new again.
 +        auto state = MemoryAccount::stateOf(memory.watch);
 +        if (!state) {
++            int error = errno;
++            WTFLogAlways("Could not read the user's memory account (errno %d, %s)", error, safeStrerror(error).data());
 +            memory.monitor.stop();
++            memory.watch = { };
 +            return;
 +        }
 +        if (WebKit::isShort(state) && memory.callback)
@@ -4014,7 +4031,7 @@ index be567b89bb..68d6276560 100644
      bool m_wasUserInitiated { true };
      bool m_downloadIsCancelled { false };
 diff --git a/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h b/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h
-index ae33a6b575..d727d09cb0 100644
+index ae33a6b575..5667ea3c01 100644
 --- a/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h
 +++ b/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h
 @@ -43,6 +43,12 @@
@@ -4045,7 +4062,7 @@ index ae33a6b575..d727d09cb0 100644
  #if USE(EXTENSIONKIT)
      const std::optional<ExtensionProcess>& extensionProcess() const LIFETIME_BOUND { return m_process; }
      void setIsRetryingLaunch() { m_isRetryingLaunch = true; }
-@@ -194,6 +208,15 @@ private:
+@@ -194,6 +208,16 @@ private:
      WTF::Win32Handle m_hProcess;
  #endif
  
@@ -4054,6 +4071,7 @@ index ae33a6b575..d727d09cb0 100644
 +    // Destroy the monitor before its borrowed control descriptor.
 +    DescriptorMonitor m_memoryMonitor;
 +    void sampleMemory();
++    bool m_reportedMemoryQueryFailure { false };
 +    bool m_isCritical { false };
 +    std::optional<MonotonicTime> m_leftCriticalAt;
 +#endif
@@ -4062,7 +4080,7 @@ index ae33a6b575..d727d09cb0 100644
      bool m_isLaunching { true };
      ProcessID m_processID { 0 };
 diff --git a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
-index 9f69a71c29..a27e6388eb 100644
+index 9f69a71c29..dfe5015a25 100644
 --- a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 +++ b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 @@ -34,6 +34,9 @@
@@ -4075,7 +4093,7 @@ index 9f69a71c29..a27e6388eb 100644
  #include <signal.h>
  #include <spawn.h>
  #include <stdlib.h>
-@@ -274,6 +277,43 @@ void endEngine()
+@@ -274,6 +277,50 @@ void endEngine()
          emptyTemporaryDirectory();
  }
  
@@ -4093,9 +4111,16 @@ index 9f69a71c29..a27e6388eb 100644
 +    // A control notification can beat IPC close when a dying page gives
 +    // back its memory. Mark the transition once, even after a long spell
 +    // at critical pressure. Later noncritical readings do not extend it.
-+    auto state = MemoryAccount::stateOf(m_memory.control);
-+    if (!state)
++    auto state = MemoryAccount::stateOf(m_memory);
++    if (!state) {
++        // A final sample at IPC close can retry the failed query.
++        if (!m_reportedMemoryQueryFailure) {
++            int error = errno;
++            WTFLogAlways("Could not read the page's memory account (errno %d, %s)", error, safeStrerror(error).data());
++            m_reportedMemoryQueryFailure = true;
++        }
 +        stopMemoryMonitor();
++    }
 +    bool critical = state && state->level == MemoryAccount::Level::Critical && state->isAtItsLimit();
 +    if (m_isCritical && !critical)
 +        m_leftCriticalAt = MonotonicTime::now();
@@ -4108,7 +4133,7 @@ index 9f69a71c29..a27e6388eb 100644
 +#if OS(THYLACINE)
 +    // Read through the poll interval, including when there was no room
 +    // for a monitor. A failed query also ends a critical interval.
-+    if (m_memory.control)
++    if (m_memory.descriptor)
 +        sampleMemory();
 +    return m_isCritical || (m_leftCriticalAt && MonotonicTime::now() - *m_leftCriticalAt < 1_s);
 +#else
@@ -4119,29 +4144,29 @@ index 9f69a71c29..a27e6388eb 100644
  void ProcessLauncher::launchProcess()
  {
      bool isPage = m_launchOptions.processType == ProcessType::Web;
-@@ -350,6 +390,13 @@ void ProcessLauncher::launchProcess()
+@@ -350,6 +397,13 @@ void ProcessLauncher::launchProcess()
      posix_spawnattr_t attributes;
      RELEASE_ASSERT(!posix_spawnattr_init(&attributes));
  #if OS(THYLACINE)
 +    if (isPage && !error) {
 +        m_memory = MemoryAccount::create(memoryForPage() / (m_launchOptions.extraInitializationData.contains<HashTranslatorASCIILiteral>("for-workers"_s) ? WebProcessPool::mostProcessesForWorkers : 1));
-+        if (m_memory.control) {
-+            RELEASE_ASSERT(!posix_spawnattr_setaccount_np(&attributes, m_memory.control.value(), m_memory.incarnation));
++        if (m_memory.descriptor) {
++            RELEASE_ASSERT(!posix_spawnattr_setaccount_np(&attributes, m_memory.descriptor.value(), m_memory.incarnation));
 +        } else
 +            error = errno;
 +    }
      // CAP_CSPRNG_READ (kernel caps.h) lets JSC create its VM and OpenSSL seed its generator through SYS_GETRANDOM.
      static constexpr auto capCSPRNGRead = 1ULL << 2;
      RELEASE_ASSERT(!posix_spawnattr_setcaps_np(&attributes, capCSPRNGRead));
-@@ -367,6 +414,22 @@ void ProcessLauncher::launchProcess()
+@@ -367,6 +421,22 @@ void ProcessLauncher::launchProcess()
          WTFLogAlways("%s (%s) could not be started: %s", role.characters(), path.data(), safeStrerror(error).data());
          child = 0;
      } else {
 +#if OS(THYLACINE)
-+        if (m_memory.control) {
++        if (m_memory.descriptor) {
 +            // Query once on admission and then on each change. The account
 +            // remains available at IPC close even if the loop is full.
-+            bool watching = m_memoryMonitor.tryStart(m_memory.control.value(), POLLIN, RunLoop::mainSingleton(), [weakThis = ThreadSafeWeakPtr<ProcessLauncher> { *this }](short events) {
++            bool watching = m_memoryMonitor.tryStart(m_memory.descriptor.value(), POLLIN, RunLoop::mainSingleton(), [weakThis = ThreadSafeWeakPtr<ProcessLauncher> { *this }](short events) {
 +                RefPtr launcher = weakThis.get();
 +                if (!launcher)
 +                    return;
@@ -4156,7 +4181,7 @@ index 9f69a71c29..a27e6388eb 100644
          showWordsOf(child, role, WTF::move(itsWords.from));
          if (isPage)
              sayWhetherToCompile(child, m_client && m_client->isJITEnabled(), WTF::move(mayCompile.to));
-@@ -384,6 +447,9 @@ void ProcessLauncher::launchProcess()
+@@ -384,6 +454,9 @@ void ProcessLauncher::launchProcess()
  
  void ProcessLauncher::terminateProcess()
  {
@@ -4166,7 +4191,7 @@ index 9f69a71c29..a27e6388eb 100644
      if (m_isLaunching) {
          invalidate();
          return;
-@@ -395,6 +461,9 @@ void ProcessLauncher::terminateProcess()
+@@ -395,6 +468,9 @@ void ProcessLauncher::terminateProcess()
  
  void ProcessLauncher::platformInvalidate()
  {
@@ -8282,6 +8307,138 @@ index ed34a8808c..c91ac74874 100644
      RefPtr<FetchBodySource> m_source;
      bool m_isLoading { false };
      RefPtr<UserGestureToken> m_userGestureToken;
+diff --git a/Source/WebCore/Modules/fetch/FetchResponse.cpp b/Source/WebCore/Modules/fetch/FetchResponse.cpp
+index 0a99994fd0..2914bb74cb 100644
+--- a/Source/WebCore/Modules/fetch/FetchResponse.cpp
++++ b/Source/WebCore/Modules/fetch/FetchResponse.cpp
+@@ -37,6 +37,7 @@
+ #include "HTTPParsers.h"
+ #include "InspectorInstrumentation.h"
+ #include "JSBlob.h"
++#include "JSFetchResponse.h"
+ #include "MIMETypeRegistry.h"
+ #include "Quirks.h"
+ #include "ReadableStreamToSharedBufferSink.h"
+@@ -192,6 +193,9 @@ FetchResponse::FetchResponse(ScriptExecutionContext* context, std::optional<Fetc
+     : FetchBodyOwner(context, WTF::move(body), WTF::move(headers))
+     , m_internalResponse(WTF::move(response))
+ {
++#if PLATFORM(THYLACINE)
++    updateStreamForGC();
++#endif
+ }
+ 
+ ExceptionOr<Ref<FetchResponse>> FetchResponse::clone(JSDOMGlobalObject& globalObject)
+@@ -218,6 +222,11 @@ ExceptionOr<Ref<FetchResponse>> FetchResponse::clone(JSDOMGlobalObject& globalOb
+     Ref headers = FetchHeaders::create(this->headers());
+     auto clone = FetchResponse::create(context.get(), std::nullopt, WTF::move(headers), ResourceResponse { m_internalResponse });
+     clone->cloneBody(globalObject, *this);
++#if PLATFORM(THYLACINE)
++    // A tee replaces the original stream as well.
++    updateStreamForGC();
++    clone->updateStreamForGC();
++#endif
+     clone->m_opaqueLoadIdentifier = m_opaqueLoadIdentifier;
+     clone->m_bodySizeWithPadding = m_bodySizeWithPadding;
+     return clone;
+@@ -500,6 +509,10 @@ void FetchResponse::consumeBodyReceivedByChunk(ConsumeDataByChunkCallback&& call
+     m_isDisturbed = true;
+ 
+     if (hasReadableStreamBody()) {
++#if PLATFORM(THYLACINE)
++        // The body getter can have created a stream since construction.
++        updateStreamForGC();
++#endif
+         protect(m_body->consumer())->extract(*protect(m_body->readableStream()), [callback = WTF::move(callback), weakThis = WeakPtr { *this }](auto&& result) {
+             WTF::switchOn(WTF::move(result), [&](std::nullptr_t) {
+                 callback(nullptr);
+@@ -739,4 +752,37 @@ bool FetchResponse::hasWasmMIMEType() const
+     return MIMETypeRegistry::isSupportedWebAssemblyMIMEType(m_headers->fastGet(HTTPHeaderName::ContentType));
+ }
+ 
++#if PLATFORM(THYLACINE)
++void FetchResponse::updateStreamForGC()
++{
++    // Publish only the stream. The collector cannot inspect a changing
++    // FetchBody, and neither tee() nor the old stream's destructor may
++    // run with the publication lock held.
++    RefPtr<ReadableStream> stream = m_body ? m_body->readableStream() : nullptr;
++    Locker locker { m_streamLock };
++    m_streamForGC.swap(stream);
++}
++
++void FetchResponse::visitBodyInGCThread(JSC::AbstractSlotVisitor& visitor)
++{
++    // A native reader waiting for the save decision has no pending read.
++    // The response must still trace the byte controller's JS algorithms.
++    Locker locker { m_streamLock };
++    if (m_streamForGC)
++        SUPPRESS_UNCOUNTED_ARG m_streamForGC->visitAdditionalChildrenInGCThread(visitor, ReadableStream::VisitTeedChildren::Yes);
++}
++#endif
++
++template<typename Visitor>
++void JSFetchResponse::visitAdditionalChildrenInGCThread(Visitor& visitor)
++{
++#if PLATFORM(THYLACINE)
++    SUPPRESS_UNCOUNTED_ARG wrapped().visitBodyInGCThread(visitor);
++#else
++    UNUSED_PARAM(visitor);
++#endif
++}
++
++DEFINE_VISIT_ADDITIONAL_CHILDREN_IN_GC_THREAD(JSFetchResponse);
++
+ } // namespace WebCore
+diff --git a/Source/WebCore/Modules/fetch/FetchResponse.h b/Source/WebCore/Modules/fetch/FetchResponse.h
+index bfbbe926dd..2e2178001e 100644
+--- a/Source/WebCore/Modules/fetch/FetchResponse.h
++++ b/Source/WebCore/Modules/fetch/FetchResponse.h
+@@ -36,6 +36,9 @@
+ #include <span>
+ #include <wtf/TZoneMalloc.h>
+ #include <wtf/WeakPtr.h>
++#if PLATFORM(THYLACINE)
++#include <wtf/Lock.h>
++#endif
+ 
+ namespace JSC {
+ class CallFrame;
+@@ -105,6 +108,9 @@ public:
+     using ConsumeDataByChunkCallback = Function<void(ExceptionOr<std::span<const uint8_t>*>&&)>;
+     void consumeBodyReceivedByChunk(ConsumeDataByChunkCallback&&);
+     void cancelStream();
++#if PLATFORM(THYLACINE)
++    void visitBodyInGCThread(JSC::AbstractSlotVisitor&);
++#endif
+ 
+     WEBCORE_EXPORT ResourceResponse resourceResponse() const;
+     ResourceResponse::Tainting tainting() const { return m_internalResponse.tainting(); }
+@@ -189,6 +195,12 @@ private:
+     };
+ 
+     Loader* loader() const { return m_loader.get(); }
++#if PLATFORM(THYLACINE)
++
++    void updateStreamForGC();
++    Lock m_streamLock;
++    RefPtr<ReadableStream> m_streamForGC WTF_GUARDED_BY_LOCK(m_streamLock);
++#endif
+ 
+     mutable std::optional<ResourceResponse> m_filteredResponse;
+     ResourceResponse m_internalResponse;
+diff --git a/Source/WebCore/Modules/fetch/FetchResponse.idl b/Source/WebCore/Modules/fetch/FetchResponse.idl
+index 843e780534..423ab5cea0 100644
+--- a/Source/WebCore/Modules/fetch/FetchResponse.idl
++++ b/Source/WebCore/Modules/fetch/FetchResponse.idl
+@@ -42,6 +42,7 @@ dictionary FetchResponseInit {
+     ExportMacro=WEBCORE_EXPORT,
+     Exposed=(Window,Worker),
+     InterfaceName=Response,
++    JSCustomMarkFunction,
+ ] interface FetchResponse {
+     [CallWith=CurrentScriptExecutionContext] constructor(optional BodyInit? body = null, optional FetchResponseInit init = {});
+ 
 diff --git a/Source/WebCore/Modules/streams/ReadableStreamToSharedBufferSink.cpp b/Source/WebCore/Modules/streams/ReadableStreamToSharedBufferSink.cpp
 index e2838225c1..41fff6f2c3 100644
 --- a/Source/WebCore/Modules/streams/ReadableStreamToSharedBufferSink.cpp

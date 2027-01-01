@@ -3592,6 +3592,9 @@ run sockets-blocked "$evil/page?begins,w=new WebSocket('ws://take1.localhost:$po
 slower="begins,w=new%20WebSocket('ws://take1.localhost:$port/~NAME/socket?slower');w.onopen=()=>{w.send(new%20Uint8Array(33554432));w.close(1000);document.title='sent'};w.onclose=e=>document.title+=['',e.code,e.wasClean].join('%20')"
 run sockets-slower-left "$evil/page?${slower/NAME/sockets-slower-left}" < <(echo "title sent"; unsent 10 1; here "bank.localhost:$port/page?here,0"; echo "title here"; unsent 14 0; printf '%s\n' "key 105 0 4" "title sent 1006 false")
 run sockets-slower-shut "http://bank.localhost:$port/page?here,0" < <(echo "title here"; typed "evil.localhost:$port/page?${slower/NAME/sockets-slower-shut}"; echo "title sent"; unsent 10 1; printf '%s\n' "key 17 23 2" "title here"; unsent 14 0)
+# And one that is taken out of its page, a frame, while the page stays.
+run sockets-slower-frame "$evil/page?begins,f=document.body.appendChild(document.createElement('iframe'));w=new%20f.contentWindow.WebSocket('ws://take1.localhost:$port/~sockets-slower-frame/socket?slower');w.onopen=()=>{w.send(new%20Uint8Array(33554432));w.close(1000);document.title='sent'};onclick=()=>{f.remove();document.title='gone'}" \
+    < <(echo "title sent"; unsent 10 1; printf '%s\n' "click 600 300" "title gone"; unsent 14 0)
 # A WebSocket to a server that is there and takes nobody waits, and the one of another page does not wait with it: curl gives up after half a minute, and then that one would come too.
 stuck=127.0.0.1:$(sed -nE 's/^stuck ([0-9]+)$/\1/p' server.out)
 run sockets-stuck "$evil/page?waits,w=new WebSocket('ws://$stuck/')" < <(printf '%s\n' "title waits" "sh curl -s -m 1 'http://$stuck/'; [ \$? = 28 ]"
@@ -3603,23 +3606,22 @@ lines() { # RUN LEAST MOST: waits for that
 }
 whole="bank.localhost:$port/page?here,fetch('/second.html').then(()=>document.title='whole')" # a page that is there when what belongs to it has come too
 for how in page sockets both; do [ $how = page ] && asks=40 || asks=40,$how
-    run loads-one-$how "$evil/~loads-one-$how/takes?$asks" < <(echo "title takes 1"; lines loads-one-$how 24 128; typed "$whole"; printf '%s\n' "title whole" "trouble"); done
-# A page with frames of five websites has as many that ask. While the lines are counted the browser does nothing else, so each frame has begun before.
-run loads-one-frames "$evil/page?frames,n=0;onmessage=()=>document.title='frames '+ ++n;for(i=1;i%3C6;i++)document.body.append(Object.assign(document.createElement('iframe'),{src:%60//site\${i}.localhost:$port/~loads-one-frames/takes?40%60}))" < <(echo "title frames 5"; lines loads-one-frames 24 128; typed "$whole"; printf '%s\n' "title whole" "trouble")
+    run loads-one-$how "$evil/~loads-one-$how/takes?$asks" < <(echo "title takes 1"; lines loads-one-$how 24 32; typed "$whole"; printf '%s\n' "title whole" "trouble"); done
+# A page with frames of five websites has as many that ask, in the one process of their tab, and so they have together what a page has. While the lines are counted the browser does nothing else, so each frame has begun before.
+run loads-one-frames "$evil/page?frames,n=0;onmessage=()=>document.title='frames '+ ++n;for(i=1;i%3C6;i++)document.body.append(Object.assign(document.createElement('iframe'),{src:%60//site\${i}.localhost:$port/~loads-one-frames/takes?40%60}))" < <(echo "title frames 5"; lines loads-one-frames 24 32; typed "$whole"; printf '%s\n' "title whole" "trouble")
 # Many servers are asked for leave before a page of another website may ask them, and the page that its user goes to has such a question of its own.
 run loads-one-asks "$evil/~loads-one-asks/takes?40,asks" < <(echo "title takes 1"; lines loads-one-asks 5 128
     typed "bank.localhost:$port/page?here,fetch('//take41.localhost:$port/shared',{headers:{'x-own':'1'}}).then(()=>document.title='whole')"; printf '%s\n' "title whole" "trouble")
-# Two websites in one tab have all that it may have, and then their user goes to another page there.
-run loads-one-left "$evil/page?frames,n=0;onmessage=()=>document.title='frames '+ ++n;for(i=1;i%3C3;i++)document.body.append(Object.assign(document.createElement('iframe'),{src:%60//site\${i}.localhost:$port/~loads-one-left/takes?40,deaf%60}))" < <(echo "title frames 2"; lines loads-one-left 40 128; here "$whole"; printf '%s\n' "title whole" "trouble")
-# A page that asks for all it can get leaves something for the frame of another website in it.
-run loads-one-within "$evil/page?frames,f=s=>document.body.append(Object.assign(document.createElement('iframe'),{src:s}));onmessage=e=>document.title=e.data;f('//site1.localhost:$port/~loads-one-within/takes?40');onclick=()=>f('//site2.localhost:$port/page?x,parent.postMessage(%22comes%22,%22*%22)')" < <(echo "title asked"; lines loads-one-within 24 48; printf '%s\n' "click 600 300" "title comes")
+# Two websites in one tab have all that its process may have, and then their user goes to another page there.
+run loads-one-left "$evil/page?frames,n=0;onmessage=()=>document.title='frames '+ ++n;for(i=1;i%3C3;i++)document.body.append(Object.assign(document.createElement('iframe'),{src:%60//site\${i}.localhost:$port/~loads-one-left/takes?40,deaf%60}))" < <(echo "title frames 2"; lines loads-one-left 24 32; here "$whole"; printf '%s\n' "title whole" "trouble")
 # Four tabs ask for all they can get, and so nothing is left for ordinary loads: what is typed then comes all the same.
 run loads-all "http://site1.localhost:$port/~loads-all/takes?40" < <(echo "title takes 1"; for i in 2 3 4; do typed "site$i.localhost:$port/~loads-all/takes?40"; echo "title takes $i"; done; lines loads-all 110 120; typed "bank.localhost:$port/page?here,0"; echo "title here")
-# And the workers of five websites ask, which belong to no page.
-run loads-one-workers "$evil/page?frames,n=0;onmessage=()=>document.title='frames '+ ++n;for(i=1;i%3C6;i++)document.body.append(Object.assign(document.createElement('iframe'),{src:%60//site\${i}.localhost:$port/~loads-one-workers/takes?40,worker%60}))" < <(echo "title frames 5"; lines loads-one-workers 24 128; typed "$whole"; printf '%s\n' "title whole" "trouble")
+# And the workers of three websites ask, each website in a tab of its own, for a worker lives in a process of the website whose tab it is. They belong to no page, and all of them together have what a tab has.
+run loads-one-workers "http://site1.localhost:$port/~loads-one-workers/takes?40,worker" < <(echo "title takes 1"; for i in 2 3; do typed "site$i.localhost:$port/~loads-one-workers/takes?40,worker"; echo "title takes $i"; done; lines loads-one-workers 40 48
+    typed "$whole"; printf '%s\n' "title whole" "trouble")
 # So does what its user asks for in the page itself, a press on it and the same page again.
-run loads-one-press "$evil/~loads-one-press/takes?40" < <(echo "title takes 1"; lines loads-one-press 24 128; printf '%s\n' "click 600 300" "title the second page")
-run loads-one-again "$evil/~loads-one-again/takes?40" < <(echo "title takes 1"; lines loads-one-again 24 128; printf '%s\n' "key 63 0 0" "title takes 2"; lines loads-one-again 24 128)
+run loads-one-press "$evil/~loads-one-press/takes?40" < <(echo "title takes 1"; lines loads-one-press 24 32; printf '%s\n' "click 600 300" "title the second page")
+run loads-one-again "$evil/~loads-one-again/takes?40" < <(echo "title takes 1"; lines loads-one-again 24 32; printf '%s\n' "key 63 0 0" "title takes 2"; lines loads-one-again 24 32)
 # A page holds every line to a server that it can have, and the user wants to go to that server.
 run loads-one-server "$evil/~loads-one-server/takes?1" < <(echo "title takes 1"; lines loads-one-server 5 6; typed "take1.localhost:$port/page?here,0"; echo "title here")
 # Curl keeps no list of other servers for a website: it would write one for every connection that ends.
@@ -3872,13 +3874,23 @@ key 28 13 0
 saves made.txt|in ~/downloads
 STEPS
 # The server was asked ahead of the worker and has something else under that name: what lies there is what the worker made.
-# The engine lets the early request go as soon as the worker's file is there, so the file ends only when the question stands.
-run saves-worker-ahead "$evil/makes?17000,17000,ahead" <<STEPS
+run saves-worker-ahead "$evil/makes?17000,17000,ahead" <<'STEPS'
 title makes files
 click 600 300
 asks evil.localhost gives you a file|||made.txt|1|Save/Do not save
 sleep 600
-sh curl -sf '127.0.0.1:$port/now?ahead' > /dev/null
+key 28 13 0
+saves made.txt|in ~/downloads
+sh [ "$(tr -d w < "$HOME/downloads/made.txt" | wc -c)" = 0 ] && [ "$(wc -c < "$HOME/downloads/made.txt")" = 17000 ]
+STEPS
+# The same where the worker does not wait for what the server was asked ahead, and the server still owes it when the question comes.
+run saves-worker-first "$evil/makes?17000,17000,first" <<STEPS
+title makes files
+click 600 300
+asks evil.localhost gives you a file|||made.txt|1|Save/Do not save
+sh curl -sf -m 5 '127.0.0.1:$port/after?ahead' > /dev/null
+sh curl -sf '127.0.0.1:$port/now?first' > /dev/null
+sleep 600
 key 28 13 0
 saves made.txt|in ~/downloads
 sh [ "\$(tr -d w < "\$HOME/downloads/made.txt" | wc -c)" = 0 ] && [ "\$(wc -c < "\$HOME/downloads/made.txt")" = 17000 ]
@@ -4192,15 +4204,16 @@ key 28 13 0
 saves made.txt|in ~/downloads
 STEPS
 # The most that any process of the browser holds now, or has held: under 400 MB.
-holds() { echo "sh all=\$(pgrep -P \$BROWSER -f '^WebKit(Web|Network)Process'); most=0; for p in \$all; do kb=\$(sed -nE 's/^$1:[^0-9]*([0-9]+) kB/\\1/p' /proc/\$p/status); echo \"$1 \$kb \$(tr '\\0' ' ' < /proc/\$p/cmdline | cut -c1-40)\" >&2; [ \"\$kb\" -gt \$most ] && most=\$kb; done; [ \$most -gt 20000 ] && [ \$most -lt 400000 ]"; }
+holds() { echo "sh all=\$(pgrep -P \$BROWSER -f '^WebKit(Web|Network)Process'); most=0; for p in \$all; do kb=\$(sed -nE 's/^$1:[^0-9]*([0-9]+) kB/\\1/p' /proc/\$p/status); echo \"$1 \$kb \$(cut -d ' ' -f 1 /proc/\$p/comm | cut -c1-15) \$p:\$(sed -nE 's/^(Rss[A-Za-z]+):[^0-9]*([0-9]+) kB/ \\1 \\2/p' /proc/\$p/status | tr -d '\\n')\" >&2; [ \"\$kb\" -gt \$most ] && most=\$kb; done; [ \$most -gt 20000 ] && [ \$most -lt 400000 ]"; }
 # A worker that only passes on what it asked its server for is the usual one. While its user thinks, the file waits with the server.
-run saves-worker-passes "$evil/makes?0,0,/heavy?600000000" < <(printf '%s\n' "title makes files" "click 600 300" "asks evil.localhost gives you a file|||heavy.txt|1|Save/Do not save" "sh curl -s -m 15 '127.0.0.1:$port/after?heavy600000000' > /dev/null; true"; holds VmRSS; printf '%s\n' "key 1 27 0" "asks" "title makes files")
+run saves-worker-passes "$evil/makes?0,0,/heavy?600000000" < <(printf '%s\n' "title makes files" "click 600 300" "asks evil.localhost gives you a file|||heavy.txt|1|Save/Do not save" "sh curl -s -m 15 -o /dev/null -w 'the server has given all: %{http_code} after %{time_total} s (000: not yet)\n' '127.0.0.1:$port/after?heavy600000000' >&2; true"; holds VmRSS; printf '%s\n' "key 1 27 0" "asks" "title makes files")
 # A page that asks for much and then takes nothing of it leaves it with the server too: the network's process belongs to all tabs.
-run loads-piles "$evil/page?begins,fetch('/heavy?600000001').then(()=>{document.title='busy';setTimeout(()=>{const end=Date.now()+25000;while(Date.now()%3Cend);},300)})" < <(printf '%s\n' "title busy" "sh curl -s -m 12 '127.0.0.1:$port/after?heavy600000001' > /dev/null; true"; holds VmRSS)
+run loads-piles "$evil/page?begins,fetch('/heavy?600000001').then(()=>{document.title='busy';setTimeout(()=>{const end=Date.now()+25000;while(Date.now()%3Cend);},300)})" < <(printf '%s\n' "title busy" "sh curl -s -m 12 -o /dev/null -w 'the server has given all: %{http_code} after %{time_total} s (000: not yet)\n' '127.0.0.1:$port/after?heavy600000001' >&2; true"; holds VmRSS)
 # Nor does a file pile up on its way to the disk, when its user has said yes.
 run saves-worker-floods "$evil/makes?600000000,600000000,tells:floods" < <(printf '%s\n' "title makes files" "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save" "sleep 600" "key 28 13 0" "saves made.txt|in ~/downloads"; holds VmHWM; echo "sh [ \"\$(stat -c %s \"\$HOME/downloads/made.txt\")\" = 600000000 ] && rm \"\$HOME/downloads/made.txt\"")
 # While its user thinks, a worker goes on with other things and its memory is cleaned: the file that waits is not garbage, whichever kind of stream it comes from.
-for how in plain bytes; do run saves-worker-$how "$evil/makes?5000000,5000000,$how:$how" <<STEPS
+# (rests has the same stream as bytes, and leaves no garbage: where that one alone is red, it was the cleaning.)
+for how in plain bytes rests; do run saves-worker-$how "$evil/makes?5000000,5000000,$how:$how" <<STEPS
 title makes files
 click 600 300
 asks evil.localhost gives you a file|||made.txt|1|Save/Do not save
@@ -5370,13 +5383,13 @@ saved saves-most "f1 1" "f2 1" "f3 1" "f4 1" "f1 (2) 1"
 saved saves-far "far.txt 17000"; saved saves-far-held "far.txt 17000"; saved saves-no-lock "flush.txt 17000"
 saved saves-worker-cross; saved saves-short-worker-middle; saved saves-worker-kept; saved saves-worker-ends; saved saves-worker-asked-ends; saved saves-ninth; saved saves-visits "mine.txt 17000"; saved saves-silence-others "export.txt 17000"
 saved saves-silence-stands "invoice.txt 17000"; saved saves-silence-moves; saved saves-fails-shuts; saved saves-fails-shuts-behind; saved saves-fails-orphan; saved saves-fails-passing; saved saves-cross-list; saved saves-cross-unpainted; saved saves-anew "two.txt 17000"; saved late-data "made.txt 17000"
-saved saves-secure "whole.txt 17000"; saved saves-open "whole.txt 17000"; saved saves-worker-asked; saved saves-worker-asked-left; saved saves-worker-left; saved saves-worker-freed; saved saves-worker-freed-beside; saved saves-worker-freed-asked; saved saves-worker-killed; saved saves-worker-ahead "made.txt 17000"
+saved saves-secure "whole.txt 17000"; saved saves-open "whole.txt 17000"; saved saves-worker-asked; saved saves-worker-asked-left; saved saves-worker-left; saved saves-worker-freed; saved saves-worker-freed-beside; saved saves-worker-freed-asked; saved saves-worker-killed; saved saves-worker-ahead "made.txt 17000"; saved saves-worker-first "made.txt 17000"
 saved saves-fails; saved saves-fails-behind; saved saves-gives-way "mine.txt 17000"; saved saves-eight; saved saves-silence; saved saves-silence-page "mine.txt 17000"; saved saves-shuts-room "late.txt 17000"
 saved saves-goes "left.txt 17000"
 saved saves-waits "other.txt 17000"
 saved saves-lost-closed; saved saves-shuts "mine.txt 17000"; saved saves-shuts-late "late.txt 17000"; saved saves-shuts-alone "own.txt 17000"; saved saves-shuts-load "own.txt 17000"
 saved saves-chunked "whole.txt 17000" "more.txt 17000"; saved saves-chunked-secure "whole.txt 17000"; saved saves-packed "words.txt 17000"; saved saves-worker "made.txt 17000"; saved saves-data "made.txt 17000"
-saved saves-lent "lent.txt 17000"; saved saves-stored "kept.txt 17000"; saved saves-stored-led "kept.txt 17000"; saved saves-short-worker; saved saves-short-made; saved saves-full; saved saves-worker-large "made.txt 150000000"; saved saves-worker-piles; saved saves-worker-passes; saved saves-worker-floods; saved saves-worker-plain "made.txt 5000000"; saved saves-worker-bytes "made.txt 5000000"; saved saves-worker-typed "made.txt 17000"; saved saves-worker-asked-whole "made.txt 17000"; saved saves-no; saved saves-shuts-full
+saved saves-lent "lent.txt 17000"; saved saves-stored "kept.txt 17000"; saved saves-stored-led "kept.txt 17000"; saved saves-short-worker; saved saves-short-made; saved saves-full; saved saves-worker-large "made.txt 150000000"; saved saves-worker-piles; saved saves-worker-passes; saved saves-worker-floods; saved saves-worker-plain "made.txt 5000000"; saved saves-worker-bytes "made.txt 5000000"; saved saves-worker-rests "made.txt 5000000"; saved saves-worker-typed "made.txt 17000"; saved saves-worker-asked-whole "made.txt 17000"; saved saves-no; saved saves-shuts-full
 case " $names " in *" saves-far-ends "*) [ -z "$(ls -A "$ends")" ]; say $? "saves-far-ends: nothing of the copy stays";; esac
 mountpoint -q home-saves-full && sudo -n umount home-saves-full
 saved saves-short; saved saves-late; saved saves-late-far
