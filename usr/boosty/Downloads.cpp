@@ -109,7 +109,7 @@ static bool isCopyName(std::string_view name)
 static bool sameFile(const char* path, const struct stat& file)
 {
     struct stat now;
-    return !lstat(path, &now) && S_ISREG(now.st_mode) && now.st_uid == getuid()
+    return !lstat(path, &now) && S_ISREG(now.st_mode)
         && now.st_dev == file.st_dev && now.st_ino == file.st_ino;
 }
 
@@ -133,7 +133,7 @@ static void clearOldCopies(const CString& directory)
         UnixFileDescriptor file { open(path.c_str(), O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC), UnixFileDescriptor::Adopt };
         struct stat locked;
         if (file && !flock(file.value(), LOCK_EX | LOCK_NB) && !fstat(file.value(), &locked)
-            && locked.st_dev == before.st_dev && locked.st_ino == before.st_ino && sameFile(path.c_str(), locked))
+            && locked.st_uid == getuid() && locked.st_dev == before.st_dev && locked.st_ino == before.st_ino && sameFile(path.c_str(), locked))
             unlink(path.c_str());
     }
 }
@@ -161,7 +161,7 @@ struct Downloads::Copies {
     }
 };
 
-Downloads::Downloads(Function<void()>&& changed)
+Downloads::Downloads(Function<void(uint64_t, bool)>&& changed)
     : m_changed(WTF::move(changed))
     , m_queue(WorkQueue::create("Boosty: files that are complete"_s))
     , m_copies(Box<Copies>::create())
@@ -212,12 +212,13 @@ auto Downloads::find(uint64_t number) const -> File*
     return found == m_files.end() ? nullptr : found->get();
 }
 
-void Downloads::forget(File& gone)
+void Downloads::forget(File& gone, bool lost)
 {
     if (gone.download)
         WKDownloadSetTaker(gone.download.get(), nullptr);
+    auto tab = gone.tab;
     m_files.removeFirstMatching([&](auto& file) { return file.get() == &gone; });
-    m_changed();
+    m_changed(tab, lost);
 }
 
 void Downloads::cancel(File& file)
@@ -229,16 +230,21 @@ void Downloads::cancel(File& file)
     forget(file);
 }
 
-auto Downloads::take(WKDownloadRef download, uint64_t tab, unsigned page, Ask&& ask) -> Taken
+auto Downloads::take(WKDownloadRef download, uint64_t tab, Ask&& ask) -> Taken
 {
     static constexpr size_t mostWaiting = 64;
-    size_t ofThisPage = std::ranges::count_if(m_files, [&](auto& file) { return file->stage == Stage::Asked && file->tab == tab && file->page == page; });
-    if (ofThisPage >= mostOfOnePage || m_files.size() - lines() >= mostWaiting) {
-        // Both callbacks follow DidStart. Without a taker the engine refuses only when the server answers, which may be never.
+    auto waiting = waitingFor(tab);
+    auto ofThisPage = waiting - waitingFromEarlierPages(tab);
+    // Eight open questions can all survive navigation. Never evict
+    // an existing question to take a new request.
+    if (ofThisPage >= mostOfOnePage || waiting >= 2 * mostOfOnePage || m_files.size() - lines() >= mostWaiting) {
+        // Both callbacks follow DidStart. Without a taker the engine refuses only when the server answers.
         WKDownloadEnd(download);
-        return ofThisPage >= mostOfOnePage ? Taken::PageFull : Taken::WindowFull;
+        if (ofThisPage >= mostOfOnePage)
+            return Taken::PageFull;
+        return waiting >= 2 * mostOfOnePage ? Taken::TabFull : Taken::WindowFull;
     }
-    m_files.append(makeUnique<File>(File { *this, ++m_lastNumber, tab, page, download, WTF::move(ask) }));
+    m_files.append(makeUnique<File>(File { *this, ++m_lastNumber, tab, download, WTF::move(ask) }));
     WKDownloadTaker taker { };
     taker.info = m_files.last().get();
     static constexpr auto fileOf = [](const void* info) -> File& {
@@ -253,7 +259,7 @@ auto Downloads::take(WKDownloadRef download, uint64_t tab, unsigned page, Ask&& 
         auto before = wordsFor(file);
         file.written += bytes;
         if (before != wordsFor(file))
-            file.owner.m_changed();
+            file.owner.m_changed(0, false);
     };
     taker.finished = [](WKDownloadRef, WKStringRef path, const void* info) {
         auto& file = fileOf(info);
@@ -274,32 +280,48 @@ size_t Downloads::waitingFor(uint64_t tab) const
     return std::ranges::count_if(m_files, [&](auto& file) { return file->tab == tab && file->stage == Stage::Asked; });
 }
 
-size_t Downloads::awaitingServer(uint64_t tab) const
+size_t Downloads::waitingFromEarlierPages(uint64_t tab) const
 {
-    // A file that already has a question counts in the tab's own queue.
-    return std::ranges::count_if(m_files, [&](auto& file) { return file->tab == tab && file->stage == Stage::Asked && file->ask; });
+    return std::ranges::count_if(m_files, [&](auto& file) { return file->tab == tab && file->stage == Stage::Asked && file->earlierPage; });
 }
 
-bool Downloads::pageChanged(uint64_t tab, std::optional<unsigned> page)
+bool Downloads::keepsAwake(uint64_t tab) const
 {
-    size_t older = 0;
+    auto now = MonotonicTime::now();
+    return std::ranges::any_of(m_files, [&](auto& file) {
+        return file->tab == tab && file->stage == Stage::Asked && file->ask && now - file->requestedAt < 30_s;
+    });
+}
+
+bool Downloads::pageEnded(uint64_t tab)
+{
+    auto group = ++m_lastPage;
     for (auto& file : m_files) {
-        if (file->tab != tab || file->stage != Stage::Asked || (file->page && file->page == page))
-            continue;
-        file->page = std::nullopt;
-        ++older;
+        if (file->tab == tab && file->stage == Stage::Asked && !file->earlierPage)
+            file->earlierPage = group;
     }
-    // A server can keep a place indefinitely. Limit those of earlier pages together, with
-    // no reliance on a report of a click. At most four questions can already be in the tab.
+
+    // Only unanswered servers can give way. Count all the places each
+    // page holds. On a tie take the page that left first, then its first
+    // eligible file in request order. Recount after each cancellation.
     bool displaced = false;
-    while (older > mostOfOnePage) {
-        auto first = m_files.findIf([&](auto& file) {
-            return file->tab == tab && file->stage == Stage::Asked && !file->page && file->ask;
-        });
-        if (first == notFound)
+    while (waitingFromEarlierPages(tab) > mostOfOnePage) {
+        File* victim = nullptr;
+        size_t most = 0;
+        for (auto& file : m_files) {
+            if (file->tab != tab || file->stage != Stage::Asked || !file->earlierPage || !file->ask)
+                continue;
+            size_t count = std::ranges::count_if(m_files, [&](auto& other) {
+                return other->tab == tab && other->stage == Stage::Asked && other->earlierPage == file->earlierPage;
+            });
+            if (!victim || count > most || (count == most && file->earlierPage < victim->earlierPage)) {
+                victim = file.get();
+                most = count;
+            }
+        }
+        if (!victim)
             break;
-        cancel(*m_files[first]);
-        --older;
+        cancel(*victim);
         displaced = true;
     }
     return displaced;
@@ -309,8 +331,8 @@ void Downloads::moveWaiting(uint64_t from, uint64_t to)
 {
     for (auto& file : m_files) {
         if (file->tab == from && file->stage == Stage::Asked) {
+            ASSERT(file->earlierPage);
             file->tab = to;
-            file->page = std::nullopt;
         }
     }
 }
@@ -330,7 +352,7 @@ void Downloads::isLost(File& file, bool isUsersWish)
     bool wasAskedAbout = !file.ask;
     file.ask = nullptr;
     if (!wasAskedAbout && !isUsersWish)
-        return forget(file);
+        return forget(file, true);
     auto download = std::exchange(file.download, nullptr);
     if (!wasAskedAbout) {
         URL url { toString(adoptWK(WKURLRequestCopyURL(adoptWK(WKDownloadCopyRequest(download.get())).get())), longestShown) };
@@ -343,7 +365,7 @@ void Downloads::isLost(File& file, bool isUsersWish)
     if (file.stage == Stage::Asked)
         makeRoom();
     file.stage = Stage::Lost;
-    m_changed();
+    m_changed(file.tab, false);
 }
 
 void Downloads::comes(File& file, const String& address, const String& name, int64_t length)
@@ -354,7 +376,7 @@ void Downloads::comes(File& file, const String& address, const String& name, int
     if (length >= 0)
         file.length = length;
     file.name = fileNameFor(name);
-    ask(file.tab, file.page.has_value(), address, { file.length ? makeString(" gives you a file of "_s, sizeFor(*file.length)) : " gives you a file"_str, { }, { }, { { "Save as"_s, file.name, false } }, "Save"_s, "Do not save"_s,
+    ask(file.tab, !file.earlierPage, address, { file.length ? makeString(" gives you a file of "_s, sizeFor(*file.length)) : " gives you a file"_str, { }, { }, { { "Save as"_s, file.name, false } }, "Save"_s, "Do not save"_s,
         false, [this, number = file.number](Answer&& answer) { answered(number, WTF::move(answer)); } });
 }
 
@@ -368,9 +390,10 @@ void Downloads::answered(uint64_t number, Answer&& answer)
     makeRoom();
     file->name = fileNameFor(answer.fields[0]);
     file->stage = file->download ? Stage::Comes : Stage::Lost;
+    auto tab = file->tab;
     if (file->download)
         WKDownloadTake(file->download.get(), true);
-    m_changed();
+    m_changed(tab, false);
 }
 
 // For one more line: what is over goes first, the oldest before the others.
@@ -388,7 +411,7 @@ void Downloads::isComplete(File& file, const String& path)
 {
     file.stage = Stage::Moves;
     WKDownloadSetTaker(std::exchange(file.download, nullptr).get(), nullptr);
-    m_changed();
+    m_changed(0, false);
     m_queue->dispatch([copies = m_copies, weak = WeakPtr { *this }, number = file.number, path = path.isolatedCopy(), name = file.name.isolatedCopy(), length = file.length.value_or(file.written)]() mutable {
         auto moved = move(path, name, length, *copies);
         if (!moved.trouble.isNull())
@@ -400,7 +423,7 @@ void Downloads::isComplete(File& file, const String& path)
             file->stage = trouble.isNull() ? Stage::Here : Stage::Lost;
             file->name = name;
             file->trouble = trouble;
-            weak->m_changed();
+            weak->m_changed(0, false);
         });
     });
 }
@@ -518,17 +541,19 @@ auto Downloads::move(const String& path, const String& name, uint64_t length, Co
                 guard = UnixFileDescriptor { open(path.data(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), UnixFileDescriptor::Adopt };
                 if (!guard)
                     return { name, sentence(errno) };
-                // This exclusive create succeeded. On a server that refuses
-                // locks, later cleanup cannot acquire one either.
                 if (fstat(guard.value(), &is)) {
                     int error = errno;
                     unlink(path.data());
                     return { name, sentence(error) };
                 }
-                if (flock(guard.value(), LOCK_EX | LOCK_NB)) {
+                // A server without locks cannot give the sweep a lock either.
+                // Only a competing lock stops the copy. Never remove another
+                // file if the freshly created name has since changed hands.
+                if (flock(guard.value(), LOCK_EX | LOCK_NB) && (errno == EWOULDBLOCK || errno == EAGAIN)) {
                     int error = errno;
-                    unlink(path.data());
-                    if (!attempt && (error == EWOULDBLOCK || error == EAGAIN))
+                    if (sameFile(path.data(), is))
+                        unlink(path.data());
+                    if (!attempt)
                         continue;
                     return { name, sentence(error) };
                 }
@@ -668,7 +693,7 @@ uint64_t Downloads::fileAt(const IntPoint& point) const
     return 0;
 }
 
-void Downloads::wasShown()
+void Downloads::wasShown(const IntRect& box, const IntRect& finder, const IntRect& notice, const IntRect& menu)
 {
     auto files = shown();
     Vector<PaintedSign> signs;
@@ -678,6 +703,8 @@ void Downloads::wasShown()
             continue;
         auto number = files[row]->number;
         auto rect = signRect(row);
+        if (rect.intersects(box) || rect.intersects(finder) || rect.intersects(notice) || rect.intersects(menu))
+            continue;
         auto before = m_signs.findIf([&](auto& sign) { return sign.number == number && sign.rect == rect; });
         signs.append({ number, rect, before == notFound ? now : m_signs[before].since });
     }

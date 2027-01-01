@@ -38,7 +38,8 @@ struct Question {
     WeakPtr<Chooser> files { };
     bool isOfPage { false }; // the page asks, and can be told that it asks too much
     bool outlivesPage { false }; // it is about something that does not go with the page
-    void pageEnded() { isOfPage = false; maySilence = false; }
+    bool isEarlierFile() const { return outlivesPage && !isOfPage; }
+    void pageEnded(bool maySilenceFiles) { isOfPage = false; maySilence = maySilenceFiles; }
 };
 
 class Sheet {
@@ -71,7 +72,14 @@ public:
     bool takesClicks(MonotonicTime when = MonotonicTime::now()) const;
     const Question& question() const { return m_question; }
     bool silencesPage() const { return m_question.isOfPage && m_answer && m_answer->isLast; }
-    void pageEnded() { m_question.pageEnded(); m_layout = std::nullopt; }
+    bool silencesEarlierFiles() const { return m_question.isEarlierFile() && m_answer && m_answer->isLast; }
+    void pageEnded(bool maySilenceFiles)
+    {
+        if (m_question.maySilence != maySilenceFiles)
+            awaitPaint();
+        m_question.pageEnded(maySilenceFiles);
+        m_layout = std::nullopt;
+    }
     Question takeFileQuestion();
 
     // For a test, empty before the user has seen it: "WHO|THE PAGE'S LINES, a slash between two|THE WARNING|FIELDS, a comma between two, a secret one as its length|the field that is written in,

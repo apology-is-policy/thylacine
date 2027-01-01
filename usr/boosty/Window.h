@@ -75,9 +75,9 @@ private:
     void openBehind(Tab& opener, WKURLRequestRef) final;
     void tabAsksToClose(Tab&) final;
     void fileComes(Tab&, WKDownloadRef) final;
-    void pageChanged(Tab&) final;
-    bool awaitsFile(uint64_t tab) const final { return m_files.awaitingServer(tab); }
-    void filesChanged();
+    void pageEnded(Tab&) final;
+    bool awaitsFile(uint64_t tab) const final { return m_files.keepsAwake(tab); }
+    void filesChanged(uint64_t tab, bool lost);
     void tell(Tab&, const String&, Until = Until::UserActs) final;
 
     Tab* current() const { return m_current < m_tabs.size() ? m_tabs[m_current].get() : nullptr; }
@@ -217,7 +217,7 @@ private:
     // For what may answer when the window is no more.
     const Box<Window*> m_self { Box<Window*>::create(this) };
     // A file outlives the tab that it came with.
-    Downloads m_files { [this] { filesChanged(); } };
+    Downloads m_files { [this](uint64_t tab, bool lost) { filesChanged(tab, lost); } };
     // The user has heard that a file is on its way still, and that it ends with the window.
     bool m_isToldOfFiles { false };
     Vector<std::unique_ptr<Tab>> m_tabs;

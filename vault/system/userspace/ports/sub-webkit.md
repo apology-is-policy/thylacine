@@ -504,7 +504,9 @@ that had fired and outlived the next one would end the process, `jsc` too.
 A loop takes 63 monitors at most (`maxDescriptorSources`), which with the wake pipe is a `poll()` of 64
 entries. The kernel takes more, but keeps only 64 without asking for memory, and the loop has no answer to
 `ENOMEM`: it would spin and call nobody. A connection's own loop has two. `tools/check-webkit-numbers.py`
-compares the number with `POLL_FEW_NFDS`.
+compares the number with `POLL_FEW_NFDS`. For the optional account monitors, patch 0015 adds
+`DescriptorMonitor::tryStart`. On the loop thread it declines when fewer than 16 of the 63 slots
+are free or the wake pipe cannot be opened. Mandatory sources still use `start` with its assertion.
 
 **WebKit's messages over hyphae (B-4, patch 0008, seventeen files).**
 `ConnectionThylacine.cpp` stands where `ConnectionUnix.cpp` stands elsewhere.
@@ -993,6 +995,8 @@ under `thylacine/`.
   `LocalFrameView::checkAndDispatchDidReachVisuallyNonEmptyState` to apply the usual visibility and resource rules.
   Only the existing transition callback releases the page for display. `shows-stuck` checks both colour and typing.
 - *Connections across tabs* (patch 0015). The curl scheduler defaults to 128 connections in all and six per host so 64 pending downloads can share the network process with page loads. Netd has 256 conversation slots for the machine. The existing `WEBKIT_CURL_*` overrides still apply.
+  If `curl_multi_poll` fails, the scheduler waits 50 ms before driving curl again. A large poll can
+  be refused under memory pressure. The global limit does not give each page a separate allowance.
 - *Files and the network's process.* `NetworkConnectionToWebProcess::namesOnlyAllowedFiles` looks at the address of a request and at every file in its
   body: a `file:` address is never allowed, a file only when the browser passed it with the connection (`pathsForNetworkProcess`: what the user chose).
   `NetworkResourceLoader::startNetworkLoad` lets a load fail; a ping, a download and a load that becomes one are a `MESSAGE_CHECK`, which ends the process.
@@ -1021,14 +1025,18 @@ under `thylacine/`.
   the user's programs may use together, whichever is less; without an account no page's process starts. `memoryFootprint()` is what that account has used, and `computeAvailableMemory()` its limit, so that WebKit's caches and the collector take their size from it.
   `MemoryPressureHandler` gives back what it can at half and at three quarters of the limit (its own look, every 30 s) and whenever the kernel says that less than an eighth or a thirty-second is left (`MemoryAccount::watch`, a descriptor in the run loop); it rests at least 5 s,
   and twenty times as long as the work took. A page's process that is still at its own limit after that ends itself.
-  The launcher samples its account at launch and on control descriptor readiness on the main loop.
-  A query acknowledges the change. The monitor borrows
-  the descriptor, takes a weak reference to the launcher and stops before the descriptor closes.
-  `ProcessLauncher::wasShortOfMemory` reports `ExceededMemoryLimit` for a crash during critical
-  pressure or less than a second after the observed transition out of it. Later noncritical readings
-  do not restart that second. The kernel can report memory release before IPC closes. This is a
-  diagnosis from timing. An unrelated crash in that second can be misclassified and an unobserved
-  transition can be missed. ACCOUNT_QUERY exposes one generation for changes in pressure, limits and refusals.
+  When admitted, the launcher samples the page's account at launch and on control descriptor
+  readiness. The monitor borrows the descriptor and takes a weak reference to the launcher. It stops
+  on process shutdown, termination or invalidation, even when the page retains its launcher.
+  A crash always gets a final query, including when there was no slot. Each query acknowledges the change.
+  A critical level counts only while this account itself has less than one thirty-second of its limit
+  left (`MemoryAccount::State::isAtItsLimit`, shared with the page's pressure handler). Pressure in a
+  parent account alone says nothing about a particular page.
+  `ProcessLauncher::wasShortOfMemory` reports `ExceededMemoryLimit` for a crash during that shortage
+  or less than a second after the observed transition out of it. A failed query ends a critical interval.
+  Later noncritical readings do not restart that second. The kernel can report memory release before
+  IPC closes. An unrelated crash in that second can be misclassified and an unobserved transition
+  can be missed. ACCOUNT_QUERY exposes one generation for changes in pressure, limits and refusals.
   A separate refusal count would distinguish a refusal from a pressure cycle. Limits for the other three memory classes
   await measurements on the device. An undo list holds 1000 steps. Whoever makes an account below its own can be read by no debugger from then on.
 - *A test counts what the browser keeps* (patch 0016, `WKPageCountRetained`). On request the UI thread walks the page's list, then its outstanding loads, with one set of object
@@ -1052,6 +1060,11 @@ under `thylacine/`.
   template and selection subtrees. A removed HTML block wrapper such as a form, legend, summary or
   dialog becomes a fresh div with no attributes. This preserves the line break between its contents
   and the next words. Unwrap other elements such as labels in place, keeping their contents in order.
+  A nested heading becomes a bare div. A `big` wrapper loses its tags. The two exact class values
+  `Apple-interchange-newline` on br and `Apple-converted-space` on span let the editor recognize its
+  paragraph and space marks. No other class survives. Before and after layout, font size must be an
+  absolute size keyword or an absolute length at most 72 CSS pixels. Vertical alignment takes keywords
+  only. This prevents relative sizes from multiplying inside a line of fixed height.
   Only anchors can have href and only images can have src or srcset.
   Check every picture candidate. Keep web, mail and phone links and image data for pictures.
   Reparse the visual serializer's output in the staging document. Keep only parsed text, colour,
@@ -1067,7 +1080,15 @@ under `thylacine/`.
   but before adding validation headers. A 304 may leave a finished network load without a response handler.
   Check for a waiting cache entry after the worker path and before transferring a live load.
   A worker's current request supplies the address even after a redirect. The worker cannot choose the saved byte count.
-  Curl accepts connection close as an end marker only for HTTP/1.0 or HTTP/1.1 without length or transfer coding.
+  Only a response taken from the navigation preload uses its bytes. Cancel any unused preload before
+  converting the worker's own stream. If the worker vanishes, its download fails on the file queue
+  behind any earlier completion. A worker that still knows only the fetch can close while the browser
+  asks for a destination. The network process forwards that close to the registered download too.
+  Detach the receiver immediately so a late answer cannot open a new file. User cancellation is silent.
+  Curl excuses a missing TLS shutdown only on HTTPS with HTTP/1.0 or HTTP/1.1, no length or transfer
+  coding and matching successful socket error queries at the end of the headers and at completion.
+  A previous connection attempt can leave a nonzero error. Replace the baseline on each response.
+  A changed error fails the transfer. Repetition of the same error number is indistinguishable.
   Curl, Blob, data URL and service worker downloads use `FileHandle::writeAll` and `closeChecked` before reporting completion.
   A short write continues with the remaining bytes. The first file error survives cleanup. The worker passes its
   error number back to the main loop, where the request lives. The browser checks the unencoded length when supplied

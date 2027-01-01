@@ -761,6 +761,22 @@ wrapper becomes a fresh div containing its children in order, without attributes
 still unwrap in place. Self-review covered nested wrappers, discarded subtrees and failed insertion.
 Host checks and series replay here. Main owns the real DOM and browser runs.
 
+**Process monitors, downloads, keys and paste (T23 and T22, 2027-01-01).** A monitor held by
+a page after process exit could exhaust the loop. Monitors now stop on shutdown and yield scarce
+slots. A final account query and the page's own usage qualify the memory diagnosis. A lost worker
+could leave a download open or a preload could supply the wrong file. Worker loss now reports one
+failure and the response selects the body. Curl distinguishes resets from TLS close and pauses
+after a failed poll. Pasted paragraphs retain the editor's two marks and font scaling is bounded.
+
+A held key could write after Control went up without protecting the tab from sleep. Each press and
+repeat now counts by its own modifiers. A paste that will not fit alongside unselected text gives
+a notice. Lockless servers and remapped owners no longer prevent a copy. Earlier file questions
+share neither silence nor capacity with ordinary page questions. Server waits are bounded by page,
+with a 30-second sleep exemption. The last background file notice survives, data URLs have no site
+and a covered download cross must be shown anew. Self-review covered wait transfers, reentrant answers,
+cancellation, visibility and copy identity. Local checks use the patch series, focused C++ stand-ins
+and build inputs. Main owns integration, browser and device tests.
+
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 
 | Phase | What | Exit |
