@@ -1,0 +1,40 @@
+# THROWAWAY: not to land.
+name: someruns
+on:
+  push:
+    branches: ['try/often1']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  some:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .t
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-program
+          run-id: 53133289004
+          github-token: ${{ github.token }}
+          path: prog
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-program
+          run-id: 53141179843
+          github-token: ${{ github.token }}
+          path: planted
+      - name: what it needs
+        run: |
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update -qq && sudo apt-get install -y -qq libgles2 libegl1 libharfbuzz-icu0 libssl-dev zlib1g-dev fonts-dejavu-core fonts-liberation > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          cd "$RUNNER_TEMP"; curl -sSfLO https://curl.se/download/curl-8.24.0.tar.xz; echo "fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174  curl-8.24.0.tar.xz" | sha256sum -c; tar xf curl-8.24.0.tar.xz
+          { cmake -S curl-8.24.0 -B b -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBUILD_CURL_EXE=OFF -DBUILD_TESTING=OFF -DBUILD_LIBCURL_DOCS=OFF -DBUILD_MISC_DOCS=OFF -DENABLE_CURL_MANUAL=OFF -DCURL_USE_OPENSSL=ON -DHTTP_ONLY=ON -DUSE_NGHTTP2=OFF -DUSE_LIBIDN2=OFF -DCURL_USE_LIBPSL=OFF -DCURL_USE_LIBSSH2=OFF -DCURL_BROTLI=OFF -DCURL_ZSTD=OFF -DCURL_LIBCURL_VERSIONED_SYMBOLS=ON -DCURL_LIBCURL_VERSIONED_SYMBOLS_PREFIX=OPENSSL_ && cmake --build b -j4; } > curl.out 2>&1 || { tail -n 20 curl.out; exit 1; }
+          echo "BOOSTY_CURL=$(realpath b/lib/libcurl.so.4)" >> "$GITHUB_ENV"; cd "$GITHUB_WORKSPACE"
+          for d in prog planted; do [ -s $d/boosty.zst ] || continue; zstd -q -d $d/boosty.zst -o $d/boosty; chmod +x $d/boosty; ln -s boosty $d/pagepaint; cp -r .t/* $d/; ldd $d/boosty | grep 'not found' && exit 1; done; true
+      - name: in turn
+        run: |
+          once() { p=$1 n=$2; cd $p; ONLY="loads-served-short" bash windowtest.sh "$PWD/boosty" "$PWD/pagepaint" d-$n > o-$n 2>&1 || true; if grep -q '^WINDOW RED' o-$n; then echo "SOME $p try $n: RED $(grep -hE 'waited|wrong' o-$n | head -n 2 | tr '\n' ';' | cut -c1-220)"; tail -n 12 d-$n/*.err | grep -v Fontconfig | cut -c1-200 | sed 's/^/SAYS /'; else echo "SOME $p try $n: ok"; fi; }; export -f once
+          for round in 1 2 3 4 5 6 7 8 9 10; do for p in prog planted; do for k in 1 2 3 4; do echo "$p $round-$k"; done; done; done | xargs -P 4 -L 1 bash -c 'once $0 $1'
