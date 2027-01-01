@@ -23,6 +23,18 @@ needed the operator.
 
 ---
 
+## 2027-01-01 -- main: a ring that was handed over twice
+
+**A crash in another branch's round.** A GitHub round of a follow-up branch was green on four CPUs, and on one the kernel died: a translation fault at 0x618 in `loom.private_native_stages`. The branch's `loom.c` differed from main's in comments alone, so the defect was main's, and the branch waited.
+
+**What it was.** A private ring's executor holds no reference to the ring. Its visit took one, also from zero when the last had gone just before, and dropped it again. Each fall to zero queues the ring for its end, so the ring was queued twice and read after it was freed. Every register of the dump fits that. The executor takes a reference only while there is one now, and a reference taken from zero stops the kernel.
+
+**Two wrong turns.** The first form of the test dropped the last reference before the executor had looked at the ring at all, so its own premise was red; it waits until the executor is held now. And the first account had the right root with the wrong order: the review read from the registers that the executor's hand-over had come first, and that the last holder queued the ring after it was freed. The test makes both orders, and each kills the kernel without the cure.
+
+**A red of the landing's own.** The host gate of the tree that was to land had one red in 634 legs: `kick-no-chain` of `test-loom-threads`, a fault that no seed of 24 saw. Alone every seed saw it, on main and on this tree. Under eight busy loops none of six did: the state it needs is room made by other threads between two steps of one ENTER, and on a busy machine they do not run in that moment. A shape made for it on 12-27 had left the moment to chance. Now the test makes the state itself and holds the ENTER at a hook that the kernel has there, and nine of nine seeds see it under that load. On the way a first cure was worse than the old test, and a second one saw nothing at all, because the kernel files every op behind a held one with it: the states were counted then instead of thought about.
+
+**What it covers.** In the normal image only the kernel's own tests make private rings, so no program could reach this. On the Mac, in the tree that adds the confined browser engine and its small kernel change, the whole boot has 3600 of 3604 checks and 4 skipped, and all 634 legs of the host gate pass.
+
 ## 2026-12-31 -- leda: the long read of the card that never was one
 
 **What was looked for.** The design asks for a check of every deadline at the card's slowest clock before a start may write (BOARD-STORAGE-DESIGN 11). For that one has to know how much of the card a whole start reads. Nobody had counted.
