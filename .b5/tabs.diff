@@ -8638,7 +8638,7 @@ index 5a3032c6ca..b58fdf2166 100644
 2.43.0
 
 diff --git a/Source/WebCore/platform/network/curl/CurlStream.cpp b/Source/WebCore/platform/network/curl/CurlStream.cpp
-index e7708fd8bf..0016a6ac1b 100644
+index e7708fd8bf..dbd2da3cb3 100644
 --- a/Source/WebCore/platform/network/curl/CurlStream.cpp
 +++ b/Source/WebCore/platform/network/curl/CurlStream.cpp
 @@ -53,6 +53,13 @@ CurlStream::CurlStream(CurlStreamScheduler& scheduler, CurlStreamID streamID, UR
@@ -8730,7 +8730,7 @@ index e7708fd8bf..0016a6ac1b 100644
 +void CurlStream::tryToTransfer(short events)
 +{
 +    ASSERT(!isMainThread());
-+    if (events & (CURL_WAIT_POLLIN | CURL_WAIT_POLLPRI))
++    if (m_readAgain || (events & (CURL_WAIT_POLLIN | CURL_WAIT_POLLPRI)))
 +        tryToReceive();
 +    if (events & CURL_WAIT_POLLOUT)
 +        tryToSend();
@@ -8747,11 +8747,23 @@ index e7708fd8bf..0016a6ac1b 100644
  
  void CurlStream::tryToReceive()
  {
+@@ -140,6 +209,11 @@ void CurlStream::tryToReceive()
+     size_t bytesReceived = 0;
+ 
+     auto errorCode = m_curlHandle->receive(receiveBuffer.mutableSpan().data(), kReceiveBufferSize, bytesReceived);
++#if PLATFORM(THYLACINE)
++    // A short read can still leave data inside curl or TLS. Try another
++    // read next turn. Only CURLE_AGAIN lets a live stream wait for input.
++    m_readAgain = errorCode == CURLE_OK && bytesReceived;
++#endif
+     if (errorCode != CURLE_OK) {
+         if (errorCode != CURLE_AGAIN)
+             notifyFailure(errorCode);
 diff --git a/Source/WebCore/platform/network/curl/CurlStream.h b/Source/WebCore/platform/network/curl/CurlStream.h
-index 7a0714c846..f7172c7e09 100644
+index 7a0714c846..86b888edf1 100644
 --- a/Source/WebCore/platform/network/curl/CurlStream.h
 +++ b/Source/WebCore/platform/network/curl/CurlStream.h
-@@ -74,8 +74,15 @@ public:
+@@ -74,8 +74,16 @@ public:
  
      void send(UniqueArray<uint8_t>&&, size_t);
  
@@ -8759,6 +8771,7 @@ index 7a0714c846..f7172c7e09 100644
 +    bool completeConnection(CURL*, CURLcode);
 +    void abortConnection();
 +    std::optional<curl_waitfd> pollDescriptor();
++    bool shouldReadAgain() const { return m_readAgain; }
 +    void tryToTransfer(short);
 +#else
      void appendMonitoringFd(fd_set&, fd_set&, fd_set&, int&);
@@ -8767,22 +8780,23 @@ index 7a0714c846..f7172c7e09 100644
  
  private:
      void destroyHandle();
-@@ -91,6 +98,10 @@ private:
+@@ -91,6 +99,11 @@ private:
      CurlStreamID m_streamID;
  
      std::unique_ptr<CurlHandle> m_curlHandle;
 +#if PLATFORM(THYLACINE)
 +    enum class Connection : uint8_t { Detached, Connecting, Open };
 +    Connection m_connection { Connection::Detached };
++    bool m_readAgain { true };
 +#endif
  
      Vector<std::pair<UniqueArray<uint8_t>, size_t>> m_sendBuffers;
      size_t m_sendBufferOffset { 0 };
 diff --git a/Source/WebCore/platform/network/curl/CurlStreamScheduler.cpp b/Source/WebCore/platform/network/curl/CurlStreamScheduler.cpp
-index 0fa64d847a..cbb8bfeb4e 100644
+index 0fa64d847a..258b0cabc3 100644
 --- a/Source/WebCore/platform/network/curl/CurlStreamScheduler.cpp
 +++ b/Source/WebCore/platform/network/curl/CurlStreamScheduler.cpp
-@@ -188,6 +188,81 @@ void CurlStreamScheduler::executeTasks()
+@@ -188,6 +188,83 @@ void CurlStreamScheduler::executeTasks()
          task();
  }
  
@@ -8824,23 +8838,25 @@ index 0fa64d847a..cbb8bfeb4e 100644
 +    // is stable through the corresponding send and receive calls.
 +    Vector<curl_waitfd> descriptors;
 +    Vector<CurlStreamID> streams;
++    bool readAgain = false;
 +    for (auto& [id, stream] : m_streamList) {
 +        if (auto descriptor = stream->pollDescriptor()) {
 +            descriptors.append(*descriptor);
 +            streams.append(id);
++            readAgain |= stream->shouldReadAgain();
 +        }
 +    }
 +
-+    // Bound the delay before the worker takes new opens and cancellations.
-+    if (connections().poll(descriptors, 20) != CURLM_OK) {
++    // One read per stream per turn. Poll without waiting if any
++    // stream can make progress without a fresh socket event. This
++    // still services other sockets, new connections and cancellation.
++    if (connections().poll(descriptors, readAgain ? 0 : 20) != CURLM_OK) {
 +        WTF::sleep(50_ms);
 +        return;
 +    }
 +
-+    for (size_t i = 0; i < streams.size(); ++i) {
-+        if (auto events = descriptors[i].revents)
-+            m_streamList.get(streams[i])->tryToTransfer(events);
-+    }
++    for (size_t i = 0; i < streams.size(); ++i)
++        m_streamList.get(streams[i])->tryToTransfer(descriptors[i].revents);
 +}
 +
 +#endif
@@ -8864,7 +8880,7 @@ index 0fa64d847a..cbb8bfeb4e 100644
  void CurlStreamScheduler::workerThread()
  {
      ASSERT(!isMainThread());
-@@ -222,6 +297,7 @@ void CurlStreamScheduler::workerThread()
+@@ -222,6 +299,7 @@ void CurlStreamScheduler::workerThread()
          stopThreadIfNoMoreJobRunning();
      }
  }
