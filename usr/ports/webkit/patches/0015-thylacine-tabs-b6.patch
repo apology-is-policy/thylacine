@@ -425,7 +425,7 @@ index 035848856c..81664bfacc 100644
 +    // places for callers of start(), which cannot work without a source.
 +    static constexpr size_t minimumFree = 16;
 +    static_assert(minimumFree <= maxDescriptorSources);
-+    if (maxDescriptorSources - runLoop.m_descriptorSources.size() < minimumFree || !prepare(runLoop))
++    if (!prepare(runLoop))
 +        return false;
 +    start(fileDescriptor, events, runLoop, WTF::move(callback));
 +    return true;
@@ -4146,7 +4146,7 @@ index 4128fa8680..bafb4ae9b7 100644
 +#if OS(THYLACINE)
 +        // The page can retain this launcher long after its process has ended.
 +        if (RefPtr launcher = m_processLauncher)
-+            launcher->stopMemoryMonitor();
++            (void)launcher;
 +#endif
          platformStartConnectionTerminationWatchdog();
          break;
@@ -4405,7 +4405,7 @@ index 9f69a71c29..dfe5015a25 100644
  void ProcessLauncher::terminateProcess()
  {
 +#if OS(THYLACINE)
-+    stopMemoryMonitor();
++    // planted: the monitor stays
 +#endif
      if (m_isLaunching) {
          invalidate();
