@@ -739,6 +739,39 @@ index 02093f5fea..9f45efc097 100644
      platform/thylacine/UserAgentThylacine.cpp
  
      platform/unix/LoggingUnix.cpp
+diff --git a/Source/WebCore/dom/ComposedTreeIterator.h b/Source/WebCore/dom/ComposedTreeIterator.h
+index 407dda42ac..e30f83696b 100644
+--- a/Source/WebCore/dom/ComposedTreeIterator.h
++++ b/Source/WebCore/dom/ComposedTreeIterator.h
+@@ -257,11 +257,27 @@ inline Node* nextSiblingInComposedTreeIgnoringUserAgentShadow(Node& node)
+     return node.nextSibling();
+ }
+ 
++// Match the child and sibling steps when leaving a slotted node. Walking up
++// through a user-agent slot would close nodes we never entered and can put
++// the end of a selection in a subtree we skip.
++inline ContainerNode* NODELETE parentInComposedTreeIgnoringUserAgentShadow(Node& node)
++{
++    if (auto* slot = node.assignedSlot()) {
++        if (auto* shadowRoot = slot->containingShadowRoot(); shadowRoot && shadowRoot->mode() != ShadowRootMode::UserAgent)
++            return slot;
++    }
++
++    if (auto* shadowRoot = dynamicDowncast<ShadowRoot>(node))
++        return shadowRoot->host();
++
++    return node.parentNode();
++}
++
+ inline Node* nextSkippingChildrenInComposedTreeIgnoringUserAgentShadow(Node& node)
+ {
+     if (auto* sibling = nextSiblingInComposedTreeIgnoringUserAgentShadow(node))
+         return sibling;
+-    for (RefPtr ancestor = node.parentInComposedTree(); ancestor; ancestor = ancestor->parentInComposedTree()) {
++    for (RefPtr ancestor = parentInComposedTreeIgnoringUserAgentShadow(node); ancestor; ancestor = parentInComposedTreeIgnoringUserAgentShadow(*ancestor)) {
+         if (auto* sibling = nextSiblingInComposedTreeIgnoringUserAgentShadow(*ancestor))
+             return sibling;
+     }
 diff --git a/Source/WebCore/dom/DataTransfer.cpp b/Source/WebCore/dom/DataTransfer.cpp
 index 2cc4626d71..7a76456b34 100644
 --- a/Source/WebCore/dom/DataTransfer.cpp
@@ -752,6 +785,30 @@ index 2cc4626d71..7a76456b34 100644
      // File drag access is disabled until https://webkit.org/b/271957 is resolved for GTK/WPE ports.
      // In-memory image paste does not access files on disk, so it is safe to allow.
      return !forDrag() && m_pasteboard && m_pasteboard->fileContentState() == Pasteboard::FileContentState::InMemoryImage;
+diff --git a/Source/WebCore/editing/TextIterator.cpp b/Source/WebCore/editing/TextIterator.cpp
+index 7101f2ab2a..f646f4deb5 100644
+--- a/Source/WebCore/editing/TextIterator.cpp
++++ b/Source/WebCore/editing/TextIterator.cpp
+@@ -432,19 +432,6 @@ static inline bool NODELETE isDescendantOf(TextIteratorBehaviors options, Node&
+     return node.isDescendantOf(&possibleAncestor);
+ }
+ 
+-static inline ContainerNode* NODELETE parentInComposedTreeIgnoringUserAgentShadow(Node& node)
+-{
+-    if (auto* slot = node.assignedSlot()) {
+-        if (auto* shadowRoot = slot->containingShadowRoot(); shadowRoot && shadowRoot->mode() != ShadowRootMode::UserAgent)
+-            return slot;
+-    }
+-
+-    if (auto* shadowRoot = dynamicDowncast<ShadowRoot>(node))
+-        return shadowRoot->host();
+-
+-    return node.parentNode();
+-}
+-
+ static inline Node* NODELETE parentNodeOrShadowHost(TextIteratorBehaviors options, Node& node)
+ {
+     if (options.contains(TextIteratorBehavior::TraversesFlatTree)) [[unlikely]]
 diff --git a/Source/WebCore/editing/WebContentReader.cpp b/Source/WebCore/editing/WebContentReader.cpp
 index 63422b15c1..7b9cbc0192 100644
 --- a/Source/WebCore/editing/WebContentReader.cpp
@@ -1182,6 +1239,28 @@ index c2ca3443f2..7496fc0da2 100644
 +        m_markup = sanitizedMarkupForPaste(string, frame().document());
      } else
          m_markup = string;
+ 
+diff --git a/Source/WebCore/editing/markup.cpp b/Source/WebCore/editing/markup.cpp
+index 1cda104b78..f04d3f4d0f 100644
+--- a/Source/WebCore/editing/markup.cpp
++++ b/Source/WebCore/editing/markup.cpp
+@@ -365,7 +365,7 @@ UserSelectNoneStateCache::UserSelectNoneStateCache(TreeType treeType)
+ ContainerNode* UserSelectNoneStateCache::parentNode(Node& node)
+ {
+     if (m_useComposedTree)
+-        return node.parentInComposedTree();
++        return parentInComposedTreeIgnoringUserAgentShadow(node);
+     return node.parentOrShadowHostNode();
+ }
+ 
+@@ -492,7 +492,7 @@ public:
+     ContainerNode* parentNode(Node& node)
+     {
+         if (m_useComposedTree) [[unlikely]]
+-            return node.parentInComposedTree();
++            return parentInComposedTreeIgnoringUserAgentShadow(node);
+         return node.parentOrShadowHostNode();
+     }
  
 diff --git a/Source/WebCore/html/FileInputType.cpp b/Source/WebCore/html/FileInputType.cpp
 index 4542979d9d..58908ad537 100644
