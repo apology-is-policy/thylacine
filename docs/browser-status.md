@@ -593,6 +593,16 @@ the committed page before the tab answers the policy listener. Only a GET withou
 Self-review traced the retained copy through `Window::openBehind` to `Tab::load` and the separate local file path.
 Patch replay passed. Linux and device checks are pending.
 
+**Tabs integration.** Replayed patch 0014 over U11 and regenerated 0015 on the resulting window tree.
+The dedicated worker count stays in 0013. Patch 0015 supplies the account size and excludes dedicated workers
+from the page count. Source review checked the link copy before the policy reply, opening and closing tabs,
+notices and the program path. Build, device behaviour and the combined tabs tests remain to be verified.
+
+**History measurement.** Patch 0016 adds a read-only estimate for the paper screen's `count` step.
+It compares the entries taken together with their separate sum and reports what outstanding loads add.
+Self-review traced child ownership, saved trees, shared strings and the extra navigation references.
+Patch replay passed. Actual measurements and the choice of a memory target are pending.
+
 **Confined roots (vote 247, 2026-12-31).** On the device a child born without a root saw only the first member of a joined directory
 after taking the directory as its root. Pages lost system fonts and the network process lost the certificate bundle.
 Patch 0013 now requests confinement together with the selected root. The browser prepares the network tree first and reserves it from local page reads.
@@ -624,8 +634,12 @@ checks the frame in its source page and saves the decision before handing a new 
 stays direct within its registrable domain. A link's Fetch Metadata site takes the scheme into account separately.
 The committed request can still restrict cookies. Self-review and C++ checks with stand-ins covered both opener paths,
 a disappearing opener, identity mismatches, changes of host, port and scheme, and an intervening unrelated site.
-The window series replayed. A scratch replay with the tabs changes also passed. After the merge, 0015 needs the new
-opening call and 0016 needs to count the destination origin strings. Browser and device checks remain with Main.
+Main reviewed the corrections at `7f4faac6d` with no further findings. Patch 0015 keeps the opening decision
+when transferring a form's files to the new page. Patch 0016 counts the
+destination origin strings retained by visits in both history entries and pending navigations. Self-review checked
+the order of the file handoff and string ownership. All 16 patches replayed. Nineteen C++ counter checks with
+stand-ins covered shared storage, distinct strings with equal text and loads that outlive a history entry.
+Browser and device checks remain with Main.
 
 **Window redirects (W19, 2026-12-31).** Main's Linux round 203 caught a first-load error in `behind-reload-round`.
 A link left its site and returned. The next process saw matching endpoints and reported `same-origin`.
@@ -641,6 +655,181 @@ cookie status when a redirect returned it to its original site. Curl checked the
 top-level load. Patch 0014 now checks it on every redirect. Self-review traced the request copy and WebCore's
 comparison with the original address. C++ checks with stand-ins reproduced the old result and passed 120 Curl
 cases and 144 two-hop chains. Both patch series replayed. Browser and device checks remain with Main.
+
+**File questions (T9, 2026-12-31).** The second tabs review found a crash on closing a tab after a download
+failed before its question. A page closing itself could also discard a pending file. The window now moves pending
+files and their questions together, cancels refused downloads and counts waits per page. Self-review traced loss,
+duplicate callbacks, tab replacement and silence. Focused checks used stand-ins. Main has the browser runs.
+
+**Input behind a paste (T10, 2026-12-31).** The second tabs review found that an early key could answer a
+later question. The window now checks the time of input and the recipients of waiting input. It also bounds
+the life and placement of lists, checks presses as well as releases and keeps browser controls available.
+Self-review covered focus changes, held buttons and queue order. Browser and device runs remain with Main.
+
+**File question transfer (T9-F1 to F3, 2026-12-31).** Main found that server waits without a click could
+survive a self-close, the receiving tab could run out of places, and a foreground close could show a neighbour.
+The window now ends those waits first, counts the opener's own waits and returns to the receiving tab.
+Self-review checked the count before and after transfer and the fallback when the opener is full.
+
+**File completion (T11, 2026-12-31).** Review found unchecked short writes and late file errors in downloads
+and copies. Self-review also found a discarded close result on Blob downloads. Patch 0015 checks each segment
+and waits for the file server before completion. The window checks lengths, publishes copies after checked close
+and removes incomplete output. Browser and device checks remain with Main.
+
+**Files on a return to a form (T12, 2026-12-31).** Review found that a history number could stand in for
+a browser request, a restored frame could lose its process, and a long list took quadratic work.
+Patch 0015 bounds and checks the names, verifies the browser's entry and receiver, and ignores a saved
+child submission missing permission. Chosen copies use 128 random bits per directory. Self-review covered
+the new tab, same-process and deferred swap paths. Browser and device checks remain with Main.
+
+**Pasted and dropped HTML (T13, 2026-12-31).** Review found that the editor inserted HTML without
+the origin check used by the script reader. Patch 0015 shares the markup and subresource URL filter.
+Self-review covered same-origin input and the empty result after cleaning. Main has the browser and device runs.
+
+**Questions, editing and process changes (T14, 2026-12-31).** Review found clipped controls, repeated
+layout work, a click before a moved box was painted, missing question and edit counts, an unchecked
+drag hotspot, a lost destination during a leave question, and crashes attributed to an ambiguous memory
+counter. The window wraps and caches question text, checks the painted position and accounts for more
+edits and questions. Patch 0015 constrains the hotspot, repeats process selection if necessary and checks
+for critical pressure at exit. Self-review included the chooser follow-up for growing and size-zero files.
+An earlier shortage can go unreported. Other memory class limits need device measurements.
+Main has the browser and device runs.
+
+**Earlier downloads (T15, 2027-01-01).** Review found that using a click to retain a server wait
+lost genuine exports and let earlier pages occupy every place. The tab now keeps four earlier waits and
+four for the current page. A late question counts toward silence. Server waits prevent sleep. Each
+download cross waits for its own painted place. A locked temporary file is tracked through shutdown
+and the next run checks for abandoned copies. Self-review covered transfer, the oldest eligible wait,
+event timestamps, file identity and shutdown during a copy. Main has the browser and device tests.
+
+**File completion and save questions (T16, 2027-01-01).** A broken chunked transfer could look
+complete, the converting page supplied the save question, two writers missed write or close errors
+and network sync could block other loads. Patch 0015 uses the network loader's facts, restricts the
+connection-close rule to unframed HTTP/1.x, suppresses unreliable lengths and checks all four writers.
+Self-review covered redirected worker requests, queue ownership, first-error retention and completion
+after close. Full series replay, focused host checks and build inputs here. Main owns browser and device
+runs. The process boundary on conversion has source review only.
+
+**Restored forms and redirects (T17, 2027-01-01).** A change in the order of frames could
+end a page on reload. Saved files could follow an entry to a different address and a bodyless redirect
+could repeat "Send again". Check one matching frame anywhere in the entry known to the process for
+a refusal only. Limit saved paths to the entry address and report lost file permission in the current tab.
+Self-review covered sender and destination checks, deferred swaps and callback teardown. Series replay,
+focused host checks and build inputs here. Main owns browser and device runs.
+
+**Pasted and dropped markup (T18, 2027-01-01).** Cleaning left embedded pages, forms and
+positioned boxes in HTML from another site. Patch 0015 removes embedding elements and form wrappers
+before layout and restricts inline style after WebKit has merged the document rules. Both readers keep
+the origin check. Self-review covered traversal during mutation, nested forms, responsive picture URLs,
+mail and phone links and the last serialization step. Host checks and patch replay here. Main owns
+the runs with the real DOM, layout and clipboard.
+
+**Keys, boxes, files and memory (T19, 2027-01-01).** A small pointer movement could choose
+a menu item. A returning or resized box could accept a press before paint. Empty or oversized paste
+could erase a selection and queued input could see stale menus. Fix those cases and broaden the key
+check for sleep. Ordinary left clicks lack an editable hit result. A background download notice could
+disturb the foreground tab. Scope the notice, follow a linked downloads directory, bound shutdown cleanup
+and retry a name lost to concurrent cleaning. Restart stored downloads at the last cache lookup address
+even after validation. Observe memory pressure on the control descriptor while the process lives.
+Self-review covered event time, partial files, cleanup lifetimes, cache handoff and monitor lifetime.
+Host checks and series replay here. Main owns browser and device tests. An unobserved pressure change
+can still be missed.
+
+**Connections across tabs (T20, 2027-01-01).** Seventeen long-lived transfers could fill
+the shared curl pool and block loads from unrelated sites. Patch 0015 raises the Thylacine default
+to 128, keeping six per host and the launcher's existing overrides. Self-review traced the scheduler
+through `curl_multi_poll` and the growing poll array. A native process has 4096 handles and the Pouch
+and kernel poll limit is 1024 entries. More than 64 entries can require allocation. Linux inherits
+its descriptor limit from the runner. Series replay, host checks and build inputs here. Main owns
+the concurrent browser runs and device verification.
+
+**Allowed HTML on paste and drop (T21, 2027-01-01).** Removing known unwanted elements still
+left dialogs, labels and other controls. Patch 0015 now allows only specified HTML elements and attributes
+in both passes. Discard whole embedded or active subtrees, unwrap other unknown elements and keep
+their text. Limit markers to CSS keywords and exclude decoration thickness. Self-review covered foreign
+namespaces, tag-specific attributes, nested wrappers and the visual serializer. Host checks and series
+replay here. Main owns real DOM, layout and browser runs.
+
+**Exit pressure and copy setup (T19 follow-up, 2027-01-01).** A memory recovery notification
+could arrive before the process close. Remember the transition out of critical pressure for one second
+without a timer. This is a heuristic. A failure to inspect or lock an exclusively created copy could also
+leave an empty file that later cleanup could never lock. Try to unlink it immediately and preserve the
+first error. Self-review covered notification order, repeated samples and the bounded lock retry.
+Host checks and series replay here. Main owns browser and device runs.
+
+**Line breaks in pasted blocks (T21 follow-up, 2027-01-01).** Removing every wrapper could
+join a summary to the next sentence or a legend to a field label. In both passes a listed HTML block
+wrapper becomes a fresh div containing its children in order, without attributes. Other wrappers
+still unwrap in place. Self-review covered nested wrappers, discarded subtrees and failed insertion.
+Host checks and series replay here. Main owns the real DOM and browser runs.
+
+**Process monitors, downloads, keys and paste (T23 and T22, 2027-01-01).** A monitor held by
+a page after process exit could exhaust the loop. Monitors now stop on shutdown and yield scarce
+slots. A final account query and the page's own usage qualify the memory diagnosis. A lost worker
+could leave a download open or a preload could supply the wrong file. Worker loss now reports one
+failure and the response selects the body. Curl distinguishes resets from TLS close and pauses
+after a failed poll. Pasted paragraphs retain the editor's two marks and font scaling is bounded.
+
+A held key could write after Control went up without protecting the tab from sleep. Each press and
+repeat now counts by its own modifiers. A paste that will not fit alongside unselected text gives
+a notice. Lockless servers and remapped owners no longer prevent a copy. Earlier file questions
+share neither silence nor capacity with ordinary page questions. Server waits are bounded by page,
+with a 30-second sleep exemption. The last background file notice survives, data URLs have no site
+and a covered download cross must be shown anew. Self-review covered wait transfers, reentrant answers,
+cancellation, visibility and copy identity. Local checks use the patch series, focused C++ stand-ins
+and build inputs. Main owns integration, browser and device tests.
+
+**File notices on page close (T22 follow-up, 2027-01-01).** A page could close itself before
+the user had time to read a download failure. Only a file notice still showing for the closing
+tab now travels like one kept in the background. A newer refusal at page end replaces it.
+Self-review covered user closes, replacement in place, changes of foreground and repeated
+closes. Local checks use a focused C++ stand-in and build inputs. Main owns the browser runs.
+
+**Downloads and pasted paragraphs (T24, 2027-01-01).** A last worker message after cancellation
+could end the page process. Late messages are discarded and a failed writer stops the worker.
+A file could start after the deciding page left. The engine now keeps that page's visit and
+address and bounds unstarted approvals to eight per process. The browser receives a worker flag.
+Curl's diagnostic replaces the socket number for missing TLS shutdown. A paragraph mark no longer
+participates in visual serialization, which could double it. Horizontal overflow remains up to the
+editor. Self-review covered cancellation, callbacks and weak ownership. Local checks cover patch
+replay, focused stand-ins and build inputs. Main owns integrated browser runs.
+
+**Downloads crossing process shutdown (T24 follow-up, 2027-01-01).** Review found a race in the
+first approval cleanup. The browser could cancel a cross-site file already started by the network
+when the provisional page process ended. The network now retires only unused permissions and
+reports starts that cannot proceed. The browser counts commits from its own frame tree. Self-review
+covered the order of the two channels, absent loaders, sessions and handlers, and late grants.
+Local checks use replay, focused stand-ins and build inputs. Main owns cross-site browser runs.
+
+**Approval before first connection (T24.9, 2027-01-01).** An absent page connection at approval
+could mean the page had yet to connect. The UI now reports process exit behind its pending grants.
+The network retires them then only if no connection remains. Self-review and local checks cover
+first connection, late grants, exit before disconnect and a conversion in flight. Main owns browser
+verification.
+
+**Earlier files, sleep and notices (T25, 2027-01-01).** A late start could count against the
+wrong page. A site could split its waits across visits and a silence could affect unrelated files.
+The engine visit follows each record. Earlier waits group by site or site-less visit. Only the
+chosen waiting records carry a refusal across a tab change. Sleep and crashes no longer evict waits.
+Background server requests cannot renew protection forever. A saved worker transfer protects its
+tab. A short visit restores the file notice and a closing tab without an opener can report to the
+front. Cleanup leaves recently written copies alone even if a lock becomes available. Self-review
+covered answer reentry, tab transfer, admission, notice ownership and lock timing. Local checks use
+focused stand-ins, the manual and build inputs. Main owns integrated browser runs.
+
+**Pasting bare elements (T26.1, 2027-01-01).** In Linux round 213, `clip-clean` lost the page
+process on cross-site paste. A bare element such as `<b>` can have no attribute storage.
+Both cleaning passes now check for attributes before reading them. Self-review and local
+stand-ins cover bare parents and leaves, filtering on their children and siblings, and the
+second pass after stripping the last attribute. Main owns the Linux rerun and is investigating
+the separate loss of list content in `clip-lists`.
+
+**Copying across controls (T26.2, 2027-01-01).** Only the last two words of `clip-lists`
+arrived in Linux round 213. The copy walk could leave a control through internal slots it
+had skipped on entry, wrapping earlier text in an extra `select`. Patch 0015 shares the text
+iterator's parent rule with markup, selection filtering and the walk to the end of the range.
+Self-review and local traversal checks cover ordinary content, lists, disclosures, an end
+inside a disclosure and page-defined slots. Main owns the browser runs.
 
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 
@@ -691,6 +880,7 @@ cases and 144 two-hop chains. Both patch series replayed. Browser and device che
 | **B-5** | **LANDED 2026-12-30 `174cbcd03`** (off by default, not confined: that is B-6's). WebCore + WebKit2 headless, `PORT=Thylacine` modelled on PlayStation: patches 0009 to 0012 over `webkitgtk-2.54.6`, `tools/build.sh webkit`, `/webkit/pagepaint`, baked by `THYLACINE_BAKE_WEBKIT=1`. P5 (EGL), read: the port paints with Skia on the CPU, so EGL and GLES are there to link against and no more. O-2 (which WebKit line to track), measured: the pin is on the stable line `webkitglib/2.54`. Audit, Opus 5.6 on Opus 5.6: r1 0/2/7/6, r2 0/3/9/4, r3 0/1/3/7, closed. | MET: `ls-webkit` paints a page on the device and a judge looks at the picture; `ls-jsc`, `ls-libs`, `ls-curl` |
 | **B-6, the engine's half** | **LANDED 2027-01-01 `892b650c4`** (off by default, no window yet). Patch 0013: a page's process is born confined in the fonts' directory, the network's in a root of four things that the browser puts together, both without an environment and with one capability, random numbers (`CAP_CSPRNG_READ`); the browser reads local pages for them and decides which website a process may speak for; memory and work under way have limits for each site and connection. Kernel: `SYS_CHROOT` and `SYS_PIVOT_ROOT` take an opened directory. Tests in `usr/ports/webkit/tests/linux`. Audit: fourteen rounds, the last 0/0/0/3. | MET: on Linux every walk is right and every planted fault is seen; on the device `ls-webkit`, `ls-jsc`, `ls-curl` |
 | **B-6b, the window** | **LANDED 2027-01-01 `18e86c409`** (off by default). `usr/boosty` and patch 0014: a line of tabs, an address line and a page in one tile; `boosty` is on the shell's search list. The address line is the browser's alone, keys go to the page that it names, and every request of the user's has one owner and one end. No menu, dialogs, clipboard or downloads yet (0015, 0016). Tests in `usr/ports/webkit/tests/linux/windowtest.sh`. Audit: eight rounds, the last 0/0/3/1. | on Linux every run is right and every planted fault is seen; on the device `ls-webkit`: 2027-01-01, and with it ls-jsc, ergo-1 and ls-halcyon-boosty, the browser in a tile of Halcyon |
+| **B-6d, B-6e, tabs and what passes through them** | **LANDED 2027-01-01 `2fd59d858`** (off by default). Patches 0015 and 0016: tabs behind fall asleep when memory is short, a memory account for each page's process, questions and lists of a page, a finder, downloads and chosen files, the browser's own clipboard, dragging within a page. Tests in `usr/ports/webkit/tests/linux/windowtest.sh`. Audit: five rounds, the last 0/0/3/12. | on Linux every run is right and every planted fault is seen; on the device: the host gate, the whole boot, ls-webkit, ls-jsc, ergo-1, ls-halcyon-boosty, and ls-halcyon-session-boosty with 70 tabs |
 | **B-6** | **IN PROGRESS.** The chrome on Tapestry; P6; the constructed namespaces with deny-path probes. On `main`: the kernel half of the confined engine (operator vote 247, 2026-12-31): `SYS_MOUNT` takes every member of a union, so `/lib/font` and the certificates reach a page's and the network's process whole, and `SPAWN_ROOT_CONFINED` gives a confined child its root at birth. Audit, Opus 5.6 on Opus 5.6: r1 1/0/2/3, r2 0/0/2/7, r3 0/0/0/5, closed. Next: the engine's own half, the window, the tabs. | a TLS page in a tile; content Proc proven unable to open `/net` |
 | **B-7** | Hardening, fuzz posture, the owed invariant ENFORCED, the Operator's Manual section. | arc close |
 | **R** | **aux**: Rust `std` for Thylacine, the crate tail, then Servo. Brief: `docs/handoffs/041-rust-std-track-to-aux.md`. aux's design `docs/RUST-STD-DESIGN.md` was RATIFIED by the operator 2026-09-21 (on `aux-3` @`4cce758d`, not yet on `main`): target `aarch64-unknown-thylacine`, family unix over Pouch; and **O-5 decided: `std`-on-Pouch is a sanctioned THIRD substrate for new first-party programs, not ports only** -- an ARCHITECTURE 3.5 amendment that main owes. R-0 (the target JSON, the `libc` module, the `std` arms) is in progress; it consumes Pouch 0033/0034/0035 from `main`. | a `std` hello built by cargo and run on the device |

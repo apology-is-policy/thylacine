@@ -1,0 +1,550 @@
+From 8bdfa7e9b1ed2eb1d20a050a2dfaebb4d0d7a627 Mon Sep 17 00:00:00 2001
+From: "Nova (OpenAI Codex)" <nova@users.invalid>
+Date: Wed, 30 Dec 2026 21:39:24 +0100
+Subject: [PATCH] WebKit's Thylacine port: count what history and outstanding
+ loads keep
+
+The paper screen can ask once for the used and reserved bytes at the
+front page. Walk the live frame items and the saved trees kept across
+process changes. Count shared storage once, then compare that with a
+sum of independent entries. Count loads with the same set of owners.
+Include the protocol and host of each visit's destination in both walks.
+
+This is an estimate on request. It imposes no limit and keeps no state.
+---
+ Source/WebKit/PlatformThylacine.cmake         |   1 +
+ Source/WebKit/Shared/WebBackForwardListItem.h |   1 +
+ Source/WebKit/UIProcess/API/APINavigation.h   |   4 +
+ .../API/C/thylacine/WKPageCountThylacine.cpp  | 379 ++++++++++++++++++
+ .../API/C/thylacine/WKPagePrivateThylacine.h  |  25 ++
+ .../WebKit/UIProcess/ProvisionalPageProxy.h   |   3 +
+ Source/WebKit/UIProcess/WebBackForwardList.h  |   3 +
+ Source/WebKit/UIProcess/WebNavigationState.h  |   3 +
+ Source/WebKit/UIProcess/WebPageProxy.h        |   1 +
+ 9 files changed, 420 insertions(+)
+ create mode 100644 Source/WebKit/UIProcess/API/C/thylacine/WKPageCountThylacine.cpp
+
+diff --git a/Source/WebKit/PlatformThylacine.cmake b/Source/WebKit/PlatformThylacine.cmake
+index 79442d54ec..96e7cdc574 100644
+--- a/Source/WebKit/PlatformThylacine.cmake
++++ b/Source/WebKit/PlatformThylacine.cmake
+@@ -49,6 +49,7 @@ list(APPEND WebKit_SOURCES
+     UIProcess/API/C/thylacine/WKClipboardThylacine.cpp
+     UIProcess/API/C/thylacine/WKDownloadThylacine.cpp
+     UIProcess/API/C/thylacine/WKFilesThylacine.cpp
++    UIProcess/API/C/thylacine/WKPageCountThylacine.cpp
+     UIProcess/API/C/thylacine/WKPageDragThylacine.cpp
+     UIProcess/API/C/thylacine/WKPageFindThylacine.cpp
+     UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp
+diff --git a/Source/WebKit/Shared/WebBackForwardListItem.h b/Source/WebKit/Shared/WebBackForwardListItem.h
+index c82092c100..d18f36e635 100644
+--- a/Source/WebKit/Shared/WebBackForwardListItem.h
++++ b/Source/WebKit/Shared/WebBackForwardListItem.h
+@@ -185,6 +185,7 @@ private:
+     const WebPageProxyIdentifier m_pageID;
+     WebCore::ProcessIdentifier m_lastProcessIdentifier;
+ #if PLATFORM(THYLACINE)
++    friend class PageMemoryCount;
+     // None: from a session before.
+     std::optional<WebCore::ProcessIdentifier> m_process;
+     std::optional<WebCore::ProcessIdentifier> m_writer;
+diff --git a/Source/WebKit/UIProcess/API/APINavigation.h b/Source/WebKit/UIProcess/API/APINavigation.h
+index 56c957e478..2894bd0850 100644
+--- a/Source/WebKit/UIProcess/API/APINavigation.h
++++ b/Source/WebKit/UIProcess/API/APINavigation.h
+@@ -59,6 +59,9 @@ class ResourceResponse;
+ namespace WebKit {
+ class BrowsingWarning;
+ class FrameProcess;
++#if PLATFORM(THYLACINE)
++class PageMemoryCount;
++#endif
+ class WebBackForwardListFrameItem;
+ }
+ 
+@@ -267,6 +270,7 @@ private:
+ 
+     const RefPtr<WebKit::WebBackForwardListFrameItem> m_targetFrameItem;
+ #if PLATFORM(THYLACINE)
++    friend class WebKit::PageMemoryCount;
+     // The list may lose the entry while its page is on its way, and gets it back when the page comes (WebBackForwardList::pageCame).
+     const RefPtr<WebKit::WebBackForwardListItem> m_targetItem;
+ #endif
+diff --git a/Source/WebKit/UIProcess/API/C/thylacine/WKPageCountThylacine.cpp b/Source/WebKit/UIProcess/API/C/thylacine/WKPageCountThylacine.cpp
+new file mode 100644
+index 0000000000..231b95bf28
+--- /dev/null
++++ b/Source/WebKit/UIProcess/API/C/thylacine/WKPageCountThylacine.cpp
+@@ -0,0 +1,379 @@
++/*
++ * Copyright (C) 2026 Thylacine contributors.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS AND CONTRIBUTORS ``AS IS''
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
++ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++ * PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHORS OR CONTRIBUTORS
++ * BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "WKPagePrivateThylacine.h"
++
++#if PLATFORM(THYLACINE)
++
++#include "APINavigation.h"
++#include "ProvisionalPageProxy.h"
++#include "SessionState.h"
++#include "WKAPICast.h"
++#include "WebBackForwardList.h"
++#include "WebBackForwardListFrameItem.h"
++#include "WebBackForwardListItem.h"
++#include "WebNavigationState.h"
++#include "WebPageProxy.h"
++#include <WebCore/FormData.h>
++#include <WebCore/HTTPHeaderMap.h>
++#include <WebCore/SerializedScriptValue.h>
++#include <algorithm>
++#include <utility>
++#include <wtf/CheckedArithmetic.h>
++#include <wtf/HashSet.h>
++
++namespace WebKit {
++
++// One synchronous observation on the UI thread. Only the test screen asks. Identities live no longer than the walk.
++// Neither history identifiers nor equality of text tell us whether two objects share storage.
++class PageMemoryCount {
++public:
++    WKPageMemoryCount count(WebPageProxy&);
++
++private:
++    struct Bytes {
++        CheckedUint64 used;
++        CheckedUint64 reserved;
++
++        void add(size_t size)
++        {
++            used += size;
++            reserved += size;
++        }
++
++        // Every vector below has zero inline capacity. Its header and any inline fields of its elements
++        // are already counted in the objects that contain them.
++        template<typename T, typename Overflow, size_t minimum, typename Allocator>
++        void storage(const Vector<T, 0, Overflow, minimum, Allocator>& values)
++        {
++            used += CheckedUint64(values.size()) * sizeof(T);
++            reserved += CheckedUint64(values.capacity()) * sizeof(T);
++        }
++
++        void add(const Bytes& other)
++        {
++            used += other.used;
++            reserved += other.reserved;
++        }
++
++        bool read(WKPageBytes& out) const
++        {
++            if (used.hasOverflowed() || reserved.hasOverflowed())
++                return false;
++            out = { used.value(), reserved.value() };
++            return true;
++        }
++    };
++
++    void text(const String&);
++    void state(const FrameState&);
++    void frame(const WebBackForwardListFrameItem&);
++    void live(const WebBackForwardListItem&);
++    void saved(const WebBackForwardListItem&);
++    void headers(const WebCore::HTTPHeaderMap&);
++    void request(const WebCore::ResourceRequest&);
++    void origin(const WebCore::SecurityOriginData&);
++    void info(const FrameInfoData&);
++    void action(const NavigationActionData&);
++    void navigation(const API::Navigation&);
++
++    Bytes m_bytes;
++    HashSet<const void*> m_seen;
++    uint64_t m_frames { 0 };
++    uint64_t m_slices { 0 };
++    uint64_t m_navigations { 0 };
++};
++
++void PageMemoryCount::text(const String& string)
++{
++    auto* impl = string.impl();
++    if (!impl || impl->isStatic() || !m_seen.add(impl).isNewEntry)
++        return;
++    // sizeInBytes includes the header. For a substring it measures the visible extent. Report how often that happens.
++    m_slices += impl->isSubString();
++    m_bytes.add(impl->sizeInBytes());
++}
++
++void PageMemoryCount::state(const FrameState& value)
++{
++    if (!m_seen.add(&value).isNewEntry)
++        return;
++    ++m_frames;
++    m_bytes.add(sizeof(value));
++    text(value.urlString);
++    text(value.originalURLString);
++    text(value.referrer);
++    text(value.target.string());
++    text(value.title);
++    m_bytes.storage(value.documentState());
++    for (auto& word : value.documentState())
++        text(word.string());
++    if (value.stateObjectData)
++        m_bytes.storage(*value.stateObjectData);
++    if (auto* object = value.sessionStateObject.get(); object && m_seen.add(object).isNewEntry) {
++        m_bytes.add(sizeof(*object));
++        // The cached cost already includes the used wire bytes.
++        m_bytes.add(object->memoryCost());
++        auto& wire = object->wireBytes();
++        m_bytes.reserved += wire.capacity() - wire.size();
++    }
++    if (value.httpBody) {
++        auto& body = *value.httpBody;
++        text(body.contentType);
++        m_bytes.storage(body.elements);
++        for (auto& element : body.elements) {
++            switchOn(element.data,
++                [this](const Vector<uint8_t>& data) { m_bytes.storage(data); },
++                [this](const HTTPBody::Element::FileData& file) { text(file.filePath); },
++                [this](const String& blobURL) { text(blobURL); });
++        }
++    }
++    if (value.policyContainer) {
++        auto& policy = *value.policyContainer;
++        auto& fields = policy.contentSecurityPolicyResponseHeaders.headers();
++        m_bytes.storage(fields);
++        for (auto& field : fields)
++            text(field.first);
++        text(policy.crossOriginEmbedderPolicy.reportingEndpoint);
++        text(policy.crossOriginEmbedderPolicy.reportOnlyReportingEndpoint);
++        text(policy.crossOriginOpenerPolicy.reportingEndpoint);
++        text(policy.crossOriginOpenerPolicy.reportOnlyReportingEndpoint);
++    }
++
++    // Saved and detached states have their children here.
++    m_bytes.storage(value.children);
++    for (auto& child : value.children)
++        state(child.get());
++}
++
++void PageMemoryCount::frame(const WebBackForwardListFrameItem& item)
++{
++    if (!m_seen.add(&item).isNewEntry)
++        return;
++    m_bytes.add(sizeof(item));
++    state(item.frameState());
++    // On the list the frame item has taken the children out of its state.
++    m_bytes.storage(item.children());
++    for (auto& child : item.children())
++        frame(child.get());
++}
++
++void PageMemoryCount::live(const WebBackForwardListItem& item)
++{
++    if (!m_seen.add(&item).isNewEntry)
++        return;
++    m_bytes.add(sizeof(item));
++    text(item.resourceDirectoryURL().string());
++    origin(item.visit().destination());
++    frame(item.mainFrameItem());
++}
++
++void PageMemoryCount::saved(const WebBackForwardListItem& item)
++{
++    if (item.m_before)
++        state(item.m_before->state.get());
++}
++
++void PageMemoryCount::headers(const WebCore::HTTPHeaderMap& fields)
++{
++    m_bytes.storage(fields.commonHeaders());
++    for (auto& field : fields.commonHeaders())
++        text(field.value);
++    m_bytes.storage(fields.uncommonHeaders());
++    for (auto& field : fields.uncommonHeaders()) {
++        text(field.key);
++        text(field.value);
++    }
++}
++
++void PageMemoryCount::request(const WebCore::ResourceRequest& request)
++{
++    text(request.url().string());
++    text(request.firstPartyForCookies().string());
++    text(request.httpMethod());
++    headers(request.httpHeaderFields());
++    m_bytes.storage(request.responseContentDispositionEncodingFallbackArray());
++    for (auto& encoding : request.responseContentDispositionEncodingFallbackArray())
++        text(encoding);
++    auto* body = request.httpBody();
++    if (!body || !m_seen.add(body).isNewEntry)
++        return;
++    m_bytes.add(sizeof(*body));
++    m_bytes.storage(body->boundary());
++    m_bytes.storage(body->elements());
++    for (auto& element : body->elements()) {
++        switchOn(element.data,
++            [this](const Vector<uint8_t>& data) { m_bytes.storage(data); },
++            [this](const WebCore::FormDataElement::EncodedFileData& file) { text(file.filename); },
++            [this](const WebCore::FormDataElement::EncodedBlobData& blob) { text(blob.url.string()); });
++    }
++}
++
++void PageMemoryCount::origin(const WebCore::SecurityOriginData& origin)
++{
++    text(origin.protocol());
++    text(origin.host());
++}
++
++void PageMemoryCount::info(const FrameInfoData& frame)
++{
++    request(frame.request);
++    origin(frame.securityOrigin);
++    origin(frame.topOrigin);
++    text(frame.frameName);
++}
++
++void PageMemoryCount::action(const NavigationActionData& action)
++{
++    text(action.downloadAttribute);
++    text(action.openedMainFrameName);
++    text(action.clientRedirectSourceForHistory);
++    text(action.invalidURLString);
++    info(action.originatingFrameInfoData);
++    info(action.frameInfo);
++    if (action.originalRequest)
++        request(*action.originalRequest);
++    request(action.request);
++    auto& response = action.redirectResponse;
++    if (!response.isNull()) {
++        text(response.url().string());
++        text(response.mimeType());
++        text(response.textEncodingName());
++        text(response.httpStatusText());
++        text(response.httpVersion());
++        headers(response.httpHeaderFields());
++    }
++}
++
++void PageMemoryCount::navigation(const API::Navigation& load)
++{
++    if (!m_seen.add(&load).isNewEntry)
++        return;
++    ++m_navigations;
++    m_bytes.add(sizeof(load));
++    request(load.originalRequest());
++    request(load.currentRequest());
++    m_bytes.storage(load.m_redirectChain);
++    for (auto& url : load.m_redirectChain)
++        text(url.string());
++    if (load.lastNavigationAction())
++        action(*load.lastNavigationAction());
++    if (load.originatingFrameInfo())
++        info(*load.originatingFrameInfo());
++    origin(load.destinationFrameSecurityOrigin());
++    origin(load.visit().destination());
++    if (auto* data = load.m_substituteData.get()) {
++        m_bytes.add(sizeof(*data));
++        m_bytes.storage(data->content);
++        text(data->MIMEType);
++        text(data->encoding);
++        text(data->baseURL);
++    }
++    // A traversal can keep an item that has left the list, or a detached frame of its own.
++    if (auto* detached = load.backForwardFrameState())
++        state(*detached);
++    if (auto* target = load.m_targetFrameItem.get())
++        frame(*target);
++    for (auto* item : { load.m_targetItem.get(), load.m_fromItem.get(), load.m_reloadItem.get() }) {
++        if (item) {
++            live(*item);
++            saved(*item);
++        }
++    }
++}
++
++WKPageMemoryCount PageMemoryCount::count(WebPageProxy& page)
++{
++    WKPageMemoryCount result { };
++    auto& list = page.backForwardList();
++    auto& entries = list.entries();
++    result.entries = entries.size();
++    Bytes shell;
++    shell.add(sizeof(list));
++    shell.storage(entries);
++    if (!shell.read(result.list))
++        return { };
++
++    // The sum of independent entries is a comparison figure. Shared strings can count in several entries.
++    Bytes separate;
++    auto* current = list.currentItem();
++    for (auto& item : entries) {
++        PageMemoryCount one;
++        one.live(item.get());
++        one.saved(item.get());
++        WKPageBytes bytes;
++        if (!one.m_bytes.read(bytes))
++            return { };
++        separate.add(one.m_bytes);
++        if (item.ptr() == current)
++            result.current = bytes;
++        result.largest.used = std::max(result.largest.used, bytes.used);
++        result.largest.reserved = std::max(result.largest.reserved, bytes.reserved);
++        live(item.get());
++    }
++    result.frames = m_frames;
++
++    // Keep the identities but start a new subtotal for each additional set of roots.
++    Bytes history = std::exchange(m_bytes, { });
++    for (auto& item : entries)
++        saved(item.get());
++    result.savedFrames = m_frames - result.frames;
++    history.add(m_bytes);
++    if (!separate.read(result.separate) || !history.read(result.history) || !m_bytes.read(result.saved))
++        return { };
++    m_bytes = { };
++
++    auto& mapped = page.navigationState().m_navigations;
++    result.mapped = mapped.size();
++    for (auto& load : mapped.values())
++        navigation(load.get());
++    if (page.m_awaitedNavigation)
++        navigation(*page.m_awaitedNavigation);
++    if (page.m_askedFor)
++        navigation(*page.m_askedFor);
++    // The provisional page holds an identifier, a request and the URL of its load.
++    if (auto* provisional = page.provisionalPageProxy()) {
++        m_bytes.add(sizeof(provisional->m_request));
++        request(provisional->m_request);
++        m_bytes.add(sizeof(provisional->provisionalURL()));
++        text(provisional->provisionalURL().string());
++    }
++    if (!m_bytes.read(result.loads))
++        return { };
++    result.navigations = m_navigations;
++    result.slices = m_slices;
++    result.complete = true;
++    return result;
++}
++
++} // namespace WebKit
++
++WKPageMemoryCount WKPageCountRetained(WKPageRef page)
++{
++    return WebKit::PageMemoryCount { }.count(*WebKit::toImpl(page));
++}
++
++#endif // PLATFORM(THYLACINE)
+diff --git a/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h b/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h
+index 3d47d70cee..b6219b7f79 100644
+--- a/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h
++++ b/Source/WebKit/UIProcess/API/C/thylacine/WKPagePrivateThylacine.h
+@@ -96,6 +96,31 @@ WK_EXPORT bool WKNavigationActionIsForPageOfItsOwn(WKNavigationActionRef);
+ // A different or missing site marks the copy cross-site. The caller releases the result, which is null for an ineligible request.
+ WK_EXPORT WKURLRequestRef WKNavigationActionCopyRequestForNewTab(WKNavigationActionRef, WKPageRef);
+ 
++// A test asks once for the history and outstanding loads of this page. Incomplete samples have no figures.
++typedef struct {
++    uint64_t used;
++    uint64_t reserved;
++} WKPageBytes;
++
++typedef struct WKPageMemoryCount {
++    bool complete;
++    uint64_t entries;
++    uint64_t frames;
++    uint64_t savedFrames;
++    uint64_t mapped;
++    uint64_t navigations;
++    uint64_t slices;
++    WKPageBytes list; // the list itself and its vector, outside both sums
++    WKPageBytes history; // storage shared between entries counts once
++    WKPageBytes separate; // sum of the same entries measured one at a time
++    WKPageBytes current;
++    WKPageBytes largest; // independent maxima for used and reserved
++    WKPageBytes saved; // already in history, additional to the live trees
++    WKPageBytes loads; // additional to history
++} WKPageMemoryCount;
++
++WK_EXPORT WKPageMemoryCount WKPageCountRetained(WKPageRef);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/Source/WebKit/UIProcess/ProvisionalPageProxy.h b/Source/WebKit/UIProcess/ProvisionalPageProxy.h
+index f87b615920..18394632df 100644
+--- a/Source/WebKit/UIProcess/ProvisionalPageProxy.h
++++ b/Source/WebKit/UIProcess/ProvisionalPageProxy.h
+@@ -212,6 +212,9 @@ private:
+     void initializeWebPage(RefPtr<API::WebsitePolicies>&&, bool isRestoringFromBFCache = false);
+     bool NODELETE validateInput(WebCore::FrameIdentifier, const std::optional<WebCore::NavigationIdentifier>& = std::nullopt);
+ 
++#if PLATFORM(THYLACINE)
++    friend class PageMemoryCount;
++#endif
+     WeakPtr<WebPageProxy> m_page;
+     WebCore::PageIdentifier m_webPageID;
+     Ref<FrameProcess> m_frameProcess;
+diff --git a/Source/WebKit/UIProcess/WebBackForwardList.h b/Source/WebKit/UIProcess/WebBackForwardList.h
+index 3764b2ab04..77137ae2f1 100644
+--- a/Source/WebKit/UIProcess/WebBackForwardList.h
++++ b/Source/WebKit/UIProcess/WebBackForwardList.h
+@@ -129,6 +129,9 @@ public:
+     enum class MakeAPIArray : bool { No, Yes };
+ 
+ private:
++#if PLATFORM(THYLACINE)
++    friend class PageMemoryCount;
++#endif
+     explicit WebBackForwardList(WebPageProxy&);
+ 
+     enum class NavigationDirection { Backward, Forward };
+diff --git a/Source/WebKit/UIProcess/WebNavigationState.h b/Source/WebKit/UIProcess/WebNavigationState.h
+index 7d4cc0e538..699cbb767c 100644
+--- a/Source/WebKit/UIProcess/WebNavigationState.h
++++ b/Source/WebKit/UIProcess/WebNavigationState.h
+@@ -84,6 +84,9 @@ public:
+     using NavigationMap = HashMap<WebCore::NavigationIdentifier, Ref<API::Navigation>>;
+ 
+ private:
++#if PLATFORM(THYLACINE)
++    friend class PageMemoryCount;
++#endif
+     WeakRef<WebPageProxy> m_page;
+     NavigationMap m_navigations;
+ };
+diff --git a/Source/WebKit/UIProcess/WebPageProxy.h b/Source/WebKit/UIProcess/WebPageProxy.h
+index 9d97bf0986..1768d5c2a5 100644
+--- a/Source/WebKit/UIProcess/WebPageProxy.h
++++ b/Source/WebKit/UIProcess/WebPageProxy.h
+@@ -4396,6 +4396,7 @@ private:
+ 
+     HashSet<CheckedRef<WebProcessProxy>> m_unresponsiveProcesses;
+ #if PLATFORM(THYLACINE)
++    friend class PageMemoryCount;
+     RefPtr<API::Navigation> m_awaitedNavigation;
+     // Which files went along with this page's forms, and to which site: the last thousand.
+     Vector<std::pair<String, String>> m_filesOfForms;
+-- 
+2.43.0
+

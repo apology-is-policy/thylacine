@@ -1,0 +1,20 @@
+<!doctype html>
+<!-- ls-halcyon-session-boosty: a page that takes more and more memory and says how much it has. It stops by itself at twice what a page may have. -->
+<title>eats</title>
+<script>
+const kept = [], piece = 16;
+function more() {
+    try {
+        kept.push(new Uint8Array(piece << 20).fill(1));
+    } catch (error) {
+        document.title = `was refused at ${kept.length * piece} MB: ${error.message}`;
+        return;
+    }
+    document.title = `${kept.length * piece} MB`;
+    if (kept.length * piece >= 1024)
+        document.title = "has all that it wanted";
+    else
+        setTimeout(more, 100);
+}
+setTimeout(more, 500);
+</script>
