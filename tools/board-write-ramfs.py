@@ -61,20 +61,19 @@ def written(path):
     return line
 
 
-def link(target, profile):
-    ours = [["-p", artifact] for _, artifact, _ in COMMON if artifact != "board-write"]
+def link(target, profile, first="board-write"):
+    ours = [["-p", artifact] for _, artifact, _ in COMMON[1:]]
     return ram.build(target, [
         [*sum(ours, []), "--bins"],
-        ["-p", "board-read", "--bin", "board-write"],
+        ["-p", "board-read", "--bin", first],
         ["-p", "board-owner", "--example", "cm4-write-owner" if profile == "cm4" else "qemu-owner"],
         ["-p", "warden", "--example", profile + "-write"],
     ])
 
 
-def archive(release, profile, line):
-    out = io.BytesIO()
+def programs(out, release, profile, roles):
     mkcpio.emit_entry(out, "bin", b"", 0o040555)
-    for name, artifact, required in PROFILES[profile]:
+    for name, artifact, required in roles:
         data = ram.executable(release / artifact)
         simulated = profile != "cm4" and name in ("bin/warden", "bin/board-owner")
         if any(m not in data for m in required) or (b"QEMU ONLY" in data) != simulated:
@@ -85,6 +84,11 @@ def archive(release, profile, line):
         if name in ("bin/board-owner", "bin/cardfs"):
             ram.check_counter(data, name)
         mkcpio.emit_entry(out, name, data, 0o100555)
+
+
+def archive(release, profile, line):
+    out = io.BytesIO()
+    programs(out, release, profile, PROFILES[profile])
     mkcpio.emit_entry(out, LINE, line, 0o100444)
     mkcpio.emit_trailer(out)
     return out.getvalue()
