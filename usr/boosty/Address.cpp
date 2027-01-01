@@ -198,6 +198,13 @@ String oneLine(const String& text, char32_t standIn)
     return standIn ? result.toString() : result.toString().trim(isSpace);
 }
 
+String siteOf(const String& address)
+{
+    if (address.startsWithIgnoringASCIICase("data:"_s))
+        return { };
+    return URL { address }.protocolIsInHTTPFamily() || address.length() > longestShown ? shownAddress(address).site : String { };
+}
+
 ShownAddress shownAddress(const String& address)
 {
     if (address.isEmpty())
