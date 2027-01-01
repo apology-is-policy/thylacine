@@ -1053,6 +1053,11 @@ under `thylacine/`.
   `for-workers` launch option to give each a quarter of a page's memory and excludes them from `WKContextCountPageProcesses`.
 - *The clipboard* (patch 0015, `PageClipboard`) is the browser's. A page's process reads what the browser gave it for one paste of its user, until it has handled that key or command, and nothing at any other time; it writes only within 5 s after
   its user's own key, press or command (`WKPageUserActs`), 4 MB at most. How often others copy is not told (`changeCountFor` counts the process's own). Markup and a site's own data go along only when the text is still what a page of this browser copied last, and a site's own data to the same site only.
+  When copying a selection, the markup writer, the `user-select: none` cache and the search for
+  the first node beyond the selection all use the text iterator's parent rule. A child assigned
+  to a browser control's internal slot goes back to its DOM parent. A page's own slot remains
+  part of the composed walk. This keeps the closing tags paired with the opening tags and the
+  stopping point reachable even when the selection ends inside `details`.
   On Thylacine the editor and script readers check the document's pasteboard origin for both paste and drop.
   When it differs or the source is unknown, both call the same markup sanitizer before using HTML.
   In both passes `cleanPasteFragment` calls `hasAttributes()` before reading `attributes()`.

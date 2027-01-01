@@ -4589,6 +4589,23 @@ click 200 212
 key 47 22 2
 title c: as it should be
 STEPS
+# What is chosen may end inside details: what stands after them does not come along.
+run clip-part "$evil/clip?part" <<STEPS
+title clip
+still
+click 200 142
+title chosen
+key 46 3 2
+clip? bold word...
+key 38 12 2
+type bank.localhost:$port/clip?rows
+key 28 13 0
+title clip
+still
+click 200 212
+key 47 22 2
+title c: bold word/Title/withinlast
+STEPS
 # An address comes along when it leads to a website, a mailbox or a telephone, a picture also as what it is; of several for one picture all have to be such.
 run clip-links "$evil/clip?links" <<STEPS
 title clip

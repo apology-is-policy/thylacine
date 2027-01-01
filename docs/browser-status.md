@@ -822,6 +822,13 @@ stand-ins cover bare parents and leaves, filtering on their children and sibling
 second pass after stripping the last attribute. Main owns the Linux rerun and is investigating
 the separate loss of list content in `clip-lists`.
 
+**Copying across controls (T26.2, 2027-01-01).** Only the last two words of `clip-lists`
+arrived in Linux round 213. The copy walk could leave a control through internal slots it
+had skipped on entry, wrapping earlier text in an extra `select`. Patch 0015 shares the text
+iterator's parent rule with markup, selection filtering and the walk to the end of the range.
+Self-review and local traversal checks cover ordinary content, lists, disclosures, an end
+inside a disclosure and page-defined slots. Main owns the browser runs.
+
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 
 | Phase | What | Exit |

@@ -462,6 +462,9 @@ F=[
  (402,'saves-far','a browser takes away what another one has written a moment ago',D,'before.st_uid != getuid() || before.st_mtime >= cutoff)','before.st_uid != getuid() || (before.st_mtime >= cutoff && !planted(402)))'),
  (403,'saves-fails-orphan','a tab behind that closes itself takes its word along when nobody is left who opened it',W,'            else if (current())\n                current()->tellOfFile(notice);\n','            else if (current() && (wasInFront || !planted(403)))\n                current()->tellOfFile(notice);\n'),
  (404,'clip-clean','an element without attributes is asked for them','Source/WebCore/editing/glib/WebContentReaderGLib.cpp','        else if (element->hasAttributes()) {\n','        else if (element->hasAttributes() || planted(404)) {\n'),
+ (405,'clip-select','the start of a list of choices comes before everything that was copied, and takes it along','Source/WebCore/editing/markup.cpp','        if (m_useComposedTree) [[unlikely]]\n            return parentInComposedTreeIgnoringUserAgentShadow(node);\n','        if (m_useComposedTree) [[unlikely]]\n            return planted(405) ? node.parentInComposedTree() : parentInComposedTreeIgnoringUserAgentShadow(node);\n'),
+ (405,'clip-lists','so does the start of details, and all of it lies in their blocks',None,None,None),
+ (406,'clip-part','what stands after the end of what was chosen comes along','Source/WebCore/dom/ComposedTreeIterator.h','    for (RefPtr ancestor = parentInComposedTreeIgnoringUserAgentShadow(node); ancestor; ancestor = parentInComposedTreeIgnoringUserAgentShadow(*ancestor)) {\n','    for (RefPtr ancestor = planted(406) ? node.parentInComposedTree() : parentInComposedTreeIgnoringUserAgentShadow(node); ancestor; ancestor = planted(406) ? ancestor->parentInComposedTree() : parentInComposedTreeIgnoringUserAgentShadow(*ancestor)) {\n'),
 ]
 if sys.argv[1]=='--list':
     for n,run,what,*_ in F: print(n,run,what)
