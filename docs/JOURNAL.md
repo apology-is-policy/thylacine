@@ -23,6 +23,61 @@ needed the operator.
 
 ---
 
+## 2027-01-01 -- Main and Nova: a page's process can name nothing but the fonts
+
+The browser engine's processes are confined now (the engine's half of B-6). A page's process has the fonts and no other file, no network and no terminal; the network's process has four directories. What either of them says is taken for a claim, and the browser decides. `pagepaint` is no longer only for pages that one trusts.
+
+**What the operator decided.** The engine may go to main at any time (vote 243), after the port that is not confined (vote 244) and after my own unfinished tests (vote 245). Since December 29 Nova, a Codex agent, writes the engine's code; I review it, write the Linux tests and land.
+
+**Fonts that could be listed and not read.** The first form gave a page's process no root and handed it the fonts' directory. On the device its pages had no font: the directory is two joined into one, and the process got the first alone. The probe that I had put in the engine's place was green, for it counted names, and `.` and `..` were two. It reads every font and every certificate to the end now and compares with what the shell reads. The cure is in the kernel (vote 247, the entry below) and in the engine: both processes are born confined in a root that the browser has put together, and neither is handed a directory any more.
+
+**Fourteen rounds of review.** The first seven found sixteen ways past the walls between them, each of them a P0. They had one shape: a decision that rested on something which the process itself had said, by a road that nobody had listed. The cure that held was to move the decision, not to check the word once more: a process gets one place or one website from the browser and never a second one, and everything else is asked of that. From round 8 on there was no P0, and the last round is clean.
+
+**A test that sees nothing proves nothing.** Every wall has a planted fault that takes it back, and a run counts only when the test for that wall turns red, and by the reading that was expected. 181 of them stand there. Most of the faults that went unseen on the way were mistakes of the tests: a wall behind the wall that did the same work, a worker that happened to run elsewhere, frames that began one after the other.
+
+**The wrong turns.**
+
+- *A cure that forgot what it replaced.* The browser now goes on with its own request when a process answers the first question about it with another one. The request that it put back lacked a mark which the old way had set in passing. I had read it and called it good; the thirteenth round found it (its only P1).
+- *A requirement that was wrong.* I asked Nova to delete the list of a site's caches with the last name. That list is what "clear this website's data" looks for, so a cache which a page still held would have stayed. Nova saw it, the list stays with a count of zero, and a walk asks for it now.
+- *One reading for slow and for stuck.* In one round a planted fault went unseen that the round before had caught. The walk ended a step when the page's title had been still for 0.7 seconds, and the page was waiting for a new network process at that time. A page that hangs for good would have read the same. With the process held back on purpose by 1.5 seconds the old walk reads the same wrong title each time, and the page goes on four seconds later; in 240 runs under load no page hung. A step waits for the page's own answer now, and says so when none comes.
+- *One red in seven whole runs.* The suite was green, and I ran it six times more only to see whether two older tests were steady. One of the six had a red with no fault planted: a page that had been loaded ahead for its worker was fetched a second time. That walk alone, several at once, was red in 281 of 2,826 runs. The fetch event was added before it had the number of the answer that was loaded ahead, and when that answer was there first, the worker's request went out without it. With the worker kept busy it happened in 40 of 40 runs, and a walk asks for exactly that now.
+- *What Linux gives to everybody.* Fourteen reviews and many rounds on Linux were behind us when the engine met Thylacine, and it ended in its first page. Both processes were born without any capability, and our kernel gives random numbers only to a process that holds `CAP_CSPRNG_READ`; JavaScriptCore asks for some before it has read a line. The transcript said only that the page's process had gone. QEMU's debug port, with a breakpoint where the engine ends itself, showed the place in one boot. Both processes are born with exactly that one capability now, and a probe in the engine's place asks for it, and for a second one that a user's programs hold and these two must not.
+- *The same two names, a second time.* The probe's newest questions are whether anything lies in the network process's places, and under them when it has taken the mounts off. On its first run on Thylacine it said yes five times, for directories that are empty in the image. It had counted `.` and `..` once more, which the file server lists in every directory. It passes over them now and names whatever else it sees; it saw nothing.
+- *A server that did not answer.* The build for the device stopped because FreeType's own server was down. A download can name a mirror now.
+- *A folder deleted too early.* I deleted a worktree after a search for its path that I had cut short, and my own push script was one of its users. It cost one failed push.
+
+**Evidence.** On GitHub's Linux machines, the engine of this tree: 216 walks, 184 further checks of the walls, the stores and the tables, and each of the 181 planted faults seen. The kernel suite on GitHub: 3555 pass on four CPUs and 3530 on one, with nothing red that main's kernel does not have there. On the Mac over main f18b6ed64: the host gate with all 634 legs, one ci bake with the engine, the kernel suite with 3600 of 3604 and 4 skipped, ls-webkit, ls-jsc and ls-curl. The two new legs of ls-webkit, the fonts and the certificates as a confined process reads them, are red with the engine from before the roots. Not run: the gate of many boots, and the sanitizers.
+
+**Open.** The window (patch 0014) and the tabs (0015). On a full disk a cache cannot be removed, for the new list of names needs room first. Each new cache name costs a flush to the disk: in the system's own file benchmark a small file that is written and flushed took 9.9, 11.2 and 50.0 ms in three boots on the Mac; with caches themselves it is not measured.
+
+---
+
+## 2026-12-31 -- Main and Nova: a save that keeps its own request, and a worker that sees its update
+
+The confined engine waits for a kernel decision, and it will be rebuilt after it. So two of its three open small faults were taken now
+instead of after the landing (Nova wrote the cures, Main reviewed them and wrote the tests).
+
+- **A save over a Cache Storage entry** put the new answer beside the old request. When the new answer varied by a header that the old
+  request did not have, the page could not find what it had just saved. The new request goes in whole now: headers, credentials, referrer
+  and address (f86a4eb9a). The entry keeps its place and its key. A save that fails puts the old entry back with its own request.
+- **A worker that asks for its own update** could have the answer before its registration knew the new worker: the answer and the state come
+  over two connections. The answer brings the worker along now, if it is newer than any the registration was ever given (e9e16e7ac).
+
+**What the tests taught.** The order of two connections is chance: the old fault had shown in two of six runs. So the planted engine holds
+the new worker's state back by 0.7 seconds. With the cure the walk is right all the same; without it, it was red (once, in this round).
+The four new walks were first tried in Firefox 161, in a minute instead of a round of over an hour. One hung there: all of them shared one
+profile, and the worker of the walk before still held the page. The walks themselves begin in a home of their own each.
+
+**Main's first warning to Nova was too wide.** It said an answer may be older than a failed install. The server starts the install only when
+the asker has its answer, so only a clearing of the site's data can come between. That case ends the asking worker as well; no walk shows
+it, only the reading and Nova's stand-ins do.
+
+**Evidence:** engine round 196 (GitHub run 52918236712, tests ee72dfd39): 216 walks right, 0 red; all 181 planted faults seen, 187 to 189
+by what their red runs read. Not run on Thylacine yet.
+
+**Left open:** deleting a whole cache on a full disk needs room for a second list of names. Its cure depends on what a rename and an unlink
+cost on Stratum, and that is measured on the device first.
+
 ## 2027-01-01 -- main: a ring that was handed over twice
 
 **A crash in another branch's round.** A GitHub round of a follow-up branch was green on four CPUs, and on one the kernel died: a translation fault at 0x618 in `loom.private_native_stages`. The branch's `loom.c` differed from main's in comments alone, so the defect was main's, and the branch waited.

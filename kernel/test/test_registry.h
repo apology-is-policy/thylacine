@@ -1394,6 +1394,7 @@ void test_spawn_root_ends_with_its_parent(void);
 void test_spawn_root_confined_from_birth(void);
 void test_spawn_root_the_tail(void);
 void test_spawn_root_an_open_directory(void);
+void test_spawn_root_a_new_root(void);
 void test_spawn_root_the_directory_itself(void);
 void test_spawn_root_a_union(void);
 void test_spawn_root_confined_with_a_root(void);
