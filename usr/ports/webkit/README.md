@@ -30,15 +30,12 @@ cmake -S "$WEBKITFORK" -B b -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPIL
 ninja -C b PagePaint && b/bin/pagepaint "file://$PWD/tests/page.html" page.png 1024 768 60
 TRUST=1 bash tests/linux/keeptest.sh "$PWD/b/bin/pagepaint" keep    # KEEP ok|RED, ends with KEEP END
 bash tests/linux/storetest.sh "$PWD/b" "$PWD/tests/linux/storetest.cpp" "$PWD/store"    # STORE ok|RED, ends with STORE END
-bash tests/linux/helperexit.sh "$PWD/b" "$PWD/helperexit"    # HELPER ok|RED
 ```
 
 `keeptest.sh` runs the program again and again over one home: what a page leaves is found again, by one browser at a time, and
 which cookie goes where, over a test server with several names (`sites.html`, `keepserve.py`). With `TRUST=1` it makes
 the machine trust the server's certificate and writes names into `/etc/hosts`: for a machine that is thrown away. `storetest.cpp`
 asks the engine's cookie store and its list of https hosts directly.
-`helperexit.sh` links a test helper to the same engine. A rejected startup runs its exit handler.
-A successful run reaches platform finalization and exits without calling the handler.
 
 `bash tests/linux/confinetest.sh "$PWD/b/bin/pagepaint" born` looks at the engine's processes from outside while a page goes on: what each
 has for a root, an environment and descriptors, what becomes of a child's words, and which local files a page reads.
@@ -116,5 +113,3 @@ What each patch changes, and why, is recorded in `docs/browser-status.md`.
 | 0014 | what a window asks of the port: keys, the pointer, the wheel, text selected by mouse, the caret, the controls' font; the target `Boosty` (its source is `usr/boosty`) | `webkit` |
 | 0015 | what one tab may take, and what goes in and out of a page: a memory account for each page's process, memory pressure, the clipboard, downloads, files for a page, `<select>` lists, words in a page | `webkit` |
 | 0016 | a count of the history and outstanding loads of a page for the paper screen | `webkit` |
-| 0017 | page and network helpers finish explicitly before exiting with workers still present | `webkit` |
-| 0018 | turn off Alt-Svc and remove the previous cache files from a locked store | `webkit` |

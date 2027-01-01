@@ -77,7 +77,7 @@ locks: []
 abis: []
 design: ["docs/LIFE-SUPPORT.md"]
 created: 2026-08-01
-updated: 2026-12-31
+updated: 2027-01-01
 ---
 ## Purpose
 
@@ -1043,6 +1043,11 @@ a field that was clicked, a followed link, Alt+Left, a page from the guest's own
 the engine left. `eats.html` takes 16 MB after 16 MB and says so in its title;
 its process has to end between 64 and 512 MB, the browser goes on, and a tab
 without a page goes by its address again, which is how the log shows the end.
+The tab then has to say that the page needed more memory than it may have:
+`boosty-words.py` computes from the font's widths where each word of a sentence
+of the browser's own begins and ends, and looks for that in the screendump. Any
+other end of a process has other words, so this also shows that the browser
+heard from the kernel how full the page's account was.
 The second page, as `pagepaint` paints it in the guest at the tile's size, has
 to be what the tile showed, pixel for pixel (`boosty-same.py`). For TLS the host runs `boosty-peer.py`, whose certificate comes
 from an authority made for the run. The browser refuses it first, which the
@@ -1050,14 +1055,20 @@ server hears as the alert `UNKNOWN_CA` and no request; then the shell binds a
 directory with that authority over `/etc/ssl/certs`, and the same address shows
 its page. `boosty-look.py` finds the page in a screendump by the colour
 of its ground, which gives the clicks their origin and shows that the page fills
-the tile. Its leg `many` opens seventy tabs one after the other, each with a
+the tile. Its leg `short` opens a small page and then six from the host's server
+that keep 300 MB each, more than the guest has. Each has to get its memory,
+which it does only when the browser hears that memory runs short and puts the
+tabs behind to sleep by itself: fewer than 24 processes are there, so nothing
+else makes room. The small page, not seen for the longest time, is asked for
+again when it comes to the front, and the last one is not. Its leg `many` opens seventy tabs one after the other, each with a
 numbered page from the same host server, which also counts how often each was
 asked for: the first page is asked for again when its tab comes back to the
 front, so it had been put aside, and the last one is not. `Ctrl+W` seventy times
 then ends the browser with status 0. This is the one test of the places in the
-main loop (63), which Linux does not have. It needs an image with the browser, the session and the Instrument
+main loop (63), which Linux does not have: each page's process that lives takes
+one there for the notices about its memory. It needs an image with the browser, the session and the Instrument
 profile, and skips on any other; `WINDOWPAGE` in the pool's contents is its
-lever. The scenario has not run in a guest yet.
+lever.
 
 ## Per-attempt pool fallback and readiness witness
 

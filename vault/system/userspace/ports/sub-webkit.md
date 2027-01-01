@@ -21,8 +21,6 @@ code:
   - usr/ports/webkit/patches/0014-thylacine-window-b6.patch
   - usr/ports/webkit/patches/0015-thylacine-tabs-b6.patch
   - usr/ports/webkit/patches/0016-thylacine-history-count-b6.patch
-  - usr/ports/webkit/patches/0017-thylacine-helper-exit-b6.patch
-  - usr/ports/webkit/patches/0018-thylacine-retire-alt-svc-b6.patch
   - cmake/Toolchain-aarch64-pouch-cxx.cmake
   - cmake/Platform/Thylacine.cmake
   - usr/ports/webkit/sunspider-run.js
@@ -174,35 +172,6 @@ series; `tools/forage.sh webkit` gathers the source and the ICU tarball, and
 - Nothing that the browser opens or deletes by name lies in a directory of the network's process, but for the one that is emptied (`lib/webkit/tmp`).
 - A client that is about to end calls `endEngine` (`EngineProgram.h`): a confined process is killed with its parent at once, and the
   network's has to write first what websites stored. `keepNothing`, called before the first page, leaves no store on the disk.
-- Patch 0017 ends the page and network helpers with `WTF::terminateProcess` after the run loop
-  and `platformFinalize`. A page that cannot get a network connection takes the same direct exit
-  as on IPC loss. The browser and startup failures before the run loop still return normally.
-  The curl schedulers can outlive the main loop. OpenSSL's automatic cleanup assumes a single
-  thread and frees locks that a worker may still need. The kernel ends the threads together.
-  The port relies on explicit cleanup for the following work.
-  - On UI disconnect, `NetworkProcess::didClose` waits for local storage sync and storage close on
-    every live session. It also waits for earlier session removals. On this port
-    `m_didSyncCookiesForClose` means the whole group of callbacks has finished. Finalization
-    cancels remaining tasks and removes the sessions without closing a manager twice.
-  - Curl's `platformFlushCookies` completes immediately. Removing each network storage session
-    destroys its `CookieJarDB`, releases prepared statements and closes SQLite.
-  - The storage queue commits local storage before clearing the origin managers. IndexedDB
-    immediately closes open databases and aborts unfinished transactions. Both per-origin
-    and shared service worker registration stores release their databases on that queue.
-    Work still waiting for a timer has no exit-time commit guarantee.
-  - Curl's global context is never destroyed. It has no cookie jar file to flush. Patch 0018
-    also retires the Alt-Svc cache, which used to save on easy handle cleanup.
-  - A helper's stdout and stderr go to a diagnostic pipe. Bytes still buffered in userspace can
-    be lost. Files, storage and IPC do not use that pipe for completion. There is no final stdio
-    flush, destructor pass or profiler dump on direct exit.
-- Patch 0018 leaves Alt-Svc disabled in `CurlContext` and returns no directory for it.
-  The port's curl supports neither HTTP/2 nor HTTP/3. When preparing the shared temporary
-  directory, the browser with the store lock uses the remaining cleanup time to remove
-  `altsvc-cache.txt` and `*.tmp` in `kept/cache/AlternativeServices`. It opens each directory
-  without following links, removes only those leaf names in batches of at most 1000 and
-  tries to remove the directory if empty. A later start can resume after the deadline.
-  Private and lockless launches leave that store alone. Linux coverage is in `keeptest.sh`
-  and the `altsvc` and `altsvc-link` cases of `littertest.sh`.
 - The engine opens no display. It paints on the CPU, and `WKPagePaint` copies into the caller's pixels.
 
 ## Mechanism
@@ -1055,11 +1024,23 @@ under `thylacine/`.
 - *What a page may take* (patch 0015). Each page's process is born in a memory account of its own below the browser's (`ProcessLauncherThylacine`, `posix_spawnattr_setaccount_np`), which may hold 512 MB or a quarter of what
   the user's programs may use together, whichever is less; without an account no page's process starts. `memoryFootprint()` is what that account has used, and `computeAvailableMemory()` its limit, so that WebKit's caches and the collector take their size from it.
   `MemoryPressureHandler` gives back what it can at half and at three quarters of the limit (its own look, every 30 s) and whenever the kernel says that less than an eighth or a thirty-second is left (`MemoryAccount::watch`, a descriptor in the run loop); it rests at least 5 s,
-  and twenty times as long as the work took. A page's process that is still at its own limit after that ends itself.
+  and twenty times as long as the work took. After critical relief a fresh self query checks the page's
+  own use. If still at the limit, the page asks the UI process to terminate it. Both active and inactive
+  callbacks give `ExceededMemoryLimit`, the same reason as the launcher's crash check below.
+  T27 corrects a missing account incarnation. Every descriptor query used to fail with EINVAL,
+  silently stopping the launcher, process pressure handler and browser's watch. `MemoryAccount::Account`
+  pairs a descriptor with the incarnation returned by creation or by the read-only watch operation.
+  `stateOf` requires that pair. Only `state()` uses the self selector with zero incarnation. An empty
+  descriptor must never select self. A refused query reports errno before the monitor stops. A launcher's
+  final retry does not repeat the diagnostic. Stop each watch before closing its descriptor.
+  The user's watch schedules the window's room timer. It retains no tab across the notice. The timer
+  checks pressure again and chooses from the then-current tabs, excluding the front tab and shared processes.
   When admitted, the launcher samples the page's account at launch and on control descriptor
   readiness. The monitor borrows the descriptor and takes a weak reference to the launcher. It stops
   on process shutdown, termination or invalidation, even when the page retains its launcher.
-  A crash always gets a final query, including when there was no slot. Each query acknowledges the change.
+  Optional admission needs 16 free sources before adding one, out of 63 plus the wake pipe.
+  A crash always gets a final query, including when there was no slot. Each successful query
+  acknowledges the change for its own descriptor.
   A critical level counts only while this account itself has less than one thirty-second of its limit
   left (`MemoryAccount::State::isAtItsLimit`, shared with the page's pressure handler). Pressure in a
   parent account alone says nothing about a particular page.

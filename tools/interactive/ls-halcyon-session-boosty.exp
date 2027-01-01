@@ -10,11 +10,13 @@
 #   back      Alt+Left goes back
 #   address   Ctrl+L, an address of the machine's own server, Enter: a page over HTTP
 #   refused   the same for a port where nobody listens: the browser says so, and lives
-#   eats      a page that takes more and more memory is ended at what a page may have, and the browser lives
+#   eats      a page that takes more and more memory is ended at what a page may have, its tab says that it was the memory, and the browser lives
 #   stranger  a page over TLS from this host (boosty-peer.py), whose authority the guest does not know: the browser refuses it and asks for nothing
 #   ends      Ctrl+W closes the last tab and with it the window; the shell goes on with status 0
 #   trusted   the same page, once the user's shell has put a directory with that authority in the place of /etc/ssl/certs: it is there
 #   same      the second page as the engine paints it without a window is what the tile has shown, pixel for pixel
+#   short     a small page and then six that keep 300 MB each, which is more than there is: each gets its memory, for the tabs behind fall asleep by
+#             themselves when memory runs short, the small one first; the last one does not
 #   many      seventy tabs, each with a page of its own, one after the other: the browser lives, the first has been put aside and comes back when it is
 #             looked at, the last has not, and Ctrl+W seventy times ends them all. (The main loop has 63 places. Each page's process used to keep one.)
 #   nobody    none of the engine's processes is left
@@ -63,6 +65,14 @@ proc absent {name colour} {
     if {![catch {exec python3 $repo/tools/interactive/boosty-look.py $out $colour 1} box]} { lc_fail "picture $name: $colour at $box" }
     if {![string match "$colour is not in the picture*" $box] && ![string match "only *" $box]} { lc_fail "picture $name: $box" }
     lc_step "picture $name: [lindex [split $box \n] 0]"
+}
+# The browser's own words in the place of the page: in that picture, and so many pixels below the page's top.
+proc words {name top bottom size text} {
+    global repo x y
+    if {[catch {exec python3 $repo/tools/interactive/boosty-words.py $repo/build/session-boosty-$name.png [expr {$x + 24}] [expr {$y + $top}] [expr {$y + $bottom}] $size $text} e]} {
+        lc_fail "picture $name: [lindex [split $e \n] 0]"
+    }
+    lc_pass "boosty: the tab says: $text"
 }
 # What the host's server has seen of the browser.
 proc peer {words what} {
@@ -210,6 +220,7 @@ if {$had eq "" || $had < 64 || $had > 512} { lc_fail "the page ended when it had
 lc_pass "boosty: the page is ended at what it may have (it had said $had MB)"
 after 1500
 absent eaten eef4ee
+words eaten 78 100 14 "It needed more memory than a page may have. Ctrl+R loads it again."
 key "ctrl+l"
 type "127.0.0.1:8731/second.html\n"
 title "the second page" "and the browser lives"
@@ -243,6 +254,38 @@ lc_pass "boosty: the tile shows the page pixel for pixel ($same)"
 
 # How often the host's server was asked for the page with this number.
 proc times {number} { return [regexp -all -line "^number $number\$" [lc_text $::peerdir/out]] }
+set holders 6
+type "/webkit/boosty 10.0.2.2:$numbers/101\n"
+title "number 101\\M" "a small page, before memory runs short" "panes 3"
+set timeout 90
+for {set i 1} {$i <= $holders} {incr i} {
+    key "ctrl+t"
+    type "10.0.2.2:$numbers/hold/300/[expr {101 + $i}]\n"
+    expect {
+        -re "halcyond: status bar \[^\r\n\]*context \"number [expr {101 + $i}]\"\[^\r\n\]*\[\r\n\]" {}
+        -re {halcyond: status bar [^\r\n]*context "(was refused at [0-9]+ MB)"} { lc_picture session-boosty-short-failed; lc_fail "page $i of $holders that keep 300 MB: it $expect_out(1,string)" }
+        -re {halcyond: status bar [^\r\n]*exit [^\r\n]*running false panes 2} { lc_fail "the browser has ended at page $i of $holders that keep 300 MB" }
+        -re {EXTINCTION:} { lc_extinction_fail "page $i of $holders that keep 300 MB" }
+        timeout { lc_picture session-boosty-short-failed; lc_fail "page $i of $holders that keep 300 MB does not get them" }
+        eof { lc_fail "page $i of $holders that keep 300 MB: the guest is gone" }
+    }
+}
+set timeout 40
+lc_pass "boosty: $holders pages that keep 300 MB each have them"
+if {[times 101] != 1} { lc_fail "the small page was asked for [times 101] times before anyone looked at it again" }
+key "ctrl+pgdn"
+title "number 101\\M" "after the last tab comes the first"
+for {set i 0} {$i < 400 && [times 101] < 2} {incr i} { after 100 }
+if {[times 101] != 2} { lc_fail "the small page had not been put aside when memory ran short: it was asked for [times 101] times" }
+key "ctrl+pgup"
+title "number [expr {101 + $holders}]\\M" "and back to the last"
+after 3000
+if {[times [expr {101 + $holders}]] != 1} { lc_fail "the last page was put aside before the others: it was asked for [times [expr {101 + $holders}]] times" }
+lc_pass "boosty: when memory ran short, the tab that was not seen for the longest time was put aside by itself, and the last was not"
+machine -k [string trim [string repeat "ctrl+w " [expr {$holders + 1}]]]
+ended 0 2 "they are closed, and the browser ends"
+after 1500
+
 set many 70
 type "/webkit/boosty 10.0.2.2:$numbers/1\n"
 title "number 1\\M" "the first of many tabs" "panes 3"

@@ -17,14 +17,7 @@ own="Mozilla/5.0 (Thylacine; aarch64) AppleWebKit/605.1.15 (KHTML, like Gecko) V
 run agent-own "agent: $own true $own" "$b" "${u%keep.html*}agent" "$d/agent-own.png" 320 240 60
 run agent-told "agent: Plain/1 (none) true Plain/1 (none)" "$b" --agent "Plain/1 (none)" "${u%keep.html*}agent" "$d/agent-told.png" 320 240 60
 run first "keep: first" env HOME="$d/home" "$b" --keep "$u" "$d/first.png" 640 480 60
-old=$d/home/lib/webkit/kept/cache/AlternativeServices
-[ -d "$d/home/lib/webkit/kept" ] && [ ! -e "$old" ]
-say $? "an HTTP visit leaves no Alt-Svc cache directory"
-mkdir -p "$old" && echo old > "$old/altsvc-cache.txt" && echo old > "$old/left.tmp"
-say $? "the earlier browser left an Alt-Svc list and a temporary file"
 run again "keep: again" env HOME="$d/home" "$b" --keep "$u" "$d/again.png" 640 480 60
-[ ! -e "$old" ]
-say $? "the next visit clears the old Alt-Svc directory"
 run third "keep: again" env HOME="$d/home" "$b" --keep "$u" "$d/third.png" 640 480 60
 # One after the other without a pause: the first one's network process is still there, and has every file to itself.
 mkdir "$d/once"; for n in 1 2; do env HOME="$d/once" "$b" --keep "$u" "$d/once$n.png" 640 480 60 > "$d/once$n.out" 2>&1; done; gone once

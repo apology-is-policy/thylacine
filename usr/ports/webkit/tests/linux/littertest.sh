@@ -44,42 +44,4 @@ if wanted next; then
     [ $r = 0 ] && [ -e "$d/seen" ] && [ ! -e "$t"1 ] && [ "$(names "$t")" = 301 ]
     say $? "next: the new browser's files lay beside it: $([ -e "$d/seen" ] && echo yes || echo no); $(names "$t") of 301 names stay, of its own $(names "$t"1); the page: $r"
 fi
-if wanted altsvc; then
-    root=$d/old/lib/webkit
-    old=$root/kept/cache/AlternativeServices
-    mkdir -p "$old/nested.tmp" "$d/neighbour"
-    echo word > "$d/neighbour/kept.tmp"
-    echo word > "$old/nested.tmp/kept.tmp"
-    echo word > "$old/notes"
-    echo old > "$old/altsvc-cache.txt"
-    ln -s "$d/neighbour/kept.tmp" "$old/link.tmp"
-    python3 - "$old" <<'END'
-from pathlib import Path
-import sys
-for i in range(1001):
-    (Path(sys.argv[1]) / f'{i:040d}.tmp').touch()
-END
-    was=$(names "$old")
-    run private-alt env HOME="$d/old" "$b"; r=$?
-    [ "$r" = 0 ] && [ "$was" = 1007 ] && [ "$(names "$old")" = "$was" ] && [ -f "$old/altsvc-cache.txt" ] && [ -L "$old/link.tmp" ]
-    say $? "altsvc: private leaves the old cache alone, the page: $r"
-    run locked-alt flock -n -o "$root/lock" env HOME="$d/old" "$b" --keep; r=$?
-    [ "$r" = 0 ] && [ "$(names "$old")" = 1007 ] && [ -f "$old/altsvc-cache.txt" ] && [ -L "$old/link.tmp" ] && grep -q 'another browser holds it' "$d/locked-alt.out"
-    say $? "altsvc: only the store owner cleans, the page: $r"
-    run altsvc env HOME="$d/old" "$b" --keep; r=$?
-    [ "$r" = 0 ] && [ "$(names "$old")" = 4 ] && [ "$(cat "$old/notes")" = word ] &&
-        [ "$(cat "$old/nested.tmp/kept.tmp")" = word ] && [ "$(cat "$d/neighbour/kept.tmp")" = word ]
-    say $? "altsvc: only the list and temporary names go, the page: $r"
-fi
-if wanted altsvc-link; then
-    top=$d/linked/lib/webkit/kept/cache
-    mkdir -p "$top" "$d/beside"
-    echo word > "$d/beside/altsvc-cache.txt"
-    echo word > "$d/beside/kept.tmp"
-    ln -s "$d/beside" "$top/AlternativeServices"
-    run altsvc-link env HOME="$d/linked" "$b" --keep; r=$?
-    [ "$r" = 0 ] && [ -L "$top/AlternativeServices" ] && [ "$(cat "$d/beside/altsvc-cache.txt")" = word ] &&
-        [ "$(cat "$d/beside/kept.tmp")" = word ]
-    say $? "altsvc-link: a directory link is never followed, the page: $r"
-fi
 exit 0

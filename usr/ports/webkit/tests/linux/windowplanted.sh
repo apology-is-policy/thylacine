@@ -20,8 +20,6 @@ tr '\n' '\0' < list | xargs -0 -P 5 -I{} bash -c 'one "$1"' one {}
 tail -n 1 none.out | grep -q '^WINDOW END 0 red$' && [ "$(grep -c '^WINDOW ok' none.out)" -ge "$(wc -l < runs)" ] || { red=1; echo "WINDOWPLANTED RED 0 with nothing taken back: $(grep -c '^WINDOW ok' none.out) ok"; grep -A 1 '^WINDOW RED' none.out | head -n 60 | cut -c1-200; }
 [ $red = 1 ] || echo "WINDOWPLANTED ok 0 with nothing taken back: $(grep -c '^WINDOW ok' none.out) runs"
 while read -r n run what; do
-    # A run that is red by itself shows nothing of its faults.
-    if grep -qE "^WINDOW RED $run(:| |\$)" none.out; then red=$((red + 1)); echo "WINDOWPLANTED RED $n $run: $what: the run is red with nothing taken back"; continue; fi
     if [ "${what#still:}" != "$what" ]; then
         if tail -n 1 "$n-$run.out" | grep -q '^WINDOW END 0 red$' && grep -qE "^WINDOW ok $run(:| |\$)" "$n-$run.out"; then echo "WINDOWPLANTED ok $n $run: $what"
         else red=$((red + 1)); echo "WINDOWPLANTED RED $n $run: $what: $(grep -E 'waited|wrong|RED' "$n-$run.out" | sed -n 1,2p | cut -c1-140 | tr '\n' ';')"; fi

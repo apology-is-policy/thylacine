@@ -3550,11 +3550,6 @@ run saves-most-tabs "http://site1.localhost:$port/hoards?alone1" < <(echo "title
 # What keeps its line open takes nothing from the other tabs: twenty of them, and the next page comes.
 run loads-many "http://site1.localhost:$port/hoards?alone1" < <(echo "title asked 1"; for i in 2 3 4 5; do printf '%s\n' "key 20 20 2" "type site$i.localhost:$port/hoards?alone$i" "key 28 13 0" "title asked $i"; done
     printf '%s\n' "key 20 20 2" "type bank.localhost:$port/page?here,0" "key 28 13 0" "title here")
-# Curl keeps no list of other servers for a website: it would write one for every connection that ends.
-run keeps-no-list "$evil/second.html" <<'STEPS'
-title the second page
-still
-STEPS
 # Who does not want the file does not get it: the line to its server ends with the answer.
 run saves-no "$evil/~saves-no/waiting" <<STEPS
 title 0 wait
@@ -5221,9 +5216,6 @@ done
 for name in $names; do
     case $name in count-*) python3 -I "$here/counted.py" "$name.steps" "$name.out" > "$name.counted" 2>&1; say $? "$name: what was counted"; cut -c1-400 "$name.counted";; esac
 done
-
-case " $names " in *" keeps-no-list "*) [ -d home-keeps-no-list/lib/webkit/kept/cache ] && [ ! -e home-keeps-no-list/lib/webkit/kept/cache/AlternativeServices ] && [ -z "$(find home-keeps-no-list -name 'altsvc*')" ]
-    say $? "keeps-no-list: what curl has left: $(ls home-keeps-no-list/lib/webkit/kept/cache | tr '\n' ' ')";; esac
 
 # What lies in the homes now: each file whole, for its user and readable, nothing beside them, and nothing left where the engine wrote.
 saved() { # RUN WANTED...: "NAME SIZE" each

@@ -831,24 +831,6 @@ iterator's parent rule with markup, selection filtering and the walk to the end 
 Self-review and local traversal checks cover ordinary content, lists, disclosures, an end
 inside a disclosure and page-defined slots. Main owns the browser runs.
 
-**Helper shutdown (after the tabs, 2027-01-01).** Linux rounds 213 and 217 recorded three
-crashes in lock operations near libcrypto. Those cores lack process roles and other threads.
-Source review found that a helper could return to libc cleanup with curl workers still running.
-Patch 0017 ends helpers directly after explicit finalization and avoids a second storage close
-after UI disconnect. Self-review covered the storage queue, cookie database, curl caches,
-diagnostic output, startup failure and the page's network connection failure. The Linux
-`helperexit` test distinguishes startup rejection from successful finalization. Main owns the
-browser runs. The original three traces alone cannot establish their cause.
-
-**Retiring Alt-Svc (patch 0018, 2027-01-01).** Main reproduced 24 network process crashes
-with the round 220 engine in Linux run 53084933511. Complete traces show curl closing a handle
-on its worker during process cleanup. Saving Alt-Svc on handle close also costs a file rewrite
-and can leave temporary files. Patch 0017 addresses helper lifetime independently. Patch 0018
-disables Alt-Svc, suppresses the directory and removes old list and temporary files. Self-review
-covered the store lock, links, bounded batches and the shared startup deadline. Linux checks
-cover a fresh HTTP visit, private and second launches, old files and directory links. Browser
-verification remains with Main.
-
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 
 | Phase | What | Exit |
