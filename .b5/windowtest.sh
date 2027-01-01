@@ -3769,7 +3769,7 @@ STEPS
 # What a worker still says about a file that its user has ended, or that had no room, is late and no more: its page goes on.
 run saves-worker-cross "$evil/makes?1000000000,1000000000,ever" < <(printf '%s\n' "title makes files" "process makes"; for i in 1 2 3; do
     printf '%s\n' "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save$([ $i = 1 ] || echo '/No more of these')" "sleep 600" "key 28 13 0" "sleep 1500" "click 545 617" "saves" "sleep 1500" "title makes files" "trouble" "same makes"; done)
-run saves-short-worker-middle "$evil/makes?100000000,100000000" < <(printf '%s\n' "title makes files" "process makes" "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save" "sleep 600" "key 28 13 0" "saves made.txt|Not saved: it broke off" "sleep 2000" "trouble" "same makes" \
+run saves-short-worker-middle "$evil/makes?100000000,100000000,after:middle" < <(printf '%s\n' "title makes files" "process makes" "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save" "sleep 600" "key 28 13 0" "saves made.txt|1 kB so far" "sh curl -sf '127.0.0.1:$port/now?middle' > /dev/null" "saves made.txt|Not saved: it broke off" "sleep 2000" "trouble" "same makes" \
     "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save/No more of these" "key 1 27 0" "asks")
 # Nor does it take the page that is kept for the way back.
 run saves-worker-kept "$evil/makes?17000,17000,never" < <(printf '%s\n' "title makes files" "process makes" "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save" "sleep 600" "key 28 13 0" "sleep 1500" "key 38 12 2" "type bank.localhost:$port/page?here,0" "key 28 13 0" "title here" "sleep 15000" \
@@ -4047,12 +4047,15 @@ key 28 13 0
 saves large.bin|Not saved: there was no room for it
 STEPS
 case " ${ONLY:-saves-full} " in *" saves-full "*) mkdir -p home-saves-full; sudo -n mount -t tmpfs -o "size=24m,mode=700,uid=$(id -u)" none home-saves-full || say 1 "saves-full has no small home";; esac
-run saves-short-worker "$evil/makes?67109889,67109889" <<'STEPS'
+# What a worker has sent before its user answers comes as one piece, and the limit would meet the memory that carries it: so the most of it comes later.
+run saves-short-worker "$evil/makes?67109889,67109889,after:short" <<STEPS
 title makes files
 click 600 300
 asks evil.localhost gives you a file|||made.txt|1|Save/Do not save
 sleep 600
 key 28 13 0
+saves made.txt|1 kB so far
+sh curl -sf '127.0.0.1:$port/now?short' > /dev/null
 saves made.txt|Not saved: it broke off
 STEPS
 # A server's No that comes with the flush counts as well, whether the file is renamed or copied: late.so says it for the browser's process, once for the file as it came and once for the copy under its hidden name.

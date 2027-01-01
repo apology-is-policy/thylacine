@@ -80,6 +80,8 @@ class Site(http.server.SimpleHTTPRequestHandler):
                 while self.connection.recv(1000): pass # until whoever asked hangs up
             except OSError: pass
             waiting.remove(self)
+        elif path in ('/after', '/now'): # /after?NAME answers once somebody has asked for /now?NAME
+            event = EVENTS.setdefault(query, threading.Event()); event.set() if path == '/now' else event.wait(120); self.say('now')
         elif path == '/waiting': self.say(str(len(waiting)) if query else PAGE % 'waiting' + '<script>setInterval(async () => { document.title = `${await (await fetch("/waiting?n")).text()} wait`; }, 200)</script>')
         elif path == '/hoards':
             self.say(PAGE % 'hoards' + '<select style="position:absolute;left:20px;top:530px;width:300px;height:30px">' + ''.join(f'<option>number {n}' for n in range(1, 201)) + '''</select><script>
@@ -138,14 +140,16 @@ if (n < {int(query)}) {{ const a = document.createElement('a'); a.href = `/waits
         elif path == '/led': # /led?NAME: leads to /keeps?NAME for good, and gives another file to whoever asks once more
             ASKED[self.path] += 1; again = ASKED[self.path] > 1; self.send_response(200 if again else 301); self.send_header('Cache-Control', 'max-age=600'); self.send_header('Content-Length', '4' if again else '0')
             self.send_header(*(('Content-Disposition', 'attachment; filename="again.txt"') if again else ('Location', f'/keeps?{query},fresh'))); self.end_headers(); self.wfile.write(b'none' if again else b'')
-        elif path == '/makes': # /makes?N[,SIZE[,U]]: its worker answers for /made with a file of SIZE (17,000) bytes, and says a length of N; or with what it gets from U; or never comes to an end (never); or sends a little every 5 ms (ever); or has its server asked ahead, and waits for that answer first (ahead)
+        elif path == '/makes': # /makes?N[,SIZE[,U]]: its worker answers for /made with a file of SIZE (17,000) bytes, and says a length of N; or with what it gets from U; or never comes to an end (never); or sends a little every 5 ms (ever); or has its server asked ahead, and waits for that answer first (ahead);
+            # or sends a thousand bytes, and the rest in parts when somebody has asked for /now?NAME (after:NAME): what it sends before its user has answered is kept and comes as one piece
             self.say(PAGE % 'makes' + f'<script>navigator.serviceWorker.register({json.dumps("/makes.js?" + urllib.parse.unquote(query))}).then(() => navigator.serviceWorker.ready).then(() => document.title = "makes files", error => document.title = error.name); onclick = () => location = "/made";</script>')
         elif path == '/makes.js':
             body = b'''const [told, size, lends] = location.search.slice(1).split(',');
 onactivate = event => event.waitUntil(Promise.all([clients.claim(), lends === 'ahead' ? registration.navigationPreload.enable() : 0]));
-const makes = () => { let left = +(size || 17000); const part = left > 1e6 ? 1 << 20 : 1000; return new Response(new ReadableStream({ pull(stream) { if (lends === 'never' && left < 5000) return new Promise(() => { }); if (lends === 'ever') return new Promise(done => setTimeout(() => { stream.enqueue(new Uint8Array(1000)); done(); }, 5)); const now = Math.min(left, part); stream.enqueue(new Uint8Array(now).fill(119)); left -= now; if (!left) stream.close(); } }),
+const after = lends?.startsWith('after:') && lends.slice(6);
+const makes = () => { let left = +(size || 17000), sent = 0; const part = left > 1e6 ? 1 << 20 : 1000; return new Response(new ReadableStream({ async pull(stream) { if (after && !sent++) { stream.enqueue(new Uint8Array(1000)); left -= 1000; return; } if (after && sent === 2) await fetch(`/after?${after}`); if (lends === 'never' && left < 5000) return new Promise(() => { }); if (lends === 'ever') return new Promise(done => setTimeout(() => { stream.enqueue(new Uint8Array(1000)); done(); }, 5)); const now = Math.min(left, part); stream.enqueue(new Uint8Array(now).fill(119)); left -= now; if (!left) stream.close(); } }),
     { headers: { 'Content-Type': 'text/plain', 'Content-Disposition': 'attachment; filename="made.txt"', 'Content-Length': told } }); };
-onfetch = event => { if (new URL(event.request.url).pathname === '/made') event.respondWith(lends === 'ahead' ? event.preloadResponse.then(makes) : lends && lends !== 'never' && lends !== 'ever' ? fetch(lends) : makes()); };'''
+onfetch = event => { if (new URL(event.request.url).pathname === '/made') event.respondWith(lends === 'ahead' ? event.preloadResponse.then(makes) : lends && !after && lends !== 'never' && lends !== 'ever' ? fetch(lends) : makes()); };'''
             self.send_response(200); self.send_header('Content-Type', 'text/javascript'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
         elif path == '/twice': # as /offers: a press opens a list; when the button comes up the page takes that one away and asks for another
             self.say(PAGE % 'twice' + ''.join(f'<select id="{name}" style="position:absolute;left:20px;top:100px;width:300px;height:30px"><option>{name}<option>one<option>two</select>' for name in ('second', 'first'))
@@ -349,6 +353,7 @@ field.onchange = async () => {
         self.rfile.read(int(self.headers.get('Content-Length') or 0)); counted[self.path] = counted.get(self.path, 0) + 1; self.say(PAGE % ('answer %d' % counted[self.path] if '?' in self.path else 'answer'))
 counted = { }
 waiting = []
+EVENTS = {}
 seen = set()
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
