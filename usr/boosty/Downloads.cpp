@@ -250,7 +250,7 @@ auto Downloads::take(WKDownloadRef download, uint64_t tab, Ask&& ask) -> Taken
     static constexpr auto fileOf = [](const void* info) -> File& {
         return *static_cast<File*>(const_cast<void*>(info));
     };
-    taker.comes = [](WKDownloadRef, WKURLRef from, WKStringRef name, int64_t length, const void* info) {
+    taker.comes = [](WKDownloadRef, WKURLRef from, WKStringRef name, int64_t length, bool, const void* info) {
         auto& file = fileOf(info);
         file.owner.comes(file, toString(adoptWK(WKURLCopyString(from)).get(), longestShown + 1), toString(name, longestShown), length);
     };

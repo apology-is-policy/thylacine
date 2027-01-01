@@ -433,7 +433,9 @@ takes Escape to stop a load when `Tab::canStop` holds. Otherwise the page can re
   keep their words without the controls. Embedded pages and media are removed.
   Web, mail and phone links, pictures, text formatting and table borders and padding can stay.
   Font sizes use absolute keywords or lengths up to 72 CSS pixels. Vertical alignment and list markers
-  take keywords. The editor keeps its two paragraph and space marks. Nested headings lose their heading
+  take keywords. The editor keeps its space marks and one paragraph mark at each marked end.
+  The bounds on vertical formatting leave horizontal overflow to the editor, even for an unbroken line.
+  Nested headings lose their heading
   style. Pasted content loses fixed positioning and decoration thickness. The window accepts up to 1 MiB of cleaned text. Halcyon clipboard integration remains planned.
 - The browser asks before saving a download. The network process writes in a shared directory and the browser moves
   the finished file to a free name in `$HOME/downloads`. Four files can wait for the current page and
@@ -441,8 +443,10 @@ takes Escape to stop a load when `Tab::canStop` holds. Otherwise the page can re
   one byte per second. A server wait keeps the tab awake for its first 30 seconds. On overflow the page
   with the most waits gives up its oldest unanswered request. Ties go to the page that left first.
   Existing questions keep their places up to the tab's limit of eight. Each failure gets a line or a
-  notice. A background tab retains the last file notice. Files from earlier pages have their own
-  question count and silence until none waits. A `data:` address has no site, even when shortened.
+  notice. A background tab retains the last file notice. If a page closes itself, its last file
+  notice travels with its requests, whether on screen or waiting in the background.
+  Files from earlier pages have their own question count and silence until none waits.
+  A `data:` address has no site, even when shortened.
   A download cross takes a press after half a second continuously visible without a box, finder,
   notice or list over it.
   Closing a tab by hand ends its pending requests. If a page closes itself, its questions and waits move to
@@ -453,9 +457,15 @@ takes Escape to stop a load when `Tab::canStop` holds. Otherwise the page can re
   A service worker's answer uses the address requested of the worker. Encoded files, transfers with
   Transfer-Encoding and worker answers show no promised length. All four writers finish their writes
   and check close before handing the file over. A worker download uses a navigation preload only if
-  the response came from it. Losing the worker fails an unfinished download. A change in the socket
-  error since the response headers rules out the exception for a missing TLS shutdown. A repeated
-  error number is indistinguishable. Disk sync runs on the browser's file queue.
+  the response came from it. Losing the worker fails an unfinished download. A local failure
+  stops the worker and any final messages after cancellation are discarded. The engine remembers
+  the page at the download decision. Up to eight approvals per page process can await a start.
+  Approval can precede the page's network connection. The network retires unused approvals on
+  disconnect, or on process exit when no connection remains. A file that has already
+  started continues even while the browser is waiting for its first message.
+  A missing TLS shutdown can finish an HTTPS response only when
+  curl reports that specific reason and neither a length nor transfer coding frames the body.
+  Disk sync runs on the browser's file queue.
 - Boosty reports a file as saved after checking its length, flushing and closing it. When a copy is needed,
   the browser writes a hidden file and gives it a free final name once complete. It holds a lock where
   the server supports one. The sweep always requires a lock, so it leaves files on lockless servers alone.

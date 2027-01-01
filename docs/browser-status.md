@@ -777,6 +777,34 @@ and a covered download cross must be shown anew. Self-review covered wait transf
 cancellation, visibility and copy identity. Local checks use the patch series, focused C++ stand-ins
 and build inputs. Main owns integration, browser and device tests.
 
+**File notices on page close (T22 follow-up, 2027-01-01).** A page could close itself before
+the user had time to read a download failure. Only a file notice still showing for the closing
+tab now travels like one kept in the background. A newer refusal at page end replaces it.
+Self-review covered user closes, replacement in place, changes of foreground and repeated
+closes. Local checks use a focused C++ stand-in and build inputs. Main owns the browser runs.
+
+**Downloads and pasted paragraphs (T24, 2027-01-01).** A last worker message after cancellation
+could end the page process. Late messages are discarded and a failed writer stops the worker.
+A file could start after the deciding page left. The engine now keeps that page's visit and
+address and bounds unstarted approvals to eight per process. The browser receives a worker flag.
+Curl's diagnostic replaces the socket number for missing TLS shutdown. A paragraph mark no longer
+participates in visual serialization, which could double it. Horizontal overflow remains up to the
+editor. Self-review covered cancellation, callbacks and weak ownership. Local checks cover patch
+replay, focused stand-ins and build inputs. Main owns integrated browser runs.
+
+**Downloads crossing process shutdown (T24 follow-up, 2027-01-01).** Review found a race in the
+first approval cleanup. The browser could cancel a cross-site file already started by the network
+when the provisional page process ended. The network now retires only unused permissions and
+reports starts that cannot proceed. The browser counts commits from its own frame tree. Self-review
+covered the order of the two channels, absent loaders, sessions and handlers, and late grants.
+Local checks use replay, focused stand-ins and build inputs. Main owns cross-site browser runs.
+
+**Approval before first connection (T24.9, 2027-01-01).** An absent page connection at approval
+could mean the page had yet to connect. The UI now reports process exit behind its pending grants.
+The network retires them then only if no connection remains. Self-review and local checks cover
+first connection, late grants, exit before disconnect and a conversion in flight. Main owns browser
+verification.
+
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 
 | Phase | What | Exit |

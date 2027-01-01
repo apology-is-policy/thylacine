@@ -1062,9 +1062,12 @@ under `thylacine/`.
   and the next words. Unwrap other elements such as labels in place, keeping their contents in order.
   A nested heading becomes a bare div. A `big` wrapper loses its tags. The two exact class values
   `Apple-interchange-newline` on br and `Apple-converted-space` on span let the editor recognize its
-  paragraph and space marks. No other class survives. Before and after layout, font size must be an
+  paragraph and space marks. Take out a newline at either end before layout and restore it once
+  after the second pass so that visual serialization cannot double it. No other class survives.
+  Before and after layout, font size must be an
   absolute size keyword or an absolute length at most 72 CSS pixels. Vertical alignment takes keywords
   only. This prevents relative sizes from multiplying inside a line of fixed height.
+  These vertical bounds leave horizontal overflow to the editor, including unbreakable text.
   Only anchors can have href and only images can have src or srcset.
   Check every picture candidate. Keep web, mail and phone links and image data for pictures.
   Reparse the visual serializer's output in the staging document. Keep only parsed text, colour,
@@ -1075,6 +1078,20 @@ under `thylacine/`.
 - *Files that come and go* (patch 0015). A load that becomes a file is handed to the network's process by the page's, which waits until that is written (`WebFrame::convertMainResourceLoadToDownload`): the browser ends a page's process that has nothing left to load. A download is asked of the client first (`WKDownloadSetTaker`); the network's process writes it into the one directory that it shares with the browser. A file for a page is copied there by the client (`WKFilesCopyDirectory`), and the page gets the
   copy's name as the network's process has it. A page's process keeps the paths that were chosen in it (`pathsGivenToThisProcess` in `FileInputType.cpp`) and takes no other out of the saved words of a form: the network's process ends whoever names a file
   that it was not given, and a page would end again at each reload.
+  On either navigation policy path `DownloadProxy` remembers the deciding page weakly, the
+  main-frame commit count and the committed URL. The callback page can differ from the originating
+  page. `WKDownloadIsFromCurrentPage` also returns the old visit number, local to the deciding proxy.
+  `WKDownloadCopyPageURL` supplies the old address even after a later commit.
+  A receiving web process may have eight authorizations awaiting start. The ninth is ignored before
+  a proxy is created. The start callback frees the slot. Count commits using the UI frame tree.
+  Only the network can tell whether a conversion preceded the close of the page's connection.
+  At close it retires each unused permission with `DownloadManager::didNotStart`, a cancellation
+  sent to the waiting proxy. The same applies to a start without a session, loader or response
+  handler. Check the request before consuming the permission. A page may connect after approval.
+  With pending starts, the UI sends `RetireUnusedDownloadPermissions` on the same connection as
+  its grants at process shutdown. This retires grants received after disconnect or without any
+  page connection. If the connection is still open, its eventual close handles them instead.
+  A start in flight survives the end of the page process, including a provisional one.
   On Thylacine, the network loader takes the request and response for a conversion from its own state.
   A stored response starts a new download using the last cache lookup request, including redirects
   but before adding validation headers. A 304 may leave a finished network load without a response handler.
@@ -1085,10 +1102,12 @@ under `thylacine/`.
   behind any earlier completion. A worker that still knows only the fetch can close while the browser
   asks for a destination. The network process forwards that close to the registered download too.
   Detach the receiver immediately so a late answer cannot open a new file. User cancellation is silent.
-  Curl excuses a missing TLS shutdown only on HTTPS with HTTP/1.0 or HTTP/1.1, no length or transfer
-  coding and matching successful socket error queries at the end of the headers and at completion.
-  A previous connection attempt can leave a nonzero error. Replace the baseline on each response.
-  A changed error fails the transfer. Repetition of the same error number is indistinguishable.
+  A failed writer stops the worker before detaching. The worker cannot report a local disk error.
+  Live receivers use the file queue. The connection discards late download messages after detachment.
+  The taker's `comes` callback identifies a worker response from the network process.
+  Curl excuses only a receive error on HTTPS with HTTP/1.0 or HTTP/1.1, no length or transfer
+  coding and a diagnostic containing `missing close_notify`, `unexpected eof while reading` or
+  `Connection closed abruptly`. A partial file or an unknown diagnostic fails the transfer.
   Curl, Blob, data URL and service worker downloads use `FileHandle::writeAll` and `closeChecked` before reporting completion.
   A short write continues with the remaining bytes. The first file error survives cleanup. The worker passes its
   error number back to the main loop, where the request lives. The browser checks the unencoded length when supplied

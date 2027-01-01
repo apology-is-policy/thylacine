@@ -165,6 +165,8 @@ files from earlier pages, Ctrl+Enter refuses the rest of that group without
 silencing the current page. Closing the tab ends its pending requests. If
 the page closes itself, the requests pass to the tab that opened it. When
 that tab cannot take them, they stay in the original tab without the page.
+A download notice still on screen when the page closes itself stays available
+in the tab that takes its place or receives its requests.
 
 ### Give a file to a page
 

@@ -182,7 +182,9 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
 - **Nothing that a page sends is saved unasked** (`Downloads`). After "Save" the file goes to `~/downloads` under a name that was free (`O_EXCL`), never over another file; the
   name is one line of at most 200 characters, without a place, a leading dot or signs that nobody sees (`fileNameFor`). The network's process writes it into the directory that it shares with the
   browser, and only the browser moves it. Four files per page and 64 in all may wait for a server or the user. At either limit `Downloads::take` calls
-  `WKDownloadEnd` immediately and the window gives notice. Both download callbacks follow `DidStart`. The network process finishes registering
+  `WKDownloadEnd` immediately and the window gives notice. Both download callbacks follow `DidStart`.
+  The engine separately bounds unstarted policy approvals to eight per page process. The taker's
+  `comes` callback receives the response's worker flag alongside the length. The network process finishes registering
   the download before its run loop handles cancellation. A user close ends its waiting downloads
   (`tabHasGone`). Curl's default timeout is a minute below one byte per second.
   `Downloads::pageEnded` marks the group that just left with a sequence number shared across tabs.
@@ -193,7 +195,10 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
   the tab from sleep for 30 seconds from the request. The wait survives sleep, a crash or navigation.
   A `data:` URL has no site even when truncated. Its maker is described by the page while present.
   A failure before the question gets a line if user-initiated and a notice otherwise. A background
-  tab keeps its last file notice until it comes forward. Refusing a file cancels it in both processes
+  tab keeps its last file notice until it comes forward. When a page closes itself,
+  `Window::tabAsksToClose` carries a notice still on screen just like a kept one. Only the front
+  tab can take a notice from the screen. `Tab::tellOfFile` alone sets `Until::UserActsEvenAfterClose`.
+  A new refusal at page end takes precedence. Refusing a file cancels it in both processes
   through `WKDownloadEnd`.
   On a page's own close the opener must have space for the transfer among its earlier files.
   `moveWaiting` changes the tab number before the opener takes the questions. A foreground close
