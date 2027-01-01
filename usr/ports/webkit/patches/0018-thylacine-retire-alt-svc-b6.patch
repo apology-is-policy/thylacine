@@ -1,0 +1,142 @@
+From 4ab5100b80b6a4008d4af9df688087489c5da7de Mon Sep 17 00:00:00 2001
+From: "Nova (OpenAI Codex)" <nova@users.invalid>
+Date: Fri, 1 Jan 2027 05:08:19 +0100
+Subject: [PATCH] WebKit's Thylacine port: retire the Alt-Svc cache
+
+Do not enable Alt-Svc or create its directory. Our curl has neither
+HTTP/2 nor HTTP/3, and persisting this cache rewrites a file on every
+handle cleanup. Remove the old list and temporary files on a locked
+store's startup, within the existing time bound and without following
+links or descending into any entry of the old cache.
+---
+ .../platform/network/curl/CurlContext.cpp     |  2 +
+ .../thylacine/WebsiteDataStoreThylacine.cpp   | 60 ++++++++++++++++++-
+ 2 files changed, 60 insertions(+), 2 deletions(-)
+
+diff --git a/Source/WebCore/platform/network/curl/CurlContext.cpp b/Source/WebCore/platform/network/curl/CurlContext.cpp
+index 6763c4efd5..013c5a58f2 100644
+--- a/Source/WebCore/platform/network/curl/CurlContext.cpp
++++ b/Source/WebCore/platform/network/curl/CurlContext.cpp
+@@ -127,7 +127,9 @@ CurlContext::CurlContext()
+ 
+     auto info = curl_version_info(CURLVERSION_NOW);
+     RELEASE_ASSERT(info->features & CURL_VERSION_LARGEFILE);
++#if !PLATFORM(THYLACINE)
+     m_isAltSvcEnabled = info->features & CURL_VERSION_ALTSVC;
++#endif
+     m_isHttp2Enabled = info->features & CURL_VERSION_HTTP2;
+     // HTTP/3 backend is supported in cURL since 8.5.0
+ #if LIBCURL_VERSION_NUM >= 0x080500
+diff --git a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
+index d6b10420d2..3b51370cfa 100644
+--- a/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
++++ b/Source/WebKit/UIProcess/WebsiteData/thylacine/WebsiteDataStoreThylacine.cpp
+@@ -37,6 +37,7 @@
+ #include <fcntl.h>
+ #include <mutex>
+ #include <stdlib.h>
++#include <string_view>
+ #include <sys/file.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+@@ -215,11 +216,11 @@ static DIR* openDirectoryIn(int directory, const CString& name, UnixFileDescript
+ // a link is taken away and not followed. It could also put in names as fast as they are taken out, or directories in directories without end: there is an
+ // end to the work, for the user waits for their window meanwhile, and what is there after it stays for the next browser. Returns whether nothing did.
+ static constexpr Seconds longestClearing = 2_s;
++static constexpr size_t mostAtOnce = 1000;
+ 
+ static bool clearAwayIn(int directory, const CString& name, MonotonicTime end, unsigned depth = 0)
+ {
+     static constexpr unsigned mostDepth = 256;
+-    static constexpr size_t mostAtOnce = 1000;
+     if (takeAwayIn(directory, name, false) || takeAwayIn(directory, name, true))
+         return true;
+     if (depth == mostDepth)
+@@ -306,6 +307,57 @@ static TemporaryDirectory makeTemporaryDirectory(MonotonicTime end)
+     return { };
+ }
+ 
++static constexpr auto retiredCache = "AlternativeServices"_s;
++
++// This port has no HTTP/2 or HTTP/3. Older versions rewrote the Alt-Svc
++// list at every handle cleanup and could leave curl's temporary files.
++// Only the holder of the store lock gets here. An old network process
++// may still be alive, so resolve one name at a time without following links.
++static void clearOldAlternativeServices(const String& store, MonotonicTime end)
++{
++    UnixFileDescriptor kept { open(FileSystem::fileSystemRepresentation(store).data(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), UnixFileDescriptor::Adopt };
++    if (!kept)
++        return;
++    UnixFileDescriptor cache;
++    auto* directory = openDirectoryIn(kept.value(), CString { "cache" }, cache);
++    if (!directory)
++        return;
++    closedir(directory);
++
++    CString oldName { retiredCache.characters() };
++    while (MonotonicTime::now() < end) {
++        UnixFileDescriptor old;
++        auto* entries = openDirectoryIn(cache.value(), oldName, old);
++        if (!entries)
++            return;
++        // Read a batch before unlinking. Removing an entry may move the next one.
++        Vector<CString> files;
++        while (files.size() < mostAtOnce && MonotonicTime::now() < end) {
++            auto* entry = readdir(entries);
++            if (!entry)
++                break;
++            std::string_view name { entry->d_name };
++            if (name == "altsvc-cache.txt" || name.ends_with(".tmp"))
++                files.append(CString { entry->d_name });
++        }
++        closedir(entries);
++
++        bool removed = false;
++        for (auto& file : files) {
++            if (MonotonicTime::now() >= end)
++                return;
++            removed |= takeAwayIn(old.value(), file, false);
++        }
++        if (files.size() < mostAtOnce) {
++            if (MonotonicTime::now() < end)
++                takeAwayIn(cache.value(), oldName, true);
++            return;
++        }
++        if (!removed)
++            return;
++    }
++}
++
+ String temporaryDirectory()
+ {
+     auto& directory = currentTemporaryDirectory();
+@@ -328,6 +380,8 @@ String temporaryDirectory()
+             } else if (!isThere)
+                 break;
+         }
++        if (MonotonicTime::now() < end)
++            clearOldAlternativeServices(library().kept, end);
+         if (!directory.given.isNull())
+             return directory.given;
+     }
+@@ -375,7 +429,7 @@ void emptyTemporaryDirectory()
+ // A store that is not named here is one that this process uses itself: it would look for old databases, and delete, wherever a link leads it.
+ static bool isOfNetworkProcess(const String& name)
+ {
+-    static constexpr std::array names { "AlternativeServices"_s, "CacheStorage"_s, "HSTS"_s, "WebKitCache"_s, "cookies"_s, "indexeddb"_s, "itp"_s, "local"_s, "resourcemonitorthrottler"_s, "serviceworkers"_s, "storage"_s };
++    static constexpr std::array names { retiredCache, "CacheStorage"_s, "HSTS"_s, "WebKitCache"_s, "cookies"_s, "indexeddb"_s, "itp"_s, "local"_s, "resourcemonitorthrottler"_s, "serviceworkers"_s, "storage"_s };
+     return std::ranges::any_of(names, [&](auto known) {
+         return name == known;
+     });
+@@ -401,6 +455,8 @@ void WebsiteDataStore::platformDestroy()
+ 
+ String WebsiteDataStore::cacheDirectoryFileSystemRepresentation(const String& directoryName, const String& baseCacheDirectory, ShouldCreateDirectory)
+ {
++    if (directoryName == retiredCache)
++        return { };
+     return inStore(baseCacheDirectory, "cache"_s, directoryName);
+ }
+ 
+-- 
+2.43.0
+

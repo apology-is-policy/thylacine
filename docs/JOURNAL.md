@@ -23,6 +23,26 @@ needed the operator.
 
 ---
 
+## 2027-01-01 -- Main and Nova: the fault behind the last line
+
+The network's process of Boosty could end with a fault after its work was done. Two patches take away the cause (0017) and a file that nobody read (0018).
+
+**Three records that showed a fall and no cause.** Linux rounds 213 and 217 had left cores beside their results: a lock inside OpenSSL, one thread, and no word about which process it was. We wrote down what they showed and nothing more. Nova then read the sources: of all helpers only the network's returns from its loop to the C library, two threads of curl are never told to stop, and OpenSSL's cleanup frees its locks in the belief that it is alone.
+
+**Making it happen.** A reading is not a proof, so one job ended the browser 400 times, with four kinds of page, and kept every core with the name of its process and all its threads. 24 fell. In each of them one thread stood in the cleanup and the other in the same library, closing a connection. With a pause of 300 ms put behind the cleanup, one of the four fell 39 times in 50.
+
+**The wrong turn.** The first 200 ends with the pause fell no more often than those without it, and for a good reason: the pause was given by an environment variable, and a helper is born with an empty environment. It had never been there. It was put where every program of that machine finds it, and where 12 of 50 had fallen, 39 did.
+
+**The cure.** Once the stores are closed and the sessions are finished, the kernel ends all threads together, and no library cleans up behind them. Reading for that cure showed a second fault beside it: the storage was closed once on the way out and then once more, behind the loop that would have waited for it. It is closed once now.
+
+**A file that nobody read.** The threads were busy because curl wrote a list to the disk each time it gave a connection back: the other servers that a website names for itself. Our curl speaks none of the protocols that such a list is for. It is off, and what older browsers left is taken away at the start, by the browser that holds the store alone.
+
+**Evidence.** With 0017 alone none of 400 ends fell, and three leftovers of the list lay in the homes. With both patches none of 400 fell and nothing lay there. The system libraries were the same four as before, compared by their build numbers. Half of the ends had the pause; the helpers no longer come to the place where it waits, which is the cure, so there it held up the browser's own process alone. Verified on the tree that landed: on Linux every run is right (451), and 395 of 396 planted faults are seen there; the last one, in how a worker's file is fetched ahead, is seen by a run that came later (saves-worker-first) and was tried with the same programs. That was over these sources but for that run and for how the engine asks the kernel about memory, which only Thylacine compiles and which came with the tabs. On the Mac, over this commit: the host gate (62 checkers, 634 legs, 0 failed); the whole boot with its suite (3601 of 3605, 4 skipped); ls-webkit, ls-jsc and ergo-1 on the image with the shell; ls-halcyon-boosty and ls-halcyon-session-boosty on the one with Halcyon, the last with 70 tabs open at once.
+
+**Open.** What a helper had still to say on its error output can be lost at its end. Nova's next patches, for the places that loads share, WebSockets and the files that a worker makes, are being tested.
+
+---
+
 ## 2027-01-01 -- Main and Nova: what passes between a page and its user
 
 Boosty has tabs that sleep, questions, lists, a finder, files in both directions, the clipboard and dragging (B-6d and B-6e). They came as WebKit patches 0015 and 0016 over the window that landed as `18e86c409`.
