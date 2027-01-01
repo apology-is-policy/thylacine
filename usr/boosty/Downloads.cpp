@@ -17,6 +17,7 @@
 #include <string_view>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unicode/uchar.h>
 #include <unistd.h>
 #include <utility>
@@ -109,12 +110,19 @@ static bool isCopyName(std::string_view name)
 static bool sameFile(const char* path, const struct stat& file)
 {
     struct stat now;
-    return !lstat(path, &now) && S_ISREG(now.st_mode) && now.st_uid == getuid()
+    return !lstat(path, &now) && S_ISREG(now.st_mode)
         && now.st_dev == file.st_dev && now.st_ino == file.st_ino;
 }
 
 static void clearOldCopies(const CString& directory)
 {
+    // ENOLCK can be temporary or local to the other browser. Even if
+    // we get a lock here, a growing copy must have time to finish.
+    auto now = time(nullptr);
+    static constexpr time_t grace = 10 * 60;
+    if (now < grace)
+        return;
+    auto cutoff = now - grace;
     UnixFileDescriptor fd { open(directory.data(), O_RDONLY | O_DIRECTORY | O_CLOEXEC), UnixFileDescriptor::Adopt };
     if (!fd)
         return;
@@ -128,12 +136,12 @@ static void clearOldCopies(const CString& directory)
             continue;
         auto path = std::string(directory.data()) + '/' + entry->d_name;
         struct stat before;
-        if (lstat(path.c_str(), &before) || !S_ISREG(before.st_mode) || before.st_uid != getuid())
+        if (lstat(path.c_str(), &before) || !S_ISREG(before.st_mode) || before.st_uid != getuid() || before.st_mtime >= cutoff)
             continue;
         UnixFileDescriptor file { open(path.c_str(), O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC), UnixFileDescriptor::Adopt };
         struct stat locked;
         if (file && !flock(file.value(), LOCK_EX | LOCK_NB) && !fstat(file.value(), &locked)
-            && locked.st_dev == before.st_dev && locked.st_ino == before.st_ino && sameFile(path.c_str(), locked))
+            && locked.st_mtime < cutoff && locked.st_uid == getuid() && locked.st_dev == before.st_dev && locked.st_ino == before.st_ino && sameFile(path.c_str(), locked))
             unlink(path.c_str());
     }
 }
@@ -161,7 +169,7 @@ struct Downloads::Copies {
     }
 };
 
-Downloads::Downloads(Function<void()>&& changed)
+Downloads::Downloads(Function<void(uint64_t, const String&)>&& changed)
     : m_changed(WTF::move(changed))
     , m_queue(WorkQueue::create("Boosty: files that are complete"_s))
     , m_copies(Box<Copies>::create())
@@ -212,40 +220,58 @@ auto Downloads::find(uint64_t number) const -> File*
     return found == m_files.end() ? nullptr : found->get();
 }
 
-void Downloads::forget(File& gone)
+void Downloads::forget(File& gone, const String& notice)
 {
     if (gone.download)
         WKDownloadSetTaker(gone.download.get(), nullptr);
+    auto tab = gone.tab;
     m_files.removeFirstMatching([&](auto& file) { return file.get() == &gone; });
-    m_changed();
+    m_changed(tab, notice);
 }
 
-void Downloads::cancel(File& file)
+void Downloads::cancel(File& file, const String& notice)
 {
     auto download = std::exchange(file.download, nullptr);
     // End detaches the taker and answers any outstanding destination question.
     if (download)
         WKDownloadEnd(download.get());
-    forget(file);
+    forget(file, notice);
 }
 
-auto Downloads::take(WKDownloadRef download, uint64_t tab, unsigned page, Ask&& ask) -> Taken
+auto Downloads::take(WKDownloadRef download, uint64_t tab, const Tab& source, Ask&& ask) -> Taken
 {
     static constexpr size_t mostWaiting = 64;
-    size_t ofThisPage = std::ranges::count_if(m_files, [&](auto& file) { return file->stage == Stage::Asked && file->tab == tab && file->page == page; });
-    if (ofThisPage >= mostOfOnePage || m_files.size() - lines() >= mostWaiting) {
-        // Both callbacks follow DidStart. Without a taker the engine refuses only when the server answers, which may be never.
+    auto waiting = waitingFor(tab);
+    auto earlier = waitingFromEarlierPages(tab);
+    uint64_t visit = 0;
+    bool late = !WKDownloadIsFromCurrentPage(download, &visit) || source.pageHasEnded();
+    bool full = (late ? earlier : waiting - earlier) >= mostOfOnePage;
+    // Eight open questions can all survive navigation. Never evict
+    // an existing question to take a new request.
+    if (full || waiting >= 2 * mostOfOnePage || m_files.size() - lines() >= mostWaiting) {
+        // Both callbacks follow DidStart. Without a taker the engine refuses only when the server answers.
         WKDownloadEnd(download);
-        return ofThisPage >= mostOfOnePage ? Taken::PageFull : Taken::WindowFull;
+        if (full)
+            return late ? Taken::EarlierFull : Taken::PageFull;
+        return waiting >= 2 * mostOfOnePage ? Taken::TabFull : Taken::WindowFull;
     }
-    m_files.append(makeUnique<File>(File { *this, ++m_lastNumber, tab, page, download, WTF::move(ask) }));
+    auto record = makeUnique<File>(File { *this, ++m_lastNumber, tab, download, WTF::move(ask) });
+    record->sourceTab = source.number();
+    record->visit = visit;
+    record->sparesTab = source.wasRecentlyVisible(record->requestedAt);
+    if (late) {
+        record->earlierPage = true;
+        record->site = siteOf(toString(adoptWK(WKDownloadCopyPageURL(download)), longestShown + 1));
+    }
     WKDownloadTaker taker { };
-    taker.info = m_files.last().get();
+    taker.info = record.get();
+    m_files.append(WTF::move(record));
     static constexpr auto fileOf = [](const void* info) -> File& {
         return *static_cast<File*>(const_cast<void*>(info));
     };
-    taker.comes = [](WKDownloadRef, WKURLRef from, WKStringRef name, int64_t length, const void* info) {
+    taker.comes = [](WKDownloadRef, WKURLRef from, WKStringRef name, int64_t length, bool fromWorker, const void* info) {
         auto& file = fileOf(info);
+        file.fromWorker = fromWorker;
         file.owner.comes(file, toString(adoptWK(WKURLCopyString(from)).get(), longestShown + 1), toString(name, longestShown), length);
     };
     taker.wrote = [](WKDownloadRef, uint64_t bytes, const void* info) {
@@ -253,7 +279,7 @@ auto Downloads::take(WKDownloadRef download, uint64_t tab, unsigned page, Ask&& 
         auto before = wordsFor(file);
         file.written += bytes;
         if (before != wordsFor(file))
-            file.owner.m_changed();
+            file.owner.m_changed(0, { });
     };
     taker.finished = [](WKDownloadRef, WKStringRef path, const void* info) {
         auto& file = fileOf(info);
@@ -274,32 +300,92 @@ size_t Downloads::waitingFor(uint64_t tab) const
     return std::ranges::count_if(m_files, [&](auto& file) { return file->tab == tab && file->stage == Stage::Asked; });
 }
 
-size_t Downloads::awaitingServer(uint64_t tab) const
+size_t Downloads::waitingFromEarlierPages(uint64_t tab) const
 {
-    // A file that already has a question counts in the tab's own queue.
-    return std::ranges::count_if(m_files, [&](auto& file) { return file->tab == tab && file->stage == Stage::Asked && file->ask; });
+    return std::ranges::count_if(m_files, [&](auto& file) { return file->tab == tab && file->stage == Stage::Asked && file->earlierPage; });
 }
 
-bool Downloads::pageChanged(uint64_t tab, std::optional<unsigned> page)
+bool Downloads::keepsAwake(uint64_t tab) const
 {
-    size_t older = 0;
+    auto now = MonotonicTime::now();
+    return std::ranges::any_of(m_files, [&](auto& file) {
+        if (file->tab != tab)
+            return false;
+        // A worker can live in the page process. Once the user has said
+        // Save, keep that process until its last byte reaches the writer.
+        if (file->stage == Stage::Comes && file->fromWorker)
+            return true;
+        return file->stage == Stage::Asked && file->ask && file->sparesTab && now - file->requestedAt < 30_s;
+    });
+}
+
+bool Downloads::File::sameGroup(const File& other) const
+{
+    if (tab != other.tab || earlierPage != other.earlierPage)
+        return false;
+    if (!earlierPage)
+        return true;
+    if (!site.isEmpty() || !other.site.isEmpty())
+        return site == other.site;
+    return sourceTab == other.sourceTab && visit == other.visit;
+}
+
+Vector<uint64_t> Downloads::silenceFiles(uint64_t tab, uint64_t number)
+{
+    Vector<uint64_t> marked;
+    auto* answered = number ? find(number) : nullptr;
+    if (number && (!answered || answered->tab != tab || answered->stage != Stage::Asked))
+        return marked;
     for (auto& file : m_files) {
-        if (file->tab != tab || file->stage != Stage::Asked || (file->page && file->page == page))
+        if (file->tab != tab || file->stage != Stage::Asked)
             continue;
-        file->page = std::nullopt;
-        ++older;
+        if (answered ? !file->sameGroup(*answered) : file->earlierPage)
+            continue;
+        file->silenced = true;
+        marked.append(file->number);
     }
-    // A server can keep a place indefinitely. Limit those of earlier pages together, with
-    // no reliance on a report of a click. At most four questions can already be in the tab.
+    return marked;
+}
+
+bool Downloads::pageEnded(uint64_t tab, const String& site, bool makeRoom)
+{
+    for (auto& file : m_files) {
+        if (file->tab == tab && file->stage == Stage::Asked && !file->earlierPage) {
+            file->site = site;
+            file->earlierPage = true;
+        }
+    }
+    if (!makeRoom)
+        return false;
+
+    // Only unanswered servers can give way. Count all the waits of the
+    // same website across visits. The files remain in request order even
+    // on a change of tab. On a tie use the group's oldest remaining wait.
     bool displaced = false;
-    while (older > mostOfOnePage) {
-        auto first = m_files.findIf([&](auto& file) {
-            return file->tab == tab && file->stage == Stage::Asked && !file->page && file->ask;
-        });
-        if (first == notFound)
+    while (waitingFromEarlierPages(tab) > mostOfOnePage) {
+        File* victim = nullptr;
+        size_t most = 0;
+        uint64_t oldest = 0;
+        for (auto& file : m_files) {
+            if (file->tab != tab || file->stage != Stage::Asked || !file->earlierPage || !file->ask)
+                continue;
+            uint64_t first = file->number;
+            size_t count = 0;
+            for (auto& other : m_files) {
+                if (other->stage == Stage::Asked && file->sameGroup(*other)) {
+                    first = std::min(first, other->number);
+                    ++count;
+                }
+            }
+            if (!victim || count > most || (count == most && first < oldest)) {
+                victim = file.get();
+                most = count;
+                oldest = first;
+            }
+        }
+        if (!victim)
             break;
-        cancel(*m_files[first]);
-        --older;
+        cancel(*victim);
         displaced = true;
     }
     return displaced;
@@ -309,8 +395,8 @@ void Downloads::moveWaiting(uint64_t from, uint64_t to)
 {
     for (auto& file : m_files) {
         if (file->tab == from && file->stage == Stage::Asked) {
+            ASSERT(file->earlierPage);
             file->tab = to;
-            file->page = std::nullopt;
         }
     }
 }
@@ -329,8 +415,10 @@ void Downloads::isLost(File& file, bool isUsersWish)
 {
     bool wasAskedAbout = !file.ask;
     file.ask = nullptr;
-    if (!wasAskedAbout && !isUsersWish)
+    if (!wasAskedAbout && file.silenced)
         return forget(file);
+    if (!wasAskedAbout && !isUsersWish)
+        return forget(file, "A file did not come: its server broke off."_s);
     auto download = std::exchange(file.download, nullptr);
     if (!wasAskedAbout) {
         URL url { toString(adoptWK(WKURLRequestCopyURL(adoptWK(WKDownloadCopyRequest(download.get())).get())), longestShown) };
@@ -343,7 +431,7 @@ void Downloads::isLost(File& file, bool isUsersWish)
     if (file.stage == Stage::Asked)
         makeRoom();
     file.stage = Stage::Lost;
-    m_changed();
+    m_changed(file.tab, { });
 }
 
 void Downloads::comes(File& file, const String& address, const String& name, int64_t length)
@@ -351,11 +439,15 @@ void Downloads::comes(File& file, const String& address, const String& name, int
     auto ask = std::exchange(file.ask, nullptr);
     if (!ask)
         return;
+    if (file.silenced)
+        return cancel(file, "You wanted no more files from there, so this one is not saved."_s);
     if (length >= 0)
         file.length = length;
     file.name = fileNameFor(name);
-    ask(file.tab, file.page.has_value(), address, { file.length ? makeString(" gives you a file of "_s, sizeFor(*file.length)) : " gives you a file"_str, { }, { }, { { "Save as"_s, file.name, false } }, "Save"_s, "Do not save"_s,
-        false, [this, number = file.number](Answer&& answer) { answered(number, WTF::move(answer)); } });
+    Question question { file.length ? makeString(" gives you a file of "_s, sizeFor(*file.length)) : " gives you a file"_str, { }, { }, { { "Save as"_s, file.name, false } }, "Save"_s, "Do not save"_s,
+        false, [this, number = file.number](Answer&& answer) { answered(number, WTF::move(answer)); } };
+    question.downloadNumber = file.number;
+    ask(file.tab, !file.earlierPage, address, WTF::move(question));
 }
 
 void Downloads::answered(uint64_t number, Answer&& answer)
@@ -368,9 +460,10 @@ void Downloads::answered(uint64_t number, Answer&& answer)
     makeRoom();
     file->name = fileNameFor(answer.fields[0]);
     file->stage = file->download ? Stage::Comes : Stage::Lost;
+    auto tab = file->tab;
     if (file->download)
         WKDownloadTake(file->download.get(), true);
-    m_changed();
+    m_changed(tab, { });
 }
 
 // For one more line: what is over goes first, the oldest before the others.
@@ -388,7 +481,7 @@ void Downloads::isComplete(File& file, const String& path)
 {
     file.stage = Stage::Moves;
     WKDownloadSetTaker(std::exchange(file.download, nullptr).get(), nullptr);
-    m_changed();
+    m_changed(0, { });
     m_queue->dispatch([copies = m_copies, weak = WeakPtr { *this }, number = file.number, path = path.isolatedCopy(), name = file.name.isolatedCopy(), length = file.length.value_or(file.written)]() mutable {
         auto moved = move(path, name, length, *copies);
         if (!moved.trouble.isNull())
@@ -400,7 +493,7 @@ void Downloads::isComplete(File& file, const String& path)
             file->stage = trouble.isNull() ? Stage::Here : Stage::Lost;
             file->name = name;
             file->trouble = trouble;
-            weak->m_changed();
+            weak->m_changed(0, { });
         });
     });
 }
@@ -518,17 +611,18 @@ auto Downloads::move(const String& path, const String& name, uint64_t length, Co
                 guard = UnixFileDescriptor { open(path.data(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644), UnixFileDescriptor::Adopt };
                 if (!guard)
                     return { name, sentence(errno) };
-                // This exclusive create succeeded. On a server that refuses
-                // locks, later cleanup cannot acquire one either.
                 if (fstat(guard.value(), &is)) {
                     int error = errno;
                     unlink(path.data());
                     return { name, sentence(error) };
                 }
-                if (flock(guard.value(), LOCK_EX | LOCK_NB)) {
+                // Only a competing lock stops the copy. Never remove another
+                // file if the freshly created name has since changed hands.
+                if (flock(guard.value(), LOCK_EX | LOCK_NB) && (errno == EWOULDBLOCK || errno == EAGAIN)) {
                     int error = errno;
-                    unlink(path.data());
-                    if (!attempt && (error == EWOULDBLOCK || error == EAGAIN))
+                    if (sameFile(path.data(), is))
+                        unlink(path.data());
+                    if (!attempt)
                         continue;
                     return { name, sentence(error) };
                 }
@@ -668,7 +762,7 @@ uint64_t Downloads::fileAt(const IntPoint& point) const
     return 0;
 }
 
-void Downloads::wasShown()
+void Downloads::wasShown(const IntRect& box, const IntRect& finder, const IntRect& notice, const IntRect& menu)
 {
     auto files = shown();
     Vector<PaintedSign> signs;
@@ -678,6 +772,8 @@ void Downloads::wasShown()
             continue;
         auto number = files[row]->number;
         auto rect = signRect(row);
+        if (rect.intersects(box) || rect.intersects(finder) || rect.intersects(notice) || rect.intersects(menu))
+            continue;
         auto before = m_signs.findIf([&](auto& sign) { return sign.number == number && sign.rect == rect; });
         signs.append({ number, rect, before == notFound ? now : m_signs[before].since });
     }

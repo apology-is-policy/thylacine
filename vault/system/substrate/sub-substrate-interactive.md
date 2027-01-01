@@ -1050,7 +1050,12 @@ server hears as the alert `UNKNOWN_CA` and no request; then the shell binds a
 directory with that authority over `/etc/ssl/certs`, and the same address shows
 its page. `boosty-look.py` finds the page in a screendump by the colour
 of its ground, which gives the clicks their origin and shows that the page fills
-the tile. It needs an image with the browser, the session and the Instrument
+the tile. Its leg `many` opens seventy tabs one after the other, each with a
+numbered page from the same host server, which also counts how often each was
+asked for: the first page is asked for again when its tab comes back to the
+front, so it had been put aside, and the last one is not. `Ctrl+W` seventy times
+then ends the browser with status 0. This is the one test of the places in the
+main loop (63), which Linux does not have. It needs an image with the browser, the session and the Instrument
 profile, and skips on any other; `WINDOWPAGE` in the pool's contents is its
 lever. The scenario has not run in a guest yet.
 

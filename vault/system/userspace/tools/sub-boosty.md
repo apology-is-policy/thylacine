@@ -138,6 +138,7 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
   Never one that is in front, plays sound, has a question open, that its user has written or dropped something into, that holds a file its user chose, that was the answer to a form,
   shares its process with another tab, or has no address of `http`, `https` or `file` (`Tab::maySleep`, `Window::nextToSleep`): nobody could bring back all of it.
   Selecting from a page list counts as an edit. So do keys sent to the page, including Up, Down, Tab and Space.
+  `Window::sendKey` checks each down event with its current modifiers, including repeats after Control goes up.
   Exceptions are Page Up, Page Down, Home, End, Left, Right, Escape, function and modifier keys, copy and select all.
   The port reports an editable hit for a context menu but gives the window no such result on an ordinary
   left press. That press alone does not protect a tab from sleep. Canceling a list leaves the record alone.
@@ -149,7 +150,8 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
   file that comes and a file that a page wants. The heading is the browser's and names the page by what the browser itself knows of it,
   a frame with both names: "ads.example, in a page of bank.com, says" (`Tab::nameOf`). While it stands that page gets no
   key and no click, and the browser's own keys go on. A tab behind that asks gets a sign and is not brought to the front. An answer counts only after the user has had the box before their eyes for half a second (`Sheet::takesAnswers`);
-  a key or a click that comes earlier begins that time anew, and so does a box that comes back to the front. One that has moved takes no click for as long (`takesClicks`), but keys. No key gives an answer that was already down. Three more may wait behind it, what comes beyond is refused.
+  a key or a click that comes earlier begins that time anew, and so does a box that comes back to the front. One that has moved takes no click for as long (`takesClicks`), but keys. No key gives an answer that was already down.
+  Each tab has room for eight download questions and four other questions, including the one showing.
   Returning to an empty tab used to start an address edit even with a file question showing, so Enter could not answer it.
   `showTab` and `tabAsksToClose` leave the keys with a waiting sheet. A new empty tab starts its edit in `showTab` alone.
   Answering a question starts no edit. An explicit address edit still takes the keys and a later question leaves that edit alone.
@@ -180,18 +182,42 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
 - **Nothing that a page sends is saved unasked** (`Downloads`). After "Save" the file goes to `~/downloads` under a name that was free (`O_EXCL`), never over another file; the
   name is one line of at most 200 characters, without a place, a leading dot or signs that nobody sees (`fileNameFor`). The network's process writes it into the directory that it shares with the
   browser, and only the browser moves it. Four files per page and 64 in all may wait for a server or the user. At either limit `Downloads::take` calls
-  `WKDownloadEnd` immediately and the window gives notice. Both download callbacks follow `DidStart`. The network process finishes registering
-  the download before its run loop handles cancellation. A user close ends its waiting downloads (`tabHasGone`). There is no time limit for a server.
-  `pageChanged` keeps up to four waits for earlier pages of that tab, including open questions.
-  Four more may wait for its current page. An overflow cancels the oldest earlier server waits in both processes
-  with one notice only for the tab in front. A pending server reply prevents sleep. The sender's address belongs to the original page,
-  but a new question counts toward silence where it is asked. A lost file drops the callback with the download.
-  Its failure line survives a tab close. Refusing a file cancels it in both processes through `WKDownloadEnd`.
-  On a page's own close the same limits apply, regardless of clicks. The opener needs room
-  for its questions, its own server waits and the transfer. `moveWaiting` changes the tab number before the opener
-  takes the questions. A foreground close returns there even for a link opened behind. Without room, an empty
-  replacement tab takes the questions and waits. A file question's answer belongs
-  to `Downloads`. Moving it preserves the edited name and starts a fresh pause. Only the current tab handles silence.
+  `WKDownloadEnd` immediately and the window gives notice. Both download callbacks follow `DidStart`.
+  The engine separately bounds unstarted policy approvals to eight per page process. The taker's
+  `comes` callback receives the response's worker flag alongside the length. The network process finishes registering
+  the download before its run loop handles cancellation. A user close ends its waiting downloads
+  (`tabHasGone`). Curl's default timeout is a minute below one byte per second.
+  `Downloads::take` records the source tab and the engine's visit even for a prompt start.
+  A file approved before a later commit counts immediately as an earlier file, using the saved
+  address. Refuse it when four already wait, without displacing another. A `data:` URL has no
+  site even when truncated. Only a current page can be named as its maker.
+  `Downloads::pageEnded` groups earlier waits by the departing page's site, or by source tab
+  and visit where there is no site. A crash or sleep assigns groups without displacing a wait.
+  On navigation or a page's own close, reduce earlier waits to four if possible. Among groups
+  with an unanswered server, the largest group gives up its oldest unanswered request. Ties
+  go to the group with the oldest wait. Questions already put to the user can occupy all eight
+  places in the tab. A request made in front or within 30 seconds of leaving the front spares
+  the tab from sleep for 30 seconds from that request. Ordinary network transfers can survive
+  sleep. A worker can live in the page process, so a saved worker response keeps the tab awake
+  throughout `Stage::Comes`, until the writer finishes or fails.
+  A failure before the question gets a line if user-initiated and a notice otherwise. A background
+  tab keeps its last file notice. A visit shorter than 500 ms from first display leaves the
+  notice with its owner. Check the tab number because a close can reuse its index. When a page closes itself,
+  `Window::tabAsksToClose` carries a notice still on screen just like a kept one. Only the front
+  tab can take a notice from the screen. `Tab::tellOfFile` alone sets `Until::UserActsEvenAfterClose`.
+  A new refusal at page end takes precedence. Without a recipient a closing background tab
+  gives its notice to the tab in front. Refusing a file cancels it in both processes
+  through `WKDownloadEnd`.
+  On a page's own close the opener must have space for the transfer among its earlier files.
+  `moveWaiting` changes the tab number before the opener takes the questions. A foreground close
+  returns there even for a link opened behind. Without room, an empty replacement tab takes them.
+  The answer belongs to `Downloads`. Moving a question preserves the edited name and restarts the pause.
+  `Tab::askAboutDownload` counts earlier files separately from the page. A question moves between
+  counts once when its page ends. `Window::filesChanged` resets the earlier count at the last
+  departure. Before an answer can remove its record, `Downloads::silenceFiles` marks the waiting
+  records of that earlier group or the current page and returns their numbers. Already queued
+  questions for those files are refused. A mark moves with its file, refuses a later server
+  answer with a notice and makes a failure silent. New requests never inherit an earlier mark.
   A file outlives its tab once it is saved and ends with the window, which says so once before it closes.
   `Downloads::move` checks the regular file's size and syncs its writable descriptor. It reserves a free final
   name with `O_EXCL`, verifies the renamed inode and checks close. When a copy is needed, `copyAndClose` writes
@@ -199,16 +225,21 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
   helper completes chooser copies before giving their names to a page. A failed transfer removes its partial
   output and the window cleans up the private source. If removing a visible target fails too, its line gives
   the actual name and asks the user to check the directory.
-  The serial copy queue holds an exclusive lock on its hidden file through publication. It shares the pending
+  The serial queue holds an exclusive lock through publication where the server provides one.
+  Only EWOULDBLOCK or EAGAIN indicates contention. Check the device and inode of our own copy even
+  where the server assigns a different owner. Only the sweep requires the user's ID. The queue shares the pending
   name and identity with the destructor. After two seconds it asks a separate thread to remove the copy
   and waits at most half a second longer. The threads share the copy record until both finish. If a
-  concurrent cleanup wins the lock just after creation, try one more name. On a failed stat or lock
-  of a newly created copy, unlink its empty name immediately while preserving the original error.
+  concurrent cleanup wins the lock just after creation, remove the empty copy if it still has that
+  identity and try one more name. A failed initial stat also removes the newly created file.
   On the first copy of a run
   the browser follows the downloads directory like the writer and checks the entries without following
   links. It removes only old `.boosty-<decimal>` files, requiring the same owner, regular file, matching
-  inode and a nonblocking exclusive lock. A server may refuse removal. A download cross takes a press only
+  inode and a nonblocking exclusive lock. A temporary ENOLCK can leave a writer without a lock.
+  Require a modification time more than ten minutes old both before opening and after locking.
+  A server may refuse removal. A download cross takes a press only
   after the same file and cross position have been painted there for half a second (`Downloads::wasShown`).
+  Any overlap with a question, finder, notice or menu restarts that pause when the cross is uncovered.
 - A tab opened only for a file closes and the tab with the link gets the question if it is still there and awake.
   In round 188 (`saves-link`) the network could announce the file before the page ended the load. The question then stayed in the empty tab behind.
   `Window::fileComes` now allows the first request from `loadBehind` in either order. It still counts as `isAsked()` for the address, title, errors and input.
@@ -235,7 +266,8 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
   `Window::deliver` drops stale input. A user action earlier in the queue can redirect the following keys, as when changing tabs.
   Releases still retire holds. `TileScreen` timestamps the batch on the reader thread, before dispatch. Paper steps take their own time.
   Before checking a queued target the window retires stale menus and drags. A line edit keeps its
-  selection if the filtered insertion is empty or would exceed its limit.
+  selection if the filtered insertion is empty or would exceed its limit. `LineEdit::fits` counts the
+  remaining text and the filtered paste in UTF-16 units so the latter case gives a notice.
   The recorded time decides the pauses on boxes and lists. Leaving the address edit restarts the box pause except for a click in that box.
   What is copied is plain text of at most 1 MiB without control characters but TAB and LF (`Clipboard::clean`): a page could
   hide a command for a terminal among them. A field with a password copies nothing, and a copy that has nothing left after that is refused, so that no page empties the clipboard. On a tile the clipboard is the browser's own (`OwnClipboard`) until the desktop gives a program with a tile the address of its clipboard.
@@ -364,8 +396,10 @@ a browser notice. Position inside the page rectangle alone cannot identify the a
   A process swap (`kWKProcessTerminationReasonRequestedByClient`) is no trouble.
 - A provisional failure of the user's navigation can replace the page with `Tab::Trouble`. A failure of another navigation
   can leave the page in place and give the current tab a notice (`Tab::failed`).
-- A crash reads as a shortage during observed critical pressure or for one second after leaving it (`kWKProcessTerminationReasonExceededMemoryLimit`).
-  A change between observations can go unreported. The account generation includes machine-wide changes. See [[sub-webkit]].
+- A crash reads as a shortage during critical pressure within one thirty-second of the page account's
+  own limit or for one second after leaving it (`kWKProcessTerminationReasonExceededMemoryLimit`).
+  The monitor ends with the process. A final query also covers launches without a monitor slot.
+  A change between observations can go unreported. See [[sub-webkit]].
 - A sleeping page that does not come back has a trouble like any other load that failed.
 - A file that breaks off, finds no room, or meets 1000 files of its name: its line says "Not saved" and why. A download that needs a name and password is refused.
 - The clipboard does not answer within two seconds, refuses, or the text is too large: a notice; what was copied before is still there, and the keys that waited go on without the text.

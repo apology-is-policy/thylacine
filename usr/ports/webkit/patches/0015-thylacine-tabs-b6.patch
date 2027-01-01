@@ -1,4 +1,4 @@
-From ca7255f41eb3e7cd1e36b49547a0d8b475ae8fea Mon Sep 17 00:00:00 2001
+From 78b7af4b013cfe9b97c59c9d86a2b7f4915f856c Mon Sep 17 00:00:00 2001
 From: Michal Frdlik <noreply@example.invalid>
 Date: Mon, 28 Dec 2026 08:07:13 +0100
 Subject: [PATCH] WebKit's Thylacine port: tabs that sleep, the browser's own
@@ -54,6 +54,25 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
 - Remember the end of critical pressure for a second in case release is observed before the process connection closes.
 
 - Preserve line boundaries when removing block wrappers from cross-origin markup. Move only the children into a fresh div.
+
+- Keep optional pressure monitors only while processes live and the loop has room.
+  Check the page account itself at close and on notifications.
+- Fail interrupted worker downloads once and take the body from the chosen response.
+  Distinguish socket errors from TLS close and rest after a failed curl wait.
+- Recognize the editor's two paste marks and bound pasted font sizes and alignment.
+
+- Compare the socket error with its value at the end of this response's headers. A previous address may have failed.
+
+- Remember the page at download approval and bound unstarted approvals per process.
+- Stop failed worker transfers, ignore late replies and identify worker responses.
+- Require curl's missing TLS shutdown diagnostic and keep paragraph marks outside paste layout.
+
+- Retire unused download permissions on network disconnect. A conversion sent before disconnect survives a late start notification.
+- Use the UI frame tree to count commits.
+
+- Keep a grant before first connection. Report page process shutdown behind any pending grants and defer retirement to an open connection.
+
+- Check for attribute storage before reading the attributes of a pasted element.
 ---
  .../Preferences/UnifiedWebPreferences.yaml    |   2 +-
  Source/WTF/wtf/AvailableMemory.cpp            |  12 +-
@@ -62,9 +81,11 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  Source/WTF/wtf/PlatformJSCOnly.cmake          |   8 +
  Source/WTF/wtf/PlatformThylacine.cmake        |   9 +-
  Source/WTF/wtf/PlatformUse.h                  |   2 +-
+ Source/WTF/wtf/generic/DescriptorMonitor.h    |   5 +-
+ Source/WTF/wtf/generic/RunLoopGeneric.cpp     |  14 +
  Source/WTF/wtf/posix/FileHandlePOSIX.cpp      |  30 ++
  Source/WTF/wtf/thylacine/MemoryAccount.cpp    | 148 ++++++++
- Source/WTF/wtf/thylacine/MemoryAccount.h      |  72 ++++
+ Source/WTF/wtf/thylacine/MemoryAccount.h      |  75 ++++
  .../thylacine/MemoryFootprintThylacine.cpp    |  39 ++
  .../MemoryPressureHandlerThylacine.cpp        | 134 +++++++
  Source/WebCore/PlatformThylacine.cmake        |  20 +-
@@ -72,7 +93,7 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  Source/WebCore/editing/WebContentReader.cpp   |   2 +-
  Source/WebCore/editing/WebContentReader.h     |   8 +-
  Source/WebCore/editing/glib/EditorGLib.cpp    |   2 +-
- .../editing/glib/WebContentReaderGLib.cpp     | 252 ++++++++++++-
+ .../editing/glib/WebContentReaderGLib.cpp     | 321 +++++++++++++++-
  Source/WebCore/html/FileInputType.cpp         |  18 +
  Source/WebCore/platform/DragData.h            |   2 +-
  Source/WebCore/platform/DragImage.cpp         |   2 +-
@@ -81,19 +102,29 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  .../WebCore/platform/PasteboardCustomData.h   |   2 +
  Source/WebCore/platform/PasteboardStrategy.h  |   4 +-
  .../WebCore/platform/glib/PasteboardGLib.cpp  |   2 +
- .../platform/network/curl/CurlContext.h       |   6 +
- .../platform/network/curl/CurlRequest.cpp     |   7 +
+ .../platform/network/curl/CurlContext.h       |  20 +
+ .../platform/network/curl/CurlRequest.cpp     |  18 +-
+ .../network/curl/CurlRequestScheduler.cpp     |   8 +
  .../thylacine/DragAndDropThylacine.cpp        | 154 --------
  .../thylacine/PasteboardThylacine.cpp         |  45 +++
- .../thylacine/SelectionDataThylacine.cpp      | 141 ++++++++
+ .../thylacine/SelectionDataThylacine.cpp      | 141 +++++++
+ .../Downloads/DownloadManager.cpp             |  21 +-
+ .../Downloads/DownloadManager.h               |   3 +
+ .../NetworkConnectionToWebProcess.cpp         |  41 +-
+ .../NetworkConnectionToWebProcess.h           |   2 +-
  .../WebKit/NetworkProcess/NetworkDataTask.h   |   3 +
  .../NetworkProcess/NetworkDataTaskBlob.cpp    |  23 +-
  .../NetworkProcess/NetworkDataTaskDataURL.cpp |  11 +-
- .../NetworkProcess/NetworkResourceLoader.cpp  |  28 +-
+ .../WebKit/NetworkProcess/NetworkProcess.cpp  |  26 ++
+ Source/WebKit/NetworkProcess/NetworkProcess.h |   3 +
+ .../NetworkProcess/NetworkProcess.messages.in |   3 +
+ .../NetworkProcess/NetworkResourceLoader.cpp  |  34 +-
  .../NetworkProcess/NetworkResourceLoader.h    |   3 +
- .../ServiceWorkerDownloadTask.cpp             |  41 ++-
- .../ServiceWorker/ServiceWorkerDownloadTask.h |   2 +-
+ .../ServiceWorkerDownloadTask.cpp             |  75 +++-
+ .../ServiceWorker/ServiceWorkerDownloadTask.h |   4 +-
+ .../ServiceWorker/ServiceWorkerFetchTask.cpp  |  10 +
  .../ServiceWorker/ServiceWorkerFetchTask.h    |   3 +
+ .../WebSWServerToContextConnection.cpp        |  11 +
  .../curl/NetworkDataTaskCurl.cpp              |  35 ++
  Source/WebKit/PlatformThylacine.cmake         |  21 ++
  .../WebKit/Shared/Pasteboard.serialization.in |   8 +-
@@ -101,28 +132,32 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  .../API/C/thylacine/WKClipboardThylacine.h    |  58 +++
  .../C/thylacine/WKContextPrivateThylacine.cpp | 137 +++++++
  .../C/thylacine/WKContextPrivateThylacine.h   |  51 +++
- .../API/C/thylacine/WKDownloadThylacine.cpp   | 167 +++++++++
- .../API/C/thylacine/WKDownloadThylacine.h     |  56 +++
- .../API/C/thylacine/WKFilesThylacine.cpp      |  41 +++
- .../API/C/thylacine/WKFilesThylacine.h        |  40 +++
+ .../API/C/thylacine/WKDownloadThylacine.cpp   | 177 +++++++++
+ .../API/C/thylacine/WKDownloadThylacine.h     |  61 +++
+ .../API/C/thylacine/WKFilesThylacine.cpp      |  41 ++
+ .../API/C/thylacine/WKFilesThylacine.h        |  40 ++
  .../API/C/thylacine/WKPageDragThylacine.cpp   |  58 +++
  .../API/C/thylacine/WKPageDragThylacine.h     |  56 +++
  .../API/C/thylacine/WKPageFindThylacine.cpp   |  69 ++++
  .../API/C/thylacine/WKPageFindThylacine.h     |  48 +++
  .../API/C/thylacine/WKPageKeyThylacine.cpp    |  15 +
- .../API/C/thylacine/WKPageListThylacine.h     |  61 ++++
+ .../API/C/thylacine/WKPageListThylacine.h     |  61 +++
  .../API/C/thylacine/WKPagePrivateThylacine.h  |   4 +
+ .../UIProcess/AuxiliaryProcessProxy.cpp       |   5 +
  .../WebKit/UIProcess/AuxiliaryProcessProxy.h  |   3 +
  .../UIProcess/DefaultUndoController.cpp       |   7 +
- .../UIProcess/Launcher/ProcessLauncher.h      |  20 ++
- .../thylacine/ProcessLauncherThylacine.cpp    |  62 ++++
- Source/WebKit/UIProcess/WebPageProxy.cpp      | 335 ++++++++++++++++++
- Source/WebKit/UIProcess/WebPageProxy.h        |  24 ++
+ .../UIProcess/Downloads/DownloadProxy.cpp     |  19 +
+ .../UIProcess/Downloads/DownloadProxy.h       |  11 +
+ .../UIProcess/Launcher/ProcessLauncher.h      |  23 ++
+ .../thylacine/ProcessLauncherThylacine.cpp    |  69 ++++
+ Source/WebKit/UIProcess/WebPageProxy.cpp      | 355 ++++++++++++++++++
+ Source/WebKit/UIProcess/WebPageProxy.h        |  30 ++
  .../WebKit/UIProcess/WebPageProxy.messages.in |   3 +
  .../WebKit/UIProcess/WebPasteboardProxy.cpp   |   2 +-
  Source/WebKit/UIProcess/WebPasteboardProxy.h  |  10 +-
  .../UIProcess/WebPasteboardProxy.messages.in  |  10 +-
- Source/WebKit/UIProcess/WebProcessProxy.cpp   |   6 +
+ Source/WebKit/UIProcess/WebProcessProxy.cpp   |  35 ++
+ Source/WebKit/UIProcess/WebProcessProxy.h     |   8 +
  .../UIProcess/playstation/PageClientImpl.cpp  |   4 +-
  .../UIProcess/thylacine/PageClipboard.cpp     | 127 +++++++
  .../UIProcess/thylacine/PageClipboard.h       |  94 +++++
@@ -131,6 +166,7 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  .../thylacine/WebPasteboardProxyThylacine.cpp |  76 ++--
  .../thylacine/WebPopupMenuProxyThylacine.cpp  | 118 ++++++
  .../thylacine/WebPopupMenuProxyThylacine.h    |  52 +++
+ .../WebServiceWorkerFetchTaskClient.cpp       |  12 +-
  .../WebCoreSupport/WebDragClient.cpp          |   7 +-
  .../WebCoreSupport/WebPlatformStrategies.cpp  |  91 ++++-
  .../WebCoreSupport/WebPlatformStrategies.h    |   4 +-
@@ -144,7 +180,7 @@ Co-Authored-By: Nova (OpenAI Codex) <nova@users.invalid>
  .../thylacine/WebProcessThylacine.cpp         |   4 +
  Source/cmake/OptionsThylacine.cmake           |   1 +
  Tools/Boosty/CMakeLists.txt                   |   8 +
- 89 files changed, 3486 insertions(+), 271 deletions(-)
+ 106 files changed, 3880 insertions(+), 298 deletions(-)
  create mode 100644 Source/WTF/wtf/thylacine/MemoryAccount.cpp
  create mode 100644 Source/WTF/wtf/thylacine/MemoryAccount.h
  create mode 100644 Source/WTF/wtf/thylacine/MemoryFootprintThylacine.cpp
@@ -342,6 +378,54 @@ index 73d0e8244e..22a69076d0 100644
  #define USE_MEMORY_FOOTPRINT_API 1
  #endif
  
+diff --git a/Source/WTF/wtf/generic/DescriptorMonitor.h b/Source/WTF/wtf/generic/DescriptorMonitor.h
+index 6127da7c0d..2e02db13f0 100644
+--- a/Source/WTF/wtf/generic/DescriptorMonitor.h
++++ b/Source/WTF/wtf/generic/DescriptorMonitor.h
+@@ -36,7 +36,7 @@ namespace WTF {
+ // does for GLib's loop. Level-triggered: the callback runs again on the loop's next turn
+ // until it has consumed what made the descriptor ready, or has stopped the monitor.
+ //
+-// start(), stop() and the destructor belong to the run loop's thread. The callback may
++// start(), tryStart(), stop() and the destructor belong to the run loop's thread. The callback may
+ // stop, restart or destroy its own monitor. The descriptor stays the caller's, who stops
+ // the monitor before closing it.
+ class DescriptorMonitor {
+@@ -51,6 +51,9 @@ public:
+ 
+     // events and revents are poll()'s. POLLERR, POLLHUP and POLLNVAL arrive unasked.
+     WTF_EXPORT_PRIVATE void start(int fileDescriptor, short events, RunLoop&, Function<void(short revents)>&&);
++
++    // Optional sources yield to required ones. On failure the monitor is inactive.
++    [[nodiscard]] WTF_EXPORT_PRIVATE bool tryStart(int fileDescriptor, short events, RunLoop&, Function<void(short revents)>&&);
+     WTF_EXPORT_PRIVATE void stop();
+     bool isActive() const { return !!m_source; }
+ 
+diff --git a/Source/WTF/wtf/generic/RunLoopGeneric.cpp b/Source/WTF/wtf/generic/RunLoopGeneric.cpp
+index 035848856c..81664bfacc 100644
+--- a/Source/WTF/wtf/generic/RunLoopGeneric.cpp
++++ b/Source/WTF/wtf/generic/RunLoopGeneric.cpp
+@@ -320,6 +320,20 @@ void DescriptorMonitor::start(int fileDescriptor, short events, RunLoop& runLoop
+     runLoop.addDescriptorSource(*m_source);
+ }
+ 
++bool DescriptorMonitor::tryStart(int fileDescriptor, short events, RunLoop& runLoop, Function<void(short)>&& callback)
++{
++    releaseAssertIsCurrent(runLoop);
++    stop();
++    // Admission and registration are on the same thread. Leave the last
++    // places for callers of start(), which cannot work without a source.
++    static constexpr size_t minimumFree = 16;
++    static_assert(minimumFree <= maxDescriptorSources);
++    if (maxDescriptorSources - runLoop.m_descriptorSources.size() < minimumFree || !prepare(runLoop))
++        return false;
++    start(fileDescriptor, events, runLoop, WTF::move(callback));
++    return true;
++}
++
+ void DescriptorMonitor::stop()
+ {
+     // The callback may hold the last reference to this monitor's owner, so nothing here is
 diff --git a/Source/WTF/wtf/posix/FileHandlePOSIX.cpp b/Source/WTF/wtf/posix/FileHandlePOSIX.cpp
 index ae947fe280..bd1added1e 100644
 --- a/Source/WTF/wtf/posix/FileHandlePOSIX.cpp
@@ -539,10 +623,10 @@ index 0000000000..2c61f99476
 +#endif // OS(THYLACINE)
 diff --git a/Source/WTF/wtf/thylacine/MemoryAccount.h b/Source/WTF/wtf/thylacine/MemoryAccount.h
 new file mode 100644
-index 0000000000..24369938d3
+index 0000000000..0d20c8ebeb
 --- /dev/null
 +++ b/Source/WTF/wtf/thylacine/MemoryAccount.h
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,75 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -594,6 +678,9 @@ index 0000000000..24369938d3
 +    uint64_t limit; // the nearest one, on this account or above it
 +    uint64_t generation; // another number when the level has changed, or something was refused, since an earlier answer
 +    Level level;
++
++    // The pressure level alone can belong to a limit higher up the tree.
++    bool isAtItsLimit() const { return used > limit - limit / 32; }
 +};
 +
 +struct Account {
@@ -662,7 +749,7 @@ index 0000000000..9fba85f8d1
 +} // namespace WTF
 diff --git a/Source/WTF/wtf/thylacine/MemoryPressureHandlerThylacine.cpp b/Source/WTF/wtf/thylacine/MemoryPressureHandlerThylacine.cpp
 new file mode 100644
-index 0000000000..0ba296b70c
+index 0000000000..f3b04ce6b6
 --- /dev/null
 +++ b/Source/WTF/wtf/thylacine/MemoryPressureHandlerThylacine.cpp
 @@ -0,0 +1,134 @@
@@ -724,7 +811,7 @@ index 0000000000..0ba296b70c
 +static bool isAtItsLimit()
 +{
 +    auto state = MemoryAccount::state();
-+    return state && state->used > state->limit - state->limit / 32;
++    return state && state->isAtItsLimit();
 +}
 +
 +static constexpr auto shortestRest = 5_s;
@@ -943,7 +1030,7 @@ index 9417e52ee3..7692ef3878 100644
  #include "ContainerNodeInlines.h"
  #include "DocumentFragment.h"
 diff --git a/Source/WebCore/editing/glib/WebContentReaderGLib.cpp b/Source/WebCore/editing/glib/WebContentReaderGLib.cpp
-index c2ca3443f2..14b5b17883 100644
+index c2ca3443f2..7496fc0da2 100644
 --- a/Source/WebCore/editing/glib/WebContentReaderGLib.cpp
 +++ b/Source/WebCore/editing/glib/WebContentReaderGLib.cpp
 @@ -26,7 +26,7 @@
@@ -955,33 +1042,39 @@ index c2ca3443f2..14b5b17883 100644
  #include "Blob.h"
  #include "BlobURL.h"
  #include "DOMURL.h"
-@@ -40,6 +40,25 @@
+@@ -40,6 +40,31 @@
  #include "markup.h"
  #include <wtf/URL.h>
  
 +#if PLATFORM(THYLACINE)
++#include "CSSKeywordValue.h"
++#include "CSSPrimitiveValue.h"
 +#include "CSSPropertyNames.h"
 +#include "CSSSerializationContext.h"
++#include "CSSUnits.h"
 +#include "CSSValue.h"
 +#include "ContainerNodeInlines.h"
 +#include "DocumentPage.h"
++#include "ElementAncestorIteratorInlines.h"
 +#include "ElementTraversal.h"
 +#include "ElementInlines.h"
 +#include "ExceptionOr.h"
 +#include "HTMLDivElement.h"
++#include "HTMLHeadingElement.h"
 +#include "HTMLNames.h"
 +#include "HTMLSrcsetParser.h"
 +#include "MutableStyleProperties.h"
 +#include "PageConfiguration.h"
 +#include "StylePropertiesInlines.h"
 +#include "StyledElement.h"
++#include <wtf/text/MakeString.h>
 +#include <algorithm>
 +#endif
 +
  namespace WebCore {
  
  bool WebContentReader::readFilePath(const String& path, PresentationSize, const String&)
-@@ -53,12 +72,232 @@ bool WebContentReader::readFilePath(const String& path, PresentationSize, const
+@@ -53,12 +78,295 @@ bool WebContentReader::readFilePath(const String& path, PresentationSize, const
      return true;
  }
  
@@ -1007,7 +1100,7 @@ index c2ca3443f2..14b5b17883 100644
 +        "title"_s, "textarea"_s, "select"_s, "datalist"_s
 +    };
 +    static constexpr ASCIILiteral keep[] = {
-+        "a"_s, "abbr"_s, "address"_s, "article"_s, "aside"_s, "b"_s, "bdi"_s, "bdo"_s, "big"_s,
++        "a"_s, "abbr"_s, "address"_s, "article"_s, "aside"_s, "b"_s, "bdi"_s, "bdo"_s,
 +        "blockquote"_s, "br"_s, "caption"_s, "center"_s, "cite"_s, "code"_s, "col"_s, "colgroup"_s,
 +        "dd"_s, "del"_s, "dfn"_s, "div"_s, "dl"_s, "dt"_s, "em"_s, "figcaption"_s, "figure"_s,
 +        "font"_s, "footer"_s, "h1"_s, "h2"_s, "h3"_s, "h4"_s, "h5"_s, "h6"_s, "header"_s,
@@ -1020,6 +1113,9 @@ index c2ca3443f2..14b5b17883 100644
 +    auto matches = [&](ASCIILiteral name) { return element.localName() == name; };
 +    if (std::ranges::any_of(discard, matches))
 +        return PastedElement::Discard;
++    // A heading's user-agent style scales with its parent's font.
++    if (is<HTMLHeadingElement>(element) && ancestorsOfType<HTMLHeadingElement>(element).first())
++        return PastedElement::Unwrap;
 +    if (element.isHTMLElement() && std::ranges::any_of(keep, matches))
 +        return PastedElement::Keep;
 +    return PastedElement::Unwrap;
@@ -1029,6 +1125,8 @@ index c2ca3443f2..14b5b17883 100644
 +// boundary with a new div, without carrying over the original attributes.
 +static bool needsPasteBlock(const Element& element)
 +{
++    if (is<HTMLHeadingElement>(element))
++        return true;
 +    static constexpr ASCIILiteral blocks[] = {
 +        "form"_s, "fieldset"_s, "legend"_s, "details"_s, "summary"_s, "dialog"_s, "search"_s,
 +        "menu"_s, "dir"_s, "listing"_s, "xmp"_s, "plaintext"_s, "optgroup"_s, "option"_s
@@ -1042,6 +1140,10 @@ index c2ca3443f2..14b5b17883 100644
 +        return false;
 +    auto& name = attribute.localName();
 +    auto& tag = element.localName();
++    // The editor consumes these exact interchange markers on insertion.
++    if (name == "class"_s)
++        return (tag == "br"_s && attribute.value() == "Apple-interchange-newline"_s)
++            || (tag == "span"_s && attribute.value() == "Apple-converted-space"_s);
 +    if (name == "href"_s)
 +        return tag == "a"_s && mayPasteURL(URL { attribute.value() }, false);
 +    if (name == "src"_s)
@@ -1067,7 +1169,23 @@ index c2ca3443f2..14b5b17883 100644
 +    return std::ranges::any_of(allowed, [&](ASCIILiteral allowedName) { return name == allowedName; });
 +}
 +
-+static void keepPasteStyle(Element& element)
++static bool mayPasteFontSize(const CSSValue& value)
++{
++    if (auto* keyword = dynamicDowncast<CSSKeywordValue>(value))
++        return keyword->valueID() >= CSSValueXxSmall && keyword->valueID() <= CSSValueXxxLarge;
++    auto* number = dynamicDowncast<CSSPrimitiveValue>(value);
++    if (!number)
++        return false;
++    auto raw = number->raw();
++    if (!raw || unitCategory(raw->unit) != CSSUnitCategory::AbsoluteLength)
++        return false;
++    auto scale = conversionToCanonicalUnitsScaleFactor(raw->unit);
++    return scale && raw->value >= 0 && raw->value * *scale <= 72;
++}
++
++enum class PastePass : bool { BeforeLayout, AfterLayout };
++
++static void keepPasteStyle(Element& element, PastePass pass)
 +{
 +    if (!element.hasAttribute(HTMLNames::styleAttr))
 +        return;
@@ -1084,13 +1202,26 @@ index c2ca3443f2..14b5b17883 100644
 +        CSSPropertyTextDecorationStyle, CSSPropertyTextAlign, CSSPropertyVerticalAlign,
 +        CSSPropertyListStylePosition, CSSPropertyListStyleType, CSSPropertyWhiteSpaceCollapse, CSSPropertyTextWrapMode
 +    };
-+    Ref kept = styled->inlineStyle()->copyProperties(text);
++    // Drop relative values before layout can turn them into lengths,
++    // and check again after the visual serializer has merged styles.
++    auto* style = styled->inlineStyle();
++    RefPtr size = style->getPropertyCSSValue(CSSPropertyFontSize);
++    RefPtr align = style->getPropertyCSSValue(CSSPropertyVerticalAlign);
++    bool dropSize = size && !mayPasteFontSize(*size);
++    bool dropAlign = align && !align->isKeywordValue();
++    if (pass == PastePass::BeforeLayout && !dropSize && !dropAlign)
++        return;
++    Ref kept = pass == PastePass::BeforeLayout ? style->mutableCopy() : style->copyProperties(text);
++    if (dropSize)
++        kept->removeProperty(CSSPropertyFontSize);
++    if (dropAlign)
++        kept->removeProperty(CSSPropertyVerticalAlign);
 +    // Keep built-in markers, never a string of text or a custom counter name.
-+    if (RefPtr marker = kept->getPropertyCSSValue(CSSPropertyListStyleType); marker && !marker->isKeywordValue())
++    if (RefPtr marker = kept->getPropertyCSSValue(CSSPropertyListStyleType); pass == PastePass::AfterLayout && marker && !marker->isKeywordValue())
 +        kept->removeProperty(CSSPropertyListStyleType);
 +    auto& tag = element.localName();
-+    if (tag == "table"_s || tag == "thead"_s || tag == "tbody"_s || tag == "tfoot"_s || tag == "tr"_s
-+        || tag == "td"_s || tag == "th"_s || tag == "caption"_s || tag == "col"_s || tag == "colgroup"_s) {
++    if (pass == PastePass::AfterLayout && (tag == "table"_s || tag == "thead"_s || tag == "tbody"_s || tag == "tfoot"_s || tag == "tr"_s
++        || tag == "td"_s || tag == "th"_s || tag == "caption"_s || tag == "col"_s || tag == "colgroup"_s)) {
 +        static constexpr CSSPropertyID table[] = {
 +            CSSPropertyBorderCollapse, CSSPropertyPaddingTop, CSSPropertyPaddingRight, CSSPropertyPaddingBottom, CSSPropertyPaddingLeft,
 +            CSSPropertyBorderTopWidth, CSSPropertyBorderTopStyle, CSSPropertyBorderTopColor,
@@ -1105,8 +1236,6 @@ index c2ca3443f2..14b5b17883 100644
 +    else
 +        element.setAttribute(HTMLNames::styleAttr, kept->asTextAtom(CSS::defaultSerializationContext()));
 +}
-+
-+enum class PastePass : bool { BeforeLayout, AfterLayout };
 +
 +static bool cleanPasteFragment(DocumentFragment& fragment, PastePass pass)
 +{
@@ -1124,7 +1253,7 @@ index c2ca3443f2..14b5b17883 100644
 +        }
 +        if (action == PastedElement::Unwrap)
 +            wrappers.append(Ref { *element });
-+        else {
++        else if (element->hasAttributes()) {
 +            Vector<QualifiedName> remove;
 +            for (auto& attribute : element->attributes()) {
 +                if (!mayPasteAttribute(*element, attribute))
@@ -1132,8 +1261,7 @@ index c2ca3443f2..14b5b17883 100644
 +            }
 +            for (auto& name : remove)
 +                element->removeAttribute(name);
-+            if (pass == PastePass::AfterLayout)
-+                keepPasteStyle(*element);
++            keepPasteStyle(*element, pass);
 +        }
 +        element = ElementTraversal::next(*element, &fragment);
 +    }
@@ -1163,6 +1291,25 @@ index c2ca3443f2..14b5b17883 100644
 +    return true;
 +}
 +
++enum class PasteEnd : bool { Start, End };
++
++// Follow the same outer leaves as ReplacementFragment::removeInterchangeNodes.
++// A break inside something that will be discarded cannot mark the paste.
++static bool takePasteNewline(DocumentFragment& fragment, PasteEnd end)
++{
++    RefPtr<Node> node = end == PasteEnd::Start ? fragment.firstChild() : fragment.lastChild();
++    while (RefPtr element = dynamicDowncast<Element>(node.get())) {
++        if (pastedElement(*element) == PastedElement::Discard)
++            break;
++        if (element->hasTagName(HTMLNames::brTag) && element->attributeWithoutSynchronization(HTMLNames::classAttr) == "Apple-interchange-newline"_s) {
++            element->remove();
++            return true;
++        }
++        node = end == PasteEnd::Start ? element->firstChild() : element->lastChild();
++    }
++    return false;
++}
++
 +static String sanitizedMarkupForPaste(const String& string, Document* document)
 +{
 +    Ref page = createPageForSanitizingWebContent(document);
@@ -1170,6 +1317,10 @@ index c2ca3443f2..14b5b17883 100644
 +    if (!staging)
 +        return { };
 +    auto fragment = createFragmentFromMarkup(*staging, string, emptyString(), { });
++    // If a mark participates in layout, the visual serializer can add a
++    // second one for the same paragraph boundary. Keep it out of both passes.
++    bool startsWithNewline = takePasteNewline(fragment, PasteEnd::Start);
++    bool endsWithNewline = takePasteNewline(fragment, PasteEnd::End);
 +    if (!cleanPasteFragment(fragment, PastePass::BeforeLayout))
 +        return { };
 +
@@ -1179,7 +1330,12 @@ index c2ca3443f2..14b5b17883 100644
 +    auto result = createFragmentFromMarkup(*staging, markup, emptyString(), { });
 +    if (!cleanPasteFragment(result, PastePass::AfterLayout))
 +        return { };
-+    return serializeFragment(result, SerializedNodes::SubtreesOfChildren);
++    if (startsWithNewline)
++        takePasteNewline(result, PasteEnd::Start);
++    if (endsWithNewline)
++        takePasteNewline(result, PasteEnd::End);
++    constexpr auto newline = "<br class=\"Apple-interchange-newline\">"_s;
++    return makeString(startsWithNewline ? newline : ""_s, serializeFragment(result, SerializedNodes::SubtreesOfChildren), endsWithNewline ? newline : ""_s);
 +}
 +#else
 +static bool shouldReplaceSubresourceURL(const URL& url)
@@ -1214,7 +1370,7 @@ index c2ca3443f2..14b5b17883 100644
      return true;
  }
  
-@@ -87,22 +326,13 @@ bool WebContentReader::readURL(const URL&, const String&)
+@@ -87,22 +395,13 @@ bool WebContentReader::readURL(const URL&, const String&)
      return false;
  }
  
@@ -1495,10 +1651,20 @@ index 6ae952b8af..19c190dce3 100644
  }
  
 diff --git a/Source/WebCore/platform/network/curl/CurlContext.h b/Source/WebCore/platform/network/curl/CurlContext.h
-index 7cc418aecd..6b36b27099 100644
+index 7cc418aecd..3cfe6fc220 100644
 --- a/Source/WebCore/platform/network/curl/CurlContext.h
 +++ b/Source/WebCore/platform/network/curl/CurlContext.h
-@@ -50,7 +50,13 @@ namespace WebCore {
+@@ -44,13 +44,23 @@
+ #endif
+ 
+ #include <curl/curl.h>
++#if PLATFORM(THYLACINE)
++#include <algorithm>
++#include <string_view>
++#endif
+ 
+ namespace WebCore {
+ 
  // Values taken from http://www.browserscope.org/ following
  // the rule "Do What Every Other Modern Browser Is Doing".
  const long CurlDefaultMaxConnects { -1 }; // -1 : Does not set CURLMOPT_MAXCONNECTS
@@ -1512,24 +1678,80 @@ index 7cc418aecd..6b36b27099 100644
  const long CurlDefaultMaxHostConnections { 6 };
  
  // CurlGlobal --------------------------------------------
+@@ -244,6 +254,16 @@ public:
+     virtual ~CurlHandle();
+ 
+     CURL* handle() const { return m_handle; }
++#if PLATFORM(THYLACINE)
++    bool reportsMissingTLSShutdown() const
++    {
++        // Match only the current diagnostic. Older text can follow the terminator.
++        std::string_view reason { m_errorBuffer, std::ranges::find(m_errorBuffer, '\0') };
++        return reason.find("missing close_notify") != std::string_view::npos
++            || reason.find("unexpected eof while reading") != std::string_view::npos
++            || reason.find("Connection closed abruptly") != std::string_view::npos;
++    }
++#endif
+     const URL& url() const LIFETIME_BOUND { return m_url; }
+ 
+     CURLcode perform();
 diff --git a/Source/WebCore/platform/network/curl/CurlRequest.cpp b/Source/WebCore/platform/network/curl/CurlRequest.cpp
-index dba3460cfb..8c247770f6 100644
+index dba3460cfb..314f498435 100644
 --- a/Source/WebCore/platform/network/curl/CurlRequest.cpp
 +++ b/Source/WebCore/platform/network/curl/CurlRequest.cpp
-@@ -453,6 +453,13 @@ void CurlRequest::didCompleteTransfer(CURLcode result)
-     // See https://github.com/curl/curl/issues/13036
-     bool isConnectionCloseEndOfBody = (result == CURLE_RECV_ERROR || result == CURLE_PARTIAL_FILE)
-         && m_response.statusCode >= 200 && m_response.statusCode < 400
+@@ -446,12 +446,20 @@ void CurlRequest::didCompleteTransfer(CURLcode result)
+         return;
+     }
+ 
+-    // Newer versions of curl/OpenSSL report CURLE_RECV_ERROR or CURLE_PARTIAL_FILE
+-    // when a server closes the connection to signal end-of-body on responses with
+-    // no Content-Length and no chunked encoding. This is valid HTTP/1.1 behavior,
+-    // so treat it as success when the response was otherwise complete.
+-    // See https://github.com/curl/curl/issues/13036
 +#if PLATFORM(THYLACINE)
++    // A receive error alone says nothing about a TLS shutdown. A missing
++    // length or a transfer coding must never excuse a partial file.
++    bool isConnectionCloseEndOfBody = result == CURLE_RECV_ERROR
++        && m_request.url().protocolIs("https"_s)
++        && m_curlHandle->reportsMissingTLSShutdown()
 +        && (m_response.httpVersion == CURL_HTTP_VERSION_1_0 || m_response.httpVersion == CURL_HTTP_VERSION_1_1)
 +        && std::ranges::none_of(m_response.headers, [](const auto& header) {
 +            auto separator = header.find(':');
 +            return separator != notFound && equalIgnoringASCIICase(header.left(separator).trim(deprecatedIsSpaceOrNewline), "transfer-encoding"_s);
 +        })
++#else
+     bool isConnectionCloseEndOfBody = (result == CURLE_RECV_ERROR || result == CURLE_PARTIAL_FILE)
 +#endif
+         && m_response.statusCode >= 200 && m_response.statusCode < 400
          && !m_response.expectedContentLength;
  
-     bool isProxyAuthenticationRequired = result == CURLE_RECV_ERROR && m_response.httpConnectCode == 407;
+diff --git a/Source/WebCore/platform/network/curl/CurlRequestScheduler.cpp b/Source/WebCore/platform/network/curl/CurlRequestScheduler.cpp
+index 393535b29c..fc1b8c9811 100644
+--- a/Source/WebCore/platform/network/curl/CurlRequestScheduler.cpp
++++ b/Source/WebCore/platform/network/curl/CurlRequestScheduler.cpp
+@@ -27,6 +27,7 @@
+ 
+ #include "config.h"
+ #include "CurlRequestScheduler.h"
++#include <wtf/Seconds.h>
+ #include <wtf/TZoneMallocInlines.h>
+ #include <wtf/Threading.h>
+ 
+@@ -179,7 +180,14 @@ void CurlRequestScheduler::workerThread()
+         executeTasks();
+ 
+         const int selectTimeoutMS = INT_MAX;
++#if PLATFORM(THYLACINE)
++        // A large poll can be refused under memory pressure. Avoid
++        // spinning, but still let curl make progress on this turn.
++        if (m_curlMultiHandle->poll({ }, selectTimeoutMS) != CURLM_OK)
++            WTF::sleep(50_ms);
++#else
+         m_curlMultiHandle->poll({ }, selectTimeoutMS);
++#endif
+ 
+         int activeCount = 0;
+         while (m_curlMultiHandle->perform(activeCount) == CURLM_CALL_MULTI_PERFORM) { }
 diff --git a/Source/WebCore/platform/thylacine/DragAndDropThylacine.cpp b/Source/WebCore/platform/thylacine/DragAndDropThylacine.cpp
 deleted file mode 100644
 index b19c1ae0ae..0000000000
@@ -1888,6 +2110,173 @@ index 0000000000..337b5fcf1e
 +}
 +
 +} // namespace WebCore
+diff --git a/Source/WebKit/NetworkProcess/Downloads/DownloadManager.cpp b/Source/WebKit/NetworkProcess/Downloads/DownloadManager.cpp
+index f11a32e455..a43812d87a 100644
+--- a/Source/WebKit/NetworkProcess/Downloads/DownloadManager.cpp
++++ b/Source/WebKit/NetworkProcess/Downloads/DownloadManager.cpp
+@@ -35,6 +35,9 @@
+ #include "NetworkSession.h"
+ #include "PendingDownload.h"
+ #include <WebCore/NotImplemented.h>
++#if PLATFORM(THYLACINE)
++#include <WebCore/ResourceError.h>
++#endif
+ #include <pal/SessionID.h>
+ #include <wtf/StdLibExtras.h>
+ 
+@@ -48,11 +51,27 @@ DownloadManager::DownloadManager(Client& client)
+ 
+ DownloadManager::~DownloadManager() = default;
+ 
++#if PLATFORM(THYLACINE)
++void DownloadManager::didNotStart(DownloadID downloadID)
++{
++    // Only for a permission that can no longer produce DidStart. The UI
++    // releases the proxy and its callback without ever asking for a file.
++    if (RefPtr connection = downloadProxyConnection()) {
++        ResourceError error { ResourceError::Type::Cancellation };
++        connection->send(Messages::DownloadProxy::DidFail(error, { }), downloadID.toUInt64());
++    }
++}
++#endif
++
+ void DownloadManager::startDownload(PAL::SessionID sessionID, DownloadID downloadID, const ResourceRequest& request, const std::optional<WebCore::SecurityOriginData>& topOrigin, std::optional<NavigatingToAppBoundDomain> isNavigatingToAppBoundDomain, const String& suggestedName, FromDownloadAttribute fromDownloadAttribute, std::optional<WebCore::FrameIdentifier> frameID, std::optional<WebCore::PageIdentifier> pageID, std::optional<WebCore::ProcessIdentifier> webProcessID)
+ {
+     CheckedPtr networkSession = m_client->networkSession(sessionID);
+-    if (!networkSession)
++    if (!networkSession) {
++#if PLATFORM(THYLACINE)
++        didNotStart(downloadID);
++#endif
+         return;
++    }
+ 
+     NetworkLoadParameters parameters;
+     if (frameID)
+diff --git a/Source/WebKit/NetworkProcess/Downloads/DownloadManager.h b/Source/WebKit/NetworkProcess/Downloads/DownloadManager.h
+index cf14a29a9a..738e337fdc 100644
+--- a/Source/WebKit/NetworkProcess/Downloads/DownloadManager.h
++++ b/Source/WebKit/NetworkProcess/Downloads/DownloadManager.h
+@@ -88,6 +88,9 @@ public:
+     ~DownloadManager();
+ 
+     void startDownload(PAL::SessionID, DownloadID, const WebCore::ResourceRequest&, const std::optional<WebCore::SecurityOriginData>& topOrigin, std::optional<NavigatingToAppBoundDomain>, const String& suggestedName = { }, WebCore::FromDownloadAttribute = WebCore::FromDownloadAttribute::No, std::optional<WebCore::FrameIdentifier> frameID = std::nullopt, std::optional<WebCore::PageIdentifier> = std::nullopt, std::optional<WebCore::ProcessIdentifier> = std::nullopt);
++#if PLATFORM(THYLACINE)
++    void didNotStart(DownloadID);
++#endif
+     void dataTaskBecameDownloadTask(DownloadID, Ref<Download>&&);
+     void convertNetworkLoadToDownload(DownloadID, Ref<NetworkLoad>&&, ResponseCompletionHandler&&,  Vector<Ref<WebCore::BlobDataFileReference>>&&, const WebCore::ResourceRequest&, const WebCore::ResourceResponse&);
+     void downloadDestinationDecided(DownloadID, Ref<NetworkDataTask>&&);
+diff --git a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
+index a46c77cd56..6790c3a4de 100644
+--- a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
++++ b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.cpp
+@@ -60,6 +60,9 @@
+ #include "PreconnectTask.h"
+ #include "RTCDataChannelRemoteManagerProxy.h"
+ #include "RemoteWorkerType.h"
++#if PLATFORM(THYLACINE)
++#include "ServiceWorkerDownloadTaskMessages.h"
++#endif
+ #include "ServiceWorkerFetchTaskMessages.h"
+ #include "WebErrors.h"
+ #include "WebProcessMessages.h"
+@@ -359,6 +362,12 @@ bool NetworkConnectionToWebProcess::dispatchMessage(IPC::Connection& connection,
+         return true;
+     }
+ 
++#if PLATFORM(THYLACINE)
++    // A live download receives its messages directly on the file queue.
++    // After removal a last message can still be in flight.
++    if (decoder.messageReceiverName() == Messages::ServiceWorkerDownloadTask::messageReceiverName())
++        return true;
++#endif
+     if (decoder.messageReceiverName() == Messages::ServiceWorkerFetchTask::messageReceiverName()) {
+         if (RefPtr swContextConnection = m_swContextConnection)
+             swContextConnection->didReceiveFetchTaskMessage(connection, decoder);
+@@ -875,7 +884,7 @@ NetworkStorageSession* NetworkConnectionToWebProcess::storageSession()
+     return m_networkProcess->storageSession(m_sessionID);
+ }
+ 
+-bool NetworkConnectionToWebProcess::consumeDownloadAuthorization(DownloadID downloadID)
++bool NetworkConnectionToWebProcess::consumeDownloadAuthorization(DownloadID downloadID, const ResourceRequest& request)
+ {
+     auto authorizedProcess = m_networkProcess->authorizedProcessForDownload(downloadID);
+ 
+@@ -887,22 +896,24 @@ bool NetworkConnectionToWebProcess::consumeDownloadAuthorization(DownloadID down
+     // FIXME: add runtime feature flag in follow-up.
+     MESSAGE_CHECK_WITH_RETURN_VALUE(*authorizedProcess == m_webProcessIdentifier, false);
+ 
++    // Keep the permission until the request checks pass. On rejection
++    // connection teardown still has to retire the waiting proxy.
++#if PLATFORM(THYLACINE)
++    MESSAGE_CHECK_WITH_RETURN_VALUE(namesOnlyAllowedFiles(request), false);
++#endif
++
++    if (!request.firstPartyForCookies().isEmpty())
++        MESSAGE_CHECK_WITH_RETURN_VALUE(m_networkProcess->allowsFirstPartyForCookies(m_webProcessIdentifier, request.firstPartyForCookies()) == NetworkProcess::AllowCookieAccess::Allow, false);
++
+     m_networkProcess->removeAuthorizedDownload(downloadID);
+     return true;
+ }
+ 
+ void NetworkConnectionToWebProcess::startDownload(DownloadID downloadID, const ResourceRequest& request, const std::optional<WebCore::SecurityOriginData>& topOrigin, std::optional<NavigatingToAppBoundDomain> isNavigatingToAppBoundDomain, const String& suggestedName, FromDownloadAttribute fromDownloadAttribute, std::optional<WebCore::FrameIdentifier> frameID, std::optional<WebCore::PageIdentifier> pageID)
+ {
+-    if (!consumeDownloadAuthorization(downloadID))
++    if (!consumeDownloadAuthorization(downloadID, request))
+         return;
+ 
+-#if PLATFORM(THYLACINE)
+-    MESSAGE_CHECK(namesOnlyAllowedFiles(request));
+-#endif
+-
+-    if (!request.firstPartyForCookies().isEmpty())
+-        MESSAGE_CHECK(m_networkProcess->allowsFirstPartyForCookies(m_webProcessIdentifier, request.firstPartyForCookies()) == NetworkProcess::AllowCookieAccess::Allow);
+-
+ #if PLATFORM(THYLACINE)
+     protect(m_networkProcess->downloadManager())->startDownload(m_sessionID, downloadID, toOwnBlob(request), topOrigin, isNavigatingToAppBoundDomain, suggestedName, fromDownloadAttribute, frameID, pageID, webProcessIdentifier());
+ #else
+@@ -919,16 +930,9 @@ void NetworkConnectionToWebProcess::convertMainResourceLoadToDownload(std::optio
+ {
+     RELEASE_ASSERT(RunLoop::isMain());
+ 
+-    if (!consumeDownloadAuthorization(downloadID))
++    if (!consumeDownloadAuthorization(downloadID, request))
+         return;
+ 
+-#if PLATFORM(THYLACINE)
+-    MESSAGE_CHECK(namesOnlyAllowedFiles(request));
+-#endif
+-
+-    if (!request.firstPartyForCookies().isEmpty())
+-        MESSAGE_CHECK(m_networkProcess->allowsFirstPartyForCookies(m_webProcessIdentifier, request.firstPartyForCookies()) == NetworkProcess::AllowCookieAccess::Allow);
+-
+     if (!mainResourceLoadIdentifier) {
+ #if PLATFORM(THYLACINE)
+         protect(m_networkProcess->downloadManager())->startDownload(m_sessionID, downloadID, toOwnBlob(request), topOrigin, isNavigatingToAppBoundDomain);
+@@ -941,6 +945,9 @@ void NetworkConnectionToWebProcess::convertMainResourceLoadToDownload(std::optio
+     RefPtr loader = m_networkResourceLoaders.get(*mainResourceLoadIdentifier);
+     if (!loader) {
+         // If we're trying to download a blob here loader can be null.
++#if PLATFORM(THYLACINE)
++        protect(m_networkProcess->downloadManager())->didNotStart(downloadID);
++#endif
+         return;
+     }
+ 
+diff --git a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.h b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.h
+index dcb25958cf..aa4a0caff0 100644
+--- a/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.h
++++ b/Source/WebKit/NetworkProcess/NetworkConnectionToWebProcess.h
+@@ -335,7 +335,7 @@ private:
+     void startDownload(DownloadID, const WebCore::ResourceRequest&, const std::optional<WebCore::SecurityOriginData>& topOrigin, std::optional<NavigatingToAppBoundDomain>, const String& suggestedName = { }, WebCore::FromDownloadAttribute = WebCore::FromDownloadAttribute::No, std::optional<WebCore::FrameIdentifier> = std::nullopt, std::optional<WebCore::PageIdentifier> = std::nullopt);
+     void convertMainResourceLoadToDownload(std::optional<WebCore::ResourceLoaderIdentifier> mainResourceLoadIdentifier, DownloadID, const WebCore::ResourceRequest&, const std::optional<WebCore::SecurityOriginData>& topOrigin, const WebCore::ResourceResponse&, std::optional<NavigatingToAppBoundDomain>);
+ 
+-    bool consumeDownloadAuthorization(DownloadID);
++    bool consumeDownloadAuthorization(DownloadID, const WebCore::ResourceRequest&);
+ 
+     void registerURLSchemesAsCORSEnabled(Vector<String>&& schemes);
+ 
 diff --git a/Source/WebKit/NetworkProcess/NetworkDataTask.h b/Source/WebKit/NetworkProcess/NetworkDataTask.h
 index 9fa57fece5..653d296efe 100644
 --- a/Source/WebKit/NetworkProcess/NetworkDataTask.h
@@ -2003,8 +2392,90 @@ index d8478e3590..4326e8a4d7 100644
          ResourceError error(CURLE_WRITE_ERROR, m_response.url());
  #elif USE(SOUP)
          ResourceError error(downloadDestinationError(m_response, "Cannot write destination file."_s));
+diff --git a/Source/WebKit/NetworkProcess/NetworkProcess.cpp b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
+index 84ed709048..eb9298936b 100644
+--- a/Source/WebKit/NetworkProcess/NetworkProcess.cpp
++++ b/Source/WebKit/NetworkProcess/NetworkProcess.cpp
+@@ -234,9 +234,13 @@ void NetworkProcess::removeNetworkConnectionToWebProcess(NetworkConnectionToWebP
+     m_webProcessConnections.remove(connection.webProcessIdentifier());
+     m_allowedFirstPartiesForCookies.remove(connection.webProcessIdentifier());
+     m_allowedWebPageProxyIdentifiers.remove(connection.webProcessIdentifier());
++#if PLATFORM(THYLACINE)
++    retireUnusedDownloadPermissions(connection.webProcessIdentifier());
++#else
+     m_authorizedDownloads.removeIf([webProcessIdentifier = connection.webProcessIdentifier()] (auto& entry) {
+         return entry.value == webProcessIdentifier;
+     });
++#endif
+     auto completionHandlers = m_webProcessConnectionCloseHandlers.take(connection.webProcessIdentifier());
+     for (auto& completionHandler : completionHandlers)
+         completionHandler();
+@@ -624,6 +628,23 @@ void NetworkProcess::authorizeDownloadForWebProcess(WebCore::ProcessIdentifier p
+     completionHandler();
+ }
+ 
++#if PLATFORM(THYLACINE)
++void NetworkProcess::retireUnusedDownloadPermissions(ProcessIdentifier processIdentifier)
++{
++    // At authorization the process may still be about to connect. Only
++    // act on a close or a shutdown notice. If its connection is open,
++    // a conversion may be in flight, so let the close do this instead.
++    if (m_webProcessConnections.contains(processIdentifier))
++        return;
++    m_authorizedDownloads.removeIf([this, processIdentifier](auto& entry) {
++        if (entry.value != processIdentifier)
++            return false;
++        protect(downloadManager())->didNotStart(entry.key);
++        return true;
++    });
++}
++#endif
++
+ std::optional<WebCore::ProcessIdentifier> NetworkProcess::authorizedProcessForDownload(DownloadID downloadID) const
+ {
+     auto iterator = m_authorizedDownloads.find(downloadID);
+@@ -2539,6 +2560,11 @@ void NetworkProcess::resumeDownload(PAL::SessionID sessionID, DownloadID downloa
+ 
+ void NetworkProcess::cancelDownload(DownloadID downloadID, CompletionHandler<void(std::span<const uint8_t>)>&& completionHandler)
+ {
++#if PLATFORM(THYLACINE)
++    // Cancellation and authorization use this same connection from the UI.
++    // Either remove the unused permission or cancel what consumed it.
++    removeAuthorizedDownload(downloadID);
++#endif
+     protect(downloadManager())->cancelDownload(downloadID, WTF::move(completionHandler));
+ }
+ 
+diff --git a/Source/WebKit/NetworkProcess/NetworkProcess.h b/Source/WebKit/NetworkProcess/NetworkProcess.h
+index 9b471b23ca..2e38f09387 100644
+--- a/Source/WebKit/NetworkProcess/NetworkProcess.h
++++ b/Source/WebKit/NetworkProcess/NetworkProcess.h
+@@ -504,6 +504,9 @@ public:
+     void authorizeDownloadForWebProcess(WebCore::ProcessIdentifier, DownloadID, CompletionHandler<void()>&&);
+     std::optional<WebCore::ProcessIdentifier> authorizedProcessForDownload(DownloadID) const;
+     void removeAuthorizedDownload(DownloadID);
++#if PLATFORM(THYLACINE)
++    void retireUnusedDownloadPermissions(WebCore::ProcessIdentifier);
++#endif
+ 
+     void requestBackgroundFetchPermission(PAL::SessionID, const WebCore::ClientOrigin&, CompletionHandler<void(bool)>&&);
+     void setInspectionForServiceWorkersAllowed(PAL::SessionID, bool);
+diff --git a/Source/WebKit/NetworkProcess/NetworkProcess.messages.in b/Source/WebKit/NetworkProcess/NetworkProcess.messages.in
+index 8be59cbb94..d823204869 100644
+--- a/Source/WebKit/NetworkProcess/NetworkProcess.messages.in
++++ b/Source/WebKit/NetworkProcess/NetworkProcess.messages.in
+@@ -34,6 +34,9 @@ messages -> NetworkProcess : AuxiliaryProcess WantsAsyncDispatchMessage {
+     AddAllowedFirstPartyForCookies(WebCore::ProcessIdentifier processIdentifier, WebCore::Site firstPartyForCookies, enum:bool WebKit::LoadedWebArchive loadedWebArchive) -> ()
+     AddAllowedWebPageProxyIdentifier(WebCore::ProcessIdentifier processIdentifier, WebKit::WebPageProxyIdentifier pageID) -> ()
+     AuthorizeDownloadForWebProcess(WebCore::ProcessIdentifier processIdentifier, WebKit::DownloadID downloadID) -> ()
++#if PLATFORM(THYLACINE)
++    RetireUnusedDownloadPermissions(WebCore::ProcessIdentifier processIdentifier)
++#endif
+ 
+ #if USE(SOUP)
+     SetIgnoreTLSErrors(PAL::SessionID sessionID, bool ignoreTLSErrors)
 diff --git a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
-index 1aa9bc69a8..a127094112 100644
+index 1aa9bc69a8..db8ba66438 100644
 --- a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
 +++ b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
 @@ -319,6 +319,10 @@ void NetworkResourceLoader::retrieveCacheEntry(const ResourceRequest& request)
@@ -2057,6 +2528,19 @@ index 1aa9bc69a8..a127094112 100644
          protect(connectionToWebProcess().networkProcess().downloadManager())->startDownload(sessionID(), downloadID, request, m_parameters.topOrigin ? std::optional { m_parameters.topOrigin->data() } : std::nullopt, m_parameters.isNavigatingToAppBoundDomain);
          abort();
          return;
+@@ -661,6 +685,12 @@ void NetworkResourceLoader::convertToDownload(DownloadID downloadID, const Resou
+ 
+     auto networkLoad = std::exchange(m_networkLoad, nullptr);
+ 
++#if PLATFORM(THYLACINE)
++    if (m_responseCompletionHandlers.isEmpty()) {
++        protect(connectionToWebProcess().networkProcess().downloadManager())->didNotStart(downloadID);
++        return;
++    }
++#endif
+     if (!m_responseCompletionHandlers.isEmpty()) {
+         auto firstHandler = m_responseCompletionHandlers.takeFirst();
+         while (!m_responseCompletionHandlers.isEmpty())
 diff --git a/Source/WebKit/NetworkProcess/NetworkResourceLoader.h b/Source/WebKit/NetworkProcess/NetworkResourceLoader.h
 index 370bd73539..22a57b1c46 100644
 --- a/Source/WebKit/NetworkProcess/NetworkResourceLoader.h
@@ -2072,10 +2556,43 @@ index 370bd73539..22a57b1c46 100644
      bool m_isWaitingContinueWillSendRequestForCachedRedirect { false };
      std::unique_ptr<NetworkCache::Entry> m_cacheEntryWaitingForContinueDidReceiveResponse;
 diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerDownloadTask.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerDownloadTask.cpp
-index 0172cfcf87..6a2328894f 100644
+index 0172cfcf87..3f50631648 100644
 --- a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerDownloadTask.cpp
 +++ b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerDownloadTask.cpp
-@@ -159,9 +159,15 @@ void ServiceWorkerDownloadTask::setPendingDownloadLocation(const WTF::String& fi
+@@ -102,6 +102,19 @@ void ServiceWorkerDownloadTask::dispatch(Function<void()>&& function)
+     });
+ }
+ 
++void ServiceWorkerDownloadTask::contextClosed()
++{
++#if PLATFORM(THYLACINE)
++    ASSERT(isMainRunLoop());
++    // Detach while the connection is still here. The queue retains us
++    // and gives an earlier finish or write failure its turn first.
++    close();
++    dispatch([this] { didFailDownload(); });
++#else
++    cancel();
++#endif
++}
++
+ void ServiceWorkerDownloadTask::cancel()
+ {
+     ASSERT(isMainRunLoop());
+@@ -137,6 +150,12 @@ void ServiceWorkerDownloadTask::setPendingDownloadLocation(const WTF::String& fi
+ {
+     ASSERT(isMainRunLoop());
+ 
++#if PLATFORM(THYLACINE)
++    // The destination reply can outlive the worker. Its failure is
++    // already queued or delivered. Do not create a file after that.
++    if (!m_serviceWorkerConnection)
++        return;
++#endif
+     if (!networkSession()) {
+         serviceWorkerDownloadTaskQueueSingleton().dispatch([this, protectedThis = Ref { *this }]() mutable {
+             didFailDownload();
+@@ -159,14 +178,24 @@ void ServiceWorkerDownloadTask::setPendingDownloadLocation(const WTF::String& fi
              }
          }
  
@@ -2091,7 +2608,16 @@ index 0172cfcf87..6a2328894f 100644
      });
  }
  
-@@ -191,14 +197,20 @@ void ServiceWorkerDownloadTask::didReceiveData(const IPC::SharedBufferReference&
+ void ServiceWorkerDownloadTask::start()
+ {
++#if PLATFORM(THYLACINE)
++    if (!m_serviceWorkerConnection)
++        return;
++#endif
+     ASSERT(m_state != State::Completed);
+ 
+     if (!sendToServiceWorker(Messages::WebSWContextManagerConnection::ConvertFetchToDownload { m_serverConnectionIdentifier, m_serviceWorkerIdentifier, m_fetchIdentifier })) {
+@@ -191,14 +220,20 @@ void ServiceWorkerDownloadTask::didReceiveData(const IPC::SharedBufferReference&
      if (!m_downloadFile)
          return;
  
@@ -2116,7 +2642,7 @@ index 0172cfcf87..6a2328894f 100644
          m_downloadBytesWritten += bytesWritten;
          if (RefPtr download = protect(m_networkProcess->downloadManager())->download(*m_pendingDownloadID))
              download->didReceiveData(bytesWritten, m_downloadBytesWritten, std::max(m_expectedContentLength.value_or(0), m_downloadBytesWritten));
-@@ -218,9 +230,19 @@ void ServiceWorkerDownloadTask::didFinish()
+@@ -218,9 +253,19 @@ void ServiceWorkerDownloadTask::didFinish()
  {
      ASSERT(!isMainRunLoop());
  
@@ -2136,8 +2662,17 @@ index 0172cfcf87..6a2328894f 100644
          m_state = State::Completed;
          close();
  
-@@ -249,13 +271,13 @@ void ServiceWorkerDownloadTask::didFail(ResourceError&& error)
+@@ -246,26 +291,44 @@ void ServiceWorkerDownloadTask::didFail(ResourceError&& error)
+ {
+     ASSERT(!isMainRunLoop());
+ 
++#if PLATFORM(THYLACINE)
++    // Only the writer here can report a local file error.
++    UNUSED_PARAM(error);
++    didFailDownload();
++#else
      didFailDownload(WTF::move(error));
++#endif
  }
  
 -void ServiceWorkerDownloadTask::didFailDownload(std::optional<ResourceError>&& error)
@@ -2152,7 +2687,14 @@ index 0172cfcf87..6a2328894f 100644
          if (m_state == State::Completed)
              return;
  
-@@ -265,7 +287,14 @@ void ServiceWorkerDownloadTask::didFailDownload(std::optional<ResourceError>&& e
+         m_state = State::Completed;
++#if PLATFORM(THYLACINE)
++        // Stop the producer while we still have its connection. A context
++        // close already detached it and sendToServiceWorker then does nothing.
++        sendToServiceWorker(Messages::WebSWContextManagerConnection::CancelFetch { m_serverConnectionIdentifier, m_serviceWorkerIdentifier, m_fetchIdentifier });
++#endif
+         close();
+ 
          if (RefPtr sandboxExtension = std::exchange(m_sandboxExtension, nullptr))
              sandboxExtension->revoke();
  
@@ -2168,9 +2710,18 @@ index 0172cfcf87..6a2328894f 100644
              download->didFail(resourceError, { });
  
 diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerDownloadTask.h b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerDownloadTask.h
-index 47c9f6e997..017c042d3c 100644
+index 47c9f6e997..557ad8fb0f 100644
 --- a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerDownloadTask.h
 +++ b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerDownloadTask.h
+@@ -61,7 +61,7 @@ public:
+     void deref() const final { NetworkDataTask::deref(); }
+ 
+     WebCore::FetchIdentifier fetchIdentifier() const { return m_fetchIdentifier; }
+-    void contextClosed() { cancel(); }
++    void contextClosed();
+     void start();
+     void stop() { cancel(); }
+ 
 @@ -91,7 +91,7 @@ private:
      void didReceiveMessage(IPC::Connection&, IPC::Decoder&) final;
  
@@ -2180,6 +2731,29 @@ index 47c9f6e997..017c042d3c 100644
      void close();
  
      WeakPtr<WebSWServerToContextConnection> m_serviceWorkerConnection;
+diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
+index 222f930c64..91bb18dc1b 100644
+--- a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
++++ b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.cpp
+@@ -655,8 +655,18 @@ NetworkSession* ServiceWorkerFetchTask::session()
+ 
+ bool ServiceWorkerFetchTask::convertToDownload(DownloadManager& manager, DownloadID downloadID, const ResourceRequest& request, const ResourceResponse& response)
+ {
++#if PLATFORM(THYLACINE)
++    // A preload may still be waiting even though the worker supplied
++    // its own response. The bytes must come from the same responder.
++    if (m_isLoadingFromPreloader) {
++        RefPtr preloader = m_preloader.get();
++        return preloader && preloader->convertToDownload(manager, downloadID, request, response);
++    }
++    cancelPreloadIfNecessary();
++#else
+     if (RefPtr preloader = m_preloader.get())
+         return preloader->convertToDownload(manager, downloadID, request, response);
++#endif
+ 
+     CheckedPtr session = this->session();
+     if (!session)
 diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.h b/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.h
 index dd9cabc0b3..951b7b56ce 100644
 --- a/Source/WebKit/NetworkProcess/ServiceWorker/ServiceWorkerFetchTask.h
@@ -2194,6 +2768,28 @@ index dd9cabc0b3..951b7b56ce 100644
      WebCore::ResourceRequest takeRequest() { return WTF::move(m_currentRequest); }
  
      void cannotHandle();
+diff --git a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp
+index 5c0ac1dd85..872d182944 100644
+--- a/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp
++++ b/Source/WebKit/NetworkProcess/ServiceWorker/WebSWServerToContextConnection.cpp
+@@ -407,6 +407,17 @@ void WebSWServerToContextConnection::didReceiveFetchTaskMessage(IPC::Connection&
+ {
+     MESSAGE_CHECK(ObjectIdentifier<FetchIdentifierType>::isValidIdentifier(decoder.destinationID()));
+ 
++#if PLATFORM(THYLACINE)
++    // While the user chooses a destination the network already has a
++    // download, but its worker still knows it as a fetch.
++    if (decoder.messageName() == Messages::ServiceWorkerFetchTask::WorkerClosed::name()) {
++        auto found = m_ongoingDownloads.find(ObjectIdentifier<FetchIdentifierType>(decoder.destinationID()));
++        if (found != m_ongoingDownloads.end()) {
++            if (RefPtr download = found->value.get())
++                download->contextClosed();
++        }
++    }
++#endif
+     RefPtr fetch = m_ongoingFetches.get(ObjectIdentifier<FetchIdentifierType>(decoder.destinationID()));
+     if (!fetch)
+         return;
 diff --git a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
 index 9d933566c1..ab98ebf1fe 100644
 --- a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
@@ -2724,10 +3320,10 @@ index 0000000000..77c8ce001a
 +#endif
 diff --git a/Source/WebKit/UIProcess/API/C/thylacine/WKDownloadThylacine.cpp b/Source/WebKit/UIProcess/API/C/thylacine/WKDownloadThylacine.cpp
 new file mode 100644
-index 0000000000..8bdee32f6e
+index 0000000000..c452f84573
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/API/C/thylacine/WKDownloadThylacine.cpp
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,177 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -2828,7 +3424,7 @@ index 0000000000..8bdee32f6e
 +            || (!encoding.isEmpty() && !equalIgnoringASCIICase(encoding, "identity"_s))
 +            || (!length && response.httpHeaderField(WebCore::HTTPHeaderName::ContentLength).isEmpty()))
 +            length = -1;
-+        m_client.comes(toAPI(&download), toURLRef(response.url().string().impl()), toAPI(name.impl()), length, m_client.info);
++        m_client.comes(toAPI(&download), toURLRef(response.url().string().impl()), toAPI(name.impl()), length, response.source() == WebCore::ResourceResponse::Source::ServiceWorker, m_client.info);
 +    }
 +
 +    void didReceiveData(DownloadProxy& download, uint64_t bytes, uint64_t, uint64_t) final
@@ -2871,6 +3467,16 @@ index 0000000000..8bdee32f6e
 +
 +} // namespace
 +
++bool WKDownloadIsFromCurrentPage(WKDownloadRef download, uint64_t* visit)
++{
++    return toImpl(download)->isFromCurrentPage(*visit);
++}
++
++WKURLRef WKDownloadCopyPageURL(WKDownloadRef download)
++{
++    return toCopiedURLAPI(toImpl(download)->pageURLAtDecision());
++}
++
 +void WKDownloadSetTaker(WKDownloadRef downloadRef, const WKDownloadTaker* client)
 +{
 +    Ref download = *toImpl(downloadRef);
@@ -2897,10 +3503,10 @@ index 0000000000..8bdee32f6e
 +}
 diff --git a/Source/WebKit/UIProcess/API/C/thylacine/WKDownloadThylacine.h b/Source/WebKit/UIProcess/API/C/thylacine/WKDownloadThylacine.h
 new file mode 100644
-index 0000000000..5f9d79de8e
+index 0000000000..44c894395f
 --- /dev/null
 +++ b/Source/WebKit/UIProcess/API/C/thylacine/WKDownloadThylacine.h
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,61 @@
 +/*
 + * Copyright (C) 2026 Thylacine contributors.
 + *
@@ -2942,11 +3548,16 @@ index 0000000000..5f9d79de8e
 +typedef struct {
 +    const void* info;
 +    // To be answered by WKDownloadTake, now or later. The name is the sender's idea; the length is -1 when the sender does not say.
-+    void (*comes)(WKDownloadRef, WKURLRef from, WKStringRef name, int64_t length, const void* info);
++    void (*comes)(WKDownloadRef, WKURLRef from, WKStringRef name, int64_t length, bool fromWorker, const void* info);
 +    void (*wrote)(WKDownloadRef, uint64_t bytes, const void* info); // so many more
 +    void (*finished)(WKDownloadRef, WKStringRef path, const void* info);
 +    void (*failed)(WKDownloadRef, WKErrorRef, const void* info);
 +} WKDownloadTaker;
++
++// The main frame at the policy decision. The visit number is local to this
++// page proxy and changes even on a reload of the same address.
++WK_EXPORT bool WKDownloadIsFromCurrentPage(WKDownloadRef, uint64_t* visit);
++WK_EXPORT WKURLRef WKDownloadCopyPageURL(WKDownloadRef);
 +
 +// Null takes the taker away, which its owner has to do before it goes. A download without one is refused.
 +WK_EXPORT void WKDownloadSetTaker(WKDownloadRef, const WKDownloadTaker*);
@@ -3420,6 +4031,22 @@ index 2694932dba..fe4be046a9 100644
  WK_EXPORT void WKPageAskForAnswer(WKPageRef);
  
  // Whether it is about the load that this navigation stands for.
+diff --git a/Source/WebKit/UIProcess/AuxiliaryProcessProxy.cpp b/Source/WebKit/UIProcess/AuxiliaryProcessProxy.cpp
+index 4128fa8680..bafb4ae9b7 100644
+--- a/Source/WebKit/UIProcess/AuxiliaryProcessProxy.cpp
++++ b/Source/WebKit/UIProcess/AuxiliaryProcessProxy.cpp
+@@ -517,6 +517,11 @@ void AuxiliaryProcessProxy::shutDownProcess()
+         break;
+     }
+     case State::Running:
++#if OS(THYLACINE)
++        // The page can retain this launcher long after its process has ended.
++        if (RefPtr launcher = m_processLauncher)
++            launcher->stopMemoryMonitor();
++#endif
+         platformStartConnectionTerminationWatchdog();
+         break;
+     case State::Terminated:
 diff --git a/Source/WebKit/UIProcess/AuxiliaryProcessProxy.h b/Source/WebKit/UIProcess/AuxiliaryProcessProxy.h
 index e09764985e..fa6705e1c7 100644
 --- a/Source/WebKit/UIProcess/AuxiliaryProcessProxy.h
@@ -3452,8 +4079,74 @@ index eeaba36856..3883597a4d 100644
  }
  
  void DefaultUndoController::clearAllEditCommands()
+diff --git a/Source/WebKit/UIProcess/Downloads/DownloadProxy.cpp b/Source/WebKit/UIProcess/Downloads/DownloadProxy.cpp
+index 6537111d8f..69dace77ef 100644
+--- a/Source/WebKit/UIProcess/Downloads/DownloadProxy.cpp
++++ b/Source/WebKit/UIProcess/Downloads/DownloadProxy.cpp
+@@ -34,6 +34,9 @@
+ #include "FrameInfoData.h"
+ #include "NetworkProcessMessages.h"
+ #include "NetworkProcessProxy.h"
++#if PLATFORM(THYLACINE)
++#include "PageLoadState.h"
++#endif
+ #include "ProcessAssertion.h"
+ #include "WebPageProxy.h"
+ #include "WebProcessMessages.h"
+@@ -115,6 +118,22 @@ WebPageProxy* DownloadProxy::originatingPage() const
+     return m_originatingPage.get();
+ }
+ 
++#if PLATFORM(THYLACINE)
++void DownloadProxy::rememberPage(WebPageProxy& page)
++{
++    m_pageAtDecision = page;
++    m_commitsAtDecision = page.mainFrameCommits();
++    m_pageURLAtDecision = page.pageLoadState().url();
++}
++
++bool DownloadProxy::isFromCurrentPage(uint64_t& visit) const
++{
++    visit = m_commitsAtDecision;
++    RefPtr page = m_pageAtDecision.get();
++    return page && page->mainFrameCommits() == visit;
++}
++#endif
++
+ void DownloadProxy::didStart(const ResourceRequest& request, const String& suggestedFilename)
+ {
+     m_request = request;
+diff --git a/Source/WebKit/UIProcess/Downloads/DownloadProxy.h b/Source/WebKit/UIProcess/Downloads/DownloadProxy.h
+index be567b89bb..68d6276560 100644
+--- a/Source/WebKit/UIProcess/Downloads/DownloadProxy.h
++++ b/Source/WebKit/UIProcess/Downloads/DownloadProxy.h
+@@ -84,6 +84,12 @@ public:
+ 
+     void invalidate();
+     void processDidClose();
++#if PLATFORM(THYLACINE)
++    bool awaitsStart() const { return m_dataStore && m_didStartCallback && !m_downloadIsCancelled; }
++    void rememberPage(WebPageProxy&);
++    bool isFromCurrentPage(uint64_t& visit) const;
++    const URL& pageURLAtDecision() const LIFETIME_BOUND { return m_pageURLAtDecision; }
++#endif
+ 
+     void didReceiveDownloadProxyMessage(IPC::Connection&, IPC::Decoder&);
+     void didReceiveSyncDownloadProxyMessage(IPC::Connection&, IPC::Decoder&, UniqueRef<IPC::Encoder>&);
+@@ -157,6 +163,11 @@ private:
+     String m_destinationFilename;
+ 
+     WeakPtr<WebPageProxy> m_originatingPage;
++#if PLATFORM(THYLACINE)
++    WeakPtr<WebPageProxy> m_pageAtDecision;
++    uint64_t m_commitsAtDecision { 0 };
++    URL m_pageURLAtDecision;
++#endif
+     Vector<URL> m_redirectChain;
+     bool m_wasUserInitiated { true };
+     bool m_downloadIsCancelled { false };
 diff --git a/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h b/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h
-index ae33a6b575..524ed9b5e6 100644
+index ae33a6b575..d727d09cb0 100644
 --- a/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h
 +++ b/Source/WebKit/UIProcess/Launcher/ProcessLauncher.h
 @@ -43,6 +43,12 @@
@@ -3469,19 +4162,22 @@ index ae33a6b575..524ed9b5e6 100644
  #if PLATFORM(COCOA)
  #include "XPCEventHandler.h"
  #endif
-@@ -154,6 +160,11 @@ public:
+@@ -154,6 +160,14 @@ public:
      void terminateProcess();
      void invalidate();
  
 +#if PLATFORM(THYLACINE)
 +    // Current or very recent critical pressure. Exit itself releases memory.
-+    bool wasShortOfMemory() const;
++    bool wasShortOfMemory();
++#if OS(THYLACINE)
++    void stopMemoryMonitor() { m_memoryMonitor.stop(); }
++#endif
 +#endif
 +
  #if USE(EXTENSIONKIT)
      const std::optional<ExtensionProcess>& extensionProcess() const LIFETIME_BOUND { return m_process; }
      void setIsRetryingLaunch() { m_isRetryingLaunch = true; }
-@@ -194,6 +205,15 @@ private:
+@@ -194,6 +208,15 @@ private:
      WTF::Win32Handle m_hProcess;
  #endif
  
@@ -3489,7 +4185,7 @@ index ae33a6b575..524ed9b5e6 100644
 +    MemoryAccount::Account m_memory;
 +    // Destroy the monitor before its borrowed control descriptor.
 +    DescriptorMonitor m_memoryMonitor;
-+    void recordMemoryLevel(MemoryAccount::Level);
++    void sampleMemory();
 +    bool m_isCritical { false };
 +    std::optional<MonotonicTime> m_leftCriticalAt;
 +#endif
@@ -3498,7 +4194,7 @@ index ae33a6b575..524ed9b5e6 100644
      bool m_isLaunching { true };
      ProcessID m_processID { 0 };
 diff --git a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
-index 9f69a71c29..3d82cea7e0 100644
+index 9f69a71c29..a27e6388eb 100644
 --- a/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 +++ b/Source/WebKit/UIProcess/Launcher/thylacine/ProcessLauncherThylacine.cpp
 @@ -34,6 +34,9 @@
@@ -3511,7 +4207,7 @@ index 9f69a71c29..3d82cea7e0 100644
  #include <signal.h>
  #include <spawn.h>
  #include <stdlib.h>
-@@ -274,6 +277,36 @@ void endEngine()
+@@ -274,6 +277,43 @@ void endEngine()
          emptyTemporaryDirectory();
  }
  
@@ -3524,21 +4220,28 @@ index 9f69a71c29..3d82cea7e0 100644
 +    return state ? std::min(most, state->limit / 4) : most;
 +}
 +
-+void ProcessLauncher::recordMemoryLevel(MemoryAccount::Level level)
++void ProcessLauncher::sampleMemory()
 +{
 +    // A control notification can beat IPC close when a dying page gives
 +    // back its memory. Mark the transition once, even after a long spell
 +    // at critical pressure. Later noncritical readings do not extend it.
-+    bool critical = level == MemoryAccount::Level::Critical;
++    auto state = MemoryAccount::stateOf(m_memory.control);
++    if (!state)
++        stopMemoryMonitor();
++    bool critical = state && state->level == MemoryAccount::Level::Critical && state->isAtItsLimit();
 +    if (m_isCritical && !critical)
 +        m_leftCriticalAt = MonotonicTime::now();
 +    m_isCritical = critical;
 +}
 +#endif
 +
-+bool ProcessLauncher::wasShortOfMemory() const
++bool ProcessLauncher::wasShortOfMemory()
 +{
 +#if OS(THYLACINE)
++    // Read through the poll interval, including when there was no room
++    // for a monitor. A failed query also ends a critical interval.
++    if (m_memory.control)
++        sampleMemory();
 +    return m_isCritical || (m_leftCriticalAt && MonotonicTime::now() - *m_leftCriticalAt < 1_s);
 +#else
 +    return false;
@@ -3548,7 +4251,7 @@ index 9f69a71c29..3d82cea7e0 100644
  void ProcessLauncher::launchProcess()
  {
      bool isPage = m_launchOptions.processType == ProcessType::Web;
-@@ -350,6 +383,13 @@ void ProcessLauncher::launchProcess()
+@@ -350,6 +390,13 @@ void ProcessLauncher::launchProcess()
      posix_spawnattr_t attributes;
      RELEASE_ASSERT(!posix_spawnattr_init(&attributes));
  #if OS(THYLACINE)
@@ -3562,44 +4265,51 @@ index 9f69a71c29..3d82cea7e0 100644
      // CAP_CSPRNG_READ (kernel caps.h) lets JSC create its VM and OpenSSL seed its generator through SYS_GETRANDOM.
      static constexpr auto capCSPRNGRead = 1ULL << 2;
      RELEASE_ASSERT(!posix_spawnattr_setcaps_np(&attributes, capCSPRNGRead));
-@@ -367,6 +407,25 @@ void ProcessLauncher::launchProcess()
+@@ -367,6 +414,22 @@ void ProcessLauncher::launchProcess()
          WTFLogAlways("%s (%s) could not be started: %s", role.characters(), path.data(), safeStrerror(error).data());
          child = 0;
      } else {
 +#if OS(THYLACINE)
 +        if (m_memory.control) {
-+            // A query acknowledges this generation. Sample now, then on
-+            // each change. A later normal level clears an earlier shortage.
-+            if (auto state = MemoryAccount::stateOf(m_memory.control))
-+                recordMemoryLevel(state->level);
-+            m_memoryMonitor.start(m_memory.control.value(), POLLIN, RunLoop::mainSingleton(), [weakThis = ThreadSafeWeakPtr<ProcessLauncher> { *this }](short events) {
++            // Query once on admission and then on each change. The account
++            // remains available at IPC close even if the loop is full.
++            bool watching = m_memoryMonitor.tryStart(m_memory.control.value(), POLLIN, RunLoop::mainSingleton(), [weakThis = ThreadSafeWeakPtr<ProcessLauncher> { *this }](short events) {
 +                RefPtr launcher = weakThis.get();
 +                if (!launcher)
 +                    return;
++                launcher->sampleMemory();
 +                if (events & (POLLERR | POLLHUP | POLLNVAL))
-+                    return launcher->m_memoryMonitor.stop();
-+                auto state = MemoryAccount::stateOf(launcher->m_memory.control);
-+                if (!state)
-+                    return launcher->m_memoryMonitor.stop();
-+                launcher->recordMemoryLevel(state->level);
++                    launcher->stopMemoryMonitor();
 +            });
++            if (watching)
++                sampleMemory();
 +        }
 +#endif
          showWordsOf(child, role, WTF::move(itsWords.from));
          if (isPage)
              sayWhetherToCompile(child, m_client && m_client->isJITEnabled(), WTF::move(mayCompile.to));
-@@ -395,6 +454,9 @@ void ProcessLauncher::terminateProcess()
+@@ -384,6 +447,9 @@ void ProcessLauncher::launchProcess()
+ 
+ void ProcessLauncher::terminateProcess()
+ {
++#if OS(THYLACINE)
++    stopMemoryMonitor();
++#endif
+     if (m_isLaunching) {
+         invalidate();
+         return;
+@@ -395,6 +461,9 @@ void ProcessLauncher::terminateProcess()
  
  void ProcessLauncher::platformInvalidate()
  {
 +#if OS(THYLACINE)
-+    m_memoryMonitor.stop();
++    stopMemoryMonitor();
 +#endif
      // The connection is closed by now, and a child ends by itself when it sees that. The network's process writes first what websites
      // stored; a page's has nothing to keep, and may be somebody else's by now.
      auto grace = m_launchOptions.processType == ProcessType::Network ? 5_s : 0_s;
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
-index e37e0ce006..c3b35ea968 100644
+index e37e0ce006..65beacc382 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
 @@ -122,6 +122,9 @@
@@ -3777,7 +4487,51 @@ index e37e0ce006..c3b35ea968 100644
      ](FrameProcess* sharedProcess) mutable {
          if (sharedProcess) {
              navigation->setPendingSharedProcess(*sharedProcess);
-@@ -6857,6 +6967,33 @@ void WebPageProxy::continueNavigationInNewProcess(API::Navigation& navigation, W
+@@ -6435,6 +6545,10 @@ void WebPageProxy::receivedPolicyDecision(WebProcessProxy& processReceivingPolic
+     if (!hasRunningProcess())
+         return completionHandler(PolicyDecision { });
+ 
++#if PLATFORM(THYLACINE)
++    if (action == PolicyAction::Download && !processReceivingPolicyDecision.canStartDownload())
++        action = PolicyAction::Ignore;
++#endif
+     Ref pageLoadState = internals().pageLoadState;
+     auto transaction = pageLoadState->transaction();
+ 
+@@ -6468,6 +6582,10 @@ void WebPageProxy::receivedPolicyDecision(WebProcessProxy& processReceivingPolic
+             download->setRedirectChain(navigation->takeRedirectChain());
+         }
+ 
++#if PLATFORM(THYLACINE)
++        download->rememberPage(*this);
++        processReceivingPolicyDecision.awaitDownload(*download);
++#endif
+         auto downloadID = download->downloadID();
+         auto isNavigatingToAppBoundDomain = this->isNavigatingToAppBoundDomain();
+         auto navigationID = navigation ? std::optional { navigation->navigationID() } : std::nullopt;
+@@ -6501,6 +6619,10 @@ void WebPageProxy::receivedNavigationResponsePolicyDecision(WebProcessProxy& pro
+         action = PolicyAction::Ignore;
+     }
+ 
++#if PLATFORM(THYLACINE)
++    if (action == PolicyAction::Download && !processReceivingPolicyDecision.canStartDownload())
++        action = PolicyAction::Ignore;
++#endif
+     Ref pageLoadState = internals().pageLoadState;
+     auto transaction = pageLoadState->transaction();
+ 
+@@ -6530,6 +6652,10 @@ void WebPageProxy::receivedNavigationResponsePolicyDecision(WebProcessProxy& pro
+             download->setRedirectChain(navigation->takeRedirectChain());
+         }
+ 
++#if PLATFORM(THYLACINE)
++        download->rememberPage(*this);
++        processReceivingPolicyDecision.awaitDownload(*download);
++#endif
+         auto downloadID = download->downloadID();
+         auto isNavigatingToAppBoundDomain = this->isNavigatingToAppBoundDomain();
+         auto navigationID = navigation ? std::optional { navigation->navigationID() } : std::nullopt;
+@@ -6857,6 +6983,33 @@ void WebPageProxy::continueNavigationInNewProcess(API::Navigation& navigation, W
          };
      }
  
@@ -3811,7 +4565,7 @@ index e37e0ce006..c3b35ea968 100644
      if (m_inspectorController->shouldPauseLoadingForPage(provisionalPage))
          m_inspectorController->setContinueLoadingCallbackForPage(provisionalPage, WTF::move(continuation));
      else
-@@ -8604,6 +8741,152 @@ void WebPageProxy::putOtherLoadAside()
+@@ -8604,6 +8757,152 @@ void WebPageProxy::putOtherLoadAside()
      }
  }
  
@@ -3964,7 +4718,18 @@ index e37e0ce006..c3b35ea968 100644
  void WebPageProxy::pageGoesTo(BackForwardItemIdentifier identifier, const WebProcessProxy& process)
  {
      RefPtr item = m_awaitedNavigation ? m_awaitedNavigation->targetItem() : nullptr;
-@@ -10365,6 +10648,10 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -9498,6 +9797,10 @@ void WebPageProxy::didCommitLoadForFrame(IPC::Connection& connection, FrameIdent
+ #endif
+     }
+ 
++#if PLATFORM(THYLACINE)
++    if (frame->isMainFrame())
++        ++m_mainFrameCommits;
++#endif
+     protectedPageLoadState->commitChanges();
+ #if ENABLE(WEBDRIVER_BIDI)
+     if (RefPtr automationSession = activeAutomationSession())
+@@ -10365,6 +10668,10 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
      }
  
  #if PLATFORM(THYLACINE)
@@ -3975,7 +4740,7 @@ index e37e0ce006..c3b35ea968 100644
      // What a question asks for is written into the navigation that it names, and the browser believes that one from then on.
      if (navigationActionData.navigationID) {
          RefPtr named = m_navigationState->navigation(*navigationActionData.navigationID);
-@@ -10464,6 +10751,11 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -10464,6 +10771,11 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
          bool canHandleRequest = navigationActionData.canHandleRequest;
          auto redirectResponse = WTF::move(navigationActionData.redirectResponse);
          navigationActionData = *navigation->lastNavigationAction();
@@ -3987,7 +4752,7 @@ index e37e0ce006..c3b35ea968 100644
          navigationActionData.redirectResponse = WTF::move(redirectResponse);
          navigationActionData.canHandleRequest = canHandleRequest;
          frameInfo.securityOrigin = navigation->destinationFrameSecurityOrigin();
-@@ -10512,12 +10804,34 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
+@@ -10512,12 +10824,34 @@ void WebPageProxy::decidePolicyForNavigationAction(Ref<WebProcessProxy>&& proces
      MESSAGE_CHECK_URL_COMPLETION(process, navigationActionData.invalidURLString, completionHandler(PolicyDecision { isNavigatingToAppBoundDomain() }));
      MESSAGE_CHECK_COMPLETION(process, navigationActionData.invalidURLString.isNull() || !URL(navigationActionData.invalidURLString).isValid(), completionHandler(PolicyDecision { isNavigatingToAppBoundDomain() }));
  
@@ -4022,7 +4787,7 @@ index e37e0ce006..c3b35ea968 100644
  
      navigationID = navigation->navigationID();
  #if PLATFORM(THYLACINE)
-@@ -11536,12 +11850,17 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+@@ -11536,12 +11870,17 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
      MESSAGE_CHECK_COMPLETION(process, originatingFrame->page() == this, reply(std::nullopt, std::nullopt));
      MESSAGE_CHECK_COMPLETION(process, !originatingFrameInfoData.webPageProxyID || *originatingFrameInfoData.webPageProxyID == m_identifier, reply(std::nullopt, std::nullopt));
  
@@ -4040,7 +4805,7 @@ index e37e0ce006..c3b35ea968 100644
  
      MESSAGE_CHECK_COMPLETION(process, (!navigationActionData.frameInfo.webPageProxyID || process->isAssociatedWithPage(*navigationActionData.frameInfo.webPageProxyID)), reply(std::nullopt, std::nullopt));
      MESSAGE_CHECK_COMPLETION(process, (!originatingFrameInfoData.webPageProxyID || process->isAssociatedWithPage(*originatingFrameInfoData.webPageProxyID)), reply(std::nullopt, std::nullopt));
-@@ -11577,6 +11896,7 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+@@ -11577,6 +11916,7 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
          navigationDataForNewProcess = WTF::move(navigationDataForNewProcess),
  #if PLATFORM(THYLACINE)
          openingVisit = WTF::move(openingVisit),
@@ -4048,7 +4813,7 @@ index e37e0ce006..c3b35ea968 100644
  #endif
          shouldOpenExternalURLsPolicy = navigationActionData.shouldOpenExternalURLsPolicy,
          openedBlobURL,
-@@ -11638,6 +11958,10 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
+@@ -11638,6 +11978,10 @@ void WebPageProxy::createNewPage(IPC::Connection& connection, WindowFeatures&& w
              reply(std::nullopt, std::nullopt);
  #if PLATFORM(THYLACINE)
              newPage->loadRequest(WTF::move(request), shouldOpenExternalURLsPolicy, NavigationUpgradeToHTTPSBehavior::BasedOnPolicy, WTF::move(navigationDataForNewProcess), nullptr, isRequestFromClientOrUserInput, nullptr, &openingVisit);
@@ -4059,7 +4824,7 @@ index e37e0ce006..c3b35ea968 100644
  #else
              newPage->loadRequest(WTF::move(request), shouldOpenExternalURLsPolicy, NavigationUpgradeToHTTPSBehavior::BasedOnPolicy, WTF::move(navigationDataForNewProcess), nullptr, isRequestFromClientOrUserInput);
  #endif
-@@ -12207,9 +12531,20 @@ void WebPageProxy::runBeforeUnloadConfirmPanel(IPC::Connection& connection, Fram
+@@ -12207,9 +12551,20 @@ void WebPageProxy::runBeforeUnloadConfirmPanel(IPC::Connection& connection, Fram
      webProcess->stopResponsivenessTimer();
      bool shouldResumeTimerAfterPrompt = internals().tryCloseTimeoutTimer.isActive();
      internals().tryCloseTimeoutTimer.stop();
@@ -4081,7 +4846,7 @@ index e37e0ce006..c3b35ea968 100644
                  protectedThis->internals().tryCloseTimeoutTimer.startOneShot(tryCloseTimeoutDelay);
              completionHandler(shouldClose);
 diff --git a/Source/WebKit/UIProcess/WebPageProxy.h b/Source/WebKit/UIProcess/WebPageProxy.h
-index c01c4f65fa..1d626f5957 100644
+index c01c4f65fa..25c35b6979 100644
 --- a/Source/WebKit/UIProcess/WebPageProxy.h
 +++ b/Source/WebKit/UIProcess/WebPageProxy.h
 @@ -526,6 +526,7 @@ class NativeWebTouchEvent;
@@ -4092,7 +4857,17 @@ index c01c4f65fa..1d626f5957 100644
  class PageLoadState;
  class PageLoadStateObserverBase;
  class PlatformXRSystem;
-@@ -1820,6 +1821,10 @@ public:
+@@ -970,6 +971,9 @@ public:
+     bool openedByDOM() const { return m_openedByDOM; }
+ 
+     bool hasCommittedAnyProvisionalLoads() const { return m_hasCommittedAnyProvisionalLoads; }
++#if PLATFORM(THYLACINE)
++    uint64_t mainFrameCommits() const { return m_mainFrameCommits; }
++#endif
+ 
+     void setAlwaysUseRelatedPageProcess() { m_alwaysUseRelatedPageProcess = true; }
+     bool alwaysUseRelatedPageProcess() const { return m_alwaysUseRelatedPageProcess; }
+@@ -1820,6 +1824,10 @@ public:
      void setPromisedDataForImage(IPC::Connection&, const String& pasteboardName, WebCore::SharedMemoryHandle&& imageHandle, const String& filename, const String& extension,
          const String& title, const String& url, const String& visibleURL, WebCore::SharedMemoryHandle&& archiveHandle, const String& originIdentifier);
  #endif
@@ -4103,7 +4878,7 @@ index c01c4f65fa..1d626f5957 100644
  #if PLATFORM(GTK) || PLATFORM(WPE)
      void startDrag(WebCore::SelectionData&&, OptionSet<WebCore::DragOperation>, std::optional<WebCore::ShareableBitmapHandle>&& dragImage, WebCore::IntPoint&& dragImageHotspot);
  #endif
-@@ -1853,6 +1858,17 @@ public:
+@@ -1853,6 +1861,17 @@ public:
      void askForAnswer();
      void hasAnswered(API::Navigation&);
      void putOtherLoadAside();
@@ -4121,7 +4896,17 @@ index c01c4f65fa..1d626f5957 100644
      // The committed page's origin. Empty for an opaque origin or one the browser cannot confirm.
      const String& originOfPage() const { return m_originOfPage; }
  #endif
-@@ -4388,7 +4404,15 @@ private:
+@@ -4216,6 +4235,9 @@ private:
+ 
+     bool m_openedByDOM { false };
+     bool m_hasCommittedAnyProvisionalLoads { false };
++#if PLATFORM(THYLACINE)
++    uint64_t m_mainFrameCommits { 0 };
++#endif
+     bool m_preferFasterClickOverDoubleTap { false };
+     bool m_alwaysUseRelatedPageProcess { false };
+ 
+@@ -4388,7 +4410,15 @@ private:
      HashSet<CheckedRef<WebProcessProxy>> m_unresponsiveProcesses;
  #if PLATFORM(THYLACINE)
      RefPtr<API::Navigation> m_awaitedNavigation;
@@ -4221,10 +5006,59 @@ index caa611440a..18a61e44d9 100644
      WriteWebContentToPasteboard(struct WebCore::PasteboardWebContent content)
      WriteStringToPasteboard(String pasteboardType, String text)
 diff --git a/Source/WebKit/UIProcess/WebProcessProxy.cpp b/Source/WebKit/UIProcess/WebProcessProxy.cpp
-index bdf1ad0b6c..25a0910e5a 100644
+index bdf1ad0b6c..a52ee62cd6 100644
 --- a/Source/WebKit/UIProcess/WebProcessProxy.cpp
 +++ b/Source/WebKit/UIProcess/WebProcessProxy.cpp
-@@ -1491,6 +1491,12 @@ void WebProcessProxy::didClose(IPC::Connection& connection)
+@@ -34,6 +34,9 @@
+ #include "APIPageHandle.h"
+ #include "APIUIClient.h"
+ #include "AuthenticatorManager.h"
++#if PLATFORM(THYLACINE)
++#include "DownloadProxy.h"
++#endif
+ #include "DownloadProxyMap.h"
+ #include "DrawingAreaProxy.h"
+ #include "GPUProcessConnectionParameters.h"
+@@ -782,12 +785,38 @@ void WebProcessProxy::setDisplayLinkForDisplayWantsFullSpeedUpdates(WebCore::Pla
+ }
+ #endif
+ 
++#if PLATFORM(THYLACINE)
++bool WebProcessProxy::canStartDownload()
++{
++    // DownloadProxyMap owns the receivers. A consumed start callback
++    // releases its place even while the transfer is still running.
++    m_downloadsAwaitingStart.removeAllMatching([](auto& download) {
++        return !download || !download->awaitsStart();
++    });
++    return !m_isShuttingDown && state() != State::Terminated && m_downloadsAwaitingStart.size() < 8;
++}
++
++void WebProcessProxy::awaitDownload(DownloadProxy& download)
++{
++    m_downloadsAwaitingStart.append(WeakPtr { download });
++}
++#endif
++
+ void WebProcessProxy::shutDown()
+ {
+     RELEASE_ASSERT(isMainThreadOrCheckDisabled());
+     WEBPROCESSPROXY_RELEASE_LOG(Process, "shutDown:");
+ 
+     m_isShuttingDown = true;
++#if PLATFORM(THYLACINE)
++    // Only the UI knows a process is gone if it never opened a network
++    // connection. Send behind its grants, without starting a new network.
++    auto pending = std::exchange(m_downloadsAwaitingStart, { });
++    if (m_websiteDataStore && std::ranges::any_of(pending, [](auto& download) { return download && download->awaitsStart(); })) {
++        if (RefPtr network = m_websiteDataStore->networkProcessIfExists())
++            network->send(Messages::NetworkProcess::RetireUnusedDownloadPermissions(coreProcessIdentifier()), 0);
++    }
++#endif
+ 
+     if (m_isInProcessCache) {
+         processPool().webProcessCache().removeProcess(*this, WebProcessCache::ShouldShutDownProcess::No);
+@@ -1491,6 +1520,12 @@ void WebProcessProxy::didClose(IPC::Connection& connection)
      WEBPROCESSPROXY_RELEASE_LOG_ERROR(Process, "didClose (web process crash)");
  #endif
  
@@ -4237,6 +5071,39 @@ index bdf1ad0b6c..25a0910e5a 100644
      processDidTerminateOrFailedToLaunch(terminationReason());
  }
  
+diff --git a/Source/WebKit/UIProcess/WebProcessProxy.h b/Source/WebKit/UIProcess/WebProcessProxy.h
+index e5a7adcb7e..67129a600e 100644
+--- a/Source/WebKit/UIProcess/WebProcessProxy.h
++++ b/Source/WebKit/UIProcess/WebProcessProxy.h
+@@ -129,6 +129,7 @@ class TextStream;
+ namespace WebKit {
+ 
+ class AudioSessionRoutingArbitratorProxy;
++class DownloadProxy;
+ class FrameState;
+ class JavaScriptEvaluationResult;
+ class ModelProcessProxy;
+@@ -460,6 +461,10 @@ public:
+     // Called when the web process has crashed or we know that it will terminate soon.
+     // Will potentially cause the WebProcessProxy object to be freed.
+     void shutDown();
++#if PLATFORM(THYLACINE)
++    bool canStartDownload();
++    void awaitDownload(DownloadProxy&);
++#endif
+ 
+     enum ShutdownPreventingScopeType { };
+     using ShutdownPreventingScopeCounter = RefCounter<ShutdownPreventingScopeType>;
+@@ -899,6 +904,9 @@ private:
+     bool m_isInProcessCache { false };
+     HashMap<String, WebCore::CertificateInfo> m_hostAndPortToCertificateInfo;
+     bool m_isShuttingDown { false };
++#if PLATFORM(THYLACINE)
++    Vector<WeakPtr<DownloadProxy>> m_downloadsAwaitingStart;
++#endif
+ 
+     IsolatedProcessType m_isolatedProcessType { IsolatedProcessType::Unspecified };
+     std::optional<WebCore::Site> m_mainFrameSite;
 diff --git a/Source/WebKit/UIProcess/playstation/PageClientImpl.cpp b/Source/WebKit/UIProcess/playstation/PageClientImpl.cpp
 index b7ae4edd75..030907198c 100644
 --- a/Source/WebKit/UIProcess/playstation/PageClientImpl.cpp
@@ -5022,6 +5889,36 @@ index 0000000000..ff283d38bd
 +};
 +
 +} // namespace WebKit
+diff --git a/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp b/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp
+index 1466425d87..34a001525b 100644
+--- a/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp
++++ b/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp
+@@ -270,7 +270,10 @@ void WebServiceWorkerFetchTaskClient::doCancel()
+ 
+ void WebServiceWorkerFetchTaskClient::convertFetchToDownload()
+ {
+-    m_isDownload = true;
++    {
++        Locker lock(m_connectionLock);
++        m_isDownload = true;
++    }
+     continueDidReceiveResponse();
+ }
+ 
+@@ -347,6 +350,13 @@ void WebServiceWorkerFetchTaskClient::contextIsStopping()
+         return;
+     }
+ 
++#if PLATFORM(THYLACINE)
++    if (m_isDownload) {
++        connection->send(Messages::ServiceWorkerDownloadTask::DidFail { internalError(URL { }) }, m_fetchIdentifier);
++        cleanup();
++        return;
++    }
++#endif
+     connection->send(Messages::ServiceWorkerFetchTask::WorkerClosed { }, m_fetchIdentifier);
+     cleanup();
+ }
 diff --git a/Source/WebKit/WebProcess/WebCoreSupport/WebDragClient.cpp b/Source/WebKit/WebProcess/WebCoreSupport/WebDragClient.cpp
 index 19031effa8..806741c0c5 100644
 --- a/Source/WebKit/WebProcess/WebCoreSupport/WebDragClient.cpp

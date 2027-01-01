@@ -15,6 +15,8 @@
 #   ends      Ctrl+W closes the last tab and with it the window; the shell goes on with status 0
 #   trusted   the same page, once the user's shell has put a directory with that authority in the place of /etc/ssl/certs: it is there
 #   same      the second page as the engine paints it without a window is what the tile has shown, pixel for pixel
+#   many      seventy tabs, each with a page of its own, one after the other: the browser lives, the first has been put aside and comes back when it is
+#             looked at, the last has not, and Ctrl+W seventy times ends them all. (The main loop has 63 places. Each page's process used to keep one.)
 #   nobody    none of the engine's processes is left
 #
 # How long the first page takes stands in the steps. The pictures stay in build/ as session-boosty-*.png.
@@ -100,7 +102,7 @@ proc ended {status panes what} {
 
 set peerdir [string trim [exec mktemp -d /tmp/ls-boosty.XXXXXX]]
 exec python3 $repo/tools/interactive/boosty-peer.py $peerdir > $peerdir/out 2> $peerdir/err &
-for {set i 0} {$i < 200 && ![regexp -line {^ports ([0-9]+) ([0-9]+) ([0-9]+)$} [lc_text $peerdir/out] -> authority tls taker]} {incr i} { after 100 }
+for {set i 0} {$i < 200 && ![regexp -line {^ports ([0-9]+) ([0-9]+) ([0-9]+) ([0-9]+)$} [lc_text $peerdir/out] -> authority tls taker numbers]} {incr i} { after 100 }
 if {![info exists tls]} { lc_fail "the host's server did not start: [lc_text $peerdir/err]" }
 
 lc_boot
@@ -238,11 +240,44 @@ peer "taken \[1-9\]" "the same page painted without a window"
 after 500
 if {[catch {exec python3 $repo/tools/interactive/boosty-same.py $repo/build/session-boosty-second.png $peerdir/taken $x $y} same]} { lc_fail "the tile and the page's picture: $same" }
 lc_pass "boosty: the tile shows the page pixel for pixel ($same)"
+
+# How often the host's server was asked for the page with this number.
+proc times {number} { return [regexp -all -line "^number $number\$" [lc_text $::peerdir/out]] }
+set many 70
+type "/webkit/boosty 10.0.2.2:$numbers/1\n"
+title "number 1\\M" "the first of many tabs" "panes 3"
+set begun [clock milliseconds]
+for {set i 2} {$i <= $many} {incr i} {
+    key "ctrl+t"
+    type "10.0.2.2:$numbers/$i\n"
+    expect {
+        -re "halcyond: status bar \[^\r\n\]*context \"number $i\"\[^\r\n\]*\[\r\n\]" {}
+        -re {halcyond: status bar [^\r\n]*exit [^\r\n]*running false panes 2} { lc_fail "the browser has ended at its tab $i" }
+        -re {EXTINCTION:} { lc_extinction_fail "tab $i of $many" }
+        timeout { lc_picture session-boosty-many-failed; lc_fail "tab $i of $many does not show its page" }
+        eof { lc_fail "tab $i of $many: the guest is gone" }
+    }
+    if {$i % 10 == 0} { lc_step "$i tabs after [expr {[clock milliseconds] - $begun}] ms, of which typing is a part" }
+}
+if {[times 1] != 1} { lc_fail "the first page was asked for [times 1] times before anyone looked at it again" }
+key "ctrl+pgdn"
+title "number 1\\M" "$many tabs, and the browser lives: the next one after the last is the first"
+# A tab that was put aside has its title before its page.
+for {set i 0} {$i < 400 && [times 1] < 2} {incr i} { after 100 }
+if {[times 1] != 2} { lc_fail "the first of $many tabs had not been put aside: its page was asked for [times 1] times" }
+key "ctrl+pgup"
+title "number $many\\M" "and back to the last"
+after 3000
+if {[times $many] != 1} { lc_fail "the last tab was put aside before the others: its page was asked for [times $many] times" }
+lc_pass "boosty: the first of $many tabs was put aside and is back, the last was not"
+machine -k [string trim [string repeat "ctrl+w " $many]]
+ended 0 2 "$many tabs are closed one after the other, and the browser ends"
+after 1500
 type "ps --color=never > /tmp/after\n"
 ended 0 2 "the list of processes"
 type "grep --color=never boosty /tmp/after > /tmp/left\n"
 ended 1 2 "none of the engine's processes is left"
 type "grep --color=never httpd /tmp/after > /tmp/left\n"
 ended 0 2 "the list holds what runs"
-lc_pass "Boosty in Halcyon: tile, size, keys, mouse, history, HTTP, refusal, memory, TLS, picture, end"
+lc_pass "Boosty in Halcyon: tile, size, keys, mouse, history, HTTP, refusal, memory, TLS, picture, many tabs, end"
 lc_quit

@@ -7,6 +7,7 @@
 #include <WebKit/WKBase.h>
 #include <WebKit/WKRetainPtr.h>
 #include "Sheet.h"
+#include <utility>
 #include <wtf/Deque.h>
 #include <WebKit/WKOpenPanelResultListener.h>
 #include <wtf/RunLoop.h>
@@ -38,7 +39,8 @@ public:
     virtual void tabAsksToClose(Tab&) = 0;
     // What the page's network sends is a file and no page.
     virtual void fileComes(Tab&, WKDownloadRef) = 0;
-    virtual void pageChanged(Tab&) = 0;
+    virtual void pageEnded(Tab&, bool makeRoom) = 0;
+    virtual Vector<uint64_t> silenceFiles(uint64_t tab, uint64_t number) = 0;
     virtual bool awaitsFile(uint64_t tab) const = 0;
     // What the page's <select> at a place of the page offers, in the page's words. To be answered by WKPageAnswerList.
     virtual void pageOffers(Tab&, Vector<MenuItem>&&, int chosen, const IntRect&) = 0;
@@ -53,7 +55,8 @@ public:
     // Whether the page would take it where the pointer is.
     virtual void dragLooks(Tab&, bool isTaken) = 0;
     // What a notice is about may pass without the user, and the notice goes with it.
-    enum class Until : uint8_t { UserActs, PageIsHere, PageAnswers };
+    // A file notice stays for the user to read even if the page closes itself.
+    enum class Until : uint8_t { UserActs, UserActsEvenAfterClose, PageIsHere, PageAnswers };
     virtual void tell(Tab&, const String&, Until = Until::UserActs) = 0;
 };
 
@@ -128,14 +131,20 @@ public:
     void wake();
     int processIdentifier() const;
     MonotonicTime lastSeen() const { return m_lastSeen; }
+    bool wasRecentlyVisible(MonotonicTime) const;
+    bool pageHasEnded() const { return m_isAsleep || !m_end.isNull(); }
+    String pageSite() const { return siteOf(m_lastAddress); }
     // The user has typed into the page that is there.
     // The next place where the words stand is selected and shown. With empty words the marks go that the page has for the last ones.
     void lookFor(const String& words, bool isBackwards, unsigned most);
     // A question that comes of what the page does. Whoever asks once more may be asked to be quiet.
     void askAboutPage(Question&&, bool ofPage = true);
-    bool hasRoomFor(size_t count) const { return !!m_sheet + m_questions.size() + count <= mostQuestions; }
+    void askAboutDownload(Question&&, bool samePage);
     void takeFileQuestionsFrom(Tab&);
-    bool isPageSilenced() const { return m_isPageSilenced; }
+    void earlierFilesEnded() { m_earlierQuestions = 0; }
+    void keepFileNotice(const String&);
+    void tellOfFile(const String&);
+    String takeFileNotice() { return std::exchange(m_fileNotice, { }); }
     bool isWrittenIn() const { return m_writtenPage && m_writtenPage == m_pagesSoFar; }
     void wasWrittenIn() { m_writtenPage = m_pagesSoFar; }
     // Its user has navigated in this tab or given input to its page, even before the first load finished.
@@ -206,7 +215,8 @@ private:
     void ask(Question&&);
     void askForPage(WKFrameRef, WKSecurityOriginRef, WKStringRef words, Question&&);
     void askForLogin(WKAuthenticationChallengeRef);
-    void dropQuestions(bool isTabGone = false);
+    enum class End : uint8_t { Process, NewPage, TabClosed };
+    void dropQuestions(End);
     void refuseWaiting(const Function<bool(const Question&)>& isMeant);
     // What a page wants of the user's files, and what they have chosen so far.
     struct Wish {
@@ -237,11 +247,13 @@ private:
     WKRetainPtr<WKViewRef> m_view;
 
     std::unique_ptr<Chooser> m_chooser;
-    static constexpr size_t mostQuestions = 4;
+    static constexpr size_t mostQuestions = 4, mostDownloadQuestions = 8;
     std::unique_ptr<Sheet> m_sheet;
     Deque<Question> m_questions; // those after it
     unsigned m_questionsOfPage { 0 };
     bool m_isPageSilenced { false };
+    unsigned m_earlierQuestions { 0 };
+    String m_fileNotice;
     bool m_isClosing { false }; // its user has said so
 
     // What the user asked for: until its page is there, or, with a trouble, until something else is done.
@@ -276,6 +288,7 @@ private:
     bool m_isCovered { false };
     RunLoop::Timer m_coverTimer;
 
+    bool m_hasBeenVisible { false };
     bool m_isVisible { false }, m_isActive { false }, m_hasKeys { false }, m_hasState { false };
 
     // Made once for each change and not with every picture.

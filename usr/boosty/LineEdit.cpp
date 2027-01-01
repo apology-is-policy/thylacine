@@ -59,18 +59,37 @@ void LineEdit::eraseSelection()
     m_caret = m_anchor = start;
 }
 
+// Pasted lines can contain separators or characters that nobody sees.
+static bool keepInLine(char32_t character)
+{
+    auto type = u_charType(character);
+    return type != U_CONTROL_CHAR && type != U_FORMAT_CHAR && type != U_LINE_SEPARATOR && type != U_PARAGRAPH_SEPARATOR && type != U_SURROGATE;
+}
+
+bool LineEdit::fits(StringView text) const
+{
+    auto room = roomForInsert();
+    if (text.length() <= room)
+        return true;
+    unsigned length = 0;
+    for (auto character : text.codePoints()) {
+        if (keepInLine(character))
+            length += character > 0xFFFF ? 2 : 1;
+        if (length > room)
+            return false;
+    }
+    return true;
+}
+
 void LineEdit::insert(StringView text)
 {
-    // What is pasted may have been broken into lines, and characters that nobody sees have no place in an address.
     StringBuilder kept;
     for (auto character : text.codePoints()) {
-        auto type = u_charType(character);
-        if (type != U_CONTROL_CHAR && type != U_FORMAT_CHAR && type != U_LINE_SEPARATOR && type != U_PARAGRAPH_SEPARATOR && type != U_SURROGATE)
+        if (keepInLine(character))
             kept.append(character);
     }
     // Preserve the text and both ends of the selection if nothing can be inserted.
-    unsigned remaining = m_text.length() - (selectionEnd() - selectionStart());
-    if (!kept.length() || kept.length() > longest - remaining)
+    if (!kept.length() || kept.length() > roomForInsert())
         return;
     eraseSelection();
     m_text = makeString(StringView { m_text }.left(m_caret), kept.toString(), StringView { m_text }.substring(m_caret));
