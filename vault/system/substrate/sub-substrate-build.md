@@ -449,6 +449,8 @@ kernel dir, so its contents cannot differ by image. The bridge's EL0 probe,
 `loom-bridge-probe`, therefore sits in the curated `usr_bins` list of every
 image. The kernel test holds it to the verdict its own lever implies.
 
+`build_stratumd` tells CMake the compiler and the linker of this build (`LLVM_PREFIX`, `LLD_PREFIX`); the toolchain file's own are the Mac's.
+
 Stratum's source is `$STRATUM_SRC` when it is set, else the checkout at
 `~/projects/stratum` (`stratum-src.sh`). Its tree is at the repository's root;
 a source is taken as Stratum's tree only when `src/btree_engine/engine.c` is
