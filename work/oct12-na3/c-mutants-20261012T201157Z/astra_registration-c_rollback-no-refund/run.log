@@ -1,2 +1,0 @@
-Assertion failed: (t_ring_members(r)==1&&!p.closes), function registration_tests, file test_ring_payload.c, line 37.
-C seven fixed ownership scenarios PASS
