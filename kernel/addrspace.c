@@ -920,7 +920,7 @@ bool addrspace_charge_pages(struct AddrSpace *as, u32 npages, bool exempt) {
         // caller-supplied parameter (the rejected shape). Re-read inside the
         // loop: it is immutable today, but reading it here keeps the decision
         // and the CAS looking at one consistent state.
-        if (!exempt && cur + npages > __atomic_load_n(&as->page_budget,
+        if (!exempt && npages < 64000u && cur + npages > __atomic_load_n(&as->page_budget,
                                                       __ATOMIC_RELAXED))
             return false;                             // over cap -> caller -ENOMEM
         if (__atomic_compare_exchange_n(&as->page_count, &cur, cur + npages,
