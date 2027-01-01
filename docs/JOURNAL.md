@@ -23,6 +23,16 @@ needed the operator.
 
 ---
 
+## 2027-01-01 -- aux: how small a machine may be, and a check that read too much
+
+**The question.** What does the disk's file server do at the end of memory? To see it soon, a guest got 768 MiB in place of 2 GiB, and the test image did not start: its own kernel suite was red. Two tests took a large machine for granted.
+
+**What was wrong, and what was not.** I first wrote down that Thylacine does not start below 1 GiB. That is true of the test image alone. The image for people has neither the kernel's tests nor the start's checks, and with 512 MiB it came up to its first login, Halcyon and the network. Only Go's first build wants more there, and is ended.
+
+**The cure.** The two tests ask about the machine they run on. A large charge has to be granted exactly when the pool has it, and refused whole when not. Run on GitHub at 512, 640, 768, 1024 and 2048 MiB, with a planted fault beside it. In guests: 768 MiB starts, takes a login and works. At 512 MiB the suite is green, and then joey's check of two overlapping logins stops the test image, because its two sessions set 192 MiB aside together. That premise stays as it is.
+
+**The other one.** The check of the test levers read what cargo says on stderr as if it were cargo's list. It went red whenever another build held cargo's lock, which on a machine with several agents is often. A cargo that speaks first shows it every time.
+
 ## 2027-01-01 -- Main and Nova: the fault behind the last line
 
 The network's process of Boosty could end with a fault after its work was done. Two patches take away the cause (0017) and a file that nobody read (0018).
