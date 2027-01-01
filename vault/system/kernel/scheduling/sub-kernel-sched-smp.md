@@ -314,7 +314,7 @@ Rendez are tried, never waited for, and neither is held over the `ready()` ([[su
 From C8b (2026-11-03, one base for each CPU) until then a sleeper with every other CPU
 computing was a hostage: its CPU served it 130 to 190 ms late, came, was the only idle one, and got
 it back. `scheduler.a_long_past_deadline_is_anybodys`, `a_busy_cpu_serves_a_long_past_deadline`,
-`an_idle_cpu_serves_a_long_past_deadline`, `no_sleeper_goes_to_a_cpu_that_is_late`.
+`an_idle_cpu_serves_a_long_past_deadline`, `a_called_idle_cpu_serves_a_long_past_deadline`, `no_sleeper_goes_to_a_cpu_that_is_late`.
 
 A CPU that comes late itself gives away what it wakes. `came_late` is set at the head of
 `timerwait_tick`, before anything is woken: by a deadline on its own base that is more than

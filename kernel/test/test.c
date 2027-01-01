@@ -1459,6 +1459,8 @@ struct test_case g_tests[] = {
                                        test_sched_a_busy_cpu_serves_a_long_past_deadline, false, NULL },
     { "scheduler.an_idle_cpu_serves_a_long_past_deadline",
                                        test_sched_an_idle_cpu_serves_a_long_past_deadline, false, NULL },
+    { "scheduler.a_called_idle_cpu_serves_a_long_past_deadline",
+                                       test_sched_a_called_idle_cpu_serves_a_long_past_deadline, false, NULL },
     { "scheduler.no_sleeper_goes_to_a_cpu_that_is_late",
                                        test_sched_no_sleeper_goes_to_a_cpu_that_is_late, false, NULL },
     { "scheduler.a_cpu_whose_deadline_was_served_came_late",

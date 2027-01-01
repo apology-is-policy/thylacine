@@ -1665,6 +1665,65 @@ void test_sched_an_idle_cpu_serves_a_long_past_deadline(void) {
     ld_on_cpu1(true, "a CPU whose sleep has ended leaves another one's sleeper to that CPU");
 }
 
+// scheduler.a_called_idle_cpu_serves_a_long_past_deadline -- CPU 1 lets a deadline of its own pass,
+// and calls cpu0 out of its sleep then. Where the one-shot ends a sleep a tick may follow at once,
+// and serve in its stead; behind a call there is none. The one-shot is 4 ms away, so what is served
+// within one was served at the end of this sleep. A host may stop cpu0, or its one-shot fall into
+// the same moment: three such rounds are asked for, of forty at most.
+static u64 g_ld_called_at, g_ld_gone_at;
+static void ld_caller(void) {
+    (void)spin_lock_irqsave(NULL);
+    struct Thread *t = g_ld_sleeper;
+    g_ld_called_at = g_ld_gone_at = 0;
+    while (timer_get_counter() <= t->sleep_deadline + timer_ns_to_counter(SCHED_LATE_NS + 50u * 1000u)) { }
+    struct test_limit l = test_limit(1ull * 1000 * 1000);
+    while (!sched_parked_for_test(0) && test_limit_left(&l)) { }
+    if (sched_parked_for_test(0) && __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THREAD_SLEEPING) {
+        g_ld_called_at = timer_now_ns();
+        (void)gic_send_ipi(0, IPI_RESCHED);
+    }
+    l = test_limit(2ull * 1000 * 1000 * 1000);
+    while (!__atomic_load_n(&g_ld_ran[1], __ATOMIC_ACQUIRE) && test_limit_left(&l)) { }
+    g_ld_gone_at = g_ld_ran_at;
+    __atomic_store_n(&g_ld_up, 1u, __ATOMIC_RELEASE);
+    thread_kthread_retire();
+    sched();
+}
+
+void test_sched_a_called_idle_cpu_serves_a_long_past_deadline(void) {
+    if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))
+        return;
+    unsigned called = 0, at_once = 0;
+    bool ended = true;
+    for (unsigned k = 0; k < 40u && at_once < 3u && ended; k++) {
+        struct Thread *t = ld_begin(1, timer_now_ns() + 5ull * 1000 * 1000), *h = sched_test_kthread(ld_caller);
+        if (t == NULL || h == NULL) {
+            if (t) thread_free(t);
+            if (h) thread_free(h);
+            ended = false;
+            break;
+        }
+        bool slept = ld_sleeps(t, 1);
+        g_ld_sleeper = t;
+        if (slept) {
+            sched_set_notify_enabled(true);
+            ready_on(1, h);
+            (void)tsleep(&g_ld_end, ld_is_set, ld_flag(&g_ld_ran[1]), timer_now_ns() + 10ull * 1000 * 1000 * 1000);
+            sched_set_notify_enabled(false);
+            ended = np_wait_terminal(h, &g_ld_up);
+            if (ended) thread_free(h);
+            called += g_ld_called_at != 0;
+            at_once += g_ld_called_at != 0 && g_ld_gone_at - g_ld_called_at < 1000u * 1000u;
+        } else {
+            thread_free(h);
+        }
+        ended = ld_ended(t, 1) && ld_disarmed(1) && ended;
+    }
+    TEST_ASSERT(ended, "control: every thread ended, and CPU 1 has no deadlines of its own again");
+    TEST_ASSERT(called >= 3u, "premise: CPU 1 called cpu0 out of its sleep while the sleeper waited");
+    TEST_ASSERT(at_once >= 3u, "a CPU that is called out of its sleep leaves another one's sleeper to that CPU");
+}
+
 // scheduler.no_sleeper_goes_to_a_cpu_that_is_late -- cpu0 comes late, and so would CPUs 1 and 2,
 // which count as idle: each has a sleeper whose deadline is long past. All of them stay on cpu0,
 // which is here at least, and are awake before it calls the first CPU, where a host may stop it.
