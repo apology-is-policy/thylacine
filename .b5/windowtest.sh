@@ -3584,8 +3584,8 @@ run sockets-unanswered "$evil/page?begins,w=new WebSocket('ws://take1.localhost:
 run sockets-slow "$evil/page?begins,w=new WebSocket('ws://take1.localhost:$port/~sockets-slow/socket?slow');w.onopen=()=>{w.send(new Uint8Array(16777216));w.close(1000)};w.onclose=e=>document.title=['closed',e.code,e.wasClean].join(' ')" \
     < <(printf '%s\n' "title closed 1000 true" "sh curl -sf -m 5 'http://127.0.0.1:$port/after?took' > /dev/null")
 # A page that goes while the server takes nothing leaves no line behind, for all that it still had to say. The server doesn't see that, so the browser is asked: a line that is still
-# somebody's, and has much that did not go out.
-unsent() { echo "sh for i in \$(seq $1); do now=\$(ss -Htnp state established 'dport = :$port' | awk '\$2 > 100000' | grep -c pid=); [ \"\$now\" = $2 ] && break; sleep .5; done; echo \"unsent: \$now\" >&2; [ \"\$now\" = $2 ]"; }
+# somebody's, and has much that did not go out. Only this run's own browser counts: others go beside it and have such lines too.
+unsent() { echo "sh own=\$(pgrep -P \$BROWSER -f '^WebKitNetworkProcess '); [ -n \"\$own\" ] || exit 1; for i in \$(seq $1); do now=\$(ss -Htnp state established 'dport = :$port' | awk '\$2 > 100000' | grep -c \"pid=\$own,\"); [ \"\$now\" = $2 ] && break; sleep .5; done; echo \"unsent: \$now\" >&2; [ \"\$now\" = $2 ]"; }
 run sockets-blocked "$evil/page?begins,w=new WebSocket('ws://take1.localhost:$port/~sockets-blocked/socket?dumb');w.onopen=()=>{w.send(new Uint8Array(16777216));document.title='sent'}" < <(echo "title sent"; unsent 10 1; here "bank.localhost:$port/page?here,0"; echo "title here"; unsent 30 0)
 # The same where the page had said goodbye to a server that takes its message slowly: while the page is there it may go on for long, and with the page it ends. One goes elsewhere and is kept
 # for the way back, where it hears how its WebSocket ended; the other one's tab is closed.
