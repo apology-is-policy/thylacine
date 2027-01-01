@@ -1,1 +1,0 @@
-Assertion failed: (!t_ring_attach(c,id(slot,1),&m,1,&p)), function attach, file test_ring_payload.c, line 27.
