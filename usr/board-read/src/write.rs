@@ -286,10 +286,7 @@ pub fn once(plan: Option<Plan>, room: &mut [u8], w: &mut impl Hand) -> bool {
         }
         (None, None) => w.say(format_args!("NOTHING WAS WRITTEN. This says nothing of the card.")),
         // The Mac's judge takes these three numbers.
-        (None, Some(Far { way, out })) => w.say(format_args!(
-            "THE TEST ENDED EARLY, AND SOMETHING WAS WRITTEN: {} write(s) were answered, then {} bytes of the next one, and {out} more were asked for. The Mac says what is there.",
-            way.write, way.done
-        )),
+        (None, Some(far)) => w.say(format_args!("THE TEST ENDED EARLY, AND SOMETHING WAS WRITTEN: {far} The Mac says what is there.")),
     }
     alone(seen, w);
     w.say(format_args!("RAM diagnostic only. Nothing was started from the card. No login or retry."));
@@ -301,6 +298,22 @@ pub fn once(plan: Option<Plan>, room: &mut [u8], w: &mut impl Hand) -> bool {
 struct Far {
     way: Way,
     out: usize,
+}
+
+impl core::fmt::Display for Far {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        write!(f, "{} write(s) were answered, then {} bytes of the next one, and {} more were asked for.", self.way.write, self.way.done, self.out)
+    }
+}
+
+/// The monitor's text is painted ten times a second, and a machine that stands leaves nothing but that. So the card is asked for nothing that a
+/// line names before the line has been there for so many pauses, of a tenth of a second each: or a film would be some calls behind the card.
+const SHOWN: u32 = 3;
+
+fn shown(w: &mut impl Hand) {
+    for _ in 0..SHOWN {
+        w.pause();
+    }
 }
 
 fn all(list: &List, room: &mut [u8], w: &mut impl Hand, seen: &mut Watched, far: &mut Option<Far>) -> Option<()> {
@@ -342,6 +355,7 @@ fn all(list: &List, room: &mut [u8], w: &mut impl Hand, seen: &mut Watched, far:
         writes(list, read, out, far, &mut until, w)?;
         // Before anything else is asked of the card: with the last call's own line as the film's last one, a card that lost that call would be good.
         w.say(format_args!("all {} writes were answered. Now the flush, and everything is read again.", list.n));
+        shown(w);
         let n = w.settle();
         timely!(w, until.next(w, READING));
         if n != 0 {
@@ -351,6 +365,11 @@ fn all(list: &List, room: &mut [u8], w: &mut impl Hand, seen: &mut Watched, far:
         w.say(format_args!("all {} writes were answered and are read back right, with what lies beside them.", list.n));
         Some(())
     })();
+    // Who is left is waited for, and the close asks the server for something. A machine that stands in there never comes to the verdict.
+    if let (None, Some(far)) = (done, *far) {
+        w.say(format_args!("so far: {far}"));
+        shown(w);
+    }
     ends(done, seen, &mut until, w)
 }
 
@@ -482,6 +501,7 @@ fn writes(list: &List, read: &mut [u8], out: &mut [u8], far: &mut Option<Far>, u
         // For each call, and before its place is looked at too: where nothing comes behind this line, all that went before it was answered, and
         // the Mac holds the card to that.
         w.say(format_args!("write {} of {} from its byte {}: {} bytes at byte {}.", k + 1, list.n, way.done, next.len, next.at));
+        shown(w);
         if way.done == 0 {
             let p = list.all()[k];
             // What is there now: a write before this one that did nothing would be covered by it. Not before the first one: everything was

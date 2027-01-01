@@ -9,6 +9,7 @@ const BOTH: Option<Others> = Some(Others { server: true, owner: true });
 
 /// A machine whose card is right, and one thing that is not.
 struct Made {
+    plan: Plan,
     /// Partition 3: what is not here is nought.
     pool: HashMap<u64, [u8; SECTOR]>,
     /// Or a file that is a card, and where it begins there.
@@ -51,8 +52,10 @@ struct Made {
     settles: i64,
     log: Vec<&'static str>,
     said: Vec<String>,
-    /// How much had been said when the last write came.
-    named: usize,
+    /// When each of these was said.
+    spoke: Vec<u64>,
+    /// So many writes were answered, and so many bytes of the next one.
+    answered: (usize, u64),
 }
 
 fn made() -> Made {
@@ -65,6 +68,7 @@ fn made() -> Made {
         }
     }
     Made {
+        plan: PLAN,
         pool,
         file: None,
         sizes: PLAN.card.sectors.map(|n| n * S),
@@ -95,7 +99,8 @@ fn made() -> Made {
         settles: 0,
         log: vec![],
         said: vec![],
-        named: 0,
+        spoke: vec![],
+        answered: (0, 0),
     }
 }
 
@@ -106,9 +111,26 @@ impl Made {
             self.log.push(what);
         }
     }
-    /// A machine that stands within a request leaves its film and no more. Behind a write that was answered its last line has to be another one.
+    /// What somebody has of a machine that stands now: the last line with numbers on the monitor, and that is painted ten times a second. So
+    /// many writes were answered, so many bytes of the next one, and so many more may have been asked for.
+    fn film(&self) -> Option<(usize, u64, u64)> {
+        let seen = self.spoke.iter().filter(|&&at| at + 3 * SECOND / 10 <= self.now).count();
+        self.said[..seen].iter().rev().find_map(|s| {
+            let n: Vec<u64> = s.split(|c: char| !c.is_ascii_digit()).filter_map(|d| d.parse().ok()).collect();
+            match () {
+                _ if s.starts_with("write ") && s.contains(" from its byte ") => Some((n[0] as usize - 1, n[2], n[3])),
+                _ if s.starts_with("all ") && s.contains(" writes were answered") => Some((n[0] as usize, 0, 0)),
+                _ if s.contains(" write(s) were answered, then ") => Some((n[0] as usize, n[1], n[2])),
+                _ => None,
+            }
+        })
+    }
+    /// Behind the first write that is asked of every request: the Mac holds the card to the film.
     fn filmed(&self) {
-        assert!(self.writes.is_empty() || self.said.len() > self.named, "the last line has a call that was answered: {:?}", self.said.last());
+        if !self.writes.is_empty() {
+            let (k, done, _) = self.film().unwrap();
+            assert_eq!((k, done), self.answered, "the film is not where the card is: {:?}", self.said.last());
+        }
     }
     fn get(&self, s: u64) -> [u8; SECTOR] {
         let mut b = [0; SECTOR];
@@ -138,6 +160,7 @@ impl World for Made {
     fn say(&mut self, what: Arguments) {
         self.now += 1;
         self.said.push(what.to_string());
+        self.spoke.push(self.now);
     }
     fn start(&mut self) -> bool {
         self.note("start");
@@ -195,6 +218,7 @@ impl World for Made {
         n as i64
     }
     fn close(&mut self) {
+        self.filmed();
         self.note("close");
         self.closed = Some(self.now);
     }
@@ -210,13 +234,12 @@ impl Hand for Made {
     fn write(&mut self, at: u64, bytes: &[u8]) -> i64 {
         assert!(self.both, "the file is open for reading alone");
         self.note("write");
+        // Whoever has only the film sees what is asked for now, and not what was.
+        assert_eq!(self.film(), Some((self.answered.0, self.answered.1, bytes.len() as u64)), "{:?}", self.said.last());
+        assert!(self.said.last().unwrap().ends_with(&format!(": {} bytes at byte {at}.", bytes.len())), "{:?}", self.said.last());
         self.now += self.takes;
         self.requests += 1;
-        self.filmed();
-        // Whoever has only the film sees what is asked for now, and not what was.
-        assert!(self.said.last().unwrap().ends_with(&format!(": {} bytes at byte {at}.", bytes.len())), "{:?}", self.said.last());
         self.writes.push((at, bytes.len()));
-        self.named = self.said.len();
         self.asked_at.push(self.requests);
         let k = self.writes.len();
         let (answer, does) = match self.fails {
@@ -225,6 +248,10 @@ impl Hand for Made {
         };
         // The card gets whole sectors from its server, also where a write ends within one.
         let does = if does < bytes.len() { ((at + does as u64) / S * S).saturating_sub(at) as usize } else { does };
+        self.answered.1 += if (1..=bytes.len() as i64).contains(&answer) { answer as u64 } else { 0 };
+        if calls_of(self.plan, self.answered.0 + 1) == k && answer == bytes.len() as i64 {
+            self.answered = (self.answered.0 + 1, 0);
+        }
         if does > 0 {
             each_sector(at, &mut bytes[..does.min(bytes.len())].to_vec(), |s, from, part| {
                 let s = (self.maps)(s);
@@ -261,6 +288,7 @@ const RIGHT: &str = "THE CARD GIVES BACK WHAT WAS WRITTEN. Whether it stays with
 const NOTHING: &str = "NOTHING WAS WRITTEN. This says nothing of the card.";
 const EARLY: &str = "THE TEST ENDED EARLY, AND SOMETHING WAS WRITTEN: ";
 const LAST: &str = "RAM diagnostic only. Nothing was started from the card. No login or retry.";
+const SO_FAR: &str = "so far: ";
 
 fn run(mut w: Made) -> (bool, Made) {
     let good = once(Some(PLAN), &mut vec![0; 2 * CHUNK], &mut w);
@@ -270,17 +298,25 @@ fn run(mut w: Made) -> (bool, Made) {
     (good, w)
 }
 
-/// The line in front of the verdict, and the verdict.
+/// Why it ended, and the verdict. Where that was among the writes or behind them, the verdict's numbers stand in between, said before the close.
 fn not(w: Made) -> (String, String, Made) {
     let (good, w) = run(w);
     assert!(!good);
     let at = w.said.iter().position(|s| s == NOTHING || s.starts_with(EARLY)).unwrap();
-    (w.said[at - 1].clone(), w.said[at].clone(), w)
+    let early = w.said[at - 1].strip_prefix(SO_FAR);
+    assert!(early.is_none_or(|far| w.said[at] == format!("{EARLY}{far} The Mac says what is there.")), "{:?}", w.said);
+    // An end of the Warden's own behind a good course has its numbers in the line that all were answered.
+    assert!(early.is_some() || w.said[at] == NOTHING || w.with != 0, "{:?}", w.said);
+    (w.said[at - 1 - early.is_some() as usize].clone(), w.said[at].clone(), w)
 }
 
 /// How many calls there are for the first `k` writes.
 fn calls(k: usize) -> usize {
-    List::new(PLAN).all()[..k].iter().map(|p| p.len.div_ceil(CHUNK as u64) as usize).sum()
+    calls_of(PLAN, k)
+}
+
+fn calls_of(plan: Plan, k: usize) -> usize {
+    List::new(plan).all()[..k].iter().map(|p| p.len.div_ceil(CHUNK as u64) as usize).sum()
 }
 
 #[test]
@@ -636,7 +672,7 @@ fn the_cards_of_the_maker_are_written() {
             _ => (-5, 0),
         };
         let fails = name.parse().ok().map(|n| (n, answer, does));
-        let mut w = Made { file: Some((file, begin)), sizes, fails, ..made() };
+        let mut w = Made { plan, file: Some((file, begin)), sizes, fails, ..made() };
         assert_eq!(once(Some(plan), &mut vec![0; 2 * CHUNK], &mut w), fails.is_none(), "{stop}: {:?}", w.said);
         std::fs::write(format!("{dir}/{stop}.said"), w.said.join("\n")).unwrap();
     }

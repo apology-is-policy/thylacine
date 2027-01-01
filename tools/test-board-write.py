@@ -32,6 +32,8 @@ TESTS = 11
 # begins within a sector.
 SAYS = re.compile(r"^write (\d+) of (\d+) from its byte (\d+): (\d+) bytes at byte (\d+)\.$", re.M)
 ALL = re.compile(r"^all (\d+) writes were answered\. Now the flush, and everything is read again\.$", re.M)
+FAR = r"%s(\d+) write\(s\) were answered, then (\d+) bytes of the next one, and (\d+) more were asked for\."
+ENDS = [re.compile("^" + FAR % begins, re.M) for begins in ("so far: ", "THE TEST ENDED EARLY, AND SOMETHING WAS WRITTEN: ")]
 STOPS = ("right", "1", "1+", "7", "7+", "7~", "7=", "7-", "14", "40", "60+")
 CALL, TAKEN = 31 * 4096, 49_152
 FAULTS = dict(
@@ -94,13 +96,18 @@ FAULTS = dict(
     it_goes_on_behind_an_error=("        if let Err(No::Failed(n)) = r {\n", "        if let Err(No::Failed(n @ ..=-6 | n @ -4..)) = r {\n"),
     nothing_was_written_it_says=("        *far = Some(Far { way, out:", "        let _ = Some(Far { way, out:"),
     the_one_under_way_was_answered=("*far = Some(Far { way, out: (next.len - took) as usize });", "*far = Some(if r.is_ok() { Far { way, out: 0 } } else { Far { way: Way { write: k + 1, done: 0 }, out: 0 } });"),
-    one_line_for_a_write=("        w.say(format_args!(\"write {} of {} from", "        if way.done == 0 { w.say(format_args!(\"write {} of {} from", "next.len, next.at));\n        if way", "next.len, next.at)); }\n        if way"),
+    one_line_for_a_write=("        w.say(format_args!(\"write {} of {} from", "        if way.done == 0 { w.say(format_args!(\"write {} of {} from", "next.len, next.at));\n        shown", "next.len, next.at)); }\n        shown"),
     the_line_has_the_whole_write=("way.done, next.len, next.at));", "way.done, list.all()[k].len, next.at));"),
     the_line_does_not_say_where_in_the_write=("k + 1, list.n, way.done, next.len", "k + 1, list.n, 0, next.len"),
-    the_line_comes_behind_the_look_at_its_place=("        w.say(format_args!(\"write {} of {} from its byte {}: {} bytes at byte {}.\", k + 1, list.n, way.done, next.len, next.at));\n", "", "        let bytes = &mut out[..next.len as usize];\n", "        w.say(format_args!(\"write {} of {} from its byte {}: {} bytes at byte {}.\", k + 1, list.n, way.done, next.len, next.at));\n        let bytes = &mut out[..next.len as usize];\n"),
+    the_line_comes_behind_the_look_at_its_place=("        w.say(format_args!(\"write {} of {} from its byte {}: {} bytes at byte {}.\", k + 1, list.n, way.done, next.len, next.at));\n        shown(w);\n", "", "        let bytes = &mut out[..next.len as usize];\n", "        w.say(format_args!(\"write {} of {} from its byte {}: {} bytes at byte {}.\", k + 1, list.n, way.done, next.len, next.at));\n        shown(w);\n        let bytes = &mut out[..next.len as usize];\n"),
     nobody_says_that_all_were_answered=("        w.say(format_args!(\"all {} writes were answered. Now the flush, and everything is read again.\", list.n));\n", ""),
-    the_flush_is_first=("        w.say(format_args!(\"all {} writes were answered. Now the flush, and everything is read again.\", list.n));\n        let n = w.settle();\n", "        let n = w.settle();\n        w.say(format_args!(\"all {} writes were answered. Now the flush, and everything is read again.\", list.n));\n"),
-    the_line_comes_behind_the_call=("        w.say(format_args!(\"write {} of {} from its byte {}: {} bytes at byte {}.\", k + 1, list.n, way.done, next.len, next.at));\n", "", "        // What was not answered of this call was asked for.\n", "        w.say(format_args!(\"write {} of {} from its byte {}: {} bytes at byte {}.\", k + 1, list.n, before.done, next.len, next.at));\n"),
+    the_flush_is_first=("        w.say(format_args!(\"all {} writes were answered. Now the flush, and everything is read again.\", list.n));\n        shown(w);\n        let n = w.settle();\n", "        let n = w.settle();\n        w.say(format_args!(\"all {} writes were answered. Now the flush, and everything is read again.\", list.n));\n        shown(w);\n"),
+    the_film_is_behind_the_card=("next.len, next.at));\n        shown(w);\n", "next.len, next.at));\n"),
+    the_film_is_behind_the_flush=("everything is read again.\", list.n));\n        shown(w);\n", "everything is read again.\", list.n));\n"),
+    the_film_is_behind_the_close=("so far: {far}\"));\n        shown(w);\n", "so far: {far}\"));\n"),
+    the_film_gets_one_turn=("const SHOWN: u32 = 3;", "const SHOWN: u32 = 1;"),
+    the_numbers_come_with_the_verdict_alone=("if let (None, Some(far)) = (done, *far) {", "if let (Some(()), Some(far)) = (done, *far) {"),
+    the_line_comes_behind_the_call=("        w.say(format_args!(\"write {} of {} from its byte {}: {} bytes at byte {}.\", k + 1, list.n, way.done, next.len, next.at));\n        shown(w);\n", "", "        // What was not answered of this call was asked for.\n", "        w.say(format_args!(\"write {} of {} from its byte {}: {} bytes at byte {}.\", k + 1, list.n, before.done, next.len, next.at));\n"),
     how_far_the_long_one_was_is_not_said=("*far = Some(Far { way,", "*far = Some(Far { way: Way { done: 0, ..way },"),
     what_was_answered_is_not_noted=("        *far = Some(Far { way, out: (next.len - took) as usize });\n", "        if r.is_err() {\n            *far = Some(Far { way, out: (next.len - took) as usize });\n        }\n"),
     the_same_salt_twice=("(plain && numbers && new != card.salt)", "(plain && numbers)"),
@@ -276,9 +283,10 @@ def judged(tool, cards: pathlib.Path) -> str:
         rest = listed[k][1] - done - out
         if stop[-1] in "=-":
             done, out = done + TAKEN, out - TAKEN
-        told = re.search(r" (\d+) write\(s\) were answered, then (\d+) bytes of the next one, and (\d+) more were asked for\.", (cards / f"{stop}.said").read_text())
-        if not told or tuple(map(int, told.groups())) != (k, done, out):
-            bad.append(f"{stop}: the program and the tool do not count alike")
+        # Once before the close, for a machine that stands in there, and once as the verdict. From then on the film has all.
+        told = [[tuple(map(int, m)) for m in end.findall((cards / f"{stop}.said").read_text())] for end in ENDS]
+        if told != [[(k, done, out)]] * 2:
+            bad.append(f"{stop}: the program and the tool do not count alike: {told}")
         good, said = look(stop)
         # A sector that has a part of a write is neither old nor new for a judge who is not told how far it was.
         if stop[-1] not in "+~=-" and done and (listed[k][0] + done) % tool.SECTOR:
