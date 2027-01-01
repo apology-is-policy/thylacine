@@ -102,6 +102,16 @@ cost on Stratum, and that is measured on the device first.
 
 **What it covers.** In the normal image only the kernel's own tests make private rings, so no program could reach this. On the Mac, in the tree that adds the confined browser engine and its small kernel change, the whole boot has 3600 of 3604 checks and 4 skipped, and all 634 legs of the host gate pass.
 
+## 2026-12-31 -- leda: the uConsole reads its card right, and says so to the end
+
+**What was run.** The repeat of the reading start, with the card server mended on main f18b6ed64 (S29-845L). Kernel bc3d54229735, archive ac52ac080752, plan 9148bb2380ac: a new salt, so nothing that the first start's card had could pass for it. GitHub had rehearsed those very files (run 53030169439: right, a planted wrong byte in the last place found, and the unit's own archive refused by the emulator's firmware), and Astra had made the plan's list again from the archive alone and taken the kernel and the archive apart.
+
+**The operator's part.** Three new yeses, for the earlier ones were for one start: the clock's assumption, the risk to the card and the unit if the card were still at 1.8 V, and the rewriting of the card. The second was asked without a recommendation.
+
+**What the unit said** (21:19:49Z, all of it on film). 242 places, 2,246,972 bytes, none wrong; `no request had to be repeated, at 35000 kHz at most over 4 line(s)`; THE CARD READS RIGHT; neither the server nor the owner ran any more; the RAM line, and nothing behind it while the film still went on. The line about the repeats is the one that the first start had lost, and what the second was for.
+
+**What it does not say.** 35000 kHz is a ceiling. Nobody measured the card's clock or its voltage, and nothing was written. The start of the kernel took 537.7 ms by its own line, over the 500 of the vision, as on the first reading start (537.3): S29-831L, whose cure waits on a branch for its review.
+
 ## 2026-12-31 -- leda: the long read of the card that never was one
 
 **What was looked for.** The design asks for a check of every deadline at the card's slowest clock before a start may write (BOARD-STORAGE-DESIGN 11). For that one has to know how much of the card a whole start reads. Nobody had counted.

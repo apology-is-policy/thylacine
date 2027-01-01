@@ -10,6 +10,8 @@ use core::fmt::Arguments;
 
 #[cfg(test)]
 mod tests;
+/// The program that writes as well, on what this one has.
+pub mod write;
 
 pub const SECOND: u64 = 1_000_000_000;
 /// The Warden gives the owner and cardfs 10 s each to start, then 8 s to confirm the slot before publication.
@@ -308,7 +310,7 @@ fn all(card: &Card, room: &mut [u8], w: &mut impl World, seen: &mut Watched) -> 
     if !w.start() {
         void!(w, "the Warden cannot be started.");
     }
-    there_is_a_card(&mut until, w)?;
+    hears(&THERE, true, &mut until, w)?;
     timely!(w, until.next(w, READING));
     let read = (|| {
         if !w.attach() {
@@ -319,6 +321,11 @@ fn all(card: &Card, room: &mut [u8], w: &mut impl World, seen: &mut Watched) -> 
         sizes(card, &mut until, w)?;
         compare(card, room, &mut until, w)
     })();
+    ends(read, seen, &mut until, w)
+}
+
+/// The session is closed, and what was found counts when the Warden ends well behind that.
+fn ends<T>(read: Option<T>, seen: &mut Watched, until: &mut Until, w: &mut impl World) -> Option<T> {
     // The close ends the server, so whoever is to have ended by itself is looked for before. When the reading went wrong, the Warden
     // may be about to end, and its end may be seen a moment later than the server's.
     let kept = matches!(w.look(), Seen::Runs);
@@ -326,7 +333,7 @@ fn all(card: &Card, room: &mut [u8], w: &mut impl World, seen: &mut Watched) -> 
         seen.left = Some(left(w)).filter(|left| !matches!(left, Left::Watched));
     }
     w.close();
-    let bytes = read?;
+    let found = read?;
     if !kept {
         void!(w, "the Warden has ended before the session was closed.");
     }
@@ -335,7 +342,7 @@ fn all(card: &Card, room: &mut [u8], w: &mut impl World, seen: &mut Watched) -> 
         match w.look() {
             Seen::Ended(0) => {
                 timely!(w, until.look(w));
-                return Some(bytes);
+                return Some(found);
             }
             Seen::Ended(n) => void!(w, "the Warden has ended with {n}."),
             Seen::Lost => void!(w, "nobody can say how the Warden ended."),
@@ -344,25 +351,40 @@ fn all(card: &Card, room: &mut [u8], w: &mut impl World, seen: &mut Watched) -> 
     }
 }
 
-/// The Warden's whole line, then the end of its output, and a Warden that is still there.
-fn there_is_a_card(until: &mut Until, w: &mut impl World) -> Option<()> {
-    let mut wanted: &[u8] = b"STAYING\n";
+/// A line of the Warden's, and what is said when it does not come: an end instead, another line, no Warden.
+struct Word {
+    line: &'static [u8],
+    none: &'static str,
+    other: &'static str,
+    gone: &'static str,
+}
+
+const THERE: Word = Word {
+    line: b"STAYING\n",
+    none: "the Warden has no card for us.",
+    other: "the Warden says something else than that there is a card.",
+    gone: "the Warden has ended before the card was read.",
+};
+
+/// The whole line and nothing else, the end of the Warden's output behind it if `end`, and a Warden that is still there.
+fn hears(word: &Word, end: bool, until: &mut Until, w: &mut impl World) -> Option<()> {
+    let mut wanted = word.line;
     loop {
         let mut said = [0; 16];
         let over = match w.hear(&mut said) {
             Heard::Nothing => false,
             Heard::Bytes(n) if n > 0 && n <= wanted.len() && said[..n] == wanted[..n] => {
                 wanted = &wanted[n..];
-                false
+                wanted.is_empty() && !end
             }
-            Heard::End if wanted.is_empty() => true,
-            Heard::End => void!(w, "the Warden has no card for us."),
-            _ => void!(w, "the Warden says something else than that there is a card."),
+            Heard::End if wanted.is_empty() && end => true,
+            Heard::End => void!(w, "{}", word.none),
+            _ => void!(w, "{}", word.other),
         };
         match w.look() {
             Seen::Runs if over => return Some(()),
             Seen::Runs => timely!(w, until.pause(w)),
-            _ => void!(w, "the Warden has ended before the card was read."),
+            _ => void!(w, "{}", word.gone),
         }
     }
 }

@@ -166,8 +166,9 @@ impl Observation {
     }
 }
 
-/// Only the QEMU pool rehearsal currently supplies the independent slot
-/// and clock commitments. As for EMC1, no GET establishes either one.
+/// The QEMU pool rehearsal and the physical and simulated RAM write
+/// comparisons supply independent slot and clock commitments. As for
+/// EMC1, no GET establishes either one.
 pub fn pool_record(
     words: &[u32],
     controller_pa: u64,
@@ -236,8 +237,9 @@ impl Receiver {
         true
     }
 
-    /// Only the pool rehearsal may consume EMC2. Warden attaches notice=3
-    /// when it supplies the pipe. Never strip a read-only suffix to do this.
+    /// The QEMU pool rehearsal and RAM write comparisons consume EMC2.
+    /// Warden attaches notice=3 when it supplies the pipe. Never strip a
+    /// read-only suffix to do this. The record alone grants no leave to write.
     pub fn finish_pool(self, expected_pa: u64) -> Option<[&'static str; 2]> {
         let maximum = u32::from_le_bytes(self.bytes[12..].try_into().ok()?);
         if self.used != SIZE

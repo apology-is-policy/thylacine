@@ -6,6 +6,8 @@ use std::collections::VecDeque;
 const KEY: i32 = 90;
 const OWNER: i32 = 91;
 const SERVER: i32 = 92;
+// Last nanosecond from which the entire 30-second read interval fits.
+const LAST_DWELL_START: u64 = u64::MAX - 30_000_000_000;
 const POOL_RECORD: &[u8] = b"EMC2\x00\x00\x34\xfe\x00\x08\xaf\x2f\x00\x65\xcd\x1d";
 const RECORD: &[u8] = b"EMC1\x00\x00\x34\xfe\x00\x3b\x58\x08\xe4\x0c\x00\x00";
 
@@ -23,6 +25,10 @@ struct Run {
     requests: usize,
     questions: Vec<(u64, bool)>,
     published: bool,
+    published_at: u64,
+    reply_samples: u8,
+    requested: Option<u64>,
+    granted: Option<u64>,
     closed: bool,
     sleeping: bool,
     split: usize,
@@ -37,6 +43,8 @@ impl Run {
     // same question. The second answer tests the post-exit boundary.
     fn fragment_due(&self) -> u64 {
         let last = match mode() {
+            "board-write-overlap" | "board-write-stale" if self.requests == 16 => 6_000_000_000,
+            "board-write-late" if self.requested.is_some() => 8_000_000_000,
             "board-pool-deadline" if self.published => 8_000_000_000,
             "board-pool-late" if self.published => 2_500_000_000,
             "board-partial-hup" => 3_200_000_000,
@@ -62,13 +70,35 @@ fn step<T>(f: impl FnOnce(&mut Run) -> T) -> T {
 // sample at that tick. A poll or syscall is not a prerequisite.
 pub(super) fn sample() -> u64 {
     step(|r| {
+        // After the final fragment of SAME, receive checks its deadline,
+        // challenge timestamps the answer, then the write watch samples
+        // again before STAYING or WRITE. Delay only that third observation,
+        // never the answer itself or an unrelated periodic renewal.
+        if r.reply_samples != 0 {
+            r.reply_samples -= 1;
+            if r.reply_samples == 0 {
+                match (mode(), r.published, r.requested, r.granted) {
+                    ("board-write-publish-back", false, _, _)
+                    | ("board-write-leave-back", true, Some(_), None) => r.now -= 1,
+                    ("board-write-publish-expired", false, _, _)
+                    | ("board-write-leave-expired", true, Some(_), None) => r.now += 2_000_000_000,
+                    ("board-write-publish-fresh", false, _, _)
+                    | ("board-write-leave-fresh", true, Some(_), None) => r.now += 1_999_999_999,
+                    _ => {}
+                }
+            }
+        }
         if r.now != r.previous_tick {
             r.at_tick = 0;
             r.previous_tick = r.now;
         }
         r.at_tick += 1;
         match (mode(), r.now, r.at_tick) {
+            // From record EOF: receive finishes, start.left() samples
+            // the owner, then the new probe deadline reads one tick back.
+            ("board-write-probe-back", 1_000_001, 3) => r.now - 1,
             ("board-pool-back-idle", 101_000_000, 2)
+            | ("board-write-back-idle", 101_000_000, 2)
             | ("board-pool-back-question", 2_001_000_000, 3) => r.now - 1,
             _ => r.now,
         }
@@ -138,11 +168,17 @@ impl Read for File {
                 assert_eq!(buf.len(), 17);
                 if bytes.is_empty() {
                     r.eof = true;
+                    if mode() == "board-write-probe-back" {
+                        r.now += 1;
+                    }
                 }
             }
             if fd == 6 && bytes.is_empty() {
                 // Pipe hangup remains observable even after EOF was read.
                 r.pipes.get_mut(&6).unwrap().push_front(vec![]);
+            }
+            if fd == 6 && writing() && bytes == b"ME\n" {
+                r.reply_samples = 3;
             }
             if fd == 7 && mode() == "board-unsolicited" {
                 r.pipes.get_mut(&6).unwrap().push_back(b"SAME\n".to_vec());
@@ -170,6 +206,11 @@ impl Write for File {
             let stdout = r.pipes.get_mut(&6).unwrap();
             assert!(stdout.is_empty());
             match mode() {
+                "board-write-silent" if r.requests == 16 => {}
+                "board-write-stale" if r.requested.is_some() => {}
+                "board-write-final" if r.reaped.contains(&SERVER) => stdout.push_back(vec![]),
+                "board-write-changed" if r.requested.is_some() => stdout.push_back(b"NO\n".to_vec()),
+                "board-write-surplus" if r.requested.is_some() => stdout.push_back(b"SAME\n!".to_vec()),
                 "board-broken" => return Err(()),
                 "board-pool-race" if r.published => {
                     stdout.push_back(vec![]);
@@ -235,7 +276,7 @@ impl PollSet {
     pub fn poll(&mut self, timeout: PollTimeout) -> Result<std::vec::IntoIter<Event>, ()> {
         step(|r| {
             r.polls += 1;
-            assert!(r.polls < if pool() { 600 } else { 240 }, "unbounded wait");
+            assert!(r.polls < if writing() { 1_000 } else if pool() { 600 } else { 240 }, "unbounded wait");
             let mut events = vec![];
             for &fd in &self.0 {
                 if r.pipes[&fd].is_empty() {
@@ -264,8 +305,14 @@ impl PollSet {
             if let PollTimeout::Millis(ms) = timeout {
                 assert!((1..=100).contains(&ms));
                 if events.is_empty() {
-                    if mode() != "board-sim-frozen" && !(r.published && mode() == "board-pool-frozen") {
-                        r.now += ms as u64 * 1_000_000;
+                    // Fault one idle wait only. Reverse the second wait so
+                    // a missing guard can continue without unsigned underflow.
+                    match mode() {
+                        "board-sim-frozen" => {}
+                        "board-pool-frozen" if r.published => {}
+                        "board-write-stalled" if r.published && !r.sleeping => {}
+                        "board-write-back-poll" if r.published && r.now == 101_000_000 => r.now -= 1,
+                        _ => r.now += ms as u64 * 1_000_000,
                     }
                     r.sleeping |= r.published;
                     if mode() == "board-pool-idle" && r.published && r.now == 401_000_000 {
@@ -306,7 +353,7 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
             assert!(!cmd.input && cmd.inherited.is_empty());
         } else if cmd.owner {
             child.pid = OWNER;
-            if mode().starts_with("board-fixture") || pool() {
+            if mode().starts_with("board-fixture") || pool() || mode() == "board-write-sim" {
                 assert_eq!((cmd.caps, cmd.perm), (0, 0));
                 assert_eq!((a.mmio_count, a.dma_max), (0, 0));
                 assert_eq!(
@@ -343,11 +390,11 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
                 assert_eq!(r.launches, [KEY]);
                 assert!(cmd.input && !r.writer_closed);
                 assert_eq!(cmd.inherited, [9]);
-                assert_eq!(cmd.args[1], if pool() { "pool-record=3" } else { "record=3" });
+                assert_eq!(cmd.args[1], if writable() { "pool-record=3" } else { "record=3" });
                 let record = match mode() {
-                    "board-pool-legacy" => RECORD,
+                    "board-pool-legacy" | "board-write-legacy" => RECORD,
                     "board-read-pool" => POOL_RECORD,
-                    _ if pool() => POOL_RECORD,
+                    _ if writable() => POOL_RECORD,
                     _ => RECORD,
                 };
                 child.stdin = Some(File(vec![5]));
@@ -390,7 +437,7 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
             }
             child.stdout = Some(File(vec![6]));
         } else {
-            assert!(!matches!(mode(), "board-read-pool" | "board-pool-legacy"),
+            assert!(!matches!(mode(), "board-read-pool" | "board-pool-legacy" | "board-write-legacy"),
                     "mixed owner record reached cardfs");
             let rate = if mode().starts_with("board-sim") {
                 assert_eq!(r.launches, [KEY]);
@@ -399,10 +446,10 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
             } else {
                 assert_eq!(r.launches, [KEY, OWNER]);
                 assert!(r.eof && r.pipes[&6].is_empty());
-                (71_000_000, 140_000_000, !pool())
+                (71_000_000, 140_000_000, !writable())
             };
             assert!(cmd.input);
-            assert_eq!(cmd.inherited, if pool() { &[4][..] } else { &[] });
+            assert_eq!(cmd.inherited, if writable() { &[4][..] } else { &[] });
             assert_eq!(
                 (cmd.caps, cmd.perm),
                 (T_CAP_HW_CREATE, T_SPAWN_PERM_MAY_POST_SERVICE)
@@ -414,8 +461,8 @@ pub(super) fn spawn(cmd: &Command) -> Result<Child, ()> {
             );
             let tail: Vec<_> = cmd.args[1..].iter().map(|s| Some(s.as_str())).collect();
             let cardfs::boot::Told { input, read_only: ro, notice } = cardfs::boot::told(&tail).unwrap();
-            assert_eq!(notice, pool());
-            assert_eq!(input.never_above, if pool() { 800_000_000 } else { input.most });
+            assert_eq!(notice, writable());
+            assert_eq!(input.never_above, if writable() { 800_000_000 } else { input.most });
             assert_eq!((input.least, input.most, ro), rate);
             child.pid = SERVER;
             child.stdout = Some(File(vec![7]));
@@ -497,6 +544,11 @@ pub(super) fn check(pid: i32) -> Result<Option<ExitStatus>, ()> {
             (KEY, "board-sim-end-key") => r.reaped.contains(&SERVER),
             (KEY, "board-watch-key") => r.published && r.sleeping,
             (SERVER, "board-fixture-dies") => r.now > 3_200_000_000,
+            (SERVER, "board-write-before") => r.requested.is_some(),
+            (SERVER, "board-write-mid") => r.requested.is_some() && r.pipes[&6].len() == 1,
+            (KEY, "board-write-key") | (OWNER, "board-write-owner") => r.requested.is_some(),
+            (OWNER, "board-write-after") => r.granted.is_some(),
+            (SERVER, _) if writing() => r.granted.is_some_and(|at| r.now >= at + 2_500_000_000),
             (SERVER, "board-long") => r.now >= 4_501_000_000,
             (SERVER, "board-mid-exit") => r.requests == 2 && r.pipes[&6].len() == 1,
             (
@@ -520,6 +572,9 @@ pub(super) fn check(pid: i32) -> Result<Option<ExitStatus>, ()> {
 pub(super) fn kill(pid: i32) -> Result<(), ()> {
     step(|r| {
         assert!(!r.reaped.contains(&pid));
+        if writing() && pid == SERVER {
+            assert!(!card_writer_live(), "killed before dropping the stop pipe");
+        }
         r.stops.push(pid);
         r.stop_times.push((pid, r.now));
         Ok(())
@@ -545,6 +600,7 @@ pub(crate) fn publish() -> Result<(), ()> {
             return Err(());
         }
         r.published = true;
+        r.published_at = r.now;
         if mode() == "board-watch-hup" || mode().starts_with("board-pool-hup") {
             r.pipes.get_mut(&6).unwrap().push_back(vec![]);
         }
@@ -554,7 +610,14 @@ pub(crate) fn publish() -> Result<(), ()> {
 
 pub(crate) fn close_report() -> i64 {
     step(|r| {
-        assert!(r.published && !r.closed);
+        if writing() {
+            assert!(!r.closed);
+            if r.granted.is_some() {
+                assert_eq!(event(|l| l.closed.clone()), [4]);
+            }
+        } else {
+            assert!(r.published && !r.closed);
+        }
         r.closed = true;
         if matches!(mode(), "board-sim-close" | "board-pool-close") {
             -1
@@ -587,14 +650,22 @@ fn start(
     });
     step(|r| {
         *r = Run {
-            now: 1_000_000,
+            now: match case {
+                "board-write-dwell-last" => LAST_DWELL_START,
+                "board-write-dwell-overflow" => LAST_DWELL_START + 1,
+                _ => 1_000_000,
+            },
             split,
             line_split,
             lines_first,
             ..Run::default()
         }
     });
-    let status = if case.starts_with("board-ask") {
+    let status = if case == "board-write-sim" {
+        writer_fixture::rs_main()
+    } else if writing() {
+        writer::rs_main()
+    } else if case.starts_with("board-ask") {
         diagnostic::rs_main()
     } else if case.starts_with("board-sim") {
         rehearsal::rs_main()
@@ -608,7 +679,9 @@ fn start(
     assert_eq!(run.reaped.len(), run.launches.len(), "{case}");
     assert_eq!(
         event(|l| l.line.clone()),
-        if run.published {
+        if run.granted.is_some() {
+            &b"STAYING\nWRITE\n"[..]
+        } else if run.published {
             &b"STAYING\n"[..]
         } else {
             &[]
@@ -1707,4 +1780,256 @@ fn pool_survives_another_resident_restarting() {
     assert_eq!(r.reaped, [KEY, SERVER, OWNER]);
     assert_eq!(r.requests, 2);
     assert_eq!(r.withdrawn, Some(10_001_000_000));
+}
+
+// PID 1's stdin writer stays open through the grant. By default the
+// request lands halfway through the second after 30 seconds of service.
+fn writing() -> bool {
+    mode().starts_with("board-write")
+}
+
+fn writable() -> bool {
+    writing() || pool()
+}
+
+pub(super) fn input_event() -> i16 {
+    use libthyla_rs::{T_POLLHUP, T_POLLIN};
+    assert!(writing());
+    step(|r| {
+        if r.closed {
+            assert!(r.granted.is_some());
+            return match mode() {
+                "board-write-extra" => T_POLLIN | T_POLLHUP,
+                "board-write-open" => 0,
+                _ => T_POLLHUP,
+            };
+        }
+        if r.requested.is_some() {
+            return match mode() {
+                "board-write-end" => T_POLLHUP,
+                "board-write-twice" => T_POLLIN,
+                "board-write-buffered" => T_POLLIN | T_POLLHUP,
+                _ => 0,
+            };
+        }
+        if !r.published {
+            return if mode() == "board-write-start" { T_POLLIN } else { 0 };
+        }
+        assert_eq!(event(|l| l.closed.clone()), [4]);
+        match mode() {
+            // End the boundary controls at publication. The usual request
+            // at +30.5 s cannot be represented this close to u64::MAX.
+            "board-write-eof" | "board-write-dwell-last" | "board-write-dwell-overflow" => T_POLLHUP,
+            "board-write-early" if r.now >= 29_901_000_000 => T_POLLIN,
+            _ if r.now >= r.published_at + 30_500_000_000 => T_POLLIN,
+            _ => 0,
+        }
+    })
+}
+
+pub(super) fn read_request(data: &mut [u8]) -> i64 {
+    assert_eq!(input_event(), libthyla_rs::T_POLLIN);
+    step(|r| {
+        assert!(r.requested.replace(r.now).is_none());
+        data[0] = if mode() == "board-write-wrong" { b'!' } else { b'?' };
+        if mode() == "board-write-double" {
+            data[1] = b'?';
+            2
+        } else {
+            1
+        }
+    })
+}
+
+pub(super) fn write_report(data: &[u8]) -> Result<(), ()> {
+    assert!(card_writer_live() && event(|l| l.panic_quiet));
+    match data {
+        b"STAYING\n" => {
+            assert!(event(|l| l.closed.is_empty()));
+            if mode() == "board-write-publish" { return Err(()); }
+            publish()
+        }
+        b"WRITE\n" => step(|r| {
+            assert!(r.published && !r.closed && r.reaped.is_empty());
+            assert!(r.pipes[&6].is_empty());
+            assert!(r.questions.last().unwrap().0 >= r.requested.unwrap());
+            assert_eq!(event(|l| l.closed.clone()), [4]);
+            if mode() == "board-write-deny" { return Err(()); }
+            assert!(r.granted.replace(r.now).is_none());
+            Ok(())
+        }),
+        _ => panic!("unexpected write report {data:?}"),
+    }
+}
+
+fn write_case(case: &'static str) -> (i64, Run) {
+    let (rc, run) = start(&ram(), case, 7, 3, true);
+    assert!(run.closed, "{case}");
+    if !run.launches.is_empty() {
+        assert_eq!(event(|l| l.closed.clone()), [4, 3], "{case}");
+    }
+    (rc, run)
+}
+
+#[test]
+fn write_entry_requires_private_ram_and_pipes() {
+    for case in ["board-write-none", "board-write-fixtures", "board-write-alias", "board-write-sim"] {
+        let (rc, r) = write_case(case);
+        assert!(rc == 1 && r.launches.is_empty(), "{case}");
+    }
+    let mut t = ram();
+    t.props.insert(card::QEMU_OWNER.into(), vec![]);
+    let fails = |t: &Tree, case| {
+        let (rc, r) = start(t, case, 5, 3, false);
+        assert!(rc == 1 && r.launches.is_empty(), "{case}");
+    };
+    fails(&t, "board-write-sim");
+    t.props.insert(card::OWNER_SCENARIO.into(), b"good\0".to_vec());
+    fails(&t, "board-write");
+    fails(&pool_tree(), "board-write-sim");
+    fails(&fixture(), "board-write");
+    let (rc, run) = start(&t, "board-write-sim", 7, 3, false);
+    assert!(rc == 0 && run.granted.is_some());
+    t.props.insert(card::WARDEN_DIES.into(), vec![]);
+    fails(&t, "board-write-sim");
+    let (rc, run) = write_case("board-write-legacy");
+    assert!(rc == 1 && run.launches == [KEY, OWNER]);
+}
+
+#[test]
+fn write_grant_needs_a_new_answer() {
+    for case in ["board-write", "board-write-open", "board-write-overlap"] {
+        let (rc, r) = write_case(case);
+        assert_eq!(rc, 0, "{case}");
+        assert_eq!(r.launches, [KEY, OWNER, SERVER]);
+        assert_eq!(r.stops, [OWNER, KEY]);
+        assert_eq!(r.requested, Some(30_501_000_000));
+        assert_eq!(r.questions.len(), 19);
+        assert_eq!(r.questions[15], (30_001_000_000, false));
+        let at = if case == "board-write-overlap" { 36_001_000_000 } else { 30_501_000_000 };
+        assert_eq!(r.questions[16..], [(at, false), (at + 2_000_000_000, false), (at + 2_500_000_000, true)]);
+        assert_eq!(r.granted, Some(at));
+        assert!(event(|l| l.messages.contains("warden: cardfs ready after 0 ms")));
+    }
+}
+
+#[test]
+fn write_probe_cannot_predate_owner() {
+    let (rc, r) = write_case("board-write-probe-back");
+    assert_eq!(rc, 1);
+    assert!(r.eof && r.writer_closed);
+    assert_eq!(r.launches, [KEY, OWNER]);
+    assert_eq!(r.stops, [OWNER, KEY]);
+    assert!(r.questions.is_empty() && !r.published && r.granted.is_none());
+    assert!(event(|l| l.messages.contains("write probe clock reversed")));
+}
+
+#[test]
+fn write_dwell_deadline_must_fit() {
+    for (case, at, published, why) in [
+        ("board-write-dwell-last", LAST_DWELL_START, true, "write request pipe lost"),
+        ("board-write-dwell-overflow", LAST_DWELL_START + 1, false, "write clock overflow"),
+    ] {
+        let (rc, r) = write_case(case);
+        assert_eq!(rc, 1, "{case}");
+        assert_eq!(r.questions, [(at, false)], "{case}");
+        assert_eq!(r.published, published, "{case}");
+        assert!(r.requested.is_none() && r.granted.is_none(), "{case}");
+        assert_eq!(r.stops, [SERVER, OWNER, KEY], "{case}");
+        assert_eq!(r.stop_times[0], (SERVER, at), "{case}");
+        assert!(event(|l| l.messages.contains(why)), "{case}");
+    }
+}
+
+#[test]
+fn write_publication_checks_answer_age() {
+    for (case, stopped) in [
+        ("board-write-publish-back", 999_999),
+        ("board-write-publish-expired", 2_001_000_000),
+    ] {
+        let (rc, r) = write_case(case);
+        assert_eq!(rc, 1, "{case}");
+        assert!(!r.published && r.requested.is_none() && r.granted.is_none(), "{case}");
+        assert_eq!(r.questions, [(1_000_000, false)], "{case}");
+        assert_eq!(r.stop_times[0], (SERVER, stopped), "{case}");
+        assert!(event(|l| l.messages.contains("stale comparison at publication")), "{case}");
+    }
+    let (rc, r) = write_case("board-write-publish-fresh");
+    assert_eq!(rc, 0);
+    assert_eq!(r.published_at, 2_000_999_999);
+    assert!(r.granted.is_some());
+}
+
+#[test]
+fn write_leave_checks_answer_age() {
+    for (case, stopped) in [
+        ("board-write-leave-back", 30_500_999_999),
+        ("board-write-leave-expired", 32_501_000_000),
+    ] {
+        let (rc, r) = write_case(case);
+        assert_eq!(rc, 1, "{case}");
+        assert!(r.published && r.granted.is_none(), "{case}");
+        assert_eq!(r.requested, Some(30_501_000_000), "{case}");
+        assert_eq!(r.questions.last(), Some(&(30_501_000_000, false)), "{case}");
+        assert_eq!(r.stop_times[0], (SERVER, stopped), "{case}");
+        assert!(event(|l| l.messages.contains("stale leave to write")), "{case}");
+    }
+    let (rc, r) = write_case("board-write-leave-fresh");
+    assert_eq!(rc, 0);
+    assert_eq!(r.granted, Some(32_500_999_999));
+}
+
+#[test]
+fn write_watch_checks_idle_clock() {
+    for (case, stopped, why) in [
+        ("board-write-back-idle", 101_000_000, "write watch clock reversed"),
+        ("board-write-stalled", 1_000_000, "write watch clock stalled"),
+        ("board-write-back-poll", 100_999_999, "write watch clock stalled"),
+    ] {
+        let (rc, r) = write_case(case);
+        assert_eq!(rc, 1, "{case}");
+        assert!(r.published && r.requested.is_none() && r.granted.is_none(), "{case}");
+        assert_eq!(r.questions, [(1_000_000, false)], "{case}");
+        assert_eq!(r.stop_times[0], (SERVER, stopped), "{case}");
+        assert!(event(|l| l.messages.contains(why)), "{case}");
+    }
+}
+
+#[test]
+fn write_refusal_stops_before_grant() {
+    for case in [
+        "board-write-start", "board-write-publish", "board-write-early", "board-write-wrong",
+        "board-write-double", "board-write-twice", "board-write-buffered", "board-write-eof",
+        "board-write-end", "board-write-before", "board-write-mid", "board-write-owner",
+        "board-write-key", "board-write-silent", "board-write-stale", "board-write-late",
+        "board-write-surplus", "board-write-changed", "board-write-deny",
+    ] {
+        let (rc, r) = write_case(case);
+        assert!(rc == 1 && r.granted.is_none(), "{case}");
+        assert_eq!(r.reaped[0], match case {
+            "board-write-owner" => OWNER,
+            "board-write-key" => KEY,
+            _ => SERVER,
+        }, "{case}");
+        let at = match case {
+            "board-write-silent" => 38_001_000_000,
+            "board-write-stale" => 44_001_000_000,
+            "board-write-late" => 38_501_000_000,
+            _ => continue,
+        };
+        assert_eq!(r.stop_times[0], (SERVER, at), "{case}");
+    }
+}
+
+#[test]
+fn write_watch_continues_through_final_answer() {
+    for case in ["board-write-extra", "board-write-after", "board-write-final"] {
+        let (rc, r) = write_case(case);
+        assert!(rc == 1 && r.granted.is_some(), "{case}");
+        if case == "board-write-final" {
+            assert!(r.questions.last().unwrap().1);
+        } else {
+            assert_eq!(r.stop_times[0], (SERVER, r.granted.unwrap()));
+        }
+    }
 }

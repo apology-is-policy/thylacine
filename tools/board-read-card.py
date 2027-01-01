@@ -74,8 +74,9 @@ def firmware(boot: pathlib.Path, most: int) -> bytes:
     return got
 
 
-def make(card: pathlib.Path, written: pathlib.Path, salt: int, mib: int, boot: pathlib.Path | None, first_mib: int, system_mib: int) -> str:
-    """The last partition ends with the image, so on a card of just that size its highest sectors have the card's highest addresses."""
+def make(card: pathlib.Path, written: pathlib.Path, salt: int, mib: int, boot: pathlib.Path | None, first_mib: int, system_mib: int, ours=None) -> str:
+    """The last partition ends with the image, so on a card of just that size its highest sectors have the card's highest addresses. `ours` gets the open
+    image, the sector at which partition 3 begins and the line, puts other bytes there, and says the line."""
     if mib < 1 or mib * MIB // SECTOR > 1 << 32:
         raise ValueError("a partition table counts 2 TiB of sectors")
     if first_mib < 1:
@@ -96,6 +97,10 @@ def make(card: pathlib.Path, written: pathlib.Path, salt: int, mib: int, boot: p
             with written.open("xb") as g:
                 mine.append((written, os.fstat(g.fileno())))
                 fill(f, salt, mib, first, extents)
+                if ours:
+                    line = ours(f, extents[2][1], line)
+                    f.flush()
+                    os.fsync(f.fileno())
                 g.write(line.encode("ascii"))
     except BaseException:
         for path, made in mine:
