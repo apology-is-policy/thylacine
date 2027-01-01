@@ -1,0 +1,10 @@
+cat "$roots" "$(sed -nE 's/^known [0-9]+ (.*)$/\1/p' server.out)" > roots.crt
+lines="setInterval(()=>{for(let i=0;i<3;i++)fetch('/slowly?'+i*40+',x'+Math.random()).then(r=>r.text()).catch(e=>0)},60);for(let i=0;i<2;i++)fetch('/slowfile?'+i).then(r=>r.blob()).catch(e=>0);setTimeout(()=>{document.title='many'},400)"
+for h in "" held-; do
+    for ((i = 1; i <= 50; ++i)); do
+        printf '%s\n' 'title secrets' 'asks evil.localhost wants to know who you are|...' "sleep $((i * 37 % 200))" | run "exit-plain-$h$i" "$evil/secrets?file"
+        printf '%s\n' 'title secrets' 'asks evil.localhost wants to know who you are|...' "sleep $((i * 37 % 200))" 'ends-at-once' | run "exit-fails-$h$i" "$evil/secrets?file"
+        printf '%s\n' 'title many' "sleep $((i * 37 % 200))" | run "exit-tls-$h$i" "$known/page?lines,$lines"
+        printf '%s\n' 'title second' | sed 's/.*/title the second page/' | run "exit-idle-$h$i" "$evil/second.html"
+    done
+done
