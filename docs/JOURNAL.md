@@ -23,6 +23,26 @@ needed the operator.
 
 ---
 
+## 2027-01-01 -- leda and Astra: the uConsole writes to its card, and the card is right
+
+**What happened.** The uConsole started once from our 64 GB card, from RAM, read the old bytes for half a minute, was given leave, and wrote 104 listed places into the card's third partition. All were answered and read back right, and no request was repeated. Then it was without power, and the Mac read every byte of the card: the whole list is there, and nothing else has changed. It is the first time that Thylacine has written to a disk of a real machine, and not of a guest.
+
+**Evidence.** Main 66335ac13 over Stratum 67f83068, plan 2d2393f846e2. On the film: 100,000,632 Hz measured, 500 MHz as the firmware's highest rate (never asked before), 50,000 kHz at the most over four lines, the old bytes 39 times in 30 s, 67 s from the first text to the last line. On the Mac: of 974,496 pieces of 64 KiB the 103 that the list touches are others, by the judge and by a second comparison with its own code; the picture from before, given twice, is judged bad. The film and the pictures stay on the Mac.
+
+**What the last checks still found, all in the scripts that prepare and read the card on the Mac.** They lie outside of this repository, and none of it was reached on a real card.
+
+- *A stop that still wrote (Astra).* A pressed key, or the end of the program that refuses the mount, during the question whether the card is mounted, let the next piece go out all the same: the empty table, or at the end the one that starts. Both are looked at right before each piece now. My own test had a case for the second one, and it wanted the card to be written to the end: the gap stood there as wanted behaviour.
+- *A plan that was read twice (Astra).* Its digest was checked, and then the file was opened once more to ask whether the start writes. A plan that changed in between would have been written without a picture from before. Digest, pieces and that answer come from one reading now.
+- *A disk without a name.* A disk that is only coming has no name for a moment. Round 73 had me take that for a question that failed, so that the wait for a person goes on. There are two such waits, and I had cured one. The full rehearsal ran three times over, and the third one put its card in at just that moment.
+
+**Smaller.** The host test of the MSI parser left 60 files and more in the repository. It was also green with no `dtc` at all, from the blobs of an earlier run; it has a temporary folder now (S29-849L).
+
+**The operator's decisions.** Yes to preparing the card, and yes to one start with the clock and the 3.3 V assumed and not measured, with the risk to the card and to the slot told (votes 67 and 68). Both are used up.
+
+**What is open.** The voltage and the card's own clock, which nobody has measured; a cut in the middle of a write; a file system. Before a pool lives on this card the unit should be able to switch itself off in order, and nobody can type on it yet.
+
+---
+
 ## 2027-01-01 -- aux: how small a machine may be, and a check that read too much
 
 **The question.** What does the disk's file server do at the end of memory? To see it soon, a guest got 768 MiB in place of 2 GiB, and the test image did not start: its own kernel suite was red. Two tests took a large machine for granted.

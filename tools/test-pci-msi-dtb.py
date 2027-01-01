@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Host regression fixtures for the actual kernel DTB MSI parser.
 
-Requires native clang and dtc. Stores binaries/fixtures under work/ only.
+Requires native clang and dtc. Binaries and fixtures live in a temporary folder
+that goes with the run, so no blob of an earlier run can stand in for one that
+dtc did not write now.
 No VM or guest disk is modified. Linux and macOS linker GC drops the unused
 physical-relocation path; the tested parser is compiled directly from lib/dtb.c.
 """
@@ -9,10 +11,11 @@ from pathlib import Path
 import os
 import platform
 import subprocess
+import tempfile
 repo = Path(__file__).resolve().parents[1]
 os.chdir(repo)
-root = Path('work/msi-dtb-cases')
-root.mkdir(parents=True, exist_ok=True)
+scratch = tempfile.TemporaryDirectory(prefix='msi-dtb-')
+root = Path(scratch.name)
 
 harness = root / "host.c"
 harness.write_text('#include <stdio.h>\n#include <stdlib.h>\n#include <thylacine/dtb.h>\nint main(int argc, char **argv) {\n    if (argc != 3) return 2;\n    FILE *f = fopen(argv[1], "rb");\n    if (!f) return 2;\n    unsigned char blob[65536];\n    size_t n = fread(blob, 1, sizeof(blob), f); fclose(f);\n    if (n < 40 || !dtb_init((paddr_t)blob)) return 3;\n    struct dtb_pci_msi r = {0};\n    bool got = dtb_pci_msi_route(0x28, &r);\n    bool expect = argv[2][0] == \'1\';\n    if (got != expect) return 4;\n    if (got && (r.kind != DTB_MSI_ITS || r.pa != 0x8080000 || r.size != 0x20000 || r.device_id != 0x428)) return 5;\n    if (got) {\n        bool parent = dtb_msi_parent_matches(r.node, 0x8000000);\n        if (parent != (argv[2][1] == 112)) return 6;\n        if (dtb_msi_parent_matches(r.node, 0xa000000)) return 7;\n    }\n    return 0;\n}\n')
