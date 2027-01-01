@@ -321,6 +321,10 @@ A CPU that comes late itself gives away what it wakes. `came_late` is set at the
 `SCHED_LATE_NS` past, or, at the end of a sleep, by a call that old. The second is how it knows of a
 deadline that another CPU has served meanwhile; without it, it took that sleeper back from the peer
 that was just being woken for it (`scheduler.a_cpu_whose_deadline_was_served_came_late`).
+Behind a sleep half of what it was to take is allowed on top, `SCHED_SLACK_NS` at most (`host_slack`), for
+macOS ends the sleep of a virtual CPU late by up to that much although it runs it (S29-850;
+`scheduler.a_long_sleep_may_end_later`, `timerbase.a_cpu_whose_timer_is_coarse_keeps_what_it_wakes`). For the
+deadlines of others nothing is allowed.
 `cpu_rests` is false during that look, so the woken thread goes to an idle peer. The flag ends with the
 look: what this CPU is in time for it keeps, also 0.5 ms behind a late one
 (`timerbase.a_cpu_that_came_late_keeps_what_it_wakes_in_time`). `late_at`, written behind the wakes,

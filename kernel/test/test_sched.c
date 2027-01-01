@@ -1768,7 +1768,7 @@ void test_sched_no_sleeper_goes_to_a_cpu_that_is_late(void) {
         (void)sched_sender_for_test(ld_unserved);
         sched_set_notify_enabled(true);
         spin_preempt_dec();             // with a lock held it would call nobody before the end
-        (void)sched_look_at_deadlines_for_test(t[n - 1u]->sleep_deadline + timer_ns_to_counter(SCHED_LATE_NS) + 1u, false);
+        (void)sched_look_at_deadlines_for_test(t[n - 1u]->sleep_deadline + timer_ns_to_counter(SCHED_LATE_NS) + 1u, 0, false);
         spin_preempt_inc();
         sched_set_notify_enabled(false);
         (void)sched_sender_for_test(NULL);
@@ -1840,16 +1840,42 @@ void test_sched_a_cpu_whose_deadline_was_served_came_late(void) {
 void test_sched_a_look_in_time_keeps_when_a_cpu_came_late(void) {
     irq_state_t s = spin_lock_irqsave(NULL);
     const u64 was = sched_late_at_for_test(1), now = timer_get_counter(), from = timer_now_ns();
-    sched_look_at_deadlines_for_test(now, false);
+    sched_look_at_deadlines_for_test(now, 0, false);
     const u64 in_time = sched_late_at_for_test(1);
-    sched_look_at_deadlines_for_test(now, true);
+    sched_look_at_deadlines_for_test(now, 0, true);
     const u64 late = sched_late_at_for_test(from);
-    sched_look_at_deadlines_for_test(now, false);
+    sched_look_at_deadlines_for_test(now, 0, false);
     const u64 again = sched_late_at_for_test(was);
     spin_unlock_irqrestore(NULL, s);
     TEST_EXPECT_EQ(in_time, 1ull, "a CPU that looks in time counts as one that came late");
     TEST_ASSERT(late >= from, "a CPU that was called long ago does not know that it came late");
     TEST_EXPECT_EQ(again, from, "a CPU that came late forgets it at the tick that was pending");
+}
+
+// scheduler.a_long_sleep_may_end_later -- cpu0 looks at a deadline that is past by as much as it may
+// be, and by one count more: at a tick, behind a short sleep and behind a long one.
+void test_sched_a_long_sleep_may_end_later(void) {
+    const u64 late = timer_ns_to_counter(SCHED_LATE_NS), slept = timer_ns_to_counter(8ull * 1000 * 1000);
+    const struct { u64 asked, may; } c[3] = { { 0, late }, { slept, late + slept / 2u },
+        { timer_ns_to_counter(128ull * 1000 * 1000), late + timer_ns_to_counter(SCHED_SLACK_NS) } };
+    unsigned in_time = 0, too_late = 0;
+    bool slept_well = true, ended = true;
+    for (unsigned k = 0; k < 6u && slept_well && ended; k++) {
+        struct Thread *t = ld_begin(0, timer_now_ns() + TEST_FAR_NS);
+        TEST_ASSERT(t != NULL, "thread_create(sleeper) failed");
+        slept_well = ld_sleeps(t, 0);
+        irq_state_t s = spin_lock_irqsave(NULL);
+        const u64 was = sched_late_at_for_test(0);
+        sched_look_at_deadlines_for_test(t->sleep_deadline + c[k / 2u].may + k % 2u, c[k / 2u].asked, false);
+        const u64 at = sched_late_at_for_test(was);
+        spin_unlock_irqrestore(NULL, s);
+        if (k % 2u) too_late += at != 0;
+        else in_time += at == 0;
+        ended = ld_ended(t, 0);
+    }
+    TEST_ASSERT(slept_well && ended, "control: each sleeper slept on cpu0, and ended");
+    TEST_EXPECT_EQ(in_time, 3u, "a CPU whose host ends its sleep late counts as one that is not run");
+    TEST_EXPECT_EQ(too_late, 3u, "a CPU that comes later than any timer does counts as in time");
 }
 
 // What a CPU holds when it calls another. The waiter is pinned to CPU 1, which has no tick in the

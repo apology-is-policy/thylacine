@@ -3096,9 +3096,16 @@ static void timer_base_expire(struct TimerBase *b, u64 now, bool own) {
 // takes off what has passed, whether anybody still sleeps for it or not. Or its owner was
 // woken by something else, and has been on its way out ever since: a CPU that was stopped holds
 // what it needs. Then the CPU of this base counts as late for a while and is not.
-static bool long_past(const struct TimerBase *b, u64 now) {
+// `slack` counts are let pass on top.
+static bool long_past(const struct TimerBase *b, u64 now, u64 slack) {
     u64 earliest = __atomic_load_n(&b->earliest, __ATOMIC_RELAXED);
-    return earliest && now > earliest && now - earliest > timer_ns_to_counter(SCHED_LATE_NS);
+    return earliest && now > earliest && now - earliest > timer_ns_to_counter(SCHED_LATE_NS) + slack;
+}
+
+// By how much a host's timer may end a sleep of so many counts late.
+static u64 host_slack(u64 asked) {
+    u64 most = timer_ns_to_counter(SCHED_SLACK_NS);
+    return asked / 2u < most ? asked / 2u : most;
 }
 
 _Static_assert(SCHED_LATE_NS > SCHED_CALL_NS, "a CPU that lets a deadline pass by so much does not come");
@@ -3114,7 +3121,7 @@ _Static_assert(SCHED_LATE_NS > SCHED_CALL_NS, "a CPU that lets a deadline pass b
 static u32 note_late_peers(unsigned self, u64 now) {
     u32 late = 0;
     for (unsigned i = 0; i < DTB_MAX_CPUS; i++) {
-        if (i == self || !long_past(&g_timer_base[i], now)) continue;
+        if (i == self || !long_past(&g_timer_base[i], now, 0)) continue;
         late |= 1u << i;
         u64 then = timer_now_ns() - SCHED_LATE_NS;
         if (first_call(&g_cpu_sched[i], then)) send_call(i);
@@ -3128,8 +3135,9 @@ static void serve_late_peers(u32 late, u64 now) {
         if (late >> i & 1u) timer_base_expire(&g_timer_base[i], now, false);
 }
 
-// What a CPU does for the deadlines at every tick and at the end of an idle one's sleep, to
-// which it may have been called a while ago (`overslept`). IRQs masked, `now` a counter value.
+// What a CPU does for the deadlines at every tick and at the end of an idle one's sleep, which was
+// to take `asked` counts, and during which it may have been called a while ago (`overslept`). IRQs
+// masked, `now` a counter value.
 //
 // First whether it comes late itself: what it wakes now goes by that (cpu_rests). Then which
 // others are late, all of them, so that no sleeper goes to one that is. Then the wakes, and the
@@ -3139,10 +3147,13 @@ static void serve_late_peers(u32 late, u64 now) {
 // pending, and a hypervisor delivers it though the timer has been armed anew. So it is a time
 // that says for how long what was given away stays so, and not the next look. And each look asks
 // anew: what this CPU is in time for it keeps, however close behind a late one.
-static void timerwait_tick(unsigned self, u64 now, bool overslept) {
+//
+// Of others 2 ms are long past whatever the reason, for this CPU is awake and can serve them. Of
+// itself it allows for a timer that its host lets come late.
+static void timerwait_tick(unsigned self, u64 now, u64 asked, bool overslept) {
     spin_preempt_inc();
     struct CpuSched *cs = &g_cpu_sched[self];
-    cs->came_late = overslept || long_past(&g_timer_base[self], now);
+    cs->came_late = overslept || long_past(&g_timer_base[self], now, host_slack(asked));
     u32 late = g_sched_notify_enabled ? note_late_peers(self, now) : 0;
     timer_base_expire(&g_timer_base[self], now, true);
     serve_late_peers(late, now);
@@ -3160,9 +3171,17 @@ void sched_serve_late_for_test(u64 now) {
     spin_unlock_irqrestore(NULL, s);
 }
 
-void sched_look_at_deadlines_for_test(u64 now, bool overslept) {
+void sched_look_at_deadlines_for_test(u64 now, u64 asked, bool overslept) {
     irq_state_t s = spin_lock_irqsave(NULL);
-    timerwait_tick(smp_cpu_idx_self(), now, overslept);
+    timerwait_tick(smp_cpu_idx_self(), now, asked, overslept);
+    spin_unlock_irqrestore(NULL, s);
+}
+
+static volatile bool g_coarse_timer;
+void sched_coarse_timer_for_test(bool on) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    g_coarse_timer = on;
+    if (!on) this_cpu_sched()->sleep.depth = 0;     // as it was: the test phase has no such sleeps
     spin_unlock_irqrestore(NULL, s);
 }
 
@@ -3330,6 +3349,7 @@ void sched_idle_park(bool tickless) {
     __atomic_store_n(&cs->idle_clock, cs->idle_clock - 2u * park_start + 1u, __ATOMIC_RELEASE);
     u64 armed_target = 0;  // TI-4e: one-shot target, kept for the wake-source classify below
     u64 repoll_at    = 0;
+    u64 asked        = 0;  // for how long it is to sleep
     if (go_tickless) {
         // Arm a one-shot to the nearest deadline (or the backstop) instead of
         // leaving the 1 kHz periodic tick armed -- a genuinely-idle CPU then
@@ -3338,12 +3358,20 @@ void sched_idle_park(bool tickless) {
         // observe: a peer placing work sends IPI_RESCHED which the WFI sees
         // pending, so the work-arrival wake is never lost across the arm
         // (I-9; specs/sched_tickless.tla Register-before-Park).
+#ifdef KERNEL_TESTS
+        if (g_coarse_timer) cs->sleep.depth = TICKLESS_IDLE_DEEPEST;    // so a deadline is what ends it
+#endif
         u64 repoll = timer_ns_to_counter(idle_sleep_next_ns(
             &cs->sleep, __atomic_load_n(&cs->nctxt, __ATOMIC_RELAXED), starved));
         u64 now    = timer_get_counter();
         repoll_at    = now + repoll;
         armed_target = tickless_target_cnt(now, timerwait_earliest_deadline(), repoll);
-        timer_arm_oneshot_cnt(armed_target);
+        asked        = armed_target > now ? armed_target - now : 0;
+        u64 comes_at = armed_target;
+#ifdef KERNEL_TESTS
+        if (g_coarse_timer) comes_at += asked / 2u;
+#endif
+        timer_arm_oneshot_cnt(comes_at);
     }
     __asm__ __volatile__("wfi" ::: "memory");
     // Before the mark goes: a peer that sees none asks when this CPU last ran.
@@ -3379,7 +3407,7 @@ void sched_idle_park(bool tickless) {
         timer_arm_this_cpu();
         // A CPU whose deadline another one served finds none of its own past. It was called.
         bool overslept = called_for(cs, timer_now_ns(), SCHED_LATE_NS);
-        timerwait_tick(smp_cpu_idx_self(), timer_get_counter(), overslept);
+        timerwait_tick(smp_cpu_idx_self(), timer_get_counter(), asked, overslept);
     }
     // TI-4d: charge the park. timer_now_ns() is monotonic CNTVCT-derived (a
     // register read, no vmexit), so bracketing the WFI is cheap. The tickless
@@ -3653,7 +3681,7 @@ void sched_tick(void) {
     // P5-tsleep: expire deadlined tsleep() waiters. Independent of the
     // current thread's slice accounting below — runs on every CPU's
     // tick regardless of what current_thread() is doing.
-    timerwait_tick(cpu, timer_get_counter(), false);
+    timerwait_tick(cpu, timer_get_counter(), 0, false);
 
     struct Thread *t = current_thread();
     if (!t) return;

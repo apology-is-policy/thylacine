@@ -743,6 +743,7 @@ static struct Rendez     g_tr_rendez[2], g_tr_end;
 static u64               g_tr_start;
 static unsigned          g_tr_n;
 static volatile int      g_tr_cpu[TR_ROUNDS];
+static volatile u64      g_tr_by[TR_ROUNDS];
 static volatile unsigned g_tr_awake[2];
 static volatile bool     g_tr_met[2][TR_ROUNDS];
 static volatile unsigned g_tr_strayed, g_tr_ended;
@@ -772,10 +773,10 @@ static void tr_sleeper(void *arg) {
             continue;
         }
         g_tr_cpu[r] = cpu;
+        g_tr_by[r] = timer_now_ns() - (g_tr_start + (r + 1u) * 10u * TB_MS);
         // cpu0 has switched to its idle since and to nothing else: that woke this one. A
         // cpu0 that its host held gives it away.
-        bool late = timer_now_ns() - (g_tr_start + (r + 1u) * 10u * TB_MS) > TB_MS;
-        if (here && cpu != 0 && !late && sched_cpu_ctxt(0) - before == 1u)
+        if (here && cpu != 0 && g_tr_by[r] <= TB_MS && sched_cpu_ctxt(0) - before == 1u)
             __atomic_fetch_add(&g_tr_strayed, 1u, __ATOMIC_RELAXED);
     }
     __atomic_fetch_add(&g_tr_ended, 1u, __ATOMIC_RELEASE);
@@ -854,7 +855,7 @@ static void tr_one_stays(bool small) {
 //   that it wakes in time stays, behind the late ones too.
 // timerbase.a_cpu_that_came_late_keeps_what_it_wakes_in_time
 //   The same with a second sleeper, whose deadline comes 0.45 ms behind that late look.
-static u64          g_tl_at[2], g_tl_ran[2];
+static u64          g_tl_at[2];
 static volatile int g_tl_from[2], g_tl_cpu[2];
 
 static void tl_sleeper(void *arg) {
@@ -862,14 +863,14 @@ static void tl_sleeper(void *arg) {
     g_tl_from[i] = (int)smp_cpu_idx_self();
     (void)tsleep(&g_tr_rendez[i], tsl_cond_false, NULL, g_tl_at[i]);
     g_tl_cpu[i] = (int)smp_cpu_idx_self();
-    g_tl_ran[i] = timer_now_ns();
     // The last one alone ends the round: cpu0 is at rest until then.
     if (__atomic_fetch_add(&g_tr_ended, 1u, __ATOMIC_ACQ_REL) + 1u == g_tr_n) (void)wakeup(&g_tr_end);
     test_kthread_park_terminal(&g_tr_exited[i]);
 }
 
-// `n` sleepers of cpu0's. The last is counted where it ran: one alone if cpu0 was as late as it
-// should be, a second if cpu0 had come late for the first within SCHED_CALL_NS before.
+// `n` sleepers of cpu0's. The last is counted where it ran: one alone if cpu0 came late or in time
+// as it should have by its own account, for the host's timers have a say in how late; a second if
+// cpu0 had come late for the first within SCHED_CALL_NS before.
 static void tl_round(unsigned n, bool held, unsigned *away, unsigned *stayed) {
     struct Thread *c[2];
     g_tr_ran = false;
@@ -900,7 +901,7 @@ static void tl_round(unsigned n, bool held, unsigned *away, unsigned *stayed) {
     TEST_ASSERT(tr_all_ended((void *)(uintptr_t)n), "every sleeper ran again");
     for (unsigned i = 0; i < n; i++) TEST_KTHREAD_JOIN(c[i], &g_tr_exited[i]);
     bool counts = g_tl_from[0] == 0;
-    if (n == 1u) counts = counts && (g_tl_ran[0] - g_tl_at[0] > SCHED_LATE_NS) == held;
+    if (n == 1u) counts = counts && (late_at != 0) == held;
     else counts = counts && g_tl_from[1] == 0 && late_at != 0 && late_at < g_tl_at[1] &&
                   g_tl_at[1] - late_at < SCHED_CALL_NS / 4u * 3u;
     if (counts) ++*(g_tl_cpu[n - 1u] ? away : stayed);
@@ -936,6 +937,18 @@ void test_timerbase_a_cpu_that_came_late_keeps_what_it_wakes_in_time(void) {
 
 void test_timerbase_a_cpu_at_rest_runs_what_it_wakes(void) { tr_one_stays(false); }
 void test_timerbase_a_small_cpu_at_rest_runs_it_too(void) { tr_one_stays(true); }
+
+// timerbase.a_cpu_whose_timer_is_coarse_keeps_what_it_wakes -- every sleep of cpu0's ends late by half
+// of it, as macOS ends them. cpu0 is run all the while, and no other CPU would be in time.
+void test_timerbase_a_cpu_whose_timer_is_coarse_keeps_what_it_wakes(void) {
+    sched_coarse_timer_for_test(true);
+    tr_one_stays(false);
+    sched_coarse_timer_for_test(false);
+    if (!g_tr_ran) return;
+    unsigned coarse = 0;
+    for (unsigned r = 0; r < TR_ROUNDS; r++) coarse += g_tr_cpu[r] == 0 && g_tr_by[r] > SCHED_LATE_NS;
+    TEST_ASSERT(coarse > TR_ROUNDS / 4u, "premise: cpu0's sleeps ended over two ticks late");
+}
 
 void test_timerbase_two_that_wake_at_once_run_at_once(void) {
     if (!test_requires(smp_cpu_count() >= 2, "thylacine.smp", 0, true, "one CPU is online"))

@@ -849,6 +849,18 @@ The giving away is another matter, and is over with the look. What this CPU is i
 close behind: given away as well, it would wait behind the late one on a CPU that may not come, or
 wake another.
 
+**What a host's timer may take** (S29-850). At a tick a CPU is late for a deadline that is 2 ms past. At the
+end of a sleep it allows itself more: half of what it was to sleep, 10 ms at most (`host_slack`,
+`SCHED_SLACK_NS`). macOS ends any ordinary wait late by up to that, to end several at once, and under HVF the
+sleep of a virtual CPU is such a wait. On the Mac (27.2.1, M2) without a guest waits of 4, 8 and 32 ms ended
+2.0, 4.0 and up to 10.0 ms late, and an idle CPU of a guest slept 6 ms when it had asked for 4, and 12 for 7 to 8.
+That CPU is run. Without the allowance it gave each of its sleepers to another one, which had to be woken for
+it and would have been as late the next time: in most rounds of the tests, which is how the first start of
+this section on the Mac found it. QEMU's main loop, which waits for it, rounds up to a whole
+millisecond first, and so up to 1.5 ms come on top of the half; the 2 ms hold that too. Of 144 such sleeps 117 were over 2 ms
+late, and one was later than the allowance. A CPU that its host does not run is later, or had not asked for so long. The allowance is for the CPU's word about itself. For the deadlines of others 2 ms stay
+the measure: whoever is awake can serve them at once, whatever the reason.
+
 With more late sleepers than idle CPUs the rest go to one that was called just now, each
 behind another. Here they would be late at every wake, there they wait once. That is for the
 sleepers alone, and not for what this CPU wakes otherwise. If the peer does not come either,
@@ -947,6 +959,7 @@ own, so that no host has a say in them. How many looks it takes:
 When another CPU serves a deadline, what it does not wait for, and what it holds while it wakes:
 `a_long_past_deadline_is_anybodys`. Where the sleeper goes then: `no_sleeper_goes_to_a_cpu_that_is_late`,
 `a_cpu_whose_deadline_was_served_came_late`, `a_look_in_time_keeps_when_a_cpu_came_late`,
-`timerbase.a_cpu_that_came_late_keeps_what_it_wakes_in_time`. When a CPU calls another:
+`timerbase.a_cpu_that_came_late_keeps_what_it_wakes_in_time`. What a coarse timer may take:
+`a_long_sleep_may_end_later`, `timerbase.a_cpu_whose_timer_is_coarse_keeps_what_it_wakes`. When a CPU calls another:
 `a_waker_stopped_at_its_call_holds_up_nobody`, `torpor.a_waker_stopped_at_its_call`,
 `a_handler_calls_under_an_interrupted_lock`, `who_waits_calls_first`, `calls_owed_together_are_one`.

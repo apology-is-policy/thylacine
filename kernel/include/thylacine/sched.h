@@ -172,6 +172,10 @@ bool timer_base_is_free_for_test(void);
 // run. A CPU that has a tick is one late at most, and one that sleeps is woken for it.
 #define SCHED_LATE_NS (2ull * 1000ull * 1000ull)
 
+// But a host may end a sleep late, to end several at once: macOS does, by half of it and by this
+// at most. That CPU is run, and on any other a sleeper would wait as long.
+#define SCHED_SLACK_NS (10ull * 1000ull * 1000ull)
+
 // An idle CPU that was called comes within microseconds, under HVF after a deep sleep within
 // 0.85 ms. One that has not after this long stays away. Less than a tick, and two of those are
 // never closer, so that a tick knows about those that the one before called.
@@ -429,8 +433,10 @@ void sched_help_late_peers_for_test(u64 now, unsigned held);  // and do; `held`'
 // True if it was another.
 bool sched_sender_for_test(bool (*send)(u32 cpus, u32 sgi_intid));
 void sched_serve_late_for_test(u64 now);  // what a CPU that is awake does for the others' deadlines at that counter value
-// And for all of them, its own too, at a tick or behind a sleep that it may have `overslept`.
-void sched_look_at_deadlines_for_test(u64 now, bool overslept);
+// And for all of them, its own too, at a tick (`asked` is 0) or behind a sleep of so many counts that
+// it may have `overslept`.
+void sched_look_at_deadlines_for_test(u64 now, u64 asked, bool overslept);
+void sched_coarse_timer_for_test(bool on);  // an idle CPU sleeps to its next deadline, and half as long again
 u64  sched_late_at_for_test(u64 at);  // when the calling CPU last came late is `at` now; what it was
 void sched_hold_queue_for_test(unsigned cpu, bool hold);  // its run lock, taken and let go; IRQs masked
 bool sched_parked_for_test(unsigned cpu);  // its idle sleeps, or is about to and looks at nothing more

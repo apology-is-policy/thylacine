@@ -470,6 +470,15 @@ one look that came late. With both held for 0.9 ms, a sleeper whose deadline cam
 served in time, went away too, behind the late one. Now the flag ends with its look, and a time of its own says
 what is not taken back.
 
+**What the first start on the Mac found.** Three tests were red there, in both starts, and had never been on the
+Pi: a CPU at rest gave away what it woke, in most rounds. I had taken 2 ms to mean that the host does not run
+a CPU. A log of its sleeps said otherwise: asked for 4 ms it slept 6, for 7 or 8 it slept 12. So does a
+program of twenty lines with no guest near it. macOS ends a wait late by half of it, 10 ms at most, so that it
+can end several at once, and the sleep of a virtual CPU is a wait like any other. All the CPUs of such a guest
+are alike, and a sleeper that is given away is as late on the next one. So a CPU allows for that much at the end
+of a sleep. A test lets the one-shot come late by half, and what the Mac showed is red on the Pi too, with the
+allowance out. Until then the handling of late CPUs had run on the Pi alone.
+
 **What the first build on the Mac found.** It stopped at the check of the kernel's stack, which adds up the
 deepest chain of calls with an interrupt on top and wants 3 KiB of the 16 left. Main 51b16cfe6 alone is at
 that limit to the byte (13,312); with this section it is 13,520, for the end of a wake has one function
