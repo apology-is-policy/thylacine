@@ -223,6 +223,9 @@ if (n < {int(query)}) {{ const a = document.createElement('a'); a.href = `/waits
             if not known: self.send_header('Content-Type', 'text/plain'); self.send_header('Content-Length', '17000'); self.send_header('Content-Disposition', f'attachment; filename="{name}"')
             self.end_headers()
             if not known: self.wfile.write((b'0123456789abcde\n' * 1063)[:17000])
+        elif path == '/leads': # /leads?N,URL: as /to, also for a page of another website, and not before N have asked with this N (each run has its own): so that many are on their way at once
+            count, _, to = query.partition(','); ASKED['leads' + count] += 1; every = EVENTS.setdefault('leads' + count, threading.Event()); ASKED['leads' + count] < int(count) or every.set(); every.wait(30)
+            self.send_response(302); self.send_header('Location', urllib.parse.unquote(to)); self.send_header('Access-Control-Allow-Origin', '*'); self.send_header('Content-Length', '9'); self.end_headers(); self.wfile.write(b'elsewhere') # a transfer without a word ends by itself
         elif path == '/led': # /led?NAME: leads to /keeps?NAME for good, and gives another file to whoever asks once more
             ASKED[self.path] += 1; again = ASKED[self.path] > 1; self.send_response(200 if again else 301); self.send_header('Cache-Control', 'max-age=600'); self.send_header('Content-Length', '4' if again else '0')
             self.send_header(*(('Content-Disposition', 'attachment; filename="again.txt"') if again else ('Location', f'/keeps?{query},fresh'))); self.end_headers(); self.wfile.write(b'none' if again else b'')

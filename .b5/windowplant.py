@@ -504,6 +504,20 @@ F=[
  (435, 'saves-worker-freed-asked', "or doesn't want it at all", None, None, None),
  (436, 'saves-worker-freed-beside', 'it stays where another page of the same domain is open', None, None, None),
  (437, 'saves-worker-left', 'a website that gives up its worker waits for the file', 'Source/WebCore/workers/service/server/SWServerWorker.h', '    bool hasPendingEvents() const { return m_hasPendingEvents; }\n', '    bool hasPendingEvents() const { return m_hasPendingEvents || (planted(437) && hasLiveDownload()); }\n'),
+ (438, 'loads-withdrawn', 'what is given up stays in curl until something else happens', 'Source/WebCore/platform/network/curl/CurlRequestScheduler.cpp', '    // hop. Do not rely on new socket activity to run the queued removal.\n    wakeUpThreadIfPossible();\n', '    // hop. Do not rely on new socket activity to run the queued removal.\n    if (!planted(438))\n        wakeUpThreadIfPossible();\n'),
+ (439, 'loads-drains', 'what was paused goes on no more when it has been taken', 'Source/WebCore/platform/network/curl/CurlRequest.cpp', '        if (std::exchange(m_dataPaused, false)) {\n', '        if (std::exchange(m_dataPaused, false) && !planted(439)) {\n'),
+ (439, 'saves-worker-counts', 'nor when its user has said yes', None, None, None),
+ (440, 'saves-worker-passes', 'what a worker passes on piles up while its user thinks', 'Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp', '        response->setWaitingForFetchDecision(true);\n', '        response->setWaitingForFetchDecision(!planted(440));\n'),
+ (441, 'loads-piles', 'what a busy page does not take piles up', 'Source/WebCore/platform/network/curl/CurlRequest.cpp', '            if (m_boundDataDelivery) {\n', '            if (m_boundDataDelivery && !planted(441)) {\n'),
+ (442, 'loads-sync', 'a page that waits has no place of its own', 'Source/WebCore/platform/network/curl/CurlRequestScheduler.h', '        if (job.caller == SynchronousLoadCaller::None)\n            return false;\n', '        if ((job.caller == SynchronousLoadCaller::None && !planted(449)) || (planted(442) && job.caller == SynchronousLoadCaller::Page) || (planted(443) && job.caller == SynchronousLoadCaller::Worker))\n            return false;\n'),
+ (443, 'loads-sync-worker', 'nor has a worker', None, None, None),
+ (443, 'loads-sync-imports', 'also where it waits for a script', None, None, None),
+ (444, 'loads-sync-both', 'a page and its workers share that place', 'Source/WebCore/platform/network/curl/CurlRequestScheduler.h', '            if (active.caller != job.caller)\n                continue;\n', '            if (active.caller != job.caller && !planted(444))\n                continue;\n'),
+ (445, 'loads-sync-both', 'curl itself lets no more through than before', 'Source/WebCore/platform/network/curl/CurlRequestScheduler.h', 'return withReserve(m_perHost, 2); }', 'return planted(445) ? m_perHost : withReserve(m_perHost, 2); }'),
+ (446, 'loads-sync-asks', 'the question for leave has no such place', 'Source/WebKit/NetworkProcess/NetworkCORSPreflightChecker.cpp', '    if (RefPtr loader = m_networkResourceLoader.get())\n        loadParameters.synchronousCaller', '    if (RefPtr loader = m_networkResourceLoader.get(); loader && !planted(446))\n        loadParameters.synchronousCaller'),
+ (447, 'loads-sync-led', 'who is led on keeps the old place while it asks for the new one', 'Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp', '    if (m_synchronousCaller != SynchronousLoadCaller::None && m_curlRequest)\n', '    if (m_synchronousCaller != SynchronousLoadCaller::None && m_curlRequest && !planted(447))\n'),
+ (448, 'loads-sync-same', 'a worker waits for the load that waits for the worker', 'Source/WebCore/loader/cache/CachedResourceLoader.cpp', 'existingResource->options().workerWaitsForLoad) && existingResource->isLoading())\n', 'existingResource->options().workerWaitsForLoad) && existingResource->isLoading() && !planted(448))\n'),
+ (449, 'loads-all', 'who does not wait takes these places too', None, None, None),
 ]
 if sys.argv[1]=='--list':
     for n,run,what,*_ in F: print(n,run,what)
