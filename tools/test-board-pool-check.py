@@ -11,7 +11,7 @@ SOURCE = (hostc.ROOT / "tools/board-pool-check.py").read_text()
 KEY, BASE, SIZE = b"a key of 32 bytes, or thereabouts", 8, 64 * 4096
 FULL = [3, 4, 5, 6, 7, 20, 21, 22, 23, 30, 41, 42, 43, 50, 51, 52, 60, 61]       # the blocks of the pool that have bytes in them
 WORLD = {b"/": [b"d home", b"d bin", b"- a", b"l gone", b"? odd"], b"/home": [b"d ann"], b"/home/ann": [], b"/bin": [b"- cat", b"- two words", b"- a\nb"], b"/a": 0, b"/bin/cat": 0, b"/bin/two words": 0, b"/bin/a\nb": 0}
-SCRUB = "state 3 verified 18 failed 0 repaired 0 unrepairable 0 ranges 2"
+SCRUB = "state 3 verified 18 failed 0 repaired 0 unrepairable 0 ranges 2 maps 2 restored 0"
 
 
 class Clock:
@@ -86,6 +86,7 @@ CASES = [
     ("a good pool", {}, "0 POOL GOOD 18 blocks, 4 files"), ("the partition alone", {"alone": 1}, "0 POOL GOOD 18 blocks, 4 files"),
     ("the control", {"control": 1, "rc": 1, "scrub": SCRUB.replace("failed 0", "failed 6")}, "1 POOL BAD the scrub"),
     ("a broken block", {"scrub": SCRUB.replace("failed 0", "failed 1")}, "1 POOL BAD the scrub"), ("a block that was repaired", {"scrub": SCRUB.replace("repaired 0", "repaired 1")}, "1 POOL BAD the scrub"),
+    ("a map that had nodes free that are in use", {"scrub": SCRUB.replace("restored 0", "restored 10")}, "1 POOL BAD the scrub"), ("a scrub that says nothing of the map", {"scrub": SCRUB.replace(" restored 0", "")}, "1 POOL BAD the scrub"), ("a commit was under way", {"scrub": SCRUB.replace("maps 2", "maps 1")}, "0 POOL GOOD"), ("no map is whole", {"scrub": SCRUB.replace("maps 2", "maps 0")}, "1 POOL BAD the scrub"),
     ("a scrub that says that it failed", {"rc": 1}, "1 POOL BAD the scrub"), ("a scrub that does not end", {"endless": 1}, "1 POOL BAD the scrub does not end"), ("a scrub that does not build", {"no build": 1}, "1 POOL BAD the scrub does not build"),
     ("a folder that does not list", {"world": {b"/home": "corrupt metadata"}}, "1 POOL BAD 1 files or folders do not read: /home: stratum-fs: corrupt metadata"),
     ("the root does not list", {"world": {b"/": "corrupt metadata"}}, "1 POOL BAD 1 files or folders do not read: /: "),
@@ -96,7 +97,7 @@ CASES = [
 ]
 FAULTS = [
     ('ask("ls", "-0", folder)', 'ask("ls", folder)'), ("broken.append((folder, listed)); continue", "continue"), ("if got.returncode: broken", "if 0: broken"), ("if broken: bad(", "if 0: bad("), ("if not files: bad(", "if 0: bad("),
-    ("left.append(path)", "pass"), ("x[2:]) for x", "x[2:].split()[-1]) for x"), ('elif kind == b"-":', "else:"), ("if r.returncode or not found", "if not found"), ("if r.returncode or not found", "if r.returncode"), ("failed 0 repaired 0", r"failed \d+ repaired 0"), ("repaired 0 unrepairable", r"repaired \d+ unrepairable"),
+    ("left.append(path)", "pass"), ("x[2:]) for x", "x[2:].split()[-1]) for x"), ('elif kind == b"-":', "else:"), ("if r.returncode or not found", "if not found"), ("if r.returncode or not found", "if r.returncode"), ("failed 0 repaired 0", r"failed \d+ repaired 0"), ("repaired 0 unrepairable", r"repaired \d+ unrepairable"), (r"restored 0$", r"restored \d+$"), (r" restored 0$", ""), ("maps [12]", "maps 2"), ("maps [12]", "maps [012]"),
     ("if built.returncode: bad", "if 0: bad"), ("if control: full +=", "if 0: full +="), ("(block * BLOCK + 100)", "(100)"), ("for block in spoilt: to", "for block in full[:8]: f = to = card.open('r+b'); to"), ("base, size = first * 512, count * 512", "base, size = first * 512 + 4096, count * 512"),
     ('!= 0x39 or', '== 0 or'), ("to.seek(start - base)", "to.seek(start)"), ('"bin/system.key"', '"bin/cat"'), ("            server.terminate()\n", "            pass\n"), ("server.poll() is not None or ", ""),
 ]
