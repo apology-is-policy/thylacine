@@ -21,7 +21,8 @@ inline bool planted(int number)
 W,T,TH,A,S='Window.cpp','Tab.cpp','Tab.h','Address.cpp','TileScreen.cpp'; M='Menu.cpp'; N='Finder.cpp'; D='Downloads.cpp'; C='Chooser.cpp'; SH='Sheet.cpp'; SHH='Sheet.h'; DH='Downloads.h'
 U='Source/WebKit/UIProcess/'; P=U+'WebPageProxy.cpp'; WH='Window.h'; CB='Clipboard.cpp'; PC='Source/WebKit/UIProcess/thylacine/PageClipboard.cpp'; WD='Source/WebKit/UIProcess/API/C/thylacine/WKDownloadThylacine.cpp'; EC='Source/WebCore/editing/EditorCommand.cpp'; K='Source/WebKit/UIProcess/API/C/thylacine/WKPageKeyThylacine.cpp'
 # The further places of a fault that has more than one. 0 is always there, and no fault: a page's process is born with an empty environment, so it is told the number in the words that it gets.
-TELL=[(402,'','',D,'            && locked.st_mtime < cutoff && locked.st_uid','            && (planted(402) || locked.st_mtime < cutoff) && locked.st_uid'),
+TELL=[(407,'','','Source/WebKit/Shared/AuxiliaryProcessMain.h','        WTF::terminateProcess(EXIT_SUCCESS);\n#else\n        return EXIT_SUCCESS;\n#endif\n','        if (!planted(407)) // seen by helperexit.sh, not by windowtest.sh\n            WTF::terminateProcess(EXIT_SUCCESS);\n        return EXIT_SUCCESS;\n#else\n        return EXIT_SUCCESS;\n#endif\n'),
+ (402,'','',D,'            && locked.st_mtime < cutoff && locked.st_uid','            && (planted(402) || locked.st_mtime < cutoff) && locked.st_uid'),
  (334,'','',W,'        if (m_menu->rect().isEmpty())\n            closeMenu();\n','        if (m_menu->rect().isEmpty() && !planted(334))\n            closeMenu();\n'),
  (32,'','',T,'        if (!opened)\n            return nullptr;\n','        if (!opened)\n            return nullptr;\n        if (planted(32))\n            plantedMaker = adoptWK(WKPageCopyOriginOfPage(tab.page()));\n'),
  (32,'','',T,'    setMaker(','    if (plantedMaker)\n        setMaker(WKRetainPtr { plantedMaker }, true);\n    else\n        setMaker('),
