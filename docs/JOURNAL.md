@@ -413,6 +413,14 @@ one interrupt for several CPUs costs the round trips nothing that two runs would
 as they are now: every clean one holds, and every one with a fault planted violates what its first lines
 say. The whole of it has not booted on the Mac yet, nor on a board.
 
+**What eight CPUs on four cores found.** With this section in it the suite had not run in such a guest
+before, and one start of three was red: a CPU that comes late took its sleeper back from the peer that was just being woken for it.
+A log of a few hundred rounds showed two things. When the timer ends a sleep, KVM delivers its interrupt once
+more right behind the look at the deadlines. That tick was "the next look", and ended what the CPU had just
+found out about itself: in production too, at every such wake. It holds for 0.9 ms now. And the idle loop
+decided how it would sleep before it let other threads run. That matters to the tests alone, which switch
+the scheduler to production and back; it decides behind them now.
+
 **What the first build on the Mac found.** It stopped at the check of the kernel's stack, which adds up the
 deepest chain of calls with an interrupt on top and wants 3 KiB of the 16 left. Main 51b16cfe6 alone is at
 that limit to the byte (13,312); with this section it is 13,520, for the end of a wake has one function

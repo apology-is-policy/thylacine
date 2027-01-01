@@ -1690,7 +1690,7 @@ void test_sched_no_sleeper_goes_to_a_cpu_that_is_late(void) {
         (void)sched_sender_for_test(ld_unserved);
         sched_set_notify_enabled(true);
         spin_preempt_dec();             // with a lock held it would call nobody before the end
-        sched_look_at_deadlines_for_test(t[n - 1u]->sleep_deadline + timer_ns_to_counter(SCHED_LATE_NS) + 1u);
+        (void)sched_look_at_deadlines_for_test(t[n - 1u]->sleep_deadline + timer_ns_to_counter(SCHED_LATE_NS) + 1u, false);
         spin_preempt_inc();
         sched_set_notify_enabled(false);
         (void)sched_sender_for_test(NULL);
@@ -1757,6 +1757,26 @@ void test_sched_a_cpu_whose_deadline_was_served_came_late(void) {
     TEST_EXPECT_EQ(rounds, LS_ROUNDS, "premise: CPU 1 gave the sleeper to another CPU than its own");
     TEST_EXPECT_EQ(away, rounds, "premise: CPU 1 gave the sleeper to an idle peer, and cpu0 took it in the end");
     TEST_EXPECT_EQ(soon, 0u, "a CPU takes a sleeper back that another one had to wake for it");
+}
+
+// scheduler.a_second_look_at_once_leaves_a_cpu_late -- at the end of a sleep this CPU finds that it
+// was called long before. The tick that was pending meanwhile looks again right behind it, in time.
+void test_sched_a_second_look_at_once_leaves_a_cpu_late(void) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    bool late = false, again = false, at_once = false;
+    u64 from = 0;
+    for (int i = 0; i < 20 && !at_once; i++) {      // a host may stop this CPU in between
+        from = timer_now_ns();
+        late = sched_look_at_deadlines_for_test(timer_get_counter(), true);
+        again = sched_look_at_deadlines_for_test(timer_get_counter(), false);
+        at_once = timer_now_ns() - from < SCHED_CALL_NS;
+    }
+    while (timer_now_ns() - from < 2u * SCHED_CALL_NS) { }
+    const bool after = sched_look_at_deadlines_for_test(timer_get_counter(), false);
+    spin_unlock_irqrestore(NULL, s);
+    TEST_ASSERT(late && at_once, "premise: a CPU that was called long ago counts as late, and looks again at once");
+    TEST_ASSERT(again, "a CPU that came late forgets it at the tick that was pending");
+    TEST_ASSERT(!after, "a CPU that came late once counts as late for good");
 }
 
 // What a CPU holds when it calls another. The waiter is pinned to CPU 1, which has no tick in the

@@ -168,11 +168,13 @@ struct CpuSched {
     // last sleep.
     u64            ran;
 
-    // By its last look at the deadlines this CPU had come late: one of its own was long past,
-    // or it was called a while before it came (timerwait_tick). Until the next look it gives
-    // away what it wakes, and takes nothing from a CPU that was called just now. Written by
-    // this CPU alone, with IRQs masked.
+    // A look at the deadlines found that this CPU had come late: one of its own was long past,
+    // or it was called a while before it came (timerwait_tick). It gives away what it wakes
+    // then, and takes nothing from a CPU that was called just now, until a look finds it in time
+    // that comes SCHED_CALL_NS later or more: for so long the other may be on its way. Written
+    // by this CPU alone, with IRQs masked. `late_at`: when the last such look was.
     bool           came_late;
+    u64            late_at;
 };
 
 static struct CpuSched g_cpu_sched[DTB_MAX_CPUS];
@@ -3131,9 +3133,19 @@ static void serve_late_peers(u32 late, u64 now) {
 // First whether it comes late itself: what it wakes now goes by that (cpu_rests). Then which
 // others are late, all of them, so that no sleeper goes to one that is. Then the wakes, and the
 // interrupts last: a host may stop this CPU at the first.
+//
+// A sleep that its one-shot ended has a second look right behind this one: the interrupt was
+// pending, and a hypervisor delivers it though the timer has been armed anew. That says nothing
+// about how this CPU came.
 static void timerwait_tick(unsigned self, u64 now, bool overslept) {
     spin_preempt_inc();
-    g_cpu_sched[self].came_late = overslept || long_past(&g_timer_base[self], now);
+    struct CpuSched *cs = &g_cpu_sched[self];
+    if (overslept || long_past(&g_timer_base[self], now)) {
+        cs->came_late = true;
+        cs->late_at   = timer_now_ns();
+    } else if (cs->came_late && timer_now_ns() - cs->late_at >= SCHED_CALL_NS) {
+        cs->came_late = false;
+    }
     u32 late = g_sched_notify_enabled ? note_late_peers(self, now) : 0;
     timer_base_expire(&g_timer_base[self], now, true);
     serve_late_peers(late, now);
@@ -3149,10 +3161,13 @@ void sched_serve_late_for_test(u64 now) {
     spin_unlock_irqrestore(NULL, s);
 }
 
-void sched_look_at_deadlines_for_test(u64 now) {
+bool sched_look_at_deadlines_for_test(u64 now, bool overslept) {
     irq_state_t s = spin_lock_irqsave(NULL);
-    timerwait_tick(smp_cpu_idx_self(), now, false);
+    unsigned self = smp_cpu_idx_self();
+    timerwait_tick(self, now, overslept);
+    bool late = g_cpu_sched[self].came_late;
     spin_unlock_irqrestore(NULL, s);
+    return late;
 }
 #endif
 
@@ -3222,29 +3237,6 @@ bool sched_test_tick_armed(unsigned cpu) {
 #endif // KERNEL_TESTS
 
 void sched_idle_park(bool tickless) {
-    // Production-gate tickless on cpu0 (TI-4b): cpu0's bootcpu_idle_main always
-    // passes tickless=true, but during the in-kernel test phase the work-steal /
-    // cross-CPU-handoff re-poll the 1 kHz tick provided is load-bearing
-    // (g_sched_notify_enabled is OFF -> no wake IPIs, so a cross-CPU test handoff
-    // relies on cpu0's idle re-poll). Going tickless there stalled every handoff
-    // to the backstop (the test-phase half of the TI-3 regression). The
-    // secondaries already gate on timer_armed; this extends the same "only
-    // tickless in production" discipline to cpu0 -- so the test phase is
-    // byte-identical to the pre-tickless periodic idle (modulo the #363
-    // park-guard below, which runs in all modes: dormant on pre-preempt
-    // secondaries, and on cpu0 it only ACCELERATES requeued-work service
-    // from <=1ms to immediate).
-#ifdef THYLACINE_NO_TICKLESS
-    // TI-4e tickful-baseline capture (tools/build.sh --no-tickless): force the
-    // old 1 kHz-always idle so the periodic tick stays the work-steal re-poll.
-    // The redesign's cpubench numbers are measured against this gold standard
-    // (the fast scheduler that predates the #299 tickless trade). Production
-    // builds never define this -- the code below is then byte-identical.
-    bool go_tickless = false;
-    (void)tickless;
-#else
-    bool go_tickless = tickless && g_sched_notify_enabled;
-#endif
     irq_state_t s = spin_lock_irqsave(NULL);
     struct CpuSched *cs = this_cpu_sched();   // idle is cpu_pinned; stable
     sched_set_idle_in_wfi(true);
@@ -3295,6 +3287,30 @@ void sched_idle_park(bool tickless) {
         sched();
         if (__atomic_load_n(&cs->nctxt, __ATOMIC_RELAXED) == nctxt0) break;
     }
+    // Production-gate tickless on cpu0 (TI-4b): cpu0's bootcpu_idle_main always
+    // passes tickless=true, but during the in-kernel test phase the work-steal /
+    // cross-CPU-handoff re-poll the 1 kHz tick provided is load-bearing
+    // (g_sched_notify_enabled is OFF -> no wake IPIs, so a cross-CPU test handoff
+    // relies on cpu0's idle re-poll). Going tickless there stalled every handoff
+    // to the backstop (the test-phase half of the TI-3 regression). The
+    // secondaries already gate on timer_armed; this extends the same "only
+    // tickless in production" discipline to cpu0 -- so the test phase is
+    // byte-identical to the pre-tickless periodic idle (modulo the #363
+    // park-guard above, which runs in all modes: dormant on pre-preempt
+    // secondaries, and on cpu0 it only ACCELERATES requeued-work service
+    // from <=1ms to immediate).
+    // Asked here and not ahead of the loop: threads have run in there, and the test phase may be over.
+#ifdef THYLACINE_NO_TICKLESS
+    // TI-4e tickful-baseline capture (tools/build.sh --no-tickless): force the
+    // old 1 kHz-always idle so the periodic tick stays the work-steal re-poll.
+    // The redesign's cpubench numbers are measured against this gold standard
+    // (the fast scheduler that predates the #299 tickless trade). Production
+    // builds never define this -- the code below is then byte-identical.
+    bool go_tickless = false;
+    (void)tickless;
+#else
+    bool go_tickless = tickless && g_sched_notify_enabled;
+#endif
     // TI-4d work-conservation sample: we are committed to parking THIS CPU.
     // Our OWN non-idle tree is empty, so a positive sched_has_runnable_work()
     // here is a PEER's queued backlog this CPU is about to sleep through: in

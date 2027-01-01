@@ -429,7 +429,9 @@ void sched_help_late_peers_for_test(u64 now, unsigned held);  // and do; `held`'
 // True if it was another.
 bool sched_sender_for_test(bool (*send)(u32 cpus, u32 sgi_intid));
 void sched_serve_late_for_test(u64 now);  // what a CPU that is awake does for the others' deadlines at that counter value
-void sched_look_at_deadlines_for_test(u64 now);  // and for all of them, its own too
+// And for all of them, its own too, at a tick or behind a sleep that it may have `overslept`. True
+// if it counts as late then.
+bool sched_look_at_deadlines_for_test(u64 now, bool overslept);
 void sched_hold_queue_for_test(unsigned cpu, bool hold);  // its run lock, taken and let go; IRQs masked
 bool sched_parked_for_test(unsigned cpu);  // its idle sleeps, or is about to and looks at nothing more
 void sched_say_idle_for_test(unsigned cpu, bool idle);  // it counts as idle, or not, until its next switch

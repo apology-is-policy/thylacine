@@ -1463,6 +1463,8 @@ struct test_case g_tests[] = {
                                        test_sched_no_sleeper_goes_to_a_cpu_that_is_late, false, NULL },
     { "scheduler.a_cpu_whose_deadline_was_served_came_late",
                                        test_sched_a_cpu_whose_deadline_was_served_came_late, false, NULL },
+    { "scheduler.a_second_look_at_once_leaves_a_cpu_late",
+                                       test_sched_a_second_look_at_once_leaves_a_cpu_late, false, NULL },
     { "scheduler.a_waker_stopped_at_its_call_holds_up_nobody",
                                        test_sched_a_waker_stopped_at_its_call_holds_up_nobody, false, NULL },
     { "scheduler.a_handler_calls_under_an_interrupted_lock",

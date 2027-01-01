@@ -9,7 +9,7 @@ guarded-by: [inv-i21, inv-i18, inv-i8, inv-i9, inv-i48]
 validated-by: [spec-sched-alpha, spec-sched-oncpu, spec-sched-tickless, spec-sched-rebalance, spec-sched-deaf, spec-sched-call, spec-sched-ctxsw, spec-thread-reap, gate-smp]
 locks: [lock-runq]
 created: 2026-08-01
-updated: 2026-12-31
+updated: 2027-01-01
 ---
 ## Purpose
 
@@ -321,7 +321,9 @@ A CPU that comes late itself gives away what it wakes. `came_late` is set at the
 `SCHED_LATE_NS` past, or, at the end of a sleep, by a call that old. The second is how it knows of a
 deadline that another CPU has served meanwhile; without it, it took that sleeper back from the peer
 that was just being woken for it (`scheduler.a_cpu_whose_deadline_was_served_came_late`). It
-holds until the next look at the deadlines: `cpu_rests` is false meanwhile, so the woken
+holds until a look that finds the CPU in time `SCHED_CALL_NS` later or more (`late_at`), and not until the
+next: behind a sleep that its one-shot ended KVM still delivers the timer's interrupt, 1 us after the look
+(S29-849; `scheduler.a_second_look_at_once_leaves_a_cpu_late`). `cpu_rests` is false meanwhile, so the woken
 thread goes to an idle peer, and `try_steal` passes over a peer that was called just now. It does
 not ask for that one's mark: one that has come and not looked yet has none
 (`scheduler.a_late_cpu_takes_nothing_back`). With more sleepers than idle peers the rest go to one
