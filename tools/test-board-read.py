@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """The first program of a machine that only reads its card (usr/board-read), over made up cards and one of tools/board-read-card.py.
+The one that writes as well has tools/test-board-write.py.
 
 The crate's own tests are the program here. --mutants plants faults in copies of the source, and each has to turn a
 test red. docs/BOARD-STORAGE-DESIGN.md section 11.
@@ -48,14 +49,14 @@ FAULTS = dict(
     a_warden_that_runs_is_taken_for_gone=("            return Left::Watched;\n", "            break;\n"),
     the_others_get_what_is_left=("    for _ in 0..OUTLIVING {\n", "    for _ in pauses..OUTLIVING {\n"),
     any_end_counts=("Seen::Ended(0) => {", "Seen::Ended(_) => {"),
-    does_not_wait_for_the_end=("until.next(w, ENDING));\n", "until.next(w, ENDING));\n    if true { return Some(bytes); }\n"),
+    does_not_wait_for_the_end=("until.next(w, ENDING));\n", "until.next(w, ENDING));\n    if true { return Some(found); }\n"),
     does_not_close=("    w.close();\n", ""),
-    closes_only_a_good_one=("    w.close();\n    let bytes = read?;", "    let bytes = read?;\n    w.close();"),
+    closes_only_a_good_one=("    w.close();\n    let found = read?;", "    let found = read?;\n    w.close();"),
     any_line_will_do=("&& said[..n] == wanted[..n]", ""),
     a_long_line=("n <= wanted.len() && ", "n <= 16 && "),
-    a_cut_line=("Heard::End if wanted.is_empty() => true", "Heard::End if wanted.len() < 8 => true"),
+    a_cut_line=("Heard::End if wanted.is_empty() && end => true", "Heard::End if wanted.len() < 8 && end => true"),
     no_end_of_the_line=("Heard::Nothing => false,", "Heard::Nothing if wanted.is_empty() => true,\n            Heard::Nothing => false,"),
-    a_dead_warden=("            _ => void!(w, \"the Warden has ended before the card was read.\"),", "            _ if over => return Some(()),\n            _ => void!(w, \"the Warden has ended before the card was read.\"),"),
+    a_dead_warden=("            _ => void!(w, \"{}\", word.gone),", "            _ if over => return Some(()),\n            _ => void!(w, \"{}\", word.gone),"),
     writes_are_fine=("if e != READ_ONLY", "if e == 0"),
     writes_are_not_tried=("if e != READ_ONLY", "if false"),
     any_size=("if has != Some(wanted)", "if has.is_none()"),
@@ -94,7 +95,7 @@ FAULTS = dict(
     a_late_read=("&mut room[..want]);\n                timely!(w, until.look(w));\n", "&mut room[..want]);\n"),
     nobody_vouches_while_it_reads=("                let Seen::Runs = w.look() else { void!(w, \"the Warden has ended while the card was read.\") };\n", ""),
     a_warden_that_ended_well_is_there=("let Seen::Runs = w.look() else {", "let (Seen::Runs | Seen::Ended(0)) = w.look() else {"),
-    a_late_end=("                timely!(w, until.look(w));\n                return Some(bytes);", "                return Some(bytes);"),
+    a_late_end=("                timely!(w, until.look(w));\n                return Some(found);", "                return Some(found);"),
     no_time_to_end=("pub const ENDING: u64 = 60 * SECOND;", "pub const ENDING: u64 = 10 * SECOND;"),
     any_number=("digits.bytes().all(|b| b.is_ascii_digit()) && ", ""),
     any_salt=("salt.len() == 16 && ", ""),
@@ -115,7 +116,7 @@ def tests(src: pathlib.Path, exe: pathlib.Path, cards: pathlib.Path) -> tuple[in
     """Compiles the crate with its tests and runs them. How many passed, or -1, and what was red."""
     rustc("--test", str(src / "lib.rs"), "-o", str(exe))
     try:
-        ran = subprocess.run(["/bin/sh", "-c", 'ulimit -t 20; exec "$0" --include-ignored --test-threads=2', str(exe)], text=True, capture_output=True, timeout=hostc.PATIENCE,
+        ran = subprocess.run(["/bin/sh", "-c", 'ulimit -t 20; exec "$0" --include-ignored --skip write:: --test-threads=2', str(exe)], text=True, capture_output=True, timeout=hostc.PATIENCE,
                              env={**os.environ, "BOARD_READ": str(cards)})
     except subprocess.TimeoutExpired:
         return -1, "it does not end"
