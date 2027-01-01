@@ -3574,8 +3574,8 @@ s64 sys_attach_9p_srv_for_proc(struct Proc *p, u64 srv_fd_raw,
 // REMOVES the entries unreachable from the new root (the shed), each releasing
 // what unmount releases.
 
-// The new root of SYS_CHROOT / SYS_PIVOT_ROOT: ref-held, RIGHT_READ, and a
-// DIRECTORY. One home for the gate because the two handlers are the two places
+// The new root of SYS_CHROOT / SYS_PIVOT_ROOT: ref-held, RIGHT_READ, a DIRECTORY,
+// and not an opened one. One home for the gate because the two handlers are the two places
 // a handle becomes root_spoor, and pivot lacked it until audit r1 F3 of the
 // shed: a non-directory root wedges every later resolution at its first
 // component, and since the shed it also strips the mount table for good (the
@@ -3585,16 +3585,33 @@ static struct Spoor *sys_lookup_root_source(struct Proc *p, u64 fd_raw) {
     struct Spoor *source = sys_lookup_spoor(p, sys_hidx_arg(fd_raw), RIGHT_READ);
     if (!source)                                     return NULL;
     if (!(source->qid.type & QTDIR))                 { spoor_clunk(source); return NULL; }
-    return source;
+    // A lookup walks from the root itself, and a 9P server lets nobody walk from an
+    // open file: every name would be refused after a call that answered 0. (A mount's
+    // source may be an open one: each crossing walks from a copy.)
+    if (!(spoor_flag_get(source) & COPEN))           return source;
+    int why = 0;
+    struct Spoor *root = stalk_unopened(source, &why);
+    spoor_clunk(source);
+    return root;
+}
+
+// SYS_CHROOT's and SYS_PIVOT_ROOT's body.
+VISIBLE_IF_KERNEL_TESTS
+int sys_new_root_for_proc(struct Proc *p, u64 fd_raw, bool pivot) {
+    if (!p || !p->territory)                         return -1;
+    struct Spoor *source = sys_lookup_root_source(p, fd_raw);
+    if (!source)                                     return -1;
+    // Each takes its own ref of the root and lets go of the one it displaces; the one
+    // held here is a borrow (#844).
+    int rc = pivot ? territory_pivot_root(p->territory, source)
+                   : territory_chroot(p->territory, source);
+    spoor_clunk(source);
+    return rc == 0 ? 0 : -1;
 }
 
 static s64 sys_pivot_root_handler(u64 new_root_fd_raw) {
     struct Thread *t = current_thread();
     if (!t)                                          return -1;
-    struct Proc *p = t->proc;
-    if (!p)                                          return -1;
-    if (!p->territory)                               return -1;
-
     // RIGHT_READ on the new root: same rationale as SYS_CHROOT -- pivot
     // serves as a walk source post-pivot. RIGHT_WRITE not required:
     // pivot binds a name to a Spoor without inheriting per-handle
@@ -3602,17 +3619,7 @@ static s64 sys_pivot_root_handler(u64 new_root_fd_raw) {
     // from the freshly-cloned Spoor's Dev. Mount-style operations that
     // create new edges in the namespace need W; pivot only swaps an
     // existing R-rights name binding (R1 F10 close).
-    struct Spoor *source = sys_lookup_root_source(p, new_root_fd_raw);
-    if (!source)                                     return -1;
-
-    // territory_pivot_root handles: NULL-source rejection, no-current-root
-    // rejection (the pivot pre-condition), idempotent same-pointer, prior-root
-    // displacement via spoor_clunk, spoor_ref of the new.
-    // #844: source is REF-HELD (a borrow); territory_pivot_root takes its OWN
-    // ref for the root_spoor, so release the borrow after.
-    int rc = territory_pivot_root(p->territory, source);
-    spoor_clunk(source);
-    return rc == 0 ? 0 : -1;
+    return sys_new_root_for_proc(t->proc, new_root_fd_raw, true);
 }
 
 // =============================================================================
@@ -6659,10 +6666,6 @@ static s64 sys_wstat_handler(u64 hraw, u64 valid_raw, u64 mode_raw,
 static s64 sys_chroot_handler(u64 spoor_fd_raw) {
     struct Thread *t = current_thread();
     if (!t)                                          return -1;
-    struct Proc *p = t->proc;
-    if (!p)                                          return -1;
-    if (!p->territory)                               return -1;
-
     // RIGHT_READ on the source: a chroot target's only purpose is to
     // serve as a walk source for SYS_WALK_OPEN(FROM_ROOT, ...). Without
     // READ the pivot is structurally inert (you cannot walk from it).
@@ -6678,17 +6681,7 @@ static s64 sys_chroot_handler(u64 spoor_fd_raw) {
     // Pre-existing -- t_chroot of an O_PATH handle on a FILE did this before
     // D-1 too -- but D-1 shipped File::open_link, a documented API whose whole
     // job is to hand back a non-directory, so the shape is now easy to reach.
-    struct Spoor *source = sys_lookup_root_source(p, spoor_fd_raw);
-    if (!source)                                     return -1;
-
-    // territory_chroot handles: idempotent same-pointer (returns 0 without ref
-    // bump), prior-root displacement (spoor_clunk the old), spoor_ref of the
-    // new source. #844: source is REF-HELD (a borrow); territory_chroot takes
-    // its own ref, so release the borrow after (also covers the idempotent
-    // same-pointer path, where chroot took no new ref).
-    int rc = territory_chroot(p->territory, source);
-    spoor_clunk(source);
-    return rc == 0 ? 0 : -1;
+    return sys_new_root_for_proc(t->proc, spoor_fd_raw, false);
 }
 
 // SYS_SET_TID_ADDRESS — record the clear-child-tid address on the calling

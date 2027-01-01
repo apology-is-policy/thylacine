@@ -5154,6 +5154,25 @@ static const char *loom_native_reconnects(struct Loom *l,struct Proc *creator,
     return NULL;
 }
 
+// Holds an executor that has seen its ring open until the ring's last reference is gone. With
+// `dropper`, holds that thread too, between its drop and the hand-over, until a ring has retired:
+// what the executor does meanwhile comes first then. Nothing retires if it does nothing, so that
+// wait is short.
+static struct { struct Loom *l; struct Thread *dropper; bool saw_none; } last_ref;
+static void loom_last_ref_hook(struct Loom *l,u32 stage) {
+    if (stage==9 && __atomic_load_n(&last_ref.dropper,__ATOMIC_ACQUIRE)==current_thread()) {
+        __atomic_store_n(&last_ref.dropper,NULL,__ATOMIC_RELEASE);
+        const u64 retired=loom_private_retired();
+        struct test_limit end=test_limit(200000000ull);
+        while (loom_private_retired()==retired && test_limit_left(&end)) sched();
+    }
+    if (stage!=8 || !__atomic_compare_exchange_n(&last_ref.l,&l,NULL,false,
+                                                __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return;
+    struct test_limit end=test_limit(TEST_YIELD_BUDGET_NS);
+    while (__atomic_load_n(&l->refcount,__ATOMIC_ACQUIRE)>0 && test_limit_left(&end)) sched();
+    __atomic_store_n(&last_ref.saw_none,__atomic_load_n(&l->refcount,__ATOMIC_ACQUIRE)<=0,__ATOMIC_RELEASE);
+}
+
 static const char *loom_protocol_fixture(u32 kind) {
     const char *error = NULL;
     struct Proc *p = test_proc_make(), *poster = test_proc_make();
@@ -5227,6 +5246,30 @@ static const char *loom_protocol_fixture(u32 kind) {
         loom_unref(l);l=NULL;
         PO(lp_wait(goal) && p->loom_sqpoll_count==0 && p->as->page_count==base && !p->as->private_rings,
            "zero-reference retirer wakes joins and refunds the live private worker");
+        goto done;
+    }
+    if (kind==104 || kind==105) {
+        // Its visit must not hand the ring to the retirer as well, neither behind the last holder's
+        // hand-over nor before it (105). The second of two is a read of freed memory there, so what
+        // follows is another ring's whole life through that thread.
+        last_ref.saw_none=false;
+        __atomic_store_n(&last_ref.dropper,kind==105?current_thread():NULL,__ATOMIC_RELEASE);
+        __atomic_store_n(&last_ref.l,l,__ATOMIC_RELEASE);
+        loom_private_close_hook_for_test(loom_last_ref_hook);
+        int started=loom_private_start_executor(l,p);
+        struct test_limit until=test_limit(TEST_YIELD_BUDGET_NS);
+        while (!started && __atomic_load_n(&last_ref.l,__ATOMIC_ACQUIRE) && test_limit_left(&until)) sched();
+        loom_unref(l);l=NULL;
+        bool gone=lp_wait(goal);
+        loom_private_close_hook_for_test(NULL);
+        PO(!started && __atomic_load_n(&last_ref.saw_none,__ATOMIC_ACQUIRE),"the executor was held at its look until no reference was left");
+        PO(gone && p->loom_sqpoll_count==0 && p->as->page_count==base && !p->as->private_rings,
+           "the ring goes when its executor has");
+        struct Loom *next=loom_create_private(p,2,2,true);
+        PO(next,"another private ring");
+        ++goal;loom_unref(next);
+        PO(lp_wait(goal) && loom_private_retired()==goal && p->as->page_count==base,
+           "each ring retires once");
         goto done;
     }
     if (kind==102 || kind==103) {
@@ -5429,6 +5472,13 @@ void test_loom_private_frontend(void) {
     const char *error=loom_protocol_fixture(15);
     if(!error)error=loom_protocol_fixture(16);
     TEST_ASSERT(!error,error);
+}
+
+void test_loom_private_last_ref_before_a_visit(void) {
+    for (u32 kind=104;kind<=105;++kind) {
+        const char *error=loom_protocol_fixture(kind);
+        TEST_ASSERT(!error,error);
+    }
 }
 
 void test_loom_private_native_operations(void) {
