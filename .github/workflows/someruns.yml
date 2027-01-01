@@ -1,0 +1,42 @@
+# THROWAWAY: not to land.
+name: someruns
+on:
+  push:
+    branches: ['try/stuck2']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  some:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .t
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-program
+          run-id: 53073814007
+          github-token: ${{ github.token }}
+          path: prog
+      - name: what it needs
+        run: |
+          sudo sysctl -q kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update -qq && sudo apt-get install -y -qq libgles2 libegl1 libharfbuzz-icu0 libssl-dev zlib1g-dev fonts-dejavu-core fonts-liberation > "$RUNNER_TEMP/apt" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt"; exit 1; }
+          cd "$RUNNER_TEMP"; curl -sSfLO https://curl.se/download/curl-8.24.0.tar.xz; echo "fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174  curl-8.24.0.tar.xz" | sha256sum -c; tar xf curl-8.24.0.tar.xz
+          { cmake -S curl-8.24.0 -B b -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBUILD_CURL_EXE=OFF -DBUILD_TESTING=OFF -DBUILD_LIBCURL_DOCS=OFF -DBUILD_MISC_DOCS=OFF -DENABLE_CURL_MANUAL=OFF -DCURL_USE_OPENSSL=ON -DHTTP_ONLY=ON -DUSE_NGHTTP2=OFF -DUSE_LIBIDN2=OFF -DCURL_USE_LIBPSL=OFF -DCURL_USE_LIBSSH2=OFF -DCURL_BROTLI=OFF -DCURL_ZSTD=OFF -DCURL_LIBCURL_VERSIONED_SYMBOLS=ON -DCURL_LIBCURL_VERSIONED_SYMBOLS_PREFIX=OPENSSL_ && cmake --build b -j4; } > curl.out 2>&1 || { tail -n 20 curl.out; exit 1; }
+          echo "BOOSTY_CURL=$(realpath b/lib/libcurl.so.4)" >> "$GITHUB_ENV"; cd "$GITHUB_WORKSPACE"
+          for d in prog planted; do [ -s $d/boosty.zst ] || continue; zstd -q -d $d/boosty.zst -o $d/boosty; chmod +x $d/boosty; ln -s boosty $d/pagepaint; cp -r .t/* $d/; ldd $d/boosty | grep 'not found' && exit 1; done; true
+      - name: some
+        run: |
+          cd prog; for n in 1 2 3; do s=$(date +%s); ONLY="sockets-stuck loads-one-asks loads-one-workers" bash windowtest.sh "$PWD/boosty" "$PWD/pagepaint" d-$n > o-$n 2>&1 || true; echo "SOME try $n: $(grep -c '^WINDOW ok' o-$n) ok, $(grep -c '^WINDOW RED' o-$n) red, $(( $(date +%s) - s ))s, $(grep '^secure lines' o-$n)"; done
+          for t in sockets-stuck loads-one-asks loads-one-workers; do tail -n 9 d-1/$t.err | cut -c1-200 | sed "s/^/SAYS $t: /"; done
+          for t in sockets-stuck loads-one-asks loads-one-workers; do echo "SOME $t: $(grep -lE "^WINDOW ok $t( |:|\$)" o-? | wc -l) ok, $(grep -lE "^WINDOW RED $t( |:|\$)" o-? | wc -l) red"; done
+          grep -hA4 '^WINDOW RED' o-? | cut -c1-300 | head -n 80
+      - name: some planted
+        if: always()
+        run: |
+          [ -d planted ] || exit 0; cd planted; export FORGED=1; one() { BOOSTY_PLANTED=${1%%:*} ONLY=${1#*:} bash windowtest.sh "$PWD/boosty" "$PWD/pagepaint" "d-$1" > "o-$1" 2>&1 || true; }; export -f one
+          printf '%s\n'  | xargs -P 4 -I{} bash -c 'one {}'
+          for f in ; do if grep -qE "^WINDOW RED ${f#*:}( |:|\$)" "o-$f"; then echo "FAULT seen $f: $(grep -hE 'waited|wrong:' "o-$f" | head -n 1 | cut -c1-200) / $(grep -A3 '^WINDOW RED' "o-$f" | tr '\n' ';' | cut -c1-200)"; else echo "FAULT BLIND $f"; fi; done
