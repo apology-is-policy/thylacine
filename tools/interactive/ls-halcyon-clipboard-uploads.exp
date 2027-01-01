@@ -19,6 +19,11 @@
 #     they were put, typed and run while both tiles go on uploading.
 #   - A copy of more than 100,000 bytes out of the tile's own history, by Space y.
 #   - No image refused, and no upload that waits for the clipboard: both tiles go on.
+#   - The pointer and the keys answered beside them: ten times onto a divider and off it, which
+#     the compositor says, and a drag over text and back to typing, which the session says. The
+#     times go into the transcript as an `LS-CI RECORD:` line, and one of a second is a failure.
+#     Each has the start of the tool in it that sends the last step, so it is the most that the
+#     guest can have taken.
 set ::env(THYLACINE_ACCEL) [expr {[info exists ::env(LS_CI_GFX_ACCEL)] ? $::env(LS_CI_GFX_ACCEL) : "hvf"}]
 set ::env(THYLACINE_GPU_RES) 1280x800
 set ::env(THYLACINE_SCALE) 100
@@ -87,9 +92,24 @@ proc until {re what {seconds 60}} {
 proc new_tile {what} {
     key "meta_l+h"
     regexp {leaf=([0-9]+)} [until {halcyond: session tile leaf=[0-9]+ spawned pid=[0-9]+[^\r\n]*/bin/ut} $what] -> leaf
+    set header "halcyond: chrome \[0-9\]+ for pane $leaf at (\[0-9\]+),(\[0-9\]+) (\[0-9\]+)x\[0-9\]+\[\r\n\]"
+    set ::place($leaf) [lrange [regexp -inline $header [until $header "$what: its header"]] 1 3]
     settle 3
     return $leaf
 }
+# Send the pointer's steps, or a chord, and add to `kind` how long it took from the start of
+# the tool that sends the last of them until the guest said what came of it.
+array set times {}
+proc answered {kind how steps re what} {
+    global times
+    foreach step [lrange $steps 0 end-1] { inject $how $step }
+    set start [clock milliseconds]
+    inject $how [lindex $steps end]
+    until $re $what 10
+    lappend times($kind) [expr {[clock milliseconds] - $start}]
+}
+# The tablet's axes count 0 to 32767 over the display.
+proc spot {x y} { return "abs [expr {$x * 32767 / 1280}] [expr {$y * 32767 / 800}]" }
 
 lc_boot
 if {![info exists ::env(THYLACINE_INTERACTION_QUALIFICATION)] || $::env(THYLACINE_INTERACTION_QUALIFICATION) ne "1"} {
@@ -157,6 +177,27 @@ foreach tile {a b} {
     }
 }
 lc_pass "clipboard under uploads: ten texts put and read back while the tiles showed [array get images] pictures"
+
+lassign $place($C) x top width
+set y [expr {$top + 112}]
+array unset images
+for {set n 1} {$n <= 10} {incr n} {
+    answered hover -p [list [spot [expr {$x - 5}] 400]] {tapestryd: divider hover pane [0-9]+ track [0-9]+ at [0-9]+,[0-9]+[\r\n]} "the pointer on the divider, round $n"
+    answered hover -p [list [spot [expr {$x + 12}] $y]] {tapestryd: divider hover left at [0-9]+,[0-9]+[\r\n]} "the pointer off the divider, round $n"
+    answered drag -p [list "btn left down" [spot [expr {$x + $width - 40}] $y] "btn left up"] "halcyond: session tile leaf=$C selected row \[^\r\n\]+\[\r\n\]" "a drag over text, round $n"
+    answered keys -k [list "esc i"] "halcyond: session tile leaf=$C insert mode" "back to typing, round $n"
+}
+foreach kind {hover drag keys} {
+    set all [lsort -integer $times($kind)]
+    send_user "\nLS-CI RECORD: beside two uploads, $kind: median [lindex $all [expr {[llength $all] / 2}]] ms, longest [lindex $all end] ms of [llength $all]\n"
+    if {[lindex $all end] >= 1000} { lc_fail "beside two uploads $kind was answered after [lindex $all end] ms" }
+}
+foreach tile {a b} {
+    if {![info exists images($tile)] || $images($tile) < 5} {
+        lc_fail "tile $tile showed too few pictures beside the pointer for this to say anything: [array get images]"
+    }
+}
+lc_pass "clipboard under uploads: the pointer and the keys answered in time while the tiles showed [array get images] pictures"
 
 type "seq 1 20000; kaua-term-probe --paste-flow mark seq-ended\n"
 until "paste-flow: seq-ended PASS" "seq ends" 120

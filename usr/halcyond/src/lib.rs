@@ -59,6 +59,7 @@ pub mod paneroute;
 pub mod raster;
 pub mod session_init;
 pub mod spare;
+pub mod aside;
 pub mod servicewire;
 pub mod servicepool;
 pub mod status;

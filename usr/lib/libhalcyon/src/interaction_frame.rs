@@ -189,6 +189,17 @@ mod tests {
             Err(ReceiveError::Wire(Error::Malformed))
         );
         assert_eq!(r.reserved_bytes(), HEADER_BYTES);
+        // It may come with a later write than the header.
+        for split in HEADER_BYTES..b.len() {
+            r.reset();
+            assert_eq!(r.push(0, &extra[..split], MAX_RECORD), Ok(false));
+            assert_eq!(
+                r.push(split as u64, &extra[split..], MAX_RECORD),
+                Err(ReceiveError::Wire(Error::Malformed)),
+                "behind {split} bytes"
+            );
+            assert!(r.complete().is_none());
+        }
         r.reset();
         assert_eq!(r.push(0, &b[..24], b.len()), Ok(false));
         assert_eq!(r.push(24, &b[24..], b.len() - 1), Err(ReceiveError::Budget));

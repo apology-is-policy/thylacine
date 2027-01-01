@@ -10,6 +10,8 @@ code:
   - tools/interactive/ls-halcyon-hidden-storage.exp
   - tools/interactive/ls-halcyon-storage-output.exp
   - usr/halcyond/src/spare.rs
+  - usr/halcyond/src/aside.rs
+  - usr/halcyond/src/ballast.rs
   - usr/halcyond/src/short.rs
   - usr/halcyond/src/hostbindings.rs
   - tools/test-host-bindings.py
@@ -316,7 +318,8 @@ restarts the compositor under such a limit: every surface of the dead one is dro
 (`session_gone`), so with room for no tile the session comes back whole and none waits. It also presses F10 while a tile waits, and
 with 24 MiB left in the machine. `ls-halcyon-footprint.exp` sets no limit: it uses the session for 30 rounds and leaves it alone for
 two minutes, and holds what the session has at rest, what it took at most and what the machine has free in the first five rounds
-against the last five. The three share `under-limit.tcl`, whose `room` leaves in the buffer all that the session says once the limit is there. On the Pi, on whole boots (2026-12-26), the first two passed; the last leg of the second,
+against the last five. At rest that is without the free room in this program's heap, which it says half a second after the trim behind a
+closed tile, in the test build alone (`heap at rest with N tiles`): a small block that lives on at the heap's end keeps the room below it (S29-842). The three share `under-limit.tcl`, whose `room` leaves in the buffer all that the session says once the limit is there. On the Pi, on whole boots (2026-12-26), the first two passed; the last leg of the second,
 F10 with 24 MiB left, needs a kernel whose pool is what is free (S29-543, corona/pool-free). All three passed there with that kernel,
 with the first's leg `placard` and the second's leg `dark`, which are red with the programs from before their cures. The third's 30 rounds left the session
 0 and 16 KiB more at rest in two runs, and what the kernel holds for it was the same to the KiB.
@@ -329,30 +332,44 @@ probes, one of which gives michael the level imperium.
 ## A refusal the session lives through (2026-12-26, S29-518)
 
 What the session leaves itself keeps its own heap going against its own pixels, and not against what others in the account
-take. So it lays a ballast at the start (`ballast::bytes_for` the display: a byte and a half a pixel, at least 2 MiB, S29-635 and S29-643; [[sub-thyla-heap]] lives on it when the kernel refuses the heap, and no surface or program of the account can have it first, S29-636; a display of another size has it laid to that)
+take. So it lays a ballast at the start (`ballast::parts_for` the display: `frame`, which is `bytes_for`, what a frame takes, a byte and a half a pixel and at least 2 MiB, S29-635 and S29-643, and `reader`, as much again and 2 MiB; [[sub-thyla-heap]] lives on it when the kernel refuses the heap, and no surface or program of the account can have it first, S29-636; a display of another size has it laid to that)
 and looks at it once a pass, behind `evict_if_full`, where nothing is borrowed. `halcyond::ballast::Ballast` is the
 state, without a clock or a system call of its own:
 
 - *Used*: the caches go, the user is told, and each tile stops growing. `Tile::stop_growing` makes the bound of the history
   what it has, at least 64 KiB, and that of the images what they have; the oldest go as new ones come, and nothing goes when
-  it begins (`Transcript::hold_max_cost`: the open block keeps its cap until its next line). No image is taken: the place
+  it begins (`Transcript::stand_still`: the open block keeps its cap until its next line). That bound is for the history alone; what a reader
+  holds beside it counts against its share, and costs it nothing here (S29-821). It is taken anew (`stand_here`) when something went for a forget or a smaller share, so
+  that does not come back while memory is short, and the blocks behind the one that was open have the cap of a history of that size (S29-822). No image is taken: the place
   service answers `ENOMEM`, in the middle of one too. It is said again in
   every pass while there is no ballast, for the tiles that came meanwhile.
 - *Asked for again* in the next pass and after 10, 20, 40 ms and so on up to two seconds, or at once when the account's level
-  falls, as soon as there is room for it (S29-647). It is *back* only with room for it twice, what is there of it included. The heap's own trims fill it too, and a whole one without
+  falls, as soon as there is room for what it lacks (S29-647), or for what a frame's part lacks. It is *back* only when it is whole and the account has a frame's part left (`Ballast::beside`). The heap's own trims fill it too, and a whole one without
   that room is not back: the histories would grow at once by what the caches gave up.
 - *Back*: the tiles have their share of the budget again.
 - The user is told once of a shortage that comes and goes: not of a ballast that had been back for under ten seconds.
+
+Who may have how much of it `aside` decides, for the session's loop too (`aside::lay`, `aside::is_whole`): whole or else a frame's part, and nothing asked for that
+the account says it has not, since each refusal wakes whoever watches it; before a refusal the heap puts what it has free into it, for a reader who has just left had some of it. The decisions are
+methods of `Parts` over a trait, `Heap`, and tested against a heap that is four numbers.
+
+Its second part is for one reader of a history (S29-819, 2026-12-30). `Tile::freeze` asks `aside::for_reader` for `reader_cost`, at least twice what the
+still copy takes. The answer is an `aside::Room` when the ballast holds that beyond a frame's part, or was given what it lacks; it is held until the
+copy is made and then gives the ballast its size again, so no other program has the bytes in between. Without room for all of
+that `inspect::Rows::for_reader` takes the list of the rows, the longest of the copy, of what the heap has free (`aside::at_hand`), a hole that the last reader left, and asks for the rest. Without a room the tile stays in INS with
+`NO MEMORY TO READ THE HISTORY`. The console's reader (`conview::Reader::new`) asks in the same way, and a late row whose block a reader shares
+with `aside::for_row`, which leaves the whole ballast alone and gives nothing up. Text, what `ls` colours and a history at its cap of rows with one letter each fit (`a_reader_of_a_whole_display_fits_beyond_the_frame`);
+a colour for each letter does not, nor a second reader when the first has taken too much.
 
 The wait ends at once when the heap has used the ballast in the pass before it, so the session does not sleep
 over it.
 
 Three touches are not the heap's. Once the first tile is up, `memory::have_own` ([[sub-libthyla-rs]]) commits the next MiB of the stack and the variables, and reads each page
-of the program's code and constants (`libthyla_rs::memory`, [[sub-libthyla-rs]]), if the account has room for that and a ballast twice;
+of the program's code and constants (`libthyla_rs::memory`, [[sub-libthyla-rs]]), if the account has room for that and for a frame's part more (`Ballast::beside`);
 if not, it is asked for again when there is a ballast again or the level falls.
 
 An image is held to `inlineaccum::ImageLimits`, worked out in every pass. `new` is for one whose header comes: the pane's share of the
-working budget, at least 64 Kpx, but no more than its image cache keeps and than the account has room for with a ballast twice left over; if
+working budget, at least 64 Kpx, but no more than its image cache keeps and than the account has room for with a frame's part left over; if
 that is not 64 Kpx, none, and the program hears `ENOMEM`. `kept`, what every pane keeps, is for one that is finished. An image's own bytes
 take of the room while they come, so held to `new` again the largest that fits was refused at its last byte (audit round 14).
 Without a ballast both are 0, and one that is half here ends too. Both of an image's
@@ -1343,8 +1360,13 @@ parts of a `pre` or an aside are of it. A caption whose picture is kept has the
 picture's role (`Shapes`), so a deck or an island ends before it on whichever
 side of an edge it lies. `Tile::sync_heights` keeps a `Stand` per
 block (`from`, `lead`, `to`, `rev`, the badge, the height) and lays a block again
-only when one of them has changed; an eviction at the front keeps the first
-survivor's `from`, so it lays nothing. `Block::rev` is raised at every change of
+only when one of them has changed, or when a picture in it has come or
+gone (`stale`; `lead` is asked for again when that is so of the first block behind
+that shows anything); an eviction at the front keeps the first
+survivor's `from`, so it lays nothing. Under the fractional flow a change of height
+moves all that follows by a part of a pixel, too. No block is laid for that:
+`layout::moved` works out where it ends, for a line, a picture and a margin take as
+much of the flow wherever they begin. `Block::rev` is raised at every change of
 a block's look, also where today something else that is compared changes with it
 (a late exit is in the badge; a badge settles with a row that lands, or with a
 page that begins). `max_blocks` counts zones and not their
@@ -2324,7 +2346,13 @@ each raster to the tile it came from. `paneplace.rs` (the syscall shell) +
   -- a static bound, no cross-connection byte sum, `inlineaccum` untouched. The
   per-pane stored budget is split equally between transcript and raster cache.
   The cache holds at most 64 images and evicts FIFO under byte pressure. Missing
-  rasters render the original caption. Cache changes invalidate layout heights;
+  rasters render the original caption. The cache says which images came and went
+  (`insert`, `set_limit`), and `Tile::pictures_changed` has the blocks with their
+  captions (`captioned`) laid anew, a reader's too. Until 2026-12-30 every picture dropped every height, so
+  each frame behind one laid the whole history (S29-824). Until the next frame
+  such a block cannot be laid as it was painted: a click on the live tile finds no object
+  in it (`lay_painted`), and a selection that begins in it takes its line from the block as
+  it is now (`lay_want`, S29-826);
   ID zero is reserved for console direct insertion.
 - **Finished images wait for the UI, and the next image for them.** The mailbox keeps
   two of them (`completed`), which the UI empties once a pass. A pass can take long: a

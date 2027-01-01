@@ -1559,7 +1559,7 @@ The production gate, which needs guests, has less:
 | multiple resolutions and the backend's limits | `ls-halcyon-relief` at 1280x800 and `ls-halcyon-under-pressure` at 1920x1080 read the account (both run on the Pi, 2026-12-26); the backend's limits: nothing |
 | the SAK under memory pressure | `ls-halcyon-under-pressure`: F10 while a tile waits at its session's limit, and with 24 MiB left in the machine, of which the key's check takes 16. The first ran on the Pi, 2026-12-26. The second passed there the same day on a kernel whose pool is what is free when the first program starts (S29-543, on main since `bc5f00586`). Without that the machine has less than its pool promises, and what `free 24` leaves is not there |
 | a service that crashes and restarts | `ls-halcyon-session-rebuild` for the compositor, without a limit; `ls-halcyon-under-pressure` under one that no tile fits in, with the account read before and after (run on the Pi, 2026-12-26: 2 tiles have their pixels, 16 and 20 KiB more than before) |
-| idle and peak footprint over a long run | `ls-halcyon-footprint`: 30 rounds of a terminal opened, filled, given a picture, hidden, shown and ended, after five that fill the caches, then 120 s of rest. What the session has at rest, what it took at most, looked at ten times a second, and what the machine has free may not have moved past a bound between the first five rounds and the last five. Passed on the Pi, 2026-12-26, on two whole boots: 18.3 MiB at rest, 0 and 16 KiB more after 30 rounds; 33 and 45 MiB at most, and no more; the machine 4 and 16 KiB less; the kernel's part (276 KiB) and what is retained (12,552 KiB) the same to the KiB; nothing after 120 s of rest. The bounds are 64 KiB at rest, 512 at most, 256 for the machine, set from those runs. Longer runs by its two settings |
+| idle and peak footprint over a long run | `ls-halcyon-footprint`: 30 rounds of a terminal opened, filled, given a picture, hidden, shown and ended, after five that fill the caches, then 120 s of rest. What the session has at rest, what it took at most, looked at ten times a second, and what the machine has free may not have moved past a bound between the first five rounds and the last five. Passed on the Pi, 2026-12-26, on two whole boots: 18.3 MiB at rest, 0 and 16 KiB more after 30 rounds; 33 and 45 MiB at most, and no more; the machine 4 and 16 KiB less; the kernel's part (276 KiB) and what is retained (12,552 KiB) the same to the KiB; nothing after 120 s of rest. The bounds are 64 KiB at rest, 512 at most, 256 for the machine, set from those runs. Longer runs by its two settings. What is held at rest is what the session has without the free room in halcyond's heap (S29-842, 2026-12-31): a small block that lives on at the heap's end keeps the room below it from the trim, and in one run on the Mac that was 128 KiB and the two pages which map them, in some rounds and not in others. Every other program had the same pages to the page, and without that room the 35 readings lay within 23 KiB. The room has a bound of its own, 512 KiB: a round takes the heap 448 above its rest |
 
 **What took the constant's place** is section 11's capacity-derived ceiling: a space maps of others'
 memory what fits a second page budget, each mapping whole (`addrspace_charge_shared_map`), which was the
@@ -1663,6 +1663,11 @@ ballast is whole, and if not it gives up what it can and asks for what is missin
     alloc::ballast_used() -> bool         // some of it lacks
     alloc::ballast() -> usize             // the bytes of it that are there
     alloc::spare_vec(n) -> Option<Vec<T>> // for what the program can do without: never from the ballast
+    alloc::at_hand_vec(n) -> Option<Vec<T>> // of what the heap has free already: nobody is asked for it
+    alloc::ballast_lacks(bytes) -> usize  // what it lacks to be enough for a block of `bytes`
+    alloc::fill_ballast(bytes) -> bool    // it gets what it lacks for that, or nothing
+    alloc::more_ballast(bytes) -> bool    // so many more for it than are there, or none
+    alloc::size_ballast(bytes) -> bool    // the size it is to have: what is beyond goes back, and nobody is asked for more
 
 ### Halcyon
 
@@ -1675,17 +1680,26 @@ them. A page that a running program maps is not taken back. The stack of its ser
 when the thread is made, as that of any `service_worker` is: 128 KiB, or no thread.
 
 The session lays in a byte and a half for each pixel of the display at the start, at least 2 MiB, so that a frame of all its
-tiles fits with a colour for every letter, however narrow the letters are, and looks at the ballast once in each turn of its loop. When some of it is used:
+tiles fits with a colour for every letter, however narrow the letters are, and as much again and 2 MiB for a reader (below). When there is no room for all of it, a frame's part is laid. What
+it lacks is one commit, so the kernel looks for all of it before anybody pays (above) and a no costs nobody anything. Until 2026-12-30 it came in steps, to keep
+the heap's lock short, and those before the one that was refused were, for that moment, what another program of the account was about to touch
+(S29-823). The session reads what the account has left before it asks all the same: whoever watches the account, or the limit that refused, is told of each no and
+wakes for it. (The machine's caches lose nothing by one. They are only asked for what would help.) When
+that is not enough, what the heap has free goes into the ballast first, and it looks once more.
+
+It looks at the ballast once in each turn of its loop. When some of it is used:
 
 1. The caches go, as for a warning (section 19).
 2. What it lacks is asked for, after 10 ms, 20 ms and so on up to every two seconds, and at once when the account's
-   level falls, as soon as there is room for it: another program of the account may have that room next. The shortage
-   is over only when there is room for it twice, what is there of it included: with less, the caches that fill again would have
+   level falls, as soon as there is room for that: another program of the account may have it next. The shortage
+   is over only when it is whole and the account then has a frame's part left: with less, the caches that fill again would have
    it used at once. That holds for one that a trim has filled again too.
 3. Until then histories and images do not grow: each takes the size it has as its bound, at least 64 KiB for a history, and its
-   oldest rows go as new ones come. Nothing that is on the screen is lost, and no history is cut to make room. A
+   oldest rows go as new ones come. Nothing that is on the screen is lost, and no history is cut to make room, not for a reader
+   either: there was memory for what they hold, and it counts only against the share that a history has at all times (S29-821). What goes otherwise than for new rows, because the user has it
+forgotten or another terminal takes of its share, does not come back while memory is short (S29-822). A
    program that sends an image hears `ENOMEM`, also in the middle of one. With a ballast the limit an image is held to leaves
-   the account room for a ballast twice, and an image that is refused memory all the same is refused, and no more.
+   the account as much room as a frame's part takes, and an image that is refused memory all the same is refused, and no more.
    That limit is for the header of an image. Its own bytes lower the room while they come, so one that is finished is held only to
    what the panes keep.
 4. The user is told, and not again of a ballast that had been back for less than ten seconds.
@@ -1720,6 +1734,36 @@ forgotten the session has it give back all it can, as with the caches only while
 
 What can be done without is not worth the ballast. The rows of a picture, a picture on its way to a tile and a text on its way to
 the clipboard are asked for with `spare_vec`, which is refused as if there were none, and the ballast stays for the next frame.
+
+**Reading a history is not one of them** (S29-819, 2026-12-30). Normal mode opens over a still copy of the tile
+(HALCYON-INTERACTION-TRANSCRIPT, "The frozen view"), and that was asked for like a picture. So at the limit nobody could read what a program had said last,
+which is when one wants to. The second part of the ballast is for that copy (`aside::for_reader`): it may be made when the ballast holds what it asks for
+beyond a frame's part. What it lacks for that the ballast is given for as long as the copy takes, from the account, and without that the answer is no.
+
+The copy is many blocks that cannot fail. Its bytes used to be asked for as one block that was given back before the first of them, and then
+they were anybody's in the account: had a program taken them in between, the copy would have lived on what the next frame needs, or ended the session.
+Now they are in the ballast from the answer on until the copy is made, where nobody else has them. A row that lands in a block which a reader has too copies
+that block's lists, and asks in the same way (`aside::for_row`), but beyond the whole ballast, and nothing is given up for it: it can go into the next block instead.
+
+Without room for all of it the session looks whether the heap has the longest list of the copy free already, an entry for each row (`at_hand_vec`), and asks for the
+rest. That is the place that the last reader's had, when rows have come behind it and keep it from going back into the ballast. Nobody is asked for that list,
+so a reader who is refused all the same has taken nothing from anybody, not for a moment either.
+
+What is asked for is at least twice what the copy takes. Measured, for a display with one tile of text and for one that `ls` has coloured:
+
+| display | asked for | the reader's part |
+|---|---|---|
+| 1280x800 | 1.1 to 1.3 MiB | 4.0 MiB |
+| 1920x1080 | 1.6 to 2.7 MiB | 5.0 MiB |
+| 3840x2160 | 3.3 to 6.8 MiB | 13.9 MiB |
+
+The reader has an entry of 12 bytes for each row, so a history at its cap asks for more the shorter its rows are: 3.5 MiB at 1280x800 for the 120,000 rows
+of one letter that `yes` leaves.
+
+A view with a colour for each letter asks for 5.5 to 30 MiB. At the limit it is refused as before, and so is a second reader for whom
+the first has left too little: the tile stays as it is and its status bar says `NO MEMORY TO READ THE HISTORY`. While a reader is on the ballast some of
+it lacks, so the caches stay away, the histories do not grow and no picture is taken, until the reader leaves. The price is the
+second part itself, committed for as long as the session runs: 4 MiB at 1280x800, 5 at 1920x1080 and 14 at 3840x2160.
 
 ### A window's pixels
 

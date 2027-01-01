@@ -23,6 +23,16 @@ needed the operator.
 
 ---
 
+## 2027-01-01 -- aux: how small a machine may be, and a check that read too much
+
+**The question.** What does the disk's file server do at the end of memory? To see it soon, a guest got 768 MiB in place of 2 GiB, and the test image did not start: its own kernel suite was red. Two tests took a large machine for granted.
+
+**What was wrong, and what was not.** I first wrote down that Thylacine does not start below 1 GiB. That is true of the test image alone. The image for people has neither the kernel's tests nor the start's checks, and with 512 MiB it came up to its first login, Halcyon and the network. Only Go's first build wants more there, and is ended.
+
+**The cure.** The two tests ask about the machine they run on. A large charge has to be granted exactly when the pool has it, and refused whole when not. Run on GitHub at 512, 640, 768, 1024 and 2048 MiB, with a planted fault beside it. In guests: 768 MiB starts, takes a login and works. At 512 MiB the suite is green, and then joey's check of two overlapping logins stops the test image, because its two sessions set 192 MiB aside together. That premise stays as it is.
+
+**The other one.** The check of the test levers read what cargo says on stderr as if it were cargo's list. It went red whenever another build held cargo's lock, which on a machine with several agents is often. A cargo that speaks first shows it every time.
+
 ## 2027-01-01 -- Main and Nova: the fault behind the last line
 
 The network's process of Boosty could end with a fault after its work was done. Two patches take away the cause (0017) and a file that nobody read (0018).
@@ -308,6 +318,32 @@ What is left open, and tracked: a step through a union reads the table twice, so
 - *Cures that covered one of two places,* twice. A handle on a union was cured and a base was not; a walk was cured and what comes after a walk was not.
 - *The first cure for the base left a walk under the mount* when a peer took the union apart at the wrong moment. Reading it did not show that. 213 wrong answers in 97,000 moments on the host did.
 - *A step of a new test in front of the control that needed the mounts before it.* One red, and the test's own.
+
+## 2026-12-31 -- corona: 136 KiB at rest that nobody had lost (S29-842)
+
+**What was red.** `ls-halcyon-footprint` on the Mac, over the two terminal branches joined with main
+46904bb62: "30 rounds left 136 KiB more on the session's account at rest". The bound is 64.
+
+**What it was not.** Growth. Each round came to rest at one of two levels, 26,900 or 27,036 KiB,
+and the very first warm-up was at the upper one. The first five rounds that count were all at the lower and the
+last five all at the upper. Nor had the new main brought it: the runs on the Pi of the
+night before had the same steps, of 64, 72, 136 and 200 KiB, where no bound was passed by luck.
+
+**How it was found.** By a build that said, each round, the pages of every program and what
+halcyond's heap held. Between a round at the lower level and one at the upper every program had the
+same pages, to the page, but for halcyond: 34 more. Those were 32 pages of its heap, one page
+table and one node of the map that came with them where the heap crosses 2 MiB. And the free room inside that heap had grown by the
+same 128 KiB. A small block, a text of the status bar or a node of a table, had been put
+behind a terminal's 64 KiB buffer while that lived, and lived on. A trim gives back only what is
+behind the last block.
+
+**What changed.** The scenario, not the bound. `thyla-heap` can say how much of it no block has
+(`unused`, a walk over the chunks, for measurements), halcyond says it at rest in the test build, and the
+scenario holds what the session has without that. The 35 readings lie within 23 KiB of one another
+then, so the check sees less than before go by: 3 KiB lost each round is red, in a rehearsal over
+the run's own transcript. The free room has a bound of its own.
+
+**Not changed:** that about 1 MiB of halcyond's 2 MiB of small blocks is free room at rest, and paid for.
 
 ---
 
@@ -866,6 +902,24 @@ That is little, and two runs of one kernel differ by up to 6 % themselves. All s
 
 **What is not covered.** A real board. That this firmware gives a picture to a kernel that asks, that it scales 1280 x 720 up to the monitor's own size, and in which order it wants the colours: nothing that we have read says so. An erasure among bytes that went missing is not obeyed; then a phrase stays until 32 new lines have come. The mailbox is not held while there is a picture, so its owner could have the firmware take the picture away; what keeps it from that is the owner's one fixed question and the Warden's grant.
 
+## 2026-12-30 -- corona: a picture costs what it shows
+
+**The red.** With main merged in, `ls-halcyon-clipboard-uploads` ended on the Mac with "seq ends: not said in 120 s": two tiles show pictures without end, and `seq 1 20000` in a third did not get through. Twice on 7d3da75f4 (19:34Z, 19:41Z), green on 6aa870f22 from before the merge (19:50Z). Nothing hung; the session went round 25 times a second where it had gone round 250 times.
+
+**The cause was older than the merge.** `Tile::place_image` dropped the cached height of every block, so the frame behind each picture laid the tile's whole history: 3,144 lines for one picture in a host test. The dearest frames cost the same before the merge and after it (render p99 31.8 and 31.9 ms beside the pointer). Reckoned from 60 pictures a second at some 15 ms each, the session was nine tenths busy with that already; a little more work tipped it over, and from then on every pass found a new picture in both tiles and no frame was cheap (the median went from 1.4 to 14.7 ms).
+
+**The cure.** The image cache says which pictures came and which went for them, and only the blocks with their captions are laid again, in a reader's still copy too. The first form was not enough: under the Instrument profile a picture moves all that follows by a part of a pixel, and 3,109 lines were laid for that. Every step of the flow takes as much wherever it begins, so `layout::moved` works out where such a block ends and lays nothing.
+
+**Wrong turns.** I told the operator that all three clipboard scenarios had passed: I had read the exit code of the job, which was that of its last command, not the `rc=` lines of the log. Then I took the merged version for the one that shows pictures faster; the counts say the opposite. And the run on the Mac that I had announced did not start, since its output went to a folder that did not exist.
+
+**What the review was worth** (Opus 5.6 on Opus 5.6: 0 P0, 0 P1, 1 P2, 5 P3). It found no wrong height, but a test of a view that nobody has seen yet, which asserted the old behaviour and was the only one on that path; and three tests of mine that could not fail: a caption that is never part of a deck, a tile whose heights the test itself had cleared before the reader left, boxes that never lay across an edge. The fault run said the first of these in the same quarter of an hour (`lead-is-kept` passed). A block that only names a picture in other text is not marked any more.
+
+**Measured on the Pi**, with a kernel of main 8c236c753: the scenario is green, and the dearest frames cost the same however much has been shown: render p99 18.2, 18.0, 19.1 and 16.9 ms through its phases, where the run from before the merge went 23.0, 38.8, 51.7. The Mac has still to run it.
+
+**Open.** S29-826: a selection that begins between a picture and its frame may take the wrong line; older than this. And the merge did add something of its own: in the first phase, with as many pictures, the median frame went from 6.1 to 8.5 ms on the Pi and from 1.6 to some 2.8 on the Mac (S29-827, cause not known yet).
+
+---
+
 ## 2026-12-30 -- aux: the person's keyboard, a page for each question, one's own files in front of the system's, memory that is wiped as it comes back
 
 **Six things voted on 29 December.** Every key typed what is printed on an American keyboard; a row of a long listing was sent to its tile with nearly the whole screen, once for each of its columns; the operator had walked through the first start and found the letters tiny and the look bare; `imperium` was to let a person change a file of the system although the system's disk is read-only; and a search of the guest's memory after a logout had found a home's file in pages that nobody held any more; and whoever keeps a copy of the Mac's clipboard had to read it to learn whether it had changed.
@@ -893,6 +947,85 @@ The host tests of the joined branches came late, on 30 December, and two were re
 The image for people was refused, and then would have made no app. The list of what people get named the layouts by their directory; the checker compared that with the names of files, and the app's licences did not know them at all. A developer's image asks neither, and all the guests had run on one. Review SSSS (P0 0, P1 1, P2 1, P3 2) found the second. Each layout has a line now, and what a bake asks first includes the terms. The scenario of the login's page had never run either; it passed the first time. The first start without a display failed over a setting that such a start does not change.
 
 **Not tried:** a person at the keyboard of a real Mac with each of these; a layout with letters that are not Latin, which only the Mac's own can be; the layout's menu on an image for people; the login's page after a logout from Halcyon; the clipboard's version beside another program that keeps the clipboard; the wipe on the Raspberry Pi. A guest's kernel here has the helper thread of the tests as it was before its last two changes; GitHub ran the suites and the faults with the last one.
+
+## 2026-12-30 -- corona: three rows that said "there"
+
+Branch corona/clipboard-behind, on top of corona/picture-waits. Tests only. Opus 5.6.
+
+**The first row: background processes** (S29-817, on main). The design says that a background process cannot register for the clipboard, that a child has nothing of its parent's registration, and that a job which leaves the foreground loses its own. The matrix for switching the clipboard on had a row for it, marked "there; not read leg by leg". Read leg by leg, the host tests ask the service's table about every field, and the guest scenario asks about programs with a tile of their own. Nothing asked the kernel's half: whether the process it is told about is in the terminal's foreground group and session. Every leg of the kernel test that moved a process out of the group did it by a real call, which also moves the epoch, and the epoch is compared first.
+
+**Shown before it was cured.** A kernel without those two comparisons passed the whole suite, 3499 of 3502 with 3 skipped. That kernel would have given the clipboard to any job behind the shell.
+
+**What asks now.** Six assertions at the epoch that holds, one thing wrong at a time. Without the group's comparison the suite is red at "HI1 background job refused", without the session's at "HI1 other session refused". In a guest `kaua-term-probe --clipboard jobs` registers, has a second process try with its numbers, is stopped by Ctrl-Z and goes on by `bg`, comes back by `fg`, and at the end starts a process that leaves the session. The focus is in the same terminal all the while, so it is never the focus that refuses, and each refusal has the same process accepted one step away.
+
+**What a guest said** (the Pi). The scenario is green in 128 s. Over a kernel without the group's comparison, whose own suite passes, the same programs are red with "a job behind the shell registered". The kernel's code was right all along. The fault, had anybody made it, would have been a real hole, and nothing would have shown it.
+
+**A wrong guess of mine.** The first run was red: behind the shell the old connection answered with an input/output error, and I had written "gone". The service closes a connection whose registration is over, on purpose. The probe asks the better question since: the same process, on a new connection, with the numbers it had.
+
+**The second row: the pointer.** Section 12 asks that neither the pointer nor the keys starve while images are uploaded and texts pasted. The keys had a scenario that fails on a lost one. The pointer had none. `ls-halcyon-clipboard-uploads` has a leg now, beside two tiles that upload without end: ten times onto a divider and off it, a drag over text, Escape and back to typing. On the Pi the longest answers were 177, 239 and 301 ms, with the start of the tool that sends the last step in each, and some 80 pictures a tile went by meanwhile. With a halcyond that handles each release of the button 1.2 s late the drag took 1,401 ms, and the run is red.
+
+**A clock that flattered.** The first run said a median of 1 ms. It counted from the end of the sending tool, by which time the guest had long answered. A number that is too good is a fault of the clock until shown otherwise; it counts from the start of the tool now, and says the most that the guest can have taken.
+
+**The third row: the codec** (S29-818, on main). Section 12 asks for every split and every malformed length. The splits are there, and a request is asked field by field. A reply was only cut short, and of the compositor's seven kinds of record only the loss of the focus was asked about its unused words. Of 47 faults planted in the five files of the codec 41 passed its old tests, among them one that takes a reply of any length and one that hands on a chunk of any size. The code had none of them. With the new tests 46 are red, each at an assertion about the field it touches. The last one takes a check away behind which a second one refuses the same labels.
+
+**One that the list found and I had not.** I had read the receiver of split writes and called its row complete: every split is tried, and a byte too many is refused. The byte too many had always come with the header. The planted fault that lets it come later was green with the old tests and with my first new ones.
+
+**The rows that were what they said.** History that expires under a selection, a clipboard that is empty after a logout and held a value right before it, many lines in the shell that wait for Enter, and the mode of a program that reports none: each is asserted, and each beside its opposite. "Damage" of a cursor has no code to test. The pointer is the graphics card's own cursor plane, and the software cursor has no caller; a display that is a plain framebuffer will need it.
+
+**Still open.** Neither guest leg has run on the Mac.
+
+## 2026-12-30 -- Corona: a history that can be read when memory is short
+
+**What came out.** Normal mode opens again when the account of a session is at its limit. Text selection
+(ff0b4c873) had given it a still copy of the tile, and that was refused there, like a picture. The session's
+ballast has a second part now, for one reader. S29-819, and S29-820 and S29-821 found on the way.
+
+**How it was found.** `ls-halcyon-ballast` was red over another branch of mine, and then over main alike: "terminal 4
+does not say its rows". The scenario counts rows by reading the history. I had landed text selection without running it.
+From now on relief, under-pressure, footprint and ballast run before anything that touches halcyond lands.
+
+**Meant, and wrong all the same.** The refusal was in the code with a test that asserts it, and SHARED-MEMORY-ACCOUNTING 21 says that what
+can be done without is not worth the ballast. But neither says that reading is such a thing, and at the
+limit it is what somebody wants to do: see what the program said last. So the section was changed and not the scenario.
+
+**The first cure was the larger one.** It gave the heap a call for memory that may use the ballast down to a mark
+(`alloc_beyond`), 24 of 24 heap tests and the scenario green on the Pi. Writing it down needed the sentence "the block is
+given back before the copy is made, and nobody else can have it in between", and that was not true: a block of 256 KiB or
+more goes back to the account. It had not been true before either, in all three places that ask like that. The second form lays the
+ballast larger for as long as the copy takes. That closes the gap, and the heap needs no new way to allocate, only the
+question what the ballast lacks. A control in `a_ballast_made_larger_for_a_copy_keeps_what_it_was_for` shows the old way losing the frame's part.
+
+**What a review found in the second form.** Nothing that would have ended a session, and four things that had to be cured before it could land.
+The ballast was laid whole or not at all, so where a frame's part would have fitted there was none. A refused ask took all that the
+account had, for a moment. A reader was refused where there was room for what they lacked. And one who began to read at the limit pushed out
+the oldest of what they came to read: what they hold counted against a bound that had been taken without them (S29-821). The scenario had shown that: its
+second count of rows was lower than its first, 98 after 128, and it was green, because nothing compared the two. I had seen both numbers and not asked.
+The decisions are now in one place, over a trait, and a heap of four numbers tests them; the bound of a history that stands still is its own,
+apart from its share, and only the share counts a reader.
+
+**The first cure for that one was wrong too.** It moved the bound each time the tile reckoned with its reader. A late row makes the
+history copy a block that the reader has too, and the budget is enforced in that same step, before the tile hears of it: rows would have gone
+for that. A second bound inside the history needs no moving.
+
+**What the second round found in the cures.** One race, and it was new: how much the ballast lacks was read in one hold of the heap's lock and added in
+another. A trim in between made it larger than its size for good, and then the loop's two questions, is it whole and does some of it lack, both had the answer yes, and it
+turned without a pause. The cause was older than that: the ballast is asked for in steps of 256 KiB, which I had made to keep the lock short. The kernel's own commit
+looks for all of a call before anybody pays, so that a refusal costs nobody anything, and my steps had thrown that away (S29-823, on main too). With one call there
+is no race and no rollback. Three smaller ones were of the same kind, cures that stopped one step early (S29-822 among them, on main too).
+
+**What the third round found.** Nothing that had to be cured before this could land, and four small things that were right. The list of a history's rows was taken before it was known
+whether its reader may begin, so one who was refused had had memory of the account for a moment: the fault that the round before had ended, in a smaller form and by my cure of another. And from
+21,846 rows on, the list is a block of its own, for which the place that the last reader left was never looked at. Both came from one wrong order. Now all of it is asked for
+first, and on a no the list is taken of what the heap has free already, by a call that asks nobody. One planted fault of 25 had passed in the same hour, and the review had found the same line by calculation: a test's heap in which
+nobody else wants the memory cannot tell whether it went by the account. The reason I had given for a look at the account, that a refusal empties the machine's caches, is no longer true since the pool knows what is spare in it.
+
+**What it costs.** 4 MiB more committed for each session at 1280x800, 5 at 1920x1080, 14 at 3840x2160. The part was sized twice: 1 MiB beyond a
+frame's was enough for `seq`, by three in a hundred, and not for `yes`.
+
+**Still open.** A view with a colour for each letter asks for 5.5 to 30 MiB and is refused at the limit, and so is a second reader when the
+first has left too little. S29-820 was read in the code and not seen in a run.
+
+---
 
 ## 2026-12-30 -- Leda: a pool says that it is one
 

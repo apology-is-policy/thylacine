@@ -2166,14 +2166,17 @@ pub fn run(home: Option<String>) -> i64 {
         say!("halcyond: no watch on the memory account");
     }
     // What the heap lives on when it is refused (SHARED-MEMORY-ACCOUNTING 21).
-    let bytes = ballast::bytes_for(display.w, display.h);
-    let laid = libthyla_rs::alloc::lay_ballast(bytes);
-    let mut ballast = Ballast::new(bytes, laid, libthyla_rs::time::monotonic_ns());
+    let parts = ballast::parts_for(display.w, display.h);
+    halcyond::aside::ballast_is(parts);
+    let mut ballast = Ballast::new(parts.frame, halcyond::aside::lay(), libthyla_rs::time::monotonic_ns());
     // Whether the memory no allocation asks for is had, and whether to ask for it.
     let (mut own, mut own_due) = (false, false);
     // Whether much was freed since the heap last gave back what it has free: a history, or a tile
     // of those there were.
     let mut freed = false;
+    // When to say what the heap has, a while after it gave back what it could.
+    #[cfg(feature = "test-mode")]
+    let mut rests: Option<u64> = None;
     let mut tiles_were: Vec<u32> = Vec::new();
     let mut dying: Vec<Dying> = Vec::new();
     // The session init child (H-4c: rio's `-i` idiom), spawned once after the
@@ -2202,12 +2205,12 @@ pub fn run(home: Option<String>) -> i64 {
 
         // The heap was refused something in the last pass and lives on its
         // ballast: here nothing is borrowed, and what can go goes.
-        let there = !libthyla_rs::alloc::ballast_used();
+        let there = halcyond::aside::is_whole();
         let turn = ballast.turn(
             there,
             libthyla_rs::time::monotonic_ns(),
-            || ring.figures().room.saturating_add(libthyla_rs::alloc::ballast() as u64),
-            libthyla_rs::alloc::lay_ballast,
+            halcyond::aside::lay,
+            || ring.figures().room,
         );
         match turn {
             ballast::Turn::Same => {}
@@ -2245,9 +2248,19 @@ pub fn run(home: Option<String>) -> i64 {
         if freed && ring.has_left(Leaves::Most) {
             freed = false;
             let _ = libthyla_rs::alloc::trim();
+            #[cfg(feature = "test-mode")]
+            {
+                rests = Some(libthyla_rs::time::monotonic_ns() + 500_000_000);
+            }
+        }
+        #[cfg(feature = "test-mode")]
+        if rests.is_some_and(|at| libthyla_rs::time::monotonic_ns() >= at) {
+            rests = None;
+            let (has, unused) = (libthyla_rs::alloc::footprint() >> 10, libthyla_rs::alloc::unused() >> 10);
+            say!("halcyond: heap at rest with {} tiles: {} KiB, {} of them unused", tiles.len(), has, unused);
         }
         if core::mem::take(&mut own_due) {
-            own = memory::have_own(STACK_AHEAD, ballast.room());
+            own = memory::have_own(STACK_AHEAD, ballast.beside as u64);
             #[cfg(feature = "test-mode")]
             say!("halcyond: stack and program {}, {} KiB left", if own { "had" } else { "wait" }, ring.figures().room >> 10);
         }
@@ -2966,10 +2979,11 @@ pub fn run(home: Option<String>) -> i64 {
                         display.w = di.w;
                         display.h = di.h;
                         gs.set_display(di.w, di.h);
-                        ballast.bytes = ballast::bytes_for(di.w, di.h);
-                        if !ballast.used() {
-                            let _ = libthyla_rs::alloc::lay_ballast(ballast.bytes);
-                        }
+                        let parts = ballast::parts_for(di.w, di.h);
+                        ballast.beside = parts.frame;
+                        halcyond::aside::ballast_is(parts);
+                        // What it lacks then the next pass finds, as after a refusal.
+                        let _ = halcyond::aside::lay();
                     }
                     if di.scale != sheet.scale && !scale::is_valid_pct(di.scale) {
                         if scale_refused != Some(di.scale) {
@@ -3659,7 +3673,7 @@ pub fn run(home: Option<String>) -> i64 {
             (down.is_none() && tiles.keys().any(|&k| relayout::is_waiting(k))).then_some(waiting_due),
             relief.deadline(),
             chrome.deadline(),
-            ballast.deadline(!libthyla_rs::alloc::ballast_used(), hold_now),
+            ballast.deadline(halcyond::aside::is_whole(), hold_now),
             // What (3a) and the chrome changed is reconciled in the next pass.
             (relayout && down.is_none()).then_some(hold_now),
             tiles.values().filter(|t| t.drawable() && !t.dirty).filter_map(|t| t.tile.drag_due()).min(),
@@ -3776,7 +3790,7 @@ pub fn run(home: Option<String>) -> i64 {
         if let Some(p) = places.as_mut() {
             let stored_cap = tiles.values().map(|t| t.tile.media.max_pixels())
                 .min().unwrap_or(0);
-            let room = (!ballast.used()).then(|| ring.figures().room.saturating_sub(ballast.room()));
+            let room = (!ballast.used()).then(|| ring.figures().room.saturating_sub(ballast.beside as u64));
             p.set_budget(place_limits(&gs, stored_cap, room), place_residual(&gs));
             if let Err(error) = p.service() {
                 say!("halcyond: media readiness failed: {:?}; ending session", error);

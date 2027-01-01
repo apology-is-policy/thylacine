@@ -40,6 +40,8 @@ struct Mock {
     arena: usize,
     maps: Mutex<Vec<Map>>,
     decommitted: AtomicUsize,
+    // The largest of them.
+    at_once: AtomicUsize,
     reserves: AtomicUsize,
     // By page of the arena, and how many; under one lock.
     committed: Mutex<(Vec<bool>, usize)>,
@@ -62,6 +64,7 @@ impl Mock {
             arena,
             maps: Mutex::new(Vec::new()),
             decommitted: AtomicUsize::new(0),
+            at_once: AtomicUsize::new(0),
             reserves: AtomicUsize::new(0),
             committed: Mutex::new((std::vec![false; ARENA / PAGE], 0)),
             limit: AtomicUsize::new(usize::MAX),
@@ -196,6 +199,7 @@ impl Backend for Mock {
         unsafe { ptr::write_bytes(va as *mut u8, POISON, len) };
         self.uncommit(va, len);
         self.decommitted.fetch_add(len, Ordering::SeqCst);
+        self.at_once.fetch_max(len, Ordering::SeqCst);
         true
     }
 
@@ -378,6 +382,60 @@ fn reservations_switch_and_the_emptied_ones_are_detached() {
     assert_eq!(m.live_maps(), 1, "a reservation was dropped from the table but left mapped");
     assert!(h.footprint() <= TRIMMED);
     m.assert_dead_untouched();
+}
+
+// What no block has is what is left of the segments beside the blocks: to the byte, wherever
+// the free ones lie, but for the record and the fences that dlmalloc leaves in a segment when
+// it opens the next. A block has what was asked for with its header, rounded, and 16 bytes
+// more where those would have been too few for a chunk of their own. One that lives at the
+// end holds the room below it, and no trim gives that back.
+#[test]
+fn what_no_block_has_is_counted() {
+    let chunk = |size: usize| (size + 8 + 15 & !15).max(32);
+    let takes = |p: *mut u8, l: Layout| {
+        let size = unsafe { *(p as *const usize).sub(1) } & !7;
+        assert!(size == chunk(l.size()) || size == chunk(l.size()) + 16, "{} bytes for {}", size, l.size());
+        size
+    };
+    let (_, h) = heap(MIB);
+    assert_eq!(h.unused(), 0, "a heap that nobody has used");
+    let mut rng = Rng(7);
+    let mut live: Vec<(*mut u8, Layout)> = Vec::new();
+    let mut crossed = 0;
+    for step in 0..6000 {
+        if rng.next() % 5 < 3 || live.is_empty() {
+            let l = Layout::from_size_align(1 + rng.next() % 9000, 8).unwrap();
+            live.push((unsafe { h.alloc(l) }, l));
+        } else {
+            let (p, l) = live.swap_remove(rng.next() % live.len());
+            unsafe { h.dealloc(p, l) };
+        }
+        if step % 50 == 0 {
+            let has: usize = live.iter().map(|&(p, l)| takes(p, l)).sum();
+            let records = 128 * (h.reservations() - 1);
+            let unused = h.footprint() - has;
+            assert!((unused - records..=unused).contains(&h.unused()), "{} of {} at step {}", h.unused(), unused, step);
+            crossed = crossed.max(h.reservations());
+        }
+    }
+    assert!(crossed >= 3, "only {} segments", crossed);
+
+    let (_, h) = heap(RESERVATION_LEN);
+    let l = Layout::from_size_align(100 * KIB, 8).unwrap();
+    let below: Vec<*mut u8> = (0..8).map(|_| unsafe { h.alloc(l) }).collect();
+    let small = Layout::from_size_align(24, 8).unwrap();
+    let above = unsafe { h.alloc(small) };
+    h.trim();
+    let (held, unused) = (h.footprint(), h.unused());
+    for p in below {
+        unsafe { h.dealloc(p, l) };
+    }
+    h.trim();
+    assert_eq!(h.footprint(), held, "a trim went past a block that lives");
+    assert_eq!(h.unused(), unused + 8 * chunk(l.size()), "the room below it");
+    unsafe { h.dealloc(above, small) };
+    h.trim();
+    assert!(h.footprint() <= TRIMMED && h.unused() == h.footprint());
 }
 
 // The defect the reservations exist to prevent: under a fresh-attach-per-call
@@ -888,6 +946,131 @@ fn what_can_be_done_without_takes_none_of_the_ballast() {
         m.assert_dead_untouched();
         m.assert_uncommitted_untouched();
     }
+}
+
+#[test]
+fn what_the_heap_has_free_is_had_and_nobody_is_asked_for_it() {
+    for size in [10 * KIB, 300 * KIB, MIB] {
+        let (m, h) = heap(RESERVATION_LEN);
+        let l = Layout::from_size_align(size, 8).unwrap();
+        assert!(h.lay_ballast(BALLAST));
+        assert!(h.alloc_at_hand(l).is_null(), "{size} bytes of a heap that has none free");
+        assert_eq!((h.ballast(), h.footprint(), m.cost()), (WHOLE, WHOLE, WHOLE));
+        // At the limit a block of any size is dlmalloc's, and one behind it keeps its place in the heap.
+        m.leave(0);
+        let small = Layout::from_size_align(KIB, 8).unwrap();
+        let (first, behind) = unsafe { (h.alloc(l), h.alloc(small)) };
+        assert!(!first.is_null() && !behind.is_null());
+        unsafe { fill(behind, KIB, 99) };
+        unsafe { h.dealloc(first, l) };
+        assert!(size < DIRECT_MIN || h.alloc_spare(l).is_null(), "control: the system has none");
+        let (had, commits) = ((h.ballast(), h.footprint()), m.commits.load(Ordering::SeqCst));
+        m.leave(4 * MIB);
+        let mut held = Vec::new();
+        loop {
+            let p = h.alloc_at_hand(l);
+            if p.is_null() {
+                break;
+            }
+            unsafe { fill(p, size, held.len()) };
+            held.push(p);
+        }
+        assert!(!held.is_empty() && held.contains(&first), "{} blocks of {size} bytes", held.len());
+        assert_eq!((h.ballast(), h.footprint()), had);
+        assert_eq!(m.commits.load(Ordering::SeqCst), commits, "nobody was asked");
+        unsafe { check(behind, KIB, 99) };
+        // The next one that is needed has all there is.
+        m.leave(0);
+        let p = unsafe { h.alloc(l) };
+        assert!(!p.is_null() && h.ballast() < had.0, "of the ballast");
+        unsafe { h.dealloc(p, l) };
+        for (k, &p) in held.iter().enumerate() {
+            unsafe {
+                check(p, size, k);
+                h.dealloc(p, l);
+            }
+        }
+        assert_eq!(h.footprint(), m.cost());
+        assert!(h.alloc_at_hand(Layout::from_size_align(KIB, DIRECT_MIN).unwrap()).is_null());
+        m.assert_dead_untouched();
+        m.assert_uncommitted_untouched();
+    }
+}
+
+/// `bytes` in blocks of several sizes, as a copy of a history is made of.
+fn copied(h: &Heap<&'static Mock>, bytes: usize) -> Vec<(*mut u8, Layout)> {
+    let (mut held, mut n) = (Vec::new(), 0);
+    for size in [40, 3 * KIB, 90 * KIB, 300 * KIB].into_iter().cycle() {
+        if n + size > bytes {
+            break;
+        }
+        let l = Layout::from_size_align(size, 8).unwrap();
+        let p = unsafe { h.alloc(l) };
+        assert!(!p.is_null(), "{size} bytes after {n}");
+        unsafe { fill(p, size, held.len()) };
+        held.push((p, l));
+        n += size;
+    }
+    held
+}
+
+#[test]
+fn a_ballast_made_larger_for_a_copy_keeps_what_it_was_for() {
+    let (frame, whole, copy) = (MIB, 2 * MIB, 3 * MIB);
+    // Control: bytes that were asked for and given back are not there for the copy.
+    let (m, h) = heap(RESERVATION_LEN);
+    assert!(h.lay_ballast(whole));
+    let l = Layout::from_size_align(copy, 8).unwrap();
+    let p = h.alloc_spare(l);
+    assert!(!p.is_null());
+    unsafe { h.dealloc(p, l) };
+    m.leave(0);
+    copied(&h, copy / 2);
+    assert!(h.ballast_lacks(frame) > 0, "{} left", h.ballast());
+
+    let (m, h) = heap(RESERVATION_LEN);
+    assert_eq!((h.ballast_lacks(1), h.ballast_lacks(0)), (PAGE + BESIDE, 0));
+    assert!(h.lay_ballast(whole));
+    assert_eq!((h.ballast_lacks(whole), h.ballast_lacks(whole + 1)), (0, PAGE));
+    assert_eq!(h.ballast_lacks(usize::MAX), usize::MAX);
+    // Asked for at once: a system that has too little says no before anybody has paid.
+    let commits = m.commits.load(Ordering::SeqCst);
+    assert!(h.fill_ballast(frame + copy) && h.ballast_lacks(frame + copy) == 0);
+    assert_eq!((h.ballast(), m.commits.load(Ordering::SeqCst)), (frame + copy + BESIDE, commits + 1));
+    assert!(h.fill_ballast(whole) && h.ballast() == frame + copy + BESIDE, "it has more than that");
+    // Somebody else has the rest of the account, and the copy takes half of what was asked for.
+    m.leave(0);
+    let held = copied(&h, copy / 2);
+    assert!(h.ballast_used() && h.ballast_lacks(frame + copy / 4) == 0, "{} left", h.ballast());
+    // It goes back to its size, and what it had more to the account, in steps: a thread that
+    // wants a block waits for one of them.
+    m.at_once.store(0, Ordering::SeqCst);
+    assert!(h.size_ballast(whole) && h.ballast() == whole + BESIDE && !h.ballast_used());
+    assert_eq!(m.at_once.load(Ordering::SeqCst), LAY_STEP);
+    assert_eq!(h.footprint(), m.cost());
+    // Refused, it is as it was, its size too.
+    m.leave(MIB);
+    for more in [2 * MIB, usize::MAX, usize::MAX - whole] {
+        assert!(!h.more_ballast(more) && h.ballast() == whole + BESIDE && !h.ballast_used());
+    }
+    for size in [whole + 2 * MIB, usize::MAX] {
+        assert!(!h.fill_ballast(size) && h.ballast() == whole + BESIDE && !h.ballast_used());
+    }
+    assert_eq!(h.footprint(), m.cost());
+    // A size alone asks for nothing.
+    assert!(h.size_ballast(2 * whole) && h.ballast() == whole + BESIDE && h.ballast_used());
+    assert!(h.more_ballast(MIB) && h.ballast() == whole + BESIDE + MIB && h.ballast_used());
+    assert!(!h.size_ballast(usize::MAX) && h.ballast() == whole + BESIDE + MIB);
+    assert!(h.lay_ballast(0) && h.ballast() == 0 && !h.ballast_used() && h.more_ballast(0));
+    for (k, &(p, l)) in held.iter().enumerate() {
+        unsafe {
+            check(p, l.size(), k);
+            h.dealloc(p, l);
+        }
+    }
+    assert_eq!(h.footprint(), m.cost());
+    m.assert_dead_untouched();
+    m.assert_uncommitted_untouched();
 }
 
 #[test]

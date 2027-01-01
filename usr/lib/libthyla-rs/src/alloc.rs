@@ -144,11 +144,28 @@ pub fn lay_ballast(bytes: usize) -> bool {
 /// # Safety
 /// The program's `#[global_allocator]` is [`ThylaAlloc`]: the list gives its block back to it.
 pub unsafe fn spare_vec<T>(n: usize) -> Option<Vec<T>> {
+    // SAFETY: the caller's word, and the heap's own block.
+    unsafe { vec_of(n, |l| HEAP.alloc_spare(l)) }
+}
+
+/// An empty list with room for `n`, of what the heap has free already: None when it has no such
+/// block, and nobody is asked for more.
+///
+/// # Safety
+/// As for [`spare_vec`].
+pub unsafe fn at_hand_vec<T>(n: usize) -> Option<Vec<T>> {
+    // SAFETY: the caller's word, and the heap's own block.
+    unsafe { vec_of(n, |l| HEAP.alloc_at_hand(l)) }
+}
+
+/// # Safety
+/// `block` gives one of the global allocator's, or null.
+unsafe fn vec_of<T>(n: usize, block: impl FnOnce(Layout) -> *mut u8) -> Option<Vec<T>> {
     let layout = Layout::array::<T>(n).ok()?;
     if layout.size() == 0 {
         return Some(Vec::new());
     }
-    let p = HEAP.alloc_spare(layout);
+    let p = block(layout);
     // SAFETY: a block of the global allocator's, of a list's layout with room for `n`.
     (!p.is_null()).then(|| unsafe { Vec::from_raw_parts(p.cast(), 0, n) })
 }
@@ -158,10 +175,37 @@ pub fn ballast() -> usize {
     HEAP.ballast()
 }
 
+/// The bytes that what is there of the ballast lacks to be enough for a block of `bytes`.
+pub fn ballast_lacks(bytes: usize) -> usize {
+    HEAP.ballast_lacks(bytes)
+}
+
+/// The ballast gets what it lacks to be enough for a block of `bytes`, or nothing.
+pub fn fill_ballast(bytes: usize) -> bool {
+    HEAP.fill_ballast(bytes)
+}
+
+/// So many bytes more for the ballast than are there, or none of them.
+pub fn more_ballast(bytes: usize) -> bool {
+    HEAP.more_ballast(bytes)
+}
+
+/// The ballast is to be enough for a block of `bytes` from now on. What it has beyond that goes
+/// back, and what it lacks nobody is asked for.
+pub fn size_ballast(bytes: usize) -> bool {
+    HEAP.size_ballast(bytes)
+}
+
 /// Whether the ballast is not whole: the heap was refused memory, or there was no
 /// room to lay it.
 pub fn ballast_used() -> bool {
     HEAP.ballast_used()
+}
+
+/// Bytes of the footprint that no block has and [`trim`] cannot give back, for a block that lives
+/// lies behind them. For a measurement: it looks at every block.
+pub fn unused() -> usize {
+    HEAP.unused()
 }
 
 /// How many reservations dlmalloc's segments occupy.

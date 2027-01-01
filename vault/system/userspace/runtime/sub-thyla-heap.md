@@ -18,7 +18,7 @@ abis: []
 design:
   - "docs/ARCHITECTURE.md section 6.5"
 created: 2026-09-24
-updated: 2026-12-27
+updated: 2026-12-31
 ---
 ## Purpose
 
@@ -49,11 +49,17 @@ and the fixed 16 to 192 MiB variants six programs declared (B-1c, 2026-09-24;
   `dec-2026-12-26-heap-commit`; SHARED-MEMORY-ACCOUNTING 21).
 - `lay_ballast(bytes)` commits memory behind the end of the heap that nobody gets, enough for a block of that size, and
   brings a ballast that is there to another size. What the kernel refuses the heap comes from it, without a call.
-  `ballast()` is what is there of it, `ballast_used()` whether some lacks.
+  `ballast()` is what is there of it, `ballast_used()` whether some lacks, `ballast_lacks(bytes)` what it lacks to be
+  enough for a block of that size. A size of 0 is no ballast. It is two calls in one: `size_ballast(bytes)` says how large it is to be, gives back
+  what is beyond that and asks nobody for more, in steps of `LAY_STEP` with the lock let go in between, and `fill_ballast(bytes)` asks for
+  what it lacks, or changes nothing. `more_ballast(bytes)` is the same for so many beyond what is there. What is asked for is worked out and committed in
+  one hold of the lock and one call: the kernel then refuses it before anybody has paid, and no trim comes in between (S29-823). A program that is about to make many blocks which cannot fail asks for more
+  first and says the size again after them: then nobody else has the memory in between (S29-819).
 - A block that is refused a reservation of its own comes from dlmalloc, if that has the room, unless its
   alignment is 256 KiB or more. Its free and its realloc find that out by its address (`Reservations::holds`).
 - `alloc_spare(layout)` is `alloc` for what the program can do without: a refusal is the answer, and the
-  ballast stays.
+  ballast stays. `alloc_at_hand(layout)` asks nobody, neither the system nor the ballast: it is a block of any size that dlmalloc has free, such as a hole between
+  blocks that live, which no trim gives back, or null. `Asks` in the table says who may be asked while dlmalloc looks.
 - A refusal returns null. There is no fixed size and no initialization: the heap
   is a constant static, and nothing is reserved before the first allocation.
 - `footprint()` is every byte the heap holds from the system: what dlmalloc has
@@ -63,6 +69,10 @@ and the fixed 16 to 192 MiB variants six programs declared (B-1c, 2026-09-24;
   the page tables and pagemap nodes that map them, about one page in 256. `peak()` is the most the footprint has been
   since `reset_peak()`, counted where it grows. `trim()` gives back what dlmalloc
   can now; `reservations()` counts dlmalloc's segments.
+- `unused()` is what of dlmalloc's segments no block has: the room between blocks that live, which no
+  trim gives back while one lives behind it, and what a trim leaves at the end. It walks every chunk
+  by its header under the lock, so it is for a measurement and no program asks in ordinary use. It is how
+  `ls-halcyon-footprint` tells a loss from a block that keeps the heap's end where it is (S29-842).
 - `alloc_zeroed` of a direct block is a fresh reservation and is not written; a
   small one is dlmalloc's `calloc`, which clears it (no chunk here is mmapped, so
   dlmalloc never trusts the platform's zeroes).
@@ -213,7 +223,7 @@ bump rollback against dlmalloc's own trim arithmetic), segment merging (a carve
 that fills its reservation or a reservation landing against a segment),
 accounting drift between the footprint and the kernel's census, the realloc
 paths across the threshold, alignment past a page, and overflow in the length
-arithmetic. Host tests (sixteen, `cargo test -p thyla-heap --target
+arithmetic. Host tests (twenty-seven, `cargo test -p thyla-heap --target
 aarch64-apple-darwin`) run the real dlmalloc over the real `Reservations` with a
 first-fit model of the kernel that poisons every page it takes back, counts what is committed against a limit
 and finds a store to a page that is not; thirteen

@@ -199,6 +199,11 @@ C fixtures passed on Linux/aarch64 on September 24; no clipboard runtime is yet
 implemented or claimed. This checkpoint has single-agent self-review under the
 operator's direction, not an independent adversarial audit.
 
+Since December 30 the replies are asked as closely as the requests: a byte too many,
+reserved words, each of Hello's limits, numbers that name nothing, and the limits of a
+chunk and a label in both directions. In the 80-byte ownership records every byte that a
+kind does not use has to be zero, for each kind.
+
 `theme::DAYLIGHT` is the `Theme` (colours + syntax), `theme::METRICS` the
 `Metrics`, `theme::hairline(&Theme)` the derived rule colour, and
 `theme::daylight_palette()` the `vt::Palette` a per-tile kaua-term stamps its
