@@ -358,17 +358,11 @@ Tab::Tab(TabClient& client, Number number, WKPageConfigurationRef configuration,
 
 void Tab::ask(Question&& question)
 {
+    static constexpr size_t most = mostQuestions;
     if (m_sheet) {
-        // A server wait has its own promised place even if four other
-        // questions arrived while the server was thinking.
-        size_t count = m_sheet->question().outlivesPage == question.outlivesPage;
-        for (auto& waiting : m_questions)
-            count += waiting.outlivesPage == question.outlivesPage;
-        if (count >= (question.outlivesPage ? mostDownloadQuestions : mostQuestions)) {
-            if (question.outlivesPage)
-                tellOfFile("Eight files are waiting already, so Boosty has refused this file."_s);
-            else if (question.files)
-                tellOfFile("Four questions are waiting already, so Boosty has refused this file."_s);
+        if (m_questions.size() + 1 >= most) {
+            if (question.outlivesPage || question.files)
+                m_client.tell(*this, "Four questions are waiting already, so Boosty has refused this file."_s);
             return question.answer({ });
         }
         m_questions.append(WTF::move(question));
@@ -418,40 +412,13 @@ void Tab::askAboutPage(Question&& question, bool ofPage)
     ask(WTF::move(question));
 }
 
-void Tab::tellOfFile(const String& words)
-{
-    if (m_isVisible)
-        m_client.tell(*this, words, TabClient::Until::UserActsEvenAfterClose);
-    else
-        m_fileNotice = words;
-}
-
-void Tab::keepFileNotice(const String& words)
-{
-    // A newer notice already kept for this tab takes precedence.
-    if (m_fileNotice.isNull())
-        m_fileNotice = words;
-}
-
-void Tab::askAboutDownload(Question&& question, bool samePage)
-{
-    question.outlivesPage = true;
-    if (samePage) {
-        if (m_isPageSilenced)
-            tellOfFile("You wanted no more questions from this page, so its file is not saved."_s);
-        return askAboutPage(WTF::move(question));
-    }
-    question.pageEnded(++m_earlierQuestions > 1);
-    ask(WTF::move(question));
-}
-
 // Only a file question can move. Its answer belongs to Downloads, never to the old tab.
-// Publish the entire queue before any answer can go back to the window.
+// Publish the entire queue before telling the window, without running any answers here.
 void Tab::takeFileQuestionsFrom(Tab& old)
 {
     Deque<Question> staying;
     auto receive = [&](Question&& question) {
-        question.pageEnded(++m_earlierQuestions > 1);
+        question.pageEnded();
         if (m_sheet)
             m_questions.append(WTF::move(question));
         else
@@ -558,21 +525,15 @@ void Tab::answered()
 {
     // The answer goes out with the box, after the next question has its place.
     auto done = std::exchange(m_sheet, m_questions.isEmpty() ? nullptr : makeUnique<Sheet>(m_questions.takeFirst()));
-    bool page = done->silencesPage();
-    if (!page && !done->silencesEarlierFiles())
-        return changed();
-
-    // The answer can remove its own record or call back into this tab.
-    // Mark the waiting group and take its numbers before giving any answer.
-    if (page)
+    bool silence = done->silencesPage();
+    if (silence)
         m_isPageSilenced = true;
-    auto marked = m_client.silenceFiles(number(), page ? 0 : done->question().downloadNumber);
     changed();
-    done = nullptr;
-    refuseWaiting([&](auto& question) {
-        return (page && question.isOfPage) || (question.downloadNumber && marked.contains(question.downloadNumber));
-    });
-    changed();
+    if (silence) {
+        done = nullptr;
+        refuseWaiting([](auto& question) { return question.isOfPage; });
+        changed();
+    }
 }
 
 // The one that is there and those that wait, each only when it is meant. An answer may lead back here, so everything has its place before the first is given.
@@ -593,23 +554,17 @@ void Tab::refuseWaiting(const Function<bool(const Question&)>& isMeant)
 }
 
 // Nobody is there any more to whom an answer would be one. What the user is asked about a file goes on without the page that it came from.
-void Tab::dropQuestions(End end)
+void Tab::dropQuestions(bool isTabGone)
 {
-    if (end == End::TabClosed)
-        return refuseWaiting([](auto&) { return true; });
-
-    // A crash or sleep ends the visit, but no new page needs room yet.
-    // Count each surviving question only on its first change of group.
-    m_client.pageEnded(*this, end == End::NewPage);
     m_questionsOfPage = 0;
     m_isPageSilenced = false;
-    if (m_sheet && m_sheet->question().outlivesPage && m_sheet->question().isOfPage)
-        m_sheet->pageEnded(++m_earlierQuestions > 1);
+    if (m_sheet && m_sheet->question().outlivesPage)
+        m_sheet->pageEnded();
     for (auto& question : m_questions) {
-        if (question.outlivesPage && question.isOfPage)
-            question.pageEnded(++m_earlierQuestions > 1);
+        if (question.outlivesPage)
+            question.pageEnded();
     }
-    refuseWaiting([](auto& question) { return !question.outlivesPage; });
+    refuseWaiting([&](auto& question) { return isTabGone || !question.outlivesPage; });
 }
 
 bool Tab::mayClose()
@@ -623,7 +578,7 @@ bool Tab::mayClose()
 
 Tab::~Tab()
 {
-    dropQuestions(End::TabClosed);
+    dropQuestions(true);
     WKPageSetFormRefusedCallback(page(), nullptr, nullptr);
     WKPageSetFoundWordsCallback(page(), nullptr, nullptr);
     WKPageSetListClient(page(), nullptr);
@@ -769,7 +724,7 @@ void Tab::endProcess(const String& words)
         return;
     if (m_hasPage && m_end.isNull() && !words.isNull())
         m_end = withWayBack(words);
-    dropQuestions(End::Process);
+    dropQuestions();
     m_isEndingProcess = true;
     WKPageTerminate(page());
     m_isEndingProcess = false;
@@ -778,11 +733,6 @@ void Tab::endProcess(const String& words)
 int Tab::processIdentifier() const
 {
     return WKPageGetProcessIdentifier(page());
-}
-
-bool Tab::wasRecentlyVisible(MonotonicTime when) const
-{
-    return m_isVisible || (m_hasBeenVisible && when - m_lastSeen < 30_s);
 }
 
 bool Tab::maySleep() const
@@ -908,7 +858,7 @@ Tab::Trouble Tab::troubleOfEnd() const
 
 void Tab::processEnded(const String& words)
 {
-    dropQuestions(End::Process);
+    dropQuestions();
     bool wasThere = m_hasPage && m_end.isNull();
     if (wasThere)
         m_end = words;
@@ -996,8 +946,9 @@ void Tab::pageCame(WKNavigationRef navigation)
         m_navigation = nullptr;
     }
     ++m_pagesSoFar;
+    m_client.pageChanged(*this);
     m_cameAt = MonotonicTime::now();
-    dropQuestions(End::NewPage);
+    dropQuestions();
     m_isClosing = false;
     m_isAsleep = false;
     // What the user pressed was the page's before this one.
@@ -1142,11 +1093,7 @@ void Tab::setState(bool isVisible, bool isActive, bool hasKeys)
     if (std::exchange(m_isVisible, isVisible) != isVisible || isFirst) {
         if (!isFirst)
             m_lastSeen = MonotonicTime::now();
-        if (isVisible)
-            m_hasBeenVisible = true;
         WKViewSetVisible(m_view.get(), isVisible);
-        if (isVisible && !m_fileNotice.isNull())
-            tellOfFile(takeFileNotice());
     }
     if (std::exchange(m_isActive, isActive) != isActive || isFirst)
         WKViewSetActive(m_view.get(), isActive);

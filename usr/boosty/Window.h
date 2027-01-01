@@ -75,10 +75,9 @@ private:
     void openBehind(Tab& opener, WKURLRequestRef) final;
     void tabAsksToClose(Tab&) final;
     void fileComes(Tab&, WKDownloadRef) final;
-    void pageEnded(Tab&, bool makeRoom) final;
-    Vector<uint64_t> silenceFiles(uint64_t tab, uint64_t number) final { return m_files.silenceFiles(tab, number); }
-    bool awaitsFile(uint64_t tab) const final { return m_files.keepsAwake(tab); }
-    void filesChanged(uint64_t tab, const String& notice);
+    void pageChanged(Tab&) final;
+    bool awaitsFile(uint64_t tab) const final { return m_files.awaitingServer(tab); }
+    void filesChanged();
     void tell(Tab&, const String&, Until = Until::UserActs) final;
 
     Tab* current() const { return m_current < m_tabs.size() ? m_tabs[m_current].get() : nullptr; }
@@ -218,7 +217,7 @@ private:
     // For what may answer when the window is no more.
     const Box<Window*> m_self { Box<Window*>::create(this) };
     // A file outlives the tab that it came with.
-    Downloads m_files { [this](uint64_t tab, const String& notice) { filesChanged(tab, notice); } };
+    Downloads m_files { [this] { filesChanged(); } };
     // The user has heard that a file is on its way still, and that it ends with the window.
     bool m_isToldOfFiles { false };
     Vector<std::unique_ptr<Tab>> m_tabs;
@@ -228,10 +227,8 @@ private:
     RunLoop::Timer m_wakeTimer;
     String m_title;
     String m_notice;
-    // A wait ends with its page. A file notice can outlive it.
+    // It says that a page is awaited, and goes with that.
     Until m_noticeUntil { Until::UserActs };
-    Tab::Number m_fileNoticeTab { 0 };
-    std::optional<MonotonicTime> m_fileNoticeShownAt;
     IntRect m_sheetRect; // as it was painted
     std::unique_ptr<Finder> m_finder;
     uint64_t m_finderNumber { 0 };

@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 """boosty-peer.py DIR -- the host's side of ls-halcyon-session-boosty.exp: a page over TLS that only our own authority vouches for.
 
-Makes curl-peer.py's certificates in DIR (new each run) and prints "ports CA TLS FILE NUMBERS" when all listen. It ends with the process that started it.
+Makes curl-peer.py's certificates in DIR (new each run) and prints "ports CA TLS FILE" when all listen. It ends with the process that started it.
 
   CA    whoever connects gets the authority's certificate, and the connection's end
   TLS   GET / answers with the page below; its certificate names 10.0.2.2
   FILE  what comes is written to DIR/taken, up to the connection's end
-  NUMBERS  GET /N answers, without TLS, with a small page whose title is "number N"
 
-stdout tells what a client did, one line each: "handed", "taken N" with the number of bytes, "refused REASON" for a handshake that the client gave up, "asked VERSION LINE" for a request over TLS, "number N" for a page
-with a number.
+stdout tells what a client did, one line each: "handed", "taken N" with the number of bytes, "refused REASON" for a handshake that the client gave up, "asked VERSION LINE" for a request.
 """
 import http.server
 import importlib.util
@@ -64,25 +62,6 @@ class Page(http.server.BaseHTTPRequestHandler):
         pass
 
 
-class Number(http.server.BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def do_GET(self):
-        number = self.path[1:]
-        found = number.isascii() and number.isdigit()
-        if found:
-            say("number", number)
-        body = b"<!DOCTYPE html><title>number %s</title><p>One of many." % number.encode() if found else b""
-        self.send_response(200 if found else 404)
-        for name, value in (("Content-Type", "text/html"), ("Content-Length", str(len(body))), ("Cache-Control", "no-store")):
-            self.send_header(name, value)
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *_):
-        pass
-
-
 class Secure(curl_peer.Server):
     def finish_request(self, request, client):
         try:
@@ -95,13 +74,13 @@ def main():
     d = sys.argv[1]
     threading.Thread(target=curl_peer.with_parent, args=(os.getppid(),), daemon=True).start()
     curl_peer.certificates(d)
-    authority, taker, numbers = (curl_peer.Server(("127.0.0.1", 0), handler) for handler in (Authority, Taker, Number))
+    authority, taker = (curl_peer.Server(("127.0.0.1", 0), handler) for handler in (Authority, Taker))
     page = Secure(("127.0.0.1", 0), Page)
     page.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     page.context.load_cert_chain(f"{d}/peer.pem", f"{d}/peer.key")
-    for server in (authority, taker, numbers):
+    for server in (authority, taker):
         threading.Thread(target=server.serve_forever, daemon=True).start()
-    say("ports", *(server.server_address[1] for server in (authority, page, taker, numbers)))
+    say("ports", *(server.server_address[1] for server in (authority, page, taker)))
     page.serve_forever()
 
 

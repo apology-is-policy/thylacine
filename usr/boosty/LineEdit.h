@@ -21,7 +21,6 @@ public:
 
     void setText(const String&);
     void selectAll();
-    bool fits(StringView) const;
     void insert(StringView);
     void move(Unit, bool isForward, bool extends);
     void erase(Unit, bool isForward);
@@ -30,7 +29,6 @@ public:
 private:
     unsigned next(unsigned offset, Unit, bool isForward) const;
     void eraseSelection();
-    unsigned roomForInsert() const { return longest - (m_text.length() - (selectionEnd() - selectionStart())); }
 
     String m_text { emptyString() };
     unsigned m_caret { 0 };

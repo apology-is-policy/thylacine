@@ -157,23 +157,8 @@ at the end of a line cancels the transfer or removes the line. Closing the
 window cancels unfinished downloads. The first attempt to close it displays
 a warning and leaves the window open.
 
-Up to four files from the current page and four from earlier pages of the
-same tab can wait for their server or for your answer. Questions already
-asked keep their places when you change pages. A minute of silence from
-the server normally ends the transfer. If the tab sleeps, pending files
-keep their places. When you save a file that a website's worker is still
-making, Boosty keeps the tab awake until the transfer ends.
-
-From the second question about files from earlier pages, Ctrl+Enter refuses
-the files already waiting from that website in this tab. For pages without
-a website it applies to that visit alone. The choice follows those files
-if they move to another tab. The current page can still ask its own questions.
-Closing the tab ends its pending requests. If
-the page closes itself, the requests pass to the tab that opened it. When
-that tab cannot take them, they stay in the original tab without the page.
-A download notice still on screen when the page closes itself stays available
-in the tab that takes its place or receives its requests. If you pass through
-a tab in less than half a second, its download notice waits for your return.
+Up to four files of a tab can wait for your answer or for their server. Boosty
+refuses further ones and says so. Closing the tab ends those that are waiting.
 
 ### Give a file to a page
 
@@ -202,9 +187,7 @@ are treated alike.
 Select text in a page and press Ctrl+C to copy it, and Ctrl+V to paste it into
 a form, the address line or the finder. Ctrl+Shift+V pastes plain text without
 its formatting. The right mouse button opens a menu with the same actions, and
-with the actions for a link when the pointer is on one. When you paste from
-another website, Boosty keeps text, links, pictures and basic formatting
-but leaves out controls, embedded pages and media players.
+with the actions for a link when the pointer is on one.
 
 Selected text, links and the things that a page offers for it can be dragged to
 another place in the same page. The sign beside the pointer shows whether that

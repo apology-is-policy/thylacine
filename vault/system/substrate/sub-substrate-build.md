@@ -59,7 +59,7 @@ locks: []
 abis: []
 design: ["docs/TOOLING.md", "docs/BOARD-CARD-WARDEN.md"]
 created: 2026-08-01
-updated: 2027-01-01
+updated: 2026-12-31
 ---
 ## The kernel by itself (2026-12-30)
 
@@ -966,10 +966,6 @@ left alone, never converted. `test-forage.sh` C1-C9 drive the outcomes against a
 local upstream with no network: C6-C8 a stacked series (fresh, idempotent, from a
 prefix), C9 an extra hunk in a named file; against the per-patch forage that
 preceded gcpark, C7 and C9 fail.
-
-The sparse list includes `Source/WebKit/UIProcess/Downloads` so patch 0015 can change
-`DownloadProxy` on a fresh checkout. A sibling directory under `UIProcess` only brings
-in the files at that level.
 
 *The build re-checks the checkout from its own side.* `webkit_checkout_ok`
 requires the pin to be an ancestor of HEAD, a clean tree, and HEAD's tree to be
