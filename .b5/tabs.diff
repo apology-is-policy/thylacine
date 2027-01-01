@@ -11559,10 +11559,10 @@ index 3f538079b9..b5b3ca0a33 100644
      PostMessageToServiceWorker(WebCore::ServiceWorkerIdentifier destinationIdentifier, struct WebCore::MessageWithMessagePorts message, WebCore::ServiceWorkerOrClientData sourceData)
      FireInstallEvent(WebCore::ServiceWorkerIdentifier identifier)
 diff --git a/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp b/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp
-index ea2f211370..772bacaeaa 100644
+index ea2f211370..ba23e45cfb 100644
 --- a/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp
 +++ b/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp
-@@ -103,28 +103,9 @@ void WebServiceWorkerFetchTaskClient::didReceiveDataInternal(const SharedBuffer&
+@@ -103,28 +103,20 @@ void WebServiceWorkerFetchTaskClient::didReceiveDataInternal(const SharedBuffer&
      }
  
  #if PLATFORM(THYLACINE)
@@ -11586,21 +11586,34 @@ index ea2f211370..772bacaeaa 100644
 -        if (send(piece.get()) != IPC::Error::NoError) {
 -            didFailInternal(internalError(URL { }));
 -            return;
--        }
--        bytes = bytes.subspan(count);
 +    if (buffer.size()) {
-+        m_pendingData.append(Ref { buffer });
++        // Send the first chunk immediately. Only collect small chunks
++        // while a receipt is due, so an open stream always has a way to
++        // flush its tail even if the producer is waiting for the page.
++        if (!m_inFlight.isEmpty() && buffer.size() < groupBytes) {
++            m_smallData.append(buffer);
++            if (++m_smallCount < groupChunks && m_smallData.size() < groupBytes)
++                return;
++            queueSmallChunks();
++        } else {
++            queueSmallChunks();
++            m_pendingData.append(Ref { buffer });
+         }
+-        bytes = bytes.subspan(count);
 +        sendPieces();
      }
  #else
      if (m_isDownload)
-@@ -134,6 +115,82 @@ void WebServiceWorkerFetchTaskClient::didReceiveDataInternal(const SharedBuffer&
+@@ -134,6 +126,95 @@ void WebServiceWorkerFetchTaskClient::didReceiveDataInternal(const SharedBuffer&
  #endif
  }
  
 +#if PLATFORM(THYLACINE)
 +void WebServiceWorkerFetchTaskClient::sendPieces()
 +{
++    if (m_inFlight.isEmpty())
++        queueSmallChunks();
++
 +    // Split lazily. Do not copy all the pieces of a large array into IPC
 +    // while the writer is blocked. Reserve each number before publishing.
 +    RefPtr connection = m_connection;
@@ -11629,8 +11642,18 @@ index ea2f211370..772bacaeaa 100644
 +    }
 +}
 +
++void WebServiceWorkerFetchTaskClient::queueSmallChunks()
++{
++    if (!m_smallCount)
++        return;
++    m_pendingData.append(m_smallData.takeBufferAsContiguous());
++    m_smallCount = 0;
++}
++
 +void WebServiceWorkerFetchTaskClient::clearPieces()
 +{
++    m_smallData.reset();
++    m_smallCount = 0;
 +    m_pendingData.clear();
 +    m_pendingOffset = 0;
 +    m_inFlight.clear();
@@ -11677,11 +11700,17 @@ index ea2f211370..772bacaeaa 100644
  void WebServiceWorkerFetchTaskClient::didReceiveFormDataAndFinish(Ref<FormData>&& formData)
  {
      Locker lock(m_connectionLock);
-@@ -263,6 +320,20 @@ void WebServiceWorkerFetchTaskClient::didFinishInternal(const NetworkLoadMetrics
+@@ -263,6 +344,26 @@ void WebServiceWorkerFetchTaskClient::didFinishInternal(const NetworkLoadMetrics
          return;
      }
  
 +#if PLATFORM(THYLACINE)
++    if (m_smallCount) {
++        queueSmallChunks();
++        sendPieces();
++        if (!m_connection)
++            return;
++    }
 +    if (!m_inFlight.isEmpty()) {
 +        if (!m_didFinish)
 +            m_networkLoadMetrics = metrics.isolatedCopy();
@@ -11698,7 +11727,7 @@ index ea2f211370..772bacaeaa 100644
      if (m_isDownload)
          connection->send(Messages::ServiceWorkerDownloadTask::DidFinish { }, m_fetchIdentifier);
      else
-@@ -295,6 +366,10 @@ void WebServiceWorkerFetchTaskClient::doCancel()
+@@ -295,6 +396,10 @@ void WebServiceWorkerFetchTaskClient::doCancel()
      {
          Locker lock(m_connectionLock);
          m_connection = nullptr;
@@ -11709,7 +11738,7 @@ index ea2f211370..772bacaeaa 100644
      }
  
      if (m_cancelledCallback)
-@@ -347,12 +422,21 @@ void WebServiceWorkerFetchTaskClient::continueDidReceiveResponse()
+@@ -347,12 +452,21 @@ void WebServiceWorkerFetchTaskClient::continueDidReceiveResponse()
      }, [this](const SharedBufferBuilder& buffer) {
          assertIsHeld(m_connectionLock);
  #if PLATFORM(THYLACINE)
@@ -11737,7 +11766,7 @@ index ea2f211370..772bacaeaa 100644
  #else
          didReceiveDataInternal(buffer.copyBuffer()->makeContiguous());
  #endif
-@@ -371,6 +455,9 @@ void WebServiceWorkerFetchTaskClient::continueDidReceiveResponse()
+@@ -371,6 +485,9 @@ void WebServiceWorkerFetchTaskClient::continueDidReceiveResponse()
  void WebServiceWorkerFetchTaskClient::cleanup()
  {
      m_connection = nullptr;
@@ -11747,7 +11776,7 @@ index ea2f211370..772bacaeaa 100644
      SWContextManager::singleton().removeFetch(m_serviceWorkerIdentifier, m_serverConnectionIdentifier, m_fetchIdentifier, m_needsContinueDidReceiveResponseMessage);
  }
  
-@@ -387,12 +474,20 @@ void WebServiceWorkerFetchTaskClient::contextIsStopping()
+@@ -387,12 +504,20 @@ void WebServiceWorkerFetchTaskClient::contextIsStopping()
          return;
      }
  
@@ -11771,7 +11800,7 @@ index ea2f211370..772bacaeaa 100644
          connection->send(Messages::ServiceWorkerDownloadTask::DidFail { internalError(URL { }) }, m_fetchIdentifier);
          cleanup();
 diff --git a/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.h b/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.h
-index b58fdf2166..b3bfd205c0 100644
+index b58fdf2166..624ac14132 100644
 --- a/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.h
 +++ b/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.h
 @@ -34,6 +34,10 @@
@@ -11785,20 +11814,21 @@ index b58fdf2166..b3bfd205c0 100644
  #include <wtf/TZoneMalloc.h>
  #include <wtf/UniqueRef.h>
  
-@@ -76,6 +80,12 @@ private:
+@@ -76,6 +80,13 @@ private:
      void contextIsStopping() final;
  
      void didReceiveDataInternal(const WebCore::SharedBuffer&) WTF_REQUIRES_LOCK(m_connectionLock);
 +#if PLATFORM(THYLACINE)
 +    std::optional<DecisionKey> pauseForDelivery(bool stream) final;
 +    bool canContinueFetch(uint64_t piece) final;
++    void queueSmallChunks() WTF_REQUIRES_LOCK(m_connectionLock);
 +    void sendPieces() WTF_REQUIRES_LOCK(m_connectionLock);
 +    void clearPieces() WTF_REQUIRES_LOCK(m_connectionLock);
 +#endif
      void didReceiveFormDataAndFinishInternal(Ref<WebCore::FormData>&&) WTF_REQUIRES_LOCK(m_connectionLock);
      void didFailInternal(const WebCore::ResourceError&) WTF_REQUIRES_LOCK(m_connectionLock);
      void didFinishInternal(const WebCore::NetworkLoadMetrics&) WTF_REQUIRES_LOCK(m_connectionLock);
-@@ -111,6 +121,17 @@ private:
+@@ -111,6 +122,21 @@ private:
  
      Lock m_connectionLock;
      RefPtr<IPC::Connection> m_connection WTF_GUARDED_BY_LOCK(m_connectionLock);
@@ -11807,6 +11837,10 @@ index b58fdf2166..b3bfd205c0 100644
 +    // buffer needs one offset, independent of how many pieces it spans.
 +    static constexpr unsigned maxPieces = 8;
 +    static constexpr size_t maxPieceSize = 1024 * 1024;
++    static constexpr size_t groupBytes = 256 * 1024;
++    static constexpr unsigned groupChunks = 64;
++    WebCore::SharedBufferBuilder m_smallData WTF_GUARDED_BY_LOCK(m_connectionLock);
++    unsigned m_smallCount WTF_GUARDED_BY_LOCK(m_connectionLock) { 0 };
 +    bool m_contextStopped WTF_GUARDED_BY_LOCK(m_connectionLock) { false };
 +    Deque<Ref<const WebCore::SharedBuffer>> m_pendingData WTF_GUARDED_BY_LOCK(m_connectionLock);
 +    size_t m_pendingOffset WTF_GUARDED_BY_LOCK(m_connectionLock) { 0 };
