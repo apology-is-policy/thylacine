@@ -1011,6 +1011,7 @@ stat of its path, which a rename in between could point at another directory (M1
 `File::open_at(name, omode)` (SYS_OPENAT relative to the handle; `T_OPATH | T_ONOFOLLOW` examines an entry without
 following it), `unlink_at(name, dir)`, `rename_at(old, &to, new)`, `File::sync_all()` (SYS_FSYNC) and
 `ReadDir::from_file(f)` (the listing of a directory already opened for reading).
+A `ReadDir` never yields `.` or `..`, although Stratum lists both in every directory: a walk that enters them has no end.
 `File::reached_by()` is the kernel's name of an open file, with every link on the way followed (SYS_FD2PATH). It is of
 the moment of the opening, so a caller looks at that name again and compares before it relies on it (nora does).
 `fs::install(f, tmp, path, data)` gives a file new content, whole or not at all: it writes `data` to `f`, just created

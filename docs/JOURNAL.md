@@ -23,6 +23,16 @@ needed the operator.
 
 ---
 
+## 2027-01-01 -- main: two names that no listing should hand on
+
+**What misled a probe.** A test that counted the fonts of an image by listing a directory was two too high, and another one called empty places full. The file server lists `.` and `..` in every directory; the kernel's own directories do not, and `fs::read_dir` of the native library handed on what it got.
+
+**What it meant outside the tests.** All 31 users of the listing were read. Nothing that deletes, moves, copies or searches entered them, because each of those passed over the two itself. But the shell's `.*` named the parent in a home directory, and `pelt -a` walked into the directory it was in until its limit stopped it. Now the listing leaves the two out for everybody.
+
+**A test that read what nobody had read.** The scenario asks `pelt -a` for "0 directories, 2 files" and got the right tree, and under it "0 directoryies, 2 files": the plural's ending without the y taken away. No test had looked at that line since the program was written. It is cured here, and the scenario was run again over a new image.
+
+**What it covers.** Native programs in Rust that list through `fs::read_dir`. C programs on Pouch have a listing of their own and are as they were. Run on the Mac with the browser's window on top of this main: the host gate (62 checkers, 634 legs, before the word in pelt was cured), then over a new image the whole boot with its suite (3601 of 3605, 4 skipped) and ergo-1 with its new leg, all green.
+
 ## 2027-01-01 -- leda and Astra: a start that writes, rehearsed to its last byte
 
 **What it is.** The next start of the uConsole writes 104 listed places into the card's third partition, from RAM and with no pool, reads them back and stops (BOARD-STORAGE-DESIGN 13). What is on the card says the Mac, from two pictures of every byte, one from before the start and one from behind it. The operator approved the plan and the third file of the card's server, `health` (votes 65 and 66, 2026-12-31). That is a yes to build and to rehearse. No card was prepared, and the unit has not been touched.
