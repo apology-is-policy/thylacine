@@ -7,6 +7,7 @@
 #include <WebKit/WKBase.h>
 #include <WebKit/WKRetainPtr.h>
 #include "Sheet.h"
+#include <utility>
 #include <wtf/Deque.h>
 #include <WebKit/WKOpenPanelResultListener.h>
 #include <wtf/RunLoop.h>
@@ -38,7 +39,7 @@ public:
     virtual void tabAsksToClose(Tab&) = 0;
     // What the page's network sends is a file and no page.
     virtual void fileComes(Tab&, WKDownloadRef) = 0;
-    virtual void pageChanged(Tab&) = 0;
+    virtual void pageEnded(Tab&) = 0;
     virtual bool awaitsFile(uint64_t tab) const = 0;
     // What the page's <select> at a place of the page offers, in the page's words. To be answered by WKPageAnswerList.
     virtual void pageOffers(Tab&, Vector<MenuItem>&&, int chosen, const IntRect&) = 0;
@@ -133,9 +134,11 @@ public:
     void lookFor(const String& words, bool isBackwards, unsigned most);
     // A question that comes of what the page does. Whoever asks once more may be asked to be quiet.
     void askAboutPage(Question&&, bool ofPage = true);
-    bool hasRoomFor(size_t count) const { return !!m_sheet + m_questions.size() + count <= mostQuestions; }
+    void askAboutDownload(Question&&, bool samePage);
     void takeFileQuestionsFrom(Tab&);
-    bool isPageSilenced() const { return m_isPageSilenced; }
+    void earlierFilesEnded() { m_earlierQuestions = 0; m_earlierSilenced = false; }
+    void tellOfFile(const String&);
+    String takeFileNotice() { return std::exchange(m_fileNotice, { }); }
     bool isWrittenIn() const { return m_writtenPage && m_writtenPage == m_pagesSoFar; }
     void wasWrittenIn() { m_writtenPage = m_pagesSoFar; }
     // Its user has navigated in this tab or given input to its page, even before the first load finished.
@@ -237,11 +240,14 @@ private:
     WKRetainPtr<WKViewRef> m_view;
 
     std::unique_ptr<Chooser> m_chooser;
-    static constexpr size_t mostQuestions = 4;
+    static constexpr size_t mostQuestions = 4, mostDownloadQuestions = 8;
     std::unique_ptr<Sheet> m_sheet;
     Deque<Question> m_questions; // those after it
     unsigned m_questionsOfPage { 0 };
     bool m_isPageSilenced { false };
+    unsigned m_earlierQuestions { 0 };
+    bool m_earlierSilenced { false };
+    String m_fileNotice;
     bool m_isClosing { false }; // its user has said so
 
     // What the user asked for: until its page is there, or, with a trouble, until something else is done.

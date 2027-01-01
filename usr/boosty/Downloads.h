@@ -35,18 +35,22 @@ class Downloads final : public CanMakeWeakPtr<Downloads>, public CanMakeCheckedP
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(Downloads);
     WTF_MAKE_NONCOPYABLE(Downloads);
 public:
-    explicit Downloads(Function<void()>&& changed);
+    // A tab number accompanies the end of a wait. Only an unannounced
+    // failure needs a separate notice instead of a download line.
+    explicit Downloads(Function<void(uint64_t tab, bool lost)>&& changed);
     // What is still on its way ends here.
     ~Downloads();
 
     // Look up the current owner when the server answers. The sending page may be gone by then.
     using Ask = Function<void(uint64_t tab, bool samePage, const String& address, Question&&)>;
-    enum class Taken : uint8_t { Yes, PageFull, WindowFull };
-    Taken take(WKDownloadRef, uint64_t tab, unsigned page, Ask&&);
+    enum class Taken : uint8_t { Yes, PageFull, TabFull, WindowFull };
+    Taken take(WKDownloadRef, uint64_t tab, Ask&&);
     size_t waitingFor(uint64_t tab) const;
-    size_t awaitingServer(uint64_t tab) const;
+    size_t waitingFromEarlierPages(uint64_t tab) const;
+    bool keepsAwake(uint64_t tab) const;
+    bool canTakeEarlierFiles(uint64_t tab, size_t count) const { return waitingFromEarlierPages(tab) + count <= mostOfOnePage; }
     // True if an older server wait was displaced. Questions already put to the user keep their place.
-    bool pageChanged(uint64_t tab, std::optional<unsigned> page);
+    bool pageEnded(uint64_t tab);
     void moveWaiting(uint64_t from, uint64_t to);
     void tabHasGone(uint64_t);
     size_t onTheirWay() const;
@@ -55,7 +59,7 @@ public:
     IntRect rect() const { return m_rect; }
     void paint(Ink&, const Colors&);
     uint64_t fileAt(const IntPoint&) const;
-    void wasShown();
+    void wasShown(const IntRect& box, const IntRect& finder, const IntRect& notice, const IntRect& menu);
     void handlePress(const IntPoint&, MonotonicTime);
 
     // For a test, as it was painted: "NAME|WHAT BECAME OF IT", a slash between two.
@@ -68,9 +72,12 @@ private:
         Downloads& owner;
         uint64_t number { 0 };
         uint64_t tab { 0 };
-        std::optional<unsigned> page; // absent once the question no longer belongs to a page
         WKRetainPtr<WKDownloadRef> download;
         Ask ask;
+        // Zero for this page. The order in which pages left is unique
+        // across tabs, so a group stays together when its tab changes.
+        uint64_t earlierPage { 0 };
+        MonotonicTime requestedAt { MonotonicTime::now() };
         Stage stage { Stage::Asked };
         String name { };
         String trouble { };
@@ -96,14 +103,15 @@ private:
     void answered(uint64_t number, Answer&&);
     void isComplete(File&, const String& path);
     void cancel(File&);
-    void forget(File&);
+    void forget(File&, bool lost = false);
     void makeRoom();
     IntRect rowRect(size_t) const;
     IntRect signRect(size_t) const;
 
-    Function<void()> m_changed;
+    Function<void(uint64_t, bool)> m_changed;
     Vector<std::unique_ptr<File>> m_files;
     uint64_t m_lastNumber { 0 };
+    uint64_t m_lastPage { 0 };
     // A file that has to be copied from one file system to another takes its time.
     const Ref<WorkQueue> m_queue;
     const Box<Copies> m_copies;

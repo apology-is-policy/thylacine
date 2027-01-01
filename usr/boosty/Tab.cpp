@@ -358,11 +358,17 @@ Tab::Tab(TabClient& client, Number number, WKPageConfigurationRef configuration,
 
 void Tab::ask(Question&& question)
 {
-    static constexpr size_t most = mostQuestions;
     if (m_sheet) {
-        if (m_questions.size() + 1 >= most) {
-            if (question.outlivesPage || question.files)
-                m_client.tell(*this, "Four questions are waiting already, so Boosty has refused this file."_s);
+        // A server wait has its own promised place even if four other
+        // questions arrived while the server was thinking.
+        size_t count = m_sheet->question().outlivesPage == question.outlivesPage;
+        for (auto& waiting : m_questions)
+            count += waiting.outlivesPage == question.outlivesPage;
+        if (count >= (question.outlivesPage ? mostDownloadQuestions : mostQuestions)) {
+            if (question.outlivesPage)
+                tellOfFile("Eight files are waiting already, so Boosty has refused this file."_s);
+            else if (question.files)
+                tellOfFile("Four questions are waiting already, so Boosty has refused this file."_s);
             return question.answer({ });
         }
         m_questions.append(WTF::move(question));
@@ -412,13 +418,40 @@ void Tab::askAboutPage(Question&& question, bool ofPage)
     ask(WTF::move(question));
 }
 
+void Tab::tellOfFile(const String& words)
+{
+    if (m_isVisible)
+        m_client.tell(*this, words);
+    else
+        m_fileNotice = words;
+}
+
+static constexpr auto earlierFileRefused = "You wanted no more files of earlier pages, so this one is not saved."_s;
+
+void Tab::askAboutDownload(Question&& question, bool samePage)
+{
+    question.outlivesPage = true;
+    if (samePage) {
+        if (m_isPageSilenced)
+            tellOfFile("You wanted no more questions from this page, so its file is not saved."_s);
+        return askAboutPage(WTF::move(question));
+    }
+    if (m_earlierSilenced) {
+        tellOfFile(earlierFileRefused);
+        return question.answer({ });
+    }
+    question.pageEnded(++m_earlierQuestions > 1);
+    ask(WTF::move(question));
+}
+
 // Only a file question can move. Its answer belongs to Downloads, never to the old tab.
-// Publish the entire queue before telling the window, without running any answers here.
+// Publish the entire queue before any answer can go back to the window.
 void Tab::takeFileQuestionsFrom(Tab& old)
 {
     Deque<Question> staying;
+    auto before = m_earlierQuestions;
     auto receive = [&](Question&& question) {
-        question.pageEnded();
+        question.pageEnded(++m_earlierQuestions > 1);
         if (m_sheet)
             m_questions.append(WTF::move(question));
         else
@@ -436,6 +469,10 @@ void Tab::takeFileQuestionsFrom(Tab& old)
             staying.append(WTF::move(question));
     }
     old.m_questions = WTF::move(staying);
+    if (m_earlierSilenced && before != m_earlierQuestions) {
+        refuseWaiting([](auto& question) { return question.isEarlierFile(); });
+        tellOfFile(earlierFileRefused);
+    }
     changed();
 }
 
@@ -525,13 +562,16 @@ void Tab::answered()
 {
     // The answer goes out with the box, after the next question has its place.
     auto done = std::exchange(m_sheet, m_questions.isEmpty() ? nullptr : makeUnique<Sheet>(m_questions.takeFirst()));
-    bool silence = done->silencesPage();
-    if (silence)
+    bool page = done->silencesPage();
+    bool earlier = done->silencesEarlierFiles();
+    if (page)
         m_isPageSilenced = true;
+    if (earlier)
+        m_earlierSilenced = true;
     changed();
-    if (silence) {
+    if (page || earlier) {
         done = nullptr;
-        refuseWaiting([](auto& question) { return question.isOfPage; });
+        refuseWaiting([earlier](auto& question) { return earlier ? question.isEarlierFile() : question.isOfPage; });
         changed();
     }
 }
@@ -556,15 +596,25 @@ void Tab::refuseWaiting(const Function<bool(const Question&)>& isMeant)
 // Nobody is there any more to whom an answer would be one. What the user is asked about a file goes on without the page that it came from.
 void Tab::dropQuestions(bool isTabGone)
 {
+    if (isTabGone)
+        return refuseWaiting([](auto&) { return true; });
+
+    // A crash or sleep ends the page too, even if a replacement has
+    // yet to commit. Count surviving questions in their new group once.
+    m_client.pageEnded(*this);
     m_questionsOfPage = 0;
     m_isPageSilenced = false;
-    if (m_sheet && m_sheet->question().outlivesPage)
-        m_sheet->pageEnded();
+    auto before = m_earlierQuestions;
+    if (m_sheet && m_sheet->question().outlivesPage && m_sheet->question().isOfPage)
+        m_sheet->pageEnded(++m_earlierQuestions > 1);
     for (auto& question : m_questions) {
-        if (question.outlivesPage)
-            question.pageEnded();
+        if (question.outlivesPage && question.isOfPage)
+            question.pageEnded(++m_earlierQuestions > 1);
     }
-    refuseWaiting([&](auto& question) { return isTabGone || !question.outlivesPage; });
+    bool silenced = m_earlierSilenced;
+    if (silenced && before != m_earlierQuestions)
+        tellOfFile(earlierFileRefused);
+    refuseWaiting([silenced](auto& question) { return !question.outlivesPage || silenced; });
 }
 
 bool Tab::mayClose()
@@ -946,7 +996,6 @@ void Tab::pageCame(WKNavigationRef navigation)
         m_navigation = nullptr;
     }
     ++m_pagesSoFar;
-    m_client.pageChanged(*this);
     m_cameAt = MonotonicTime::now();
     dropQuestions();
     m_isClosing = false;
@@ -1094,6 +1143,8 @@ void Tab::setState(bool isVisible, bool isActive, bool hasKeys)
         if (!isFirst)
             m_lastSeen = MonotonicTime::now();
         WKViewSetVisible(m_view.get(), isVisible);
+        if (isVisible && !m_fileNotice.isNull())
+            m_client.tell(*this, takeFileNotice());
     }
     if (std::exchange(m_isActive, isActive) != isActive || isFirst)
         WKViewSetActive(m_view.get(), isActive);

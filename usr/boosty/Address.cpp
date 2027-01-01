@@ -200,6 +200,8 @@ String oneLine(const String& text, char32_t standIn)
 
 String siteOf(const String& address)
 {
+    if (address.startsWithIgnoringASCIICase("data:"_s))
+        return { };
     return URL { address }.protocolIsInHTTPFamily() || address.length() > longestShown ? shownAddress(address).site : String { };
 }
 
