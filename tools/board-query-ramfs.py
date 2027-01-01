@@ -49,6 +49,8 @@ def read_program(path, name):
     if name == "bin/warden" and any(m in data for m in (b"record=3", b"read-only", b"/srv/card")):
         raise ValueError("card-capable Warden in the query image")
     if name == "bin/board-owner":
+        if b"pool-record=3" in data:     # `record=3` is within that word
+            raise ValueError("the owner of the start that writes, in the query image")
         check_counter(data, name)
     return data
 

@@ -22,6 +22,11 @@ name = "qemu-owner"
 path = "examples/qemu-owner/main.rs"
 required-features = ["driver"]
 
+[[example]]
+name = "cm4-write-owner"
+path = "examples/cm4-write-owner.rs"
+required-features = ["driver"]
+
 [features]
 default = ["driver"]
 driver = ["dep:libdriver", "dep:libthyla-rs"]
