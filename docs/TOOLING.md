@@ -896,8 +896,9 @@ the two consumers are independent rather than ordering-dependent. The G-4 FAIL
 arm now also prints the checker's own numbers instead of guessing at causes.
 
 Measured: the production shape boots to `Thylacine boot OK` in **~21.5 ms**
-(TCG) — vs ~525 ms for the dev build — well under the 500 ms `VISION.md §4.5`
-target. The `Thylacine boot OK` banner + the `EXTINCTION:` prefix (the binding
+(TCG) — vs ~525 ms for the dev build. The 500 ms of `VISION.md §4.5` are for the
+banner's first line on the UART, which comes earlier; the `boot-time:` line has
+both figures. The `Thylacine boot OK` banner + the `EXTINCTION:` prefix (the binding
 tooling ABI, §10) are byte-identical in both shapes.
 
 Re-measured at #228 on the first boot the shape had had in a long time, as a
