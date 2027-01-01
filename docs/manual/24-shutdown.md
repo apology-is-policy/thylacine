@@ -141,6 +141,6 @@ On a Raspberry Pi, `power: switching off` means that the kernel has asked the bo
 
 Services of the system run until the machine is off. A service that keeps a file open without syncing it can lose its latest writes to that file.
 
-A change waits in two places before it reaches the disk. The kernel collects small writes at the end of a file and passes them to the file server after 1 second. The file server writes all changes to the disk together, 5 seconds after the oldest of them. The disk of an idle machine is not written to. The word `thylacine.commit-interval=S` on the kernel's command line sets the file server's time in seconds, up to 86400. With `0` neither place saves by the clock: a change then reaches the disk when a program syncs, when room is short, or at a shutdown.
+A change waits in two places before it reaches the disk. The kernel collects small writes at the end of a file and passes them to the file server after 1 second. The file server writes all changes to the disk together, 5 seconds after the oldest of them, or sooner when there are many. The disk of an idle machine is not written to. The word `thylacine.commit-interval=S` on the kernel's command line sets the file server's time in seconds, up to 86400. With `0` neither place saves by the clock: a change then reaches the disk when a program syncs, when room is short, or at a shutdown.
 
 The machine can be switched off by software only where the firmware offers it. Elsewhere the console reports that everything is saved and that the machine can be switched off by hand.

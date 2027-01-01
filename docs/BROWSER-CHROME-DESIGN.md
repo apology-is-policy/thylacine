@@ -48,11 +48,17 @@ The main thread reuses the completed tree on network restarts. A failed setup st
 - The network process sees its temporary directory at `/tmp`. The browser tries `$HOME/lib/webkit/tmp` and numbered alternatives
   when it has a persistent store. It can also make a fresh directory under `/tmp`. Clearing old directories at startup has a
   two-second budget. A directory that cannot be cleared is skipped.
+  Only the browser holding the store lock may use the remaining time to remove the old Alt-Svc
+  list and its temporary files. It opens each directory without following links. The browser
+  no longer uses Alt-Svc.
 - The browser avoids opening, creating or deleting files by name inside a directory while the network process has it.
   Otherwise a link placed there could lead the browser into the rest of the user's namespace. Cleanup follows no links.
 - On shutdown `endEngine` closes the channels to the network process. The network process has a five-second grace period to
   finish writing after its channel closes. The browser waits up to fifteen seconds for outstanding child exits. Only if all
   have exited does it try to clear the temporary directory, with a separate two-second budget. A later launch can resume cleanup.
+  After storage closes and the engine finalizes its sessions, helpers exit directly. Their worker
+  threads can still use libraries whose global cleanup requires all other threads to have stopped.
+  A helper may lose buffered diagnostic output. The browser itself still returns normally.
 
 **What they say.** A child that is given no other files gets its parent's three standard ones, and a browser that was started from a shell has the user's
 terminal there, opened for reading and writing. Even a confined process could use such a descriptor (BROWSER-IPC-DESIGN 10): read the next password typed at the

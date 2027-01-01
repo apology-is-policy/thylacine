@@ -57,7 +57,7 @@ It costs two more switches for each request. Section 8 says how that is measured
   stays as well, but nothing rests on it. The server refuses writes to that partition too, and on both files every change of size, every creation and every truncation.
 - Each file is open once at a time. A write that would reach past its end is refused whole.
 - A stratumd on a board gets no `CAP_HW_CREATE` and names no device. That is less than it has on QEMU today.
-- The server knows two names, `2` and `3`, and does not list them. The firmware's partition has none, so nothing here can write what the board starts from. Updating it is a design of its own.
+- The server knows the names of two disks, `2` and `3`, and one more, `health`, that can only be read (section 13; vote 66). It lists none of them. The firmware's partition has none, so nothing here can write what the board starts from. Updating it is a design of its own.
 - A card that takes no writes (it can say so of itself, and worn cards do) has a pool that nobody can open for writing: EROFS at the open, and a sentence at the start.
 - The server is trusted. It sees the whole card, the firmware's partition with it, and as long as the pool's key lies in the boot files there, it could read the pool. What it cannot do is change
   a block of a pool without Stratum noticing (I-14). A key that does not lie beside its pool is INSTALLER section 7's matter.
@@ -158,10 +158,10 @@ The CM4's `brcm,bcm2711-emmc2` is an SDHCI controller of version 3 with peculiar
   without power. The board's service reads the voltage line too. If it says 1.8 V, or its state cannot be known, the server does not start, and the machine says that it needs a cold start. A rate below 200 kHz or above what the divider can bring down is refused before anything is written to the controller.
 - The card is asked as well (2026-12-31, reviewed with Astra). Its answer to CMD6 lists its bus modes in function group 1 (bits 415 to 400; SD Physical Layer Simplified 9.00, 4.3.10). SDR50, SDR104 and DDR50 stand there while its signals are at 1.8 V and not at 3.3 V; Linux finds a card
   that kept its 1.8 V over a restart in the same way (`mmc_sd_card_using_v18`). So the driver asks right behind CMD7, with the slow clock, over one line and before a sector is read, in each of its two tries. Only 0x8001 and 0x8003 are good, and always the same one. Anything else, or no answer, ends
-  the start without another try, and the sentence says to take the card out, for a restart does not cut its power. The price: one spoiled answer at this place costs a good card its start, where one at any other place is made good by the second try. Whatever a start fails with, the card has no clock behind it, also when it never came to the question. (A controller that is not driven here, or hangs in its reset, is left as it is.) What it is worth: a card that names none of these modes is not at 1.8 V now, by its own word, so nobody has switched it since its power came. It is no measurement. And it comes behind the identification, which a card in the wrong state gets at 3.3 V and at 200 to 400 kHz:
+  the start without another try, and the sentence says to take the card out, for a restart does not cut its power. The price: one spoiled answer at this place costs a good card its start, where one at any other place is made good by the second try. (That is so with one interval for all, as in start 2. With the pool's word of section 11 a start has no second try behind the slow clock, so there one spoiled answer at any of its thirteen commands behind it costs the start: the look at the card's registers and its switch. Only the last look at the first sector is repeated in place. No disk then, and nothing is written. It is kept so: the way back would wake the card at a clock that nobody bounds.) Whatever a start fails with once it drives the controller, the card has no clock behind it, also when it never came to the question. (A controller that is not driven here, or hangs in its reset, is left as it is, and so is one whose input no divider fits: that is refused before a register is written, and a clock of the firmware's stays.) What it is worth: a card that names none of these modes is not at 1.8 V now, by its own word, so nobody has switched it since its power came. It is no measurement. And it comes behind the identification, which a card in the wrong state gets at 3.3 V and at 200 to 400 kHz:
   that it bears those commands stays an assumption (what speaks for it is in section 11). They are ten or so, and two that are repeated: whether it is up, every 10 ms for 2 s at most, and behind CMD7 whether it is ready, without a pause for 5 s at most. A usual card says so within its first three answers, and one that takes all the time gets some ten thousand commands. All of it comes twice if an answer is spoiled on the way.
 - Four data lines if the card has them (it says so in its SCR), and High Speed at 50 MHz if CMD6 offers it. If a start with them fails on the way, or the first sector then reads
-  otherwise, all is started once more with one line at 25 MHz, and the server says what went wrong. Slow is better than no disk.
+  otherwise, all is started once more with one line at 25 MHz, and the server says what went wrong. Slow is better than no disk. Where the input clock may leave its two bounds (step 3, section 11) that holds only for a start that has not left the slow clock yet.
 - First by polling and one block at a time. Then the interrupt, many blocks with CMD23 or CMD12, and ADMA2 out of the memory for devices. Each step has to give
   the same bytes as the one before it.
 - Its interrupt line, 158, is shared with the controller of the WiFi. Until section 21 of BOARD-MEMORY-DESIGN is built, the server has the line and the other
@@ -178,8 +178,10 @@ The driver is a library without any system call: it is given registers, a clock 
    old host, as the GPIO says, and never on this one (QEMU 11.1.3, `hw/gpio/bcm2838_gpio.c`). The first start seen, on 2026-12-28, ended with "no card answers", and that was
    true. The card is given to the controller by name: `-drive if=none,id=card,format=raw,file=...` and `-device sd-card,drive=card,bus=/generic-sdhci/sd-bus` (both controllers
    have that name, and the one made last is found; seen in the state registers of QEMU 10.0.11, bit 16). With the uConsole's own tree this is the whole way: firmware's memory map, Warden, card server, two stratumds, login.
-   It has no HVF: a start takes about 11 minutes to the login on a Raspberry Pi 400. Seen there on 2026-12-28 with two starts from one card: the login, 40,000,000 bytes read in 9 s, an
+   It has no HVF: a start takes about 11 minutes to the login on a Raspberry Pi 400. Seen there on 2026-12-28 with two starts from one card: the login, an
    orderly end with the power off 1.8 s after the request, and in the second start a line that the first had written and never synced.
+   (Until 2026-12-31 this said 40,000,000 bytes read too. They were those of `/bin`, which lies in memory: QEMU's log has 0.02 MB from the card meanwhile. So `last` reads `/goroot/bin`
+   now, and counts what the card gives. The first such start, the same day: 40,000,000 bytes in 102 s on the emulated processor, 44.5 MB from the card, the server with 174 pages before and behind.)
 3. **QEMU's `virt`** takes `-device sdhci-pci -device sd-card`: the same registers behind PCI, and fast on the Mac. The Warden sees only virtio functions
    today, so this asks for a second kind of PCI function in `/hw/pci`. It is worth it if step 2 proves too slow to work with.
 4. **Measured there**: a login and a build with the pool on a virtio disk directly, and on a file of the server. That is the price of the two switches.
@@ -263,7 +265,53 @@ before the card is written for that step. For step 3, which writes, it is not en
 
 What it changes in the driver: `Card::start` takes both bounds; the time between two writes in the slow phase comes from the 200 kHz floor, 20 us, since a
 rate computed from U would make it too short (Astra, 1215). The server is told both, `emmc2-hz=71000000-140000000`, and prints the card's rate with "at most",
-rounded up to the next kHz. A clock that is known, as QEMU's, is both bounds: there is no second form. A last word, `read-only`, keeps every command that writes from the card.
+rounded up to the next kHz. The fixed-clock QEMU fixture supplies the same rate at both ends. A last word, `read-only`, keeps every command that writes from the card.
+
+**Step 3 clock rehearsal, 2026-12-31.** Only the writable QEMU owner example asks for
+`pool-record=3`. Its query retains the four tags and adds GET_MAX_CLOCK_RATE
+(`0x30004`, clock 12) before the terminator, for 124 bytes. Each sample
+must satisfy the original checks, including 71–140 MHz measured and the low selector.
+The supported maximum must cover that measurement and be at most 800 MHz.
+A different maximum in the second answer or any renewal ends the owner's word,
+even if the new value passes those checks. The two samples remain at least 5 ms
+apart. The owner withdraws before it reports a refusal.
+
+The 16 bytes are `EMC2` followed by three little-endian u32 values, the controller
+address, the 800,000,000 Hz design ceiling and the reported maximum. This version
+fixes the 3.3 V slot and the identification interval. Warden checks the entire
+address, the version and ceiling, and that the maximum lies between 71 and
+800 MHz. The owner alone sees the contemporaneous measurement. Both versions
+require their own fresh pipe, complete record, EOF, READY and continued watch.
+Neither side converts an EMC1 record to write permission.
+
+The pool server requires the exact suffix
+`emmc2-pool-hz=71000000-140000000-800000000 emmc2-io-mv=3300 notice=3`.
+One rate word prevents loss of the ceiling from leaving a valid old argument, and the old
+word with two different rates is taken for reading alone (`read-only`): with it the server does
+not write. One rate at both ends, the fixed clock of the QEMU fixture, may still write.
+Identification divides by 350. That trusts the 71 to 140 MHz until the driver leaves
+this slow clock for the first time, and it does not go back to it: a start that fails
+behind it ends with its error, for a second try would wake the card anew. With one
+interval for all, as in Start 2, the careful second try stays. Transfers divide by 32, or by 16 after High Speed
+selection, even if the firmware reports 500 MHz. The highest supported setting
+does not bound each physical period. A slower input is no harm to a card that is known, and the driver keeps
+its writes to the controller 20 us apart for it, but under 6.4 MHz (3.2 with High Speed) the card's clock is below
+200 kHz, where this controller can hang. A change between observations, a transient
+short pulse and a stopped clock remain outside this check. Physical writes remain
+disabled. Before enabling them, establish slot and clock behaviour through
+identification and transfers, check deadlines at the slowest rate and repeat
+the withdrawal and recovery trials in section 12. The owner-backed Start 2
+comparisons retain the four-tag query and EMC1. The fixed-clock QEMU reader
+continues to bypass the owner.
+
+**The deadlines at the slowest rate** (2026-12-31; counted on QEMU by its log of the card's blocks, with the wire's time reckoned). A start of the whole system
+reads 14 MB until the login asks, 3.6 from the system's disk and 10.3 from the pool, and a shutdown writes 0.4. At an input of 71 MHz the wire needs 13 s for the
+first when it is divided by 32 and 7 when by 16; at 100 MHz 9 and 5 (four lines, 1050 rounds to a sector). A card that
+names one line alone in its SCR would need some 50 s in place of the 13 (Astra). The card's own time is not in that, nor the processor's, which takes
+each word by hand. Nobody waits for it by a clock: joey waits for the word of each stratumd. The largest request, 256 sectors, takes 0.12 s of the 30 that the driver
+gives it. One margin is small and has nothing to do with the rate of the data: the Warden's 10 s for the server begin before it is spawned, so behind a start that takes its whole 8.5 s there are 1.5 for
+all the rest (Astra; to be looked at on a cold unit). A save that takes longer than 30 s is waited for all the same, and the console says so (POWER-DESIGN 5). A home's server keeps no
+write that it has answered, so nothing of a home is lost when the 15 s for the sessions run out. This is reckoned for the bounds of the input, and says nothing of a rate below them.
 
 **The voltage.** Anything but a selector that is an output, not inverted, and low is refused, and so is every answer that is not whole. A low selector says
 where the switch stands now and nothing about the card. That the firmware has just read the kernel from it speaks for 3.3 V, and is written down as an
@@ -302,7 +350,14 @@ is told that there is a card (the server posts `/srv/card` before its own READY,
    When the owner ends, or a later sample leaves the pair, the owner exits and the Warden ends the card's server and itself. The reader looks at the Warden behind each read, so the whole comparison is void, what was on its way too: the end of a
    process takes its rights and not the command that the card has already got. A result counts when the reader has ended and the owner was asked once more after it.
    The reader is `usr/board-read`, and `tools/board-read-card.py` makes its card. The image has a salt and the two sizes, from which any sector's bytes follow, in place of the bytes themselves.
-3. Only then a pool on a card that may be lost, and later the cuts of the power (section 9, step 6). What the owner's end means there is section 12. The save by the clock that this step
+   **Run twice on the unit, both on 2026-12-31; the second one is the result.** In the first all that was compared was right: 242 places, 2,246,972 bytes, over four lines at 35 MHz at most (a quarter of the highest input that was allowed for; a quarter of what was measured is 25 MHz), on a 64 GB card that named no bus mode of 1.8 V (0x8003), with
+   the slot's clock at 100,010,744 Hz. The verdict was VOID all the same, and it stays that: the card's server ended with an error of its own at the client's close, and took with it the one line that says whether the card needed a second try.
+   What it said is consistent with a race at that close: the kernel closes a file without waiting for the server's answer and takes the line down behind it, so nobody hears the last answers, and the server called that a fault. The film shows that a
+   send failed behind the last comparison, and not which. In an emulated start a server that waits for the hang-up before its first such answer loses the race every time: the one of that day then ends with the sentences that the unit had, the mended one in order.
+   The second start had the mended server (f18b6ed64), a new salt and the same card, put in while the unit was off. As many places and bytes were right, though not the same ones: the 128 scattered places come from the salt (Astra). **No request had to be repeated**, the server and the owner ended in order, and the
+   verdict was that the card reads right. The slot's clock was at 99,997,560 Hz, the card named 0x8003 again. Three pictures of the film, 0.3 s from the first to the last, have both partitions between them. What neither start shows: the card's own
+   clock and its voltage, which nobody measured, the rest of the two partitions, a card that was not put in cold, and anything about a write.
+3. Only then a pool on a card that may be lost (behind a start that writes without one, section 13), and later the cuts of the power (section 9, step 6). What the owner's end means there is section 12. The save by the clock that this step
    waited for is there (vote 45, main 7321b7d21): what was written more than about six seconds before a cut is on the card.
 
 **A card that cannot be at 1.8 V** would take one unknown out of step 2: an SDHC card of the older kind (SD 2.0, 4 to 32 GB, without the UHS mark), for 1.8 V came
@@ -312,7 +367,7 @@ card is no such card: it ran at 1.8 V there.
 **Tests.** `tools/test-mailbox.py` has the channel over a made-up firmware. QEMU's firmware knows the state of the clock, and leaves the measured rate and both
 questions about the selector without an answer (QEMU 10.0), so there the owner has to refuse: that is its test in a guest. A good answer comes from a
 made-up firmware, on the host and in a guest (`usr/board-owner/examples/qemu-owner`). On the unit all 60 answers of step 1 were good ones
-(2026-12-30): 99,997,560 to 100,010,744 Hz, and the selector an output, not inverted, low. Nobody has given a record away there yet.
+(2026-12-30): 99,997,560 to 100,010,744 Hz, and the selector an output, not inverted, low. Step 2 gave a record away in both of its starts (2026-12-31), at 100,010,744 and 99,997,560 Hz.
 
 **Open.** The reason for the clock's bounds (above).
 
@@ -354,7 +409,7 @@ installed, no boot flag and no board's profile selects it, and that stays so unt
    a place of its own, however much was told before, and whoever carries the shutdown through leaves it a twentieth of a second before the power goes. Nobody waits for it: one that is missing says nothing, as ever.
 
 **How it is seen.** In a guest: QEMU's Raspberry Pi 4 with the whole system on its card, over a card that is written to, `usr/warden/examples/qemu-owner-card` as the Warden and `usr/board-owner/examples/qemu-owner` as the owner.
-`tools/board-owner-boots.py` makes one start of it, and the starts follow each other over one card, with one kernel, one archive, one judge and one program that starts the machine (`tools/board-boots.py`). Each PASS names the four.
+`tools/board-owner-boots.py` makes one start of it, and the starts follow each other over one card, with one kernel, one archive, one judge and one program that starts the machine (`tools/board-boots.py`). Each PASS names the four. Every case but `trial` also wants the words of the pool's contract before the server is ready: the question for `pool-record=3`, the highest rate of the made-up firmware (500 MHz) and the card at 50000 kHz (800 MHz / 16), and the same rate in the last word at a shutdown. An archive from before that contract writes to the card as well, at 35000 kHz, and does not pass (round 67).
 A start that did not pass stays in the chain, and the verdicts behind it say FAILED of it: the rule is shown by a chain without that word.
 
 | Start | What is done | What has to be |
@@ -366,7 +421,7 @@ A start that did not pass stays in the chain, and the verdicts behind it say FAI
 | `panel` | the slot is switched while a trusted panel is open | a program has the card written about twice a second, with no pause over three seconds until the loss; it is quiet a second behind that, ten seconds before the person has typed a key; the sentence comes within five seconds of the panel's end |
 | `panel-stuck` | the owner stands still while a trusted panel is open | until the loss the disk saves by its own clock, with no pause over ten seconds, and what it has saved is there at the next start; the card is quiet eleven seconds behind the loss, ten before the key; the sentence as in `panel` |
 | `killed` | the Warden is killed while a program writes | the sentence within two seconds of its end, and not a word of the Warden's |
-| `last` | a long read, and a shutdown | the slot's health in the last line, and the machine is off |
+| `last` | a long read of files on the card, and a shutdown | the card has given at least as many bytes as were read, its server is the one that the Warden named and has as many pages behind the read as before it (what it had in between nobody sees), the slot's health in the last line, and the machine is off |
 
 The made-up firmware goes wrong at a second of the guest's clock that the judge has chosen, and says so. From there the time counts, not from when the owner has seen it. Under the panel nobody can say anything, and the clock alone tells when it was: with the first question from that second on, and there is one in each. So the loss is known to little more than a second there.
 
@@ -405,3 +460,78 @@ the text console and beside an open secure attention screen say three scenarios 
 | Save first, then stop, when the owner is only silent | It would keep the open work, and writes on the strength of an answer that gets older. To be sound it needs a bound that the card's server keeps by itself before each command, counted from the last good answer; a shutdown with an end; an answer for a keeper that is dead too. A mechanism with a model of its own. It takes nothing back, so it can come when point 2 shows that silence happens |
 | Say so and go on until somebody switches off | Nothing is lost at that moment, but the card is written for hours with nobody who knows its clock, against vote 44 |
 | Start the owner again | It would ask over a page that the firmware may still write to |
+
+## 13. Writing alone, from RAM (voted 2026-12-31, dec-2026-12-31-a-write-without-a-pool-first; with Astra, #bare-metal from 2425 on; written, not reviewed and on no card yet)
+
+A step between 2 and 3 of section 11: a program that starts from RAM writes known bytes to known places of a card that may be lost, reads them back, and stays. Then the power goes, and the Mac reads the whole card.
+
+**Why not a pool.** On the unit nobody can type, for the keyboard has no driver yet, and nothing can switch the machine off in order, for the power chip has none either. So whatever starts there ends by six seconds on ON/OFF. A pool would tell late,
+and in its own words, that a sector went to the wrong place, and it would write to places that nobody has listed. Here each byte that may change is known before the start.
+
+**Four things that no reading start can show:** the bytes get to the card; they get to the right place and nothing else changes; what was answered is there when the power has gone; and whether the card needed help for it.
+
+**One list of writes, in one order**, 104 on the card of the unit. The plan has it, byte for byte: number, offset, length. The program and the Mac make it from the same few numbers, each with its own code. Many of these overlap (the sectors 1, 2 and 4 are among the first eight), and that is what the order is for.
+
+| Written in partition 3 | Why |
+|---|---|
+| the first and the last eight sectors | the last one is the card's last |
+| 1 MiB that begins at no multiple of 4 KiB | long requests, cut where 9P cuts them |
+| lengths that begin and end inside a sector | the rest of that sector has to stay as it was |
+| each sector whose number has one bit alone, and 64 scattered ones | a lost bit of the address |
+| four places a second time | the later one stays |
+
+The bytes of a write follow from the plan's salt, the partition, the sector and the write's number. A write that has a single byte of a sector may still put there what was there before, in one plan of 64, and then neither the program nor the Mac could tell whether it had been done (Astra). Such a plan is none: the Mac draws another one, and the program and the judge refuse it. What a sector has to hold after write *k* is what was there before with the new bytes laid over it: for a sector that is written in part, and for one that is written twice.
+Before the start the Mac lays *old* bytes, from a salt of their own, into every sector that the list touches and into the eight on both sides, as far as the partition goes; where two of these meet they are one. Partition 2 is never written. The server refuses it (section 3), and the program asks for that once.
+
+**The course on the unit**
+
+1. The owner is asked with the pool's five questions, and the server gets the pool's contract: divided by 32, or by 16 in High Speed, for any input up to the 800 MHz of section 11. An answer that does not fit ends the start before the card is touched.
+2. All old bytes are read and compared, those beside the places too. With the partitions' sizes that shows a card with this plan on it, and not that it is one certain card. One wrong byte, and nothing is written.
+3. The reading goes on until 30 s have passed, counted from the moment at which the Warden's word came that the card is there. The firmware on this card has never been asked the fifth question.
+4. **Leave to write.** Neither the time nor a Warden that is silent is enough: a firmware that falls silent at the 29th second is noticed up to eight seconds later. So behind the last comparison and the 30 s the program asks the Warden, the Warden asks the owner anew, and the five answers to *that* question, good and with the same record as ever,
+   are the leave. It has to come within 18 s: a look at the slot may be under way, of 8 s at the most, then comes this one's own with as many, and two for the pipes. What the Warden said before it was asked is no leave. `health`, opened anew behind the last access of the comparison, has to say that no request was repeated or failed,
+   that the card is not held back, and that it has four lines at 25 or 50 MHz at the most, as the pool's contract has it. Whatever is missing, late or different: nothing is written, and the start says why. Behind `health` nothing is read any more before the first write, for of a repeat there nobody would hear (Astra).
+5. The writes, one after the other. The console has number, place and length of each call before its place is looked at and it goes out, and behind the last answer a line that all were answered. An end among them says how far it was: so many writes answered, so many bytes of the next one, and so many more that were asked for and not answered; once at once, before the session is closed, and once as the verdict. A film has the monitor, and the kernel paints that ten times a second: so behind each of these lines the program waits for three tenths of a second before it asks the card for anything, or the card would be some calls ahead of the film (round 73); behind that it looks at the Warden and the server once more. Nobody acknowledges a painting, so a film is the best that there is of such a start, and no record of it: a byte that another program has only begun to print holds the painter back for a second at most (Astra). That is half a minute for the whole list. On the film of the reading start (2026-12-31) each of the four paintings that changed most of the log is in a single picture of 33 ms, and two of them lie 0.10 s apart; so what the program says is on the film within about 0.23 s. The first one that fails for good is the last. Each call is one message to the server, 126976 bytes at the most: the kernel cuts a longer one there, and an answer to the first half alone would say less than was answered. A short answer counts for what it says, and is the end all the same. Until the leave partition 3 is open for reading alone; only behind it a file that can be written is there. All writes go through one function, which checks number, place, length and content together against the list, each once and in its order. Before the leave it is asked for a wrong place, over a sink that only notes. Each place but the first one is read and compared before it is written, for some are written more than once, and else nobody would see that
+   the first time did nothing. Behind them one flush, which has to be good.
+6. All of it is read again and compared with what it has to be by now, the old bytes too. Nobody on the way keeps a copy: not the kernel, which caches no server that refuses Twalkgetattr, nor the server, nor the card, whose own cache has to be off (section 5).
+7. The session is closed, the server says its last line, the owner is asked once more, and nobody may be left, as in step 2. The verdict says *THE CARD GIVES BACK WHAT WAS WRITTEN. Whether it stays without power is for the Mac to say.* No second try, no login.
+
+The server is not told the list. It holds the program to partition 3, as it will hold a pool: one that knew the list would be another program than the one that this is for. A write that goes astray below it is for the Mac to find.
+
+**What is new in the server** (and stays, with a pool as well): a third name, `health`, that can only be read. It has the numbers that the last line is made of, as they were when it was opened: requests that were repeated, requests that failed for good, whether the card is held back. To read it touches no register and sets nothing back, and it takes no flush. The console's text is for people, and no program decides by it. In an installed system joey alone has the
+session's root, and lets it go before anybody else runs. And a line of its own behind the one that names the card, *card start N ms*, for the 1.5 s of section 11; the Warden says its own time, from before the spawn to READY.
+
+**What the Mac does**
+
+- *Before.* The plan is written and read back as today. Then, with the card still open for writing, for so long the Mac mounts none of it, every byte of the card is read once and a digest kept for each 64 KiB; the pieces that the list touches are kept whole. Only then is it ejected, and the picture gets its name only when no disk of the card's size has been there for some seconds: a reader can give back at once what was ejected from it, and the Mac would write to that. So the program that refuses the mount (below) runs here too, and goes on for ten minutes behind the card's last sight. An ejected card that stays in its slot is none that the Mac sees, so somebody has to take it out within that time, and the program says so. What the Mac does not let go of somebody takes out by hand, and the picture waits for that. Where this picture cannot be taken the card is not to be started, for nobody could say afterwards what has changed.
+- *After.* The Mac must not mount the card when it comes back, for it would write to the first partition. A small program refuses the mount from before the card goes in until it is ejected again, and where the look ends in another way, with a pressed key or a closed window too, for as long as the card is in the reader and ten minutes more, for one that is out for a moment is not gone. A key that is pressed throws nothing: it leaves a word, and the program looks for it where it can end in order, so no second key can stand in the place of what has to be said of the card. Whether that works is tried beforehand with a made-up disk, on this very path. Every byte is read, into a second picture of the same kind, and the card can stay out from then on: the judgement is over the two pictures and can be repeated. Each says whether it is from before the start or from behind it, and the first has to have the old bytes wherever the list writes: two pictures from behind would agree in everything. Each piece without a place has to have its digest, each other one is compared
+  byte by byte, with the list where it writes and with what was kept everywhere else. A card that is in the reader before the refusal stands is none: the Mac may have written to it. What it can say is that the card has the *final* bytes of the list. That a write which a later one covers was there, only the program can say. Of a start that ended among the writes it takes the program's three numbers (`judge --far`): what was answered has to be there, sector by sector, of the call under way there may be any of its sectors, and nothing behind it (Astra: counts alone hide a hole and a sector too many). Each sector is whole, for the server hands the card nothing less: one that is new in its first part and old in the rest is the card's own doing, is said, and is no good card.
+- Built: the judge, and the scripts that take the two pictures, which know this one card and stay outside of the repository. The whole course ran on 2026-12-31 with the Mac's own commands over a file of 3 GiB that was attached as a disk: ended among the writes, whole, one bit where nothing goes, one byte in the first partition, and a card that was there too early.
+  Each was judged as it has to be, a mount that was asked for by hand meanwhile was refused, and no look changed a byte. Not on the card yet.
+- If it was mounted all the same, or the first partition is not what it was, there is no verdict that the rest is untouched. Then its files are compared, and that is called a part.
+
+**What an outcome means**
+
+| Seen | Meaning |
+|---|---|
+| the verdict on the film, no request repeated, and the Mac finds what the list leaves and nothing else | the four things above are shown, for these places on this card |
+| the verdict, and the Mac finds less than was answered | what was answered is not there. No pool on this card before the reason is known |
+| something else at a place that the list does not touch | something was written there. No further start before that is understood. It does not say who did it |
+| the start ended among the writes | not void. Each write that was answered has to be there, none behind the one under way may be, and of that one any part of its sectors may have the new bytes: neither the card nor the driver promises an order. A sector that is neither the one nor the other is a finding |
+| the film ends with `write K of N from its byte D: L bytes at byte X.` and no verdict | the machine stood. There is such a line before each call, and before the look at its place, so all that went before it was answered: the Mac holds the card to K - 1 writes, D bytes, and L more that may have been asked for (`judge --far`), also where somebody switched it off there. The call that the line names (K, D and L together; K alone is the write) stays open. It was announced, and nothing says that it went out, or that it was not answered before the next line was there; a card without it passes. What such a judgement shows is that all before it is there, and no more (Astra) |
+| the film ends with `all N writes were answered. Now the flush, and everything is read again.` and no verdict | the machine stood behind the last answer: N writes, 0 bytes and 0 more. By the last call's own line a card that lost it would have been good (round 72) |
+| the film ends behind `so far: K write(s) were answered, then D bytes of the next one, and L more were asked for.` and no verdict | the writing had ended, and the machine stood before the verdict: these three numbers |
+| the film has no line of a write, and no verdict | no call is shown. 0, 0, 0 is what the card is compared with, and no more: a card that is as it was does not show that nothing was asked of it, and for one that is not, the next row (Astra) |
+| more is there than those numbers allow, and nothing else is wrong | the monitor, or the film, may have stood before the program did. Then the numbers are the least that was asked for, and the judge without them says which writes are there and whether one is missing among them |
+| `NOT CLEAN`, or no last line at all | two things, and they are said apart: the card needed help, or nobody knows whether it did |
+
+**What it does not show.** A cut in the middle of a write (section 9, step 6, afterwards); the card's voltage and its clock, which nobody measures, nor a change of either between two questions; heat, age, and hours of use; a file system.
+
+**How it is seen without the unit.** The program's course over a made-up world, as `board-read` has it, with planted faults. In a guest over QEMU's card: right; a card with another plan; one wrong old byte; a firmware that falls silent at the 29th second, one that is late with the leave, one whose highest rate changes; a request that had to be repeated before the leave; a server that loses a bit of the address,
+one that says yes and writes nothing, the first time alone too, one that puts zeroes into the rest of a sector; an owner that ends among the writes. The judge on the Mac is tried on the images that these leave. Each fault has to be found by the one that is there to find it.
+Seen on 2027-01-01 over 7a50e3da0, on GitHub's machines (QEMU 11.2, `raspi4b`, a card of 4 GiB with 100 writes): sixteen starts, all as they have to be. An owner that falls silent at 29.4 s, with the half minute over at 31.5 s, is noticed at 32.5 s, and one that stands still at 29.3 s at 38.4 s: no leave, and no byte written. Two were ended among the writes, by the owner and by a card that was pulled, both in the long third write. Each card is held to the film's last line too: the four that lost or spoilt something are bad by it, the two that were ended are good. The writes of a right card take 34 s, nearly all of it the waiting for the film.
+
+**Who builds what.** The program, the list, `health` and the Mac's half: leda. The Warden's entry for the real owner with the pool's contract and the leave to write, in a program of its own that no installed image has: Astra. The pair for the notice and the pipe that stops the server stay as in section 12, with the writing program as the one who listens; an end that comes early ends the start.
+`card-notice=none` stays with the reading start alone. Each half is reviewed by the other, and both in one audit round, before a card is made.
+
+**Decided between the two.** Astra wanted the five questions and the slower dividers in a reading start of their own first. The leave to write catches on the very start that matters what that one was for, and saves one more start under the assumption of 3.3 V.

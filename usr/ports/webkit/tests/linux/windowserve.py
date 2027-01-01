@@ -68,6 +68,8 @@ class Site(http.server.SimpleHTTPRequestHandler):
                 + (f'addEventListener("page{how[-4:]}", () => {{ document.querySelector("input").value = ""; }});' if how in ('swap', 'hide', 'slowswap') else '')
                 + ('onclick = event => { if (event.target.name !== "field") ' + {'goes': 'location = "/second.html"', 'sends': 'document.forms[0].submit()'}[how] + '; };' if how in ('goes', 'sends') else '') + ('</script><form method="post"></form><script>' if how == 'sends' else '') + '</script>' + ('<p style="position:absolute;top:300px">' + 'some words to read ' * 30 + '</p>' if how.startswith('slow') else '') + ('<img src="/never">' if how.startswith(('slow', 'stuck', 'sheet')) else '') + ('<link rel="stylesheet" href="/sheet?3000">' if how == 'sheet' else ''))
     def do_GET(self):
+        self.of = '' # /~RUN/PATH is PATH for that run alone: what it waits for is counted apart from what its neighbours wait for
+        if self.path.startswith('/~'): self.of, _, rest = self.path[2:].partition('/'); self.path = '/' + rest
         path, _, query = self.path.partition('?')
         if path == '/never': time.sleep(300)
         elif path == '/gone': time.sleep(int(query or 0) / 1000)
@@ -82,12 +84,12 @@ class Site(http.server.SimpleHTTPRequestHandler):
             waiting.remove(self)
         elif path in ('/after', '/now'): # /after?NAME answers once somebody has asked for /now?NAME
             event = EVENTS.setdefault(query, threading.Event()); event.set() if path == '/now' else event.wait(120); self.say('now')
-        elif path == '/waiting': self.say(str(len(waiting)) if query else PAGE % 'waiting' + '<script>setInterval(async () => { document.title = `${await (await fetch("/waiting?n")).text()} wait`; }, 200)</script>')
+        elif path == '/waiting': self.say(str(sum(one.of == self.of for one in list(waiting))) if query else PAGE % 'waiting' + '<script>setInterval(async () => { document.title = `${await (await fetch("waiting?n")).text()} wait`; }, 200)</script>')
         elif path == '/hoards':
             self.say(PAGE % 'hoards' + '<select style="position:absolute;left:20px;top:530px;width:300px;height:30px">' + ''.join(f'<option>number {n}' for n in range(1, 201)) + '''</select><script>
 addEventListener(location.search ? 'load' : 'mousedown', () => {
     for (let i = 1; i < 6; ++i)
-        setTimeout(() => { const a = document.createElement('a'); a.href = `/waits?${i}`; a.download = 'x'; a.click(); if (i === 5) document.title = 'asked' + location.search.replace(/[^0-9]+/, ' ').trimEnd(); }, 200 + i * 100);
+        setTimeout(() => { const a = document.createElement('a'); a.href = `waits?${i}`; a.download = 'x'; a.click(); if (i === 5) document.title = 'asked' + location.search.replace(/[^0-9]+/, ' ').trimEnd(); }, 200 + i * 100);
 }, { once: true });
 if (location.search === '?shuts') setTimeout(() => close(), 6000);
 </script>''')
@@ -109,7 +111,7 @@ if (!sessionStorage[location.href]) {
     sessionStorage[location.href] = 1;
     files.forEach(([wait, name], i) => setTimeout(() => { const a = document.createElement('a'); a.href = wait === 'data' ? `data:text/plain,${'x'.repeat(17000)}` : `/slowly?${wait},${name}`; a.download = name; a.click(); }, i * 200));
     if (to !== 'stay') setTimeout(() => location = to, (files.length - 1) * 200 + ms);
-}</script>''')
+} else document.title = 'hands again';</script>''')
         elif path == '/visits': # /visits?N: asks for a file that never comes and loads itself again, N - 1 times
             self.say(PAGE % 'visit' + f'''<script>const n = +(sessionStorage.n || 0) + 1; sessionStorage.n = n; document.title = `visit ${{n}}`;
 if (n < {int(query)}) {{ const a = document.createElement('a'); a.href = `/waits?visit${{n}}`; a.download = ''; a.click(); setTimeout(() => location.reload(), 1200); }}</script>''')
@@ -127,7 +129,9 @@ if (n < {int(query)}) {{ const a = document.createElement('a'); a.href = `/waits
             self.send_header('Content-Disposition', f'attachment; filename="{name}"'); self.end_headers(); self.wfile.write((b'0123456789abcde\n' * 1063)[:5000 if how else 17000]); self.wfile.flush(); time.sleep(.5)
             if how == 'harm': os.write(self.connection.fileno(), b'\x17\x03\x03\x00\x40' + os.urandom(64)); time.sleep(.5)
             elif how: self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0)); self.connection.close()
-        elif path == '/made': self.say(PAGE % 'what the server has for it') # only a browser that asks ahead of the worker comes here
+        elif path == '/made': # only a browser that asks ahead of the worker comes here; the answer is there at once, and its end three seconds later
+            body = (PAGE % 'what the server has for it').encode(); self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8'); self.send_header('Content-Length', str(len(body) + 1)); self.end_headers()
+            self.wfile.write(body); self.wfile.flush(); time.sleep(3); self.wfile.write(b'\n')
         elif path == '/packed': # the same 17,000 bytes, packed for the way
             body = gzip.compress((b'0123456789abcde\n' * 1063)[:17000]); self.send_response(200); self.send_header('Content-Type', 'text/plain'); self.send_header('Content-Encoding', 'gzip')
             self.send_header('Content-Length', str(len(body))); self.send_header('Content-Disposition', f'attachment; filename="{query}"'); self.end_headers(); self.wfile.write(body)
@@ -140,20 +144,20 @@ if (n < {int(query)}) {{ const a = document.createElement('a'); a.href = `/waits
         elif path == '/led': # /led?NAME: leads to /keeps?NAME for good, and gives another file to whoever asks once more
             ASKED[self.path] += 1; again = ASKED[self.path] > 1; self.send_response(200 if again else 301); self.send_header('Cache-Control', 'max-age=600'); self.send_header('Content-Length', '4' if again else '0')
             self.send_header(*(('Content-Disposition', 'attachment; filename="again.txt"') if again else ('Location', f'/keeps?{query},fresh'))); self.end_headers(); self.wfile.write(b'none' if again else b'')
-        elif path == '/makes': # /makes?N[,SIZE[,U]]: its worker answers for /made with a file of SIZE (17,000) bytes, and says a length of N; or with what it gets from U; or never comes to an end (never); or sends a little every 5 ms (ever); or has its server asked ahead, and waits for that answer first (ahead);
+        elif path == '/makes': # /makes?N[,SIZE[,U]]: its worker answers for /made with a file of SIZE (17,000) bytes, and says a length of N; or with what it gets from U; or never comes to an end (never); or sends a little every 5 ms (ever), or without a pause (flows); or has its server asked ahead, and waits for that answer first (ahead);
             # or sends a thousand bytes, and the rest in parts when somebody has asked for /now?NAME (after:NAME): what it sends before its user has answered is kept and comes as one piece
-            self.say(PAGE % 'makes' + f'<script>navigator.serviceWorker.register({json.dumps("/makes.js?" + urllib.parse.unquote(query))}).then(() => navigator.serviceWorker.ready).then(() => document.title = "makes files", error => document.title = error.name); onclick = () => location = "/made";</script>')
+            self.say(PAGE % 'makes' + f'<script>navigator.serviceWorker.register({json.dumps("/makes.js?" + urllib.parse.unquote(query))}).then(() => navigator.serviceWorker.ready).then(async one => {{ while (/,ahead$/.test(location.search) && !(await one.navigationPreload.getState()).enabled) await new Promise(done => setTimeout(done, 50)); document.title = "makes files"; }}).catch(error => document.title = error.name); onclick = () => location = "/made";</script>')
         elif path == '/makes.js':
             body = b'''const [told, size, lends] = location.search.slice(1).split(',');
 onactivate = event => event.waitUntil(Promise.all([clients.claim(), lends === 'ahead' ? registration.navigationPreload.enable() : 0]));
 const after = lends?.startsWith('after:') && lends.slice(6);
-const makes = () => { let left = +(size || 17000), sent = 0; const part = left > 1e6 ? 1 << 20 : 1000; return new Response(new ReadableStream({ async pull(stream) { if (after && !sent++) { stream.enqueue(new Uint8Array(1000)); left -= 1000; return; } if (after && sent === 2) await fetch(`/after?${after}`); if (lends === 'never' && left < 5000) return new Promise(() => { }); if (lends === 'ever') return new Promise(done => setTimeout(() => { stream.enqueue(new Uint8Array(1000)); done(); }, 5)); const now = Math.min(left, part); stream.enqueue(new Uint8Array(now).fill(119)); left -= now; if (!left) stream.close(); } }),
+const makes = () => { const turn = new MessageChannel; let next; turn.port1.onmessage = () => next(); let left = +(size || 17000), sent = 0; const part = left > 1e6 ? 1 << 20 : 1000; return new Response(new ReadableStream({ async pull(stream) { if (after && !sent++) { stream.enqueue(new Uint8Array(1000)); left -= 1000; return; } if (after && sent === 2) await fetch(`/after?${after}`); if (lends === 'never' && left < 5000) return new Promise(() => { }); if (lends === 'flows') return new Promise(done => { next = () => { for (let i = 0; i < 50; ++i) stream.enqueue(new Uint8Array(10)); done(); }; turn.port2.postMessage(0); }); if (lends === 'ever') return new Promise(done => setTimeout(() => { stream.enqueue(new Uint8Array(1000)); done(); }, 5)); const now = Math.min(left, part); stream.enqueue(new Uint8Array(now).fill(119)); left -= now; if (!left) stream.close(); } }),
     { headers: { 'Content-Type': 'text/plain', 'Content-Disposition': 'attachment; filename="made.txt"', 'Content-Length': told } }); };
-onfetch = event => { if (new URL(event.request.url).pathname === '/made') event.respondWith(lends === 'ahead' ? event.preloadResponse.then(makes) : lends && !after && lends !== 'never' && lends !== 'ever' ? fetch(lends) : makes()); };'''
+onfetch = event => { if (new URL(event.request.url).pathname === '/made') event.respondWith(lends === 'ahead' ? event.preloadResponse.then(makes) : lends && !after && lends !== 'never' && lends !== 'ever' && lends !== 'flows' ? fetch(lends) : makes()); };'''
             self.send_response(200); self.send_header('Content-Type', 'text/javascript'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
-        elif path == '/twice': # as /offers: a press opens a list; when the button comes up the page takes that one away and asks for another
+        elif path == '/twice': # as /offers: a press on a list opens it; when the button comes up the page takes that one away and asks for another by itself, with the leave that the press has given it
             self.say(PAGE % 'twice' + ''.join(f'<select id="{name}" style="position:absolute;left:20px;top:100px;width:300px;height:30px"><option>{name}<option>one<option>two</select>' for name in ('second', 'first'))
-                + '<script>onmousedown = () => (document.getElementById("first") ?? second).showPicker();\nonmouseup = () => { const old = document.getElementById("first"); if (!old) return; old.remove(); try { second.showPicker(); document.title = "asked twice"; } catch (error) { document.title = error.name; } };</script>')
+                + '<script>onmouseup = () => { const old = document.getElementById("first"); if (!old) return; old.remove(); try { second.showPicker(); document.title = "asked twice"; } catch (error) { document.title = error.name; } };</script>')
         elif path == '/large': # /large?N: a file of N bytes
             self.send_response(200); self.send_header('Content-Type', 'text/plain'); self.send_header('Content-Length', query); self.send_header('Content-Disposition', 'attachment; filename="large.bin"'); self.end_headers()
             for at in range(0, int(query), 1 << 20): self.wfile.write(b'l' * min(1 << 20, int(query) - at))
@@ -183,7 +187,7 @@ onfetch = event => { if (new URL(event.request.url).pathname === '/made') event.
     const tellsAll = ['all', 'sees', 'marks', 'strict', 'links', 'kept', 'rows'].includes(kind[0]), says = (place, words) => { fetch(`/said?${location.hostname} ${kind[0]} ${place}`, { method: 'POST', body: words }).catch(() => { }); };
     if (['all', 'marks', 'links'].includes(kind[0])) addEventListener('paste', event => says('clipboard', event.clipboardData.getData('text/html')));
     const isRich = place => [...place.querySelectorAll('*')].some(part => getComputedStyle(part).fontWeight > 500);
-    oninput = ({ target }) => { const how = `${isRich(target) ? 'rich' : 'plain'}${target.querySelector('[href]') ? ' and links' : ''}`; if (tellsAll) says(target.id, target.innerHTML); document.title = target === a ? `a[${a.value}]` : kind[0] === 'all' ? `${target.id}: pasted` : kind[0] === 'rows' ? `${target.id}: ${target.innerText.trimEnd().replaceAll('\\n', '/')}` : kind[0] === 'sees' ? `${target.id}: ${tells(target)}` : kind[0] === 'kept' ? `${target.id}: ${kinds(target)}` : marked ? `${target.id}: ${target.textContent.includes('bold') ? 'bold' : 'nothing'} ${how}${foreign(target)}` : `${target.id}[${target.textContent.replaceAll('\\u00a0', ' ')}] ${how}`; };
+    oninput = ({ target }) => { const how = `${isRich(target) ? 'rich' : 'plain'}${target.querySelector('[href]') ? ' and links' : ''}`; if (tellsAll) says(target.id, target.innerHTML); document.title = target === a ? `a[${a.value}]` : kind[0] === 'all' ? `${target.id}: pasted` : kind[0] === 'rows' ? `${target.id}: ${target.innerText.trimEnd().replaceAll('\\n', '/').replaceAll('\\u00a0', ' ')}` : kind[0] === 'sees' ? `${target.id}: ${tells(target)}` : kind[0] === 'kept' ? `${target.id}: ${kinds(target)}` : marked ? `${target.id}: ${target.textContent.includes('bold') ? 'bold' : 'nothing'} ${how}${foreign(target)}` : `${target.id}[${target.textContent.replaceAll('\\u00a0', ' ')}] ${how}`; };
     // What another website's markup may not bring along: a frame, a form, a box over the page, and names.
     const marked = kind[0] === 'marks' || kind[0] === 'strict';
     const foreign = place => { const found = new Set; for (const part of place.querySelectorAll('*')) { if (['fixed', 'absolute'].includes(getComputedStyle(part).position)) found.add('box'); if (part.matches('label, dialog, button, input, select, textarea, svg')) found.add('control'); if (part.matches('iframe')) found.add('frame'); if (part.matches('form')) found.add('form'); if (part.id || Object.keys(part.dataset).length) found.add('name'); } return [...found].sort().map(word => ` ${word}`).join(''); };

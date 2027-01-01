@@ -9494,7 +9494,7 @@ webkit_staged() {
     want="$want"$'\n'"program $(shasum -a 256 "$stage/$1" | cut -c1-64)"
     [[ "$(cat "$stage/$1.made-of" 2>/dev/null)" != "$want" ]] || return 0
     echo "==> webkit: $stage/$1 was made of something else than this tree:" >&2
-    diff <(echo "$want") "$stage/$1.made-of" >&2 || true
+    echo "$want" | diff - "$stage/$1.made-of" >&2 || true
     return 1
 }
 

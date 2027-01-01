@@ -314,7 +314,7 @@ pub(super) fn owner_rehearsal(t: &impl Tree) -> Result<(Binding, Binding, bool)>
 
 // A separate executable joins the two fixtures. Neither marker alone
 // may authorize a writable launch. The owner parses the scenario and
-// cannot produce EMC1 unless that parse succeeds.
+// cannot produce the pool-only EMC2 record unless that parse succeeds.
 pub(super) fn owner_pool(t: &impl Tree) -> Result<(Binding, Binding)> {
     if !card::selected(&t.required("/chosen/bootargs")?)?
         || !t.required("/chosen/thylacine,qemu-card")?.is_empty()
@@ -324,11 +324,27 @@ pub(super) fn owner_pool(t: &impl Tree) -> Result<(Binding, Binding)> {
     {
         return Err("wrong writable owner rehearsal markers");
     }
+    require_scenario(t)?;
+    simulated(t)
+}
+
+// The writer rehearses from RAM, with no installed pool or deliberate
+// Warden death. Keep the simulated owner's empty allowance.
+pub(super) fn write_rehearsal(t: &impl Tree) -> Result<(Binding, Binding)> {
+    let (owner, slot, death_test) = owner_rehearsal(t)?;
+    if death_test {
+        return Err("Warden death in write comparison");
+    }
+    require_scenario(t)?;
+    Ok((owner, slot))
+}
+
+fn require_scenario(t: &impl Tree) -> Result<()> {
     let scenario = t.required(card::OWNER_SCENARIO)?;
     if !matches!(scenario.strip_suffix(&[0]), Some(s) if !s.is_empty() && s.len() < 64 && !s.contains(&0)) {
         return Err("expected one owner scenario");
     }
-    simulated(t)
+    Ok(())
 }
 
 fn simulated(t: &impl Tree) -> Result<(Binding, Binding)> {

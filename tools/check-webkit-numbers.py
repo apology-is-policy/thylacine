@@ -42,7 +42,7 @@ NUMBERS = [
     ("a semaphore's queue in bytes", r'queueSize = (\d+);', 'hypha.h', r'#define HYPHA_QUEUE_MIN\s+\((\d+)u \* 1024u\)',
      lambda ours, kernel: ours == kernel * 1024, 'be the smallest that there is, given in KiB'),
     ('the call mount', r'mountCall = (\d+);', 'syscall.h', r'SYS_MOUNT\s*= (\d+),', *EQUAL),
-    ('the call chroot', r'chrootCall = (\d+);', 'syscall.h', r'SYS_CHROOT\s*= (\d+),', *EQUAL),
+    ("mount's flag for taking a name's place", r'insteadOfWhatIsThere = (\d+);', 'territory.h', r'#define MREPL\s+(0x[0-9a-f]+)', *EQUAL),
     ('the call unlink', r'unlinkCall = (\d+);', 'syscall.h', r'SYS_UNLINK\s*= (\d+),', *EQUAL),
     ('the call open', r'openCall = (\d+);', 'syscall.h', r'SYS_OPEN\s*= (\d+),', *EQUAL),
     ("unlink's flag for a directory", r'anEmptyDirectory = (0x[0-9a-f]+);', 'syscall.h', r'#define SYS_UNLINK_REMOVEDIR\s+(0x[0-9a-f]+u)', *EQUAL),

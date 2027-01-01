@@ -3,10 +3,10 @@
 // It stands behind the registers of the mailbox, so the channel (usr/lib/vcmail) and all of the owner above it are the real ones.
 
 use board_owner::{Event, World};
-use emc1::{QUERY, SIZE};
+use emc1::{POOL_QUERY, QUERY, SIZE};
 use vcmail::Mail;
 
-const WORDS: usize = QUERY.len();
+const WORDS: usize = POOL_QUERY.len();
 /// Where the page would be for the firmware, if there were one.
 pub const PAGE: u32 = 0xc3f0_0000;
 const FROM: u32 = 0x00;
@@ -18,10 +18,12 @@ const DONE: u32 = 1 << 31;
 const REFUSED: u32 = DONE | 1;
 /// Where the selector's level stands in the answer.
 const LEVEL: usize = 24;
+/// And the highest rate, behind the pool's fifth question.
+const HIGHEST: usize = 29;
 
 /// The four answers of a slot at 3.3 V whose controller gets 100 MHz.
 #[rustfmt::skip]
-const GOOD: [u32; WORDS] = [
+const GOOD: [u32; QUERY.len()] = [
     104, DONE,
     0x30001, 8, DONE | 8, 12, 1,
     0x30047, 8, DONE | 8, 12, 100_000_000,
@@ -38,6 +40,9 @@ pub enum When {
     /// From this second of the clock on, which counts since the machine was started. Whoever knows that clock knows when, and nobody has
     /// to say it.
     At(u32),
+    /// So many seconds behind the second good answer, which is the last thing before the word. The owner asks by itself each second and
+    /// whenever the Warden does, so a number of answers is no time.
+    Into(u32),
 }
 
 /// What becomes of it then.
@@ -57,6 +62,8 @@ pub enum Then {
     Still,
     /// The slot is switched as with `High`, and the console makes the owner wait for its first sentence.
     Slow,
+    /// Everything is as it was but the highest rate that the slot's clock may get, and that one is in the pool's question alone.
+    Faster,
     /// Each answer is good and takes `LATE`, and `LONGER` more than the one before took.
     Late,
 }
@@ -68,8 +75,8 @@ const LONGER: u64 = 8_000_000;
 const LONGEST: u64 = 2_900_000_000;
 const SECOND: u64 = 1_000_000_000;
 
-/// `good`, or one of `high`, `unsaid`, `refused`, `silent`, `stuck`, `still`, `slow` and `late` with `-after=N`, so many good answers and then that, or
-/// with `-at=N`, good answers up to that second. N is up to 3600.
+/// `good`, or one of `high`, `unsaid`, `refused`, `silent`, `stuck`, `still`, `slow`, `faster` and `late` with `-after=N`, so many good answers and then that, or
+/// with `-at=N`, good answers up to that second, or with `-into=N`, so many seconds into the word. N is up to 3600.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scenario(pub Option<(When, Then)>);
 
@@ -80,10 +87,8 @@ impl Scenario {
         if text == "good" {
             return Some(Scenario(None));
         }
-        let ((what, n), when) = match text.split_once("-after=") {
-            Some(parts) => (parts, When::After as fn(u32) -> When),
-            None => (text.split_once("-at=")?, When::At as fn(u32) -> When),
-        };
+        let whens = [("-after=", When::After as fn(u32) -> When), ("-at=", When::At), ("-into=", When::Into)];
+        let ((what, n), when) = whens.into_iter().find_map(|(by, when)| Some((text.split_once(by)?, when)))?;
         let then = match what {
             "high" => Then::High,
             "unsaid" => Then::Unsaid,
@@ -92,6 +97,7 @@ impl Scenario {
             "stuck" => Then::Stuck,
             "still" => Then::Still,
             "slow" => Then::Slow,
+            "faster" => Then::Faster,
             "late" => Then::Late,
             _ => return None,
         };
@@ -154,6 +160,8 @@ pub struct MadeUp<T> {
     scenario: Scenario,
     /// Good answers so far.
     good: u32,
+    /// When the second of them was given.
+    word: Option<u64>,
     page: [u32; WORDS],
     mail: Option<u32>,
     /// When it was asked for a late answer, and when that mail is there.
@@ -169,7 +177,7 @@ impl<T> MadeUp<T> {
     pub const WORDS: usize = WORDS;
 
     pub fn new(scenario: Scenario, time: T) -> MadeUp<T> {
-        MadeUp { time, scenario, good: 0, page: [0; WORDS], mail: None, asked: None, due: 0, late: LATE, told: false }
+        MadeUp { time, scenario, good: 0, word: None, page: [0; WORDS], mail: None, asked: None, due: 0, late: LATE, told: false }
     }
 }
 
@@ -180,6 +188,7 @@ impl<T: Time> MadeUp<T> {
         let now = match when {
             When::After(n) => self.good >= n,
             When::At(second) => self.time.now() >= second as u64 * SECOND,
+            When::Into(n) => self.word.is_some_and(|word| self.time.now() >= word + n as u64 * SECOND),
         };
         now.then_some(then)
     }
@@ -203,15 +212,22 @@ impl<T: Time> Mail for MadeUp<T> {
     }
     fn set(&mut self, at: u32, value: u32) {
         // What is not this question gets no answer.
-        if at != TO || value & !0xf != PAGE || self.page != QUERY {
+        let pool = self.page == POOL_QUERY;
+        if at != TO || value & !0xf != PAGE || (!pool && self.page[..QUERY.len()] != QUERY) {
             return;
         }
-        self.page = GOOD;
+        let question = self.page;
+        self.page[..QUERY.len()].copy_from_slice(&GOOD);
+        if pool {
+            self.page[0] = 124;
+            self.page[25..].copy_from_slice(&[0x30004, 8, DONE | 8, 12, 500_000_000, 0]);
+        }
         let then = self.then();
         let what = match then {
             Some(Then::High | Then::Slow) => Some("the slot is switched"),
             Some(Then::Refused) => Some("the question is refused"),
             Some(Then::Silent) => Some("no answer comes"),
+            Some(Then::Faster) => Some("the highest rate is another one"),
             Some(Then::Stuck) => Some("it stands still"),
             Some(Then::Unsaid | Then::Still | Then::Late) | None => None,
         };
@@ -222,17 +238,23 @@ impl<T: Time> Mail for MadeUp<T> {
         match then {
             Some(Then::High | Then::Unsaid | Then::Slow) => self.page[LEVEL] = 1,
             Some(Then::Refused) => {
-                self.page = QUERY;
+                self.page = question;
                 self.page[1] = REFUSED;
             }
             Some(Then::Silent) => return,
+            Some(Then::Faster) => self.page[HIGHEST] = 600_000_000,
             Some(Then::Stuck | Then::Still) => self.time.stand_still(),
             Some(Then::Late) => {
                 let now = self.time.now();
                 self.asked = Some(now);
                 self.due = now + self.late;
             }
-            None => self.good += 1,
+            None => {
+                self.good += 1;
+                if self.good == 2 {
+                    self.word = Some(self.time.now());
+                }
+            }
         }
         self.mail = Some(value);
     }
@@ -331,14 +353,33 @@ mod tests {
     #[test]
     fn a_scenario_is_one_word_or_none() {
         assert_eq!(Scenario::read(b"good\0"), Some(Scenario(None)));
-        for (text, n, then) in [("high", 0, Then::High), ("unsaid", 5, Then::Unsaid), ("refused", 7, Then::Refused), ("silent", 60, Then::Silent), ("stuck", 3600, Then::Stuck), ("still", 9, Then::Still), ("slow", 3, Then::Slow), ("late", 2, Then::Late)] {
+        for (text, n, then) in [("high", 0, Then::High), ("unsaid", 5, Then::Unsaid), ("refused", 7, Then::Refused), ("silent", 60, Then::Silent), ("stuck", 3600, Then::Stuck), ("still", 9, Then::Still), ("slow", 3, Then::Slow), ("faster", 16, Then::Faster), ("late", 2, Then::Late)] {
             assert_eq!(Scenario::read(format!("{text}-after={n}\0").as_bytes()), Some(Scenario(Some((When::After(n), then)))));
             assert_eq!(Scenario::read(format!("{text}-at={n}\0").as_bytes()), Some(Scenario(Some((When::At(n), then)))));
+            assert_eq!(Scenario::read(format!("{text}-into={n}\0").as_bytes()), Some(Scenario(Some((When::Into(n), then)))));
         }
-        for text in ["", "\0", "good", "good\0\0", "Good\0", "good \0", "high\0", "high-after=\0", "high-after=3601\0", "high-after=-1\0", "high-after=+1\0", "high-after=01\0", "low-after=1\0", "high-at\0", "high-at=\0", "high-at=3601\0", "low-at=1\0", "high-at-after=1\0", "high-after=1 good\0", "high-after=99999999999\0"] {
+        for text in ["", "\0", "good", "good\0\0", "Good\0", "good \0", "high\0", "high-after=\0", "high-after=3601\0", "high-after=-1\0", "high-after=+1\0", "high-after=01\0", "low-after=1\0", "high-at\0", "high-at=\0", "high-at=3601\0", "low-at=1\0", "high-at-after=1\0", "high-into\0", "high-into=3601\0", "low-into=1\0", "high-after=1 good\0", "high-after=99999999999\0"] {
             assert_eq!(Scenario::read(text.as_bytes()), None, "{text:?}");
         }
         assert_eq!(Scenario::read(b"good\xff\0"), None);
+    }
+
+    #[test]
+    fn a_pool_slot_can_also_be_withdrawn() {
+        let mut w = Warden { asks: 4, ..Warden::default() };
+        assert!(board_owner::own_pool(&mut channel(Scenario(None)), &mut w));
+        assert_eq!(w.wrote, ["record", "READY", "SAME", "SAME", "SAME", "SAME"]);
+        for then in [Then::High, Then::Refused, Then::Silent, Then::Faster] {
+            let mut w = Warden { asks: 4, ..Warden::default() };
+            assert!(!board_owner::own_pool(&mut channel(Scenario(Some((When::After(3), then)))), &mut w));
+            assert_eq!(w.wrote, ["record", "READY", "SAME", "back"]);
+        }
+        // The highest rate and nothing else.
+        let mut c = channel(Scenario(Some((When::After(1), Then::Faster))));
+        let (mut a, mut b) = (POOL_QUERY, POOL_QUERY);
+        assert_eq!((c.ask(&mut a), c.ask(&mut b)), (Ok(()), Ok(())));
+        let unlike: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+        assert_eq!((unlike, a[25], a[29], b[29]), (vec![29], 0x30004, 500_000_000, 600_000_000));
     }
 
     /// Over the owner that a board gets.
@@ -384,7 +425,7 @@ mod tests {
         let mut firmware = MadeUp::new(Scenario(Some((When::After(0), Then::Late))), Made(0, vec![], 0));
         let mut took = vec![];
         for stands in [0, 0, 226_000_000, 0, 0, 9 * SECOND, 0] {
-            firmware.page = QUERY;
+            firmware.page[..QUERY.len()].copy_from_slice(&QUERY);
             firmware.set(TO, PAGE | 8);
             let asked = firmware.time.0;
             firmware.time.2 = stands;
@@ -405,12 +446,25 @@ mod tests {
             let mut firmware = MadeUp::new(Scenario(Some((When::At(3), then))), Made(0, vec![], 0));
             for (now, wrong) in [(0, false), (1, false), (SECOND, false), (2 * SECOND, false), (3 * SECOND - 1, false), (3 * SECOND, true), (4 * SECOND, true)] {
                 firmware.time.0 = now;
-                firmware.page = QUERY;
+                firmware.page[..QUERY.len()].copy_from_slice(&QUERY);
                 firmware.set(TO, PAGE | 8);
                 assert_eq!((firmware.page[LEVEL], firmware.asked), (if wrong { level } else { 0 }, (wrong && then == Then::Late).then_some(now)), "{then:?} at {now}");
                 firmware.get(FROM);
             }
             assert_eq!((firmware.good, firmware.time.1.len()), (5, (then == Then::High) as usize));
+        }
+    }
+
+    /// Seconds from the second good answer on, however many there are behind it.
+    #[test]
+    fn it_goes_wrong_so_long_into_the_word() {
+        let mut firmware = MadeUp::new(Scenario(Some((When::Into(3), Then::High))), Made(0, vec![], 0));
+        for (now, wrong) in [(0, false), (5 * SECOND, false), (6 * SECOND, false), (8 * SECOND - 1, false), (8 * SECOND, true), (9 * SECOND, true)] {
+            firmware.time.0 = now;
+            firmware.page[..QUERY.len()].copy_from_slice(&QUERY);
+            firmware.set(TO, PAGE | 8);
+            assert_eq!(firmware.page[LEVEL], wrong as u32, "at {now}");
+            firmware.get(FROM);
         }
     }
 
@@ -468,11 +522,11 @@ mod tests {
     /// Once, and not before the answer that is wrong.
     #[test]
     fn it_says_when_it_goes_wrong() {
-        for (then, what) in [(Then::High, "the slot is switched"), (Then::Slow, "the slot is switched"), (Then::Refused, "the question is refused"), (Then::Silent, "no answer comes"), (Then::Stuck, "it stands still")] {
+        for (then, what) in [(Then::High, "the slot is switched"), (Then::Slow, "the slot is switched"), (Then::Refused, "the question is refused"), (Then::Silent, "no answer comes"), (Then::Stuck, "it stands still"), (Then::Faster, "the highest rate is another one")] {
             let mut firmware = MadeUp::new(Scenario(Some((When::After(2), then))), Made(0, vec![], 0));
             let mut told = vec![];
             for _ in 0..4 {
-                firmware.page = QUERY;
+                firmware.page[..QUERY.len()].copy_from_slice(&QUERY);
                 let _ = catch_unwind(AssertUnwindSafe(|| firmware.set(TO, PAGE | 8)));
                 told.push(firmware.time.1.len());
             }
@@ -480,7 +534,7 @@ mod tests {
         }
         for then in [Then::Unsaid, Then::Still, Then::Late] {
             let mut firmware = MadeUp::new(Scenario(Some((When::After(0), then))), Made(0, vec![], 0));
-            firmware.page = QUERY;
+            firmware.page[..QUERY.len()].copy_from_slice(&QUERY);
             let _ = catch_unwind(AssertUnwindSafe(|| firmware.set(TO, PAGE | 8)));
             assert!(firmware.time.1.is_empty());
         }

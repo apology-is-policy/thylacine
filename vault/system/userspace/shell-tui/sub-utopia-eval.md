@@ -737,12 +737,14 @@ one. A function call polls on the same stride, because a body recursing through 
   The machinery for either answer is in place: `pattern_value`'s value arm
   would escape a quoted part's metas as well as its backslashes. Held for the
   operator, because it changes what an existing script means.
-- **Two escape paths have no device witness, by construction.** The dot rule's
-  call site in `pathname::walk` (`leading_dot`, host-tested) has nothing to
-  catch it on the boot ramfs, whose root holds no dotfile; and the literal
+- **One escape path has no device witness, by construction.** The literal
   start directory's unescape is witnessed only by `path_pattern`'s host test,
   since no directory on the ramfs has a name that needs an escape. A break at
-  either call site passes the boot.
+  that call site passes the boot. The dot rule's call site in `pathname::walk`
+  (`leading_dot`, host-tested) passes the boot too, since the ramfs root holds
+  no dotfile; `ergo-1` leg g asks it in a home directory: `*` leaves a hidden
+  file out, and `.*` names it and neither `.` nor `..`, which
+  `libthyla_rs::fs::ReadDir` never yields.
 - **The main expression entry point is documented as a pure function and it
   spawns processes.** `eval_expr`'s doc comment says *"Pure function with
   respect to the AST; side effects are limited to errors raised through

@@ -7,6 +7,7 @@
 
 use alloc::string::String;
 use alloc::vec;
+use alloc::vec::Vec;
 
 use libthyla_rs::cap::{self, Caps};
 use libthyla_rs::env;
@@ -188,9 +189,22 @@ fn store_place() -> Option<&'static str> {
     (0..env::args().len()).find_map(|i| env::args().get_str(i)?.strip_prefix(STORE_WORD))
 }
 
-/// How many names a directory has.
-fn names_in(directory: &str) -> Option<usize> {
-    fs::read_dir(directory).ok()?.try_fold(0, |count, entry| entry.is_ok().then_some(count + 1))
+/// What a directory lists. The file server lists the directory itself and the one above it too, in
+/// an empty one as well.
+fn names_in(directory: &str) -> Result<Vec<String>, Error> {
+    let names = fs::read_dir(directory)?.map(|entry| entry.map(|entry| String::from(entry.file_name())));
+    names.filter(|name| !matches!(name.as_deref(), Ok("." | ".."))).collect()
+}
+
+/// Whether anything lies in a directory; one that cannot be listed may hold something. It says what
+/// it saw where nothing was to be.
+fn holds_anything(directory: &str, expected: bool) -> bool {
+    let names = names_in(directory);
+    let holds = names.as_ref().map_or(true, |names| !names.is_empty());
+    if holds && !expected {
+        println!("mycelium-probe: in {}: {:?}", directory, names);
+    }
+    holds
 }
 
 /// What the network's process has of the browser's directories, and what lies beside them there:
@@ -206,7 +220,7 @@ fn ask_places(answers: &mut Answers, keeps: bool) {
         let file = File::create(alloc::format!("{}/mycelium-probe", place)).is_ok();
         answers.note(&alloc::format!("a file in {}", place), file, mine);
     }
-    answers.note("anything in the stores' place", names_in(STORES) != Some(0), keeps);
+    answers.note("anything in the stores' place", holds_anything(STORES, keeps), keeps);
     answers.note("a file beside the places", File::create("/mycelium-probe").is_ok(), false);
 }
 
@@ -220,7 +234,7 @@ fn ask_under_places(answers: &mut Answers, keeps: bool) {
             taken += 1;
         }
         answers.note(&alloc::format!("a mount to take off {}", place), taken > 0, keeps || place != STORES);
-        answers.note(&alloc::format!("anything under {}", place), names_in(place) != Some(0), false);
+        answers.note(&alloc::format!("anything under {}", place), holds_anything(place, false), false);
     }
 }
 

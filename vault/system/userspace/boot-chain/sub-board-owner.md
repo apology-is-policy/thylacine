@@ -5,6 +5,9 @@ title: "The board's owner — who vouches for the SD card's slot"
 parent: moc-userspace-boot-chain
 code:
   - usr/board-owner/src/main.rs
+  - usr/board-owner/src/physical.rs
+  - usr/board-owner/examples/cm4-write-owner.rs
+  - usr/board-owner/Cargo.toml
   - usr/board-owner/src/lib.rs
   - usr/board-owner/src/machine.rs
   - usr/board-owner/src/tests.rs
@@ -16,12 +19,20 @@ code:
   - usr/board-read/src/main.rs
   - usr/board-read/src/lib.rs
   - usr/board-read/src/tests.rs
+  - usr/board-read/src/machine.rs
+  - usr/board-read/src/write.rs
+  - usr/board-read/src/write/tests.rs
+  - usr/board-read/src/board-write.rs
   - usr/lib/vcmail/src/lib.rs
   - usr/lib/vcmail/src/tests.rs
   - tools/test-board-owner.py
   - tools/test-board-first.py
   - tools/test-board-read.py
   - tools/board-read-card.py
+  - tools/test-board-write.py
+  - tools/board-write-card.py
+  - tools/board-write-ramfs.py
+  - tools/test-board-write-ramfs.py
   - tools/test-mailbox.py
 audit: hard
 guarded-by: [inv-i34, inv-i15]
@@ -29,7 +40,7 @@ validated-by: [prose]
 locks: []
 hazards: []
 abis: []
-design: ["docs/BOARD-STORAGE-DESIGN.md section 11"]
+design: ["docs/BOARD-STORAGE-DESIGN.md sections 11 and 13"]
 created: 2026-12-28
 updated: 2026-12-31
 ---
@@ -47,6 +58,18 @@ The read rehearsal bypasses it. A physical comparison still needs independent sl
   but for the measured rate, it writes the 16 bytes of [[sub-emc1]] to descriptor 3, closes
   that, and says `READY`. A switch that stands elsewhere at the second question shows there. One that moves behind it is found by the next question, up to a second later, and what was before the first answer, nothing here says. It asks again a second behind each answer, and at once for a `?` on stdin, which a good answer turns into `SAME`.
 - `ask-only`: it says the answers of a minute, those that are not good too, and vouches for nothing. This is meant for the first start of the unit.
+
+The QEMU example accepts `pool-record=3` with no hardware allowance.
+The separate `cm4-write-owner` RAM example accepts only that word.
+Both physical entries use the same mailbox page, one DMA page and
+no controller access. The executable fixes the parser and the query.
+`own_pool` supplies the separate `PoolClock` commitment for identification
+and the lifetime ceiling, adds the supported maximum on clock 12, checks all five tags
+through [[sub-emc1]] and keeps the same settlement and renewal loop.
+The maximum must cover the measurement, stay within 800 MHz and remain
+identical across both initial observations and every later answer.
+A change withdraws stdout before diagnosis, even on an idle check.
+The ordinary physical task parser still rejects the pool option.
 
 **Its word holds as long as its stdout is open.** An answer that does not fit, or none, closes stdout before a sentence goes to the
 console, since the console can make who writes to it wait. Then it ends, and nothing starts it again. The end of its stdin
@@ -71,7 +94,7 @@ would never have come to the line that says so (found by Astra, #bare-metal 1386
 `examples/qemu-owner` is the owner over a firmware that is made up, for the emulated board, whose own firmware does not know the slot. Everything above the
 mailbox's registers is the program that a board gets (`Channel`, `own`, `machine.rs`), so that the Warden's side and the loss of the word can be rehearsed. It takes no
 grant, says `QEMU ONLY`, and goes wrong as `/chosen/thylacine,owner-scenario` says: `good`, or so many good answers (two are used up before the word) and then 1.8 V (`high-after=N`), a refusal
-(`refused-after=N`), silence (`silent-after=N`), an owner that lives and does nothing (`stuck-after=N`), or 1.8 V and a console that holds the owner's reason back for half a second (`slow-after=N`, `Held`). In `late-after=N` nothing is wrong: each later answer is good and takes 2.2 s, and 8 ms more than the one before really took up to 2.9 s, so that the owner has a new longest one to name each time. (Counted from what was planned, one answer of an emulator that stood still for a moment was the longest for the rest of the start: round 61C, F6.) With `-at=N` instead of `-after=N` it goes wrong at the N-th second of the counter that `date` reads too on a machine without a clock of its own. Before the first wrong answer the example says what is wrong (`QEMU ONLY: the slot is switched from now on`): from there the rehearsal measures how soon it is found out. `unsaid` is `high` and `still` is `stuck` without that word, for a loss under a trusted panel, where it could make the owner wait.
+(`refused-after=N`), silence (`silent-after=N`), an owner that lives and does nothing (`stuck-after=N`), or 1.8 V and a console that holds the owner's reason back for half a second (`slow-after=N`, `Held`). With `faster-after=N` all answers stay as they were but the highest rate of the pool's fifth question; an owner that is asked with four has no such scenario and refuses the word. In `late-after=N` nothing is wrong: each later answer is good and takes 2.2 s, and 8 ms more than the one before really took up to 2.9 s, so that the owner has a new longest one to name each time. (Counted from what was planned, one answer of an emulator that stood still for a moment was the longest for the rest of the start: round 61C, F6.) With `-into=N` it goes wrong so many seconds behind the second good answer, with which the word begins: the owner asks by itself each second and whenever the Warden does, so a number of answers is no time. With `-at=N` instead of `-after=N` it goes wrong at the N-th second of the counter that `date` reads too on a machine without a clock of its own. Before the first wrong answer the example says what is wrong (`QEMU ONLY: the slot is switched from now on`): from there the rehearsal measures how soon it is found out. `unsaid` is `high` and `still` is `stuck` without that word, for a loss under a trusted panel, where it could make the owner wait.
 `board-owner fill-log` of this example, which anybody may type, only writes 400 short lines into the log: what the kernel keeps of it under an open trusted panel (8 KiB, [[sub-kernel-cons]]) is full then, and the next line has to wait. `board-owner save-often FILE` writes a line to FILE and has it saved, twice a second until that fails.
 It must be in no image for a board.
 
@@ -101,6 +124,15 @@ that shows 0, an earlier time or the same time twice voids the run, whatever it 
 `tools/board-read-card.py` makes the card's image and the line for `/board-read.card` in the RAM image (a salt and the two sizes). It has the pattern and the list of
 places for itself, writes those sectors alone, and never opens a device. It makes both files or none, and opens neither by name a second time. The two lists are compared by the test. An image that is smaller than the card leaves
 the highest bits of the address untried, and only its `--mib` says so.
+
+**The one that writes** (`board-write`, the crate's second program; [[dec-2026-12-31-a-write-without-a-pool-first]], BOARD-STORAGE-DESIGN 13; it has run in guests, and on no board yet). It shares the reader's half of the machine (`machine.rs`), its clock and its end. `write::List` is every write in its order, 104 on the
+card of the unit; `List::sector(s, k)` is what a sector holds behind the first k of them, made anew each time from two salts, so nothing has to be kept. All that is written goes through `Way::put`, which takes the next piece alone: number, place, length and every byte. It is asked for five wrong ones and one right one over a
+sink that counts, before the card is touched for more than reading. The line of the card has its numbers as a partition table has them, below 2^32 together and without a nought in front, or there is no plan. A list in which a write leaves one of its sectors as it was at some time before is no plan (`List::tells`; one of 64 has that, where a write has a single byte of a sector): nobody could see that write there. The program refuses it before the Warden is started, and the tool when it makes the card and when it judges.
+Before each write but the first its place is read and compared, so one before it that did nothing is seen; behind `health` and the leave nothing is read any more, for a repeat there would be one that nobody asks about (Astra). Every request is followed by three looks: the clock, the Warden, and the pipe that ends with the card's server.
+The leave to write: the old bytes read whole and for 30 s, counted from the moment at which the Warden's `STAYING` was received (what its start took is no time that the slot has stood; Astra), `health` ([[sub-cardfs]]) without a flaw on four lines at 25 or 50 MHz at most, then a pipe with nothing in it (a word that is there before the question is no answer to it; Astra), one `?` to the Warden and its `WRITE` with the end behind it within 18 s. The verdict has three forms: given back, nothing written, ended early with how far it was: writes answered, bytes of the next one answered, and bytes more that were asked for (`Far`). One call is one message to the server (`CHUNK`, 31 pages): the kernel cuts a longer one there, and its answer would leave out a first half that was taken (round 69). A short answer counts for what it says, and ends the writes. Before each call, not only before each write, there is a line with the write's number, how much of it went before, and how much this call has: where the machine stands and no verdict comes, the last line on the film has the three numbers for the judge (round 71: one line for a write of nine calls made a good card look bad, and a bad one good). It comes before the look at the call's place too, and behind the last answer there is one more, before the flush: no request but a write goes out while the last line names a call that was answered, or a card that lost that call would pass (round 72). A film has the monitor and not the console, and that is painted ten times a second: behind such a line the program waits for three tenths of a second (`SHOWN`) before the card is asked for anything, and where the writes have ended it says the three numbers at once, before it waits for anybody or closes the session (round 73). Behind that wait it looks at the clock, the Warden and the server once more, before a read and the flush as before a write. The tests work out at every request what a film would have by then, and want it to be what was answered. The last call that a film names stays open all the same: a machine may stand behind its answer and before the next line is painted, and nobody acknowledges a painting (Astra). So such a judgement shows what went before that call, and no more. Partition 3 is open for reading alone until the leave, and opened anew for writing behind it.
+`tools/board-write-card.py` lays the old bytes and judges two images of a card, from before and behind the start, with a list of its own; `tools/test-board-write.py` has the program write to the tool's images and the tool judge what is left. The tool speaks of the list's final bytes: what a later write covers only the program sees, which reads each place before it writes there. Of a start that ended early `judge --far` takes the program's three numbers and holds each sector to them: what was answered is there, of the call under way any of its sectors may be, and nothing behind it. A sector is there whole or not at all, for the card's server hands the card whole sectors whatever 9P asks of it, so one in two parts is a finding about the card and is told as that. Before all else the picture from before has to hold the old bytes in each sector of the list: one that was taken behind the start would agree with itself. Where the tool cannot judge, its status is 2, for 1 is a word about the card.
+`tools/board-write-ramfs.py` packs the archive for the unit (`--cm4`) or for the emulator (`--qemu-owner`): this program as joey, the Warden and the owner that have the leave to write in them, and the card's line as `/board-write.card`. It knows each program by words that it must have, so what `NAME` puts before each line stands there whole. The packers of the first two starts (`tools/board-query-ramfs.py`, `tools/board-read-ramfs.py`) refuse any program with `pool-record=3` in it but the emulator's owner: the word that they look for, `record=3`, is within that one, so the owner of the start that writes passed for the reader's (Astra).
+It ran in guests on 2026-12-31 (GitHub, QEMU 11.2, `raspi4b`, 6366ea9e4): sixteen starts, right ones and such with one thing wrong, among them servers that were spoilt for it (a write that is answered and not done, a lost bit of the address, zeroes in the rest of a sector) and an owner that falls silent just before the half minute is over. Each ended as it had to, and the judge found on the card what the program had said. No start on a board yet.
 
 Both programs write a line to the console in one call. They made one call for each piece of the format string once, and in the first start with a card that was taken out
 (`pulled`, 2026-12-29) the server's line landed in the middle of the reader's: `answer cardfs: the card is gone`, and `-5.` on a line of its own.
@@ -169,7 +201,7 @@ the section says what is known of the rate's source and what a jump would do.
 
 `usr/board-read` starts its Warden with `card-notice=none`, in so many words: it has nobody to tell of the card's end, and a Warden that is told nothing is to refuse a card (`docs/BOARD-CARD-LOSS.md`).
 
-`tools/test-board-owner.py --mutants`: 26 tests over the real channel and the real record, nine of them of the made-up firmware, 120 planted faults.
+Before EMC2, `tools/test-board-owner.py --mutants` ran 26 tests over the real channel and the real record, nine of them of the made-up firmware, 120 planted faults.
 
 The second answer in front of the word ran in guests on 2026-12-31: fourteen starts of 93f823c89 on GitHub's machines (QEMU 11.2, `raspi4b`, archives of `tools/board-read-ramfs.py`) were as they have to be, and none changed a byte of its card. With N=0 and N=1 no server for the card was started; with N=2 it was, and the reader got no card; with N=3 the fault came while a partition was read. The card is slowed to 450 KB/s there, for that machine reads all of it in one second.
 The whole system over a card that is written to ran with it the same night, four starts in one chain (`tools/board-owner-boots.py`, QEMU 10.0.11 on a Pi, kernel d3fbaec4fa68, the archive of the chain before with this owner in it, 483e4c4098ca): `late`, `high`, `stuck` and `last` pass, each finds what the ones before had written, and each pool is GOOD behind it (`scrub`: 41,141 to 41,790 blocks, none failed). In `late` the first two answers are quick and every later one takes 2.2 s; the card's server was READY at 3.33 s, and with the owner that asked once at 1.23 s, so one answer more stands in front of it. The sentence came 0.0 s behind the slot that is switched and 9.0 s behind the owner that stands still. `panel`, `panel-stuck`, `silent` and `killed` followed over the same card with the same four sums (04:39Z to 04:58Z), and `last` once more behind all seven: each PASS, each pool GOOD (42,068 to 42,991 blocks, none failed). Under the panel the last write to the card came within 1 s of the switched slot, and within 10 s of the owner that stands still (1 s and 11 s are the bounds). The sentence came 3.0 s behind the silence and 0.0 s behind the Warden's end. So the chain's rule has been seen with the second answer. What follows is from before it.
@@ -177,10 +209,10 @@ The whole system over a card that is written to ran with it the same night, four
 On the emulated Pi 4 fifteen starts of b331ab159 (2026-12-29, 11:56Z to 12:00Z), with the archives that `tools/board-read-ramfs.py` made, were as they have to be, and the thirteen over a card left its bytes as they were. `late-after=2`: answers of 2.5 s are good, the comparison is right, and the thread names the one that was longer than any before (2501 ms). `silent-after=3`: the server is stopped at 6.1 s of the start.
 A rehearsal is of the packer's files. A plain `cargo build` of these programs reads the counter without ISB outside the device clock, so it makes other programs than the unit would run.
 `tools/board-owner-boots.py`: the whole system on the emulated Pi 4 over a card that is written to, this example as the owner and `qemu-owner-card` as the Warden ([[sub-warden]]), one start a call and a chain of them over one card. `late` and `last` have to
-run on; in `high`, `silent`, `stuck`, `panel`, `panel-stuck` and `killed` the word ends while a program writes. The sentence has to come within a bound from what the example says of the cause (1 s, 5 s, 11 s), from the panel's end (5 s) and from the Warden's end (2 s), and the image is not written behind it.
+run on; in `high`, `silent`, `stuck`, `panel`, `panel-stuck` and `killed` the word ends while a program writes. Each of these wants the pool's contract said before the server is ready, each once whatever it says, and in this order: `pool-record=3`, the made-up firmware's highest rate (500 MHz), and the card at 50000 kHz over four lines; the last word at a shutdown has the same rate. Without that rule an archive of the contract before (`record=3`, 35000 kHz) passed as well (round 67, F1): the consoles of four such starts of 2026-12-31 have none of the three. The sentence has to come within a bound from what the example says of the cause (1 s, 5 s, 11 s), from the panel's end (5 s) and from the Warden's end (2 s), and the image is not written behind it.
 In `panel` and `panel-stuck` it goes wrong under the open panel. The guest's clock tells when, and the card is quiet 1 s and 11 s behind that at the latest, ten seconds before the person types the key. In `panel` `board-owner save-often FILE` of the example has the card written about twice a second, so the last write tells when the server ended: on the emulated Pi (2026-12-29) the writes were 0.7 s apart at the most, and a server that wrote on for some three seconds would have been seen. In `panel-stuck` it does not run: its saves are of the whole disk (Stratum's `h_fsync`), and would hide whether the disk saves by its own clock under a panel (round 61E). Three seconds behind the sentence and 20 seconds behind it `/ctl/procs` has neither the server nor its owner. (Asked by a shell that was in `/ctl` before the loss: `/proc` hangs under the system disk's root, so `ps` ends with an I/O error once that is gone. Seen 2026-12-29.) The next start's guest has to find what was written more than ten seconds before the loss. `tools/board-pool-check.py` looks at the pool behind each start from the host, but for the encrypted homes, of which it says nothing; its test is `tools/test-board-pool-check.py`.
 The whole chain of eight passed on 2026-12-29 with the tools of 8402d7026, each pool GOOD; its times and its four sums are in `docs/BOARD-STORAGE-DESIGN.md` 12.
-Its own test, `tools/test-board-owner-boots.py --mutants`, needs no guest: 290 cases with QEMU made up, 218 faults planted in the driver. Under a panel over a full log the owner is ended before it has said a word (seen 2026-12-29): there the Warden's reason stands for its word.
+Its own test, `tools/test-board-owner-boots.py --mutants`, needs no guest: 306 cases with QEMU made up, 233 faults planted in the driver. Under a panel over a full log the owner is ended before it has said a word (seen 2026-12-29): there the Warden's reason stands for its word.
 `warden-dies`: the Warden ends in the middle of partition 3, the read under way fails with -5, and neither of the two is left, seen before the session was closed. The same over the card's server of f1ed34b38, which knows no pipe: it reads on, the reader finds it for the whole of its five seconds and says so.
 `tools/test-board-first.py --mutants`: 7 tests of the first program, 17 planted faults. The image that only asks was started once on
 the emulated Pi 4 (2026-12-29, 3e7e6812f): 60 answers in 59 s, refused as not fitting, the Warden ended with 0, and the last line came.

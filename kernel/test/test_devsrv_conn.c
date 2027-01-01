@@ -2721,13 +2721,13 @@ void test_devsrv_open_says_no_memory(void) {
     bool walked = w != NULL;
     if (w) walkqid_free(w);
     (void)image_cache_evict_idle_for_test();
-    u32 was = capacity_pool_charged(), park = capacity_pool_pages() - was;
+    u32 was = test_pool_own(), park = test_pool_room();
     capacity_pool_park_for_test(park);
     struct Spoor *got = walked ? devsrv_open_connect(opener, sref, /*ORDWR*/ 2) : NULL;
     capacity_pool_unpark_for_test(park);
     s64 why  = walked ? spoor_open_errno(sref) : 0;
     int made = svc ? srv_backlog_depth(svc) : -1;
-    u32 left = capacity_pool_charged() - was;
+    u32 left = test_pool_own() - was;
     if (got)  spoor_clunk(got);
     if (sref) spoor_clunk(sref);
     if (root) spoor_clunk(root);

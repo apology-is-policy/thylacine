@@ -520,7 +520,11 @@ static void *server(void *arg) {
 enum { OP_NOP, OP_FAIL, OP_ASYNC, OP_STREAM };
 // What a ring's program is like: small rings and many LINKs and DRAINs; long, and every op with a
 // round trip of its own before its submit; or neither. Solo: one thread, which goes by what a wait
-// promises. Any: each ring draws one.
+// promises. Any: each ring draws one. Held: the one state in which nothing but a held op asks for the
+// poll thread's kick. Three ops on two slots: a plain one, and when that is taken a linked one with
+// its successor. The linked one is done first, and its successor has only the room against it: the
+// completion and the plain op fill that. Then the others, who alone read, make room while user 0, who
+// alone enters, is between its ENTER's first kick and its look.
 enum shape { SHAPE_ANY, SHAPE_LINKED, SHAPE_STATS, SHAPE_PLAIN, SHAPE_SOLO, SHAPE_HELD };
 static enum shape g_shape;
 static u32 g_polled_percent, g_users, g_seed;
@@ -533,7 +537,7 @@ static struct {
     u8 *mem;
     enum shape shape;
     u32 sq, cq, want, link_percent;
-    bool polled, by_flag, one_waiter;
+    bool polled, by_flag, one_waiter, others_read;
     spin_lock_t handle, user;
     bool open;
     u32 users, published, sq_tail, cq_head, ended;
@@ -546,6 +550,12 @@ static struct {
 // sleeps whose last look had all the room there is.
 static bool withheld(struct p9_rpc *r) {
     struct Loom *l = ((struct loom_async_op *)r)->loom;
+    // Held: nothing until all is taken, and the plain op, which keeps its slot, only when the linked
+    // one's completion has been read.
+    if (R.shape == SHAPE_HELD && (__atomic_load_n(&R.published, __ATOMIC_ACQUIRE) < R.want ||
+                                  (((struct loom_async_op *)r)->user_data == 0 &&
+                                   __atomic_load_n(&((struct loom_ring_hdr *)R.mem)->cq_head, __ATOMIC_ACQUIRE) == 0)))
+        return true;
     if (!takeable(l, false)) return false;
     if (!R.polled || !R.one_waiter) return true;
     u32 head = __atomic_load_n(&((struct loom_ring_hdr *)R.mem)->cq_head, __ATOMIC_SEQ_CST);
@@ -556,7 +566,28 @@ static bool withheld(struct p9_rpc *r) {
     return told;
 }
 static _Thread_local bool t_looks;
+// SHAPE_HELD: the poll thread has slept on over the full CQ before the others read, so it hears of
+// the room from this ENTER's look or from nobody.
+static void let_others_read(void) {
+    struct loom_ring_hdr *h = (struct loom_ring_hdr *)R.mem;
+    struct Rendez *park = &R.l->sqpoll_park;
+    for (u32 n = 0;; n++) {
+        spin_lock(&park->lock);
+        bool parked = park->waiter != NULL;
+        spin_unlock(&park->lock);
+        if (parked) break;
+        if (n < 50) sched_yield();
+        else usleep(20);
+    }
+    __atomic_store_n(&R.others_read, true, __ATOMIC_RELEASE);
+    for (u32 n = 0; __atomic_load_n(&h->cq_head, __ATOMIC_ACQUIRE) != __atomic_load_n(&h->cq_tail, __ATOMIC_ACQUIRE); n++) {
+        if (n < 50) sched_yield();
+        else usleep(20);
+    }
+    __atomic_store_n(&R.others_read, false, __ATOMIC_RELEASE);
+}
 static void loom_fanin_test_stall_point(void) {
+    if (R.shape == SHAPE_HELD && t_me == 0) let_others_read();
     t_head = __atomic_load_n(&((struct loom_ring_hdr *)R.mem)->cq_head, __ATOMIC_SEQ_CST);
     t_looks = true;
 }
@@ -636,8 +667,6 @@ static void new_ring(void) {
     static const enum shape draw[5] = {SHAPE_LINKED, SHAPE_STATS, SHAPE_PLAIN, SHAPE_PLAIN, SHAPE_SOLO};
     enum shape shape = g_shape == SHAPE_ANY ? draw[rnd() % 5] : g_shape;
     u32 sq = 1u << rnd() % (shape == SHAPE_LINKED ? 2 : 4), cq = sq * (1u + rnd() % 2);
-    // A ring that soon has nothing left but held ops: as many slots as entries, and a program that is
-    // done publishing while they wait for room, and makes it when the poll thread sleeps already.
     if (shape == SHAPE_HELD) sq = cq = 2;
     struct Loom *l = calloc(1, sizeof *l);
     u8 *mem = calloc(1, RING_SIZE);
@@ -667,8 +696,8 @@ static void new_ring(void) {
     R.cq = cq;
     R.open = true;
     R.users = shape == SHAPE_SOLO ? 1 : g_users == 2 ? 2 : 2 + rnd() % 2;
-    R.want = shape == SHAPE_STATS ? MAX_OPS : shape == SHAPE_HELD ? 3 + rnd() % 3 : 1 + rnd() % (rnd() % 4 ? 12 : MAX_OPS);
-    R.link_percent = shape == SHAPE_LINKED || shape == SHAPE_HELD ? 50 : rnd() % 3 ? 0 : rnd() % 30;
+    R.want = shape == SHAPE_STATS ? MAX_OPS : shape == SHAPE_HELD ? 3 : 1 + rnd() % (rnd() % 4 ? 12 : MAX_OPS);
+    R.link_percent = shape == SHAPE_LINKED ? 50 : rnd() % 3 ? 0 : rnd() % 30;
     R.by_flag = rnd() % 2;
     R.one_waiter = shape == SHAPE_HELD || (shape != SHAPE_SOLO && rnd() % 2);
     R.polled = rnd() % 100 < g_polled_percent;
@@ -744,6 +773,26 @@ static void publish(void) {
     }
 }
 
+static void publish_held(void) {
+    struct loom_ring_hdr *h = header();
+    struct loom_sqe *sqes = (struct loom_sqe *)(R.mem + SQES);
+    u32 *array = (u32 *)(R.mem + SQ_ARRAY);
+    if (R.published == R.want || R.sq_tail != __atomic_load_n(&h->sq_head, __ATOMIC_ACQUIRE)) return;
+    // The linked one and its successor under one tail: taken apart, the successor would find no slot.
+    u32 end = R.published ? R.want : 1;
+    for (u32 id = R.published; id < end; id++) {
+        u32 slot = id % R.sq;
+        sqes[slot] = (struct loom_sqe){.opcode = OP_ASYNC, .user_data = id, .flags = id == 1 ? LOOM_SQE_LINK : 0};
+        n_links += id == 1;
+        R.limit[id] = 1;
+        __atomic_store_n(&array[slot], slot, __ATOMIC_RELEASE);
+    }
+    R.sq_tail = end;
+    __atomic_store_n(&h->sq_tail, end, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&R.published, end, __ATOMIC_RELEASE);
+    progress();
+}
+
 static void barrier(void) {
     static u32 arrived, turn;
     u32 t = __atomic_load_n(&turn, __ATOMIC_ACQUIRE);
@@ -764,13 +813,13 @@ static void use_ring(void) {
     u32 idle = 0;
     for (;;) {
         spin_lock(&R.user);
-        bool late = R.shape == SHAPE_HELD && rnd() % 8 &&
-                    !(__atomic_load_n(&h->flags, __ATOMIC_SEQ_CST) & LOOM_RING_SQ_NEED_WAKEUP);
-        bool reaped = !late && reap();
+        bool held = R.shape == SHAPE_HELD;
+        bool reaped = (!held || (t_me != 0 && __atomic_load_n(&R.others_read, __ATOMIC_ACQUIRE))) && reap();
         // one_waiter: user 0 alone publishes and enters, the others reap and make no call, so
         // nothing they do tells the kernel of the room they make. User 0's ENTER has to see it.
         bool only_reaps = R.polled && R.one_waiter && t_me != 0;
-        if (!only_reaps && rnd() % 4) publish();
+        if (!only_reaps && held) publish_held();
+        else if (!only_reaps && rnd() % 4) publish();
         bool done = R.ended == R.want;
         u32 offered = R.sq_tail, n = offered - __atomic_load_n(&h->sq_head, __ATOMIC_ACQUIRE);
         spin_unlock(&R.user);
@@ -795,7 +844,9 @@ static void use_ring(void) {
         if (!open) return;
         t_offer = offered;
         t_looks = false;
-        int rc = loom_enter(l, n, rnd() % 5 ? 1 : rnd() % (R.cq + 3), rnd() % 6 ? 0 : LOOM_ENTER_NONBLOCK);
+        // Held: a wait only when all is published.
+        u32 least = held ? offered == R.want : rnd() % 5 ? 1 : rnd() % (R.cq + 3);
+        int rc = loom_enter(l, n, least, rnd() % 6 ? 0 : LOOM_ENTER_NONBLOCK);
         if (rc < 0) die("an ENTER returned %d", rc);
         if (rc) progress();
         loom_unref(l);

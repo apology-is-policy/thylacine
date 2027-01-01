@@ -15,8 +15,8 @@ fn good(hz: u32) -> [u32; 26] {
 }
 
 /// Answers by the number of the question; the last one stands for all behind it. None is silence.
-struct Firmware {
-    answers: Vec<Option<[u32; 26]>>,
+struct Firmware<const N: usize = 26> {
+    answers: Vec<Option<[u32; N]>>,
     asked: usize,
     page: Vec<u32>,
     from: VecDeque<u32>,
@@ -26,7 +26,7 @@ struct Firmware {
     due: u64,
 }
 
-fn made(answers: Vec<Option<[u32; 26]>>) -> Firmware {
+fn made<const N: usize>(answers: Vec<Option<[u32; N]>>) -> Firmware<N> {
     Firmware { answers, asked: 0, page: vec![0; 1024], from: VecDeque::new(), now: 0, slow: vec![], due: 0 }
 }
 
@@ -34,7 +34,7 @@ fn firmware(answers: Vec<Option<[u32; 26]>>) -> Channel<Firmware> {
     Channel::new(made(answers), PAGE, 1024).unwrap()
 }
 
-impl Mail for Firmware {
+impl<const N: usize> Mail for Firmware<N> {
     fn get(&mut self, at: u32) -> u32 {
         match at {
             0x00 => self.from.pop_front().unwrap_or(0),
@@ -45,12 +45,13 @@ impl Mail for Firmware {
     }
     fn set(&mut self, at: u32, value: u32) {
         assert_eq!((at, value), (0x20, PAGE | 8));
-        assert_eq!(self.page[..26], QUERY, "the question");
+        let wanted = if N == 31 { &POOL_QUERY[..] } else { &QUERY[..] };
+        assert_eq!(&self.page[..N], wanted, "the question");
         let n = self.asked.min(self.answers.len() - 1);
         self.due = self.now + self.slow.get(self.asked).unwrap_or(&0);
         self.asked += 1;
         if let Some(answer) = self.answers[n] {
-            self.page[..26].copy_from_slice(&answer);
+            self.page[..N].copy_from_slice(&answer);
             self.from.push_back(value);
         }
     }
@@ -72,6 +73,7 @@ impl Mail for Firmware {
 
 #[derive(Default)]
 struct Warden {
+    pool: bool,
     now: u64,
     /// When the Warden asks, and when it is gone.
     asks: VecDeque<u64>,
@@ -131,7 +133,11 @@ impl World for Warden {
         Event::Time
     }
     fn record(&mut self, bytes: &[u8; 16]) -> bool {
-        assert_eq!(bytes, b"EMC1\0\0\x34\xfe\0\x3b\x58\x08\xe4\x0c\0\0");
+        if self.pool {
+            assert_eq!(bytes, b"EMC2\0\0\x34\xfe\0\x08\xaf\x2f\0\x65\xcd\x1d");
+        } else {
+            assert_eq!(bytes, b"EMC1\0\0\x34\xfe\0\x3b\x58\x08\xe4\x0c\0\0");
+        }
         (self.stands, self.since) = (true, self.now);
         self.takes("record")
     }
@@ -180,10 +186,17 @@ fn asks_nothing_about_a_picture() {
 
 #[test]
 fn the_word_behind_the_grant() {
+    assert_eq!(task(&[Some("pool-record=3")]), None);
+    assert_eq!(write_task(&[Some("pool-record=3")]), Some(Task::Record));
+    for bad in [&[Some("record=3")][..], &[Some("ask-only")], &[Some("pool-record=4")],
+                &[Some("pool-record=3"), None], &[Some("pool-record=3"), Some("pool-record=3")]] {
+        assert_eq!(write_task(bad), None, "{bad:?}");
+    }
     assert_eq!(task(&[Some("ask-only")]), Some(Task::AskOnly));
     assert_eq!(task(&[Some("record=3")]), Some(Task::Record));
     for bad in [&[][..], &[None], &[Some("")], &[Some("record")], &[Some("record=4")], &[Some("ask-only "), None], &[Some("ask-only"), Some("record=3")]] {
         assert_eq!(task(bad), None, "{bad:?}");
+        assert_eq!(write_task(bad), None, "{bad:?}");
     }
 }
 
@@ -211,6 +224,43 @@ fn where_the_firmware_finds_a_page() {
     let far = [0xf0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0];
     assert_eq!(at(&far, 0x0fff_f000), Some(0xffff_f000));
     assert_eq!(at(&far, 0x1000_0000), None);
+}
+
+#[test]
+fn the_pool_asks_for_the_maximum_every_time() {
+    let run = |answers: Vec<Option<[u32; 31]>>| {
+        let mut mail = Channel::new(made(answers), PAGE, 1024).unwrap();
+        let mut w = Warden { pool: true, asks: [SECOND / 2].into(), gone: Some(2 * SECOND), ..Warden::default() };
+        (own_pool(&mut mail, &mut w), w)
+    };
+    let mut a = [0; 31];
+    a[..25].copy_from_slice(&good(99_997_560)[..25]);
+    a[0] = 124;
+    a[25..].copy_from_slice(&[0x30004, 8, 0x80000008, 12, 500_000_000, 0]);
+    let mut b = a;
+    b[RATE] = 140_000_000;
+    let (ok, w) = run(vec![Some(a), Some(b), Some(a)]);
+    assert!(ok);
+    assert_eq!(w.acts(), ["record", "READY", "SAME"]);
+    assert!(w.said()[4].contains("00030004 answered 80000008: 0000000c 1dcd6500"));
+    for bad in [None, Some((0, 104)), Some((24, 1)), Some((27, 8)), Some((28, 11)), Some((29, 0)), Some((29, 800_000_001)), Some((29, 500_000_001))] {
+        let later = bad.map(|(i, value)| { let mut changed = a; changed[i] = value; changed });
+        // A different but eligible maximum is only bad after the first answer.
+        let start = usize::from(bad == Some((29, 500_000_001)));
+        for n in start..=3 {
+            let mut answers = vec![Some(a); n];
+            answers.push(later);
+            let (ok, w) = run(answers);
+            assert!(!ok, "{bad:?} after {n}");
+            let want: &[&str] = match n {
+                0 | 1 => &["back"],
+                2 => &["record", "READY", "back"],
+                _ => &["record", "READY", "SAME", "back"],
+            };
+            assert_eq!(w.acts(), want, "{bad:?} after {n}");
+            if n == 0 { assert_eq!(w.done[0], "back"); }
+        }
+    }
 }
 
 #[test]

@@ -1,6 +1,10 @@
 //! Private RAM and guest programs, never selected by Warden's installed entry.
-//! BOARD-STORAGE-DESIGN §§11–12. The comparison entries share a read-only
-//! server lifetime. The diagnostic cannot start cardfs.
+//! BOARD-STORAGE-DESIGN §§11–13. Only the dedicated write comparison
+//! and QEMU pool examples can start writable cardfs. The diagnostic cannot start it.
+
+#[path = "write.rs"]
+mod write;
+pub use write::{qemu_owner_write, write_comparison};
 
 #[path = "pool.rs"]
 mod pool;
@@ -115,10 +119,23 @@ impl Deadline {
     }
 }
 
+// Warden selects the contract before spawning the provider. The record
+// cannot select its own authority or turn a read grant into a pool grant.
+#[derive(Clone, Copy)]
+enum Contract {
+    Read,
+    Pool,
+}
+
+enum CardWords {
+    Read([&'static str; 3]),
+    Pool([&'static str; 2]),
+}
+
 // A closed pipe can precede child exit. Report the missing reply
 // without claiming that the process is dead or attempting another read.
 enum Reply {
-    OwnerReady,
+    OwnerReady(Contract),
     CardReady,
     Same,
 }
@@ -133,7 +150,7 @@ fn exchange(
     record: Option<(&mut File, u64)>,
     withdrawn: Option<&File>,
     live: impl FnMut() -> Result<()>,
-) -> Result<Option<[&'static str; 3]>> {
+) -> Result<Option<CardWords>> {
     receive(&mut PollSet::with_capacity(2), until, output, reply, record, withdrawn, live)
 }
 
@@ -146,9 +163,9 @@ fn receive(
     record: Option<(&mut File, u64)>,
     withdrawn: Option<&File>,
     mut live: impl FnMut() -> Result<()>,
-) -> Result<Option<[&'static str; 3]>> {
+) -> Result<Option<CardWords>> {
     let (mut expected, closed): (&[u8], _) = match reply {
-        Reply::OwnerReady => (b"READY\n", "owner closed stdout before READY"),
+        Reply::OwnerReady(_) => (b"READY\n", "owner closed stdout before READY"),
         Reply::CardReady => (b"READY\n", "cardfs closed stdout before READY"),
         Reply::Same => (b"SAME\n", "owner closed stdout before SAME"),
     };
@@ -204,16 +221,17 @@ fn receive(
                     return Err("unknown board pipe");
                 }
                 let mut buf = [0; emc1::SIZE + 1];
-                let n = pipe.read(&mut buf).map_err(|_| "cannot read EMC1")?;
+                let n = pipe.read(&mut buf).map_err(|_| "cannot read owner record")?;
                 if n == 0 {
-                    words = Some(
-                        core::mem::take(&mut receiver)
-                            .finish(*base)
-                            .ok_or("invalid EMC1")?,
-                    );
+                    let record_bytes = core::mem::take(&mut receiver);
+                    words = Some(match reply {
+                        Reply::OwnerReady(Contract::Read) => CardWords::Read(record_bytes.finish(*base).ok_or("invalid EMC1")?),
+                        Reply::OwnerReady(Contract::Pool) => CardWords::Pool(record_bytes.finish_pool(*base).ok_or("invalid EMC2")?),
+                        _ => return Err("unexpected owner record"),
+                    });
                     record = None;
                 } else if !receiver.feed(&buf[..n]) {
-                    return Err("long EMC1");
+                    return Err("long owner record");
                 }
             } else {
                 return Err("unknown board pipe");
@@ -290,7 +308,7 @@ fn ask() -> Result<()> {
     let child = spawn_driver(&b.driver, &b.grant, false, &["ask-only".into()], None)
         .map_err(|_| "cannot start board diagnostic")?;
     with_owner(child, |owner, stdout| {
-        exchange(&mut start, stdout, Reply::OwnerReady, None, None, || {
+        exchange(&mut start, stdout, Reply::OwnerReady(Contract::Read), None, None, || {
             owner.live()
         })?;
         let mut run = Deadline::new(75_000)?;
@@ -355,12 +373,27 @@ fn confirm(owner: &mut Watch, output: &mut File, live: impl FnMut() -> Result<()
 fn confirm_time(
     owner: &mut Watch,
     output: &mut File,
+    live: impl FnMut() -> Result<()>,
+) -> Result<u64> {
+    challenge(&mut PollSet::with_capacity(1), 0, owner, output, live)
+}
+
+// The write comparison reuses one poll set and carries the last watch
+// sample across each new deadline. No allocation during supervision.
+fn challenge(
+    ps: &mut PollSet,
+    floor: u64,
+    owner: &mut Watch,
+    output: &mut File,
     mut live: impl FnMut() -> Result<()>,
 ) -> Result<u64> {
     let mut until = Deadline::new(SAME_WAIT_MS)?;
+    if until.last < floor {
+        return Err("challenge clock reversed");
+    }
     owner.live()?;
     live()?;
-    quiet(output)?;
+    watch_on(ps, output, PollTimeout::Zero)?;
     owner
         .child()?
         .stdin
@@ -368,11 +401,11 @@ fn confirm_time(
         .ok_or("owner input closed")?
         .write_all(b"?")
         .map_err(|_| "cannot ask owner")?;
-    exchange(&mut until, output, Reply::Same, None, None, || {
+    receive(ps, &mut until, output, Reply::Same, None, None, || {
         live()?;
         owner.live()
     })?;
-    quiet(output)?;
+    watch_on(ps, output, PollTimeout::Zero)?;
     live()?;
     owner.live()?;
     until.left()?;
@@ -381,13 +414,28 @@ fn confirm_time(
 
 fn launch_owner<const EMULATED_OWNER: bool>(
     provider: &board::Binding,
+    contract: Contract,
 ) -> Result<(Child, File, Deadline)> {
-    let (reader, writer) = libthyla_rs::process::pipe().map_err(|_| "cannot make EMC1 pipe")?;
+    let task = match contract {
+        Contract::Read => "record=3",
+        Contract::Pool if EMULATED_OWNER => "pool-record=3",
+        Contract::Pool => return Err("physical pool not enabled"),
+    };
+    launch_task::<EMULATED_OWNER>(provider, task)
+}
+
+// The private write entry supplies its own fixed task. No caller passes
+// a word acquired from the environment, device tree or owner.
+fn launch_task<const EMULATED_OWNER: bool>(
+    provider: &board::Binding,
+    task: &'static str,
+) -> Result<(Child, File, Deadline)> {
+    let (reader, writer) = libthyla_rs::process::pipe().map_err(|_| "cannot make owner pipe")?;
     let mut cmd = driver_command(
         &provider.driver,
         &provider.grant,
         false,
-        &["record=3".into()],
+        &[task.into()],
     )
     .map_err(|_| "cannot prepare owner")?;
     if EMULATED_OWNER {
@@ -395,10 +443,11 @@ fn launch_owner<const EMULATED_OWNER: bool>(
         // Explicitly replace that mask before spawn. The manifest also
         // confers an empty allowance and no service posting permission.
         cmd.caps(0);
-        say!("warden: board-owner record=3 no hardware, DMA or driver rights");
+        say!("warden: board-owner {} no hardware, DMA or driver rights", task);
     } else {
         say!(
-            "warden: board-owner record=3 mmio={:#x}+{:#x} page=0xfe00b000 dma-max={}",
+            "warden: board-owner {} mmio={:#x}+{:#x} page=0xfe00b000 dma-max={}",
+            task,
             provider.grant.mmio[0].0,
             provider.grant.mmio[0].1,
             provider.grant.dma_max
@@ -428,21 +477,22 @@ fn compare<const EMULATED_OWNER: bool>() -> Result<()> {
     // Reverse drop order on failure stops the consumer before its owner.
     let (key, empty) = card::shutdown()?;
     let mut keeper = Watch::new(start_required(&key, &empty, &[], None).ok_or("no shutdown keeper")?);
-    let (child, mut reader, mut start) = launch_owner::<EMULATED_OWNER>(&provider)?;
+    let (child, mut reader, mut start) = launch_owner::<EMULATED_OWNER>(&provider, Contract::Read)?;
     with_owner(child, |owner, output| {
-        let words = exchange(
+        let Some(CardWords::Read(words)) = exchange(
             &mut start,
             output,
-            Reply::OwnerReady,
+            Reply::OwnerReady(Contract::Read),
             Some((&mut reader, base)),
             None,
             || {
                 keeper.live()?;
                 owner.live()
             },
-        )?
-        .ok_or("no owner record")?
-        .map(String::from);
+        )? else {
+            return Err("no read-only owner record");
+        };
+        let words = words.map(String::from);
         drop(reader);
         say!(
             "warden: cardfs mmio={:#x}+0x100 irq=none dma=none restart=never read-only",

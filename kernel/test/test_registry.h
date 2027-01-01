@@ -50,6 +50,12 @@ void test_phys_drain_meets_live_owners(void);
 void test_phys_a_peers_stock_is_free(void);
 void test_phys_idle_memory_goes_for_a_block(void);
 void test_phys_a_block_that_cannot_be_made_is_given_up(void);
+void test_phys_a_search_in_vain_rests(void);
+void test_phys_a_block_that_is_found_ends_the_rest(void);
+void test_phys_a_rest_is_for_one_size(void);
+void test_phys_who_search_side_by_side_count_once(void);
+void test_phys_a_rest_holds_for_a_gpu_buffer(void);
+void test_phys_a_rest_ends_by_the_timer(void);
 void test_slub_kmem_smoke(void);
 void test_slub_leak_10k(void);
 void test_slub_kmalloc_overflow_guard(void);
@@ -808,6 +814,8 @@ void test_capacity_window_sized_reservation_releases_in_bounded_steps(void);
 void test_capacity_replace_window_releases_orphans(void);
 void test_capacity_pagemap_nodes_charged_and_reclaimed(void);
 void test_capacity_default_is_free_ram_minus_reserve(void);
+void test_capacity_a_threads_own_steps(void);
+void test_capacity_an_ended_threads_pages(void);
 void test_capacity_pool_refuses_users_keeps_tcb(void);
 void test_capacity_death_returns_charges_to_pool(void);
 void test_capacity_fork_clone_charges_pages_and_nodes(void);
@@ -945,6 +953,7 @@ void test_loom_private_engine(void);
 void test_loom_private_close(void);
 void test_loom_private_control(void);
 void test_loom_private_executor(void);
+void test_loom_private_last_ref_before_a_visit(void);
 void test_loom_private_operation_storage(void);
 void test_loom_private_frontend(void);
 void test_loom_private_native_operations(void);
@@ -1071,6 +1080,7 @@ void test_proc_ids_are_one_space(void);
 void test_thread_id_space_keeps_a_tcb_tail(void);
 void test_proc_exec_from_a_peer_takes_the_pid(void);
 void test_thread_kernel_memory_charged_to_the_pool(void);
+void test_thread_whose_pages_come_back(void);
 void test_thread_pool_refuses_users_keeps_tcb(void);
 void test_proc_exec_claim_dooms_every_other_thread(void);
 void test_proc_exec_claim_kills_sleeping_and_running_peers(void);
@@ -1518,6 +1528,7 @@ void test_proc_console_relinquish_other_owner(void);
 void test_cons_console_open(void);
 void test_uart_rx_path_enabled(void);   // #943 console-RX guard
 void test_uart_putc_tx_bounded(void);   // #67 bounded TX spin (interrupt-dead hazard)
+void test_uart_waits_counted(void);
 void test_cons_poll_readiness(void);     // LS-8a
 void test_cons_poll_deferred_wake(void); // LS-8a
 void test_cons_mgr_hold_defers_consumption(void); // #187

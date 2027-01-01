@@ -74,7 +74,7 @@ u64 magazines_held_pages(void);
 // buddy, none are parked while it asks, and NULL means that no free memory
 // makes a block of this order.
 struct page *mag_alloc_last(unsigned order);
-// Whether that would find one of an order that there is, with nothing taken.
-bool mag_finds_last(unsigned order);
+// Whether that would find so many pages in blocks of each order, with nothing taken.
+bool mag_finds_last(const u32 pages[MAX_ORDER + 1]);
 
 #endif // THYLACINE_MM_MAGAZINES_H
