@@ -356,6 +356,7 @@ fn all(list: &List, room: &mut [u8], w: &mut impl Hand, seen: &mut Watched, far:
         // Before anything else is asked of the card: with the last call's own line as the film's last one, a card that lost that call would be good.
         w.say(format_args!("all {} writes were answered. Now the flush, and everything is read again.", list.n));
         shown(w);
+        stands(&mut until, w)?;
         let n = w.settle();
         timely!(w, until.next(w, READING));
         if n != 0 {
@@ -507,6 +508,7 @@ fn writes(list: &List, read: &mut [u8], out: &mut [u8], far: &mut Option<Far>, u
             // What is there now: a write before this one that did nothing would be covered by it. Not before the first one: everything was
             // read, and behind `health` and the leave nothing may ask the card for more before something is written.
             if k > 0 {
+                stands(until, w)?;
                 compare(list, p, k, read, until, w)?;
             }
         }

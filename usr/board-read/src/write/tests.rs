@@ -33,6 +33,10 @@ struct Made {
     dies: usize,
     ends: usize,
     with: i32,
+    /// So long behind that request the Warden still runs.
+    lives: u64,
+    /// When the last request was answered.
+    last: u64,
     closed: Option<u64>,
     requests: usize,
     writes: Vec<(u64, usize)>,
@@ -86,6 +90,8 @@ fn made() -> Made {
         dies: usize::MAX,
         ends: usize::MAX,
         with: 0,
+        lives: 0,
+        last: 0,
         closed: None,
         requests: 0,
         writes: vec![],
@@ -169,7 +175,7 @@ impl World for Made {
     }
     fn look(&mut self) -> Seen {
         self.now += 1;
-        let over = self.requests >= self.dies || self.closed.is_some_and(|at| self.now > at + SECOND);
+        let over = self.requests >= self.dies && (self.requests > self.dies || self.now > self.last + self.lives) || self.closed.is_some_and(|at| self.now > at + SECOND);
         if over { Seen::Ended(self.with) } else { Seen::Runs }
     }
     fn others(&mut self) -> Option<Others> {
@@ -209,6 +215,7 @@ impl World for Made {
         self.note("read");
         self.now += self.takes;
         self.requests += 1;
+        self.last = self.now;
         if let Some((_, answer)) = self.misreads.filter(|m| self.requests >= m.0) {
             self.misreads = None;
             return if answer > 0 { into.len() as i64 + answer } else { answer };
@@ -239,6 +246,7 @@ impl Hand for Made {
         assert!(self.said.last().unwrap().ends_with(&format!(": {} bytes at byte {at}.", bytes.len())), "{:?}", self.said.last());
         self.now += self.takes;
         self.requests += 1;
+        self.last = self.now;
         self.writes.push((at, bytes.len()));
         self.asked_at.push(self.requests);
         let k = self.writes.len();
@@ -610,6 +618,12 @@ fn what_goes_wrong_among_the_writes_is_the_end_of_them() {
     for (dies, ends) in [(first, usize::MAX), (usize::MAX, first)] {
         let (_, verdict, w) = not(Made { dies, ends, ..made() });
         assert_eq!((verdict, w.writes.len()), (answered(2, 3 * CHUNK, 0), 5));
+    }
+    // It ends while the film is waited for: the look at the next place does not go out, nor the next part of a write, nor the flush.
+    for (call, k, done) in [(calls(3), 3, 0), (5, 2, 3 * CHUNK), (calls(n), n, 0)] {
+        let (said, verdict, w) = not(Made { dies: whole.asked_at[call - 1], lives: SECOND / 7, ..made() });
+        assert_eq!((said.as_str(), verdict, w.requests, w.writes.len()), ("the Warden has ended.", answered(k, done, 0), whole.asked_at[call - 1], call));
+        assert!(!w.log.contains(&"flush"), "{:?}", w.log);
     }
     // All was right, and the Warden's end says that the slot was not.
     let (said, verdict, _) = not(Made { with: 1, ..made() });
