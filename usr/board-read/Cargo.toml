@@ -23,9 +23,16 @@ name = "board-write"
 path = "src/board-write.rs"
 required-features = ["machine"]
 
+# /bin/joey of an image that lets Stratum's server write files to a card that may be lost (section 14). In no other image.
+[[bin]]
+name = "board-pool"
+path = "src/board-pool.rs"
+required-features = ["machine"]
+
 [features]
 default = ["machine"]
-machine = ["dep:libthyla-rs"]
+machine = ["dep:libthyla-rs", "dep:fshalt"]
 
 [dependencies]
 libthyla-rs = { path = "../lib/libthyla-rs", optional = true }
+fshalt = { path = "../fshalt", optional = true }
