@@ -8237,3 +8237,668 @@ index 76b80a8b73..7f90053705 100644
 -- 
 2.43.0
 
+diff --git a/Source/WebCore/Modules/fetch/FetchBodyConsumer.cpp b/Source/WebCore/Modules/fetch/FetchBodyConsumer.cpp
+index c79702a5c5..f57b50f3a1 100644
+--- a/Source/WebCore/Modules/fetch/FetchBodyConsumer.cpp
++++ b/Source/WebCore/Modules/fetch/FetchBodyConsumer.cpp
+@@ -356,6 +356,10 @@ void FetchBodyConsumer::extract(ReadableStream& stream, ReadableStreamToSharedBu
+ {
+     ASSERT(!m_sink);
+     m_sink = ReadableStreamToSharedBufferSink::create(WTF::move(callback));
++#if PLATFORM(THYLACINE)
++    if (m_deferFirstRead)
++        m_sink->deferFirstRead();
++#endif
+     protect(m_sink)->pipeFrom(stream);
+ }
+ 
+diff --git a/Source/WebCore/Modules/fetch/FetchBodyConsumer.h b/Source/WebCore/Modules/fetch/FetchBodyConsumer.h
+index ed34a8808c..c91ac74874 100644
+--- a/Source/WebCore/Modules/fetch/FetchBodyConsumer.h
++++ b/Source/WebCore/Modules/fetch/FetchBodyConsumer.h
+@@ -76,6 +76,15 @@ public:
+     void clean();
+ 
+     void extract(ReadableStream&, ReadableStreamToSharedBufferSink::Callback&&);
++#if PLATFORM(THYLACINE)
++    void deferFirstRead() { m_deferFirstRead = true; }
++    void startReading()
++    {
++        m_deferFirstRead = false;
++        if (RefPtr sink = m_sink)
++            sink->startReading();
++    }
++#endif
+     void resolve(Ref<DeferredPromise>&&, const String& contentType, FetchBodyOwner*, ReadableStream*);
+     void resolveWithData(Ref<DeferredPromise>&&, const String& contentType, std::span<const uint8_t>);
+     void resolveWithFormData(Ref<DeferredPromise>&&, const String& contentType, const FormData&, ScriptExecutionContext*);
+@@ -99,6 +108,9 @@ private:
+     SharedBufferBuilder m_buffer;
+     RefPtr<DeferredPromise> m_consumePromise;
+     RefPtr<ReadableStreamToSharedBufferSink> m_sink;
++#if PLATFORM(THYLACINE)
++    bool m_deferFirstRead { false };
++#endif
+     RefPtr<FetchBodySource> m_source;
+     bool m_isLoading { false };
+     RefPtr<UserGestureToken> m_userGestureToken;
+diff --git a/Source/WebCore/Modules/streams/ReadableStreamToSharedBufferSink.cpp b/Source/WebCore/Modules/streams/ReadableStreamToSharedBufferSink.cpp
+index e2838225c1..41fff6f2c3 100644
+--- a/Source/WebCore/Modules/streams/ReadableStreamToSharedBufferSink.cpp
++++ b/Source/WebCore/Modules/streams/ReadableStreamToSharedBufferSink.cpp
+@@ -129,6 +129,12 @@ void ReadableStreamToSharedBufferSink::pipeFrom(ReadableStream& stream)
+ 
+     m_reader = readerOrException.releaseReturnValue();
+     m_readRequest = SinkReadRequest::create(*this, *context);
++#if PLATFORM(THYLACINE)
++    // The stream is already locked to this reader. Do not pull a body
++    // while the network process is still deciding what to do with it.
++    if (m_firstReadDeferred)
++        return;
++#endif
+ 
+     Ref { *m_reader }->read(*globalObject, *m_readRequest);
+ }
+diff --git a/Source/WebCore/Modules/streams/ReadableStreamToSharedBufferSink.h b/Source/WebCore/Modules/streams/ReadableStreamToSharedBufferSink.h
+index 76d52d1672..0f40152fbb 100644
+--- a/Source/WebCore/Modules/streams/ReadableStreamToSharedBufferSink.h
++++ b/Source/WebCore/Modules/streams/ReadableStreamToSharedBufferSink.h
+@@ -49,6 +49,14 @@ public:
+     ~ReadableStreamToSharedBufferSink();
+ 
+     void pipeFrom(ReadableStream&);
++#if PLATFORM(THYLACINE)
++    void deferFirstRead() { m_firstReadDeferred = true; }
++    void startReading()
++    {
++        if (std::exchange(m_firstReadDeferred, false))
++            keepReading();
++    }
++#endif
+     void clearCallback();
+     bool hasCallback() const { return !!m_callback; }
+ 
+@@ -66,6 +74,9 @@ private:
+     Callback m_callback;
+     RefPtr<ReadableStreamDefaultReader> m_reader;
+     RefPtr<SinkReadRequest> m_readRequest;
++#if PLATFORM(THYLACINE)
++    bool m_firstReadDeferred { false };
++#endif
+ };
+ 
+ } // namespace WebCore
+diff --git a/Source/WebCore/workers/service/ServiceWorkerGlobalScope.cpp b/Source/WebCore/workers/service/ServiceWorkerGlobalScope.cpp
+index 39aad9c3fd..7e3c19dee1 100644
+--- a/Source/WebCore/workers/service/ServiceWorkerGlobalScope.cpp
++++ b/Source/WebCore/workers/service/ServiceWorkerGlobalScope.cpp
+@@ -286,6 +286,25 @@ void ServiceWorkerGlobalScope::addFetchTask(FetchKey key, Ref<ServiceWorkerFetch
+     m_ongoingFetchTasks.add(key, FetchTask { WTF::move(client), nullptr });
+ }
+ 
++#if PLATFORM(THYLACINE)
++bool ServiceWorkerGlobalScope::deferFetchBody(FetchKey key, ServiceWorkerFetch::Client& client, Function<void()>&& body)
++{
++    auto task = m_ongoingFetchTasks.find(key);
++    if (task == m_ongoingFetchTasks.end() || task->value.client.get() != &client || task->value.deferredBody)
++        return false;
++    task->value.deferredBody = WTF::move(body);
++    return true;
++}
++
++Function<void()> ServiceWorkerGlobalScope::takeDeferredFetchBody(FetchKey key, ServiceWorkerFetch::Client& client)
++{
++    auto task = m_ongoingFetchTasks.find(key);
++    if (task == m_ongoingFetchTasks.end() || task->value.client.get() != &client)
++        return { };
++    return WTF::move(task->value.deferredBody);
++}
++
++#endif
+ void ServiceWorkerGlobalScope::addFetchEvent(FetchKey key, FetchEvent& event)
+ {
+     ASSERT(m_ongoingFetchTasks.contains(key));
+diff --git a/Source/WebCore/workers/service/ServiceWorkerGlobalScope.h b/Source/WebCore/workers/service/ServiceWorkerGlobalScope.h
+index 950ed9aec0..3a58b7ec53 100644
+--- a/Source/WebCore/workers/service/ServiceWorkerGlobalScope.h
++++ b/Source/WebCore/workers/service/ServiceWorkerGlobalScope.h
+@@ -117,6 +117,10 @@ public:
+ 
+     using FetchKey = std::pair<SWServerConnectionIdentifier, FetchIdentifier>;
+     void addFetchTask(FetchKey, Ref<ServiceWorkerFetch::Client>&&);
++#if PLATFORM(THYLACINE)
++    bool deferFetchBody(FetchKey, ServiceWorkerFetch::Client&, Function<void()>&&);
++    Function<void()> takeDeferredFetchBody(FetchKey, ServiceWorkerFetch::Client&);
++#endif
+     void addFetchEvent(FetchKey, FetchEvent&);
+     RefPtr<ServiceWorkerFetch::Client> NODELETE fetchTask(FetchKey);
+     bool NODELETE hasFetchTask() const;
+@@ -165,6 +169,11 @@ private:
+     struct FetchTask {
+         RefPtr<ServiceWorkerFetch::Client> client;
+         Variant<std::nullptr_t, Ref<FetchEvent>, UniqueRef<ResourceError>, UniqueRef<ResourceResponse>> navigationPreload;
++#if PLATFORM(THYLACINE)
++        // This closure holds a DOM response. Only the worker may run
++        // or destroy it, including on cancellation and context teardown.
++        Function<void()> deferredBody { };
++#endif
+     };
+     HashMap<FetchKey, FetchTask> m_ongoingFetchTasks;
+ };
+diff --git a/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp b/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp
+index 872170d0ab..10f59fbcc4 100644
+--- a/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp
++++ b/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp
+@@ -29,6 +29,9 @@
+ #include "CrossOriginAccessControl.h"
+ #include "EventNames.h"
+ #include "FetchEvent.h"
++#if PLATFORM(THYLACINE)
++#include "FetchBodyConsumer.h"
++#endif
+ #include "FetchRequest.h"
+ #include "FetchResponse.h"
+ #include "JSDOMPromise.h"
+@@ -125,6 +128,23 @@ static void processResponse(Ref<Client>&& client, Expected<Ref<FetchResponse>, s
+             resourceResponse.setCertificateInfo(WTF::move(certificateInfo));
+     }
+ 
++#if PLATFORM(THYLACINE)
++    if (auto key = client->awaitingDecision(); key && response->hasReadableStreamBody()) {
++        // Publish the continuation before the headers. The answer can come
++        // straight back on the IPC queue. Only the worker touches this body.
++        RefPtr scope = dynamicDowncast<ServiceWorkerGlobalScope>(response->scriptExecutionContext());
++        if (!scope || !scope->deferFetchBody(*key, client.get(), [response = response.copyRef()] {
++            protect(response->body().consumer())->startReading();
++        })) {
++            if (!client->isCancelled())
++                client->didFail(FetchEvent::createResponseError(requestURL, "No fetch for this response"_s, ResourceError::IsSanitized::Yes));
++            response->cancelStream();
++            return;
++        }
++        response->body().consumer().deferFirstRead();
++    }
++
++#endif
+     client->didReceiveResponse(WTF::move(resourceResponse));
+ 
+     if (response->isBodyReceivedByChunk()) {
+diff --git a/Source/WebCore/workers/service/context/ServiceWorkerFetch.h b/Source/WebCore/workers/service/context/ServiceWorkerFetch.h
+index b3b72ec09d..8e889b92d6 100644
+--- a/Source/WebCore/workers/service/context/ServiceWorkerFetch.h
++++ b/Source/WebCore/workers/service/context/ServiceWorkerFetch.h
+@@ -60,6 +60,10 @@ public:
+     virtual void setCancelledCallback(Function<void()>&&) = 0;
+     virtual void usePreload() = 0;
+     virtual void contextIsStopping() = 0;
++#if PLATFORM(THYLACINE)
++    using DecisionKey = std::pair<SWServerConnectionIdentifier, FetchIdentifier>;
++    virtual std::optional<DecisionKey> awaitingDecision() const { return std::nullopt; }
++#endif
+ 
+     void cancel();
+     bool isCancelled() const { return m_isCancelled; }
+diff --git a/Source/WebCore/workers/service/context/ServiceWorkerThreadProxy.cpp b/Source/WebCore/workers/service/context/ServiceWorkerThreadProxy.cpp
+index b84b69b2ca..c5bfd95f61 100644
+--- a/Source/WebCore/workers/service/context/ServiceWorkerThreadProxy.cpp
++++ b/Source/WebCore/workers/service/context/ServiceWorkerThreadProxy.cpp
+@@ -52,6 +52,9 @@
+ #include "StorageConnection.h"
+ #include "WebRTCProvider.h"
+ #include "WorkerGlobalScope.h"
++#if PLATFORM(THYLACINE)
++#include <JavaScriptCore/JSLock.h>
++#endif
+ #include <wtf/CrossThreadCopier.h>
+ #include <wtf/MainThread.h>
+ #include <wtf/RunLoop.h>
+@@ -253,12 +256,35 @@ void ServiceWorkerThreadProxy::startFetch(SWServerConnectionIdentifier connectio
+     }, WorkerRunLoop::defaultMode());
+ }
+ 
++#if PLATFORM(THYLACINE)
++void ServiceWorkerThreadProxy::continueFetch(SWServerConnectionIdentifier connectionIdentifier, FetchIdentifier fetchIdentifier, Ref<ServiceWorkerFetch::Client>&& client)
++{
++    ASSERT(!isMainThread());
++    postTaskForModeToWorkerOrWorkletGlobalScope([connectionIdentifier, fetchIdentifier, client = WTF::move(client)](auto& context) {
++        auto body = downcast<ServiceWorkerGlobalScope>(context).takeDeferredFetchBody({ connectionIdentifier, fetchIdentifier }, client.get());
++        if (body && !client->isCancelled()) {
++            // This task runs outside the stream's usual microtask. A byte
++            // stream can expose a queued chunk to JavaScript synchronously.
++            JSC::JSLockHolder lock(context.vm());
++            body();
++        }
++    }, WorkerRunLoop::defaultMode());
++}
++
++#endif
+ void ServiceWorkerThreadProxy::cancelFetch(SWServerConnectionIdentifier connectionIdentifier, FetchIdentifier fetchIdentifier)
+ {
+     RELEASE_LOG(ServiceWorker, "ServiceWorkerThreadProxy::cancelFetch %" PRIu64, fetchIdentifier.toUInt64());
+ 
+     postTaskForModeToWorkerOrWorkletGlobalScope([protectedThis = Ref { *this }, connectionIdentifier, fetchIdentifier] (auto& context) {
+ 
++#if PLATFORM(THYLACINE)
++        // Keep a deferred response alive until the client's cancellation
++        // callback has had the chance to cancel its stream.
++        auto& scope = downcast<ServiceWorkerGlobalScope>(context);
++        auto pending = scope.fetchTask({ connectionIdentifier, fetchIdentifier });
++        [[maybe_unused]] auto keepBodyAlive = pending ? scope.takeDeferredFetchBody({ connectionIdentifier, fetchIdentifier }, *pending) : Function<void()> { };
++#endif
+         auto client = downcast<ServiceWorkerGlobalScope>(context).takeFetchTask({ connectionIdentifier, fetchIdentifier });
+         if (!client)
+             return;
+diff --git a/Source/WebCore/workers/service/context/ServiceWorkerThreadProxy.h b/Source/WebCore/workers/service/context/ServiceWorkerThreadProxy.h
+index 2d4c5f740c..133a873e90 100644
+--- a/Source/WebCore/workers/service/context/ServiceWorkerThreadProxy.h
++++ b/Source/WebCore/workers/service/context/ServiceWorkerThreadProxy.h
+@@ -80,6 +80,9 @@ public:
+ 
+     WEBCORE_EXPORT void startFetch(SWServerConnectionIdentifier, FetchIdentifier, Ref<ServiceWorkerFetch::Client>&&, ResourceRequest&&, String&& referrer, FetchOptions&&, bool isServiceWorkerNavigationPreloadEnabled, String&& clientIdentifier, String&& resultingClientIdentifier);
+     WEBCORE_EXPORT void cancelFetch(SWServerConnectionIdentifier, FetchIdentifier);
++#if PLATFORM(THYLACINE)
++    WEBCORE_EXPORT void continueFetch(SWServerConnectionIdentifier, FetchIdentifier, Ref<ServiceWorkerFetch::Client>&&);
++#endif
+     WEBCORE_EXPORT void removeFetch(SWServerConnectionIdentifier, FetchIdentifier);
+     WEBCORE_EXPORT void navigationPreloadIsReady(SWServerConnectionIdentifier, FetchIdentifier, ResourceResponse&&);
+     WEBCORE_EXPORT void navigationPreloadFailed(SWServerConnectionIdentifier, FetchIdentifier, ResourceError&&);
+diff --git a/Source/WebKit/WebProcess/Storage/WebSWContextManagerConnection.cpp b/Source/WebKit/WebProcess/Storage/WebSWContextManagerConnection.cpp
+index 4e43efe330..556421c5c9 100644
+--- a/Source/WebKit/WebProcess/Storage/WebSWContextManagerConnection.cpp
++++ b/Source/WebKit/WebProcess/Storage/WebSWContextManagerConnection.cpp
+@@ -301,8 +301,13 @@ void WebSWContextManagerConnection::continueDidReceiveFetchResponse(SWServerConn
+ {
+     assertIsCurrent(m_queue.get());
+ 
+-    if (auto task = m_ongoingNavigationFetchTasks.take({ serverConnectionIdentifier, fetchIdentifier }))
++    if (auto task = m_ongoingNavigationFetchTasks.take({ serverConnectionIdentifier, fetchIdentifier })) {
+         task->continueDidReceiveResponse();
++#if PLATFORM(THYLACINE)
++        if (RefPtr proxy = SWContextManager::singleton().serviceWorkerThreadProxyFromBackgroundThread(serviceWorkerIdentifier))
++            proxy->continueFetch(serverConnectionIdentifier, fetchIdentifier, task.releaseNonNull());
++#endif
++    }
+ }
+ 
+ void WebSWContextManagerConnection::startFetch(SWServerConnectionIdentifier serverConnectionIdentifier, ServiceWorkerIdentifier serviceWorkerIdentifier, FetchIdentifier fetchIdentifier, ResourceRequest&& request, FetchOptions&& options, IPC::FormDataReference&& formData, String&& referrer, bool isServiceWorkerNavigationPreloadEnabled, String&& clientIdentifier, String&& resultingClientIdentifier)
+@@ -436,8 +441,13 @@ void WebSWContextManagerConnection::convertFetchToDownload(SWServerConnectionIde
+ {
+     assertIsCurrent(m_queue.get());
+ 
+-    if (auto task = m_ongoingNavigationFetchTasks.take({ serverConnectionIdentifier, fetchIdentifier }))
++    if (auto task = m_ongoingNavigationFetchTasks.take({ serverConnectionIdentifier, fetchIdentifier })) {
+         task->convertFetchToDownload();
++#if PLATFORM(THYLACINE)
++        if (RefPtr proxy = SWContextManager::singleton().serviceWorkerThreadProxyFromBackgroundThread(serviceWorkerIdentifier))
++            proxy->continueFetch(serverConnectionIdentifier, fetchIdentifier, task.releaseNonNull());
++#endif
++    }
+ }
+ 
+ void WebSWContextManagerConnection::navigationPreloadIsReady(SWServerConnectionIdentifier serverConnectionIdentifier, ServiceWorkerIdentifier serviceWorkerIdentifier, FetchIdentifier fetchIdentifier, ResourceResponse&& response)
+diff --git a/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp b/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp
+index 34a001525b..ea2f211370 100644
+--- a/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp
++++ b/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.cpp
+@@ -102,10 +102,36 @@ void WebServiceWorkerFetchTaskClient::didReceiveDataInternal(const SharedBuffer&
+         return;
+     }
+ 
++#if PLATFORM(THYLACINE)
++    // Bound a single IPC message even if the worker gave us a whole
++    // file at once. A failed send must not be followed by DidFinish.
++    auto send = [&](const SharedBuffer& data) {
++        if (m_isDownload)
++            return connection->send(Messages::ServiceWorkerDownloadTask::DidReceiveData { IPC::SharedBufferReference(data) }, m_fetchIdentifier);
++        return connection->send(Messages::ServiceWorkerFetchTask::DidReceiveData { IPC::SharedBufferReference(data) }, m_fetchIdentifier);
++    };
++    static constexpr size_t most = 1024 * 1024;
++    if (buffer.size() <= most) {
++        if (send(buffer) != IPC::Error::NoError)
++            didFailInternal(internalError(URL { }));
++        return;
++    }
++    auto bytes = buffer.span();
++    while (!bytes.empty()) {
++        auto count = std::min(bytes.size(), most);
++        Ref piece = SharedBuffer::create(bytes.first(count));
++        if (send(piece.get()) != IPC::Error::NoError) {
++            didFailInternal(internalError(URL { }));
++            return;
++        }
++        bytes = bytes.subspan(count);
++    }
++#else
+     if (m_isDownload)
+         connection->send(Messages::ServiceWorkerDownloadTask::DidReceiveData { IPC::SharedBufferReference(buffer) }, m_fetchIdentifier);
+     else
+         connection->send(Messages::ServiceWorkerFetchTask::DidReceiveData { IPC::SharedBufferReference(buffer) }, m_fetchIdentifier);
++#endif
+ }
+ 
+ void WebServiceWorkerFetchTaskClient::didReceiveFormDataAndFinish(Ref<FormData>&& formData)
+@@ -162,6 +188,12 @@ void WebServiceWorkerFetchTaskClient::didReceiveFormDataAndFinishInternal(Ref<Fo
+     });
+ }
+ 
++#if PLATFORM(THYLACINE)
++void WebServiceWorkerFetchTaskClient::didReceiveBlobChunk(const SharedBuffer& buffer)
++{
++    didReceiveData(buffer);
++}
++#else
+ void WebServiceWorkerFetchTaskClient::didReceiveBlobChunk(const SharedBuffer& buffer)
+ {
+     Locker lock(m_connectionLock);
+@@ -175,6 +207,7 @@ void WebServiceWorkerFetchTaskClient::didReceiveBlobChunk(const SharedBuffer& bu
+     else
+         connection->send(Messages::ServiceWorkerFetchTask::DidReceiveData { IPC::SharedBufferReference(buffer) }, m_fetchIdentifier);
+ }
++#endif
+ 
+ void WebServiceWorkerFetchTaskClient::didFinishBlobLoading()
+ {
+@@ -313,7 +346,16 @@ void WebServiceWorkerFetchTaskClient::continueDidReceiveResponse()
+             didFinishInternal(m_networkLoadMetrics);
+     }, [this](const SharedBufferBuilder& buffer) {
+         assertIsHeld(m_connectionLock);
++#if PLATFORM(THYLACINE)
++        // An already buffered response or a loader without a pullable
++        // stream can have several segments. Never concatenate them.
++        buffer.copyBuffer()->forEachSegmentAsSharedBuffer([this](Ref<SharedBuffer>&& segment) {
++            assertIsHeld(m_connectionLock);
++            didReceiveDataInternal(segment.get());
++        });
++#else
+         didReceiveDataInternal(buffer.copyBuffer()->makeContiguous());
++#endif
+         if (m_didFinish)
+             didFinishInternal(m_networkLoadMetrics);
+     }, [this](Ref<FormData>& formData) {
+diff --git a/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.h b/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.h
+index 5a3032c6ca..b58fdf2166 100644
+--- a/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.h
++++ b/Source/WebKit/WebProcess/Storage/WebServiceWorkerFetchTaskClient.h
+@@ -56,6 +56,14 @@ private:
+     WebServiceWorkerFetchTaskClient(Ref<IPC::Connection>&&, WebCore::ServiceWorkerIdentifier, WebCore::SWServerConnectionIdentifier, WebCore::FetchIdentifier, bool needsContinueDidReceiveResponseMessage);
+ 
+     void didReceiveResponse(WebCore::ResourceResponse&&) final;
++#if PLATFORM(THYLACINE)
++    std::optional<DecisionKey> awaitingDecision() const final
++    {
++        if (!m_needsContinueDidReceiveResponseMessage)
++            return std::nullopt;
++        return DecisionKey { m_serverConnectionIdentifier, m_fetchIdentifier };
++    }
++#endif
+     void didReceiveRedirection(const WebCore::ResourceResponse&) final;
+     void didReceiveData(const WebCore::SharedBuffer&) final;
+     void didReceiveFormDataAndFinish(Ref<WebCore::FormData>&&) final;
+-- 
+2.43.0
+
+diff --git a/Source/WebCore/platform/network/curl/CurlStream.cpp b/Source/WebCore/platform/network/curl/CurlStream.cpp
+index e7708fd8bf..0016a6ac1b 100644
+--- a/Source/WebCore/platform/network/curl/CurlStream.cpp
++++ b/Source/WebCore/platform/network/curl/CurlStream.cpp
+@@ -53,6 +53,13 @@ CurlStream::CurlStream(CurlStreamScheduler& scheduler, CurlStreamID streamID, UR
+ 
+     m_curlHandle->enableConnectionOnly();
+ 
++#if PLATFORM(THYLACINE)
++    if (m_scheduler.connections().addHandle(m_curlHandle->handle()) != CURLM_OK) {
++        notifyFailure(CURLE_FAILED_INIT);
++        return;
++    }
++    m_connection = Connection::Connecting;
++#else
+     auto errorCode = m_curlHandle->perform();
+     if (errorCode != CURLE_OK) {
+         notifyFailure(errorCode);
+@@ -62,8 +69,36 @@ CurlStream::CurlStream(CurlStreamScheduler& scheduler, CurlStreamID streamID, UR
+     m_scheduler.callClientOnMainThread(m_streamID, [streamID = m_streamID](Client& client) {
+         client.didOpen(streamID);
+     });
++#endif
++}
++
++#if PLATFORM(THYLACINE)
++void CurlStream::abortConnection()
++{
++    if (m_curlHandle)
++        notifyFailure(CURLE_FAILED_INIT);
++}
++
++bool CurlStream::completeConnection(CURL* handle, CURLcode errorCode)
++{
++    ASSERT(!isMainThread());
++    if (m_connection != Connection::Connecting || m_curlHandle->handle() != handle)
++        return false;
++    if (errorCode != CURLE_OK) {
++        notifyFailure(errorCode);
++        return true;
++    }
++
++    // CONNECT_ONLY needs the easy handle on this same multi for all
++    // subsequent curl_easy_send and curl_easy_recv calls.
++    m_connection = Connection::Open;
++    m_scheduler.callClientOnMainThread(m_streamID, [streamID = m_streamID](Client& client) {
++        client.didOpen(streamID);
++    });
++    return true;
+ }
+ 
++#endif
+ CurlStream::~CurlStream()
+ {
+     ASSERT(!isMainThread());
+@@ -75,6 +110,12 @@ void CurlStream::destroyHandle()
+     if (!m_curlHandle)
+         return;
+ 
++#if PLATFORM(THYLACINE)
++    if (m_connection != Connection::Detached) {
++        m_scheduler.connections().removeHandle(m_curlHandle->handle());
++        m_connection = Connection::Detached;
++    }
++#endif
+     m_curlHandle = nullptr;
+ }
+ 
+@@ -88,6 +129,33 @@ void CurlStream::send(UniqueArray<uint8_t>&& buffer, size_t length)
+     m_sendBuffers.append(std::make_pair(WTF::move(buffer), length));
+ }
+ 
++#if PLATFORM(THYLACINE)
++std::optional<curl_waitfd> CurlStream::pollDescriptor()
++{
++    ASSERT(!isMainThread());
++    if (m_connection != Connection::Open)
++        return std::nullopt;
++
++    auto socket = m_curlHandle->getActiveSocket();
++    if (!socket.has_value() || *socket == CURL_SOCKET_BAD) {
++        notifyFailure(socket.has_value() ? CURLE_COULDNT_CONNECT : socket.error());
++        return std::nullopt;
++    }
++    short events = CURL_WAIT_POLLIN | CURL_WAIT_POLLPRI;
++    if (!m_sendBuffers.isEmpty())
++        events |= CURL_WAIT_POLLOUT;
++    return curl_waitfd { *socket, events, 0 };
++}
++
++void CurlStream::tryToTransfer(short events)
++{
++    ASSERT(!isMainThread());
++    if (events & (CURL_WAIT_POLLIN | CURL_WAIT_POLLPRI))
++        tryToReceive();
++    if (events & CURL_WAIT_POLLOUT)
++        tryToSend();
++}
++#else
+ void CurlStream::appendMonitoringFd(fd_set& readfds, fd_set& writefds, fd_set& exceptfds, int& maxfd)
+ {
+     ASSERT(!isMainThread());
+@@ -130,6 +198,7 @@ void CurlStream::tryToTransfer(const fd_set& readfds, const fd_set& writefds, co
+     if (FD_ISSET(*socket, &writefds))
+         tryToSend();
+ }
++#endif
+ 
+ void CurlStream::tryToReceive()
+ {
+diff --git a/Source/WebCore/platform/network/curl/CurlStream.h b/Source/WebCore/platform/network/curl/CurlStream.h
+index 7a0714c846..f7172c7e09 100644
+--- a/Source/WebCore/platform/network/curl/CurlStream.h
++++ b/Source/WebCore/platform/network/curl/CurlStream.h
+@@ -74,8 +74,15 @@ public:
+ 
+     void send(UniqueArray<uint8_t>&&, size_t);
+ 
++#if PLATFORM(THYLACINE)
++    bool completeConnection(CURL*, CURLcode);
++    void abortConnection();
++    std::optional<curl_waitfd> pollDescriptor();
++    void tryToTransfer(short);
++#else
+     void appendMonitoringFd(fd_set&, fd_set&, fd_set&, int&);
+     void tryToTransfer(const fd_set&, const fd_set&, const fd_set&);
++#endif
+ 
+ private:
+     void destroyHandle();
+@@ -91,6 +98,10 @@ private:
+     CurlStreamID m_streamID;
+ 
+     std::unique_ptr<CurlHandle> m_curlHandle;
++#if PLATFORM(THYLACINE)
++    enum class Connection : uint8_t { Detached, Connecting, Open };
++    Connection m_connection { Connection::Detached };
++#endif
+ 
+     Vector<std::pair<UniqueArray<uint8_t>, size_t>> m_sendBuffers;
+     size_t m_sendBufferOffset { 0 };
+diff --git a/Source/WebCore/platform/network/curl/CurlStreamScheduler.cpp b/Source/WebCore/platform/network/curl/CurlStreamScheduler.cpp
+index 0fa64d847a..cbb8bfeb4e 100644
+--- a/Source/WebCore/platform/network/curl/CurlStreamScheduler.cpp
++++ b/Source/WebCore/platform/network/curl/CurlStreamScheduler.cpp
+@@ -188,6 +188,81 @@ void CurlStreamScheduler::executeTasks()
+         task();
+ }
+ 
++#if PLATFORM(THYLACINE)
++void CurlStreamScheduler::driveConnections()
++{
++    int running = 0;
++    CURLMcode result;
++    do {
++        result = connections().perform(running);
++    } while (result == CURLM_CALL_MULTI_PERFORM);
++
++    if (result != CURLM_OK) {
++        // A multi error leaves all transfers in doubt. Detach every
++        // handle before replacing the multi. An individual connection
++        // error goes through the normal completion path below.
++        for (auto& stream : m_streamList.values())
++            stream->abortConnection();
++        m_connections.emplace();
++        return;
++    }
++
++    int remaining = 0;
++    while (auto* message = connections().readInfo(remaining)) {
++        ASSERT(message->msg == CURLMSG_DONE);
++        // Detaching a failed handle invalidates its message. Pass both
++        // values by copy and stop looking as soon as the owner takes it.
++        for (auto& stream : m_streamList.values()) {
++            if (stream->completeConnection(message->easy_handle, message->data.result))
++                break;
++        }
++    }
++}
++
++void CurlStreamScheduler::pollStreams()
++{
++    // curl watches pending connects. Supply open sockets in the same
++    // poll. Only executeTasks() can change the stream map, so this order
++    // is stable through the corresponding send and receive calls.
++    Vector<curl_waitfd> descriptors;
++    Vector<CurlStreamID> streams;
++    for (auto& [id, stream] : m_streamList) {
++        if (auto descriptor = stream->pollDescriptor()) {
++            descriptors.append(*descriptor);
++            streams.append(id);
++        }
++    }
++
++    // Bound the delay before the worker takes new opens and cancellations.
++    if (connections().poll(descriptors, 20) != CURLM_OK) {
++        WTF::sleep(50_ms);
++        return;
++    }
++
++    for (size_t i = 0; i < streams.size(); ++i) {
++        if (auto events = descriptors[i].revents)
++            m_streamList.get(streams[i])->tryToTransfer(events);
++    }
++}
++
++#endif
++#if PLATFORM(THYLACINE)
++void CurlStreamScheduler::workerThread()
++{
++    ASSERT(!isMainThread());
++    m_connections.emplace();
++    while (m_runThread) {
++        executeTasks();
++        if (!m_streamList.isEmpty()) {
++            driveConnections();
++            pollStreams();
++        }
++        stopThreadIfNoMoreJobRunning();
++    }
++    ASSERT(m_streamList.isEmpty());
++    m_connections.reset();
++}
++#else
+ void CurlStreamScheduler::workerThread()
+ {
+     ASSERT(!isMainThread());
+@@ -222,6 +297,7 @@ void CurlStreamScheduler::workerThread()
+         stopThreadIfNoMoreJobRunning();
+     }
+ }
++#endif
+ 
+ }
+ 
+diff --git a/Source/WebCore/platform/network/curl/CurlStreamScheduler.h b/Source/WebCore/platform/network/curl/CurlStreamScheduler.h
+index 4aa8f5e2ad..5ec191b32a 100644
+--- a/Source/WebCore/platform/network/curl/CurlStreamScheduler.h
++++ b/Source/WebCore/platform/network/curl/CurlStreamScheduler.h
+@@ -50,6 +50,9 @@ public:
+ 
+     void callOnWorkerThread(Function<void()>&&);
+     void callClientOnMainThread(CurlStreamID, Function<void(CurlStream::Client&)>&&);
++#if PLATFORM(THYLACINE)
++    CurlMultiHandle& connections() { return *m_connections; }
++#endif
+ 
+ private:
+     void startThreadIfNeeded();
+@@ -67,6 +70,12 @@ private:
+ 
+     Vector<Function<void()>> m_taskQueue;
+     HashMap<CurlStreamID, CurlStream::Client*> m_clientList;
++#if PLATFORM(THYLACINE)
++    // Only the stream thread owns the multi and the streams attached to it.
++    std::optional<CurlMultiHandle> m_connections;
++    void driveConnections();
++    void pollStreams();
++#endif
+     HashMap<CurlStreamID, std::unique_ptr<CurlStream>> m_streamList;
+ };
+ 
+-- 
+2.43.0
+

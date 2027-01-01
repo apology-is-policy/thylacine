@@ -15,7 +15,7 @@ run() { # NAME ARGUMENT...: the steps come on stdin
 }
 one() { # each run is a browser of its own, with a home of its own
     local name=$1 r=0; case $name in forged-*) export BOOSTY_TAKEN=1;; offers-*) export BOOSTY_OFFERS=1;; late-*) export BOOSTY_PLANTED=${BOOSTY_PLANTED:+$BOOSTY_PLANTED,}900;; saves-short|saves-short-worker*|saves-short-made) trap '' XFSZ; ulimit -f 65537;; saves-late) export LD_PRELOAD=$PWD/late.so LATE=/file-;; saves-late-far) export LD_PRELOAD=$PWD/late.so LATE=/.boosty-;; saves-no-lock) export LD_PRELOAD=$PWD/late.so NO_LOCK=/.boosty-;; saves-far-ends) export LD_PRELOAD=$PWD/late.so SLOW=/.boosty-;; gives-late) export LD_PRELOAD=$PWD/late.so LATE=/give-;; gives-late-close) export LD_PRELOAD=$PWD/late.so LATE_CLOSE=/give-;; esac; mkdir -p "home-$name"; mapfile -t arguments < "$name.arguments"; [ -n "${arguments[0]}" ] || arguments=()
-    export HOME=$PWD/home-$name; local alone=(); case $name in saves-secure|saves-chunked-secure) export -p > "alone-$name.env"; alone=(sudo -n unshare -m bash alone.sh "$roots" "$(id -u)" "$(id -g)" "alone-$name.env" "$own_curl" "$curls");; esac
+    export HOME=$PWD/home-$name; local alone=(); case $name in saves-secure|saves-chunked-secure|sockets-secure|sockets-secure-sends) export -p > "alone-$name.env"; alone=(sudo -n unshare -m bash alone.sh "$roots" "$(id -u)" "$(id -g)" "alone-$name.env" "$own_curl" "$curls");; esac
     timeout 150 "${alone[@]}" "$boosty" "${arguments[@]}" < "$name.steps" > "$name.out" 2> "$name.err" || r=$?; echo "$r" > "$name.rc"
 }
 export -f one; export boosty
@@ -3559,6 +3559,14 @@ sleep 1000
 title open
 STEPS
 done
+# A message may be longer than what is read at once. Where the line is a secure one, a part of it may have come and lie with the library that opens it: no
+# more comes over the line then, and the message is there all the same. What a page says has to get out whole too.
+for how in large large-sends secure secure-sends; do case $how in large*) at=ws://take1.localhost:$port;; *) at=wss://${known#*//};; esac
+    if [ "${how%sends}" = "$how" ]; then run sockets-$how "$evil/page?begins,w=new WebSocket('$at/~sockets-$how/socket?60000');w.onmessage=e=>document.title='got '+e.data.size;w.onclose=()=>document.title+=' closed'" <<<"title got 60000"
+    else run sockets-$how "$evil/page?begins,w=new WebSocket('$at/~sockets-$how/socket?takes');w.onopen=()=>w.send(new Uint8Array(1e6));w.onmessage=e=>document.title='took '+e.data;w.onclose=()=>document.title+=' closed'" <<<"title took 1000000"; fi; done
+# The line of a WebSocket ends with its page.
+run sockets-leaves "$evil/page?begins,w=new WebSocket('ws://take1.localhost:$port/~sockets-leaves/socket');w.onopen=()=>document.title='open'" < <(printf '%s\n' "title open" "sh [ \"\$(curl -s 'http://127.0.0.1:$port/~sockets-leaves/waiting?n')\" = 1 ]"
+    printf '%s\n' "key 38 12 2" "type bank.localhost:$port/page?here,0" "key 28 13 0" "title here" "sh for i in \$(seq 40); do now=\$(curl -s 'http://127.0.0.1:$port/~sockets-leaves/waiting?n'); [ \"\$now\" = 0 ] && break; sleep .5; done; echo \"lines: \$now\" >&2; [ \"\$now\" = 0 ]")
 # A WebSocket to a server that is there and takes nobody waits, and the one of another page does not wait with it: curl gives up after half a minute, and then that one would come too.
 stuck=127.0.0.1:$(sed -nE 's/^stuck ([0-9]+)$/\1/p' server.out)
 run sockets-stuck "$evil/page?waits,w=new WebSocket('ws://$stuck/')" < <(printf '%s\n' "title waits" "sh curl -s -m 1 'http://$stuck/'; [ \$? = 28 ]"
@@ -3815,7 +3823,7 @@ sleep 600
 key 28 13 0
 saves whole.txt|in ~/downloads/part.txt|Not saved: it broke off/harm.txt|Not saved: it broke off
 STEPS
-case " ${ONLY:-saves-secure} " in *" saves-secure "*|*" saves-chunked-secure "*) cat "$roots" "$(sed -nE 's/^known [0-9]+ (.*)$/\1/p' server.out)" > roots.crt;; esac
+case " ${ONLY:-saves-secure} " in *" saves-secure "*|*" saves-chunked-secure "*|*" sockets-secure"*) cat "$roots" "$(sed -nE 's/^known [0-9]+ (.*)$/\1/p' server.out)" > roots.crt;; esac
 # Packed for the way: the length is that of the package, and what lies there is what was in it.
 run saves-packed "$evil/packed?words.txt" <<'STEPS'
 asks evil.localhost gives you a file|||words.txt|1|Save/Do not save
@@ -4146,6 +4154,28 @@ sleep 600
 key 28 13 0
 saves made.txt|in ~/downloads
 STEPS
+# The most that any process of the browser holds now, or has held: under 400 MB.
+holds() { echo "sh all=\$(pgrep -P \$BROWSER -f '^WebKit(Web|Network)Process'); most=0; for p in \$all; do kb=\$(sed -nE 's/^$1:[^0-9]*([0-9]+) kB/\\1/p' /proc/\$p/status); echo \"$1 \$kb \$(tr '\\0' ' ' < /proc/\$p/cmdline | cut -c1-40)\" >&2; [ \"\$kb\" -gt \$most ] && most=\$kb; done; [ \$most -gt 20000 ] && [ \$most -lt 400000 ]"; }
+# A worker that only passes on what it asked its server for is the usual one. While its user thinks, the file waits with the server.
+run saves-worker-passes "$evil/makes?0,0,/heavy?600000000" < <(printf '%s\n' "title makes files" "click 600 300" "asks evil.localhost gives you a file|||heavy.txt|1|Save/Do not save" "sh curl -s -m 15 '127.0.0.1:$port/after?heavy' > /dev/null; true"; holds VmRSS; printf '%s\n' "key 1 27 0" "asks" "title makes files")
+# Nor does a file pile up on its way to the disk, when its user has said yes.
+run saves-worker-floods "$evil/makes?600000000,600000000,tells:floods" < <(printf '%s\n' "title makes files" "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save" "sleep 600" "key 28 13 0" "saves made.txt|in ~/downloads"; holds VmHWM; echo "sh [ \"\$(stat -c %s \"\$HOME/downloads/made.txt\")\" = 600000000 ] && rm \"\$HOME/downloads/made.txt\"")
+# While its user thinks, a worker goes on with other things and its memory is cleaned: the file that waits is not garbage, whichever kind of stream it comes from.
+for how in plain bytes; do run saves-worker-$how "$evil/makes?5000000,5000000,$how:$how" <<STEPS
+title makes files
+click 600 300
+asks evil.localhost gives you a file|||made.txt|1|Save/Do not save
+sh curl -sf -m 30 '127.0.0.1:$port/after?$how' > /dev/null
+sleep 600
+key 28 13 0
+saves made.txt|in ~/downloads
+STEPS
+done
+# The address of such a file may be typed where no page of its website is open, and its page may be left while its user thinks. What the worker had given by then is whole.
+run saves-worker-typed "$evil/makes?17000" < <(printf '%s\n' "title makes files" "key 38 12 2" "type bank.localhost:$port/page?here,0" "key 28 13 0" "title here" "key 38 12 2" "type evil.localhost:$port/made" "key 28 13 0" \
+    "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save" "sleep 15000" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save" "key 28 13 0" "saves made.txt|in ~/downloads")
+run saves-worker-asked-whole "$evil/makes?17000" < <(printf '%s\n' "title makes files" "click 600 300" "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save" "key 38 12 2" "type bank.localhost:$port/page?here,0" "key 28 13 0" "title here" "sleep 15000" \
+    "asks evil.localhost gives you a file|||made.txt|1|Save/Do not save" "key 28 13 0" "saves made.txt|in ~/downloads")
 run saves-worker-piles "$evil/makes?600000000,600000000,tells:piles" <<STEPS
 title makes files
 click 600 300
@@ -5299,7 +5329,7 @@ saved saves-goes "left.txt 17000"
 saved saves-waits "other.txt 17000"
 saved saves-lost-closed; saved saves-shuts "mine.txt 17000"; saved saves-shuts-late "late.txt 17000"; saved saves-shuts-alone "own.txt 17000"; saved saves-shuts-load "own.txt 17000"
 saved saves-chunked "whole.txt 17000" "more.txt 17000"; saved saves-chunked-secure "whole.txt 17000"; saved saves-packed "words.txt 17000"; saved saves-worker "made.txt 17000"; saved saves-data "made.txt 17000"
-saved saves-lent "lent.txt 17000"; saved saves-stored "kept.txt 17000"; saved saves-stored-led "kept.txt 17000"; saved saves-short-worker; saved saves-short-made; saved saves-full; saved saves-worker-large "made.txt 150000000"; saved saves-worker-piles; saved saves-no; saved saves-shuts-full
+saved saves-lent "lent.txt 17000"; saved saves-stored "kept.txt 17000"; saved saves-stored-led "kept.txt 17000"; saved saves-short-worker; saved saves-short-made; saved saves-full; saved saves-worker-large "made.txt 150000000"; saved saves-worker-piles; saved saves-worker-passes; saved saves-worker-floods; saved saves-worker-plain "made.txt 5000000"; saved saves-worker-bytes "made.txt 5000000"; saved saves-worker-typed "made.txt 17000"; saved saves-worker-asked-whole "made.txt 17000"; saved saves-no; saved saves-shuts-full
 case " $names " in *" saves-far-ends "*) [ -z "$(ls -A "$ends")" ]; say $? "saves-far-ends: nothing of the copy stays";; esac
 mountpoint -q home-saves-full && sudo -n umount home-saves-full
 saved saves-short; saved saves-late; saved saves-late-far
