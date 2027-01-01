@@ -11666,7 +11666,7 @@ static int joey_main(void) {
                                         // Mirror the login PATH seed (login/main.rs)
                                         // so this boot-test run matches an interactive
                                         // session; drift is a bug.
-                                        const char pc[] = "/bin:/goroot/bin:/clade/bin:/viv/bin:/viv/abin";
+                                        const char pc[] = "/bin:/goroot/bin:/clade/bin:/webkit/bin:/viv/bin:/viv/abin";
                                         (void)t_write(pv, pc, sizeof(pc) - 1);
                                         (void)t_close(pv);
                                     }

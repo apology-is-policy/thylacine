@@ -262,7 +262,7 @@ kernel, up to 5 s in the file server, and the commit itself. A program that need
 | Where a change waits | Until now | From here on |
 |---|---|---|
 | the kernel, a file's small appends (up to 256 KiB per open file) | until the file is closed, synced, full, or looked at through another open | 1 s after the oldest of them (LARDER-DESIGN 12.7) |
-| Stratum, its buffer and the trees in memory | until somebody syncs, or room is short | 5 s after the oldest change that no commit holds (Stratum, SPECIFICATION 6.4) |
+| Stratum, its buffer and the trees in memory | until somebody syncs, or room is short | 5 s after the oldest change that no commit holds, or sooner when the changes need half of the room that is left for metadata, or 128 MiB of it, and up to a quarter of the time sooner when more than 64 files wait (Stratum, SPECIFICATION 6.4) |
 | a program's own buffer | its own business | the same |
 
 **Why the oldest change and not the last.** A log that gets a line each second would put the save off for ever.

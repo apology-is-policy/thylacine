@@ -17,6 +17,7 @@
 #   blank     a page with nothing on it, judged by the same rules: the judge has to refuse it
 #   world     a page over TLS from a public host, with the machine's own certificates; one from a peer on this host whose CA nobody knows is refused
 #   missing   a file that is not there: the program says so and ends with 1
+#   named     the shell finds the browser by its bare name, and what it finds is the browser
 #   after     none of the engine's processes is left
 #
 # The picture stays beside the transcript as build/ls-ci-webkit-page.png.
@@ -173,6 +174,10 @@ set plain [loop interpreted "env JSC_useJIT=0 " $sum]
 if {$plain < 2 * $compiled} { lc_fail "with its compilers off the page's loop took $plain ms, and $compiled ms with them: they do not run" }
 lc_pass "the page's scripts are compiled ($compiled ms, interpreted $plain ms)"
 
+# A name in a directory of the shell's search list. A wrong option ends the browser before it looks for a display.
+leg named "which boosty" 0 "the browser is on the search list" "" "/webkit/bin/boosty"
+leg bare "boosty --nosuch" 2 "the shell starts the browser by its name" "" "usage: boosty"
+
 # What the engine's processes can name and do, asked from inside: a refused attempt is the only witness. Each says what it could read of the fonts and
 # the certificates too, and that has to be as much as an ordinary program reads: both directories are several joined into one, and a process that sees
 # only the first of them can list it and finds nothing there.
@@ -259,18 +264,19 @@ expect {
 }
 lc_pass "a page over HTTP finds again what it left, and all of it lies in the home"
 
-# The engine's processes that run, by the process list: {pid ...}, the browser's own first, which started the others.
+# The engine's processes that run, by the process list: {pid ...}, the browser's own first, which started the others. The list names a process by
+# the file it runs, and /webkit/pagepaint is a link to boosty.
 proc engine {} {
     global timeout expect_out
     set timeout 30
-    lc_send "ps --color=never > procs; grep --color=never pagepaint procs; echo engine-end | tr a-z A-Z"
+    lc_send "ps --color=never > procs; grep --color=never boosty procs; echo engine-end | tr a-z A-Z"
     expect {
         -re {ENGINE-END\r} {}
         timeout { lc_fail "timeout: the engine's processes" }
         eof     { lc_fail "unexpected EOF: the engine's processes" }
     }
     set pids {}
-    foreach {- pid} [regexp -all -inline {[\r\n] *([0-9]+) +[0-9]+ +pagepaint} $expect_out(buffer)] { lappend pids $pid }
+    foreach {- pid} [regexp -all -inline {[\r\n] *([0-9]+) +[0-9]+ +boosty} $expect_out(buffer)] { lappend pids $pid }
     return [lsort -integer $pids]
 }
 
@@ -319,8 +325,9 @@ if {[catch {exec curl -sS --max-time 20 -o /dev/null https://example.com/ 2>@1} 
 
 leg gone "/webkit/pagepaint file:///webkit/tests/not-there.html none.png 1024 768 90" 1 "a page that is not there" "" "pagepaint: the page did not load: "
 
-# ps names a process by its program. The shell's own row is the control: a listing that failed would count none of either.
-lc_send "sleep 1; ps > procs; echo procs \$(grep -c pagepaint procs) \$(grep -c ut procs) | tr a-z A-Z"
+# The name is the one that the list had for the program that held the stores. The shell's own row is the other control: a listing that failed would
+# count none of either.
+lc_send "sleep 1; ps > procs; echo procs \$(grep -c boosty procs) \$(grep -c ut procs) | tr a-z A-Z"
 set timeout $lc_cmd_timeout
 expect {
     -re {PROCS ([0-9]+) ([0-9]+)\r} {

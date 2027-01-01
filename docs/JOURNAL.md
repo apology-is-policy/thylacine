@@ -23,6 +23,92 @@ needed the operator.
 
 ---
 
+## 2027-01-01 -- Main and Nova: the browser has a window
+
+`boosty` opens a tile of its own with a line of tabs, an address line and the page below (B-6b). It is a client of the engine that landed as `892b650c4`, through WebKit's C interface, and is still in no image unless one asks for it.
+
+**What it is for.** A user has to know whose page they see. So the address line belongs to the browser alone: what a user asked for stands there dimmed until its page has come, a website's registered name stands out from the rest, and a notice of the browser's crosses the border that no page can cross. Keys and clicks go to the page that the line names, or to nobody.
+
+**What the reviews found.** Eight rounds, none with a P0. The first had two P1, and both had one cause: each message from a page decided for itself who gets the keys and what the line says. One question answers that now (`Tab::takesInput`), and one function says what a tab shows (`Tab::describe`). The third and fourth found that only a typed address had an owner: a step back, a reload and a page that moved on by itself could lose what the user had asked for without a word. All four are one kind of request now, with one owner and one end, and the engine answers for every way a load can go.
+
+**Who made a blank page.** A page can open an empty one and write into it, and `about:blank` says nothing of who did. The browser names the maker, and it asks the engine for the name. While Nova worked over the finished engine, the question was asked once more for each kind of maker: a website is named only when the browser had sent that process to it, and a local page only when the browser had given it a place. The name stands there from the moment the page opens, also when no page ever comes. The sixth review found the other side of it: whether a blank page had a maker hung on how its tab was born, so one that the user had asked for could read as a page's. The engine remembers on the entry of the history that the user asked, and an opener at any time rules that out.
+
+**Words that were gone.** A test found this one, not a review: type into a page, follow a link, go back, and the field was empty. A page that is kept in memory brings its fields along, but not every page is kept, and nothing had saved them for the others. Each frame saves its fields on its own entry before the page is left now, with the engine's own list of what may not be kept. The same pages showed a second fault: one with a few words and a picture stayed blank until the picture came, for the check whether there is something to show ran only when a style changed. It runs after the layout now.
+
+The seventh review looked at that saving once more. A page that was left before it had finished loading could put its words on its neighbour's place, when both had the same address. The engine remembers now which place the page that is leaving had, until the next page is there. And a step to a place that had gone meanwhile went on as if the user had typed the address; it keeps what the step was, so the website is told what it would have been told.
+
+**A page asked for again.** A website may treat a visit differently when another website sent the user there. The first load told it so, and a reload did not always say the same. The engine keeps with each place in the history how the visit began, and a reload repeats it. The eighth review found two cases that had been left out: a tab that a website opens for a page of its own, and a typed address that its server moves to another page of the same website. Both had their tests before the cure, and those four runs were red until it came (rounds 203 and 204).
+
+One run of that round was red where nobody had looked for a fault: at the first load, before any reload. A link of a website led to another one, and that one sent its user back. The process that ends such a way sees where it began and where it ended, and both were the same website. The browser has seen every step, so it tells the process now, and what it says can only make the answer stricter. The same way in a frame needs no second process; there each step looks at the one before it.
+
+**The wrong turns.**
+
+- *A test that needed three tries.* One planted fault puts a wrong name on a blank page for a moment only. The test looked once and caught it at the third try. It looks again now when all is still.
+- *A name that did not start.* `boosty` typed without its path found the program, and then the engine looked for its two processes under a path that no image has. A bare name leads to the installed program now, and `ls-webkit` asks for it.
+- *A page that could be kept.* The planted fault for the lost words passed: its page was one that the engine keeps in memory, so nothing depended on the saving. A page that cannot be kept sees it.
+- *A window that would have told its name.* The scenario on Thylacine visited a public site to show that the network works. A window says its own name to every server, and there is no option to change that, so the step is gone; the engine's scenario asks the same with a plain name.
+- *A check that could not fail.* `pagepaint` is a link to `boosty` since the window came, and the list of processes names the file that runs. The engine's scenario still looked for the old name. So it did not find the program it was to end, and said so; but its last question, whether any of the engine's processes is left, would have had its "none" for ever. Both look for the right name now, and the first one is the proof that the name is right.
+- *The twenty-first line.* The runs of planted faults kept twenty lines of what failed without a fault, and the line that explained one was the next.
+
+**Evidence.** on Linux, over these sources of the browser and the engine's port, every run is right and every planted fault is seen. On the Mac: the host gate (62 checkers, 634 legs); the whole boot with its suite (3601 of 3605, 4 skipped); ls-webkit, ls-jsc and ergo-1 on the image with the shell; ls-halcyon-boosty on the one with Halcyon. After the host gate four things changed, none in the engine or the browser: the name that ls-webkit looks for, a word in pelt's output, the time that a scenario's helper gives the first login, and the journal.
+
+**Open.** Menus, dialogs, search in a page, the clipboard, downloads and sleeping tabs come with the patches 0015 and 0016. A page's list of what can be undone has no bound yet. Nothing was measured of how fast a page scrolls.
+
+---
+
+## 2027-01-01 -- main: two names that no listing should hand on
+
+**What misled a probe.** A test that counted the fonts of an image by listing a directory was two too high, and another one called empty places full. The file server lists `.` and `..` in every directory; the kernel's own directories do not, and `fs::read_dir` of the native library handed on what it got.
+
+**What it meant outside the tests.** All 31 users of the listing were read. Nothing that deletes, moves, copies or searches entered them, because each of those passed over the two itself. But the shell's `.*` named the parent in a home directory, and `pelt -a` walked into the directory it was in until its limit stopped it. Now the listing leaves the two out for everybody.
+
+**A test that read what nobody had read.** The scenario asks `pelt -a` for "0 directories, 2 files" and got the right tree, and under it "0 directoryies, 2 files": the plural's ending without the y taken away. No test had looked at that line since the program was written. It is cured here, and the scenario was run again over a new image.
+
+**What it covers.** Native programs in Rust that list through `fs::read_dir`. C programs on Pouch have a listing of their own and are as they were. Run on the Mac with the browser's window on top of this main: the host gate (62 checkers, 634 legs, before the word in pelt was cured), then over a new image the whole boot with its suite (3601 of 3605, 4 skipped) and ergo-1 with its new leg, all green.
+
+## 2027-01-01 -- leda and Astra: a start that writes, rehearsed to its last byte
+
+**What it is.** The next start of the uConsole writes 104 listed places into the card's third partition, from RAM and with no pool, reads them back and stops (BOARD-STORAGE-DESIGN 13). What is on the card says the Mac, from two pictures of every byte, one from before the start and one from behind it. The operator approved the plan and the third file of the card's server, `health` (votes 65 and 66, 2026-12-31). That is a yes to build and to rehearse. No card was prepared, and the unit has not been touched.
+
+**The halves.** Mine are the program, the list, `health` and the Mac's judge and scripts. Astra's are the Warden's entry with the pool's clock contract and the leave to write, which comes only behind five good answers to a question that is asked when everything else is done. Each read the other's half.
+
+**What the reviews found.** Five rounds, no P0 and no P1.
+
+- *A half that was answered and not counted (69).* A write of 128 KiB is two messages to the server, for one takes 126,976 bytes. The program told such a call as one that was asked for and not answered, so the judge would have cleared a card that lost the first half. One call is one message now, and a short answer counts for what it says.
+- *A judge that was too kind (70).* It passed a sector with new bytes in its first part and old ones behind them, and it passed the same picture given twice. The server hands the card whole sectors, so a torn one is the card's own doing, and is no good card.
+- *The film had one line for a write and not for a call (71).* Where the machine stands within a long write nobody could tell the judge how far it was. There is a line before each of the 113 calls now, and the tests hold every possible stop to the last line alone.
+- *A cure that opened the next window (71).* Round 70 had asked that a pressed key must not pass for a card that is untouched. I caught the key in one more place, and a second key could still turn a written card into "NOTHING WRITTEN". No key throws anything now: it leaves a word, and the program looks for it where it can end in order.
+- *A guard that looked once (71).* The program that keeps the Mac from mounting the card ended when it saw no card at one look. A reader that loses the card for two seconds would have been enough. It goes on for ten minutes behind the last sight.
+
+- *The film's last line named a call that was answered (72).* The line for a call came behind the look at its place, and behind the last call there was none. A card that says yes, loses that write and hangs the machine would have been called good: the very card that the judge is for. The line comes before the look now, and one more stands between the last answer and the flush.
+- *A fault run that proved nothing (72).* My test of the script that prepares the card said "168 of 168 planted faults seen", and I told the operator so. Its first judgement used up a list that all the later ones shared, so six cases were red with nothing planted, and every fault was "seen" by them. Two were not. Each of the four fault runs now judges the unchanged source a second time first, and wants no red. What I had told the operator was corrected the same hour.
+- *A card that is ejected and stays in the reader (72).* The Mac is kept from it for ten minutes more, and a reader can give it back after a sleep. The program and the page say now that it has to come out at once.
+
+- *The film is not what the program says (73).* All tests took the program's lines for the film. The film is the monitor, and a kernel thread paints that ten times a second: the card could be some calls ahead of it. The program waits three tenths of a second behind each line now, and the tests work out at every request what a film would have by then. What stays is Astra's: the last call that such a film names is open, for the machine may have stood behind its answer, and the Mac's word covers what went before it.
+- *A rehearsal that could not run.* The script that plays the card's preparation with the Mac's own commands had never run since the writing plan came, for it wanted a disk of the real card's size. The review read it and found nothing; it would have stopped at its second step. It has a made-up card of its own size now, and its last leg is what comes next for the real one: a writing plan over a card that was ours and that the Mac had mounted.
+
+**The landing run's own red.** The test of the tool that makes the card's image had cases of last night that shared four names. The tool leaves what it began for somebody to look at, so the second case with a name was refused for that, and seven refusals had never been tried. Each has its name now, and all fifteen are refused for what they are there for.
+
+**An eject that is refused.** On GitHub's Macs the eject of the made-up card was refused as busy now and then, for more than a minute. `lsof` as root showed nobody but our own program with the disk open, so macOS itself holds it. I had written down a guess before that probe, and it was wrong. The picture from before the start has its final name only when the card is really out, and where the Mac does not let go of it a person is asked to take it out.
+
+**The boot's own line.** The kernel needs 537.7 ms on the unit until its last boot line, and its line held that against the 500 ms of the vision, which are meant for the banner. It says three figures now: until the line, until the banner, and what the boot CPU waited for the serial wire.
+
+**Evidence.** The program: 7a50e3da0, 11 tests and 106 planted faults, all seen; sixteen guests over QEMU's card of 4 GiB, each as it has to be, among them an owner that falls silent just before the half minute is over and a card that is pulled within a write. The Mac's scripts, which know the one card and stay outside of the repository: 300 planted faults seen in four tests, none red with nothing planted; the whole course three times and the card's preparation once on GitHub's Macs, with the Mac's own commands over made-up disks. The kernel on GitHub at 9b6784dce, on 1, 4 and 8 CPUs: every test as on main, and `uart.waits_counted` is new. On the Mac at 6a0294037, a ci image over Stratum 67f83068: the whole boot with 3601 of 3605 tests and the usual four skipped, ls-ci, ls-5, git-shell and ls-power-cut, and all 119 host programs that can run by themselves. What came in behind that run is the cure of round 73, which no installed image has in it; over 966070e28 the tests of both programs, of the packer and of the Warden's card ran on the Mac once more. How long a painting of the monitor lasts is from the unit's own film of 2026-12-31: four large ones, each in a single picture of 33 ms.
+
+**Open.** The card, its preparation and the start, each a question of its own for the operator. What no rehearsal shows: a power cut within a write, the card's voltage and clock, and hours of use.
+
+## 2027-01-01 -- aux: the save that shut everybody out
+
+**What it was.** Copying many small files stood still for more than a second now and then. Each change claims, at the worst case, the metadata nodes that its commit will need, about twenty times what is then written. The one that finds no room wrote out every buffered file and committed, with the pool shut to everybody. Stratum's timed commit did the same with whatever came during its own drain.
+
+**The cure (Stratum 67f83068).** The commit comes early, on the timer's thread and file by file beside the others: at half of the room, or at 128 MiB of nodes. It drains again while much came meanwhile, and begins in the last quarter of its time when many files wait, so that the 5 seconds stand.
+
+**What was measured, and where.** First with Stratum's library alone on the Mac, at 100 us a write. A first build of it had the test hooks on, which walk every extent for each write; its times meant nothing and were thrown away. Then in a guest, old and new and new and old, with nothing but `bin/stratumd` exchanged: 90 copies of a tree of 425 files. The longest was 1.54 s before in both runs, with five and four over a second, and 0.36 s with the cure. All 90 took 15.7 s before and 15.5 s after. The other run of the new one had a reviewer's tests beside it (0.64 s, 21.2 s) and says only that no copy went over a second there either. Not measured: a disk of 64 GiB, and the timed commit in a guest.
+
+**What the reviews got.** Two rounds, no loss and no deadlock. The first asked what a small pool does: with less than 16 MiB left for metadata, some hundred new files fill the room and a refused change has no more than those to write, so the early commit stays away there. The second found that a commit which failed left the wait for an unfinished create behind it, so that the next drain ended after one pass. Two of its six points were about the new tests: some rested on the machine's speed, and under ASan the program ran into its 60 seconds.
+
+**What stays.** Neighbouring nodes still go out one request each. Written as one they would be far fewer, but a buffer that is on its way would have to answer reads. That is for a guest that still shows waits.
+
 ## 2027-01-01 -- Main and Nova: a page's process can name nothing but the fonts
 
 The browser engine's processes are confined now (the engine's half of B-6). A page's process has the fonts and no other file, no network and no terminal; the network's process has four directories. What either of them says is taken for a claim, and the browser decides. `pagepaint` is no longer only for pages that one trusts.
@@ -89,6 +175,16 @@ cost on Stratum, and that is measured on the device first.
 **A red of the landing's own.** The host gate of the tree that was to land had one red in 634 legs: `kick-no-chain` of `test-loom-threads`, a fault that no seed of 24 saw. Alone every seed saw it, on main and on this tree. Under eight busy loops none of six did: the state it needs is room made by other threads between two steps of one ENTER, and on a busy machine they do not run in that moment. A shape made for it on 12-27 had left the moment to chance. Now the test makes the state itself and holds the ENTER at a hook that the kernel has there, and nine of nine seeds see it under that load. On the way a first cure was worse than the old test, and a second one saw nothing at all, because the kernel files every op behind a held one with it: the states were counted then instead of thought about.
 
 **What it covers.** In the normal image only the kernel's own tests make private rings, so no program could reach this. On the Mac, in the tree that adds the confined browser engine and its small kernel change, the whole boot has 3600 of 3604 checks and 4 skipped, and all 634 legs of the host gate pass.
+
+## 2026-12-31 -- leda: the uConsole reads its card right, and says so to the end
+
+**What was run.** The repeat of the reading start, with the card server mended on main f18b6ed64 (S29-845L). Kernel bc3d54229735, archive ac52ac080752, plan 9148bb2380ac: a new salt, so nothing that the first start's card had could pass for it. GitHub had rehearsed those very files (run 53030169439: right, a planted wrong byte in the last place found, and the unit's own archive refused by the emulator's firmware), and Astra had made the plan's list again from the archive alone and taken the kernel and the archive apart.
+
+**The operator's part.** Three new yeses, for the earlier ones were for one start: the clock's assumption, the risk to the card and the unit if the card were still at 1.8 V, and the rewriting of the card. The second was asked without a recommendation.
+
+**What the unit said** (21:19:49Z, all of it on film). 242 places, 2,246,972 bytes, none wrong; `no request had to be repeated, at 35000 kHz at most over 4 line(s)`; THE CARD READS RIGHT; neither the server nor the owner ran any more; the RAM line, and nothing behind it while the film still went on. The line about the repeats is the one that the first start had lost, and what the second was for.
+
+**What it does not say.** 35000 kHz is a ceiling. Nobody measured the card's clock or its voltage, and nothing was written. The start of the kernel took 537.7 ms by its own line, over the 500 of the vision, as on the first reading start (537.3): S29-831L, whose cure waits on a branch for its review.
 
 ## 2026-12-31 -- leda: the long read of the card that never was one
 
@@ -275,6 +371,35 @@ On the Mac, on 90c1ba12e (main 6d5aba3b8 merged in), 13:07Z to 13:40Z: the kerne
 
 **One reader written twice.** The tool that bakes the font reads the keyboard layouts, and a test in another language reads them again, so that a new layout cannot type a hollow box unseen. Both were mine and both passed over the signs that a layout gives by number. Review XXXX compared them with the real parser and with what macOS says its own layouts type: a narrow space was missing, and the fourteen signs of a Mac's Option key.
 
+## 2026-12-31 -- Main and Nova: words that were lost on the way back, and a page that stayed blank
+
+Two faults of Boosty's window, found on Linux while its tests were read once more. Nova wrote the cures (patch 0014), Main measured, reviewed and tested.
+
+**The words.** What a user had typed into a page was gone on Back when the page put aside for it was no longer there: dropped for others of its own site
+(6 of 6), or lost with its process (6 of 6). It was right when the page was still kept, and when the next page was of another site. The question came from
+a test that could not fail: `count-form` was to count 3000 typed letters in the history entry, and the entry was as large as before. The page was put aside
+before its words were saved, and then there was nothing to save them from. Now they are saved first, before the page hears that it is left, also while it is
+still loading (703bd2bb0, 778e6547b). A password, and a field that asks not to be remembered, stay out.
+
+**The blank page.** Trying that with a page whose picture never comes, nothing that was typed arrived. A small page was not shown at all while a picture was
+awaited, and took no clicks; with 500 letters more on it, it was. Nobody asked again whether there was something to show once the page had been read. Now
+it is asked then, and when the last style sheet or font has come.
+
+**Measured.** Window, round 193 (run 52888821880): 138 right, no red. Tabs, round 195 (run 52902024900): 261 right, no red. Six planted faults, 247 to 252,
+each turn their own runs red.
+
+**The wrong turns worth keeping.**
+- Fault 248 takes back the guard against a second save. Two tests in a row did not notice it. The first page was kept after all, for the engine stops an
+  awaited picture before it puts a page aside. The second was kept as well, and the run passed because the window shows the old title for a moment when a
+  kept page comes back. What helped was to let the page say itself that it had been loaded again. An expected state has to differ from the one before it.
+- A new test page had the name of an old one and hid it: two search tests were red for a whole round. The test server does not start with two pages of
+  one name now.
+- A fault could be tried only in a full round of 80 to 100 minutes. A round keeps its planted program now, and the last answer took six.
+
+**What is still open.** The window has not run on Thylacine with these cures. It lands after the engine, and the engine waits for the operator's decision on
+what a confined process gets as its root.
+
+---
 ## 2026-12-31 -- Leda: a second answer, and a card that is written sector by sector
 
 **What came out.** The board's owner gives its word for the card's slot only when two answers of the firmware, 5 ms apart, are good and the same (05cbed4cb, a1956e52c). Fourteen starts on GitHub's emulated Pi 4 (run 52867795234, tree 93f823c89) were as they have to be: the good one, twelve with a firmware that turns bad, late, silent or stuck before, between and behind the two answers, and a Warden that dies. No card had another byte afterwards. 

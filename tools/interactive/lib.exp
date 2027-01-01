@@ -1168,7 +1168,14 @@ proc lc_told {name seconds} {
 # session's theme comes back.
 proc lc_session {name pass phase {layout ""}} {
     global lc_boot_timeout timeout
-    lc_expect "Thylacine login: " "a login is offered ($phase)"
+    # The first login comes at the end of the boot, and the boot of an image with the suite is longer than a command may take.
+    set timeout $lc_boot_timeout
+    expect {
+        -ex "Thylacine login: " { lc_step "saw: a login is offered ($phase)" }
+        -re {EXTINCTION:}       { lc_extinction_fail "extinction before the login ($phase)" }
+        timeout                 { lc_fail "no login within ${lc_boot_timeout}s ($phase)" }
+        eof                     { lc_fail "qemu exited before the login ($phase)" }
+    }
     lc_raw_send "$name\r" "login user"
     lc_expect "password: " "the password prompt ($phase)"
     lc_raw_send "$pass\r" "login password"

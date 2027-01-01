@@ -584,6 +584,15 @@ The launcher had cleared all capabilities. Its spawn mask now passes only `CAP_C
 Self-review traced the mask from login through Pouch to the kernel and checked that a failed `getentropy` still ends the process.
 Patch replay passed. The device probe for both children and the page rerun are pending.
 
+**Window integration.** Patch 0014 applies directly after 0013 on the U11 engine. Replaying the previous window patch with a three-way merge
+and regenerating it from the window sources produced identical trees across all 27 files. The sparse checkout includes the cache and window sources.
+Self-review checked the Boosty build inputs, the `pagepaint` link and the process and window contracts. The combined build and runtime tests are pending.
+
+**Background links.** The window used to pass the page's request straight to the new tab. Patch 0014 now copies an eligible link against
+the committed page before the tab answers the policy listener. Only a GET without a body qualifies. A different or missing site always marks the copy cross-site.
+Self-review traced the retained copy through `Window::openBehind` to `Tab::load` and the separate local file path.
+Patch replay passed. Linux and device checks are pending.
+
 **Confined roots (vote 247, 2026-12-31).** On the device a child born without a root saw only the first member of a joined directory
 after taking the directory as its root. Pages lost system fonts and the network process lost the certificate bundle.
 Patch 0013 now requests confinement together with the selected root. The browser prepares the network tree first and reserves it from local page reads.
@@ -593,6 +602,45 @@ C++ stand-ins checked refused roots, each failed mount, retries, private and per
 These checks do not run the native calls. Pouch 0090, kernel support, audit, Linux runs and device evidence are with Main.
 The native probe must compare actual font and certificate bytes with the shell's view and check each role's descriptors.
 The earlier Linux engine round 196 covered E1 and E2 before this change.
+
+**Window history (round 7, 2026-12-31).** With an image pending, entering the same address again could save a form over
+an earlier visit. Patch 0014 now keeps the outgoing entry until the next document arrives. A vanished history entry
+also used to send its address as direct input. The window now retains a request with an unknown source for that fallback.
+Self-review covered same-document steps, child frames, the cached restore path, the lifetime of the outgoing entry and
+transfer to another tab. Both patch series replayed. C++ checks with stand-ins covered repeated entry changes, an expired
+entry, web and file retries and a tab closing before or after fallback. Browser and device runs remain with Main.
+
+**Window reload (W18, 2026-12-31).** Main's Linux round 200 passed `words-twice` and `forward-told` for W16 and W17.
+In `behind-reload` the first request for a link said `cross-site`. After the page process ended, Ctrl+R said `none`.
+Live reload also assumed direct input. Patch 0014 now records the Fetch Metadata site and SameSite cookie decision on
+the committed visit. Ctrl+R, Back, Forward and a replacement tab can reuse them.
+Self-review covered the source frame, redirects, process changes, cached documents, same-document entries, stopped
+loads and files. Both patch series replayed. WebKit generated the IPC code. Focused C++ checks with stand-ins
+covered the visit rules, main resource scope and tab retries. Main has the browser and device runs.
+
+**Window reload review (W18-F1 and F2, 2026-12-31).** Main found that reload could lose a site's own tab origin
+or treat a typed address moved to a sibling host as cross-site. Either could withhold a strict cookie. Patch 0014 now
+checks the frame in its source page and saves the decision before handing a new process the load. A typed address
+stays direct within its registrable domain. A link's Fetch Metadata site takes the scheme into account separately.
+The committed request can still restrict cookies. Self-review and C++ checks with stand-ins covered both opener paths,
+a disappearing opener, identity mismatches, changes of host, port and scheme, and an intervening unrelated site.
+The window series replayed. A scratch replay with the tabs changes also passed. After the merge, 0015 needs the new
+opening call and 0016 needs to count the destination origin strings. Browser and device checks remain with Main.
+
+**Window redirects (W19, 2026-12-31).** Main's Linux round 203 caught a first-load error in `behind-reload-round`.
+A link left its site and returned. The next process saw matching endpoints and reported `same-origin`.
+Patch 0014 now carries the browser's record of intervening sites across a process change. Curl also keeps the
+previous hop's SameSite restriction during a top-level load. A typed address still reports `none` on its first load.
+Self-review covered ordinary clicks, links opened behind, unknown visits and saved reloads. Focused C++ checks
+with stand-ins reproduced the old result and checked both continuation paths, including 144 Fetch Metadata and
+48 cookie combinations. WebKit generated the IPC code. The window and tabs series replayed. Main has the browser
+and device checks.
+
+**Window redirect review (W19-F1, 2026-12-31).** Main found that a frame or image could regain SameSite
+cookie status when a redirect returned it to its original site. Curl checked the previous request only for a
+top-level load. Patch 0014 now checks it on every redirect. Self-review traced the request copy and WebCore's
+comparison with the original address. C++ checks with stand-ins reproduced the old result and passed 120 Curl
+cases and 144 two-hop chains. Both patch series replayed. Browser and device checks remain with Main.
 
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 
@@ -642,6 +690,7 @@ The earlier Linux engine round 196 covered E1 and E2 before this change.
 | **B-4** | P2: **the kernel half and the Pouch half LANDED on 2026-12-24, WebKit's half on 2026-12-25 (owner leda)** (`docs/BROWSER-IPC-DESIGN.md`, `dec-2026-12-22-b4-hypha-waterhole`, `dec-2026-12-22-b4-no-loop-rule`, `dec-2026-12-22-b4-confinement`; twenty-three operator votes). The first piece of Mycelium: the hypha (messages), the waterhole (shared memory as a file), offer and claim (how either crosses; I-4 reworded), `SPAWN_EXT_ROOT` (a child born with a given root, or with none and then confined). Syscalls 142-145. Pouch has `socketpair(AF_UNIX)`, `sendmsg` and `recvmsg` on it without `SCM_RIGHTS` (vote 20), and `memfd_create` over them (patch 0073). `view` and `gallery` decode pictures in a confined process (`view-decode`); `mycelium-probe` asks at every boot what such a process can reach. Modelled in `specs/mycelium.tla`, `specs/hypha.tla`, `specs/handles.tla` and four Loom models. Audit rounds 1 to 8, the last one clean. **WebKit's half is patches 0007 and 0008** (`usr/ports/webkit`). 0007 is in WTF: the generic run loop also waits on descriptors, and the four native calls. `jsc` is built with it and passes `ls-jsc` on the device. 0008 is the `Connection`, the `Semaphore` and `SharedMemory`; nothing builds it before WebCore is here (B-5). Both run on Linux over a stand-in for the calls: WebKit's own tests of messages, 189 of ours and 13 of the run loop, plain and under the address, undefined-behaviour and thread sanitizers, with 224 planted faults, each naming its test (2026-12-25); audit rounds 16 to 24. What waits for B-5 is listed in the design's section 12. Audit-bearing (I-4, I-32). | two-process message + shared-bitmap witness |
 | **B-5** | **LANDED 2026-12-30 `174cbcd03`** (off by default, not confined: that is B-6's). WebCore + WebKit2 headless, `PORT=Thylacine` modelled on PlayStation: patches 0009 to 0012 over `webkitgtk-2.54.6`, `tools/build.sh webkit`, `/webkit/pagepaint`, baked by `THYLACINE_BAKE_WEBKIT=1`. P5 (EGL), read: the port paints with Skia on the CPU, so EGL and GLES are there to link against and no more. O-2 (which WebKit line to track), measured: the pin is on the stable line `webkitglib/2.54`. Audit, Opus 5.6 on Opus 5.6: r1 0/2/7/6, r2 0/3/9/4, r3 0/1/3/7, closed. | MET: `ls-webkit` paints a page on the device and a judge looks at the picture; `ls-jsc`, `ls-libs`, `ls-curl` |
 | **B-6, the engine's half** | **LANDED 2027-01-01 `892b650c4`** (off by default, no window yet). Patch 0013: a page's process is born confined in the fonts' directory, the network's in a root of four things that the browser puts together, both without an environment and with one capability, random numbers (`CAP_CSPRNG_READ`); the browser reads local pages for them and decides which website a process may speak for; memory and work under way have limits for each site and connection. Kernel: `SYS_CHROOT` and `SYS_PIVOT_ROOT` take an opened directory. Tests in `usr/ports/webkit/tests/linux`. Audit: fourteen rounds, the last 0/0/0/3. | MET: on Linux every walk is right and every planted fault is seen; on the device `ls-webkit`, `ls-jsc`, `ls-curl` |
+| **B-6b, the window** | **LANDED 2027-01-01 `18e86c409`** (off by default). `usr/boosty` and patch 0014: a line of tabs, an address line and a page in one tile; `boosty` is on the shell's search list. The address line is the browser's alone, keys go to the page that it names, and every request of the user's has one owner and one end. No menu, dialogs, clipboard or downloads yet (0015, 0016). Tests in `usr/ports/webkit/tests/linux/windowtest.sh`. Audit: eight rounds, the last 0/0/3/1. | on Linux every run is right and every planted fault is seen; on the device `ls-webkit`: 2027-01-01, and with it ls-jsc, ergo-1 and ls-halcyon-boosty, the browser in a tile of Halcyon |
 | **B-6** | **IN PROGRESS.** The chrome on Tapestry; P6; the constructed namespaces with deny-path probes. On `main`: the kernel half of the confined engine (operator vote 247, 2026-12-31): `SYS_MOUNT` takes every member of a union, so `/lib/font` and the certificates reach a page's and the network's process whole, and `SPAWN_ROOT_CONFINED` gives a confined child its root at birth. Audit, Opus 5.6 on Opus 5.6: r1 1/0/2/3, r2 0/0/2/7, r3 0/0/0/5, closed. Next: the engine's own half, the window, the tabs. | a TLS page in a tile; content Proc proven unable to open `/net` |
 | **B-7** | Hardening, fuzz posture, the owed invariant ENFORCED, the Operator's Manual section. | arc close |
 | **R** | **aux**: Rust `std` for Thylacine, the crate tail, then Servo. Brief: `docs/handoffs/041-rust-std-track-to-aux.md`. aux's design `docs/RUST-STD-DESIGN.md` was RATIFIED by the operator 2026-09-21 (on `aux-3` @`4cce758d`, not yet on `main`): target `aarch64-unknown-thylacine`, family unix over Pouch; and **O-5 decided: `std`-on-Pouch is a sanctioned THIRD substrate for new first-party programs, not ports only** -- an ARCHITECTURE 3.5 amendment that main owes. R-0 (the target JSON, the `libc` module, the `std` arms) is in progress; it consumes Pouch 0033/0034/0035 from `main`. | a `std` hello built by cargo and run on the device |

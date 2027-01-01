@@ -591,14 +591,18 @@ fn in_stdio(env: &Env, place: Place) -> Stdio {
     out_stdio(passes_input(env.job_control.is_some(), env.script_input, place))
 }
 
+/// The directories a bare command is searched in, in order. Tab completion scans the same ones.
+/// libhalcyon's list, login's and joey's PATH and `which`'s help repeat it: a test of libhalcyon's compares them.
+pub(crate) const PROG_DIRS: [&str; 6] = ["/bin/", "/goroot/bin/", "/clade/bin/", "/webkit/bin/", "/viv/bin/", "/viv/abin/"];
+
 /// Resolve an external command name to a path for spawning (#58). The kernel
 /// resolves the spawn name through the caller's namespace (stalk + X-search),
 /// so the shell does the `$path` search. A name containing `/` is used as-is
 /// (absolute or relative). A bare command is searched on
-/// `$path = ["/bin", "/goroot/bin", "/clade/bin", "/viv/bin", "/viv/abin"]`: `/bin` is the
+/// `$path` ([`PROG_DIRS`]): `/bin` is the
 /// initrd's `bin/`, before the pivot and after it (joey binds it there); `/goroot/bin`
 /// is the Go toolchain and `/clade/bin` the Clade C/C++ toolchain
-/// (`clang++`/`ld.lld`); `/viv/bin` is the shipped **Linux** binaries (git) and
+/// (`clang++`/`ld.lld`); `/webkit/bin` is the browser (`boosty`); `/viv/bin` is the shipped **Linux** binaries (git) and
 /// `/viv/abin` the busybox applets, which the kernel runs under the Linux phenotype
 /// because each is an `MPHENO_LINUX` mount (VIVARIUM section 13 -- ut needs NO phenotype logic, the
 /// declaration is the mount, so `git ...` from ut is seamless). All shipped in
@@ -613,7 +617,7 @@ fn resolve_command(name: &str) -> String {
     if name.contains('/') {
         return String::from(name);
     }
-    for dir in ["/bin/", "/goroot/bin/", "/clade/bin/", "/viv/bin/", "/viv/abin/"] {
+    for dir in PROG_DIRS {
         let mut cand = String::with_capacity(dir.len() + name.len());
         cand.push_str(dir);
         cand.push_str(name);

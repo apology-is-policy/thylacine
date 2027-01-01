@@ -153,9 +153,9 @@ fn run(args: Args) -> i64 {
 
         let _ = write!(
             out,
-            "\n{} directory{}, {} file{}",
+            "\n{} director{}, {} file{}",
             counts.dirs,
-            if counts.dirs == 1 { "" } else { "ies" },
+            if counts.dirs == 1 { "y" } else { "ies" },
             counts.files,
             if counts.files == 1 { "" } else { "s" }
         );
