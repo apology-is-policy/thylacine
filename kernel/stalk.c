@@ -1064,8 +1064,8 @@ static int stalk_expand_served(struct Proc *p, struct stalk_expand *ex,
         u64 seglen;
         if (at < lb) { seg = ex->consumed + at; seglen = lb - at; }
         else         { seg = path + (at - lb);  seglen = pathlen - (at - lb); }
-        char name[SYS_WALK_OPEN_NAME_MAX + 1];
-        u64  n = 0;
+        char *name = ex->buf[ex->cur ^ 1];     // idle until the rebuild below
+        u64   n = 0;
         while (n < seglen && seg[n] != '/') {
             if (n >= SYS_WALK_OPEN_NAME_MAX) { *errp = T_E_INVAL; return -1; }
             name[n] = seg[n];

@@ -1004,10 +1004,10 @@ path), `BUGGY_OWNER_KEEPS`, `BUGGY_CLEAR_FIRST`, `BUGGY_UNLINK_EARLY`,
 | `tsleep.cfg`                     | all FALSE, `HAS_DEADLINE`  | `Invariants` | clean (depth 15) | 106 |
 | `tsleep_nodeadline.cfg`          | `HAS_DEADLINE=FALSE`       | `Invariants` | clean (depth 12) | 24 |
 | `tsleep_liveness.cfg`            | all FALSE, `Spec_Live`     | `Invariants` + `TsleepTerminates` | clean | 73 |
-| `tsleep_buggy_owner_keeps.cfg`   | `BUGGY_OWNER_KEEPS`        | `NoStaleTimerEntry` | violation (4 states) | 20 |
+| `tsleep_buggy_owner_keeps.cfg`   | `BUGGY_OWNER_KEEPS`        | `NoStaleTimerEntry` | violation (4 states) | 19 |
 | `tsleep_buggy_clear_first.cfg`   | `BUGGY_CLEAR_FIRST`        | `TimerEntryHasRendez` | violation (4 states) | 21 |
-| `tsleep_buggy_unlink_early.cfg`  | `BUGGY_UNLINK_EARLY`       | `RendezOutlivesTick` | violation (7 states) | 45 |
-| `tsleep_buggy_double_wake.cfg`   | `BUGGY_TIMEOUT_STALE`      | `NoDoubleWake` | violation (7 states) | 39 |
+| `tsleep_buggy_unlink_early.cfg`  | `BUGGY_UNLINK_EARLY`       | `RendezOutlivesTick` | violation (7 states) | 52 |
+| `tsleep_buggy_double_wake.cfg`   | `BUGGY_TIMEOUT_STALE`      | `NoDoubleWake` | violation (7 states) | 41 |
 | `tsleep_buggy_recheck_order.cfg` | `BUGGY_RECHECK_ORDER`      | `TimeoutSound` | violation (4 states) | 36 |
 | `tsleep_buggy_wedge.cfg`         | `HAS_DEADLINE=FALSE`, `Spec_Live` | `TsleepTerminates` | violation (stutter) | 17 |
 
@@ -3036,9 +3036,9 @@ Bug classes: `buggy_calls_again` (a deaf neighbour is called for ever, `SoonTold
 `buggy_own_deadlines` (`Fetched`), the kernel from 2026-11-03 (C8b, a timer base for each CPU) to
 2026-12-31: a sleeper waits for the CPU it lies on.
 
-TLC (2026-12-31) over the form without `Serve`: the three clean cfgs hold, 3,154, 770 and 1,879
-distinct states (`sched_deaf`, `_held`, `_all`); each of the seven buggy ones violates what its first
-lines say. NOT RUN YET over the form with it, nor over `tsleep.tla` with `TickLetGo`.
+TLC (2027-01-01): the three clean cfgs hold, 7,570, 1,810 and 4,945 distinct states (`sched_deaf`,
+`_held`, `_all`); each of the eight buggy ones violates what its first lines say, and asks for that
+alone. `tsleep.tla` with `TickLetGo` was run on the same day, all nine cfgs as its table says.
 
 ## sched_call.tla — who may be passed over because it was called (S29-841, 2026-12-31)
 
@@ -3065,7 +3065,8 @@ that sleep: the next tick of the CPU that has the queue calls again, or the re-p
 Bug classes: `buggy_keeps` (the marking does not clear the note, `OnItsWay`), `buggy_clears_late` (it is
 cleared behind the looks, `NoLostWake`), `buggy_notes_late` (the note behind the IPI, `OnItsWay`).
 
-TLC (2026-12-31): `sched_call.cfg` holds, 1,368 distinct states.
+TLC (2027-01-01): `sched_call.cfg` holds, 1,368 distinct states; the three buggy ones violate what is
+said above.
 
 ## sched_rebalance.tla — TI-4a (#304) spec; impl LANDED at TI-4c (#307)
 

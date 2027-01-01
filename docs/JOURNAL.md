@@ -356,9 +356,17 @@ the suite instead of failing.
 **Checked** on the Pi: the suite over the last form of the rule on calls joined with main f18b6ed64, 3,632 of
 3,636 with four skips, and fifty-two planted faults, each red by an assertion of a test that asks for it (thirty
 over 893ae80e5, the others over the join). An idle guest wakes as often as before the last two rules, and
-one interrupt for several CPUs costs the round trips nothing that two runs would show. TLC held the models
-before a deadline could be served by another CPU (520578495); as they are now they have not run yet. Nor
-has anything of this section on the Mac or on a board.
+one interrupt for several CPUs costs the round trips nothing that two runs would show. TLC holds the models
+as they are now: every clean one holds, and every one with a fault planted violates what its first lines
+say. The whole of it has not booted on the Mac yet, nor on a board.
+
+**What the first build on the Mac found.** It stopped at the check of the kernel's stack, which adds up the
+deepest chain of calls with an interrupt on top and wants 3 KiB of the 16 left. Main 51b16cfe6 alone is at
+that limit to the byte (13,312); with this section it is 13,520, for the end of a wake has one function
+more in it, twice: in the chain and in the interrupt. Nothing overflowed. The deepest chain runs through a
+served link below a union, and there a name of 256 bytes lay on the stack beside a path buffer that is idle
+until the name has been used; it is gathered in that buffer now. The suites on the Pi
+were green all the while, for the builds there did not run this check. I run it behind each of them now.
 
 ## 2026-12-31 -- corona: the kernel's four waiting changes on one line
 

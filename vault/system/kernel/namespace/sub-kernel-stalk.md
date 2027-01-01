@@ -12,7 +12,7 @@ hazards: []
 abis: []
 design: ["docs/STALK-DESIGN.md", "docs/POUNCE-DESIGN.md", "docs/FID-LIFECYCLE-DESIGN.md", "docs/DISTRO.md", "docs/VIVARIUM.md"]
 created: 2026-08-01
-updated: 2026-12-31
+updated: 2027-01-01
 ---
 ## Purpose
 
@@ -895,7 +895,8 @@ union, and refused a walk that has no need of it (`stalk.a_walks_memory_is_count
 `u16` ends + the caller's buffer pointer, ~104 B); the name buffer is the
 caller's. Symlink expansion allocates a
 `struct stalk_expand` on demand (two pages of the walking thread's bounce budget, or of its calls' once that is spent: `proc_stage_alloc`, [[inv-i32]]; the double path buffer it flips
-between, a target scratch, a consumed-prefix record, the follow counter, the
+between, whose idle half holds a union child's name while the member with a served link is
+looked for (256 bytes that the kernel stack has not got there), a target scratch, a consumed-prefix record, the follow counter, the
 ref-held `owned_base` re-anchor root, and the ref-held `owned_anchor` served
 re-anchor with its `anchor_pheno`) — freed at `stalk_expand_free`;
 resolutions that never cross a symlink allocate nothing. A union component
