@@ -23,6 +23,18 @@ needed the operator.
 
 ---
 
+## 2027-01-01 -- aux: the save that shut everybody out
+
+**What it was.** Copying many small files stood still for more than a second now and then. Each change claims, at the worst case, the metadata nodes that its commit will need, about twenty times what is then written. The one that finds no room wrote out every buffered file and committed, with the pool shut to everybody. Stratum's timed commit did the same with whatever came during its own drain.
+
+**The cure (Stratum 67f83068).** The commit comes early, on the timer's thread and file by file beside the others: at half of the room, or at 128 MiB of nodes. It drains again while much came meanwhile, and begins in the last quarter of its time when many files wait, so that the 5 seconds stand.
+
+**What was measured, and where.** First with Stratum's library alone on the Mac, at 100 us a write. A first build of it had the test hooks on, which walk every extent for each write; its times meant nothing and were thrown away. Then in a guest, old and new and new and old, with nothing but `bin/stratumd` exchanged: 90 copies of a tree of 425 files. The longest was 1.54 s before in both runs, with five and four over a second, and 0.36 s with the cure. All 90 took 15.7 s before and 15.5 s after. The other run of the new one had a reviewer's tests beside it (0.64 s, 21.2 s) and says only that no copy went over a second there either. Not measured: a disk of 64 GiB, and the timed commit in a guest.
+
+**What the reviews got.** Two rounds, no loss and no deadlock. The first asked what a small pool does: with less than 16 MiB left for metadata, some hundred new files fill the room and a refused change has no more than those to write, so the early commit stays away there. The second found that a commit which failed left the wait for an unfinished create behind it, so that the next drain ended after one pass. Two of its six points were about the new tests: some rested on the machine's speed, and under ASan the program ran into its 60 seconds.
+
+**What stays.** Neighbouring nodes still go out one request each. Written as one they would be far fewer, but a buffer that is on its way would have to answer reads. That is for a guest that still shows waits.
+
 ## 2027-01-01 -- Main and Nova: a page's process can name nothing but the fonts
 
 The browser engine's processes are confined now (the engine's half of B-6). A page's process has the fonts and no other file, no network and no terminal; the network's process has four directories. What either of them says is taken for a claim, and the browser decides. `pagepaint` is no longer only for pages that one trusts.
